@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/math.hpp"
+#include "core/pure_math.hpp"
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/spline_line_cut.hpp"
@@ -8,7 +8,6 @@
 #include "scene/viewport_camera.hpp"
 
 #include <span>
-#include <string_view>
 #include <vector>
 
 namespace frame::editor {
@@ -25,13 +24,12 @@ struct RayPickHit {
     ActiveSymmetryOccurrence symOcc{};
 };
 
-// Finds all visible entities intersected by a world ray sorted front-to-back (exact ray-triangle when mesh is provided,
-// broad-phased by Float64 world bounding spheres so even 500k scenes complete in <1 ms).
+// Front to back, with exact triangle tests when the matching mesh is available.
 std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
                                            std::span<const CanonicalMesh> meshes,
                                            Vec3d rayOriginWorld,
                                            Vec3d rayDirWorld,
-                                           u32 maxResults = 32);
+                                           u32 maxResults = kInvalidU32);
 
 // Stateful click-stacking picker: clicking repeatedly at the same screen spot (<= 8 px) cycles through
 // overlapping / transparent / occluded objects (and distinct Symmetry occurrences) along the camera ray.
@@ -58,10 +56,7 @@ public:
     }
 
 private:
-    struct StackEntry {
-        EntityId                 id = EntityId::invalid();
-        ActiveSymmetryOccurrence symOcc{};
-    };
+    using StackEntry = RayPickHit;
 
     bool                    hasLastClick_      = false;
     f32                     lastX_             = 0.0f;
@@ -74,6 +69,7 @@ private:
     u64                     lastStructureRev_  = 0;
     u64                     lastTransformRev_  = 0;
     u64                     lastVisibilityRev_ = 0;
+    u64                     lastMaterialRev_   = 0;
     u64                     lastDocumentGen_   = 0;
     std::vector<EntityId>   lastSelection_;
     StackEntry              lastReturned_{};
@@ -81,8 +77,6 @@ private:
     size_t                  stackIndex_        = 0;
 };
 
-// Bounded finite arithmetic expression parser (supports +, -, *, /, parentheses, unary +/-, decimal comma, Unicode minus).
-// Returns false on invalid/incomplete/non-finite input without mutating outValue.
-bool parseFiniteExpression(std::string_view input, f64& outValue);
+using frame::parseFiniteExpression;
 
 } // namespace frame::editor

@@ -5,6 +5,8 @@
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/spline_patch.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <string>
 #include <vector>
@@ -12,7 +14,17 @@
 namespace frame::cad {
 
 struct QuadSplinePatchParams {
-    u32  targetCells    = 64;    // Desired approximate SplinePatch cell count (6 .. 6000)
+    static constexpr u32 minCells = 6; // The coarsest proxy has twelve triangles.
+    static bool inputFits(u64 vertexCount, u64 indexCount, u64 reservedBytes = 0);
+    static bool validTarget(f64 n) {
+        return n >= minCells && n <= UINT32_MAX && n == std::trunc(n);
+    }
+    static QuadSplinePatchParams forMesh(const CanonicalMesh& mesh, u32 cells) {
+        return {cells, static_cast<f32>(std::clamp(mesh.creaseAngleDeg, 5.0, 175.0)), true,
+                cells <= 200 ? 6u : cells <= 800 ? 5u : cells <= 2500 ? 4u : 3u};
+    }
+
+    u32  targetCells    = 64;    // Approximate. An existing coarser proxy needs no reduction.
     f32  creaseAngleDeg = 40.0f; // Hard crease dihedral threshold (degrees)
     bool organicMode    = true;  // Organic (smooth Gregory/Ferguson) vs CAD mode
     u32  subdiv         = 6;     // Default evaluation subdivision for the resulting SplinePatch

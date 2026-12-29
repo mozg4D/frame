@@ -9,6 +9,7 @@
 #include "scene/viewport_camera.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -78,10 +79,11 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
                                   const std::filesystem::path& sceneBaseDir,
                                   std::string* outError = nullptr);
 
-// File path convenience wrappers (auto-dispatching by extension for .ply/.vtk/.3mf/.svg/.dxf/.step/.gltf/.html)
+// With an in-memory payload the path is a label only. Never read sibling resources for it.
 bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
                          std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
-                         bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);
+                         bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr,
+                         std::optional<std::span<const u8>> payload = std::nullopt);
 bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& scene,
                          std::span<const CanonicalMesh> meshes, f64 sceneToMmScale = 1000.0,
                          std::string* outError = nullptr);

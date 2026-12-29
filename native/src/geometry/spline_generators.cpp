@@ -8,8 +8,10 @@
 
 #include "geometry/cage_resolver.hpp"
 #include "geometry/fast_patch_topology.hpp"
+#include "geometry/spline_authoring.hpp"
 #include "geometry/spline_outline.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/surface_builder.hpp"
 
 #include <algorithm>
 #include <array>
@@ -102,20 +104,6 @@ inline void copyApprox(const SplineCageData& src, u32 srcSeg, SplineCageData& ds
     }
 }
 
-std::string toBase36(u32 v) {
-    static constexpr char kDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
-    if (v == 0u) return "0";
-    char buf[16];
-    int n = 0;
-    while (v > 0u) {
-        buf[n++] = kDigits[v % 36u];
-        v /= 36u;
-    }
-    std::string out(n, '\0');
-    for (int i = 0; i < n; ++i) out[i] = buf[n - 1 - i];
-    return out;
-}
-
 SplineCageData makeEmptyCage(f64 approxAngle = 10.0) {
     SplineCageData c;
     c.version = 4;
@@ -127,7 +115,7 @@ SplineCageData makeEmptyCage(f64 approxAngle = 10.0) {
 u32 addVertex(SplineCageData& c, Vec3d pos) {
     const u32 idx = static_cast<u32>(c.vertices.size());
     SplineVertex v;
-    v.id = "v" + toBase36(c.nextId++);
+    v.id = spline_authoring::nextBase36Id(c.nextId, 'v');
     v.pos = pos;
     c.vertices.push_back(std::move(v));
     return idx;
@@ -136,7 +124,7 @@ u32 addVertex(SplineCageData& c, Vec3d pos) {
 u32 addSequence(SplineCageData& c, bool closed) {
     const u32 idx = static_cast<u32>(c.sequences.size());
     SplineSequence q;
-    q.id = "q" + toBase36(c.nextId++);
+    q.id = spline_authoring::nextBase36Id(c.nextId, 'q');
     q.closed = closed;
     q.first = kInvalidU32;
     c.sequences.push_back(std::move(q));
@@ -146,7 +134,7 @@ u32 addSequence(SplineCageData& c, bool closed) {
 u32 addSegment(SplineCageData& c, u32 seqIdx, u32 a, u32 b, Vec3d ha = {}, Vec3d hb = {}) {
     const u32 idx = static_cast<u32>(c.segments.size());
     SplineSegment s;
-    s.id = "s" + toBase36(c.nextId++);
+    s.id = spline_authoring::nextBase36Id(c.nextId, 's');
     s.a = a;
     s.b = b;
     s.ha = ha;
@@ -170,16 +158,6 @@ inline std::array<Vec3d, 4> segmentCp(const SplineCageData& c, u32 segIdx) {
 
 inline std::array<Vec3d, 4> reverseCp(const std::array<Vec3d, 4>& cp) {
     return {cp[3], cp[2], cp[1], cp[0]};
-}
-
-inline std::pair<std::array<Vec3d, 4>, std::array<Vec3d, 4>> splitCubic3(const std::array<Vec3d, 4>& e, f64 t) {
-    const Vec3d n = mix3(e[0], e[1], t);
-    const Vec3d r = mix3(e[1], e[2], t);
-    const Vec3d s = mix3(e[2], e[3], t);
-    const Vec3d o = mix3(n, r, t);
-    const Vec3d a = mix3(r, s, t);
-    const Vec3d i = mix3(o, a, t);
-    return {{{e[0], n, o, i}}, {{i, a, s, e[3]}}};
 }
 
 inline Vec3d cubicEval3(const std::array<Vec3d, 4>& cp, f64 t) {
@@ -214,45 +192,21 @@ Vec3d surfacePatchTangentVector(const std::array<Vec3d, 4>& c, f64 t) {
     return c[3] - c[0];
 }
 
-// Exact port of index.html Q(data, segId, t) splitting a segment in-place.
-void splitSegmentInPlace(SplineCageData& data, u32 segIdx, f64 t) {
-    const auto cp = segmentCp(data, segIdx);
-    const auto [left, right] = splitCubic3(cp, t);
-    const u32 oldB = data.segments[segIdx].b;
-    const std::string seqId = data.segments[segIdx].sequence;
-    const bool soft = data.segments[segIdx].soft;
-    const bool hasSoft = data.segments[segIdx].hasSoft;
-    const bool boundary = data.segments[segIdx].boundary;
-    const bool hasBoundary = data.segments[segIdx].hasBoundary;
-    const std::optional<f64> approx = data.segments[segIdx].approxAngle;
-
-    const u32 midV = addVertex(data, left[3]);
-    data.segments[segIdx].b = midV;
-    data.segments[segIdx].ha = left[1] - left[0];
-    data.segments[segIdx].hb = left[2] - left[3];
-
-    const u32 newSegIdx = static_cast<u32>(data.segments.size());
-    SplineSegment ns;
-    ns.id = "s" + toBase36(data.nextId++);
-    ns.a = midV;
-    ns.b = oldB;
-    ns.ha = right[1] - right[0];
-    ns.hb = right[2] - right[3];
-    ns.sequence = seqId;
-    ns.hasSoft = hasSoft;
-    ns.soft = soft;
-    ns.hasBoundary = hasBoundary;
-    ns.boundary = boundary;
-    ns.approxAngle = approx;
-    data.segments.push_back(std::move(ns));
-
-    for (auto& q : data.sequences) {
-        if (q.id == seqId) {
-            auto it = std::find(q.segments.begin(), q.segments.end(), segIdx);
-            if (it != q.segments.end()) q.segments.insert(it + 1, newSegIdx);
-            break;
-        }
+// Construction spans can be unsequenced. Keep the cubic parameterization
+// even for hard spans, without inspecting unrelated cells or the whole graph.
+bool splitConstructionSpan(SplineCageData& data, u32 id, f64 t, std::string* error) {
+    const u32 tail = static_cast<u32>(data.segments.size());
+    spline_authoring::SplitPlan plan{data.nextId, 0u};
+    if (!plan.prepare(0u) || plan.append(data, id, t, 1.0, true) == kInvalidU32) {
+        if (error) *error = "Invalid construction span or exhausted spline IDs";
+        return false;
     }
+    for (auto& q : data.sequences) if (q.id == data.segments[id].sequence) {
+        const auto at = std::find(q.segments.begin(), q.segments.end(), id);
+        if (at != q.segments.end()) q.segments.insert(at + 1, tail);
+        break;
+    }
+    return true;
 }
 
 void appendPrefixedCage(SplineCageData& dst, const SplineCageData& src, const std::string& prefix) {
@@ -1347,7 +1301,7 @@ bool composeExtrudeContourCage(const SplineCageData& profile,
                 leftC.reserve(pc.curves.size());
                 rightC.reserve(pc.curves.size());
                 for (const auto& cv : pc.curves) {
-                    const auto [l, r] = splitCubic3(cv, 0.5);
+                    const auto [l, r] = spline_authoring::cubicSplitAt(cv, 0.5);
                     leftC.push_back(l);
                     rightC.push_back(r);
                 }
@@ -2194,7 +2148,7 @@ bool buildLatheCage(const SplineCageData& input,
                     const f64 r = hypot2(p.x, p.z);
                     if (r > bestR) { bestR = r; bestT = t; }
                 }
-                splitSegmentInPlace(profile, i, bestT);
+                if (!splitConstructionSpan(profile, i, bestT, outError)) return false;
             }
         }
     }
@@ -2450,7 +2404,7 @@ bool initSweepAxis(const SplineCageData& src, SweepAxis& out, std::string* outEr
     out.data = src;
     for (const auto& chain : extractGraphChains(out.data)) {
         if (chain.closed && chain.edges.size() == 2u) {
-            for (const auto& e : chain.edges) splitSegmentInPlace(out.data, e.id, 0.5);
+            for (const auto& e : chain.edges) if (!splitConstructionSpan(out.data, e.id, 0.5, outError)) return false;
         }
     }
     out.chains = extractGraphChains(out.data);
@@ -2852,12 +2806,12 @@ bool buildSweepCage(const SplineCageData& left,
         if ((su.empty() && sv.empty()) || pass == 8) break;
         if (!su.empty()) {
             SplineCageData next = U.data;
-            for (u32 id : su) splitSegmentInPlace(next, id, 0.5);
+            for (u32 id : su) if (!splitConstructionSpan(next, id, 0.5, outError)) return false;
             if (!initSweepAxis(next, U, outError)) return false;
         }
         if (!sv.empty()) {
             SplineCageData next = V.data;
-            for (u32 id : sv) splitSegmentInPlace(next, id, 0.5);
+            for (u32 id : sv) if (!splitConstructionSpan(next, id, 0.5, outError)) return false;
             if (!initSweepAxis(next, V, outError)) return false;
         }
     }
@@ -3183,28 +3137,10 @@ Vec3d profileNormal(const SplineCageData& cage) {
     return nc[k] < 0.0 ? -normal : normal;
 }
 
-bool isStraightSegment(Vec3d p0, Vec3d p3, Vec3d ha, Vec3d hb) {
-    const f64 sx = p3.x - p0.x, sy = p3.y - p0.y, sz = p3.z - p0.z;
-    const f64 l2 = sx * sx + sy * sy + sz * sz;
-    if (!(l2 > 0.0 && std::isfinite(l2))) return false;
-    const f64 la = (ha.x * sx + ha.y * sy + ha.z * sz) / l2;
-    const f64 lb = 1.0 + (hb.x * sx + hb.y * sy + hb.z * sz) / l2;
-    if (la < -1e-12 || lb > 1.0 + 1e-12 || la > lb + 1e-12) return false;
-    constexpr f64 u = 128.0 * kEps;
-    const f64 h = u * u * l2;
-    auto collin = [&](Vec3d e) {
-        const f64 cx = sy * e.z - sz * e.y;
-        const f64 cy = sz * e.x - sx * e.z;
-        const f64 cz = sx * e.y - sy * e.x;
-        return cx * cx + cy * cy + cz * cz <= h * std::max(l2, e.x * e.x + e.y * e.y + e.z * e.z);
-    };
-    return collin(ha) && collin(hb);
-}
-
 void stripStraightHandles(SplineCageData& cage) {
     for (auto& seg : cage.segments) {
         if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) continue;
-        if (isStraightSegment(cage.vertices[seg.a].pos, cage.vertices[seg.b].pos, seg.ha, seg.hb)) {
+        if (spline_sampling::isStraightCubic(cage.vertices[seg.a].pos, cage.vertices[seg.b].pos, seg.ha, seg.hb)) {
             seg.ha = {};
             seg.hb = {};
             seg.hasSoft = true;
@@ -3286,115 +3222,15 @@ bool classifySurfaceCell(const SplineCageData& cage,
                          bool planar,
                          GeneratedQuadDescriptor& outQuad) {
     if (loops.size() != 1u || loops[0].size() != 4u) return false;
-    std::array<std::array<Vec3d, 4>, 4> edges{};
-    for (int i = 0; i < 4; ++i) {
-        auto cp = segmentCp(cage, loops[0][i].edge);
-        if (loops[0][i].reversed) cp = reverseCp(cp);
-        edges[i] = cp;
+    surface_builder::ClassifiedQuad quad;
+    for (size_t i = 0; i < 4; ++i) {
+        const auto& ref = loops[0][i];
+        const auto cp = segmentCp(cage, ref.edge);
+        quad.edges[i] = ref.reversed ? reverseCp(cp) : cp;
     }
-    if (planar) {
-        std::array<Vec3d, 4> dirs{};
-        for (int i = 0; i < 4; ++i) dirs[i] = edges[i][3] - edges[i][0];
-        bool straightOk = true;
-        for (int i = 0; i < 4 && straightOk; ++i) {
-            const f64 thresh = std::max(1e-30, lenSq3(dirs[i])) * 1e-10;
-            for (int k = 0; k < 4; ++k) {
-                if (len3(cross(edges[i][k] - edges[i][0], dirs[i])) > thresh) {
-                    straightOk = false;
-                    break;
-                }
-            }
-        }
-        if (!straightOk) return false;
-        std::array<Vec3d, 4> turns{};
-        bool hasNormal = false;
-        Vec3d normal{};
-        for (int i = 0; i < 4; ++i) {
-            turns[i] = cross(dirs[i], dirs[(i + 1) % 4]);
-            if (!hasNormal && len3(turns[i]) > 1e-16) {
-                normal = turns[i];
-                hasNormal = true;
-            }
-        }
-        if (!hasNormal) return false;
-        bool convex = true;
-        for (int i = 0; i < 4; ++i) if (dot(turns[i], normal) <= 0.0) { convex = false; break; }
-        if (!convex) return false;
-        bool allStraight = true;
-        for (int i = 0; i < 4; ++i) {
-            if (!isStraightSegment(edges[i][0], edges[i][3], edges[i][1] - edges[i][0], edges[i][2] - edges[i][3])) {
-                allStraight = false;
-                break;
-            }
-        }
-        if (allStraight) {
-            outQuad = {1, 0, true, {0.0, 0.0, 1.0, 1.0}, true};
-            return true;
-        }
-    }
-    bool translate = true;
-    for (int i = 0; i < 2 && translate; ++i) {
-        const auto& A = edges[i];
-        const auto& B = edges[i + 2];
-        const Vec3d D = B[3] - A[0];
-        const f64 sc = std::max({len3(D), len3(A[3] - A[0]), 1e-30});
-        for (int k = 0; k < 4; ++k) {
-            if (len3((B[3 - k] - A[k]) - D) > sc * 1e-12) { translate = false; break; }
-        }
-    }
-    if (translate) {
-        if (!planar) {
-            bool ok = false;
-            for (int i = 0; i < 2 && !ok; ++i) {
-                const auto& line = edges[i];
-                const Vec3d axis = line[3] - line[0];
-                const f64 l2 = lenSq3(axis);
-                if (l2 < 1e-24) continue;
-                const f64 sl = std::sqrt(l2);
-                bool onLine = true;
-                for (int k = 0; k < 4; ++k) {
-                    const Vec3d rel = line[k] - line[0];
-                    if (len3(rel - axis * (dot(rel, axis) / l2)) > sl * 1e-11) { onLine = false; break; }
-                }
-                if (!onLine) continue;
-                const auto& curve = edges[1 - i];
-                const f64 sc = std::max({len3(curve[3] - curve[0]), sl, 1.0});
-                bool ortho = true;
-                for (int k = 0; k < 4; ++k) {
-                    if (std::abs(dot(curve[k] - curve[0], axis)) > sc * sl * 1e-11) { ortho = false; break; }
-                }
-                if (ortho) ok = true;
-            }
-            if (!ok) return false;
-        }
-        outQuad = {0, 0, false, {}, false};
-        return true;
-    }
-    if (!planar) return false;
-    auto checkLine = [](const std::array<Vec3d, 4>& e, std::array<f64, 4>& w) -> bool {
-        const Vec3d d = e[3] - e[0];
-        const f64 l2 = lenSq3(d);
-        if (l2 <= 1e-24) return false;
-        const f64 sl = std::sqrt(l2);
-        for (int k = 0; k < 4; ++k) w[k] = dot(e[k] - e[0], d) / l2;
-        if (w[1] < -1e-12 || w[2] > 1.0 + 1e-12 || w[2] < w[1]) return false;
-        for (int k = 0; k < 4; ++k) {
-            if (len3((e[k] - e[0]) - d * w[k]) > sl * 1e-10) return false;
-        }
-        return true;
-    };
-    for (int base = 0; base < 2; ++base) {
-        std::array<f64, 4> a{}, b{};
-        if (checkLine(edges[(base + 1) % 4], a) && checkLine(reverseCp(edges[(base + 3) % 4]), b)) {
-            bool match = true;
-            for (int k = 0; k < 4; ++k) if (std::abs(a[k] - b[k]) >= 1e-10) match = false;
-            if (match) {
-                outQuad = {1, static_cast<u8>(base), true, a, false};
-                return true;
-            }
-        }
-    }
-    return false;
+    if (!surface_builder::classifyQuad(quad, planar, len3)) return false;
+    outQuad = {quad.mode, quad.base, quad.hasW, quad.hasW ? quad.w : std::array<f64, 4>{}, quad.flat};
+    return true;
 }
 
 namespace {
@@ -4230,10 +4066,9 @@ bool buildGeneratorCageMeters(const CageGenerator& gen,
     params.kind = sweep ? GeneratorKind::Sweep : lathe ? GeneratorKind::Lathe : GeneratorKind::Extrude;
     params.direct = (outPlanarMeters != nullptr);
     const auto& ep = gen.extrude;
-    const auto fillet = [&](f64 value) { return (value < 0.0 ? ep.bevelSize : value) * 1000.0; };
-    params.extrude.offset = ep.depth * 1000.0;
-    params.extrude.startFillet = fillet(ep.startBevelSize);
-    params.extrude.endFillet = fillet(ep.endBevelSize);
+    params.extrude.offset = ep.offsetMm();
+    params.extrude.startFillet = ep.startMm();
+    params.extrude.endFillet = ep.endMm();
     params.extrude.startCap = ep.capStart;
     params.extrude.endCap = ep.capEnd;
     params.extrude.startRound = ep.startBevelRound;

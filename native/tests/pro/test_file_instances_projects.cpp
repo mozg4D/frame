@@ -888,14 +888,17 @@ void projectWatch(Context& t) {
     t.c.require(!manager.isLocalDirty(root.scene) && !manager.isRootExternalDirty(), "saved root starts clean");
     const auto cursor = manager.latestWatchCursor();
     t.c.expect(manager.pollProjectChanges(root.scene, rootFile) == cursor, "unchanged watcher cursor is stable");
-    const auto immediate = manager.waitForProjectChangeJson(root.scene, rootFile, cursor, 0);
-    t.c.expect(!immediate.empty() && manager.latestWatchCursor() == cursor, "zero-timeout wait is non-mutating");
+    const auto immediate = manager.waitForProjectChange(root.scene, rootFile, cursor, 0);
+    t.c.expect(immediate.isObject() && manager.latestWatchCursor() == cursor, "zero-timeout wait is non-mutating");
     Model replacement; part(replacement, 1); save(t, t.dir / "part.hash", replacement);
     const auto changedCursor = manager.pollProjectChanges(root.scene, rootFile);
     t.c.expect(changedCursor > cursor && !manager.isRootExternalDirty(), "part update is observed independently of root disk version");
-    const auto report = manager.formatProjectChangesJson(root.scene, rootFile);
-    t.c.expect(report.find(root.scene.snapshotEntity(id).guid.toHex()) != std::string::npos &&
-               report.find("\"kind\":\"linked\"") != std::string::npos, "change event identifies the persisted linked object");
+    const auto report = manager.projectChanges(root.scene, rootFile);
+    const auto* change = report.findKey("lastChange");
+    const auto* parts = report.findKey("parts");
+    t.c.expect(parts && parts->arrayVal.size() == 1 &&
+               parts->arrayVal.front().getString("hash") == root.scene.snapshotEntity(id).guid.toHex() &&
+               change && change->getString("kind") == "linked", "change event identifies the persisted linked object");
     // Same sequence as the production scene.file.sync caller: runtime revisions
     // are acknowledged only if the root was clean before synchronization.
     const bool dirtyBeforeSync = manager.isLocalDirty(root.scene);

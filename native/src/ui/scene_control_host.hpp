@@ -101,8 +101,7 @@ public:
 
     // Synchronizes scene authorData / declarative programs / document token into WebView2.
     // Pass `documentChanged = true` on New / Open so existing panels/workers dispose cleanly.
-    void syncDocument(editor::CommandBus& bus,
-                      const SceneStore& scene,
+    void syncDocument(const SceneStore& scene,
                       u64 documentToken,
                       bool documentChanged);
 
@@ -128,8 +127,18 @@ public:
               SceneStore& scene,
               const std::function<void(const std::string& toolName)>& onToolExecuted = nullptr);
 
-    // Executes a managed program command (`status`, `start`, `stop`, `restart`, `invoke`,
-    // `job`, `terminateContext`) inside the WebView2 runtime, pumping incoming AI calls while waiting.
+    // In pipe mode either an input line or a program request wakes the owner.
+    void wakePipe() { pipeWork_.test_and_set(); pipeWork_.notify_one(); }
+    void waitPipe() { pipeWork_.wait(false); pipeWork_.clear(); }
+
+    editor::CommandResult requestCommand(std::string_view op, const editor::CommandArgs& args,
+        editor::CommandBus& bus, SceneStore& scene, u32 timeoutMs,
+        const std::function<void(const std::string&)>& onToolExecuted);
+    editor::CommandResult requestRuntime(const std::string& op, const std::string& argsJson,
+        editor::CommandBus& bus, SceneStore& scene, u32 timeoutMs,
+        const std::function<void(const std::string&)>& onToolExecuted = nullptr);
+
+    // Diagnostic adapters use the same protocol and return wire text.
     bool callRuntimeCommand(const std::string& op,
                             const std::string& argsJson,
                             editor::CommandBus& bus,
@@ -138,14 +147,10 @@ public:
                             u32 timeoutMs = 8000u,
                             const std::function<void(const std::string& toolName)>& onToolExecuted = nullptr);
 
-    // Cached JSON snapshot from the latest status update posted by WebView2.
-    std::string cachedStatusJson() const;
+    editor::CommandResult idleStatus() const;
 
     // Captures a PNG/BMP-compatible RGBA snapshot or evaluates a diagnostic script (for tests).
-    bool waitUntilReady(editor::CommandBus& bus,
-                        SceneStore& scene,
-                        u32 timeoutMs = 10000u,
-                        const std::function<void(const std::string& toolName)>& onToolExecuted = nullptr);
+    bool waitUntilReady(u32 timeoutMs = 10000u);
 
     bool evalDiagnosticJson(const std::string& jsExpr,
                             editor::CommandBus& bus,
@@ -164,17 +169,15 @@ private:
         std::string id;
         std::string kind; // "aiCall" | "aiBatch" | "listTools" | "declWidget" | "fullscreenReq"
         std::string tool;
-        std::string payloadJson;
+        hash::FrameValue payload;
+        u32 isolated = 0;
     };
 
-    struct PendingRuntimeReply {
-        bool        done = false;
-        bool        ok   = false;
-        std::string payloadJson;
-    };
-
+    std::atomic_flag pipeWork_{};
     std::atomic<bool> threadStarted_{false};
     std::atomic<bool> shellReady_{false};
+    std::atomic<u32> eventMask_{0};
+    u64 eventRevision_ = 0;
     std::atomic<bool> windowVisible_{false};
     std::atomic<bool> initFailed_{false};
     std::atomic<bool> stopRequested_{false};
@@ -196,7 +199,6 @@ private:
 
     mutable std::mutex          stateMutex_;
     std::string                 lastError_;
-    std::string                 cachedStatusJson_;
     std::string                 pendingSyncDocJson_;
 
     std::mutex                  toWebMutex_;
@@ -208,7 +210,7 @@ private:
 
     std::mutex                                          replyMutex_;
     std::condition_variable                             replyCv_;
-    std::unordered_map<std::string, PendingRuntimeReply> pendingReplies_;
+    std::unordered_map<std::string, std::optional<editor::CommandResult>> pendingReplies_;
 };
 
 } // namespace frame::ui

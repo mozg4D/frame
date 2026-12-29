@@ -92,7 +92,7 @@ async function cpuFields() {
     assert.deepEqual(fields.write([row(after, value)]), [after]);
     assert.throws(() => fields.write([row(before, value)]), {code: 'CONFLICT'});
     const res = fields.read(unite, 'param:resolution');
-    for (const bad of [-1e100, -1, 7, 8.5, 2049, 1e100]) {
+    for (const bad of [-1e100, -1, 0, 8.5, 32762, 1e100]) {
       assert.throws(() => fields.write([row(after, 8), row(res, bad)]), {code: 'INVALID_ARGUMENT'});
     }
     assert.throws(() => fields.write([row(after, 8), row(res, 1e100), row(before, 0)]),
@@ -226,7 +226,7 @@ async function smoothingCases(call) {
   await history('undo');
   const fresh = await checkSmoothing(call, id, .03);
   await assert.rejects(write(row(initial, 8)), {code: 'CONFLICT'});
-  for (const bad of [-1e100, -1, 7, 8.5, 2049, 1e100]) {
+  for (const bad of [-1e100, -1, 0, 8.5, 32762, 1e100]) {
     await assert.rejects(write(row(fresh, 8), row({...fresh, field: 'param:resolution'}, bad)),
       {code: 'INVALID_ARGUMENT'});
   }
@@ -307,7 +307,7 @@ async function responseBytes(call) {
   await call('fields.write',{writes:[row(limit.items.at(-1),end+'x')]});
   const status = () => call('edit.history',{action:'status'});
   const before = await status();
-  await assert.rejects(read(),{code:'LIMIT_EXCEEDED',message:'Field response exceeds byte budget'});
+  assert.equal(bytes(await read()),262145);
   const after = await status();
   assert.deepEqual([after.undoDepth,after.redoDepth],[before.undoDepth,before.redoDepth]);
   await call('edit.history',{action:'undo'});

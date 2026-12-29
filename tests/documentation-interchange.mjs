@@ -7,7 +7,7 @@ import {repoRoot} from './native-test-harness.mjs';
 import {H} from './hash-codec-fixture.mjs';
 
 assert.ok(process.argv.includes('--headless'),'Run with --headless');
-const limit=1048576, divider='\n\n--- Imported scene documentation ---\n';
+const previousLimit=1048576, divider='\n\n--- Imported scene documentation ---\n';
 const note=(id,prose=id)=>'  α 😀\n\tObject: '+id+'\t\r\nObject: '+prose+' is a sample, not a link.\n  ';
 const save=async call=>{
   const file=await call('scene.saveAs',{name:'documentation.hash',includeData:true,download:false});
@@ -98,13 +98,13 @@ async function replay(host,call,dir){
     const {version}=await set('😀x\nα😀x x');
     const result=await call('docs.search',{query:'😀x'});
     assert.deepEqual(result,{version,matches:[{start:0,end:3},{start:5,end:8}],truncated:false});
-    for(const n of [1000,1001]){
+    for(const n of [1000,1001,4097]){
       const updated=await set('α'.repeat(2*n));
       const r=await call('docs.search',{query:'αα'});
       assert.equal(r.version,updated.version);
-      assert.equal(r.matches.length,1000);
-      assert.equal(r.truncated,n>1000);
-      assert.deepEqual(r.matches.at(-1),{start:1998,end:2000});
+      assert.equal(r.matches.length,n);
+      assert.equal(r.truncated,false);
+      assert.deepEqual(r.matches.at(-1),{start:2*n-2,end:2*n});
     }
   });
   await test('G19-01 blank normalization and no-op',async()=>{
@@ -197,39 +197,30 @@ async function replay(host,call,dir){
     });
   }
   for(const delta of [-1,0,1]){
-    await test('G19-05 merge limit '+delta,async()=>{
+    await test('G19-05 merge near former cap '+delta,async()=>{
       const chunk='β😀';
       await group('Incoming');
       await set(chunk);
       await writeFile(path,await save(call));
       await reset();
-      const keep=await group('Keep'), current='a'.repeat(limit-divider.length-chunk.length+delta);
+      await group('Keep');
+      const current='a'.repeat(previousLimit-divider.length-chunk.length+delta);
       await set(current);
       await group('Redo');
       await history('undo');
-      if(delta>0){
-        const before=await get();
-        await assert.rejects(()=>merge(path));
-        assert.deepEqual(await ids(),[keep]);
-        assert.equal((await get()).version,before.version);
-        await equalText(current);
-        assert.equal((await history('redo')).changed,true);
-        await set('short');
-        await merge(path);
-        await equalText('short'+divider+chunk);
-      } else {
-        await merge(path);
-        assert.equal((await ids()).length,2);
-        await equalText(current+divider+chunk);
-        await history('undo');
-        await equalText(current);
-        await history('redo');
-        await equalText(current+divider+chunk);
-      }
+      await merge(path);
+      assert.equal((await ids()).length,2);
+      await equalText(current+divider+chunk);
+      await history('undo');
+      await equalText(current);
+      await history('redo');
+      await equalText(current+divider+chunk);
+      await open(call,await save(call));
+      await equalText(current+divider+chunk);
     });
   }
-  for(const invalid of [42,'z'.repeat(limit-1)+'😀']){
-    await test('G19-05 invalid open '+(typeof invalid==='number'?'type':'length'),async()=>{
+  for(const invalid of [42,[]]){
+    await test('G19-05 invalid open '+(typeof invalid==='number'?'type':'array'),async()=>{
       const keep=await group('Keep');
       await set('  retained  ');
       const bytes=await save(call);

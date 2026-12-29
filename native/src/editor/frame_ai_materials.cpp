@@ -1,41 +1,152 @@
 #include "frame_ai_internal.hpp"
 #include "scene/scene_store_internal.hpp"
+#include "io/web_io.hpp"
 
 namespace frame::editor::ai_detail {
+
+static void bindMaterialWarnings(CommandResult& result, const char* field,
+                                 std::vector<MaterialDiagnosticWarning> warnings, bool full) {
+    auto& root = result.value->root;
+    reply::field(root, field, reply::array());
+    result.value->bind(root, field, std::move(warnings), [full](const auto& w, auto& row) {
+        row = reply::record({{"id", w.entityHash}, {"name", w.entityName}, {"kind", w.kind},
+            {"tagUid", w.tagUid}, {"surface", w.surface}, {"message", w.message}});
+        if (full) {
+            reply::field(row, "missingKeys", reply::list(w.missingKeys));
+            reply::field(row, "outOfRangeCells", reply::list(w.outOfRangeCells));
+        }
+    });
+}
+
+CommandResult includeMaterialWarnings(CommandResult result, std::vector<MaterialDiagnosticWarning> warnings,
+                                      const CommandArgs& args, bool always) {
+    const auto* strict = CommandBus::getArg<bool>(args, "strictMaterials");
+    if (result.ok && (always || !warnings.empty() || (strict && *strict))) {
+        if (!result.value) result = CommandResult::fields({{"message", result.message}});
+        bindMaterialWarnings(result, "materialWarnings", std::move(warnings), true);
+    }
+    return result;
+}
+
+static CommandResult materialReport(std::vector<MaterialDiagnosticWarning> warnings, std::string_view owner = {},
+                                    size_t objects = 0, size_t tags = 0, size_t surfaces = 0) {
+    auto result = CommandResult::fields({{"ok", warnings.empty()}, {"valid", warnings.empty()}});
+    auto& root = result.value->root;
+    const bool full = owner.empty();
+    if (full) {
+        reply::field(root, "checkedObjects", objects);
+        reply::field(root, "checkedTags", tags);
+        reply::field(root, "checkedSurfaces", surfaces);
+    } else reply::field(root, "id", owner);
+    reply::field(root, "warningCount", warnings.size());
+    bindMaterialWarnings(result, "warnings", std::move(warnings), full);
+    return result;
+}
+
+static auto prepareMorphUndo(SceneStore& scene, EntityId id, std::vector<CanonicalMesh>* meshes,
+                             bool clip = false) {
+    struct MorphSnap {
+        Guid128                       guid{};
+        std::optional<MorphTag>       tag;
+        u32                           meshIdx = kInvalidU32;
+        std::optional<CanonicalMesh>  mesh;
+        std::optional<SplineNodeData> spline;
+        Guid128                       splineOwnerGuid{};
+        std::vector<AnimationTrack>   ownerAnimTracks;
+        TimelineState                 timeline{};
+
+        u64 retainedBytes() const {
+            u64 bytes = sizeof(*this) + store_detail::vectorHeapBytes(ownerAnimTracks);
+            if (mesh) bytes += canonicalMeshHeapBytes(*mesh);
+            if (tag) bytes += morphTagHeapBytes(*tag);
+            if (spline) bytes += store_detail::splineCageHeapBytes(spline->cage);
+            for (const auto& track : ownerAnimTracks) {
+                bytes += store_detail::vectorHeapBytes(track.keys) + store_detail::stringHeapBytes(track.propertyPath);
+            }
+            return bytes;
+        }
+    };
+    auto captureMorphSnap = [&scene, meshes, id]() -> MorphSnap {
+        MorphSnap s{};
+        s.guid = scene.guids()[scene.toDense(id)];
+        if (const auto* cur = scene.morphTag(id)) s.tag = *cur;
+        s.meshIdx = scene.meshIndices()[scene.toDense(id)];
+        if (meshes && s.meshIdx < meshes->size()) s.mesh = (*meshes)[s.meshIdx];
+        const EntityId spSrc = scene.resolveSplineSource(id);
+        const EntityId spOwner = spSrc.isValid() ? spSrc : id;
+        if (spOwner.isValid() && scene.isAlive(spOwner)) {
+            s.splineOwnerGuid = scene.guids()[scene.toDense(spOwner)];
+            if (const auto* sd = scene.splineData(spOwner)) s.spline = *sd;
+        }
+        for (const auto& tr : scene.animation().tracks()) {
+            if (tr.targetGuid == s.guid) s.ownerAnimTracks.push_back(tr);
+        }
+        s.timeline = scene.animation().timeline();
+        return s;
+    };
+    auto restoreMorphSnap = [meshes, clip](SceneStore& self, const MorphSnap& s, bool restoreAnimTracks, bool restoreTimeline) {
+        const EntityId eid = self.findByGuid(s.guid);
+        if (!eid.isValid() || !self.isAlive(eid)) return;
+        if (s.tag) self.ensureMorphTag(eid) = *s.tag;
+        else self.removeMorphTag(eid);
+        if (s.mesh && meshes && s.meshIdx < meshes->size()) {
+            (*meshes)[s.meshIdx] = *s.mesh;
+            self.setMeshIndex(eid, s.meshIdx, (*meshes)[s.meshIdx].sphere);
+        }
+        if (s.spline && s.splineOwnerGuid.isValid()) {
+            const EntityId spOwner = self.findByGuid(s.splineOwnerGuid);
+            if (spOwner.isValid() && self.isAlive(spOwner)) {
+                self.setSplineData(spOwner, *s.spline, false);
+            }
+        }
+        if (restoreAnimTracks) {
+            auto& trks = self.animation().tracksMut();
+            std::erase_if(trks, [&](const AnimationTrack& t) { return t.targetGuid == s.guid; });
+            trks.insert(trks.end(), s.ownerAnimTracks.begin(), s.ownerAnimTracks.end());
+        }
+        if (restoreTimeline) {
+            if (clip) self.animation().timeline().endFrame = s.timeline.endFrame;
+            else self.animation().timeline() = s.timeline;
+        }
+        self.markCadDirty();
+    };
+    MorphSnap before = captureMorphSnap();
+    return [&scene, captureMorphSnap, restoreMorphSnap, before = std::move(before), clip](const std::string& label) mutable {
+        MorphSnap after = captureMorphSnap();
+        const bool animChanged = clip || [&]() {
+            if (before.ownerAnimTracks.size() != after.ownerAnimTracks.size()) return true;
+            for (size_t i = 0u; i < before.ownerAnimTracks.size(); ++i) {
+                if (before.ownerAnimTracks[i].propertyPath != after.ownerAnimTracks[i].propertyPath ||
+                    before.ownerAnimTracks[i].channel != after.ownerAnimTracks[i].channel ||
+                    before.ownerAnimTracks[i].keys.size() != after.ownerAnimTracks[i].keys.size()) return true;
+            }
+            return false;
+        }();
+        const bool tlChanged = (before.timeline.startFrame != after.timeline.startFrame ||
+                                before.timeline.endFrame != after.timeline.endFrame ||
+                                before.timeline.currentFrame != after.timeline.currentFrame ||
+                                before.timeline.loop != after.timeline.loop);
+        HistoryEntry he{};
+        he.label = label;
+        HistoryCustomOp op{};
+        op.approxBytes = before.retainedBytes() + after.retainedBytes();
+        if (before.meshIdx != kInvalidU32) op.meshLeases.push_back(before.meshIdx);
+        if (after.meshIdx != kInvalidU32 && after.meshIdx != before.meshIdx) op.meshLeases.push_back(after.meshIdx);
+        op.sceneUndoFn = [restoreMorphSnap, b = std::move(before), animChanged, tlChanged](SceneStore& self) {
+            restoreMorphSnap(self, b, animChanged, tlChanged);
+        };
+        op.sceneRedoFn = [restoreMorphSnap, a = std::move(after), animChanged, tlChanged](SceneStore& self) {
+            restoreMorphSnap(self, a, animChanged, tlChanged);
+        };
+        he.ops.push_back(std::move(op));
+        scene.commitHistory(std::move(he));
+    };
+}
 
 void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state) {
     auto readDouble = makeReadDouble();
-    auto resolveEntity = makeResolveEntity(scene);
     auto ensureMeshVec = makeEnsureMeshVec(meshes);
-
-    struct TagMatBinding {
-        MaterialFaceTag tag;
-        Guid128         matGuid{};
-    };
-    auto captureTagBindings = [](const SceneStore& sc, const std::vector<MaterialFaceTag>& tags) {
-        std::vector<TagMatBinding> out;
-        out.reserve(tags.size());
-        const auto& mats = sc.materials();
-        for (const auto& t : tags) {
-            Guid128 mg{};
-            if (t.materialId < mats.size()) mg = mats[t.materialId].uid;
-            out.push_back({t, mg});
-        }
-        return out;
-    };
-    auto resolveTagBindings = [](const SceneStore& sc, const std::vector<TagMatBinding>& bindings) {
-        std::vector<MaterialFaceTag> out;
-        out.reserve(bindings.size());
-        for (const auto& b : bindings) {
-            MaterialFaceTag t = b.tag;
-            if (b.matGuid.isValid()) {
-                t.materialId = sc.findMaterialByGuid(b.matGuid);
-            }
-            out.push_back(std::move(t));
-        }
-        return out;
-    };
 
     // =========================================================================
     // 5. Materials & Tags (exact Web canonical schemas)
@@ -43,22 +154,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
     bus.registerCommand(
         {"material.remove", "Remove material tags from an object (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"tag", ArgType::String, false}}},
-        [&scene, meshes, captureTagBindings, resolveTagBindings](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            const u32 slot = scene.toDense(id);
-            const Guid128 ownerGuid = scene.guids()[slot];
-            const u32 beforeBase = scene.materialIds()[slot];
-            const Guid128 beforeBaseGuid = (beforeBase < scene.materials().size()) ? scene.materials()[beforeBase].uid : Guid128{};
-            std::vector<MaterialFaceTag> beforeTags;
-            if (const auto* existing = scene.materialTags(id)) beforeTags = *existing;
-
-            std::vector<MaterialFaceTag> afterTags = beforeTags;
-            u32 afterBase = beforeBase;
+            const auto* beforeTags = scene.materialTags(id);
+            u32 afterBase = scene.materialIds()[scene.toDense(id)];
+            std::vector<MaterialFaceTag> afterTags;
             const std::string* tagArg = CommandBus::getArg<std::string>(args, "tag");
             if (tagArg && !tagArg->empty()) {
                 const auto targetUid = Guid128::fromHex(*tagArg);
                 if (!targetUid) return {false, "Invalid material tag UID: " + *tagArg};
+                if (beforeTags) afterTags = *beforeTags;
                 auto it = std::find_if(afterTags.begin(), afterTags.end(),
                     [&](const MaterialFaceTag& t) { return t.tagUid == *targetUid; });
                 if (it == afterTags.end()) return {false, "Material tag not found: " + *tagArg};
@@ -73,93 +179,13 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     }
                 }
             } else {
-                if (beforeBase == kInvalidU32 && beforeTags.empty()) {
+                if (afterBase == kInvalidU32 && (!beforeTags || beforeTags->empty()))
                     return {true, "No material assignment to remove", id};
-                }
                 afterBase = kInvalidU32;
-                afterTags.clear();
             }
-            const Guid128 afterBaseGuid = (afterBase < scene.materials().size()) ? scene.materials()[afterBase].uid : Guid128{};
-            auto beforeBindings = captureTagBindings(scene, beforeTags);
-            auto afterBindings  = captureTagBindings(scene, afterTags);
-
-            const u32 origMi = scene.meshIndices()[slot];
-            u32 targetMi = origMi;
-            const bool didCow = (meshes && origMi < meshes->size() && isMeshSlotShared(scene, id, origMi));
-            if (didCow) {
-                targetMi = static_cast<u32>(meshes->size());
-                meshes->push_back((*meshes)[origMi]);
-            }
-            // Capture pre-edit direct mesh palette & triMaterialIds so Undo never wipes
-            // imported/Plant/Boolean multi-material meshes without materialTags_ (C-119 / C57-02).
-            std::vector<u16> beforeTriMats;
-            std::vector<Guid128> beforePalGuids;
-            std::vector<u32> beforePalFallback;
-            if (meshes && origMi < meshes->size()) {
-                const auto& cm = (*meshes)[origMi];
-                beforeTriMats = cm.triMaterialIds;
-                beforePalFallback = cm.materialPalette;
-                beforePalGuids.reserve(cm.materialPalette.size());
-                for (u32 pm : cm.materialPalette) {
-                    beforePalGuids.push_back(pm < scene.materials().size() ? scene.materials()[pm].uid : Guid128{});
-                }
-            }
-
-            auto applyMatState = [meshes, ownerGuid, origMi, targetMi, didCow, resolveTagBindings,
-                                  beforeTriMats = std::move(beforeTriMats),
-                                  beforePalGuids = std::move(beforePalGuids),
-                                  beforePalFallback = std::move(beforePalFallback)](
-                SceneStore& self, u32 fallbackBase, const Guid128& baseGuid,
-                const std::vector<TagMatBinding>& bindings, bool isUndoStep) {
-                const EntityId eid = self.findByGuid(ownerGuid);
-                if (!eid.isValid() || !self.isAlive(eid)) return;
-                const u32 baseMat = baseGuid.isValid() ? self.findMaterialByGuid(baseGuid) : fallbackBase;
-                self.setEntityMaterial(eid, baseMat);
-                self.setMaterialTags(eid, resolveTagBindings(self, bindings));
-                auto* liveMeshes = self.canonicalMeshesMut() ? self.canonicalMeshesMut() : meshes;
-                if (liveMeshes) {
-                    const u32 desiredMi = isUndoStep ? origMi : targetMi;
-                    if (didCow && desiredMi < liveMeshes->size()) {
-                        self.setMeshIndex(eid, desiredMi, (*liveMeshes)[desiredMi].sphere);
-                    }
-                    if (!(didCow && isUndoStep)) {
-                        const u32 mIdx = self.meshIndices()[self.toDense(eid)];
-                        if (mIdx < liveMeshes->size()) {
-                            auto& cm = (*liveMeshes)[mIdx];
-                            if (isUndoStep && bindings.empty() && !beforeTriMats.empty() && !beforePalGuids.empty()) {
-                                cm.triMaterialIds = beforeTriMats;
-                                cm.materialPalette.resize(beforePalGuids.size());
-                                for (size_t pi = 0; pi < beforePalGuids.size(); ++pi) {
-                                    const u32 resolved = beforePalGuids[pi].isValid()
-                                        ? self.findMaterialByGuid(beforePalGuids[pi]) : kInvalidU32;
-                                    cm.materialPalette[pi] = (resolved != kInvalidU32)
-                                        ? resolved
-                                        : (pi < beforePalFallback.size() && beforePalFallback[pi] < self.materials().size()
-                                               ? beforePalFallback[pi] : 0u);
-                                }
-                            } else {
-                                cm.triMaterialIds.clear();
-                                cm.materialPalette.clear();
-                                self.applyMaterialTagsToMesh(eid, cm);
-                            }
-                        }
-                    }
-                }
-                self.markMeshPaletteDirty();
-            };
-
-            applyMatState(scene, afterBase, afterBaseGuid, afterBindings, false);
-            HistoryCustomOp op{};
-            op.approxBytes = sizeof(TagMatBinding) * (beforeBindings.size() + afterBindings.size()) + 512u;
-            if (meshes && origMi < meshes->size()) op.meshLeases.push_back(origMi);
-            if (didCow && targetMi != origMi) op.meshLeases.push_back(targetMi);
-            op.sceneUndoFn = [applyMatState, beforeBase, beforeBaseGuid, b = std::move(beforeBindings)](SceneStore& self) {
-                applyMatState(self, beforeBase, beforeBaseGuid, b, true);
-            };
-            op.sceneRedoFn = [applyMatState, afterBase, afterBaseGuid, a = std::move(afterBindings)](SceneStore& self) {
-                applyMatState(self, afterBase, afterBaseGuid, a, false);
-            };
-            scene.commitHistory(HistoryEntry{"Remove Material", {std::move(op)}});
+            HistoryEntry history{"Remove Material", {}};
+            scene.appendMaterialTagEdit(history, id, afterBase, std::move(afterTags), meshes);
+            scene.commitHistory(std::move(history));
             return {true, "Removed material assignment", id};
         });
 
@@ -168,7 +194,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
          {{"id", ArgType::EntityId, true}, {"material", ArgType::String, true},
           {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false},
           {"cells", ArgType::Any, false}, {"surface", ArgType::String, false}, {"surfaces", ArgType::Any, false}}},
-        [&scene, meshes, state, captureTagBindings, resolveTagBindings](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             u32 matId = kInvalidU32;
@@ -194,7 +220,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const u32 slot = scene.toDense(id);
             const u32 mi = scene.meshIndices()[slot];
             const size_t triCount = (meshes && mi < meshes->size()) ? ((*meshes)[mi].indices.size() / 3u) : 0u;
-            const std::vector<std::string> entityCellKeys = scene.patchCellKeysForEntity(id);
+            const PatchCellIndex index((hasCells || useSel) ? scene.patchCellKeysForEntity(id) : std::vector<std::string>{});
+            const auto& entityCellKeys = index.keys;
 
             std::vector<u32> maskFaces;
             std::vector<u32> maskCells;
@@ -219,14 +246,11 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (cj.kind != FrameValue::Kind::Array || cj.arrayVal.empty()) {
                     return {false, "cells must be a non-empty array of cell indices or canonical cell keys"};
                 }
-                std::unordered_map<std::string, u32> keyMap;
-                for (u32 k = 0; k < static_cast<u32>(entityCellKeys.size()); ++k) {
-                    if (!entityCellKeys[k].empty()) keyMap.emplace(entityCellKeys[k], k);
-                }
                 std::unordered_set<u32> seen;
                 for (const auto& el : cj.arrayVal) {
-                    if (el.kind == FrameValue::Kind::Double && std::isfinite(el.dblVal) && std::trunc(el.dblVal) == el.dblVal) {
-                        const i64 ci = static_cast<i64>(el.dblVal);
+                    if ((el.kind == FrameValue::Kind::Int || el.kind == FrameValue::Kind::Double) &&
+                        el.asNumber() >= 0 && el.asNumber() <= UINT32_MAX && std::trunc(el.asNumber()) == el.asNumber()) {
+                        const i64 ci = static_cast<i64>(el.asNumber());
                         if (ci < 0 || static_cast<size_t>(ci) >= entityCellKeys.size()) return {false, "Patch cell index out of range"};
                         const u32 uci = static_cast<u32>(ci);
                         if (seen.insert(uci).second) {
@@ -234,11 +258,11 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             if (!entityCellKeys[uci].empty()) maskCellKeys.push_back(entityCellKeys[uci]);
                         }
                     } else if (el.kind == FrameValue::Kind::String && !el.strVal.empty()) {
-                        auto kit = keyMap.find(el.strVal);
-                        if (kit == keyMap.end()) return {false, "Unknown patch cell key: " + el.strVal};
-                        if (seen.insert(kit->second).second) {
-                            maskCells.push_back(kit->second);
-                            maskCellKeys.push_back(el.strVal);
+                        const u32 ci = index.find(el.strVal);
+                        if (ci == kInvalidU32) return {false, "Unknown or ambiguous patch cell key: " + el.strVal};
+                        if (seen.insert(ci).second) {
+                            maskCells.push_back(ci);
+                            maskCellKeys.push_back(entityCellKeys[ci]);
                         }
                     } else {
                         return {false, "cells elements must be integer cell indices or edge-key strings"};
@@ -307,105 +331,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (maskFaces.empty() && maskCells.empty()) return {false, "No valid selected faces or cells"};
             }
 
-            std::vector<MaterialFaceTag> beforeTags;
-            if (const auto* existing = scene.materialTags(id)) beforeTags = *existing;
-            std::vector<MaterialFaceTag> afterTags = beforeTags;
-            const u32 baseMat = scene.materialIds()[slot];
-            bool hasUnmasked = false;
-            for (const auto& t : afterTags) {
-                if (SceneStore::isUnmaskedMaterialTag(t)) { hasUnmasked = true; break; }
-            }
-            if (!hasUnmasked && baseMat != kInvalidU32 && baseMat < scene.materials().size()) {
-                MaterialFaceTag baseTag{};
-                baseTag.tagUid     = scene.allocateFreshGuid();
-                baseTag.materialId = baseMat;
-                afterTags.insert(afterTags.begin(), std::move(baseTag));
-            }
             MaterialFaceTag newTag{};
-            newTag.tagUid       = scene.allocateFreshGuid();
             newTag.materialId   = matId;
             newTag.faceIndices  = std::move(maskFaces);
             newTag.cellIndices  = std::move(maskCells);
             newTag.cellKeys     = std::move(maskCellKeys);
             newTag.surfaceName  = std::move(surfSingle);
             newTag.surfaceNames = std::move(surfList);
-            if (!newTag.faceIndices.empty() && triCount > 0u) {
-                newTag.authoredFaceMaskBytes = static_cast<u32>((triCount + 7u) / 8u);
-            }
-            afterTags.push_back(std::move(newTag));
-
-            const Guid128 ownerGuid = scene.guids()[slot];
-            auto beforeBindings = captureTagBindings(scene, beforeTags);
-            auto afterBindings  = captureTagBindings(scene, afterTags);
-            const u32 origMi = scene.meshIndices()[slot];
-            u32 targetMi = origMi;
-            const bool didCow = (meshes && origMi < meshes->size() && isMeshSlotShared(scene, id, origMi));
-            if (didCow) {
-                targetMi = static_cast<u32>(meshes->size());
-                meshes->push_back((*meshes)[origMi]);
-            }
-            // Capture pre-edit direct mesh palette & triMaterialIds so Undo never wipes
-            // imported/Plant/Boolean multi-material meshes without materialTags_ (C-119 / C57-01).
-            std::vector<u16> beforeTriMats;
-            std::vector<Guid128> beforePalGuids;
-            std::vector<u32> beforePalFallback;
-            if (meshes && origMi < meshes->size()) {
-                const auto& cm = (*meshes)[origMi];
-                beforeTriMats = cm.triMaterialIds;
-                beforePalFallback = cm.materialPalette;
-                beforePalGuids.reserve(cm.materialPalette.size());
-                for (u32 pm : cm.materialPalette) {
-                    beforePalGuids.push_back(pm < scene.materials().size() ? scene.materials()[pm].uid : Guid128{});
-                }
-            }
-            auto applyTags = [meshes, ownerGuid, origMi, targetMi, didCow, resolveTagBindings,
-                              beforeTriMats = std::move(beforeTriMats),
-                              beforePalGuids = std::move(beforePalGuids),
-                              beforePalFallback = std::move(beforePalFallback)](
-                SceneStore& self, const std::vector<TagMatBinding>& bindings, bool isUndoStep) {
-                const EntityId eid = self.findByGuid(ownerGuid);
-                if (!eid.isValid() || !self.isAlive(eid)) return;
-                self.setMaterialTags(eid, resolveTagBindings(self, bindings));
-                auto* liveMeshes = self.canonicalMeshesMut() ? self.canonicalMeshesMut() : meshes;
-                if (liveMeshes) {
-                    const u32 desiredMi = isUndoStep ? origMi : targetMi;
-                    if (didCow && desiredMi < liveMeshes->size()) {
-                        self.setMeshIndex(eid, desiredMi, (*liveMeshes)[desiredMi].sphere);
-                    }
-                    if (!(didCow && isUndoStep)) {
-                        const u32 mIdx = self.meshIndices()[self.toDense(eid)];
-                        if (mIdx < liveMeshes->size()) {
-                            auto& cm = (*liveMeshes)[mIdx];
-                            if (isUndoStep && bindings.empty() && !beforeTriMats.empty() && !beforePalGuids.empty()) {
-                                cm.triMaterialIds = beforeTriMats;
-                                cm.materialPalette.resize(beforePalGuids.size());
-                                for (size_t pi = 0; pi < beforePalGuids.size(); ++pi) {
-                                    const u32 resolved = beforePalGuids[pi].isValid()
-                                        ? self.findMaterialByGuid(beforePalGuids[pi]) : kInvalidU32;
-                                    cm.materialPalette[pi] = (resolved != kInvalidU32)
-                                        ? resolved
-                                        : (pi < beforePalFallback.size() && beforePalFallback[pi] < self.materials().size()
-                                               ? beforePalFallback[pi] : 0u);
-                                }
-                            } else {
-                                cm.triMaterialIds.clear();
-                                cm.materialPalette.clear();
-                                self.applyMaterialTagsToMesh(eid, cm);
-                            }
-                        }
-                    }
-                }
-                self.markMeshPaletteDirty();
-            };
-
-            applyTags(scene, afterBindings, false);
-            HistoryCustomOp op{};
-            op.approxBytes = sizeof(TagMatBinding) * (beforeBindings.size() + afterBindings.size()) + 512u;
-            if (meshes && origMi < meshes->size()) op.meshLeases.push_back(origMi);
-            if (didCow && targetMi != origMi) op.meshLeases.push_back(targetMi);
-            op.sceneUndoFn = [applyTags, b = std::move(beforeBindings)](SceneStore& self) { applyTags(self, b, true); };
-            op.sceneRedoFn = [applyTags, a = std::move(afterBindings)](SceneStore& self) { applyTags(self, a, false); };
-            scene.commitHistory(HistoryEntry{"Assign Material Mask", {std::move(op)}});
+            if (!scene.assignMaskedMaterialWithUndo(id, std::move(newTag), meshes))
+                return {false, "Invalid material mask or stale patch selection"};
             return {true, "Assigned masked material", id};
         });
 
@@ -422,98 +356,42 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             }
             const u32 sl = scene.toDense(id);
             const std::string hashHex = scene.guids()[sl].toHex();
-            const std::vector<std::string> cellKeys = scene.patchCellKeysForEntity(id);
+            PatchCellIndex index(scene.patchCellKeysForEntity(id));
+            auto& cellKeys = index.keys;
             const u32 mi = scene.meshIndices()[sl];
             const CanonicalMesh* cm = (meshes && mi < meshes->size()) ? &(*meshes)[mi] : nullptr;
 
-            auto emitList = [&]() -> std::string {
-                std::ostringstream oss;
-                oss << "{\"id\":" << jsonEscapeStr(hashHex)
-                    << ",\"cellCount\":" << cellKeys.size()
-                    << ",\"cells\":[";
-                for (size_t ci = 0; ci < cellKeys.size(); ++ci) {
-                    if (ci > 0u) oss << ",";
-                    u32 triFirst = 0u, triCnt = 0u;
-                    if (cm && !cm->triCellIds.empty()) {
-                        bool started = false;
-                        for (u32 ti = 0; ti < static_cast<u32>(cm->triCellIds.size()); ++ti) {
-                            if (cm->triCellIds[ti] == static_cast<u32>(ci)) {
-                                if (!started) { triFirst = ti; started = true; }
-                                ++triCnt;
-                            }
-                        }
-                    }
-                    oss << "{\"index\":" << ci << ",\"key\":" << jsonEscapeStr(cellKeys[ci])
-                        << ",\"triStart\":" << triFirst << ",\"triCount\":" << triCnt << "}";
+            auto emitList = [&]() {
+                struct Span { u32 first = 0, count = 0; };
+                std::vector<Span> spans(cellKeys.size());
+                if (cm) for (u32 ti = 0; ti < cm->triCellIds.size(); ++ti) {
+                    const u32 ci = cm->triCellIds[ti];
+                    if (ci < spans.size() && !spans[ci].count++) spans[ci].first = ti;
                 }
-                oss << "],\"surfaces\":[";
+                auto surfaces = reply::array();
                 if (const auto* defs = scene.namedSurfaces(id)) {
-                    std::unordered_set<std::string> keySet(cellKeys.begin(), cellKeys.end());
-                    auto stripPrefix = [](const std::string& rk) -> std::string {
-                        std::string stripped;
-                        size_t pos = 0;
-                        while (pos <= rk.size()) {
-                            size_t comma = rk.find(',', pos);
-                            std::string_view tok = (comma == std::string::npos) ? std::string_view(rk).substr(pos)
-                                                                                : std::string_view(rk).substr(pos, comma - pos);
-                            if (size_t bar = tok.find('|'); bar != std::string_view::npos) tok = tok.substr(bar + 1u);
-                            if (!stripped.empty()) stripped.push_back(',');
-                            stripped.append(tok);
-                            if (comma == std::string::npos) break;
-                            pos = comma + 1u;
-                        }
-                        return stripped;
-                    };
-                    for (size_t si = 0; si < defs->size(); ++si) {
-                        if (si > 0u) oss << ",";
-                        const auto& d = (*defs)[si];
+                    for (const auto& d : *defs) {
                         std::vector<std::string> unres;
-                        u32 resCount = 0u;
-                        if (!d.cellKeys.empty() && !cellKeys.empty()) {
-                            for (const auto& k : d.cellKeys) {
-                                if (keySet.contains(k) || keySet.contains(stripPrefix(k))) ++resCount;
-                                else unres.push_back(k);
-                            }
-                        } else {
-                            for (u32 ci : d.cellIndices) {
-                                if (ci < cellKeys.size()) ++resCount;
-                            }
-                        }
-                        oss << "{\"name\":" << jsonEscapeStr(d.name) << ",\"cells\":[";
-                        for (size_t k = 0; k < d.cellIndices.size(); ++k) { if (k > 0u) oss << ","; oss << d.cellIndices[k]; }
-                        oss << "],\"cellKeys\":[";
-                        for (size_t k = 0; k < d.cellKeys.size(); ++k) { if (k > 0u) oss << ","; oss << jsonEscapeStr(d.cellKeys[k]); }
-                        oss << "],\"resolvedCount\":" << resCount << ",\"unresolvedKeys\":[";
-                        for (size_t k = 0; k < unres.size(); ++k) { if (k > 0u) oss << ","; oss << jsonEscapeStr(unres[k]); }
-                        oss << "],\"valid\":" << (unres.empty() ? "true" : "false") << "}";
+                        std::vector<u32> resolved, bad;
+                        MaterialFaceTag tag;
+                        tag.surfaceName = d.name;
+                        scene.resolveMaterialTagCells(id, tag, resolved, nullptr, &unres, &bad, &index);
+                        reply::item(surfaces, reply::record({{"name", d.name}, {"cells", reply::list(d.cellIndices)},
+                            {"cellKeys", reply::list(d.cellKeys)}, {"resolvedCount", resolved.size()},
+                            {"unresolvedKeys", reply::list(unres)}, {"valid", unres.empty() && bad.empty()}}));
                     }
                 }
-                oss << "]}";
-                return oss.str();
+                auto result = CommandResult::fields({{"id", hashHex}, {"cellCount", cellKeys.size()},
+                    {"cells", reply::array()}, {"surfaces", std::move(surfaces)}});
+                const size_t count = spans.size();
+                result.value->view("cells", count, [keys = std::move(cellKeys), spans = std::move(spans)](size_t i, auto& row) {
+                    row = reply::record({{"index", i}, {"key", keys[i]}, {"triStart", spans[i].first}, {"triCount", spans[i].count}});
+                });
+                return result;
             };
 
-            if (action == "list") return {true, emitList()};
-
-            if (action == "validate") {
-                const auto warns = scene.validateMaterials(meshes, id);
-                std::ostringstream oss;
-                oss << "{\"ok\":" << (warns.empty() ? "true" : "false")
-                    << ",\"valid\":" << (warns.empty() ? "true" : "false")
-                    << ",\"id\":" << jsonEscapeStr(hashHex)
-                    << ",\"warningCount\":" << warns.size() << ",\"warnings\":[";
-                for (size_t i = 0; i < warns.size(); ++i) {
-                    if (i > 0u) oss << ",";
-                    const auto& w = warns[i];
-                    oss << "{\"id\":" << jsonEscapeStr(w.entityHash)
-                        << ",\"name\":" << jsonEscapeStr(w.entityName)
-                        << ",\"kind\":" << jsonEscapeStr(w.kind)
-                        << ",\"tagUid\":" << jsonEscapeStr(w.tagUid)
-                        << ",\"surface\":" << jsonEscapeStr(w.surface)
-                        << ",\"message\":" << jsonEscapeStr(w.message) << "}";
-                }
-                oss << "]}";
-                return {true, oss.str()};
-            }
+            if (action == "list") return emitList();
+            if (action == "validate") return materialReport(scene.validateMaterials(meshes, id), hashHex);
 
             const std::string* nameP = CommandBus::getArg<std::string>(args, "name");
             if (!nameP || nameP->empty()) return {false, "name is required for action '" + action + "'"};
@@ -532,10 +410,6 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 def.name = *nameP;
                 const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
                 const ValueArgument cellsStr{args, "cells"};
-                std::unordered_map<std::string, u32> keyMap;
-                for (u32 k = 0; k < static_cast<u32>(cellKeys.size()); ++k) {
-                    if (!cellKeys[k].empty()) keyMap.emplace(cellKeys[k], k);
-                }
                 std::unordered_set<u32> seen;
                 if (cellsStr) {
                     const auto& cj = cellsStr.value();
@@ -543,8 +417,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         return {false, "cells must be a non-empty array of cell indices or cell keys"};
                     }
                     for (const auto& el : cj.arrayVal) {
-                        if (el.kind == FrameValue::Kind::Double && std::isfinite(el.dblVal) && std::trunc(el.dblVal) == el.dblVal) {
-                            const i64 ci = static_cast<i64>(el.dblVal);
+                        if ((el.kind == FrameValue::Kind::Int || el.kind == FrameValue::Kind::Double) &&
+                        el.asNumber() >= 0 && el.asNumber() <= UINT32_MAX && std::trunc(el.asNumber()) == el.asNumber()) {
+                            const i64 ci = static_cast<i64>(el.asNumber());
                             if (ci < 0 || static_cast<size_t>(ci) >= cellKeys.size()) return {false, "Cell index out of range"};
                             const u32 uci = static_cast<u32>(ci);
                             if (seen.insert(uci).second) {
@@ -552,11 +427,11 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                                 if (!cellKeys[uci].empty()) def.cellKeys.push_back(cellKeys[uci]);
                             }
                         } else if (el.kind == FrameValue::Kind::String && !el.strVal.empty()) {
-                            auto it = keyMap.find(el.strVal);
-                            if (it == keyMap.end()) return {false, "Unknown cell key: " + el.strVal};
-                            if (seen.insert(it->second).second) {
-                                def.cellIndices.push_back(it->second);
-                                def.cellKeys.push_back(el.strVal);
+                            const u32 ci = index.find(el.strVal);
+                            if (ci == kInvalidU32) return {false, "Unknown or ambiguous cell key: " + el.strVal};
+                            if (seen.insert(ci).second) {
+                                def.cellIndices.push_back(ci);
+                                def.cellKeys.push_back(cellKeys[ci]);
                             }
                         } else {
                             return {false, "cells elements must be integer indices or edge-key strings"};
@@ -596,7 +471,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 meshes->push_back((*meshes)[origMi]);
             }
             // Preserve direct multi-material mesh palettes when no materialTags_ exist (C-130 / C63-01).
-            std::vector<u16> beforeTriMats;
+            FaceMaterialSlots beforeTriMats;
             std::vector<Guid128> beforePalGuids;
             std::vector<u32> beforePalFallback;
             if (meshes && origMi < meshes->size()) {
@@ -656,7 +531,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             op.sceneUndoFn = [applySurfs, b = std::move(before)](SceneStore& self) { applySurfs(self, b, true); };
             op.sceneRedoFn = [applySurfs, a = std::move(after)](SceneStore& self) { applySurfs(self, a, false); };
             scene.commitHistory(HistoryEntry{"Edit Named Surfaces", {std::move(op)}});
-            return {true, emitList()};
+            return emitList();
         });
 
     bus.registerCommand(
@@ -668,8 +543,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (!scene.isAlive(*idp)) return {false, "Entity not alive"};
                 filter = *idp;
             }
-            const auto warns = scene.validateMaterials(meshes, filter);
-            u32 checkedObjects = 0u, checkedTags = 0u, checkedSurfaces = 0u;
+            size_t checkedObjects = 0, checkedTags = 0, checkedSurfaces = 0;
             for (u32 i = 0; i < scene.count(); ++i) {
                 const EntityId eid = scene.entityIds()[i];
                 if (filter.isValid() && eid != filter) continue;
@@ -677,31 +551,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (const auto* tags = scene.materialTags(eid)) checkedTags += static_cast<u32>(tags->size());
                 if (const auto* ns = scene.namedSurfaces(eid)) checkedSurfaces += static_cast<u32>(ns->size());
             }
-            std::ostringstream oss;
-            oss << "{\"ok\":" << (warns.empty() ? "true" : "false")
-                << ",\"valid\":" << (warns.empty() ? "true" : "false")
-                << ",\"checkedObjects\":" << checkedObjects
-                << ",\"checkedTags\":" << checkedTags
-                << ",\"checkedSurfaces\":" << checkedSurfaces
-                << ",\"warningCount\":" << warns.size()
-                << ",\"warnings\":[";
-            for (size_t i = 0; i < warns.size(); ++i) {
-                if (i > 0u) oss << ",";
-                const auto& w = warns[i];
-                oss << "{\"id\":" << jsonEscapeStr(w.entityHash)
-                    << ",\"name\":" << jsonEscapeStr(w.entityName)
-                    << ",\"kind\":" << jsonEscapeStr(w.kind)
-                    << ",\"tagUid\":" << jsonEscapeStr(w.tagUid)
-                    << ",\"surface\":" << jsonEscapeStr(w.surface)
-                    << ",\"message\":" << jsonEscapeStr(w.message)
-                    << ",\"missingKeys\":[";
-                for (size_t k = 0; k < w.missingKeys.size(); ++k) { if (k > 0u) oss << ","; oss << jsonEscapeStr(w.missingKeys[k]); }
-                oss << "],\"outOfRangeCells\":[";
-                for (size_t k = 0; k < w.outOfRangeCells.size(); ++k) { if (k > 0u) oss << ","; oss << w.outOfRangeCells[k]; }
-                oss << "]}";
-            }
-            oss << "]}";
-            return {true, oss.str()};
+            return materialReport(scene.validateMaterials(meshes, filter), {}, checkedObjects, checkedTags, checkedSurfaces);
         });
 
     bus.registerCommand(
@@ -818,8 +668,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 return applyTextureBinding(aid);
             }
             const auto& m = scene.materials()[mid];
-            return {true, "{\"materialId\":" + std::to_string(mid) + ",\"slot\":" + jsonEscapeStr(slotS) +
-                          ",\"assetId\":" + std::to_string(m.mapAssets[slot]) + "}"};
+            return CommandResult::fields({{"materialId", mid}, {"slot", slotS}, {"assetId", m.mapAssets[slot]}});
         });
 
     bus.registerCommand(
@@ -833,11 +682,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (const auto* cts = scene.curvatureTags(eid)) curvCnt += static_cast<u32>(cts->size());
                 matCnt += static_cast<u32>(scene.collectEntityMaterialChips(eid).size());
             }
-            std::ostringstream oss;
-            oss << "{\"kinds\":[\"morph\",\"physics\",\"curvature\",\"material\"],"
-                << "\"morph\":" << morphCnt << ",\"physics\":" << physCnt
-                << ",\"curvature\":" << curvCnt << ",\"material\":" << matCnt << "}";
-            return {true, oss.str()};
+            return CommandResult::fields({{"kinds", reply::list(std::array{"morph", "physics", "curvature", "material"})},
+                {"morph", morphCnt}, {"physics", physCnt}, {"curvature", curvCnt}, {"material", matCnt}});
         });
 
     bus.registerCommand(
@@ -847,32 +693,28 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "ids must not be empty"};
             const std::string k = toLowerCopy(*CommandBus::getArg<std::string>(args, "kind"));
-            std::ostringstream oss;
-            oss << "{\"kind\":" << jsonEscapeStr(k) << ",\"items\":[";
-            for (size_t i = 0; i < ids.size(); ++i) {
-                const EntityId id = ids[i];
-                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-                if (i > 0) oss << ",";
-                oss << "{\"id\":" << id.raw;
+            if (k != "morph" && k != "physics" && k != "curvature") return {false, "Unknown tag kind: " + k};
+            for (auto id : ids) if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            auto result = CommandResult::fields({{"kind", k}, {"items", reply::array()}}, ids[0]);
+            result.value->bind(result.value->root, "items", ids, [&scene, k](EntityId id, auto& item) {
                 if (k == "morph") {
-                    const auto* mt = scene.morphTag(id);
-                    oss << ",\"present\":" << (mt ? "true" : "false");
-                    if (mt) oss << ",\"enabled\":" << (mt->enabled ? "true" : "false") << ",\"poses\":" << mt->poses.size();
+                    if (const auto* t = scene.morphTag(id)) {
+                        item = reply::record({{"id", id.raw}, {"present", true}, {"enabled", t->enabled}, {"poses", t->poses.size()}});
+                        return;
+                    }
                 } else if (k == "physics") {
-                    const auto* pt = scene.physicsTag(id);
-                    oss << ",\"present\":" << (pt ? "true" : "false");
-                    if (pt) oss << ",\"enabled\":" << (pt->enabled ? "true" : "false") << ",\"damping\":" << pt->damping;
-                } else if (k == "curvature") {
-                    const auto* cts = scene.curvatureTags(id);
-                    oss << ",\"present\":" << (cts && !cts->empty() ? "true" : "false");
-                    if (cts && !cts->empty()) oss << ",\"angleDeg\":" << (*cts)[0].angleDeg << ",\"retopology\":" << ((*cts)[0].retopology ? "true" : "false");
-                } else {
-                    return {false, "Unknown tag kind: " + k};
+                    if (const auto* t = scene.physicsTag(id)) {
+                        item = reply::record({{"id", id.raw}, {"present", true}, {"enabled", t->enabled}, {"damping", t->damping}});
+                        return;
+                    }
+                } else if (const auto* t = scene.curvatureTags(id); t && !t->empty()) {
+                    item = reply::record({{"id", id.raw}, {"present", true},
+                        {"angleDeg", t->front().angleDeg}, {"retopology", t->front().retopology}});
+                    return;
                 }
-                oss << "}";
-            }
-            oss << "]}";
-            return {true, oss.str(), ids[0]};
+                item = reply::record({{"id", id.raw}, {"present", false}});
+            });
+            return result;
         });
 
     bus.registerCommand(
@@ -924,8 +766,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         }
                     }
                     if (const FrameValue* iv = pObj.findKey("substeps")) {
-                        if (iv->kind != FrameValue::Kind::Double || !std::isfinite(iv->dblVal) || iv->dblVal < 1.0) {
-                            return {false, "substeps must be a finite number >= 1"};
+                        if (!SplinePhysicsTag::validSubsteps(iv->asNumber(0))) {
+                            return {false, "substeps must be a positive uint32"};
                         }
                     }
                     if (const FrameValue* gv = pObj.findKey("gravity")) {
@@ -940,17 +782,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     }
                 } else if (k == "curvature") {
                     if (const FrameValue* sv = pObj.findKey("smooth")) {
-                        if (sv->kind != FrameValue::Kind::Double || !std::isfinite(sv->dblVal) || sv->dblVal < 0.0) {
+                        if (sv->kind != FrameValue::Kind::Double || !CurvatureTag::validDistance(sv->dblVal, 0.001)) {
                             return {false, "smooth must be non-negative"};
                         }
                     }
                     if (const FrameValue* av = pObj.findKey("angle")) {
-                        if (av->kind != FrameValue::Kind::Double || !std::isfinite(av->dblVal) || av->dblVal <= 0.0) {
-                            return {false, "angle must be a positive finite number"};
+                        if (av->kind != FrameValue::Kind::Double || !CurvatureTag::validAngle(av->dblVal)) {
+                            return {false, "angle must be greater than zero and at most 180 degrees"};
                         }
                     }
                     if (const FrameValue* dv = pObj.findKey("deviation")) {
-                        if (dv->kind != FrameValue::Kind::Double || !std::isfinite(dv->dblVal) || dv->dblVal < 0.0) {
+                        if (dv->kind != FrameValue::Kind::Double || !CurvatureTag::validDistance(dv->dblVal, 0.001)) {
                             return {false, "deviation must be non-negative"};
                         }
                     }
@@ -1063,8 +905,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             pt.vertexMass = mv->dblVal;
                             if (const auto* data = scene.splineData(scene.resolveSplineSource(id))) pt.syncNamedMasses(data->cage);
                         }
-                        if (const FrameValue* iv = pObj.findKey("substeps"); iv && iv->kind == FrameValue::Kind::Double && std::isfinite(iv->dblVal)) {
-                            pt.iterations = static_cast<u32>(std::clamp(std::round(iv->dblVal), 1.0, 32.0));
+                        if (const FrameValue* iv = pObj.findKey("substeps")) {
+                            pt.iterations = static_cast<u32>(iv->asNumber(0));
                         }
                         if (const FrameValue* gv = pObj.findKey("gravity"); gv && gv->kind == FrameValue::Kind::Array && gv->arrayVal.size() == 3u &&
                             gv->arrayVal[0].kind == FrameValue::Kind::Double && gv->arrayVal[1].kind == FrameValue::Kind::Double && gv->arrayVal[2].kind == FrameValue::Kind::Double &&
@@ -1087,13 +929,13 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     ct.retopology = en;
                     if (hasParams) {
                         if (const FrameValue* av = pObj.findKey("angle"); av && av->kind == FrameValue::Kind::Double) {
-                            ct.angleDeg = std::clamp(av->dblVal, 1.0, 60.0);
+                            ct.angleDeg = av->dblVal;
                         }
                         if (const FrameValue* sv = pObj.findKey("smooth"); sv && sv->kind == FrameValue::Kind::Double) {
-                            ct.smooth = std::max(0.0, sv->dblVal * 0.001);
+                            ct.smooth = sv->dblVal * 0.001;
                         }
                         if (const FrameValue* dv = pObj.findKey("deviation"); dv && dv->kind == FrameValue::Kind::Double) {
-                            ct.deviation = std::max(0.0, dv->dblVal * 0.001);
+                            ct.deviation = dv->dblVal * 0.001;
                         }
                         if (const FrameValue* mv = pObj.findKey("mode"); mv && mv->kind == FrameValue::Kind::String) {
                             ct.mode = (toLowerCopy(mv->strVal) == "gaussian") ? CurvatureMode::Gaussian : CurvatureMode::Bend;
@@ -1145,161 +987,65 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const std::string act = toLowerCopy(*CommandBus::getArg<std::string>(args, "action"));
 
-            auto formatTagJson = [](const MorphTag& mt) -> std::string {
-                std::ostringstream oss;
-                oss.precision(15);
-                const char* modeStr = (mt.mode == MorphMode::Solve) ? "Solve" : (mt.mode == MorphMode::Edit ? "Edit" : "Modelling");
-                oss << "{\"uid\":" << jsonEscapeStr(mt.uid)
-                    << ",\"kind\":\"morph\""
-                    << ",\"domain\":" << jsonEscapeStr(mt.isSplineDomain ? "spline" : "polygon")
-                    << ",\"active\":" << (mt.activePoseId.empty() ? "null" : jsonEscapeStr(mt.activePoseId))
-                    << ",\"params\":{\"mode\":" << jsonEscapeStr(modeStr);
-                for (const auto& p : mt.poses) {
-                    oss << "," << jsonEscapeStr(p.name) << ":" << p.weight;
+            const auto* reference = CommandBus::getArg<bool>(args, "reference");
+            auto tagResult = [id, showReference = reference && *reference](const MorphTag& mt, bool inspect = false, reply::Value solve = {}) {
+                const char* mode = mt.mode == MorphMode::Solve ? "Solve" : (mt.mode == MorphMode::Edit ? "Edit" : "Modelling");
+                const char* domain = mt.isSplineDomain ? "spline" : "polygon";
+                auto params = reply::object(mt.poses.size() + 1);
+                reply::field(params, "mode", mode);
+                for (const auto& p : mt.poses) reply::field(params, p.name, p.weight);
+                auto tag = reply::record({{"uid", mt.uid}, {"kind", "morph"}, {"domain", domain},
+                    {"active", mt.activePoseId.empty() ? nullptr : mt.activePoseId.c_str()},
+                    {"params", std::move(params)}, {"poses", reply::array()}});
+                auto result = inspect ? CommandResult::fields({{"present", true}, {"enabled", mt.enabled},
+                    {"domain", domain}, {"mode", mode}, {"hasReference", !mt.restCage.vertices.empty() || !mt.restPositions.empty()},
+                    {"tag", std::move(tag)}, {"poses", reply::array()}}, id)
+                    : CommandResult::fields({{"tag", std::move(tag)}}, id);
+                auto& data = *result.value;
+                if (solve.kind == reply::Kind::Object) reply::field(data.root, "result", std::move(solve));
+                if (inspect && showReference) {
+                    if (mt.isSplineDomain) {
+                        bindSplineReply(result, "reference", std::shared_ptr<const SplineCageData>(
+                            std::shared_ptr<const SplineCageData>{}, &mt.restCage), true);
+                    } else {
+                        const auto ref = std::make_shared<const morph_math::ReferenceData>(mt.buildReferenceData());
+                        const auto& body = reply::field(data.root, "reference", reply::record({
+                            {"vertices", reply::object()}, {"segments", reply::object()}, {"freeHandles", reply::object()}}));
+                        data.view(body, "vertices", ref->vertices.size(), [ref](size_t i, auto& row) {
+                            row = reply::xyz(splineMillimetres(ref->vertices[i].second));
+                        }, [ref](size_t i) { return ref->vertices[i].first; });
+                        data.view(body, "segments", ref->segments.size(), [ref](size_t i, auto& row) {
+                            const auto& seg = ref->segments[i];
+                            row = reply::record({{"id", seg.id}, {"a", seg.a}, {"b", seg.b},
+                                {"ha", reply::xyz(seg.ha)}, {"hb", reply::xyz(seg.hb)}});
+                        }, [ref](size_t i) { return ref->segments[i].id; });
+                    }
                 }
-                oss << "},\"poses\":[";
-                for (size_t i = 0; i < mt.poses.size(); ++i) {
+                data.view(*data.root.findKey("tag"), "poses", mt.poses.size(), [&mt](size_t i, auto& row) {
                     const auto& p = mt.poses[i];
-                    if (i > 0u) oss << ",";
-                    const char* interpStr = (p.interp == MorphInterp::Arc) ? "Arc" : (p.interp == MorphInterp::Spline ? "Spline" : "Linear");
-                    oss << "{\"id\":" << jsonEscapeStr(p.id)
-                        << ",\"name\":" << jsonEscapeStr(p.name)
-                        << ",\"weight\":" << p.weight
-                        << ",\"min\":" << p.minWeight
-                        << ",\"max\":" << p.maxWeight
-                        << ",\"interpolation\":" << jsonEscapeStr(interpStr)
-                        << ",\"nativeCurves\":" << (p.nativeCurves ? "true" : "false")
-                        << ",\"keyCount\":" << p.keys.size()
-                        << ",\"deltaCount\":" << (p.deltas.size() + p.handleDeltas.size())
-                        << ",\"groupCount\":" << p.transformGroups.size()
-                        << "}";
-                }
-                oss << "]}";
-                return oss.str();
+                    const char* interp = p.interp == MorphInterp::Arc ? "Arc" : (p.interp == MorphInterp::Spline ? "Spline" : "Linear");
+                    row = reply::record({{"id", p.id}, {"name", p.name}, {"weight", p.weight}, {"min", p.minWeight},
+                        {"max", p.maxWeight}, {"interpolation", interp}, {"nativeCurves", p.nativeCurves},
+                        {"keyCount", p.keys.size()}, {"deltaCount", p.deltas.size() + p.handleDeltas.size()},
+                        {"groupCount", p.transformGroups.size()}});
+                });
+                if (inspect) data.view("poses", mt.poses.size(), [&mt](size_t i, auto& row) {
+                    const auto& p = mt.poses[i];
+                    row = reply::record({{"id", p.id}, {"name", p.name}, {"weight", p.weight}});
+                });
+                return result;
             };
 
             if (act == "inspect") {
                 const auto* mt = scene.morphTag(id);
-                if (!mt) return {true, "{\"present\":false,\"poses\":[]}", id};
-                std::ostringstream oss;
-                oss.precision(15);
-                oss << "{\"present\":true,\"enabled\":" << (mt->enabled ? "true" : "false")
-                    << ",\"domain\":" << jsonEscapeStr(mt->isSplineDomain ? "spline" : "polygon")
-                    << ",\"mode\":" << jsonEscapeStr(mt->mode == MorphMode::Solve ? "Solve" : (mt->mode == MorphMode::Edit ? "Edit" : "Modelling"))
-                    << ",\"hasReference\":" << ((!mt->restCage.vertices.empty() || !mt->restPositions.empty()) ? "true" : "false")
-                    << ",\"tag\":" << formatTagJson(*mt)
-                    << ",\"poses\":[";
-                for (size_t i = 0; i < mt->poses.size(); ++i) {
-                    if (i > 0) oss << ",";
-                    oss << "{\"id\":" << jsonEscapeStr(mt->poses[i].id)
-                        << ",\"name\":" << jsonEscapeStr(mt->poses[i].name)
-                        << ",\"weight\":" << mt->poses[i].weight << "}";
-                }
-                oss << "]}";
-                return {true, oss.str(), id};
+                if (!mt) return CommandResult::fields({{"present", false}, {"poses", reply::array()}}, id);
+                return tagResult(*mt, true);
             }
 
-            struct MorphSnap {
-                Guid128                       guid{};
-                std::optional<MorphTag>       tag;
-                u32                           meshIdx = kInvalidU32;
-                std::optional<CanonicalMesh>  mesh;
-                std::optional<SplineNodeData> spline;
-                Guid128                       splineOwnerGuid{};
-                std::vector<AnimationTrack>   ownerAnimTracks;
-                TimelineState                 timeline{};
-
-                u64 retainedBytes() const {
-                    u64 bytes = sizeof(*this) + store_detail::vectorHeapBytes(ownerAnimTracks);
-                    if (mesh) bytes += canonicalMeshHeapBytes(*mesh);
-                    if (tag) bytes += morphTagHeapBytes(*tag);
-                    if (spline) bytes += store_detail::splineCageHeapBytes(spline->cage);
-                    for (const auto& track : ownerAnimTracks) {
-                        bytes += store_detail::vectorHeapBytes(track.keys) + store_detail::stringHeapBytes(track.propertyPath);
-                    }
-                    return bytes;
-                }
-            };
-            auto captureMorphSnap = [&]() -> MorphSnap {
-                MorphSnap s{};
-                s.guid = scene.guids()[scene.toDense(id)];
-                if (const auto* cur = scene.morphTag(id)) s.tag = *cur;
-                s.meshIdx = scene.meshIndices()[scene.toDense(id)];
-                if (meshes && s.meshIdx < meshes->size()) s.mesh = (*meshes)[s.meshIdx];
-                const EntityId spSrc = scene.resolveSplineSource(id);
-                const EntityId spOwner = spSrc.isValid() ? spSrc : id;
-                if (spOwner.isValid() && scene.isAlive(spOwner)) {
-                    s.splineOwnerGuid = scene.guids()[scene.toDense(spOwner)];
-                    if (const auto* sd = scene.splineData(spOwner)) s.spline = *sd;
-                }
-                for (const auto& tr : scene.animation().tracks()) {
-                    if (tr.targetGuid == s.guid) s.ownerAnimTracks.push_back(tr);
-                }
-                s.timeline = scene.animation().timeline();
-                return s;
-            };
-            auto restoreMorphSnap = [meshes](SceneStore& self, const MorphSnap& s, bool restoreAnimTracks, bool restoreTimeline) {
-                const EntityId eid = self.findByGuid(s.guid);
-                if (!eid.isValid() || !self.isAlive(eid)) return;
-                if (s.tag) self.ensureMorphTag(eid) = *s.tag;
-                else self.removeMorphTag(eid);
-                if (s.mesh && meshes && s.meshIdx < meshes->size()) {
-                    (*meshes)[s.meshIdx] = *s.mesh;
-                    self.setMeshIndex(eid, s.meshIdx, (*meshes)[s.meshIdx].sphere);
-                }
-                if (s.spline && s.splineOwnerGuid.isValid()) {
-                    const EntityId spOwner = self.findByGuid(s.splineOwnerGuid);
-                    if (spOwner.isValid() && self.isAlive(spOwner)) {
-                        self.setSplineData(spOwner, *s.spline, false);
-                    }
-                }
-                if (restoreAnimTracks) {
-                    auto& trks = self.animation().tracksMut();
-                    std::erase_if(trks, [&](const AnimationTrack& t) { return t.targetGuid == s.guid; });
-                    trks.insert(trks.end(), s.ownerAnimTracks.begin(), s.ownerAnimTracks.end());
-                }
-                if (restoreTimeline) {
-                    self.animation().timeline() = s.timeline;
-                }
-                self.markCadDirty();
-            };
-            MorphSnap before = captureMorphSnap();
-            auto commitMorphUndo = [&](const std::string& label) {
-                MorphSnap after = captureMorphSnap();
-                const bool animChanged = [&]() {
-                    if (before.ownerAnimTracks.size() != after.ownerAnimTracks.size()) return true;
-                    for (size_t i = 0u; i < before.ownerAnimTracks.size(); ++i) {
-                        if (before.ownerAnimTracks[i].propertyPath != after.ownerAnimTracks[i].propertyPath ||
-                            before.ownerAnimTracks[i].channel != after.ownerAnimTracks[i].channel ||
-                            before.ownerAnimTracks[i].keys.size() != after.ownerAnimTracks[i].keys.size()) return true;
-                    }
-                    return false;
-                }();
-                const bool tlChanged = (before.timeline.startFrame != after.timeline.startFrame ||
-                                        before.timeline.endFrame != after.timeline.endFrame ||
-                                        before.timeline.currentFrame != after.timeline.currentFrame ||
-                                        before.timeline.loop != after.timeline.loop);
-                HistoryEntry he{};
-                he.label = label;
-                HistoryCustomOp op{};
-                op.approxBytes = before.retainedBytes() + after.retainedBytes();
-                if (before.meshIdx != kInvalidU32) op.meshLeases.push_back(before.meshIdx);
-                if (after.meshIdx != kInvalidU32 && after.meshIdx != before.meshIdx) op.meshLeases.push_back(after.meshIdx);
-                op.sceneUndoFn = [restoreMorphSnap, b = std::move(before), animChanged, tlChanged](SceneStore& self) {
-                    restoreMorphSnap(self, b, animChanged, tlChanged);
-                };
-                op.sceneRedoFn = [restoreMorphSnap, a = std::move(after), animChanged, tlChanged](SceneStore& self) {
-                    restoreMorphSnap(self, a, animChanged, tlChanged);
-                };
-                he.ops.push_back(std::move(op));
-                scene.commitHistory(std::move(he));
-            };
+            auto commitMorphUndo = prepareMorphUndo(scene, id, meshes);
             auto evalNow = [&]() {
                 scene.markCadDirty();
-                if (meshes) {
-                    std::vector<u32> reb;
-                    scene.evaluateCadGenerators(*meshes, reb);
-                }
+                if (meshes) scene.publishCad(*meshes);
             };
 
             if (act == "addtag" || act == "create") {
@@ -1317,7 +1063,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     if (meshes && mi < meshes->size()) mt.capturePolygonRest((*meshes)[mi]);
                 }
                 commitMorphUndo("Attach Morph Tag");
-                return {true, "{\"tag\":" + formatTagJson(mt) + "}", id};
+                return tagResult(mt);
             }
 
             auto* mt = scene.morphTag(id);
@@ -1378,7 +1124,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 mt->activePoseId = mt->poses.back().id;
                 ++mt->evalRevision;
                 commitMorphUndo("Add Morph Pose");
-                return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                return tagResult(*mt);
             }
 
             if (act == "capturepose" || act == "addpose" || act == "capture") {
@@ -1439,7 +1185,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     pose.handleDeltas.clear();
                     ++mt->evalRevision;
                     commitMorphUndo("Capture Morph Pose");
-                    return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                    return tagResult(*mt);
                 }
                 const std::string nm = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("Pose " + std::to_string(mt->poses.size() + 1));
                 if (mt->isSplineDomain && splineSrc.isValid()) {
@@ -1452,7 +1198,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 mt->activePoseIndex = static_cast<u32>(mt->poses.size() - 1u);
                 mt->activePoseId = mt->poses.back().id;
                 commitMorphUndo("Add Morph Pose");
-                return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                return tagResult(*mt);
             }
 
             if (act == "setmode" || act == "mode") {
@@ -1481,12 +1227,12 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
                 evalNow();
                 commitMorphUndo("Set Morph Mode");
-                return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                return tagResult(*mt);
             }
 
             if (act == "solve") {
                 if (mt->mode != MorphMode::Solve || mt->poses.empty()) {
-                    return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                    return tagResult(*mt);
                 }
                 const morph_math::MorphModel model = mt->buildMathModel(-1, 1.0);
                 const morph_math::PointMap restPts = morph_math::extractPoints(model.reference);
@@ -1546,36 +1292,20 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     }
                 }
                 if (targets.empty()) {
-                    return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                    return tagResult(*mt);
                 }
                 morph_math::InverseOptions opts{};
-                opts.tolerance  = 1e-9; // 1e-6 mm in meters
-                opts.damping    = 1e-5;
-                opts.iterations = 32u;
-                opts.restart    = true;
+                // Keep the API solver in millimetres, including the damping,
+                // cost improvement, pivot and restart comparisons.
+                opts.tolerance = 1e-6;
+                opts.residualScale = 1000.;
                 const auto res = morph_math::solveInverse(model, targets, opts);
-                for (size_t pi = 0; pi < mt->poses.size() && pi < res.values.size(); ++pi) {
-                    const f64 mn = mt->poses[pi].minWeight;
-                    const f64 mx = mt->poses[pi].maxWeight;
-                    const f64 span = (mx > mn) ? (mx - mn) : 1.0;
-                    mt->poses[pi].weight = ((res.values[pi] - mn) / span) * 100.0;
-                }
-                ++mt->evalRevision;
+                if (!mt->commitSolvedWeights(model, res))
+                    return {false, res.failure ? res.failure : "Morph result exceeds Float32 display range", {}, "INVALID_ARGUMENT"};
                 evalNow();
                 commitMorphUndo("Solve Morph");
-                std::ostringstream oss;
-                oss.precision(15);
-                oss << "{\"tag\":" << formatTagJson(*mt)
-                    << ",\"result\":{\"values\":[";
-                for (size_t i = 0; i < res.values.size(); ++i) {
-                    if (i > 0u) oss << ",";
-                    oss << res.values[i];
-                }
-                oss << "],\"iterations\":" << res.iterations
-                    << ",\"error\":" << (res.error * 1000.0)
-                    << ",\"converged\":" << (res.converged ? "true" : "false")
-                    << ",\"active\":" << res.active << "}}";
-                return {true, oss.str(), id};
+                return tagResult(*mt, false, reply::record({{"values", reply::list(res.values)},
+                    {"iterations", res.iterations}, {"error", res.error}, {"converged", res.converged}, {"active", res.active}}));
             }
 
             const u32 idx = resolvePoseIdx(poseTok);
@@ -1643,6 +1373,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     const morph_math::ReferenceData ref = working.buildReferenceData();
                     std::unordered_map<std::string, u32> vIdxMap;
                     for (u32 i = 0; i < ref.vertices.size(); ++i) vIdxMap.emplace(ref.vertices[i].first, i);
+                    std::unordered_set<std::string> handles, used;
+                    if (working.isSplineDomain) {
+                        for (const auto& e : ref.segments) {
+                            handles.emplace("ha:" + e.id);
+                            handles.emplace("hb:" + e.id);
+                        }
+                        for (const auto& h : ref.freeHandles) {
+                            if (h.hasIn)  handles.emplace("fi:" + h.vertexId);
+                            if (h.hasOut) handles.emplace("fo:" + h.vertexId);
+                        }
+                    }
                     for (const auto& row : arr.arrayVal) {
                         if (row.kind != FrameValue::Kind::Array || row.arrayVal.size() != 2u || row.arrayVal[0].kind != FrameValue::Kind::String ||
                             row.arrayVal[1].kind != FrameValue::Kind::Array || row.arrayVal[1].arrayVal.size() != 3u ||
@@ -1653,24 +1394,25 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         const f64 dx = row.arrayVal[1].arrayVal[0].dblVal;
                         const f64 dy = row.arrayVal[1].arrayVal[1].dblVal;
                         const f64 dz = row.arrayVal[1].arrayVal[2].dblVal;
+                        if (!morph_math::displayPoint({dx, dy, dz}, 1.))
+                            return {false, "Morph delta coordinates must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
                         const Vec3f dv{
                             static_cast<f32>(dx * 0.001),
                             static_cast<f32>(dy * 0.001),
                             static_cast<f32>(dz * 0.001),
                         };
-                        if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
-                            !std::isfinite(dv.x) || !std::isfinite(dv.y) || !std::isfinite(dv.z) ||
-                            std::abs(dv.x) >= 1e30f || std::abs(dv.y) >= 1e30f || std::abs(dv.z) >= 1e30f) {
-                            return {false, "Morph delta coordinates must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
-                        }
                         const std::string& keyStr = row.arrayVal[0].strVal;
                         if (keyStr.rfind("ha:", 0) == 0 || keyStr.rfind("hb:", 0) == 0 ||
                             keyStr.rfind("fi:", 0) == 0 || keyStr.rfind("fo:", 0) == 0) {
+                            if (!handles.contains(keyStr) || !used.emplace(keyStr).second)
+                                return {false, "Invalid or duplicate Morph handle", {}, "INVALID_ARGUMENT"};
                             p.handleDeltas.emplace_back(keyStr, dv);
                         } else {
                             std::string mk = morph_math::mathKeyFromRaw(keyStr);
                             auto vit = vIdxMap.find(mk);
                             if (vit == vIdxMap.end()) return {false, "Unknown Morph delta control: " + keyStr};
+                            if (!used.emplace(mk).second)
+                                return {false, "Duplicate Morph vertex", {}, "INVALID_ARGUMENT"};
                             if (!working.isSplineDomain && !working.polygonLogicalAliases.empty() && vit->second < working.polygonLogicalAliases.size()) {
                                 for (u32 alias : working.polygonLogicalAliases[vit->second]) p.deltas.emplace_back(alias, dv);
                             } else {
@@ -1700,7 +1442,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     const morph_math::ReferenceData ref = working.buildReferenceData();
                     const morph_math::PointMap pts = morph_math::extractPoints(ref);
                     const f64 framePct = static_cast<f64>(CommandBus::getArg<i64>(args, "frame") ? *CommandBus::getArg<i64>(args, "frame") : 100);
-                    const f64 q = p.minWeight + (framePct / 100.0) * (p.maxWeight - p.minWeight);
+                    const f64 q = std::lerp(p.minWeight, p.maxWeight, framePct / 100.0);
                     MorphKeyFrame kf{};
                     kf.q = q;
                     for (const auto& rj : arr.arrayVal) {
@@ -1859,20 +1601,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     if (obj.kind != FrameValue::Kind::Object) {
                         return {false, "values must be a JSON object mapping pose names to finite numbers"};
                     }
-                    std::vector<std::pair<u32, f64>> updates;
-                    updates.reserve(obj.objectVal.size());
+                    const auto index = working.indexPoses();
                     for (const auto& [pk, pv] : obj.objectVal) {
                         if (pv.kind != FrameValue::Kind::Double || !std::isfinite(pv.dblVal)) {
                             return {false, "Morph weight for '" + pk + "' must be a finite number"};
                         }
-                        u32 foundIdx = kInvalidU32;
-                        for (u32 i = 0; i < working.poses.size(); ++i) {
-                            if (working.poses[i].name == pk || working.poses[i].id == pk) { foundIdx = i; break; }
-                        }
-                        if (foundIdx == kInvalidU32) return {false, "Unknown morph pose: " + pk};
-                        updates.emplace_back(foundIdx, pv.dblVal);
+                        const auto it = index.find(pk);
+                        if (it == index.end()) return {false, "Unknown morph pose: " + pk};
+                        working.setPoseWeight(it->second, pv.dblVal);
                     }
-                    for (const auto& [pi, w] : updates) working.setPoseWeight(pi, w);
                 } else if ((act == "setweight" || act == "weights" || act == "values") && idx < working.poses.size()) {
                     const f64 w = readDouble(args, "max", working.poses[idx].weight);
                     if (!std::isfinite(w)) return {false, "Morph weight must be a finite number", {}, "INVALID_ARGUMENT"};
@@ -1894,8 +1631,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     }
                 }
                 if (!changed) {
-                    return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                    return tagResult(*mt);
                 }
+                if (!working.weightsRepresentable())
+                    return {false, "Morph exceeds Float32 display range", {}, "INVALID_ARGUMENT"};
                 working.mode = MorphMode::Solve;
                 if (mt->editSession.active) scene.exitMorphEditSession(id);
                 working.editSession = mt->editSession;
@@ -1903,7 +1642,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 ++mt->evalRevision;
                 evalNow();
                 commitMorphUndo("Edit Morph");
-                return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                return tagResult(*mt);
             }
 
             if (act == "setinterp" || act == "interpolation") {
@@ -1926,227 +1665,106 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
           {"samples", ArgType::Int, false}, {"fps", ArgType::Double, false}, {"frameStart", ArgType::Int, false},
           {"frameEnd", ArgType::Int, false}, {"mode", ArgType::String, false}, {"times", ArgType::Any, false},
           {"inspectOnly", ArgType::Bool, false}, {"clearExisting", ArgType::Bool, false}}},
-        [&scene, meshes, ensureMeshVec, resolveEntity](const CommandArgs& args) -> CommandResult {
-            const bool inspectOnly = CommandBus::getArg<bool>(args, "inspectOnly") ? *CommandBus::getArg<bool>(args, "inspectOnly") : false;
-            const EntityId id = resolveEntity(args, "id");
-            if (id.isValid()) {
-                if (!scene.isAlive(id)) return {false, "Entity not alive"};
-                if (!inspectOnly) {
-                    const EntityKind ek = scene.kinds()[scene.toDense(id)];
-                    const EntityId splineSrc = scene.resolveSplineSource(id);
-                    if (!splineSrc.isValid() && ek != EntityKind::Mesh && ek != EntityKind::Spline && ek != EntityKind::SplinePatch) {
-                        return {false, "Morph tag requires a polygon Mesh, Spline, or SplinePatch", {}, "UNSUPPORTED"};
-                    }
-                }
-            }
-            std::vector<u8> glbBytes;
-            if (const auto* b64 = CommandBus::getArg<std::string>(args, "base64"); b64 && !b64->empty()) {
-                if (!decodeBase64Any(*b64, glbBytes) || glbBytes.empty()) {
-                    return {false, "Invalid base64 glTF/GLB payload"};
-                }
-            } else if (const auto* url = CommandBus::getArg<std::string>(args, "url"); url && !url->empty()) {
-                std::ifstream ifs(pathFromUtf8(*url), std::ios::binary);
-                if (!ifs) {
-                    return {false, "Failed to open glTF/GLB skeleton file: " + *url, {}, "NOT_FOUND"};
-                }
-                glbBytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
-                if (glbBytes.empty()) {
-                    return {false, "Empty glTF/GLB skeleton file: " + *url, {}, "INVALID_ARGUMENT"};
-                }
-            }
-            if (!glbBytes.empty()) {
-                SceneStore tmpScene;
-                std::vector<CanonicalMesh> tmpMeshes;
-                JobSystem jobs(1);
-                io::MeshImportResult res{};
-                std::string err;
-                const std::string nm = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : "skeleton.glb";
-                if (!io::importGlbBytes(glbBytes, nm, tmpScene, tmpMeshes, jobs, res, false, &err)) {
-                    return {false, err.empty() ? "Failed to decode glTF/GLB skeleton" : err};
-                }
-                u32 skinCount = 0u, poseCount = 0u;
-                EntityId bakedEnt = EntityId::invalid();
-                for (u32 i = 0; i < tmpScene.count(); ++i) {
-                    const EntityId e = tmpScene.entityIds()[i];
-                    if (const MorphTag* t = tmpScene.morphTag(e); t && !t->poses.empty()) {
-                        ++skinCount;
-                        if (!bakedEnt.isValid()) { bakedEnt = e; poseCount = static_cast<u32>(t->poses.size()); }
-                    }
-                }
-                const u32 animCount = tmpScene.animation().hasTracks() ? 1u : 0u;
-                if (inspectOnly) {
-                    return {true, "{\"inspectOnly\":true,\"animations\":" + std::to_string(animCount) +
-                                  ",\"skins\":" + std::to_string(skinCount) +
-                                  ",\"poses\":" + std::to_string(poseCount) + "}", id};
-                }
-                if (!bakedEnt.isValid()) {
-                    return {false, "glTF/GLB contains no skinned or morph pose animation", {}, "INVALID_ARGUMENT"};
-                }
-                auto& destMeshes = ensureMeshVec();
-                if (!id.isValid() || !scene.isAlive(id)) {
-                    // Import the baked skinned mesh + MorphTag + tracks directly into scene in 1 Undo
-                    const SceneStore::UndoMark startUndo = scene.undoMark();
-                    io::MeshImportResult liveRes{};
-                    if (!io::importGlbBytes(glbBytes, nm, scene, destMeshes, jobs, liveRes, true, &err)) {
-                        return {false, err.empty() ? "Failed to import glTF skeleton" : err};
-                    }
-                    EntityId imported = EntityId::invalid();
-                    u32 importedPoses = 0u;
-                    for (u32 i = scene.count(); i-- > 0;) {
-                        const EntityId e = scene.entityIds()[i];
-                        if (const MorphTag* t = scene.morphTag(e); t && !t->poses.empty()) {
-                            imported = e;
-                            importedPoses = static_cast<u32>(t->poses.size());
-                            break;
-                        }
-                    }
-                    scene.coalesceUndoEntriesSince(startUndo, "Import Skeleton Morph");
-                    return {true, "{\"id\":" + jsonEscapeStr(imported.isValid() ? scene.guids()[scene.toDense(imported)].toHex() : "") +
-                                  ",\"poseCount\":" + std::to_string(importedPoses) +
-                                  ",\"poses\":" + std::to_string(importedPoses) +
-                                  ",\"domain\":\"polygon\"}", imported};
-                }
-                const MorphTag& srcTag = *tmpScene.morphTag(bakedEnt);
-                const Guid128 targetGuid = scene.guids()[scene.toDense(id)];
-                const EntityId splineSrc = scene.resolveSplineSource(id);
-                const bool clearExisting = (CommandBus::getArg<bool>(args, "clearExisting") && *CommandBus::getArg<bool>(args, "clearExisting"));
-                if (!splineSrc.isValid()) {
-                    const u32 targetMi = scene.meshIndices()[scene.toDense(id)];
-                    if (!meshes || targetMi >= meshes->size()) {
-                        return {false, "Target entity has no polygon mesh", {}, "INVALID_ARGUMENT"};
-                    }
-                    if (srcTag.restPositions.size() != (*meshes)[targetMi].positions.size()) {
-                        return {false, "Skeleton/morph GLB vertex count does not match target polygon mesh", {}, "INVALID_ARGUMENT"};
-                    }
-                }
-                const std::optional<MorphTag> beforeTag = scene.morphTag(id) ? std::optional<MorphTag>(*scene.morphTag(id)) : std::nullopt;
-                auto& dstTag = scene.ensureMorphTag(id);
-                if (clearExisting) dstTag.poses.clear();
-                if (splineSrc.isValid()) {
-                    if (const auto* sd = scene.splineData(splineSrc)) {
-                        dstTag.captureSplineRest(sd->cage);
-                        // Nearest-vertex transfer + local rigid polar handle rotation onto spline cage controls
-                        const size_t srcCount = srcTag.restPositions.size();
-                        for (const auto& sp : srcTag.poses) {
-                            SplineCageData posedCage = sd->cage;
-                            std::vector<Vec3d> srcDeltas(srcCount, Vec3d{0.0, 0.0, 0.0});
-                            for (const auto& [di, dd] : sp.deltas) {
-                                if (di < srcCount) srcDeltas[di] = Vec3d{dd.x, dd.y, dd.z};
-                            }
-                            std::vector<std::array<f64, 4>> vertQuats(posedCage.vertices.size(), {0.0, 0.0, 0.0, 1.0});
-                            for (size_t vi = 0; vi < posedCage.vertices.size(); ++vi) {
-                                const Vec3d vp = posedCage.vertices[vi].pos;
-                                // Find up to 8 nearest source rest vertices for position transfer & local rigid fit
-                                std::vector<std::pair<f64, size_t>> nearest;
-                                nearest.reserve(srcCount);
-                                for (size_t rvi = 0; rvi < srcCount; ++rvi) {
-                                    const Vec3d rp{srcTag.restPositions[rvi].x, srcTag.restPositions[rvi].y, srcTag.restPositions[rvi].z};
-                                    nearest.emplace_back(dot(vp - rp, vp - rp), rvi);
-                                }
-                                const size_t kNear = std::min<size_t>(nearest.size(), 8u);
-                                if (kNear > 0u) {
-                                    std::nth_element(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(kNear - 1u), nearest.end(),
-                                        [](const auto& a, const auto& b) { return a.first < b.first; });
-                                    std::sort(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(kNear),
-                                        [](const auto& a, const auto& b) { return a.first < b.first; });
-                                    posedCage.vertices[vi].pos = posedCage.vertices[vi].pos + srcDeltas[nearest[0].second];
-                                    if (kNear >= 3u) {
-                                        morph_math::PointMap restPm, posedPm;
-                                        std::vector<std::string> fitIds;
-                                        fitIds.reserve(kNear);
-                                        for (size_t k = 0; k < kNear; ++k) {
-                                            const size_t rvi = nearest[k].second;
-                                            const Vec3d rp{srcTag.restPositions[rvi].x, srcTag.restPositions[rvi].y, srcTag.restPositions[rvi].z};
-                                            const std::string key = "k" + std::to_string(k);
-                                            restPm.set(key, rp);
-                                            posedPm.set(key, rp + srcDeltas[rvi]);
-                                            fitIds.push_back(key);
-                                        }
-                                        vertQuats[vi] = morph_math::fitRigid(restPm, posedPm, fitIds).rotation;
-                                    }
-                                }
-                            }
-                            for (size_t si = 0; si < posedCage.segments.size(); ++si) {
-                                auto& seg = posedCage.segments[si];
-                                if (seg.a < vertQuats.size()) seg.ha = morph_math::rotateByQuat(seg.ha, vertQuats[seg.a]);
-                                if (seg.b < vertQuats.size()) seg.hb = morph_math::rotateByQuat(seg.hb, vertQuats[seg.b]);
-                            }
-                            for (size_t fi = 0; fi < posedCage.freeHandles.size(); ++fi) {
-                                auto& fh = posedCage.freeHandles[fi];
-                                if (fh.vertex < vertQuats.size()) {
-                                    if (dot(fh.in,  fh.in)  > 1e-18) fh.in  = morph_math::rotateByQuat(fh.in,  vertQuats[fh.vertex]);
-                                    if (dot(fh.out, fh.out) > 1e-18) fh.out = morph_math::rotateByQuat(fh.out, vertQuats[fh.vertex]);
-                                }
-                            }
-                            dstTag.addPoseFromSpline(posedCage, sp.name, MorphInterp::Linear);
-                        }
-                        dstTag.mode = MorphMode::Solve;
-                    }
+        [&scene, meshes, ensureMeshVec, readDouble](const CommandArgs& args) -> CommandResult {
+            const auto* inspect = CommandBus::getArg<bool>(args, "inspectOnly");
+            const auto* clear = CommandBus::getArg<bool>(args, "clearExisting");
+            const auto* name = CommandBus::getArg<std::string>(args, "name");
+            const auto* mode = CommandBus::getArg<std::string>(args, "mode");
+            const auto* b64 = CommandBus::getArg<std::string>(args, "base64");
+            const auto* url = CommandBus::getArg<std::string>(args, "url");
+            const auto* id = CommandBus::getArg<EntityId>(args, "id");
+            if (((b64 == nullptr) == (url == nullptr)) || (b64 && b64->empty()) || (url && url->empty()))
+                return {false, "Provide exactly one of url or base64", {}, "INVALID_ARGUMENT"};
+            if (args.contains("id") && (!id || !scene.isAlive(*id))) return {false, "Skeleton target not found", {}, "NOT_FOUND"};
+
+            io::ParsedGltfScene data{};
+            std::string error;
+            {
+                std::vector<u8> bytes;
+                if (b64) {
+                    if (!decodeBase64Any(*b64, bytes) || bytes.empty())
+                        return {false, "Invalid base64 glTF/GLB payload", {}, "INVALID_ARGUMENT"};
                 } else {
-                    const u32 targetMi = scene.meshIndices()[scene.toDense(id)];
-                    if (dstTag.isSplineDomain || dstTag.restPositions.size() != (*meshes)[targetMi].positions.size()) {
-                        dstTag.capturePolygonRest((*meshes)[targetMi]);
-                    }
-                    for (const auto& sp : srcTag.poses) dstTag.poses.push_back(sp);
-                    dstTag.mode = MorphMode::Solve;
+                    std::ifstream file(pathFromUtf8(*url), std::ios::binary);
+                    if (!file) return {false, "Failed to open glTF/GLB skeleton file: " + *url, {}, "NOT_FOUND"};
+                    bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
                 }
-                const MorphTag afterTag = dstTag;
-                HistoryCustomOp op{};
-                op.approxBytes = 1024u;
-                op.sceneUndoFn = [targetGuid, beforeTag](SceneStore& self) {
-                    if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
-                        if (beforeTag) self.ensureMorphTag(e) = *beforeTag;
-                        else self.removeMorphTag(e);
-                        self.markCadDirty();
-                    }
-                };
-                op.sceneRedoFn = [targetGuid, afterTag](SceneStore& self) {
-                    if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
-                        self.ensureMorphTag(e) = afterTag;
-                        self.markCadDirty();
-                    }
-                };
-                scene.commitHistory(HistoryEntry{"Import Skeleton Morph", {std::move(op)}});
-                scene.markCadDirty();
-                return {true, "{\"poseCount\":" + std::to_string(dstTag.poses.size()) +
-                              ",\"poses\":" + std::to_string(dstTag.poses.size()) +
-                              ",\"domain\":" + jsonEscapeStr(dstTag.isSplineDomain ? "spline" : "polygon") + "}", id};
+                io::GltfDecodeOptions opts{};
+                opts.units = 1;
+                opts.allowSkeletonOnly = id || (inspect && *inspect);
+                if (!io::decodeGltfWeb(bytes, {}, data, &error, opts))
+                    return {false, error.empty() ? "Failed to decode glTF skeleton" : error, {}, "INVALID_ARGUMENT"};
             }
-            if (inspectOnly) {
-                const size_t poses = (id.isValid() && scene.isAlive(id) && scene.morphTag(id)) ? scene.morphTag(id)->poses.size() : 0u;
-                return {true, "{\"inspectOnly\":true,\"animations\":0,\"skins\":0,\"poses\":" + std::to_string(poses) + "}", id};
-            }
-            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            const Guid128 targetGuid = scene.guids()[scene.toDense(id)];
-            const std::optional<MorphTag> beforeTag = scene.morphTag(id) ? std::optional<MorphTag>(*scene.morphTag(id)) : std::nullopt;
-            auto& mt = scene.ensureMorphTag(id);
-            if (const auto* clr = CommandBus::getArg<bool>(args, "clearExisting"); clr && *clr) mt.poses.clear();
-            const EntityId splineSrc = scene.resolveSplineSource(id);
-            if (splineSrc.isValid()) {
-                if (const auto* sd = scene.splineData(splineSrc)) mt.captureSplineRest(sd->cage);
-            } else {
-                const u32 mi = scene.meshIndices()[scene.toDense(id)];
-                if (meshes && mi < meshes->size()) mt.capturePolygonRest((*meshes)[mi]);
-            }
-            const MorphTag afterTag = mt;
-            HistoryCustomOp op{};
-            op.approxBytes = 1024u;
-            op.sceneUndoFn = [targetGuid, beforeTag](SceneStore& self) {
-                if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
-                    if (beforeTag) self.ensureMorphTag(e) = *beforeTag;
-                    else self.removeMorphTag(e);
-                    self.markCadDirty();
+            const auto& sk = data.skeletonData;
+            if (sk.skins.empty()) return {false, "glTF/GLB contains no skins", {}, "INVALID_ARGUMENT"};
+            if (inspect && *inspect) {
+                auto skins = reply::array(), anims = reply::array(), sources = reply::array();
+                for (const auto& s : sk.skins) {
+                    auto joints = reply::array();
+                    for (i32 i : s.joints) reply::item(joints, size_t(i) < sk.nodes.size() && !sk.nodes[i].name.empty()
+                        ? sk.nodes[i].name : "Node " + std::to_string(i));
+                    reply::item(skins, reply::record({{"index", s.index}, {"name", s.name}, {"jointCount", s.joints.size()},
+                                                      {"joints", std::move(joints)}}));
                 }
-            };
-            op.sceneRedoFn = [targetGuid, afterTag](SceneStore& self) {
-                if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
-                    self.ensureMorphTag(e) = afterTag;
-                    self.markCadDirty();
+                for (const auto& a : sk.animations)
+                    reply::item(anims, reply::record({{"index", a.index}, {"name", a.name}, {"duration", a.duration},
+                                                      {"channels", a.channels.size()}}));
+                for (const auto& sm : sk.skinnedMeshes) {
+                    if (size_t(sm.meshIndex) >= data.meshes.size()) continue;
+                    const auto& mesh = data.meshes[sm.meshIndex];
+                    reply::item(sources, reply::record({{"name", sm.name}, {"skinIndex", sm.skinIndex},
+                        {"vertices", mesh.positions.size()/3}, {"triangles", mesh.indices.size()/3}}));
                 }
-            };
-            scene.commitHistory(HistoryEntry{"Import Skeleton Morph", {std::move(op)}});
-            scene.markCadDirty();
-            return {true, "{\"poses\":" + std::to_string(mt.poses.size()) + "}", id};
+                return CommandResult::fields({{"skins", std::move(skins)}, {"animations", std::move(anims)},
+                                              {"skinnedMeshes", std::move(sources)}});
+            }
+
+            io::GltfSkeletonImport req;
+            req.target = id ? *id : EntityId::invalid();
+            const f64 skin = readDouble(args, "skin", 0), clip = readDouble(args, "animation", 0);
+            if (!(skin >= 0 && skin < sk.skins.size() && std::floor(skin) == skin &&
+                  clip >= 0 && (clip == 0 || clip < sk.animations.size()) && std::floor(clip) == clip))
+                return {false, "Invalid skeleton skin or animation index", {}, "INVALID_ARGUMENT"};
+            req.skinIndex = static_cast<size_t>(skin);
+            req.animationIndex = static_cast<size_t>(clip);
+            req.clearExisting = clear && *clear;
+            const auto* anim = sk.animations.empty() ? nullptr : &sk.animations[req.animationIndex];
+            req.timing.keyframes = !mode || *mode == "keyframes";
+            req.timing.duration = anim && anim->duration > 0 ? anim->duration : 1;
+            req.timing.samples = readDouble(args, "samples", 0);
+            req.timing.fps = readDouble(args, "fps", 60);
+            req.timing.frameStart = readDouble(args, "frameStart", 0);
+            req.timing.frameEnd = readDouble(args, "frameEnd", -1);
+            if (const ValueArgument times{args, "times"}; times) {
+                const auto& a = times.value();
+                if (a.kind != FrameValue::Kind::Array) return {false, "Invalid skeleton sample times", {}, "INVALID_ARGUMENT"};
+                for (const auto& t : a.arrayVal) req.times.push_back(t.asNumber(-1));
+            }
+            if (id) {
+                const auto* quad = scene.quadPatchTag(*id);
+                if (quad) return {false, "Morph requires an editable source mesh", {}, "UNSUPPORTED"};
+            }
+            auto& dest = ensureMeshVec();
+            JobSystem jobs(1);
+            auto run = [&] { return io::importSkeleton(data, name ? *name : "skeleton.glb", scene, dest, jobs, req, &error); };
+            if (id) {
+                auto commit = prepareMorphUndo(scene, *id, meshes, true);
+                if (!run()) return {false, error, {}, "INVALID_ARGUMENT"};
+                if (meshes) scene.publishCad(*meshes);
+                commit("Import Skeleton Morph");
+            } else if (!run()) return {false, error, {}, "INVALID_ARGUMENT"};
+            const auto& tag = *scene.morphTag(req.target);
+            auto poses = reply::array();
+            for (size_t i = req.firstPose; i < tag.poses.size(); ++i) {
+                const auto& p = tag.poses[i];
+                reply::item(poses, reply::record({{"id", p.id}, {"name", p.name},
+                                                   {"deltas", p.deltas.size()+p.handleDeltas.size()}}));
+            }
+            return CommandResult::fields({{"id", scene.guids()[scene.toDense(req.target)].toHex()},
+                {"domain", tag.isSplineDomain ? "spline" : "polygon"}, {"mode", req.timing.keyframes ? "keyframes" : "poses"},
+                {"animation", anim && !anim->name.empty() ? anim->name.c_str() : nullptr},
+                {"duration", req.timing.duration}, {"poseCount", tag.poses.size()-req.firstPose},
+                {"poses", std::move(poses)}, {"frames", reply::list(req.frames)}}, req.target);
         });
 
     bus.registerCommand(
@@ -2160,34 +1778,20 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const u32 vCount = (splineSrc.isValid() && scene.splineData(splineSrc))
                                    ? static_cast<u32>(scene.splineData(splineSrc)->cage.vertices.size())
                                    : static_cast<u32>(pt->restPos.size());
-            const auto config = frameValueJson(hash::physicsConfig(scene, id, *pt, 1000.0));
-            if (!config) return {false, "Invalid physics configuration"};
             u32 dynamic = 0;
             for (u32 i = 0; i < vCount; ++i)
-                dynamic += (i < pt->vertexMasses.size() ? pt->vertexMasses[i] : pt->vertexMass) > 1e-9;
-            std::ostringstream oss;
-            oss << "{\"config\":" << *config << ",\"version\":" << pt->version
-                << ",\"enabled\":" << (pt->enabled ? "true" : "false")
-                << ",\"initialized\":" << (pt->initialized ? "true" : "false")
-                << ",\"particles\":" << pt->restPos.size()
-                << ",\"vertexCount\":" << vCount
-                << ",\"dynamicVertices\":" << dynamic
-                << ",\"pinnedVertices\":" << (vCount - dynamic)
-                << ",\"step\":" << pt->simStep
-                << ",\"kineticEnergy\":" << (pt->lastKinetic * 1e6)
-                << ",\"maxDisplacement\":" << (pt->lastMaxDisp * 1000.0)
-                << ",\"substeps\":" << pt->iterations
-                << ",\"defaultMass\":" << pt->vertexMass
-                << ",\"damping\":" << pt->damping
-                << ",\"stiffness\":" << pt->stretchStiff
-                << ",\"bendStiffness\":" << pt->bendStiff
-                << ",\"followStiffness\":" << pt->followStiff
-                << ",\"groundY\":";
-            if (pt->hasGroundY) oss << (pt->groundY * 1000.0);
-            else oss << "null";
-            oss << ",\"colliders\":" << (pt->colliders.size() + pt->colliderEntityGuids.size())
-                << ",\"gravity\":[" << pt->gravity.x * 1000.0 << "," << pt->gravity.y * 1000.0 << "," << pt->gravity.z * 1000.0 << "]}";
-            return {true, oss.str(), id};
+                dynamic += (i < pt->vertexMasses.size() ? pt->vertexMasses[i] : pt->vertexMass) > 0;
+            reply::Value ground;
+            if (pt->hasGroundY) reply::assign(ground, pt->groundY * 1000.0);
+            return CommandResult::fields({{"config", hash::physicsConfig(scene, id, *pt, 1000.0)},
+                {"version", pt->version}, {"enabled", pt->enabled}, {"initialized", pt->initialized},
+                {"particles", pt->restPos.size()}, {"vertexCount", vCount}, {"dynamicVertices", dynamic},
+                {"pinnedVertices", vCount - dynamic}, {"step", pt->simStep}, {"kineticEnergy", pt->lastKinetic * 1e6},
+                {"maxDisplacement", pt->lastMaxDisp * 1000.0}, {"substeps", pt->iterations},
+                {"defaultMass", pt->vertexMass}, {"damping", pt->damping}, {"stiffness", pt->stretchStiff},
+                {"bendStiffness", pt->bendStiff}, {"followStiffness", pt->followStiff}, {"groundY", std::move(ground)},
+                {"colliders", pt->colliders.size() + pt->colliderEntityGuids.size()},
+                {"gravity", reply::xyz(pt->gravity * 1000.0)}}, id);
         });
 
     bus.registerCommand(
@@ -2197,7 +1801,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const auto* idArg = CommandBus::getArg<EntityId>(args, "id");
             if (!idArg || !idArg->isValid()) {
                 scene.restoreAllSplinePhysicsToRest();
-                if (meshes) { std::vector<u32> reb; scene.evaluateCadGenerators(*meshes, reb); }
+                if (meshes) scene.publishCad(*meshes);
                 return {true, "Physics reset to rest cage"};
             }
             const EntityId id = *idArg;
@@ -2207,7 +1811,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             if (!pt || !sd) return {false, "Entity requires Spline/SplinePatch + SplinePhysicsTag"};
             pt->restoreToRest(sd->cage);
             scene.markCadDirty();
-            if (meshes) { std::vector<u32> reb; scene.evaluateCadGenerators(*meshes, reb); }
+            if (meshes) scene.publishCad(*meshes);
             return {true, "Physics reset to rest cage", id};
         });
 
@@ -2222,7 +1826,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             std::optional<f64> newDefaultMass;
             if (args.contains("defaultMass")) {
                 const f64 dm = readDouble(args, "defaultMass", -1.0);
-                if (!std::isfinite(dm) || dm < 0.0) return {false, "defaultMass must be finite and >= 0"};
+                if (!SplinePhysicsTag::validMass(dm)) return {false, "Expected zero or a positive mass with finite reciprocal", {}, "INVALID_ARGUMENT"};
                 newDefaultMass = dm;
             }
             std::vector<std::pair<std::string, f64>> parsedMasses;
@@ -2233,8 +1837,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
                 parsedMasses.reserve(obj.objectVal.size());
                 for (const auto& [mk, mv] : obj.objectVal) {
-                    if (mv.kind != FrameValue::Kind::Double || !std::isfinite(mv.dblVal) || mv.dblVal < 0.0) {
-                        return {false, "Per-vertex mass for '" + mk + "' must be finite and non-negative"};
+                    if (mv.kind != FrameValue::Kind::Double || !SplinePhysicsTag::validMass(mv.dblVal)) {
+                        return {false, "Invalid per-vertex mass for '" + mk + "'", {}, "INVALID_ARGUMENT"};
                     }
                     parsedMasses.emplace_back(mk, mv.dblVal);
                 }
@@ -2304,27 +1908,70 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
         [&scene, ensureMeshVec, readDouble](const CommandArgs& args) -> CommandResult {
             const EntityId onlyId = CommandBus::getArg<EntityId>(args, "id") ? *CommandBus::getArg<EntityId>(args, "id") : EntityId::invalid();
             const i64 reqSteps = CommandBus::getArg<i64>(args, "steps") ? *CommandBus::getArg<i64>(args, "steps") : 1;
-            const u32 steps = static_cast<u32>(std::clamp<i64>(reqSteps, 1, 600));
-            const f64 dt = std::clamp(readDouble(args, "dt", 1.0 / 60.0), 1e-4, 1.0);
+            const f64 dt = readDouble(args, "dt", 1.0 / 60.0);
+            if (reqSteps < 1 || reqSteps > TimelineState::maxExactFrame || !(dt > 0) || !std::isfinite(dt))
+                return {false, "Expected exact positive steps and finite dt", {}, "INVALID_ARGUMENT"};
+            struct Target {
+                EntityId id, source;
+                std::optional<SplinePhysicsTag> tag;
+                std::vector<Vec3d> pose;
+            };
+            std::vector<Target> targets;
+            auto add = [&](EntityId id) {
+                const auto* pt = scene.physicsTag(id);
+                if (!pt || !pt->enabled) return;
+                const EntityId source = scene.resolveSplineSource(id);
+                if (source.isValid()) targets.push_back({id, source, {}, {}});
+            };
+            if (onlyId.isValid()) add(onlyId);
+            else for (const auto id : scene.entityIds()) add(id);
+            if (targets.empty()) return {false, "No enabled physics spline targets found", {}, "INVALID_ARGUMENT"};
+            // A single step already uses scratch storage until success. For
+            // interacting targets or multiple frames, preserve only cage state.
+            const bool rollback = reqSteps > 1 || targets.size() > 1;
+            for (auto& t : targets) {
+                const auto* pt = scene.physicsTag(t.id);
+                if (pt->simStep > 9007199254740991ull - static_cast<u64>(reqSteps))
+                    return {false, "Physics step counter would lose integer precision", {}, "INVALID_ARGUMENT"};
+                if (rollback || !pt->initialized) t.tag = *pt;
+                if (!rollback) continue;
+                const auto& cage = scene.splineData(t.source)->cage;
+                t.pose.reserve(cage.vertices.size() + 2 * cage.segments.size());
+                for (const auto& v : cage.vertices) t.pose.push_back(v.pos);
+                for (const auto& s : cage.segments) { t.pose.push_back(s.ha); t.pose.push_back(s.hb); }
+            }
             auto& mv = ensureMeshVec();
             std::vector<u32> reb;
-            u32 stepped = 0;
-            for (u32 s = 0; s < steps; ++s) {
-                if (scene.stepSplinePhysics(dt, mv, reb, {}, onlyId)) ++stepped;
-            }
-            std::ostringstream oss;
-            oss << "{\"steps\":" << stepped;
-            if (onlyId.isValid() && scene.isAlive(onlyId)) {
-                if (const auto* pt = scene.physicsTag(onlyId)) {
-                    oss << ",\"step\":" << pt->simStep
-                        << ",\"dynamicVertices\":" << pt->lastDynamicVerts
-                        << ",\"pinnedVertices\":" << pt->lastPinnedVerts
-                        << ",\"kineticEnergy\":" << (pt->lastKinetic * 1e6)
-                        << ",\"maxDisplacement\":" << (pt->lastMaxDisp * 1000.0);
+            PhysicsProgress progress{SceneStore::physicsCheckpoint};
+            i64 stepped = 0;
+            while (stepped < reqSteps) {
+                progress.stationary = targets.size() == 1;
+                if (!scene.stepSplinePhysics(dt, mv, reb, {}, onlyId, &progress)) {
+                    for (auto& t : targets) {
+                        if (t.tag) *scene.physicsTag(t.id) = std::move(*t.tag);
+                        if (t.pose.empty()) continue;
+                        auto& cage = scene.splineDataMut(t.source)->cage;
+                        auto it = t.pose.begin();
+                        for (auto& v : cage.vertices) v.pos = *it++;
+                        for (auto& s : cage.segments) { s.ha = *it++; s.hb = *it++; }
+                    }
+                    if (rollback) scene.evaluateCadGenerators(mv, reb);
+                    if (progress.cancelled) return {false, "Physics cancelled", {}, "CANCELLED"};
+                    return {false, "Invalid physics state or numeric overflow", {}, "INVALID_ARGUMENT"};
+                }
+                ++stepped;
+                if (progress.stationary) {
+                    scene.physicsTag(targets.front().id)->simStep += static_cast<u64>(reqSteps - stepped);
+                    stepped = reqSteps;
                 }
             }
-            oss << "}";
-            return {true, oss.str()};
+            if (onlyId.isValid() && scene.isAlive(onlyId)) {
+                if (const auto* pt = scene.physicsTag(onlyId))
+                    return CommandResult::fields({{"steps", stepped}, {"step", pt->simStep},
+                        {"dynamicVertices", pt->lastDynamicVerts}, {"pinnedVertices", pt->lastPinnedVerts},
+                        {"kineticEnergy", pt->lastKinetic * 1e6}, {"maxDisplacement", pt->lastMaxDisp * 1000.0}});
+            }
+            return CommandResult::fields({{"steps", stepped}});
         });
 }
 

@@ -1,8 +1,10 @@
 #include "editor/command_service.hpp"
 #include "editor/command_validation.hpp"
+#include "scene/animation.hpp"
 
 #include <array>
 #include <iterator>
+#include <limits>
 
 namespace frame::editor {
 namespace {
@@ -12,59 +14,56 @@ using namespace argument;
 
 // Immutable rule references. The same properties and bounds drive validation
 // and the two public schema projections. No runtime catalogue construction.
-constexpr Rule text4096{.type = Type::String, .maxCount = 4096};
-constexpr Rule namesMax100000{.type = Type::Array, .maxCount = 100000, .item = &text4096};
+constexpr Rule text{.type = Type::String};
+constexpr Rule names{.type = Type::Array, .item = &text};
 constexpr Property ungroupInputFields[] = {
-    {"ids", &namesMax100000},
+    {"ids", &names},
 };
 constexpr Rule ungroupInput{.type = Type::Object, .properties = ungroupInputFields};
 
 constexpr Rule openObject{.type = Type::Object, .open = true};
 
 constexpr Property batchCommandsItemFields[] = {
-    {"name", &text4096, true}, {"args", &openObject}, {"as", &text4096},
+    {"name", &text, true}, {"args", &openObject}, {"as", &text},
 };
 constexpr Rule batchCommandsItem{.type = Type::Object, .properties = batchCommandsItemFields};
 
-constexpr Rule batchCommands{.type = Type::Array, .minCount = 1, .maxCount = 1000, .item = &batchCommandsItem};
+constexpr Rule batchCommands{.type = Type::Array, .minCount = 1, .item = &batchCommandsItem};
 constexpr Rule flagValue{.type = Type::Boolean};
 constexpr Property batchInputFields[] = {
     {"commands", &batchCommands, true}, {"continueOnError", &flagValue}, {"atomic", &flagValue},
 };
 constexpr Rule batchInput{.type = Type::Object, .properties = batchInputFields};
 
-constexpr Rule namesMin1Max100000{.type = Type::Array, .minCount = 1, .maxCount = 100000, .item = &text4096};
+constexpr Rule requiredNames{.type = Type::Array, .minCount = 1, .item = &text};
 constexpr Property groupInputFields[] = {
-    {"ids", &namesMin1Max100000, true},
+    {"ids", &requiredNames, true},
 };
 constexpr Rule groupInput{.type = Type::Object, .properties = groupInputFields};
 
-constexpr Rule namesMax128{.type = Type::Array, .maxCount = 128, .item = &text4096};
 constexpr Property createInputFields[] = {
-    {"type", &text4096, true}, {"name", &text4096}, {"parent", &text4096}, {"inputs", &namesMax128},
+    {"type", &text, true}, {"name", &text}, {"parent", &text}, {"inputs", &names},
     {"params", &openObject},
 };
 constexpr Rule createInput{.type = Type::Object, .properties = createInputFields};
 
 constexpr Property updateInputFields[] = {
-    {"id", &text4096, true}, {"name", &text4096}, {"parent", &text4096}, {"visible", &flagValue},
+    {"id", &text, true}, {"name", &text}, {"parent", &text}, {"visible", &flagValue},
     {"enabled", &flagValue}, {"params", &openObject},
 };
 constexpr Rule updateInput{.type = Type::Object, .properties = updateInputFields};
 
-constexpr Rule names{.type = Type::Array, .item = &text4096};
 constexpr std::string_view selectModeTokens[] = {
     "object", "vertex", "edge", "polygon",
 };
 constexpr Rule selectMode{.type = Type::String, .tokens = selectModeTokens};
 constexpr Rule selectComponentsItem{.type = Type::Integer, .alternate = Type::String};
-constexpr Rule selectComponents{.type = Type::Array, .maxCount = 100000, .item = &selectComponentsItem};
+constexpr Rule selectComponents{.type = Type::Array, .item = &selectComponentsItem};
 constexpr Property selectInputFields[] = {
     {"ids", &names, true}, {"mode", &selectMode}, {"components", &selectComponents},
 };
 constexpr Rule selectInput{.type = Type::Object, .properties = selectInputFields};
 
-constexpr Rule namesMin1Max10000{.type = Type::Array, .minCount = 1, .maxCount = 10000, .item = &text4096};
 constexpr std::string_view transformChannelTokens[] = {
     "position", "rotation", "size",
 };
@@ -76,7 +75,7 @@ constexpr std::string_view transformCoordinatesTokens[] = {
 };
 constexpr Rule transformCoordinates{.tokens = transformCoordinatesTokens};
 constexpr Property transformInputFields[] = {
-    {"ids", &namesMin1Max10000}, {"channel", &transformChannel, true},
+    {"ids", &requiredNames}, {"channel", &transformChannel, true},
     {"axis", &integerValueFrom0To2, true}, {"value", &numberValue, true},
     {"coordinates", &transformCoordinates},
 };
@@ -94,44 +93,43 @@ constexpr Rule historyInput{.type = Type::Object, .properties = historyInputFiel
 constexpr Rule noArguments{.type = Type::Object};
 
 constexpr Property connectInputFields[] = {
-    {"ids", &namesMax100000, true},
+    {"ids", &names, true},
 };
 constexpr Rule connectInput{.type = Type::Object, .properties = connectInputFields};
 
 constexpr Property convertInputFields[] = {
-    {"id", &text4096, true},
+    {"id", &text, true},
 };
 constexpr Rule convertInput{.type = Type::Object, .properties = convertInputFields};
 
 constexpr Property duplicateInputFields[] = {
-    {"ids", &namesMin1Max10000, true},
+    {"ids", &requiredNames, true},
 };
 constexpr Rule duplicateInput{.type = Type::Object, .properties = duplicateInputFields};
 
-constexpr Rule namesMax10000{.type = Type::Array, .maxCount = 10000, .item = &text4096};
 constexpr Property tagSetInputFields[] = {
-    {"ids", &namesMax10000, true}, {"kind", &text4096, true}, {"enabled", &flagValue, true},
-    {"uid", &text4096}, {"add", &flagValue}, {"params", &openObject},
+    {"ids", &names, true}, {"kind", &text, true}, {"enabled", &flagValue, true},
+    {"uid", &text}, {"add", &flagValue}, {"params", &openObject},
 };
 constexpr Rule tagSetInput{.type = Type::Object, .properties = tagSetInputFields};
 
 constexpr Property tagReadInputFields[] = {
-    {"ids", &namesMax10000, true}, {"kind", &text4096, true},
+    {"ids", &names, true}, {"kind", &text, true},
 };
 constexpr Rule tagReadInput{.type = Type::Object, .properties = tagReadInputFields};
 
 constexpr Property pluginsDescribeInputFields[] = {
-    {"plugin", &text4096, true},
+    {"plugin", &text, true},
 };
 constexpr Rule pluginsDescribeInput{.type = Type::Object, .properties = pluginsDescribeInputFields};
 
 constexpr Property pluginsCommandInputFields[] = {
-    {"id", &text4096, true}, {"operation", &text4096, true}, {"args", &openObject},
+    {"id", &text, true}, {"operation", &text, true}, {"args", &openObject},
 };
 constexpr Rule pluginsCommandInput{.type = Type::Object, .properties = pluginsCommandInputFields};
 
 constexpr Property pluginsCreateInputFields[] = {
-    {"plugin", &text4096, true}, {"type", &text4096},
+    {"plugin", &text, true}, {"type", &text},
 };
 constexpr Rule pluginsCreateInput{.type = Type::Object, .properties = pluginsCreateInputFields};
 
@@ -147,7 +145,7 @@ constexpr Property curvesViewInputFields[] = {
 constexpr Rule curvesViewInput{.type = Type::Object, .properties = curvesViewInputFields};
 
 constexpr Property sceneCatalogueInputFields[] = {
-    {"type", &text4096, true}, {"params", &openObject},
+    {"type", &text, true}, {"params", &openObject},
 };
 constexpr Rule sceneCatalogueInput{.type = Type::Object, .properties = sceneCatalogueInputFields};
 
@@ -161,7 +159,6 @@ constexpr std::string_view programsPanelActionTokens[] = {
     "inspect", "open", "focus", "close",
 };
 constexpr Rule programsPanelAction{.tokens = programsPanelActionTokens};
-constexpr Rule text128{.type = Type::String, .maxCount = 128};
 constexpr std::string_view programsPanelModeTokens[] = {
     "auto", "overlay", "window",
 };
@@ -182,18 +179,17 @@ constexpr const Rule* programsPanelWidthChoices[] = {&numberValueFrom1, &program
 constexpr Rule programsPanelWidth{.choices = programsPanelWidthChoices};
 constexpr const Rule* programsPanelMinWidthChoices[] = {&numberValueFrom1, &nullValue};
 constexpr Rule programsPanelMinWidth{.choices = programsPanelMinWidthChoices};
-constexpr Rule integerValueFromMinus1000To10000{.type = Type::Integer, .low = -1000, .high = 10000};
-constexpr const Rule* programsPanelZIndexChoices[] = {&integerValueFromMinus1000To10000, &nullValue};
+constexpr Rule surfaceStackOrder{.type = Type::Integer};
+constexpr const Rule* programsPanelZIndexChoices[] = {&surfaceStackOrder, &nullValue};
 constexpr Rule programsPanelZIndex{.choices = programsPanelZIndexChoices};
-constexpr Rule text64{.type = Type::String, .maxCount = 64};
 constexpr Property programsPanelInputFields[] = {
-    {"action", &programsPanelAction}, {"id", &text128}, {"mode", &programsPanelMode},
+    {"action", &programsPanelAction}, {"id", &text}, {"mode", &programsPanelMode},
     {"anchor", &programsPanelAnchor}, {"x", &programsPanelX}, {"y", &programsPanelX},
     {"right", &programsPanelX}, {"bottom", &programsPanelX}, {"width", &programsPanelWidth},
     {"height", &programsPanelWidth}, {"minWidth", &programsPanelMinWidth},
     {"minHeight", &programsPanelMinWidth}, {"maxWidth", &programsPanelMinWidth},
     {"maxHeight", &programsPanelMinWidth}, {"zIndex", &programsPanelZIndex}, {"visible", &flagValue},
-    {"title", &text128}, {"resizable", &flagValue}, {"background", &text64},
+    {"title", &text}, {"resizable", &flagValue}, {"background", &text},
 };
 constexpr Rule programsPanelInput{.type = Type::Object, .properties = programsPanelInputFields};
 
@@ -202,13 +198,13 @@ constexpr std::string_view programsSurfacesActionTokens[] = {
 };
 constexpr Rule programsSurfacesAction{.tokens = programsSurfacesActionTokens};
 constexpr Property programsSurfacesInputFields[] = {
-    {"action", &programsSurfacesAction}, {"id", &text128}, {"enabled", &flagValue},
+    {"action", &programsSurfacesAction}, {"id", &text}, {"enabled", &flagValue},
     {"mode", &programsPanelMode}, {"anchor", &programsPanelAnchor}, {"x", &programsPanelX},
     {"y", &programsPanelX}, {"right", &programsPanelX}, {"bottom", &programsPanelX},
     {"width", &programsPanelWidth}, {"height", &programsPanelWidth}, {"minWidth", &programsPanelMinWidth},
     {"minHeight", &programsPanelMinWidth}, {"maxWidth", &programsPanelMinWidth},
     {"maxHeight", &programsPanelMinWidth}, {"zIndex", &programsPanelZIndex}, {"visible", &flagValue},
-    {"title", &text128}, {"resizable", &flagValue}, {"background", &text64},
+    {"title", &text}, {"resizable", &flagValue}, {"background", &text},
 };
 constexpr Rule programsSurfacesInput{.type = Type::Object, .properties = programsSurfacesInputFields};
 
@@ -219,15 +215,15 @@ constexpr Property programsStartInputFields[] = {
 constexpr Rule programsStartInput{.type = Type::Object, .properties = programsStartInputFields};
 
 constexpr Rule anyValue{};
-constexpr Rule programsInvokeArgs{.type = Type::Array, .maxCount = 128, .item = &anyValue};
+constexpr Rule values{.type = Type::Array, .item = &anyValue};
 constexpr Property programsInvokeInputFields[] = {
-    {"owner", &text32, true}, {"id", &textExact32, true}, {"method", &text128, true},
-    {"args", &programsInvokeArgs},
+    {"owner", &text32, true}, {"id", &textExact32, true}, {"method", &text, true},
+    {"args", &values},
 };
 constexpr Rule programsInvokeInput{.type = Type::Object, .properties = programsInvokeInputFields};
 
 constexpr Property programsJobInputFields[] = {
-    {"jobId", &text64, true},
+    {"jobId", &text, true},
 };
 constexpr Rule programsJobInput{.type = Type::Object, .properties = programsJobInputFields};
 
@@ -244,35 +240,34 @@ constexpr Rule authorDataGetInput{.type = Type::Object, .properties = authorData
 
 constexpr Rule integerValueFrom0To9007199254740990{.type = Type::Integer, .low = 0, .high = 9007199254740990};
 constexpr Property authorDataReplaceExpectedFields[] = {
-    {"epoch", &text4096, true}, {"revision", &integerValueFrom0To9007199254740990, true},
+    {"epoch", &text, true}, {"revision", &integerValueFrom0To9007199254740990, true},
 };
 constexpr Rule authorDataReplaceExpected{.type = Type::Object, .properties = authorDataReplaceExpectedFields};
 
-constexpr Rule authorDataReplaceRecords{.type = Type::Array, .maxCount = 512, .item = &anyValue};
 constexpr Property authorDataReplaceInputFields[] = {
     {"owner", &text32, true}, {"expected", &authorDataReplaceExpected, true},
-    {"records", &authorDataReplaceRecords, true},
+    {"records", &values, true},
 };
 constexpr Rule authorDataReplaceInput{.type = Type::Object, .properties = authorDataReplaceInputFields};
 
 constexpr Property fieldsReadInputFields[] = {
-    {"owner", &text32, true}, {"field", &text128, true},
+    {"owner", &text32, true}, {"field", &text, true},
 };
 constexpr Rule fieldsReadInput{.type = Type::Object, .properties = fieldsReadInputFields};
 
-constexpr Rule fieldsReadBatchReads{.type = Type::Array, .minCount = 1, .maxCount = 128, .item = &fieldsReadInput};
+constexpr Rule fieldsReadBatchReads{.type = Type::Array, .minCount = 1, .item = &fieldsReadInput};
 constexpr Property fieldsReadBatchInputFields[] = {
-    {"reads", &fieldsReadBatchReads, true}, {"epoch", &text4096},
+    {"reads", &fieldsReadBatchReads, true}, {"epoch", &text},
 };
 constexpr Rule fieldsReadBatchInput{.type = Type::Object, .properties = fieldsReadBatchInputFields};
 
 constexpr Property fieldsWriteWritesItemFields[] = {
-    {"owner", &text32, true}, {"field", &text4096, true}, {"value", &anyValue, true},
-    {"epoch", &text4096, true}, {"revision", &integerValueFrom0To9007199254740990, true},
+    {"owner", &text32, true}, {"field", &text, true}, {"value", &anyValue, true},
+    {"epoch", &text, true}, {"revision", &integerValueFrom0To9007199254740990, true},
 };
 constexpr Rule fieldsWriteWritesItem{.type = Type::Object, .properties = fieldsWriteWritesItemFields};
 
-constexpr Rule fieldsWriteWrites{.type = Type::Array, .minCount = 1, .maxCount = 128, .item = &fieldsWriteWritesItem};
+constexpr Rule fieldsWriteWrites{.type = Type::Array, .minCount = 1, .item = &fieldsWriteWritesItem};
 constexpr Property fieldsWriteInputFields[] = {
     {"writes", &fieldsWriteWrites, true},
 };
@@ -283,9 +278,9 @@ constexpr Property viewSoloInputFields[] = {
 };
 constexpr Rule viewSoloInput{.type = Type::Object, .properties = viewSoloInputFields};
 
-constexpr Rule diagnosticsSoftSelectionVertices{.type = Type::Array, .maxCount = 1000, .item = &integerValueFrom0};
+constexpr Rule indices{.type = Type::Array, .item = &integerValueFrom0};
 constexpr Property diagnosticsSoftSelectionInputFields[] = {
-    {"id", &text4096, true}, {"vertices", &diagnosticsSoftSelectionVertices, true},
+    {"id", &text, true}, {"vertices", &indices, true},
 };
 constexpr Rule diagnosticsSoftSelectionInput{.type = Type::Object, .properties = diagnosticsSoftSelectionInputFields};
 
@@ -298,31 +293,30 @@ constexpr std::string_view morphEditModeTokens[] = {
 };
 constexpr Rule morphEditMode{.tokens = morphEditModeTokens};
 constexpr Rule morphEditDeltasItem{.type = Type::Array, .maxCount = 2};
-constexpr Rule morphEditDeltas{.type = Type::Array, .maxCount = 1000000, .item = &morphEditDeltasItem};
-constexpr Rule namesMax1000000{.type = Type::Array, .maxCount = 1000000, .item = &text4096};
+constexpr Rule morphEditDeltas{.type = Type::Array, .item = &morphEditDeltasItem};
 constexpr Rule numbersMax3{.type = Type::Array, .maxCount = 3, .item = &numberValue};
 constexpr Property morphEditRegionsItemFields[] = {
-    {"controls", &namesMax1000000, true}, {"center", &numbersMax3, true}, {"axis", &numbersMax3, true},
+    {"controls", &names, true}, {"center", &numbersMax3, true}, {"axis", &numbersMax3, true},
     {"angle", &numberValue, true}, {"position", &numbersMax3}, {"scale", &numbersMax3},
     {"referenceFrame", &flagValue},
 };
 constexpr Rule morphEditRegionsItem{.type = Type::Object, .properties = morphEditRegionsItemFields};
 
-constexpr Rule morphEditRegions{.type = Type::Array, .maxCount = 10000, .item = &morphEditRegionsItem};
+constexpr Rule morphEditRegions{.type = Type::Array, .item = &morphEditRegionsItem};
 constexpr Rule integerValueFrom0To100{.type = Type::Integer, .low = 0, .high = 100};
 constexpr std::string_view morphEditInterpolationTokens[] = {
     "Arc", "Linear", "Spline",
 };
 constexpr Rule morphEditInterpolation{.tokens = morphEditInterpolationTokens};
-constexpr Rule namesMax3{.type = Type::Array, .maxCount = 3, .item = &text4096};
+constexpr Rule namesMax3{.type = Type::Array, .maxCount = 3, .item = &text};
 constexpr Property morphEditGroupsItemFields[] = {
-    {"controls", &namesMax1000000, true}, {"axes", &namesMax3, true}, {"center", &numbersMax3},
+    {"controls", &names, true}, {"axes", &namesMax3, true}, {"center", &numbersMax3},
 };
 constexpr Rule morphEditGroupsItem{.type = Type::Object, .properties = morphEditGroupsItemFields};
 
-constexpr Rule morphEditGroups{.type = Type::Array, .maxCount = 10000, .item = &morphEditGroupsItem};
+constexpr Rule morphEditGroups{.type = Type::Array, .item = &morphEditGroupsItem};
 constexpr Property morphEditInputFields[] = {
-    {"id", &text4096, true}, {"action", &morphEditAction, true}, {"name", &text4096}, {"pose", &text4096},
+    {"id", &text, true}, {"action", &morphEditAction, true}, {"name", &text}, {"pose", &text},
     {"mode", &morphEditMode}, {"values", &openObject}, {"deltas", &morphEditDeltas},
     {"regions", &morphEditRegions}, {"frame", &integerValueFrom0To100}, {"min", &numberValue},
     {"max", &numberValue}, {"interpolation", &morphEditInterpolation}, {"nativeCurves", &flagValue},
@@ -330,21 +324,20 @@ constexpr Property morphEditInputFields[] = {
 };
 constexpr Rule morphEditInput{.type = Type::Object, .properties = morphEditInputFields};
 
-constexpr Rule text188743680{.type = Type::String, .maxCount = 188743680};
-constexpr Rule integerValueFrom1To300{.type = Type::Integer, .low = 1, .high = 300};
-constexpr Rule numberValueAbove0To240{.type = Type::Number, .exclusiveLow = true, .low = 0, .high = 240};
-constexpr Rule integerValueFrom0To100000{.type = Type::Integer, .low = 0, .high = 100000};
-constexpr Rule integerValueFrom1To100000{.type = Type::Integer, .low = 1, .high = 100000};
+constexpr Rule positiveUint32{.type = Type::Integer, .low = 1, .high = 4294967295};
+constexpr Rule numberValueAbove0{.type = Type::Number, .exclusiveLow = true, .low = 0};
+constexpr Rule integerValueFrom1{.type = Type::Integer, .low = 1};
+constexpr Rule skeletonFrame{.type = Type::Integer, .low = 0, .high = TimelineState::maxExactFrame};
 constexpr std::string_view morphImportSkeletonModeTokens[] = {
     "keyframes", "poses",
 };
 constexpr Rule morphImportSkeletonMode{.tokens = morphImportSkeletonModeTokens};
-constexpr Rule numbersMax300{.type = Type::Array, .maxCount = 300, .item = &numberValue};
+constexpr Rule numbers{.type = Type::Array, .item = &numberValue};
 constexpr Property morphImportSkeletonInputFields[] = {
-    {"url", &text4096}, {"base64", &text188743680}, {"name", &text4096}, {"id", &text4096},
-    {"animation", &integerValueFrom0}, {"skin", &integerValueFrom0}, {"samples", &integerValueFrom1To300},
-    {"fps", &numberValueAbove0To240}, {"frameStart", &integerValueFrom0To100000},
-    {"frameEnd", &integerValueFrom1To100000}, {"mode", &morphImportSkeletonMode}, {"times", &numbersMax300},
+    {"url", &text}, {"base64", &text}, {"name", &text}, {"id", &text},
+    {"animation", &integerValueFrom0}, {"skin", &integerValueFrom0}, {"samples", &positiveUint32},
+    {"fps", &numberValueAbove0}, {"frameStart", &skeletonFrame},
+    {"frameEnd", &skeletonFrame}, {"mode", &morphImportSkeletonMode}, {"times", &numbers},
     {"inspectOnly", &flagValue}, {"clearExisting", &flagValue},
 };
 constexpr Rule morphImportSkeletonInput{.type = Type::Object, .properties = morphImportSkeletonInputFields};
@@ -352,12 +345,10 @@ constexpr Rule morphImportSkeletonInput{.type = Type::Object, .properties = morp
 constexpr Rule numberValueFrom0{.type = Type::Number, .low = 0};
 constexpr Rule numbersMin3Max3{.type = Type::Array, .minCount = 3, .maxCount = 3, .item = &numberValue};
 constexpr Rule numberValueFrom0To1{.type = Type::Number, .low = 0, .high = 1};
-constexpr Rule integerValueFrom1To32{.type = Type::Integer, .low = 1, .high = 32};
 constexpr std::string_view physicsConfigureCollidersItemOption1TypeTokens[] = {
     "sphere",
 };
 constexpr Rule physicsConfigureCollidersItemOption1Type{.tokens = physicsConfigureCollidersItemOption1TypeTokens};
-constexpr Rule numberValueAbove0{.type = Type::Number, .exclusiveLow = true, .low = 0};
 constexpr Property physicsConfigureCollidersItemOption1Fields[] = {
     {"type", &physicsConfigureCollidersItemOption1Type, true}, {"center", &numbersMin3Max3, true},
     {"radius", &numberValueAbove0, true},
@@ -376,42 +367,41 @@ constexpr Rule physicsConfigureCollidersItemOption2{.type = Type::Object, .prope
 
 constexpr const Rule* physicsConfigureCollidersItemChoices[] = {&physicsConfigureCollidersItemOption1, &physicsConfigureCollidersItemOption2};
 constexpr Rule physicsConfigureCollidersItem{.choices = physicsConfigureCollidersItemChoices};
-constexpr Rule physicsConfigureColliders{.type = Type::Array, .maxCount = 128, .item = &physicsConfigureCollidersItem};
+constexpr Rule physicsConfigureColliders{.type = Type::Array, .item = &physicsConfigureCollidersItem};
+constexpr Rule physicsGroundY{.type = Type::Number, .alternate = Type::Null, .low = -3.4028234663852886e38, .high = 3.4028234663852886e38};
+static_assert(physicsGroundY.high == std::numeric_limits<float>::max());
 constexpr Property physicsConfigureInputFields[] = {
-    {"id", &text4096, true}, {"enabled", &flagValue}, {"defaultMass", &numberValueFrom0},
+    {"id", &text, true}, {"enabled", &flagValue}, {"defaultMass", &numberValueFrom0},
     {"gravity", &numbersMin3Max3}, {"damping", &numberValueFrom0To1}, {"stiffness", &numberValueFrom0To1},
     {"bendStiffness", &numberValueFrom0To1}, {"followStiffness", &numberValueFrom0To1},
-    {"substeps", &integerValueFrom1To32}, {"groundY", &programsPanelX},
+    {"substeps", &positiveUint32}, {"groundY", &physicsGroundY},
     {"colliders", &physicsConfigureColliders}, {"remove", &flagValue},
 };
 constexpr Rule physicsConfigureInput{.type = Type::Object, .properties = physicsConfigureInputFields};
 
 constexpr Property physicsSetMassesInputFields[] = {
-    {"id", &text4096, true}, {"masses", &openObject}, {"defaultMass", &numberValueFrom0},
+    {"id", &text, true}, {"masses", &openObject}, {"defaultMass", &numberValueFrom0},
     {"replace", &flagValue},
 };
 constexpr Rule physicsSetMassesInput{.type = Type::Object, .properties = physicsSetMassesInputFields};
 
-constexpr Rule integerValueFrom1To600{.type = Type::Integer, .low = 1, .high = 600};
-constexpr Rule numberValueAbove0To1{.type = Type::Number, .exclusiveLow = true, .low = 0, .high = 1};
 constexpr Property physicsStepInputFields[] = {
-    {"id", &text4096}, {"steps", &integerValueFrom1To600}, {"dt", &numberValueAbove0To1},
+    {"id", &text}, {"steps", &integerValueFrom1}, {"dt", &numberValueAbove0},
 };
 constexpr Rule physicsStepInput{.type = Type::Object, .properties = physicsStepInputFields};
 
 constexpr Property physicsResetInputFields[] = {
-    {"id", &text4096},
+    {"id", &text},
 };
 constexpr Rule physicsResetInput{.type = Type::Object, .properties = physicsResetInputFields};
 
-constexpr Rule integerValueFrom0To10000000{.type = Type::Integer, .low = 0, .high = 10000000};
 constexpr Rule animationKeyValue{.type = Type::Number, .alternate = Type::Array, .maxCount = 3, .item = &numberValue};
 constexpr std::string_view animationKeyInterpolationTokens[] = {
     "soft", "hard",
 };
 constexpr Rule animationKeyInterpolation{.tokens = animationKeyInterpolationTokens};
 constexpr Property animationKeyInputFields[] = {
-    {"id", &text4096, true}, {"path", &text4096, true}, {"frame", &integerValueFrom0To10000000, true},
+    {"id", &text, true}, {"path", &text, true}, {"frame", &integerValueFrom0, true},
     {"value", &animationKeyValue, true}, {"interpolation", &animationKeyInterpolation},
 };
 constexpr Rule animationKeyInput{.type = Type::Object, .properties = animationKeyInputFields};
@@ -422,7 +412,7 @@ constexpr Property animationSeekInputFields[] = {
 constexpr Rule animationSeekInput{.type = Type::Object, .properties = animationSeekInputFields};
 
 constexpr Property animationTrajectoryInputFields[] = {
-    {"id", &text4096, true}, {"frame", &integerValueFrom0},
+    {"id", &text, true}, {"frame", &integerValueFrom0},
 };
 constexpr Rule animationTrajectoryInput{.type = Type::Object, .properties = animationTrajectoryInputFields};
 
@@ -431,46 +421,44 @@ constexpr std::string_view animationTangentSideTokens[] = {
 };
 constexpr Rule animationTangentSide{.tokens = animationTangentSideTokens};
 constexpr Property animationTangentInputFields[] = {
-    {"id", &text4096, true}, {"frame", &integerValueFrom0, true}, {"side", &animationTangentSide, true},
+    {"id", &text, true}, {"frame", &integerValueFrom0, true}, {"side", &animationTangentSide, true},
     {"vector", &numbersMin3Max3, true}, {"independent", &flagValue},
 };
 constexpr Rule animationTangentInput{.type = Type::Object, .properties = animationTangentInputFields};
 
-constexpr Rule animationCaptureVertices{.type = Type::Array, .maxCount = 100000, .item = &integerValueFrom0};
 constexpr Property animationCaptureInputFields[] = {
-    {"id", &text4096}, {"vertices", &animationCaptureVertices},
+    {"id", &text}, {"vertices", &indices},
 };
 constexpr Rule animationCaptureInput{.type = Type::Object, .properties = animationCaptureInputFields};
 
 constexpr Property animationSampleTransformsInputFields[] = {
-    {"ids", &namesMax10000, true}, {"timeSec", &numberValue, true},
+    {"ids", &names, true}, {"timeSec", &numberValue, true},
 };
 constexpr Rule animationSampleTransformsInput{.type = Type::Object, .properties = animationSampleTransformsInputFields};
 
-constexpr Rule text1048576{.type = Type::String, .maxCount = 1048576};
 constexpr Property docsCreateInputFields[] = {
-    {"text", &text1048576, true}, {"version", &text128, true},
+    {"text", &text, true}, {"version", &text, true},
 };
 constexpr Rule docsCreateInput{.type = Type::Object, .properties = docsCreateInputFields};
 
 constexpr Property docsDeleteInputFields[] = {
-    {"version", &text128, true},
+    {"version", &text, true},
 };
 constexpr Rule docsDeleteInput{.type = Type::Object, .properties = docsDeleteInputFields};
 
 constexpr Property docsReplaceInputFields[] = {
     {"start", &integerValueFrom0, true}, {"end", &integerValueFrom0, true},
-    {"expected", &text1048576, true}, {"text", &text1048576, true}, {"version", &text128, true},
+    {"expected", &text, true}, {"text", &text, true}, {"version", &text, true},
 };
 constexpr Rule docsReplaceInput{.type = Type::Object, .properties = docsReplaceInputFields};
 
 constexpr Property docsSearchInputFields[] = {
-    {"query", &text1048576, true},
+    {"query", &text, true},
 };
 constexpr Rule docsSearchInput{.type = Type::Object, .properties = docsSearchInputFields};
 
 constexpr Property sceneDeleteInputFields[] = {
-    {"ids", &namesMax10000, true},
+    {"ids", &names, true},
 };
 constexpr Rule sceneDeleteInput{.type = Type::Object, .properties = sceneDeleteInputFields};
 
@@ -491,12 +479,12 @@ constexpr Property selectionPickInputFields[] = {
 constexpr Rule selectionPickInput{.type = Type::Object, .properties = selectionPickInputFields};
 
 constexpr Property materialRenameInputFields[] = {
-    {"material", &text4096, true}, {"name", &text4096, true},
+    {"material", &text, true}, {"name", &text, true},
 };
 constexpr Rule materialRenameInput{.type = Type::Object, .properties = materialRenameInputFields};
 
 constexpr Property materialCreateInputFields[] = {
-    {"name", &text4096}, {"params", &openObject},
+    {"name", &text}, {"params", &openObject},
 };
 constexpr Rule materialCreateInput{.type = Type::Object, .properties = materialCreateInputFields};
 
@@ -509,21 +497,20 @@ constexpr std::string_view materialTextureChannelTokens[] = {
 };
 constexpr Rule materialTextureChannel{.tokens = materialTextureChannelTokens};
 constexpr Property materialTextureInputFields[] = {
-    {"material", &text4096, true}, {"slot", &materialTextureSlot, true}, {"url", &text4096},
-    {"asset", &text4096}, {"base64", &text188743680}, {"name", &text4096},
+    {"material", &text, true}, {"slot", &materialTextureSlot, true}, {"url", &text},
+    {"asset", &text}, {"base64", &text}, {"name", &text},
     {"channel", &materialTextureChannel}, {"packed", &flagValue}, {"remove", &flagValue},
 };
 constexpr Rule materialTextureInput{.type = Type::Object, .properties = materialTextureInputFields};
 
-constexpr Rule materialAssignFaces{.type = Type::Array, .minCount = 1, .maxCount = 500000, .item = &integerValueFrom0};
-constexpr const Rule* materialAssignCellsItemChoices[] = {&integerValueFrom0, &text4096};
+constexpr Rule materialAssignFaces{.type = Type::Array, .minCount = 1, .item = &integerValueFrom0};
+constexpr const Rule* materialAssignCellsItemChoices[] = {&integerValueFrom0, &text};
 constexpr Rule materialAssignCellsItem{.choices = materialAssignCellsItemChoices};
-constexpr Rule materialAssignCells{.type = Type::Array, .minCount = 1, .maxCount = 100000, .item = &materialAssignCellsItem};
-constexpr Rule namesMin1Max1000{.type = Type::Array, .minCount = 1, .maxCount = 1000, .item = &text4096};
+constexpr Rule materialAssignCells{.type = Type::Array, .minCount = 1, .item = &materialAssignCellsItem};
 constexpr Property materialAssignInputFields[] = {
-    {"id", &text4096, true}, {"material", &text4096, true}, {"selection", &flagValue},
-    {"faces", &materialAssignFaces}, {"cells", &materialAssignCells}, {"surface", &text4096},
-    {"surfaces", &namesMin1Max1000},
+    {"id", &text, true}, {"material", &text, true}, {"selection", &flagValue},
+    {"faces", &materialAssignFaces}, {"cells", &materialAssignCells}, {"surface", &text},
+    {"surfaces", &requiredNames},
 };
 constexpr Rule materialAssignInput{.type = Type::Object, .properties = materialAssignInputFields};
 
@@ -532,33 +519,32 @@ constexpr std::string_view materialSurfacesActionTokens[] = {
 };
 constexpr Rule materialSurfacesAction{.tokens = materialSurfacesActionTokens};
 constexpr Property materialSurfacesInputFields[] = {
-    {"id", &text4096, true}, {"action", &materialSurfacesAction}, {"name", &text4096},
+    {"id", &text, true}, {"action", &materialSurfacesAction}, {"name", &text},
     {"cells", &materialAssignCells}, {"selection", &flagValue},
 };
 constexpr Rule materialSurfacesInput{.type = Type::Object, .properties = materialSurfacesInputFields};
 
 constexpr Property materialRemoveInputFields[] = {
-    {"id", &text4096, true}, {"tag", &text4096},
+    {"id", &text, true}, {"tag", &text},
 };
 constexpr Rule materialRemoveInput{.type = Type::Object, .properties = materialRemoveInputFields};
 
 constexpr Property uvInspectInputFields[] = {
-    {"id", &text4096, true}, {"includeCells", &flagValue}, {"includeTriangles", &flagValue},
-    {"maxItems", &integerValueFrom1To100000},
+    {"id", &text, true}, {"includeCells", &flagValue}, {"includeTriangles", &flagValue},
+    {"maxItems", &integerValueFrom1},
 };
 constexpr Rule uvInspectInput{.type = Type::Object, .properties = uvInspectInputFields};
 
 constexpr Rule numbersMin2Max2{.type = Type::Array, .minCount = 2, .maxCount = 2, .item = &numberValue};
-constexpr Rule uvSetCellsItemUv{.type = Type::Array, .maxCount = 1024, .item = &numbersMin2Max2};
+constexpr Rule uvPairs{.type = Type::Array, .item = &numbersMin2Max2};
 constexpr Property uvSetCellsItemFields[] = {
-    {"index", &integerValueFrom0}, {"edgeKey", &text4096}, {"uv", &uvSetCellsItemUv},
+    {"index", &integerValueFrom0}, {"edgeKey", &text}, {"uv", &uvPairs},
 };
 constexpr Rule uvSetCellsItem{.type = Type::Object, .properties = uvSetCellsItemFields};
 
-constexpr Rule uvSetCells{.type = Type::Array, .minCount = 1, .maxCount = 200000, .item = &uvSetCellsItem};
-constexpr Rule numbersMax6000000{.type = Type::Array, .maxCount = 6000000, .item = &numberValue};
+constexpr Rule uvSetCells{.type = Type::Array, .minCount = 1, .item = &uvSetCellsItem};
 constexpr Property uvSetInputFields[] = {
-    {"id", &text4096, true}, {"cells", &uvSetCells}, {"triangles", &numbersMax6000000},
+    {"id", &text, true}, {"cells", &uvSetCells}, {"triangles", &numbers},
     {"remove", &flagValue},
 };
 constexpr Rule uvSetInput{.type = Type::Object, .properties = uvSetInputFields};
@@ -572,28 +558,24 @@ constexpr std::string_view uvUnwrapAxisTokens[] = {
 };
 constexpr Rule uvUnwrapAxis{.tokens = uvUnwrapAxisTokens};
 constexpr Rule numberValueFrom0To0Point4{.type = Type::Number, .low = 0, .high = 0.4};
-constexpr Rule uvUnwrapCells{.type = Type::Array, .maxCount = 200000, .item = &integerValueFrom0};
-constexpr Rule uvUnwrapFaces{.type = Type::Array, .maxCount = 500000, .item = &integerValueFrom0};
 constexpr Property uvUnwrapInputFields[] = {
-    {"id", &text4096, true}, {"method", &uvUnwrapMethod}, {"axis", &uvUnwrapAxis},
-    {"padding", &numberValueFrom0To0Point4}, {"scale", &numberValueAbove0}, {"cells", &uvUnwrapCells},
-    {"faces", &uvUnwrapFaces},
+    {"id", &text, true}, {"method", &uvUnwrapMethod}, {"axis", &uvUnwrapAxis},
+    {"padding", &numberValueFrom0To0Point4}, {"scale", &numberValueAbove0}, {"cells", &indices},
+    {"faces", &indices},
 };
 constexpr Rule uvUnwrapInput{.type = Type::Object, .properties = uvUnwrapInputFields};
 
 constexpr Property uvTransformInputFields[] = {
-    {"id", &text4096, true}, {"translate", &numbersMin2Max2}, {"scale", &numbersMin2Max2},
+    {"id", &text, true}, {"translate", &numbersMin2Max2}, {"scale", &numbersMin2Max2},
     {"rotate", &numberValue}, {"pivot", &numbersMin2Max2}, {"flipU", &flagValue}, {"flipV", &flagValue},
-    {"normalize", &flagValue}, {"padding", &numberValueFrom0To0Point4}, {"cells", &uvUnwrapCells},
-    {"faces", &uvUnwrapFaces},
+    {"normalize", &flagValue}, {"padding", &numberValueFrom0To0Point4}, {"cells", &indices},
+    {"faces", &indices},
 };
 constexpr Rule uvTransformInput{.type = Type::Object, .properties = uvTransformInputFields};
 
-constexpr Rule integerValueFrom64To8192{.type = Type::Integer, .low = 64, .high = 8192};
-constexpr Rule numberValueAbove0To32{.type = Type::Number, .exclusiveLow = true, .low = 0, .high = 32};
 constexpr Property uvRenderTemplateInputFields[] = {
-    {"id", &text4096, true}, {"width", &integerValueFrom64To8192}, {"height", &integerValueFrom64To8192},
-    {"background", &text4096}, {"lineColor", &text4096}, {"lineWidth", &numberValueAbove0To32},
+    {"id", &text, true}, {"width", &integerValueFrom1}, {"height", &integerValueFrom1},
+    {"background", &text}, {"lineColor", &text}, {"lineWidth", &numberValueAbove0},
     {"fillIslands", &flagValue}, {"includeTexture", &flagValue}, {"labels", &flagValue},
 };
 constexpr Rule uvRenderTemplateInput{.type = Type::Object, .properties = uvRenderTemplateInputFields};
@@ -603,40 +585,35 @@ constexpr std::string_view uvWindowActionTokens[] = {
 };
 constexpr Rule uvWindowAction{.tokens = uvWindowActionTokens};
 constexpr Property uvWindowInputFields[] = {
-    {"action", &uvWindowAction, true}, {"id", &text4096},
+    {"action", &uvWindowAction, true}, {"id", &text},
 };
 constexpr Rule uvWindowInput{.type = Type::Object, .properties = uvWindowInputFields};
 
-constexpr Rule namesMax200000{.type = Type::Array, .maxCount = 200000, .item = &text4096};
 constexpr Property splineOutlineInputFields[] = {
-    {"id", &text4096, true}, {"distance", &numberValue, true}, {"segments", &namesMax200000},
+    {"id", &text, true}, {"distance", &numberValue, true}, {"segments", &names},
     {"inner", &flagValue},
 };
 constexpr Rule splineOutlineInput{.type = Type::Object, .properties = splineOutlineInputFields};
 
-constexpr Rule splineLineCutLine{.type = Type::Array, .minCount = 2, .maxCount = 1000, .item = &numbersMin2Max2};
+constexpr Rule splineLineCutLine{.type = Type::Array, .minCount = 2, .item = &numbersMin2Max2};
 constexpr Property splineLineCutInputFields[] = {
-    {"id", &text4096, true}, {"line", &splineLineCutLine, true}, {"visibleOnly", &flagValue},
-    {"useSelection", &flagValue}, {"segments", &namesMax200000},
+    {"id", &text, true}, {"line", &splineLineCutLine, true}, {"visibleOnly", &flagValue},
+    {"useSelection", &flagValue}, {"segments", &names},
 };
 constexpr Rule splineLineCutInput{.type = Type::Object, .properties = splineLineCutInputFields};
 
-constexpr Rule meshInspectVertices{.type = Type::Array, .maxCount = 10000, .item = &integerValueFrom0};
 constexpr Rule numberValueFrom0To180{.type = Type::Number, .low = 0, .high = 180};
 constexpr Property meshInspectInputFields[] = {
-    {"id", &text4096, true}, {"vertices", &meshInspectVertices}, {"faces", &meshInspectVertices},
+    {"id", &text, true}, {"vertices", &indices}, {"faces", &indices},
     {"topology", &flagValue}, {"angle", &numberValueFrom0To180},
 };
 constexpr Rule meshInspectInput{.type = Type::Object, .properties = meshInspectInputFields};
 
-constexpr Rule numbersMax750000{.type = Type::Array, .maxCount = 750000, .item = &numberValue};
-constexpr Rule meshReplaceIndices{.type = Type::Array, .maxCount = 1500000, .item = &integerValueFrom0};
 constexpr Rule integerValueFromMinus1{.type = Type::Integer, .low = -1};
-constexpr Rule meshReplaceSourceFaces{.type = Type::Array, .maxCount = 500000, .item = &integerValueFromMinus1};
-constexpr Rule numbersMax3000000{.type = Type::Array, .maxCount = 3000000, .item = &numberValue};
+constexpr Rule meshReplaceSourceFaces{.type = Type::Array, .item = &integerValueFromMinus1};
 constexpr Property meshReplaceInputFields[] = {
-    {"id", &text4096, true}, {"vertices", &numbersMax750000, true}, {"indices", &meshReplaceIndices, true},
-    {"sourceFaces", &meshReplaceSourceFaces}, {"uv", &numbersMax3000000},
+    {"id", &text, true}, {"vertices", &numbers, true}, {"indices", &indices, true},
+    {"sourceFaces", &meshReplaceSourceFaces}, {"uv", &numbers},
 };
 constexpr Rule meshReplaceInput{.type = Type::Object, .properties = meshReplaceInputFields};
 
@@ -650,16 +627,16 @@ constexpr std::string_view meshEditModeTokens[] = {
 constexpr Rule meshEditMode{.tokens = meshEditModeTokens};
 constexpr Rule numberValueAbove0Below1{.type = Type::Number, .exclusiveLow = true, .exclusiveHigh = true, .low = 0, .high = 1};
 constexpr Property meshEditInputFields[] = {
-    {"id", &text4096, true}, {"op", &meshEditOp, true}, {"mode", &meshEditMode},
-    {"vertices", &animationCaptureVertices}, {"faces", &uvUnwrapFaces}, {"edge", &text4096},
+    {"id", &text, true}, {"op", &meshEditOp, true}, {"mode", &meshEditMode},
+    {"vertices", &indices}, {"faces", &indices}, {"edge", &text},
     {"t", &numberValueAbove0Below1}, {"face", &integerValueFrom0}, {"barycentric", &numbersMin3Max3},
-    {"visibleOnly", &flagValue}, {"useSelection", &flagValue}, {"edges", &namesMax200000},
+    {"visibleOnly", &flagValue}, {"useSelection", &flagValue}, {"edges", &names},
     {"vertex", &integerValueFrom0}, {"line", &splineLineCutLine},
 };
 constexpr Rule meshEditInput{.type = Type::Object, .properties = meshEditInputFields};
 
 constexpr Property selectionLoopInputFields[] = {
-    {"id", &text4096, true}, {"edge", &text4096, true},
+    {"id", &text, true}, {"edge", &text, true},
 };
 constexpr Rule selectionLoopInput{.type = Type::Object, .properties = selectionLoopInputFields};
 
@@ -669,8 +646,8 @@ constexpr Property selectionSoftInputFields[] = {
 constexpr Rule selectionSoftInput{.type = Type::Object, .properties = selectionSoftInputFields};
 
 constexpr Property geometryBevelInputFields[] = {
-    {"id", &text4096, true}, {"size", &numberValue, true}, {"edges", &namesMax200000},
-    {"vertices", &namesMax200000}, {"round", &flagValue},
+    {"id", &text, true}, {"size", &numberValue, true}, {"edges", &names},
+    {"vertices", &names}, {"round", &flagValue},
 };
 constexpr Rule geometryBevelInput{.type = Type::Object, .properties = geometryBevelInputFields};
 
@@ -684,29 +661,28 @@ constexpr Property renderExportInputFields[] = {
 };
 constexpr Rule renderExportInput{.type = Type::Object, .properties = renderExportInputFields};
 
-constexpr Rule renderPixelsPoints{.type = Type::Array, .maxCount = 64, .item = &numbersMin2Max2};
 constexpr Property renderPixelsInputFields[] = {
-    {"points", &renderPixelsPoints, true}, {"linear", &flagValue}, {"view", &integerValueFrom0},
+    {"points", &uvPairs, true}, {"linear", &flagValue}, {"view", &integerValueFrom0},
 };
 constexpr Rule renderPixelsInput{.type = Type::Object, .properties = renderPixelsInputFields};
 
 constexpr Property splineInspectInputFields[] = {
-    {"id", &text4096, true}, {"cells", &flagValue},
+    {"id", &text, true}, {"cells", &flagValue},
 };
 constexpr Rule splineInspectInput{.type = Type::Object, .properties = splineInspectInputFields};
 
 constexpr Property splineReplaceInputFields[] = {
-    {"id", &text4096, true}, {"data", &openObject, true},
+    {"id", &text, true}, {"data", &openObject, true},
 };
 constexpr Rule splineReplaceInput{.type = Type::Object, .properties = splineReplaceInputFields};
 
 constexpr Property splineDeleteInputFields[] = {
-    {"id", &text4096, true}, {"vertices", &namesMax100000}, {"segments", &namesMax200000},
+    {"id", &text, true}, {"vertices", &names}, {"segments", &names},
 };
 constexpr Rule splineDeleteInput{.type = Type::Object, .properties = splineDeleteInputFields};
 
 constexpr Property splineBorderInputFields[] = {
-    {"id", &text4096, true}, {"segments", &namesMax200000, true}, {"enabled", &flagValue, true},
+    {"id", &text, true}, {"segments", &names, true}, {"enabled", &flagValue, true},
 };
 constexpr Rule splineBorderInput{.type = Type::Object, .properties = splineBorderInputFields};
 
@@ -715,24 +691,24 @@ constexpr std::string_view splineTangentsActionTokens[] = {
 };
 constexpr Rule splineTangentsAction{.tokens = splineTangentsActionTokens};
 constexpr Property splineTangentsInputFields[] = {
-    {"id", &text4096, true}, {"vertices", &namesMax100000, true}, {"action", &splineTangentsAction, true},
+    {"id", &text, true}, {"vertices", &names, true}, {"action", &splineTangentsAction, true},
 };
 constexpr Rule splineTangentsInput{.type = Type::Object, .properties = splineTangentsInputFields};
 
 constexpr Property transformApplyInputFields[] = {
-    {"ids", &namesMin1Max10000}, {"position", &numbersMin3Max3}, {"rotation", &numbersMin3Max3},
+    {"ids", &requiredNames}, {"position", &numbersMin3Max3}, {"rotation", &numbersMin3Max3},
     {"size", &numbersMin3Max3}, {"coordinates", &transformCoordinates},
 };
 constexpr Rule transformApplyInput{.type = Type::Object, .properties = transformApplyInputFields};
 
 constexpr Rule numbersMin16Max16{.type = Type::Array, .minCount = 16, .maxCount = 16, .item = &numberValue};
 constexpr Property transformSetLiveBatchItemsItemFields[] = {
-    {"id", &text4096}, {"position", &numbersMin3Max3}, {"rotation", &numbersMin3Max3},
+    {"id", &text}, {"position", &numbersMin3Max3}, {"rotation", &numbersMin3Max3},
     {"scale", &numbersMin3Max3}, {"matrix", &numbersMin16Max16},
 };
 constexpr Rule transformSetLiveBatchItemsItem{.type = Type::Object, .properties = transformSetLiveBatchItemsItemFields};
 
-constexpr Rule transformSetLiveBatchItems{.type = Type::Array, .minCount = 1, .maxCount = 4096, .item = &transformSetLiveBatchItemsItem};
+constexpr Rule transformSetLiveBatchItems{.type = Type::Array, .minCount = 1, .item = &transformSetLiveBatchItemsItem};
 constexpr std::string_view transformSetLiveBatchCoordinatesTokens[] = {
     "local", "world",
 };
@@ -742,74 +718,69 @@ constexpr Property transformSetLiveBatchInputFields[] = {
 };
 constexpr Rule transformSetLiveBatchInput{.type = Type::Object, .properties = transformSetLiveBatchInputFields};
 
-constexpr const Rule* measureGapFromChoices[] = {&text4096, &namesMin1Max10000};
+constexpr const Rule* measureGapFromChoices[] = {&text, &requiredNames};
 constexpr Rule measureGapFrom{.choices = measureGapFromChoices};
 constexpr std::string_view measureGapModeTokens[] = {
     "all", "projection", "closest", "swept",
 };
 constexpr Rule measureGapMode{.tokens = measureGapModeTokens};
-constexpr Rule numberValueFrom0To1000000000{.type = Type::Number, .low = 0, .high = 1000000000};
-constexpr Rule numberValueFrom0Point000001To10{.type = Type::Number, .low = 0.000001, .high = 10};
-constexpr Rule namesMin2Max2{.type = Type::Array, .minCount = 2, .maxCount = 2, .item = &text4096};
-constexpr const Rule* measureGapSweepExcludePairsItemChoices[] = {&text4096, &namesMin2Max2};
+constexpr Rule namesMin2Max2{.type = Type::Array, .minCount = 2, .maxCount = 2, .item = &text};
+constexpr const Rule* measureGapSweepExcludePairsItemChoices[] = {&text, &namesMin2Max2};
 constexpr Rule measureGapSweepExcludePairsItem{.choices = measureGapSweepExcludePairsItemChoices};
-constexpr Rule measureGapSweepExcludePairs{.type = Type::Array, .maxCount = 10000, .item = &measureGapSweepExcludePairsItem};
+constexpr Rule measureGapSweepExcludePairs{.type = Type::Array, .item = &measureGapSweepExcludePairsItem};
 constexpr Property measureGapSweepFields[] = {
-    {"min", &numberValue, true}, {"max", &numberValue, true}, {"clearance", &numberValueFrom0To1000000000},
-    {"tolerance", &numberValueFrom0Point000001To10}, {"exclude", &namesMax10000},
+    {"min", &numberValue, true}, {"max", &numberValue, true}, {"clearance", &numberValueFrom0},
+    {"tolerance", &numberValueAbove0}, {"exclude", &names},
     {"excludePairs", &measureGapSweepExcludePairs},
 };
 constexpr Rule measureGapSweep{.type = Type::Object, .properties = measureGapSweepFields};
 
 constexpr Property measureGapInputFields[] = {
     {"from", &measureGapFrom, true}, {"to", &measureGapFrom, true}, {"direction", &numbersMin3Max3},
-    {"mode", &measureGapMode}, {"sweep", &measureGapSweep}, {"exclude", &namesMax10000},
+    {"mode", &measureGapMode}, {"sweep", &measureGapSweep}, {"exclude", &names},
     {"excludePairs", &measureGapSweepExcludePairs},
 };
 constexpr Rule measureGapInput{.type = Type::Object, .properties = measureGapInputFields};
 
-constexpr Rule numberValueFrom0Point000001To1000000000{.type = Type::Number, .low = 0.000001, .high = 1000000000};
 constexpr std::string_view beltRouteRollersItemSideTokens[] = {
     "tooth", "back",
 };
 constexpr Rule beltRouteRollersItemSide{.tokens = beltRouteRollersItemSideTokens};
 constexpr Rule integerValueFromMinus1To1{.type = Type::Integer, .low = -1, .high = 1};
 constexpr Property beltRouteRollersItemFields[] = {
-    {"id", &text4096}, {"center", &numbersMin3Max3}, {"axis", &numbersMin3Max3},
-    {"pitchRadius", &numberValueFrom0Point000001To1000000000}, {"side", &beltRouteRollersItemSide},
+    {"id", &text}, {"center", &numbersMin3Max3}, {"axis", &numbersMin3Max3},
+    {"pitchRadius", &numberValueAbove0}, {"side", &beltRouteRollersItemSide},
     {"wrapSign", &integerValueFromMinus1To1}, {"twistDeg", &numberValue}, {"twistAfterDeg", &numberValue},
 };
 constexpr Rule beltRouteRollersItem{.type = Type::Object, .properties = beltRouteRollersItemFields};
 
-constexpr Rule beltRouteRollers{.type = Type::Array, .maxCount = 256, .item = &beltRouteRollersItem};
-constexpr Rule numberValueFrom0Point01To1000000{.type = Type::Number, .low = 0.01, .high = 1000000};
-constexpr Rule numberValueFrom0To1000000{.type = Type::Number, .low = 0, .high = 1000000};
+constexpr Rule beltRouteRollers{.type = Type::Array, .item = &beltRouteRollersItem};
 constexpr Property beltRouteSectionFields[] = {
-    {"width", &numberValueFrom0Point01To1000000}, {"backingOffset", &numberValueFrom0To1000000},
-    {"tipOffset", &numberValueFrom0To1000000},
+    {"width", &numberValueAbove0}, {"backingOffset", &numberValueFrom0},
+    {"tipOffset", &numberValueFrom0},
 };
 constexpr Rule beltRouteSection{.type = Type::Object, .properties = beltRouteSectionFields};
 
-constexpr Rule numberValueFrom0Point5To45{.type = Type::Number, .low = 0.5, .high = 45};
+constexpr Rule numberValueAbove0To180{.type = Type::Number, .exclusiveLow = true, .low = 0, .high = 180};
 constexpr std::string_view beltRouteCreateModeTokens[] = {
     "none", "spline", "surface",
 };
 constexpr Rule beltRouteCreateMode{.tokens = beltRouteCreateModeTokens};
 constexpr Property beltRouteCreateFields[] = {
-    {"mode", &beltRouteCreateMode}, {"name", &text4096}, {"parent", &text4096}, {"material", &text4096},
+    {"mode", &beltRouteCreateMode}, {"name", &text}, {"parent", &text}, {"material", &text},
 };
 constexpr Rule beltRouteCreate{.type = Type::Object, .properties = beltRouteCreateFields};
 
 constexpr Property beltRouteInputFields[] = {
     {"rollers", &beltRouteRollers, true}, {"closed", &flagValue}, {"startAttachment", &numbersMin3Max3},
     {"endAttachment", &numbersMin3Max3}, {"section", &beltRouteSection}, {"initialTwistDeg", &numberValue},
-    {"approxAngleDeg", &numberValueFrom0Point5To45}, {"create", &beltRouteCreate},
+    {"approxAngleDeg", &numberValueAbove0To180}, {"create", &beltRouteCreate},
 };
 constexpr Rule beltRouteInput{.type = Type::Object, .properties = beltRouteInputFields};
 
 constexpr Property stockAuditInputFields[] = {
-    {"sheets", &measureGapFrom}, {"cutterAllowance", &numberValueFrom0To1000000},
-    {"edgeAllowance", &numberValueFrom0To1000000}, {"checkSheetEdge", &flagValue},
+    {"sheets", &measureGapFrom}, {"cutterAllowance", &numberValueFrom0},
+    {"edgeAllowance", &numberValueFrom0}, {"checkSheetEdge", &flagValue},
 };
 constexpr Rule stockAuditInput{.type = Type::Object, .properties = stockAuditInputFields};
 
@@ -836,12 +807,12 @@ constexpr Property viewSetInputFields[] = {
     {"index", &integerValueFrom0}, {"single", &flagValue}, {"camera", &numbersMax27},
     {"shading", &viewSetShading}, {"mode", &viewSetMode}, {"coordinates", &transformCoordinates},
     {"snap", &flagValue}, {"quantize", &flagValue}, {"pivot", &flagValue}, {"uv", &flagValue},
-    {"focus", &text4096}, {"focusSelection", &flagValue},
+    {"focus", &text}, {"focusSelection", &flagValue},
 };
 constexpr Rule viewSetInput{.type = Type::Object, .properties = viewSetInputFields};
 
 constexpr Property viewProjectInputFields[] = {
-    {"point", &numbersMin3Max3, true}, {"id", &text4096},
+    {"point", &numbersMin3Max3, true}, {"id", &text},
 };
 constexpr Rule viewProjectInput{.type = Type::Object, .properties = viewProjectInputFields};
 
@@ -851,18 +822,17 @@ constexpr Property viewPickInputFields[] = {
 constexpr Rule viewPickInput{.type = Type::Object, .properties = viewPickInputFields};
 
 constexpr Property sceneMergeInputFields[] = {
-    {"url", &text4096, true},
+    {"url", &text, true},
 };
 constexpr Rule sceneMergeInput{.type = Type::Object, .properties = sceneMergeInputFields};
 
-constexpr Rule text{.type = Type::String};
 constexpr Property sceneOpenInputFields[] = {
-    {"path", &text4096}, {"url", &text}, {"base64", &text}, {"name", &text4096},
+    {"path", &text}, {"url", &text}, {"base64", &text}, {"name", &text},
 };
 constexpr Rule sceneOpenInput{.type = Type::Object, .properties = sceneOpenInputFields};
 
 constexpr Property diagnosticsPixelsInputFields[] = {
-    {"points", &renderPixelsPoints, true}, {"presentation", &flagValue},
+    {"points", &uvPairs, true}, {"presentation", &flagValue},
 };
 constexpr Rule diagnosticsPixelsInput{.type = Type::Object, .properties = diagnosticsPixelsInputFields};
 
@@ -872,13 +842,12 @@ constexpr Property sceneFileSyncInputFields[] = {
 constexpr Rule sceneFileSyncInput{.type = Type::Object, .properties = sceneFileSyncInputFields};
 
 constexpr Property sceneFileReloadInputFields[] = {
-    {"baseVersion", &text4096, true}, {"version", &text4096, true},
+    {"baseVersion", &text, true}, {"version", &text, true},
 };
 constexpr Rule sceneFileReloadInput{.type = Type::Object, .properties = sceneFileReloadInputFields};
 
-constexpr Rule integerValueFrom1To1000{.type = Type::Integer, .low = 1, .high = 1000};
 constexpr Property sceneFileChangesInputFields[] = {
-    {"offset", &integerValueFrom0}, {"limit", &integerValueFrom1To1000}, {"cursor", &integerValueFrom0},
+    {"offset", &integerValueFrom0}, {"limit", &integerValueFrom1}, {"cursor", &integerValueFrom0},
 };
 constexpr Rule sceneFileChangesInput{.type = Type::Object, .properties = sceneFileChangesInputFields};
 
@@ -893,17 +862,17 @@ constexpr Property sceneFileRequestInputFields[] = {
 constexpr Rule sceneFileRequestInput{.type = Type::Object, .properties = sceneFileRequestInputFields};
 
 constexpr Property sceneHostConnectInputFields[] = {
-    {"url", &text4096, true}, {"token", &text4096, true},
+    {"url", &text, true}, {"token", &text, true},
 };
 constexpr Rule sceneHostConnectInput{.type = Type::Object, .properties = sceneHostConnectInputFields};
 
 constexpr Property sceneSaveInputFields[] = {
-    {"path", &text4096}, {"strictMaterials", &flagValue},
+    {"path", &text}, {"strictMaterials", &flagValue},
 };
 constexpr Rule sceneSaveInput{.type = Type::Object, .properties = sceneSaveInputFields};
 
 constexpr Property sceneSaveAsInputFields[] = {
-    {"path", &text4096}, {"name", &text4096}, {"ids", &namesMin1Max10000}, {"includeData", &flagValue},
+    {"path", &text}, {"name", &text}, {"ids", &requiredNames}, {"includeData", &flagValue},
     {"download", &flagValue}, {"createOnly", &flagValue}, {"strictMaterials", &flagValue},
 };
 constexpr Rule sceneSaveAsInput{.type = Type::Object, .properties = sceneSaveAsInputFields};
@@ -913,41 +882,36 @@ constexpr std::string_view sceneExportFormatTokens[] = {
 };
 constexpr Rule sceneExportFormat{.tokens = sceneExportFormatTokens};
 constexpr Property sceneExportInputFields[] = {
-    {"includeData", &flagValue}, {"format", &sceneExportFormat}, {"ids", &namesMin1Max10000},
-    {"name", &text4096}, {"transfer", &flagValue}, {"download", &flagValue},
+    {"includeData", &flagValue}, {"format", &sceneExportFormat}, {"ids", &requiredNames},
+    {"name", &text}, {"transfer", &flagValue}, {"download", &flagValue},
     {"strictMaterials", &flagValue},
 };
 constexpr Rule sceneExportInput{.type = Type::Object, .properties = sceneExportInputFields};
 
-constexpr Rule integerValueFrom1To1048576{.type = Type::Integer, .low = 1, .high = 1048576};
 constexpr Property sceneExportReadInputFields[] = {
-    {"id", &text4096, true}, {"offset", &integerValueFrom0}, {"length", &integerValueFrom1To1048576},
+    {"id", &text, true}, {"offset", &integerValueFrom0}, {"length", &integerValueFrom1},
 };
 constexpr Rule sceneExportReadInput{.type = Type::Object, .properties = sceneExportReadInputFields};
 
-constexpr Rule integerValueFrom0To4294967295{.type = Type::Integer, .low = 0, .high = 4294967295};
-constexpr Rule integerValueFrom0To1000{.type = Type::Integer, .low = 0, .high = 1000};
 constexpr Property diagnosticsReplicasInputFields[] = {
-    {"id", &text4096, true}, {"offset", &integerValueFrom0To4294967295},
-    {"limit", &integerValueFrom0To1000},
+    {"id", &text, true}, {"offset", &integerValueFrom0}, {"limit", &integerValueFrom0},
 };
 constexpr Rule diagnosticsReplicasInput{.type = Type::Object, .properties = diagnosticsReplicasInputFields};
 
-constexpr Rule diagnosticsAppearanceCorners{.type = Type::Array, .maxCount = 64, .item = &integerValueFrom0};
 constexpr Property diagnosticsAppearanceInputFields[] = {
-    {"id", &text4096, true}, {"corners", &diagnosticsAppearanceCorners},
-    {"faces", &diagnosticsAppearanceCorners},
+    {"id", &text, true}, {"corners", &indices},
+    {"faces", &indices},
 };
 constexpr Rule diagnosticsAppearanceInput{.type = Type::Object, .properties = diagnosticsAppearanceInputFields};
 
 constexpr Property diagnosticsMeshInputFields[] = {
-    {"id", &text4096, true}, {"geometry", &flagValue}, {"cells", &diagnosticsAppearanceCorners},
+    {"id", &text, true}, {"geometry", &flagValue}, {"cells", &indices},
     {"volumeOrigin", &numbersMin3Max3},
 };
 constexpr Rule diagnosticsMeshInput{.type = Type::Object, .properties = diagnosticsMeshInputFields};
 
 constexpr Property diagnosticsNormalsInputFields[] = {
-    {"id", &text4096, true}, {"corners", &diagnosticsAppearanceCorners},
+    {"id", &text, true}, {"corners", &indices},
 };
 constexpr Rule diagnosticsNormalsInput{.type = Type::Object, .properties = diagnosticsNormalsInputFields};
 
@@ -956,87 +920,83 @@ constexpr std::string_view meshCreateStorageTokens[] = {
 };
 constexpr Rule meshCreateStorage{.tokens = meshCreateStorageTokens};
 constexpr Property meshCreateInputFields[] = {
-    {"name", &text4096}, {"vertices", &numbersMax750000, true}, {"indices", &meshReplaceIndices, true},
+    {"name", &text}, {"vertices", &numbers, true}, {"indices", &indices, true},
     {"storage", &meshCreateStorage}, {"creaseAngle", &numberValueFrom0To180},
 };
 constexpr Rule meshCreateInput{.type = Type::Object, .properties = meshCreateInputFields};
 
-constexpr Rule integerValueFrom1To120{.type = Type::Integer, .low = 1, .high = 120};
 constexpr Property diagnosticsFrameInputFields[] = {
-    {"frames", &integerValueFrom1To120},
+    {"frames", &integerValueFrom1},
 };
 constexpr Rule diagnosticsFrameInput{.type = Type::Object, .properties = diagnosticsFrameInputFields};
 
-constexpr Rule integerValueFrom0To60000{.type = Type::Integer, .low = 0, .high = 60000};
 constexpr Property sceneFileWaitInputFields[] = {
-    {"after", &integerValueFrom0, true}, {"timeoutMs", &integerValueFrom0To60000},
+    {"after", &integerValueFrom0, true}, {"timeoutMs", &integerValueFrom0},
 };
 constexpr Rule sceneFileWaitInput{.type = Type::Object, .properties = sceneFileWaitInputFields};
 
-constexpr Rule text256{.type = Type::String, .maxCount = 256};
-constexpr Rule integerValueFrom1To86400{.type = Type::Integer, .low = 1, .high = 86400};
 constexpr Property collabJoinInputFields[] = {
-    {"name", &text256, true}, {"task", &text4096}, {"ttlSeconds", &integerValueFrom1To86400},
+    {"name", &text, true}, {"task", &text}, {"ttlSeconds", &integerValueFrom1},
 };
 constexpr Rule collabJoinInput{.type = Type::Object, .properties = collabJoinInputFields};
 
 constexpr Property collabUpdateInputFields[] = {
-    {"session", &text64, true}, {"name", &text256}, {"task", &text4096},
-    {"ttlSeconds", &integerValueFrom1To86400},
+    {"session", &text, true}, {"name", &text}, {"task", &text},
+    {"ttlSeconds", &integerValueFrom1},
 };
 constexpr Rule collabUpdateInput{.type = Type::Object, .properties = collabUpdateInputFields};
 
 constexpr Property collabLeaveInputFields[] = {
-    {"session", &text64, true},
+    {"session", &text, true},
 };
 constexpr Rule collabLeaveInput{.type = Type::Object, .properties = collabLeaveInputFields};
 
 constexpr Property collabParticipantsInputFields[] = {
-    {"offset", &integerValueFrom0}, {"limit", &integerValueFrom1To1000},
+    {"offset", &integerValueFrom0}, {"limit", &integerValueFrom1},
 };
 constexpr Rule collabParticipantsInput{.type = Type::Object, .properties = collabParticipantsInputFields};
 
 constexpr Property collabClaimsInputFields[] = {
-    {"offset", &integerValueFrom0}, {"limit", &integerValueFrom1To1000}, {"session", &text64},
-    {"ids", &namesMin1Max1000}, {"descendants", &flagValue},
+    {"offset", &integerValueFrom0}, {"limit", &integerValueFrom1}, {"session", &text},
+    {"ids", &requiredNames}, {"descendants", &flagValue},
 };
 constexpr Rule collabClaimsInput{.type = Type::Object, .properties = collabClaimsInputFields};
 
 constexpr Property collabClaimInputFields[] = {
-    {"session", &text64, true}, {"ids", &namesMin1Max1000, true}, {"task", &text4096},
+    {"session", &text, true}, {"ids", &requiredNames, true}, {"task", &text},
     {"descendants", &flagValue},
 };
 constexpr Rule collabClaimInput{.type = Type::Object, .properties = collabClaimInputFields};
 
 constexpr Property collabReleaseInputFields[] = {
-    {"session", &text64, true}, {"claim", &text64},
+    {"session", &text, true}, {"claim", &text},
 };
 constexpr Rule collabReleaseInput{.type = Type::Object, .properties = collabReleaseInputFields};
 
 constexpr Property collabMessageInputFields[] = {
-    {"session", &text64, true}, {"to", &text64}, {"text", &text4096, true},
+    {"session", &text, true}, {"to", &text}, {"text", &text, true},
 };
 constexpr Rule collabMessageInput{.type = Type::Object, .properties = collabMessageInputFields};
 
 constexpr Property collabEventsInputFields[] = {
-    {"session", &text64}, {"stream", &text64}, {"after", &integerValueFrom0},
-    {"limit", &integerValueFrom1To1000},
+    {"session", &text}, {"stream", &text}, {"after", &integerValueFrom0},
+    {"limit", &integerValueFrom1},
 };
 constexpr Rule collabEventsInput{.type = Type::Object, .properties = collabEventsInputFields};
 
 constexpr Property collabRunExpectedFields[] = {
-    {"epoch", &text4096, true}, {"revision", &integerValueFrom0, true},
+    {"epoch", &text, true}, {"revision", &integerValueFrom0, true},
 };
 constexpr Rule collabRunExpected{.type = Type::Object, .properties = collabRunExpectedFields};
 
 constexpr Property collabRunInputFields[] = {
-    {"session", &text64, true}, {"requestId", &text128, true}, {"name", &text4096, true},
-    {"args", &openObject}, {"document", &text64}, {"expected", &collabRunExpected},
+    {"session", &text, true}, {"requestId", &text, true}, {"name", &text, true},
+    {"args", &openObject}, {"document", &text}, {"expected", &collabRunExpected},
 };
 constexpr Rule collabRunInput{.type = Type::Object, .properties = collabRunInputFields};
 
 constexpr Property collabRequestInputFields[] = {
-    {"session", &text64, true}, {"requestId", &text128, true}, {"includeResult", &flagValue},
+    {"session", &text, true}, {"requestId", &text, true}, {"includeResult", &flagValue},
 };
 constexpr Rule collabRequestInput{.type = Type::Object, .properties = collabRequestInputFields};
 
@@ -1058,7 +1018,7 @@ constexpr CommandSpec definitions[] = {
      R"help(Set Position/Rotation/Size axis. Optional ids target whole objects in world coordinates by default and leave them selected in Object mode with Pivot Edit off; omit ids for the current object/component selection. One native Undo.)help", &transformInput},
     {Operation::History, "edit.history", CommitReceipt, ResultType::History,
      R"help(Undo or redo one transaction. Return the current selection and changed (false on an empty stack). Status and inspect report both depths, memory and host labels. Clear discards both stacks and returns status. Excluded from atomic batches.)help", &historyInput},
-    {Operation::Inspect, "scene.inspect", ReadOnly | Atomic | CommitReceipt, ResultType::SceneDescription,
+    {Operation::Inspect, "scene.inspect", ReadOnly | Atomic | CommitReceipt | DetachedReply, ResultType::SceneDescription,
      R"help(Read scene, selection, camera and performance state. Groups and Targets report direct inputs in authored order and world bounds in mm. Empty branches use a 12 pixel helper radius in the active view. No geometry readback.)help", &noArguments},
     {Operation::Connect, "scene.connect", Atomic | CommitReceipt, ResultType::Handler,
      R"help(Convert one stage and connect compatible selected object families.)help", &connectInput},
@@ -1117,7 +1077,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::FieldsRead, "fields.read", ReadOnly | DataOnly | Authoring | NativeFields, ResultType::Handler,
      R"help(Read native metadata or a current scalar/enum parameter; observation is not simulation completion.)help", &fieldsReadInput},
     {Operation::FieldsReadBatch, "fields.readBatch", ReadOnly | DataOnly | Authoring, ResultType::Handler,
-     R"help(Read up to 128 ordered native fields in one synchronous epoch/frame observation; per-item availability, bounded output, no settlement.)help", &fieldsReadBatchInput},
+     R"help(Read ordered native fields with per-item availability in one synchronous epoch and frame observation.)help", &fieldsReadBatchInput},
     {Operation::FieldsWrite, "fields.write", Authoring | NativeFields, ResultType::Handler,
      R"help(Write metadata and declared non-animated scalar parameters with epoch/revision CAS; preflight every target before one native Undo transaction.)help", &fieldsWriteInput},
     {Operation::AppDescribe, "app.describe", ReadOnly | Atomic, ResultType::Handler,
@@ -1177,7 +1137,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::DocsReplace, "docs.replace", Write, ResultType::Handler,
      R"help(Replace an exact UTF-16 text range with version and original text checks.)help", &docsReplaceInput},
     {Operation::DocsSearch, "docs.search", ReadOnly | Atomic | DetachedReply, ResultType::Handler,
-     R"help(Search literal text in scene documentation; at most 1000 matches.)help", &docsSearchInput},
+     R"help(Search literal text in scene documentation.)help", &docsSearchInput},
     {Operation::DocsInspect, "docs.inspect", ReadOnly | Atomic | DetachedReply, ResultType::Handler,
      R"help(Inspect documentation presence and native HASH references without deleting stale mentions.)help", &noArguments},
     {Operation::InstanceFiles, "instance.files", ReadOnly, ResultType::Handler,
@@ -1215,7 +1175,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::UvTransform, "uv.transform", Atomic, ResultType::Handler,
      R"help(Translate, scale, rotate, flip, or normalize UV coordinates (whole object or selected cells/faces) in one native Undo.)help", &uvTransformInput},
     {Operation::UvRenderTemplate, "uv.renderTemplate", ReadOnly, ResultType::Handler,
-     R"help(Render a UV layout wireframe template PNG (up to 8192x8192) for AI texture painting or inspection.)help", &uvRenderTemplateInput},
+     R"help(Request a UV layout at the specified dimensions for texture painting or inspection.)help", &uvRenderTemplateInput},
     {Operation::UvWindow, "uv.window", Write, ResultType::Handler,
      R"help(Open, focus, close, or inspect the detached uvedit UV inspection window.)help", &uvWindowInput},
     {Operation::SplineOutline, "spline.outline", Atomic, ResultType::Handler,
@@ -1223,7 +1183,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::SplineLineCut, "spline.lineCut", Atomic, ResultType::Handler,
      R"help(Cut editable cubic splines with a finite screen polyline, preserving curves and connecting intersections inside filled cells in one Undo. Explicit segments restrict subdivision to those edges. Set useSelection to false to cut across the editable surface.)help", &splineLineCutInput},
     {Operation::MeshInspect, "mesh.inspect", ReadOnly | Atomic, ResultType::Handler,
-     R"help(Read explicit native vertex/triangle IDs and positions (up to 32 MiB). Topology reports exact-position welded incidence, raw dihedral angles and the applicable crease policy. An optional angle override is only for polygons.)help", &meshInspectInput},
+     R"help(Read explicit native vertex/triangle IDs and positions. Topology reports exact-position welded incidence, winding-independent dihedral angles and the applicable crease policy. An optional angle override is only for polygons.)help", &meshInspectInput},
     {Operation::MeshReplace, "mesh.replace", Atomic, ResultType::Handler,
      R"help(Replace an editable polygon mesh through native topology publication and one Undo. sourceFaces maps each new triangle to its old material selection; -1 is unassigned. Existing UV requires explicit new corner UVs. Morph owners reject.)help", &meshReplaceInput},
     {Operation::MeshEdit, "mesh.edit", Atomic, ResultType::Handler,
@@ -1243,7 +1203,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::RenderStop, "render.stop", Write, ResultType::Handler,
      R"help(Stop Camera rendering or export and hide its preview.)help", &noArguments},
     {Operation::RenderPixels, "render.pixels", ReadOnly, ResultType::Handler,
-     R"help(Read display RGBA (or linear HDR radiance for Path tracer) at up to 64 normalized coordinates in the last Camera output or active Path tracer view.)help", &renderPixelsInput},
+     R"help(Read display RGBA (or linear HDR radiance for Path tracer) at normalized coordinates in the last Camera output or active Path tracer view.)help", &renderPixelsInput},
     {Operation::RenderInspect, "render.inspect", ReadOnly | Atomic, ResultType::Handler,
      R"help(Read Camera viewport preview and export status.)help", &noArguments},
     {Operation::SplineInspect, "spline.inspect", ReadOnly | Atomic, ResultType::Handler,
@@ -1285,7 +1245,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::SceneShare, "scene.share", ReadOnly | SaveDocument, ResultType::Handler,
      R"help(Return a portable v1 scene link containing gzip-compressed HASH, without uploading or changing clipboard.)help", &noArguments},
     {Operation::DiagnosticsPixels, "diagnostics.pixels", ReadOnly, ResultType::Handler,
-     R"help(Read up to 64 RGBA pixels at active-view CSS coordinates. presentation includes native component hover; SVG overlays are excluded.)help", &diagnosticsPixelsInput},
+     R"help(Read RGBA pixels at active-view CSS coordinates. presentation includes native component hover; SVG overlays are excluded.)help", &diagnosticsPixelsInput},
     {Operation::SceneFile, "scene.file", ReadOnly | DataOnly | IOStatus, ResultType::Handler,
      R"help(Inspect the current project file binding, browser permission request and last host receipt.)help", &noArguments},
     {Operation::SceneFileSync, "scene.file.sync", ReplaceDocument, ResultType::Handler,
@@ -1309,7 +1269,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::SceneExport, "scene.export", ReadOnly | SaveDocument, ResultType::Handler,
      R"help(Serialize HASH (default), a self-contained HTML Player with Scene Control and bundled dependencies, or visible evaluated STL/PLY/VTK/3MF/GLB. HTML export preserves the current HASH file binding. ids exports only HASH parts, descendants and declared dependencies in world placement. includeData returns uncapped base64; transfer returns a Blob URL and chunk reader for large files. Release transfers after saving.)help", &sceneExportInput},
     {Operation::SceneExportRead, "scene.export.read", ReadOnly | DataOnly, ResultType::Handler,
-     R"help(Read a retained export transfer as base64, up to 1 MiB per call. Pass the byte offset from the previous nextOffset. File length has no 16 MiB cap.)help", &sceneExportReadInput},
+     R"help(Read a retained export transfer as base64. Omit length for the default 1 MiB chunk. Pass the byte offset from the previous nextOffset. File length has no 16 MiB cap.)help", &sceneExportReadInput},
     {Operation::SceneExportRelease, "scene.export.release", ReadOnly | DataOnly, ResultType::Handler,
      R"help(Release an AI export Blob and revoke its download URL after the receiving chat has saved the file. Safe to repeat.)help", &convertInput},
     {Operation::DiagnosticsReplicas, "diagnostics.replicas", ReadOnly | Atomic, ResultType::Handler,
@@ -1317,9 +1277,9 @@ constexpr CommandSpec definitions[] = {
     {Operation::DiagnosticsAppearance, "diagnostics.appearance", ReadOnly | Atomic, ResultType::Handler,
      R"help(Inspect imported UV corners and material polygon sets with explicit bounded GPU readback.)help", &diagnosticsAppearanceInput},
     {Operation::DiagnosticsMesh, "diagnostics.mesh", ReadOnly | Atomic, ResultType::Handler,
-     R"help(Explicit geometry validation/digest (up to 32 MiB readback), or lightweight mesh summary.)help", &diagnosticsMeshInput},
+     R"help(Explicit geometry validation/digest, or lightweight mesh summary.)help", &diagnosticsMeshInput},
     {Operation::DiagnosticsNormals, "diagnostics.normals", ReadOnly | Atomic, ResultType::Handler,
-     R"help(Inspect native shading aliases and sampled corner normals (up to 32 MiB temporary GPU readback).)help", &diagnosticsNormalsInput},
+     R"help(Inspect native shading aliases and sampled corner normals.)help", &diagnosticsNormalsInput},
     {Operation::MeshCreate, "mesh.create", Atomic, ResultType::Handler,
      R"help(Create explicit triangle geometry in millimetres; storage auto/buffer or texture-backed. For large assets use scene.open.)help", &meshCreateInput},
     {Operation::DiagnosticsFrame, "diagnostics.frame", ReadOnly | Atomic, ResultType::Handler,
@@ -1395,6 +1355,19 @@ static_assert([] {
     return true;
 }());
 } // namespace
+
+// The tokens in view.set use the nine stable HASH indices.
+constexpr uint8_t shadingOrder[]{0,2,4,1,3,5,6,7,8};
+static_assert(std::size(shadingOrder) == std::size(viewSetShadingTokens));
+uint8_t shadingHashIndex(uint8_t saved) {
+    return shadingOrder[saved < std::size(shadingOrder) ? saved : 2u];
+}
+uint8_t shadingSavedCode(uint8_t ordinal) {
+    for (uint8_t i = 0; i < std::size(shadingOrder); ++i)
+        if (shadingOrder[i] == ordinal) return i;
+    return 2u;
+}
+std::string_view shadingName(uint8_t saved) { return viewSetShadingTokens[shadingHashIndex(saved)]; }
 
 std::span<const CommandSpec> publicCommands() { return catalog; }
 const CommandSpec* publicCommand(Operation operation) {

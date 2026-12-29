@@ -156,14 +156,7 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     float  ao       = 1.0f;
     float3 emissive = float3(0.0f, 0.0f, 0.0f);
 
-    uint resolvedMatId = kInvalidVisId;
-    if ((inst.flagsAndMaterial & kGpuInstanceOverrideMeshMats) == 0u &&
-        triMatSlot != 0u && gFrame.bindless3.y != kInvalidVisId && (triMatSlot - 1u) < mesh.matTableCount) {
-        StructuredBuffer<uint> meshMatTable = ResourceDescriptorHeap[gFrame.bindless3.y];
-        resolvedMatId = meshMatTable[mesh.matTableBase + (triMatSlot - 1u)];
-    } else if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
-        resolvedMatId = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
-    }
+    uint resolvedMatId = triangleMaterial(mesh, inst.flagsAndMaterial, ml.triangleOffset + localTri, triMatSlot);
 
     if (resolvedMatId != kInvalidVisId && gFrame.bindless3.x != kInvalidVisId && resolvedMatId < gFrame.bindless3.z) {
         StructuredBuffer<GpuMaterial> materials = ResourceDescriptorHeap[gFrame.bindless3.x];
@@ -266,8 +259,7 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
         ao               = 1.0f;
     }
 
-    float3 lit = evalStudioLighting(mat, posGpu, worldN, V, ao, emissive);
-    float3 col = agxToneMap(lit);
+    float3 col = evalViewportColor(mat, posGpu, worldN, V, ao, emissive);
 
     // Uniform-gated curvature branch: skipped across the entire wave on ordinary 500k Solid/Wire frames!
     if (mode == 4u || (gFrame.bindless3.w & kFrameFlagHasActiveCurv) != 0u) {

@@ -167,7 +167,7 @@ async function probe(host,call,raw) {
   assert.deepEqual(order,[next,child]);
   assert.deepEqual(await ungroup([group,missing]),{ok:false,code:'NOT_FOUND',message:'Object not found: '+missing});
   const bad=[];
-  for (const args of [{ids:[]},{ids:[1]},{ids:'abc'},{ids:['x'.repeat(4097)]},{id:group}]) {
+  for (const args of [{ids:[]},{ids:[1]},{ids:'abc'},{ids:[null]},{id:group}]) {
     const error=await raw('scene.ungroup',args);
     assert.equal(error.code,'INVALID_ARGUMENT',JSON.stringify(error));
     bad.push(error.message);
@@ -335,6 +335,8 @@ try {
     catch({code,message}){return {ok:false,code,message};}
   },[name,args]);
   const rawDesktop=(tool,args)=>desktop.request({op:'call',tool,args});
+  const nested=await desktop.request({op:'getSchema',tool:'scene.inspect',probe:{op:'quit'}});
+  assert.ok(nested.inputSchema,'Only a top-level quit may close the pipe');
   const tools=await page.evaluate(()=>frameAI.listTools());
   const descriptors=['scene.ungroup','scene.group','scene.duplicate','scene.select','scene.inspect','edit.history','api.batch'];
   for(const name of descriptors) {
@@ -365,6 +367,23 @@ try {
   console.log('PASS portable public schemas, access policy and invalid calls',tools.length);
   await structuredInputs('PWA',web,desktop.call);
   await structuredInputs('EXE',desktop.call,web);
+  await web('scene.new');
+  const part=await web('scene.create',{type:'bolt'});
+  const paint=await web('material.create',{name:'Steel',params:{rough:25}});
+  await web('material.assign',{id:part.hash,material:paint.uid});
+  await web('scene.select',{ids:[part.hash]});
+  const detached=await page.evaluate(async ([id,uid])=>{
+    const read=async()=>{
+      const r=await frameAI.call('scene.inspect');
+      return [r.objects.find(o=>o.hash===id),r.selection,r.materials.find(m=>m.uid===uid),r.view];
+    };
+    const [obj,selection,mat,view]=await read();
+    const expected=structuredClone([obj,selection,mat,view]);
+    obj.params.type='changed';obj.bounds.min[0]=NaN;obj.matrix[0]=NaN;obj.tags[0].uid='changed';
+    selection.bounds.min[1]=NaN;selection.objects.length=0;mat.rough=0;view.camera[0]=NaN;
+    return {expected,actual:await read()};
+  },[part.hash,paint.uid]);
+  assert.deepEqual(detached.actual,detached.expected,'Inspection replies own their shape, material, bounds and selection data');
   for(const [host,call,raw] of [['PWA',web,rawWeb],['EXE',desktop.call,rawDesktop]]){
     await call('scene.new');
     const {hash}=await call('scene.create',{type:'group',name:'Original'});
@@ -379,11 +398,11 @@ try {
     assert.deepEqual(start.names,['Original']);
     for(const [name,args,reason] of [
       ['transform.set',{channel:'position',axis:3,value:4},'axis is out of range'],
-      ['scene.delete',{ids:Array(10001).fill(hash)},'ids has invalid length'],
+      ['scene.delete',{ids:[...Array(10001).fill(hash),42]},'ids[10001] must be string'],
       ['material.create',{params:'{}'},'params must be object'],
       ['mesh.create',{vertices:[1,'bad',2],indices:[0,1,2]},'vertices[1] must be number'],
       ['scene.create',{type:0},'type must be string'],
-      ['scene.update',{name:'\u{1f680}'.repeat(2048)+'x',id:hash},'name is too long']
+      ['scene.update',{name:[],id:hash},'name must be string']
     ]){
       const error=await raw('api.batch',{commands:[
         {name:'scene.update',args:{id:hash,name:'Prefix'}},{name,args}
@@ -395,6 +414,13 @@ try {
     }
     assert.ok((await call('edit.history',{action:'redo'})).changed);
     assert.deepEqual((await state()).names,['After']);
+    const longName='\u{1f680}'.repeat(2048)+'x';
+    await call('scene.update',{id:hash,name:longName});
+    assert.deepEqual((await state()).names,[longName]);
+    await call('scene.delete',{ids:Array(10001).fill(hash)});
+    assert.deepEqual((await state()).names,[]);
+    await call('edit.history',{action:'undo'});
+    assert.deepEqual((await state()).names,[longName]);
     console.log('PASS',host,'malformed suffixes leave prefix unapplied and Redo intact');
   }
   await web('scene.new');

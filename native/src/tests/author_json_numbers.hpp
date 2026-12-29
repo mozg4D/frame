@@ -16,41 +16,40 @@ void authorRecordOrder(Check check, const hash::FrameValue& sample) {
         const auto digits = std::to_string(n);
         return std::string(32 - digits.size(), '0') + digits;
     };
-    for (size_t i = 0; i < kMaxAuthorRecords; ++i) {
-        const auto key = id(kMaxAuthorRecords - i);
+    constexpr size_t count = 1025;
+    for (size_t i = 0; i < count; ++i) {
+        const auto key = id(count - i);
         auto& item = stored.records[key];
         item.id = key;
-        item.ordinal = static_cast<u16>(i);
+        item.ordinal = 65534 + i;
         rows.arrayVal.emplace_back(sample).findKeyMut("id")->strVal = key;
     }
     const auto previous = authorEnvelopeFields(stored, rows);
     std::reverse(rows.arrayVal.begin(), rows.arrayVal.end());
     const auto plan = planAuthorReplace(previous, {}, "e", "e", 1, rows);
     const auto ordered = orderedAuthorRecords(stored);
-    check(plan.status == AuthorStatus::Ok && !plan.changed && ordered.size() == kMaxAuthorRecords &&
-          ordered.front()->id == id(kMaxAuthorRecords) && ordered.back()->id == id(1),
-          "G11-06 reordering alone keeps all 512 records and their original order");
+    check(plan.status == AuthorStatus::Ok && !plan.changed && ordered.size() == count &&
+          ordered.front()->id == id(count) && ordered.back()->id == id(1),
+          "G11-06 reordering alone keeps all 1025 records and their original order");
     auto incoming = previous;
     auto resident = previous;
     auto& first = resident.findKeyMut("records")->arrayVal;
     first.resize(1);
-    first.front().findKeyMut("id")->strVal = id(kMaxAuthorRecords + 1);
+    first.front().findKeyMut("id")->strVal = id(count + 1);
     hash::FrameValue merged;
     bool has = false;
     std::string error;
-    u32 limit = kMaxAuthorRecords;
-    auto append = [&] { return mergeAuthorEnvelopes(&resident, &incoming, {}, {}, has, merged, error, limit); };
-    check(append() == AuthorStatus::LimitExceeded && !has && first.size() == 1 &&
-          incoming.findKey("records")->arrayVal.size() == kMaxAuthorRecords,
-          "G11-06 refuse ordinal overflow before consuming either side");
+    auto append = [&] { return mergeAuthorEnvelopes(&resident, &incoming, {}, {}, has, merged, error); };
+    check(stored.ordinalForWrite(id(1)) == 65534 + count - 1 &&
+          stored.ordinalForWrite(id(count + 1)) == 65534 + count, "G11-06 ordinals span 65535");
     auto sparse = authorEnvelopeFromValue(incoming);
     sparse.records.erase(id(2));
     incoming = authorEnvelopeValue(sparse);
-    check(sparse.ordinalForWrite(id(1)) == kMaxAuthorRecords - 1 && append() == AuthorStatus::Ok && has,
-          "G11-06 append a sparse subset at exactly 512 records");
+    check(sparse.ordinalForWrite(id(1)) == count - 1 && append() == AuthorStatus::Ok && has,
+          "G11-06 append a sparse subset past 512 records");
     const auto compact = authorEnvelopeFromValue(merged);
-    check(compact.records.size() == kMaxAuthorRecords && compact.records.at(id(kMaxAuthorRecords)).ordinal == 1 &&
-          compact.records.at(id(1)).ordinal == kMaxAuthorRecords - 1, "G11-06 compact sparse ordinals in saved order");
+    check(compact.records.size() == count && compact.records.at(id(count)).ordinal == 1 &&
+          compact.records.at(id(1)).ordinal == count - 1, "G11-06 compact sparse ordinals in saved order");
     AuthorEnvelope legacy;
     legacy.records[id(2)].id = id(2);
     legacy.records[id(1)].id = id(1);
@@ -169,10 +168,10 @@ void authorJsonNumbers(Check check) {
         b += "\xe4\xb8\x81";
     }
     std::string error;
-    check(hash::encodeFrameValue(env, bytes) && bytes.size() == editor::author::kMaxAuthorBytes &&
-          editor::author::validateAuthorEnvelope(env, error), "G11-06 JSON vector at encoded limit");
+    check(hash::encodeFrameValue(env, bytes) && bytes.size() == (4u << 20) &&
+          editor::author::validateAuthorEnvelope(env, error), "G11-06 JSON vector at 4 MiB");
     record.findKeyMut("name")->strVal += 'X';
-    check(!editor::author::validateAuthorEnvelope(env, error), "G11-06 JSON vector one byte over limit");
+    check(editor::author::validateAuthorEnvelope(env, error), "G11-06 JSON vector one byte over 4 MiB");
 }
 
 } // namespace frame::tests

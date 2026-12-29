@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "material_aliases.hpp"
 
 namespace frame::store_detail {
 
@@ -195,32 +196,12 @@ bool guidLess(Guid128 lhs, Guid128 rhs) {
 }
 
 bool materialsEqualExact(const MaterialRecord& a, const MaterialRecord& b) {
-    if (a.name != b.name || a.h != b.h || a.s != b.s || a.l != b.l ||
-        a.emm != b.emm || a.rough != b.rough || a.metal != b.metal ||
-        a.opac != b.opac || a.bump != b.bump || a.ior != b.ior ||
-        a.sss != b.sss || a.sssRadius != b.sssRadius ||
-        a.heightBump != b.heightBump || a.normalY != b.normalY ||
-        a.opacityChannel != b.opacityChannel || a.roughChannel != b.roughChannel ||
-        a.metalChannel != b.metalChannel || a.aoChannel != b.aoChannel ||
-        a.alphaMode != b.alphaMode || a.alphaCutoff != b.alphaCutoff ||
-        a.mapAssets != b.mapAssets || a.mapGuids != b.mapGuids) return false;
-    return true;
+    return a.name == b.name && a.mapGuids == b.mapGuids && a.mapAssets == b.mapAssets &&
+           material_aliases::same(a.toParamsArray(), b.toParamsArray());
 }
 
-bool materialsMatchAppearance(const MaterialRecord& a, const MaterialRecord& b) {
-    if (std::abs(a.h - b.h) > 1e-6 || std::abs(a.s - b.s) > 1e-6 || std::abs(a.l - b.l) > 1e-6 ||
-        std::abs(a.emm - b.emm) > 1e-6 || std::abs(a.rough - b.rough) > 1e-6 ||
-        std::abs(a.metal - b.metal) > 1e-6 || std::abs(a.opac - b.opac) > 1e-6 ||
-        std::abs(a.bump - b.bump) > 1e-6 || std::abs(a.ior - b.ior) > 1e-6 ||
-        std::abs(a.sss - b.sss) > 1e-6 || std::abs(a.sssRadius - b.sssRadius) > 1e-6 ||
-        std::abs(a.heightBump - b.heightBump) > 1e-6 || a.normalY != b.normalY ||
-        a.opacityChannel != b.opacityChannel || a.roughChannel != b.roughChannel ||
-        a.metalChannel != b.metalChannel || a.aoChannel != b.aoChannel ||
-        a.alphaMode != b.alphaMode || std::abs(a.alphaCutoff - b.alphaCutoff) > 1e-6) return false;
-    for (u32 s = 0; s < kMapSlotCount; ++s) {
-        if (a.mapAssets[s] != b.mapAssets[s]) return false;
-    }
-    return true;
+bool materialsMatchAppearance(const SceneStore& scene, const MaterialRecord& a, const MaterialRecord& b) {
+    return material_aliases::same(a.toParamsArray(), b.toParamsArray()) && materialBindingsEqual(scene, a, b);
 }
 
 std::string remapGuidHexInText(std::string text,
@@ -237,13 +218,34 @@ std::string remapGuidHexInText(std::string text,
     return text;
 }
 
-bool materialRecordsEquivalent(const MaterialRecord& a, const MaterialRecord& b) {
-    const auto pa = a.toParamsArray();
-    const auto pb = b.toParamsArray();
-    for (size_t i = 0; i < pa.size(); ++i) {
-        if (std::abs(pa[i] - pb[i]) > 1e-4) return false;
+bool materialBindingsEqual(const SceneStore& scene, const MaterialRecord& a, const MaterialRecord& b) {
+    if (a.isRuntimeExternal || b.isRuntimeExternal) return false;
+    const auto& textures = scene.textureAssets();
+    for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+        const auto l = a.mapAssets[slot], r = b.mapAssets[slot];
+        if (l >= textures.size() || r >= textures.size()) {
+            if (l != r || a.mapGuids[slot] != b.mapGuids[slot]) return false;
+        } else if (l != r && (textures[l].path != textures[r].path ||
+                              textures[l].encodedBytes != textures[r].encodedBytes)) return false;
     }
-    return a.mapAssets == b.mapAssets;
+    // Material keys are identified by property, independent of track order.
+    const auto& animation = scene.animation();
+    const auto sameKey = [](const Keyframe& l, const Keyframe& r) {
+        return l.frame == r.frame && l.value == r.value && l.interp == r.interp &&
+               l.autoTangent == r.autoTangent && l.hasInTangent == r.hasInTangent &&
+               l.hasOutTangent == r.hasOutTangent && l.inTangent.x == r.inTangent.x &&
+               l.inTangent.y == r.inTangent.y && l.outTangent.x == r.outTangent.x &&
+               l.outTangent.y == r.outTangent.y;
+    };
+    size_t left = 0, right = 0;
+    for (const auto& track : animation.tracks()) {
+        if (track.targetGuid == b.uid) ++right;
+        if (track.targetGuid != a.uid) continue;
+        ++left;
+        const auto* other = animation.findTrack(b.uid, track.channel, track.propertyPath);
+        if (!other || !std::ranges::equal(track.keys, other->keys, sameKey)) return false;
+    }
+    return left == right;
 }
 
 } // namespace frame::store_detail

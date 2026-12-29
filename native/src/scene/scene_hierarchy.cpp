@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "core/expansion_budget.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/rescale.hpp"
 #include "editor/ungroup.hpp"
@@ -236,20 +237,29 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
     return true;
 }
 
+void SceneStore::visitSubtree(EntityId root, const std::function<bool(EntityId, u32)>& descend) const {
+    if (!isAlive(root)) return;
+    std::vector<u32> stack;
+    u32 slot = handles_.toDense(root);
+    // Every live slot has just one parent. A valid walk visits a slot once.
+    for (u32 remaining = count(); remaining; --remaining) {
+        if (descend(entityIds_[slot], slot)) {
+            const auto kids = childSlotsOf(slot);
+            if (!kids.empty()) {
+                for (size_t k = kids.size(); k-- > 1;) stack.push_back(kids[k]);
+                slot = kids.front();
+                continue;
+            }
+        }
+        if (stack.empty()) break;
+        slot = stack.back();
+        stack.pop_back();
+    }
+}
+
 std::vector<EntityId> SceneStore::subtreeOf(EntityId root) const {
     std::vector<EntityId> out;
-    if (!isAlive(root)) return out;
-    std::unordered_set<u32> seen;
-    std::vector<EntityId> stack;
-    stack.push_back(root);
-    while (!stack.empty()) {
-        const EntityId id = stack.back();
-        stack.pop_back();
-        if (!isAlive(id) || !seen.insert(id.raw).second) continue;
-        out.push_back(id);
-        const auto kids = childrenOf(id);
-        for (size_t k = kids.size(); k-- > 0;) stack.push_back(kids[k]);
-    }
+    visitSubtree(root, [&](EntityId id, u32) { out.push_back(id); return true; });
     return out;
 }
 
@@ -307,6 +317,13 @@ bool SceneStore::readTargetGraph(TargetGraph& graph, bool evaluate, EntityId own
             const auto object = findByGuid(targetParams_.at(target.raw).targetGuid);
             if (isAlive(object)) bind(target, object);
         }
+    }
+    // Bind active locators first. Query order must not choose a different
+    // winner when several Targets point at the same owner.
+    graph.requestedRows.reserve(graph.requested.size());
+    for (EntityId id : graph.requested) {
+        if (!isAlive(id)) return false;
+        graph.requestedRows.push_back(slot(id));
     }
     if (rows.empty()) return true;
     for (size_t i = 0; i < owners.size(); ++i) {
@@ -800,8 +817,7 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     snap.matType      = matTypes_[slot];
     snap.flags        = flags_[slot];
     snap.folded       = folded_[slot];
-    snap.hasGroupPivot = groupPivots_[slot];
-    snap.hasExtrudeDefaultPivot = extrudeDefaultPivotSet_.contains(id.raw);
+    snap.hasExplicitPivot = explicitPivots_[slot];
     snap.siblingOrder = siblingOrders_[slot];
     if (auto it = instanceParams_.find(id.raw); it != instanceParams_.end()) {
         snap.hasInstance = true; snap.instanceParams = it->second;
@@ -903,7 +919,7 @@ bool SceneStore::saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer)
     editor::OwnerPayload saved;
     if (!editor::writeOwnerPayload(saved, {names_[slot], localTransforms_[slot], localPivots_[slot],
             (flags & kEntityVisible) != 0, (flags & kEntityEnabled) != 0, true,
-            groupPivots_[slot] || localPivots_[slot] != SceneFrame{}},
+            explicitPivots_[slot] || localPivots_[slot] != SceneFrame{}},
             editor::OwnerTransfer::Capture)) return false;
     if (transfer) {
         // The row is about to be destroyed. Give it the old allocation
@@ -912,7 +928,7 @@ bool SceneStore::saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer)
     }
     snap.local = saved.local;
     snap.pivot = saved.pivot;
-    snap.hasGroupPivot = saved.hasPivot;
+    snap.hasExplicitPivot = saved.hasPivot;
     snap.flags = ownerFlags(snap.flags, saved);
     snap.folded = folded_[slot];
     snap.groupPayload = true;
@@ -926,12 +942,12 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     d.parent      = snap.parentGuid.isValid() ? findByGuid(snap.parentGuid) : EntityId::invalid();
     d.flags       = static_cast<u8>(snap.flags & ~kEntityHovered);
     d.folded      = snap.folded;
-    d.hasExplicitPivot = snap.hasGroupPivot || snap.hasExtrudeDefaultPivot;
+    d.hasExplicitPivot = snap.hasExplicitPivot;
     if (snap.groupPayload) {
         editor::OwnerPayload payload;
         if (snap.kind != EntityKind::Group || !editor::writeOwnerPayload(payload,
             {snap.name, snap.local, snap.pivot, (snap.flags & kEntityVisible) != 0,
-             (snap.flags & kEntityEnabled) != 0, true, snap.hasGroupPivot}, editor::OwnerTransfer::Restore)) return EntityId::invalid();
+             (snap.flags & kEntityEnabled) != 0, true, snap.hasExplicitPivot}, editor::OwnerTransfer::Restore)) return EntityId::invalid();
         installOwnerPayload(d, payload);
     } else {
         d.name = snap.name;
@@ -965,7 +981,6 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     if (snap.hasStockAsset)  d.stockAssetParams  = snap.stockAssetParams;
     const EntityId restored = createEntity(d);
     if (restored.isValid()) {
-        if (snap.hasExtrudeDefaultPivot) extrudeDefaultPivotSet_.insert(restored.raw);
         if (snap.hasPlantMatBinding)    plantMatBindings_[restored.raw] = snap.plantMatBinding;
         if (!snap.materialTags.empty()) materialTags_[restored.raw] = snap.materialTags;
         if (!snap.namedSurfaces.empty()) namedSurfaces_[restored.raw] = snap.namedSurfaces;
@@ -1004,7 +1019,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
     matTypes_.reserve(newCap);
     flags_.reserve(newCap);
     folded_.reserve(newCap);
-    groupPivots_.reserve(newCap);
+    explicitPivots_.reserve(newCap);
     dirtyTransform_.reserve(newCap);
     dirtyGpu_.reserve(newCap);
     names_.reserve(newCap);
@@ -1041,7 +1056,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
         matTypes_.push_back(rec.matType);
         flags_.push_back(static_cast<u8>(rec.flags & ~(kEntitySelected | kEntityHovered)));
         folded_.push_back(rec.folded);
-        groupPivots_.push_back(false);
+        explicitPivots_.push_back(false);
         dirtyTransform_.push_back(1u);
         dirtyGpu_.push_back(1u);
         names_.emplace_back();
@@ -1067,8 +1082,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
     }
 }
 
-bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, SceneFrame& afterLocal,
-                                    const EntityCreateDesc* pending) const {
+bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, SceneFrame& afterLocal) const {
     // Read the live authoring paths even before hierarchy evaluation. No
     // scene-sized copy or rank scan is needed for direct parent assignment.
     std::vector<editor::ParentFrame> path;
@@ -1086,11 +1100,6 @@ bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, SceneFrame& aft
     };
     if (!append(slot, true)) return false;
     const auto split = path.size();
-    if (pending) {
-        // createEntity appends a fresh dense slot. Its Browser order is independent.
-        const bool cut = pending->kind == EntityKind::Cloner;
-        path.push_back({count(), cut ? 1u : 0u, cut ? SceneFrame{}.packedMm() : pending->local.packedMm()});
-    }
     if (!append(newParentSlot, false)) return false;
     const std::span<const editor::ParentFrame> rows(path);
     editor::ParentChange change{};
@@ -1143,17 +1152,29 @@ EntityId SceneStore::createGeneratorWithInputs(const EntityCreateDesc& desc, std
             (!graph.rows.empty() && !editor::validTargetLinks(graph.rows))) return {};
     }
 
-    // Prepare every local from the same live paths, including shear and
-    // Cloner frame cuts. Nothing has been inserted if any input fails.
+    // Project each ancestor once. The common planner visits explicitly moved
+    // descendants before it overwrites the local frame of their ancestors.
     history.ops.reserve(inputs.size() + 2);
     history.ops.emplace_back(HistoryEntityCreateOp{});
-    for (const auto child : inputs) {
-        const auto slot = handles_.toDense(child);
-        SceneFrame local;
-        if (!prepareParentFrame(slot, destination, local, &desc)) return {};
-        const auto prior = parentSlots_[slot];
-        history.ops.emplace_back(HistoryReparentOp{guids_[slot], prior == kInvalidU32 ? Guid128{} : guids_[prior],
-                                                    {}, localTransforms_[slot], local});
+    if (!inputs.empty()) {
+        using namespace editor;
+        std::vector<HierarchyRow> rows;
+        std::vector<u32> slots;
+        std::vector<HierarchyWrite> writes;
+        if (!projectHierarchy(HierarchyOp::Adopt, inputs, destination, rows, slots, writes)) return {};
+        std::vector<HierarchyPose> poses(rows.size() + 1);
+        for (u32 i = 0; i < slots.size(); ++i) {
+            const auto slot = slots[i];
+            if (kinds_[slot] == EntityKind::Cloner) poses[i].basis = HierarchyBasis::Cloner;
+            poses[i].local = localTransforms_[slot].packedMm();
+        }
+        if (desc.kind == EntityKind::Cloner) poses.back().basis = HierarchyBasis::Cloner;
+        if (!editor::placeHierarchy(rows, writes, poses)) return {};
+        for (size_t i = 1; i < writes.size(); ++i) {
+            const auto at = writes[i].node, slot = slots[at], prior = parentSlots_[slot];
+            history.ops.emplace_back(HistoryReparentOp{guids_[slot], prior == kInvalidU32 ? Guid128{} : guids_[prior],
+                {}, localTransforms_[slot], localTransforms_[slot].updatedMm(poses[at].local)});
+        }
     }
 
     const auto owner = createEntity(desc, Insert::Front);
@@ -1319,13 +1340,10 @@ static bool capturePromotion(HistoryRowsOp& state, std::span<const editor::Hiera
     return true;
 }
 
-u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids,
-                               std::string_view name, bool recordUndo, EntityKind kind, Guid128 reference) {
+bool SceneStore::projectHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, u32 destination,
+                                  std::vector<editor::HierarchyRow>& rows, std::vector<u32>& slots,
+                                  std::vector<editor::HierarchyWrite>& writes) const {
     using namespace editor;
-    if (kind != EntityKind::Group && (kind != EntityKind::Target || op != HierarchyOp::Create)) return 0;
-    if (op != HierarchyOp::Create && ids.empty()) return 0;
-    std::vector<HierarchyRow> rows;
-    std::vector<u32> slots;
     std::unordered_map<u32, u32> index;
     auto append = [&](u32 slot) {
         if (!index.emplace(slot, static_cast<u32>(slots.size())).second) return false;
@@ -1334,7 +1352,7 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         return true;
     };
     for (EntityId id : ids) {
-        if (!isAlive(id)) return 0;
+        if (!isAlive(id)) return false;
         const u32 target = handles_.toDense(id);
         if (op == HierarchyOp::Create) {
             append(target);
@@ -1343,18 +1361,36 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         for (u32 s = target; s != kInvalidU32 && append(s); s = parentSlots_[s]) {}
         auto& role = rows[index.at(target)].role;
         if (role != HierarchyRole::Context) continue;
-        role = kinds_[target] == EntityKind::Group ? HierarchyRole::Group : HierarchyRole::Object;
+        role = op != HierarchyOp::Adopt && kinds_[target] == EntityKind::Group ? HierarchyRole::Group : HierarchyRole::Object;
         if (op == HierarchyOp::Ungroup) for (u32 child : childSlotsOf(target)) append(child);
+    }
+    if (destination != kInvalidU32) {
+        for (u32 s = destination; s != kInvalidU32 && append(s); s = parentSlots_[s]) {}
+        auto& role = rows[index.at(destination)].role;
+        if (role != HierarchyRole::Context) return false;
+        role = HierarchyRole::Destination;
     }
     if (op != HierarchyOp::Create) for (size_t i = 0; i < slots.size(); ++i) {
         const u32 p = parentSlots_[slots[i]];
         if (p != kInvalidU32) rows[i].parent = index.at(p);
     }
     std::vector<u32> roots(rows.size());
-    std::vector<HierarchyWrite> writes(rows.size() + 1);
+    writes.resize(rows.size() + 1);
     const u32 written = editor::editHierarchy(op, rows, roots, writes);
-    if (!written) return 0;
+    if (!written) return false;
     writes.resize(written);
+    return true;
+}
+
+u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids,
+                               std::string_view name, bool recordUndo, EntityKind kind, Guid128 reference) {
+    using namespace editor;
+    if (kind != EntityKind::Group && (kind != EntityKind::Target || op != HierarchyOp::Create)) return 0;
+    if (op != HierarchyOp::Create && ids.empty()) return 0;
+    std::vector<HierarchyRow> rows;
+    std::vector<u32> slots;
+    std::vector<HierarchyWrite> writes;
+    if (!projectHierarchy(op, ids, kInvalidU32, rows, slots, writes)) return 0;
 
     const auto slot = [&](u32 i) { return i == noParent ? kInvalidU32 : slots[i]; };
     const auto entity = [&](u32 i) { return i == noParent ? EntityId::invalid() : entityIds_[slots[i]]; };
@@ -1574,26 +1610,6 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         commitHistory(std::move(hist));
     }
     return creates ? 1u : static_cast<u32>(groups.size());
-}
-
-std::vector<EntityId> SceneStore::distinctRoots(std::span<const EntityId> rootIds) const {
-    // Normalize rootIds to true subtree roots so a child never precedes its parent
-    std::unordered_set<u32> requestedSet;
-    for (EntityId id : rootIds) {
-        if (isAlive(id)) requestedSet.insert(id.raw);
-    }
-    std::vector<EntityId> normalizedRoots;
-    normalizedRoots.reserve(rootIds.size());
-    std::unordered_set<u32> seenNorm;
-    for (EntityId id : rootIds) {
-        if (!isAlive(id) || !seenNorm.insert(id.raw).second) continue;
-        bool hasSelectedAnc = false;
-        for (EntityId p = parentOf(id); p.isValid() && isAlive(p); p = parentOf(p)) {
-            if (requestedSet.contains(p.raw)) { hasSelectedAnc = true; break; }
-        }
-        if (!hasSelectedAnc) normalizedRoots.push_back(id);
-    }
-    return normalizedRoots;
 }
 
 std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo,
@@ -1890,18 +1906,16 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
 
     const bool auxMapsEmpty = morphTags_.empty() && physicsTags_.empty() && curvatureTags_.empty() &&
                               quadPatchTags_.empty() && materialTags_.empty() && namedSurfaces_.empty() &&
-                              authorData_.empty() && opaqueObjectParams_.empty() &&
-                              extrudeDefaultPivotSet_.empty();
+                              authorData_.empty() && opaqueObjectParams_.empty();
     auto isCompactPlainMesh = [&](u32 slot, EntityId id) -> bool {
         if (kinds_[slot] != EntityKind::Mesh || parentSlots_[slot] < n || !names_[slot].empty()) return false;
         if (!childSlotsOf(slot).empty()) return false;
-        if (localPivots_[slot] != SceneFrame{}) return false;
+        if (explicitPivots_[slot] || localPivots_[slot] != SceneFrame{}) return false;
         if (auxMapsEmpty) return true;
         return !morphTags_.contains(id.raw) && !physicsTags_.contains(id.raw) &&
                !curvatureTags_.contains(id.raw) && !quadPatchTags_.contains(id.raw) &&
                !materialTags_.contains(id.raw) && !namedSurfaces_.contains(id.raw) &&
-               authorData_.find(guids_[slot]) == nullptr && !opaqueObjectParams_.contains(id.raw) &&
-               !extrudeDefaultPivotSet_.contains(id.raw);
+               authorData_.find(guids_[slot]) == nullptr && !opaqueObjectParams_.contains(id.raw);
     };
 
     u64 compactCount = 0u;
@@ -2696,6 +2710,7 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     kinds_[sl]        = snap.kind;
     localTransforms_[sl] = snap.local;
     localPivots_[sl]     = snap.pivot;
+    explicitPivots_[sl]  = snap.hasExplicitPivot;
     if (!dirtyTransform_[sl]) {
         dirtyTransform_[sl] = 1;
         dirtyTransformList_.push_back(sl);
@@ -3152,20 +3167,16 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                     const CanonicalMesh& bm = (*canonicalMeshesMut_)[after.meshIndex];
                     const size_t tc = bm.indices.size() / 3u;
                     if (!bm.materialPalette.empty() && bm.triMaterialIds.size() == tc) {
-                        std::vector<std::vector<u32>> slotFaces(bm.materialPalette.size() + 1u);
-                        for (size_t t = 0; t < tc; ++t) {
-                            const u16 s = bm.triMaterialIds[t];
-                            if (s < slotFaces.size()) slotFaces[s].push_back(static_cast<u32>(t));
-                        }
+                        auto slotFaces = bm.facesByMaterial();
                         std::vector<MaterialFaceTag> bakedTags;
                         const u32 maskBytes = std::max<u32>(1u, static_cast<u32>((tc + 7u) / 8u));
                         for (size_t pi = 0; pi < bm.materialPalette.size(); ++pi) {
-                            const auto& fl = slotFaces[pi + 1u];
+                            auto& fl = slotFaces[pi];
                             if (fl.empty()) continue;
                             MaterialFaceTag tag{};
                             tag.tagUid = allocateFreshGuid();
                             tag.materialId = bm.materialPalette[pi];
-                            tag.faceIndices = fl;
+                            tag.faceIndices = std::move(fl);
                             tag.authoredFaceMaskBytes = maskBytes;
                             bakedTags.push_back(std::move(tag));
                         }
@@ -3421,7 +3432,6 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                         if (ownMat != kInvalidU32) {
                             // Owner/ancestor material on Instance overrides source material and face masks (C-113 / C54-03).
                             copy.materialId = (si == 0) ? ownMat : kInvalidU32;
-                            if (ownMat < materials_.size()) copy.colorRgba8 = materials_[ownMat].previewRgba8();
                             copy.materialTags.clear();
                             if (canonicalMeshesMut_ && copy.meshIndex < canonicalMeshesMut_->size()) {
                                 auto& cm = (*canonicalMeshesMut_)[copy.meshIndex];
@@ -3455,9 +3465,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     std::vector<EvaluatedOccurrence> occs;
     if (!collectGeneratorOccurrencesFor(genId, occs, true)) return baked;
     if (occs.empty()) return baked;
-    if (availableOccurrenceBytes &&
-        (occs.size() > SIZE_MAX / (sizeof(EntitySnapshot) + 256u) ||
-         occs.size() * (sizeof(EntitySnapshot) + 256u) > availableOccurrenceBytes())) {
+    if (occs.size() > ExpansionBudget::available() / (sizeof(EntitySnapshot) + 256u)) {
         return baked;
     }
 

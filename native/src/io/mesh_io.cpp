@@ -1,4 +1,5 @@
 #include "io/mesh_io.hpp"
+#include "io/polygon_import.hpp"
 #include "core/utf8_path.hpp"
 
 #include <algorithm>
@@ -552,7 +553,6 @@ bool importStlBytes(std::span<const u8> bytes,
     desc.kind        = EntityKind::Mesh;
     desc.meshIndex   = meshIdx;
     desc.localSphere = sph;
-    desc.colorRgba8  = packRgba8(186, 198, 214, 255);
     const EntityId eid = merge ? scene.createEntityWithUndo(desc, "Import STL") : scene.createEntity(desc);
     scene.evaluateHierarchy(jobs);
 
@@ -679,166 +679,22 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
         return false;
     }
 
-    if (!std::isfinite(mmToSceneScale)) { if (outError) *outError = "Non-finite OBJ scale"; return false; }
+    PolygonInput input;
+    if (!parseObj(bytes, mmToSceneScale, input, outError)) return false;
     auto malformed = [&](const char* reason) { if (outError) *outError = reason; return false; };
     std::vector<std::filesystem::path> mtlPaths;
-    size_t normalCount = 0;
-
-    std::vector<Vec3f> allPos;
-    std::vector<Vec2f> allUv;
-
-    struct ObjPart {
-        std::string              name;
-        std::vector<u32>         posIdx;
-        std::vector<u32>         uvIdx; // kInvalidU32 if absent
-        std::vector<std::string> triMatNames;
-        bool                     hasAnyUv = false;
-    };
-
-    std::vector<ObjPart> parts;
-    parts.push_back(ObjPart{baseName.empty() ? "OBJ_Mesh" : baseName, {}, {}, {}, false});
-    std::string activeMatName;
     std::unordered_map<std::string, u32> matByName;
     u32 addedMats = 0;
-
-    std::string text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    std::istringstream stream(text);
-    std::string line;
-
-    auto resolveIndex = [](i64 raw, size_t count) -> u32 {
-        if (raw > 0) {
-            // Validate before narrowing: size_t is only 32 bits in WASM.
-            if (static_cast<u64>(raw) > count) return kInvalidU32;
-            return static_cast<u32>(raw - 1);
-        }
-        if (raw < 0) {
-            const i64 idx = static_cast<i64>(count) + raw;
-            return (idx >= 0 && static_cast<size_t>(idx) < count) ? static_cast<u32>(idx) : kInvalidU32;
-        }
-        return kInvalidU32;
-    };
-
-    while (std::getline(stream, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        // Wavefront exporters such as Rhino split long faces with an explicit
-        // backslash-newline. Validate the complete logical record together.
-        auto stripContinuation = [](std::string& part) {
-            const size_t last = part.find_last_not_of(" \t\r");
-            if (last == std::string::npos || part[last] != '\\' || part.find('#') != std::string::npos) return false;
-            part.resize(last);
-            return true;
-        };
-        bool continued = stripContinuation(line);
-        while (continued) {
-            std::string continuation;
-            if (!std::getline(stream, continuation)) return malformed("Truncated OBJ line continuation");
-            if (!continuation.empty() && continuation.back() == '\r') continuation.pop_back();
-            continued = stripContinuation(continuation);
-            line.push_back(' ');
-            line += continuation;
-        }
-        size_t first = line.find_first_not_of(" \t");
-        if (first == std::string::npos || line[first] == '#') continue;
-
-        std::istringstream iss(line.substr(first));
-        std::string tok;
-        iss >> tok;
-
-        if (tok == "v") {
-            f64 x = 0, y = 0, z = 0;
-            if (!(iss >> x >> y >> z)) return malformed("Invalid OBJ vertex");
-            Vec3f p{};
-            if (!scaledPosition(x, y, z, mmToSceneScale, p) || allPos.size() >= kInvalidU32) return malformed("OBJ vertex exceeds finite storage range");
-            allPos.push_back(p);
-        } else if (tok == "vt") {
-            f32 u = 0, v = 0;
-            if (!(iss >> u)) return malformed("Invalid OBJ texture coordinate");
-            iss >> std::ws;
-            if (iss.peek() != std::char_traits<char>::eof() && iss.peek() != '#' && !(iss >> v)) return malformed("Invalid OBJ texture coordinate");
-            if (!std::isfinite(u) || !std::isfinite(v) || allUv.size() >= kInvalidU32) return malformed("Non-finite OBJ texture coordinate");
-            allUv.push_back({u, 1.0f - v});
-        } else if (tok == "vn") {
-            f64 x, y, z;
-            if (!(iss >> x >> y >> z) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || normalCount >= kInvalidU32) return malformed("Invalid OBJ normal");
-            ++normalCount;
-        } else if (tok == "mtllib" && !searchDir.empty()) {
 #ifndef __EMSCRIPTEN__
-            std::string mtlRel;
-            std::getline(iss >> std::ws, mtlRel);
-            while (!mtlRel.empty() && (mtlRel.back() == '\r' || mtlRel.back() == ' ')) mtlRel.pop_back();
-            if (mtlRel.size() >= 2 && mtlRel.front() == '"' && mtlRel.back() == '"') {
-                mtlRel = mtlRel.substr(1, mtlRel.size() - 2);
-            }
-            std::filesystem::path safeMtl;
-            if (!mtlRel.empty() && resolveSafeRelativePath(searchDir, mtlRel, safeMtl)) {
-                mtlPaths.push_back(std::move(safeMtl));
-            }
-#endif
-        } else if (tok == "usemtl") {
-            std::getline(iss >> std::ws, activeMatName);
-        } else if (tok == "o" || tok == "g") {
-            std::string grpName;
-            std::getline(iss >> std::ws, grpName);
-            if (grpName.empty()) grpName = "Group_" + std::to_string(parts.size());
-            if (!parts.back().posIdx.empty()) {
-                parts.push_back(ObjPart{grpName, {}, {}, {}, false});
-            } else {
-                parts.back().name = grpName;
-            }
-        } else if (tok == "f") {
-            std::vector<u32> polyP;
-            std::vector<u32> polyT;
-            std::string corner;
-            while (iss >> corner) {
-                if (!corner.empty() && corner[0] == '#') break;
-                auto parseIndex = [](std::string_view v, i64& out) {
-                    if (!v.empty() && v.front() == '+') v.remove_prefix(1);
-                    if (v.empty()) return false;
-                    const auto r = std::from_chars(v.data(), v.data()+v.size(), out);
-                    return r.ec == std::errc{} && r.ptr == v.data()+v.size() && out != 0;
-                };
-                i64 vi = 0, ti = 0, ni = 0;
-                const size_t s1 = corner.find('/');
-                const size_t s2 = s1 == std::string::npos ? std::string::npos : corner.find('/', s1 + 1);
-                if (!parseIndex(std::string_view(corner).substr(0, s1), vi)) return malformed("Invalid OBJ vertex index");
-                u32 rt = kInvalidU32;
-                if (s1 != std::string::npos) {
-                    const auto uv = std::string_view(corner).substr(s1 + 1, s2 == std::string::npos ? s2 : s2-s1-1);
-                    if (!uv.empty()) {
-                        if (!parseIndex(uv, ti) || (rt = resolveIndex(ti, allUv.size())) == kInvalidU32) return malformed("OBJ UV index out of range");
-                    } else if (s2 == std::string::npos) return malformed("Incomplete OBJ corner");
-                    // Some exporters spell absent optional fields as v// or
-                    // v/vt/. Only a supplied normal index needs a record.
-                    if (s2 != std::string::npos && s2 + 1 < corner.size() &&
-                        (!parseIndex(std::string_view(corner).substr(s2+1), ni) || resolveIndex(ni, normalCount) == kInvalidU32))
-                        return malformed("OBJ normal index out of range");
-                }
-                const u32 rp = resolveIndex(vi, allPos.size());
-                if (rp == kInvalidU32) return malformed("OBJ vertex index out of range");
-                polyP.push_back(rp);
-                polyT.push_back(rt);
-            }
-            if (polyP.size() < 3) return malformed("OBJ face has fewer than three corners");
-            if (polyP.size() >= 3) {
-                auto& part = parts.back();
-                for (size_t k = 1; k + 1 < polyP.size(); ++k) {
-                    part.posIdx.push_back(polyP[0]);
-                    part.posIdx.push_back(polyP[k]);
-                    part.posIdx.push_back(polyP[k + 1]);
-                    part.uvIdx.push_back(polyT[0]);
-                    part.uvIdx.push_back(polyT[k]);
-                    part.uvIdx.push_back(polyT[k + 1]);
-                    if (polyT[0] != kInvalidU32 || polyT[k] != kInvalidU32 || polyT[k + 1] != kInvalidU32) {
-                        part.hasAnyUv = true;
-                    }
-                    part.triMatNames.push_back(activeMatName);
-                }
-            }
-        }
+    if (!searchDir.empty()) for (const auto ref : input.libraries) {
+        auto relative = input.text(ref);
+        if (relative.size() >= 2 && relative.front() == '"' && relative.back() == '"')
+            relative = relative.substr(1, relative.size() - 2);
+        std::filesystem::path path;
+        if (!relative.empty() && resolveSafeRelativePath(searchDir, std::string(relative), path))
+            mtlPaths.push_back(std::move(path));
     }
-
-    if (std::none_of(parts.begin(), parts.end(), [](const ObjPart& p) { return p.posIdx.size() >= 3; }))
-        return malformed("OBJ contains no valid geometry");
+#endif
     // Parsing/validation above never mutates the loaded document.
     if (!merge) { scene.clear(); meshes.clear(); }
     const size_t texBefore  = merge ? scene.textureAssets().size() : 0u;
@@ -879,60 +735,55 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
         }
     }
 
-    for (const auto& part : parts) {
-        if (part.posIdx.size() < 3) continue;
-
-        CanonicalMesh cm{};
-        cm.name = part.name;
-        std::unordered_map<u32, u32> localVertMap;
-        std::vector<Vec2f> cornerUvs;
-        if (part.hasAnyUv) cornerUvs.reserve(part.posIdx.size());
-
-        const size_t triCount = part.posIdx.size() / 3;
-        cm.indices.reserve(part.posIdx.size());
-        for (size_t c = 0; c < part.posIdx.size(); ++c) {
-            const u32 gp = part.posIdx[c];
-            auto [it, ins] = localVertMap.emplace(gp, static_cast<u32>(cm.positions.size()));
-            if (ins) cm.positions.push_back(allPos[gp]);
-            cm.indices.push_back(it->second);
-            if (part.hasAnyUv) {
-                const u32 gt = part.uvIdx[c];
-                cornerUvs.push_back((gt != kInvalidU32 && gt < allUv.size()) ? allUv[gt] : Vec2f{0.0f, 0.0f});
+    size_t rangeCursor = 0;
+    for (size_t g = 0; g < input.groups.size(); ++g) {
+        const auto& part = input.groups[g];
+        const size_t end = g + 1 < input.groups.size() ? input.groups[g + 1].first : input.indices.size();
+        if (part.first == end) continue;
+        const size_t triCount = (end - part.first) / 3u;
+        CanonicalMesh cm;
+        cm.name = part.name.empty() ? (baseName.empty() ? "OBJ_Mesh" : baseName) : part.name;
+        if (input.groups.size() == 1) {
+            cm.positions = std::move(input.positions);
+            cm.indices = std::move(input.indices);
+        } else {
+            std::unordered_map<u32, u32> local;
+            cm.indices.reserve(end - part.first);
+            for (size_t c = part.first; c < end; ++c) {
+                const u32 global = input.indices[c];
+                auto [it, inserted] = local.emplace(global, static_cast<u32>(cm.positions.size()));
+                if (inserted) cm.positions.push_back(input.positions[global]);
+                cm.indices.push_back(it->second);
             }
         }
 
-        // Map per-triangle material names into K.faces materialPalette
+        // Bind contiguous material spans without storing a name per triangle.
         u32 baseMatId = kInvalidU32;
-        std::unordered_map<u32, u16> matToLocalSlot;
-        bool hasMultipleMats = false;
-        for (size_t t = 0; t < triCount; ++t) {
-            const std::string& mn = part.triMatNames[t];
-            if (mn.empty()) continue;
-            auto mit = matByName.find(mn);
-            if (mit == matByName.end()) continue;
-            if (baseMatId == kInvalidU32) baseMatId = mit->second;
-            else if (baseMatId != mit->second) hasMultipleMats = true;
-        }
-        if (hasMultipleMats) {
-            cm.triMaterialIds.assign(triCount, 0u);
-            for (size_t t = 0; t < triCount; ++t) {
-                auto mit = matByName.find(part.triMatNames[t]);
-                if (mit == matByName.end()) continue;
-                const u32 gid = mit->second;
-                u16 slot = 0;
-                if (auto sit = matToLocalSlot.find(gid); sit != matToLocalSlot.end()) {
-                    slot = sit->second;
-                } else if (cm.materialPalette.size() < 254) {
-                    cm.materialPalette.push_back(gid);
-                    slot = static_cast<u16>(cm.materialPalette.size());
-                    matToLocalSlot.emplace(gid, slot);
-                }
-                cm.triMaterialIds[t] = slot;
+        MaterialSlotMap slots;
+        const size_t startTri = part.first / 3u, endTri = end / 3u;
+        for (; rangeCursor < input.ranges.size(); ++rangeCursor) {
+            const auto& r = input.ranges[rangeCursor];
+            if (r.start >= endTri) break;
+            const size_t past = size_t(r.start) + r.count;
+            const auto it = matByName.find(std::string(input.text(r.material)));
+            if (it != matByName.end()) {
+                if (baseMatId == kInvalidU32) baseMatId = it->second;
+                if (cm.triMaterialIds.empty()) cm.triMaterialIds.resize(triCount);
+                const auto slot = cm.materialSlot(it->second, slots);
+                if (!slot) return malformed("Invalid OBJ material");
+                const auto first = std::max(startTri, size_t(r.start)), stop = std::min(endTri, past);
+                if (first < stop) cm.triMaterialIds.fill(first - startTri, stop - first, slot);
             }
+            if (past > endTri) break;
         }
-
+        if (slots.size() < 2) {
+            cm.triMaterialIds.clear();
+            cm.materialPalette.clear();
+        }
+        const auto uvs = part.hasUv ? std::span<const Vec2f>(input.uv).subspan(part.first, end - part.first)
+                                    : std::span<const Vec2f>{};
         cm.creaseAngleDeg = 44.0f;
-        cm.computeCreaseNormals(part.hasAnyUv ? std::span<const Vec2f>(cornerUvs) : std::span<const Vec2f>{});
+        cm.computeCreaseNormals(uvs);
         cm.recomputeBounds();
         if (!finiteImportMeshMetrics(cm)) return malformed("OBJ normals or bounds exceed finite geometry range");
 
@@ -950,9 +801,6 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
         desc.meshIndex   = meshIdx;
         desc.materialId  = baseMatId;
         desc.localSphere = sph;
-        desc.colorRgba8  = (baseMatId != kInvalidU32 && baseMatId < scene.materials().size())
-                               ? scene.materials()[baseMatId].previewRgba8()
-                               : packRgba8(186, 198, 214, 255);
         const EntityId eid = scene.createEntity(desc);
         if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         outResult.rootEntities.push_back(eid);

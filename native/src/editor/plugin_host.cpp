@@ -1,57 +1,31 @@
 #include "editor/plugin_host.hpp"
 #include "core/utf8_path.hpp"
+#include "core/protocol_json.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <fstream>
-#include <sstream>
 #include <unordered_set>
 
 namespace frame::editor {
 
 namespace {
 
-std::string jsonEsc(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2u);
-    out.push_back('"');
-    for (char c : s) {
-        switch (c) {
-        case '"':  out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\n': out += "\\n";  break;
-        case '\r': out += "\\r";  break;
-        case '\t': out += "\\t";  break;
-        default:
-            if (static_cast<unsigned char>(c) < 0x20u) {
-                constexpr char hex[] = "0123456789abcdef";
-                out += "\\u00";
-                out.push_back(hex[static_cast<unsigned char>(c) >> 4u]);
-                out.push_back(hex[static_cast<unsigned char>(c) & 15u]);
-            } else out.push_back(c);
-            break;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
 bool validPluginId(std::string_view id) {
     const auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
-    return !id.empty() && id.size() <= 128u && alnum(id.front()) &&
+    return !id.empty() && alnum(id.front()) &&
            std::all_of(id.begin(), id.end(), [&](char c) { return alnum(c) || c == '-'; });
 }
 
 bool validType(std::string_view type, bool tag = false) {
-    return !type.empty() && type.size() <= 128u && type.front() >= 'a' && type.front() <= 'z' &&
+    return !type.empty() && type.front() >= 'a' && type.front() <= 'z' &&
            std::all_of(type.begin(), type.end(), [&](char c) {
                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || (tag && c == '-');
            });
 }
 
 bool validCommandName(std::string_view name) {
-    return !name.empty() && name.size() <= 128u &&
+    return !name.empty() &&
            std::all_of(name.begin(), name.end(), [](unsigned char c) { return c > 0x20u && c < 0x7fu; });
 }
 
@@ -68,211 +42,6 @@ bool localAssetPath(std::string_view path) {
     }
     return false;
 }
-
-// Small strict JSON reader for static package metadata. It shares no scene state
-// and never treats JavaScript module text as an executable operation catalogue.
-struct MiniJson {
-    enum class Kind : u8 { Null, Bool, Num, Str, Arr, Obj };
-    Kind kind = Kind::Null;
-    bool bVal = false;
-    f64  nVal = 0.0;
-    std::string sVal;
-    std::vector<MiniJson> aVal;
-    std::vector<std::pair<std::string, MiniJson>> oVal;
-    size_t begin = 0;
-    size_t end = 0;
-
-    const MiniJson* find(std::string_view k) const {
-        if (kind != Kind::Obj) return nullptr;
-        for (const auto& [key, val] : oVal) {
-            if (key == k) return &val;
-        }
-        return nullptr;
-    }
-};
-
-struct MiniJsonParser {
-    std::string_view src;
-    size_t pos = 0;
-
-    void ws() {
-        while (pos < src.size() && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
-    }
-    bool hex4(u32& out) {
-        if (src.size() - pos < 4u) return false;
-        out = 0;
-        for (u32 i = 0; i < 4u; ++i) {
-            const char c = src[pos++];
-            const int v = c >= '0' && c <= '9' ? c - '0' :
-                          c >= 'a' && c <= 'f' ? c - 'a' + 10 :
-                          c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-            if (v < 0) return false;
-            out = (out << 4u) | static_cast<u32>(v);
-        }
-        return true;
-    }
-    static void appendCodePoint(std::string& out, u32 cp) {
-        if (cp < 0x80u) out.push_back(static_cast<char>(cp));
-        else if (cp < 0x800u) {
-            out.push_back(static_cast<char>(0xc0u | (cp >> 6u)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
-        } else if (cp < 0x10000u) {
-            out.push_back(static_cast<char>(0xe0u | (cp >> 12u)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
-        } else {
-            out.push_back(static_cast<char>(0xf0u | (cp >> 18u)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3fu)));
-            out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3fu)));
-            out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
-        }
-    }
-    bool rawUtf8(std::string& out, unsigned char first) {
-        const size_t begin = pos - 1u;
-        const u32 count = first >= 0xc2u && first <= 0xdfu ? 1u :
-                          first >= 0xe0u && first <= 0xefu ? 2u :
-                          first >= 0xf0u && first <= 0xf4u ? 3u : 0u;
-        if (!count || src.size() - pos < count) return false;
-        u32 cp = first & (0x7fu >> (count + 1u));
-        for (u32 i = 0; i < count; ++i) {
-            const auto next = static_cast<unsigned char>(src[pos++]);
-            if ((next & 0xc0u) != 0x80u) return false;
-            cp = (cp << 6u) | (next & 0x3fu);
-        }
-        const u32 minimum = count == 1u ? 0x80u : count == 2u ? 0x800u : 0x10000u;
-        if (cp < minimum || cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) return false;
-        out.append(src.substr(begin, count + 1u));
-        return true;
-    }
-    bool parseStr(std::string& out) {
-        ws();
-        if (pos >= src.size() || src[pos] != '"') return false;
-        ++pos;
-        out.clear();
-        while (pos < src.size()) {
-            char c = src[pos++];
-            if (c == '"') return true;
-            if (static_cast<unsigned char>(c) < 0x20u) return false;
-            if (c == '\\') {
-                if (pos == src.size()) return false;
-                char e = src[pos++];
-                switch (e) {
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/': out.push_back('/'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u': {
-                    u32 cp;
-                    if (!hex4(cp)) return false;
-                    if (cp >= 0xd800u && cp <= 0xdbffu) {
-                        if (src.substr(pos, 2u) != "\\u") return false;
-                        pos += 2u;
-                        u32 low;
-                        if (!hex4(low) || low < 0xdc00u || low > 0xdfffu) return false;
-                        cp = 0x10000u + ((cp - 0xd800u) << 10u) + low - 0xdc00u;
-                    } else if (cp >= 0xdc00u && cp <= 0xdfffu) return false;
-                    appendCodePoint(out, cp);
-                    break;
-                }
-                default: return false;
-                }
-            } else if (static_cast<unsigned char>(c) >= 0x80u) {
-                if (!rawUtf8(out, static_cast<unsigned char>(c))) return false;
-            } else {
-                out.push_back(c);
-            }
-        }
-        return false;
-    }
-    bool parseVal(MiniJson& out, int depth = 0) {
-        if (depth > 24) return false;
-        ws();
-        out.begin = pos;
-        if (!parseValue(out, depth)) return false;
-        out.end = pos;
-        return true;
-    }
-    bool parseValue(MiniJson& out, int depth) {
-        if (pos >= src.size()) return false;
-        const char c = src[pos];
-        if (c == '"') { out.kind = MiniJson::Kind::Str; return parseStr(out.sVal); }
-        if (c == '{') {
-            ++pos;
-            out.kind = MiniJson::Kind::Obj;
-            ws();
-            if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
-            while (pos < src.size()) {
-                std::string k;
-                if (!parseStr(k)) return false;
-                if (out.find(k)) return false;
-                ws();
-                if (pos >= src.size() || src[pos] != ':') return false;
-                ++pos;
-                MiniJson v{};
-                if (!parseVal(v, depth + 1)) return false;
-                out.oVal.emplace_back(std::move(k), std::move(v));
-                ws();
-                if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
-                if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == '[') {
-            ++pos;
-            out.kind = MiniJson::Kind::Arr;
-            ws();
-            if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
-            while (pos < src.size()) {
-                MiniJson v{};
-                if (!parseVal(v, depth + 1)) return false;
-                out.aVal.push_back(std::move(v));
-                ws();
-                if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
-                if (pos < src.size() && src[pos] == ']') { ++pos; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (src.substr(pos, 4) == "true")  { pos += 4; out.kind = MiniJson::Kind::Bool; out.bVal = true; return true; }
-        if (src.substr(pos, 5) == "false") { pos += 5; out.kind = MiniJson::Kind::Bool; out.bVal = false; return true; }
-        if (src.substr(pos, 4) == "null")  { pos += 4; out.kind = MiniJson::Kind::Null; return true; }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            const size_t st = pos;
-            if (src[pos] == '-') ++pos;
-            if (pos == src.size()) return false;
-            if (src[pos] == '0') ++pos;
-            else if (src[pos] >= '1' && src[pos] <= '9') {
-                do { ++pos; } while (pos < src.size() && src[pos] >= '0' && src[pos] <= '9');
-            } else return false;
-            if (pos < src.size() && src[pos] == '.') {
-                const size_t first = ++pos;
-                while (pos < src.size() && src[pos] >= '0' && src[pos] <= '9') ++pos;
-                if (pos == first) return false;
-            }
-            if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E')) {
-                ++pos;
-                if (pos < src.size() && (src[pos] == '+' || src[pos] == '-')) ++pos;
-                const size_t first = pos;
-                while (pos < src.size() && src[pos] >= '0' && src[pos] <= '9') ++pos;
-                if (pos == first) return false;
-            }
-            out.kind = MiniJson::Kind::Num;
-            const auto parsed = std::from_chars(src.data() + st, src.data() + pos, out.nVal);
-            return parsed.ec == std::errc{} && parsed.ptr == src.data() + pos && std::isfinite(out.nVal);
-        }
-        return false;
-    }
-    bool parse(MiniJson& out) {
-        if (!parseVal(out)) return false;
-        ws();
-        return pos == src.size();
-    }
-};
 
 } // namespace
 
@@ -313,8 +82,7 @@ bool PluginHost::registerManifest(PluginManifest manifest, std::string* outErr) 
     // This is a real host diagnostic, not execution of the JS plugin's status or
     // solver. Modules register their own operations only in a compatible runtime.
     if (!manifest.entry.empty() && !commandNames.contains("status")) {
-        manifest.commands.push_back({"status", "Native authoring and runtime availability (no simulation)", "",
-                                     R"({"type":"object","properties":{},"additionalProperties":false})", true, true});
+        manifest.commands.push_back({"status", "Native authoring and runtime availability (no simulation)", "", true, true});
     }
     for (auto& existing : plugins_) {
         if (existing.id == manifest.id) {
@@ -331,17 +99,15 @@ bool PluginHost::registerFromJson(std::string_view jsonText, const std::filesyst
         if (outErr) *outErr = std::move(message);
         return false;
     };
-    MiniJson root{};
-    MiniJsonParser p{jsonText, 0};
-    if (!p.parse(root) || root.kind != MiniJson::Kind::Obj) return fail("Invalid plugin manifest JSON");
     PluginManifest m{};
-    m.rawJson = std::string(jsonText);
+    auto& root = m.metadata;
+    if (!protocol::JsonParser(jsonText).parse(root) || !root.isObject()) return fail("Invalid plugin manifest JSON");
     if (!rootDir.empty()) m.rootDir = pathToUtf8(rootDir);
-    const auto readString = [](const MiniJson& object, std::string_view key, std::string& value) {
-        const auto* v = object.find(key);
+    const auto readString = [](const hash::FrameValue& object, std::string_view key, std::string& value) {
+        const auto* v = object.findKey(key);
         if (!v) return true;
-        if (v->kind != MiniJson::Kind::Str) return false;
-        value = v->sVal;
+        if (v->kind != reply::Kind::String) return false;
+        value = v->strVal;
         return true;
     };
     if (!readString(root, "id", m.id) || !readString(root, "name", m.name) ||
@@ -352,90 +118,87 @@ bool PluginHost::registerFromJson(std::string_view jsonText, const std::filesyst
     if (m.id.empty() || (!rootDir.empty() && m.id != pathToUtf8(rootDir.filename()))) {
         return fail("Plugin id must match its directory");
     }
-    if (const auto* module = root.find("module")) {
-        if (module->kind != MiniJson::Kind::Str || module->sVal.empty() ||
-            (!m.entry.empty() && m.entry != module->sVal)) return fail("Invalid plugin module");
-        m.entry = module->sVal;
-        const auto* objects = root.find("objects");
-        if (m.name.empty() || !objects || objects->kind != MiniJson::Kind::Arr) return fail("Invalid plugin object declarations");
+    if (const auto* module = root.findKey("module")) {
+        if (module->kind != reply::Kind::String || module->strVal.empty() ||
+            (!m.entry.empty() && m.entry != module->strVal)) return fail("Invalid plugin module");
+        m.entry = module->strVal;
+        const auto* objects = root.findKey("objects");
+        if (m.name.empty() || !objects || objects->kind != reply::Kind::Array) return fail("Invalid plugin object declarations");
     }
-    if (const auto* v = root.find("enabled")) {
-        if (v->kind != MiniJson::Kind::Bool) return fail("Invalid plugin enabled flag");
-        m.enabled = v->bVal;
+    if (const auto* v = root.findKey("enabled")) {
+        if (v->kind != reply::Kind::Bool) return fail("Invalid plugin enabled flag");
+        m.enabled = v->boolVal;
     }
-    if (const auto* assets = root.find("assets")) {
-        if (assets->kind != MiniJson::Kind::Arr || assets->aVal.size() > 64u) return fail("Invalid plugin assets");
-        for (const auto& asset : assets->aVal) {
-            if (asset.kind != MiniJson::Kind::Str || !localAssetPath(asset.sVal)) return fail("Invalid plugin asset path");
+    if (const auto* assets = root.findKey("assets")) {
+        if (assets->kind != reply::Kind::Array) return fail("Invalid plugin assets");
+        for (const auto& asset : assets->arrayVal) {
+            if (asset.kind != reply::Kind::String || !localAssetPath(asset.strVal)) return fail("Invalid plugin asset path");
         }
     }
-    if (const auto* types = root.find("recordTypes")) {
-        if (types->kind != MiniJson::Kind::Obj || types->oVal.size() > 64u) return fail("Invalid plugin record types");
-        for (const auto& [key, type] : types->oVal) {
+    if (const auto* types = root.findKey("recordTypes")) {
+        if (types->kind != reply::Kind::Object) return fail("Invalid plugin record types");
+        for (const auto& [key, type] : types->objectVal) {
             const bool validKey = key.size() == 32u && std::all_of(key.begin(), key.end(), [](char c) {
                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
             });
-            if (!validKey || type.kind != MiniJson::Kind::Num ||
-                !(type.nVal == 0.0 || (type.nVal >= 3.0 && type.nVal <= 7.0 && std::floor(type.nVal) == type.nVal))) {
+            if (!validKey || type.kind != reply::Kind::Double ||
+                !(type.dblVal == 0.0 || (type.dblVal >= 3.0 && type.dblVal <= 7.0 && std::floor(type.dblVal) == type.dblVal))) {
                 return fail("Invalid plugin record type");
             }
         }
     }
-    if (const auto* cmds = root.find("commands")) {
-        if (cmds->kind != MiniJson::Kind::Arr) return fail("Invalid plugin commands");
-        for (const auto& c : cmds->aVal) {
+    if (const auto* cmds = root.findKey("commands")) {
+        if (cmds->kind != reply::Kind::Array) return fail("Invalid plugin commands");
+        for (const auto& c : cmds->arrayVal) {
             PluginCommandDesc cd{};
-            if (c.kind == MiniJson::Kind::Str) {
-                cd.name = c.sVal;
-            } else if (c.kind == MiniJson::Kind::Obj) {
+            if (c.kind == reply::Kind::String) {
+                cd.name = c.strVal;
+            } else if (c.kind == reply::Kind::Object) {
                 if (!readString(c, "name", cd.name) || !readString(c, "description", cd.description) ||
                     !readString(c, "targetCommand", cd.targetCommand)) return fail("Invalid plugin command property");
-                if (const auto* target = c.find("target")) {
-                    if (target->kind != MiniJson::Kind::Str || (!cd.targetCommand.empty() && cd.targetCommand != target->sVal)) {
+                if (const auto* target = c.findKey("target")) {
+                    if (target->kind != reply::Kind::String || (!cd.targetCommand.empty() && cd.targetCommand != target->strVal)) {
                         return fail("Invalid plugin command target");
                     }
-                    cd.targetCommand = target->sVal;
+                    cd.targetCommand = target->strVal;
                 }
-                if (const auto* schema = c.find("inputSchema")) {
-                    if (schema->kind != MiniJson::Kind::Obj) return fail("Invalid plugin command schema");
-                    cd.inputSchemaJson = std::string(jsonText.substr(schema->begin, schema->end - schema->begin));
+                if (const auto* schema = c.findKey("inputSchema")) {
+                    if (schema->kind != reply::Kind::Object) return fail("Invalid plugin command schema");
                 }
-                if (const auto* readOnly = c.find("readOnly")) {
-                    if (readOnly->kind != MiniJson::Kind::Bool) return fail("Invalid plugin command readOnly flag");
-                    cd.readOnly = readOnly->bVal;
+                if (const auto* readOnly = c.findKey("readOnly")) {
+                    if (readOnly->kind != reply::Kind::Bool) return fail("Invalid plugin command readOnly flag");
+                    cd.readOnly = readOnly->boolVal;
                 }
             } else return fail("Invalid plugin command declaration");
             m.commands.push_back(std::move(cd));
         }
     }
-    if (const auto* objs = root.find("objects")) {
-        if (objs->kind != MiniJson::Kind::Arr) return fail("Invalid plugin object declarations");
-        m.objectDefinitionsJson = std::string(jsonText.substr(objs->begin, objs->end - objs->begin));
-        for (const auto& o : objs->aVal) {
-            if (o.kind == MiniJson::Kind::Str) m.objects.push_back(o.sVal);
-            else if (o.kind == MiniJson::Kind::Obj) {
-                const auto* type = o.find("type");
-                if (!type) type = o.find("kind");
-                if (!type || type->kind != MiniJson::Kind::Str) return fail("Invalid plugin object type");
-                if (root.find("module")) {
-                    const auto* name = o.find("name");
-                    const auto* fields = o.find("fields");
-                    if (!name || name->kind != MiniJson::Kind::Str || name->sVal.empty() ||
-                        !fields || fields->kind != MiniJson::Kind::Obj) return fail("Invalid plugin object definition");
+    if (const auto* objs = root.findKey("objects")) {
+        if (objs->kind != reply::Kind::Array) return fail("Invalid plugin object declarations");
+        for (const auto& o : objs->arrayVal) {
+            if (o.kind == reply::Kind::String) m.objects.push_back(o.strVal);
+            else if (o.kind == reply::Kind::Object) {
+                const auto* type = o.findKey("type");
+                if (!type) type = o.findKey("kind");
+                if (!type || type->kind != reply::Kind::String) return fail("Invalid plugin object type");
+                if (root.findKey("module")) {
+                    const auto* name = o.findKey("name");
+                    const auto* fields = o.findKey("fields");
+                    if (!name || name->kind != reply::Kind::String || name->strVal.empty() ||
+                        !fields || fields->kind != reply::Kind::Object) return fail("Invalid plugin object definition");
                 }
-                m.objects.push_back(type->sVal);
+                m.objects.push_back(type->strVal);
             } else return fail("Invalid plugin object declaration");
         }
     }
-    if (const auto* tags = root.find("tags")) {
-        if (tags->kind != MiniJson::Kind::Arr) return fail("Invalid plugin tag declarations");
-        m.tagDefinitionsJson = std::string(jsonText.substr(tags->begin, tags->end - tags->begin));
-        for (const auto& t : tags->aVal) {
-            if (t.kind == MiniJson::Kind::Str) m.tags.push_back(t.sVal);
-            else if (t.kind == MiniJson::Kind::Obj) {
-                const auto* kind = t.find("kind");
-                if (!kind || kind->kind != MiniJson::Kind::Str) return fail("Invalid plugin tag kind");
-                m.tags.push_back(kind->sVal);
+    if (const auto* tags = root.findKey("tags")) {
+        if (tags->kind != reply::Kind::Array) return fail("Invalid plugin tag declarations");
+        for (const auto& t : tags->arrayVal) {
+            if (t.kind == reply::Kind::String) m.tags.push_back(t.strVal);
+            else if (t.kind == reply::Kind::Object) {
+                const auto* kind = t.findKey("kind");
+                if (!kind || kind->kind != reply::Kind::String) return fail("Invalid plugin tag kind");
+                m.tags.push_back(kind->strVal);
             } else return fail("Invalid plugin tag declaration");
         }
     }
@@ -497,68 +260,42 @@ PluginManifest* PluginHost::findMut(const std::string& id) {
     return nullptr;
 }
 
-std::string PluginHost::serializeListJson(bool enabledOnly) const {
-    std::ostringstream oss;
-    oss << "[";
-    bool first = true;
+hash::FrameValue PluginHost::listValue(bool enabledOnly) const {
+    auto out = reply::array(plugins_.size());
     for (const auto& p : plugins_) {
         if (enabledOnly && !p.enabled) continue;
-        if (!first) oss << ",";
-        first = false;
-        oss << "{\"id\":" << jsonEsc(p.id)
-            << ",\"name\":" << jsonEsc(p.name)
-            << ",\"version\":" << jsonEsc(p.version)
-            << ",\"description\":" << jsonEsc(p.description)
-            << ",\"module\":" << jsonEsc(p.entry)
-            << ",\"icon\":" << jsonEsc(p.icon)
-            << ",\"color\":" << jsonEsc(p.color)
-            << ",\"enabled\":" << (p.enabled ? "true" : "false")
-            << ",\"commands\":" << p.commands.size()
-            << ",\"objects\":" << p.objects.size() << "}";
+        reply::item(out, reply::record({{"id", p.id}, {"name", p.name}, {"version", p.version},
+            {"description", p.description}, {"module", p.entry}, {"icon", p.icon}, {"color", p.color},
+            {"enabled", p.enabled}, {"commands", p.commands.size()}, {"objects", p.objects.size()}}));
     }
-    oss << "]";
-    return oss.str();
+    return out;
 }
 
-std::string PluginHost::serializeDescribeJson(const std::string& id) const {
-    const PluginManifest* p = find(id);
-    if (!p) return "{}";
-    std::ostringstream oss;
-    oss << "{\"id\":" << jsonEsc(p->id)
-        << ",\"name\":" << jsonEsc(p->name)
-        << ",\"version\":" << jsonEsc(p->version)
-        << ",\"description\":" << jsonEsc(p->description)
-        << ",\"entry\":" << jsonEsc(p->entry)
-        << ",\"module\":" << jsonEsc(p->entry)
-        << ",\"icon\":" << jsonEsc(p->icon)
-        << ",\"color\":" << jsonEsc(p->color)
-        << ",\"rootDir\":" << jsonEsc(p->rootDir)
-        << ",\"enabled\":" << (p->enabled ? "true" : "false")
-        << ",\"commands\":[";
+hash::FrameValue PluginHost::describeValue(const std::string& id) const {
+    const auto* p = find(id);
+    if (!p) return reply::object();
+    const auto* declared = p->metadata.findKey("commands");
+    auto commands = reply::array(p->commands.size());
     for (size_t i = 0; i < p->commands.size(); ++i) {
-        if (i > 0) oss << ",";
-        oss << "{\"name\":" << jsonEsc(p->commands[i].name)
-            << ",\"description\":" << jsonEsc(p->commands[i].description)
-            << ",\"targetCommand\":" << jsonEsc(p->commands[i].targetCommand)
-            << ",\"readOnly\":" << (p->commands[i].readOnly ? "true" : "false")
-            << ",\"nativeHostDiagnostic\":" << (p->commands[i].nativeHostDiagnostic ? "true" : "false");
-        if (!p->commands[i].inputSchemaJson.empty()) oss << ",\"inputSchema\":" << p->commands[i].inputSchemaJson;
-        oss << "}";
+        const auto& cmd = p->commands[i];
+        auto& row = reply::item(commands, reply::record({{"name", cmd.name}, {"description", cmd.description},
+            {"targetCommand", cmd.targetCommand}, {"readOnly", cmd.readOnly}, {"nativeHostDiagnostic", cmd.nativeHostDiagnostic}}));
+        if (cmd.nativeHostDiagnostic) {
+            reply::field(row, "inputSchema", reply::record({{"type", "object"}, {"properties", reply::object()},
+                {"additionalProperties", false}}));
+        } else if (declared && i < declared->arrayVal.size()) {
+            if (const auto* schema = declared->arrayVal[i].findKey("inputSchema")) reply::field(row, "inputSchema", *schema);
+        }
     }
-    oss << "],\"objects\":[";
-    for (size_t i = 0; i < p->objects.size(); ++i) {
-        if (i > 0) oss << ",";
-        oss << jsonEsc(p->objects[i]);
-    }
-    oss << "],\"tags\":[";
-    for (size_t i = 0; i < p->tags.size(); ++i) {
-        if (i > 0) oss << ",";
-        oss << jsonEsc(p->tags[i]);
-    }
-    oss << "],\"objectDefinitions\":" << p->objectDefinitionsJson
-        << ",\"tagDefinitions\":" << p->tagDefinitionsJson
-        << ",\"manifest\":" << (p->rawJson.empty() ? "null" : p->rawJson) << "}";
-    return oss.str();
+    const auto definitions = [&](std::string_view key) {
+        const auto* value = p->metadata.findKey(key);
+        return value ? *value : reply::array();
+    };
+    return reply::record({{"id", p->id}, {"name", p->name}, {"version", p->version}, {"description", p->description},
+        {"entry", p->entry}, {"module", p->entry}, {"icon", p->icon}, {"color", p->color}, {"rootDir", p->rootDir},
+        {"enabled", p->enabled}, {"commands", std::move(commands)}, {"objects", reply::list(p->objects)},
+        {"tags", reply::list(p->tags)}, {"objectDefinitions", definitions("objects")}, {"tagDefinitions", definitions("tags")},
+        {"manifest", p->metadata}});
 }
 
 } // namespace frame::editor

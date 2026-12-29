@@ -176,6 +176,7 @@ public:
 
     // P1-14 / P1-22: Updates a single mesh's resident vertices (and optional soft-weight flag / meshlet bounds)
     // in-place without destroying mega-buffers or resetting DXR accumulation. Returns false if full upload is required.
+    bool replaceMesh(u32 slot, const MeshletizedMesh& mesh);
     bool updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMesh& mesh, bool updateSoftFlag = false, bool updateMeshletBounds = false);
 
     // Zero-readback GPU-to-GPU sub-range vertex update from a ComputeQueue output buffer (e.g. Dx12SplinePatchGenerator).
@@ -185,8 +186,8 @@ public:
                                          std::span<const GpuMeshlet> updatedMeshlets = {},
                                          u64 waitComputeFenceVal = 0);
 
-    // P1-04: Updates a single mesh's resident material palette table in-place. Returns false if full upload is required.
-    bool updateMeshMaterialTableInPlace(u32 meshIdx, std::span<const u32> matTable);
+    // A palette remap needs no triangle upload. A painted mask also changes packed slots.
+    bool updateMeshMaterialTableInPlace(u32 meshIdx, const MeshletizedMesh& mesh, bool slotsChanged);
 
     // Updates a single mesh's Cubic UV Projection matrix in-place without rebuilding mega-buffers or BLAS.
     bool updateMeshUvProjectionInPlace(u32 meshIdx, bool hasCustom, const Mat4d& localProj);
@@ -213,10 +214,9 @@ public:
                        const std::vector<u32>& dirtySlots,
                        const MaterialSystem* materials = nullptr);
 
-    // Uploads up to 16 dynamic scene lights into VRAM (empty = use built-in 3-point studio rig).
-    void syncLights(ID3D12GraphicsCommandList7* cmd,
-                    u32 frameIdx,
-                    std::span<const GpuSceneLight> lights);
+    // Active lights first, followed by any missing studio lights for default Solid.
+    void syncLights(ID3D12GraphicsCommandList7* cmd, u32 frameIdx,
+                    std::span<const GpuSceneLight> lights, u32 occupied = 0);
 
     // Records complete GPU-driven frame into `targets` and blits `colorTex` to `dstBackBuffer`.
     // Leaves `dstBackBuffer` in D3D12_BARRIER_LAYOUT_RENDER_TARGET for UI composition.
@@ -283,7 +283,11 @@ public:
                        PickResultCpu& outPick);
 
     // Saves RGBA8 buffer to a lossless PNG file via Windows WIC (zero external libraries!)
-    static bool saveRgbaToPngFile(const std::filesystem::path& path, u32 width, u32 height, std::span<const u8> rgba);
+    static bool encodePng(u32 width, u32 height, std::span<const u8> rgba,
+                          const std::filesystem::path& file, std::vector<u8>* bytes = nullptr);
+    static bool saveRgbaToPngFile(const std::filesystem::path& path, u32 w, u32 h, std::span<const u8> rgba) {
+        return encodePng(w, h, rgba, path);
+    }
 
     // Read-only GPU mega-buffer accessors shared with DXR Path Tracer (zero vertex duplication!)
     const gpu::GpuBuffer&    meshesBuf() const { return meshesBuf_; }
@@ -300,6 +304,10 @@ public:
     D3D12_GPU_VIRTUAL_ADDRESS lastFrameConstantsGpu() const { return lastFrameConstantsGpu_; }
 
     // Synchronously reads back `targets.colorTex` into RGBA8 CPU memory (for automated tests/screenshots).
+    // Borrowed until the next color read. Both display and progressive
+    // camera probes use the same aligned staging buffer.
+    struct ColorRows { const u8* data{}; u32 pitch{}; };
+    ColorRows readbackRowsSync(const gpu::GpuTexture& texture, const D3D12_BOX& box);
     std::vector<u8> readbackColorRgbaSync(ViewportTargets& targets);
 
     // GPU Marquee Selection directly over the 64-bit Visibility Buffer inside [minX..maxX, minY..maxY].
@@ -366,6 +374,7 @@ private:
     gpu::GpuBuffer lightsBuf_;
     u32            lightsCapacity_   = 0;
     u32            activeLightCount_ = 0;
+    u32            studioLightCount_ = 0;
 
     // GPU-driven culling working buffers (Packed Compute Meshlet Cull -> Direct MS+PS)
     static constexpr u32 kMaxDrawMeshlets = 4194304u; // 32 MB -> up to 4.19M surviving meshlets/pass!
@@ -465,6 +474,11 @@ private:
     std::vector<std::vector<u32>> meshMaterialPalettes_;
     std::vector<u32>              meshVertexCounts_;
     std::vector<GpuMeshDesc>      uploadedMeshDescs_;
+    struct MeshExtent {
+        u32 vertices, meshlets, links, triangles, materials;
+    };
+    std::vector<MeshExtent> meshCapacity_;
+    MeshExtent meshEnd_{};
     std::vector<u8>               meshStaticFlags_; // bit0=hasSoftWeights, bit1=hasClassifiedEdges
     std::vector<u8>               meshResidentMask_; // 1 = mesh vertices/meshlets uploaded to VRAM mega-buffers
     std::vector<u8>               cachedMeshMatKind_; // bit0=trans, bit1=cutout per mesh

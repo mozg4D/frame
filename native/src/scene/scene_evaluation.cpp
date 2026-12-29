@@ -1,7 +1,6 @@
 #include "scene_store_internal.hpp"
 #include "core/pure_math.hpp"
 #include "geometry/boolean_kernel.hpp"
-#include "geometry/cage_resolver.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/spline_generators.hpp"
 #include "geometry/spline_outline_cage.hpp"
@@ -89,8 +88,10 @@ void SceneStore::rebuildDepthOrder() {
     depthOrderDirty_ = false;
 }
 
-SceneFrame SceneStore::evaluatedFrame(u32 slot, const SceneFrame* parent, const SceneFrame* goal) const {
-    auto world = parent ? SceneFrame::compose(*parent, localTransforms_[slot]) : localTransforms_[slot];
+SceneFrame SceneStore::evaluatedFrame(u32 slot, const SceneFrame* parent, const SceneFrame* goal,
+                                      const SceneFrame* sampledLocal) const {
+    const auto& local = sampledLocal ? *sampledLocal : localTransforms_[slot];
+    auto world = parent ? SceneFrame::compose(*parent, local) : local;
     const bool camera = kinds_[slot] == EntityKind::Camera;
     if (!goal && !camera) return world;
     // Match objectWorld. The authored camera keeps its roll, but the
@@ -242,6 +243,56 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
 // Procedural CAD Generator Evaluation (SplinePatch, Extrude, Lathe, Sweep, Boolean)
 // =============================================================================
 
+bool SceneStore::uniteResolutionFits(u32 resolution, EntityId frame, std::span<const EntityId> inputs) const {
+    if (!unite_kernel::valid_resolution(resolution)) return false;
+    if (inputs.empty() || unite_kernel::grid_fits(resolution, 1, 1, 1)) return true;
+    const auto meshes = activeSurfaceClonerMeshes();
+    std::vector<EvaluatedOccurrence> occs;
+    for (EntityId child : inputs) {
+        if (!isAlive(child)) return false;
+        collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled,
+                             occs, nullptr, false, false, true, frame);
+    }
+    const f64 inf = std::numeric_limits<f64>::infinity();
+    Vec3d lo{inf, inf, inf}, hi{-inf, -inf, -inf};
+    for (const auto& o : occs) {
+        if (o.meshIndex >= meshes.size() || meshes[o.meshIndex].indices.empty()) continue;
+        const auto& box = meshes[o.meshIndex].bounds;
+        for (int corner = 0; corner < 8; ++corner) {
+            const Vec3d p = o.world.transformPoint({corner & 1 ? box.max.x : box.min.x,
+                                                   corner & 2 ? box.max.y : box.min.y,
+                                                   corner & 4 ? box.max.z : box.min.z});
+            lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
+            hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
+        }
+    }
+    if (lo.x == inf) return true;
+    const Vec3d span = (hi - lo) * 1000.0;
+    return unite_kernel::grid_fits(resolution, span.x, span.y, span.z);
+}
+
+bool SceneStore::organicPatchFits(u32 subdiv, EntityId id, bool uv, std::span<const EntityId> inputs) const {
+    u64 cells = 0, edges = 0, vertices = 0;
+    const auto add = [&](EntityId source) {
+        if (const auto* summary = resolvedSplineSummary(source)) {
+            cells += std::max(1u, summary->cells);
+            edges += summary->segments;
+            vertices += summary->vertices;
+        } else if (const auto* data = splineData(source)) {
+            cells += std::max<size_t>(1, data->cage.sourceCells.size());
+            edges += data->cage.segments.size();
+            vertices += data->cage.vertices.size();
+        } else {
+            ++cells;
+            edges += 4;
+            vertices += 4;
+        }
+    };
+    if (inputs.empty()) add(id);
+    else for (auto input : inputs) add(input);
+    return patch_lod::organicFits(subdiv, cells, edges, vertices, uv, patch_lod::resources(), false);
+}
+
 SplinePatchOptions SceneStore::splinePatchOptions(EntityId id) const {
     SplinePatchOptions opts{};
     if (const auto* sp = splinePatchParams(id)) {
@@ -254,7 +305,6 @@ SplinePatchOptions SceneStore::splinePatchOptions(EntityId id) const {
         opts.subdiv = sd->subdiv;
         opts.autoLod = sd->autoLod;
     }
-    opts.subdiv = std::clamp(opts.subdiv, 1u, kFastPatchMaxSubdiv);
     if (opts.autoLod) {
         if (const auto* summary = resolvedSplineSummary(id)) opts.lodScale = summary->lodScale();
     }
@@ -345,27 +395,48 @@ bool SceneStore::restoreSplinePatchFullLod() {
     return changed;
 }
 
+// Commands consume the dirty revisions synchronously. Publish changed slots
+// here so the next viewport frame does not miss an already evaluated edit.
+void SceneStore::publishCad(std::vector<CanonicalMesh>& meshes, JobSystem* jobs,
+                            const cad::QuadPatchGpuSolveFn& quadPatchGpuFn) {
+    if (!hasCadGenerators()) return;
+    std::vector<u32> rebuilt;
+    evaluateCadGenerators(meshes, rebuilt, hostPatchEvaluator, quadPatchGpuFn, jobs);
+    if (!rebuilt.empty() && hostPatchPublisher && canonicalMeshesMut_ == &meshes) hostPatchPublisher(rebuilt);
+}
+
+bool SceneStore::hasReducedPatchMeshes() const {
+    return std::any_of(resolvedSplineSummaries_.begin(), resolvedSplineSummaries_.end(),
+                       [](const auto& row) { return row.second.activeLod || row.second.requestedLod; });
+}
+
 // Geometry consumers must resolve detail before borrowing any mesh references.
 // A history lease may cause the evaluator to allocate a different slot.
-bool SceneStore::ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, EntityId only) {
-    if (only.isValid()) {
-        auto it = resolvedSplineSummaries_.find(only.raw);
-        if (it == resolvedSplineSummaries_.end()) return true;
+bool SceneStore::ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, std::span<const EntityId> owners) {
+    bool changed = false;
+    for (const auto id : owners) {
+        auto it = resolvedSplineSummaries_.find(id.raw);
+        if (it == resolvedSplineSummaries_.end()) continue;
         auto& surface = it->second;
-        if (!surface.activeLod && !surface.requestedLod) return true;
+        if (!surface.activeLod && !surface.requestedLod) continue;
         surface.requestedLod = 0;
-        pendingAutoLodEntities_.insert(only.raw);
-        lastLodViews_.clear();
-    } else if (!restoreSplinePatchFullLod() && pendingAutoLodEntities_.empty()) {
-        return true;
+        pendingAutoLodEntities_.insert(id.raw);
+        changed = true;
     }
-    std::vector<u32> rebuilt;
-    evaluateCadGenerators(meshes, rebuilt);
-    if (!rebuilt.empty() && hostPatchPublisher) hostPatchPublisher(rebuilt);
-    if (only.isValid()) {
-        const auto* surface = resolvedSplineSummary(only);
-        return surface && !surface->activeLod;
+    if (!changed) return true;
+    lastLodViews_.clear();
+    publishCad(meshes);
+    for (const auto id : owners) {
+        const auto* surface = resolvedSplineSummary(id);
+        if (!surface || surface->activeLod) return false;
     }
+    return true;
+}
+
+bool SceneStore::ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, EntityId only) {
+    if (only.isValid()) return ensureFullPatchMeshes(meshes, std::span{&only, 1u});
+    if (!restoreSplinePatchFullLod() && pendingAutoLodEntities_.empty()) return true;
+    publishCad(meshes);
     for (const auto& [raw, surface] : resolvedSplineSummaries_) {
         if (surface.activeLod && isAlive(EntityId{raw}) &&
             (flags_[handles_.toDense(EntityId{raw})] & kEntityEnabled)) return false;
@@ -373,12 +444,106 @@ bool SceneStore::ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, Entit
     return true;
 }
 
-// FrameSpline.generatorSources accepts direct profiles and instances.
-// Only a patch may expand a group reached through one of those instances.
+editor::ProfileNode SceneStore::profileNode(u32 slot) const {
+    using Node = editor::ProfileNode;
+    switch (kinds_[slot]) {
+    case EntityKind::Spline:
+    case EntityKind::ParamSpline: return {Node::Curve};
+    case EntityKind::Group: return {Node::Group, kInvalidU32, childSlotsOf(slot)};
+    case EntityKind::Instance:
+        if (flags_[slot] & kEntityEnabled) {
+            const auto* link = instanceParams(entityIds_[slot]);
+            if (link && link->sourceGuid.isValid()) {
+                const auto source = findByGuid(link->sourceGuid);
+                if (isAlive(source)) return {Node::Instance, toDense(source)};
+            }
+        }
+        break;
+    default: break;
+    }
+    return {};
+}
+
+void SceneStore::changeCadInput(EntityId id, CadChange change) {
+    if (!hasCadGenerators()) return;
+    // A structural change or an unclassified edit owns the whole next pass.
+    // A later local edit cannot narrow that pass, including during replay.
+    if (lastCadEvalStructRev_ != cadStructureRevision_ ||
+        (lastCadEvalGenRev_ != cadGeneratorRevision_ && scopedCadRevision_ != cadGeneratorRevision_)) {
+        if (change == CadChange::Geometry) ++cadGeneratorRevision_;
+        return;
+    }
+    const auto kind = kinds_[toDense(id)];
+    const bool own = change == CadChange::Geometry || (change == CadChange::Pivot && kind == EntityKind::Lathe);
+    const bool profile = kind == EntityKind::Spline || kind == EntityKind::ParamSpline ||
+                         kind == EntityKind::Instance || kind == EntityKind::Group;
+    if (!own && !profile) return;
+    if (profile && profileGraphRevision_ != cadStructureRevision_) {
+        profileUsers_.clear();
+        for (u32 g = 0; g < count(); ++g) {
+            const auto type = kinds_[g];
+            if (type != EntityKind::SplinePatch && type != EntityKind::Extrude &&
+                type != EntityKind::Lathe && type != EntityKind::Sweep) continue;
+            for (u32 child : childSlotsOf(g)) {
+                if (!editor::visitProfiles(child, type == EntityKind::SplinePatch,
+                    [this](u32 slot) { return profileNode(slot); }, [&](std::span<const u32> path) {
+                        const u32 owner = entityIds_[g].raw;
+                        profileUsers_.emplace(entityIds_[path.back()].raw, CadConsumer{owner, CadChange::Geometry});
+                        bool pivot = false;
+                        for (u32 slot : path) {
+                            profileUsers_.emplace(entityIds_[slot].raw, CadConsumer{owner, pivot ? CadChange::Pivot : CadChange::Local});
+                            pivot = kinds_[slot] == EntityKind::Instance;
+                        }
+                    })) {
+                    markCadDirty();
+                    return;
+                }
+            }
+        }
+        profileGraphRevision_ = cadStructureRevision_;
+    }
+    bool affected = own;
+    if (own) pendingCadOwners_.insert(id.raw);
+    if (profile) {
+        const auto [first, end] = profileUsers_.equal_range(id.raw);
+        for (auto it = first; it != end; ++it) if (it->second.change == change) {
+            pendingCadOwners_.insert(it->second.owner);
+            affected = true;
+        }
+    }
+    if (affected) scopedCadRevision_ = ++cadGeneratorRevision_;
+}
+
+bool SceneStore::visitProfileCages(EntityId owner, EntityId child,
+    const std::function<void(const SplineCageData&, const Mat4d&)>& visit,
+    std::vector<std::string>* sourcePaths) const {
+    if (!isAlive(child) || (owner.isValid() && !isAlive(owner))) return false;
+    const bool groups = !owner.isValid() || kinds_[toDense(owner)] == EntityKind::SplinePatch;
+    return editor::visitProfiles(toDense(child), groups,
+        [this](u32 slot) { return profileNode(slot); }, [&](std::span<const u32> path) {
+            const auto* data = splineData(entityIds_[path.back()]);
+            if (!data) return;
+            auto rel = owner.isValid() ? objectRelativeFrame(child, owner) : worldTransforms_[toDense(child)].metres();
+            for (size_t i = 1; i < path.size(); ++i) {
+                const auto parent = path[i - 1], slot = path[i];
+                const auto local = kinds_[parent] == EntityKind::Instance
+                    ? Mat4d::inverseAffine(localPivots_[slot].metres())
+                    : objectRelativeFrame(entityIds_[slot], entityIds_[parent]);
+                rel = Mat4d::mulAffine(rel, local);
+            }
+            if (sourcePaths && !data->cage.vertices.empty()) {
+                auto& prefix = sourcePaths->emplace_back(guids_[path.back()].toHex());
+                for (u32 slot : path) if (kinds_[slot] == EntityKind::Instance) prefix += "/" + guids_[slot].toHex();
+            }
+            visit(data->cage, rel);
+        });
+}
+
 void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
-                                             std::vector<SplineCageData>& outCages) const {
-    const u32 gSlot = handles_.toDense(genId);
-    auto appendTransformedCage = [&](const SplineCageData& src, const Mat4d& rel) {
+                                             std::vector<SplineCageData>& outCages,
+                                             std::vector<std::string>* sourcePaths) const {
+    const auto prior = outCages.size();
+    const bool valid = visitProfileCages(genId, childId, [&](const SplineCageData& src, const Mat4d& rel) {
         if (src.vertices.empty()) return;
         SplineCageData c = src;
         for (auto& v : c.vertices) v.pos = rel.transformPoint(v.pos);
@@ -391,31 +556,85 @@ void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
             h.out = rel.transformVector(h.out);
         }
         outCages.push_back(std::move(c));
-    };
-    auto visit = [&](auto& self, EntityId cur, const Mat4d& relToGen, u32 depth) -> void {
-        if (depth > 6 || !isAlive(cur)) return;
-        const u32 cs = handles_.toDense(cur);
-        const EntityKind ck = kinds_[cs];
-        if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline) {
-            if (const SplineNodeData* sd = splineData(cur)) {
-                appendTransformedCage(sd->cage, relToGen);
+    }, sourcePaths);
+    if (!valid) {
+        outCages.resize(prior);
+        if (sourcePaths) sourcePaths->resize(prior);
+    }
+}
+
+void SceneStore::collectPatchSources(EntityId owner, std::vector<SplineCageData>& cages,
+                                     std::vector<std::string>* paths, std::vector<EntityId>* consumed) const {
+    if (const auto* sd = splineData(owner); sd && !sd->cage.vertices.empty()) {
+        cages.push_back(sd->cage);
+        if (paths) paths->push_back(guids_[toDense(owner)].toHex());
+    }
+    if (kinds_[toDense(owner)] != EntityKind::SplinePatch) return;
+    for (auto child : childrenOf(owner)) {
+        const auto before = cages.size();
+        collectSplineCagesInGenSpace(owner, child, cages, paths);
+        if (consumed && cages.size() != before) consumed->push_back(child);
+    }
+}
+
+static bool patchControlOrigin(const SplineCageData& cage, Vec3d& origin, SplineCageData::Bounds* controls = nullptr) {
+    const auto hull = cage.controlBounds(controls);
+    return hull.valid() && fast_patch::controlOrigin(hull.min, hull.max, origin, 0.001);
+}
+
+// Resolve in millimetres once per source. Keep GUID paths independent of the
+// temporary c0:/c1: merge prefixes and offset edge refs only after keying.
+bool SceneStore::resolvePatchSources(EntityId owner, SplineCageData* surface, std::vector<std::string>* keys) const {
+    std::vector<SplineCageData> cages;
+    std::vector<std::string> sources, edges;
+    collectPatchSources(owner, cages, keys ? &sources : nullptr);
+    if (cages.empty()) return false;
+    const bool merge = surface && cages.size() > 1;
+    if (merge) {
+        for (auto& cage : cages) rescaleSplineCage(cage, 1000.);
+        *surface = spline_generators::mergeSplineCages(cages);
+    }
+    u32 offset = 0;
+    for (size_t i = 0; i < cages.size(); ++i) {
+        auto& cage = cages[i];
+        const bool single = surface && !merge;
+        const bool infer = cage.sourceCells.empty() && (merge || keys);
+        if (single && infer) *surface = cage; // Preserve authored metre coordinates exactly.
+        if (infer) {
+            if (!merge) rescaleSplineCage(cage, 1000.);
+            cage.sourceCells = resolveSplineCells(cage);
+        }
+        if (keys) for (const auto& cell : cage.sourceCells) {
+            edges.clear();
+            for (const auto& loop : cell.loops) for (auto ref : loop) {
+                if (ref.edge >= cage.segments.size()) continue;
+                const auto& edge = cage.segments[ref.edge].id;
+                edges.push_back(edge.empty() ? "e" + std::to_string(ref.edge) : edge);
             }
-        } else if (ck == EntityKind::Instance && (flags_[cs] & kEntityEnabled)) {
-            if (const auto* ip = instanceParams(cur); ip && ip->sourceGuid.isValid()) {
-                const EntityId src = findByGuid(ip->sourceGuid);
-                if (src.isValid() && src != cur && !isAncestorOf(src, cur)) {
-                    const u32 ss = handles_.toDense(src);
-                    const Mat4d nextRel = Mat4d::mulAffine(relToGen, Mat4d::inverseAffine(localPivots_[ss].metres()));
-                    self(self, src, nextRel, depth + 1);
-                }
-            }
-        } else if (ck == EntityKind::Group && depth > 0 && kinds_[gSlot] == EntityKind::SplinePatch) {
-            for (EntityId gc : childrenOf(cur)) {
-                self(self, gc, Mat4d::mulAffine(relToGen, objectRelativeFrame(gc, cur)), depth + 1);
+            std::sort(edges.begin(), edges.end());
+            auto& key = keys->emplace_back();
+            for (auto it = edges.begin(), end = std::unique(edges.begin(), edges.end()); it != end; ++it) {
+                if (!key.empty()) key += ',';
+                key += sources[i];
+                key += '|';
+                key += *it;
             }
         }
-    };
-    visit(visit, childId, objectRelativeFrame(childId, genId), 0);
+        if (merge) {
+            for (auto& cell : cage.sourceCells) {
+                for (auto& loop : cell.loops) for (auto& ref : loop) ref.edge += offset;
+                surface->sourceCells.push_back(std::move(cell));
+            }
+            offset += static_cast<u32>(cage.segments.size());
+        } else if (single) {
+            // Rebased evaluation resolves after shifting, unlike authoring masks.
+            Vec3d origin;
+            if (!infer) *surface = std::move(cage);
+            else if (!patchControlOrigin(*surface, origin)) surface->sourceCells = std::move(cage.sourceCells);
+        }
+    }
+    if (merge) rescaleSplineCage(*surface, 0.001);
+    return true;
 }
 
 bool SceneStore::buildGeneratorCage(EntityId owner, ProfileSurface& out, ProfilePurpose purpose) const {
@@ -423,14 +642,7 @@ bool SceneStore::buildGeneratorCage(EntityId owner, ProfileSurface& out, Profile
     const u32 slot = handles_.toDense(owner);
     if (kinds_[slot] == EntityKind::SplinePatch) {
         std::vector<SplineCageData> cages;
-        if (const SplineNodeData* ownSd = splineData(owner); ownSd && !ownSd->cage.vertices.empty()) {
-            cages.push_back(ownSd->cage);
-        }
-        for (EntityId child : childrenOf(owner)) {
-            const size_t before = cages.size();
-            collectSplineCagesInGenSpace(owner, child, cages);
-            if (cages.size() != before) out.consumed.push_back(child);
-        }
+        collectPatchSources(owner, cages, nullptr, &out.consumed);
         if (cages.empty()) return false;
         out.cage = (cages.size() == 1u) ? std::move(cages[0]) : spline_generators::mergeSplineCages(cages);
         return !out.cage.vertices.empty();
@@ -520,6 +732,31 @@ EntityId SceneStore::splinePreviewOwner(EntityId source, u64 evaluatedRevision) 
     return owner;
 }
 
+bool SceneStore::prepareQuadPatch(QuadPatchTag& tag, CanonicalMesh& surface, JobSystem* jobs,
+                                  const cad::QuadPatchGpuSolveFn& solver) {
+    if (!tag.sourceBackup) return false;
+    const auto& source = *tag.sourceBackup;
+    const auto params = cad::QuadSplinePatchParams::forMesh(source, tag.cells);
+    if (!tag.cachedBvh) {
+        auto bvh = std::make_shared<cad::QuadPatchGpuBvh>();
+        if (!cad::buildQuadPatchGpuBvh(source, *bvh)) return false;
+        tag.cachedBvh = std::move(bvh);
+    }
+    auto cage = std::make_shared<SplineCageData>();
+    if (!cad::convertMeshToQuadSplinePatch(source, params, *cage, jobs, nullptr, nullptr, solver, tag.cachedBvh.get()))
+        return false;
+    SplinePatchOptions options{};
+    options.mode = SplinePatchMode::Organic;
+    options.subdiv = params.subdiv;
+    options.autoLod = false;
+    if (!evaluateSplinePatch(*cage, options, surface)) return false;
+    surface.creaseAngleDeg = source.creaseAngleDeg;
+    surface.recomputeBounds();
+    tag.liveCage = std::move(cage);
+    tag.appliedCells = tag.cells;
+    return true;
+}
+
 bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                        std::vector<u32>& outRebuiltMeshIndices,
                                        const GpuSplinePatchFn& gpuPatchFn,
@@ -538,6 +775,13 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     const bool hasLodDirty = !pendingAutoLodEntities_.empty();
     if (!genOrStructDirty && !transformOnlyCsgDirty && !hasLodDirty) return false;
 
+    const bool scoped = genOrStructDirty && lastCadEvalStructRev_ == cadStructureRevision_ &&
+        scopedCadRevision_ == cadGeneratorRevision_ && !pendingCadOwners_.empty() &&
+        morphTags_.empty() && physicsTags_.empty() && curvatureTags_.empty() && quadPatchTags_.empty() &&
+        pendingMeshSourceRestores_.empty();
+    auto changedOwners = std::move(pendingCadOwners_);
+    pendingCadOwners_.clear();
+    scopedCadRevision_ = 0;
     std::unordered_set<u32> lodOnlyIds = std::move(pendingAutoLodEntities_);
     pendingAutoLodEntities_.clear();
 
@@ -549,10 +793,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         lastCadEvalTransformRev_ = transformRevision_;
     }
 
-    auto assignGeneratedMesh = [&](EntityId id, CanonicalMesh&& generated) {
+    auto assignGeneratedMesh = [&](EntityId id, CanonicalMesh&& generated, const PatchCellIndex* index = nullptr) {
         const u32 slot = handles_.toDense(id);
         if (slot == kInvalidU32) return;
-        applyMaterialTagsToMesh(id, generated);
+        if (index) bindPatchMasks(id, generated, *index);
+        applyMaterialTagsToMesh(id, generated, index);
         generated.provenanceId = nextCanonicalMeshProvenanceId();
         u32 mIdx = meshIndices_[slot];
         if (mIdx != kInvalidU32 && mIdx < meshes.size() &&
@@ -597,6 +842,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     auto clearGeneratedMesh = [&](EntityId id) {
         if (auto it = resolvedSplineSummaries_.find(id.raw); it != resolvedSplineSummaries_.end()) {
             it->second.lod = {};
+            it->second.controls = {};
             it->second.activeLod = it->second.requestedLod = 0;
         }
         const u32 slot = handles_.toDense(id);
@@ -608,25 +854,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         fullGpuUploadPending_ = true;
     };
 
+    SplineCageData::Bounds controls;
     auto evalPatch = [&](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& outCm) -> bool {
         // Floating Origin rebase for distant cages so Float32 GPU/CPU FastPatch keeps full precision (DSG-02..05).
-        bool rebase = false;
-        Vec3d originM{0.0, 0.0, 0.0};
-        if (!cage.vertices.empty()) {
-            Vec3d minM{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
-            Vec3d maxM{-minM.x, -minM.y, -minM.z};
-            auto inc = [&](const Vec3d& p) {
-                minM.x = std::min(minM.x, p.x); maxM.x = std::max(maxM.x, p.x);
-                minM.y = std::min(minM.y, p.y); maxM.y = std::max(maxM.y, p.y);
-                minM.z = std::min(minM.z, p.z); maxM.z = std::max(maxM.z, p.z);
-            };
-            for (const auto& v : cage.vertices) inc(v.pos);
-            for (const auto& s : cage.segments) {
-                if (s.a < cage.vertices.size()) inc(cage.vertices[s.a].pos + s.ha);
-                if (s.b < cage.vertices.size()) inc(cage.vertices[s.b].pos + s.hb);
-            }
-            rebase = fast_patch::controlOrigin(minM, maxM, originM, 0.001);
-        }
+        Vec3d originM{};
+        const bool rebase = patchControlOrigin(cage, originM, &controls);
         SplineCageData shifted;
         const SplineCageData* evalCage = &cage;
         if (rebase) {
@@ -667,9 +899,10 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         const EntityKind k = kinds_[i];
         auto opts = splinePatchOptions(id);
         const auto* prior = resolvedSplineSummary(id);
-        const u32 detail = genOrStructDirty || !prior ? 0 : prior->requestedLod;
+        const bool refresh = genOrStructDirty && (!scoped || changedOwners.contains(id.raw));
+        const u32 detail = refresh || !prior ? 0 : prior->requestedLod;
         const auto keepPublishedTier = [&]() {
-            if (genOrStructDirty || !prior) return false;
+            if (refresh || !prior) return false;
             resolvedSplineSummaries_.at(id.raw).requestedLod = prior->activeLod;
             return true;
         };
@@ -686,7 +919,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     resolvedSplineSummaries_[id.raw] = {
                         static_cast<u32>(sd->cage.vertices.size()),
                         static_cast<u32>(sd->cage.segments.size()),
-                        countDistinctCells(cm, sd->cage), detail, lod, std::move(layout)
+                        countDistinctCells(cm, sd->cage), detail, lod, std::move(layout), controls
                     };
                     cm.name = names_[i];
                     const u32 prevMi = meshIndices_[i];
@@ -709,62 +942,22 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             }
         } else if (k == EntityKind::SplinePatch) {
             const SplinePatchParams* sp = splinePatchParams(id);
-            std::vector<SplineCageData> cages;
-            if (const SplineNodeData* ownSd = splineData(id); ownSd && !ownSd->cage.vertices.empty()) {
-                cages.push_back(ownSd->cage);
-            }
-            for (EntityId child : childrenOf(id)) {
-                collectSplineCagesInGenSpace(id, child, cages);
-            }
-            if (cages.empty()) {
+            const auto* tags = materialTags(id);
+            const bool masked = tags && std::ranges::any_of(*tags, [](const auto& tag) {
+                return tag.hasCells() || (!tag.faceIndices.empty() && !tag.maskTriangleCount);
+            });
+            SplineCageData evalCage;
+            std::vector<std::string> keys;
+            if (!resolvePatchSources(id, &evalCage, masked ? &keys : nullptr)) {
                 resolvedSplineSummaries_.erase(id.raw);
                 clearGeneratedMesh(id);
             } else {
-                // Match index.html mergeData(list, patch=true): resolve each independent source cage
-                // in mm, merge cages with c<i>: prefixes, flatten sourceCells with segOffset, and
-                // evaluate once so logical vertex count and triangle order (K::faces masks!) match 1:1.
-                SplineCageData evalCage{};
-                if (cages.size() == 1u) {
-                    evalCage = std::move(cages[0]);
-                } else {
-                    std::vector<SplineCageData> scaledMm = std::move(cages);
-                    for (auto& cg : scaledMm) rescaleSplineCage(cg, 1000.0);
-                    evalCage = spline_generators::mergeSplineCages(scaledMm);
-                    u32 segOffset = 0u;
-                    for (const auto& cg : scaledMm) {
-                        if (!cg.sourceCells.empty()) {
-                            for (const auto& sc : cg.sourceCells) {
-                                SplineCell cell = sc;
-                                for (auto& lp : cell.loops) {
-                                    for (auto& ref : lp) ref.edge += segOffset;
-                                }
-                                evalCage.sourceCells.push_back(std::move(cell));
-                            }
-                        } else {
-                            cage_resolver::ResolveResult rr{};
-                            if (cage_resolver::resolveCage(cg, {}, rr, nullptr)) {
-                                for (auto& f : rr.fills) {
-                                    SplineCell cell{};
-                                    cell.loops = std::move(f.loops);
-                                    for (auto& lp : cell.loops) {
-                                        for (auto& ref : lp) ref.edge += segOffset;
-                                    }
-                                    cell.hasPlanar = true;
-                                    cell.planar = f.planar;
-                                    evalCage.sourceCells.push_back(std::move(cell));
-                                }
-                            }
-                        }
-                        segOffset += static_cast<u32>(cg.segments.size());
-                    }
-                    rescaleSplineCage(evalCage, 0.001);
-                }
                 CanonicalMesh result{};
                 if (evalPatch(evalCage, opts, result) && !result.indices.empty()) {
                     resolvedSplineSummaries_[id.raw] = {
                         static_cast<u32>(evalCage.vertices.size()),
                         static_cast<u32>(evalCage.segments.size()),
-                        countDistinctCells(result, evalCage), detail, lod, std::move(layout)
+                        countDistinctCells(result, evalCage), detail, lod, std::move(layout), controls
                     };
                     result.name = names_[i];
                     result.hasAuthoredUv = (opts.patchUV != nullptr);
@@ -772,7 +965,9 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         result.uvProjectionMatrix    = sp->uvProjectionMatrix;
                         result.hasCustomUvProjection = true;
                     }
-                    assignGeneratedMesh(id, std::move(result));
+                    std::optional<PatchCellIndex> index;
+                    if (masked) index.emplace(std::move(keys));
+                    assignGeneratedMesh(id, std::move(result), index ? &*index : nullptr);
                 } else if (!keepPublishedTier()) {
                     resolvedSplineSummaries_[id.raw] = {
                         static_cast<u32>(evalCage.vertices.size()),
@@ -820,27 +1015,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     // Pass 0: Parametric Solids (Cube/Cylinder/Tube/Sphere/Capsule/Nut/Washer/Bolt), Parametric Splines, Plants & Morphs!
     for (u32 i = 0; i < n; ++i) {
         const EntityId id = entityIds_[i];
+        if (scoped && !changedOwners.contains(id.raw)) continue;
         const EntityKind k = kinds_[i];
 
         if (k == EntityKind::ParamSolid && (flags_[i] & kEntityEnabled)) {
             if (const auto* pd = paramSolidDesc(id)) {
-                auto exactEq = [](const parametric::ExactMmEntry& a, const parametric::ExactMmEntry& b) {
-                    return a.set == b.set && a.mm == b.mm && a.scene == b.scene;
-                };
-                auto descEq = [&](const parametric::ParamSolidDesc& a, const parametric::ParamSolidDesc& b) {
-                    return a.shape == b.shape &&
-                           a.sizeX == b.sizeX && a.sizeY == b.sizeY && a.sizeZ == b.sizeZ &&
-                           a.diameter == b.diameter && a.outerDiameter == b.outerDiameter &&
-                           a.innerDiameter == b.innerDiameter && a.height == b.height &&
-                           a.totalHeight == b.totalHeight && a.approxAngleDeg == b.approxAngleDeg &&
-                           a.hardwareType == b.hardwareType && a.hardwareSize == b.hardwareSize &&
-                           a.boltLength == b.boltLength && a.unitScale == b.unitScale &&
-                           exactEq(a.exactSizeX, b.exactSizeX) && exactEq(a.exactSizeY, b.exactSizeY) &&
-                           exactEq(a.exactSizeZ, b.exactSizeZ) && exactEq(a.exactDiameter, b.exactDiameter) &&
-                           exactEq(a.exactOuterDiameter, b.exactOuterDiameter) && exactEq(a.exactInnerDiameter, b.exactInnerDiameter) &&
-                           exactEq(a.exactHeight, b.exactHeight) && exactEq(a.exactTotalHeight, b.exactTotalHeight) &&
-                           exactEq(a.exactBoltLength, b.exactBoltLength);
-                };
                 const bool hadMesh = (meshIndices_[i] != kInvalidU32);
                 auto computeParamSolidSig = [&]() -> u64 {
                     u64 sig = 14695981039346656037ull;
@@ -875,7 +1054,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 const u64 curMatSig = computeParamSolidSig();
                 if (auto pcIt = lastParamSolidCache_.find(id.raw);
                     pcIt != lastParamSolidCache_.end() && pcIt->second.hadMesh == hadMesh &&
-                    pcIt->second.matSig == curMatSig && descEq(pcIt->second.desc, *pd)) {
+                    pcIt->second.matSig == curMatSig && pcIt->second.desc == *pd) {
                     continue;
                 }
                 SplineCageData cage{};
@@ -888,7 +1067,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     resolvedSplineSummaries_[id.raw] = {
                         static_cast<u32>(cage.vertices.size()),
                         static_cast<u32>(cage.segments.size()),
-                        countDistinctCells(cm, cage)
+                        countDistinctCells(cm, cage), 0, {}, {}, controls
                     };
                     cm.name = names_[i];
                     const u32 prevMi = meshIndices_[i];
@@ -1153,8 +1332,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     mesh = *backupSrc;
                     for (size_t pi = 0; pi < mesh.materialPalette.size(); ++pi) {
                         if (mesh.materialPalette[pi] >= materials_.size()) {
-                            const u16 sNum = static_cast<u16>(pi + 1u);
-                            for (u16& tm : mesh.triMaterialIds) if (tm == sNum) tm = 0u;
+                            mesh.triMaterialIds.eraseSlot(static_cast<u32>(pi + 1u));
                             mesh.materialPalette[pi] = 0u;
                         }
                     }
@@ -1188,6 +1366,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     // Pass 1: SplinePatch surfaces (standalone & parent generator!) + Extrude / Lathe / Sweep
     for (u32 i = 0; i < n; ++i) {
         const EntityId id = entityIds_[i];
+        if (scoped && !changedOwners.contains(id.raw) && !lodOnlyIds.contains(id.raw)) continue;
         if ((flags_[i] & kEntityEnabled) == 0) continue;
         const EntityKind k = kinds_[i];
 
@@ -1205,26 +1384,23 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     clearGeneratedMesh(id);
                 continue;
             }
-            if (!surface.planar.indices.empty()) generated = std::move(surface.planar);
-            else if (!evalPatch(surface.cage, {}, generated) || generated.indices.empty()) {
+            if (!surface.planar.indices.empty()) {
+                generated = std::move(surface.planar);
+                resolvedSplineSummaries_.erase(id.raw);
+            } else if (!evalPatch(surface.cage, {}, generated) || generated.indices.empty()) {
                 clearGeneratedMesh(id);
                 continue;
-            }
-            auto applyExtrudeDefaultPivot = [&](const CanonicalMesh& m) {
-                if (extrudeDefaultPivotSet_.contains(id.raw)) return;
-                // Only set default minimum-corner pivot if pivot is still un-edited identity!
-                const Mat4d& piv = localPivots_[i].metres();
-                const bool isId = std::abs(piv.m[12]) < 1e-12 && std::abs(piv.m[13]) < 1e-12 && std::abs(piv.m[14]) < 1e-12 &&
-                                  std::abs(piv.m[0] - 1.0) < 1e-12 && std::abs(piv.m[5] - 1.0) < 1e-12 && std::abs(piv.m[10] - 1.0) < 1e-12;
-                if (isId && m.bounds.min.x <= m.bounds.max.x) {
-                    localPivots_[i] = Mat4d::translation({m.bounds.min.x + m.localOrigin.x,
-                                                          m.bounds.min.y + m.localOrigin.y,
-                                                          m.bounds.min.z + m.localOrigin.z});
+            } else resolvedSplineSummaries_[id.raw].controls = controls;
+            if (k == EntityKind::Extrude && !explicitPivots_[i] && generated.bounds.min.x <= generated.bounds.max.x) {
+                if (localPivots_[i] == SceneFrame{}) {
+                    const auto& p = generated.bounds.min;
+                    localPivots_[i] = Mat4d::translation({p.x + generated.localOrigin.x,
+                                                         p.y + generated.localOrigin.y,
+                                                         p.z + generated.localOrigin.z});
                 }
-                extrudeDefaultPivotSet_.insert(id.raw);
-            };
+                explicitPivots_[i] = true;
+            }
             generated.name = names_[i];
-            if (k == EntityKind::Extrude) applyExtrudeDefaultPivot(generated);
             assignGeneratedMesh(id, std::move(generated));
         }
     }
@@ -1238,7 +1414,9 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         return it != meshSlotRev_.end() ? it->second : 0u;
     };
     auto csgCacheMatches = [](const CsgEvalCacheEntry& a, const CsgEvalCacheEntry& b) -> bool {
-        if (a.matRev != b.matRev ||
+        // Operand material ids are part of the signature below. Colour,
+        // texture and shelf edits do not change a Boolean or Unite mesh.
+        if (a.paletteRev != b.paletteRev ||
             a.kind != b.kind || a.boolOp != b.boolOp || a.hadMesh != b.hadMesh ||
             a.operands.size() != b.operands.size()) {
             return false;
@@ -1290,9 +1468,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             std::vector<SplineCageData> splineBranches;
             bool anySolidOperand = false;
             CsgEvalCacheEntry sig{};
-            sig.cadGenRev = cadGeneratorRevision_;
-            sig.structRev = structureRevision_;
-            sig.matRev    = materialRevision_;
+            sig.paletteRev = meshPaletteRevision_;
             sig.kind      = 1u;
             sig.boolOp    = static_cast<u8>(bp->op);
             sig.hadMesh   = (meshIndices_[i] != kInvalidU32);
@@ -1546,6 +1722,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 u32 accMat = branches[0].baseMat;
                 bool ok = true;
                 bool allDisjoint = true;
+                cad::BooleanEvalMeta meta{};
                 auto combineBranch = [&](bool accEmpty, const BranchData& rhs) -> bool {
                     if (accEmpty && rhs.isCleanEmpty) {
                         acc = CanonicalMesh{};
@@ -1569,7 +1746,6 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     const cad::BooleanPart accPart{&acc, acc.placedFrame(Mat4d::identity()), accMat};
                     const auto partsNext = makeParts(rhs);
                     CanonicalMesh next{};
-                    cad::BooleanEvalMeta meta{};
                     if (!cad::computeMeshBooleanParts(std::span<const cad::BooleanPart>(&accPart, 1), partsNext, bp->op, next, jobs, &meta)) {
                         return false;
                     }
@@ -1586,7 +1762,6 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 } else {
                     const auto parts0 = makeParts(branches[0]);
                     const auto parts1 = makeParts(branches[1]);
-                    cad::BooleanEvalMeta meta{};
                     ok = cad::computeMeshBooleanParts(parts0, parts1, bp->op, acc, jobs, &meta);
                     allDisjoint = meta.disjointBounds;
                 }
@@ -1628,7 +1803,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     acc.name = names_[i];
                     assignGeneratedMesh(id, std::move(acc));
                 } else {
-                    if (!ok) setEntityError(id, "Boolean failed");
+                    if (!ok) setEntityError(id, meta.error.empty() ? "Boolean could not combine operand meshes" : meta.error);
                     else clearEntityError(id);
                     clearGeneratedMesh(id);
                 }
@@ -1654,9 +1829,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             std::vector<cad::UniteOperand> uOps;
             uOps.reserve(occs.size());
             CsgEvalCacheEntry sig{};
-            sig.cadGenRev   = cadGeneratorRevision_;
-            sig.structRev   = structureRevision_;
-            sig.matRev      = materialRevision_;
+            sig.paletteRev = meshPaletteRevision_;
             sig.kind        = 2u;
             sig.uniteParams = evalUp;
             sig.hadMesh     = (meshIndices_[i] != kInvalidU32);
@@ -1703,8 +1876,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             const size_t mc = materials_.size();
             for (size_t pi = 0; pi < cm.materialPalette.size(); ++pi) {
                 if (cm.materialPalette[pi] >= mc) {
-                    const u16 sNum = static_cast<u16>(pi + 1u);
-                    for (u16& tm : cm.triMaterialIds) if (tm == sNum) tm = 0u;
+                    cm.triMaterialIds.eraseSlot(static_cast<u32>(pi + 1u));
                     cm.materialPalette[pi] = 0u;
                 }
             }
@@ -1812,59 +1984,31 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         }
     }
 
-    // Pass 4: Evaluate active live GPU QuadPatchTags!
-
-    if (!quadPatchTags_.empty()) {
-        for (auto& [rawId, qt] : quadPatchTags_) {
-            const EntityId id{rawId};
-            if (!isAlive(id)) continue;
-            const u32 slot = handles_.toDense(id);
-            const u32 mIdx = meshIndices_[slot];
-            if (mIdx == kInvalidU32 || mIdx >= meshes.size()) continue;
-            if (meshes[mIdx].positions.empty() || meshes[mIdx].indices.size() < 3u) continue;
-            qt.cells = std::clamp<u32>(qt.cells, 6u, 6000u);
-
-            if (!qt.hasSourceBackup || !qt.sourceBackup) {
-                qt.sourceBackup    = std::make_shared<CanonicalMesh>(meshes[mIdx]);
-                qt.hasSourceBackup = true;
-                qt.appliedCells    = 0u;
-                qt.cachedBvh       = std::make_shared<cad::QuadPatchGpuBvh>();
-                cad::buildQuadPatchGpuBvh(*qt.sourceBackup, *qt.cachedBvh);
-            }
-
-            if (qt.appliedCells != qt.cells || !qt.liveCage) {
-                const u32 subdiv = (qt.cells <= 200u) ? 6u : (qt.cells <= 800u ? 5u : (qt.cells <= 2500u ? 4u : 3u));
-                cad::QuadSplinePatchParams qp{};
-                qp.targetCells    = qt.cells;
-                qp.creaseAngleDeg = static_cast<f32>(std::clamp(qt.sourceBackup->creaseAngleDeg, 5.0, 175.0));
-                qp.organicMode    = true;
-                qp.subdiv         = subdiv;
-
-                auto cage = std::make_shared<SplineCageData>();
-                if (cad::convertMeshToQuadSplinePatch(*qt.sourceBackup, qp, *cage, jobs, nullptr, nullptr,
-                                                      quadPatchGpuFn, qt.cachedBvh.get())) {
-                    SplinePatchOptions spOpts{};
-                    spOpts.mode    = SplinePatchMode::Organic;
-                    spOpts.subdiv  = subdiv;
-                    spOpts.autoLod = false;
-                    CanonicalMesh evalMesh{};
-                    if (evaluateSplinePatch(*cage, spOpts, evalMesh)) {
-                        applyMaterialTagsToMesh(id, evalMesh);
-                        evalMesh.recomputeBounds();
-                        const u32 targetMi = ensureUniqueMeshSlot(slot);
-                        if (targetMi != kInvalidU32 && targetMi < meshes.size()) {
-                            meshes[targetMi] = std::move(evalMesh);
-                            localSpheres_[slot] = meshes[targetMi].sphere;
-                            qt.liveCage     = std::move(cage);
-                            qt.appliedCells = qt.cells;
-                            outRebuiltMeshIndices.push_back(targetMi);
-                            markDirtySlot(slot);
-                            fullGpuUploadPending_ = true;
-                        }
-                    }
-                }
-            }
+    for (auto& [rawId, qt] : quadPatchTags_) {
+        const EntityId id{rawId};
+        if (!isAlive(id)) continue;
+        const u32 slot = handles_.toDense(id);
+        const u32 mi = meshIndices_[slot];
+        if (mi >= meshes.size() || meshes[mi].positions.empty() || meshes[mi].indices.size() < 3u) continue;
+        if (!qt.sourceBackup) qt.resetSource(std::make_shared<CanonicalMesh>(meshes[mi]));
+        // An authored crease change invalidates the cage, never the source
+        // topology. A duplicate or history entry may still use the prior angle.
+        if (qt.appliedCells && qt.sourceBackup->creaseAngleDeg != meshes[mi].creaseAngleDeg) {
+            if (qt.sourceBackup.use_count() > 1) qt.sourceBackup = std::make_shared<CanonicalMesh>(*qt.sourceBackup);
+            qt.sourceBackup->creaseAngleDeg = meshes[mi].creaseAngleDeg;
+            qt.appliedCells = 0;
         }
+        if (qt.appliedCells == qt.cells && qt.liveCage) continue;
+        CanonicalMesh surface;
+        if (!prepareQuadPatch(qt, surface, jobs, quadPatchGpuFn)) continue;
+        const u32 target = ensureUniqueMeshSlot(slot);
+        if (target >= meshes.size()) { qt.appliedCells = 0; continue; }
+        applyMaterialTagsToMesh(id, surface);
+        meshes[target] = std::move(surface);
+        localSpheres_[slot] = meshes[target].sphere;
+        outRebuiltMeshIndices.push_back(target);
+        markDirtySlot(slot);
+        fullGpuUploadPending_ = true;
     }
 
     return !outRebuiltMeshIndices.empty();
@@ -1987,7 +2131,7 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                                    std::vector<CanonicalMesh>& meshes,
                                    std::vector<u32>& outRebuiltMeshIndices,
                                    const GpuSplinePatchFn& gpuPatchFn,
-                                   EntityId onlyEntity) {
+                                   EntityId onlyEntity, PhysicsProgress* progress) {
     outRebuiltMeshIndices.clear();
     if (physicsTags_.empty()) return false;
     std::vector<BoundPhysicsSphere> spheres;
@@ -2060,8 +2204,10 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                     }
                 }
             }
-            if (pt.step(sd->cage, dtSec, targetsPtr, spheres)) anyMoved = true;
+            const bool ok = pt.step(sd->cage, dtSec, targetsPtr, spheres, progress);
             pt.meshColliders.clear();
+            if (!ok && progress) return false;
+            anyMoved |= ok;
         }
     }
     if (!anyMoved) return false;

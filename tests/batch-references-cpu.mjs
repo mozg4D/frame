@@ -59,7 +59,7 @@ const {call,preflightBatch} = new Function('FrameWasmCore','runtime','reset','no
   ${extractStatement(ai,"register('scene.create'")}
   ${extractStatement(ai,"register('scene.update'")}
   register('scene.new',reset);
-  ${extractFunction(html,'frameJsonStringBytes')}
+  ${extractFunction(html,'frameRetainedBytes')}
   ${extractFunction(html,'createFrameCollaboration')}
   ${part('const collaboration=createFrameCollaboration(', 'const listTools=')}
   return {call,preflightBatch};

@@ -15,19 +15,24 @@ uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
         writes[0] = {newGroup, rows.empty() ? noParent : 0u, noParent};
         return 1;
     }
-    if (rows.empty() || (op != HierarchyOp::Group && op != HierarchyOp::Ungroup)) return 0;
+    const bool adopt = op == HierarchyOp::Adopt;
+    uint32_t destination = noParent;
+    if (rows.empty() || (!adopt && op != HierarchyOp::Group && op != HierarchyOp::Ungroup)) return 0;
     for (uint32_t i = 0; i < rows.size(); ++i) {
         auto& row = rows[i];
         if (row.parent != noParent && row.parent >= rows.size()) return 0;
-        if (row.role != HierarchyRole::Context && row.role != HierarchyRole::Group &&
-            !(op == HierarchyOp::Group && row.role == HierarchyRole::Object)) return 0;
+        if (adopt) {
+            if (row.role == HierarchyRole::Destination && destination == noParent) destination = i;
+            else if (row.role != HierarchyRole::Context && row.role != HierarchyRole::Object) return 0;
+        } else if (row.role != HierarchyRole::Context && row.role != HierarchyRole::Group &&
+                   !(op == HierarchyOp::Group && row.role == HierarchyRole::Object)) return 0;
         row.first = row.next = noParent;
         output[i] = i;
     }
 
     // Build sibling chains in authored order independent of request order.
     auto indices = output.first(rows.size());
-    std::sort(indices.begin(), indices.end(), [&](uint32_t a, uint32_t b) {
+    if (!adopt) std::sort(indices.begin(), indices.end(), [&](uint32_t a, uint32_t b) {
         return rows[a].order != rows[b].order ? rows[a].order < rows[b].order : a < b;
     });
     uint32_t head = noParent;
@@ -43,14 +48,17 @@ uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
     uint32_t visited = 0, count = 0, covering = noParent;
     for (auto at = head; at != noParent;) {
         ++visited;
-        if (covering == noParent && rows[at].role != HierarchyRole::Context) {
-            output[count++] = covering = at;
+        if (at == destination && covering != noParent) return 0;
+        if (covering == noParent && at != destination && rows[at].role != HierarchyRole::Context) {
+            covering = at;
+            if (!adopt) output[count++] = at;
         }
         if (rows[at].first != noParent) {
             at = rows[at].first;
             continue;
         }
         while (at != noParent) {
+            if (adopt && rows[at].role == HierarchyRole::Object) output[count++] = at;
             if (at == covering) covering = noParent;
             if (rows[at].next != noParent) {
                 at = rows[at].next;
@@ -61,10 +69,10 @@ uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
     }
     if (visited != rows.size() || !count) return 0;
     uint32_t size = 0;
-    if (op == HierarchyOp::Group) {
-        // The first Browser row supplies both placement and the local frame.
-        const auto first = output[0];
-        writes[size++] = {newGroup, rows[first].parent, first};
+    if (op == HierarchyOp::Group || adopt) {
+        // Groups use the first Browser row. Generators start at the parent origin.
+        writes[size++] = adopt ? HierarchyWrite{newGroup, destination, noParent}
+                               : HierarchyWrite{newGroup, rows[output[0]].parent, output[0]};
         for (auto root : output.first(count)) writes[size++] = {root, newGroup, noParent};
     } else {
         for (auto root : output.first(count)) {
@@ -219,6 +227,90 @@ bool selectionFocus(SelectionView saved, u32& ordinal) {
     return ordinal != kInvalidU32;
 }
 
+bool projectVisibility(std::span<VisibilityRow> rows) {
+    using V = VisibilityRow;
+    for (auto& row : rows) row.flags = V::local(row.flags);
+    for (u32 i = 0; i < rows.size(); ++i) {
+        if (rows[i].flags & V::Done) continue;
+        u32 id = i, head = kInvalidU32;
+        while (id != kInvalidU32) {
+            if (id >= rows.size()) return false;
+            auto& r = rows[id];
+            if (r.flags & V::Done) break;
+            if (r.flags & V::Visiting) return false;
+            r.flags |= V::Visiting;
+            r.link = head;
+            head = id;
+            id = r.parent;
+        }
+        u32 parent = id == kInvalidU32 ? V::Enabled | V::Pass : rows[id].flags;
+        while (head != kInvalidU32) {
+            auto& r = rows[head];
+            parent = r.flags = V::inherit(r.flags, parent) | V::Done;
+            head = r.link;
+        }
+    }
+    return true;
+}
+
+u32 projectBrowser(std::span<BrowserNode> nodes, std::span<BrowserRow> rows) {
+    using N = BrowserNode;
+    const auto n = nodes.size();
+    if (rows.size() != n || n >= kInvalidU32) return kInvalidU32;
+    for (u32 i = 0; i < n; ++i) {
+        auto& node = nodes[i];
+        if (node.parent != kInvalidU32 && node.parent >= n) return kInvalidU32;
+        node.first = node.next = kInvalidU32;
+        node.flags &= N::Folded | N::Hidden | N::Reveal;
+        rows[i] = {i, 0, false, false};
+    }
+    auto before = [&](const BrowserRow& a, const BrowserRow& b) {
+        const auto i = a.denseSlot, j = b.denseSlot;
+        return nodes[i].order == nodes[j].order ? i < j : nodes[i].order < nodes[j].order;
+    };
+    if (!std::is_sorted(rows.begin(), rows.end(), before)) std::sort(rows.begin(), rows.end(), before);
+    u32 head = kInvalidU32;
+    for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+        const u32 slot = it->denseSlot;
+        auto& node = nodes[slot];
+        auto& first = node.parent == kInvalidU32 ? head : nodes[node.parent].first;
+        node.next = first;
+        first = slot;
+        if (node.flags & N::Reveal) {
+            for (u32 p = node.parent; p != kInvalidU32 && !(nodes[p].flags & N::Visited); p = nodes[p].parent) {
+                auto& flags = nodes[p].flags;
+                if (flags & N::Folded) flags = (flags & ~N::Folded) | N::Opened;
+                flags |= N::Visited;
+            }
+        }
+    }
+    u32 count = 0, depth = 0;
+    for (u32 slot = head; slot != kInvalidU32;) {
+        const auto& node = nodes[slot];
+        if (!(node.flags & N::Hidden)) {
+            const bool children = node.first != kInvalidU32;
+            const bool open = !children || !(node.flags & N::Folded);
+            rows[count++] = {slot, depth, children, open};
+            if (children && open) {
+                ++depth;
+                slot = node.first;
+                continue;
+            }
+        }
+        while (nodes[slot].next == kInvalidU32 && depth) {
+            slot = nodes[slot].parent;
+            --depth;
+        }
+        slot = nodes[slot].next;
+    }
+    return count;
+}
+
+double revealRow(double scroll, double extent, double top, double height) {
+    top = std::max(0.0, top);
+    return std::clamp(scroll, std::max(0.0, top - std::max(0.0, extent - height)), top);
+}
+
 SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {
     if (rows.empty()) return {};
     const auto focus = rows.front().slot;
@@ -273,11 +365,18 @@ bool placeHierarchy(std::span<const HierarchyRow> rows, std::span<const Hierarch
     // round away the entire edit. Cache the destination inverse for siblings.
     if (writes.front().node == newGroup) {
         const auto anchor = writes.front().anchor, p = writes.front().parent;
-        if (anchor >= n || writes.size() < 2 || writes[1].node != anchor || rows[anchor].parent != p) return false;
-        if (!resolved(anchor)) poses.back().local = poses[anchor].local;
+        if ((p != noParent && p >= n) || writes.size() < 2) return false;
+        const bool adopt = anchor == noParent;
+        if (adopt) {
+            if (poses.back().basis > Basis::Cloner) return false;
+            if (!packLocal(Mat4d::identity(), poses.back().local)) return false;
+        } else {
+            if (anchor >= n || writes[1].node != anchor || rows[anchor].parent != p) return false;
+            if (!resolved(anchor)) poses.back().local = poses[anchor].local;
+        }
         for (double v : poses.back().local) if (!std::isfinite(v)) return false;
         const auto group = unpackLocal(poses.back().local);
-        const auto destination = inherited(p);
+        const auto destination = adopt && poses.back().basis == Basis::Cloner ? noParent : inherited(p);
         for (auto i = destination; i != noParent; i = parent(i)) {
             if (poses[i].marked) return false;
             poses[i].marked = 1;
@@ -286,12 +385,17 @@ bool placeHierarchy(std::span<const HierarchyRow> rows, std::span<const Hierarch
         Mat4d inverse{};
         for (const auto& w : writes.subspan(1)) {
             if (w.node >= n || w.parent != newGroup || w.anchor != noParent || poses[w.node].marked) return false;
+            if (adopt && rows[w.node].parent == (poses.back().basis == Basis::Cloner ? noParent : p)) {
+                // The pending identity frame leaves the authored coordinates unchanged.
+                poses[w.node].marked = HierarchyPose::unchanged;
+                continue;
+            }
             auto source = matrix(w.node);
             auto common = parent(w.node);
             size_t depth = 0;
             poses[w.node].marked = 2;
             while (common != noParent && poses[common].marked != 1) {
-                if (poses[common].marked == 2) return false;
+                if (poses[common].marked > 1) return false;
                 if (++depth >= n) return false;
                 source = Mat4d::mulAffine(matrix(common), source);
                 common = parent(common);

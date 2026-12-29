@@ -330,8 +330,12 @@ struct HermiteStore {
         std::fill(keys.begin(), keys.end(), kEmpty);
     }
 
-    void rehash() {
+    static constexpr U64 entryBytes = sizeof(U64) + sizeof(float) + sizeof(U);
+    bool rehash(U64 fieldBytes) {
         const size_t oCap = cap;
+        // getSlot returns int. Retain both tables until all crossings are copied.
+        if (U64(cap) * 2 > U64(INT32_MAX) + 1 ||
+            fieldBytes + U64(cap) * 3 * entryBytes > ExpansionBudget::available()) return false;
         auto oKeys = std::move(keys);
         auto oT = std::move(tVals);
         auto oN = std::move(nWords);
@@ -350,10 +354,11 @@ struct HermiteStore {
                 nWords[slot] = oN[i];
             }
         }
+        return true;
     }
 
-    void put(U axis, int x, int y, int z, float frac, U normWord) {
-        if ((size + 1) * 10 >= cap * 6) rehash();
+    bool put(U axis, int x, int y, int z, float frac, U normWord, U64 fieldBytes) {
+        if ((U64(size) + 1) * 10 >= U64(cap) * 6 && !rehash(fieldBytes)) return false;
         const U64 k = encodeAxisCoord(axis, x, y, z);
         size_t slot = hashU64(k) & mask;
         while (keys[slot] != kEmpty && keys[slot] != k) slot = (slot + 1) & mask;
@@ -366,10 +371,12 @@ struct HermiteStore {
             tVals[slot] = frac;
             nWords[slot] = normWord;
         }
+        return true;
     }
 
-    void ingestSlab(const U* u32, U wordCount) {
-        for (U i = 0u; i + 2u < wordCount; i += 3u) {
+    bool ingestSlab(const U* u32, U wordCount, U64 fieldBytes) {
+        if (wordCount % 3) return false;
+        for (U i = 0u; i < wordCount; i += 3u) {
             const U w0 = u32[i], w1 = u32[i + 1u], w2 = u32[i + 2u];
             const int gx = static_cast<int>(w0 & 0x7FFFu);
             const int gy = static_cast<int>((w0 >> 15) & 0x7FFFu);
@@ -377,8 +384,9 @@ struct HermiteStore {
             const int rawFrac = static_cast<int>(w1 & 0xFFFFu) - 1;
             const float frac = std::clamp(static_cast<float>(static_cast<double>(rawFrac) / 65534.0), 0.0f, 1.0f);
             const int gz = static_cast<int>(w1 >> 16);
-            put(axis, gx, gy, gz, frac, w2);
+            if (!put(axis, gx, gy, gz, frac, w2, fieldBytes)) return false;
         }
+        return true;
     }
 
     int getSlot(U axis, int x, int y, int z) const {
@@ -1428,12 +1436,17 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
 
 } // namespace unite_mdc
 
+static U64 rawGridBytes(const unite_field::Grid& raw) {
+    return U64(raw.map.capacity()) * sizeof(int) + U64(raw.bricks.capacity()) * sizeof(raw.bricks.front()) +
+           U64(raw.bricks.size()) * sizeof(unite_field::Grid::Brick);
+}
+
 void volume_ingest_hermite(Volume* v, const U* words, U wordCount, int overflow) {
     if (!v) return;
     if (!v->hermite) v->hermite = std::make_unique<unite_mdc::HermiteState>();
     if (overflow) v->hermite->overflow = true;
     if (words && wordCount >= 3u && !v->hermite->overflow) {
-        v->hermite->store.ingestSlab(words, wordCount);
+        if (!v->hermite->store.ingestSlab(words, wordCount, rawGridBytes(v->raw))) v->hermite->overflow = true;
     }
 }
 
@@ -1458,11 +1471,18 @@ U prepare_hermite(Volume* v, double ox, double oy, double oz, double pitch) {
     const int nx = raw.size[0], ny = raw.size[1], nz = raw.size[2];
     const int tx = raw.tiles[0], ty = raw.tiles[1], tz = raw.tiles[2];
 
+    // Per active cell, allow two coordinate arrays during growth, twelve
+    // edge IDs and the open-addressed cell map including rehashing.
+    constexpr U64 cellBytes = (2 * 3 + 12) * sizeof(int) + 5 * (sizeof(U64) + sizeof(int));
+    constexpr U64 vertexBytes = (unite_mdc::kQefStride + 3) * sizeof(float) + (1 + 4 + 1) * sizeof(U) + 1;
+    ExpansionBudget budget{ExpansionBudget::available()};
+    if (!budget.take(rawGridBytes(raw) + U64(v->hermite->store.cap) * unite_mdc::HermiteStore::entryBytes)) return 0;
+    const U64 maxCells = std::min<U64>(INT32_MAX / 12, budget.remaining / (cellBytes + vertexBytes));
     auto pend = std::make_unique<unite_mdc::PendingHermite>();
     pend->origin[0] = ox; pend->origin[1] = oy; pend->origin[2] = oz;
     pend->pitch = pitch;
     pend->activeMap = std::make_unique<unite_mdc::CellIndexMap>(
-        std::min<size_t>(262144, raw.bricks.size() * 64 + 4096));
+        static_cast<size_t>(std::min<U64>({262144, U64(raw.bricks.size()) * 64 + 4096, maxCells})));
 
     for (int bz = 0; bz < tz; ++bz) {
         for (int by = 0; by < ty; ++by) {
@@ -1480,7 +1500,7 @@ U prepare_hermite(Volume* v, double ox, double oy, double oz, double pitch) {
                             }
                             if (inside > 0 && inside < 8) {
                                 const U ai = static_cast<U>(pend->cxList.size());
-                                if (ai > 1500000u) return 0u;
+                                if (ai >= maxCells) return 0u;
                                 pend->activeMap->set(x, y, z, static_cast<int>(ai));
                                 pend->cxList.push_back(x);
                                 pend->cyList.push_back(y);
@@ -1496,22 +1516,22 @@ U prepare_hermite(Volume* v, double ox, double oy, double oz, double pitch) {
     if (activeCells == 0u) return 0u;
     pend->activeCells = activeCells;
 
-    size_t capV = std::max<size_t>(256, static_cast<size_t>(activeCells) * 2u);
-    pend->qefData.resize(capV * unite_mdc::kQefStride);
-    pend->qefCounts.resize(capV);
-    pend->qefMeta.resize(capV * 4u);
-    pend->compClass.resize(capV);
-    pend->compCell.resize(capV);
-    pend->compNorms.resize(capV * 3u);
-    auto growV = [&]() {
-        capV *= 2;
+    if (!budget.take(activeCells * cellBytes)) return 0;
+    size_t capV = 0;
+    auto resizeVertices = [&](U64 n) {
+        // Account for the old data while the largest array is reallocated.
+        if (n > INT32_MAX || n * vertexBytes + U64(capV) * unite_mdc::kQefStride * sizeof(float) > budget.remaining)
+            return false;
+        capV = static_cast<size_t>(n);
         pend->qefData.resize(capV * unite_mdc::kQefStride);
         pend->qefCounts.resize(capV);
         pend->qefMeta.resize(capV * 4u);
         pend->compClass.resize(capV);
         pend->compCell.resize(capV);
         pend->compNorms.resize(capV * 3u);
+        return true;
     };
+    if (!resizeVertices(activeCells)) return 0;
     pend->edgeVertices.assign(static_cast<size_t>(activeCells) * 12u, -1);
 
     int8_t neighbors[24];
@@ -1697,7 +1717,7 @@ U prepare_hermite(Volume* v, double ox, double oy, double oz, double pitch) {
         }
         for (int seed = 0; seed < 12; ++seed) {
             if (!edgeActive[seed] || visited[seed]) continue;
-            if (vertexCount >= capV) growV();
+            if (vertexCount >= capV && !resizeVertices(U64(capV) * 2)) return 0;
             int head = 0, tail = 1, clusters = 0;
             double snx = 0.0, sny = 0.0, snz = 0.0;
             bool hasFb = false;
@@ -2026,7 +2046,7 @@ U prepare_relax(Volume* v, const float* vertices, U nv, const U* indices, U ni,
     hs.relaxClass.resize(nv);
     hs.relaxLocks.resize(nv);
     const double flatDot = smoothing > 0.0 ? 0.99999 : 0.9999;
-    const float maxRelaxEdge = static_cast<float>(smoothing > 0.0 ? std::max(6.0 * pitch, smoothing * 1.25) : 4.0 * pitch);
+    const double maxRelaxEdge = smoothing > 0.0 ? std::max(6.0 * pitch, smoothing * 1.25) : 4.0 * pitch;
     U freeVertices = 0u;
     for (U u = 0u; u < nv; ++u) {
         const uint8_t c = vertexClass ? vertexClass[u] : 2u;

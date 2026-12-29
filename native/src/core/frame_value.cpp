@@ -1,4 +1,6 @@
 #include "core/frame_value.hpp"
+#include "core/frame_value_wire.hpp"
+#include "core/expansion_budget.hpp"
 #include "core/text_encoding.hpp"
 #include "core/pure_math.hpp"
 
@@ -7,10 +9,63 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace frame::hash {
+
+// Documents and protocol requests own their descendants. Avoid recursing
+// through vector's element constructors or destructors on a deep record.
+FrameValue::FrameValue(const FrameValue& other) {
+    struct Copy { const FrameValue* from; FrameValue* to; size_t next; };
+    std::vector<Copy> stack;
+    auto copy = [&](const FrameValue& src, FrameValue& dst) {
+        dst.kind = src.kind;
+        dst.boolVal = src.boolVal;
+        dst.intVal = src.intVal;
+        dst.dblVal = src.dblVal;
+        dst.strVal = src.strVal;
+        dst.typedVal = src.typedVal;
+        if (!src.arrayVal.empty() || !src.objectVal.empty()) {
+            dst.arrayVal.resize(src.arrayVal.size());
+            dst.objectVal.resize(src.objectVal.size());
+            stack.push_back({&src, &dst, 0});
+        }
+    };
+    copy(other, *this);
+    while (!stack.empty()) {
+        auto& [from, to, next] = stack.back();
+        const size_t i = next++;
+        if (i < from->arrayVal.size()) copy(from->arrayVal[i], to->arrayVal[i]);
+        else if (const size_t j = i - from->arrayVal.size(); j < from->objectVal.size()) {
+            to->objectVal[j].first = from->objectVal[j].first;
+            copy(from->objectVal[j].second, to->objectVal[j].second);
+        } else stack.pop_back();
+    }
+}
+
+void FrameValue::drain() noexcept {
+    std::vector<FrameValue*> parents;
+    auto* current = this;
+    for (;;) {
+        auto& a = current->arrayVal;
+        auto& o = current->objectVal;
+        if (a.empty() && o.empty()) {
+            if (parents.empty()) break;
+            current = parents.back();
+            parents.pop_back();
+            continue;
+        }
+        auto& child = !a.empty() ? a.back() : o.back().second;
+        if (!child.arrayVal.empty() || !child.objectVal.empty()) {
+            parents.push_back(current);
+            current = &child;
+        } else if (!a.empty()) a.pop_back();
+        else o.pop_back();
+    }
+}
+
 namespace {
 
 u16 fvReadU16LE(const u8* p) {
@@ -137,11 +192,7 @@ std::vector<u16> utf16Units(std::string_view s) {
 }
 
 namespace {
-// Canonical typed-array element byte widths matching index.html:8045:
-// [Uint8, Int8, Uint16, Int16, Uint32, Int32, Float32, Float64, Uint8Clamped]
-constexpr u8 kTypedArrayElemBytes[9] = {1u, 1u, 2u, 2u, 4u, 4u, 4u, 8u, 1u};
 constexpr u64 kMaxSafeInt = 9007199254740991ull;
-constexpr int kMaxDepth = 128;
 
 } // namespace
 
@@ -159,196 +210,173 @@ FrameValue frameJsonNumber(f64 value) {
 }
 
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError) {
-    size_t at = 0;
-    // Arrays resize and objects reserve all their slots before decoding any
-    // child. Literal strings and deferred destinations stay in those slots.
+    ExpansionBudget budget{ExpansionBudget::available()};
+    return decodeFrameValue(bytes, out, budget, outError);
+}
+
+namespace {
+struct ValueReader {
+    using Kind = FrameValue::Kind;
+    using Keys = std::unordered_set<std::string_view>;
+    struct Container {
+        FrameValue* value;
+        size_t next, count, stride;
+        std::unique_ptr<Keys> keys;
+    };
+
+    std::span<const u8> bytes;
+    ExpansionBudget budget;
+    size_t at = 0, pending = 0;
+    FrameValue* dst = nullptr;
+    std::string* field = nullptr;
+    const std::string* source = nullptr;
+    std::vector<Container> stack;
     std::vector<const std::string*> strings;
-    constexpr size_t kLimit = 256u * 1024u * 1024u;
-    const size_t maxDecodedBytes = std::max<size_t>(std::min(bytes.size(), kLimit / 32u) * 32u, 64u * 1024u);
-    // A replace request can intern both old and new text. Each UTF-16 code
-    // unit takes at most three UTF-8 bytes. Only tag 8 can use this reserve.
-    const size_t copyReserve = std::min(3u * author_rules::kMaxAuthorBytes, kLimit - maxDecodedBytes);
-    size_t copiedBytes = 0;
     std::vector<std::pair<std::string*, const std::string*>> deferred;
-    size_t totalDecodedBytes = 0u;
-    auto chargeCount = [&](u64 count, size_t elemBytes) -> bool {
-        if (elemBytes == 0u) return true;
-        const size_t avail = maxDecodedBytes - totalDecodedBytes;
-        if (count > static_cast<u64>(avail / elemBytes)) return false;
-        totalDecodedBytes += static_cast<size_t>(count) * elemBytes;
-        return true;
-    };
 
-    auto readByte = [&](u8& b) -> bool {
-        if (at >= bytes.size()) return false;
-        b = bytes[at++];
-        return true;
-    };
-    auto readUint = [&](u64& val) -> bool {
-        val = 0;
-        u64 factor = 1;
-        for (int i = 0; i < 8; ++i) {
-            u8 b = 0;
-            if (!readByte(b)) return false;
-            const u64 contrib = static_cast<u64>(b & 0x7Fu) * factor;
-            if (contrib > kMaxSafeInt || val > kMaxSafeInt - contrib) return false;
-            val += contrib;
-            if (!(b & 0x80u)) {
-                if (i > 0 && b == 0) return false; // Noncanonical
-                return true;
-            }
-            factor *= 128ull;
-        }
-        return false;
-    };
+    ValueReader(std::span<const u8> data, ExpansionBudget limit) : bytes(data), budget(limit) {}
 
-    auto readText = [&](u8 tag, std::string& dst) -> const std::string* {
-        u64 n = 0;
-        if (!readUint(n)) return nullptr;
-        if (tag == 8) {
-            if (n >= strings.size()) return nullptr;
-            const auto* text = strings[static_cast<size_t>(n)];
-            const size_t credit = std::min(text->size(), copyReserve - copiedBytes);
-            copiedBytes += credit;
-            if (!chargeCount(text->size() - credit, 1u)) return nullptr;
-            // Validate keys against the literal even when the owning copy
-            // waits for the rest of the stream to pass validation.
-            if (copiedBytes > maxDecodedBytes) deferred.emplace_back(&dst, text);
-            else dst = *text;
-            return text;
+    // Siblings and ancestor fields still require their minimum wire bytes.
+    bool fits(u64 count, size_t width) const { return count <= (bytes.size() - at - pending) / width; }
+    bool charge(size_t count, size_t width = 1) {
+        return count <= SIZE_MAX / width && budget.take(count * width);
+    }
+    int byte() { return at + pending < bytes.size() ? bytes[at++] : -1; }
+    static i64 overflow() { return -1; }
+    static i64 invalidWord() { return 2147483648; }
+    static i64 noncanonical() { return -1; }
+    static bool invalidProperty() { return false; }
+    static bool invalidArray() { return false; }
+    static bool unknown() { return false; }
+    static bool truncated() { return false; }
+
+    bool literal(int tag) {
+        dst->kind = tag == 0 ? Kind::Null : tag == 1 ? Kind::Undefined : Kind::Bool;
+        dst->boolVal = tag == 3;
+        return true;
+    }
+    bool integer(i64 value) {
+        dst->kind = Kind::Int;
+        dst->intVal = value;
+        return true;
+    }
+    bool real() {
+        if (!fits(1, 8)) return false;
+        dst->kind = Kind::Double;
+        dst->dblVal = fvReadF64LE(bytes.data() + at);
+        at += 8;
+        return true;
+    }
+    std::string& stringSlot() {
+        if (field) return *field;
+        dst->kind = Kind::String;
+        return dst->strVal;
+    }
+    bool reference(u64 index) {
+        if (index >= strings.size()) return false;
+        source = strings[static_cast<size_t>(index)];
+        auto& s = stringSlot();
+        // Delay reference expansion until the entire record has been validated.
+        if (source->size() <= s.capacity()) s = *source;
+        else {
+            if (!charge(source->size())) return false;
+            deferred.emplace_back(&s, source);
         }
-        if (tag == 7) {
-            if (n > bytes.size() - at || !chargeCount(n, 1u)) return nullptr;
-            dst.assign(reinterpret_cast<const char*>(bytes.data() + at), static_cast<size_t>(n));
-            if (!fvIsStrictUtf8(dst)) return nullptr;
-            at += static_cast<size_t>(n);
-        } else if (tag == 12) {
-            if (n > (bytes.size() - at) / 2) return nullptr;
-            dst = fvUtf16ToUtf8(bytes.data() + at, static_cast<size_t>(n));
-            if (!chargeCount(dst.size(), 1u)) return nullptr;
-            at += static_cast<size_t>(n) * 2;
-        } else return nullptr;
-        strings.push_back(&dst);
-        return &dst;
-    };
-    auto visit = [&](auto& self, FrameValue& dst, int depth) -> bool {
-        u8 tag = 0;
-        if (!readByte(tag)) return false;
-        switch (tag) {
-            case 0: dst.kind = FrameValue::Kind::Null; return true;
-            case 1: dst.kind = FrameValue::Kind::Undefined; return true;
-            case 2: dst.kind = FrameValue::Kind::Bool; dst.boolVal = false; return true;
-            case 3: dst.kind = FrameValue::Kind::Bool; dst.boolVal = true; return true;
-            case 4: {
-                u64 v = 0;
-                if (!readUint(v)) return false;
-                dst.kind = FrameValue::Kind::Int;
-                dst.intVal = static_cast<i64>(v);
-                return true;
-            }
-            case 5: {
-                u64 v = 0;
-                if (!readUint(v)) return false;
-                dst.kind = FrameValue::Kind::Int;
-                dst.intVal = -static_cast<i64>(v) - 1;
-                return true;
-            }
-            case 6: {
-                if (bytes.size() - at < 8) return false;
-                dst.kind = FrameValue::Kind::Double;
-                dst.dblVal = fvReadF64LE(bytes.data() + at);
+        return true;
+    }
+    bool text(u64 length, bool wide) {
+        auto& s = stringSlot();
+        const size_t n = static_cast<size_t>(length);
+        if (wide) {
+            const auto spare = s.capacity();
+            if (n > spare && n > budget.remaining) return false;
+            s = fvUtf16ToUtf8(bytes.data() + at, n);
+            if (s.capacity() > spare && !charge(s.capacity())) return false;
+            at += n * 2;
+        } else {
+            if (n > s.capacity() && !charge(n)) return false;
+            s.assign(reinterpret_cast<const char*>(bytes.data() + at), n);
+            if (!fvIsStrictUtf8(s)) return false;
+            at += n;
+        }
+        strings.push_back(source = &s);
+        return true;
+    }
+    bool typed(int kind, u64 length) {
+        const size_t n = static_cast<size_t>(length);
+        if (!charge(n)) return false;
+        dst->kind = Kind::TypedBytes;
+        dst->typedVal.arrayKind = static_cast<u8>(kind);
+        dst->typedVal.bytes.assign(bytes.data() + at, bytes.data() + at + n);
+        at += n;
+        return true;
+    }
+    bool vector(u64 count, bool integers) {
+        const size_t n = static_cast<size_t>(count);
+        if (!charge(n, sizeof(FrameValue))) return false;
+        dst->kind = Kind::Array;
+        dst->arrayVal.resize(n);
+        for (auto& item : dst->arrayVal) {
+            if (integers) {
+                const auto word = wire::readWord(*this);
+                if (word == invalidWord()) return false;
+                item.kind = Kind::Int;
+                item.intVal = word;
+            } else {
+                item.kind = Kind::Double;
+                item.dblVal = fvReadF64LE(bytes.data() + at);
                 at += 8;
-                return true;
             }
-            case 7:
-            case 8:
-            case 12:
-                dst.kind = FrameValue::Kind::String;
-                return readText(tag, dst.strVal) != nullptr;
-            case 9: {
-                u64 n = 0;
-                if (!readUint(n) || n > bytes.size() - at || (n && depth >= kMaxDepth)) return false;
-                if (!chargeCount(n, sizeof(void*))) return false;
-                dst.kind = FrameValue::Kind::Array;
-                dst.arrayVal.resize(static_cast<size_t>(n));
-                for (u64 i = 0; i < n; ++i) {
-                    if (!self(self, dst.arrayVal[static_cast<size_t>(i)], depth + 1)) return false;
-                }
-                return true;
-            }
-            case 10: {
-                u64 n = 0;
-                // Each entry needs at least a string tag, a length or index, and a value tag.
-                if (!readUint(n) || n > (bytes.size() - at) / 3 || (n && depth >= kMaxDepth)) return false;
-                if (!chargeCount(n, 2u * sizeof(void*))) return false;
-                dst.kind = FrameValue::Kind::Object;
-                dst.objectVal.reserve(static_cast<size_t>(n));
-                std::unordered_set<std::string_view> seenKeys;
-                if (n > 1) seenKeys.reserve(static_cast<size_t>(std::min<u64>(n, 64u)));
-                for (u64 i = 0; i < n; ++i) {
-                    u8 keyTag = 0;
-                    if (!readByte(keyTag)) return false;
-                    auto& [key, value] = dst.objectVal.emplace_back();
-                    const auto* text = readText(keyTag, key);
-                    if (!text || (n > 1 && !seenKeys.insert(*text).second)) return false;
-                    if (!self(self, value, depth + 1)) return false;
-                }
-                return true;
-            }
-            case 11: {
-                u8 arrKind = 0;
-                u64 n = 0;
-                if (!readByte(arrKind) || arrKind > 8 || !readUint(n) || n > bytes.size() - at) return false;
-                if ((n % kTypedArrayElemBytes[arrKind]) != 0u) return false;
-                if (!chargeCount(n, 1u)) return false;
-                dst.kind = FrameValue::Kind::TypedBytes;
-                dst.typedVal.arrayKind = arrKind;
-                dst.typedVal.bytes.assign(bytes.begin() + static_cast<ptrdiff_t>(at),
-                                          bytes.begin() + static_cast<ptrdiff_t>(at + n));
-                at += static_cast<size_t>(n);
-                return true;
-            }
-            case 13: { // Float64 vector (>=3)
-                u64 n = 0;
-                if (!readUint(n) || n > (bytes.size() - at) / 8) return false;
-                if (!chargeCount(n, 8u)) return false;
-                dst.kind = FrameValue::Kind::Array;
-                dst.arrayVal.resize(static_cast<size_t>(n));
-                for (u64 i = 0; i < n; ++i) {
-                    dst.arrayVal[static_cast<size_t>(i)].kind = FrameValue::Kind::Double;
-                    dst.arrayVal[static_cast<size_t>(i)].dblVal = fvReadF64LE(bytes.data() + at);
-                    at += 8;
-                }
-                return true;
-            }
-            case 14: { // Zigzag i32 vector (>=3)
-                u64 n = 0;
-                if (!readUint(n) || n > bytes.size() - at) return false;
-                if (!chargeCount(n, 4u)) return false;
-                dst.kind = FrameValue::Kind::Array;
-                dst.arrayVal.resize(static_cast<size_t>(n));
-                for (u64 i = 0; i < n; ++i) {
-                    u64 word = 0;
-                    if (!readUint(word) || word > 0xFFFFFFFFull) return false;
-                    const u32 w = static_cast<u32>(word);
-                    const i32 s = static_cast<i32>((w >> 1) ^ (~(w & 1u) + 1u));
-                    dst.arrayVal[static_cast<size_t>(i)].kind = FrameValue::Kind::Int;
-                    dst.arrayVal[static_cast<size_t>(i)].intVal = s;
-                }
-                return true;
-            }
-            default:
-                return false;
         }
-    };
+        return true;
+    }
+    bool container(u64 count, bool array, size_t stride) {
+        const size_t n = static_cast<size_t>(count);
+        if (!charge(n, array ? sizeof(FrameValue) : sizeof(std::pair<std::string, FrameValue>))) return false;
+        pending += n * stride;
+        dst->kind = array ? Kind::Array : Kind::Object;
+        if (!n) return true;
+        // Reserve all slots before decoding any child. Literal strings and
+        // deferred destinations keep their address when siblings are filled.
+        stack.push_back({dst, 0, n, stride, !array && n > 1 ? std::make_unique<Keys>() : nullptr});
+        if (array) dst->arrayVal.resize(n);
+        else dst->objectVal.reserve(n);
+        return true;
+    }
+    bool read(FrameValue& root) {
+        dst = &root;
+        if (!wire::readToken(*this, false)) return false;
+        while (!stack.empty()) {
+            auto& [parent, next, count, stride, keys] = stack.back();
+            if (next == count) { stack.pop_back(); continue; }
+            pending -= stride;
+            const size_t i = next++;
+            if (parent->isArray()) dst = &parent->arrayVal[i];
+            else {
+                auto& [key, value] = parent->objectVal.emplace_back();
+                field = &key;
+                if (!wire::readToken(*this, true) || (keys && !keys->insert(*source).second)) return false;
+                field = nullptr;
+                dst = &value;
+            }
+            if (!wire::readToken(*this, false)) return false;
+        }
+        if (at != bytes.size()) return false;
+        for (const auto& [dest, text] : deferred) *dest = *text;
+        return true;
+    }
+};
+} // namespace
 
+bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, ExpansionBudget& budget, std::string* outError) {
+    ValueReader reader(bytes, budget);
     FrameValue decoded;
-    if (!visit(visit, decoded, 0) || at != bytes.size()) {
+    if (!reader.read(decoded)) {
         out = FrameValue{};
         if (outError) *outError = "Failed to decode FrameValue binary tree";
         return false;
     }
-    for (const auto& [dest, text] : deferred) *dest = *text;
+    budget = reader.budget;
     out = std::move(decoded);
     return true;
 }
@@ -360,32 +388,25 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
     outBytes.clear();
     std::unordered_map<std::string_view, u64> strings;
 
-    auto writeUint = [&](u64 n) {
-        do {
-            u8 b = static_cast<u8>(n & 0x7Fu);
-            n >>= 7;
-            if (n) b |= 0x80u;
-            outBytes.push_back(b);
-        } while (n);
-    };
+    struct Writer {
+        std::vector<u8>& bytes;
+        void byte(u64 v) { bytes.push_back(static_cast<u8>(v)); }
+    } writer{outBytes};
     auto writeText = [&](const std::string& s) {
         const auto [it, inserted] = strings.try_emplace(s, strings.size());
         if (!inserted) {
-            outBytes.push_back(8);
-            writeUint(it->second);
+            wire::writeString(writer, static_cast<i64>(it->second), false, 0);
             return;
         }
         if (fvIsStrictUtf8(s)) {
-            outBytes.push_back(7);
-            writeUint(s.size());
+            wire::writeString(writer, -1, false, s.size());
             outBytes.insert(outBytes.end(), reinterpret_cast<const u8*>(s.data()),
                             reinterpret_cast<const u8*>(s.data()) + s.size());
         } else {
             // Preserve lone surrogates (WTF-8 from tag 12) using canonical UTF-16LE tag 12
             // instead of emitting invalid UTF-8 under tag 7 (which PWA fatal TextDecoder rejects).
             const auto units = utf16Units(s);
-            outBytes.push_back(12);
-            writeUint(units.size());
+            wire::writeString(writer, -1, true, units.size());
             for (u16 u : units) {
                 outBytes.push_back(static_cast<u8>(u & 0xFFu));
                 outBytes.push_back(static_cast<u8>((u >> 8) & 0xFFu));
@@ -393,8 +414,14 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
         }
     };
 
-    auto visit = [&](auto& self, const FrameValue& v, int depth) -> bool {
-        if (depth > kMaxDepth) return false;
+    using Field = std::pair<std::string, FrameValue>;
+    struct Container {
+        const FrameValue* value;
+        size_t next;
+        std::vector<const Field*> order;
+    };
+    std::vector<Container> stack;
+    auto writeValue = [&](const FrameValue& v) -> bool {
         switch (v.kind) {
             case FrameValue::Kind::Null:      outBytes.push_back(0); return true;
             case FrameValue::Kind::Undefined: outBytes.push_back(1); return true;
@@ -402,8 +429,7 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
             case FrameValue::Kind::Int: {
                 const u64 mag = (v.intVal >= 0) ? static_cast<u64>(v.intVal) : static_cast<u64>(-(v.intVal + 1));
                 if (mag > kMaxSafeInt) return false;
-                outBytes.push_back(v.intVal >= 0 ? 4 : 5);
-                writeUint(mag);
+                wire::writeInteger(writer, v.intVal);
                 return true;
             }
             case FrameValue::Kind::Double:
@@ -414,70 +440,73 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
                 writeText(v.strVal);
                 return true;
             case FrameValue::Kind::TypedBytes:
-                if (v.typedVal.arrayKind > 8u ||
-                    (v.typedVal.bytes.size() % kTypedArrayElemBytes[v.typedVal.arrayKind]) != 0u) {
+                if (!wire::writeTyped(writer, v.typedVal.arrayKind, v.typedVal.bytes.size())) {
                     if (outError) *outError = "Invalid HASH typed array kind or byte alignment";
                     return false;
                 }
-                outBytes.push_back(11);
-                outBytes.push_back(v.typedVal.arrayKind);
-                writeUint(v.typedVal.bytes.size());
                 outBytes.insert(outBytes.end(), v.typedVal.bytes.begin(), v.typedVal.bytes.end());
                 return true;
             case FrameValue::Kind::Array: {
                 // Use the Web vector tags only when packing preserves every
                 // element's kind. Float64 vectors keep their exact bits, including -0.
                 const auto& items = v.arrayVal;
-                u8 tag = 9;
-                if (items.size() >= 3) {
-                    const auto isDouble = [](const auto& x) { return x.kind == FrameValue::Kind::Double; };
-                    const auto isInt32 = [](const auto& x) {
-                        return x.kind == FrameValue::Kind::Int && std::in_range<i32>(x.intVal);
-                    };
-                    if (std::all_of(items.begin(), items.end(), isDouble)) tag = 13;
-                    else if (std::all_of(items.begin(), items.end(), isInt32)) tag = 14;
+                const int tag = wire::vectorTag([&](size_t i) {
+                    const auto& item = items[i];
+                    if (item.kind == FrameValue::Kind::Double) return 2;
+                    return item.kind == FrameValue::Kind::Int && std::in_range<i32>(item.intVal) ? 1 : 0;
+                }, items.size());
+                wire::writeCollection(writer, items.size(), tag);
+                if (tag == 9) {
+                    if (!items.empty()) stack.push_back({&v, 0, {}});
+                    return true;
                 }
-                outBytes.push_back(tag);
-                writeUint(items.size());
                 for (const auto& item : items) {
                     if (tag == 13) fvWriteF64LE(outBytes, item.dblVal);
-                    else if (tag == 14) {
-                        const u32 bits = static_cast<u32>(item.intVal);
-                        writeUint((bits << 1) ^ (0u - (bits >> 31)));
-                    } else if (!self(self, item, depth + 1)) return false;
+                    else wire::writeWord(writer, item.intVal);
                 }
                 return true;
             }
             case FrameValue::Kind::Object:
-                outBytes.push_back(10);
-                writeUint(v.objectVal.size());
-                if (CommandKey && !std::ranges::is_sorted(v.objectVal, {}, &std::pair<std::string, FrameValue>::first)) {
-                    std::vector<const std::pair<std::string, FrameValue>*> ordered;
-                    ordered.reserve(v.objectVal.size());
-                    for (const auto& field : v.objectVal) ordered.push_back(&field);
-                    std::ranges::stable_sort(ordered, {}, &std::pair<std::string, FrameValue>::first);
-                    for (const auto* field : ordered) {
-                        writeText(field->first);
-                        if (!self(self, field->second, depth + 1)) return false;
-                    }
-                    return true;
-                }
-                for (const auto& [k, item] : v.objectVal) {
-                    writeText(k);
-                    if (!self(self, item, depth + 1)) return false;
+                wire::writeCollection(writer, v.objectVal.size(), 10);
+                if (v.objectVal.empty()) return true;
+                stack.push_back({&v, 0, {}});
+                if (CommandKey && !std::ranges::is_sorted(v.objectVal, {}, &Field::first)) {
+                    auto& order = stack.back().order;
+                    order.reserve(v.objectVal.size());
+                    for (const auto& field : v.objectVal) order.push_back(&field);
+                    std::ranges::stable_sort(order, {}, &Field::first);
                 }
                 return true;
         }
         return false;
     };
+    auto visit = [&](const FrameValue& root) {
+        if (!writeValue(root)) return false;
+        while (!stack.empty()) {
+            auto& [parent, next, order] = stack.back();
+            const bool array = parent->isArray();
+            if (next == (array ? parent->arrayVal.size() : parent->objectVal.size())) {
+                stack.pop_back();
+                continue;
+            }
+            const size_t i = next++;
+            if (array) {
+                if (!writeValue(parent->arrayVal[i])) return false;
+            } else {
+                const auto& field = order.empty() ? parent->objectVal[i] : *order[i];
+                writeText(field.first);
+                if (!writeValue(field.second)) return false;
+            }
+        }
+        return true;
+    };
 
     if constexpr (CommandKey) {
-        outBytes.push_back(9);
-        writeUint(fields.size());
+        wire::writeCollection(writer, fields.size(), 9);
         for (const auto* field : fields) {
-            if (!field || !visit(visit, *field, 1)) { outBytes.clear(); return false; }
+            if (!field || !visit(*field)) { outBytes.clear(); return false; }
         }
-    } else if (!visit(visit, *value, 0)) {
+    } else if (!visit(*value)) {
         outBytes.clear();
         if (outError) *outError = "Failed to encode FrameValue binary tree";
         return false;

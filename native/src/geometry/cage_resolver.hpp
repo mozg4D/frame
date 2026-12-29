@@ -12,9 +12,10 @@ namespace frame::cage_resolver {
 struct ResolveOptions {
     f64 tolerance = 1e-7;
     u32 curveSamples = 16;
-    u32 maxCycleVisits = 0; // 0 = auto: max(1e6, 4096 * nodeCount)
-    u32 maxCandidates = 0;  // 0 = auto: max(3e4, 128 * edgeCount)
-    u32 maxSearchNodes = 0; // 0 = auto: max(3e4, 64 * edgeCount)
+    // Optional caller budgets. Zero leaves the search unconstrained by counts.
+    u32 maxCycleVisits = 0;
+    u32 maxCandidates = 0;
+    u32 maxSearchNodes = 0;
     std::string_view previousSelectionKey{};
 };
 
@@ -115,7 +116,9 @@ struct ResolveResult {
     ResolveDiagnostics diagnostics;
 };
 
-// Fast path for cages of >= 1000 matching translated planar rings connected by straight rails.
+// Skip the optional fast path for small cages before packing the full input.
+inline bool translatedRingCandidate(size_t sequences) { return sequences >= 1000u; }
+// Fast path for matching translated planar rings connected by straight rails.
 // Returns false if the cage does not satisfy the translated-ring certificate.
 bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outResult);
 

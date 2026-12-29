@@ -2,6 +2,8 @@
 // Prepare polygon soup for directional solid rasterization, sparse volume filtering,
 // adaptive contouring, and region/QEM contour refinement.
 #include "geometry/unite_kernel.hpp"
+#include "core/expansion_budget.hpp"
+#include <bit>
 #include "geometry/triangle_rings.hpp"
 
 #include <algorithm>
@@ -334,9 +336,111 @@ struct Surface {
     U regular = 0, ambiguous = 0, referenceFaces = 0, patches = 0, fittedCells = 0, omittedCrossings = 0, fallbackTiles = 0;
 };
 
+bool valid_resolution(double resolution) {
+    return resolution >= 1 && resolution <= maxResolution && resolution == std::trunc(resolution);
+}
+
+SlabLayout slab_layout(U nx, U ny, U nz, U bindingBytes) {
+    if (!nx || !ny || nz < 2 || nx > maxGridAxis || ny > maxGridAxis || nz > maxGridAxis) return {};
+    constexpr U extra = 5; // two halo layers each side and the shared grid plane
+    const U64 plane = U64(nx) * ny;
+    if (plane * (1 + extra) * 12 > bindingBytes) return {};
+    const U64 layers = std::min(108u << 20, bindingBytes) / (plane * 12);
+    const U budget = layers > extra ? static_cast<U>(layers - extra) : 1;
+    // Depth and the final depth + 1 layer count share two 15-bit mode fields.
+    const U depth = std::min({nz - 1, maxGridAxis - 2, budget >= 8 ? budget / 8 * 8 : budget});
+    const U records = std::min(bindingBytes / 12, std::clamp<U>(static_cast<U>(3 * plane), 262144, 1048576));
+    return {depth, records};
+}
+
+static bool volumeFits(int x, int y, int z, U64 scratch = 0) {
+    if (x <= 0 || y <= 0 || z <= 0 || x > int(maxGridAxis) || y > int(maxGridAxis) || z > int(maxGridAxis)) return false;
+    const U64 blocks = U64((x + 7) / 8) * ((y + 7) / 8) * ((z + 7) / 8);
+    // Each 8^3 brick is one signed map word and up to 256 packed sample words.
+    // Check the worst address and the decoded working set before allocating.
+    constexpr U64 brick = 512 * sizeof(int16_t) + sizeof(int) + sizeof(void*);
+    return blocks <= (UINT32_MAX - 4) / 257 && blocks * brick + scratch <= ExpansionBudget::available();
+}
+
+static bool planGrid(const double lo[3], const double hi[3], U retained, U groups, U resolution,
+                     double cellSize, U bindingBytes, RasterLayout& layout) {
+    if (!valid_resolution(resolution) || !(cellSize > 0) || !std::isfinite(cellSize) ||
+        1.0 / cellSize > std::numeric_limits<float>::max()) return false;
+    constexpr double jitter[] = {2.37109375, 2.5234375, 2.69921875};
+    layout.inv = static_cast<float>(1.0 / cellSize);
+    if (!(layout.inv > 0)) return false;
+    U extent = 0;
+    for (U k = 0; k < 3; ++k) {
+        const double base = lo[k] - cellSize * jitter[k];
+        if (!(std::abs(base) <= std::numeric_limits<float>::max())) return false;
+        layout.origin[k] = static_cast<float>(base);
+        const double size = std::ceil((hi[k] - layout.origin[k]) * layout.inv) + 4;
+        if (!(size >= 4 && size <= resolution + 12 && size <= maxGridAxis)) return false;
+        layout.dims[k] = static_cast<int>(size);
+        extent = std::max(extent, static_cast<U>(size));
+    }
+    layout.fp = static_cast<int>(std::bit_floor(std::max(1u, 30000u / extent)));
+    const auto [x, y, z] = layout.dims;
+    layout.slab = slab_layout(x, y, z, bindingBytes);
+    const U64 capacity = U64(x) * y * (layout.slab.depth + 5);
+    const U64 working = capacity * (sizeof(U) + sizeof(int16_t)) +
+                        U64(retained) * 3 * sizeof(V) + U64(groups) * 2 * sizeof(U);
+    return layout.slab.depth && volumeFits(x, y, z, working);
+}
+
+bool grid_fits(U resolution, double dx, double dy, double dz, U bindingBytes) {
+    if (!valid_resolution(resolution) || !(dx >= 0 && dy >= 0 && dz >= 0)) return false;
+    const double extent = std::max({dx, dy, dz});
+    if (!extent) return true;
+    const double lo[3]{}, hi[3]{dx, dy, dz};
+    RasterLayout plan{};
+    return planGrid(lo, hi, 0, 0, resolution, extent / resolution, bindingBytes, plan);
+}
+
+bool prepare_raster(V* soup, U retained, U* levels, U resolution, double cellSize,
+                    U bindingBytes, RasterLayout& layout, std::vector<float>* output) {
+    layout = {};
+    if (!soup || !retained || !levels || U64(retained) * 3 * sizeof(V) > ExpansionBudget::available()) return false;
+    double lo[3]{kInf, kInf, kInf}, hi[3]{-kInf, -kInf, -kInf};
+    U groups = 1;
+    for (U i = 0; i < retained; ++i) {
+        if (levels[i] >= retained) return false;
+        groups = std::max(groups, levels[i] + 1);
+        for (U j = 0; j < 3; ++j) {
+            const V& p = soup[size_t(i) * 3 + j];
+            lo[0] = std::min<double>(lo[0], p.x); hi[0] = std::max<double>(hi[0], p.x);
+            lo[1] = std::min<double>(lo[1], p.y); hi[1] = std::max<double>(hi[1], p.y);
+            lo[2] = std::min<double>(lo[2], p.z); hi[2] = std::max<double>(hi[2], p.z);
+        }
+    }
+    if (!planGrid(lo, hi, retained, groups, resolution, cellSize, bindingBytes, layout)) return false;
+    layout.rangeCount = groups;
+    static_assert(sizeof(V) == 3 * sizeof(float));
+    const size_t length = size_t(retained) * 9;
+    if (groups == 1) {
+        levels[0] = retained;
+        if (output) {
+            output->resize(length);
+            std::memcpy(output->data(), soup, length * sizeof(float));
+        }
+        return true;
+    }
+    std::vector<U> counts(groups), next(groups);
+    for (U i = 0; i < retained; ++i) ++counts[levels[i]];
+    std::exclusive_scan(counts.begin(), counts.end(), next.begin(), 0u);
+    std::vector<float> sorted;
+    auto& dst = output ? *output : sorted;
+    dst.resize(length);
+    for (U i = 0; i < retained; ++i)
+        std::memcpy(dst.data() + 9 * size_t(next[levels[i]]++), soup + 3 * size_t(i), 3 * sizeof(V));
+    std::copy(counts.begin(), counts.end(), levels);
+    if (!output) std::memcpy(soup, sorted.data(), length * sizeof(float));
+    return true;
+}
+
 int prepare(V* soup, U n, U* levels, U* stats, U resolution, double* cellSize) {
     if (cellSize) *cellSize = 0.0;
-    if (!soup || !levels || !stats || !cellSize || resolution == 0u) return -2;
+    if (!soup || !levels || !stats || !cellSize || !valid_resolution(resolution)) return -2;
     Vertices vt(n / 2 + 8);
     std::vector<F> faces, keys;
     faces.reserve(n);
@@ -693,7 +797,7 @@ int contour_slab(Surface* s, const int16_t* field, int nx, int ny, int nz, int f
 Volume::Volume(int x, int y, int z) : raw(x, y, z) {}
 Volume::~Volume() = default;
 Volume* begin_volume(int x, int y, int z) {
-    if (x <= 0 || y <= 0 || z <= 0 || x > 4096 || y > 4096 || z > 4096) return nullptr;
+    if (!volumeFits(x, y, z)) return nullptr;
     return new Volume(x, y, z);
 }
 void end_volume(Volume* v) { delete v; }

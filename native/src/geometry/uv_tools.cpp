@@ -1,6 +1,8 @@
 #include "geometry/uv_tools.hpp"
 
 #include "geometry/mesh_edit.hpp"
+#include "io/gzip_codec.hpp"
+#include <charconv>
 
 #include <algorithm>
 #include <cmath>
@@ -873,85 +875,418 @@ bool applyCubicBoxProjection(CanonicalMesh& mesh, const Mat4d& localBoxMatrix) {
     return true;
 }
 
-bool renderUvTemplateRgba(const CanonicalMesh& mesh,
-                          u32 width,
-                          u32 height,
-                          std::vector<u8>& outRgba,
-                          bool transparentBg) {
-    if (width < 16 || height < 16 || width > 8192 || height > 8192) return false;
-    outRgba.assign(static_cast<size_t>(width) * height * 4u, 0u);
-    if (!transparentBg) {
-        for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i) {
-            outRgba[i * 4 + 0] = 24u;
-            outRgba[i * 4 + 1] = 26u;
-            outRgba[i * 4 + 2] = 30u;
-            outRgba[i * 4 + 3] = 255u;
-        }
-    }
+bool projectUvFaces(const UvFaces& f, std::span<Vec2f> triangles, std::span<Vec2d> cells) {
+    using enum UnwrapMethod;
+    if (f.method > Grid || f.axis > 2 || !std::isfinite(f.padding) || !std::isfinite(f.scale) || f.scale <= 0) return false;
+    const bool patch = !f.counts.empty();
+    const size_t count = patch ? f.counts.size() : f.subset.data() ? f.subset.size() : f.indices.size() / 3;
+    if (patch ? cells.size() != f.corners.size() :
+        f.indices.size() % 3 || triangles.size() % 3 || count != triangles.size() / 3) return false;
+    if (!count) return f.corners.empty();
 
-    auto blendPx = [&](i32 x, i32 y, u8 r, u8 g, u8 b, f32 a) {
-        if (x < 0 || y < 0 || x >= static_cast<i32>(width) || y >= static_cast<i32>(height) || a <= 0.0f) return;
-        const f32 alpha = std::clamp(a, 0.0f, 1.0f);
-        u8* dst = &outRgba[(static_cast<size_t>(y) * width + static_cast<size_t>(x)) * 4u];
-        if (transparentBg && dst[3] == 0u) {
-            dst[0] = r; dst[1] = g; dst[2] = b;
-            dst[3] = static_cast<u8>(std::clamp(std::lround(alpha * 255.0f), 0l, 255l));
+    const auto axis = [](Vec3d p, u32 i) { return i == 0 ? p.x : i == 1 ? p.y : p.z; };
+    auto meshCorner = [&](size_t i) {
+        const auto p = f.positions[f.indices[i]];
+        return Vec3d{p.x, p.y, p.z};
+    };
+    auto source = [&](size_t i, size_t off) { return patch ? off : 3 * (f.subset.data() ? f.subset[i] : i); };
+    const bool global = f.method != Grid && f.method != Atlas;
+    f64 lo[3]{INFINITY, INFINITY, INFINITY}, hi[3]{-INFINITY, -INFINITY, -INFINITY};
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t len = patch ? f.counts[i] : 3;
+        if (len < 2 || (patch && len > cells.size() - total) ||
+            (!patch && f.subset.data() && f.subset[i] >= f.indices.size() / 3)) return false;
+        const size_t start = source(i, total);
+        for (size_t k = start; k < start + len; ++k) {
+            if (!patch && f.indices[k] >= f.positions.size()) return false;
+            const Vec3d p = patch ? f.corners[k] : meshCorner(k);
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+            if (global) for (u32 a = 0; a < 3; ++a) {
+                lo[a] = std::min(lo[a], axis(p, a));
+                hi[a] = std::max(hi[a], axis(p, a));
+            }
+        }
+        total += len;
+    }
+    if (patch && total != cells.size()) return false;
+    f64 mid[3]{}, span[3]{};
+    if (global) for (u32 a = 0; a < 3; ++a) {
+        mid[a] = (hi[a] + lo[a]) * .5;
+        span[a] = std::max(1e-5, hi[a] - lo[a]);
+    }
+    const u32 ai = f.axis, bi = (ai + 1) % 3, ci = (ai + 2) % 3;
+    const u32 ui = ai == 0 ? 2 : 0, vi = ai == 1 ? 2 : 1;
+    const f64 pad = std::clamp(f.padding, 0., f.method == Box || f.method == Atlas ? .2 : .4);
+    const f64 denom = (f.method == Box ? std::max({span[0], span[1], span[2]}) : std::max(span[ui], span[vi])) / f.scale;
+    if ((f.method == Planar || f.method == Box) && (!(denom > 0) || !std::isfinite(denom))) return false;
+    const size_t cols = static_cast<size_t>(std::ceil(std::sqrt(f64(count)))), rows = 1 + (count - 1) / cols;
+    struct Rect { size_t offset, length; f64 x, y, w, h; };
+    std::vector<Rect> rects;
+    std::vector<Vec2d> atlas;
+    f64 area = 0;
+    if (f.method == Atlas) {
+        rects.reserve(count);
+        if (!patch) atlas.resize(total);
+    }
+    auto put = [&](size_t k, Vec2d p) {
+        if (patch) cells[k] = p;
+        else triangles[k] = {static_cast<f32>(p.x), static_cast<f32>(p.y)};
+    };
+    const auto perpendicular = [](Vec3d p) {
+        const Vec3d q = cross(p, std::abs(p.x) < .9 ? Vec3d{1, 0, 0} : Vec3d{0, 1, 0});
+        const f64 norm = length(q);
+        return norm > 0 ? q * (1 / norm) : q;
+    };
+    size_t off = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t n = patch ? f.counts[i] : 3, base = source(i, off);
+        auto point = [&](size_t k) { return patch ? f.corners[base + k] : meshCorner(base + k); };
+        Vec3d normal{}, center{};
+        if (f.method == Atlas || f.method == Box) {
+            Vec3d a = point(0);
+            for (size_t k = 1; k <= n; ++k) {
+                const auto b = point(k == n ? 0 : k);
+                normal.x += (a.y - b.y) * (a.z + b.z);
+                normal.y += (a.z - b.z) * (a.x + b.x);
+                normal.z += (a.x - b.x) * (a.y + b.y);
+                center = center + a;
+                a = b;
+            }
+        }
+        if (f.method == Grid) {
+            const f64 col = f64(i % cols), row = f64(i / cols);
+            const f64 u0 = (col + pad) / cols, u1 = (col + 1 - pad) / cols;
+            const f64 v0 = (row + pad) / rows, v1 = (row + 1 - pad) / rows;
+            if (n <= 4) {
+                put(off, {u0, n == 2 ? (v0 + v1) * .5 : v0});
+                put(off + 1, {u1, n == 2 ? (v0 + v1) * .5 : v0});
+                if (n > 2) put(off + 2, {n == 3 ? (u0 + u1) * .5 : u1, v1});
+                if (n > 3) put(off + 3, {u0, v1});
+            } else for (size_t k = 0; k < n; ++k) {
+                const f64 t = -kPiD / 2 + k * 2 * kPiD / n;
+                put(off + k, {(u0 + u1) * .5 + std::cos(t) * (u1 - u0) * .48,
+                              (v0 + v1) * .5 + std::sin(t) * (v1 - v0) * .48});
+            }
+        } else if (f.method == Atlas) {
+            center = {center.x / n, center.y / n, center.z / n};
+            Vec3d u = point(1) - point(0), v{};
+            const f64 len = length(normal);
+            if (len < 1e-12) {
+                if (length(u) > 0) u = u * (1 / length(u));
+                v = perpendicular(u);
+            } else {
+                normal = {normal.x / len, normal.y / len, normal.z / len};
+                u = u - normal * dot(u, normal);
+                const f64 d = length(u);
+                u = d < 1e-10 ? perpendicular(normal) : Vec3d{u.x / d, u.y / d, u.z / d};
+                v = cross(normal, u);
+            }
+            f64 x = INFINITY, y = INFINITY, right = -INFINITY, bottom = -INFINITY;
+            for (size_t k = 0; k < n; ++k) {
+                const auto p = point(k) - center;
+                const Vec2d q{dot(p, u), dot(p, v)};
+                if (patch) cells[off + k] = q;
+                else atlas[off + k] = q;
+                x = std::min(x, q.x); y = std::min(y, q.y);
+                right = std::max(right, q.x); bottom = std::max(bottom, q.y);
+            }
+            const f64 w = std::max(1e-5, right - x), h = std::max(1e-5, bottom - y);
+            area += w * h;
+            rects.push_back({off, n, x, y, w, h});
+        } else if (f.method == Box) {
+            const f64 x = std::abs(normal.x), y = std::abs(normal.y), z = std::abs(normal.z);
+            const int tile = x >= y && x >= z ? (normal.x >= 0 ? 0 : 1) :
+                             y >= z ? (normal.y >= 0 ? 2 : 3) : (normal.z >= 0 ? 4 : 5);
+            const f64 tw = (1 - 4 * pad) / 3, th = (1 - 3 * pad) / 2;
+            const f64 ox = pad + (tile % 3) * (tw + pad), oy = pad + (tile / 3) * (th + pad);
+            for (size_t k = 0; k < n; ++k) {
+                const auto p = point(k);
+                const f64 u = tile == 0 ? hi[2] - p.z : tile == 1 ? p.z - lo[2] : tile == 5 ? hi[0] - p.x : p.x - lo[0];
+                const f64 v = tile == 2 ? p.z - lo[2] : tile == 3 ? hi[2] - p.z : hi[1] - p.y;
+                put(off + k, {ox + u / denom * tw, oy + v / denom * th});
+            }
+        } else if (f.method == Planar) {
+            for (size_t k = 0; k < n; ++k) {
+                const auto p = point(k);
+                put(off + k, {pad + ((axis(p, ui) - lo[ui]) / denom) * (1 - 2 * pad),
+                              pad + (1 - (axis(p, vi) - lo[vi]) / denom) * (1 - 2 * pad)});
+            }
         } else {
-            const f32 inv = 1.0f - alpha;
-            dst[0] = static_cast<u8>(std::clamp(std::lround(dst[0] * inv + r * alpha), 0l, 255l));
-            dst[1] = static_cast<u8>(std::clamp(std::lround(dst[1] * inv + g * alpha), 0l, 255l));
-            dst[2] = static_cast<u8>(std::clamp(std::lround(dst[2] * inv + b * alpha), 0l, 255l));
-            dst[3] = static_cast<u8>(std::min<i32>(255, static_cast<i32>(dst[3]) + static_cast<i32>(std::lround(alpha * 255.0f))));
+            Vec2d tri[3];
+            Vec2d* loop = patch ? cells.data() + off : tri;
+            f64 minU = INFINITY, maxU = -INFINITY;
+            for (size_t k = 0; k < n; ++k) {
+                const auto p = point(k);
+                const f64 dx = axis(p, bi) - mid[bi], dy = axis(p, ai) - mid[ai], dz = axis(p, ci) - mid[ci];
+                const f64 u = std::fmod(std::atan2(dz, dx) / (2 * kPiD) + 1, 1.) * f.scale;
+                const f64 v = f.method == Cylindrical ? 1 - (axis(p, ai) - lo[ai]) / span[ai] :
+                    .5 - std::asin(std::clamp(dy / std::max(1e-6, length(Vec3d{dx, dy, dz})), -1., 1.)) / kPiD;
+                loop[k] = {u, v * f.scale};
+                minU = std::min(minU, u); maxU = std::max(maxU, u);
+            }
+            for (size_t k = 0; k < n; ++k) {
+                if (maxU - minU > .5 * f.scale && loop[k].x < .5 * f.scale) loop[k].x += f.scale;
+                if (!patch) put(off + k, loop[k]);
+            }
         }
-    };
-
-    auto drawLine = [&](f32 x0, f32 y0, f32 x1, f32 y1, u8 r, u8 g, u8 b, f32 alpha) {
-        const f32 dx = x1 - x0;
-        const f32 dy = y1 - y0;
-        const f32 steps = std::max(std::abs(dx), std::abs(dy));
-        const i32 n = std::clamp(static_cast<i32>(std::ceil(steps)), 1, 16384);
-        for (i32 s = 0; s <= n; ++s) {
-            const f32 t = static_cast<f32>(s) / static_cast<f32>(n);
-            const f32 fx = x0 + dx * t;
-            const f32 fy = y0 + dy * t;
-            const i32 ix = static_cast<i32>(std::floor(fx));
-            const i32 iy = static_cast<i32>(std::floor(fy));
-            const f32 ex = fx - static_cast<f32>(ix);
-            const f32 ey = fy - static_cast<f32>(iy);
-            blendPx(ix,     iy,     r, g, b, alpha * (1.0f - ex) * (1.0f - ey));
-            blendPx(ix + 1, iy,     r, g, b, alpha * ex * (1.0f - ey));
-            blendPx(ix,     iy + 1, r, g, b, alpha * (1.0f - ex) * ey);
-            blendPx(ix + 1, iy + 1, r, g, b, alpha * ex * ey);
+        off += n;
+    }
+    if (f.method == Atlas) {
+        // Stable ties preserve authored face order, including identical charts.
+        std::sort(rects.begin(), rects.end(), [](const Rect& a, const Rect& b) {
+            if (a.h != b.h) return a.h > b.h;
+            if (a.w != b.w) return a.w > b.w;
+            return a.offset < b.offset;
+        });
+        const f64 target = std::max(1e-4, std::sqrt(area) * 1.18), gap = target * pad;
+        f64 x = gap, y = gap, row = 0, side = 1e-5;
+        for (auto& r : rects) {
+            if (x > gap && x + r.w + gap > target) { x = gap; y += row + gap; row = 0; }
+            r.x = x - r.x; r.y = y - r.y;
+            x += r.w + gap;
+            row = std::max(row, r.h);
+            side = std::max({side, x, y + row + gap});
         }
-    };
-
-    // Draw subtle 8x8 UV domain grid + outer [0,1] border
-    if (!transparentBg) {
-        for (u32 i = 1; i < 8; ++i) {
-            const f32 f = static_cast<f32>(i) / 8.0f;
-            drawLine(f * (width - 1), 0.0f, f * (width - 1), static_cast<f32>(height - 1), 255, 255, 255, 0.10f);
-            drawLine(0.0f, f * (height - 1), static_cast<f32>(width - 1), f * (height - 1), 255, 255, 255, 0.10f);
+        for (const auto& r : rects) for (size_t k = r.offset; k < r.offset + r.length; ++k) {
+            const auto p = patch ? cells[k] : atlas[k];
+            put(k, {(p.x + r.x) / side, (p.y + r.y) / side});
         }
     }
-
-    const size_t triCount = mesh.indices.size() / 3;
-    if (mesh.uvs.size() == mesh.positions.size() && triCount > 0) {
-        const f32 sx = static_cast<f32>(width - 1);
-        const f32 sy = static_cast<f32>(height - 1);
-        for (size_t t = 0; t < triCount; ++t) {
-            const u32 i0 = mesh.indices[t * 3 + 0];
-            const u32 i1 = mesh.indices[t * 3 + 1];
-            const u32 i2 = mesh.indices[t * 3 + 2];
-            if (i0 >= mesh.uvs.size() || i1 >= mesh.uvs.size() || i2 >= mesh.uvs.size()) continue;
-            const Vec2f p0{mesh.uvs[i0].x * sx, mesh.uvs[i0].y * sy};
-            const Vec2f p1{mesh.uvs[i1].x * sx, mesh.uvs[i1].y * sy};
-            const Vec2f p2{mesh.uvs[i2].x * sx, mesh.uvs[i2].y * sy};
-            drawLine(p0.x, p0.y, p1.x, p1.y, 96, 228, 216, 0.92f);
-            drawLine(p1.x, p1.y, p2.x, p2.y, 96, 228, 216, 0.92f);
-            drawLine(p2.x, p2.y, p0.x, p0.y, 96, 228, 216, 0.92f);
-        }
-    }
+    for (auto p : triangles) if (!std::isfinite(p.x) || !std::isfinite(p.y)) return false;
+    for (auto p : cells) if (!std::isfinite(static_cast<f32>(p.x)) || !std::isfinite(static_cast<f32>(p.y))) return false;
     return true;
+}
+
+LoopStats measureUv(std::span<const std::span<const Vec2d>> loops) {
+    // Quantize as doubles. An int32 key aliases islands beyond 21,475 UV units.
+    struct Vertex {
+        f64 u, v;
+        bool operator==(const Vertex&) const = default;
+    };
+    struct Hash {
+        size_t operator()(Vertex p) const { return std::hash<f64>{}(p.u) ^ (std::hash<f64>{}(p.v) << 1); }
+    };
+    std::unordered_map<Vertex, size_t, Hash> owner;
+    std::vector<size_t> parent(loops.size());
+    auto root = [&](size_t i) {
+        while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+    };
+    LoopStats s{{INFINITY, INFINITY}, {-INFINITY, -INFINITY}};
+    for (size_t i = 0; i < loops.size(); ++i) {
+        const auto loop = loops[i];
+        if (loop.size() < 2) continue;
+        parent[i] = i;
+        ++s.islands;
+        f64 area = 0;
+        for (size_t k = 0; k < loop.size(); ++k) {
+            const auto p = loop[k], q = loop[(k + 1) % loop.size()];
+            s.min = {std::min(s.min.x, p.x), std::min(s.min.y, p.y)};
+            s.max = {std::max(s.max.x, p.x), std::max(s.max.y, p.y)};
+            if (p.x < -1e-5 || p.x > 1.00001 || p.y < -1e-5 || p.y > 1.00001) ++s.outside;
+            area += p.x * q.y - q.x * p.y;
+            const auto [it, added] = owner.emplace(Vertex{std::floor(p.x * 1e5 + .5), std::floor(p.y * 1e5 + .5)}, i);
+            if (!added) {
+                const auto a = root(it->second), b = root(i);
+                if (a != b) { parent[a] = b; --s.islands; }
+            }
+        }
+        if (area < -2e-10) ++s.flipped;
+        s.area += std::abs(area) * .5;
+    }
+    if (!s.islands) { s.min = {}; s.max = {1, 1}; }
+    return s;
+}
+
+bool transformUvPoints(std::span<Vec2d> points, Vec2d scale, Vec2d translate, f64 degrees,
+                       std::optional<Vec2d> pivot, bool normalize, f64 padding) {
+    if (points.empty()) return true;
+    const auto bounds = [&] {
+        Vec2d lo = points.front(), hi = lo;
+        for (auto p : points) {
+            lo = {std::min(lo.x, p.x), std::min(lo.y, p.y)};
+            hi = {std::max(hi.x, p.x), std::max(hi.y, p.y)};
+        }
+        return std::pair{lo, hi};
+    };
+    if (!pivot) {
+        const auto [lo, hi] = bounds();
+        pivot = (lo + hi) * .5;
+    }
+    const f64 angle = degrees * kPiD / 180, c = std::cos(angle), s = std::sin(angle);
+    for (auto& p : points) {
+        const f64 x = (p.x - pivot->x) * scale.x, y = (p.y - pivot->y) * scale.y;
+        p = {pivot->x + x * c - y * s + translate.x, pivot->y + x * s + y * c + translate.y};
+    }
+    if (normalize) {
+        const auto [lo, hi] = bounds();
+        const f64 d = std::max({1e-6, hi.x - lo.x, hi.y - lo.y}), span = 1 - 2 * padding;
+        for (auto& p : points)
+            p = {padding + (p.x - lo.x) / d * span, padding + (p.y - lo.y) / d * span};
+    }
+    for (auto p : points) if (!std::isfinite(static_cast<f32>(p.x)) || !std::isfinite(static_cast<f32>(p.y))) return false;
+    return true;
+}
+
+namespace {
+struct TemplatePainter {
+    const UvTemplate& l;
+    std::vector<u8>& pixels;
+    std::vector<Vec2d> points;
+    std::vector<f64> hits;
+
+    void blend(u32 x, u32 y, u32 color, f64 coverage = 1) {
+        if (coverage <= 0 || !(color >> 24)) return;
+        u8* p = pixels.data() + (size_t(y) * l.width + x) * 4;
+        if (coverage >= 1 && (color >> 24) == 255) {
+            std::memcpy(p, &color, 4);
+            return;
+        }
+        const f64 a = std::min(1., coverage) * (color >> 24), b = p[3] * (1 - a / 255);
+        for (unsigned k = 0; k < 3; ++k)
+            p[k] = static_cast<u8>(((color >> (8 * k) & 255) * a + p[k] * b) / (a + b) + .5);
+        p[3] = static_cast<u8>(a + b + .5);
+    }
+
+    // Clip the major axis before iterating. A seam outside the unit square
+    // costs at most its on-screen stroke, even for very large UV coordinates.
+    static u32 clip(f64 v, u32 limit) { return static_cast<u32>(std::clamp(v, 0., f64(limit))); }
+    void stroke(Vec2d a, Vec2d b) {
+        const bool vertical = std::abs(b.y - a.y) > std::abs(b.x - a.x);
+        if (vertical) { std::swap(a.x, a.y); std::swap(b.x, b.y); }
+        if (b.x < a.x) std::swap(a, b);
+        const f64 dx = b.x - a.x, dy = b.y - a.y;
+        if (!dx) return;
+        const u32 w = vertical ? l.height : l.width, h = vertical ? l.width : l.height;
+        const f64 r = .5 + .5 * (l.lineWidth > 0 ? l.lineWidth : std::max(1., l.width / 1024.));
+        if (std::min(a.y, b.y) - r >= h || std::max(a.y, b.y) + r <= 0) return;
+        const f64 slope = dy / dx, norm = std::sqrt(1 + slope * slope);
+        const f64 offset = (a.y * b.x - b.y * a.x) / dx;
+        for (u32 i = clip(a.x - r, w), end = clip(b.x + r + 1, w); i < end; ++i) {
+            const f64 x = i + .5, y = x * slope + offset;
+            for (u32 j = clip(y - r * norm, h), stop = clip(y + r * norm + 1, h); j < stop; ++j) {
+                const f64 v = j + .5, t = (x - a.x) + (v - a.y) * slope;
+                const f64 d = t < 0 ? std::hypot(x - a.x, v - a.y)
+                            : t > dx + dy * slope ? std::hypot(x - b.x, v - b.y) : std::abs(y - v) / norm;
+                blend(vertical ? j : i, vertical ? i : j, l.ink, r - d);
+            }
+        }
+    }
+    void fill(u32 id) {
+        u32 color = 0x1fd6e25c;
+        if (l.patch) {
+            const f64 h = std::fmod(id * 137.508, 360.) / 60;
+            auto channel = [h](int n) {
+                const f64 k = std::fmod(n + h, 6.);
+                return static_cast<u32>(255 * (.55 - .2475 * std::clamp(std::min(k - 1, 3 - k), -1., 1.)) + .5);
+            };
+            color = 0x3d000000 | channel(0) | (channel(4) << 8) | (channel(2) << 16);
+        }
+        f64 lo = l.height, hi = 0;
+        for (auto p : points) { lo = std::min(lo, p.y); hi = std::max(hi, p.y); }
+        for (u32 y = clip(lo, l.height), end = clip(hi + 1, l.height); y < end; ++y) {
+            hits.clear();
+            const f64 t = y + .5;
+            auto a = points.back();
+            for (auto b : points) {
+                if ((a.y <= t) != (b.y <= t))
+                    hits.push_back(a.x + (t - a.y) * (b.x - a.x) / (b.y - a.y));
+                a = b;
+            }
+            std::sort(hits.begin(), hits.end());
+            for (size_t i = 1; i < hits.size(); i += 2)
+                for (u32 x = clip(hits[i-1] + .5, l.width), stop = clip(hits[i] + .5, l.width); x < stop; ++x)
+                    blend(x, y, color);
+        }
+    }
+    void label(u32 id) {
+        // 3 x 5 numerals make cell IDs independent of local fonts.
+        static constexpr u16 digits[] = {075557, 026227, 071747, 071717, 055711, 074717, 074757, 071111, 075757, 075717};
+        char text[10];
+        const auto end = std::to_chars(text, text + sizeof(text), id).ptr;
+        f64 x = 0, y = 0;
+        for (auto p : points) { x += p.x; y += p.y; }
+        const u32 scale = std::max(2u, (l.width + 240) / 480);
+        x = std::floor(x / points.size() - (end - text) * 2. * scale);
+        y = std::floor(y / points.size() - 2.5 * scale);
+        if (x >= l.width || y >= l.height || x + (end - text) * 4. * scale <= 0 || y + 5. * scale <= 0) return;
+        for (auto p = text; p < end; ++p, x += 4 * scale)
+            for (u32 k = 0; k < 15; ++k) if (digits[*p - '0'] & (1u << (14 - k))) {
+                const f64 a = x + (k % 3) * scale, b = y + (k / 3) * scale;
+                for (u32 j = clip(b, l.height); j < clip(b + scale, l.height); ++j)
+                    for (u32 i = clip(a, l.width); i < clip(a + scale, l.width); ++i)
+                        blend(i, j, 0xffffffff);
+            }
+    }
+
+    bool draw(u32& elements) {
+        const u64 bytes = u64(l.width) * l.height * 4;
+        if (!l.width || !l.height || l.width > INT32_MAX || l.height > INT32_MAX ||
+            bytes > pixels.max_size() || !std::isfinite(l.lineWidth) || l.lineWidth < 0) return false;
+        if (!l.texture.empty() && (!l.textureWidth || !l.textureHeight ||
+            u64(l.textureWidth) * l.textureHeight != l.texture.size() / 4 || l.texture.size() % 4)) return false;
+        const size_t n = l.indices.empty() ? l.points.size() : l.indices.size();
+        if (!l.patch && (!n || n % 3)) return false;
+        pixels.resize(static_cast<size_t>(bytes));
+        for (size_t i = 0; i < bytes; i += 4) std::memcpy(pixels.data() + i, &l.background, 4);
+        if (!l.texture.empty()) {
+            for (u32 y = 0; y < l.height; ++y) {
+                const size_t v = ((u64(y) * 2 + 1) * l.textureHeight) / (u64(l.height) * 2);
+                for (u32 x = 0; x < l.width; ++x) {
+                    const size_t u = ((u64(x) * 2 + 1) * l.textureWidth) / (u64(l.width) * 2);
+                    u32 color;
+                    std::memcpy(&color, l.texture.data() + (v * l.textureWidth + u) * 4, 4);
+                    blend(x, y, color);
+                }
+            }
+        }
+        elements = 0;
+        size_t offset = 0;
+        const size_t count = l.patch ? l.counts.size() : n / 3;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t len = l.patch ? l.counts[i] : 3;
+            if (!len) continue;
+            if (len < 2 || len > n - offset) return false;
+            points.clear();
+            for (size_t k = 0; k < len; ++k, ++offset) {
+                const size_t j = l.indices.empty() ? offset : l.indices[offset];
+                if (j >= l.points.size()) return false;
+                const Vec2f p = l.points[j];
+                if (!std::isfinite(p.x) || !std::isfinite(p.y)) return false;
+                points.push_back({f64(p.x) * l.width, f64(p.y) * l.height});
+            }
+            if (l.fill) fill(static_cast<u32>(i));
+            auto a = points.back();
+            for (auto b : points) { stroke(a, b); a = b; }
+            if (l.patch && l.labels) label(static_cast<u32>(i));
+            ++elements;
+        }
+        return offset == n;
+    }
+};
+} // namespace
+
+bool renderUvTemplate(const UvTemplate& layout, std::vector<u8>& png, u32& elements, u64 availableBytes) {
+    // Leave space for both the RGBA raster and the encoded scanlines.
+    if (layout.width > INT32_MAX || layout.height > INT32_MAX ||
+        (u64(layout.width) * 4 + 1) * layout.height > availableBytes / 2) return false;
+    std::vector<u8> rgba;
+    if (!TemplatePainter{layout, rgba, {}, {}}.draw(elements)) return false;
+    png = io::encodeRgbaPng(layout.width, layout.height, rgba, true);
+    return !png.empty();
+}
+
+bool renderUvTemplateRgba(const CanonicalMesh& mesh, u32 width, u32 height,
+                          std::vector<u8>& outRgba, bool transparentBg) {
+    UvTemplate layout;
+    layout.width = width;
+    layout.height = height;
+    layout.points = mesh.uvs;
+    layout.indices = mesh.indices;
+    if (transparentBg) layout.background = 0;
+    u32 elements;
+    return TemplatePainter{layout, outRgba, {}, {}}.draw(elements);
 }
 
 } // namespace frame::uv_tools

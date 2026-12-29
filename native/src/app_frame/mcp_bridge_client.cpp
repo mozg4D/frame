@@ -168,7 +168,8 @@ std::uint16_t discoverHubPort() {
 struct McpBridgeClient::Impl {
     struct IncomingReq {
         std::string id;
-        std::string payloadJson;
+        mcp::Json payload;
+        u32 isolated;
     };
 
     bool wsaInit = false;
@@ -279,13 +280,14 @@ struct McpBridgeClient::Impl {
             while (running.load() && recvWsUnmasked(s, op, payload, rng)) {
                 if (op != 0x1u) continue;
                 mcp::Json msg;
-                if (!mcp::parseJson(payload, msg) || !msg.isObject()) continue;
+                u32 isolated = 0;
+                if (!mcp::parseJson(payload, msg, &isolated) || !msg.isObject()) continue;
                 if (msg.getString("type") == "request") {
                     const std::string id = msg.getString("id");
-                    const mcp::Json* p = msg.get("payload");
+                    auto* p = msg.findKeyMut("payload");
                     if (!id.empty() && p) {
                         std::lock_guard<std::mutex> qlk(queueMu);
-                        queue.push_back(IncomingReq{id, mcp::dumpJson(*p)});
+                        queue.push_back(IncomingReq{id, std::move(*p), isolated});
                         if (!hasPending.exchange(true, std::memory_order_release)) {
                             PostThreadMessageW(mainThreadId, WM_NULL, 0, 0);
                         }
@@ -382,10 +384,10 @@ void McpBridgeClient::pollMainThread(const RequestHandler& handler) {
         impl_->hasPending.store(false, std::memory_order_release);
     }
 
-    for (const auto& req : batch) {
+    for (auto& req : batch) {
         bool ok = false;
         std::string err;
-        std::string resultJson = handler(req.payloadJson, ok, err);
+        std::string resultJson = handler(req.payload, req.isolated, ok, err);
 
         std::string reply;
         if (ok) {

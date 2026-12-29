@@ -48,12 +48,8 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
     const c=[p3[0]-p0[0],p3[1]-p0[1],p3[2]-p0[2]],cl=Math.hypot(c[0],c[1],c[2])||1;
     return [c[0]/cl,c[1]/cl,c[2]/cl];
   }
-  const FAST_PATCH_MAX_SUBDIV=256;
-  const FAST_PATCH_MAX_QUADS=2000000;
   function fastPatchOrganicEffectiveSubdiv(subdiv,cellCount,lodScale=1){
-    const req=Math.max(1,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round((subdiv||6)*lodScale)));
-    const cap=Math.max(1,Math.floor(Math.sqrt(FAST_PATCH_MAX_QUADS/Math.max(1,cellCount))));
-    return Math.min(req,cap);
+    return Math.max(1,Math.round((subdiv||6)*Math.min(lodScale,1)));
   }
   function cadEdgeKnots(data,id,count=0){
     const breaks=FrameSpline.K().splineBreaks(data,id);
@@ -234,7 +230,7 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
   }
   function fastPatchSubdivKey(data,fills,modeOrSubdiv,subdivOrUV=null,patchUVArg=null,prior=null,changes=null){
     const mode=typeof modeOrSubdiv==='string'?modeOrSubdiv:(modeOrSubdiv>0?'organic':'cad');
-    const subdiv=typeof modeOrSubdiv==='string'?Math.max(0,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(subdivOrUV||0))):Math.max(0,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(modeOrSubdiv||0)));
+    const subdiv=typeof modeOrSubdiv==='string'?(subdivOrUV??0):(modeOrSubdiv??0);
     const patchUV=typeof modeOrSubdiv==='string'?patchUVArg:subdivOrUV;
     if(mode==='organic')return 'O:'+subdiv;
     const lod=prior?.lods.get(prior.fullLod),jobs=changes&&fastPatchJobs(prior,lod,changes);
@@ -581,7 +577,7 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
   function compileFastPatchTopology(data,resolvedCells,optsOrN=0,patchUVArg=null){
     const opts=typeof optsOrN==='object'&&optsOrN!==null?optsOrN:{subdiv:optsOrN,lodScale:1,patchUV:patchUVArg};
     const mode=opts.mode==='organic'?'organic':(opts.mode==='cad'?'cad':((opts.subdiv??opts.fsubdiv??0)>0?'organic':'cad'));
-    const rawSubdiv=Math.max(0,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(opts.subdiv??opts.fsubdiv??(mode==='organic'?6:0))));
+    const rawSubdiv=opts.subdiv??opts.fsubdiv??(mode==='organic'?6:0);
     const lodScale=opts.lodScale>0?opts.lodScale:1;
     const patchUV=opts.patchUV??patchUVArg??null;
     const K=FrameSpline.K(),fills=resolvedCells.fills;
@@ -1277,8 +1273,6 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
     FAST_PENT_VX,
     FAST_PENT_VY,
     FAST_RMF_N,
-    FAST_PATCH_MAX_SUBDIV,
-    FAST_PATCH_MAX_QUADS,
     fastPatchF2U,
     fastPatchIsCanonical,
     fastPatchEdgeIsStraight,

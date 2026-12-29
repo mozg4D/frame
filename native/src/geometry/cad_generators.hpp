@@ -2,8 +2,7 @@
 
 #include "core/math.hpp"
 #include "core/types.hpp"
-#include "geometry/canonical_mesh.hpp"
-#include "geometry/spline_patch.hpp"
+#include "geometry/frame_parametric.hpp"
 
 #include <span>
 #include <vector>
@@ -23,6 +22,15 @@ struct ExtrudeParams {
     bool  capStart           = true;
     bool  capEnd             = true;
     u32   subdivPerCurve     = 12;    // Samples per cubic Bezier segment
+    parametric::ExactMmEntry exactDepth{}, exactStart{}, exactEnd{};
+
+    f64 offsetMm(f64 scale = 1000) const { return exactDepth.resolve(depth, scale); }
+    f64 startMm(f64 scale = 1000) const {
+        return startBevelSize < 0 ? bevelSize * scale : exactStart.resolve(startBevelSize, scale);
+    }
+    f64 endMm(f64 scale = 1000) const {
+        return endBevelSize < 0 ? bevelSize * scale : exactEnd.resolve(endBevelSize, scale);
+    }
 };
 
 struct LatheParams {

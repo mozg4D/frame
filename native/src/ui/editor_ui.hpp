@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "editor/command_bus.hpp"
+#include "editor/selection.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/mesh_edit.hpp"
@@ -30,44 +31,6 @@
 #include <vector>
 
 namespace frame::ui {
-
-// Exact 7 HTML Frame Display Units (index.html line 21900: ['nm','µm','mm','cm','dm','m','km'])
-// SceneStore internal coordinates are in meters (1.0 = 1 m = 1000 mm).
-enum class DisplayUnit : u8 {
-    Nanometers  = 0, // x1e9
-    Micrometers = 1, // x1e6
-    Millimeters = 2, // x1000 (default in Frame HTML!)
-    Centimeters = 3, // x100
-    Decimeters  = 4, // x10
-    Meters      = 5, // x1
-    Kilometers  = 6, // x0.001
-};
-
-inline f64 displayUnitScale(DisplayUnit u) {
-    switch (u) {
-    case DisplayUnit::Nanometers:  return 1.0e9;
-    case DisplayUnit::Micrometers: return 1.0e6;
-    case DisplayUnit::Millimeters: return 1000.0;
-    case DisplayUnit::Centimeters: return 100.0;
-    case DisplayUnit::Decimeters:  return 10.0;
-    case DisplayUnit::Meters:      return 1.0;
-    case DisplayUnit::Kilometers:  return 0.001;
-    }
-    return 1000.0;
-}
-
-inline const char* displayUnitSuffix(DisplayUnit u) {
-    switch (u) {
-    case DisplayUnit::Nanometers:  return "nm";
-    case DisplayUnit::Micrometers: return "\xC2\xB5m"; // µm
-    case DisplayUnit::Millimeters: return "mm";
-    case DisplayUnit::Centimeters: return "cm";
-    case DisplayUnit::Decimeters:  return "dm";
-    case DisplayUnit::Meters:      return "m";
-    case DisplayUnit::Kilometers:  return "km";
-    }
-    return "mm";
-}
 
 // High-level actions emitted by EditorUi to the application host (main.cpp)
 enum class EditorHostEvent : u32 {
@@ -303,7 +266,7 @@ struct EditorUiState {
     u8                         exportKind         = 0u; // 0=none, 1=view, 2=image, 3=video
     u32                        exportPct          = 0u;
     bool                       softSelection       = false;
-    f32                        softSelRadius       = 0.1f;
+    f64                        softSelRadius       = 0.1;
     bool                       meshLineCutActive      = false;
     bool                       meshLineCutVisibleOnly = true;
     bool                       meshBridgeActive       = false;
@@ -628,7 +591,7 @@ public:
     f64         pendingCreaseDeg() const { return pendingCreaseDeg_; }
     bool        pendingCreaseRecordUndo() const { return pendingCreaseRecordUndo_; }
     f64         pendingCreaseBeforeDeg() const { return pendingCreaseBeforeDeg_; }
-    f32         pendingSoftSelRadius() const { return pendingSoftSelRadius_; }
+    f64         pendingSoftSelRadius() const { return pendingSoftSelRadius_; }
     void        selectQuadPatchTag(EntityId owner) {
         selectedTagKind_  = SelectedTagKind::QuadPatch;
         selectedTagOwner_ = owner;
@@ -664,16 +627,13 @@ public:
     f32         panelScrollDip() const { return panelScrollDip_; }
     u32         lastUvEditedMeshIndex() const { return lastUvEditedMeshIdx_; }
     bool        takeUvBeforeSnapshot(CanonicalMesh& outBefore);
-    DisplayUnit displayUnit() const { return displayUnit_; }
-    void        cycleDisplayUnit();
-    void        stepDisplayUnit(int delta);
 
     const std::filesystem::path& pendingTexturePath() const { return pendingTexturePath_; }
     const std::filesystem::path& pendingRecentFilePath() const { return pendingRecentFile_; }
     void        setRecentFiles(std::vector<std::filesystem::path> paths) { recentFiles_ = std::move(paths); }
     u32         pendingDetachedPaneIdx() const { return pendingDetachedPaneIdx_; }
 
-    void scrollToSelected(const SceneStore& scene);
+    void scrollToSelected(SceneStore& scene);
     void setPluginHost(editor::PluginHost* host) { pluginHost_ = host; }
 
     enum NumericFieldId : u32 {
@@ -774,13 +734,6 @@ private:
         Physics,
     };
 
-    struct BrowserRow {
-        u32  denseSlot   = 0;
-        u16  indent      = 0;
-        bool hasChildren = false;
-        bool expanded    = true;
-    };
-
     enum class DragAssetKind : u8 {
         None = 0,
         Material,
@@ -789,7 +742,7 @@ private:
         QuadPatch,
     };
 
-    void ensureTreeCache(const SceneStore& scene);
+    void ensureTreeCache(SceneStore& scene, bool reveal = false);
     void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
     void commitOneShotMaterialEdit(SceneStore& scene,
                                    const std::function<bool(MaterialRecord&)>& mutator,
@@ -913,7 +866,7 @@ private:
     bool                    flatFastPath_     = false;
     u64                     cachedTreeRev_    = 0;
     bool                    treeDirty_        = true;
-    std::vector<BrowserRow> treeRows_;
+    std::vector<editor::BrowserRow> treeRows_;
 
     // Tree Show/Enable drag-painting state (live preview during drag, 1 Undo on release, Escape reverts!)
     bool treePainting_       = false;
@@ -1081,7 +1034,6 @@ private:
     bool         textEditSelectAll_ = false;
 
     // Display units (default Millimeters matching Frame HTML!)
-    DisplayUnit displayUnit_ = DisplayUnit::Millimeters;
 
     // Material Editor & Materials Shelf / Textures state
     u32 activeMaterial_ = 0;
@@ -1176,7 +1128,7 @@ private:
     f64  pendingCreaseDeg_        = 44.0;
     f64  pendingCreaseBeforeDeg_  = 44.0;
     bool pendingCreaseRecordUndo_ = true;
-    f32  pendingSoftSelRadius_    = 0.1f;
+    f64  pendingSoftSelRadius_    = 0.1;
 
     // Component-mode #hud coordinate edit delta communicated to host
     bool  hasPendingCompCoordDelta_ = false;
@@ -1191,37 +1143,7 @@ private:
     bool  editSessionIsCompCoord_   = false;
     bool  scrubIsCompCoord_         = false;
 
-    // Multi-select same-type per-entity parameter snapshot (atomic 1-Undo & exact Escape/focus-loss rollback!)
-    struct AttrEntitySnap {
-        EntityId                   id = EntityId::invalid();
-        Guid128                    guid{};
-        EntityKind                 kind = EntityKind::Mesh;
-        std::string                name;
-        LightParams                light{};
-        ClonerParams               cloner{};
-        cad::ExtrudeParams         extrude{};
-        cad::LatheParams           lathe{};
-        cad::SweepParams           sweep{};
-        cad::UniteParams           unite{};
-        BooleanParams              booleanP{};
-        SymmetryParams             sym{};
-        CameraParams               cam{};
-        SplinePatchParams          spPatch{};
-        SplineNodeData             spData{};
-        parametric::ParamSolidDesc paramSolid{};
-        parametric::ParamSplineDesc paramSpline{};
-        plants::PlantParams        plant{};
-        StockAssetParams           stock{};
-        InstanceParams             inst{};
-        TargetParams               tgt{};
-        bool                       hasSpPatch = false;
-    };
-    static std::vector<EntityId>      selectedSameTypeEntities(const SceneStore& scene);
-    static std::vector<AttrEntitySnap> captureAttrSnaps(const SceneStore& scene, const std::vector<EntityId>& ids);
-    static void                       restoreAttrSnaps(SceneStore& scene, const std::vector<AttrEntitySnap>& snaps);
-    static void                       commitAttrSnapsUndo(SceneStore& scene, const char* label,
-                                                          const std::vector<AttrEntitySnap>& before,
-                                                          const std::vector<AttrEntitySnap>& after);
+    static std::vector<EntityId> selectedSameTypeEntities(const SceneStore& scene);
     bool isAttrFieldMixed(const SceneStore& scene, u32 fieldId, const EditorUiState& state) const;
     f64  readAttrNumericForEntity(const SceneStore& scene, EntityId ent, u32 fieldId, const EditorUiState& state) const;
 
@@ -1243,7 +1165,7 @@ private:
     EntityId                    editSessionEntity_       = EntityId::invalid();
     bool                        editSessionAffectsPivot_ = false;
     std::vector<ScrubRootSnap>  editSessionBeforeRoots_;
-    std::vector<AttrEntitySnap> editSessionBeforeAttr_;
+    std::vector<SceneStore::AttributeEdit> editSessionBeforeAttr_;
     MaterialRecord              editSessionBeforeMat_{};
 
     // Continuous label/field scrub state (1 Undo transaction on release, Escape reverts!)
@@ -1260,7 +1182,7 @@ private:
     SceneFrame scrubBeforeLocal_{};
     SceneFrame scrubBeforePivot_{};
     std::vector<ScrubRootSnap>  scrubBeforeRoots_;
-    std::vector<AttrEntitySnap> scrubBeforeAttr_;
+    std::vector<SceneStore::AttributeEdit> scrubBeforeAttr_;
     bool                        scrubAffectsPivot_       = false;
     bool                        scrubMutated_            = false;
     MaterialRecord              scrubBeforeMat_{};
@@ -1280,7 +1202,7 @@ private:
     i32                         enumScrubStartIdx_       = 0;
     bool                        enumScrubMutated_        = false;
     EntityId                    enumScrubEntity_         = EntityId::invalid();
-    std::vector<AttrEntitySnap> enumScrubBeforeAttr_;
+    std::vector<SceneStore::AttributeEdit> enumScrubBeforeAttr_;
     MaterialRecord              enumScrubBeforeMat_{};
     bool                        suppressNextEnumClick_   = false;
     editor::PluginHost* pluginHost_   = nullptr;

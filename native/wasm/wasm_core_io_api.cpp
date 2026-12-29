@@ -7,12 +7,17 @@
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
+#include "editor/pixel_plan.hpp"
+#include "scene/lighting.hpp"
+#include "scene/viewport_camera.hpp"
 #include "editor/rescale.hpp"
 #include "editor/numeric_scrub.hpp"
 #include "editor/fields_contract.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/command_service.hpp"
 #include "editor/command_validation.hpp"
+#include "geometry/clearance_kernel.hpp"
+#include "geometry/mesh_incidence.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 
@@ -165,12 +170,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_command_step_v1(uint32_t ticket, uint32_t 
     return static_cast<uint32_t>(commandService.step(ticket, success != 0));
 }
 // End the lease even on a host exception. A stale close cannot release the
-// next transaction. Counts fit in 16 bits under the public 1000-command limit.
-FRAME_WASM_EXPORT uint32_t frame_wasm_command_close_v1(uint32_t ticket, uint32_t restored) {
+// next transaction. The receipt contains two full-width command indices.
+FRAME_WASM_EXPORT uint64_t frame_wasm_command_close_v2(uint32_t ticket, uint32_t restored) {
     if (!commandService.owns(ticket)) return 0;
     const auto receipt = commandService.receipt(ticket, restored == 1);
     commandService.close(ticket);
-    return (static_cast<uint32_t>(receipt.failedIndex + 1) << 16) | receipt.completed;
+    return (static_cast<uint64_t>(receipt.failedIndex + 1) << 32) | receipt.completed;
 }
 
 static std::optional<Guid128> readHashId(const u8* data) {
@@ -259,10 +264,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_write_units_v1(uint32_t display, uint
 // An explicit pivot needs one bit regardless of its value.
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owner_fields_v2(uint8_t* data, uint32_t bytes, uint32_t count) {
     constexpr uint32_t stride = 12;
-    if (!data || !count || count > 4096) return 0;
+    if (!data || !count || count > (UINT32_MAX - 7u) / stride) return 0;
     uint32_t cursor = (count * stride + 7u) & ~7u;
     constexpr uint32_t width = 12u * sizeof(f64);
-    if (bytes < cursor || bytes > cursor + count * width || !validInputBytes(data, bytes)) return 0;
+    if (bytes < cursor || bytes > cursor + u64(count) * width || !validInputBytes(data, bytes)) return 0;
     for (uint32_t i = 0; i < count; ++i) {
         const auto* row = data + i * stride;
         const auto present = row[2];
@@ -319,13 +324,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owners_v1(uint8_t* data, uint32_t byt
 
 // Positive counts retire an Undo prefix, negative counts retire Redo.
 // Zero keeps both. INT32_MIN refuses a cut through a protected transfer.
-FRAME_WASM_EXPORT int32_t frame_wasm_history_cut_v1(uint32_t undo, uint32_t redo,
-        uint32_t keepUndo, uint32_t keepRedo, uint32_t steps, double bytes, double limit) {
+FRAME_WASM_EXPORT int32_t frame_wasm_history_cut_v2(uint32_t undo, uint32_t redo,
+        uint32_t keepUndo, uint32_t keepRedo, double bytes, double limit) {
     const auto size = [](double n) {
         return n >= 0 && n <= 9007199254740991. && n == std::trunc(n);
     };
     if (undo > INT32_MAX || redo > INT32_MAX || !size(bytes) || !size(limit)) return INT32_MIN;
-    const auto cut = editor::historyCut({undo, keepUndo}, {redo, keepRedo}, steps,
+    const auto cut = editor::historyCut({undo, keepUndo}, {redo, keepRedo},
                                         static_cast<uint64_t>(bytes), static_cast<uint64_t>(limit));
     using enum editor::HistoryAction;
     if (cut.action == Blocked) return INT32_MIN;
@@ -399,8 +404,8 @@ FRAME_WASM_EXPORT double frame_wasm_journal_v1(u32 command, double value, u32 ba
         return static_cast<double>(reinterpret_cast<uintptr_t>(historyReply.data()));
     }
     case Begin:
-        // The host already accounts for its resources and temporary holds.
-        return id && id <= 1000 && journal.begin(static_cast<size_t>(id), UINT64_MAX, 0) ? 1 : -1;
+        // Only writes add history. Do not reserve from an untrusted call count.
+        return id && id <= UINT32_MAX && journal.begin(0, UINT64_MAX, 0) ? 1 : -1;
     case Commit: {
         if (!journal.prepareCommit(0, 0)) return -1;
         const auto count = journal.pending().size();
@@ -470,9 +475,10 @@ FRAME_WASM_EXPORT double frame_wasm_journal_v1(u32 command, double value, u32 ba
 
 // One UTF-8 span of (kind, byte length, text) tokens per batch. Only the
 // command names, aliases and references cross this boundary, never a scene.
-// On success each reference length holds its source and ASCII root length.
+// Reference headers have one extra word. On success the two words hold
+// the earlier command index and ASCII root length.
 // Discard the span on error as earlier references may already be bound.
-FRAME_WASM_EXPORT const char* frame_wasm_batch_plan_v2(char* data, uint32_t size, uint32_t atomic) {
+FRAME_WASM_EXPORT const char* frame_wasm_batch_plan_v3(char* data, uint32_t size, uint32_t atomic) {
     constexpr auto bad = "Invalid batch token stream";
     if (atomic > 1 || !data || !size || !validInputBytes(data, size)) return bad;
     editor::BatchSymbols symbols;
@@ -483,19 +489,20 @@ FRAME_WASM_EXPORT const char* frame_wasm_batch_plan_v2(char* data, uint32_t size
         const auto kind = static_cast<editor::Token>(data[0]);
         uint32_t length;
         std::memcpy(&length, data + 1, 4);
-        if (length > size - 5) return bad;
+        const uint32_t header = kind == editor::Token::Reference ? 9 : 5;
+        if (size < header || length > size - header) return bad;
         if (kind == editor::Token::Alias && !aliasAllowed) return bad;
         aliasAllowed = kind == editor::Token::Command;
-        if (aliasAllowed && ++index > 1000) return bad;
+        if (aliasAllowed) ++index;
         if (!index) return bad;
         editor::BatchBinding binding{};
-        if (const auto* err = symbols.validate(kind, {data + 5, length}, index - 1, atomic != 0, &binding)) return err;
+        if (const auto* err = symbols.validate(kind, {data + header, length}, index - 1, atomic != 0, &binding)) return err;
         if (kind == editor::Token::Reference) {
-            static_assert(sizeof(binding) == sizeof(length));
+            static_assert(sizeof(binding) == 2 * sizeof(length));
             std::memcpy(data + 1, &binding, sizeof(binding));
         }
-        size -= 5 + length;
-        data += 5 + length;
+        size -= header + length;
+        data += header + length;
     }
     return nullptr;
 }
@@ -515,6 +522,62 @@ bool positionSpan(double* words, size_t count) {
     return words && !(reinterpret_cast<uintptr_t>(words) % alignof(double)) &&
            validInputBytes(words, count * sizeof(double));
 }
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_infinite_light_v1(double* output, uint32_t count) {
+    if (!positionSpan(output, 12)) return 0;
+    const auto packed = infiniteLightFrame(count).packedAffine();
+    std::memcpy(output, packed.data(), sizeof(packed));
+    return 1;
+}
+
+// Read-only StudioLobe rows for the renderer. Each row is eight Float64s.
+FRAME_WASM_EXPORT const StudioLobe* frame_wasm_studio_fill_v1(uint32_t occupied) {
+    const auto rows = studioFillLights(occupied);
+    return rows.empty() ? nullptr : rows.data();
+}
+
+// Each seven-word row starts as [percent, kelvin, degrees] and returns
+// linear RGB, raster energy and sharpness, path tracer half angle and flux.
+FRAME_WASM_EXPORT uint32_t frame_wasm_light_profiles_v1(double* rows, uint32_t count) {
+    if (count > UINT32_MAX / 7 / sizeof(double) || !positionSpan(rows, count * 7)) return 0;
+    for (u32 i = 0; i < count; ++i, rows += 7) {
+        const auto color = lightTemperature(rows[1]);
+        const auto p = projectLight(rows[0] / 100., rows[2]);
+        rows[0] = color.x; rows[1] = color.y; rows[2] = color.z;
+        rows[3] = p.energy; rows[4] = p.sharpness; rows[5] = p.halfAngle; rows[6] = p.flux;
+    }
+    return 1;
+}
+
+// Four bounds followed by x,y pairs, rewritten in place. The host
+// supplies backing-store coordinates after applying its CSS transform.
+FRAME_WASM_EXPORT uint32_t frame_wasm_pixel_plan_v1(double* words, uint32_t count, uint32_t w, uint32_t h, uint32_t uv) {
+    if (uv > 1 || count > (UINT32_MAX / sizeof(double) - 4) / 2 || !positionSpan(words, 4 + 2 * count)) return 0;
+    editor::PixelPlan plan{w,h};
+    for (u32 i = 0; i < count; ++i) {
+        auto* point = words + 4 + 2 * i;
+        u32 x, y;
+        if (!plan.place(point[0], point[1], uv != 0, x, y)) return 0;
+        point[0] = x;
+        point[1] = y;
+    }
+    words[0] = plan.left;
+    words[1] = plan.top;
+    words[2] = plan.right;
+    words[3] = plan.bottom;
+    return 1;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_place_spline_v1(double* words, uint32_t view, uint32_t drawing) {
+    constexpr ViewKind views[]{ViewKind::Perspective, ViewKind::Top, ViewKind::Right, ViewKind::Front};
+    if (!positionSpan(words, 24) || view >= std::size(views) || drawing > 1) return 0;
+    const auto plane = drawing ? positionFrame(words) : Mat4d{};
+    editor::SplinePlacement placed{};
+    if (!editor::placeSpline(views[view], placed, drawing ? &plane : nullptr)) return 0;
+    std::memcpy(words, placed.local.packedAffine().data(), 12 * sizeof(double));
+    std::memcpy(words + 12, placed.pivot.packedAffine().data(), 12 * sizeof(double));
+    return 1;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_position_v1(double* words, uint32_t axis, double value, uint32_t objectSpace) {
@@ -583,14 +646,7 @@ FRAME_WASM_EXPORT int32_t frame_wasm_numeric_scrub_step_v1(void* abiPtr) {
 }
 
 FRAME_WASM_EXPORT int32_t frame_wasm_field_validate_text_v1(uint32_t kind, const uint16_t* ptr, uint32_t utf16Len) {
-    size_t maxLen = 0u;
-    switch (kind) {
-        case 0u: maxLen = editor::fields::kMaxNativeNameUtf16; break;
-        case 1u: maxLen = editor::fields::kMaxFieldNameUtf16; break;
-        case 2u: maxLen = editor::fields::kMaxParamStringUtf16; break;
-        default: return 0;
-    }
-    if (utf16Len > maxLen) return 0;
+    if (kind > 2 || utf16Len > UINT32_MAX / sizeof(uint16_t)) return 0;
     if (utf16Len > 0u) {
         if (!ptr || (reinterpret_cast<uintptr_t>(ptr) % alignof(uint16_t)) != 0u ||
             !validInputBytes(ptr, static_cast<size_t>(utf16Len) * sizeof(uint16_t))) {
@@ -620,10 +676,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_field_validate_number_v1(uint32_t flags, d
                                                        (flags & kFieldIsInteger) != 0, value));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_field_response_v1(uint32_t bytes, uint32_t values, uint32_t depth) {
-    return static_cast<uint32_t>(editor::fields::validateResponse(bytes, values, depth));
-}
-
 FRAME_WASM_EXPORT uint32_t frame_wasm_field_write_preflight_v1(const void* rowsPtr,
                                                                uint32_t count,
                                                                uint32_t* outFailedIndex) {
@@ -633,7 +685,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_field_write_preflight_v1(const void* rowsP
                            !validInputBytes(outFailedIndex, sizeof(uint32_t)))) {
         return static_cast<uint32_t>(editor::fields::FieldStatus::InvalidArgument);
     }
-    if (count == 0u || count > editor::fields::kMaxBatchRequests) {
+    if (count == 0u || count > UINT32_MAX / sizeof(Row)) {
         if (outFailedIndex) *outFailedIndex = 0u;
         return static_cast<uint32_t>(editor::fields::FieldStatus::BatchLimitExceeded);
     }
@@ -671,10 +723,6 @@ FRAME_WASM_EXPORT const char* frame_wasm_author_reference_status_v1(uint32_t bit
 
 FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_v1(uint32_t mode, const uint8_t* fvPtr, uint32_t fvLen) {
     setLastError("");
-    if (fvLen > editor::author::kMaxAuthorBytes) {
-        setLastError("Author data exceeds encoded limit");
-        return 0;
-    }
     if (fvLen > 0u && (!fvPtr || !validInputBytes(fvPtr, fvLen))) {
         setLastError("Invalid author data buffer");
         return 0;
@@ -700,25 +748,6 @@ FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_v1(uint32_t mode, const uin
     return 1;
 }
 
-namespace {
-
-u32 authorReplayLimit(const hash::FrameValue& req) {
-    const auto* value = req.findKey("replayLimit");
-    if (!value || value->kind == hash::FrameValue::Kind::Undefined) return kInvalidU32;
-    return value->kind == hash::FrameValue::Kind::Int && value->intVal >= 0 && value->intVal < kInvalidU32
-        ? static_cast<u32>(value->intVal) : 0u;
-}
-
-void writeReplayLimit(hash::FrameValue& res, u32 limit) {
-    if (limit == kInvalidU32) return;
-    hash::FrameValue v{};
-    v.kind = hash::FrameValue::Kind::Int;
-    v.intVal = limit;
-    res.objectVal.emplace_back("replayLimit", std::move(v));
-}
-
-} // namespace
-
 FRAME_WASM_EXPORT const char* frame_wasm_doc_status_v1(uint32_t valid, uint32_t owners) {
     return valid <= 1 ? doc::referenceStatus(valid != 0, owners) : nullptr;
 }
@@ -729,7 +758,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_v1(uint32_t op, const uint16_t* data, 
         uint32_t argLength, uint32_t start, uint32_t end, uint32_t inserted) {
     setLastError("");
     if (op > 3 || !data || (reinterpret_cast<uintptr_t>(data) & 1u) ||
-        length > doc::limit || argLength > doc::limit ||
+        static_cast<u64>(length) + argLength > UINT32_MAX / sizeof(u16) ||
         !validInputBytes(data, (length + argLength) * sizeof(u16))) {
         setLastError("Invalid documentation input");
         return 0;
@@ -749,13 +778,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_v1(uint32_t op, const uint16_t* data, 
             return 0;
         }
         const auto matches = doc::search(text, arg);
-        word(matches.truncated);
-        for (const u32 offset : matches.starts) word(offset);
+        if (matches.size() >= UINT32_MAX / sizeof(u32)) {
+            setLastError("Search results exceed the WASM address space");
+            return 0;
+        }
+        word(0); // No truncation.
+        for (const u32 offset : matches) word(offset);
     } else if (op == 2) {
         for (const auto& ref : doc::references(text)) {
-            word(ref.line);
-            word(ref.start);
-            word(ref.end);
+            word(static_cast<u32>(ref.line));
+            word(static_cast<u32>(ref.start));
+            word(static_cast<u32>(ref.end));
             word(ref.id.has_value());
         }
     } else {
@@ -767,7 +800,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_v1(uint32_t op, const uint16_t* data, 
         const auto prefix = policy == doc::Append::Join ? doc::divider : std::string_view{};
         word(static_cast<u32>(prefix.size()));
         for (const char c : prefix) word(static_cast<u8>(c));
-        for (const auto& ref : doc::references(text)) if (ref.id) word(ref.start);
+        for (const auto& ref : doc::references(text)) if (ref.id) word(static_cast<u32>(ref.start));
     }
     return storeBytesResult(std::move(out));
 }
@@ -795,14 +828,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
         }
         return packFv(res);
     };
-    auto okObj = [&](bool hasVal, hash::FrameValue val, u32 limit = kInvalidU32) -> uint32_t {
+    auto okObj = [&](bool hasVal, hash::FrameValue val) -> uint32_t {
         hash::FrameValue res{};
         res.kind = hash::FrameValue::Kind::Object;
         hash::FrameValue okV{}; okV.kind = hash::FrameValue::Kind::Bool; okV.boolVal = true;
         hash::FrameValue hvV{}; hvV.kind = hash::FrameValue::Kind::Bool; hvV.boolVal = hasVal;
         res.objectVal.emplace_back("ok", std::move(okV));
         res.objectVal.emplace_back("hasValue", std::move(hvV));
-        writeReplayLimit(res, limit);
         if (hasVal) res.objectVal.emplace_back("value", std::move(val));
         return packFv(res);
     };
@@ -848,11 +880,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_transform_v1(uint32_t mode, const u
         const auto rootMap = readMapPairs(req.findKey("rootMap"));
         bool hasOut = false;
         hash::FrameValue out{};
-        u32 limit = authorReplayLimit(req);
         const auto status = editor::author::mergeAuthorEnvelopes(req.findKeyMut("current"), req.findKeyMut("incoming"),
-                                                                 ownerMap, rootMap, hasOut, out, err, limit);
+                                                                 ownerMap, rootMap, hasOut, out, err);
         if (status != editor::author::AuthorStatus::Ok) return failObj(err, editor::author::statusErrorCode(status));
-        return okObj(hasOut, std::move(out), limit);
+        return okObj(hasOut, std::move(out));
     }
     if (mode == 2u) {
         const auto* root = req.findKey("root");
@@ -889,7 +920,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
         res.objectVal.emplace_back("error", std::move(erV));
         res.objectVal.emplace_back("changed", std::move(chV));
         if (plan.changed) {
-            writeReplayLimit(res, plan.replayLimit);
             res.objectVal.emplace_back("next", std::move(plan.nextEnvelope));
         }
         std::vector<uint8_t> out;
@@ -947,7 +977,28 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_plan_replace_v1(const uint8_t* fvPt
         return packResult(std::move(failPlan));
     }
     return packResult(editor::author::planAuthorReplace(
-        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, std::move(*recs), authorReplayLimit(req)));
+        *prev, allocatedIds, curEp->strVal, expEp->strVal, expectedRev, std::move(*recs)));
+}
+
+// One span per occurrence, with offsets into a shared Float32 point table.
+// Replace the first row with the result only after reading every span.
+FRAME_WASM_EXPORT u32 frame_wasm_measure_points_v1(void* data, u32 count, u32 points) {
+    struct Span { Mat4d frame; u32 first, size; };
+    static_assert(sizeof(Span) == 136 && sizeof(Vec3f) == 12 && sizeof(editor::PointBounds) == 48);
+    const u64 bytes = u64(count) * sizeof(Span) + u64(points) * sizeof(Vec3f);
+    if (!data || !count || !points || bytes > UINT32_MAX || uintptr_t(data) % alignof(Span) ||
+        !validInputBytes(data, size_t(bytes))) return 0;
+    const auto* rows = static_cast<const Span*>(data);
+    const auto* xyz = reinterpret_cast<const Vec3f*>(rows + count);
+    editor::PointBounds result;
+    for (u32 i = 0; i < count; ++i) {
+        const auto& row = rows[i];
+        if (row.first > points || row.size > points - row.first) return 0;
+        result.addPoints(row.frame, {xyz + row.first, row.size});
+    }
+    if (result.empty()) return 0;
+    std::memcpy(data, &result, sizeof(result));
+    return 1;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_inspect_groups_v1(editor::InspectionRow* rows, uint32_t count) {
@@ -1166,6 +1217,127 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_selection_v1(Guid128* record, uint32
     return count ? primary + 1 : UINT32_MAX;
 }
 
+// Float32 positions, Uint32 triangle indices and optional patch edge pairs.
+// The response contains six counts, two Float64 measurements, then the
+// boundary, non-manifold, crease and degenerate lists in encounter order.
+FRAME_WASM_EXPORT u32 frame_wasm_mesh_topology_v1(const Vec3f* points, u32 vertices, u32 corners,
+                                                  u32 hardWords, f64 angle, u32 patch) {
+    static_assert(sizeof(Vec3f) == 12 && sizeof(geometry::Topology::Crease) == 24);
+    const u64 words = u64{vertices} * 3 + corners + hardWords;
+    if (!points || reinterpret_cast<uintptr_t>(points) % alignof(u32) || corners % 3 || hardWords % 2 ||
+        patch > 1 || (!patch && hardWords) || !(angle >= 0 && angle <= 180) ||
+        words > UINT32_MAX / 4 || !validInputBytes(points, words * 4)) return 0;
+    const auto* ids = reinterpret_cast<const u32*>(points + vertices);
+    for (u32 i = 0; i < corners + hardWords; ++i) if (ids[i] >= vertices) return 0;
+    std::optional<std::span<const u32>> hard;
+    if (patch) hard.emplace(ids + corners, hardWords);
+    const auto t = geometry::inspectTopology({points, vertices}, {ids, corners}, angle, hard, true);
+    const u32 counts[] = {t.uniqueVertices, t.edges, t.orientationWarnings, static_cast<u32>(t.boundary.size()),
+                          static_cast<u32>(t.nonmanifold.size()), static_cast<u32>(t.creases.size())};
+    const f64 measures[] = {t.maxAngle, t.signedVolume};
+    const u64 size = sizeof(counts) + sizeof(measures) + u64{8} * (t.boundary.size() + t.nonmanifold.size())
+                   + u64{24} * t.creases.size() + u64{4} * t.degenerate.size();
+    if (size > UINT32_MAX) return 0;
+    std::vector<u8> out;
+    out.reserve(static_cast<size_t>(size));
+    auto append = [&](const auto& list) {
+        const auto bytes = std::as_bytes(std::span{list});
+        if (bytes.empty()) return;
+        const auto* ptr = reinterpret_cast<const u8*>(bytes.data());
+        out.insert(out.end(), ptr, ptr + bytes.size());
+    };
+    append(counts); append(measures);
+    append(t.boundary); append(t.nonmanifold); append(t.creases); append(t.degenerate);
+    return storeBytesResult(std::move(out));
+}
+
+// The first roots rows are direct children. Remaining rows are referenced
+// owners and group members. Return ordered occurrence paths, never cages.
+FRAME_WASM_EXPORT u32 frame_wasm_profile_paths_v1(const u32* data, u32 count, u32 edges, u32 roots, u32 patch) {
+    using Node = editor::ProfileNode;
+    const u64 words = u64{count} * 3 + edges;
+    if (!data || reinterpret_cast<uintptr_t>(data) % alignof(u32) || roots > count || patch > 1 ||
+        words > UINT32_MAX / sizeof(u32) || !validInputBytes(data, words * sizeof(u32))) return 0;
+    const std::span<const u32> members{data + count * 3, edges};
+    for (auto slot : members) if (slot >= count) return 0;
+    for (u32 i = 0; i < count; ++i) {
+        const auto* p = data + i * 3;
+        if (p[0] > Node::Group || (p[0] == Node::Instance && p[1] >= count) ||
+            (p[0] == Node::Group && (p[1] > edges || p[2] > edges - p[1]))) return 0;
+    }
+    auto read = [&](u32 i) -> Node {
+        const auto* p = data + i * 3;
+        const auto kind = static_cast<Node::Kind>(p[0]);
+        if (kind == Node::Instance) return {kind, p[1]};
+        if (kind == Node::Group) return {kind, kInvalidU32, members.subspan(p[1], p[2])};
+        return {kind};
+    };
+    std::vector<u8> bytes;
+    auto append = [&](u32 value) {
+        const auto offset = bytes.size();
+        bytes.resize(offset + sizeof(value));
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    };
+    for (u32 i = 0; i < roots; ++i) {
+        if (!editor::visitProfiles(i, patch != 0, read, [&](std::span<const u32> path) {
+            for (u32 slot : path) if (data[slot * 3] == Node::Instance) append(slot);
+            append(path.back());
+        })) {
+            setLastError("Instance/generator dependency cycle");
+            return 0;
+        }
+    }
+    return storeBytesResult(std::move(bytes));
+}
+
+FRAME_WASM_EXPORT u32 frame_wasm_selection_roots_v1(u32* parents, u32 count, u32 selected) {
+    if (!selected) return 0;
+    const u64 bytes = u64(count) * 5 + u64(selected) * 4;
+    if (!parents || selected > count || bytes > UINT32_MAX || reinterpret_cast<uintptr_t>(parents) % alignof(u32) ||
+        !validInputBytes(parents, u32(bytes))) return kInvalidU32;
+    std::span<u32> ids(parents + count, selected);
+    std::span<u8> marks(reinterpret_cast<u8*>(ids.data() + selected), count);
+    for (u32 i = 0; i < count; ++i) {
+        if (parents[i] != kInvalidU32 && parents[i] >= count) return kInvalidU32;
+        if (i < selected) ids[i] = i;
+        marks[i] = 0;
+    }
+    return u32(editor::compactRoots(ids, marks, [](u32 i) { return i; }, [&](u32 i) { return parents[i]; }));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_browser_rows_v1(editor::BrowserNode* nodes, uint32_t count) {
+    static_assert(sizeof(editor::BrowserNode) == 20 && sizeof(editor::BrowserRow) == 12);
+    constexpr uint32_t stride = sizeof(editor::BrowserNode) + sizeof(editor::BrowserRow);
+    if (!count) return 0;
+    if (!nodes || count > UINT32_MAX / stride || reinterpret_cast<uintptr_t>(nodes) % alignof(editor::BrowserNode) ||
+        !validInputBytes(nodes, count * stride)) return UINT32_MAX;
+    return editor::projectBrowser({nodes, count}, {reinterpret_cast<editor::BrowserRow*>(nodes + count), count});
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_parts_v1(clearance::PartRow* rows, u32 count) {
+    static_assert(sizeof(clearance::PartRow) == 16);
+    return count && rows && count <= UINT32_MAX / sizeof(*rows) &&
+        !(reinterpret_cast<uintptr_t>(rows) % alignof(u32)) && validInputBytes(rows, count * sizeof(*rows)) &&
+        clearance::groupParts({rows, count});
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_visibility_v1(editor::VisibilityRow* rows, u32 count) {
+    return count && rows && count <= UINT32_MAX / sizeof(*rows) &&
+        !(reinterpret_cast<uintptr_t>(rows) % alignof(u32)) && validInputBytes(rows, count * sizeof(*rows)) &&
+        editor::projectVisibility({rows, count});
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_properties_v1(editor::property::PropertyWrite<u32>* rows, u32 count) {
+    if (!count || !rows || count > UINT32_MAX / sizeof(*rows) ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(u32) || !validInputBytes(rows, count * sizeof(*rows))) return 0;
+    editor::property::projectProperties<u32>({rows, count});
+    return 1;
+}
+
+FRAME_WASM_EXPORT double frame_wasm_reveal_row_v1(double scroll, double extent, double top, double height) {
+    return editor::revealRow(scroll, extent, top, height);
+}
+
 // Input is a slot and an order key per row. The count and sorted slots
 // are the result. Reuse the first scratch key for the primary slot.
 static uint32_t selectRows(editor::SelectionRow* rows, uint32_t count, bool toggle) {
@@ -1260,119 +1432,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_place_hierarchy_v1(editor::HierarchyRow* r
 namespace {
 
 
-// Exact Web-parity restorePredict supporting optional checkFinite (bit0), trackMax (bit1), hasMaxExclusive (bit2)
-bool restorePredictWebParity(std::span<const u8> encoded, uint32_t recordType,
-                             uint32_t valFlags, uint32_t maxExclusive,
-                             std::vector<u8>& out, int64_t* outMax, std::string& err) {
-    out.clear();
-    if (encoded.size() < 4) { err = "Truncated HASH prediction"; return false; }
-    uint32_t n = 0;
-    std::memcpy(&n, encoded.data(), 4);
-    if (n > (std::numeric_limits<size_t>::max() - 4u) / 4u) {
-        err = "HASH prediction exceeds addressable storage";
+bool decodePrediction(std::span<const u8> encoded, uint32_t type, uint32_t flags,
+                      uint32_t maxExclusive, std::vector<u8>& out, int64_t* maximum, std::string& error) {
+    if (type > UINT16_MAX) return false;
+    hash::PredictionChecks checks;
+    checks.finite = (flags & 1u) != 0;
+    if (flags & 4u) checks.maxExclusive = maxExclusive;
+    i64 high = -1;
+    if ((flags & 2u) && maximum) checks.maximum = &high;
+    if (!hash::restorePredict(encoded, static_cast<hash::RecordType>(type), out, &error, checks)) {
+        if (error == "Non-finite Float32 in HASH geometry") error = "Invalid HASH geometry";
         return false;
     }
-
-    if (recordType == 5u) { // Float32
-        if (encoded.size() != 4u + static_cast<size_t>(n) * 4u) {
-            err = "Invalid HASH Float32 prediction length";
-            return false;
-        }
-        out.resize(static_cast<size_t>(n) * 4u);
-        const size_t o0 = 4, o1 = 4 + n, o2 = 4 + n * 2, o3 = 4 + n * 3;
-        const bool checkFinite = (valFlags & 1u) != 0u;
-        uint32_t p0 = 0, p1 = 0, p2 = 0;
-        uint32_t nonFinite = 0;
-        uint32_t* dst = reinterpret_cast<uint32_t*>(out.data());
-        uint32_t i = 0;
-        const uint32_t limit = n >= 2u ? (n - 2u) : 0u;
-        for (; i < limit; i += 3u) {
-            p0 ^= static_cast<uint32_t>(encoded[o0 + i]) |
-                  (static_cast<uint32_t>(encoded[o1 + i]) << 8) |
-                  (static_cast<uint32_t>(encoded[o2 + i]) << 16) |
-                  (static_cast<uint32_t>(encoded[o3 + i]) << 24);
-            p1 ^= static_cast<uint32_t>(encoded[o0 + i + 1]) |
-                  (static_cast<uint32_t>(encoded[o1 + i + 1]) << 8) |
-                  (static_cast<uint32_t>(encoded[o2 + i + 1]) << 16) |
-                  (static_cast<uint32_t>(encoded[o3 + i + 1]) << 24);
-            p2 ^= static_cast<uint32_t>(encoded[o0 + i + 2]) |
-                  (static_cast<uint32_t>(encoded[o1 + i + 2]) << 8) |
-                  (static_cast<uint32_t>(encoded[o2 + i + 2]) << 16) |
-                  (static_cast<uint32_t>(encoded[o3 + i + 2]) << 24);
-            dst[i] = p0; dst[i + 1] = p1; dst[i + 2] = p2;
-            if (checkFinite) {
-                nonFinite |= static_cast<uint32_t>(((p0 & 0x7F800000u) == 0x7F800000u) |
-                                                   ((p1 & 0x7F800000u) == 0x7F800000u) |
-                                                   ((p2 & 0x7F800000u) == 0x7F800000u));
-            }
-        }
-        uint32_t prev[3] = {p0, p1, p2};
-        for (; i < n; ++i) {
-            const uint32_t a = i % 3u;
-            const uint32_t w = prev[a] ^ (static_cast<uint32_t>(encoded[o0 + i]) |
-                                          (static_cast<uint32_t>(encoded[o1 + i]) << 8) |
-                                          (static_cast<uint32_t>(encoded[o2 + i]) << 16) |
-                                          (static_cast<uint32_t>(encoded[o3 + i]) << 24));
-            prev[a] = w;
-            dst[i] = w;
-            if (checkFinite && (w & 0x7F800000u) == 0x7F800000u) nonFinite = 1u;
-        }
-        if (nonFinite) { err = "Invalid HASH geometry"; return false; }
-        return true;
-    }
-
-    if (recordType == 3u) { // Uint32
-        if (n > encoded.size() - 4u) { err = "Truncated HASH integer prediction"; return false; }
-        out.resize(static_cast<size_t>(n) * 4u);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(out.data());
-        const bool trackMax = (valFlags & 2u) != 0u;
-        const bool hasCap   = (valFlags & 4u) != 0u;
-        size_t at = 4u;
-        const size_t len = encoded.size();
-        uint32_t lastAnchor = 0, anchor = 0, phase = 0, maxV = 0, bad = 0;
-        for (uint32_t i = 0; i < n; ++i) {
-            if (at >= len) { err = "Truncated HASH integer prediction"; return false; }
-            uint32_t b = encoded[at++];
-            uint32_t z = b;
-            if (b >= 128u) {
-                if (at >= len) { err = "Truncated HASH integer prediction"; return false; }
-                const uint32_t b1 = encoded[at++];
-                if (b1 < 128u) {
-                    if (b1 == 0u) { err = "Noncanonical HASH integer prediction"; return false; }
-                    z = (b & 127u) | (b1 << 7);
-                } else {
-                    z = (b & 127u) | ((b1 & 127u) << 7);
-                    bool done = false;
-                    for (uint32_t k = 2u; k < 5u; ++k) {
-                        if (at >= len) { err = "Truncated HASH integer prediction"; return false; }
-                        const uint32_t bk = encoded[at++];
-                        if (k == 4u && (bk & 0xF0u)) { err = "HASH integer prediction overflow"; return false; }
-                        z |= (bk & 127u) << (k * 7u);
-                        if (bk < 128u) {
-                            if (bk == 0u) { err = "Noncanonical HASH integer prediction"; return false; }
-                            done = true;
-                            break;
-                        }
-                    }
-                    if (!done) { err = "Invalid HASH integer prediction"; return false; }
-                }
-            }
-            const uint32_t word = (phase ? anchor : lastAnchor) + ((z >> 1) ^ (~(z & 1u) + 1u));
-            dst[i] = word;
-            if (trackMax && word > maxV) maxV = word;
-            if (hasCap && word >= maxExclusive) bad = 1u;
-            if (phase == 0u) { anchor = lastAnchor = word; phase = 1u; }
-            else if (phase == 1u) phase = 2u;
-            else phase = 0u;
-        }
-        if (at != len) { err = "Trailing HASH integer prediction"; return false; }
-        if (bad) { err = "Invalid HASH geometry"; return false; }
-        if (trackMax && outMax) *outMax = n ? static_cast<int64_t>(maxV) : -1;
-        return true;
-    }
-
-    err = "Unsupported HASH prediction type";
-    return false;
+    if (checks.maximum) std::memcpy(maximum, &high, sizeof(high));
+    return true;
 }
 
 } // namespace
@@ -1420,7 +1493,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_restore_predict(
     }
     std::vector<u8> out;
     std::string err;
-    if (!restorePredictWebParity(std::span<const u8>(encPtr, encLen), recordType, valFlags, maxExclusive, out, outMaxPtr, err)) {
+    if (!decodePrediction(std::span<const u8>(encPtr, encLen), recordType, valFlags, maxExclusive, out, outMaxPtr, err)) {
         setLastError(err.empty() ? "HASH prediction restore failed" : err);
         return 0u;
     }
@@ -1470,7 +1543,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_decode_block(
                 setLastError("HASH decoded record limit"); return 0u;
             }
         }
-        if (!restorePredictWebParity(stage, recordType, valFlags, maxExclusive, out, outMaxPtr, err)) {
+        if (!decodePrediction(stage, recordType, valFlags, maxExclusive, out, outMaxPtr, err)) {
             setLastError(err.empty() ? "HASH prediction restore failed" : err);
             return 0u;
         }

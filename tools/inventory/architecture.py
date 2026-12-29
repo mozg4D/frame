@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from contracts import WEB, locate
+from contracts import APP, WEB, locate
 
 
 # A row names only the algorithm with a single implementation. The surrounding
@@ -15,6 +15,8 @@ DECISIONS = {
     'portable single-root position': 'position',
     'portable rescale': 'rescale',
     'portable numeric scrub': 'numericScrub',
+    'portable numeric expression': 'numericExpression',
+    'Evaluated camera horizon': 'cameraOrientation',
     'Point projection': 'pointProjection',
     'portable camera dependencies': 'parentAssignment',
     'portable transfer camera and channel references': 'parentAssignment',
@@ -34,6 +36,8 @@ DECISIONS = {
     'portable tangent edits': 'tangentEdit',
     'portable tangent transport': 'tangentCarry',
     'portable oriented boundary check': 'splineBoundary',
+    'portable spline cage resolution': 'splineResolver',
+    'portable spline quad classification': 'splineClassification',
     'portable object selection and focus': 'selection',
     'portable Browser row order': 'rowOrder',
     'portable motion slot restoration': 'rowOrder',
@@ -48,6 +52,8 @@ DECISIONS = {
     'portable Instance source patch': 'instanceSource',
     'portable Instance binding replay': 'instanceBinding',
     'portable group hierarchy edits': 'ungroup',
+    'portable group frame placement': 'hierarchyPlacement',
+    'portable generator frame placement': 'hierarchyPlacement',
     'portable parent assignment': 'parentAssignment',
     'portable replica dependencies': 'replicaLinks',
     'portable command input validation': 'commandValidation',
@@ -60,7 +66,7 @@ DECISIONS = {
     'portable mesh clearance': 'meshClearance',
     'portable Radiance decoder': 'radiance',
     'portable fields contract': 'fieldsContract',
-    'portable field response budget': 'fieldsContract',
+    'portable field validation': 'fieldsContract',
     'portable numeric parameter validation': 'fieldsContract',
     'portable authorData contract': 'authorContract',
     'portable author reference status': 'authorContract',
@@ -69,6 +75,7 @@ DECISIONS = {
     'portable Scene Doc replacement guard': 'docEdit',
     'portable Scene Doc reference scanner': 'docRefs',
     'portable Scene Doc reference status': 'docStatus',
+    'portable FrameValue wire rules': 'valueWire',
     'portable transaction journal': 'transactionJournal',
     'portable history retention': 'historyCut',
     'portable Scene Doc append policy': 'docAppend',
@@ -79,16 +86,17 @@ COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
 PARTIAL = {
     'scene.duplicate': 'host copy payload installation and history',
     'Spline control drag': 'host input, mesh updates and settlement',
+    'Spline surfaces': 'host patch scheduling and material publication',
     'animation.seek': 'host timeline mutation and evaluation order',
     'animation.trajectory': 'host motion path assembly and key selection',
-    'animation.sampleTransforms': 'host timed constraints and reply shape',
+    'animation.sampleTransforms': 'host timed graph bindings and legacy desktop reply',
     'render.start': 'host environment selection and texture publication',
     'render.export': 'host environment selection and texture publication',
-    'measure.gap': 'host mesh collection and directional projection',
+    'measure.gap': 'host surface collection',
     'curves.inspect': 'host axis choices, Time mode and rendering',
     'api.batch': 'host result traversal, command execution and payload replay',
     'Cursor zoom': 'host input, depth sampling and publication',
-    'Spline Split': 'host split insertion and history',
+    'Spline Split': 'host reference binding and history',
     'Spline copy': 'host spline identity allocation and history',
     'spline.lineCut': 'host cut visibility and publication',
     'spline.tangents': 'host tangent selection and publication',
@@ -100,16 +108,16 @@ PARTIAL = {
     'docs.replace': 'host document versions and publication',
     'authorData.replace': 'host author publication and replay',
     'fields.write': 'host field classification and publication',
-    'fields.read': 'host descriptor construction and wire measurement',
-    'fields.list': 'host descriptor construction and wire measurement',
-    'fields.readBatch': 'host descriptor construction and wire measurement',
+    'fields.read': 'host descriptor construction',
+    'fields.list': 'host descriptor construction',
+    'fields.readBatch': 'host descriptor construction',
     'scene.group': 'group payloads and host restoration',
     'edit.history': 'host inverse payloads and resource accounting',
     'edit.copy': 'separate geometry capture and clipboard storage',
     'edit.paste': 'separate owner restoration and resource installation',
     'scene.merge': 'separate geometry, material and document publication',
     'scene.export': 'separate scene dependency discovery and HASH assembly',
-    'scene.create': 'separate constructors, input resolution and placement',
+    'scene.create': 'separate constructors, reference lookup and installation',
     'scene.update': 'separate metadata writers, asset resolution and history',
     'scene.convert': 'separate Instance materialization and generator conversion',
     'scene.connect': 'separate editable conversion, grouping and resource lifetimes',
@@ -117,12 +125,19 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4b', WEB, 'inputs.map(child => prepareParentChange(child,', 'One WASM parent solve per generator input'),
+    ('U4b', 'native/src/editor/scene_creation.cpp', 'd.local = scene.computeLiveWorldTransform(first)', 'Boolean origin inherited from the first operand'),
+    ('U4b', 'native/src/app_frame/main.cpp', 'appendValidatedSurfaceArgs', 'Second desktop Scene Control argument encoder'),
     ('U3bh', 'native/src/editor/command_bus.cpp', 'Parse optional analytic colliders JSON array', 'Physics collider command string scanning'),
     ('U3bh', 'native/src/editor/command_bus.cpp', 'Unterminated key in material.create params', 'Material command parameter text reader'),
     ('U3bh', 'native/src/app_frame/main.cpp', 'editor::CommandBus::getArg<std::string>(args, "points")', 'Two Windows point list parsers'),
     ('U3bh', 'native/src/app_frame/main.cpp', 'const auto* aRaw = editor::CommandBus::getArg<std::string>(args, "args")', 'Windows preformatted program arguments'),
     ('U3bh', WEB, 'function requestData(value,seen=new Set()', 'Sorted collaboration request clone'),
     ('U3bh', WEB, 'new TextEncoder().encode(JSON.stringify(result)).length>byteLimit', 'Program result string and UTF-8 buffer for sizing'),
+    ('U4b', WEB, 'JSON.stringify(n.tags)', 'Temporary recognition appearance equality through JSON'),
+    ('U4b', WEB, 'JSON.stringify([primaryVersion,', 'Internal linked-file version key through JSON'),
+    ('U4b', WEB, 'authoring.pluginRecords.length > 64', 'Fixed plugin record count during HASH decode'),
+    ('U4b', APP, 'scene.setSavedDisplayUnit(static_cast<u8>(editorUi.displayUnit()))', 'Overriding HASH units from a second UI state'),
     ('U3bh', WEB, 'const value = JSON.stringify(payload);', 'Collaboration receipt serialization for sizing'),
     ('U3bh', 'native/src/editor/frame_ai_json.hpp', 'struct JsonVal {', 'Separate external input DOM'),
     ('U3bh', 'native/src/editor/frame_ai_bridge.cpp', 'std::string jsonSerialize(const JsonVal& v)', 'Structured command argument text transport'),
@@ -414,12 +429,11 @@ def architecture(rows, links, sources, index):
             raise ValueError('Missing shared component for ' + operation)
         if reason.startswith('host ') and not any(r['operation'] == operation and r['route'] == reason for r in rows):
             raise ValueError('Missing host decision for ' + operation)
-    separate = {
-        'FrameValue wire codec': locate(sources, WEB, 'function encode(input,replacer,command=false){',
-                                        'function decode(input,reviver,stringsOnly=false){')
-            + locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue('),
-    }
+    separate = {}
     adapters = {
+        'FrameValue maps C++ containers and JS objects to the shared wire operations':
+            locate(sources, WEB, 'function createValues(){', 'function visit(value,key){', 'new constructors[kind]') +
+            locate(sources, 'core/frame_value.cpp', 'struct ValueReader {', 'auto writeValue ='),
         'WebGPU traverses explicit BVH nodes and DXR builds driver acceleration structures':
             locate(sources, WEB, 'function buildWasmBLAS(', 'globalThis.frameWasm.buildTLAS(', 'function makeBVHWorker(')
             + locate(sources, 'render/dxr_accel.cpp', 'BuildRaytracingAccelerationStructure(',
@@ -438,8 +452,8 @@ def architecture(rows, links, sources, index):
         'WebGPU device acquisition belongs to the browser': locate(sources, WEB, 'navigator.gpu.requestAdapter('),
         'The browser and desktop supply different file grants and paths': locate(sources, WEB, 'function pickerTarget(')
             + locate(sources, 'app_frame/main.cpp', 'case ui::EditorHostEvent::LinkExternalInstanceFile:'),
-        'JS must reject accessors before reading user values': locate(sources, WEB, 'function copyJson(input',
-                                                                  'Author data accessors and hidden properties'),
+        'JS must reject accessors before reading user values': locate(sources, WEB, 'function frameCopyJson(input',
+                                                                  'JSON accessors and hidden properties'),
         'The desktop owns the window and OS pointer messages': locate(sources, 'gpu/win32_window.cpp', 'PeekMessageW(', 'case WM_POINTERDOWN:'),
     }
     retired = {}
@@ -482,7 +496,10 @@ def architecture(rows, links, sources, index):
             status='partial', remaining=['Identity and row storage', 'Authoritative selection and mutation dispatch',
                                          'Clipboard and merge payloads', 'Normalized input',
                                          'Host command effects, dynamic values and result references']),
-        'FrameValue': dict(status='separate', remaining=['FrameValue wire codec']),
+        'FrameValue': dict(
+            status='partial', decisions=['portable FrameValue wire rules'],
+            owner='native/src/core/frame_value_wire.hpp',
+            remaining=['Host tree traversal, string interning, command key ordering and storage adapters']),
     }
     return dict(ownership=ownership, singleImplementation=shared, partial=PARTIAL, separate=separate, adapters=adapters,
                 removed=retired, sourceBytes=source_bytes(sources, index, links['units']))

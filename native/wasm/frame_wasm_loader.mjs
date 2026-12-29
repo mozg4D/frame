@@ -339,7 +339,7 @@ export async function loadFrameWasm(wasmSource) {
         const indices      = idxPtr  ? new Uint32Array(mem.buffer, idxPtr, triCount * 3).slice() : new Uint32Array(0);
         const triEdgeFlags = triEdgeFlagsPtr ? new Uint8Array(mem.buffer, triEdgeFlagsPtr, triCount).slice() : null;
         const triCellIds   = triCellIdsPtr ? new Uint32Array(mem.buffer, triCellIdsPtr, triCount).slice() : null;
-        const triMatIds    = triMatIdsPtr ? new Uint16Array(mem.buffer, triMatIdsPtr, triCount).slice() : null;
+        const triMatIds    = triMatIdsPtr ? new (flags & 16 ? Uint32Array : Uint16Array)(mem.buffer, triMatIdsPtr, triCount).slice() : null;
 
         return {
             vertexCount,
@@ -473,6 +473,8 @@ export async function loadFrameWasm(wasmSource) {
                 malloc: ex.frame_wasm_alloc,
                 free: ex.frame_wasm_free,
                 prepare: ex.frame_wasm_unite_prepare,
+                prepare_raster: ex.frame_wasm_unite_prepare_raster,
+                grid_fits: ex.frame_wasm_unite_admit_v1,
                 begin_surface: ex.frame_wasm_unite_begin_surface,
                 end_surface: ex.frame_wasm_unite_end_surface,
                 surface_counts: ex.frame_wasm_unite_surface_counts,
@@ -765,10 +767,10 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
-        packEnvF16Cdf(rgbaF32, width, height) {
-            const p = allocBytes(rgbaF32);
+        packEnvF16Cdf(rgbaF32, width, height, dome = 0) {
+            const p = dome ? 0 : allocBytes(rgbaF32);
             try {
-                const raw = takeBytesHandle(ex.frame_wasm_env_pack_f16_cdf(p, width >>> 0, height >>> 0));
+                const raw = takeBytesHandle(ex.frame_wasm_env_pack_f16_cdf(p, width >>> 0, height >>> 0, dome));
                 const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
                 const totalWeight = view.getFloat64(0, true);
                 const halfBytes = width * height * 8;
@@ -777,7 +779,7 @@ export async function loadFrameWasm(wasmSource) {
                 const cdf = new Float32Array(raw.buffer, raw.byteOffset + 8 + halfBytes, cdfFloats).slice();
                 return { totalWeight, half, cdf };
             } finally {
-                ex.frame_wasm_free(p);
+                if (p) ex.frame_wasm_free(p);
             }
         },
 
@@ -1271,8 +1273,9 @@ export async function loadFrameWasm(wasmSource) {
                     out.hasAnyCellIds = (fl & 8) !== 0;
                     out.materialPalette = palN ? new Uint32Array(raw.buffer, off, palN).slice() : new Uint32Array(0);
                     off += palN * 4;
-                    out.triMaterialIds = tmN ? new Uint16Array(raw.buffer, off, tmN).slice() : new Uint16Array(0);
-                    off += ((tmN * 2 + 3) & ~3);
+                    const Ids = fl & 16 ? Uint32Array : Uint16Array;
+                    out.triMaterialIds = new Ids(raw.buffer, off, tmN).slice();
+                    off += ((out.triMaterialIds.byteLength + 3) & ~3);
                     out.triEdgeFlags = teN ? new Uint8Array(raw.buffer, off, teN).slice() : new Uint8Array(0);
                     off += ((teN + 3) & ~3);
                     out.triCellIds = tcN ? new Uint32Array(raw.buffer, off, tcN).slice() : new Uint32Array(0);
@@ -1470,7 +1473,10 @@ export async function loadFrameWasm(wasmSource) {
             const Fcage = fillList.length;
 
             const mode = opts.mode === 'organic' ? 'organic' : (opts.mode === 'cad' ? 'cad' : ((opts.subdiv ?? 0) > 0 ? 'organic' : 'cad'));
-            const subdiv = Math.max(0, Math.min(256, Math.round(opts.subdiv ?? (mode === 'organic' ? 6 : 0))));
+            const subdiv = opts.subdiv ?? (mode === 'organic' ? 6 : 0);
+            if (!Number.isInteger(subdiv) || subdiv < 0 || subdiv > 0xffffffff ||
+                mode === 'organic' && !api.organicPatchFits(subdiv, Fcage, Ecage, Vcage, !!opts.patchUV))
+                throw RangeError('Organic subdivision exceeds index or memory capacity');
             const lodScale = opts.lodScale > 0 ? opts.lodScale : 1;
             const patchUV = opts.patchUV || null;
             const hasPatchUv = !!patchUV;
@@ -1483,7 +1489,8 @@ export async function loadFrameWasm(wasmSource) {
                 (hasPatchUv ? 2 : 0) |
                 (hasRingEdges ? 4 : 0) |
                 (cacheParameters ? 8 : 0) |
-                (reuse ? 16 : 0);
+                (reuse ? 16 : 0) |
+                (opts.captureSubdivKey ? 32 : 0);
 
             let totalBytes = 48 + Vcage * 24 + Ecage * 72;
             const seqSegs = new Array(seqs.length);
@@ -1628,10 +1635,13 @@ export async function loadFrameWasm(wasmSource) {
             return { bytes: new Uint8Array(buf), cageVertIds, cageEdgeIds, edgeMap, vertMap };
         },
 
+        organicPatchFits(n, cells = 1, edges = 4, vertices = 4, uv = false, bytes = 0, binding = 0) {
+            return !!ex.frame_wasm_fast_patch_admit_v1(n, cells, edges, vertices, +uv, bytes, binding);
+        },
         compileFastPatchTopology(data, resolvedCells, optsOrN = 0, patchUVArg = null) {
             const opts = typeof optsOrN === 'object' && optsOrN !== null ? optsOrN : { subdiv: optsOrN, lodScale: 1, patchUV: patchUVArg };
             const mode = opts.mode === 'organic' ? 'organic' : (opts.mode === 'cad' ? 'cad' : ((opts.subdiv ?? opts.fsubdiv ?? 0) > 0 ? 'organic' : 'cad'));
-            const subdiv = Math.max(0, Math.min(256, Math.round(opts.subdiv ?? opts.fsubdiv ?? (mode === 'organic' ? 6 : 0))));
+            const subdiv = opts.subdiv ?? opts.fsubdiv ?? (mode === 'organic' ? 6 : 0);
             const lodScale = opts.lodScale > 0 ? opts.lodScale : 1;
             const patchUV = opts.patchUV ?? patchUVArg ?? null;
             const fills = resolvedCells.fills;
@@ -1639,6 +1649,7 @@ export async function loadFrameWasm(wasmSource) {
                 mode, subdiv, lodScale, patchUV,
                 ringEdges: opts.ringEdges ?? null,
                 cacheParameters: !!opts.cacheParameters,
+                captureSubdivKey: !!opts.captureSubdivKey,
                 reuse: opts.reuse || null,
             });
             const pIn = allocBytes(packed.bytes);
@@ -1698,7 +1709,7 @@ export async function loadFrameWasm(wasmSource) {
                 const jobOffsetsPtr = u32();
                 const uvPtr = u32();
                 const paramsPtr = u32();
-                o += 4; // pad
+                const cellCodesPtr = u32();
                 const resLodScale = view.getFloat64(o, true); o += 8;
                 const avgPatchSize = view.getFloat64(o, true);
 
@@ -1745,6 +1756,7 @@ export async function loadFrameWasm(wasmSource) {
                     aliasTasks: sliceU32(aliasTasksPtr, aliasTasksLen),
                     knotCount, incidence,
                     parameters: (resFlags & 8) ? sliceF64(paramsPtr, paramsLen) : null,
+                    ...(cellCodesPtr ? {cellCodes: new Uint8Array(mem.buffer, cellCodesPtr, fillCount).slice()} : {}),
                     indices: sliceU32(indicesPtr, triangleCount * 3),
                     renderIndices: sliceU32(renderIndicesPtr, triangleCount * 3),
                     lines: sliceU32(linesPtr, uniqueEdges * 2),
@@ -1788,9 +1800,11 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
-        fastPatchSubdivKey(data, fills, hasPatchUv = false) {
+        fastPatchSubdivKey(data, fills, hasPatchUv = false, prior = null) {
+            const {edgeSubdivs: counts, edgeVertOffset, knotCount} = prior || {};
+            const reuse = knotCount ? {lod: {edgeSubdivs: counts, edgeVertOffset, knotCount}} : null;
             const packed = api.packFastPatchInput(data, fills || [], {
-                mode: 'cad',
+                mode: 'cad', reuse,
                 patchUV: hasPatchUv ? { byIndex: [], byKey: new Map() } : null,
             });
             const pIn = allocBytes(packed.bytes);
@@ -1800,7 +1814,11 @@ export async function loadFrameWasm(wasmSource) {
                 const fillCount = fills ? fills.length : 0;
                 const edgeSubdivs = edgeCount ? new Uint32Array(raw.buffer, raw.byteOffset, edgeCount).slice() : new Uint32Array(0);
                 const cellCodes = fillCount ? new Uint8Array(raw.buffer, raw.byteOffset + edgeCount * 4, fillCount).slice() : new Uint8Array(0);
-                return { edgeSubdivs, cellCodes };
+                const start = Math.ceil((edgeCount * 4 + fillCount) / 8) * 8;
+                if (!reuse || raw.byteLength <= start) return { edgeSubdivs, cellCodes };
+                const parameters = new Float64Array(raw.buffer, raw.byteOffset + start, knotCount);
+                const patchHardEdges = new Uint32Array(raw.buffer, parameters.byteOffset + parameters.byteLength).slice();
+                return { edgeSubdivs, cellCodes, parameters, patchHardEdges };
             } finally {
                 if (pIn) ex.frame_wasm_free(pIn);
             }
@@ -1849,12 +1867,18 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
-        splineSplit(a, ha, hb, b, t, motion = false) {
-            ensureSplineScratch(16);
+        splineSplit(a, ha, hb, b, t, motion = false, edits, adjacent, occupied) {
+            ensureSplineScratch(16 + (edits?.length || 0) / 2);
             const row = new Float64Array(mem.buffer, splineTPtr, 16);
             const put = (i, v) => { row[i] = v[0]; row[i+1] = v[1]; row[i+2] = v[2]; };
             put(0,a); put(3,ha); put(6,hb); put(9,b);
-            if (!ex.frame_wasm_spline_split(splineTPtr, t, +motion)) throw new Error('Invalid spline split');
+            if (edits) {
+                const words = new Uint32Array(mem.buffer, splineTPtr + 128, edits.length);
+                words.set(edits);
+                if (!ex.frame_wasm_spline_split_edit(splineTPtr, t, +motion, words.length, adjacent, occupied))
+                    throw new Error('Invalid spline split');
+                for (let i = 0; i < words.length; i++) edits[i] = words[i];
+            } else if (!ex.frame_wasm_spline_split(splineTPtr, t, +motion)) throw new Error('Invalid spline split');
             const get = i => [row[i], row[i+1], row[i+2]];
             return [get(0), get(3), get(6), get(9), get(12), row[15]];
         },
@@ -2197,6 +2221,7 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         translatedRingCells(data) {
+            if (!ex.frame_wasm_cage_ring_candidate(data?.sequences?.length || 0)) return null;
             const cgr = packCgr1(data, null);
             const bytes = runBytePacket(ex.frame_wasm_cage_translated_rings, cgr);
             if (bytes.byteLength === 4 && bytes[0] === 0x43 && bytes[1] === 0x47 && bytes[2] === 0x4e && bytes[3] === 0x30) {
@@ -3164,14 +3189,14 @@ export async function loadFrameWasm(wasmSource) {
             const r32 = () => { const v = d2.getUint32(ref.o, true); ref.o += 4; return v; };
             const r64 = () => { const v = d2.getFloat64(ref.o, true); ref.o += 8; return v; };
             const rStr = () => { const n = r32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
-            const fl = bytes[ref.o++];
+            const fl = bytes[ref.o++], count = fl & 128 ? r64 : r32;
             const distance = r64();
             const pointA = [r64(), r64(), r64()];
             const pointB = [r64(), r64(), r64()];
             return {
                 valid: (fl & 1) !== 0, intersecting: (fl & 2) !== 0, distance, pointA, pointB,
                 idA: rStr(), idB: rStr(), occurrenceA: rStr(), occurrenceB: rStr(),
-                triA: r32(), triB: r32(), pairsChecked: r32(), excludedPairs: r32(),
+                triA: r32(), triB: r32(), pairsChecked: count(), excludedPairs: count(),
             };
         },
 
@@ -3192,10 +3217,10 @@ export async function loadFrameWasm(wasmSource) {
                     fromId: rStr(), toId: rStr(), fromOccurrence: rStr(), toOccurrence: rStr(),
                 };
             };
-            const fl = bytes[ref.o++];
+            const fl = bytes[ref.o++], count = fl & 128 ? r64 : r32;
             return {
                 valid: (fl & 1) !== 0, clear: (fl & 2) !== 0,
-                pairsChecked: r32(), excludedPairs: r32(),
+                pairsChecked: count(), excludedPairs: count(),
                 travelMin: r64(), travelMax: r64(), clearanceMargin: r64(),
                 firstContact: rCt(), minClearance: rCt(),
             };
@@ -3208,10 +3233,10 @@ export async function loadFrameWasm(wasmSource) {
                 idB: textEncoder.encode(String(rl?.id ?? '')),
                 center: rl?.center || [0, 0, 0],
                 axis: rl?.axis || [0, 1, 0],
-                pitchRadius: +rl?.pitchRadius || 10,
+                pitchRadius: rl?.pitchRadius ?? 10,
                 side: rl?.side === 'back' ? 1 : 0,
                 wrapSign: Math.trunc(+rl?.wrapSign || 0),
-                twistAfterDeg: +rl?.twistAfterDeg || (+rl?.twistDeg || 0),
+                twistAfterDeg: rl?.twistAfterDeg ?? rl?.twistDeg ?? 0,
             }));
             let sz = 6 + (hasS ? 24 : 0) + (hasE ? 24 : 0) + 40 + 4;
             for (const rl of rollers) sz += 4 + rl.idB.byteLength + 24 + 24 + 8 + 1 + 4 + 8;
@@ -3226,11 +3251,11 @@ export async function loadFrameWasm(wasmSource) {
             if (hasS) w3(input.startAttachment);
             if (hasE) w3(input.endAttachment);
             const sec = input.section || {};
-            d.setFloat64(o, Number.isFinite(+sec.width) ? +sec.width : 15, true); o += 8;
-            d.setFloat64(o, Number.isFinite(+sec.backingOffset) ? +sec.backingOffset : 1.38, true); o += 8;
-            d.setFloat64(o, Number.isFinite(+sec.tipOffset) ? +sec.tipOffset : 2.42, true); o += 8;
-            d.setFloat64(o, Number.isFinite(+input.initialTwistDeg) ? +input.initialTwistDeg : 0, true); o += 8;
-            d.setFloat64(o, Number.isFinite(+input.approxAngleDeg) ? +input.approxAngleDeg : 5, true); o += 8;
+            d.setFloat64(o, sec.width ?? 15, true); o += 8;
+            d.setFloat64(o, sec.backingOffset ?? 1.38, true); o += 8;
+            d.setFloat64(o, sec.tipOffset ?? 2.42, true); o += 8;
+            d.setFloat64(o, input.initialTwistDeg ?? 0, true); o += 8;
+            d.setFloat64(o, input.approxAngleDeg ?? 5, true); o += 8;
             d.setUint32(o, rollers.length >>> 0, true); o += 4;
             for (const rl of rollers) {
                 wS(rl.idB); w3(rl.center); w3(rl.axis);
@@ -3477,13 +3502,13 @@ export async function loadFrameWasm(wasmSource) {
         // --- Phase 5c-2: Single-Source Pure Math, Target Orientation, Animation & AuthorData ---
         evalExpression(source) {
             const raw = String(source);
-            if (raw.length > 4096) return null;
-            ensurePureAnimScratch(raw.length * 3 + 8, 0, 0);
-            const u8 = new Uint8Array(mem.buffer, paTextPtr, paTextCap);
-            const { written } = textEncoder.encodeInto(raw, u8);
-            const ok = ex.frame_wasm_eval_expr(paTextPtr, written >>> 0, paOutValPtr);
-            if (!ok) return null;
-            return new Float64Array(mem.buffer, paOutValPtr, 1)[0];
+            ensurePureAnimScratch(0, 0, 0);
+            const { read, written } = textEncoder.encodeInto(raw, new Uint8Array(mem.buffer, paTextPtr, paTextCap));
+            const bytes = read === raw.length ? null : textEncoder.encode(raw), p = bytes ? allocBytes(bytes) : 0;
+            try {
+                const ok = ex.frame_wasm_eval_expr(p || paTextPtr, bytes?.length ?? written, paOutValPtr);
+                return ok ? new Float64Array(mem.buffer, paOutValPtr, 1)[0] : null;
+            } finally { if (p) ex.frame_wasm_free(p); }
         },
 
         orientTargetWorldFrame(world16, pivot16 = null, goal3 = null, isCamera = false) {
@@ -3583,17 +3608,14 @@ export async function loadFrameWasm(wasmSource) {
             return fCount ? new Float64Array(mem.buffer, paValuesPtr, fCount).slice() : new Float64Array(0);
         },
 
-        authorLedger(words = null) {
-            if (words !== null) {
-                if (!Array.isArray(words)) return 'Invalid author ledger packet';
-                for (const n of words) if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) return 'Invalid author ledger count';
-            }
-            const n = words ? words.length : 3;
+        authorLedger(words) {
+            if (!Array.isArray(words)) return 'Invalid author ledger packet';
+            for (const n of words) if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) return 'Invalid author ledger count';
+            const n = words.length;
             ensurePureAnimScratch(n * 4, 0, 0);
             const view = new Uint32Array(mem.buffer, paTextPtr, n);
-            if (words) view.set(words);
-            if (!ex.frame_wasm_author_ledger(paTextPtr, n, +!words)) return lastError() || 'Invalid author ledger';
-            if (!words) return Object.freeze({ owners: view[0], ids: view[1], ownerIds: view[2] });
+            view.set(words);
+            if (!ex.frame_wasm_author_ledger(paTextPtr, n)) return lastError() || 'Invalid author ledger';
             words[0] = view[0];
             words[1] = view[1];
             return '';
@@ -3626,8 +3648,6 @@ export async function loadFrameWasm(wasmSource) {
             const kindMap = { name: 0, field: 1, paramString: 2 };
             const kCode = typeof kind === 'number' ? kind : (kindMap[kind] ?? -1);
             if (kCode < 0) return false;
-            const limit = kCode === 0 ? 4096 : kCode === 1 ? 128 : 16384;
-            if (text.length > limit) return false;
             if (text.length === 0) return ex.frame_wasm_field_validate_text_v1(kCode >>> 0, 0, 0) === 1;
             const byteLen = text.length * 2 + 4;
             ensurePureAnimScratch(byteLen, 0, 0);
@@ -3642,14 +3662,9 @@ export async function loadFrameWasm(wasmSource) {
             return ex.frame_wasm_field_validate_number_v1(flags, value, minimum, maximum) >>> 0;
         },
 
-        fieldResponseStatus(bytes, values, depth) {
-            if ((bytes >>> 0) !== bytes || (values >>> 0) !== values || (depth >>> 0) !== depth) return 1;
-            return ex.frame_wasm_field_response_v1(bytes, values, depth);
-        },
-
         preflightFieldWrites(rows) {
             const n = Array.isArray(rows) ? rows.length : 0;
-            if (!n || n > 128) return { status: 17, failedIndex: 0 };
+            if (!n) return { status: 17, failedIndex: 0 };
             ensurePureAnimScratch(n * 32 + 16, 0, 0);
             const dv = new DataView(mem.buffer);
             const base = paTextPtr;
@@ -6824,7 +6839,7 @@ export async function loadFrameWasm(wasmSource) {
             w.str(m?.id || ''); w.str(m?.name || '');
             w.f64(m?.min ?? 0); w.f64(m?.max ?? 1); w.f64(m?.value ?? 0);
             w.u8(m?.interpolation === 'Linear' ? 0 : m?.interpolation === 'Spline' ? 2 : 1);
-            w.u8((m?.nativeCurves ? 1 : 0) | (m?.directDeltas ? 2 : 0));
+            w.u8((m?.nativeCurves ? 1 : 0) | (m?.directDeltas ? 2 : 0) | (m?.relativeHandles ? 4 : 0));
             const deltas = m?.deltas || [];
             w.u32(deltas.length);
             for (const row of deltas) { w.str(row[0]); w.v3(row[1]); }
@@ -7071,10 +7086,14 @@ export async function loadFrameWasm(wasmSource) {
                     for (let i = 0; i < svc * 4; i++) w.f32(ss.weights[i] ?? 0);
                 }
                 w.u8(input?.isSpline ? 1 : 0);
-                const tIds = input?.targetVertexIds || [], tPts = input?.targetPositions || [];
-                const tvc = Math.min(tIds.length, tPts.length);
+                const tIds = input.targetVertexIds, tPts = input.targetPositions || [], flat = ArrayBuffer.isView(tPts);
+                const tvc = flat ? tPts.length / 3 : tPts.length;
+                if (!Number.isInteger(tvc) || tIds && tIds.length !== tvc) throw Error('Inconsistent skeleton target');
                 w.u32(tvc);
-                for (let i = 0; i < tvc; i++) { w.str(tIds[i]); w.v3(tPts[i]); }
+                for (let i = 0; i < tvc; i++) {
+                    w.str(tIds ? tIds[i] : String(i));
+                    if (flat) { w.f64(tPts[3*i]); w.f64(tPts[3*i+1]); w.f64(tPts[3*i+2]); } else w.v3(tPts[i]);
+                }
                 const tSegs = input?.targetSegments || [];
                 w.u32(tSegs.length);
                 for (const sg of tSegs) {
@@ -7084,6 +7103,11 @@ export async function loadFrameWasm(wasmSource) {
                 const st = input?.sampleTimes || [];
                 w.u32(st.length);
                 for (let i = 0; i < st.length; i++) w.f64(st[i]);
+                const s = input.sampling;
+                if (s) {
+                    w.f64(s.duration); w.f64(s.fps ?? 60); w.f64(s.samples ?? 0);
+                    w.f64(s.frameStart ?? 0); w.f64(s.frameEnd ?? -1); w.u8(s.keyframes ? 1 : 0);
+                }
                 const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_bake_skeleton, w.finish()));
                 r.expectTag('MRSO');
                 const pc = r.u32(), poses = new Array(pc);
@@ -7092,7 +7116,12 @@ export async function loadFrameWasm(wasmSource) {
                     for (let j = 0; j < dc; j++) ds[j] = [r.str(), r.v3()];
                     poses[i] = ds;
                 }
-                return poses;
+                if (!s) return poses;
+                const frames = Array.from({length:r.u32()}, () => r.f64());
+                for (let i = 0; i < frames.length; i++) for (let n = r.u8(); n; n--) {
+                    const k = r.u32(); s.putKey?.(i, frames[k], i === k ? 100 : 0);
+                }
+                return {poses, frames};
             },
         };
     }

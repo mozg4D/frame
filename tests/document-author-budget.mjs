@@ -24,7 +24,7 @@ export function budgetInput({wire,items,retired,offset}){
     const old=make(99984+offset,0),small=make(1,1);
     return {
       original:envelope(7,[old]),inverse:envelope(7,[old],[fresh.id]),
-      edited:envelope(8,[small]),added:envelope(8,[small,fresh]),allowed:offset===0
+      edited:envelope(8,[small]),added:envelope(8,[small,fresh])
     };
   }
   // Text counts object keys and string values only. The two empty source
@@ -41,8 +41,7 @@ export function budgetInput({wire,items,retired,offset}){
   const small=old.map((r,i)=>({...sourceRecord(9001+i),revision:1}));
   return {
     original:envelope(7,old,ids),inverse:envelope(7,old,[...ids,fresh.id]),
-    edited:envelope(8,small,ids),added:envelope(8,[...small,fresh],ids),
-    allowed:offset<=0
+    edited:envelope(8,small,ids),added:envelope(8,[...small,fresh],ids)
   };
 }
 
@@ -52,30 +51,24 @@ async function check(call,data,name,depth,label,opened=false){
   return checkAuthor(call,'scene',data,label);
 }
 
-async function exercise(call,{original,inverse,added,allowed},label){
+async function exercise(call,{original,inverse,added},label){
   await call('scene.open',await authorFile({root:original,groups:[{hash:anchor,name:'Before'}]}));
   await call('scene.select',{ids:[anchor]});
   await call('scene.update',{id:anchor,name:'Pending'});
   await history(call,'undo');
   const pending=await check(call,original,'Before',[0,1],label+' pending');
-  const action=()=>replace(call,'scene',added.records,pending);
-  if(allowed){
-    await action();
-    await check(call,added,'Before',[1,0],label+' admitted');
-    await history(call,'undo');
-    const token=await check(call,inverse,'Before',[0,1],label+' inverse');
-    await conflict(()=>replace(call,'scene',added.records,token));
-    assert.deepEqual(await check(call,inverse,'Before',[0,1],label+' reserved'),token);
-  }else{
-    await assert.rejects(action,{code:'LIMIT_EXCEEDED'});
-    assert.deepEqual(await check(call,original,'Before',[0,1],label+' refused'),pending);
-  }
+  await replace(call,'scene',added.records,pending);
+  await check(call,added,'Before',[1,0],label+' admitted');
+  await history(call,'undo');
+  const token=await check(call,inverse,'Before',[0,1],label+' inverse');
+  await conflict(()=>replace(call,'scene',added.records,token));
+  assert.deepEqual(await check(call,inverse,'Before',[0,1],label+' reserved'),token);
   const file=await save(call);
   await history(call,'redo');
-  await check(call,allowed?added:original,allowed?'Before':'Pending',[1,0],label+' preserved Redo');
+  await check(call,added,'Before',[1,0],label+' preserved Redo');
   await call('scene.update',{id:anchor,name:'Further'});
   await history(call,'undo');
-  await check(call,allowed?added:original,allowed?'Before':'Pending',[1,1],label+' next Undo');
+  await check(call,added,'Before',[1,1],label+' next Undo');
   return file;
 }
 
@@ -85,7 +78,7 @@ export async function authorBudgetInterchange(web,desktop,cases=budgetCases){
     const {id}=fixture,input=budgetInput(fixture);
     console.log('START',id,writer);
     const file=await exercise(from,input,id+' '+writer);
-    const expected=input.allowed?input.inverse:input.original;
+    const expected=input.inverse;
     const edited=envelope(8,input.edited.records,expected.retired);
     for(const [reader,to] of hosts){
       const label=id+' '+writer+' to '+reader;

@@ -1,4 +1,6 @@
 #include "scene_store_internal.hpp"
+#include "core/expansion_budget.hpp"
+#include "editor/selection.hpp"
 #include "geometry/spline_sampling.hpp"
 #include <cstring>
 
@@ -16,7 +18,7 @@ bool SceneStore::applyInstanceLocalization(const HistoryLocalizeOp& op, bool und
         instanceParams_.erase(owner.raw);
     }
     kinds_[slot] = undo ? EntityKind::Instance : EntityKind::Group;
-    groupPivots_[slot] = !undo || op.explicitPivot;
+    explicitPivots_[slot] = !undo || op.explicitPivot;
     assignMeshIndexSlot(slot, undo ? op.displayMesh : kInvalidU32);
     localSpheres_[slot] = undo ? op.sphere : BoundingSphere4f{};
     lastGeneratorErrors_.erase(owner.raw);
@@ -33,7 +35,7 @@ bool SceneStore::applyInstanceLocalization(const HistoryLocalizeOp& op, bool und
 void SceneStore::finishInstanceLocalization(EntityId owner, HistoryEntry* history) {
     const u32 slot = handles_.toDense(owner);
     HistoryLocalizeOp op{guids_[slot], *instanceParams(owner), meshIndices_[slot], localSpheres_[slot],
-                         bool(groupPivots_[slot]), history ? captureSelection() : HistorySelection{}};
+                         bool(explicitPivots_[slot]), history ? captureSelection() : HistorySelection{}};
     applyInstanceLocalization(op, false);
     if (history) history->ops.emplace_back(std::move(op));
 }
@@ -41,7 +43,7 @@ void SceneStore::finishInstanceLocalization(EntityId owner, HistoryEntry* histor
 bool SceneStore::localizeInstances(std::span<const EntityId> ids, const std::function<bool(EntityId)>& readFile) {
     for (const EntityId id : ids)
         if (!isAlive(id) || !instanceParams(id)) return false;
-    const auto roots = distinctRoots(ids);
+    const auto roots = distinctRoots({ids.begin(), ids.end()}, false);
     if (roots.empty()) return false;
     const auto unpack = [&](EntityId id) {
         const auto* ip = instanceParams(id);
@@ -468,7 +470,7 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
         const auto kids = childSlotsOf(gSlot);
         const auto fits = [&](u64 count, size_t bytes) {
             if (count > UINT32_MAX || count > SIZE_MAX / bytes) return false;
-            return !availableOccurrenceBytes || count * bytes <= availableOccurrenceBytes();
+            return count * bytes <= ExpansionBudget::available();
         };
 
         std::vector<Mat4d> cloneLocals;
@@ -1039,7 +1041,7 @@ bool SceneStore::validateGeneratorDiagnostic(EntityId genId, std::string* outErr
     };
     auto fits = [&](u64 count, size_t bytes) {
         if (count > UINT32_MAX || count > SIZE_MAX / bytes) return false;
-        return !availableOccurrenceBytes || count * bytes <= availableOccurrenceBytes();
+        return count * bytes <= ExpansionBudget::available();
     };
     if (cp->mode == ClonerMode::Grid) {
         const u64 xy = u64(std::max(cp->countX, 1u)) * std::max(cp->countY, 1u);
@@ -1100,6 +1102,23 @@ bool SceneStore::validateGeneratorDiagnostic(EntityId genId, std::string* outErr
     return true;
 }
 
+std::vector<editor::VisibilityRow> SceneStore::displayRows() const {
+    using V = editor::VisibilityRow;
+    std::vector<V> rows(count());
+    for (u32 i = 0; i < count(); ++i) {
+        rows[i] = {parentSlots_[i], localVisibility(i)};
+        if ((rows[i].flags & (V::Visible | V::Enabled)) != (V::Visible | V::Enabled)) continue;
+        const auto k = kinds_[i];
+        if (k == EntityKind::Symmetry || k == EntityKind::Cloner) rows[i].flags |= V::Generate;
+        if (k != EntityKind::Boolean && k != EntityKind::Unite) continue;
+        const bool empty = k == EntityKind::Unite && !entityError(entityIds_[i]) &&
+            lastCsgEvalCache_.contains(entityIds_[i].raw) && lastCsgEvalCache_.at(entityIds_[i].raw).kind == 2u;
+        if (meshIndices_[i] != kInvalidU32 || empty) rows[i].flags |= V::Consume;
+    }
+    if (!editor::projectVisibility(rows)) rows.clear();
+    return rows;
+}
+
 bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
                                              bool includeSuppressedSelectedSources) const {
     outOccurrences.clear();
@@ -1107,38 +1126,16 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
     if (n == 0) return true;
     bool complete = true;
 
-    std::vector<u8> consumed(n, 0);
-    std::vector<u8> nestedUnderGen(n, 0);
-    if (hasActiveGenerators()) {
-        for (u32 i = 0; i < n; ++i) {
-            const EntityKind k = kinds_[i];
-            if ((flags_[i] & (kEntityVisible | kEntityEnabled)) != (kEntityVisible | kEntityEnabled)) continue;
-            if (k == EntityKind::Boolean) {
-                if (meshIndices_[i] == kInvalidU32) continue;
-                for (EntityId c : childrenOf(entityIds_[i])) {
-                    for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
-                }
-            } else if (k == EntityKind::Unite) {
-                const bool hasTrustedEmptyUnite = (entityError(entityIds_[i]) == nullptr) &&
-                    (lastCsgEvalCache_.contains(entityIds_[i].raw) && lastCsgEvalCache_.at(entityIds_[i].raw).kind == 2u);
-                if (meshIndices_[i] == kInvalidU32 && !hasTrustedEmptyUnite) continue;
-                for (EntityId c : childrenOf(entityIds_[i])) {
-                    for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
-                }
-            } else if (k == EntityKind::Symmetry || k == EntityKind::Cloner) {
-                for (EntityId c : childrenOf(entityIds_[i])) {
-                    for (EntityId desc : subtreeOf(c)) nestedUnderGen[handles_.toDense(desc)] = 1;
-                }
-            }
-        }
-    }
+    using V = editor::VisibilityRow;
+    auto visibility = displayRows();
+    if (visibility.empty()) return false;
 
     std::vector<EvaluatedOccurrence> genOccs;
     for (u32 i = 0; i < n; ++i) {
-        if (!isSlotVisibleEffective(i)) continue;
+        if (!V::shown(visibility[i].flags)) continue;
         const EntityKind k = kinds_[i];
         if ((k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) &&
-            (flags_[i] & kEntityEnabled) != 0 && !consumed[i] && !nestedUnderGen[i]) {
+            !(visibility[i].flags & (V::Consumed | V::Nested))) {
             genOccs.clear();
             std::string err;
             bool rec = false;
@@ -1148,7 +1145,7 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
             }
             if ((k == EntityKind::Symmetry || k == EntityKind::Cloner) && !genOccs.empty()) {
                 for (EntityId c : childrenOf(entityIds_[i])) {
-                    for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
+                    visitSubtree(c, [&](EntityId, u32 slot) { visibility[slot].flags |= V::Consumed; return true; });
                 }
             }
             outOccurrences.insert(outOccurrences.end(), genOccs.begin(), genOccs.end());
@@ -1156,7 +1153,7 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
     }
 
     for (u32 i = 0; i < n; ++i) {
-        if (!isSlotVisibleEffective(i)) continue;
+        if (!V::shown(visibility[i].flags)) continue;
         const EntityKind k = kinds_[i];
         const bool isSolidGen =
             (k == EntityKind::ParamSolid || k == EntityKind::Plant || k == EntityKind::SplinePatch ||
@@ -1164,7 +1161,7 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
              k == EntityKind::Boolean || k == EntityKind::Unite || k == EntityKind::Spline);
         if ((k == EntityKind::Mesh || k == EntityKind::StockAsset || (isSolidGen && (flags_[i] & kEntityEnabled) != 0)) &&
             meshIndices_[i] != kInvalidU32) {
-            if (consumed[i] && !(includeSuppressedSelectedSources && (flags_[i] & kEntitySelected))) {
+            if ((visibility[i].flags & V::Consumed) && !(includeSuppressedSelectedSources && (flags_[i] & kEntitySelected))) {
                 continue;
             }
             EvaluatedOccurrence occ{};
@@ -1185,14 +1182,15 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
     return complete;
 }
 
-void SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
+u32 SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
     outLights.clear();
-    if (lightParams_.empty()) return;
-    outLights.reserve(std::min<size_t>(lightParams_.size(), 16u));
+    u32 occupied = 0;
+    outLights.reserve(lightParams_.size());
 
     for (const auto& [rawId, lp] : lightParams_) {
         const EntityId id{rawId};
         if (!isAlive(id)) continue;
+        ++occupied;
         const u32 slot = handles_.toDense(id);
         // Frame contract (OP-14.01): Sunlight illumination is gated ONLY on Green Enable
         // (and ancestor enable), NEVER on viewport visibility (hiding the 3D sun helper keeps light ON!).
@@ -1208,15 +1206,29 @@ void SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
             const Vec3d p = w.translationVec() - gpuOrigin_;
             gl.posOrDirGpuOrigin = {static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z), 1.0f};
         }
-        gl.colorAndIntensity = {lp.color.x, lp.color.y, lp.color.z, std::max(lp.intensity, 0.0f)};
-        gl.params            = {std::max(lp.radius, 0.01f), 1.0f, 0.0f, 0.0f};
+        const auto energy = [](f64 x) { return static_cast<f32>(std::clamp(x, 0.0, static_cast<f64>(std::numeric_limits<f32>::max()))); };
+        gl.colorAndIntensity = {lp.color.x, lp.color.y, lp.color.z, energy(lp.intensity)};
+        const auto profile = projectLight(lp.intensity, lp.radius);
+        gl.params = {energy(lp.radius), lp.kind == LightKind::Directional ? energy(profile.sharpness) : 1.0f,
+                     energy(profile.energy), energy(profile.flux)};
         outLights.push_back(gl);
     }
+    return occupied;
 }
 
 // =============================================================================
 // Floating Origin Rebasing & GPU Instance Packing (500k Zero-Overhead Fast Path!)
 // =============================================================================
+
+u32 SceneStore::packGpuMaterial(u8 flags, u32 material, u32 color, u8 rough, u8 metal, u8 type) const {
+    // The generated Default is the same MaterialRecord used for web path
+    // tracing. An imported first slot never supplies the unassigned color.
+    if (material == kInvalidU32 && generatedDefaultMaterial_.isValid() &&
+        !materials_.empty() && materials_.front().uid == generatedDefaultMaterial_ &&
+        isUnboundAppearance(color, rough, metal, type)) material = 0;
+    if (material < materials_.size()) return u32(flags | kEntityUseMaterialId) | (material << 8);
+    return u32(flags & ~kEntityUseMaterialId) | (u32(rough) << 8) | (u32(metal) << 16) | (u32(type) << 24);
+}
 
 void SceneStore::packGpuSlot(u32 slot, GpuInstanceData& dst) const {
     const Mat4d w = placedEntityWorld(entityIds_[slot], worldTransforms_[slot].metres());
@@ -1244,18 +1256,8 @@ void SceneStore::packGpuSlot(u32 slot, GpuInstanceData& dst) const {
             effFlags |= (ct->mode == CurvatureMode::Gaussian) ? kEntityCurvatureGaussian : kEntityCurvatureBend;
         }
     }
-    const u32 matId = effectiveMaterialId(entityIds_[slot]);
-    if (matId != kInvalidU32 && matId < materials_.size()) {
-        dst.flagsAndMaterial =
-            static_cast<u32>(effFlags | kEntityUseMaterialId) |
-            ((matId & 0xFFFFFFu) << 8u);
-    } else {
-        dst.flagsAndMaterial =
-            static_cast<u32>(effFlags & ~kEntityUseMaterialId) |
-            (static_cast<u32>(roughness8_[slot]) << 8) |
-            (static_cast<u32>(metallic8_[slot]) << 16) |
-            (static_cast<u32>(matTypes_[slot]) << 24);
-    }
+    dst.flagsAndMaterial = packGpuMaterial(effFlags, effectiveMaterialId(entityIds_[slot]), dst.colorRgba8,
+                                           roughness8_[slot], metallic8_[slot], matTypes_[slot]);
     dst.entityRaw = entityIds_[slot].raw;
 }
 
@@ -1285,18 +1287,8 @@ void SceneStore::packOccurrence(const EvaluatedOccurrence& occ, GpuInstanceData&
             occFlags |= (ct->mode == CurvatureMode::Gaussian) ? kEntityCurvatureGaussian : kEntityCurvatureBend;
         }
     }
-    const u32 matId = occ.materialId;
-    if (matId != kInvalidU32 && matId < materials_.size()) {
-        dst.flagsAndMaterial =
-            static_cast<u32>(occFlags | kEntityUseMaterialId) |
-            ((matId & 0xFFFFFFu) << 8u);
-    } else {
-        dst.flagsAndMaterial =
-            static_cast<u32>(occFlags & ~kEntityUseMaterialId) |
-            (static_cast<u32>(occ.roughness8) << 8) |
-            (static_cast<u32>(occ.metallic8) << 16) |
-            (static_cast<u32>(occ.matType) << 24);
-    }
+    dst.flagsAndMaterial = packGpuMaterial(occFlags, occ.materialId, dst.colorRgba8,
+                                           occ.roughness8, occ.metallic8, occ.matType);
     dst.entityRaw = occ.ownerId.raw;
 }
 
@@ -1351,29 +1343,9 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
         return false;
     }
 
-    std::vector<u8> consumed(n, 0);
-    std::vector<u8> nestedUnderGen(n, 0);
-    for (u32 i = 0; i < n; ++i) {
-        const EntityKind k = kinds_[i];
-        if ((flags_[i] & (kEntityVisible | kEntityEnabled)) != (kEntityVisible | kEntityEnabled)) continue;
-        if (k == EntityKind::Boolean) {
-            if (meshIndices_[i] == kInvalidU32) continue;
-            for (EntityId c : childrenOf(entityIds_[i])) {
-                for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
-            }
-        } else if (k == EntityKind::Unite) {
-            const bool hasTrustedEmptyUnite = (entityError(entityIds_[i]) == nullptr) &&
-                (lastCsgEvalCache_.contains(entityIds_[i].raw) && lastCsgEvalCache_.at(entityIds_[i].raw).kind == 2u);
-            if (meshIndices_[i] == kInvalidU32 && !hasTrustedEmptyUnite) continue;
-            for (EntityId c : childrenOf(entityIds_[i])) {
-                for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
-            }
-        } else if (k == EntityKind::Symmetry || k == EntityKind::Cloner) {
-            for (EntityId c : childrenOf(entityIds_[i])) {
-                for (EntityId desc : subtreeOf(c)) nestedUnderGen[handles_.toDense(desc)] = 1;
-            }
-        }
-    }
+    using V = editor::VisibilityRow;
+    auto visibility = displayRows();
+    if (visibility.empty()) return false;
 
     // Per-owner evaluation: a recoverable failure retains only that owner's prior rows
     // while healthy generators and plain meshes continue updating independently.
@@ -1381,10 +1353,10 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
     std::vector<EvaluatedOccurrence> genOccs;
     bool anyRetainedFailure = false;
     for (u32 i = 0; i < n; ++i) {
-        if (!isSlotVisibleEffective(i)) continue;
+        if (!V::shown(visibility[i].flags)) continue;
         const EntityKind k = kinds_[i];
         if ((k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) &&
-            (flags_[i] & kEntityEnabled) != 0 && !consumed[i] && !nestedUnderGen[i]) {
+            !(visibility[i].flags & (V::Consumed | V::Nested))) {
             const EntityId eid = entityIds_[i];
             genOccs.clear();
             std::string err;
@@ -1393,7 +1365,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
             if (ok) {
                 if ((k == EntityKind::Symmetry || k == EntityKind::Cloner) && !genOccs.empty()) {
                     for (EntityId c : childrenOf(eid)) {
-                        for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
+                        visitSubtree(c, [&](EntityId, u32 slot) { visibility[slot].flags |= V::Consumed; return true; });
                     }
                 }
                 nextOccs.insert(nextOccs.end(), genOccs.begin(), genOccs.end());
@@ -1409,7 +1381,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
                     anyRetainedFailure = true;
                     if (k == EntityKind::Symmetry || k == EntityKind::Cloner) {
                         for (EntityId c : childrenOf(eid)) {
-                            for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
+                            visitSubtree(c, [&](EntityId, u32 slot) { visibility[slot].flags |= V::Consumed; return true; });
                         }
                     }
                 }
@@ -1418,7 +1390,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
     }
 
     for (u32 i = 0; i < n; ++i) {
-        if (!isSlotVisibleEffective(i)) continue;
+        if (!V::shown(visibility[i].flags)) continue;
         const EntityKind k = kinds_[i];
         const bool isSolidGen =
             (k == EntityKind::ParamSolid || k == EntityKind::Plant || k == EntityKind::SplinePatch ||
@@ -1426,7 +1398,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
              k == EntityKind::Boolean || k == EntityKind::Unite || k == EntityKind::Spline);
         if ((k == EntityKind::Mesh || k == EntityKind::StockAsset || (isSolidGen && (flags_[i] & kEntityEnabled) != 0)) &&
             meshIndices_[i] != kInvalidU32) {
-            if (consumed[i] && !(flags_[i] & kEntitySelected)) continue;
+            if ((visibility[i].flags & V::Consumed) && !(flags_[i] & kEntitySelected)) continue;
             EvaluatedOccurrence occ{};
             occ.ownerId     = entityIds_[i];
             occ.sourceId    = entityIds_[i];
@@ -1449,7 +1421,8 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
             const auto& a = nextOccs[i];
             const auto& b = lastEvaluatedOccurrences_[i];
             if (a.ownerId != b.ownerId || a.sourceId != b.sourceId || a.meshIndex != b.meshIndex ||
-                a.materialId != b.materialId || a.colorRgba8 != b.colorRgba8 || a.flags != b.flags ||
+                a.materialId != b.materialId || a.overrideMeshMaterialMasks != b.overrideMeshMaterialMasks ||
+                a.colorRgba8 != b.colorRgba8 || a.flags != b.flags ||
                 std::memcmp(a.world.m, b.world.m, sizeof(a.world.m)) != 0) {
                 same = false;
                 break;

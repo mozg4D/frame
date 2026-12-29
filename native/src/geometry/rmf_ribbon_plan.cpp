@@ -1,6 +1,7 @@
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/mesh_incidence.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -21,16 +22,17 @@ static bool compileRibbonTopology(const SplineCageData& cage, const SplinePatchO
 
     const f64 scale = options.coordScale > 0.0 ? options.coordScale : 1.0;
 
-    std::vector<SplineCell> resolvedCells;
-    if (!cage.sourceCells.empty()) {
-        resolvedCells = cage.sourceCells;
-    } else if (std::abs(scale - 1.0) > 1e-12) {
-        SplineCageData scaledCage = cage;
-        rescaleSplineCage(scaledCage, scale);
-        resolvedCells = resolveSplineCells(scaledCage);
-    } else {
-        resolvedCells = resolveSplineCells(cage);
+    std::vector<SplineCell> inferred;
+    if (cage.sourceCells.empty()) {
+        if (std::abs(scale - 1.0) > 1e-12) {
+            SplineCageData scaledCage = cage;
+            rescaleSplineCage(scaledCage, scale);
+            inferred = resolveSplineCells(scaledCage);
+        } else {
+            inferred = resolveSplineCells(cage);
+        }
     }
+    const auto& resolvedCells = cage.sourceCells.empty() ? inferred : cage.sourceCells;
     if (resolvedCells.empty()) {
         if (outError) *outError = "Spline cage produced no surface cells";
         return false;
@@ -99,24 +101,12 @@ static bool compileRibbonTopology(const SplineCageData& cage, const SplinePatchO
     fpOpts.writeAllFlatCapTasks = true;
     fpOpts.computeBoundaryPositions = boundaries;
     fpOpts.computeWirePack = false;
-    fpOpts.computeHardEdges = false;
+    fpOpts.computeHardEdges = boundaries;
 
     if (options.patchUV) {
         fpOpts.hasPatchUv = true;
-        fpOpts.patchUvByIndex.reserve(options.patchUV->byIndex.size());
-        for (const auto& entry : options.patchUV->byIndex) {
-            std::vector<Vec2d> converted;
-            converted.reserve(entry.size());
-            for (const auto& uv : entry) converted.push_back({uv.x, uv.y});
-            fpOpts.patchUvByIndex.push_back(std::move(converted));
-        }
-        fpOpts.patchUvByKey.reserve(options.patchUV->byKey.size());
-        for (const auto& [k, entry] : options.patchUV->byKey) {
-            std::vector<Vec2d> converted;
-            converted.reserve(entry.size());
-            for (const auto& uv : entry) converted.push_back({uv.x, uv.y});
-            fpOpts.patchUvByKey.emplace_back(k, std::move(converted));
-        }
+        fpOpts.patchUvByIndex = options.patchUV->byIndex;
+        fpOpts.patchUvByKey.assign(options.patchUV->byKey.begin(), options.patchUV->byKey.end());
     }
 
     return fast_patch::compileFastPatchTopology(input, fpOpts, result, outError);
@@ -246,11 +236,8 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         std::fill_n(outPlan.triCellIds.begin() + first, count, static_cast<u32>(fi));
     }
 
-    auto edgeKey = [](u32 a, u32 b) -> u64 {
-        const u32 lo = a < b ? a : b;
-        const u32 hi = a < b ? b : a;
-        return (static_cast<u64>(lo) << 32u) | static_cast<u64>(hi);
-    };
+    using geometry::edgeKey;
+    outPlan.patchHardEdges = geometry::remapHardEdges(result.patchHardEdges, result.indices, result.renderIndices);
     std::unordered_set<u64> rim;
     rim.reserve(result.cageEdgePairs.size() / 2);
     for (size_t i = 0; i + 1 < result.cageEdgePairs.size(); i += 2) {

@@ -20,7 +20,7 @@ function items(value){
 }
 
 function run(fixture){
-  const {original,inverse,added,allowed}=budgetInput(fixture);
+  const {original,inverse,added}=budgetInput(fixture);
   if(fixture.items){
     assert.equal(items(inverse),100000+fixture.offset);
     assert.equal(items(original),99998+fixture.offset);
@@ -42,16 +42,10 @@ function run(fixture){
   const before=data.get('scene');
   assert.deepEqual(before.data,original);
   const write=()=>data.replace('scene',stamp(before),added.records);
-  if(allowed){
-    assert.deepEqual(write().data,added);
-    assert.deepEqual(data.history(before.data,root),inverse);
-    assert.equal(commits,1);
-  }else{
-    assert.throws(write,{code:'LIMIT_EXCEEDED'});
-    assert.deepEqual(data.get('scene'),before);
-    assert.equal(commits,0);
-  }
-  return {checks:['fixture at stated boundary',allowed?'admit and restore':'refuse without mutation']};
+  assert.deepEqual(write().data,added);
+  assert.deepEqual(data.history(before.data,root),inverse);
+  assert.equal(commits,1);
+  return {checks:['fixture at stated boundary','admit and restore']};
 }
 
 export const budgetStages=budgetCases.map(fixture=>({id:fixture.id,run:()=>run(fixture)}));

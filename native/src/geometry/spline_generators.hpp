@@ -184,7 +184,6 @@ struct FittedPlane {
 
 FittedPlane fitPlaneNe(std::span<const Vec3d> points);
 Vec3d profileNormal(const SplineCageData& cage);
-bool isStraightSegment(Vec3d p0, Vec3d p3, Vec3d ha, Vec3d hb);
 void stripStraightHandles(SplineCageData& cage);
 bool validateSplineCage(const SplineCageData& cage, std::string* outError = nullptr);
 SplineCageData mergeSplineCages(std::span<const SplineCageData> parts);

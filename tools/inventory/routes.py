@@ -26,7 +26,7 @@ MUTATOR = re.compile(r'(?:^|\.|->|::)(?:set|add|apply|insert|push|pop|commit|era
 ENTRY = re.compile(r'(?:^|\.|->)(?:addEventListener|requestAnimationFrame|requestIdleCallback|'
                    r'setTimeout|setInterval|Worker|register\w*|dispatch|dispatchEvent|postMessage)$')
 SHORTCUT = re.compile(r'\b(?:key|code|keyPressed|keyDown|shortcutCtrl|shortcutShift|VK_\w+)\b')
-REGISTRARS = {'register', 'dataTool', 'programTool', 'coordination', 'registerProgramTargetOp'}
+REGISTRARS = {'register', 'dataTool', 'programTool', 'coordination'}
 COMMAND = re.compile(r'[a-zA-Z]\w*(?:\.[a-zA-Z]\w*)+')
 SPACE = re.compile(r'\s+')
 
@@ -71,17 +71,14 @@ def registration(callee, args, plugin):
     if not args:
         return
     first = args[0]
-    if callee.endswith('.registerCommand'):
+    if callee.endswith(('.registerCommand', '.attachHandler')):
         if first.type == 'initializer_list':
             first = first.named_child(0)
-        # main.cpp's three calls to registerProgramTargetOp expand this lambda.
-        if short(first) == 'toolName':
-            return
         if not literal(first):
             raise ValueError('Resolve dynamic registerCommand ' + short(first))
         return 'native', literal(first)
     if callee in REGISTRARS and COMMAND.fullmatch(literal(first)):
-        return ('native' if callee == 'registerProgramTargetOp' else 'web'), literal(first)
+        return 'web', literal(first)
     if plugin and callee == 'op' and literal(first):
         return 'plugin', literal(first)
 

@@ -42,10 +42,6 @@ public:
 
 private:
     void waitComputeIdle();
-    void ensureDefaultBuf(gpu::GpuBuffer& buf, u32& cap, u32 needed, u32 stride,
-                          D3D12_RESOURCE_FLAGS flags, bool needSrv, bool needUav, const wchar_t* name);
-    void ensureUploadBuf(u64 neededBytes);
-    void ensureReadbackBuf(u64 neededBytes);
 
     gpu::Dx12Context*     ctx_ = nullptr;
     std::filesystem::path shaderDir_;

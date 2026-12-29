@@ -6,6 +6,7 @@
 #include "geometry/canonical_mesh.hpp"
 
 #include <span>
+#include <string>
 
 namespace frame::cad {
 
@@ -46,6 +47,7 @@ struct BooleanEvalMeta {
     bool trusted        = false;
     bool empty          = false;
     bool disjointBounds = false;
+    std::string error;
 };
 
 // Polygon CSG Boolean (BVH triangle intersections + finite-segment constrained triangulation,

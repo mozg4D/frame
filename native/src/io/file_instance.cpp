@@ -2,6 +2,7 @@
 
 #include "core/utf8_path.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/command_reply.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "io/extra_io.hpp"
 #include "io/gltf_io.hpp"
@@ -276,10 +277,6 @@ bool loadExternalScene(const std::filesystem::path& path, SceneStore& tmpScene,
                hash::importHashToScene(doc, tmpScene, tmpMeshes, jobs, hr, 0.001, nullptr);
     }
     MeshImportResult res{};
-    if (ext == ".glb") return loadGlbFile(path, tmpScene, tmpMeshes, jobs, res, false, outError);
-    if (ext == ".stl") return loadStlFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
-    if (ext == ".obj") return loadObjFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
-    if (ext == ".step" || ext == ".stp") return importStepFile(path, tmpScene, tmpMeshes, jobs, res, false, outError);
     return loadExtraFormatFile(path, tmpScene, tmpMeshes, jobs, res, false, 0.001, outError);
 }
 
@@ -921,7 +918,7 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
         for (size_t i = scene.materials().size(); i > 0u; --i) {
             const u32 mi = static_cast<u32>(i - 1u);
             if (!scene.materials()[mi].isRuntimeExternal || scene.isDefaultMaterial(mi)) continue;
-            if (!scene.isMaterialReferencedLive(mi, &meshes)) {
+            if (!scene.isMaterialReferencedLive(mi, meshes)) {
                 scene.eraseMaterialAtAndRemap(mi, &meshes);
             }
         }
@@ -950,24 +947,6 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
 }
 
 namespace {
-
-std::string jsonEsc(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2u);
-    out.push_back('"');
-    for (char c : s) {
-        switch (c) {
-        case '"':  out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\n': out += "\\n";  break;
-        case '\r': out += "\\r";  break;
-        case '\t': out += "\\t";  break;
-        default:   out.push_back(c); break;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
 
 std::string computeFileStamp(const std::filesystem::path& p) {
     return computeFileContentSig(p);
@@ -1026,6 +1005,15 @@ void FileInstanceManager::clearModifiedPartsAfterSync(const SceneStore& scene, c
     }
 }
 
+void FileInstanceManager::remember(ProjectChangeEvent&& event) {
+    changeBytes_ += event.bytes();
+    changeHistory_.push_back(std::move(event));
+    while (changeHistory_.size() > 1 && changeBytes_ > 8u * 1024u * 1024u) {
+        changeBytes_ -= changeHistory_.front().bytes();
+        changeHistory_.pop_front();
+    }
+}
+
 void FileInstanceManager::noteRootDocumentEvent(const std::filesystem::path& rootPath,
                                                 const std::string& kind,
                                                 const SceneStore& scene) {
@@ -1067,8 +1055,7 @@ void FileInstanceManager::noteRootDocumentEvent(const std::filesystem::path& roo
     ev.file            = rootWatchPath_.empty() ? "" : pathToUtf8(rootPath.filename());
     ev.previousVersion = prev;
     ev.version         = rootBaseSignature_;
-    changeHistory_.push_back(std::move(ev));
-    if (changeHistory_.size() > 64u) changeHistory_.erase(changeHistory_.begin());
+    remember(std::move(ev));
 }
 
 u64 FileInstanceManager::pollProjectChanges(const SceneStore& scene, const std::filesystem::path& rootPath) {
@@ -1091,8 +1078,7 @@ u64 FileInstanceManager::pollProjectChanges(const SceneStore& scene, const std::
             ev.previousVersion = prev;
             ev.version         = curSig;
             ev.changedAddresses.push_back(rpStr);
-            changeHistory_.push_back(std::move(ev));
-            if (changeHistory_.size() > 64u) changeHistory_.erase(changeHistory_.begin());
+            remember(std::move(ev));
         }
     }
 
@@ -1145,19 +1131,29 @@ u64 FileInstanceManager::pollProjectChanges(const SceneStore& scene, const std::
                 ev.previousVersion = prev;
                 ev.version         = curSig;
                 ev.changedAddresses.push_back(g.toHex());
-                changeHistory_.push_back(std::move(ev));
-                if (changeHistory_.size() > 64u) changeHistory_.erase(changeHistory_.begin());
+                remember(std::move(ev));
             }
         }
     }
     return watchCursor_;
 }
 
-std::string FileInstanceManager::formatProjectChangesJson(const SceneStore& scene,
-                                                          const std::filesystem::path& rootPath,
-                                                          u32 offset,
-                                                          u32 limit,
-                                                          std::optional<u64> requestedCursor) {
+FileUpdate FileInstanceManager::refresh(SceneStore& scene, std::vector<CanonicalMesh>& meshes, JobSystem& jobs, bool verify) {
+    const bool dirty = isLocalDirty(scene);
+    FileUpdate out;
+    out.published = syncExternalInstances(scene, meshes, jobs, rootScenePath_.parent_path(), verify,
+                                          out.meshes, &out.message, &out.parts);
+    if (out.published) {
+        scene.evaluateHierarchy(jobs);
+        if (!dirty) refreshLocalSavedRev(scene);
+    }
+    return out;
+}
+
+hash::FrameValue FileInstanceManager::projectChanges(const SceneStore& scene,
+                                                     const std::filesystem::path& rootPath,
+                                                     size_t offset, size_t limit, std::optional<u64> requestedCursor) {
+    using namespace editor::reply;
     pollProjectChanges(scene, rootPath);
     const ProjectChangeEvent* ev = nullptr;
     bool missed = false;
@@ -1170,17 +1166,13 @@ std::string FileInstanceManager::formatProjectChangesJson(const SceneStore& scen
         ev = &changeHistory_.back();
     }
 
-    u32 extCount = 0;
-    std::ostringstream partsJson;
-    partsJson << "[";
-    bool firstPart = true;
+    auto parts = array();
     const std::filesystem::path baseDir = rootPath.empty() ? std::filesystem::path{} : rootPath.parent_path();
     for (u32 i = 0; i < scene.count(); ++i) {
         if (scene.kinds()[i] != EntityKind::Instance) continue;
         const EntityId eid = scene.entityIds()[i];
         const auto* ip = scene.instanceParams(eid);
         if (!ip || ip->externalFile.empty() || ip->sourceGuid.isValid()) continue;
-        ++extCount;
         std::filesystem::path p = pathFromUtf8(ip->externalFile);
         if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
         const std::string key = pathToUtf8(resolvedFilePath(p));
@@ -1188,89 +1180,54 @@ std::string FileInstanceManager::formatProjectChangesJson(const SceneStore& scen
         const u64 rev = (wit != watchedParts_.end()) ? wit->second.revision : 1u;
         const std::string sig = (wit != watchedParts_.end()) ? wit->second.signature : "";
         const bool mod = (wit != watchedParts_.end()) ? wit->second.modified : false;
-        if (!firstPart) partsJson << ",";
-        firstPart = false;
-        partsJson << "{\"id\":" << eid.raw
-                  << ",\"hash\":" << jsonEsc(scene.guids()[i].toHex())
-                  << ",\"name\":" << jsonEsc(scene.names()[i])
-                  << ",\"path\":" << jsonEsc(ip->externalFile)
-                  << ",\"revision\":" << rev
-                  << ",\"version\":" << jsonEsc(sig)
-                  << ",\"modified\":" << (mod ? "true" : "false") << "}";
+        item(parts, record({{"id", eid.raw}, {"hash", scene.guids()[i].toHex()}, {"name", scene.names()[i]},
+            {"path", ip->externalFile}, {"revision", rev}, {"version", sig}, {"modified", mod}}));
     }
-    partsJson << "]";
-
-    auto formatEvent = [&](const ProjectChangeEvent* e) -> std::string {
-        if (!e) return "null";
-        std::ostringstream o;
-        const size_t total = e->changedAddresses.size();
-        const size_t start = std::min<size_t>(offset, total);
-        const size_t end   = std::min<size_t>(start + limit, total);
-        o << "{\"cursor\":" << e->cursor
-          << ",\"kind\":" << jsonEsc(e->kind)
-          << ",\"file\":" << jsonEsc(e->file)
-          << ",\"previousVersion\":" << (e->previousVersion.empty() ? "null" : jsonEsc(e->previousVersion))
-          << ",\"version\":" << (e->version.empty() ? "null" : jsonEsc(e->version))
-          << ",\"total\":" << total
-          << ",\"offset\":" << offset
-          << ",\"changes\":[";
-        for (size_t k = start; k < end; ++k) {
-            if (k > start) o << ",";
-            o << "{\"id\":" << jsonEsc(e->changedAddresses[k]) << ",\"action\":\"updated\"}";
+    const auto version = [](const std::string& s) -> const char* { return s.empty() ? nullptr : s.c_str(); };
+    Value last;
+    auto changes = array();
+    if (ev) {
+        const size_t total = ev->changedAddresses.size(), start = std::min(offset, total);
+        const size_t end = start + std::min(limit, total - start);
+        auto page = array(end - start);
+        changes.arrayVal.reserve(total);
+        for (size_t k = 0; k < total; ++k) {
+            const auto& id = ev->changedAddresses[k];
+            if (k >= start && k < end) item(page, record({{"id", id}, {"action", "updated"}}));
+            item(changes, record({{"id", id}, {"file", ev->file}, {"kind", ev->kind}}));
         }
-        o << "],\"truncated\":" << (end < total ? "true" : "false") << "}";
-        return o.str();
-    };
-
+        last = record({{"cursor", ev->cursor}, {"kind", ev->kind}, {"file", ev->file},
+            {"previousVersion", version(ev->previousVersion)}, {"version", version(ev->version)},
+            {"total", total}, {"offset", offset}, {"changes", std::move(page)}, {"truncated", end < total}});
+    }
     const bool localDirty = !rootPath.empty() && hasRootSavedRev_ &&
                             (computeLocalAuthoringRev(scene) != rootSavedLocalRev_);
     const char* stateStr = rootPath.empty() ? "unbound" : (rootExternalDirty_ ? "conflict" : "current");
-    std::ostringstream oss;
-    oss << "{\"state\":" << jsonEsc(stateStr)
-        << ",\"dirty\":" << (localDirty ? "true" : "false")
-        << ",\"rootPath\":" << jsonEsc(pathToUtf8(rootPath))
-        << ",\"rootModified\":" << (rootExternalDirty_ ? "true" : "false")
-        << ",\"fileInstances\":" << extCount
-        << ",\"baseVersion\":" << (rootBaseSignature_.empty() ? "null" : jsonEsc(rootBaseSignature_))
-        << ",\"diskVersion\":" << (rootDiskSignature_.empty() ? "null" : jsonEsc(rootDiskSignature_))
-        << ",\"cursor\":" << (ev ? ev->cursor : watchCursor_)
-        << ",\"latestCursor\":" << watchCursor_
-        << ",\"missed\":" << (missed ? "true" : "false")
-        << ",\"parts\":" << partsJson.str()
-        << ",\"lastChange\":" << formatEvent(ev)
-        << ",\"changes\":[";
-    if (ev) {
-        for (size_t k = 0; k < ev->changedAddresses.size(); ++k) {
-            if (k > 0) oss << ",";
-            oss << "{\"id\":" << jsonEsc(ev->changedAddresses[k])
-                << ",\"file\":" << jsonEsc(ev->file)
-                << ",\"kind\":" << jsonEsc(ev->kind) << "}";
-        }
-    }
-    oss << "]}";
-    return oss.str();
+    const auto count = parts.arrayVal.size();
+    return record({{"state", stateStr}, {"dirty", localDirty}, {"rootPath", pathToUtf8(rootPath)},
+        {"rootModified", rootExternalDirty_}, {"fileInstances", count},
+        {"baseVersion", version(rootBaseSignature_)}, {"diskVersion", version(rootDiskSignature_)},
+        {"cursor", ev ? ev->cursor : watchCursor_}, {"latestCursor", watchCursor_}, {"missed", missed},
+        {"parts", std::move(parts)}, {"lastChange", std::move(last)}, {"changes", std::move(changes)}});
 }
 
-std::string FileInstanceManager::waitForProjectChangeJson(const SceneStore& scene,
+hash::FrameValue FileInstanceManager::waitForProjectChange(const SceneStore& scene,
                                                           const std::filesystem::path& rootPath,
-                                                          u64 afterCursor,
-                                                          u32 timeoutMs) {
-    const u32 clampedMs = std::min<u32>(timeoutMs, 60000u);
+                                                          u64 afterCursor, u64 timeoutMs) {
     pollProjectChanges(scene, rootPath);
-    if (watchCursor_ > afterCursor) {
-        return formatProjectChangesJson(scene, rootPath, 0u, 50u, std::nullopt);
-    }
 #ifndef __EMSCRIPTEN__
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(clampedMs);
-    while (std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto start = std::chrono::steady_clock::now();
+    while (watchCursor_ == afterCursor) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+        const auto ms = static_cast<u64>(elapsed.count());
+        if (ms >= timeoutMs) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(std::min<u64>(20, timeoutMs - ms)));
         pollProjectChanges(scene, rootPath);
-        if (watchCursor_ > afterCursor) break;
     }
 #else
-    (void)clampedMs;
+    (void)timeoutMs;
 #endif
-    return formatProjectChangesJson(scene, rootPath, 0u, 50u, std::nullopt);
+    return projectChanges(scene, rootPath);
 }
 
 } // namespace frame::io

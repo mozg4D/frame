@@ -248,7 +248,7 @@ set(SLANG_SHARED_UNITE_FILTER  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame
 set(SLANG_SHARED_UNITE_RESTORE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_restore.slang")
 set(SLANG_SHARED_UNITE_QEF     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_qef.slang")
 set(SLANG_SHARED_UNITE_RELAX   "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_relax.slang")
-set(SLANG_SHARED_MODULES "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}" "${SLANG_SHARED_VIEWPORT}" "${SLANG_SHARED_PATCH}"
+set(SLANG_SHARED_MODULES "${SLANG_SHARED_PBR}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_studio.h" "${SLANG_SHARED_CURV}" "${SLANG_SHARED_VIEWPORT}" "${SLANG_SHARED_PATCH}"
     "${SLANG_SHARED_UNITE_RASTER}" "${SLANG_SHARED_UNITE_FILTER}" "${SLANG_SHARED_UNITE_RESTORE}"
     "${SLANG_SHARED_UNITE_QEF}" "${SLANG_SHARED_UNITE_RELAX}")
 set(SLANG_SHARED_DEPS "${SLANG_COMMON}" "${SLANG_VIS_LIGHT}" ${SLANG_SHARED_MODULES})
@@ -299,6 +299,15 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
     ENTRY psUiQuad PROFILE ps_6_6 OUTPUT_NAME ui_ps DEPENDS ${SLANG_SHARED_DEPS})
 # Compile the same special CAD surface equations as the PWA.
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(SCENE_RUNTIME "${CMAKE_CURRENT_BINARY_DIR}/frame_programs.inc")
+add_custom_command(OUTPUT "${SCENE_RUNTIME}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_programs.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../index.html" "${SCENE_RUNTIME}"
+    DEPENDS cmake/pack_programs.py "${CMAKE_CURRENT_SOURCE_DIR}/../index.html"
+    VERBATIM)
+target_sources(frame_ui PRIVATE "${SCENE_RUNTIME}")
+target_include_directories(frame_ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 set(PATCH_SHARED "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_revolution.slang"
                  "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_quad.slang"
                  "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_edge_exact.slang"
@@ -426,7 +435,7 @@ add_executable(frame_hub
 )
 set_target_properties(frame_hub PROPERTIES OUTPUT_NAME "frame-hub")
 target_link_libraries(frame_hub PRIVATE
-    frame_compile_opts
+    frame_core
     ws2_32.lib
     bcrypt.lib
 )

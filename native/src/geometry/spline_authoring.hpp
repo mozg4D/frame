@@ -8,12 +8,21 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace frame::spline_authoring {
 
 // Exact base-36 ID generator matching index.html `j(e, t) = t + (e.next++).toString(36)`.
 std::string nextBase36Id(u32& nextId, char prefix);
+
+// The same Float64 de Casteljau construction serves edits and generated profiles.
+inline auto cubicSplitAt(const std::array<Vec3d, 4>& p, f64 t) {
+    const auto mix = [t](Vec3d a, Vec3d b) { return a + (b - a) * t; };
+    const auto a = mix(p[0], p[1]), b = mix(p[1], p[2]), c = mix(p[2], p[3]);
+    const auto d = mix(a, b), e = mix(b, c), mid = mix(d, e);
+    return std::pair{std::array{p[0], a, d, mid}, std::array{mid, e, c, p[3]}};
+}
 
 struct SplitSpan {
     Vec3d point{}, leftA{}, leftB{}, rightA{}, rightB{};
@@ -23,6 +32,21 @@ struct SplitSpan {
 // The authored endpoints and their local handle vectors use the same unit.
 bool splitSpan(Vec3d a, Vec3d ha, Vec3d hb, Vec3d b, f64 t, f64 unitsPerMm,
                bool hasMotionFrames, SplitSpan& out);
+
+// Direct Split needs only the current span, its predecessor and incident
+// boundary references. A stale browser counter can retry the occupied key
+// without touching the cage or transferring its dictionary.
+struct SplitPlan {
+    u32 next, position, vertex = 0, right = 0;
+    enum : u32 { FirstB = 1, PrevEndA = 2, PrevStartB = 4, PrevEndB = 8 };
+    bool prepare(u32 adjacent, u32 occupied = 0);
+    u32 append(SplineCageData& cage, u32 segIdx, f64 t, f64 unitsPerMm, bool preserveHandles) const;
+    static u32 insertion(u32 at, bool reversed) { return reversed ? at : at + 1; }
+};
+
+// Input pairs are [position, oriented edge or incident vertex pair].
+// Output pairs give a splice position and the reference to insert.
+bool planSplitLinks(std::span<u32> links);
 
 // Synchronize the cage's ID counter once before a batch. Returns the new
 // vertex index. The right half is appended, retaining the original left ID.

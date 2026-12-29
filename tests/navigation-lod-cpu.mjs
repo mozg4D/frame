@@ -18,7 +18,7 @@ export async function navigationLodCPU() {
     const space = {lodMotionUntil: 220};
     const env = {
       performance: {now: () => now}, scene: space, renderer: gpu, patchLodDelay: 120,
-      surfaceProbeUI: {}, single: true, viewRevision: 0, splineLoadBatch: false,
+      surfaceProbeUI: {}, single: true, viewRevision: 0, splineLoadBatch: false, splineRecordBatch:null,
       cameraFrameRequested: false, sceneFrameDirty: false, pendingFrame: null,
       drag: {navigated: true}, touchNavigation: null, wheelBusy: false,
       setTimeout(fn, ms) { timers.push({fn, at: now + ms}); return timers.length; },
@@ -155,29 +155,30 @@ export async function navigationLodCPU() {
     assert.equal(mesh.splineWireRevision || 0, Number(active));
     checks.push({name: 'Only a bound wire table invalidates occurrences, active=' + active, pass: true});
   }
-  const lineSource = extractFunction(source, 'nativeSurfaceLineRow', begin);
+  const lineSource = extractFunction(source, 'allocateDrawBinding', begin)+extractFunction(source, 'nativeSurfaceLineRow', begin);
   function lineFixture() {
     const writes = [], retired = [], allocations = [], groups = [];
     const pipeline = {getBindGroupLayout: () => ({})};
     const device = {
-      queue: {writeBuffer: (buffer, _, bytes) => writes.push({buffer, data: [...bytes]})},
+      limits:{minUniformBufferOffsetAlignment:256},
+      queue: {writeBuffer: (buffer, offset, bytes) => writes.push({buffer, offset, data: [...bytes]})},
       createBindGroup(desc) { groups.push(desc); return desc; }
     };
     const gpu = {device, dummyTexture: {view: {}}, dummyReadBuffer: {}, dummyBuffer: {}};
     const state = {pipeline}, mesh = {objectFrame: {}, buffers: [], edgeCounts: [12],
       positions: {}, indices: {}, normals: {}, lines: {}, renderIndices: {}, count: 36, vertexCount: 8};
     const env = {
-      GPUBufferUsage: {UNIFORM: 1, COPY_DST: 2}, releaseGPU: b => retired.push(b),
-      meshAllocator: (r, owner) => (label, size) => {
-        const buffer = {device: r.device, label, size};
+      GPUBufferUsage: {UNIFORM: 1, COPY_DST: 2},
+      releaseGPU: b => { if(b.destroy) b.destroy(); else retired.push(b); },
+      makeGPUBuffer: (device,desc) => {
+        const buffer = {device,...desc};
         allocations.push(buffer);
-        owner.buffers.push(buffer);
         return buffer;
       }
     };
     vm.runInNewContext(lineSource, env);
     const render = (owner = mesh, part = owner) => env.nativeSurfaceLineRow(gpu, state, owner, part);
-    return {gpu, state, mesh, writes, retired, allocations, groups, render};
+    return {gpu, state, mesh, writes, retired, allocations, groups, render,env};
   }
   {
     const {mesh, writes, retired, allocations, groups, render} = lineFixture();
@@ -192,13 +193,16 @@ export async function navigationLodCPU() {
         assert.equal(row.counts, uniforms[i]);
         assert.equal(row.group.entries[0].resource.buffer, positions);
         assert.equal(row.group.entries[1].resource.buffer, lines);
-        assert.equal(row.group.entries[3].resource.buffer, uniforms[i]);
-        assert.deepEqual(writes.at(-1).data, [12, 0, 0, triangles, triangles * i + 1, 0, 0, 0]);
+        assert.equal(row.group.entries[3].resource, uniforms[i]);
+        assert.equal(writes.at(-1).offset,uniforms[i].offset);
+        assert.equal(writes.at(-1).buffer,uniforms[i].buffer);
+        assert.deepEqual(writes.at(-1).data, [triangles * i + 1,0,12,triangles,0,0,0,0]);
         assert.equal(render(m), row);
       }
       assert.equal(writes.length, (j + 2) * owners.length);
     }
-    assert.equal(allocations.length, owners.length);
+    assert.equal(allocations.length, Math.ceil(owners.length/256));
+    assert.equal(new Set(uniforms.map(b=>[allocations.indexOf(b.buffer),b.offset].join(':'))).size,owners.length);
     assert.equal(groups.length, writes.length);
     assert.deepEqual(retired, []);
     checks.push({name: 'Preserve private line counts across 264 occurrence tier changes', pass: true});
@@ -219,7 +223,7 @@ export async function navigationLodCPU() {
     mesh.splineHighlightActive = true;
     mesh.faceBase = 900;
     assert.equal(render().group, row.group);
-    assert.deepEqual(writes.at(-1).data, [12, 0, 0, 12, 901, 1, 0, 1]);
+    assert.deepEqual(writes.at(-1).data, [901,0,12,12,0,1,0,1]);
     checks.push({name: 'Rebind replaced line inputs and update IDs, guard and highlight independently', pass: true});
   }
   for (const cause of ['owner', 'device', 'retired', 'paged']) {
@@ -244,8 +248,8 @@ export async function navigationLodCPU() {
       if (cause === 'retired') mesh.buffers = [];
       mesh.lines = {};
       next = render();
-      assert.equal(next.counts.device, gpu.device);
-      assert.deepEqual(retired, cause === 'device' ? [row.counts] : []);
+      assert.equal(next.counts.page.device, gpu.device);
+      assert.deepEqual(retired, cause === 'device' ? [row.counts.buffer] : []);
     }
     assert.notEqual(next.counts, row.counts);
     checks.push({name: 'Isolate native line uniforms across a change of ' + cause, pass: true});
@@ -265,7 +269,7 @@ export async function navigationLodCPU() {
     assert.equal(mesh.nativeSurfaceLines, row);
     gpu.device.createBindGroup = create;
     assert.notEqual(render().counts, row.counts);
-    assert.deepEqual(retired, [allocations[1], row.counts]);
+    assert.deepEqual(retired, [allocations[1], row.counts.buffer]);
     checks.push({name: 'Failed group assembly preserves the live line uniform until retry', pass: true});
   }
   const groupSource = extractFunction(source, 'meshRenderGroups', begin);
@@ -324,7 +328,7 @@ export async function navigationLodCPU() {
     assert.notEqual(edge, oldEdge);
     assert.equal(groups.length, 6);
     assert.equal(shade.entries.find(e => e.binding === 4).resource.buffer, mesh.connected.flags);
-    assert.equal(shade.entries.find(e => e.binding === 8).resource.buffer, mesh.drawIds.get(0));
+    assert.equal(shade.entries.find(e => e.binding === 8).resource, mesh.drawIds.get(0));
     checks.push({name: 'Reject a stale previous tier after replacing ' + key, pass: true});
   }
   {
@@ -343,11 +347,11 @@ export async function navigationLodCPU() {
     checks.push({name: 'An interrupted replacement keeps both valid tier groups', pass: true});
   }
   {
-    const {gpu, mesh, render, writes, groups} = lineFixture();
-    const env = {poseUniform() {}};
+    const {gpu, mesh, render, writes, groups, env} = lineFixture();
+    env.poseUniform=()=>{};
     Object.assign(gpu, {pipeline: {getBindGroupLayout: () => ({})},
       edgePipeline: {getBindGroupLayout: () => ({})}, meshModeBuffer: {}});
-    Object.assign(mesh, {drawIds: new Map([[0, {}]]), connected: {flags: {}}});
+    Object.assign(mesh, {connected: {flags: {}}});
     vm.runInNewContext(groupSource, env);
     const near = {positions: {}, lines: {}, count: 144}, far = {positions: {}, lines: {}, count: 36};
     const bind = (tier, base) => {
@@ -360,17 +364,20 @@ export async function navigationLodCPU() {
       const current = bind(tier, base);
       assert.equal(current.group, row.group);
       assert.equal(current.counts, a.counts);
-      assert.deepEqual(writes.at(-1).data, [12, 0, 0, tier.count / 3, base + 1, 0, 0, 0]);
+      assert.deepEqual(writes.at(-1).data, [base+1,0,12,tier.count / 3,0,0,0,0]);
     }
     assert.equal(groups.length, 6);
     assert.equal(writes.length, 5);
     far.lines = {};
     assert.notEqual(bind(far, 80).group, b.group);
     assert.equal(groups.length, 7);
+    env.releaseGPU(a.counts);
     mesh.buffers = [];
-    assert.notEqual(bind(near, 80).group, a.group);
+    const current=bind(near,80);
+    assert.notEqual(current.group,a.group);
+    assert.equal(mesh.shadingBindGroup.entries.find(e=>e.binding===8).resource,current.counts);
     assert.notEqual(bind(far, 80).counts, b.counts);
-    assert.equal(groups.length, 9);
+    assert.equal(groups.length, 13);
     checks.push({name: 'Reuse exact native lines without replaying old face ranges or retired counts', pass: true});
   }
   return {pass: true, checks};

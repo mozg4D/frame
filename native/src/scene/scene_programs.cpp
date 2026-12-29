@@ -1,3 +1,4 @@
+#include "core/pure_math.hpp"
 #include "scene_store_internal.hpp"
 #include <cstring>
 
@@ -426,7 +427,8 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
     } else if (p == "camera.fov") {
         if (const auto* cp = self.cameraParams(target)) {
             const CameraParams before = *cp;
-            CameraParams n = before; n.fovDeg = std::clamp(v, 10.0, 140.0);
+            if (!validFovDeg(v)) return false;
+            CameraParams n = before; n.fovDeg = v;
             if (n.fovDeg == before.fovDeg) return true;
             self.setCameraParams(target, n, false);
             if (log) {

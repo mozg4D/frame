@@ -1,4 +1,7 @@
+#include "core/protocol_json.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/command_reply.hpp"
+#include <charconv>
 
 #include "core/pure_math.hpp"
 #include "editor/fields_contract.hpp"
@@ -128,7 +131,7 @@ bool validRecordPayload(const FV& rec, const FV& refsArr, std::string& outError)
         const FV* data = payload->findKey("data");
         u64 vNum = 0u;
         if (!hasOnlyKeys(*payload, {"format", "version", "data"}) || !fmt || fmt->kind != K::String ||
-            fmt->strVal.empty() || fields::utf16LengthUtf8(fmt->strVal).value_or(kMaxAuthorFormatUtf16 + 1u) > kMaxAuthorFormatUtf16 ||
+            fmt->strVal.empty() || !fields::utf16LengthUtf8(fmt->strVal) ||
             !ver || !asSafeNonNegInt(*ver, vNum) || vNum < 1u || !data) {
             outError = "Invalid declared opaque record";
             return false;
@@ -200,8 +203,8 @@ bool validateRecordCore(const FV& rec, std::string& outError, bool nativeHash = 
     if (!id || id->kind != K::String || !author_rules::isValidAuthorRecordId(id->strVal, !nativeHash) ||
         !rev || !asSafeNonNegInt(*rev, revNum, true) ||
         !name || name->kind != K::String ||
-        fields::utf16LengthUtf8(name->strVal).value_or(kMaxAuthorNameUtf16 + 1u) > kMaxAuthorNameUtf16 ||
-        !refs || refs->kind != K::Array || refs->arrayVal.size() > kMaxAuthorRefs) {
+        !fields::utf16LengthUtf8(name->strVal) ||
+        !refs || refs->kind != K::Array) {
         outError = "Invalid author record";
         return false;
     }
@@ -249,10 +252,6 @@ bool validateEnvelopeCore(const FV& env, std::string& outError, bool nativeHash 
         return false;
     }
     const size_t count = legacyMap ? recs->objectVal.size() : recs->arrayVal.size();
-    if (count > kMaxAuthorRecords) {
-        outError = "Invalid author data envelope";
-        return false;
-    }
     std::vector<std::string_view> ids;
     ids.reserve(count);
     for (size_t i = 0; i < count; ++i) {
@@ -277,7 +276,7 @@ bool validateEnvelopeCore(const FV& env, std::string& outError, bool nativeHash 
         ids.insert(pos, rid);
     }
     if (const FV* retired = env.findKey("retired")) {
-        if (retired->kind != K::Array || retired->arrayVal.size() > kMaxAuthorRetired) {
+        if (retired->kind != K::Array) {
             outError = "Invalid retired author IDs";
             return false;
         }
@@ -371,83 +370,49 @@ const char* statusErrorCode(AuthorStatus status) {
     }
 }
 
-bool appendFrameValueJson(const FV& value, std::string& out, bool preserveNegativeZero) {
-    switch (value.kind) {
-    case K::Null: out += "null"; return true;
-    case K::Bool: out += value.boolVal ? "true" : "false"; return true;
-    case K::Int: {
-        if (value.intVal < -kMaxSafeInt || value.intVal > kMaxSafeInt) return false;
-        char buf[32]{};
-        std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(value.intVal));
-        out += buf;
-        return true;
-    }
-    case K::Double: {
-        if (!std::isfinite(value.dblVal)) return false;
-        const f64 v = (!preserveNegativeZero && value.dblVal == 0.0) ? 0.0 : value.dblVal;
-        char buf[64]{};
-        std::snprintf(buf, sizeof(buf), "%.17g", v);
-        out += buf;
-        return true;
-    }
-    case K::String:
-        appendJsonEscaped(out, value.strVal);
-        return true;
-    case K::Array:
-        out.push_back('[');
-        for (size_t i = 0u; i < value.arrayVal.size(); ++i) {
-            if (i > 0u) out.push_back(',');
-            if (!appendFrameValueJson(value.arrayVal[i], out, preserveNegativeZero)) return false;
-        }
-        out.push_back(']');
-        return true;
-    case K::Object:
-        out.push_back('{');
-        for (size_t i = 0u; i < value.objectVal.size(); ++i) {
-            if (i > 0u) out.push_back(',');
-            appendJsonEscaped(out, value.objectVal[i].first);
-            out.push_back(':');
-            if (!appendFrameValueJson(value.objectVal[i].second, out, preserveNegativeZero)) return false;
-        }
-        out.push_back('}');
-        return true;
-    default:
-        return false;
-    }
+bool appendFrameValueJson(const FV& value, std::string& out, bool preserveNegativeZero, const reply::Data* data) {
+    return protocol::appendJson(value, out, preserveNegativeZero, -1, data);
 }
 
-bool sameFrameValue(const FV& a, const FV& b) {
-    auto isNum = [](K k) { return k == K::Int || k == K::Double; };
-    if (isNum(a.kind) && isNum(b.kind)) {
-        if (a.kind == K::Int && b.kind == K::Int) return a.intVal == b.intVal;
-        if (a.kind == K::Double && b.kind == K::Double) return a.dblVal == b.dblVal;
-        const i64 i = (a.kind == K::Int) ? a.intVal : b.intVal;
-        const f64 d = (a.kind == K::Double) ? a.dblVal : b.dblVal;
-        return isSafeIntDouble(d) && static_cast<i64>(d) == i;
-    }
-    if (a.kind != b.kind) return false;
-    switch (a.kind) {
-    case K::Null:   return true;
-    case K::Bool:   return a.boolVal == b.boolVal;
-    case K::String: return a.strVal == b.strVal;
-    case K::Array:
-        if (a.arrayVal.size() != b.arrayVal.size()) return false;
-        for (size_t i = 0u; i < a.arrayVal.size(); ++i) {
-            if (!sameFrameValue(a.arrayVal[i], b.arrayVal[i])) return false;
+bool sameFrameValue(const FV& lhs, const FV& rhs) {
+    struct Pair { const FV* a; const FV* b; size_t next; };
+    std::vector<Pair> stack;
+    auto compare = [&](const FV& a, const FV& b) {
+        if (a.kind != b.kind) {
+            if (!a.isNumber() || !b.isNumber()) return false;
+            const i64 i = a.kind == K::Int ? a.intVal : b.intVal;
+            const f64 d = a.kind == K::Double ? a.dblVal : b.dblVal;
+            return isSafeIntDouble(d) && static_cast<i64>(d) == i;
+        }
+        switch (a.kind) {
+        case K::Int: return a.intVal == b.intVal;
+        case K::Double: return a.dblVal == b.dblVal;
+        case K::Bool: return a.boolVal == b.boolVal;
+        case K::String: return a.strVal == b.strVal;
+        case K::TypedBytes:
+            return a.typedVal.arrayKind == b.typedVal.arrayKind && a.typedVal.bytes == b.typedVal.bytes;
+        case K::Array:
+        case K::Object:
+            if (a.arrayVal.size() != b.arrayVal.size() || a.objectVal.size() != b.objectVal.size()) return false;
+            stack.push_back({&a, &b, 0});
+            break;
+        default: break;
         }
         return true;
-    case K::Object:
-        if (a.objectVal.size() != b.objectVal.size()) return false;
-        for (const auto& [k, av] : a.objectVal) {
-            const FV* bv = b.findKey(k);
-            if (!bv || !sameFrameValue(av, *bv)) return false;
-        }
-        return true;
-    case K::TypedBytes:
-        return a.typedVal.arrayKind == b.typedVal.arrayKind && a.typedVal.bytes == b.typedVal.bytes;
-    default:
-        return true;
+    };
+    if (!compare(lhs, rhs)) return false;
+    while (!stack.empty()) {
+        auto& [a,b,next] = stack.back();
+        const size_t i = next++;
+        if (i < a->arrayVal.size()) {
+            if (!compare(a->arrayVal[i], b->arrayVal[i])) return false;
+        } else if (i < a->objectVal.size()) {
+            const auto& [key, value] = a->objectVal[i];
+            const auto* other = b->objectVal[i].first == key ? &b->objectVal[i].second : b->findKey(key);
+            if (!other || !compare(value, *other)) return false;
+        } else stack.pop_back();
     }
+    return true;
 }
 
 bool sameEncodedFrameValue(std::span<const u8> a, std::span<const u8> b) {
@@ -458,59 +423,47 @@ bool sameEncodedFrameValue(std::span<const u8> a, std::span<const u8> b) {
     return sameFrameValue(va, vb);
 }
 
-bool validateAuthorJsonValue(const FV& value, std::string& outError, AuthorUsage* usage) {
-    size_t items = 0u;
-    size_t textBytes = 0u;
-    auto visit = [&](auto& self, const FV& v, size_t depth) -> bool {
-        if (++items > kMaxAuthorItems || depth > kMaxAuthorDepth) {
-            outError = "Author data exceeds structural limit";
-            return false;
-        }
+bool validateAuthorJsonValue(const FV& value, std::string& outError) {
+    std::vector<const FV*> pending{&value};
+    while (!pending.empty()) {
+        const auto& v = *pending.back();
+        pending.pop_back();
         switch (v.kind) {
         case K::Null:
         case K::Bool:
-            return true;
+            break;
         case K::Int:
             if (v.intVal < -kMaxSafeInt || v.intVal > kMaxSafeInt) {
                 outError = "Author data requires finite safe numbers";
                 return false;
             }
-            return true;
+            break;
         case K::Double:
             if (!std::isfinite(v.dblVal)) {
                 outError = "Author data requires finite numbers";
                 return false;
             }
-            return true;
+            break;
         case K::String: {
             const auto len = fields::utf16LengthUtf8(v.strVal);
-            if (!len || *len > kMaxAuthorStringUtf16) {
-                outError = "Author data requires bounded well-formed Unicode";
+            if (!len) {
+                outError = "Author data requires well-formed Unicode";
                 return false;
             }
-            textBytes += *len * 2u;
-            if (textBytes > kMaxAuthorBytes) {
-                outError = "Author data exceeds text limit";
-                return false;
-            }
-            return true;
+            break;
         }
         case K::Array:
-            if (v.arrayVal.size() > kMaxAuthorItems) {
-                outError = "Sparse or oversized author data array";
-                return false;
-            }
             for (const auto& elem : v.arrayVal) {
-                if (!self(self, elem, depth + 1u)) return false;
+                pending.push_back(&elem);
             }
-            return true;
+            break;
         case K::Object: {
             const size_t sz = v.objectVal.size();
             if (sz <= 16u) {
                 for (size_t i = 0u; i < sz; ++i) {
                     const std::string_view key = v.objectVal[i].first;
                     const auto len = fields::utf16LengthUtf8(key);
-                    if (!len || *len > kMaxAuthorKeyUtf16 || author_rules::isForbiddenPropertyKey(key)) {
+                    if (!len || author_rules::isForbiddenPropertyKey(key)) {
                         outError = "Invalid author data key";
                         return false;
                     }
@@ -520,30 +473,20 @@ bool validateAuthorJsonValue(const FV& value, std::string& outError, AuthorUsage
                             return false;
                         }
                     }
-                    textBytes += *len * 2u;
-                    if (textBytes > kMaxAuthorBytes) {
-                        outError = "Author data exceeds text limit";
-                        return false;
-                    }
-                    if (!self(self, v.objectVal[i].second, depth + 1u)) return false;
+                    pending.push_back(&v.objectVal[i].second);
                 }
-                return true;
+                break;
             }
             std::vector<std::string_view> keys;
             keys.reserve(sz);
             for (const auto& [key, child] : v.objectVal) {
                 const auto len = fields::utf16LengthUtf8(key);
-                if (!len || *len > kMaxAuthorKeyUtf16 || author_rules::isForbiddenPropertyKey(key)) {
+                if (!len || author_rules::isForbiddenPropertyKey(key)) {
                     outError = "Invalid author data key";
                     return false;
                 }
                 keys.push_back(key);
-                textBytes += *len * 2u;
-                if (textBytes > kMaxAuthorBytes) {
-                    outError = "Author data exceeds text limit";
-                    return false;
-                }
-                if (!self(self, child, depth + 1u)) return false;
+                pending.push_back(&child);
             }
             heapSort(keys, [](std::string_view a, std::string_view b) { return a < b; });
             for (size_t i = 1u; i < keys.size(); ++i) {
@@ -552,20 +495,13 @@ bool validateAuthorJsonValue(const FV& value, std::string& outError, AuthorUsage
                     return false;
                 }
             }
-            return true;
+            break;
         }
         default:
             outError = "Author data requires plain JSON values";
             return false;
         }
-    };
-    if (!visit(visit, value, 0u)) return false;
-    std::vector<u8> encoded;
-    if (!hash::encodeFrameValue(value, encoded) || encoded.size() > kMaxAuthorBytes) {
-        outError = "Author data exceeds encoded limit";
-        return false;
     }
-    if (usage) *usage = {items, textBytes, encoded.size()};
     return true;
 }
 
@@ -623,7 +559,6 @@ static FV envelopeFields(u32 version, u64 revision, FV records, FV retired) {
 }
 
 std::vector<const AuthorRecord*> orderedAuthorRecords(const AuthorEnvelope& envelope) {
-    static_assert(kMaxAuthorRecords < AuthorRecord::kUnordered);
     std::vector<const AuthorRecord*> order;
     order.reserve(envelope.records.size());
     for (auto& [_, record] : envelope.records) order.push_back(&record);
@@ -778,55 +713,6 @@ AuthorStatus remapStoredAuthorEnvelope(AuthorEnvelope& env, const StringMap& own
     return validateAuthorCapacity(env, error);
 }
 
-namespace {
-
-// A new canonical retired ID adds one JSON value, 32 UTF-16 code units and at
-// most 34 encoded bytes (a fresh ASCII string). Charge the optional key and
-// array once, including the varint growth at 128 entries. A later write must
-// leave room in every older Undo state, even one with fewer live records.
-AuthorStatus preflightReplay(const FV* before, size_t nextLive, size_t nextRetired,
-                             u32& replayLimit, std::string& error, const AuthorUsage* measured = nullptr) {
-    if (nextLive > kMaxAuthorRecords || nextRetired > kMaxAuthorRetired) {
-        error = "Author record or retired ID limit exceeded";
-        return AuthorStatus::LimitExceeded;
-    }
-    size_t capacity = kMaxAuthorRetired;
-    if (before) {
-        AuthorUsage used{};
-        if (measured) used = *measured;
-        else if (!validateAuthorJsonValue(*before, error, &used)) return AuthorStatus::InvalidArgument;
-        const auto* records = before->findKey("records");
-        const auto* retired = before->findKey("retired");
-        const size_t live = records ? records->arrayVal.size() : 0;
-        const size_t count = retired ? retired->arrayVal.size() : 0;
-        if (count > kMaxAuthorRetired || live > kMaxAuthorRecords) {
-            error = "Invalid previous author capacity";
-            return AuthorStatus::InvalidArgument;
-        }
-        const auto spare = [](size_t available, size_t header) {
-            return available > header ? available - header : 0u;
-        };
-        const size_t wire = spare(kMaxAuthorBytes - used.encodedBytes, retired ? 0u : 11u);
-        size_t extra = std::min({kMaxAuthorRetired - count,
-            spare(kMaxAuthorItems - used.items, retired ? 0u : 1u),
-            spare(kMaxAuthorBytes - used.textBytes, retired ? 0u : 14u) / 64u,
-            wire / 34u});
-        if (count < 128u && count + extra >= 128u && extra * 34u == wire) --extra;
-        capacity = live + count + extra;
-    }
-    const size_t limit = std::min<size_t>(capacity, replayLimit);
-    if (nextLive + nextRetired > limit) {
-        error = "Author history cannot reserve retired IDs within the envelope limits";
-        return AuthorStatus::LimitExceeded;
-    }
-    // Publish only this inverse's capacity. An older, tighter constraint
-    // must expire with the entry that owns it.
-    replayLimit = static_cast<u32>(capacity);
-    return AuthorStatus::Ok;
-}
-
-} // namespace
-
 AuthorEnvelope authorEnvelopeFromValue(const FV& value) {
     AuthorEnvelope env;
     if (const auto* revision = value.findKey("revision")) env.revision = static_cast<u64>(revision->asNumber(0));
@@ -852,7 +738,7 @@ AuthorEnvelope authorEnvelopeFromValue(const FV& value) {
         const auto& id = row.findKey("id")->strVal;
         auto& r = env.records[id];
         r.id = id;
-        r.ordinal = static_cast<u16>(env.records.size() - 1);
+        r.ordinal = env.records.size() - 1;
         r.revision = static_cast<u64>(row.findKey("revision")->asNumber(0));
         r.name = row.findKey("name")->strVal;
         r.kind = row.findKey("kind")->strVal;
@@ -903,8 +789,7 @@ FV authorEnvelopeValue(const AuthorEnvelope& env) {
 }
 
 AuthorStatus validateAuthorCapacity(const AuthorEnvelope& envelope, std::string& error) {
-    if (envelope.records.size() > kMaxAuthorRecords || envelope.retired.size() > kMaxAuthorRetired ||
-        envelope.revision >= static_cast<u64>(kMaxSafeInt)) {
+    if (envelope.revision >= static_cast<u64>(kMaxSafeInt)) {
         error = "Author envelope capacity exceeded";
         return AuthorStatus::LimitExceeded;
     }
@@ -913,7 +798,7 @@ AuthorStatus validateAuthorCapacity(const AuthorEnvelope& envelope, std::string&
 }
 
 AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, const AuthorEnvelope& after,
-                                       std::string& error, u32& replayLimit) {
+                                       std::string& error) {
     for (const auto& id : before.retired) {
         if (!after.retired.contains(id)) {
             error = "Author transition would discard a retired ID";
@@ -932,9 +817,7 @@ AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, const Autho
             return AuthorStatus::Conflict;
         }
     }
-    if (auto status = validateAuthorCapacity(after, error); status != AuthorStatus::Ok) return status;
-    const auto prior = authorEnvelopeValue(before);
-    return preflightReplay(&prior, after.records.size(), after.retired.size(), replayLimit, error);
+    return validateAuthorCapacity(after, error);
 }
 
 AuthorStatus preflightAuthorLedger(const AuthorDataStore& store, Guid128 owner, const AuthorEnvelope* replacement,
@@ -942,8 +825,7 @@ AuthorStatus preflightAuthorLedger(const AuthorDataStore& store, Guid128 owner, 
     using Ledger = author_rules::ReservationLedger;
     auto plan = store.reservations();
     const auto add = [&](size_t prior, const AuthorEnvelope& env) {
-        return env.records.size() > kMaxAuthorRecords || env.retired.size() > kMaxAuthorRetired
-            ? Ledger::Status::OwnerLimit : plan.admit(prior, env.identityCount());
+        return plan.admit(prior, env.identityCount());
     };
     auto status = replacement ? add(store.reservedIds(owner), *replacement) : Ledger::Status::Ok;
     for (const auto* env : addedOwners) {
@@ -976,18 +858,17 @@ AuthorStatus mergeAuthorEnvelopes(FV* current,
                                   bool& outHasEnvelope,
                                   FV& out,
                                   std::string& outError,
-                                  u32& replayLimit, bool nativeHash) {
+                                  bool nativeHash) {
     outHasEnvelope = false;
     out = FV{};
     const bool hasCur = current && current->kind != K::Null && current->kind != K::Undefined;
-    AuthorUsage usage{};
-    const auto valid = [&](const FV& input, AuthorUsage* measure) {
-        return validateAuthorJsonValue(input, outError, measure) &&
+    const auto valid = [&](const FV& input) {
+        return validateAuthorJsonValue(input, outError) &&
                validateEnvelopeCore(input, outError, nativeHash) && input.findKey("records")->kind == K::Array;
     };
-    if (hasCur && !valid(*current, &usage)) return AuthorStatus::InvalidArgument;
+    if (hasCur && !valid(*current)) return AuthorStatus::InvalidArgument;
     const bool hasInput = incoming && incoming->kind != K::Null && incoming->kind != K::Undefined;
-    if (hasInput && !valid(*incoming, nullptr)) return AuthorStatus::InvalidArgument;
+    if (hasInput && !valid(*incoming)) return AuthorStatus::InvalidArgument;
     auto* incRecs = hasInput ? incoming->findKeyMut("records") : nullptr;
     if (!incRecs || incRecs->arrayVal.empty()) {
         if (hasCur) {
@@ -999,10 +880,6 @@ AuthorStatus mergeAuthorEnvelopes(FV* current,
     auto* active = hasCur ? current->findKeyMut("records") : nullptr;
     auto* retired = hasCur ? current->findKeyMut("retired") : nullptr;
     const size_t nextLive = (active ? active->arrayVal.size() : 0) + incRecs->arrayVal.size();
-    const auto status = preflightReplay(hasCur ? current : nullptr, nextLive,
-                                        retired ? retired->arrayVal.size() : 0, replayLimit, outError, &usage);
-    if (status != AuthorStatus::Ok) return status;
-
     u64 curRev = 0u;
     if (hasCur) asSafeNonNegInt(*current->findKey("revision"), curRev);
     FV combinedRecs{};
@@ -1144,8 +1021,7 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
                                     std::string_view currentEpoch,
                                     std::string_view expectedEpoch,
                                     u64 expectedRevision,
-                                    FV incomingRecords,
-                                    u32 replayLimit) {
+                                    FV incomingRecords) {
     AuthorReplacePlan plan{};
     if (currentEpoch != expectedEpoch) {
         plan.status = AuthorStatus::Conflict;
@@ -1161,9 +1037,9 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
         plan.error = "Author data changed; read current revision";
         return plan;
     }
-    if (incomingRecords.kind != K::Array || incomingRecords.arrayVal.size() > kMaxAuthorRecords) {
+    if (incomingRecords.kind != K::Array) {
         plan.status = AuthorStatus::InvalidArgument;
-        plan.error = "records must be an array of at most 512 records";
+        plan.error = "records must be an array";
         return plan;
     }
     orderAuthorRecordFields(incomingRecords);
@@ -1246,7 +1122,7 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
         if (!same) anyDiff = true;
     }
 
-    if (!anyDiff && retiredBefore.size() <= kMaxAuthorRetired) return plan;
+    if (!anyDiff) return plan;
     auto retiredAfter = std::move(retiredBefore);
     const size_t previousCount = retiredAfter.size();
     for (const auto& [oldId, _] : oldMap) {
@@ -1259,28 +1135,6 @@ AuthorReplacePlan planAuthorReplace(const FV& previousEnvelope,
         retiredAfter.erase(std::unique(retiredAfter.begin(), retiredAfter.end()), retiredAfter.end());
     }
 
-    const auto envCas = author_rules::validateCasEnvelope(0u, 0u, prevRev, expectedRevision,
-                                                          incomingRecords.arrayVal.size(), retiredAfter.size());
-    if (envCas == author_rules::CasStatus::EnvelopeRevConflict) {
-        plan.status = AuthorStatus::Conflict;
-        plan.error = "Author data changed; read current revision";
-        return plan;
-    }
-    if (envCas == author_rules::CasStatus::RecordLimitExceeded) {
-        plan.status = AuthorStatus::InvalidArgument;
-        plan.error = "Invalid author data envelope";
-        return plan;
-    }
-    if (envCas == author_rules::CasStatus::RetiredLimitExceeded) {
-        plan.status = AuthorStatus::LimitExceeded;
-        plan.error = "Invalid retired author IDs";
-        return plan;
-    }
-
-    plan.replayLimit = replayLimit;
-    plan.status = preflightReplay(&previousEnvelope, activeIds.size(), retiredAfter.size(),
-                                  plan.replayLimit, plan.error);
-    if (plan.status != AuthorStatus::Ok) return plan;
     FV retArr{};
     if (!retiredAfter.empty()) {
         retArr.kind = K::Array;

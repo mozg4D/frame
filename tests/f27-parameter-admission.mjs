@@ -5,11 +5,11 @@ import assert from 'node:assert/strict';
 const limits = [
   ...['size x','size y','size z'].map(k => ['cube',k,0]),
   ...['mesh','car','human','tree'].map(t => [t,'crease angle',0,180]),
-  ['spline_patch','subdivision',1,256,true],
-  ['unite','resolution',8,2048,true], ['unite','optimize',0,100,true], ['unite','smoothing',0],
+  ['spline_patch','subdivision',1,Math.floor(Math.sqrt(0xffffffff/6)),true],
+  ['unite','resolution',1,32761,true], ['unite','optimize',0,100,true], ['unite','smoothing',0],
   ['render','samples',1,4294967295,true],
-  ['tree','height',100,100000], ['tree','trunks',1,8,true],
-  ['tree','seed',0,99999,true], ['tree','day of year',1,365,true],
+  ['tree','height',2**-126*1000,(2-2**-23)*2**127], ['tree','trunks',1,0xffffffff,true],
+  ['tree','seed',0,0xffffffff,true], ['tree','day of year',1,365,true],
   ...['spread','conifer shape','branching','crookedness','trunk thickness','growth',
       'twig thickness','leaf density','leaf slenderness'].map(k => ['tree',k,0,100])
 ];
@@ -103,6 +103,80 @@ async function checkNumbers(frameWasm, authorRuntime, FrameParameters) {
   console.log('PASS scalar admission, bounds, integer precedence, plugin and startup',values.length,'ABI cases');
 }
 
+function checkSkeleton(wasm) {
+  const base = {units:1,nodes:[{}],skin:{joints:[0]},targetPositions:new Float32Array([0,0,0,1,0,0]),
+    animation:{samplers:[{times:[0,1],values:[0,0,0,1,0,0]}],channels:[{node:0,sampler:0,path:'translation'}]}};
+  const bake = (sampling,options) => wasm.morphBakeSkeleton({...base,...options,sampling:{duration:1,keyframes:true,...sampling}});
+  const middle = [];
+  const {frames,poses} = bake({frameStart:100001,fps:500,putKey(i,frame,value) {
+    if (i === 250) middle.push([frame,value]);
+  }});
+  assert.deepEqual(middle,[[100001,0],[100250,0],[100251,100],[100252,0],[100501,0]]);
+  assert.equal(poses.length,501);
+  assert.equal(frames[250],100251);
+  assert.deepEqual(poses[250],[['0',[.5,0,0]],['1',[.5,0,0]]]);
+  const end = Number.MAX_SAFE_INTEGER;
+  assert.deepEqual(bake({frameStart:end-5,frameEnd:end,samples:5}).frames,[end-5,end-4,end-2,end-1,end]);
+  const legacy = wasm.morphBakeSkeleton({...base,sampleTimes:[1,.25,0]});
+  assert.deepEqual(bake({keyframes:false},{sampleTimes:[1,.25,0]}),{poses:legacy,frames:[]});
+  for(const s of [{frameStart:end-59},{samples:5,frameEnd:3},{keyframes:false,samples:0xffffffff},{fps:Infinity}])
+    assert.throws(()=>bake(s),/skeleton/i);
+  for(const options of [{sampleTimes:[-1]},{nodes:[{parent:0}]},{meshNodeIndex:0,nodes:[{s:[0,0,0]}]}])
+    assert.throws(()=>bake({},options),/skeleton/i);
+  const reference={vertices:{a:[0,0,0],b:[1,0,0]},segments:{s:{a:'a',b:'b',ha:[0,2,0],hb:[0,-2,0]}},
+    freeHandles:{a:{in:[5,6,7],out:[-5,-6,-7]}}};
+  const channel={min:0,max:1,value:1,interpolation:'Linear',directDeltas:true,relativeHandles:true,
+    deltas:[['a',[5,0,0]],['b',[-1,2,3]],['h:s:hb',[1,-1,3]]]};
+  const model={reference,morphs:[channel]}, points=wasm.morphEvaluate(model,[1]);
+  assert.deepEqual(points['h:s:ha'],[5,2,0]);
+  assert.deepEqual(points['h:s:hb'],[1,-1,6]);
+  assert.deepEqual(points['f:a:in'],[10,6,7]);
+  assert.deepEqual(points['f:a:out'],[0,-6,-7]);
+  const inverse=wasm.morphInverse(model,[{id:'h:s:ha',position:[2.5,2,0]}]);
+  assert.ok(inverse.converged&&Math.abs(inverse.values[0]-.5)<.002);
+  channel.relativeHandles=false;
+  assert.deepEqual(wasm.morphEvaluate(model,[1])['h:s:ha'],[0,2,0]);
+  const linear={reference:{vertices:{0:[1,2,3]},segments:{},freeHandles:{}},
+    morphs:[{value:3.5,min:0,max:1,interpolation:'Linear',directDeltas:true,deltas:[['0',[2,0,0]]]}]};
+  assert.deepEqual(wasm.morphEvaluate(linear)['0'],[8,2,3]);
+  assert.deepEqual(wasm.morphEvaluate(linear,[-3.5])['0'],[-6,2,3]);
+  assert.throws(()=>wasm.morphEvaluate(linear,[1e100]),/Float32/);
+  linear.morphs[0].deltas[0][1][0]=1e20;
+  assert.deepEqual(wasm.morphEvaluate(linear,[1e-20])['0'],[2,2,3]);
+  // A quarter-millimetre stroke exposes damping computed in the wrong unit.
+  const rig={reference:{vertices:{0:[0,0,0]},segments:{},freeHandles:{}},
+    morphs:[{...linear.morphs[0],value:0,deltas:[['0',[.25,0,0]]]}]};
+  const target=[{id:'0',position:[.125,0,0]}], options={tolerance:1e-6};
+  const fit=wasm.morphInverse(rig,target,options);
+  assert.ok(Math.abs(fit.values[0]-.499936010238)<1e-9&&Math.abs(fit.error-1.599744e-5)<1e-9);
+  // Wide, nearly collinear pose sets must not allocate a square of the pose count.
+  const channels=2001;
+  rig.morphs=Array.from({length:channels},(_,i)=>({...rig.morphs[0],
+    id:String(i),deltas:[['0',[1,1e-9*(i%3-1),0]]]}));
+  const wide=wasm.morphInverse(rig,target,options);
+  assert.ok(wide.converged&&wide.active===channels&&wide.values.length===channels);
+  assert.ok(Math.abs(wide.values.reduce((a,b)=>a+b,0)-.125)<1e-6);
+  assert.throws(()=>wasm.morphInverse(rig,[{id:'0',position:[Infinity,0,0]}]),/finite targets/);
+  console.log('PASS shared skeleton sampling, moving handles, Linear extrapolation and damped inverse');
+}
+
+function checkQuadPatch(wasm) {
+  const worker = Function('module', wasm.splineWorkerRuntimeSource() +
+    '\nreturn createWorkerSplineBridge(createWorkerWasmRuntime(module));')(wasm.compiledModule());
+  const xyz = new Float32Array([0,0,0,1000,0,0,1000,1000,0,0,1000,0,0,0,1000,1000,0,1000,1000,1000,1000,0,1000,1000]);
+  const faces = new Uint32Array([0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,3,7,6,3,6,2,0,4,7,0,7,3,1,2,6,1,6,5]);
+  const cage = cells => wasm.decodeQuadPatch(worker.quadPatchBytes(xyz,faces,44,cells));
+  for (const [target,fills,level] of [[6,6,6],[64,24,6],[4294967295,24,3]]) {
+    const {data,resolved,subdiv} = cage(target);
+    assert.equal(subdiv,level);
+    assert.equal(resolved.fills.length,fills);
+    const plan = wasm.compileFastPatchTopology(data,resolved,{mode:'organic',subdiv});
+    assert.equal(plan.triangleCount,fills*2*level*level);
+  }
+  for (const n of [5,6.5,4294967296,Infinity]) assert.throws(()=>cage(n),/Quad Patch/);
+  console.log('PASS Quad Patch worker and Organic Fast Patch plans');
+}
+
 async function cpu() {
   const {authorRuntime,fragment,frameWasm,html} = await import('./scene-data-runtime.mjs');
   const {extractScript} = await import('./source-extract.mjs');
@@ -125,18 +199,62 @@ async function cpu() {
     fragment('function parameters(',"register('scene.catalogue'")+';return {parameters,commandParameterPatch};')(
       defs,defaults,plugins,FrameParameters,(code,message)=>{throw Object.assign(Error(message),{code});});
   await checkNumbers(frameWasm,authorRuntime,FrameParameters);
+  checkQuadPatch(frameWasm);
+  checkSkeleton(frameWasm);
+  for (const distance of [1e-20,1e-8,2e8,1e25]) {
+    const zoom=1/distance, rect=[0,0,100,100], origin=[0,0,0];
+    const project = ortho => frameWasm.projectPoint(null,[distance/2,0,distance],ortho,
+      origin,[1,0,0],[0,1,0],[0,0,1],ortho?distance:1,rect);
+    for(const ortho of [true,false]) {
+      const hit=project(ortho);
+      assert.equal(hit.visible,true);
+      assert.deepEqual(hit.screen,[75,50]);
+      const step=frameWasm.cursorZoom(ortho,75,50,100,100,zoom,zoom/0.87,1,distance);
+      assert.ok(Math.abs(step[0]/distance+.065)<1e-14);
+      if (!ortho) assert.ok(Math.abs(step[4]/distance-.87)<1e-14);
+    }
+  }
+  for(const requested of [0,1e-45,1e45,Infinity])
+    assert.equal(frameWasm.cursorZoom(true,50,50,100,100,1,requested,1,1),null);
+  console.log('PASS shared viewport projection and cursor zoom at tiny and distant anchors');
+  const oak = {height:200001,trunks:12,branching:76,'conifer shape':0,growth:100,'leaf density':88};
+  const fits = changes => frameWasm.plantExpansionFits(2,{...oak,...changes});
+  assert.equal(fits({}),true);
+  for (const trunks of [0,1.1,0xffffffff,0x100000000]) assert.equal(fits({trunks}),false);
+  assert.equal(fits({trunks:0xffffffff,growth:0}),true);
+  assert.equal(fits({height:1e42}),false);
+  const bad = {type:'tree',params:{...oak,type:'oak',trunks:0xffffffff,growth:0}};
+  assert.throws(()=>FrameParameters.validate('tree',{growth:100},bad),{code:'INVALID_ARGUMENT'});
+  for(const p of [{seed:-1},{seed:0x100000000},{trunks:0},{trunks:2.5},{trunks:0x100000000}])
+    assert.throws(()=>frameWasm.makePlant({form:'oak',...p}),/seed or trunk count/);
+  console.log('PASS shared plant expansion bounds');
+  // Light properties have native numeric metadata, but are read-only for fields.write.
+  const maxIntensity=100*((2**128-2**104)/(Math.PI*1.8*1.15));
+  for (const [key,min,max] of [['angular size',0,180],['temperature K',1000,40000],['intensity',0,maxIntensity]]) {
+    for (const value of [min,adjacent(min,1),adjacent(max,-1),max])
+      assert.equal(validate('infinite',{[key]:value})[key],value,key);
+    for (const value of [adjacent(min,-1),adjacent(max,1)])
+      assert.throws(()=>validate('infinite',{[key]:value}),{code:'INVALID_ARGUMENT'},key);
+  }
+  for (const key of ['start fillet','end fillet']) {
+    for (const value of [0,1e-11,1e15]) assert.equal(validate('extrude',{[key]:value})[key],value);
+    assert.throws(()=>validate('extrude',{[key]:-1}),{code:'INVALID_ARGUMENT'});
+  }
+  console.log('PASS light and Extrude controls at representable boundaries');
   const covered = new Set();
   let count = 0;
   for (const [type,key,pass,fail] of matrix()) {
     covered.add(type+'.'+key);
     const n = nodes[0] = {id:'test',type,nativeHash:owner,name:'Original',visible:true,params:defaults(defs[type][2])};
+    // Test the full authored count on a dormant tree. Activation checks the generated workload separately.
+    if (key === 'trunks') n.params.growth = 0;
     const field = 'param:'+key;
     const stamp = ()=>{const {epoch,revision}=FrameFields.read(owner,field);return {owner,epoch,revision};};
     assert.deepEqual(validate(type,{}),{});
     for (const [ok,values] of [[true,pass],[false,fail]]) for (const value of values) {
       const label = type+' '+key+' '+JSON.stringify(value), before = commits, s = stamp();
       for (const base of [undefined,n.params]) {
-        const check = ()=>validate(type,{[key]:value},base);
+        const check = ()=>validate(type,key === 'trunks' ? {growth:0,trunks:value} : {[key]:value},base);
         if (ok) assert.equal(check()[key],value,label);
         else assert.throws(check,{code:'INVALID_ARGUMENT'},label);
       }
@@ -165,7 +283,7 @@ async function cpu() {
   const {createRef,updateRef} = Function('nodes','fail',
     fragment('function createFrameNodeLookup(readNodes)', 'let frameLoadNodeIndex=null;')+
     fragment('function objectReference(value, owner = null)', 'function frameSetObjectReference(')+
-    'return {createRef(a){const checked=a.params;'+
+    'return {createRef(a){const checked=a.params,inputs=a.inputs??[];'+
     fragment("const hasSource = a.type !== 'target' && a.params?.object", "setViewerMode('element', 'object');")+
     'return params;},updateRef(n,a){const checked=a.params;'+
     fragment("let source = null;\n          if (n.type === 'instance' && a.params?.object)", 'let change = a.parent !== undefined')+
@@ -246,10 +364,10 @@ async function cpu() {
   const constraints = Function('nodes','node','objectReference',
     fragment('function frameTargetRows(', 'function frameTargetValid(') +
     ';return frameConstraintHierarchyValid;')(sceneRows,resolve,resolve);
-  const inspectInputs = Function('FrameSpline','resolve','refs','descendants','frameConstraintHierarchyValid','fail',
+  const inspectInputs = Function('FrameParameters','FrameSpline','resolve','refs','descendants','frameConstraintHierarchyValid','fail',
     'return (a,checked={})=>{'+fragment('const parent = a.parent ? resolve(a.parent) : null, inputs = refs(',
       "const placement = a.type === 'infinite'")+
-    'return inputs;}')(shapes,resolve,ids=>ids.map(resolve),()=>[],constraints,(code,message)=>{throw Object.assign(Error(message),{code});});
+    'return inputs;}')(FrameParameters,shapes,resolve,ids=>ids.map(resolve),()=>[],constraints,(code,message)=>{throw Object.assign(Error(message),{code});});
   for (const [id,type,object] of [
     ['box','cube'], ['group','group'], ['empty','instance'], ['alias','instance','box'],
     ['nested','instance','alias'], ['cycle','instance','cycle'], ['camera','render'],
@@ -307,6 +425,12 @@ async function cpu() {
   console.log('PASS generator inputs, hierarchy and Instance, Cloner and Target paths');
 
   const kernel = Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
+  const edge = kernel.undirectedEdgeKey;
+  for (const b of [2 ** 20 + 2, 2 ** 26 - 1, 2 ** 26, 2 ** 32 - 1]) {
+    assert.equal(edge(0,b), edge(b,0));
+    assert.notEqual(edge(0,b), edge(1,b-2**20));
+    assert.notEqual(edge(0,b), edge(0,b-1));
+  }
   const previous = globalThis.FrameSpline;
   let sizesTested = 0, families = 0;
   try {
@@ -355,9 +479,9 @@ async function editor(host, call) {
   const durations = [];
   for (const [type,key,start,next,invalid] of [
     ['cube','size x',0,adjacent(100,1),[-1,'2']],
-    ['spline_patch','subdivision',1,256,[0,1.5,257]],
+    ['spline_patch','subdivision',1,257,[0,1.5,26755,3000000000,4294967296]],
     ['unite','optimize',0,100,[101,0.5]],
-    ['tree','seed',0,99999,[100000,'42']],
+    ['tree','seed',0,0xffffffff,[0x100000000,'42']],
     ['render','samples',1,4294967295,[0,4294967296,1.5]]
   ]) {
     await call('scene.new');
@@ -390,7 +514,7 @@ async function editor(host, call) {
       durations.push(performance.now()-t);
       assert.deepEqual(await state(),before,host+' '+type+' rejected '+JSON.stringify(value));
     }
-    await reject('scene.create',{type,name:'x'.repeat(4097)});
+    await reject('scene.create',{type,name:'x\0y'});
     await reject('scene.update',{id:owner,name:'Rejected',params:{missingKey:1}});
     await call('scene.update',{id:owner,params:{[key]:start}});
     await call('fields.write',{writes:[write(field,start)]});

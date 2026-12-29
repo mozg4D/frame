@@ -317,7 +317,7 @@ f64 TransformGizmo::computeQuantStep(const ViewportCamera& cam, u32 viewH, std::
 
 f64 TransformGizmo::computeAdaptiveStep(const ViewportCamera& cam) {
     if (cam.isOrtho()) {
-        const f64 pixel = std::max((cam.orthoHalfHeight() * 2.0) / 720.0, 1e-12);
+        const f64 pixel = cam.orthoHalfHeight() * 2.0 / 720.0;
         const f64 major = std::pow(10.0, std::ceil(std::log10(120.0 * pixel)));
         return major * 0.1;
     }
@@ -1768,7 +1768,7 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
                                         f32 mouseX,
                                         f32 mouseY,
                                         bool softSelection,
-                                        f32 softRadius,
+                                        f64 softRadius,
                                         GizmoPart forcedPart) {
     if (!scene.isAlive(ownerId) || sel.empty(mode)) return false;
     const u32 slot = scene.toDense(ownerId);
@@ -1877,7 +1877,7 @@ bool TransformGizmo::beginComponentDrag(const SceneStore& scene,
         }
     }
     // Canonical HTML: Soft Selection applies in Vertex mode only, with world-space geodesic distances
-    compUseSoftSel_       = (mode == mesh_edit::EditMode::Vertex) && softSelection && (softRadius > 1e-9f);
+    compUseSoftSel_       = (mode == mesh_edit::EditMode::Vertex) && softSelection && (softRadius > 0.0);
     compSoftWeights_.clear();
     u32 softWeightedCount = 0u;
     if (compUseSoftSel_) {
@@ -1931,7 +1931,7 @@ bool TransformGizmo::beginComponentDragEx(const SceneStore& scene,
                                           f32 mouseX,
                                           f32 mouseY,
                                           bool softSelection,
-                                          f32 softRadius,
+                                          f64 softRadius,
                                           bool ctrlCopy,
                                           bool shiftExtrude,
                                           GizmoPart forcedPart) {
@@ -2988,7 +2988,7 @@ void TransformGizmo::buildSceneHelpersDrawList(const SceneStore& scene,
             }
         } else if (k == EntityKind::Camera) {
             const auto* cp = scene.cameraParams(ids[i]);
-            const f64 fovRad = (cp ? std::clamp(cp->fovDeg, 10.0, 140.0) : 45.0) * (kPiD / 180.0);
+            const f64 fovRad = (cp ? cp->fovDeg : 45.0) * (kPiD / 180.0);
             const f64 aspect = (cp && cp->resY > 0) ? (static_cast<f64>(cp->resX) / static_cast<f64>(cp->resY)) : (16.0 / 9.0);
             const u32 camCol = isSel ? packRgba8(102, 228, 255, 255) : packRgba8(92, 168, 232, 200);
             const f32 th = isSel ? 1.8f : 1.25f;
@@ -3158,7 +3158,7 @@ EntityId TransformGizmo::pickSceneHelper(const SceneStore& scene,
             }
         } else if (k == EntityKind::Camera) {
             const auto* cp = scene.cameraParams(eid);
-            const f64 fovRad = (cp ? std::clamp(cp->fovDeg, 10.0, 140.0) : 45.0) * (kPiD / 180.0);
+            const f64 fovRad = (cp ? cp->fovDeg : 45.0) * (kPiD / 180.0);
             const f64 aspect = (cp && cp->resY > 0) ? (static_cast<f64>(cp->resX) / static_cast<f64>(cp->resY)) : (16.0 / 9.0);
             const Vec3d fwd   = axX;
             const Vec3d right = -axZ;

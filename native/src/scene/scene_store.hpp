@@ -1,10 +1,14 @@
 #pragma once
 
 #include "core/job_system.hpp"
+#include "core/units.hpp"
 #include "editor/position.hpp"
+#include "editor/profile.hpp"
+#include "editor/selection.hpp"
 #include "editor/history_journal.hpp"
 #include "editor/parent_edit.hpp"
 #include "scene/cloner.hpp"
+#include "scene/lighting.hpp"
 #include "scene/scene_frame.hpp"
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
@@ -38,7 +42,7 @@
 
 namespace frame {
 
-namespace editor { enum class HierarchyOp : uint32_t; struct ReplayOrder; }
+namespace editor { enum class HierarchyOp : uint32_t; struct HierarchyRow; struct HierarchyWrite; struct ReplayOrder; }
 namespace hash { struct FrameValue; }
 
 enum EntityFlags : u8 {
@@ -108,14 +112,14 @@ struct SplineNodeData {
     SplineCageData  cage{};
     bool            isSurfacePatch  = false; // If true, evaluates live SplinePatch surface mesh!
     SplinePatchMode patchMode       = SplinePatchMode::Cad;
-    u32             subdiv          = 6;     // 1..256 (Organic mode)
+    u32             subdiv          = 6;     // Full Organic resolution
     bool            autoLod         = true;
     f64             approxAngleDeg  = 10.0;  // Authoring approximation angle (degrees)
 };
 
 struct SplinePatchParams {
     SplinePatchMode mode                  = SplinePatchMode::Cad;
-    u32             subdiv                = 6;     // 1..256
+    u32             subdiv                = 6;     // Full Organic resolution
     bool            autoLod               = true;
     PatchUvTable    patchUV{};
     bool            hasPatchUV            = false;
@@ -177,6 +181,19 @@ struct MaterialFaceTag {
     std::string              surfaceName; // Optional single named surface reference
     std::vector<std::string> surfaceNames;// Optional multi-surface references
     u32 authoredFaceMaskBytes = 0; // A serialized all-zero mask is distinct from an unmasked whole-object tag.
+    u32 maskTriangleCount = 0; // Partial patch masks are valid for their original tessellation only.
+    bool hasCells() const {
+        return !cellIndices.empty() || !cellKeys.empty() || !surfaceName.empty() || !surfaceNames.empty();
+    }
+};
+
+// A key without a source path may identify a single cell only. Two
+// instances of the same profile can legitimately have the same edge IDs.
+struct PatchCellIndex {
+    std::vector<std::string> keys;
+    std::unordered_map<std::string, u32> byKey;
+    explicit PatchCellIndex(std::vector<std::string> source);
+    u32 find(const std::string& key) const;
 };
 
 struct MaterialDiagnosticWarning {
@@ -201,6 +218,7 @@ struct ResolvedSplineSummary {
     u32 activeLod = 0; // Zero means full detail.
     patch_lod::Profile lod{};
     std::weak_ptr<const RmfRibbonLayout> layout;
+    SplineCageData::Bounds controls{}; // Display handles in the authored local frame.
     u32 requestedLod = activeLod; // The displayed tier changes only after successful evaluation.
     f32 lodScale() const { return requestedLod ? static_cast<f32>(requestedLod) / static_cast<f32>(lod.full) : 1.0f; }
 };
@@ -247,29 +265,23 @@ enum class LightKind : u8 {
 struct LightParams {
     LightKind kind         = LightKind::Directional;
     Vec3f     color{1.0f, 1.0f, 1.0f};
-    f32       intensity    = 1.0f;  // 100% matching canonical HTML
-    f32       radius       = 30.0f; // 30° angular size matching canonical HTML
+    f64       intensity    = 1.0;   // Normalized, 1 = 100%
+    f64       radius       = 30.0;  // Directional angular size in degrees or point radius
     bool      showHelper   = true;  // Dual Light visibility: independent 3D helper vs kEntityEnabled illumination
     f32       temperatureK = 6500.0f;
-};
-
-// Canonical index.html:35453 Kelvin <-> Linear RGB helpers shared by Light UI and HASH I/O
-inline Vec3f kelvinToLinearRgb(f64 kelvin) {
-    const f64 k = std::clamp(kelvin, 1000.0, 40000.0);
-    const f64 t = k / 100.0;
-    const f64 r = (t <= 66.0) ? 255.0 : 329.6987 * std::pow(t - 60.0, -0.1332048);
-    const f64 g = (t <= 66.0) ? (99.4708 * std::log(t) - 161.1196) : (288.1222 * std::pow(t - 60.0, -0.0755148));
-    const f64 b = (t >= 66.0) ? 255.0 : (t <= 19.0 ? 0.0 : (138.5177 * std::log(t - 10.0) - 305.0448));
-    const f64 norm[3] = {1.0, 0.9923379987829931, 0.9577215677125558};
-    const f64 raw[3]  = {r, g, b};
-    f64 lin[3]{};
-    f64 peak = 1e-6;
-    for (int i = 0; i < 3; ++i) {
-        lin[i] = std::pow(std::clamp(raw[i], 0.0, 255.0) / 255.0, 2.2) / norm[i];
-        peak = std::max(peak, lin[i]);
+    // Preserve the exact HASH and UI value across percent -> ratio -> percent.
+    f64 authoredPercent = 100.0;
+    static constexpr f64 maxRadius(LightKind type) {
+        return type == LightKind::Point ? static_cast<f64>(std::numeric_limits<f32>::max()) : 180.0;
     }
-    return {static_cast<f32>(lin[0] / peak), static_cast<f32>(lin[1] / peak), static_cast<f32>(lin[2] / peak)};
-}
+    bool setPercent(f64 value) {
+        if (!(value >= 0 && value <= maxLightPercent)) return false;
+        authoredPercent = value;
+        intensity = value / 100.0;
+        return true;
+    }
+    f64 percent() const { return intensity == authoredPercent / 100.0 ? authoredPercent : intensity * 100.0; }
+};
 
 inline f64 linearRgbToKelvin(Vec3f rgb) {
     const f32 mx = std::max({rgb.x, rgb.y, rgb.z, 1e-5f});
@@ -289,7 +301,7 @@ inline f64 linearRgbToKelvin(Vec3f rgb) {
 struct alignas(16) GpuSceneLight {
     Vec4f posOrDirGpuOrigin{0.55f, 0.78f, 0.42f, 0.0f}; // xyz = dir (w=0) or posGpuOrigin (w=1)
     Vec4f colorAndIntensity{1.0f, 0.97f, 0.93f, 2.5f};  // rgb = linear color, w = intensity
-    Vec4f params{0.45f, 1.0f, 0.0f, 0.0f};              // x = radius, y = enabled
+    Vec4f params{0.45f, 1.0f, 0.0f, 0.0f};              // radius, positive sharpness if enabled, raster energy, PT flux
 };
 static_assert(sizeof(GpuSceneLight) == 48);
 
@@ -315,9 +327,9 @@ struct EvaluatedOccurrence {
     u32              meshIndex            = kInvalidU32;
     u32              materialId           = kInvalidU32;
     BoundingSphere4f localSphere{};
-    u32              colorRgba8           = packRgba8(185, 195, 210, 255);
-    u8               roughness8           = 115;
-    u8               metallic8            = 20;
+    u32              colorRgba8           = kUnboundColor;
+    u8               roughness8           = kUnboundRoughness;
+    u8               metallic8            = kUnboundMetallic;
     u8               matType              = 0;
     u8               flags                     = kEntityVisible | kEntityEnabled;
     bool             isSymmetryOccurrence      = false;
@@ -345,9 +357,9 @@ struct EntityCreateDesc {
     u32         meshIndex   = kInvalidU32;
     u32         materialId  = kInvalidU32; // Optional index into SceneStore::materials()
     BoundingSphere4f localSphere{0.0f, 0.0f, 0.0f, 1.0f};
-    u32         colorRgba8  = packRgba8(185, 195, 210, 255);
-    u8          roughness8  = 115;
-    u8          metallic8   = 20;
+    u32         colorRgba8  = kUnboundColor;
+    u8          roughness8  = kUnboundRoughness;
+    u8          metallic8   = kUnboundMetallic;
     u8          matType     = 0; // 0=PBR, 1=SmartGlass, 2=SmartSSS
     u8          flags       = kEntityVisible | kEntityEnabled;
     bool        folded      = false;
@@ -391,16 +403,15 @@ struct EntitySnapshot {
     u32              meshIndex   = kInvalidU32;
     u32              materialId  = kInvalidU32;
     BoundingSphere4f localSphere{};
-    u32              colorRgba8  = packRgba8(185, 195, 210, 255);
-    u8               roughness8  = 115;
-    u8               metallic8   = 20;
+    u32              colorRgba8  = kUnboundColor;
+    u8               roughness8  = kUnboundRoughness;
+    u8               metallic8   = kUnboundMetallic;
     u8               matType     = 0;
     u8               flags       = kEntityVisible | kEntityEnabled;
     // Only group authoring entries exchange mutable properties on removal.
     bool             groupPayload = false;
     bool             folded = false;
-    bool             hasGroupPivot = false;
-    bool             hasExtrudeDefaultPivot = false;
+    bool             hasExplicitPivot = false;
     i32              siblingOrder = kInvalidSiblingOrder;
 
     bool               hasInstance    = false;
@@ -492,7 +503,7 @@ struct HistoryEntityCreateOp {
     Guid128                           stashedBarkMatGuid{};
     Guid128                           stashedFoliageMatGuid{};
     std::vector<Guid128>              stashedMeshPaletteGuids;
-    std::vector<u16>                  stashedMeshTriMats;
+    FaceMaterialSlots                 stashedMeshTriMats;
 };
 
 struct HistoryEntityDeleteOp {
@@ -588,6 +599,7 @@ enum class EntityMetaField : u8 {
     ParamSolidDesc,
     ParamSplineDesc,
     PlantParams,
+    StockAssetParams,
 };
 
 template <typename T>
@@ -622,7 +634,8 @@ using HistoryMetaPayload = std::variant<
     MetaBeforeAfter<cad::UniteParams>,
     MetaBeforeAfter<parametric::ParamSolidDesc>,
     MetaBeforeAfter<parametric::ParamSplineDesc>,
-    MetaBeforeAfter<plants::PlantParams>>;
+    MetaBeforeAfter<plants::PlantParams>,
+    MetaBeforeAfter<StockAssetParams>>;
 
 struct HistoryEntityMetaOp {
     Guid128            entityGuid{};
@@ -651,7 +664,6 @@ class SceneStore;
 struct HistoryAuthorOp {
     Guid128 owner{};
     AuthorEnvelope alternate;
-    u32 inverseLimit;
     bool hadEnvelope = false; // Atomic rollback distinguishes absence from an empty owner.
 };
 
@@ -761,7 +773,6 @@ struct AuthorTransfer {
 
 private:
     std::optional<AuthorEnvelope> root_;
-    u32 inverseLimit_ = kInvalidU32;
 };
 
 // Independent scene clipboard (freezes source-time subtree snapshots so later edits never affect Paste)
@@ -838,7 +849,7 @@ public:
     void setEnabled(EntityId id, bool enabled);
     bool isFolded(EntityId id) const;
     bool setFolded(EntityId id, bool folded);
-    bool hasGroupPivot(u32 slot) const { return groupPivots_[slot]; }
+    bool hasExplicitPivot(u32 slot) const { return explicitPivots_[slot]; }
     void setSelected(EntityId id, bool selected);
     void toggleSelected(EntityId id);
     void setSelection(std::span<const EntityId> ids);
@@ -852,6 +863,12 @@ public:
     void selectSingle(EntityId id);
 
     // Undo-aware property mutators
+    struct PropertyUpdate {
+        EntityId id;
+        std::optional<std::string_view> name;
+        std::optional<bool> visible, enabled;
+    };
+    void applyProperties(std::span<const PropertyUpdate> changes, HistoryEntry& history);
     bool setNameWithUndo(EntityId id, std::string name);
     bool setVisibleWithUndo(EntityId id, bool visible);
     bool setEnabledWithUndo(EntityId id, bool enabled);
@@ -863,6 +880,10 @@ public:
                                       u32 materialId,
                                       std::span<const u32> faceIndices,
                                       std::span<const u32> cellIndices);
+    bool assignMaskedMaterialWithUndo(EntityId id, MaterialFaceTag tag,
+                                      std::vector<CanonicalMesh>* meshes);
+    void appendMaterialTagEdit(HistoryEntry& history, EntityId id, u32 nextBase,
+                               std::vector<MaterialFaceTag> tags, std::vector<CanonicalMesh>* meshes = nullptr);
     bool removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex);
     bool transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, EntityId dstId, bool copyMode);
     bool setPlantParamsAndNameWithUndo(EntityId id, const plants::PlantParams& p, std::string newName);
@@ -935,6 +956,8 @@ public:
     const QuadPatchTag*              quadPatchTag(EntityId id) const;
     QuadPatchTag&                    ensureQuadPatchTag(EntityId id);
     void                             removeQuadPatchTag(EntityId id);
+    static bool prepareQuadPatch(QuadPatchTag& tag, CanonicalMesh& surface, JobSystem* jobs = nullptr,
+                                 const cad::QuadPatchGpuSolveFn& solver = {});
 
     const std::vector<MaterialFaceTag>* materialTags(EntityId id) const;
     void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
@@ -946,7 +969,8 @@ public:
                                  std::vector<u32>& outCells,
                                  std::vector<std::string>* outMissingSurfaces = nullptr,
                                  std::vector<std::string>* outMissingKeys = nullptr,
-                                 std::vector<u32>* outOutOfRange = nullptr) const;
+                                 std::vector<u32>* outOutOfRange = nullptr,
+                                 const PatchCellIndex* index = nullptr) const;
     std::vector<MaterialDiagnosticWarning> validateMaterials(const std::vector<CanonicalMesh>* meshes,
                                                              EntityId filterEntity = EntityId::invalid()) const;
     struct EntityMaterialChip {
@@ -958,22 +982,20 @@ public:
         bool    isPaletteFallback = false;
     };
     static bool isUnmaskedMaterialTag(const MaterialFaceTag& tag) {
-        return tag.faceIndices.empty() && tag.cellIndices.empty() && tag.cellKeys.empty() &&
-               tag.surfaceName.empty() && tag.surfaceNames.empty() && tag.authoredFaceMaskBytes == 0u;
+        return tag.faceIndices.empty() && !tag.hasCells() && tag.authoredFaceMaskBytes == 0u;
     }
     std::vector<EntityMaterialChip> collectEntityMaterialChips(EntityId id,
                                                                std::span<const CanonicalMesh> meshes = {}) const;
     bool remapEntityMaterialFaceTags(EntityId id, std::span<const u32> oldToNewTriMap, u32 newTriCount);
     bool remapEntityMaterialFaceTagsBySourceFaces(EntityId id, std::span<const i32> sourceFaces);
-    void applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh) const;
+    void applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh, const PatchCellIndex* index = nullptr) const;
     u32  effectiveMaterialId(EntityId id) const; // Resolves own unmasked material or inherited ancestor material!
 
     // Scene Documentation (Doc) & AuthorData stores
     SceneDocStore&                  documentation() { return doc_; }
     const SceneDocStore&            documentation() const { return doc_; }
     // Call after the common transition and ledger preflight, before committing history.
-    u32 authorReplayLimit(Guid128 owner) const;
-    void publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next, u32 inverseLimit);
+    void publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next);
     AuthorDataStore&                authorData() { return authorData_; }
     const AuthorDataStore&          authorData() const { return authorData_; }
     FrameFieldsStore&               fields() { return fields_; }
@@ -1003,22 +1025,24 @@ public:
     const std::vector<UnknownHashRecord>& unknownHashRecords() const { return unknownHashRecords_; }
 
     // Canonical 9-mode HASH shading persistence (0..5 legacy + 6=render, 7=render-wire, 8=render-isoparms)
-    u8   savedShadingMode() const { return savedShadingMode_; }
-    void setSavedShadingMode(u8 m) {
-        savedShadingMode_ = (m <= 8u) ? m : 2u;
-        savedViewShadings_[savedActiveViewIndex_] = savedShadingMode_;
-    }
+    u8   savedShadingMode() const { return savedViewShadings_[savedActiveViewIndex_]; }
+    void setSavedShadingMode(u8 m) { setSavedViewShading(savedActiveViewIndex_, m); }
     u8   savedViewShading(u8 idx) const { return savedViewShadings_[idx <= 3u ? idx : 0u]; }
     void setSavedViewShading(u8 idx, u8 m) {
         const u8 i = (idx <= 3u) ? idx : 0u;
         const u8 v = (m <= 8u) ? m : (i == 0u ? 2u : 4u);
         savedViewShadings_[i] = v;
-        if (i == savedActiveViewIndex_) savedShadingMode_ = v;
     }
     u8   savedActiveViewIndex() const { return savedActiveViewIndex_; }
     void setSavedActiveViewIndex(u8 idx) { savedActiveViewIndex_ = (idx <= 3u) ? idx : 0u; }
     bool savedSingleView() const { return savedSingleView_; }
     void setSavedSingleView(bool s) { savedSingleView_ = s; }
+    bool uniteResolutionFits(u32 resolution, EntityId frame, std::span<const EntityId> inputs) const;
+    bool uniteResolutionFits(u32 resolution, EntityId owner) const {
+        return uniteResolutionFits(resolution, owner, childrenOf(owner));
+    }
+    bool organicPatchFits(u32 subdiv, EntityId id, bool uv = false,
+                          std::span<const EntityId> inputs = {}) const;
     const ResolvedSplineSummary* resolvedSplineSummary(EntityId id) const {
         auto it = resolvedSplineSummaries_.find(id.raw);
         return it != resolvedSplineSummaries_.end() ? &it->second : nullptr;
@@ -1027,10 +1051,15 @@ public:
         auto it = booleanEvalReports_.find(id.raw);
         return it != booleanEvalReports_.end() ? &it->second : nullptr;
     }
+    const DisplayUnit& displayUnit() const { return kDisplayUnits[savedDisplayUnit_]; }
+    void stepDisplayUnit(int delta) {
+        const i64 next = i64{savedDisplayUnit_} + delta;
+        savedDisplayUnit_ = static_cast<u8>(std::clamp<i64>(next, 0, std::size(kDisplayUnits) - 1));
+    }
     u8   savedDisplayUnit() const { return savedDisplayUnit_; }
-    void setSavedDisplayUnit(u8 u) { savedDisplayUnit_ = (u <= 6u) ? u : 2u; }
+    void setSavedDisplayUnit(u8 u) { savedDisplayUnit_ = validUnit(u) ? u : kMillimeters; }
     u8   savedRescaleUnit() const { return savedRescaleUnit_; }
-    void setSavedRescaleUnit(u8 u) { savedRescaleUnit_ = (u <= 6u) ? u : 2u; }
+    void setSavedRescaleUnit(u8 u) { savedRescaleUnit_ = validUnit(u) ? u : kMillimeters; }
     const std::vector<f64>& savedHashCamera() const { return savedHashCamera_; }
     void setSavedHashCamera(std::vector<f64> camera) { savedHashCamera_ = std::move(camera); }
     bool applySceneControlProperty(const std::string& targetNameOrGuid, const std::string& propertyPath, f64 value, bool boolVal);
@@ -1100,19 +1129,6 @@ public:
     }
     bool hasActivePhysics() const { return !physicsTags_.empty(); }
     void markCadDirty() { ++cadGeneratorRevision_; }
-    void markSplinePatchesDirtyForGpu() {
-        const u32 n = count();
-        for (u32 i = 0; i < n; ++i) {
-            const EntityId id = entityIds_[i];
-            if (kinds_[i] == EntityKind::SplinePatch) {
-                pendingAutoLodEntities_.insert(id.raw);
-            } else if (kinds_[i] == EntityKind::Spline) {
-                if (const auto* sd = splineData(id); sd && sd->isSurfacePatch) {
-                    pendingAutoLodEntities_.insert(id.raw);
-                }
-            }
-        }
-    }
     u64  cadGeneratorRevision() const { return cadGeneratorRevision_; }
     EntityId splinePreviewOwner(EntityId source, u64 evaluatedRevision) const;
     void setInteractiveTransformActive(bool active) {
@@ -1132,19 +1148,28 @@ public:
     };
     enum class ProfilePurpose { Display, Inspect, MakeEditable };
     bool buildGeneratorCage(EntityId owner, ProfileSurface& out, ProfilePurpose purpose) const;
+    bool visitProfileCages(EntityId owner, EntityId child,
+        const std::function<void(const SplineCageData&, const Mat4d&)>& visit,
+        std::vector<std::string>* sourcePaths = nullptr) const;
     bool evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                std::vector<u32>& outRebuiltMeshIndices,
                                const GpuSplinePatchFn& gpuPatchFn = {},
                                const cad::QuadPatchGpuSolveFn& quadPatchGpuFn = {},
                                JobSystem* jobs = nullptr);
+    void publishCad(std::vector<CanonicalMesh>& meshes, JobSystem* jobs = nullptr,
+                    const cad::QuadPatchGpuSolveFn& quadPatchGpuFn = {});
     SplinePatchOptions splinePatchOptions(EntityId id) const;
     using AutoLodView = patch_lod::View;
     bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
     bool updateSplinePatchAutoLodViews(std::span<const AutoLodView> views, bool componentEdit = false);
     bool restoreSplinePatchFullLod();
+    bool hasReducedPatchMeshes() const;
+    bool ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, std::span<const EntityId> owners);
     bool ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, EntityId only = EntityId::invalid());
+    inline static std::function<bool()> physicsCheckpoint;
     bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
-                           const GpuSplinePatchFn& gpuPatchFn = {}, EntityId onlyEntity = EntityId::invalid());
+                           const GpuSplinePatchFn& gpuPatchFn = {}, EntityId onlyEntity = EntityId::invalid(),
+                           PhysicsProgress* progress = nullptr);
 
     // Optional mesh span for Surface Cloner sampling
     void setSurfaceClonerMeshes(std::span<const CanonicalMesh> meshes) {
@@ -1159,8 +1184,12 @@ public:
     // Hierarchy & Scene Graph Core Operations (all Undo-integrated & cycle-safe!)
     EntityId              parentOf(EntityId id) const;
     std::vector<EntityId> childrenOf(EntityId id) const;
+    // Read-only preorder. Returning false prunes the current branch.
+    void visitSubtree(EntityId root, const std::function<bool(EntityId, u32)>& descend) const;
     std::vector<EntityId> subtreeOf(EntityId root) const;
     bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
+    struct TimedTransform { Guid128 id; SceneFrame world; };
+    std::vector<TimedTransform> sampleWorldTransforms(std::span<const EntityId> owners, f64 frame) const;
     bool                  isTargetLinkValid(EntityId targetEntity, EntityId refEntity) const;
     bool                  validTargetGraph(EntityId owner, EntityId parent,
                                            std::optional<Guid128> reference = std::nullopt) const;
@@ -1259,11 +1288,11 @@ public:
     bool isDefaultMaterial(u32 materialId) const {
         return materialId == 0u && !materials_.empty() && materials_[0].name == "Default";
     }
-    bool isMaterialReferencedLive(u32 matIdx, const std::vector<CanonicalMesh>* meshesOverride = nullptr) const;
+    bool isMaterialReferencedLive(u32 matIdx, std::span<const CanonicalMesh> meshes = {}) const;
     void eraseMaterialAtAndRemap(u32 removeIdx, std::vector<CanonicalMesh>* meshesOverride = nullptr);
     u32  ensureDefaultMaterial();
     // Only an unchanged, generated placeholder can be absent from HASH.
-    bool hasUnusedHierarchyDefault() const;
+    bool hasUnusedGeneratedDefault(std::span<const CanonicalMesh> meshes) const;
     u32  addTextureAsset(TextureAssetRecord asset);
     u32  deduplicateOrAddTextureAsset(TextureAssetRecord asset);
     bool removeTextureAssetByGuid(Guid128 guid);
@@ -1342,6 +1371,12 @@ public:
     Mat4d objectFrameMm(u32 slot, bool objectSpace) const;
     bool setObjectPositionMm(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo);
     void commitTransformDelta(TransformDeltaEntry&& entry);
+    struct AttributeEdit {
+        std::string name;
+        HistoryEntityMetaOp params;
+    };
+    std::vector<AttributeEdit> beginAttributes(std::span<const EntityId> ids) const;
+    void finishAttributes(std::vector<AttributeEdit>& edits, const char* label = nullptr);
     void commitHistory(HistoryEntry&& entry);
     void coalesceUndoEntriesSince(UndoMark mark, std::string label);
     void coalesceUndoEntriesSince(u32 startDepth, std::string label);
@@ -1390,6 +1425,7 @@ public:
     // Selection chronology survives dense slot compaction. Borrow until the next selection edit.
     std::span<const EntityId>    selectionOrder() const { return selectedList_; }
     std::vector<EntityId>        selectedEntities() const;
+    std::vector<EntityId>        distinctRoots(std::vector<EntityId> ids, bool transform) const;
     std::vector<EntityId>        selectedRoots() const; // Excludes entities whose ancestor is also selected
     const std::vector<EntityId>& selectedRootsCached() const;
     std::vector<EntityId>        selectedTransformRoots() const; // Stops at Cloner boundaries
@@ -1423,8 +1459,6 @@ public:
                !booleanParams_.empty() || !uniteParams_.empty() || !splinePatchParams_.empty() ||
                !extrudeParams_.empty() || !latheParams_.empty() || !sweepParams_.empty();
     }
-    // A host may report the actual memory available for growing occurrence buffers.
-    inline static u64 (*availableOccurrenceBytes)() = nullptr;
     bool collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
                                      bool includeSuppressedSelectedSources = true) const;
     bool collectGeneratorOccurrencesFor(EntityId genId,
@@ -1461,7 +1495,8 @@ public:
     bool validateGeneratorDiagnostic(EntityId genId, std::string* outError = nullptr) const;
 
     // Collects active scene Light entities packed relative to current gpuOrigin() (max 16 lights)
-    void collectGpuLights(std::vector<GpuSceneLight>& outLights) const;
+    // Returns the occupied Solid slots, including disabled lights. GPU rows include active lights only.
+    u32 collectGpuLights(std::vector<GpuSceneLight>& outLights) const;
 
     // Floating Origin rebasing & GPU instance packing (includes generator-expanded occurrences when present!).
     // Returns true if full GPU buffer upload is required; otherwise dirtySlots lists partial updates.
@@ -1509,7 +1544,15 @@ public:
     Guid128  allocateFreshGuid();
 
 private:
-    void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out) const;
+    editor::ProfileNode profileNode(u32 slot) const;
+    enum class CadChange : u8 { Geometry, Local, Pivot };
+    void changeCadInput(EntityId id, CadChange change);
+    void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out,
+                                      std::vector<std::string>* sourcePaths = nullptr) const;
+    void collectPatchSources(EntityId owner, std::vector<SplineCageData>& cages, std::vector<std::string>* paths,
+                             std::vector<EntityId>* consumed = nullptr) const;
+    bool resolvePatchSources(EntityId owner, SplineCageData* surface, std::vector<std::string>* keys) const;
+    void bindPatchMasks(EntityId id, const CanonicalMesh& mesh, const PatchCellIndex& index);
     void ensureChildIndex() const;
     u32 applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, std::string_view name,
                        bool recordUndo, EntityKind kind = EntityKind::Group, Guid128 reference = {});
@@ -1517,11 +1560,14 @@ private:
         std::vector<editor::TargetRow> rows;
         std::vector<EntityId> owners;
         EntityId camera = EntityId::invalid();  // optional first slot for navigation
+        std::span<const EntityId> requested;
+        std::vector<u32> requestedRows;
     };
     bool readTargetGraph(TargetGraph& graph, bool evaluate, EntityId owner = EntityId::invalid(),
                          EntityId parent = EntityId::invalid(), std::optional<Guid128> reference = {},
                          const std::unordered_set<u32>* adopted = nullptr) const;
-    SceneFrame evaluatedFrame(u32 slot, const SceneFrame* parent, const SceneFrame* goal = nullptr) const;
+    SceneFrame evaluatedFrame(u32 slot, const SceneFrame* parent, const SceneFrame* goal = nullptr,
+                              const SceneFrame* sampledLocal = nullptr) const;
     bool freezeDeletedTargets(std::span<const EntityId> ids, std::span<const u8> removed,
                               TransformDeltaEntry& delta) const;
 
@@ -1531,10 +1577,14 @@ private:
     std::vector<u32> orderedRootSlots() const;
     std::span<const u32> childSlotsOf(u32 parentSlot) const;
     void rebuildDepthOrder();
+    std::vector<editor::VisibilityRow> displayRows() const;
+    u32 localVisibility(u32 slot) const;
+    u32 effectiveVisibility(u32 slot) const;
+    void markVisibilityDirty(u32 slot);
     void markDirtySlot(u32 denseSlot);
+    u32 packGpuMaterial(u8 flags, u32 material, u32 color, u8 rough, u8 metal, u8 type) const;
     void packGpuSlot(u32 denseSlot, GpuInstanceData& dst) const;
     void packOccurrence(const EvaluatedOccurrence& occ, GpuInstanceData& dst) const;
-    std::vector<EntityId> distinctRoots(std::span<const EntityId> ids) const;
     bool applyInstanceLocalization(const HistoryLocalizeOp& op, bool undo);
     void applyConvertedSnapInPlace(EntityId target, const EntitySnapshot& snap);
     void publishHistory(HistoryEntry&& entry);
@@ -1554,8 +1604,8 @@ private:
     void refreshHistoryTextureBytes();
     void resolveMaterialTextureGuids(MaterialRecord& material) const;
     struct MaterialBindingsSnapshot;
-    bool commitMaterialTagEdit(EntityId id, u32 nextBase, const std::vector<MaterialFaceTag>& beforeTags,
-                               const std::vector<MaterialFaceTag>& afterTags, const char* label);
+    u32 applyMaterialAliasesWithUndo(std::span<CanonicalMesh>, std::vector<u32> aliases, HistoryEntry entry);
+    u32 commitMaterialBinding(HistoryEntry entry, u32 materialId);
     void captureMaterialTextureGuids(MaterialRecord& material) const;
     std::unordered_map<u32, u32> replaceMaterialsPreservingExternal(const std::vector<MaterialRecord>& targetMats);
     void remapExternalMaterialReferences(const std::unordered_map<u32, u32>& extRemap,
@@ -1612,7 +1662,7 @@ private:
     std::vector<bool>             folded_;
     // Group pivots have an implicit value at the origin. A frozen or
     // explicitly authored origin must still be written on the next save.
-    std::vector<bool>             groupPivots_;
+    std::vector<bool>             explicitPivots_;
     std::vector<u8>               dirtyTransform_;
     std::vector<u8>               dirtyGpu_;
     std::vector<std::string>      names_;
@@ -1637,7 +1687,6 @@ private:
     std::unordered_map<u32, StockAssetParams>            stockAssetParams_;
 
     std::unordered_map<u32, PlantMaterialBinding> plantMatBindings_;
-    std::unordered_set<u32>                       extrudeDefaultPivotSet_;
 
     std::unordered_map<u32, MorphTag>                     morphTags_;
     std::unordered_map<u32, SplinePhysicsTag>             physicsTags_;
@@ -1663,12 +1712,11 @@ private:
     FrameFieldsStore               fields_;
     SceneControlProgramStore       programs_;
     std::vector<UnknownHashRecord> unknownHashRecords_;
-    u8                             savedShadingMode_ = 2u; // Solid+Isoparms
     std::array<u8, 4>              savedViewShadings_{2u, 4u, 4u, 4u};
     u8                             savedActiveViewIndex_ = 0u;
     bool                           savedSingleView_ = true;
-    u8                             savedDisplayUnit_ = 2u; // Millimeters
-    u8                             savedRescaleUnit_ = 2u;
+    u8                             savedDisplayUnit_ = kMillimeters;
+    u8                             savedRescaleUnit_ = kMillimeters;
     std::vector<f64>                savedHashCamera_;
     u64                            documentGeneration_ = 1;
 
@@ -1682,6 +1730,10 @@ private:
     u64             lastCadEvalStructRev_   = 0;
     u64             lastCadEvalTransformRev_= 0;
     bool            interactiveTransformActive_ = false;
+    struct CadConsumer { u32 owner; CadChange change; };
+    std::unordered_multimap<u32, CadConsumer> profileUsers_;
+    std::unordered_set<u32> pendingCadOwners_;
+    u64 profileGraphRevision_ = 0, scopedCadRevision_ = 0;
     std::unordered_set<u32> pendingAutoLodEntities_;
     std::vector<AutoLodView> lastLodViews_;
     std::array<u64, 6> lastLodRevisions_{};
@@ -1701,9 +1753,7 @@ private:
         Mat4d relWorld         = Mat4d::identity();
     };
     struct CsgEvalCacheEntry {
-        u64                        cadGenRev   = 0;
-        u64                        structRev   = 0;
-        u64                        matRev      = 0;
+        u64                        paletteRev  = 0;
         u8                         kind        = 0; // 1 = Boolean, 2 = Unite
         u8                         boolOp      = 0;
         cad::UniteParams           uniteParams{};
@@ -1769,7 +1819,10 @@ private:
     bool validReplicaGraph(std::span<const EntityId> roots, EntityId parent,
                            std::optional<EntityId> replacement = std::nullopt,
                            const EntityCreateDesc* pending = nullptr) const;
-    bool prepareParentFrame(u32 slot, u32 parent, SceneFrame& local, const EntityCreateDesc* pending = nullptr) const;
+    bool prepareParentFrame(u32 slot, u32 parent, SceneFrame& local) const;
+    bool projectHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, u32 destination,
+                          std::vector<editor::HierarchyRow>& rows, std::vector<u32>& slots,
+                          std::vector<editor::HierarchyWrite>& writes) const;
     void publishParentFrame(u32 slot, u32 parent, const SceneFrame& local, bool deferWorld,
                             const SceneFrame* parentWorld = nullptr);
     bool installParentFrame(u32 slot, const editor::ParentEdit& edit, bool inverse, bool deferWorld = false);
@@ -1848,7 +1901,6 @@ private:
     std::string lastHistoryReplayAction_;
     bool historyReplay_ = false;
     static constexpr u64    kMaxHistoryBytes = 256ull * 1024ull * 1024ull;
-    static constexpr size_t kMaxHistorySteps = 500u;
 };
 
 } // namespace frame

@@ -530,17 +530,8 @@ void extractOrderedPolylines(const SplineCageData& cage, u32 subdivPerCurve, std
 }
 
 Aabb3f computeCageAabb(const SplineCageData& cage) {
-    Aabb3f box{};
-    if (cage.vertices.empty()) {
-        box.expand({0.0f, 0.0f, 0.0f});
-        return box;
-    }
-    for (const auto& v : cage.vertices) box.expand(v.pos.toFloat());
-    for (const auto& s : cage.segments) {
-        if (s.a < cage.vertices.size()) box.expand((cage.vertices[s.a].pos + s.ha).toFloat());
-        if (s.b < cage.vertices.size()) box.expand((cage.vertices[s.b].pos + s.hb).toFloat());
-    }
-    return box;
+    const auto box = cage.controlBounds();
+    return box.valid() ? Aabb3f{box.min.toFloat(), box.max.toFloat()} : Aabb3f{{}, {}};
 }
 
 BoundingSphere4f computeCageSphere(const SplineCageData& cage) {

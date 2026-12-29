@@ -32,13 +32,46 @@ for(const K of [web,loader]){
   assert.equal(mixed.segments['c1:'+b.ids[0]].approximation.angle,23);
   assert.equal(mixed.segments['c1:'+b.ids[1]].approximation.angle,7);
   assert.equal(b.d.segments[b.ids[0]].approximation,undefined);
+  // A reversed edge can be first or follow another edge in the path.
+  for(const count of [1,2]){
+    const {d,ids}=chain(count),id=ids.at(-1),edge=d.segments[id],seq=d.sequences[0];
+    [edge.a,edge.b]=[edge.b,edge.a];
+    [edge.ha,edge.hb]=[edge.hb,edge.ha];
+    const point=K.cubicPoint(K.segmentPoints(d,id),.25);
+    const rim=[{edge:id,reversed:true},{edge:id,reversed:false}],hole=[];
+    d.sourceCells=[{loops:[rim,hole]}];
+    const r=K.splitSplineSegment(d,id,.25);
+    assert.deepEqual(seq.segments,[...ids.slice(0,-1),r.right,id]);
+    assert.deepEqual(d.vertices[r.vertex],point);
+    assert.deepEqual(d.sourceCells[0].loops[0].map(ref=>[ref.edge,ref.reversed]),
+      [[r.right,true],[id,true],[id,false],[r.right,false]]);
+    assert.equal(d.sourceCells[0].loops[1],hole);
+  }
+  {
+    const {d,ids:[id]}=chain(1),edge=d.segments[id],seq=d.sequences[0];
+    delete d.segments[id];edge.id=seq.segments[0]='s5';d.segments.s5=edge;
+    d.next=2; // v2, v3 and s5 are already in use.
+    const {a,b}=edge;
+    d.sourceCells=[[a,b,'x'],[b,'x',a],[b,a,'x'],[a,'x',b,'y']];
+    const r=K.splitSplineSegment(d,'s5',.5);
+    assert.deepEqual([r.vertex,r.right,d.next],['v4','s6',7]);
+    assert.deepEqual(d.sourceCells,[[a,'v4',b,'x'],[b,'x',a,'v4'],[b,'v4',a,'x'],[a,'x',b,'y']]);
+  }
+  {
+    const {d,ids}=chain(4096);
+    const trap={ownKeys(){throw Error('Whole cage enumeration during direct Split');}};
+    d.vertices=new Proxy(d.vertices,trap);
+    d.segments=new Proxy(d.segments,trap);
+    const r=K.splitSplineSegment(d,ids[2048],.37);
+    assert.equal(d.sequences[0].segments[2049],r.right);
+  }
   for(const t of [0,5e-5,0.5,1]){
     const {d,ids}=chain(1),r=K.splitSplineSegment(d,ids[0],t);
     assert.equal(r.t,Math.min(.999999,Math.max(1e-6,t)));
     assert.ok(Math.abs(d.vertices[r.vertex][0]-12*r.t)<1e-13);
   }
 }
-console.log('PASS browser and standalone loader Split controls');
+console.log('PASS browser and standalone loader Split controls, sparse IDs, reversed sequences and rims');
 
 if(process.argv.includes('--bench')){
   const base='3021d9e8ed2bf39536d2a326ad01fce30a30de44'; // Last published JS split.

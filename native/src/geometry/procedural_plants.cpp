@@ -1,4 +1,6 @@
 #include "geometry/procedural_plants.hpp"
+#include "io/gzip_codec.hpp"
+#include "core/expansion_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -42,10 +44,8 @@ inline f32 smoothstepF(f32 e0, f32 e1, f32 x) {
 inline f32 fractF(f32 x) { return x - std::floor(x); }
 
 // Bit-exact match to index.html noise(seed, id, channel) using unsigned 32-bit wrap!
-inline f64 plantNoise(i32 seed, i32 id, i32 channel) {
-    u32 n = (static_cast<u32>(seed + 1) * 0x369dea0fu) ^
-            (static_cast<u32>(id + 1) * 0x1f123bb5u) ^
-            (static_cast<u32>(channel + 11) * 0x05491333u);
+inline f64 plantNoise(u32 seed, u32 id, u32 channel) {
+    u32 n = ((seed + 1u) * 0x369dea0fu) ^ ((id + 1u) * 0x1f123bb5u) ^ ((channel + 11u) * 0x05491333u);
     n = (n ^ (n >> 16)) * 0x7feb352du;
     n = (n ^ (n >> 15)) * 0x846ca68bu;
     return static_cast<f64>(n ^ (n >> 16)) / 4294967296.0;
@@ -90,80 +90,6 @@ inline bool isEvergreenPreset(PlantPreset p) {
 
 inline bool usesGardenFoliagePreset(PlantPreset p) {
     return p == PlantPreset::Palm || (isGroundPreset(p) && p != PlantPreset::Shrub);
-}
-
-// ============================================================================
-// Self-contained WASM-clean RGBA PNG encoder (zlib stored blocks + CRC32 + Adler32)
-// ============================================================================
-std::vector<u8> encodeRgbaPng(u32 w, u32 h, const std::vector<u8>& rgba) {
-    auto putBE32 = [](std::vector<u8>& dst, u32 v) {
-        dst.push_back(static_cast<u8>((v >> 24) & 0xFFu));
-        dst.push_back(static_cast<u8>((v >> 16) & 0xFFu));
-        dst.push_back(static_cast<u8>((v >> 8) & 0xFFu));
-        dst.push_back(static_cast<u8>(v & 0xFFu));
-    };
-    auto crc32 = [](const u8* data, size_t len) -> u32 {
-        u32 c = 0xFFFFFFFFu;
-        for (size_t i = 0; i < len; ++i) {
-            c ^= data[i];
-            for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
-        }
-        return c ^ 0xFFFFFFFFu;
-    };
-    auto appendChunk = [&](std::vector<u8>& dst, const char type[4], const std::vector<u8>& payload) {
-        putBE32(dst, static_cast<u32>(payload.size()));
-        const size_t typeOff = dst.size();
-        dst.insert(dst.end(), type, type + 4);
-        dst.insert(dst.end(), payload.begin(), payload.end());
-        putBE32(dst, crc32(dst.data() + typeOff, 4 + payload.size()));
-    };
-
-    const size_t rowBytes = 1u + static_cast<size_t>(w) * 4u;
-    std::vector<u8> raw(rowBytes * h, 0u);
-    for (u32 y = 0; y < h; ++y) {
-        raw[y * rowBytes] = 0u;
-        std::copy_n(&rgba[static_cast<size_t>(y) * w * 4u], static_cast<size_t>(w) * 4u, &raw[y * rowBytes + 1u]);
-    }
-
-    std::vector<u8> zlib;
-    zlib.reserve(raw.size() + 64);
-    zlib.push_back(0x78u);
-    zlib.push_back(0x01u);
-    u32 s1 = 1u, s2 = 0u;
-    for (u8 b : raw) {
-        s1 = (s1 + b) % 65521u;
-        s2 = (s2 + s1) % 65521u;
-    }
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        const size_t blk = std::min<size_t>(65535u, raw.size() - pos);
-        const bool last = (pos + blk >= raw.size());
-        zlib.push_back(last ? 0x01u : 0x00u);
-        const u16 len16 = static_cast<u16>(blk);
-        const u16 nlen = static_cast<u16>(~len16);
-        zlib.push_back(static_cast<u8>(len16 & 0xFFu));
-        zlib.push_back(static_cast<u8>((len16 >> 8) & 0xFFu));
-        zlib.push_back(static_cast<u8>(nlen & 0xFFu));
-        zlib.push_back(static_cast<u8>((nlen >> 8) & 0xFFu));
-        zlib.insert(zlib.end(), raw.begin() + static_cast<ptrdiff_t>(pos),
-                    raw.begin() + static_cast<ptrdiff_t>(pos + blk));
-        pos += blk;
-    }
-    putBE32(zlib, (s2 << 16) | s1);
-
-    std::vector<u8> png = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
-    std::vector<u8> ihdr;
-    putBE32(ihdr, w);
-    putBE32(ihdr, h);
-    ihdr.push_back(8u);
-    ihdr.push_back(6u);
-    ihdr.push_back(0u);
-    ihdr.push_back(0u);
-    ihdr.push_back(0u);
-    appendChunk(png, "IHDR", ihdr);
-    appendChunk(png, "IDAT", zlib);
-    appendChunk(png, "IEND", {});
-    return png;
 }
 
 // ============================================================================
@@ -992,7 +918,7 @@ std::vector<u8> rasterizeWgslFoliagePng(const PlantParams& p) {
         rgba[i * 4u + 2u] = linearToSrgb8(accum[i].z * invA);
         rgba[i * 4u + 3u] = static_cast<u8>(std::clamp(std::lround(a * 255.0f), 0l, 255l));
     }
-    return encodeRgbaPng(S, S, rgba);
+    return io::encodeRgbaPng(S, S, rgba);
 }
 
 // ============================================================================
@@ -1386,7 +1312,7 @@ std::vector<u8> rasterizeGardenFoliagePng(const PlantParams& p) {
         rgba[i * 4u + 2u] = static_cast<u8>(std::clamp(std::lround(canvas.px[i].z * invA * 255.0f), 0l, 255l));
         rgba[i * 4u + 3u] = static_cast<u8>(std::clamp(std::lround(a * 255.0f), 0l, 255l));
     }
-    return encodeRgbaPng(side, side, rgba);
+    return io::encodeRgbaPng(side, side, rgba);
 }
 
 void buildBarkRgbaPixels(std::vector<u8>& color, std::vector<u8>& normal) {
@@ -1454,7 +1380,7 @@ const BarkTextures& getCachedBarkTextures() {
         constexpr u32 size = 192u;
         std::vector<u8> color, normal;
         buildBarkRgbaPixels(color, normal);
-        return {encodeRgbaPng(size, size, color), encodeRgbaPng(size, size, normal)};
+        return {io::encodeRgbaPng(size, size, color), io::encodeRgbaPng(size, size, normal)};
     }();
     return kBark;
 }
@@ -1660,16 +1586,85 @@ void generateProceduralBarkPixels(std::vector<u8>& outColorRgba,
     buildBarkRgbaPixels(outColorRgba, outNormalRgba);
 }
 
+// Count the same branches the generator will visit. The upper bound includes
+// every potentially visible arm before age, random fans and shadow pruning.
+struct PlantPlan {
+    int limbs = 0, tiers = 0, sprays = 0;
+    u32 shoots = 0;
+
+    bool admit(const PlantParams& p) {
+        if (p.preset >= PlantPreset::Count || !p.trunks || !(p.heightMm > 0) ||
+            !(p.heightMm <= std::numeric_limits<f32>::max()) ||
+            !std::isfinite(p.branching) || !std::isfinite(p.coniferShape) ||
+            !std::isfinite(p.growth) || !std::isfinite(p.density)) return false;
+        const f64 density = std::clamp(p.density, 0.0, 100.0);
+        const f64 age = std::clamp(p.growth, 0.0, 100.0) / 100.0;
+        if (age == 0 || (isGroundPreset(p.preset) && !density)) return true;
+        const f64 height = p.heightMm * p.unitScale * age;
+        if (!(height >= std::numeric_limits<f32>::min() && height <= std::numeric_limits<f32>::max())) return false;
+        const f64 b = std::clamp(p.branching, 0.0, 100.0) / 100.0;
+        const u64 n = p.trunks;
+        u64 rings = 0, cards = 0;
+        if (p.preset == PlantPreset::Shrub) {
+            shoots = std::max(1u, static_cast<u32>(std::ceil(n * density / 100.0)));
+            sprays = std::max(1, static_cast<int>(std::ceil((5.0 + 5.0 * b) * density / 100.0)));
+            cards = static_cast<u64>(shoots) * sprays;
+        } else if (isGroundPreset(p.preset)) {
+            cards = 32; // At most 16 two-sided clumps or 14 fronds, independent of trunks.
+        } else {
+            rings = n * (n == 1 ? 8 : 6);
+            const f64 habit = std::clamp(p.coniferShape, 0.0, 100.0) / 100.0;
+            const f64 broad = 1.0 - easeD(0.32, 0.89, habit), pine = easeD(0.16, 0.86, habit);
+            if (p.preset == PlantPreset::Palm) {
+                cards = n * 24;
+            } else {
+                if (broad > 0.025) {
+                    limbs = std::max(1, jsRound((5.0 + 8.0 * b) * broad / (1.0 + 0.52 * (n - 1))));
+                    const u64 forks = n <= 2 ? n * ((limbs + 1) / 2) : (limbs > 1 ? 1 : 0);
+                    rings += n * limbs * 4 + forks * 3;
+                    cards += n * (limbs * (12 + 4) + 11 + 5 + 6) + forks * 5;
+                }
+                if (pine > 0.025 && p.preset == PlantPreset::Pine) {
+                    tiers = jsRound(4.0 + 4.0 * b);
+                    rings += n * tiers * 6 * 3;
+                    cards += n * (tiers * 6 * 4 + 6);
+                } else if (pine > 0.025) {
+                    tiers = std::max(2, jsRound((6.0 + 8.0 * b) * pine / (1.0 + 0.25 * (n - 1))));
+                    const int rays = std::max(3, jsRound((4.0 + 3.5 * b) / (1.0 + 0.13 * (n - 1))));
+                    cards += n * (tiers * rays * 3 + 8);
+                }
+            }
+        }
+        // A sleeve ring refines to 16 sides, a bent card to six spans.
+        // Cover staging + output, six UV corners per vertex, vector growth and preview.
+        const u64 vertices = 16 * rings + 12 * cards;
+        constexpr u64 bytes = 2 * (2 * sizeof(Vec3d) + sizeof(Vec3f) + sizeof(Vec2d) +
+                                   6 * (sizeof(u32) + 2 * sizeof(f32))) + sizeof(Vec3f) * 3;
+        return vertices <= UINT32_MAX / 6 && vertices <= ExpansionBudget::available() / bytes;
+    }
+};
+
+bool plantExpansionFits(const PlantParams& params) {
+    if (!PlantPlan{}.admit(params)) return false;
+    if (params.heightMm <= std::sqrt(static_cast<f64>(std::numeric_limits<f32>::max()))) return true;
+    // A valid height can have wider branches. In the overflow range evaluate
+    // their actual millimetre coordinates before publishing either host's edit.
+    auto mm = params;
+    mm.unitScale = 1.0;
+    WebPlantResult result;
+    return generateProceduralPlantWeb(mm, true, result);
+}
+
 bool generateProceduralPlantWeb(const PlantParams& params,
                                 bool withPreview,
                                 WebPlantResult& out) {
     out = {};
-    if (!std::isfinite(params.heightMm) || params.heightMm < 0.0 ||
-        !std::isfinite(params.spread) || !std::isfinite(params.coniferShape) ||
-        !std::isfinite(params.branching) || !std::isfinite(params.crookedness) ||
-        !std::isfinite(params.trunkThickness) || !std::isfinite(params.growth) ||
+    PlantPlan plan;
+    if (!plan.admit(params) ||
+        !std::isfinite(params.spread) || !std::isfinite(params.crookedness) ||
+        !std::isfinite(params.trunkThickness) ||
         !std::isfinite(params.dayOfYear) || !std::isfinite(params.twigThickness) ||
-        !std::isfinite(params.density) || !std::isfinite(params.leafSlenderness) ||
+        !std::isfinite(params.leafSlenderness) ||
         !std::isfinite(params.unitScale) || !(params.unitScale > 0.0) ||
         !std::isfinite(params.creaseAngleDeg)) {
         return false;
@@ -1708,7 +1703,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
     std::vector<PatchQuad> patchCards;
     std::vector<i32> patchStages;
 
-    auto rand = [seed = static_cast<i32>(params.seed)](i32 id, i32 k) -> f64 {
+    auto rand = [seed = params.seed](u32 id, u32 k) -> f64 {
         return plantNoise(seed, id, k);
     };
     auto appendSleeve = [&](std::vector<Vec3d> pts, std::vector<f64> rad, bool grounded = false) {
@@ -1720,7 +1715,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
         const size_t i = std::min(path.size() - 2u, static_cast<size_t>(std::floor(x)));
         return mix3D(path[i], path[i + 1u], x - static_cast<f64>(i));
     };
-    auto pushCard = [&](Vec3d root, Vec3d direction, f64 len, f64 width, f64 roll, f64 bend, f64 twist, i32 layer, i32 id) {
+    auto pushCard = [&](Vec3d root, Vec3d direction, f64 len, f64 width, f64 roll, f64 bend, f64 twist, i32 layer, u32 id) {
         const Vec3d f = normD(direction);
         const Vec3d horizontal = (std::abs(f.y) > 0.9999) ? azimuthD(rand(id, 95) * kTau) : normD(cross({0.0, 1.0, 0.0}, f));
         const Vec3d upper = normD(cross(f, horizontal));
@@ -1732,7 +1727,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                             : ((bend < 0.0 ? -1.0 : 1.0) * (layer >= 2 ? (0.035 + 0.045 * rand(id, 96)) : (0.045 + 0.075 * rand(id, 96))));
         cards.push_back({root, layer, f * len, rawSpans, side * (len * width), len * twist, normal * (len * bend), len * cup});
     };
-    auto leafFan = [&](Vec3d root, Vec3d heading, f64 size, f64 width, i32 id, i32 layer, f64 exposure) {
+    auto leafFan = [&](Vec3d root, Vec3d heading, f64 size, f64 width, u32 id, i32 layer, f64 exposure) {
         const f64 slope = lerpD(-0.46, 0.88, rand(id, 83)) + 0.20 * exposure;
         const Vec3d direction{heading.x, slope, heading.z};
         const f64 roll = (rand(id, 84) < 0.5 ? -1.0 : 1.0) * std::acos(lerpD(0.48, 0.98, rand(id, 88)));
@@ -1740,7 +1735,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
         pushCard(root, direction, size, width, roll, arch, (rand(id, 87) - 0.5) * 0.28, layer, id);
     };
 
-    const i32 nTrunks = std::max(1, static_cast<i32>(params.trunks));
+    const u32 nTrunks = params.trunks;
     const f64 spread = std::clamp(params.spread, 0.0, 100.0) / 100.0;
     const f64 habit = std::clamp(params.coniferShape, 0.0, 100.0) / 100.0;
     const f64 branchiness = std::clamp(params.branching, 0.0, 100.0) / 100.0;
@@ -1789,15 +1784,13 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                      lerpD(0.06, 0.19, open), (rand(i, 6) - 0.5) * 0.12 * open, i % 2, i);
         }
     } else if (params.preset == PlantPreset::Shrub) {
-        const int shoots = std::max(1, static_cast<int>(std::ceil(nTrunks * densPct / 100.0)));
-        const int sprays = std::max(1, static_cast<int>(std::ceil((5.0 + 5.0 * branchiness) * densPct / 100.0)));
         const f64 phase = rand(3, 1) * kTau;
-        for (int i = 0; i < shoots; ++i) {
+        for (u32 i = 0; i < plan.shoots; ++i) {
             const f64 angle = phase + i * kGolden;
             const f64 ring = std::sqrt(std::fmod(rand(3, 2) + i * 0.754877666, 1.0));
             const Vec3d base = azimuthD(angle) * (ring * (0.12 + 0.22 * spread));
-            for (int j = 0; j < sprays; ++j) {
-                const i32 id = 103 + i * 64 + j;
+            for (int j = 0; j < plan.sprays; ++j) {
+                const u32 id = 103 + i * 64 + j;
                 const f64 bearing = angle + j * kGolden + (rand(id, 2) - 0.5) * 0.55;
                 const Vec3d root = base + azimuthD(bearing) * (0.025 + 0.065 * rand(id, 3));
                 const f64 open = easeD(0.04 + 0.13 * rand(id, 4), 0.70 + 0.23 * rand(id, 6), age);
@@ -1815,8 +1808,8 @@ bool generateProceduralPlantWeb(const PlantParams& params,
             }
         }
     } else {
-        for (int stem = 0; stem < nTrunks; ++stem) {
-            const i32 id = 100 + stem * 4000;
+        for (u32 stem = 0; stem < nTrunks; ++stem) {
+            const u32 id = 100 + stem * 4000;
             const f64 phase = rand(11, 1) * kTau + stem * kGolden + (rand(id, 2) - 0.5) * 0.32;
             const Vec3d rad = azimuthD(phase), side = azimuthD(phase + kPiD * 0.5);
             const f64 ring = (nTrunks == 1) ? 0.0 : std::sqrt(static_cast<f64>(stem) / (nTrunks - 1));
@@ -1875,9 +1868,9 @@ bool generateProceduralPlantWeb(const PlantParams& params,
             const f64 narrow = 1.0 - spread;
             const f64 multi = 1.0 / std::sqrt(1.0 + 0.40 * (nTrunks - 1));
             if (broad > 0.025) {
-                const int limbs = std::max(1, jsRound((5.0 + 8.0 * branchiness) * broad / (1.0 + 0.52 * (nTrunks - 1))));
+                const int limbs = plan.limbs;
                 for (int i = 0; i < limbs; ++i) {
-                    const i32 limb = id + 60 + 48 * i;
+                    const u32 limb = id + 60 + 48 * i;
                     const f64 q = (static_cast<f64>(i) + 0.23 + 0.42 * rand(limb, 0)) / limbs;
                     const f64 t = lerpD(nTrunks == 1 ? 0.22 : 0.12, 0.91, q);
                     const Vec3d start = sampleStem(path, t);
@@ -1906,7 +1899,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
 
                     const int sprays = jsRound((5.0 + 7.0 * branchiness) * (0.79 + 0.21 * multi));
                     for (int j = 0; j < sprays; ++j) {
-                        const i32 bud = limb + j + 10;
+                        const u32 bud = limb + j + 10;
                         const f64 f = (static_cast<f64>(j) + 0.38 + 0.28 * rand(bud, 1)) / sprays;
                         const f64 onset = lerpD(0.20, 1.0, f);
                         const Vec3d anchor = sampleStem(limbPath, onset);
@@ -1920,7 +1913,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                         }
                     }
                     if (spread * broad > 0.38 && (nTrunks <= 2 ? i % 2 == 0 : (stem == 0 && i == 1)) && q < 0.88) {
-                        const i32 fork = limb + 34;
+                        const u32 fork = limb + 34;
                         const Vec3d fBase = sampleStem(limbPath, 0.43);
                         const f64 turn = a + ((i % 4) ? 1.0 : -1.0) * (0.69 + 0.32 * rand(fork, 0));
                         const Vec3d dir = azimuthD(turn);
@@ -1932,7 +1925,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                         const std::vector<Vec3d> forkPath{fBase, mid, fTop};
                         appendSleeve(forkPath, {r * 0.49, r * 0.29, r * 0.065});
                         for (int j = 0; j < 5; ++j) {
-                            const i32 bid = fork + j + 1;
+                            const u32 bid = fork + j + 1;
                             const Vec3d fRoot = sampleStem(forkPath, 0.22 + 0.18 * j);
                             const Vec3d fOut = azimuthD(turn + ((j % 2) ? 1.0 : -1.0) * (0.32 + 0.52 * rand(bid, 3)));
                             leafFan(fRoot, fOut, (0.185 + 0.095 * rand(bid, 5)) * stature * broad * mature, 0.46, bid, j % 2, 0.38 + 0.11 * j);
@@ -1941,7 +1934,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                 }
                 const int apex = jsRound((5.0 + 6.0 * branchiness) * broad * (0.44 + 0.56 * multi));
                 for (int j = 0; j < apex; ++j) {
-                    const i32 bud = id + 760 + j;
+                    const u32 bud = id + 760 + j;
                     const f64 a = phase + j * kGolden;
                     const Vec3d anchor = sampleStem(path, lerpD(0.67, 1.0, (j + 0.5) / std::max(apex, 1)));
                     leafFan(anchor, azimuthD(a), (0.16 + 0.11 * spread) * (0.8 + 0.4 * rand(bud, 2)) * stature * broad * lerpD(0.22, 1.0, age),
@@ -1950,7 +1943,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                 if (nTrunks > 1 && stem > 0) {
                     const int cIn = jsRound((3.0 + 2.0 * branchiness) * broad);
                     for (int j = 0; j < cIn; ++j) {
-                        const i32 bud = id + 840 + j;
+                        const u32 bud = id + 840 + j;
                         const f64 t = 0.47 + 0.089 * j;
                         const f64 heading = phase + kPiD + ((j % 2) ? 1.0 : -1.0) * (0.47 + 0.83 * rand(bud, 0));
                         leafFan(sampleStem(path, t), azimuthD(heading), (0.19 + 0.11 * spread) * stature * broad * lerpD(0.12, 1.0, age), 0.51, bud, j % 2, 0.34);
@@ -1959,7 +1952,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                 if (nTrunks > 1) {
                     const int cLow = jsRound((4.0 + 2.0 * branchiness) * broad);
                     for (int j = 0; j < cLow; ++j) {
-                        const i32 bud = id + 820 + j;
+                        const u32 bud = id + 820 + j;
                         const f64 at = lerpD(0.09, 0.55, (j + 0.4) / 6.0);
                         const Vec3d dir = azimuthD(phase + ((j % 2) ? 1.0 : -1.0) * (0.32 + 0.88 * rand(bud, 0)));
                         leafFan(sampleStem(path, at), dir, (0.22 + 0.22 * spread) * broad * stature * lerpD(0.16, 1.0, age), 0.51, bud, j % 2, 0.38);
@@ -1968,15 +1961,15 @@ bool generateProceduralPlantWeb(const PlantParams& params,
             }
 
             if (params.preset == PlantPreset::Pine && pine > 0.025) {
-                const int tiers = jsRound(4.0 + 4.0 * branchiness);
+                const int tiers = plan.tiers;
                 const f64 crownBase = lerpD(0.22, 0.45, age);
                 for (int i = 0; i < tiers; ++i) {
                     const f64 q = static_cast<f64>(i) / std::max(tiers - 1, 1);
-                    const i32 tier = id + 1200 + i * 90;
+                    const u32 tier = id + 1200 + i * 90;
                     const f64 level = lerpD(crownBase, 0.94, q);
                     const int rays = jsRound(lerpD(4.8, 3.4, q) + rand(tier, 1));
                     for (int j = 0; j < rays; ++j) {
-                        const i32 bud = tier + j * 12;
+                        const u32 bud = tier + j * 12;
                         const f64 angle = phase + i * kGolden + kTau * (j + 0.34 * (rand(bud, 1) - 0.5)) / rays;
                         const f64 t = level + (rand(bud, 2) - 0.5) * 0.064;
                         const Vec3d start = sampleStem(path, t);
@@ -2010,7 +2003,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                              -0.145, 0.04, 2 + (i % 2), id + 2400 + i);
                 }
             } else if (pine > 0.025) {
-                const int tiers = std::max(2, jsRound((6.0 + 8.0 * branchiness) * pine / (1.0 + 0.25 * (nTrunks - 1))));
+                const int tiers = plan.tiers;
                 const bool spruce = (params.preset == PlantPreset::Spruce);
                 const f64 sapling = spruce ? (1.0 - easeD(0.16, 0.60, age)) : 0.0;
                 const f64 visible = spruce ? lerpD(std::min(static_cast<f64>(tiers), 1.85 + 1.65 * easeD(0.0, 0.09, age)),
@@ -2018,14 +2011,14 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                                            : static_cast<f64>(tiers);
                 const int maxVisible = static_cast<int>(std::ceil(visible));
                 for (int i = 0; i < maxVisible && static_cast<f64>(i) < visible; ++i) {
-                    const i32 tier = id + 1200 + i * 103;
+                    const u32 tier = id + 1200 + i * 103;
                     const f64 q = std::min(1.0, (i + 0.18) / visible);
                     const f64 t = lerpD(spruce ? 0.155 : 0.44, 0.989, q);
                     const f64 mature = spruce ? easeD(0.0, 0.90, visible - i) : easeD(0.02 + 0.29 * t, 0.30 + 0.40 * t, age);
                     if (mature < 0.045) continue;
                     const int rays = std::max(3, jsRound((4.0 + 3.5 * branchiness - q * 2.0 + (spruce ? 1.4 * q * q : 0.0)) / (1.0 + 0.13 * (nTrunks - 1))));
                     for (int j = 0; j < rays; ++j) {
-                        const i32 bud = tier + 3 * j;
+                        const u32 bud = tier + 3 * j;
                         const f64 at = t + (rand(bud, 0) - 0.5) * 0.049;
                         const f64 angle = phase + i * kGolden + kTau * (j + 0.24 * (rand(bud, 1) - 0.5)) / rays;
                         const Vec3d anchor = sampleStem(path, at);
@@ -2059,7 +2052,7 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                     dir.y = 1.25 + (j % 5) * 0.47;
                     const f64 at = lerpD(0.921 + j * 0.010, 0.62 + j * 0.046, sapling);
                     const f64 size = lerpD(0.085 * lerpD(0.19, 1.0, age), 0.15, sapling) * stature * pine;
-                    const i32 tid = id + 2450 + j;
+                    const u32 tid = id + 2450 + j;
                     pushCard(sampleStem(path, at), dir, size, 0.31,
                              ((j % 2) ? 1.0 : -1.0) * (0.10 + 0.18 * rand(tid, 5)),
                              -(0.125 + 0.03 * rand(tid, 6)), 0.04 * (rand(tid, 7) - 0.5), 2 + (j % 2), tid);
@@ -2400,10 +2393,8 @@ bool generateProceduralPlant(const PlantParams& params,
 
     if (barkMaterialId != kInvalidU32 && foliageMaterialId != kInvalidU32) {
         outMesh.materialPalette = {barkMaterialId, foliageMaterialId};
-        outMesh.triMaterialIds.resize(web.triCount);
-        for (u32 t = 0; t < web.triCount; ++t) {
-            outMesh.triMaterialIds[t] = (t < web.woodTriCount) ? 1u : 2u;
-        }
+        outMesh.triMaterialIds.assign(web.triCount, 2u);
+        outMesh.triMaterialIds.fill(0, std::min(web.triCount, web.woodTriCount), 1u);
     } else if (foliageMaterialId != kInvalidU32) {
         outMesh.materialPalette = {foliageMaterialId};
         outMesh.triMaterialIds.assign(web.triCount, 1u);

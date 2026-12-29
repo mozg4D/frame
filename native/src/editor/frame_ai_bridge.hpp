@@ -5,6 +5,7 @@
 #include "scene/scene_store.hpp"
 
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -15,6 +16,9 @@ namespace frame::editor {
 
 namespace ai_detail {
 using hash::FrameValue;
+
+void appendJsonNumber(std::string& out, f64 value, int precision = std::numeric_limits<f64>::max_digits10);
+void appendJsonFrame(std::string& out, const Mat4d& frame, int rows);
 
 // A structured parameter borrows the external decoder's tree. The old
 // direct bus also accepts a literal string, decoded once on that path.
@@ -46,13 +50,13 @@ CommandResult callDeclaredPluginText(CommandBus& bus, SceneStore& scene, const s
 std::string canonicalObjectType(const SceneStore& scene, EntityId id);
 
 // Format only on the public boundary. A large selection stays out of the bus log.
-std::string formatObjectSelectionJson(const SceneStore& scene);
-std::string formatLiveSelectionJson(const SceneStore& scene, std::string_view mode,
+hash::FrameValue objectSelectionValue(const SceneStore& scene);
+hash::FrameValue liveSelectionValue(const SceneStore& scene, std::string_view mode,
                                     std::string_view scope, std::span<const std::string> components,
                                     std::optional<bool> changed = {});
 
-// Canonical Web `window.frameAI` entity description JSON (mm/deg, sources, params, bounds, evaluation, mesh, spline, tags).
-std::string formatCanonicalEntityJson(const SceneStore& scene,
+// Canonical Web entity description (mm/deg, sources, params, bounds, evaluation, mesh, spline, tags).
+hash::FrameValue entityValue(const SceneStore& scene,
                                       const std::vector<CanonicalMesh>* meshes,
                                       EntityId id,
                                       bool includeChildren = false,
@@ -87,6 +91,7 @@ struct LocalCallStatus {
     bool ok = false;
     const char* errorCode = "COMMAND_FAILED";
     std::string errorMessage;
+    std::shared_ptr<reply::Data>* capture = nullptr;
 };
 namespace ai_detail {
 std::string executeCommand(const std::string& tool, hash::FrameValue* input,
@@ -94,7 +99,9 @@ std::string executeCommand(const std::string& tool, hash::FrameValue* input,
 CommandResult executeBatchInput(hash::FrameValue& commands, bool stopOnError, bool atomic,
                                 CommandBus& bus, SceneStore& scene);
 }
+std::string executeFrameAiRequest(hash::FrameValue& request, u32 isolated, CommandBus& bus,
+                                  SceneStore& scene, LocalCallStatus* local = nullptr);
 std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene,
-                               LocalCallStatus* local = nullptr);
+                               LocalCallStatus* local = nullptr, bool* quitPipe = nullptr);
 
 } // namespace frame::editor

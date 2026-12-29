@@ -7,6 +7,8 @@
 #include <string>
 #include <string_view>
 
+namespace frame::hash { struct FrameValue; }
+
 namespace frame::app {
 
 // Lightweight background RFC 6455 WebSocket client that connects Frame.exe to the
@@ -14,9 +16,9 @@ namespace frame::app {
 // Zero WinSock/Win32 headers leaked here so main.cpp include order stays untouched.
 class McpBridgeClient {
 public:
-    // Executes a raw frameAI JSON payload on the main GUI/DX12 thread.
+    // Executes the decoded frameAI request on the main GUI/DX12 thread.
     // Returns raw JSON result text; sets outOk=false and outError on failure.
-    using RequestHandler = std::function<std::string(std::string_view payloadJson, bool& outOk, std::string& outError)>;
+    using RequestHandler = std::function<std::string(hash::FrameValue& payload, std::uint32_t isolated, bool& outOk, std::string& outError)>;
 
     McpBridgeClient();
     ~McpBridgeClient();

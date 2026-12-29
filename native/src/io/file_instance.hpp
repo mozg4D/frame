@@ -5,6 +5,7 @@
 #include "geometry/canonical_mesh.hpp"
 #include "scene/scene_store.hpp"
 
+#include <deque>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -12,6 +13,8 @@
 #include <vector>
 
 namespace frame::io {
+
+struct FileUpdate;
 
 // =============================================================================
 // External File Instance Resolver & Live Hot-Reload Manager (WASM-clean!)
@@ -29,6 +32,7 @@ public:
             return mi != kInvalidU32 && (mi >= aliveSlotMask.size() || aliveSlotMask[mi] == 0u);
         });
     }
+    const std::filesystem::path& rootScenePath() const { return rootScenePath_; }
     void setRootScenePath(std::filesystem::path p) { rootScenePath_ = std::move(p); }
 
     struct SyncedPartInfo {
@@ -52,6 +56,8 @@ public:
                                std::vector<u32>& outChangedMeshes,
                                std::string* outStatus = nullptr,
                                std::vector<SyncedPartInfo>* outChangedParts = nullptr);
+
+    FileUpdate refresh(SceneStore& scene, std::vector<CanonicalMesh>& meshes, JobSystem& jobs, bool verify);
 
     bool makeInstancesEditable(SceneStore& scene, std::vector<CanonicalMesh>& meshes, JobSystem& jobs,
                                const std::filesystem::path& sceneBaseDir, std::span<const EntityId> ids,
@@ -80,15 +86,11 @@ public:
     void clearModifiedPartsAfterSync(const SceneStore& scene, const std::filesystem::path& rootPath);
     const std::string& rootBaseSignature() const { return rootBaseSignature_; }
     const std::string& rootDiskSignature() const { return rootDiskSignature_; }
-    std::string formatProjectChangesJson(const SceneStore& scene,
-                                         const std::filesystem::path& rootPath,
-                                         u32 offset = 0u,
-                                         u32 limit = 50u,
-                                         std::optional<u64> requestedCursor = std::nullopt);
-    std::string waitForProjectChangeJson(const SceneStore& scene,
-                                         const std::filesystem::path& rootPath,
-                                         u64 afterCursor,
-                                         u32 timeoutMs);
+    hash::FrameValue projectChanges(const SceneStore& scene, const std::filesystem::path& rootPath,
+                                    size_t offset = 0, size_t limit = SIZE_MAX,
+                                    std::optional<u64> requestedCursor = std::nullopt);
+    hash::FrameValue waitForProjectChange(const SceneStore& scene, const std::filesystem::path& rootPath,
+                                          u64 afterCursor, u64 timeoutMs);
 
 private:
     struct CachedFileEntry {
@@ -121,6 +123,11 @@ private:
         std::string previousVersion;
         std::string version;
         std::vector<std::string> changedAddresses;
+        size_t bytes() const {
+            size_t n = sizeof(*this) + kind.capacity() + file.capacity() + previousVersion.capacity() + version.capacity();
+            for (const auto& a : changedAddresses) n += sizeof(a) + a.capacity();
+            return n;
+        }
     };
 
     std::unordered_map<std::string, CachedFileEntry>   cache_;
@@ -133,7 +140,16 @@ private:
     u64                                                rootSavedLocalRev_ = 0u;
     bool                                               hasRootSavedRev_   = false;
     std::unordered_map<std::string, WatchedFileRecord> watchedParts_;
-    std::vector<ProjectChangeEvent>                    changeHistory_;
+    std::deque<ProjectChangeEvent> changeHistory_;
+    size_t changeBytes_ = 0;
+    void remember(ProjectChangeEvent&& event);
+};
+
+struct FileUpdate {
+    std::vector<FileInstanceManager::SyncedPartInfo> parts;
+    std::vector<u32> meshes;
+    std::string message;
+    bool published = false;
 };
 
 } // namespace frame::io

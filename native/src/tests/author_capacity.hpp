@@ -22,18 +22,17 @@ inline void authorHistoryCapacity(void (*check)(bool, const char*)) {
     };
     using Ledger = author_rules::ReservationLedger;
     Ledger usage{4095, 65535};
-    check(usage.admit(0, 1) == Ledger::Status::Ok && usage.owners == 4096 && usage.ids == 65536,
-          "Ledger admits both exact document boundaries");
-    check(usage.admit(1, 1) == Ledger::Status::Ok && usage.admit(1, 2) == Ledger::Status::DocumentLimit &&
-          usage.admit(1, 0) == Ledger::Status::Conflict && usage.ids == 65536,
-          "Ledger rejects shrinking a live set and does not charge failed additions");
+    check(usage.admit(0, 1) == Ledger::Status::Ok && usage.admit(0, 1) == Ledger::Status::Ok &&
+          usage.owners == 4097 && usage.ids == 65537, "Owner and ID totals cross the former document quotas");
+    check(usage.admit(1, 1) == Ledger::Status::Ok && usage.admit(1, 2) == Ledger::Status::Ok &&
+          usage.admit(1, 0) == Ledger::Status::Conflict && usage.ids == 65538,
+          "Reject shrinking a live set without changing allocated IDs");
     usage.exchange(1, 0);
-    check(usage.owners == 4095 && usage.ids == 65535 && usage.admit(0, 4609) == Ledger::Status::OwnerLimit,
-          "Rollback releases a provisional owner and checks per-owner capacity first");
-    Ledger empty;
-    check(empty.admit(0, 4608) == Ledger::Status::Ok && empty.owners == 1 &&
-          empty.admit(4608, 4609) == Ledger::Status::OwnerLimit && empty.ids == 4608,
-          "One full owner can hold live IDs and tombstones without consuming another namespace");
+    check(usage.owners == 4096 && usage.ids == 65537 && usage.admit(0, 4609) == Ledger::Status::Ok,
+          "Rollback releases a provisional owner and leaves other allocations intact");
+    Ledger fullAddressSpace{1, SIZE_MAX};
+    check(fullAddressSpace.admit(1, 2) == Ledger::Status::Overflow && fullAddressSpace.ids == SIZE_MAX,
+          "Counter overflow preserves the ledger");
 
     const auto old = record(1), fresh = record(2), extra = record(3);
     const Guid128 owner{10, 1};
@@ -43,12 +42,11 @@ inline void authorHistoryCapacity(void (*check)(bool, const char*)) {
     before.records.emplace(old.id, old);
     auto after = before;
     after.records.emplace(fresh.id, fresh);
-    u32 bound = kInvalidU32;
-    check(preflightAuthorTransition(before, after, error, bound) == AuthorStatus::Ok,
+    check(preflightAuthorTransition(before, after, error) == AuthorStatus::Ok,
           "G21-01 one new ID fits with 4095 retired and one existing live ID");
     auto later = after;
     later.records.emplace(extra.id, extra);
-    check(preflightAuthorTransition(after, later, error, bound) == AuthorStatus::LimitExceeded,
+    check(preflightAuthorTransition(after, later, error) == AuthorStatus::Ok,
           "G21-01 a second addition must not invalidate the first inverse");
     AuthorDataStore store;
     store.restoreEnvelope(owner, after);
@@ -76,14 +74,14 @@ inline void authorHistoryCapacity(void (*check)(bool, const char*)) {
     const AuthorEnvelope* additions[] = {&one, &one};
     store.clear();
     for (u64 i = 0; i < 4095; ++i) store.restoreEnvelope({i + 1, 3}, one);
-    check(preflightAuthorLedger(store, {}, nullptr, additions, error) == AuthorStatus::LimitExceeded &&
+    check(preflightAuthorLedger(store, {}, nullptr, additions, error) == AuthorStatus::Ok &&
           store.reservedOwners() == 4095 && !store.hasReservations({}),
-          "Two-owner transfer at 4095 owners refuses without a partial allocation");
+          "Two-owner preflight at 4095 owners does not publish a partial allocation");
     check(preflightAuthorLedger(store, {}, &one, {}, error) == AuthorStatus::Ok,
-          "The root can use the last namespace");
+          "The root is an independent namespace");
     store.restoreEnvelope({}, one);
     store.eraseOwner({1, 3});
-    check(!store.replace(owner, fresh) && store.reservedOwners() == 4096,
+    check(store.replace(owner, fresh) && store.reservedOwners() == 4097,
           "Deleting one of 4096 owners does not release its namespace");
 
     store.clear();
@@ -93,13 +91,13 @@ inline void authorHistoryCapacity(void (*check)(bool, const char*)) {
     auto changed = before;
     changed.records.at(old.id).name = "edited";
     check(store.reservedIds() == 65536 && preflightAuthorLedger(store, owner, &changed, {}, error) == AuthorStatus::Ok,
-          "An existing record can change at the document ID limit");
+          "An existing record can change with 65536 reserved IDs");
     const auto generation = store.globalCasGeneration();
-    check(preflightAuthorLedger(store, owner, &after, {}, error) == AuthorStatus::LimitExceeded &&
-          !store.replace(owner, fresh) && store.reservedIds() == 65536 && store.globalCasGeneration() == generation,
-          "A fresh ID at 65536 is refused without invalidating observers");
+    check(preflightAuthorLedger(store, owner, &after, {}, error) == AuthorStatus::Ok &&
+          store.replace(owner, fresh) && store.reservedIds() == 65537 && store.globalCasGeneration() != generation,
+          "The 65537th ID invalidates prior observers");
     store.discardOwner({1, 4});
-    check(store.reservedIds() == 61440 && store.reservedOwners() == 15 &&
+    check(store.reservedIds() == 61441 && store.reservedOwners() == 15 &&
           preflightAuthorLedger(store, owner, &after, {}, error) == AuthorStatus::Ok,
           "Cancelling an unpublished owner releases only that provisional allocation");
 }
@@ -117,11 +115,10 @@ inline void authorHistoryExchange(void (*check)(bool, const char*)) {
         const auto* current = store.find(target);
         const AuthorEnvelope empty{};
         std::string error;
-        auto limit = scene.authorReplayLimit(target);
-        if (preflightAuthorTransition(current ? *current : empty, next, error, limit) != AuthorStatus::Ok ||
+        if (preflightAuthorTransition(current ? *current : empty, next, error) != AuthorStatus::Ok ||
             preflightAuthorLedger(store, target, &next, {}, error) != AuthorStatus::Ok) return false;
         HistoryEntry entry{};
-        scene.publishAuthorChange(&entry, target, std::move(next), limit);
+        scene.publishAuthorChange(&entry, target, std::move(next));
         scene.commitHistory(std::move(entry));
         return true;
     };
@@ -170,12 +167,10 @@ inline void authorHistoryExchange(void (*check)(bool, const char*)) {
     scene.coalesceUndoEntriesSince(0, "Author and name");
     const EntityId roots[] = {scene.findByGuid(owner)};
     const auto copies = scene.duplicateEntities(roots);
-    check(copies.size() == 1 && scene.authorReplayLimit(owner) == kMaxAuthorRetired &&
-          scene.authorReplayLimit(scene.guids()[scene.toDense(copies.front())]) == kInvalidU32,
-          "Coalesced inverses constrain the original owner alone");
+    check(copies.size() == 1 && store.get(scene.guids()[scene.toDense(copies.front())], record.id),
+          "A new owner gets its own live author record");
     scene.clearHistory();
-    check(scene.authorReplayLimit(owner) == kInvalidU32 && store.reservedIds() == 2,
-          "Clearing history releases inverse bounds but preserves allocated IDs");
+    check(store.reservedIds() == 2, "Clearing history preserves allocated IDs");
 }
 
 inline void duplicateSelectionHistory(void (*check)(bool, const char*)) {
@@ -337,24 +332,21 @@ inline void authorCopyCapacity(void (*check)(bool, const char*)) {
     if (created.size() != 1) return check(false, "Duplicate with two free namespaces");
     const Guid128 copy = scene.guids()[scene.toDense(created.front())];
     check(scene.count() == 4 && store.reservedOwners() == 4096 && store.find(copy) &&
-          scene.authorReplayLimit(copy) == kInvalidU32 && store.find(copy)->retired == one.retired,
+          store.find(copy)->retired == one.retired,
           "Duplicate preserves tombstones but starts an independent history");
     check(scene.undo() && scene.count() == 2 && scene.selectedEntity() == parent &&
           store.reservedOwners() == 4096 && !store.find(copy) && store.hasReservations(copy),
           "Undo of a committed Duplicate preserves both reservations");
-    const auto generation = store.globalCasGeneration();
-    std::string error;
-    check(scene.duplicateEntities(roots, true, &error).empty() && !error.empty() &&
-          scene.count() == 2 && scene.selectedEntity() == parent &&
-          generation == store.globalCasGeneration() && !scene.undoDepth() && scene.redoDepth() == 1,
-          "Rejected Duplicate leaves pending Redo, owners and selection unchanged");
     check(scene.redo() && scene.count() == 4 && scene.selectedEntity() == scene.findByGuid(copy) &&
           store.reservedOwners() == 4096 && store.find(copy) && store.find(copy)->retired == one.retired,
           "Redo reuses the original owner pair without double charging");
     const EntityId restored[] = {scene.findByGuid(copy)};
     check(scene.deleteEntitiesWithUndo(restored, true) && !store.find(copy) && store.hasReservations(copy) &&
           scene.undo() && store.find(copy) && store.reservedIds() == 4096,
-          "Delete and Undo restore a retired-only hierarchy at the exact ledger boundary");
+          "Delete and Undo restore a retired-only hierarchy with 4096 namespaces");
+    check(scene.duplicateEntities(roots).size() == 1 && store.reservedOwners() == 4098 &&
+          scene.undo() && store.reservedOwners() == 4098 && scene.redo() && store.reservedOwners() == 4098,
+          "Duplicating above 4096 namespaces preserves dormant IDs on both stacks");
 }
 
 } // namespace frame::tests

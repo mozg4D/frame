@@ -3,29 +3,42 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 namespace frame::clearance {
 
+// Input roots are ordinals in the two requested part lists, or kInvalidU32.
+// Output roots own the selected occurrences in scene order. From/To include
+// every selected descendant, including those used only for control bounds.
+struct PartRow {
+    enum : u32 { Visible = 1u, From = 2u, To = 4u };
+    u32 parent = kInvalidU32, flags = 0;
+    u32 roots[2]{kInvalidU32, kInvalidU32};
+};
+bool groupParts(std::span<PartRow> rows);
+
 struct ClearanceMesh {
     std::string        id;
     std::string        occurrenceId;
     std::vector<Vec3d> vertices; // World-space coordinates in millimetres
     std::vector<u32>   indices;  // 3 * triCount
+    std::span<const u8> packedIndices{}; // Borrowed for a single query. May be byte aligned.
+    u32 index(size_t i) const;
 };
 
 // Builds a world-mm ClearanceMesh from packed float32 xyz positions, u32 triangle indices,
 // and a column-major Float64 world transform (plus optional coordScale, e.g. 1000.0 for m->mm).
 ClearanceMesh buildClearanceMesh(std::string id,
                                  std::string occurrenceId,
-                                 const f32* positions,
+                                 const void* positions,
                                  u32 vertexCount,
-                                 const u32* indices,
+                                 const void* indices,
                                  u32 indexCount,
                                  const Mat4d& worldMatrix,
-                                 f64 coordScale = 1.0);
+                                 f64 coordScale = 1.0, bool borrowIndices = false);
 
 struct ClosestPointsResult {
     bool        valid        = false;
@@ -40,6 +53,33 @@ struct ClosestPointsResult {
     u32         triA = 0;
     u32         triB = 0;
 };
+
+bool normalizeDirection(Vec3d& direction);
+
+// Only the first row is consumed by directional reductions and control bounds.
+Mat4d projectionFrame(Vec3d unit);
+
+// One row per occurrence. Link to the last use of the same positions and
+// count, or kInvalidU32. The reduction reuses both index words as scratch.
+struct ProjectionCopy {
+    Vec3d row;
+    f64 shift;
+    u32 previous = kInvalidU32, keep = 1;
+};
+bool selectProjectionCopies(std::span<ProjectionCopy> copies);
+
+struct ProjectionInterval {
+    f64 min = std::numeric_limits<f64>::infinity(), max = -std::numeric_limits<f64>::infinity();
+    void include(f64 value);
+    void project(std::span<const Vec3d> worldMm, Vec3d unit);
+    bool empty() const { return !(min <= max); }
+};
+
+struct ProjectedGap {
+    f64 gap, reverseGap, projectionOverlap, signedGapMeters;
+    bool overlap;
+};
+ProjectedGap measureProjection(ProjectionInterval from, ProjectionInterval to);
 
 struct SweptClearanceOptions {
     Vec3d                           direction{1.0, 0.0, 0.0}; // Unit travel direction (normalized internally)
@@ -67,8 +107,8 @@ struct SweptContact {
 struct SweptClearanceResult {
     bool         valid         = false;
     bool         clear         = true;
-    u32          pairsChecked  = 0;
-    u32          excludedPairs = 0;
+    u64          pairsChecked  = 0;
+    u64          excludedPairs = 0;
     f64          travelMin     = 0.0;
     f64          travelMax     = 0.0;
     f64          clearanceMargin = 0.0;
@@ -87,13 +127,20 @@ ClosestPointsResult computeClosestPoints(const std::vector<ClearanceMesh>& setA,
                                          const Vec3d& shiftA = {0.0, 0.0, 0.0},
                                          const std::unordered_set<std::string>* excludedIds = nullptr,
                                          const std::unordered_set<std::string>* excludedPairs = nullptr,
-                                         u32* outPairsChecked = nullptr,
-                                         u32* outExcludedPairs = nullptr);
+                                         u64* outPairsChecked = nullptr,
+                                         u64* outExcludedPairs = nullptr);
+
+// An all-mode travel query shares both prepared triangle trees.
+struct Nearest {
+    ClosestPointsResult closest;
+    u64 checked = 0, excluded = 0;
+};
 
 // Exact 1-Lipschitz branch-and-bound swept travel clearance along `options.direction` over
 // `[options.travelMin, options.travelMax]`. Guaranteed not to miss narrow contacts.
 SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& movingSet,
                                            const std::vector<ClearanceMesh>& staticSet,
-                                           const SweptClearanceOptions& options);
+                                           const SweptClearanceOptions& options,
+                                           Nearest* atRest = nullptr);
 
 } // namespace frame::clearance

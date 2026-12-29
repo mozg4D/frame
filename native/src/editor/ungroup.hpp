@@ -13,8 +13,8 @@ namespace frame::editor {
 // ungroup) direct children. The host supplies existing sibling order keys.
 inline constexpr uint32_t noParent = UINT32_MAX;
 inline constexpr uint32_t newGroup = UINT32_MAX - 1;
-enum class HierarchyOp : uint32_t { Ungroup = 1, Group = 2, Create = 3 };
-enum class HierarchyRole : uint32_t { Context, Group, Object };
+enum class HierarchyOp : uint32_t { Ungroup = 1, Group = 2, Create = 3, Adopt = 4 };
+enum class HierarchyRole : uint32_t { Context, Group, Object, Destination };
 struct HierarchyRow {
     uint32_t parent;
     int32_t order;
@@ -33,6 +33,10 @@ struct HierarchyWrite {
 
 // Scratch needs one index per row. Output needs at most rows.size()+1.
 // Create accepts just the requested parent as a context row, or no rows.
+// Adopt moves every explicit generator input, including nested inputs.
+// Mark its requested parent Destination, or omit that row for the root.
+// Placement visits children before their original ancestors. Authoring
+// order remains the caller's input order, independent of placement.
 // Returns zero on rejection. No recursion, allocation or retained scene.
 uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
                        std::span<uint32_t> roots, std::span<HierarchyWrite> writes);
@@ -107,6 +111,9 @@ bool packLocal(const Mat4d& m, PackedFrame& value);
 // for the cut and bit 1 for a world input. The last row is the new group.
 enum class HierarchyBasis : uint32_t { Local, Cloner, World, WorldCloner };
 struct HierarchyPose {
+    // Adopt still changes the parent link. Skip inverse storage for a
+    // coordinate row that remains in the same frame.
+    static constexpr uint32_t unchanged = 3;
     HierarchyBasis basis = HierarchyBasis::Local;
     uint32_t marked = 0;
     PackedFrame local{};

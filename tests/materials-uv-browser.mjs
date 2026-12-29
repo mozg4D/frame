@@ -6,6 +6,74 @@ import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
 import {box} from "./box-fixture.mjs";
 
+// A camera frame is final output even on the first use of a shader variant.
+export async function cameraMaterialChecks(page){
+  const checks=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const check=(name,value)=>{assert.ok(value,name);checks.push({name,pass:true});};
+  await call('scene.new');
+  await call('scene.create',{type:'render',params:{renderer:'Viewport','resolution x':192,'resolution y':112,samples:1}});
+  const {hash:id}=await call('scene.create',{type:'cube'});
+  const {uid}=await call('material.create',{name:'Dark polymer',params:{h:220,s:3,l:10,rough:46,bump:35}});
+  const capture=async()=>{
+    await call('render.export',{kind:'image',download:false});
+    return (await call('render.pixels',{points:[[.5,.5],[.53,.49]]})).colors.flat();
+  };
+  const neutral=await capture();
+  await call('material.assign',{id,material:uid});
+  const first=await capture();
+  check('First camera export uses the assigned dark material',first[0]<.75*neutral[0]);
+  assert.deepEqual(first,await capture(),'First and repeated camera colors');
+  const base64=await page.evaluate(()=>{
+    const c=document.createElement('canvas'),ctx=c.getContext('2d');
+    ctx.fillStyle='#ed180f';ctx.fillRect(0,0,c.width,c.height);
+    return c.toDataURL().split(',')[1];
+  });
+  const paint=await call('material.create',{name:'Paint',params:{s:0,l:95}});
+  await call('material.texture',{material:paint.uid,slot:'baseColor',base64});
+  await call('material.assign',{id,material:paint.uid});
+  const mapped=await capture();
+  check('First mapped camera frame uses the texture',mapped[0]>mapped[1]+20);
+  assert.deepEqual(mapped,await capture(),'First and repeated texture colors');
+  check('Camera restores the interactive shader state',await page.evaluate(()=>!frameEngine.renderer.cameraPipelines));
+  return {pass:true,checks};
+}
+
+// The path tracer must observe the current atlas, including redirected layers.
+export async function atlasGrowthChecks(page){
+  const result=await page.evaluate(async()=>{
+    const call=(name,args={})=>frameAI.call(name,args),gpu=frameEngine.renderer.device;
+    const paint=async(id,w,h,color)=>{
+      const c=document.createElement('canvas');c.width=w;c.height=h;
+      const ctx=c.getContext('2d');ctx.fillStyle=color;ctx.fillRect(0,0,w,h);
+      const {uid}=await call('material.create',{name:color,params:{s:0,l:95,bump:15}});
+      await call('material.texture',{material:uid,slot:'baseColor',base64:c.toDataURL().split(',')[1]});
+      await call('material.assign',{id,material:uid});
+      await frameEngine.renderer.materialState.assetsReady;
+    };
+    const move=(id,value)=>call('transform.set',{ids:[id],coordinates:'world',channel:'position',axis:0,value});
+    const sample=async()=>{
+      await call('render.export',{kind:'image',download:false});
+      return (await call('render.pixels',{points:[[.5,.5]],linear:true})).colors[0];
+    };
+    await call('scene.new');
+    const a=await call('scene.create',{type:'cube'}),b=await call('scene.create',{type:'cube'});
+    await move(b.hash,1000);await paint(a.hash,256,32,'#ee0505');
+    await call('view.set',{index:0,single:true,mode:'object',shading:'solid',focus:a.hash});
+    await call('scene.create',{type:'render',params:{renderer:'Path tracer',realtime:'off','resolution x':96,'resolution y':64,samples:12}});
+    const before=await sample();
+    await paint(b.hash,32,256,'#05ee05');
+    const next=await sample();
+    await move(a.hash,-1000);await move(b.hash,0);
+    const after=await sample(),state=frameEngine.renderer.materialState;
+    await gpu.queue.onSubmittedWorkDone();
+    return {before,next,after,tiers:state.atlas._tiers.map(t=>[t.width,t.height]),errors:(await call('render.inspect')).errors};
+  });
+  assert.deepEqual(result.errors,[]);
+  assert.ok(result.before[0]>result.before[1]*3&&result.next[0]>result.next[1]*3&&result.after[1]>result.after[0]*3,JSON.stringify(result));
+  assert.ok([[256,32],[32,256]].every(([w,h])=>result.tiers.some(([a,b])=>a===w&&b===h)),JSON.stringify(result));
+  return {pass:true,checks:[{name:'PT keeps existing colors and samples the new full-resolution layer',pass:true}]};
+}
+
 // Material startup
 export async function materialStartupChecks(page){
   const checks=[],timings=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
@@ -341,7 +409,9 @@ export async function materialSharingChecks(page){
     const assign=(id,m)=>call('material.assign',{id,material:m.uid});
     await assign(first.hash,a);await assign(other.hash,b);s=await state();
     check('Different primitive types reuse matching properties regardless of label',slots(s,first.hash)[0]===a.uid&&slots(s,other.hash)[0]===a.uid&&!s.materials.some(m=>m.uid===b.uid));
-    await page.locator('#tabObjects').click();await page.locator('#row-'+other.id+' .ob-tag.material').click();await editValue('inpRough',38);s=await state();
+    await page.locator('#tabObjects').click();
+    check('Object tags paint the shared finish without encoded image copies',await page.locator('.ob-tag.material canvas').evaluateAll(chips=>chips.length===2&&chips.every(c=>new Set(c.getContext('2d').getImageData(0,0,c.width,c.height).data).size>8)));
+    await page.locator('#row-'+other.id+' .ob-tag.material').click();await editValue('inpRough',38);s=await state();
     const altered=slots(s,other.hash)[0];
     check('Editing an object material tag forks only its shared assignment',altered!==a.uid&&s.materials.find(m=>m.uid===altered)?.rough===38&&s.materials.find(m=>m.uid===a.uid)?.rough===37);
     await editValue('inpRough',37);s=await state();
@@ -488,6 +558,22 @@ try{
   check('GLB exports generated normal texture with current strength',exported.normalTexture?.scale===2.5&&!!doc.images[doc.textures[exported.normalTexture.index].source]);
   await call('scene.create',{type:'render',params:{realtime:'off','resolution x':96,'resolution y':96}});await call('render.export',{kind:'image',download:false});const rendered=await call('render.inspect');
   check('Camera exports the generated normal on the shared device',rendered.phase==='complete'&&rendered.hasImage&&rendered.sharedDevice,rendered);await call('render.stop');
+  await call('scene.new');
+  const flat=await call('material.create',{name:'Flat paint',params:{bump:0}}),panel=await call('mesh.create',plane);
+  await call('material.texture',{material:flat.uid,slot:'baseColor',base64:normal});
+  await call('material.assign',{id:panel.hash,material:flat.uid});
+  const derived=()=>page.evaluate(async()=>{const s=frameEngine.renderer.materialState;await s.assetsReady;return [...s.layers.keys()].filter(k=>k.startsWith('normal:')).length;});
+  check('Flat color uses no derived normal texture',await derived()===0);
+  for(const [frame,value] of [[0,0],[10,80]])
+    await call('animation.key',{id:'mat:'+flat.uid,path:'material:bump',frame,value,interpolation:'hard'});
+  check('Adding a relief key prepares the live normal before seeking',await derived()===1);
+  const saved=await call('scene.export',{includeData:true});
+  await call('scene.open',{name:'animated-normal.hash',base64:saved.base64});
+  check('A zero-strength first frame still prepares the animated normal',await derived()===1);
+  await call('animation.seek',{frame:10});
+  const animated=Buffer.from((await call('scene.export',{format:'glb',includeData:true})).base64,'base64');
+  const active=JSON.parse(animated.subarray(20,20+animated.readUInt32LE(12)).toString()).materials.find(m=>m.name==='Flat paint');
+  check('The keyed frame exports the generated normal',active?.normalTexture?.scale===.8,active);
   const validation=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message??null,uncaptured:normalErrors}));
   scopeOpen=false;
   check('No JavaScript or GPU validation errors',!errors.length&&!validation.validation&&!validation.uncaptured.length,{errors,...validation});
@@ -903,6 +989,8 @@ try{
 
 export const materialsUvBrowserStages = [
   {id: "materialStartup", run: materialStartupChecks, isolated: true},
+  {id: "cameraMaterials", run: cameraMaterialChecks, isolated: true},
+  {id: "atlasGrowth", run: atlasGrowthChecks, isolated: true},
   {id: "textureSlotDrag", run: textureSlotDragBrowserChecks, isolated: true},
   {id: "materialEditor", run: materialEditorChecks},
   {id: "materialInteraction", run: materialInteractionChecks, isolated: true},

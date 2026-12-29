@@ -296,7 +296,8 @@ def require_patch_drag_links(pc, web, objects, functions, exports, refs):
     """Incident lists can inline. Check the retained planners, both dispatches and every export."""
     linked = functions & set(exports) & refs
     namespace = 'frame::fast_patch::'
-    edges = {namespace + name for name in ('cadEdgeSamples', 'organicEdgeSamples')}
+    # Both linkers inline cadEdgeSamples. Require the two retained CAD kernels.
+    edges = {namespace + name for name in ('cadEdgeKnots', 'sampleCadKnots', 'organicEdgeSamples')}
     origin = namespace + 'controlOrigin'
     begin, update = 'frame::RmfRibbonDrag::begin', 'frame::RmfRibbonDrag::update'
     # MSVC folds the two short preview wrappers into draw. Require the
@@ -319,16 +320,15 @@ def require_patch_drag_links(pc, web, objects, functions, exports, refs):
                 patchOrigin=dict(implementation=origin, wasmExport=names[2]))
 
 
-def inlined_tangent_calls(native, code):
-    """Check MSVC x64 calls from both consumers when LTCG folds setVertexHandles."""
+def mapped_calls(native, code, unit, symbol, required):
+    """Check MSVC x64 calls from specific final consumers when LTCG folds a wrapper."""
     symbols = sorted((int(at, 16), name, obj.split(':')[-1]) for at, name, obj in
                      re.findall(r'^ 0001:(\w+)\s+(\S+)\s+[\da-f]+ f\s+(\S+)', native, re.M))
-    targets = {at for at, name, obj in symbols if obj == 'spline_authoring.cpp.obj'
-               and name.startswith('?editTangents@spline_authoring@frame@@')}
+    targets = {at for at, name, obj in symbols if obj == unit and name.startswith(symbol)}
     if len(targets) != 1:
         return False
     target = targets.pop()
-    required = {'main.cpp.obj': '??main@@', 'frame_ai_editing.cpp.obj': '??registerEditing@ai_detail@editor@frame@@'}
+    required = dict(required)
     for (start, name, obj), (end, _, _) in zip(symbols, symbols[1:]):
         if obj not in required or required[obj] not in name or end > len(code):
             continue
@@ -339,11 +339,25 @@ def inlined_tangent_calls(native, code):
     return not required
 
 
-def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_calls=False):
+def inlined_tangent_calls(native, code):
+    return mapped_calls(native, code, 'spline_authoring.cpp.obj', '?editTangents@spline_authoring@frame@@',
+                        {'main.cpp.obj': '??main@@', 'frame_ai_editing.cpp.obj': '??registerEditing@ai_detail@editor@frame@@'})
+
+
+def inlined_resolver_calls(native, code):
+    return mapped_calls(native, code, 'cage_resolver.cpp.obj', '?resolveCage@cage_resolver@frame@@',
+                        {'spline_patch.cpp.obj': '?resolveSplineCells@frame@@YA?AV?$vector@USplineCell@frame@@'})
+
+
+def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_calls=False, resolver_calls=False):
     """Require both the desktop caller and the live WASM consumer of each spline operation."""
     linked = functions & set(exports) & refs
     operations = {
-        'splineSplit': ('spline_authoring::splitSpan', 'spline_authoring::splitSegment', ['split']),
+        'splineSplit': ('spline_authoring::splitSpan', 'spline_authoring::splitSegment', ['split', 'split_edit']),
+        'splineResolver': ('cage_resolver::resolveCage', 'cage_resolver::resolveCageCells',
+                           ['resolve', 'translated_rings', 'ring_candidate']),
+        'splineClassification': ('surface_builder::classifyQuad', 'surface_builder::classifySurfaceCell',
+                                 ['classify_cell', 'surface_kinds']),
         'splineCopy': ('spline_authoring::planSplineCopies', 'spline_edit::appendSplineCopies', ['copy_plan']),
         'splineCut': ('spline_line_cut::execute', 'editor::cutSplineInView', ['line_cut']),
         'tangentEdit': ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
@@ -355,24 +369,28 @@ def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_
     result = {}
     for key, (decision, caller, names) in operations.items():
         decision, caller = 'frame::' + decision, 'frame::' + caller
-        abi = ['frame_wasm_spline_' + name for name in names]
+        prefix = 'frame_wasm_cage_' if key == 'splineResolver' else 'frame_wasm_spline_'
+        abi = [prefix + name for name in names]
         # MSVC folds splitSpan into splitSegment in Release. Require both native
         # call levels plus the separate WASM decision and its live ABI. The
         # source contract also checks the actual call in each adapter.
         if key == 'splineSplit':
             proof = {caller, 'frame::spline_edit::subdivideSegmentAt'} <= pc and decision in web
+        elif key == 'splineResolver' and caller not in pc:
+            proof = resolver_calls and 'frame::resolveSplineCells' in pc and decision in pc and decision in web
         elif key == 'tangentEdit' and caller not in pc:
             proof = tangent_calls and decision in pc and decision in web
         elif key == 'splineBoundary':
             proof = {decision, caller, 'frame::validSplineBoundaries'} <= pc and decision in web
         else:
             proof = {decision, caller} <= pc
-        if ({'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp'} - objects or
+        if ({'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp',
+             'cage_resolver.cpp', 'spline_generators.cpp', 'surface_builder.cpp'} - objects or
                 not proof or set(abi) - linked):
             raise ValueError('Missing linked spline operation ' + key)
         result[key] = dict(implementation=decision, desktop=caller, wasmExports=abi,
                            desktopStandalone=decision in pc, wasmStandalone=decision in web)
-        if key == 'tangentEdit':
+        if key in ('tangentEdit', 'splineResolver'):
             result[key]['desktopCallerStandalone'] = caller in pc
         if key == 'splineSplit':
             result[key]['desktopEntry'] = 'frame::spline_edit::subdivideSegmentAt'
@@ -408,8 +426,8 @@ def require_command_validation_links(native, wasm, objects, functions, exports, 
 
 
 def require_command_links(pc, web, objects, functions, exports, refs, native):
-    abi = ['frame_wasm_batch_plan_v2', 'frame_wasm_command_open_v1',
-           'frame_wasm_command_step_v1', 'frame_wasm_command_close_v1']
+    abi = ['frame_wasm_batch_plan_v3', 'frame_wasm_command_open_v1',
+           'frame_wasm_command_step_v1', 'frame_wasm_command_close_v2']
     validator = 'frame::editor::BatchSymbols::validate'
     step = 'frame::editor::CommandService::step'
     # MSVC can fold validate into BatchChecks::check. Require the typed
@@ -473,13 +491,18 @@ def require_radiance_links(pc, web, objects, functions, exports, refs):
 
 
 def require_clearance_links(pc, web, objects, functions, exports, refs):
-    impl = {'frame::clearance::computeClosestPoints', 'frame::clearance::computeSweptClearance'}
-    abi = {'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept'}
-    # LTO may inline the closest-point query into the WASM export.
-    if ({'clearance_kernel.cpp', 'frame_ai_views.cpp'} - objects or impl - pc or
+    shared = {'frame::clearance::' + name for name in
+              ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
+    impl = shared | {'frame::clearance::groupParts', 'frame::clearance::normalizeDirection'}
+    abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_projection_v1', 'frame_wasm_clearance_copies_v1',
+           'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept'}
+    # Both linkers can fold computeClosestPoints into its caller. Require the
+    # nearest and triangle loops. MSVC inlines projection and WASM folds grouping.
+    loops = shared | {'frame::clearance::ProjectionInterval::project'}
+    if ({'clearance_kernel.cpp', 'frame_ai_views.cpp'} - objects or impl - pc or loops - web or
             abi - (functions & set(exports) & refs)):
         raise ValueError('Missing mesh clearance implementation or consumer')
-    return dict(implementations=sorted(impl), wasmExports=sorted(abi), wasmStandalone=sorted(impl & web))
+    return dict(implementations=sorted(impl | loops), wasmExports=sorted(abi), wasmStandalone=sorted((impl | loops) & web))
 
 
 def require_segment_links(pc, web, objects, functions, exports, refs):
@@ -560,6 +583,14 @@ def require_rescale_links(pc, web, objects, functions, exports, refs):
                 rescaleStandalone=impl in pc, wasmRescaleStandalone=impl in web)
 
 
+def require_expression_links(pc, web, objects, functions, exports, refs):
+    impl, abi = 'frame::parseFiniteExpression', 'frame_wasm_eval_expr'
+    if ({'pure_math.cpp', 'editor_ui_frame.cpp'} - objects
+            or impl not in pc or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable numeric expression link evidence')
+    return dict(desktop=impl, implementation=impl, wasmExport=abi, wasmStandalone=impl in web)
+
+
 def require_numeric_scrub_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 numeric scrub linkage across Desktop and WASM."""
     impl = 'frame::editor::advanceNumericScrub'
@@ -577,8 +608,7 @@ def require_fields_links(pc, web, objects, functions, exports, refs):
     abis = ('frame_wasm_field_validate_text_v1',
             'frame_wasm_field_write_preflight_v1',
             'frame_wasm_field_native_options_v2',
-            'frame_wasm_field_validate_number_v1',
-            'frame_wasm_field_response_v1')
+            'frame_wasm_field_validate_number_v1')
     consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
     checker = 'frame::editor::ai_detail::validateCanonicalParams'
     if ({'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_values.cpp'} - objects
@@ -590,7 +620,6 @@ def require_fields_links(pc, web, objects, functions, exports, refs):
                 wasmExports=list(abis),
                 parameterConsumer=checker,
                 classifyStandalone='frame::editor::fields::classifyField' in pc,
-                responseStandalone='frame::editor::fields::validateResponse' in pc,
                 batchStandalone='frame::editor::fields::validateWriteBatch' in pc,
                 nameStandalone='frame::editor::fields::validateNativeNameUtf8' in pc,
                 wasmBatchStandalone='frame::editor::fields::validateWriteBatch' in web)
@@ -606,6 +635,19 @@ def require_ledger_links(pc, web, objects, functions, exports, refs):
         raise ValueError('Missing portable author ledger link evidence')
     return dict(implementation=owner, desktop=caller, wasmExports=[abi],
                 desktopStandalone=owner in pc, wasmStandalone=owner in web)
+
+
+def require_value_wire(sources, pc, web, objects):
+    from frame_value import value_wire
+
+    codecs = {'frame::hash::encodeFrameValue', 'frame::hash::decodeFrameValue'}
+    if 'frame_value.cpp' not in objects or not codecs <= pc & web:
+        raise ValueError('Missing native or WASM FrameValue codec')
+    emitted = value_wire(sources['native/src/core/frame_value_wire.hpp'])
+    binding = '    // generated FrameValue wire\n' + emitted + '\n    // end FrameValue wire'
+    if sources['index.html'].count(binding) != 1:
+        raise ValueError('Rebuild the FrameValue wire projection')
+    return dict(symbols=sorted(codecs), projectionSHA256=sha256(emitted.encode()).hexdigest())
 
 
 def require_author_links(pc, web, objects, functions, exports, refs):
@@ -629,10 +671,11 @@ def require_author_links(pc, web, objects, functions, exports, refs):
                 wasmReferenceStandalone='frame::editor::author::classifyReferenceStatus' in web)
 
 
-def author_merge_helper(line):
-    # MSVC can inline the enclosing merge while retaining its usage check.
-    return ('??R<lambda_' in line and '??mergeAuthorEnvelopes@author@editor@frame@@' in line
-            and 'UAuthorUsage@' in line and ' f ' in line and line.endswith(':author_contract.cpp.obj'))
+def author_merge_calls(native, code):
+    # validate, remap and order inside the linked merge consumer after LTCG.
+    return all(mapped_calls(native, code, 'author_contract.cpp.obj', '?' + fn + '@author@editor@frame@@',
+                            {'scene_store.cpp.obj': '?prepare@AuthorTransfer@frame@@'})
+               for fn in ('validateAuthorJsonValue', 'remapAuthorRefsArray', 'orderAuthorRecordFields'))
 
 
 def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_helper=False):
@@ -641,7 +684,7 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
     scanner = 'frame::doc::references' if 'frame::doc::references' in pc else 'frame::doc::referencesIn'
     folded_guards = {
         'historyCut': {'frame::SceneStore::transferHistory', 'frame::SceneStore::enforceHistoryBudget'},
-        'docSearch': {'frame::doc::Search::~Search', 'frame::SceneDocStore::text', 'frame::hash::utf16Units'},
+        'docSearch': {'frame::editor::ai_detail::registerViewAndDiagnostics::bind<u32>', 'frame::SceneDocStore::text', 'frame::hash::utf16Units'},
         'docRefs': {'frame::doc::referencesIn'},
         'docEdit': {'frame::hash::utf16Units', 'frame::SceneDocStore::setText'},
         'docStatus': {scanner, 'frame::SceneDocStore::utf16CodeUnitCount'},
@@ -655,7 +698,7 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
         'docRefs': ('frame::doc::references', 'frame::editor::ai_detail::registerViewAndDiagnostics',
                     'frame_wasm_doc_v1', 'documentation.cpp'),
         'historyCut': ('frame::editor::historyCut', 'frame::SceneStore::enforceHistoryBudget',
-                       'frame_wasm_history_cut_v1', 'command_service.cpp'),
+                       'frame_wasm_history_cut_v2', 'command_service.cpp'),
         'docStatus': ('frame::doc::referenceStatus', 'frame::editor::ai_detail::registerViewAndDiagnostics',
                       'frame_wasm_doc_status_v1', 'documentation.cpp'),
         'docAppend': ('frame::doc::admission', 'frame::hash::importHashToScene',
@@ -695,7 +738,7 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
         if (obj not in objects or consumer not in pc or abi not in linked or
                 (fn not in pc and not folded and not (support and support <= pc))):
             raise ValueError('Missing final transfer link for ' + key)
-        proof[key] = dict(desktop=fn + ('::<usage check>' if folded else ''), caller=consumer,
+        proof[key] = dict(desktop=fn + ('::<validation, remap and order>' if folded else ''), caller=consumer,
                           wasmExport=abi, wasmStandalone=fn in web)
         if key in folded_guards:
             proof[key].update(desktopStandalone=fn in pc, supportingSymbols=sorted(support or ()))
@@ -762,11 +805,12 @@ def link_report(registry, sources, desktop, wasm_dir):
         if not line.endswith('.cpp.obj'):
             continue
         objects.add(line.split()[-1].split(':')[-1].removesuffix('.obj'))
-        merge_helper = merge_helper or author_merge_helper(line)
-        # When search() is inlined, its result destructor belongs to the typed
-        # desktop handler. Ignore instances from tests and unrelated objects.
-        if (' ??1Search@doc@frame@@' in line and ' f ' in line and line.endswith(':frame_ai_views.cpp.obj')):
-            pc.add('frame::doc::Search::~Search')
+        # docs.search is the only u32 lazy projection in frame_ai_views.
+        # Require the emitted callback, not a type tag or an unrelated handler.
+        if (' ?_Do_call@' in line and '???$bind@IV<lambda_' in line and
+                '??registerViewAndDiagnostics@ai_detail@editor@frame@@' in line and
+                'AEAUFrameValue@hash@frame@@@Z ' in line and ' f ' in line and line.endswith(':frame_ai_views.cpp.obj')):
+            pc.add('frame::editor::ai_detail::registerViewAndDiagnostics::bind<u32>')
         if (' ??$referencesIn@V?$basic_string_view@D' in line and '@doc@frame@@YA?AV?$vector@UReference@doc@frame@@' in line
                 and ' f ' in line and line.endswith('documentation.cpp.obj')):
             pc.add('frame::doc::referencesIn')
@@ -886,12 +930,19 @@ def link_report(registry, sources, desktop, wasm_dir):
     if ('position.cpp' not in objects or (position[0] not in pc and not position_helper)
             or not set(position_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing position or position history link evidence')
-    tangent_calls = False
-    if 'frame::spline_edit::setVertexHandles' not in pc:
+    tangent_calls = resolver_calls = False
+    standalone_merge = 'frame::editor::author::mergeAuthorEnvelopes' in pc
+    if not standalone_merge or not {'frame::spline_edit::setVertexHandles', 'frame::cage_resolver::resolveCageCells'} <= pc:
         data = image.read_bytes()
         offset, length = pe_layout(data)[1][b'.text']
-        tangent_calls = inlined_tangent_calls(native, memoryview(data)[offset:offset + length])
-        del data
+        code = memoryview(data)[offset:offset + length]
+        if 'frame::spline_edit::setVertexHandles' not in pc:
+            tangent_calls = inlined_tangent_calls(native, code)
+        if 'frame::cage_resolver::resolveCageCells' not in pc:
+            resolver_calls = inlined_resolver_calls(native, code)
+        if not standalone_merge:
+            merge_helper = author_merge_calls(native, code)
+        del code, data
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
                    hardwareSelection=require_hardware_links(pc, web, objects, functions, exports, refs),
                    commandValidation=require_command_validation_links(native, wasm, objects, functions, exports, refs),
@@ -919,7 +970,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                    replicaLinks=require_replica_links(pc, web, objects, functions, exports, refs),
                    patchDetail=require_patch_links(pc, web, objects, functions, exports, refs),
                    **require_patch_drag_links(pc, web, objects, functions, exports, refs),
-                   **require_spline_links(pc, web, objects, functions, exports, refs, tangent_calls=tangent_calls),
+                   **require_spline_links(pc, web, objects, functions, exports, refs, tangent_calls=tangent_calls,
+                                          resolver_calls=resolver_calls),
                    selection=dict(desktop=selection, wasmExports=selection_abi,
                                   focusStandalone=focus in pc, exchangeStandalone=exchange in pc),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
@@ -927,7 +979,9 @@ def link_report(registry, sources, desktop, wasm_dir):
                                  positionHelper=position_helper, writeStandalone=position[1] in pc, wasmExports=position_abi),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
+                   numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),
                    fieldsContract=fields_links,
+                   valueWire=require_value_wire(sources, pc, web, objects),
                    authorContract=author_links,
                    authorLedger=require_ledger_links(pc, web, objects, functions, exports, refs),
                    transactionJournal=require_journal_links(native, wasm, functions, exports, refs),

@@ -46,7 +46,7 @@ INPUTS = [
     ('scene.update', 'native/Browser drop', 'ui/editor_ui_frame.cpp', 'bus.finishGesture(editor::Operation::Update', 'scene.reparentOrReorderRootsWithUndo('),
     ('transform.set', 'web/numeric field', WEB, 'window.frameEngine.applyNumeric(channel, axis,', 'globalThis.frameWasm.finishGesture(7,', 'function applyNumeric('),
     ('transform.set', 'native/numeric commit', 'ui/editor_ui_frame.cpp', 'bus.finishGesture(editor::Operation::Transform'),
-    ('transform.set', 'native/numeric field', 'ui/editor_ui_fields.cpp', 'EditorUi::applyCoordField(', 'scene.setObjectPositionMm(', 'scene.setLocalTransform(rid, afterLocal)'),
+    ('transform.set', 'native/numeric field', 'ui/editor_ui_fields.cpp', 'EditorUi::applyCoordField(', 'scene.setObjectPositionMm(', 'scene.setLocalTransform(item.id, item.afterLocal)'),
     ('transform.set', 'native/Escape', 'ui/editor_ui_frame.cpp', 'auto revertActiveNumericField =', 'scene.setLocalTransform(rs.id, rs.beforeLocal)'),
     ('transform.set', 'native/window cancel', 'ui/editor_ui_windows.cpp', 'EditorUi::cancelActiveInteractions(', 'scene.setLocalTransform(rs.id, rs.beforeLocal)'),
     ('transform.set', 'web/numeric cancel', WEB, 'function settleNumericDrag(', 'function finishNumeric('),
@@ -61,7 +61,7 @@ INPUTS = [
     ('edit.history', 'native/Undo', APP, 'case ui::EditorHostEvent::Undo:'),
     ('edit.history', 'native/Redo', APP, 'case ui::EditorHostEvent::Redo:'),
     ('scene.save', 'web/file', WEB, 'function saveSceneFile(', 'function saveHash('),
-    ('scene.save', 'native/file', APP, 'auto exportSceneFile =', 'hash::exportSceneToHash('),
+    ('scene.save', 'native/file', APP, 'auto exportSceneFile =', 'cmdBus.dispatch("scene.saveAs",'),
     ('scene.open', 'web/file', WEB, 'function loadHash(', 'function loadHashMeshes('),
     ('scene.open', 'native/file', APP, 'hash::loadHashFile(', 'hash::importHashToScene('),
 ]
@@ -78,8 +78,8 @@ ENTRIES = {
             ('Hub frame_call', WEB, 'window.frameAI.call(p.tool||p.name,')],
     'native': [('pipe', APP, 'executeFrameAiJson(line,'),
                ('script', APP, 'executeFrameAiJson(req,'),
-               ('WebView2', 'ui/scene_control_host.cpp', 'executeFrameAiJson(bridgeReq,'),
-               ('Hub frame_call', APP, 'executeFrameAiJson(payloadJson,')],
+               ('WebView2', 'ui/scene_control_host.cpp', 'executeFrameAiRequest(req.payload,'),
+               ('Hub frame_call', APP, 'executeFrameAiRequest(request, isolated,')],
 }
 
 
@@ -171,7 +171,15 @@ def public_rows(scan, sources, registry):
                     override = overrides[0]
                     # The WebView2 override is conditional. Check the actual descriptor.
                     declaration = '\n'.join(app_lines[override['line']-1:override['end']])
-                    if descriptor and descriptor['description'] in declaration:
+                    # Handlers attached to a portable schema keep its description.
+                    # The live host must confirm the condition that installs them.
+                    if override['via'].endswith('.attachHandler'):
+                        managed = registry.get('desktopPrograms') or {}
+                        active = (name.startswith('programs.') and managed.get('available') is True and
+                                  managed.get('runtime') == 'webview2' and f'attachHandler("{name}",' in declaration)
+                    else:
+                        active = descriptor and descriptor['description'] in declaration
+                    if active:
                         other = next(e for e in entries if e != override)
                         dormant.append(dict(operation=name, route='desktop', registration=other,
                                             replacedBy=override, reason='overridden on this desktop, retained for portable callers'))
@@ -211,19 +219,32 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, "register('" + op + "'", 'decodeRGBE(envAsset.bytes)', 'globalThis.frameWasm.packEnvF16Cdf('),
             'Desktop prefilters full-range HDR. The WebGPU camera uses a bounded half-float environment and sampling CDF.', 'U5')
     add('measure.gap', 'portable mesh clearance',
-        locate(sources, 'geometry/clearance_kernel.cpp', 'ClosestPointsResult computeClosestPoints(',
+        locate(sources, 'geometry/clearance_kernel.cpp', 'bool groupParts(', 'bool normalizeDirection(',
+               'Mat4d projectionFrame(', 'bool selectProjectionCopies(', 'void ProjectionInterval::project(', 'ProjectedGap measureProjection(',
+               'ClearanceMesh buildClearanceMesh(', 'ClosestPointsResult computeClosestPoints(',
                'SweptClearanceResult computeSweptClearance(') +
-        locate(sources, 'editor/frame_ai_views.cpp', 'clearance::computeClosestPoints(', 'clearance::computeSweptClearance(') +
-        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_clearance_closest(', 'frame_wasm_clearance_swept(',
+        locate(sources, 'editor/frame_ai_views.cpp', 'clearance::groupParts(rows)', 'clearance::normalizeDirection(',
+               'clearance::projectionFrame(', 'clearance::selectProjectionCopies(copies)',
+               'out.project(placed.vertices, axisDir)', 'clearance::measureProjection(',
+               'clearance::buildClearanceMesh(', 'clearance::computeClosestPoints(', 'clearance::computeSweptClearance(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_clearance_parts_v1(', 'clearance::groupParts(') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_clearance_projection_v1(',
+               'frame::clearance::normalizeDirection(', 'frame::clearance::projectionFrame(',
+               'frame_wasm_clearance_copies_v1(', 'frame::clearance::selectProjectionCopies(',
+               'from.project(mesh.vertices, unit)', 'frame::clearance::measureProjection(',
+               'frame_wasm_clearance_closest(', 'frame_wasm_clearance_swept(', 'frame::clearance::buildClearanceMesh(',
                'frame::clearance::computeClosestPoints(', 'frame::clearance::computeSweptClearance(') +
-        locate(sources, WEB, 'const [c, sw] = measureClearance(', 'ex.frame_wasm_clearance_closest(',
+        locate(sources, WEB, 'measureClearance.parts(poseObjects()', 'ex.frame_wasm_clearance_parts_v1(',
+               'measureClearance.project(a.direction)', 'ex.frame_wasm_clearance_projection_v1(',
+               'measureClearance.copies(list,', 'ex.frame_wasm_clearance_copies_v1(',
+               'const [c, sw, projection] = measureClearance(', 'ex.frame_wasm_clearance_closest(',
                'ex.frame_wasm_clearance_swept('),
-        'Evaluate triangle proximity and swept contact with pair exclusions on the supplied meshes.', 'U4', 'shared')
-    add('measure.gap', 'host mesh collection and directional projection',
-        locate(sources, 'editor/frame_ai_views.cpp', 'appendFallback(appendFallback', 'if (!closest.valid && closestChecked == 0u',
-               'const f64 signedGap = minB - maxA;') +
-        locate(sources, WEB, 'const packMeshes = async (list) =>', 'const gap = second.min - first.max;'),
-        'Hosts collect occurrences and project intervals. Desktop can also fall back to points when no triangles qualify.', 'U4')
+        'Group part roots, retain extreme occurrences, project signed intervals and evaluate nearest and swept contact with pair exclusions.', 'U4', 'shared')
+    add('measure.gap', 'host surface collection',
+        locate(sources, 'editor/frame_ai_views.cpp', 'scene.visitSubtree(rootId,', 'scene.ensureFullPatchMeshes(',
+               'sd->cage.controlBounds(&display)') +
+        locate(sources, WEB, 'const packMeshes = async (list) =>', 'measureFrameBounds(fromMeshes,reference,false,toMeshes)'),
+        'Hosts supply visible full-detail occurrences. WebGPU reduces projection-only bounds and adds plugin bounds. Both hosts keep control bounds separate from surface distances.', 'U4')
     add('transform.set', 'portable single-root position',
         locate(sources, 'editor/position.cpp', 'PositionResult placePosition(', 'bool writePosition(') +
         locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::setObjectPositionMm(', 'HistoryPositionOp::capture(', 'bool HistoryPositionOp::apply(', 'editor::writePosition(') +
@@ -241,6 +262,14 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_plan_rescale_v1(', 'FrameWasmCore.planRescale(', 'async function rescaleScene('),
         'Select transform roots stopping at Cloner boundaries, stage local mm frames and validate all affected root and descendant world frames before mutating.',
         'U3', 'shared')
+    add('Numeric field', 'portable numeric expression',
+        locate(sources, 'core/pure_math.cpp', 'bool parseFiniteExpression(', 'bool expressionText(', 'readFiniteDecimal(') +
+        locate(sources, 'core/decimal.hpp', 'const char* readFiniteDecimal(') +
+        locate(sources, 'ui/editor_ui_frame.cpp', 'editor::parseFiniteExpression(editBuffer_, parsed)') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_eval_expr(', 'frame::parseFiniteExpression(') +
+        locate(sources, WEB, 'numericExpressionValue(input.value)', 'globalThis.frameWasm.evalExpression(', 'ex.frame_wasm_eval_expr('),
+        'Read Unicode field expressions, preserving finite Float64 values, decimal commas and right-associative powers. Public commands receive numbers.',
+        'U3', 'shared')
     add('transform.set', 'portable numeric scrub',
         locate(sources, 'editor/numeric_scrub.cpp', 'i32 advanceNumericScrub(') +
         locate(sources, 'ui/editor_ui_frame.cpp', 'editor::advanceNumericScrub(') +
@@ -251,33 +280,28 @@ def public_rows(scan, sources, registry):
     for name in ('scene.update', 'fields.write'):
         add(name, 'portable polygon crease cosine',
             locate(sources, 'geometry/canonical_mesh.cpp', 'f32 polygonCreaseCos(', 'polygonCreaseCos(mesh.creaseAngleDeg)',
-                   'static_cast<f32>(dot(faceUnitND[f], faceUnitND[other])) < threshold') +
+                   'geometry::dihedralCos(faceUnitND[c / 3], faceUnitND[m / 3],') +
             locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'float frame_wasm_poly_crease_cos(',
                    'return frame::polygonCreaseCos(', 'mesh.computeCreaseNormals({})') +
             locate(sources, WEB, 'ex.frame_wasm_poly_crease_cos(', 'FrameWasmCore.polygonCreaseCos(',
                    'function writeCreaseSettings(', 'writeCreaseSettings(gpu,proxy)', 'fn classifyEdgeCrease('),
             'Compute the cosine before narrowing and preserve the smooth tie at 90 degrees. GPU normals and alias allocation remain host operations.',
             'U3', 'shared')
-    for name, entry, response, native in (
-        ('fields.read', 'FrameFields.read(a.owner, a.field)', 'return bounded({ owner, field, ...state })',
-         'finishFieldRead(std::move(out), values, 2u)'),
-        ('fields.list', 'FrameFields.list(a.owner)', 'return bounded({ owner, fields })',
-         'finishFieldRead(std::move(out), values, 4u)'),
-        ('fields.readBatch', 'FrameFields.readBatch(a.reads, a.epoch)', 'return bounded({ ...observation, items })',
-         'finishFieldRead(std::move(body), values, 4u)'),
+    for name, entry, native in (
+        ('fields.read', 'FrameFields.read(a.owner, a.field)', 'describeFields(curRev, obsFrame)(row, out)'),
+        ('fields.list', 'FrameFields.list(a.owner)', 'auto append = [&](std::string fid)'),
+        ('fields.readBatch', 'FrameFields.readBatch(a.reads, a.epoch)', 'std::move(rows), describeFields(curRev, obsFrame)'),
     ):
-        add(name, 'portable field response budget',
-            locate(sources, 'editor/fields_contract.cpp', 'FieldStatus validateResponse(') +
-            locate(sources, 'editor/frame_ai_collaboration.cpp', native, 'fields::validateResponse(body.size(), values, depth)') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_response_v1(',
-                   'editor::fields::validateResponse(bytes, values, depth)') +
-            locate(sources, WEB, entry, response, 'globalThis.frameWasm.fieldResponseStatus(', 'ex.frame_wasm_field_response_v1('),
-            'Check response bytes, nested values and depth before returning the result.', 'U9', 'shared')
-        add(name, 'host descriptor construction and wire measurement',
-            locate(sources, WEB, 'function stringBytes(s)', 'function bounded(value)', 'function descriptor(n,field,') +
-            locate(sources, 'editor/frame_ai_collaboration.cpp', 'auto observeField =', 'auto appendFieldDescriptor =',
-                   'values += 1u + obs.choices.size()'),
-            'Assemble the observed fields and measure the response in the host representation.')
+        add(name, 'portable field validation',
+            locate(sources, 'editor/fields_contract.cpp', 'bool validateParamStringUtf8(', 'bool validateParamStringUtf16(') +
+            locate(sources, 'editor/frame_ai_collaboration.cpp', 'auto observeField =', 'fields::classifyField(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_validate_text_v1(') +
+            locate(sources, WEB, entry, 'globalThis.frameWasm.validateFieldText(2,', 'ex.frame_wasm_field_validate_text_v1('),
+            'Validate text and scalar values through the portable fields contract.', 'U9', 'shared')
+        add(name, 'host descriptor construction',
+            locate(sources, WEB, 'function descriptor(n,field,') +
+            locate(sources, 'editor/frame_ai_collaboration.cpp', 'auto fieldRow =', 'auto describeFields =', native),
+            'Project captured field values and availability at the observed epoch.')
     add('fields.write', 'portable fields contract',
         locate(sources, 'editor/fields_contract.cpp', 'validateNativeNameUtf16(', 'validateWriteBatch(') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::validateWriteBatch(') +
@@ -293,7 +317,7 @@ def public_rows(scan, sources, registry):
         'Compare field availability, observed revisions, no-op detection, publication and replay. Preserve pending Redo on refusal.')
     add('authorData.replace', 'portable document reservation admission',
         locate(sources, 'core/pure_math.cpp', 'ReservationLedger::Status ReservationLedger::admit(',
-               'after - before > maxIds - ids') +
+               'after - before > std::numeric_limits<size_t>::max() - ids') +
         locate(sources, 'scene/scene_data.hpp', 'reservations().admit(prior, prior + 1)') +
         locate(sources, 'editor/author_contract.cpp', 'AuthorStatus preflightAuthorLedger(', 'plan.admit(prior, env.identityCount())') +
         locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::preflightAuthorLedger(scene.authorData(), guid') +
@@ -319,7 +343,7 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/author_contract.cpp', 'bool remapAuthorRefsArray(', 'findStringMap(ownerMap, "scene")',
                    'changed |= remapAuthorRefsArray(', 'const bool changed = remapAuthorRefsArray(') +
             locate(sources, 'io/file_instance.cpp', 'owners.emplace_back("scene",', 'editor::author::remapStoredAuthorEnvelope(') +
-            locate(sources, 'editor/frame_ai_tools.cpp', 'state->fileMgr.makeInstancesEditable(',
+            locate(sources, 'editor/frame_ai_tools.cpp', 'state->fileMgr->makeInstancesEditable(',
                    'return localize({&id, 1});' if single else 'auto result = localize(list);') +
             locate(sources, 'io/file_instance.cpp', 'return localizeFileInstance(scene, meshes, jobs,',
                    'bool ready = localizeExternalFileRecursive(resolved,') +
@@ -354,7 +378,7 @@ def public_rows(scan, sources, registry):
             'U3', 'shared')
     for name in ('edit.paste', 'scene.merge', 'scene.convert', 'scene.connect'):
         add(name, 'portable author root merge',
-            locate(sources, 'editor/author_contract.cpp', 'AuthorStatus mergeAuthorEnvelopes(', 'AuthorStatus preflightReplay(') +
+            locate(sources, 'editor/author_contract.cpp', 'AuthorStatus mergeAuthorEnvelopes(') +
             locate(sources, 'scene/scene_store.cpp', 'AuthorTransfer::prepare(', 'const auto status = mergeAuthorEnvelopes(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::author::mergeAuthorEnvelopes(') +
             locate(sources, WEB, 'globalThis.frameWasm.authorTransform(1,', 'ex.frame_wasm_author_transform_v1(') +
@@ -365,7 +389,7 @@ def public_rows(scan, sources, registry):
              locate(sources, 'scene/scene_hierarchy.cpp', 'author.prepare(*this, editor::author::authorEnvelopeValue(incoming), snaps)') +
              locate(sources, WEB, 'const g={space,clipboard:{objects:copied,roots,resources,records}}', 'await duplicateGizmoObjects(g);',
                     'g.clipboard ? FrameAuthorData.merge(')),
-            'Append in source order, remap typed references and admit the entire inverse. Keep the destination ledger.',
+            'Append in source order, remap typed references and preserve destination reservations across replay.',
             'U3', 'shared')
     for name in ('edit.copy', 'scene.export', 'scene.convert', 'scene.connect'):
         add(name, 'portable outgoing record traversal',
@@ -388,7 +412,7 @@ def public_rows(scan, sources, registry):
     doc_bridge = (locate(sources, WEB, 'ex.frame_wasm_doc_v1(') +
                   locate(sources, doc_abi, 'frame_wasm_doc_v1('))
     for name, route, fn, mode, why in (
-        ('docs.search', 'literal search', 'search', 1, 'Find non-overlapping UTF-16 matches and cap the result at 1000.'),
+        ('docs.search', 'literal search', 'search', 1, 'Find all non-overlapping UTF-16 matches.'),
         ('docs.replace', 'replacement guard', 'replacement', 0, 'Check expected content, surrogate boundaries and final length.'),
         ('docs.inspect', 'reference scanner', 'references', 2, 'Report exact tokens, line numbers and invalid mentions.'),
         ('scene.merge', 'reference scanner', 'references', 3, 'Remap incoming links without rewriting prose.'),
@@ -403,6 +427,7 @@ def public_rows(scan, sources, registry):
                 locate(sources, WEB, 'register(\'' + name + '\'', name + '('))
         add(name, 'portable Scene Doc ' + route,
             doc_bridge + host + locate(sources, 'scene/documentation.cpp', ' ' + fn + '(') +
+            (locate(sources, doc_api, '->bind(result.value->root, "matches", std::move(matches)') if fn == 'search' else []) +
             locate(sources, WEB, 'globalThis.frameWasm.documentation(' + str(mode) + ',') +
             locate(sources, doc_abi, abi_call),
             why, 'U3', 'shared')
@@ -472,6 +497,19 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function prepareParentWrites(', 'function publishParentWrites('),
         'Check the live source link and publish the chosen GUID and local frame on edit, replay and rollback.',
         'U2.2', 'shared')
+    for name in ('scene.open', 'scene.save', 'authorData.replace'):
+        add(name, 'portable FrameValue wire rules',
+            locate(sources, 'core/frame_value_wire.hpp', 'auto readToken(', 'i64 readUint(', 'int vectorTag(',
+                   'bool writeTyped(', 'void writeInteger(', 'void writeString(', 'void writeCollection(') +
+            locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue(',
+                   'wire::readToken(*this, false)', 'wire::writeTyped(writer,', 'wire::vectorTag(') +
+            locate(sources, 'io/hash_codec.cpp', 'decodeFrameValue(', 'encodeFrameValue(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'hash::decodeFrameValue(', 'hash::encodeFrameValue(') +
+            locate(sources, WEB, 'function encode(input,replacer,command=false){',
+                   'function decode(input,reviver,stringsOnly=false){', 'readToken(io,property)',
+                   'writeTyped(writer,', 'const tag=array?vectorTag('),
+            'Use one wire grammar for tags, widths, integer packets, vector selection and remaining record space.',
+            'U3', 'shared')
     for name in ('edit.history', 'api.batch'):
         add(name, 'portable transaction journal',
             locate(sources, 'editor/history_journal.hpp', 'class HistoryJournal {', 'bool begin(', 'uint64_t append(',
@@ -490,15 +528,15 @@ def public_rows(scan, sources, registry):
             'and expose branch status. Hosts retain their inverse payloads.', 'U3', 'shared')
     add('edit.history', 'host inverse payloads and resource accounting',
         locate(sources, WEB, 'async function frameUndoUI(', 'function trimMetadataHistory(',
-               'function reserveArchiveBytes(', 'async function undoGeometryEdit(') +
+               'function reserveArchiveBytes(', 'async function exchangeGeometryHistory(') +
         locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::applyHistoryOp(', 'void SceneStore::enforceHistoryBudget('),
         'Unify creation and application of inverses and resource charging. Retain actual device transfers on each host.', 'U3')
     add('edit.history', 'portable history retention',
         locate(sources, 'editor/command_service.cpp', 'HistoryCut historyCut(') +
-        locate(sources, 'scene/scene_history.cpp', 'const auto cut = editor::historyCut(', 'if (editor::historyCut({1, 1}') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_history_cut_v1(', 'editor::historyCut(') +
-        locate(sources, WEB, 'ex.frame_wasm_history_cut_v1(', 'globalThis.frameWasm.historyCut(', 'FrameWasmCore.historyCut('),
-        'Protect the active inverse. Select step cuts and byte pressure retirement in branch order. Hosts charge and release their payloads.',
+        locate(sources, 'scene/scene_history.cpp', 'const auto cut = history_.cut(', 'if (editor::historyCut({1, 1}') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_history_cut_v2(', 'editor::historyCut(') +
+        locate(sources, WEB, 'ex.frame_wasm_history_cut_v2(', 'globalThis.frameWasm.historyCut(', 'FrameWasmCore.historyCut('),
+        'Protect the active inverse and retire complete transactions under byte pressure. Hosts charge and release their payloads.',
         'U3', 'shared')
     add('scene.new', 'empty perspective',
         locate(sources, 'scene/viewport_camera.hpp', 'kEmptyPerspective{') +
@@ -514,17 +552,19 @@ def public_rows(scan, sources, registry):
     cut = 'geometry/spline_line_cut.cpp'
     pane = 'editor/selection_tools.cpp'
     add('Spline Split', 'portable cubic subdivision',
-        locate(sources, spline, 'bool splitSpan(', 'u32 splitSegment(', 'if (!splitSpan(') +
+        locate(sources, spline, 'bool splitSpan(', 'u32 splitSegment(', 'if (!splitSpan(',
+               'bool SplitPlan::prepare(', 'if (!plan.prepare(', 'SplitPlan::insertion(i, ref.reversed)') +
         locate(sources, edit, 'spline_authoring::splitSegment(cage, segIdx, t, 0.001)') +
         locate(sources, APP, 'spline_authoring::splitSegment(next.cage, si, 0.5, 0.001)') +
-        locate(sources, wire, 'frame_wasm_spline_split(', 'frame::spline_authoring::splitSpan(') +
+        locate(sources, wire, 'frame_wasm_spline_split(', 'frame::spline_authoring::splitSpan(',
+               'frame_wasm_spline_split_edit(', 'plan.prepare(adjacent, occupied)', 'frame::spline_authoring::planSplitLinks(') +
         locate(sources, WEB, 'K().splitSplineSegment(n.splineData,', 'K().splitSplineSegment(d, id, .5)',
-               'requireSplineWasm().splineSplit(', 'ex.frame_wasm_spline_split('),
-        'Share de Casteljau, endpoint clamp and treatment of hard spans with and without animation.', 'U4', 'shared')
-    add('Spline Split', 'host split insertion and history',
-        locate(sources, WEB, 's.segments.splice(d + 1, 0, h)', 'cell.loops[i]=loop.flatMap(') +
-        locate(sources, spline, 'ids.insert(reversed ? at : at + 1, fIdx)'),
-        'A single span crosses WASM. Direct browser Split still edits JS sequences and boundaries.', 'U4')
+               'requireSplineWasm().splineSplit(', 'ex.frame_wasm_spline_split_edit('),
+        'Share cubic subdivision, ID allocation and insertion order for the sequence and oriented cell references.', 'U4', 'shared')
+    add('Spline Split', 'host reference binding and history',
+        locate(sources, WEB, 's.segments.splice(edits[1], 0, h)', 'targets[i].splice(') +
+        locate(sources, spline, 'ids.insert(ids.begin() + plan.position, fIdx)'),
+        'Bind one span and its incident references to host storage. Apply the shared plan inside the existing edit transaction.', 'U4')
     add('Spline copy', 'portable spline copy plan',
         locate(sources, spline, 'bool planSplineCopies(') +
         locate(sources, edit, 'static u32 appendSplineCopies(', 'if (!planSplineCopies(plan))',
@@ -542,8 +582,8 @@ def public_rows(scan, sources, registry):
              'function frameEvaluateAnimation(', 'host timeline mutation and evaluation order'),
             ('animation.trajectory', 'scene.animation().sampleEntityMotionPath(',
              'function motionPoint(', 'host motion path assembly and key selection'),
-            ('animation.sampleTransforms', 'scene.animation().evaluateEntityWorldMm(scene, ids[i]',
-             'function pluginSampleTransforms(', 'host timed constraints and reply shape')):
+            ('animation.sampleTransforms', 'scene.sampleWorldTransforms(ids, frame)',
+             'function pluginSampleTransforms(', 'host timed graph bindings and legacy desktop reply')):
         add(op, 'portable animation segment sampling',
             locate(sources, 'scene/animation_eval.cpp', 'f64 evalCubicSegment(', 'const f64 v = evalCubicSegment(',
                    'void limitHandles(', 'f64 solveBezierTime(', 'f64 evalCubicScalar(') +
@@ -624,6 +664,28 @@ def public_rows(scan, sources, registry):
                'ex.frame_wasm_spline_boundaries('),
         'Resolve vertex rims and check oriented outer boundaries and holes on SPL1 import and export, '
         'WASM topology edits and native cage replacement.', 'U4', 'shared')
+    add('Spline surfaces', 'portable spline cage resolution',
+        locate(sources, 'geometry/cage_resolver.cpp', 'bool resolveCage(', 'bool searchShell(',
+               'if (!translatedRingCandidate(cage.sequences.size()))', 'if (!resolveCage(cage, {}, res, nullptr))') +
+        locate(sources, 'geometry/spline_patch.cpp', 'return cage_resolver::resolveCageCells(cage)') +
+        locate(sources, wire, 'frame_wasm_cage_resolve(', 'frame_wasm_cage_ring_candidate(',
+               'frame::cage_resolver::resolveCage(cage, opts, res, &err)') +
+        locate(sources, WEB, 'requireSplineWasm().resolveCage(data,previous)',
+               'ex.frame_wasm_cage_ring_candidate(', 'ex.frame_wasm_cage_resolve('),
+        'Find spatial and planar cells, including nested holes and subdivided straight sides.', 'U4', 'shared')
+    add('Spline surfaces', 'portable spline quad classification',
+        locate(sources, 'geometry/surface_builder.cpp', 'bool classifyQuad(', 'if (classifyQuad(out, fill.planar))') +
+        locate(sources, 'geometry/spline_generators.cpp', 'surface_builder::classifyQuad(quad, planar, len3)') +
+        locate(sources, wire, 'frame_wasm_spline_classify_cell(', 'frame_wasm_spline_surface_kinds(',
+               'frame::surface_builder::classifyQuad(quad, planar)') +
+        locate(sources, WEB, 'K().classifySurfaceKinds(data,fills)', 'ex.frame_wasm_spline_surface_kinds(',
+               'ex.frame_wasm_spline_classify_cell('),
+        'Classify flat, translated and ruled quads with shared oriented cubic predicates.', 'U4', 'shared')
+    add('Spline surfaces', 'host patch scheduling and material publication',
+        locate(sources, 'scene/scene_evaluation.cpp', 'bool SceneStore::resolvePatchSources(',
+               'bindPatchMasks(id, generated, *index)') +
+        locate(sources, WEB, 'async function installFastPatch(', 'async function prepareSplineMaterials('),
+        'Schedule surface jobs, bind cell identities and publish materials in each renderer.', 'U4')
     patch_file = 'geometry/fast_patch_topology.cpp'
     ribbon = 'geometry/rmf_ribbon_plan.cpp'
     add('Spline control drag', 'portable patch incident ranges',
@@ -634,12 +696,13 @@ def public_rows(scan, sources, registry):
         'Deduplicate control endpoints and affected cells, tile alias and corner writes and reject complete or excessive work.',
         'U3', 'shared')
     add('Spline control drag', 'portable patch edge sampling',
-        locate(sources, patch_file, 'void cadEdgeKnots(Vec3d', 'void cadEdgeSamples(Vec3d', 'void organicEdgeSamples(') +
+        locate(sources, patch_file, 'cadEdgeKnots(Vec3d', 'EdgeArcSample CadEdgeSampler::sample(', 'void sampleCadKnots(', 'void cadEdgeSamples(Vec3d', 'void organicEdgeSamples(') +
         locate(sources, ribbon, 'bool RmfRibbonDrag::update(', 'fast_patch::cadEdgeSamples(', 'fast_patch::organicEdgeSamples(') +
-        locate(sources, wire, 'frame_wasm_fast_patch_edge_v1(', 'cadEdgeSamples(pts[0]', 'organicEdgeSamples(pts[0]') +
+        locate(sources, wire, 'frame_wasm_fast_patch_edge_v1(', 'cadEdgeKnots(pts[0]', 'curve.sample(knots[i]', 'organicEdgeSamples(pts[0]') +
         locate(sources, WEB, 'ex.frame_wasm_fast_patch_edge_v1(', 'FrameWasmCore.fastPatchEdge(data,id,n)',
-               'FrameWasmCore.fastPatchEdge(data,id,count,organic?2:1)'),
-        'Resample CAD knots during held edits and provide the displayed CAD and Organic boundaries.', 'U3', 'shared')
+               'FrameWasmCore.fastPatchEdge(data,id,count,organic?2:1,patchInfo.plan)',
+               'FrameWasmCore.fastPatchEdge(data,id,end-at+1,4,parameters,at)'),
+        'Share compiled CAD and planar Extrude knots on first display, resample held edits and evaluate Organic boundaries.', 'U3', 'shared')
     add('Spline control drag', 'portable patch control origin',
         locate(sources, patch_file, 'bool controlOrigin(') +
         locate(sources, 'scene/scene_evaluation.cpp', 'fast_patch::controlOrigin(') +
@@ -750,7 +813,7 @@ def public_rows(scan, sources, registry):
             'U2.2', 'shared')
     add('scene.select', 'portable object selection and focus', locate(sources, 'editor/ungroup.cpp', 'SelectionPlan orderSelection(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::orderSelection(rows, toggle)') +
-        locate(sources, 'editor/frame_ai_tools.cpp', 'scene.selectObjectRows(', 'formatObjectSelectionJson(', 'primaryHash(scene)') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'scene.selectObjectRows(', 'objectSelectionValue(', 'primaryHash(scene)') +
         locate(sources, 'ui/editor_ui_frame.cpp', 'scene.selectObjectRows(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_order_selection_v1(', 'frame_wasm_toggle_selection_v1(') +
         locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.orderSelection(', 'function selectionInfo()'),
@@ -820,9 +883,16 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'globalThis.frameWasm.moveRows(', 'ex.frame_wasm_move_rows_v1('),
         'Splice whole branches in authoring order. A changed move focuses the first selected root. A no-op preserves focus and Redo.',
         'U2.2', 'shared')
+    add('scene.create', 'portable generator frame placement',
+        locate(sources, 'editor/ungroup.cpp', 'op == HierarchyOp::Adopt', 'const bool adopt = anchor == noParent') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'projectHierarchy(HierarchyOp::Adopt', 'editor::placeHierarchy(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_place_hierarchy_v1(') +
+        locate(sources, WEB, 'const adoption = inputs.length && FrameWasmCore.editHierarchy(', 'ex.frame_wasm_place_hierarchy_v1('),
+        'Start at the parent origin. Project all paths once, handle Cloner cuts and place descendants before ancestors.',
+        'U3', 'shared')
     for name in ('scene.group', 'scene.ungroup'):
         add(name, 'portable group frame placement', locate(sources, 'editor/ungroup.cpp', 'bool placeHierarchy(') +
-            locate(sources, 'scene/scene_hierarchy.cpp', 'editor::placeHierarchy(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'projectHierarchy(op, ids,', 'if (!editor::placeHierarchy(rows, writes, poses)) return 0;') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_place_hierarchy_v1(') +
             locate(sources, WEB, 'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_place_hierarchy_v1(', 'function publishParentWrites('),
             'Resolve group and child frames before changing parents. Cancel common ancestors. Each host still records its own inverse.',
@@ -891,11 +961,17 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.projectPoint(', 'ex.frame_wasm_project_point_v1('),
         'Project world or local millimetre points through the active camera in Float64 without metre round-trip or shadowed desktop handlers.',
         'U3', 'shared')
-    add('scene.inspect', 'Evaluated camera horizon',
-        locate(sources, 'core/pure_math.cpp', 'Mat4d orientTargetWorldFrame(') +
+    orientation = (locate(sources, 'core/pure_math.cpp', 'Mat4d orientTargetWorldFrame(') +
         locate(sources, 'scene/scene_evaluation.cpp', 'SceneFrame SceneStore::evaluatedFrame(', 'orientTargetWorldFrame(world.millimetres()') +
         locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_target_orient(', 'frame::orientTargetWorldFrame(') +
-        locate(sources, WEB, 'function orientWorldFrame(', 'globalThis.frameWasm.orientTargetWorldFrame(', 'ex.frame_wasm_target_orient('),
+        locate(sources, WEB, 'function orientWorldFrame(', 'globalThis.frameWasm.orientTargetWorldFrame(', 'ex.frame_wasm_target_orient('))
+    add('animation.sampleTransforms', 'Evaluated camera horizon', orientation +
+        locate(sources, 'scene/animation.cpp', 'SceneStore::sampleWorldTransforms(', 'editor::targetOrder(rows, graph.requestedRows)',
+               'evaluatedFrame(s, pose(row.parent), pose(row.first),') +
+        locate(sources, WEB, 'objectWorld(n.nativeHash,cache,frame)', 'sampledLocal(id,frame)'),
+        'Apply active Target orientation and camera leveling to timed transforms without seeking the timeline.',
+        'U6', 'shared')
+    add('scene.inspect', 'Evaluated camera horizon', orientation,
         'Level evaluated cameras independently of an active Target and retain the authored pose.',
         'U3', 'shared')
     add('scene.delete', 'Target removal',
@@ -1000,8 +1076,8 @@ def public_rows(scan, sources, registry):
             'U3', 'shared')
     add('api.batch', 'portable batch reference binding', locate(sources, 'editor/command_service.cpp', 'BatchSymbols::validate(', '!spec->has(command::Atomic)') +
         locate(sources, BRIDGE, 'checks.check(Token::Command', 'symbols.validate(type,', 'for (const auto& item : batch.refs)') +
-        locate(sources, WEB, 'FrameWasmCore.checkBatch(', 'results[binding&65535]') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v2(', 'symbols.validate(kind,'),
+        locate(sources, WEB, 'FrameWasmCore.checkBatch(', 'results[binding]') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v3(', 'symbols.validate(kind,'),
         'Apply eligibility and compile each earlier result reference into an ordinal and key length before dispatch.', 'U3', 'shared')
     add('api.batch', 'host result traversal, command execution and payload replay',
         locate(sources, WEB, 'function batchReference(', 'const plans=preflightBatch(a);', 'context.finishBatch(rolledBack)',

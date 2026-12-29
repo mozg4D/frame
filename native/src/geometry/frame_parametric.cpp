@@ -1443,11 +1443,8 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
 }
 
 bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
-    outCage = SplineCageData{};
-    outCage.version = 4;
     const f64 effApprox = (std::isfinite(desc.approxAngleDeg) && desc.approxAngleDeg > 0.0)
-                              ? std::clamp(desc.approxAngleDeg, 2.0, 60.0) : 10.0;
-    outCage.approxAngle = effApprox;
+                              ? std::clamp(desc.approxAngleDeg, 1.0, 180.0) : 10.0;
 
     const f64 scToMm = (desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
     spline_primitives::ProfileKind kind{};
@@ -1556,15 +1553,18 @@ ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 m
     if (auto v = blob.findNumberParam("side 1"))              setMm(d.side1, d.exactSide1, *v);
     if (auto v = blob.findNumberParam("side 2"))              setMm(d.side2, d.exactSide2, *v);
     if (auto v = blob.findNumberParam("diameter"))            setMm(d.diameter, d.exactDiameter, *v);
-    if (auto v = blob.findNumberParam("faces"); v && std::isfinite(*v)) d.faces = static_cast<u32>(std::clamp(std::round(*v), 3.0, 256.0));
+    const auto count = [](f64 v, f64 minimum) {
+        return static_cast<u32>(std::clamp(std::round(v), minimum, static_cast<f64>(kInvalidU32)));
+    };
+    if (auto v = blob.findNumberParam("faces"); v && std::isfinite(*v)) d.faces = count(*v, 3.0);
     if (auto s = blob.findStringParam("text"))                d.text = *s;
     if (auto v = blob.findNumberParam("text height"))         setMm(d.textHeight, d.exactTextHeight, *v);
     else if (auto v2 = blob.findNumberParam("height"))        setMm(d.textHeight, d.exactTextHeight, *v2);
     if (auto v = blob.findNumberParam("start diameter"))      setMm(d.startDiameter, d.exactStartDiameter, *v);
     if (auto v = blob.findNumberParam("end diameter"))        setMm(d.endDiameter, d.exactEndDiameter, *v);
     if (auto v = blob.findNumberParam("pitch"))               setMm(d.pitch, d.exactPitch, *v);
-    if (auto v = blob.findNumberParam("turns"); v && std::isfinite(*v)) d.turns = std::clamp(*v, 0.01, 200.0);
-    if (auto v = blob.findNumberParam("teeth"); v && std::isfinite(*v)) d.teeth = static_cast<u32>(std::clamp(std::round(*v), 4.0, 512.0));
+    if (auto v = blob.findNumberParam("turns"); v && std::isfinite(*v)) d.turns = *v;
+    if (auto v = blob.findNumberParam("teeth"); v && std::isfinite(*v)) d.teeth = count(*v, d.shape == SplineShapeType::Pulley ? 8.0 : 4.0);
     if (auto v = blob.findNumberParam("module"); v && std::isfinite(*v)) d.moduleMm = *v;
     if (auto v = blob.findNumberParam("bore diameter"))       setMm(d.boreDiameter, d.exactBoreDiameter, *v);
     if (auto s = blob.findStringParam("profile"))             d.pulleyProfile = *s;
@@ -1771,6 +1771,13 @@ std::string hardwareAutoName(const ParamSolidDesc& desc) {
         return desc.hardwareType + " " + desc.hardwareSize + "*" + buf;
     }
     return {};
+}
+
+std::string editHardware(const ParamSolidDesc& before, ParamSolidDesc& next, std::string_view name) {
+    const auto previous = hardwareAutoName(before);
+    if (previous.empty()) return {};
+    clampHardwareToCatalogue(next);
+    return previous == name && next != before ? hardwareAutoName(next) : std::string{};
 }
 
 std::span<const CarPaintPreset> carPaintPresets() {

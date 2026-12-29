@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U3 paused after the [U3bh cleanup](native/WEB_SYNC.md#u3bh-cleanup). Hold broad manual acceptance.** [U3bh](native/WEB_SYNC.md#u3bh-typed-command-input-and-document-replies) binds nested command inputs and Scene Doc replies directly. Remaining work includes typed replies and batch references, then document ownership. Preserve the [four native argument extensions](#u3-document-editing-and-input). A candidate for user review must pass the [acceptance checklist](#manual-acceptance).
+**[U4b](native/WEB_SYNC.md#u4b-shared-document-operations) shares more operations across both hosts. U3 document ownership and broad manual acceptance remain open.** Retain the [four native argument extensions](#u3-document-editing-and-input). A candidate for user review must pass the [acceptance checklist](#manual-acceptance).
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -80,7 +80,7 @@ Check an item off only with the corresponding code, removed paths and recorded e
 
 Freeze feature and UI development until U11. Fix data loss, incorrect behavior and compatibility defects as they surface. Tie performance work to a port or a demonstrated regression. Batch related changes in one release pair.
 
-The cleanup inventory verifies 60 shared decisions within larger operations. It still lists 36 partial operations, the separate FrameValue codec and seven host boundaries. Counts cover reviewed paths only. The shared journal now orders records and retires branches. Both hosts still prepare inverses, manage payloads and restore live state. Closing a row below requires one live owner through every entry point.
+The inventory distinguishes shared decisions from entire operations. Both hosts use the same FrameValue wire rules, hierarchy adoption and selection projection, history ordering and retirement by bytes. The adapters still traverse host containers, prepare inverses, retain payloads and restore live state. Closing a row below requires one live owner through every entry point.
 
 | Order | Canonical data and portable owner | Exit evidence and code to retire |
 | --- | --- | --- |
@@ -109,13 +109,14 @@ U0–U2 established the initial route. U3 expands document ownership. Move each 
 
 ### U3. Document, editing and input
 
-The [current evidence](native/evidence/U4a.json) distinguishes shared calculations from complete operations. Keep the existing Target, hierarchy, spline, navigation, author data, Instance, copy, Scene Doc, command and history regressions. Native callers still use additional arguments for `fields.list`, `fields.read`, `fields.write` and `authorData.replace`. Check the [shared tests](tests/shared-contract-suite.mjs) and [native callers](native/src/tests/main_tests.cpp) before changing any of those envelopes.
+The [current evidence](native/evidence/U4b.json) distinguishes shared calculations from complete operations. Keep the existing Target, hierarchy, spline, navigation, author data, Instance, copy, Scene Doc, command and history regressions. Native callers still use additional arguments for `fields.list`, `fields.read`, `fields.write` and `authorData.replace`. Check the [shared tests](tests/shared-contract-suite.mjs) and [native callers](native/src/tests/main_tests.cpp) before changing any of those envelopes.
 
 - [ ] Move identity, creation defaults, names, ordering, hierarchy validation, visibility, enable, Solo, presets, group, duplicate, copy, paste, delete, reparent, rescale and Make Editable to the shared document. Reuse `scene_creation.cpp`, `scene_hierarchy.cpp` and `scene_properties.cpp`. Retire the corresponding JS authoring decisions and direct native UI mutations.
 - [ ] Unify world and object coordinates, pivots, shear, mirrored occurrences, Target, camera constraints, bounds, numeric expressions and display rounding. Keep typed input separate from display formatting. Preserve the playhead, camera navigation and user selection across unrelated history.
 - [ ] Pass normalized input into one gesture state machine for priority, click cycle, marquee, component paths, gizmos, snapping, quantization, modifiers, pointer capture loss, Escape, blur and release. Share hit classification and selection rules. The host acquires actual input, lock, DPI and GPU hit samples. Test actual input separately from API.
 - [ ] Merge chronology of metadata, UI, GPU resources, UVs, masks, clipboard and edits. Account for leases, reservations, Redo and eviction within the device budget. Test immediate repeat Delete after Undo, no-op and cancel, topology restoration and numeric scrub cancellation. Start with `viewport-gizmo-*, replicas-instances-*, animation-morph-*` and [shared contracts](tests/shared-contract-suite.mjs).
-- [ ] Remove reply reparsing and prefix inference in the remaining command handlers. Retain requested fields only through their last batch use. Bound large inspections and preserve external envelopes.
+- [x] [U4b](native/WEB_SYNC.md#u4b-shared-document-operations) removed native reply reparsing and prefix inference. Preserve structured results, projections, references and the public JSON envelope.
+- [ ] Verify retention through the last batch use for both hosts and bound the remaining large inspections.
 - [ ] Bring document replay and local edit history under one transaction policy. Exercise the actual Windows input route and check the embedded editor before manual acceptance.
 - [ ] Consolidate identity storage, copy payload installation and history dispatch. Reduce full-scene installation for clipboard and placed copies and desktop API reply cost on large selections. Share the remaining conversion decisions for mixed geometry and Quad Patch.
 

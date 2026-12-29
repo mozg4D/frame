@@ -157,15 +157,6 @@ bool EditorUi::takeUvBeforeSnapshot(CanonicalMesh& outBefore) {
     return true;
 }
 
-void EditorUi::cycleDisplayUnit() {
-    displayUnit_ = static_cast<DisplayUnit>((static_cast<u32>(displayUnit_) + 1u) % 7u);
-}
-
-void EditorUi::stepDisplayUnit(int delta) {
-    const int cur = static_cast<int>(displayUnit_);
-    displayUnit_ = static_cast<DisplayUnit>(std::clamp(cur + delta, 0, 6));
-}
-
 u32 EditorUi::entityPaletteColor(const SceneStore& scene, u32 denseSlot) {
     const EntityId eid = scene.entityIds()[denseSlot];
     if (scene.entityError(eid) != nullptr) return palette::kErrorRed; // #ff5555 Error overrides name
@@ -494,109 +485,52 @@ void EditorUi::openViewportContextMenu(f32 mouseX,
 // Virtualized Hierarchical Objects Browser Cache
 // =============================================================================
 
-void EditorUi::ensureTreeCache(const SceneStore& scene) {
-    const u32 n = scene.count();
-    if (!treeDirty_ && cachedTreeRev_ == scene.structureRevision()) return;
-
-    treeDirty_     = false;
+void EditorUi::ensureTreeCache(SceneStore& scene, bool reveal) {
+    if (!reveal && !treeDirty_ && cachedTreeRev_ == scene.structureRevision()) return;
+    treeDirty_ = false;
     cachedTreeRev_ = scene.structureRevision();
-    treeRows_.clear();
-    if (n == 0) {
-        flatFastPath_ = false;
-        return;
-    }
-
     const auto& parents = scene.parentSlots();
-    const auto& eids    = scene.entityIds();
+    const auto& ids = scene.entityIds();
+    treeRows_.clear();
+    flatFastPath_ = !scene.hasCustomSiblingOrder() &&
+        std::none_of(parents.begin(), parents.end(), [](u32 p) { return p != kInvalidU32; });
+    if (flatFastPath_) return;
 
-    // Fast O(N) check: only use flat zero-allocation view when the scene is truly flat (zero parent links & no custom order)!
-    bool anyHierarchy = scene.hasCustomSiblingOrder();
-    if (!anyHierarchy) {
-        for (u32 i = 0; i < n; ++i) {
-            if (parents[i] != kInvalidU32 && parents[i] < n) {
-                anyHierarchy = true;
-                break;
-            }
-        }
+    using Node = editor::BrowserNode;
+    std::vector<Node> inputs;
+    inputs.reserve(scene.count());
+    for (u32 i = 0; i < scene.count(); ++i) {
+        u32 flags = scene.isFolded(ids[i]) ? Node::Folded : 0u;
+        if (reveal && (scene.flags()[i] & kEntitySelected)) flags |= Node::Reveal;
+        inputs.push_back({parents[i], scene.siblingOrderOf(ids[i]), flags});
     }
-    if (!anyHierarchy) {
-        flatFastPath_ = true;
-        return;
-    }
-
-    flatFastPath_ = false;
-
-    // Flat CSR (Compressed Sparse Row) tree adjacency — zero per-node heap allocations, fast at 500k+ entities!
-    std::vector<u32> childCount(n, 0u);
-    u32 rootCount = 0u;
-    for (u32 i = 0; i < n; ++i) {
-        if (parents[i] != kInvalidU32 && parents[i] < n) {
-            ++childCount[parents[i]];
-        } else {
-            ++rootCount;
-        }
-    }
-
-    std::vector<u32> childOffset(n + 1u, 0u);
-    for (u32 i = 0; i < n; ++i) childOffset[i + 1u] = childOffset[i] + childCount[i];
-    std::vector<u32> childSlots(childOffset[n]);
-    std::vector<u32> cursor = childOffset;
-    std::vector<u32> roots;
-    roots.reserve(rootCount);
-    for (u32 i = 0; i < n; ++i) {
-        if (parents[i] != kInvalidU32 && parents[i] < n) {
-            childSlots[cursor[parents[i]]++] = i;
-        } else {
-            roots.push_back(i);
-        }
-    }
-
-    if (scene.hasCustomSiblingOrder()) {
-        auto cmp = [&](u32 a, u32 b) { return scene.siblingOrderOf(eids[a]) < scene.siblingOrderOf(eids[b]); };
-        std::stable_sort(roots.begin(), roots.end(), cmp);
-        for (u32 i = 0; i < n; ++i) {
-            const u32 b = childOffset[i], e = childOffset[i + 1u];
-            if (e - b > 1u) std::stable_sort(childSlots.begin() + b, childSlots.begin() + e, cmp);
-        }
-    }
-
-    // Iterative DFS skipping collapsed subtrees in O(1) per collapsed branch!
-    treeRows_.reserve(std::min<u32>(n, 65536u));
-    struct StackItem { u32 slot; u16 indent; };
-    std::vector<StackItem> stack;
-    stack.reserve(roots.size() + 64u);
-    for (size_t ri = roots.size(); ri > 0; --ri) {
-        stack.push_back({roots[ri - 1u], 0u});
-    }
-    while (!stack.empty()) {
-        const auto [slot, indent] = stack.back();
-        stack.pop_back();
-        const u32 b = childOffset[slot], e = childOffset[slot + 1u];
-        const bool hasKids  = (e > b);
-        const bool expanded = !hasKids || !scene.isFolded(eids[slot]);
-        treeRows_.push_back(BrowserRow{slot, indent, hasKids, expanded});
-        if (hasKids && expanded && indent < 32u) {
-            for (u32 ci = e; ci > b; --ci) {
-                stack.push_back({childSlots[ci - 1u], static_cast<u16>(indent + 1u)});
-            }
-        }
+    treeRows_.resize(inputs.size());
+    const u32 count = editor::projectBrowser(inputs, treeRows_);
+    treeRows_.resize(count == kInvalidU32 ? 0u : count);
+    if (reveal && count != kInvalidU32) {
+        for (u32 i = 0; i < inputs.size(); ++i)
+            if (inputs[i].flags & Node::Opened) scene.setFolded(ids[i], false);
     }
 }
 
-void EditorUi::scrollToSelected(const SceneStore& scene) {
-    const EntityId sel = scene.selectedEntity();
-    if (!sel.isValid() || !scene.isAlive(sel)) return;
-    ensureTreeCache(scene);
-    const u32 targetSlot = scene.toDense(sel);
-    u32 rowIdx = targetSlot;
-    if (!flatFastPath_) {
-        for (size_t i = 0; i < treeRows_.size(); ++i) {
-            if (treeRows_[i].denseSlot == targetSlot) { rowIdx = static_cast<u32>(i); break; }
+void EditorUi::scrollToSelected(SceneStore& scene) {
+    const auto sel = scene.selectedEntity();
+    if (!scene.isAlive(sel)) return;
+    bool reveal = false;
+    for (const auto id : scene.selectionOrder()) {
+        for (auto p = scene.parentOf(id); p.isValid(); p = scene.parentOf(p)) {
+            if (scene.isFolded(p)) { reveal = true; break; }
         }
+        if (reveal) break;
     }
-    const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-    const f64 maxScroll = std::max(0.0, static_cast<f64>(totalRows) - static_cast<f64>(browserVisibleRows_));
-    browserScrollRows_ = std::clamp(static_cast<f64>(rowIdx) - static_cast<f64>(browserVisibleRows_) * 0.35, 0.0, maxScroll);
+    ensureTreeCache(scene, reveal);
+    u32 row = scene.toDense(sel);
+    if (!flatFastPath_) {
+        const auto found = std::ranges::find(treeRows_, row, &editor::BrowserRow::denseSlot);
+        if (found == treeRows_.end()) return;
+        row = static_cast<u32>(found - treeRows_.begin());
+    }
+    browserScrollRows_ = editor::revealRow(browserScrollRows_, browserVisibleRows_, row, 1);
 }
 
 // =============================================================================

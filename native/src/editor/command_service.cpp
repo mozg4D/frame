@@ -5,14 +5,10 @@
 
 namespace frame::editor {
 
-HistoryCut historyCut(HistoryBranch undo, HistoryBranch redo, size_t steps,
+HistoryCut historyCut(HistoryBranch undo, HistoryBranch redo,
                       uint64_t bytes, uint64_t limit) {
     using enum HistoryAction;
-    if (undo.keep > undo.count || redo.keep > redo.count ||
-        undo.keep > steps || redo.keep > steps) return {Blocked};
-    // Step limits belong to each branch. Byte pressure spans both.
-    if (undo.count > steps) return {RetireUndo, undo.count - steps, undo.count - steps};
-    if (redo.count > steps) return {RetireRedo, redo.count - steps, redo.count - steps};
+    if (undo.keep > undo.count || redo.keep > redo.count) return {Blocked};
     if (bytes <= limit) return {Keep};
     if (undo.count > undo.keep) return {RetireUndo, 1, undo.count - undo.keep};
     if (redo.count > redo.keep) return {RetireRedo, 1, redo.count - redo.keep};
@@ -32,11 +28,12 @@ const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t i
         if (spec && (spec->operation == Operation::Batch || spec->has(command::Coordination)))
             return "Nested or coordination command inside api.batch";
         if (atomic && (!spec || !spec->has(command::Atomic))) return "Command is not allowed inside an atomic batch";
+        if (atomic && !spec->has(command::ReadOnly)) ++writes;
         return nullptr;
     }
     if (type == Token::Alias) {
         constexpr auto invalid = "Invalid or duplicate batch result name";
-        if (text.empty() || text.size() > 4096) return invalid;
+        if (text.empty()) return invalid;
         for (size_t i = 0; i < text.size(); ++i) {
             const char c = text[i];
             if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i && ((c >= '0' && c <= '9') || c == '_'))) continue;
@@ -47,7 +44,7 @@ const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t i
     constexpr auto badRef = "Invalid or forward batch reference";
     if (type != Token::Reference || text.empty() || text.back() == '.' || text.find("..") != text.npos) return badRef;
     const auto key = text.substr(0, text.find('.'));
-    if (key.empty() || key.size() > UINT16_MAX) return badRef;
+    if (key.empty() || key.size() > UINT32_MAX) return badRef;
     uint32_t source = 0;
     if (key.front() >= '0' && key.front() <= '9') {
         if (key.size() > 1 && key.front() == '0') return badRef;
@@ -59,8 +56,8 @@ const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t i
         if (it == aliases.end()) return badRef;
         source = it->second;
     }
-    if (source >= index || source > UINT16_MAX) return badRef;
-    if (binding) *binding = {static_cast<uint16_t>(source), static_cast<uint16_t>(key.size())};
+    if (source >= index) return badRef;
+    if (binding) *binding = {source, static_cast<uint32_t>(key.size())};
     return nullptr;
 }
 
@@ -90,7 +87,7 @@ bool CommandService::blocked(Operation op, bool gesture, bool closingView) const
 }
 
 uint32_t CommandService::open(Operation op, uint32_t count, bool atomic, bool keepGoing, bool busy, bool closingView) {
-    if (blocked(op, busy, closingView) || !count || count > 1000 || (atomic && keepGoing)) return 0;
+    if (blocked(op, busy, closingView) || !count || (atomic && keepGoing)) return 0;
     if (op != Operation::Batch && (count != 1 || atomic || keepGoing)) return 0;
     atomic_ = atomic;
     keepGoing_ = keepGoing;
@@ -105,7 +102,7 @@ uint32_t CommandService::open(Operation op, uint32_t count, bool atomic, bool ke
 Decision CommandService::step(uint32_t ticket, bool success) {
     if (!owns(ticket) || next_ >= count_) return Decision::Invalid;
     if (success) ++completed_;
-    else if (failed_ < 0) failed_ = static_cast<int>(next_);
+    else if (failed_ < 0) failed_ = next_;
     if (++next_ < count_ && (success || keepGoing_)) return Decision::Next;
     next_ = count_;
     decision_ = !atomic_ ? Decision::Return : failed_ < 0 ? Decision::Commit : Decision::Rollback;
@@ -114,7 +111,7 @@ Decision CommandService::step(uint32_t ticket, bool success) {
 
 Decision CommandService::commitFailed(uint32_t ticket) {
     if (!owns(ticket) || decision_ != Decision::Commit) return Decision::Invalid;
-    failed_ = static_cast<int>(next_) - 1;
+    failed_ = next_ - 1;
     return decision_ = Decision::Rollback;
 }
 

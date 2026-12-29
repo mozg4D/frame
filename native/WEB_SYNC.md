@@ -2,6 +2,33 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for ownership, open work and acceptance criteria. The [earlier sync log](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/WEB_SYNC.md) and [original receipts](https://github.com/mozg4D/frame/tree/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence) preserve earlier builds, benchmark methods and investigations.
 
+## U4b Shared document operations
+
+[Evidence](evidence/U4b.json) · Version `2026 29 dec 15:37` · Core `0ff57a2d512e04a87642ac085f1f180bc2a6bb80e9570409494db78d7c811c1c`
+
+### Ownership
+
+* The shared hierarchy planner computes generator placement, source frames, ordering and adoption in batches. A generator at 300 mm taking an input at 120 mm retains its authored origin on both hosts. Input world frames survive Undo and Redo. In a WASM microbenchmark with 1,000 inputs and 128 shared ancestors, placement took 2.56 ms compared with 176.8 ms before batching. The single-input case with one ancestor grew from 5 to 11 microseconds.
+* Both browsers project hierarchy order, visibility and focus through C++. Selection reveals the active row, opening ancestors and scrolling into view on a repeated click. The journal retires entries by retained bytes on both branches. UI snapshots and GPU leases still belong to their respective hosts.
+* FrameValue wire operations come from [one definition](src/core/frame_value_wire.hpp) including the pre-WASM and worker readers. Container traversal, string interning and allocation remain local. Native commands bind typed results and references, retaining requested paths for later batch operations. Public JSON, HASH and external program envelopes are unchanged.
+* Scene Control panels, event routing and command adapters reuse the same embedded scripts. WebView2 and browser windows retain their own startup and transport. HASH camera modes, units and field of view round-trip across hosts. Checked expansion and resource budgets replace fixed counts for affected geometry, animation, author data, programs, palette slots and file paths.
+* Geometry uses common incidence and orientation decisions. Consistently wound surfaces and reversed faces now shade alike in the winding regression. Authored bump remains visible. Studio lighting, material slot lookup and GPU upload reuse address dark surfaces, masked parts and large assemblies. WebGPU packs draw uniforms into pages. DX12 replaces changed mesh ranges and invalidates acceleration structures on geometry changes.
+
+### Checks
+
+The release check runs `native/build-pair.cmd`, the shared command matrix and the live registry and link audit. Targeted cases include `generator/input-frames`, `generator/long-bevel`, `mesh/winding`, `materials/mask-`, `programs/events`, `animation/expanded-`, `objectReveal` and cross-host history. Separate checks exercised 504 chronological edits, 65,540 hierarchy rows, high material slots, deep metadata, a 2,001-pose inverse solve and reflected clearance. A small colored material sample still differed by up to 4/255 between path tracers. Neutral fallback after removal matched on the sampled pixels.
+
+On a private 1,339-object assembly (562 Instances, 42 bolts), both hosts reported all bounds and zero build errors. An M3 x 10 edit alternated DIN 912 and DIN 7985 H through `scene.update`. The table gives medians of ten alternations after two warm-ups on the same RTX 2080 Ti, in milliseconds. The round trip adds a fresh `diagnostics.frame` call and queue waits. Neither time measures display presentation. Undo and Redo restored 876 and 340 triangles.
+
+| Host | Update | With extra frame | Frame CPU | Frame GPU | Idle CPU | Idle GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Windows DX12 | 4.35 | 6.94 | 2.25 | 1.52 | 1.74 | 1.47 |
+| PWA WebGPU, DPR 1 | 62.23 | 99.54 | 12.70 | 2.74 | 11.90 | 2.72 |
+
+The inventory identifies 67 shared decisions, 37 operations with additional host logic and eight adapter categories. Both live registries expose the same 153 command names. Keep the four native parameter extensions documented in the plan.
+
+The previous WASM weighed 5,310,394 bytes. This version adds 67,833 bytes to reach 5,378,227 bytes. These measurements cover the targeted release, without a claim of complete document ownership, general pixel equivalence, physical input coverage, or fresh 100M-triangle results.
+
 ## U4a Triangle reduction and DX12 meshlets
 
 [Paired delivery](https://github.com/mozg4D/frame/tree/39d60c1280ef88a827e57e770f75e5a97a24005c) · [Evidence](evidence/U4a.json) · Version `2026 29 dec 02:45` · Core `1371a6a9e35a6e44713b322e45cffb6e73014a9e1a82338b1b87bceb4a63b8b2`

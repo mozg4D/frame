@@ -157,6 +157,7 @@ public:
 
     bool      isDragging() const { return dragging_; }
     bool      isComponentDragging() const { return dragging_ && componentDrag_; }
+    std::span<const f32> componentSoftWeights() const { return compUseSoftSel_ ? std::span(compSoftWeights_) : std::span<const f32>{}; }
     bool      isSplineDragging() const { return dragging_ && splineDrag_; }
     EntityId splineDragSource() const {
         return isSplineDragging() && !dragPivotEdit_ && !splineTopologyMutated_ ? compOwnerId_ : EntityId::invalid();
@@ -253,7 +254,7 @@ public:
                             f32 mouseX,
                             f32 mouseY,
                             bool softSelection = false,
-                            f32 softRadius = 0.5f,
+                            f64 softRadius = 0.5,
                             GizmoPart forcedPart = GizmoPart::None);
 
     // Extended Component-mode drag supporting Frame Ctrl+Drag face copy & Shift+Drag face/edge extrude + Soft Selection!
@@ -270,7 +271,7 @@ public:
                               f32 mouseX,
                               f32 mouseY,
                               bool softSelection = false,
-                              f32 softRadius = 0.5f,
+                              f64 softRadius = 0.5,
                               bool ctrlCopy = false,
                               bool shiftExtrude = false,
                               GizmoPart forcedPart = GizmoPart::None);

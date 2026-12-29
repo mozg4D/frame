@@ -32,8 +32,6 @@ async function check(call,owner,data,name,depth,label,selection=selected){
   return {token,values};
 }
 
-const exhausted={code:'LIMIT_EXCEEDED'};
-
 async function exercise(call,input,label){
   const {owner,active,changed,first,second,original,seed}=input;
   await call('scene.open',await authorFile(seed));
@@ -58,30 +56,20 @@ async function exercise(call,input,label){
   await replace(call,owner,[active],pending.token);
   await unchanged('author no-op');
 
-  let after=updated,inverse=original;
-  if(original.retired.length===4095){
-    after=envelope(10,[active,first],original.retired);
-    inverse=envelope(9,[active],[...original.retired,first.id]);
-    await replace(call,owner,after.records,pending.token);
-    await check(call,owner,after,'Renamed',[2,0],label+' legal addition');
-    // Y would leave the first Undo at 4096, the earlier one at 4097.
-    // Stage a spare Redo and verify the refusal leaves it usable.
-    await rename(call,'Temporary');
-    await history(call,'undo');
-    const spare=await check(call,owner,after,'Renamed',[2,1],label+' older inverse');
-    await assert.rejects(()=>replace(call,owner,[active,first,second],spare.token),exhausted);
-    assert.deepEqual(await check(call,owner,after,'Renamed',[2,1],label+' older inverse refused'),spare);
-    await history(call,'redo');
-    await check(call,owner,after,'Temporary',[3,0],label+' preserved Redo');
-    await history(call,'undo');
-    await history(call,'undo');
-    await check(call,owner,inverse,'Renamed',[1,2],label+' addition undone');
-  }else{
-    await assert.rejects(()=>replace(call,owner,[active,first],pending.token),exhausted);
-    await unchanged('immediate inverse refused');
-  }
-
-  const remaining=original.retired.length===4095?2:1;
+  const after=envelope(10,[active,first,second],original.retired);
+  const inverse=envelope(9,[active],[...original.retired,first.id,second.id]);
+  await replace(call,owner,after.records,pending.token);
+  await check(call,owner,after,'Renamed',[2,0],label+' legal additions');
+  await rename(call,'Temporary');
+  await history(call,'undo');
+  const spare=await check(call,owner,after,'Renamed',[2,1],label+' older inverse');
+  await conflict(()=>replace(call,owner,[...after.records,sourceRecord(1)],spare.token));
+  assert.deepEqual(await check(call,owner,after,'Renamed',[2,1],label+' retired ID refused'),spare);
+  await history(call,'redo');
+  await check(call,owner,after,'Temporary',[3,0],label+' preserved Redo');
+  await history(call,'undo');
+  await history(call,'undo');
+  const remaining=2;
   const file=await save(call);
   await check(call,owner,inverse,'Renamed',[1,remaining],label+' saved with Redo');
   await history(call,'undo');

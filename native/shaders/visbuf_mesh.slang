@@ -212,14 +212,7 @@ void msMeshletEmitFiltered(uint gtid : SV_GroupThreadID,
         bool wantCutout = (gPush.pad & 4u) != 0u;
         if (passFilter != 0u || wantCutout) {
             uint triMatSlot    = (packed >> 24u) & 0xFFu;
-            uint resolvedMatId = kInvalidVisId;
-            if ((inst.flagsAndMaterial & kGpuInstanceOverrideMeshMats) == 0u &&
-                triMatSlot != 0u && gFrame.bindless3.y != kInvalidVisId && (triMatSlot - 1u) < mesh.matTableCount) {
-                StructuredBuffer<uint> meshMatTable = ResourceDescriptorHeap[gFrame.bindless3.y];
-                resolvedMatId = meshMatTable[mesh.matTableBase + (triMatSlot - 1u)];
-            } else if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
-                resolvedMatId = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
-            }
+            uint resolvedMatId = triangleMaterial(mesh, inst.flagsAndMaterial, ml.triangleOffset + gtid, triMatSlot);
             bool isTrans  = false;
             bool isCutout = false;
             if (resolvedMatId != kInvalidVisId && gFrame.bindless3.x != kInvalidVisId && resolvedMatId < gFrame.bindless3.z) {
@@ -382,14 +375,7 @@ WboitPsOut psVisBufWboit(VisVertexOut pin, VisPrimPsInFiltered primIn, float3 ba
     float  ao       = 1.0f;
     float3 emissive = float3(0.0f, 0.0f, 0.0f);
 
-    uint resolvedMatId = kInvalidVisId;
-    if ((inst.flagsAndMaterial & kGpuInstanceOverrideMeshMats) == 0u &&
-        triMatSlot != 0u && gFrame.bindless3.y != kInvalidVisId && (triMatSlot - 1u) < mesh.matTableCount) {
-        StructuredBuffer<uint> meshMatTable = ResourceDescriptorHeap[gFrame.bindless3.y];
-        resolvedMatId = meshMatTable[mesh.matTableBase + (triMatSlot - 1u)];
-    } else if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
-        resolvedMatId = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
-    }
+    uint resolvedMatId = triangleMaterial(mesh, inst.flagsAndMaterial, ml.triangleOffset + localTri, triMatSlot);
 
     float  coverage = 1.0f;
     if (resolvedMatId != kInvalidVisId && gFrame.bindless3.x != kInvalidVisId && resolvedMatId < gFrame.bindless3.z) {
@@ -463,8 +449,7 @@ WboitPsOut psVisBufWboit(VisVertexOut pin, VisPrimPsInFiltered primIn, float3 ba
         mat.sss          = 0.0f;
     }
 
-    float3 lit = evalStudioLighting(mat, posGpu, worldN, V, ao, emissive);
-    float3 col = agxToneMap(lit);
+    float3 col = evalViewportColor(mat, posGpu, worldN, V, ao, emissive);
 
     // Analytic wireframe/isoparm overlay on transparent surfaces when in SolidWire/SolidIsoparms
     uint mode = gFrame.counts.z;

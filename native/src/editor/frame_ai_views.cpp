@@ -1,8 +1,11 @@
+#include "editor/command_service.hpp"
 #include "frame_ai_internal.hpp"
 #include "core/text_encoding.hpp"
+#include "editor/inspection.hpp"
 #include "geometry/belt_routing.hpp"
 #include "geometry/clearance_kernel.hpp"
 #include "geometry/stock_audit.hpp"
+#include "geometry/mesh_incidence.hpp"
 
 namespace frame::editor {
 
@@ -15,13 +18,16 @@ CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args, Viewpo
     if (!input || !validCameraRecord(*input)) return {false, "Invalid camera record", {}, "INVALID_ARGUMENT"};
     const auto& values = *input;
     const auto count = values.size();
-    camera.setViewKind(ViewKind::Perspective);
-    camera.fromHashCameraArray(values, 0.001, nullptr, nullptr, nullptr, false);
+    auto next = camera;
+    next.setViewKind(ViewKind::Perspective);
+    if (!next.fromHashCameraArray(values, 0.001, nullptr, nullptr, nullptr, false))
+        return {false, "Camera outside projection range", {}, "INVALID_ARGUMENT"};
+    camera = next;
     if (mainView) {
         scene.setSavedActiveViewIndex(count >= 23 ? static_cast<u8>(values[21]) : 0u);
         if (count >= 23) scene.setSavedSingleView(values[22] != 0.0);
         for (u8 i = 0; i < 4; ++i)
-            scene.setSavedViewShading(i, count == 27 ? hash::webShadingIndexToNative(static_cast<u8>(values[23 + i]))
+            scene.setSavedViewShading(i, count == 27 ? shadingSavedCode(static_cast<u8>(values[23 + i]))
                                                       : (i == 0 ? 2u : 4u));
         scene.setSavedShadingMode(scene.savedViewShading(scene.savedActiveViewIndex()));
         scene.setSavedHashCamera(values);
@@ -50,15 +56,12 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (!std::isfinite(x) || !std::isfinite(y)) return {false, "x and y must be finite"};
             const ScreenPickResult pick = pickSceneAtScreenPx(scene, meshes, *state, x, y, SplinePick::Navigation);
             if (!pick.hit || !pick.ownerId.isValid() || !scene.isAlive(pick.ownerId)) {
-                return {true, "{\"hit\":false,\"point\":null,\"entity\":null,\"id\":null}"};
+                return CommandResult::data(reply::record({{"hit", false}, {"point", nullptr},
+                    {"entity", nullptr}, {"id", nullptr}}));
             }
-            const Vec3d pMm = pick.worldPos * 1000.0;
-            std::ostringstream oss;
-            oss.precision(12);
-            oss << "{\"hit\":true,\"entity\":" << pick.ownerId.raw
-                << ",\"id\":" << jsonEscapeStr(scene.guids()[scene.toDense(pick.ownerId)].toHex())
-                << ",\"point\":[" << pMm.x << "," << pMm.y << "," << pMm.z << "]}";
-            return {true, oss.str(), pick.ownerId};
+            return CommandResult::data(reply::record({{"hit", true}, {"entity", pick.ownerId.raw},
+                {"id", scene.guids()[scene.toDense(pick.ownerId)].toHex()},
+                {"point", reply::xyz(pick.worldPos * 1000.0)}}), pick.ownerId);
         });
 
     bus.registerCommand(
@@ -84,16 +87,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (!std::isfinite(proj.worldMm.x) || !std::isfinite(proj.worldMm.y) || !std::isfinite(proj.worldMm.z)) {
                 return {false, "Projected point is not finite"};
             }
-            std::ostringstream oss;
-            oss.precision(std::numeric_limits<f64>::max_digits10);
-            oss << "{\"point\":[" << proj.worldMm.x << "," << proj.worldMm.y << "," << proj.worldMm.z << "]";
-            if (proj.visible && std::isfinite(proj.screen.x) && std::isfinite(proj.screen.y)) {
-                oss << ",\"screen\":[" << proj.screen.x << "," << proj.screen.y << "],\"visible\":true";
-            } else {
-                oss << ",\"screen\":null,\"visible\":false";
-            }
-            oss << ",\"viewport\":[" << vw << "," << vh << "]}";
-            return {true, oss.str()};
+            const bool visible = proj.visible && std::isfinite(proj.screen.x) && std::isfinite(proj.screen.y);
+            return CommandResult::data(reply::record({{"point", reply::xyz(proj.worldMm)},
+                {"screen", visible ? reply::numbers(proj.screen.x, proj.screen.y) : FrameValue{}},
+                {"visible", visible}, {"viewport", reply::numbers(vw, vh)}}));
         });
 
     bus.registerCommand(
@@ -260,7 +257,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 }
                 if (box.min.x <= box.max.x) {
                     const Vec3f c = box.center();
-                    const f64 r = std::max<f64>(box.radius() * 1.45, 1e-4);
+                    const f64 r = box.radius() * 1.45;
                     state->activeViewCam.frameBounds({c.x, c.y, c.z}, r);
                     cameraOrViewChanged = true;
                 }
@@ -277,19 +274,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             const auto record = hash::cameraRecord(scene, state->perspective());
             const auto camArr = record.values();
-            std::ostringstream oss;
-            oss.precision(std::numeric_limits<f64>::max_digits10);
-            oss << "{\"index\":" << state->activeViewIndex
-                << ",\"single\":" << (state->activeViewSingle ? "true" : "false")
-                << ",\"shading\":" << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(static_cast<u8>(state->activeViewIndex))))
-                << ",\"mode\":" << jsonEscapeStr(getLiveSelectionMode(state))
-                << ",\"camera\":[";
-            for (size_t i = 0; i < camArr.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << camArr[i];
-            }
-            oss << "]}";
-            return {true, oss.str()};
+            return CommandResult::fields({{"index", state->activeViewIndex}, {"single", state->activeViewSingle},
+                {"shading", canonicalShadingName(scene.savedViewShading(static_cast<u8>(state->activeViewIndex)))},
+                {"mode", getLiveSelectionMode(state)}, {"camera", reply::list(camArr)}});
         });
 
     bus.registerCommand(
@@ -316,43 +303,38 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (act == "close" && !state->extraWindows.empty()) state->extraWindows.pop_back();
             else if (act == "open") state->extraWindows.push_back("View " + std::to_string(idx));
             else if (act != "inspect" && act != "focus") return {false, "Unknown view.window action: " + act};
-            return {true, "{\"windows\":" + std::to_string(1u + state->extraWindows.size()) + ",\"index\":" + std::to_string(idx) + "}"};
+            return CommandResult::fields({{"windows", 1u + state->extraWindows.size()}, {"index", idx}});
         });
 
     bus.registerCommand(
         {"view.windows", "List active viewport windows", {}},
         [state](const CommandArgs&) -> CommandResult {
-            std::ostringstream oss;
-            oss << "[{\"id\":0,\"title\":\"Main\"}";
-            for (size_t i = 0; i < state->extraWindows.size(); ++i) {
-                oss << ",{\"id\":" << (i + 1) << ",\"title\":" << jsonEscapeStr(state->extraWindows[i]) << "}";
-            }
-            oss << "]";
-            return {true, oss.str()};
+            auto windows = reply::array(state->extraWindows.size() + 1);
+            reply::item(windows, reply::record({{"id", 0}, {"title", "Main"}}));
+            for (size_t i = 0; i < state->extraWindows.size(); ++i)
+                reply::item(windows, reply::record({{"id", i + 1}, {"title", state->extraWindows[i]}}));
+            return CommandResult::data(std::move(windows));
         });
 
     bus.registerCommand(
         {"render.start", "Start DXR Path Tracer accumulation", {}},
         [state](const CommandArgs&) -> CommandResult {
             state->renderRunning = true;
-            return {true, "{\"running\":true,\"samples\":" + std::to_string(state->renderSamples) + "}"};
+            return CommandResult::fields({{"running", true}, {"samples", state->renderSamples}});
         });
 
     bus.registerCommand(
         {"render.stop", "Stop DXR Path Tracer accumulation", {}},
         [state](const CommandArgs&) -> CommandResult {
             state->renderRunning = false;
-            return {true, "{\"running\":false}"};
+            return CommandResult::fields({{"running", false}});
         });
 
     bus.registerCommand(
         {"render.inspect", "Inspect renderer configuration and state", {}},
         [&scene, state](const CommandArgs&) -> CommandResult {
-            std::ostringstream oss;
-            oss << "{\"running\":" << (state->renderRunning ? "true" : "false")
-                << ",\"samples\":" << state->renderSamples
-                << ",\"shadingMode\":" << static_cast<u32>(scene.savedShadingMode()) << "}";
-            return {true, oss.str()};
+            return CommandResult::fields({{"running", state->renderRunning}, {"samples", state->renderSamples},
+                {"shadingMode", static_cast<u32>(scene.savedShadingMode())}});
         });
 
     bus.registerCommand(
@@ -361,14 +343,14 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
           {"end", ArgType::Int, false}, {"download", ArgType::Bool, false}}},
         [](const CommandArgs& args) -> CommandResult {
             const std::string& k = *CommandBus::getArg<std::string>(args, "kind");
-            return {true, "{\"kind\":" + jsonEscapeStr(k) + ",\"status\":\"queued\"}"};
+            return CommandResult::fields({{"kind", k}, {"status", "queued"}});
         });
 
     bus.registerCommand(
         {"render.pixels", "Sample bounded pixel statistics from active render buffer",
          {{"points", ArgType::Any, true}, {"linear", ArgType::Bool, false}, {"view", ArgType::Int, false}}},
         [](const CommandArgs&) -> CommandResult {
-            return {true, "{\"sampled\":true,\"pixels\":[],\"meanLuma\":0.0}"};
+            return CommandResult::fields({{"sampled", false}, {"pixels", reply::array()}, {"meanLuma", nullptr}});
         });
 
     // =========================================================================
@@ -379,7 +361,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
          {{"from", ArgType::Any, true}, {"to", ArgType::Any, true}, {"direction", ArgType::Any, false},
           {"mode", ArgType::String, false}, {"sweep", ArgType::Any, false},
           {"exclude", ArgType::Any, false}, {"excludePairs", ArgType::Any, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             auto resolveEntityToken = [&](std::string_view tok) -> EntityId {
                 if (tok.empty()) return EntityId::invalid();
                 if (tok.size() == 32u) {
@@ -388,74 +370,56 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         if (e.isValid() && scene.isAlive(e)) return e;
                     }
                 }
-                u64 raw = 0;
-                bool allDigits = !tok.empty();
-                for (char c : tok) if (c < '0' || c > '9') { allDigits = false; break; }
-                if (allDigits) {
-                    raw = static_cast<u64>(std::strtoull(std::string(tok).c_str(), nullptr, 10));
-                    EntityId e{static_cast<u32>(raw)};
-                    if (e.isValid() && scene.isAlive(e)) return e;
-                }
+                u32 raw = 0;
+                const auto end = tok.data() + tok.size();
+                const auto [ptr, ec] = std::from_chars(tok.data(), end, raw);
+                if (ec == std::errc{} && ptr == end && scene.isAlive(EntityId{raw})) return EntityId{raw};
                 for (u32 i = 0; i < scene.count(); ++i) {
                     if (scene.names()[i] == tok) return scene.entityIds()[i];
                 }
                 return EntityId::invalid();
             };
 
-            auto parseEntitySetArg = [&](const char* key, std::vector<EntityId>& out, std::string& err) -> bool {
-                out.clear();
-                auto it = args.find(key);
-                if (it == args.end()) { err = std::string("Missing required parameter '") + key + "'"; return false; }
+            auto invalid = [](std::string message) {
+                return CommandResult{false, std::move(message), {}, "INVALID_ARGUMENT"};
+            };
+            auto parseEntitySetArg = [&](const char* key, std::vector<EntityId>& out) -> CommandResult {
+                const auto it = args.find(key);
+                if (it == args.end()) return invalid(std::string("Missing required parameter '") + key + "'");
                 if (const auto* eid = std::get_if<EntityId>(&it->second)) {
-                    if (!eid->isValid() || !scene.isAlive(*eid)) { err = std::string("Entity in '") + key + "' is not alive"; return false; }
                     out.push_back(*eid);
-                    return true;
-                }
-                if (const auto* list = std::get_if<std::vector<EntityId>>(&it->second)) {
-                    for (EntityId e : *list) {
-                        if (!e.isValid() || !scene.isAlive(e)) { err = std::string("Entity in '") + key + "' is not alive"; return false; }
-                        out.push_back(e);
-                    }
-                    if (out.empty()) { err = std::string("'") + key + "' must not be empty"; return false; }
-                    return true;
-                }
-                if (const ValueArgument input{it->second}) {
+                } else if (const auto* list = std::get_if<std::vector<EntityId>>(&it->second)) {
+                    out = *list;
+                } else if (const ValueArgument input{it->second}) {
                     const auto& j = input.value();
                     if (j.kind == FrameValue::Kind::Array) {
+                        out.reserve(j.arrayVal.size());
                         for (const auto& el : j.arrayVal) {
-                            if (el.kind != FrameValue::Kind::String) { err = std::string("'") + key + "' array elements must be entity ID strings"; return false; }
-                            const EntityId e = resolveEntityToken(el.strVal);
-                            if (!e.isValid()) { err = "Unknown entity in '" + std::string(key) + "': " + el.strVal; return false; }
-                            out.push_back(e);
+                            if (el.kind != FrameValue::Kind::String) return invalid("Expected object IDs");
+                            out.push_back(resolveEntityToken(el.strVal));
+                            if (!out.back().isValid()) return {false, "Object not found: " + el.strVal, {}, "NOT_FOUND"};
                         }
-                        if (out.empty()) { err = std::string("'") + key + "' must not be empty"; return false; }
-                        return true;
+                    } else if (const auto* s = input.literal()) {
+                        out.push_back(resolveEntityToken(*s));
+                        if (!out.back().isValid()) return {false, "Object not found: " + *s, {}, "NOT_FOUND"};
                     }
-                    const auto* s = input.literal();
-                    if (!s) { err = std::string("Invalid '") + key + "' argument"; return false; }
-                    const EntityId e = resolveEntityToken(*s);
-                    if (!e.isValid()) { err = "Unknown entity in '" + std::string(key) + "': " + *s; return false; }
-                    out.push_back(e);
-                    return true;
                 }
-                err = std::string("Invalid '") + key + "' argument";
-                return false;
+                if (out.empty()) return invalid(std::string("'") + key + "' must not be empty");
+                for (EntityId e : out) if (!scene.isAlive(e)) return {false, "Object not found", {}, "NOT_FOUND"};
+                return {true, {}};
             };
 
             std::vector<EntityId> fromIds, toIds;
-            std::string parseErr;
-            if (!parseEntitySetArg("from", fromIds, parseErr) || !parseEntitySetArg("to", toIds, parseErr)) {
-                return {false, parseErr};
-            }
-            if (fromIds.size() == 1u && toIds.size() == 1u && fromIds[0] == toIds[0]) {
-                return {false, "Choose two different parts"};
-            }
+            if (auto result = parseEntitySetArg("from", fromIds); !result.ok) return result;
+            if (auto result = parseEntitySetArg("to", toIds); !result.ok) return result;
+            if (fromIds.size() == 1u && toIds.size() == 1u && fromIds[0] == toIds[0])
+                return invalid("Choose two different parts");
 
             std::string mode = "all";
             if (const auto* mp = CommandBus::getArg<std::string>(args, "mode"); mp && !mp->empty()) {
                 mode = *mp;
                 if (mode != "all" && mode != "projection" && mode != "closest" && mode != "swept") {
-                    return {false, "mode must be all, projection, closest or swept"};
+                    return invalid("mode must be all, projection, closest or swept");
                 }
             }
 
@@ -473,17 +437,16 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         rawDir = {j.arrayVal[0].dblVal, j.arrayVal[1].dblVal, j.arrayVal[2].dblVal};
                         hasDir = true;
                     } else {
-                        return {false, "direction must be a 3-number vector"};
+                        return invalid("direction must be a 3-number vector");
                     }
                 } else {
-                    return {false, "direction must be a 3-number vector"};
+                    return invalid("direction must be a 3-number vector");
                 }
-                const f64 dirLen = length(rawDir);
-                if (!std::isfinite(dirLen) || dirLen < 1e-12) return {false, "direction must be non-zero and finite"};
-                axisDir = rawDir * (1.0 / dirLen);
+                if (!clearance::normalizeDirection(rawDir)) return invalid("Direction must be nonzero and finite");
+                axisDir = rawDir;
             }
 
-            bool wantSweep = (mode == "swept");
+            bool wantSweep = false;
             clearance::SweptClearanceOptions sweepOpts{};
             sweepOpts.direction = axisDir;
             std::unordered_set<std::string> excludedIds;
@@ -518,14 +481,14 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (const ValueArgument s{args, "sweep"}) {
                 const auto& j = s.value();
                 if (j.kind != FrameValue::Kind::Object) {
-                    return {false, "sweep must be an object with min and max"};
+                    return invalid("sweep must be an object with min and max");
                 }
                 wantSweep = true;
                 const auto* mn = j.findKey("min");
                 const auto* mx = j.findKey("max");
                 if (!mn || mn->kind != FrameValue::Kind::Double || !mx || mx->kind != FrameValue::Kind::Double ||
                     !std::isfinite(mn->dblVal) || !std::isfinite(mx->dblVal)) {
-                    return {false, "sweep.min and sweep.max must be finite numbers (mm)"};
+                    return invalid("sweep.min and sweep.max must be finite numbers (mm)");
                 }
                 sweepOpts.travelMin = mn->dblVal;
                 sweepOpts.travelMax = mx->dblVal;
@@ -533,263 +496,213 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     sweepOpts.clearanceMargin = std::max(0.0, cl->dblVal);
                 }
                 if (const auto* tl = j.findKey("tolerance"); tl && tl->kind == FrameValue::Kind::Double && std::isfinite(tl->dblVal)) {
-                    sweepOpts.tolerance = std::clamp(tl->dblVal, 1e-6, 1.0);
+                    sweepOpts.tolerance = tl->dblVal;
                 }
                 ingestExcludes(j.findKey("exclude"), j.findKey("excludePairs"));
+            } else if (mode == "swept") {
+                return invalid("sweep object with min and max is required for mode:\"swept\"");
             }
 
             if ((mode == "projection" || wantSweep) && !hasDir) {
-                return {false, "direction is required for projection or swept clearance"};
+                return invalid("direction is required for projection or swept clearance");
             }
             if (!hasDir && mode == "all") mode = "closest";
 
-            JobSystem jobs(1);
-            scene.evaluateHierarchy(jobs);
-
+            refreshTransforms(scene, *state);
             std::vector<EvaluatedOccurrence> allOccs;
             scene.collectEvaluatedOccurrences(allOccs, false);
-
-            struct TaggedPt {
-                Vec3d pos{};
-                std::string ownerHex;
+            const bool surfaces = mode != "projection" || wantSweep;
+            auto guid = [&](EntityId id) { return scene.guids()[scene.toDense(id)].toHex(); };
+            struct Parts : clearance::ProjectionInterval {
+                std::vector<clearance::ClearanceMesh> meshes;
+                size_t vertices = 0;
+                bool conservative = false;
             };
-            auto gatherSet = [&](const std::vector<EntityId>& roots,
-                                 std::vector<clearance::ClearanceMesh>& outMeshes,
-                                 std::vector<TaggedPt>& outPtsMeters,
-                                 bool& conservative) {
-                conservative = false;
-                u32 occCounter = 0u;
-                std::unordered_set<u32> seenRoots;
-                for (EntityId rootId : roots) {
-                    if (!seenRoots.insert(rootId.raw).second) continue;
-                    auto appendMesh = [&](EntityId ownerEnt, u32 mi, const Mat4d& w) {
-                        if (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty()) return;
-                        const auto& cm = (*meshes)[mi];
-                        const std::string hex = scene.isAlive(ownerEnt) ? scene.guids()[scene.toDense(ownerEnt)].toHex() : "";
-                        const std::string occId = hex + "#" + std::to_string(occCounter++);
-                        outPtsMeters.reserve(outPtsMeters.size() + cm.positions.size());
-                        for (const Vec3f& p : cm.positions) {
-                            outPtsMeters.push_back({w.transformPoint({p.x, p.y, p.z}), hex});
-                        }
-                        if (cm.indices.size() >= 3u) {
-                            outMeshes.push_back(clearance::buildClearanceMesh(
-                                hex, occId,
-                                reinterpret_cast<const f32*>(cm.positions.data()),
-                                static_cast<u32>(cm.positions.size()),
-                                cm.indices.data(),
-                                static_cast<u32>(cm.indices.size()),
-                                w, 1000.0));
-                        }
-                    };
-
-                    bool foundOcc = false;
-                    for (const auto& occ : allOccs) {
-                        if (occ.ownerId == rootId || scene.isAncestorOf(rootId, occ.ownerId)) {
-                            appendMesh(occ.ownerId, occ.meshIndex, occ.world);
-                            foundOcc = true;
-                        }
-                    }
-
-                    auto appendFallback = [&](auto& self, EntityId nid, u32 depth) -> void {
-                        if (depth > 32u || !nid.isValid() || !scene.isAlive(nid)) return;
-                        const u32 sl = scene.toDense(nid);
-                        const EntityKind k = scene.kinds()[sl];
-                        if (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) {
-                            if (!foundOcc && (scene.flags()[sl] & kEntityEnabled) != 0u) {
-                                std::vector<EvaluatedOccurrence> genOccs;
-                                if (scene.collectGeneratorOccurrencesFor(nid, genOccs, false)) {
-                                    for (const auto& occ : genOccs) {
-                                        appendMesh(occ.ownerId.isValid() ? occ.ownerId : nid, occ.meshIndex, occ.world);
-                                    }
-                                }
-                            }
-                            return;
-                        }
-                        const u32 mi = scene.meshIndices()[sl];
-                        const Mat4d w = scene.placedEntityWorld(nid, scene.worldTransforms()[sl]);
-                        if (!foundOcc && meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                            appendMesh(nid, mi, w);
-                        } else if (const auto* sd = scene.splineData(nid); sd && !sd->cage.vertices.empty() &&
-                                   (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty())) {
-                            const std::string hex = scene.guids()[sl].toHex();
-                            outPtsMeters.reserve(outPtsMeters.size() + sd->cage.vertices.size());
-                            for (const auto& v : sd->cage.vertices) outPtsMeters.push_back({w.transformPoint(v.pos), hex});
-                            conservative = true;
-                        }
-                        if (k == EntityKind::Group || (!foundOcc && mi >= (meshes ? meshes->size() : 0u) && k != EntityKind::Boolean && k != EntityKind::Unite)) {
-                            for (EntityId child : scene.childrenOf(nid)) {
-                                if (scene.isAlive(child) && (scene.flags()[scene.toDense(child)] & kEntityVisible) != 0u) {
-                                    self(self, child, depth + 1u);
-                                }
-                            }
-                        }
-                    };
-                    if (!foundOcc) appendFallback(appendFallback, rootId, 0u);
-                    if (outPtsMeters.empty() && rootId.isValid() && scene.isAlive(rootId)) {
-                        const std::string hex = scene.guids()[scene.toDense(rootId)].toHex();
-                        outPtsMeters.push_back({scene.worldTransforms()[scene.toDense(rootId)].translationVec(), hex});
-                        conservative = true;
-                    }
-                }
-            };
-
-            std::vector<clearance::ClearanceMesh> meshesA, meshesB;
-            std::vector<TaggedPt> ptsA, ptsB;
-            bool consA = false, consB = false;
-            gatherSet(fromIds, meshesA, ptsA, consA);
-            gatherSet(toIds, meshesB, ptsB, consB);
-
-            f64 minA = 1e30, maxA = -1e30, minB = 1e30, maxB = -1e30;
-            if (hasDir) {
-                for (const TaggedPt& p : ptsA) { const f64 d = dot(p.pos, axisDir); minA = std::min(minA, d); maxA = std::max(maxA, d); }
-                for (const TaggedPt& p : ptsB) { const f64 d = dot(p.pos, axisDir); minB = std::min(minB, d); maxB = std::max(maxB, d); }
+            using clearance::PartRow;
+            std::vector<PartRow> rows(scene.count());
+            for (u32 slot = 0; slot < rows.size(); ++slot) rows[slot].parent = scene.parentSlots()[slot];
+            for (const auto& occ : allOccs)
+                if (const u32 slot = scene.toDense(occ.ownerId); slot < rows.size()) rows[slot].flags |= PartRow::Visible;
+            for (u32 side : {0u, 1u}) {
+                const auto& roots = side ? toIds : fromIds;
+                for (size_t i = roots.size(); i-- > 0;)
+                    rows[scene.toDense(roots[i])].roots[side] = static_cast<u32>(i);
             }
-
-            clearance::ClosestPointsResult closest{};
-            u32 closestChecked = 0u, closestExcluded = 0u;
-            if (mode != "projection") {
-                if (!meshesA.empty() && !meshesB.empty()) {
-                    closest = clearance::computeClosestPoints(
-                        meshesA, meshesB, {0.0, 0.0, 0.0},
-                        excludedIds.empty() ? nullptr : &excludedIds,
-                        excludedPairs.empty() ? nullptr : &excludedPairs,
-                        &closestChecked, &closestExcluded);
+            if (!clearance::groupParts(rows)) return {false, "Invalid part hierarchy"};
+            std::vector<EntityId> fullDetail;
+            std::unordered_map<u32, u32> logicalCounts;
+            auto gatherSet = [&](const std::vector<EntityId>& roots, u32 side, bool preflight = false) {
+                Parts out;
+                std::vector<std::vector<const EvaluatedOccurrence*>> groups(roots.size());
+                for (const auto& occ : allOccs) {
+                    const u32 slot = scene.toDense(occ.ownerId);
+                    if (slot < rows.size() && rows[slot].roots[side] != kInvalidU32)
+                        groups[rows[slot].roots[side]].push_back(&occ);
                 }
-                if (!closest.valid && closestChecked == 0u && closestExcluded == 0u &&
-                    (meshesA.empty() || meshesB.empty()) && !ptsA.empty() && !ptsB.empty()) {
-                    f64 bestD2 = std::numeric_limits<f64>::max();
-                    Vec3d ba{}, bb{};
-                    std::string bestIdA, bestIdB;
-                    bool foundPair = false;
-                    for (const TaggedPt& pa : ptsA) {
-                        if (excludedIds.contains(pa.ownerHex)) continue;
-                        for (const TaggedPt& pb : ptsB) {
-                            if (excludedIds.contains(pb.ownerHex)) continue;
-                            if (excludedPairs.contains(pa.ownerHex + "|" + pb.ownerHex) ||
-                                excludedPairs.contains(pb.ownerHex + "|" + pa.ownerHex)) continue;
-                            const Vec3d d = (pb.pos - pa.pos) * 1000.0;
-                            const f64 d2 = dot(d, d);
-                            if (!foundPair || d2 < bestD2) {
-                                bestD2 = d2;
-                                ba = pa.pos * 1000.0;
-                                bb = pb.pos * 1000.0;
-                                bestIdA = pa.ownerHex;
-                                bestIdB = pb.ownerHex;
-                                foundPair = true;
+                std::vector<clearance::ProjectionCopy> copies;
+                auto appendMesh = [&](EntityId owner, EntityId source, u32 mi, const Mat4d& w, bool measure = true) {
+                    if (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty()) return;
+                    if (preflight) {
+                        const auto* surface = scene.resolvedSplineSummary(source);
+                        if (surface && (surface->activeLod || surface->requestedLod)) fullDetail.push_back(source);
+                        return;
+                    }
+                    const auto& cm = (*meshes)[mi];
+                    auto [it, first] = logicalCounts.try_emplace(mi);
+                    if (first) it->second = countCanonicalLogicalVertices(cm);
+                    out.vertices += it->second;
+                    if (!measure) return;
+                    if (surfaces && cm.indices.size() >= 3u) {
+                        const auto hex = guid(owner);
+                        auto& placed = out.meshes.emplace_back(clearance::buildClearanceMesh(hex,
+                            hex + "#" + std::to_string(out.meshes.size()), cm.positions.data(),
+                            static_cast<u32>(cm.positions.size()), cm.indices.data(),
+                            static_cast<u32>(cm.indices.size()), w, 1000.0, true));
+                        if (hasDir) out.project(placed.vertices, axisDir);
+                    } else if (hasDir) {
+                        for (Vec3f p : cm.positions)
+                            out.include(dot(w.transformPoint({p.x, p.y, p.z}) * 1000.0, axisDir));
+                    }
+                };
+                for (size_t i = 0; i < roots.size(); ++i) {
+                    const EntityId rootId = roots[i];
+                    const bool foundOcc = (rows[scene.toDense(rootId)].flags & PartRow::Visible) != 0;
+                    const auto& list = groups[i];
+                    if (!preflight && hasDir && !surfaces && list.size() > 1 && list.size() <= kInvalidU32) {
+                        copies.resize(list.size());
+                        std::unordered_map<u32, u32> last;
+                        const auto projection = clearance::projectionFrame(axisDir);
+                        for (u32 j = 0; j < list.size(); ++j) {
+                            const auto m = Mat4d::mulAffine(projection, list[j]->world);
+                            auto& prev = last.try_emplace(list[j]->meshIndex, kInvalidU32).first->second;
+                            copies[j] = {{m.m[0], m.m[4], m.m[8]}, m.m[12], std::exchange(prev, j)};
+                        }
+                        if (!clearance::selectProjectionCopies(copies)) copies.clear();
+                    } else copies.clear();
+                    for (size_t j = 0; j < list.size(); ++j) {
+                        const auto& occ = *list[j];
+                        appendMesh(occ.ownerId, occ.sourceId, occ.meshIndex, occ.world, copies.empty() || copies[j].keep);
+                    }
+                    // A consumed source below a Symmetry has no published owner
+                    // occurrence. Its mesh and its ordinary children still form a part.
+                    scene.visitSubtree(rootId, [&](EntityId nid, u32 sl) {
+                        if (rows[sl].roots[side] != kInvalidU32 && rows[sl].roots[side] != i) return false;
+                        const auto k = scene.kinds()[sl];
+                        const auto mi = scene.meshIndices()[sl];
+                        const auto& world = scene.worldTransforms()[sl];
+                        if (const auto* sd = scene.splineData(nid); !preflight && sd && !sd->cage.vertices.empty() &&
+                            (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty())) {
+                            // Controls bound a curve but do not form a triangle surface.
+                            out.conservative = true;
+                            if (hasDir) {
+                                SplineCageData::Bounds display;
+                                sd->cage.controlBounds(&display);
+                                PointBounds bounds;
+                                bounds.addBox(Mat4d::mulAffine(clearance::projectionFrame(axisDir), world), display);
+                                out.include(bounds.min.x * 1000.0);
+                                out.include(bounds.max.x * 1000.0);
                             }
                         }
-                    }
-                    if (foundPair) {
-                        closest.valid = true;
-                        closest.distance = std::sqrt(std::max(0.0, bestD2));
-                        closest.intersecting = (closest.distance <= 1e-9);
-                        closest.pointA = ba;
-                        closest.pointB = bb;
-                        closest.idA = std::move(bestIdA);
-                        closest.idB = std::move(bestIdB);
-                    }
+                        if (foundOcc) return true;
+                        if ((k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) &&
+                            (scene.flags()[sl] & kEntityEnabled)) {
+                            std::vector<EvaluatedOccurrence> occurrences;
+                            if (scene.collectGeneratorOccurrencesFor(nid, occurrences, false)) {
+                                for (const auto& occ : occurrences)
+                                    appendMesh(occ.ownerId.isValid() ? occ.ownerId : nid, occ.sourceId, occ.meshIndex, occ.world);
+                            }
+                            return false;
+                        }
+                        appendMesh(nid, nid, mi, scene.placedEntityWorld(nid, world));
+                        return k != EntityKind::Boolean && k != EntityKind::Unite;
+                    });
+                }
+                return out;
+            };
+
+            if (meshes && scene.hasReducedPatchMeshes()) {
+                gatherSet(fromIds, 0u, true);
+                gatherSet(toIds, 1u, true);
+                if (!fullDetail.empty()) {
+                    if (!scene.ensureFullPatchMeshes(*meshes, fullDetail))
+                        return {false, "Cannot resolve full patch detail"};
+                    allOccs.clear();
+                    scene.collectEvaluatedOccurrences(allOccs, false);
                 }
             }
+            const auto a = gatherSet(fromIds, 0u), b = gatherSet(toIds, 1u);
+            if (hasDir && (a.empty() || b.empty()))
+                return {false, "Part has no measurable geometry: " + guid((a.empty() ? fromIds : toIds).front()), {}, "NO_GEOMETRY"};
 
-            clearance::SweptClearanceResult swept{};
+            clearance::Nearest nearest;
+            auto& closest = nearest.closest;
+            clearance::SweptClearanceResult swept;
             if (wantSweep) {
                 sweepOpts.direction = axisDir;
-                sweepOpts.excludedIds = excludedIds;
-                sweepOpts.excludedPairs = excludedPairs;
-                swept = clearance::computeSweptClearance(meshesA, meshesB, sweepOpts);
+                sweepOpts.excludedIds = std::move(excludedIds);
+                sweepOpts.excludedPairs = std::move(excludedPairs);
+                swept = clearance::computeSweptClearance(a.meshes, b.meshes, sweepOpts,
+                                                        mode == "projection" ? nullptr : &nearest);
+            } else if (mode != "projection") {
+                closest = clearance::computeClosestPoints(a.meshes, b.meshes, {}, &excludedIds, &excludedPairs,
+                                                          &nearest.checked, &nearest.excluded);
             }
 
-            const std::string hashA = scene.guids()[scene.toDense(fromIds[0])].toHex();
-            const std::string hashB = scene.guids()[scene.toDense(toIds[0])].toHex();
-
-            auto emitIdArray = [&](std::ostringstream& os, const std::vector<EntityId>& list) {
-                os << "[";
-                for (size_t i = 0; i < list.size(); ++i) {
-                    if (i > 0u) os << ",";
-                    os << jsonEscapeStr(scene.guids()[scene.toDense(list[i])].toHex());
+            auto part = [&](const Parts& set, const auto& roots) {
+                auto ids = reply::array(roots.size());
+                for (auto id : roots) reply::item(ids, guid(id));
+                auto row = reply::record({{"id", guid(roots.front())}, {"ids", std::move(ids)}});
+                if (hasDir) {
+                    reply::field(row, "min", set.min);
+                    reply::field(row, "max", set.max);
                 }
-                os << "]";
+                reply::field(row, "conservative", set.conservative);
+                return row;
             };
-            auto emitContact = [&](std::ostringstream& os, const clearance::SweptContact& c) {
-                if (!c.hit) { os << "null"; return; }
-                os << "{\"hit\":true,\"intersecting\":" << (c.intersecting ? "true" : "false")
-                   << ",\"travel\":" << c.travel
-                   << ",\"distance\":" << c.distance
-                   << ",\"pointA\":[" << c.pointA.x << "," << c.pointA.y << "," << c.pointA.z << "]"
-                   << ",\"pointB\":[" << c.pointB.x << "," << c.pointB.y << "," << c.pointB.z << "]"
-                   << ",\"fromId\":" << jsonEscapeStr(c.fromId)
-                   << ",\"toId\":" << jsonEscapeStr(c.toId)
-                   << ",\"fromOccurrence\":" << jsonEscapeStr(c.fromOccurrence)
-                   << ",\"toOccurrence\":" << jsonEscapeStr(c.toOccurrence) << "}";
-            };
-
-            std::ostringstream oss;
-            oss.precision(12);
-            oss << "{\"units\":\"mm\"";
+            auto out = reply::object(23);
+            reply::field(out, "units", "mm");
+            if (hasDir) reply::field(out, "direction", reply::xyz(axisDir));
+            reply::field(out, "from", part(a, fromIds));
+            reply::field(out, "to", part(b, toIds));
             if (hasDir) {
-                const f64 signedGap = minB - maxA;
-                const f64 reverseGap = minA - maxB;
-                const f64 projOverlap = std::max(0.0, std::min(maxA, maxB) - std::max(minA, minB));
-                const bool overlap = (minB < maxA && minA < maxB);
-                oss << ",\"direction\":[" << axisDir.x << "," << axisDir.y << "," << axisDir.z << "]"
-                    << ",\"from\":{\"id\":" << jsonEscapeStr(hashA) << ",\"ids\":";
-                emitIdArray(oss, fromIds);
-                oss << ",\"min\":" << (minA * 1000.0) << ",\"max\":" << (maxA * 1000.0)
-                    << ",\"conservative\":" << (consA ? "true" : "false") << "}"
-                    << ",\"to\":{\"id\":" << jsonEscapeStr(hashB) << ",\"ids\":";
-                emitIdArray(oss, toIds);
-                oss << ",\"min\":" << (minB * 1000.0) << ",\"max\":" << (maxB * 1000.0)
-                    << ",\"conservative\":" << (consB ? "true" : "false") << "}"
-                    << ",\"gap\":" << (signedGap * 1000.0)
-                    << ",\"reverseGap\":" << (reverseGap * 1000.0)
-                    << ",\"projectionOverlap\":" << (projOverlap * 1000.0)
-                    << ",\"signedGapMm\":" << (signedGap * 1000.0)
-                    << ",\"signedGapMeters\":" << signedGap
-                    << ",\"overlap\":" << (overlap ? "true" : "false")
-                    << ",\"intervalA\":[" << (minA * 1000.0) << "," << (maxA * 1000.0) << "]"
-                    << ",\"intervalB\":[" << (minB * 1000.0) << "," << (maxB * 1000.0) << "]";
-            } else {
-                oss << ",\"from\":{\"id\":" << jsonEscapeStr(hashA) << ",\"ids\":";
-                emitIdArray(oss, fromIds);
-                oss << ",\"conservative\":" << (consA ? "true" : "false") << "}"
-                    << ",\"to\":{\"id\":" << jsonEscapeStr(hashB) << ",\"ids\":";
-                emitIdArray(oss, toIds);
-                oss << ",\"conservative\":" << (consB ? "true" : "false") << "}";
+                const auto projected = clearance::measureProjection(a, b);
+                reply::field(out, "gap", projected.gap);
+                reply::field(out, "reverseGap", projected.reverseGap);
+                reply::field(out, "projectionOverlap", projected.projectionOverlap);
+                reply::field(out, "signedGapMm", projected.gap);
+                reply::field(out, "signedGapMeters", projected.signedGapMeters);
+                reply::field(out, "overlap", projected.overlap);
+                reply::field(out, "intervalA", reply::numbers(a.min, a.max));
+                reply::field(out, "intervalB", reply::numbers(b.min, b.max));
             }
-
             if (closest.valid) {
-                oss << ",\"distance\":" << closest.distance
-                    << ",\"distanceMm\":" << closest.distance
-                    << ",\"distanceMeters\":" << (closest.distance * 0.001)
-                    << ",\"closest\":{\"distance\":" << closest.distance
-                    << ",\"intersecting\":" << (closest.intersecting ? "true" : "false")
-                    << ",\"pointA\":[" << closest.pointA.x << "," << closest.pointA.y << "," << closest.pointA.z << "]"
-                    << ",\"pointB\":[" << closest.pointB.x << "," << closest.pointB.y << "," << closest.pointB.z << "]"
-                    << ",\"fromId\":" << jsonEscapeStr(closest.idA)
-                    << ",\"toId\":" << jsonEscapeStr(closest.idB)
-                    << ",\"occurrenceA\":" << jsonEscapeStr(closest.occurrenceA)
-                    << ",\"occurrenceB\":" << jsonEscapeStr(closest.occurrenceB)
-                    << ",\"pairsChecked\":" << closestChecked
-                    << ",\"excludedPairs\":" << closestExcluded << "}"
-                    << ",\"a\":[" << (closest.pointA.x * 0.001) << "," << (closest.pointA.y * 0.001) << "," << (closest.pointA.z * 0.001) << "]"
-                    << ",\"b\":[" << (closest.pointB.x * 0.001) << "," << (closest.pointB.y * 0.001) << "," << (closest.pointB.z * 0.001) << "]";
+                reply::field(out, "distance", closest.distance);
+                reply::field(out, "distanceMm", closest.distance);
+                reply::field(out, "distanceMeters", closest.distance * 0.001);
+                reply::field(out, "closest", reply::record({{"distance", closest.distance},
+                    {"intersecting", closest.intersecting}, {"pointA", reply::xyz(closest.pointA)},
+                    {"pointB", reply::xyz(closest.pointB)}, {"fromId", closest.idA}, {"toId", closest.idB},
+                    {"occurrenceA", closest.occurrenceA}, {"occurrenceB", closest.occurrenceB},
+                    {"pairsChecked", nearest.checked}, {"excludedPairs", nearest.excluded}}));
+                reply::field(out, "a", reply::xyz(closest.pointA * 0.001));
+                reply::field(out, "b", reply::xyz(closest.pointB * 0.001));
             }
             if (wantSweep) {
-                oss << ",\"sweep\":{\"valid\":" << (swept.valid ? "true" : "false")
-                    << ",\"clear\":" << (swept.clear ? "true" : "false")
-                    << ",\"travelMin\":" << swept.travelMin
-                    << ",\"travelMax\":" << swept.travelMax
-                    << ",\"clearanceMargin\":" << swept.clearanceMargin
-                    << ",\"pairsChecked\":" << swept.pairsChecked
-                    << ",\"excludedPairs\":" << swept.excludedPairs
-                    << ",\"firstContact\":";
-                emitContact(oss, swept.firstContact);
-                oss << ",\"minClearance\":";
-                emitContact(oss, swept.minClearance);
-                oss << "}";
+                auto contact = [](const clearance::SweptContact& c) {
+                    if (!c.hit) return FrameValue{};
+                    return reply::record({{"hit", true}, {"intersecting", c.intersecting}, {"travel", c.travel},
+                        {"distance", c.distance}, {"pointA", reply::xyz(c.pointA)}, {"pointB", reply::xyz(c.pointB)},
+                        {"fromId", c.fromId}, {"toId", c.toId}, {"fromOccurrence", c.fromOccurrence},
+                        {"toOccurrence", c.toOccurrence}});
+                };
+                reply::field(out, "sweep", reply::record({{"valid", swept.valid}, {"clear", swept.clear},
+                    {"travelMin", swept.travelMin}, {"travelMax", swept.travelMax}, {"clearanceMargin", swept.clearanceMargin},
+                    {"pairsChecked", swept.pairsChecked}, {"excludedPairs", swept.excludedPairs},
+                    {"firstContact", contact(swept.firstContact)}, {"minClearance", contact(swept.minClearance)}}));
             }
-            oss << ",\"verticesA\":" << ptsA.size() << ",\"verticesB\":" << ptsB.size() << "}";
-            return {true, oss.str()};
+            reply::field(out, "verticesA", a.vertices);
+            reply::field(out, "verticesB", b.vertices);
+            return CommandResult::data(std::move(out));
         });
 
     bus.registerCommand(
@@ -880,9 +793,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             for (const auto& p : cm.positions) {
                                 const Vec3d dp = placedM.transformPoint({p.x, p.y, p.z}) * 1000.0 - rl.center;
                                 const Vec3d rad = dp - rl.axis * dot(dp, rl.axis);
-                                maxR = std::max(maxR, length(rad));
+                                maxR = std::max(maxR, std::hypot(rad.x, rad.y, rad.z));
                             }
-                            if (maxR > 0.1) rl.pitchRadius = maxR;
+                            if (maxR > 0.0) rl.pitchRadius = maxR;
                         }
                     }
                 }
@@ -913,7 +826,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 inp.rollers.push_back(std::move(rl));
             }
 
-            const auto res = belt_routing::solveBeltRoute(inp);
+            auto res = belt_routing::solveBeltRoute(inp);
             if (!res.ok) return {false, res.error.empty() ? "Belt route solve failed" : res.error};
 
             std::string createdHash, createdName, createdType;
@@ -930,7 +843,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     const bool built = (mode == "spline")
                         ? belt_routing::buildBeltPitchSplineCage(res, inp.approxAngleDeg, cage)
                         : belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
-                    if (!built) return {false, "Failed to construct belt geometry cage"};
+                    if (!built) return {false, "Belt geometry is degenerate or exceeds expansion storage"};
                     // Native SceneStore coordinates are metres (mm * 0.001)
                     rescaleSplineCage(cage, 0.001);
 
@@ -958,8 +871,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             sp.subdiv = 6u;
                             scene.setSplinePatchParams(created, sp, false);
                             if (meshes) {
-                                std::vector<u32> reb;
-                                scene.evaluateCadGenerators(*meshes, reb, scene.hostPatchEvaluator, nullptr, &jobs);
+                                scene.publishCad(*meshes, &jobs);
                             }
                         }
                         scene.refreshLastCreateUndoSnapshot(created);
@@ -971,56 +883,28 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 }
             }
 
-            auto emitV3 = [](std::ostringstream& os, const Vec3d& v) {
-                os << "[" << v.x << "," << v.y << "," << v.z << "]";
-            };
-            std::ostringstream oss;
-            oss.precision(12);
-            oss << "{\"ok\":true,\"units\":\"mm\""
-                << ",\"closed\":" << (res.closed ? "true" : "false")
-                << ",\"pitchLengthMm\":" << res.pitchLengthMm
-                << ",\"totalWrapDeg\":" << res.totalWrapDeg
-                << ",\"totalArcMm\":" << res.totalArcMm
-                << ",\"totalSpanMm\":" << res.totalSpanMm
-                << ",\"section\":{\"width\":" << res.section.width
-                << ",\"backingOffset\":" << res.section.backingOffset
-                << ",\"tipOffset\":" << res.section.tipOffset << "},\"rollers\":[";
-            for (size_t i = 0; i < res.rollers.size(); ++i) {
-                if (i > 0u) oss << ",";
-                const auto& rl = res.rollers[i];
-                oss << "{\"id\":" << jsonEscapeStr(rl.id) << ",\"center\":"; emitV3(oss, rl.center);
-                oss << ",\"axis\":"; emitV3(oss, rl.axis);
-                oss << ",\"pitchRadius\":" << rl.pitchRadius
-                    << ",\"side\":" << (rl.side == belt_routing::BeltSide::Back ? "\"back\"" : "\"tooth\"")
-                    << ",\"wrapSign\":" << rl.wrapSign
-                    << ",\"entryPoint\":"; emitV3(oss, rl.entryPoint);
-                oss << ",\"exitPoint\":"; emitV3(oss, rl.exitPoint);
-                oss << ",\"wrapAngleDeg\":" << rl.wrapAngleDeg
-                    << ",\"arcLengthMm\":" << rl.arcLengthMm << "}";
-            }
-            oss << "],\"spans\":[";
-            for (size_t i = 0; i < res.spans.size(); ++i) {
-                if (i > 0u) oss << ",";
-                const auto& sp = res.spans[i];
-                oss << "{\"fromId\":" << jsonEscapeStr(sp.fromId)
-                    << ",\"toId\":" << jsonEscapeStr(sp.toId)
-                    << ",\"startPoint\":"; emitV3(oss, sp.startPoint);
-                oss << ",\"endPoint\":"; emitV3(oss, sp.endPoint);
-                oss << ",\"direction\":"; emitV3(oss, sp.direction);
-                oss << ",\"lengthMm\":" << sp.lengthMm
-                    << ",\"twistDeg\":" << sp.twistDeg
-                    << ",\"crossed\":" << (sp.crossed ? "true" : "false") << "}";
-            }
-            oss << "],\"created\":";
-            if (!createdHash.empty()) {
-                oss << "{\"hash\":" << jsonEscapeStr(createdHash)
-                    << ",\"name\":" << jsonEscapeStr(createdName)
-                    << ",\"type\":" << jsonEscapeStr(createdType) << "}";
-            } else {
-                oss << "null";
-            }
-            oss << "}";
-            return {true, oss.str()};
+            using namespace reply;
+            Value created;
+            if (!createdHash.empty())
+                created = record({{"hash", std::move(createdHash)}, {"name", std::move(createdName)}, {"type", std::move(createdType)}});
+            auto result = CommandResult::fields({{"ok", true}, {"units", "mm"}, {"closed", res.closed},
+                {"pitchLengthMm", res.pitchLengthMm}, {"totalWrapDeg", res.totalWrapDeg},
+                {"totalArcMm", res.totalArcMm}, {"totalSpanMm", res.totalSpanMm},
+                {"section", record({{"width", res.section.width}, {"backingOffset", res.section.backingOffset},
+                    {"tipOffset", res.section.tipOffset}})}, {"rollers", array()}, {"spans", array()}, {"created", std::move(created)}});
+            auto& data = *result.value;
+            data.bind(data.root, "rollers", std::move(res.rollers), [](const auto& r, Value& row) {
+                row = record({{"id", r.id}, {"center", xyz(r.center)}, {"axis", xyz(r.axis)},
+                    {"pitchRadius", r.pitchRadius}, {"side", r.side == belt_routing::BeltSide::Back ? "back" : "tooth"},
+                    {"wrapSign", r.wrapSign}, {"entryPoint", xyz(r.entryPoint)}, {"exitPoint", xyz(r.exitPoint)},
+                    {"wrapAngleDeg", r.wrapAngleDeg}, {"arcLengthMm", r.arcLengthMm}});
+            });
+            data.bind(data.root, "spans", std::move(res.spans), [](const auto& s, Value& row) {
+                row = record({{"fromId", s.fromId}, {"toId", s.toId}, {"startPoint", xyz(s.startPoint)},
+                    {"endPoint", xyz(s.endPoint)}, {"direction", xyz(s.direction)}, {"lengthMm", s.lengthMm},
+                    {"twistDeg", s.twistDeg}, {"crossed", s.crossed}});
+            });
+            return result;
         });
 
     bus.registerCommand(
@@ -1063,16 +947,6 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 }
                 return false;
             };
-            auto isEffectivelyEnabled = [&](EntityId e) -> bool {
-                EntityId cur = e;
-                for (u32 g = 0; g < 128u && cur.isValid() && scene.isAlive(cur); ++g) {
-                    const u32 sl = scene.toDense(cur);
-                    if ((scene.flags()[sl] & kEntityEnabled) == 0u) return false;
-                    cur = scene.parentOf(cur);
-                }
-                return true;
-            };
-
             // Build reverse consumer map: contourGuid -> list of assembled consumer GUID hex strings
             std::unordered_map<Guid128, std::vector<std::string>, Guid128Hash> consumerMap;
             auto recordConsumer = [&](Guid128 targetGuid, const std::string& consumerHex) {
@@ -1081,13 +955,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             };
             for (u32 i = 0; i < scene.count(); ++i) {
                 const EntityId eid = scene.entityIds()[i];
-                if (!isEffectivelyEnabled(eid)) continue;
+                if (!scene.isSlotEnabledEffective(i)) continue;
                 const EntityKind k = scene.kinds()[i];
                 if (k == EntityKind::Instance) {
                     if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) {
                         // Chase Instance -> Instance chains
                         Guid128 target = ip->sourceGuid;
-                        for (u32 hop = 0; hop < 16u; ++hop) {
+                        for (u32 hop = 0; hop < scene.count(); ++hop) {
                             const EntityId te = scene.findByGuid(target);
                             if (!te.isValid() || !scene.isAlive(te)) break;
                             if (scene.kinds()[scene.toDense(te)] != EntityKind::Instance) break;
@@ -1105,8 +979,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 } else if (isGeneratorKind(k)) {
                     for (EntityId ch : scene.childrenOf(eid)) {
                         if (isSplineEntity(ch)) {
-                            recordConsumer(scene.guids()[scene.toDense(ch)].toHex().empty() ? Guid128{} : scene.guids()[scene.toDense(ch)],
-                                           scene.guids()[i].toHex());
+                            recordConsumer(scene.guids()[scene.toDense(ch)], scene.guids()[i].toHex());
                         }
                     }
                 }
@@ -1115,17 +988,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             // Resolve requested sheet entities (expanding Group containers into child sheet splines)
             std::vector<EntityId> sheetEntities;
             std::unordered_set<u32> seenSheets;
-            auto addSheetCandidate = [&](auto& self, EntityId e, u32 depth) -> void {
-                if (depth > 16u || !e.isValid() || !scene.isAlive(e)) return;
-                const u32 sl = scene.toDense(e);
-                const EntityKind k = scene.kinds()[sl];
-                if (k == EntityKind::Group) {
-                    for (EntityId ch : scene.childrenOf(e)) self(self, ch, depth + 1u);
-                    return;
-                }
-                if (isSplineEntity(e)) {
-                    if (seenSheets.insert(e.raw).second) sheetEntities.push_back(e);
-                }
+            const auto addSheetCandidate = [&](EntityId root) {
+                scene.visitSubtree(root, [&](EntityId e, u32 sl) {
+                    if (!seenSheets.insert(e.raw).second) return false;
+                    if (scene.kinds()[sl] == EntityKind::Group) return true;
+                    if (isSplineEntity(e)) sheetEntities.push_back(e);
+                    return false;
+                });
             };
 
             auto resolveEntityTok = [&](std::string_view tok) -> EntityId {
@@ -1144,9 +1013,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
             if (auto it = args.find("sheets"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
                 if (const auto* eid = std::get_if<EntityId>(&it->second)) {
-                    addSheetCandidate(addSheetCandidate, *eid, 0u);
+                    addSheetCandidate(*eid);
                 } else if (const auto* list = std::get_if<std::vector<EntityId>>(&it->second)) {
-                    for (EntityId e : *list) addSheetCandidate(addSheetCandidate, e, 0u);
+                    for (EntityId e : *list) addSheetCandidate(e);
                 } else if (const ValueArgument input{it->second}) {
                     const auto& j = input.value();
                     if (j.kind == FrameValue::Kind::Array) {
@@ -1154,14 +1023,14 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             if (el.kind != FrameValue::Kind::String) return {false, "sheets elements must be strings"};
                             const EntityId e = resolveEntityTok(el.strVal);
                             if (!e.isValid()) return {false, "Unknown stock sheet entity: " + el.strVal};
-                            addSheetCandidate(addSheetCandidate, e, 0u);
+                            addSheetCandidate(e);
                         }
                     } else {
                         const auto* s = input.literal();
                         if (!s) return {false, "Invalid sheets"};
                         const EntityId e = resolveEntityTok(*s);
                         if (!e.isValid()) return {false, "Unknown stock sheet entity: " + *s};
-                        addSheetCandidate(addSheetCandidate, e, 0u);
+                        addSheetCandidate(e);
                     }
                 }
             } else {
@@ -1232,119 +1101,55 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const f64 sparePct = sumSheetArea > 0.0 ? (sumSpare / sumSheetArea) * 100.0 : 0.0;
             const f64 totalPct = sumSheetArea > 0.0 ? (sumUsed / sumSheetArea) * 100.0 : 0.0;
 
-            auto emitV3 = [](std::ostringstream& os, const Vec3d& v) {
-                os << "[" << v.x << "," << v.y << "," << v.z << "]";
+            using namespace reply;
+            auto summary = record({{"sheetCount", reports.size()}, {"sheetAreaMm2", sumSheetArea},
+                {"installedAreaMm2", sumInstalled}, {"spareAreaMm2", sumSpare}, {"totalUsedAreaMm2", sumUsed},
+                {"wasteAreaMm2", sumWaste}, {"installedYieldPct", instPct}, {"spareYieldPct", sparePct},
+                {"totalYieldPct", totalPct}, {"installedCount", sumInstalledCnt}, {"spareCount", sumSpareCnt},
+                {"violationCount", sumViolations}});
+            const auto violation = [](const auto& v, const stock_audit::StockSheetReport* sheet = nullptr) {
+                auto row = object(sheet ? 12 : 10);
+                if (sheet) {
+                    field(row, "sheetId", sheet->id);
+                    field(row, "sheetName", sheet->name);
+                }
+                field(row, "kind", v.kind);
+                field(row, "idA", v.idA); field(row, "nameA", v.nameA);
+                field(row, "idB", v.idB); field(row, "nameB", v.nameB);
+                field(row, "gapMm", v.gapMm); field(row, "requiredMm", v.requiredMm);
+                field(row, "overlapping", v.overlapping);
+                field(row, "pointA", xyz(v.pointA)); field(row, "pointB", xyz(v.pointB));
+                return row;
             };
-            std::ostringstream oss;
-            oss.precision(12);
-            oss << "{\"ok\":true,\"units\":\"mm\",\"cutterAllowanceMm\":" << cutterAllow
-                << ",\"edgeAllowanceMm\":" << edgeAllow
-                << ",\"summary\":{\"sheetCount\":" << reports.size()
-                << ",\"sheetAreaMm2\":" << sumSheetArea
-                << ",\"installedAreaMm2\":" << sumInstalled
-                << ",\"spareAreaMm2\":" << sumSpare
-                << ",\"totalUsedAreaMm2\":" << sumUsed
-                << ",\"wasteAreaMm2\":" << sumWaste
-                << ",\"installedYieldPct\":" << instPct
-                << ",\"spareYieldPct\":" << sparePct
-                << ",\"totalYieldPct\":" << totalPct
-                << ",\"installedCount\":" << sumInstalledCnt
-                << ",\"spareCount\":" << sumSpareCnt
-                << ",\"violationCount\":" << sumViolations << "},\"sheets\":[";
-
-            for (size_t si = 0; si < reports.size(); ++si) {
-                if (si > 0u) oss << ",";
-                const auto& r = reports[si];
-                oss << "{\"id\":" << jsonEscapeStr(r.id)
-                    << ",\"name\":" << jsonEscapeStr(r.name)
-                    << ",\"sheetAreaMm2\":" << r.sheetAreaMm2
-                    << ",\"sheetWidthMm\":" << r.sheetWidthMm
-                    << ",\"sheetHeightMm\":" << r.sheetHeightMm
-                    << ",\"installedAreaMm2\":" << r.installedAreaMm2
-                    << ",\"spareAreaMm2\":" << r.spareAreaMm2
-                    << ",\"totalUsedAreaMm2\":" << r.totalUsedAreaMm2
-                    << ",\"wasteAreaMm2\":" << r.wasteAreaMm2
-                    << ",\"installedYieldPct\":" << r.installedYieldPct
-                    << ",\"spareYieldPct\":" << r.spareYieldPct
-                    << ",\"totalYieldPct\":" << r.totalYieldPct
-                    << ",\"installedCount\":" << r.installedCount
-                    << ",\"spareCount\":" << r.spareCount
-                    << ",\"minContourGapMm\":" << r.minContourGapMm
-                    << ",\"contours\":[";
-                for (size_t ci = 0; ci < r.contours.size(); ++ci) {
-                    if (ci > 0u) oss << ",";
-                    const auto& c = r.contours[ci];
-                    oss << "{\"id\":" << jsonEscapeStr(c.id)
-                        << ",\"name\":" << jsonEscapeStr(c.name)
-                        << ",\"areaMm2\":" << c.areaMm2
-                        << ",\"perimeterMm\":" << c.perimeterMm
-                        << ",\"widthMm\":" << c.widthMm
-                        << ",\"heightMm\":" << c.heightMm
-                        << ",\"minGapToPeerMm\":" << c.minGapToPeerMm
-                        << ",\"minGapToEdgeMm\":" << c.minGapToEdgeMm
-                        << ",\"consumed\":" << (c.consumed ? "true" : "false")
-                        << ",\"spare\":" << (c.spare ? "true" : "false")
-                        << ",\"outOfBounds\":" << (c.outOfBounds ? "true" : "false")
-                        << ",\"consumerCount\":" << c.consumerCount
-                        << ",\"consumerIds\":[";
-                    for (size_t k = 0; k < c.consumerIds.size(); ++k) {
-                        if (k > 0u) oss << ",";
-                        oss << jsonEscapeStr(c.consumerIds[k]);
-                    }
-                    oss << "]}";
-                }
-                oss << "],\"clearanceViolations\":[";
-                for (size_t vi = 0; vi < r.clearanceViolations.size(); ++vi) {
-                    if (vi > 0u) oss << ",";
-                    const auto& v = r.clearanceViolations[vi];
-                    oss << "{\"kind\":" << jsonEscapeStr(v.kind)
-                        << ",\"idA\":" << jsonEscapeStr(v.idA) << ",\"nameA\":" << jsonEscapeStr(v.nameA)
-                        << ",\"idB\":" << jsonEscapeStr(v.idB) << ",\"nameB\":" << jsonEscapeStr(v.nameB)
-                        << ",\"gapMm\":" << v.gapMm << ",\"requiredMm\":" << v.requiredMm
-                        << ",\"overlapping\":" << (v.overlapping ? "true" : "false")
-                        << ",\"pointA\":"; emitV3(oss, v.pointA);
-                    oss << ",\"pointB\":"; emitV3(oss, v.pointB);
-                    oss << "}";
-                }
-                oss << "]}";
-            }
-
-            oss << "],\"spares\":[";
-            bool firstSpare = true;
+            auto spares = array(sumSpareCnt), violations = array(sumViolations);
             for (const auto& r : reports) {
-                for (const auto& c : r.contours) {
-                    if (!c.spare) continue;
-                    if (!firstSpare) oss << ",";
-                    firstSpare = false;
-                    oss << "{\"sheetId\":" << jsonEscapeStr(r.id)
-                        << ",\"sheetName\":" << jsonEscapeStr(r.name)
-                        << ",\"id\":" << jsonEscapeStr(c.id)
-                        << ",\"name\":" << jsonEscapeStr(c.name)
-                        << ",\"areaMm2\":" << c.areaMm2
-                        << ",\"widthMm\":" << c.widthMm
-                        << ",\"heightMm\":" << c.heightMm << "}";
-                }
+                for (const auto& c : r.contours) if (c.spare)
+                    item(spares, record({{"sheetId", r.id}, {"sheetName", r.name}, {"id", c.id}, {"name", c.name},
+                        {"areaMm2", c.areaMm2}, {"widthMm", c.widthMm}, {"heightMm", c.heightMm}}));
+                for (const auto& v : r.clearanceViolations) item(violations, violation(v, &r));
             }
-            oss << "],\"clearanceViolations\":[";
-            bool firstViol = true;
-            for (const auto& r : reports) {
-                for (const auto& v : r.clearanceViolations) {
-                    if (!firstViol) oss << ",";
-                    firstViol = false;
-                    oss << "{\"sheetId\":" << jsonEscapeStr(r.id)
-                        << ",\"sheetName\":" << jsonEscapeStr(r.name)
-                        << ",\"kind\":" << jsonEscapeStr(v.kind)
-                        << ",\"idA\":" << jsonEscapeStr(v.idA) << ",\"nameA\":" << jsonEscapeStr(v.nameA)
-                        << ",\"idB\":" << jsonEscapeStr(v.idB) << ",\"nameB\":" << jsonEscapeStr(v.nameB)
-                        << ",\"gapMm\":" << v.gapMm << ",\"requiredMm\":" << v.requiredMm
-                        << ",\"overlapping\":" << (v.overlapping ? "true" : "false")
-                        << ",\"pointA\":"; emitV3(oss, v.pointA);
-                    oss << ",\"pointB\":"; emitV3(oss, v.pointB);
-                    oss << "}";
-                }
-            }
-            oss << "]}";
-            return {true, oss.str()};
+            auto result = CommandResult::fields({{"ok", true}, {"units", "mm"}, {"cutterAllowanceMm", cutterAllow},
+                {"edgeAllowanceMm", edgeAllow}, {"summary", std::move(summary)}, {"sheets", array()},
+                {"spares", std::move(spares)}, {"clearanceViolations", std::move(violations)}});
+            result.value->bind(result.value->root, "sheets", std::move(reports), [violation](const auto& r, Value& row) {
+                auto contours = array(r.contours.size()), errors = array(r.clearanceViolations.size());
+                for (const auto& c : r.contours)
+                    item(contours, record({{"id", c.id}, {"name", c.name}, {"areaMm2", c.areaMm2},
+                        {"perimeterMm", c.perimeterMm}, {"widthMm", c.widthMm}, {"heightMm", c.heightMm},
+                        {"minGapToPeerMm", c.minGapToPeerMm}, {"minGapToEdgeMm", c.minGapToEdgeMm},
+                        {"consumed", c.consumed}, {"spare", c.spare}, {"outOfBounds", c.outOfBounds},
+                        {"consumerCount", c.consumerCount}, {"consumerIds", list(c.consumerIds)}}));
+                for (const auto& v : r.clearanceViolations) item(errors, violation(v));
+                row = record({{"id", r.id}, {"name", r.name}, {"sheetAreaMm2", r.sheetAreaMm2},
+                    {"sheetWidthMm", r.sheetWidthMm}, {"sheetHeightMm", r.sheetHeightMm},
+                    {"installedAreaMm2", r.installedAreaMm2}, {"spareAreaMm2", r.spareAreaMm2},
+                    {"totalUsedAreaMm2", r.totalUsedAreaMm2}, {"wasteAreaMm2", r.wasteAreaMm2},
+                    {"installedYieldPct", r.installedYieldPct}, {"spareYieldPct", r.spareYieldPct},
+                    {"totalYieldPct", r.totalYieldPct}, {"installedCount", r.installedCount}, {"spareCount", r.spareCount},
+                    {"minContourGapMm", r.minContourGapMm}, {"contours", std::move(contours)},
+                    {"clearanceViolations", std::move(errors)}});
+            });
+            return result;
         });
 
     bus.registerCommand(
@@ -1353,13 +1158,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const EntityId eid = *CommandBus::getArg<EntityId>(args, "id");
             if (!eid.isValid() || !scene.isAlive(eid) || !meshes) return {false, "Entity not alive"};
-            if (!scene.ensureFullPatchMeshes(*meshes, eid)) return {false, "Cannot resolve full patch detail"};
-            const u32 mi = scene.meshIndices()[scene.toDense(eid)];
-            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
-
-            const CanonicalMesh& cm = (*meshes)[mi];
-            u64 totalVerts = cm.positions.size(), totalTris = cm.indices.size() / 3u;
-            u64 invalidNormals = 0, hardEdges = 0, softEdges = 0, aliasMismatches = 0;
+            const auto* mesh = inspectionMesh(scene, *meshes, eid);
+            if (!mesh) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
+            const CanonicalMesh& cm = *mesh;
+            u64 invalidNormals = 0;
             std::vector<std::array<f32, 3>> samples;
 
             bool hasRequestedCorners = false;
@@ -1398,54 +1200,25 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     }
                 }
             }
-            const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
-            const u64 totalLogical = topo.logicalVertexCount();
-            const size_t tc = cm.indices.size() / 3u;
-            std::vector<Vec3f> faceN(tc, {0, 1, 0});
-            for (size_t t = 0; t < tc; ++t) {
-                const Vec3f& a = cm.positions[cm.indices[t * 3 + 0]];
-                const Vec3f& b = cm.positions[cm.indices[t * 3 + 1]];
-                const Vec3f& c = cm.positions[cm.indices[t * 3 + 2]];
-                const Vec3f fn = cross(b - a, c - a);
-                const f32 l = length(fn);
-                if (l > 1e-12f) faceN[t] = fn * (1.0f / l);
-            }
-            for (size_t ei = 0; ei < topo.uniqueEdges.size(); ++ei) {
-                const auto& inc = topo.edgeIncidentTris[ei];
-                if (inc.size() < 2u) continue;
-                const f64 d = std::clamp(static_cast<f64>(dot(faceN[inc[0]], faceN[inc[1]])), -1.0, 1.0);
-                const f64 deg = std::acos(d) * (180.0 / kPiD);
-                if (deg > static_cast<f64>(cm.creaseAngleDeg)) {
-                    ++hardEdges;
-                    if (deg > static_cast<f64>(cm.creaseAngleDeg) + 1.0 && !cm.normals.empty()) {
-                        const u32 t0 = inc[0], t1 = inc[1];
-                        u32 sharedSameAlias = 0;
-                        for (u32 c0 = 0; c0 < 3; ++c0)
-                            for (u32 c1 = 0; c1 < 3; ++c1)
-                                if (cm.indices[t0 * 3 + c0] == cm.indices[t1 * 3 + c1]) ++sharedSameAlias;
-                        if (sharedSameAlias >= 2u) ++aliasMismatches;
-                    }
-                } else {
-                    ++softEdges;
-                }
-            }
-            const bool ok = (invalidNormals == 0u);
-            std::ostringstream oss;
-            oss << "{\"meshes\":1"
-                << ",\"vertices\":" << totalVerts
-                << ",\"logicalVertices\":" << totalLogical
-                << ",\"triangles\":" << totalTris
-                << ",\"hardEdges\":" << hardEdges
-                << ",\"softEdges\":" << softEdges
-                << ",\"aliasMismatches\":" << aliasMismatches
-                << ",\"invalidNormals\":" << invalidNormals
-                << ",\"cornerSamples\":[";
-            for (size_t i = 0; i < samples.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << "[" << samples[i][0] << "," << samples[i][1] << "," << samples[i][2] << "]";
-            }
-            oss << "],\"ok\":" << (ok ? "true" : "false") << "}";
-            return {ok, oss.str(), eid};
+            const auto t = geometry::inspectTopology(cm.positions, cm.indices, cm.creaseAngleDeg, cm.patchHardEdges, false);
+            using namespace reply;
+            auto result = CommandResult::data(object(10), eid);
+            auto& root = result.value->root;
+            field(root, "meshes", 1);
+            field(root, "vertices", cm.positions.size());
+            field(root, "logicalVertices", cm.hasSourceRows() ? cm.sourceRows.count : t.uniqueVertices);
+            field(root, "triangles", cm.indices.size() / 3);
+            field(root, "hardEdges", t.hard);
+            field(root, "softEdges", t.soft);
+            field(root, "aliasMismatches", t.aliasMismatches);
+            field(root, "invalidNormals", invalidNormals);
+            field(root, "cornerSamples", array());
+            field(root, "ok", invalidNormals == 0);
+            result.value->bind(root, "cornerSamples", std::move(samples), [](auto v, Value& row) {
+                tuple(row, v[0], v[1], v[2]);
+            });
+            if (invalidNormals) return {false, "Invalid mesh normals"};
+            return result;
         });
 
     bus.registerCommand(
@@ -1457,34 +1230,19 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             u32 transparent = 0;
             for (const auto& m : scene.materials()) if (m.opac > 0.5) ++transparent;
             const u32 mid = scene.materialIds()[scene.toDense(id)];
-            std::ostringstream oss;
-            oss << "{\"id\":" << id.raw
-                << ",\"materialId\":" << (mid == kInvalidU32 ? -1 : static_cast<i64>(mid))
-                << ",\"materials\":" << scene.materials().size()
-                << ",\"transparentMaterials\":" << transparent
-                << ",\"textureAssets\":" << scene.textureAssets().size()
-                << ",\"shadingMode\":" << static_cast<u32>(scene.savedShadingMode())
-                << ",\"displayUnit\":" << static_cast<u32>(scene.savedDisplayUnit()) << "}";
-            return {true, oss.str(), id};
+            return CommandResult::fields({{"id", id.raw}, {"materialId", mid == kInvalidU32 ? -1 : static_cast<i64>(mid)},
+                {"materials", scene.materials().size()}, {"transparentMaterials", transparent},
+                {"textureAssets", scene.textureAssets().size()}, {"shadingMode", static_cast<u32>(scene.savedShadingMode())},
+                {"displayUnit", static_cast<u32>(scene.savedDisplayUnit())}}, id);
         });
 
     bus.registerCommand(
         {"diagnostics.frame", "Report live scene/frame counters, history memory, and Floating Origin",
          {{"frames", ArgType::Int, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
-            const auto* nFramesP = CommandBus::getArg<i64>(args, "frames");
-            const i64 nFrames = nFramesP ? std::clamp<i64>(*nFramesP, 1, 64) : 1;
-            static u64 sCpuFrameSeq = 1u;
-            CommandResult r = sceneDiagnostics(scene);
-            if (!r.ok || r.message.empty() || r.message.back() != '}') return r;
-            std::ostringstream oss;
-            oss << r.message.substr(0, r.message.size() - 1u) << ",\"frames\":[";
-            for (i64 fi = 0; fi < nFrames; ++fi) {
-                if (fi > 0) oss << ",";
-                oss << "{\"id\":" << (sCpuFrameSeq++) << ",\"cpuMs\":0.1,\"gpuMs\":0.0}";
-            }
-            oss << "]}";
-            r.message = oss.str();
+        [&scene](const CommandArgs&) -> CommandResult {
+            // Only a rendering host can publish measured frames.
+            auto r = sceneDiagnostics(scene);
+            reply::field(r.value->root, "frames", reply::array());
             return r;
         });
 
@@ -1493,11 +1251,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         [&scene](const CommandArgs&) -> CommandResult {
             u32 errs = 0;
             for (u32 i = 0; i < scene.count(); ++i) if (scene.entityError(scene.entityIds()[i])) ++errs;
-            std::ostringstream oss;
-            oss << "{\"entities\":" << scene.count()
-                << ",\"unknownHashRecords\":" << scene.unknownHashRecords().size()
-                << ",\"entityErrors\":" << errs << "}";
-            return {true, oss.str()};
+            return CommandResult::fields({{"entities", scene.count()}, {"unknownHashRecords", scene.unknownHashRecords().size()},
+                {"entityErrors", errs}});
         });
 
     bus.registerCommand(
@@ -1522,20 +1277,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 ? extractCanonicalLogicalMesh(cm, posMm, logIdx, allFinite, indicesValid)
                 : countCanonicalLogicalVertices(cm);
 
-            std::ostringstream oss;
-            oss.precision(std::numeric_limits<f64>::max_digits10);
             const Vec3d originMm = cm.localOrigin * 1000.0;
-            oss << "{\"id\":" << jsonEscapeStr(scene.guids()[sl].toHex())
-                << ",\"vertices\":" << vc
-                << ",\"vertexCount\":" << vc
-                << ",\"triangles\":" << tc
-                << ",\"triangleCount\":" << tc
-                << ",\"bounds\":{\"min\":[" << (static_cast<f64>(cm.bounds.min.x) * 1000.0 + originMm.x)
-                << "," << (static_cast<f64>(cm.bounds.min.y) * 1000.0 + originMm.y)
-                << "," << (static_cast<f64>(cm.bounds.min.z) * 1000.0 + originMm.z) << "]"
-                << ",\"max\":[" << (static_cast<f64>(cm.bounds.max.x) * 1000.0 + originMm.x)
-                << "," << (static_cast<f64>(cm.bounds.max.y) * 1000.0 + originMm.y)
-                << "," << (static_cast<f64>(cm.bounds.max.z) * 1000.0 + originMm.z) << "]}";
+            const auto world = [originMm](Vec3f v) {
+                return reply::xyz(Vec3d{v.x, v.y, v.z} * 1000.0 + originMm);
+            };
+            auto result = CommandResult::fields({{"id", scene.guids()[sl].toHex()},
+                {"vertices", vc}, {"vertexCount", vc}, {"triangles", tc}, {"triangleCount", tc},
+                {"bounds", reply::record({{"min", world(cm.bounds.min)}, {"max", world(cm.bounds.max)}})}}, id);
             if (wantGeom) {
                 f64 signedVolMm3 = 0.0;
                 if (allFinite && indicesValid && tc > 0 && vc > 0) {
@@ -1550,23 +1298,21 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         signedVolMm3 += dot(a, cross(b, c)) / 6.0;
                     }
                 }
-                const std::string pSha = sha256Hex(reinterpret_cast<const u8*>(posMm.data()), posMm.size() * sizeof(f32));
-                const std::string iSha = sha256Hex(reinterpret_cast<const u8*>(logIdx.data()), logIdx.size() * sizeof(u32));
-                oss << ",\"finite\":" << (allFinite ? "true" : "false")
-                    << ",\"indicesValid\":" << (indicesValid ? "true" : "false")
-                    << ",\"signedVolume\":" << signedVolMm3
-                    << ",\"positionsSHA256\":" << jsonEscapeStr(pSha)
-                    << ",\"indicesSHA256\":" << jsonEscapeStr(iSha);
+                auto& root = result.value->root;
+                reply::field(root, "finite", allFinite);
+                reply::field(root, "indicesValid", indicesValid);
+                reply::field(root, "signedVolume", signedVolMm3);
+                reply::field(root, "positionsSHA256", sha256Hex(reinterpret_cast<const u8*>(posMm.data()), posMm.size() * sizeof(f32)));
+                reply::field(root, "indicesSHA256", sha256Hex(reinterpret_cast<const u8*>(logIdx.data()), logIdx.size() * sizeof(u32)));
             }
-            oss << "}";
-            return {true, oss.str(), id};
+            return result;
         });
 
     bus.registerCommand(
         {"diagnostics.pixels", "Report viewport pixel statistics at requested points (host GPU-backed in GUI)",
          {{"points", ArgType::Any, true}, {"presentation", ArgType::Bool, false}}},
         [](const CommandArgs&) -> CommandResult {
-            return {true, "{\"available\":true,\"pixels\":[],\"nonBackgroundPixels\":0}"};
+            return CommandResult::fields({{"available", false}, {"pixels", reply::array()}, {"nonBackgroundPixels", 0}});
         });
 
     bus.registerCommand(
@@ -1576,11 +1322,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const auto* requested = CommandBus::getArg<i64>(args, "limit");
-            const i64 limit = requested ? *requested : 64;
+            const i64 limit = requested ? *requested : INT64_MAX;
             const auto* start = CommandBus::getArg<i64>(args, "offset");
             const i64 offset = start ? *start : 0;
-            if (offset < 0 || offset > UINT32_MAX) return {false, "Replica offset is outside the placement range"};
-            if (limit < 0 || limit > 1000) return {false, "Replica limit must be in 0..1000"};
+            if (offset < 0 || limit < 0) return {false, "Replica offset and limit must be nonnegative"};
             std::vector<EvaluatedOccurrence> allOccs;
             const EntityKind gk = scene.kinds()[scene.toDense(id)];
             std::string genErr;
@@ -1597,35 +1342,29 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 scene.collectEvaluatedOccurrences(allOccs, true);
             }
             const Mat4d inverse = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(id)]);
-            std::ostringstream oss;
-            oss.precision(17);
-            auto matrix = [&](const Mat4d& m) {
-                oss << '[';
-                for (int i = 0; i < 16; ++i) {
-                    if (i) oss << ',';
-                    oss << (i >= 12 && i < 15 ? m.m[i] * 1000.0 : m.m[i]);
-                }
-                oss << ']';
-            };
-            u32 scopedCount = 0, mirrored = 0, copies = 0;
-            oss << "{\"id\":\"" << scene.guids()[scene.toDense(id)].toHex() << "\",\"copies\":[";
+            struct Copy { Guid128 source; Mat4d world; };
+            std::vector<Copy> selected;
+            size_t scopedCount = 0, mirrored = 0, copies = 0;
             for (const auto& o : allOccs) {
                 if (o.ownerId != id && !scene.isAncestorOf(id, o.ownerId)) continue;
                 ++scopedCount;
                 if (o.world.determinant3x3() < 0.0) ++mirrored;
                 if (o.ownerId != id || o.sourceId == id) continue;
-                ++copies;
-                if (copies <= offset || copies > offset + limit) continue;
-                if (copies != offset + 1) oss << ',';
-                oss << "{\"source\":\"" << scene.guids()[scene.toDense(o.sourceId)].toHex() << "\",\"matrix\":";
-                matrix(Mat4d::mulAffine(inverse, o.world));
-                oss << ",\"worldMatrix\":";
-                matrix(o.world);
-                oss << '}';
+                if (copies++ < static_cast<size_t>(offset) || selected.size() >= static_cast<size_t>(limit)) continue;
+                selected.push_back({scene.guids()[scene.toDense(o.sourceId)], o.world});
             }
-            oss << "],\"count\":" << copies << ",\"occurrences\":" << scopedCount << ",\"mirrored\":" << mirrored
-                << ",\"hasActiveGenerators\":" << (scene.hasActiveGenerators() ? "true" : "false") << "}";
-            return {true, oss.str(), id};
+            auto result = CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()}, {"copies", reply::array()},
+                {"count", copies}, {"occurrences", scopedCount}, {"mirrored", mirrored},
+                {"hasActiveGenerators", scene.hasActiveGenerators()}}, id);
+            result.value->bind(result.value->root, "copies", std::move(selected), [inverse](const Copy& copy, auto& row) {
+                const auto mm = [](Mat4d m) {
+                    for (int i = 12; i < 15; ++i) m.m[i] *= 1000.0;
+                    return reply::matrix(m, 4);
+                };
+                row = reply::record({{"source", copy.source.toHex()}, {"matrix", mm(Mat4d::mulAffine(inverse, copy.world))},
+                    {"worldMatrix", mm(copy.world)}});
+            });
+            return result;
         });
 
     bus.registerCommand(
@@ -1671,7 +1410,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     }
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
-                    const f32 radMeters = static_cast<f32>(state->softSelRadius * 0.001);
+                    const f64 radMeters = state->softSelRadius * 0.001;
                     const Mat4d worldM = scene.worldTransforms()[scene.toDense(id)];
                     const std::vector<f32> allWeights = mesh_edit::computeSoftSelectionWeights(topo, seeds, radMeters, &worldM);
                     for (f32 w : allWeights) if (w > 0.0f) ++influenced;
@@ -1679,20 +1418,12 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     for (u32 vi : reqVerts) outWeights.push_back(vi < allWeights.size() ? allWeights[vi] : 0.0f);
                 }
             }
-            std::ostringstream oss;
-            oss.precision(9);
-            oss << "{\"id\":" << jsonEscapeStr(scene.guids()[scene.toDense(id)].toHex())
-                << ",\"enabled\":" << (state->softSelEnabled ? "true" : "false")
-                << ",\"influenced\":" << influenced
-                << ",\"radius\":" << state->softSelRadius
-                << ",\"falloff\":" << jsonEscapeStr(state->softSelFalloff)
-                << ",\"weights\":[";
-            for (size_t i = 0; i < outWeights.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << outWeights[i];
-            }
-            oss << "]}";
-            return {true, oss.str(), id};
+            auto result = CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()},
+                {"enabled", state->softSelEnabled}, {"influenced", influenced}, {"radius", state->softSelRadius},
+                {"falloff", state->softSelFalloff}, {"weights", reply::array()}}, id);
+            result.value->bind(result.value->root, "weights", std::move(outWeights),
+                [](f32 weight, auto& target) { reply::assign(target, weight); });
+            return result;
         });
 
     // =========================================================================
@@ -1711,8 +1442,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         return CommandResult::data(std::move(data));
     };
     auto writeDoc = [&scene, readDoc](std::string text, bool created = false) -> CommandResult {
-        if (SceneDocStore::utf16CodeUnitCount(text) > SceneDocStore::kMaxUtf16CodeUnits)
-            return {false, "Documentation exceeds 1048576 UTF-16 code unit limit", {}, "INVALID_ARGUMENT"};
+        if (!SceneDocStore::fits(text))
+            return {false, "Documentation offset exceeds uint32", {}, "INVALID_ARGUMENT"};
         if (SceneDocStore::isWhitespaceOnly(text)) text.clear();
         auto& doc = scene.documentation();
         if (text != doc.text()) {
@@ -1792,7 +1523,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 : doc::replacement(cur, static_cast<u32>(start), static_cast<u32>(end),
                                    hash::utf16Units(expected), SceneDocStore::utf16CodeUnitCount(added));
             if (status == doc::Edit::TooLong)
-                return {false, "Documentation exceeds 1048576 UTF-16 code unit limit", {}, "INVALID_ARGUMENT"};
+                return {false, "Documentation offset exceeds uint32", {}, "INVALID_ARGUMENT"};
             if (status != doc::Edit::Ok)
                 return {false, "Documentation replacement precondition failed", {}, "CONFLICT"};
             const auto units = hash::utf16Units(added);
@@ -1803,25 +1534,26 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         });
 
     bus.registerCommand(
-        {"docs.search", "Search literal text in Scene Documentation; at most 1000 matches",
+        {"docs.search", "Search literal text in Scene Documentation",
          {{"query", ArgType::String, true}}},
         [&scene, docVersionStr](const CommandArgs& args) -> CommandResult {
             const std::string& q = *CommandBus::getArg<std::string>(args, "query");
             if (q.empty()) return {false, "Search query must not be empty"};
-            const size_t width = SceneDocStore::utf16CodeUnitCount(q);
-            if (width > SceneDocStore::kMaxUtf16CodeUnits)
-                return {false, "Search query exceeds 1048576 UTF-16 code unit limit", {}, "INVALID_ARGUMENT"};
-            const auto matches = doc::search(hash::utf16Units(scene.documentation().text()), hash::utf16Units(q));
+            auto query = hash::utf16Units(q);
+            auto matches = doc::search(hash::utf16Units(scene.documentation().text()), query);
             auto data = reply::object(3);
             reply::field(data, "version", docVersionStr());
-            auto& rows = reply::field(data, "matches", reply::array(matches.starts.size()));
-            for (const u32 at : matches.starts) {
-                auto& row = reply::item(rows, reply::object(2));
-                reply::field(row, "start", at);
-                reply::field(row, "end", at + width);
-            }
-            reply::field(data, "truncated", matches.truncated);
-            return CommandResult::data(std::move(data));
+            reply::field(data, "matches", reply::array());
+            reply::field(data, "truncated", false);
+            auto result = CommandResult::data(std::move(data));
+            result.value->bind(result.value->root, "matches", std::move(matches),
+                [width = query.size()](u32 at, FrameValue& row) {
+                    row.kind = FrameValue::Kind::Object;
+                    row.objectVal.clear();
+                    reply::field(row, "start", at);
+                    reply::field(row, "end", at + width);
+                });
+            return result;
         });
 
     bus.registerCommand(
@@ -1838,7 +1570,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"plugins.list", "List discovered and registered Frame plugins", {}},
         [state](const CommandArgs&) -> CommandResult {
-            return {true, state->plugins->serializeListJson(false)};
+            return CommandResult::data(state->plugins->listValue(false));
         });
 
     bus.registerCommand(
@@ -1847,7 +1579,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         [state](const CommandArgs& args) -> CommandResult {
             const std::string& pid = *CommandBus::getArg<std::string>(args, "plugin");
             if (!state->plugins->find(pid)) return {false, "Plugin not found: " + pid};
-            return {true, state->plugins->serializeDescribeJson(pid)};
+            return CommandResult::data(state->plugins->describeValue(pid));
         });
 
     bus.registerCommand(
@@ -1863,9 +1595,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (type.empty() || std::find(manifest->objects.begin(), manifest->objects.end(), type) == manifest->objects.end()) {
                 return {false, "Undeclared plugin object type: " + type};
             }
-            FrameValue parsed{};
-            if (!decodeArgumentText(manifest->rawJson, parsed)) return {false, "Plugin manifest metadata is unavailable"};
-            const FrameValue* definitions = parsed.findKey("objects");
+            const FrameValue* definitions = manifest->metadata.findKey("objects");
             const FrameValue* definition = nullptr;
             if (definitions && definitions->kind == FrameValue::Kind::Array) {
                 for (const auto& candidate : definitions->arrayVal) {
@@ -1925,8 +1655,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 self.selectSingle(restored);
             };
             scene.commitHistory(HistoryEntry{"Create Plugin Authoring", {std::move(operation)}});
-            return {true, "{\"plugin\":" + jsonEscapeStr(pid) + ",\"type\":" + jsonEscapeStr(type) +
-                          ",\"id\":" + jsonEscapeStr(snapshot.guid.toHex()) + ",\"runtime\":\"unavailable\",\"authoringOnly\":true}", id};
+            return CommandResult::fields({{"plugin", pid}, {"type", type}, {"id", snapshot.guid.toHex()},
+                {"runtime", "unavailable"}, {"authoringOnly", true}}, id);
         });
 
     bus.registerCommand(
@@ -1968,11 +1698,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             if (!declared->nativeHostDiagnostic)
                 return {false, "Plugin command is unavailable: '" + pid + "." + operation + "' has no registered native handler"};
-            std::string status = "{\"plugin\":" + jsonEscapeStr(pid) +
-                ",\"runtime\":\"unavailable\",\"available\":false,"
-                "\"reason\":\"JavaScript plugin activation is not available in the native host\"";
-            if (owner) status += ",\"owner\":" + jsonEscapeStr(token) + ",\"type\":" + jsonEscapeStr(owner->findKey("type")->strVal);
-            return {true, status + '}'};
+            auto status = CommandResult::fields({{"plugin", pid}, {"runtime", "unavailable"}, {"available", false},
+                {"reason", "JavaScript plugin activation is not available in the native host"}});
+            if (owner) {
+                reply::field(status.value->root, "owner", token);
+                reply::field(status.value->root, "type", owner->findKey("type")->strVal);
+            }
+            return status;
         });
 }
 

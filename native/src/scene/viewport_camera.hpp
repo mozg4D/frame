@@ -95,7 +95,7 @@ public:
     f64  rollRad() const { return roll_; }
     void setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight);
     void setOrthoCenterAndHalfHeightMm(Vec3d targetMm, f64 halfHeightMm);
-    void setFovDeg(f64 deg) { fovYRad_ = std::clamp(deg, 10.0, 120.0) * (kPiD / 180.0); }
+    void setFovDeg(f64 deg) { if (validFovDeg(deg)) fovYRad_ = deg * (kPiD / 180.0); }
     static bool applyHashOrthoView(std::span<const f64> vals, u32 webViewIdx, ViewportCamera& dst);
     void orbit(f64 deltaYawRad, f64 deltaPitchRad);
     // First-person look-around: rotates view direction while keeping camera eye position fixed (Left+Right drag).
@@ -194,6 +194,9 @@ public:
     f64  worldPerPixelAt(Vec3d worldPos, u32 viewH) const;
 
 private:
+    bool setScale(f64 distance, f64 halfHeight);
+    bool setDistance(f64 value) { return setScale(value, value * std::tan(fovYRad_ * 0.5)); }
+    bool setHalfHeight(f64 value) { return setScale(value / std::tan(fovYRad_ * 0.5), value); }
     void recomputePose();
     void extractFrustumPlanes();
 

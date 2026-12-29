@@ -3,6 +3,7 @@
 // Small representation projections below count actual arrays/counters; exact
 // public response-shape conformance has separate, strict cases.
 import {duplicateCases} from './scene-duplicate-explicit.mjs';
+import {buildSkinnedBendGLB} from './scenes/skinned-bend.mjs';
 
 export const SHARED_PRIMITIVES=['square','circle','polyhedron','text','helix','gear','pulley','cube','cylinder','tube','sphere','capsule','nut','washer','bolt'];
 export const SHARED_SHADING=['solid','wireframe','solid-wire','isoparms','solid-isoparms','off','render','render-wire','render-isoparms'];
@@ -25,7 +26,7 @@ function semanticObjects(scene){
 }
 function errorInfo(error){return {message:error?.message||String(error),code:error?.code,stack:error?.stack};}
 
-export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=async()=>{},filter='',schemaChecks=true,nativeExtensions=false}={}){
+export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=async()=>{},filter='',schemaChecks=true,nativeExtensions=false,managedPrograms=false}={}){
   await api.ready;
   const cases=[],results=[],commandEvidence={},started=performance.now();
   let current=null;
@@ -84,6 +85,273 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     }
   };
 
+  add('cad/expanded-profiles','primitives',async()=>{
+    const profiles=[];
+    for(const [type,key,value,extra] of [
+      ['polyhedron','faces',719,{}],['helix','turns',257.25,{pitch:.0001}],
+      ['gear','teeth',513,{module:1003}],['pulley','teeth',515,{profile:'H5M'}]
+    ]){
+      const n=await create(type,'Expanded '+type);
+      const params={[key]:value,...extra};
+      await call('scene.update',{id:n.hash,params});
+      const before=await object(n.hash);
+      check(type+' accepts authored controls',Object.entries(params).every(([k,v])=>before.params[k]===v),before.params);
+      const cage=await call('spline.inspect',{id:n.hash});
+      const count=cage.data?Object.keys(cage.data.segments).length:cage.segments;
+      check(type+' builds the requested shape',type==='polyhedron'?count===719:type==='helix'?count===1029:count>=value*5,count);
+      await rejected('scene.update',{id:n.hash,params:{[key]:1e100}});
+      if(key!=='turns')await rejected('scene.update',{id:n.hash,params:{[key]:value+.25}});
+      check(type+' keeps its last valid controls',(await object(n.hash)).params[key]===value);
+      await history('undo');
+      check(type+' rejected edits do not consume Undo',(await object(n.hash)).params[key]!==value);
+      await history('redo');
+      profiles.push([n.hash,params]);
+    }
+    await roundtrip();
+    for(const [hash,params] of profiles){
+      const after=await object(hash);
+      check('HASH restores expanded profile controls',Object.entries(params).every(([k,v])=>after.params[k]===v),after.params);
+    }
+  });
+
+  add('cad/expanded-organic','generators',async()=>{
+    const source=await create('square','Patch square');
+    const {hash:id}=await create('spline_patch','Organic grid',{inputs:[source.hash],
+      params:{mode:'organic',subdivision:257,'auto lod':false}});
+    const verify=async n=>{
+      const {params}=await object(id);
+      const mesh=await call('mesh.inspect',{id,vertices:[0],faces:[0]});
+      check('Organic keeps authored resolution and exact triangles',
+        params.subdivision===n&&params.mode==='organic'&&triangles(mesh)===2*n*n,[params,triangles(mesh)]);
+    };
+    await verify(257);
+    await call('scene.update',{id,params:{subdivision:259}});
+    await verify(259);
+    await rejected('scene.update',{id,name:'Rejected',params:{subdivision:0xffffffff}});
+    check('insufficient capacity leaves the object unchanged',(await object(id)).name==='Organic grid');
+    await history('undo');await verify(257);
+    await history('redo');await roundtrip();await verify(259);
+  });
+
+  add('cad/expanded-distances','primitives',async()=>{
+    const radius=1000000001, span=radius*5;
+    const section={width:1000001,backingOffset:1000002,tipOffset:1000003};
+    const rollers=[0,span].map(x=>({center:[x,0,0],pitchRadius:radius}));
+    const route=await call('belt.route',{rollers,closed:true,section,approxAngleDeg:90});
+    check('route length uses the full radii',closeNumber(route.pitchLengthMm/radius,10+2*Math.PI,1e-10));
+    check('belt section keeps authored dimensions',Object.entries(section).every(([k,v])=>route.section[k]===v),route.section);
+    const open={rollers:[],startAttachment:[0,0,0],endAttachment:[100,0,0]};
+    const fine=await call('belt.route',{...open,section:{width:.001}});
+    check('fine section width is preserved',fine.section.width===.001);
+    const before=await snapshot();
+    await rejected('belt.route',{...open,initialTwistDeg:1e100,create:{mode:'surface'}});
+    await rejected('belt.route',{...open,section:{width:0}});
+    await rejected('belt.route',{closed:true,rollers:[rollers[0],{...rollers[1],pitchRadius:0}]});
+    check('invalid geometry leaves no partial objects',stringify(before)===stringify(await snapshot()));
+    const sheet=await create('square','Sheet');
+    const stock=await call('stock.audit',{sheets:[sheet.hash],cutterAllowance:1000001,edgeAllowance:1000002});
+    check('stock allowances preserve dimensions',stock.cutterAllowanceMm===1000001&&stock.edgeAllowanceMm===1000002);
+  });
+
+  add('creation/empty-and-projected','primitives',async()=>{
+    const xy=[1,0,0,0,1,0,0,0,1,0,0,0],xz=[1,0,0,0,0,1,0,-1,0,0,0,0],yz=[0,0,-1,0,1,0,1,0,0,0,0,0];
+    const validate=async(index,id)=>{
+      const n=await object(id);
+      check('empty spline has no sample circle',n?.name==='Spline'&&n.type==='spline'&&!n.spline?.vertices&&!n.spline?.segments,n);
+      check('view '+index+' preserves the plane and pivot',closeVector(n.matrix,[xz,xz,xy,yz][index])&&
+        closeVector(n.pivot,index?xy:[1,0,0,0,0,-1,0,1,0,0,0,0]),[n.matrix,n.pivot]);
+    };
+    const ids=[];
+    for(const index of [0,1,2,3]){
+      await call('view.set',{index,single:true});
+      const {hash}=await call('scene.create',{type:'spline'});
+      ids.push(hash);await validate(index,hash);
+    }
+    const patch=await call('scene.create',{type:'spline_patch',inputs:[]});
+    check('empty patch has no sample mesh',!(await object(patch.hash)).mesh?.triangles);
+    await history('undo');
+    check('empty owner is undoable',!(await object(patch.hash)));
+    await history('redo');
+    await roundtrip();
+    for(const [index,id] of ids.entries())await validate(index,id);
+    const p=await object(patch.hash);
+    check('empty generator survives HASH',p?.type==='spline_patch'&&p.name==='Spline patch'&&!p.mesh?.triangles,p);
+  });
+
+  add('creation/expanded-quad-patch','generators',async()=>{
+    // Native HASH. The authored cube has 8 positions and 12 faces. The
+    // Quad Patch target is UINT32_MAX and the actual proxy has 24 cells.
+    await call('scene.open',{name:'quad.hash',base64:'AwBjBVPTrn4nPK9psBQqu+WWBAAAAAAAAAABAAAABAC4pHVdUwnVkaUzFXHn7HJvEAAAAAAAAAAvoH9bdu4giiXtDwowiMynBwCOu+dNgbiIivQRs2BvwrNWEgAAAAAAAABRdWFkIE5hdGl2ZSBzb3VyY2UIAM96WSaUfNMhOJT2RRknS0B+AAAAAAAAAAoDBwR0YWdzCQEKAwcEa2luZAcKcXVhZF9wYXRjaAcDdWlkByA2NmI5NGU1YTc0Yzk5OWY2M2FkYzM1MjRjZjk3MTcxNAcGcGFyYW1zCgEHBWNlbGxzBgAA4P///+9BBwd2ZXJzaW9uBgAAAAAAAPA/BwlhbmltYXRpb24JAAUA9GmOoBoPPLAU4w4meFkMKWAAAAAAAAAAAAD6wwAA+sMAAPpDAAD6QwAA+sMAAPpDAAD6QwAA+kMAAPpDAAD6wwAA+kMAAPpDAAD6QwAA+sMAAPrDAAD6wwAA+sMAAPrDAAD6wwAA+kMAAPrDAAD6QwAA+kMAAPrDAwNeManj5aI9hcw6N1oqlH9NNwAAAAAAAAAfiwgAAAAAAAD/U2EAAiYWBhY2DjDJysbDwMPEwcnMwMzEzMjBwMHGwsjOwM4JAM/Pfy8oAAAA'});
+    const verify=async count=>{
+      const meshes=(await inspect()).objects.filter(o=>o.type==='mesh');
+      check('Each Quad Patch evaluates its source exactly once',meshes.length===count&&
+        meshes.every(o=>!o.buildError&&o.mesh?.generated&&o.mesh.triangles===432),meshes.map(o=>[o.name,o.mesh,o.buildError]));
+      return meshes[0].hash;
+    };
+    const id=await verify(1);
+    await call('scene.duplicate',{ids:[id]});await verify(2);
+    await call('scene.update',{id,name:'Edited',params:{'crease angle':55}});await verify(2);
+    await history('undo');await verify(2);await history('undo');await verify(1);
+    await history('redo');await history('redo');await roundtrip();await verify(2);
+    await call('scene.convert',{id});
+    check('Make Editable creates a spline cage',(await inspect()).objects.some(o=>o.type==='spline_patch'&&!o.buildError));
+    await history('undo');await verify(2);await history('redo');await history('undo');await verify(2);
+    const before=await history('status');
+    await rejected('mesh.edit',{id,op:'delete',mode:'polygon',faces:[0],useSelection:false});
+    await rejected('mesh.replace',{id,vertices:Array(9).fill(0),indices:[0,1,2]});
+    const after=await history('status');
+    check('Rejected edits retain the source and redo branch',after.undoDepth===before.undoDepth&&
+      after.redoDepth===before.redoDepth,[before,after]);
+    await verify(2);
+    const replaced=async()=>{
+      const rows=(await inspect()).objects.filter(o=>o.type==='mesh');
+      check('Replacement rebuilds only its own Quad Patch',rows.length===2&&
+        rows.every(o=>o.mesh?.generated&&o.mesh.triangles===(o.hash===id?216:432)),rows.map(o=>o.mesh));
+    };
+    await call('mesh.replace',{id,...TETRA});await replaced();
+    await history('undo');await verify(2);await history('redo');await replaced();await roundtrip();await replaced();
+  });
+  add('creation/expanded-unite','generators',async()=>{
+    const source=await create('cube','Unite source');
+    const {hash:id}=await create('unite','Unite radius',{inputs:[source.hash],params:{resolution:16}});
+    const verify=async value=>{
+      const row=await object(id);
+      check('Unite radius remains authored in millimetres',row.params.smoothing===value,row.params);
+    };
+    for(const smoothing of [10000000.25,1e280]){
+      await call('scene.update',{id,params:{smoothing}});
+      await verify(smoothing);
+    }
+    await roundtrip();await verify(1e280);
+    await call('scene.update',{id,params:{smoothing:0}});await verify(0);
+    const before=await history('status'), current=await object(id);
+    const field='param:resolution', {epoch,revision}=await call('fields.read',{owner:id,field});
+    await rejected('scene.update',{id,name:'Rejected',params:{resolution:32761}});
+    await rejected('fields.write',{writes:[{owner:id,field,value:32761,epoch,revision}]});
+    await rejected('scene.create',{type:'unite',name:'Rejected',inputs:[id],params:{resolution:32761}});
+    const after=await history('status'), row=await object(id);
+    check('Unite refuses an oversized cube without touching the surface or history',
+      row.name===current.name&&row.params.resolution===16&&row.parent===current.parent&&!row.buildError&&
+      row.mesh?.triangles>0&&row.mesh.triangles===current.mesh?.triangles&&
+      after.undoDepth===before.undoDepth&&after.redoDepth===before.redoDepth,[row,before,after]);
+  });
+  add('creation/expanded-unite-grid','generators',async()=>{
+    const source=await create('cube','Long bar',{params:{'size x':8194,'size y':12,'size z':12}});
+    const {hash:id}=await create('unite','Long volume',{inputs:[source.hash],params:{resolution:4097}});
+    const verify=async resolution=>{
+      const row=await object(id),mesh=await call('mesh.inspect',{id,vertices:[0],faces:[0]});
+      check('Unite preserves a long narrow grid and publishes a surface',
+        row.params.resolution===resolution&&!row.buildError&&triangles(mesh)>0,[row.params,row.buildError,triangles(mesh)]);
+    };
+    await verify(4097);
+    await rejected('scene.update',{id,name:'Rejected',params:{resolution:32762}});
+    check('Packed-coordinate overflow leaves the object unchanged',(await object(id)).name==='Long volume');
+    await call('scene.update',{id,params:{resolution:2049}});await verify(2049);
+    await history('undo');await verify(4097);await history('redo');await roundtrip();await verify(2049);
+  });
+  add('creation/expanded-extrude','generators',async()=>{
+    const params={offset:-100000000.00000001,'start fillet':10000000.125,'end fillet':1e-11};
+    const {hash:id}=await create('extrude','Precision',{params});
+    const verify=async expected=>{
+      const row=await object(id);
+      check('Extrude keeps signed depth and exact fillets',Object.entries(expected).every(([k,v])=>row.params[k]===v),row.params);
+    };
+    await verify(params);
+    await rejected('scene.update',{id,name:'Rejected',params:{'end fillet':-1}});
+    await call('scene.update',{id,params:{offset:1e-11,'end fillet':2e-11}});
+    const edited={...params,offset:1e-11,'end fillet':2e-11};await verify(edited);
+    await history('undo');await verify(params);await history('redo');await roundtrip();await verify(edited);
+  });
+  add('creation/expanded-plant','primitives',async()=>{
+    const oak={type:'oak',height:200001.125,trunks:12,seed:0xffffffff,growth:100};
+    const {hash:id}=await create('tree','Full seed',{params:oak});
+    const verify=async params=>{
+      const row=await object(id);
+      check('Plant preserves exact height, trunk count, seed and growth',
+        row.name==='Full seed'&&Object.entries(params).every(([k,v])=>row.params[k]===v),row.params);
+      if(params.growth)check('Active plant has geometry',!row.buildError&&row.mesh?.triangles>0,row.mesh);
+    };
+    await verify(oak);
+    const dormant={...oak,height:25.125,growth:0,trunks:0xffffffff};
+    await call('scene.update',{id,params:dormant});await verify(dormant);
+    await history('undo');await verify(oak);await history('redo');await verify(dormant);
+    await roundtrip();await verify(dormant);
+    const field='param:growth',{epoch,revision}=await call('fields.read',{owner:id,field});
+    const write=(field,value)=>({owner:id,field,value,epoch,revision});
+    const before=await history('status');
+    await rejected('scene.update',{id,name:'Rejected',params:{growth:100}});
+    await rejected('fields.write',{writes:[write('name','Rejected'),write(field,100)]});
+    await rejected('scene.create',{type:'tree',params:{...oak,trunks:0xffffffff}});
+    for(const params of [{height:0},{seed:0x100000000},{trunks:1.25}])await rejected('scene.update',{id,params});
+    const after=await history('status');
+    check('Plant rejects expansion before changing history',after.undoDepth===before.undoDepth&&after.redoDepth===before.redoDepth,after);
+    await verify(dormant);
+    await call('fields.write',{writes:[write(field,100),write('param:trunks',9),write('param:seed',0x7fffffff)]});
+    const active={...dormant,growth:100,trunks:9,seed:0x7fffffff};
+    await verify(active);await roundtrip();await verify(active);
+  });
+  add('creation/expanded-cloner','primitives',async()=>{
+    const params={step:1e-10,offset:-200000000.25,'random position x':300000000.5,angle:5400,seed:0xffffffff};
+    const {hash:id}=await create('cloner','Wide distribution',{params});
+    const verify=async()=>{
+      const row=await object(id);
+      check('cloner preserves authored ranges',Object.entries(params).every(([k,v])=>Math.abs(row.params[k]/v-1)<1e-14),row.params);
+    };
+    await verify();
+    for(const invalid of [{step:0},{'count x':0x100000000},{count:2.25},{seed:-1},{'random scale x':100}])
+      await rejected('scene.update',{id,params:invalid});
+    await verify();await roundtrip();await verify();
+  });
+  add('creation/cloner-fields','primitives',async()=>{
+    const params={step:22.5,offset:4.5,align:'tangent','random position x':1.5,'random angle y':24,'random scale z':17};
+    const c=await create('cloner','Distribution',{params});
+    const inspectFields=n=>check('all authored Cloner values are readable',Object.entries(params).every(([k,v])=>
+      typeof v==='string'?n.params[k]===v:closeNumber(n.params[k],v)),n.params);
+    inspectFields(c);
+    await roundtrip();
+    inspectFields(await object(c.hash));
+  });
+
+  if(!nativeExtensions||managedPrograms)add('creation/camera-samples','primitives',async()=>{
+    const c=await create('render','Camera',{params:{renderer:'Viewport','resolution x':161,'resolution y':97,samples:3}});
+    await create('cube','Subject');
+    const points=[[0,0],[.5,.5],[1,1],[.79,.12],[.795,.12]];
+    await call('render.export',{kind:'image',download:false});
+    await rejected('render.pixels',{points:[[0,1.1]]});
+    await rejected('render.pixels',{points,linear:true});
+    const display=await call('render.pixels',{points});
+    check('normalized endpoints and texel centers are addressable',display.colors.length===points.length);
+    if(nativeExtensions)check('sample the containing texel, including the last endpoint',
+      display.pixels.every(({x,y},i)=>x===Math.min(160,Math.floor(points[i][0]*161))&&y===Math.min(96,Math.floor(points[i][1]*97))),display.pixels);
+    await call('scene.update',{id:c.hash,params:{renderer:'Path tracer'}});
+    await call('render.export',{kind:'image',download:false});
+    const linear=await call('render.pixels',{points,linear:true});
+    check('linear readback preserves the radiance sample count',linear.samples===3&&
+      linear.colors.every(rgba=>rgba.length===4&&rgba.every(Number.isFinite)&&rgba[3]===3),linear);
+    const single=await call('render.pixels',{points:[points[1]],linear:true});
+    check('a single pixel matches the same subregion of the camera buffer',
+      closeVector(single.colors[0],linear.colors[1],0),single);
+  });
+
+  if(!nativeExtensions||managedPrograms)add('creation/bolt-render','primitives',async()=>{
+    await create('render','Camera',{params:{renderer:'Viewport','resolution x':480,'resolution y':288,samples:1}});
+    const bolt=await create('bolt','Library bolt',{params:{type:'DIN 912',size:'M8',length:40}});
+    const block=await create('cube','Adjacent block',{params:{'size x':15,'size y':10,'size z':9}});
+    await call('transform.set',{ids:[block.hash],axis:0,value:-30,channel:'position',coordinates:'world'});
+    const frames=[],points=Array.from({length:96*56},(_,i)=>[(i%96+.5)/96,(Math.floor(i/96)+.5)/56]);
+    for(const type of [null,'DIN 7985 H','undo','redo','DIN 912','DIN 7985 H','DIN 912']){
+      if(type==='undo'||type==='redo')await history(type);
+      else if(type)await call('scene.update',{id:bolt.hash,params:{type,size:'M8',length:40}});
+      await call('render.export',{kind:'image',download:false});
+      const {colors}=await call('render.pixels',{points});
+      check('Viewport produced every requested pixel',colors.length===points.length);
+      const data=stringify(colors);
+      if(frames.length===1)check('different heads change pixels',frames[0]!==data);
+      if(frames.length>1)check('replacement preserves all pixels for '+type,data===frames[frames.length%2]);
+      frames.push(data);
+    }
+  });
+
   // Every finite type/visibility/enabled combination gets the same lifecycle.
   for(const type of SHARED_PRIMITIVES)for(const visible of [false,true])for(const enabled of [false,true]){
     add(`primitive/${type}/visible=${visible}/enabled=${enabled}`,'primitives',async()=>{
@@ -119,6 +387,56 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       await history('undo');check('Undo restores exact label',(await object(a.hash)).name===name);
     });
   }
+
+  add('history/transaction-size','history',async()=>{
+    const a=await create('group','A'),b=await create('group','A');
+    const update=(id,name)=>({name:'scene.update',args:{id,name}});
+    const commands=Array.from({length:503},(_,i)=>update(a.hash,'Name '+i));
+    const receipt=await call('api.batch',{commands,atomic:true});
+    check('one transaction may contain more edits than the entire history depth',
+      receipt.ok&&receipt.completed===commands.length&&receipt.results.every(({result},i)=>result.name===commands[i].args.name));
+    await history('undo');
+    check('Undo restores both distinct owners',(await object(a.hash)).name==='A'&&(await object(b.hash)).name==='A');
+    const failed=await call('api.batch',{commands:[update(a.hash,'Tmp'),update('Missing','Invalid')],atomic:true});
+    check('rollback restores all previous writes',failed.rolledBack&&(await object(a.hash)).name==='A');
+    await history('redo');
+    await roundtrip();
+    check('cancel keeps Redo and HASH keeps its exact result',(await object(a.hash)).name==='Name 502'&&(await object(b.hash)).name==='A');
+  });
+
+  add('history/visibility','history',async()=>{
+    const hardware=!nativeExtensions||managedPrograms;
+    if(hardware)await create('render','Camera',{params:{renderer:'Viewport','resolution x':200,'resolution y':128,samples:1}});
+    const group=await create('group'),child=await create('cube','Box',{parent:group.hash});
+    const sample=async()=>{
+      await call('render.export',{kind:'image',download:false});
+      return stringify((await call('render.pixels',{points:[[.5,.5],[.45,.45],[.6,.6]]})).colors);
+    };
+    if(hardware)await call('view.set',{index:0,focus:child.hash,single:true});
+    const shown=hardware&&await sample();
+    for(const owner of [group,child])for(const field of ['visible','enabled']){
+      await call('scene.update',{id:owner.hash,[field]:false});
+      const current=await object(child.hash);
+      check('hidden branch keeps independent authored flags',!current.mesh.visible&&(owner===child||current.visible&&current.enabled));
+      if(hardware)check('hidden branch leaves the rendered view',await sample()!==shown);
+      await history('undo');
+      check('Undo restores branch visibility',(await object(child.hash)).mesh.visible);
+      if(hardware)check('Undo restores pixels',await sample()===shown);
+    }
+  });
+
+  add('history/camera-properties','history',async()=>{
+    const a=await create('render','First'),b=await create('render','Second');
+    await call('scene.update',{id:b.hash,enabled:true});
+    const before=await snapshot();
+    await call('scene.update',{id:a.hash,name:'Active',visible:false,enabled:true});
+    const after=await snapshot();
+    check('one enabled camera',(await object(a.hash)).enabled&&!(await object(b.hash)).enabled);
+    await history('undo');
+    check('camera peers undo together',stringify(await snapshot())===stringify(before));
+    await history('redo');
+    check('camera peers redo together',stringify(await snapshot())===stringify(after));
+  });
 
   for(const order of permutations(['name','visible','enabled'])){
     add('history/order/'+order.join('-'),'history',async()=>{
@@ -193,7 +511,53 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     });
   }
 
+  add('mesh/import/concave','mesh',async()=>{
+    const ring=[[0,0],[60,0],[60,10],[10,10],[10,50],[60,50],[60,60],[0,60]];
+    const points=ring.map(([x,y])=>x+' '+y+' 0').join('\n')+'\n';
+    const obj=points.trim().split('\n').map(p=>'v '+p+'\n').join('')+'vn 0 0 -1\nf -8//1 -7//1 -6//1 -5//1 -4//1 -3//1 -2//1 -1//1\n';
+    const ply='ply\nformat ascii 1.0\ncomment '+'x'.repeat(1048576)+'\nelement vertex 8\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n'+points+'8 0 1 2 3 4 5 6 7\n';
+    const vtk='# vtk DataFile Version 5.1\nU profile\nASCII\nDATASET POLYDATA\nPOINTS 8 float\n'+points+'POLYGONS 2 8\nOFFSETS vtktypeint64\n0 8\nCONNECTIVITY vtktypeint64\n0 1 2 3 4 5 6 7\n';
+    let first;
+    for(const [ext,data] of Object.entries({obj,ply,vtk})){
+      await call('scene.open',{name:'profile.'+ext,base64:btoa(data)});
+      const owner=(await inspect()).objects[0];
+      const info=await call('mesh.inspect',{id:owner.hash,vertices:[0,1,2,3,4,5,6,7],faces:[0,1,2,3,4,5]});
+      const indices=info.faces.map(f=>f.vertices);
+      const area=indices.reduce((sum,face)=>{
+        const [a,b,c]=face.map(i=>info.vertices[i].position);
+        return sum+Math.abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]))/2;
+      },0);
+      first??=indices;
+      check(ext+' keeps the opening and corner order',triangles(info)===6&&Math.abs(area-1600)<.002&&stringify(first)===stringify(indices),{area,indices});
+    }
+    const before=(await inspect()).objects[0].hash;
+    let failed=false;
+    try{await call('scene.open',{name:'invalid.obj',base64:btoa(obj+'f 1 3 999\n')},'rejection');}catch{failed=true;}
+    check('an invalid later face leaves the current scene intact',failed&&(await inspect()).objects[0].hash===before);
+  });
+
   for(const storage of ['auto','texture']){
+    add('mesh/winding/'+storage,'mesh',async()=>{
+      for(const angle of [30,90,160]){
+        const r=angle*Math.PI/180,vertices=[-100,0,0,100,0,0,-100,100,0,100,-100*Math.cos(r),100*Math.sin(r)];
+        let baseline;
+        for(const reversed of [false,true]){
+          const indices=[0,1,2,...(reversed?[0,1,3]:[1,0,3])];
+          const id=await mesh({vertices,indices},'Fold',{storage,creaseAngle:44});
+          const info=await call('mesh.inspect',{id,vertices:[1,0,1],faces:[1],topology:true}),t=info.topology;
+          check('authored indices and ordered subsets survive shading splits',info.vertices.map(v=>v.id).join()==='1,0,1'&&info.faces[0].vertices.join()===indices.slice(3).join(),info);
+          check('dihedral ignores reversed winding and still warns',t.orientationWarnings===+reversed&&Math.abs(t.maxAngle-angle)<1e-4&&t.creases.length===+(angle>44),t);
+          const preview=await call('mesh.inspect',{id,vertices:[],topology:true,angle:180});
+          check('override only changes requested report',!preview.vertices.length&&!preview.faces.length&&!preview.topology.creases.length,preview);
+          const report=await call('diagnostics.normals',{id,corners:[0,reversed?3:4]});
+          const normals=report.cornerSamples||report.samples.map(v=>v.normal);
+          const dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0);
+          if(!reversed)baseline=normals;
+          else check('smooth fans preserve signed normals for two-sided shading',dot(normals[0],baseline[0])>.9999&&dot(normals[1],baseline[1])<-.9999,report);
+          check('only shallow folds are smoothed',(Math.abs(dot(...normals))>.9999)===(angle<44),normals);
+        }
+      }
+    });
     add('web-api/mesh-inspection/'+storage,'api-parity',async()=>{
       const id=await mesh(TETRA,'Exact vertices',{storage,creaseAngle:180}),info=await call('mesh.inspect',{id,topology:true});
       check('inspection returns actual vertex coordinates and triangle indices',Array.isArray(info.vertices)&&info.vertices.every(v=>Number.isInteger(v.id)&&Array.isArray(v.position))&&Array.isArray(info.faces),info);
@@ -204,6 +568,90 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       check('object transform preserves exact canonical geometry bytes',typeof before.positionsSHA256==='string'&&before.positionsSHA256===after.positionsSHA256&&before.indicesSHA256===after.indicesSHA256,{before,after});
     });
   }
+
+  if(managedPrograms)for(const context of ['main','worker:events'])add('programs/events/'+context,'programs',async()=>{
+    const owner=(await create('cube','Controller')).hash,source='1'.repeat(32),id='2'.repeat(32);
+    const target={owner,id}, before=await call('authorData.get',{owner});
+    const text=[
+      'export function activate(ctx){',
+      ' const events={changes:[],history:[],saves:0};',
+      context==='main'?' ctx.control.register(()=>{},{id:"hud".repeat(50),mode:"overlay",anchor:"center",width:120,height:100});':'',
+      ' ctx.subscribe({events:["transform"],objects:[ctx.owner]},e=>events.changes.push(e.poses[ctx.owner].pos[0]));',
+      ' ctx.lifecycle.onHistory(e=>events.history.push([e.action,e.poses[ctx.owner].pos[0]]));',
+      ' return {onBeforeSave(){events.saves++},exports:{events:()=>events,async move(){',
+      '   await ctx.call("transform.apply",{ids:[ctx.owner],position:[42,0,0],coordinates:"world"});',
+      '   return (await ctx.call("scene.inspect")).objects.find(n=>n.hash===ctx.owner).worldMatrix.slice(12,15);',
+      ' }}};',
+      '}'
+    ].join('\n');
+    await call('authorData.replace',{owner,expected:{epoch:before.epoch,revision:before.data.revision},records:[
+      {id:source,revision:0,name:'Event source',kind:'source',refs:[],payload:{language:'javascript',text}},
+      {id,revision:0,name:'Event program',kind:'opaque',refs:[{kind:'record',owner,id:source}],
+        payload:{format:'frame.scene-control',version:1,data:{source:0,context,start:'ready'}}}
+    ]});
+    const wait=async(read,ready)=>{
+      const end=performance.now()+5000;
+      let result;
+      do{
+        result=await read();
+        if(ready(result))return result;
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }while(performance.now()<end);
+      throw Error('Program event timeout '+stringify(result));
+    };
+    const status=()=>call('programs.status',target);
+    const running=()=>wait(status,v=>v?.state==='running');
+    const invoke=async method=>{
+      const {jobId}=await call('programs.invoke',{...target,method,args:[]});
+      const job=await wait(()=>call('programs.job',{jobId}),v=>!['queued','running'].includes(v.state));
+      check('program export completed',job.state==='completed',job);
+      return job.result;
+    };
+    const events=()=>invoke('events');
+    const first=await running();
+    if(context==='main'){
+      const id='hud'.repeat(50),x=12.345678901234567,title='Panel '.repeat(70),background=' '.repeat(70)+'#123456';
+      const surface=await call('programs.surfaces',{action:'update',id,x,title,background,zIndex:123456});
+      check('the registered overlay keeps full-precision positions and authored strings',
+        surface.id===id&&surface.x===x&&surface.title===title&&surface.background===background&&surface.zIndex===123456,surface);
+      const panel=await call('programs.panel',{id,width:null,x:null,zIndex:-87654});
+      check('the panel and surface commands share size and stacking rules',
+        panel.width==='auto'&&panel.x===null&&panel.zIndex===-87654,panel);
+      for(const patch of [{background:'red;display:none'},{zIndex:3.5}]){
+        let rejected=false;
+        try{await call('programs.surfaces',{action:'update',id,title:'changed',...patch});}catch{rejected=true;}
+        check('invalid patch is rejected before any surface change',rejected&&(await call('programs.panel',{id})).title===title,patch);
+      }
+    }
+    const moved=await invoke('move');
+    check('the program can edit and read the document',closeVector(moved,[42,0,0],1e-5),moved);
+    await history('undo');await history('redo');
+    check('history preserves the running activation',(await status()).generation===first.generation);
+    const received=await events();
+    check('program sees the changed pose once',closeVector(received.changes,[42],1e-5),received);
+    check('program sees both final history poses in order',received.history.length===2&&
+      received.history.map(h=>h[0]).join()==='undo,redo'&&closeVector(received.history.map(h=>h[1]),[0,42],1e-5),received);
+    const saved=await call('scene.export',{includeData:true});
+    check('before-save ran once',(await events()).saves===1);
+    await call('scene.new');
+    await call('scene.open',{name:'controller.hash',base64:saved.base64});
+    await running();
+    const restored=await events();
+    check('reopen starts a fresh activation',!restored.saves&&!restored.history.length,restored);
+  });
+
+  add('mesh/winding/batch','mesh',async()=>{
+    const vertices=[12,0,0, 0,10,0, 0,0,10],id=await mesh({vertices,indices:[1,2,0]},'Reference');
+    await call('api.batch',{commands:[
+      {name:'mesh.inspect',args:{id,vertices:[0,1,0],faces:[0],topology:true},as:'before'},
+      {name:'mesh.replace',args:{id,vertices:vertices.map(v=>2*v),indices:[0,1,2]}},
+      {name:'mesh.replace',args:{id:{$ref:'before.id'},vertices:[{$ref:'before.vertices.2.position.0'},0,0,
+        0,{$ref:'before.vertices.1.position.1'},0, 0,0,{$ref:'before.topology.edges'}],indices:{$ref:'before.faces.0.vertices'}}}
+    ]});
+    const result=await call('mesh.inspect',{id});
+    check('typed rows hold scalars and whole arrays across a later replacement',
+      result.vertices.flatMap(v=>v.position).join()==='12,0,0,0,10,0,0,0,3'&&result.faces[0].vertices.join()==='1,2,0',result);
+  });
 
   add('mesh/repeated-new-create-owns-real-geometry','mesh',async()=>{
     // Regression for a handler retaining a reference to a destroyed helper
@@ -245,10 +693,55 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       await history('undo');check('UV removal Undo restores authored coordinates',hasUv(await call('uv.inspect',{id}))===true);
     });
   }
+  add('uv/template','uv',async()=>{
+    const id=await mesh(),width=33013,height=9;
+    await call('uv.set',{id,triangles:Array(4).fill([-0.5,0.5,1.5,0.5,0.5,1.5]).flat()});
+    const out=await call('uv.renderTemplate',{id,width,height,lineWidth:1,background:'transparent',lineColor:'#ff0088'});
+    check('UV template identifies the mesh, dimensions and faces',out.id===id&&out.width===width&&out.height===height&&out.elements===4);
+    const png=decode64(out.base64),view=new DataView(png.buffer);
+    check('UV template returns one complete PNG in both wire formats',out.mime==='image/png'&&out.bytes===png.length&&
+      out.dataUrl==='data:image/png;base64,'+out.base64&&view.getUint32(0)===0x89504e47&&view.getUint32(4)===0x0d0a1a0a);
+    check('PNG dimensions survive long UV strokes',view.getUint32(16)===width&&view.getUint32(20)===height);
+  });
+  add('uv/template-patch','uv',async()=>{
+    const cube=await create('cube','UV cage');
+    await call('scene.convert',{id:cube.hash});
+    const id=cube.hash,read=()=>call('uv.inspect',{id,includeCells:true}),initial=await read();
+    check('converted cube exposes six source cells',initial.domain==='patch'&&initial.cellCount===6&&
+      initial.cells.every(c=>c.sides===4&&c.vertices.length===4&&c.edgeKey),initial);
+    const x=0.123456789012345,uv=[[x,.125],[.375,.125],[.375,.375],[x,.375]],edgeKey=initial.cells[3].edgeKey;
+    const set=await call('uv.set',{id,cells:[{edgeKey,uv}]}),one=await read();
+    check('an edge key writes just its own UV loop',set.updated===1&&one.hasUV&&one.cells[3].uv[0][0]===x&&
+      one.cells.every((c,i)=>i===3||c.uv===null)&&/^[0-9a-f]{32}$/.test(one.tagUid),one);
+    await rejected('uv.set',{id,cells:[{index:1,uv},{index:2,uv:uv.slice(1)}]});
+    check('invalid final cell rejects the entire update',(await read()).cells[1].uv===null);
+    await roundtrip();
+    const restored=await read();
+    check('HASH retains tag identity, sparse cells and Float64 UVs',restored.tagUid===one.tagUid&&
+      restored.cells[3].uv[0][0]===x&&restored.cells[0].uv===null,restored);
+    const grid=await call('uv.unwrap',{id,cells:[1],method:'grid',padding:.02});
+    const two=await read();
+    check('partial unwrap preserves other cells and holes',grid.cellCount===1&&two.cells[1].uv[0][0]===.02&&
+      two.cells[3].uv[0][0]===x&&two.cells[0].uv===null,two);
+    await call('uv.transform',{id,cells:[1],translate:[.125,0]});
+    const edited=await read();
+    check('UV transform targets only the requested source cell',closeNumber(edited.cells[1].uv[0][0],.02+.125,1e-14)&&edited.cells[3].uv[0][0]===x);
+    await history('undo');
+    check('one Undo restores patch UVs',(await read()).cells[1].uv[0][0]===.02);
+    const template=await call('uv.renderTemplate',{id,width:96,height:64,labels:true,fillIslands:true});
+    check('only authored patch UVs enter the PNG',template.elements===2&&decode64(template.base64).length===template.bytes);
+    await call('uv.set',{id,remove:true});
+    check('UV removal clears patch metadata',!(await read()).hasUV);
+    await history('undo');
+    check('patch UV removal is reversible',(await read()).tagUid===one.tagUid);
+  });
   add('uv/exact-explicit-corners','uv',async()=>{
     const id=await mesh(),corners=Array.from({length:4},(_,i)=>[i+0.125,0.25,i+0.75,0.25,i+0.125,0.875]).flat();
     await call('uv.set',{id,triangles:corners});const info=await call('uv.inspect',{id,includeTriangles:true});
     check('explicit UV inspection returns every corner',Array.isArray(info.triangles)&&info.triangles.length===4,info);
+    const full=await call('uv.inspect',{id,includeTriangles:true,maxItems:100001});
+    const part=await call('uv.inspect',{id,includeTriangles:true,maxItems:2});
+    check('UV inspection only truncates when requested',full.triangles.length===4&&part.triangles.length===2);
     const actual=info.triangles.flatMap(t=>t.uv.flat());
     check('uv.set preserves every supplied Float32 corner',actual.length===corners.length&&actual.every((n,i)=>n===Math.fround(corners[i])),actual);
   });
@@ -292,6 +785,30 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await call('scene.export.release',{id});
   });
 
+  add('physics/expanded-controls','physics',async()=>{
+    const {hash:id}=await create('square','Physics controls');
+    await call('scene.convert',{id});
+    const read=()=>call('physics.inspect',{id}),groundY=-200000000.5;
+    await call('physics.configure',{id,enabled:true,defaultMass:1e-12,gravity:[0,-250000,0],groundY,substeps:43});
+    const verify=async()=>{
+      const state=await read();
+      check('small positive masses are dynamic',state.dynamicVertices>0&&state.dynamicVertices===state.vertexCount&&
+        state.config.defaultMass===1e-12,state);
+      check('large physics fields survive',state.config.substeps===43&&Math.abs(state.config.groundY-groundY)<1e-6&&
+        state.config.gravity[1]===-250000,state.config);
+    };
+    await verify();
+    await rejected('physics.configure',{id,defaultMass:Number.MIN_VALUE});
+    await rejected('physics.configure',{id,groundY:1e200});
+    await verify();await roundtrip();await verify();
+    await call('physics.configure',{id,defaultMass:1,damping:0,gravity:[0,-100,0],substeps:1});
+    const moved=await call('physics.step',{id,dt:.25});
+    check('physics uses the requested duration',moved.step===1&&closeNumber(moved.maxDisplacement,6.25,1e-6),moved);
+    await call('physics.reset',{id});
+    await call('physics.configure',{id,defaultMass:0,substeps:0xffffffff});
+    const idle=await call('physics.step',{id,steps:131073});
+    check('a stable pinned state advances exactly',idle.step===131073&&idle.dynamicVertices===0&&idle.kineticEnergy===0,idle);
+  });
   add('physics/config-and-hash','physics',async()=>{
     const owner=await create('square','Dynamic cage');
     await call('scene.convert',{id:owner.hash});
@@ -301,14 +818,15 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('default mass pins every vertex',initial.vertexCount>0&&initial.pinnedVertices===initial.vertexCount&&initial.config.defaultMass===0,initial);
     check('PWA solver defaults are preserved',initial.config.substeps===4&&initial.config.groundY===null&&initial.config.damping===.04&&initial.config.stiffness===.9&&initial.config.bendStiffness===.25&&initial.config.followStiffness===0,initial);
     const gravity=[50,-9810,20];
-    await call('physics.configure',{id,defaultMass:2,damping:.85,gravity,substeps:8});
+    await call('physics.configure',{id,defaultMass:2,damping:.85,gravity,substeps:43});
     const verify=async()=>{
       const state=await read();
       check('no implicit first-vertex pin',state.dynamicVertices===state.vertexCount&&state.dynamicVertices>0,state);
-      check('high damping and mm/s² gravity survive',state.config.damping===.85&&state.config.substeps===8&&closeVector(state.config.gravity,gravity),state);
+      check('high damping and mm/s² gravity survive',state.config.damping===.85&&state.config.substeps===43&&closeVector(state.config.gravity,gravity),state);
     };
     await verify();
     await rejected('physics.configure',{id,damping:1.1});
+    await rejected('physics.configure',{id,substeps:0x100000000});
     await verify();
     await roundtrip();
     await verify();
@@ -339,6 +857,173 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     });
     return {version:2,next:points.length*2+1,approximation:{angle:10},vertices,segments,sequences:[sequence],freeHandles:{}};
   }
+
+  for(const type of ['symmetry','cloner','boolean'])add('generator/input-frames/'+type,'generators',async()=>{
+    const root=(await create('group','Base')).hash,parent=(await create('group','Holder',{parent:root})).hash;
+    const a=(await create('cube','Operand',{parent:root})).hash,b=(await create('cube','Tool',{parent:a})).hash;
+    for(const [id,value] of [[root,100],[parent,200],[a,20],[b,10]])
+      await call('transform.set',{ids:[id],channel:'position',axis:0,value,coordinates:'object'});
+    const before=await history('status'),owner=(await create(type,'Adopted',{parent,inputs:[a,b]})).hash;
+    const verify=async wrapped=>{
+      const rows=(await inspect()).objects.filter(o=>[owner,a,b].includes(o.hash));
+      const get=id=>rows.find(o=>o.hash===id);
+      check('explicit inputs keep world frames, including a nested child',
+        get(a)?.parent===(wrapped?owner:root)&&get(b)?.parent===(wrapped?owner:a)&&
+        closeNumber(get(a).worldMatrix[12],120,1e-8)&&closeNumber(get(b).worldMatrix[12],130,1e-8));
+      if(wrapped){
+        check('the owner starts at its parent origin and inputs retain argument order',
+          get(owner)?.parent===parent&&closeNumber(get(owner).worldMatrix[12],300,1e-8)&&rows.indexOf(get(a))<rows.indexOf(get(b)));
+      }else check('Undo removes just the new owner',!get(owner));
+    };
+    await verify(true);await history('undo');await verify(false);
+    await rejected('scene.create',{type,parent:b,inputs:[a,b]});
+    await rejected('scene.create',{type,parent,inputs:[a,a]});
+    await verify(false);await history('redo');await verify(true);
+    check('the entire adoption uses one history step',(await history('status')).undoDepth===before.undoDepth+1);
+  });
+
+  add('generator/partitioned-bores','generators',async()=>{
+    const data=chain([]),bores=[[5,18],[18,5],[30,43],[43,30]];
+    const link=(i,j)=>{
+      const a='v'+i,b='v'+j,id='s'+data.next++,sequence='q'+data.next++;
+      data.segments[id]={id,a,b,sequence,ha:[0,0,0],hb:[0,0,0]};
+      data.sequences.push({id:sequence,first:a,segments:[id],closed:false});
+    };
+    data.sequences=[];
+    for(const [x,y,side=6] of [[0,0,60],...bores]){
+      const base=data.next;
+      for(const z of [0,20])for(const [u,v] of [[0,0],[side,0],[side,side],[0,side]])
+        data.vertices['v'+data.next++]=[x+u,y+v,z];
+      for(let i=0;i<4;i++){
+        const a=base+i,b=base+(i+1)%4;
+        link(a,b);link(a+4,b+4);link(a,a+4);
+      }
+    }
+    const {hash:id}=await create('spline','Plate cage');
+    await call('spline.replace',{id,data});
+    const patch=await create('spline_patch','Plate',{inputs:[id]});
+    async function verify(stage){
+      const m=await call('mesh.inspect',{id:patch.hash,topology:true}),t=m.topology;
+      check(stage+' has no open or nonmanifold edges',!boundary(m)&&!nonmanifold(m)&&!t.degenerate.length);
+      check(stage+' has Euler characteristic -6 and the net plate volume',
+        t.uniqueVertices-t.edges+m.faces.length===-6&&closeNumber(Math.abs(t.signedVolume),69120,.05),t.signedVolume);
+      const frame=(await object(id)).matrix;
+      const plane=m.vertices.map(({position:v})=>[0,3].map(offset=>
+        v.reduce((s,d,k)=>s+frame[offset+k]*(d-frame[9+k]),0)));
+      const hits=(x,y)=>m.faces.some(f=>{
+        const p=f.vertices.map(i=>plane[i]);
+        const side=p.map(([u,v],i)=>(u-x)*(p[(i+1)%3][1]-y)-(v-y)*(p[(i+1)%3][0]-x));
+        return side.every(d=>d>=0)||side.every(d=>d<=0);
+      });
+      check(stage+' leaves all four axial rays clear and hits the solid',!bores.some(([x,y])=>hits(x+3.17,y+2.75))&&hits(3,50),[...bores.map(([x,y])=>hits(x+3.17,y+2.75)),hits(3,50),frame,plane.slice(0,3)]);
+    }
+    await verify('Original');
+    link(5,7);
+    await call('spline.replace',{id,data});
+    await verify('Partitioned');
+    await history('undo');await verify('Undo');
+    await history('redo');await verify('Redo');
+    await roundtrip();await verify('Reopened');
+  });
+
+  for(const inset of [0,.25])add('generator/long-bevel/inset='+inset,'generators',async()=>{
+    const profile=()=>({version:2,next:1,vertices:{},segments:{},sequences:[],freeHandles:{},approximation:{angle:10}});
+    function loop(data,points,r=0){
+      const q={id:'q'+data.next++,closed:true,segments:[]},h=r*4*(Math.SQRT2-1)/3;
+      const keys=points.map(([x,y,z])=>{
+        const key='v'+data.next++;
+        data.vertices[key]=[x,y,z];
+        return key;
+      });
+      q.first=keys[0];data.sequences.push(q);
+      keys.forEach((a,i)=>{
+        const id='s'+data.next++,b=keys[(i+1)%keys.length],u=points[i],v=points[(i+1)%keys.length];
+        const arc=r&&u[0]!==v[0]&&u[1]!==v[1],t=p=>arc?[p[4]*h,-p[3]*h,0]:[0,0,0];
+        data.segments[id]={id,a,b,sequence:q.id,ha:t(u),hb:t(v).map(x=>-x),approximation:{angle:7}};
+        q.segments.push(id);
+      });
+    }
+    const flat=profile(),tool=profile();
+    const arc=(x,y,u,v,r)=>[x+r*u,y+r*v,0,-u,-v];
+    const dirs=[[-1,0],[0,-1],[1,0],[0,1]];
+    loop(flat,[[2,2],[956,2],[956,531],[2,531]].flatMap(([x,y],i)=>
+      [0,1].map(j=>arc(x,y,...dirs[(i+j)%4],2))),2);
+    const holes=inset?21:18;
+    for(let i=0;i<holes;i++){
+      const x=37+i%7*146,y=10+Math.floor(i/7)*242;
+      loop(flat,dirs.map(([u,v])=>arc(x,y,u,v,2.75)),2.75);
+    }
+    const cut=inset?2.5:3;
+    loop(tool,[[inset,0],[inset+cut,21],[-3,21],[-3,0]].map(([u,v])=>[-1,inset?533-u:u,inset?-v:v-21]));
+    async function extrude(data,offset,ref){
+      const {hash:id}=await create('spline','Profile');
+      await call('spline.replace',{id,data});
+      const input=ref?(await create('instance','Template',{params:{object:id}})).hash:id;
+      const owner=await create('extrude','Solid',{inputs:[input],params:{offset}});
+      if(offset===960&&owner.bounds.max[0]<0)await call('scene.update',{id:owner.hash,params:{offset:-offset}});
+      return owner.hash;
+    }
+    const inputs=[await extrude(flat,21,true),await extrude(tool,960,false)];
+    const start=performance.now();
+    const {hash:id}=await create('boolean','Bevel',{inputs,params:{op:'subtract'}});
+    const elapsed=performance.now()-start;
+    check('Long-edge subtraction finishes within 5 s',elapsed<5000,elapsed);
+    for(const stage of ['Built','Reopened']){
+      if(stage==='Reopened')await roundtrip();
+      const {topology:t,faces}=await call('mesh.inspect',{id,topology:true});
+      const volume=(958*533-(4-Math.PI)*4-holes*Math.PI*2.75**2-958*(inset+cut/2))*21;
+      check(stage+' closed plate retains holes and taper',!t.boundary.length&&!t.nonmanifold.length&&!t.degenerate.length&&
+        t.uniqueVertices-t.edges+faces.length===2-2*holes&&Math.abs(t.signedVolume-volume)<120,
+        [t.boundary.length,t.nonmanifold.length,t.degenerate.length,t.signedVolume,volume]);
+    }
+  });
+
+  add('generator/sweep/atomic-paths','generators',async()=>{
+    const paths=[],sweeps=[],path=n=>chain([[0,0,0],[0,10,0],[n,10,0]]);
+    for(let i=0;i<2;i++){
+      const inputs=[];
+      for(const data of [chain([[0,0,0],[2,0,0]]),path(10+i)]){
+        const {hash:id}=await create('spline','Input');
+        await call('spline.replace',{id,data});
+        inputs.push(id);
+      }
+      paths.push(inputs[1]);
+      sweeps.push((await create('sweep','Harness',{inputs})).hash);
+    }
+    const command=(i,n)=>({name:'spline.replace',args:{id:paths[i],data:path(n)}});
+    const verify=async(expected,depth,redo)=>{
+      const state=await history('status');
+      check('One history entry for the entire gesture',state.undoDepth===depth&&state.redoDepth===redo,state);
+      for(let i=0;i<2;i++){
+        const {data}=await call('spline.inspect',{id:paths[i]});
+        const sheet=await object(sweeps[i]);
+        check('Path and evaluated Sweep agree after the batch',data.vertices.v4[0]===expected[i]&&
+          sheet.mesh?.triangles>0&&!sheet.buildError&&Math.abs(sheet.bounds.max[0]-expected[i])<1e-4,[expected[i],data.vertices,sheet.bounds]);
+      }
+    };
+    await history('clear');
+    const batch={atomic:true,commands:[command(0,14),command(1,18)]};
+    const {results}=await call('api.batch',batch);
+    check('Both path results keep their input identities',results.length===2&&results.every((r,i)=>r.result.hash===paths[i]),results);
+    await verify([14,18],1,0);
+    await history('undo');await verify([10,11],0,1);
+    const bad=command(1,22);bad.args.data.segments.s5.a='missing';
+    const failure=await call('api.batch',{atomic:true,commands:[command(0,19),bad]});
+    check('An invalid second path rolls back the first',failure.rolledBack&&failure.failedIndex===1,failure);
+    await verify([10,11],0,1);
+    await history('redo');await verify([14,18],1,0);
+    const copy=command(1,1);
+    copy.args.data.vertices.v4[0]={$ref:'old.data.vertices.v4.0'};
+    copy.args.data.segments.s5={$ref:'old.data.segments.s5'};
+    await call('api.batch',{commands:[
+      {name:'spline.inspect',args:{id:paths[0]},as:'old'},command(0,33),copy,
+      {name:'spline.replace',args:{id:paths[0],data:{$ref:'old.data'}}}
+    ]});
+    for(const id of paths){
+      const {data}=await call('spline.inspect',{id});
+      check('A captured coordinate, segment and complete cage outlive replacement',data.vertices.v4[0]===14,data);
+    }
+  });
 
   for(const swapped of [false,true]){
     add('generator/sweep/miter/swapped='+swapped,'generators',async()=>{
@@ -530,6 +1215,35 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     const fresh=await call('fields.readBatch',{reads}),invalid=fresh.items.map((s,i)=>({...reads[i],value:i?-4:'Must not change',epoch:s.epoch,revision:s.revision}));
     await rejected('fields.write',{writes:invalid});check('invalid later batch item rolls back earlier item',(await call('fields.read',reads[0])).value==='A');
   });
+  add('fields/large-batch-and-snapshots','fields',async()=>{
+    const count=137,tail=count-1,label='Field '+'x'.repeat(4097);
+    const made=await call('api.batch',{commands:Array.from({length:count},(_,i)=>({
+      name:'scene.create',args:{type:'group',name:'Group '+i}
+    }))});
+    const names=made.results.map(r=>({owner:r.result.hash,field:'name'}));
+    const reads=[...names,...names],items=(await call('fields.readBatch',{reads})).items;
+    check('all duplicate reads retain their order',items.length===reads.length&&
+      items.every((f,i)=>f.value==='Group '+i%count));
+    const writes=names.map((target,i)=>({...target,value:label+i,epoch:items[i].epoch,revision:items[i].revision}));
+    await rejected('fields.write',{writes:[...writes.slice(0,-1),{...writes[tail],value:'bad\0text'}]});
+    check('invalid tail keeps earlier rows unchanged',(await call('fields.read',names[0])).value==='Group 0');
+    const {results}=await call('api.batch',{commands:[
+      {name:'fields.readBatch',args:{reads},as:'old'},
+      {name:'fields.write',args:{writes},as:'edited'},
+      {name:'scene.update',args:{id:{$ref:'edited.0.owner'},name:{$ref:'old.items.273.value'}}},
+      {name:'scene.update',args:{id:{$ref:'old.items.1.owner'},name:{$ref:'edited.136.value'}}}
+    ]});
+    check('late reads preserve the observed names and every write',results[0].result.items[0].value==='Group 0'&&
+      results[1].result.length===count&&results[1].result.every((r,i)=>r.value===label+i));
+    const updated=await call('fields.readBatch',{reads});
+    check('references project old batch and root array rows',updated.items.every((f,i)=>{
+      const j=i%count;
+      return f.value===(j===0?'Group '+tail:label+(j===1?tail:j));
+    }));
+    for(let i=0;i<3;i++)await history('undo');
+    const restored=await call('fields.readBatch',{reads:names});
+    check('one field Undo restores the entire batch',restored.items.every((f,i)=>f.value==='Group '+i));
+  });
   add('fields/matrix-eligibility-and-access','fields',async()=>{
     const cases=[
       ['cube','param:diameter',42,'unsupported'],
@@ -598,16 +1312,16 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       ['astral-1025','\u{1f600}'.repeat(1025)],
       ['astral-2048','\u{1f600}'.repeat(2048)],
       ['combining','e\u0301'],
-    ];
-    const rejectedNames=[
       ['ascii-4097','a'.repeat(4097)],
       ['cyr-4097','\u0416'.repeat(4097)],
       ['astral-2049','\u{1f600}'.repeat(2049)],
       ['ascii-4095-plus-astral','a'.repeat(4095)+'\u{1f600}'],
+    ];
+    const rejectedNames=[
       ['embedded-nul','a\0b'],
     ];
     const owner=(await create('cube','probe')).hash;
-    check('name descriptor reports maxLength 4096',(await call('fields.read',{owner,field:'name'})).maxLength===4096);
+    check('name descriptor admits long names',!Object.hasOwn(await call('fields.read',{owner,field:'name'}),'maxLength'));
     for(const [label,value] of accepted){
       const before=await call('fields.read',{owner,field:'name'});
       await call('fields.write',{writes:[{owner,field:'name',value,epoch:before.epoch,revision:before.revision}]});
@@ -782,6 +1496,280 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('Redo restores sibling record on duplicate',(await call('authorData.get',{owner:dup})).data.records.length===2);
   });
 
+  const maskHex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+  function patchMaskBytes(raw,uid){
+    const records=new Map(),dv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+    for(let pos=0;pos<raw.length;){
+      const n=Number(dv.getBigUint64(pos+18,true)),key=BigInt('0x'+maskHex(raw.subarray(pos+2,pos+18)));
+      records.set(key,{type:dv.getUint16(pos,true),data:raw.subarray(pos+26,pos+26+n)});
+      pos+=26+n;
+    }
+    for(const [addr,row] of records)if(row.type===4&&row.data.length===16&&maskHex(row.data)===uid){
+      const mask=records.get(addr^0xb8d7c9e881c4aa1855aa13e2d5352839n^0x9b3809c5b3567cbc61b7590eec26ecc2n);
+      if(mask?.type===0)return mask.data;
+    }
+  }
+  const materialIndices=async(label,expected)=>{
+    const raw=decode64((await call('scene.export',{format:'glb',includeData:true})).base64);
+    const size=new DataView(raw.buffer).getUint32(12,true),doc=JSON.parse(new TextDecoder().decode(raw.subarray(20,20+size)));
+    const counts={};
+    for(const node of doc.nodes)if(node.mesh!==undefined)for(const part of doc.meshes[node.mesh].primitives){
+      const name=doc.materials[part.material]?.name||'Default';
+      counts[name]=(counts[name]||0)+doc.accessors[part.indices].count;
+    }
+    check(label,Object.keys(counts).length===Object.keys(expected).length&&Object.keys(expected).every(k=>counts[k]===expected[k]),counts);
+  };
+  add('materials/mask-visible-cut','materials',async()=>{
+    await call('view.set',{index:2,single:true,mode:'object',shading:'solid-isoparms'});
+    const {hash:id}=await create('spline','Behind glass'), data=chain([[-50,4,0],[50,4,0]]);
+    await call('spline.replace',{id,data});
+    await call('view.set',{index:2,single:true,focus:id});
+    const cover=await mesh({vertices:[-70,-70,10,70,-70,10,70,70,10,-70,70,10],indices:[0,1,2,0,2,3]});
+    const make=async(name,opac)=>(await call('material.create',{name,params:{opac}})).uid;
+    const glass=await make('Glass',65),paint=await make('Paint',0);
+    const assign=(material,faces)=>call('material.assign',{id:cover,material,...faces?{faces}:{}});
+    const cut=async(x,visibleOnly)=>{
+      const {screen:[u,v]}=await call('view.project',{id,point:[x,4,0]});
+      const result=await call('spline.lineCut',{id,line:[[u,v-22],[u,v+22]],segments:Object.keys(data.segments),visibleOnly,useSelection:false});
+      if(result.changed)await history('undo');
+      return result.changed;
+    };
+    const checkCut=async(label,left,right,visibleOnly=true)=>{
+      await call('scene.select',{ids:[],mode:'object'});
+      const result=[await cut(-28,visibleOnly),await cut(28,visibleOnly)];
+      check(label,result[0]===left&&result[1]===right,result);
+    };
+    await checkCut('Default blocks both cuts',false,false);
+    await assign(glass,[0]);await checkCut('Glass face permits only its cut',false,true);
+    await call('material.remove',{id:cover});await assign(glass);await checkCut('Glass base permits both cuts',true,true);
+    await assign(paint,[1]);await checkCut('Opaque face blocks only its cut',false,true);
+    await assign(paint,[0]);await checkCut('Masks cover both glass faces',false,false);
+    await checkCut('Through cut ignores masks',true,true,false);
+  });
+  if(!nativeExtensions||managedPrograms)add('materials/mask-pixels','materials',async()=>{
+    await create('render','Camera',{params:{renderer:'Viewport',realtime:'off','resolution x':128,'resolution y':80,samples:1}});
+    const id=await mesh({vertices:[-105,-105,-105,105,-105,-105,105,105,-105,-105,105,-105,-105,-105,105,105,-105,105,105,105,105,-105,105,105],
+      indices:[0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,2,3,7,2,7,6,1,2,6,1,6,5,0,4,7,0,7,3]},'Masked cube');
+    const faces=Array.from({length:12},(_,i)=>i),triangles=faces.flatMap(i=>[i,0,i+1,0,i+1,1]);
+    await call('uv.set',{id,triangles});
+    const paint=material=>call('material.assign',{id,material,faces});
+    const make=async(name,h)=>(await call('material.create',{name,params:{h,s:98,l:50,rough:57}})).uid;
+    const blue=await make('Blue',220),red=await make('Red',0);
+    const sample=async()=>{
+      await call('render.export',{kind:'image',download:false});
+      const {colors:[rgb]}=await call('render.pixels',{points:[[.5,.5]]});
+      const uv=await call('uv.inspect',{id,includeTriangles:true});
+      check('mask changes preserve every UV corner',closeVector(uv.triangles.flatMap(t=>t.uv.flat()),triangles,0));
+      return rgb;
+    };
+    const base=await sample();
+    await paint(blue);await paint(red);await roundtrip();
+    const before=await sample();
+    check('the last mask wins after Open',before[0]>before[2],before);
+    await paint(blue);
+    const after=await sample();
+    check('repainting with the same palette changes the visible face',after[2]>after[0],after);
+    await call('material.remove',{id});
+    const clear=await sample();
+    check('removing all masks restores the default material',closeVector(clear,base,0),{clear,base});
+    for(const [action,expected] of [['undo',after],['undo',before],['redo',after],['redo',clear]]){
+      await history(action);const actual=await sample();
+      check(action+' restores the visible mask exactly',closeVector(actual,expected,0),actual);
+    }
+    await call('material.assign',{id,material:red});
+    check('a whole-object assignment matches the original red mask',closeVector(await sample(),before,0));
+    await roundtrip();
+    await call('material.remove',{id});
+    check('removing a saved base material restores the unassigned color',closeVector(await sample(),base,0));
+    await history('undo');
+    check('Undo restores the saved base material',closeVector(await sample(),before,0));
+    await history('redo');
+    check('Redo restores the original unassigned color',closeVector(await sample(),base,0));
+  });
+  add('materials/shared-instance','materials',async()=>{
+    const source=await mesh(),make=async(name,h,rough=46)=>(await call('material.create',{name,params:{h,s:84,l:51,bump:35,rough}})).uid;
+    const base=await make('Base',20),accent=await make('Accent',95),own=await make('Local',240);
+    const bind=(id,material,extra={})=>call('material.assign',{id,material,...extra});
+    await bind(source,base);await bind(source,accent,{faces:[0]});
+    const {hash:copy}=await create('instance','Copy',{params:{object:source}});
+    await call('transform.set',{ids:[copy],channel:'position',axis:0,value:50,coordinates:'world'});
+    await materialIndices('The Instance inherits source masks',{Base:18,Accent:6});
+    await bind(copy,own);
+    await materialIndices('A local material overrides the entire occurrence',{Base:9,Accent:3,Local:12});
+    await history('undo');await materialIndices('Undo restores inherited masks',{Base:18,Accent:6});
+    const spare=await make('Shelf',20),same=await make('Incoming',20);
+    const present=async uid=>(await inspect()).materials.some(m=>m.uid===uid);
+    await bind(copy,same);
+    check('Only the bound duplicate rejoins the original UID',await present(base)&&await present(spare)&&!await present(same));
+    await materialIndices('Rejoining keeps a local base without inheriting a mask',{Base:21,Accent:3});
+    await history('undo');check('One Undo restores the incoming material',await present(same));
+    await materialIndices('The same Undo also restores inheritance',{Base:18,Accent:6});
+    await history('redo');check('Redo reapplies the binding and merge',!await present(same));
+    const close=await make('Close',20,46.000001);
+    await bind(copy,close);
+    check('Small authored Float64 differences remain distinct',await present(close)&&await present(base));
+    await roundtrip();
+    await materialIndices('HASH retains source masks and the local override',{Base:9,Accent:3,Close:12});
+  });
+  add('materials/shared-ancestor','materials',async()=>{
+    const {hash:parent}=await create('group','Parent'),source=await mesh();
+    await call('scene.update',{id:source,parent});
+    const {uid:base}=await call('material.create',{name:'Inherited',params:{h:20,s:70,l:50}});
+    const {uid:mask}=await call('material.create',{name:'Accent',params:{h:160,s:70,l:50}});
+    await call('material.assign',{id:parent,material:base});
+    await create('instance','Replica',{params:{object:source}});
+    await materialIndices('Source and Instance both inherit a parent base',{Inherited:24});
+    await call('material.assign',{id:source,material:mask,faces:[0]});
+    await materialIndices('An own mask blocks parent bindings on the source and Instance',{Default:18,Accent:6});
+    await history('undo');
+    await materialIndices('Undo restores inherited bindings to both occurrences',{Inherited:24});
+  });
+  add('materials/shared-animation','materials',async()=>{
+    const make=async(name,end)=>{
+      const {uid}=await call('material.create',{name,params:{rough:37,h:144,s:72}});
+      for(const [frame,value] of [[0,37],[10,end]])
+        await call('animation.key',{id:'mat:'+uid,path:'material:rough',frame,value,interpolation:'hard'});
+      return uid;
+    };
+    const slow=await make('Slow',41),fast=await make('Fast',42),copy=await make('Copy',41);
+    const present=async uid=>(await inspect()).materials.some(m=>m.uid===uid);
+    for(const material of [slow,fast,copy])await call('material.assign',{id:await mesh(),material});
+    check('Only identical complete tracks rejoin at a matching frame',await present(slow)&&await present(fast)&&!await present(copy));
+    await history('undo');check('Undo restores the duplicate track owner',await present(copy));
+    await history('redo');await roundtrip();
+    await call('animation.seek',{frame:10});
+    const rows=(await inspect()).materials,rough=uid=>rows.find(m=>m.uid===uid)?.rough;
+    check('HASH retains each animation on its canonical UID',rough(slow)===41&&rough(fast)===42&&rough(copy)===undefined,rows.map(m=>[m.name,m.rough]));
+  });
+  add('materials/patch-rebuild','materials',async()=>{
+    const {hash:id}=await create('cube','Patch material owner');
+    await call('scene.convert',{id});
+    await call('scene.update',{id,params:{mode:'organic',subdivision:2,'auto lod':false}});
+    const list=()=>call('material.surfaces',{id,action:'list'});
+    const initial=await list(),first=initial.cells[1],second=initial.cells[3];
+    check('Patch exposes distinct populated source cells',first?.triCount>0&&second?.triCount>0&&first.key!==second.key,initial);
+    const a=(await call('material.create',{name:'Patch face tint',params:{h:20,s:80,l:52}})).uid;
+    const b=(await call('material.create',{name:'Patch surface tint',params:{h:240,s:80,l:52}})).uid;
+    check('The two surface materials have distinct IDs',a!==b,[a,b]);
+    await call('material.assign',{id,material:a,faces:Array.from({length:first.triCount},(_,i)=>first.triStart+i)});
+    await call('material.surfaces',{id,action:'set',name:'Fastener cap',cells:[second.key]});
+    await call('material.assign',{id,material:b,surface:'Fastener cap'});
+    // Inspect the actual K.faces bits, including trailing all-zero bytes. These
+    // tiny masks are below the HASH compression threshold on both hosts.
+    const verify=async label=>{
+      const {cells,surfaces}=await list(),diagnostics=await call('diagnostics.materials',{id});
+      check(label+' resolves the named surface',diagnostics.valid&&surfaces[0]?.valid&&surfaces[0].resolvedCount===1,diagnostics);
+      const raw=decode64((await call('scene.export',{includeData:true,strictMaterials:true})).base64);
+      const triangles=cells.reduce((sum,c)=>sum+c.triCount,0);
+      for(const [uid,source] of [[a,first],[b,second]]){
+        const cell=cells.find(c=>c.key===source.key);
+        const expected=new Uint8Array(Math.ceil(triangles/8));
+        if(cell)for(let f=cell.triStart;f<cell.triStart+cell.triCount;f++)expected[f>>3]|=1<<(f&7);
+        const bits=patchMaskBytes(raw,uid);
+        check(label+' keeps exactly the intended faces',cell?.triCount>0&&!!bits&&maskHex(bits)===maskHex(expected),
+          {cell,actual:bits&&maskHex(bits),expected:maskHex(expected)});
+      }
+      return triangles;
+    };
+    const original=await verify('Initial');
+    await call('scene.update',{id,params:{subdivision:4}});
+    const rebuilt=await verify('Rebuilt');
+    check('Subdivision changed the triangle count',rebuilt>original,[original,rebuilt]);
+    await history('undo');check('Undo restores original topology',await verify('Undo')===original);
+    await history('redo');check('Redo restores new topology',await verify('Redo')===rebuilt);
+    await roundtrip();await verify('HASH reopen');
+    await call('scene.update',{id,params:{subdivision:3}});await verify('Second rebuild');
+    await call('material.surfaces',{id,action:'delete',name:'Fastener cap'});
+    const d=await call('diagnostics.materials',{id});
+    check('A missing named surface is reported before save',!d.valid&&d.warnings.some(w=>w.kind==='missing-surface'),d);
+    await rejected('scene.export',{strictMaterials:true});
+    for(const command of ['scene.export','scene.saveAs']){
+      const result=await call(command,{includeData:false});
+      check(command+' returns the unresolved named surface',result.materialWarnings?.some(w=>
+        w.id===id&&w.kind==='missing-surface'&&w.surface==='Fastener cap'&&w.tagUid),result.materialWarnings);
+      if(result.transfer?.id)await call('scene.export.release',{id:result.transfer.id});
+    }
+    await history('undo');await verify('Restored definition');
+  });
+  add('materials/patch-instance','materials',async()=>{
+    const source=await create('circle','Bearing profile',{params:{'angle approximation':20}});
+    const copies=[];
+    for(const x of [0,150]){
+      const copy=await create('instance','Bearing rim '+x,{params:{object:source.hash}});
+      if(x)await call('transform.set',{ids:[copy.hash],channel:'position',axis:0,value:x,coordinates:'world'});
+      copies.push(copy.hash);
+    }
+    const {hash:id}=await create('spline_patch','Two rims',{inputs:copies,params:{mode:'cad','auto lod':false}});
+    const list=()=>call('material.surfaces',{id,action:'list'});
+    const initial=await list();
+    check('Repeated profile cells have distinct keys',initial.cellCount===2&&initial.cells[0].key!==initial.cells[1].key,initial);
+    const key=initial.cells[1].key,local=key.split(',').map(e=>e.split('|').at(-1)).join(',');
+    const {uid:material}=await call('material.create',{name:'Second rim tint'});
+    await rejected('material.assign',{id,material,cells:[local]});
+    await call('material.surfaces',{id,action:'set',name:'Second rim',cells:[key]});
+    await call('material.assign',{id,material,surface:'Second rim'});
+    const verify=async label=>{
+      const {cells,surfaces}=await list(),report=await call('diagnostics.materials',{id});
+      const cell=cells.find(c=>c.key===key);
+      check(label+' resolves only the chosen occurrence',report.valid&&cell?.triCount>0&&surfaces[0]?.cellKeys[0]===key&&
+        surfaces[0].resolvedCount===1,[cells,surfaces,report]);
+      return cell.triCount;
+    };
+    const coarse=await verify('Original');
+    await call('scene.update',{id:source.hash,params:{'angle approximation':5}});
+    const fine=await verify('Fine');
+    check('Angle approximation changes the selected surface',fine>coarse,[coarse,fine]);
+    await history('undo');check('Source Undo restores each occurrence',await verify('Undo')===coarse);
+    await history('redo');await roundtrip();
+    check('HASH keeps occurrence paths',await verify('Reopened')===fine);
+    const instance=copies.find(uid=>key.includes('/'+uid+'|'));
+    check('The binding identifies its Instance',!!instance,key);
+    await call('scene.delete',{ids:[instance]});
+    const report=await call('diagnostics.materials',{id});
+    check('Deleting the bound Instance cannot paint its sibling',
+      !report.valid&&report.warnings.some(w=>w.kind==='missing-cell-key'),report);
+    await rejected('scene.export',{strictMaterials:true});
+    await history('undo');
+    check('Undo resolves the original occurrence again',await verify('Restored')===fine);
+  });
+  add('materials/patch-partial','materials',async()=>{
+    const {hash:id}=await create('cube','Partial face owner');
+    await call('scene.convert',{id});
+    await call('scene.update',{id,params:{mode:'organic',subdivision:2,'auto lod':false}});
+    const surface=async()=>(await call('material.surfaces',{id,action:'list'})).cells[1];
+    const cell=await surface(),{uid:material}=await call('material.create',{name:'Partial face tint',params:{h:87,s:70,l:50}});
+    check('The test selects part of a single cell',cell.triCount>1,cell);
+    await call('material.assign',{id,material,faces:[cell.triStart]});
+    const clean=await call('scene.export',{includeData:true,strictMaterials:true});
+    check('Strict export returns an empty warning list',clean.materialWarnings?.length===0,clean.materialWarnings);
+    const saved=decode64(clean.base64);
+    const open=async()=>{
+      await call('scene.new');
+      let binary='';
+      for(const b of saved)binary+=String.fromCharCode(b);
+      await call('scene.open',{name:'old-face-mask.hash',base64:btoa(binary)});
+    };
+    const resize=()=>call('scene.update',{id,params:{subdivision:4}});
+    const diagnostics=()=>call('diagnostics.materials',{id});
+    await open();
+    check('Exact partial mask is valid on its source layout',(await diagnostics()).valid);
+    await resize();
+    const report=await diagnostics();
+    check('A partial face cannot become a whole cell by accident',!report.valid&&report.warnings.some(w=>w.kind==='stale-face-mask'),report);
+    await rejected('scene.export',{strictMaterials:true});
+    await history('undo');
+    check('Undo makes the original partial mask valid again',(await diagnostics()).valid);
+    // Simulate a pre-cellMasks document. Only K.faces is changed, using
+    // actual source triangle ranges so this does not depend on cell order.
+    const mask=patchMaskBytes(saved,material);
+    check('Legacy input contains exactly the selected face',!!mask&&[...mask].every((b,i)=>b===(i===(cell.triStart>>3)?1<<(cell.triStart&7):0)));
+    for(let i=cell.triStart;i<cell.triStart+cell.triCount;i++)mask[i>>3]|=1<<(i&7);
+    await open();await resize();
+    const updated=await surface();
+    const bits=patchMaskBytes(decode64((await call('scene.export',{includeData:true,strictMaterials:true})).base64),material);
+    check('A complete legacy mask follows its cell after retessellation',updated.triCount>cell.triCount&&!!bits&&
+      Array.from({length:bits.length*8},(_,i)=>!!(bits[i>>3]&(1<<(i&7)))).every((b,i)=>b===(i>=updated.triStart&&i<updated.triStart+updated.triCount)),updated);
+  });
   add('materials/import-delete-undo','materials',async()=>{
     const obj='o Triangle\nv 0 0 0\nv 100 0 0\nv 0 100 0\nf 1 2 3\n';
     await call('scene.open',{name:'triangle.obj',base64:btoa(obj)});
@@ -824,6 +1812,226 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     });
   }
 
+  add('animation/expanded-transform','animation',async()=>{
+    const {hash:id}=await create('group','Large scale'),{hash:child}=await create('group','Large coordinate',{parent:id});
+    const frame=0,interpolation='hard',key=(id,path,value)=>({id,frame,interpolation,path,value});
+    await call('animation.key',key(id,'scale',[1e160,1,1]));
+    await call('animation.key',key(child,'position',[0,1e170,3]));
+    const verify=async()=>{
+      const root=await object(id),local=await object(child);
+      check('large scale and translation remain finite and accurate',
+        Math.abs(root.matrix[0]/1e160-1)<1e-14&&Math.abs(local.matrix[10]/1e170-1)<1e-14&&local.matrix[9]===0,
+        [root.matrix,local.matrix]);
+    };
+    await verify();
+    await rejected('animation.key',key(child,'position',[1e160,0,0]));
+    await verify();await roundtrip();await verify();
+  });
+  add('animation/expanded-time','animation',async()=>{
+    const {hash:id}=await create('group','Exact frame'),frame=Number.MAX_SAFE_INTEGER-2;
+    await call('animation.key',{id,path:'position',frame,value:[17,2,-3]});
+    await call('animation.seek',{frame,includeObjects:false});
+    const verify=async()=>{
+      const read=await call('animation.inspect');
+      check('exact timeline frame and total survive without rounding',read.frame===frame&&read.total===frame,read);
+    };
+    await verify();
+    await rejected('animation.seek',{frame:Number.MAX_SAFE_INTEGER+1});
+    await rejected('animation.key',{id,path:'position',frame:Number.MAX_SAFE_INTEGER+1,value:[0,0,0]});
+    await verify();await roundtrip();await verify();
+    await call('scene.new');
+    const fresh=await call('animation.inspect');
+    check('New clears the frame, timeline and channels',fresh.frame===0&&fresh.total===120&&!fresh.channels.length,fresh);
+  });
+  add('animation/expanded-timeline','animation',async()=>{
+    const {hash:id}=await create('group','Unkeyed source'),plain=await call('scene.export',{includeData:true});
+    await call('animation.key',{id,path:'position',frame:4321,value:[11,2,3]});
+    await call('animation.seek',{frame:3266,includeObjects:false});
+    const verify=async merged=>{
+      const t=await call('animation.inspect'),count=(await inspect()).objects.length;
+      check('Merge and replay keep the destination frame, duration and tracks',
+        t.frame===3266&&t.total===4321&&t.channels.some(c=>(c.id??c.target)===id),t);
+      check('Merge is a single reversible addition',merged?count>1:count===1,count);
+    };
+    await call('scene.merge',{url:'models/car.hash'});await verify(true);
+    await history('undo');await verify(false);await history('redo');await verify(true);
+    await call('scene.open',{name:'unkeyed.hash',base64:plain.base64});
+    const t=await call('animation.inspect');
+    check('Opening a HASH without animation replaces the old timeline',t.frame===0&&t.total===120&&!t.channels.length,t);
+  });
+  add('animation/expanded-skeleton-clip','animation',async()=>{
+    const base64=buildSkinnedBendGLB(),name='bend.glb',importClip=args=>call('morph.importSkeleton',{base64,name,...args});
+    const seed=await create('group','Preserve selection'),original=await snapshot(),before=await call('animation.inspect');
+    const info=await importClip({inspectOnly:true});
+    check('inspection describes the actual skin and animation',
+      info.skins?.[0]?.jointCount===2&&info.animations?.[0]?.name==='Bend90'&&info.skinnedMeshes?.[0]?.vertices===12,info);
+    for(const options of [{frameEnd:2,samples:5},{animation:1},{skin:1},{times:[0,-1]}])
+      await rejected('morph.importSkeleton',{base64,name,...options});
+    check('failed clips leave the document unchanged',stringify(await snapshot())===stringify(original));
+    const baked=await importClip({samples:5,frameStart:0,frameEnd:40}),id=baked.id;
+    check('omission of id imports a separate mesh',id!==seed.hash&&baked.domain==='polygon'&&baked.animation==='Bend90'&&
+      baked.poseCount===5&&baked.frames?.join()==='0,10,20,30,40',baked);
+    await history('undo');
+    check('one Undo removes both mesh and animation',!await object(id)&&
+      (await call('animation.inspect')).total===before.total);
+    await history('redo');
+    const read=async()=> (await call('morph.edit',{id,action:'inspect'})).tag;
+    const ids=async()=> (await read()).poses.map(p=>p.id).join();
+    const verify=async()=>{
+      check('pose identities survive replay',await ids()===baked.poses.map(p=>p.id).join());
+      for(const [frame,x] of [[0,-20],[20,-84.852813742],[40,-100]]){
+        await call('animation.seek',{frame,includeObjects:false});
+        const m=await call('mesh.inspect',{id}),minX=Math.min(...m.vertices.map(v=>v.position[0]));
+        check('joint transform at frame '+frame,closeNumber(minX,x,0.001),minX);
+      }
+    };
+    await verify();
+    const next=await importClip({id,times:[1,0.5,0],clearExisting:true,mode:'poses'});
+    check('explicit sample times and poses mode',next.frames.length===0&&next.poseCount===3&&await ids()===next.poses.map(p=>p.id).join());
+    await history('undo');
+    await verify();
+    const prior=await read(),reference=async()=> (await call('morph.edit',{id,action:'inspect',reference:true})).reference;
+    const rest=await reference();
+    check('the rest mesh stays straight after the bend',closeNumber(Math.max(...Object.values(rest.vertices).map(p=>p[1])),200,.001));
+    // Missing source previously recaptured the current deformed mesh as rest.
+    for(const args of [{},{base64:''},{base64,url:'bend.glb'},{base64,samples:5,frameEnd:2}])
+      await rejected('morph.importSkeleton',{id,clearExisting:true,...args});
+    check('rejected source preserves poses and rest',stringify(await read())===stringify(prior)&&stringify(await reference())===stringify(rest));
+    await history('redo');
+    check('failed imports preserve Redo',await ids()===next.poses.map(p=>p.id).join());
+    await history('undo');
+    await roundtrip();await verify();
+  });
+  const bendSpline=async()=>{
+    const {hash:id}=await create('spline','Skeleton target');
+    const data={version:2,approximation:{angle:10},next:20,freeHandles:{},vertices:{v2:[-20,100,0],v4:[-20,200,0]},
+      segments:{s5:{id:'s5',a:'v2',b:'v4',ha:[0,33,8],hb:[0,-33,8],sequence:'q5'}},
+      sequences:[{id:'q5',closed:false,first:'v2',segments:['s5']}]};
+    await call('spline.replace',{id,data});
+    return {id,data};
+  };
+  add('animation/expanded-morph-spline','animation',async()=>{
+    const {id}=await bendSpline(),edit=options=>call('morph.edit',{id,action:'set',...options});
+    await edit({action:'create'});
+    await edit({action:'add',name:'Stem',interpolation:'Linear'});
+    const deltas=[['v:v4',[1,0,0]],['hb:s5',[0,0,.25]]];
+    const verify=async pct=>{
+      const t=(await edit({action:'inspect'})).tag, c=(await call('spline.inspect',{id})).data, q=-1+4*pct/100;
+      check('spline percentage and interval survive',t.params.Stem===pct&&t.poses[0].min===-1&&t.poses[0].max===3,t);
+      check('sparse handle remains local to the moving endpoint',closeVector(c.vertices.v4,[-20+q,200,0],.0001)&&
+        closeVector(c.segments.s5.hb,[0,-33,8+.25*q],.0001),[c.vertices.v4,c.segments.s5.hb]);
+    };
+    await edit({min:-1,max:3,deltas,values:{Stem:325}});await verify(325);
+    await edit({values:{Stem:-325}});await verify(-325);
+    await history('undo');
+    await rejected('morph.edit',{id,action:'set',deltas:[['ha:missing',[0,1,2]]]});
+    await rejected('morph.edit',{id,action:'set',deltas:[...deltas,deltas[0]]});
+    await rejected('morph.edit',{id,action:'set',values:{Stem:-1e100}});
+    await verify(325);await history('redo');await verify(-325);
+    await roundtrip();await verify(-325);
+  });
+  add('animation/expanded-skeleton-spline','animation',async()=>{
+    const {id,data}=await bendSpline();
+    const base64=buildSkinnedBendGLB(),clip=await call('morph.importSkeleton',{id,base64,samples:5,frameEnd:40});
+    check('clip targets an existing spline',clip.id===id&&clip.domain==='spline'&&clip.poseCount===5,clip);
+    const verify=async()=>{
+      await call('animation.seek',{frame:40,includeObjects:false});
+      const c=(await call('spline.inspect',{id})).data;
+      check('spline point and polar handle follow the selected joint',
+        closeVector(c.vertices.v4,[-100,80,0],.001)&&closeVector(c.segments.s5.hb,[29.88277,0,7.24431],.001),
+        [c.vertices.v4,c.segments.s5.hb]);
+    };
+    await verify();
+    const read=async()=> (await call('morph.edit',{id,action:'inspect',reference:true})).reference;
+    const rest=await read();
+    await rejected('morph.importSkeleton',{id,clearExisting:true});
+    check('missing source cannot overwrite the rest cage',
+      closeVector(rest.vertices.v4,data.vertices.v4,.001)&&stringify(await read())===stringify(rest));
+    await roundtrip();await verify();
+  });
+  add('animation/expanded-skeleton-range','animation',async()=>{
+    const base64=buildSkinnedBendGLB(),frameStart=100001;
+    for(const options of [{samples:4294967295},{samples:5,frameStart:Number.MAX_SAFE_INTEGER-2}])
+      await rejected('morph.importSkeleton',{base64,...options});
+    check('oversized clips are refused before mesh import',!(await inspect()).objects.length);
+    const prior=await call('animation.inspect');
+    const clip=await call('morph.importSkeleton',{base64,frameStart,fps:500});
+    check('all exact frame samples are retained',clip.poseCount===501&&clip.frames.length===501&&
+      clip.frames.every((v,i)=>v===frameStart+i),clip.frames.length);
+    const verify=async()=>{
+      check('timeline reflects all 501 samples',(await call('animation.inspect')).total===frameStart+500);
+      await call('animation.seek',{frame:frameStart+250,includeObjects:false});
+      const m=await call('mesh.inspect',{id:clip.id}),x=Math.min(...m.vertices.map(v=>v.position[0]));
+      check('sample 250 is the exact 45 degree bend',closeNumber(x,-84.852813742,0.001),x);
+    };
+    await history('undo');
+    check('clip Undo restores the old timeline',(await call('animation.inspect')).total===prior.total);
+    await history('redo');await verify();await roundtrip();await verify();
+  });
+  add('animation/expanded-morph-weights','animation',async()=>{
+    const id=await mesh(TETRA,'Linear pose extrapolation');
+    const edit=options=>call('morph.edit',{id,action:'set',...options});
+    await edit({action:'create'});
+    const {tag}=await edit({action:'add',name:'Lift',min:-1,max:3,interpolation:'Linear'});
+    const path='tag:'+tag.uid+':Lift';
+    const verify=async pct=>{
+      const t=(await edit({action:'inspect'})).tag;
+      check('author percentage survives exactly',t.params.Lift===pct,t.params.Lift);
+      check('authored pose interval survives',t.poses[0].min===-1&&t.poses[0].max===3,t.poses[0]);
+      const p=(await call('mesh.inspect',{id,vertices:[0]})).vertices[0].position;
+      check('linear extrapolation uses the authored interval',closeVector(p,[0,(-1+4*pct/100)*.25,0],.0001),p);
+    };
+    await edit({deltas:[['0',[0,.25,0]]],values:{Lift:350}});
+    await verify(350);
+    await edit({values:{Lift:-350}});
+    await verify(-350);
+    await history('undo');await verify(350);
+    await rejected('morph.edit',{id,action:'set',values:{Lift:1e100}});
+    await rejected('animation.key',{id,path,frame:10,value:-1e100});
+    await verify(350);
+    await history('redo');await verify(-350);
+    for(const [frame,value] of [[0,-350],[20,350]])
+      await call('animation.key',{id,path,frame,value,interpolation:'hard'});
+    const seek=async frame=>{await call('animation.seek',{frame,includeObjects:false});await verify((frame-10)*35);};
+    await seek(10);await seek(20);await roundtrip();await seek(0);await seek(20);
+  });
+
+  add('animation/expanded-light','animation',async()=>{
+    const intensity=100000000000003.125,{hash:id}=await create('infinite','Exact light',{params:{intensity,'angular size':0}});
+    const verify=async(angle,energy=intensity)=>{
+      const {params}=await object(id);
+      check('light percentages and angular size are exact',params.intensity===energy&&params['angular size']===angle,params);
+    };
+    await verify(0);await roundtrip();await verify(0);
+    await call('scene.update',{id,params:{'angular size':174.125}});
+    await rejected('scene.update',{id,params:{'angular size':181}});
+    await rejected('scene.update',{id,params:{intensity:1e200}});
+    await verify(174.125);await history('undo');await verify(0);await history('redo');await verify(174.125);
+    await call('animation.key',{id,path:'param:intensity',frame:0,value:12345.125});
+    await verify(174.125,12345.125);
+    await rejected('animation.key',{id,path:'param:intensity',frame:0,value:1e200});
+    await history('undo');await verify(174.125);
+    await history('redo');await roundtrip();await verify(174.125,12345.125);
+  });
+  add('materials/expanded-values','materials',async()=>{
+    const id=await mesh(),params={emm:1000000001.25,bump:1000000001.5,heightBump:-1000000001.75,sssRadius:1000000.125};
+    const {uid}=await call('material.create',{name:'Exact fields',params});
+    await call('material.assign',{id,material:uid});
+    const verify=async()=>{
+      const row=(await inspect()).materials.find(m=>m.uid===uid);
+      check('extended material strengths and radius are exact',Object.entries(params).every(([key,v])=>row?.[key]===v),row);
+    };
+    await verify();
+    for(const key of Object.keys(params))await rejected('material.create',{params:{[key]:1e200}});
+    await roundtrip();await verify();
+  });
+  add('animation/sparse-time','animation',async()=>{
+    const {hash:id}=await create('group','Sparse'),frame=1000000000,position=[1,2,3];
+    await call('animation.key',{id,path:'position',frame,value:position});
+    await call('animation.seek',{frame,includeObjects:false});
+    const read=await call('animation.inspect'),p=(await call('view.project',{id,point:[0,0,0]})).point;
+    check('large exact key times survive seek',read.frame===frame&&closeVector(p,position,1e-3),{read,p});
+  });
   for(const interpolation of ['hard','soft'])for(const axis of [0,1,2]){
     add(`animation/position/${interpolation}/axis=${axis}`,'animation',async()=>{
       const n=await create('group','Animated'),a=[0,0,0],b=[0,0,0];b[axis]=100;

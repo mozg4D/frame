@@ -407,6 +407,46 @@ async function livePerspective(page,web,desktop,dir){
   return out;
 }
 
+async function cameraFields(web,desktop,dir){
+  const names=['solid','wireframe','solid-wire','isoparms','solid-isoparms','off','render','render-wire','render-isoparms'];
+  await web('scene.new');
+  const pose=(await web('scene.inspect')).view.camera.slice(0,12);
+  for(const [i,modes] of [[0,1,2,3],[4,5,6,7],[8,3,7,1]].entries()){
+    const camera=[...pose,1,2,1e-4,0,-6,1e10,3,0,53,0,1,...modes];
+    await web('view.set',{camera});
+    const a=join(dir,'web-modes-'+i+'.hash'),b=join(dir,'desktop-modes-'+i+'.hash');
+    await stream(web,a);
+    await desktop('scene.open',{path:a});
+    const expected=modes.map(m=>names[m]);
+    assert.deepEqual((await desktop('scene.inspect')).view.shadings,expected);
+    await stream(desktop,b);
+    await web('scene.open',{url:'/'+relative(repoRoot,b).split(sep).join('/')});
+    const {view}=await web('scene.inspect');
+    assert.deepEqual(view.shadings,expected);
+    assert.deepEqual(view.camera.slice(23),modes);
+    for(const k of [14,17,20])assert.ok(Math.abs(view.camera[k]/camera[k]-1)<1e-12);
+  }
+  for(const [i,api] of [web,desktop].entries()){
+    await api('scene.new');
+    const {hash}=await api('scene.create',{type:'render',params:{realtime:'off',fov:2.875}});
+    const read=async call=>(await call('scene.inspect')).objects.find(o=>o.hash===hash).params.fov;
+    assert.equal(await read(api),2.875);
+    for(const fov of [0,180])await assert.rejects(()=>api('scene.update',{id:hash,params:{fov}}));
+    await api('scene.update',{id:hash,params:{fov:175.625}});
+    assert.equal(await read(api),175.625);
+    await api('edit.history',{action:'undo'});
+    assert.equal(await read(api),2.875);
+    await api('edit.history',{action:'redo'});
+    const file=join(dir,'camera-fov-'+i+'.hash'),other=i?web:desktop;
+    await stream(api,file);
+    await other('scene.open',i?{url:'/'+relative(repoRoot,file).split(sep).join('/')}:{path:file});
+    assert.equal(await read(other),175.625);
+  }
+  await web('scene.new');
+  await desktop('scene.new');
+  console.log('PASS all nine saved shading modes, projection scales and Camera FOV in both directions');
+}
+
 async function cameraRoundTrip(web,desktop,dir){
   const result=[];
   const cameraOf=async file=>{
@@ -628,7 +668,7 @@ async function orderedUnits(web,desktop,dir){
   assert.ok(!headers.has(H.K.units));
   const parts=[...headers.values()].reverse().map(h=>data.subarray(h.offset-26,h.offset+h.length));
   const out=[];
-  for(const [display,rescale] of [[1,2],[2,3],[1,3],[2,2]]){
+  for(const [display,rescale] of [[1,2],[2,3],[1,3],[2,2],[0,6],[4,1],[5,4],[6,0],[3,5]]){
     const pair=Uint8Array.of(display,rescale);
     const units=(await H.pack({id:H.K.units,type:H.T.bytes,value:pair})).blob;
     const input=Buffer.from(await new Blob([units,...parts]).arrayBuffer());
@@ -688,6 +728,7 @@ export async function documentHash(web,desktop,page) {
   try {
     const forward=await direction(web,desktop,false,dir),back=await direction(desktop,web,true,dir);
     forward.cameras=await cameraRoundTrip(web,desktop,dir);
+    await cameraFields(web,desktop,dir);
     forward.perspectives=await livePerspective(page,web,desktop,dir);
     forward.flags=await branchFlags(page,web,desktop,dir);
     forward.libraries=await materialRoundTrip(web,desktop,dir);

@@ -100,7 +100,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
                 if (scrubAffectsPivot_) scene.setLocalPivot(scrubEntity_, scrubBeforePivot_);
                 else                    scene.setLocalTransform(scrubEntity_, scrubBeforeLocal_);
             } else if (!scrubBeforeAttr_.empty()) {
-                restoreAttrSnaps(scene, scrubBeforeAttr_);
+                scene.finishAttributes(scrubBeforeAttr_);
             } else {
                 // P1-01: Focus-loss rollback for generic numeric fields & Crease Angle
                 if (scrubFieldId_ == kMeshCreaseDeg) {
@@ -165,7 +165,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         } else if (isMatEd && activeMaterial_ < scene.materials().size()) {
             scene.updateMaterial(activeMaterial_, editSessionBeforeMat_);
         } else if (!editSessionBeforeAttr_.empty()) {
-            restoreAttrSnaps(scene, editSessionBeforeAttr_);
+            scene.finishAttributes(editSessionBeforeAttr_);
         } else if (editFieldId_ == kMeshCreaseDeg) {
             pendingCreaseDeg_        = -1.0f;
             pendingCreaseRecordUndo_ = false;
@@ -193,7 +193,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
     if (enumScrubAct_ != 0u) {
         if (enumScrubMutated_) {
             if (!enumScrubBeforeAttr_.empty()) {
-                restoreAttrSnaps(scene, enumScrubBeforeAttr_);
+                scene.finishAttributes(enumScrubBeforeAttr_);
             } else if (enumScrubEntity_.isValid() && scene.isAlive(enumScrubEntity_)) {
                 if (enumScrubAct_ == kActLightKindCycle) {
                     if (const auto* lp = scene.lightParams(enumScrubEntity_)) {
@@ -487,20 +487,16 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
                 }
             }
             if (targetSp && targetSp->hasPatchUV) {
-                for (const auto& poly : targetSp->patchUV.byIndex) {
-                    for (const Vec2f& c : poly) {
-                        if (!std::isfinite(c.x) || !std::isfinite(c.y)) continue;
-                        minU = std::min(minU, c.x); maxU = std::max(maxU, c.x);
-                        minV = std::min(minV, c.y); maxV = std::max(maxV, c.y);
+                auto include = [&](const auto& loop) {
+                    for (auto p : loop) {
+                        const f32 u = static_cast<f32>(p.x), v = static_cast<f32>(p.y);
+                        if (!std::isfinite(u) || !std::isfinite(v)) continue;
+                        minU = std::min(minU, u); maxU = std::max(maxU, u);
+                        minV = std::min(minV, v); maxV = std::max(maxV, v);
                     }
-                }
-                for (const auto& [k, poly] : targetSp->patchUV.byKey) {
-                    for (const Vec2f& c : poly) {
-                        if (!std::isfinite(c.x) || !std::isfinite(c.y)) continue;
-                        minU = std::min(minU, c.x); maxU = std::max(maxU, c.x);
-                        minV = std::min(minV, c.y); maxV = std::max(maxV, c.y);
-                    }
-                }
+                };
+                for (const auto& loop : targetSp->patchUV.byIndex) include(loop);
+                for (const auto& [key, loop] : targetSp->patchUV.byKey) include(loop);
             }
             const f32 spanU = std::max(maxU - minU, 1e-4f);
             const f32 spanV = std::max(maxV - minV, 1e-4f);
@@ -569,16 +565,17 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         const bool hasPatchCells = targetSp && targetSp->hasPatchUV &&
                                    (!targetSp->patchUV.byIndex.empty() || !targetSp->patchUV.byKey.empty());
         if (hasPatchCells) {
-            auto drawPatchLoop = [&](const std::vector<Vec2f>& poly, bool isCellSel) {
+            auto drawPatchLoop = [&](const std::vector<Vec2d>& poly, bool isCellSel) {
                 if (poly.size() < 2u) return;
                 const u32 col = isCellSel ? selWireCol : wireCol;
                 const f32 lw  = isCellSel ? 1.5f : 1.0f;
                 const u32 n   = static_cast<u32>(poly.size());
                 for (u32 k = 0; k < n; ++k) {
-                    const Vec2f& a = poly[k];
-                    const Vec2f& b = poly[(k + 1u) % n];
+                    const Vec2d& a = poly[k];
+                    const Vec2d& b = poly[(k + 1u) % n];
                     if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y)) continue;
-                    uiRenderer.pushLine(uvToPx(a.x, a.y), uvToPx(b.x, b.y), ur, lw, col);
+                    uiRenderer.pushLine(uvToPx(static_cast<f32>(a.x), static_cast<f32>(a.y)),
+                                        uvToPx(static_cast<f32>(b.x), static_cast<f32>(b.y)), ur, lw, col);
                 }
             };
             if (!targetSp->patchUV.byIndex.empty()) {

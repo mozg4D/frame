@@ -1,4 +1,5 @@
 #include "io/extra_io.hpp"
+#include "io/polygon_import.hpp"
 
 #include "core/utf8_path.hpp"
 #include "geometry/spline_authoring.hpp"
@@ -62,16 +63,6 @@ bool finitePosition(Vec3d p) {
     constexpr f64 limit = static_cast<f64>(std::numeric_limits<f32>::max());
     return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
            std::abs(p.x) <= limit && std::abs(p.y) <= limit && std::abs(p.z) <= limit;
-}
-
-bool readNonnegativeCount(std::istream& in, size_t& value, size_t maximum) {
-    std::string token;
-    if (!(in >> token) || token.empty() || token[0] == '-') return false;
-    u64 parsed = 0;
-    const auto r = std::from_chars(token.data(), token.data() + token.size(), parsed);
-    if (r.ec != std::errc{} || r.ptr != token.data() + token.size() || parsed > maximum) return false;
-    value = static_cast<size_t>(parsed);
-    return true;
 }
 
 template<class F>
@@ -160,18 +151,7 @@ bool writeFileBytes(const std::filesystem::path& path, std::span<const u8> data,
     return f.good();
 }
 
-u16 readU16LE(const u8* p) { u16 v; std::memcpy(&v, p, 2); return v; }
 u32 readU32LE(const u8* p) { u32 v; std::memcpy(&v, p, 4); return v; }
-u16 readU16BE(const u8* p) { return static_cast<u16>((static_cast<u16>(p[0]) << 8) | static_cast<u16>(p[1])); }
-u32 readU32BE(const u8* p) {
-    return (static_cast<u32>(p[0]) << 24) | (static_cast<u32>(p[1]) << 16) |
-           (static_cast<u32>(p[2]) << 8)  |  static_cast<u32>(p[3]);
-}
-u64 readU64BE(const u8* p) {
-    return (static_cast<u64>(readU32BE(p)) << 32) | static_cast<u64>(readU32BE(p + 4));
-}
-f32 readF32BE(const u8* p) { const u32 u = readU32BE(p); f32 f = 0.0f; std::memcpy(&f, &u, 4); return f; }
-f64 readF64BE(const u8* p) { const u64 u = readU64BE(p); f64 d = 0.0;  std::memcpy(&d, &u, 8); return d; }
 void appendU16LE(std::vector<u8>& out, u16 v) { out.push_back(static_cast<u8>(v & 0xFFu)); out.push_back(static_cast<u8>((v >> 8) & 0xFFu)); }
 void appendU32LE(std::vector<u8>& out, u32 v) {
     out.push_back(static_cast<u8>(v & 0xFFu));
@@ -308,146 +288,18 @@ bool extractXmlAttr(std::string_view tag, std::string_view attrName, std::string
 } // namespace
 
 // =============================================================================
-// 1. PLY (ASCII & Binary Little-Endian Import + Export)
+// 1-2. PLY and VTK readers share the editor import transaction.
 // =============================================================================
 
-static bool importPlyBytesImpl(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
-                    std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
-                    bool merge, f64 mmToSceneScale, std::string* outError, size_t meshBase) {
-    outResult = MeshImportResult{};
-    auto fail = [&](const char* why) { if (outError) *outError = why; return false; };
-    if (!std::isfinite(mmToSceneScale) || mmToSceneScale <= 0.0) return fail("Invalid PLY unit scale");
-    const std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    const size_t endHdrPos = sv.find("end_header");
-    // Header metadata is bounded independently of model geometry.
-    if (!sv.starts_with("ply\n") && !sv.starts_with("ply\r\n")) return fail("Not a PLY file");
-    if (endHdrPos == std::string_view::npos || endHdrPos > 1024 * 1024) return fail("Missing or oversized PLY header");
-    const size_t nl = sv.find('\n', endHdrPos);
-    if (nl == std::string_view::npos) return fail("Truncated PLY header");
-    const size_t bodyStart = nl + 1, bodySize = bytes.size() - bodyStart;
-    bool binary = false, bigEndian = false, haveFormat = false;
-    auto typeBytes = [](std::string_view t) -> size_t {
-        if (t == "char" || t == "uchar" || t == "int8" || t == "uint8") return 1;
-        if (t == "short" || t == "ushort" || t == "int16" || t == "uint16") return 2;
-        if (t == "int" || t == "uint" || t == "int32" || t == "uint32" || t == "float" || t == "float32") return 4;
-        if (t == "double" || t == "float64") return 8;
-        return 0;
-    };
-    auto integerType = [&](std::string_view t) { return typeBytes(t) && t != "float" && t != "float32" && t != "double" && t != "float64"; };
-    struct Prop { std::string type, name, countType; bool list = false; };
-    struct Element { std::string name; size_t count = 0; std::vector<Prop> props; };
-    std::vector<Element> elements;
-    size_t vertCount = 0;
-    bool haveVertices = false, haveFaces = false;
-    std::istringstream hdr(std::string(sv.substr(0, endHdrPos)));
-    std::string line;
-    while (std::getline(hdr, line)) {
-        std::istringstream ls(line);
-        std::string word;
-        ls >> word;
-        if (word == "format") {
-            std::string fmt, version;
-            if (haveFormat || !(ls >> fmt >> version) || version != "1.0") return fail("Invalid PLY format");
-            haveFormat = true;
-            if (fmt == "binary_little_endian") binary = true;
-            else if (fmt == "binary_big_endian") binary = bigEndian = true;
-            else if (fmt != "ascii") return fail("Unsupported PLY format");
-        } else if (word == "element") {
-            Element el;
-            if (!(ls >> el.name) || !readNonnegativeCount(ls, el.count, std::min<size_t>(bodySize, kInvalidU32))) return fail("PLY element count exceeds available data");
-            if (el.name == "vertex") {
-                if (haveVertices) return fail("Duplicate PLY vertex element");
-                haveVertices = true; vertCount = el.count;
-            } else if (el.name == "face") {
-                if (haveFaces) return fail("Duplicate PLY face element");
-                haveFaces = true;
-            }
-            elements.push_back(std::move(el));
-        } else if (word == "property") {
-            if (elements.empty()) return fail("PLY property without element");
-            Prop p;
-            if (!(ls >> p.type)) return fail("Truncated PLY property");
-            if (p.type == "list") {
-                p.list = true;
-                if (!(ls >> p.countType >> p.type >> p.name) || !integerType(p.countType)) return fail("Invalid PLY list property");
-            } else if (!(ls >> p.name)) return fail("Truncated PLY property");
-            if (!typeBytes(p.type)) return fail("Unsupported PLY scalar type");
-            elements.back().props.push_back(std::move(p));
-        }
-    }
-    if (!haveFormat || !haveVertices || !vertCount) return fail("PLY has no vertices or format");
-    size_t minimumBody = 0;
-    for (const auto& el : elements) {
-        size_t rowSize = 0;
-        bool x = false, y = false, z = false;
-        for (const auto& p : el.props) {
-            rowSize += binary ? typeBytes(p.list ? p.countType : p.type) : 1;
-            if (!p.list) { x |= p.name == "x"; y |= p.name == "y"; z |= p.name == "z"; }
-        }
-        if (el.name == "vertex" && (!x || !y || !z)) return fail("PLY vertex coordinates are missing");
-        if (el.count && (!rowSize || el.count > (bodySize - minimumBody) / rowSize)) return fail("PLY element count exceeds available data");
-        minimumBody += el.count * rowSize;
-    }
-    CanonicalMesh cm{};
-    cm.positions.resize(vertCount);
-    std::istringstream body(binary ? std::string{} : std::string(sv.substr(bodyStart)));
-    size_t at = bodyStart;
-    auto scalar = [&](std::string_view t, f64& v) -> bool {
-        if (!binary) return static_cast<bool>(body >> v) && std::isfinite(v);
-        const size_t n = typeBytes(t);
-        if (n > bytes.size() - at) return false;
-        const u8* p = bytes.data() + at; at += n;
-        if (t == "float" || t == "float32") { if (bigEndian) v = readF32BE(p); else { f32 f; std::memcpy(&f,p,4); v=f; } }
-        else if (t == "double" || t == "float64") { if (bigEndian) v = readF64BE(p); else std::memcpy(&v,p,8); }
-        else if (t == "uchar" || t == "uint8") v = *p;
-        else if (t == "char" || t == "int8") v = static_cast<i8>(*p);
-        else if (t == "ushort" || t == "uint16") v = bigEndian ? readU16BE(p) : readU16LE(p);
-        else if (t == "short" || t == "int16") v = static_cast<i16>(bigEndian ? readU16BE(p) : readU16LE(p));
-        else if (t == "uint" || t == "uint32") v = bigEndian ? readU32BE(p) : readU32LE(p);
-        else v = static_cast<i32>(bigEndian ? readU32BE(p) : readU32LE(p));
-        return std::isfinite(v);
-    };
-    for (const auto& el : elements) for (size_t row = 0; row < el.count; ++row) {
-        Vec3d pos{};
-        for (const auto& p : el.props) {
-            f64 value = 0;
-            if (!p.list) {
-                if (!scalar(p.type, value)) return fail("Invalid or truncated PLY scalar");
-                if (el.name == "vertex") {
-                    if (p.name == "x") pos.x = value;
-                    else if (p.name == "y") pos.y = value;
-                    else if (p.name == "z") pos.z = value;
-                }
-                continue;
-            }
-            if (!scalar(p.countType, value) || value < 0 || value != std::floor(value) || value > kInvalidU32) return fail("Invalid PLY list count");
-            const size_t n = static_cast<size_t>(value);
-            const size_t remaining = binary ? bytes.size() - at : static_cast<size_t>(body.rdbuf()->in_avail());
-            const size_t itemSize = binary ? typeBytes(p.type) : 1;
-            if (n > remaining / itemSize) return fail("PLY list exceeds available data");
-            const bool face = el.name == "face" && (p.name == "vertex_indices" || p.name == "vertex_index");
-            std::vector<u32> poly;
-            if (face) poly.reserve(n);
-            for (size_t k = 0; k < n; ++k) {
-                if (!scalar(p.type, value)) return fail("Truncated PLY list");
-                if (face) {
-                    if (value < 0 || value >= vertCount || value != std::floor(value)) return fail("PLY face index out of range");
-                    poly.push_back(static_cast<u32>(value));
-                }
-            }
-            if (face) {
-                if (n < 3 || n - 2 > (kInvalidU32 - cm.indices.size()) / 3) return fail("Invalid PLY polygon size");
-                for (size_t k = 1; k + 1 < n; ++k) cm.indices.insert(cm.indices.end(), {poly[0],poly[k],poly[k+1]});
-            }
-        }
-        if (el.name == "vertex") {
-            pos = pos * mmToSceneScale;
-            if (!finitePosition(pos)) return fail("PLY coordinate outside finite Float32 range");
-            cm.positions[row] = {static_cast<f32>(pos.x),static_cast<f32>(pos.y),static_cast<f32>(pos.z)};
-        }
-    }
-    if (cm.indices.size() < 3) return fail("PLY produced zero triangles");
-    finalizeImportedMesh(std::move(cm), name.empty() ? "PLY_Mesh" : name, scene, meshes, jobs, outResult, merge, meshBase);
+static bool importPolygons(PolygonReader reader, std::span<const u8> bytes, const std::string& name,
+                           SceneStore& scene, std::vector<CanonicalMesh>& meshes, JobSystem& jobs,
+                           MeshImportResult& result, bool merge, f64 scale, std::string* error, size_t meshBase) {
+    PolygonInput input;
+    if (!reader(bytes, scale, input, error)) return false;
+    CanonicalMesh cm;
+    cm.positions = std::move(input.positions);
+    cm.indices = std::move(input.indices);
+    finalizeImportedMesh(std::move(cm), name, scene, meshes, jobs, result, merge, meshBase);
     return true;
 }
 
@@ -495,177 +347,6 @@ bool exportSceneToPlyBytes(const SceneStore& scene, std::span<const CanonicalMes
 }
 
 // =============================================================================
-// 2. VTK (Legacy ASCII & BINARY POLYDATA Import, VTK 3.0..5.1 OFFSETS/CONNECTIVITY!)
-// =============================================================================
-
-static bool importVtkBytesImpl(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
-                    std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
-                    bool merge, f64 mmToSceneScale, std::string* outError, size_t meshBase) {
-    outResult = MeshImportResult{};
-    auto fail = [&](const char* why) { if (outError) *outError = why; return false; };
-    if (!std::isfinite(mmToSceneScale) || mmToSceneScale <= 0.0) return fail("Invalid VTK unit scale");
-    size_t off = 0;
-    auto lineAt = [&](std::string& line) {
-        if (off >= bytes.size()) return false;
-        size_t end = off;
-        while (end < bytes.size() && bytes[end] != '\n') ++end;
-        if (end - off > 1024 * 1024) return false;
-        line.assign(reinterpret_cast<const char*>(bytes.data() + off),end-off);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        off = end < bytes.size() ? end+1 : end;
-        return true;
-    };
-    std::string magic,title,format,dataset;
-    if (!lineAt(magic) || !magic.starts_with("# vtk DataFile Version ") || !lineAt(title) || !lineAt(format) || !lineAt(dataset)) return fail("Invalid VTK header");
-    while (dataset.find_first_not_of(" \t\r") == std::string::npos) if (!lineAt(dataset)) return fail("Missing VTK dataset");
-    const bool binary = format == "BINARY";
-    if ((!binary && format != "ASCII") || dataset != "DATASET POLYDATA") return fail("Unsupported VTK format or dataset");
-    CanonicalMesh cm{};
-    auto integerWidth = [](std::string_view type) -> size_t {
-        if (type=="vtktypeint64" || type=="long" || type=="unsigned_long" || type=="int64" || type=="uint64") return 8;
-        if (type=="int" || type=="unsigned_int" || type=="int32" || type=="uint32" || type=="vtktypeint32") return 4;
-        if (type=="short" || type=="unsigned_short" || type=="int16" || type=="uint16") return 2;
-        if (type=="char" || type=="unsigned_char" || type=="int8" || type=="uint8") return 1;
-        return 0;
-    };
-    auto readBeInt = [&](std::string_view type, u64& value) {
-        const size_t width=integerWidth(type);
-        if (!width || width > bytes.size()-off) return false;
-        const u8* p=bytes.data()+off; off+=width;
-        value=width==8?readU64BE(p):width==4?readU32BE(p):width==2?readU16BE(p):p[0];
-        return true;
-    };
-    auto point = [&](f64 x,f64 y,f64 z) {
-        const Vec3d p=Vec3d{x,y,z}*mmToSceneScale;
-        if (!finitePosition(p)) return false;
-        cm.positions.push_back({static_cast<f32>(p.x),static_cast<f32>(p.y),static_cast<f32>(p.z)});
-        return true;
-    };
-    auto polygon = [&](std::span<const u32> ids, bool strip, bool emit) {
-        for (u32 id:ids) if (id>=cm.positions.size()) return false;
-        if (!emit) return true;
-        if (ids.size()<3 || ids.size()-2>(kInvalidU32-cm.indices.size())/3) return false;
-        for (size_t j=0;j+2<ids.size();++j) {
-            cm.indices.push_back(strip?ids[j]:ids[0]);
-            cm.indices.push_back(strip && (j&1)?ids[j+2]:ids[j+1]);
-            cm.indices.push_back(strip && (j&1)?ids[j+1]:ids[j+2]);
-        }
-        return true;
-    };
-    auto cells = [&](const std::vector<u64>& offsets, const std::vector<u32>& conn, bool strip,bool emit) {
-        if (offsets.size()<2 || offsets.front()!=0 || offsets.back()!=conn.size()) return false;
-        for (size_t c=0;c+1<offsets.size();++c) {
-            const u64 a=offsets[c], b=offsets[c+1];
-            if (a>b || b>conn.size() || !polygon(std::span<const u32>(conn).subspan(static_cast<size_t>(a),static_cast<size_t>(b-a)),strip,emit)) return false;
-        }
-        return true;
-    };
-    if (!binary) {
-        std::istringstream ss(std::string(reinterpret_cast<const char*>(bytes.data()+off),bytes.size()-off));
-        std::string kw;
-        while (ss>>kw) {
-            if (kw=="POINT_DATA" || kw=="CELL_DATA") break;
-            if (kw=="POINTS") {
-                size_t n=0; std::string type;
-                if (!cm.positions.empty() || !readNonnegativeCount(ss,n,std::min<size_t>(kInvalidU32,bytes.size()/3)) || !(ss>>type)) return fail("Invalid VTK point count");
-                if (type!="float" && type!="double" && type!="float32" && type!="float64") return fail("Unsupported VTK point type");
-                cm.positions.reserve(n);
-                for (size_t i=0;i<n;++i) {
-                    f64 x,y,z;
-                    if (!(ss>>x>>y>>z) || !point(x,y,z)) return fail("Invalid or truncated VTK point");
-                }
-            } else if (kw=="POLYGONS" || kw=="TRIANGLE_STRIPS" || kw=="VERTICES" || kw=="LINES") {
-                const bool strip=kw=="TRIANGLE_STRIPS", emit=strip || kw=="POLYGONS";
-                size_t count=0,total=0;
-                if (cm.positions.empty() || !readNonnegativeCount(ss,count,bytes.size()) || !readNonnegativeCount(ss,total,bytes.size())) return fail("Invalid VTK cell counts");
-                const auto saved=ss.tellg(); std::string sub;
-                if (!(ss>>sub)) return fail("Truncated VTK cell data");
-                if (sub=="OFFSETS") {
-                    std::string type;
-                    if (!(ss>>type) || !integerWidth(type) || count<2) return fail("Invalid VTK offset type/count");
-                    std::vector<u64> offsets; offsets.reserve(count);
-                    for (size_t i=0;i<count;++i) { size_t v; if (!readNonnegativeCount(ss,v,total)) return fail("Invalid VTK offset"); offsets.push_back(v); }
-                    if (!(ss>>sub>>type) || sub!="CONNECTIVITY" || !integerWidth(type)) return fail("Missing VTK connectivity");
-                    std::vector<u32> conn; conn.reserve(total);
-                    for (size_t i=0;i<total;++i) { size_t v; if (!readNonnegativeCount(ss,v,cm.positions.size()-1)) return fail("Invalid VTK connectivity"); conn.push_back(static_cast<u32>(v)); }
-                    if (!cells(offsets,conn,strip,emit)) return fail("Invalid VTK cell offsets or indices");
-                } else {
-                    ss.clear(); ss.seekg(saved);
-                    size_t consumed=0;
-                    for (size_t i=0;i<count;++i) {
-                        size_t n=0;
-                        if (consumed>=total || !readNonnegativeCount(ss,n,total-consumed-1)) return fail("Invalid VTK polygon count");
-                        consumed+=n+1;
-                        std::vector<u32> ids; ids.reserve(n);
-                        for (size_t j=0;j<n;++j) { size_t v; if (!readNonnegativeCount(ss,v,cm.positions.size()-1)) return fail("Invalid or truncated VTK polygon"); ids.push_back(static_cast<u32>(v)); }
-                        if (!polygon(ids,strip,emit)) return fail("Invalid VTK polygon");
-                    }
-                    if (consumed!=total) return fail("VTK polygon size mismatch");
-                }
-            }
-        }
-    } else {
-        std::string line;
-        while (off<bytes.size()) {
-            while (off<bytes.size() && (bytes[off]=='\n' || bytes[off]=='\r')) ++off;
-            if (!lineAt(line)) break;
-            std::istringstream ls(line); std::string kw;
-            if (!(ls>>kw)) continue;
-            if (kw=="POINT_DATA" || kw=="CELL_DATA") break;
-            if (kw=="POINTS") {
-                size_t n=0; std::string type;
-                if (!cm.positions.empty() || !readNonnegativeCount(ls,n,kInvalidU32) || !(ls>>type)) return fail("Invalid VTK point count");
-                const bool dbl=type=="double" || type=="float64";
-                if (!dbl && type!="float" && type!="float32") return fail("Unsupported VTK point type");
-                const size_t width=dbl?8:4;
-                if (n>(bytes.size()-off)/(3*width)) return fail("Truncated VTK points");
-                cm.positions.reserve(n);
-                for (size_t i=0;i<n;++i) {
-                    const u8* p=bytes.data()+off; off+=3*width;
-                    if (!point(dbl?readF64BE(p):readF32BE(p),dbl?readF64BE(p+width):readF32BE(p+width),dbl?readF64BE(p+2*width):readF32BE(p+2*width))) return fail("Nonfinite VTK point");
-                }
-            } else if (kw=="POLYGONS" || kw=="TRIANGLE_STRIPS" || kw=="VERTICES" || kw=="LINES") {
-                const bool strip=kw=="TRIANGLE_STRIPS", emit=strip || kw=="POLYGONS";
-                size_t count=0,total=0;
-                if (cm.positions.empty() || !readNonnegativeCount(ls,count,bytes.size()) || !readNonnegativeCount(ls,total,bytes.size())) return fail("Invalid VTK cell counts");
-                const bool v51=bytes.size()-off>=7 && std::memcmp(bytes.data()+off,"OFFSETS",7)==0;
-                if (v51) {
-                    if (!lineAt(line)) return fail("Truncated VTK offsets");
-                    std::istringstream os(line); std::string sub,type; os>>sub>>type;
-                    const size_t width=integerWidth(type);
-                    if (!width || count<2 || count>(bytes.size()-off)/width) return fail("Invalid VTK offset count/type");
-                    std::vector<u64> offsets(count);
-                    for (u64& value:offsets) if (!readBeInt(type,value) || value>total) return fail("Invalid VTK offset");
-                    while (off<bytes.size() && (bytes[off]=='\n' || bytes[off]=='\r')) ++off;
-                    if (!lineAt(line)) return fail("Missing VTK connectivity");
-                    std::istringstream cs(line); cs>>sub>>type;
-                    const size_t cw=integerWidth(type);
-                    if (sub!="CONNECTIVITY" || !cw || total>(bytes.size()-off)/cw) return fail("Invalid VTK connectivity count/type");
-                    std::vector<u32> conn; conn.reserve(total);
-                    for (size_t i=0;i<total;++i) { u64 v; if (!readBeInt(type,v) || v>=cm.positions.size()) return fail("VTK connectivity index out of range"); conn.push_back(static_cast<u32>(v)); }
-                    if (!cells(offsets,conn,strip,emit)) return fail("Invalid VTK cell offsets or indices");
-                } else {
-                    if (total>(bytes.size()-off)/4) return fail("Truncated VTK polygon buffer");
-                    const size_t end=off+4*total;
-                    for (size_t i=0;i<count;++i) {
-                        if (end-off<4) return fail("Truncated VTK polygon count");
-                        const u32 n=readU32BE(bytes.data()+off); off+=4;
-                        if (n>(end-off)/4) return fail("VTK polygon exceeds buffer");
-                        std::vector<u32> ids(n);
-                        for (u32& id:ids) {id=readU32BE(bytes.data()+off);off+=4;}
-                        if (!polygon(ids,strip,emit)) return fail("VTK polygon index out of range");
-                    }
-                    if (off!=end) return fail("VTK polygon size mismatch");
-                }
-            }
-        }
-    }
-    if (cm.indices.size()<3) return fail("VTK contains no valid POLYDATA geometry");
-    finalizeImportedMesh(std::move(cm),name.empty()?"VTK_Mesh":name,scene,meshes,jobs,outResult,merge,meshBase);
-    return true;
-}
-
-// =============================================================================
 // 3. 3MF (Unified C++23 Web-Contract Decoder -> SceneStore)
 // =============================================================================
 
@@ -684,9 +365,6 @@ static bool import3mfBytesImpl(std::span<const u8> bytes, const std::string& nam
             const Vec3d p{m.positions[i] * mmToSceneScale, m.positions[i + 1] * mmToSceneScale, m.positions[i + 2] * mmToSceneScale};
             if (!finitePosition(p)) return fail("3MF vertex outside finite Float32 range");
         }
-        std::unordered_set<i32> pal;
-        for (const auto& r : m.ranges) if (r.material >= 0) pal.insert(r.material);
-        if (pal.size() > std::numeric_limits<u16>::max()) return fail("3MF material palette exceeds native addressing");
     }
 
     if (!merge) { scene.clear(); meshes.clear(); }
@@ -730,18 +408,18 @@ static bool import3mfBytesImpl(std::span<const u8> bytes, const std::string& nam
         const size_t triCount = cm.indices.size() / 3u;
         cm.triMaterialIds.assign(triCount, 0u);
         i32 primaryMat = -1;
+        MaterialSlotMap slots;
         for (const auto& r : src.ranges) {
             if (r.material < 0 || static_cast<size_t>(r.material) >= createdMats.size()) continue;
             if (primaryMat < 0) primaryMat = r.material;
             const u32 matId = createdMats[static_cast<size_t>(r.material)];
-            auto it = std::find(cm.materialPalette.begin(), cm.materialPalette.end(), matId);
-            if (it == cm.materialPalette.end()) {
-                cm.materialPalette.push_back(matId);
-                it = cm.materialPalette.end() - 1;
+            const auto slot = cm.materialSlot(matId, slots);
+            if (!slot) {
+                if (outError) *outError = "Invalid 3MF material";
+                return false;
             }
-            const u16 slot = static_cast<u16>(it - cm.materialPalette.begin() + 1);
             const size_t endTri = std::min<size_t>(triCount, static_cast<size_t>(r.start) + r.count);
-            for (size_t t = r.start; t < endTri; ++t) cm.triMaterialIds[t] = slot;
+            if (r.start < endTri) cm.triMaterialIds.fill(r.start, endTri - r.start, slot);
         }
         cm.computeCreaseNormals();
         cm.recomputeBounds();
@@ -924,7 +602,7 @@ bool exportSceneTo3mfBytes(const SceneStore& scene, std::span<const CanonicalMes
             u32 material = occ.materialId;
             const size_t triangle = t / 3;
             if (triangle < cm.triMaterialIds.size()) {
-                const u16 slot = cm.triMaterialIds[triangle];
+                const u32 slot = cm.triMaterialIds[triangle];
                 if (slot && slot <= cm.materialPalette.size()) material = cm.materialPalette[slot - 1];
             }
             po.triMaterials.push_back(material < scene.materials().size()
@@ -1432,8 +1110,8 @@ bool importPlyBytes(std::span<const u8> bytes, const std::string& name, SceneSto
                     bool merge, f64 mmToSceneScale, std::string* outError) {
     return importMeshTransaction(scene, meshes, outResult, merge, outError,
         [&](SceneStore& staged, std::vector<CanonicalMesh>& imported, MeshImportResult& result, size_t meshBase) {
-            return importPlyBytesImpl(bytes, name, staged, imported, jobs, result, merge,
-                                      mmToSceneScale, outError, meshBase);
+            return importPolygons(parsePly, bytes, name.empty() ? "PLY_Mesh" : name,
+                                  staged, imported, jobs, result, merge, mmToSceneScale, outError, meshBase);
         });
 }
 
@@ -1442,8 +1120,8 @@ bool importVtkBytes(std::span<const u8> bytes, const std::string& name, SceneSto
                     bool merge, f64 mmToSceneScale, std::string* outError) {
     return importMeshTransaction(scene, meshes, outResult, merge, outError,
         [&](SceneStore& staged, std::vector<CanonicalMesh>& imported, MeshImportResult& result, size_t meshBase) {
-            return importVtkBytesImpl(bytes, name, staged, imported, jobs, result, merge,
-                                      mmToSceneScale, outError, meshBase);
+            return importPolygons(parseVtk, bytes, name.empty() ? "VTK_Mesh" : name,
+                                  staged, imported, jobs, result, merge, mmToSceneScale, outError, meshBase);
         });
 }
 
@@ -1486,20 +1164,33 @@ bool importSvgBytes(std::span<const u8> bytes, const std::string& name, SceneSto
 
 bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
                          std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
-                         bool merge, f64 mmToSceneScale, std::string* outError) {
+                         bool merge, f64 mmToSceneScale, std::string* outError,
+                         std::optional<std::span<const u8>> payload) {
     return checkedExtraImport([&] {
         std::string ext = pathToUtf8(path.extension());
         for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-        if (ext == ".gltf") {
-            return importGltfJsonFile(path, scene, meshes, jobs, outResult, merge, outError);
-        }
-        if (ext == ".step" || ext == ".stp") {
-            return importStepFile(path, scene, meshes, jobs, outResult, merge, outError);
-        }
-        std::vector<u8> bytes;
-        if (!readFileBytes(path, bytes, outError)) return false;
         const std::string stem = pathToUtf8(path.stem());
+        if (ext == ".obj") return payload
+            ? importObjBytes(*payload, stem, {}, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError)
+            : loadObjFile(path, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+        if (ext == ".stl") return payload
+            ? importStlBytes(*payload, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError)
+            : loadStlFile(path, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
+        if (ext == ".glb" || ext == ".gltf") {
+            if (payload) return importGlbBytes(*payload, stem, scene, meshes, jobs, outResult, merge, outError);
+            if (ext == ".gltf") return importGltfJsonFile(path, scene, meshes, jobs, outResult, merge, outError);
+            return loadGlbFile(path, scene, meshes, jobs, outResult, merge, outError);
+        }
+        if (ext == ".step" || ext == ".stp") return payload
+            ? importStepBytes(*payload, stem, scene, meshes, jobs, outResult, merge, outError)
+            : importStepFile(path, scene, meshes, jobs, outResult, merge, outError);
+        if (ext != ".ply" && ext != ".vtk" && ext != ".3mf" && ext != ".svg" && ext != ".dxf") {
+            if (outError) *outError = "Unsupported file format: " + ext;
+            return false;
+        }
+        std::vector<u8> storage;
+        if (!payload && !readFileBytes(path, storage, outError)) return false;
+        const auto bytes = payload.value_or(std::span<const u8>(storage));
         if (ext == ".ply") return importPlyBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
         if (ext == ".vtk") return importVtkBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
         if (ext == ".3mf") return import3mfBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
@@ -1508,9 +1199,7 @@ bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
             if (ok && !merge) meshes.clear();
             return ok;
         }
-        if (ext == ".dxf") return importDxfBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-        if (outError) *outError = "Unsupported file format: " + ext;
-        return false;
+        return importDxfBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
     }, outResult, outError);
 }
 

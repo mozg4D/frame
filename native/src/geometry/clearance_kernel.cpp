@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <queue>
+#include <unordered_map>
 #include <utility>
 
 namespace frame::clearance {
@@ -327,7 +329,7 @@ inline bool isFiniteVec3(const Vec3d& v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
-// Flat AABB-BVH over triangles of one ClearanceMesh.
+// Flat AABB-BVH over triangles of one mesh or the root boxes of an entire set.
 struct TriBvh {
     static constexpr u32 kLeafMax = 4u;
 
@@ -344,44 +346,67 @@ struct TriBvh {
     std::vector<Box3d>   triBoxes;
     Box3d                rootBox;
 
-    void build(const ClearanceMesh& m) {
+    // Build only exact root bounds for instances until the pair queue needs
+    // their triangle hierarchy. Nearest and sweep then share the same tree.
+    bool build(const ClearanceMesh& m, bool boundsOnly = false) {
         mesh = &m;
-        const u32 triCount = static_cast<u32>(m.indices.size() / 3u);
+        const u32 triCount = static_cast<u32>(m.packedIndices.empty() ? m.indices.size() / 3 : m.packedIndices.size() / 12);
         nodes.clear();
         triOrder.clear();
         triBoxes.clear();
         rootBox = Box3d{};
-        if (triCount == 0u) return;
-
-        triOrder.resize(triCount);
-        triBoxes.resize(triCount);
-        std::vector<Vec3d> centroids(triCount);
+        if (!triCount) return false;
+        if (!boundsOnly) {
+            triOrder.resize(triCount);
+            triBoxes.resize(triCount);
+        }
 
         const u32 vCount = static_cast<u32>(m.vertices.size());
         u32 validCount = 0u;
         for (u32 t = 0; t < triCount; ++t) {
-            const u32 i0 = m.indices[t * 3u + 0u];
-            const u32 i1 = m.indices[t * 3u + 1u];
-            const u32 i2 = m.indices[t * 3u + 2u];
+            const u32 i0 = m.index(t * 3u + 0u);
+            const u32 i1 = m.index(t * 3u + 1u);
+            const u32 i2 = m.index(t * 3u + 2u);
             if (i0 >= vCount || i1 >= vCount || i2 >= vCount) continue;
             const Vec3d& p0 = m.vertices[i0];
             const Vec3d& p1 = m.vertices[i1];
             const Vec3d& p2 = m.vertices[i2];
             if (!isFiniteVec3(p0) || !isFiniteVec3(p1) || !isFiniteVec3(p2)) continue;
+            if (boundsOnly) {
+                rootBox.expand(p0); rootBox.expand(p1); rootBox.expand(p2);
+                continue;
+            }
             Box3d b;
             b.expand(p0);
             b.expand(p1);
             b.expand(p2);
             triBoxes[t] = b;
-            centroids[t] = (b.mn + b.mx) * 0.5;
             triOrder[validCount++] = t;
-            rootBox.expand(b);
         }
+        if (boundsOnly) return rootBox.mn.x <= rootBox.mx.x;
         triOrder.resize(validCount);
-        if (validCount == 0u) return;
+        partition();
+        return validCount != 0;
+    }
 
-        nodes.reserve(validCount * 2u);
+    const TriBvh& detail() {
+        if (nodes.empty()) build(*mesh);
+        return *this;
+    }
+
+    void partition() {
+        const auto validCount = static_cast<u32>(triOrder.size());
+        if (!validCount) return;
+        if (validCount <= kLeafMax) {
+            for (u32 i : triOrder) rootBox.expand(triBoxes[i]);
+            nodes.push_back({rootBox, 0u, 0u, validCount});
+            return;
+        }
+        std::vector<Vec3d> centroids(triBoxes.size());
+        for (u32 i : triOrder) centroids[i] = (triBoxes[i].mn + triBoxes[i].mx) * 0.5;
+        nodes.reserve(validCount);
         buildRec(0u, validCount, centroids, 0u);
+        rootBox = nodes.front().box;
     }
 
     u32 buildRec(u32 start, u32 count, const std::vector<Vec3d>& centroids, u32 depth) {
@@ -444,98 +469,13 @@ struct NodePairItem {
     bool operator>(const NodePairItem& o) const { return dist > o.dist; }
 };
 
-// Evaluates exact closest points between bvhA (shifted by shiftA) and bvhB, pruned by upperBoundDist.
-ClosestPointsResult bvhPairDistance(const TriBvh& bvhA, const TriBvh& bvhB,
-                                    const Vec3d& shiftA, f64 upperBoundDist = kInf) {
-    ClosestPointsResult best{};
-    if (bvhA.empty() || bvhB.empty()) return best;
-
-    const Box3d rootA = bvhA.rootBox.shifted(shiftA);
-    const f64 rootD = boxBoxDist(rootA, bvhB.rootBox);
-    if (rootD >= upperBoundDist) return best;
-
-    f64 bestDist = upperBoundDist;
-    std::priority_queue<NodePairItem, std::vector<NodePairItem>, std::greater<NodePairItem>> pq;
-    pq.push({rootD, 0u, 0u});
-
-    const ClearanceMesh& mA = *bvhA.mesh;
-    const ClearanceMesh& mB = *bvhB.mesh;
-
-    while (!pq.empty()) {
-        const NodePairItem cur = pq.top();
-        pq.pop();
-        if (cur.dist >= bestDist) break;
-
-        const TriBvh::Node& nA = bvhA.nodes[cur.nodeA];
-        const TriBvh::Node& nB = bvhB.nodes[cur.nodeB];
-        const bool leafA = (nA.count > 0u);
-        const bool leafB = (nB.count > 0u);
-
-        if (leafA && leafB) {
-            for (u32 ia = nA.left; ia < nA.left + nA.count; ++ia) {
-                const u32 tA = bvhA.triOrder[ia];
-                const Box3d tbA = bvhA.triBoxes[tA].shifted(shiftA);
-                const Vec3d a0 = mA.vertices[mA.indices[tA * 3u + 0u]] + shiftA;
-                const Vec3d a1 = mA.vertices[mA.indices[tA * 3u + 1u]] + shiftA;
-                const Vec3d a2 = mA.vertices[mA.indices[tA * 3u + 2u]] + shiftA;
-
-                for (u32 ib = nB.left; ib < nB.left + nB.count; ++ib) {
-                    const u32 tB = bvhB.triOrder[ib];
-                    if (boxBoxDist(tbA, bvhB.triBoxes[tB]) >= bestDist) continue;
-
-                    const Vec3d& b0 = mB.vertices[mB.indices[tB * 3u + 0u]];
-                    const Vec3d& b1 = mB.vertices[mB.indices[tB * 3u + 1u]];
-                    const Vec3d& b2 = mB.vertices[mB.indices[tB * 3u + 2u]];
-
-                    const ClosestPointsResult res = triangleTriangleDistance(a0, a1, a2, b0, b1, b2);
-                    if (!res.valid) continue;
-                    if (!best.valid || res.distance < bestDist) {
-                        bestDist         = res.distance;
-                        best             = res;
-                        best.idA         = mA.id;
-                        best.idB         = mB.id;
-                        best.occurrenceA = mA.occurrenceId;
-                        best.occurrenceB = mB.occurrenceId;
-                        best.triA        = tA;
-                        best.triB        = tB;
-                        if (best.intersecting || bestDist == 0.0) {
-                            best.distance = 0.0;
-                            return best;
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        const bool splitA = !leafA && (leafB || nA.box.extentMax() >= nB.box.extentMax());
-        if (splitA) {
-            const u32 c0 = nA.left;
-            const u32 c1 = nA.right;
-            const f64 d0 = boxBoxDist(bvhA.nodes[c0].box.shifted(shiftA), nB.box);
-            const f64 d1 = boxBoxDist(bvhA.nodes[c1].box.shifted(shiftA), nB.box);
-            if (d0 < bestDist) pq.push({d0, c0, cur.nodeB});
-            if (d1 < bestDist) pq.push({d1, c1, cur.nodeB});
-        } else {
-            const u32 c0 = nB.left;
-            const u32 c1 = nB.right;
-            const Box3d boxA = nA.box.shifted(shiftA);
-            const f64 d0 = boxBoxDist(boxA, bvhB.nodes[c0].box);
-            const f64 d1 = boxBoxDist(boxA, bvhB.nodes[c1].box);
-            if (d0 < bestDist) pq.push({d0, cur.nodeA, c0});
-            if (d1 < bestDist) pq.push({d1, cur.nodeA, c1});
-        }
-    }
-    return best;
-}
-
 // Exact minimum distance over s in [0, 1] between translating triangle A + s*delta and static triangle B:
 // min_{s in [0, 1]} dist(A + s*delta, B) == dist(Prism(A, delta), B).
 f64 sweptTriTriDistance(const Vec3d& a0, const Vec3d& a1, const Vec3d& a2,
                         const Vec3d& delta,
                         const Vec3d& b0, const Vec3d& b1, const Vec3d& b2,
                         f64 earlyExitThresh, bool earlyExit) {
-    if (!(safeNorm3(delta.x, delta.y, delta.z) > 1e-15)) {
+    if (delta.x == 0.0 && delta.y == 0.0 && delta.z == 0.0) {
         const ClosestPointsResult r0 = triangleTriangleDistance(a0, a1, a2, b0, b1, b2);
         return r0.valid ? r0.distance : kInf;
     }
@@ -567,19 +507,15 @@ f64 sweptTriTriDistance(const Vec3d& a0, const Vec3d& a1, const Vec3d& a2,
     return best;
 }
 
-// Exact minimum distance over t in [min(t0, t1), max(t0, t1)] between translating bvhA and static bvhB.
-f64 bvhPairSweptMinDist(const TriBvh& bvhA, const TriBvh& bvhB,
-                        const Vec3d& dir, f64 t0, f64 t1,
-                        f64 upperBoundDist, bool earlyExitAtBound) {
+// A nearest-point query and a translating prism query share the same
+// ordered node traversal. Only a point query needs triangle witnesses.
+f64 walkBvhPair(const TriBvh& bvhA, const TriBvh& bvhB, Vec3d shift0,
+                f64 upperBoundDist, ClosestPointsResult* nearest,
+                Vec3d shift1 = {}, Vec3d delta = {}, bool earlyExitAtBound = false) {
     if (bvhA.empty() || bvhB.empty()) return kInf;
-    const f64 tLo = std::min(t0, t1);
-    const f64 tHi = std::max(t0, t1);
-    const Vec3d shift0 = dir * tLo;
-    const Vec3d shift1 = dir * tHi;
-    const Vec3d delta  = dir * (tHi - tLo);
     auto sweptBox = [&](const Box3d& bx) -> Box3d {
         Box3d sb = bx.shifted(shift0);
-        sb.expand(bx.shifted(shift1));
+        if (!nearest) sb.expand(bx.shifted(shift1));
         return sb;
     };
 
@@ -608,24 +544,32 @@ f64 bvhPairSweptMinDist(const TriBvh& bvhA, const TriBvh& bvhB,
             for (u32 ia = nA.left; ia < nA.left + nA.count; ++ia) {
                 const u32 tA = bvhA.triOrder[ia];
                 const Box3d tbA = sweptBox(bvhA.triBoxes[tA]);
-                const Vec3d a0 = mA.vertices[mA.indices[tA * 3u + 0u]] + shift0;
-                const Vec3d a1 = mA.vertices[mA.indices[tA * 3u + 1u]] + shift0;
-                const Vec3d a2 = mA.vertices[mA.indices[tA * 3u + 2u]] + shift0;
+                const Vec3d a0 = mA.vertices[mA.index(tA * 3u + 0u)] + shift0;
+                const Vec3d a1 = mA.vertices[mA.index(tA * 3u + 1u)] + shift0;
+                const Vec3d a2 = mA.vertices[mA.index(tA * 3u + 2u)] + shift0;
 
                 for (u32 ib = nB.left; ib < nB.left + nB.count; ++ib) {
                     const u32 tB = bvhB.triOrder[ib];
                     if (boxBoxDist(tbA, bvhB.triBoxes[tB]) >= bestDist) continue;
 
-                    const Vec3d& b0 = mB.vertices[mB.indices[tB * 3u + 0u]];
-                    const Vec3d& b1 = mB.vertices[mB.indices[tB * 3u + 1u]];
-                    const Vec3d& b2 = mB.vertices[mB.indices[tB * 3u + 2u]];
+                    const Vec3d& b0 = mB.vertices[mB.index(tB * 3u + 0u)];
+                    const Vec3d& b1 = mB.vertices[mB.index(tB * 3u + 1u)];
+                    const Vec3d& b2 = mB.vertices[mB.index(tB * 3u + 2u)];
 
-                    const f64 d = sweptTriTriDistance(a0, a1, a2, delta, b0, b1, b2, upperBoundDist, earlyExitAtBound);
-                    if (d < bestDist) {
+                    if (nearest) {
+                        auto res = triangleTriangleDistance(a0, a1, a2, b0, b1, b2);
+                        if (!res.valid || (nearest->valid && res.distance >= bestDist)) continue;
+                        *nearest = std::move(res);
+                        nearest->triA = tA;
+                        nearest->triB = tB;
+                        if (nearest->intersecting) nearest->distance = 0.0;
+                        bestDist = nearest->distance;
+                    } else {
+                        const f64 d = sweptTriTriDistance(a0, a1, a2, delta, b0, b1, b2, upperBoundDist, earlyExitAtBound);
+                        if (d >= bestDist) continue;
                         bestDist = d;
-                        if (bestDist == 0.0) return 0.0;
-                        if (earlyExitAtBound && bestDist <= upperBoundDist) return bestDist;
                     }
+                    if (bestDist == 0.0 || (earlyExitAtBound && bestDist <= upperBoundDist)) return bestDist;
                 }
             }
             continue;
@@ -652,54 +596,161 @@ f64 bvhPairSweptMinDist(const TriBvh& bvhA, const TriBvh& bvhB,
     return bestDist;
 }
 
-bool isPairExcluded(const std::string& idA, const std::string& idB,
-                    const std::unordered_set<std::string>* excludedIds,
-                    const std::unordered_set<std::string>* excludedPairs) {
-    if (excludedIds && !excludedIds->empty()) {
-        if (excludedIds->count(idA) || excludedIds->count(idB)) return true;
+ClosestPointsResult bvhPairDistance(const TriBvh& a, const TriBvh& b, Vec3d shift, f64 limit) {
+    ClosestPointsResult best;
+    walkBvhPair(a, b, shift, limit, &best);
+    if (best.valid) {
+        best.idA = a.mesh->id;
+        best.idB = b.mesh->id;
+        best.occurrenceA = a.mesh->occurrenceId;
+        best.occurrenceB = b.mesh->occurrenceId;
     }
-    if (excludedPairs && !excludedPairs->empty()) {
-        std::string k1;
-        k1.reserve(idA.size() + 1u + idB.size());
-        k1 += idA;
-        k1.push_back('|');
-        k1 += idB;
-        if (excludedPairs->count(k1)) return true;
-        std::string k2;
-        k2.reserve(idB.size() + 1u + idA.size());
-        k2 += idB;
-        k2.push_back('|');
-        k2 += idA;
-        if (excludedPairs->count(k2)) return true;
+    return best;
+}
+
+f64 bvhPairSweptMinDist(const TriBvh& a, const TriBvh& b, Vec3d dir, f64 t0, f64 t1,
+                        f64 limit, bool earlyExitAtBound) {
+    if (t0 > t1) std::swap(t0, t1);
+    // Opposite finite endpoints can have an infinite span. Split at zero
+    // before multiplying it by a direction with zero components.
+    if (!std::isfinite(t1 - t0)) {
+        const auto left = walkBvhPair(a, b, dir * t0, limit, nullptr, {}, dir * -t0, earlyExitAtBound);
+        if (earlyExitAtBound && left <= limit) return left;
+        return std::min(left, walkBvhPair(a, b, {}, limit, nullptr, dir * t1, dir * t1, earlyExitAtBound));
     }
-    return false;
+    return walkBvhPair(a, b, dir * t0, limit, nullptr, dir * t1, dir * (t1 - t0), earlyExitAtBound);
 }
 
 } // namespace
 
+bool groupParts(std::span<PartRow> rows) {
+    if (rows.size() >= kInvalidU32) return false;
+    std::vector<u32> pending(rows.size()), order;
+    order.reserve(rows.size());
+    for (auto& row : rows) {
+        row.flags &= PartRow::Visible;
+        if (row.roots[0] != kInvalidU32) row.flags |= PartRow::From;
+        if (row.roots[1] != kInvalidU32) row.flags |= PartRow::To;
+        if (row.parent == kInvalidU32) continue;
+        if (row.parent >= rows.size()) return false;
+        ++pending[row.parent];
+    }
+    for (u32 i = 0; i < rows.size(); ++i) if (!pending[i]) order.push_back(i);
+    for (size_t i = 0; i < order.size(); ++i) {
+        const auto& child = rows[order[i]];
+        if (child.parent == kInvalidU32) continue;
+        rows[child.parent].flags |= child.flags & PartRow::Visible;
+        if (!--pending[child.parent]) order.push_back(child.parent);
+    }
+    if (order.size() != rows.size()) return false;
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        auto& child = rows[*it];
+        if (child.parent == kInvalidU32) continue;
+        const auto& parent = rows[child.parent];
+        child.flags |= parent.flags & (PartRow::From | PartRow::To);
+        // A root uses hidden occurrences only when its entire subtree is
+        // hidden. Explicitly requesting a hidden child still includes it.
+        if ((child.flags ^ parent.flags) & PartRow::Visible) continue;
+        for (u32 side : {0u, 1u}) child.roots[side] = std::min(child.roots[side], parent.roots[side]);
+    }
+    return true;
+}
+
+bool normalizeDirection(Vec3d& d) {
+    if (!isFiniteVec3(d)) return false;
+    f64 len = safeNorm3(d.x, d.y, d.z);
+    if (!std::isnormal(len)) {
+        const f64 scale = std::max({std::abs(d.x), std::abs(d.y), std::abs(d.z)});
+        if (scale == 0.0) return false;
+        d = {d.x / scale, d.y / scale, d.z / scale};
+        len = length(d);
+    }
+    d = d * (1.0 / len);
+    return true;
+}
+
+Mat4d projectionFrame(Vec3d unit) {
+    auto m = Mat4d::identity();
+    m.m[0] = unit.x; m.m[4] = unit.y; m.m[8] = unit.z;
+    return m;
+}
+
+bool selectProjectionCopies(std::span<ProjectionCopy> copies) {
+    if (copies.size() > kInvalidU32) return false;
+    for (size_t i = 0; i < copies.size(); ++i) {
+        const auto& c = copies[i];
+        if (!isFiniteVec3(c.row) || !std::isfinite(c.shift) ||
+            (c.previous != kInvalidU32 && c.previous >= i)) return false;
+    }
+    // Equal rows on one source have the same interval up to translation.
+    // Carry its two extreme indices forward and retire each consumed pair.
+    for (u32 i = 0; i < copies.size(); ++i) {
+        auto& c = copies[i];
+        const auto prev = std::exchange(c.previous, i);
+        c.keep = i;
+        if (prev == kInvalidU32) continue;
+        auto& p = copies[prev];
+        if (p.previous == kInvalidU32 || std::memcmp(&c.row, &p.row, sizeof(c.row))) continue;
+        if (copies[p.previous].shift <= c.shift) c.previous = p.previous;
+        if (copies[p.keep].shift >= c.shift) c.keep = p.keep;
+        p.previous = kInvalidU32;
+    }
+    // A live pair only refers to its own or earlier rows.
+    for (auto& c : copies) {
+        const auto hi = std::exchange(c.keep, 0u);
+        if (c.previous != kInvalidU32) copies[c.previous].keep = copies[hi].keep = 1;
+    }
+    return true;
+}
+
+void ProjectionInterval::include(f64 value) {
+    min = std::min(min, value);
+    max = std::max(max, value);
+}
+
+void ProjectionInterval::project(std::span<const Vec3d> worldMm, Vec3d unit) {
+    for (const auto& point : worldMm) include(dot(point, unit));
+}
+
+ProjectedGap measureProjection(ProjectionInterval from, ProjectionInterval to) {
+    const f64 gap = to.min - from.max;
+    return {gap, from.min - to.max, std::max(0.0, std::min(from.max, to.max) - std::max(from.min, to.min)),
+            gap * 0.001, to.min < from.max && from.min < to.max};
+}
+
+u32 ClearanceMesh::index(size_t i) const {
+    if (packedIndices.empty()) return indices[i];
+    u32 value;
+    std::memcpy(&value, packedIndices.data() + i * sizeof(value), sizeof(value));
+    return value;
+}
+
 ClearanceMesh buildClearanceMesh(std::string id,
                                  std::string occurrenceId,
-                                 const f32* positions,
+                                 const void* positions,
                                  u32 vertexCount,
-                                 const u32* indices,
+                                 const void* indices,
                                  u32 indexCount,
                                  const Mat4d& worldMatrix,
-                                 f64 coordScale) {
+                                 f64 coordScale, bool borrowIndices) {
     ClearanceMesh out;
     out.id = std::move(id);
     out.occurrenceId = std::move(occurrenceId);
     if (!positions || !indices || vertexCount == 0u || indexCount < 3u) return out;
+    // The wire protocol uses byte-aligned blocks. Copy straight into the
+    // transformed vertices and final index storage, even for odd-length IDs.
     out.vertices.resize(vertexCount);
-    for (u32 i = 0; i < vertexCount; ++i) {
-        const Vec3d p{
-            static_cast<f64>(positions[i * 3u + 0u]),
-            static_cast<f64>(positions[i * 3u + 1u]),
-            static_cast<f64>(positions[i * 3u + 2u])
-        };
-        out.vertices[i] = worldMatrix.transformPoint(p) * coordScale;
+    for (size_t i = 0; i < vertexCount; ++i) {
+        f32 p[3];
+        std::memcpy(p, static_cast<const u8*>(positions) + i * sizeof(p), sizeof(p));
+        out.vertices[i] = worldMatrix.transformPoint({p[0], p[1], p[2]}) * coordScale;
     }
-    const u32 usable = (indexCount / 3u) * 3u;
-    out.indices.assign(indices, indices + usable);
+    indexCount -= indexCount % 3u;
+    if (borrowIndices) out.packedIndices = {static_cast<const u8*>(indices), indexCount * sizeof(u32)};
+    else {
+        out.indices.resize(indexCount);
+        std::memcpy(out.indices.data(), indices, indexCount * sizeof(u32));
+    }
     return out;
 }
 
@@ -798,135 +849,178 @@ ClosestPointsResult triangleTriangleDistance(const Vec3d& a0, const Vec3d& a1, c
     return out;
 }
 
+// The triangle trees, exclusion counts and top-level index serve both
+// at-rest and swept queries. IDs can own more than one occurrence.
+struct PairQuery {
+    using Ids = std::pair<std::string_view, std::string_view>;
+    std::vector<TriBvh> moving, fixed;
+    TriBvh index;
+    std::vector<Ids> ignore;
+    u64 total = 0, excluded = 0;
+
+    PairQuery(const std::vector<ClearanceMesh>& setA, const std::vector<ClearanceMesh>& setB,
+              const std::unordered_set<std::string>* ids, const std::unordered_set<std::string>* pairs) {
+        if (setA.empty() || setB.empty()) return;
+        const auto prepare = [&](const auto& meshes, auto& out) {
+            u64 valid = 0;
+            out.reserve(meshes.size());
+            for (const auto& m : meshes) {
+                auto& tree = out.emplace_back();
+                if (tree.build(m, meshes.size() > 1)) {
+                    ++valid;
+                    if (!ids || !ids->contains(m.id)) continue;
+                }
+                out.pop_back();
+            }
+            return valid;
+        };
+        const u64 a = prepare(setA, moving), b = prepare(setB, fixed);
+        total = u64(moving.size()) * fixed.size();
+        if (total && pairs && !pairs->empty()) {
+            std::unordered_map<std::string_view, u64> left, right;
+            for (const auto& m : moving) ++left[m.mesh->id];
+            for (const auto& m : fixed) ++right[m.mesh->id];
+            for (std::string_view key : *pairs) {
+                for (size_t k = key.find('|'); k != key.npos; k = key.find('|', k + 1)) {
+                    const auto x = key.substr(0, k), y = key.substr(k + 1);
+                    if (left.contains(x) && right.contains(y)) ignore.emplace_back(x, y);
+                    if (left.contains(y) && right.contains(x)) ignore.emplace_back(y, x);
+                }
+            }
+            std::sort(ignore.begin(), ignore.end());
+            ignore.erase(std::unique(ignore.begin(), ignore.end()), ignore.end());
+            for (const auto& [x, y] : ignore) total -= left.at(x) * right.at(y);
+        }
+        excluded = a * b - total;
+        if (!total) return;
+        index.triBoxes.reserve(fixed.size());
+        for (const auto& mesh : fixed) index.triBoxes.push_back(mesh.rootBox);
+        index.triOrder.resize(fixed.size());
+        std::iota(index.triOrder.begin(), index.triOrder.end(), 0u);
+        index.partition();
+    }
+
+    // Merge by (lower bound, moving ordinal, fixed ordinal). Keep one head
+    // per moving mesh and materialize only the current row's ordered prefix.
+    // Shrinking the bound discards whole branches before triangle queries.
+    template<class Limit, class Visit>
+    void walk(Vec3d start, Vec3d end, Limit limit, Visit visit) {
+        if (!total) return;
+        using Item = std::pair<f64, u32>;
+        const auto box = [&](u32 i) {
+            auto b = moving[i].rootBox.shifted(start);
+            b.expand(moving[i].rootBox.shifted(end));
+            return b;
+        };
+        std::vector<Item> prefix;
+        prefix.reserve(moving.size());
+        for (u32 i = 0; i < moving.size(); ++i)
+            prefix.emplace_back(boxBoxDist(box(i), index.rootBox), i);
+        std::priority_queue<Item, std::vector<Item>, std::greater<>> rows({}, std::move(prefix));
+        while (!rows.empty()) {
+            const auto [first, i] = rows.top();
+            if (first > limit()) break;
+            rows.pop();
+            const auto bounds = box(i);
+            const auto cutoff = rows.empty() ? kInf : rows.top().first;
+            const bool inclusive = rows.empty() || i < rows.top().second;
+            f64 next = kInf;
+            prefix.clear();
+            const auto collect = [&](auto&& self, u32 id, f64 lb) -> void {
+                if (lb > limit() || lb >= next) return;
+                const auto& node = index.nodes[id];
+                if (!node.count) {
+                    u32 x = node.left, y = node.right;
+                    f64 dx = boxBoxDist(bounds, index.nodes[x].box), dy = boxBoxDist(bounds, index.nodes[y].box);
+                    if (dy < dx) { std::swap(x, y); std::swap(dx, dy); }
+                    self(self, x, dx);
+                    self(self, y, dy);
+                    return;
+                }
+                for (u32 k = node.left; k < node.left + node.count; ++k) {
+                    const u32 j = index.triOrder[k];
+                    const f64 d = boxBoxDist(bounds, index.triBoxes[j]);
+                    if (d < first || d > limit() || d >= next) continue;
+                    if (!ignore.empty() && std::binary_search(ignore.begin(), ignore.end(),
+                            Ids{moving[i].mesh->id, fixed[j].mesh->id})) continue;
+                    if (d < cutoff || (inclusive && d == cutoff)) prefix.emplace_back(d, j);
+                    else next = d;
+                }
+            };
+            collect(collect, 0, 0);
+            std::sort(prefix.begin(), prefix.end());
+            for (const auto& [lb, j] : prefix) {
+                if (lb > limit()) break;
+                if (!visit(moving[i].detail(), fixed[j].detail(), lb)) return;
+            }
+            if (next < kInf && next <= limit()) rows.emplace(next, i);
+        }
+    }
+};
+
+static ClosestPointsResult nearestPrepared(PairQuery& query, const Vec3d& shiftA,
+                                           u64* outPairsChecked, u64* outExcludedPairs) {
+    ClosestPointsResult best;
+    u64 checked = 0;
+    if (isFiniteVec3(shiftA)) {
+        const auto distance = [&] { return best.valid ? best.distance : kInf; };
+        query.walk(shiftA, shiftA, distance, [&](const TriBvh& a, const TriBvh& b, f64 lb) {
+            if (lb >= distance()) return false;
+            ++checked;
+            auto r = bvhPairDistance(a, b, shiftA, distance());
+            if (r.valid && r.distance < distance()) best = std::move(r);
+            return !best.intersecting && distance() != 0.0;
+        });
+        // Preserve the public count of eligible pairs, except for the
+        // documented early return at the first intersecting surface.
+        if (!best.intersecting && distance() != 0.0) checked = query.total;
+    }
+    if (outPairsChecked) *outPairsChecked = checked;
+    if (outExcludedPairs) *outExcludedPairs = isFiniteVec3(shiftA) ? query.excluded : 0u;
+    return best;
+}
+
 ClosestPointsResult computeClosestPoints(const std::vector<ClearanceMesh>& setA,
                                          const std::vector<ClearanceMesh>& setB,
                                          const Vec3d& shiftA,
                                          const std::unordered_set<std::string>* excludedIds,
                                          const std::unordered_set<std::string>* excludedPairs,
-                                         u32* outPairsChecked,
-                                         u32* outExcludedPairs) {
-    ClosestPointsResult globalBest{};
-    u32 checked = 0u;
-    u32 excluded = 0u;
-    if (!isFiniteVec3(shiftA)) {
-        if (outPairsChecked) *outPairsChecked = 0u;
-        if (outExcludedPairs) *outExcludedPairs = 0u;
-        return globalBest;
-    }
-
-    std::vector<TriBvh> bvhA(setA.size());
-    std::vector<TriBvh> bvhB(setB.size());
-    for (size_t i = 0; i < setA.size(); ++i) bvhA[i].build(setA[i]);
-    for (size_t j = 0; j < setB.size(); ++j) bvhB[j].build(setB[j]);
-
-    struct MeshPair {
-        f64    lb;
-        size_t i;
-        size_t j;
-    };
-    std::vector<MeshPair> pairs;
-    pairs.reserve(setA.size() * setB.size());
-    for (size_t i = 0; i < setA.size(); ++i) {
-        if (bvhA[i].empty()) continue;
-        const Box3d boxA = bvhA[i].rootBox.shifted(shiftA);
-        for (size_t j = 0; j < setB.size(); ++j) {
-            if (bvhB[j].empty()) continue;
-            if (isPairExcluded(setA[i].id, setB[j].id, excludedIds, excludedPairs)) {
-                ++excluded;
-                continue;
-            }
-            pairs.push_back({boxBoxDist(boxA, bvhB[j].rootBox), i, j});
-        }
-    }
-    std::sort(pairs.begin(), pairs.end(), [](const MeshPair& x, const MeshPair& y) {
-        return x.lb < y.lb;
-    });
-
-    f64 bestDist = kInf;
-    for (const auto& mp : pairs) {
-        ++checked;
-        if (mp.lb >= bestDist) continue;
-        const ClosestPointsResult res = bvhPairDistance(bvhA[mp.i], bvhB[mp.j], shiftA, bestDist);
-        if (res.valid) {
-            if (!globalBest.valid || res.distance < bestDist) {
-                bestDist = res.distance;
-                globalBest = res;
-                if (globalBest.intersecting || bestDist == 0.0) break;
-            }
-        }
-    }
-
-    if (outPairsChecked) *outPairsChecked = checked;
-    if (outExcludedPairs) *outExcludedPairs = excluded;
-    return globalBest;
+                                         u64* outPairsChecked,
+                                         u64* outExcludedPairs) {
+    PairQuery query(setA, setB, excludedIds, excludedPairs);
+    return nearestPrepared(query, shiftA, outPairsChecked, outExcludedPairs);
 }
 
 SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& movingSet,
                                            const std::vector<ClearanceMesh>& staticSet,
-                                           const SweptClearanceOptions& options) {
+                                           const SweptClearanceOptions& options,
+                                           Nearest* atRest) {
     SweptClearanceResult out{};
-    if (!std::isfinite(options.direction.x) || !std::isfinite(options.direction.y) || !std::isfinite(options.direction.z) ||
-        !std::isfinite(options.travelMin) || !std::isfinite(options.travelMax) ||
-        !std::isfinite(options.clearanceMargin) || !std::isfinite(options.tolerance)) {
+    Vec3d dir = options.direction;
+    if (!normalizeDirection(dir) || !std::isfinite(options.travelMin) || !std::isfinite(options.travelMax) ||
+        !std::isfinite(options.clearanceMargin) || !std::isfinite(options.tolerance) || options.tolerance <= 0.0) {
         return out;
     }
-    const f64 dirLen = safeNorm3(options.direction.x, options.direction.y, options.direction.z);
-    if (!(dirLen > 1e-12) || !std::isfinite(dirLen)) return out;
-    const Vec3d dir = options.direction * (1.0 / dirLen);
-
     const f64 tStart = options.travelMin;
     const f64 tEnd   = options.travelMax;
     const f64 tLo    = std::min(tStart, tEnd);
     const f64 tHi    = std::max(tStart, tEnd);
     const bool reverseOrder = (tEnd < tStart);
     const f64 margin = std::max(0.0, options.clearanceMargin);
-    const f64 tol    = std::clamp(options.tolerance, 1e-6, 1.0);
+    const f64 tol    = options.tolerance;
+    const f64 eps    = std::min(tol, 1e-12);
 
     out.travelMin = tStart;
     out.travelMax = tEnd;
     out.clearanceMargin = margin;
 
-    std::vector<TriBvh> bvhA(movingSet.size());
-    std::vector<TriBvh> bvhB(staticSet.size());
-    for (size_t i = 0; i < movingSet.size(); ++i) bvhA[i].build(movingSet[i]);
-    for (size_t j = 0; j < staticSet.size(); ++j) bvhB[j].build(staticSet[j]);
+    PairQuery query(movingSet, staticSet, &options.excludedIds, &options.excludedPairs);
+    if (atRest) atRest->closest = nearestPrepared(query, {}, &atRest->checked, &atRest->excluded);
+    out.pairsChecked = query.total;
+    out.excludedPairs = query.excluded;
 
-    struct SweptPair {
-        f64    sweptLb;
-        size_t i;
-        size_t j;
-    };
-    std::vector<SweptPair> pairs;
-    pairs.reserve(movingSet.size() * staticSet.size());
-
-    for (size_t i = 0; i < movingSet.size(); ++i) {
-        if (bvhA[i].empty()) continue;
-        Box3d sweptBoxA = bvhA[i].rootBox.shifted(dir * tLo);
-        sweptBoxA.expand(bvhA[i].rootBox.shifted(dir * tHi));
-        for (size_t j = 0; j < staticSet.size(); ++j) {
-            if (bvhB[j].empty()) continue;
-            if (isPairExcluded(movingSet[i].id, staticSet[j].id, &options.excludedIds, &options.excludedPairs)) {
-                ++out.excludedPairs;
-                continue;
-            }
-            const f64 lb = boxBoxDist(sweptBoxA, bvhB[j].rootBox);
-            pairs.push_back({lb, i, j});
-        }
-    }
-
-    if (pairs.empty()) return out;
-
-    std::sort(pairs.begin(), pairs.end(), [](const SweptPair& x, const SweptPair& y) {
-        return x.sweptLb < y.sweptLb;
-    });
-
-    out.valid = false;
     f64 globalMinDist = kInf;
-    f64 bestContactProgress = kInf; // Progress from tStart along travel direction (0 .. |tEnd - tStart|)
-
-    auto progressOf = [&](f64 t) -> f64 {
-        return reverseOrder ? (tStart - t) : (t - tStart);
-    };
+    const auto earlier = [&](f64 t, f64 other) { return reverseOrder ? t > other : t < other; };
 
     auto evalPairAt = [&](const TriBvh& a, const TriBvh& b, f64 t) -> ClosestPointsResult {
         const ClosestPointsResult res = bvhPairDistance(a, b, dir * t, kInf);
@@ -936,8 +1030,8 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
 
     auto recordGlobalMin = [&](const ClosestPointsResult& res, f64 t) {
         if (!res.valid) return;
-        if (!out.minClearance.hit || res.distance < globalMinDist - 1e-12 ||
-            (std::abs(res.distance - globalMinDist) <= 1e-12 && progressOf(t) < progressOf(out.minClearance.travel))) {
+        if (!out.minClearance.hit || res.distance < globalMinDist - eps ||
+            (std::abs(res.distance - globalMinDist) <= eps && earlier(t, out.minClearance.travel))) {
             globalMinDist = res.distance;
             out.minClearance.hit            = true;
             out.minClearance.intersecting   = res.intersecting;
@@ -954,9 +1048,7 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
 
     auto recordFirstContact = [&](const ClosestPointsResult& res, f64 t) {
         if (!res.valid) return;
-        const f64 prog = progressOf(t);
-        if (!out.firstContact.hit || prog < bestContactProgress) {
-            bestContactProgress             = prog;
+        if (!out.firstContact.hit || earlier(t, out.firstContact.travel)) {
             out.clear                       = false;
             out.firstContact.hit            = true;
             out.firstContact.intersecting   = res.intersecting;
@@ -971,22 +1063,17 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
         }
     };
 
-    for (const auto& sp : pairs) {
-        ++out.pairsChecked;
-        // Skip pairs whose swept AABB lower bound already exceeds BOTH margin and globalMinDist.
-        if (sp.sweptLb > globalMinDist + tol && sp.sweptLb > margin + tol) continue;
-
-        const TriBvh& a = bvhA[sp.i];
-        const TriBvh& b = bvhB[sp.j];
-
+    const auto atStart = [&] { return out.firstContact.hit && out.firstContact.travel == tStart; };
+    query.walk(dir * tLo, dir * tHi, [&] { return (atStart() ? globalMinDist : std::max(margin, globalMinDist)) + tol; },
+               [&](const TriBvh& a, const TriBvh& b, f64 sweptLb) {
         // Single-point interval
-        if (tHi - tLo <= 1e-12) {
+        if (tHi == tLo) {
             const ClosestPointsResult r0 = evalPairAt(a, b, tStart);
             recordGlobalMin(r0, tStart);
             if (r0.valid && r0.distance <= margin + tol) {
                 recordFirstContact(r0, tStart);
             }
-            continue;
+            return globalMinDist != 0.0;
         }
 
         const ClosestPointsResult rStart = evalPairAt(a, b, tStart);
@@ -998,20 +1085,18 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
         // Converges in O(log(span/tol)) even at arbitrarily shallow grazing angles.
         if (rStart.valid && rStart.distance <= margin + tol) {
             recordFirstContact(rStart, tStart);
-        } else if (sp.sweptLb <= margin + tol && bestContactProgress > 0.0) {
-            const f64 span = std::min(std::abs(tEnd - tStart), bestContactProgress);
-            const f64 stepSign = reverseOrder ? -1.0 : 1.0;
-            const f64 contactThresh = margin + 1e-12;
-            auto hasContact = [&](f64 s0, f64 s1) -> bool {
-                const f64 ta = tStart + stepSign * s0;
-                const f64 tb = tStart + stepSign * s1;
+        } else if (sweptLb <= margin + tol && !atStart()) {
+            const f64 contactThresh = margin + eps;
+            auto hasContact = [&](f64 ta, f64 tb) {
                 return bvhPairSweptMinDist(a, b, dir, ta, tb, contactThresh, true) <= contactThresh;
             };
-            if (hasContact(0.0, span)) {
-                f64 lo = 0.0;
-                f64 hi = span;
-                for (u32 iter = 0u; iter < 64u && (hi - lo) > 0.5 * tol; ++iter) {
-                    const f64 mid = 0.5 * (lo + hi);
+            f64 lo = tStart, hi = out.firstContact.hit ? out.firstContact.travel : tEnd;
+            if (hasContact(lo, hi)) {
+                // Refine actual travel coordinates. Offsets from a distant
+                // start lose the low bits at the opposite end of a sweep.
+                while (std::abs(hi - lo) > 0.5 * tol) {
+                    const f64 mid = std::midpoint(lo, hi);
+                    if (mid == lo || mid == hi) break;
                     if (hasContact(lo, mid)) {
                         hi = mid;
                     } else {
@@ -1019,10 +1104,9 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
                     }
                 }
                 // Check hi as well so minClearance records exact contact (e.g. dist == 0) when crossing margin.
-                const f64 candS[3] = {lo, 0.5 * (lo + hi), hi};
+                const f64 tMid = std::midpoint(lo, hi);
                 bool recorded = false;
-                for (f64 cs : candS) {
-                    const f64 tCand = tStart + stepSign * cs;
+                for (f64 tCand : {lo, tMid, hi}) {
                     const ClosestPointsResult rc = evalPairAt(a, b, tCand);
                     recordGlobalMin(rc, tCand);
                     if (!recorded && rc.valid && rc.distance <= margin + tol) {
@@ -1031,7 +1115,6 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
                     }
                 }
                 if (!recorded) {
-                    const f64 tMid = tStart + stepSign * (0.5 * (lo + hi));
                     const ClosestPointsResult rc = evalPairAt(a, b, tMid);
                     recordGlobalMin(rc, tMid);
                     if (rc.valid) recordFirstContact(rc, tMid);
@@ -1040,7 +1123,7 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
         }
 
         // Refine exact global minimum clearance for this pair using swept-prism lower bounds.
-        if (sp.sweptLb < globalMinDist - tol && rStart.valid && rEnd.valid && globalMinDist > 1e-12) {
+        if (sweptLb < globalMinDist - tol && rStart.valid && rEnd.valid && globalMinDist > eps) {
             const f64 rootLb = bvhPairSweptMinDist(a, b, dir, tLo, tHi, globalMinDist, false);
             if (rootLb < globalMinDist - tol) {
                 struct MinSeg {
@@ -1051,23 +1134,34 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
                 std::priority_queue<MinSeg, std::vector<MinSeg>, std::greater<MinSeg>> mq;
                 mq.push({rootLb, tLo, tHi});
 
-                constexpr u32 kMaxMinIters = 128u;
-                u32 iter = 0u;
-                while (!mq.empty() && iter < kMaxMinIters) {
+                while (!mq.empty()) {
                     const MinSeg seg = mq.top();
                     mq.pop();
                     if (seg.lb >= globalMinDist - tol) break;
+                    // Witness coordinates and prism faces round independently.
+                    // A nonzero bound within their last bits cannot certify an
+                    // improvement. Do not prune an actual crossing on that basis.
+                    if (seg.lb > 0) {
+                        const auto& p = out.minClearance.pointA;
+                        const auto& q = out.minClearance.pointB;
+                        const auto axis = (p - q) * (1 / globalMinDist);
+                        const auto precision = [&](Vec3d v) {
+                            return std::numeric_limits<f64>::epsilon() * (std::abs(v.x * axis.x) +
+                                   std::abs(v.y * axis.y) + std::abs(v.z * axis.z));
+                        };
+                        if (globalMinDist - seg.lb <= precision(p) + precision(q)) break;
+                    }
                     if (seg.b - seg.a <= tol) continue;
 
-                    const f64 tMid = 0.5 * (seg.a + seg.b);
+                    const f64 tMid = std::midpoint(seg.a, seg.b);
+                    if (tMid == seg.a || tMid == seg.b) continue;
                     const ClosestPointsResult rm = evalPairAt(a, b, tMid);
-                    ++iter;
                     if (!rm.valid) continue;
                     recordGlobalMin(rm, tMid);
                     if (rm.distance <= margin + tol) {
                         recordFirstContact(rm, tMid);
                     }
-                    if (globalMinDist <= 1e-12) break;
+                    if (globalMinDist <= eps) break;
 
                     const f64 lbL = bvhPairSweptMinDist(a, b, dir, seg.a, tMid, globalMinDist, false);
                     if (lbL < globalMinDist - tol) {
@@ -1080,8 +1174,8 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
                 }
             }
         }
-    }
-
+        return globalMinDist != 0.0 || out.minClearance.travel != tStart;
+    });
     return out;
 }
 

@@ -1,30 +1,25 @@
 #include "editor/scene_creation.hpp"
+#include "editor/position.hpp"
 #include "geometry/spline_edit.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <utility>
 
 namespace frame::editor {
 namespace {
 
-// Match index.html splineCreationFrame() / splineCreationPivot() for Native ViewKind:
-// 0=Perspective (XZ + compensating pivot), 1=Top (XZ), 2=Front (YZ), 3=Right (XY).
-void splineCreationFrameAndPivot(u32 viewKindRaw, SceneFrame& local, SceneFrame& pivot) {
-    Mat4d outLocal{}, outPivot{};
-    if (viewKindRaw == 2u) {
-        // Front (+X view, YZ plane): col0=(0,0,-1), col1=(0,1,0), col2=(1,0,0)
-        outLocal.m[0] = 0.0; outLocal.m[2] = -1.0;
-        outLocal.m[8] = 1.0; outLocal.m[10] = 0.0;
-    } else if (viewKindRaw != 3u) {
-        // Perspective (0) & Top (1) -> XZ plane: col0=(1,0,0), col1=(0,0,1), col2=(0,-1,0)
-        outLocal.m[5] = 0.0; outLocal.m[6]  = 1.0;
-        outLocal.m[9] = -1.0; outLocal.m[10] = 0.0;
-        if (viewKindRaw == 0u) {
-            outPivot = Mat4d::inverseAffine(outLocal);
-        }
+CommandResult commitShape(SceneStore& scene, EntityCreateDesc& d, u32 viewKindRaw = 0) {
+    if (d.kind != EntityKind::ParamSolid) {
+        SplinePlacement placed{};
+        if (!placeSpline(static_cast<ViewKind>(viewKindRaw), placed)) return {false, "Invalid creation plane"};
+        d.local = placed.local;
+        d.pivot = placed.pivot;
     }
-    local = outLocal;
-    pivot = outPivot;
+    d.materialId = kInvalidU32;
+    const auto id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
+    scene.markCadDirty();
+    return {true, "Created " + d.name, id};
 }
 
 // Explicit sources determine generator order. They are never a temporary
@@ -69,114 +64,45 @@ CommandResult createSolid(SceneStore& scene, const std::string& t, EntityId pare
     d.kind = EntityKind::ParamSolid;
     d.parent = parent;
     auto& ps = d.paramSolidDesc;
-    ps.unitScale = 0.001;
-    ps.approxAngleDeg = 10.0;
-    if (t == "cube") {
-        ps.shape = SplineShapeType::Cube;
-        ps.sizeX = 0.1;
-        ps.sizeY = 0.1;
-        ps.sizeZ = 0.1;
-        d.name = "Cube";
-    } else if (t == "cylinder") {
-        ps.shape = SplineShapeType::Cylinder;
-        ps.diameter = 0.1;
-        ps.height   = 0.1;
-        d.name = "Cylinder";
-    } else if (t == "tube") {
-        ps.shape = SplineShapeType::Tube;
-        ps.outerDiameter = 0.1;
-        ps.innerDiameter = 0.05;
-        ps.height        = 0.1;
-        d.name = "Tube";
-    } else if (t == "sphere") {
-        ps.shape = SplineShapeType::Sphere;
-        ps.diameter = 0.1;
-        d.name = "Sphere";
-    } else if (t == "capsule") {
-        ps.shape = SplineShapeType::Capsule;
-        ps.diameter    = 0.1;
-        ps.height      = 0.1;
-        ps.totalHeight = ps.height + ps.diameter;
-        d.name = "Capsule";
-    } else if (t == "nut" || t == "washer" || t == "bolt") {
-        ps.approxAngleDeg = 20.0;
-        ps.hardwareSize = "M6";
-        if (t == "nut") {
-            ps.shape = SplineShapeType::Nut;
-            ps.hardwareType = "regular";
-        } else if (t == "washer") {
-            ps.shape = SplineShapeType::Washer;
-            ps.hardwareType = "DIN 125";
-        } else {
-            ps.shape = SplineShapeType::Bolt;
-            ps.hardwareType = "DIN 912";
-            ps.boltLength   = 0.02;
-        }
+    using enum SplineShapeType;
+    if (t == "cube") ps.shape = Cube;
+    else if (t == "cylinder") ps.shape = Cylinder;
+    else if (t == "tube") ps.shape = Tube;
+    else if (t == "sphere") ps.shape = Sphere;
+    else if (t == "capsule") ps.shape = Capsule;
+    else if (t == "washer") { ps.shape = Washer; ps.hardwareType = "DIN 125"; }
+    else if (t == "bolt") { ps.shape = Bolt; ps.hardwareType = "DIN 912"; }
+    else if (t == "nut") ps.shape = Nut;
+    else return {false, "Unknown parametric solid type: " + t};
+    if (ps.shape == Nut || ps.shape == Washer || ps.shape == Bolt) {
+        ps.approxAngleDeg = 20;
         parametric::clampHardwareToCatalogue(ps);
         d.name = parametric::hardwareAutoName(ps);
     } else {
-        return {false, "Unknown parametric solid type: " + t};
+        ps.approxAngleDeg = 10;
+        d.name = t == "capsule" ? "Oil tank / Capsule" : t;
+        d.name.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(d.name.front())));
     }
-    d.materialId = kInvalidU32;
-    d.colorRgba8 = packRgba8(128, 128, 128, 255);
-    const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
-    scene.markCadDirty();
-    return {true, "Created " + d.name, id};
+    return commitShape(scene, d);
 }
 
 CommandResult createProfile(SceneStore& scene, const std::string& t, u32 viewKindRaw, const std::string& text) {
     EntityCreateDesc d{};
     d.kind = EntityKind::ParamSpline;
     auto& ps = d.paramSplineDesc;
-    ps.unitScale = 0.001;
-    ps.approxAngleDeg = 10.0;
-    if (t == "square") {
-        ps.shape = SplineShapeType::Square;
-        ps.side1 = 0.1;
-        ps.side2 = ps.side1;
-        d.name = "Square";
-    } else if (t == "circle") {
-        ps.shape = SplineShapeType::Circle;
-        ps.diameter = 0.1;
-        d.name = "Circle";
-    } else if (t == "polyhedron" || t == "ngon") {
-        ps.shape = SplineShapeType::Polyhedron;
-        ps.faces = 6u;
-        ps.diameter = 0.1;
-        d.name = "Polyhedron";
-    } else if (t == "text") {
-        ps.shape = SplineShapeType::Text;
-        ps.text = text;
-        ps.textHeight = 0.1;
-        d.name = "Text";
-    } else if (t == "helix") {
-        ps.shape = SplineShapeType::Helix;
-        ps.startDiameter = 0.02;
-        ps.endDiameter   = ps.startDiameter;
-        ps.pitch         = 0.01;
-        ps.turns         = 5.0;
-        d.name = "Helix";
-    } else if (t == "gear") {
-        ps.shape = SplineShapeType::Gear;
-        ps.teeth        = 20u;
-        ps.moduleMm     = 2.0;
-        ps.boreDiameter = 0.005;
-        d.name = "Gear";
-    } else if (t == "pulley") {
-        ps.shape = SplineShapeType::Pulley;
-        ps.teeth         = 20u;
-        ps.pulleyProfile = "GT2";
-        ps.boreDiameter  = 0.005;
-        d.name = "Pulley";
-    } else {
-        return {false, "Unknown parametric spline type: " + t};
-    }
-    splineCreationFrameAndPivot(viewKindRaw, d.local, d.pivot);
-    d.materialId = kInvalidU32;
-    d.colorRgba8 = packRgba8(128, 128, 128, 255);
-    const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
-    scene.markCadDirty();
-    return {true, "Created " + d.name, id};
+    using enum SplineShapeType;
+    ps.approxAngleDeg = 10;
+    if (t == "square") ps.shape = Square;
+    else if (t == "circle") ps.shape = Circle;
+    else if (t == "polyhedron" || t == "ngon") ps.shape = Polyhedron;
+    else if (t == "text") { ps.shape = Text; ps.text = text; }
+    else if (t == "helix") ps.shape = Helix;
+    else if (t == "gear") ps.shape = Gear;
+    else if (t == "pulley") ps.shape = Pulley;
+    else return {false, "Unknown parametric spline type: " + t};
+    d.name = splineShapeTypeName(ps.shape);
+    d.name.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(d.name.front())));
+    return commitShape(scene, d, viewKindRaw);
 }
 
 CommandResult createEditableSpline(SceneStore& scene, std::string_view kind, u32 viewKindRaw) {
@@ -189,14 +115,10 @@ CommandResult createEditableSpline(SceneStore& scene, std::string_view kind, u32
         d.name = "HollowProfile";
         d.splineData.cage = spline_edit::makeSplineWithHole(1.1, 0.45, 2);
     } else {
-        d.name = "CircleSpline";
-        d.splineData.cage = spline_edit::makeCircleSpline(0.9, 2);
+        d.name = "Spline";
     }
-    splineCreationFrameAndPivot(viewKindRaw, d.local, d.pivot);
     d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
-    d.colorRgba8  = packRgba8(128, 128, 128, 255);
-    const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
-    return {true, "Created " + d.name, id};
+    return commitShape(scene, d, viewKindRaw);
 }
 
 CommandResult createProfileGenerator(SceneStore& scene, EntityKind kind,
@@ -219,7 +141,6 @@ CommandResult createProfileGenerator(SceneStore& scene, EntityKind kind,
         break;
     default: return {false, "Invalid profile generator"};
     }
-    d.colorRgba8 = packRgba8(128, 128, 128, 255);
     if (inputs) {
         for (EntityId child : *inputs) {
             if (!scene.isAlive(child)) return {false, "Input entity not alive"};
@@ -247,18 +168,13 @@ CommandResult createPatch(SceneStore& scene, const SplinePatchParams& params,
         const EntityKind rk = scene.kinds()[scene.toDense(r)];
         if (rk == EntityKind::Spline || rk == EntityKind::ParamSpline) splineKids.push_back(r);
     }
+    if (params.mode == SplinePatchMode::Organic &&
+        !scene.organicPatchFits(params.subdiv, EntityId::invalid(), params.hasPatchUV, roots))
+        return {false, "Organic subdivision exceeds index or memory capacity", {}, "INVALID_ARGUMENT"};
     EntityCreateDesc d{};
-    d.name = "SplinePatch";
+    d.name = "Spline patch";
     d.kind = EntityKind::SplinePatch;
     d.splinePatchParams = params;
-    if (splineKids.empty()) {
-        d.splineData.cage = makeTestCurvedCubeCage(0.8f, 0.35f);
-        d.splineData.isSurfacePatch = true;
-        d.splineData.patchMode = d.splinePatchParams.mode;
-        d.splineData.subdiv = d.splinePatchParams.subdiv;
-        d.splineData.autoLod = d.splinePatchParams.autoLod;
-    }
-    d.colorRgba8 = packRgba8(128, 128, 128, 255);
     return wrapChildren(scene, d, (explicitInputs || !inputs.empty()) ? roots : std::span<const EntityId>(splineKids), d.name, true, parent);
 }
 
@@ -284,18 +200,11 @@ CommandResult createBoolean(SceneStore& scene,
     if (!incomplete && solids.size() < 2) return {false, "Select 2 solid meshes or planar splines for Boolean"};
 
     EntityCreateDesc d{};
-    d.name = std::string("Boolean_") + cad::booleanOpLabel(cad::BooleanOp::Subtract);
+    d.name = "Boolean";
     d.kind = EntityKind::Boolean;
     d.booleanParams.op = cad::BooleanOp::Subtract;
     if (solids.size() >= 2) {
         const u32 first = scene.toDense(solids.front());
-        d.local = scene.computeLiveWorldTransform(first);
-        if (parent.isValid() && scene.isAlive(parent)) {
-            const u32 pSl = scene.toDense(parent);
-            if (scene.kinds()[pSl] != EntityKind::Cloner) {
-                d.local = Mat4d::mulAffine(Mat4d::inverseAffine(scene.computeLiveWorldTransform(pSl)), d.local.metres());
-            }
-        }
         d.colorRgba8 = scene.colors()[first];
     }
     return wrapChildren(scene, d, (explicitInputs || !inputs.empty()) ? std::span<const EntityId>(roots) : std::span(solids).first(2), "Boolean", true, parent);
@@ -304,11 +213,12 @@ CommandResult createBoolean(SceneStore& scene,
 CommandResult createUnite(SceneStore& scene, const cad::UniteParams& params,
                           std::span<const EntityId> inputs, EntityId parent, bool explicitInputs) {
     const auto roots = generatorInputs(scene, inputs, explicitInputs, parent);
+    if (!scene.uniteResolutionFits(params.resolution, parent, roots))
+        return {false, "Unite exceeds grid precision or memory capacity", {}, "INVALID_ARGUMENT"};
     EntityCreateDesc d{};
     d.name = "Unite";
     d.kind = EntityKind::Unite;
     d.uniteParams = params;
-    d.colorRgba8 = packRgba8(128, 128, 128, 255);
     return wrapChildren(scene, d, roots, d.name, true, parent);
 }
 
@@ -370,7 +280,7 @@ CommandResult createCloner(SceneStore& scene, ClonerMode mode,
 
 CommandResult createLight(SceneStore& scene, bool isPoint) {
     EntityCreateDesc d{};
-    d.name = isPoint ? "PointLight" : "SunLight";
+    d.name = isPoint ? "PointLight" : "Infinite light";
     d.kind = EntityKind::Light;
     if (isPoint) {
         d.local = Mat4d::translation({3.0, 5.0, 3.0});
@@ -383,14 +293,7 @@ CommandResult createLight(SceneStore& scene, bool isPoint) {
                 if (!lp || lp->kind == LightKind::Directional) ++dirCount;
             }
         }
-        const Vec3d emitDir = normalize((dirCount & 1u) ? Vec3d{-0.7, -0.5, 0.4} : Vec3d{0.4, -0.65, -1.0});
-        const Vec3d axZ     = normalize(cross(emitDir, Vec3d{0.0, 1.0, 0.0}));
-        const Vec3d axY     = cross(axZ, emitDir);
-        Mat4d sunMat        = Mat4d::identity();
-        sunMat.m[0] = emitDir.x; sunMat.m[1] = emitDir.y; sunMat.m[2]  = emitDir.z;
-        sunMat.m[4] = axY.x;     sunMat.m[5] = axY.y;     sunMat.m[6]  = axY.z;
-        sunMat.m[8] = axZ.x;     sunMat.m[9] = axZ.y;     sunMat.m[10] = axZ.z;
-        d.local = sunMat;
+        d.local = infiniteLightFrame(dirCount);
     }
     d.lightParams.kind      = isPoint ? LightKind::Point : LightKind::Directional;
     d.lightParams.color     = kelvinToLinearRgb(d.lightParams.temperatureK);
@@ -437,7 +340,6 @@ CommandResult createPlant(SceneStore& scene, const std::string& pStr) {
     d.kind = EntityKind::Plant;
     d.plantParams = plants::defaultPlantParams(preset, 0.001);
     d.name = plants::plantPresetDisplayName(preset);
-    d.colorRgba8 = packRgba8(128, 128, 128, 255);
     const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
     scene.markCadDirty();
     return {true, "Created Plant (" + d.name + ")", id};

@@ -409,6 +409,7 @@ MorphChannel readChannel(WireReader& r) {
     const uint8_t fl = r.readU8();
     ch.nativeCurves = (fl & 1u) != 0u;
     ch.directDeltas = (fl & 2u) != 0u;
+    ch.relativeHandles = (fl & 4u) != 0u;
 
     const uint32_t dc = r.readU32();
     if (!r.canReadCount(dc, 28u)) return ch;
@@ -681,7 +682,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_evaluate(const uint8_t* ptr, uint32_
     }
     if (!r.ok) { setLastError("morph_evaluate truncated input"); return 0u; }
 
-    const PointMap out = evaluateModel(model, hasValues ? std::span<const f64>(values) : std::span<const f64>{});
+    PointMap out;
+    if (!evaluateForDisplay(model, out, 1., values)) {
+        setLastError("Morph exceeds Float32 display range");
+        return 0u;
+    }
     WireWriter w;
     w.writeTag("MREO");
     writePointMap(w, out);
@@ -715,6 +720,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_inverse(const uint8_t* ptr, uint32_t
     if (!r.ok) { setLastError("morph_inverse truncated options"); return 0u; }
 
     const InverseResult res = solveInverse(model, targets, opts);
+    if (res.failure) { setLastError(res.failure); return 0u; }
     WireWriter w;
     w.writeTag("MRIO");
     w.writeU32(static_cast<uint32_t>(res.values.size()));
@@ -888,17 +894,41 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
     if (!r.canReadCount(stc, 8u)) { setLastError("morph_bake_skeleton truncated sampleTimes"); return 0u; }
     in.sampleTimes.resize(stc);
     for (uint32_t i = 0u; i < stc && r.ok; ++i) in.sampleTimes[i] = r.readF64();
-    if (!r.ok) { setLastError("morph_bake_skeleton truncated input"); return 0u; }
+    if (r.off < r.size) {
+        auto& s = in.sampling.emplace();
+        s.duration = r.readF64(); s.fps = r.readF64(); s.samples = r.readF64();
+        s.frameStart = r.readF64(); s.frameEnd = r.readF64();
+        s.keyframes = r.readU8() != 0;
+    }
+    if (!r.ok || r.off != r.size) { setLastError("morph_bake_skeleton invalid input"); return 0u; }
 
     const SkeletonBakeResult res = bakeSkeletonPoses(in);
+    if (res.error) { setLastError(res.error); return 0u; }
     WireWriter w;
     w.writeTag("MRSO");
     w.writeU32(static_cast<uint32_t>(res.poses.size()));
     for (const auto& pose : res.poses) {
-        w.writeU32(static_cast<uint32_t>(pose.deltas.size()));
-        for (const auto& [key, d] : pose.deltas) {
+        w.writeU32(static_cast<uint32_t>(pose.points.size()+pose.handles.size()));
+        for (const auto& [i, d] : pose.points) {
+            const auto& key = in.targetVertexIds[i];
+            w.writeString(in.isSpline ? "v:" + key : key);
+            w.writeVec3d(d);
+        }
+        for (const auto& [key, d] : pose.handles) {
             w.writeString(key);
             w.writeVec3d(d);
+        }
+    }
+    if (in.sampling) {
+        w.writeU32(static_cast<uint32_t>(res.frames.size()));
+        for (f64 frame : res.frames) w.writeF64(frame);
+        for (size_t i = 0; i < res.frames.size(); ++i) {
+            const size_t count = w.buf.size();
+            w.writeU8(0);
+            res.poseKeys(i, [&](size_t key) {
+                ++w.buf[count];
+                w.writeU32(static_cast<u32>(key));
+            });
         }
     }
     return storeBytesResult(std::move(w.buf));

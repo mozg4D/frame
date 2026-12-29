@@ -319,7 +319,7 @@ export async function runBrowserSuite(suiteName, stages, {
   const selected = only ? stages.filter(s => only.includes(s.id)) : stages;
   if (only && !selected.length) throw Error(`No stages in ${suiteName} matched --only=${only.join(',')}`);
 
-  const {launch, ready: readyDefault, readyWithDiagnostics: ready, root, hardwareAdapter} = await import('../tools/browser.mjs');
+  const {launch, isolateHub, ready: readyDefault, readyWithDiagnostics: ready, root, hardwareAdapter} = await import('../tools/browser.mjs');
   const {chromium} = await import('playwright');
   const dpr = Number(process.env.FRAME_DPR || 1);
   const report = {
@@ -351,11 +351,13 @@ export async function runBrowserSuite(suiteName, stages, {
   const ensureSession = async () => {
     if (existingSession) return existingSession;
     if (!ownedSession) {
-      ownedSession = await launch({headless});
+      // Keep the user's Hub out of editor fixtures. Offline tests exercise the real SW.
+      ownedSession = await launch({headless,isolated:true,serviceWorkers:'allow'});
       for (const ctx of ownedSession.browser.contexts()) await observePluginRoutes(ctx, report);
       const origNewContext = ownedSession.browser.newContext.bind(ownedSession.browser);
       ownedSession.browser.newContext = async (opts = {}) => {
         const ctx = await origNewContext({...(opts?.viewport === null ? {} : {deviceScaleFactor: dpr}), ...opts});
+        await isolateHub(ctx);
         await observePluginRoutes(ctx, report);
         return ctx;
       };
@@ -398,12 +400,13 @@ export async function runBrowserSuite(suiteName, stages, {
   const runInIsolatedContext = async (stageName, fn, {nativeLock = false, delegateReload = false, datasetDiagnostics = true} = {}) => {
     const baseSession = await ensureSession();
     if (sharedPageReady) await baseSession.page.evaluate(() => window.frameAI?.call('render.stop')).catch(() => {});
-    const lockSession = nativeLock && !headless ? await launch({headless: true}) : null;
+    const lockSession = nativeLock && !headless ? await launch({headless:true,isolated:true}) : null;
     const activeSession = lockSession || baseSession;
     const context = await activeSession.browser.newContext({viewport: {width: 1280, height: 900}, deviceScaleFactor: dpr});
     let fixture, origReload, armed = false;
     const documents = [], fixtureConsole = [];
     try {
+      if(lockSession||existingSession)await isolateHub(context);
       if (datasetDiagnostics) await context.addInitScript(() => { window.frameDatasetDiagnostics = true; });
       fixture = await context.newPage();
       fixture.on('pageerror', e => report.errors.push(`${stageName}: ${e.message}`));

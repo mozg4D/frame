@@ -100,7 +100,7 @@ public:
     bool refitMeshBlas(u32 meshIdx, D3D12_GPU_VIRTUAL_ADDRESS vertexVa, u32 vertexCount);
 
     void resetAccumulation();
-    void freeViewport(u32 viewportId);
+    void freeViewport(u32 viewportId, gpu::GpuTexture* takeAccumulation = nullptr);
 
     // Records TLAS update (only when scene changed!), DXR Path Trace, DLSS-RR/SR or A-Trous denoise,
     // and AgX + Modeling Overlay resolve into `vpTargets.colorTex`.

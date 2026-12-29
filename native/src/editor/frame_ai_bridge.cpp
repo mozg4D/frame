@@ -2,6 +2,7 @@
 
 #include "core/job_system.hpp"
 #include "core/text_encoding.hpp"
+#include "editor/author_contract.hpp"
 #include "editor/command_service.hpp"
 #include "editor/frame_ai_json.hpp"
 
@@ -291,13 +292,7 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
     case ArgType::Material: {
         if (jv.kind != FrameValue::Kind::Object) return false;
         MaterialRecord m{};
-        auto readNum = [](const FrameValue& v, f64& dst) -> bool {
-            if (v.kind != FrameValue::Kind::Double || !std::isfinite(v.dblVal)) return false;
-            dst = v.dblVal;
-            return true;
-        };
         for (const auto& [k, v] : jv.objectVal) {
-            f64 num = 0.0;
             if (k == "name") {
                 if (v.kind != FrameValue::Kind::String) return false;
                 m.name = v.strVal;
@@ -305,63 +300,7 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
                 if (v.kind != FrameValue::Kind::String) return false;
                 if (auto g = Guid128::fromHex(v.strVal)) m.uid = *g;
                 else return false;
-            } else if (k == "h" || k == "hue") {
-                if (!readNum(v, num) || num < -360000.0 || num > 360000.0) return false;
-                m.h = num;
-            } else if (k == "s" || k == "saturation") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.s = num;
-            } else if (k == "l" || k == "lightness") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.l = num;
-            } else if (k == "emm" || k == "emission") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.emm = num;
-            } else if (k == "rough" || k == "roughness") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.rough = num;
-            } else if (k == "metal" || k == "metallic") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.metal = num;
-            } else if (k == "opac" || k == "opacity") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.opac = num;
-            } else if (k == "bump") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.bump = num;
-            } else if (k == "heightBump") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.heightBump = num;
-            } else if (k == "sss") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.sss = num;
-            } else if (k == "sssRadius") {
-                if (!readNum(v, num) || num < 0.0 || num > 100000.0) return false;
-                m.sssRadius = num;
-            } else if (k == "ior") {
-                if (!readNum(v, num) || num < 1.0 || num > 4.0) return false;
-                m.ior = num;
-            } else if (k == "aoStrength") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.aoStrength = num;
-            } else if (k == "alphaCutoff") {
-                if (!readNum(v, num) || num < 0.0 || num > 100.0) return false;
-                m.alphaCutoff = num;
-            } else if (k == "alphaMode") {
-                if (!readNum(v, num) || std::trunc(num) != num || num < 0.0 || num > 2.0) return false;
-                m.alphaMode = static_cast<u32>(num);
-            } else if (k == "normalY") {
-                if (!readNum(v, num) || (num != 1.0 && num != -1.0)) return false;
-                m.normalY = num;
-            } else if (k == "opacityChannel" || k == "roughChannel" || k == "metalChannel" || k == "aoChannel") {
-                if (!readNum(v, num) || std::trunc(num) != num || num < 0.0 || num > 4.0) return false;
-                if (k == "opacityChannel") m.opacityChannel = static_cast<u32>(num);
-                else if (k == "roughChannel") m.roughChannel = static_cast<u32>(num);
-                else if (k == "metalChannel") m.metalChannel = static_cast<u32>(num);
-                else m.aoChannel = static_cast<u32>(num);
-            } else {
-                return false;
-            }
+            } else if (v.kind != FrameValue::Kind::Double || !m.setNumber(k, v.dblVal)) return false;
         }
         out = std::move(m);
         return true;
@@ -377,25 +316,25 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
 
 // The parsed request is private to this invocation. Record disjoint leaves
 // once, then bind just those leaves without copying whole argument trees.
-struct BatchLeaf { FrameValue* value; BatchBinding binding{}; BatchLeaf* next = nullptr; };
+struct BatchLeaf {
+    FrameValue* value;
+    BatchBinding binding{};
+    BatchLeaf* next = nullptr;
+    std::shared_ptr<FrameValue> captured;
+};
 using BatchRefs = std::vector<BatchLeaf>;
 struct BatchStep {
     BatchRefs refs;
     BatchLeaf* pending = nullptr;
     uint32_t lastUse = 0;
     bool ok = false;
-    // Typed results stay live only through the last dependent command.
-    std::shared_ptr<const FrameValue> value;
-    // Unconverted results still borrow the wire reply by offset. The legacy
-    // protocol embeds an escaped status and needs its original text and ID.
-    size_t offset = 0, bytes = 0;
+    // The legacy pipe exposes the command's printable status and native handle.
     EntityId affectedEntity = EntityId::invalid();
     std::string legacyMessage;
 };
 struct BatchInput {
     std::span<BatchStep> previous;
     std::span<const BatchLeaf> refs;
-    std::string_view reply;
 };
 
 // The public API checks argument shapes and malformed placeholders before
@@ -555,32 +494,72 @@ bool nativeDataForm(const CommandSchema& command, const Rule& schema, const Fram
     return true;
 }
 
-CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bool legacy) {
-    const auto lookup = [](const FrameValue& decoded, std::string_view field) -> const FrameValue* {
-        const FrameValue* ptr = &decoded;
-        size_t pos = 0;
-        while (pos < field.size() && ptr) {
-            const size_t nextDot = field.find('.', pos);
-            const std::string_view seg = (nextDot == std::string_view::npos) ? field.substr(pos) : field.substr(pos, nextDot - pos);
-            if (ptr->kind == FrameValue::Kind::Object) {
-                ptr = ptr->findKey(seg);
-            } else if (ptr->kind == FrameValue::Kind::Array) {
-                if (seg.size() > 1 && seg.front() == '0') return nullptr;
+const FrameValue* replyPath(const FrameValue& decoded, std::string_view field, FrameValue& row,
+                            const reply::Data* data = nullptr) {
+    const FrameValue* ptr = &decoded;
+    size_t pos = 0;
+    while (pos < field.size() && ptr) {
+        if (data) ptr = data->resolve(ptr);
+        const size_t nextDot = field.find('.', pos);
+        const std::string_view seg = (nextDot == std::string_view::npos) ? field.substr(pos) : field.substr(pos, nextDot - pos);
+        if (ptr->kind == FrameValue::Kind::Object) {
+            if (const auto* rows = data ? data->rows(ptr) : nullptr) {
                 size_t index = 0;
-                const auto parsed = std::from_chars(seg.data(), seg.data() + seg.size(), index);
-                if (parsed.ec == std::errc{} && parsed.ptr == seg.data() + seg.size() && index < ptr->arrayVal.size()) ptr = &ptr->arrayVal[index];
-                else ptr = nullptr;
-            } else {
-                ptr = nullptr;
-            }
-            if (nextDot == std::string_view::npos) break;
-            pos = nextDot + 1;
+                while (index < rows->count && rows->key(index) != seg) ++index;
+                if (index == rows->count) return nullptr;
+                row = {};
+                rows->read(index, row);
+                ptr = &row;
+            } else ptr = ptr->findKey(seg);
+        } else if (ptr->kind == FrameValue::Kind::Array) {
+            if (seg.size() > 1 && seg.front() == '0') return nullptr;
+            size_t index = 0;
+            const auto parsed = std::from_chars(seg.data(), seg.data() + seg.size(), index);
+            if (parsed.ec != std::errc{} || parsed.ptr != seg.data() + seg.size()) return nullptr;
+            if (const auto* rows = data ? data->rows(ptr) : nullptr) {
+                if (index >= rows->count) return nullptr;
+                row = {};
+                rows->read(index, row);
+                ptr = &row;
+            } else if (index < ptr->arrayVal.size()) ptr = &ptr->arrayVal[index];
+            else ptr = nullptr;
+        } else {
+            ptr = nullptr;
         }
-        return ptr;
-    };
-    const BatchStep* source = nullptr;
-    FrameValue decoded;
-    auto resolveSingleRef = [&](const BatchStep& prev, std::string_view field, FrameValue& outResolved) -> bool {
+        if (nextDot == std::string_view::npos) break;
+        pos = nextDot + 1;
+    }
+    return data ? data->resolve(ptr) : ptr;
+}
+
+// Read only the requested paths while borrowed inspection rows are still
+// current. Repeated references share storage until the last consumer. A
+// missing path fails at its own command, never during an earlier mutation.
+void captureFields(BatchStep& source, const reply::Data& data, bool legacy) {
+    if (!source.pending) return;
+    std::unordered_map<std::string_view, std::shared_ptr<FrameValue>> captured;
+    FrameValue row;
+    for (auto* p = std::exchange(source.pending, nullptr); p; p = p->next) {
+        std::string_view spec;
+        if (!extractRefSpec(*p->value, spec, legacy)) continue;
+        const auto length = p->binding.keyLength;
+        auto path = length < spec.size() ? spec.substr(length + 1) : std::string_view{};
+        if (legacy && path.starts_with("value.")) path.remove_prefix(6);
+        if (legacy && (path == "message" || (source.affectedEntity.isValid() &&
+            (path.empty() || path == "entity" || path == "id")))) continue;
+        auto [it, added] = captured.try_emplace(path);
+        if (added) {
+            if (const auto* value = replyPath(data.root, path, row, &data)) {
+                it->second = std::make_shared<FrameValue>(*value);
+                data.expand(*value, *it->second);
+            }
+        }
+        p->captured = it->second;
+    }
+}
+
+CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bool legacy) {
+    auto resolveSingleRef = [&](const BatchLeaf& ref, const BatchStep& prev, std::string_view field, FrameValue& outResolved) -> bool {
         if (legacy && field.starts_with("value.")) field.remove_prefix(6);
         if (legacy && field == "message") {
             outResolved.kind = FrameValue::Kind::String;
@@ -599,36 +578,9 @@ CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bo
             outResolved.dblVal = static_cast<f64>(prev.affectedEntity.raw);
             return true;
         }
-        if (prev.value) {
-            const auto* selected = lookup(*prev.value, field);
-            if (!selected) return false;
-            outResolved = *selected;
-            return true;
-        }
-        // Adjacent references often read owner, epoch and revision from a
-        // single large result. Keep only that tree and release it before
-        // argument conversion. A whole-result binding takes ownership.
-        if (source != &prev) {
-            source = nullptr;
-            decoded = {};
-            const auto text = legacy ? std::string_view(prev.legacyMessage) : batch.reply.substr(prev.offset, prev.bytes);
-            uint32_t isolated = 0;
-            if (!JsonParser(text).parse(decoded, &isolated)) {
-                if (!legacy || !field.empty()) return false;
-                outResolved.kind = FrameValue::Kind::String;
-                outResolved.strVal = prev.legacyMessage;
-                return true;
-            }
-            source = &prev;
-        }
-        if (field.empty()) {
-            outResolved = std::move(decoded);
-            source = nullptr;
-            return true;
-        }
-        const auto* ptr = lookup(decoded, field);
-        if (!ptr) return false;
-        outResolved = *ptr;
+        if (!ref.captured) return false;
+        if (ref.captured.use_count() == 1) outResolved = std::move(*ref.captured);
+        else outResolved = *ref.captured;
         return true;
     };
 
@@ -642,26 +594,9 @@ CommandResult bindBatchRefs(const BatchInput& batch, const SceneStore& scene, bo
             return {false, "Unknown batch result: " + std::string(ref.substr(0, length)), {}, "INVALID_ARGUMENT"};
         const auto field = length < ref.size() ? ref.substr(length + 1) : std::string_view{};
         FrameValue resolved;
-        if (!resolveSingleRef(batch.previous[index], field, resolved))
+        if (!resolveSingleRef(item, batch.previous[index], field, resolved))
             return {false, "Unknown batch result path: " + std::string(ref), {}, "INVALID_ARGUMENT"};
         *leaf = std::move(resolved);
-        auto& prior = batch.previous[index];
-        if (prior.pending) {
-            // Resolve later small scalars while this tree is live. The value
-            // fits within the space released by the placeholder. Leave large
-            // values and missing paths for dispatch to preserve error order.
-            const auto& root = prior.value ? *prior.value : source == &prior ? decoded : *leaf;
-            for (auto* p = std::exchange(prior.pending, nullptr); p && p != &item; p = p->next) {
-                std::string_view path;
-                if (!extractRefSpec(*p->value, path, false) || path.size() <= p->binding.keyLength) continue;
-                const auto* value = lookup(root, path.substr(p->binding.keyLength + 1));
-                if (!value || value->kind == FrameValue::Kind::Object || value->kind == FrameValue::Kind::Array ||
-                    value->strVal.size() > sizeof(FrameValue)) continue;
-                // Move the copy so the old object's member buffer is released.
-                *p->value = FrameValue(*value);
-                p->binding.keyLength = 0;
-            }
-        }
     }
     return {true, {}};
 }
@@ -785,16 +720,11 @@ CommandResult invokeTool(FrameValue* argsV, const std::string& toolName,
     const auto* spec = commandSpec(toolName);
     const auto* entry = publicCommand(toolName);
     const bool observe = bus.observeApiCommand && !(entry && entry->has(command::Coordination)) && !isReadOnlyToolName(toolName);
-    // Strings live in the request throughout synchronous dispatch. Observers
-    // retain only the bounded hints they need for subsequent event polls.
-    std::array<std::string_view, 32> storage;
-    std::span<const std::string_view> targets;
+    // Borrow every unique owner in request order, including large selections.
+    std::vector<std::string_view> targets;
+    std::unordered_set<std::string_view> seen;
     const auto hint = [&](const FrameValue* v) {
-        if (v && v->kind == FrameValue::Kind::String && targets.size() < storage.size() &&
-            withinStringLimit(v->strVal, 4096u) && std::ranges::find(targets, v->strVal) == targets.end()) {
-            storage[targets.size()] = v->strVal;
-            targets = {storage.data(), targets.size() + 1};
-        }
+        if (v && v->kind == FrameValue::Kind::String && seen.insert(v->strVal).second) targets.push_back(v->strVal);
     };
     // Owner lookup belongs to an admitted command. Failed lookup publishes
     // the same activity as a handler failure without dispatching a mutation.
@@ -806,7 +736,6 @@ CommandResult invokeTool(FrameValue* argsV, const std::string& toolName,
                 for (std::string_view key : {"ids", "writes"}) {
                     if (const auto* input = argsV->findKey(key)) {
                         for (const auto& item : input->arrayVal) {
-                            if (targets.size() == storage.size()) break;
                             hint(key == "ids" ? &item : item.findKey("owner"));
                         }
                     }
@@ -935,10 +864,11 @@ CommandResult invokeTool(FrameValue* argsV, const std::string& toolName,
     }
     const auto replay = scene.historyReplayRevision();
     auto result = dispatchApi(cargs);
-    if (result.ok && spec && spec->result == ResultType::History && result.message.empty()) {
-        result.message = formatLiveSelectionJson(scene, "object", "objects", {}, scene.historyReplayRevision() != replay);
-    } else if (result.ok && spec && spec->result == ResultType::Selection && result.message.empty()) {
-        result.message = formatObjectSelectionJson(scene);
+    if (result.ok && spec && spec->result == ResultType::History && !result.value && result.message.empty()) {
+        result = CommandResult::data(liveSelectionValue(scene, "object", "objects", {}, scene.historyReplayRevision() != replay),
+                                     result.affectedEntity);
+    } else if (result.ok && spec && spec->result == ResultType::Selection && !result.value && result.message.empty()) {
+        result = CommandResult::data(objectSelectionValue(scene), result.affectedEntity);
     }
     return result;
 }
@@ -968,14 +898,16 @@ CommandResult callDeclaredPlugin(CommandBus& bus, SceneStore& scene, const std::
     if (result.value) return result;
     if (target == "scene.duplicate")
         return duplicateStatus(scene.selectionOrder().size(), EntityId::invalid());
-    if (result.projection || commandSpec(target))
-        return {true, R"({"ok":true,"result":)" + result.message + "}"};
     return {true, std::move(result.message)};
 }
 
 std::string rejectedInput(LocalCallStatus* local, std::string_view error, const char* code = "INVALID_ARGUMENT",
                           bool reservationFailed = false) {
-    if (local) { local->errorCode = code; local->errorMessage = error; }
+    if (local) {
+        local->errorCode = code;
+        local->errorMessage = error;
+        if (local->capture) return {};
+    }
     std::string out = R"({"ok":false)";
     if (reservationFailed) out += R"(,"atomic":true,"rolledBack":false,"completed":0)";
     return out + ",\"code\":" + jsonEscapeStr(code) + ",\"message\":" + jsonEscapeStr(error) + ",\"results\":[]}";
@@ -991,6 +923,7 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
     };
     const auto executeValidatedBatch = [&]() -> std::string {
         std::vector<BatchStep> plan(commands.arrayVal.size());
+        size_t writes = 0;
         {
             BatchChecks checks;
             for (size_t i = 0; i < commands.arrayVal.size(); ++i) {
@@ -1002,11 +935,12 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
                 // buffers no longer grow and each source lists later uses first.
                 for (auto& leaf : plan[i].refs) {
                     auto& source = plan[leaf.binding.source];
-                    if (!legacy) leaf.next = std::exchange(source.pending, &leaf);
+                    leaf.next = std::exchange(source.pending, &leaf);
                     source.lastUse = static_cast<uint32_t>(i);
                 }
             }
             if (checks.firstError) return reject(checks.firstError);
+            writes = checks.symbols.writes;
         }
         const auto ticket = bus.service.open(Operation::Batch, static_cast<uint32_t>(commands.arrayVal.size()),
                                              atomic, !stopOnError, bus.busy());
@@ -1018,62 +952,68 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
         } release{bus.service, ticket};
         Decision decision{};
         JobSystem batchJobs(1);
-        std::ostringstream oss;
-        if (atomic && !scene.beginAtomicBatch(commands.arrayVal.size()))
+        const bool capture = local && local->capture && !legacy;
+        auto rows = reply::array(capture ? commands.arrayVal.size() : 0);
+        std::string wire;
+        if (atomic && !scene.beginAtomicBatch(writes))
             return reject("Cannot reserve atomic history", "COMMAND_FAILED", true);
-        oss << "{\"results\":[";
+        if (!capture) wire = R"({"results":[)";
         for (size_t i = 0; i < commands.arrayVal.size(); ++i) {
-            if (i > 0) oss << ",";
+            if (i && !capture) wire.push_back(',');
             auto& c = commands.arrayVal[i];
             const auto* command = c.findKey("name");
             if (!command) command = c.findKey("tool");
             auto& step = plan[i];
-            // Reacquire the view after any growth. No view survives dispatch.
             CommandResult r = invokeTool(c.findKeyMut("args"), command->strVal, bus, scene, ticket, legacy,
-                                                 {std::span(plan).first(i), step.refs, oss.view()});
-            for (const auto& leaf : step.refs) {
-                *leaf.value = FrameValue{};
+                                                 {std::span(plan).first(i), step.refs});
+            for (auto& leaf : step.refs) {
+                *leaf.value = {};
+                leaf.captured.reset();
                 auto& source = plan[leaf.binding.source];
-                if (source.lastUse == i) {
-                    source.value.reset();
-                    if (legacy) std::string{}.swap(source.legacyMessage);
-                }
+                if (legacy && source.lastUse == i) std::string{}.swap(source.legacyMessage);
             }
             scene.evaluateHierarchy(batchJobs);
             if (atomic && scene.atomicBatchFailed()) r = {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};
-            if (r.value) ai_detail::projectCommandData(r);
-            if (r.ok && step.lastUse) step.value = r.value;
-            decision = bus.service.step(ticket, r.ok);
-            step.ok = r.ok;
-            if (!legacy) {
-                oss << "{\"index\":" << i << ",\"name\":" << jsonEscapeStr(command->strVal)
-                    << ",\"ok\":" << (r.ok ? "true" : "false");
-                if (r.ok) {
-                    // Unmigrated tools can still return a plain status string.
-                    FrameValue parsed;
-                    const bool data = r.value || r.projection || commandSpec(command->strVal) ||
-                        (r.hasJsonPrefix() && JsonParser(r.message).parse(parsed));
-                    // Store the same JSON value that later references see.
-                    // The low-level protocol keeps its original status text.
-                    if (!data) r.message = "{\"message\":" + jsonEscapeStr(r.message) + "}";
-                    oss << ",\"result\":";
-                    step.offset = oss.view().size();
-                    step.bytes = r.message.size();
-                    oss << r.message;
-                } else {
-                    const auto* code = r.code ? r.code :
-                        commandSpec(command->strVal) ? "INVALID_ARGUMENT" : "COMMAND_FAILED";
-                    oss << ",\"error\":{\"code\":" << jsonEscapeStr(code)
-                        << ",\"message\":" << jsonEscapeStr(r.message) << "}";
-                }
-                oss << "}";
-            } else {
-                oss << serializeResult(r, scene);
-                if (r.ok && step.lastUse) {
-                    step.affectedEntity = r.affectedEntity;
-                    step.legacyMessage = std::move(r.message);
+            if (r.ok) {
+                step.affectedEntity = r.affectedEntity;
+                if (!r.value && !legacy)
+                    r = CommandResult::fields({{"message", std::move(r.message)}}, r.affectedEntity);
+                if (r.value) {
+                    captureFields(step, *r.value, legacy);
+                    if (legacy) ai_detail::projectCommandData(r);
+                } else if (step.pending) {
+                    captureFields(step, reply::Data(FrameValue::makeString(r.message)), true);
                 }
             }
+            if (legacy) {
+                wire += serializeResult(r, scene);
+                if (r.ok && step.lastUse) step.legacyMessage = std::move(r.message);
+            } else {
+                const auto* code = r.code ? r.code : commandSpec(command->strVal) ? "INVALID_ARGUMENT" : "COMMAND_FAILED";
+                if (capture) {
+                    auto item = reply::record({{"index", i}, {"name", command->strVal}, {"ok", r.ok}});
+                    if (r.ok) reply::field(item, "result", r.value->take());
+                    else reply::field(item, "error", reply::record({{"code", code}, {"message", std::move(r.message)}}));
+                    reply::item(rows, std::move(item));
+                } else {
+                    wire += R"({"index":)" + std::to_string(i) + R"(,"name":)" + jsonEscapeStr(command->strVal);
+                    if (r.ok) {
+                        const auto start = wire.size();
+                        wire += R"(,"ok":true,"result":)";
+                        if (!author::appendFrameValueJson(r.value->root, wire, true, r.value.get())) {
+                            wire.resize(start);
+                            r = {false, "Invalid command result", {}, "COMMAND_FAILED"};
+                        }
+                    }
+                    if (!r.ok) {
+                        wire += R"(,"ok":false,"error":{"code":)" + jsonEscapeStr(r.code ? r.code : code) +
+                                R"(,"message":)" + jsonEscapeStr(r.message) + "}";
+                    }
+                    wire.push_back('}');
+                }
+            }
+            decision = bus.service.step(ticket, r.ok);
+            step.ok = r.ok;
             if (decision != Decision::Next) break;
         }
         bool rolledBack = false;
@@ -1091,19 +1031,30 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
         // step failed. Preserve the rollback and individual result details.
         batchStatus.ok = true;
         if (local) { local->completed = true; local->ok = allOk; }
-        oss << "],\"ok\":" << (allOk ? "true" : "false")
-            << ",\"completed\":" << completedCount;
-        if (atomic) {
-            oss << ",\"atomic\":true,\"rolledBack\":" << (rolledBack ? "true" : "false");
-            if (failedIndex >= 0) oss << ",\"failedIndex\":" << failedIndex;
-            if (!allOk && !rolledBack) oss << R"(,"message":"Atomic rollback incomplete")";
-            else if (commitFailed)
-                oss << R"(,"message":"Cannot reserve atomic history for commit")";
+        const char* message = !allOk && !rolledBack ? "Atomic rollback incomplete" :
+                              commitFailed ? "Cannot reserve atomic history for commit" : nullptr;
+        if (capture) {
+            auto out = reply::record({{"results", std::move(rows)}, {"ok", allOk}, {"completed", completedCount}});
+            if (atomic) {
+                reply::field(out, "atomic", true);
+                reply::field(out, "rolledBack", rolledBack);
+                if (failedIndex >= 0) reply::field(out, "failedIndex", failedIndex);
+                if (message) reply::field(out, "message", message);
+            }
+            *local->capture = std::make_shared<reply::Data>(std::move(out));
+            return {};
         }
-        oss << "}";
-        return std::move(oss).str();
+        wire += allOk ? R"(],"ok":true,"completed":)" : R"(],"ok":false,"completed":)";
+        wire += std::to_string(completedCount);
+        if (atomic) {
+            wire += rolledBack ? R"(,"atomic":true,"rolledBack":true)" : R"(,"atomic":true,"rolledBack":false)";
+            if (failedIndex >= 0) wire += R"(,"failedIndex":)" + std::to_string(failedIndex);
+            if (message) wire += R"(,"message":)" + jsonEscapeStr(message);
+        }
+        wire.push_back('}');
+        return wire;
     };
-    if (commands.arrayVal.empty() || commands.arrayVal.size() > 1000) return reject("arguments.commands has invalid length");
+    if (commands.arrayVal.empty() || commands.arrayVal.size() > UINT32_MAX) return reject("arguments.commands has invalid length");
     if (!legacy && bus.service.blocked(Operation::Batch, bus.busy()))
         return reject(CommandService::busyMessage, "BUSY");
     if (atomic && !stopOnError) return reject("atomic:true cannot be combined with continueOnError:true");
@@ -1145,6 +1096,12 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
     if (tool == "morph.edit" && !decodeNativeMorph(input))
         return rejectedInput(local, "arguments.values must be object");
     auto result = invokeTool(input, tool, bus, scene);
+    if (local && local->capture && result.ok) {
+        local->completed = local->ok = true;
+        if (!result.value) result = CommandResult::fields({{"message", std::move(result.message)}});
+        *local->capture = std::move(result.value);
+        return {};
+    }
     if (result.value) projectCommandData(result);
     if (local) local->completed = local->ok = result.ok;
     if (result.projection || commandSpec(tool)) {
@@ -1158,8 +1115,6 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
     if (local) {
         if (result.ok) {
             if (result.value) return std::move(result.message);
-            FrameValue parsed;
-            if (result.hasJsonPrefix() && JsonParser(result.message).parse(parsed)) return std::move(result.message);
             return "{\"message\":" + jsonEscapeStr(result.message) + "}";
         }
         if (result.code) local->errorCode = result.code;
@@ -1188,13 +1143,23 @@ bool isReadOnlyToolName(std::string_view name) {
 }
 
 std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene,
-                               LocalCallStatus* local) {
+                               LocalCallStatus* local, bool* quitPipe) {
     if (local) *local = {};
+    if (quitPipe) *quitPipe = false;
     JsonParser parser(requestJson);
     FrameValue root{};
     uint32_t isolated = 0;
-    if (!parser.parse(root, &isolated) || root.kind != FrameValue::Kind::Object ||
-        (isolated && !validDocumentUnits(root, isolated))) {
+    if (!parser.parse(root, &isolated)) return R"({"ok":false,"message":"Invalid JSON request object"})";
+    if (quitPipe && !isolated && root.kind == FrameValue::Kind::Object && root.getString("op") == "quit") {
+        *quitPipe = true;
+        return R"({"ok":true,"message":"bye"})";
+    }
+    return executeFrameAiRequest(root, isolated, bus, scene, local);
+}
+
+std::string executeFrameAiRequest(FrameValue& root, u32 isolated, CommandBus& bus,
+                                  SceneStore& scene, LocalCallStatus* local) {
+    if (root.kind != FrameValue::Kind::Object || (isolated && !validDocumentUnits(root, isolated))) {
         return "{\"ok\":false,\"message\":\"Invalid JSON request object\"}";
     }
     const FrameValue* opV = root.findKey("op");

@@ -40,7 +40,7 @@ struct alignas(8) WasmMeshHeader {
     uint32_t idxPtr;          // u32[3 * triCount]
     uint32_t triEdgeFlagsPtr; // u8[triCount] (0 if absent)
     uint32_t triCellIdsPtr;   // u32[triCount] (0 if absent)
-    uint32_t triMatIdsPtr;    // u16[triCount] (0 if absent)
+    uint32_t triMatIdsPtr;    // u16[triCount], or u32 when flags bit 4 is set (0 if absent)
     uint32_t flags;           // bit0=hasAuthoredUv, bit1=hasTriEdgeFlags, bit2=hasTriCellIds, bit3=hasTriMatIds
     float    boundsMin[3];
     float    boundsMax[3];
@@ -101,7 +101,7 @@ struct alignas(8) WasmPhysicsStepDesc {
     uint32_t outStatsPtr;     // f64[2] (out: [kineticEnergy, maxDisp])
     uint32_t substeps;
     uint32_t hasGroundY;
-    uint32_t pad;
+    int32_t  batch;            // 0=full frame, <0=partial, >0=final. dt/substeps stays fixed.
     double   dt;
     double   gravity[3];
     double   damping;
@@ -202,7 +202,7 @@ struct alignas(8) WasmFastPatchPlanHeader {
     uint32_t jobOffsetsPtr;           // u32[jobOffsetsLen]
     uint32_t uvPtr;                   // f32[uvLen]
     uint32_t paramsPtr;               // f64[paramsLen]
-    uint32_t pad;
+    uint32_t cellCodesPtr;            // optional u8[fillCount], CAD subdivision key
     double   lodScale;
     double   avgPatchSize;
 };

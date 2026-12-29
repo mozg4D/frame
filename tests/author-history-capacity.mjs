@@ -62,28 +62,26 @@ export function authorHistoryCapacityChecks() {
         const updated = source(10000, 1, 'edited'), added = source(10001);
         f.unchanged(() => f.replace(initial.records));
         f.replace([updated]);
-        if (count === 4095) {
-          f.replace([updated, added]);
-          // An immediate inverse fits here but the next Undo would require 4097.
-          f.unchanged(() => f.replace([updated, added, source(10002)]), 'LIMIT_EXCEEDED');
-          f.undo();
-          assert.deepEqual(new Set(f.current().retired), new Set([...initial.retired, added.id]));
-        } else {
-          f.unchanged(() => f.replace([updated, added]), 'LIMIT_EXCEEDED');
-          f.unchanged(() => f.replace([]), 'LIMIT_EXCEEDED');
-        }
+        const extra=source(10002);
+        f.replace([updated,added]);
+        f.replace([updated,added,extra]);
         f.undo();
-        assert.deepEqual(f.current().records, initial.records);
-        assert.equal(f.current().revision, 7);
-        assert.equal(f.current().retired.length, 4096);
-        f.unchanged(() => f.replace(initial.records));
-        f.unchanged(() => f.replace([updated], old), 'CONFLICT');
-        f.unchanged(() => f.replace([...initial.records, source(10003)]), 'LIMIT_EXCEEDED');
-        f.unchanged(() => f.replace([...initial.records, source(1)]), 'CONFLICT');
+        assert.deepEqual(f.current().records,[updated,added]);
+        assert.deepEqual(new Set(f.current().retired),new Set([...initial.retired,extra.id]));
+        f.undo();
+        f.undo();
+        assert.deepEqual(f.current().records,initial.records);
+        assert.equal(f.current().revision,7);
+        assert.equal(f.current().retired.length,count+2);
+        f.unchanged(()=>f.replace(initial.records));
+        f.unchanged(()=>f.replace([updated],old),'CONFLICT');
+        f.unchanged(()=>f.replace([...initial.records,source(1)]),'CONFLICT');
+        f.unchanged(()=>f.replace([...initial.records,extra]),'CONFLICT');
         f.redo();
-        if (count === 4095) f.redo();
-        assert.deepEqual(f.current().records, count === 4095 ? [updated, added] : [updated]);
-        assert.deepEqual(new Set(f.current().retired), new Set(initial.retired));
+        f.redo();
+        f.redo();
+        assert.deepEqual(f.current().records,[updated,added,extra]);
+        assert.deepEqual(new Set(f.current().retired),new Set(initial.retired));
         const previous = f.current();
         f.replace([source(10000, 2, 'next edit'), ...previous.records.slice(1)]);
         f.undo();
@@ -96,31 +94,26 @@ export function authorHistoryCapacityChecks() {
     const plan = n => f.data.merge(f.current(), envelope(0, [source(n)]), new Map(), new Map());
     f.unchanged(() => plan(10001));
     f.data.setRoot(plan(10001));
-    f.unchanged(() => plan(10002), 'LIMIT_EXCEEDED');
-    f.unchanged(() => f.replace([...f.current().records, source(10002)]), 'LIMIT_EXCEEDED');
-    f.data.clearReplayLimits();
+    f.unchanged(() => plan(10002));
     f.replace([...f.current().records, source(10002)]);
     f.undo();
     assert.equal(f.current().retired.length, 4096);
     assert(f.current().retired.includes(id(10002)));
   });
-  check('A tight older text budget blocks fresh IDs only on its own branch', () => {
+  check('New IDs replay across large older snapshots', () => {
     const f = fixture(envelope(0, [source(10000), source(10001)]));
-    // Two records plus envelope use 196 UTF-16 code units before text.
-    // Leave 38 units, one short of "retired" plus a new 32-character ID.
     const first = 'x'.repeat(1048576);
     const big = [source(10000, 1, first), source(10001, 1, 'y'.repeat(1048576 - 196 - 38))];
     f.replace(big);
     f.replace([source(10000, 2, 'small'), source(10001, 2, 'small')]);
-    f.unchanged(() => f.replace([...f.current().records, source(10002)]), 'LIMIT_EXCEEDED');
-    f.undo();
-    f.undo();
     f.replace([...f.current().records, source(10002)]);
     f.undo();
+    f.undo();
+    assert.deepEqual(f.current().records,big);
     assert.deepEqual(f.current().retired, [id(10002)]);
   });
-  check('An inverse needs both a retired array and one entry in the structural budget', () => {
-    for (const spare of [1, 2]) {
+  check('Large arrays and retired IDs share one inverse', () => {
+    for (const spare of [1,-2000]) {
       // An envelope with one opaque record contains 14 values before array elements.
       const record = {...source(10000), kind: 'opaque', payload: {
         format: 'test.data', version: 1, data: Array(100000 - 14 - spare).fill(null)
@@ -130,8 +123,8 @@ export function authorHistoryCapacityChecks() {
         expectedRevision: 7, records: [source(10000, 1), source(10001)]
       };
       const plan = FrameValue.decode(globalThis.frameWasm.authorPlanReplace(FrameValue.encode(request)));
-      assert.equal(plan.changed, spare === 2);
-      assert.equal(plan.code, spare === 2 ? '' : 'LIMIT_EXCEEDED');
+      assert.equal(plan.changed, true);
+      assert.equal(plan.code, '');
     }
   });
   check('Stale reservations preserve later IDs and cannot cross a document replacement', () => {
@@ -201,7 +194,7 @@ export function authorHistoryCapacityChecks() {
     }]);
     const refs = value => value.records[0].refs;
     assert.deepEqual(refs(data.remap(incoming, new Map())), refs(incoming));
-    assert.throws(() => data.remap(incoming, new Map(), new Map()), {code: 'LIMIT_EXCEEDED'});
+    assert.equal(refs(data.remap(incoming, new Map(), new Map()))[0].unresolved, true);
     incoming.records[0].payload.data.pop();
     assert.equal(refs(data.remap(incoming, new Map(), new Map()))[0].unresolved, true);
     incoming.records[0].payload.data.pop();

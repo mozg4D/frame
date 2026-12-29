@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+namespace frame { struct ExpansionBudget; }
+
 namespace frame::hash {
 
 // Preserve the same UTF-16 code units for editor ranges and FrameValue tag 12.
@@ -43,6 +45,30 @@ struct FrameValue {
     std::vector<std::pair<std::string, FrameValue>> objectVal;
     TypedPayload typedVal;
 
+    FrameValue() = default;
+    FrameValue(FrameValue&&) noexcept = default;
+    FrameValue& operator=(FrameValue&&) noexcept = default;
+    FrameValue(const FrameValue&);
+    FrameValue& operator=(const FrameValue& other) {
+        if (this != &other) *this = FrameValue(other);
+        return *this;
+    }
+    ~FrameValue() { if (!arrayVal.empty() || !objectVal.empty()) drain(); }
+
+    static FrameValue makeNull() { return {}; }
+    static FrameValue makeBool(bool v) { FrameValue j; j.kind = Kind::Bool; j.boolVal = v; return j; }
+    static FrameValue makeNumber(double v) { FrameValue j; j.kind = Kind::Double; j.dblVal = v; return j; }
+    static FrameValue makeInt(i64 v) { FrameValue j; j.kind = Kind::Int; j.intVal = v; return j; }
+    static FrameValue makeString(std::string v) { FrameValue j; j.kind = Kind::String; j.strVal = std::move(v); return j; }
+    static FrameValue makeArray() { FrameValue j; j.kind = Kind::Array; return j; }
+    static FrameValue makeObject() { FrameValue j; j.kind = Kind::Object; return j; }
+
+    bool isBool() const { return kind == Kind::Bool; }
+    bool isNumber() const { return kind == Kind::Double || kind == Kind::Int; }
+    bool isString() const { return kind == Kind::String; }
+    bool isArray() const { return kind == Kind::Array; }
+    bool isObject() const { return kind == Kind::Object; }
+
     const FrameValue* findKey(std::string_view key) const {
         if (kind != Kind::Object) return nullptr;
         for (const auto& [k, v] : objectVal) {
@@ -59,17 +85,41 @@ struct FrameValue {
         return nullptr;
     }
 
+    void set(std::string key, FrameValue val) {
+        if (!isObject()) *this = makeObject();
+        if (auto* old = findKeyMut(key)) *old = std::move(val);
+        else objectVal.emplace_back(std::move(key), std::move(val));
+    }
+
+    std::string getString(std::string_view key, std::string_view def = {}) const {
+        const auto* v = findKey(key);
+        return v && v->isString() ? v->strVal : std::string(def);
+    }
+
+    bool getBool(std::string_view key, bool def = false) const {
+        const auto* v = findKey(key);
+        return v && v->isBool() ? v->boolVal : def;
+    }
+
+    double getNumber(std::string_view key, double def = 0.0) const {
+        const auto* v = findKey(key);
+        return v ? v->asNumber(def) : def;
+    }
+
     f64 asNumber(f64 fallback = 0.0) const {
         if (kind == Kind::Int) return static_cast<f64>(intVal);
         if (kind == Kind::Double) return std::isfinite(dblVal) ? dblVal : fallback;
         return fallback;
     }
+private:
+    void drain() noexcept;
 };
 
 // Match the Web scalar representation at a JSON boundary. Binary callers
 // choosing Int or Double explicitly keep that choice in encodeFrameValue.
 FrameValue frameJsonNumber(f64 value);
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError = nullptr);
+bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, ExpansionBudget& budget, std::string* outError = nullptr);
 bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError = nullptr);
 // Existing array and value tags, sorted object members for order-insensitive
 // request identity only. Neither caller-owned records nor HASH order change.

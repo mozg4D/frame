@@ -214,9 +214,8 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     }
     // The log also sees commands inside a batch or attributed request. Keep
     // their status and owner without pinning successful API payloads.
-    const bool statusOnly = res.value || (spec && (spec->operation == Operation::Inspect || spec->operation == Operation::History)) ||
-        name == "collab.run" || name == "collab.request" || name == "collab.events" ||
-        (reply == Reply::Api && res.hasJsonPrefix());
+    const bool statusOnly = res.value || (spec && (spec->has(command::ReadOnly) ||
+        spec->has(command::Coordination) || spec->operation == Operation::History));
     log_.push_back(CommandLogEntry{nextSeq_++, std::string(name),
         res.ok && statusOnly ? CommandResult{true, {}, res.affectedEntity, res.code, res.projection} : res});
     if (reply == Reply::Api && res.ok && managed && projectReply) projectReply(spec->operation, res);
@@ -245,31 +244,16 @@ CommandResult sceneDiagnostics(const SceneStore& scene) {
         else if (k == EntityKind::Plant) ++plantCount;
         else if (k == EntityKind::ParamSolid || k == EntityKind::ParamSpline) ++paramCount;
     }
-    std::ostringstream oss;
-    oss << "{\"entities\":" << scene.count()
-        << ",\"coreSourceId\":\"" << coreSourceId << "\""
-        << ",\"selected\":" << scene.selectedCount()
-        << ",\"isolated\":" << (scene.isIsolated() ? "true" : "false")
-        << ",\"materials\":" << scene.materials().size()
-        << ",\"assets\":" << scene.textureAssets().size()
-        << ",\"lights\":" << lights.size()
-        << ",\"cameras\":" << camCount
-        << ",\"targets\":" << tgtCount
-        << ",\"plants\":" << plantCount
-        << ",\"parametric\":" << paramCount
-        << ",\"hasGenerators\":" << (scene.hasActiveGenerators() ? "true" : "false")
-        << ",\"hasCadGenerators\":" << (scene.hasCadGenerators() ? "true" : "false")
-        << ",\"hasPhysics\":" << (scene.hasActivePhysics() ? "true" : "false")
-        << ",\"animTracks\":" << scene.animation().tracks().size()
-        << ",\"currentFrame\":" << scene.animation().timeline().currentFrame
-        << ",\"docRev\":" << scene.documentation().revision()
-        << ",\"docBytes\":" << scene.documentation().text().size()
-        << ",\"authorEnvelopes\":" << scene.authorData().all().size()
-        << ",\"undoDepth\":" << scene.undoDepth()
-        << ",\"redoDepth\":" << scene.redoDepth()
-        << ",\"historyBytes\":" << scene.historyBytes()
-        << ",\"gpuOrigin\":[" << scene.gpuOrigin().x << "," << scene.gpuOrigin().y << "," << scene.gpuOrigin().z << "]}";
-    return {true, oss.str()};
+    return CommandResult::fields({{"entities", scene.count()}, {"coreSourceId", coreSourceId},
+        {"selected", scene.selectedCount()}, {"isolated", scene.isIsolated()}, {"materials", scene.materials().size()},
+        {"assets", scene.textureAssets().size()}, {"lights", lights.size()}, {"cameras", camCount},
+        {"targets", tgtCount}, {"plants", plantCount}, {"parametric", paramCount},
+        {"hasGenerators", scene.hasActiveGenerators()}, {"hasCadGenerators", scene.hasCadGenerators()},
+        {"hasPhysics", scene.hasActivePhysics()}, {"animTracks", scene.animation().tracks().size()},
+        {"currentFrame", scene.animation().timeline().currentFrame}, {"docRev", scene.documentation().revision()},
+        {"docBytes", scene.documentation().text().size()}, {"authorEnvelopes", scene.authorData().all().size()},
+        {"undoDepth", scene.undoDepth()}, {"redoDepth", scene.redoDepth()}, {"historyBytes", scene.historyBytes()},
+        {"gpuOrigin", reply::xyz(scene.gpuOrigin())}});
 }
 
 void registerCoreSceneCommands(CommandBus& bus,
@@ -379,53 +363,50 @@ void registerCoreSceneCommands(CommandBus& bus,
     bus.registerCommand(
         {"programs.describe", "Describe Scene Control execution and native host capabilities without running source", {}},
         [](const CommandArgs&) -> CommandResult {
-            return {true, "{\"format\":\"frame.scene-control\",\"version\":1,"
-                          "\"declarative\":{\"available\":true,\"widgets\":[\"slider\",\"toggle\",\"button\"]},"
-                          "\"managed\":{\"available\":false,\"reason\":\"No JavaScript/Worker runtime is attached\"},"
-                          "\"panel\":{\"available\":false},\"surfaces\":{\"available\":false},\"sourceExecution\":false}"};
+            return CommandResult::fields({{"format", "frame.scene-control"}, {"version", 1},
+                {"declarative", reply::record({{"available", true}, {"widgets", reply::list(std::array{"slider", "toggle", "button"})}})},
+                {"managed", reply::record({{"available", false}, {"reason", "No JavaScript/Worker runtime is attached"}})},
+                {"panel", reply::record({{"available", false}})}, {"surfaces", reply::record({{"available", false}})},
+                {"sourceExecution", false}});
         });
     bus.registerCommand(
         {"programs.status", "Inspect managed Scene Control runtime availability without executing source",
          {{"owner", ArgType::String, false}, {"id", ArgType::String, false}}},
         [](const CommandArgs&) -> CommandResult {
-            return {true, "{\"available\":false,\"runtime\":\"unavailable\",\"instances\":[],\"contexts\":[],"
-                          "\"reason\":\"No JavaScript/Worker runtime is attached\"}"};
+            return CommandResult::fields({{"available", false}, {"runtime", "unavailable"}, {"instances", reply::array()},
+                {"contexts", reply::array()}, {"reason", "No JavaScript/Worker runtime is attached"}});
         });
-    bus.registerCommand(
-        {"programs.panel", "Inspect, open, focus, close or configure Scene Control panel or surface",
-         {{"action", ArgType::String, false}, {"id", ArgType::String, false},
+    std::vector<CommandParamSchema> surfaceParams = {{"action", ArgType::String, false}, {"id", ArgType::String, false},
           {"mode", ArgType::String, false}, {"anchor", ArgType::String, false},
           {"x", ArgType::Any, false}, {"y", ArgType::Any, false}, {"right", ArgType::Any, false}, {"bottom", ArgType::Any, false},
           {"width", ArgType::Any, false}, {"height", ArgType::Any, false},
           {"minWidth", ArgType::Any, false}, {"minHeight", ArgType::Any, false},
           {"maxWidth", ArgType::Any, false}, {"maxHeight", ArgType::Any, false},
           {"zIndex", ArgType::Any, false}, {"visible", ArgType::Bool, false},
-          {"title", ArgType::String, false}, {"resizable", ArgType::Bool, false}, {"background", ArgType::String, false}}},
+          {"title", ArgType::String, false}, {"resizable", ArgType::Bool, false}, {"background", ArgType::String, false}};
+    bus.registerCommand(
+        {"programs.panel", "Inspect, open, focus, close or configure Scene Control panel or surface", surfaceParams},
         [](const CommandArgs& args) -> CommandResult {
             const auto* action = CommandBus::getArg<std::string>(args, "action");
             if (!action || *action == "inspect")
-                return {true, "{\"available\":false,\"open\":false,\"panels\":0,\"mode\":\"auto\",\"fullscreen\":false,\"surfaces\":[],\"reason\":\"No Scene Control panel host is attached\"}"};
+                return CommandResult::fields({{"available", false}, {"open", false}, {"panels", 0}, {"mode", "auto"},
+                    {"fullscreen", false}, {"surfaces", reply::array()}, {"reason", "No Scene Control panel host is attached"}});
             if (*action != "open" && *action != "focus" && *action != "close")
                 return {false, "Invalid Scene Control panel action"};
             return {false, "UNAVAILABLE: No Scene Control panel host is attached"};
         });
+    surfaceParams.insert(surfaceParams.begin() + 2, {"enabled", ArgType::Bool, false});
     bus.registerCommand(
-        {"programs.surfaces", "Manage unlimited Scene Control inline overlays and external windows",
-         {{"action", ArgType::String, false}, {"id", ArgType::String, false}, {"enabled", ArgType::Bool, false},
-          {"mode", ArgType::String, false}, {"anchor", ArgType::String, false},
-          {"x", ArgType::Any, false}, {"y", ArgType::Any, false}, {"right", ArgType::Any, false}, {"bottom", ArgType::Any, false},
-          {"width", ArgType::Any, false}, {"height", ArgType::Any, false},
-          {"minWidth", ArgType::Any, false}, {"minHeight", ArgType::Any, false},
-          {"maxWidth", ArgType::Any, false}, {"maxHeight", ArgType::Any, false},
-          {"zIndex", ArgType::Any, false}, {"visible", ArgType::Bool, false},
-          {"title", ArgType::String, false}, {"resizable", ArgType::Bool, false}, {"background", ArgType::String, false}}},
+        {"programs.surfaces", "Manage unlimited Scene Control inline overlays and external windows", std::move(surfaceParams)},
         [](const CommandArgs& args) -> CommandResult {
             const auto* actionP = CommandBus::getArg<std::string>(args, "action");
             const std::string action = (actionP && !actionP->empty()) ? *actionP : "list";
             if (action == "list")
-                return {true, "{\"available\":false,\"fullscreen\":false,\"surfaces\":[],\"reason\":\"No Scene Control panel host is attached\"}"};
+                return CommandResult::fields({{"available", false}, {"fullscreen", false}, {"surfaces", reply::array()},
+                    {"reason", "No Scene Control panel host is attached"}});
             if (action == "inspect")
-                return {true, "{\"available\":false,\"open\":false,\"panels\":0,\"mode\":\"auto\",\"fullscreen\":false,\"surfaces\":[]}"};
+                return CommandResult::fields({{"available", false}, {"open", false}, {"panels", 0},
+                    {"mode", "auto"}, {"fullscreen", false}, {"surfaces", reply::array()}});
             if (action != "open" && action != "focus" && action != "close" && action != "update" && action != "remove" && action != "fullscreen")
                 return {false, "Unsupported surface action: " + action};
             return {false, "UNAVAILABLE: No Scene Control panel host is attached"};
@@ -539,7 +520,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             }
             if (args.contains("defaultMass")) {
                 const f64 dm = readDouble(args, "defaultMass", -1.0);
-                if (!std::isfinite(dm) || dm < 0.0) return {false, "defaultMass must be finite and >= 0"};
+                if (!SplinePhysicsTag::validMass(dm)) return {false, "Expected zero or a positive mass with finite reciprocal", {}, "INVALID_ARGUMENT"};
             }
             if (!splineSrc.isValid()) return {false, "Physics requires a spline cage"};
             for (const char* key : {"damping", "stiffness", "bendStiffness", "followStiffness"}) {
@@ -550,8 +531,8 @@ void registerCoreSceneCommands(CommandBus& bus,
             }
             if (args.contains("substeps")) {
                 const auto steps = readDouble(args, "substeps", 0);
-                if (!(steps >= 1 && steps <= 32 && std::floor(steps) == steps))
-                    return {false, "substeps must be an integer in [1, 32]"};
+                if (!SplinePhysicsTag::validSubsteps(steps))
+                    return {false, "substeps must be a positive uint32"};
             }
             std::optional<std::vector<PhysicsCollider>> parsedColliders;
             if (args.contains("colliders")) {
@@ -578,7 +559,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             if (args.contains("followStiffness")) pt.followStiff  = std::clamp(readDouble(args, "followStiffness", pt.followStiff), 0.0, 1.0);
             if (args.contains("substeps")) {
                 const f64 sub = readDouble(args, "substeps", static_cast<f64>(pt.iterations));
-                pt.iterations = static_cast<u32>(std::clamp(std::lround(sub), 1l, 32l));
+                pt.iterations = static_cast<u32>(sub);
             }
             if (auto git = args.find("groundY"); git != args.end()) {
                 if (std::holds_alternative<std::monostate>(git->second)) {
@@ -586,7 +567,10 @@ void registerCoreSceneCommands(CommandBus& bus,
                 } else {
                     pt.hasGroundY = true;
                     // Canonical API/HASH groundY is authored in millimetres; store metres internally.
-                    pt.groundY = readDouble(args, "groundY", pt.groundY * 1000.0) * 0.001;
+                    const f64 ground = readDouble(args, "groundY", pt.groundY * 1000.0);
+                    if (!(std::abs(ground) <= SplinePhysicsTag::maxCoordinateMm))
+                        return {false, "Physics ground exceeds Float32 coordinates", {}, "INVALID_ARGUMENT"};
+                    pt.groundY = ground * 0.001;
                 }
             }
             if (parsedColliders.has_value()) {
@@ -612,74 +596,14 @@ void registerCoreSceneCommands(CommandBus& bus,
                 if (input.kind != hash::FrameValue::Kind::Object)
                     return {false, "material.create params must be a JSON object"};
                 for (const auto& [key, value] : input.objectVal) {
-                    const f64 v = value.asNumber(std::numeric_limits<f64>::quiet_NaN());
-                    if (!std::isfinite(v)) return {false, "Invalid numeric value for material parameter: " + key};
-                    auto inRange = [&](f64 lo, f64 hi) { return v >= lo && v <= hi; };
-                    if (key == "h" || key == "hue") {
-                        if (!inRange(-360000.0, 360000.0)) return {false, "Invalid material parameter: " + key};
-                        m.h = v;
-                    } else if (key == "s" || key == "saturation") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.s = v;
-                    } else if (key == "l" || key == "lightness") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.l = v;
-                    } else if (key == "emm" || key == "emission") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.emm = v;
-                    } else if (key == "rough" || key == "roughness") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.rough = v;
-                    } else if (key == "metal" || key == "metallic") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.metal = v;
-                    } else if (key == "opac" || key == "opacity") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.opac = v;
-                    } else if (key == "bump") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.bump = v;
-                    } else if (key == "heightBump") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.heightBump = v;
-                    } else if (key == "sss") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.sss = v;
-                    } else if (key == "sssRadius") {
-                        if (v < 0.0 || v > 100000.0) return {false, "Invalid material parameter: " + key};
-                        m.sssRadius = v;
-                    } else if (key == "ior") {
-                        if (!inRange(1.0, 4.0)) return {false, "Invalid material parameter: " + key};
-                        m.ior = v;
-                    } else if (key == "aoStrength") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.aoStrength = v;
-                    } else if (key == "alphaCutoff") {
-                        if (!inRange(0.0, 100.0)) return {false, "Invalid material parameter: " + key};
-                        m.alphaCutoff = v;
-                    } else if (key == "alphaMode") {
-                        if (std::trunc(v) != v || !inRange(0.0, 2.0)) return {false, "Invalid material parameter: " + key};
-                        m.alphaMode = static_cast<u32>(v);
-                    } else if (key == "normalY") {
-                        if (v != 1.0 && v != -1.0) return {false, "Invalid material parameter: " + key};
-                        m.normalY = v;
-                    } else if (key == "opacityChannel" || key == "roughChannel" || key == "metalChannel" || key == "aoChannel") {
-                        if (std::trunc(v) != v || !inRange(0.0, 4.0)) return {false, "Invalid material parameter: " + key};
-                        if (key == "opacityChannel") m.opacityChannel = static_cast<u32>(v);
-                        else if (key == "roughChannel") m.roughChannel = static_cast<u32>(v);
-                        else if (key == "metalChannel") m.metalChannel = static_cast<u32>(v);
-                        else m.aoChannel = static_cast<u32>(v);
-                    } else {
-                        return {false, "Invalid material parameter: " + key};
-                    }
+                    if (!m.setNumber(key, value.asNumber(std::numeric_limits<f64>::quiet_NaN())))
+                        return {false, "Invalid material parameter: " + key, {}, "INVALID_ARGUMENT"};
                 }
             }
             m.uid = scene.allocateFreshGuid();
             const u32 idx = scene.addMaterialWithUndo(std::move(m));
             const std::string uidHex = scene.materials()[idx].uid.toHex();
-            return {true, "{\"id\":" + std::to_string(idx) + ",\"uid\":\"" + uidHex +
-                          "\",\"material\":\"" + uidHex + "\",\"name\":" +
-                          ai_detail::jsonEscapeStr(scene.materials()[idx].name) + "}"};
+            return CommandResult::fields({{"id", idx}, {"uid", uidHex}, {"material", uidHex}, {"name", scene.materials()[idx].name}});
         });
 
     registerCanonicalFrameAiCommands(bus, scene, meshes, plugins, std::move(viewport));

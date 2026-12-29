@@ -1,12 +1,11 @@
 #include "editor/selection_tools.hpp"
 
-#include "core/pure_math.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <utility>
 #include <string>
+#include <unordered_map>
 
 namespace frame::editor {
 
@@ -49,9 +48,20 @@ bool intersectRayTriangle(Vec3d ro, Vec3d rd, Vec3d v0, Vec3d v1, Vec3d v2, f64&
 bool isMatTransparent(const SceneStore& scene, u32 matId, u8 matType, u32 rgba8) {
     if (matId < scene.materials().size()) {
         const auto& m = scene.materials()[matId];
-        if (m.opac > 0.5 || m.alphaMode == 3u) return true;
+        if (m.alphaMode == 2u) return 100.0 - m.opac < m.alphaCutoff;
+        return m.opac > 0.1 || m.alphaMode == 3u;
     }
     return matType == 1u || ((rgba8 >> 24u) & 0xFFu) < 254u;
+}
+
+// Cut and pick use the renderer's one-based face slots. Slot zero inherits
+// the effective base, while an overriding occurrence suppresses source masks.
+bool transparentFace(const SceneStore& scene, const CanonicalMesh& mesh, size_t face, bool base, bool overrideMasks) {
+    if (overrideMasks || face >= mesh.triMaterialIds.size()) return base;
+    const u32 slot = mesh.triMaterialIds[face];
+    if (!slot || slot > mesh.materialPalette.size()) return base;
+    const u32 mat = mesh.materialPalette[slot - 1];
+    return mat < scene.materials().size() ? isMatTransparent(scene, mat, 0, 0xffffffffu) : base;
 }
 
 bool intersectRayAabbLocal(Vec3d ro, Vec3d rd, const Aabb3f& b) {
@@ -76,7 +86,7 @@ bool intersectRayAabbLocal(Vec3d ro, Vec3d rd, const Aabb3f& b) {
     return tMax >= 0.0;
 }
 
-bool intersectMesh(const CanonicalMesh& cm, Vec3d roL, Vec3d rdL, f64& bestLocalT, bool any) {
+bool intersectMesh(const CanonicalMesh& cm, Vec3d roL, Vec3d rdL, f64& bestLocalT, bool any, auto&& accept) {
     if (!intersectRayAabbLocal(roL, rdL, cm.bounds)) return false;
     bool anyTri = false;
     const size_t nv = cm.positions.size();
@@ -91,7 +101,7 @@ bool intersectMesh(const CanonicalMesh& cm, Vec3d roL, Vec3d rdL, f64& bestLocal
         const Vec3f& p2 = cm.positions[i2];
         f64 hitT = 0.0;
         if (intersectRayTriangle(roL, rdL, {p0.x, p0.y, p0.z}, {p1.x, p1.y, p1.z}, {p2.x, p2.y, p2.z}, hitT)) {
-            if (hitT < bestLocalT) {
+            if (hitT < bestLocalT && accept(t)) {
                 if (any) return true;
                 bestLocalT = hitT;
                 anyTri = true;
@@ -177,16 +187,17 @@ bool cutSplineInView(const SceneStore& scene, EntityId id, std::span<const Canon
         rays[i] = {point.worldMm * 0.001 + direction * bias, direction, limit};
         apply.visible[i] = 1;
     }
-    auto occlude = [&](u32 index, const Mat4d& transform) {
+    auto occlude = [&](u32 index, const Mat4d& transform, bool transparent, bool overrideMasks) {
         if (index >= meshes.size()) return;
         const auto& mesh = meshes[index];
-        if (mesh.indices.empty()) return;
+        if (mesh.indices.empty() || (transparent && (overrideMasks || mesh.materialPalette.empty()))) return;
+        auto opaque = [&](size_t face) { return !transparentFace(scene, mesh, face, transparent, overrideMasks); };
         const Mat4d inv = Mat4d::inverseAffine(transform);
         for (size_t i = 0; i < rays.size(); ++i) {
             if (!apply.visible[i]) continue;
             const auto& ray = rays[i];
             f64 distance = ray.limit;
-            if (intersectMesh(mesh, inv.transformPoint(ray.origin), inv.transformVector(ray.direction), distance, true))
+            if (intersectMesh(mesh, inv.transformPoint(ray.origin), inv.transformVector(ray.direction), distance, true, opaque))
                 apply.visible[i] = 0;
         }
     };
@@ -197,14 +208,15 @@ bool cutSplineInView(const SceneStore& scene, EntityId id, std::span<const Canon
             return false;
         }
         for (const auto& occ : occurrences) {
-            if ((occ.flags & kEntityVisible) && !isMatTransparent(scene, occ.materialId, occ.matType, occ.colorRgba8))
-                occlude(occ.meshIndex, occ.world);
+            if (occ.flags & kEntityVisible) occlude(occ.meshIndex, occ.world,
+                isMatTransparent(scene, occ.materialId, occ.matType, occ.colorRgba8), occ.overrideMeshMaterialMasks);
         }
     } else {
         for (u32 i = 0; i < scene.count(); ++i) {
-            if (scene.meshIndices()[i] != kInvalidU32 && scene.isSlotVisibleEffective(i) &&
-                !isMatTransparent(scene, scene.materialIds()[i], scene.matTypes()[i], scene.colors()[i]))
-                occlude(scene.meshIndices()[i], scene.placedEntityWorld(scene.entityIds()[i], scene.worldTransforms()[i]));
+            if (scene.meshIndices()[i] == kInvalidU32 || !scene.isSlotVisibleEffective(i)) continue;
+            const EntityId entity = scene.entityIds()[i];
+            occlude(scene.meshIndices()[i], scene.placedEntityWorld(entity, scene.worldTransforms()[i]),
+                isMatTransparent(scene, scene.effectiveMaterialId(entity), scene.matTypes()[i], scene.colors()[i]), false);
         }
     }
     return spline_line_cut::execute(sd->cage, std::move(apply), result, &error);
@@ -221,133 +233,82 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
                                            Vec3d rayOriginWorld,
                                            Vec3d rayDirWorld,
                                            u32 maxResults) {
-    const u32 n = scene.count();
-    const auto& ids     = scene.entityIds();
-    const auto& worlds  = scene.worldTransforms();
-    const auto& spheres = scene.localSpheres();
-    const auto& mIdxs   = scene.meshIndices();
+    if (!maxResults) return {};
+    const bool generated = scene.hasActiveGenerators();
+    std::vector<EvaluatedOccurrence> local;
+    std::span<const EvaluatedOccurrence> occurrences = scene.lastEvaluatedOccurrences();
+    if (generated && occurrences.empty()) {
+        if (!scene.collectEvaluatedOccurrences(local, true)) return {};
+        occurrences = local;
+    }
 
-    struct Candidate {
-        EntityId                 id;
-        u32                      occKey;
-        u32                      meshIndex;
-        Mat4d                    world;
-        f64                      sphereT;
-        bool                     transparent;
-        ActiveSymmetryOccurrence symOcc{};
+    // Keep only exact hits, borrowing transforms and symmetry state from the
+    // scene. Any number of nearer bounding spheres may miss the actual ray.
+    struct LayerHit { size_t index; f64 distance; bool transparent; };
+    std::vector<LayerHit> hits;
+    auto test = [&](size_t i, u32 meshIndex, const Mat4d& world, const BoundingSphere4f& sphere) {
+        const auto center = world.transformPoint({sphere.x, sphere.y, sphere.z});
+        const f64 radius = sphere.r * world.maxAxisScale();
+        f64 distance = 0.0;
+        if (!intersectRaySphere(rayOriginWorld, rayDirWorld, center, std::max(radius, 1e-4), distance)) return;
+        size_t face = 0;
+        if (meshIndex < meshes.size()) {
+            const auto& mesh = meshes[meshIndex];
+            if (mesh.positions.empty() || mesh.indices.size() < 3) return;
+            const Mat4d inv = Mat4d::inverseAffine(world);
+            const auto dir = inv.transformVector(rayDirWorld);
+            const f64 scale = length(dir);
+            if (!std::isfinite(scale) || !(scale > 0.0)) return;
+            f64 localT = std::numeric_limits<f64>::max();
+            if (!intersectMesh(mesh, inv.transformPoint(rayOriginWorld), dir * (1.0 / scale), localT, false,
+                [&](size_t t) { face = t; return true; })) return;
+            distance = localT / scale;
+        }
+        if (!std::isfinite(distance)) return;
+        const auto* occ = generated ? &occurrences[i] : nullptr;
+        const bool base = occ ? isMatTransparent(scene, occ->materialId, occ->matType, occ->colorRgba8) :
+            isMatTransparent(scene, scene.effectiveMaterialId(scene.entityIds()[i]), scene.matTypes()[i], scene.colors()[i]);
+        const bool transparent = meshIndex < meshes.size() ?
+            transparentFace(scene, meshes[meshIndex], face, base, occ && occ->overrideMeshMaterialMasks) : base;
+        hits.push_back({i, distance, transparent});
     };
-    std::vector<Candidate> cands;
-    cands.reserve(64);
-
-    const auto& matIds   = scene.materialIds();
-    const auto& matTypes = scene.matTypes();
-    const auto& colors   = scene.colors();
-
-    if (scene.hasActiveGenerators()) {
-        std::vector<EvaluatedOccurrence> localOccs;
-        const auto& occs = !scene.lastEvaluatedOccurrences().empty()
-            ? scene.lastEvaluatedOccurrences()
-            : (scene.collectEvaluatedOccurrences(localOccs, true), localOccs);
-        for (u32 oi = 0; oi < static_cast<u32>(occs.size()); ++oi) {
-            const auto& occ = occs[oi];
-            if ((occ.flags & kEntityVisible) == 0 || occ.meshIndex == kInvalidU32) continue;
-            const BoundingSphere4f& ls = occ.localSphere;
-            const Vec3d wc = occ.world.transformPoint({ls.x, ls.y, ls.z});
-            const f64 wr = static_cast<f64>(ls.r) * occ.world.maxAxisScale();
-            f64 t = 0.0;
-            if (intersectRaySphere(rayOriginWorld, rayDirWorld, wc, std::max(wr, 1e-4), t)) {
-                ActiveSymmetryOccurrence symOcc{};
-                EntityId pickId = occ.ownerId;
-                if (occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid()) {
-                    pickId             = occ.symmetrySourceId;
-                    symOcc.sourceId    = occ.symmetrySourceId;
-                    symOcc.ownerId     = occ.ownerId;
-                    symOcc.sourceToOcc = occ.sourceToOccurrence;
-                    symOcc.active      = true;
-                }
-                const bool transp = isMatTransparent(scene, occ.materialId, occ.matType, occ.colorRgba8);
-                cands.push_back({pickId, oi + 1u, occ.meshIndex, occ.world, t, transp, symOcc});
-            }
+    if (generated) {
+        for (size_t i = 0; i < occurrences.size(); ++i) {
+            const auto& occ = occurrences[i];
+            if ((occ.flags & kEntityVisible) && occ.meshIndex != kInvalidU32)
+                test(i, occ.meshIndex, occ.world, occ.localSphere);
         }
     } else {
-        for (u32 i = 0; i < n; ++i) {
-            if (!scene.isSlotVisibleEffective(i)) continue;
-            if (mIdxs[i] == kInvalidU32) continue;
-            const Mat4d placedW = scene.placedEntityWorld(ids[i], worlds[i]);
-            const BoundingSphere4f& ls = spheres[i];
-            const Vec3d wc = placedW.transformPoint({ls.x, ls.y, ls.z});
-            const f64 wr = static_cast<f64>(ls.r) * placedW.maxAxisScale();
-            f64 t = 0.0;
-            if (intersectRaySphere(rayOriginWorld, rayDirWorld, wc, std::max(wr, 1e-4), t)) {
-                const bool transp = isMatTransparent(scene, matIds[i], matTypes[i], colors[i]);
-                cands.push_back({ids[i], i + 1u, mIdxs[i], placedW, t, transp, {}});
-            }
+        for (u32 i = 0; i < scene.count(); ++i) {
+            const u32 mesh = scene.meshIndices()[i];
+            if (mesh != kInvalidU32 && scene.isSlotVisibleEffective(i))
+                test(i, mesh, scene.placedEntityWorld(scene.entityIds()[i], scene.worldFrames()[i].metres()), scene.localSpheres()[i]);
         }
     }
 
-    std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
-        return a.sphereT < b.sphereT;
-    });
-
-    struct LayerHit {
-        EntityId                 id;
-        u32                      occKey;
-        f64                      distance;
-        bool                     transparent;
-        ActiveSymmetryOccurrence symOcc{};
-    };
-    std::vector<LayerHit> hits;
-    hits.reserve(std::min<size_t>(cands.size(), maxResults));
-
-    // Exact narrow-phase ray-triangle test across all nearby candidates (AABB broad-phase, zero 300k tri cap!)
-    const size_t limit = std::min<size_t>(cands.size(), 512);
-    for (size_t k = 0; k < limit; ++k) {
-        const u32 mIdx = cands[k].meshIndex;
-        if (mIdx >= meshes.size()) {
-            hits.push_back({cands[k].id, cands[k].occKey, cands[k].sphereT, cands[k].transparent, cands[k].symOcc});
-            continue;
-        }
-        const CanonicalMesh& cm = meshes[mIdx];
-        if (cm.positions.empty() || cm.indices.size() < 3) continue;
-        const Mat4d invW = Mat4d::inverseAffine(cands[k].world);
-        bool invFinite = true;
-        for (f64 v : invW.m) {
-            if (!std::isfinite(v)) { invFinite = false; break; }
-        }
-        if (!invFinite) continue;
-        const Vec3d roL  = invW.transformPoint(rayOriginWorld);
-        const Vec3d rdL  = invW.transformVector(rayDirWorld);
-        const f64 rdLen  = length(rdL);
-        if (!std::isfinite(rdLen) || rdLen <= 1e-30) continue;
-        const Vec3d rdUnit = rdL * (1.0 / rdLen);
-
-        f64 bestLocalT = 1e30;
-        if (intersectMesh(cm, roL, rdUnit, bestLocalT, false)) {
-            const Vec3d hitWorld = cands[k].world.transformPoint(roL + rdUnit * bestLocalT);
-            const f64 worldT = dot(hitWorld - rayOriginWorld, rayDirWorld);
-            if (worldT > 0.0) hits.push_back({cands[k].id, cands[k].occKey, worldT, cands[k].transparent, cands[k].symOcc});
-        }
-    }
-
-    std::sort(hits.begin(), hits.end(), [](const LayerHit& a, const LayerHit& b) {
-        if (std::abs(a.distance - b.distance) > 1e-5) return a.distance < b.distance;
-        // At equal depth, prefer opaque layer first, then stable occurrence key
-        if (a.transparent != b.transparent) return !a.transparent;
-        return a.occKey < b.occKey;
-    });
-
-    // Deduplicate identical occurrence hits (preserving distinct Symmetry/Cloner occurrences at different depths!)
+    std::sort(hits.begin(), hits.end(), [](const LayerHit& a, const LayerHit& b) { return a.distance < b.distance; });
+    // Group ties after sorting. A distance epsilon inside the comparator
+    // would violate strict weak ordering for chains of nearly equal depths.
     std::vector<RayPickHit> uniqueHits;
     uniqueHits.reserve(std::min<size_t>(hits.size(), maxResults));
-    for (const auto& h : hits) {
-        if (uniqueHits.size() >= maxResults) break;
-        const bool dupSameDepth = std::find_if(uniqueHits.begin(), uniqueHits.end(), [&](const RayPickHit& u) {
-            return u.id == h.id &&
-                   u.symOcc.active == h.symOcc.active &&
-                   std::abs(u.distance - h.distance) <= 1e-4;
-        }) != uniqueHits.end();
-        if (!dupSameDepth) {
-            uniqueHits.push_back({h.id, h.distance, h.symOcc});
+    std::unordered_map<u64, f64> previous;
+    for (auto first = hits.begin(); first != hits.end() && uniqueHits.size() < maxResults;) {
+        auto end = first + 1;
+        while (end != hits.end() && end->distance - first->distance <= 1e-5) ++end;
+        if (end != first + 1) std::sort(first, end, [](const LayerHit& a, const LayerHit& b) {
+            return a.transparent != b.transparent ? !a.transparent : a.index < b.index;
+        });
+        for (; first != end && uniqueHits.size() < maxResults; ++first) {
+            const auto* occ = generated ? &occurrences[first->index] : nullptr;
+            const bool sym = occ && occ->isSymmetryOccurrence && occ->symmetrySourceId.isValid();
+            const auto id = sym ? occ->symmetrySourceId : occ ? occ->ownerId : scene.entityIds()[first->index];
+            if (generated) {
+                const auto [it, fresh] = previous.try_emplace((u64(id.raw) << 1) | u64(sym), first->distance);
+                if (!fresh && std::abs(it->second - first->distance) <= 1e-4) continue;
+                it->second = first->distance;
+            }
+            auto& hit = uniqueHits.emplace_back(id, first->distance);
+            if (sym) hit.symOcc = {id, occ->ownerId, occ->sourceToOccurrence, true};
         }
     }
     return uniqueHits;
@@ -405,6 +366,7 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
         scene.structureRevision() == lastStructureRev_ &&
         scene.transformRevision() == lastTransformRev_ &&
         scene.visibilityRevision() == lastVisibilityRev_ &&
+        scene.materialRevision() == lastMaterialRev_ &&
         scene.documentGeneration() == lastDocumentGen_;
 
     const bool selectionSame =
@@ -442,11 +404,12 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
         lastStructureRev_  = scene.structureRevision();
         lastTransformRev_  = scene.transformRevision();
         lastVisibilityRev_ = scene.visibilityRevision();
+        lastMaterialRev_   = scene.materialRevision();
         lastDocumentGen_   = scene.documentGeneration();
         lastSelection_     = curSelection;
     };
 
-    const StackEntry frontEntry{gpuFrontHit, gpuFrontSymOcc};
+    const StackEntry frontEntry{gpuFrontHit, 0, gpuFrontSymOcc};
 
     if (sameSpot) {
         // Keep initial click anchor (lastX_, lastY_) intact while building stacked hits!
@@ -456,8 +419,7 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
 
         Vec3d ro{}, rd{};
         cam.screenToWorldRay(mouseX, mouseY, viewW, viewH, ro, rd);
-        const auto all = rayPickAllEntities(scene, meshes, ro, rd, 32);
-        for (const auto& h : all) stack_.push_back({h.id, h.symOcc});
+        stack_ = rayPickAllEntities(scene, meshes, ro, rd);
         if (gpuFrontHit.isValid() && scene.isAlive(gpuFrontHit)) {
             const bool exists = std::find_if(stack_.begin(), stack_.end(), [&](const StackEntry& e) {
                 return entryEq(e, frontEntry);
@@ -501,10 +463,6 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
     lastSelection_.clear();
     lastReturned_ = {};
     return EntityId::invalid();
-}
-
-bool parseFiniteExpression(std::string_view input, f64& outValue) {
-    return frame::parseFiniteExpression(input, outValue);
 }
 
 } // namespace frame::editor

@@ -2,6 +2,7 @@
 import base64
 import json
 from command_catalog import read_catalog
+from frame_value import value_wire
 import hashlib
 from pathlib import Path
 import re
@@ -34,6 +35,28 @@ if len(numbers) != len(rows):
 def js(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace("</", r"<\/")
 
+
+units = (root / "native/src/core/units.hpp").read_text(encoding="utf-8")
+labels, scales = zip(*re.findall(r'\{"(\w+)", ([\de.+-]+)\}', units))
+for name, values in (("units", [repr(x) for x in labels]), ("unitMillimeters", scales)):
+    updated, count = re.subn(rf"const {name}=\[.*?\]; // generated", lambda _:
+        f"const {name}=[{','.join(values)}]; // generated", updated)
+    if count != 1:
+        raise SystemExit(f"Expected one {name} table")
+
+wire = (root / "native/src/core/frame_value_wire.hpp").read_text(encoding="utf-8")
+updated, count = re.subn(r"    // generated FrameValue wire\n.*?    // end FrameValue wire",
+    lambda _: "    // generated FrameValue wire\n" + value_wire(wire) + "\n    // end FrameValue wire",
+    updated, flags=re.S)
+if count != 1:
+    raise SystemExit("Expected one FrameValue wire binding")
+
+
+shading = next(rule["properties"]["shading"]["enum"] for _, name, _, _, rule in rows if name == "view.set")
+updated, count = re.subn(r"const viewShadingNames=.*?; // generated", lambda _:
+    "const viewShadingNames=" + js(shading) + "; // generated", updated)
+if count != 1:
+    raise SystemExit("Expected one view shading table")
 
 mask = re.search(r"enum class Admission : uint32_t \{([^{}]+)\}", header)[1]
 bits = {k: int(v) for k, v in re.findall(r"(\w+) = (\d+)", mask)}
@@ -70,9 +93,11 @@ def emit(node):
                 fields <= {"type", "properties", "additionalProperties", "required"}):
             props = emit(node["properties"])
             return "object(" + ",".join([props] + [js(k) for k in node.get("required", [])]) + ")"
-        if (node.get("type") == "array" and "items" in node and "maxItems" in node and
+        if (node.get("type") == "array" and "items" in node and
                 fields <= {"type", "items", "maxItems", "minItems"}):
-            args = [emit(node["items"]), js(node["maxItems"])]
+            args = [emit(node["items"])]
+            if "maxItems" in node or "minItems" in node:
+                args.append(js(node.get("maxItems")))
             if "minItems" in node:
                 args.append(js(node["minItems"]))
             return "array(" + ",".join(args) + ")"
@@ -90,7 +115,7 @@ lines = ["""const commandCatalog=(()=>{
           type:'object',properties,additionalProperties:false,...required.length&&{required}
         });
         const array=(items,maxItems,minItems)=>({
-          type:'array',items,maxItems,...minItems!==undefined&&{minItems}
+          type:'array',items,...maxItems!=null&&{maxItems},...minItems!==undefined&&{minItems}
         });"""]
 for key, uses in shapes.items():
     if uses > 1 and len(key) * (uses - 1) > 32:

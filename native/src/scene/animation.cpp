@@ -1,3 +1,4 @@
+#include "core/pure_math.hpp"
 #include "scene/animation.hpp"
 
 #include "scene/animation_eval.hpp"
@@ -75,10 +76,17 @@ Mat4d applyPsrValues(const Mat4d& original, const PsrEval& pe) {
         Mat4d stretch = Mat4d::mulAffine(Mat4d::inverseAffine(oldRotation), linear);
         if (anyScl) {
             const Vec3d lengths = original.columnLengths();
-            const f64 sx = ((pe.mask & (1u << 6)) != 0u && lengths.x > 1e-9) ? pe.scl.x / lengths.x : 1.0;
-            const f64 sy = ((pe.mask & (1u << 7)) != 0u && lengths.y > 1e-9) ? pe.scl.y / lengths.y : 1.0;
-            const f64 sz = ((pe.mask & (1u << 8)) != 0u && lengths.z > 1e-9) ? pe.scl.z / lengths.z : 1.0;
-            stretch = Mat4d::mulAffine(stretch, Mat4d::scale({sx, sy, sz}));
+            const auto rescale = [&](int axis, f64 size, f64 target) {
+                if (!(pe.mask & (1u << (6 + axis))) || size <= 0.0) return;
+                const f64 factor = target / size;
+                for (int i = 0; i < 3; ++i) {
+                    auto& v = stretch.m[4 * axis + i];
+                    v = std::isnormal(factor) ? v * factor : (v / size) * target;
+                }
+            };
+            rescale(0, lengths.x, pe.scl.x);
+            rescale(1, lengths.y, pe.scl.y);
+            rescale(2, lengths.z, pe.scl.z);
         }
         const Mat4d rotation = anyRot
             ? Mat4d::trs({}, pe.rotDeg * (kPiD / 180.0), {1.0, 1.0, 1.0}) : oldRotation;
@@ -91,6 +99,11 @@ Mat4d applyPsrValues(const Mat4d& original, const PsrEval& pe) {
     if (pe.mask & (1u << 1)) result.m[13] = pe.pos.y;
     if (pe.mask & (1u << 2)) result.m[14] = pe.pos.z;
     return result;
+}
+
+SceneFrame psrFrame(const SceneFrame& local, const PsrEval& pe) {
+    const auto keyed = SceneFrame::fromMm(applyPsrValues(local.millimetres(), pe));
+    return local.withComponents(keyed, pe.mask, (pe.mask & 0x1f8u) != 0);
 }
 
 using RestoreAuthoring = std::function<void(SceneStore&)>;
@@ -136,13 +149,18 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
             self.setLocalTransform(currentId, current.withComponents(before, 1u << bit, bit >= 3u));
         };
     }
-    if (channel >= AnimChannelKind::MatHue && channel <= AnimChannelKind::MatOpac) {
+    if ((channel >= AnimChannelKind::MatHue && channel <= AnimChannelKind::MatOpac) ||
+        (channel == AnimChannelKind::CustomProperty && path.starts_with("mat."))) {
         const u32 material = scene.findMaterialByGuid(target);
         if (material >= scene.materials().size()) return {};
         f64 MaterialRecord::* member = &MaterialRecord::h;
         if (channel == AnimChannelKind::MatRough) member = &MaterialRecord::rough;
         if (channel == AnimChannelKind::MatMetal) member = &MaterialRecord::metal;
         if (channel == AnimChannelKind::MatOpac) member = &MaterialRecord::opac;
+        if (channel == AnimChannelKind::CustomProperty) {
+            member = MaterialRecord::scalar(path.substr(4)).member;
+            if (!member) return {};
+        }
         const f64 before = scene.materials()[material].*member;
         return [target, member, before](SceneStore& self) {
             const u32 current = self.findMaterialByGuid(target);
@@ -154,7 +172,7 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
     }
     if (channel == AnimChannelKind::LightIntensity ||
         (channel == AnimChannelKind::CustomProperty && (path == "light.intensity" || path == "param:intensity")))
-        return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams, &LightParams::intensity);
+        return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams, &LightParams::intensity, &LightParams::authoredPercent);
     if (channel == AnimChannelKind::ExtrudeDepth ||
         (channel == AnimChannelKind::CustomProperty && (path == "extrude.depth" || path == "param:offset")))
         return captureParameterFields(scene, target, &SceneStore::extrudeParams, &SceneStore::setExtrudeParams, &cad::ExtrudeParams::depth);
@@ -184,9 +202,9 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         return captureParameterFields(scene, target, &SceneStore::clonerParams, &SceneStore::setClonerParams, &ClonerParams::splineStep);
     if (path == "cloner.splineOffset")
         return captureParameterFields(scene, target, &SceneStore::clonerParams, &SceneStore::setClonerParams, &ClonerParams::splineOffset);
-    if (path == "light.radius")
+    if (path == "light.radius" || path == "param:angular size")
         return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams, &LightParams::radius);
-    if (path == "light.temperatureK")
+    if (path == "light.temperatureK" || path == "param:temperature K")
         return captureParameterFields(scene, target, &SceneStore::lightParams, &SceneStore::setLightParams,
                                       &LightParams::temperatureK, &LightParams::color);
     if (path == "extrude.endBevel")
@@ -228,18 +246,7 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         if (!id.isValid() || !scene.isAlive(id)) return {};
         const MorphTag* morph = scene.morphTag(id);
         if (!morph) return {};
-        u32 pose = kInvalidU32;
-        if (path.starts_with("morph.")) {
-            pose = static_cast<u32>(std::max(0, std::atoi(std::string(path.substr(6)).c_str())));
-        } else {
-            const size_t c1 = path.find(':', 4);
-            if (c1 != std::string_view::npos) {
-                const std::string_view poseName = path.substr(c1 + 1);
-                for (u32 pi = 0; pi < morph->poses.size(); ++pi) {
-                    if (morph->poses[pi].name == poseName || morph->poses[pi].id == poseName) { pose = pi; break; }
-                }
-            }
-        }
+        const u32 pose = morph->poseForTrack(path);
         if (pose >= morph->poses.size()) return {};
         const f64 before = morph->poses[pose].weight;
         return [target, pose, before](SceneStore& self) {
@@ -794,7 +801,7 @@ bool AnimationSystem::setEntitiesPsrKeysWithUndo(SceneStore& scene, std::span<co
         setKey(guid, AnimChannelKind::SclY, frame, scl.y, interp);
         setKey(guid, AnimChannelKind::SclZ, frame, scl.z, interp);
         if (const LightParams* lp = scene.lightParams(id)) {
-            setKey(guid, AnimChannelKind::LightIntensity, frame, lp->intensity, InterpMode::Linear);
+            setKey(guid, AnimChannelKind::LightIntensity, frame, lp->percent(), InterpMode::Linear);
         }
         if (const cad::ExtrudeParams* ep = scene.extrudeParams(id)) {
             setKey(guid, AnimChannelKind::ExtrudeDepth, frame, ep->depth, InterpMode::Linear);
@@ -843,7 +850,7 @@ bool AnimationSystem::setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f
     setKey(guid, AnimChannelKind::SclZ, frame, scl.z, interp);
 
     if (const LightParams* lp = scene.lightParams(id)) {
-        setKey(guid, AnimChannelKind::LightIntensity, frame, lp->intensity, interp);
+        setKey(guid, AnimChannelKind::LightIntensity, frame, lp->percent(), interp);
     }
     if (const cad::ExtrudeParams* ep = scene.extrudeParams(id)) {
         setKey(guid, AnimChannelKind::ExtrudeDepth, frame, ep->depth, interp);
@@ -917,6 +924,9 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
     } evalGuard(scene);
     if (!skipGuids) scene.clearManualAnimOverrides();
     std::unordered_map<u32, PsrEval> psrByEntityRaw;
+    // Imported clips have one tag track per pose. Index aliases once per
+    // owner in this evaluation, preserving the first matching name or ID.
+    std::unordered_map<const MorphTag*, MorphTag::PoseIndex> poseIndices;
     bool anyMutated = false;
 
     for (const auto& tr : tracks_) {
@@ -933,13 +943,11 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
                 else if (tr.channel == AnimChannelKind::MatRough)   m.rough     = std::clamp(val, 0.0, 100.0);
                 else if (tr.channel == AnimChannelKind::MatMetal)   m.metal     = std::clamp(val, 0.0, 100.0);
                 else if (tr.channel == AnimChannelKind::MatOpac)    m.opac      = std::clamp(val, 0.0, 100.0);
-                else if (tr.propertyPath == "mat.s")                m.s         = std::clamp(val, 0.0, 100.0);
-                else if (tr.propertyPath == "mat.l")                m.l         = std::clamp(val, 0.0, 100.0);
-                else if (tr.propertyPath == "mat.emm")              m.emm       = std::clamp(val, 0.0, 1e9);
-                else if (tr.propertyPath == "mat.bump")             m.bump      = std::clamp(val, 0.0, 1e9);
-                else if (tr.propertyPath == "mat.ior")              m.ior       = std::clamp(val, 1.0, 4.0);
-                else if (tr.propertyPath == "mat.sss")              m.sss       = std::clamp(val, 0.0, 100.0);
-                else if (tr.propertyPath == "mat.sssRadius")        m.sssRadius = std::clamp(val, 0.001, 1e6);
+                else {
+                    const auto field = MaterialRecord::scalar(std::string_view(tr.propertyPath).substr(4));
+                    if (!field.member) continue;
+                    m.*field.member = std::clamp(val, field.min, field.max);
+                }
                 scene.updateMaterial(mid, m);
                 anyMutated = true;
             }
@@ -952,7 +960,7 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
         if (tr.channel == AnimChannelKind::LightIntensity) {
             if (const LightParams* lp = scene.lightParams(eid)) {
                 LightParams next = *lp;
-                next.intensity = static_cast<f32>(std::max(val, 0.0));
+                if (!next.setPercent(std::clamp(val, 0.0, maxLightPercent))) continue;
                 scene.setLightParams(eid, next, false);
                 anyMutated = true;
             }
@@ -979,9 +987,8 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
                 return tr.keys.front().value;
             };
             if (p.starts_with("morph.")) {
-                const u32 poseIdx = static_cast<u32>(std::max(0, std::atoi(std::string(p.substr(6)).c_str())));
                 if (MorphTag* mt = scene.morphTag(eid)) {
-                    if (mt->setPoseWeight(poseIdx, val)) {
+                    if (mt->setPoseWeight(mt->poseForTrack(p), val)) {
                         scene.markCadDirty();
                         anyMutated = true;
                     }
@@ -993,21 +1000,20 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
                     const std::string_view poseName = p.substr(c1 + 1);
                     if (MorphTag* mt = scene.morphTag(eid)) {
                         if (tagUid.empty() || mt->uid.empty() || mt->uid == tagUid) {
-                            for (u32 pi = 0; pi < mt->poses.size(); ++pi) {
-                                if (mt->poses[pi].name == poseName || mt->poses[pi].id == poseName) {
-                                    if (mt->setPoseWeight(pi, val)) {
-                                        scene.markCadDirty();
-                                        anyMutated = true;
-                                    }
-                                    break;
-                                }
+                            auto [entry, first] = poseIndices.try_emplace(mt);
+                            auto& index = entry->second;
+                            if (first) index = mt->indexPoses();
+                            const auto pose = index.find(poseName);
+                            if (pose != index.end() && mt->setPoseWeight(pose->second, val)) {
+                                scene.markCadDirty();
+                                anyMutated = true;
                             }
                         }
                     }
                 }
             } else if (p == "camera.fov") {
-                if (const CameraParams* cp = scene.cameraParams(eid)) {
-                    CameraParams next = *cp; next.fovDeg = std::clamp(val, 5.0, 140.0);
+                if (const CameraParams* cp = scene.cameraParams(eid); cp && validFovDeg(val)) {
+                    CameraParams next = *cp; next.fovDeg = val;
                     scene.setCameraParams(eid, next, false);
                     anyMutated = true;
                 }
@@ -1019,13 +1025,13 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
                 }
             } else if (p == "camera.resX" || p == "param:resolution x") {
                 if (const CameraParams* cp = scene.cameraParams(eid)) {
-                    CameraParams next = *cp; next.resX = static_cast<u32>(std::clamp(std::round(val), 8.0, 8192.0));
+                    CameraParams next = *cp; next.resX = CameraParams::clampSamples(val);
                     scene.setCameraParams(eid, next, false);
                     anyMutated = true;
                 }
             } else if (p == "camera.resY" || p == "param:resolution y") {
                 if (const CameraParams* cp = scene.cameraParams(eid)) {
-                    CameraParams next = *cp; next.resY = static_cast<u32>(std::clamp(std::round(val), 8.0, 8192.0));
+                    CameraParams next = *cp; next.resY = CameraParams::clampSamples(val);
                     scene.setCameraParams(eid, next, false);
                     anyMutated = true;
                 }
@@ -1054,6 +1060,7 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
                     if (p == "plant.growth")       next.growth    = std::clamp(val, 0.0, 100.0);
                     else if (p == "plant.day")     next.dayOfYear = std::clamp(std::round(val), 1.0, 365.0);
                     else                           next.density   = std::clamp(val, 0.0, 100.0);
+                    if (!plants::plantExpansionFits(next)) continue;
                     scene.setPlantParams(eid, next, false);
                     anyMutated = true;
                 }
@@ -1103,11 +1110,12 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
                     scene.markCadDirty();
                     anyMutated = true;
                 }
-            } else if (p == "light.intensity" || p == "light.radius" || p == "light.temperatureK") {
+            } else if (p == "light.intensity" || p == "light.radius" || p == "light.temperatureK" ||
+                       p == "param:angular size" || p == "param:temperature K") {
                 if (const LightParams* lp = scene.lightParams(eid)) {
                     LightParams next = *lp;
-                    if (p == "light.intensity")      next.intensity = static_cast<f32>(std::max(0.0, val));
-                    else if (p == "light.radius")    next.radius    = static_cast<f32>(std::max(0.0, val));
+                    if (p == "light.intensity")      next.intensity = std::clamp(val, 0.0, maxLightIntensity);
+                    else if (p == "light.radius" || p == "param:angular size") next.radius    = std::clamp(val, 0.0, LightParams::maxRadius(next.kind));
                     else {
                         next.temperatureK = static_cast<f32>(std::clamp(val, 1000.0, 40000.0));
                         next.color = kelvinToLinearRgb(next.temperatureK);
@@ -1131,7 +1139,7 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
         const EntityId eid{raw};
         if (!scene.isAlive(eid)) continue;
         const auto& local = scene.localFrames()[scene.toDense(eid)];
-        const SceneFrame nextLocal = local.withComponents(SceneFrame::fromMm(applyPsrValues(local.millimetres(), pe)), pe.mask, (pe.mask & 0x1f8u) != 0);
+        const SceneFrame nextLocal = psrFrame(local, pe);
         if (!nextLocal.finite()) continue;
         scene.setLocalTransform(eid, nextLocal);
         anyMutated = true;
@@ -1455,6 +1463,57 @@ struct MotionPath {
 };
 
 } // namespace
+
+std::vector<SceneStore::TimedTransform> SceneStore::sampleWorldTransforms(
+        std::span<const EntityId> owners, f64 frame) const {
+    using Row = editor::TargetRow;
+    if (owners.empty() || owners.size() > count() || !std::isfinite(frame)) return {};
+    TargetGraph graph;
+    graph.requested = owners;
+    if (!readTargetGraph(graph, true)) return {};
+    auto& rows = graph.rows;
+    const u32 head = editor::targetOrder(rows, graph.requestedRows);
+    if (head == Row::none) return {};
+
+    // Keep the requested order at the front and give shared ancestors and
+    // winning locators one scratch frame each. The driver mask is now dead.
+    u32 used = 0;
+    for (u32 i : graph.requestedRows) rows[i].object = ++used;
+    for (auto& row : rows) if (row.object != Row::none)
+        row.object = row.object ? row.object - 1 : used++;
+    std::vector<TimedTransform> samples(used);
+    const auto& tracks = animation_.tracks();
+    std::vector<PsrEval> channels(tracks.empty() ? 0 : used);
+    if (!tracks.empty()) {
+        std::unordered_map<Guid128, u32, Guid128Hash> slots;
+        slots.reserve(used);
+        for (u32 i = 0; i < rows.size(); ++i)
+            if (rows[i].object != Row::none) slots.emplace(guids_[handles_.toDense(graph.owners[i])], i);
+        for (const auto& tr : tracks) {
+            if (tr.channel > AnimChannelKind::SclZ || tr.keys.empty()) continue;
+            const auto it = slots.find(tr.targetGuid);
+            if (it == slots.end()) continue;
+            const auto i = it->second;
+            const f64 value = tr.evaluate(frame);
+            if (!std::isfinite(value)) return {};
+            setPsrValue(channels[rows[i].object], localTransforms_[handles_.toDense(graph.owners[i])], tr.channel, value);
+        }
+    }
+    auto pose = [&](u32 i) { return i == Row::none ? nullptr : &samples[rows[i].object].world; };
+    for (u32 i = head; i != Row::none; i = rows[i].incoming) {
+        const auto& row = rows[i];
+        if (row.object == Row::none) continue;
+        const u32 s = handles_.toDense(graph.owners[i]);
+        auto& sample = samples[row.object];
+        sample.id = guids_[s];
+        const bool keyed = !channels.empty() && channels[row.object].mask;
+        if (keyed) sample.world = psrFrame(localTransforms_[s], channels[row.object]);
+        sample.world = evaluatedFrame(s, pose(row.parent), pose(row.first), keyed ? &sample.world : nullptr);
+        if (!sample.world.finite()) return {};
+    }
+    samples.resize(owners.size());
+    return samples;
+}
 
 Mat4d AnimationSystem::evaluateEntityWorldMm(const SceneStore& scene, EntityId id, f64 frame) const {
     return MotionPath(scene, id, tracks_).worldMm(frame);

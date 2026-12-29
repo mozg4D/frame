@@ -178,6 +178,7 @@ struct MorphChannel {
     InterpKind                                 interpolation = InterpKind::Arc;
     bool                                       nativeCurves  = false;
     bool                                       directDeltas  = false;
+    bool                                       relativeHandles = false;
     std::vector<std::pair<std::string, Vec3d>> deltas; // mathKey -> delta
     std::vector<MorphKey>                      keys;
     std::vector<MorphCurveMetaEntry>           curveMeta;
@@ -219,6 +220,7 @@ struct InverseOptions {
     f64  damping    = 1e-5;
     u32  iterations = 32u;
     bool restart    = true;
+    f64 residualScale = 1.; // Solver distance per authored unit, before all tolerances and damping.
 };
 
 struct InverseResult {
@@ -229,6 +231,7 @@ struct InverseResult {
     u32              active     = 0u;
     bool             hasRestarts = false;
     u32              restarts    = 0u;
+    const char*      failure = nullptr;
 };
 
 // Materialized 3D vector curve track (frames 0..100) for `frameMorphPoseTracks`
@@ -329,6 +332,12 @@ struct SkeletonSegmentTarget {
     Vec3d       hb{0.0, 0.0, 0.0};
 };
 
+struct SkeletonSampling {
+    f64 duration = 1, fps = 60, frameStart = 0, frameEnd = -1;
+    f64 samples = 0; // zero derives the count from duration and rate
+    bool keyframes = false;
+};
+
 struct SkeletonBakeInput {
     f64                              units         = 1000.0; // 1000.0 = mm (PWA), 1.0 = meters (EXE)
     std::vector<SkeletonNode>        nodes;
@@ -343,14 +352,31 @@ struct SkeletonBakeInput {
     std::vector<Vec3d>               targetPositions;
     std::vector<SkeletonSegmentTarget> targetSegments;
     std::vector<f64>                 sampleTimes;
+    std::optional<SkeletonSampling>  sampling;
 };
 
 struct SkeletonBakedPose {
-    std::vector<std::pair<std::string, Vec3d>> deltas; // "v:<id>"/"ha:<sid>"/"hb:<sid>" for spline, "<id>" for polygon
+    std::vector<std::pair<u32, Vec3d>> points;
+    std::vector<std::pair<std::string, Vec3d>> handles;
 };
 
 struct SkeletonBakeResult {
     std::vector<SkeletonBakedPose> poses;
+    std::vector<f64> frames;
+    const char* error = nullptr;
+
+    // Piecewise-linear tent with explicit clip endpoints. Each key is
+    // visited once, including the one-sample case.
+    template<class Emit>
+    void poseKeys(size_t i, Emit emit) const {
+        const auto n = frames.size();
+        if (i >= n) return;
+        if (i > 1) emit(0);
+        if (i) emit(i - 1);
+        emit(i);
+        if (i + 1 < n) emit(i + 1);
+        if (i + 2 < n) emit(n - 1);
+    }
 };
 
 // =============================================================================
@@ -408,9 +434,10 @@ PoseTracksResult buildPoseTracks(const ReferenceData& reference, const MorphChan
 
 // Samples a 3D PoseCurveTrack at frame `f` (exact `frameSampleRaw` / `frameSampleCurveComponent`).
 Vec3d samplePoseTrack(const PoseCurveTrack& track, f64 frame);
-
-// Evaluates all morphs in `model` (using `values` if non-empty, else `morph.value`).
+// Pure math omits non-finite channel contributions. Display paths reject them before publication.
 PointMap evaluateModel(const MorphModel& model, std::span<const f64> values = {});
+bool displayPoint(Vec3d point, f64 unitsPerMm);
+bool evaluateForDisplay(const MorphModel& model, PointMap& out, f64 unitsPerMm, std::span<const f64> values = {});
 
 // Bounded damped Gauss-Newton + multi-start IK solver (`FrameMorphMath.inverse`).
 InverseResult solveInverse(const MorphModel& model,

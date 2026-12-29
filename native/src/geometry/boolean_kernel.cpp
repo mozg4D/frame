@@ -1182,7 +1182,14 @@ static bool splitPathPoly(std::vector<std::vector<int>>& ps, const std::vector<i
     return true;
 }
 
-static bool conformBooleanBoundary(CleanFloatResult& mesh, bool exact, bool allowContacts) {
+static bool flatTriangle(std::span<const f32> p, size_t a, size_t b, size_t c) {
+    auto delta = [&](size_t v, size_t axis) { return static_cast<f64>(p[v*3 + axis]) - p[a*3 + axis]; };
+    const f64 x = delta(b, 0), y = delta(b, 1), z = delta(b, 2);
+    const f64 X = delta(c, 0), Y = delta(c, 1), Z = delta(c, 2);
+    return y * Z == z * Y && z * X == x * Z && x * Y == y * X;
+}
+
+static bool conformBooleanBoundary(CleanFloatResult& mesh, bool exact) {
     const auto& p = mesh.positions;
     const auto& ix = mesh.indices;
     const u32 F = static_cast<u32>(ix.size() / 3u);
@@ -1201,13 +1208,19 @@ static bool conformBooleanBoundary(CleanFloatResult& mesh, bool exact, bool allo
     }
     std::vector<BEdge> boundary;
     for (const auto& [k, e] : edges) if (e.count == 1u) boundary.push_back(e);
-    if (boundary.empty() || boundary.size() > 4096u) return false;
+    if (boundary.empty()) return false;
 
     std::unordered_set<u32> vertSet;
     std::vector<u32> vertices;
     for (const auto& e : boundary) {
         if (vertSet.insert(e.a).second) vertices.push_back(e.a);
         if (vertSet.insert(e.b).second) vertices.push_back(e.b);
+    }
+    // Query the narrowest axis interval of each edge, then test exact incidence in 3D.
+    std::array<std::vector<u32>, 3> sorted;
+    for (size_t k = 0; k < 3; ++k) {
+        sorted[k] = vertices;
+        std::sort(sorted[k].begin(), sorted[k].end(), [&](size_t a, size_t b) { return p[a*3+k] < p[b*3+k]; });
     }
     const Bounds3 B = computeBoundsF(p);
     const f64 eps = exact ? 0.0 : std::max({B.maxx - B.minx, B.maxy - B.miny, B.maxz - B.minz}) * 2e-7;
@@ -1223,7 +1236,16 @@ static bool conformBooleanBoundary(CleanFloatResult& mesh, bool exact, bool allo
         if (L == 0.0) continue;
         std::vector<std::pair<f64, u32>> pts;
         const f64 endpointGuard = exact ? 0.0 : 1e-7;
-        for (u32 v : vertices) {
+        std::span<const u32> candidates(vertices);
+        for (size_t k = 0; k < 3; ++k) {
+            const auto& ids = sorted[k];
+            const auto lo = std::lower_bound(ids.begin(), ids.end(), std::min(p[a+k], p[b+k]) - eps,
+                [&](size_t v, f64 value) { return p[v*3+k] < value; });
+            const auto hi = std::upper_bound(lo, ids.end(), std::max(p[a+k], p[b+k]) + eps,
+                [&](f64 value, size_t v) { return value < p[v*3+k]; });
+            if (static_cast<size_t>(hi - lo) < candidates.size()) candidates = {lo, hi};
+        }
+        for (u32 v : candidates) {
             if (v == e.a || v == e.b) continue;
             const size_t at = static_cast<size_t>(v) * 3u;
             const f64 vx = static_cast<f64>(p[at]) - static_cast<f64>(p[a]);
@@ -1306,11 +1328,9 @@ static bool conformBooleanBoundary(CleanFloatResult& mesh, bool exact, bool allo
             }
         }
     }
-    if (!allowContacts) {
-        FloatCheckResult chk{};
-        if (!booleanFloatMeshCheck(p, outIx, true, chk)) return false;
-        mesh.check = std::move(chk);
-    }
+    FloatCheckResult chk{};
+    if (!booleanFloatMeshCheck(p, outIx, true, chk)) return false;
+    mesh.check = std::move(chk);
     mesh.indices = std::move(outIx);
     mesh.triangleMaterials = std::move(outMats);
     mesh.triangleSources = std::move(outSrcs);
@@ -1671,12 +1691,17 @@ bool cleanBooleanFloatMesh(const std::vector<f32>& positions,
         std::vector<f32> cleanPositions;
         cleanPositions.reserve(positions.size());
         std::unordered_map<u64, std::vector<u32>> cells;
-        cells.reserve(count);
+        if (tolerance) cells.reserve(count);
+        else cleanPositions = positions;
         const f64 tolSq = tolerance * tolerance;
         for (u32 i = 0; i < count; ++i) {
             const f64 x = positions[static_cast<size_t>(i) * 3u];
             const f64 y = positions[static_cast<size_t>(i) * 3u + 1u];
             const f64 z = positions[static_cast<size_t>(i) * 3u + 2u];
+            if (!tolerance) {
+                remap[i] = i;
+                continue;
+            }
             const i64 cx = static_cast<i64>(std::floor(x / tolerance));
             const i64 cy = static_cast<i64>(std::floor(y / tolerance));
             const i64 cz = static_cast<i64>(std::floor(z / tolerance));
@@ -1723,7 +1748,7 @@ bool cleanBooleanFloatMesh(const std::vector<f32>& positions,
 
         for (size_t i = 0; i + 2 < indices.size(); i += 3) {
             const u32 a = remap[indices[i]], b = remap[indices[i + 1]], c = remap[indices[i + 2]];
-            if (a == b || b == c || c == a) { ++droppedDegenerate; continue; }
+            if (flatTriangle(cleanPositions, a, b, c)) { ++droppedDegenerate; continue; }
             u32 s0 = a, s1 = b, s2 = c;
             int parity = 1;
             if (s0 > s1) { std::swap(s0, s1); parity = -parity; }
@@ -1817,13 +1842,15 @@ bool cleanBooleanFloatMesh(const std::vector<f32>& positions,
 
     bool hasBest = false;
     CleanFloatResult best{};
-    for (f64 factor : {5e-6, 1e-5, 2e-5, 5e-5, 1e-4}) {
-        CleanFloatResult cand = attempt(std::max(1e-7, extent * factor));
+    for (f64 factor : {0.0, 5e-6, 1e-5, 2e-5, 5e-5, 1e-4}) {
+        // A triangle can collapse to a line on transfer. Split the opposite
+        // edge at its middle vertex before considering any tolerance weld.
+        if (!factor && !exact.droppedDegenerate) continue;
+        CleanFloatResult cand = attempt(factor ? std::max(1e-7, extent * factor) : 0.0);
         if (!indices.empty() && cand.indices.empty()) continue;
-        if (expectsClosed && cand.check.boundaryEdges > 0u && cand.check.boundaryEdges <= 4096u && !cand.check.nonManifoldEdges) {
-            CleanFloatResult repaired = cand;
-            if (conformBooleanBoundary(repaired, false, false)) {
-                out = std::move(repaired);
+        if (expectsClosed && cand.check.boundaryEdges > 0u && !cand.check.nonManifoldEdges) {
+            if (conformBooleanBoundary(cand, !factor)) {
+                out = std::move(cand);
                 return true;
             }
         }
@@ -1841,13 +1868,6 @@ bool cleanBooleanFloatMesh(const std::vector<f32>& positions,
     if (!hasBest) {
         outError = "Boolean Float32 cleanup would collapse the entire surface";
         return false;
-    }
-    if (expectsClosed && best.check.boundaryEdges > 0u && !best.check.nonManifoldEdges) {
-        CleanFloatResult repaired = best;
-        if (conformBooleanBoundary(repaired, false, false)) {
-            out = std::move(repaired);
-            return true;
-        }
     }
     out = std::move(best);
     return true;
@@ -2168,13 +2188,7 @@ bool booleanFloatMeshCheck(std::span<const f32> positions,
         const u32 b = indices[static_cast<size_t>(i) + 1u];
         const u32 c = indices[static_cast<size_t>(i) + 2u];
         if (a == b || b == c || c == a || a >= V || b >= V || c >= V) return false;
-        const f64 x = static_cast<f64>(positions[static_cast<size_t>(b) * 3u]) - static_cast<f64>(positions[static_cast<size_t>(a) * 3u]);
-        const f64 y = static_cast<f64>(positions[static_cast<size_t>(b) * 3u + 1u]) - static_cast<f64>(positions[static_cast<size_t>(a) * 3u + 1u]);
-        const f64 z = static_cast<f64>(positions[static_cast<size_t>(b) * 3u + 2u]) - static_cast<f64>(positions[static_cast<size_t>(a) * 3u + 2u]);
-        const f64 X = static_cast<f64>(positions[static_cast<size_t>(c) * 3u]) - static_cast<f64>(positions[static_cast<size_t>(a) * 3u]);
-        const f64 Y = static_cast<f64>(positions[static_cast<size_t>(c) * 3u + 1u]) - static_cast<f64>(positions[static_cast<size_t>(a) * 3u + 1u]);
-        const f64 Z = static_cast<f64>(positions[static_cast<size_t>(c) * 3u + 2u]) - static_cast<f64>(positions[static_cast<size_t>(a) * 3u + 2u]);
-        if (y * Z - z * Y == 0.0 && z * X - x * Z == 0.0 && x * Y - y * X == 0.0) return false;
+        if (flatTriangle(positions, a, b, c)) { ++out.droppedDegenerate; return false; }
         for (u32 k = 0; k < 3u; ++k) {
             const u32 u = indices[static_cast<size_t>(i) + k];
             const u32 v = indices[static_cast<size_t>(i) + (k + 1u) % 3u];
@@ -2264,6 +2278,7 @@ std::vector<u32> booleanDisplayEdges(std::span<const f32> positions,
     };
     for (size_t i = 0; i + 1 < cageLines.size(); i += 2) {
         const u32 base = cageLines[i], cnt = cageLines[i + 1];
+        if (base > cagePoints.size() / 3 || cnt > cagePoints.size() / 3 - base) continue;
         for (u32 k = 1; k < cnt; ++k) addGuide(cagePoints, base + k - 1u, base + k);
     }
     for (size_t i = 0; i + 1 < seamIndices.size(); i += 2) {

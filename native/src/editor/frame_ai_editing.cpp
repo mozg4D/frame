@@ -1,10 +1,44 @@
 #include "frame_ai_internal.hpp"
 #include "editor/selection_tools.hpp"
+#include "editor/inspection.hpp"
+#include "geometry/mesh_incidence.hpp"
 
-#include <iomanip>
+#include <numeric>
 
 namespace frame::editor::ai_detail {
 namespace {
+
+// Component order is observable. Keep surviving tokens in place and append new hits in pick order.
+void applyHits(std::vector<std::string>& selected, std::vector<std::string> hits, std::string_view op) {
+    if (op == "replace") { selected = std::move(hits); return; }
+    if (hits.empty()) return;
+    if (hits.size() == 1) {
+        const auto it = std::find(selected.begin(), selected.end(), hits.front());
+        if (it == selected.end()) selected.push_back(std::move(hits.front()));
+        else if (op == "toggle") selected.erase(it);
+        return;
+    }
+    const size_t old = selected.size();
+    std::vector<bool> keep(old + hits.size(), true);
+    {
+        std::unordered_map<std::string_view, size_t> active;
+        active.reserve(keep.size());
+        for (size_t i = 0; i < old; ++i) active.emplace(selected[i], i);
+        for (size_t i = 0; i < hits.size(); ++i) {
+            const auto [it, inserted] = active.emplace(hits[i], old + i);
+            if (inserted) continue;
+            keep[old + i] = false;
+            if (op == "toggle") { keep[it->second] = false; active.erase(it); }
+        }
+    }
+    size_t dst = 0;
+    for (size_t i = 0; i < old; ++i) if (keep[i]) {
+        if (dst != i) selected[dst] = std::move(selected[i]);
+        ++dst;
+    }
+    selected.resize(dst);
+    for (size_t i = 0; i < hits.size(); ++i) if (keep[old + i]) selected.push_back(std::move(hits[i]));
+}
 
 bool mat4dAllFinite(const Mat4d& m) {
     for (f64 v : m.m) {
@@ -116,14 +150,7 @@ struct ObjectTransform {
 
     Vec3d measureSizeMm(const Mat4d& measBasis) const {
         const Mat4d bInv = Mat4d::inverseAffine(measBasis);
-        Vec3d bmin{ 1e30,  1e30,  1e30};
-        Vec3d bmax{-1e30, -1e30, -1e30};
-        bool any = false;
-        auto include = [&](const Vec3d& q) {
-            bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-            bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-            any = true;
-        };
+        PointBounds bounds;
         std::unordered_set<u32> subRaws, occOwners;
         std::vector<EvaluatedOccurrence> freshOccs;
         for (EntityId eid : roots) {
@@ -141,9 +168,7 @@ struct ObjectTransform {
             if (meshes && occ.meshIndex < meshes->size() && !(*meshes)[occ.meshIndex].positions.empty()) {
                 occOwners.insert(occ.ownerId.raw);
                 const Mat4d m = Mat4d::mulAffine(bInv, occ.world);
-                for (const Vec3f& p : (*meshes)[occ.meshIndex].positions) {
-                    include(m.transformPoint({p.x, p.y, p.z}));
-                }
+                bounds.addPoints(m, (*meshes)[occ.meshIndex].positions);
             }
         }
         auto consumedBySelectedGen = [&](EntityId desc) -> bool {
@@ -167,17 +192,16 @@ struct ObjectTransform {
                 const Mat4d m = Mat4d::mulAffine(bInv, scene.worldTransforms()[sl]);
                 const u32 mi = scene.meshIndices()[sl];
                 if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                    for (const Vec3f& p : (*meshes)[mi].positions) {
-                        include(m.transformPoint({p.x, p.y, p.z}));
-                    }
+                    const auto& mesh = (*meshes)[mi];
+                    bounds.addPoints(mesh.placedFrame(m), mesh.positions);
                 } else if (const auto* sd = scene.splineData(desc); sd && !sd->cage.vertices.empty()) {
                     for (const auto& v : sd->cage.vertices) {
-                        include(m.transformPoint(v.pos));
+                        bounds.add(m.transformPoint(v.pos));
                     }
                 }
             }
         }
-        if (any) return (bmax - bmin) * 1000.0;
+        if (!bounds.empty()) return (bounds.max - bounds.min) * 1000.0;
         return leadFrame().columnLengths() * 1000.0;
     }
 
@@ -279,16 +303,66 @@ struct ObjectTransform {
         const auto outPos = afterRel.translationVec();
         const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
         const Vec3d outSz  = measureSizeMm(measurementBasis(leadFrame()));
-        std::ostringstream oss;
-        oss.precision(std::numeric_limits<f64>::max_digits10);
-        oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
-            << ",\"rotation\":[" << outRot.x << "," << outRot.y << "," << outRot.z << "]"
-            << ",\"size\":[" << outSz.x << "," << outSz.y << "," << outSz.z << "]}";
-        return {true, oss.str(), roots[0]};
+        return CommandResult::fields({{"position", reply::xyz(outPos)}, {"rotation", reply::xyz(outRot)},
+            {"size", reply::xyz(outSz)}}, roots[0]);
     }
 };
 
 } // namespace
+
+void bindSplineReply(CommandResult& result, std::string_view name,
+                     std::shared_ptr<const SplineCageData> cage, bool editable) {
+    const auto vertex = [cage](size_t i) {
+        if (i < cage->vertices.size() && !cage->vertices[i].id.empty()) return cage->vertices[i].id;
+        return "v" + std::to_string(i);
+    };
+    const auto edge = [cage](size_t i) {
+        if (i < cage->segments.size() && !cage->segments[i].id.empty()) return cage->segments[i].id;
+        return "e" + std::to_string(i);
+    };
+    using namespace reply;
+    auto data = record({{"vertices", object()}, {"segments", object()}, {"sequences", array()},
+        {"version", cage->version}, {"next", cage->nextId},
+        {"approximation", record({{"angle", cage->approxAngle}})}, {"freeHandles", object()}});
+    const bool includeCells = editable && cage->version == 4;
+    if (includeCells) field(data, "sourceCells", array());
+    const auto& body = field(result.value->root, name, std::move(data));
+    const auto mm = [](Vec3d v) { return xyz(splineMillimetres(v)); };
+    result.value->view(body, "vertices", cage->vertices.size(), [=](size_t i, Value& row) {
+        row = mm(cage->vertices[i].pos);
+    }, vertex);
+    result.value->view(body, "segments", cage->segments.size(), [=](size_t i, Value& row) {
+        const auto& s = cage->segments[i];
+        row = record({{"id", edge(i)}, {"a", vertex(s.a)}, {"b", vertex(s.b)}, {"sequence", s.sequence},
+            {"ha", mm(s.ha)}, {"hb", mm(s.hb)}});
+        if (s.hasSoft) field(row, "soft", s.soft);
+        if (s.approxAngle) field(row, "approximation", record({{"angle", *s.approxAngle}}));
+        if (s.hasBoundary) field(row, "boundary", s.boundary);
+    }, edge);
+    result.value->view(body, "sequences", cage->sequences.size(), [=](size_t i, Value& row) {
+        const auto& seq = cage->sequences[i];
+        Value first;
+        if (seq.first < cage->vertices.size()) assign(first, vertex(seq.first));
+        auto ids = array(seq.segments.size());
+        for (const auto si : seq.segments) item(ids, edge(si));
+        row = record({{"id", seq.id.empty() ? "s" + std::to_string(i) : seq.id},
+            {"closed", seq.closed}, {"first", std::move(first)}, {"segments", std::move(ids)}});
+    });
+    result.value->view(body, "freeHandles", cage->freeHandles.size(), [=](size_t i, Value& row) {
+        const auto& h = cage->freeHandles[i];
+        row = record({{"in", mm(h.in)}, {"out", mm(h.out)}});
+    }, [=](size_t i) { return vertex(cage->freeHandles[i].vertex); });
+    if (includeCells) result.value->view(body, "sourceCells", cage->sourceCells.size(), [=](size_t i, Value& row) {
+        const auto& loops = cage->sourceCells[i].loops;
+        auto out = array(loops.size());
+        for (const auto& loop : loops) {
+            auto& chain = item(out, array(loop.size()));
+            for (const auto& ref : loop)
+                item(chain, record({{"edge", edge(ref.edge)}, {"reversed", ref.reversed}}));
+        }
+        row = record({{"loops", std::move(out)}});
+    });
+}
 
 void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state) {
@@ -316,24 +390,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     // SceneStore already evaluated animation at the current playhead.
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
-                    if (meshes && scene.hasCadGenerators()) {
-                        std::vector<u32> reb;
-                        scene.evaluateCadGenerators(*meshes, reb);
-                    }
+                    if (meshes) scene.publishCad(*meshes);
                 }
                 // A shortcut must not serialize a large object selection.
                 const auto mode = getLiveSelectionMode(state);
                 if (mode == "object") return {true, {}};
-                return {true, formatLiveSelectionJson(scene, mode, state->selectionScope, state->selectedComponents, changed)};
+                return CommandResult::data(liveSelectionValue(scene, mode, state->selectionScope, state->selectedComponents, changed));
             }
             if (act == "inspect" || act == "status" || act == "clear") {
                 if (act == "clear") scene.clearHistory();
-                std::ostringstream oss;
-                oss << "{\"undoDepth\":" << scene.undoDepth() << ",\"redoDepth\":" << scene.redoDepth()
-                    << ",\"historyBytes\":" << scene.historyBytes()
-                    << ",\"lastUndo\":" << jsonEscapeStr(scene.lastUndoLabel())
-                    << ",\"lastRedo\":" << jsonEscapeStr(scene.lastRedoLabel()) << "}";
-                return {true, oss.str()};
+                return CommandResult::fields({{"undoDepth", scene.undoDepth()}, {"redoDepth", scene.redoDepth()},
+                    {"historyBytes", scene.historyBytes()}, {"lastUndo", scene.lastUndoLabel()}, {"lastRedo", scene.lastRedoLabel()}});
             }
             return {false, "Invalid edit.history action: " + act};
         });
@@ -439,20 +506,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 state->selectedComponents = edgeTokens;
                 state->selectionScope = "components";
             }
-            std::ostringstream oss;
-            oss << "{\"vertices\":[";
-            for (size_t i = 0; i < loopOut.vertices.size(); ++i) {
-                if (i) oss << ",";
-                oss << loopOut.vertices[i];
-            }
-            oss << "],\"edges\":[";
-            for (size_t i = 0; i < edgeTokens.size(); ++i) {
-                if (i) oss << ",";
-                oss << jsonEscapeStr(edgeTokens[i]);
-            }
-            oss << "],\"closed\":" << (loopOut.closed ? "true" : "false")
-                << ",\"loopEdges\":" << edgeTokens.size() << "}";
-            return {true, oss.str(), id};
+            return CommandResult::fields({{"vertices", reply::list(loopOut.vertices)}, {"edges", reply::list(edgeTokens)},
+                {"closed", loopOut.closed}, {"loopEdges", edgeTokens.size()}}, id);
         });
 
     bus.registerCommand(
@@ -468,6 +523,21 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (const auto* o = CommandBus::getArg<std::string>(args, "operation"); o && !o->empty()) {
                 opStr = toLowerCopy(*o);
             }
+            if (opStr != "replace" && opStr != "add" && opStr != "toggle")
+                return {false, "operation must be replace, add, or toggle", {}, "INVALID_ARGUMENT"};
+            const auto componentPick = [&](EntityId owner, std::vector<std::string> picked) {
+                const bool hit = owner.isValid();
+                const auto count = picked.size();
+                applyHits(state->selectedComponents, std::move(picked), opStr);
+                reply::Value id;
+                if (hit) {
+                    state->selectionScope = "components";
+                    reply::assign(id, scene.guids()[scene.toDense(owner)].toHex());
+                }
+                auto result = CommandResult::fields({{"hit", hit}, {"id", std::move(id)}}, owner);
+                if (connected) reply::field(result.value->root, "connected", reply::record({{"hit", hit}, {"count", count}}));
+                return result;
+            };
             const std::string liveMode = getLiveSelectionMode(state);
 
             JobSystem jobs(1);
@@ -573,31 +643,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                 if (liveMode == "edge" && hitS != kInvalidU32) picked.push_back(sKey(hitS));
                                 else if (hitV != kInvalidU32) picked.push_back(vKey(hitV));
                             }
-                            if (opStr == "replace") state->selectedComponents = picked;
-                            else if (opStr == "add") {
-                                for (const auto& p : picked) {
-                                    if (std::find(state->selectedComponents.begin(), state->selectedComponents.end(), p) == state->selectedComponents.end()) {
-                                        state->selectedComponents.push_back(p);
-                                    }
-                                }
-                            } else if (opStr == "toggle") {
-                                for (const auto& p : picked) {
-                                    auto it = std::find(state->selectedComponents.begin(), state->selectedComponents.end(), p);
-                                    if (it != state->selectedComponents.end()) state->selectedComponents.erase(it);
-                                    else state->selectedComponents.push_back(p);
-                                }
-                            }
-                            state->selectionScope = "components";
-                            const std::string hx = scene.guids()[spSl].toHex();
-                            std::ostringstream oss;
-                            oss << "{\"hit\":true,\"id\":" << jsonEscapeStr(hx);
-                            if (connected) oss << ",\"connected\":{\"hit\":true,\"count\":" << picked.size() << "}";
-                            oss << "}";
-                            return {true, oss.str(), splineEid};
+                            return componentPick(splineEid, std::move(picked));
                         }
-                        if (opStr == "replace") state->selectedComponents.clear();
-                        return {true, connected ? "{\"hit\":false,\"id\":null,\"connected\":{\"hit\":false,\"count\":0}}"
-                                                : "{\"hit\":false,\"id\":null}"};
+                        return componentPick(EntityId::invalid(), {});
                     }
 
                     const u32 mi = scene.meshIndices()[tSl];
@@ -709,31 +757,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                     picked.push_back(std::to_string(ek.a) + ":" + std::to_string(ek.b));
                                 } else picked.push_back(std::to_string(hitF));
                             }
-                            if (opStr == "replace") state->selectedComponents = picked;
-                            else if (opStr == "add") {
-                                for (const auto& p : picked) {
-                                    if (std::find(state->selectedComponents.begin(), state->selectedComponents.end(), p) == state->selectedComponents.end()) {
-                                        state->selectedComponents.push_back(p);
-                                    }
-                                }
-                            } else if (opStr == "toggle") {
-                                for (const auto& p : picked) {
-                                    auto it = std::find(state->selectedComponents.begin(), state->selectedComponents.end(), p);
-                                    if (it != state->selectedComponents.end()) state->selectedComponents.erase(it);
-                                    else state->selectedComponents.push_back(p);
-                                }
-                            }
-                            state->selectionScope = "components";
-                            const std::string hx = scene.guids()[tSl].toHex();
-                            std::ostringstream oss;
-                            oss << "{\"hit\":true,\"id\":" << jsonEscapeStr(hx);
-                            if (connected) oss << ",\"connected\":{\"hit\":true,\"count\":" << picked.size() << "}";
-                            oss << "}";
-                            return {true, oss.str(), target};
+                            return componentPick(target, std::move(picked));
                         }
-                        if (opStr == "replace") state->selectedComponents.clear();
-                        return {true, connected ? "{\"hit\":false,\"id\":null,\"connected\":{\"hit\":false,\"count\":0}}"
-                                                : "{\"hit\":false,\"id\":null}"};
+                        return componentPick(EntityId::invalid(), {});
                     }
                 }
             }
@@ -742,7 +768,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const ScreenPickResult hit = pickSceneAtScreenPx(scene, meshes, *state, x, y, SplinePick::Object);
             if (!hit.hit || !hit.ownerId.isValid() || !scene.isAlive(hit.ownerId)) {
                 if (opStr == "replace") scene.clearSelection();
-                return {true, "{\"hit\":false,\"id\":null}"};
+                return CommandResult::fields({{"hit", false}, {"id", nullptr}});
             }
             if (opStr == "replace") {
                 scene.selectSingle(hit.ownerId);
@@ -753,7 +779,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 scene.setSelected(hit.ownerId, !curSel);
             }
             state->selectionScope = "objects";
-            return {true, "{\"hit\":true,\"id\":" + jsonEscapeStr(scene.guids()[scene.toDense(hit.ownerId)].toHex()) + "}", hit.ownerId};
+            return CommandResult::fields({{"hit", true}, {"id", scene.guids()[scene.toDense(hit.ownerId)].toHex()}}, hit.ownerId);
         });
 
     bus.registerCommand(
@@ -902,22 +928,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         }
                     }
                 }
-                if (opStr == "replace") state->selectedComponents = std::move(hits);
-                else if (opStr == "add") {
-                    for (const auto& h : hits) {
-                        if (std::find(state->selectedComponents.begin(), state->selectedComponents.end(), h) == state->selectedComponents.end()) {
-                            state->selectedComponents.push_back(h);
-                        }
-                    }
-                } else {
-                    for (const auto& h : hits) {
-                        auto it = std::find(state->selectedComponents.begin(), state->selectedComponents.end(), h);
-                        if (it != state->selectedComponents.end()) state->selectedComponents.erase(it);
-                        else state->selectedComponents.push_back(h);
-                    }
-                }
+                applyHits(state->selectedComponents, std::move(hits), opStr);
                 state->selectionScope = "components";
-                return {true, "{\"selected\":" + std::to_string(state->selectedComponents.size()) + "}"};
+                return CommandResult::fields({{"selected", state->selectedComponents.size()}});
             }
 
             std::vector<EntityId> hitIds;
@@ -1023,7 +1036,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
             }
             state->selectionScope = "objects";
-            return {true, "{\"selected\":" + std::to_string(scene.selectedCount()) + "}"};
+            return CommandResult::fields({{"selected", scene.selectedCount()}});
         });
 
     bus.registerCommand(
@@ -1039,10 +1052,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             state->softSelEnabled = nextEnabled;
             state->softSelRadius  = nextRadius;
-            std::ostringstream oss;
-            oss << "{\"enabled\":" << (state->softSelEnabled ? "true" : "false")
-                << ",\"radius\":" << state->softSelRadius << "}";
-            return {true, oss.str()};
+            return CommandResult::fields({{"enabled", nextEnabled}, {"radius", nextRadius}});
         });
 
     bus.registerCommand(
@@ -1065,25 +1075,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             std::vector<EntityId> roots;
             if (explicitIds) {
                 if (explicitIds->empty()) return {false, "Provide non-empty transform targets"};
-                std::unordered_set<u32> seenExplicit;
-                for (EntityId id : *explicitIds) {
-                    if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-                    seenExplicit.insert(id.raw);
-                }
-                // Reduce explicit ids to top-level transform roots (deduping and omitting descendants
-                // whose transform-inheriting ancestor is also in ids, C-15.1 / C3-04).
-                std::unordered_set<u32> added;
-                for (EntityId id : *explicitIds) {
-                    if (!added.insert(id.raw).second) continue;
-                    bool hasSelectedAnc = false;
-                    EntityId cur = scene.parentOf(id);
-                    while (cur.isValid() && scene.isAlive(cur)) {
-                        if (scene.kinds()[scene.toDense(cur)] == EntityKind::Cloner) break;
-                        if (seenExplicit.contains(cur.raw)) { hasSelectedAnc = true; break; }
-                        cur = scene.parentOf(cur);
-                    }
-                    if (!hasSelectedAnc) roots.push_back(id);
-                }
+                for (EntityId id : *explicitIds)
+                    if (!scene.isAlive(id)) return {false, "Entity not alive"};
+                roots = scene.distinctRoots(*explicitIds, true);
             } else {
                 roots = scene.selectedTransformRoots();
             }
@@ -1129,18 +1123,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     if (!scene.isAlive(id)) return {false, "Entity not alive"};
                     if (!requested.insert(id.raw).second) return {false, "Provide distinct transform targets"};
                 }
-                for (EntityId id : *explicitIds) {
-                    EntityId parent = scene.parentOf(id);
-                    while (parent.isValid() && scene.isAlive(parent)) {
-                        if (scene.kinds()[scene.toDense(parent)] == EntityKind::Cloner) {
-                            parent = EntityId::invalid();
-                            break;
-                        }
-                        if (requested.contains(parent.raw)) break;
-                        parent = scene.parentOf(parent);
-                    }
-                    if (!parent.isValid()) roots.push_back(id);
-                }
+                roots = scene.distinctRoots(*explicitIds, true);
             } else {
                 roots = scene.selectedTransformRoots();
             }
@@ -1345,12 +1328,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             }
                             Vec3d outPos = curPosMm;
                             if (ch == "position") { if (axis == 0) outPos.x = val; else if (axis == 1) outPos.y = val; else outPos.z = val; }
-                            std::ostringstream oss;
-                            oss.precision(12);
-                            oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
-                                << ",\"rotation\":[0,0,0]"
-                                << ",\"size\":[" << curSzMm.x << "," << curSzMm.y << "," << curSzMm.z << "]}";
-                            return {true, oss.str(), compOwner};
+                            return CommandResult::fields({{"position", reply::xyz(outPos)}, {"rotation", reply::numbers(0, 0, 0)},
+                                {"size", reply::xyz(curSzMm)}}, compOwner);
                         }
                     }
                 }
@@ -1462,10 +1441,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             }
                             scene.setSplineData(splineEid, nextSd, false);
                             scene.markCadDirty();
-                            if (meshes && scene.hasCadGenerators()) {
-                                std::vector<u32> reb;
-                                scene.evaluateCadGenerators(*meshes, reb);
-                            }
+                            if (meshes) scene.publishCad(*meshes);
                             const CompSelSnap afterSel = captureCompSel();
                             auto restoreCompSelFn = makeRestoreCompSel(scene, state);
                             const Guid128 spGuid = scene.guids()[spSl];
@@ -1479,8 +1455,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                     self.restoreSplineDataNoUndo(eid, beforeSd, beforeSpKind, beforeSpParamDesc);
                                     self.markCadDirty();
                                     if (&self == origScene && meshes && self.hasCadGenerators()) {
-                                        std::vector<u32> reb;
-                                        self.evaluateCadGenerators(*meshes, reb);
+                                        self.publishCad(*meshes);
                                     }
                                 }
                                 restoreCompSelFn(self, beforeSel);
@@ -1490,8 +1465,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                     self.setSplineData(eid, nextSd, false);
                                     self.markCadDirty();
                                     if (&self == origScene && meshes && self.hasCadGenerators()) {
-                                        std::vector<u32> reb;
-                                        self.evaluateCadGenerators(*meshes, reb);
+                                        self.publishCad(*meshes);
                                     }
                                 }
                                 restoreCompSelFn(self, afterSel);
@@ -1501,12 +1475,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         }
                         Vec3d outPos = curPosMm;
                         if (ch == "position") { if (axis == 0) outPos.x = val; else if (axis == 1) outPos.y = val; else outPos.z = val; }
-                        std::ostringstream oss;
-                        oss.precision(12);
-                        oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
-                            << ",\"rotation\":[0,0,0]"
-                            << ",\"size\":[" << curSzMm.x << "," << curSzMm.y << "," << curSzMm.z << "]}";
-                        return {true, oss.str(), compOwner};
+                        return CommandResult::fields({{"position", reply::xyz(outPos)}, {"rotation", reply::numbers(0, 0, 0)},
+                            {"size", reply::xyz(curSzMm)}}, compOwner);
                     }
                 }
             }
@@ -1561,8 +1531,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
 
             const auto& itemsJ = itemsStr.value();
             if (itemsJ.kind != FrameValue::Kind::Array ||
-                itemsJ.arrayVal.empty() || itemsJ.arrayVal.size() > 4096u) {
-                return {false, "items must be an array of 1..4096 transform items"};
+                itemsJ.arrayVal.empty()) {
+                return {false, "Expected a nonempty array of transform items"};
             }
 
             auto readVec3 = [](const FrameValue* j, Vec3d& out) -> bool {
@@ -1755,8 +1725,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             scene.evaluateHierarchy(jobs);
 
-            return {true, "{\"updated\":" + std::to_string(planned.size()) + ",\"coordinates\":\"" + coords + "\"}",
-                    planned.front().id};
+            return CommandResult::fields({{"updated", planned.size()}, {"coordinates", coords}}, planned.front().id);
         });
 
     // =========================================================================
@@ -1941,7 +1910,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                        toLowerCopy(*CommandBus::getArg<std::string>(args, "storage")) == "texture")
                                           ? "texture" : "buffer";
             state->meshStorageHints[hx] = stOut;
-            return {true, formatCanonicalEntityJson(scene, meshes, id, false, &stOut), id};
+            return CommandResult::data(entityValue(scene, meshes, id, false, &stOut), id);
         });
 
     bus.registerCommand(
@@ -1951,119 +1920,134 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
-            if (!scene.ensureFullPatchMeshes(*meshes, id)) return {false, "Cannot resolve full patch detail"};
-            const u32 sl = scene.toDense(id);
-            const u32 mi = scene.meshIndices()[sl];
-            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
-            const CanonicalMesh& cm = (*meshes)[mi];
-            const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
-            const u32 vc = topo.logicalVertexCount();
+            const auto* mesh = inspectionMesh(scene, *meshes, id);
+            if (!mesh) return {false, "Object has no mesh", {}, "UNSUPPORTED"};
+            const auto& cm = *mesh;
+            const auto* overrideAngle = CommandBus::getArg<f64>(args, "angle");
+            const auto* topology = CommandBus::getArg<bool>(args, "topology");
+            const bool detail = topology && *topology;
+            if (detail && cm.patchHardEdges && overrideAngle)
+                return {false, "Spline Patch creases use cross tangents, not an angle", {}, "UNSUPPORTED"};
+            const f64 angle = overrideAngle ? *overrideAngle : cm.creaseAngleDeg;
+            const bool authored = cm.hasSourceRows();
+            std::vector<u32> rows, first;
+            auto t = geometry::inspectTopology(cm.positions, cm.indices, angle, cm.patchHardEdges, detail,
+                                               authored ? nullptr : &rows);
+            const u32 vc = authored ? static_cast<u32>(cm.sourceRows.count) : t.uniqueVertices;
             const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
+            // Authored IDs survive seams and coincident positions. Generated
+            // meshes expose dense IDs in first-occurrence order.
+            if (!authored) {
+                first.reserve(vc);
+                for (u32 i = 0; i < rows.size(); ++i) {
+                    if (rows[i] != i) rows[i] = rows[rows[i]];
+                    else {
+                        rows[i] = static_cast<u32>(first.size());
+                        first.push_back(i);
+                    }
+                }
+            }
+            auto logical = [&](u32 v) { return authored ? cm.sourceRows.source(v) : rows[v]; };
+            struct Vertex { u32 id; Vec3f p; };
+            struct Face { u32 id, a, b, c; };
+            std::vector<Vertex> vertices;
+            std::vector<Face> faces;
+            const ValueArgument vFilter{args, "vertices"}, fFilter{args, "faces"};
+            const bool all = !vFilter && !fFilter;
+            auto gather = [all](const ValueArgument& filter, u32 total, auto& list, auto read) {
+                if (all) {
+                    list.reserve(total);
+                    for (u32 i = 0; i < total; ++i) list.push_back(read(i));
+                } else if (filter) {
+                    const auto& values = filter.value().arrayVal;
+                    list.reserve(values.size());
+                    for (const auto& v : values) {
+                        i64 i = 0;
+                        if (!exactIndex(v, i) || i < 0 || i >= total) return false;
+                        list.push_back(read(static_cast<u32>(i)));
+                    }
+                }
+                return true;
+            };
+            if (!gather(vFilter, vc, vertices, [&](u32 v) {
+                return Vertex{v, cm.positions[authored ? v : first[v]] * 1000.f};
+            })) return {false, "Vertex ID out of range"};
+            if (!gather(fFilter, tc, faces, [&](u32 f) {
+                const auto* ix = cm.indices.data() + 3 * f;
+                return Face{f, logical(ix[0]), logical(ix[1]), logical(ix[2])};
+            })) return {false, "Face ID out of range"};
 
-            std::vector<u32> wantVerts, wantFaces;
-            const ValueArgument vFilter{args, "vertices"};
-            const ValueArgument fFilter{args, "faces"};
-            if (vFilter && !vFilter.emptyText()) {
-                for (f64 n : vFilter.numbers()) {
-                    if (std::trunc(n) != n || n < 0.0 || n >= static_cast<f64>(vc)) return {false, "Vertex ID out of range"};
-                    wantVerts.push_back(static_cast<u32>(n));
+            using namespace reply;
+            auto result = CommandResult::data(object(15), id);
+            auto& data = *result.value;
+            auto& root = data.root;
+            field(root, "id", scene.guids()[scene.toDense(id)].toHex());
+            field(root, "name", cm.name);
+            field(root, "vertexCount", vc);
+            field(root, "triangleCount", tc);
+            field(root, "triangles", tc);
+            field(root, "logicalVertices", vc);
+            field(root, "edges", t.edges);
+            field(root, "creaseAngleDeg", cm.creaseAngleDeg);
+            field(root, "hasAuthoredUv", cm.hasAuthoredUv);
+            field(root, "boundaryEdges", t.boundaries);
+            field(root, "nonManifoldEdges", t.nonmanifolds);
+            field(root, "closed", t.boundaries == 0);
+            field(root, "vertices", array());
+            field(root, "faces", array());
+            if (detail) {
+                auto& topo = field(root, "topology", object(11));
+                field(topo, "uniqueVertices", t.uniqueVertices);
+                field(topo, "edges", t.edges);
+                field(topo, "boundary", array());
+                field(topo, "nonmanifold", array());
+                field(topo, "degenerate", array());
+                field(topo, "orientationWarnings", t.orientationWarnings);
+                field(topo, "signedVolume", t.signedVolume * 1e9);
+                if (cm.patchHardEdges) field(topo, "angle", nullptr);
+                else field(topo, "angle", angle);
+                field(topo, "creaseMethod", cm.patchHardEdges ? "cross-tangents" : "dihedral");
+                field(topo, "maxAngle", t.maxAngle);
+                field(topo, "creases", array());
+                auto remap = [&](auto& edge) {
+                    const u32 a = logical(edge[0]), b = logical(edge[1]);
+                    edge = {std::min(a, b), std::max(a, b)};
+                };
+                for (auto& edge : t.boundary) remap(edge);
+                for (auto& edge : t.nonmanifold) remap(edge);
+                for (auto& edge : t.creases) remap(edge.vertices);
+                auto pair = [](auto edge, Value& row) { tuple(row, edge[0], edge[1]); };
+                data.bind(topo, "boundary", std::move(t.boundary), pair);
+                data.bind(topo, "nonmanifold", std::move(t.nonmanifold), pair);
+                data.bind(topo, "degenerate", std::move(t.degenerate), [](u32 f, Value& row) { assign(row, f); });
+                data.bind(topo, "creases", std::move(t.creases), [pair](const auto& e, Value& row) {
+                    if (row.objectVal.empty()) {
+                        row = object(3);
+                        field(row, "vertices", array());
+                        field(row, "faces", array());
+                        field(row, "angle", 0.);
+                    }
+                    pair(e.vertices, row.objectVal[0].second);
+                    pair(e.faces, row.objectVal[1].second);
+                    assign(row.objectVal[2].second, e.angle);
+                });
+            }
+            auto record = [](Value& row, u32 i, const char* key, auto... numbers) {
+                if (row.objectVal.empty()) {
+                    row = object(2);
+                    field(row, "id", i);
+                    field(row, key, array());
                 }
-            } else if (!fFilter || fFilter.emptyText()) {
-                const u32 lim = std::min<u32>(vc, 10000u);
-                wantVerts.resize(lim);
-                for (u32 i = 0; i < lim; ++i) wantVerts[i] = i;
-            }
-            if (fFilter && !fFilter.emptyText()) {
-                for (f64 n : fFilter.numbers()) {
-                    if (std::trunc(n) != n || n < 0.0 || n >= static_cast<f64>(tc)) return {false, "Face ID out of range"};
-                    wantFaces.push_back(static_cast<u32>(n));
-                }
-            } else if (!vFilter || vFilter.emptyText()) {
-                const u32 lim = std::min<u32>(tc, 10000u);
-                wantFaces.resize(lim);
-                for (u32 i = 0; i < lim; ++i) wantFaces[i] = i;
-            }
-
-            std::vector<std::array<u32, 2>> boundaryList, nonManifoldList;
-            for (u32 e = 0; e < topo.edgeCount(); ++e) {
-                const auto& inc = topo.edgeIncidentTris[e];
-                if (inc.size() == 1u) boundaryList.push_back({topo.uniqueEdges[e].a, topo.uniqueEdges[e].b});
-                else if (inc.size() > 2u) nonManifoldList.push_back({topo.uniqueEdges[e].a, topo.uniqueEdges[e].b});
-            }
-            f64 signedVolMm3 = 0.0;
-            std::vector<u32> degenerateFaces;
-            for (u32 f = 0; f < tc; ++f) {
-                const Vec3f& a = cm.positions[cm.indices[f * 3 + 0]];
-                const Vec3f& b = cm.positions[cm.indices[f * 3 + 1]];
-                const Vec3f& c = cm.positions[cm.indices[f * 3 + 2]];
-                const Vec3d pa{a.x * 1000.0, a.y * 1000.0, a.z * 1000.0};
-                const Vec3d pb{b.x * 1000.0, b.y * 1000.0, b.z * 1000.0};
-                const Vec3d pc{c.x * 1000.0, c.y * 1000.0, c.z * 1000.0};
-                const Vec3d cr = cross(pb - pa, pc - pa);
-                if (dot(cr, cr) <= 1e-24) degenerateFaces.push_back(f);
-                signedVolMm3 += dot(pa, cross(pb, pc)) / 6.0;
-            }
-
-            std::ostringstream oss;
-            oss.precision(9);
-            oss << "{\"id\":" << jsonEscapeStr(scene.guids()[sl].toHex())
-                << ",\"name\":" << jsonEscapeStr(cm.name)
-                << ",\"vertexCount\":" << vc
-                << ",\"triangleCount\":" << tc
-                << ",\"triangles\":" << tc
-                << ",\"logicalVertices\":" << topo.logicalVertexCount()
-                << ",\"edges\":" << topo.edgeCount()
-                << ",\"creaseAngleDeg\":" << std::setprecision(std::numeric_limits<f64>::max_digits10)
-                << cm.creaseAngleDeg << std::setprecision(9)
-                << ",\"hasAuthoredUv\":" << (cm.hasAuthoredUv ? "true" : "false")
-                << ",\"boundaryEdges\":" << boundaryList.size()
-                << ",\"nonManifoldEdges\":" << nonManifoldList.size()
-                << ",\"closed\":" << (boundaryList.empty() ? "true" : "false")
-                << ",\"vertices\":[";
-            for (size_t i = 0; i < wantVerts.size(); ++i) {
-                if (i > 0) oss << ",";
-                const u32 vi = wantVerts[i];
-                const Vec3f& lp = topo.logicalPositions[vi];
-                const f32 xm = static_cast<f32>(lp.x * 1000.0f);
-                const f32 ym = static_cast<f32>(lp.y * 1000.0f);
-                const f32 zm = static_cast<f32>(lp.z * 1000.0f);
-                oss << "{\"id\":" << vi << ",\"position\":[" << xm << "," << ym << "," << zm << "]}";
-            }
-            oss << "],\"faces\":[";
-            for (size_t i = 0; i < wantFaces.size(); ++i) {
-                if (i > 0) oss << ",";
-                const u32 fi = wantFaces[i];
-                const u32 v0 = topo.vertToLogical[cm.indices[fi * 3 + 0]];
-                const u32 v1 = topo.vertToLogical[cm.indices[fi * 3 + 1]];
-                const u32 v2 = topo.vertToLogical[cm.indices[fi * 3 + 2]];
-                oss << "{\"id\":" << fi << ",\"vertices\":[" << v0 << "," << v1 << "," << v2 << "]}";
-            }
-            oss << "]";
-            if (const auto* wantTopo = CommandBus::getArg<bool>(args, "topology"); wantTopo && *wantTopo) {
-                oss << ",\"topology\":{\"uniqueVertices\":" << topo.logicalVertexCount()
-                    << ",\"edges\":" << topo.edgeCount()
-                    << ",\"boundary\":[";
-                for (size_t i = 0; i < boundaryList.size(); ++i) {
-                    if (i > 0) oss << ",";
-                    oss << "[" << boundaryList[i][0] << "," << boundaryList[i][1] << "]";
-                }
-                oss << "],\"nonmanifold\":[";
-                for (size_t i = 0; i < nonManifoldList.size(); ++i) {
-                    if (i > 0) oss << ",";
-                    oss << "[" << nonManifoldList[i][0] << "," << nonManifoldList[i][1] << "]";
-                }
-                oss << "],\"degenerate\":[";
-                for (size_t i = 0; i < degenerateFaces.size(); ++i) {
-                    if (i > 0) oss << ",";
-                    oss << degenerateFaces[i];
-                }
-                oss << "],\"orientationWarnings\":0"
-                    << ",\"signedVolume\":" << signedVolMm3
-                    << ",\"angle\":" << std::setprecision(std::numeric_limits<f64>::max_digits10) << cm.creaseAngleDeg
-                    << ",\"creaseMethod\":\"dihedral\"}";
-            }
-            oss << "}";
-            return {true, oss.str(), id};
+                assign(row.objectVal[0].second, i);
+                tuple(row.objectVal[1].second, numbers...);
+            };
+            data.bind(root, "vertices", std::move(vertices), [record](Vertex v, Value& row) {
+                record(row, v.id, "position", v.p.x, v.p.y, v.p.z);
+            });
+            data.bind(root, "faces", std::move(faces), [record](Face f, Value& row) {
+                record(row, f.id, "vertices", f.a, f.b, f.c);
+            });
+            return result;
         });
 
     bus.registerCommand(
@@ -2087,8 +2071,12 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             const u32 oldMi = scene.meshIndices()[scene.toDense(id)];
             const bool hadMesh = (meshes && oldMi < meshes->size());
-            CanonicalMesh before = hadMesh ? (*meshes)[oldMi] : CanonicalMesh{};
-            const u32 oldTriCount = static_cast<u32>(before.indices.size() / 3u);
+            auto* quad = scene.quadPatchTag(id);
+            auto prior = quad ? quad->sourceBackup : nullptr;
+            if (quad && (!prior || !hadMesh)) return {false, "Quad Patch source unavailable", {}, "NOT_READY"};
+            CanonicalMesh before = hadMesh && !quad ? (*meshes)[oldMi] : CanonicalMesh{};
+            const CanonicalMesh& source = prior ? *prior : before;
+            const u32 oldTriCount = static_cast<u32>(source.indices.size() / 3u);
             const u32 newTriCount = static_cast<u32>(iNums.size() / 3u);
 
             std::vector<i32> sourceFaces;
@@ -2111,7 +2099,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
 
             CanonicalMesh cm{};
             cm.name = scene.names()[scene.toDense(id)];
-            cm.creaseAngleDeg = hadMesh ? before.creaseAngleDeg : 44.0f;
+            cm.creaseAngleDeg = hadMesh ? source.creaseAngleDeg : 44.0f;
             cm.positions.resize(pNums.size() / 3u);
             for (size_t i = 0; i < cm.positions.size(); ++i) {
                 const f32 x = static_cast<f32>(pNums[i * 3 + 0] * 0.001);
@@ -2154,13 +2142,13 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     return {false, "Provide finite UVs for every new triangle corner"};
                 }
             }
-            if (hasSourceFaces && before.triMaterialIds.size() == oldTriCount) {
-                cm.materialPalette = before.materialPalette;
+            if (hasSourceFaces && source.triMaterialIds.size() == oldTriCount) {
+                cm.materialPalette = source.materialPalette;
                 cm.triMaterialIds.resize(newTriCount, 0u);
                 for (u32 f = 0; f < newTriCount; ++f) {
                     const i32 sf = sourceFaces[f];
                     if (sf >= 0 && static_cast<u32>(sf) < oldTriCount) {
-                        cm.triMaterialIds[f] = before.triMaterialIds[static_cast<size_t>(sf)];
+                        cm.triMaterialIds.set(f, source.triMaterialIds[static_cast<size_t>(sf)]);
                     }
                 }
             }
@@ -2171,6 +2159,14 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 return {false, "Mesh bounds or normals exceed Float32 finite range"};
             }
             const u32 outLogVerts = static_cast<u32>(cm.sourceRows.count);
+            QuadPatchTag replacement;
+            if (quad) {
+                replacement.cells = quad->cells;
+                replacement.resetSource(std::make_shared<CanonicalMesh>(std::move(cm)));
+                cm = {};
+                if (!SceneStore::prepareQuadPatch(replacement, cm))
+                    return {false, "Could not generate Quad Patch from replacement mesh", {}, "INVALID_ARGUMENT"};
+            }
             std::optional<std::vector<MaterialFaceTag>> beforeMatTags;
             if (const auto* curTags = scene.materialTags(id); curTags && !curTags->empty()) {
                 beforeMatTags = *curTags;
@@ -2182,16 +2178,18 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
             }
             const u32 mi = ensureMeshSlot(id, std::move(cm));
-            if (!hasSourceFaces && beforeMatTags.has_value() && meshes && mi < meshes->size()) {
+            if (quad) {
+                *quad = std::move(replacement);
+                scene.applyMaterialTagsToMesh(id, (*meshes)[mi]);
+            } else if (!hasSourceFaces && beforeMatTags.has_value() && meshes && mi < meshes->size()) {
                 (*meshes)[mi].triMaterialIds.clear();
                 (*meshes)[mi].materialPalette.clear();
                 scene.applyMaterialTagsToMesh(id, (*meshes)[mi]);
             }
             commitMeshUndo(id, mi, std::move(before), "Replace Mesh", std::nullopt, std::nullopt,
-                           std::move(beforeMatTags), hadMesh, hadMesh ? oldMi : kInvalidU32);
-            const std::string hx = scene.guids()[scene.toDense(id)].toHex();
-            return {true, "{\"id\":" + jsonEscapeStr(hx) + ",\"changed\":true,\"vertices\":" + std::to_string(outLogVerts) +
-                          ",\"triangles\":" + std::to_string(newTriCount) + "}", id};
+                           std::move(beforeMatTags), hadMesh, hadMesh ? oldMi : kInvalidU32, std::nullopt, std::move(prior));
+            return CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()}, {"changed", true},
+                {"vertices", outLogVerts}, {"triangles", newTriCount}}, id);
         });
 
     bus.registerCommand(
@@ -2205,7 +2203,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             const u32 entSlot = scene.toDense(id);
-            if (scene.kinds()[entSlot] != EntityKind::Mesh) {
+            if (scene.kinds()[entSlot] != EntityKind::Mesh || scene.quadPatchTag(id)) {
                 return {false, "Use an editable polygon object", {}, "UNSUPPORTED"};
             }
             if (const MorphTag* mt = scene.morphTag(id); mt && mt->mode != MorphMode::Modelling) {
@@ -2666,14 +2664,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             const u32 outLogVerts = mesh_edit::LogicalMeshTopology::build(finalMesh).logicalVertexCount();
             const u32 outTris     = static_cast<u32>(finalMesh.indices.size() / 3u);
-            std::ostringstream oss;
-            oss << "{\"id\":" << jsonEscapeStr(scene.guids()[scene.toDense(id)].toHex())
-                << ",\"changed\":" << (didMutate ? "true" : "false")
-                << ",\"vertices\":" << outLogVerts
-                << ",\"triangles\":" << outTris;
-            if (createdVertexOut.has_value()) oss << ",\"createdVertex\":" << *createdVertexOut;
-            oss << "}";
-            return {true, oss.str(), id};
+            auto result = CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()}, {"changed", didMutate},
+                {"vertices", outLogVerts}, {"triangles", outTris}}, id);
+            if (createdVertexOut) reply::field(result.value->root, "createdVertex", *createdVertexOut);
+            return result;
         });
 
     bus.registerCommand(
@@ -2692,7 +2686,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
-            return {true, formatCanonicalEntityJson(scene, meshes, id, false, nullptr), id};
+            return CommandResult::data(entityValue(scene, meshes, id, false, nullptr), id);
         });
 
     bus.registerCommand(
@@ -2702,113 +2696,29 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             auto [splineEid, sd] = resolveEditableSpline(id);
-            SplineNodeData generated;
+            std::shared_ptr<SplineNodeData> generated;
             if (!sd) {
                 SceneStore::ProfileSurface surface;
                 if (!scene.buildGeneratorCage(id, surface, SceneStore::ProfilePurpose::Inspect))
                     return {false, surface.error.empty() ? "Entity has no spline cage" : surface.error};
-                generated.cage = std::move(surface.cage);
-                generated.isSurfacePatch = true;
+                generated = std::make_shared<SplineNodeData>();
+                generated->cage = std::move(surface.cage);
+                generated->isSurfacePatch = true;
                 splineEid = id;
-                sd = &generated;
+                sd = generated.get();
             }
             const u32 ownerSl = scene.toDense(id);
             const u32 srcSl   = scene.toDense(splineEid);
             const bool isPatch = sd->isSurfacePatch || (scene.kinds()[ownerSl] == EntityKind::SplinePatch);
             const bool editable = (scene.kinds()[srcSl] == EntityKind::Spline || scene.kinds()[srcSl] == EntityKind::SplinePatch);
             const u32 subdiv = (scene.splinePatchParams(id)) ? scene.splinePatchParams(id)->subdiv : sd->subdiv;
-            const auto& cage = sd->cage;
-
-            auto vertKey = [&](u32 vi) -> std::string {
-                if (vi < cage.vertices.size() && !cage.vertices[vi].id.empty()) return cage.vertices[vi].id;
-                return "v" + std::to_string(vi);
-            };
-            auto segKey = [&](u32 si) -> std::string {
-                if (si < cage.segments.size() && !cage.segments[si].id.empty()) return cage.segments[si].id;
-                return "e" + std::to_string(si);
-            };
-
-            std::ostringstream oss;
-            oss.precision(std::numeric_limits<f64>::max_digits10);
-            auto writeMm = [&](Vec3d v) {
-                const auto p = splineMillimetres(v);
-                oss << "[" << p.x << "," << p.y << "," << p.z << "]";
-            };
-            oss << "{\"owner\":" << jsonEscapeStr(scene.guids()[ownerSl].toHex())
-                << ",\"id\":" << jsonEscapeStr(scene.guids()[srcSl].toHex())
-                << ",\"editable\":" << (editable ? "true" : "false")
-                << ",\"vertices\":" << cage.vertices.size()
-                << ",\"segments\":" << cage.segments.size()
-                << ",\"cells\":" << cage.sourceCells.size()
-                << ",\"isSurfacePatch\":" << (isPatch ? "true" : "false")
-                << ",\"subdiv\":" << subdiv
-                << ",\"data\":{\"vertices\":{";
-            for (u32 i = 0; i < cage.vertices.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << jsonEscapeStr(vertKey(i)) << ":";
-                writeMm(cage.vertices[i].pos);
-            }
-            oss << "},\"segments\":{";
-            for (u32 i = 0; i < cage.segments.size(); ++i) {
-                if (i > 0) oss << ",";
-                const auto& s = cage.segments[i];
-                const auto key = jsonEscapeStr(segKey(i));
-                oss << key << ":{\"id\":" << key << ",\"a\":" << jsonEscapeStr(vertKey(s.a))
-                    << ",\"b\":" << jsonEscapeStr(vertKey(s.b)) << ",\"sequence\":" << jsonEscapeStr(s.sequence);
-                oss << ",\"ha\":"; writeMm(s.ha);
-                oss << ",\"hb\":"; writeMm(s.hb);
-                if (s.hasSoft) oss << ",\"soft\":" << (s.soft ? "true" : "false");
-                if (s.approxAngle) oss << ",\"approximation\":{\"angle\":" << *s.approxAngle << "}";
-                if (s.hasBoundary) oss << ",\"boundary\":" << (s.boundary ? "true" : "false");
-                oss << "}";
-            }
-            oss << "},\"sequences\":[";
-            for (size_t i = 0; i < cage.sequences.size(); ++i) {
-                if (i > 0) oss << ",";
-                const auto& seq = cage.sequences[i];
-                oss << "{\"id\":" << jsonEscapeStr(seq.id.empty() ? ("s" + std::to_string(i)) : seq.id)
-                    << ",\"closed\":" << (seq.closed ? "true" : "false")
-                    << ",\"first\":" << (seq.first < cage.vertices.size() ? jsonEscapeStr(vertKey(seq.first)) : "null")
-                    << ",\"segments\":[";
-                for (size_t j = 0; j < seq.segments.size(); ++j) {
-                    if (j > 0) oss << ",";
-                    oss << jsonEscapeStr(segKey(seq.segments[j]));
-                }
-                oss << "]}";
-            }
-            oss << "],\"version\":" << cage.version << ",\"next\":" << cage.nextId
-                << ",\"approximation\":{\"angle\":" << cage.approxAngle << "},\"freeHandles\":{";
-            for (size_t i = 0; i < cage.freeHandles.size(); ++i) {
-                if (i) oss << ",";
-                const auto& h = cage.freeHandles[i];
-                oss << jsonEscapeStr(vertKey(h.vertex)) << ":{\"in\":"; writeMm(h.in);
-                oss << ",\"out\":"; writeMm(h.out);
-                oss << "}";
-            }
-            oss << "}";
-            if (editable && cage.version == 4) {
-                oss << ",\"sourceCells\":[";
-                for (size_t c = 0; c < cage.sourceCells.size(); ++c) {
-                    if (c) oss << ",";
-                    oss << "{\"loops\":[";
-                    const auto& loops = cage.sourceCells[c].loops;
-                    for (size_t j = 0; j < loops.size(); ++j) {
-                        if (j) oss << ",";
-                        oss << "[";
-                        for (size_t k = 0; k < loops[j].size(); ++k) {
-                            if (k) oss << ",";
-                            const auto& ref = loops[j][k];
-                            oss << "{\"edge\":" << jsonEscapeStr(segKey(ref.edge))
-                                << ",\"reversed\":" << (ref.reversed ? "true" : "false") << "}";
-                        }
-                        oss << "]";
-                    }
-                    oss << "]}";
-                }
-                oss << "]";
-            }
-            oss << "}}";
-            return {true, oss.str(), id};
+            // Existing cages are borrowed until the synchronous projection. Only a generated cage needs ownership.
+            const std::shared_ptr<const SplineCageData> cage(std::move(generated), &sd->cage);
+            auto result = CommandResult::fields({{"owner", scene.guids()[ownerSl].toHex()}, {"id", scene.guids()[srcSl].toHex()},
+                {"editable", editable}, {"vertices", cage->vertices.size()}, {"segments", cage->segments.size()},
+                {"cells", cage->sourceCells.size()}, {"isSurfacePatch", isPatch}, {"subdiv", subdiv}}, id);
+            bindSplineReply(result, "data", std::move(cage), editable);
+            return result;
         });
 
     bus.registerCommand(
@@ -2922,7 +2832,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 state->selectedComponents.clear();
                 state->selectionScope = "objects";
             }
-            return {true, "{\"id\":" + jsonEscapeStr(guid) + ",\"removed\":" + (removed ? "true}" : "false}"), reqId};
+            return CommandResult::fields({{"id", guid}, {"removed", removed}}, reqId);
         });
 
     bus.registerCommand(
@@ -2936,8 +2846,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const ValueArgument line{args, "line"};
             const auto& list = line.value();
             if (!line || list.kind != FrameValue::Kind::Array ||
-                list.arrayVal.size() < 2 || list.arrayVal.size() > 1000) {
-                return {false, "Line Cut requires 2 to 1000 screen points", {}, "INVALID_ARGUMENT"};
+                list.arrayVal.size() < 2) {
+                return {false, "Line Cut requires at least two screen points", {}, "INVALID_ARGUMENT"};
             }
             spline_line_cut::Options options{};
             options.line.reserve(list.arrayVal.size());
@@ -2955,7 +2865,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (args.contains("segments")) {
                 const ValueArgument segs{args, "segments"};
                 const auto& array = segs.value();
-                if (!segs || array.kind != FrameValue::Kind::Array || array.arrayVal.size() > 200000)
+                if (!segs || array.kind != FrameValue::Kind::Array)
                     return {false, "Expected spline segment IDs", {}, "INVALID_ARGUMENT"};
                 options.hasSegmentsFilter = true;
                 options.segments.reserve(array.arrayVal.size());
@@ -3001,21 +2911,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 commitSplineCut(scene, id, cut, std::move(op));
             }
-            std::string reply = "{\"id\":" + jsonEscapeStr(scene.guids()[scene.toDense(id)].toHex()) +
-                ",\"changed\":" + (cut.changed ? "true" : "false");
-            const auto append = [&](const std::vector<std::string>& ids) {
-                reply += "[";
-                for (size_t i = 0; i < ids.size(); ++i) {
-                    if (i) reply += ",";
-                    reply += jsonEscapeStr(ids[i]);
-                }
-                reply += "]";
-            };
-            reply += ",\"vertices\":";
-            append(cut.vertices);
-            reply += ",\"segments\":";
-            append(cut.segments);
-            return {true, reply + "}", id};
+            return CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()}, {"changed", cut.changed},
+                {"vertices", reply::list(cut.vertices)}, {"segments", reply::list(cut.segments)}}, id);
         });
 
     bus.registerCommand(
@@ -3066,19 +2963,14 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const f64 dist = distMm * 0.001;
             const auto added = spline_edit::outlineSplineSelection(next.cage, segs, dist, inner);
             if (!added.empty()) scene.setSplineData(id, next, true);
-            std::ostringstream oss;
-            oss << "{\"addedSegments\":" << added.size()
-                << ",\"generated\":{\"segments\":[";
-            for (size_t i = 0; i < added.size(); ++i) {
-                if (i > 0) oss << ",";
-                const u32 si = added[i];
-                const std::string sk = (si < next.cage.segments.size() && !next.cage.segments[si].id.empty())
-                                           ? next.cage.segments[si].id
-                                           : ("e" + std::to_string(si));
-                oss << jsonEscapeStr(sk);
+            auto ids = reply::array(added.size());
+            for (const u32 si : added) {
+                const bool named = si < next.cage.segments.size() && !next.cage.segments[si].id.empty();
+                reply::item(ids, named ? next.cage.segments[si].id : "e" + std::to_string(si));
             }
-            oss << "]},\"report\":{\"backend\":\"offset-analytic-cubic-r48\"}}";
-            return {true, oss.str(), reqId};
+            return CommandResult::fields({{"addedSegments", added.size()},
+                {"generated", reply::record({{"segments", std::move(ids)}})},
+                {"report", reply::record({{"backend", "offset-analytic-cubic-r48"}})}}, reqId);
         });
 
     bus.registerCommand(
@@ -3095,17 +2987,14 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
             scene.markCadDirty();
-            if (meshes) {
-                std::vector<u32> reb;
-                scene.evaluateCadGenerators(*meshes, reb);
-            }
+            if (meshes) scene.publishCad(*meshes);
             return {true, "Rebuilt spline surface", id};
         });
 
     bus.registerCommand(
         {"spline.replace", "Replace spline cage data from structured data object (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"data", ArgType::Any, true}}},
-        [&scene, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             if (!reqId.isValid() || !scene.isAlive(reqId)) return {false, "Entity not alive"};
             const EntityKind reqKind = scene.kinds()[scene.toDense(reqId)];
@@ -3128,6 +3017,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const auto& root = dStr.value();
             if (root.kind == FrameValue::Kind::Undefined) return {false, "data must be valid JSON"};
 
+            auto replaced = [&](std::string message) {
+                auto result = entityValue(scene, meshes, reqId);
+                reply::field(result, "message", std::move(message));
+                return CommandResult::data(std::move(result), reqId);
+            };
             auto parseVec3Mm = [](const FrameValue& j, Vec3d& out) -> bool {
                 if (j.kind != FrameValue::Kind::Array || j.arrayVal.size() != 3u) return false;
                 for (size_t i = 0; i < 3u; ++i) {
@@ -3155,7 +3049,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     prev = spline_edit::appendSplinePoint(next.cage, p, prev, false, false);
                 }
                 scene.setSplineData(id, next, true);
-                return {true, "Replaced spline cage (" + std::to_string(pts.size()) + " pts)", reqId};
+                return replaced("Replaced spline cage (" + std::to_string(pts.size()) + " pts)");
             }
 
             if (root.kind == FrameValue::Kind::Object) {
@@ -3326,7 +3220,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 if (!validation.ok) return {false, validation.errors.front()};
                 rescaleSplineCage(next.cage, 0.001);
                 scene.setSplineData(id, next, true);
-                return {true, "Replaced structured spline cage (" + std::to_string(next.cage.vertices.size()) + " pts)", reqId};
+                return replaced("Replaced structured spline cage (" + std::to_string(next.cage.vertices.size()) + " pts)");
             }
 
             return {false, "data must be a point array or structured cage object"};
@@ -3385,25 +3279,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
     bus.registerCommand(
         {"instance.files", "List external FileInstance links in the scene", {}},
         [&scene](const CommandArgs&) -> CommandResult {
-            std::ostringstream oss;
-            oss << "[";
-            bool first = true;
+            auto out = reply::array();
             for (u32 i = 0; i < scene.count(); ++i) {
                 const EntityId eid = scene.entityIds()[i];
                 if (const auto* ip = scene.instanceParams(eid); ip && !ip->externalFile.empty()) {
-                    if (!first) oss << ",";
-                    first = false;
-                    const std::string* err = scene.entityError(eid);
-                    const std::string status = err ? "error" : "ready";
-                    oss << "{\"id\":" << jsonEscapeStr(scene.guids()[i].toHex()) << ",\"name\":" << jsonEscapeStr(scene.names()[i])
-                        << ",\"path\":" << jsonEscapeStr(ip->externalFile)
-                        << ",\"status\":" << jsonEscapeStr(status)
-                        << ",\"version\":" << scene.structureRevision()
-                        << ",\"error\":" << (err ? jsonEscapeStr(*err) : "null") << "}";
+                    const auto* err = scene.entityError(eid);
+                    reply::item(out, reply::record({{"id", scene.guids()[i].toHex()}, {"name", scene.names()[i]},
+                        {"path", ip->externalFile}, {"status", err ? "error" : "ready"},
+                        {"version", scene.structureRevision()}, {"error", err ? err->c_str() : nullptr}}));
                 }
             }
-            oss << "]";
-            return {true, oss.str()};
+            return CommandResult::data(std::move(out));
         });
 }
 

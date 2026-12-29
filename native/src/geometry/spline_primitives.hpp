@@ -18,6 +18,10 @@ enum class ProfileKind : u8 {
     Text       = 7,
 };
 
+inline constexpr f64 kMaxTurns = (kCageSpanCapacity - 1) / 4.0; // open, four spans per turn
+inline constexpr u32 kMaxGearTeeth = (kCageSpanCapacity - 4) / 6; // paired flanks, root, tip, optional bore
+inline constexpr u32 kMaxPulleyTeeth = (kCageSpanCapacity - 4) / 5; // paired flanks, land, optional bore
+
 struct ProfileParams {
     f64 w             = 0.0; // Square side 1 (mm)
     f64 h             = 0.0; // Square side 2 (mm)

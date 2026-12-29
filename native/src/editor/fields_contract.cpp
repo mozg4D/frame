@@ -2,6 +2,10 @@
 
 #include "core/pure_math.hpp"
 #include "geometry/frame_parametric.hpp"
+#include "geometry/spline_primitives.hpp"
+#include "geometry/unite_kernel.hpp"
+#include "scene/lighting.hpp"
+#include "scene/cloner.hpp"
 
 #include <array>
 #include <cmath>
@@ -45,24 +49,24 @@ constexpr NativeParamSpec kCubeParams[] = {
     {"size z", "mm", ValueKind::Number, kFieldHasMin | kFieldHasUnit | kFieldReadWrite, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kCylinderParams[] = {
-    {"diameter",            "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"height",              "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"diameter",            "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
+    {"height",              "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kTubeParams[] = {
-    {"outer diameter",      "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"inner diameter",      "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"height",              "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"outer diameter",      "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
+    {"inner diameter",      "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
+    {"height",              "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kSphereParams[] = {
-    {"diameter",            "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"diameter",            "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kCapsuleParams[] = {
-    {"diameter",            "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"cylinder height",     "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"total height",        "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"diameter",            "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
+    {"cylinder height",     "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
+    {"total height",        "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kNutParams[] = {
@@ -85,52 +89,52 @@ constexpr NativeParamSpec kSplineParams[] = {
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kSquareParams[] = {
-    {"side 1", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"side 2", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"side 1", "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
+    {"side 2", "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kCircleParams[] = {
-    {"diameter",            "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"diameter",            "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kPolyhedronParams[] = {
-    {"faces",    "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"diameter", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"faces",    "", ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldIsInteger, 3.0, kCageSpanCapacity, {}},
+    {"diameter", "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kTextParams[] = {
     {"text",                "", ValueKind::String, kFieldNone, 0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kHelixParams[] = {
-    {"start diameter",      "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"end diameter",        "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"pitch",               "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"turns",               "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"start diameter",      "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
+    {"end diameter",        "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
+    {"pitch",               "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
+    {"turns",               "", ValueKind::Number, kFieldHasMin | kFieldHasMax, std::numeric_limits<f64>::denorm_min(), spline_primitives::kMaxTurns, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kGearParams[] = {
-    {"teeth",               "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"module",              "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"bore diameter",       "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"teeth",               "", ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldIsInteger, 4.0, spline_primitives::kMaxGearTeeth, {}},
+    {"module",              "", ValueKind::Number, kFieldHasMin, std::numeric_limits<f64>::denorm_min(), 0.0, {}},
+    {"bore diameter",       "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kPulleyParams[] = {
     {"profile",             "", ValueKind::Enum,   kFieldNone, 0.0, 0.0, kPulleyProfiles},
-    {"teeth",               "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"bore diameter",       "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"teeth",               "", ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldIsInteger, 8.0, spline_primitives::kMaxPulleyTeeth, {}},
+    {"bore diameter",       "", ValueKind::Number, kFieldHasMin, 0.0, 0.0, {}},
     {"angle approximation", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kSplinePatchParams[] = {
     {"mode",        "", ValueKind::Enum,    kFieldReadWrite, 0.0, 0.0, kPatchModes},
-    {"subdivision", "", ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 1.0, 256.0, {}},
+    {"subdivision", "", ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 1.0, patch_lod::maxPackedSubdivision, {}},
     {"auto lod",    "", ValueKind::Boolean, kFieldReadWrite, 0.0, 0.0, {}},
 };
 constexpr NativeParamSpec kExtrudeParams[] = {
     {"offset",            "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
     {"start cap",         "", ValueKind::Boolean, kFieldNone, 0.0, 0.0, {}},
     {"end cap",           "", ValueKind::Boolean, kFieldNone, 0.0, 0.0, {}},
-    {"start fillet",      "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
+    {"start fillet",      "", ValueKind::Number,  kFieldHasMin, 0.0, 0.0, {}},
     {"start fillet type", "", ValueKind::Enum,    kFieldNone, 0.0, 0.0, kFilletTypes},
-    {"end fillet",        "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
+    {"end fillet",        "", ValueKind::Number,  kFieldHasMin, 0.0, 0.0, {}},
     {"end fillet type",   "", ValueKind::Enum,    kFieldNone, 0.0, 0.0, kFilletTypes},
 };
 constexpr NativeParamSpec kLatheParams[] = {
@@ -140,7 +144,7 @@ constexpr NativeParamSpec kSweepParams[] = {
     {"movement", "", ValueKind::Enum, kFieldNone, 0.0, 0.0, kSweepMovements},
 };
 constexpr NativeParamSpec kUniteParams[] = {
-    {"resolution", "",  ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 8.0, 2048.0, {}},
+    {"resolution", "",  ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 1.0, unite_kernel::maxResolution, {}},
     {"smoothing",  "mm",ValueKind::Number,  kFieldHasMin | kFieldHasUnit | kFieldReadWrite, 0.0, 0.0, {}},
     {"optimize",   "%", ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldHasUnit | kFieldReadWrite, 0.0, 100.0, {}},
     {"fast",       "",  ValueKind::Boolean, kFieldReadWrite, 0.0, 0.0, {}},
@@ -156,29 +160,29 @@ constexpr NativeParamSpec kSymmetryParams[] = {
 };
 constexpr NativeParamSpec kClonerParams[] = {
     {"type",              "", ValueKind::Enum,    kFieldNone, 0.0, 0.0, kClonerTypes},
-    {"count",             "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"radius",            "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
+    {"count",             "", ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger, 1.0, UINT32_MAX, {}},
+    {"radius",            "", ValueKind::Number,  kFieldHasMin, 0.0, 0.0, {}},
     {"angle",             "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"count x",           "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"count y",           "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"count z",           "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
+    {"count x",           "", ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger, 1.0, UINT32_MAX, {}},
+    {"count y",           "", ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger, 1.0, UINT32_MAX, {}},
+    {"count z",           "", ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger, 1.0, UINT32_MAX, {}},
     {"spacing x",         "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
     {"spacing y",         "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
     {"spacing z",         "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"step",              "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
+    {"step",              "", ValueKind::Number,  kFieldHasMin, kClonerMinStep * 1000.0, 0.0, {}},
     {"offset",            "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
     {"align",             "", ValueKind::Enum,    kFieldNone, 0.0, 0.0, kClonerAligns},
-    {"random position x", "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"random position y", "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"random position z", "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"random angle x",    "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"random angle y",    "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"random angle z",    "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
+    {"random position x", "", ValueKind::Number,  kFieldHasMin, 0.0, 0.0, {}},
+    {"random position y", "", ValueKind::Number,  kFieldHasMin, 0.0, 0.0, {}},
+    {"random position z", "", ValueKind::Number,  kFieldHasMin, 0.0, 0.0, {}},
+    {"random angle x",    "", ValueKind::Number,  kFieldHasMin, 0.0, 0.0, {}},
+    {"random angle y",    "", ValueKind::Number,  kFieldHasMin, 0.0, 0.0, {}},
+    {"random angle z",    "", ValueKind::Number,  kFieldHasMin, 0.0, 0.0, {}},
     {"uniform scale",     "", ValueKind::Boolean, kFieldNone, 0.0, 0.0, {}},
-    {"random scale x",    "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"random scale y",    "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"random scale z",    "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
-    {"seed",              "", ValueKind::Number,  kFieldNone, 0.0, 0.0, {}},
+    {"random scale x",    "", ValueKind::Number,  kFieldHasMin | kFieldHasMax, 0.0, 99.9, {}},
+    {"random scale y",    "", ValueKind::Number,  kFieldHasMin | kFieldHasMax, 0.0, 99.9, {}},
+    {"random scale z",    "", ValueKind::Number,  kFieldHasMin | kFieldHasMax, 0.0, 99.9, {}},
+    {"seed",              "", ValueKind::Number,  kFieldHasMin | kFieldHasMax | kFieldIsInteger, 0.0, UINT32_MAX, {}},
 };
 constexpr NativeParamSpec kInstanceParams[] = {
     {"file", "", ValueKind::String, kFieldNone, 0.0, 0.0, {}},
@@ -190,14 +194,14 @@ constexpr NativeParamSpec kCarParams[] = {
 constexpr NativeParamSpec kTreeParams[] = {
     {"type",             "",    ValueKind::Enum,   kFieldReadWrite, 0.0, 0.0, kTreeTypes},
     {"detail",           "",    ValueKind::Enum,   kFieldReadWrite, 0.0, 0.0, kTreeDetails},
-    {"height",           "mm",  ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit | kFieldReadWrite, 100.0, 100000.0, {}},
-    {"trunks",           "",    ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 1.0, 8.0, {}},
+    {"height",           "mm",  ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit | kFieldReadWrite, std::numeric_limits<f32>::min()*1000.0, std::numeric_limits<f32>::max(), {}},
+    {"trunks",           "",    ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 1.0, UINT32_MAX, {}},
     {"spread",           "%",   ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit | kFieldReadWrite, 0.0, 100.0, {}},
     {"conifer shape",    "%",   ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit | kFieldReadWrite, 0.0, 100.0, {}},
     {"branching",        "%",   ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit | kFieldReadWrite, 0.0, 100.0, {}},
     {"crookedness",      "%",   ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit | kFieldReadWrite, 0.0, 100.0, {}},
     {"trunk thickness",  "%",   ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit | kFieldReadWrite, 0.0, 100.0, {}},
-    {"seed",             "",    ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 0.0, 99999.0, {}},
+    {"seed",             "",    ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 0.0, UINT32_MAX, {}},
     {"growth",           "%",   ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit | kFieldReadWrite, 0.0, 100.0, {}},
     {"day of year",      "",    ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldIsInteger | kFieldReadWrite, 1.0, 365.0, {}},
     {"twig thickness",   "%",   ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit | kFieldReadWrite, 0.0, 100.0, {}},
@@ -219,11 +223,12 @@ constexpr NativeParamSpec kRenderParams[] = {
     {"realtime during navigation", "", ValueKind::Boolean, kFieldNone, 0.0, 0.0, {}},
     {"environment",                "", ValueKind::Enum,    kFieldNone, 0.0, 0.0, kEnvironments},
     {"environment image",          "", ValueKind::String,  kFieldNone, 0.0, 0.0, {}},
+    {"fov", "deg", ValueKind::Number, kFieldHasMin | kFieldHasMax | kFieldHasUnit, kMinFovDeg, kMaxFovDeg, {}},
 };
 constexpr NativeParamSpec kInfiniteParams[] = {
-    {"intensity",     "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"temperature K", "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
-    {"angular size",  "", ValueKind::Number, kFieldNone, 0.0, 0.0, {}},
+    {"intensity",     "", ValueKind::Number, kFieldHasMin | kFieldHasMax, 0.0, maxLightPercent, {}},
+    {"temperature K", "", ValueKind::Number, kFieldHasMin | kFieldHasMax, 1000.0, 40000.0, {}},
+    {"angular size",  "", ValueKind::Number, kFieldHasMin | kFieldHasMax, 0.0, 180.0, {}},
 };
 
 struct TypeCatalogEntry {
@@ -320,12 +325,10 @@ bool isValidUtf16WellFormed(std::span<const u16> utf16) {
 
 bool validateNativeNameUtf8(SV utf8) {
     if (utf8.find('\0') != SV::npos) return false;
-    const auto units = utf16LengthUtf8(utf8);
-    return units.has_value() && *units <= kMaxNativeNameUtf16;
+    return utf16LengthUtf8(utf8).has_value();
 }
 
 bool validateNativeNameUtf16(std::span<const u16> utf16) {
-    if (utf16.size() > kMaxNativeNameUtf16) return false;
     for (u16 unit : utf16) {
         if (unit == 0u) return false;
     }
@@ -333,16 +336,11 @@ bool validateNativeNameUtf16(std::span<const u16> utf16) {
 }
 
 bool validateFieldIdUtf8(SV utf8) {
-    if (utf8.empty() || author_rules::isForbiddenPropertyKey(utf8)) return false;
-    for (char c : utf8) {
-        if (static_cast<u8>(c) < 0x20u) return false;
-    }
-    const auto units = utf16LengthUtf8(utf8);
-    return units.has_value() && *units >= 1u && *units <= kMaxFieldNameUtf16;
+    return author_rules::isValidFieldName(utf8);
 }
 
 bool validateFieldIdUtf16(std::span<const u16> utf16) {
-    if (utf16.empty() || utf16.size() > kMaxFieldNameUtf16) return false;
+    if (utf16.empty()) return false;
     for (u16 unit : utf16) {
         if (unit < 0x20u) return false;
     }
@@ -359,12 +357,11 @@ bool validateFieldIdUtf16(std::span<const u16> utf16) {
 }
 
 bool validateParamStringUtf8(SV utf8) {
-    const auto units = utf16LengthUtf8(utf8);
-    return units.has_value() && *units <= kMaxParamStringUtf16;
+    return utf16LengthUtf8(utf8).has_value();
 }
 
 bool validateParamStringUtf16(std::span<const u16> utf16) {
-    return utf16.size() <= kMaxParamStringUtf16 && isValidUtf16WellFormed(utf16);
+    return isValidUtf16WellFormed(utf16);
 }
 
 bool isKnownNativeType(SV typeName) {
@@ -478,7 +475,7 @@ FieldStatus validateNumericValue(bool hasMin, f64 minVal, bool hasMax, f64 maxVa
 
 FieldStatus validateWriteBatch(std::span<const FieldWriteCheckRow> rows, u32& outFailedIndex) {
     outFailedIndex = 0u;
-    if (rows.empty() || rows.size() > kMaxBatchRequests) return FieldStatus::BatchLimitExceeded;
+    if (rows.empty()) return FieldStatus::BatchLimitExceeded;
     for (size_t i = 0u; i < rows.size(); ++i) {
         const FieldWriteCheckRow& r = rows[i];
         const u32 f = r.flags;
@@ -522,11 +519,6 @@ FieldStatus validateWriteBatch(std::span<const FieldWriteCheckRow> rows, u32& ou
     return FieldStatus::Ok;
 }
 
-FieldStatus validateResponse(size_t bytes, size_t values, size_t depth) {
-    if (values > kMaxResponseValues || depth > kMaxResponseDepth) return FieldStatus::ResponseStructure;
-    return bytes > kMaxResponseBytes ? FieldStatus::ResponseBytes : FieldStatus::Ok;
-}
-
 const char* statusErrorCode(FieldStatus status) {
     switch (status) {
     case FieldStatus::Ok:                 return nullptr;
@@ -538,8 +530,6 @@ const char* statusErrorCode(FieldStatus status) {
     case FieldStatus::ReadOnlyField:
     case FieldStatus::ReadOnlyAnimated:   return "UNSUPPORTED";
     case FieldStatus::ValueUnavailable:   return "NOT_READY";
-    case FieldStatus::ResponseStructure:
-    case FieldStatus::ResponseBytes:      return "LIMIT_EXCEEDED";
     default:                              return "INVALID_ARGUMENT";
     }
 }
@@ -564,8 +554,6 @@ const char* statusErrorMessage(FieldStatus status) {
     case FieldStatus::InvalidEnum:        return "Invalid parameter choice";
     case FieldStatus::InvalidParamString: return "Invalid parameter string";
     case FieldStatus::BatchLimitExceeded: return "Invalid field write batch";
-    case FieldStatus::ResponseStructure:  return "Field response exceeds structural budget";
-    case FieldStatus::ResponseBytes:      return "Field response exceeds byte budget";
     }
     return "Invalid field write item";
 }

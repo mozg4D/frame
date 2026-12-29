@@ -20,7 +20,7 @@ try{
   phase='suite';
   const liveApi={ready:Promise.resolve(),listTools:()=>api.listTools(),call:(name,args)=>api.call(name,args)};
   if(!process.argv.includes('--legacy-only'))report.shared=await runSharedContractSuite(liveApi,{
-    filter:option('filter',''),schemaChecks:!process.argv.includes('--no-schema'),nativeExtensions:true,
+    filter:option('filter',''),schemaChecks:!process.argv.includes('--no-schema'),nativeExtensions:true,managedPrograms:desktop,
     beforeCase:async nextCase=>{
       if(api.healthy())return;
       report.processRestarts.push({beforeCase:nextCase,previousExit:await api.close()});

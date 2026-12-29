@@ -2,6 +2,8 @@
 
 #include "core/utf8_path.hpp"
 #include "editor/frame_ai_bridge.hpp"
+#include "editor/frame_ai_json.hpp"
+#include "editor/author_contract.hpp"
 #include "io/hash_codec.hpp"
 
 #include <dwmapi.h>
@@ -23,6 +25,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <span>
 #include <sstream>
 #include <unordered_set>
 
@@ -53,202 +56,8 @@ std::string wideToUtf8(std::wstring_view w) {
     return out;
 }
 
-std::string jsonEsc(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2u);
-    out.push_back('"');
-    for (char c : s) {
-        switch (c) {
-        case '"':  out += "\\\""; break;
-        case '\\': out += "\\\\"; break;
-        case '\n': out += "\\n";  break;
-        case '\r': out += "\\r";  break;
-        case '\t': out += "\\t";  break;
-        default:
-            if (static_cast<unsigned char>(c) < 0x20u) {
-                char buf[8];
-                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
-                out += buf;
-            } else {
-                out.push_back(c);
-            }
-            break;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
-// Lightweight top-level JSON string/number/object extractor for WebView2 messages.
-struct SimpleJson {
-    enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
-    bool        bVal = false;
-    double      nVal = 0.0;
-    std::string sVal;
-    std::string rawSlice;
-    std::vector<std::pair<std::string, SimpleJson>> obj;
-    std::vector<SimpleJson> arr;
-
-    const SimpleJson* get(std::string_view key) const {
-        if (kind != Kind::Object) return nullptr;
-        for (const auto& [k, v] : obj) {
-            if (k == key) return &v;
-        }
-        return nullptr;
-    }
-};
-
-bool parseSimpleJson(std::string_view src, SimpleJson& out) {
-    size_t p = 0;
-    auto skipWs = [&]() {
-        while (p < src.size() && (src[p] == ' ' || src[p] == '\t' || src[p] == '\r' || src[p] == '\n')) ++p;
-    };
-    auto parseStr = [&](std::string& dst) -> bool {
-        if (p >= src.size() || src[p] != '"') return false;
-        ++p;
-        dst.clear();
-        while (p < src.size()) {
-            const char c = src[p++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (p >= src.size()) return false;
-                const char e = src[p++];
-                switch (e) {
-                case '"':  dst.push_back('"');  break;
-                case '\\': dst.push_back('\\'); break;
-                case '/':  dst.push_back('/');  break;
-                case 'b':  dst.push_back('\b'); break;
-                case 'f':  dst.push_back('\f'); break;
-                case 'n':  dst.push_back('\n'); break;
-                case 'r':  dst.push_back('\r'); break;
-                case 't':  dst.push_back('\t'); break;
-                case 'u': {
-                    const auto readUnit = [&](unsigned& code) {
-                        if (p + 4 > src.size()) return false;
-                        for (int k = 0; k < 4; ++k) {
-                            const char h = src[p++];
-                            code <<= 4;
-                            if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
-                            else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(10 + h - 'a');
-                            else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(10 + h - 'A');
-                            else return false;
-                        }
-                        return true;
-                    };
-                    unsigned code = 0;
-                    if (!readUnit(code)) return false;
-                    if (code >= 0xD800 && code <= 0xDFFF) {
-                        if (code >= 0xDC00 || src.substr(p, 2) != "\\u") return false;
-                        p += 2;
-                        unsigned low = 0;
-                        if (!readUnit(low) || low < 0xDC00 || low > 0xDFFF) return false;
-                        code = 0x10000 + ((code - 0xD800) << 10) + low - 0xDC00;
-                        dst.push_back(static_cast<char>(0xF0 | (code >> 18)));
-                        dst.push_back(static_cast<char>(0x80 | ((code >> 12) & 63)));
-                        dst.push_back(static_cast<char>(0x80 | ((code >> 6) & 63)));
-                        dst.push_back(static_cast<char>(0x80 | (code & 63)));
-                    } else if (code < 0x80u) dst.push_back(static_cast<char>(code));
-                    else if (code < 0x800u) {
-                        dst.push_back(static_cast<char>(0xC0u | (code >> 6)));
-                        dst.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
-                    } else {
-                        dst.push_back(static_cast<char>(0xE0u | (code >> 12)));
-                        dst.push_back(static_cast<char>(0x80u | ((code >> 6) & 0x3Fu)));
-                        dst.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
-                    }
-                    break;
-                }
-                default: return false;
-                }
-            } else {
-                dst.push_back(c);
-            }
-        }
-        return false;
-    };
-    auto parseVal = [&](auto& self, SimpleJson& v, int depth) -> bool {
-        if (depth > 64) return false;
-        skipWs();
-        if (p >= src.size()) return false;
-        const size_t startPos = p;
-        const char c = src[p];
-        if (c == '"') {
-            v.kind = SimpleJson::Kind::String;
-            if (!parseStr(v.sVal)) return false;
-            v.rawSlice = std::string(src.substr(startPos, p - startPos));
-            return true;
-        }
-        if (c == '{') {
-            ++p;
-            v.kind = SimpleJson::Kind::Object;
-            skipWs();
-            if (p < src.size() && src[p] == '}') {
-                ++p;
-                v.rawSlice = std::string(src.substr(startPos, p - startPos));
-                return true;
-            }
-            while (p < src.size()) {
-                skipWs();
-                std::string k;
-                if (!parseStr(k)) return false;
-                skipWs();
-                if (p >= src.size() || src[p] != ':') return false;
-                ++p;
-                SimpleJson child{};
-                if (!self(self, child, depth + 1)) return false;
-                v.obj.emplace_back(std::move(k), std::move(child));
-                skipWs();
-                if (p < src.size() && src[p] == ',') { ++p; continue; }
-                if (p < src.size() && src[p] == '}') {
-                    ++p;
-                    v.rawSlice = std::string(src.substr(startPos, p - startPos));
-                    return true;
-                }
-                return false;
-            }
-            return false;
-        }
-        if (c == '[') {
-            ++p;
-            v.kind = SimpleJson::Kind::Array;
-            skipWs();
-            if (p < src.size() && src[p] == ']') {
-                ++p;
-                v.rawSlice = std::string(src.substr(startPos, p - startPos));
-                return true;
-            }
-            while (p < src.size()) {
-                SimpleJson child{};
-                if (!self(self, child, depth + 1)) return false;
-                v.arr.push_back(std::move(child));
-                skipWs();
-                if (p < src.size() && src[p] == ',') { ++p; continue; }
-                if (p < src.size() && src[p] == ']') {
-                    ++p;
-                    v.rawSlice = std::string(src.substr(startPos, p - startPos));
-                    return true;
-                }
-                return false;
-            }
-            return false;
-        }
-        if (src.substr(p, 4) == "true")  { p += 4; v.kind = SimpleJson::Kind::Bool; v.bVal = true;  v.rawSlice = "true";  return true; }
-        if (src.substr(p, 5) == "false") { p += 5; v.kind = SimpleJson::Kind::Bool; v.bVal = false; v.rawSlice = "false"; return true; }
-        if (src.substr(p, 4) == "null")  { p += 4; v.kind = SimpleJson::Kind::Null; v.rawSlice = "null"; return true; }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            const auto [end, ec] = std::from_chars(src.data()+p, src.data()+src.size(), v.nVal);
-            if (ec != std::errc{} || !std::isfinite(v.nVal)) return false;
-            p = static_cast<size_t>(end - src.data());
-            v.kind = SimpleJson::Kind::Number;
-            v.rawSlice = std::string(src.substr(startPos, p - startPos));
-            return true;
-        }
-        return false;
-    };
-    if (!parseVal(parseVal, out, 0)) return false;
-    skipWs();
-    return p == src.size();
-}
+using hash::FrameValue;
+using unicode::jsonEscape;
 
 bool recordIsReadySceneControl(const AuthorRecord& r, bool& outIsAnyProgram) {
     if (r.kind != "opaque" || r.format != "frame.scene-control") return false;
@@ -421,7 +230,7 @@ input[type="range"]{padding:0;background:transparent;border:0;accent-color:#8fb8
 // Canonical Frame Scene Control HTML/JS Shell served at https://frame-control.local/index.html.
 // Mirrors index.html FrameSceneControl + createSceneProgramPlans + createSceneProgramRuntime
 // with bidirectional postMessage bridge to native CommandBus (window.frameAI / ctx.api / ctx.call).
-static constexpr std::string_view kSceneControlShellChunks[] = {
+static constexpr std::string_view kShellStart[] = {
 R"FRAME_SC_1(<!doctype html>
 <html lang="en">
 <head>
@@ -525,36 +334,7 @@ window.frameAI = Object.freeze({
   listTools: nativeListTools
 });
 
-function frameValueKey(input) {
-  const parts = [], active = new Set();
-  const number = v => 'n' + (Object.is(v, -0) ? '-0' : v) + ';';
-  function visit(v, depth) {
-    if (depth > 128) throw Error('Value key depth limit');
-    if (v === null) { parts.push('z'); return; }
-    const type = typeof v;
-    if (type === 'undefined') { parts.push('u'); return; }
-    if (type === 'boolean') { parts.push(v ? 't' : 'f'); return; }
-    if (type === 'number') { parts.push(number(v)); return; }
-    if (type === 'string') { parts.push('s' + v.length + ':' + v); return; }
-    if (type !== 'object' || active.has(v)) throw Error('Invalid value key');
-    active.add(v);
-    if (Array.isArray(v)) {
-      parts.push('a' + v.length + '[');
-      for (let i = 0; i < v.length; i++) visit(v[i], depth + 1);
-      parts.push(']');
-    } else {
-      const keys = Object.keys(v).sort();
-      parts.push('o' + keys.length + '{');
-      for (const k of keys) { parts.push('k' + k.length + ':' + k); visit(v[k], depth + 1); }
-      parts.push('}');
-    }
-    active.delete(v);
-  }
-  visit(input, 0);
-  return parts.join('');
-}
-
-// Panel & Multi-Surface host (100% parity with index.html FrameSceneControl)
+// Panel and multi-surface integration with native windows.
 const emptyEl = document.getElementById('frame-control-empty');
 const contentEl = document.getElementById('frame-control-content');
 const declEl = document.getElementById('frame-control-decl');
@@ -563,111 +343,18 @@ let hostMetrics = { width: 1280, height: 720, fullscreen: false, defaultWindowVi
 const pendingFullscreenReqs = new Map();
 
 const FrameSceneControl = (() => {
-  const MODES = ['auto', 'overlay', 'window'];
-  const ANCHORS = ['top-left', 'top-center', 'top-right', 'center-left', 'center', 'center-right', 'bottom-left', 'bottom-center', 'bottom-right', 'stretch'];
-  const ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/, BG_BAD = /[;{}<>]/;
-  const entries = new Map(), defaultMounted = new Map();
-  let seq = 0, navigationOwners = 0, defaultMode = 'auto', defaultOverlayOpen = false, defaultOverlayWin = null, defaultOverlaySlotReady = false;
-  function defaultConfigDefaults() {
-    return { anchor: 'top-left', x: 16, y: 16, right: null, bottom: null, width: 360, height: 480, minWidth: null, minHeight: null, maxWidth: null, maxHeight: null, zIndex: 50, visible: true, title: 'Scene Control | Frame', resizable: true, background: '#202020' };
-  }
-  let defaultConfig = defaultConfigDefaults();
+  const {entries,makeDefaultConfig,validateOpts,computeOverlayRect,surfaceSnapshot,register,list}=createControlSurfaces({
+    open,focus,close,update,remove,snapshotOf,attach(entry) {
+      if (entry.mode === 'auto') {
+        if (effectiveDefaultOverlay()) defaultOverlayOpen = true;
+        syncDefault();
+      } else syncEntry(entry);
+    }
+  });
+  const defaultMounted = new Map();
+  let navigationOwners = 0, defaultMode = 'auto', defaultOverlayOpen = false, defaultOverlayWin = null, defaultOverlaySlotReady = false;
+  let defaultConfig = makeDefaultConfig();
   const report = err => console.error('Scene Control panel failed', err);
-
-  function validateOpts(raw, isPatch = false) {
-    if (raw === undefined || raw === null) return {};
-    if (typeof raw !== 'object' || Array.isArray(raw)) throw TypeError('Scene Control surface options must be an object');
-    const out = {};
-    if ('id' in raw && raw.id !== undefined) {
-      if (isPatch) throw TypeError('Surface id cannot be changed');
-      if (typeof raw.id !== 'string' || !ID_RE.test(raw.id)) throw TypeError('Invalid Scene Control surface id');
-      out.id = raw.id;
-    }
-    if ('defaultNavigation' in raw && raw.defaultNavigation !== undefined) {
-      if (typeof raw.defaultNavigation !== 'boolean') throw TypeError('defaultNavigation must be a boolean');
-      out.defaultNavigation = raw.defaultNavigation;
-    }
-    if ('mode' in raw && raw.mode !== undefined) {
-      if (!MODES.includes(raw.mode)) throw TypeError('mode must be auto, overlay or window');
-      out.mode = raw.mode;
-    }
-    if ('anchor' in raw && raw.anchor !== undefined) {
-      if (!ANCHORS.includes(raw.anchor)) throw TypeError('Invalid surface anchor: ' + raw.anchor);
-      out.anchor = raw.anchor;
-    }
-    for (const k of ['x', 'y', 'right', 'bottom']) {
-      if (k in raw && raw[k] !== undefined) {
-        if (raw[k] === null) out[k] = null;
-        else if (typeof raw[k] === 'number' && Number.isFinite(raw[k])) out[k] = raw[k];
-        else throw TypeError(k + ' must be a finite number');
-      }
-    }
-    for (const k of ['width', 'height']) {
-      if (k in raw && raw[k] !== undefined) {
-        if (raw[k] === null || raw[k] === 'auto') out[k] = 'auto';
-        else if (typeof raw[k] === 'number' && Number.isFinite(raw[k]) && raw[k] >= 1) out[k] = raw[k];
-        else throw TypeError(k + ' must be "auto" or a positive finite number');
-      }
-    }
-    for (const k of ['minWidth', 'minHeight', 'maxWidth', 'maxHeight']) {
-      if (k in raw && raw[k] !== undefined) {
-        if (raw[k] === null) out[k] = null;
-        else if (typeof raw[k] === 'number' && Number.isFinite(raw[k]) && raw[k] >= 1) out[k] = raw[k];
-        else throw TypeError(k + ' must be a positive finite number');
-      }
-    }
-    if ('zIndex' in raw && raw.zIndex !== undefined) {
-      if (raw.zIndex === null) out.zIndex = null;
-      else if (typeof raw.zIndex === 'number' && Number.isInteger(raw.zIndex) && raw.zIndex >= -1000 && raw.zIndex <= 10000) out.zIndex = raw.zIndex;
-      else throw TypeError('zIndex must be an integer between -1000 and 10000');
-    }
-    if ('visible' in raw && raw.visible !== undefined) {
-      if (typeof raw.visible !== 'boolean') throw TypeError('visible must be a boolean');
-      out.visible = raw.visible;
-    }
-    if ('resizable' in raw && raw.resizable !== undefined) {
-      if (typeof raw.resizable !== 'boolean') throw TypeError('resizable must be a boolean');
-      out.resizable = raw.resizable;
-    }
-    if ('title' in raw && raw.title !== undefined) {
-      if (typeof raw.title !== 'string' || raw.title.length > 128) throw TypeError('title must be a string up to 128 characters');
-      out.title = raw.title;
-    }
-    if ('background' in raw && raw.background !== undefined) {
-      if (typeof raw.background !== 'string' || raw.background.length > 64 || BG_BAD.test(raw.background)) throw TypeError('Invalid background color');
-      out.background = raw.background;
-    }
-    return out;
-  }
-
-  function computeOverlayRect(cfg, vpW, vpH, autoW, autoH) {
-    const anchor = cfg.anchor || 'top-left';
-    const hasX = typeof cfg.x === 'number', hasY = typeof cfg.y === 'number', hasR = typeof cfg.right === 'number', hasB = typeof cfg.bottom === 'number';
-    const xOff = hasX ? cfg.x : 0, yOff = hasY ? cfg.y : 0;
-    let w;
-    if (anchor === 'stretch' || (cfg.width === 'auto' && hasX && hasR)) w = Math.max(1, vpW - xOff - (hasR ? cfg.right : 0));
-    else w = cfg.width === 'auto' ? Math.max(1, autoW || 240) : cfg.width;
-    if (typeof cfg.minWidth === 'number') w = Math.max(w, cfg.minWidth);
-    if (typeof cfg.maxWidth === 'number') w = Math.min(w, cfg.maxWidth);
-    w = Math.max(1, Math.min(w, Math.max(1, vpW)));
-    let h;
-    if (anchor === 'stretch' || (cfg.height === 'auto' && hasY && hasB)) h = Math.max(1, vpH - yOff - (hasB ? cfg.bottom : 0));
-    else h = cfg.height === 'auto' ? Math.max(1, autoH || 120) : cfg.height;
-    if (typeof cfg.minHeight === 'number') h = Math.max(h, cfg.minHeight);
-    if (typeof cfg.maxHeight === 'number') h = Math.min(h, cfg.maxHeight);
-    h = Math.max(1, Math.min(h, Math.max(1, vpH)));
-    let left;
-    if (anchor.endsWith('-right')) left = vpW - w - (hasR ? cfg.right : xOff);
-    else if (anchor === 'center' || anchor.endsWith('-center')) left = Math.round((vpW - w) / 2) + xOff;
-    else left = xOff;
-    let top;
-    if (anchor.startsWith('bottom-')) top = vpH - h - (hasB ? cfg.bottom : yOff);
-    else if (anchor === 'center' || anchor.startsWith('center-')) top = Math.round((vpH - h) / 2) + yOff;
-    else top = yOff;
-    left = Math.max(0, Math.min(left, Math.max(0, vpW - w)));
-    top = Math.max(0, Math.min(top, Math.max(0, vpH - h)));
-    return { x: Math.round(left), y: Math.round(top), width: Math.round(w), height: Math.round(h) };
-  }
 )FRAME_SC_1",
 R"FRAME_SC_1B(
   function serializeSurfaceCfg(id, cfg, order, modeOverride) {
@@ -743,15 +430,7 @@ R"FRAME_SC_1B(
     const isOpen = entry.mode === 'auto'
       ? (effectiveDefaultOverlay() ? (defaultOverlayOpen && defaultConfig.visible !== false) : !!hostMetrics.defaultWindowVisible)
       : (entry.mode === 'overlay' ? (!!entry.opened && entry.visible) : (!!entry.opened && !entry.closedByUser && entry.visible));
-    return {
-      id: entry.id, mode: entry.mode, resolvedMode: rMode, open: isOpen, visible: entry.visible,
-      anchor: entry.anchor, x: entry.x, y: entry.y, right: entry.right, bottom: entry.bottom,
-      width: entry.width, height: entry.height,
-      minWidth: entry.minWidth, minHeight: entry.minHeight, maxWidth: entry.maxWidth, maxHeight: entry.maxHeight,
-      zIndex: entry.zIndex ?? (50 + entry.order), title: entry.title, resizable: entry.resizable,
-      background: entry.background, defaultNavigation: entry.defaultNavigation,
-      computedRect: rect
-    };
+    return surfaceSnapshot(entry, rMode, isOpen, rect);
   }
 
   function renderDeclarative() {
@@ -1053,9 +732,7 @@ R"FRAME_SC_1D(
     const p = validateOpts(patch, true);
     const prevEffectiveOverlay = effectiveDefaultOverlay();
     if (p.mode !== undefined) defaultMode = p.mode;
-    for (const k of ['anchor', 'x', 'y', 'right', 'bottom', 'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight', 'zIndex', 'visible', 'title', 'resizable', 'background']) {
-      if (k in p) defaultConfig[k] = p[k];
-    }
+    for (const k of Object.keys(p)) if (Object.hasOwn(defaultConfig, k)) defaultConfig[k] = p[k];
     const nowOverlay = effectiveDefaultOverlay();
     if (nowOverlay !== prevEffectiveOverlay) {
       clearDefault();
@@ -1080,9 +757,7 @@ R"FRAME_SC_1D(
     if (!entry) throw Error('Unknown Scene Control surface: ' + id);
     const p = validateOpts(patch, true);
     const prevMode = entry.mode;
-    for (const k of ['mode', 'anchor', 'x', 'y', 'right', 'bottom', 'width', 'height', 'minWidth', 'minHeight', 'maxWidth', 'maxHeight', 'zIndex', 'visible', 'title', 'resizable', 'background', 'defaultNavigation']) {
-      if (k in p) entry[k] = p[k];
-    }
+    Object.assign(entry, p);
     if ('defaultNavigation' in p || 'visible' in p) {
       const slot = entry.slot || defaultMounted.get(entry) || null;
       const canOwnNav = entry.mode === 'overlay' || (entry.mode === 'auto' && effectiveDefaultOverlay());
@@ -1114,57 +789,6 @@ R"FRAME_SC_1D(
     return true;
   }
 
-  function register(mount, options = {}) {
-    if (typeof mount !== 'function') throw TypeError('Scene Control register expects a function receiving {window,document,root,host}.');
-    const opts = validateOpts(options, false);
-    const id = opts.id || ('surface-' + (++seq));
-    if (entries.has(id)) throw Error('Scene Control surface id already exists: ' + id);
-    const order = ++seq;
-    const entry = {
-      id, order, mount,
-      mode: opts.mode || 'auto',
-      anchor: opts.anchor || 'top-left',
-      x: opts.x ?? null, y: opts.y ?? null, right: opts.right ?? null, bottom: opts.bottom ?? null,
-      width: opts.width ?? 'auto', height: opts.height ?? 'auto',
-      minWidth: opts.minWidth ?? null, minHeight: opts.minHeight ?? null, maxWidth: opts.maxWidth ?? null, maxHeight: opts.maxHeight ?? null,
-      zIndex: opts.zIndex ?? null,
-      visible: opts.visible !== undefined ? opts.visible : true,
-      title: opts.title || 'Scene Control | Frame',
-      resizable: opts.resizable !== undefined ? opts.resizable : true,
-      background: opts.background || '#202020',
-      defaultNavigation: opts.defaultNavigation !== undefined ? opts.defaultNavigation : true,
-      win: null, slot: null, observer: null, opened: false, closedByUser: false, autoW: 0, autoH: 0, handle: null
-    };
-    let live = true;
-    const unregister = () => { if (!live) return; live = false; remove(id); };
-    const handle = Object.assign(unregister, {
-      id,
-      update: patch => update(id, patch),
-      open: () => open(id),
-      focus: () => focus(id),
-      close: () => close(id),
-      show: () => update(id, { visible: true }),
-      hide: () => update(id, { visible: false }),
-      inspect: () => entries.has(id) ? snapshotOf(entry) : null,
-      dispose: unregister
-    });
-    entry.handle = handle;
-    entries.set(id, entry);
-    if (entry.mode === 'auto') {
-      if (effectiveDefaultOverlay()) defaultOverlayOpen = true;
-      syncDefault();
-    } else {
-      syncEntry(entry);
-    }
-    return handle;
-  }
-
-  function list() {
-    const out = [];
-    for (const e of entries.values()) out.push(snapshotOf(e));
-    return out;
-  }
-
   function inspect(id) {
     if (id !== undefined && id !== null) {
       const e = entries.get(id);
@@ -1192,7 +816,7 @@ R"FRAME_SC_1D(
     if (defaultOverlayWin) { post({ type: 'surfaceDestroy', id: '__default__' }); defaultOverlayWin = null; defaultOverlaySlotReady = false; }
     defaultOverlayOpen = false;
     defaultMode = 'auto';
-    defaultConfig = defaultConfigDefaults();
+    defaultConfig = makeDefaultConfig();
     syncDefault();
   }
 
@@ -1262,581 +886,45 @@ const portableCore = {
 };
 window.frameCore = portableCore;
 
-// Plan parser matching index.html createSceneProgramPlans
-const plans = (() => {
-  const format = 'frame.scene-control', ident = /^[a-f0-9]{32}$/, aliasRe = /^[A-Za-z_$][\w$.-]{0,127}$/, ctxRe = /^(main|worker:[A-Za-z0-9_.-]{1,64})$/;
-  let cached = null, versions = new Map();
-  const err = (code, msg) => { throw Object.assign(new Error(msg), { code }); };
-  const shape = (v, keys) => { if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => !keys.includes(k))) err('INVALID_DESCRIPTOR', 'Unexpected program descriptor properties'); };
-  function read() {
-    if (cached) return cached;
-    if (!docState.ready) return [];
-    const recordsByOwner = new Map();
-    recordsByOwner.set('scene', new Map((docState.rootAuthorData?.records || []).map(r => [r.id, r])));
-    for (const [ownerHash, env] of Object.entries(docState.objectAuthorData || {})) {
-      recordsByOwner.set(ownerHash, new Map((env?.records || []).map(r => [r.id, r])));
-    }
-    const objsByHash = new Map();
-    for (const o of docState.objects || []) {
-      if (!objsByHash.has(o.hash)) objsByHash.set(o.hash, []);
-      objsByHash.get(o.hash).push(o);
-    }
-    const used = new Set();
-    function record(ref) {
-      if (!ref || ref.kind !== 'record' || ref.unresolved) err('MISSING_SOURCE', 'A resolved typed record reference is required');
-      const m = recordsByOwner.get(ref.owner);
-      const r = m?.get(ref.id);
-      if (!r) err('MISSING_SOURCE', 'Referenced author record is missing');
-      return r;
-    }
-    function source(ref) {
-      const r = record(ref);
-      if (r.kind !== 'source' || r.payload?.language !== 'javascript') err('INVALID_SOURCE', 'A JavaScript source record is required');
-      const key = ref.owner + ':' + ref.id, old = versions.get(key);
-      used.add(key);
-      if (!old || old.revision !== r.revision || old.text !== r.payload.text) {
-        versions.set(key, { revision: r.revision, text: r.payload.text, token: crypto.randomUUID() });
-      }
-      return { owner: ref.owner, id: ref.id, revision: r.revision, name: r.name, text: r.payload.text, signature: versions.get(key).token };
-    }
-    function refAt(r, idx) {
-      if (!Number.isSafeInteger(idx) || idx < 0 || idx >= (r.refs || []).length) err('INVALID_DESCRIPTOR', 'Program reference index is out of range');
-      return r.refs[idx];
-    }
-    function binding(ref) {
-      if (ref?.kind === 'record') {
-        const b = record(ref);
-        if (b.kind !== 'binding') err('INVALID_BINDING', 'Binding alias must reference an object, field or binding record');
-        ref = refAt(b, b.payload.target);
-      }
-      if (!['object', 'field'].includes(ref?.kind)) err('INVALID_BINDING', 'Binding alias requires a typed object or field reference');
-      return { ...ref };
-    }
-    function table(v, resolve) {
-      if (v === undefined) return {};
-      if (!v || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).length > 128) err('INVALID_DESCRIPTOR', 'Program alias table is invalid');
-      return Object.fromEntries(Object.entries(v).map(([name, index]) => {
-        if (!aliasRe.test(name) || ['__proto__', 'prototype', 'constructor'].includes(name)) err('INVALID_DESCRIPTOR', 'Invalid program alias');
-        return [name, resolve(index)];
-      }));
-    }
-    const list = [];
-    function visit(ownerNs, recs, ownerObj = null) {
-      for (const r of recs || []) {
-        if (r.kind !== 'opaque' || r.payload?.format !== format) continue;
-        const plan = { owner: ownerNs, id: r.id, name: r.name, revision: r.revision, availability: 'available', signature: '', source: null, imports: {}, bindings: {}, params: {}, context: 'main', start: 'manual' };
-        try {
-          if (r.payload.version !== 1) err('UNSUPPORTED_VERSION', 'Unsupported Scene Control descriptor version');
-          const d = r.payload.data;
-          shape(d, ['source', 'context', 'start', 'imports', 'bindings', 'params']);
-          const selectedContext = d.context === undefined ? 'main' : d.context;
-          if (typeof selectedContext !== 'string' || !ctxRe.test(selectedContext) || (d.start !== undefined && !['manual', 'ready'].includes(d.start))) {
-            err('INVALID_DESCRIPTOR', 'Invalid program context or startup mode');
-          }
-          if (d.params !== undefined && (!d.params || typeof d.params !== 'object' || Array.isArray(d.params))) {
-            err('INVALID_DESCRIPTOR', 'Program params must be a JSON object');
-          }
-          plan.context = selectedContext;
-          plan.start = d.start || 'manual';
-          plan.source = source(refAt(r, d.source));
-          plan.imports = table(d.imports, i => source(refAt(r, i)));
-          plan.bindings = table(d.bindings, i => binding(refAt(r, i)));
-          plan.params = d.params || {};
-          plan.signature = frameValueKey([r.id, r.revision, r.refs, d, plan.bindings, plan.source.signature, Object.entries(plan.imports).map(([k, v]) => [k, v.signature])]);
-          if (ownerNs !== 'scene' && ownerObj?.enabled === false) {
-            plan.availability = 'disabled';
-            plan.error = { code: 'OWNER_DISABLED', message: 'The program owner is disabled' };
-          }
-        } catch (e) {
-          plan.availability = 'unavailable';
-          plan.error = { code: e.code || 'INVALID_DESCRIPTOR', message: e.message };
-          plan.signature = frameValueKey([r.id, r.revision, r.refs, r.payload]);
-        }
-        list.push(plan);
-      }
-    }
-    visit('scene', docState.rootAuthorData?.records);
-    for (const [ownerHash, env] of Object.entries(docState.objectAuthorData || {})) {
-      if (!ident.test(ownerHash)) continue;
-      const matches = objsByHash.get(ownerHash) || [];
-      if (matches.length === 1) {
-        visit(ownerHash, env?.records, matches[0]);
-      } else {
-        const isAmb = matches.length > 1;
-        for (const r of env?.records || []) {
-          if (r.kind !== 'opaque' || r.payload?.format !== format) continue;
-          list.push({
-            owner: ownerHash, id: r.id, name: r.name, revision: r.revision,
-            availability: 'unavailable',
-            signature: (isAmb ? 'ambiguous:' : 'missing:') + r.id,
-            error: isAmb
-              ? { code: 'AMBIGUOUS_OWNER', message: 'Program owner is not unique' }
-              : { code: 'MISSING_OWNER', message: 'Program owner does not exist in scene' },
-            context: 'main', start: 'manual', source: null, imports: {}, bindings: {}, params: {}
-          });
-        }
-      }
-    }
-    for (const k of versions.keys()) if (!used.has(k)) versions.delete(k);
-    cached = list;
-    return list;
-  }
-  return Object.freeze({
-    read,
-    get({ owner, id }) { return read().find(p => p.owner === owner && p.id === id) || null; },
-    invalidate({ document: resetDoc = false } = {}) { cached = null; if (resetDoc) versions = new Map(); }
-  });
-})();
-)FRAME_SC_2",
+)FRAME_SC_2"
+};
+#include "frame_programs.inc"
+static constexpr std::string_view kShellEnd[] = {
 R"FRAME_SC_3(
-// Full Scene Program Runtime (main + named Worker realms)
-const runtime = (() => {
-  const LIMITS = Object.freeze({ jobs: 128, resultBytes: 65536 });
-  const instances = new Map(), workers = new Map(), jobs = new Map();
-  let documentToken = docState.token, serial = 0, jobSerial = 0;
-  const clock = () => performance.now();
-  const makeErr = (code, msg) => Object.assign(new Error(msg), { code });
-  const problem = e => ({ code: typeof e?.code === 'string' ? e.code : 'PROGRAM_FAILED', message: String(e?.message || e).slice(0, 4096) });
-  const keyOf = p => frameValueKey([p.owner, p.id]);
-  const available = plan => plan && plan.availability === 'available';
-  const statusOf = i => ({ owner: i.owner, id: i.id, name: i.name, context: i.context, generation: i.generation, state: i.state, desired: i.desired, signature: i.signatureTag, startedAt: i.startedAt || null, updatedAt: i.updatedAt, error: i.error || null, reason: i.reason || null });
-  function publish(i, state, reason = null, err = null) {
-    i.state = state; i.reason = reason; i.error = err ? problem(err) : null; i.updatedAt = clock();
-    publishStatus();
+// Only the document, RPC and panel adapters are WebView2-specific.
+const getDocument = () => docState;
+const plans = createSceneProgramPlans({
+  getDocument, root: () => docState.rootAuthorData,
+  owners() {
+    const groups = new Map();
+    for (const o of docState.objects) {
+      let a = groups.get(o.hash);
+      if (!a) groups.set(o.hash, a = []);
+      a.push({ ...o, authorData: docState.objectAuthorData[o.hash] });
+    }
+    return groups;
   }
-  function guard(i, requireReady = true) {
-    if (!i.live || instances.get(i.key) !== i || docState.token !== i.documentToken) throw makeErr('STALE_INSTANCE', 'Scene program belongs to an inactive document or activation');
-    if (!docState.ready) { if (requireReady) throw makeErr('NOT_READY', 'Native document is temporarily unavailable'); return true; }
-    const live = plans.get({ owner: i.owner, id: i.id });
-    if (!available(live) || live.signature !== i.signature) throw makeErr('STALE_INSTANCE', 'Scene program descriptor or dependency changed');
-    return true;
-  }
-  function createRealm(host) {
-    const modules = new Map(), active = new Map();
-    const fail = (code, message) => Object.assign(new Error(message), { code });
-    const summarize = e => ({ code: typeof e?.code === 'string' ? e.code : 'PROGRAM_FAILED', message: String(e?.message || e).slice(0, 4096) });
-    function moduleFor(source) {
-      const key = frameValueKey([source.owner, source.id, source.revision, source.text]);
-      if (modules.has(key)) return modules.get(key);
-      let url;
-      const promise = Promise.resolve().then(() => {
-        url = URL.createObjectURL(new Blob([source.text], { type: 'text/javascript' }));
-        return import(url);
-      }).catch(e => { if (modules.get(key) === promise) modules.delete(key); throw e; })
-        .finally(() => { if (url) URL.revokeObjectURL(url); });
-      modules.set(key, promise);
-      return promise;
-    }
-    function assertLive(i) { if (!i.live || active.get(i.key) !== i) throw fail('STALE_INSTANCE', 'Scene program activation has stopped'); host.guard(i.key); }
-    function cleanOne(i, fn) { try { Promise.resolve(fn()).catch(e => host.diagnostic(i.key, 'cleanup', summarize(e))); } catch (e) { host.diagnostic(i.key, 'cleanup', summarize(e)); } }
-    function cleanup(i, fn) {
-      if (typeof fn !== 'function') throw fail('INVALID_CLEANUP', 'cleanup expects a function');
-      if (!i.live) { cleanOne(i, fn); return () => {}; }
-      try { assertLive(i); } catch (e) { cleanOne(i, fn); throw e; }
-      i.cleanups.add(fn);
-      return () => i.cleanups.delete(fn);
-    }
-    function contextFor(i, plan) {
-      const resources = {
-        listen(target, type, fn, options) { assertLive(i); target.addEventListener(type, fn, options); cleanup(i, () => target.removeEventListener(type, fn, options)); return fn; },
-        timeout(fn, ms, ...args) { assertLive(i); let forget = () => {}; const id = setTimeout(() => { forget(); try { assertLive(i); Promise.resolve(fn(...args)).catch(e => host.diagnostic(i.key, 'callback', summarize(e))); } catch (e) { host.diagnostic(i.key, 'callback', summarize(e)); } }, ms); forget = cleanup(i, () => clearTimeout(id)); return id; },
-        interval(fn, ms, ...args) { assertLive(i); const id = setInterval(() => { try { assertLive(i); Promise.resolve(fn(...args)).catch(e => host.diagnostic(i.key, 'callback', summarize(e))); } catch (e) { host.diagnostic(i.key, 'callback', summarize(e)); } }, ms); cleanup(i, () => clearInterval(id)); return id; },
-        animationFrame(fn) { assertLive(i); if (typeof requestAnimationFrame !== 'function') throw fail('UNAVAILABLE', 'requestAnimationFrame is unavailable'); let forget = () => {}; const id = requestAnimationFrame(t => { forget(); try { assertLive(i); Promise.resolve(fn(t)).catch(e => host.diagnostic(i.key, 'callback', summarize(e))); } catch (e) { host.diagnostic(i.key, 'callback', summarize(e)); } }); forget = cleanup(i, () => cancelAnimationFrame(id)); return id; },
-        dom(node) { assertLive(i); cleanup(i, () => node.remove()); return node; },
-        objectURL(blob) { assertLive(i); const u = URL.createObjectURL(blob); cleanup(i, () => URL.revokeObjectURL(u)); return u; }
-      };
-      const callFn = (name, args = {}) => { assertLive(i); return host.call(i.key, name, args); };
-      const listFn = () => { assertLive(i); return host.listTools(i.key); };
-      const batchFn = (calls, opts) => { assertLive(i); return host.batch ? host.batch(i.key, calls, opts) : nativeBatch(calls, opts); };
-      const apiObj = Object.freeze({ call: callFn, listTools: listFn, batch: batchFn });
-      const subscribeFn = (filterOrFn, maybeFn) => {
-        assertLive(i);
-        const fn = typeof filterOrFn === 'function' ? filterOrFn : maybeFn;
-        const filter = typeof filterOrFn === 'function' ? {} : (filterOrFn && typeof filterOrFn === 'object' ? filterOrFn : {});
-        if (typeof fn !== 'function') throw fail('INVALID_SUBSCRIPTION', 'subscribe expects a callback function');
-        const entry = { filter, fn };
-        i.subscriptions.add(entry);
-        const off = () => i.subscriptions.delete(entry);
-        cleanup(i, off);
-        return off;
-      };
-      const addHook = (bucket, fn) => {
-        assertLive(i);
-        if (typeof fn !== 'function') throw fail('INVALID_HOOK', 'lifecycle hook expects a function');
-        bucket.add(fn);
-        const off = () => bucket.delete(fn);
-        cleanup(i, off);
-        return off;
-      };
-      const lifecycle = Object.freeze({
-        onHistory: fn => addHook(i.lifecycle.onHistory, fn),
-        onBeforeSave: fn => addHook(i.lifecycle.onBeforeSave, fn),
-        onFrame: fn => addHook(i.lifecycle.onFrame, fn)
-      });
-      const ctx = {
-        owner: plan.owner, id: plan.id, name: plan.name, context: plan.context,
-        params: structuredClone(plan.params || {}), bindings: structuredClone(plan.bindings || {}),
-        signal: i.controller.signal, cleanup: fn => cleanup(i, fn), resources, subscribe: subscribeFn, lifecycle,
-        import: alias => { assertLive(i); if (!Object.hasOwn(plan.imports || {}, alias)) throw fail('UNKNOWN_IMPORT', 'Unknown internal source alias: ' + alias); return moduleFor(plan.imports[alias]); },
-        call: callFn, listTools: listFn, frame: apiObj, api: apiObj
-      };
-      if (host.getControl) {
-        ctx.control = Object.freeze({
-          register: (mount, options) => { assertLive(i); const unreg = host.getControl().register(mount, options); cleanup(i, unreg); return unreg; },
-          open: id => { assertLive(i); return host.getControl().open(id); },
-          close: id => { assertLive(i); return host.getControl().close(id); },
-          focus: id => { assertLive(i); return host.getControl().focus(id); },
-          update: (id, patch) => { assertLive(i); return host.getControl().update(id, patch); },
-          remove: id => { assertLive(i); return host.getControl().remove(id); },
-          list: () => { assertLive(i); return host.getControl().list(); },
-          inspect: id => { assertLive(i); return host.getControl().inspect(id); },
-          fullscreen: enabled => { assertLive(i); return host.getControl().fullscreen(enabled); }
-        });
-      }
-      if (host.getCore) Object.defineProperty(ctx, 'core', { enumerable: true, get() { assertLive(i); return host.getCore(i.key); } });
-      return Object.freeze(ctx);
-    }
-    async function start(key, plan) {
-      const i = { key, live: true, cleanups: new Set(), subscriptions: new Set(), lifecycle: { onHistory: new Set(), onBeforeSave: new Set(), onFrame: new Set() }, controller: new AbortController(), namespace: null, hooks: null };
-      active.set(key, i);
-      try {
-        const ns = await moduleFor(plan.source);
-        assertLive(i);
-        i.namespace = ns;
-        const hooks = typeof ns.activate === 'function' ? await ns.activate(contextFor(i, plan)) : null;
-        if (hooks !== null && hooks !== undefined && (typeof hooks !== 'object' || Array.isArray(hooks))) throw fail('INVALID_ACTIVATION', 'activate(ctx) must return an object or nothing');
-        i.hooks = hooks || {};
-        if (typeof i.hooks.dispose === 'function') cleanup(i, () => i.hooks.dispose());
-        if (typeof i.hooks.onHistory === 'function') i.lifecycle.onHistory.add(i.hooks.onHistory);
-        if (typeof i.hooks.onBeforeSave === 'function') i.lifecycle.onBeforeSave.add(i.hooks.onBeforeSave);
-        if (typeof i.hooks.onFrame === 'function') i.lifecycle.onFrame.add(i.hooks.onFrame);
-        assertLive(i);
-        return { exports: [...new Set([...Object.keys(ns).filter(k => k !== 'activate' && typeof ns[k] === 'function'), ...Object.keys(i.hooks.exports || {}).filter(k => typeof i.hooks.exports[k] === 'function')])].slice(0, 256) };)FRAME_SC_3",
-R"FRAME_SC_3B(
-      } catch (e) { stop(key); throw e; }
-    }
-    function stop(key) {
-      const i = active.get(key);
-      if (!i) return;
-      i.live = false; active.delete(key);
-      i.subscriptions.clear(); i.lifecycle.onHistory.clear(); i.lifecycle.onBeforeSave.clear(); i.lifecycle.onFrame.clear();
-      i.controller.abort();
-      for (const fn of i.cleanups) { i.cleanups.delete(fn); cleanOne(i, fn); }
-      i.hooks = null; i.namespace = null;
-    }
-    function matchesSubscription(filter, ev) {
-      if (!filter || typeof filter !== 'object') return true;
-      if (Array.isArray(filter.events) && filter.events.length && !filter.events.includes(ev.type)) return false;
-      if (filter.objects && filter.objects !== 'all') {
-        const wanted = Array.isArray(filter.objects) ? filter.objects : [filter.objects];
-        const ids = Array.isArray(ev.objects) ? ev.objects : [];
-        if (!ids.some(id => wanted.includes(id))) return false;
-      }
-      if (filter.fields && filter.fields !== 'all') {
-        const wanted = Array.isArray(filter.fields) ? filter.fields : [filter.fields];
-        const fs = Array.isArray(ev.fields) ? ev.fields : [];
-        if (!fs.some(f => wanted.includes(f?.name) || wanted.includes(f?.owner + ':' + f?.name))) return false;
-      }
-      return true;
-    }
-    async function dispatchEvent(key, payload) {
-      const targets = key ? [active.get(key)].filter(Boolean) : [...active.values()];
-      for (const i of targets) {
-        if (!i.live) continue;
-        const ev = structuredClone(payload);
-        for (const sub of [...i.subscriptions]) {
-          if (!i.live) break;
-          if (!matchesSubscription(sub.filter, ev)) continue;
-          try { await Promise.resolve(sub.fn(ev)); } catch (e) { host.diagnostic(i.key, 'subscription', summarize(e)); }
-        }
-        if (ev.type === 'history' && i.lifecycle.onHistory.size) {
-          for (const fn of [...i.lifecycle.onHistory]) {
-            if (!i.live) break;
-            try { await Promise.resolve(fn({ action: ev.history || ev.reason || 'undo', objects: ev.objects, poses: ev.poses, frame: ev.frame, playing: ev.playing, revision: ev.revision })); }
-            catch (e) { host.diagnostic(i.key, 'onHistory', summarize(e)); }
-          }
-        }
-        if (ev.type === 'frame' && i.lifecycle.onFrame.size) {
-          for (const fn of [...i.lifecycle.onFrame]) {
-            if (!i.live) break;
-            try { await Promise.resolve(fn({ frame: ev.frame, playing: ev.playing, objects: ev.objects, poses: ev.poses, revision: ev.revision })); }
-            catch (e) { host.diagnostic(i.key, 'onFrame', summarize(e)); }
-          }
-        }
-      }
-      return { delivered: targets.length };
-    }
-    async function runBeforeSave(key, detail) {
-      const targets = key ? [active.get(key)].filter(Boolean) : [...active.values()];
-      let ran = 0;
-      for (const i of targets) {
-        if (!i.live || !i.lifecycle.onBeforeSave.size) continue;
-        for (const fn of [...i.lifecycle.onBeforeSave]) {
-          if (!i.live) break;
-          ran++;
-          try {
-            await Promise.race([
-              Promise.resolve(fn(structuredClone(detail || {}))),
-              new Promise((_, rej) => setTimeout(() => rej(fail('BEFORE_SAVE_TIMEOUT', 'onBeforeSave hook exceeded 5000ms budget')), 5000))
-            ]);
-          } catch (e) { host.diagnostic(i.key, 'onBeforeSave', summarize(e)); }
-        }
-      }
-      return { ran };
-    }
-    async function invoke(key, method, args) {
-      const i = active.get(key);
-      if (!i) throw fail('NOT_RUNNING', 'Scene program is not active');
-      assertLive(i);
-      const fn = Object.hasOwn(i.hooks?.exports || {}, method) ? i.hooks.exports[method] : (method !== 'activate' && Object.hasOwn(i.namespace || {}, method) ? i.namespace[method] : null);
-      if (typeof fn !== 'function') throw fail('UNKNOWN_EXPORT', 'Unknown callable export: ' + method);
-      const val = await fn.apply(i.hooks, args || []);
-      assertLive(i);
-      return val;
-    }
-    return { start, stop, invoke, dispatchEvent, runBeforeSave, stats: () => ({ modules: modules.size, activations: active.size }) };
-  }
-  const main = createRealm({
-    guard: key => { const i = [...instances.values()].find(v => v.realmKey === key); if (!i) throw makeErr('STALE_INSTANCE', 'Activation stopped'); guard(i, false); },
-    call: (key, name, args) => { const i = [...instances.values()].find(v => v.realmKey === key); if (!i) throw makeErr('STALE_INSTANCE', 'Activation stopped'); guard(i); return nativeCall(name, args); },
-    batch: (key, calls, opts) => { const i = [...instances.values()].find(v => v.realmKey === key); if (!i) throw makeErr('STALE_INSTANCE', 'Activation stopped'); guard(i); return nativeBatch(calls, opts); },
-    listTools: () => nativeListTools(),
-    getControl: () => FrameSceneControl,
-    getCore: key => { const i = [...instances.values()].find(v => v.realmKey === key); if (!i) throw makeErr('STALE_INSTANCE', 'Activation stopped'); guard(i, false); return portableCore; },
-    diagnostic: (_key, phase, err) => console.error('Scene program diagnostic', phase, err)
-  });
-
-  function workerBootstrap(realmFactory) {
-    const requests = new Map(), alive = new Set(); let ser = 0;
-    const prob = e => ({ code: typeof e?.code === 'string' ? e.code : 'PROGRAM_FAILED', message: String(e?.message || e).slice(0, 4096) });
-    function rpc(key, type, payload) {
-      if (!alive.has(key)) return Promise.reject(Object.assign(new Error('Activation stopped'), { code: 'STALE_INSTANCE' }));
-      const id = ++ser;
-      return new Promise((resolve, reject) => { requests.set(id, { resolve, reject }); postMessage({ type, id, key, ...payload }); });
-    }
-    const realm = realmFactory({
-      guard: key => { if (!alive.has(key)) throw Object.assign(new Error('Activation stopped'), { code: 'STALE_INSTANCE' }); },
-      call: (key, name, args) => rpc(key, 'api', { name, args }),
-      batch: (key, calls, opts) => rpc(key, 'batch', { calls, opts }),
-      listTools: key => rpc(key, 'tools', {}),
-      diagnostic: (key, phase, error) => postMessage({ type: 'diagnostic', key, phase, error })
-    });
-    onmessage = ev => {
-      const m = ev.data;
-      if (m.type === 'response') { const r = requests.get(m.id); if (!r) return; requests.delete(m.id); m.error ? r.reject(Object.assign(new Error(m.error.message), { code: m.error.code })) : r.resolve(m.value); return; }
-      if (m.type !== 'request') return;
-      (async () => {
-        try {
-          let value;
-          if (m.operation === 'start') { alive.add(m.key); try { value = await realm.start(m.key, m.plan); } catch (e) { alive.delete(m.key); throw e; } }
-          else if (m.operation === 'stop') { alive.delete(m.key); realm.stop(m.key); value = { stopped: true }; }
-          else if (m.operation === 'invoke') value = await realm.invoke(m.key, m.method, m.args);
-          else if (m.operation === 'event') value = await realm.dispatchEvent(m.key || null, m.payload);
-          else if (m.operation === 'beforeSave') value = await realm.runBeforeSave(m.key || null, m.detail);
-          else throw Object.assign(new Error('Unknown Worker operation'), { code: 'INVALID_OPERATION' });
-          postMessage({ type: 'result', id: m.id, value });
-        } catch (e) { postMessage({ type: 'result', id: m.id, error: prob(e) }); }
-      })();
+});
+const shared = createSceneProgramRuntime({
+  getDocument, readPlans: plans.read, getPlan: plans.get,
+  call: nativeCall, batch: nativeBatch, listTools: nativeListTools,
+  getCore: () => portableCore, getControl: () => FrameSceneControl,
+  onEventMask: mask => post({ type: 'eventMask', mask }),
+  onStatusFlush: publishStatus
+});
+const runtime = window.framePrograms = Object.freeze({
+  ...shared,
+  status(target) {
+    const value = shared.status(target);
+    return target?.owner !== undefined ? value : {
+      ...value, available: true, runtime: 'webview2', panels: FrameSceneControl.inspect().panels
     };
   }
-  function createWorker(context) {
-    const src = frameValueKey.toString() + ';(' + workerBootstrap.toString() + ')(' + createRealm.toString() + ');';
-    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
-    const worker = new Worker(url, { type: 'module', name: context });
-    const w = { context, worker, url, requests: new Map(), serial: 0, live: true };
-    workers.set(context, w);
-    worker.onmessage = ev => {
-      if (!w.live) return;
-      const m = ev.data;
-      if (m.type === 'result') { const r = w.requests.get(m.id); if (!r) return; w.requests.delete(m.id); m.error ? r.reject(Object.assign(new Error(m.error.message), { code: m.error.code })) : r.resolve(m.value); return; }
-      if (m.type === 'api' || m.type === 'batch' || m.type === 'tools') {
-        const i = [...instances.values()].find(v => v.realmKey === m.key && v.context === context);
-        Promise.resolve().then(() => { if (!i) throw makeErr('STALE_INSTANCE', 'Activation stopped'); guard(i); return m.type === 'api' ? nativeCall(m.name, m.args) : m.type === 'batch' ? nativeBatch(m.calls, m.opts) : nativeListTools(); })
-          .then(value => { if (w.live) worker.postMessage({ type: 'response', id: m.id, value }); }, e => { if (w.live) worker.postMessage({ type: 'response', id: m.id, error: problem(e) }); });
-      }
-    };
-    worker.onerror = ev => { ev.preventDefault?.(); terminate(context, 'worker-error', makeErr('WORKER_FAILED', ev.message || 'Worker failed')); };
-    return w;
-  }
-  function wReq(w, payload) {
-    if (!w.live) return Promise.reject(makeErr('CONTEXT_TERMINATED', 'Worker terminated'));
-    const id = ++w.serial;
-    return new Promise((resolve, reject) => { w.requests.set(id, { resolve, reject }); w.worker.postMessage({ type: 'request', id, ...payload }); });
-  }
-  function terminate(context, reason, err = null) {
-)FRAME_SC_3B",
-R"FRAME_SC_4(    const w = workers.get(context), affected = [];
-    for (const i of instances.values()) if (i.context === context && i.live) { i.live = false; publish(i, err ? 'error' : 'stopped', reason, err); affected.push({ owner: i.owner, id: i.id }); }
-    if (w) { w.live = false; workers.delete(context); w.worker.terminate(); URL.revokeObjectURL(w.url); for (const r of w.requests.values()) r.reject(err || makeErr('CONTEXT_TERMINATED', 'Worker stopped')); w.requests.clear(); }
-    return affected;
-  }
-  function retire(i, reason) {
-    if (!i.live) return Promise.resolve({ affected: [] });
-    i.live = false; publish(i, 'stopping', reason);
-    return new Promise(resolve => setTimeout(() => {
-      if (i.context === 'main') { main.stop(i.realmKey); publish(i, 'stopped', reason); resolve({ affected: [{ owner: i.owner, id: i.id }] }); return; }
-      const w = workers.get(i.context);
-      if (!w) { publish(i, 'stopped', reason); resolve({ affected: [{ owner: i.owner, id: i.id }] }); return; }
-      wReq(w, { operation: 'stop', key: i.realmKey }).finally(() => {
-        if (workers.get(i.context) === w && ![...instances.values()].some(p => p.live && p.context === i.context)) terminate(i.context, 'last-instance-stopped');
-        publish(i, 'stopped', reason);
-        resolve({ affected: [{ owner: i.owner, id: i.id }] });
-      });
-    }, 0));
-  }
-  function makeJob(op, i, run) {
-    const id = 'native-job-' + (++jobSerial);
-    const j = { jobId: id, operation: op, state: 'queued', createdAt: clock(), startedAt: null, finishedAt: null };
-    jobs.set(id, j);
-    if (jobs.size > LIMITS.jobs) jobs.delete(jobs.keys().next().value);
-    setTimeout(() => {
-      j.state = 'running'; j.startedAt = clock();
-      Promise.resolve().then(run).then(val => { j.result = val === undefined ? null : val; j.state = 'completed'; }, e => { j.error = problem(e); j.state = 'error'; })
-        .finally(() => { j.finishedAt = clock(); publishStatus(); });
-    }, 0);
-    return { jobId: id, operation: op, state: 'queued', owner: i?.owner || null, id: i?.id || null };
-  }
-  function prepare(plan) {
-    const key = keyOf(plan);
-    const i = { key, owner: plan.owner, id: plan.id, name: plan.name || '', context: plan.context, signature: plan.signature, generation: ++serial, documentToken: docState.token, desired: true, live: true, state: 'queued', updatedAt: clock(), signatureTag: String(plan.signature.length) };
-    i.realmKey = key + ':' + i.generation;
-    instances.set(key, i);
-    return i;
-  }
-  async function launch(i, plan) {
-    try {
-      guard(i); publish(i, 'starting');
-      const res = i.context === 'main' ? await main.start(i.realmKey, plan) : await wReq(workers.get(i.context) || createWorker(i.context), { operation: 'start', key: i.realmKey, plan });
-      guard(i, false); i.startedAt = clock(); publish(i, 'running');
-      return { ...statusOf(i), exports: res.exports };
-    } catch (e) {
-      if (i.live) { i.live = false; publish(i, 'error', 'activation-failed', e); if (i.context === 'main') main.stop(i.realmKey); }
-      throw e;
-    }
-  }
-  function start(target) {
-    const p = plans.get(target);
-    if (!p) throw makeErr('MISSING_PROGRAM', 'Scene program descriptor does not exist');
-    if (!available(p)) throw makeErr('UNAVAILABLE_PROGRAM', 'Scene program unavailable: ' + JSON.stringify(p.error || p.availability));
-    const old = instances.get(keyOf(p));
-    if (old?.live && old.signature === p.signature) return makeJob('start', old, () => statusOf(old));
-    if (old?.live) void retire(old, 'restart');
-    const i = prepare(p);
-    return makeJob('start', i, () => launch(i, p));
-  }
-  function stop(target) {
-    const i = instances.get(keyOf(target));
-    if (!i) throw makeErr('MISSING_PROGRAM', 'Scene program is not running');
-    i.desired = false;
-    const p = retire(i, 'explicit-stop');
-    return makeJob('stop', null, async () => ({ context: i.context, ...await p }));
-  }
-  function restart(target) {
-    const p = plans.get(target);
-    if (!p) throw makeErr('MISSING_PROGRAM', 'Scene program descriptor does not exist');
-    const old = instances.get(keyOf(p));
-    if (old?.live) void retire(old, 'explicit-restart');
-    const i = prepare(p);
-    return makeJob('restart', i, () => launch(i, p));
-  }
-  function invoke(target) {
-    const i = instances.get(keyOf(target));
-    if (!i || i.state !== 'running') throw makeErr('NOT_RUNNING', 'Scene program is not running');
-    guard(i);
-    return makeJob('invoke', i, () => i.context === 'main' ? main.invoke(i.realmKey, target.method, target.args || []) : wReq(workers.get(i.context), { operation: 'invoke', key: i.realmKey, method: target.method, args: target.args || [] }));
-  }
-  function poll({ jobId }) {
-    const j = jobs.get(jobId);
-    if (!j) throw makeErr('MISSING_JOB', 'Scene program job does not exist');
-    return j;
-  }
-  function terminateContext({ context }) {
-    if (typeof context !== 'string' || !context.startsWith('worker:')) throw makeErr('INVALID_CONTEXT', 'Named Worker context required');
-    const affected = terminate(context, 'explicit-termination');
-    return makeJob('terminateContext', null, () => ({ context, affected }));
-  }
-  function reconcile(documentChanged) {
-    if (documentChanged || docState.token !== documentToken) {
-      for (const ctx of [...workers.keys()]) terminate(ctx, 'document-changed');
-      for (const i of instances.values()) if (i.context === 'main') { i.live = false; main.stop(i.realmKey); }
-      instances.clear();
-      FrameSceneControl.reset();
-      documentToken = docState.token;
-    }
-    if (!docState.ready) { publishStatus(); return; }
-    const allPlans = plans.read(), byKey = new Map(allPlans.map(p => [keyOf(p), p])), toStart = [];
-    for (const [k, i] of instances) {
-      const p = byKey.get(k);
-      if (!p) { void retire(i, 'descriptor-removed'); instances.delete(k); continue; }
-      if (i.live && (!available(p) || p.signature !== i.signature)) {
-        void retire(i, 'descriptor-changed');
-        if (available(p)) toStart.push(p);
-      }
-    }
-    for (const p of toStart) { try { start(p); } catch (e) { console.error(e); } }
-    for (const p of allPlans) {
-      if (p.start === 'ready' && available(p) && !instances.has(keyOf(p))) {
-        try { start(p); } catch (e) { console.error(e); }
-      }
-    }
-    publishStatus();
-  }
-  function status(target) {
-    if (target?.owner !== undefined && target?.id !== undefined) {
-      const i = instances.get(keyOf(target)), p = plans.get(target);
-      return i ? statusOf(i) : p ? { owner: p.owner, id: p.id, name: p.name, context: p.context, state: 'idle', availability: p.availability, error: p.error || null } : null;
-    }
-    return {
-      available: true,
-      runtime: 'webview2',
-      ready: !!docState.ready,
-      panels: FrameSceneControl.inspect().panels,
-      instances: [...instances.values()].map(statusOf),
-      contexts: [...workers.values()].map(w => ({ context: w.context, pendingRequests: w.requests.size })),
-      main: main.stats()
-    };
-  }
-  async function dispatchEvent(payload) {
-    const runningList = [...instances.values()].filter(i => i.live && i.state === 'running');
-    if (!runningList.length) return { delivered: 0 };
-    const tasks = [];
-    if (runningList.some(i => i.context === 'main')) {
-      tasks.push(main.dispatchEvent(null, payload).catch(e => console.error('Scene event error', e)));
-    }
-    const workerContexts = new Set(runningList.filter(i => i.context !== 'main').map(i => i.context));
-    for (const ctx of workerContexts) {
-      const w = workers.get(ctx);
-      if (w?.live) tasks.push(wReq(w, { operation: 'event', payload }).catch(e => console.error('Worker scene event error', e)));
-    }
-    await Promise.allSettled(tasks);
-    return { delivered: runningList.length };
-  }
-  async function runBeforeSave(detail) {
-    const runningList = [...instances.values()].filter(i => i.live && i.state === 'running');
-    if (!runningList.length) return { ran: 0 };
-    let ran = 0;
-    if (runningList.some(i => i.context === 'main')) {
-      const r = await main.runBeforeSave(null, detail).catch(e => { console.error('onBeforeSave error', e); return { ran: 0 }; });
-      ran += r?.ran || 0;
-    }
-    const workerContexts = new Set(runningList.filter(i => i.context !== 'main').map(i => i.context));
-    for (const ctx of workerContexts) {
-      const w = workers.get(ctx);
-      if (w?.live) {
-        const r = await wReq(w, { operation: 'beforeSave', detail }).catch(e => { console.error('Worker onBeforeSave error', e); return { ran: 0 }; });
-        ran += r?.ran || 0;
-      }
-    }
-    return { ran };
-  }
-  return Object.freeze({ start, stop, restart, invoke, poll, terminateContext, reconcile, status, dispatchEvent, runBeforeSave });
-})();
-window.framePrograms = runtime;
+});
 
 function publishStatus() {
   try {
-    const st = runtime.status();
-    post({ type: 'statusSnapshot', panels: st.panels || 0, defaultNavigation: FrameSceneControl.defaultNavigation, status: st });
+    post({ type: 'statusSnapshot', panels: FrameSceneControl.inspect().panels || 0, defaultNavigation: FrameSceneControl.defaultNavigation });
   } catch {}
 }
 
@@ -1869,8 +957,10 @@ window.chrome?.webview?.addEventListener('message', ev => {
       playing: !!msg.playing
     };
     plans.invalidate({ document: docChanged });
+    if (docChanged) FrameSceneControl.reset();
     FrameSceneControl.setDeclarative(msg.declarativePrograms || []);
-    runtime.reconcile(docChanged);
+    runtime.reconcile();
+    publishStatus();
     return;
   }
 
@@ -1895,7 +985,11 @@ window.chrome?.webview?.addEventListener('message', ev => {
   }
 
   if (msg.type === 'sceneEvent') {
-    if (msg.event) void runtime.dispatchEvent(msg.event);
+    if (msg.event) {
+      docState.frame = msg.event.frame;
+      docState.playing = msg.event.playing;
+      void runtime.dispatchEvent(msg.event);
+    }
     return;
   }
 
@@ -1910,44 +1004,7 @@ window.chrome?.webview?.addEventListener('message', ev => {
       if (op === 'job') return runtime.poll(args);
       if (op === 'terminateContext') return runtime.terminateContext(args);
       if (op === 'beforeSave') return await runtime.runBeforeSave(args);
-      if (op === 'panel') {
-        const patch = {};
-        for (const k of ['mode','anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight','zIndex','visible','title','resizable','background']) {
-          if (args[k] !== undefined) patch[k] = args[k];
-        }
-        const act = args.action || 'inspect';
-        if (args.id !== undefined) {
-          if (Object.keys(patch).length) FrameSceneControl.update(args.id, patch);
-          if (act === 'inspect') return FrameSceneControl.inspect(args.id);
-          if (act === 'close') return FrameSceneControl.close(args.id);
-          if (act === 'open' || act === 'focus') return FrameSceneControl.open(args.id);
-          throw new Error('Invalid Scene Control panel action: ' + act);
-        }
-        if (Object.keys(patch).length) FrameSceneControl.update(null, patch);
-        if (act === 'inspect') return FrameSceneControl.inspect();
-        if (act === 'close') return FrameSceneControl.close();
-        if (act === 'open' || act === 'focus') return FrameSceneControl.open();
-        throw new Error('Invalid Scene Control panel action: ' + act);
-      }
-      if (op === 'surfaces') {
-        const act = args.action || 'list';
-        if (act === 'list') return { fullscreen: !!hostMetrics.fullscreen, surfaces: FrameSceneControl.list() };
-        if (act === 'fullscreen') return await FrameSceneControl.fullscreen(args.enabled);
-        if (act === 'inspect') return args.id !== undefined ? FrameSceneControl.inspect(args.id) : FrameSceneControl.inspect();
-        if (!args.id) throw new Error('Surface id is required for action: ' + act);
-        if (act === 'open') return FrameSceneControl.open(args.id);
-        if (act === 'focus') return FrameSceneControl.focus(args.id);
-        if (act === 'close') return FrameSceneControl.close(args.id);
-        if (act === 'remove') return { id: args.id, removed: FrameSceneControl.remove(args.id) };
-        if (act === 'update') {
-          const patch = {};
-          for (const k of ['mode','anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight','zIndex','visible','title','resizable','background']) {
-            if (args[k] !== undefined) patch[k] = args[k];
-          }
-          return FrameSceneControl.update(args.id, patch);
-        }
-        throw new Error('Unsupported surface action: ' + act);
-      }
+      if (op === 'panel' || op === 'surfaces') return runControlCommand(FrameSceneControl, op, args);
       throw new Error('Unknown program operation: ' + op);
     }).then(result => {
       post({ type: 'cmdReply', id, ok: true, result });
@@ -1973,15 +1030,16 @@ publishStatus();
 </script>
 </body>
 </html>
-)FRAME_SC_4"
+)FRAME_SC_3"
 };
 
 static std::string buildSceneControlShellHtml() {
-    size_t total = 0u;
-    for (const auto& c : kSceneControlShellChunks) total += c.size();
+    const std::span<const std::string_view> parts[] = {kShellStart, kProgramChunks, kShellEnd};
+    size_t total = 0;
+    for (auto part : parts) for (auto chunk : part) total += chunk.size();
     std::string out;
     out.reserve(total);
-    for (const auto& c : kSceneControlShellChunks) out.append(c.data(), c.size());
+    for (auto part : parts) for (auto chunk : part) out += chunk;
     return out;
 }
 
@@ -2021,7 +1079,7 @@ struct NativeSurface {
     f64         maxH       = 100000.0;
     f64         autoW      = 240.0;
     f64         autoH      = 120.0;
-    i32         zIndex     = 50;
+    i64         zIndex     = 50;
     u64         order      = 0;
     bool        visible    = true;
     bool        resizable  = true;
@@ -2166,20 +1224,20 @@ DipRect computeOverlayRectDip(const NativeSurface& s, f64 vpW, f64 vpH) {
     return {std::round(left), std::round(top), std::round(w), std::round(h)};
 }
 
-void applySurfaceConfigFromJson(const SimpleJson& sj, NativeSurface& s) {
-    if (const auto* v = sj.get("mode"); v && v->kind == SimpleJson::Kind::String) s.mode = v->sVal;
-    if (const auto* v = sj.get("anchor"); v && v->kind == SimpleJson::Kind::String) s.anchor = v->sVal;
-    if (const auto* v = sj.get("title"); v && v->kind == SimpleJson::Kind::String) s.title = v->sVal;
-    if (const auto* v = sj.get("background"); v && v->kind == SimpleJson::Kind::String) s.background = v->sVal;
-    if (const auto* v = sj.get("order"); v && v->kind == SimpleJson::Kind::Number) s.order = static_cast<u64>(std::max(0.0, v->nVal));
-    if (const auto* v = sj.get("zIndex"); v && v->kind == SimpleJson::Kind::Number) s.zIndex = static_cast<i32>(std::llround(v->nVal));
-    if (const auto* v = sj.get("visible"); v && v->kind == SimpleJson::Kind::Bool) s.visible = v->bVal;
-    if (const auto* v = sj.get("resizable"); v && v->kind == SimpleJson::Kind::Bool) s.resizable = v->bVal;
+void applySurfaceConfigFromJson(const FrameValue& sj, NativeSurface& s) {
+    if (const auto* v = sj.findKey("mode"); v && v->kind == FrameValue::Kind::String) s.mode = v->strVal;
+    if (const auto* v = sj.findKey("anchor"); v && v->kind == FrameValue::Kind::String) s.anchor = v->strVal;
+    if (const auto* v = sj.findKey("title"); v && v->kind == FrameValue::Kind::String) s.title = v->strVal;
+    if (const auto* v = sj.findKey("background"); v && v->kind == FrameValue::Kind::String) s.background = v->strVal;
+    if (const auto* v = sj.findKey("order"); v && v->kind == FrameValue::Kind::Double) s.order = static_cast<u64>(std::max(0.0, v->dblVal));
+    if (const auto* v = sj.findKey("zIndex"); v && v->kind == FrameValue::Kind::Double) s.zIndex = std::llround(v->dblVal);
+    if (const auto* v = sj.findKey("visible"); v && v->kind == FrameValue::Kind::Bool) s.visible = v->boolVal;
+    if (const auto* v = sj.findKey("resizable"); v && v->kind == FrameValue::Kind::Bool) s.resizable = v->boolVal;
 
     auto readOptNum = [&](const char* key, bool& has, f64& dst) {
-        if (const auto* v = sj.get(key)) {
-            if (v->kind == SimpleJson::Kind::Number) { has = true; dst = v->nVal; }
-            else if (v->kind == SimpleJson::Kind::Null) { has = false; dst = 0.0; }
+        if (const auto* v = sj.findKey(key)) {
+            if (v->kind == FrameValue::Kind::Double) { has = true; dst = v->dblVal; }
+            else if (v->kind == FrameValue::Kind::Null) { has = false; dst = 0.0; }
         }
     };
     readOptNum("x", s.hasX, s.x);
@@ -2191,12 +1249,12 @@ void applySurfaceConfigFromJson(const SimpleJson& sj, NativeSurface& s) {
     readOptNum("maxWidth", s.hasMaxW, s.maxW);
     readOptNum("maxHeight", s.hasMaxH, s.maxH);
 
-    if (const auto* v = sj.get("width")) {
-        if (v->kind == SimpleJson::Kind::Number && v->nVal >= 1.0) { s.autoWidth = false; s.width = v->nVal; }
+    if (const auto* v = sj.findKey("width")) {
+        if (v->kind == FrameValue::Kind::Double && v->dblVal >= 1.0) { s.autoWidth = false; s.width = v->dblVal; }
         else { s.autoWidth = true; }
     }
-    if (const auto* v = sj.get("height")) {
-        if (v->kind == SimpleJson::Kind::Number && v->nVal >= 1.0) { s.autoHeight = false; s.height = v->nVal; }
+    if (const auto* v = sj.findKey("height")) {
+        if (v->kind == FrameValue::Kind::Double && v->dblVal >= 1.0) { s.autoHeight = false; s.height = v->dblVal; }
         else { s.autoHeight = true; }
     }
 }
@@ -2357,16 +1415,17 @@ std::string SceneControlHost::lastError() const {
     return lastError_;
 }
 
-std::string SceneControlHost::cachedStatusJson() const {
-    std::lock_guard<std::mutex> lk(stateMutex_);
-    if (!cachedStatusJson_.empty()) return cachedStatusJson_;
-    std::ostringstream oss;
-    oss << "{\"available\":" << (isCompiledWithWebView2() ? "true" : "false")
-        << ",\"runtime\":\"webview2\",\"ready\":" << (shellReady_.load() ? "true" : "false")
-        << ",\"open\":" << (windowVisible_.load() ? "true" : "false")
-        << ",\"panels\":" << panelCount_.load()
-        << ",\"instances\":[],\"contexts\":[]}";
-    return oss.str();
+editor::CommandResult SceneControlHost::idleStatus() const {
+    using namespace editor::reply;
+    auto value = object(7);
+    field(value, "available", isCompiledWithWebView2());
+    field(value, "runtime", "webview2");
+    field(value, "ready", shellReady_.load());
+    field(value, "open", windowVisible_.load());
+    field(value, "panels", panelCount_.load());
+    field(value, "instances", array());
+    field(value, "contexts", array());
+    return editor::CommandResult::data(std::move(value));
 }
 
 bool SceneControlHost::open(HWND ownerHwnd) {
@@ -2578,8 +1637,8 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
         return fallback;
     };
 
-    auto pushHostMetricsToWeb = [this, &readMetricsSnapshot]() {
-        if (!shellReady_.load(std::memory_order_acquire)) return;
+    auto pushHostMetricsToWeb = [this, &readMetricsSnapshot](bool starting = false) {
+        if (!starting && !shellReady_.load(std::memory_order_acquire)) return;
         const HostViewportMetrics m = readMetricsSnapshot();
         const f64 d = std::max<f64>(m.dpiScale, 0.5);
         const f64 wDip = std::max(1.0, static_cast<f64>(m.vpW) / d);
@@ -2632,7 +1691,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
 
     st.notifySurfaceClosed = [this](const std::string& closedId) {
         if (shellReady_.load(std::memory_order_acquire)) {
-            enqueueToWeb("{\"type\":\"surfaceClosed\",\"id\":" + jsonEsc(closedId) + "}");
+            enqueueToWeb("{\"type\":\"surfaceClosed\",\"id\":" + jsonEscape(closedId) + "}");
         }
     };
 
@@ -3105,46 +2164,49 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                     const std::string raw = wideToUtf8(rawW);
                     CoTaskMemFree(rawW);
 
-                    SimpleJson j{};
-                    if (!parseSimpleJson(raw, j) || j.kind != SimpleJson::Kind::Object) return S_OK;
-                    const SimpleJson* typeJ = j.get("type");
-                    if (!typeJ || typeJ->kind != SimpleJson::Kind::String) return S_OK;
-                    const std::string& type = typeJ->sVal;
+                    FrameValue j;
+                    u32 isolated = 0;
+                    if (!editor::ai_protocol::JsonParser(raw).parse(j, &isolated) ||
+                        j.kind != FrameValue::Kind::Object) return S_OK;
+                    const FrameValue* typeJ = j.findKey("type");
+                    if (!typeJ || typeJ->kind != FrameValue::Kind::String) return S_OK;
+                    const std::string& type = typeJ->strVal;
 
                     if (type == "shellReady") {
-                        shellReady_.store(true, std::memory_order_release);
-                        pushHostMetricsToWeb();
-                        std::string syncMsg;
+                        // A concurrent status/start request must queue behind its document.
+                        pushHostMetricsToWeb(true);
                         {
                             std::lock_guard<std::mutex> lk(stateMutex_);
-                            syncMsg = pendingSyncDocJson_;
+                            if (!pendingSyncDocJson_.empty()) enqueueToWeb(pendingSyncDocJson_);
+                            eventMask_.store(0);
+                            shellReady_.store(true, std::memory_order_release);
                         }
-                        if (!syncMsg.empty()) enqueueToWeb(std::move(syncMsg));
                         PostMessageW(hwnd, kWmDrainToWeb, 0, 0);
                         return S_OK;
                     }
+                    if (type == "eventMask") {
+                        if (const auto* m = j.findKey("mask"); m && m->kind == FrameValue::Kind::Double &&
+                            m->dblVal >= 0 && m->dblVal <= 7) eventMask_.store(static_cast<u32>(m->dblVal));
+                        return S_OK;
+                    }
                     if (type == "statusSnapshot") {
-                        if (const auto* pn = j.get("panels"); pn && pn->kind == SimpleJson::Kind::Number) {
-                            panelCount_.store(static_cast<u32>(std::max(0.0, pn->nVal)), std::memory_order_release);
+                        if (const auto* pn = j.findKey("panels"); pn && pn->kind == FrameValue::Kind::Double) {
+                            panelCount_.store(static_cast<u32>(std::max(0.0, pn->dblVal)), std::memory_order_release);
                         }
-                        if (const auto* dn = j.get("defaultNavigation"); dn && dn->kind == SimpleJson::Kind::Bool) {
-                            defaultNavigation_.store(dn->bVal, std::memory_order_release);
-                        }
-                        if (const auto* sj = j.get("status")) {
-                            std::lock_guard<std::mutex> lk(stateMutex_);
-                            cachedStatusJson_ = sj->rawSlice;
+                        if (const auto* dn = j.findKey("defaultNavigation"); dn && dn->kind == FrameValue::Kind::Bool) {
+                            defaultNavigation_.store(dn->boolVal, std::memory_order_release);
                         }
                         return S_OK;
                     }
                     if (type == "surfaceSync") {
-                        const auto* sj = j.get("surface");
-                        if (!sj || sj->kind != SimpleJson::Kind::Object) return S_OK;
-                        const auto* idJ = sj->get("id");
-                        if (!idJ || idJ->kind != SimpleJson::Kind::String || idJ->sVal.empty()) return S_OK;
-                        auto& up = st.surfaces[idJ->sVal];
+                        const auto* sj = j.findKey("surface");
+                        if (!sj || sj->kind != FrameValue::Kind::Object) return S_OK;
+                        const auto* idJ = sj->findKey("id");
+                        if (!idJ || idJ->kind != FrameValue::Kind::String || idJ->strVal.empty()) return S_OK;
+                        auto& up = st.surfaces[idJ->strVal];
                         if (!up) {
                             up = std::make_unique<NativeSurface>();
-                            up->id = idJ->sVal;
+                            up->id = idJ->strVal;
                         }
                         applySurfaceConfigFromJson(*sj, *up);
                         if (up->hwnd) {
@@ -3180,16 +2242,16 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         return S_OK;
                     }
                     if (type == "surfaceMeasured") {
-                        const auto* idJ = j.get("id");
-                        const auto* wJ  = j.get("width");
-                        const auto* hJ  = j.get("height");
-                        if (idJ && idJ->kind == SimpleJson::Kind::String &&
-                            wJ && wJ->kind == SimpleJson::Kind::Number &&
-                            hJ && hJ->kind == SimpleJson::Kind::Number) {
-                            auto it = st.surfaces.find(idJ->sVal);
+                        const auto* idJ = j.findKey("id");
+                        const auto* wJ  = j.findKey("width");
+                        const auto* hJ  = j.findKey("height");
+                        if (idJ && idJ->kind == FrameValue::Kind::String &&
+                            wJ && wJ->kind == FrameValue::Kind::Double &&
+                            hJ && hJ->kind == FrameValue::Kind::Double) {
+                            auto it = st.surfaces.find(idJ->strVal);
                             if (it != st.surfaces.end() && it->second) {
-                                it->second->autoW = std::max(1.0, wJ->nVal);
-                                it->second->autoH = std::max(1.0, hJ->nVal);
+                                it->second->autoW = std::max(1.0, wJ->dblVal);
+                                it->second->autoH = std::max(1.0, hJ->dblVal);
                                 if (it->second->mode == "overlay" && st.repositionOverlays) {
                                     st.repositionOverlays();
                                 }
@@ -3198,9 +2260,9 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         return S_OK;
                     }
                     if (type == "surfaceDestroy") {
-                        const auto* idJ = j.get("id");
-                        if (idJ && idJ->kind == SimpleJson::Kind::String) {
-                            auto it = st.surfaces.find(idJ->sVal);
+                        const auto* idJ = j.findKey("id");
+                        if (idJ && idJ->kind == FrameValue::Kind::String) {
+                            auto it = st.surfaces.find(idJ->strVal);
                             if (it != st.surfaces.end()) {
                                 if (it->second) destroyNativeSurfaceHandles(*it->second);
                                 st.surfaces.erase(it);
@@ -3209,9 +2271,9 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         return S_OK;
                     }
                     if (type == "surfaceFocus") {
-                        const auto* idJ = j.get("id");
-                        if (idJ && idJ->kind == SimpleJson::Kind::String && st.ownerHwnd != nullptr) {
-                            auto it = st.surfaces.find(idJ->sVal);
+                        const auto* idJ = j.findKey("id");
+                        if (idJ && idJ->kind == FrameValue::Kind::String && st.ownerHwnd != nullptr) {
+                            auto it = st.surfaces.find(idJ->strVal);
                             if (it != st.surfaces.end() && it->second && it->second->hwnd) {
                                 ShowWindow(it->second->hwnd, SW_SHOW);
                                 SetForegroundWindow(it->second->hwnd);
@@ -3220,16 +2282,16 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         return S_OK;
                     }
                     if (type == "defaultWindowCmd") {
-                        const auto* aJ = j.get("action");
-                        if (aJ && aJ->kind == SimpleJson::Kind::String) {
-                            if (aJ->sVal == "open" || aJ->sVal == "focus") {
+                        const auto* aJ = j.findKey("action");
+                        if (aJ && aJ->kind == FrameValue::Kind::String) {
+                            if (aJ->strVal == "open" || aJ->strVal == "focus") {
                                 if (st.ownerHwnd != nullptr) {
                                     ShowWindow(hwnd, SW_SHOW);
                                     SetForegroundWindow(hwnd);
                                 }
                                 windowVisible_.store(true, std::memory_order_release);
                                 pushHostMetricsToWeb();
-                            } else if (aJ->sVal == "close") {
+                            } else if (aJ->strVal == "close") {
                                 ShowWindow(hwnd, SW_HIDE);
                                 windowVisible_.store(false, std::memory_order_release);
                                 pushHostMetricsToWeb();
@@ -3238,25 +2300,22 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         return S_OK;
                     }
                     if (type == "cmdReply") {
-                        const auto* idJ = j.get("id");
-                        if (!idJ || idJ->kind != SimpleJson::Kind::String) return S_OK;
-                        const bool ok = j.get("ok") && j.get("ok")->kind == SimpleJson::Kind::Bool && j.get("ok")->bVal;
-                        std::string payload;
+                        const auto* idJ = j.findKey("id");
+                        if (!idJ || idJ->kind != FrameValue::Kind::String) return S_OK;
+                        const bool ok = j.findKey("ok") && j.findKey("ok")->kind == FrameValue::Kind::Bool && j.findKey("ok")->boolVal;
+                        editor::CommandResult reply;
                         if (ok) {
-                            payload = j.get("result") ? j.get("result")->rawSlice : "null";
+                            auto* value = j.findKeyMut("result");
+                            reply = editor::CommandResult::data(value ? std::move(*value) : FrameValue{});
                         } else {
-                            payload = (j.get("error") && j.get("error")->kind == SimpleJson::Kind::String)
-                                          ? j.get("error")->sVal
-                                          : "Scene Control command failed";
+                            const auto* error = j.findKey("error");
+                            reply.message = error && error->kind == FrameValue::Kind::String ?
+                                error->strVal : "Scene Control command failed";
                         }
                         {
                             std::lock_guard<std::mutex> lk(replyMutex_);
-                            auto it = pendingReplies_.find(idJ->sVal);
-                            if (it != pendingReplies_.end()) {
-                                it->second.ok          = ok;
-                                it->second.payloadJson = std::move(payload);
-                                it->second.done        = true;
-                            }
+                            if (auto it = pendingReplies_.find(idJ->strVal); it != pendingReplies_.end())
+                                it->second = std::move(reply);
                         }
                         replyCv_.notify_all();
                         return S_OK;
@@ -3264,13 +2323,18 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                     if (type == "aiCall" || type == "aiBatch" || type == "listTools" || type == "declWidget" || type == "fullscreenReq") {
                         PendingAiRequest req{};
                         req.kind = type;
-                        if (const auto* idJ = j.get("id"); idJ && idJ->kind == SimpleJson::Kind::String) req.id = idJ->sVal;
-                        if (const auto* tJ = j.get("tool"); tJ && tJ->kind == SimpleJson::Kind::String) req.tool = tJ->sVal;
-                        req.payloadJson = raw;
+                        if (const auto* idJ = j.findKey("id"); idJ && idJ->kind == FrameValue::Kind::String) req.id = idJ->strVal;
+                        if (const auto* tJ = j.findKey("tool"); tJ && tJ->kind == FrameValue::Kind::String) req.tool = tJ->strVal;
+                        const char* op = type == "aiBatch" ? "batch" : type == "aiCall" ? "call" : "listTools";
+                        if (auto* v = j.findKeyMut("op")) editor::reply::assign(*v, op);
+                        else editor::reply::field(j, "op", op);
+                        req.payload = std::move(j);
+                        req.isolated = isolated;
                         {
                             std::lock_guard<std::mutex> lk(fromWebMutex_);
                             incomingAi_.push_back(std::move(req));
                             if (incomingAi_.size() == 1) {
+                                wakePipe();
                                 if (HWND owner = ownerHwnd_.load(std::memory_order_acquire))
                                     PostMessageW(owner, WM_NULL, 0, 0);
                             }
@@ -3331,28 +2395,26 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
 #endif
 }
 
-void SceneControlHost::syncDocument(editor::CommandBus& bus,
-                                    const SceneStore& scene,
+void SceneControlHost::syncDocument(const SceneStore& scene,
                                     u64 documentToken,
                                     bool documentChanged) {
     if (!isCompiledWithWebView2()) return;
 
-    auto readOwnerDataJson = [&](const std::string& ownerTok) -> std::string {
-        const auto res = bus.dispatch("authorData.get", {{"owner", ownerTok}});
-        if (!res.ok) return "{\"version\":1,\"revision\":0,\"records\":[]}";
-        SimpleJson envJ{};
-        if (parseSimpleJson(res.message, envJ)) {
-            if (const auto* d = envJ.get("data")) return d->rawSlice;
-        }
-        return "{\"version\":1,\"revision\":0,\"records\":[]}";
+    // WebView2 is the protocol boundary. Read the same typed envelopes as
+    // HASH and avoid a nested command while the caller owns the command bus.
+    auto envelope = [](const AuthorEnvelope* env) {
+        std::string json;
+        if (env && editor::author::appendFrameValueJson(editor::author::authorEnvelopeValue(*env), json, true))
+            return json;
+        return std::string{R"({"version":1,"revision":0,"records":[]})"};
     };
 
     std::ostringstream oss;
-    oss << "{\"type\":\"syncDocument\",\"token\":" << jsonEsc("doc-" + std::to_string(documentToken))
+    oss << "{\"type\":\"syncDocument\",\"token\":" << jsonEscape("doc-" + std::to_string(documentToken))
         << ",\"documentChanged\":" << (documentChanged ? "true" : "false")
         << ",\"frame\":" << scene.animation().timeline().currentFrame
         << ",\"playing\":" << (scene.animation().timeline().playing ? "true" : "false")
-        << ",\"rootAuthorData\":" << readOwnerDataJson("scene")
+        << ",\"rootAuthorData\":" << envelope(scene.authorData().find({}))
         << ",\"objectAuthorData\":{";
 
     bool firstObjAd = true;
@@ -3364,7 +2426,7 @@ void SceneControlHost::syncDocument(editor::CommandBus& bus,
         const std::string hex = ownerGuid.toHex();
         if (!firstObjAd) oss << ",";
         firstObjAd = false;
-        oss << jsonEsc(hex) << ":" << readOwnerDataJson(hex);
+        oss << jsonEscape(hex) << ":" << envelope(&env);
     }
     oss << "},\"objects\":[";
 
@@ -3373,10 +2435,10 @@ void SceneControlHost::syncDocument(editor::CommandBus& bus,
         if (i > 0u) oss << ",";
         const u32 pSlot = scene.parentSlots()[i];
         const std::string parentHex = (pSlot != kInvalidU32 && pSlot < scene.count()) ? scene.guids()[pSlot].toHex() : "";
-        oss << "{\"hash\":" << jsonEsc(scene.guids()[i].toHex())
-            << ",\"name\":" << jsonEsc(scene.names()[i])
-            << ",\"type\":" << jsonEsc(editor::canonicalObjectType(scene, scene.entityIds()[i]))
-            << ",\"parent\":" << (parentHex.empty() ? "null" : jsonEsc(parentHex))
+        oss << "{\"hash\":" << jsonEscape(scene.guids()[i].toHex())
+            << ",\"name\":" << jsonEscape(scene.names()[i])
+            << ",\"type\":" << jsonEscape(editor::canonicalObjectType(scene, scene.entityIds()[i]))
+            << ",\"parent\":" << (parentHex.empty() ? "null" : jsonEscape(parentHex))
             << ",\"visible\":" << ((scene.flags()[i] & kEntityVisible) ? "true" : "false")
             << ",\"enabled\":" << ((scene.flags()[i] & kEntityEnabled) ? "true" : "false") << "}";
     }
@@ -3385,36 +2447,31 @@ void SceneControlHost::syncDocument(editor::CommandBus& bus,
     for (size_t pi = 0; pi < progs.size(); ++pi) {
         if (pi > 0u) oss << ",";
         const auto& p = progs[pi];
-        oss << "{\"id\":" << jsonEsc(p.id)
-            << ",\"title\":" << jsonEsc(p.title)
+        oss << "{\"id\":" << jsonEscape(p.id)
+            << ",\"title\":" << jsonEscape(p.title)
             << ",\"enabled\":" << (p.enabled ? "true" : "false")
             << ",\"widgets\":[";
         auto jsonNum = [](f64 v) -> f64 { return std::isfinite(v) ? v : 0.0; };
         for (size_t wi = 0; wi < p.widgets.size(); ++wi) {
             if (wi > 0u) oss << ",";
             const auto& w = p.widgets[wi];
-            oss << "{\"id\":" << jsonEsc(w.id)
-                << ",\"kind\":" << jsonEsc(w.kind)
-                << ",\"label\":" << jsonEsc(w.label)
+            oss << "{\"id\":" << jsonEscape(w.id)
+                << ",\"kind\":" << jsonEscape(w.kind)
+                << ",\"label\":" << jsonEscape(w.label)
                 << ",\"min\":" << jsonNum(w.minVal)
                 << ",\"max\":" << jsonNum(w.maxVal)
                 << ",\"step\":" << jsonNum(w.step)
                 << ",\"value\":" << jsonNum(w.value)
                 << ",\"boolVal\":" << (w.boolVal ? "true" : "false")
-                << ",\"command\":" << jsonEsc(w.command) << "}";
+                << ",\"command\":" << jsonEscape(w.command) << "}";
         }
         oss << "]}";
     }
     oss << "]}";
 
-    std::string jsonStr = oss.str();
-    {
-        std::lock_guard<std::mutex> lk(stateMutex_);
-        pendingSyncDocJson_ = jsonStr;
-    }
-    if (shellReady_.load(std::memory_order_acquire)) {
-        enqueueToWeb(std::move(jsonStr));
-    }
+    std::lock_guard<std::mutex> lk(stateMutex_);
+    pendingSyncDocJson_ = std::move(oss).str();
+    if (shellReady_.load(std::memory_order_acquire)) enqueueToWeb(pendingSyncDocJson_);
 }
 
 void SceneControlHost::notifySceneEvent(const SceneStore& scene,
@@ -3424,65 +2481,55 @@ void SceneControlHost::notifySceneEvent(const SceneStore& scene,
                                         const std::vector<std::string>& changedHashes) {
     if (!isCompiledWithWebView2() || !shellReady_.load(std::memory_order_acquire)) return;
 
-    static std::atomic<u64> sEventRev{0ull};
-    const u64 rev = sEventRev.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    const u64 rev = ++eventRevision_;
+    const u32 bit = type == "history" ? 1u : type == "frame" ? 2u : 4u;
+    if ((eventMask_.load() & bit) == 0u) return;
 
-    std::unordered_set<std::string> filterSet(changedHashes.begin(), changedHashes.end());
-    const bool useFilter = !filterSet.empty();
-
-    std::ostringstream oss;
-    oss << "{\"type\":\"sceneEvent\",\"event\":{\"type\":" << jsonEsc(type)
-        << ",\"reason\":" << jsonEsc(reason.empty() ? type : reason)
-        << ",\"revision\":" << rev
-        << ",\"frame\":" << scene.animation().timeline().currentFrame
-        << ",\"playing\":" << (scene.animation().timeline().playing ? "true" : "false")
-        << ",\"history\":" << (historyAction.empty() ? "null" : jsonEsc(historyAction))
-        << ",\"objects\":[";
-
-    std::vector<u32> includedSlots;
-    const u32 n = scene.count();
-    includedSlots.reserve(useFilter ? filterSet.size() : n);
-    bool firstObj = true;
-    for (u32 i = 0; i < n; ++i) {
-        const std::string hex = scene.guids()[i].toHex();
-        if (useFilter && !filterSet.count(hex)) continue;
-        if (!firstObj) oss << ",";
-        firstObj = false;
-        oss << jsonEsc(hex);
-        includedSlots.push_back(i);
+    using editor::ai_detail::appendJsonFrame;
+    using editor::ai_detail::appendJsonNumber;
+    const auto& timeline = scene.animation().timeline();
+    std::string out = "{\"type\":\"sceneEvent\",\"event\":{\"type\":" + jsonEscape(type) +
+        ",\"reason\":" + jsonEscape(reason.empty() ? type : reason) +
+        ",\"revision\":" + std::to_string(rev) + ",\"frame\":" + std::to_string(timeline.currentFrame) +
+        ",\"playing\":" + (timeline.playing ? "true" : "false") +
+        ",\"history\":" + (historyAction.empty() ? "null" : jsonEscape(historyAction)) + ",\"objects\":[";
+    std::vector<u32> slots;
+    if (!changedHashes.empty()) {
+        std::unordered_set<std::string_view> wanted(changedHashes.begin(), changedHashes.end());
+        for (u32 i = 0; i < scene.count(); ++i)
+            if (wanted.contains(scene.guids()[i].toHex())) slots.push_back(i);
     }
-
-    oss.precision(std::numeric_limits<f64>::max_digits10);
-    auto emitMat12Mm = [&](const Mat4d& m) {
-        oss << "[" << m.m[0] << "," << m.m[1] << "," << m.m[2] << ","
-            << m.m[4] << "," << m.m[5] << "," << m.m[6] << ","
-            << m.m[8] << "," << m.m[9] << "," << m.m[10] << ","
-            << m.m[12] << "," << m.m[13] << "," << m.m[14] << "]";
-    };
-    auto emitMat16Mm = [&](const Mat4d& m) {
-        oss << "[" << m.m[0] << "," << m.m[1] << "," << m.m[2] << ",0,"
-            << m.m[4] << "," << m.m[5] << "," << m.m[6] << ",0,"
-            << m.m[8] << "," << m.m[9] << "," << m.m[10] << ",0,"
-            << m.m[12] << "," << m.m[13] << "," << m.m[14] << ",1]";
-    };
-
-    oss << "],\"poses\":{";
-    for (size_t k = 0; k < includedSlots.size(); ++k) {
-        if (k > 0u) oss << ",";
-        const u32 i = includedSlots[k];
+    const size_t n = changedHashes.empty() ? scene.count() : slots.size();
+    const auto slot = [&](size_t k) { return changedHashes.empty() ? static_cast<u32>(k) : slots[k]; };
+    out.reserve(out.size() + n * 320);
+    for (size_t k = 0; k < n; ++k) {
+        if (k) out += ',';
+        out += '"';
+        out += scene.guids()[slot(k)].toHex();
+        out += '"';
+    }
+    out += "],\"poses\":{";
+    for (size_t k = 0; k < n; ++k) {
+        if (k) out += ',';
+        const u32 i = slot(k);
         const Mat4d world = scene.liveWorldFrame(i).millimetres();
-        const Vec3d wp = world.translationVec();
-        oss << jsonEsc(scene.guids()[i].toHex()) << ":{\"pos\":["
-            << wp.x << "," << wp.y << "," << wp.z << "],\"matrix\":";
-        emitMat12Mm(scene.localFrames()[i].millimetres());
-        oss << ",\"pivot\":";
-        emitMat12Mm(scene.pivotFrames()[i].millimetres());
-        oss << ",\"worldMatrix\":";
-        emitMat16Mm(world);
-        oss << "}";
+        out += '"';
+        out += scene.guids()[i].toHex();
+        out += "\":{\"pos\":[";
+        for (int j = 12; j < 15; ++j) {
+            if (j != 12) out += ',';
+            appendJsonNumber(out, world.m[j]);
+        }
+        out += "],\"matrix\":";
+        appendJsonFrame(out, scene.localFrames()[i].millimetres(), 3);
+        out += ",\"pivot\":";
+        appendJsonFrame(out, scene.pivotFrames()[i].millimetres(), 3);
+        out += ",\"worldMatrix\":";
+        appendJsonFrame(out, world, 4);
+        out += '}';
     }
-    oss << "},\"fields\":[]}}";
-    enqueueToWeb(oss.str());
+    out += "},\"fields\":[]}}";
+    enqueueToWeb(std::move(out));
 }
 
 bool SceneControlHost::runBeforeSave(editor::CommandBus& bus,
@@ -3492,11 +2539,10 @@ bool SceneControlHost::runBeforeSave(editor::CommandBus& bus,
                                      const std::function<void(const std::string& toolName)>& onToolExecuted) {
     if (!isCompiledWithWebView2() || !isStarted() || !shellReady_.load(std::memory_order_acquire)) return true;
     std::ostringstream args;
-    args << "{\"format\":" << jsonEsc(format.empty() ? "hash" : format)
+    args << "{\"format\":" << jsonEscape(format.empty() ? "hash" : format)
          << ",\"frame\":" << scene.animation().timeline().currentFrame
          << ",\"playing\":" << (scene.animation().timeline().playing ? "true" : "false") << "}";
-    std::string outJson;
-    return callRuntimeCommand("beforeSave", args.str(), bus, scene, outJson, timeoutMs, onToolExecuted);
+    return requestRuntime("beforeSave", args.str(), bus, scene, timeoutMs, onToolExecuted).ok;
 }
 
 bool SceneControlHost::pump(editor::CommandBus& bus,
@@ -3511,16 +2557,16 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
     if (work.empty()) return false;
 
     bool mutated = false;
-    for (const auto& req : work) {
+    for (auto& req : work) {
+        const auto& j = req.payload;
         if (req.kind == "fullscreenReq") {
             bool fsState = false;
             std::optional<bool> desired;
-            SimpleJson j{};
-            if (parseSimpleJson(req.payloadJson, j)) {
-                const auto* hv = j.get("hasValue");
-                const auto* en = j.get("enabled");
-                if (hv && hv->kind == SimpleJson::Kind::Bool && hv->bVal && en && en->kind == SimpleJson::Kind::Bool) {
-                    desired = en->bVal;
+            {
+                const auto* hv = j.findKey("hasValue");
+                const auto* en = j.findKey("enabled");
+                if (hv && hv->kind == FrameValue::Kind::Bool && hv->boolVal && en && en->kind == FrameValue::Kind::Bool) {
+                    desired = en->boolVal;
                 }
             }
             std::function<bool(std::optional<bool>)> fn;
@@ -3530,26 +2576,25 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
                 fsState = viewportMetrics_.fullscreen;
             }
             if (fn) fsState = fn(desired);
-            enqueueToWeb("{\"type\":\"fullscreenResult\",\"id\":" + jsonEsc(req.id) +
+            enqueueToWeb("{\"type\":\"fullscreenResult\",\"id\":" + jsonEscape(req.id) +
                          ",\"fullscreen\":" + (fsState ? "true" : "false") + "}");
             continue;
         }
         if (req.kind == "declWidget") {
-            SimpleJson j{};
-            if (parseSimpleJson(req.payloadJson, j)) {
-                const auto* pid = j.get("programId");
-                const auto* wid = j.get("widgetId");
-                if (pid && wid && pid->kind == SimpleJson::Kind::String && wid->kind == SimpleJson::Kind::String) {
-                    if (SceneControlProgram* prog = scene.programs().get(pid->sVal)) {
+            {
+                const auto* pid = j.findKey("programId");
+                const auto* wid = j.findKey("widgetId");
+                if (pid && wid && pid->kind == FrameValue::Kind::String && wid->kind == FrameValue::Kind::String) {
+                    if (SceneControlProgram* prog = scene.programs().get(pid->strVal)) {
                         const SceneControlProgram before = *prog;
                         for (auto& w : prog->widgets) {
-                            if (w.id != wid->sVal) continue;
-                            if (w.kind == "slider" && j.get("value") && j.get("value")->kind == SimpleJson::Kind::Number) {
-                                w.value = std::clamp(j.get("value")->nVal, w.minVal, w.maxVal);
+                            if (w.id != wid->strVal) continue;
+                            if (w.kind == "slider" && j.findKey("value") && j.findKey("value")->kind == FrameValue::Kind::Double) {
+                                w.value = std::clamp(j.findKey("value")->dblVal, w.minVal, w.maxVal);
                                 scene.evaluateSceneControlProgramWithUndo(*prog, "Scene Control Widget", &before);
                                 mutated = true;
-                            } else if (w.kind == "toggle" && j.get("boolVal") && j.get("boolVal")->kind == SimpleJson::Kind::Bool) {
-                                w.boolVal = j.get("boolVal")->bVal;
+                            } else if (w.kind == "toggle" && j.findKey("boolVal") && j.findKey("boolVal")->kind == FrameValue::Kind::Bool) {
+                                w.boolVal = j.findKey("boolVal")->boolVal;
                                 scene.evaluateSceneControlProgramWithUndo(*prog, "Scene Control Widget", &before);
                                 mutated = true;
                             } else if (w.kind == "button" && !w.command.empty() && bus.hasCommand(w.command)) {
@@ -3564,54 +2609,97 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
             continue;
         }
 
-        std::string bridgeReq;
-        if (req.kind == "listTools") {
-            bridgeReq = "{\"op\":\"listTools\"}";
-        } else if (req.kind == "aiBatch") {
-            SimpleJson j{};
-            if (parseSimpleJson(req.payloadJson, j)) {
-                const std::string callsRaw = j.get("calls") ? j.get("calls")->rawSlice : "[]";
-                const bool stopOnErr = !(j.get("stopOnError") && j.get("stopOnError")->kind == SimpleJson::Kind::Bool && !j.get("stopOnError")->bVal);
-                const bool atomic = (j.get("atomic") && j.get("atomic")->kind == SimpleJson::Kind::Bool && j.get("atomic")->bVal);
-                bridgeReq = "{\"op\":\"batch\",\"calls\":" + callsRaw +
-                            ",\"stopOnError\":" + (stopOnErr ? "true" : "false") +
-                            ",\"atomic\":" + (atomic ? "true" : "false") + "}";
-            } else {
-                bridgeReq = "{\"op\":\"batch\",\"calls\":[]}";
-            }
-        } else {
-            SimpleJson j{};
-            if (parseSimpleJson(req.payloadJson, j)) {
-                const std::string argsRaw = (j.get("args") && j.get("args")->kind == SimpleJson::Kind::Object) ? j.get("args")->rawSlice : "{}";
-                bridgeReq = "{\"op\":\"call\",\"tool\":" + jsonEsc(req.tool) + ",\"args\":" + argsRaw + "}";
-            } else {
-                bridgeReq = "{\"op\":\"call\",\"tool\":" + jsonEsc(req.tool) + ",\"args\":{}}";
-            }
-        }
-
-        const std::string respJson = editor::executeFrameAiJson(bridgeReq, bus, scene);
+        const std::string respJson = editor::executeFrameAiRequest(req.payload, req.isolated, bus, scene);
         if (req.kind == "aiBatch" || (req.kind == "aiCall" && !editor::isReadOnlyToolName(req.tool)))
             mutated = true;
         if (onToolExecuted) onToolExecuted(req.tool.empty() ? req.kind : req.tool);
 
-        std::string reply = "{\"type\":\"aiResult\",\"id\":" + jsonEsc(req.id) + ",\"result\":" + respJson + "}";
+        std::string reply = "{\"type\":\"aiResult\",\"id\":" + jsonEscape(req.id) + ",\"result\":" + respJson + "}";
         enqueueToWeb(std::move(reply));
     }
     return mutated;
 }
 
-bool SceneControlHost::waitUntilReady(editor::CommandBus& bus,
-                                      SceneStore& scene,
-                                      u32 timeoutMs,
-                                      const std::function<void(const std::string& toolName)>& onToolExecuted) {
+bool SceneControlHost::waitUntilReady(u32 timeoutMs) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     while (std::chrono::steady_clock::now() < deadline) {
         if (initFailed_.load(std::memory_order_acquire)) return false;
-        pump(bus, scene, onToolExecuted);
         if (shellReady_.load(std::memory_order_acquire)) return true;
+        pumpOwnerSendMessagesIfSameThread(ownerHwnd_.load(std::memory_order_acquire));
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     return shellReady_.load(std::memory_order_acquire);
+}
+
+// Only the WebView2 boundary needs JSON. Borrow nested arguments and preserve
+// null, omitted keys and full precision when passing options to the shared JS.
+editor::CommandResult SceneControlHost::requestCommand(std::string_view op, const editor::CommandArgs& args,
+        editor::CommandBus& bus, SceneStore& scene, u32 timeoutMs,
+        const std::function<void(const std::string&)>& onToolExecuted) {
+    std::string request = "{";
+    if (op != "status" || (args.contains("id") && args.contains("owner"))) {
+        for (const auto& [key, value] : args) {
+            if (request.size() > 1) request += ',';
+            request += jsonEscape(key);
+            request += ':';
+            bool valid = std::visit([&](const auto& v) {
+                using T = std::decay_t<decltype(v)>;
+                if constexpr (std::is_same_v<T, editor::CommandValue>) {
+                    return editor::author::appendFrameValueJson(v.get(), request, true);
+                } else if constexpr (std::is_same_v<T, std::monostate>) request += "null";
+                else if constexpr (std::is_same_v<T, std::string>) request += jsonEscape(v);
+                else if constexpr (std::is_arithmetic_v<T>) {
+                    if (!std::isfinite(static_cast<double>(v))) return false;
+                    hash::FrameValue scalar;
+                    editor::reply::assign(scalar, v);
+                    return editor::author::appendFrameValueJson(scalar, request, true);
+                } else return false;
+                return true;
+            }, value);
+            if (!valid) return {false, "Invalid Scene Control argument: " + key, {}, "INVALID_ARGUMENT"};
+        }
+    }
+    if (op == "invoke" && !args.contains("args")) request += ",\"args\":[]";
+    request += '}';
+    return requestRuntime(std::string(op), request, bus, scene, timeoutMs, onToolExecuted);
+}
+
+editor::CommandResult SceneControlHost::requestRuntime(const std::string& op, const std::string& argsJson,
+    editor::CommandBus& bus, SceneStore& scene, u32 timeoutMs,
+    const std::function<void(const std::string&)>& onToolExecuted) {
+    if (!waitUntilReady(timeoutMs))
+        return {false, lastError().empty() ? "WebView2 Scene Control runtime did not become ready" : lastError()};
+
+    const std::string id = "cmd_" + std::to_string(nextCmdId_.fetch_add(1ull, std::memory_order_relaxed));
+    {
+        std::lock_guard<std::mutex> lk(replyMutex_);
+        pendingReplies_.try_emplace(id);
+    }
+    if (op == "diagEval")
+        enqueueToWeb("{\"type\":\"diagEval\",\"id\":" + jsonEscape(id) + ",\"expr\":" + jsonEscape(argsJson) + "}");
+    else
+        enqueueToWeb("{\"type\":\"programCommand\",\"id\":" + jsonEscape(id) + ",\"op\":" + jsonEscape(op) +
+                     ",\"args\":" + (argsJson.empty() ? "{}" : argsJson) + "}");
+
+    // An exported method returns a receipt before awaiting its own editor calls.
+    // Leave those calls in the FIFO until the enclosing API ticket has closed.
+    const bool drain = !bus.service.blocked(false) || op == "beforeSave";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (drain) pump(bus, scene, onToolExecuted);
+        else pumpOwnerSendMessagesIfSameThread(ownerHwnd_.load(std::memory_order_acquire));
+        std::unique_lock<std::mutex> lk(replyMutex_);
+        auto it = pendingReplies_.find(id);
+        if (it != pendingReplies_.end() && it->second) {
+            auto reply = std::move(*it->second);
+            pendingReplies_.erase(it);
+            return reply;
+        }
+        replyCv_.wait_for(lk, std::chrono::milliseconds(5));
+    }
+    std::lock_guard<std::mutex> lk(replyMutex_);
+    pendingReplies_.erase(id);
+    return {false, "Scene Control command timed out: " + op};
 }
 
 bool SceneControlHost::callRuntimeCommand(const std::string& op,
@@ -3621,40 +2709,10 @@ bool SceneControlHost::callRuntimeCommand(const std::string& op,
                                           std::string& outJson,
                                           u32 timeoutMs,
                                           const std::function<void(const std::string& toolName)>& onToolExecuted) {
-    if (!waitUntilReady(bus, scene, timeoutMs, onToolExecuted)) {
-        outJson = lastError().empty() ? "WebView2 Scene Control runtime did not become ready" : lastError();
-        return false;
-    }
-
-    const std::string id = "cmd_" + std::to_string(nextCmdId_.fetch_add(1ull, std::memory_order_relaxed));
-    {
-        std::lock_guard<std::mutex> lk(replyMutex_);
-        pendingReplies_[id] = PendingRuntimeReply{};
-    }
-
-    const std::string argsObj = argsJson.empty() ? "{}" : argsJson;
-    enqueueToWeb("{\"type\":\"programCommand\",\"id\":" + jsonEsc(id) + ",\"op\":" + jsonEsc(op) + ",\"args\":" + argsObj + "}");
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-    while (std::chrono::steady_clock::now() < deadline) {
-        pump(bus, scene, onToolExecuted);
-        std::unique_lock<std::mutex> lk(replyMutex_);
-        auto it = pendingReplies_.find(id);
-        if (it != pendingReplies_.end() && it->second.done) {
-            const bool ok = it->second.ok;
-            outJson = std::move(it->second.payloadJson);
-            pendingReplies_.erase(it);
-            return ok;
-        }
-        replyCv_.wait_for(lk, std::chrono::milliseconds(5));
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(replyMutex_);
-        pendingReplies_.erase(id);
-    }
-    outJson = "Scene Control command timed out: " + op;
-    return false;
+    auto reply = requestRuntime(op, argsJson, bus, scene, timeoutMs, onToolExecuted);
+    if (reply.value) editor::ai_detail::projectCommandData(reply);
+    outJson = std::move(reply.message);
+    return reply.ok;
 }
 
 bool SceneControlHost::evalDiagnosticJson(const std::string& jsExpr,
@@ -3663,36 +2721,7 @@ bool SceneControlHost::evalDiagnosticJson(const std::string& jsExpr,
                                           std::string& outJson,
                                           u32 timeoutMs,
                                           const std::function<void(const std::string& toolName)>& onToolExecuted) {
-    if (!waitUntilReady(bus, scene, timeoutMs, onToolExecuted)) {
-        outJson = "WebView2 runtime not ready";
-        return false;
-    }
-    const std::string id = "diag_" + std::to_string(nextCmdId_.fetch_add(1ull, std::memory_order_relaxed));
-    {
-        std::lock_guard<std::mutex> lk(replyMutex_);
-        pendingReplies_[id] = PendingRuntimeReply{};
-    }
-    enqueueToWeb("{\"type\":\"diagEval\",\"id\":" + jsonEsc(id) + ",\"expr\":" + jsonEsc(jsExpr) + "}");
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-    while (std::chrono::steady_clock::now() < deadline) {
-        pump(bus, scene, onToolExecuted);
-        std::unique_lock<std::mutex> lk(replyMutex_);
-        auto it = pendingReplies_.find(id);
-        if (it != pendingReplies_.end() && it->second.done) {
-            const bool ok = it->second.ok;
-            outJson = std::move(it->second.payloadJson);
-            pendingReplies_.erase(it);
-            return ok;
-        }
-        replyCv_.wait_for(lk, std::chrono::milliseconds(5));
-    }
-    {
-        std::lock_guard<std::mutex> lk(replyMutex_);
-        pendingReplies_.erase(id);
-    }
-    outJson = "diagEval timed out";
-    return false;
+    return callRuntimeCommand("diagEval", jsExpr, bus, scene, outJson, timeoutMs, onToolExecuted);
 }
 
 } // namespace frame::ui

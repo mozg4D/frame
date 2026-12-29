@@ -113,22 +113,56 @@ export async function wasmGeometryBridgeCPU() {
   const packets = probe.packets, ops = probe.core.diagnostics().stats.geometryOps;
   Object.assign(probe, {step: 0, packets: [], growBetween: true});
   assert.deepEqual(pair(), expected);
-  assert.deepEqual(probe.packets, packets);
+  assert.equal(probe.packets.length, 1);
+  const combined = packets[1].slice();
+  combined[3] = 50; // CLS2 requests the initial closest pair as well.
+  assert.deepEqual(probe.packets[0], combined);
   assert.equal(probe.step, 1);
   assert.equal(probe.live.size, 0);
-  assert.equal(probe.core.diagnostics().stats.geometryOps, ops + 2);
+  assert.equal(probe.core.diagnostics().stats.geometryOps, ops + 1);
   assert.deepEqual(probe.measureClearance([a], [b], options, {nearest: true, readback: true}), [expected[0]]);
   assert.deepEqual(probe.measureClearance([a], [b], options, {swept: true, readback: true}), [null, expected[1]]);
-  check('One editor allocation serves two exact clearance packets across memory growth');
-  for (const fault of [1,2]) {
-    Object.assign(probe, {packets: [], growBetween: false, fault});
-    assert.throws(pair, /Kernel fault/);
+  check('A single editor call returns both clearance results across memory growth');
+  const intervals=[Infinity,-Infinity,Infinity,-Infinity];
+  for (const [nearest,swept] of [[true,false],[false,true],[true,true]]) {
+    Object.assign(probe,{packets:[],step:0});
+    const measured=probe.measureClearance([a],[b],options,{nearest,swept,readback:true,intervals});
+    assert.deepEqual(measured,[nearest?expected[0]:null,swept?expected[1]:null,
+      [0,0,4.5,4.5,4.5,-4.5,0,4.5*.001,0]]);
+    assert.equal(probe.packets.length,1);
+    assert.equal(probe.step,1);assert.equal(probe.live.size,0);
+  }
+  const merged=probe.measureClearance([a],[b],options,{nearest:true,readback:true,intervals:[-1,1,3,6]});
+  assert.deepEqual(merged[2],[-1,1,3,6,2,-7,0,.002,0]);
+  check('Directional clearance reuses transformed vertices and merges conservative ranges in the same packet');
+  const reflected = {...a, id:'mirror', occurrenceId:'mirror#1',
+    worldMatrix:[-1,0,0,0, .25,2,0,0, 0,0,1.5,0, 3,1,0,1]};
+  const copies = readback => probe.measureClearance([a, reflected], [b], options,
+    {nearest:true, swept:true, readback, intervals:[Infinity,-Infinity,Infinity,-Infinity]});
+  const full = copies(false), fullSize = probe.packets.at(-1).length;
+  assert.deepEqual(copies(true), full);
+  assert.equal(full[0].idA, 'mirror');
+  const compact = probe.packets.at(-1);
+  assert.equal(fullSize-compact.length, a.positions.byteLength+a.indices.byteLength);
+  const view = new DataView(compact.buffer);
+  const marker = compact.findIndex((v,i) => v===255 && view.getUint32(i,true)===0xffffffff);
+  assert.ok(marker>0);
+  view.setUint32(marker+4,1,true); // The second occurrence cannot refer to itself.
+  const bad = ex.frame_wasm_alloc(compact.length);
+  try {
+    new Uint8Array(ex.memory.buffer,bad,compact.length).set(compact);
+    assert.equal(ex.frame_wasm_clearance_swept(bad,compact.length),0);
+  } finally { ex.frame_wasm_free(bad); }
+  check('Editor copies borrow one source, preserve nonuniform reflected poses and reject circular references');
+  for (const invoke of [pair, () => probe.core.clearanceClosest([a], [b], options), () => probe.core.clearanceSwept([a], [b], options)]) {
+    Object.assign(probe, {packets: [], growBetween: false, fault: 1});
+    assert.throws(invoke, /Kernel fault/);
     assert.equal(probe.live.size, 0);
   }
   Object.assign(probe, {step: 0, fault: 0, fail: 1});
   assert.throws(pair, /Frame WASM OOM/);
   assert.equal(probe.live.size, 0);
-  check('Editor clearance releases the shared input after either kernel fails');
+  check('Editor clearance releases the shared input on combined and individual query failures');
 
   const adapt = (pos, idx) => probe.core.morphAdaptPolygon(model, ['a','b','c'], pos, idx);
   const positions = Float32Array.of(0,0,0, 2,0,0, 0,2,0, 1,0,0), indices = Uint32Array.of(0,3,2, 3,1,2);

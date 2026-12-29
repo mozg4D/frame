@@ -556,14 +556,14 @@ in one batch. Verify two cycles, even though the moving GUID exists only
 between other steps of the entry. Trace one edit, three forward writes
 and two inverse writes in each editor.
 
-Use `historyBoundary` at the browser's normal limit and in the one-step
-interruption fixture. Rename A or place Other at 7 mm. Attach A to B and
-place Other at X = 42.25 mm in one atomic entry. Fill the opposite
-journal with newer edits. Undo the complete
-suffix and check that an extra Undo cannot detach A or move Other.
-Replay every retained action. In `mixedRetirement`, include a mesh edit,
-a creation and a position in a two-slot fixture. Repeat under position,
-creation and mesh pressure and verify the live vertex count as well.
+Use `historyBoundary` on a long journal and under byte pressure.
+Rename A or place Other at 7 mm. Attach A to B and place Other at X =
+42.25 mm in one atomic entry. Add 503 edits, undo them, then undo the
+atomic entry and replay the retained history. Under byte pressure, check
+that retirement preserves newer edits and an extra Undo cannot detach A
+or move Other. In `mixedRetirement`, include a mesh edit, a creation and
+a position. Repeat under position, creation and mesh pressure and verify
+the live vertex count as well.
 
 Run `multiRowDrop` through both private windows. In the flat B, Gap, A
 order, move B to X = 42.25 mm. Select Gap and Ctrl-click A. Move A before

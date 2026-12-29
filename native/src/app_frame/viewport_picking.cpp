@@ -397,8 +397,7 @@ void buildComponentOverlay(const SceneStore& scene,
                            u32 paneW,
                            u32 paneH,
                            f32 uiScale,
-                           bool softSel,
-                           f32 softRadius,
+                           std::span<const f32> softWeights,
                            editor::GizmoDrawList& out,
                            const MeshComponentHover* hover,
                            std::span<const mesh_edit::EdgeKey> toolHighlightEdges) {
@@ -466,50 +465,61 @@ void buildComponentOverlay(const SceneStore& scene,
         const u32 hovDotFill  = packRgba8(56, 217, 255, 255);
         const u32 hovDotEdge  = packRgba8(10, 26, 36, 255);
 
-        std::vector<f32> softWeights;
-        if (softSel && softRadius > 1e-5f && !sel.vertices.empty() && topo.logicalPositions.size() <= 6000u) {
-            softWeights = mesh_edit::computeSoftSelectionWeights(topo, sel.vertices, softRadius, &world);
-        }
-
-        if (topo.logicalPositions.size() <= 2500u) {
-            for (u32 v = 0; v < topo.logicalPositions.size(); ++v) {
-                Vec2f px{};
-                if (projLocal(topo.logicalPositions[v], px)) {
-                    u32 fill = baseDotFill;
-                    f32 rad  = 2.5f * uiScale;
-                    if (v < softWeights.size() && softWeights[v] > 0.005f) {
-                        const f32 w = std::clamp(softWeights[v], 0.0f, 1.0f);
-                        f32 cr = 0.0f, cg = 0.0f, cb = 0.0f;
-                        if (w < 0.5f) {
-                            const f32 t = w * 2.0f;
-                            cr = 153.0f + (255.0f - 153.0f) * t;
-                            cg = 163.0f + (217.0f - 163.0f) * t;
-                            cb = 179.0f + (38.0f  - 179.0f) * t;
-                        } else {
-                            const f32 t = (w - 0.5f) * 2.0f;
-                            cr = 255.0f;
-                            cg = 217.0f + (122.0f - 217.0f) * t;
-                            cb = 38.0f  + (20.0f  - 38.0f)  * t;
-                        }
-                        fill = packRgba8(static_cast<u8>(std::clamp(std::lround(cr), 0l, 255l)),
-                                         static_cast<u8>(std::clamp(std::lround(cg), 0l, 255l)),
-                                         static_cast<u8>(std::clamp(std::lround(cb), 0l, 255l)), 255);
-                        rad  = (2.5f + w * 0.7f) * uiScale;
-                    }
-                    out.quads.push_back({px, rad, 0.0f, 0.8f, fill, baseDotEdge});
-                }
+        // Bound overlapping marker work by screen coverage. Selection and
+        // hover are drawn afterwards and never compete for a cell.
+        const f32 pitch = std::max(1.0f, 2.5f * uiScale);
+        const size_t columns = static_cast<size_t>(paneW / pitch) + 3u;
+        const size_t rows = static_cast<size_t>(paneH / pitch) + 3u;
+        std::vector<u64> occupied;
+        if (topo.logicalPositions.size() > columns * rows) occupied.resize((columns * rows + 63u) / 64u);
+        auto visible = [&](u32 v, Vec2f& px) {
+            return v < topo.logicalPositions.size() && projLocal(topo.logicalPositions[v], px) &&
+                   px.x >= -2 * pitch && px.x <= paneW + 2 * pitch &&
+                   px.y >= -2 * pitch && px.y <= paneH + 2 * pitch;
+        };
+        for (u32 v = 0; v < topo.logicalPositions.size(); ++v) {
+            Vec2f px{};
+            if (!visible(v, px)) continue;
+            if (!occupied.empty()) {
+                const auto x = std::min(columns - 1, static_cast<size_t>(std::max(0.0f, px.x / pitch + 1)));
+                const auto y = std::min(rows - 1, static_cast<size_t>(std::max(0.0f, px.y / pitch + 1)));
+                const size_t cell = y * columns + x;
+                const u64 bit = 1ull << (cell % 64);
+                if (occupied[cell / 64] & bit) continue;
+                occupied[cell / 64] |= bit;
             }
+            u32 fill = baseDotFill;
+            f32 rad  = 2.5f * uiScale;
+            if (v < softWeights.size() && softWeights[v] > 0.005f) {
+                const f32 w = std::clamp(softWeights[v], 0.0f, 1.0f);
+                f32 cr = 0.0f, cg = 0.0f, cb = 0.0f;
+                if (w < 0.5f) {
+                    const f32 t = w * 2.0f;
+                    cr = 153.0f + (255.0f - 153.0f) * t;
+                    cg = 163.0f + (217.0f - 163.0f) * t;
+                    cb = 179.0f + (38.0f  - 179.0f) * t;
+                } else {
+                    const f32 t = (w - 0.5f) * 2.0f;
+                    cr = 255.0f;
+                    cg = 217.0f + (122.0f - 217.0f) * t;
+                    cb = 38.0f  + (20.0f  - 38.0f)  * t;
+                }
+                fill = packRgba8(static_cast<u8>(std::clamp(std::lround(cr), 0l, 255l)),
+                                 static_cast<u8>(std::clamp(std::lround(cg), 0l, 255l)),
+                                 static_cast<u8>(std::clamp(std::lround(cb), 0l, 255l)), 255);
+                rad  = (2.5f + w * 0.7f) * uiScale;
+            }
+            out.quads.push_back({px, rad, 0.0f, 0.8f, fill, baseDotEdge});
         }
         for (u32 v : sel.vertices) {
-            if (v >= topo.logicalPositions.size()) continue;
             Vec2f px{};
-            if (projLocal(topo.logicalPositions[v], px)) {
+            if (visible(v, px)) {
                 out.quads.push_back({px, 3.2f * uiScale, 0.0f, 1.0f, selDotFill, selDotEdge});
             }
         }
         if (hasHover && hover->logicalVert < topo.logicalPositions.size()) {
             Vec2f px{};
-            if (projLocal(topo.logicalPositions[hover->logicalVert], px)) {
+            if (visible(hover->logicalVert, px)) {
                 out.quads.push_back({px, 3.8f * uiScale, 0.0f, 1.1f, hovDotFill, hovDotEdge});
             }
         }

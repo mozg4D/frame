@@ -292,23 +292,16 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_curves_dependency(const frame::anim::AxisK
 // A transaction carries the current totals followed by (before, after)
 // sizes of the affected owner sets. The host publishes only admitted sets.
 // On failure even the caller's totals are unchanged.
-FRAME_WASM_EXPORT int32_t frame_wasm_author_ledger(uint32_t* words, uint32_t n, uint32_t limits) {
+FRAME_WASM_EXPORT int32_t frame_wasm_author_ledger(uint32_t* words, uint32_t n) {
     using Ledger = frame::author_rules::ReservationLedger;
     using frame::wasm_abi::setLastError;
     if (!writableRange(words, n, sizeof(uint32_t), alignof(uint32_t)) ||
-        (limits ? (limits != 1 || n != 3) : (n < 4 || (n & 1)))) {
+        n < 4 || (n & 1)) {
         setLastError("Invalid author ledger packet");
         return 0;
     }
-    if (limits) {
-        words[0] = Ledger::maxOwners;
-        words[1] = Ledger::maxIds;
-        words[2] = Ledger::perOwner;
-        return 1;
-    }
     Ledger plan{words[0], words[1]};
-    if (plan.owners > Ledger::maxOwners || plan.ids > Ledger::maxIds ||
-        plan.owners > plan.ids || plan.ids > plan.owners * Ledger::perOwner) {
+    if (plan.owners > plan.ids || (!plan.owners && plan.ids)) {
         setLastError("Invalid author ledger totals");
         return 0;
     }
@@ -352,7 +345,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_author_validate_cas(uint32_t mode,
         frame::u64 curEp = 0, expEp = 0, curRev = 0, expRev = 0;
         if (!toSafeU64(a, curEp) || !toSafeU64(b, expEp)) return static_cast<uint32_t>(CasStatus::EpochConflict);
         if (!toSafeU64(c, curRev) || !toSafeU64(d, expRev)) return static_cast<uint32_t>(CasStatus::EnvelopeRevConflict);
-        return static_cast<uint32_t>(validateCasEnvelope(curEp, expEp, curRev, expRev, e, f));
+        return static_cast<uint32_t>(validateCasEnvelope(curEp, expEp, curRev, expRev));
     }
     if (mode == 1u) {
         const bool isNew = (e & 1u) != 0u;

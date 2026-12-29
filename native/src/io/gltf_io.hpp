@@ -14,6 +14,24 @@
 
 namespace frame::io {
 
+struct ParsedGltfScene;
+
+// For morph.importSkeleton the selected clip, target and timing are explicit.
+// An invalid target requests a new mesh in the same atomic glTF import.
+struct GltfSkeletonImport {
+    EntityId target = EntityId::invalid();
+    size_t skinIndex = 0, animationIndex = 0;
+    bool clearExisting = false;
+    morph_math::SkeletonSampling timing;
+    std::vector<f64> times;
+    std::vector<f64> frames;
+    size_t firstPose = 0;
+};
+
+bool importSkeleton(const ParsedGltfScene& data, const std::string& fallbackName,
+                    SceneStore& scene, std::vector<CanonicalMesh>& meshes, JobSystem& jobs,
+                    GltfSkeletonImport& request, std::string* error);
+
 // Binary glTF 2.0 (.glb) Importer & Exporter (WASM-clean, zero external JSON/glTF dependencies).
 // Frame contract: glTF coordinates are meters, right-handed Y-up, NO axis swap!
 bool importGlbBytes(std::span<const u8> bytes,

@@ -82,7 +82,8 @@ struct SceneAssets {
         freeSlots.clear();
     }
 
-    void syncAppendedFromCanonical() {
+    bool syncAppendedFromCanonical() {
+        const bool changed = canonical.size() != meshlets.size();
         if (canonical.size() < meshlets.size()) {
             meshlets.resize(canonical.size());
             spheres.resize(canonical.size());
@@ -95,6 +96,7 @@ struct SceneAssets {
             const u32 idx = static_cast<u32>(meshlets.size());
             meshlets.push_back(buildMeshlets(canonical[idx]));
         }
+        return changed;
     }
 
     u32 addMesh(CanonicalMesh cm) {
@@ -119,8 +121,9 @@ struct SceneAssets {
     }
 
     void rebuildMesh(u32 idx) {
+        const auto existing = meshlets.size();
         syncAppendedFromCanonical();
-        if (idx >= canonical.size()) return;
+        if (idx >= existing || idx >= canonical.size()) return;
         slotAlive[idx] = 1u;
         spheres[idx]   = canonical[idx].sphere;
         meshlets[idx]  = buildMeshlets(canonical[idx]);
@@ -363,8 +366,7 @@ void buildComponentOverlay(const SceneStore& scene,
                            u32 paneW,
                            u32 paneH,
                            f32 uiScale,
-                           bool softSel,
-                           f32 softRadius,
+                           std::span<const f32> softWeights,
                            editor::GizmoDrawList& out,
                            const MeshComponentHover* hover = nullptr,
                            std::span<const mesh_edit::EdgeKey> toolHighlightEdges = {});

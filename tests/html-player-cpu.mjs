@@ -322,7 +322,7 @@ function readHarness(uri) {
     pickedFile: descriptor => {if (descriptor.path === source.name) return source;throw new DOMException('Image does not exist', 'NotFoundError');},
     relativeLocal: (descriptor, path) => ({...descriptor, path, key: path}),
     fetch: async url => {calls.push(String(url));assert.ok(String(url).startsWith('blob:'));return fetch(url);},
-    fingerprint: async () => 'fixture-version', ensureChildren: async () => {},
+    FrameValue: H.values, fingerprint: async () => 'fixture-version', ensureChildren: async () => {},
     FrameSpline: {request() {}, flush: async () => {}}, frameSyncEngineVisibility() {}, errorText: error => error.message,
     window: {frameEngine: {
       loadFileSource: async (file, options) => {
@@ -344,6 +344,7 @@ try {
   blobLinked = readHarness(oldBlob);
   const packagedLinks = await blobLinked.capture();
   check('Linked loading records blob companions once with an immutable key and exact digest', blobLinked.e.dependencies.length === 1 && blobLinked.e.dependencies[0].descriptor.kind === 'blob' && blobLinked.e.dependencies[0].signature === oldBlob && blobLinked.e.dependencies[0].digest === await sha256(Buffer.from('ephemeral companion bytes')) && blobLinked.calls.length === 2);
+  assert.equal(blobLinked.e.version, await sha256(H.values.encode(['fixture-version', [oldBlob, blobLinked.e.dependencies[0].digest]])));
   const resource = packagedLinks.files[0].dependencies[oldBlob];
   check('Linked export captures session blob bytes under an embedded resource path', await blobLinked.captures.get(resource).text() === 'ephemeral companion bytes');
   URL.revokeObjectURL(oldBlob);
@@ -446,7 +447,7 @@ export async function htmlPlayerEnvironmentCPUChecks() {
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const decodeRGBESource=extractFunction(html,'decodeRGBE');
-const envSource=extractBetween(html,'async updateEnvironment(envMode, envAssetId, envAsset, lights) {','// Convert Float32 -> Float16 RGBA');
+const envSource=extractBetween(html,'async updateEnvironment(envMode, envAssetId, envAsset, lights) {','if (this.envTex) releaseGPU(this.envTex);');
 const checks=[],check=(name,value)=>{assert.ok(value,name);checks.push({name,pass:true});};
 const radiance=signature=>{
   const head=new TextEncoder().encode(signature+'\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n');
@@ -483,7 +484,24 @@ for(const [label,bytes] of [
 check('Oversized HDR dimensions are rejected safely',decodeRGBE(new TextEncoder().encode('#?RADIANCE\n\n-Y 9999 +X 9999\n'))===null);
 check('Environment loader checks Radiance magic bytes before falling back to LDR image decode',hasCode(envSource,'envAsset.bytes[0] === 35 && envAsset.bytes[1] === 63')&&hasCode(envSource,'decodeRGBE(envAsset.bytes)'));
 check('Environment loader converts LDR image sRGB pixels to linear float and caps resolution',hasCode(envSource,'host.loadImage(envAsset.url)')&&hasCode(envSource,'Math.min(512,')&&hasCode(envSource,'Math.pow((s + 0.055) / 1.055, 2.4)'));
-check('Default studio environment builds procedural sky/fill lighting without external fetch',hasCode(envSource,"envMode === 'default'")&&hasCode(envSource,'studioPanels'));
+// Match the original 256x128 PWA dome including both CDFs and the Float64 weight.
+const env=vm.runInNewContext('({'+envSource+'return {half,cdf,totalWeight};}})',{frameWasm,decodeRGBE});
+for(const [label,mode,lights,digest] of [
+ ['Studio with panels','default',[],'c6ec6401d42e7a8e73cf18d06d41fbb9876129b88c157dfeea1e95fec4e7ead5'],
+ ['Sky under user lights','default',[{energy:0}],'b3ef0d02e68ff9c1b9970f9116e543929dd1add90a7ff466243dd34327a1249d'],
+ ['Off','off',[],'d24242a270f3b0de1eb9d7252a92a6dca95e0d47b66f5586a4af98040b385ae7']
+]){
+ const {half,cdf,totalWeight}=await env.updateEnvironment(mode,null,null,lights);
+ check(label+' matches original environment pixels and sampling weights',
+   createHash('sha256').update(half).update(cdf).update(Float64Array.of(totalWeight)).digest('hex')===digest);
+}
+const image=await env.updateEnvironment('image','asset',{bytes:radiance('#?RADIANCE')},[]);
+check('HDR image keeps its own linear pixels',image.half.length===8&&image.half[0]===0x3c00&&image.half[1]===0x3800);
+const panels=frameWasm.pathLights();
+check('Three finite studio emitters retain their angular extent and flux',panels.length===3&&
+ panels.every((l,i)=>l.halfAngle===[6.5,22,18][i]*Math.PI/180&&l.flux===[2.85,1.25,1.45][i]&&
+ Math.abs(Math.hypot(...l.dir)-1)<1e-14));
+assert.throws(()=>frameWasm.packEnvF16Cdf(null,0xffffffff,0xffffffff,1),/bounds/);
 
 console.log(JSON.stringify({pass:true,scope:'CPU HDR codec and path-tracer environment loader contract; no browser or GPU claim',indexSHA256:createHash('sha256').update(html).digest('hex'),checks},null,2));
     return finalizeCapturedScript("htmlPlayerEnvironmentCPU", _logs);

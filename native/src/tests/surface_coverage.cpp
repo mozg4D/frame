@@ -150,6 +150,23 @@ bool validatePlan(const SplineCageData& cage, const RmfRibbonPlan& plan) {
     }
     return true;
 }
+CanonicalMesh checkCpuPatch(const SplineCageData& cage, const SplinePatchOptions& options, const RmfRibbonPlan& plan) {
+    CanonicalMesh mesh;
+    if (!check(evaluateSplinePatch(cage, options, mesh) && mesh.positions.size() == plan.aliasCount,
+               "CPU consumes the same ribbon alias rows")) return {};
+    check(mesh.indices == plan.indices && mesh.triCellIds == plan.triCellIds &&
+          mesh.vertexEdgeFlags == plan.aliasEdgeFlags && mesh.triEdgeFlags == plan.triEdgeFlags &&
+          mesh.patchHardEdges == plan.patchHardEdges, "CPU preserves triangles, mask IDs and classified seams");
+    check(mesh.hasAuthoredUv == plan.hasAuthoredUv && mesh.uvs.size() == plan.aliasUvs.size() &&
+          !std::memcmp(mesh.uvs.data(), plan.aliasUvs.data(), mesh.uvs.size() * sizeof(Vec2f)),
+          "CPU preserves per-cell UVs");
+    for (const auto& [row, point] : plan.exactBoundaryPosOverrides)
+        check(!std::memcmp(&mesh.positions[row], &point, sizeof(point)), "CPU uses exact boundary positions");
+    check(mesh.normals.size() == plan.aliasCount && std::all_of(mesh.normals.begin(), mesh.normals.end(),
+          [](Vec3f n) { return close(length(n), 1, 1e-5); }), "CPU shading normals are finite and normalized");
+    return mesh;
+}
+
 void rmfTests() {
     RmfRibbonPlan stale; stale.indices = {1,2,3}; std::string error;
     context = "RMF invalid input";
@@ -221,6 +238,7 @@ void rmfTests() {
         const auto cube = cubeCage(); SplinePatchOptions options; options.mode=mode;options.subdiv=6;
         RmfRibbonPlan plan;
         if (check(buildRmfRibbonPlan(cube,options,plan), "mixed-winding cube builds") && validatePlan(cube,plan)) {
+            checkCpuPatch(cube, options, plan);
             const auto p=analyticPlanPositions(cube,plan); f64 volume=0;
             for(u32 t=0;t<plan.triCount;++t) volume+=dot(p[plan.indices[t*3]],cross(p[plan.indices[t*3+1]],p[plan.indices[t*3+2]]))/6;
             check(close(volume,1,1e-5), "closed-shell orientation yields positive analytic unit-cube volume");
@@ -230,6 +248,7 @@ void rmfTests() {
         ring.sourceCells.clear();ring.segments.clear(); SplineCell cap;
         face(ring,{0,1,2,3},&cap);face(ring,{4,5,6,7},&cap);ring.sourceCells.push_back(cap);
         if(check(buildRmfRibbonPlan(ring,options,plan),"cap with authored hole builds")&&validatePlan(ring,plan)) {
+            checkCpuPatch(ring, options, plan);
             const auto p=analyticPlanPositions(ring,plan);f64 area=0;
             for(u32 t=0;t<plan.triCount;++t) {
                 const auto a=p[plan.indices[t*3]],b=p[plan.indices[t*3+1]],c=p[plan.indices[t*3+2]],center=(a+b+c)*(1.0/3);
@@ -248,19 +267,35 @@ void rmfTests() {
         if(rotate){for(auto&v:cage.vertices)std::swap(v.pos.x,v.pos.y);for(auto&e:cage.segments){std::swap(e.ha.x,e.ha.y);std::swap(e.hb.x,e.hb.y);}}
         RmfRibbonPlan plan;SplinePatchOptions options;options.subdiv=16;
         if(check(buildRmfRibbonPlan(cage,options,plan),"curved strip builds")&&validatePlan(cage,plan)) {
+            checkCpuPatch(cage, options, plan);
             check(plan.triCount>2,"curved edges receive more than a single quad");
             if(!uneven)check(std::all_of(plan.aliasEdgeFlags.begin(),plan.aliasEdgeFlags.end(),[](u32 f){return f!=0;}),
                               "parallel narrow strip keeps a single row without artificial interior controls");
         }
     }
-    context="RMF Organic 256 and LOD";
+    context="RMF twisted ruled strip with UVs";
+    for (SplinePatchMode mode : {SplinePatchMode::Cad, SplinePatchMode::Organic}) {
+        auto strip = polygon({{0,0,0},{100,0,0},{100,4,1},{0,4,0}});
+        PatchUvTable uv;
+        uv.byIndex = {{{0,0},{1,0},{1,1},{0,1}}};
+        SplinePatchOptions options{.mode=mode,.subdiv=6,.patchUV=&uv};
+        RmfRibbonPlan plan;
+        if (check(buildRmfRibbonPlan(strip, options, plan), "ruled strip with UVs builds")) {
+            const auto mesh = checkCpuPatch(strip, options, plan);
+            if (mode == SplinePatchMode::Cad)
+                check(std::any_of(mesh.positions.begin(), mesh.positions.end(), [](Vec3f p) {
+                    return close(p.x,50) && close(p.y,2) && close(p.z,.25);
+                }), "twist refinement contains the exact ruled center");
+        }
+    }
+    context="RMF Organic 257 and LOD";
     const auto cage=polygon({{0,0,0},{1,0,0},{1,1,0},{0,1,0}});
     for(f32 lod:{0.01f,.125f,.5f,1.f,2.f}){
-        SplinePatchOptions options;options.mode=SplinePatchMode::Organic;options.subdiv=256;options.lodScale=lod;
+        SplinePatchOptions options;options.mode=SplinePatchMode::Organic;options.subdiv=257;options.lodScale=lod;
         RmfRibbonPlan plan;
-        if(check(buildRmfRibbonPlan(cage,options,plan),"Organic maximum subdivision builds")){
-            const u32 n=std::clamp(static_cast<u32>(std::floor(256.0*static_cast<f64>(lod)+0.5)),1u,256u);
-            check(plan.effectiveSubdiv==n&&plan.triCount==2*n*n&&plan.aliasCount==(n+1)*(n+1),"LOD scales full 256 subdivision with exact clamping/counts");
+        if(check(buildRmfRibbonPlan(cage,options,plan),"Organic authored subdivision builds")){
+            const u32 n=std::clamp(static_cast<u32>(std::floor(257.0*static_cast<f64>(lod)+0.5)),1u,257u);
+            check(plan.effectiveSubdiv==n&&plan.triCount==2*n*n&&plan.aliasCount==(n+1)*(n+1),"LOD scales full 257 subdivision with exact counts");
             check(std::all_of(plan.indices.begin(),plan.indices.end(),[&](u32 i){return i<plan.aliasCount;}),"high subdivision indices remain valid");
         }
     }

@@ -14,15 +14,6 @@ namespace frame::editor::fields {
 
 // Authoritative FrameFields / FrameParameters contract constants shared by
 // Windows DX12 and WebAssembly PWA (zero Win32/DX12/exception/RTTI headers).
-inline constexpr size_t kMaxNativeNameUtf16  = 4096u;
-inline constexpr size_t kMaxFieldNameUtf16   = 128u;
-inline constexpr size_t kMaxParamStringUtf16 = 16384u;
-inline constexpr size_t kMaxBatchRequests    = 128u;
-inline constexpr size_t kMaxFieldsPerOwner   = 512u;
-inline constexpr size_t kMaxEnumChoices      = 128u;
-inline constexpr size_t kMaxResponseBytes    = 262144u;
-inline constexpr size_t kMaxResponseValues   = 8192u;
-inline constexpr size_t kMaxResponseDepth    = 64u;
 
 enum class ValueKind : u8 {
     Number  = 0,
@@ -74,8 +65,6 @@ enum class FieldStatus : u32 {
     InvalidEnum          = 15,
     InvalidParamString   = 16,
     BatchLimitExceeded   = 17,
-    ResponseStructure    = 18,
-    ResponseBytes        = 19,
 };
 
 enum class FieldAccess : u8 {
@@ -175,9 +164,6 @@ FieldStatus validateNumericValue(bool hasMin, f64 minVal, bool hasMax, f64 maxVa
 
 // Shared batch preflight validator invoked identically by Native DX12 and Web WASM.
 FieldStatus validateWriteBatch(std::span<const FieldWriteCheckRow> rows, u32& outFailedIndex);
-
-// Count containers and scalar values, excluding property names. The root is at depth zero.
-FieldStatus validateResponse(size_t bytes, size_t values, size_t depth);
 
 const char* statusErrorCode(FieldStatus status);
 const char* statusErrorMessage(FieldStatus status);

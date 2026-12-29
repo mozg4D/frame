@@ -38,8 +38,7 @@ function authorValue(fixture){
 
 export const authorValueCpuStages=authorValueCases.map(fixture=>({id:fixture.id,run:()=>authorValue(fixture)}));
 authorValueCpuStages.push({id:'G11-06-packed',run:()=>{
-  // The native validator re-encodes the payload. An extra tag per element
-  // would put all three admissible vectors above the 4 MiB wire limit.
+  // Identical scalar forms on either side of the former 4 MiB boundary.
   const checks=[];
   for(const [name,n,number,expected,suffix=''] of [['f64',685000,0.25,4190178],['negative zero',685000,-0,4190178],
       ['i32',697354,0,4194304,'xx'],['oversize',697354,0,4194305,'xxx']]){
@@ -48,8 +47,7 @@ authorValueCpuStages.push({id:'G11-06-packed',run:()=>{
     const bytes=FrameValue.encode({version:1,revision:1,records:[record]});
     assert.equal(bytes.byteLength,expected,name+' fixture size');
     const error=frameWasm.authorValidate(3,bytes);
-    if(expected<=4194304)assert.equal(error,'',name);
-    else assert.match(error,/encoded limit/i);
+    assert.equal(error,'',name);
     checks.push(name);
   }
   return {checks};
@@ -61,8 +59,8 @@ authorValueCpuStages.push({id:'G11-06-over-limit',run:()=>{
   const initial=data.get(node.nativeHash);
   // The values alone consume 4 MiB. Keys and envelope text exceed it.
   const over=valueRecord({item:()=>'A'.repeat(8192)});
-  assert.throws(()=>data.replace(node.nativeHash,stamp(initial),[over]),{code:'INVALID_ARGUMENT'});
-  assert.deepEqual(data.get(node.nativeHash),initial);
-  return {checks:['over-limit text rejected before publication']};
+  data.replace(node.nativeHash,stamp(initial),[over]);
+  assert.deepEqual(data.get(node.nativeHash).data.records[0].payload,over.payload);
+  return {checks:['large payload published in full']};
 }});
 if(isMainModule(import.meta.url))await runCPUSuite('document-author-values-cpu',authorValueCpuStages,{cli:true});

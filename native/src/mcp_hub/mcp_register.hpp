@@ -91,13 +91,13 @@ inline void registerJsonMcpClient(const std::string& label,
         }
     }
 
-    Json* servers = root.getMut("mcpServers");
+    Json* servers = root.findKeyMut("mcpServers");
     if (!servers || !servers->isObject()) {
         root.set("mcpServers", Json::makeObject());
-        servers = root.getMut("mcpServers");
+        servers = root.findKeyMut("mcpServers");
     }
 
-    if (const Json* existing = servers->get("frame"); existing && existing->isObject()) {
+    if (const Json* existing = servers->findKey("frame"); existing && existing->isObject()) {
         if (existing->getString("command") == hubExeUtf8) {
             rep.unchanged.push_back(label);
             return;

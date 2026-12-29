@@ -789,9 +789,9 @@ private:
                 std::lock_guard<std::mutex> lk(mu_);
                 if (const auto k = msg.getString("kind"); !k.empty()) conn->info.kind = k;
                 if (const auto n = msg.getString("name"); !n.empty()) conn->info.name = n;
-                if (msg.get("file")) conn->info.file = msg.getString("file");
-                if (msg.get("pid")) conn->info.pid = static_cast<std::int64_t>(msg.getNumber("pid", 0));
-                if (msg.get("focused")) {
+                if (msg.findKey("file")) conn->info.file = msg.getString("file");
+                if (msg.findKey("pid")) conn->info.pid = static_cast<std::int64_t>(msg.getNumber("pid", 0));
+                if (msg.findKey("focused")) {
                     const bool foc = msg.getBool("focused", false);
                     conn->info.focused = foc;
                     if (foc) conn->info.lastFocusedMs = net::nowMs();
@@ -806,7 +806,7 @@ private:
                 if (p) {
                     std::lock_guard<std::mutex> plk(p->mu);
                     p->ok = msg.getBool("ok", false);
-                    if (const Json* r = msg.get("result")) p->result = *r;
+                    if (const Json* r = msg.findKey("result")) p->result = *r;
                     p->error = msg.getString("error");
                     p->done = true;
                     p->cv.notify_all();

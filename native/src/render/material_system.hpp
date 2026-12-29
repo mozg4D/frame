@@ -25,7 +25,7 @@ struct DecodedImageRgba8 {
 // into a single StructuredBuffer<GpuMaterial>.
 class MaterialSystem {
 public:
-    bool init(gpu::Dx12Context& ctx);
+    bool init(gpu::Dx12Context& ctx, JobSystem* jobs = nullptr);
     void shutdown();
 
     // Standalone WIC image decoder (PNG/JPEG/BMP/WebP/TIFF/GIF from memory bytes -> RGBA8)
@@ -43,7 +43,8 @@ public:
     static bool decodeRadianceHdrBytes(std::span<const u8> bytes,
                                        u32& outW,
                                        u32& outH,
-                                       std::vector<f32>& outRgba32f);
+                                       std::vector<f32>& outRgba32f,
+                                       u32 maxDimension = UINT32_MAX);
 
     // Environment dome control: 0 = Default Studio, 1 = Off, 2 = Equirectangular HDRI/Image
     bool loadEnvironmentImage(const std::filesystem::path& path);
@@ -51,7 +52,6 @@ public:
     void setEnvironmentMode(u32 mode);
     u32  environmentMode() const { return envMode_; }
     u32  envBindingWord() const;       // 0xFFFFFFFF = Default (DXR analytic dome), 0xFFFFFFFE = Off, else HDRI SRV
-    u32  envVisBufBindingWord() const; // Studio SRV | 0x80000000, 0xFFFFFFFE = Off, else image HDRI SRV
     u64  envRevision() const { return envRevision_; }
     const std::filesystem::path& envImagePath() const { return envImagePath_; }
 
@@ -79,9 +79,17 @@ public:
     const std::filesystem::path& fallbackAssetDir() const { return fallbackAssetDir_; }
 
 private:
-    u32 ensureTextureUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir);
-    u32 ensureDerivedNormalUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir);
+    struct Texture {
+        gpu::GpuTexture color, normal;
+        u64 hash = 0;
+        u32 recipe = 0;
+        u8 alpha = 0; // Opaque, cutout, blend
+    };
+    void releaseAsset(Texture& texture);
+    gpu::GpuTexture uploadImage(DecodedImageRgba8& image, const wchar_t* label, u8* alpha = nullptr);
+    Texture* ensureTextureUploaded(const TextureAssetRecord&, const std::filesystem::path&, bool derive);
 
+    JobSystem*        jobs_ = nullptr;
     gpu::Dx12Context* ctx_ = nullptr;
     gpu::GpuBuffer    materialsBuf_;
     u32               materialCapacity_ = 0;
@@ -89,23 +97,13 @@ private:
     u64               syncedRevision_   = 0;
     std::vector<u8>   matKindFlags_; // bit 0 = transparent, bit 1 = cutout
 
-    std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> texturesByGuid_;
-    std::unordered_map<Guid128, u64, Guid128Hash>             textureHashByGuid_;
-    std::unordered_map<Guid128, u8, Guid128Hash>              textureAlphaKindByGuid_; // 0=Opaque, 1=BinaryCutout, 2=SoftBlend
-    std::unordered_map<Guid128, gpu::GpuTexture, Guid128Hash> derivedNormalsByGuid_;
-    std::unordered_map<Guid128, u64, Guid128Hash>             derivedNormalHashByGuid_;
+    std::unordered_map<Guid128, Texture, Guid128Hash> texturesByGuid_;
     std::unordered_map<std::string, gpu::GpuTexture>          standaloneTexturesByPath_;
 
     u32                   envMode_     = 0u; // 0=Default, 1=Off, 2=Image
     u64                   envRevision_ = 1u;
     std::filesystem::path envImagePath_;
     gpu::GpuTexture       envTex_;
-    gpu::GpuTexture       studioEnvTex_; // Built-in GGX-prefiltered Studio dome and panels
-    gpu::GpuTexture       studioAmbientEnvTex_; // Same dome without panels when authored lights are present
-    bool                  studioHasUserLights_ = false;
-    u64                   studioLightRevision_ = 0;
-    u64                   studioVisibilityRevision_ = 0;
-    u64                   studioStructureRevision_ = 0;
     std::filesystem::path fallbackAssetDir_;
 };
 

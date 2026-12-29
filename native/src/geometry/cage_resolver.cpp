@@ -1,6 +1,7 @@
 #include "geometry/cage_resolver.hpp"
 
 #include "core/math.hpp"
+#include "core/expansion_budget.hpp"
 #include "geometry/spline_sampling.hpp"
 
 #include <algorithm>
@@ -133,12 +134,12 @@ Vec3d cubicEndTangent(const std::array<Vec3d, 4>& c, f64 t) {
     return c[3] - c[0];
 }
 
-// Matches index.html nestPlanarRegions(simple, children, eps) L2857-2905
 struct NestItem {
     const std::vector<Vec2d>* poly = nullptr;
     f64 area = 0.0;
     u32 component = 0;
     i32 parentRegion = -1;
+    bool canBeHole = true;
 };
 
 void nestPlanarRegions(std::vector<NestItem>& simple,
@@ -214,7 +215,7 @@ void nestPlanarRegions(std::vector<NestItem>& simple,
             if (otherHi < boxLo) continue;
             active[count++] = other;
             const auto& cand = simple[other.regionIdx];
-            if (other.left > box.left || other.right < box.right || other.top < box.top || other.bottom > box.bottom ||
+            if (!region.canBeHole || other.left > box.left || other.right < box.right || other.top < box.top || other.bottom > box.bottom ||
                 cand.component == region.component || cand.area <= region.area ||
                 (bestIdx >= 0 && (cand.area > bestArea || (cand.area == bestArea && other.order > bestOrder)))) {
                 continue;
@@ -572,42 +573,6 @@ bool buildExGraph(const std::vector<ExNode>& inNodes,
     return true;
 }
 
-u32 effectiveLoopSides(const ExGraph& G, const std::vector<u32>& loop) {
-    u32 sides = 0;
-    const size_t n = loop.size();
-    for (size_t s = 0; s < n; ++s) {
-        if (!G.continues(loop[(s + n - 1u) % n], loop[s])) ++sides;
-    }
-    return sides;
-}
-
-bool loopHasChord(const ExGraph& G, const std::vector<u32>& loop) {
-    std::unordered_set<u32> verts;
-    std::unordered_set<u32> usedEdges;
-    std::unordered_set<u64> pairKeys;
-    const u64 nNodes = static_cast<u64>(G.nodes.size());
-    for (u32 he : loop) {
-        const u32 u = G.from(he);
-        const u32 v = G.to(he);
-        verts.insert(u);
-        usedEdges.insert(he >> 1u);
-        const u32 lo = std::min(u, v), hi = std::max(u, v);
-        pairKeys.insert(static_cast<u64>(lo) * nNodes + hi);
-    }
-    for (u32 u : verts) {
-        for (u32 he : G.adj[u]) {
-            const u32 eid = he >> 1u;
-            if (usedEdges.contains(eid)) continue;
-            const auto& e = G.edges[eid];
-            if (verts.contains(e.a) && verts.contains(e.b)) {
-                const u32 lo = std::min(e.a, e.b), hi = std::max(e.a, e.b);
-                if (!pairKeys.contains(static_cast<u64>(lo) * nNodes + hi)) return true;
-            }
-        }
-    }
-    return false;
-}
-
 bool digonNeighborsValid(const ExGraph& G, const std::vector<u32>& loop) {
     if (loop.size() != 2u) return true;
     const u32 u = G.from(loop[0]);
@@ -957,6 +922,52 @@ bool solveClosedShell(const ExGraph& G,
                       std::vector<u32>& outChosen,
                       SearchStats& stats);
 
+u32 searchShare(u32 budget, size_t parts) {
+    return budget ? std::max<u32>(1u, budget / static_cast<u32>(parts)) : 0u;
+}
+
+// Both shell searches visit ordered alternatives and exclude earlier siblings.
+// Keep that order on an explicit stack, charging only live branches.
+bool searchShell(u32& nodes, u32 budget, auto choices, auto take, auto undo, auto lock, auto unlock) {
+    struct Level {
+        std::vector<u32> ids;
+        size_t next = 0;
+        u64 bytes() const { return 2 * sizeof(Level) + ids.capacity() * sizeof(u32); }
+    };
+    ExpansionBudget memory{ExpansionBudget::available()};
+    std::vector<Level> stack;
+    bool limited = false;
+    for (;;) {
+        if (nodes != kInvalidU32) ++nodes;
+        limited = budget && nodes > budget;
+        if (!limited) {
+            Level level;
+            choices(level.ids);
+            if (!level.ids.empty()) {
+                if (memory.take(level.bytes())) {
+                    take(level.ids.front());
+                    stack.push_back(std::move(level));
+                    continue;
+                }
+                limited = true;
+            }
+        }
+        for (;;) {
+            if (stack.empty()) return limited;
+            auto& level = stack.back();
+            const auto id = level.ids[level.next];
+            undo(id);
+            if (!limited && level.next + 1 < level.ids.size() && lock(id)) {
+                take(level.ids[++level.next]);
+                break;
+            }
+            for (size_t j = 0; j < level.next; ++j) unlock(level.ids[j]);
+            memory.remaining += level.bytes();
+            stack.pop_back();
+        }
+    }
+}
+
 std::vector<u32> solveOpenComponent(const ExGraph& G,
                                     const std::vector<ExCandidate>& S,
                                     u32 budget,
@@ -1106,7 +1117,7 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
         if (!clusterMap.contains(root)) clusterOrder.push_back(root);
         clusterMap[root].push_back(active[ai]);
     }
-    const u32 clusterBudget = std::max<u32>(1000u, budget / static_cast<u32>(clusterOrder.size()));
+    const u32 clusterBudget = searchShare(budget, clusterOrder.size());
     std::vector<u32> kept = fixed;
     u32 totalNodes = 0;
     bool anyAmbiguous = false;
@@ -1171,9 +1182,9 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
                 vertActiveCorners[vertToLocal[c.v]].push_back({static_cast<u32>(ci), c.peid, c.eid});
             }
         }
-        std::vector<u16> deg(elen), lockedDeg(elen);
+        std::vector<u32> deg(elen), lockedDeg(elen);
         for (size_t le = 0; le < elen; ++le) {
-            deg[le] = static_cast<u16>(baseDeg[le] + edgeActive[le].size());
+            deg[le] = static_cast<u32>(baseDeg[le] + edgeActive[le].size());
             lockedDeg[le] = baseDeg[le];
         }
         std::vector<u8> alive(r, 1u), locked(r, 0u);
@@ -1190,7 +1201,6 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
         std::unordered_set<u32> common;
         bool ambiguous = false;
         u32 nodes = 0;
-        bool limited = false;
 
         auto dropCand = [&](u32 ci) {
             alive[ci] = 0u; ++dropped; keptCost -= candCost[ci];
@@ -1290,15 +1300,15 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
             return pinched;
         };
 
-        auto search = [&](auto& self) -> void {
-            if (++nodes > clusterBudget) { limited = true; return; }
+        std::vector<u8> usedCand(r);
+        auto choices = [&](std::vector<u32>& opts) {
             if (unused > bestU) return;
             i32 pickEdge = -1;
             u32 pickSlack = std::numeric_limits<u32>::max();
             u32 pickDeg = 0;
             u32 maxNeed = 0;
             u32 disjointSum = 0;
-            std::vector<u8> usedCand(r, 0u);
+            std::fill(usedCand.begin(), usedCand.end(), u8{0});
             for (size_t le = 0; le < elen; ++le) {
                 if (deg[le] <= 2u) continue;
                 const u32 need = deg[le] - 2u;
@@ -1327,7 +1337,6 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
                 std::vector<u32> odd;
                 if (clusterOrientConflict(odd)) {
                     if (unused == bestU && dropped + 1u > bestDropped) return;
-                    std::vector<u32> opts;
                     for (u32 ci : odd) if (alive[ci] && !locked[ci]) opts.push_back(ci);
                     if (opts.empty()) return;
                     std::sort(opts.begin(), opts.end(), [&](u32 a, u32 b) {
@@ -1336,17 +1345,6 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
                         if (candCost[a] != candCost[b]) return candCost[a] > candCost[b];
                         return a < b;
                     });
-                    std::vector<u32> lockedHere;
-                    for (size_t idx = 0; idx < opts.size(); ++idx) {
-                        const u32 ci = opts[idx];
-                        dropCand(ci); self(self); undropCand(ci);
-                        if (limited) break;
-                        if (idx + 1u < opts.size()) {
-                            if (!lockCand(ci)) break;
-                            lockedHere.push_back(ci);
-                        }
-                    }
-                    for (u32 ci : lockedHere) unlockCand(ci);
                     return;
                 }
                 const u32 pinched = countPinched();
@@ -1377,11 +1375,10 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
                 return;
             }
             const u32 needDrop = deg[pickEdge] - 2u;
-            std::vector<u32> opts;
             for (const auto& entry : edgeActive[pickEdge]) {
                 if (alive[entry.ci] && !locked[entry.ci]) opts.push_back(entry.ci);
             }
-            if (opts.size() < needDrop) return;
+            if (opts.size() < needDrop) { opts.clear(); return; }
             std::sort(opts.begin(), opts.end(), [&](u32 a, u32 b) {
                 const u32 ua = newUnused(a), ub = newUnused(b);
                 if (ua != ub) return ua < ub;
@@ -1390,25 +1387,15 @@ std::vector<u32> solveOpenComponent(const ExGraph& G,
                 if (candCost[a] != candCost[b]) return candCost[a] > candCost[b];
                 return a < b;
             });
-            std::vector<u32> lockedHere;
-            for (size_t idx = 0; idx <= opts.size() - needDrop; ++idx) {
-                const u32 ci = opts[idx];
-                dropCand(ci); self(self); undropCand(ci);
-                if (limited) break;
-                if (idx < opts.size() - needDrop) {
-                    if (!lockCand(ci)) break;
-                    lockedHere.push_back(ci);
-                }
-            }
-            for (u32 ci : lockedHere) unlockCand(ci);
+            opts.resize(opts.size() - needDrop + 1u);
         };
-        search(search);
+        const bool limited = searchShell(nodes, clusterBudget, choices, dropCand, undropCand, lockCand, unlockCand);
 
         if (limited && !hasBestSet) {
             std::fill(alive.begin(), alive.end(), u8{1});
             unused = 0; dropped = 0; keptCost = 0.0;
             for (size_t ci = 0; ci < r; ++ci) keptCost += candCost[ci];
-            for (size_t le = 0; le < elen; ++le) deg[le] = static_cast<u16>(baseDeg[le] + edgeActive[le].size());
+            for (size_t le = 0; le < elen; ++le) deg[le] = static_cast<u32>(baseDeg[le] + edgeActive[le].size());
             for (;;) {
                 i32 bestCi = -1;
                 u32 bestNu = std::numeric_limits<u32>::max();
@@ -1507,12 +1494,12 @@ std::vector<u32> solveOpenFallback(const ExGraph& G,
                                    bool partitioned,
                                    SearchStats& stats) {
     if (S.empty()) return {};
-    const u32 budget = std::max<u32>(1000u, maxSearchNodes ? maxSearchNodes : std::max<u32>(30000u, 64u * static_cast<u32>(G.edges.size())));
+    const u32 budget = maxSearchNodes;
     if (!partitioned) {
         std::vector<SubComponent> parts;
         if (splitComponents(G, S, parts)) {
             std::vector<u32> out;
-            const u32 subBudget = std::max<u32>(1000u, budget / static_cast<u32>(parts.size()));
+            const u32 subBudget = searchShare(budget, parts.size());
             u32 nodes = 0, ignored = 0;
             bool ambiguous = false, complete = true, limited = false;
             for (const auto& part : parts) {
@@ -1562,7 +1549,7 @@ bool solveClosedShell(const ExGraph& G,
             u32 nodes = 0;
             bool ambiguous = false, complete = true;
             f64 score = 0.0;
-            const u32 subBudget = std::max<u32>(100u, maxSearchNodes / static_cast<u32>(parts.size()));
+            const u32 subBudget = searchShare(maxSearchNodes, parts.size());
             for (const auto& part : parts) {
                 SearchStats sub{};
                 std::vector<u32> subChosen;
@@ -1623,7 +1610,6 @@ bool solveClosedShell(const ExGraph& G,
     bool hasBest = false;
     f64 bestScore = std::numeric_limits<f64>::infinity();
     u32 nodes = 0;
-    bool limitHit = false;
     u32 solutions = 0;
     std::unordered_set<u32> common;
     std::vector<u32> bestSorted;
@@ -1635,21 +1621,26 @@ bool solveClosedShell(const ExGraph& G,
         return true;
     };
 
-    auto dfs = [&](auto& self, f64 curScore) -> void {
-        if (++nodes > maxSearchNodes) { limitHit = true; return; }
+    std::vector<f64> scores{0.0};
+    std::vector<u32> avail;
+    auto choices = [&](std::vector<u32>& result) {
+        const f64 curScore = scores.back();
         if (curScore > bestScore) return;
         i32 pickEdge = -1;
         std::vector<u32> pickCands;
         u32 pickNeed = 0;
         for (size_t eid = 0; eid < m; ++eid) {
             if (eCount[eid] < 2u) {
-                std::vector<u32> avail;
-                for (u32 ci : eToCands[eid]) if (!excluded[ci] && canAdd(ci)) avail.push_back(ci);
                 const u32 need = 2u - eCount[eid];
+                avail.clear();
+                for (u32 ci : eToCands[eid]) if (!excluded[ci] && canAdd(ci)) {
+                    avail.push_back(ci);
+                    if (pickEdge >= 0 && avail.size() >= need && avail.size() >= pickCands.size()) break;
+                }
                 if (avail.size() < need) return;
                 if (pickEdge < 0 || avail.size() < pickCands.size()) {
                     pickEdge = static_cast<i32>(eid);
-                    pickCands = std::move(avail);
+                    pickCands.swap(avail);
                     pickNeed = need;
                 }
             }
@@ -1683,23 +1674,23 @@ bool solveClosedShell(const ExGraph& G,
             if (S[a].cost != S[b].cost) return S[a].cost < S[b].cost;
             return a < b;
         });
-        std::vector<u32> exclHere;
-        for (size_t idx = 0; idx <= pickCands.size() - pickNeed; ++idx) {
-            const u32 ci = pickCands[idx];
-            usedCand[ci] = 1u;
-            chosen.push_back(ci);
-            for (u32 eid : S[ci].edgeIds) ++eCount[eid];
-            self(self, curScore + S[ci].cost);
-            for (u32 eid : S[ci].edgeIds) --eCount[eid];
-            chosen.pop_back();
-            usedCand[ci] = 0u;
-            excluded[ci] = 1u;
-            exclHere.push_back(ci);
-            if (limitHit) break;
-        }
-        for (u32 ci : exclHere) excluded[ci] = 0u;
+        pickCands.resize(pickCands.size() - pickNeed + 1u);
+        result = std::move(pickCands);
     };
-    dfs(dfs, 0.0);
+    auto take = [&](u32 ci) {
+        usedCand[ci] = 1u;
+        chosen.push_back(ci);
+        scores.push_back(scores.back() + S[ci].cost);
+        for (u32 eid : S[ci].edgeIds) ++eCount[eid];
+    };
+    auto undo = [&](u32 ci) {
+        for (u32 eid : S[ci].edgeIds) --eCount[eid];
+        scores.pop_back();
+        chosen.pop_back();
+        usedCand[ci] = 0u;
+    };
+    const bool limitHit = searchShell(nodes, maxSearchNodes, choices, take, undo,
+        [&](u32 ci) { excluded[ci] = 1u; return true; }, [&](u32 ci) { excluded[ci] = 0u; });
 
     stats.searchNodes = nodes;
     stats.selectionSearchComplete = !limitHit;
@@ -1738,12 +1729,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         if (outError) *outError = "Invalid option curveSamples";
         return false;
     }
-    const u32 autoCycleVisits = std::max<u32>(1000000u, 4096u * static_cast<u32>(rawNodes.size()));
-    const u32 autoMaxCandidates = std::max<u32>(30000u, 128u * static_cast<u32>(rawEdges.size()));
-    const u32 autoMaxSearchNodes = std::max<u32>(30000u, 64u * static_cast<u32>(rawEdges.size()));
-    const u32 maxCycleVisits = opts.maxCycleVisits ? opts.maxCycleVisits : autoCycleVisits;
-    const u32 maxCandidates = opts.maxCandidates ? opts.maxCandidates : autoMaxCandidates;
-    const u32 maxSearchNodes = opts.maxSearchNodes ? opts.maxSearchNodes : autoMaxSearchNodes;
+    const u32 maxSearchNodes = opts.maxSearchNodes;
 
     ExGraph G;
     if (!buildExGraph(rawNodes, rawEdges, opts.tolerance, opts.curveSamples, G, outError)) return false;
@@ -1841,32 +1827,42 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
     std::unordered_set<std::string> seenKeys;
     bool candidateCapReached = false;
 
+    ExpansionBudget candidateBytes{ExpansionBudget::available()};
     auto addCandidate = [&](std::vector<std::vector<u32>> loops, bool planar, bool hasArea, f64 area) {
-        if (loops.empty()) return;
-        for (const auto& lp : loops) if (lp.size() < 2u) return;
-        if (!planar) {
-            if (loops.size() != 1u) return;
-            const u32 eff = effectiveLoopSides(G, loops[0]);
-            if (eff < 2u || eff > 5u) return;
-        }
-        for (const auto& lp : loops) if (!digonNeighborsValid(G, lp)) return;
+        if (loops.empty()) return true;
+        for (const auto& lp : loops) if (lp.size() < 2u) return true;
+        for (const auto& lp : loops) if (!digonNeighborsValid(G, lp)) return true;
 
         std::vector<u32> flatIds;
         for (const auto& lp : loops) for (u32 he : lp) flatIds.push_back(he >> 1u);
         std::vector<u32> sorted = flatIds;
         std::sort(sorted.begin(), sorted.end());
-        std::string key;
-        key.reserve(sorted.size() * 6u);
-        for (size_t i = 0; i < sorted.size(); ++i) {
-            if (i) key.push_back(',');
-            key += std::to_string(sorted[i]);
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) return true;
+        std::string key(reinterpret_cast<const char*>(sorted.data()), sorted.size() * sizeof(u32));
+        if (seenKeys.contains(key)) return true;
+        if (opts.maxCandidates && S.size() >= opts.maxCandidates) { candidateCapReached = true; return true; }
+        // Account for candidate vector growth, loop storage and the deduplication key.
+        u64 bytes = 2 * sizeof(ExCandidate) + sizeof(key) + key.capacity() +
+            loops.capacity() * sizeof(loops[0]) + flatIds.capacity() * sizeof(u32);
+        for (const auto& loop : loops) bytes += loop.capacity() * sizeof(u32);
+        if (S.size() >= kInvalidU32 || !candidateBytes.take(bytes)) {
+            if (outError) *outError = "Insufficient storage for spline cell candidates";
+            return false;
         }
-        if (seenKeys.contains(key)) return;
-        if (S.size() >= maxCandidates) { candidateCapReached = true; return; }
         seenKeys.insert(std::move(key));
-        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) return;
         const u32 sides = static_cast<u32>(flatIds.size());
         S.push_back({std::move(loops), std::move(flatIds), planar, hasArea, area, sides, static_cast<f64>(sides) * static_cast<f64>(sides)});
+        return true;
+    };
+
+    // Cache each edge in authored direction. Each projected half-edge
+    // contributes the first sample through the one before its endpoint.
+    std::vector<std::vector<Vec3d>> samples(G.edges.size());
+    auto appendSamples = [&](const ExPlane& pl, u32 he, std::vector<Vec2d>& poly) {
+        auto& pts = samples[he >> 1u];
+        if (pts.empty()) pts = G.sampleHalfEdge(he & ~1u);
+        for (size_t k = 0; k + 1u < pts.size(); ++k)
+            poly.push_back(pl.project(pts[(he & 1u) ? pts.size() - 1u - k : k]));
     };
 
     // Stage 1: Planar clustering & CCW half-edge face walk (index.html L3901-4039)
@@ -1883,16 +1879,6 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
             }
         };
         std::unordered_map<BinKey, std::unordered_map<i64, std::vector<u32>>, BinHash> planeGrid;
-        std::unordered_map<u32, std::vector<Vec3d>> sampleCache;
-        auto getSamples = [&](u32 he) -> std::vector<Vec3d> {
-            const u32 eid = he >> 1u;
-            auto it = sampleCache.find(eid);
-            if (it == sampleCache.end()) it = sampleCache.emplace(eid, G.sampleHalfEdge(2u * eid)).first;
-            std::vector<Vec3d> pts = it->second;
-            if (he & 1u) std::reverse(pts.begin(), pts.end());
-            return pts;
-        };
-
         const Vec3d origin = G.edges[0].cp[0];
         bool axisPlane = false;
         for (int k = 0; k < 3; ++k) {
@@ -1961,36 +1947,48 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
             }
         }
 
+        // Dense graph IDs make plane-local hash tables unnecessary. Reset
+        // only the touched vertices and stamp edges as each plane reaches them.
+        struct EdgeVisit { u32 plane = kInvalidU32, loop = kInvalidU32; bool pruned{}, used[2]{}; };
+        struct DirKey { f64 angle, bend; u32 he; };
+        std::vector<EdgeVisit> seen(G.edges.size());
+        std::vector<DirKey> dirs;
+        std::vector<std::vector<u32>> padj(G.adj.size());
+        std::vector<u32> visited(G.adj.size(), kInvalidU32), pdeg(G.adj.size()), vComp(G.adj.size());
+        std::vector<u32> stack, vertices, planeEdges;
         u32 planarRegions = 0, planarHoles = 0;
         for (auto& pl : planes) {
-            std::sort(pl.seeds.begin(), pl.seeds.end());
-            pl.seeds.erase(std::unique(pl.seeds.begin(), pl.seeds.end()), pl.seeds.end());
-
-            std::unordered_set<u32> planeEdgeSet, checkedEdges, visitedVerts(pl.seeds.begin(), pl.seeds.end());
-            std::vector<u32> stack = pl.seeds;
-            std::unordered_map<u32, std::vector<u32>> padj;
+            for (auto v : vertices) padj[v].clear();
+            vertices.clear();
+            planeEdges.clear();
+            auto visit = [&](u32 v) {
+                if (visited[v] == pl.order) return;
+                visited[v] = pl.order;
+                vertices.push_back(v);
+                stack.push_back(v);
+            };
+            for (u32 v : pl.seeds) visit(v);
             while (!stack.empty()) {
                 const u32 v = stack.back(); stack.pop_back();
                 for (u32 he : G.adj[v]) {
                     const u32 eid = he >> 1u;
-                    if (!checkedEdges.insert(eid).second) continue;
+                    if (seen[eid].plane == pl.order) continue;
+                    seen[eid] = EdgeVisit{pl.order};
                     const auto& e = G.edges[eid];
                     bool onPlane = true;
                     for (int k = 0; k < 4; ++k) {
                         if (std::abs(dot(pl.n, e.cp[k]) - pl.d) > G.eps) { onPlane = false; break; }
                     }
                     if (!onPlane) continue;
-                    planeEdgeSet.insert(eid);
+                    planeEdges.push_back(eid);
                     padj[e.a].push_back(2u * eid);
                     padj[e.b].push_back(2u * eid + 1u);
-                    if (visitedVerts.insert(e.a).second) stack.push_back(e.a);
-                    if (visitedVerts.insert(e.b).second) stack.push_back(e.b);
+                    visit(e.a);
+                    visit(e.b);
                 }
             }
-            if (planeEdgeSet.size() < 2u) continue;
+            if (planeEdges.size() < 2u) continue;
 
-            struct DirKey { f64 angle; f64 bend; };
-            std::unordered_map<u32, DirKey> dirKeys;
             auto calcDir = [&](u32 he) -> DirKey {
                 const auto& raw = G.edges[he >> 1u].cp;
                 Vec2d l[4];
@@ -2005,7 +2003,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                 };
                 int d = -1;
                 for (int k = 0; k < 3; ++k) if (std::hypot(h[k].x, h[k].y) > G.eps) { d = k; break; }
-                if (d < 0) return {0.0, 0.0};
+                if (d < 0) return {0.0, 0.0, he};
                 const Vec2d p = h[d];
                 Vec2d m = p;
                 f64 g = 1.0;
@@ -2014,86 +2012,77 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                 if (std::abs(ang) < 1e-10) ang = 0.0;
                 else if (ang < 0.0) ang += kTwoPi;
                 const f64 bend = std::atan2(p.x * m.y - p.y * m.x, dot(p, m));
-                return {ang, bend};
+                return {ang, bend, he};
             };
-            for (auto& [v, hes] : padj) {
-                for (u32 he : hes) dirKeys[he] = calcDir(he);
-                std::sort(hes.begin(), hes.end(), [&](u32 a, u32 b) {
-                    const auto& ka = dirKeys[a];
-                    const auto& kb = dirKeys[b];
-                    const f64 da = ka.angle - kb.angle;
-                    if (std::abs(da) > 1e-9) return da < 0.0;
-                    if (ka.bend != kb.bend) return ka.bend < kb.bend;
-                    return a < b;
-                });
-            }
-
-            std::unordered_map<u32, u32> pdeg;
-            std::vector<u32> pstack;
-            for (const auto& [v, hes] : padj) {
+            for (auto v : vertices) {
+                auto& hes = padj[v];
                 pdeg[v] = static_cast<u32>(hes.size());
-                if (hes.size() == 1u) pstack.push_back(v);
+                if (hes.size() == 1u) stack.push_back(v);
+                if (hes.size() <= 2u) continue;
+                dirs.clear();
+                for (u32 he : hes) dirs.push_back(calcDir(he));
+                std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) {
+                    const f64 da = a.angle - b.angle;
+                    if (std::abs(da) > 1e-9) return da < 0.0;
+                    if (a.bend != b.bend) return a.bend < b.bend;
+                    return a.he < b.he;
+                });
+                for (size_t j = 0; j < hes.size(); ++j) hes[j] = dirs[j].he;
             }
-            std::unordered_set<u32> prunedE;
-            while (!pstack.empty()) {
-                const u32 v = pstack.back(); pstack.pop_back();
+            while (!stack.empty()) {
+                const u32 v = stack.back(); stack.pop_back();
                 for (u32 he : padj[v]) {
-                    const u32 eid = he >> 1u;
-                    if (!prunedE.insert(eid).second) continue;
+                    auto& pruned = seen[he >> 1u].pruned;
+                    if (pruned) continue;
+                    pruned = true;
                     --pdeg[v];
                     const u32 w = G.to(he);
-                    if (--pdeg[w] == 1u) pstack.push_back(w);
+                    if (--pdeg[w] == 1u) stack.push_back(w);
                 }
             }
-            for (auto it = padj.begin(); it != padj.end(); ) {
-                auto& hes = it->second;
-                hes.erase(std::remove_if(hes.begin(), hes.end(), [&](u32 he) { return prunedE.contains(he >> 1u); }), hes.end());
-                if (hes.empty()) it = padj.erase(it);
-                else ++it;
+            for (u32 v : vertices) {
+                std::erase_if(padj[v], [&](u32 he) { return seen[he >> 1u].pruned; });
+                vComp[v] = kInvalidU32;
             }
-            if (padj.empty()) continue;
-
-            std::vector<u32> vertsSorted;
-            vertsSorted.reserve(padj.size());
-            for (const auto& [v, _] : padj) vertsSorted.push_back(v);
-            std::sort(vertsSorted.begin(), vertsSorted.end());
-            std::unordered_map<u32, u32> vComp;
-            u32 compCount = 0;
-            for (u32 v : vertsSorted) {
-                if (vComp.contains(v)) continue;
-                vComp[v] = compCount;
-                std::vector<u32> st{v};
-                while (!st.empty()) {
-                    const u32 cur = st.back(); st.pop_back();
+            std::sort(vertices.begin(), vertices.end());
+            std::vector<u8> compSimple;
+            for (u32 v : vertices) {
+                if (padj[v].empty() || vComp[v] != kInvalidU32) continue;
+                const auto component = static_cast<u32>(compSimple.size());
+                compSimple.push_back(1u);
+                vComp[v] = component;
+                stack.push_back(v);
+                while (!stack.empty()) {
+                    const u32 cur = stack.back(); stack.pop_back();
+                    if (padj[cur].size() != 2u) compSimple.back() = 0u;
                     for (u32 he : padj[cur]) {
                         const u32 w = G.to(he);
-                        if (!vComp.contains(w)) { vComp[w] = compCount; st.push_back(w); }
+                        if (vComp[w] == kInvalidU32) { vComp[w] = component; stack.push_back(w); }
                     }
                 }
-                ++compCount;
             }
-            std::vector<u8> compSimple(compCount, 1u);
-            for (const auto& [v, hes] : padj) if (hes.size() != 2u) compSimple[vComp[v]] = 0u;
+            if (compSimple.empty()) continue;
 
-            std::vector<u32> sortedPlaneEdges(planeEdgeSet.begin(), planeEdgeSet.end());
-            std::sort(sortedPlaneEdges.begin(), sortedPlaneEdges.end());
-            std::unordered_set<u32> usedHe;
+            std::sort(planeEdges.begin(), planeEdges.end());
             struct Region {
                 std::vector<u32> loop;
                 std::vector<Vec2d> poly;
                 f64 area = 0.0;
                 u32 component = 0;
-                i32 parentSimple = -1;
             };
             std::vector<Region> regions;
-            for (u32 eid : sortedPlaneEdges) {
-                if (prunedE.contains(eid)) continue;
+            for (u32 eid : planeEdges) {
+                if (seen[eid].pruned) continue;
                 for (u32 startHe : {2u * eid, 2u * eid + 1u}) {
-                    if (usedHe.contains(startHe)) continue;
+                    if (seen[eid].used[startHe & 1u]) continue;
                     std::vector<u32> loop;
+                    bool unique = true;
                     u32 cur = startHe;
-                    while (!usedHe.contains(cur)) {
-                        usedHe.insert(cur);
+                    while (!seen[cur >> 1u].used[cur & 1u]) {
+                        auto& edge = seen[cur >> 1u];
+                        if (edge.loop == startHe) unique = false;
+                        edge.loop = startHe;
+                        edge.used[cur & 1u] = true;
                         loop.push_back(cur);
                         const auto& hes = padj[G.to(cur)];
                         const u32 opp = cur ^ 1u;
@@ -2102,44 +2091,29 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                         const size_t idx = static_cast<size_t>(it - hes.begin());
                         cur = hes[(idx + hes.size() - 1u) % hes.size()];
                     }
-                    if (cur != startHe || loop.size() < 2u) continue;
-                    std::unordered_set<u32> es;
-                    bool uniqueE = true;
-                    for (u32 he : loop) if (!es.insert(he >> 1u).second) { uniqueE = false; break; }
-                    if (!uniqueE) continue;
+                    if (cur != startHe || loop.size() < 2u || !unique) continue;
                     std::vector<Vec2d> poly;
-                    for (u32 he : loop) {
-                        const auto pts3 = getSamples(he);
-                        for (size_t k = 0; k + 1u < pts3.size(); ++k) poly.push_back(pl.project(pts3[k]));
-                    }
+                    for (u32 he : loop) appendSamples(pl, he, poly);
                     const f64 area = polySignedArea2D(poly);
                     if (area > G.eps * G.eps) {
-                        regions.push_back({std::move(loop), std::move(poly), area, vComp[G.from(startHe)], -1});
+                        regions.push_back({std::move(loop), std::move(poly), area, vComp[G.from(startHe)]});
                     }
                 }
             }
 
-            std::vector<size_t> simpleToRegion;
-            std::vector<NestItem> simpleItems;
-            for (size_t ri = 0; ri < regions.size(); ++ri) {
-                if (compSimple[regions[ri].component]) {
-                    simpleToRegion.push_back(ri);
-                    simpleItems.push_back({&regions[ri].poly, regions[ri].area, regions[ri].component, -1});
-                }
-            }
-            std::vector<std::vector<size_t>> simpleChildren;
-            nestPlanarRegions(simpleItems, simpleChildren, G.eps);
-            std::vector<std::vector<size_t>> regionChildren(regions.size());
-            for (size_t si = 0; si < simpleItems.size(); ++si) {
-                const size_t ri = simpleToRegion[si];
-                if (simpleItems[si].parentRegion >= 0) {
-                    regions[ri].parentSimple = static_cast<i32>(simpleToRegion[simpleItems[si].parentRegion]);
-                }
-                for (size_t chSi : simpleChildren[si]) regionChildren[ri].push_back(simpleToRegion[chSi]);
-            }
+            // A chord splits a component into bounded faces. Each face can
+            // contain a bore, but adjacent faces sharing a chord cannot act
+            // as independent holes in some other surrounding contour.
+            std::vector<NestItem> items;
+            items.reserve(regions.size());
+            for (const auto& r : regions)
+                items.push_back({&r.poly, r.area, r.component, -1, compSimple[r.component] != 0});
+            std::vector<std::vector<size_t>> regionChildren;
+            if (compSimple.size() > 1) nestPlanarRegions(items, regionChildren, G.eps);
+            else regionChildren.resize(items.size());
             for (size_t ri = 0; ri < regions.size(); ++ri) {
                 u32 depth = 0;
-                for (i32 p = regions[ri].parentSimple; p >= 0; p = regions[p].parentSimple) ++depth;
+                for (i32 p = items[ri].parentRegion; p >= 0; p = items[p].parentRegion) ++depth;
                 if (depth & 1u) continue;
                 std::vector<std::vector<u32>> cellLoops;
                 cellLoops.push_back(regions[ri].loop);
@@ -2148,7 +2122,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
                     cellLoops.push_back(reverseHalfLoop(regions[hi].loop));
                     netArea -= regions[hi].area;
                 }
-                addCandidate(std::move(cellLoops), true, true, netArea);
+                if (!addCandidate(std::move(cellLoops), true, true, netArea)) return false;
                 ++planarRegions;
                 planarHoles += static_cast<u32>(regionChildren[ri].size());
             }
@@ -2187,94 +2161,109 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
         diag.cycleSearchComplete = true;
         diag.planarCycleShortcut = true;
     } else {
-        // Stage 2: Spatial chordless cycle DFS (index.html L4043-4094)
-        std::vector<std::unordered_set<u32>> neighbors(G.adj.size());
-        for (size_t v = 0; v < G.adj.size(); ++v) {
-            for (u32 he : G.adj[v]) neighbors[v].insert(G.to(he));
+        // A cycle through a degree-two chain must include the whole chain.
+        // Only its lowest numbered vertex can start that cycle.
+        const auto n = G.adj.size();
+        std::vector<u8> skip(n), inPath(n), adjacent(n);
+        std::vector<u32> pending;
+        for (u32 v = 0; v < n; ++v) {
+            if (skip[v] || G.adj[v].size() != 2u) continue;
+            skip[v] = 1u;
+            pending.push_back(v);
+            u32 first = v;
+            while (!pending.empty()) {
+                const auto cur = pending.back();
+                pending.pop_back();
+                for (u32 he : G.adj[cur]) {
+                    const u32 w = G.to(he);
+                    first = std::min(first, w);
+                    if (G.adj[w].size() != 2u || skip[w]) continue;
+                    skip[w] = 1u;
+                    pending.push_back(w);
+                }
+            }
+            if (first == v) skip[v] = 0u;
         }
+
+        // Spatial cells allow up to five changes of direction. Splitting a
+        // straight side does not consume another turn or a native stack frame.
+        struct Step { u32 vertex, next, turns; };
+        std::vector<Step> stack;
+        std::vector<u32> pathHes;
         u32 visits = 0;
         bool aborted = false;
-        std::vector<u8> inPathVert(G.nodes.size(), 0u);
-        std::vector<u8> inPathEdge(G.edges.size(), 0u);
-        std::vector<u32> pathVerts;
-        std::vector<u32> pathHes;
-        for (u32 m = 0; m < static_cast<u32>(G.adj.size()) && !aborted; ++m) {
-            inPathVert[m] = 1u;
-            pathVerts = {m};
-            pathHes.clear();
-            auto dfs = [&](auto& self, u32 curV) -> void {
-                if (++visits > maxCycleVisits) { aborted = true; return; }
-                for (u32 he : G.adj[curV]) {
-                    if (aborted) return;
-                    const u32 nxt = G.to(he);
-                    const u32 eid = he >> 1u;
-                    if (inPathEdge[eid] || nxt < m) continue;
-                    if (pathHes.size() >= 2u && neighbors[curV].contains(m) && nxt != m) continue;
-                    if (nxt == m) {
-                        if (pathHes.empty() || pathHes[0] >= (he ^ 1u)) continue;
-                        std::vector<u32> cyc = pathHes;
-                        cyc.push_back(he);
-                        if (effectiveLoopSides(G, cyc) > 5u) continue;
-                        if (loopHasChord(G, cyc)) continue;
-                        std::vector<Vec3d> cycPts;
-                        cycPts.reserve(cyc.size() * 4u);
-                        for (u32 che : cyc) for (int k = 0; k < 4; ++k) cycPts.push_back(G.edges[che >> 1u].cp[k]);
-                        ExPlane pl{};
-                        if (G.fitPlane(cycPts, pl)) {
-                            if (cyc.size() <= 5u) {
-                                bool branch = false;
-                                for (u32 che : cyc) {
-                                    u32 cop = 0;
-                                    for (u32 nhe : G.adj[G.from(che)]) {
-                                        const auto& e = G.edges[nhe >> 1u];
-                                        bool onP = true;
-                                        for (int k = 0; k < 4; ++k) {
-                                            if (std::abs(dot(pl.n, e.cp[k]) - pl.d) > G.eps) { onP = false; break; }
-                                        }
-                                        if (onP) ++cop;
-                                    }
-                                    if (cop > 2u) { branch = true; break; }
-                                }
-                                if (branch) {
-                                    std::vector<Vec2d> poly;
-                                    for (u32 che : cyc) {
-                                        const auto pts3 = G.sampleHalfEdge(che);
-                                        for (size_t k = 0; k + 1u < pts3.size(); ++k) poly.push_back(pl.project(pts3[k]));
-                                    }
-                                    const f64 area = std::abs(polySignedArea2D(poly));
-                                    if (area > G.eps * G.eps) addCandidate({std::move(cyc)}, true, true, area);
-                                }
-                            }
-                        } else {
-                            addCandidate({std::move(cyc)}, false, false, 0.0);
-                        }
-                        continue;
-                    }
-                    if (pathHes.size() >= 31u || inPathVert[nxt]) continue;
-                    u32 eff = 1u;
-                    for (size_t k = 1; k < pathHes.size(); ++k) {
-                        if (!G.continues(pathHes[k - 1u], pathHes[k])) ++eff;
-                    }
-                    if (!pathHes.empty() && !G.continues(pathHes.back(), he)) ++eff;
-                    if (eff > 6u) continue;
-                    bool hasBackChord = false;
-                    for (u32 pv : pathVerts) {
-                        if (pv != curV && pv != m && neighbors[nxt].contains(pv)) { hasBackChord = true; break; }
-                    }
-                    if (hasBackChord) continue;
-                    inPathVert[nxt] = 1u;
-                    inPathEdge[eid] = 1u;
-                    pathVerts.push_back(nxt);
-                    pathHes.push_back(he);
-                    self(self, nxt);
-                    pathHes.pop_back();
-                    pathVerts.pop_back();
-                    inPathEdge[eid] = 0u;
-                    inPathVert[nxt] = 0u;
+        for (u32 m = 0; m < n && !aborted; ++m) {
+            if (skip[m]) continue;
+            for (auto he : G.adj[m]) adjacent[G.to(he)] = 1u;
+            stack.push_back({m, 0u, 0u});
+            inPath[m] = 1u;
+            while (!stack.empty()) {
+                auto& frame = stack.back();
+                const u32 curV = frame.vertex;
+                if (!frame.next) {
+                    if (visits != kInvalidU32) ++visits;
+                    if (opts.maxCycleVisits && visits > opts.maxCycleVisits) { aborted = true; break; }
                 }
-            };
-            dfs(dfs, m);
-            inPathVert[m] = 0u;
+                if (frame.next == G.adj[curV].size()) {
+                    inPath[curV] = 0u;
+                    stack.pop_back();
+                    if (!pathHes.empty()) pathHes.pop_back();
+                    continue;
+                }
+                const u32 he = G.adj[curV][frame.next++];
+                const u32 nxt = G.to(he);
+                if (nxt < m || (nxt != m && inPath[nxt])) continue;
+                if (pathHes.size() >= 2u && adjacent[curV] && nxt != m) continue;
+                const u32 turns = frame.turns + (!pathHes.empty() && !G.continues(pathHes.back(), he));
+                if (turns > diag.maxCandidateSides) continue;
+                if (nxt == m) {
+                    if (pathHes.empty() || pathHes[0] >= (he ^ 1u)) continue;
+                    const u32 sides = turns + !G.continues(he, pathHes.front());
+                    if (sides > diag.maxCandidateSides) continue;
+                    std::vector<u32> cyc = pathHes;
+                    cyc.push_back(he);
+                    std::vector<Vec3d> cycPts;
+                    cycPts.reserve(cyc.size() * 4u);
+                    for (u32 che : cyc) for (int k = 0; k < 4; ++k) cycPts.push_back(G.edges[che >> 1u].cp[k]);
+                    ExPlane pl{};
+                    if (G.fitPlane(cycPts, pl)) {
+                        if (cyc.size() <= 5u) {
+                            bool branch = false;
+                            for (u32 che : cyc) {
+                                u32 cop = 0;
+                                for (u32 nhe : G.adj[G.from(che)]) {
+                                    const auto& e = G.edges[nhe >> 1u];
+                                    bool onP = true;
+                                    for (int k = 0; k < 4; ++k) {
+                                        if (std::abs(dot(pl.n, e.cp[k]) - pl.d) > G.eps) { onP = false; break; }
+                                    }
+                                    if (onP) ++cop;
+                                }
+                                if (cop > 2u) { branch = true; break; }
+                            }
+                            if (branch) {
+                                std::vector<Vec2d> poly;
+                                for (u32 che : cyc) appendSamples(pl, che, poly);
+                                const f64 area = std::abs(polySignedArea2D(poly));
+                                if (area > G.eps * G.eps && !addCandidate({std::move(cyc)}, true, true, area)) return false;
+                            }
+                        }
+                    } else if (sides >= 2u) {
+                        if (!addCandidate({std::move(cyc)}, false, false, 0.0)) return false;
+                    }
+                    continue;
+                }
+                // Every non-adjacent chord is found at its later endpoint.
+                // A chord to the root forces the next step to close the loop.
+                if (std::ranges::any_of(G.adj[nxt], [&](u32 edge) {
+                    const auto w = G.to(edge);
+                    return w != curV && w != m && inPath[w];
+                })) continue;
+                inPath[nxt] = 1u;
+                pathHes.push_back(he);
+                stack.push_back({nxt, 0u, turns});
+            }
+            for (auto he : G.adj[m]) adjacent[G.to(he)] = 0u;
         }
         diag.hasCycleVisits = true;
         diag.cycleVisits = visits;
@@ -2793,7 +2782,7 @@ void tryResolvePinchedFans(const SplineCageData& cage,
 // Public: resolveTranslatedRingCells (index.html L9496-9598)
 // ============================================================================
 bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outResult) {
-    if (cage.sequences.size() < 1000u) return false;
+    if (!translatedRingCandidate(cage.sequences.size())) return false;
     const size_t nVerts = cage.vertices.size();
     const size_t nSegs = cage.segments.size();
     if (nVerts == 0u || nSegs == 0u) return false;

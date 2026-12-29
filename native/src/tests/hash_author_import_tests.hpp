@@ -66,15 +66,6 @@ static void testHashAuthorAdmission(frame::JobSystem& jobs) {
             repeated.objects.back().name = "Repeated owner";
             CHECK(!apply(repeated), "G10-05 reject duplicate object owners before Open or Merge");
         }
-        if (!merge && root) {
-            // Each envelope fits alone. A nonempty scene plus 4096 new object
-            // namespaces exceeds the replacement ledger by one owner.
-            auto many = doc;
-            many.objects.resize(4096u, doc.objects.front());
-            for (size_t i = 0; i < many.objects.size(); ++i)
-                many.objects[i].id = Guid128::fromSeed(400u + i);
-            CHECK(!apply(many), "G10-05 reject a replacement with 4097 reserved owners");
-        }
         CHECK(result.importedEntities == 0u && meshes.size() == 1u && dst.orderedGuids() == order &&
               dst.captureSelection().primary == before.primary && dst.captureSelection().ordered == before.ordered &&
               dst.authorData().globalCasGeneration() == generation && dst.authorData().empty() &&
@@ -84,5 +75,13 @@ static void testHashAuthorAdmission(frame::JobSystem& jobs) {
               "G6-07 the next Redo and Undo still work");
         CHECK(apply(doc) && dst.findByGuid(group.guid).isValid() && dst.authorData().get(group.guid, key),
               "G6-07 a valid import after refusal remains usable");
+        if (!merge && root) {
+            auto many = doc;
+            many.objects.resize(4096u, doc.objects.front());
+            for (size_t i = 0; i < many.objects.size(); ++i)
+                many.objects[i].id = Guid128::fromSeed(400u + i);
+            CHECK(apply(many) && dst.authorData().reservedOwners() == 4097u && dst.count() == 4096u,
+                  "G10-05 import a scene and 4096 object namespaces together");
+        }
     }
 }

@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -93,6 +94,7 @@ struct FastPatchCompileOptions {
     u32 subdiv = 0u;
     f64 lodScale = 1.0;
     bool hasPatchUv = false;
+    u64 availableHeap = 0;
     // Indexed by fill index; empty vector means fall back to key or default.
     std::vector<std::vector<Vec2d>> patchUvByIndex;
     // Optional key lookup entries (key = sorted unique edge IDs joined with '|').
@@ -106,6 +108,7 @@ struct FastPatchCompileOptions {
     bool computeWirePack = true;
     bool computeHardEdges = true;
     const FastPatchReuseInput* reuse = nullptr;
+    bool captureSubdivKey = false;
 };
 
 struct FastPatchWirePackResult {
@@ -147,6 +150,7 @@ struct FastPatchTopologyResult {
     std::vector<u32> patchHardEdges;
 
     std::vector<u32> cellDefs;
+    std::vector<u8> cellCodes; // Optional per-fill CAD key, see FastPatchSubdivKeyData.
     // Indexed by GPU cell index -> original fill index.
     std::vector<u32> cellToFill;
     std::vector<u32> aliasTasks;
@@ -179,6 +183,9 @@ struct FastPatchSubdivKeyData {
     std::vector<u32> edgeSubdivs;
     // Per fill: 255 = 'C' (flat cap), 0 = '0', else twist minimum 1..16.
     std::vector<u8> cellCodes;
+    // Only present when a previous layout matches all boundary rows.
+    std::vector<f64> parameters;
+    std::vector<u32> patchHardEdges;
 };
 
 FastPatchWirePackResult packFastPatchWire(const u32* indicesPtr,
@@ -194,12 +201,14 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                                const u32* edgeVertOffset,
                                const FastPatchReuseInput* reuse,
                                std::vector<u32>& outPairs,
-                               std::string* outError = nullptr);
+                               std::string* outError = nullptr,
+                               std::span<const f64> interior = {});
 
 bool computeFastPatchSubdivKeyData(const FastPatchCageInput& cage,
                                    bool hasPatchUv,
                                    FastPatchSubdivKeyData& outData,
-                                   std::string* outError = nullptr);
+                                   std::string* outError = nullptr,
+                                   const FastPatchReuseInput* prior = nullptr);
 
 bool compileFastPatchTopology(const FastPatchCageInput& cage,
                               const FastPatchCompileOptions& options,
@@ -250,8 +259,14 @@ struct IncidentJobs {
     }
 };
 
-void cadEdgeKnots(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<f64>& outT);
-void cadEdgeKnots(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle, u32 count, std::vector<f64>& out);
+// The returned span borrows scratch or the shared two endpoints.
+[[nodiscard]] std::span<const f64> cadEdgeKnots(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle,
+                                                u32 count, std::vector<f64>& scratch);
+struct CadEdgeSampler {
+    Vec3d cp[4];
+    CadEdgeSampler(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb);
+    EdgeArcSample sample(f64 t, bool planarRing = false) const;
+};
 void cadEdgeSamples(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle, u32 count, std::vector<EdgeArcSample>& out);
 void cadEdgeSamples(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<EdgeArcSample>& out);
 void organicEdgeSamples(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const Vec3d& hb, u32 n, std::vector<EdgeArcSample>& out);

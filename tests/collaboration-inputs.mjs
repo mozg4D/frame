@@ -5,35 +5,29 @@ export async function checkCollaborationClaims(call,session) {
   const participants=()=>call('collab.participants');
   const initial=await participants();
   const invalid=(command,args)=>assert.rejects(call('collab.'+command,args),{code:'INVALID_ARGUMENT'});
-  for(const ids of [[],['scene',1],['scene',null],{key:'scene'},'["scene"]',false,null,Array(1001).fill('scene')]){
+  for(const ids of [[],['scene',1],['scene',null],{key:'scene'},'["scene"]',false,null,[...Array(1001).fill('scene'),null]]){
     await invalid('claim',{session,ids});
     await invalid('claims',{ids});
   }
   await invalid('claim',{session,ids:['scene','scene']});
-  await invalid('claim',{session,ids:['scene'],task:'x'.repeat(4097)});
   await invalid('join',{name:'\u3000'});
-  await invalid('join',{name:'\u{1f4a1}'.repeat(129)});
-  await invalid('update',{session,name:'bad',task:'x'.repeat(4097)});
   await invalid('update',{session,name:'\u00a0'});
   await invalid('message',{session,text:'\u3000'});
-  await invalid('message',{session,text:'\u{1f4a1}'.repeat(2049)});
   await invalid('events',{after:-1});
   await invalid('participants',{limit:0});
   for(const method of ['participants','claims','events']){
-    const page=await call('collab.'+method,{limit:1000});
+    const page=await call('collab.'+method,{limit:10001});
     assert.equal(page.cursor,initial.cursor);
-    await invalid(method,{limit:1001});
   }
-  await invalid('update',{session,ttlSeconds:86401});
-  await invalid('request',{session,requestId:'x'.repeat(129)});
+  await invalid('update',{session,ttlSeconds:0});
   assert.equal((await call('collab.claims')).total,0);
   const after=await participants();
   assert.equal(after.cursor,initial.cursor);
   assert.equal(after.total,initial.total);
   const participant=state=>state.items.find(x=>x.id===session);
   assert.equal(participant(after).name,participant(initial).name);
-  const name='\u{1f4a1}'.repeat(128),task='Work',text='\u00e9'.repeat(4096);
-  assert.equal((await call('collab.update',{session,name,task})).participant.name,name);
+  const name='\u{1f4a1}'.repeat(129),task='Work'.repeat(1025),text='\u00e9'.repeat(4097);
+  assert.equal((await call('collab.update',{session,name,task,ttlSeconds:86401})).participant.name,name);
   const {claim}=await call('collab.claim',{session,ids:['scene'],task:''});
   assert.equal(claim.task,task);
   assert.deepEqual((await call('collab.claims',{session,ids:['scene']})).items,[claim]);

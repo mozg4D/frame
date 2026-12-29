@@ -11,5 +11,5 @@ export function fragment(start,end='\n'){
  return end==='\n'?extractStatement(html,start):extractBetween(html,start,end);
 }
 export function authorRuntime({nodes=[],commit=fn=>fn(),frameSyncEngineVisibility=()=>{},definitions={},FramePlugins={owner:()=>null,referenceField:()=>false},timelineFrame=0,frameGetTrack=()=>null}={}){
- return new Function('nodes','commit','frameSyncEngineVisibility','crypto','definitions','FramePlugins','timelineFrame','frameGetTrack',codecSource+'\nconst FrameHash=createFrameHashCodec(),FrameValue=FrameHash.values;\n'+keySource+'\n'+fragment('const FrameAuthorData=','const FrameDocumentation=')+';return {FrameAuthorData,FrameFields,FrameParameters};')(nodes,commit,frameSyncEngineVisibility,webcrypto,definitions,FramePlugins,timelineFrame,frameGetTrack);
+ return new Function('nodes','commit','frameSyncEngineVisibility','crypto','definitions','FramePlugins','timelineFrame','frameGetTrack',codecSource+'\nconst FrameHash=createFrameHashCodec(),FrameValue=FrameHash.values;\n'+keySource+'\n'+(definitions.tree?fragment('const FramePlants='):'')+'\n'+fragment('const FrameAuthorData=','const FrameDocumentation=')+';return {FrameAuthorData,FrameFields,FrameParameters};')(nodes,commit,frameSyncEngineVisibility,webcrypto,definitions,FramePlugins,timelineFrame,frameGetTrack);
 }

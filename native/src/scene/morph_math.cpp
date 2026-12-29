@@ -1,5 +1,7 @@
 #include "scene/morph_math.hpp"
 #include "scene/animation_eval.hpp"
+#include "scene/animation.hpp"
+#include "core/expansion_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -74,14 +77,6 @@ bool solveLinearGJ(std::vector<std::vector<f64>>& M, std::vector<f64>& out) {
     return true;
 }
 
-bool solveLinearGJFlat(const std::vector<f64>& A, const std::vector<f64>& b, size_t n, std::vector<f64>& out) {
-    std::vector<std::vector<f64>> M(n, std::vector<f64>(n + 1u, 0.0));
-    for (size_t i = 0; i < n; ++i) {
-        for (size_t j = 0; j < n; ++j) M[i][j] = A[i * n + j];
-        M[i][n] = b[i];
-    }
-    return solveLinearGJ(M, out);
-}
 
 inline bool isHandlePointId(std::string_view id) {
     return id.starts_with("h:") || id.starts_with("f:");
@@ -94,6 +89,19 @@ std::string joinSupportIds(const std::vector<std::string>& ids) {
         s += ids[i];
     }
     return s;
+}
+
+template<class Edge, class Handle>
+void visitReferenceLinks(const ReferenceData& data, Edge edge, Handle handle) {
+    for (const auto& e : data.segments) {
+        edge(e.a, e.b);
+        handle(e.a, "h:" + e.id + ":ha");
+        handle(e.b, "h:" + e.id + ":hb");
+    }
+    for (const auto& fh : data.freeHandles) {
+        if (fh.hasIn)  handle(fh.vertexId, "f:" + fh.vertexId + ":in");
+        if (fh.hasOut) handle(fh.vertexId, "f:" + fh.vertexId + ":out");
+    }
 }
 
 // Insertion-ordered adjacency graph matching `FrameMorphMath.adjacency`
@@ -113,15 +121,7 @@ AdjacencyGraph buildAdjacency(const ReferenceData& data, const PointMap& pm) {
         if (seen[ux].insert(uy).second) g.adj[ux].push_back(uy);
         if (seen[uy].insert(ux).second) g.adj[uy].push_back(ux);
     };
-    for (const auto& e : data.segments) {
-        addEdge(e.a, e.b);
-        addEdge(e.a, "h:" + e.id + ":ha");
-        addEdge(e.b, "h:" + e.id + ":hb");
-    }
-    for (const auto& fh : data.freeHandles) {
-        if (fh.hasIn)  addEdge(fh.vertexId, "f:" + fh.vertexId + ":in");
-        if (fh.hasOut) addEdge(fh.vertexId, "f:" + fh.vertexId + ":out");
-    }
+    visitReferenceLinks(data, addEdge, addEdge);
     return g;
 }
 
@@ -303,6 +303,7 @@ struct CompiledMorph {
     InterpKind                         interp = InterpKind::Arc;
     bool                               nativeCurves = false;
     bool                               directDeltas = false;
+    bool                               relativeHandles = false;
     std::vector<std::pair<u32, Vec3d>> deltas;
     std::vector<CompiledKey>           keys;
     CompiledNativeChannel              nativeData;
@@ -312,6 +313,7 @@ struct CompiledModel {
     PointMap                   refMap;
     std::vector<u8>            inOut; // 1 = slot present in `out`
     std::vector<CompiledMorph> morphs;
+    std::vector<std::vector<u32>> handles;
 };
 
 u32 lookupSlot(const PointMap& pm, const std::string& id) {
@@ -681,9 +683,24 @@ void evaluateCompiledNative(const CompiledMorph& m, f64 q,
     }
 }
 
+// Direct spline deltas are local offsets. PointMap stores absolute handle
+// points, so moving an endpoint must carry each incident handle along.
+std::vector<std::vector<u32>> linkedHandles(const MorphModel& model, const PointMap& points) {
+    if (std::none_of(model.morphs.begin(), model.morphs.end(),
+        [](const auto& m) { return m.directDeltas && m.relativeHandles; })) return {};
+    std::vector<std::vector<u32>> out(model.reference.vertices.size());
+    visitReferenceLinks(model.reference, [](const auto&, const auto&) {},
+        [&](const std::string& vertex, const std::string& handle) {
+            const auto v = lookupSlot(points, vertex), h = lookupSlot(points, handle);
+            if (v < out.size() && h < points.size()) out[v].push_back(h);
+        });
+    return out;
+}
+
 CompiledModel compileModel(const MorphModel& model, bool compileNative) {
     CompiledModel cm{};
     cm.refMap = extractPoints(model.reference);
+    cm.handles = linkedHandles(model, cm.refMap);
     if (model.hasSubsetPoints) {
         cm.inOut.assign(cm.refMap.size(), 0u);
         for (const auto& sid : model.subsetPoints) {
@@ -704,6 +721,7 @@ CompiledModel compileModel(const MorphModel& model, bool compileNative) {
         dst.interp = src.interpolation;
         dst.nativeCurves = src.nativeCurves;
         dst.directDeltas = src.directDeltas;
+        dst.relativeHandles = src.relativeHandles;
         if (src.directDeltas && !src.deltas.empty()) {
             dst.deltas.reserve(src.deltas.size());
             for (const auto& [id, d] : src.deltas) {
@@ -742,6 +760,15 @@ CompiledModel compileModel(const MorphModel& model, bool compileNative) {
     return cm;
 }
 
+template<class F>
+void visitSparseTerms(const CompiledModel& model, const CompiledMorph& m, F term) {
+    for (const auto& [slot, d] : m.deltas) {
+        if (model.inOut[slot]) term(slot, d);
+        if (m.relativeHandles && slot < model.handles.size())
+            for (u32 h : model.handles[slot]) if (model.inOut[h]) term(h, d);
+    }
+}
+
 void evaluateCompiled(const CompiledModel& cm,
                       std::span<const f64> values,
                       std::vector<Vec3d>& outPts,
@@ -754,12 +781,8 @@ void evaluateCompiled(const CompiledModel& cm,
         if (m.nativeCurves) {
             evaluateCompiledNative(m, q, outPts, cm.inOut, cm.refMap.pts);
         } else if (m.directDeltas && !m.deltas.empty()) {
-            if (std::abs(q) > 1e-12) {
-                for (const auto& [slot, d] : m.deltas) {
-                    if (slot < outPts.size() && cm.inOut[slot]) {
-                        outPts[slot] = outPts[slot] + d * q;
-                    }
-                }
+            if (q != 0.) {
+                visitSparseTerms(cm, m, [&](u32 s, Vec3d d) { outPts[s] = outPts[s] + d * q; });
             }
         } else {
             interpolateCompiledKeys(m, q, scratchItems);
@@ -779,6 +802,7 @@ struct CompiledSubset {
 CompiledSubset buildInverseSubset(const MorphModel& tag, std::span<const InverseTarget> targets) {
     CompiledSubset out{};
     const PointMap refMap = extractPoints(tag.reference);
+    const auto handles = linkedHandles(tag, refMap);
     const size_t nPts = refMap.size();
     std::vector<u8> needed(nPts, 0u);
     std::vector<u32> targetSeeds;
@@ -842,6 +866,8 @@ CompiledSubset buildInverseSubset(const MorphModel& tag, std::span<const Inverse
             bool active = false;
             for (const auto& [id, d] : m.deltas) {
                 const u32 s = lookupSlot(refMap, id);
+                if (m.relativeHandles && s < handles.size())
+                    for (u32 h : handles[s]) if (needed[h]) { needed[s] = 1u; break; }
                 if (s < nPts && needed[s]) {
                     pruned.deltas.emplace_back(id, d);
                     if (reach[s]) active = true;
@@ -925,22 +951,39 @@ InverseResult runLocalInverse(const CompiledSubset& subset,
                               const InverseOptions& options) {
     const auto& cm = subset.model;
     const auto& indices = subset.activeIndices;
-    std::vector<f64> values = initialValues;
     std::vector<Vec3d> evalPts;
     std::vector<EvalRegionItem> scratchItems;
+    if (targets.size() > std::vector<f64>{}.max_size() / 3u)
+        return {.failure = "Morph residuals exceed addressable storage"};
     const size_t resLen = targets.size() * 3u;
+    const size_t mAct = indices.size();
+    const bool dual = mAct > resLen;
+    const size_t n = std::min(mAct, resLen), width = std::max(mAct, resLen);
+    ExpansionBudget budget{ExpansionBudget::available()};
+    const auto take = [&](size_t count, u64 bytes) {
+        return !count || (bytes <= budget.remaining / count && budget.take(count * bytes));
+    };
+    if (!take(initialValues.size(), 8u * sizeof(f64)) ||
+        !take(resLen, 3u * sizeof(f64)) ||
+        !take(cm.refMap.size(), sizeof(Vec3d)))
+        return {.failure = "Morph solve exceeds available storage"};
+    std::vector<f64> values = initialValues;
 
-    auto evalResidual = [&](const std::vector<f64>& q, std::vector<f64>& res) {
-        evaluateCompiled(cm, q, evalPts, scratchItems);
+    auto gather = [&](std::vector<f64>& res, bool derivative) {
         res.resize(resLen);
         for (size_t ti = 0; ti < targets.size(); ++ti) {
             const u32 slot = subset.targetSlots[ti];
-            const Vec3d p = (slot < evalPts.size() && cm.inOut[slot]) ? evalPts[slot] : targets[ti].position;
-            const Vec3d d = (p - targets[ti].position) * targets[ti].weight;
+            const Vec3d target = derivative ? Vec3d{} : targets[ti].position;
+            const Vec3d p = (slot < evalPts.size() && cm.inOut[slot]) ? evalPts[slot] : target;
+            const Vec3d d = (p - target) * (targets[ti].weight * options.residualScale);
             res[ti * 3u + 0u] = d.x;
             res[ti * 3u + 1u] = d.y;
             res[ti * 3u + 2u] = d.z;
         }
+    };
+    auto evalResidual = [&](const std::vector<f64>& q, std::vector<f64>& res) {
+        evaluateCompiled(cm, q, evalPts, scratchItems);
+        gather(res, false);
     };
     auto dotVec = [](const std::vector<f64>& a, const std::vector<f64>& b) -> f64 {
         f64 s = 0.0;
@@ -952,46 +995,84 @@ InverseResult runLocalInverse(const CompiledSubset& subset,
     evalResidual(values, residual);
     f64 cost = dotVec(residual, residual);
 
+    if (!std::isfinite(cost)) return {.failure = "Morph residual exceeds numeric range"};
     if (indices.empty()) {
         return {std::move(values), 0u, std::sqrt(cost), false, 0u, false, 0u};
     }
 
-    const size_t mAct = indices.size();
-    const f64 tolerance = (std::isfinite(options.tolerance) && options.tolerance > 0.0) ? options.tolerance : 1e-6;
-    const f64 damping   = (std::isfinite(options.damping) && options.damping >= 0.0) ? options.damping : 1e-4;
+    const f64 tolerance = options.tolerance, damping = options.damping;
+    if (std::sqrt(cost) <= tolerance || !options.iterations)
+        return {std::move(values), 0u, std::sqrt(cost), std::sqrt(cost) <= tolerance, static_cast<u32>(mAct)};
     u32 iterations = 0u;
-    std::vector<std::vector<f64>> columns(mAct, std::vector<f64>(resLen, 0.0));
-    std::vector<f64> qs, resTmp, A(mAct * mAct), rhs(mAct), stepVec, nextVals, candRes;
+    using Row = std::vector<f64>;
+    if (!take(n, 2u * sizeof(Row) + (u64(width) + n + 1u) * sizeof(f64)))
+        return {.failure = "Morph solve exceeds available storage"};
+    std::vector<Row> jacobian(n), system(n);
+    for (size_t a = 0; a < n; ++a) {
+        jacobian[a].resize(width);
+        system[a].resize(n + 1u);
+    }
+    Row qs, resTmp, stepVec(mAct), nextVals, candRes, y;
 
+    // For a pure sparse Linear rig, J is constant and each authored delta
+    // is the derivative. Reuse the same endpoint-to-handle links as evaluation.
+    const bool linear = std::all_of(cm.morphs.begin(), cm.morphs.end(), [](const auto& m) {
+        return !m.nativeCurves && (m.keys.empty() || (m.directDeltas && !m.deltas.empty()));
+    });
+    f64 maxColDot = 0.;
     for (; iterations < options.iterations && std::sqrt(cost) > tolerance; ++iterations) {
-        f64 maxColDot = 0.0;
-        for (size_t j = 0; j < mAct; ++j) {
-            const u32 mi = indices[j];
-            qs = values;
-            const f64 step = 1e-4 * std::max(1.0, cm.morphs[mi].maxVal - cm.morphs[mi].minVal);
-            qs[mi] += step;
-            evalResidual(qs, resTmp);
-            const f64 invStep = 1.0 / step;
-            auto& col = columns[j];
-            f64 cDot = 0.0;
-            for (size_t k = 0; k < resLen; ++k) {
-                const f64 v = (resTmp[k] - residual[k]) * invStep;
-                col[k] = v;
-                cDot += v * v;
+        if (!linear || !iterations) {
+            maxColDot = 0.;
+            if (linear) std::fill(evalPts.begin(), evalPts.end(), Vec3d{});
+            else qs = values;
+            for (size_t j = 0; j < mAct; ++j) {
+                const u32 mi = indices[j];
+                const auto& m = cm.morphs[mi];
+                f64 invStep = 1.;
+                if (linear) {
+                    visitSparseTerms(cm, m, [&](u32 s, Vec3d d) { evalPts[s] = evalPts[s] + d; });
+                    gather(resTmp, true);
+                    visitSparseTerms(cm, m, [&](u32 s, Vec3d) { evalPts[s] = {}; });
+                } else {
+                    const f64 step = 1e-4 * std::max(1.0, m.maxVal - m.minVal);
+                    qs[mi] += step;
+                    evalResidual(qs, resTmp);
+                    qs[mi] = values[mi];
+                    invStep = 1. / step;
+                }
+                f64 cDot = 0.;
+                for (size_t k = 0; k < resLen; ++k) {
+                    const f64 v = linear ? resTmp[k] : (resTmp[k] - residual[k]) * invStep;
+                    (dual ? jacobian[k][j] : jacobian[j][k]) = v;
+                    cDot += v * v;
+                }
+                maxColDot = std::max(maxColDot, cDot);
             }
-            if (cDot > maxColDot) maxColDot = cDot;
         }
 
         const f64 lambda = std::max(damping, maxColDot * 0.0001);
-        for (size_t a = 0; a < mAct; ++a) {
-            for (size_t b = 0; b < mAct; ++b) {
-                A[a * mAct + b] = dotVec(columns[a], columns[b]) + (a == b ? lambda : 0.0);
+        if (!(lambda > 0.) || !std::isfinite(lambda)) break;
+        // Solve the smaller damped least-squares system. With many channels
+        // and few targets use x = z + J^T y, lambda z = -damping (q - q0),
+        // (J J^T + lambda I)y = -r - J z. This keeps the original pose prior.
+        if (dual) {
+            for (size_t j = 0; j < mAct; ++j) {
+                const u32 mi = indices[j];
+                stepVec[j] = -(damping / lambda) * (values[mi] - initialValues[mi]);
             }
-            const u32 mi = indices[a];
-            rhs[a] = -dotVec(columns[a], residual) - damping * (values[mi] - initialValues[mi]);
         }
-
-        if (!solveLinearGJFlat(A, rhs, mAct, stepVec)) break;
+        for (size_t a = 0; a < n; ++a) {
+            for (size_t b = 0; b <= a; ++b)
+                system[a][b] = system[b][a] = dotVec(jacobian[a], jacobian[b]) + (a == b ? lambda : 0.);
+            if (dual) system[a][n] = -residual[a] - dotVec(jacobian[a], stepVec);
+            else {
+                const u32 mi = indices[a];
+                system[a][n] = -dotVec(jacobian[a], residual) - damping * (values[mi] - initialValues[mi]);
+            }
+        }
+        if (!solveLinearGJ(system, dual ? y : stepVec)) break;
+        if (dual) for (size_t a = 0; a < n; ++a)
+            for (size_t j = 0; j < mAct; ++j) stepVec[j] += jacobian[a][j] * y[a];
 
         f64 maxNormStep = 1e-9;
         for (size_t j = 0; j < mAct; ++j) {
@@ -1055,60 +1136,6 @@ bool mat4Finite(const std::array<f64, 16>& m) {
     return true;
 }
 
-f64 mat4Det(const std::array<f64, 16>& m) {
-    const f64 b00 = m[0] * m[5] - m[1] * m[4];
-    const f64 b01 = m[0] * m[6] - m[2] * m[4];
-    const f64 b02 = m[0] * m[7] - m[3] * m[4];
-    const f64 b03 = m[1] * m[6] - m[2] * m[5];
-    const f64 b04 = m[1] * m[7] - m[3] * m[5];
-    const f64 b05 = m[2] * m[7] - m[3] * m[6];
-    const f64 b06 = m[8] * m[13] - m[9] * m[12];
-    const f64 b07 = m[8] * m[14] - m[10] * m[12];
-    const f64 b08 = m[8] * m[15] - m[11] * m[12];
-    const f64 b09 = m[9] * m[14] - m[10] * m[13];
-    const f64 b10 = m[9] * m[15] - m[11] * m[13];
-    const f64 b11 = m[10] * m[15] - m[11] * m[14];
-    return b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-}
-
-std::array<f64, 16> mat4Inv(const std::array<f64, 16>& m) {
-    const f64 b00 = m[0] * m[5] - m[1] * m[4];
-    const f64 b01 = m[0] * m[6] - m[2] * m[4];
-    const f64 b02 = m[0] * m[7] - m[3] * m[4];
-    const f64 b03 = m[1] * m[6] - m[2] * m[5];
-    const f64 b04 = m[1] * m[7] - m[3] * m[5];
-    const f64 b05 = m[2] * m[7] - m[3] * m[6];
-    const f64 b06 = m[8] * m[13] - m[9] * m[12];
-    const f64 b07 = m[8] * m[14] - m[10] * m[12];
-    const f64 b08 = m[8] * m[15] - m[11] * m[12];
-    const f64 b09 = m[9] * m[14] - m[10] * m[13];
-    const f64 b10 = m[9] * m[15] - m[11] * m[13];
-    const f64 b11 = m[10] * m[15] - m[11] * m[14];
-    const f64 det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-    if (!std::isfinite(det) || std::abs(det) <= 1e-18) return mat4Identity();
-    const f64 inv = 1.0 / det;
-    return {
-        ( m[5] * b11 - m[6] * b10 + m[7] * b09) * inv,
-        (-m[1] * b11 + m[2] * b10 - m[3] * b09) * inv,
-        ( m[13] * b05 - m[14] * b04 + m[15] * b03) * inv,
-        (-m[9] * b05 + m[10] * b04 - m[11] * b03) * inv,
-
-        (-m[4] * b11 + m[6] * b08 - m[7] * b07) * inv,
-        ( m[0] * b11 - m[2] * b08 + m[3] * b07) * inv,
-        (-m[12] * b05 + m[14] * b02 - m[15] * b01) * inv,
-        ( m[8] * b05 - m[10] * b02 + m[11] * b01) * inv,
-
-        ( m[4] * b10 - m[5] * b08 + m[7] * b06) * inv,
-        (-m[0] * b10 + m[1] * b08 - m[3] * b06) * inv,
-        ( m[12] * b04 - m[13] * b02 + m[15] * b00) * inv,
-        (-m[8] * b04 + m[9] * b02 - m[11] * b00) * inv,
-
-        (-m[4] * b09 + m[5] * b07 - m[6] * b06) * inv,
-        ( m[0] * b09 - m[1] * b07 + m[2] * b06) * inv,
-        (-m[12] * b03 + m[13] * b01 - m[14] * b00) * inv,
-        ( m[8] * b03 - m[9] * b01 + m[10] * b00) * inv,
-    };
-}
 
 std::array<f64, 4> gltfQuatSlerp(std::array<f64, 4> a, std::array<f64, 4> b, f64 t) {
     f64 cosV = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
@@ -1157,7 +1184,8 @@ std::array<f64, 4> sampleGltfSampler(const SkeletonSampler& sp, f64 time, bool i
         else hi = mid;
     }
     if (sp.interpolation == GltfSamplerInterp::Step) return normIfQuat(readAt(lo));
-    const f64 dt = std::max(1e-12, sp.times[hi] - sp.times[lo]);
+    const f64 dt = sp.times[hi] - sp.times[lo];
+    if (!(dt > 0)) return normIfQuat(readAt(lo));
     const f64 t = (time - sp.times[lo]) / dt;
     if (cubic) {
         const f64 t2 = t * t, t3 = t2 * t;
@@ -1181,111 +1209,123 @@ std::array<f64, 4> sampleGltfSampler(const SkeletonSampler& sp, f64 time, bool i
     return out;
 }
 
-void evaluateSkeletonMatrices(const SkeletonBakeInput& in,
+// Resolve hierarchy and validate channel references once per clip, then
+// update only animated components in the same storage at each sample.
+struct SkeletonWorkspace {
+    std::vector<SkeletonNode> nodes;
+    std::vector<size_t> order;
+    bool prepare(const SkeletonBakeInput& in) {
+        const size_t n = in.nodes.size();
+        if (in.meshNodeIndex < -1 || (in.meshNodeIndex >= 0 && size_t(in.meshNodeIndex) >= n))
+            return false;
+        std::vector<u8> state(n);
+        std::vector<size_t> chain;
+        order.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            size_t v = i;
+            while (state[v] != 2) {
+                if (state[v]) return false;
+                state[v] = 1;
+                chain.push_back(v);
+                const i32 p = in.nodes[v].parent;
+                if (p == -1) break;
+                if (p < 0 || size_t(p) >= n) return false;
+                v = size_t(p);
+            }
+            while (!chain.empty()) {
+                state[chain.back()] = 2;
+                order.push_back(chain.back());
+                chain.pop_back();
+            }
+        }
+        if (in.hasAnimation) for (const auto& ch : in.animation.channels) {
+            if (ch.node < 0 || size_t(ch.node) >= n ||
+                ch.sampler < 0 || size_t(ch.sampler) >= in.animation.samplers.size()) return false;
+            const auto& sp = in.animation.samplers[ch.sampler];
+            const u32 components = ch.path == GltfChannelPath::Rotation ? 4u : 3u;
+            if (sp.comps != components || sp.times.empty() ||
+                u64(sp.times.size()) * components * (sp.interpolation == GltfSamplerInterp::CubicSpline ? 3u : 1u)
+                    != sp.values.size()) return false;
+            f64 prev = -1;
+            for (f64 t : sp.times) {
+                if (!(t >= 0 && t > prev && std::isfinite(t))) return false;
+                prev = t;
+            }
+        }
+        nodes = in.nodes;
+        return true;
+    }
+};
+
+std::array<f64, 16> skeletonLocal(const SkeletonNode& nd) {
+    if (nd.hasMatrix) return nd.matrix;
+    const auto q = unit4(nd.r);
+    const f64 x = q[0], y = q[1], z = q[2], w = q[3];
+    std::array<f64, 16> m;
+    m[0] = (1.0 - 2.0 * (y * y + z * z)) * nd.s.x;
+    m[1] = (2.0 * (x * y + z * w))       * nd.s.x;
+    m[2] = (2.0 * (x * z - y * w))       * nd.s.x;
+    m[3] = 0.0;
+    m[4] = (2.0 * (x * y - z * w))       * nd.s.y;
+    m[5] = (1.0 - 2.0 * (x * x + z * z)) * nd.s.y;
+    m[6] = (2.0 * (y * z + x * w))       * nd.s.y;
+    m[7] = 0.0;
+    m[8]  = (2.0 * (x * z + y * w))       * nd.s.z;
+    m[9]  = (2.0 * (y * z - x * w))       * nd.s.z;
+    m[10] = (1.0 - 2.0 * (x * x + y * y)) * nd.s.z;
+    m[11] = 0.0;
+    m[12] = nd.t.x;
+    m[13] = nd.t.y;
+    m[14] = nd.t.z;
+    m[15] = 1.0;
+    return m;
+}
+
+bool evaluateSkeletonMatrices(const SkeletonBakeInput& in, SkeletonWorkspace& work,
                               bool hasTime, f64 timeSec,
                               std::vector<std::array<f64, 16>>& outWorld,
                               std::vector<std::array<f64, 16>>& outJointMats) {
     const size_t nCount = in.nodes.size();
-    std::vector<Vec3d> T(nCount);
-    std::vector<std::array<f64, 4>> R(nCount);
-    std::vector<Vec3d> S(nCount);
-    std::vector<u8> useMat(nCount, 0u);
-    for (size_t i = 0; i < nCount; ++i) {
-        T[i] = in.nodes[i].t;
-        R[i] = in.nodes[i].r;
-        S[i] = in.nodes[i].s;
-        useMat[i] = in.nodes[i].hasMatrix ? 1u : 0u;
-    }
     if (in.hasAnimation && hasTime) {
         for (const auto& ch : in.animation.channels) {
-            if (ch.node < 0 || static_cast<size_t>(ch.node) >= nCount) continue;
-            if (ch.sampler < 0 || static_cast<size_t>(ch.sampler) >= in.animation.samplers.size()) continue;
-            const auto& sp = in.animation.samplers[static_cast<size_t>(ch.sampler)];
-            const size_t ni = static_cast<size_t>(ch.node);
-            useMat[ni] = 0u;
-            if (ch.path == GltfChannelPath::Translation) {
-                const auto v = sampleGltfSampler(sp, timeSec, false);
-                T[ni] = {v[0] * in.units, v[1] * in.units, v[2] * in.units};
-            } else if (ch.path == GltfChannelPath::Rotation) {
-                R[ni] = sampleGltfSampler(sp, timeSec, true);
-            } else if (ch.path == GltfChannelPath::Scale) {
-                const auto v = sampleGltfSampler(sp, timeSec, false);
-                S[ni] = {v[0], v[1], v[2]};
-            }
+            auto& nd = work.nodes[ch.node];
+            nd.hasMatrix = false;
+            const auto v = sampleGltfSampler(in.animation.samplers[ch.sampler], timeSec,
+                                             ch.path == GltfChannelPath::Rotation);
+            if (ch.path == GltfChannelPath::Translation)
+                nd.t = {v[0] * in.units, v[1] * in.units, v[2] * in.units};
+            else if (ch.path == GltfChannelPath::Rotation) nd.r = v;
+            else nd.s = {v[0], v[1], v[2]};
         }
     }
-
-    std::vector<std::array<f64, 16>> local(nCount, mat4Identity());
-    for (size_t i = 0; i < nCount; ++i) {
-        if (useMat[i]) {
-            local[i] = in.nodes[i].matrix;
-            continue;
-        }
-        const auto q = unit4(R[i]);
-        const f64 x = q[0], y = q[1], z = q[2], w = q[3];
-        auto& m = local[i];
-        m[0] = (1.0 - 2.0 * (y * y + z * z)) * S[i].x;
-        m[1] = (2.0 * (x * y + z * w))       * S[i].x;
-        m[2] = (2.0 * (x * z - y * w))       * S[i].x;
-        m[3] = 0.0;
-        m[4] = (2.0 * (x * y - z * w))       * S[i].y;
-        m[5] = (1.0 - 2.0 * (x * x + z * z)) * S[i].y;
-        m[6] = (2.0 * (y * z + x * w))       * S[i].y;
-        m[7] = 0.0;
-        m[8]  = (2.0 * (x * z + y * w))       * S[i].z;
-        m[9]  = (2.0 * (y * z - x * w))       * S[i].z;
-        m[10] = (1.0 - 2.0 * (x * x + y * y)) * S[i].z;
-        m[11] = 0.0;
-        m[12] = T[i].x;
-        m[13] = T[i].y;
-        m[14] = T[i].z;
-        m[15] = 1.0;
-    }
-
-    outWorld.assign(nCount, mat4Identity());
-    std::vector<u8> state(nCount, 0u); // 0=unvisited, 1=visiting, 2=done
-    std::vector<size_t> chain;
-    for (size_t start = 0; start < nCount; ++start) {
-        if (state[start] == 2u) continue;
-        chain.clear();
-        size_t cur = start;
-        std::array<f64, 16> baseWorld = mat4Identity();
-        while (true) {
-            if (state[cur] == 2u) { baseWorld = outWorld[cur]; break; }
-            if (state[cur] == 1u) { baseWorld = mat4Identity(); break; } // cycle guard
-            state[cur] = 1u;
-            chain.push_back(cur);
-            const i32 p = in.nodes[cur].parent;
-            if (p >= 0 && static_cast<size_t>(p) < nCount) {
-                cur = static_cast<size_t>(p);
-            } else {
-                baseWorld = mat4Identity();
-                break;
-            }
-        }
-        for (size_t ci = chain.size(); ci-- > 0;) {
-            const size_t ni = chain[ci];
-            baseWorld = mat4Mul(baseWorld, local[ni]);
-            outWorld[ni] = baseWorld;
-            state[ni] = 2u;
-        }
+    outWorld.resize(nCount);
+    for (size_t v : work.order) {
+        const auto& nd = work.nodes[v];
+        auto local = skeletonLocal(nd);
+        outWorld[v] = nd.parent < 0 ? local : mat4Mul(outWorld[nd.parent], local);
     }
 
     std::array<f64, 16> invMesh = mat4Identity();
     if (in.meshNodeIndex >= 0 && static_cast<size_t>(in.meshNodeIndex) < nCount) {
         const auto& wm = outWorld[static_cast<size_t>(in.meshNodeIndex)];
-        if (mat4Finite(wm) && std::abs(mat4Det(wm)) > 1e-18) invMesh = mat4Inv(wm);
+        Mat4d m{}, inv{};
+        std::copy(wm.begin(), wm.end(), m.m);
+        if (!mat4Finite(wm) || !Mat4d::tryInverseAffine(m, inv)) return false;
+        std::copy_n(inv.m, 16, invMesh.begin());
     }
 
     const size_t jCount = in.skin.joints.size();
     outJointMats.resize(jCount);
     for (size_t j = 0; j < jCount; ++j) {
         const i32 ni = in.skin.joints[j];
-        const auto jw = (ni >= 0 && static_cast<size_t>(ni) < nCount) ? outWorld[static_cast<size_t>(ni)] : mat4Identity();
+        if (ni < 0 || static_cast<size_t>(ni) >= nCount) return false;
+        const auto& jw = outWorld[static_cast<size_t>(ni)];
         const auto ibm = (j < in.skin.inverseBindMatrices.size()) ? in.skin.inverseBindMatrices[j] : mat4Identity();
         const auto jm = mat4Mul(invMesh, mat4Mul(jw, ibm));
-        outJointMats[j] = mat4Finite(jm) ? jm : mat4Identity();
+        if (!mat4Finite(jm)) return false;
+        outJointMats[j] = jm;
     }
+    return true;
 }
 
 std::string formatCoordKey12(Vec3d p) {
@@ -2256,24 +2296,48 @@ Vec3d samplePoseTrack(const PoseCurveTrack& track, f64 frame) {
     };
 }
 
-PointMap evaluateModel(const MorphModel& model, std::span<const f64> values) {
-    const CompiledModel cm = compileModel(model, true);
+bool displayPoint(Vec3d point, f64 unitsPerMm) {
+    const f64 limit = std::numeric_limits<f32>::max() * unitsPerMm;
+    return std::abs(point.x) <= limit && std::abs(point.y) <= limit && std::abs(point.z) <= limit;
+}
+
+static bool evaluateInto(const MorphModel& model, PointMap& out, std::span<const f64> values,
+                         std::optional<f64> displayUnits) {
+    CompiledModel cm = compileModel(model, true);
     std::vector<Vec3d> outPts;
     std::vector<EvalRegionItem> scratch;
     evaluateCompiled(cm, values, outPts, scratch);
-
+    // Polygon shaders add a Float32 offset to a rest buffer in millimetres.
+    // Check both quantities before the host can replace published geometry.
+    if (displayUnits) {
+        for (size_t i = 0; i < outPts.size(); ++i)
+            if (!displayPoint(outPts[i], *displayUnits) ||
+                !displayPoint(outPts[i] - cm.refMap.pts[i], *displayUnits)) return false;
+    }
     if (!model.hasSubsetPoints) {
-        PointMap res = cm.refMap;
-        res.pts = std::move(outPts);
-        return res;
+        cm.refMap.pts = std::move(outPts);
+        out = std::move(cm.refMap);
+    } else {
+        out.clear();
+        out.reserve(model.subsetPoints.size());
+        for (const auto& sid : model.subsetPoints) {
+            const u32 s = lookupSlot(cm.refMap, sid);
+            if (s < outPts.size()) out.set(sid, outPts[s]);
+        }
     }
-    PointMap res{};
-    res.reserve(model.subsetPoints.size());
-    for (const auto& sid : model.subsetPoints) {
-        const u32 s = lookupSlot(cm.refMap, sid);
-        if (s < outPts.size()) res.set(sid, outPts[s]);
-    }
-    return res;
+    return true;
+}
+
+PointMap evaluateModel(const MorphModel& model, std::span<const f64> values) {
+    PointMap out;
+    evaluateInto(model, out, values, std::nullopt);
+    return out;
+}
+
+bool evaluateForDisplay(const MorphModel& model, PointMap& out, f64 unitsPerMm, std::span<const f64> values) {
+    for (size_t i = 0; i < model.morphs.size(); ++i)
+        if (!std::isfinite(i < values.size() ? values[i] : model.morphs[i].value)) return false;
+    return evaluateInto(model, out, values, unitsPerMm);
 }
 
 InverseResult solveInverse(const MorphModel& model,
@@ -2285,7 +2349,8 @@ InverseResult solveInverse(const MorphModel& model,
 
     std::vector<f64> original(model.morphs.size(), 0.0);
     for (size_t i = 0; i < model.morphs.size(); ++i) {
-        original[i] = std::isfinite(model.morphs[i].value) ? model.morphs[i].value : 0.0;
+        if (!std::isfinite(model.morphs[i].value)) return {.failure = "Morph solve requires finite weights"};
+        original[i] = model.morphs[i].value;
     }
 
     if (targets.empty()) {
@@ -2294,13 +2359,13 @@ InverseResult solveInverse(const MorphModel& model,
     for (const auto& t : targets) {
         if (!std::isfinite(t.position.x) || !std::isfinite(t.position.y) || !std::isfinite(t.position.z) ||
             !std::isfinite(t.weight)) {
-            return {std::move(original), 0u, 0.0, false, 0u, false, 0u};
+            return {.failure = "Morph solve requires finite targets"};
         }
     }
 
     const CompiledSubset subset = buildInverseSubset(model, targets);
     const InverseResult first = runLocalInverse(subset, original, targets, safeOpts);
-    if (first.error <= safeOpts.tolerance || first.active == 0u || !safeOpts.restart) {
+    if (first.failure || first.error <= safeOpts.tolerance || first.active == 0u || !safeOpts.restart) {
         return first;
     }
 
@@ -2329,6 +2394,7 @@ InverseResult solveInverse(const MorphModel& model,
             std::vector<f64> seeded = original;
             seeded[mi] = std::max(lo, std::min(hi, original[mi] + sign * (hi - lo) * 0.1));
             const InverseResult cand = runLocalInverse(subset, seeded, targets, safeOpts);
+            if (cand.failure) return cand;
             if (cand.error < best.error - 1e-6 ||
                 (cand.error <= options.tolerance && best.error <= options.tolerance && distSq(cand) < distSq(best))) {
                 best = cand;
@@ -2340,11 +2406,63 @@ InverseResult solveInverse(const MorphModel& model,
     return best;
 }
 
+// Resolve output cardinality before allocating pose arrays. Key indices are
+// integer partitions of a binary64-safe interval, so large frameStart values
+// cannot collapse neighbouring samples or silently overwrite a key.
+static const char* skeletonSchedule(const SkeletonBakeInput& input, u32& count, std::vector<f64>& frames) {
+    const SkeletonSampling s = input.sampling.value_or(SkeletonSampling{});
+    const auto frame = [](f64 v) { return v >= 0 && v <= TimelineState::maxExactFrame && std::floor(v) == v; };
+    if (!(s.duration >= 0 && s.fps > 0) || !std::isfinite(s.duration) || !std::isfinite(s.fps) ||
+        !frame(s.frameStart) || (s.frameEnd != -1 && (!frame(s.frameEnd) || s.frameEnd < s.frameStart)))
+        return "Invalid skeleton timing";
+    for (f64 t : input.sampleTimes)
+        if (!(t >= 0 && std::isfinite(t))) return "Invalid skeleton sample time";
+    const f64 ticks = std::round(s.duration * s.fps);
+    f64 samples = input.sampleTimes.empty() ? s.samples : static_cast<f64>(input.sampleTimes.size());
+    if (samples == 0 && input.sampling) samples = std::max(2.0, ticks + 1);
+    if (!(samples >= 1 && samples <= UINT32_MAX && std::floor(samples) == samples))
+        return "Invalid skeleton sample count";
+    count = static_cast<u32>(samples);
+    const u64 vertices = input.targetPositions.size(), handles = 2ull * input.targetSegments.size();
+    if (vertices + handles > UINT32_MAX) return "Skeleton target exceeds index range";
+
+    // Dense sample upper bound: typed deltas plus transport, authored data
+    // and history, up to five tent keys per pose. Account for variable IDs.
+    using Delta = std::pair<std::string, Vec3d>;
+    u64 payload = sizeof(SkeletonBakedPose) + sizeof(Delta) * (vertices + handles);
+    for (const auto& id : input.targetVertexIds) payload += id.size() + 2;
+    for (const auto& seg : input.targetSegments) payload += 2 * (seg.id.size() + 3);
+    const u64 perPose = 3 * payload + (s.keyframes ? 5 * sizeof(Keyframe) : 0);
+    ExpansionBudget budget{ExpansionBudget::available()};
+    if (!budget.take(u64(input.nodes.size()) * (sizeof(SkeletonNode) + 16*sizeof(f64) + 2*sizeof(size_t))) ||
+        !budget.take(u64(input.skin.joints.size()) * (16*sizeof(f64) + sizeof(Vec3d) + sizeof(i32))) ||
+        !budget.take(vertices * (4 * (sizeof(f32) + sizeof(u32)) +
+          (input.isSpline ? sizeof(Vec3d) + 9 * sizeof(f64) : 0))) ||
+        count > budget.remaining / perPose) return "Skeleton bake exceeds memory capacity";
+    if (!s.keyframes) return nullptr;
+    const f64 duration = s.frameEnd >= 0 ? s.frameEnd - s.frameStart : std::max(samples - 1, ticks);
+    if (!(duration >= samples - 1 && duration <= TimelineState::maxExactFrame - s.frameStart))
+        return "Skeleton samples require distinct representable key frames";
+    const u64 begin = static_cast<u64>(s.frameStart), span = static_cast<u64>(duration);
+    const u64 intervals = std::max(1u, count - 1);
+    frames.reserve(count);
+    for (u64 i = 0; i < count; ++i) {
+        const u64 offset = (span / intervals) * i + ((span % intervals) * i + intervals / 2) / intervals;
+        frames.push_back(static_cast<f64>(begin + offset));
+    }
+    return nullptr;
+}
+
 SkeletonBakeResult bakeSkeletonPoses(const SkeletonBakeInput& input) {
     SkeletonBakeResult res{};
     const size_t vCount = input.targetPositions.size();
     const size_t jCount = input.skin.joints.size();
-    if (vCount == 0u || jCount == 0u || input.sampleTimes.empty()) return res;
+    if (vCount == 0u || jCount == 0u) return {.error = "Skeleton requires vertices and joints"};
+    u32 samples = 0;
+    res.error = skeletonSchedule(input, samples, res.frames);
+    if (res.error) return res;
+    SkeletonWorkspace work;
+    if (!work.prepare(input)) return {.error = "Invalid skeleton hierarchy or channels"};
 
     // Unit-normalized tolerances so mm (units=1000) and meters (units=1) match physically.
     const f64 uScale = (std::isfinite(input.units) && input.units > 0.0) ? (input.units / 1000.0) : 1.0;
@@ -2354,20 +2472,18 @@ SkeletonBakeResult bakeSkeletonPoses(const SkeletonBakeInput& input) {
     const f64 deltaEps2    = 1e-12 * uScale2;
     const f64 handleEps2   = 1e-16 * uScale2;
     const f64 edgeLenEps   = 1e-8 * uScale;
+    const auto representable = [uScale](Vec3d v) { return displayPoint(v, uScale); };
 
     // 1. Compute per-vertex skin joints/weights (direct, nearest-source, or bone-segment IDW)
-    std::vector<u16> skinJoints(vCount * 4u, 0u);
-    std::vector<f32> skinWeights(vCount * 4u, 0.0f);
     const size_t srcVertCount = input.hasSourceSkin ? (input.sourceSkin.positions.size() / 3u) : 0u;
-    const bool directMatch = !input.isSpline && input.hasSourceSkin && srcVertCount == vCount &&
+    const bool directMatch = !input.isSpline && srcVertCount == vCount &&
                              input.sourceSkin.joints.size() == vCount * 4u &&
                              input.sourceSkin.weights.size() == vCount * 4u;
-    if (directMatch) {
-        skinJoints  = input.sourceSkin.joints;
-        skinWeights = input.sourceSkin.weights;
-    } else if (input.hasSourceSkin && srcVertCount > 0u &&
-               input.sourceSkin.joints.size() >= srcVertCount * 4u &&
-               input.sourceSkin.weights.size() >= srcVertCount * 4u) {
+    std::vector<u32> skinJoints(directMatch ? 0 : vCount * 4u, 0u);
+    std::vector<f32> skinWeights(directMatch ? 0 : vCount * 4u, 0.0f);
+    if (!directMatch && srcVertCount > 0u &&
+        input.sourceSkin.joints.size() >= srcVertCount * 4u &&
+        input.sourceSkin.weights.size() >= srcVertCount * 4u) {
         const auto& sv = input.sourceSkin.positions;
         for (size_t i = 0; i < vCount; ++i) {
             const f64 px = input.targetPositions[i].x;
@@ -2391,23 +2507,21 @@ SkeletonBakeResult bakeSkeletonPoses(const SkeletonBakeInput& input) {
                 skinWeights[i * 4u + k] = input.sourceSkin.weights[bestIdx * 4u + k];
             }
         }
-    } else {
+    } else if (!directMatch) {
         std::vector<std::array<f64, 16>> restWorld, restJointMats;
-        evaluateSkeletonMatrices(input, false, 0.0, restWorld, restJointMats);
+        if (!evaluateSkeletonMatrices(input, work, false, 0.0, restWorld, restJointMats))
+            return {.error = "Invalid skeleton rest transform"};
         std::vector<Vec3d> jPos(jCount);
-        std::vector<i32> jParent(jCount, -1);
+        std::vector<i32> jParent(jCount, -1), jointOf(restWorld.size(), -1);
+        for (size_t j = 0; j < jCount; ++j) jointOf[input.skin.joints[j]] = static_cast<i32>(j);
         for (size_t j = 0; j < jCount; ++j) {
-            const i32 ni = input.skin.joints[j];
-            if (ni >= 0 && static_cast<size_t>(ni) < restWorld.size()) {
-                jPos[j] = {restWorld[static_cast<size_t>(ni)][12], restWorld[static_cast<size_t>(ni)][13], restWorld[static_cast<size_t>(ni)][14]};
-                const i32 pn = input.nodes[static_cast<size_t>(ni)].parent;
-                for (size_t k = 0; k < jCount; ++k) {
-                    if (input.skin.joints[k] == pn) { jParent[j] = static_cast<i32>(k); break; }
-                }
-            }
+            const auto node = input.skin.joints[j];
+            jPos[j] = {restWorld[node][12], restWorld[node][13], restWorld[node][14]};
+            const auto parent = input.nodes[node].parent;
+            if (parent >= 0 && static_cast<size_t>(parent) < jointOf.size()) jParent[j] = jointOf[parent];
         }
-        std::vector<std::pair<u16, f64>> scores(jCount);
         for (size_t i = 0; i < vCount; ++i) {
+            std::array<std::pair<u32, f64>, 4> scores{};
             const Vec3d p = input.targetPositions[i];
             for (size_t j = 0; j < jCount; ++j) {
                 const Vec3d a = jPos[j];
@@ -2424,10 +2538,19 @@ SkeletonBakeResult bakeSkeletonPoses(const SkeletonBakeInput& input) {
                     const Vec3d d = a - p;
                     d2 = dot(d, d);
                 }
-                scores[j] = {static_cast<u16>(j), 1.0 / (d2 + boneSoftD2)};
+                // glTF stores four contributors. Keep the stable descending
+                // prefix without sorting and allocating every joint per vertex.
+                std::pair<u32, f64> score{static_cast<u32>(j), 1.0 / (d2 + boneSoftD2)};
+                if (score.second > scores.back().second) {
+                    size_t k = scores.size() - 1;
+                    while (k && score.second > scores[k - 1].second) {
+                        scores[k] = scores[k - 1];
+                        --k;
+                    }
+                    scores[k] = score;
+                }
             }
-            std::stable_sort(scores.begin(), scores.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-            const size_t topN = std::min<size_t>(4u, scores.size());
+            const size_t topN = std::min<size_t>(4u, jCount);
             f64 sum = 0.0;
             for (size_t k = 0; k < topN; ++k) sum += scores[k].second;
             if (sum == 0.0) sum = 1.0;
@@ -2439,7 +2562,7 @@ SkeletonBakeResult bakeSkeletonPoses(const SkeletonBakeInput& input) {
     }
 
     // 2. Bake each sample time
-    res.poses.resize(input.sampleTimes.size());
+    res.poses.resize(samples);
     std::vector<std::array<f64, 16>> worldMats, jointMats;
     std::vector<Vec3d> newPos;
     std::vector<std::array<f64, 9>> rotMats;
@@ -2448,19 +2571,22 @@ SkeletonBakeResult bakeSkeletonPoses(const SkeletonBakeInput& input) {
         rotMats.resize(vCount);
     }
 
-    for (size_t si = 0; si < input.sampleTimes.size(); ++si) {
-        evaluateSkeletonMatrices(input, true, input.sampleTimes[si], worldMats, jointMats);
+    for (u32 si = 0; si < samples; ++si) {
+        const f64 t = !input.sampleTimes.empty() ? input.sampleTimes[si] :
+            (samples == 1 ? 1.0 : static_cast<f64>(si) / (samples - 1)) * input.sampling->duration;
+        if (!evaluateSkeletonMatrices(input, work, true, t, worldMats, jointMats))
+            return {.error = "Invalid animated skeleton transform"};
         auto& outPose = res.poses[si];
-        outPose.deltas.reserve(vCount);
 
         for (size_t i = 0; i < vCount; ++i) {
             f64 bm[16] = {};
             const size_t base = i * 4u;
             for (size_t k = 0; k < 4u; ++k) {
-                const f64 w = static_cast<f64>(skinWeights[base + k]);
+                const f64 w = directMatch ? input.sourceSkin.weights[base + k] : skinWeights[base + k];
                 if (w <= 1e-12) continue;
-                const u16 ji = skinJoints[base + k];
-                const auto jm = (ji < jointMats.size()) ? jointMats[ji] : mat4Identity();
+                const u32 ji = directMatch ? input.sourceSkin.joints[base + k] : skinJoints[base + k];
+                if (ji >= jointMats.size()) return {.error = "Invalid skin joint"};
+                const auto& jm = jointMats[ji];
                 for (int m = 0; m < 16; ++m) bm[m] += jm[m] * w;
             }
             const Vec3d p = input.targetPositions[i];
@@ -2469,14 +2595,14 @@ SkeletonBakeResult bakeSkeletonPoses(const SkeletonBakeInput& input) {
                 bm[1] * p.x + bm[5] * p.y + bm[9]  * p.z + bm[13],
                 bm[2] * p.x + bm[6] * p.y + bm[10] * p.z + bm[14],
             };
+            if (!representable(np) || !representable(np - p)) return {.error = "Skeleton point exceeds Float32 range"};
             if (input.isSpline) {
                 newPos[i] = np;
                 rotMats[i] = polarRotation3x3ColMajor(bm);
             }
             const Vec3d d = np - p;
             if (dot(d, d) > deltaEps2) {
-                const std::string& vid = (i < input.targetVertexIds.size()) ? input.targetVertexIds[i] : std::to_string(i);
-                outPose.deltas.emplace_back(input.isSpline ? ("v:" + vid) : vid, d);
+                outPose.points.emplace_back(static_cast<u32>(i), d);
             }
         }
 
@@ -2488,19 +2614,19 @@ SkeletonBakeResult bakeSkeletonPoses(const SkeletonBakeInput& input) {
                 const f64 scaleRatio = (l0 > edgeLenEps) ? (l1 / l0) : 1.0;
 
                 auto emitHandle = [&](const char* prefix, Vec3d h, const std::array<f64, 9>& R) {
-                    if (dot(h, h) <= handleEps2) return;
+                    if (dot(h, h) <= handleEps2) return true;
                     const Vec3d nh{
                         (R[0] * h.x + R[3] * h.y + R[6] * h.z) * scaleRatio,
                         (R[1] * h.x + R[4] * h.y + R[7] * h.z) * scaleRatio,
                         (R[2] * h.x + R[5] * h.y + R[8] * h.z) * scaleRatio,
                     };
                     const Vec3d dh = nh - h;
-                    if (dot(dh, dh) > deltaEps2) {
-                        outPose.deltas.emplace_back(std::string(prefix) + seg.id, dh);
-                    }
+                    if (!representable(nh) || !representable(dh)) return false;
+                    if (dot(dh, dh) > deltaEps2) outPose.handles.emplace_back(std::string(prefix) + seg.id, dh);
+                    return true;
                 };
-                emitHandle("ha:", seg.ha, rotMats[seg.aIdx]);
-                emitHandle("hb:", seg.hb, rotMats[seg.bIdx]);
+                if (!emitHandle("ha:", seg.ha, rotMats[seg.aIdx]) || !emitHandle("hb:", seg.hb, rotMats[seg.bIdx]))
+                    return {.error = "Skeleton handle exceeds Float32 range"};
             }
         }
     }

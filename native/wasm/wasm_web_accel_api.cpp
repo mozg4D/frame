@@ -1,4 +1,5 @@
 #include "frame_wasm_abi.hpp"
+#include "core/expansion_budget.hpp"
 #include "geometry/belt_routing.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/clearance_kernel.hpp"
@@ -6,6 +7,11 @@
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/normal_map_kernel.hpp"
+#include "geometry/patch_mask.hpp"
+#include "geometry/quad_spline_patch.hpp"
+#include "scene/material_aliases.hpp"
+#include "scene/material.hpp"
+#include "../shaders/shared/frame_studio.h"
 #include "geometry/source_accuracy.hpp"
 #include "geometry/spline_authoring.hpp"
 #include "geometry/spline_bevel.hpp"
@@ -18,7 +24,9 @@
 #include "geometry/stock_audit.hpp"
 #include "geometry/surface_builder.hpp"
 #include "geometry/surface_recognition.hpp"
+#include "geometry/uv_tools.hpp"
 #include "io/mesh_io.hpp"
+#include "io/polygon_import.hpp"
 #include "io/radiance.hpp"
 #include "scene/morph_physics.hpp"
 #include "scene/cloner.hpp"
@@ -40,7 +48,6 @@
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
-#include <emscripten/heap.h>
 #define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
 #else
 #define FRAME_WASM_EXPORT extern "C"
@@ -55,7 +62,6 @@ namespace frame::wasm_abi {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kTwoPi = 6.28318530717958647692;
 
 inline uint32_t ptrToU32(const void* p) {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
@@ -109,14 +115,7 @@ struct FastPatchPlanSlot {
     WasmFastPatchPlanHeader header{};
 };
 
-struct ParsedMeshSlot {
-    std::vector<Vec3f> stlPositions; // Directly exposed as packed xyz, no second mesh copy.
-    std::vector<float>    vertices;
-    std::vector<uint32_t> indices;
-    std::vector<float>    uv;
-    std::string names;
-    std::vector<WasmObjName> libraries;
-    std::vector<WasmObjRange> ranges;
+struct ParsedMeshSlot : io::PolygonInput {
     WasmParsedMeshHeader  header{};
 };
 
@@ -215,258 +214,16 @@ inline uint16_t float32ToFloat16Finite(float v) {
 }
 
 // =============================================================================
-// Shared Polygon Ear-Clipping Triangulator (exact parity with triangulatePolygon)
-// =============================================================================
-
-bool triangulatePolygon3D(const float* verts, const uint32_t* polyIds, size_t polyLen,
-                          std::vector<uint32_t>& outLocalTris) {
-    outLocalTris.clear();
-    if (polyLen < 3u) return false;
-    if (polyLen == 3u) {
-        outLocalTris.push_back(0u);
-        outLocalTris.push_back(1u);
-        outLocalTris.push_back(2u);
-        return true;
-    }
-
-    double normal[3] = {0.0, 0.0, 0.0};
-    for (size_t i = 0; i < polyLen; ++i) {
-        const size_t ia = static_cast<size_t>(polyIds[i]) * 3u;
-        const size_t ib = static_cast<size_t>(polyIds[(i + 1u) % polyLen]) * 3u;
-        const double ax = verts[ia], ay = verts[ia + 1], az = verts[ia + 2];
-        const double bx = verts[ib], by = verts[ib + 1], bz = verts[ib + 2];
-        normal[0] += (ay - by) * (az + bz);
-        normal[1] += (az - bz) * (ax + bx);
-        normal[2] += (ax - bx) * (ay + by);
-    }
-
-    uint32_t drops[3] = {0u, 1u, 2u};
-    std::sort(drops, drops + 3, [&](uint32_t a, uint32_t b) {
-        return std::abs(normal[a]) > std::abs(normal[b]);
-    });
-
-    std::vector<double> px(polyLen), py(polyLen);
-    std::vector<uint32_t> rem(polyLen);
-    std::vector<uint32_t> out;
-    out.reserve((polyLen - 2u) * 3u);
-
-    auto cross2 = [&](uint32_t a, uint32_t b, uint32_t c) -> double {
-        return (px[b] - px[a]) * (py[c] - py[a]) - (py[b] - py[a]) * (px[c] - px[a]);
-    };
-
-    for (uint32_t drop : drops) {
-        const uint32_t ax0 = (drop == 0u) ? 1u : 0u;
-        const uint32_t ax1 = (drop == 2u) ? 1u : 2u;
-        for (size_t i = 0; i < polyLen; ++i) {
-            const size_t base = static_cast<size_t>(polyIds[i]) * 3u;
-            px[i] = verts[base + ax0];
-            py[i] = verts[base + ax1];
-        }
-        double area2 = 0.0;
-        for (size_t i = 0; i < polyLen; ++i) {
-            const size_t j = (i + 1u) % polyLen;
-            area2 += px[i] * py[j] - py[i] * px[j];
-        }
-        const double orient = area2 > 0.0 ? 1.0 : (area2 < 0.0 ? -1.0 : 0.0);
-        if (orient == 0.0) continue;
-
-        rem.resize(polyLen);
-        for (size_t i = 0; i < polyLen; ++i) rem[i] = static_cast<uint32_t>(i);
-        out.clear();
-
-        while (rem.size() > 3u) {
-            bool clipped = false;
-            const size_t n = rem.size();
-            for (size_t i = 0; i < n; ++i) {
-                const uint32_t a = rem[(i + n - 1u) % n];
-                const uint32_t b = rem[i];
-                const uint32_t c = rem[(i + 1u) % n];
-                if (cross2(a, b, c) * orient <= 1e-14) continue;
-                bool contains = false;
-                for (size_t r = 0; r < n; ++r) {
-                    const uint32_t j = rem[r];
-                    if (j == a || j == b || j == c) continue;
-                    if ((px[a] == px[j] && py[a] == py[j]) ||
-                        (px[b] == px[j] && py[b] == py[j]) ||
-                        (px[c] == px[j] && py[c] == py[j])) continue;
-                    if (cross2(a, b, j) * orient >= 0.0 &&
-                        cross2(b, c, j) * orient >= 0.0 &&
-                        cross2(c, a, j) * orient >= 0.0) {
-                        contains = true;
-                        break;
-                    }
-                }
-                if (contains) continue;
-                out.push_back(a);
-                out.push_back(b);
-                out.push_back(c);
-                rem.erase(rem.begin() + static_cast<ptrdiff_t>(i));
-                clipped = true;
-                break;
-            }
-            if (!clipped) break;
-        }
-        if (rem.size() == 3u) {
-            out.push_back(rem[0]);
-            out.push_back(rem[1]);
-            out.push_back(rem[2]);
-            outLocalTris = std::move(out);
-            return true;
-        }
-    }
-    return false;
-}
-
-// =============================================================================
-// Fast ASCII & Binary Parsing Utilities for PLY / VTK / OBJ
-// =============================================================================
-
-inline bool parseStrictDouble(const char* ptr, size_t len, double& out) {
-    if (len == 0u || len >= 127u) return false;
-    // Clinger's exact IEEE-754 binary64 fast path: <=15 decimal digits and 0..15 fractional digits
-    // has exact numerator (< 2^53) and exact denominator (10^k exact for k <= 22) -> 0 ULP vs strtod.
-    {
-        size_t i = 0u;
-        bool neg = false;
-        if (ptr[0] == '-') { neg = true; i = 1u; }
-        else if (ptr[0] == '+') { i = 1u; }
-        if (i < len) {
-            uint64_t mant = 0u;
-            uint32_t sigDigits = 0u;
-            uint32_t fracDigits = 0u;
-            bool seenDot = false;
-            bool seenDigit = false;
-            bool fastOk = true;
-            for (; i < len; ++i) {
-                const unsigned char c = static_cast<unsigned char>(ptr[i]);
-                if (c >= '0' && c <= '9') {
-                    seenDigit = true;
-                    const uint32_t d = static_cast<uint32_t>(c - '0');
-                    if (mant != 0u || d != 0u) {
-                        if (++sigDigits > 15u) { fastOk = false; break; }
-                        mant = mant * 10u + d;
-                    }
-                    if (seenDot) {
-                        if (++fracDigits > 15u) { fastOk = false; break; }
-                    }
-                } else if (c == '.' && !seenDot) {
-                    seenDot = true;
-                } else {
-                    fastOk = false;
-                    break;
-                }
-            }
-            if (fastOk && seenDigit) {
-                static constexpr double kPow10[16] = {
-                    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
-                    1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15
-                };
-                double v = static_cast<double>(mant);
-                if (fracDigits > 0u) v /= kPow10[fracDigits];
-                out = neg ? -v : v;
-                return true;
-            }
-        }
-    }
-    char buf[128];
-    std::memcpy(buf, ptr, len);
-    buf[len] = '\0';
-    char* end = nullptr;
-    out = std::strtod(buf, &end);
-    return end == buf + len && std::isfinite(out);
-}
-
-inline bool parseStrictInt64(const char* ptr, size_t len, int64_t& out) {
-    if (len == 0u) return false;
-    size_t i = 0;
-    bool neg = false;
-    if (ptr[0] == '-' || ptr[0] == '+') {
-        neg = (ptr[0] == '-');
-        i = 1;
-        if (i >= len) return false;
-    }
-    uint64_t acc = 0;
-    for (; i < len; ++i) {
-        const unsigned char c = static_cast<unsigned char>(ptr[i]);
-        if (c < '0' || c > '9') return false;
-        const uint64_t d = static_cast<uint64_t>(c - '0');
-        if (acc > (std::numeric_limits<uint64_t>::max() - d) / 10u) return false;
-        acc = acc * 10u + d;
-    }
-    if (neg) {
-        if (acc > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ull) return false;
-        out = (acc == static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ull)
-                  ? std::numeric_limits<int64_t>::min()
-                  : -static_cast<int64_t>(acc);
-    } else {
-        if (acc > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
-        out = static_cast<int64_t>(acc);
-    }
-    return true;
-}
-
-inline uint16_t loadU16(const uint8_t* p, bool le) {
-    uint16_t v = 0;
-    std::memcpy(&v, p, 2);
-    return le ? v : __builtin_bswap16(v);
-}
-
-inline uint32_t loadU32(const uint8_t* p, bool le) {
-    uint32_t v = 0;
-    std::memcpy(&v, p, 4);
-    return le ? v : __builtin_bswap32(v);
-}
-
-inline uint64_t loadU64(const uint8_t* p, bool le) {
-    uint64_t v = 0;
-    std::memcpy(&v, p, 8);
-    return le ? v : __builtin_bswap64(v);
-}
-
-inline float loadF32(const uint8_t* p, bool le) {
-    const uint32_t u = loadU32(p, le);
-    float f = 0.0f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-inline double loadF64(const uint8_t* p, bool le) {
-    const uint64_t u = loadU64(p, le);
-    double d = 0.0;
-    std::memcpy(&d, &u, 8);
-    return d;
-}
-
-inline std::string_view trimWS(std::string_view s) {
-    size_t a = 0, b = s.size();
-    while (a < b && static_cast<unsigned char>(s[a]) <= 32u) ++a;
-    while (b > a && static_cast<unsigned char>(s[b - 1u]) <= 32u) --b;
-    return s.substr(a, b - a);
-}
-
-inline void splitWS(std::string_view s, std::vector<std::string_view>& out) {
-    out.clear();
-    size_t i = 0, n = s.size();
-    while (i < n) {
-        while (i < n && static_cast<unsigned char>(s[i]) <= 32u) ++i;
-        if (i >= n) break;
-        const size_t start = i;
-        while (i < n && static_cast<unsigned char>(s[i]) > 32u) ++i;
-        out.push_back(s.substr(start, i - start));
-    }
-}
-
+// The mesh slot owns the same buffers produced by the portable reader.
 uint32_t storeParsedMesh(std::unique_ptr<ParsedMeshSlot> slot) {
     WasmParsedMeshHeader& h = slot->header;
     h = WasmParsedMeshHeader{};
-    h.vertexCount = static_cast<uint32_t>(slot->vertices.size() / 3u);
-    h.triCount    = static_cast<uint32_t>(slot->indices.size() / 3u);
-    h.verticesPtr = slot->vertices.empty() ? 0u : ptrToU32(slot->vertices.data());
-    if (!slot->stlPositions.empty()) {
-        static_assert(sizeof(Vec3f) == sizeof(float) * 3u);
-        h.vertexCount = static_cast<uint32_t>(slot->stlPositions.size());
-        h.verticesPtr = ptrToU32(slot->stlPositions.data());
-    }
+    static_assert(sizeof(Vec3f) == 3 * sizeof(float) && sizeof(Vec2f) == 2 * sizeof(float));
+    static_assert(sizeof(io::PolygonInput::Name) == sizeof(WasmObjName));
+    static_assert(sizeof(io::PolygonInput::Range) == sizeof(WasmObjRange));
+    h.vertexCount = static_cast<uint32_t>(slot->positions.size());
+    h.triCount = static_cast<uint32_t>(slot->indices.size() / 3u);
+    h.verticesPtr = ptrToU32(slot->positions.data());
     h.indicesPtr  = slot->indices.empty() ? 0u : ptrToU32(slot->indices.data());
     h.uvPtr       = slot->uv.empty() ? 0u : ptrToU32(slot->uv.data());
     h.namesPtr = ptrToU32(slot->names.data());
@@ -513,8 +270,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_bvh_build_blas(
         }
         totalTris64 += idxCnt / 3u;
     }
-    if (totalTris64 > 100000000ull) {
-        setLastError("BVH BLAS triangle count exceeds limit");
+    if (totalTris64 > std::vector<float>{}.max_size() / (2u * 16u)) {
+        setLastError("BVH BLAS nodes exceed addressable storage");
         return 0u;
     }
     const uint32_t totalTris = static_cast<uint32_t>(totalTris64);
@@ -1077,14 +834,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_rgbe(const uint8_t* bytesPtr, uint3
         setLastError("Invalid RGBE input bytes");
         return 0u;
     }
-    const auto image = frame::io::inspectRadiance({bytesPtr, byteLen}, 8192, 4096);
+    const auto image = frame::io::inspectRadiance({bytesPtr, byteLen});
     if (!image) {
         setLastError("Invalid RGBE header or scanlines");
         return 0u;
     }
     const uint32_t w = cameraSample ? std::min(image->width, 512u) : image->width;
     const uint32_t h = cameraSample ? std::min(image->height, 256u) : image->height;
-    const size_t count = static_cast<size_t>(w) * h * 4;
+    const uint64_t pixels = uint64_t(w) * h;
+    frame::ExpansionBudget budget{std::min<uint64_t>(frame::ExpansionBudget::available(), std::vector<uint8_t>{}.max_size())};
+    if (!budget.take(uint64_t(byteLen) + 8) || pixels > budget.remaining / (4 * sizeof(float))) {
+        setLastError("RGBE output exceeds available memory");
+        return 0u;
+    }
+    const size_t count = static_cast<size_t>(pixels) * 4;
     std::vector<uint8_t> out(8 + count * sizeof(float));
     std::memcpy(out.data(), &w, sizeof(w));
     std::memcpy(out.data() + 4, &h, sizeof(h));
@@ -1096,18 +859,25 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_rgbe(const uint8_t* bytesPtr, uint3
     return storeBytesResult(std::move(out));
 }
 
+FRAME_WASM_EXPORT const frame::studio::FrameStudioPanel* frame_wasm_pt_panels() {
+    static_assert(sizeof(frame::studio::FrameStudioPanel) == 10 * sizeof(double));
+    return frame::studio::frameStudioPanels;
+}
+
+// 0 = supplied linear pixels, 1 = studio, 2 = sky under authored lights, 3 = black.
 FRAME_WASM_EXPORT uint32_t frame_wasm_env_pack_f16_cdf(
-    const float* rgbaPtr, uint32_t width, uint32_t height) {
+    const float* rgbaPtr, uint32_t width, uint32_t height, uint32_t mode) {
     setLastError("");
-    if (!rgbaPtr || width == 0u || height == 0u || width > 8192u || height > 4096u) {
-        setLastError("Invalid environment map dimensions");
-        return 0u;
-    }
-    const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-    if (!readableStrideRange(rgbaPtr, pixels, 4u, sizeof(float), alignof(float))) {
+    const uint64_t pixelCount = uint64_t(width) * height;
+    const auto budget = std::min<frame::u64>(frame::ExpansionBudget::available(), std::vector<uint8_t>{}.max_size());
+    if (!pixelCount || mode > 3 || pixelCount > budget / 12u ||
+        (!mode && (!rgbaPtr || !readableStrideRange(rgbaPtr, pixelCount, 4u, sizeof(float), alignof(float)))) ||
+        8u + pixelCount * 8u + ((height + pixelCount + 3u) & ~uint64_t(3u)) * 4u +
+            (mode == 1 ? uint64_t(width) * sizeof(frame::Vec2d) : pixelCount * (mode ? 0u : 16u)) > budget) {
         setLastError("Environment map buffer out of bounds");
         return 0u;
     }
+    const size_t pixels = static_cast<size_t>(pixelCount);
     const size_t halfBytes = pixels * 8u;
     const size_t cdfLen = static_cast<size_t>(height) + pixels;
     const size_t cdfAligned = (cdfLen + 3u) & ~size_t(3u);
@@ -1117,16 +887,35 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_env_pack_f16_cdf(
     float* marginal = cdf;
     float* conditional = cdf + height;
 
+    std::vector<frame::Vec2d> azimuth(mode == 1 ? width : 0u);
+    for (uint32_t x = 0; x < azimuth.size(); ++x) {
+        const double phi = ((x + 0.5) / width - 0.5) * kPi * 2;
+        azimuth[x] = {std::cos(phi), std::sin(phi)};
+    }
     double totalWeight = 0.0;
     for (uint32_t y = 0; y < height; ++y) {
-        const double sinT = std::max(1e-4, std::sin((static_cast<double>(y) + 0.5) * kPi / static_cast<double>(height)));
+        const double theta = (y + 0.5) * kPi / height, radius = std::sin(theta);
+        const double sinT = std::max(1e-4, radius);
+        const double dy = mode == 1 || mode == 2 ? std::cos(theta) : 0;
+        const auto sky = mode == 1 || mode == 2 ? frame::studio::frameStudioSky(dy) : frame::Vec3d{};
         double rowSum = 0.0;
         const size_t rowPx = static_cast<size_t>(y) * static_cast<size_t>(width);
         for (uint32_t x = 0; x < width; ++x) {
             const size_t at = (rowPx + x) * 4u;
-            const float fr = std::isfinite(rgbaPtr[at]) ? std::clamp(rgbaPtr[at], 0.0f, 65504.0f) : 0.0f;
-            const float fg = std::isfinite(rgbaPtr[at + 1u]) ? std::clamp(rgbaPtr[at + 1u], 0.0f, 65504.0f) : 0.0f;
-            const float fb = std::isfinite(rgbaPtr[at + 2u]) ? std::clamp(rgbaPtr[at + 2u], 0.0f, 65504.0f) : 0.0f;
+            float fr, fg, fb;
+            if (!mode) {
+                auto channel = [](float c) { return std::isfinite(c) ? std::clamp(c, 0.0f, 65504.0f) : 0.0f; };
+                fr = channel(rgbaPtr[at]);
+                fg = channel(rgbaPtr[at + 1u]);
+                fb = channel(rgbaPtr[at + 2u]);
+            } else {
+                auto rgb = sky;
+                if (mode == 1)
+                    rgb = frame::studio::frameAddStudioPanels(sky, {azimuth[x].x * radius, dy, azimuth[x].y * radius});
+                fr = static_cast<float>(rgb.x);
+                fg = static_cast<float>(rgb.y);
+                fb = static_cast<float>(rgb.z);
+            }
             half[at + 0u] = float32ToFloat16Finite(fr);
             half[at + 1u] = float32ToFloat16Finite(fg);
             half[at + 2u] = float32ToFloat16Finite(fb);
@@ -1246,7 +1035,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_physics_step(const WasmPhysicsStepD
     xpbd.vCount             = vCount;
     xpbd.eCount             = eCount;
     xpbd.bendCount          = bendCount;
-    xpbd.substeps           = std::max(1u, std::min(32u, desc->substeps));
+    xpbd.substeps           = desc->substeps;
     xpbd.dt                 = desc->dt;
     xpbd.gravity[0]         = desc->gravity[0];
     xpbd.gravity[1]         = desc->gravity[1];
@@ -1277,8 +1066,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_physics_step(const WasmPhysicsStepD
     xpbd.outHandlesF32      = outHandles;
     xpbd.outKineticEnergy   = &outStats[0];
     xpbd.outMaxDisplacement = &outStats[1];
-    frame::stepSplineXpbdAndHandles(xpbd);
-    return 1u;
+    xpbd.batch = desc->batch;
+    const auto status = frame::stepSplineXpbdAndHandles(xpbd);
+    if (status == frame::XpbdStatus::Invalid) setLastError("Physics step exceeds the numeric range");
+    if (status == frame::XpbdStatus::Stationary && !desc->batch) return 1u;
+    return static_cast<uint32_t>(status);
 }
 
 // =============================================================================
@@ -1788,12 +1580,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_connect(
     if (outMetaBytesHandle) {
         // Pack metadata: [flags, paletteLen, triMatLen, triEdgeLen, triCellLen] + arrays
         const uint32_t flags = (conn.hasAnyUv ? 1u : 0u) | (conn.hasMultiMat ? 2u : 0u) |
-                               (conn.hasAnyEdgeFlags ? 4u : 0u) | (conn.hasAnyCellIds ? 8u : 0u);
+                               (conn.hasAnyEdgeFlags ? 4u : 0u) | (conn.hasAnyCellIds ? 8u : 0u) |
+                               (conn.triMaterialIds.wide() ? 16u : 0u);
         const uint32_t palN  = static_cast<uint32_t>(conn.materialPalette.size());
         const uint32_t tmN   = static_cast<uint32_t>(conn.triMaterialIds.size());
         const uint32_t teN   = static_cast<uint32_t>(conn.triEdgeFlags.size());
         const uint32_t tcN   = static_cast<uint32_t>(conn.triCellIds.size());
-        const size_t tmBytes = static_cast<size_t>(tmN) * sizeof(uint16_t);
+        const size_t tmBytes = conn.triMaterialIds.byteSize();
         const size_t tmPad   = (4u - (tmBytes & 3u)) & 3u;
         const size_t tePad   = (4u - (static_cast<size_t>(teN) & 3u)) & 3u;
         const size_t totalBytes = 20u + static_cast<size_t>(palN) * 4u + tmBytes + tmPad +
@@ -2163,6 +1956,7 @@ struct FppReader {
     const uint8_t* ptr = nullptr;
     size_t len = 0u;
     size_t pos = 0u;
+    frame::ExpansionBudget heap{frame::ExpansionBudget::available()};
 
     bool readBytes(void* dst, size_t n) {
         if (n > len - pos) return false;
@@ -2170,8 +1964,16 @@ struct FppReader {
         pos += n;
         return true;
     }
-    bool canReadCount(uint32_t count, size_t minBytes) const {
-        return minBytes > 0u && count <= (len - pos) / minBytes;
+    template<class T>
+    bool resize(std::vector<T>& values, uint32_t count, size_t wireBytes) {
+        if (count > (len - pos) / wireBytes || count > values.max_size() ||
+            !heap.take(uint64_t{count} * sizeof(T))) return false;
+        values.resize(count);
+        return true;
+    }
+    template<class T>
+    bool readArray(std::vector<T>& values, uint32_t count) {
+        return resize(values, count, sizeof(T)) && readBytes(values.data(), values.size() * sizeof(T));
     }
     bool readU32(uint32_t& out) { return readBytes(&out, sizeof(uint32_t)); }
     bool readF64(double& out) { return readBytes(&out, sizeof(double)); }
@@ -2206,15 +2008,6 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
         err = "Non-finite FastPatch input scalars";
         return false;
     }
-    constexpr size_t kMaxVerts = 8u * 1024u * 1024u;
-    if (vertCount > kMaxVerts || edgeCount > kMaxVerts || seqCount > kMaxVerts || fillCount > kMaxVerts || ringEdgeCount > kMaxVerts ||
-        !r.canReadCount(vertCount, 24u) || !r.canReadCount(edgeCount, 72u) ||
-        !r.canReadCount(seqCount, 8u) || !r.canReadCount(fillCount, 12u) ||
-        (opts.hasRingEdges && !r.canReadCount(ringEdgeCount, 4u))) {
-        err = "FastPatch input counts exceed limits or buffer";
-        return false;
-    }
-
     cage.approxAngle = approxAngle;
     opts.mode = (flags & 1u) ? frame::fast_patch::FastPatchMode::Organic : frame::fast_patch::FastPatchMode::Cad;
     opts.subdiv = subdiv;
@@ -2222,16 +2015,27 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
     opts.hasPatchUv = (flags & 2u) != 0u;
     opts.hasRingEdges = (flags & 4u) != 0u;
     opts.cacheParameters = (flags & 8u) != 0u;
+    opts.captureSubdivKey = (flags & 32u) != 0u;
     const bool hasReuse = (flags & 16u) != 0u;
 
-    cage.vertices.resize(vertCount);
+    // Check the whole mandatory wire layout before the first allocation.
+    // Charge decoded arrays as well as the retained input, including nested rows.
+    const uint64_t minimum = 24ull * vertCount + 72ull * edgeCount + 8ull * seqCount +
+        (opts.hasPatchUv ? 16ull : 12ull) * fillCount + (opts.hasRingEdges ? 4ull * ringEdgeCount : 0) +
+        (hasReuse ? 32u : 0u);
+    if (minimum > len - r.pos || !r.heap.take(len) || !r.resize(cage.vertices, vertCount, 24u) ||
+        !r.resize(cage.edges, edgeCount, 72u) || !r.resize(cage.sequences, seqCount, 8u) ||
+        !r.resize(cage.fills, fillCount, 12u) ||
+        (opts.hasPatchUv && !r.resize(opts.patchUvByIndex, fillCount, 4u))) {
+        err = "FastPatch input exceeds packet or heap capacity";
+        return false;
+    }
     for (uint32_t i = 0; i < vertCount; ++i) {
         double xyz[3]{};
         if (!r.readBytes(xyz, sizeof(xyz))) { err = "Truncated FastPatch vertices"; return false; }
         cage.vertices[i] = {xyz[0], xyz[1], xyz[2]};
     }
 
-    cage.edges.resize(edgeCount);
     for (uint32_t i = 0; i < edgeCount; ++i) {
         auto& e = cage.edges[i];
         uint32_t seqIdx = 0u, eFlags = 0u;
@@ -2249,29 +2053,22 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
         e.hb = {hb[0], hb[1], hb[2]};
     }
 
-    cage.sequences.resize(seqCount);
     for (uint32_t i = 0; i < seqCount; ++i) {
         uint32_t closed = 0u, segCnt = 0u;
-        if (!r.readU32(closed) || !r.readU32(segCnt) || segCnt > (r.len - r.pos) / sizeof(uint32_t)) {
-            err = "Truncated FastPatch sequences";
+        if (!r.readU32(closed) || !r.readU32(segCnt) || !r.readArray(cage.sequences[i].segments, segCnt)) {
+            err = "FastPatch sequences exceed packet or heap capacity";
             return false;
         }
         cage.sequences[i].closed = closed != 0u;
-        cage.sequences[i].segments.resize(segCnt);
-        if (segCnt > 0u && !r.readBytes(cage.sequences[i].segments.data(), static_cast<size_t>(segCnt) * sizeof(uint32_t))) {
-            err = "Truncated FastPatch sequence segments";
-            return false;
-        }
         for (uint32_t s : cage.sequences[i].segments) {
             if (s >= edgeCount) { err = "FastPatch sequence segment out of bounds"; return false; }
         }
     }
 
-    cage.fills.resize(fillCount);
     for (uint32_t i = 0; i < fillCount; ++i) {
         uint32_t gridKind = 0u, planar = 0u, loopCount = 0u;
         if (!r.readU32(gridKind) || !r.readU32(planar) || !r.readU32(loopCount) ||
-            loopCount > 1000000u || !r.canReadCount(loopCount, 4u)) {
+            !r.resize(cage.fills[i].loops, loopCount, 4u)) {
             err = "Truncated FastPatch fill header";
             return false;
         }
@@ -2280,15 +2077,13 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
                   : gridKind == 1u ? frame::fast_patch::FastPatchGridKind::Other
                                    : frame::fast_patch::FastPatchGridKind::None;
         fill.planar = planar != 0u;
-        fill.loops.resize(loopCount);
         for (uint32_t li = 0; li < loopCount; ++li) {
             uint32_t refCount = 0u;
-            if (!r.readU32(refCount) || refCount > (r.len - r.pos) / 8u) {
+            if (!r.readU32(refCount) || !r.resize(fill.loops[li], refCount, 8u)) {
                 err = "Truncated FastPatch loop";
                 return false;
             }
             auto& loop = fill.loops[li];
-            loop.resize(refCount);
             for (uint32_t ri = 0; ri < refCount; ++ri) {
                 uint32_t eIdx = 0u, rev = 0u;
                 if (!r.readU32(eIdx) || !r.readU32(rev) || eIdx >= edgeCount) {
@@ -2301,15 +2096,13 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
     }
 
     if (opts.hasPatchUv) {
-        opts.patchUvByIndex.resize(fillCount);
         for (uint32_t i = 0; i < fillCount; ++i) {
             uint32_t uvCnt = 0u;
-            if (!r.readU32(uvCnt) || uvCnt > (r.len - r.pos) / 16u) {
+            if (!r.readU32(uvCnt) || !r.resize(opts.patchUvByIndex[i], uvCnt, 16u)) {
                 err = "Truncated FastPatch UV entry";
                 return false;
             }
             auto& entry = opts.patchUvByIndex[i];
-            entry.resize(uvCnt);
             for (uint32_t k = 0; k < uvCnt; ++k) {
                 double uv[2]{};
                 if (!r.readBytes(uv, sizeof(uv))) { err = "Truncated FastPatch UV coords"; return false; }
@@ -2323,9 +2116,8 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
             err = "Truncated FastPatch ringEdges";
             return false;
         }
-        opts.ringEdges.resize(ringEdgeCount);
-        if (ringEdgeCount > 0u && !r.readBytes(opts.ringEdges.data(), static_cast<size_t>(ringEdgeCount) * sizeof(uint32_t))) {
-            err = "Truncated FastPatch ringEdges";
+        if (!r.readArray(opts.ringEdges, ringEdgeCount)) {
+            err = "FastPatch ring edges exceed packet or heap capacity";
             return false;
         }
         for (uint32_t eid : opts.ringEdges) {
@@ -2343,37 +2135,19 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
             err = "Truncated FastPatch reuse header";
             return false;
         }
-        auto readU32Vec = [&](std::vector<uint32_t>& dst, uint32_t cnt) -> bool {
-            if (cnt > (r.len - r.pos) / sizeof(uint32_t)) return false;
-            dst.resize(cnt);
-            return cnt == 0u || r.readBytes(dst.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
-        };
-        if (!readU32Vec(reuse.dirtyEdges, dirtyEdgeCnt) ||
-            !readU32Vec(reuse.dirtyCells, dirtyCellCnt) ||
-            !readU32Vec(reuse.oldEdgeSubdivs, oldEdgeCnt) ||
-            !readU32Vec(reuse.oldEdgeVertOffset, oldEdgeCnt)) {
-            err = "Truncated FastPatch reuse arrays";
-            return false;
-        }
         reuse.oldKnotCount = oldKnotCnt;
-        if (oldParamCnt > (r.len - r.pos) / sizeof(double)) {
-            err = "Truncated FastPatch reuse parameters";
-            return false;
-        }
-        reuse.oldParameters.resize(oldParamCnt);
-        if (oldParamCnt > 0u && !r.readBytes(reuse.oldParameters.data(), static_cast<size_t>(oldParamCnt) * sizeof(double))) {
-            err = "Truncated FastPatch reuse parameters";
-            return false;
-        }
-        if (!readU32Vec(reuse.oldHardEdges, oldHardCnt) ||
-            !readU32Vec(reuse.incidenceStarts, incStartsCnt) ||
-            !readU32Vec(reuse.incidenceCells, incCellsCnt)) {
-            err = "Truncated FastPatch reuse hard/incidence arrays";
+        if (!r.readArray(reuse.dirtyEdges, dirtyEdgeCnt) || !r.readArray(reuse.dirtyCells, dirtyCellCnt) ||
+            !r.readArray(reuse.oldEdgeSubdivs, oldEdgeCnt) || !r.readArray(reuse.oldEdgeVertOffset, oldEdgeCnt) ||
+            !r.readArray(reuse.oldParameters, oldParamCnt) || !r.readArray(reuse.oldHardEdges, oldHardCnt) ||
+            !r.readArray(reuse.incidenceStarts, incStartsCnt) || !r.readArray(reuse.incidenceCells, incCellsCnt)) {
+            err = "FastPatch reuse data exceeds packet or heap capacity";
             return false;
         }
         opts.reuse = &reuse;
     }
 
+    opts.availableHeap = r.heap.remaining;
+    if (!opts.availableHeap) { err = "FastPatch input exhausts the available heap"; return false; }
     if (r.pos != r.len) {
         err = "Unexpected trailing bytes in FastPatch input";
         return false;
@@ -2382,6 +2156,20 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
 }
 
 } // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_admit_v1(double n, uint32_t cells,
+        uint32_t edges, uint32_t vertices, uint32_t uv, double bytes, double binding) {
+    using namespace frame::patch_lod;
+    if (!validSubdivision(n) || !(bytes >= 0 && bytes <= 0x1p53) ||
+        !(binding >= 0 && binding <= 0x1p53)) return 0;
+    Resources limits{};
+    if (bytes) {
+        limits.device = static_cast<uint64_t>(bytes);
+        limits.host = std::min(limits.host, limits.device);
+    }
+    if (binding) limits.binding = static_cast<uint64_t>(binding);
+    return organicFits(static_cast<uint32_t>(n), cells, edges, vertices, uv != 0, limits);
+}
 
 // One reusable span: five Float64s per view, then seventeen per occurrence.
 // The first scalar of each occurrence is replaced by its selected tier.
@@ -2455,30 +2243,46 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_jobs_v1(uint32_t* p, uint32_t w
 
 // p0, p3 and the two relative handles. kind 0 returns only the CAD
 // parameters for a live knot update, 1 and 2 return complete display samples.
+// 3 and 4 read the CAD or planar Extrude knots from that same scratch buffer.
 FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_edge_v1(const double* controls, double angle,
                                                         uint32_t kind, uint32_t count,
                                                         double* output, uint32_t capacity) {
     using namespace frame::fast_patch;
     static_assert(sizeof(EdgeArcSample) == 8 * sizeof(double));
     const uint32_t stride = kind == 0 ? 1 : 8;
-    if (kind > 2 || (kind == 2 && count == 0) || !std::isfinite(angle) ||
+    if (kind > 4 || (kind >= 2 && count == 0) || !std::isfinite(angle) ||
         !readableRange(controls, 12u, sizeof(double), alignof(double)) ||
         !readableRange(output, capacity, sizeof(double), alignof(double))) return 0;
     if (count && count >= capacity / stride) return count == UINT32_MAX ? 0 : count + 1;
     const auto* pts = reinterpret_cast<const frame::Vec3d*>(controls);
     for (uint32_t i = 0; i < 12; ++i) if (!std::isfinite(controls[i])) return 0;
-    if (!kind) {
-        std::vector<double> knots;
-        cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], angle, count, knots);
-        if (knots.size() <= capacity) std::copy(knots.begin(), knots.end(), output);
-        return static_cast<uint32_t>(knots.size());
-    }
-    std::vector<EdgeArcSample> samples;
-    if (kind == 1) cadEdgeSamples(pts[0], pts[1], pts[2], pts[3], angle, count, samples);
-    else organicEdgeSamples(pts[0], pts[1], pts[2], pts[3], count, samples);
-    if (samples.size() <= capacity / stride)
+    if (kind == 2) {
+        std::vector<EdgeArcSample> samples;
+        organicEdgeSamples(pts[0], pts[1], pts[2], pts[3], count, samples);
         std::memcpy(output, samples.data(), samples.size() * sizeof(EdgeArcSample));
-    return static_cast<uint32_t>(samples.size());
+        return static_cast<uint32_t>(samples.size());
+    }
+    std::vector<double> scratch;
+    std::span<const double> knots;
+    if (kind >= 3) {
+        if (output[0] != 0.0 || output[count] != 1.0) return 0;
+        for (uint32_t i = 1; i <= count; ++i) if (!(output[i] > output[i - 1])) return 0;
+        knots = {output, count + 1};
+    } else {
+        knots = cadEdgeKnots(pts[0], pts[1], pts[2], pts[3], angle, count, scratch);
+    }
+    if (knots.size() <= capacity / stride) {
+        if (!kind) std::copy(knots.begin(), knots.end(), output);
+        else {
+            // Expand backwards: the uploaded knots can occupy the start of output.
+            const CadEdgeSampler curve{pts[0], pts[1], pts[2], pts[3]};
+            for (size_t i = knots.size(); i--;) {
+                const auto row = curve.sample(knots[i], kind == 4);
+                std::memcpy(output + stride * i, &row, sizeof(row));
+            }
+        }
+    }
+    return static_cast<uint32_t>(knots.size());
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen) {
@@ -2554,7 +2358,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr
     h.jobOffsetsPtr = res.jobOffsets.empty() ? 0u : ptrToU32(res.jobOffsets.data());
     h.uvPtr = res.uv.empty() ? 0u : ptrToU32(res.uv.data());
     h.paramsPtr = res.parameters.empty() ? 0u : ptrToU32(res.parameters.data());
-    h.pad = 0u;
+    h.cellCodesPtr = res.cellCodes.empty() ? 0u : ptrToU32(res.cellCodes.data());
     h.lodScale = res.lodScale;
     h.avgPatchSize = res.avgPatchSize;
 
@@ -2616,15 +2420,21 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_subdiv_key(const uint8_t* input
         return 0u;
     }
     frame::fast_patch::FastPatchSubdivKeyData keyData;
-    if (!frame::fast_patch::computeFastPatchSubdivKeyData(cage, opts.hasPatchUv, keyData, &err)) {
+    if (!frame::fast_patch::computeFastPatchSubdivKeyData(cage, opts.hasPatchUv, keyData, &err, opts.reuse)) {
         setLastError(err.empty() ? "FastPatch subdiv key computation failed" : err);
         return 0u;
     }
     const size_t eBytes = keyData.edgeSubdivs.size() * sizeof(uint32_t);
     const size_t cBytes = keyData.cellCodes.size();
-    std::vector<uint8_t> out(eBytes + cBytes);
+    // Warm updates append the previous layout's worth of exact knots and fresh crease pairs.
+    const size_t pBytes = keyData.parameters.size() * sizeof(double);
+    const size_t hBytes = keyData.patchHardEdges.size() * sizeof(uint32_t);
+    const size_t pOffset = pBytes ? (eBytes + cBytes + 7u) & ~size_t{7u} : eBytes + cBytes;
+    std::vector<uint8_t> out(pOffset + pBytes + hBytes);
     if (eBytes > 0u) std::memcpy(out.data(), keyData.edgeSubdivs.data(), eBytes);
     if (cBytes > 0u) std::memcpy(out.data() + eBytes, keyData.cellCodes.data(), cBytes);
+    if (pBytes) std::memcpy(out.data() + pOffset, keyData.parameters.data(), pBytes);
+    if (hBytes) std::memcpy(out.data() + pOffset + pBytes, keyData.patchHardEdges.data(), hBytes);
     return storeBytesResult(std::move(out));
 }
 
@@ -2633,272 +2443,181 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_subdiv_key(const uint8_t* input
 // =============================================================================
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_uv_unwrap_mesh(
-    const float* posPtr, uint32_t vertCount,
-    const uint32_t* idxPtr, uint32_t triCount,
-    const uint32_t* subsetFacesPtr, uint32_t subsetCount,
+    const frame::Vec3f* pos, uint32_t vertCount, const uint32_t* indices, uint32_t triCount,
+    const uint32_t* subset, uint32_t subsetCount, uint32_t method, uint32_t axis, double padding, double scale) {
+    setLastError("");
+    const uint64_t n = uint64_t(subset ? subsetCount : triCount) * 3;
+    if (!vertCount || !triCount || n > SIZE_MAX / sizeof(frame::Vec2f) ||
+        !readableRange(pos, vertCount, sizeof(*pos), alignof(frame::Vec3f)) ||
+        !readableRange(indices, uint64_t(triCount) * 3, sizeof(*indices), alignof(uint32_t)) ||
+        !readableRange(subset, subsetCount, sizeof(*subset), alignof(uint32_t))) {
+        setLastError("Invalid UV unwrap inputs");
+        return 0;
+    }
+    frame::uv_tools::UvFaces faces{static_cast<frame::uv_tools::UnwrapMethod>(method), axis, padding, scale,
+        {pos, vertCount}, {indices, size_t(triCount) * 3}, {subset, subsetCount}, {}, {}};
+    std::vector<uint8_t> out(static_cast<size_t>(n) * sizeof(frame::Vec2f));
+    if (!frame::uv_tools::projectUvFaces(faces, {reinterpret_cast<frame::Vec2f*>(out.data()), static_cast<size_t>(n)}, {})) {
+        setLastError("Invalid UV projection or face index");
+        return 0;
+    }
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_unwrap_cells(
+    const frame::Vec3d* corners, uint32_t pointCount, const uint32_t* counts, uint32_t cellCount,
     uint32_t method, uint32_t axis, double padding, double scale) {
     setLastError("");
-    if (vertCount == 0u || triCount == 0u || !std::isfinite(padding) || !std::isfinite(scale) || !(scale > 0.0) ||
-        !readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, sizeof(float), alignof(float)) ||
-        !readableStrideRange(idxPtr, static_cast<uint64_t>(triCount), 3u, sizeof(uint32_t), alignof(uint32_t)) ||
-        (subsetFacesPtr && !readableRange(subsetFacesPtr, subsetCount, sizeof(uint32_t), alignof(uint32_t)))) {
-        setLastError("Invalid UV unwrap inputs");
-        return 0u;
+    if (!readableRange(corners, pointCount, sizeof(*corners), alignof(frame::Vec3d)) ||
+        !readableRange(counts, cellCount, sizeof(*counts), alignof(uint32_t))) {
+        setLastError("Invalid UV cell buffers");
+        return 0;
     }
-    const uint32_t count = subsetFacesPtr ? subsetCount : triCount;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t f = subsetFacesPtr ? subsetFacesPtr[i] : i;
-        if (f >= triCount) { setLastError("Invalid face index"); return 0u; }
-        if (idxPtr[f * 3u] >= vertCount || idxPtr[f * 3u + 1u] >= vertCount || idxPtr[f * 3u + 2u] >= vertCount) {
-            setLastError("UV unwrap mesh index out of bounds");
-            return 0u;
-        }
+    frame::uv_tools::UvFaces faces{static_cast<frame::uv_tools::UnwrapMethod>(method), axis, padding, scale,
+        {}, {}, {}, {corners, pointCount}, {counts, cellCount}};
+    std::vector<uint8_t> out(size_t(pointCount) * sizeof(frame::Vec2d));
+    if (!frame::uv_tools::projectUvFaces(faces, {}, {reinterpret_cast<frame::Vec2d*>(out.data()), pointCount})) {
+        setLastError("Invalid UV projection or patch cell layout");
+        return 0;
     }
+    return storeBytesResult(std::move(out));
+}
 
-    std::vector<uint8_t> out(static_cast<size_t>(count) * 6u * sizeof(float));
-    float* dst = reinterpret_cast<float*>(out.data());
-    if (count == 0u) return storeBytesResult(std::move(out));
-
-    // method: 0=atlas, 1=box, 2=planar, 3=cylindrical, 4=spherical, 5=grid
-    if (method == 5u) {
-        const uint32_t cols = std::max(1u, static_cast<uint32_t>(std::ceil(std::sqrt(static_cast<double>(count)))));
-        const uint32_t rows = std::max(1u, static_cast<uint32_t>(std::ceil(static_cast<double>(count) / static_cast<double>(cols))));
-        const double pad = std::max(0.0, std::min(0.4, padding));
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t col = i % cols, row = i / cols;
-            const double u0 = (static_cast<double>(col) + pad) / cols;
-            const double u1 = (static_cast<double>(col) + 1.0 - pad) / cols;
-            const double v0 = (static_cast<double>(row) + pad) / rows;
-            const double v1 = (static_cast<double>(row) + 1.0 - pad) / rows;
-            const size_t o = static_cast<size_t>(i) * 6u;
-            dst[o + 0] = static_cast<float>(u0); dst[o + 1] = static_cast<float>(v0);
-            dst[o + 2] = static_cast<float>(u1); dst[o + 3] = static_cast<float>(v0);
-            dst[o + 4] = static_cast<float>((u0 + u1) * 0.5); dst[o + 5] = static_cast<float>(v1);
-        }
-        return storeBytesResult(std::move(out));
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_transform(frame::Vec2d* points, uint32_t n,
+    double sx, double sy, double tx, double ty, double angle, double px, double py, uint32_t flags, double padding) {
+    setLastError("");
+    if ((flags & ~3u) || !readableRange(points, n, sizeof(*points), alignof(frame::Vec2d)) ||
+        !frame::uv_tools::transformUvPoints({points, n}, {sx, sy}, {tx, ty}, angle,
+            flags & 1 ? std::optional<frame::Vec2d>{{px, py}} : std::nullopt, flags & 2, padding)) {
+        setLastError("Invalid UV transform or non-finite output");
+        return 0;
     }
+    return 1;
+}
 
-    if (method == 0u) {
-        // Atlas: project each triangle to local 2D plane + shelf pack preserving relative 3D scale
-        struct Rect { uint32_t idx; double minX, minY, w, h; };
-        std::vector<double> charts(static_cast<size_t>(count) * 6u);
-        std::vector<Rect> rects(count);
-        double totalArea = 0.0;
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t f = subsetFacesPtr ? subsetFacesPtr[i] : i;
-            double p[3][3];
-            for (int k = 0; k < 3; ++k) {
-                const size_t vi = static_cast<size_t>(idxPtr[f * 3u + k]) * 3u;
-                p[k][0] = posPtr[vi]; p[k][1] = posPtr[vi + 1]; p[k][2] = posPtr[vi + 2];
-            }
-            double nx = 0, ny = 0, nz = 0;
-            for (int k = 0; k < 3; ++k) {
-                const int nk = (k + 1) % 3;
-                nx += (p[k][1] - p[nk][1]) * (p[k][2] + p[nk][2]);
-                ny += (p[k][2] - p[nk][2]) * (p[k][0] + p[nk][0]);
-                nz += (p[k][0] - p[nk][0]) * (p[k][1] + p[nk][1]);
-            }
-            const double cx = (p[0][0] + p[1][0] + p[2][0]) / 3.0;
-            const double cy = (p[0][1] + p[1][1] + p[2][1]) / 3.0;
-            const double cz = (p[0][2] + p[1][2] + p[2][2]) / 3.0;
-            const double nLen = std::sqrt(nx * nx + ny * ny + nz * nz);
-            double ax, ay, az, bx, by, bz;
-            if (nLen < 1e-12) {
-                const double dx = p[1][0] - p[0][0], dy = p[1][1] - p[0][1], dz = p[1][2] - p[0][2];
-                const double dl = std::sqrt(dx * dx + dy * dy + dz * dz);
-                const double invDl = dl > 0.0 ? 1.0 / dl : 1.0;
-                ax = dx * invDl; ay = dy * invDl; az = dz * invDl;
-                const double tx = std::abs(ax) < 0.9 ? 1.0 : 0.0, ty = std::abs(ax) < 0.9 ? 0.0 : 1.0;
-                bx = -az * ty; by = az * tx; bz = ax * ty - ay * tx;
-                const double bl = std::sqrt(bx * bx + by * by + bz * bz);
-                const double invBl = bl > 0.0 ? 1.0 / bl : 1.0;
-                bx *= invBl; by *= invBl; bz *= invBl;
-            } else {
-                nx /= nLen; ny /= nLen; nz /= nLen;
-                ax = p[1][0] - p[0][0]; ay = p[1][1] - p[0][1]; az = p[1][2] - p[0][2];
-                const double ad = ax * nx + ay * ny + az * nz;
-                ax -= nx * ad; ay -= ny * ad; az -= nz * ad;
-                double aL = std::sqrt(ax * ax + ay * ay + az * az);
-                if (aL < 1e-10) {
-                    const double tx = std::abs(nx) < 0.9 ? 1.0 : 0.0, ty = std::abs(nx) < 0.9 ? 0.0 : 1.0;
-                    ax = -nz * ty; ay = nz * tx; az = nx * ty - ny * tx;
-                    aL = std::sqrt(ax * ax + ay * ay + az * az);
-                    if (aL == 0.0) aL = 1.0;
-                }
-                ax /= aL; ay /= aL; az /= aL;
-                bx = ny * az - nz * ay; by = nz * ax - nx * az; bz = nx * ay - ny * ax;
-            }
-            const size_t o = static_cast<size_t>(i) * 6u;
-            double minX = std::numeric_limits<double>::infinity(), minY = minX;
-            double maxX = -minX, maxY = -minX;
-            for (int k = 0; k < 3; ++k) {
-                const double rx = p[k][0] - cx, ry = p[k][1] - cy, rz = p[k][2] - cz;
-                const double u = rx * ax + ry * ay + rz * az;
-                const double v = rx * bx + ry * by + rz * bz;
-                charts[o + k * 2] = u;
-                charts[o + k * 2 + 1] = v;
-                if (u < minX) minX = u; if (u > maxX) maxX = u;
-                if (v < minY) minY = v; if (v > maxY) maxY = v;
-            }
-            const double w = std::max(1e-5, maxX - minX);
-            const double h = std::max(1e-5, maxY - minY);
-            rects[i] = {i, minX, minY, w, h};
-            totalArea += w * h;
-        }
-        const double targetSide = std::max(1e-4, std::sqrt(totalArea) * 1.18);
-        const double padWorld = targetSide * std::max(0.0, std::min(0.2, padding));
-        std::stable_sort(rects.begin(), rects.end(), [](const Rect& a, const Rect& b) {
-            if (a.h != b.h) return a.h > b.h;
-            return a.w > b.w;
-        });
-        std::vector<double> ox(count), oy(count);
-        double x = padWorld, y = padWorld, rowH = 0.0, maxW = padWorld, maxH = padWorld;
-        for (const Rect& r : rects) {
-            if (x > padWorld && x + r.w + padWorld > targetSide) {
-                x = padWorld; y += rowH + padWorld; rowH = 0.0;
-            }
-            ox[r.idx] = x - r.minX;
-            oy[r.idx] = y - r.minY;
-            x += r.w + padWorld;
-            if (r.h > rowH) rowH = r.h;
-            if (x > maxW) maxW = x;
-            if (y + rowH + padWorld > maxH) maxH = y + rowH + padWorld;
-        }
-        const double side = std::max({maxW, maxH, 1e-5});
-        const double invSide = 1.0 / side;
-        for (uint32_t i = 0; i < count; ++i) {
-            const size_t o = static_cast<size_t>(i) * 6u;
-            for (int k = 0; k < 3; ++k) {
-                dst[o + k * 2]     = static_cast<float>((charts[o + k * 2]     + ox[i]) * invSide);
-                dst[o + k * 2 + 1] = static_cast<float>((charts[o + k * 2 + 1] + oy[i]) * invSide);
-            }
-        }
-        return storeBytesResult(std::move(out));
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_cell_stats(const frame::Vec2d* points, uint32_t n,
+    const uint32_t* counts, uint32_t cellCount) {
+    setLastError("");
+    if (!readableRange(points, n, sizeof(*points), alignof(frame::Vec2d)) ||
+        !readableRange(counts, cellCount, sizeof(*counts), alignof(uint32_t))) {
+        setLastError("Invalid UV cell statistics buffers");
+        return 0;
     }
-
-    // Compute global bounding box over subset
-    double bMin[3] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
-    double bMax[3] = {-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t f = subsetFacesPtr ? subsetFacesPtr[i] : i;
-        for (int k = 0; k < 3; ++k) {
-            const size_t vi = static_cast<size_t>(idxPtr[f * 3u + k]) * 3u;
-            for (int a = 0; a < 3; ++a) {
-                const double v = posPtr[vi + a];
-                if (v < bMin[a]) bMin[a] = v;
-                if (v > bMax[a]) bMax[a] = v;
-            }
-        }
+    std::vector<std::span<const frame::Vec2d>> loops;
+    size_t at = 0;
+    for (size_t i = 0; i < cellCount; ++i) {
+        if (!counts[i]) continue;
+        if (counts[i] < 2 || counts[i] > n - at) { setLastError("Invalid UV cell size"); return 0; }
+        loops.emplace_back(points + at, counts[i]);
+        at += counts[i];
     }
-    const double center[3] = {(bMin[0] + bMax[0]) * 0.5, (bMin[1] + bMax[1]) * 0.5, (bMin[2] + bMax[2]) * 0.5};
-    const double span[3] = {std::max(1e-5, bMax[0] - bMin[0]), std::max(1e-5, bMax[1] - bMin[1]), std::max(1e-5, bMax[2] - bMin[2])};
+    if (at != n) { setLastError("Invalid UV cell count"); return 0; }
+    const auto s = frame::uv_tools::measureUv(loops);
+    const double values[] = {double(!loops.empty()), s.min.x, s.min.y, s.max.x, s.max.y, s.area,
+                             double(s.flipped), double(s.outside), double(s.islands)};
+    std::vector<uint8_t> out(sizeof(values));
+    std::memcpy(out.data(), values, sizeof(values));
+    return storeBytesResult(std::move(out));
+}
 
-    if (method == 2u) {
-        // Planar: axis 0='x', 1='y', 2='z'
-        const int ui = (axis == 0u) ? 2 : 0;
-        const int vi = (axis == 1u) ? 2 : 1;
-        const double denom = std::max(span[ui], span[vi]) / scale;
-        const double pad = std::max(0.0, std::min(0.4, padding));
-        const double avail = 1.0 - 2.0 * pad;
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t f = subsetFacesPtr ? subsetFacesPtr[i] : i;
-            const size_t o = static_cast<size_t>(i) * 6u;
-            for (int k = 0; k < 3; ++k) {
-                const size_t pIdx = static_cast<size_t>(idxPtr[f * 3u + k]) * 3u;
-                const double u = pad + ((posPtr[pIdx + ui] - bMin[ui]) / denom) * avail;
-                const double v = pad + (1.0 - (posPtr[pIdx + vi] - bMin[vi]) / denom) * avail;
-                dst[o + k * 2] = static_cast<float>(u);
-                dst[o + k * 2 + 1] = static_cast<float>(v);
-            }
+// Compact authored parameters and layer IDs in place. Solid uses the 28-word
+// layout with an empty first record. PT uses 32 words and a shaded default.
+FRAME_WASM_EXPORT int32_t frame_wasm_material_profiles(uint8_t* data, uint32_t count, uint32_t path) {
+    struct Source { frame::material_aliases::Params values; uint32_t layers[frame::kMapSlotCount]; };
+    static_assert(sizeof(Source) == 192);
+    const size_t stride = path ? 128 : 112;
+    if (path > 1 || !readableRange(data, stride + uint64_t(count) * (sizeof(Source) + path), 1, alignof(Source))) return -1;
+    const uint8_t* maps = data + stride + count * sizeof(Source);
+    if (!path) std::memset(data, 0, stride);
+    frame::MaterialRecord record;
+    int32_t combined = 0;
+    for (uint32_t i = path ? 0 : 1; i <= count; ++i) {
+        Source row{};
+        if (i) {
+            std::memcpy(&row, data + stride + (i - 1) * sizeof(Source), sizeof(Source));
+            if (!record.applyParamsArray(row.values)) return -1;
         }
-        return storeBytesResult(std::move(out));
-    }
-
-    if (method == 1u) {
-        // Box 3x2 non-overlapping tiles
-        const double pad = std::max(0.0, std::min(0.2, padding));
-        const double sMax = std::max({span[0], span[1], span[2]}) / scale;
-        const double tw = (1.0 - 4.0 * pad) / 3.0;
-        const double th = (1.0 - 3.0 * pad) / 2.0;
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t f = subsetFacesPtr ? subsetFacesPtr[i] : i;
-            double p[3][3];
-            for (int k = 0; k < 3; ++k) {
-                const size_t vi = static_cast<size_t>(idxPtr[f * 3u + k]) * 3u;
-                p[k][0] = posPtr[vi]; p[k][1] = posPtr[vi + 1]; p[k][2] = posPtr[vi + 2];
-            }
-            double nx = 0, ny = 0, nz = 0;
-            for (int k = 0; k < 3; ++k) {
-                const int nk = (k + 1) % 3;
-                nx += (p[k][1] - p[nk][1]) * (p[k][2] + p[nk][2]);
-                ny += (p[k][2] - p[nk][2]) * (p[k][0] + p[nk][0]);
-                nz += (p[k][0] - p[nk][0]) * (p[k][1] + p[nk][1]);
-            }
-            const double ax = std::abs(nx), ay = std::abs(ny), az = std::abs(nz);
-            int tile = 0;
-            if (ax >= ay && ax >= az) tile = nx >= 0 ? 0 : 1;
-            else if (ay >= az) tile = ny >= 0 ? 2 : 3;
-            else tile = nz >= 0 ? 4 : 5;
-            const double ox = pad + (tile % 3) * (tw + pad);
-            const double oy = pad + (tile / 3) * (th + pad);
-            const size_t o = static_cast<size_t>(i) * 6u;
-            for (int k = 0; k < 3; ++k) {
-                double u, v;
-                if (tile == 0)      { u = (bMax[2] - p[k][2]) / sMax; v = (bMax[1] - p[k][1]) / sMax; }
-                else if (tile == 1) { u = (p[k][2] - bMin[2]) / sMax; v = (bMax[1] - p[k][1]) / sMax; }
-                else if (tile == 2) { u = (p[k][0] - bMin[0]) / sMax; v = (p[k][2] - bMin[2]) / sMax; }
-                else if (tile == 3) { u = (p[k][0] - bMin[0]) / sMax; v = (bMax[2] - p[k][2]) / sMax; }
-                else if (tile == 4) { u = (p[k][0] - bMin[0]) / sMax; v = (bMax[1] - p[k][1]) / sMax; }
-                else                { u = (bMax[0] - p[k][0]) / sMax; v = (bMax[1] - p[k][1]) / sMax; }
-                dst[o + k * 2] = static_cast<float>(ox + u * tw);
-                dst[o + k * 2 + 1] = static_cast<float>(oy + v * th);
-            }
+        const auto m = frame::GpuMaterial::from(record);
+        const auto& c = m.baseColorAndEmissive;
+        const auto& s = m.surfaceParams;
+        const auto& a = m.alphaNormalParams;
+        const auto& o = m.opticalParams;
+        float out[32]{c.x,c.y,c.z,c.w, s.x,s.y,s.z,s.w,
+                      0,0,0,0,0,0,0,0, 0,0,0,0, o.w,a.x,a.y,a.z,a.w,o.z,o.x,o.y};
+        for (int k = 0; k < 8; ++k) out[8 + k] = static_cast<float>(row.layers[k]);
+        for (int k = 0; k < 4; ++k) out[16 + k] = static_cast<float>(m.channels[k]);
+        if (path) {
+            const auto links = i ? maps[i - 1] : 0;
+            const bool alpha = (links & 1) || (record.alphaMode != 1 && (links & 2));
+            const bool mask = record.alphaMode == 2;
+            uint32_t flags = mask && (record.opac > 0 || alpha) ? 1u : alpha ? 2u : 0u;
+            if (!mask && record.opac > 0) flags |= 4;
+            if (std::ranges::any_of(row.layers, [](auto x){return x != 0;})) flags |= 8;
+            if (record.emm > 0 || (links & 4)) flags |= 16;
+            if ((links & 8) && record.opacityChannel == 3) flags |= 32;
+            combined |= flags;
+            out[6] = static_cast<float>(record.opac / 100.);
+            out[20] = a.x; out[21] = a.y; out[22] = o.w; out[25] = 0; out[28] = o.z;
+            out[29] = std::bit_cast<float>(flags);
         }
-        return storeBytesResult(std::move(out));
+        std::memcpy(data + i * stride, out, stride);
     }
+    return combined;
+}
 
-    if (method == 3u || method == 4u) {
-        // Cylindrical (3) or Spherical (4)
-        const int ai = (axis == 0u) ? 0 : (axis == 2u ? 2 : 1);
-        const int bi = (ai + 1) % 3, ci = (ai + 2) % 3;
-        const bool spherical = (method == 4u);
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t f = subsetFacesPtr ? subsetFacesPtr[i] : i;
-            double uu[3], vv[3];
-            double minU = std::numeric_limits<double>::infinity(), maxU = -std::numeric_limits<double>::infinity();
-            for (int k = 0; k < 3; ++k) {
-                const size_t vi = static_cast<size_t>(idxPtr[f * 3u + k]) * 3u;
-                const double dx = posPtr[vi + bi] - center[bi];
-                const double dy = posPtr[vi + ai] - center[ai];
-                const double dz = posPtr[vi + ci] - center[ci];
-                double u = std::fmod(std::atan2(dz, dx) / kTwoPi + 1.0, 1.0);
-                if (u < 0.0) u += 1.0;
-                double v;
-                if (spherical) {
-                    const double len = std::max(1e-6, std::sqrt(dx * dx + dy * dy + dz * dz));
-                    v = 0.5 - std::asin(std::max(-1.0, std::min(1.0, dy / len))) / kPi;
-                } else {
-                    v = 1.0 - (posPtr[vi + ai] - bMin[ai]) / span[ai];
-                }
-                uu[k] = u * scale;
-                vv[k] = v * scale;
-                if (uu[k] < minU) minU = uu[k];
-                if (uu[k] > maxU) maxU = uu[k];
-            }
-            if (maxU - minU > 0.5 * scale) {
-                for (int k = 0; k < 3; ++k) if (uu[k] < 0.5 * scale) uu[k] += scale;
-            }
-            const size_t o = static_cast<size_t>(i) * 6u;
-            for (int k = 0; k < 3; ++k) {
-                dst[o + k * 2] = static_cast<float>(uu[k]);
-                dst[o + k * 2 + 1] = static_cast<float>(vv[k]);
-            }
-        }
-        return storeBytesResult(std::move(out));
+struct MaterialAliasRow {
+    frame::material_aliases::Params params;
+    uint32_t bindings, alias;
+};
+static_assert(sizeof(MaterialAliasRow) == 168);
+
+FRAME_WASM_EXPORT int32_t frame_wasm_material_aliases(MaterialAliasRow* rows, uint32_t count) {
+    if (!readableRange(rows, count, sizeof(*rows), alignof(MaterialAliasRow))) return -1;
+    const auto bindings = [&](uint32_t i) { return rows[i].bindings; };
+    frame::material_aliases::plan(count,
+        [&](uint32_t i) -> const auto& { return rows[i].params; }, bindings,
+        [&](uint32_t i, uint32_t j) { return bindings(i) == bindings(j); },
+        [&](uint32_t i, uint32_t alias) { rows[i].alias = alias; });
+    return 0;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_patch_mask(const frame::patch_mask::Range* layout, uint32_t length,
+    uint8_t* bits, uint32_t bytes, uint32_t* cells, uint32_t count, uint32_t capture) {
+    if (!readableRange(layout, length, sizeof(*layout), alignof(frame::patch_mask::Range)) ||
+        !readableRange(bits, bytes, 1) || !readableRange(cells, count, 4, alignof(uint32_t))) return -1;
+    if (!capture) return frame::patch_mask::paint({layout, length}, {cells, count}, {bits, bytes}) ? 0 : -1;
+    std::vector<uint32_t> selected;
+    if (!frame::patch_mask::capture({layout, length}, {bits, bytes}, selected)) return 0;
+    if (selected.size() > count) return -1;
+    std::copy(selected.begin(), selected.end(), cells);
+    return static_cast<int32_t>(selected.size());
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_template(
+    const frame::Vec2f* points, uint32_t pointCount, const uint32_t* counts, uint32_t cellCount,
+    uint32_t width, uint32_t height, uint32_t background, uint32_t ink, double lineWidth, uint32_t flags,
+    const uint8_t* texture, uint32_t textureWidth, uint32_t textureHeight) {
+    setLastError("");
+    const uint64_t texels = uint64_t(textureWidth) * textureHeight;
+    if ((flags & ~7u) || (!(flags & 4u) && cellCount) || (!textureWidth != !textureHeight) ||
+        !readableRange(points, pointCount, sizeof(*points), alignof(frame::Vec2f)) ||
+        !readableRange(counts, cellCount, sizeof(*counts), alignof(uint32_t)) ||
+        !readableRange(texture, texels, 4)) {
+        setLastError("Invalid UV template buffers");
+        return 0;
     }
-
-    setLastError("Unsupported UV unwrap method");
-    return 0u;
+    frame::uv_tools::UvTemplate layout{width, height, background, ink, lineWidth,
+        bool(flags & 1), bool(flags & 2), bool(flags & 4), {points, pointCount}, {}, {counts, cellCount},
+        {texture, static_cast<size_t>(texels * 4)}, textureWidth, textureHeight};
+    const uint64_t available = frame::ExpansionBudget::available();
+    const uint64_t used = uint64_t(pointCount) * sizeof(*points) + uint64_t(cellCount) * sizeof(*counts) + texels * 4;
+    std::vector<uint8_t> png;
+    uint32_t elements;
+    if (used >= available || !frame::uv_tools::renderUvTemplate(layout, png, elements, available - used)) {
+        setLastError("Invalid UV layout or insufficient memory for template");
+        return 0;
+    }
+    return storeBytesResult(std::move(png));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_uv_stats(const float* uvPtr, uint32_t triCount) {
@@ -2978,800 +2697,28 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_uv_stats(const float* uvPtr, uint32_t triC
 }
 
 // =============================================================================
-// 9. Zero-Copy Web-Contract PLY / VTK / OBJ Importers
+// 9. Polygon file readers
 // =============================================================================
 
-namespace {
-
-enum class ScalarType : uint8_t {
-    Invalid = 0,
-    I8, U8, I16, U16, I32, U32, I64, U64, F32, F64
-};
-
-struct ScalarSpec {
-    ScalarType type = ScalarType::Invalid;
-    uint8_t bytes = 0;
-    bool isFloat = false;
-    bool isUnsigned = false;
-    double minVal = 0.0;
-    double maxVal = 0.0;
-};
-
-ScalarSpec parsePlyScalarType(std::string_view s) {
-    if (s == "char" || s == "int8")      return {ScalarType::I8,  1, false, false, -128.0, 127.0};
-    if (s == "uchar" || s == "uint8")    return {ScalarType::U8,  1, false, true,  0.0, 255.0};
-    if (s == "short" || s == "int16")    return {ScalarType::I16, 2, false, false, -32768.0, 32767.0};
-    if (s == "ushort" || s == "uint16")  return {ScalarType::U16, 2, false, true,  0.0, 65535.0};
-    if (s == "int" || s == "int32")      return {ScalarType::I32, 4, false, false, -2147483648.0, 2147483647.0};
-    if (s == "uint" || s == "uint32")    return {ScalarType::U32, 4, false, true,  0.0, 4294967295.0};
-    if (s == "float" || s == "float32")  return {ScalarType::F32, 4, true,  false, 0.0, 0.0};
-    if (s == "double" || s == "float64") return {ScalarType::F64, 8, true,  false, 0.0, 0.0};
-    return {};
-}
-
-ScalarSpec parseVtkScalarType(std::string_view s) {
-    if (s == "float")          return {ScalarType::F32, 4, true,  false, 0.0, 0.0};
-    if (s == "double")         return {ScalarType::F64, 8, true,  false, 0.0, 0.0};
-    if (s == "int" || s == "vtktypeint32") return {ScalarType::I32, 4, false, false, -2147483648.0, 2147483647.0};
-    if (s == "unsigned_int")   return {ScalarType::U32, 4, false, true,  0.0, 4294967295.0};
-    if (s == "short")          return {ScalarType::I16, 2, false, false, -32768.0, 32767.0};
-    if (s == "unsigned_short") return {ScalarType::U16, 2, false, true,  0.0, 65535.0};
-    if (s == "char")           return {ScalarType::I8,  1, false, false, -128.0, 127.0};
-    if (s == "unsigned_char")  return {ScalarType::U8,  1, false, true,  0.0, 255.0};
-    if (s == "vtktypeint64")   return {ScalarType::I64, 8, false, false, -9007199254740991.0, 9007199254740991.0};
-    if (s == "vtktypeuint64")  return {ScalarType::U64, 8, false, true,  0.0, 9007199254740991.0};
-    return {};
-}
-
-inline bool readBinaryScalar(const uint8_t* data, size_t len, size_t& offset, const ScalarSpec& spec, bool le, double& out) {
-    if (offset + spec.bytes > len) return false;
-    const uint8_t* p = data + offset;
-    offset += spec.bytes;
-    switch (spec.type) {
-    case ScalarType::I8:  out = static_cast<double>(static_cast<int8_t>(p[0])); return true;
-    case ScalarType::U8:  out = static_cast<double>(p[0]); return true;
-    case ScalarType::I16: out = static_cast<double>(static_cast<int16_t>(loadU16(p, le))); return true;
-    case ScalarType::U16: out = static_cast<double>(loadU16(p, le)); return true;
-    case ScalarType::I32: out = static_cast<double>(static_cast<int32_t>(loadU32(p, le))); return true;
-    case ScalarType::U32: out = static_cast<double>(loadU32(p, le)); return true;
-    case ScalarType::I64: {
-        const int64_t v = static_cast<int64_t>(loadU64(p, le));
-        out = static_cast<double>(v);
-        return std::abs(out) <= 9007199254740991.0;
-    }
-    case ScalarType::U64: {
-        const uint64_t v = loadU64(p, le);
-        out = static_cast<double>(v);
-        return v <= 9007199254740991ull;
-    }
-    case ScalarType::F32: out = static_cast<double>(loadF32(p, le)); return std::isfinite(out);
-    case ScalarType::F64: out = loadF64(p, le); return std::isfinite(out);
-    default: return false;
-    }
-}
-
-inline bool readAsciiToken(const uint8_t* data, size_t len, size_t& at, const char*& ptr, size_t& tlen) {
-    while (at < len && data[at] <= 32u) ++at;
-    const size_t start = at;
-    while (at < len && data[at] > 32u) ++at;
-    if (start == at) return false;
-    ptr = reinterpret_cast<const char*>(data + start);
-    tlen = at - start;
-    return true;
-}
-
-} // namespace
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_parse_ply(const uint8_t* dataPtr, uint32_t byteLen) {
+static uint32_t parsePolygon(const uint8_t* data, uint32_t size, frame::io::PolygonReader reader) {
     setLastError("");
-    if (!dataPtr || byteLen == 0u || !readableRange(dataPtr, byteLen, 1u)) {
-        setLastError("Missing PLY header");
-        return 0u;
-    }
-    size_t offset = 0u;
-    std::vector<std::string_view> headerLines;
-    bool foundEnd = false;
-    while (offset < byteLen) {
-        const void* nl = std::memchr(dataPtr + offset, '\n', byteLen - offset);
-        if (!nl) break;
-        const size_t end = static_cast<size_t>(static_cast<const uint8_t*>(nl) - dataPtr);
-        if (end > 1048576u) { setLastError("Missing PLY header"); return 0u; }
-        size_t lineLen = end - offset;
-        if (lineLen > 0u && dataPtr[offset + lineLen - 1u] == '\r') --lineLen;
-        std::string_view line(reinterpret_cast<const char*>(dataPtr + offset), lineLen);
-        headerLines.push_back(line);
-        offset = end + 1u;
-        if (line == "end_header") { foundEnd = true; break; }
-    }
-    if (!foundEnd || headerLines.empty()) { setLastError("Missing PLY header"); return 0u; }
-    if (headerLines[0] != "ply") { setLastError("Invalid PLY signature"); return 0u; }
-
-    enum class PlyFmt { None, Ascii, BinLE, BinBE } fmt = PlyFmt::None;
-    struct PlyProp {
-        ScalarSpec type;
-        ScalarSpec countType;
-        bool isList = false;
-        std::string_view name;
-        int8_t xyzAxis = -1; // 0=x, 1=y, 2=z (when inside vertex element)
-        bool isFaceIndices = false;
-    };
-    struct PlyElem {
-        std::string_view name;
-        uint32_t count = 0u;
-        bool isVertex = false;
-        bool isFace = false;
-        std::vector<PlyProp> props;
-    };
-
-    std::vector<PlyElem> elements;
-    std::vector<std::string_view> tok;
-    for (size_t li = 1; li + 1u < headerLines.size(); ++li) {
-        splitWS(trimWS(headerLines[li]), tok);
-        if (tok.empty() || tok[0] == "comment" || tok[0] == "obj_info") continue;
-        if (tok[0] == "format") {
-            if (fmt != PlyFmt::None || tok.size() < 3u || tok[2] != "1.0") {
-                setLastError("Unsupported PLY format"); return 0u;
-            }
-            if (tok[1] == "ascii") fmt = PlyFmt::Ascii;
-            else if (tok[1] == "binary_little_endian") fmt = PlyFmt::BinLE;
-            else if (tok[1] == "binary_big_endian") fmt = PlyFmt::BinBE;
-            else { setLastError("Unsupported PLY format"); return 0u; }
-        } else if (tok[0] == "element") {
-            if (tok.size() < 3u) { setLastError("Invalid PLY element count"); return 0u; }
-            int64_t cnt = -1;
-            if (!parseStrictInt64(tok[2].data(), tok[2].size(), cnt) || cnt < 0 || cnt > 100000000) {
-                setLastError("Invalid PLY element count"); return 0u;
-            }
-            for (const auto& e : elements) {
-                if (e.name == tok[1]) { setLastError("Invalid PLY element count"); return 0u; }
-            }
-            PlyElem el{};
-            el.name = tok[1];
-            el.count = static_cast<uint32_t>(cnt);
-            el.isVertex = (el.name == "vertex");
-            el.isFace = (el.name == "face");
-            elements.push_back(std::move(el));
-        } else if (tok[0] == "property") {
-            if (elements.empty()) { setLastError("PLY property has no element"); return 0u; }
-            auto& cur = elements.back();
-            PlyProp pr{};
-            if (tok.size() >= 2u && tok[1] == "list") {
-                if (tok.size() < 5u) { setLastError("Invalid PLY property"); return 0u; }
-                pr.isList = true;
-                pr.countType = parsePlyScalarType(tok[2]);
-                pr.type = parsePlyScalarType(tok[3]);
-                pr.name = tok[4];
-                if (pr.countType.type == ScalarType::Invalid || pr.countType.isFloat || pr.type.type == ScalarType::Invalid || pr.name.empty()) {
-                    setLastError("Invalid PLY property"); return 0u;
-                }
-            } else {
-                if (tok.size() < 3u) { setLastError("Invalid PLY property"); return 0u; }
-                pr.type = parsePlyScalarType(tok[1]);
-                pr.name = tok[2];
-                if (pr.type.type == ScalarType::Invalid || pr.name.empty()) {
-                    setLastError("Invalid PLY property"); return 0u;
-                }
-            }
-            for (const auto& existing : cur.props) {
-                if (existing.name == pr.name) { setLastError("Invalid PLY property"); return 0u; }
-            }
-            if (cur.isVertex && !pr.isList) {
-                if (pr.name == "x") pr.xyzAxis = 0;
-                else if (pr.name == "y") pr.xyzAxis = 1;
-                else if (pr.name == "z") pr.xyzAxis = 2;
-            }
-            if (cur.isFace && pr.isList && (pr.name == "vertex_indices" || pr.name == "vertex_index")) {
-                pr.isFaceIndices = true;
-            }
-            cur.props.push_back(pr);
-        }
-    }
-
-    const PlyElem* ve = nullptr;
-    const PlyElem* fe = nullptr;
-    for (const auto& e : elements) {
-        if (e.isVertex) ve = &e;
-        if (e.isFace) fe = &e;
-    }
-    if (fmt == PlyFmt::None || !ve || !fe || fe->count == 0u) {
-        setLastError("PLY needs vertices and polygon faces"); return 0u;
-    }
-    bool hasX = false, hasY = false, hasZ = false;
-    for (const auto& p : ve->props) {
-        if (p.xyzAxis == 0) hasX = true;
-        else if (p.xyzAxis == 1) hasY = true;
-        else if (p.xyzAxis == 2) hasZ = true;
-    }
-    uint32_t faceIdxProps = 0u;
-    for (const auto& p : fe->props) if (p.isFaceIndices) ++faceIdxProps;
-    if (!hasX || !hasY || !hasZ || faceIdxProps != 1u) {
-        setLastError("PLY needs vertices and polygon faces"); return 0u;
-    }
-
-    const bool ascii = (fmt == PlyFmt::Ascii);
-    const bool le = (fmt == PlyFmt::BinLE);
-    uint64_t minBytes = 0u;
-    for (const auto& e : elements) {
-        uint64_t rowMin = 0u;
-        for (const auto& p : e.props) {
-            rowMin += ascii ? 1u : (p.isList ? p.countType.bytes : p.type.bytes);
-        }
-        minBytes += static_cast<uint64_t>(e.count) * rowMin;
-    }
-    if (minBytes > byteLen - offset) {
-        setLastError("Truncated PLY elements"); return 0u;
-    }
-
+    if (!data || !readableRange(data, size, 1u)) { setLastError("Invalid polygon file buffer"); return 0; }
     auto slot = std::make_unique<ParsedMeshSlot>();
-    slot->vertices.resize(static_cast<size_t>(ve->count) * 3u, 0.0f);
-    std::vector<uint32_t> starts(static_cast<size_t>(fe->count) + 1u, 0u);
-    std::vector<uint32_t> faceData;
-    faceData.reserve(static_cast<size_t>(fe->count) * 3u);
-    uint32_t faceCount = 0u;
-
-    size_t cursor = offset;
-    auto readScalar = [&](const ScalarSpec& spec, double& val) -> bool {
-        if (ascii) {
-            const char* tp = nullptr; size_t tl = 0u;
-            if (!readAsciiToken(dataPtr, byteLen, cursor, tp, tl)) {
-                setLastError("Truncated PLY"); return false;
-            }
-            if (!parseStrictDouble(tp, tl, val)) {
-                setLastError("Invalid PLY scalar"); return false;
-            }
-        } else {
-            if (cursor + spec.bytes > byteLen) {
-                setLastError("Truncated PLY");
-                return false;
-            }
-            if (!readBinaryScalar(dataPtr, byteLen, cursor, spec, le, val)) {
-                setLastError("Invalid PLY scalar");
-                return false;
-            }
-        }
-        if (!spec.isFloat) {
-            if (std::trunc(val) != val || val < spec.minVal || val > spec.maxVal) {
-                setLastError("Invalid PLY scalar"); return false;
-            }
-        }
-        return true;
-    };
-
-    for (const auto& e : elements) {
-        for (uint32_t i = 0; i < e.count; ++i) {
-            for (const auto& p : e.props) {
-                if (p.isList) {
-                    double nVal = 0.0;
-                    if (!readScalar(p.countType, nVal)) return 0u;
-                    if (nVal < 0.0 || nVal > 1000000.0) { setLastError("Invalid PLY list length"); return 0u; }
-                    const uint32_t n = static_cast<uint32_t>(nVal);
-                    const uint32_t startUsed = static_cast<uint32_t>(faceData.size());
-                    bool valid = (n >= 3u);
-                    for (uint32_t j = 0; j < n; ++j) {
-                        double vVal = 0.0;
-                        if (!readScalar(p.type, vVal)) return 0u;
-                        if (p.isFaceIndices) {
-                            if (std::trunc(vVal) != vVal || vVal < 0.0 || vVal >= static_cast<double>(ve->count)) {
-                                valid = false;
-                            } else if (valid) {
-                                faceData.push_back(static_cast<uint32_t>(vVal));
-                            }
-                        }
-                    }
-                    if (p.isFaceIndices) {
-                        if (valid) {
-                            starts[faceCount] = startUsed;
-                            starts[++faceCount] = static_cast<uint32_t>(faceData.size());
-                        } else {
-                            faceData.resize(startUsed);
-                        }
-                    }
-                } else {
-                    double vVal = 0.0;
-                    if (!readScalar(p.type, vVal)) return 0u;
-                    if (p.xyzAxis >= 0) {
-                        const float f = static_cast<float>(vVal);
-                        if (!std::isfinite(f)) { setLastError("PLY coordinate exceeds Float32 range"); return 0u; }
-                        slot->vertices[static_cast<size_t>(i) * 3u + static_cast<size_t>(p.xyzAxis)] = f;
-                    }
-                }
-            }
-        }
-    }
-
-    slot->indices.reserve(static_cast<size_t>(faceCount) * 3u);
-    std::vector<uint32_t> localTris;
-    for (uint32_t f = 0; f < faceCount; ++f) {
-        const uint32_t s0 = starts[f], s1 = starts[f + 1u];
-        const uint32_t len = s1 - s0;
-        const uint32_t* ids = faceData.data() + s0;
-        if (len == 3u) {
-            if (ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]) {
-                slot->indices.push_back(ids[0]); slot->indices.push_back(ids[1]); slot->indices.push_back(ids[2]);
-            }
-        } else if (len > 3u) {
-            if (triangulatePolygon3D(slot->vertices.data(), ids, len, localTris)) {
-                for (uint32_t li : localTris) slot->indices.push_back(ids[li]);
-            } else {
-                for (uint32_t j = 1u; j + 1u < len; ++j) {
-                    const uint32_t a = ids[0], b = ids[j], c = ids[j + 1u];
-                    if (a != b && b != c && a != c) {
-                        slot->indices.push_back(a); slot->indices.push_back(b); slot->indices.push_back(c);
-                    }
-                }
-            }
-        }
-    }
-    if (slot->indices.empty()) {
-        setLastError("PLY has no valid polygon faces"); return 0u;
-    }
+    std::string error;
+    if (!reader({data, size}, 1.0, *slot, &error)) { setLastError(error.c_str()); return 0; }
     return storeParsedMesh(std::move(slot));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_parse_vtk(const uint8_t* dataPtr, uint32_t byteLen) {
-    setLastError("");
-    if (!dataPtr || byteLen == 0u || !readableRange(dataPtr, byteLen, 1u)) {
-        setLastError("Truncated VTK");
-        return 0u;
-    }
-    size_t at = 0u;
-    auto readLine = [&](std::string_view& out) -> bool {
-        if (at >= byteLen) { setLastError("Truncated VTK"); return false; }
-        const void* nl = std::memchr(dataPtr + at, '\n', byteLen - at);
-        const size_t end = nl ? static_cast<size_t>(static_cast<const uint8_t*>(nl) - dataPtr) : byteLen;
-        out = trimWS(std::string_view(reinterpret_cast<const char*>(dataPtr + at), end - at));
-        at = std::min<size_t>(end + 1u, byteLen);
-        return true;
-    };
-    auto readNonEmpty = [&](std::string_view& out) -> bool {
-        do { if (!readLine(out)) return false; } while (out.empty());
-        return true;
-    };
-
-    std::string_view line0, line1, line2, line3;
-    if (!readLine(line0)) return 0u;
-    // Match /^# vtk DataFile Version (\d+(?:\.\d+)?)$/i
-    double version = 0.0;
-    {
-        const std::string_view prefix = "# vtk datafile version ";
-        if (line0.size() <= prefix.size()) { setLastError("Invalid VTK signature"); return 0u; }
-        for (size_t i = 0; i < prefix.size(); ++i) {
-            char c = line0[i];
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            if (c != prefix[i]) { setLastError("Invalid VTK signature"); return 0u; }
-        }
-        const std::string_view verStr = line0.substr(prefix.size());
-        bool dotSeen = false;
-        if (verStr.empty() || verStr[0] < '0' || verStr[0] > '9') { setLastError("Invalid VTK signature"); return 0u; }
-        for (size_t i = 0; i < verStr.size(); ++i) {
-            const char c = verStr[i];
-            if (c == '.') {
-                if (dotSeen || i + 1u >= verStr.size()) { setLastError("Invalid VTK signature"); return 0u; }
-                dotSeen = true;
-            } else if (c < '0' || c > '9') {
-                setLastError("Invalid VTK signature"); return 0u;
-            }
-        }
-        if (!parseStrictDouble(verStr.data(), verStr.size(), version)) { setLastError("Invalid VTK signature"); return 0u; }
-    }
-    if (!readLine(line1) || !readLine(line2)) return 0u;
-    const bool binary = (line2 == "BINARY");
-    if (!binary && line2 != "ASCII") { setLastError("Invalid VTK encoding"); return 0u; }
-    if (!readNonEmpty(line3)) return 0u;
-    if (line3 != "DATASET POLYDATA") { setLastError("VTK requires POLYDATA"); return 0u; }
-
-    auto parseCount = [&](std::string_view s, uint32_t& out) -> bool {
-        if (s.empty()) { setLastError("Invalid VTK count"); return false; }
-        for (char c : s) if (c < '0' || c > '9') { setLastError("Invalid VTK count"); return false; }
-        int64_t v = 0;
-        if (!parseStrictInt64(s.data(), s.size(), v) || v < 0 || v > 100000000 || static_cast<uint64_t>(v) > byteLen) {
-            setLastError("Invalid VTK count"); return false;
-        }
-        out = static_cast<uint32_t>(v);
-        return true;
-    };
-
-    auto readScalar = [&](const ScalarSpec& spec, double& val) -> bool {
-        if (spec.type == ScalarType::Invalid) { setLastError("Unsupported VTK scalar type"); return false; }
-        if (binary) {
-            if (at + spec.bytes > byteLen) { setLastError("Truncated VTK array"); return false; }
-            if (!readBinaryScalar(dataPtr, byteLen, at, spec, false /* big-endian */, val)) {
-                setLastError("Invalid VTK scalar"); return false;
-            }
-        } else {
-            const char* tp = nullptr; size_t tl = 0u;
-            if (!readAsciiToken(dataPtr, byteLen, at, tp, tl)) { setLastError("Truncated VTK array"); return false; }
-            if (!parseStrictDouble(tp, tl, val)) { setLastError("Invalid VTK scalar"); return false; }
-        }
-        if (!spec.isFloat && (std::trunc(val) != val || std::abs(val) > 9007199254740991.0)) {
-            setLastError("Invalid VTK scalar"); return false;
-        }
-        return true;
-    };
-
-    auto slot = std::make_unique<ParsedMeshSlot>();
-    bool hasVertices = false;
-    uint32_t vertCount = 0u;
-    std::vector<std::string_view> tok;
-    std::vector<uint32_t> cellIds;
-    std::vector<uint32_t> localTris;
-
-    auto emitCell = [&](bool surface, bool isPolygons) {
-        if (!surface) return;
-        const size_t len = cellIds.size();
-        if (len < 3u || len > 1000000u) return;
-        if (isPolygons) {
-            if (len == 3u) {
-                const uint32_t a = cellIds[0], b = cellIds[1], c = cellIds[2];
-                if (a != b && b != c && a != c) {
-                    slot->indices.push_back(a); slot->indices.push_back(b); slot->indices.push_back(c);
-                }
-            } else if (triangulatePolygon3D(slot->vertices.data(), cellIds.data(), len, localTris)) {
-                for (uint32_t li : localTris) slot->indices.push_back(cellIds[li]);
-            } else {
-                for (size_t j = 1u; j + 1u < len; ++j) {
-                    const uint32_t a = cellIds[0], b = cellIds[j], c = cellIds[j + 1u];
-                    if (a != b && b != c && a != c) {
-                        slot->indices.push_back(a); slot->indices.push_back(b); slot->indices.push_back(c);
-                    }
-                }
-            }
-        } else {
-            for (size_t j = 2u; j < len; ++j) {
-                const uint32_t a = cellIds[j - 2u + (j & 1u)];
-                const uint32_t b = cellIds[j - 1u - (j & 1u)];
-                const uint32_t c = cellIds[j];
-                if (a != b && b != c && a != c) {
-                    slot->indices.push_back(a); slot->indices.push_back(b); slot->indices.push_back(c);
-                }
-            }
-        }
-    };
-
-    const ScalarSpec intSpec = parseVtkScalarType("int");
-    while (at < byteLen) {
-        std::string_view text;
-        if (!readLine(text)) return 0u;
-        if (text.empty()) continue;
-        splitWS(text, tok);
-        if (tok.empty()) continue;
-        const std::string_view kind = tok[0];
-        if (kind == "POINT_DATA" || kind == "CELL_DATA") break;
-        if (kind == "POINTS") {
-            if (tok.size() < 3u) { setLastError("Invalid VTK points"); return 0u; }
-            uint32_t n = 0u;
-            if (!parseCount(tok[1], n)) return 0u;
-            const ScalarSpec sp = parseVtkScalarType(tok[2]);
-            if (hasVertices || n == 0u || sp.type == ScalarType::Invalid ||
-                static_cast<uint64_t>(n) * 3u * (binary ? sp.bytes : 1u) > byteLen - at) {
-                setLastError("Invalid VTK points"); return 0u;
-            }
-            hasVertices = true;
-            vertCount = n;
-            slot->vertices.resize(static_cast<size_t>(n) * 3u);
-            for (size_t i = 0; i < slot->vertices.size(); ++i) {
-                double val = 0.0;
-                if (!readScalar(sp, val)) return 0u;
-                const float f = static_cast<float>(val);
-                if (!std::isfinite(f)) { setLastError("VTK coordinate exceeds Float32 range"); return 0u; }
-                slot->vertices[i] = f;
-            }
-        } else if (kind == "POLYGONS" || kind == "TRIANGLE_STRIPS" || kind == "LINES" || kind == "VERTICES") {
-            if (!hasVertices) { setLastError("VTK cells precede points"); return 0u; }
-            if (tok.size() < 3u) { setLastError("Invalid VTK count"); return 0u; }
-            uint32_t n = 0u, size = 0u;
-            if (!parseCount(tok[1], n) || !parseCount(tok[2], size)) return 0u;
-            const bool isPolygons = (kind == "POLYGONS");
-            const bool surface = isPolygons || (kind == "TRIANGLE_STRIPS");
-            if (version >= 5.0) {
-                std::string_view hline;
-                if (!readNonEmpty(hline)) return 0u;
-                std::vector<std::string_view> htok;
-                splitWS(hline, htok);
-                if (htok.size() < 2u || htok[0] != "OFFSETS" || n == 0u) { setLastError("Invalid VTK offsets"); return 0u; }
-                const ScalarSpec offSpec = parseVtkScalarType(htok[1]);
-                if (offSpec.type == ScalarType::Invalid) { setLastError("Invalid VTK offsets"); return 0u; }
-                std::vector<uint32_t> offsets(n);
-                for (uint32_t i = 0; i < n; ++i) {
-                    double v = 0.0;
-                    if (!readScalar(offSpec, v)) return 0u;
-                    if (std::trunc(v) != v || v < 0.0 || v > static_cast<double>(size) ||
-                        (i > 0u && static_cast<uint32_t>(v) < offsets[i - 1u])) {
-                        setLastError("Invalid VTK offset"); return 0u;
-                    }
-                    offsets[i] = static_cast<uint32_t>(v);
-                }
-                if (offsets[0] != 0u || offsets[n - 1u] != size) { setLastError("Invalid VTK offsets extent"); return 0u; }
-                std::string_view cline;
-                if (!readNonEmpty(cline)) return 0u;
-                std::vector<std::string_view> ctok;
-                splitWS(cline, ctok);
-                if (ctok.size() < 2u || ctok[0] != "CONNECTIVITY") { setLastError("Invalid VTK connectivity"); return 0u; }
-                const ScalarSpec connSpec = parseVtkScalarType(ctok[1]);
-                if (connSpec.type == ScalarType::Invalid) { setLastError("Invalid VTK connectivity"); return 0u; }
-                for (uint32_t i = 1u; i < n; ++i) {
-                    const uint32_t len = offsets[i] - offsets[i - 1u];
-                    if (len > 1000000u) { setLastError("VTK cell too large"); return 0u; }
-                    cellIds.clear();
-                    bool valid = true;
-                    for (uint32_t j = 0; j < len; ++j) {
-                        double v = 0.0;
-                        if (!readScalar(connSpec, v)) return 0u;
-                        if (std::trunc(v) != v || v < 0.0 || v >= static_cast<double>(vertCount)) valid = false;
-                        else if (valid) cellIds.push_back(static_cast<uint32_t>(v));
-                    }
-                    if (valid) emitCell(surface, isPolygons);
-                }
-            } else {
-                uint64_t consumed = 0u;
-                for (uint32_t i = 0; i < n; ++i) {
-                    double lenVal = 0.0;
-                    if (!readScalar(intSpec, lenVal)) return 0u;
-                    if (std::trunc(lenVal) != lenVal || lenVal < 0.0 || lenVal > 1000000.0 ||
-                        consumed + static_cast<uint64_t>(lenVal) + 1u > size) {
-                        setLastError("Invalid VTK cell size"); return 0u;
-                    }
-                    const uint32_t len = static_cast<uint32_t>(lenVal);
-                    cellIds.clear();
-                    bool valid = true;
-                    for (uint32_t j = 0; j < len; ++j) {
-                        double v = 0.0;
-                        if (!readScalar(intSpec, v)) return 0u;
-                        if (std::trunc(v) != v || v < 0.0 || v >= static_cast<double>(vertCount)) valid = false;
-                        else if (valid) cellIds.push_back(static_cast<uint32_t>(v));
-                    }
-                    consumed += static_cast<uint64_t>(len) + 1u;
-                    if (valid) emitCell(surface, isPolygons);
-                }
-                if (consumed != size) { setLastError("Invalid VTK cell extent"); return 0u; }
-            }
-        } else if (kind == "FIELD") {
-            if (tok.size() < 3u) { setLastError("Invalid VTK field"); return 0u; }
-            uint32_t n = 0u;
-            if (!parseCount(tok[2], n)) return 0u;
-            for (uint32_t i = 0; i < n; ++i) {
-                std::string_view fline;
-                if (!readNonEmpty(fline)) return 0u;
-                std::vector<std::string_view> ftok;
-                splitWS(fline, ftok);
-                if (ftok.size() < 4u) { setLastError("Invalid VTK field"); return 0u; }
-                uint32_t c0 = 0u, c1 = 0u;
-                if (!parseCount(ftok[1], c0) || !parseCount(ftok[2], c1)) return 0u;
-                const uint64_t total = static_cast<uint64_t>(c0) * static_cast<uint64_t>(c1);
-                if (total > byteLen - at) { setLastError("Invalid VTK field"); return 0u; }
-                const ScalarSpec fsp = parseVtkScalarType(ftok[3]);
-                for (uint64_t j = 0; j < total; ++j) {
-                    double tmp = 0.0;
-                    if (!readScalar(fsp, tmp)) return 0u;
-                }
-            }
-        } else if (kind == "METADATA") {
-            std::string_view mline;
-            while (at < byteLen) {
-                if (!readLine(mline)) return 0u;
-                if (mline.empty()) break;
-            }
-        } else if (hasVertices && !slot->indices.empty()) {
-            break;
-        } else {
-            setLastError("Unsupported VTK geometry directive: " + std::string(kind));
-            return 0u;
-        }
-    }
-
-    if (!hasVertices || slot->indices.empty()) {
-        setLastError("VTK has no surface cells"); return 0u;
-    }
-    return storeParsedMesh(std::move(slot));
+FRAME_WASM_EXPORT uint32_t frame_wasm_parse_ply(const uint8_t* data, uint32_t size) {
+    return parsePolygon(data, size, frame::io::parsePly);
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* dataPtr, uint32_t byteLen) {
-    setLastError("");
-    if (!dataPtr || byteLen == 0u || !readableRange(dataPtr, byteLen, 1u)) {
-        setLastError("OBJ has no polygon faces");
-        return 0u;
-    }
+FRAME_WASM_EXPORT uint32_t frame_wasm_parse_vtk(const uint8_t* data, uint32_t size) {
+    return parsePolygon(data, size, frame::io::parseVtk);
+}
 
-    // Handle backslash line continuations \\\r?\n -> ' ' (only copy if present)
-    std::vector<uint8_t> normalized;
-    const char* src = reinterpret_cast<const char*>(dataPtr);
-    size_t srcLen = byteLen;
-    {
-        bool hasCont = false;
-        for (size_t i = 0; i + 1u < byteLen; ++i) {
-            if (dataPtr[i] == '\\' && (dataPtr[i + 1u] == '\n' ||
-                                       (dataPtr[i + 1u] == '\r' && i + 2u < byteLen && dataPtr[i + 2u] == '\n'))) {
-                hasCont = true;
-                break;
-            }
-        }
-        if (hasCont) {
-            normalized.reserve(byteLen);
-            for (size_t i = 0; i < byteLen; ++i) {
-                if (dataPtr[i] == '\\') {
-                    if (i + 1u < byteLen && dataPtr[i + 1u] == '\n') {
-                        normalized.push_back(' '); i += 1u; continue;
-                    }
-                    if (i + 2u < byteLen && dataPtr[i + 1u] == '\r' && dataPtr[i + 2u] == '\n') {
-                        normalized.push_back(' '); i += 2u; continue;
-                    }
-                }
-                normalized.push_back(dataPtr[i]);
-            }
-            src = reinterpret_cast<const char*>(normalized.data());
-            srcLen = normalized.size();
-        }
-    }
-
-    struct RawPos { float x, y, z; uint8_t valid; };
-    struct RawUv  { float u, v; uint8_t valid; };
-
-    std::vector<RawPos> positions;
-    std::vector<RawUv>  texcoords;
-    std::vector<int32_t> vertRemap;
-    std::string_view activeMtl, previousMtl;
-    bool withUV = false;
-
-    auto slot = std::make_unique<ParsedMeshSlot>();
-    auto& ranges = slot->ranges;
-    auto keepName = [&](std::string_view name) {
-        const WasmObjName ref{static_cast<uint32_t>(slot->names.size()), static_cast<uint32_t>(name.size())};
-        slot->names.append(name);
-        return ref;
-    };
-    std::vector<std::string_view> tok;
-    struct FaceCorner { uint32_t v; bool hasUv; float u, tv; };
-    std::vector<FaceCorner> polygon;
-    std::vector<uint32_t> polyVerts;
-    std::vector<uint32_t> localTris;
-
-    auto resolveIdx = [](std::string_view s, size_t len) -> int64_t {
-        if (s.empty()) return -1;
-        int64_t n = 0;
-        if (!parseStrictInt64(s.data(), s.size(), n) || n == 0) return -1;
-        const int64_t idx = n < 0 ? static_cast<int64_t>(len) + n : n - 1;
-        if (idx < 0 || static_cast<uint64_t>(idx) >= len) return -1;
-        return idx;
-    };
-
-    size_t pos = 0u;
-    while (pos < srcLen) {
-        const void* nl = std::memchr(src + pos, '\n', srcLen - pos);
-        const size_t end = nl ? static_cast<size_t>(static_cast<const char*>(nl) - src) : srcLen;
-        std::string_view raw(src + pos, end - pos);
-        pos = nl ? (end + 1u) : srcLen;
-
-        // Strip comment '#'
-        const size_t hashPos = raw.find('#');
-        if (hashPos != std::string_view::npos) raw = raw.substr(0u, hashPos);
-        const std::string_view line = trimWS(raw);
-        if (line.empty()) continue;
-
-        splitWS(line, tok);
-        if (tok.empty()) continue;
-        const std::string_view kind = tok[0];
-
-        if (kind == "v") {
-            double x = 0, y = 0, z = 0;
-            if (tok.size() >= 4u &&
-                parseStrictDouble(tok[1].data(), tok[1].size(), x) &&
-                parseStrictDouble(tok[2].data(), tok[2].size(), y) &&
-                parseStrictDouble(tok[3].data(), tok[3].size(), z)) {
-                const float fx = static_cast<float>(x), fy = static_cast<float>(y), fz = static_cast<float>(z);
-                if (std::isfinite(fx) && std::isfinite(fy) && std::isfinite(fz)) {
-                    positions.push_back({fx, fy, fz, 1u});
-                } else {
-                    positions.push_back({0.0f, 0.0f, 0.0f, 0u});
-                }
-            } else {
-                positions.push_back({0.0f, 0.0f, 0.0f, 0u});
-            }
-        } else if (kind == "vt") {
-            double u = 0, v = 0;
-            if (tok.size() >= 3u &&
-                parseStrictDouble(tok[1].data(), tok[1].size(), u) &&
-                parseStrictDouble(tok[2].data(), tok[2].size(), v)) {
-                const float fu = static_cast<float>(u), fv = static_cast<float>(1.0 - v);
-                if (std::isfinite(fu) && std::isfinite(fv)) {
-                    texcoords.push_back({fu, fv, 1u});
-                } else {
-                    texcoords.push_back({0.0f, 0.0f, 0u});
-                }
-            } else {
-                texcoords.push_back({0.0f, 0.0f, 0u});
-            }
-        } else if (kind == "mtllib") {
-            if (line.size() > 6u) {
-                const std::string_view name = trimWS(line.substr(6u));
-                if (!name.empty()) slot->libraries.push_back(keepName(name));
-            }
-        } else if (kind == "usemtl") {
-            activeMtl = line.size() > 6u ? trimWS(line.substr(6u)) : std::string_view{};
-        } else if (kind == "f") {
-            if (tok.size() < 4u) continue;
-            polygon.clear();
-            bool ok = true;
-            for (size_t i = 1u; i < tok.size(); ++i) {
-                const std::string_view part = tok[i];
-                const size_t s1 = part.find('/');
-                const std::string_view f0 = (s1 == std::string_view::npos) ? part : part.substr(0u, s1);
-                const int64_t pi = resolveIdx(f0, positions.size());
-                if (pi < 0 || !positions[static_cast<size_t>(pi)].valid) { ok = false; break; }
-                bool hasT = false;
-                float tu = 0.0f, tv = 0.0f;
-                if (s1 != std::string_view::npos) {
-                    const size_t s2 = part.find('/', s1 + 1u);
-                    const std::string_view f1 = (s2 == std::string_view::npos)
-                        ? part.substr(s1 + 1u)
-                        : part.substr(s1 + 1u, s2 - s1 - 1u);
-                    if (!f1.empty()) {
-                        const int64_t ti = resolveIdx(f1, texcoords.size());
-                        if (ti >= 0 && texcoords[static_cast<size_t>(ti)].valid) {
-                            hasT = true;
-                            tu = texcoords[static_cast<size_t>(ti)].u;
-                            tv = texcoords[static_cast<size_t>(ti)].v;
-                        }
-                    }
-                }
-                polygon.push_back({static_cast<uint32_t>(pi), hasT, tu, tv});
-            }
-            if (!ok) continue;
-
-            if (vertRemap.size() < positions.size()) vertRemap.resize(positions.size(), -1);
-            polyVerts.resize(polygon.size());
-            for (size_t i = 0; i < polygon.size(); ++i) {
-                if (polygon[i].hasUv && !withUV) {
-                    withUV = true;
-                    slot->uv.assign(slot->indices.size() * 2u, 0.0f);
-                }
-                const uint32_t origP = polygon[i].v;
-                int32_t mapped = vertRemap[origP];
-                if (mapped < 0) {
-                    mapped = static_cast<int32_t>(slot->vertices.size() / 3u);
-                    vertRemap[origP] = mapped;
-                    slot->vertices.push_back(positions[origP].x);
-                    slot->vertices.push_back(positions[origP].y);
-                    slot->vertices.push_back(positions[origP].z);
-                }
-                polygon[i].v = static_cast<uint32_t>(mapped);
-                polyVerts[i] = static_cast<uint32_t>(mapped);
-            }
-
-            const uint32_t triStart = static_cast<uint32_t>(slot->indices.size() / 3u);
-            if (!triangulatePolygon3D(slot->vertices.data(), polyVerts.data(), polyVerts.size(), localTris)) {
-                localTris.clear();
-                for (uint32_t k = 1u; k + 1u < polyVerts.size(); ++k) {
-                    if (polyVerts[0] != polyVerts[k] && polyVerts[k] != polyVerts[k + 1u] && polyVerts[0] != polyVerts[k + 1u]) {
-                        localTris.push_back(0u); localTris.push_back(k); localTris.push_back(k + 1u);
-                    }
-                }
-            }
-            for (uint32_t li : localTris) {
-                slot->indices.push_back(polygon[li].v);
-                if (withUV) {
-                    slot->uv.push_back(polygon[li].hasUv ? polygon[li].u : 0.0f);
-                    slot->uv.push_back(polygon[li].hasUv ? polygon[li].tv : 0.0f);
-                }
-            }
-            const uint32_t added = static_cast<uint32_t>(slot->indices.size() / 3u) - triStart;
-            if (added > 0u && !activeMtl.empty()) {
-                if (!ranges.empty() && previousMtl == activeMtl &&
-                    ranges.back().start + ranges.back().count == triStart) {
-                    ranges.back().count += added;
-                } else {
-                    ranges.push_back({triStart, added, keepName(activeMtl)});
-                    previousMtl = activeMtl;
-                }
-            }
-        }
-    }
-
-    if (slot->indices.empty()) {
-        setLastError("OBJ has no polygon faces");
-        return 0u;
-    }
-
-    return storeParsedMesh(std::move(slot));
+FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* data, uint32_t size) {
+    return parsePolygon(data, size, frame::io::parseObj);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_parse_stl(const uint8_t* dataPtr, uint32_t byteLen) {
@@ -3784,7 +2731,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_stl(const uint8_t* dataPtr, uint32_t
     auto slot = std::make_unique<ParsedMeshSlot>();
     std::string error;
     if (!frame::io::decodeStlGeometry({dataPtr, byteLen}, 1.0, frame::io::StlPolicy::WebImport,
-                                      slot->stlPositions, slot->indices, &error)) {
+                                      slot->positions, slot->indices, &error)) {
         setLastError(error.c_str());
         return 0u;
     }
@@ -3825,6 +2772,23 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_split(double* row, double t, uint32
     put(0, split.point); put(3, split.leftA); put(6, split.leftB);
     put(9, split.rightA); put(12, split.rightB);
     row[15] = split.t;
+    return 1u;
+}
+
+// The existing 16 doubles are followed by four plan words and sparse
+// [position, reference] pairs. Retrying a busy key keeps the planned slots.
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_split_edit(double* row, double t, uint32_t motion,
+        uint32_t words, uint32_t adjacent, uint32_t occupied) {
+    if (words < 4u || (words & 1u) || words > UINT32_MAX / 4u - 32u ||
+        !readableRange(row, 16u + words / 2u, sizeof(double), alignof(double))) return 0u;
+    auto* data = reinterpret_cast<uint32_t*>(row + 16);
+    frame::spline_authoring::SplitPlan plan{data[0], data[1], data[2], data[3]};
+    if (!plan.prepare(adjacent, occupied) || !frame_wasm_spline_split(row, t, motion) ||
+        (!occupied && !frame::spline_authoring::planSplitLinks({data + 4, words - 4u}))) return 0u;
+    data[0] = plan.next;
+    data[1] = plan.position;
+    data[2] = plan.vertex;
+    data[3] = plan.right;
     return 1u;
 }
 
@@ -4274,6 +3238,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_primitive(uint32_t kind,
     }
 
     WireBufWriter w;
+    // Header + packed vertex/segment records and sequence indices.
+    w.data.reserve(28 + 28 * built.cage.vertices.size() + 65 * built.cage.segments.size() + 13 * built.cage.sequences.size());
     w.tag("SPR1");
     w.u32v(static_cast<uint32_t>(built.cage.version));
     w.u32v(static_cast<uint32_t>(built.cage.approxAngle));
@@ -4327,6 +3293,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cage_resolve(const uint8_t* inPtr, uint32_
         return 0u;
     }
     return packCgo1(res);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_cage_ring_candidate(uint32_t sequences) {
+    return frame::cage_resolver::translatedRingCandidate(sequences);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_cage_translated_rings(const uint8_t* inPtr, uint32_t inLen) {
@@ -4486,7 +3456,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceO
     uint32_t ver = 4u, vCount = 0u, sCount = 0u, qCount = 0u, fhCount = 0u;
     if (!r.u32v(ver) || !r.u32v(c.nextId) || !r.f64v(c.approxAngle) || !std::isfinite(c.approxAngle)) return false;
     c.version = static_cast<uint16_t>(ver);
-    if (!r.u32v(vCount) || vCount > 2000000u || !r.canReadCount(vCount, 28u)) return false;
+    if (!r.u32v(vCount) || !r.canReadCount(vCount, 28u)) return false;
     c.vertices.reserve(vCount);
     for (uint32_t i = 0; i < vCount; ++i) {
         frame::SplineVertex v{};
@@ -4494,7 +3464,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceO
         if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) return false;
         c.vertices.push_back(std::move(v));
     }
-    if (!r.u32v(sCount) || sCount > 4000000u || !r.canReadCount(sCount, 61u)) return false;
+    if (!r.u32v(sCount) || !r.canReadCount(sCount, 61u)) return false;
     c.segments.reserve(sCount);
     for (uint32_t i = 0; i < sCount; ++i) {
         frame::SplineSegment s{};
@@ -4516,14 +3486,14 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceO
             !std::isfinite(s.hb.x) || !std::isfinite(s.hb.y) || !std::isfinite(s.hb.z)) return false;
         c.segments.push_back(std::move(s));
     }
-    if (!r.u32v(qCount) || qCount > 2000000u || !r.canReadCount(qCount, 13u)) return false;
+    if (!r.u32v(qCount) || !r.canReadCount(qCount, 13u)) return false;
     c.sequences.reserve(qCount);
     for (uint32_t i = 0; i < qCount; ++i) {
         frame::SplineSequence q{};
         uint8_t closed = 0u;
         uint32_t first = 0xffffffffu, segLen = 0u;
         if (!r.str(q.id) || !r.u8v(closed) || !r.u32v(first) || !r.u32v(segLen) ||
-            segLen > 4000000u || !r.canReadCount(segLen, 4u)) return false;
+            !r.canReadCount(segLen, 4u)) return false;
         if (first != 0xffffffffu && first >= vCount) return false;
         q.closed = (closed != 0u);
         q.first = (first == 0xffffffffu) ? frame::kInvalidU32 : first;
@@ -4533,7 +3503,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceO
         }
         c.sequences.push_back(std::move(q));
     }
-    if (!r.u32v(fhCount) || fhCount > 2000000u || !r.canReadCount(fhCount, 52u)) return false;
+    if (!r.u32v(fhCount) || !r.canReadCount(fhCount, 52u)) return false;
     c.freeHandles.reserve(fhCount);
     for (uint32_t i = 0; i < fhCount; ++i) {
         frame::SplineFreeHandle fh{};
@@ -4718,7 +3688,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cubic_fit(const uint8_t* inPtr, uint32_t i
             setLastError("Malformed CFT1 2D seed");
             return 0u;
         }
-        if (!r.u32v(sampleCount) || sampleCount > 1000000u) {
+        if (!r.u32v(sampleCount) || !r.canReadCount(sampleCount, 32u)) {
             setLastError("Invalid CFT1 sample count");
             return 0u;
         }
@@ -4747,7 +3717,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cubic_fit(const uint8_t* inPtr, uint32_t i
             setLastError("Malformed CFT1 3D seed");
             return 0u;
         }
-        if (!r.u32v(sampleCount) || sampleCount > 1000000u) {
+        if (!r.u32v(sampleCount) || !r.canReadCount(sampleCount, 40u)) {
             setLastError("Invalid CFT1 sample count");
             return 0u;
         }
@@ -4776,7 +3746,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_outline_prepare(const uint8_t* inPtr, uint
     WireBufReader r{inPtr, inLen, 0u};
     double fitTol = -1.0;
     uint32_t pathCount = 0u;
-    if (!r.tag("OLP1") || !r.f64v(fitTol) || !r.u32v(pathCount) || pathCount > 100000u) {
+    if (!r.tag("OLP1") || !r.f64v(fitTol) || !r.u32v(pathCount) || !r.canReadCount(pathCount, 5u)) {
         setLastError("Malformed OLP1 header");
         return 0u;
     }
@@ -4785,7 +3755,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_outline_prepare(const uint8_t* inPtr, uint
     for (uint32_t i = 0; i < pathCount; ++i) {
         uint8_t closed = 0u;
         uint32_t curveCount = 0u;
-        if (!r.u8v(closed) || !r.u32v(curveCount) || curveCount > 500000u) {
+        if (!r.u8v(closed) || !r.u32v(curveCount) || !r.canReadCount(curveCount, 69u)) {
             setLastError("Malformed OLP1 path");
             return 0u;
         }
@@ -4916,7 +3886,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_outline_arrangement(const uint8_t* inPtr, 
     WireBufReader r{inPtr, inLen, 0u};
     uint8_t ruleByte = 0u;
     uint32_t pathCount = 0u;
-    if (!r.tag("OLA1") || !r.u8v(ruleByte) || ruleByte > 2u || !r.u32v(pathCount) || pathCount > 100000u) {
+    if (!r.tag("OLA1") || !r.u8v(ruleByte) || ruleByte > 2u || !r.u32v(pathCount) || !r.canReadCount(pathCount, 9u)) {
         setLastError("Malformed OLA1 header");
         return 0u;
     }
@@ -4925,7 +3895,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_outline_arrangement(const uint8_t* inPtr, 
     for (uint32_t i = 0; i < pathCount; ++i) {
         uint8_t closed = 0u;
         uint32_t ptCount = 0u, trCount = 0u;
-        if (!r.u8v(closed) || !r.u32v(ptCount) || ptCount > 1000000u) {
+        if (!r.u8v(closed) || !r.u32v(ptCount) || !r.canReadCount(ptCount, 16u)) {
             setLastError("Malformed OLA1 path");
             return 0u;
         }
@@ -4939,7 +3909,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_outline_arrangement(const uint8_t* inPtr, 
                 return 0u;
             }
         }
-        if (!r.u32v(trCount) || trCount > 1000000u) {
+        if (!r.u32v(trCount) || !r.canReadCount(trCount, 1u)) {
             setLastError("Malformed OLA1 trace count");
             return 0u;
         }
@@ -5021,7 +3991,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(const uint8_t* inPtr, uint
         }
     }
     uint32_t inputCount = 0u;
-    if (!r.u32v(inputCount) || inputCount > 4096u) {
+    if (!r.u32v(inputCount) || !r.canReadCount(inputCount, 16u)) {
         setLastError("Invalid SGI1 input count");
         return 0u;
     }
@@ -5405,7 +4375,7 @@ bool readCageCells(WireBufReader& r, frame::SplineCageData& c) {
     }
     if (mode == 2u) {
         uint32_t triCount = 0u;
-        if (!r.u32v(triCount) || triCount > 4000000u) return false;
+        if (!r.u32v(triCount) || !r.canReadCount(triCount, 12u)) return false;
         std::string tmp;
         for (uint32_t i = 0; i < triCount * 3u; ++i) {
             if (!r.str(tmp)) return false;
@@ -5492,7 +4462,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_normal_map_generate(
     float strength, const char* pathPtr, uint32_t pathLen) {
     setLastError("");
     if (!rgbaPtr || width == 0u || height == 0u ||
-        width > 8192u || height > 8192u ||
         !readableStrideRange(rgbaPtr, static_cast<uint64_t>(width) * height, 4u, sizeof(uint8_t), 1u)) {
         setLastError("Invalid normal map input image");
         return 0u;
@@ -5660,7 +4629,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_bevel(const uint8_t* inPtr, uint32_
     uint8_t flags = 0u;
     frame::spline_bevel::BevelArgs args{};
     uint32_t vertCount = 0u, edgeCount = 0u;
-    if (!r.tag("SBV1") || !r.u8v(flags) || !r.f64v(args.size) || !r.u32v(vertCount) || vertCount > 1000000u) {
+    if (!r.tag("SBV1") || !r.u8v(flags) || !r.f64v(args.size) || !r.u32v(vertCount) || !r.canReadCount(vertCount, 4u)) {
         setLastError("Malformed SBV1 header");
         return 0u;
     }
@@ -5670,7 +4639,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_bevel(const uint8_t* inPtr, uint32_
     for (uint32_t i = 0; i < vertCount; ++i) {
         if (!r.str(args.vertices[i])) { setLastError("Malformed SBV1 vertex id"); return 0u; }
     }
-    if (!r.u32v(edgeCount) || edgeCount > 1000000u) { setLastError("Malformed SBV1 edge count"); return 0u; }
+    if (!r.u32v(edgeCount) || !r.canReadCount(edgeCount, 4u)) { setLastError("Malformed SBV1 edge count"); return 0u; }
     args.edges.resize(edgeCount);
     for (uint32_t i = 0; i < edgeCount; ++i) {
         if (!r.str(args.edges[i])) { setLastError("Malformed SBV1 edge id"); return 0u; }
@@ -5726,7 +4695,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_outline_analyze(const uint8_t* inPt
         opts.tolerance = tol;
     }
     uint32_t segCount = 0u;
-    if (!r.u32v(segCount) || segCount > 1000000u) { setLastError("Invalid SOA1 segment count"); return 0u; }
+    if (!r.u32v(segCount) || !r.canReadCount(segCount, 4u)) { setLastError("Invalid SOA1 segment count"); return 0u; }
     std::vector<std::string> segIds(segCount);
     for (uint32_t i = 0; i < segCount; ++i) {
         if (!r.str(segIds[i])) { setLastError("Malformed SOA1 segment id"); return 0u; }
@@ -5768,7 +4737,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_outline_prepare(const uint8_t* inPt
     }
     const bool flexible = (flags & 8u) != 0u;
     uint32_t segCount = 0u;
-    if (!r.u32v(segCount) || segCount > 1000000u) { setLastError("Invalid SOP1 segment count"); return 0u; }
+    if (!r.u32v(segCount) || !r.canReadCount(segCount, 4u)) { setLastError("Invalid SOP1 segment count"); return 0u; }
     std::vector<std::string> segIds(segCount);
     for (uint32_t i = 0; i < segCount; ++i) {
         if (!r.str(segIds[i])) { setLastError("Malformed SOP1 segment id"); return 0u; }
@@ -5868,7 +4837,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_outline_apply(uint32_t handle, cons
         opts.fitTolerance = ft;
     }
     uint32_t segCount = 0u;
-    if (!r.u32v(segCount) || segCount > 1000000u) { setLastError("Invalid SOX1 segment count"); return 0u; }
+    if (!r.u32v(segCount) || !r.canReadCount(segCount, 4u)) { setLastError("Invalid SOX1 segment count"); return 0u; }
     std::vector<std::string> segIds(segCount);
     for (uint32_t i = 0; i < segCount; ++i) {
         if (!r.str(segIds[i])) { setLastError("Malformed SOX1 segment id"); return 0u; }
@@ -5946,6 +4915,38 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_distribute(
     return storeBytesResult(std::move(out));
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_quad_patch_cage_v1(
+    const float* pos, uint32_t vertices, const uint32_t* indices, uint32_t count,
+    double creaseAngle, double cells) {
+    setLastError("");
+    using Params = frame::cad::QuadSplinePatchParams;
+    const uint64_t wire = uint64_t(vertices) * 3 * sizeof(float) + uint64_t(count) * sizeof(uint32_t);
+    if (!Params::validTarget(cells) || !std::isfinite(creaseAngle) || !Params::inputFits(vertices, count, wire * 2) ||
+        !readableStrideRange(pos, vertices, 3, sizeof(float), alignof(float)) ||
+        !readableRange(indices, count, sizeof(uint32_t), alignof(uint32_t))) {
+        setLastError("Invalid Quad Patch mesh, target or memory requirement");
+        return 0;
+    }
+    frame::CanonicalMesh mesh;
+    mesh.assignScaledPositions({pos, size_t(vertices) * 3}, .001);
+    mesh.indices.assign(indices, indices + count);
+    mesh.creaseAngleDeg = creaseAngle;
+    const auto params = Params::forMesh(mesh, static_cast<uint32_t>(cells));
+    frame::SplineCageData cage;
+    std::string error;
+    if (!frame::cad::convertMeshToQuadSplinePatch(mesh, params, cage, nullptr, nullptr, &error)) {
+        setLastError(error.empty() ? "Quad Patch conversion failed" : error);
+        return 0;
+    }
+    frame::rescaleSplineCage(cage, 1000.);
+    WireBufWriter w;
+    w.tag("QPC1");
+    w.u32v(params.subdiv);
+    writeCage(w, cage);
+    writeCageCells(w, cage);
+    return storeBytesResult(std::move(w.data));
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_surface_recognize(
     const void* posPtr, uint32_t vertCount, uint32_t isF64,
     const uint32_t* idxPtr, uint32_t idxCount,
@@ -5977,7 +4978,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_recognize(
         opts.hasGroups = (flags & 4u) != 0u;
         if (opts.hasGroups) {
             uint32_t gc = 0u;
-            if (!r.u32v(gc) || gc > 4000000u) { setLastError("Invalid SRG1 groups"); return 0u; }
+            if (!r.u32v(gc) || !r.canReadCount(gc, 4u)) { setLastError("Invalid SRG1 groups"); return 0u; }
             opts.groups.resize(gc);
             for (uint32_t i = 0; i < gc; ++i) {
                 if (!readI32(r, opts.groups[i])) { setLastError("Malformed SRG1 group entry"); return 0u; }
@@ -6133,7 +5134,7 @@ bool readCubicEdge(WireBufReader& r, frame::surface_builder::CubicEdge& e) {
         if (!r.f64v(e.cp[k].x) || !r.f64v(e.cp[k].y) || !r.f64v(e.cp[k].z)) return false;
     }
     uint32_t pc = 0u;
-    if (!r.u32v(pc) || pc > 4096u) return false;
+    if (!r.u32v(pc) || !r.canReadCount(pc, 96u)) return false;
     if (pc > 0u) {
         e.pieces.resize(pc);
         for (uint32_t i = 0; i < pc; ++i) {
@@ -6142,7 +5143,7 @@ bool readCubicEdge(WireBufReader& r, frame::surface_builder::CubicEdge& e) {
             }
         }
         uint32_t kc = 0u;
-        if (!r.u32v(kc) || kc > 4097u) return false;
+        if (!r.u32v(kc) || !r.canReadCount(kc, 8u)) return false;
         e.knots.resize(kc);
         for (uint32_t i = 0; i < kc; ++i) {
             if (!r.f64v(e.knots[i])) return false;
@@ -6190,11 +5191,11 @@ bool readEdgeSamplesMap(WireBufReader& r,
                         uint32_t segCount,
                         std::unordered_map<uint32_t, std::vector<frame::surface_builder::EdgeSamplePoint>>& out) {
     uint32_t count = 0u;
-    if (!r.u32v(count) || count > 2000000u) return false;
+    if (!r.u32v(count) || !r.canReadCount(count, 8u)) return false;
     out.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t segIdx = 0u, sc = 0u;
-        if (!r.u32v(segIdx) || segIdx >= segCount || !r.u32v(sc) || sc > 200000u) return false;
+        if (!r.u32v(segIdx) || segIdx >= segCount || !r.u32v(sc) || !r.canReadCount(sc, 61u)) return false;
         std::vector<frame::surface_builder::EdgeSamplePoint> list(sc);
         for (uint32_t j = 0; j < sc; ++j) {
             uint8_t fl = 0u;
@@ -6293,7 +5294,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_patch_create(const uint8_t* inPtr,
         opts.arcMaps.resize(mc);
         for (uint32_t i = 0; i < mc; ++i) {
             uint32_t len = 0u;
-            if (!r.u32v(len) || len > 100000u) { setLastError("Malformed SPI1 arcMap length"); return 0u; }
+            if (!r.u32v(len) || !r.canReadCount(len, 16u)) { setLastError("Malformed SPI1 arcMap length"); return 0u; }
             opts.arcMaps[i].resize(len);
             for (uint32_t j = 0; j < len; ++j) {
                 if (!r.f64v(opts.arcMaps[i][j].t) || !r.f64v(opts.arcMaps[i][j].bezierT)) {
@@ -6436,7 +5437,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_builder_cell(const uint8_t* inPtr,
         input.samples.resize(scSides);
         for (uint32_t si = 0; si < scSides; ++si) {
             uint32_t len = 0u;
-            if (!r.u32v(len) || len > 500000u) { setLastError("Malformed SBC1 side samples"); return 0u; }
+            if (!r.u32v(len) || !r.canReadCount(len, 33u)) { setLastError("Malformed SBC1 side samples"); return 0u; }
             input.samples[si].resize(len);
             for (uint32_t j = 0; j < len; ++j) {
                 auto& s = input.samples[si][j];
@@ -6534,6 +5535,37 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_builder_cell(const uint8_t* inPtr,
     return storeBytesResult(std::move(w.data));
 }
 
+static bool classifySplineControls(frame::surface_builder::ClassifiedQuad& quad, bool planar) {
+    // Preserve SCC1's Float64 round trip through relative endpoint handles.
+    for (auto& p : quad.edges) {
+        p[1] = p[0] + (p[1] - p[0]);
+        p[2] = p[3] + (p[2] - p[3]);
+    }
+    return frame::surface_builder::classifyQuad(quad, planar);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_surface_kinds(const double* rows, uint32_t count, uint32_t* out) {
+    if (!readableRange(rows, count, 49u * sizeof(double), alignof(double)) ||
+        !readableRange(out, 3u, sizeof(uint32_t), alignof(uint32_t))) return 0;
+    uint32_t flat = 0, translated = 0, ruled = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        frame::surface_builder::ClassifiedQuad quad;
+        const bool planar = *rows++ != 0;
+        for (auto& edge : quad.edges) for (auto& p : edge) {
+            p = {rows[0], rows[1], rows[2]};
+            rows += 3;
+        }
+        if (!classifySplineControls(quad, planar)) continue;
+        if (quad.flat) ++flat;
+        else if (quad.mode == 0u) ++translated;
+        else ++ruled;
+    }
+    out[0] = flat;
+    out[1] = translated;
+    out[2] = ruled;
+    return 1;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_classify_cell(const uint8_t* inPtr, uint32_t inLen) {
     setLastError("");
     if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
@@ -6546,35 +5578,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_classify_cell(const uint8_t* inPtr,
         setLastError("Malformed SCC1 header");
         return 0u;
     }
-    // Build minimal 4-edge cage from the 4 oriented control point quads
-    frame::SplineCageData cage;
-    cage.vertices.resize(8);
-    cage.segments.resize(4);
-    frame::cage_resolver::ResolvedCell fill{};
-    fill.planar = (planar != 0u);
-    fill.sides = 4u;
-    fill.loops.resize(1);
-    fill.loops[0].resize(4);
-    for (uint32_t i = 0; i < 4u; ++i) {
-        frame::Vec3d p[4];
-        for (int k = 0; k < 4; ++k) {
-            if (!r.f64v(p[k].x) || !r.f64v(p[k].y) || !r.f64v(p[k].z)) {
-                setLastError("Malformed SCC1 control points");
-                return 0u;
-            }
+    frame::surface_builder::ClassifiedQuad q;
+    for (auto& edge : q.edges) for (auto& p : edge) {
+        if (!r.f64v(p.x) || !r.f64v(p.y) || !r.f64v(p.z)) {
+            setLastError("Malformed SCC1 control points");
+            return 0u;
         }
-        cage.vertices[2u * i] = {"v" + std::to_string(2u * i), p[0]};
-        cage.vertices[2u * i + 1u] = {"v" + std::to_string(2u * i + 1u), p[3]};
-        cage.segments[i].id = "s" + std::to_string(i);
-        cage.segments[i].a = 2u * i;
-        cage.segments[i].b = 2u * i + 1u;
-        cage.segments[i].ha = {p[1].x - p[0].x, p[1].y - p[0].y, p[1].z - p[0].z};
-        cage.segments[i].hb = {p[2].x - p[3].x, p[2].y - p[3].y, p[2].z - p[3].z};
-        fill.loops[0][i] = {i, false};
     }
-
-    frame::surface_builder::ClassifiedQuad q{};
-    if (!frame::surface_builder::classifySurfaceCell(cage, fill, q)) {
+    if (!classifySplineControls(q, planar != 0u)) {
         WireBufWriter w;
         w.tag("SCC0");
         return storeBytesResult(std::move(w.data));
@@ -6599,7 +5610,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_triangulate_planar(const uint8_t* i
     WireBufReader r{inPtr, inLen, 0u};
     uint8_t wantUv = 0u;
     uint32_t loopCount = 0u;
-    if (!r.tag("STP1") || !r.u8v(wantUv) || !r.u32v(loopCount) || loopCount == 0u || loopCount > 100000u) {
+    if (!r.tag("STP1") || !r.u8v(wantUv) || !r.u32v(loopCount) || loopCount == 0u || !r.canReadCount(loopCount, 4u)) {
         setLastError("Malformed STP1 header");
         return 0u;
     }
@@ -6608,7 +5619,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_triangulate_planar(const uint8_t* i
     std::vector<uint32_t> flatIds;
     for (uint32_t li = 0; li < loopCount; ++li) {
         uint32_t len = 0u;
-        if (!r.u32v(len) || len > 500000u) { setLastError("Malformed STP1 loop"); return 0u; }
+        if (!r.u32v(len) || !r.canReadCount(len, 28u)) { setLastError("Malformed STP1 loop"); return 0u; }
         lpPos[li].resize(len);
         lpIds[li].resize(len);
         for (uint32_t j = 0; j < len; ++j) {
@@ -6710,11 +5721,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_build_cell(const uint8_t* inPtr, ui
     fill.planar = (flags & 2u) != 0u;
     fill.sides = fillSides;
     uint32_t loopCount = 0u;
-    if (!r.u32v(loopCount) || loopCount > 100000u) { setLastError("Malformed SBL1 loops"); return 0u; }
+    if (!r.u32v(loopCount) || !r.canReadCount(loopCount, 4u)) { setLastError("Malformed SBL1 loops"); return 0u; }
     fill.loops.resize(loopCount);
     for (uint32_t li = 0; li < loopCount; ++li) {
         uint32_t rc = 0u;
-        if (!r.u32v(rc) || rc > 500000u) { setLastError("Malformed SBL1 loop"); return 0u; }
+        if (!r.u32v(rc) || !r.canReadCount(rc, 5u)) { setLastError("Malformed SBL1 loop"); return 0u; }
         fill.loops[li].resize(rc);
         for (uint32_t j = 0; j < rc; ++j) {
             uint32_t ei = 0u; uint8_t rev = 0u;
@@ -6737,7 +5748,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_build_cell(const uint8_t* inPtr, ui
     std::unordered_set<uint32_t> wantedCreases;
     if (flags & 8u) {
         uint32_t wc = 0u;
-        if (!r.u32v(wc) || wc > 1000000u) { setLastError("Malformed SBL1 crease edges"); return 0u; }
+        if (!r.u32v(wc) || !r.canReadCount(wc, 4u)) { setLastError("Malformed SBL1 crease edges"); return 0u; }
         for (uint32_t i = 0; i < wc; ++i) {
             uint32_t ei = 0u;
             if (!r.u32v(ei)) { setLastError("Truncated SBL1 crease edges"); return 0u; }
@@ -6804,14 +5815,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_build_surface(const uint8_t* inPtr,
     if (hasPre) {
         uint8_t st = 0u;
         uint32_t fc = 0u;
-        if (!r.u8v(st) || !r.u32v(fc) || fc > 200000u) { setLastError("Malformed SBF1 cells"); return 0u; }
+        if (!r.u8v(st) || !r.u32v(fc) || !r.canReadCount(fc, 13u)) { setLastError("Malformed SBF1 cells"); return 0u; }
         preResolved.status = static_cast<frame::cage_resolver::ResolveStatus>(st);
         preResolved.fills.resize(fc);
         for (uint32_t i = 0; i < fc; ++i) {
             auto& f = preResolved.fills[i];
             uint8_t pl = 0u;
             uint32_t lc = 0u;
-            if (!r.u32v(f.id) || !r.u8v(pl) || !r.u32v(f.sides) || !r.u32v(lc) || lc > 100000u) {
+            if (!r.u32v(f.id) || !r.u8v(pl) || !r.u32v(f.sides) || !r.u32v(lc) || !r.canReadCount(lc, 4u)) {
                 setLastError("Malformed SBF1 fill");
                 return 0u;
             }
@@ -6819,7 +5830,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_build_surface(const uint8_t* inPtr,
             f.loops.resize(lc);
             for (uint32_t li = 0; li < lc; ++li) {
                 uint32_t rc = 0u;
-                if (!r.u32v(rc) || rc > 500000u) { setLastError("Malformed SBF1 loop"); return 0u; }
+                if (!r.u32v(rc) || !r.canReadCount(rc, 5u)) { setLastError("Malformed SBF1 loop"); return 0u; }
                 f.loops[li].resize(rc);
                 for (uint32_t j = 0; j < rc; ++j) {
                     uint32_t ei = 0u; uint8_t rev = 0u;
@@ -6888,13 +5899,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_source_accuracy(const uint8_t* inPtr, uint
     if (!readCage(r, cage)) { setLastError("Malformed SAC1 cage"); return 0u; }
 
     uint32_t fc = 0u;
-    if (!r.u32v(fc) || fc > 200000u) { setLastError("Malformed SAC1 fills"); return 0u; }
+    if (!r.u32v(fc) || !r.canReadCount(fc, 13u)) { setLastError("Malformed SAC1 fills"); return 0u; }
     std::vector<frame::cage_resolver::ResolvedCell> fills(fc);
     for (uint32_t i = 0; i < fc; ++i) {
         auto& f = fills[i];
         uint8_t pl = 0u;
         uint32_t lc = 0u;
-        if (!r.u32v(f.id) || !r.u8v(pl) || !r.u32v(f.sides) || !r.u32v(lc) || lc > 100000u) {
+        if (!r.u32v(f.id) || !r.u8v(pl) || !r.u32v(f.sides) || !r.u32v(lc) || !r.canReadCount(lc, 4u)) {
             setLastError("Malformed SAC1 fill");
             return 0u;
         }
@@ -6902,7 +5913,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_source_accuracy(const uint8_t* inPtr, uint
         f.loops.resize(lc);
         for (uint32_t li = 0; li < lc; ++li) {
             uint32_t rc = 0u;
-            if (!r.u32v(rc) || rc > 500000u) { setLastError("Malformed SAC1 loop"); return 0u; }
+            if (!r.u32v(rc) || !r.canReadCount(rc, 5u)) { setLastError("Malformed SAC1 loop"); return 0u; }
             f.loops[li].resize(rc);
             for (uint32_t j = 0; j < rc; ++j) {
                 uint32_t ei = 0u; uint8_t rev = 0u;
@@ -6923,7 +5934,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_source_accuracy(const uint8_t* inPtr, uint
     if (mode == 1u) {
         uint8_t fpFlags = 0u;
         uint32_t ec = 0u;
-        if (!r.u8v(fpFlags) || !r.u32v(ec) || ec > 2000000u) { setLastError("Malformed SAC1 fastPatch"); return 0u; }
+        if (!r.u8v(fpFlags) || !r.u32v(ec) || !r.canReadCount(ec, 4u)) { setLastError("Malformed SAC1 fastPatch"); return 0u; }
         accIn.fpMode = (fpFlags & 1u) ? frame::fast_patch::FastPatchMode::Organic : frame::fast_patch::FastPatchMode::Cad;
         accIn.edgeSubdivs.resize(ec);
         for (uint32_t i = 0; i < ec; ++i) {
@@ -6950,7 +5961,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_source_accuracy(const uint8_t* inPtr, uint
         accIn.edgeParams.resize(cage.segments.size());
         for (size_t i = 0; i < cage.segments.size(); ++i) {
             uint32_t pc = 0u;
-            if (!r.u32v(pc) || pc > 500000u) { setLastError("Malformed SAC1 edgeParams"); return 0u; }
+            if (!r.u32v(pc) || !r.canReadCount(pc, 8u)) { setLastError("Malformed SAC1 edgeParams"); return 0u; }
             accIn.edgeParams[i].resize(pc);
             for (uint32_t j = 0; j < pc; ++j) {
                 if (!r.f64v(accIn.edgeParams[i][j])) { setLastError("Truncated SAC1 edgeParams"); return 0u; }
@@ -7009,17 +6020,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_source_accuracy(const uint8_t* inPtr, uint
                     if (!readCachedPlanarProof(r, wc.cachedPlanar)) { setLastError("Malformed SAC1 cell proof"); return 0u; }
                 }
                 uint32_t vc = 0u, ic = 0u, bc = 0u;
-                if (!r.u32v(vc) || vc > 500000u) { setLastError("Malformed SAC1 cell pos"); return 0u; }
+                if (!r.u32v(vc) || !r.canReadCount(vc, 24u)) { setLastError("Malformed SAC1 cell pos"); return 0u; }
                 wc.positions.resize(static_cast<size_t>(vc) * 3u);
                 for (size_t k = 0; k < wc.positions.size(); ++k) {
                     if (!r.f64v(wc.positions[k])) { setLastError("Truncated SAC1 cell pos"); return 0u; }
                 }
-                if (!r.u32v(ic) || ic > 2000000u) { setLastError("Malformed SAC1 cell idx"); return 0u; }
+                if (!r.u32v(ic) || !r.canReadCount(ic, 4u)) { setLastError("Malformed SAC1 cell idx"); return 0u; }
                 wc.indices.resize(ic);
                 for (uint32_t k = 0; k < ic; ++k) {
                     if (!r.u32v(wc.indices[k])) { setLastError("Truncated SAC1 cell idx"); return 0u; }
                 }
-                if (!r.u32v(bc) || bc > 500000u) { setLastError("Malformed SAC1 cell boundary"); return 0u; }
+                if (!r.u32v(bc) || !r.canReadCount(bc, 8u)) { setLastError("Malformed SAC1 cell boundary"); return 0u; }
                 wc.boundary.resize(bc);
                 for (uint32_t k = 0; k < bc; ++k) {
                     if (!r.str(wc.boundary[k].first) || !r.u32v(wc.boundary[k].second)) {
@@ -7074,10 +6085,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_delete_elements(const uint8_t* inPt
     frame::spline_authoring::DeleteElementsInput req{};
     req.dissolveDegree2 = (flags & 1u) != 0u;
     uint32_t vc = 0u, sc = 0u;
-    if (!r.u32v(vc) || vc > 2000000u) { setLastError("Malformed SDL1 vertices"); return 0u; }
+    if (!r.u32v(vc) || !r.canReadCount(vc, 4u)) { setLastError("Malformed SDL1 vertices"); return 0u; }
     req.vertices.resize(vc);
     for (uint32_t i = 0; i < vc; ++i) if (!r.str(req.vertices[i])) { setLastError("Truncated SDL1 vertices"); return 0u; }
-    if (!r.u32v(sc) || sc > 2000000u) { setLastError("Malformed SDL1 segments"); return 0u; }
+    if (!r.u32v(sc) || !r.canReadCount(sc, 4u)) { setLastError("Malformed SDL1 segments"); return 0u; }
     req.segments.resize(sc);
     for (uint32_t i = 0; i < sc; ++i) if (!r.str(req.segments[i])) { setLastError("Truncated SDL1 segments"); return 0u; }
 
@@ -7146,7 +6157,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_set_soft(const uint8_t* inPtr, uint
         anchor.isStart = (side == 0u);
     }
     uint32_t vc = 0u;
-    if (!r.u32v(vc) || vc > 2000000u) { setLastError("Malformed SSF1 vertices"); return 0u; }
+    if (!r.u32v(vc) || !r.canReadCount(vc, 4u)) { setLastError("Malformed SSF1 vertices"); return 0u; }
     std::vector<std::string> vids(vc);
     for (uint32_t i = 0; i < vc; ++i) if (!r.str(vids[i])) { setLastError("Truncated SSF1 vertices"); return 0u; }
     frame::SplineCageData cage;
@@ -7167,7 +6178,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_set_sequence(const uint8_t* inPtr, 
     WireBufReader r{inPtr, inLen, 0u};
     if (!r.tag("SSQ1")) { setLastError("Malformed SSQ1 header"); return 0u; }
     uint32_t sc = 0u;
-    if (!r.u32v(sc) || sc > 2000000u) { setLastError("Malformed SSQ1 segments"); return 0u; }
+    if (!r.u32v(sc) || !r.canReadCount(sc, 4u)) { setLastError("Malformed SSQ1 segments"); return 0u; }
     std::vector<std::string> sids(sc);
     for (uint32_t i = 0; i < sc; ++i) if (!r.str(sids[i])) { setLastError("Truncated SSQ1 segments"); return 0u; }
     frame::SplineCageData cage;
@@ -7254,7 +6265,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_validate(const uint8_t* inPtr, uint
     frame::spline_authoring::RawValidationCage raw{};
     if (!r.tag("SVL1") || !r.f64v(raw.approxAngle)) { setLastError("Malformed SVL1 header"); return 0u; }
     uint32_t vc = 0u, fc = 0u, sc = 0u, qc = 0u;
-    if (!r.u32v(vc) || vc > 2000000u) { setLastError("Malformed SVL1 vertices"); return 0u; }
+    if (!r.u32v(vc) || !r.canReadCount(vc, 29u)) { setLastError("Malformed SVL1 vertices"); return 0u; }
     raw.vertices.resize(vc);
     for (uint32_t i = 0; i < vc; ++i) {
         uint8_t vf = 0u;
@@ -7265,14 +6276,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_validate(const uint8_t* inPtr, uint
         }
         raw.vertices[i].validFinite = (vf != 0u);
     }
-    if (!r.u32v(fc) || fc > 2000000u) { setLastError("Malformed SVL1 freeHandles"); return 0u; }
+    if (!r.u32v(fc) || !r.canReadCount(fc, 5u)) { setLastError("Malformed SVL1 freeHandles"); return 0u; }
     raw.freeHandles.resize(fc);
     for (uint32_t i = 0; i < fc; ++i) {
         uint8_t vf = 0u;
         if (!r.str(raw.freeHandles[i].vertexId) || !r.u8v(vf)) { setLastError("Truncated SVL1 freeHandle"); return 0u; }
         raw.freeHandles[i].valid = (vf != 0u);
     }
-    if (!r.u32v(sc) || sc > 2000000u) { setLastError("Malformed SVL1 segments"); return 0u; }
+    if (!r.u32v(sc) || !r.canReadCount(sc, 61u)) { setLastError("Malformed SVL1 segments"); return 0u; }
     raw.segments.resize(sc);
     for (uint32_t i = 0; i < sc; ++i) {
         auto& s = raw.segments[i];
@@ -7288,13 +6299,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_validate(const uint8_t* inPtr, uint
         s.hasApproxAngle = (fl & 4u) != 0u;
         if (s.hasApproxAngle && !r.f64v(s.approxAngle)) { setLastError("Truncated SVL1 seg angle"); return 0u; }
     }
-    if (!r.u32v(qc) || qc > 2000000u) { setLastError("Malformed SVL1 sequences"); return 0u; }
+    if (!r.u32v(qc) || !r.canReadCount(qc, 13u)) { setLastError("Malformed SVL1 sequences"); return 0u; }
     raw.sequences.resize(qc);
     for (uint32_t i = 0; i < qc; ++i) {
         auto& q = raw.sequences[i];
         uint8_t fl = 0u;
         uint32_t sl = 0u;
-        if (!r.str(q.id) || !r.u8v(fl) || !r.str(q.first) || !r.u32v(sl) || sl > 4000000u) {
+        if (!r.str(q.id) || !r.u8v(fl) || !r.str(q.first) || !r.u32v(sl) || !r.canReadCount(sl, 4u)) {
             setLastError("Truncated SVL1 sequence");
             return 0u;
         }
@@ -7325,41 +6336,55 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_validate(const uint8_t* inPtr, uint
 
 namespace {
 
-bool readClearanceMeshSet(WireBufReader& r, std::vector<frame::clearance::ClearanceMesh>& out) {
+bool readClearanceMeshSet(WireBufReader& r, std::vector<frame::clearance::ClearanceMesh>& out,
+                          frame::ExpansionBudget& budget) {
     uint32_t count = 0u;
-    if (!r.u32v(count) || count > 200000u) return false;
+    if (!r.u32v(count) || !r.canReadCount(count, 4 * sizeof(uint32_t) + 17 * sizeof(double))) return false;
+    struct Source { const uint8_t *pos, *idx; uint32_t vertices, indices; };
+    std::vector<Source> sources;
+    if (!budget.take(uint64_t(count) * (sizeof(Source) + sizeof(frame::clearance::ClearanceMesh)))) return false;
+    if (count > 1) sources.reserve(count);
     out.clear();
     out.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
         std::string id, occId;
-        frame::Mat4d world = frame::Mat4d::identity();
-        double coordScale = 1.0;
-        uint32_t vCount = 0u, iCount = 0u;
+        frame::Mat4d world{};
+        double coordScale;
+        Source src{};
         if (!r.str(id) || !r.str(occId) || !r.f64v(coordScale)) return false;
-        for (int k = 0; k < 16; ++k) if (!r.f64v(world.m[k])) return false;
-        if (!r.u32v(vCount) || vCount > 20000000u) return false;
-        const size_t posBytes = static_cast<size_t>(vCount) * 3u * sizeof(float);
-        if (!r.need(posBytes)) return false;
-        std::vector<float> pos(static_cast<size_t>(vCount) * 3u);
-        if (posBytes > 0u) std::memcpy(pos.data(), r.ptr + r.pos, posBytes);
-        r.pos += posBytes;
-
-        if (!r.u32v(iCount) || iCount > 60000000u) return false;
-        const size_t idxBytes = static_cast<size_t>(iCount) * sizeof(uint32_t);
-        if (!r.need(idxBytes)) return false;
-        std::vector<uint32_t> idx(iCount);
-        if (idxBytes > 0u) std::memcpy(idx.data(), r.ptr + r.pos, idxBytes);
-        r.pos += idxBytes;
-
+        for (double& v : world.m) if (!r.f64v(v)) return false;
+        if (!r.u32v(src.vertices)) return false;
+        // UINT32_MAX positions cannot fit in a WASM packet. That marker and
+        // an earlier ordinal borrow the same untransformed source blocks.
+        if (src.vertices == UINT32_MAX) {
+            uint32_t prev;
+            if (!r.u32v(prev) || prev >= sources.size()) return false;
+            src = sources[prev];
+        } else {
+            if (!r.canReadCount(src.vertices, 3 * sizeof(float))) return false;
+            src.pos = r.ptr + r.pos;
+            r.pos += size_t(src.vertices) * 3 * sizeof(float);
+            if (!r.u32v(src.indices) || !r.canReadCount(src.indices, sizeof(uint32_t))) return false;
+            src.idx = r.ptr + r.pos;
+            r.pos += size_t(src.indices) * sizeof(uint32_t);
+        }
+        if (!budget.take(uint64_t(src.vertices) * sizeof(frame::Vec3d))) return false;
+        if (count > 1) sources.push_back(src);
         out.push_back(frame::clearance::buildClearanceMesh(
-            std::move(id), std::move(occId), pos.data(), vCount, idx.data(), iCount, world, coordScale));
+            std::move(id), std::move(occId), src.pos, src.vertices, src.idx, src.indices, world, coordScale, true));
     }
     return true;
 }
 
+bool readClearanceParts(WireBufReader& r, std::vector<frame::clearance::ClearanceMesh>& a,
+                        std::vector<frame::clearance::ClearanceMesh>& b) {
+    frame::ExpansionBudget budget{frame::ExpansionBudget::available()};
+    return budget.take(r.len) && readClearanceMeshSet(r, a, budget) && readClearanceMeshSet(r, b, budget);
+}
+
 bool readStringSet(WireBufReader& r, std::unordered_set<std::string>& out) {
     uint32_t n = 0u;
-    if (!r.u32v(n) || n > 1000000u) return false;
+    if (!r.u32v(n) || !r.canReadCount(n, sizeof(uint32_t))) return false;
     out.clear();
     out.reserve(n);
     for (uint32_t i = 0; i < n; ++i) {
@@ -7408,6 +6433,83 @@ void writeCageCellsOnly(WireBufWriter& w, const frame::SplineCageData& c) {
 
 } // namespace
 
+// Preserve the compact count fields unless one actually exceeds 32 bits.
+// Each operand needs at least 152 bytes in a 32-bit packet, so even the
+// largest possible product fits exactly in the extended Float64 fields.
+struct ClearanceCounts {
+    uint64_t checked, excluded;
+    uint8_t flag() const { return (checked | excluded) > UINT32_MAX ? 0x80u : 0u; }
+    void write(WireBufWriter& w) const {
+        if (flag()) { w.f64v(static_cast<double>(checked)); w.f64v(static_cast<double>(excluded)); }
+        else { w.u32v(static_cast<uint32_t>(checked)); w.u32v(static_cast<uint32_t>(excluded)); }
+    }
+};
+
+static void writeNearest(WireBufWriter& w, const frame::clearance::ClosestPointsResult& res,
+                         uint64_t checked, uint64_t excluded) {
+    const ClearanceCounts counts{checked, excluded};
+    w.tag("CLCO");
+    w.u8v((res.valid ? 1u : 0u) | (res.intersecting ? 2u : 0u) | counts.flag());
+    w.f64v(res.distance);
+    writeVec3d(w, res.pointA);
+    writeVec3d(w, res.pointB);
+    w.str(res.idA);
+    w.str(res.idB);
+    w.str(res.occurrenceA);
+    w.str(res.occurrenceB);
+    w.u32v(res.triA);
+    w.u32v(res.triB);
+    counts.write(w);
+}
+
+static std::array<double, 9> projectionRow(frame::clearance::ProjectionInterval a,
+                                           frame::clearance::ProjectionInterval b) {
+    const auto p = frame::clearance::measureProjection(a, b);
+    return {a.min, a.max, b.min, b.max, p.gap, p.reverseGap, p.projectionOverlap,
+            p.signedGapMeters, p.overlap ? 1.0 : 0.0};
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_copies_v1(frame::clearance::ProjectionCopy* rows, uint32_t count) {
+    static_assert(sizeof(*rows) == 40);
+    return count && rows && readableRange(rows, count, sizeof(*rows), alignof(frame::clearance::ProjectionCopy)) &&
+           frame::clearance::selectProjectionCopies({rows, count});
+}
+
+// Three inputs prepare the GPU reduction frame. Four finish its two intervals.
+FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_projection_v1(double* values, uint32_t count) {
+    if (!values || (count != 3 && count != 4) ||
+        !readableRange(values, 16, sizeof(double), alignof(double))) return 0;
+    if (count == 3) {
+        frame::Vec3d axis{values[0], values[1], values[2]};
+        if (!frame::clearance::normalizeDirection(axis)) return 0;
+        const auto matrix = frame::clearance::projectionFrame(axis);
+        std::copy_n(matrix.m, 16, values);
+        return 16;
+    }
+    const frame::clearance::ProjectionInterval a{values[0], values[1]}, b{values[2], values[3]};
+    if (a.empty() || b.empty()) return 0;
+    const auto row = projectionRow(a, b);
+    std::copy(row.begin(), row.end(), values);
+    return 9;
+}
+
+// An editor query can reuse the transformed coordinates already in the
+// clearance sets. Standalone packets and their result layouts stay unchanged.
+static bool appendProjection(WireBufReader& r, WireBufWriter& w,
+                             const std::vector<frame::clearance::ClearanceMesh>& a,
+                             const std::vector<frame::clearance::ClearanceMesh>& b) {
+    if (!r.tag("CLP1")) return true;
+    frame::Vec3d unit;
+    frame::clearance::ProjectionInterval from, to;
+    if (!readVec3d(r, unit) || !std::isfinite(unit.x) || !std::isfinite(unit.y) || !std::isfinite(unit.z) ||
+        !r.f64v(from.min) || !r.f64v(from.max) || !r.f64v(to.min) || !r.f64v(to.max) || r.pos != r.len) return false;
+    for (const auto& mesh : a) from.project(mesh.vertices, unit);
+    for (const auto& mesh : b) to.project(mesh.vertices, unit);
+    if (from.empty() || to.empty()) return false;
+    for (double value : projectionRow(from, to)) w.f64v(value);
+    return true;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_closest(const uint8_t* inPtr, uint32_t inLen) {
     setLastError("");
     if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
@@ -7420,31 +6522,19 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_closest(const uint8_t* inPtr, ui
     std::vector<frame::clearance::ClearanceMesh> setA, setB;
     std::unordered_set<std::string> excludedIds, excludedPairs;
     if (!readVec3d(r, shiftA) ||
-        !readClearanceMeshSet(r, setA) ||
-        !readClearanceMeshSet(r, setB) ||
+        !readClearanceParts(r, setA, setB) ||
         !readStringSet(r, excludedIds) ||
         !readStringSet(r, excludedPairs)) {
         setLastError("Malformed CLC1 payload");
         return 0u;
     }
-    uint32_t checked = 0u, excluded = 0u;
+    uint64_t checked = 0u, excluded = 0u;
     const auto res = frame::clearance::computeClosestPoints(
         setA, setB, shiftA, &excludedIds, &excludedPairs, &checked, &excluded);
 
     WireBufWriter w;
-    w.tag("CLCO");
-    w.u8v((res.valid ? 1u : 0u) | (res.intersecting ? 2u : 0u));
-    w.f64v(res.distance);
-    writeVec3d(w, res.pointA);
-    writeVec3d(w, res.pointB);
-    w.str(res.idA);
-    w.str(res.idB);
-    w.str(res.occurrenceA);
-    w.str(res.occurrenceB);
-    w.u32v(res.triA);
-    w.u32v(res.triB);
-    w.u32v(checked);
-    w.u32v(excluded);
+    writeNearest(w, res, checked, excluded);
+    if (!appendProjection(r, w, setA, setB)) { setLastError("Malformed CLP1 projection"); return 0u; }
     return storeBytesResult(std::move(w.data));
 }
 
@@ -7455,31 +6545,34 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_swept(const uint8_t* inPtr, uint
         return 0u;
     }
     WireBufReader r{inPtr, inLen, 0u};
-    if (!r.tag("CLS1")) { setLastError("Malformed CLS1 header"); return 0u; }
+    const bool combined = r.tag("CLS2");
+    if (!combined && !r.tag("CLS1")) { setLastError("Malformed CLS1 header"); return 0u; }
     frame::clearance::SweptClearanceOptions opts{};
     std::vector<frame::clearance::ClearanceMesh> movingSet, staticSet;
     if (!readVec3d(r, opts.direction) ||
         !r.f64v(opts.travelMin) || !r.f64v(opts.travelMax) ||
         !r.f64v(opts.clearanceMargin) || !r.f64v(opts.tolerance) ||
-        !readClearanceMeshSet(r, movingSet) ||
-        !readClearanceMeshSet(r, staticSet) ||
+        !readClearanceParts(r, movingSet, staticSet) ||
         !readStringSet(r, opts.excludedIds) ||
         !readStringSet(r, opts.excludedPairs)) {
         setLastError("Malformed CLS1 payload");
         return 0u;
     }
-    const auto res = frame::clearance::computeSweptClearance(movingSet, staticSet, opts);
+    frame::clearance::Nearest nearest;
+    const auto res = frame::clearance::computeSweptClearance(movingSet, staticSet, opts, combined ? &nearest : nullptr);
 
     WireBufWriter w;
+    const ClearanceCounts counts{res.pairsChecked, res.excludedPairs};
     w.tag("CLSO");
-    w.u8v((res.valid ? 1u : 0u) | (res.clear ? 2u : 0u));
-    w.u32v(res.pairsChecked);
-    w.u32v(res.excludedPairs);
+    w.u8v((res.valid ? 1u : 0u) | (res.clear ? 2u : 0u) | counts.flag());
+    counts.write(w);
     w.f64v(res.travelMin);
     w.f64v(res.travelMax);
     w.f64v(res.clearanceMargin);
     writeSweptContact(w, res.firstContact);
     writeSweptContact(w, res.minClearance);
+    if (combined) writeNearest(w, nearest.closest, nearest.checked, nearest.excluded);
+    if (!appendProjection(r, w, movingSet, staticSet)) { setLastError("Malformed CLP1 projection"); return 0u; }
     return storeBytesResult(std::move(w.data));
 }
 
@@ -7505,7 +6598,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_belt_route(const uint8_t* inPtr, uint32_t 
         return 0u;
     }
     uint32_t rCount = 0u;
-    if (!r.u32v(rCount) || rCount > 10000u) { setLastError("Malformed BLT1 roller count"); return 0u; }
+    if (!r.u32v(rCount) || !r.canReadCount(rCount, 73u)) { setLastError("Malformed BLT1 roller count"); return 0u; }
     inp.rollers.resize(rCount);
     for (uint32_t i = 0; i < rCount; ++i) {
         auto& rl = inp.rollers[i];
@@ -7520,7 +6613,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_belt_route(const uint8_t* inPtr, uint32_t 
         rl.wrapSign = ws;
     }
 
-    const auto res = frame::belt_routing::solveBeltRoute(inp);
+    auto res = frame::belt_routing::solveBeltRoute(inp);
     frame::SplineCageData cage{};
     bool hasCage = false;
     if (res.ok && buildMode == 1u) {
@@ -7529,6 +6622,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_belt_route(const uint8_t* inPtr, uint32_t 
         hasCage = frame::belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
     }
 
+    if (res.ok && buildMode && !hasCage) {
+        res.ok = false;
+        res.error = "Belt geometry is degenerate or exceeds expansion storage";
+    }
     WireBufWriter w;
     w.tag("BLTO");
     w.u8v((res.ok ? 1u : 0u) | (res.closed ? 2u : 0u) | (hasCage ? 4u : 0u));
@@ -7600,7 +6697,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit(const uint8_t* inPtr, uint32_t
     if (!readCage(r, inp.sheetCage)) { setLastError("Malformed STK1 sheet cage"); return 0u; }
 
     uint32_t cCount = 0u;
-    if (!r.u32v(cCount) || cCount > 100000u || !r.canReadCount(cCount, 160u)) { setLastError("Malformed STK1 contour count"); return 0u; }
+    if (!r.u32v(cCount) || !r.canReadCount(cCount, 160u)) { setLastError("Malformed STK1 contour count"); return 0u; }
     inp.contours.resize(cCount);
     for (uint32_t i = 0; i < cCount; ++i) {
         auto& ci = inp.contours[i];

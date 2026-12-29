@@ -1,6 +1,9 @@
 #pragma once
 
 #include "core/math.hpp"
+#include "core/expansion_budget.hpp"
+
+#include <bit>
 
 #include <algorithm>
 #include <cmath>
@@ -8,20 +11,51 @@
 
 namespace frame {
 
-inline constexpr u32 kFastPatchMaxSubdiv = 256u;
-inline constexpr u64 kFastPatchMaxQuads = 2000000ull;
-
-inline u32 clampSplinePatchSubdiv(u32 requested, size_t cells) {
-    const u64 perCell = kFastPatchMaxQuads / std::max<size_t>(cells, 1);
-    const u32 cap = static_cast<u32>(std::sqrt(static_cast<f64>(perCell)));
-    return std::clamp(requested, 1u, std::max(1u, std::min(cap, kFastPatchMaxSubdiv)));
-}
-
 namespace patch_lod {
 
-inline u32 organic(u32 requested, size_t cells, f64 scale) {
-    const u32 full = clampSplinePatchSubdiv(requested ? requested : 6u, cells);
-    return std::max(1u, static_cast<u32>(std::round(full * std::clamp(scale, 0.0, 1.0))));
+struct Resources {
+    u64 host = ExpansionBudget::available();
+    u64 device = UINT64_MAX;
+    u64 binding = UINT64_MAX;
+};
+inline Resources (*queryResources)() = nullptr;
+inline Resources resources() { return queryResources ? queryResources() : Resources{}; }
+
+// A single regular cell must fit six index words per quad in a u32 stream.
+inline constexpr u32 maxPackedSubdivision = 26754;
+static_assert(6ull * maxPackedSubdivision * maxPackedSubdivision <= UINT32_MAX &&
+              6ull * (maxPackedSubdivision + 1) * (maxPackedSubdivision + 1) > UINT32_MAX);
+inline bool validSubdivision(f64 n) {
+    return n >= 1 && n <= maxPackedSubdivision && n == std::floor(n);
+}
+
+// Check the full-resolution plan even when the current view shows a cheaper tier.
+// A quad has six index words. Each alias has a four-word evaluation task.
+// Include the wire-key table and temporary topology hash at their power-of-two sizes.
+inline bool organicFits(u32 n, u64 cells, u64 edges, u64 vertices, bool uv,
+                        Resources limits = resources(), bool wire = true) {
+    const u64 side = n;
+    if (!n || cells > UINT32_MAX || edges > UINT32_MAX || vertices > UINT32_MAX ||
+        side * side > UINT32_MAX / 6 / std::max<u64>(cells, 1) ||
+        side * edges > (UINT32_MAX - vertices) / 2) return false;
+    const u64 q = cells * side * side, corners = 6 * q, boundary = side * edges;
+    const u64 aliases = cells * (side + 1) * (side + 1);
+    if (aliases > UINT32_MAX / 4) return false;
+    const u64 tasks = 16 * aliases, indices = 4 * corners, tex = uv ? 2 * indices : 0;
+    const u64 lines = 4 * (corners + boundary), wireKeys = 8 * std::bit_ceil(corners + boundary);
+    const u64 hash = 4 * std::bit_ceil(corners * 3 / 2);
+    const u64 cage = vertices * 32 + edges * 128 + boundary * 96 + cells * 128;
+    const u64 base = cage + tasks + 2 * indices + tex;
+    const u64 host = base + (wire ? lines + 8 * q + wireKeys : 2 * indices + 32 * aliases);
+    // Positions, alias normals, wire, adjacency, next/head, degree and second corner.
+    const u64 device = base + 24 * aliases + lines + 8 * q + 4 * indices + hash;
+    return host <= limits.host && device <= limits.device &&
+           std::max({tasks, indices, lines, tex, hash, 32 * boundary}) <= limits.binding;
+}
+
+inline u32 organic(u32 requested, f64 scale) {
+    const u32 full = requested ? requested : 6u;
+    return scale > 0 && scale < 1 ? std::max(1u, static_cast<u32>(std::round(full * scale))) : full;
 }
 
 // Full-detail measurements survive lower-detail tessellations. No camera data is serialized.

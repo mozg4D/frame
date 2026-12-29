@@ -39,18 +39,13 @@ async function start(call,seed,focus,label){
   return inspect(call,seed,[0,1],label+' pending',{focus});
 }
 
-async function limit(action){
-  await assert.rejects(action,{code:'LIMIT_EXCEEDED'});
-}
-
-// Unlike empty or stale requests, this one has valid input and a real source.
-// A ledger refusal must not choose the source over the existing witness.
+// An unknown owner must preserve the pending selection and Redo.
 export async function authorDuplicateRefusal(web,desktop){
   const seed=ledgerSeed(0),results=[];
   for(const [host,call] of pair(web,desktop)){
     const label='G21-01-full '+host,focus=witness;
     const pending=await start(call,seed,focus,label);
-    await limit(()=>call(duplicate.name,duplicate.args));
+    await assert.rejects(call(duplicate.name,{ids:[source,guid(900000)]}),{code:'NOT_FOUND'});
     assert.deepEqual(await inspect(call,seed,[0,1],label+' refused',{focus}),pending);
     await history(call,'redo');
     await inspect(call,seed,[1,0],label+' replay',{focus,renamed:true});
@@ -106,19 +101,15 @@ async function dormant(call,seed,label){
   };
   await checkCopy();
   await history(call,'undo');
-  const pending=await inspect(call,seed,[0,1],label+' hidden');
-  await limit(()=>call(duplicate.name,duplicate.args));
-  assert.deepEqual(await inspect(call,seed,[0,1],label+' second copy'),pending);
-  await limit(()=>replace(call,'scene',full.records,pending));
-  assert.deepEqual(await inspect(call,seed,[0,1],label+' root refusal'),pending);
+  await inspect(call,seed,[0,1],label+' hidden');
   const file=await save(call);
   await history(call,'redo');
   await checkCopy();
   await history(call,'undo');
   await history(call,'clear');
   const cleared=await inspect(call,seed,[0,0],label+' clear');
-  await limit(()=>replace(call,'scene',full.records,cleared));
-  assert.deepEqual(await inspect(call,seed,[0,0],label+' still reserved'),cleared);
+  await replace(call,'scene',full.records,cleared);
+  await inspect(call,seed,[1,0],label+' independent root',{root:full});
   return file;
 }
 
@@ -153,9 +144,9 @@ export async function authorLedgerInterchange(web,desktop){
 const missing={name:'scene.update',args:{id:'f'.repeat(32),name:'Missing'}};
 const renameSource=name=>({name:'scene.update',args:{id:source,name}});
 const grouped={
-  double:[2,[duplicate,duplicate,duplicate],'LIMIT_EXCEEDED'],
+  double:[2,[duplicate,duplicate,duplicate,missing],'NOT_FOUND'],
   remove:[1,[duplicate,{name:'scene.delete',args:{ids:[source]}},missing],'NOT_FOUND'],
-  later:[1,[renameSource('Transient'),duplicate,duplicate],'LIMIT_EXCEEDED']
+  later:[1,[renameSource('Transient'),duplicate,duplicate,missing],'NOT_FOUND']
 };
 async function rejectedGroup(call,commands,code,label){
   const reply=await call('api.batch',{atomic:true,commands});
@@ -211,13 +202,9 @@ async function retained(call,seed,both,label){
   const count=both?2:1,prior=await copied(call,seed,count,label);
   await history(call,'undo');
   await inspect(call,seed,[0,1],label+' dormant');
-  // The first provisional copy fits alongside the dormant owner. The
-  // second cannot fit. The failed transaction must not remove either the
-  // old owner or its reservation, even while it is absent from the scene.
-  if(!both)await rejectedGroup(call,[duplicate,duplicate],'LIMIT_EXCEEDED',label);
-  const pending=await inspect(call,seed,[0,1],label+' before replay');
-  await limit(()=>replace(call,'scene',claims(both?1:2),pending));
-  assert.deepEqual(await inspect(call,seed,[0,1],label+' still held'),pending);
+  // Rolling back more copies must retain the dormant owner's identity.
+  if(!both)await rejectedGroup(call,[duplicate,duplicate,missing],'NOT_FOUND',label);
+  await inspect(call,seed,[0,1],label+' before replay');
   await history(call,'redo');
   assert.deepEqual(await copied(call,seed,count,label),prior,label+' same owners');
   await history(call,'undo');
@@ -252,8 +239,7 @@ export async function authorDuplicateGroups(web,desktop,modes=[...Object.keys(gr
   return results;
 }
 
-// Keep 500 small edits separate from the ledger fixtures. The Web history
-// tier can be 150, 300 or 500 steps. EXE supports 500 steps.
+// A long journal must preserve the complete inverse of an interrupted edit.
 export async function authorFullHistoryRollback(web,desktop){
   const results=[];
   const {original,edited,added}=budgetInput(budgetCases.find(c=>c.id==='G21-01-wire-over'));
@@ -261,35 +247,33 @@ export async function authorFullHistoryRollback(web,desktop){
     const label='G21-01-full-history '+host;
     await call('scene.open',await authorFile({root:original,groups:[{hash:source,name:'Source',authorData:data(source)}]}));
     await call('scene.select',{ids:[source]});
-    // The large envelope leaves no room for a new retired ID. Once the
-    // step owning it expires, only the small state needs to be reversible.
     await replace(call,'scene',edited.records);
     const add=()=>replace(call,'scene',added.records);
-    await limit(add);
-    const commands=Array.from({length:500},(_,i)=>renameSource('Step '+(i+1)));
+    const initial=(await history(call,'status')).undoDepth;
+    const commands=Array.from({length:503},(_,i)=>renameSource('Step '+(i+1)));
     const fill=await call('api.batch',{commands});
-    assert.equal(fill.completed,500,label);
+    assert.equal(fill.completed,commands.length,label);
     const {undoDepth:n}=await history(call,'status');
-    assert.ok((host==='Web'?[150,300,500]:[500]).includes(n),label+' retained steps');
+    assert.equal(n,initial+commands.length,label+' retained steps');
     const check=async(step,depth)=>{
       await checkDocument(call,{rows:[[source,'Step '+step,null]],selected:[source],depth},label);
       await checkAuthor(call,source,data(source),label);
     };
-    await check(500,[n,0]);
+    await check(commands.length,[n,0]);
     await checkAuthor(call,'scene',edited,label+' smaller state');
     await rejectedGroup(call,[renameSource('Transient'),duplicate,missing],'NOT_FOUND',label);
-    await check(500,[n,0]);
+    await check(commands.length,[n,0]);
     await history(call,'undo');
-    await check(499,[n-1,1]);
+    await check(commands.length-1,[n-1,1]);
     await history(call,'redo');
-    await check(500,[n,0]);
+    await check(commands.length,[n,0]);
     await add();
     await history(call,'undo');
     const retired=[...edited.retired,added.records.at(-1).id];
-    const pending=await checkAuthor(call,'scene',{...edited,retired},label+' inverse after eviction');
+    const pending=await checkAuthor(call,'scene',{...edited,retired},label+' inverse with a long history');
     await conflict(()=>replace(call,'scene',added.records,pending));
     await history(call,'redo');
-    await checkAuthor(call,'scene',{...added,revision:edited.revision+1},label+' replay after eviction');
+    await checkAuthor(call,'scene',{...added,revision:edited.revision+1},label+' replay with a long history');
     results.push({host,n});
     await call('scene.new');
     console.log('PASS',label,n);
@@ -338,7 +322,7 @@ export async function authorBrowserCopy(web,page){
     await history(web,'undo');
     const rows=seed.groups.map(o=>[o.hash,o.name,o.parent??null]);
     const original={rows,selected:[witness],depth:[0,1]};
-    const label='G21-01-Browser-'+(pointer?'drag-':'')+(full?'refuse':'copy');
+    const label='G21-01-Browser-'+(pointer?'drag-':'')+(full?'large':'copy');
     await checkDocument(web,original,label);
     const status=pointer?await dragCopy(page,full):await page.evaluate(async ([source,target])=>{
       try{
@@ -346,27 +330,20 @@ export async function authorBrowserCopy(web,page){
         return 'ok';
       }catch(e){return e.code||e.message;}
     },[source,witness]);
-    if(full){
-      assert.equal(status,pointer?'Author identity reservation document limit':'LIMIT_EXCEEDED');
-      await checkDocument(web,original,label+' unchanged');
-      await history(web,'redo');
-      rows[0][1]='Pending';
-      await checkDocument(web,{...original,depth:[1,0]},label+' replay');
-    }else{
-      assert.equal(status,'ok');
-      const {objects}=await web('scene.inspect');
-      const [copy,child]=objects.slice(1,3).map(o=>o.hash);
-      assert.ok(!rows.some(r=>r[0]===copy||r[0]===child)&&copy!==child);
-      const copied={rows:[rows[0],[copy,'Source',witness],[child,'Child',copy],...rows.slice(1)],
-        selected:[copy],depth:[1,0]};
-      await checkDocument(web,copied,label+' target and order');
-      await checkAuthor(web,copy,data(copy),label+' remap');
-      await history(web,'undo');
-      await checkDocument(web,original,label+' undo');
-      await history(web,'redo');
-      await checkDocument(web,copied,label+' redo');
-      await checkAuthor(web,copy,data(copy),label+' replay remap');
-    }
+    assert.equal(status,'ok');
+    const {objects}=await web('scene.inspect');
+    const [copy,child]=objects.slice(1,3).map(o=>o.hash);
+    assert.ok(!rows.some(r=>r[0]===copy||!full&&r[0]===child)&&copy!==child);
+    const children=full?[]:[[child,'Child',copy]];
+    const copied={rows:[rows[0],[copy,'Source',witness],...children,...rows.slice(1)],
+      selected:[copy],depth:[1,0]};
+    await checkDocument(web,copied,label+' target and order');
+    await checkAuthor(web,copy,data(copy),label+' remap');
+    await history(web,'undo');
+    await checkDocument(web,original,label+' undo');
+    await history(web,'redo');
+    await checkDocument(web,copied,label+' redo');
+    await checkAuthor(web,copy,data(copy),label+' replay remap');
     results.push({label,status});
     console.log('PASS',label);
   }

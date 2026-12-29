@@ -4,18 +4,15 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
+#include "geometry/unite_kernel.hpp"
 
 #include <span>
 #include <vector>
 
-namespace frame::unite_kernel {
-struct Volume;
-} // namespace frame::unite_kernel
-
 namespace frame::cad {
 
 struct UniteParams {
-    u32  resolution = 512;   // Cells along longest bounding dimension (8..2048, matches PWA Unite)
+    u32  resolution = 512;   // Cells along the longest bounding dimension
     f64  smoothingMm = 0.0;  // Authored radius in millimetres, also used by the filter
     u32  optimize   = 0;     // 0..100% adaptive contour & region/QEM optimization
     bool fast       = true;  // Fast preview vs Quality refinement + SDF relaxation

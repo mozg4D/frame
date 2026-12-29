@@ -16,10 +16,11 @@ def scan_sources():
     index = json.loads(subprocess.check_output(['node', 'tools/index-map.mjs', '--json']))
     paths = subprocess.check_output(['git', 'ls-files', '-co', '--exclude-standard', '-z',
                                      'native/src', 'native/wasm', 'native/shaders', 'plugins',
-                                     'tools/file-*.mjs', 'index.html', 'frame-sw.js', 'native/CMakeLists.txt']).decode().split('\0')
+                                     'tools/file-*.mjs', 'index.html', 'frame-sw.js', 'native/CMakeLists.txt',
+                                     'native/cmake/pack_programs.py']).decode().split('\0')
     sources = {p: read(p) for p in sorted(set(paths)) if p and '/tests/' not in p and
                (Path(p).name == 'CMakeLists.txt' or Path(p).suffix in
-                {'.cpp', '.h', '.hpp', '.slang', '.js', '.mjs', '.html', '.json', '.cmake'})}
+                {'.cpp', '.h', '.hpp', '.slang', '.js', '.mjs', '.html', '.json', '.cmake', '.py'})}
     html = sources['index.html']
     lines = html.split('\n')
     for b in index['blocks']:
@@ -43,7 +44,10 @@ def scan_sources():
             scan.parse(path, Path(path).stem, source, lang='cpp')
         if path.endswith('/scene_control_host.cpp'):
             # C++ splits the runtime at raw-string boundaries, sometimes mid-line.
-            shell = re.sub(r'\)FRAME_SC_\w+",\nR"FRAME_SC_\w+\(', '\n', source)
+            # Shared program bodies are already indexed in the main HTML script.
+            glue = r'\)FRAME_SC_2"\n};\n#include "frame_programs.inc"\nstatic constexpr std::string_view kShellEnd\[\] = {\nR"FRAME_SC_3\('
+            shell = re.sub(glue, lambda m: '\n' * m[0].count('\n'), source)
+            shell = re.sub(r'\)FRAME_SC_\w+",\nR"FRAME_SC_\w+\(', '\n', shell)
             for match in re.finditer(r'<script>(.*?)</script>', shell, re.S):
                 scan.parse(path, 'WebView2', match[1], 1 + shell.count('\n', 0, match.start()))
     for fragment in scan.embedded:

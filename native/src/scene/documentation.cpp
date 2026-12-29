@@ -17,8 +17,8 @@ Edit replacement(Text current, u32 start, u32 end, Text expected, size_t inserte
     return Edit::Ok;
 }
 
-Search search(Text current, Text query) {
-    Search result;
+std::vector<u32> search(Text current, Text query) {
+    std::vector<u32> result;
     if (query.empty() || query.size() > current.size()) return result;
     // Linear even for a long run of identical characters followed by a mismatch.
     std::vector<u32> prefix(query.size());
@@ -31,11 +31,7 @@ Search search(Text current, Text query) {
     for (u32 i = 0; i < current.size(); ++i) {
         matched = advance(matched, current[i]);
         if (matched != query.size()) continue;
-        if (result.starts.size() == 1000u) {
-            result.truncated = true;
-            break;
-        }
-        result.starts.push_back(i + 1 - matched);
+        result.push_back(i + 1 - matched);
         matched = 0;
     }
     return result;
@@ -46,12 +42,12 @@ static std::vector<Reference> referencesIn(View text) {
     std::vector<Reference> out;
     constexpr std::string_view label = "object:";
     const auto space = [](auto c) { return c == ' ' || c == '\t'; };
-    u32 line = 0;
-    for (u32 pos = 0; pos < text.size();) {
+    size_t line = 0;
+    for (size_t pos = 0; pos < text.size();) {
         ++line;
-        u32 begin = pos;
+        size_t begin = pos;
         while (pos < text.size() && text[pos] != '\n') ++pos;
-        u32 end = pos++;
+        size_t end = pos++;
         if (begin < end && text[end - 1] == '\r') --end;
         while (begin < end && space(text[begin])) ++begin;
         if (end - begin < label.size() ||
@@ -88,7 +84,8 @@ Append admission(size_t currentUnits, size_t incomingUnits) {
     if (incomingUnits > limit || currentUnits > limit) return Append::Reject;
     if (!incomingUnits) return Append::Skip;
     if (!currentUnits) return Append::First;
-    return currentUnits + divider.size() + incomingUnits <= limit ? Append::Join : Append::Reject;
+    return divider.size() <= limit - currentUnits && incomingUnits <= limit - currentUnits - divider.size()
+        ? Append::Join : Append::Reject;
 }
 
 } // namespace frame::doc

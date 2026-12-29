@@ -12,7 +12,7 @@ struct RadianceImage {
     bool bottomUp;
 };
 
-std::optional<RadianceImage> inspectRadiance(std::span<const u8> bytes, u32 maxWidth, u32 maxHeight);
+std::optional<RadianceImage> inspectRadiance(std::span<const u8> bytes, u32 maxWidth = UINT32_MAX, u32 maxHeight = UINT32_MAX);
 bool decodeRadiance(const RadianceImage& image, std::span<f32> rgba, u32 width, u32 height, f32 ceiling);
 
 } // namespace frame::io

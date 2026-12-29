@@ -1388,12 +1388,14 @@ f64 SurfacePatch::mapArcToBez(u32 k, f64 u) const {
 
 void SurfacePatch::quadRibbonInto(u32 sideA, u32 sideB, bool flipAxis, f64 p, f64 rib[12]) const {
     const f64 s = flipAxis ? (1.0 - c01(p)) : c01(p);
-    bezInto(edges[sideA], s, rib);
-    bezInto(edges[sideB], 1.0 - s, rib + 3);
+    const f64 tA0 = fastPatch ? mapArcToBez(sideA, s) : s;
+    const f64 tB0 = fastPatch ? mapArcToBez(sideB, 1.0 - s) : 1.0 - s;
+    bezInto(edges[sideA], tA0, rib);
+    bezInto(edges[sideB], tB0, rib + 3);
     const f64 cx = rib[3] - rib[0], cy = rib[4] - rib[1], cz = rib[5] - rib[2];
     f64 fA[10], fB[10];
-    sides[sideA].crossField.evalDirInto(s, fA);
-    sides[sideB].crossField.evalDirInto(1.0 - s, fB);
+    sides[sideA].crossField.evalDirInto(tA0, fA);
+    sides[sideB].crossField.evalDirInto(tB0, fB);
     const auto& tA = quadTaus[sideA];
     const auto& tB = quadTaus[sideB];
     const f64 mA = (tA[0] + fA[9] * (tA[1] - tA[0])) * idealSpeedScalar(cx, cy, cz, fA[0], fA[1], fA[2]);
@@ -1495,6 +1497,7 @@ bool SurfacePatch::make(const std::vector<CubicEdge>& rawIn,
     }
     out.n = n;
     out.interactive = options.interactive;
+    out.fastPatch = options.fastPatch;
     out.rawEdges = rawIn;
 
     for (u32 i = 0; i < n; ++i) {
@@ -1616,7 +1619,7 @@ bool SurfacePatch::make(const std::vector<CubicEdge>& rawIn,
     for (u32 i = 0; i < n; ++i) center = vadd(center, out.edges[i].cp[0]);
     center = vmul(center, 1.0 / static_cast<f64>(n));
 
-    const u32 rmfN = options.interactive ? 32u : 64u;
+    const u32 rmfN = options.fastPatch ? fast_patch::kFastRmfSteps : options.interactive ? 32u : 64u;
     if (!out.quadTranslation && !out.hasQuadRuled) {
         out.sides.resize(n);
         for (u32 k = 0; k < n; ++k) {
@@ -1774,8 +1777,8 @@ void SurfacePatch::evaluateInto(f64 u, f64 v, f64 out[3]) const {
     if (quadTranslation) {
         const Vec3d& origin = edges[0].cp[3];
         f64 a[3], b[3];
-        bezInto(edges[0], u, a);
-        bezInto(edges[1], v, b);
+        bezInto(edges[0], fastPatch ? mapArcToBez(0, u) : u, a);
+        bezInto(edges[1], fastPatch ? mapArcToBez(1, v) : v, b);
         out[0] = a[0] + b[0] - origin.x;
         out[1] = a[1] + b[1] - origin.y;
         out[2] = a[2] + b[2] - origin.z;
@@ -1788,8 +1791,8 @@ void SurfacePatch::evaluateInto(f64 u, f64 v, f64 out[3]) const {
         const f64 ym = 1.0 - y;
         const f64 sc = 3.0 * ym * ym * y * quadRuledW[1] + 3.0 * ym * y * y * quadRuledW[2] + y * y * y;
         f64 a[3], b[3];
-        bezInto(edges[base], s, a);
-        bezInto(edges[base + 2u], 1.0 - s, b);
+        bezInto(edges[base], fastPatch ? mapArcToBez(base, s) : s, a);
+        bezInto(edges[base + 2u], fastPatch ? mapArcToBez(base + 2u, 1.0 - s) : 1.0 - s, b);
         out[0] = a[0] + sc * (b[0] - a[0]);
         out[1] = a[1] + sc * (b[1] - a[1]);
         out[2] = a[2] + sc * (b[2] - a[2]);
@@ -3168,11 +3171,11 @@ bool classifySurfaceCell(const SplineCageData& cage,
                          ClassifiedQuad& out) {
     out = {};
     if (fill.loops.size() != 1u || fill.loops[0].size() != 4u) return false;
-    std::array<std::array<Vec3d, 4>, 4> edges{};
+    auto& edges = out.edges;
     for (size_t i = 0; i < 4; ++i) {
         const auto& r = fill.loops[0][i];
         std::array<Vec3d, 4> cp{};
-        if (!segmentControlPoints(cage, r.edge, cp)) return false;
+        if (!segmentControlPoints(cage, r.edge, cp)) { out = {}; return false; }
         if (r.reversed) {
             edges[i] = {cp[3], cp[2], cp[1], cp[0]};
         } else {
@@ -3180,13 +3183,21 @@ bool classifySurfaceCell(const SplineCageData& cage,
         }
     }
 
-    if (fill.planar) {
+    if (classifyQuad(out, fill.planar)) return true;
+    out = {};
+    return false;
+}
+
+bool classifyQuad(ClassifiedQuad& out, bool planar, f64 (*norm)(Vec3d)) {
+    const auto length = [norm](Vec3d p) { return norm ? norm(p) : vlen(p); };
+    const auto& edges = out.edges;
+    if (planar) {
         std::array<Vec3d, 4> dirs{};
         for (size_t i = 0; i < 4; ++i) {
             dirs[i] = vsub(edges[i][3], edges[i][0]);
             const f64 thresh = std::max(1e-30, vdot(dirs[i], dirs[i])) * 1e-10;
             for (const auto& p : edges[i]) {
-                if (vlen(vcross(vsub(p, edges[i][0]), dirs[i])) > thresh) return false;
+                if (length(vcross(vsub(p, edges[i][0]), dirs[i])) > thresh) return false;
             }
         }
         std::array<Vec3d, 4> turns{};
@@ -3194,7 +3205,7 @@ bool classifySurfaceCell(const SplineCageData& cage,
         Vec3d normal{};
         for (size_t i = 0; i < 4; ++i) {
             turns[i] = vcross(dirs[i], dirs[(i + 1) % 4]);
-            if (!hasNormal && vlen(turns[i]) > 1e-16) { normal = turns[i]; hasNormal = true; }
+            if (!hasNormal && length(turns[i]) > 1e-16) { normal = turns[i]; hasNormal = true; }
         }
         if (!hasNormal) return false;
         for (size_t i = 0; i < 4; ++i) {
@@ -3210,7 +3221,6 @@ bool classifySurfaceCell(const SplineCageData& cage,
             }
         }
         if (allStraight) {
-            out.edges = edges;
             out.mode = 1u;
             out.base = 0u;
             out.hasW = true;
@@ -3225,16 +3235,16 @@ bool classifySurfaceCell(const SplineCageData& cage,
         const auto& A = edges[i];
         const auto& B = edges[i + 2];
         const Vec3d D = vsub(B[3], A[0]);
-        const f64 scale = std::max({vlen(D), vlen(vsub(A[3], A[0])), 1e-30});
+        const f64 scale = std::max({length(D), length(vsub(A[3], A[0])), 1e-30});
         for (int k = 0; k < 4; ++k) {
-            if (vlen(vsub(vsub(B[3 - k], A[k]), D)) > scale * 1e-12) {
+            if (length(vsub(vsub(B[3 - k], A[k]), D)) > scale * 1e-12) {
                 translate = false;
                 break;
             }
         }
     }
     if (translate) {
-        if (!fill.planar) {
+        if (!planar) {
             bool ok = false;
             for (size_t i = 0; i < 2; ++i) {
                 const auto& line = edges[i];
@@ -3246,11 +3256,11 @@ bool classifySurfaceCell(const SplineCageData& cage,
                 for (const auto& p : line) {
                     const Vec3d d = vsub(p, line[0]);
                     const Vec3d proj = vmul(axis, vdot(d, axis) / l2);
-                    if (vlen(vsub(d, proj)) > sl2 * 1e-11) { col = false; break; }
+                    if (length(vsub(d, proj)) > sl2 * 1e-11) { col = false; break; }
                 }
                 if (!col) continue;
                 const auto& curve = edges[1 - i];
-                const f64 scale = std::max({vlen(vsub(curve[3], curve[0])), sl2, 1.0});
+                const f64 scale = std::max({length(vsub(curve[3], curve[0])), sl2, 1.0});
                 bool orth = true;
                 for (const auto& p : curve) {
                     if (std::abs(vdot(vsub(p, curve[0]), axis)) > scale * sl2 * 1e-11) {
@@ -3262,7 +3272,6 @@ bool classifySurfaceCell(const SplineCageData& cage,
             }
             if (!ok) return false;
         }
-        out.edges = edges;
         out.mode = 0u;
         out.base = 0u;
         out.hasW = false;
@@ -3270,9 +3279,9 @@ bool classifySurfaceCell(const SplineCageData& cage,
         return true;
     }
 
-    if (!fill.planar) return false;
+    if (!planar) return false;
 
-    auto lineW = [](const std::array<Vec3d, 4>& e, std::array<f64, 4>& w) -> bool {
+    auto lineW = [&](const std::array<Vec3d, 4>& e, std::array<f64, 4>& w) -> bool {
         const Vec3d d = vsub(e[3], e[0]);
         const f64 l2 = vdot(d, d);
         if (l2 <= 1e-24) return false;
@@ -3280,7 +3289,7 @@ bool classifySurfaceCell(const SplineCageData& cage,
         if (w[1] < -1e-12 || w[2] > 1.0 + 1e-12 || w[2] < w[1]) return false;
         const f64 tol = std::sqrt(l2) * 1e-10;
         for (int k = 0; k < 4; ++k) {
-            if (vlen(vsub(vsub(e[k], e[0]), vmul(d, w[k]))) > tol) return false;
+            if (length(vsub(vsub(e[k], e[0]), vmul(d, w[k]))) > tol) return false;
         }
         return true;
     };
@@ -3296,7 +3305,6 @@ bool classifySurfaceCell(const SplineCageData& cage,
                 if (std::abs(aW[k] - bW[k]) >= 1e-10) { match = false; break; }
             }
             if (match) {
-                out.edges = edges;
                 out.mode = 1u;
                 out.base = base;
                 out.hasW = true;

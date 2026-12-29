@@ -4,10 +4,15 @@ Only the JS discovery projection and the source audit need this build tool.
 There are no runtime files to load and no second list of command arguments.
 """
 import json
+from pathlib import Path
 import re
 
 
 def read_catalog(source):
+    if "TimelineState::maxExactFrame" in source:
+        timeline = (Path(__file__).resolve().parents[1] / "src/scene/animation.hpp").read_text(encoding="utf-8")
+        maximum = re.search(r"static constexpr f64 maxExactFrame = (\d+)(?:\.0)?;", timeline)[1]
+        source = source.replace("TimelineState::maxExactFrame", maximum)
     tokens = {key: json.loads('[' + entries.rstrip().rstrip(',') + ']') for key, entries in
               re.findall(r'constexpr std::string_view (\w+)\[\] = \{([^{}]+)\};', source)}
     choices = {key: re.findall(r'&(\w+)', entries) for key, entries in

@@ -1,6 +1,6 @@
 // G11-06. Supply the two throwing public adapters used by document-author-values.
 // Existing reservations count toward the saved envelope, outside the replace
-// request. Both requests must fit so that only the new envelope can overflow.
+// request. The one-byte edit crosses 4 MiB in the saved envelope.
 import assert from 'node:assert/strict';
 import {isDeepStrictEqual} from 'node:util';
 import {FrameValue} from './hash-codec-fixture.mjs';
@@ -53,18 +53,19 @@ export async function authorExactEditInterchange(web,desktop) {
       const request = {owner:'scene',expected:pending,records:[over]};
       assert.ok(FrameValue.encode(request).byteLength<limit);
       assert.ok(Buffer.byteLength(JSON.stringify(request))<limit);
-      await assert.rejects(to('authorData.replace',request),{
-        code:'INVALID_ARGUMENT',message:/author.*(?:limit|capacity)/i
-      });
-      assert.deepEqual(await check(to,initial,[0,1],label),pending);
+      const larger=envelope(2,[over],retired);
+      await to('authorData.replace',request);
+      await check(to,larger,[1,0],label);
+      await history(to,'undo');
+      await check(to,initial,[0,1],label);
       await history(to,'redo');
-      await check(to,edited,[1,0],label);
+      await check(to,larger,[1,0],label);
       const second = await save(to);
-      await check(to,edited,[1,0],label);
+      await check(to,larger,[1,0],label);
       await from('scene.open',second);
-      await check(from,edited,[0,0],label);
+      await check(from,larger,[0,0],label);
       results.push({writer,reader});
-      console.log('PASS',label,'4194304, refusal at 4194305, pending Redo and return');
+      console.log('PASS',label,'4194304, 4194305, Undo, Redo and return');
     }
   }
   for (const [,call] of hosts) await call('scene.new');

@@ -33,6 +33,7 @@ struct ArcMapEntry {
 struct SurfacePatchOptions {
     std::vector<std::vector<ArcMapEntry>> arcMaps;
     bool interactive = false;
+    bool fastPatch = false; // Match the 16-step compute ribbon tables.
 };
 
 struct SlerpPrep {
@@ -105,6 +106,7 @@ struct PentRibbonData {
 struct SurfacePatch {
     u32 n = 0u;
     bool interactive = false;
+    bool fastPatch = false;
     std::vector<CubicEdge> rawEdges;
     std::vector<CubicEdge> edges;
     std::vector<Vec2d> domain;
@@ -229,6 +231,9 @@ struct ClassifiedQuad {
     bool flat = false;
 };
 
+// Read the four oriented cubic edges and fill their classification in place.
+// Generator predicates use the same compensated norm as JS Math.hypot.
+bool classifyQuad(ClassifiedQuad& quad, bool planar, f64 (*norm)(Vec3d) = nullptr);
 bool classifySurfaceCell(const SplineCageData& cage,
                          const cage_resolver::ResolvedCell& fill,
                          ClassifiedQuad& out);

@@ -1,5 +1,6 @@
 #include "geometry/normal_map_kernel.hpp"
 #include "core/math.hpp"
+#include "core/job_system.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -109,7 +110,8 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
                                    u32 height,
                                    std::vector<u8>& outNormalRgba,
                                    f32 strength,
-                                   std::string_view pathHint) {
+                                   std::string_view pathHint,
+                                   JobSystem* jobs) {
     outNormalRgba.clear();
     const u32 w = width;
     const u32 h = height;
@@ -120,9 +122,21 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
     const NormalMapPreset preset = presetByIndex(presetIdx);
     constexpr f32 denoise = 0.85f; // Shared FrameNormalMaps default; none of the 32 recipes overrides it.
     const f32 scale = presetIdx != 0u ? preset.strength : std::max(strength, 0.0f);
+    // Dispatch only independent rows. Each pass completes before its inputs
+    // become the next pass's outputs. The WASM caller already owns a worker.
+    const auto pixels = [&](u32 columns, u32 rows, auto visit) {
+        const auto run = [&](u32 first, u32 last) {
+            for (u32 y = first; y < last; ++y)
+                for (u32 x = 0; x < columns; ++x) visit(x, y);
+        };
+        const auto grain = std::max(1u, 8192u / columns);
+        if (jobs && rows > grain) jobs->parallelFor(rows, grain, run);
+        else run(0, rows);
+    };
     const auto wrap = [](i64 coordinate, u32 size) -> u32 {
-        const i64 period = static_cast<i64>(size);
-        return static_cast<u32>((coordinate % period + period) % period);
+        if (static_cast<u64>(coordinate) < size) return u32(coordinate);
+        const i64 r = coordinate % size;
+        return u32(r < 0 ? r + size : r);
     };
     const auto luma = [](Vec3f c) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; };
     const auto channel = [&](Vec3f c) {
@@ -184,7 +198,7 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
             const f32 t = std::clamp((channel(colorAt(i)) - rMin) / span, 0.0f, 1.0f);
             values[i] = preset.gamma == 1.0f ? t : std::pow(t, preset.gamma);
         }
-        for (u32 y = 0; y < h; ++y) for (u32 x = 0; x < w; ++x) {
+        pixels(w, h, [&](u32 x, u32 y) {
             const size_t at = static_cast<size_t>(y) * w + x;
             const f32 center = values[at];
             f32 total = 0.0f, sum = 0.0f;
@@ -203,14 +217,14 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
                 value = t * t * (3.0f - 2.0f * t);
             }
             prepared[at] = {quantizeHalf(value), quantizeHalf(raw)};
-        }
+        });
     }
 
     if (preset.mode == 2u) {
         // Separable morphology closes lit/shadowed halves before the bevel pass.
         std::vector<Vec2f> scratch(pxCount);
         for (const int morphology : {1, -1}) for (u32 axis = 0; axis < 2; ++axis) {
-            for (u32 y = 0; y < h; ++y) for (u32 x = 0; x < w; ++x) {
+            pixels(w, h, [&](u32 x, u32 y) {
                 f32 value = morphology > 0 ? 0.0f : 1.0f;
                 for (i64 k = -3; k <= 3; ++k) {
                     const u32 cx = wrap(static_cast<i64>(x) + (axis == 0 ? k : 0), w);
@@ -220,7 +234,7 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
                 }
                 const size_t at = static_cast<size_t>(y) * w + x;
                 scratch[at] = {value, prepared[at].y};
-            }
+            });
             prepared.swap(scratch);
         }
     }
@@ -228,7 +242,7 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
         std::vector<Vec2f> nearest(pxCount), scratch(pxCount);
         for (size_t i = 0; i < pxCount; ++i) nearest[i] = prepared[i].x < 0.5f ? Vec2f{0.0f, 0.0f} : Vec2f{60000.0f, 60000.0f};
         const auto distance = [&](u32 step) {
-            for (u32 y = 0; y < h; ++y) for (u32 x = 0; x < w; ++x) {
+            pixels(w, h, [&](u32 x, u32 y) {
                 const size_t at = static_cast<size_t>(y) * w + x;
                 Vec2f best = nearest[at];
                 f32 bestSquared = best.x * best.x + best.y * best.y;
@@ -239,7 +253,7 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
                     if (squared < bestSquared) { best = candidate; bestSquared = squared; }
                 }
                 scratch[at] = {quantizeHalf(best.x), quantizeHalf(best.y)};
-            }
+            });
             nearest.swap(scratch);
         };
         u32 firstStep = 1u;
@@ -257,9 +271,12 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
     const auto bilinear = [&](const HeightMip& mip, f32 x, f32 y) -> Vec2f {
         const i64 x0 = static_cast<i64>(std::floor(x)), y0 = static_cast<i64>(std::floor(y));
         const f32 tx = x - static_cast<f32>(x0), ty = y - static_cast<f32>(y0);
-        const auto at = [&](i64 px, i64 py) { return mip.pixels[static_cast<size_t>(wrap(py, mip.height)) * mip.width + wrap(px, mip.width)]; };
-        const Vec2f a = at(x0, y0) * (1.0f - tx) + at(x0 + 1, y0) * tx;
-        const Vec2f b = at(x0, y0 + 1) * (1.0f - tx) + at(x0 + 1, y0 + 1) * tx;
+        const u32 left = wrap(x0, mip.width), top = wrap(y0, mip.height);
+        const u32 right = left + 1u == mip.width ? 0 : left + 1u;
+        const auto* row0 = mip.pixels.data() + size_t(top) * mip.width;
+        const auto* row1 = top + 1u == mip.height ? mip.pixels.data() : row0 + mip.width;
+        const Vec2f a = row0[left] * (1.0f - tx) + row0[right] * tx;
+        const Vec2f b = row1[left] * (1.0f - tx) + row1[right] * tx;
         return a * (1.0f - ty) + b * ty;
     };
     // Four bilinear taps implement the same low pass for odd and even dimensions.
@@ -267,13 +284,13 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
         const HeightMip& source = pyramid.back();
         const u32 mw = std::max(1u, source.width >> 1u), mh = std::max(1u, source.height >> 1u);
         HeightMip mip{mw, mh, std::vector<Vec2f>(static_cast<size_t>(mw) * mh)};
-        for (u32 y = 0; y < mh; ++y) for (u32 x = 0; x < mw; ++x) {
+        pixels(mw, mh, [&](u32 x, u32 y) {
             const f32 centerX = (static_cast<f32>(x) + 0.5f) * source.width / mw - 0.5f;
             const f32 centerY = (static_cast<f32>(y) + 0.5f) * source.height / mh - 0.5f;
             Vec2f sum{};
             for (const f32 dy : {-0.75f, 0.75f}) for (const f32 dx : {-0.75f, 0.75f}) sum = sum + bilinear(source, centerX + dx, centerY + dy);
             mip.pixels[static_cast<size_t>(y) * mw + x] = {quantizeHalf(sum.x * 0.25f), quantizeHalf(sum.y * 0.25f)};
-        }
+        });
         pyramid.push_back(std::move(mip));
     }
     const u32 maxLevel = static_cast<u32>(pyramid.size() - 1u);
@@ -287,7 +304,7 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
         return {dx * (0.5f / step), dy * (0.5f / step)};
     };
     outNormalRgba.resize(pxCount * 4u);
-    for (u32 y = 0; y < h; ++y) for (u32 x = 0; x < w; ++x) {
+    pixels(w, h, [&](u32 x, u32 y) {
         const f32 u = (static_cast<f32>(x) + 0.5f) / w, v = (static_cast<f32>(y) + 0.5f) / h;
         const Vec2f g0 = gradient(u, v, 0u), g1 = gradient(u, v, 1u), g3 = gradient(u, v, 3u), g5 = gradient(u, v, 5u);
         Vec2f g = (g0 - g1) * preset.bands[0] + (g1 - g3) * preset.bands[1] + (g3 - g5) * preset.bands[2];
@@ -307,7 +324,7 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
         outNormalRgba[at + 1u] = static_cast<u8>(std::clamp(std::lround((n.y * 0.5f + 0.5f) * 255.0f), 0l, 255l));
         outNormalRgba[at + 2u] = static_cast<u8>(std::clamp(std::lround((n.z * 0.5f + 0.5f) * 255.0f), 0l, 255l));
         outNormalRgba[at + 3u] = 255u;
-    }
+    });
     return true;
 }
 

@@ -1,6 +1,7 @@
 #include "io/web_io.hpp"
 
 #include "io/dxf_codepages.hpp"
+#include "io/polygon_import.hpp"
 
 #include <algorithm>
 #include <array>
@@ -261,95 +262,6 @@ std::string scanHeaderVarAscii(std::string_view text, std::string_view varUpper,
     return {};
 }
 
-// Exact port of index.html triangulatePolygon(vertices, polygon)
-bool triangulatePolygon3D(const std::vector<f32>& verts, size_t polyCount, std::vector<u32>& outTris) {
-    outTris.clear();
-    if (polyCount < 3) return false;
-    if (polyCount == 3) {
-        outTris = {0u, 1u, 2u};
-        return true;
-    }
-    f64 normal[3] = {0.0, 0.0, 0.0};
-    for (size_t i = 0; i < polyCount; ++i) {
-        const size_t ni = (i + 1) % polyCount;
-        const f64 a[3] = {verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]};
-        const f64 b[3] = {verts[ni * 3], verts[ni * 3 + 1], verts[ni * 3 + 2]};
-        for (int k = 0; k < 3; ++k) {
-            normal[k] += (a[(k + 1) % 3] - b[(k + 1) % 3]) * (a[(k + 2) % 3] + b[(k + 2) % 3]);
-        }
-    }
-    std::array<int, 3> order = {0, 1, 2};
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        return std::abs(normal[a]) > std::abs(normal[b]);
-    });
-
-    auto cross2 = [](Vec2d a, Vec2d b, Vec2d c) -> f64 {
-        return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    };
-
-    for (int drop : order) {
-        const int ax0 = (drop == 0) ? 1 : 0;
-        const int ax1 = (drop == 2) ? 1 : 2;
-        std::vector<Vec2d> xy(polyCount);
-        for (size_t i = 0; i < polyCount; ++i) {
-            xy[i] = {static_cast<f64>(verts[i * 3 + static_cast<size_t>(ax0)]),
-                     static_cast<f64>(verts[i * 3 + static_cast<size_t>(ax1)])};
-        }
-        f64 signedArea = 0.0;
-        for (size_t i = 0; i < polyCount; ++i) {
-            const size_t ni = (i + 1) % polyCount;
-            signedArea += xy[i].x * xy[ni].y - xy[i].y * xy[ni].x;
-        }
-        if (signedArea == 0.0) continue;
-        const f64 orient = (signedArea > 0.0) ? 1.0 : -1.0;
-        std::vector<u32> rem(polyCount);
-        for (size_t i = 0; i < polyCount; ++i) rem[i] = static_cast<u32>(i);
-        std::vector<u32> tris;
-        tris.reserve((polyCount - 2) * 3);
-        while (rem.size() > 3) {
-            bool clipped = false;
-            const size_t m = rem.size();
-            for (size_t i = 0; i < m; ++i) {
-                const u32 a = rem[(i + m - 1) % m];
-                const u32 b = rem[i];
-                const u32 c = rem[(i + 1) % m];
-                if (cross2(xy[a], xy[b], xy[c]) * orient <= 1e-14) continue;
-                bool contains = false;
-                for (u32 j : rem) {
-                    if (j == a || j == b || j == c) continue;
-                    if ((xy[a].x == xy[j].x && xy[a].y == xy[j].y) ||
-                        (xy[b].x == xy[j].x && xy[b].y == xy[j].y) ||
-                        (xy[c].x == xy[j].x && xy[c].y == xy[j].y)) {
-                        continue;
-                    }
-                    if (cross2(xy[a], xy[b], xy[j]) * orient >= 0.0 &&
-                        cross2(xy[b], xy[c], xy[j]) * orient >= 0.0 &&
-                        cross2(xy[c], xy[a], xy[j]) * orient >= 0.0) {
-                        contains = true;
-                        break;
-                    }
-                }
-                if (contains) continue;
-                tris.push_back(a);
-                tris.push_back(b);
-                tris.push_back(c);
-                rem.erase(rem.begin() + static_cast<std::ptrdiff_t>(i));
-                clipped = true;
-                break;
-            }
-            if (!clipped) break;
-        }
-        if (rem.size() == 3) {
-            tris.push_back(rem[0]);
-            tris.push_back(rem[1]);
-            tris.push_back(rem[2]);
-            outTris = std::move(tris);
-            return true;
-        }
-    }
-    return false;
-}
-
 using Affine12 = std::array<f64, 12>; // Col-major 3x3 + translation [m0..m8, tx, ty, tz]
 constexpr Affine12 kIdent12 = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
 
@@ -421,7 +333,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
         if (outError) *outError = "DXF: " + msg;
         return false;
     };
-    if (bytes.size() > 256u * 1024u * 1024u) return bad("file exceeds 256 MiB");
+
 
     constexpr std::string_view kBinHeader("AutoCAD Binary DXF\r\n\x1a\0", 22);
     const bool binary = bytes.size() >= 22 &&
@@ -489,7 +401,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
                 rt.num = val;
             }
             binTags.push_back(rt);
-            if (binTags.size() > 8000000u) return bad("tag limit");
+
             if (code == 0u && rt.isBytes && rt.len == 3u && std::memcmp(bytes.data() + rt.off, "EOF", 3) == 0) {
                 break;
             }
@@ -620,7 +532,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
                 t.str = decodeDxfUnicodeEscapes(valTrim);
             }
             tags.push_back(std::move(t));
-            if (tags.size() > 8000000u) return bad("tag limit");
+
             if (code == 0 && !tags.back().isNum && tags.back().str == "EOF") break;
         }
         decodedAsciiText.clear();
@@ -840,8 +752,12 @@ bool parseDxfWeb(std::span<const u8> bytes,
     std::vector<Bucket> buckets;
     std::unordered_map<std::string, size_t> bucketIndex;
     std::string fatalMsg;
-    u64 segmentCount = 0;
-    u64 triangleCount = 0;
+    ExpansionBudget expansion;
+    std::unordered_set<const DxfBlock*> active;
+    auto overflow = [&]() {
+        fatalMsg = "DXF expansion exceeds available memory";
+        return DxfStatus::Fatal;
+    };
 
     auto skip = [&](const std::string& type) { out.report.skipped[type]++; };
     auto feature = [&](const std::string& type) { out.report.features[type]++; };
@@ -853,10 +769,6 @@ bool parseDxfWeb(std::span<const u8> bytes,
         if (auto it = bucketIndex.find(key); it != bucketIndex.end()) {
             outIdx = it->second;
             return DxfStatus::Ok;
-        }
-        if (buckets.size() >= 10000u) {
-            fatalMsg = "layer limit";
-            return DxfStatus::Fatal;
         }
         outIdx = buckets.size();
         bucketIndex.emplace(std::move(key), outIdx);
@@ -874,10 +786,8 @@ bool parseDxfWeb(std::span<const u8> bytes,
     auto makeArc = [&](Vec3d center, Vec3d u, Vec3d v, f64 start, f64 delta,
                        std::vector<std::array<Vec3d, 4>>& outCurves) -> DxfStatus {
         const f64 countD = std::max(1.0, std::ceil(std::abs(delta) / (kPiD * 0.25)));
-        if (!std::isfinite(countD) || countD > 10000.0) {
-            fatalMsg = "arc limit";
-            return DxfStatus::Fatal;
-        }
+        if (!std::isfinite(countD) || countD > INT32_MAX ||
+            !expansion.take(static_cast<u64>(countD) * sizeof(outCurves[0]))) return overflow();
         const int n = static_cast<int>(countD);
         auto pAt = [&](f64 t) -> Vec3d { return center + u * std::cos(t) + v * std::sin(t); };
         auto dAt = [&](f64 t) -> Vec3d { return u * (-std::sin(t)) + v * std::cos(t); };
@@ -928,12 +838,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
     auto addPath = [&](Bucket& target, const std::vector<std::array<Vec3d, 4>>& curves,
                        const Affine12& m, bool closed) -> DxfStatus {
         if (curves.empty()) return DxfStatus::Ok;
-        if (segmentCount + curves.size() > 1000000u) {
-            fatalMsg = "curve segment limit";
-            return DxfStatus::Fatal;
-        }
-        segmentCount += curves.size();
-
+        if (!active.empty() && !expansion.take(u64{curves.size()} * sizeof(curves[0]))) return overflow();
         std::vector<std::array<Vec3d, 4>> res(curves.size());
         for (size_t i = 0; i < curves.size(); ++i) {
             for (int k = 0; k < 4; ++k) {
@@ -975,31 +880,24 @@ bool parseDxfWeb(std::span<const u8> bytes,
             if (dedup.empty() || norm3(p[i] - dedup.back()) > 1e-12) dedup.push_back(p[i]);
         }
         if (dedup.size() < 3) return DxfStatus::Ok;
-        if (dedup.size() > 10000u) {
-            fatalMsg = "polygon size limit";
-            return DxfStatus::Fatal;
-        }
-        std::vector<f32> verts(dedup.size() * 3u);
+        if (dedup.size() > UINT32_MAX / 3u) return overflow();
+        std::vector<Vec3f> verts(dedup.size());
         for (size_t i = 0; i < dedup.size(); ++i) {
             Vec3d q{};
             if (!axisConvert(dxfTransform(m, dedup[i]), q)) return DxfStatus::EntityError;
-            verts[i * 3u + 0u] = static_cast<f32>(q.x);
-            verts[i * 3u + 1u] = static_cast<f32>(q.y);
-            verts[i * 3u + 2u] = static_cast<f32>(q.z);
+            verts[i] = q.toFloat();
         }
         std::vector<u32> ix;
-        if (!triangulatePolygon3D(verts, dedup.size(), ix)) return DxfStatus::EntityError;
-        triangleCount += ix.size() / 3u;
-        if (triangleCount > 5000000u) {
-            fatalMsg = "triangle limit";
-            return DxfStatus::Fatal;
-        }
+        if (!triangulatePolygon3D(verts.data(), nullptr, verts.size(), ix)) return DxfStatus::EntityError;
+        if (u64{target.indices.size()} + ix.size() > UINT32_MAX ||
+            (!active.empty() && !expansion.take(u64{verts.size()} * sizeof(Vec3f) + u64{ix.size()} * sizeof(u32)))) return overflow();
         std::vector<u32> ids(dedup.size());
         for (size_t i = 0; i < dedup.size(); ++i) {
-            const f32 x = verts[i * 3u + 0u], y = verts[i * 3u + 1u], z = verts[i * 3u + 2u];
+            const auto [x, y, z] = verts[i];
             const WeldKey wk{canonicalF32Bits(x), canonicalF32Bits(y), canonicalF32Bits(z)};
             auto it = target.weld.find(wk);
             if (it == target.weld.end()) {
+                if (target.vertices.size() >= UINT32_MAX / 3u * 3u) return overflow();
                 const u32 vid = static_cast<u32>(target.vertices.size() / 3u);
                 target.weld.emplace(wk, vid);
                 target.vertices.push_back(x);
@@ -1147,12 +1045,12 @@ bool parseDxfWeb(std::span<const u8> bytes,
         }
         const f64 tolerance = std::max(1e-5, norm3(bMax - bMin) * 1e-7);
 
-        auto fitSpan = [&](auto& self, f64 ta, f64 tb, size_t span, int depth) -> DxfStatus {
+        auto fitSpan = [&](f64 ta, f64 tb, size_t span, bool& split) {
             Vec3d p0{}, p3{}, s1{}, s2{};
             if (!evalAt(ta, span, p0) || !evalAt(tb, span, p3) ||
                 !evalAt(ta + (tb - ta) / 3.0, span, s1) ||
                 !evalAt(ta + 2.0 * (tb - ta) / 3.0, span, s2)) {
-                return DxfStatus::EntityError;
+                return false;
             }
             const Vec3d A = s1 * 27.0 - p0 * 8.0 - p3;
             const Vec3d B = s2 * 27.0 - p0 - p3 * 8.0;
@@ -1164,31 +1062,23 @@ bool parseDxfWeb(std::span<const u8> bytes,
                 const Vec3d approx = c[0] * (u * u * u) + c[1] * (3.0 * u * u * t) +
                                      c[2] * (3.0 * u * t * t) + c[3] * (t * t * t);
                 Vec3d exact{};
-                if (!evalAt(ta + (tb - ta) * t, span, exact)) return DxfStatus::EntityError;
+                if (!evalAt(ta + (tb - ta) * t, span, exact)) return false;
                 Vec3d qA{}, qE{};
                 if (!axisConvert(dxfTransform(m, approx), qA) || !axisConvert(dxfTransform(m, exact), qE)) {
-                    return DxfStatus::EntityError;
+                    return false;
                 }
                 err = std::max(err, norm3(qA - qE));
             }
-            if (err > tolerance) {
-                if (depth >= 20 || outCurves.size() > 100000u) {
-                    fatalMsg = "NURBS approximation limit";
-                    return DxfStatus::Fatal;
-                }
-                const f64 mid = (ta + tb) * 0.5;
-                const DxfStatus sL = self(self, ta, mid, span, depth + 1);
-                if (sL != DxfStatus::Ok) return sL;
-                return self(self, mid, tb, span, depth + 1);
-            }
-            outCurves.push_back(c);
-            return DxfStatus::Ok;
+            split = err > tolerance;
+            if (!split) outCurves.push_back(c);
+            return true;
         };
 
         for (size_t span = degree; span < p.size(); ++span) {
             if (knots[span + 1] > knots[span]) {
-                const DxfStatus st = fitSpan(fitSpan, knots[span], knots[span + 1], span, 0);
-                if (st != DxfStatus::Ok) return st;
+                if (!fitIntervals(knots[span], knots[span + 1], expansion, sizeof(outCurves[0]),
+                    [&](f64 a, f64 b, bool& split) { return fitSpan(a, b, span, split); }))
+                    return DxfStatus::EntityError;
             }
         }
         return DxfStatus::Ok;
@@ -1198,15 +1088,16 @@ bool parseDxfWeb(std::span<const u8> bytes,
         size_t at = 0;
         while (at < a.size() && a[at].code != 91) ++at;
         if (at >= a.size()) return DxfStatus::EntityError;
-        const i64 count = static_cast<i64>(a[at++].num);
+        const auto validCount = [&](f64 n) {
+            return n >= 0 && n <= static_cast<f64>(a.size() - at) && n == std::trunc(n);
+        };
+        const auto loops = a[at++].num;
+        if (!validCount(loops)) return DxfStatus::EntityError;
+        const i64 count = static_cast<i64>(loops);
         const f64 elevation = oneNum(a, 30, 0.0);
         Affine12 ocsM{};
         if (!ocsMatrix(a, ocsM)) return DxfStatus::EntityError;
         const Affine12 map = dxfMul(m, ocsM);
-        if (count < 0 || count > 100000) {
-            fatalMsg = "HATCH loop limit";
-            return DxfStatus::Fatal;
-        }
         auto take = [&](int c, f64& val) -> bool {
             if (at >= a.size() || a[at].code != c) return false;
             val = a[at++].num;
@@ -1228,7 +1119,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
                 f64 hasBulgeF = 0, closedF = 0, nF = 0;
                 if (!take(72, hasBulgeF) || !take(73, closedF) || !take(93, nF)) return DxfStatus::EntityError;
                 closed = (closedF != 0.0);
-                if (nF < 0 || nF > 1000000) { fatalMsg = "HATCH vertex limit"; return DxfStatus::Fatal; }
+                if (!validCount(nF)) return DxfStatus::EntityError;
                 const size_t n = static_cast<size_t>(nF);
                 std::vector<Vec3d> p;
                 std::vector<f64> bulges;
@@ -1247,7 +1138,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
             } else {
                 f64 nF = 0;
                 if (!take(93, nF)) return DxfStatus::EntityError;
-                if (nF < 0 || nF > 1000000) { fatalMsg = "HATCH edge limit"; return DxfStatus::Fatal; }
+                if (!validCount(nF)) return DxfStatus::EntityError;
                 const size_t n = static_cast<size_t>(nF);
                 for (size_t i = 0; i < n; ++i) {
                     f64 kindF = 0;
@@ -1296,10 +1187,8 @@ bool parseDxfWeb(std::span<const u8> bytes,
                         f64 degF = 0, ratF = 0, perF = 0, nkF = 0, npF = 0;
                         if (!take(94, degF) || !take(73, ratF) || !take(74, perF) ||
                             !take(95, nkF) || !take(96, npF)) return DxfStatus::EntityError;
-                        if (nkF < 0 || npF < 0 || nkF + npF > 1000000) {
-                            fatalMsg = "HATCH spline limit";
-                            return DxfStatus::Fatal;
-                        }
+                        if (!validCount(nkF) || !validCount(npF) || !validCount(nkF + 2 * npF))
+                            return DxfStatus::EntityError;
                         const size_t nk = static_cast<size_t>(nkF);
                         const size_t np = static_cast<size_t>(npF);
                         std::vector<DxfTag> s;
@@ -1354,24 +1243,40 @@ bool parseDxfWeb(std::span<const u8> bytes,
         return DxfStatus::Ok;
     };
 
-    std::unordered_set<std::string> trail;
-    auto visit = [&](auto& self, const std::vector<DxfRecord>& list, const Affine12& m,
-                     const std::string& inherited, bool visible) -> DxfStatus {
-        if (list.empty()) {
-            if (++out.report.expanded > 2000000u) {
-                fatalMsg = "expanded entity limit";
-                return DxfStatus::Fatal;
+    // Keep one cursor per active block. Array inserts advance in row-major
+    // order without allocating or recursing once per occurrence.
+    struct Cursor {
+        const std::vector<DxfRecord>* records;
+        Affine12 m;
+        std::string inherited;
+        bool visible;
+        const DxfBlock* block = nullptr;
+        size_t next = 0;
+        u64 instance = 0, count = 1, cols = 1;
+        Vec3d origin{}, dx{}, dy{};
+    };
+    auto visit = [&](const std::vector<DxfRecord>& entities) -> DxfStatus {
+        std::vector<Cursor> stack{{&entities, kIdent12, "0", true}};
+        while (!stack.empty()) {
+            auto& cur = stack.back();
+            const auto& list = *cur.records;
+            if (cur.next == list.size()) {
+                if (++cur.instance == cur.count) {
+                    active.erase(cur.block);
+                    stack.pop_back();
+                } else {
+                    const auto p = cur.origin + cur.dx * static_cast<f64>(cur.instance % cur.cols)
+                                              + cur.dy * static_cast<f64>(cur.instance / cur.cols);
+                    cur.m[9] = p.x; cur.m[10] = p.y; cur.m[11] = p.z;
+                    cur.next = 0;
+                }
+                continue;
             }
-            return DxfStatus::Ok;
-        }
-        for (size_t i = 0; i < list.size(); ++i) {
-            const auto& r = list[i];
+            const auto& m = cur.m;
+            const auto& r = list[cur.next++];
             const auto& a = r.tags;
             const std::string& t = r.type;
-            if (++out.report.expanded > 2000000u) {
-                fatalMsg = "expanded entity limit";
-                return DxfStatus::Fatal;
-            }
+            ++out.report.expanded;
             bool paperSpace = (oneNum(a, 67, 0.0) != 0.0);
             if (!paperSpace) {
                 for (const auto& q : a) {
@@ -1383,11 +1288,11 @@ bool parseDxfWeb(std::span<const u8> bytes,
                 continue;
             }
             std::string layer = oneStr(a, 8, "0");
-            if (layer == "0") layer = inherited;
+            if (layer == "0") layer = cur.inherited;
             const auto lit = layers.find(toUpperCopy(layer));
             const bool layerVis = (lit != layers.end()) ? lit->second.visible : true;
             const std::string& layerDisplay = (lit != layers.end()) ? lit->second.name : layer;
-            const bool shown = visible && (oneNum(a, 60, 0.0) != 1.0) && layerVis;
+            const bool shown = cur.visible && (oneNum(a, 60, 0.0) != 1.0) && layerVis;
 
             size_t bIdx = 0;
             const DxfStatus bst = getBucket(layerDisplay, shown, bIdx);
@@ -1395,14 +1300,14 @@ bool parseDxfWeb(std::span<const u8> bytes,
 
             std::vector<const DxfRecord*> polyVerts;
             if (t == "POLYLINE") {
-                while (i + 1 < list.size() && list[i + 1].type == "VERTEX") {
-                    polyVerts.push_back(&list[++i]);
+                while (cur.next < list.size() && list[cur.next].type == "VERTEX") {
+                    polyVerts.push_back(&list[cur.next++]);
                 }
-                if (i + 1 >= list.size() || list[i + 1].type != "SEQEND") {
+                if (cur.next >= list.size() || list[cur.next].type != "SEQEND") {
                     skip("POLYLINE_UNTERMINATED");
                     continue;
                 }
-                ++i; // consume SEQEND
+                ++cur.next; // consume SEQEND
             }
 
             DxfStatus est = DxfStatus::Ok;
@@ -1413,22 +1318,24 @@ bool parseDxfWeb(std::span<const u8> bytes,
                     skip(t + (bit != blocks.end() && bit->second.xref ? "_XREF" : "_MISSING_BLOCK"));
                     continue;
                 }
-                if (trail.contains(bName) || trail.size() >= 64) {
-                    fatalMsg = "cyclic/deep block reference";
+                const auto* block = &bit->second;
+                if (active.contains(block)) {
+                    fatalMsg = "cyclic block reference";
                     return DxfStatus::Fatal;
                 }
-                trail.insert(bName);
+                Cursor child{&block->records, m, layer, shown, block};
                 if (t == "INSERT") {
                     const f64 angle = oneNum(a, 50, 0.0) * (kPiD / 180.0);
                     const f64 c = std::cos(angle), s = std::sin(angle);
                     const f64 sx = oneNum(a, 41, 1.0), sy = oneNum(a, 42, 1.0), sz = oneNum(a, 43, 1.0);
                     const f64 colsF = oneNum(a, 70, 1.0), rowsF = oneNum(a, 71, 1.0);
                     if (sx == 0.0 || sy == 0.0 || sz == 0.0 || colsF < 1.0 || rowsF < 1.0 ||
-                        colsF != std::trunc(colsF) || rowsF != std::trunc(rowsF) || colsF * rowsF > 100000.0) {
+                        colsF != std::trunc(colsF) || rowsF != std::trunc(rowsF)) {
                         est = DxfStatus::EntityError;
                     } else {
-                        const int cols = static_cast<int>(colsF);
-                        const int rows = static_cast<int>(rowsF);
+                        if (!(colsF * rowsF <= static_cast<f64>(expansion.remaining / sizeof(Cursor)))) return overflow();
+                        child.count = static_cast<u64>(colsF * rowsF);
+                        child.cols = static_cast<u64>(colsF);
                         const f64 colSp = oneNum(a, 44, 0.0), rowSp = oneNum(a, 45, 0.0);
                         const Affine12 rotation = {c, s, 0, -s, c, 0, 0, 0, 1, 0, 0, 0};
                         const Affine12 scaleM   = {sx, 0, 0, 0, sy, 0, 0, 0, sz, 0, 0, 0};
@@ -1437,29 +1344,27 @@ bool parseDxfWeb(std::span<const u8> bytes,
                         if (!ocsMatrix(a, ocsM)) {
                             est = DxfStatus::EntityError;
                         } else {
-                            for (int row = 0; row < rows && est == DxfStatus::Ok; ++row) {
-                                for (int col = 0; col < cols && est == DxfStatus::Ok; ++col) {
-                                    if (++out.report.expanded > 2000000u) {
-                                        fatalMsg = "expanded entity limit";
-                                        est = DxfStatus::Fatal;
-                                        break;
-                                    }
-                                    const Vec3d placement = insertPt + dxfTransform(rotation, {col * colSp, row * rowSp, 0.0});
-                                    Affine12 basis = dxfMul(rotation, scaleM);
-                                    const Vec3d shift = placement - dxfTransform(basis, bit->second.base);
-                                    basis[9] = shift.x; basis[10] = shift.y; basis[11] = shift.z;
-                                    const Affine12 local = dxfMul(m, dxfMul(ocsM, basis));
-                                    est = self(self, bit->second.records, local, layer, shown);
-                                }
-                            }
+                            Affine12 basis = dxfMul(rotation, scaleM);
+                            const Vec3d shift = insertPt - dxfTransform(basis, block->base);
+                            basis[9] = shift.x; basis[10] = shift.y; basis[11] = shift.z;
+                            child.m = dxfMul(m, dxfMul(ocsM, basis));
+                            child.origin = {child.m[9], child.m[10], child.m[11]};
+                            const auto axes = dxfMul(m, dxfMul(ocsM, rotation));
+                            child.dx = Vec3d{axes[0], axes[1], axes[2]} * colSp;
+                            child.dy = Vec3d{axes[3], axes[4], axes[5]} * rowSp;
                         }
                     }
-                } else {
-                    est = self(self, bit->second.records, m, layer, shown);
                 }
-                trail.erase(bName);
-                if (est == DxfStatus::Fatal) return DxfStatus::Fatal;
                 if (est == DxfStatus::EntityError) skip(t + "_INVALID");
+                else {
+                    if (!expansion.take(child.count * sizeof(Cursor))) return overflow();
+                    if (t == "INSERT") out.report.expanded += child.count;
+                    if (block->records.empty()) out.report.expanded += child.count;
+                    else {
+                        active.insert(block);
+                        stack.push_back(std::move(child));
+                    }
+                }
                 continue;
             }
 
@@ -1665,7 +1570,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
                 } else {
                     for (size_t j = 0; j < items.size() && est == DxfStatus::Ok;) {
                         const i64 n = items[j++];
-                        if (n < 3 || n > 10000 || j + static_cast<size_t>(n) > items.size()) {
+                        if (n < 3 || static_cast<u64>(n) > items.size() - j) {
                             est = DxfStatus::EntityError;
                             break;
                         }
@@ -1709,7 +1614,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
 
     const auto entities = buildRecords(sections.at("ENTITIES"));
     out.report.entities = entities.size();
-    const DxfStatus vst = visit(visit, entities, kIdent12, "0", true);
+    const DxfStatus vst = visit(entities);
     if (vst == DxfStatus::Fatal) return bad(fatalMsg.empty() ? "fatal error" : fatalMsg);
 
     for (auto& b : buckets) {

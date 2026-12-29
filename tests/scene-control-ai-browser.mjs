@@ -928,7 +928,7 @@ async function sceneControlDataBrowserChecks(page) {
       await timed('Rejected native inline rename Enter and blur',3000,async () => {
         await page.locator('#row-'+object.id+' .ob-name').dblclick();
         const input = page.getByRole('textbox',{name:'Object name',exact:true});
-        await input.fill('x'.repeat(4097));await input.press('Enter');
+        await input.evaluate(e=>{e.value='x\0y';e.dispatchEvent(new Event('input',{bubbles:true}));});await input.press('Enter');
         check('Invalid rename draft remains visible for correction',await input.isVisible());
         check('Invalid rename reports actual browser-native custom validity',await input.evaluate(element => element.validity.customError && /Invalid native name/.test(element.validationMessage)));
         equal('Invalid rename has the expected native error diagnostic',await page.locator('#frame-engine-canvas').getAttribute('data-operation-error'),'Invalid native name');
@@ -1378,6 +1378,12 @@ export function activate(ctx) {
     const badge = document.createElement('div');
     badge.id = 'hud-br-label';
     badge.textContent = 'Bottom Right HUD';
+    badge.onpointerdown = async () => {
+      try {
+        const owner = await ctx.call('scene.create', {type:'group', name:'Overlay input'});
+        badge.dataset.result = owner.name;
+      } catch (e) { badge.dataset.result = e.message; }
+    };
     root.append(badge);
   }, {
     id: 'hud-br',
@@ -1428,6 +1434,15 @@ export function activate(ctx) {
     Math.abs(layout1.br.y - (Math.round(layout1.views.h) - 80 - 20)) <= 1 &&
     layout1.br.w === 200 && layout1.br.h === 80 && layout1.br.z === '80',
     layout1);
+
+  const badge = page.locator('#hud-br-label');
+  await badge.hover();
+  await page.mouse.down();
+  try {
+    await page.waitForFunction(() => document.getElementById('hud-br-label')?.dataset.result);
+    const result = await badge.getAttribute('data-result');
+    check('An overlay can edit the scene while its own pointer is down', result === 'Overlay input', result);
+  } finally { await page.mouse.up(); }
 
   // Resize viewport -> bottom-right overlay re-anchors automatically
   await page.setViewportSize({width: 1440, height: 900});

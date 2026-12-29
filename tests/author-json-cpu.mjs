@@ -37,20 +37,20 @@ test('B2-02 refusal never invokes a getter and does not cache acceptance of a sh
   assert.equal(good[1].value, 'ok');
   for (const bad of [
     cycle, [shared, read], [shared, {value: Infinity}], 'bad\ud800', {['\udfff']: 0},
-    {['x'.repeat(257)]: 1}, {['__proto__']: 1}, {constructor: 1}, {prototype: 1},
+    {['__proto__']: 1}, {constructor: 1}, {prototype: 1},
     new Date(), new Uint8Array(1), Object.create({hidden: 1}), {toJSON() { hits++; }},
     Object.defineProperty({}, 'value', {value: 2}), {[Symbol()]: true}, Array(1),
     Object.assign(['a'], {'01': 'a'}), Object.assign([], {'-1': 0}), Object.assign([], {extra: 0}),
     Object.assign([], {[Symbol()]: 0}), Object.defineProperty([], 0, {enumerable: true, get() { hits++; }})
   ]) assert.throws(() => data.json(bad), invalid);
   assert.equal(hits, 0);
-  const key = '📐'.repeat(128);
+  const key = '📐'.repeat(129);
   assert.deepEqual(data.json({[key]: true}), {[key]: true});
   assert.equal(data.json(Array(8192).fill({[key]: 0})).length, 8192);
-  assert.throws(() => data.json(Array(8193).fill({[key]: 0})), /text limit/);
-  const nested = Array.from({length: data.limits.depth}).reduce(v => [v], null);
+  assert.equal(data.json(Array(8193).fill({[key]: 0})).length, 8193);
+  const nested = Array.from({length: 80}).reduce(v => [v], null);
   assert.deepEqual(data.json(nested), nested);
-  assert.throws(() => data.json([nested]), /structural limit/);
+  assert.equal(frameWasm.authorValidate(0,FrameValue.encode(nested)), '');
 });
 
 test('B2-02 shared WASM key checks scale with distinct property names', () => {
@@ -162,10 +162,10 @@ test('G13-04 typed references keep fields, order and identity after transport an
   }
 });
 
-test('B2-04 ordinary JSON skips binary scratch, exact UTF-8 boundary still checked', () => {
+test('B2-04 large UTF-8 values validate without a separate sizing pass', () => {
   let encodes = 0;
   const source = fragment('const FrameAuthorData=', 'const FrameParameters=');
-  const {json, limits} = new Function('FrameValue', source + ';return FrameAuthorData;')({
+  const {json} = new Function('FrameValue', source + ';return FrameAuthorData;')({
     encode(v) { encodes++; return FrameValue.encode(v); }
   });
   const records = Array.from({length: 512}, (_, i) => row(i));
@@ -177,17 +177,17 @@ test('B2-04 ordinary JSON skips binary scratch, exact UTF-8 boundary still check
   // Array tag and count, then two string tags and respective 4/3-byte lengths.
   const exact = ['測'.repeat(1000000), '量'.repeat(398097) + 'xy'];
   const bytes = FrameValue.encode(exact);
-  assert.equal(bytes.byteLength, limits.bytes);
+  assert.equal(bytes.byteLength, 4194304);
   assert.deepEqual(json(exact), exact);
   assert.equal(frameWasm.authorValidate(0, bytes), '');
-  assert.throws(() => json([exact[0], exact[1] + '!']), /encoded limit/);
-  assert.equal(encodes, 2);
-  // Repeated strings intern on the wire, although every occurrence counts as text.
+  const over = [exact[0], exact[1] + '!'];
+  assert.deepEqual(json(over), over);
+  assert.equal(frameWasm.authorValidate(0, FrameValue.encode(over)), '');
   assert.deepEqual(json([exact[0], exact[0]]), [exact[0], exact[0]]);
-  assert.equal(encodes, 3);
+  assert.equal(encodes, 0);
 });
 
-test('G21-01 text budget charges keys and string values at the same Web and WASM boundary', () => {
+test('G21-01 large keys and strings keep the same Web and WASM representation', () => {
   const units = v => {
     if (typeof v === 'string') return v.length;
     if (Array.isArray(v)) return v.reduce((n, child) => n + units(child), 0);
@@ -206,24 +206,19 @@ test('G21-01 text budget charges keys and string values at the same Web and WASM
       records[1].payload.text = 'b'.repeat(Math.ceil(available / 2) + offset);
       assert.equal(units(value), limit + offset);
       const error = frameWasm.authorValidate(3, FrameValue.encode(value));
-      if (offset > 0) {
-        assert.match(error, /text limit/);
-        assert.throws(() => data.envelope(value), /text limit/);
-      } else {
-        assert.equal(error, '');
-        assert.deepEqual(data.envelope(value), value);
-      }
+      assert.equal(error, '');
+      assert.deepEqual(data.envelope(value), value);
     }
   }
 });
 
-test('G21-01 numeric object keys still count and array shape stays strict', () => {
+test('G21-01 numeric object keys retain large text and array shape stays strict', () => {
   const text = 'z'.repeat(1048576);
   const object = {0: text, 1: text.slice(1)};
   assert.deepEqual(data.json([text, text]), [text, text]);
   assert.equal(frameWasm.authorValidate(0, FrameValue.encode([text, text])), '');
-  assert.throws(() => data.json(object), /text limit/);
-  assert.match(frameWasm.authorValidate(0, FrameValue.encode(object)), /text limit/);
+  assert.deepEqual(data.json(object), object);
+  assert.equal(frameWasm.authorValidate(0, FrameValue.encode(object)), '');
   object[1] = text.slice(2);
   assert.deepEqual(data.json(object), object);
   assert.equal(frameWasm.authorValidate(0, FrameValue.encode(object)), '');
@@ -303,7 +298,7 @@ test('G13-04 independent UTF-8, UTF-16 and interned reference bytes agree', () =
   ]);
   const boundary = 'param:' + 'x'.repeat(120) + '📐';
   for (const wide of [false, true]) {
-    for (const field of ['param:"Ω"\\📐', boundary]) {
+    for (const field of ['param:"Ω"\\📐', boundary, boundary + 'x']) {
       const input = wire(field, wide), expected = {kind: 'field', owner, field};
       assert.equal(frameWasm.authorValidate(1, input), '');
       const ref = data.reference(FrameValue.decode(input));
@@ -311,7 +306,7 @@ test('G13-04 independent UTF-8, UTF-16 and interned reference bytes agree', () =
       assert.deepEqual(ref, expected);
       assert.deepEqual(FrameValue.encode(expected), wire(field, false));
     }
-    for (const invalidBytes of [wire('', wide), wire(boundary + 'x', wide),
+    for (const invalidBytes of [wire('', wide), wire('__proto__', wide),
       wire('name', wide, 0), wire('name', wide, 9)]) {
       assert.notEqual(frameWasm.authorValidate(1, invalidBytes), '');
       assert.throws(() => data.reference(FrameValue.decode(invalidBytes)));
@@ -335,12 +330,11 @@ test('B2-10 WASM checks canonical bytes when UTF-16 input expands near the limit
   for (const suffix of ['x', 'xy', 'xyz']) {
     const tail = '量'.repeat(398097) + suffix;
     const wire = Buffer.concat([Buffer.from([9, 2]), start, wide(tail)]);
-    assert.ok(wire.byteLength < data.limits.bytes);
+    assert.ok(wire.byteLength < 4194304);
     const canonical = FrameValue.encode([prefix, tail]);
-    assert.equal(canonical.byteLength, data.limits.bytes - 2 + suffix.length);
+    assert.equal(canonical.byteLength, 4194304 - 2 + suffix.length);
     const result = frameWasm.authorValidate(0, wire);
-    if (suffix === 'xyz') assert.match(result, /encoded limit/);
-    else assert.equal(result, '');
+    assert.equal(result, '');
   }
   const interned = Buffer.concat([Buffer.from([9, 2]), start, Buffer.from([8, 0])]);
   assert.equal(frameWasm.authorValidate(0, interned), '');

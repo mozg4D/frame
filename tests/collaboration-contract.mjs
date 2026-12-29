@@ -77,10 +77,10 @@ async function exercise(host,call) {
     await refused(run({...edit,expected}),'INVALID_ARGUMENT');
     await refused(receipt(edit),'NOT_FOUND');
   }
-  for(const invalid of [{args:'{}'},{args:null},{args:[]},{expected:'{}'},{document:null},{extra:true},{requestId:'\u3000'},{requestId:'x'.repeat(129)}])
+  for(const invalid of [{args:'{}'},{args:null},{args:[]},{expected:'{}'},{document:null},{extra:true},{requestId:'\u3000'}])
     await refused(run({...edit,...invalid}),'INVALID_ARGUMENT');
   await events(after,[]);
-  const emptyPin={session:b,requestId:'empty',name:'fields.read',args:{owner:id,field:'name'}};
+  const emptyPin={session:b,requestId:'empty'.repeat(35),name:'fields.read',args:{owner:id,field:'name'}};
   assert.equal((await run({...emptyPin,document:''})).state,'complete');
   await refused(run(emptyPin),'REQUEST_ID_REUSED');
   const admitted=await state();
@@ -174,9 +174,15 @@ async function exercise(host,call) {
     for(let i=0;i<count;i++)
       assert.equal((await run({session,requestId:prefix+i,name:'fields.read',args:{owner:id,field:'name'}})).state,'complete');
   };
-  await fill(a,'evict-',128);
+  await fill(a,'first-',129);
+  assert.equal((await receipt(later)).resultAvailable,true);
+  // Evict by real payload weight. Return to the same authoring state.
+  const heavy='record'.repeat(20000);
+  await call('scene.update',{id,name:heavy});
+  await fill(a,'evict-',40);
   assert.equal((await receipt(later)).resultAvailable,false);
-  await fill(a,'more-',385);
+  assert.equal((await history('undo')).changed,true);
+  await fill(a,'more-',344);
   const now=await state();
   assert.equal((await run(make)).resultAvailable,false);
   await events(now,[]);

@@ -85,7 +85,13 @@ bool writeOwnerIds(std::span<u8> wire, size_t count, ReadOwner readOwner) {
 
 // Low-level HASH prediction transforms (exact match to FrameHash.prepare / FrameHash.restore)
 bool preparePredict(std::span<const u8> raw, RecordType type, std::vector<u8>& out);
-bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8>& out, std::string* outError = nullptr);
+struct PredictionChecks {
+    bool finite = true;
+    std::optional<u32> maxExclusive;
+    i64* maximum = nullptr;
+};
+bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8>& out,
+                    std::string* outError = nullptr, PredictionChecks checks = {});
 
 constexpr u32 typeWidth(RecordType t) {
     switch (t) {
@@ -105,7 +111,7 @@ enum OwnerField : u8 {
 };
 u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags,
                const std::array<f64, 12>* local, bool hasPivot);
-constexpr bool writeUnits(u32 display, u32 rescale) { return display != 2 || rescale != 2; }
+constexpr bool writeUnits(u32 display, u32 rescale) { return display != kMillimeters || rescale != kMillimeters; }
 
 // A sink consumes one field at a time. Windows supplies the addressed
 // payload immediately. WASM compiles the same finite sequences once so
@@ -191,7 +197,7 @@ struct HashDocument {
     std::vector<HashMaterial> materials;
     std::vector<HashAsset>    assets;
     std::vector<f64>          camera;
-    std::array<u8, 2>         units{2, 2}; // Default mm
+    std::array<u8, 2>         units{kMillimeters, kMillimeters};
     bool                      hasUnits = false;
     std::optional<FrameValue>     globalParameters;
     std::vector<UnknownHashRecord> unknownRecords; // Unrecognized records preserved verbatim on round-trip
@@ -246,8 +252,6 @@ bool mergeHashToScene(const HashDocument& doc,
 std::optional<PhysicsCollider> physicsCollider(const FrameValue& row, f64 scaleMm = 1.);
 // The public physics.inspect and HASH records use the same millimetre-based configuration.
 FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale);
-
-u8 webShadingIndexToNative(u8 webIdx);
 
 // The main perspective, layout and shading have the same wire values
 // for inspect, view.set and HASH. Empty means no camera was supplied.

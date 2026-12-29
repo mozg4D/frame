@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_hardware_links, require_command_validation_links, require_journal_links, author_merge_helper, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_orient_links,
+from links import (require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -26,6 +26,20 @@ def scan_text(text, lang='js'):
 
 
 class InventoryTests(unittest.TestCase):
+    def test_value_wire_projection_and_links(self):
+        root = Path(__file__).resolve().parents[2]
+        header = 'native/src/core/frame_value_wire.hpp'
+        sources = {k: (root / k).read_text(encoding='utf-8') for k in (header, 'index.html')}
+        symbols = {'frame::hash::encodeFrameValue', 'frame::hash::decodeFrameValue'}
+        unit = {'frame_value.cpp'}
+        self.assertEqual(require_value_wire(sources, symbols, symbols, unit)['symbols'], sorted(symbols))
+        for missing in symbols:
+            with self.assertRaises(ValueError):
+                require_value_wire(sources, symbols, symbols - {missing}, unit)
+        sources[header] = sources[header].replace('value & 127', 'value & 126')
+        with self.assertRaises(ValueError):
+            require_value_wire(sources, symbols, symbols, unit)
+
     def test_receipt_selection(self):
         with patch('architecture.subprocess.check_output') as git:
             self.assertEqual(receipt_for('U2.2e')['stage'], 'U2.2e')
@@ -106,15 +120,35 @@ class InventoryTests(unittest.TestCase):
         pc = {'frame::' + name for name in ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
               'spline_authoring::TangentCarry::apply', 'spline_edit::ControlDrag::setHandle',
               'spline_edit::subdivideSegmentAt', 'spline_authoring::splitSegment',
+              'cage_resolver::resolveCage', 'cage_resolver::resolveCageCells',
+              'surface_builder::classifyQuad', 'surface_builder::classifySurfaceCell',
               'spline_authoring::planSplineCopies', 'spline_edit::appendSplineCopies',
               'spline_line_cut::execute', 'editor::cutSplineInView', 'validSplineBoundaries', 'decodeSplineBlob')}
-        objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp'}
+        objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp',
+                   'cage_resolver.cpp', 'spline_generators.cpp', 'surface_builder.cpp'}
         abi = {'frame_wasm_spline_' + name for name in
-               ('tangent_ends', 'set_soft', 'carry_handles', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'line_cut', 'copy_plan')}
+               ('tangent_ends', 'set_soft', 'carry_handles', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'split_edit', 'line_cut', 'copy_plan')}
+        abi.update({'frame_wasm_spline_classify_cell', 'frame_wasm_spline_surface_kinds', 'frame_wasm_cage_resolve',
+                    'frame_wasm_cage_translated_rings', 'frame_wasm_cage_ring_candidate'})
         reader = 'frame::(anonymous namespace)::readBoundaries'
         pc.add(reader)
         web = {'frame::spline_authoring::splitSpan', reader}
         rows = require_spline_links(pc, web, objects, abi, abi, abi)
+        native = """ 0001:0000 ?resolveSplineCells@frame@@YA?AV?$vector@USplineCell@frame@@ 140001000 f spline_patch.cpp.obj
+ 0001:0010 ?resolveCage@cage_resolver@frame@@ 140001010 f cage_resolver.cpp.obj"""
+        code = bytearray(32)
+        struct.pack_into('<Bi', code, 2, 0xe8, 9)
+        self.assertTrue(inlined_resolver_calls(native, code))
+        self.assertFalse(inlined_resolver_calls(native.replace('SplineCell@', 'Other@'), code))
+        code[3] += 1
+        self.assertFalse(inlined_resolver_calls(native, code))
+        resolver = (pc - {'frame::cage_resolver::resolveCageCells'}) | {'frame::resolveSplineCells'}
+        present = web | {'frame::cage_resolver::resolveCage'}
+        call = require_spline_links(resolver, present, objects, abi, abi, abi, resolver_calls=True)
+        self.assertFalse(call['splineResolver']['desktopCallerStandalone'])
+        for consumers, evidence in ((present, False), (web, True)):
+            with self.assertRaisesRegex(ValueError, 'splineResolver'):
+                require_spline_links(resolver, consumers, objects, abi, abi, abi, resolver_calls=evidence)
         folded = pc - {'frame::spline_edit::setVertexHandles'}
         both = web | {'frame::spline_authoring::editTangents'}
         for present, evidence in [(both, False), (web, True)]:
@@ -122,7 +156,11 @@ class InventoryTests(unittest.TestCase):
                 require_spline_links(folded, present, objects, abi, abi, abi, tangent_calls=evidence)
         inline = require_spline_links(folded, both, objects, abi, abi, abi, tangent_calls=True)
         self.assertFalse(inline['tangentEdit']['desktopCallerStandalone'])
-        self.assertEqual(set(rows), {'tangentEdit', 'tangentCarry', 'splineBoundary', 'splineSplit', 'splineCut', 'splineCopy'})
+        self.assertEqual(set(rows), {'tangentEdit', 'tangentCarry', 'splineBoundary', 'splineSplit', 'splineCut', 'splineCopy',
+                                     'splineClassification', 'splineResolver'})
+        for key in ('splineClassification', 'splineResolver'):
+            with self.assertRaisesRegex(ValueError, key):
+                require_spline_links(pc - {rows[key]['implementation']}, web, objects, abi, abi, abi)
         for symbol in ['frame::spline_authoring::planSplineCopies', 'frame::spline_edit::appendSplineCopies']:
             with self.assertRaisesRegex(ValueError, 'splineCopy'):
                 require_spline_links(pc - {symbol}, web, objects, abi, abi, abi)
@@ -379,7 +417,7 @@ class InventoryTests(unittest.TestCase):
                     require_replica_links(*args[:i], names - {name}, *args[i+1:])
 
     def test_patch_control_owners(self):
-        calculators = {'frame::fast_patch::' + name for name in ('cadEdgeSamples', 'organicEdgeSamples', 'controlOrigin')}
+        calculators = {'frame::fast_patch::' + name for name in ('cadEdgeKnots', 'sampleCadKnots', 'organicEdgeSamples', 'controlOrigin')}
         pc = calculators | {'frame::RmfRibbonDrag::begin', 'frame::RmfRibbonDrag::update',
                             'frame::render::VisBufRenderer::beginSplinePreview', 'frame::app::SplineDragPreview::draw',
                             'frame::render::Dx12SplinePatchGenerator::recordPlan'}
@@ -400,8 +438,8 @@ class InventoryTests(unittest.TestCase):
     def test_batch_link_evidence(self):
         validator = 'frame::editor::BatchSymbols::validate'
         step = 'frame::editor::CommandService::step'
-        abi = {'frame_wasm_batch_plan_v2', 'frame_wasm_command_open_v1',
-               'frame_wasm_command_step_v1', 'frame_wasm_command_close_v1'}
+        abi = {'frame_wasm_batch_plan_v3', 'frame_wasm_command_open_v1',
+               'frame_wasm_command_step_v1', 'frame_wasm_command_close_v2'}
         native = (' ?check@BatchChecks@?A0x1@editor@frame@@PEAUBatchBinding@34@@Z f frame_editor:frame_ai_bridge.cpp.obj\n'
                   ' ?preflightBatchCall@?A0x1@editor@frame@@UBatchChecks@123@ f frame_editor:frame_ai_bridge.cpp.obj')
         args = [{step}, set(), {'command_service.cpp'}, abi, abi, abi, native]
@@ -458,9 +496,13 @@ class InventoryTests(unittest.TestCase):
                     require_radiance_links(*args[:i], required - {name}, *args[i+1:])
 
     def test_clearance_links(self):
-        pc = {'frame::clearance::computeClosestPoints', 'frame::clearance::computeSweptClearance'}
-        abi = {'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept'}
-        args = [pc, set(), {'clearance_kernel.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
+        shared = {'frame::clearance::' + name for name in
+                  ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
+        pc = shared | {'frame::clearance::groupParts', 'frame::clearance::normalizeDirection'}
+        abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_projection_v1', 'frame_wasm_clearance_copies_v1',
+               'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept'}
+        web = shared | {'frame::clearance::ProjectionInterval::project'}
+        args = [pc, web, {'clearance_kernel.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
         self.assertEqual(set(require_clearance_links(*args)['wasmExports']), abi)
         for i, required in enumerate(args):
             for name in required:
@@ -567,6 +609,14 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_rescale_links(pc, set(), objects, set(), exports, refs)
 
+    def test_numeric_expression_requires_parser_field_and_abi(self):
+        abi, parser = 'frame_wasm_eval_expr', 'frame::parseFiniteExpression'
+        args = [{parser}, set(), {'pure_math.cpp', 'editor_ui_frame.cpp'}, {abi}, [abi], {abi}]
+        self.assertEqual(require_expression_links(*args)['wasmExport'], abi)
+        for i in (0, 2, 3, 4, 5):
+            with self.assertRaises(ValueError):
+                require_expression_links(*args[:i], set(), *args[i + 1:])
+
     def test_numeric_scrub_link_proof_requires_objects_symbol_and_wasm_export(self):
         pc = {'frame::editor::advanceNumericScrub'}
         objects = {'numeric_scrub.cpp', 'editor_ui_frame.cpp'}
@@ -604,8 +654,7 @@ class InventoryTests(unittest.TestCase):
         abis = ['frame_wasm_field_validate_text_v1',
                 'frame_wasm_field_write_preflight_v1',
                 'frame_wasm_field_native_options_v2',
-                'frame_wasm_field_validate_number_v1',
-                'frame_wasm_field_response_v1']
+                'frame_wasm_field_validate_number_v1']
         proof = require_fields_links(pc, web, objects, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
         self.assertTrue(proof['wasmBatchStandalone'])
@@ -634,7 +683,7 @@ class InventoryTests(unittest.TestCase):
               'frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo'}
         objects = {'command_service.cpp', 'documentation.cpp', 'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp',
                    'scene_instances.cpp', 'scene_hierarchy.cpp', 'parent_edit.cpp'}
-        abi = {'frame_wasm_history_cut_v1', 'frame_wasm_doc_status_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1',
+        abi = {'frame_wasm_history_cut_v2', 'frame_wasm_doc_status_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1',
                'frame_wasm_move_rows_v1', 'frame_wasm_duplicate_rows_v1'}
         web = {'frame::Mat4d::tryInverseAffine', 'frame::doc::references'}
         for missing in web:
@@ -655,7 +704,7 @@ class InventoryTests(unittest.TestCase):
                 require_transfer_links(pc, web, objects, abi, abi, abi - {missing})
 
         # Exercise the same inlining as the Scene Doc Release build.
-        search_guards = {'frame::doc::Search::~Search', 'frame::SceneDocStore::text', 'frame::hash::utf16Units'}
+        search_guards = {'frame::editor::ai_detail::registerViewAndDiagnostics::bind<u32>', 'frame::SceneDocStore::text', 'frame::hash::utf16Units'}
         inlined = (pc - {'frame::doc::search'}) | search_guards
         search = require_transfer_links(inlined, web, objects, abi, abi, abi)['docSearch']
         self.assertFalse(search['desktopStandalone'])
@@ -680,14 +729,23 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_transfer_links(templated - {'frame::doc::referencesIn'}, web, objects, abi, abi, abi)
 
-        line = ' 0001:00617360 ??R<lambda_1>@?1??mergeAuthorEnvelopes@author@editor@frame@@UAuthorUsage@234@ f scene:author_contract.cpp.obj'
-        self.assertTrue(author_merge_helper(line))
-        for bad in (' f ', 'UAuthorUsage@', 'author_contract.cpp', 'mergeAuthorEnvelopes@', '??R<lambda_'):
-            self.assertFalse(author_merge_helper(line.replace(bad, '')))
+        native = """ 0001:0000 ?prepare@AuthorTransfer@frame@@ 140001000 f scene:scene_store.cpp.obj
+ 0001:0020 ?validateAuthorJsonValue@author@editor@frame@@ 140001020 f scene:author_contract.cpp.obj
+ 0001:0030 ?remapAuthorRefsArray@author@editor@frame@@ 140001030 f scene:author_contract.cpp.obj
+ 0001:0040 ?orderAuthorRecordFields@author@editor@frame@@ 140001040 f scene:author_contract.cpp.obj"""
+        code = bytearray(80)
+        for at, target in ((1, 32), (8, 48), (16, 64)):
+            struct.pack_into('<Bi', code, at, 0xe8, target - at - 5)
+        self.assertTrue(author_merge_calls(native, code))
+        self.assertFalse(author_merge_calls(native.replace('scene_store.cpp', 'bad.cpp'), code))
+        for at in (1, 8, 16):
+            wrong = code.copy()
+            wrong[at + 1] += 1
+            self.assertFalse(author_merge_calls(native, wrong))
         folded = pc - {'frame::editor::author::mergeAuthorEnvelopes'}
         parts = {'frame::editor::author::' + n for n in ('remapAuthorRefsArray', 'orderAuthorRecordFields')}
         proof = require_transfer_links(folded | parts, web | parts, objects, abi, abi, abi, merge_helper=True)
-        self.assertIn('usage check', proof['authorMerge']['desktop'])
+        self.assertIn('validation, remap and order', proof['authorMerge']['desktop'])
         for missing in parts:
             with self.assertRaises(ValueError):
                 require_transfer_links(folded | parts, (web | parts) - {missing}, objects, abi, abi, abi, merge_helper=True)

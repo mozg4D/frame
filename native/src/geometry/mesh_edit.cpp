@@ -510,7 +510,7 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
         mesh.triMaterialIds.resize(out.triCount, 0u);
         for (u32 f = 0; f < out.triCount; ++f) {
             const i32 s = out.sourceFaces[f];
-            if (s >= 0 && static_cast<u32>(s) < oldTriCount) mesh.triMaterialIds[f] = oldMats[static_cast<u32>(s)];
+            if (s >= 0 && static_cast<u32>(s) < oldTriCount) mesh.triMaterialIds.set(f, oldMats[static_cast<u32>(s)]);
         }
     }
     if (hasEdge && out.sourceFaces.size() == out.triCount) {
@@ -682,7 +682,7 @@ bool installPolyEditGeometry(CanonicalMesh& mesh, const web_poly::PolyEditOutput
             if (mode != EdgeFlagTransfer::UniqueSource || counts[index] == 1u) channel[f] = old[index];
         }
     };
-    remapFaces(mesh.triMaterialIds);
+    mesh.triMaterialIds.visit(remapFaces);
     remapFaces(mesh.triCellIds);
     remapFaces(mesh.triCurvatureMask);
     remapFaces(mesh.triEdgeFlags, edgeFlags);
@@ -1105,12 +1105,12 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
         const bool srcHasTriMats = (m.triMaterialIds.size() == tc) && !m.materialPalette.empty();
         if (srcHasTriMats) {
             st.mats.resize(tc, kInvalidU32);
-            for (size_t t = 0; t < tc; ++t) {
-                const u16 sLocal = m.triMaterialIds[t];
-                if (sLocal > 0u && static_cast<size_t>(sLocal - 1u) < m.materialPalette.size()) {
-                    st.mats[t] = m.materialPalette[sLocal - 1u];
+            m.triMaterialIds.visit([&](const auto& ids) {
+                for (size_t t = 0; t < tc; ++t) {
+                    const u32 slot = ids[t];
+                    if (slot && slot <= m.materialPalette.size()) st.mats[t] = m.materialPalette[slot - 1u];
                 }
-            }
+            });
         }
         storage.push_back(std::move(st));
         const OwnedPartStorage& ref = storage.back();
@@ -1499,10 +1499,9 @@ void geodesicWeights(const PolygonGraph& graph, const auto& point, std::span<con
     }
 
     outWeights.resize(vertCount);
-    const f64 invR = kPiD / radius;
     for (u32 i = 0; i < vertCount; ++i) {
         const f64 x = dist[i];
-        outWeights[i] = (x > radius) ? 0.0f : static_cast<f32>(0.5 + 0.5 * std::cos(x * invR));
+        outWeights[i] = (x > radius) ? 0.0f : static_cast<f32>(0.5 + 0.5 * std::cos((x / radius) * kPiD));
     }
 }
 
@@ -1569,12 +1568,12 @@ std::vector<u32> selectConnectedIsland(const CanonicalMesh& mesh, const LogicalM
 
 std::vector<f32> computeSoftSelectionWeights(const LogicalMeshTopology& topo,
                                              std::span<const u32> seedLogicalVerts,
-                                             f32 radius,
+                                             f64 radius,
                                              const Mat4d* ownerWorld) {
     const u32 nv = topo.logicalVertexCount();
     std::vector<f32> weights(nv, 0.0f);
     if (nv == 0 || seedLogicalVerts.empty()) return weights;
-    if (!std::isfinite(radius) || radius <= 1e-12f) {
+    if (!std::isfinite(radius) || radius <= 0.0) {
         for (u32 v : seedLogicalVerts) if (v < nv) weights[v] = 1.0f;
         return weights;
     }
@@ -1939,24 +1938,17 @@ bool assignMaterialToFaces(CanonicalMesh& mesh,
     if (mesh.triMaterialIds.size() != triCount) {
         mesh.triMaterialIds.assign(triCount, 0u);
     }
-    u16 paletteSlot = 0;
-    for (size_t i = 0; i < mesh.materialPalette.size(); ++i) {
-        if (mesh.materialPalette[i] == globalMaterialId) {
-            paletteSlot = static_cast<u16>(i + 1u);
-            break;
-        }
-    }
-    if (paletteSlot == 0) {
-        mesh.materialPalette.push_back(globalMaterialId);
-        paletteSlot = static_cast<u16>(mesh.materialPalette.size());
-    }
+    auto& palette = mesh.materialPalette;
+    const auto at = std::find(palette.begin(), palette.end(), globalMaterialId);
+    const auto slot = static_cast<u32>(at - palette.begin()) + 1u;
+    if (at == palette.end()) palette.push_back(globalMaterialId);
     bool changed = false;
-    for (u32 f : faceIndices) {
-        if (f < triCount) {
-            mesh.triMaterialIds[f] = paletteSlot;
+    mesh.triMaterialIds.write(slot, [&](auto& ids, auto value) {
+        for (u32 f : faceIndices) if (f < triCount) {
+            ids[f] = value;
             changed = true;
         }
-    }
+    });
     return changed;
 }
 
@@ -4524,15 +4516,9 @@ bool connectMeshes(std::span<const ConnectPartInput> parts,
         return false;
     }
 
-    std::unordered_map<u32, u16> globalMatToSlot;
-    auto registerMatSlot = [&](u32 globalMatId) -> u16 {
-        if (globalMatId == kInvalidU32) return 0u;
-        if (auto it = globalMatToSlot.find(globalMatId); it != globalMatToSlot.end()) return it->second;
-        if (out.materialPalette.size() >= 65534u) return 0u;
-        out.materialPalette.push_back(globalMatId);
-        const u16 slot = static_cast<u16>(out.materialPalette.size());
-        globalMatToSlot.emplace(globalMatId, slot);
-        return slot;
+    MaterialSlotMap globalMatToSlot;
+    auto registerMatSlot = [&](u32 id) {
+        return registerMaterialSlot(out.materialPalette, globalMatToSlot, id);
     };
 
     out.mesh.vertices.reserve(static_cast<size_t>(totalVerts) * 3u);
@@ -4581,7 +4567,7 @@ bool connectMeshes(std::span<const ConnectPartInput> parts,
         const bool srcHasMats  = part.matIdsPtr && (part.matIdCount >= tc);
         const bool srcHasEdges = part.edgeFlagsPtr && (part.edgeFlagCount >= tc);
         const bool srcHasCells = part.cellIdsPtr && (part.cellIdCount >= tc);
-        const u16 baseSlot = out.hasMultiMat ? registerMatSlot(part.baseMaterialId) : 0u;
+        const u32 baseSlot = out.hasMultiMat ? registerMatSlot(part.baseMaterialId) : 0u;
         u32 maxLocalCell = 0u;
 
         for (u32 t = 0; t < tc; ++t) {
@@ -4625,7 +4611,7 @@ bool connectMeshes(std::span<const ConnectPartInput> parts,
                 }
             }
             if (out.hasMultiMat) {
-                u16 slot = baseSlot;
+                u32 slot = baseSlot;
                 if (srcHasMats && part.matIdsPtr[t] != kInvalidU32) {
                     slot = registerMatSlot(part.matIdsPtr[t]);
                 }

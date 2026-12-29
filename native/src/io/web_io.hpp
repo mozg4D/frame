@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/expansion_budget.hpp"
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/spline_patch.hpp"
@@ -7,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <numeric>
 #include <span>
 #include <string>
 #include <string_view>
@@ -23,6 +25,28 @@ namespace frame::io {
 // -----------------------------------------------------------------------------
 // 1. SVG (Full W3C Path M/L/H/V/C/S/Q/T/A/Z, Shapes, viewBox, <use>, transforms)
 // -----------------------------------------------------------------------------
+
+// Visit leaves in parameter order. Stop at representable precision even
+// for a degenerate span, keeping the host stack independent of refinement.
+template<class Fit>
+bool fitIntervals(f64 a, f64 b, ExpansionBudget& budget, size_t bytesPerSplit, Fit fit) {
+    std::vector<f64> ends;
+    for (;;) {
+        bool split = false;
+        if (!fit(a, b, split)) return false;
+        if (split) {
+            const f64 mid = std::midpoint(a, b);
+            if (a == mid || b == mid || !budget.take(bytesPerSplit)) return false;
+            ends.push_back(b);
+            b = mid;
+        } else {
+            if (ends.empty()) return true;
+            a = b;
+            b = ends.back();
+            ends.pop_back();
+        }
+    }
+}
 
 struct SvgDecodeOptions {
     bool strictNamespace = true; // Require xmlns="http://www.w3.org/2000/svg"

@@ -1,6 +1,7 @@
 #include "core_coverage_combinations.hpp"
 
 #include "core/job_system.hpp"
+#include "core/protocol_json.hpp"
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
 #include "editor/command_bus.hpp"
@@ -381,11 +382,17 @@ void jsonBoundaryCoverage(CoverageChecks& c) {
         rejected(request("int", literal), "int64 coercion " + literal);
     for (const std::string literal : {"-1", "4294967296", "1.5", "1e30"})
         rejected(request("id", literal), "entity handle coercion " + literal);
-    rejected("{\"op\":\"listTools\",\"nested\":" + std::string(40, '[') + "0" + std::string(40, ']') + "}",
-             "excessive nesting depth");
-    c.expect(editor::executeFrameAiJson(
-        "{\"op\":\"listTools\",\"nested\":" + std::string(8, '[') + "0" + std::string(8, ']') + "}", bus, scene).starts_with("{\"ok\":true"),
-        "bounded nested JSON remains accepted");
+    const std::string deep = std::string(16384, '[') + R"({"x":1})" + std::string(16384, ']');
+    const auto nested = R"({"op":"listTools","nested":)" + deep + "}";
+    c.expect(editor::executeFrameAiJson(nested, bus, scene).starts_with("{\"ok\":true"),
+             "nested request consumes no recursive call frames");
+    rejected(nested.substr(0, nested.size() - 2), "truncated nested request");
+    hash::FrameValue tree, roundtrip;
+    std::vector<u8> bytes;
+    std::string deepText;
+    c.expect(protocol::JsonParser(deep).parse(tree) && hash::encodeFrameValue(hash::FrameValue(tree), bytes) &&
+             hash::decodeFrameValue(bytes, roundtrip) && protocol::appendJson(roundtrip, deepText) && deepText == deep,
+             "deep values copy, encode and decode exactly");
     for (const auto& [literal, expected] : std::vector<std::pair<std::string, std::string>>{
             {R"("\u041f\u0440\u0438\u0432\u0435\u0442")", "\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82"},
             {R"("\uD83D\uDE80")", "\xf0\x9f\x9a\x80"},

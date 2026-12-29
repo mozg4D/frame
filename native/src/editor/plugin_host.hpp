@@ -13,7 +13,6 @@ struct PluginCommandDesc {
     std::string name;
     std::string description;
     std::string targetCommand; // Optional underlying CommandBus command name
-    std::string inputSchemaJson; // Manifest/API JSON; never scene authoring
     bool        readOnly = false;
     bool        nativeHostDiagnostic = false;
 };
@@ -32,9 +31,7 @@ struct PluginManifest {
     std::vector<PluginCommandDesc> commands;
     std::vector<std::string>       objects;
     std::vector<std::string>       tags;
-    std::string                    objectDefinitionsJson = "[]";
-    std::string                    tagDefinitionsJson = "[]";
-    std::string                    rawJson;
+    hash::FrameValue              metadata;
 };
 
 // WASM-clean Core Plugin Host: discovers canonical `plugins/*/plugin.json` packages
@@ -53,8 +50,8 @@ public:
     PluginManifest*       findMut(const std::string& id);
     const std::vector<PluginManifest>& all() const { return plugins_; }
 
-    std::string serializeListJson(bool enabledOnly = false) const;
-    std::string serializeDescribeJson(const std::string& id) const;
+    hash::FrameValue listValue(bool enabledOnly = false) const;
+    hash::FrameValue describeValue(const std::string& id) const;
 
 private:
     std::vector<PluginManifest> plugins_;

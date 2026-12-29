@@ -52,7 +52,7 @@ if (process.argv.includes('--check-adapter')) {
     });
     report.shared = await page.evaluate(async options => {
       const {runSharedContractSuite} = await import('/tests/shared-contract-suite.mjs');
-      return runSharedContractSuite(frameAI, {...options, progress: r => console.log(`[shared/web] ${r.status} ${r.id} (${r.ms.toFixed(1)} ms, ${r.checks} assertions)`)});
+      return runSharedContractSuite(frameAI, {...options, managedPrograms:true, progress: r => console.log(`[shared/web] ${r.status} ${r.id} (${r.ms.toFixed(1)} ms, ${r.checks} assertions)`)});
     }, {filter: option('filter', ''), schemaChecks: !process.argv.includes('--no-schema')});
     if (process.argv.includes('--legacy-suite')) {
       report.legacy = await page.evaluate(async () => {

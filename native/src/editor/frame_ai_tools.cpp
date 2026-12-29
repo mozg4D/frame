@@ -5,15 +5,9 @@
 #include "editor/ungroup.hpp"
 #include "editor/inspection.hpp"
 #include "geometry/cage_resolver.hpp"
-#include <ranges>
-#include <type_traits>
-
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#include <share.h>
-#include <sys/stat.h>
-#endif
+#include "scene/lighting.hpp"
+#include <charconv>
+#include <chrono>
 
 namespace frame::editor {
 
@@ -85,7 +79,6 @@ bool buildSubsetSceneForIds(const SceneStore& scene,
                 const u32 effMat = scene.effectiveMaterialId(eid);
                 if (effMat != kInvalidU32 && effMat < scene.materials().size()) {
                     snap.materialId = effMat;
-                    snap.colorRgba8 = scene.materials()[effMat].previewRgba8();
                 }
             }
         }
@@ -115,93 +108,122 @@ bool writeBytesToFile(const std::filesystem::path& outPath,
                       std::span<const u8> bytes,
                       bool createOnly,
                       std::string& outErr) {
-    if (createOnly) {
+    // Stage replacements beside the target. A short write, close or rename
+    // failure must leave the previous project intact. An exclusive new file is
+    // written directly so createOnly also works on volumes without hard links.
+    const auto path = createOnly ? outPath : outPath.parent_path() /
+        (".frame-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp");
+    std::ofstream out(path, std::ios::binary | std::ios::noreplace);
+    if (!out.is_open()) {
         std::error_code ec;
-        if (std::filesystem::exists(outPath, ec)) {
-            outErr = "FILE_EXISTS: File already exists and createOnly is true";
-            return false;
-        }
-#ifdef _WIN32
-        int fd = -1;
-        const errno_t err = _wsopen_s(&fd, outPath.c_str(),
-                                      _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
-                                      _SH_DENYNO, _S_IREAD | _S_IWRITE);
-        if (err != 0 || fd < 0) {
-            outErr = (err == EEXIST) ? "FILE_EXISTS: File already exists and createOnly is true"
-                                     : "Failed to write file";
-            return false;
-        }
-        FILE* f = _fdopen(fd, "wb");
-        if (!f) {
-            _close(fd);
-            outErr = "Failed to write file";
-            return false;
-        }
-#else
-        FILE* f = std::fopen(outPath.c_str(), "wbx");
-        if (!f) {
-            outErr = (errno == EEXIST) ? "FILE_EXISTS: File already exists and createOnly is true"
-                                       : "Failed to write file";
-            return false;
-        }
-#endif
-        const size_t wrote = bytes.empty() ? 0u : std::fwrite(bytes.data(), 1u, bytes.size(), f);
-        const bool good = (wrote == bytes.size()) && (std::fflush(f) == 0);
-        std::fclose(f);
-        if (!good) outErr = "Failed to write file";
-        return good;
+        outErr = createOnly && std::filesystem::exists(outPath, ec)
+            ? "FILE_EXISTS: File already exists and createOnly is true" : "Failed to create file";
+        return false;
     }
-    std::ofstream ofs(outPath, std::ios::binary);
-    if (!ofs.is_open()) { outErr = "Failed to write file"; return false; }
-    if (!bytes.empty()) {
-        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    }
-    ofs.flush();
-    if (!ofs.good()) { outErr = "Failed to write file"; return false; }
-    return true;
+    if (!bytes.empty()) out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    std::error_code ec;
+    if (out.good()) {
+        if (createOnly) return true;
+        std::filesystem::rename(path, outPath, ec);
+        if (!ec) return true;
+        outErr = "Failed to replace file: " + ec.message();
+    } else outErr = "Failed to write file";
+    std::filesystem::remove(path, ec);
+    return false;
 }
 
-static std::string selectedHashes(const SceneStore& scene) {
-    std::string list = "[";
-    list.reserve(2 + scene.selectedCount() * size_t{35});
-    for (const auto id : scene.selectionOrder()) {
-        if (list.size() > 1) list += ',';
-        list += '"' + scene.guids()[scene.toDense(id)].toHex() + '"';
-    }
-    list += ']';
+static FrameValue selectedHashes(const SceneStore& scene) {
+    auto list = reply::array(scene.selectedCount());
+    for (const auto id : scene.selectionOrder()) reply::item(list, scene.guids()[scene.toDense(id)].toHex());
     return list;
 }
 
-static std::string primaryHash(const SceneStore& scene) {
+static FrameValue primaryHash(const SceneStore& scene) {
+    FrameValue value;
     const auto primary = scene.selectedEntity();
-    return scene.isAlive(primary) ? '"' + scene.guids()[scene.toDense(primary)].toHex() + '"' : "null";
+    if (scene.isAlive(primary)) reply::assign(value, scene.guids()[scene.toDense(primary)].toHex());
+    return value;
 }
 
-std::string formatObjectSelectionJson(const SceneStore& scene) {
-    const auto objects = selectedHashes(scene);
-    return R"({"mode":"object","scope":"objects","count":)" + std::to_string(scene.selectedCount()) +
-           R"(,"primary":)" + primaryHash(scene) + R"(,"objects":)" + objects +
-           R"(,"ids":)" + objects + R"(,"components":[]})";
-}
-
-std::string formatLiveSelectionJson(const SceneStore& scene, std::string_view mode,
-                                    std::string_view scope, std::span<const std::string> components,
-                                    std::optional<bool> changed) {
-    std::string out = R"({"scope":)" + jsonEscapeStr(mode == "object" ? "objects" : scope) +
-                      R"(,"mode":)" + jsonEscapeStr(mode) +
-                      R"(,"count":)" + std::to_string(scene.selectedCount()) +
-                      R"(,"primary":)" + primaryHash(scene) + R"(,"objects":)" + selectedHashes(scene);
-    if (changed) out += *changed ? R"(,"changed":true)" : R"(,"changed":false)";
-    out += R"(,"components":[)";
-    for (size_t i = 0; i < components.size(); ++i) {
-        if (i) out += ',';
-        out += jsonEscapeStr(components[i]);
-    }
-    out += "]}";
+FrameValue objectSelectionValue(const SceneStore& scene) {
+    auto out = reply::object(7);
+    reply::field(out, "mode", "object");
+    reply::field(out, "scope", "objects");
+    reply::field(out, "count", scene.selectedCount());
+    reply::field(out, "primary", primaryHash(scene));
+    auto ids = selectedHashes(scene);
+    reply::field(out, "objects", ids);
+    reply::field(out, "ids", std::move(ids));
+    reply::field(out, "components", reply::array());
     return out;
 }
 
+FrameValue liveSelectionValue(const SceneStore& scene, std::string_view mode,
+                              std::string_view scope, std::span<const std::string> components,
+                              std::optional<bool> changed) {
+    auto out = reply::object(7);
+    reply::field(out, "scope", mode == "object" ? "objects" : scope);
+    reply::field(out, "mode", mode);
+    reply::field(out, "count", scene.selectedCount());
+    reply::field(out, "primary", primaryHash(scene));
+    reply::field(out, "objects", selectedHashes(scene));
+    if (changed) reply::field(out, "changed", *changed);
+    reply::field(out, "components", reply::list(components));
+    return out;
+}
+
+bool ai_detail::setPlantProperty(plants::PlantParams& p, std::string_view key, const FrameValue& value) {
+    if ((key == "type" || key == "preset") && value.kind == FrameValue::Kind::String) {
+        plants::PlantPreset preset;
+        if (!plants::tryParsePlantPreset(value.strVal, preset) || preset == p.preset) return false;
+        auto next = plants::defaultPlantParams(preset, p.unitScale);
+        next.seed = p.seed;
+        next.growth = p.growth;
+        next.dayOfYear = p.dayOfYear;
+        next.density = p.density;
+        next.twigThickness = p.twigThickness;
+        next.creaseAngleDeg = p.creaseAngleDeg;
+        p = std::move(next);
+        return true;
+    }
+    auto assign = [](auto& dest, const auto& v) {
+        if (dest == v) return false;
+        dest = v;
+        return true;
+    };
+    if (key == "detail" && value.kind == FrameValue::Kind::String) return assign(p.detail, value.strVal);
+    if (!value.isNumber()) return false;
+    const f64 v = value.asNumber();
+    if (!std::isfinite(v)) return false;
+    if (key == "seed" || key == "trunks") {
+        if (v < (key == "seed" ? 0 : 1) || v > UINT32_MAX || std::floor(v) != v) return false;
+        return assign(key == "seed" ? p.seed : p.trunks, static_cast<u32>(v));
+    }
+    if (key == "height") return assign(p.heightMm, v);
+    if (key == "spread") return assign(p.spread, v);
+    if (key == "conifer shape") return assign(p.coniferShape, v);
+    if (key == "branching") return assign(p.branching, v);
+    if (key == "crookedness") return assign(p.crookedness, v);
+    if (key == "trunk thickness") return assign(p.trunkThickness, v);
+    if (key == "growth") return assign(p.growth, v);
+    if (key == "day of year") return assign(p.dayOfYear, v);
+    if (key == "twig thickness") return assign(p.twigThickness, v);
+    if (key == "leaf density" || key == "density") return assign(p.density, v);
+    if (key == "leaf slenderness") return assign(p.leafSlenderness, v);
+    return false;
+}
+
 namespace {
+
+bool patchPlant(plants::PlantParams& p, const FrameValue& params) {
+    const FrameValue* type = params.findKey("type");
+    if (!type) type = params.findKey("preset");
+    bool changed = type && setPlantProperty(p, "type", *type);
+    for (const auto& [key, value] : params.objectVal)
+        if (key != "type" && key != "preset") changed |= setPlantProperty(p, key, value);
+    return changed;
+}
 
 InspectionKind inspectionKind(EntityKind kind) {
     switch (kind) {
@@ -235,28 +257,71 @@ bool acceptsShapeInput(const SceneStore& scene, EntityId id) {
 }
 
 // Borrow each published local box. Never traverse a mesh again per ancestor.
-void addLocalBox(InspectionRow& row, const Aabb3f& box, const Mat4d& world) {
-    if (box.min.x > box.max.x || box.min.y > box.max.y || box.min.z > box.max.z) return;
-    for (unsigned corner = 0; corner < 8; ++corner) {
-        const auto p = world.transformPoint({corner & 1u ? box.max.x : box.min.x,
-                                             corner & 2u ? box.max.y : box.min.y,
-                                             corner & 4u ? box.max.z : box.min.z}) * 1000.0;
-        const std::array<double, 3> point{p.x, p.y, p.z};
-        if (!row.geometry) {
-            row.min = row.max = point;
-            row.geometry = 1;
-        } else {
-            for (unsigned k = 0; k < 3; ++k) {
-                row.min[k] = std::min(row.min[k], point[k]);
-                row.max[k] = std::max(row.max[k], point[k]);
-            }
-        }
+void addLocalBox(InspectionRow& row, const auto& box, const Mat4d& world) {
+    PointBounds bounds;
+    bounds.addBox(world, box);
+    if (bounds.empty()) return;
+    bounds.min = bounds.min * 1000;
+    bounds.max = bounds.max * 1000;
+    if (row.geometry) {
+        bounds.add({row.min[0], row.min[1], row.min[2]});
+        bounds.add({row.max[0], row.max[1], row.max[2]});
+    }
+    row.min = {bounds.min.x, bounds.min.y, bounds.min.z};
+    row.max = {bounds.max.x, bounds.max.y, bounds.max.z};
+    row.geometry = 1;
+}
+
+void addSplineBox(InspectionRow& row, const SplineCageData& cage, const Mat4d& world) {
+    SplineCageData::Bounds display;
+    cage.controlBounds(&display);
+    addLocalBox(row, display, world);
+}
+
+void addOwnerBox(InspectionRow& row, const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                 u32 slot, bool branch = false) {
+    const auto owner = scene.entityIds()[slot];
+    const auto mi = scene.meshIndices()[slot];
+    const auto& world = scene.worldTransforms()[slot];
+    const bool mesh = meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty();
+    if (const auto* rs = scene.resolvedSplineSummary(owner); mesh && rs && rs->controls.valid())
+        addLocalBox(row, rs->controls, world);
+    else if (!mesh) {
+        if (const auto* sd = scene.splineData(owner)) addSplineBox(row, sd->cage, world);
+    }
+    if (mesh && (branch || !row.geometry)) {
+        const auto& cm = (*meshes)[mi];
+        addLocalBox(row, cm.bounds, cm.placedFrame(world));
     }
 }
 
 bool describesBranch(EntityKind kind) { return inspectionBranch(inspectionKind(kind)); }
 
+// An owner can have several placed leaves. The browser uses their union for
+// bounds and the first authored mesh for mesh.inspect and the mesh descriptor.
+struct OccurrenceInspection {
+    InspectionRow box;
+    u32 first = kInvalidU32;
+    void read(const SceneStore& scene, const std::vector<CanonicalMesh>& meshes, EntityId owner,
+              std::vector<EvaluatedOccurrence>& scratch) {
+        scratch.clear();
+        if (!scene.collectGeneratorOccurrencesFor(owner, scratch, true)) return;
+        for (const auto& occ : scratch) {
+            if (occ.meshIndex >= meshes.size() || meshes[occ.meshIndex].positions.empty()) continue;
+            if (first == kInvalidU32) first = occ.meshIndex;
+            addLocalBox(box, meshes[occ.meshIndex].bounds, occ.world);
+        }
+        if (scene.kinds()[scene.toDense(owner)] == EntityKind::Instance) {
+            const auto previous = box;
+            if (!scene.visitProfileCages(EntityId::invalid(), owner, [&](const SplineCageData& cage, const Mat4d& world) {
+                addSplineBox(box, cage, world);
+            })) box = previous;
+        }
+    }
+};
+
 struct SceneInspection {
+    std::unordered_map<u32, OccurrenceInspection> occurrences;
     std::vector<u32> order, index;
     std::unordered_map<u32, u32> branch;
     std::vector<InspectionRow> rows;
@@ -293,13 +358,15 @@ struct SceneInspection {
             }
         }
         rows.resize(order.size());
-        auto includeMesh = [&](InspectionRow& row, u32 mi, const Mat4d& world) {
-            if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty())
-                addLocalBox(row, (*meshes)[mi].bounds, world);
-        };
+        std::vector<EvaluatedOccurrence> scratch;
         for (u32 i = 0; i < order.size(); ++i) {
             const u32 slot = order[i], parent = scene.parentSlots()[slot];
             auto& row = rows[i];
+            if (meshes && occurrenceOwner(kinds[slot])) {
+                auto& data = occurrences[slot];
+                data.read(scene, *meshes, scene.entityIds()[slot], scratch);
+                row = data.box;
+            }
             if (parent != kInvalidU32) row.parent = rank(parent);
             row.kind = inspectionKind(kinds[slot]);
             const auto& world = scene.worldTransforms()[slot];
@@ -308,25 +375,7 @@ struct SceneInspection {
                 const auto mm = scene.worldFrames()[slot].millimetres().translationVec();
                 row.min = {mm.x, mm.y, mm.z};
                 row.max[0] = camera.worldPerPixelAt(p, height) * 1000.0;
-            } else if (row.parent != kInvalidU32) {
-                const u32 mi = scene.meshIndices()[slot];
-                const Mat4d placedW = (meshes && mi < meshes->size()) ? (*meshes)[mi].placedFrame(world) : world;
-                includeMesh(row, mi, placedW);
-                if (!row.geometry) {
-                    const auto* sd = scene.splineData(scene.entityIds()[slot]);
-                    if (sd && !sd->cage.vertices.empty())
-                        addLocalBox(row, spline_edit::computeCageAabb(sd->cage), world);
-                }
-            }
-        }
-        if (!freshOwner && scene.hasActiveGenerators()) {
-            for (const auto& occ : scene.lastEvaluatedOccurrences()) {
-                if (!scene.isAlive(occ.ownerId)) continue;
-                const u32 i = rank(scene.toDense(occ.ownerId));
-                if (i == kInvalidU32) continue;
-                auto& row = rows[i];
-                if (row.parent != kInvalidU32) includeMesh(row, occ.meshIndex, occ.world);
-            }
+            } else if (row.parent != kInvalidU32 && !row.geometry) addOwnerBox(row, scene, meshes, slot, true);
         }
         return inspectGroups(rows);
     }
@@ -334,16 +383,247 @@ struct SceneInspection {
 
 // Append directly to the command or scene buffer. Inspection rejects binary
 // plugin data. Single-object replies omit that optional section as before.
-bool appendEntity(std::string& out, const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
-                  EntityId eid, std::string_view hashHex, bool includeChildren, const std::string* storageHint,
-                  const SceneInspection* inspection) {
-    using author::appendJsonEscaped;
-    const auto plugin = pluginAuthoring(scene, eid);
+// Single ordered projection for inspection and field reads. A one-key
+// query borrows the descriptor and allocates only its requested string.
+template<class Emit>
+void visitParameters(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                     EntityId eid, std::string_view type, const Emit& param) {
+    const auto slot = scene.toDense(eid);
+    const auto k = scene.kinds()[slot];
+    if (k == EntityKind::ParamSolid) {
+        if (const auto* ps = scene.paramSolidDesc(eid)) {
+            switch (ps->shape) {
+            case SplineShapeType::Cube:
+                param("size x", ps->exactSizeX.resolve(ps->sizeX, 1000.0));
+                param("size y", ps->exactSizeY.resolve(ps->sizeY, 1000.0));
+                param("size z", ps->exactSizeZ.resolve(ps->sizeZ, 1000.0));
+                break;
+            case SplineShapeType::Cylinder:
+                param("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
+                param("height", ps->exactHeight.resolve(ps->height, 1000.0));
+                break;
+            case SplineShapeType::Tube:
+                param("outer diameter", ps->exactOuterDiameter.resolve(ps->outerDiameter, 1000.0));
+                param("inner diameter", ps->exactInnerDiameter.resolve(ps->innerDiameter, 1000.0));
+                param("height", ps->exactHeight.resolve(ps->height, 1000.0));
+                break;
+            case SplineShapeType::Sphere:
+                param("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
+                break;
+            case SplineShapeType::Capsule:
+                param("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
+                param("cylinder height", ps->exactHeight.resolve(ps->height, 1000.0));
+                param("total height", ps->exactTotalHeight.resolve(ps->totalHeight, 1000.0));
+                break;
+            case SplineShapeType::Nut:
+            case SplineShapeType::Washer:
+                param("type", ps->hardwareType);
+                param("size", ps->hardwareSize);
+                break;
+            case SplineShapeType::Bolt:
+                param("type", ps->hardwareType);
+                param("size", ps->hardwareSize);
+                param("length", ps->exactBoltLength.resolve(ps->boltLength, 1000.0));
+                break;
+            default: break;
+            }
+            if (fields::findNativeParam(type, "angle approximation"))
+                param("angle approximation", ps->approxAngleDeg);
+        }
+    } else if (k == EntityKind::ParamSpline) {
+        if (const auto* ps = scene.paramSplineDesc(eid)) {
+            switch (ps->shape) {
+            case SplineShapeType::Square:
+                param("side 1", ps->exactSide1.resolve(ps->side1, 1000.0));
+                param("side 2", ps->exactSide2.resolve(ps->side2, 1000.0));
+                break;
+            case SplineShapeType::Circle:
+                param("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
+                break;
+            case SplineShapeType::Polyhedron:
+                param("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
+                param("faces", static_cast<f64>(ps->faces));
+                break;
+            case SplineShapeType::Text:
+                param("text", ps->text);
+                param("text height", ps->exactTextHeight.resolve(ps->textHeight, 1000.0));
+                break;
+            case SplineShapeType::Helix:
+                param("start diameter", ps->exactStartDiameter.resolve(ps->startDiameter, 1000.0));
+                param("end diameter", ps->exactEndDiameter.resolve(ps->endDiameter, 1000.0));
+                param("pitch", ps->exactPitch.resolve(ps->pitch, 1000.0));
+                param("turns", ps->turns);
+                break;
+            case SplineShapeType::Gear:
+                param("teeth", static_cast<f64>(ps->teeth));
+                param("module", ps->moduleMm);
+                param("bore diameter", ps->exactBoreDiameter.resolve(ps->boreDiameter, 1000.0));
+                break;
+            case SplineShapeType::Pulley:
+                param("profile", ps->pulleyProfile);
+                param("teeth", static_cast<f64>(ps->teeth));
+                param("bore diameter", ps->exactBoreDiameter.resolve(ps->boreDiameter, 1000.0));
+                break;
+            default: break;
+            }
+            if (fields::findNativeParam(type, "angle approximation"))
+                param("angle approximation", ps->approxAngleDeg);
+        }
+    } else if (k == EntityKind::Spline) {
+        if (const auto* sd = scene.splineData(eid)) {
+            param("angle approximation", sd->approxAngleDeg);
+        }
+    } else if (k == EntityKind::SplinePatch) {
+        if (const auto* sp = scene.splinePatchParams(eid)) {
+            param("mode", sp->mode == SplinePatchMode::Organic ? "organic" : "cad");
+            param("subdivision", static_cast<f64>(sp->subdiv));
+            param("auto lod", sp->autoLod);
+        }
+    } else if (k == EntityKind::Extrude) {
+        if (const auto* ep = scene.extrudeParams(eid)) {
+            param("offset", ep->offsetMm());
+            param("start cap", ep->capStart);
+            param("end cap", ep->capEnd);
+            param("start fillet", ep->startMm());
+            param("end fillet", ep->endMm());
+            param("start fillet type", ep->startBevelRound ? "round" : "flat");
+            param("end fillet type", ep->endBevelRound ? "round" : "flat");
+        }
+    } else if (k == EntityKind::Lathe) {
+        if (const auto* lp = scene.latheParams(eid)) param("angle", lp->angleDeg);
+    } else if (k == EntityKind::Sweep) {
+        if (const auto* sw = scene.sweepParams(eid)) param("movement", sw->parallelMovement ? "parallel" : "tangent");
+    } else if (k == EntityKind::Boolean) {
+        if (const auto* bp = scene.booleanParams(eid)) {
+            const char* opName = (bp->op == cad::BooleanOp::Union) ? "union"
+                               : (bp->op == cad::BooleanOp::Intersect) ? "intersect" : "subtract";
+            param("op", opName);
+        }
+    } else if (k == EntityKind::Unite) {
+        if (const auto* up = scene.uniteParams(eid)) {
+            param("resolution", static_cast<f64>(up->resolution));
+            param("smoothing", up->smoothingMm);
+            param("optimize", static_cast<f64>(up->optimize));
+            param("fast", up->fast);
+        }
+    } else if (k == EntityKind::Symmetry) {
+        if (const auto* sy = scene.symmetryParams(eid)) {
+            param("X", sy->axisX); param("Y", sy->axisY); param("Z", sy->axisZ);
+            param("offset", sy->offset * 1000.0);
+            param("weld", sy->weld);
+            param("Morph symmetry", sy->morphSymmetry);
+        }
+    } else if (k == EntityKind::Cloner) {
+        if (const auto* cp = scene.clonerParams(eid)) {
+            const char* cmName = (cp->mode == ClonerMode::Linear) ? "linear"
+                               : (cp->mode == ClonerMode::Radial) ? "radial"
+                               : (cp->mode == ClonerMode::Surface) ? "object" : "matrix";
+            param("type", cmName);
+            param("count x", static_cast<f64>(cp->countX));
+            param("count y", static_cast<f64>(cp->countY));
+            param("count z", static_cast<f64>(cp->countZ));
+            param("count", static_cast<f64>(cp->mode == ClonerMode::Linear ? cp->countX : cp->effectiveRadialOrObjectCount()));
+            param("spacing x", cp->spacing.x * 1000.0);
+            param("spacing y", cp->spacing.y * 1000.0);
+            param("spacing z", cp->spacing.z * 1000.0);
+            param("radius", cp->radius * 1000.0);
+            param("angle", cp->endAngleDeg);
+            param("object", cp->targetGuid.isValid() ? cp->targetGuid.toHex() : "Drop object");
+            param("step", cp->splineStep * 1000.0);
+            param("offset", cp->splineOffset * 1000.0);
+            param("align", cp->splineAlignTangent ? "tangent" : "parallel");
+            param("random position x", cp->randomPos.x * 1000.0);
+            param("random position y", cp->randomPos.y * 1000.0);
+            param("random position z", cp->randomPos.z * 1000.0);
+            param("random angle x", cp->randomAngleDeg.x);
+            param("random angle y", cp->randomAngleDeg.y);
+            param("random angle z", cp->randomAngleDeg.z);
+            param("random scale x", cp->randomScale.x);
+            param("random scale y", cp->randomScale.y);
+            param("random scale z", cp->randomScale.z);
+            param("seed", static_cast<f64>(cp->seed));
+            param("uniform scale", cp->uniformScale);
+        }
+    } else if (k == EntityKind::Instance) {
+        if (const auto* ip = scene.instanceParams(eid)) {
+            param("object", ip->sourceGuid.isValid() ? ip->sourceGuid.toHex() : "");
+            param("file", ip->externalFile);
+        }
+    } else if (k == EntityKind::Target) {
+        if (const auto* tp = scene.targetParams(eid)) {
+            param("object", tp->targetGuid.isValid() ? tp->targetGuid.toHex() : "");
+        }
+    } else if (k == EntityKind::Camera) {
+        if (const auto* cp = scene.cameraParams(eid)) {
+            param("resolution x", static_cast<f64>(cp->resX));
+            param("resolution y", static_cast<f64>(cp->resY));
+            param("samples", static_cast<f64>(cp->samples));
+            param("renderer", cp->usePathTracer ? "Path tracer" : "Viewport");
+            param("realtime", cp->realtime ? "on" : "off");
+            param("realtime during navigation", cp->realtimeDuringNav);
+            param("environment", cp->environment);
+            param("environment image", cp->envImagePath);
+            param("fov", cp->fovDeg);
+        }
+    } else if (k == EntityKind::Light) {
+        if (const auto* lp = scene.lightParams(eid)) {
+            param("intensity", lp->percent());
+            param("angular size", static_cast<f64>(lp->radius));
+            param("temperature K", static_cast<f64>(lp->temperatureK));
+            param("point", lp->kind == LightKind::Point);
+            param("show helper", lp->showHelper);
+        }
+    } else if (k == EntityKind::Plant) {
+        if (const auto* pp = scene.plantParams(eid)) {
+            param("type", plants::plantPresetId(pp->preset));
+            param("crease angle", pp->creaseAngleDeg);
+            param("height", pp->heightMm);
+            param("trunks", static_cast<f64>(pp->trunks));
+            param("spread", pp->spread);
+            param("conifer shape", pp->coniferShape);
+            param("branching", pp->branching);
+            param("crookedness", pp->crookedness);
+            param("trunk thickness", pp->trunkThickness);
+            param("growth", pp->growth);
+            param("day of year", pp->dayOfYear);
+            param("twig thickness", pp->twigThickness);
+            param("leaf density", pp->density);
+            param("leaf slenderness", pp->leafSlenderness);
+            param("seed", static_cast<f64>(pp->seed));
+            param("detail", pp->detail.empty() ? "procedural" : std::string_view(pp->detail));
+        }
+    } else if (k == EntityKind::StockAsset) {
+        if (const auto* sap = scene.stockAssetParams(eid)) {
+            param("crease angle", sap->creaseAngleDeg);
+            if (sap->kind == "human") { param("type", sap->preset.empty() ? "man" : std::string_view(sap->preset)); param("pose", sap->pose.empty() ? "stand" : std::string_view(sap->pose)); }
+            else { param("color preset", sap->preset.empty() ? "blue" : std::string_view(sap->preset)); }
+        }
+    } else if (k == EntityKind::Mesh) {
+        const auto mi = scene.meshIndices()[slot];
+        if (meshes && mi < meshes->size()) param("crease angle", (*meshes)[mi].creaseAngleDeg);
+    }
+}
+
+void describeEntity(FrameValue& out, const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                    EntityId eid, std::string_view hashHex, bool includeChildren, const std::string* storageHint,
+                    const SceneInspection* inspection) {
+    using reply::field;
+    auto plugin = pluginAuthoring(scene, eid);
     const u32 sl = scene.toDense(eid);
     const EntityKind k = scene.kinds()[sl];
     const std::string type = ai_detail::objectType(scene, eid, plugin ? &*plugin : nullptr);
     const auto* branch = inspection && describesBranch(k) ? &inspection->rows[inspection->rank(sl)] : nullptr;
     const u32 pSlot = scene.parentSlots()[sl];
+    OccurrenceInspection local;
+    const OccurrenceInspection* occurrence = nullptr;
+    if (meshes && occurrenceOwner(k)) {
+        if (inspection && inspection->occurrences.contains(sl)) occurrence = &inspection->occurrences.at(sl);
+        else {
+            std::vector<EvaluatedOccurrence> scratch;
+            local.read(scene, *meshes, eid, scratch);
+            occurrence = &local;
+        }
+    }
     const u32 mi = scene.meshIndices()[sl];
     const auto localM = scene.localFrames()[sl].millimetres();
     const auto pivotM = scene.pivotFrames()[sl].millimetres();
@@ -351,53 +631,28 @@ bool appendEntity(std::string& out, const SceneStore& scene, const std::vector<C
     const Vec3d wp = worldMm.translationVec();
     const bool editable = (k == EntityKind::Mesh || k == EntityKind::Spline);
 
-    const auto frame = [&](const Mat4d& m, int rows) {
-        out += '[';
-        for (int column = 0; column < 4; ++column) {
-            for (int row = 0; row < rows; ++row) {
-                if (column || row) out += ',';
-                appendJsonNumber(out, m.m[column * 4 + row]);
-            }
-        }
-        out += ']';
-    };
-    const auto point = [&](const std::array<double, 3>& p, int precision = std::numeric_limits<f64>::max_digits10) {
-        out += '[';
-        for (int k = 0; k < 3; ++k) {
-            if (k) out += ',';
-            appendJsonNumber(out, p[k], precision);
-        }
-        out += ']';
-    };
-    out += "{\"id\":\"";
-    out += std::to_string(eid.raw);
-    out += "\",\"hash\":\"";
-    out += hashHex;
-    out += "\",\"guid\":\"";
-    out += hashHex;
-    out += "\",\"name\":";
-    appendJsonEscaped(out, scene.names()[sl]);
-    out += ",\"kind\":";
-    appendJsonEscaped(out, entityKindBadge(k));
-    out += ",\"type\":";
-    appendJsonEscaped(out, type);
-    out += ",\"parent\":";
-    if (pSlot == kInvalidU32) out += "null";
-    else appendJsonEscaped(out, scene.guids()[pSlot].toHex());
-    out += (scene.flags()[sl] & kEntityVisible) ? ",\"visible\":true" : ",\"visible\":false";
-    out += (scene.flags()[sl] & kEntityEnabled) ? ",\"enabled\":true" : ",\"enabled\":false";
-    out += (scene.flags()[sl] & kEntitySelected) ? ",\"selected\":true" : ",\"selected\":false";
-    out += editable ? ",\"editable\":true" : ",\"editable\":false";
-    out += ",\"pos\":";
-    point({wp.x, wp.y, wp.z});
-    out += ",\"sources\":[";
+    out.kind = FrameValue::Kind::Object;
+    out.objectVal.clear();
+    out.objectVal.reserve(28);
+    field(out, "id", std::to_string(eid.raw));
+    field(out, "hash", hashHex);
+    field(out, "guid", hashHex);
+    field(out, "name", scene.names()[sl]);
+    field(out, "kind", entityKindBadge(k));
+    field(out, "type", type);
+    if (pSlot == kInvalidU32) field(out, "parent", nullptr);
+    else field(out, "parent", scene.guids()[pSlot].toHex());
+    const bool visible = (scene.flags()[sl] & kEntityVisible) != 0;
+    field(out, "visible", visible);
+    field(out, "enabled", (scene.flags()[sl] & kEntityEnabled) != 0);
+    field(out, "selected", (scene.flags()[sl] & kEntitySelected) != 0);
+    field(out, "editable", editable);
+    field(out, "pos", reply::numbers(wp.x, wp.y, wp.z));
+    auto& sources = field(out, "sources", reply::array());
     {
-        bool firstSrc = true;
         if (branch) {
             for (u32 j = branch->firstSource; j != kInvalidU32; j = inspection->rows[j].nextSource) {
-                if (!firstSrc) out += ',';
-                firstSrc = false;
-                appendJsonEscaped(out, scene.guids()[inspection->order[j]].toHex());
+                reply::item(sources, scene.guids()[inspection->order[j]].toHex());
             }
         } else if (k == EntityKind::SplinePatch || k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep) {
             for (EntityId ch : scene.childrenOf(eid)) {
@@ -419,385 +674,88 @@ bool appendEntity(std::string& out, const SceneStore& scene, const std::vector<C
                     }
                 }
                 if (!isSplineSrc) continue;
-                if (!firstSrc) out += ',';
-                firstSrc = false;
-                appendJsonEscaped(out, scene.guids()[csl].toHex());
+                reply::item(sources, scene.guids()[csl].toHex());
             }
         } else if (k == EntityKind::Boolean || k == EntityKind::Unite) {
             for (EntityId ch : scene.childrenOf(eid)) {
                 if (!scene.isAlive(ch)) continue;
-                if (!firstSrc) out += ',';
-                firstSrc = false;
-                appendJsonEscaped(out, scene.guids()[scene.toDense(ch)].toHex());
+                reply::item(sources, scene.guids()[scene.toDense(ch)].toHex());
             }
         }
     }
-    out += "],\"params\":{";
     {
-        bool firstP = true;
-        const auto key = [&](std::string_view name) {
-            if (!firstP) out += ',';
-            firstP = false;
-            appendJsonEscaped(out, name);
-            out += ':';
-        };
-        const auto addNum = [&](std::string_view name, f64 val) {
-            key(name);
-            appendJsonNumber(out, val);
-        };
-        const auto addBool = [&](std::string_view name, bool val) {
-            key(name);
-            out += val ? "true" : "false";
-        };
-        const auto addStr = [&](std::string_view name, std::string_view val) {
-            key(name);
-            appendJsonEscaped(out, val);
-        };
-        if (k == EntityKind::ParamSolid) {
-            if (const auto* ps = scene.paramSolidDesc(eid)) {
-                switch (ps->shape) {
-                case SplineShapeType::Cube:
-                    addNum("size x", ps->exactSizeX.resolve(ps->sizeX, 1000.0));
-                    addNum("size y", ps->exactSizeY.resolve(ps->sizeY, 1000.0));
-                    addNum("size z", ps->exactSizeZ.resolve(ps->sizeZ, 1000.0));
-                    break;
-                case SplineShapeType::Cylinder:
-                    addNum("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
-                    addNum("height", ps->exactHeight.resolve(ps->height, 1000.0));
-                    break;
-                case SplineShapeType::Tube:
-                    addNum("outer diameter", ps->exactOuterDiameter.resolve(ps->outerDiameter, 1000.0));
-                    addNum("inner diameter", ps->exactInnerDiameter.resolve(ps->innerDiameter, 1000.0));
-                    addNum("height", ps->exactHeight.resolve(ps->height, 1000.0));
-                    break;
-                case SplineShapeType::Sphere:
-                    addNum("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
-                    break;
-                case SplineShapeType::Capsule:
-                    addNum("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
-                    addNum("cylinder height", ps->exactHeight.resolve(ps->height, 1000.0));
-                    addNum("total height", ps->exactTotalHeight.resolve(ps->totalHeight, 1000.0));
-                    break;
-                case SplineShapeType::Nut:
-                case SplineShapeType::Washer:
-                    addStr("type", ps->hardwareType);
-                    addStr("size", ps->hardwareSize);
-                    break;
-                case SplineShapeType::Bolt:
-                    addStr("type", ps->hardwareType);
-                    addStr("size", ps->hardwareSize);
-                    addNum("length", ps->exactBoltLength.resolve(ps->boltLength, 1000.0));
-                    break;
-                default: break;
-                }
-                if (fields::findNativeParam(type, "angle approximation"))
-                    addNum("angle approximation", ps->approxAngleDeg);
-            }
-        } else if (k == EntityKind::ParamSpline) {
-            if (const auto* ps = scene.paramSplineDesc(eid)) {
-                switch (ps->shape) {
-                case SplineShapeType::Square:
-                    addNum("side 1", ps->exactSide1.resolve(ps->side1, 1000.0));
-                    addNum("side 2", ps->exactSide2.resolve(ps->side2, 1000.0));
-                    break;
-                case SplineShapeType::Circle:
-                    addNum("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
-                    break;
-                case SplineShapeType::Polyhedron:
-                    addNum("diameter", ps->exactDiameter.resolve(ps->diameter, 1000.0));
-                    addNum("faces", static_cast<f64>(ps->faces));
-                    break;
-                case SplineShapeType::Text:
-                    addStr("text", ps->text);
-                    addNum("text height", ps->exactTextHeight.resolve(ps->textHeight, 1000.0));
-                    break;
-                case SplineShapeType::Helix:
-                    addNum("start diameter", ps->exactStartDiameter.resolve(ps->startDiameter, 1000.0));
-                    addNum("end diameter", ps->exactEndDiameter.resolve(ps->endDiameter, 1000.0));
-                    addNum("pitch", ps->exactPitch.resolve(ps->pitch, 1000.0));
-                    addNum("turns", ps->turns);
-                    break;
-                case SplineShapeType::Gear:
-                    addNum("teeth", static_cast<f64>(ps->teeth));
-                    addNum("module", ps->moduleMm);
-                    addNum("bore diameter", ps->exactBoreDiameter.resolve(ps->boreDiameter, 1000.0));
-                    break;
-                case SplineShapeType::Pulley:
-                    addStr("profile", ps->pulleyProfile);
-                    addNum("teeth", static_cast<f64>(ps->teeth));
-                    addNum("bore diameter", ps->exactBoreDiameter.resolve(ps->boreDiameter, 1000.0));
-                    break;
-                default: break;
-                }
-                if (fields::findNativeParam(type, "angle approximation"))
-                    addNum("angle approximation", ps->approxAngleDeg);
-            }
-        } else if (k == EntityKind::Spline) {
-            if (const auto* sd = scene.splineData(eid)) {
-                addNum("angle approximation", sd->approxAngleDeg);
-            }
-        } else if (k == EntityKind::SplinePatch) {
-            if (const auto* sp = scene.splinePatchParams(eid)) {
-                addStr("mode", sp->mode == SplinePatchMode::Organic ? "organic" : "cad");
-                addNum("subdivision", static_cast<f64>(sp->subdiv));
-                addBool("auto lod", sp->autoLod);
-            }
-        } else if (k == EntityKind::Extrude) {
-            if (const auto* ep = scene.extrudeParams(eid)) {
-                const f64 sf = (ep->startBevelSize >= 0.0) ? ep->startBevelSize : ep->bevelSize;
-                const f64 ef = (ep->endBevelSize >= 0.0) ? ep->endBevelSize : ep->bevelSize;
-                addNum("offset", ep->depth * 1000.0);
-                addBool("start cap", ep->capStart);
-                addBool("end cap", ep->capEnd);
-                addNum("start fillet", sf * 1000.0);
-                addNum("end fillet", ef * 1000.0);
-                addStr("start fillet type", ep->startBevelRound ? "round" : "flat");
-                addStr("end fillet type", ep->endBevelRound ? "round" : "flat");
-            }
-        } else if (k == EntityKind::Lathe) {
-            if (const auto* lp = scene.latheParams(eid)) addNum("angle", lp->angleDeg);
-        } else if (k == EntityKind::Sweep) {
-            if (const auto* sw = scene.sweepParams(eid)) addStr("movement", sw->parallelMovement ? "parallel" : "tangent");
-        } else if (k == EntityKind::Boolean) {
-            if (const auto* bp = scene.booleanParams(eid)) {
-                const char* opName = (bp->op == cad::BooleanOp::Union) ? "union"
-                                   : (bp->op == cad::BooleanOp::Intersect) ? "intersect" : "subtract";
-                addStr("op", opName);
-            }
-        } else if (k == EntityKind::Unite) {
-            if (const auto* up = scene.uniteParams(eid)) {
-                addNum("resolution", static_cast<f64>(up->resolution));
-                addNum("smoothing", up->smoothingMm);
-                addNum("optimize", static_cast<f64>(up->optimize));
-                addBool("fast", up->fast);
-            }
-        } else if (k == EntityKind::Symmetry) {
-            if (const auto* sy = scene.symmetryParams(eid)) {
-                addBool("X", sy->axisX); addBool("Y", sy->axisY); addBool("Z", sy->axisZ);
-                addNum("offset", sy->offset * 1000.0);
-                addBool("weld", sy->weld);
-                addBool("Morph symmetry", sy->morphSymmetry);
-            }
-        } else if (k == EntityKind::Cloner) {
-            if (const auto* cp = scene.clonerParams(eid)) {
-                const char* cmName = (cp->mode == ClonerMode::Linear) ? "linear"
-                                   : (cp->mode == ClonerMode::Radial) ? "radial"
-                                   : (cp->mode == ClonerMode::Surface) ? "object" : "matrix";
-                addStr("type", cmName);
-                addNum("count x", static_cast<f64>(cp->countX));
-                addNum("count y", static_cast<f64>(cp->countY));
-                addNum("count z", static_cast<f64>(cp->countZ));
-                addNum("count", static_cast<f64>(cp->mode == ClonerMode::Linear ? cp->countX : cp->radialOrObjectCount));
-                addNum("spacing x", cp->spacing.x * 1000.0);
-                addNum("spacing y", cp->spacing.y * 1000.0);
-                addNum("spacing z", cp->spacing.z * 1000.0);
-                addNum("radius", cp->radius * 1000.0);
-                addNum("angle", cp->endAngleDeg);
-                if (cp->targetGuid.isValid()) addStr("object", cp->targetGuid.toHex());
-                addNum("seed", static_cast<f64>(cp->seed));
-                addBool("uniform scale", cp->uniformScale);
-            }
-        } else if (k == EntityKind::Instance) {
-            if (const auto* ip = scene.instanceParams(eid)) {
-                addStr("object", ip->sourceGuid.isValid() ? ip->sourceGuid.toHex() : "");
-                addStr("file", ip->externalFile);
-            }
-        } else if (k == EntityKind::Target) {
-            if (const auto* tp = scene.targetParams(eid)) {
-                addStr("object", tp->targetGuid.isValid() ? tp->targetGuid.toHex() : "");
-            }
-        } else if (k == EntityKind::Camera) {
-            if (const auto* cp = scene.cameraParams(eid)) {
-                addNum("resolution x", static_cast<f64>(cp->resX));
-                addNum("resolution y", static_cast<f64>(cp->resY));
-                addNum("samples", static_cast<f64>(cp->samples));
-                addStr("renderer", cp->usePathTracer ? "Path tracer" : "Viewport");
-                addStr("realtime", cp->realtime ? "on" : "off");
-                addBool("realtime during navigation", cp->realtimeDuringNav);
-                addStr("environment", cp->environment);
-                addStr("environment image", cp->envImagePath);
-            }
-        } else if (k == EntityKind::Light) {
-            if (const auto* lp = scene.lightParams(eid)) {
-                addNum("intensity", static_cast<f64>(lp->intensity) * 100.0);
-                addNum("angular size", static_cast<f64>(lp->radius));
-                addNum("temperature K", static_cast<f64>(lp->temperatureK));
-                addBool("point", lp->kind == LightKind::Point);
-                addBool("show helper", lp->showHelper);
-            }
-        } else if (k == EntityKind::Plant) {
-            if (const auto* pp = scene.plantParams(eid)) {
-                addStr("type", plants::plantPresetId(pp->preset));
-                addNum("crease angle", pp->creaseAngleDeg);
-                addNum("height", pp->heightMm);
-                addNum("trunks", static_cast<f64>(pp->trunks));
-                addNum("spread", pp->spread);
-                addNum("conifer shape", pp->coniferShape);
-                addNum("branching", pp->branching);
-                addNum("crookedness", pp->crookedness);
-                addNum("trunk thickness", pp->trunkThickness);
-                addNum("growth", pp->growth);
-                addNum("day of year", pp->dayOfYear);
-                addNum("twig thickness", pp->twigThickness);
-                addNum("leaf density", pp->density);
-                addNum("leaf slenderness", pp->leafSlenderness);
-                addNum("seed", static_cast<f64>(pp->seed));
-                addStr("detail", pp->detail);
-            }
-        } else if (k == EntityKind::StockAsset) {
-            if (const auto* sap = scene.stockAssetParams(eid)) {
-                addNum("crease angle", sap->creaseAngleDeg);
-                if (sap->kind == "human") { addStr("type", sap->preset); addStr("pose", sap->pose); }
-                else { addStr("color preset", sap->preset); }
-            }
-        } else if (k == EntityKind::Mesh) {
-            if (meshes && mi < meshes->size()) addNum("crease angle", (*meshes)[mi].creaseAngleDeg);
-        }
+        auto& params = field(out, "params", reply::object(6));
+        const auto param = [&](std::string_view name, const auto& value) { field(params, name, value); };
+        visitParameters(scene, meshes, eid, type, param);
     }
-    out += "},\"matrix\":";
-    frame(localM, 3);
-    out += ",\"pivot\":";
-    frame(pivotM, 3);
-    out += ",\"worldMatrix\":";
-    frame(worldMm, 4);
+    field(out, "matrix", reply::matrix(localM, 3));
+    field(out, "pivot", reply::matrix(pivotM, 3));
+    field(out, "worldMatrix", reply::matrix(worldMm, 4));
 
     // Empty helpers retain the exact world origin, even far from zero.
-    if (branch) {
-        const auto& lo = branch->min;
-        const auto& hi = branch->max;
-        out += ",\"bounds\":{\"min\":";
-        point(lo);
-        out += ",\"max\":";
-        point(hi);
-        out += ",\"center\":";
-        if (!branch->geometry) point({wp.x, wp.y, wp.z});
-        else point({lo[0] * .5 + hi[0] * .5, lo[1] * .5 + hi[1] * .5, lo[2] * .5 + hi[2] * .5});
-        out += '}';
-    } else {
-        const auto worldM = scene.worldTransforms()[sl];
-        Vec3d bmin{ 1e30,  1e30,  1e30};
-        Vec3d bmax{-1e30, -1e30, -1e30};
-        bool hasBounds = false;
-        if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-            const Mat4d placedM = (*meshes)[mi].placedFrame(worldM);
-            for (const Vec3f& p : (*meshes)[mi].positions) {
-                const Vec3d q = placedM.transformPoint({p.x, p.y, p.z}) * 1000.0;
-                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                hasBounds = true;
-            }
-        } else if (const auto* sd = scene.splineData(eid); sd && !sd->cage.vertices.empty()) {
-            for (const auto& v : sd->cage.vertices) {
-                const Vec3d q = worldM.transformPoint(v.pos) * 1000.0;
-                bmin.x = std::min(bmin.x, q.x); bmin.y = std::min(bmin.y, q.y); bmin.z = std::min(bmin.z, q.z);
-                bmax.x = std::max(bmax.x, q.x); bmax.y = std::max(bmax.y, q.y); bmax.z = std::max(bmax.z, q.z);
-                hasBounds = true;
-            }
-        }
-        if (hasBounds) {
-            out += ",\"bounds\":{\"min\":";
-            point({bmin.x, bmin.y, bmin.z}, 12);
-            out += ",\"max\":";
-            point({bmax.x, bmax.y, bmax.z}, 12);
-            out += '}';
-        } else {
-            out += ",\"bounds\":null";
-        }
+    const auto* box = occurrence && occurrence->box.geometry ? &occurrence->box : branch;
+    InspectionRow direct;
+    if (!box) {
+        addOwnerBox(direct, scene, meshes, sl);
+        if (direct.geometry) box = &direct;
     }
+    if (box) {
+        const auto& lo = box->min;
+        const auto& hi = box->max;
+        auto& bounds = field(out, "bounds", reply::object(3));
+        field(bounds, "min", reply::list(lo));
+        field(bounds, "max", reply::list(hi));
+        field(bounds, "center", !box->geometry ? reply::numbers(wp.x, wp.y, wp.z) :
+              reply::numbers(lo[0] * .5 + hi[0] * .5, lo[1] * .5 + hi[1] * .5, lo[2] * .5 + hi[2] * .5));
+    } else field(out, "bounds", nullptr);
 
-    // Tags (with canonical `mask` flag on material chips)
     const auto& mats = scene.materials();
-    out += ",\"tags\":[";
-    bool firstTag = true;
-    const auto matChips = scene.collectEntityMaterialChips(
-        eid, meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{});
-    for (const auto& mc : matChips) {
-        if (!firstTag) out += ",";
-        firstTag = false;
-        const std::string mUid = (mc.materialId < mats.size()) ? mats[mc.materialId].uid.toHex() : "";
-        const std::string tUid = mc.tagUid.isValid() ? mc.tagUid.toHex() : mUid;
-        out += "{\"kind\":\"material\",\"uid\":";
-        appendJsonEscaped(out, tUid);
-        out += ",\"material\":";
-        appendJsonEscaped(out, mUid);
-        out += ",\"mask\":";
-        out += (!mc.isUnmasked ? "true" : "false");
-        out += "}";
+    auto& tags = field(out, "tags", reply::array());
+    const auto tag = [&](std::string_view kind, size_t count = 2) -> FrameValue& {
+        auto& row = reply::item(tags, reply::object(count));
+        field(row, "kind", kind);
+        return row;
+    };
+    for (const auto& mc : scene.collectEntityMaterialChips(
+             eid, meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{})) {
+        const auto material = mc.materialId < mats.size() ? mats[mc.materialId].uid.toHex() : "";
+        auto& row = tag("material", 4);
+        field(row, "uid", mc.tagUid.isValid() ? mc.tagUid.toHex() : material);
+        field(row, "material", material);
+        field(row, "mask", !mc.isUnmasked);
     }
-    if (const auto* m = scene.morphTag(eid)) {
-        if (!firstTag) out += ",";
-        firstTag = false;
-        out += "{\"kind\":\"morph\",\"enabled\":";
-        out += (m->enabled ? "true" : "false");
-        out += "}";
-    }
-    if (const auto* ph = scene.physicsTag(eid)) {
-        if (!firstTag) out += ",";
-        firstTag = false;
-        out += "{\"kind\":\"physics\",\"enabled\":";
-        out += (ph->enabled ? "true" : "false");
-        out += "}";
-    }
-    if (const auto* cts = scene.curvatureTags(eid)) {
-        for (const auto& ct : *cts) {
-            if (!firstTag) out += ",";
-            firstTag = false;
-            out += "{\"kind\":\"curvature\",\"enabled\":";
-            out += (ct.retopology ? "true" : "false");
-            out += "}";
-        }
-    }
-    if (meshes && mi < meshes->size() && (*meshes)[mi].hasAuthoredUv) {
-        if (!firstTag) out += ",";
-        firstTag = false;
-        out += "{\"kind\":\"uv\"}";
-    }
-    out += "]";
-
-    bool valid = true;
-    if (plugin) {
-        const auto start = out.size();
-        out += ",\"plugin\":";
-        valid = author::appendFrameValueJson(*plugin, out);
-        if (!valid) out.resize(start);
-    }
+    if (const auto* m = scene.morphTag(eid)) field(tag("morph"), "enabled", !!m->enabled);
+    if (const auto* ph = scene.physicsTag(eid)) field(tag("physics"), "enabled", !!ph->enabled);
+    if (const auto* cts = scene.curvatureTags(eid))
+        for (const auto& ct : *cts) field(tag("curvature"), "enabled", !!ct.retopology);
+    if (meshes && mi < meshes->size() && (*meshes)[mi].hasAuthoredUv) tag("uv", 1);
+    if (plugin) field(out, "plugin", std::move(*plugin));
 
     // Mesh summary (omitted/null when empty Boolean or no triangles)
     const auto* br = scene.booleanEvalReport(eid);
     const bool isEmptyBool = (k == EntityKind::Boolean && br && br->evaluated && br->empty);
-    if (!isEmptyBool && meshes && mi < meshes->size() && (*meshes)[mi].indices.size() >= 3u) {
-        const auto& cm = (*meshes)[mi];
+    const u32 displayMesh = occurrence ? occurrence->first : mi;
+    if (!isEmptyBool && meshes && displayMesh < meshes->size() && (*meshes)[displayMesh].indices.size() >= 3u) {
+        const auto& cm = (*meshes)[displayMesh];
         const u32 vc = countCanonicalLogicalVertices(cm);
         const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
         const bool isGeneratedMesh = (k != EntityKind::Mesh) || (scene.quadPatchTag(eid) != nullptr);
         const std::string_view stName = storageHint && !storageHint->empty() ? std::string_view(*storageHint) : "buffer";
-        out += ",\"vertices\":";
-        out += std::to_string(vc);
-        out += ",\"triangles\":";
-        out += std::to_string(tc);
-        out += ",\"mesh\":{\"vertices\":";
-        out += std::to_string(vc);
-        out += ",\"triangles\":";
-        out += std::to_string(tc);
-        out += ",\"storage\":";
-        appendJsonEscaped(out, stName);
-        out += ",\"generated\":";
-        out += (isGeneratedMesh ? "true" : "false");
-        out += ",\"visible\":";
-        out += ((scene.flags()[sl] & kEntityVisible) ? "true" : "false");
-        out += "}";
-    } else {
-        out += ",\"mesh\":null";
-    }
+        field(out, "vertices", vc);
+        field(out, "triangles", tc);
+        auto& mesh = field(out, "mesh", reply::object(5));
+        field(mesh, "vertices", vc);
+        field(mesh, "triangles", tc);
+        field(mesh, "storage", stName);
+        field(mesh, "generated", isGeneratedMesh);
+        field(mesh, "visible", scene.isSlotVisibleEffective(sl));
+    } else field(out, "mesh", nullptr);
 
     const auto spline = [&](size_t vertices, size_t segments, size_t cells) {
-        out += ",\"spline\":{\"vertices\":";
-        out += std::to_string(vertices);
-        out += ",\"segments\":";
-        out += std::to_string(segments);
-        out += ",\"cells\":";
-        out += std::to_string(cells);
-        out += '}';
+        auto& row = field(out, "spline", reply::object(3));
+        field(row, "vertices", vertices);
+        field(row, "segments", segments);
+        field(row, "cells", cells);
     };
     // Spline summary (never emitted on plain polygon EntityKind::Mesh)
     bool emittedSpline = false;
@@ -812,34 +770,23 @@ bool appendEntity(std::string& out, const SceneStore& scene, const std::vector<C
             emittedSpline = true;
         }
     }
-    if (!emittedSpline) out += ",\"spline\":null";
+    if (!emittedSpline) field(out, "spline", nullptr);
 
     // Boolean evaluation report
     if (k == EntityKind::Boolean && br && br->evaluated) {
-        out += ",\"evaluation\":{\"empty\":";
-        out += (br->empty ? "true" : "false");
-        out += ",\"report\":{\"trusted\":";
-        out += (br->trusted ? "true" : "false");
-        out += ",\"backend\":";
-        appendJsonEscaped(out, br->backend);
-        out += ",\"readbackBytes\":";
-        out += std::to_string(br->readbackBytes);
-        out += ",\"materials\":[";
-        for (size_t i = 0; i < br->materialCounts.size(); ++i) {
-            if (i > 0) out += ",";
-            const u32 mid = br->materialCounts[i].first;
-            const u32 tris = br->materialCounts[i].second;
-            const std::string mUid = (mid < mats.size()) ? mats[mid].uid.toHex() : "";
-            out += "{\"uid\":";
-            appendJsonEscaped(out, mUid);
-            out += ",\"triangles\":";
-            out += std::to_string(tris);
-            out += "}";
+        auto& eval = field(out, "evaluation", reply::object(2));
+        field(eval, "empty", !!br->empty);
+        auto& report = field(eval, "report", reply::object(4));
+        field(report, "trusted", !!br->trusted);
+        field(report, "backend", br->backend);
+        field(report, "readbackBytes", br->readbackBytes);
+        auto& counts = field(report, "materials", reply::array(br->materialCounts.size()));
+        for (const auto& [mid, tris] : br->materialCounts) {
+            auto& row = reply::item(counts, reply::object(2));
+            field(row, "uid", mid < mats.size() ? mats[mid].uid.toHex() : "");
+            field(row, "triangles", tris);
         }
-        out += "]}}";
-    } else {
-        out += ",\"evaluation\":null";
-    }
+    } else field(out, "evaluation", nullptr);
 
     std::string buildErr;
     if (k == EntityKind::Cloner) {
@@ -847,37 +794,23 @@ bool appendEntity(std::string& out, const SceneStore& scene, const std::vector<C
     } else if (const auto* err = scene.effectiveObjectError(eid)) {
         buildErr = *err;
     }
-    if (!buildErr.empty()) {
-        out += ",\"buildError\":";
-        appendJsonEscaped(out, buildErr);
-    } else if (branch) {
-        out += ",\"buildError\":null";
-    }
+    if (!buildErr.empty()) field(out, "buildError", std::move(buildErr));
+    else if (branch) field(out, "buildError", nullptr);
 
     if (includeChildren && k == EntityKind::Group) {
         const auto kids = scene.childrenOf(eid);
-        out += ",\"children\":[";
-        for (size_t ki = 0; ki < kids.size(); ++ki) {
-            if (ki > 0) out += ",";
-            const u32 ksl = scene.toDense(kids[ki]);
-            const std::string khx = scene.guids()[ksl].toHex();
-            out += "{\"id\":\"";
-            out += std::to_string(kids[ki].raw);
-            out += '"';
-            out += ",\"hash\":";
-            appendJsonEscaped(out, khx);
-            out += ",\"guid\":";
-            appendJsonEscaped(out, khx);
-            out += ",\"name\":";
-            appendJsonEscaped(out, scene.names()[ksl]);
-            out += ",\"type\":";
-            appendJsonEscaped(out, canonicalObjectType(scene, kids[ki]));
-            out += "}";
+        auto& children = field(out, "children", reply::array(kids.size()));
+        for (auto child : kids) {
+            const u32 slot = scene.toDense(child);
+            const auto hex = scene.guids()[slot].toHex();
+            auto& row = reply::item(children, reply::object(5));
+            field(row, "id", std::to_string(child.raw));
+            field(row, "hash", hex);
+            field(row, "guid", hex);
+            field(row, "name", scene.names()[slot]);
+            field(row, "type", canonicalObjectType(scene, child));
         }
-        out += "]";
     }
-    out += "}";
-    return valid;
 }
 
 // Read only the validated top-level keys. Scanning raw JSON can mistake a
@@ -901,6 +834,24 @@ bool boolField(const FrameValue& params, std::string_view key, bool& out) {
     if (!v || v->kind != FrameValue::Kind::Bool) return false;
     out = v->boolVal;
     return true;
+}
+
+bool readPatchResolution(const FrameValue& params, SplinePatchMode& mode, u32& subdivision) {
+    std::string name;
+    if (stringField(params, "mode", name))
+        mode = name == "organic" ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+    f64 value;
+    if (numberField(params, "subdivision", value) || numberField(params, "subdiv", value)) {
+        if (!patch_lod::validSubdivision(value)) return false;
+        subdivision = static_cast<u32>(value);
+    }
+    return true;
+}
+
+bool validLightRadius(const FrameValue& params, bool point, f64 radius) {
+    boolField(params, "point", point);
+    if (!numberField(params, "angular size", radius)) numberField(params, "radius", radius);
+    return radius >= 0 && radius <= LightParams::maxRadius(point ? LightKind::Point : LightKind::Directional);
 }
 
 std::optional<ClonerMode> readClonerMode(const FrameValue& params) {
@@ -973,11 +924,28 @@ bool readInstanceSource(const SceneStore& scene, const FrameValue& params, Insta
 
 } // namespace
 
-std::string formatCanonicalEntityJson(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
-                                      EntityId id, bool includeChildren, const std::string* storageHint) {
-    if (!id.isValid() || !scene.isAlive(id)) return "null";
-    std::string out;
-    appendEntity(out, scene, meshes, id, scene.guids()[scene.toDense(id)].toHex(), includeChildren, storageHint, nullptr);
+bool ai_detail::readNativeParameter(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                                    EntityId id, std::string_view type, std::string_view key, FrameValue& out) {
+    out = {};
+    bool found = false;
+    visitParameters(scene, meshes, id, type, [&](std::string_view name, const auto& value) {
+        if (name != key) return;
+        found = true;
+        // A stored invalid scalar is present. Keep the value null for the descriptor.
+        if constexpr (std::is_convertible_v<decltype(value), std::string_view>) {
+            if (!fields::validateParamStringUtf8(value)) return;
+        }
+        reply::assign(out, value);
+        if (out.kind == FrameValue::Kind::Double && out.dblVal == 0) out.dblVal = 0;
+    });
+    return found;
+}
+
+FrameValue entityValue(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                       EntityId id, bool includeChildren, const std::string* storageHint) {
+    FrameValue out;
+    if (scene.isAlive(id))
+        describeEntity(out, scene, meshes, id, scene.guids()[scene.toDense(id)].toHex(), includeChildren, storageHint, nullptr);
     return out;
 }
 
@@ -987,10 +955,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                       PluginHost* plugins,
                                       HostViewportAccessor viewport) {
     auto state = std::make_shared<FrameAiSessionState>();
+    if (!viewport.projectFiles) viewport.projectFiles = std::make_shared<io::FileInstanceManager>();
+    state->fileMgr = std::move(viewport.projectFiles);
+    if (!viewport.refreshLinkedParts) viewport.refreshLinkedParts = [&scene, meshes, files = state->fileMgr](bool verify) {
+        if (!meshes) return io::FileUpdate{};
+        JobSystem jobs(2);
+        return files->refresh(scene, *meshes, jobs, verify);
+    };
     state->viewport = std::move(viewport);
     bus.projectReply = [&scene, meshes, state](Operation op, CommandResult& result) {
         if (op == Operation::Convert && scene.isAlive(result.affectedEntity)) {
-            result.message = formatCanonicalEntityJson(scene, meshes, result.affectedEntity, true, nullptr);
+            const auto id = result.affectedEntity;
+            result = CommandResult::data(entityValue(scene, meshes, id, true), id);
             result.projection = ResultType::BranchObject;
             return;
         }
@@ -1005,7 +981,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 // it for updates before a later batch step reads the result.
                 if (op == Operation::Update) {
                     const auto hint = lookupMeshStorageHint(state.get(), scene.guids()[scene.toDense(id)].toHex());
-                    result.message = formatCanonicalEntityJson(scene, meshes, id, false, hint);
+                    result = CommandResult::data(entityValue(scene, meshes, id, false, hint), id);
                 }
                 return;
             }
@@ -1017,14 +993,22 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             result = {false, "Invalid inspection hierarchy or bounds"};
             return;
         }
-        result.message = promoted ? R"({"objects":[)" : "";
-        if (ids.size() > 1) result.message.reserve(ids.size() * 512);
-        for (size_t i = 0; i < ids.size(); ++i) {
-            if (i) result.message += ',';
-            const auto hash = scene.guids()[scene.toDense(ids[i])].toHex();
-            appendEntity(result.message, scene, meshes, ids[i], hash, false, lookupMeshStorageHint(state.get(), hash), &inspection);
+        const auto project = [&scene, meshes, state](EntityId id, const SceneInspection& view, FrameValue& row) {
+            const auto hash = scene.guids()[scene.toDense(id)].toHex();
+            describeEntity(row, scene, meshes, id, hash, false, lookupMeshStorageHint(state.get(), hash), &view);
+        };
+        FrameValue out;
+        if (promoted) {
+            out = reply::object(1);
+            reply::field(out, "objects", reply::array());
+            result = CommandResult::data(std::move(out), result.affectedEntity);
+            result.value->view("objects", ids.size(), [project, ids, view = std::move(inspection)](size_t i, FrameValue& row) {
+                project(ids[i], view, row);
+            });
+        } else {
+            project(result.affectedEntity, inspection, out);
+            result = CommandResult::data(std::move(out), result.affectedEntity);
         }
-        if (promoted) result.message += "]}";
         result.projection = promoted ? ResultType::PromotedObjects : ResultType::BranchObject;
     };
     if (meshes) scene.setSurfaceClonerMeshes(*meshes);
@@ -1045,21 +1029,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"app.describe", "Describe Frame Native runtime capabilities, units, shading modes, and all registered tools", {}},
         [&bus, &scene](const CommandArgs&) -> CommandResult {
             const auto list = bus.schemas();
-            std::ostringstream oss;
-            oss << "{\"version\":\"1.3.0\",\"app\":\"Frame Native\",\"engine\":\"DX12 Agility 621 + Slang + C++23\""
-                << ",\"units\":\"millimetres; rotation degrees; screen CSS pixels\""
-                << ",\"toolCount\":" << list.size()
-                << ",\"entities\":" << scene.count()
-                << ",\"materials\":" << scene.materials().size()
-                << ",\"shadingMode\":" << static_cast<u32>(scene.savedShadingMode())
-                << ",\"displayUnit\":" << static_cast<u32>(scene.savedDisplayUnit())
-                << ",\"tools\":[";
-            for (size_t i = 0; i < list.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << jsonEscapeStr(list[i]->name);
-            }
-            oss << "]}";
-            return {true, oss.str()};
+            auto names = reply::array(list.size());
+            for (const auto* schema : list) reply::item(names, schema->name);
+            return CommandResult::fields({{"version", "1.3.0"}, {"app", "Frame Native"}, {"engine", "DX12 Agility 621 Slang C++23"},
+                {"units", "millimetres; rotation degrees; screen CSS pixels"}, {"toolCount", list.size()},
+                {"entities", scene.count()}, {"materials", scene.materials().size()},
+                {"shadingMode", static_cast<u32>(scene.savedShadingMode())}, {"displayUnit", static_cast<u32>(scene.savedDisplayUnit())},
+                {"tools", std::move(names)}});
         });
 
     bus.registerCommand(
@@ -1119,47 +1095,33 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (!validateCanonicalParams(t, pView, err) ||
                     !validateHardwareParams(shape, {}, {}, pView, err, &selection))
                     return {false, err, {}, "INVALID_ARGUMENT"};
-                const auto array = [](const auto& items) {
-                    using T = std::ranges::range_value_t<decltype(items)>;
-                    std::ostringstream out;
-                    out.precision(std::numeric_limits<f64>::max_digits10);
-                    out << '[';
-                    for (size_t i = 0; i < items.size(); ++i) {
-                        if (i) out << ',';
-                        if constexpr (std::is_same_v<T, std::string>) out << jsonEscapeStr(items[i]);
-                        else out << items[i];
-                    }
-                    out << ']';
-                    return std::move(out).str();
-                };
-                const auto sizes = array(selection.sizes);
                 const bool bolt = shape == SplineShapeType::Bolt;
-                const auto lengths = bolt ? array(selection.lengths) : std::string{};
                 f64 angle = 20.0;
                 numberField(pView, "angle approximation", angle);
-                std::ostringstream os;
-                os.precision(std::numeric_limits<f64>::max_digits10);
-                os << "{\"type\":" << jsonEscapeStr(t)
-                   << ",\"params\":{\"type\":" << jsonEscapeStr(selection.type)
-                   << ",\"size\":" << jsonEscapeStr(selection.size)
-                   << ",\"angle approximation\":" << angle;
-                if (bolt) os << ",\"length\":" << selection.lengthMm;
-                os << "},\"size\":" << jsonEscapeStr(selection.size) << ",\"sizes\":" << sizes;
-                if (bolt) os << ",\"length\":" << selection.lengthMm << ",\"lengths\":" << lengths;
-                os << ",\"choices\":{\"type\":" << array(selection.types) << ",\"size\":" << sizes;
-                if (bolt) os << ",\"length\":" << lengths;
-                os << "}}";
-                return {true, os.str()};
+                auto params = reply::record({{"type", selection.type}, {"size", selection.size}, {"angle approximation", angle}});
+                auto choices = reply::record({{"type", reply::list(selection.types)}, {"size", reply::list(selection.sizes)}});
+                if (bolt) reply::field(params, "length", selection.lengthMm);
+                auto result = CommandResult::fields({{"type", t}, {"params", std::move(params)},
+                    {"size", selection.size}, {"sizes", reply::list(selection.sizes)}});
+                if (bolt) {
+                    reply::field(result.value->root, "length", selection.lengthMm);
+                    reply::field(result.value->root, "lengths", reply::list(selection.lengths));
+                    reply::field(choices, "length", reply::list(selection.lengths));
+                }
+                reply::field(result.value->root, "choices", std::move(choices));
+                return result;
             }
-            return {true,
-                "{\"type\":" + jsonEscapeStr(t) +
-                ",\"solids\":[\"cube\",\"cylinder\",\"tube\",\"sphere\",\"capsule\",\"cone\",\"torus\",\"plane\",\"beveledBox\"],"
-                "\"hardware\":[\"nut\",\"washer\",\"bolt\"],"
-                "\"splines\":[\"spline\",\"circle\",\"square\",\"polyhedron\",\"text\",\"helix\",\"gear\",\"pulley\",\"arc\",\"hole\"],"
-                "\"generators\":[\"splinePatch\",\"extrude\",\"lathe\",\"sweep\",\"boolean\",\"unite\",\"group\",\"instance\",\"symmetry\",\"cloner\",\"fileInstance\"],"
-                "\"scene\":[\"light\",\"pointLight\",\"camera\",\"target\"],"
-                "\"plants\":[\"oak\",\"spruce\",\"pine\",\"birch\",\"palm\",\"willow\",\"bush\",\"fern\",\"grass\",\"daisy\",\"poppy\",\"lavender\",\"iris\",\"poplar\",\"shrub\",\"tall-grass\"],"
-                "\"stock\":[\"car\",\"human\"]}"};
+            const auto names = [](std::initializer_list<const char*> items) { return reply::list(items); };
+            return CommandResult::fields({
+                {"type", t},
+                {"solids", names({"cube","cylinder","tube","sphere","capsule","cone","torus","plane","beveledBox"})},
+                {"hardware", names({"nut","washer","bolt"})},
+                {"splines", names({"spline","circle","square","polyhedron","text","helix","gear","pulley","arc","hole"})},
+                {"generators", names({"splinePatch","extrude","lathe","sweep","boolean","unite","group","instance","symmetry","cloner","fileInstance"})},
+                {"scene", names({"light","pointLight","camera","target"})},
+                {"plants", names({"oak","spruce","pine","birch","palm","willow","bush","fern","grass","daisy","poppy","lavender","iris","poplar","shrub","tall-grass"})},
+                {"stock", names({"car","human"})}
+            });
         });
 
     auto normalizeHumanPreset = [](const std::string& raw) -> std::string {
@@ -1177,7 +1139,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     // Shared Web-canonical parameter applier (mm -> scene meters * 0.001, matching index.html definitions)
     auto applyCanonicalParams = [&scene, meshes, normalizeHumanPreset, normalizeHumanPose](
-            EntityId id, const FrameValue& pj, const std::optional<Guid128>& clonerTarget) -> bool {
+            EntityId id, const FrameValue& pj, const std::optional<Guid128>& clonerTarget, HistoryEntry* entry = nullptr) -> bool {
         if (pj.objectVal.empty() || !id.isValid() || !scene.isAlive(id)) return false;
         const u32 sl = scene.toDense(id);
         const EntityKind kind = scene.kinds()[sl];
@@ -1187,18 +1149,20 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         std::string sv;
         bool bv = false;
 
+        // Procedural meshes are derived. Replay the authored values without
+        // pinning old GPU slots or rebinding meshes during Undo.
+        auto record = [&](EntityMetaField field, const auto& before, const auto& after) {
+            if (entry) entry->ops.emplace_back(HistoryEntityMetaOp::make(scene.guids()[sl], field, before, after));
+        };
         auto setEq = [&](auto& dst, const auto& val) {
             if (dst != val) { dst = val; changed = true; }
         };
         auto setDbl = [&](f64& dst, f64 val) {
             if (std::abs(dst - val) > 1e-12) { dst = val; changed = true; }
         };
-        auto setFlt = [&](f32& dst, f32 val) {
-            if (std::abs(dst - val) > 1e-6f) { dst = val; changed = true; }
-        };
-        auto clampRoundU32 = [](f64 v, u32 lo, u32 hi) -> u32 {
-            if (!std::isfinite(v)) return lo;
-            return static_cast<u32>(std::clamp(std::round(v), static_cast<f64>(lo), static_cast<f64>(hi)));
+        // Two authored dimensions can round to the same scene coordinate.
+        auto setDim = [&](f64& dst, auto& exact, f64 mm) {
+            if (mm >= 0.0 && exact.assign(dst, mm, kMmToM)) changed = true;
         };
 
         // Opaque plugin authoring can bypass the native parameter catalog.
@@ -1210,24 +1174,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (kind == EntityKind::ParamSolid) {
             if (const auto* cur = scene.paramSolidDesc(id)) {
                 auto ps = *cur;
-                auto setDim = [&](f64& dst, auto& ex, f64 mm, f64 minM = 1e-6) {
-                    // Cube dimensions are authored in mm, including zero. Two distinct
-                    // values can round to the same scene-space coordinate.
-                    if (ps.shape == SplineShapeType::Cube) {
-                        if (ex.resolve(dst, 1000.0) != mm) {
-                            dst = mm * kMmToM;
-                            ex.record(mm, dst);
-                            changed = true;
-                        }
-                        return;
-                    }
-                    const f64 nextM = std::max(mm * kMmToM, minM);
-                    if (std::abs(dst - nextM) > 1e-12) {
-                        dst = nextM;
-                        if (mm * kMmToM >= minM) ex.record(mm, dst);
-                        changed = true;
-                    }
-                };
                 if (numberField(pj, "size x", nv))              setDim(ps.sizeX, ps.exactSizeX, nv);
                 else if (numberField(pj, "sizeX", nv))          setDim(ps.sizeX, ps.exactSizeX, nv);
                 else if (numberField(pj, "width", nv))          setDim(ps.sizeX, ps.exactSizeX, nv);
@@ -1245,8 +1191,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     setDim(ps.innerDiameter, ps.exactInnerDiameter, nv);
                 }
                 if (numberField(pj, "height", nv) || numberField(pj, "cylinder height", nv)) {
-                    const f64 minH = (ps.shape == SplineShapeType::Capsule) ? 0.0 : 1e-6;
-                    setDim(ps.height, ps.exactHeight, nv, minH);
+                    setDim(ps.height, ps.exactHeight, nv);
                     hasCylH = true;
                 }
                 if (numberField(pj, "total height", nv)) {
@@ -1263,41 +1208,24 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                 }
                 if (numberField(pj, "length", nv))              setDim(ps.boltLength, ps.exactBoltLength, nv);
-                if (numberField(pj, "angle approximation", nv)) setDbl(ps.approxAngleDeg, std::clamp(nv, 3.0, 60.0));
+                if (numberField(pj, "angle approximation", nv)) setEq(ps.approxAngleDeg, std::clamp(nv, 1.0, 180.0));
                 if (stringField(pj, "type", sv))                setEq(ps.hardwareType, sv);
                 if (stringField(pj, "size", sv))                setEq(ps.hardwareSize, sv);
                 if (changed) {
-                    const bool isHw = (ps.shape == SplineShapeType::Nut ||
-                                       ps.shape == SplineShapeType::Washer ||
-                                       ps.shape == SplineShapeType::Bolt);
-                    const std::string prevAuto = isHw ? parametric::hardwareAutoName(*cur) : std::string{};
-                    if (isHw) parametric::clampHardwareToCatalogue(ps);
+                    auto nextName = parametric::editHardware(*cur, ps, scene.names()[sl]);
+                    if (*cur == ps) return false;
+                    record(EntityMetaField::ParamSolidDesc, *cur, ps);
                     scene.setParamSolidDesc(id, ps, false);
-                    if (isHw) {
-                        const std::string curName = scene.names()[sl];
-                        if (curName == prevAuto || curName == "Nut" || curName == "Washer" || curName == "Bolt") {
-                            const std::string nextAuto = parametric::hardwareAutoName(ps);
-                            if (!nextAuto.empty() && nextAuto != curName) scene.setName(id, nextAuto);
-                        }
-                    }
-                    scene.markCadDirty();
+                    if (!nextName.empty()) scene.setName(id, std::move(nextName));
                 }
             }
         } else if (kind == EntityKind::ParamSpline) {
             if (const auto* cur = scene.paramSplineDesc(id)) {
                 auto ps = *cur;
-                auto setDim = [&](f64& dst, auto& ex, f64 mm, f64 minM = 1e-6) {
-                    const f64 nextM = std::max(mm * kMmToM, minM);
-                    if (std::abs(dst - nextM) > 1e-12) {
-                        dst = nextM;
-                        if (mm * kMmToM >= minM) ex.record(mm, dst);
-                        changed = true;
-                    }
-                };
                 if (numberField(pj, "side 1", nv))              setDim(ps.side1, ps.exactSide1, nv);
                 if (numberField(pj, "side 2", nv))              setDim(ps.side2, ps.exactSide2, nv);
                 if (numberField(pj, "diameter", nv))            setDim(ps.diameter, ps.exactDiameter, nv);
-                if (numberField(pj, "faces", nv))               setEq(ps.faces, clampRoundU32(nv, 3u, 256u));
+                if (numberField(pj, "faces", nv))               setEq(ps.faces, asU32(nv));
                 if (stringField(pj, "text", sv))                setEq(ps.text, sv);
                 if (numberField(pj, "text height", nv) || numberField(pj, "height", nv)) {
                     setDim(ps.textHeight, ps.exactTextHeight, nv);
@@ -1305,15 +1233,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (numberField(pj, "start diameter", nv))      setDim(ps.startDiameter, ps.exactStartDiameter, nv);
                 if (numberField(pj, "end diameter", nv))        setDim(ps.endDiameter, ps.exactEndDiameter, nv);
                 if (numberField(pj, "pitch", nv))               setDim(ps.pitch, ps.exactPitch, nv);
-                if (numberField(pj, "turns", nv))               setDbl(ps.turns, std::clamp(nv, 0.1, 256.0));
-                if (numberField(pj, "teeth", nv))               setEq(ps.teeth, clampRoundU32(nv, 4u, 256u));
-                if (numberField(pj, "module", nv))              setDbl(ps.moduleMm, std::clamp(nv, 0.1, 100.0));
-                if (numberField(pj, "bore diameter", nv))       setDim(ps.boreDiameter, ps.exactBoreDiameter, nv, 0.0);
+                if (numberField(pj, "turns", nv))               setEq(ps.turns, nv);
+                if (numberField(pj, "teeth", nv))               setEq(ps.teeth, asU32(nv));
+                if (numberField(pj, "module", nv))              setEq(ps.moduleMm, nv);
+                if (numberField(pj, "bore diameter", nv))       setDim(ps.boreDiameter, ps.exactBoreDiameter, nv);
                 if (stringField(pj, "profile", sv))             setEq(ps.pulleyProfile, sv);
-                if (numberField(pj, "angle approximation", nv)) setDbl(ps.approxAngleDeg, std::clamp(nv, 3.0, 60.0));
+                if (numberField(pj, "angle approximation", nv)) setEq(ps.approxAngleDeg, std::clamp(nv, 1.0, 180.0));
                 if (changed) {
+                    record(EntityMetaField::ParamSplineDesc, *cur, ps);
                     scene.setParamSplineDesc(id, ps, false);
-                    scene.markCadDirty();
                 }
             }
         } else if (kind == EntityKind::Spline) {
@@ -1325,8 +1253,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         sd.approxAngleDeg = ang;
                         sd.cage.approxAngle = ang;
                         for (auto& seg : sd.cage.segments) seg.approxAngle = ang;
-                        scene.setSplineData(id, sd, false);
-                        scene.markCadDirty();
+                        record(EntityMetaField::SplineData, *cur, sd);
+                    scene.setSplineData(id, sd, false);
                         changed = true;
                     }
                 }
@@ -1334,32 +1262,37 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         } else if (kind == EntityKind::SplinePatch) {
             if (const auto* cur = scene.splinePatchParams(id)) {
                 auto sp = *cur;
-                if (stringField(pj, "mode", sv)) {
-                    setEq(sp.mode, (toLowerCopy(sv) == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad);
-                }
-                if (numberField(pj, "subdivision", nv) || numberField(pj, "subdiv", nv)) {
-                    setEq(sp.subdiv, asU32(nv));
-                }
+                if (!readPatchResolution(pj, sp.mode, sp.subdiv)) return false;
+                changed = sp.mode != cur->mode || sp.subdiv != cur->subdiv;
                 if (boolField(pj, "auto lod", bv)) setEq(sp.autoLod, bv);
-                if (changed) { scene.setSplinePatchParams(id, sp, false); scene.markCadDirty(); }
+                if (changed) {
+                    record(EntityMetaField::SplinePatchParams, *cur, sp);
+                    scene.setSplinePatchParams(id, sp, false);
+                }
             }
         } else if (kind == EntityKind::Extrude) {
             if (const auto* cur = scene.extrudeParams(id)) {
                 auto ep = *cur;
-                if (numberField(pj, "offset", nv))       setDbl(ep.depth, nv * kMmToM);
+                if (numberField(pj, "offset", nv))       changed |= ep.exactDepth.assign(ep.depth, nv);
                 if (boolField(pj, "start cap", bv))      setEq(ep.capStart, bv);
                 if (boolField(pj, "end cap", bv))        setEq(ep.capEnd, bv);
-                if (numberField(pj, "start fillet", nv)) setDbl(ep.startBevelSize, std::max(0.0, nv * kMmToM));
-                if (numberField(pj, "end fillet", nv))   setDbl(ep.endBevelSize, std::max(0.0, nv * kMmToM));
+                if (numberField(pj, "start fillet", nv)) setDim(ep.startBevelSize, ep.exactStart, nv);
+                if (numberField(pj, "end fillet", nv))   setDim(ep.endBevelSize, ep.exactEnd, nv);
                 if (stringField(pj, "start fillet type", sv)) setEq(ep.startBevelRound, (toLowerCopy(sv) == "round"));
                 if (stringField(pj, "end fillet type", sv))   setEq(ep.endBevelRound, (toLowerCopy(sv) == "round"));
-                if (changed) { scene.setExtrudeParams(id, ep, false); scene.markCadDirty(); }
+                if (changed) {
+                    record(EntityMetaField::ExtrudeParams, *cur, ep);
+                    scene.setExtrudeParams(id, ep, false);
+                }
             }
         } else if (kind == EntityKind::Lathe) {
             if (const auto* cur = scene.latheParams(id)) {
                 auto lp = *cur;
                 if (numberField(pj, "angle", nv))    setDbl(lp.angleDeg, std::clamp(nv, 0.0, 360.0));
-                if (changed) { scene.setLatheParams(id, lp, false); scene.markCadDirty(); }
+                if (changed) {
+                    record(EntityMetaField::LatheParams, *cur, lp);
+                    scene.setLatheParams(id, lp, false);
+                }
             }
         } else if (kind == EntityKind::Sweep) {
             if (const auto* cur = scene.sweepParams(id)) {
@@ -1367,7 +1300,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (stringField(pj, "movement", sv)) {
                     setEq(swp.parallelMovement, (toLowerCopy(sv) == "parallel"));
                 }
-                if (changed) { scene.setSweepParams(id, swp, false); scene.markCadDirty(); }
+                if (changed) {
+                    record(EntityMetaField::SweepParams, *cur, swp);
+                    scene.setSweepParams(id, swp, false);
+                }
             }
         } else if (kind == EntityKind::Boolean) {
             if (const auto* cur = scene.booleanParams(id)) {
@@ -1376,7 +1312,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     const std::string lo = toLowerCopy(sv);
                     setEq(bp.op, (lo == "union") ? cad::BooleanOp::Union : (lo == "intersect" ? cad::BooleanOp::Intersect : cad::BooleanOp::Subtract));
                 }
-                if (changed) { scene.setBooleanParams(id, bp, false); scene.markCadDirty(); }
+                if (changed) {
+                    record(EntityMetaField::BooleanParams, *cur, bp);
+                    scene.setBooleanParams(id, bp, false);
+                }
             }
         } else if (kind == EntityKind::Unite) {
             if (const auto* cur = scene.uniteParams(id)) {
@@ -1385,7 +1324,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (numberField(pj, "smoothing", nv))  setEq(up.smoothingMm, std::max(0.0, nv));
                 if (numberField(pj, "optimize", nv))   setEq(up.optimize, asU32(nv));
                 if (boolField(pj, "fast", bv))         setEq(up.fast, bv);
-                if (changed) { scene.setUniteParams(id, up, false); scene.markCadDirty(); }
+                if (changed) {
+                    record(EntityMetaField::UniteParams, *cur, up);
+                    scene.setUniteParams(id, up, false);
+                }
             }
         } else if (kind == EntityKind::Symmetry) {
             if (const auto* cur = scene.symmetryParams(id)) {
@@ -1398,7 +1340,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (boolField(pj, "Morph symmetry", bv) || boolField(pj, "morph symmetry", bv)) {
                     setEq(sp.morphSymmetry, bv);
                 }
-                if (changed) scene.setSymmetryParams(id, sp, false);
+                if (changed) {
+                    record(EntityMetaField::SymmetryParams, *cur, sp);
+                    scene.setSymmetryParams(id, sp, false);
+                }
             }
         } else if (kind == EntityKind::Cloner) {
             if (const auto* cur = scene.clonerParams(id)) {
@@ -1412,38 +1357,41 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (numberField(pj, "count x", nv))   setEq(cp.countX, clonerCount(nv));
                 if (numberField(pj, "count y", nv))   setEq(cp.countY, clonerCount(nv));
                 if (numberField(pj, "count z", nv))   setEq(cp.countZ, clonerCount(nv));
-                if (numberField(pj, "spacing x", nv)) setDbl(cp.spacing.x, nv * kMmToM);
-                if (numberField(pj, "spacing y", nv)) setDbl(cp.spacing.y, nv * kMmToM);
-                if (numberField(pj, "spacing z", nv)) setDbl(cp.spacing.z, nv * kMmToM);
-                if (numberField(pj, "radius", nv))    setDbl(cp.radius, nv * kMmToM);
-                if (numberField(pj, "angle", nv))     setDbl(cp.endAngleDeg, nv);
+                if (numberField(pj, "spacing x", nv)) setEq(cp.spacing.x, nv * kMmToM);
+                if (numberField(pj, "spacing y", nv)) setEq(cp.spacing.y, nv * kMmToM);
+                if (numberField(pj, "spacing z", nv)) setEq(cp.spacing.z, nv * kMmToM);
+                if (numberField(pj, "radius", nv))    setEq(cp.radius, nv * kMmToM);
+                if (numberField(pj, "angle", nv))     setEq(cp.endAngleDeg, nv);
                 if (clonerTarget) setEq(cp.targetGuid, *clonerTarget);
                 if (numberField(pj, "seed", nv))      setEq(cp.seed, clonerSeed(nv));
                 if (boolField(pj, "uniform scale", bv)) setEq(cp.uniformScale, bv);
-                if (numberField(pj, "random position x", nv)) setDbl(cp.randomPos.x, std::max(0.0, nv * kMmToM));
-                if (numberField(pj, "random position y", nv)) setDbl(cp.randomPos.y, std::max(0.0, nv * kMmToM));
-                if (numberField(pj, "random position z", nv)) setDbl(cp.randomPos.z, std::max(0.0, nv * kMmToM));
-                if (numberField(pj, "random angle x", nv) || numberField(pj, "random rotation x", nv)) setDbl(cp.randomAngleDeg.x, std::max(0.0, nv));
-                if (numberField(pj, "random angle y", nv) || numberField(pj, "random rotation y", nv)) setDbl(cp.randomAngleDeg.y, std::max(0.0, nv));
-                if (numberField(pj, "random angle z", nv) || numberField(pj, "random rotation z", nv)) setDbl(cp.randomAngleDeg.z, std::max(0.0, nv));
-                if (numberField(pj, "random scale x", nv)) setDbl(cp.randomScale.x, std::clamp(nv, 0.0, 99.9));
-                if (numberField(pj, "random scale y", nv)) setDbl(cp.randomScale.y, std::clamp(nv, 0.0, 99.9));
-                if (numberField(pj, "random scale z", nv)) setDbl(cp.randomScale.z, std::clamp(nv, 0.0, 99.9));
-                if (numberField(pj, "step", nv))   setDbl(cp.splineStep, std::max(kClonerMinStep, nv * kMmToM));
-                if (numberField(pj, "offset", nv)) setDbl(cp.splineOffset, nv * kMmToM);
+                if (numberField(pj, "random position x", nv)) setEq(cp.randomPos.x, std::max(0.0, nv * kMmToM));
+                if (numberField(pj, "random position y", nv)) setEq(cp.randomPos.y, std::max(0.0, nv * kMmToM));
+                if (numberField(pj, "random position z", nv)) setEq(cp.randomPos.z, std::max(0.0, nv * kMmToM));
+                if (numberField(pj, "random angle x", nv) || numberField(pj, "random rotation x", nv)) setEq(cp.randomAngleDeg.x, std::max(0.0, nv));
+                if (numberField(pj, "random angle y", nv) || numberField(pj, "random rotation y", nv)) setEq(cp.randomAngleDeg.y, std::max(0.0, nv));
+                if (numberField(pj, "random angle z", nv) || numberField(pj, "random rotation z", nv)) setEq(cp.randomAngleDeg.z, std::max(0.0, nv));
+                if (numberField(pj, "random scale x", nv)) setEq(cp.randomScale.x, std::clamp(nv, 0.0, 99.9));
+                if (numberField(pj, "random scale y", nv)) setEq(cp.randomScale.y, std::clamp(nv, 0.0, 99.9));
+                if (numberField(pj, "random scale z", nv)) setEq(cp.randomScale.z, std::clamp(nv, 0.0, 99.9));
+                if (numberField(pj, "step", nv))   setEq(cp.splineStep, std::max(kClonerMinStep, nv * kMmToM));
+                if (numberField(pj, "offset", nv)) setEq(cp.splineOffset, nv * kMmToM);
                 if (stringField(pj, "align", sv))  setEq(cp.splineAlignTangent, (toLowerCopy(sv) == "tangent"));
                 if (stringField(pj, "distribution", sv)) {
                     const std::string ld = toLowerCopy(sv);
                     setEq(cp.surfaceDistribution, static_cast<u8>((ld == "vertex") ? 1u : (ld == "edge" ? 2u : (ld == "poisson" ? 3u : 0u))));
                 }
-                if (changed) scene.setClonerParams(id, cp, false);
+                if (changed) {
+                    record(EntityMetaField::ClonerParams, *cur, cp);
+                    scene.setClonerParams(id, cp, false);
+                }
             }
         } else if (kind == EntityKind::Camera) {
             if (const auto* cur = scene.cameraParams(id)) {
                 auto cp = *cur;
-                if (numberField(pj, "resolution x", nv)) setEq(cp.resX, clampRoundU32(nv, 8u, 8192u));
-                if (numberField(pj, "resolution y", nv)) setEq(cp.resY, clampRoundU32(nv, 8u, 8192u));
-                if (numberField(pj, "samples", nv))      setEq(cp.samples, asU32(nv));
+                if (numberField(pj, "resolution x", nv)) setEq(cp.resX, CameraParams::clampSamples(nv));
+                if (numberField(pj, "resolution y", nv)) setEq(cp.resY, CameraParams::clampSamples(nv));
+                if (numberField(pj, "samples", nv))      setEq(cp.samples, CameraParams::clampSamples(nv));
                 if (stringField(pj, "renderer", sv))     setEq(cp.usePathTracer, (toLowerCopy(sv).find("viewport") == std::string::npos));
                 if (stringField(pj, "realtime", sv))     setEq(cp.realtime, (toLowerCopy(sv) == "on"));
                 if (boolField(pj, "realtime during navigation", bv) || boolField(pj, "navigation realtime", bv)) {
@@ -1451,15 +1399,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 if (stringField(pj, "environment", sv))       setEq(cp.environment, sv);
                 if (stringField(pj, "environment image", sv)) setEq(cp.envImagePath, sv);
-                if (numberField(pj, "fov", nv))               setDbl(cp.fovDeg, std::clamp(nv, 5.0, 160.0));
-                if (changed) scene.setCameraParams(id, cp, false);
+                if (numberField(pj, "fov", nv))               setEq(cp.fovDeg, nv);
+                if (changed) {
+                    record(EntityMetaField::CameraParams, *cur, cp);
+                    scene.setCameraParams(id, cp, false);
+                }
             }
         } else if (kind == EntityKind::Light) {
             if (const auto* cur = scene.lightParams(id)) {
                 auto lp = *cur;
-                if (numberField(pj, "intensity", nv))    setFlt(lp.intensity, static_cast<f32>(std::clamp(nv / 100.0, 0.0, 1e12)));
+                if (numberField(pj, "intensity", nv) && nv != lp.percent()) {
+                    if (!lp.setPercent(nv)) return false;
+                    changed = true;
+                }
                 if (numberField(pj, "angular size", nv) || numberField(pj, "radius", nv)) {
-                    setFlt(lp.radius, static_cast<f32>(std::clamp(nv, 0.0, 1e9)));
+                    setEq(lp.radius, nv);
                 }
                 if (numberField(pj, "temperature K", nv) || numberField(pj, "temperature k", nv) ||
                     numberField(pj, "temperature", nv)) {
@@ -1474,47 +1428,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (boolField(pj, "show helper", bv) || boolField(pj, "helper", bv)) {
                     setEq(lp.showHelper, bv);
                 }
-                if (changed) scene.setLightParams(id, lp, false);
+                if (changed) {
+                    record(EntityMetaField::LightParams, *cur, lp);
+                    scene.setLightParams(id, lp, false);
+                }
             }
         } else if (kind == EntityKind::Plant) {
             if (const auto* cur = scene.plantParams(id)) {
                 auto pp = *cur;
-                if (stringField(pj, "type", sv) || stringField(pj, "preset", sv)) {
-                    const std::string oldDefaultName = plants::plantPresetDisplayName(cur->preset);
-                    const auto nextPreset = plants::parsePlantPreset(sv);
-                    if (nextPreset != cur->preset) {
-                        pp = plants::defaultPlantParams(nextPreset, cur->unitScale);
-                        // Preserve user common parameters across preset switches (canonical HTML presetPatch!)
-                        pp.seed            = cur->seed;
-                        pp.growth          = cur->growth;
-                        pp.dayOfYear       = cur->dayOfYear;
-                        pp.density         = cur->density;
-                        pp.twigThickness   = cur->twigThickness;
-                        pp.creaseAngleDeg  = cur->creaseAngleDeg;
-                        const u32 slot = scene.toDense(id);
-                        if (scene.names()[slot] == oldDefaultName) {
-                            scene.setName(id, plants::plantPresetDisplayName(nextPreset));
-                        }
-                        changed = true;
-                    }
+                if (patchPlant(pp, pj)) {
+                    if (pp.preset != cur->preset && scene.names()[sl] == plants::plantPresetDisplayName(cur->preset))
+                        scene.setName(id, plants::plantPresetDisplayName(pp.preset));
+                    scene.setPlantParams(id, pp, false);
+                    scene.markCadDirty();
+                    changed = true;
                 }
-                if (stringField(pj, "detail", sv))           setEq(pp.detail, sv);
-                if (numberField(pj, "height", nv))           setEq(pp.heightMm, nv);
-                if (numberField(pj, "trunks", nv))           setEq(pp.trunks, asU32(nv));
-                if (numberField(pj, "spread", nv))           setEq(pp.spread, nv);
-                if (numberField(pj, "conifer shape", nv))    setEq(pp.coniferShape, nv);
-                if (numberField(pj, "branching", nv))        setEq(pp.branching, nv);
-                if (numberField(pj, "crookedness", nv))      setEq(pp.crookedness, nv);
-                if (numberField(pj, "trunk thickness", nv))  setEq(pp.trunkThickness, nv);
-                if (numberField(pj, "growth", nv))           setEq(pp.growth, nv);
-                if (numberField(pj, "day of year", nv))      setEq(pp.dayOfYear, nv);
-                if (numberField(pj, "twig thickness", nv))   setEq(pp.twigThickness, nv);
-                if (numberField(pj, "leaf density", nv) || numberField(pj, "density", nv)) {
-                    setEq(pp.density, nv);
-                }
-                if (numberField(pj, "leaf slenderness", nv)) setEq(pp.leafSlenderness, nv);
-                if (numberField(pj, "seed", nv))             setEq(pp.seed, asU32(nv));
-                if (changed) { scene.setPlantParams(id, pp, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::StockAsset) {
             if (const auto* cur = scene.stockAssetParams(id)) {
@@ -1618,7 +1546,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             meshes->push_back((*meshes)[origMi]);
                             scene.setMeshIndex(ownerId, targetMi, (*meshes)[targetMi].sphere);
                         }
-                        (*meshes)[targetMi].setPolygonCreaseAngle(angle);
+                        if (scene.quadPatchTag(ownerId)) {
+                            (*meshes)[targetMi].creaseAngleDeg = angle;
+                            scene.markCadDirty();
+                        } else (*meshes)[targetMi].setPolygonCreaseAngle(angle);
                         changed = true;
                     }
                 }
@@ -1697,12 +1628,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 res = createEditableSpline(scene, t, static_cast<u32>(activePane(*state).camera.viewKind()));
             } else if (patchGenerator) {
                 SplinePatchParams patch{};
-                f64 sub = 0.0;
-                if (numberField(pView, "subdiv", sub) || numberField(pView, "subdivision", sub)) {
-                    patch.subdiv = static_cast<u32>(sub);
-                }
-                std::string mStr;
-                if (stringField(pView, "mode", mStr) && mStr == "organic") patch.mode = SplinePatchMode::Organic;
+                if (!readPatchResolution(pView, patch.mode, patch.subdiv))
+                    return {false, "Invalid Organic subdivision", {}, "INVALID_ARGUMENT"};
+                boolField(pView, "auto lod", patch.autoLod);
                 res = createPatch(scene, patch, sources, explicitParent, hasExplicitInputs);
             } else if (profileGenerator) {
                 const auto kind = t == "extrude" ? EntityKind::Extrude : t == "lathe" ? EntityKind::Lathe : EntityKind::Sweep;
@@ -1712,7 +1640,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             } else if (t == "boolean") {
                 res = createBoolean(scene, sources, explicitParent, hasExplicitInputs);
             } else if (t == "unite") {
-                res = createUnite(scene, {}, sources, explicitParent, hasExplicitInputs);
+                cad::UniteParams up{};
+                f64 resolution;
+                if (numberField(pView, "resolution", resolution)) {
+                    if (!unite_kernel::valid_resolution(resolution)) return {false, "Invalid Unite resolution", {}, "INVALID_ARGUMENT"};
+                    up.resolution = static_cast<u32>(resolution);
+                }
+                res = createUnite(scene, up, sources, explicitParent, hasExplicitInputs);
             } else if (hierarchyOwner) {
                 const auto* name = CommandBus::getArg<std::string>(args, "name");
                 const auto label = name ? std::string_view{*name} : std::string_view{};
@@ -1738,13 +1672,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     const auto* name = CommandBus::getArg<std::string>(args, "name");
                     res = createFileInstance(scene, file, name ? *name : "FileInstance");
                 }
-                if (!file.empty() && res.ok && meshes) {
-                    JobSystem jobs(2);
-                    std::vector<u32> changedMeshes;
-                    const std::filesystem::path rootPath = state->currentFilePath.empty() ? std::filesystem::path{} : pathFromUtf8(state->currentFilePath);
-                    state->fileMgr.setRootScenePath(rootPath);
-                    state->fileMgr.syncExternalInstances(scene, *meshes, jobs, rootPath.parent_path(), false, changedMeshes);
-                }
+                if (!file.empty() && res.ok && meshes) state->viewport.refreshLinkedParts(false);
             } else if (t == "car" || t == "human") {
                 StockAssetParams sap{};
                 sap.kind = t;
@@ -1803,6 +1731,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             } else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" || t == "point light" || t == "directional light") {
                 bool isPt = (t == "pointlight" || t == "point light");
                 boolField(pView, "point", isPt);
+                if (!validLightRadius(pView, isPt, 0))
+                    return {false, "Invalid light radius", {}, "INVALID_ARGUMENT"};
                 res = createLight(scene, isPt);
             } else if (t == "camera" || t == "render") {
                 const auto [cam, vw, vh] = activePane(*state);
@@ -1818,6 +1748,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             } else if (t == "plant" || t == "tree") {
                 std::string preset = "oak";
                 if (!stringField(pView, "preset", preset)) stringField(pView, "type", preset);
+                auto pp = plants::defaultPlantParams(plants::parsePlantPreset(preset));
+                patchPlant(pp, pView);
+                if (!plants::plantExpansionFits(pp))
+                    return {false, "Plant exceeds geometry precision or memory capacity", {}, "INVALID_ARGUMENT"};
                 res = createPlant(scene, preset);
             } else if (t == "plane" || t == "torus" || t == "cone" || t == "beveledbox") {
                 EntityCreateDesc d{};
@@ -1856,14 +1790,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 {
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
-                    if (meshes && scene.hasCadGenerators()) {
-                        std::vector<u32> reb;
-                        scene.evaluateCadGenerators(*meshes, reb);
-                    }
+                    if (meshes) scene.publishCad(*meshes);
                     scene.evaluateHierarchy(jobs);
                 }
                 const EntityId eid = res.affectedEntity;
-                if (!hierarchyOwner) res.message = formatCanonicalEntityJson(scene, meshes, eid, false, nullptr);
+                if (!hierarchyOwner) return CommandResult::data(entityValue(scene, meshes, eid), eid);
             }
             return res;
         });
@@ -1889,27 +1820,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const u32 sl = scene.toDense(id);
             const Guid128 g = scene.guids()[sl];
             const EntityKind kind = scene.kinds()[sl];
-            const std::string beforeName = scene.names()[sl];
-            const bool beforeVis = (scene.flags()[sl] & kEntityVisible) != 0u;
-            const bool beforeEn  = (scene.flags()[sl] & kEntityEnabled) != 0u;
             const EntityId beforePar = scene.parentOf(id);
-            const auto beforeLocal = scene.localFrames()[sl];
-
-            // Capture full pre-edit parametric state for exact single-Undo restoration (BUG-P028)!
+            // Stock assets, plants and polygon creases also edit materials or mesh data.
             struct ParamStateBag {
-                std::optional<parametric::ParamSolidDesc>  paramSolid;
-                std::optional<parametric::ParamSplineDesc> paramSpline;
-                std::optional<SplineNodeData>              splineData;
-                std::optional<SplinePatchParams>           splinePatch;
-                std::optional<cad::ExtrudeParams>          extrude;
-                std::optional<cad::LatheParams>            lathe;
-                std::optional<cad::SweepParams>            sweep;
-                std::optional<BooleanParams>               boolean;
-                std::optional<cad::UniteParams>            unite;
-                std::optional<SymmetryParams>              symmetry;
-                std::optional<ClonerParams>                cloner;
-                std::optional<CameraParams>                camera;
-                std::optional<LightParams>                 light;
                 std::optional<plants::PlantParams>         plant;
                 std::optional<std::vector<MaterialFaceTag>> plantMaterialTags;
                 std::optional<StockAssetParams>            stockAsset;
@@ -1928,21 +1841,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             };
             auto captureParams = [&](EntityId eid) -> ParamStateBag {
                 ParamStateBag b{};
-                if (const auto* p = scene.paramSolidDesc(eid))    b.paramSolid  = *p;
-                if (const auto* p = scene.paramSplineDesc(eid))   b.paramSpline = *p;
-                if (scene.kinds()[scene.toDense(eid)] == EntityKind::Spline) {
-                    if (const auto* p = scene.splineData(eid))    b.splineData  = *p;
-                }
-                if (const auto* p = scene.splinePatchParams(eid)) b.splinePatch = *p;
-                if (const auto* p = scene.extrudeParams(eid))     b.extrude     = *p;
-                if (const auto* p = scene.latheParams(eid))       b.lathe       = *p;
-                if (const auto* p = scene.sweepParams(eid))       b.sweep       = *p;
-                if (const auto* p = scene.booleanParams(eid))     b.boolean     = *p;
-                if (const auto* p = scene.uniteParams(eid))       b.unite       = *p;
-                if (const auto* p = scene.symmetryParams(eid))    b.symmetry    = *p;
-                if (const auto* p = scene.clonerParams(eid))      b.cloner      = *p;
-                if (const auto* p = scene.cameraParams(eid))      b.camera      = *p;
-                if (const auto* p = scene.lightParams(eid))       b.light       = *p;
                 if (const auto* p = scene.plantParams(eid)) {
                     b.plant = *p;
                     if (const auto* mt = scene.materialTags(eid)) b.plantMaterialTags = *mt;
@@ -2011,24 +1909,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return b;
             };
             auto restoreParams = [meshes](SceneStore& self, EntityId eid, const ParamStateBag& b) {
-                bool needCad = false;
-                if (b.paramSolid)  { self.setParamSolidDesc(eid, *b.paramSolid, false); needCad = true; }
-                if (b.paramSpline) { self.setParamSplineDesc(eid, *b.paramSpline, false); needCad = true; }
-                if (b.splineData)  { self.setSplineData(eid, *b.splineData, false); needCad = true; }
-                if (b.splinePatch) { self.setSplinePatchParams(eid, *b.splinePatch, false); needCad = true; }
-                if (b.extrude)     { self.setExtrudeParams(eid, *b.extrude, false); needCad = true; }
-                if (b.lathe)       { self.setLatheParams(eid, *b.lathe, false); needCad = true; }
-                if (b.sweep)       { self.setSweepParams(eid, *b.sweep, false); needCad = true; }
-                if (b.boolean)     { self.setBooleanParams(eid, *b.boolean, false); needCad = true; }
-                if (b.unite)       { self.setUniteParams(eid, *b.unite, false); needCad = true; }
-                if (b.symmetry)    { self.setSymmetryParams(eid, *b.symmetry, false); }
-                if (b.cloner)      { self.setClonerParams(eid, *b.cloner, false); }
-                if (b.camera)      { self.setCameraParams(eid, *b.camera, false); }
-                if (b.light)       { self.setLightParams(eid, *b.light, false); }
                 if (b.plant) {
                     self.setPlantParams(eid, *b.plant, false);
                     if (b.plantMaterialTags) self.setMaterialTags(eid, *b.plantMaterialTags);
-                    needCad = true;
                 }
                 if (b.stockMaterialTags) { self.setMaterialTags(eid, *b.stockMaterialTags); }
                 if (b.stockMaterialId)   { self.setEntityMaterial(eid, *b.stockMaterialId); }
@@ -2065,13 +1948,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         }
                     }
                 }
-                if (needCad) {
-                    self.markCadDirty();
-                    if (meshes && self.hasCadGenerators()) {
-                        std::vector<u32> reb;
-                        self.evaluateCadGenerators(*meshes, reb);
-                    }
-                }
                 if (meshes) {
                     for (const auto& mc : b.meshCreases) {
                         if (mc.meshIndex >= meshes->size()) continue;
@@ -2083,7 +1959,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             }
                         }
                         if ((*meshes)[mc.meshIndex].creaseAngleDeg != mc.creaseAngleDeg) {
-                            (*meshes)[mc.meshIndex].setPolygonCreaseAngle(mc.creaseAngleDeg);
+                            if (self.quadPatchTag(ownerEid)) {
+                                (*meshes)[mc.meshIndex].creaseAngleDeg = mc.creaseAngleDeg;
+                                self.markCadDirty();
+                            } else (*meshes)[mc.meshIndex].setPolygonCreaseAngle(mc.creaseAngleDeg);
                         }
                     }
                 }
@@ -2095,19 +1974,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const ValueArgument input{args, "params"};
             const auto& pobj = input.value();
 
-            std::string afterName = beforeName;
-            bool afterVis = beforeVis;
-            bool afterEn  = beforeEn;
+            SceneStore::PropertyUpdate update{id, {}, {}, {}};
             EntityId afterPar = beforePar;
 
             if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) {
                 if (!fields::validateNativeNameUtf8(*nm)) {
                     return {false, "Invalid native name", {}, "INVALID_ARGUMENT"};
                 }
-                afterName = *nm;
+                update.name = *nm;
             }
-            if (const auto* v = CommandBus::getArg<bool>(args, "visible")) afterVis = *v;
-            if (const auto* e = CommandBus::getArg<bool>(args, "enabled")) afterEn = *e;
+            if (const auto* v = CommandBus::getArg<bool>(args, "visible")) update.visible = *v;
+            if (const auto* e = CommandBus::getArg<bool>(args, "enabled")) update.enabled = *e;
             if (const auto* p = CommandBus::getArg<EntityId>(args, "parent")) {
                 if (p->isValid() && !scene.isAlive(*p)) return {false, "Parent not found", {}, "NOT_FOUND"};
                 afterPar = *p;
@@ -2121,6 +1998,26 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (!validateCanonicalParams(canonicalObjectType(scene, id), pobj, error)) {
                         return {false, error, {}, "INVALID_ARGUMENT"};
                     }
+                }
+                if (const auto* current = scene.plantParams(id)) {
+                    auto next = *current;
+                    if (patchPlant(next, pobj) && !plants::plantExpansionFits(next))
+                        return {false, "Plant exceeds geometry precision or memory capacity", {}, "INVALID_ARGUMENT"};
+                }
+                if (const auto* light = scene.lightParams(id); light &&
+                    !validLightRadius(pobj, light->kind == LightKind::Point, light->radius))
+                    return {false, "Invalid light radius", {}, "INVALID_ARGUMENT"};
+                f64 resolution;
+                if (const auto* up = scene.uniteParams(id); up && numberField(pobj, "resolution", resolution) &&
+                    up->resolution != resolution && (!unite_kernel::valid_resolution(resolution) ||
+                    !scene.uniteResolutionFits(static_cast<u32>(resolution), id)))
+                    return {false, "Unite exceeds grid precision or memory capacity", {}, "INVALID_ARGUMENT"};
+                if (const auto* patch = scene.splinePatchParams(id)) {
+                    auto mode = patch->mode;
+                    auto n = patch->subdiv;
+                    if (!readPatchResolution(pobj, mode, n) || (mode == SplinePatchMode::Organic &&
+                        (mode != patch->mode || n != patch->subdiv) && !scene.organicPatchFits(n, id, patch->hasPatchUV)))
+                        return {false, "Organic subdivision exceeds index or memory capacity", {}, "INVALID_ARGUMENT"};
                 }
                 if (kind == EntityKind::ParamSolid) {
                     if (const auto* cur = scene.paramSolidDesc(id)) {
@@ -2157,7 +2054,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
 
-            const ParamStateBag beforeBag = kind != EntityKind::Instance && editsParams && !pobj.objectVal.empty() ? captureParams(id) : ParamStateBag{};
+            const bool captureAssets = editsParams && !pobj.objectVal.empty() &&
+                (kind == EntityKind::StockAsset || kind == EntityKind::Plant ||
+                 pobj.findKey("crease angle") || pobj.findKey("creaseAngle"));
+            auto beforeBag = captureAssets ? captureParams(id) : ParamStateBag{};
             HistoryEntry he{};
             he.label = "Update Entity";
             if (kind == EntityKind::Target && reference) {
@@ -2172,26 +2072,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (!scene.isInstanceLinkValid(id, source))
                     return {false, "Object reference would create a dependency cycle", {}, "INVALID_ARGUMENT"};
             }
-            if (afterName != beforeName) scene.setName(id, afterName);
-            if (afterVis != beforeVis)   scene.setVisible(id, afterVis);
-            std::vector<Guid128> disabledPeerCams;
-            if (afterEn && !beforeEn && kind == EntityKind::Camera) {
-                for (u32 ci = 0; ci < scene.count(); ++ci) {
-                    if (scene.entityIds()[ci] != id && scene.kinds()[ci] == EntityKind::Camera &&
-                        (scene.flags()[ci] & kEntityEnabled) != 0) {
-                        disabledPeerCams.push_back(scene.guids()[ci]);
-                    }
-                }
-            }
-            if (afterEn != beforeEn)     scene.setEnabled(id, afterEn);
+            if (update.name || update.visible || update.enabled) scene.applyProperties({&update, 1}, he);
 
+            bool paramsChanged = false;
+            const size_t matsBeforeParams = scene.materials().size();
             if (kind == EntityKind::Instance) {
-                if (beforeName != afterName)
-                    he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::Name, beforeName, afterName));
-                if (beforeVis != afterVis)
-                    he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::Visible, beforeVis, afterVis));
-                if (beforeEn != afterEn)
-                    he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::Enabled, beforeEn, afterEn));
                 if (instanceSource) {
                     const auto& prior = *scene.instanceParams(id);
                     const InstanceBinding binding{g, prior.sourceGuid, instanceSource->sourceGuid};
@@ -2202,51 +2087,24 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     else
                         he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::InstanceParams, prior, *instanceSource));
                     scene.setInstanceParams(id, *instanceSource, false);
-                    if (meshes && scene.hasCadGenerators()) {
-                        std::vector<u32> reb;
-                        scene.evaluateCadGenerators(*meshes, reb);
-                    }
+                    if (meshes) scene.publishCad(*meshes);
                 }
-                if (!he.ops.empty()) scene.commitHistory(std::move(he));
-                return {true, "Updated entity", id};
+            } else if (editsParams && !pobj.objectVal.empty()) {
+                const auto beforeName = scene.names()[scene.toDense(id)];
+                paramsChanged = applyCanonicalParams(id, pobj, reference, &he);
+                const auto& afterName = scene.names()[scene.toDense(id)];
+                if (beforeName != afterName)
+                    he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::Name, beforeName, afterName));
+                if (paramsChanged && meshes) scene.publishCad(*meshes);
             }
 
-            bool paramsChanged = false;
-            const size_t matsBeforeParams = scene.materials().size();
-            if (editsParams && !pobj.objectVal.empty()) {
-                paramsChanged = applyCanonicalParams(id, pobj, reference);
-                // Re-read name after params apply so Hardware/Plant auto-renames are captured for Redo (C-10 / C1-09).
-                afterName = scene.names()[scene.toDense(id)];
-                if (paramsChanged && meshes && scene.hasCadGenerators()) {
-                    std::vector<u32> reb;
-                    scene.evaluateCadGenerators(*meshes, reb);
-                }
-            }
-
-            const auto afterLocal = scene.localFrames()[scene.toDense(id)];
-            if (afterName != beforeName || afterVis != beforeVis || afterEn != beforeEn || paramsChanged) {
+            if (captureAssets && paramsChanged) {
                 for (size_t mi = matsBeforeParams; mi < scene.materials().size(); ++mi) {
                     he.ops.push_back(HistoryMaterialOp{static_cast<u32>(mi), true, {}, scene.materials()[mi]});
                 }
-                const ParamStateBag afterBag = paramsChanged ? captureParams(id) : ParamStateBag{};
+                auto afterBag = captureParams(id);
                 auto paramStateBagHeapBytes = [](const ParamStateBag& b) -> u64 {
                     u64 bytes = sizeof(ParamStateBag);
-                    if (b.splineData) {
-                        const auto& c = b.splineData->cage;
-                        bytes += c.vertices.capacity() * sizeof(SplineVertex);
-                        for (const auto& v : c.vertices) bytes += v.id.capacity();
-                        bytes += c.segments.capacity() * sizeof(SplineSegment);
-                        for (const auto& s : c.segments) bytes += s.id.capacity();
-                        bytes += c.sequences.capacity() * sizeof(SplineSequence);
-                        for (const auto& sq : c.sequences) {
-                            bytes += sq.id.capacity() + sq.segments.capacity() * sizeof(u32);
-                        }
-                        bytes += c.sourceCells.capacity() * sizeof(SplineCell);
-                        for (const auto& cell : c.sourceCells) {
-                            bytes += cell.loops.capacity() * sizeof(decltype(cell.loops)::value_type);
-                            for (const auto& lp : cell.loops) bytes += lp.capacity() * sizeof(SplineCellEdgeRef);
-                        }
-                    }
                     if (b.stockMesh) bytes += canonicalMeshHeapBytes(*b.stockMesh);
                     bytes += b.carMaterials.capacity() * sizeof(std::pair<Guid128, MaterialRecord>);
                     bytes += b.carSubtreeTags.capacity() * sizeof(std::pair<Guid128, std::vector<MaterialFaceTag>>);
@@ -2259,9 +2117,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     return bytes;
                 };
                 HistoryCustomOp op{};
-                op.approxBytes = 512u + paramStateBagHeapBytes(beforeBag) + paramStateBagHeapBytes(afterBag) +
-                                 beforeName.capacity() + afterName.capacity() +
-                                 disabledPeerCams.size() * 32u;
+                op.approxBytes = sizeof(op) + paramStateBagHeapBytes(beforeBag) + paramStateBagHeapBytes(afterBag);
                 for (const auto& mc : beforeBag.meshCreases) {
                     if (mc.meshIndex != kInvalidU32 &&
                         std::find(op.meshLeases.begin(), op.meshLeases.end(), mc.meshIndex) == op.meshLeases.end()) {
@@ -2274,34 +2130,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         op.meshLeases.push_back(mc.meshIndex);
                     }
                 }
-                op.sceneUndoFn = [restoreParams, g, beforeName, beforeVis, beforeEn, beforeLocal, beforeBag,
-                                  paramsChanged, disabledPeerCams](SceneStore& self) {
-                    const EntityId eid = self.findByGuid(g);
-                    if (!eid.isValid() || !self.isAlive(eid)) return;
-                    self.setName(eid, beforeName);
-                    self.setVisible(eid, beforeVis);
-                    self.setEnabled(eid, beforeEn);
-                    for (const auto& pg : disabledPeerCams) {
-                        const EntityId pid = self.findByGuid(pg);
-                        if (pid.isValid() && self.isAlive(pid)) self.setEnabled(pid, true);
-                    }
-                    if (paramsChanged) {
-                        self.setLocalTransform(eid, beforeLocal);
-                        restoreParams(self, eid, beforeBag);
-                    }
+                auto replay = [restoreParams, g](ParamStateBag saved) {
+                    return [restoreParams, g, saved = std::move(saved)](SceneStore& self) {
+                        const EntityId eid = self.findByGuid(g);
+                        if (self.isAlive(eid)) restoreParams(self, eid, saved);
+                    };
                 };
-                op.sceneRedoFn = [restoreParams, g, afterName, afterVis, afterEn, afterLocal, afterBag,
-                                  paramsChanged](SceneStore& self) {
-                    const EntityId eid = self.findByGuid(g);
-                    if (!eid.isValid() || !self.isAlive(eid)) return;
-                    self.setName(eid, afterName);
-                    self.setVisible(eid, afterVis);
-                    self.setEnabled(eid, afterEn);
-                    if (paramsChanged) {
-                        self.setLocalTransform(eid, afterLocal);
-                        restoreParams(self, eid, afterBag);
-                    }
-                };
+                op.sceneUndoFn = replay(std::move(beforeBag));
+                op.sceneRedoFn = replay(std::move(afterBag));
                 he.ops.push_back(std::move(op));
             }
             if (!he.ops.empty()) scene.commitHistory(std::move(he));
@@ -2437,25 +2273,19 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->selectionScope = (mode != "object" && (!parsedComps.empty() || canComp)) ? "components" : "objects";
             if (mode == "object") return {true, {}, scene.selectedEntity()};
 
-            std::ostringstream oss;
-            oss << "{\"mode\":" << jsonEscapeStr(mode)
-                << ",\"count\":" << scene.selectedCount()
-                << ",\"ids\":[";
-            const auto selected = scene.selectionOrder();
-            for (size_t i = 0; i < selected.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << jsonEscapeStr(scene.guids()[scene.toDense(selected[i])].toHex());
+            auto out = reply::object(4);
+            reply::field(out, "mode", mode);
+            reply::field(out, "count", scene.selectedCount());
+            reply::field(out, "ids", selectedHashes(scene));
+            auto& components = reply::field(out, "components", reply::array(parsedComps.size()));
+            for (auto& key : parsedComps) {
+                u32 number{};
+                const auto end = key.data() + key.size();
+                const auto [next, ec] = std::from_chars(key.data(), end, number);
+                if (ec == std::errc{} && next == end) reply::item(components, number);
+                else reply::item(components, std::move(key));
             }
-            oss << "],\"components\":[";
-            for (size_t i = 0; i < parsedComps.size(); ++i) {
-                if (i > 0) oss << ",";
-                const bool isDigits = !parsedComps[i].empty() && std::all_of(parsedComps[i].begin(), parsedComps[i].end(),
-                                                                              [](unsigned char c) { return std::isdigit(c) != 0; });
-                if (isDigits) oss << parsedComps[i];
-                else oss << jsonEscapeStr(parsedComps[i]);
-            }
-            oss << "]}";
-            return {true, oss.str(), !list.empty() ? list[0] : EntityId::invalid()};
+            return CommandResult::data(std::move(out), list.empty() ? EntityId::invalid() : list[0]);
         });
 
     bus.registerCommand(
@@ -2469,145 +2299,123 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto record = hash::cameraRecord(scene, state->viewport.mainPerspective ? state->viewport.mainPerspective : &cam);
             const auto camArr = record.values();
 
-            std::ostringstream oss;
-            oss.precision(12);
-            oss << "{\"count\":" << scene.count()
-                << ",\"selected\":" << scene.selectedCount()
-                << ",\"materialCount\":" << mats.size()
-                << ",\"isolated\":" << (scene.isIsolated() ? "true" : "false")
-                << ",\"shadingMode\":" << static_cast<u32>(scene.savedShadingMode())
-                << ",\"view\":{\"index\":" << static_cast<u32>(activeViewIdx)
-                << ",\"single\":" << (scene.savedSingleView() ? "true" : "false")
-                << ",\"shading\":" << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(activeViewIdx)))
-                << ",\"shadings\":[" << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(0u))) << ","
-                << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(1u))) << ","
-                << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(2u))) << ","
-                << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(3u))) << "]"
-                << ",\"camera\":[";
-            oss.precision(std::numeric_limits<f64>::max_digits10);
-            for (size_t ci = 0; ci < camArr.size(); ++ci) {
-                if (ci > 0) oss << ",";
-                oss << (camArr[ci] == 0.0 ? 0.0 : camArr[ci]);
-            }
-            oss.precision(12);
-            oss << "],\"mode\":" << jsonEscapeStr(liveMode)
-                << ",\"navigationOwnedByAnimation\":" << (scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera()) ? "true" : "false") << "}"
-                << ",\"materials\":[";
-            for (size_t i = 0; i < mats.size(); ++i) {
-                if (i > 0) oss << ",";
-                const auto& m = mats[i];
-                oss << "{\"index\":" << i
-                    << ",\"uid\":" << jsonEscapeStr(m.uid.toHex())
-                    << ",\"name\":" << jsonEscapeStr(m.name)
-                    << ",\"h\":" << m.h << ",\"s\":" << m.s << ",\"l\":" << m.l
-                    << ",\"emm\":" << m.emm << ",\"rough\":" << m.rough
-                    << ",\"metal\":" << m.metal << ",\"opac\":" << m.opac
-                    << ",\"bump\":" << m.bump << ",\"ior\":" << m.ior
-                    << ",\"sss\":" << m.sss << ",\"sssRadius\":" << m.sssRadius << "}";
-            }
-            oss << "],\"lights\":[";
-            bool firstLight = true;
-            std::ostringstream lightingSources;
-            auto isLightEnabled = [&](u32 slot) {
-                u32 cur = slot;
-                u32 guard = 0;
-                while (cur < scene.count() && guard++ < 256u) {
-                    if ((scene.flags()[cur] & kEntityEnabled) == 0u) return false;
-                    const u32 p = scene.parentSlots()[cur];
-                    if (p == kInvalidU32 || p >= scene.count()) break;
-                    cur = p;
-                }
-                return true;
+            using reply::field;
+            auto out = reply::object(14);
+            field(out, "count", scene.count());
+            field(out, "selected", scene.selectedCount());
+            field(out, "materialCount", mats.size());
+            field(out, "isolated", scene.isIsolated());
+            field(out, "shadingMode", static_cast<u32>(scene.savedShadingMode()));
+            auto& view = field(out, "view", reply::object(7));
+            field(view, "index", activeViewIdx);
+            field(view, "single", scene.savedSingleView());
+            field(view, "shading", canonicalShadingName(scene.savedViewShading(activeViewIdx)));
+            auto& shadings = field(view, "shadings", reply::array(4));
+            for (u8 i = 0; i < 4; ++i) reply::item(shadings, canonicalShadingName(scene.savedViewShading(i)));
+            field(view, "camera", reply::list(camArr));
+            field(view, "mode", liveMode);
+            field(view, "navigationOwnedByAnimation", scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera()));
+            field(out, "materials", reply::array());
+            auto& lights = field(out, "lights", reply::array());
+            auto& lighting = field(out, "lighting", reply::object(3));
+            field(lighting, "revision", scene.lightRevision());
+            field(lighting, "ambient", reply::numbers(0.035, 0.26));
+            auto& sources = field(lighting, "sources", reply::array());
+            const auto appendLobe = [&](Vec3d direction, const auto& color, f64 sharpness, f64 energy) -> FrameValue& {
+                auto& row = reply::item(sources, reply::object(5));
+                field(row, "direction", reply::numbers(direction.x, direction.y, direction.z));
+                field(row, "sharp", sharpness);
+                field(row, "color", reply::numbers(color.x, color.y, color.z));
+                field(row, "energy", energy);
+                return row;
             };
             for (u32 i = 0; i < scene.count(); ++i) {
-                const EntityId eid = scene.entityIds()[i];
+                const auto eid = scene.entityIds()[i];
                 if (const auto* lp = scene.lightParams(eid)) {
-                    if (!firstLight) {
-                        oss << ",";
-                        lightingSources << ",";
-                    }
-                    firstLight = false;
-                    const Mat4d& wm = scene.worldTransforms()[i];
-                    const Vec3d dir = normalize(wm.transformVector({1.0, 0.0, 0.0}));
-                    const f64 energy = isLightEnabled(i) ? lp->intensity : 0.0;
-                    oss << "{\"hash\":" << jsonEscapeStr(scene.guids()[i].toHex())
-                        << ",\"name\":" << jsonEscapeStr(scene.names()[i])
-                        << ",\"color\":[" << lp->color.x << "," << lp->color.y << "," << lp->color.z << "]"
-                        << ",\"direction\":[" << dir.x << "," << dir.y << "," << dir.z << "]"
-                        << ",\"intensity\":" << lp->intensity << "}";
-                    lightingSources << "{\"hash\":" << jsonEscapeStr(scene.guids()[i].toHex())
-                                    << ",\"energy\":" << energy
-                                    << ",\"color\":[" << lp->color.x << "," << lp->color.y << "," << lp->color.z << "]"
-                                    << ",\"direction\":[" << dir.x << "," << dir.y << "," << dir.z << "]}";
+                    const auto dir = normalize(scene.worldTransforms()[i].transformVector({1.0, 0.0, 0.0}));
+                    auto& light = reply::item(lights, reply::object(5));
+                    const auto hash = scene.guids()[i].toHex();
+                    const auto profile = projectLight(lp->intensity, lp->radius);
+                    const bool directional = lp->kind == LightKind::Directional;
+                    auto& source = appendLobe(directional ? -dir : dir, lp->color, directional ? profile.sharpness : 1.0,
+                        scene.isSlotEnabledEffective(i) ? (directional ? profile.energy : lp->intensity) : 0.0);
+                    field(source, "hash", hash);
+                    field(light, "hash", hash);
+                    field(light, "name", scene.names()[i]);
+                    field(light, "color", reply::numbers(lp->color.x, lp->color.y, lp->color.z));
+                    field(light, "direction", reply::numbers(dir.x, dir.y, dir.z));
+                    field(light, "intensity", lp->intensity);
                 }
+                const auto mi = scene.meshIndices()[i];
+                if (!meshes || mi >= meshes->size() || (*meshes)[mi].indices.size() < 3u) continue;
+                const auto* br = scene.kinds()[i] == EntityKind::Boolean ? scene.booleanEvalReport(eid) : nullptr;
+                if (br && br->evaluated && br->empty) continue;
+                totalVerts += (*meshes)[mi].positions.size();
+                totalTris += (*meshes)[mi].indices.size() / 3u;
+                ++totalMeshes;
             }
-            oss << "],\"lighting\":{\"revision\":" << scene.lightRevision()
-                << ",\"ambient\":[0.035,0.26],\"sources\":[" << lightingSources.str() << "]}"
-                << ",\"selection\":" << formatLiveSelectionJson(scene, liveMode, state->selectionScope, state->selectedComponents)
-                << ",\"objects\":[";
-            const u32 lim = scene.count();
-            // Dense slots change on deletion and recreation. Expose authored
-            // sibling order through ungroup, Undo and Redo.
+            for (const auto& fill : studioFillLights(static_cast<u32>(sources.arrayVal.size())))
+                appendLobe(fill.direction, fill.color, fill.sharpness, fill.energy);
+            field(out, "selection", liveSelectionValue(scene, liveMode, state->selectionScope, state->selectedComponents));
+            field(out, "objects", reply::array());
+            field(out, "entities", reply::array());
+            auto& stats = field(out, "stats", reply::object(3));
+            field(stats, "meshes", totalMeshes);
+            field(stats, "vertices", totalVerts);
+            field(stats, "triangles", totalTris);
+
+            // Objects use authored order, the native entities list uses dense slots.
             SceneInspection inspection;
             if (!inspection.read(scene, meshes, cam, vh)) return {false, "Invalid inspection hierarchy or bounds"};
-            auto out = std::move(oss).str();
-            out.reserve(out.size() + static_cast<size_t>(lim) * 640);
-            using author::appendJsonEscaped;
-            bool firstObject = true;
-            for (u32 i : inspection.order) {
-                if (!firstObject) out += ",";
-                firstObject = false;
-                const EntityId eid = scene.entityIds()[i];
-                const u32 mi = scene.meshIndices()[i];
-                const std::string hashHex = scene.guids()[i].toHex();
-                if (!appendEntity(out, scene, meshes, eid, hashHex, false, lookupMeshStorageHint(state.get(), hashHex), &inspection))
-                    return {false, "Plugin authoring metadata contains a non-JSON binary value"};
-                const auto* br = scene.booleanEvalReport(eid);
-                const bool isEmptyBool = (scene.kinds()[i] == EntityKind::Boolean && br && br->evaluated && br->empty);
-                if (!isEmptyBool && meshes && mi < meshes->size() && (*meshes)[mi].indices.size() >= 3u) {
-                    totalVerts += (*meshes)[mi].positions.size();
-                    totalTris  += (*meshes)[mi].indices.size() / 3u;
-                    ++totalMeshes;
-                }
-            }
-            out += "],\"entities\":[";
-            for (u32 i = 0; i < lim; ++i) {
-                if (i > 0) out += ",";
-                const EntityId eid = scene.entityIds()[i];
-                const u32 mi = scene.meshIndices()[i];
-                const std::string hashHex = scene.guids()[i].toHex();
-                out += "{\"id\":";
-                out += std::to_string(eid.raw);
-                out += ",\"guid\":";
-                appendJsonEscaped(out, hashHex);
-                out += ",\"name\":";
-                appendJsonEscaped(out, scene.names()[i]);
-                out += ",\"kind\":";
-                appendJsonEscaped(out, entityKindBadge(scene.kinds()[i]));
+            auto result = CommandResult::data(std::move(out));
+            result.message.reserve(static_cast<size_t>(scene.count()) * 640);
+            result.value->view("materials", mats.size(), [&mats](size_t i, FrameValue& row) {
+                const auto& m = mats[i];
+                row = reply::object(15);
+                field(row, "index", i);
+                field(row, "uid", m.uid.toHex());
+                field(row, "name", m.name);
+                field(row, "h", m.h);
+                field(row, "s", m.s);
+                field(row, "l", m.l);
+                field(row, "emm", m.emm);
+                field(row, "rough", m.rough);
+                field(row, "metal", m.metal);
+                field(row, "opac", m.opac);
+                field(row, "bump", m.bump);
+                field(row, "heightBump", m.heightBump);
+                field(row, "ior", m.ior);
+                field(row, "sss", m.sss);
+                field(row, "sssRadius", m.sssRadius);
+            });
+            result.value->view("objects", scene.count(),
+                [&scene, meshes, state, view = std::move(inspection)](size_t i, FrameValue& row) {
+                    const auto slot = view.order[i];
+                    const auto hash = scene.guids()[slot].toHex();
+                    describeEntity(row, scene, meshes, scene.entityIds()[slot], hash, false,
+                                   lookupMeshStorageHint(state.get(), hash), &view);
+                });
+            result.value->view("entities", scene.count(), [&scene, meshes](size_t i, FrameValue& row) {
+                row = reply::object(6);
+                field(row, "id", scene.entityIds()[i].raw);
+                field(row, "guid", scene.guids()[i].toHex());
+                field(row, "name", scene.names()[i]);
+                field(row, "kind", entityKindBadge(scene.kinds()[i]));
+                const auto mi = scene.meshIndices()[i];
                 if (meshes && mi < meshes->size()) {
-                    out += ",\"vertices\":";
-                    out += std::to_string((*meshes)[mi].positions.size());
-                    out += ",\"triangles\":";
-                    out += std::to_string(((*meshes)[mi].indices.size() / 3u));
+                    field(row, "vertices", (*meshes)[mi].positions.size());
+                    field(row, "triangles", (*meshes)[mi].indices.size() / 3u);
                 }
-                out += "}";
-            }
-            out += "],\"stats\":{\"meshes\":";
-            out += std::to_string(totalMeshes);
-            out += ",\"vertices\":";
-            out += std::to_string(totalVerts);
-            out += ",\"triangles\":";
-            out += std::to_string(totalTris);
-            out += "}}";
-            return {true, std::move(out)};
+            });
+            return result;
         });
 
     const auto localize = [&scene, meshes, state](std::span<const EntityId> ids) -> CommandResult {
         if (!meshes) return {false, "Mesh store unavailable"};
         JobSystem jobs(2);
-        const auto dir = pathFromUtf8(state->currentFilePath).parent_path();
+        const auto dir = state->fileMgr->rootScenePath().parent_path();
         std::string error;
-        if (!state->fileMgr.makeInstancesEditable(scene, *meshes, jobs, dir, ids, error))
+        if (!state->fileMgr->makeInstancesEditable(scene, *meshes, jobs, dir, ids, error))
             return {false, std::move(error)};
         return {true, "Localized Instances", ids.front()};
     };
@@ -2835,7 +2643,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     d.pivot       = scene.pivotFrames()[baseSl];
                     d.splineData  = std::move(merged);
                     d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
-                    d.colorRgba8  = packRgba8(128, 128, 128, 255);
                     std::unordered_set<u32> consumedSplineSet;
                     for (EntityId sid : consumedSplines) consumedSplineSet.insert(sid.raw);
                     std::unordered_set<Guid128, Guid128Hash> externallyRefSplines;
@@ -3003,19 +2810,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (const QuadPatchTag* qt = scene.quadPatchTag(id); qt != nullptr && meshes) {
                 const u32 mIdx = scene.meshIndices()[slot];
                 if (mIdx < meshes->size()) {
-                    const u32 cells  = std::clamp<u32>(qt->cells, 6u, 6000u);
-                    const u32 subdiv = (cells <= 200u) ? 6u : (cells <= 800u ? 5u : (cells <= 2500u ? 4u : 3u));
+                    const u32 cells = qt->cells;
                     const CanonicalMesh& srcMesh = (qt->hasSourceBackup && qt->sourceBackup) ? *qt->sourceBackup : (*meshes)[mIdx];
+                    const auto qp = cad::QuadSplinePatchParams::forMesh(srcMesh, cells);
+                    const u32 subdiv = qp.subdiv;
                     SplineCageData bakedCage{};
                     if (qt->liveCage && qt->appliedCells == cells) {
                         bakedCage = *qt->liveCage;
                     } else {
                         JobSystem jobs(2);
-                        cad::QuadSplinePatchParams qp{};
-                        qp.targetCells    = cells;
-                        qp.creaseAngleDeg = static_cast<f32>(std::clamp(srcMesh.creaseAngleDeg, 5.0, 175.0));
-                        qp.organicMode    = true;
-                        qp.subdiv         = subdiv;
                         if (!cad::convertMeshToQuadSplinePatch(srcMesh, qp, bakedCage, &jobs, nullptr, nullptr, {}, qt->cachedBvh.get())) {
                             return {false, "Quad Patch bake failed"};
                         }
@@ -3033,8 +2836,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 JobSystem jobs(1);
                 scene.evaluateHierarchy(jobs);
                 if (meshes && scene.hasCadGenerators()) {
-                    std::vector<u32> reb;
-                    scene.evaluateCadGenerators(*meshes, reb);
+                    scene.publishCad(*meshes);
                     scene.evaluateHierarchy(jobs);
                 }
             }
@@ -3045,8 +2847,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 JobSystem jobs(1);
                 scene.evaluateHierarchy(jobs);
                 if (meshes && scene.hasCadGenerators()) {
-                    std::vector<u32> reb;
-                    scene.evaluateCadGenerators(*meshes, reb);
+                    scene.publishCad(*meshes);
                     scene.evaluateHierarchy(jobs);
                 }
                 const EntityId eid = (r.affectedEntity.isValid() && scene.isAlive(r.affectedEntity)) ? r.affectedEntity
@@ -3062,8 +2863,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             scene.clear();
             if (meshes) meshes->clear();
             state->clearExportHandles();
-            state->currentFilePath.clear();
-            state->externalModified = false;
+            state->fileMgr->clear();
             state->activeViewIndex  = 0u;
             state->activeViewSingle = true;
             state->viewCams[0].resetEmptyPerspective();
@@ -3083,7 +2883,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->selectionScope   = "objects";
             state->selectedComponents.clear();
             state->meshStorageHints.clear();
-            state->fileMgr.noteRootDocumentEvent({}, "reset", scene);
+            state->fileMgr->noteRootDocumentEvent({}, "reset", scene);
             return {true, "Created new empty scene"};
         });
 
@@ -3123,13 +2923,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             auto& mv = meshes ? *meshes : *(new std::vector<CanonicalMesh>());
             std::unique_ptr<std::vector<CanonicalMesh>> ownedGuard(meshes ? nullptr : &mv);
 
-            auto resetOpenedDocument = [&](const std::string& pathStr, const std::filesystem::path& boundPath, const char* eventKind) {
+            auto resetOpenedDocument = [&](const std::filesystem::path& boundPath, const char* eventKind) {
                 if (meshes) scene.setSurfaceClonerMeshes(*meshes);
                 state->clearExportHandles();
-                state->currentFilePath       = pathStr;
-                state->externalModified      = false;
-                state->fileMgr.setRootScenePath(boundPath);
-                state->fileMgr.noteRootDocumentEvent(boundPath, eventKind, scene);
+                state->fileMgr->noteRootDocumentEvent(boundPath, eventKind, scene);
             };
 
             if (hasB64) {
@@ -3152,39 +2949,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         restoreView();
                     }
                 } else {
-                    std::string safeExt;
-                    for (char c : ext) {
-                        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.') safeExt.push_back(c);
-                    }
-                    if (safeExt.empty() || safeExt.front() != '.' || safeExt.size() == 1u ||
-                        safeExt.find("..") != std::string::npos) {
-                        safeExt = ".bin";
-                    }
-                    std::error_code tmpEc;
-                    const auto baseTmp = std::filesystem::temp_directory_path(tmpEc);
-                    if (tmpEc) return {false, "Failed to locate temporary directory"};
-                    const auto stagingDir = baseTmp / ("frame_open_" + scene.allocateFreshGuid().toHex());
-                    if (!std::filesystem::create_directories(stagingDir, tmpEc) || tmpEc) {
-                        return {false, "Failed to create isolated staging directory"};
-                    }
-                    struct TempDirGuard {
-                        std::filesystem::path dir;
-                        ~TempDirGuard() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
-                    } guard{stagingDir};
-                    const auto tmpPath = stagingDir / ("import" + safeExt);
-                    {
-                        std::ofstream ofs(tmpPath, std::ios::binary);
-                        if (!ofs.is_open()) return {false, "Failed to stage base64 import"};
-                        ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
-                    }
                     io::MeshImportResult ir{};
-                    if (ext == ".stl")      ok = io::loadStlFile(tmpPath, scene, mv, jobs, ir, false, 0.001, &err);
-                    else if (ext == ".obj") ok = io::loadObjFile(tmpPath, scene, mv, jobs, ir, false, 0.001, &err);
-                    else if (ext == ".glb") ok = io::loadGlbFile(tmpPath, scene, mv, jobs, ir, false, &err);
-                    else                    ok = io::loadExtraFormatFile(tmpPath, scene, mv, jobs, ir, false, 0.001, &err);
+                    ok = io::loadExtraFormatFile(pathFromUtf8(fileName).filename(), scene, mv, jobs, ir, false, 0.001, &err, raw);
                 }
                 if (!ok) return {false, err.empty() ? ("Failed to open base64 " + fileName) : err};
-                resetOpenedDocument({}, {}, "reset");
+                resetOpenedDocument({}, "reset");
                 return {true, "Opened " + fileName};
             }
 
@@ -3193,7 +2962,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 hash::HashImportResult ir{};
                 if (!hash::importShareUrlToScene(p, scene, mv, jobs, ir)) return {false, "Invalid #hash share URL"};
                 restoreView();
-                resetOpenedDocument({}, {}, "reset");
+                resetOpenedDocument({}, "reset");
                 return {true, "Loaded share URL (" + std::to_string(ir.importedEntities) + " entities)"};
             }
             const std::filesystem::path fp = pathFromUtf8(p);
@@ -3207,15 +2976,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (ok) {
                     restoreView();
                 }
-            } else if (ext == ".stl") {
-                io::MeshImportResult ir{};
-                ok = io::loadStlFile(fp, scene, mv, jobs, ir, false, 0.001, &err);
-            } else if (ext == ".obj") {
-                io::MeshImportResult ir{};
-                ok = io::loadObjFile(fp, scene, mv, jobs, ir, false, 0.001, &err);
-            } else if (ext == ".glb") {
-                io::MeshImportResult ir{};
-                ok = io::loadGlbFile(fp, scene, mv, jobs, ir, false, &err);
             } else {
                 io::MeshImportResult ir{};
                 ok = io::loadExtraFormatFile(fp, scene, mv, jobs, ir, false, 0.001, &err);
@@ -3223,17 +2983,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (!ok) return {false, err.empty() ? ("Failed to open " + p) : err};
             if (ext == ".hash") {
                 if (meshes) {
-                    state->fileMgr.setRootScenePath(fp);
+                    state->fileMgr->setRootScenePath(fp);
                     std::vector<u32> changedMeshes;
-                    state->fileMgr.syncExternalInstances(scene, *meshes, jobs, fp.parent_path(), false, changedMeshes);
+                    state->fileMgr->syncExternalInstances(scene, *meshes, jobs, fp.parent_path(), false, changedMeshes);
                     scene.evaluateHierarchy(jobs);
                 }
-                resetOpenedDocument(p, fp, "opened");
+                resetOpenedDocument(fp, "opened");
             } else {
                 // Non-HASH imports (STL/OBJ/GLB/STEP/SVG/DXF/etc.) must NEVER bind currentFilePath
                 // as a direct .hash save target, otherwise pathless scene.save overwrites the CAD file (C-55)!
                 if (meshes) scene.evaluateHierarchy(jobs);
-                resetOpenedDocument({}, {}, "reset");
+                resetOpenedDocument({}, "reset");
             }
             return {true, "Opened " + p};
         });
@@ -3257,15 +3017,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 ok = hash::loadHashFile(fp, doc, &err) && hash::mergeHashToScene(doc, scene, mv, jobs, ir, 0.001, true);
                 if (ir.authorError.code)
                     return {false, std::move(ir.authorError.message), EntityId::invalid(), ir.authorError.code};
-            } else if (ext == ".stl") {
-                io::MeshImportResult ir{};
-                ok = io::loadStlFile(fp, scene, mv, jobs, ir, true, 0.001, &err);
-            } else if (ext == ".obj") {
-                io::MeshImportResult ir{};
-                ok = io::loadObjFile(fp, scene, mv, jobs, ir, true, 0.001, &err);
-            } else if (ext == ".glb") {
-                io::MeshImportResult ir{};
-                ok = io::loadGlbFile(fp, scene, mv, jobs, ir, true, &err);
             } else {
                 io::MeshImportResult ir{};
                 ok = io::loadExtraFormatFile(fp, scene, mv, jobs, ir, true, 0.001, &err);
@@ -3295,7 +3046,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         return true;
     };
 
-    auto doSaveHash = [&scene, state, exportHashBytesForIds](
+    auto doSaveHash = [&bus, &scene, state, exportHashBytesForIds](
                           const std::string& p,
                           bool createOnly = false,
                           const std::vector<EntityId>* filterIds = nullptr,
@@ -3312,6 +3063,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return {false, "FILE_EXISTS: File already exists and createOnly is true: " + p};
             }
         }
+        if (bus.beforeSave) bus.beforeSave(".hash");
         std::vector<u8> bytes;
         std::string expErr;
         if (!exportHashBytesForIds(filterIds, bytes, expErr)) return {false, expErr};
@@ -3320,9 +3072,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return {false, ioErr + ": " + p};
         }
         if (bindPath) {
-            state->currentFilePath  = p;
-            state->externalModified = false;
-            state->fileMgr.noteRootDocumentEvent(outPath, "saved", scene);
+            state->fileMgr->noteRootDocumentEvent(outPath, "saved", scene);
+            if (state->viewport.onSaved) state->viewport.onSaved(outPath);
         }
         return {true, "Saved " + p + " (" + std::to_string(bytes.size()) + " B)"};
     };
@@ -3332,21 +3083,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         const bool strict = CommandBus::getArg<bool>(args, "strictMaterials") && *CommandBus::getArg<bool>(args, "strictMaterials");
         return !(strict && !outWarns.empty());
     };
-    auto formatMaterialWarningsField = [](const std::vector<MaterialDiagnosticWarning>& warns) -> std::string {
-        std::ostringstream os;
-        os << ",\"materialWarnings\":[";
-        for (size_t i = 0; i < warns.size(); ++i) {
-            if (i > 0u) os << ",";
-            os << "{\"id\":" << jsonEscapeStr(warns[i].entityHash)
-               << ",\"name\":" << jsonEscapeStr(warns[i].entityName)
-               << ",\"kind\":" << jsonEscapeStr(warns[i].kind)
-               << ",\"surface\":" << jsonEscapeStr(warns[i].surface)
-               << ",\"message\":" << jsonEscapeStr(warns[i].message) << "}";
-        }
-        os << "]";
-        return os.str();
-    };
-
     bus.registerCommand(
         {"scene.save", "Save scene to current file path (or provided path). Set strictMaterials:true to reject unresolved material surfaces/masks before saving.",
          {{"path", ArgType::String, false}, {"strictMaterials", ArgType::Bool, false}}},
@@ -3356,7 +3092,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
             }
             const auto* explicitPath = CommandBus::getArg<std::string>(args, "path");
-            const std::string p = (explicitPath && !explicitPath->empty()) ? *explicitPath : state->currentFilePath;
+            const std::string p = (explicitPath && !explicitPath->empty()) ? *explicitPath : pathToUtf8(state->fileMgr->rootScenePath());
             if (p.empty()) return {false, "No active .hash file path; use scene.saveAs with a .hash path"};
             if (!explicitPath || explicitPath->empty()) {
                 const std::string ext = toLowerCopy(pathToUtf8(pathFromUtf8(p).extension()));
@@ -3364,7 +3100,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     return {false, "Active file is not a .hash project; use scene.saveAs with a .hash path"};
                 }
             }
-            return doSaveHash(p, false, nullptr, true);
+            return includeMaterialWarnings(doSaveHash(p, false, nullptr, true), std::move(warns), args);
         });
 
     bus.registerCommand(
@@ -3372,7 +3108,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"path", ArgType::String, false}, {"name", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"includeData", ArgType::Bool, false}, {"download", ArgType::Bool, false}, {"createOnly", ArgType::Bool, false},
           {"strictMaterials", ArgType::Bool, false}}},
-        [doSaveHash, exportHashBytesForIds, checkStrictMaterialsBeforeSave, formatMaterialWarningsField](const CommandArgs& args) -> CommandResult {
+        [&bus, doSaveHash, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
@@ -3381,20 +3117,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const bool hasFilterIds = (idsArg && !idsArg->empty());
             if (const auto* p = CommandBus::getArg<std::string>(args, "path"); p && !p->empty()) {
-                return doSaveHash(*p, createOnly, hasFilterIds ? idsArg : nullptr, !hasFilterIds);
+                return includeMaterialWarnings(doSaveHash(*p, createOnly, hasFilterIds ? idsArg : nullptr, !hasFilterIds),
+                                               std::move(warns), args);
             }
             if (createOnly) {
                 return {false, "createOnly requires a file path"};
             }
+            if (bus.beforeSave) bus.beforeSave(".hash");
             std::vector<u8> bytes;
             std::string expErr;
             if (!exportHashBytesForIds(hasFilterIds ? idsArg : nullptr, bytes, expErr)) return {false, expErr};
             const bool inc = CommandBus::getArg<bool>(args, "includeData") ? *CommandBus::getArg<bool>(args, "includeData") : false;
-            std::ostringstream oss;
-            oss << "{\"bytes\":" << bytes.size();
-            if (inc) oss << ",\"base64\":" << jsonEscapeStr(hash::encodeBase64(bytes));
-            oss << formatMaterialWarningsField(warns) << "}";
-            return {true, oss.str()};
+            auto result = CommandResult::fields({{"bytes", bytes.size()}});
+            auto& root = result.value->root;
+            if (inc) reply::field(root, "base64", hash::encodeBase64(bytes));
+            return includeMaterialWarnings(std::move(result), std::move(warns), args, true);
         });
 
     bus.registerCommand(
@@ -3402,7 +3139,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"includeData", ArgType::Bool, false}, {"format", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"name", ArgType::String, false}, {"transfer", ArgType::Bool, false}, {"download", ArgType::Bool, false},
           {"strictMaterials", ArgType::Bool, false}}},
-        [&scene, meshes, state, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+        [&bus, &scene, meshes, state, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
@@ -3410,7 +3147,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             std::string fmt = CommandBus::getArg<std::string>(args, "format") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "format")) : "hash";
             if (!fmt.empty() && fmt[0] == '.') fmt.erase(0, 1);
             if (fmt.empty()) fmt = "hash";
-            // Ensure any uncached external FileInstances are resolved before export (P14)!
+            if (bus.beforeSave) bus.beforeSave(fmt);
+            // Resolve uncached FileInstances before export.
             if (meshes && fmt != "hash") {
                 bool hasUnresolved = false;
                 for (u32 i = 0; i < scene.count(); ++i) {
@@ -3420,17 +3158,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         }
                     }
                 }
-                if (hasUnresolved) {
-                    const bool wasDirty = state->fileMgr.isLocalDirty(scene);
-                    JobSystem jobs(2);
-                    std::vector<u32> changedMeshes;
-                    const std::filesystem::path baseDir = state->currentFilePath.empty()
-                                                              ? std::filesystem::path{}
-                                                              : pathFromUtf8(state->currentFilePath).parent_path();
-                    state->fileMgr.syncExternalInstances(scene, *meshes, jobs, baseDir, false, changedMeshes);
-                    scene.evaluateHierarchy(jobs);
-                    if (!wasDirty) state->fileMgr.refreshLocalSavedRev(scene);
-                }
+                if (hasUnresolved) state->viewport.refreshLinkedParts(false);
                 if (!scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
             }
             const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
@@ -3465,9 +3193,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     exportTitle = *reqName;
                 }
                 const auto* camPtr = state->perspective();
-                const std::filesystem::path baseDir = state->currentFilePath.empty()
-                                                          ? std::filesystem::path{}
-                                                          : pathFromUtf8(state->currentFilePath).parent_path();
+                const auto baseDir = state->fileMgr->rootScenePath().parent_path();
                 std::string htmlErr;
                 ok = io::exportSceneToHtmlPlayerBytes(*exportScene, ms, bytes, exportTitle, camPtr, baseDir, &htmlErr);
                 if (!ok && !htmlErr.empty()) return {false, htmlErr};
@@ -3480,9 +3206,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 io::ExePlayerExportOptions exeOpts{};
                 exeOpts.title             = exportTitle;
                 exeOpts.perspectiveCamera = camPtr;
-                if (!state->currentFilePath.empty()) {
-                    exeOpts.sceneBaseDir = pathFromUtf8(state->currentFilePath).parent_path();
-                }
+                exeOpts.sceneBaseDir = state->fileMgr->rootScenePath().parent_path();
                 std::string exeErr;
                 ok = io::exportSceneToExePlayerBytes(*exportScene, ms, bytes, exeOpts, &exeErr);
                 if (!ok && !exeErr.empty()) return {false, exeErr};
@@ -3492,36 +3216,25 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (!ok) return {false, !hashErr.empty() ? hashErr : ("Export failed for format: " + fmt)};
             const u32 handle = state->nextExportHandle++;
             const auto id = std::to_string(handle);
-            const size_t totalBytes = bytes.size();
-            const std::string digest = sha256Hex(bytes.data(), bytes.size());
-            const bool incData = CommandBus::getArg<bool>(args, "includeData") ? *CommandBus::getArg<bool>(args, "includeData") : false;
-            std::string b64;
-            if (incData) b64 = hash::encodeBase64(bytes);
-            std::ostringstream oss;
-            oss << "{\"id\":" << jsonEscapeStr(id)
-                << ",\"transfer\":{\"id\":" << jsonEscapeStr(id) << "}"
-                << ",\"handle\":" << handle
-                << ",\"format\":" << jsonEscapeStr(fmt)
-                << ",\"bytes\":" << totalBytes
-                << ",\"sha256\":" << jsonEscapeStr(digest);
-            if (incData) oss << ",\"base64\":" << jsonEscapeStr(b64);
-            oss << "}";
-            auto reply = std::move(oss).str();
-            if (!state->retainExportHandle(id, std::move(bytes)))
-                return {false, "Export handle is still in use"};
-            return {true, std::move(reply)};
+            auto result = CommandResult::fields({{"id", id}, {"transfer", reply::record({{"id", id}})},
+                {"handle", handle}, {"format", fmt}, {"bytes", bytes.size()}, {"sha256", sha256Hex(bytes.data(), bytes.size())}});
+            if (const auto* inc = CommandBus::getArg<bool>(args, "includeData"); inc && *inc)
+                reply::field(result.value->root, "base64", hash::encodeBase64(bytes));
+            if (!state->retainExportHandle(id, std::move(bytes))) return {false, "Export handle is still in use"};
+            return includeMaterialWarnings(std::move(result), std::move(warns), args);
         });
 
     bus.registerCommand(
         {"scene.export.read", "Read a base64 chunk from an active export handle",
          {{"id", ArgType::String, true}, {"offset", ArgType::Int, false}, {"length", ArgType::Int, false}}},
-        [state, readDouble](const CommandArgs& args) -> CommandResult {
+        [state](const CommandArgs& args) -> CommandResult {
             const std::string& idS = *CommandBus::getArg<std::string>(args, "id");
             auto it = state->exportHandles.find(idS);
             if (it == state->exportHandles.end()) return {false, "Export handle not found"};
             const auto& buf = it->second;
-            const i64 offI = static_cast<i64>(std::llround(readDouble(args, "offset", 0.0)));
-            const i64 lenI = static_cast<i64>(std::llround(readDouble(args, "length", 65536.0)));
+            const auto* offset = CommandBus::getArg<i64>(args, "offset");
+            const auto* length = CommandBus::getArg<i64>(args, "length");
+            const i64 offI = offset ? *offset : 0, lenI = length ? *length : 65536;
             if (offI < 0 || lenI <= 0 || static_cast<size_t>(offI) > buf.size()) {
                 return {false, "Offset exceeds file size or length <= 0"};
             }
@@ -3529,16 +3242,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const size_t len = static_cast<size_t>(lenI);
             const size_t cnt = std::min(len, buf.size() - off);
             const size_t nextOff = off + cnt;
-            const std::string b64 = hash::encodeBase64(std::span<const u8>(buf.data() + off, cnt));
-            std::ostringstream oss;
-            oss << "{\"id\":" << jsonEscapeStr(idS)
-                << ",\"offset\":" << off
-                << ",\"nextOffset\":" << nextOff
-                << ",\"bytes\":" << cnt
-                << ",\"totalBytes\":" << buf.size()
-                << ",\"eof\":" << (nextOff >= buf.size() ? "true" : "false")
-                << ",\"base64\":\"" << b64 << "\"}";
-            return {true, std::move(oss).str()};
+            return CommandResult::fields({{"id", idS}, {"offset", off}, {"nextOffset", nextOff}, {"bytes", cnt},
+                {"totalBytes", buf.size()}, {"eof", nextOff >= buf.size()},
+                {"base64", hash::encodeBase64(std::span<const u8>(buf).subspan(off, cnt))}});
         });
 
     bus.registerCommand(
@@ -3547,57 +3253,58 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         [state](const CommandArgs& args) -> CommandResult {
             const std::string& idS = *CommandBus::getArg<std::string>(args, "id");
             const bool existed = state->releaseExportHandle(idS);
-            return {true, std::string("{\"released\":") + (existed ? "true" : "false") + "}"};
+            return CommandResult::fields({{"released", existed}});
         });
 
     bus.registerCommand(
         {"scene.file", "Inspect active scene file path and watcher state", {}},
         [&scene, state](const CommandArgs&) -> CommandResult {
-            const std::filesystem::path rp = state->currentFilePath.empty() ? std::filesystem::path{} : pathFromUtf8(state->currentFilePath);
-            return {true, state->fileMgr.formatProjectChangesJson(scene, rp, 0u, 50u, std::nullopt)};
+            return CommandResult::data(state->fileMgr->projectChanges(scene, state->fileMgr->rootScenePath()));
         });
 
     bus.registerCommand(
         {"scene.file.changes", "Report detected external file changes for root document and FileInstances",
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}, {"cursor", ArgType::Int, false}}},
-        [&scene, state, readDouble](const CommandArgs& args) -> CommandResult {
-            const u32 offset = static_cast<u32>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "offset", 0.0)))));
-            const u32 limit  = static_cast<u32>(std::clamp<i64>(static_cast<i64>(std::llround(readDouble(args, "limit", 50.0))), 1, 1000));
-            std::optional<u64> reqCur;
-            if (args.contains("cursor")) {
-                reqCur = static_cast<u64>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "cursor", 0.0)))));
-            }
-            const std::filesystem::path rp = state->currentFilePath.empty() ? std::filesystem::path{} : pathFromUtf8(state->currentFilePath);
-            return {true, state->fileMgr.formatProjectChangesJson(scene, rp, offset, limit, reqCur)};
+        [&scene, state](const CommandArgs& args) -> CommandResult {
+            const auto* offset = CommandBus::getArg<i64>(args, "offset");
+            const auto* limit = CommandBus::getArg<i64>(args, "limit");
+            const auto* cursor = CommandBus::getArg<i64>(args, "cursor");
+            if ((offset && *offset < 0) || (limit && *limit < 1) || (cursor && *cursor < 0))
+                return {false, "Invalid file change range"};
+            return CommandResult::data(state->fileMgr->projectChanges(scene, state->fileMgr->rootScenePath(),
+                offset ? static_cast<size_t>(*offset) : 0, limit ? static_cast<size_t>(*limit) : SIZE_MAX,
+                cursor ? std::optional<u64>(*cursor) : std::nullopt));
         });
 
     bus.registerCommand(
         {"scene.file.wait", "Wait for a saved project or linked-file change after a cursor from scene.file.",
          {{"after", ArgType::Int, true}, {"timeoutMs", ArgType::Int, false}}},
-        [&scene, state, readDouble](const CommandArgs& args) -> CommandResult {
-            const i64 afterI = static_cast<i64>(std::llround(readDouble(args, "after", 0.0)));
-            const i64 tmoI   = static_cast<i64>(std::llround(readDouble(args, "timeoutMs", 30000.0)));
-            if (afterI < 0 || tmoI < 0 || tmoI > 60000) return {false, "Invalid after or timeoutMs"};
-            const std::filesystem::path rp = state->currentFilePath.empty() ? std::filesystem::path{} : pathFromUtf8(state->currentFilePath);
-            return {true, state->fileMgr.waitForProjectChangeJson(scene, rp, static_cast<u64>(afterI), static_cast<u32>(tmoI))};
+        [&scene, state](const CommandArgs& args) -> CommandResult {
+            const auto after = *CommandBus::getArg<i64>(args, "after");
+            const auto* timeout = CommandBus::getArg<i64>(args, "timeoutMs");
+            if (after < 0 || (timeout && *timeout < 0)) return {false, "Invalid after or timeoutMs"};
+            auto res = state->fileMgr->waitForProjectChange(scene, state->fileMgr->rootScenePath(),
+                static_cast<u64>(after), timeout ? static_cast<u64>(*timeout) : 30000);
+            if (state->fileMgr->latestWatchCursor() > static_cast<u64>(after)) state->viewport.refreshLinkedParts(false);
+            return CommandResult::data(std::move(res));
         });
 
     bus.registerCommand(
         {"scene.file.reload", "Reload current root file from disk",
          {{"baseVersion", ArgType::String, true}, {"version", ArgType::String, true}}},
         [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
-            if (state->currentFilePath.empty()) return {false, "No open file to reload"};
+            const auto& rp = state->fileMgr->rootScenePath();
+            if (rp.empty()) return {false, "No open file to reload"};
             const std::string& reqBase = *CommandBus::getArg<std::string>(args, "baseVersion");
             const std::string& reqVer  = *CommandBus::getArg<std::string>(args, "version");
-            const std::filesystem::path rp = pathFromUtf8(state->currentFilePath);
-            state->fileMgr.pollProjectChanges(scene, rp);
-            if (reqBase != state->fileMgr.rootBaseSignature()) {
+            state->fileMgr->pollProjectChanges(scene, rp);
+            if (reqBase != state->fileMgr->rootBaseSignature()) {
                 return {false, "CONFLICT: Stale baseVersion token; reread scene.file before reloading"};
             }
-            if (reqVer != state->fileMgr.rootDiskSignature()) {
+            if (reqVer != state->fileMgr->rootDiskSignature()) {
                 return {false, "CONFLICT: Stale version token; reread scene.file.changes before reloading"};
             }
-            return bus.forward("scene.open", {{"path", state->currentFilePath}});
+            return bus.forward("scene.open", {{"path", pathToUtf8(rp)}});
         });
 
     bus.registerCommand(
@@ -3610,7 +3317,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             state->requestedFilePath = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : act;
             state->pendingFileReq    = true;
-            return {true, "{\"action\":" + jsonEscapeStr(act) + ",\"pending\":true}"};
+            return CommandResult::fields({{"action", act}, {"pending", true}});
         });
 
     bus.registerCommand(
@@ -3624,38 +3331,29 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.file.sync", "Synchronize current document with disk",
          {{"verify", ArgType::Bool, false}}},
-        [&bus, &scene, meshes, state](const CommandArgs&) -> CommandResult {
-            if (state->currentFilePath.empty()) {
-                if (meshes) {
-                    JobSystem jobs(2);
-                    std::vector<u32> changedMeshes;
-                    state->fileMgr.syncExternalInstances(scene, *meshes, jobs, {}, true, changedMeshes);
-                    scene.evaluateHierarchy(jobs);
-                }
-                return {true, "No file bound; synced external instances"};
+        [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
+            auto& files = *state->fileMgr;
+            const auto& rp = files.rootScenePath();
+            files.pollProjectChanges(scene, rp);
+            const bool dirty = files.isLocalDirty(scene);
+            const auto* verify = CommandBus::getArg<bool>(args, "verify");
+            auto update = state->viewport.refreshLinkedParts(verify && *verify);
+            files.clearModifiedPartsAfterSync(scene, rp);
+            if (!dirty) files.refreshLocalSavedRev(scene);
+            if (!rp.empty() && files.isRootExternalDirty()) {
+                if (dirty) return {false, "CONFLICT: External disk modification detected while local changes exist; reload or saveAs"};
+                return bus.forward("scene.open", {{"path", pathToUtf8(rp)}});
             }
-            const std::filesystem::path rp = pathFromUtf8(state->currentFilePath);
-            state->fileMgr.pollProjectChanges(scene, rp);
-            const bool localDirtyBeforeSync = state->fileMgr.isLocalDirty(scene);
-            if (meshes) {
-                JobSystem jobs(2);
-                std::vector<u32> changedMeshes;
-                state->fileMgr.setRootScenePath(rp);
-                state->fileMgr.syncExternalInstances(scene, *meshes, jobs, rp.parent_path(), true, changedMeshes);
-                scene.evaluateHierarchy(jobs);
-                state->fileMgr.clearModifiedPartsAfterSync(scene, rp);
-                if (!localDirtyBeforeSync) state->fileMgr.refreshLocalSavedRev(scene);
-            }
-            if (state->fileMgr.isRootExternalDirty() || state->externalModified) {
-                if (localDirtyBeforeSync) {
-                    return {false, "CONFLICT: External disk modification detected while local changes exist; reload or saveAs"};
-                }
-                return bus.forward("scene.open", {{"path", state->currentFilePath}});
-            }
-            if (localDirtyBeforeSync) {
-                return bus.forward("scene.save", {{"path", state->currentFilePath}});
-            }
-            return {true, "Synchronized " + state->currentFilePath};
+            auto paths = reply::array(update.parts.size());
+            for (const auto& part : update.parts) reply::item(paths, part.file);
+            auto result = CommandResult::fields({{"synced", true}, {"changed", !update.parts.empty()},
+                {"cursor", files.latestWatchCursor()}, {"message", update.message.empty() ? "Synced" : update.message},
+                {"changedFiles", std::move(paths)}, {"changedParts", reply::array()}});
+            result.value->bind(result.value->root, "changedParts", std::move(update.parts), [](const auto& part, auto& row) {
+                row = reply::record({{"id", part.guid.toHex()}, {"name", part.name}, {"file", part.file},
+                    {"revision", part.revision}, {"version", part.version}});
+            });
+            return result;
         });
 
     bus.registerCommand(
@@ -3666,23 +3364,26 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->hostEndpoint    = *CommandBus::getArg<std::string>(args, "url");
             state->collabSessionId = *CommandBus::getArg<std::string>(args, "token");
             ++state->collabRevision;
-            return {true, "{\"connected\":true,\"url\":" + jsonEscapeStr(state->hostEndpoint) + "}"};
+            return CommandResult::fields({{"connected", true}, {"url", state->hostEndpoint}});
         });
 
     bus.registerCommand(
         {"scene.host.disconnect", "Disconnect from local Frame host / collaboration session", {}},
         [state](const CommandArgs&) -> CommandResult {
             state->hostConnected = false;
-            return {true, "{\"connected\":false}"};
+            return CommandResult::fields({{"connected", false}});
         });
 
     bus.registerCommand(
         {"scene.share", "Encode current scene to a #scene=v1. gzip+base64url share link", {}},
-        [&scene, meshes](const CommandArgs&) -> CommandResult {
-            const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
-            std::string shareUrl;
-            if (!hash::encodeSceneToShareUrl(scene, ms, shareUrl, nullptr, "https://frame.app/")) return {false, "Failed to encode share URL"};
-            return {true, "{\"url\":" + jsonEscapeStr(shareUrl) + ",\"length\":" + std::to_string(shareUrl.size()) + "}"};
+        [&bus, &scene, meshes, state](const CommandArgs&) -> CommandResult {
+            if (bus.beforeSave) bus.beforeSave("hash");
+            const auto ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
+            std::string url;
+            if (!hash::encodeSceneToShareUrl(scene, ms, url, state->perspective(), "https://mozg4d.github.io/frame/"))
+                return {false, "Failed to encode share URL"};
+            const auto size = url.size();
+            return CommandResult::fields({{"url", std::move(url)}, {"length", size}});
         });
 
     registerEditing(bus, scene, meshes, state);

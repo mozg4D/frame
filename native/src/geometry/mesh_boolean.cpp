@@ -41,21 +41,10 @@ bool prepareNativeOperand(const CanonicalMesh& src,
                           const Vec3d& origin,
                           u32 baseMatId,
                           std::vector<u32>& combinedPalette,
-                          std::unordered_map<u32, u16>& matToSlot,
+                          MaterialSlotMap& matToSlot,
                           std::vector<f32>& cagePoints,
                           std::vector<u32>& cageLines,
                           PreparedNativeOperand& out) {
-    auto resolveGlobalMatSlot = [&](u32 globalMatId) -> u32 {
-        if (globalMatId == kInvalidU32) return 0u;
-        auto it = matToSlot.find(globalMatId);
-        if (it != matToSlot.end()) return it->second;
-        if (combinedPalette.size() >= 65534u) return 0u;
-        combinedPalette.push_back(globalMatId);
-        const u16 slot = static_cast<u16>(combinedPalette.size());
-        matToSlot.emplace(globalMatId, slot);
-        return slot;
-    };
-
     const size_t vc = src.positions.size();
     const size_t tc = src.indices.size() / 3;
     if (vc == 0 || tc == 0) return false;
@@ -73,10 +62,16 @@ bool prepareNativeOperand(const CanonicalMesh& src,
         out.positions[v * 3 + 2] = static_cast<f32>(tp.z);
     }
 
-    const u32 cageBase = static_cast<u32>(cagePoints.size() / 3);
-    if (hasEdgeFlags) {
-        cagePoints.insert(cagePoints.end(), out.positions.begin(), out.positions.end());
-    }
+    // The shared kernel consumes (first point, point count) runs, including for two-point guides.
+    auto guide = [&](u32 a, u32 b) {
+        if (cagePoints.size() / 3 > UINT32_MAX - 2u) return false;
+        cageLines.insert(cageLines.end(), {static_cast<u32>(cagePoints.size() / 3), 2u});
+        for (size_t vi : {a, b}) {
+            const f32* p = out.positions.data() + vi * 3;
+            cagePoints.insert(cagePoints.end(), p, p + 3);
+        }
+        return true;
+    };
 
     out.indices.reserve(tc * 3);
     out.faceMaterials.reserve(tc);
@@ -107,13 +102,12 @@ bool prepareNativeOperand(const CanonicalMesh& src,
             const size_t pIdx = static_cast<size_t>(src.triMaterialIds[t] - 1u);
             if (pIdx < src.materialPalette.size()) gMat = src.materialPalette[pIdx];
         }
-        out.faceMaterials.push_back(resolveGlobalMatSlot(gMat));
+        out.faceMaterials.push_back(registerMaterialSlot(combinedPalette, matToSlot, gMat));
 
         if (hasEdgeFlags) {
             const u8 ef = src.triEdgeFlags[t];
-            if (ef & 4u) { cageLines.push_back(cageBase + r0); cageLines.push_back(cageBase + r1); }
-            if (ef & 1u) { cageLines.push_back(cageBase + r1); cageLines.push_back(cageBase + r2); }
-            if (ef & 2u) { cageLines.push_back(cageBase + r2); cageLines.push_back(cageBase + r0); }
+            if (((ef & 4u) && !guide(r0, r1)) || ((ef & 1u) && !guide(r1, r2)) ||
+                ((ef & 2u) && !guide(r2, r0))) return false;
         }
     }
     return !out.indices.empty();
@@ -183,7 +177,12 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
     if (outMeta) *outMeta = {};
     outMesh = CanonicalMesh{};
     outMesh.name = std::string("Boolean_") + booleanOpLabel(op);
-    if (partsA.empty() || partsB.empty()) return false;
+    auto fail = [&](std::string message) {
+        if (outMeta) { *outMeta = {}; outMeta->error = std::move(message); }
+        outMesh = {};
+        return false;
+    };
+    if (partsA.empty() || partsB.empty()) return fail("Boolean requires two non-empty operands");
 
     f64 creaseDeg = 44.0;
     for (const auto& p : partsA) {
@@ -226,7 +225,7 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
     }
 
     std::vector<u32> combinedPalette;
-    std::unordered_map<u32, u16> matToSlot;
+    MaterialSlotMap matToSlot;
     std::vector<f32> cagePoints;
     std::vector<u32> cageLines;
 
@@ -256,9 +255,8 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
         return !dstOps.empty();
     };
 
-    if (!prepareSide(partsA, opsA, faceEndsA) || !prepareSide(partsB, opsB, faceEndsB)) {
-        return false;
-    }
+    if (!prepareSide(partsA, opsA, faceEndsA)) return fail("Invalid first Boolean operand");
+    if (!prepareSide(partsB, opsB, faceEndsB)) return fail("Invalid second Boolean operand");
 
     std::vector<boolean_kernel::RawPart> rawA;
     std::vector<boolean_kernel::RawPart> rawB;
@@ -297,8 +295,12 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
         effectiveJobs);
 
     if (!res.ok || !res.report.trusted) {
-        outMesh = CanonicalMesh{};
-        return false;
+        if (!res.error.empty()) return fail(res.error);
+        if (res.report.ambiguous) return fail("Boolean has ambiguous intersections");
+        if (!res.report.topologyValid) return fail("Boolean failed to resolve the intersection topology");
+        return fail("Boolean produced invalid Float32 topology (" +
+                    std::to_string(res.report.postTransfer.boundaryEdges) + " boundary, " +
+                    std::to_string(res.report.postTransfer.nonManifoldEdges) + " non-manifold edges)");
     }
     if (outMeta) {
         outMeta->trusted        = res.report.trusted;
@@ -322,7 +324,7 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
         outMesh.materialPalette = std::move(combinedPalette);
         outMesh.triMaterialIds.resize(tc, 0u);
         for (size_t t = 0; t < tc; ++t) {
-            outMesh.triMaterialIds[t] = (t < res.faceMaterials.size()) ? static_cast<u16>(res.faceMaterials[t]) : 0u;
+            outMesh.triMaterialIds.set(t, (t < res.faceMaterials.size()) ? res.faceMaterials[t] : 0u);
         }
     }
 
@@ -406,10 +408,7 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
     for (Vec3f p : outMesh.positions) finiteOutput = finiteOutput && finite3(p);
     for (Vec3f n : outMesh.normals) finiteOutput = finiteOutput && finite3(n);
     for (Vec2f uv : outMesh.uvs) finiteOutput = finiteOutput && std::isfinite(uv.x) && std::isfinite(uv.y);
-    if (!finiteOutput) {
-        outMesh = CanonicalMesh{};
-        return false;
-    }
+    if (!finiteOutput) return fail("Boolean produced non-finite mesh data");
     return true;
 }
 

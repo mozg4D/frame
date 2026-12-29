@@ -7,6 +7,7 @@ import {createFastPatchTopologyOracle} from './reference/fast_patch_topology.mjs
 import {H as FrameHash} from './hash-codec-fixture.mjs';
 import {extractScript} from './source-extract.mjs';
 import * as splineRef from './reference/spline_sampling.mjs';
+import * as jsUv from './reference/uv.mjs';
 import {buildReferenceSplinePrimitive} from './reference/spline_primitives.mjs';
 import {createCageResolverOracle} from './reference/cage_resolver.mjs';
 import {createSplineOutlineOracle} from './reference/spline_outline.mjs';
@@ -14,6 +15,7 @@ import {createSplineGeneratorsOracle} from './reference/spline_generators.mjs';
 import * as ptHelpers from './reference/path_tracer.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {createHash} from 'node:crypto';
+import {inflateSync} from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -127,10 +129,6 @@ function extractJsReferences() {
     physSandbox.window = physSandbox;
     vm.runInNewContext(physSrc, physSandbox);
     const jsPhysics = physSandbox.FrameSplinePhysics;
-
-    // 5. UV functions
-    const uvSrc = extractBetween('function uvComputeStats(loops){', 'async function buildUVSnapshot(hash){');
-    const jsUv = new Function(uvSrc + '\nreturn {uvComputeStats, uvProjectPoints3D};')();
 
     // 7. FramePlants pure-JS reference (with frameWasm disabled and raw-RGBA OffscreenCanvas stub for bark())
     const plantsSrc = fs.readFileSync(new URL('./reference/plants.js', import.meta.url), 'utf8');
@@ -352,6 +350,15 @@ async function main() {
                 assert.throws(() => codec.decodeRGBE(bytes.subarray(0, -1), true), /Invalid RGBE/);
             }
         }
+        for (const [w,h,rle] of [[65537,1,false],[16385,1,true],[1,8193,false]]) {
+            const raw = makeSyntheticRGBE(w,h,rle), full = core.decodeRGBE(raw), sample = core.decodeRGBE(raw,true);
+            assert.deepEqual([full.width,full.height,sample.width,sample.height],[w,h,Math.min(512,w),Math.min(256,h)]);
+            const n = sample.width * sample.height;
+            for (let i = 0; i < n; ++i)
+                assert.equal(sample.data[i*4+1],full.data[4*Math.floor((i+.5)*w*h/n)+1]);
+            assert.throws(() => core.decodeRGBE(raw.subarray(0,-1),true), /Invalid RGBE/);
+        }
+        assert.throws(() => core.decodeRGBE(Buffer.from('#?RGBE\n\n-Y 1 +X 2147483649\n1234')), /Invalid RGBE/);
         assert.throws(() => core.decodeRGBE(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])), /Invalid RGBE/);
         results.push({ name: 'HDR RGBE Decode (512x256)', jsMs: bDecJs.ms, wasmMs: bDecWasm.ms });
 
@@ -1190,6 +1197,89 @@ async function main() {
             assertCloseArray(wSt.bounds.max, jsSt.bounds.max, 1e-6, `UV stats max (${method})`);
         }
 
+        {
+            const max=3.4028234663852886e38,min=2**-149;
+            const params=[
+                [0,0,50,0,50,0,0,0,4,0,0,0,0,50,100,0,1,1.5,0,1],
+                [220,3,10,300,46,22,17.5,35,3,1,2,0,2,55,12.5,-15,-1,2.42,37,.001],
+                [360,.00001,51,max*100,100,100,100,max*100,1,2,3,4,3,100,0,-max*100,-1,4,100,max],
+                [29,100,0,1e-6,47.001,0,0,0,2,3,1,0,0,50,25,-0,-1,1,0,min]
+            ].map(v=>Float64Array.from(v));
+            const layers=new Map([['c',4100],['n',8193],['normal:c',12289]]);
+            const maps=[undefined,['c','','','','','','n'],['c'],['c','','','','','','n']];
+            const read=(i,field)=>field==='parameters'?params[i]:maps[i];
+            let actual;
+            assert.deepEqual(Array.from(core.studioFill(0),l=>l.sharp),[56,48,64]);
+            assert.deepEqual(Array.from(core.studioFill(1),l=>l.energy),[.62430,.91043]);
+            assert.equal(core.studioFill(300).length,0);
+            core.materialProfiles([0,1,2,3],read,layers,data=>actual=data.slice());
+            assert.deepEqual(actual.slice(0,28),new Float32Array(28),'slot zero remains the no-binding sentinel');
+            let traced;
+            core.materialProfiles([0,1,2,3],read,layers,(values,flags)=>{
+                traced=values.slice();
+                assert.equal(flags,31,'PT combined material flags');
+            },new Map([['c',true]]));
+            assert.deepEqual(traced.slice(0,32),traced.slice(32,64),'PT slot zero is the shaded default');
+            const words=new Uint32Array(traced.buffer);
+            for(let i=0;i<params.length;i++){
+                const v=params[i],l=v[2]/100,a=v[1]/100*Math.min(l,1-l);
+                const rgb=[0,8,4].map(n=>{const k=(n+v[0]/30)%12;return (l-a*Math.max(Math.min(k-3,9-k,1),-1))**2.2;});
+                const expected=Float32Array.from([...rgb,v[3]/100,v[4]/100,v[5]/100,1-v[6]/100,v[7]/100,
+                    i?4100:0,0,0,0,0,0,!i?0:i===2?12289:8193,0,...v.slice(8,12),v[14]/100,v[12],v[13]/100,
+                    v[15]/100,i===2?1:v[16],v[19],v[17],v[18]/100]);
+                assert.deepEqual(actual.slice((i+1)*28,(i+2)*28),expected,'exact GPU material profile '+i);
+                const pt=Float32Array.from([...expected.slice(0,20),v[12],v[13]/100,v[14]/100,v[15]/100,
+                    i===2?1:v[16],0,v[17],v[18]/100,v[19],0,0,0]);
+                pt[6]=v[6]/100;
+                new Uint32Array(pt.buffer)[29]=[0,25,30,26][i];
+                assert.deepEqual(words.slice((i+1)*32,(i+2)*32),new Uint32Array(pt.buffer),'exact PT material words '+i);
+            }
+            core.materialProfiles([1],(id,key)=>key==='maps'?['c','c']:read(id,key),layers,
+                (_,flags)=>assert.equal(flags,57,'PT identifies the shared alpha channel'),null);
+        }
+        const materialParams=Array.from({length:20},(_,i)=>'p'+i);
+        const finishes=[{p0:0},{p0:-0},{p19:1e-9},{p0:0,map:'A'},{p0:0},{p0:0,map:'A'},{p0:0,map:'B'}];
+        assert.deepEqual([...core.materialAliases(finishes,[4,5,1,3,2,6,0],materialParams,{},m=>m.map)],
+            [[3,5],[0,4]],'stable material order, map identities, signed zero and the last Float64 field');
+        const materialLayout={ranges:[[5,32],[37,6],[0,5]]},bits=new Uint32Array(2);
+        core.patchMask(materialLayout,bits,[1,2]);
+        assert.deepEqual([...bits],[31,0x7e0]);
+        assert.deepEqual(core.patchMask(materialLayout,bits),[1,2]);
+        bits[0]|=32;
+        assert.deepEqual(core.patchMask(materialLayout,bits),[],'partial masks cannot claim the complete cell');
+        core.patchMask(materialLayout,bits,[0]);
+        assert.deepEqual([...bits],[0xffffffe0,31]);
+        assert.throws(()=>core.patchMask(materialLayout,bits,[3]),/material layout/);
+        const patch=[[[0,0,13],[9,0,-29]],[[3,4,0],[2,4,-3],[0,0,0]],[[0,0,0],[2,0,0],[2,1,0],[0,1,0]],
+            [[1,2,3],[2,4,6],[3,6,9],[2,4,9],[0,1,1]]];
+        for (const method of ['atlas','box','planar','cylindrical','spherical','grid']) for (const axis of ['x','y','z']) {
+            const expected=jsUv.uvProjectPoints3D(patch,method,axis,.015,1.25);
+            const actual=core.uvUnwrapCells(patch,method,axis,.015,1.25);
+            assertCloseArray(actual.flat(2),expected.flat(2),1e-12,'UV cells '+method+' '+axis);
+            const stats=core.uvStats(Float64Array.from(actual.flat(2)),0,Uint32Array.from(actual,loop=>loop.length));
+            const reference=jsUv.uvComputeStats(expected);
+            assert.equal(stats.islandCount,reference.islandCount);
+            assert.equal(stats.flippedCount,reference.flippedCount);
+            assert(Math.abs(stats.uvArea-reference.uvArea)<1e-10);
+        }
+        const edited=Float64Array.of(.125,.25,.75,.5);
+        core.uvTransform(edited,{scale:[2,1],translate:[.25,0],pivot:[0,0]});
+        assert.deepEqual(edited,Float64Array.of(.5,.25,1.75,.5));
+        assert.throws(()=>core.uvTransform(edited,{scale:[1e40,1]}),/UV transform/);
+        assert.deepEqual(edited,Float64Array.of(.5,.25,1.75,.5),'Invalid transforms do not mutate the input');
+
+        // The last authored cell must keep its ID even when earlier cells have no UVs.
+        const uv=Float32Array.of(.125,.125,.875,.125,.875,.875,.125,.875), counts=new Uint32Array(2001);
+        counts[2000]=4;
+        const texture={width:1,height:1,data:Uint8Array.of(7,17,27,255)};
+        const png=Buffer.from(core.uvTemplate(uv,counts,64,64,0,0xff203040,1,6,texture));
+        const raw=inflateSync(png.subarray(41,41+png.readUInt32BE(33)));
+        const pixel=(x,y)=>raw.readUInt32BE((4*64+1)*y+1+x*4);
+        assert.equal(pixel(0,0),0x07111bff,'UV template samples the supplied texture');
+        assert.equal(pixel(17,27),0xffffffff,'Cell 2000 is labeled');
+        assert.throws(()=>core.uvTemplate(uv,Uint32Array.of(5),64,64,0,0,1,4),/UV layout/);
+        assert.throws(()=>core.uvTemplate(uv,counts,0x7fffffff,0x7fffffff,0,0,1,4),/memory/);
+
         // Full 12.8k-tri atlas unwrap + stats benchmark
         const bUvJs = bench(() => {
             const proj = refs.jsUvProjectPoints3D(makeLoops3D(allFaces), 'atlas', 'y', 0.01, 1);
@@ -1771,6 +1861,20 @@ async function main() {
             const quad = makeLoopCage([[0,0,0],[10,0,0],[10,10,3],[0,10,0]], [[[3,0,2],[-3,0,2]], [[0,3,2],[0,-3,1]], [[-3,0,1],[3,0,2]], [[0,-3,0],[0,3,0]]]);
             fpCases.push(['quad-cad', quad, { mode: 'cad' }]);
             fpCases.push(['quad-org', quad, { mode: 'organic', subdiv: 6 }]);
+            fpCases.push(['quad-org-expanded-lod', quad, { mode: 'organic', subdiv: 257, lodScale: 0.125 }]);
+            for (const host of [core, loader]) {
+                const MiB = 1 << 20;
+                assert.equal(host.organicPatchFits(1450, 1, 4, 4, false, 1024*MiB, 128*MiB), true);
+                assert.equal(host.organicPatchFits(1450, 1, 4, 4, false, 1024*MiB, 64*MiB), false);
+                assert.equal(host.organicPatchFits(1450, 1, 4, 4, false, 128*MiB, 128*MiB), false);
+                for (const subdiv of [1.5, -1, 2**32, 2**32-1]) {
+                    assert.throws(() => host.compileFastPatchTopology(quad.data, quad.resolved,
+                        {mode:'organic', subdiv, lodScale:0.001}), /subdivision/);
+                }
+                const full = host.compileFastPatchTopology(quad.data, quad.resolved, {mode:'organic', subdiv:257});
+                assert.equal(full.triangleCount, 2*257*257);
+                assert.equal(full.aliasCount, 258*258);
+            }
             fpCases.push(['quad-cad-lod05', quad, { mode: 'cad', lodScale: 0.5 }]);
             fpCases.push(['quad-org-lod025', quad, { mode: 'organic', subdiv: 8, lodScale: 0.25 }]);
             const pent = makeLoopCage(
@@ -1839,14 +1943,22 @@ async function main() {
 
             for (const [name, fx, opts] of fpCases) {
                 const exp = fpOracle.compileFastPatchTopology(fx.data, fx.resolved, opts);
-                const gotC = core.compileFastPatchTopology(fx.data, fx.resolved, opts);
-                const gotL = loader.compileFastPatchTopology(fx.data, fx.resolved, opts);
+                const planOpts = {...opts, captureSubdivKey:true};
+                const gotC = core.compileFastPatchTopology(fx.data, fx.resolved, planOpts);
+                const gotL = loader.compileFastPatchTopology(fx.data, fx.resolved, planOpts);
                 assertFastPatchExact(gotC, exp, `FastPatch core ${name}`);
                 assertFastPatchExact(gotL, exp, `FastPatch loader ${name}`);
                 if (gotC.uv) assertBitExact(gotL.uv, gotC.uv, `FastPatch loader==core uv ${name}`);
                 const expKey = fpOracle.fastPatchSubdivKey(fx.data, fx.resolved.fills, opts.mode, opts.subdiv || 0, opts.patchUV || null);
                 const { edgeSubdivs, cellCodes } = core.fastPatchSubdivKey(fx.data, fx.resolved.fills, !!opts.patchUV);
-                const gotKey = opts.mode === 'organic' ? `O:${Math.max(0, Math.min(256, Math.round(opts.subdiv || 0)))}`
+                for (const plan of [gotC, gotL]) {
+                    if (opts.mode === 'organic') assert.equal(plan.cellCodes, undefined);
+                    else {
+                        assert.deepEqual(plan.edgeSubdivs, edgeSubdivs, 'Compiled CAD edge counts ' + name);
+                        assert.deepEqual(plan.cellCodes, cellCodes, 'Compiled CAD cell codes ' + name);
+                    }
+                }
+                const gotKey = opts.mode === 'organic' ? `O:${opts.subdiv || 0}`
                     : `A:${Array.from(edgeSubdivs).join(',')}|${Array.from(cellCodes, c => c === 255 ? 'C' : String(c)).join(',')}`;
                 assert.equal(gotKey, expKey, `fastPatchSubdivKey ${name}`);
             }
@@ -1871,12 +1983,45 @@ async function main() {
                 const coldExp = fpOracle.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true });
                 const coldGot = core.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true });
                 assertFastPatchExact(coldGot, coldExp, 'FastPatch 2-quad cold');
+                const shifted = structuredClone(d2);
+                shifted.segments[e0].hb[0] += .2; // Same row lengths, new knots and a hard seam.
+                for (const host of [core,loader]) {
+                    const fresh = host.compileFastPatchTopology(shifted, res2, {mode:'cad', cacheParameters:true});
+                    assert.deepEqual(fresh.edgeSubdivs, coldGot.edgeSubdivs);
+                    assert.notDeepEqual(fresh.parameters, coldGot.parameters);
+                    assert.notDeepEqual(fresh.patchHardEdges, coldGot.patchHardEdges);
+                    const warm = host.fastPatchSubdivKey(shifted, res2.fills, false, coldGot);
+                    assert.deepEqual(warm.parameters, fresh.parameters, 'Warm CAD preserves exact interior knots');
+                    assert.deepEqual(warm.patchHardEdges, fresh.patchHardEdges, 'Warm CAD evaluates fresh crease pairs');
+                    for (const field of ['edgeSubdivs','edgeVertOffset']) {
+                        const stale = {...coldGot,[field]:coldGot[field].slice()};
+                        stale[field][1]++;
+                        assert.equal(host.fastPatchSubdivKey(shifted, res2.fills, false, stale).parameters, undefined,
+                            'A changed layout cannot reuse prior ' + field);
+                    }
+                }
                 assert.equal(core.fastPatchOrigin([-1000, -4, -3], [29000, 4, 3]), null);
                 assert.deepEqual(Array.from(core.fastPatchOrigin([9999000, -1000, -1000], [10029000, 29000, 1000])),
                     [10014000, 14000, 0], 'Large distant assemblies retain sub-millimetre positions');
                 assert.deepEqual(Array.from(core.fastPatchOrigin([21000, 0, 0], [21000.1, 0, 0])),
                     [21000.05, 0, 0], 'Near tiny parts retain the relative precision bound');
                 const samples = a => a.flatMap(s => [s.t, s.bezierT, ...s.position, ...s.exactTangent]);
+                for (const edge of coldGot.edgeMap.keys()) {
+                    const expected = core.fastPatchEdge(d2, edge, 0, 1);
+                    assert.deepEqual(core.fastPatchEdge(d2, edge, 0, 1, coldGot), expected, 'Cold CAD samples reuse exact plan knots');
+                    assert.deepEqual(core.fastPatchEdge(d2, edge, 0, 1, {...coldGot, parameters:null}), expected, 'Uncached CAD still samples adaptively');
+                }
+                const ring = structuredClone(d2);
+                for (const p of Object.values(ring.vertices)) p[0] += 1e7;
+                const cp = K.segmentPoints(ring,e0), ts = [0, 2 ** -20, .2, .791, .999, 1];
+                const ringRows = core.fastPatchEdge(ring,e0,ts.length-1,4,Float64Array.of(.4,1,...ts.slice(1)),2);
+                assert.deepEqual(ringRows,ts.map(t=>({t,bezierT:t,position:fpOracle.fastPatchBezEval(...cp,t),
+                    exactTangent:fpOracle.fastPatchBezDeriv(...cp,t)})), 'Planar Extrude rings keep their exact knots and relative coordinates');
+                for (const invalid of [0, 1, NaN]) {
+                    const parameters = coldGot.parameters.slice();
+                    parameters[0] = invalid;
+                    assert.throws(() => core.fastPatchEdge(d2, e0, 0, 1, {...coldGot, parameters}), /Invalid patch edge/);
+                }
                 for (const count of [0, 1, 4, 23, 256]) {
                     const expected = fpOracle.cadEdgeSamples(d2, e0, count);
                     assertCloseArray(core.fastPatchEdge(d2, e0, count), expected.map(s => s.t), 1e-10, 'Held CAD knots');
@@ -1949,6 +2094,7 @@ async function main() {
             // Source hygiene: deleted JS helpers and retired QuickJS cad-plan must stay absent
             for (const sym of [
                 'function fastPatchJobs(', 'fastPatchEdgeSubdiv', 'cadEdgeKnots', 'cadEdgeSamples', 'organicEdgeSamples',
+                'function fastPatchBezEval(', 'function fastPatchBezDeriv(',
                 'fastPatchIsCanonical', 'fastPatchEdgeIsStraight', 'fastPatchBezTangent',
                 'fastPatchOrganicEffectiveSubdiv', 'fastPatchCellIsPlanar',
                 'fastPatchCollapseCollinearSides', 'fastPatchUseFlatCap',
@@ -2047,6 +2193,19 @@ async function main() {
             maxPrimDelta = Math.max(maxPrimDelta, comparePrim(gotCore, exp, `prim core ${name}`));
             comparePrim(gotLoader, exp, `prim loader ${name}`);
             comparePrim(gotBrowser, exp, `prim browser ${name}`);
+        }
+        for (const host of [loader, browserCore]) {
+            for (const [type, key] of [['gear', 'teeth'], ['pulley', 'teeth'], ['helix', 'turns'], ['polyhedron', 'faces']])
+                assert.throws(() => host.splinePrimitive(type, { [key]: 1e100 }), /expansion storage/i);
+            const helix = host.splinePrimitive('helix', { turns: 257.25, pitch: 1 });
+            assert.equal(Object.keys(helix.segments).length, 1029, 'a rejected allocation leaves the next profile intact');
+            const line = { rollers: [], startAttachment: [0, 0, 0], endAttachment: [100, 0, 0] };
+            const wide = host.beltRoute({ ...line, section: { width: .001 }, approxAngleDeg: 90 }, 2);
+            assert.ok(wide.ok && wide.cage);
+            const coordinates = Object.values(wide.cage.vertices).map(p => p[1]);
+            assert.equal(Math.max(...coordinates) - Math.min(...coordinates), .001);
+            assert.equal(host.beltRoute({ ...line, initialTwistDeg: 1e100 }, 2).ok, false);
+            assert.equal(host.beltRoute({ rollers: [{ center: [0, 0, 0], pitchRadius: 0 }] }, 0).ok, false);
         }
         assert.ok(browserCore.diagnostics().stats.splinePrimitives >= primCases.length, 'browser splinePrimitives stat incremented');
         results.push({ name: 'Spline Profile Primitives (22)', jsMs: jsPrimMs, wasmMs: wasmPrimMs, maxPrimDelta });
@@ -2258,6 +2417,19 @@ async function main() {
             ['resolver-feedback-14', resolverFeedback],
         ];
 
+        const checkKinds = (data, fills, name) => {
+            const kinds = {flat: 0, translation: 0, ruled: 0};
+            for (const fill of fills) {
+                const q = K.classifySurfaceCell(data, fill);
+                if (q) ++kinds[q.flat ? 'flat' : q.mode === 0 ? 'translation' : 'ruled'];
+            }
+            const report = K.classifySurfaceKinds(data, fills);
+            assert.equal(report.gpuCells, kinds.flat + kinds.translation + kinds.ruled, name);
+            for (const key of Object.keys(kinds)) assert.equal(report.knownSurfaceKinds[key], kinds[key], name);
+        };
+        const small = {sequences: [], get vertices() { throw Error('Small cage packed twice'); }};
+        for (const host of [core, loader, browserCore]) assert.equal(host.translatedRingCells(small), null);
+
         let jsResMs = 0, wasmResMs = 0;
         for (const [name, cage] of resolveCases) {
             const t0 = performance.now();
@@ -2271,8 +2443,27 @@ async function main() {
             assertResolveMatch(gotCore, exp, `resolve core ${name}`);
             assertResolveMatch(gotLoader, exp, `resolve loader ${name}`);
             assertResolveMatch(gotBrowser, exp, `resolve browser ${name}`);
+            checkKinds(cage, gotBrowser.fills, name);
+            const edited = structuredClone(cage);
+            Object.values(edited.vertices)[0][0] += 0.125;
+            checkKinds(edited, gotBrowser.fills, name + ' changed controls');
         }
         assert.equal(core.resolveCage(resolverFeedback).fills.length, 14, 'resolver-feedback.json produces 14 cells');
+
+        // A subdivided straight side still contributes only one spatial side.
+        for (const count of [29, 30, 2048]) {
+            const points = Array.from({length: count + 1}, (_, i) => [i, 0, 0]);
+            points.push([count, 17, 4], [0, 17, 0]);
+            for (const reverse of [false, true]) {
+                const cage = makeRingCage([[points, reverse]]);
+                for (const host of [core, loader, browserCore]) {
+                    const resolved = host.resolveCage(cage);
+                    assert.equal(resolved.fills.length, 1);
+                    assert.equal(resolved.fills[0].loops[0].length, points.length);
+                    assert.equal(resolved.diagnostics.cycleSearchComplete, true);
+                }
+            }
+        }
 
         // Selection-key reuse & coincidentSpans suppression
         {
@@ -2336,6 +2527,8 @@ async function main() {
             const bWasm = bench(() => core.resolveCage(uData), 0, 1);
             assert.equal(bWasm.res.fills.length, 2304, 'unique-patches.hash resolves to 2,304 cells');
             assertResolveMatch(bWasm.res, bJs.res, 'unique-patches.hash resolve');
+            const flat = core.resolveCage(closedCube).fills;
+            checkKinds(closedCube, Array.from({length: 4608}, (_, i) => flat[i % flat.length]), 'paged quad classification');
             results.push({ name: 'Cage Resolver (2,304 cells)', jsMs: bJs.ms, wasmMs: bWasm.ms });
         }
 
@@ -3069,6 +3262,16 @@ async function main() {
             assert.equal(cm.triEdgeFlags[0], 0x2, 'connect keeps unreflected triEdgeFlags bit1');
             assert.equal(cm.triEdgeFlags[1], 0x4, 'connect swaps reflected triEdgeFlags bit1<->bit2');
             assert.equal(cm.materialPalette.length, 2, 'connect builds 2-entry material palette');
+            assert.ok(cm.triMaterialIds instanceof Uint16Array, 'ordinary faces keep compact slots');
+            const nWide = 65537, indicesWide = Uint32Array.from({length: nWide * 3}, (_, i) => i % 3);
+            const wide = core.polygonKernel({ op: 'connect', parts: [{
+                vertices: partA.vertices, indices: indicesWide, edgeFlags: new Uint8Array(nWide).fill(5),
+                matIds: Uint32Array.from({length: nWide}, (_, i) => i + 9000)
+            }] });
+            assert.ok(wide.triMaterialIds instanceof Uint32Array, 'large palettes promote only their own mesh');
+            assert.deepEqual(Array.from(wide.triMaterialIds.slice(-3)), [65535, 65536, 65537]);
+            assert.equal(wide.materialPalette.at(-1), 9000 + nWide - 1);
+            assert.equal(wide.triEdgeFlags.at(-1), 5, 'following channels remain aligned');
             // Reflected triangle winding check: normal should still point +Z
             const b0 = cm.indices[3] * 3, b1 = cm.indices[4] * 3, b2 = cm.indices[5] * 3;
             const e1x = cm.vertices[b1] - cm.vertices[b0], e1y = cm.vertices[b1 + 1] - cm.vertices[b0 + 1];
@@ -3526,16 +3729,19 @@ async function main() {
                 ['12.5 + 3 * (4 - 1,5)', 20], ['=1,5', 1.5], ['+0,125e2', 12.5],
                 ['１２３', 123], ['−１２', -12], ['١٢٣', 123], ['۱۲۳', 123], ['−١٢+۳', -9],
                 ['1\u00a0+\u00a02', 3], ['1e-310', 1e-310], ['5e-324', Number.MIN_VALUE],
+                [' '.repeat(65535) + '＝−٣,٥ｅ＋２', -350], ['1' + '0'.repeat(80000) + 'e-80000', 1],
+                ['('.repeat(32768) + '-2^2' + ')'.repeat(32768), -4], ['1^'.repeat(32768) + '1', 1],
+                ['abs('.repeat(8192) + '-2' + ')'.repeat(8192), 2], ['-1e-400', -0], ['2^-3^2', 1/512],
             ];
             for (const [src, want] of exprCases) {
                 const gl = loader.evalExpression(src);
                 const gb = browserCore.evalExpression(src);
-                assert.equal(gl, gb, `evalExpression loader vs browserCore (${src})`);
-                assert.equal(gl, want, `evalExpression(${src})`);
+                assert.equal(gl, gb, `evalExpression loader vs browserCore (${src.slice(0,40)})`);
+                assert.equal(gl, want, `evalExpression(${src.slice(0,40)})`);
             }
             assert.ok(Object.is(loader.evalExpression('−0'), -0), 'evalExpression preserves -0');
             assert.ok(Object.is(browserCore.evalExpression('−0'), -0), 'browserCore evalExpression preserves -0');
-            for (const bad of ['', ' ', '1/0', 'sqrt(-1)', 'ln(0)', '1\0+2', '1'.repeat(4097), ' '.repeat(65535) + '1', '('.repeat(129) + '1' + ')'.repeat(129)]) {
+            for (const bad of ['', ' ', '1/0', 'sqrt(-1)', 'ln(0)', '1\0+2', '1'.repeat(4097), '1+'.repeat(32768), '('.repeat(32768) + '1']) {
                 assert.equal(loader.evalExpression(bad), null, `evalExpression rejects ${bad.slice(0, 24)}`);
                 assert.equal(browserCore.evalExpression(bad), null, `browserCore evalExpression rejects ${bad.slice(0, 24)}`);
             }

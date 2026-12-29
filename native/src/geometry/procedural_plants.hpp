@@ -102,6 +102,9 @@ struct WebPlantResult {
     bool             hasPreview   = false;
 };
 
+// Shared preflight for generated geometry before an authored edit or expansion.
+bool plantExpansionFits(const PlantParams& params);
+
 // Direct WebGPU-layout procedural plant builder (1:1 parity with index.html FramePlants.makePlant).
 bool generateProceduralPlantWeb(const PlantParams& params,
                                 bool withPreview,

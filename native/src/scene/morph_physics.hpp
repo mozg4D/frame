@@ -7,11 +7,14 @@
 #include "geometry/spline_patch.hpp"
 #include "scene/morph_math.hpp"
 #include <memory>
+#include <functional>
 
 #include <array>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace frame {
@@ -68,6 +71,8 @@ struct MorphEditSession {
 };
 
 struct MorphTag {
+    using PoseIndex = std::unordered_map<std::string_view, u32>;
+    PoseIndex indexPoses() const;
     bool                 enabled = true;
     bool                 isSplineDomain = false;
     MorphMode            mode = MorphMode::Modelling;
@@ -97,6 +102,8 @@ struct MorphTag {
     bool removePose(u32 poseIdx);
     bool renamePose(u32 poseIdx, std::string newName);
     bool reorderPose(u32 fromIdx, u32 toIdx);
+    u32 poseForTrack(std::string_view path) const;
+    bool weightsRepresentable(u32 selected = kInvalidU32, f64 weight = 0.) const;
     bool setPoseWeight(u32 poseIdx, f64 weightPct);
     bool setPoseWeightByName(const std::string& name, f64 weightPct);
     bool setPoseInterp(u32 poseIdx, MorphInterp interp);
@@ -107,6 +114,7 @@ struct MorphTag {
 
     // MorphMode::Solve: damped least-squares solver finding optimal pose weights from dragged target vertices!
     bool solveWeightsFromTargets(std::span<const std::pair<u32, Vec3f>> targetVertPositions, f64 damping = 1e-3);
+    bool commitSolvedWeights(const morph_math::MorphModel& model, const morph_math::InverseResult& result);
 
     // Evaluates weighted poses onto target mesh/cage in-place (ready for GPU upload + 0.099ms DXR BLAS Refit!)
     bool evaluatePolygonPositions(std::vector<Vec3f>& positions) const;
@@ -142,7 +150,25 @@ struct PhysicsMeshCollider {
     std::vector<Tri> tris;
 };
 
+struct PhysicsProgress {
+    std::function<bool()> keepGoing;
+    bool cancelled = false;
+    bool stationary = true;
+    bool poll() {
+        if (!cancelled && keepGoing && !keepGoing()) cancelled = true;
+        return !cancelled;
+    }
+};
+
 struct SplinePhysicsTag {
+    static constexpr f64 maxCoordinateMm = std::numeric_limits<f32>::max();
+    static bool validMass(f64 mass) {
+        return mass == 0.0 || (mass > 0.0 && std::isfinite(mass) && std::isfinite(1.0 / mass));
+    }
+    static bool validSubsteps(f64 steps) {
+        return steps >= 1 && steps <= UINT32_MAX && std::floor(steps) == steps;
+    }
+
     u32                          version         = 1;
     bool                         enabled         = true;
     Vec3d                        gravity{0.0, -9.81, 0.0};
@@ -183,7 +209,7 @@ struct SplinePhysicsTag {
     void resetFromCage(const SplineCageData& cage);
     bool restoreToRest(SplineCageData& cage);
     bool step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets = nullptr,
-              std::span<const BoundPhysicsSphere> spheres = {});
+              std::span<const BoundPhysicsSphere> spheres = {}, PhysicsProgress* progress = nullptr);
 };
 
 // Shared PWA + Native XPBD Substep Integrator & Best-Area Star Polar SO(3) Handle Transport
@@ -223,9 +249,13 @@ struct XpbdStepInputs {
     f32*            outHandlesF32 = nullptr;  // optional [eCount * 6] f32 handles
     f64*            outKineticEnergy = nullptr;
     f64*            outMaxDisplacement = nullptr;
+    PhysicsProgress* progress = nullptr;
+    // Zero solves one entire frame. A negative batch defers handle transport.
+    i32             batch = 0;
 };
 
-void stepSplineXpbdAndHandles(const XpbdStepInputs& in);
+enum class XpbdStatus : u32 { Invalid, Done, Stationary, Pending };
+XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in);
 
 // =============================================================================
 // Frame Curvature Tag (Bend / Gaussian + Live Non-Destructive Retopology)
@@ -237,10 +267,15 @@ enum class CurvatureMode : u8 {
 };
 
 struct CurvatureTag {
+    static bool validAngle(f64 degrees) { return degrees > 0 && degrees <= 180; }
+    static bool validDistance(f64 value, f64 scale = 1) {
+        return value == 0 || (value > 0 && value * scale > 0 && std::isfinite(value * scale));
+    }
+
     CurvatureMode    mode          = CurvatureMode::Bend;
     f64              smooth        = 0.0;  // Physical smoothing radius (scene units)
     bool             retopology    = false;
-    f64              angleDeg      = 10.0; // Target angular fidelity (1..60 deg)
+    f64              angleDeg      = 10.0; // Target angular fidelity in degrees
     f64              deviation     = 0.0;  // Max geometric deviation (scene units)
     std::vector<u32> maskedFaces;          // Optional face mask (empty = whole mesh)
 
@@ -254,7 +289,7 @@ struct CurvatureTag {
 
 // Non-destructive GPU Quad-to-SplinePatch shader tag (`Q` badge, single numeric `cells` attribute)
 struct QuadPatchTag {
-    u32 cells = 64u; // Target approximate SplinePatch cell count (6..6000)
+    u32 cells = 64u; // Target approximate SplinePatch cell count
 
     // Preserved canonical source mesh + cached full-res BVH + live SplineCageData (for instant C bake!)
     bool                                  hasSourceBackup = false;
@@ -262,6 +297,14 @@ struct QuadPatchTag {
     std::shared_ptr<CanonicalMesh>        sourceBackup;
     std::shared_ptr<cad::QuadPatchGpuBvh> cachedBvh;
     std::shared_ptr<SplineCageData>       liveCage;
+
+    void resetSource(std::shared_ptr<CanonicalMesh> mesh) {
+        sourceBackup = std::move(mesh);
+        hasSourceBackup = true;
+        appliedCells = 0;
+        cachedBvh.reset();
+        liveCage.reset();
+    }
 };
 
 } // namespace frame

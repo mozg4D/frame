@@ -60,12 +60,12 @@ bool components(Bytes& bytes, u32 width, u8* row) {
 
 // Use the center of each output pixel, matching the WebGPU camera sampler.
 u32 sourcePixel(u32 dst, u32 input, u32 output) {
-    return input == output ? dst : ((2 * dst + 1) * input) / (2 * output);
+    return input == output ? dst : static_cast<u32>((u64(dst) * input + input / 2) / output);
 }
 
 bool scanlines(const RadianceImage& image, f32* dst, u32 width, u32 height, f32 ceiling) {
     Bytes bytes = image.rows;
-    const u32 rowBytes = image.width * 4;
+    const u64 rowBytes = u64(image.width) * 4;
     std::vector<u8> scratch;
     u32 written = 0;
     for (u32 y = 0; y < image.height; ++y) {
@@ -75,20 +75,20 @@ bool scanlines(const RadianceImage& image, f32* dst, u32 width, u32 height, f32 
         const u32 srcY = image.bottomUp ? image.height - 1 - y : y;
         const bool take = pending && sourcePixel(outY, image.height, height) == srcY;
         const u8* row = bytes.data();
-        if (row[0] == 2 && row[1] == 2 && row[2] < 128) {
+        if (image.width <= 0x7fff && row[0] == 2 && row[1] == 2 && row[2] < 128) {
             if ((static_cast<u32>(row[2]) << 8 | row[3]) != image.width) return false;
             bytes = bytes.subspan(4);
-            if (take && scratch.empty()) scratch.resize(rowBytes);
+            if (take && scratch.empty()) scratch.resize(static_cast<size_t>(rowBytes));
             if (!components(bytes, image.width, take ? scratch.data() : nullptr)) return false;
             row = scratch.data();
         } else {
             if (bytes.size() < rowBytes) return false;
-            bytes = bytes.subspan(rowBytes);
+            bytes = bytes.subspan(static_cast<size_t>(rowBytes));
         }
         if (!take) continue;
         f32* out = dst + static_cast<size_t>(outY) * width * 4;
         for (u32 x = 0; x < width; ++x) {
-            const u8* p = row + 4 * sourcePixel(x, image.width, width);
+            const u8* p = row + size_t{4} * sourcePixel(x, image.width, width);
             const f32 scale = p[3] ? std::ldexp(1.0f, int(p[3]) - 136) : 0.0f;
             for (u32 c = 0; c < 3; ++c) out[c] = std::min(ceiling, p[c] * scale);
             out[3] = 1.0f;
@@ -112,8 +112,8 @@ std::optional<RadianceImage> inspectRadiance(Bytes bytes, u32 maxWidth, u32 maxH
     auto size = line(bytes);
     const auto y = word(size);
     u32 w, h;
-    if ((y != "-Y" && y != "+Y") || !dimension(word(size), std::min(maxHeight, 8192u), h) ||
-        word(size) != "+X" || !dimension(word(size), std::min(maxWidth, 16384u), w) || !word(size).empty())
+    if ((y != "-Y" && y != "+Y") || !dimension(word(size), maxHeight, h) ||
+        word(size) != "+X" || !dimension(word(size), maxWidth, w) || !word(size).empty())
         return {};
     RadianceImage image{bytes, w, h, y == "+Y"};
     if (!scanlines(image, nullptr, 0, 0, 0)) return {};
@@ -122,7 +122,7 @@ std::optional<RadianceImage> inspectRadiance(Bytes bytes, u32 maxWidth, u32 maxH
 
 bool decodeRadiance(const RadianceImage& image, std::span<f32> rgba, u32 width, u32 height, f32 ceiling) {
     if (!width || !height || width > image.width || height > image.height ||
-        image.width > 16384 || image.height > 8192 || rgba.size() != static_cast<size_t>(width) * height * 4)
+        rgba.size() % 4 || rgba.size() / 4 != u64(width) * height)
         return false;
     return scanlines(image, rgba.data(), width, height, ceiling);
 }

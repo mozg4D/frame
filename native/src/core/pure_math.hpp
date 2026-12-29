@@ -4,15 +4,15 @@
 #include "core/types.hpp"
 
 #include <cstddef>
+#include <limits>
 #include <span>
 #include <string_view>
 
 namespace frame {
 
-// Single-source finite numeric expression evaluator shared by Frame.exe UI/AI and PWA via WASM.
-// Supports Unicode digits (Fullwidth, Arabic-Indic, Eastern Arabic/Persian), Unicode minus/dashes,
-// pi/e/tau/phi, leading '=', scalar decimal comma, right-associative ^/**, %, nesting cap (128),
-// raw length cap (4096 bytes/chars before trimming), and 26 standard math functions.
+// Finite arithmetic for desktop fields and WASM. Normalize Unicode digits,
+// operators and decimal commas, then evaluate without recursive descent.
+// Invalid or incomplete input leaves outValue unchanged.
 bool parseFiniteExpression(std::string_view input, f64& outValue);
 
 // Scale-relative computed-zero display tolerance (16 * DBL_EPSILON * max finite |value|).
@@ -43,6 +43,18 @@ bool pickProjectedChord(Vec2d cursor, Vec3d a, Vec3d b, bool ortho, f64 radius,
 // then overlaid plugin surfaces, then ordinary meshes.
 enum class NavigationHit : u32 { Miss, Mesh, Curve, Plugin };
 NavigationHit navigationWinner(f64 mesh, f64 curve, f64 plugin);
+
+// Both the scale and its reciprocal must be normal Float32 GPU values.
+constexpr bool projectionScaleFits(f64 value) {
+    constexpr f64 minimum = std::numeric_limits<f32>::min();
+    return value >= minimum && value <= 1.0 / minimum;
+}
+
+// Preserve every perspective angle whose half-angle tangent and reciprocal
+// are representable on the GPU. 180 degrees has no finite projection.
+inline constexpr f64 kMinFovDeg = std::numeric_limits<f32>::min() * 360.0 / kPiD;
+inline constexpr f64 kMaxFovDeg = 180.0 - 128.0 * std::numeric_limits<f64>::epsilon();
+constexpr bool validFovDeg(f64 degrees) { return degrees >= kMinFovDeg && degrees <= kMaxFovDeg; }
 
 // Pixel origin is the pane top-left. Pan is the translation applied in view
 // space. The host supplies its absolute zoom scale and clipping limits.
@@ -87,23 +99,12 @@ ProjectedPoint projectPointMm(const f64* world12,
 // Canonical AuthorData / FrameFields validation & CAS rules shared by AuthorDataStore and index.html.
 namespace author_rules {
 
-inline constexpr size_t kMaxAuthorBytes      = 4u * 1024u * 1024u;
-inline constexpr size_t kMaxRecordsPerOwner  = 512;
-inline constexpr size_t kMaxRetiredPerOwner  = 4096;
-inline constexpr size_t kMaxNameLength       = 256;
-inline constexpr size_t kMaxFieldNameLength  = 128;
-inline constexpr size_t kMaxRecordIdLength   = 128;
-inline constexpr size_t kMaxPayloadBytes     = 1048576;
-
 // Owners keep the actual identities in their live or dormant store. A plan
 // charges only distinct IDs per namespace, including those retained for Undo.
 struct ReservationLedger {
-    static constexpr size_t maxOwners = 4096;
-    static constexpr size_t maxIds = 65536;
-    static constexpr size_t perOwner = kMaxRecordsPerOwner + kMaxRetiredPerOwner;
     size_t owners = 0, ids = 0;
 
-    enum class Status : u32 { Ok, Conflict, OwnerLimit, DocumentLimit };
+    enum class Status : u32 { Ok, Conflict, Overflow };
     static const char* message(Status status);
     Status admit(size_t before, size_t after);
     // Admitted swaps, including the inverse of an unpublished copy.
@@ -120,8 +121,6 @@ enum class CasStatus : u32 {
     RetiredIdConflict    = 3,
     NewRecordRevNonZero  = 4,
     RecordRevStepInvalid = 5,
-    RecordLimitExceeded  = 6,
-    RetiredLimitExceeded = 7,
 };
 
 bool isForbiddenPropertyKey(std::string_view key);
@@ -134,9 +133,7 @@ bool isValidObjectName(std::string_view name);
 CasStatus validateCasEnvelope(u64 currentEpoch,
                               u64 expectedEpoch,
                               u64 currentEnvRev,
-                              u64 expectedEnvRev,
-                              size_t activeCountAfter,
-                              size_t retiredCountAfter);
+                              u64 expectedEnvRev);
 
 CasStatus validateCasRecordStep(bool isNew,
                                 bool isRetired,

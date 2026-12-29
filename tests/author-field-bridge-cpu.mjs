@@ -27,7 +27,7 @@ test('B2-05 author text reuses the WASM destination until the scratch arena move
       assert.equal(frameWasm.validateFieldText(0, 'Valid 📐'), true);
       assert.equal(frameWasm.validateFieldText(1, 'bad\ud800'), false);
       assert.equal(frameWasm.validateFieldText(2, 'Ω'.repeat(16384)), true);
-      assert.equal(frameWasm.validateFieldText(2, 'Ω'.repeat(16385)), false);
+      assert.equal(frameWasm.validateFieldText(2, 'Ω'.repeat(16385)), true);
     }
     assert.equal(views.length, 6);
     assert.ok(views[0] === views[1] && views[1] === views[2]);
@@ -132,7 +132,7 @@ test('B2-07 field and owner checks are scoped to one batch and one text kind', (
   }
 });
 
-test('B2-14 Unicode field responses respect the exact escaped UTF-8 budget without per-name encoding', () => {
+test('B2-14 Unicode field responses cross 256 KiB without per-name encoding', () => {
   const labels = [
     'ASCII\u007f\u0080\u07ff\u0800\uffff',
     '"\\\b\t\n\f\r\u000b\u0000\u001f',
@@ -151,7 +151,7 @@ test('B2-14 Unicode field responses respect the exact escaped UTF-8 budget witho
     const boundary = read();
     assert.equal(bytes(boundary), limit);
     nodes[0].name += 'x';
-    assert.throws(read, {code: 'LIMIT_EXCEEDED'});
+    assert.equal(bytes(read()), limit + 1);
     nodes[0].name = nodes[0].name.slice(0, -2);
     assert.equal(bytes(read()), limit - 1);
   }
@@ -174,7 +174,7 @@ test('B2-14 Unicode field responses respect the exact escaped UTF-8 budget witho
   assert.deepEqual({encoded, serialized}, {encoded: 0, serialized: 0});
 });
 
-test('Field replies count containers and scalar values, including nested enum choices', async () => {
+test('Field replies retain large nested enum choices', async () => {
   const owner = nodesFor(1)[0].nativeHash;
   const choices = n => Array.from({length:n}, (_, i) => 'item ' + i);
   const fields = {common:choices(110), tail:choices(10)};
@@ -188,17 +188,16 @@ test('Field replies count containers and scalar values, including nested enum ch
   fields.tail = choices(gap + 10);
   assert.equal(size(read()), 8192);
   fields.tail.push('one extra choice');
-  assert.throws(read,{code:'LIMIT_EXCEEDED',message:'Field response exceeds structural budget'});
+  assert.equal(size(read()), 8193);
   fields.tail.splice(-2);
   assert.equal(size(read()), 8191);
   const {loadFrameWasm} = await import('../native/wasm/frame_wasm_loader.mjs');
   const {readFile} = await import('node:fs/promises');
   const loader = await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm', import.meta.url)));
   for (const core of [frameWasm,loader]) {
-    for (const [bytes,values,depth,status] of [[262144,8192,64,0],[262145,8192,64,19],
-      [262144,8193,64,18],[262144,8192,65,18],[0xffffffff,1,0,19],[1,0xffffffff,0,18]])
-      assert.equal(core.fieldResponseStatus(bytes,values,depth),status);
-    for (const n of [-1,1.5,Infinity,NaN,2**32,'1']) assert.equal(core.fieldResponseStatus(n,1,0),1);
+    assert.equal(core.validateFieldText(1,'name'.repeat(1024)),true);
+    assert.equal(core.validateFieldText(2,'Ω'.repeat(32768)),true);
+    assert.deepEqual(core.preflightFieldWrites(Array.from({length:257},()=>({flags:1}))),{status:3,failedIndex:0});
   }
 });
 
@@ -207,12 +206,15 @@ test('Author admission uses owner deltas, with no partial change or stale public
   const {readFile} = await import('node:fs/promises');
   const loader = await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm', import.meta.url)));
   for (const core of [frameWasm, loader]) {
-    assert.deepEqual(core.authorLedger(), {owners: 4096, ids: 65536, ownerIds: 4608});
+    for (const [change, expected] of [
+      [[0,0,0,1,0,4609],[2,4610]], [[4095,4095,0,1,0,1],[4097,4097]], [[16,65535,4095,4096,0,1],[17,65537]]
+    ]) {
+      assert.equal(core.authorLedger(change),'');
+      assert.deepEqual(change.slice(0,2),expected);
+    }
     for (const invalid of [-1,NaN,2**32,Infinity,'1',0.5]) assert.match(core.authorLedger([0,0,0,invalid]),/count/i);
     for (const [initial, reason] of [
-      [[0,0,0,1,0,4609], /owner limit/i],
-      [[4095,4095,0,1,0,1], /document limit/i],
-      [[16,65535,4095,4096,0,1], /document limit/i],
+      [[1,0xffffffff,0,1], /overflow/i],
       [[1,10,10,9], /discard/i],
       [[0,1,0,1], /totals/i],
       [[0,0,1], /packet/i]
@@ -228,7 +230,7 @@ test('Author admission uses owner deltas, with no partial change or stale public
   const ex = loader.exports, p = ex.frame_wasm_alloc(24);
   assert.ok(p);
   try {
-    for (const args of [[0,4,0],[p+1,4,0],[p,4,1],[p,3,2],[p,0xffffffff,0],[loader.memory.buffer.byteLength-4,4,0]])
+    for (const args of [[0,4,0],[p+1,4,0],[p,1],[p,3],[p,0xffffffff,0],[loader.memory.buffer.byteLength-4,4,0]])
       assert.equal(ex.frame_wasm_author_ledger(...args),0);
   } finally { ex.frame_wasm_free(p); }
   const {FrameAuthorData: store} = authorRuntime();
@@ -244,10 +246,10 @@ test('Author admission uses owner deltas, with no partial change or stale public
   const first = plan([a,a]);
   const cancel = store.provisionalCopies([{hash:b.nativeHash}]);
   plan([b])();
-  assert.throws(first, {code:'LIMIT_EXCEEDED'});
-  assert.equal(store.history(null,null,a.nativeHash), null);
-  cancel(false);
   first();
+  assert.deepEqual(store.history(null,null,a.nativeHash).retired, [tombstone]);
+  cancel(false);
+  assert.equal(store.history(null,null,b.nativeHash), null);
   assert.deepEqual(store.history(null,null,a.nativeHash).retired, [tombstone]);
   const stable = calls();
   plan([a,a])();
@@ -354,7 +356,7 @@ test('Admitted author snapshots are reusable, input and command replies stay iso
   } finally { globalThis.frameWasm=frameWasm; }
 });
 
-test('Merge reuses one portable proposal and rechecks a changed root or inverse budget', () => {
+test('Merge reuses one portable proposal and rechecks a changed document root', () => {
   const {FrameAuthorData:F} = authorRuntime(), bridge=Object.create(frameWasm);
   const note = n=>({id:String(n).padStart(32,'0'), name:'N'+n, kind:'source', revision:0, refs:[],
     payload:{language:'text', text:'Merge '+n}});
@@ -376,16 +378,13 @@ test('Merge reuses one portable proposal and rechecks a changed root or inverse 
     const pending=plan(2);
     assert.equal(calls,2);
     assert.equal(pending.resolve(),pending.value);
-    F.clearReplayLimits();
-    assert.deepEqual(pending.resolve(),pending.value);
-    assert.equal(calls,3,'an expired history entry changes the replay bound');
     live=F.envelope(block(3,live.revision));
     const refreshed=pending.resolve();
-    assert.equal(calls,4,'a different root can have the same revision');
+    assert.equal(calls,3,'a different root can have the same revision');
     assert.deepEqual(refreshed.records.map(r=>r.id),[note(3).id,note(12).id]);
     const stale=plan(4);
     F.invalidateDocument();
     assert.throws(()=>stale.resolve(),{code:'CONFLICT'});
-    assert.equal(calls,5);
+    assert.equal(calls,4);
   } finally { globalThis.frameWasm=frameWasm; }
 });

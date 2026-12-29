@@ -168,7 +168,7 @@ const TARGETS = [
   {
     id: 'pathtracer-pbr-brdf',
     entry: 'csSyncPtBrdf',
-    sources: ['shared/frame_pbr.slang', 'shared/wgsl_sync_exports.slang'],
+    sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const d2e = findByPrefix(decls, 'fn', 'frameDirToEquirect').name;
       const e2d = findByPrefix(decls, 'fn', 'frameEquirectToDir').name;
@@ -199,7 +199,7 @@ const TARGETS = [
   {
     id: 'pathtracer-tonemap',
     entry: 'csSyncPtTonemap',
-    sources: ['shared/frame_pbr.slang', 'shared/wgsl_sync_exports.slang'],
+    sources: ['shared/frame_pbr.slang', 'shared/frame_studio.h', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
       const tm = findByPrefix(decls, 'fn', 'agxToneMap').name;
       const sr = findByPrefix(decls, 'fn', 'frameLinearToSRGB').name;

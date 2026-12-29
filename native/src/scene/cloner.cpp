@@ -174,7 +174,7 @@ bool ClonerPathPlan::addPolyline(const f64* xyzPoints, u32 pointCount, const Mat
             if (outError) *outError = "Cloner spline placement path contains non-finite coordinates";
             return false;
         }
-        if (pts.empty() || length(gp - pts.back()) > 1e-10) {
+        if (pts.empty() || gp.x != pts.back().x || gp.y != pts.back().y || gp.z != pts.back().z) {
             pts.push_back(gp);
         }
     }
@@ -182,7 +182,9 @@ bool ClonerPathPlan::addPolyline(const f64* xyzPoints, u32 pointCount, const Mat
 
     std::vector<f64> lengths(pts.size(), 0.0);
     for (size_t i = 1; i < pts.size(); ++i) {
-        lengths[i] = lengths[i - 1] + length(pts[i] - pts[i - 1]);
+        const Vec3d delta = pts[i] - pts[i - 1];
+        const f64 d2 = dot(delta, delta);
+        lengths[i] = lengths[i - 1] + (std::isnormal(d2) ? std::sqrt(d2) : std::hypot(delta.x, delta.y, delta.z));
     }
     const f64 distance = lengths.back();
     if (!(distance > 0.0) || !std::isfinite(distance)) {
@@ -222,10 +224,15 @@ Mat4d ClonerPathPlan::sampleFrame(u64 placementIndex) const {
         else b = j - 1;
     }
     const auto& row = rows_[a];
-    f64 d = static_cast<f64>(row.first + (placementIndex - row.start)) * step_ + offset_;
+    f64 d = static_cast<f64>(row.first + (placementIndex - row.start)) * step_;
     if (row.closed) {
-        d = std::fmod(std::fmod(d, row.distance) + row.distance, row.distance);
-    }
+        // A large offset can erase the spacing entirely if added before wrapping.
+        const f64 shift = std::fmod(offset_, row.distance);
+        if (shift > 0 && d >= row.distance - shift) d -= row.distance - shift;
+        else d += shift;
+        if (d < 0) d += row.distance;
+        if (d >= row.distance) d -= row.distance;
+    } else d += offset_;
     size_t lo = 1, hi = row.points.size() - 1;
     while (lo < hi) {
         const size_t j = lo + (hi - lo) / 2;
@@ -271,7 +278,7 @@ Mat4d ClonerPlacements::next(const Mat4d* sample) {
     } else if (p.mode == ClonerMode::Linear) {
         localM = Mat4d::translation(p.spacing * static_cast<f64>(i));
     } else {
-        const f64 angle = p.startAngleDeg * kPiD / 180.0 + i * (p.endAngleDeg - p.startAngleDeg) * kPiD / 180.0 / total_;
+        const f64 angle = std::lerp(p.startAngleDeg, p.endAngleDeg, static_cast<f64>(i) / total_) * (kPiD / 180.0);
         const f64 s = std::sin(angle), c = std::cos(angle);
         const Vec3d center{p.radius * c, 0, p.radius * s};
         localM = p.alignToCircle ? placementFrame(center, {-s, 0, c}) : Mat4d::translation(center);
@@ -281,9 +288,9 @@ Mat4d ClonerPlacements::next(const Mat4d* sample) {
         seed_ = seed_ * 1664525u + 1013904223u;
         return static_cast<f64>(seed_) / 2147483648.0 - 1.0;
     };
-    const f64 rx = randSym() * p.randomAngleDeg.x * kPiD / 180.0;
-    const f64 ry = randSym() * p.randomAngleDeg.y * kPiD / 180.0;
-    const f64 rz = randSym() * p.randomAngleDeg.z * kPiD / 180.0;
+    const f64 rx = randSym() * p.randomAngleDeg.x * (kPiD / 180.0);
+    const f64 ry = randSym() * p.randomAngleDeg.y * (kPiD / 180.0);
+    const f64 rz = randSym() * p.randomAngleDeg.z * (kPiD / 180.0);
     Mat4d variation = Mat4d::mulAffine(Mat4d::mulAffine(Mat4d::rotationX(rx), Mat4d::rotationY(ry)), Mat4d::rotationZ(rz));
     const f64 sx0 = std::max(1e-6, 1.0 + randSym() * p.randomScale.x / 100.0);
     const f64 sy0 = std::max(1e-6, 1.0 + randSym() * p.randomScale.y / 100.0);

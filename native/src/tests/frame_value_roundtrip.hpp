@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/expansion_budget.hpp"
+
 #include "core/frame_value.hpp"
 
 namespace frame::tests {
@@ -68,7 +70,13 @@ void frameValueRoundTrip(Check check) {
     excess.insert(excess.end(), {7, 0x80, 0x20});
     excess.insert(excess.end(), 4096, static_cast<u8>('B'));
     for (size_t i = 2; i < 4096; ++i) excess.insert(excess.end(), {8, static_cast<u8>(i % 2)});
-    check(!hash::decodeFrameValue(excess, invalid), "G11-06 retain C-172 protection across distinct tag 8 indices");
+    ExpansionBudget combined{16u << 20};
+    check(!hash::decodeFrameValue(excess, invalid, combined) && combined.remaining == (16u << 20),
+          "G11-06 retain C-172 protection across distinct tag 8 indices");
+    combined = ExpansionBudget{20u << 20};
+    check(hash::decodeFrameValue(excess, invalid, combined) && invalid.arrayVal.size() == 4096 &&
+          invalid.arrayVal.back().strVal == invalid.arrayVal[1].strVal && combined.remaining <= (4u << 20),
+          "G11-06 account for every reference and admit the full record with enough space");
 
     // Unsigned magnitude is n for tag 4 and -n - 1 for tag 5.
     FrameValue integer;
@@ -104,13 +112,14 @@ void frameValueRoundTrip(Check check) {
     check(!hash::decodeFrameValue(impossible, invalid) && invalid.kind == Kind::Null,
           "FrameValue rejects impossible object counts without a partial tree");
     std::vector<u8> deep;
-    for (int i = 0; i < 128; ++i) deep.insert(deep.end(), {9, 1});
+    for (int i = 0; i < 16384; ++i) deep.insert(deep.end(), {9, 1});
     deep.insert(deep.end(), {9, 0});
-    check(sameWire(deep), "FrameValue allows an empty container at maximum depth");
+    check(sameWire(deep), "FrameValue preserves a deeply nested empty container");
     deep.back() = 1;
-    deep.push_back(0);
     check(!hash::decodeFrameValue(deep, invalid) && invalid.kind == Kind::Null,
-          "FrameValue rejects children beyond maximum depth without a partial tree");
+          "FrameValue rejects a missing nested child without a partial tree");
+    deep.push_back(0);
+    check(sameWire(deep), "FrameValue preserves a deeply nested scalar");
     FrameValue bad;
     bad.kind = Kind::Array;
     integer.intVal = limit;

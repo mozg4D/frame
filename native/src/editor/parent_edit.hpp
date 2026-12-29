@@ -51,6 +51,8 @@ bool validTargetLinks(std::span<TargetRow> rows);
 // Its value is zero for reachable parents and winning Targets including
 // the camera itself, or none for rows outside the camera dependencies.
 u32 targetOrder(std::span<TargetRow> rows, u32 camera = TargetRow::none);
+// Mark the dependencies of distinct sample owners, including locators.
+u32 targetOrder(std::span<TargetRow> rows, std::span<const u32> owners);
 
 // Use the evaluated linear map, preserving the authored location of the
 // pivot. World origins may be too far away to resolve small local offsets.

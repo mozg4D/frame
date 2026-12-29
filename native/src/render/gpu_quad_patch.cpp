@@ -1,4 +1,5 @@
 #include "render/gpu_quad_patch.hpp"
+#include "geometry/patch_lod.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -119,33 +120,6 @@ void Dx12QuadPatchSolver::shutdown() {
     ctx_ = nullptr;
 }
 
-void Dx12QuadPatchSolver::ensureDefaultBuf(gpu::GpuBuffer& buf, u32& cap, u32 needed, u32 stride,
-                                           D3D12_RESOURCE_FLAGS flags, bool needSrv, bool needUav, const wchar_t* name) {
-    const u32 req = std::max<u32>(needed, 1u);
-    if (buf.valid() && cap >= req) return;
-    ctx_->destroyBuffer(buf);
-    cap = std::max<u32>(req, cap > 0u ? cap * 2u : 256u);
-    buf = ctx_->createBuffer(static_cast<u64>(cap) * stride, D3D12_HEAP_TYPE_DEFAULT, flags, name);
-    if (needSrv) ctx_->createBufferSrv(buf, cap, stride, false);
-    if (needUav) ctx_->createBufferUav(buf, cap, stride, false);
-}
-
-void Dx12QuadPatchSolver::ensureUploadBuf(u64 neededBytes) {
-    const u64 req = std::max<u64>(neededBytes, 65536ull);
-    if (uploadStaging_.valid() && uploadCap_ >= req) return;
-    ctx_->destroyBuffer(uploadStaging_);
-    uploadCap_ = std::max<u64>(req, uploadCap_ > 0ull ? uploadCap_ * 2ull : 262144ull);
-    uploadStaging_ = ctx_->createBuffer(uploadCap_, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"QpUploadStaging");
-}
-
-void Dx12QuadPatchSolver::ensureReadbackBuf(u64 neededBytes) {
-    const u64 req = std::max<u64>(neededBytes, 65536ull);
-    if (readbackStaging_.valid() && readbackCap_ >= req) return;
-    ctx_->destroyBuffer(readbackStaging_);
-    readbackCap_ = std::max<u64>(req, readbackCap_ > 0ull ? readbackCap_ * 2ull : 262144ull);
-    readbackStaging_ = ctx_->createBuffer(readbackCap_, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"QpReadbackStaging");
-}
-
 bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
                                 const cad::QuadPatchGpuBvh& bvh,
                                 const cad::QuadPatchGpuTopo& topo,
@@ -154,6 +128,10 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     if (!isReady() || bvh.nodes.empty() || bvh.tris.empty() || topo.posScale.empty() || topo.segs.empty()) {
         return false;
     }
+    if (bvh.nodes.size() > UINT32_MAX || bvh.tris.size() > UINT32_MAX ||
+        topo.posScale.size() > UINT32_MAX || topo.segs.size() > UINT32_MAX / 2 ||
+        topo.adjData.size() > UINT32_MAX || topo.diagData.size() > UINT32_MAX ||
+        topo.incSegData.size() > UINT32_MAX) return false;
     waitComputeIdle();
 
     const u32 nodeCount = static_cast<u32>(bvh.nodes.size());
@@ -168,27 +146,6 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     const bool needBvhUpload = (effectiveKey == 0ull) || (effectiveKey != cachedBvhKey_) ||
                                (cachedBvhNodes_ != nodeCount) || (cachedBvhTris_ != triCount) ||
                                !bvhNodesBuf_.valid() || !bvhTrisBuf_.valid();
-    if (needBvhUpload) {
-        ensureDefaultBuf(bvhNodesBuf_, bvhNodesCap_, nodeCount, sizeof(cad::GpuBvhNode), D3D12_RESOURCE_FLAG_NONE, true, false, L"QpBvhNodes");
-        ensureDefaultBuf(bvhTrisBuf_,  bvhTrisCap_,  triCount,  sizeof(cad::GpuBvhTri),  D3D12_RESOURCE_FLAG_NONE, true, false, L"QpBvhTris");
-    }
-
-    ensureDefaultBuf(posBuf_[0],    posCap_[0],   qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpPos0");
-    ensureDefaultBuf(posBuf_[1],    posCap_[1],   qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpPos1");
-    ensureDefaultBuf(nrmBuf_[0],    nrmCap_[0],   qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpNrm0");
-    ensureDefaultBuf(nrmBuf_[1],    nrmCap_[1],   qv,          16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpNrm1");
-    ensureDefaultBuf(origPosBuf_,   origPosCap_,  qv,          16u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpOrigPos");
-    ensureDefaultBuf(vertTopoBuf_,  vertTopoCap_, qv,          16u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpVertTopo");
-    ensureDefaultBuf(vertHardBuf_,  vertHardCap_, qv,          16u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpVertHard");
-    ensureDefaultBuf(vertIncCntBuf_,vertIncCap_,  qv,           4u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpVertIncCnt");
-    ensureDefaultBuf(adjBuf_,       adjCap_,      adjCnt,       4u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpAdj");
-    ensureDefaultBuf(diagBuf_,      diagCap_,     diagCnt,      4u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpDiag");
-    ensureDefaultBuf(incSegBuf_,    incSegCap_,   incCnt,       4u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpIncSeg");
-    ensureDefaultBuf(segsBuf_,      segsCap_,     numSegs,     16u, D3D12_RESOURCE_FLAG_NONE, true, false, L"QpSegs");
-    ensureDefaultBuf(handlesBuf_[0],handlesCap_[0],numSegs * 2u,16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpHandles0");
-    ensureDefaultBuf(handlesBuf_[1],handlesCap_[1],numSegs * 2u,16u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"QpHandles1");
-
-    // Pack combined upload staging
     const u64 bBvhNodes = needBvhUpload ? static_cast<u64>(nodeCount) * sizeof(cad::GpuBvhNode) : 0ull;
     const u64 bBvhTris  = needBvhUpload ? static_cast<u64>(triCount) * sizeof(cad::GpuBvhTri) : 0ull;
     const u64 bPos      = static_cast<u64>(qv) * 16ull;
@@ -221,7 +178,73 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     const u64 oIncSeg   = allocOff(bIncSeg);
     const u64 oSegs     = allocOff(bSegs);
 
-    ensureUploadBuf(off);
+    // Check growth of every persistent and staging buffer before replacing any of
+    // them. Keep current allocations on a miss and try exact capacities before CPU.
+    struct Slot {
+        gpu::GpuBuffer& buf;
+        u32& cap;
+        u32 count, stride;
+        bool writable;
+        const wchar_t* name;
+        u32 next = 0;
+    } slots[] = {
+        {bvhNodesBuf_, bvhNodesCap_, nodeCount, sizeof(cad::GpuBvhNode), false, L"QpBvhNodes"},
+        {bvhTrisBuf_, bvhTrisCap_, triCount, sizeof(cad::GpuBvhTri), false, L"QpBvhTris"},
+        {posBuf_[0], posCap_[0], qv, 16u, true, L"QpPos0"},
+        {posBuf_[1], posCap_[1], qv, 16u, true, L"QpPos1"},
+        {nrmBuf_[0], nrmCap_[0], qv, 16u, true, L"QpNrm0"},
+        {nrmBuf_[1], nrmCap_[1], qv, 16u, true, L"QpNrm1"},
+        {origPosBuf_, origPosCap_, qv, 16u, false, L"QpOrigPos"},
+        {vertTopoBuf_, vertTopoCap_, qv, 16u, false, L"QpVertTopo"},
+        {vertHardBuf_, vertHardCap_, qv, 16u, false, L"QpVertHard"},
+        {vertIncCntBuf_, vertIncCap_, qv, 4u, false, L"QpVertIncCnt"},
+        {adjBuf_, adjCap_, adjCnt, 4u, false, L"QpAdj"},
+        {diagBuf_, diagCap_, diagCnt, 4u, false, L"QpDiag"},
+        {incSegBuf_, incSegCap_, incCnt, 4u, false, L"QpIncSeg"},
+        {segsBuf_, segsCap_, numSegs, 16u, false, L"QpSegs"},
+        {handlesBuf_[0], handlesCap_[0], numSegs * 2u, 16u, true, L"QpHandles0"},
+        {handlesBuf_[1], handlesCap_[1], numSegs * 2u, 16u, true, L"QpHandles1"},
+    };
+    const u64 rbPosBytes = bPos, rbHandlesBytes = 2 * bSegs, rbHandlesOff = rbPosBytes;
+    const auto limits = patch_lod::resources();
+    u64 upload = 0, readback = 0;
+    auto fits = [&](bool grow) {
+        ExpansionBudget host{limits.host}, device{limits.device};
+        auto staging = [&](const gpu::GpuBuffer& buf, u64 cap, u64 needed) -> u64 {
+            if (buf.valid() && cap >= needed) return 0;
+            return grow ? std::max(needed, cap ? cap * 2 : 262144ull) : needed;
+        };
+        upload = staging(uploadStaging_, uploadCap_, off);
+        readback = staging(readbackStaging_, readbackCap_, rbHandlesOff + rbHandlesBytes);
+        if (!host.take(upload) || !host.take(readback)) return false;
+        for (auto& s : slots) {
+            if (s.buf.valid() && s.cap >= s.count) continue;
+            s.next = grow && s.cap <= UINT32_MAX / 2 ? std::max(s.count, s.cap ? 2 * s.cap : 256u) : s.count;
+            const u64 bytes = static_cast<u64>(s.next) * s.stride;
+            if (bytes > limits.binding || !device.take(alignUp(bytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))) return false;
+        }
+        return true;
+    };
+    if (!fits(true) && !fits(false)) return false;
+    for (auto& s : slots) {
+        if (!s.next) continue;
+        ctx_->destroyBuffer(s.buf);
+        s.cap = s.next;
+        const auto flags = s.writable ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+        s.buf = ctx_->createBuffer(static_cast<u64>(s.cap) * s.stride, D3D12_HEAP_TYPE_DEFAULT, flags, s.name);
+        ctx_->createBufferSrv(s.buf, s.cap, s.stride, false);
+        if (s.writable) ctx_->createBufferUav(s.buf, s.cap, s.stride, false);
+    }
+    if (upload) {
+        ctx_->destroyBuffer(uploadStaging_);
+        uploadCap_ = upload;
+        uploadStaging_ = ctx_->createBuffer(upload, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"QpUploadStaging");
+    }
+    if (readback) {
+        ctx_->destroyBuffer(readbackStaging_);
+        readbackCap_ = readback;
+        readbackStaging_ = ctx_->createBuffer(readback, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"QpReadbackStaging");
+    }
     auto* dst = static_cast<u8*>(uploadStaging_.mapped);
     if (needBvhUpload) {
         std::memcpy(dst + oBvhNodes, bvh.nodes.data(), static_cast<size_t>(bBvhNodes));
@@ -237,11 +260,6 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     if (bDiag > 0ull)   std::memcpy(dst + oDiag,   topo.diagData.data(),   static_cast<size_t>(bDiag));
     if (bIncSeg > 0ull) std::memcpy(dst + oIncSeg, topo.incSegData.data(), static_cast<size_t>(bIncSeg));
     std::memcpy(dst + oSegs,  topo.segs.data(),         static_cast<size_t>(bSegs));
-
-    const u64 rbPosBytes     = static_cast<u64>(qv) * 16ull;
-    const u64 rbHandlesBytes = static_cast<u64>(numSegs) * 32ull;
-    const u64 rbHandlesOff   = alignUp(rbPosBytes, 16ull);
-    ensureReadbackBuf(rbHandlesOff + rbHandlesBytes);
 
     DX_CHECK(computeAlloc_->Reset());
     DX_CHECK(computeCmd_->Reset(computeAlloc_.Get(), nullptr));
@@ -301,7 +319,7 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     ensurePipelines();
     if (!psoRelax_ || !psoBezierFit_ || !psoG1Align_) return false;
     u32 curIdx = 0u;
-    const u32 relaxGroups = (qv + 63u) / 64u;
+    const u32 relaxGroups = 1u + (qv - 1u) / 64u;
     auto dispatch2D = [&](u32 groups) {
         if (groups == 0u) return;
         computeCmd_->Dispatch(std::min(groups, 65535u), (groups + 65534u) / 65535u, 1u);

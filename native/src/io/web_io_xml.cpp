@@ -196,7 +196,12 @@ struct XmlDoc {
                 outUri = it->second;
                 return true;
             }
-            cur = nodes[static_cast<size_t>(cur)].parent;
+            const auto& node = nodes[static_cast<size_t>(cur)];
+            if (cur != nodeIdx && prefix.empty() && node.qname.find(':') == std::string::npos) {
+                outUri = node.nsUri;
+                return true;
+            }
+            cur = node.parent;
         }
         outUri.clear();
         return prefix.empty();
@@ -335,7 +340,7 @@ bool parseXmlDom(std::span<const u8> bytes, XmlDoc& doc, std::string* outError) 
         const size_t nameStart = pos;
         while (pos < n && isXmlNameChar(static_cast<unsigned char>(xml[pos]))) ++pos;
         const std::string_view tagQName = xml.substr(nameStart, pos - nameStart);
-        if (stack.size() >= 512) return fail("XML nesting limit exceeded");
+        if (doc.nodes.size() >= INT32_MAX) return fail("XML node index overflow");
 
         XmlNode node{};
         node.parent = stack.empty() ? -1 : static_cast<i32>(stack.back());
@@ -763,7 +768,6 @@ bool finiteF32Vec3(Vec3d v) {
 struct SvgPathBuilder {
     SplineCageData cage{};
     SvgMat         mat{};
-    size_t*        totalSegments = nullptr;
     i32            curSeqIdx     = -1;
     Vec2d          current{0.0, 0.0};
     Vec2d          start{0.0, 0.0};
@@ -771,7 +775,7 @@ struct SvgPathBuilder {
     u32            lastVert  = kInvalidU32;
     bool           ok        = true;
 
-    SvgPathBuilder(const SvgMat& m, size_t* segCounter) : mat(m), totalSegments(segCounter) {
+    explicit SvgPathBuilder(const SvgMat& m) : mat(m) {
         cage.version     = 2;
         cage.approxAngle = 10.0;
         cage.nextId      = 1;
@@ -825,7 +829,7 @@ struct SvgPathBuilder {
             const Vec2d mid = lerp2(ab, bc, 0.5);
             return emit(mid, a, ab, depth + 1) && emit(end, bc, c, depth + 1);
         }
-        if (++(*totalSegments) > 1000000u) { ok = false; return false; }
+        if (cage.segments.size() >= kInvalidU32) { ok = false; return false; }
         const Vec3d a  = cage.vertices[lastVert].pos;
         const Vec3d p  = svgPoint(mat, end);
         const Vec3d ca = svgPoint(mat, c1);
@@ -1039,7 +1043,6 @@ bool decodeSvgWeb(std::span<const u8> bytes,
         if (outError) *outError = msg;
         return false;
     };
-    if (bytes.size() > 64u * 1024u * 1024u) return fail("SVG exceeds 64 MiB");
     if (!isValidUtf8(bytes)) return fail("Invalid UTF-8 in SVG");
 
     std::string_view rawView(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -1157,9 +1160,19 @@ bool decodeSvgWeb(std::span<const u8> bytes,
         objects.push_back(std::move(rootObj));
     }
 
-    size_t totalSegments = 0;
-    size_t totalVisits = 0;
-    std::unordered_set<u32> trail;
+    struct SvgBranch {
+        u32 node;
+        i32 parent;
+        SvgMat matrix;
+        std::span<const u32> children;
+        bool instance;
+        u64 leaves;
+    };
+    u64 leaves = 0;
+    std::vector<SvgBranch> stack;
+    std::vector<u8> active(doc.nodes.size());
+    ExpansionBudget expansion;
+    bool exhausted = false;
 
     auto isSkippedTag = [](std::string_view k) -> bool {
         return k == "defs" || k == "title" || k == "desc" || k == "metadata" ||
@@ -1169,14 +1182,18 @@ bool decodeSvgWeb(std::span<const u8> bytes,
                k == "symbol";
     };
 
-    auto visit = [&](auto& self, u32 nodeIdx, i32 parentObjIdx, const SvgMat& matrix) -> void {
-        if (++totalVisits > 100000u) return;
+    auto visit = [&](u32 nodeIdx, i32 parentObjIdx, SvgMat matrix, bool instance) {
+        // Reusing an empty group must not expand its entire reference DAG.
+        if (active[nodeIdx]) { leaves += active[nodeIdx] == 1; return; }
+        if (objects.size() >= INT32_MAX || (instance && !expansion.take(sizeof(SvgObject)))) {
+            exhausted = true;
+            return;
+        }
         const XmlNode& e = doc.nodes[nodeIdx];
         const bool eNsOk = options.strictNamespace
                                ? (e.nsUri == kSvgNs)
                                : (e.nsUri.empty() || e.nsUri == kSvgNs);
         if (!eNsOk) return;
-        if (trail.contains(nodeIdx) || trail.size() >= 64 || objects.size() >= 100000) return;
 
         const std::string_view style = e.findAttr("style") ? std::string_view(*e.findAttr("style")) : std::string_view{};
         if (const std::string* disp = e.findAttr("display"); disp && *disp == "none") return;
@@ -1207,8 +1224,6 @@ bool decodeSvgWeb(std::span<const u8> bytes,
             elemName = std::string(kind);
         }
 
-        trail.insert(nodeIdx);
-
         if (kind == "use") {
             const std::string* ref = e.findAttr("href");
             if (!ref) ref = e.findAttrNS(kXlinkNs, "href");
@@ -1217,11 +1232,12 @@ bool decodeSvgWeb(std::span<const u8> bytes,
                     f64 ux = 0.0, uy = 0.0;
                     if (parseSvgShapeLength(e, "x", 0, vpW, vpH, 0.0, ux) &&
                         parseSvgShapeLength(e, "y", 1, vpW, vpH, 0.0, uy)) {
-                        self(self, it->second, parentObjIdx, svgMul(m, {1.0, 0.0, 0.0, 1.0, ux, uy}));
+                        active[nodeIdx] = 1;
+                        stack.push_back({nodeIdx, parentObjIdx, svgMul(m, {1.0, 0.0, 0.0, 1.0, ux, uy}),
+                                         {&it->second, 1}, true, leaves});
                     }
                 }
             }
-            trail.erase(nodeIdx);
             return;
         }
 
@@ -1235,15 +1251,13 @@ bool decodeSvgWeb(std::span<const u8> bytes,
                 gObj.isSpline    = false;
                 objects.push_back(std::move(gObj));
             }
-            for (u32 child : e.children) {
-                self(self, child, groupIdx, m);
-            }
-            trail.erase(nodeIdx);
+            active[nodeIdx] = 1;
+            stack.push_back({nodeIdx, groupIdx, m, e.children, instance, leaves});
             return;
         }
 
-        const size_t segBefore = totalSegments;
-        SvgPathBuilder builder(m, &totalSegments);
+        ++leaves;
+        SvgPathBuilder builder(m);
         bool shapeOk = false;
 
         if (kind == "path") {
@@ -1324,6 +1338,11 @@ bool decodeSvgWeb(std::span<const u8> bytes,
         }
 
         if (shapeOk && !builder.cage.segments.empty()) {
+            if (instance && !expansion.take(sizeof(SplineSegment) * u64{builder.cage.segments.size()} +
+                                             sizeof(SplineVertex) * u64{builder.cage.vertices.size()})) {
+                exhausted = true;
+                return;
+            }
             const auto valid = spline_authoring::validateSpline(builder.cage);
             if (valid.ok) {
                 SvgObject sObj{};
@@ -1332,17 +1351,23 @@ bool decodeSvgWeb(std::span<const u8> bytes,
                 sObj.isSpline    = true;
                 sObj.cage        = std::move(builder.cage);
                 objects.push_back(std::move(sObj));
-            } else {
-                totalSegments = segBefore;
             }
-        } else {
-            totalSegments = segBefore;
         }
-
-        trail.erase(nodeIdx);
     };
 
-    visit(visit, static_cast<u32>(doc.root), 0, mapping);
+    visit(static_cast<u32>(doc.root), 0, mapping, false);
+    while (!stack.empty() && !exhausted) {
+        auto& branch = stack.back();
+        if (branch.children.empty()) {
+            active[branch.node] = branch.leaves == leaves ? 2 : 0;
+            stack.pop_back();
+        } else {
+            const u32 child = branch.children.front();
+            branch.children = branch.children.subspan(1);
+            visit(child, branch.parent, branch.matrix, branch.instance);
+        }
+    }
+    if (exhausted) return fail("SVG reference expansion exceeds available memory");
 
     bool anySpline = false;
     for (const auto& o : objects) {
@@ -1466,13 +1491,13 @@ struct ZipEntryMeta {
 struct ZipReader {
     std::span<const u8>                          bytes;
     u64                                          cdStart      = 0;
-    u64                                          totalDecoded = 0;
+    ExpansionBudget decoded;
     std::unordered_map<std::string, ZipEntryMeta> entries;
 
     bool open(std::span<const u8> data, std::string* outError) {
         bytes = data;
         entries.clear();
-        totalDecoded = 0;
+        decoded = {};
         auto fail = [&](const char* msg) {
             if (outError) *outError = msg;
             return false;
@@ -1522,7 +1547,7 @@ struct ZipReader {
             start        = readU64LE(z + 48);
         }
 
-        if (count > 100000u || cdSize > 64u * 1024u * 1024u || start > directoryEnd || cdSize > directoryEnd - start) {
+        if (start > directoryEnd || cdSize > directoryEnd - start || count > cdSize / 46) {
             return fail("Unsupported ZIP directory size");
         }
         cdStart = start;
@@ -1575,7 +1600,7 @@ struct ZipReader {
                 if (!found) return fail("Missing ZIP64 entry");
             }
             if ((flags & 1u) != 0u || (method != 0u && method != 8u) ||
-                length > 256u * 1024u * 1024u || dStart != 0u ||
+                dStart != 0u ||
                 offset > cdStart || packed > cdStart - offset || cdStart - offset - packed < 30u) {
                 return fail("Unsupported or truncated ZIP entry");
             }
@@ -1609,11 +1634,7 @@ struct ZipReader {
             return false;
         }
         const ZipEntryMeta& e = it->second;
-        constexpr u64 kMaxDecoded = 512ull * 1024ull * 1024ull;
-        if (e.length > kMaxDecoded || totalDecoded > kMaxDecoded - e.length) {
-            return fail("Package decoded data limit");
-        }
-        totalDecoded += e.length;
+        if (!decoded.take(e.length)) return fail("Package decoded data limit");
 
         const size_t off = static_cast<size_t>(e.offset);
         if (cdStart - e.offset < 30u || readU32LE(bytes.data() + off) != 0x04034B50u ||
@@ -1959,7 +1980,7 @@ bool decode3mfWeb(std::span<const u8> bytes,
         if (vertsNodes.size() != 1u || trisNodes.size() != 1u) { err = "Invalid 3MF mesh"; return false; }
         const auto points = xmlChildrenNS(data.doc, vertsNodes[0], "vertex");
         const auto faces  = xmlChildrenNS(data.doc, trisNodes[0], "triangle");
-        if (points.empty() || faces.empty() || points.size() > 100000000u || faces.size() > 100000000u) {
+        if (points.empty() || faces.empty() || points.size() > UINT32_MAX / 3u || faces.size() > UINT32_MAX / 3u) {
             err = "Invalid 3MF mesh size";
             return false;
         }
@@ -2038,13 +2059,20 @@ bool decode3mfWeb(std::span<const u8> bytes,
         return true;
     };
 
-    std::unordered_set<std::string> trail;
-    auto visit = [&](auto& self, LoadedModel& data, i32 key, i32 parentIdx,
-                     const std::array<f64, 12>& matrix, std::string_view overrideName,
-                     std::string& err) -> bool {
-        const std::string token = data.path + "#" + std::to_string(key);
-        auto defIt = data.defs.find(key);
-        if (defIt == data.defs.end() || trail.contains(token) || trail.size() > 64 || out.objects.size() >= 100000) {
+    struct Assembly {
+        LoadedModel* model;
+        const XmlNode* node;
+        i32 parent;
+        std::vector<u32> items;
+        size_t next = 0;
+    };
+    std::vector<Assembly> stack;
+    std::unordered_set<const XmlNode*> trail;
+    ExpansionBudget expansion;
+    auto enter = [&](LoadedModel& data, i32 key, i32 parentIdx, const std::array<f64, 12>& matrix,
+                     std::string_view overrideName, std::string& err) {
+        const auto defIt = data.defs.find(key);
+        if (defIt == data.defs.end() || trail.contains(&data.doc.nodes[defIt->second])) {
             err = "Invalid 3MF component reference";
             return false;
         }
@@ -2067,6 +2095,10 @@ bool decode3mfWeb(std::span<const u8> bytes,
         else if (const std::string* nm = e.findAttr("name"); nm && !nm->empty()) objName = *nm;
         else objName = "Object " + std::to_string(key);
 
+        if (out.objects.size() >= INT32_MAX || !expansion.take(sizeof(ThreeMfObject) + objName.size())) {
+            err = "3MF component expansion exceeds available memory";
+            return false;
+        }
         const i32 myIdx = static_cast<i32>(out.objects.size());
         ThreeMfObject o{};
         o.parentIndex = parentIdx;
@@ -2076,48 +2108,56 @@ bool decode3mfWeb(std::span<const u8> bytes,
         out.objects.push_back(std::move(o));
 
         if (!comps.empty()) {
-            const auto items = xmlChildrenNS(data.doc, comps[0], "component");
+            auto items = xmlChildrenNS(data.doc, comps[0], "component");
             if (items.empty()) {
                 err = "Empty 3MF component group";
                 return false;
             }
-            trail.insert(token);
-            for (u32 cIdx : items) {
-                const XmlNode& c = data.doc.nodes[cIdx];
-                LoadedModel* childModel = &data;
-                if (const std::string* prodPath = c.findAttrNS(k3mfProdNS, "path"); prodPath && !prodPath->empty()) {
-                    const size_t slash = data.path.rfind('/');
-                    const std::string_view baseDir = (slash == std::string::npos)
-                                                         ? std::string_view{}
-                                                         : std::string_view(data.path.data(), slash + 1);
-                    std::string resolved;
-                    if (!normalizePackagePath(*prodPath, baseDir, resolved, &err)) {
-                        trail.erase(token);
-                        return false;
-                    }
-                    if (!loadModel(resolved, childModel)) {
-                        err = outError ? *outError : "Failed to load external 3MF part";
-                        trail.erase(token);
-                        return false;
-                    }
-                }
-                i32 childObjId = 0;
-                if (!parse3mfId(c, "objectid", childObjId)) {
-                    err = "Invalid 3MF index";
-                    trail.erase(token);
+            trail.insert(&e);
+            stack.push_back({&data, &e, myIdx, std::move(items)});
+        }
+        return true;
+    };
+    auto visit = [&](LoadedModel& model, i32 key, const std::array<f64, 12>& matrix,
+                     std::string_view name, std::string& err) {
+        stack.clear();
+        trail.clear();
+        if (!enter(model, key, -1, matrix, name, err)) return false;
+        while (!stack.empty()) {
+            auto& group = stack.back();
+            if (group.next == group.items.size()) {
+                trail.erase(group.node);
+                stack.pop_back();
+                continue;
+            }
+            LoadedModel& data = *group.model;
+            const u32 cIdx = group.items[group.next++];
+            const XmlNode& c = data.doc.nodes[cIdx];
+            LoadedModel* childModel = &data;
+            if (const std::string* prodPath = c.findAttrNS(k3mfProdNS, "path"); prodPath && !prodPath->empty()) {
+                const size_t slash = data.path.rfind('/');
+                const std::string_view baseDir = (slash == std::string::npos)
+                                                     ? std::string_view{}
+                                                     : std::string_view(data.path.data(), slash + 1);
+                std::string resolved;
+                if (!normalizePackagePath(*prodPath, baseDir, resolved, &err)) {
                     return false;
                 }
-                std::array<f64, 12> xf{};
-                if (!parse3mfTransformAttr(c, data.units, xf, &err)) {
-                    trail.erase(token);
-                    return false;
-                }
-                if (!self(self, *childModel, childObjId, myIdx, xf, "", err)) {
-                    trail.erase(token);
+                if (!loadModel(resolved, childModel)) {
+                    err = outError ? *outError : "Failed to load external 3MF part";
                     return false;
                 }
             }
-            trail.erase(token);
+            i32 childObjId = 0;
+            if (!parse3mfId(c, "objectid", childObjId)) {
+                err = "Invalid 3MF index";
+                return false;
+            }
+            std::array<f64, 12> xf{};
+            if (!parse3mfTransformAttr(c, data.units, xf, &err)) {
+                return false;
+            }
+            if (!enter(*childModel, childObjId, group.parent, xf, "", err)) return false;
         }
         return true;
     };
@@ -2146,7 +2186,7 @@ bool decode3mfWeb(std::span<const u8> bytes,
             lastError = itemErr;
             continue;
         }
-        if (!visit(visit, *rootModel, objId, -1, xf, partNum ? std::string_view(*partNum) : std::string_view{}, itemErr)) {
+        if (!visit(*rootModel, objId, xf, partNum ? std::string_view(*partNum) : std::string_view{}, itemErr)) {
             out.objects.resize(objsBefore);
             lastError = itemErr;
         }

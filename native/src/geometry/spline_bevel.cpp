@@ -2345,13 +2345,7 @@ bool splineHandlesDescribeLine(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 toleran
 }
 
 std::pair<std::array<Vec3d, 4>, std::array<Vec3d, 4>> cubicSplitAt(const std::array<Vec3d, 4>& points, f64 t) {
-    const Vec3d a = lerp3(points[0], points[1], t);
-    const Vec3d b = lerp3(points[1], points[2], t);
-    const Vec3d c = lerp3(points[2], points[3], t);
-    const Vec3d d = lerp3(a, b, t);
-    const Vec3d e = lerp3(b, c, t);
-    const Vec3d m = lerp3(d, e, t);
-    return {{{points[0], a, d, m}}, {{m, e, c, points[3]}}};
+    return spline_authoring::cubicSplitAt(points, t);
 }
 
 std::array<Vec3d, 4> cubicSubsegment(const std::array<Vec3d, 4>& points, f64 t0, f64 t1) {

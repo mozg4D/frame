@@ -1,9 +1,56 @@
+#include "editor/command_service.hpp"
+#include "geometry/mesh_incidence.hpp"
 #include "frame_ai_internal.hpp"
 #include "editor/frame_ai_json.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/fields_contract.hpp"
 #include <bit>
 #include <cstring>
+
+namespace frame::editor::reply {
+
+// Materialize borrowed rows only for receipts that outlive a synchronous
+// command. Charge actual storage, without measuring a JSON representation.
+size_t Data::freeze(size_t budget) {
+    if (payload) {
+        if (budget != SIZE_MAX) return SIZE_MAX;
+        auto& target = *const_cast<Value*>(attachment);
+        target = payload->root;
+        payload->expand(payload->root, target);
+        payload.reset();
+        attachment = nullptr;
+    }
+    size_t bytes = sizeof(Data);
+    if (budget == SIZE_MAX && lists.empty()) return bytes;
+    std::vector<Value*> pending{&root};
+    while (!pending.empty()) {
+        auto& value = *pending.back();
+        pending.pop_back();
+        if (const auto* view = rows(&value)) {
+            if (view->count > (budget - bytes) / sizeof(Value)) return SIZE_MAX;
+            if (view->key) {
+                value.objectVal.reserve(view->count);
+                for (size_t i = 0; i < view->count; ++i) view->read(i, field(value, view->key(i), nullptr));
+            } else {
+                value.arrayVal.resize(view->count);
+                for (size_t i = 0; i < view->count; ++i) view->read(i, value.arrayVal[i]);
+            }
+        }
+        bytes += value.strVal.capacity() + value.typedVal.bytes.capacity() +
+                 value.arrayVal.capacity() * sizeof(Value) + value.objectVal.capacity() * sizeof(std::pair<std::string, Value>);
+        if (bytes > budget) return SIZE_MAX;
+        for (auto& [key, child] : value.objectVal) {
+            bytes += key.capacity();
+            pending.push_back(&child);
+        }
+        if (bytes > budget) return SIZE_MAX;
+        for (auto& child : value.arrayVal) pending.push_back(&child);
+    }
+    lists.clear();
+    return bytes;
+}
+
+} // namespace frame::editor::reply
 
 namespace frame::editor::ai_detail {
 
@@ -19,6 +66,17 @@ void appendJsonNumber(std::string& out, f64 value, int precision) {
     const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::general, precision);
     if (ec == std::errc{} && std::isfinite(value)) out.append(buf, end);
     else out += "null";
+}
+
+void appendJsonFrame(std::string& out, const Mat4d& m, int rows) {
+    out += '[';
+    for (int column = 0; column < 4; ++column) {
+        for (int row = 0; row < rows; ++row) {
+            if (column || row) out += ',';
+            appendJsonNumber(out, m.m[column * 4 + row]);
+        }
+    }
+    out += ']';
 }
 
 bool decodeArgumentText(std::string_view src, FrameValue& out) {
@@ -103,14 +161,8 @@ FrameValue authorValue(FrameValue value) {
 void projectCommandData(CommandResult& result) {
     if (!result.value) return;
     result.message.clear();
-    if (!author::appendFrameValueJson(*result.value, result.message, true))
+    if (!author::appendFrameValueJson(result.value->root, result.message, true, result.value.get()))
         result = {false, "Invalid command result", {}, "COMMAND_FAILED"};
-}
-
-std::optional<std::string> frameValueJson(const hash::FrameValue& value) {
-    std::string out;
-    if (!author::appendFrameValueJson(value, out)) return std::nullopt;
-    return out;
 }
 
 std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityId id) {
@@ -268,32 +320,17 @@ bool decodeBase64Any(std::string_view input, std::vector<u8>& outBytes) {
     return true;
 }
 
-std::string canonicalShadingName(u8 mode) {
-    switch (mode) {
-    case 0u: return "solid";
-    case 1u: return "solid-wire";
-    case 2u: return "solid-isoparms";
-    case 3u: return "wireframe";
-    case 4u: return "isoparms";
-    case 5u: return "off";
-    case 6u: return "render";
-    case 7u: return "render-wire";
-    case 8u: return "render-isoparms";
-    default: return "solid-isoparms";
-    }
-}
+std::string canonicalShadingName(u8 mode) { return std::string(shadingName(mode)); }
 
 bool parseCanonicalShadingMode(std::string_view raw, u8& outCode, std::string& outName) {
-    const std::string s = toLowerCopy(raw);
-    if (s == "solid" || s == "0")                        { outCode = 0u; outName = "solid"; return true; }
-    if (s == "solid-wire" || s == "1")                   { outCode = 1u; outName = "solid-wire"; return true; }
-    if (s == "solid-isoparms" || s == "2")               { outCode = 2u; outName = "solid-isoparms"; return true; }
-    if (s == "wire" || s == "wireframe" || s == "3")     { outCode = 3u; outName = "wireframe"; return true; }
-    if (s == "isoparms" || s == "4")                     { outCode = 4u; outName = "isoparms"; return true; }
-    if (s == "off" || s == "5")                          { outCode = 5u; outName = "off"; return true; }
-    if (s == "render" || s == "6")                       { outCode = 6u; outName = "render"; return true; }
-    if (s == "render-wire" || s == "7")                  { outCode = 7u; outName = "render-wire"; return true; }
-    if (s == "render-isoparms" || s == "8")              { outCode = 8u; outName = "render-isoparms"; return true; }
+    const auto text = toLowerCopy(raw);
+    const std::string_view name = text == "wire" ? "wireframe" : std::string_view(text);
+    for (u8 i = 0; i < 9; ++i) {
+        if (name != shadingName(i) && !(name.size() == 1 && name.front() == '0' + i)) continue;
+        outCode = i;
+        outName = shadingName(i);
+        return true;
+    }
     return false;
 }
 
@@ -338,10 +375,10 @@ static const fields::NativeParamSpec* sceneParam(std::string_view type, std::str
         if (key == "random rotation x" || key == "random rotation y" || key == "random rotation z") return &number;
     } else if (type == "instance" && key == "path") return &text;
     else if (type == "render") {
-        if (key == "fov") return &number;
         if (key == "navigation realtime") return &boolean;
     } else if (type == "infinite") {
-        if (key == "temperature" || key == "temperature k" || key == "radius") return &number;
+        if (key == "temperature" || key == "temperature k") return findNativeParam(type, "temperature K");
+        if (key == "radius") return &number;
         if (key == "point" || key == "show helper" || key == "helper") return &boolean;
     } else if (type == "tree" && key == "density") return findNativeParam(type, "leaf density");
     else if ((type == "tree" || type == "human") && key == "preset") return findNativeParam(type, "type");
@@ -391,18 +428,23 @@ std::vector<f64> ValueArgument::numbers() const {
     std::vector<f64> out;
     if (root.kind == FrameValue::Kind::Array) {
         out.reserve(root.arrayVal.size());
-        const auto flatten = [&](auto& self, const FrameValue& node, int depth) -> bool {
-            if (depth > 16) return false;
-            if (node.kind == FrameValue::Kind::Double && std::isfinite(node.dblVal)) {
-                out.push_back(node.dblVal);
-                return true;
+        std::vector<std::span<const FrameValue>> parents;
+        std::span<const FrameValue> remaining = root.arrayVal;
+        for (;;) {
+            if (remaining.empty()) {
+                if (parents.empty()) break;
+                remaining = parents.back();
+                parents.pop_back();
+                continue;
             }
-            if (node.kind != FrameValue::Kind::Array) return false;
-            for (const auto& el : node.arrayVal)
-                if (!self(self, el, depth + 1)) return false;
-            return true;
-        };
-        if (!flatten(flatten, root, 0)) return {};
+            const auto& node = remaining.front();
+            remaining = remaining.subspan(1);
+            if (node.kind == FrameValue::Kind::Double && std::isfinite(node.dblVal)) out.push_back(node.dblVal);
+            else if (node.kind == FrameValue::Kind::Array) {
+                if (!remaining.empty()) parents.push_back(remaining);
+                remaining = node.arrayVal;
+            } else return {};
+        }
         return out;
     }
     if (!text_) return {};
@@ -621,45 +663,22 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
     return out;
 }
 
-namespace {
-
-struct ExactF32PosKey {
-    u32 x, y, z;
-    bool operator==(const ExactF32PosKey&) const = default;
-};
-
-struct ExactF32PosHash {
-    size_t operator()(const ExactF32PosKey& k) const noexcept {
-        u64 h = 14695981039346656037ull;
-        auto mix = [&](u64 v) { h ^= v; h *= 1099511628211ull; };
-        mix(static_cast<u64>(k.x));
-        mix(static_cast<u64>(k.y));
-        mix(static_cast<u64>(k.z));
-        return static_cast<size_t>(h);
+const CanonicalMesh* inspectionMesh(SceneStore& scene, std::vector<CanonicalMesh>& meshes, EntityId owner) {
+    if (!scene.isAlive(owner)) return nullptr;
+    if (occurrenceOwner(scene.kinds()[scene.toDense(owner)])) {
+        std::vector<EvaluatedOccurrence> occurrences;
+        if (!scene.collectGeneratorOccurrencesFor(owner, occurrences, true) || occurrences.empty()) return nullptr;
+        owner = occurrences.front().sourceId;
     }
-};
-
-inline u32 normF32PosBits(f32 c) noexcept {
-    return std::bit_cast<u32>(c == 0.0f ? 0.0f : c);
+    if (!scene.isAlive(owner) || !scene.ensureFullPatchMeshes(meshes, owner)) return nullptr;
+    const u32 mi = scene.meshIndices()[scene.toDense(owner)];
+    return mi < meshes.size() ? &meshes[mi] : nullptr;
 }
 
-} // namespace
-
 u32 countCanonicalLogicalVertices(const CanonicalMesh& cm) {
-    const size_t n = cm.positions.size();
-    if (n == 0u) return 0u;
-    std::unordered_set<ExactF32PosKey, ExactF32PosHash> seen;
-    seen.reserve(n * 2u);
-    u32 count = 0u;
-    for (size_t i = 0; i < n; ++i) {
-        const Vec3f& p = cm.positions[i];
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-            ++count;
-            continue;
-        }
-        const ExactF32PosKey key{normF32PosBits(p.x), normF32PosBits(p.y), normF32PosBits(p.z)};
-        if (seen.insert(key).second) ++count;
-    }
+    const auto rows = geometry::positionRows(cm.positions);
+    u32 count = 0;
+    for (u32 i = 0; i < rows.size(); ++i) count += rows[i] == i;
     return count;
 }
 
@@ -675,31 +694,20 @@ u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
     const size_t n = cm.positions.size();
     if (n == 0u) return 0u;
 
-    std::unordered_map<ExactF32PosKey, u32, ExactF32PosHash> map;
-    map.reserve(n * 2u);
-    std::vector<u32> vertToLogical(n, 0u);
+    auto vertToLogical = geometry::positionRows(cm.positions);
     outPosMm.reserve(n * 3u);
     u32 logicalCount = 0u;
-
-    for (size_t i = 0; i < n; ++i) {
-        const Vec3f& p = cm.positions[i];
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-            outAllFinite = false;
-            vertToLogical[i] = logicalCount++;
-            outPosMm.push_back(p.x * 1000.0f);
-            outPosMm.push_back(p.y * 1000.0f);
-            outPosMm.push_back(p.z * 1000.0f);
+    for (u32 i = 0; i < n; ++i) {
+        if (vertToLogical[i] != i) {
+            vertToLogical[i] = vertToLogical[vertToLogical[i]];
             continue;
         }
-        const ExactF32PosKey key{normF32PosBits(p.x), normF32PosBits(p.y), normF32PosBits(p.z)};
-        auto [it, inserted] = map.emplace(key, logicalCount);
-        if (inserted) {
-            ++logicalCount;
-            outPosMm.push_back(p.x * 1000.0f);
-            outPosMm.push_back(p.y * 1000.0f);
-            outPosMm.push_back(p.z * 1000.0f);
-        }
-        vertToLogical[i] = it->second;
+        vertToLogical[i] = logicalCount++;
+        const Vec3f& p = cm.positions[i];
+        outAllFinite &= std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+        outPosMm.push_back(p.x * 1000.0f);
+        outPosMm.push_back(p.y * 1000.0f);
+        outPosMm.push_back(p.z * 1000.0f);
     }
 
     outIndices.resize(cm.indices.size(), 0u);

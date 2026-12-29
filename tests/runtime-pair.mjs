@@ -1032,7 +1032,7 @@ async function checkStaleCore(session) {
 }
 
 async function mixedRetirement(page){
-  for(const pressure of ['metadata','ui','geometry']){
+  for(const pressure of ['metadata','ui','geometry','geometryShort']){
     const result=await page.evaluate(async pressure=>{
       const call=(n,a={})=>frameAI.call(n,a), history=action=>call('edit.history',{action});
       await call('scene.new');
@@ -1053,6 +1053,7 @@ async function mixedRetirement(page){
       const cmd=pressure==='ui'?group:pressure==='metadata'?pose(9):mesh({face:0,barycentric:[.2,.3,.5]});
       await call(cmd.name,cmd.args);
       if(pressure==='metadata')await call(cmd.name,pose(10).args);
+      globalThis.reserveHistoryFixture(pressure);
       const full=await state();
       if(pressure==='metadata')await history('undo');
       await history('undo');
@@ -1064,8 +1065,8 @@ async function mixedRetirement(page){
     const {start,full,recent,changed,last}=result;
     assert.deepEqual(start,[1,0,3,4,42.25]);
     assert.deepEqual(full,pressure==='metadata'?[2,0,3,4,10]:
-      pressure==='ui'?[1,0,4,4,42.25]:[1,0,3,5,42.25]);
-    assert.deepEqual(recent,[0,full[0],3,4,42.25]);
+      pressure==='ui'?[1,0,4,4,42.25]:[pressure==='geometry'?1:0,0,3,5,42.25]);
+    assert.deepEqual(recent,pressure==='geometryShort'?full:[0,full[0],3,4,42.25]);
     assert.equal(changed,false);
     assert.deepEqual(last,recent);
     console.log('PASS mixed retirement',pressure);
@@ -1076,12 +1077,22 @@ async function atomicInterruptions(session) {
   const context=await session.browser.newContext({serviceWorkers:'block',deviceScaleFactor:1});
   try {
     const page=await context.newPage();
-    // Only this isolated fixture has a one-step budget. Fail an allocation
-    // before the second write, after the preceding asynchronous edit settled.
-    const source=html.toString().replace('steps: [150, 300, 500][tier]', 'steps: 1')
-      .replace('const command = a.commands[index];\n          try {',
-        '$&\n            if(index===1 && globalThis.failAllocation) throw new RangeError("allocation fixture");');
-    assert.ok(source.includes('steps: 1') && source.includes('allocation fixture'));
+    // Exercise a real RAM reservation and a failed allocation after
+    // the preceding asynchronous edit has settled.
+    const source=html.toString().replace('const command = a.commands[index];\n          try {',
+        '$&\n            if(index===1 && globalThis.failAllocation) throw new RangeError("allocation fixture");')
+      .replace('const total=batch.snapshots+batch.redoBytes+FramePluginRecords.bytes();',
+        '$&\n    if(globalThis.failBudget && batch)batch.snapshots+=frameHistoryBudget.uiBytes;')
+      .replace('    function trimMetadataHistory(', `
+        globalThis.reserveHistoryFixture=pressure=>{
+          const live=pressure==='metadata'?metaUndo.slice(-2).reduce((n,a)=>n+a.metadataBytes,0):
+            frameSnapshotBytes(undoStack.slice(-1));
+          const reserve=RAM_UNDO_LIMIT-undoReservedBytes-live+Number(pressure==='geometryShort');
+          undoReservedBytes+=reserve;
+          try{trimMetadataHistory();}finally{undoReservedBytes-=reserve;}
+        };
+$&`);
+    assert.ok(source.includes('reserveHistoryFixture') && source.includes('allocation fixture') && source.includes('globalThis.failBudget'));
     await page.route('**/index.html',route=>route.fulfill({contentType:'text/html',body:source}));
     await page.goto(session.url+'/index.html');
     await ready(page);
@@ -1107,8 +1118,9 @@ async function atomicInterruptions(session) {
           result=(await call('collab.run',{session,requestId:'cancel-edit',name:'api.batch',args})).result;
         } else {
           globalThis.failAllocation=fault==='allocation';
+          globalThis.failBudget=fault==='budget';
           result=await call('api.batch',args);
-          globalThis.failAllocation=false;
+          globalThis.failAllocation=globalThis.failBudget=false;
         }
         const x=async()=>Math.round((await call('scene.inspect')).objects[0].worldMatrix[12]);
         const restored=await x();
@@ -1122,14 +1134,8 @@ async function atomicInterruptions(session) {
       else assert.match(check.result.results.at(-1).error.message,fault==='allocation'?/allocation fixture/:/budget/i);
       console.log('PASS atomic interruption',fault);
     }
-    await historyBoundary(page);
-    // A mesh edit and a group creation each use one UI slot. Test
-    // eviction from either side once the mixed entry has been admitted.
-    const two=await context.newPage();
-    await two.route('**/index.html',route=>route.fulfill({contentType:'text/html',body:source.replace('steps: 1','steps: 2')}));
-    await two.goto(session.url+'/index.html');
-    await ready(two);
-    await mixedRetirement(two);
+    await historyBoundary(page,true);
+    await mixedRetirement(page);
   } finally { await context.close(); }
 }
 
@@ -1277,6 +1283,7 @@ try {
       binary:digest(await readFile(executable)), wasm:digest(wasm), shell:digest(html),
       exports:WebAssembly.Module.exports(new WebAssembly.Module(wasm)).map(e=>e.name),
       web:await session.page.evaluate(()=>frameAI.listTools()), native:api.listTools(),
+      desktopPrograms:(await native('programs.describe')).managed,
       ungroup:{web:await explicitUngroup(web),native:await explicitUngroup(native)}
     };
     const dir=join(repoRoot,'tests/results/unified-core');

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/math.hpp"
-#include "core/types.hpp"
+#include "core/expansion_budget.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/patch_lod.hpp"
 
@@ -80,6 +80,12 @@ struct SplineSegment {
     std::optional<f64> approxAngle;
 };
 
+// Charge the cage and its staging storage (cubics or packed controls plus
+// host-side IDs). Use the same conservative footprint on wasm32 and Win64.
+inline constexpr u64 kCageSpanBytes = 256;
+static_assert(sizeof(SplineVertex) + sizeof(SplineSegment) + 3 * sizeof(u32) <= kCageSpanBytes);
+inline constexpr u32 kCageSpanCapacity = static_cast<u32>(ExpansionBudget{}.remaining / (2 * kCageSpanBytes));
+
 struct SplineSequence {
     std::string      id;
     bool             closed = false;
@@ -114,6 +120,34 @@ struct SplineCageData {
     std::vector<SplineSequence>   sequences;
     std::vector<SplineFreeHandle> freeHandles;
     std::vector<SplineCell>       sourceCells;
+
+    // Float64 local control hull before tessellation. Display-only splines
+    // shorten the handles. Surfaces use the complete Bezier control polygon.
+    struct Bounds {
+        Vec3d min{1, 0, 0}, max{};
+        bool valid() const { return min.x <= max.x; }
+        void expand(Vec3d p) {
+            min = {std::min(min.x, p.x), std::min(min.y, p.y), std::min(min.z, p.z)};
+            max = {std::max(max.x, p.x), std::max(max.y, p.y), std::max(max.z, p.z)};
+        }
+    };
+    Bounds controlBounds(Bounds* display = nullptr) const {
+        if (vertices.empty()) {
+            if (display) *display = {};
+            return {};
+        }
+        Bounds box{vertices.front().pos, vertices.front().pos};
+        for (const auto& v : vertices) box.expand(v.pos);
+        if (display) *display = box;
+        const auto end = [&](u32 id, Vec3d h) {
+            if (id >= vertices.size()) return;
+            const auto p = vertices[id].pos;
+            box.expand(p + h);
+            if (display) display->expand(p + h * (0.5 / 0.5522847498307936)); // FrameSpline.handleScale
+        };
+        for (const auto& e : segments) { end(e.a, e.ha); end(e.b, e.hb); }
+        return box;
+    }
 };
 
 // Invert the same binary factor used on import. Multiplication by
@@ -188,8 +222,16 @@ struct SplineAuthoringBlob {
 
 // Optional face-varying patchUV metadata (matching Frame's binary HASH `patchUV` record).
 struct PatchUvTable {
-    std::vector<std::vector<Vec2f>>                      byIndex;
-    std::unordered_map<std::string, std::vector<Vec2f>>  byKey;
+    std::vector<std::vector<Vec2d>> byIndex;
+    std::unordered_map<std::string, std::vector<Vec2d>> byKey;
+    Guid128 uid{};
+    u64 revision = 0;
+
+    std::span<const Vec2d> loop(size_t index, const std::string& key) const {
+        if (index < byIndex.size() && !byIndex[index].empty()) return byIndex[index];
+        if (const auto it = byKey.find(key); it != byKey.end()) return it->second;
+        return {};
+    }
 };
 
 enum class SplinePatchMode : u8 {
@@ -197,11 +239,13 @@ enum class SplinePatchMode : u8 {
     Organic = 1, // Single-pass Ferguson/Farin/Charrot-Gregory analytic-normal smooth subdivision
 };
 
+bool readSplinePatchSettings(const SplineAuthoringBlob& blob, SplinePatchMode& mode, u32& subdiv, bool& autoLod);
+
 struct RmfRibbonLayout;
 
 struct SplinePatchOptions {
     SplinePatchMode     mode        = SplinePatchMode::Cad;
-    u32                 subdiv      = 6;      // 1..256 (used directly in Organic mode, or upper cap in CAD)
+    u32                 subdiv      = 6;      // Full Organic resolution before display LOD
     f32                 lodScale    = 1.0f;   // Selected tier / full detail
     bool                fastSurface = true;
     bool                autoLod     = true;
@@ -236,8 +280,8 @@ std::vector<SplineCell> resolveSplineCells(const SplineCageData& cage);
 // Join consecutive cut spans between authored rims, retaining loose ends and holes.
 void connectSplineCellPaths(SplineCageData& cage, size_t firstEdge);
 
-// Evaluates a SplineCageData (2..5-sided Gregory/Organic patches + flat caps + analytical normals + UVs + cage edge flags)
-// directly into CanonicalMesh.
+// Evaluate the compute ribbon plan on the CPU, preserving exact rim positions,
+// source-cell IDs, triangle order, UVs and per-cell shading rows.
 bool evaluateSplinePatch(const SplineCageData& cage,
                          const SplinePatchOptions& options,
                          CanonicalMesh& outMesh,

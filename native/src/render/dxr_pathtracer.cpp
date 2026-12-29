@@ -206,7 +206,7 @@ void DxrPathTracer::shutdown() {
     ctx_ = nullptr;
 }
 
-void DxrPathTracer::freeViewport(u32 viewportId) {
+void DxrPathTracer::freeViewport(u32 viewportId, gpu::GpuTexture* takeAccumulation) {
     if (!ctx_) return;
     auto it = viewStates_.find(viewportId);
     if (it == viewStates_.end()) return;
@@ -214,6 +214,7 @@ void DxrPathTracer::freeViewport(u32 viewportId) {
     if (auto* sl = ctx_->streamline(); sl && sl->isReady()) {
         sl->freeViewportResources(viewportId);
     }
+    if (takeAccumulation) std::swap(*takeAccumulation, it->second.targets.accumHdr);
     it->second.targets.destroy(*ctx_);
     viewStates_.erase(it);
 }

@@ -352,6 +352,57 @@ export async function instanceGeneratorChildrenChecks(page){
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
 }
 
+// A placed solid must inherit actual visibility even on the compact
+// transfer path. An Instance ignores its source root's own eye flag.
+export async function placedSolidCopyChecks(page){
+  const checks=[];
+  try{
+    const states=await page.evaluate(async()=>{
+      const api=(name,args={})=>frameAI.call(name,args),edit=action=>api('edit.history',{action});
+      const create=(type,args)=>api('scene.create',{type,...args});
+      await api('scene.new');
+      const part=await create('bolt'),group=await create('group');
+      const instance=await create('instance',{params:{object:group.hash}});
+      await api('scene.update',{id:group.hash,visible:false});
+      await api('scene.select',{ids:[part.hash]});
+      await edit('clear');
+      const read=async()=>{
+        const {objects}=await api('scene.inspect');
+        const copy=objects.find(o=>o.hash!==part.hash&&o.type==='bolt');
+        const m=copy&&frameEngine.scene.meshes.find(m=>!m.replicaMatrix&&m.hashId===copy.hash);
+        const r=await api('diagnostics.replicas',{id:instance.hash});
+        const status=await edit('status');
+        return {order:objects.map(o=>o.hash),copy:copy?.hash,child:!!copy&&copy.parent===group.hash,
+          visible:m?.frameVisible,instances:r.visible,source:r.copies[0]?.source,
+          depth:[status.undoDepth,status.redoDepth]};
+      };
+      const before=await read();
+      await frameEngine.duplicateRows([part.id],group.id,'child');
+      const placed=await read();
+      await edit('undo');const undo=await read();
+      await edit('redo');const redo=await read();
+      await api('scene.update',{id:group.hash,visible:true});const shown=await read();
+      await edit('undo');const hidden=await read();
+      await edit('undo');const removed=await read();
+      await api('scene.new');
+      return {before,placed,undo,redo,shown,hidden,removed};
+    });
+    const {before,placed,undo,redo,shown,hidden,removed}=states;
+    assert.ok(placed.copy&&placed.child);
+    assert.equal(placed.visible,false);
+    assert.equal(placed.instances,1);
+    assert.equal(placed.source,placed.copy);
+    assert.deepEqual(placed.depth,[1,0]);
+    assert.deepEqual(undo,{...before,depth:[0,1]});
+    assert.deepEqual(redo,placed);
+    assert.deepEqual(shown,{...placed,visible:true,depth:[2,0]});
+    assert.deepEqual(hidden,{...placed,depth:[1,1]});
+    assert.deepEqual(removed,{...before,depth:[0,2]});
+    checks.push({name:'Placed solid, hidden parent, live Instance and both history branches',pass:true});
+    return {pass:true,checks,states};
+  }catch(error){return {pass:false,checks,error:error.stack};}
+}
+
 // Instance symmetry copy
 const {instanceSymmetryCopyChecks} = (() => {
   const _logs = [], console = createCapturedConsole(_logs);
@@ -871,6 +922,7 @@ export const replicasInstancesBrowserStages = [
   {id: "instanceFiles", run: instanceFileChecks, isolated: true},
   {id: "instanceExtrude", run: instanceExtrudeChecks},
   {id: "instanceGeneratorChildren", run: instanceGeneratorChildrenChecks},
+  {id: "placedSolidCopy", run: placedSolidCopyChecks},
   {id: "instanceSymmetryCopy", run: instanceSymmetryCopyChecks},
   {id: "symmetrySelection", run: symmetrySelectionChecks},
   {id: "replicaFeedback", run: replicaFeedbackChecks},

@@ -21,6 +21,8 @@ struct AuthorEnvelope;
 struct AuthorRecord;
 }
 
+namespace frame::editor::reply { struct Data; }
+
 namespace frame::editor::author {
 
 using StringMap = std::vector<std::pair<std::string, std::string>>;
@@ -29,16 +31,6 @@ const std::string* findStringMap(const StringMap& sortedMap, std::string_view ke
 
 // Authoritative FrameAuthorData contract constants shared by Windows DX12 and
 // WebAssembly PWA (zero Win32/DX12/exception/RTTI headers).
-using author_rules::kMaxAuthorBytes;
-inline constexpr size_t kMaxAuthorStringUtf16 = 1048576u;
-inline constexpr size_t kMaxAuthorKeyUtf16    = 256u;
-inline constexpr size_t kMaxAuthorRecords     = 512u;
-inline constexpr size_t kMaxAuthorRetired     = 4096u;
-inline constexpr size_t kMaxAuthorRefs        = 256u;
-inline constexpr size_t kMaxAuthorDepth       = 24u;
-inline constexpr size_t kMaxAuthorItems       = 100000u;
-inline constexpr size_t kMaxAuthorNameUtf16   = 256u;
-inline constexpr size_t kMaxAuthorFormatUtf16 = 128u;
 inline constexpr i64    kMaxSafeInt           = 9007199254740991ll;
 
 enum class AuthorStatus : u32 {
@@ -53,7 +45,8 @@ const char* statusErrorCode(AuthorStatus status);
 
 using unicode::appendJsonEscaped;
 // Author data follows JSON.stringify. A live Scene Control call preserves -0.
-bool appendFrameValueJson(const hash::FrameValue& value, std::string& out, bool preserveNegativeZero = false);
+bool appendFrameValueJson(const hash::FrameValue& value, std::string& out, bool preserveNegativeZero = false,
+                          const reply::Data* data = nullptr);
 
 // Semantic FrameValue equality: treats Int and Double safe-integer representations
 // as equal (e.g. Web wire Int(0) vs JSON Double(0.0), -0.0 == 0.0) and compares
@@ -62,10 +55,7 @@ bool sameFrameValue(const hash::FrameValue& a, const hash::FrameValue& b);
 bool sameEncodedFrameValue(std::span<const u8> a, std::span<const u8> b);
 
 // Canonical validators matching FrameAuthorData.{json,reference,record,envelope}.
-struct AuthorUsage {
-    size_t items, textBytes, encodedBytes;
-};
-bool validateAuthorJsonValue(const hash::FrameValue& value, std::string& outError, AuthorUsage* usage = nullptr);
+bool validateAuthorJsonValue(const hash::FrameValue& value, std::string& outError);
 bool validateAuthorReference(const hash::FrameValue& ref, std::string& outError);
 bool validateAuthorRecord(const hash::FrameValue& rec, std::string& outError);
 bool validateAuthorEnvelope(const hash::FrameValue& env, std::string& outError);
@@ -107,7 +97,7 @@ AuthorStatus mergeAuthorEnvelopes(hash::FrameValue* current,
                                   bool& outHasEnvelope,
                                   hash::FrameValue& out,
                                   std::string& outError,
-                                  u32& replayLimit, bool nativeHash = false);
+                                  bool nativeHash = false);
 bool computeAuthorClosure(const hash::FrameValue& root,
                           std::span<const hash::FrameValue> objectEnvelopes,
                           bool& outHasClosure,
@@ -145,10 +135,8 @@ private:
 AuthorEnvelope authorEnvelopeFromValue(const hash::FrameValue& value);
 hash::FrameValue authorEnvelopeValue(const AuthorEnvelope& envelope);
 AuthorStatus validateAuthorCapacity(const AuthorEnvelope& envelope, std::string& error);
-// The caller supplies the tightest retained Undo constraint. On success the
-// limit belongs to this step alone, so eviction releases exactly that bound.
 AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, const AuthorEnvelope& after,
-                                       std::string& error, u32& replayLimit);
+                                       std::string& error);
 void exchangeAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope& snapshot);
 void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope snapshot);
 // Added owners have fresh GUIDs. A replacement includes the owner's entire reservation set.
@@ -159,7 +147,6 @@ struct AuthorReplacePlan {
     AuthorStatus     status = AuthorStatus::Ok;
     std::string      error;
     bool             changed = false;
-    u32              replayLimit = kInvalidU32;
     hash::FrameValue nextEnvelope{};
 };
 
@@ -168,8 +155,7 @@ AuthorReplacePlan planAuthorReplace(const hash::FrameValue& previousEnvelope,
                                     std::string_view currentEpoch,
                                     std::string_view expectedEpoch,
                                     u64 expectedRevision,
-                                    hash::FrameValue incomingRecords,
-                                    u32 replayLimit = kInvalidU32);
+                                    hash::FrameValue incomingRecords);
 
 // The empty result asks the host for a live field descriptor. All other
 // results are static strings and apply equally to desktop and WASM callers.

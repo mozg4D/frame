@@ -228,7 +228,7 @@ static void testAuthorTransfer() {
         AuthorEnvelope base{}, incoming{};
         base.records.emplace(first, record(first, "Resident"));
         HistoryEntry older;
-        scene.publishAuthorChange(&older, {}, std::move(base), 2);
+        scene.publishAuthorChange(&older, {}, std::move(base));
         scene.commitHistory(std::move(older));
         constexpr size_t payloadBytes = 65536;
         auto& item = incoming.records.emplace(second, record(second, "Incoming")).first->second;
@@ -239,19 +239,18 @@ static void testAuthorTransfer() {
         HistoryEntry history;
         plan.publishRoot(scene, interactive ? &history : nullptr);
         const auto* live = scene.authorData().find({});
-        CHECK(live && live->records.size() == 2 && scene.authorReplayLimit({}) == 2,
-              "G15 both publication modes retain the active replay limit");
+        CHECK(live && live->records.size() == 2,
+              "G15 both publication modes retain the old and incoming records");
         AuthorTransfer extra;
         const auto excess = extra.prepare(scene, input);
-        CHECK(excess.code && std::string_view(excess.code) == "LIMIT_EXCEEDED",
-              "G15 the prior replay limit blocks a third identity after publication");
+        CHECK(!excess.code,
+              "G15 a later transfer can plan another fresh identity");
         if (!interactive) {
             CHECK(scene.undoDepth() == 1 && history.ops.empty(), "G15 silent author transfer adds no inverse");
             continue;
         }
         const auto* op = history.ops.size() == 1 ? std::get_if<HistoryAuthorOp>(&history.ops.front()) : nullptr;
-        CHECK(op && op->hadEnvelope && op->alternate.records.size() == 1 && op->alternate.records.contains(first) &&
-              op->inverseLimit > scene.authorReplayLimit({}),
+        CHECK(op && op->hadEnvelope && op->alternate.records.size() == 1 && op->alternate.records.contains(first),
               "G15 only the displaced root belongs to transfer history");
         scene.commitHistory(std::move(history));
         const auto applied = scene.historyBytes();
@@ -354,18 +353,17 @@ static void testAuthorTransfer() {
                 const auto order = dst.orderedGuids();
                 CHECK(dst.undo() && dst.count() == 0 && store.reservedOwners() == 4096 &&
                       store.reservedIds() == 4096, "G15 Undo retains every object and root reservation");
-                const auto generation = store.globalCasGeneration();
-                CHECK(!apply(dst, meshes, error) && error.code && std::string_view(error.code) == "LIMIT_EXCEEDED" &&
-                      store.globalCasGeneration() == generation && dst.count() == 0 && dst.redoDepth() == 1,
-                      "G15 a repeated transfer cannot steal a pending Redo namespace");
                 CHECK(dst.redo() && dst.orderedGuids() == order && store.reservedIds() == 4096,
                       "G15 Redo revives the original namespaces without another charge");
+                CHECK(dst.undo() && apply(dst, meshes, error) && !error.code && dst.count() == 2 &&
+                      !dst.redoDepth() && store.reservedOwners() > 4096 && store.hasReservations(child),
+                      "G15 a fresh transfer after Undo preserves the previous namespaces");
             }
-            struct Case { u32 live, retired; bool ok; };
-            for (const auto test : {Case{511 - count, 0, true}, Case{512 - count, 0, true},
-                                    Case{513 - count, 0, false}, Case{512, 0, false},
-                                    Case{1, 4096 - count, true}, Case{1, 4097 - count, false},
-                                    Case{1, 4096, false}}) {
+            struct Case { u32 live, retired; };
+            for (const auto test : {Case{511 - count, 0}, Case{512 - count, 0},
+                                    Case{513 - count, 0}, Case{1025, 0},
+                                    Case{1, 4096 - count}, Case{1, 4097 - count},
+                                    Case{1, 6144}}) {
                 SceneStore dst;
                 std::vector<CanonicalMesh> meshes;
                 dst.setCanonicalMeshesRef(&meshes);
@@ -379,26 +377,10 @@ static void testAuthorTransfer() {
                 CHECK(dst.setNameWithUndo(existing, "Pending redo") && dst.undo(), "G15 create pending Redo");
                 const auto order = dst.orderedGuids();
                 const auto selected = dst.captureSelection();
-                const auto generation = dst.authorData().globalCasGeneration();
-                const auto bytes = dst.historyBytes();
-                const auto materials = dst.materials().size();
                 AuthorTransferError error;
                 const bool ok = apply(dst, meshes, error);
-                CHECK(test.ok ? !error.code : error.code && std::string_view(error.code) == "LIMIT_EXCEEDED",
-                      "G15 transfer reports typed capacity failure");
-                CHECK(ok == test.ok, paste ? "G15-03 Paste admission" : "G15-04 Merge admission");
+                CHECK(ok && !error.code && !dst.redoDepth(), paste ? "G15-03 Paste admission" : "G15-04 Merge admission");
                 const auto* after = dst.authorData().find({});
-                if (!test.ok) {
-                    CHECK(after && after->revision == before.revision && after->records.size() == before.records.size() &&
-                          after->retired == before.retired && dst.authorData().globalCasGeneration() == generation &&
-                          dst.orderedGuids() == order && dst.captureSelection().ordered == selected.ordered &&
-                          dst.captureSelection().primary == selected.primary && dst.materials().size() == materials &&
-                          dst.historyBytes() == bytes && dst.undoDepth() == 0 && dst.redoDepth() == 1,
-                          "G15 refusal preserves scene, root CAS, selection and pending history");
-                    CHECK(dst.redo() && dst.names()[dst.toDense(existing)] == "Pending redo" && dst.undo(),
-                          "G15 rejected transfer leaves replay usable");
-                    continue;
-                }
                 if (!ok || !after) continue;
                 std::string a, b;
                 for (const auto& [key, r] : after->records) {

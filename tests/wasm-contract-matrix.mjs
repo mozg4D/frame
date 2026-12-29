@@ -101,6 +101,44 @@ export async function wasmContractMatrix() {
       assert.equal(call(...args),0);
   });
 
+  await check('Directional projection validates its scratch row and preserves signed intervals',()=>{
+    const call=api.exports.frame_wasm_clearance_projection_v1,p=api.exports.frame_wasm_alloc(128);
+    try{
+      const row=new Float64Array(api.memory.buffer,p,16);
+      row.set([0,0,-Number.MIN_VALUE]);
+      for(const ptr of [0,p+1,api.memory.buffer.byteLength-120])assert.equal(call(ptr,3),0);
+      assert.equal(call(p,2),0);
+      assert.equal(call(p,3),16);
+      assert.deepEqual([row[0],row[4],row[8]],[0,0,-1]);
+      for(const axis of [[0,0,0],[NaN,1,0],[1,Infinity,1]]){
+        row.set(axis);const before=row.slice();
+        assert.equal(call(p,3),0);assert.deepEqual(row,before);
+      }
+      for(const [bounds,expected] of [
+        [[1,1,0,2],[-1,-1,0,-.001,1]],[[2,4,0,2],[-4,0,0,-.004,0]],[[1,4,2,6],[-2,-5,2,-.002,1]]
+      ]){
+        row.set(bounds);assert.equal(call(p,4),9);
+        assert.deepEqual(Array.from(row.subarray(0,9)),[...bounds,...expected]);
+      }
+    }finally{api.exports.frame_wasm_free(p);}
+  });
+
+  await check('Projection copies retain translated extremes and distinct Float64 rows',()=>{
+    const call=api.exports.frame_wasm_clearance_copies_v1,p=api.exports.frame_wasm_alloc(280);
+    try{
+      const d=new Float64Array(api.memory.buffer,p,35),u=new Uint32Array(api.memory.buffer,p,70);
+      const x=1+Number.EPSILON,z=1e12;
+      const inputs=[[1,z,-1],[2,5,-1],[1,z+1,0],[2,5,1],[1,z-1,2],[x,z,4],[x,z,5]];
+      inputs.forEach(([a,t,prev],i)=>{d.set([a,0,0,t],5*i);u[10*i+8]=prev;});
+      for(const [ptr,n] of [[0,7],[p+1,1],[p,0],[p,0xffffffff],[api.memory.buffer.byteLength-32,1]])
+        assert.equal(call(ptr,n),0);
+      u[68]=6;const before=u.slice();
+      assert.equal(call(p,7),0);assert.deepEqual(u,before);
+      u[68]=5;assert.equal(call(p,7),1);
+      assert.deepEqual(inputs.map((_,i)=>u[10*i+9]),[0,1,1,0,1,1,0]);
+    }finally{api.exports.frame_wasm_free(p);}
+  });
+
   await check('Patch control rows reject invalid spans before writing and respect capacity',()=>{
     const {frame_wasm_fast_patch_jobs_v1:jobs,frame_wasm_fast_patch_origin_v1:origin,
       frame_wasm_fast_patch_edge_v1:edge}=api.exports;
@@ -129,6 +167,27 @@ export async function wasmContractMatrix() {
       assert.equal(origin(p),0);
       assert.equal(edge(p,10,1,1,out,16),0);
       assert.deepEqual(words.slice(32),untouched);
+      // Expanding knots in the output buffer must preserve rows not yet read.
+      controls[1]=0;
+      const rows=new Float64Array(api.memory.buffer,out,24);
+      for(const mode of [3,4]){
+        rows.set([0,.25,1]);
+        assert.equal(edge(p,10,mode,2,out,24),3);
+        assert.deepEqual(Array.from(rows),[
+          0,0,0,0,0,0,0,0, .25,.25,.78125,0,0,5.625,0,0, 1,1,5,0,0,0,0,0]);
+        for(const mid of [0,1,NaN]){
+          rows.set([0,mid,1]);
+          const prior=rows.slice();
+          assert.equal(edge(p,10,mode,2,out,24),0);
+          assert.deepEqual(rows,prior);
+        }
+      }
+      // Count fields cannot reserve storage beyond the packet, including
+      // optional rows whose flags are read from the same FPP1 header.
+      for(const [flags,slot,len] of [[0,3,48],[0,4,48],[0,5,48],[0,6,48],[4,7,48],[16,16,80]]){
+        words.fill(0);words[0]=0x31505046;words[1]=flags;words[slot]=0xffffffff;
+        assert.equal(api.exports.frame_wasm_fast_patch_subdiv_key(p,len),0);
+      }
     }finally{api.exports.frame_wasm_free(raw);}
   });
 
@@ -401,17 +460,17 @@ export async function wasmContractMatrix() {
     equalBytes(write(rows),bytes,'valid retry after malformed suffix');
   });
 
-  await check('History step and byte pressure preserve complete transaction suffixes',async()=>{
+  await check('History byte pressure preserves complete transaction suffixes',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     for(const [args,cut] of [
-      [[2,3,2,3,3,1024,1024],0],[[2,3,2,3,3,1025,1024],null],
-      [[5,5,2,1,5,1025,1024],1],[[2,5,2,3,5,1025,1024],-1],
-      [[7,8,1,2,5,8,1024],2],[[5,8,2,1,5,8,1024],-3],
-      [[5,3,6,2,7,8,1024],null],[[5,8,1,7,5,8,1024],null],
-      [[0,0,0,0,500,2**40+1,2**40],null],[[1,0,0,0,500,2**40+1,2**40],1]
+      [[2,3,2,3,1024,1024],0],[[2,3,2,3,1025,1024],null],
+      [[5,5,2,1,1025,1024],1],[[2,5,2,3,1025,1024],-1],
+      [[70000,8,1,2,8,1024],0],[[5,80000,2,1,8,1024],0],
+      [[5,3,6,2,8,1024],null],[[5,8,1,9,8,1024],null],
+      [[0,0,0,0,2**40+1,2**40],null],[[1,0,0,0,2**40+1,2**40],1]
     ])assert.equal(core.historyCut(...args),cut);
     for(const n of [NaN,Infinity,-1,1.5,2**53])
-      assert.equal(api.exports.frame_wasm_history_cut_v1(1,0,0,0,1,n,1),-2147483648);
+      assert.equal(api.exports.frame_wasm_history_cut_v2(1,0,0,0,n,1),-2147483648);
   });
 
   await check('One journal owns staging, order, transfer identity and cancellation across all resource layouts', async () => {
@@ -460,11 +519,13 @@ export async function wasmContractMatrix() {
       }
     }
     assert.equal(cases,4374);
+    j.begin(100001);
+    assert.equal(j.commit(),0);
     for(const id of [-1,NaN,Infinity,1.5,2**53]){
       assert.equal(raw(13,id,1),-1);
       assert.equal(raw(12,id,0),-1);
     }
-    for(const args of [[0,0,2],[6,0,0],[6,1001,0],[7,0,0],[8,0,0],[9,0,0],[11,2**32,1],[12,0,1],[13,0,0],[99,0,0]])
+    for(const args of [[0,0,2],[6,0,0],[6,2**32,0],[7,0,0],[8,0,0],[9,0,0],[11,2**32,1],[12,0,1],[13,0,0],[99,0,0]])
       assert.equal(raw(...args),-1);
     j.clear();
     const old=j.record('UI');
@@ -501,6 +562,18 @@ export async function wasmContractMatrix() {
     assert.equal(j.keepRedo(),2);
     assert.equal(j.retire(false,keys[1]),keys[0]);
     assert.deepEqual(status(),[1,0,'Position','']);
+    const before=j.plan(true).serial;
+    j.begin(503);
+    const ids=Array.from({length:503},(_,i)=>j.record(i%2?'UI':'Transform'));
+    assert.equal(j.commit(),503);
+    assert.equal(j.status().undoDepth,2);
+    assert.equal(j.retire(true,before),before);
+    assert.equal(j.status().undoDepth,1);
+    assert.equal(j.plan(true).length,503);
+    j.complete(true,ids[0]);
+    assert.equal(j.status().redoDepth,1);
+    assert.equal(j.plan(false).length,503);
+    assert.equal(j.retire(false,ids.at(-1)),ids[0]);
     j.clear();
   });
 
@@ -551,15 +624,17 @@ export async function wasmContractMatrix() {
     assert.deepEqual([...rows].filter((_,i)=>i%4===3),[1,0,0]);
     assert.equal(source.slice(rows[1],rows[2]),id);
     assert.deepEqual([...core.documentation(1,source,'\udfff')],[0,source.length-1]);
-    assert.deepEqual([...core.documentation(1,'aba'.repeat(5000),'baaba')].slice(0,4),[1,1,7,13]);
+    assert.deepEqual([...core.documentation(1,'aba'.repeat(5000),'baaba')].slice(0,4),[0,1,7,13]);
     assert.equal(core.documentation(0,'\ud800x','Q',0,1,1)[0],0);
     assert.equal(core.documentation(0,'\ud800x','\ud800',0,1,1)[0],1);
     assert.equal(core.documentation(0,'\ud800\udc00','\ud800',0,1,1)[0],2);
-    assert.equal(core.documentation(0,'ab','b',1,2,1048576)[0],3);
+    assert.equal(core.documentation(0,'ab','b',1,2,1048576)[0],1);
+    assert.equal(core.documentation(0,'ab','b',1,2,0xffffffff)[0],3);
     const prefix=core.documentation(3,source,'',1);
     assert.deepEqual([...prefix.subarray(1+prefix[0])],[source.indexOf(id)]);
-    assert.throws(()=>core.documentation(3,source,'',1048576));
-    for (const args of [[4,0,0],[0,1,2],[2,8,1048577],[3,0xfffffff8,6]])
+    assert.deepEqual(core.documentation(3,source,'',1048576),prefix);
+    assert.throws(()=>core.documentation(3,source,'',0xfffffffe));
+    for (const args of [[4,0,0],[0,1,2],[2,8,0x80000000],[3,0xfffffff8,6]])
       assert.equal(api.exports.frame_wasm_doc_v1(...args,0,0,0,0),0);
   });
 
@@ -613,6 +688,8 @@ export async function wasmContractMatrix() {
     const owners=Array(30000).fill('o');
     assert(plan('scene.select',{ids:owners}));
     owners[2048]='😀'.repeat(2049);
+    assert(plan('scene.select',{ids:owners}));
+    owners[2048]=true;
     invalid('scene.select',{ids:owners});
     const check=api.exports.frame_wasm_command_validate_v1;
     for(const [id,offset,n,mode] of [[1,0,0,0],[0,0,3,0],[2,memory-4,3,0],[9,4,0xffffffff,0]])
@@ -654,8 +731,12 @@ export async function wasmContractMatrix() {
 
   await check('Command admission, stale completions and journal acknowledgments', async () => {
     const core=await loadActualBrowserFrameWasmCore();
-    for(const [op,count,flags] of [[0,1,0],[1,0,0],[1,2,0],[2,1001,0],[2,1,3],[1,1,4],[2,1,8]])
+    for(const [op,count,flags] of [[0,1,0],[1,0,0],[1,2,0],[2,0,0],[2,1,3],[1,1,4],[2,1,8]])
       assert.equal(api.exports.frame_wasm_command_open_v1(op,count,flags),0);
+    const many=core.openCommand(2,65539,false,true,false);
+    assert.ok(many);
+    for(let i=0;i<65539;i++)assert.equal(core.commandStep(many,i!==65537),i===65538?2:1);
+    assert.deepEqual(core.closeCommand(many),{completed:65538,failedIndex:65537});
     const inspection=core.openCommand(9,1,false,false,true);
     assert.ok(inspection);
     assert.equal(core.openCommand(9,1,false,false,true),0);
@@ -698,18 +779,17 @@ export async function wasmContractMatrix() {
       [[0,'api.batch']],[[0,'scene.file.wait']],[[0,'scene.new']]])
       assert.ok(core.checkBatch(tokens,true));
     assert.equal(core.checkBatch([[0,'scene.new']],false),null);
-    const key='K'.repeat(4096), name=[2,key+'.\u03bb'], number=[2,'998'], early=[2,'0.name'];
-    const edge=[...Array(999).fill(create),[1,key],lift,name,early,number];
+    const key='K'.repeat(65540), name=[2,key+'.\u03bb'], number=[2,'65537'], early=[2,'0.name'];
+    const edge=[...Array(65538).fill(create),[1,key],lift,name,early,number];
     assert.equal(core.checkBatch(edge,true),null);
-    assert.deepEqual([name,number,early].map(t=>[t[2]&65535,t[2]>>>16]),[[998,4096],[998,3],[0,1]]);
-    assert.ok(core.checkBatch([...edge,lift],true));
+    assert.deepEqual([name,number,early].map(t=>t.slice(2)),[[65537,65540],[65537,5],[0,1]]);
     const repeated=[2,'0'];
     assert.equal(core.checkBatch([create,lift,repeated,repeated],true),null);
-    assert.equal(repeated[2],65536);
+    assert.deepEqual(repeated.slice(2),[0,1]);
     for(const ref of ['.name','0x0','+0','-0','00','4294967296','0.','nope.hash'])
       assert.ok(core.checkBatch([create,lift,[2,ref]],true));
-    assert.ok(core.checkBatch([create,[1,key+'x']],true));
-    const check=api.exports.frame_wasm_batch_plan_v2, end=api.memory.buffer.byteLength;
+    assert.ok(core.checkBatch([create,[1,key+'!']],true));
+    const check=api.exports.frame_wasm_batch_plan_v3, end=api.memory.buffer.byteLength;
     for (const [ptr,size] of [[0,0],[0,5],[end-1,5],[end-8,0xffffffff]]) assert.ok(check(ptr,size,0));
     const p=api.exports.frame_wasm_alloc(8);
     try {
@@ -717,6 +797,80 @@ export async function wasmContractMatrix() {
       assert.ok(check(p,8,0));
       assert.ok(check(p,3,0));
     } finally {api.exports.frame_wasm_free(p);}
+  });
+
+  await check('Mesh incidence keeps authored winding warnings and uses physical folds',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const p=[-1,0,0, 1,0,0, -1,1,0, 1,-1,0, -1,-0,0, 0,0,1],ix=[0,1,2,4,1,3];
+    const flat=core.meshTopology(p,ix,44);
+    assert.equal(flat.uniqueVertices,5);assert.equal(flat.orientationWarnings,1);
+    assert.equal(flat.maxAngle,0);assert.deepEqual(flat.creases,[]);
+    assert.deepEqual(core.meshTopology(p,ix,null,[1,4]).creases,[{vertices:[0,1],faces:[0,1],angle:0}]);
+    const triple=core.meshTopology(p,[...ix,1,4,5],44);
+    assert.deepEqual(triple.nonmanifold,[[0,1]]);assert.equal(triple.edges,7);
+    assert.deepEqual(core.meshTopology(p,[1,4,0],44).degenerate,[0]);
+    assert.throws(()=>core.meshTopology(p,[0,1,6],44));
+    const topology=api.exports.frame_wasm_mesh_topology_v1,end=api.memory.buffer.byteLength;
+    for(const ptr of [0,end-4,end-1])assert.equal(topology(ptr,3,3,0,44,0),0);
+    assert.equal(topology(4,0xffffffff,3,0,44,0),0);
+  });
+
+  await check('Display bounds use full precision placements and shared point spans',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const points=Float32Array.of(1,2,3, -2,4,5),x=1e9+.125;
+    const matrix=[0,1,0,0, -1,0,0,0, 0,0,-2,0, x,12,-3,1];
+    const second=matrix.slice();second[12]+=9;second[13]-=3;
+    const result=core.measureDisplays([{points,matrix},{points,matrix:second}]);
+    assert.deepEqual(Array.from(result.min),[x-4,7,-13]);
+    assert.deepEqual(Array.from(result.max),[x+7,13,-9]);
+    const end=api.memory.buffer.byteLength,measure=api.exports.frame_wasm_measure_points_v1;
+    for(const ptr of [0,end-136,end-1])assert.equal(measure(ptr,1,2),0);
+    assert.equal(measure(8,0xffffffff,0xffffffff),0);
+  });
+
+  await check('Objects reveal and CAD source paths keep deep authored chains',async()=>{
+    const core=await loadActualBrowserFrameWasmCore(),none=0xffffffff;
+    const nodes=Array.from({length:65540},(_,i)=>({id:i,parent:i?i-1:null,folded:true}));
+    const selected=nodes.at(-1);
+    assert.equal(core.browserRows(nodes,id=>id,null).rows.length,1);
+    const {rows,opened}=core.browserRows(nodes,id=>id,new Set([selected.id]));
+    assert.ok(opened&&nodes.every(n=>n.folded===(n===selected)));
+    assert.equal(rows.at(-1).depth,selected.id);
+    assert.equal(rows.at(-1).n,selected);
+    const project=flag=>core.visibility(nodes,id=>id,n=>n===nodes[0]?flag:3);
+    assert.equal(project(11).at(-1),26);
+    assert.equal(project(10).at(-1),10);
+    assert.equal(project(9).at(-1),8);
+    assert.equal(project(13).at(-1),24);
+    assert.equal(project(13)[0],8);
+    assert.throws(()=>core.visibility([{parent:1},{parent:0}],id=>id,()=>11),/hierarchy/);
+    assert.equal(core.revealRow(10,100,40,16),10);
+    assert.equal(core.revealRow(400,100,40,16),40);
+    assert.equal(core.revealRow(10,100,400,16),316);
+    const rootApi=api.exports.frame_wasm_selection_roots_v1;
+    const depth=65540,request=new Set([depth+1,depth+2,1,depth+3,depth]);
+    const parents=i=>i===depth+2||i===depth+3?null:i-1;
+    assert.deepEqual(core.selectionRoots(request,i=>i?parents(i):null),[depth+2,1,depth+3]);
+    assert.deepEqual(core.selectionRoots(new Set([0,2]),i=>i===0?1:i===1?0:null),[2]);
+    assert.equal(rootApi(0,1,1)>>>0,none);
+    assert.equal(rootApi(4,1,2)>>>0,none);
+    assert.equal(rootApi(4,0xffffffff,1)>>>0,none);
+    assert.equal(rootApi(api.memory.buffer.byteLength-8,1,1)>>>0,none);
+    const direct={type:'spline'},chain=[direct];
+    for(let i=0;i<512;i++)chain.push({type:'instance',params:{object:i}});
+    const resolve=()=>core.profilePaths([chain.at(-1)],false,o=>o===direct,i=>chain[i],()=>[]);
+    assert.deepEqual(resolve(),[{node:direct,instances:chain.slice(1).reverse()}]);
+    chain[1].params.object=chain.length-1;
+    assert.throws(resolve,/cycle/);
+    const end=api.memory.buffer.byteLength,rowsApi=api.exports.frame_wasm_browser_rows_v1;
+    for(const p of [0,end-24,end-3])assert.equal(rowsApi(p,1)>>>0,none);
+    for(const p of [0,end-16,end-3])assert.equal(api.exports.frame_wasm_properties_v1(p,1),0);
+    const a={type:'render',name:'a',enabled:true},b={type:'render',name:'b',enabled:false};
+    assert.deepEqual(core.propertyChanges([[a,{name:'a',enabled:true}],[b,{enabled:true}]]),
+      [[a,{enabled:false}],[b,{enabled:true}]]);
+    assert.deepEqual(core.propertyChanges([[a,{name:'a',enabled:true}]]),[]);
+    const path=api.exports.frame_wasm_profile_paths_v1;
+    for(const p of [0,end-8,end-3])assert.equal(path(p,1,0,1,0),0);
   });
 
   await check('Replica proposals use bounded caller scratch and follow every adopted source',async()=>{
@@ -949,6 +1103,14 @@ export async function wasmContractMatrix() {
     p.x=2**54;
     a.parent='B';
     a.x=-42;
+    const adopt=(dest,cut=false)=>core.editHierarchy(4,['B','A'],lookup,null,read,dest,cut);
+    const adopted=adopt(p);
+    assert.deepEqual(adopted.map(w=>w.node?.id),[undefined,'A','B']);
+    assert.deepEqual(adopted.map(w=>w.local[9]),[0,.25,42.25],'Both explicit inputs keep their own offsets below a distant parent');
+    assert.equal(adopt(a),null,'A generator cannot be placed under an input');
+    p.x=32;
+    assert.deepEqual(adopt(p,true).map(w=>w.local[9]),[0,32.25,74.25],'Cloner cuts inheritance for all inputs');
+    p.x=2**54;
     const promote=edit(1,['B']);
     assert.equal(promote[1].node,a);
     assert.equal(promote[1].parent,p);
@@ -1504,14 +1666,14 @@ export async function wasmContractMatrix() {
       previous:{version:1, revision:2, records:[], retired:[r3]}, allocated:[r3], currentEpoch:'ep1', expectedEpoch:'ep1', expectedRevision:2, records:[{...rec2, id:r3}],
     })));
     assert.equal(retiredRe.code, 'CONFLICT');
-    // G5-03: mode=2 validateAuthorRecord runs validateAuthorJsonValue (NaN, __proto__, depth > 24).
+    // G5-03 rejects NaN and prototype keys and keeps deep opaque values.
     const badOpaqueNan = {id:r1, revision:0, name:'Nan', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:Number.NaN}};
     assert.notEqual(invoke('authorValidate', 2, fvEnc(badOpaqueNan)), '');
     const protoObj = Object.defineProperty({}, '__proto__', {value:1, enumerable:true});
     const badProto = {id:r1, revision:0, name:'Proto', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:protoObj}};
     assert.notEqual(invoke('authorValidate', 2, fvEnc(badProto)), '');
     let deep = 0; for (let i = 0; i < 26; i++) deep = {a: deep};
-    assert.notEqual(invoke('authorValidate', 2, fvEnc({id:r1, revision:0, name:'Deep', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:deep}})), '');
+    assert.equal(invoke('authorValidate', 2, fvEnc({id:r1, revision:0, name:'Deep', kind:'opaque', refs:[], payload:{format:'test.fmt', version:1, data:deep}})), '');
     // G5-04: authorPlanReplace strictly rejects invalid expectedRevision without silent coercion.
     for (const badRev of [-1, Number.NaN, 1.5, 'bad', null, false]) {
       const r = fvDec(invoke('authorPlanReplace', fvEnc({

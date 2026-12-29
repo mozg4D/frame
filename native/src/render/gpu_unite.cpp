@@ -1,6 +1,7 @@
 #include "render/gpu_unite.hpp"
 
 #include "geometry/unite_kernel.hpp"
+#include "geometry/patch_lod.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -517,28 +518,39 @@ bool Dx12UniteEvaluator::rasterizeVolume(unite_kernel::Volume* volume,
     constexpr u32 kHalo  = 2u;
     constexpr u32 kExtra = 2u * kHalo + 1u;
 
-    const u64 slabBudgetBytes = std::min<u64>(108ull * 1024ull * 1024ull, kMaxStorageCap);
-    const i64 rawBudgetDepth = static_cast<i64>(slabBudgetBytes / std::max<u64>(plane * 12ull, 1ull)) - static_cast<i64>(kExtra);
-    const u32 budgetDepth = static_cast<u32>(std::max<i64>(1, rawBudgetDepth));
-    const u32 maxDepth = std::min<u32>(nz - 1u, budgetDepth >= 8u ? 8u * (budgetDepth / 8u) : budgetDepth);
+    const auto limits = patch_lod::resources();
+    const auto [maxDepth, maxHermiteRecords] = unite_kernel::slab_layout(
+        nx, ny, nz, static_cast<u32>(std::min<u64>(UINT32_MAX, limits.binding)));
+    if (!maxDepth) return false;
     const u64 capacity = plane * static_cast<u64>(maxDepth + kExtra);
-    if (capacity * 12ull > kMaxStorageCap) return false;
-
     const u64 maxRays = std::max<u64>(plane, static_cast<u64>(std::max(nx, ny)) * static_cast<u64>(maxDepth + kExtra));
-    const u32 maxHermiteRecords = static_cast<u32>(std::min<u64>(
-        kMaxStorageCap / 12ull,
-        std::max<u64>(262144ull, std::min<u64>(1048576ull, plane * 3ull))));
-
     const u32 chunkFacesMax = static_cast<u32>(kMaxStorageCap / 36ull);
-    u32 maxChunkCount = 1u;
+    u32 maxChunkCount = 1;
+    u64 clears = 0, chunks = 0;
     for (const auto& r : ranges) {
-        if (r.count > 0u) maxChunkCount = std::max(maxChunkCount, std::min(r.count, chunkFacesMax));
+        if (!r.count) continue;
+        maxChunkCount = std::max(maxChunkCount, std::min(r.count, chunkFacesMax));
+        clears += 7; // state, plus events and ray ranges on three axes
+        chunks += 1 + (r.count - 1) / chunkFacesMax;
     }
+    if (clears > kCpuClearCap || clears + chunks * 30 > kGpuHeapCap || chunks * 3 * 256 > kCbvRingBytes) return false;
 
     const u64 bytesPerSlab = 4ull * ((capacity + 1ull) / 2ull);
     const u64 tasksBytes   = 20ull + 4ull * static_cast<u64>(maxChunkCount);
 
-    ensureGpuBuffer(triBuf_,          static_cast<u64>(maxChunkCount) * 36ull, D3D12_RESOURCE_FLAG_NONE, L"UniteTriangles");
+    const u64 triTotalBytes = static_cast<u64>(triangles.size()) * sizeof(f32);
+    const u64 uploadBytes = std::min(triTotalBytes, kMaxStorageCap);
+    const u64 hermiteBytes = static_cast<u64>(maxHermiteRecords) * 12;
+    auto growth = [](const gpu::GpuBuffer& b, u64 bytes) -> u64 {
+        return b.valid() && b.sizeBytes >= bytes ? 0 : alignUp(bytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    };
+    const u64 device = growth(triBuf_, triTotalBytes) + growth(eventsBuf_, capacity * 12) + growth(stateBuf_, capacity * 4) +
+                       growth(tasksBuf_, tasksBytes) + growth(taskIndirectBuf_, 256) + growth(packedBuf_, bytesPerSlab) +
+                       growth(hermiteOutBuf_, hermiteBytes) + growth(hermiteHeadBuf_, 256) + growth(rayRangesBuf_, maxRays * 12);
+    const u64 host = growth(uploadBuf_, uploadBytes + 256) + growth(readbackBuf_, bytesPerSlab) +
+                     growth(hermiteReadbackBuf_, hermiteBytes) + growth(smallReadbackBuf_, 256);
+    if (device > limits.device || host > limits.host) return false;
+    ensureGpuBuffer(triBuf_,          triTotalBytes, D3D12_RESOURCE_FLAG_NONE, L"UniteTriangles");
     ensureGpuBuffer(eventsBuf_,       capacity * 12ull,                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"UniteEvents");
     ensureGpuBuffer(stateBuf_,        capacity * 4ull,                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"UniteState");
     ensureGpuBuffer(tasksBuf_,        tasksBytes,                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"UniteTasks");
@@ -548,10 +560,7 @@ bool Dx12UniteEvaluator::rasterizeVolume(unite_kernel::Volume* volume,
     ensureGpuBuffer(hermiteHeadBuf_,  256ull,                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"UniteHermiteHead");
     ensureGpuBuffer(rayRangesBuf_,    maxRays * 12ull,                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"UniteRayRanges");
 
-    // Upload buffer holds: [0..19] taskReset, [32..39] hermiteHeadReset, [256..] all source triangles (if single-chunkable) or per-chunk.
-    const u64 triTotalBytes = static_cast<u64>(triangles.size()) * sizeof(f32);
-    const bool singleUploadAllTris = (triTotalBytes <= kMaxStorageCap);
-    ensureUploadBuffer(uploadBuf_, 256ull + (singleUploadAllTris ? triTotalBytes : static_cast<u64>(maxChunkCount) * 36ull), L"UniteRasterUpload");
+    ensureUploadBuffer(uploadBuf_, 256ull + uploadBytes, L"UniteRasterUpload");
     ensureReadbackBuffer(readbackBuf_,        bytesPerSlab, L"UniteSlabReadback");
     ensureReadbackBuffer(hermiteReadbackBuf_, static_cast<u64>(maxHermiteRecords) * 12ull, L"UniteHermiteReadback");
     ensureReadbackBuffer(smallReadbackBuf_,   256ull, L"UniteSmallReadback");
@@ -562,15 +571,16 @@ bool Dx12UniteEvaluator::rasterizeVolume(unite_kernel::Volume* volume,
     std::memcpy(upBytes + 0,  taskReset,    sizeof(taskReset));
     std::memcpy(upBytes + 32, hermiteReset, sizeof(hermiteReset));
 
-    // If all triangles fit in triBuf_ at once (the common case up to 3.55M triangles!), upload once before slab loop.
-    if (singleUploadAllTris) {
-        ensureGpuBuffer(triBuf_, triTotalBytes, D3D12_RESOURCE_FLAG_NONE, L"UniteTriangles");
-        std::memcpy(upBytes + 256, triangles.data(), static_cast<size_t>(triTotalBytes));
+    // Submit each staging slice before reusing its bytes. Every axis and slab
+    // then addresses the same immutable source, including multi-chunk levels.
+    for (u64 offset = 0; offset < triTotalBytes; offset += uploadBytes) {
+        const u64 bytes = std::min(uploadBytes, triTotalBytes - offset);
+        std::memcpy(upBytes + 256, reinterpret_cast<const u8*>(triangles.data()) + offset, static_cast<size_t>(bytes));
         DX_CHECK(computeAlloc_->Reset());
         DX_CHECK(computeCmd_->Reset(computeAlloc_.Get(), nullptr));
         auto bPre = commonToCopyDst(triBuf_.resource.Get());
         gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&bPre, 1}, {});
-        computeCmd_->CopyBufferRegion(triBuf_.resource.Get(), 0, uploadBuf_.resource.Get(), 256, triTotalBytes);
+        computeCmd_->CopyBufferRegion(triBuf_.resource.Get(), offset, uploadBuf_.resource.Get(), 256, bytes);
         auto bPost = copyToSrv(triBuf_.resource.Get());
         gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&bPost, 1}, {});
         submitAndWait();
@@ -657,27 +667,11 @@ bool Dx12UniteEvaluator::rasterizeVolume(unite_kernel::Volume* volume,
                 const u32 mode0 = (axis & 3u) | ((layers & 32767u) << 2u) | ((depth & 32767u) << 17u);
                 D3D12_GPU_VIRTUAL_ADDRESS scanCbv = 0;
 
-                for (u32 chunkFirst = 0u; chunkFirst < range.count; chunkFirst += chunkFacesMax) {
+                for (u32 chunkFirst = 0u; chunkFirst < range.count;) {
                     const u32 chunkCount = std::min(chunkFacesMax, range.count - chunkFirst);
                     const u32 globalTriStart = range.first + chunkFirst;
 
-                    // If triangles are huge (>128MB) or range.first != 0, we create an SRV at FirstElement = globalTriStart * 9
-                    // when singleUploadAllTris is true (ZERO copy per chunk!), or upload chunk otherwise.
-                    u32 triFirstElem = 0u;
-                    if (!singleUploadAllTris) {
-                        // Flush pending work before overwriting uploadBuf_ if needed
-                        const u64 cBytes = static_cast<u64>(chunkCount) * 36ull;
-                        std::memcpy(upBytes + 256, triangles.data() + static_cast<size_t>(globalTriStart) * 9u, static_cast<size_t>(cBytes));
-                        auto bTPre = gpu::Dx12Context::makeBufferBarrier(triBuf_.resource.Get(),
-                            D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
-                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
-                        gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&bTPre, 1}, {});
-                        computeCmd_->CopyBufferRegion(triBuf_.resource.Get(), 0, uploadBuf_.resource.Get(), 256, cBytes);
-                        auto bTPost = copyToSrv(triBuf_.resource.Get());
-                        gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&bTPost, 1}, {});
-                    } else {
-                        triFirstElem = globalTriStart * 9u;
-                    }
+                    const u64 triFirstElem = static_cast<u64>(globalTriStart) * 9;
 
                     UniteRasterParamsGpu params{};
                     params.dims[0]   = nx;
@@ -791,6 +785,7 @@ bool Dx12UniteEvaluator::rasterizeVolume(unite_kernel::Volume* volume,
                         uavToUav(rayRangesBuf_.resource.Get()),
                     };
                     gpu::Dx12Context::emitBarriers(computeCmd_.Get(), bPostLarge, {});
+                    chunkFirst += chunkCount;
                 }
 
                 // 3. scan

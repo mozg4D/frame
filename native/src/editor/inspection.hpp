@@ -1,10 +1,34 @@
 #pragma once
 
+#include "core/math.hpp"
+
 #include <array>
 #include <cstdint>
 #include <span>
 
 namespace frame::editor {
+
+// Accumulate in the caller's space. Occurrence frames already include
+// their source mesh origin. Direct mesh owners must place it once.
+struct PointBounds {
+    static constexpr f64 inf = std::numeric_limits<f64>::infinity();
+    Vec3d min{inf, inf, inf}, max{-inf, -inf, -inf};
+    bool empty() const { return min.x > max.x; }
+    void add(Vec3d p) {
+        min.x = std::min(min.x, p.x); min.y = std::min(min.y, p.y); min.z = std::min(min.z, p.z);
+        max.x = std::max(max.x, p.x); max.y = std::max(max.y, p.y); max.z = std::max(max.z, p.z);
+    }
+    void addPoints(const Mat4d& frame, std::span<const Vec3f> points) {
+        for (const auto& p : points) add(frame.transformPoint({p.x, p.y, p.z}));
+    }
+    void addBox(const Mat4d& frame, const auto& b) {
+        if (b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z) return;
+        for (u32 i = 0; i < 8; ++i)
+            add(frame.transformPoint({i & 1 ? b.max.x : b.min.x,
+                                      i & 2 ? b.max.y : b.min.y,
+                                      i & 4 ? b.max.z : b.min.z}));
+    }
+};
 
 // One transient row per object. Siblings stay in authoring order even when
 // only the returned branches are projected. All distances in mm.

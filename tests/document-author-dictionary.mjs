@@ -54,7 +54,7 @@ async function observe(call,value,name,selected,depth,label){
   return stamp({epoch,data});
 }
 
-async function write(call,large,oneMore,offset,label){
+async function write(call,large,oneMore,label){
   await call('scene.open',await authorFile({root:large,groups:[{hash:owner,name:'Before'}]}));
   await call('scene.select',{ids:[owner]});
   await call('scene.update',{id:owner,name:'Pending'});
@@ -63,16 +63,14 @@ async function write(call,large,oneMore,offset,label){
   const pending=await inspect();
   await replace(call,'scene',[...large.records].reverse(),pending);
   assert.deepEqual(await inspect(),pending,label+' reordered no-op');
-  if(offset===0){
-    const request={owner:'scene',expected:pending,records:oneMore.records};
-    assert.ok(FrameValue.encode(request).byteLength<4194304);
-    await assert.rejects(call('authorData.replace',request),{code:'INVALID_ARGUMENT'});
-    assert.deepEqual(await inspect(),pending,label+' over-limit refusal');
-  }
   const file=await save(call);
   await history(call,'redo');
   await observe(call,large,'Pending',[owner],[1,0],label+' pending Redo');
-  console.log('PASS',label,'save and Redo with input order');
+  await replace(call,'scene',oneMore.records);
+  await observe(call,oneMore,'Pending',[owner],[2,0],label+' one byte added');
+  await history(call,'undo');
+  await observe(call,large,'Pending',[owner],[1,1],label+' one byte undone');
+  console.log('PASS',label,'save, Redo and one-byte edit with input order');
   return file;
 }
 
@@ -82,7 +80,7 @@ export async function authorDictionaryInterchange(web,desktop,offsets=[-1,0]){
     const {large,small,oneMore}=dictionaryInput(offset,nested),id='G11-06-'+(nested?'key':'id')+'-order-'+(4194304+offset);
     for(const [writer,from] of hosts){
       console.log('START',id,writer);
-      const file=await write(from,large,oneMore,offset,id+' '+writer);
+      const file=await write(from,large,oneMore,id+' '+writer);
       for(const [reader,to] of hosts){
         const label=id+' '+writer+' to '+reader;
         console.log('START',label);
@@ -135,7 +133,6 @@ async function controls(){
     assert.deepEqual(before.data,large);
     if(nested)assert.deepEqual(Object.keys(before.data.records[1].payload.data),['z','a']);
     assert.deepEqual(data.replace('scene',stamp(before),[...large.records].reverse()),before);
-    if(offset===0)assert.throws(()=>data.replace('scene',stamp(before),oneMore.records),{code:'INVALID_ARGUMENT'});
     assert.equal(commits,0);
     assert.deepEqual(data.replace('scene',stamp(before),small.records).data,small);
     assert.equal(commits,1);
@@ -145,6 +142,8 @@ async function controls(){
     assert.notEqual(data.get('scene').epoch,before.epoch);
     assert.throws(()=>data.replace('scene',stamp(before),small.records),{code:'CONFLICT'});
     assert.equal(commits,1);
+    assert.deepEqual(data.replace('scene',stamp(data.get('scene')),oneMore.records).data,oneMore);
+    assert.equal(commits,2);
   }
   return {checks:['encoded 4194303 and 4194304','sorted IDs and keys 4194304 and 4194305','one-byte edit','reordered no-op','edit and inverse','stale CAS']};
 }

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace frame {
@@ -41,7 +42,7 @@ struct TextureAssetRecord {
 //   8:opacityChannel (0..4, def 4) 9:roughChannel (0..4, def 0)
 //  10:metalChannel (0..4, def 0)  11:aoChannel (0..4, def 0)
 //  12:alphaMode (0..3, def 0)     13:alphaCutoff (0..100, def 50)
-//  14:aoStrength (0..100, def 100) 15:heightBump (>=0, def 0)
+//  14:aoStrength (0..100, def 100) 15:heightBump (signed, def 0)
 //  16:normalY (+1/-1, def 1)      17:ior (def 1.5)
 //  18:sss (0..100, def 0)         19:sssRadius (def 1.0)
 struct MaterialRecord {
@@ -63,7 +64,7 @@ struct MaterialRecord {
     u32 alphaMode      = 0;     // 0=Auto, 1=Opaque, 2=Mask/Cutout, 3=Blend
     f64 alphaCutoff    = 50.0;  // 0..100
     f64 aoStrength     = 100.0; // 0..100
-    f64 heightBump     = 0.0;   // >=0
+    f64 heightBump     = 0.0;   // Signed strength (%)
     f64 normalY        = 1.0;   // +1 or -1
     f64 ior            = 1.5;
     f64 sss            = 0.0;   // 0..100
@@ -77,42 +78,82 @@ struct MaterialRecord {
     std::array<Guid128, kMapSlotCount> mapGuids{};
     bool                               isRuntimeExternal = false; // FileInstance scoped material (not persisted as scene library!)
 
-    static Vec3f hslToSrgb(f64 hDeg, f64 sPct, f64 lPct) {
-        const f64 hh = std::fmod(std::fmod(hDeg, 360.0) + 360.0, 360.0) / 360.0;
-        const f64 ss = std::clamp(sPct * 0.01, 0.0, 1.0);
-        const f64 ll = std::clamp(lPct * 0.01, 0.0, 1.0);
-        auto hue2rgb = [](f64 p, f64 q, f64 t) -> f64 {
-            if (t < 0.0) t += 1.0;
-            if (t > 1.0) t -= 1.0;
-            if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
-            if (t < 0.5) return q;
-            if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
-            return p;
+    // Match hsl2rgb in the editor. Keep the conversion in Float64 until the
+    // final GPU write, including very dark finishes and tiny saturations.
+    static Vec3d hslChannels(f64 hDeg, f64 sPct, f64 lPct) {
+        const f64 h = hDeg < 0.0 ? std::fmod(hDeg, 360.0) + 360.0 : hDeg;
+        const f64 l = std::clamp(lPct / 100, 0., 1.);
+        const f64 a = std::clamp(sPct / 100, 0., 1.) * std::min(l, 1. - l);
+        auto channel = [&](f64 n) {
+            const f64 k = std::fmod(n + h / 30, 12.);
+            return l - a * std::clamp(std::min(k - 3., 9. - k), -1., 1.);
         };
-        f64 r = ll, g = ll, b = ll;
-        if (ss > 1e-6) {
-            const f64 q = ll < 0.5 ? ll * (1.0 + ss) : ll + ss - ll * ss;
-            const f64 p = 2.0 * ll - q;
-            r = hue2rgb(p, q, hh + 1.0 / 3.0);
-            g = hue2rgb(p, q, hh);
-            b = hue2rgb(p, q, hh - 1.0 / 3.0);
-        }
-        return {static_cast<f32>(r), static_cast<f32>(g), static_cast<f32>(b)};
+        return {channel(0), channel(8), channel(4)};
     }
 
-    static Vec3f hslToLinear(f64 hDeg, f64 sPct, f64 lPct) {
-        const Vec3f srgb = hslToSrgb(hDeg, sPct, lPct);
-        return {
-            std::pow(std::max(srgb.x, 0.0f), 2.2f),
-            std::pow(std::max(srgb.y, 0.0f), 2.2f),
-            std::pow(std::max(srgb.z, 0.0f), 2.2f)
-        };
+    static Vec3f hslToSrgb(f64 hDeg, f64 sPct, f64 lPct) {
+        const auto v = hslChannels(hDeg, sPct, lPct);
+        return {static_cast<f32>(v.x), static_cast<f32>(v.y), static_cast<f32>(v.z)};
     }
+    static Vec3f hslToLinear(f64 hDeg, f64 sPct, f64 lPct) {
+        const auto v = hslChannels(hDeg, sPct, lPct);
+        auto linear = [](f64 c) { return static_cast<f32>(std::pow(std::max(c, 0.), 2.2)); };
+        return {linear(v.x), linear(v.y), linear(v.z)};
+    }
+
+    bool needsRelief() const { return bump != 0. || heightBump != 0.; }
 
     u32 previewRgba8() const {
         const Vec3f rgb = hslToSrgb(h, s, l);
         const f32 a = static_cast<f32>(1.0 - std::clamp(opac * 0.01, 0.0, 1.0));
         return packRgba8Float(rgb.x, rgb.y, rgb.z, a);
+    }
+
+    // The authoring record stores percentages as doubles. The GPU consumes
+    // normalized Float32 strengths and an unscaled mean free path in mm.
+    static constexpr f64 maxRadius = std::numeric_limits<f32>::max();
+    static constexpr f64 minRadius = std::numeric_limits<f32>::denorm_min();
+    static constexpr f64 maxStrength = 100.0 * maxRadius;
+
+    struct Scalar {
+        f64 MaterialRecord::* member = nullptr;
+        f64 min = 0.0;
+        f64 max = 100.0;
+    };
+    static Scalar scalar(std::string_view key) {
+        if (key == "h" || key == "hue") return {&MaterialRecord::h, 0, 360};
+        if (key == "s" || key == "saturation") return {&MaterialRecord::s};
+        if (key == "l" || key == "lightness") return {&MaterialRecord::l};
+        if (key == "emm" || key == "emission") return {&MaterialRecord::emm, 0, maxStrength};
+        if (key == "rough" || key == "roughness") return {&MaterialRecord::rough};
+        if (key == "metal" || key == "metallic") return {&MaterialRecord::metal};
+        if (key == "opac" || key == "opacity") return {&MaterialRecord::opac};
+        if (key == "bump") return {&MaterialRecord::bump, 0, maxStrength};
+        if (key == "heightBump") return {&MaterialRecord::heightBump, -maxStrength, maxStrength};
+        if (key == "sss") return {&MaterialRecord::sss};
+        if (key == "sssRadius") return {&MaterialRecord::sssRadius, minRadius, maxRadius};
+        if (key == "ior") return {&MaterialRecord::ior, 1, 4};
+        if (key == "aoStrength") return {&MaterialRecord::aoStrength};
+        if (key == "alphaCutoff") return {&MaterialRecord::alphaCutoff};
+        return {};
+    }
+    bool setNumber(std::string_view key, f64 value) {
+        if (!std::isfinite(value)) return false;
+        if (auto field = scalar(key); field.member) {
+            if (value < field.min || value > field.max) return false;
+            this->*field.member = value;
+            return true;
+        }
+        if (key == "normalY" && std::abs(value) == 1) { normalY = value; return true; }
+        if (std::trunc(value) != value || value < 0 || value > 4) return false;
+        const auto index = static_cast<u32>(value);
+        if (key == "alphaMode" && index <= 2) alphaMode = index;
+        else if (key == "opacityChannel") opacityChannel = index;
+        else if (key == "roughChannel") roughChannel = index;
+        else if (key == "metalChannel") metalChannel = index;
+        else if (key == "aoChannel") aoChannel = index;
+        else return false;
+        return true;
     }
 
     std::array<f64, 20> toParamsArray() const {
@@ -129,10 +170,13 @@ struct MaterialRecord {
         };
     }
 
-    void applyParamsArray(std::span<const f64> p) {
+    bool applyParamsArray(std::span<const f64> p) {
         auto get = [&](size_t i, f64 def) -> f64 {
             return (i < p.size() && std::isfinite(p[i])) ? p[i] : def;
         };
+        const f64 path = get(p.size() == 21u ? 20 : 19, 1.0);
+        if (get(3, 0.0) > maxStrength || get(7, 0.0) > maxStrength ||
+            std::abs(get(15, 0.0)) > maxStrength || path > maxRadius) return false;
         h              = std::clamp(get(0, 0.0), 0.0, 360.0);
         s              = std::clamp(get(1, 0.0), 0.0, 100.0);
         l              = std::clamp(get(2, 50.0), 0.0, 100.0);
@@ -141,28 +185,37 @@ struct MaterialRecord {
         metal          = std::clamp(get(5, 0.0), 0.0, 100.0);
         opac           = std::clamp(get(6, 0.0), 0.0, 100.0);
         bump           = std::max(0.0, get(7, 0.0));
-        opacityChannel = static_cast<u32>(std::clamp(std::lround(get(8, 4.0)), 0l, 4l));
-        roughChannel   = static_cast<u32>(std::clamp(std::lround(get(9, 0.0)), 0l, 4l));
-        metalChannel   = static_cast<u32>(std::clamp(std::lround(get(10, 0.0)), 0l, 4l));
-        aoChannel      = static_cast<u32>(std::clamp(std::lround(get(11, 0.0)), 0l, 4l));
-        alphaMode      = static_cast<u32>(std::clamp(std::lround(get(12, 0.0)), 0l, 3l));
+        opacityChannel = static_cast<u32>(std::round(std::clamp(get(8, 4.0), 0.0, 4.0)));
+        roughChannel   = static_cast<u32>(std::round(std::clamp(get(9, 0.0), 0.0, 4.0)));
+        metalChannel   = static_cast<u32>(std::round(std::clamp(get(10, 0.0), 0.0, 4.0)));
+        aoChannel      = static_cast<u32>(std::round(std::clamp(get(11, 0.0), 0.0, 4.0)));
+        alphaMode      = static_cast<u32>(std::round(std::clamp(get(12, 0.0), 0.0, 3.0)));
         alphaCutoff    = std::clamp(get(13, 50.0), 0.0, 100.0);
         aoStrength     = std::clamp(get(14, 100.0), 0.0, 100.0);
-        heightBump     = std::max(0.0, get(15, 0.0));
+        heightBump     = get(15, 0.0);
         normalY        = get(16, 1.0) < 0.0 ? -1.0 : 1.0;
         if (p.size() == 21u) {
             // Legacy 21-slot material record: [0..16, translucency(0..100), ior(1..4), sss(0..100), sssRadius]
             const f64 trans = std::clamp(get(17, 0.0), 0.0, 100.0);
             ior             = std::clamp(get(18, 1.5), 1.0, 4.0);
             sss             = std::clamp(std::max(get(19, 0.0), std::min(100.0, trans * 2.0)), 0.0, 100.0);
-            sssRadius       = std::clamp(get(20, 1.0), 0.001, 1e6);
         } else {
             ior            = std::clamp(get(17, 1.5), 1.0, 4.0);
             sss            = std::clamp(get(18, 0.0), 0.0, 100.0);
-            sssRadius      = std::clamp(get(19, 1.0), 0.001, 1e6);
         }
+        sssRadius = std::max(minRadius, path);
+        return true;
     }
 };
+
+// FrameHash treats both legacy placeholder colors as unbound. Explicit
+// inline colors and PBR bytes remain usable without a material library.
+inline constexpr u32 kUnboundColor = packRgba8(128, 128, 128, 255);
+inline constexpr u8 kUnboundRoughness = 115, kUnboundMetallic = 20;
+constexpr bool isUnboundAppearance(u32 color, u8 rough, u8 metal, u8 type) {
+    return !type && rough == kUnboundRoughness && metal == kUnboundMetallic &&
+           (color == kUnboundColor || color == packRgba8(185, 195, 210, 255));
+}
 
 // 128-byte (8 x float4) GPU Material record matching shaders/common.slang GpuMaterial byte-for-byte.
 struct alignas(16) GpuMaterial {
@@ -174,6 +227,22 @@ struct alignas(16) GpuMaterial {
     u32   mapSrv1[4]{kInvalidU32, kInvalidU32, kInvalidU32, kInvalidU32}; // rough, metal, normal, ao
     u32   channels[4]{4u, 0u, 0u, 0u};                                    // opacityCh, roughCh, metalCh, aoCh
     u32   flags[4]{0u, 0u, 0u, 0u};                                       // [0] bit0=hasAnyMap
+
+    // Both hosts bind images after packing the same authored parameters.
+    static GpuMaterial from(const MaterialRecord& m) {
+        GpuMaterial out;
+        const auto rgb = MaterialRecord::hslToLinear(m.h, m.s, m.l);
+        auto scalar = [](f64 x) { return static_cast<f32>(x / 100.); };
+        out.baseColorAndEmissive = {rgb.x, rgb.y, rgb.z, scalar(m.emm)};
+        out.surfaceParams = {scalar(m.rough), scalar(m.metal), static_cast<f32>(1. - m.opac / 100.), scalar(m.bump)};
+        out.opticalParams = {static_cast<f32>(m.ior), scalar(m.sss), static_cast<f32>(m.sssRadius), scalar(m.aoStrength)};
+        out.alphaNormalParams = {static_cast<f32>(m.alphaMode), scalar(m.alphaCutoff), scalar(m.heightBump), static_cast<f32>(m.normalY)};
+        out.channels[0] = m.opacityChannel;
+        out.channels[1] = m.roughChannel;
+        out.channels[2] = m.metalChannel;
+        out.channels[3] = m.aoChannel;
+        return out;
+    }
 };
 static_assert(sizeof(GpuMaterial) == 128);
 

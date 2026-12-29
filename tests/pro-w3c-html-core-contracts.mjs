@@ -150,11 +150,11 @@ function numericChecks() {
       assert.equal(parse(source), null, JSON.stringify(source));
     }
   });
-  check('Parser caps normalized text/deep parentheses and returns finite-or-null under fuzz', () => {
+  check('Parser accepts deep expressions, rejects overflow and returns finite-or-null under fuzz', () => {
     numberContext.longText = '1'.repeat(4097);
-    numberContext.deepText = '('.repeat(129) + '1' + ')'.repeat(129);
+    numberContext.deepText = '('.repeat(32768) + '−2^2' + ')'.repeat(32768);
     assert.equal(run(numberContext, 'numericExpressionValue(longText)'), null);
-    assert.equal(run(numberContext, 'numericExpressionValue(deepText)'), null);
+    assert.equal(run(numberContext, 'numericExpressionValue(deepText)'), -4);
     const outcome = run(numberContext, `(() => {
       let state=0x5a17, count=0;
       const alphabet='0123456789.+-*/^%(),=eπ_';
@@ -177,10 +177,11 @@ function numericChecks() {
     assert.equal(parse('1,5'), 1.5);
     assert.equal(parse('=1,5'), 1.5, 'Leading = must not disable scalar decimal comma');
   });
-  bug('W3C-N3', 'Parser rejects over-limit raw input before normalization and trimming', () => {
-    numberContext.padded = ' '.repeat(65535) + '1';
-    assert.equal(run(numberContext, 'numericExpressionValue(padded)'), null,
-      'The input work limit must include leading/trailing whitespace');
+  bug('W3C-N3', 'Long numeric input preserves whitespace, Unicode and the complete expression', () => {
+    numberContext.padded = ' '.repeat(65535) + '＝−٣,٥ｅ＋２';
+    assert.equal(run(numberContext, 'numericExpressionValue(padded)'), -350);
+    assert.equal(parse('1+'.repeat(32768) + '1'), 32769);
+    assert.equal(parse('1+'.repeat(32768)), null);
   });
   check('Display zero tolerance is exactly scale relative and never changes scalars', () => {
     for (const scale of [Number.MIN_VALUE, 1e-30, 1e-12, 1, 1e12, 1e100]) {
@@ -365,13 +366,24 @@ function numericChecks() {
   });
   bug('W3C-N6', 'Length bounds remain canonical when editing in metres instead of millimetres', () => {
     const context = load(take('function numberOptions(', '\nfunction frameTargetRows'), {
-      framePolygonCreaseType: () => false, FramePlants: {options: {}}
+      framePolygonCreaseType: () => false, FramePlants: {options: {}},
+      FrameParameters: {options: (_, key) => key === 'module' ? {minimum: Number.MIN_VALUE} :
+        {integer: true, minimum: 4, maximum: 200000}}
     });
     const options = context.numberOptions('gear', 'module');
-    assert.equal(options.min, .01); assert.equal(options.length, true);
+    assert.equal(options.length, true);
     const x = binding(.01, options, 5);
     x.input.focus(); x.type('1e-5'); x.input.blur();
     assert.equal(x.value(), .01, '0.00001 m is the valid 0.01 mm module, not 10 mm');
+    x.input.focus(); x.type('1e-6'); x.input.blur();
+    assert.equal(x.value(), .001);
+    x.input.focus(); x.type('0'); x.input.blur();
+    assert.equal(x.value(), .001, 'zero must not create a degenerate module');
+    const gear = binding(8, context.numberOptions('gear', 'teeth'));
+    gear.input.focus(); gear.type('1003'); gear.input.blur();
+    assert.equal(gear.value(), 1003);
+    gear.input.focus(); gear.type('1e15'); gear.input.blur();
+    assert.equal(gear.value(), 1003, 'a rejected edit must not clamp to the maximum allocation');
   });
   check('Display-unit controls only refresh labels; Rescale buttons send exact factors', async () => {
     const elements = new Map(), scaled = [], calls = [];
@@ -713,7 +725,7 @@ function affineChecks() {
       splineLoadFinalizing: false, poseEpoch: 0, selectionScope: 'objects', selectionBox: null,
       componentPivot: null, displayUnitIndex: 0, rescaleUnitIndex: 0,
       cameraNavigationRevisions: new Map(), metaUndo: [], metaRedo: ['existing-redo'],
-      FrameWasmCore: frameWasm, pivotEditing: false,
+      frameWasm, FrameWasmCore: frameWasm, pivotEditing: false,
       FrameHash: {address: (h, f) => `${h}:${f}`, T: {float64: 1, ids: 2}},
       FrameSpline: {K: () => ({primitivePivot: () => null})},
       frameNodeByHash: h => nodes.get(h), frameLoadNodes: () => null,
@@ -721,7 +733,7 @@ function affineChecks() {
       localMeshBox: m => ({min: m.min, max: m.max}), pluginHelper: () => null,
       nodeBounds: () => ({center: [0, 0, 0]}), objectOccurrenceTransform: () => null,
       transformPoseScope: () => null, objectBoundsUnion: () => null,
-      notifyTransformUI: () => events.push('notify'), retainObjectPose: () => false, draw() {},
+      notifyTransformUI: () => events.push('notify'), notifyProgramTransform() {}, retainObjectPose: () => false, draw() {},
       trimMetadataHistory() {}, syncReplicas: () => false,
       document: {getElementById: () => ({textContent: ''})}, units: ['mm'],
       window: {dispatchEvent() {}}, CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } }
@@ -852,19 +864,19 @@ function affineChecks() {
   });
   check('Perspective creation compensates its authored plane in ordinary pivot metadata', () => {
     const rotation = FM.rotation([.3, .7, .4], .71), saved = [1, 2, 3], restored = [];
-    const context = load(fmSource + take('    function splineCreationFrame(', '    function splinePlanePoint('), {
-      activeView: 0, viewIndex: 0, frameViewKind: index => index === 100 ? 0 : index,
+    const context = load(fmSource + take('    function splinePlacement(', '    function splinePlanePoint('), {
+      FrameWasmCore: frameWasm, activeView: 0, viewIndex: 0, frameViewKind: index => index === 100 ? 0 : index,
       captureCamera: () => saved.slice(), restoreCamera: value => restored.push([...value]),
       inverseView: vector => FM.point(rotation, vector, 0)
     });
     for (const activeView of [0, 100]) for (const drawingPlane of [false, true]) {
       context.activeView = activeView; context.drawingPlane = drawingPlane;
-      const result = run(context, '({frame:splineCreationFrame(drawingPlane),pivot:splineCreationPivot(splineCreationFrame(drawingPlane))})');
+      const result = run(context, 'splinePlacement(drawingPlane)');
       near(FM.mul(FM.unpack(result.frame), FM.unpack(result.pivot)), FM.I());
     }
     for (const activeView of [1, 2, 3]) {
       context.activeView = activeView;
-      near(FM.unpack(run(context, 'splineCreationPivot(splineCreationFrame())')), FM.I());
+      near(FM.unpack(run(context, 'splinePlacement().pivot')), FM.I());
     }
     assert.ok(restored.length > 0); assert.ok(restored.every(camera => JSON.stringify(camera) === JSON.stringify(saved)));
   });
@@ -888,7 +900,7 @@ function historyChecks() {
   // BEGIN HISTORY CHECKS
   const MiB = 1024 * 1024;
   const budgetSource = html.slice(html.indexOf('const frameHistoryBudget = '), html.indexOf('window.frameUIUndoBytes='));
-  assert.ok(budgetSource.includes('steps'), 'Adaptive history budget declaration exists');
+  assert.ok(budgetSource.includes('uiSlot'), 'Adaptive history budget declaration exists');
   const historyBudget = (deviceMemory, jsHeapSizeLimit) => vm.runInNewContext(budgetSource + ';frameHistoryBudget',
     {navigator: {deviceMemory}, performance: {memory: jsHeapSizeLimit === undefined ? undefined : {jsHeapSizeLimit}}});
   const desktop = historyBudget(undefined, undefined);
@@ -905,8 +917,6 @@ function historyChecks() {
       disposed: [], collected: 0, frames: [], evaluations: []});
     e.FramePluginRecords.bytes = () => 0;
     e.FramePluginRecords.collect = () => e.collected++;
-    e.replayLimits = new Map();
-    run(e, line('function retireReplayLimits(') + '\nFrameAuthorData.retireReplayLimits=retireReplayLimits;');
     e.disposeMesh = mesh => e.disposed.push(mesh);
     e.discardRecord = record => { record.discarded = true; };
     e.window.frameEngine.uiFrames = () => structuredClone(e.frames);
@@ -917,7 +927,7 @@ function historyChecks() {
       }
     };
     e.frameEvaluateAnimation = frame => e.evaluations.push(frame);
-    run(e, line('window.frameUIUndoBytes=') + line('window.frameClearUIRedo=') +
+    run(e, line('function frameSnapshotBytes(') + line('window.frameUIUndoBytes=') + line('window.frameClearUIRedo=') +
       line('window.frameHistorySequence=') + line('function frameTrimUIUndo(){') +
       line('    function releaseMetadataAction(') + take('    let replayingHistoryGroup=', '    function trimMetadataHistory(') +
       line('    function trimMetadataHistory(') +
@@ -926,18 +936,18 @@ function historyChecks() {
     run(e, 'window.frameEngine.noteUIUndo=' + note + ';window.frameEngine.reserveUIUndo=reserveUIUndo;');
     return e;
   }
-  check('History budget adapts to device memory: 1 GiB/500 desktop, 512 MiB/300 mid, 256 MiB/150 low', () => {
-    assert.deepEqual({...desktop}, {bytes: 1024 * MiB, uiBytes: 256 * MiB, steps: 500});
+  check('History budget adapts to device memory: 1 GiB desktop, 512 MiB mid, 256 MiB low', () => {
+    assert.deepEqual({...desktop}, {bytes: 1024 * MiB, uiBytes: 256 * MiB, uiSlot: 192});
     assert.deepEqual({...historyBudget(8, 4096 * MiB)}, {...desktop});
-    assert.deepEqual({...historyBudget(4, undefined)}, {bytes: 512 * MiB, uiBytes: 128 * MiB, steps: 300});
-    assert.deepEqual({...historyBudget(undefined, 1536 * MiB)}, {bytes: 512 * MiB, uiBytes: 128 * MiB, steps: 300});
-    assert.deepEqual({...historyBudget(2, 4096 * MiB)}, {bytes: 256 * MiB, uiBytes: 64 * MiB, steps: 150});
-    assert.deepEqual({...historyBudget(8, 768 * MiB)}, {bytes: 256 * MiB, uiBytes: 64 * MiB, steps: 150});
+    assert.deepEqual({...historyBudget(4, undefined)}, {bytes: 512 * MiB, uiBytes: 128 * MiB, uiSlot: 192});
+    assert.deepEqual({...historyBudget(undefined, 1536 * MiB)}, {bytes: 512 * MiB, uiBytes: 128 * MiB, uiSlot: 192});
+    assert.deepEqual({...historyBudget(2, 4096 * MiB)}, {bytes: 256 * MiB, uiBytes: 64 * MiB, uiSlot: 192});
+    assert.deepEqual({...historyBudget(8, 768 * MiB)}, {bytes: 256 * MiB, uiBytes: 64 * MiB, uiSlot: 192});
   });
   check('History constants follow the budget overall, for UI snapshots and metadata actions', () => {
     assert.equal(budget, desktop.bytes);
     const e = uiFixture();
-    e.undoStack = [{byteLength: 128 * MiB}, {byteLength: 128 * MiB}];
+    e.undoStack = [{byteLength: 128 * MiB - desktop.uiSlot}, {byteLength: 128 * MiB - desktop.uiSlot}];
     const j=frameWasm.journal;
     e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
     const a=j.record('UI'), b=j.record('UI');
@@ -948,22 +958,38 @@ function historyChecks() {
     e.undoStack.push({byteLength: 1}); e.frameUIUndoSequence.push(last);
     e.frameTrimUIUndo();
     assert.deepEqual(e.frameUIUndoSequence, [b,last]);
-    e.metaUndo = Array.from({length: desktop.steps + 3}, () => ({sequence:j.record('Transform')}));
-    const sequence=e.metaUndo[3].sequence;
-    e.replayLimits.set('scene',{sequence,prior:{sequence:e.metaUndo[2].sequence}});
+    for(let i=0;i<1501;i++){
+      e.metaUndo.push({sequence:j.record('Transform'),before:{x:i}});
+      e.trimMetadataHistory();
+    }
+    assert.equal(e.metaUndo.length,1501);
+    assert.deepEqual(e.frameUIUndoSequence,[b,last]);
+    assert.equal(j.status().undoDepth,1503);
+    assert.ok(e.undoBytes>1501*256);
+  });
+  check('Deep metadata charges nested rows and each shared buffer exactly once', () => {
+    const e=uiFixture();
+    let payload=run(e,'(() => {const data=new Uint8Array(30000); return {a:data,b:data.subarray(2),c:new Map([[data,new Set([data])]])};})()');
+    const data=payload.a;
+    const action={before:payload};
+    e.metaUndo.push(action);
     e.trimMetadataHistory();
-    assert.equal(e.metaUndo.length, desktop.steps);
-    assert.equal(e.metaUndo[0].sequence, sequence);
-    assert.deepEqual(e.replayLimits.get('scene'),{sequence,prior:undefined});
-    assert.equal(j.status().undoDepth,desktop.steps);
+    const first=e.undoBytes;
+    assert.ok(first>=data.byteLength && first<data.byteLength+1024);
+    for(let i=0;i<50000;i++)payload={p:payload};
+    action.before=payload;
+    e.trimMetadataHistory();
+    assert.equal(e.undoBytes,first+50000*66);
+    e.releaseMetadataAction(action);
+    assert.equal(e.undoBytes,0);
   });
   check('UI trimming counts Redo snapshots, plugin leases and pending GPU reservations', () => {
     const e = uiFixture(), s = budget / (256 * MiB);
     e.undoBytes = 200 * s * MiB;
     e.undoReservedBytes = 16 * s * MiB;
     e.FramePluginRecords.bytes = () => 8 * s * MiB;
-    e.undoStack = [{byteLength: 24 * s * MiB}, {byteLength: 16 * s * MiB}];
-    e.redoStack = [{byteLength: 16 * s * MiB}];
+    e.undoStack = [{byteLength: 24 * s * MiB}, {byteLength: 16 * s * MiB - desktop.uiSlot}];
+    e.redoStack = [{byteLength: 16 * s * MiB - desktop.uiSlot}];
     const j=frameWasm.journal;
     e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
     const a=j.record('UI'),b=j.record('UI'),c=j.record('UI');
@@ -983,8 +1009,6 @@ function historyChecks() {
     j.commit();
     const next=j.record('UI'),last=j.record('Transform');
     e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
-    e.replayLimits.set('scene',{sequence:d});
-    e.replayLimits.set('other',{sequence:last});
     const archived={sequence:c,bytes:64,ram:[{}]},gpu={sequence:d},newer={sequence:last,metadataBytes:8};
     Object.assign(e,{
       undoStack:[{byteLength:desktop.uiBytes},{byteLength:1}],frameUIUndoSequence:[a,next],
@@ -995,12 +1019,11 @@ function historyChecks() {
     assert.deepEqual(e.frameUIUndoSequence,[next]);
     assert.equal(j.status().undoDepth,2);
     assert.deepEqual(e.metaUndo,[newer]);
-    assert.deepEqual([...e.replayLimits.keys()],['other']);
     assert.equal(e.undoRAM.length,0);
     assert.equal(archived.ram,null);
     assert.equal(gpu.discarded,true);
     assert.equal(e.undoBytes,8);
-    assert.equal(e.window.frameUIUndoBytes(),1);
+    assert.equal(e.window.frameUIUndoBytes(),desktop.uiSlot+1);
   });
   check('Redo eviction releases both metadata and archived geometry charges exactly once', () => {
     const e=uiFixture();
@@ -1051,7 +1074,7 @@ function historyChecks() {
       line('    function commitFrames('));
     const FM = run(e, 'FM');
     Object.assign(e, {poseRecordCache: null, cameraNavigationRevisions: new Map(),
-      componentPivot: null, displayUnitIndex: 2, rescaleUnitIndex: 2, notifyTransformUI: no,
+      componentPivot: null, displayUnitIndex: 2, rescaleUnitIndex: 2, notifyTransformUI: no, notifyProgramTransform: no,
       poseObjects: () => [{hash: owner.nativeHash, parent: null}],
       objectWorld: hash => FM.unpack(e.nativeValue(hash, 'matrix'))});
     const address = e.FrameHash.address(owner.nativeHash, 'matrix');
@@ -1408,27 +1431,58 @@ function historyChecks() {
       j.clear();
       const seq=Object.fromEntries(order.map(kind=>[kind,j.record({ui:'UI',meta:'Transform',geometry:'Geometry'}[kind])]));
       const trace = [], uiUndo = [seq.ui], uiRedo = [];
+      const renderer={},source={sequence:seq.geometry,gpu:renderer,states:[],pose:0};
+      let fail='',pose=1;
       const e = load(line('    function prepareHistoryReplay(') +
         take('    async function undoEdit(){', '    function reportUndo(){'), {
         FrameWasmCore: frameWasm, frameUIUndoSequence: uiUndo, frameUIRedoSequence: uiRedo,
         editDrag: null, gizmoSession: null, editFinishing: false, undoBusy: false,
         button: {disabled: false}, coreNumeric: null, undoRAM: [], undoBytes: 0,
-        undoGPU: {sequence: seq.geometry}, metaUndo: [{sequence: seq.meta, before: 'old', after: 'new'}],
+        lazyTask: null, renderer, undoGPU: source, metaUndo: [{sequence: seq.meta, before: 'old', after: 'new'}],
         metaRedo: [], FrameAuthorData: {reset: no}, archiveTask: null, appearanceRestorePin: null,
         window: {frameHistorySequence: back => (back ? uiUndo : uiRedo).at(-1) || 0},
         frameUndoUI: async back => { trace.push((back ? '-' : '+') + 'ui');
           (back ? uiRedo : uiUndo).push((back ? uiUndo : uiRedo).pop()); },
         restoreFrames: snapshot => { if (snapshot === 'old' || snapshot === 'new') trace.push((snapshot === 'old' ? '-' : '+') + 'meta'); },
-        snapshotFrames: () => ({}), snapshotForRedo: async () => ({buffers: [], states: []}),
-        archiveRedoRecord: async () => {}, restoreRecord: () => trace.push('+geometry'),
-        restoreGeometryMorphs: async () => {}, discardRecord: no, notifyTransformUI: no,
+        snapshotFrames: () => ({}),
+        snapshotForRedo: async () => ({gpu:renderer,buffers:[],states:[],pose}),
+        archiveRedoRecord: async () => { if(fail==='read')throw Error('read failed'); },
+        restoreRecord: record => {
+          pose=record.pose;
+          if(!fail)trace.push((pose?'+':'-')+'geometry');
+          if(fail==='write'&&!pose)throw Error('write failed');
+          if(fail==='redo'&&pose)throw Error('redo failed');
+        },
+        restoreGeometryMorphs: async () => {}, releaseHistoryItem:no, releaseMetadataAction:no,
+        discardRecord: record => {if(record===e.undoGPU)e.undoGPU=null;}, notifyTransformUI:no,
         readBounds: async () => {}, syncReplicas: no, refreshSelectionBounds: async () => {},
         draw: async () => {}, reportUndo: no, touchActivity: no,
-        editError: error => { throw error; }
+        editError: no
       });
-      e.undoGeometryEdit = async () => { trace.push('-geometry'); e.undoGPU = null; };
+      if(order.at(-1)==='geometry'){
+        const status=j.status();
+        for(fail of ['read','write']){
+          await assert.rejects(e.undoEdit(),new RegExp(fail+' failed'));
+          assert.deepEqual(j.status(),status);
+          assert.equal(pose,1);
+          assert.equal(e.undoGPU,source);
+          assert.equal(e.undoBusy,false);
+          assert.equal(e.metaRedo.length,0);
+        }
+        fail='';
+      }
       for (let i = 0; i < 3; i++) await e.undoEdit();
       assert.deepEqual(trace, [...order].reverse().map(kind => '-' + kind));
+      if(order[0]==='geometry'){
+        const status=j.status(),next=e.metaRedo.at(-1);
+        fail='redo';
+        await assert.rejects(e.redoEdit(),/redo failed/);
+        assert.deepEqual(j.status(),status);
+        assert.equal(pose,0);
+        assert.equal(e.metaRedo.at(-1),next);
+        assert.equal(e.undoBusy,false);
+        fail='';
+      }
       for (let i = 0; i < 3; i++) await e.redoEdit();
       assert.deepEqual(trace.slice(3), order.map(kind => '+' + kind));
       assert.equal(e.undoBusy, false);

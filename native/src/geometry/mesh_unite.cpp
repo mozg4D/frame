@@ -1,6 +1,6 @@
 #include "geometry/mesh_unite.hpp"
 
-#include "geometry/unite_kernel.hpp"
+#include "core/expansion_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +18,6 @@ namespace {
 
 constexpr f64 kMetersToMm = 1000.0;
 constexpr f64 kMmToMeters = 0.001;
-constexpr f64 kOriginJitter[3] = {2.37109375, 2.5234375, 2.69921875};
 
 template <typename Fn>
 void runParallel(JobSystem* jobs, u32 count, u32 grain, Fn&& fn) {
@@ -106,13 +105,14 @@ inline u32 proximityRay(u32 sample, bool right) {
 
 using LevelRange = UniteLevelRange;
 
-void rasterizeVolume(unite_kernel::Volume* volume,
+bool rasterizeVolume(unite_kernel::Volume* volume,
                      const std::vector<f32>& triangles,
                      const std::vector<LevelRange>& ranges,
                      const f32 origin[3],
                      f32 inv,
                      const int dims[3],
                      int fp,
+                     u32 maxDepth,
                      JobSystem* jobs) {
     const u32 nx = static_cast<u32>(dims[0]);
     const u32 ny = static_cast<u32>(dims[1]);
@@ -120,14 +120,6 @@ void rasterizeVolume(unite_kernel::Volume* volume,
     const u32 plane = nx * ny;
     constexpr u32 kHalo = 2u;
     constexpr u32 kExtra = 2u * kHalo + 1u;
-
-    // Choose bounded Z-slab depth matching PWA's multi-slab layout.
-    const u64 slabBudgetCells = (108ull * 1024ull * 1024ull) / 12ull;
-    const u32 budgetDepth = static_cast<u32>(std::max<i64>(
-        1, static_cast<i64>(slabBudgetCells / std::max<u64>(plane, 1ull)) - static_cast<i64>(kExtra)));
-    const u32 maxDepth = std::min<u32>(
-        nz > 1u ? (nz - 1u) : 1u,
-        budgetDepth >= 8u ? (8u * (budgetDepth / 8u)) : budgetDepth);
 
     const size_t maxCap = static_cast<size_t>(plane) * static_cast<size_t>(maxDepth + kExtra);
     std::vector<u32> state(maxCap);
@@ -239,6 +231,14 @@ void rasterizeVolume(unite_kernel::Volume* volume,
                 const u32 ntu = (du + kTile - 1u) / kTile;
                 const u32 ntv = (dv + kTile - 1u) / kTile;
                 const u32 nTiles = ntu * ntv;
+                // A single triangle can span every tile. Bound the flattened
+                // reference stream before prefix sums, not after a u32 wrap.
+                const u64 freeBytes = ExpansionBudget::available();
+                const u64 fixed = u64(nTiles) * (3 * sizeof(u32) + sizeof(std::vector<u32>)) +
+                                  u64(plane) * localZ * (sizeof(u32) + sizeof(int16_t));
+                if (fixed >= freeBytes) return false;
+                const u64 maxRefs = std::min<u64>(UINT32_MAX, (freeBytes - fixed) / sizeof(u32));
+                u64 refs = 0;
                 std::vector<u32> tileOffsets(static_cast<size_t>(nTiles) + 1u, 0u);
                 for (const auto& t : proj) {
                     const u32 tx0 = static_cast<u32>(t.loX) / kTile;
@@ -247,6 +247,8 @@ void rasterizeVolume(unite_kernel::Volume* volume,
                     const u32 ty1 = static_cast<u32>(t.hiY) / kTile;
                     for (u32 ty = ty0; ty <= ty1; ++ty) {
                         const u32 rowOff = ty * ntu;
+                        refs += tx1 - tx0 + 1;
+                        if (refs > maxRefs) return false;
                         for (u32 tx = tx0; tx <= tx1; ++tx) ++tileOffsets[rowOff + tx + 1u];
                     }
                 }
@@ -272,7 +274,12 @@ void rasterizeVolume(unite_kernel::Volume* volume,
                 }
 
                 std::vector<std::vector<u32>> tileHermite(activeTiles.size());
-                runParallel(jobs, static_cast<u32>(activeTiles.size()), 4u, [&](u32 bIdx, u32 eIdx) {
+                const u64 workerBytes = kTile * kTile * (u64(da) * sizeof(RasterEvent) + sizeof(RayRange));
+                const u64 lanes = (freeBytes - fixed - refs * sizeof(u32)) / workerBytes;
+                if (!lanes) return false;
+                const auto active = static_cast<u32>(activeTiles.size());
+                const u32 grain = std::max(4u, static_cast<u32>((active + lanes - 1) / lanes));
+                runParallel(jobs, active, grain, [&](u32 bIdx, u32 eIdx) {
                     std::vector<RasterEvent> localEvents;
                     std::vector<RayRange> localRanges;
                     for (u32 ati = bIdx; ati < eIdx; ++ati) {
@@ -428,6 +435,7 @@ void rasterizeVolume(unite_kernel::Volume* volume,
         unite_kernel::volume_slab(volume, packed.data() + static_cast<size_t>(kHalo) * plane,
                                   static_cast<int>(first), static_cast<int>(layers));
     }
+    return true;
 }
 
 // =============================================================================
@@ -1125,11 +1133,11 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                       UniteGpuBackend* gpu) {
     outMesh = CanonicalMesh{};
     outMesh.name = "Unite";
-    if (operands.empty() || !std::isfinite(params.smoothingMm)) return false;
+    if (operands.empty() || !unite_kernel::valid_resolution(params.resolution) ||
+        !std::isfinite(params.smoothingMm) || params.smoothingMm < 0 || params.optimize > 100) return false;
 
-    const u32 resolution = std::clamp<u32>(params.resolution, 8u, 2048u);
-    const u32 optimize   = std::min<u32>(params.optimize, 100u);
-    const f64 smoothingMm = std::max(0.0, params.smoothingMm);
+    const u32 resolution = params.resolution, optimize = params.optimize;
+    const f64 smoothingMm = params.smoothingMm;
 
     // 1. Collect & transform operand triangles into Float64 millimeters, then rebase to local
     //    Floating Origin before narrowing to float32 so distant parts keep full sub-mm precision (C-260).
@@ -1137,9 +1145,10 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     for (const auto& op : operands) {
         if (!op.mesh || op.mesh->indices.size() < 3) continue;
         if (op.mesh->indices.size() % 3 != 0) return false;
+        if (op.mesh->indices.size() / 3 > UINT32_MAX - totalInputTris) return false;
         totalInputTris += op.mesh->indices.size() / 3;
     }
-    if (totalInputTris == 0u || totalInputTris > std::numeric_limits<u32>::max()) return false;
+    if (!totalInputTris || totalInputTris * (6 * sizeof(unite_kernel::V) + sizeof(u32)) > ExpansionBudget::available()) return false;
 
     Vec3d bboxMinMm{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
     Vec3d bboxMaxMm{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
@@ -1197,11 +1206,9 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                 static_cast<f64>(pos[i].y) * kMetersToMm,
                 static_cast<f64>(pos[i].z) * kMetersToMm,
             }) + tShiftedMm;
-            const f32 mx = static_cast<f32>(localMm.x);
-            const f32 my = static_cast<f32>(localMm.y);
-            const f32 mz = static_cast<f32>(localMm.z);
-            if (!std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(mz)) return false;
-            transformed[i] = {mx, my, mz};
+            constexpr f64 max = std::numeric_limits<f32>::max();
+            if (!(std::abs(localMm.x) <= max && std::abs(localMm.y) <= max && std::abs(localMm.z) <= max)) return false;
+            transformed[i] = {static_cast<f32>(localMm.x), static_cast<f32>(localMm.y), static_cast<f32>(localMm.z)};
         }
         for (size_t i = 0; i < idx.size(); i += 3) {
             const u32 i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
@@ -1222,49 +1229,18 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     if (retained == 0u) return true; // All sub-cell debris cleanly dropped -> empty valid output.
     if (!(cellSize > 0.0) || !std::isfinite(cellSize)) return false;
 
-    u32 maxLevel = 0u;
-    for (u32 i = 0u; i < retained; ++i) maxLevel = std::max(maxLevel, levels[i]);
-    std::vector<u32> levelCounts(static_cast<size_t>(maxLevel) + 1u, 0u);
-    for (u32 i = 0u; i < retained; ++i) ++levelCounts[levels[i]];
-
-    std::vector<LevelRange> ranges(static_cast<size_t>(maxLevel) + 1u);
-    u32 firstTri = 0u;
-    for (u32 lv = 0u; lv <= maxLevel; ++lv) {
-        ranges[lv] = {firstTri, levelCounts[lv], lv};
-        firstTri += levelCounts[lv];
-    }
-
-    std::vector<f32> triangles(static_cast<size_t>(retained) * 9u);
-    std::vector<size_t> writeOff(static_cast<size_t>(maxLevel) + 1u);
-    for (u32 lv = 0u; lv <= maxLevel; ++lv) writeOff[lv] = static_cast<size_t>(ranges[lv].first) * 9u;
-    f64 lo[3] = {std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
-    f64 hi[3] = {-lo[0], -lo[1], -lo[2]};
-    for (u32 i = 0u; i < retained; ++i) {
-        size_t& dst = writeOff[levels[i]];
-        for (int k = 0; k < 3; ++k) {
-            const auto& v = soup[static_cast<size_t>(i) * 3u + static_cast<size_t>(k)];
-            triangles[dst++] = v.x; triangles[dst++] = v.y; triangles[dst++] = v.z;
-            lo[0] = std::min(lo[0], static_cast<f64>(v.x)); hi[0] = std::max(hi[0], static_cast<f64>(v.x));
-            lo[1] = std::min(lo[1], static_cast<f64>(v.y)); hi[1] = std::max(hi[1], static_cast<f64>(v.y));
-            lo[2] = std::min(lo[2], static_cast<f64>(v.z)); hi[2] = std::max(hi[2], static_cast<f64>(v.z));
-        }
+    unite_kernel::RasterLayout layout{};
+    std::vector<f32> triangles;
+    if (!unite_kernel::prepare_raster(soup.data(), retained, levels.data(), resolution, cellSize, UINT32_MAX, layout, &triangles)) return false;
+    std::vector<LevelRange> ranges(layout.rangeCount);
+    for (u32 lv = 0, first = 0; lv < layout.rangeCount; ++lv) {
+        ranges[lv] = {first, levels[lv], lv};
+        first += levels[lv];
     }
     std::vector<unite_kernel::V>().swap(soup);
     std::vector<u32>().swap(levels);
-
-    const f32 inv = static_cast<f32>(1.0 / cellSize);
+    const auto& [dims, fp, origin, inv, slab, rangeCount] = layout;
     const f64 pitch = 1.0 / static_cast<f64>(inv);
-    if (!std::isfinite(inv) || !(inv > 0.0f)) return false;
-
-    f32 origin[3];
-    int dims[3];
-    for (int i = 0; i < 3; ++i) {
-        origin[i] = static_cast<f32>(lo[i] - cellSize * kOriginJitter[i]);
-        dims[i] = static_cast<int>(std::ceil((hi[i] - static_cast<f64>(origin[i])) * static_cast<f64>(inv))) + 4;
-        if (dims[i] < 4 || dims[i] > static_cast<int>(resolution) + 12) return false;
-    }
-    const int maxDim = std::max({dims[0], dims[1], dims[2]});
-    const int fp = 1 << static_cast<int>(std::floor(std::log2(30000.0 / static_cast<f64>(maxDim))));
 
     // 3. Directional solid rasterization into sparse unite_kernel::Volume + HermiteStore.
     unite_kernel::Volume* volume = unite_kernel::begin_volume(dims[0], dims[1], dims[2]);
@@ -1275,12 +1251,6 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         rasterDoneOnGpu = gpu->rasterizeVolume(volume, triangles, ranges, origin, inv, dims, fp, hermiteOverflow);
     }
     if (!rasterDoneOnGpu) {
-        constexpr u64 kMaxCpuUniteCells = 160ull * 1024ull * 1024ull; // Allows default 512^3 (137M) & C46-04 (62M) on CPU; blocks multi-GB 1024^3..2048^3 CPU DoS
-        const u64 totalCells = static_cast<u64>(dims[0]) * static_cast<u64>(dims[1]) * static_cast<u64>(dims[2]);
-        if (totalCells > kMaxCpuUniteCells) {
-            unite_kernel::end_volume(volume);
-            return false;
-        }
         // Reinitialize clean volume if GPU hook failed partially before returning false.
         if (gpu) {
             unite_kernel::end_volume(volume);
@@ -1288,7 +1258,10 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
             if (!volume) return false;
             hermiteOverflow = false;
         }
-        rasterizeVolume(volume, triangles, ranges, origin, inv, dims, fp, jobs);
+        if (!rasterizeVolume(volume, triangles, ranges, origin, inv, dims, fp, slab.depth, jobs)) {
+            unite_kernel::end_volume(volume);
+            return false;
+        }
     }
     std::vector<f32>().swap(triangles);
 
@@ -1327,9 +1300,10 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         if (!surface) { unite_kernel::end_volume(volume); return false; }
 
         if (smoothingMm > 0.0) {
-            const bool smoothGpuOk = gpu && gpu->smoothVolume(volume, dims, smoothingMm / cellSize);
+            const f64 radius = std::min(std::numeric_limits<f64>::max(), smoothingMm / cellSize);
+            const bool smoothGpuOk = gpu && gpu->smoothVolume(volume, dims, radius);
             if (!smoothGpuOk) {
-                smoothVolumeCPU(volume, dims, smoothingMm / cellSize, jobs);
+                smoothVolumeCPU(volume, dims, radius, jobs);
             }
         }
         if (unite_kernel::contour_volume(surface, volume, origin[0], origin[1], origin[2], pitch, optimize) != 0) {
@@ -1374,7 +1348,8 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
             ro.minAreaRatio = 0.05f;
             ro.normalAgreement = 0.5f;
             ro.maxBacktracks = 6u;
-            ro.maxStepMm = static_cast<f32>(std::max(cellSize * 0.5, smoothingMm > 0.0 ? smoothingMm * 0.2 : cellSize * 0.5));
+            ro.maxStepMm = static_cast<f32>(std::min<f64>(std::numeric_limits<f32>::max(),
+                std::max(cellSize * 0.5, smoothingMm * 0.2)));
             const bool relaxGpuOk = gpu && gpu->relaxMesh(
                 vertsMm, idxs, vClass, vLocks, packedField, packedFieldLen, dims, origin, static_cast<f32>(cellSize), ro);
             if (!relaxGpuOk) {

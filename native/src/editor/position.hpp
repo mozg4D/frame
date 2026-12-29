@@ -2,7 +2,12 @@
 
 #include "core/math.hpp"
 
+namespace frame { enum class ViewKind : u8; }
+
 namespace frame::editor {
+
+struct SplinePlacement { Mat4d local, pivot; };
+bool placeSpline(ViewKind view, SplinePlacement& result, const Mat4d* drawingPlane = nullptr);
 
 // Host units are consistent within one operation. The journal binds the pair
 // to a stable owner. No world frame, selection or geometry is retained here.

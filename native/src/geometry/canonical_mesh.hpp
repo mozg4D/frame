@@ -2,8 +2,10 @@
 
 #include "core/math.hpp"
 #include "core/types.hpp"
+#include "geometry/material_slots.hpp"
 
 #include <atomic>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -53,7 +55,7 @@ constexpr u32 kMeshClosedSolidFlag      = 1u << 31;
 //   bits [16..21] : i2 (0..63)
 //   bit  22       : triCurvatureMasked (1 = included in CurvatureTag::maskedFaces)
 //   bit  23       : reserved
-//   bits [24..31] : triMatSlot (0 = entity mat, 1..255 = materialPalette[slot-1])
+//   bits [24..31] : low byte of 1-based triMatSlot (0 = entity material)
 constexpr u32 kTriIdxMask           = 0x3Fu;
 constexpr u32 kTriEdgeBcBit         = 1u << 6;
 constexpr u32 kTriEdgeCaBit         = 1u << 7;
@@ -140,12 +142,13 @@ struct CanonicalMesh {
     std::vector<Vec3f> normals;
     std::vector<Vec2f> uvs;
     std::vector<u32>   indices; // Triangle list (3 * triCount)
+    std::optional<std::vector<u32>> patchHardEdges; // Cross-tangent crease endpoints in current shading rows.
     std::vector<u32>   vertexEdgeFlags; // Optional per-vertex cage/crease hints -> GpuVertex::edgeFlags
     std::vector<f32>   vertexSoftWeights; // Optional per-vertex [0..1] Soft Selection heatmap weights -> GpuVertex::pad[0..15]
     std::vector<u8>    triEdgeFlags;    // Optional per-triangle 3-bit cage seam mask (bit0=bc, bit1=ca, bit2=ab)
     std::vector<u8>    triCurvatureMask;// Optional per-triangle CurvatureTag face mask (1=show curvature, 0=normal shade)
     std::vector<u32>   triCellIds;      // Optional per-triangle SplinePatch source cell index (preserves cell masks across rebuilds)
-    std::vector<u16>   triMaterialIds;  // Optional per-triangle 1-based local slot (0 = inherit instance mat; 1..N = materialPalette[slot-1])
+    FaceMaterialSlots  triMaterialIds;  // Optional per-triangle 1-based local slot (0 = inherit instance mat; 1..N = materialPalette[slot-1])
     std::vector<u32>   materialPalette; // Maps 1-based local slot -> global SceneStore material index
     bool               hasAuthoredUv = false; // True when UVs are authored/imported; false uses Frame Cubic Triplanar UV
     bool               hasCustomUvProjection = false; // True when local K::projection 1000mm Cubic UV frame is customized
@@ -187,6 +190,18 @@ struct CanonicalMesh {
         return out;
     }
 
+    std::vector<std::vector<u32>> facesByMaterial() const;
+    u32 materialSlot(u32 material, MaterialSlotMap& slots) {
+        return registerMaterialSlot(materialPalette, slots, material);
+    }
+    void assignScaledPositions(std::span<const f32> xyz, f64 scale) {
+        positions.resize(xyz.size() / 3);
+        for (size_t i = 0; i < positions.size(); ++i) {
+            positions[i] = {static_cast<f32>(xyz[i * 3] * scale),
+                            static_cast<f32>(xyz[i * 3 + 1] * scale),
+                            static_cast<f32>(xyz[i * 3 + 2] * scale)};
+        }
+    }
     void recomputeBounds();
     void captureSourceRows();
     bool hasSourceRows() const;
@@ -199,6 +214,8 @@ struct CanonicalMesh {
     void computeCreaseNormalsPreservingRows(std::span<const f32> cornerUvPairs = {},
                                            std::vector<u32>* splitSources = nullptr);
     void setPolygonCreaseAngle(f64 degrees);
+    // A ribbon plan already split its shading rows by cell. Keep those indices and UVs.
+    void computePatchAliasNormals(std::span<const u32> hardEdgePairs);
     // Computes shading normals splitting strictly along the given logical hard edge pairs (flat [a0,b0,...])
     // instead of a dihedral angle threshold (exact parity with Web PATCH_HARD_WGSL).
     void computePatchHardNormals(std::span<const u32> hardEdgePairs, std::span<const Vec2f> cornerUvs = {});
@@ -210,6 +227,9 @@ struct MeshletizedMesh {
     std::vector<u32>        meshletVertices;  // Mesh-local vertex index per meshlet vertex
     std::vector<u32>        meshletTriangles; // Packed 6-bit (i0,i1,i2) + triEdgeFlags(6,7,14,15) + curvMask(22) + triMatSlot(24..31)
     std::vector<u32>        meshletTriToCanonTri; // Parallel to meshletTriangles (LOD0): maps (meshlet,localTri) -> canonical triangle index!
+    // Returns whether the triangle slot stream also changed (including high bits).
+    bool syncMaterialTable(const CanonicalMesh& mesh);
+    std::vector<u32>        materialHigh;    // High slot bytes above 255 entries, full words above 65535
     std::vector<u32>        materialTable;    // Local 1-based slot -> global SceneStore material index
     BoundingSphere4f        localSphere{};
     u32                     totalTriangles    = 0;

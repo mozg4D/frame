@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/math.hpp"
-#include "core/frame_value.hpp"
+#include "editor/command_reply.hpp"
 #include "editor/command_service.hpp"
 #include "core/types.hpp"
 #include "scene/material.hpp"
@@ -20,6 +20,7 @@
 
 namespace frame {
 class ViewportCamera;
+namespace io { class FileInstanceManager; struct FileUpdate; }
 } // namespace frame
 
 namespace frame::editor {
@@ -48,14 +49,16 @@ struct CommandResult {
 
     // Structured command output may outlive its producer until the last
     // synchronous batch reference. It is never pinned by the command log.
-    std::shared_ptr<hash::FrameValue> value = {};
-
-    bool hasJsonPrefix() const { return message.starts_with('{') || message.starts_with('['); }
+    std::shared_ptr<reply::Data> value = {};
 
     static CommandResult data(hash::FrameValue result, EntityId entity = EntityId::invalid()) {
         CommandResult reply{true, {}, entity};
-        reply.value = std::make_shared<hash::FrameValue>(std::move(result));
+        reply.value = std::make_shared<reply::Data>(std::move(result));
         return reply;
+    }
+    template<size_t N>
+    static CommandResult fields(reply::Member (&&members)[N], EntityId entity = EntityId::invalid()) {
+        return data(reply::record(std::move(members)), entity);
     }
 };
 
@@ -116,6 +119,10 @@ public:
     using Handler = std::function<CommandResult(const CommandArgs&)>;
 
     void registerCommand(CommandSchema schema, Handler handler);
+    // The host may supply an implementation without redeclaring a portable command.
+    void attachHandler(const std::string& name, Handler handler) {
+        registry_.at(name).handler = std::move(handler);
+    }
     bool hasCommand(std::string_view name) const;
     const CommandSchema* schema(const std::string& name) const;
 
@@ -136,6 +143,7 @@ public:
     std::function<void(std::string_view, std::span<const std::string_view>, const CommandResult*)> observeApiCommand;
     CommandService service;
     std::function<bool()> gestureActive;
+    std::function<void(const std::string&)> beforeSave;
     bool busy() const { return gestureActive && gestureActive(); }
 
     // Only the UI that owns the gesture may finish it. Reentrant commands
@@ -199,6 +207,10 @@ struct HostViewportAccessor {
     // Optional host hierarchy evaluator reusing the desktop JobSystem without per-call thread allocation.
     std::function<void()> evaluateHierarchy{};
     std::function<bool()> surfaceShaded{};
+    std::shared_ptr<io::FileInstanceManager> projectFiles;
+    std::function<io::FileUpdate(bool)> refreshLinkedParts;
+    std::function<void(const std::filesystem::path&)> onSaved;
+    std::function<bool(std::span<const u8>, std::vector<u8>&, u32&, u32&)> decodeImage{};
 };
 
 CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,

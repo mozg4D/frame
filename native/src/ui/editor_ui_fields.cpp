@@ -1,4 +1,6 @@
+#include "core/pure_math.hpp"
 #include "editor_ui_internal.hpp"
+#include "geometry/spline_primitives.hpp"
 
 namespace frame::ui {
 
@@ -68,7 +70,7 @@ bool EditorUi::resolveFieldAnimChannel(const SceneStore& scene,
     if (fid == kLightInt) {
         if (const auto* lp = scene.lightParams(selE)) {
             outCh = AnimChannelKind::LightIntensity;
-            if (outRawVal) *outRawVal = lp->intensity;
+            if (outRawVal) *outRawVal = lp->percent();
             if (outLabel) *outLabel = truncStr(eName, 8) + ".int";
             return true;
         }
@@ -360,13 +362,13 @@ void EditorUi::handleDocKeyInput(SceneStore& scene, const gpu::WindowInputState&
             for (char c : clip) { if (c != '\r') clean.push_back(c); }
             std::string cand = txt;
             cand.insert(docCaret_, clean);
-            if (SceneDocStore::utf16CodeUnitCount(cand) <= SceneDocStore::kMaxUtf16CodeUnits) {
+            if (SceneDocStore::fits(cand)) {
                 scene.documentation().sealUndoBarrier();
                 docCaret_ += clean.size();
                 scene.documentation().setText(std::move(cand), true, -1.0);
                 scene.documentation().sealUndoBarrier();
             } else {
-                showToast("Documentation 1 MiB limit reached");
+                showToast("Documentation offset exceeds uint32");
             }
         }
         return;
@@ -422,7 +424,7 @@ void EditorUi::handleDocKeyInput(SceneStore& scene, const gpu::WindowInputState&
             changed = true;
         }
     } else if (input.keyPressed == VK_RETURN) {
-        if (SceneDocStore::utf16CodeUnitCount(txt) + 1u <= SceneDocStore::kMaxUtf16CodeUnits) {
+        if (SceneDocStore::fits(txt, "\n")) {
             txt.insert(docCaret_, 1, '\n');
             ++docCaret_;
             changed = true;
@@ -433,12 +435,12 @@ void EditorUi::handleDocKeyInput(SceneStore& scene, const gpu::WindowInputState&
             if (b >= 32u || b >= 0x80u) add.push_back(static_cast<char>(b));
         }
         if (!add.empty()) {
-            if (SceneDocStore::utf16CodeUnitCount(txt) + SceneDocStore::utf16CodeUnitCount(add) <= SceneDocStore::kMaxUtf16CodeUnits) {
+            if (SceneDocStore::fits(txt, add)) {
                 txt.insert(docCaret_, add);
                 docCaret_ += add.size();
                 changed = true;
             } else {
-                showToast("Documentation 1 MiB limit reached");
+                showToast("Documentation offset exceeds uint32");
             }
         }
     }
@@ -678,7 +680,7 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
         if (mi < meshes.size() && meshes[mi].hasCustomUvProjection) localProj = meshes[mi].uvProjectionMatrix;
         else if (sp && sp->hasCustomUvProjection)                  localProj = sp->uvProjectionMatrix;
         const Mat4d frame = (space == editor::CoordSpace::World) ? Mat4d::mulAffine(world, localProj) : localProj;
-        const f64 uScale  = displayUnitScale(displayUnit_);
+        const f64 uScale  = scene.displayUnit().perMeter();
         const Vec3d rawP  = frame.translationVec();
         const Vec3d rawR  = Mat4d::extractEulerXYZ(frame) * (180.0 / kPiD);
         const Vec3d rawS  = frame.columnLengths();
@@ -705,7 +707,7 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
     const u64 structRev = scene.structureRevision();
     const u64 transRev  = scene.transformRevision();
     const u8  spU8      = static_cast<u8>(space);
-    const u8  unU8      = static_cast<u8>(displayUnit_);
+    const u8  unU8      = scene.savedDisplayUnit();
     const bool cleanTransforms = !scene.hasDirtyTransforms();
     if (!hasCompSel && cleanTransforms && coordCacheValid_ &&
         coordCacheSelRev_ == selRev && coordCacheStructRev_ == structRev &&
@@ -722,7 +724,7 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
     if (!buildSelectionCoordContext(scene, space, meshes, compSel, ctx)) return;
 
     const Mat4d relative = Mat4d::mulAffine(Mat4d::inverseAffine(ctx.refFrame), ctx.selFrame);
-    const f64 uScale     = displayUnitScale(displayUnit_);
+    const f64 uScale     = scene.displayUnit().perMeter();
     const bool single = !ctx.symActive && !hasCompSel && ctx.rootsSpan().size() == 1;
     const auto rawPos = single
         ? scene.objectFrameMm(scene.toDense(ctx.rootsSpan().front()), space == editor::CoordSpace::Object).translationVec()
@@ -793,20 +795,21 @@ void EditorUi::applyCoordField(SceneStore& scene,
         Mat4d curLocal = SceneStore::initialCubicProjectionForWorld(world);
         if (mi < meshes.size() && meshes[mi].hasCustomUvProjection) { curLocal = meshes[mi].uvProjectionMatrix; hadCustom = true; }
         else if (sp && sp->hasCustomUvProjection)                  { curLocal = sp->uvProjectionMatrix; hadCustom = true; }
-        const f64 invUnit = 1.0 / displayUnitScale(displayUnit_);
+        const f64 invUnit = 1.0 / scene.displayUnit().perMeter();
         const bool isWorld = (space == editor::CoordSpace::World);
         Mat4d curFrame = isWorld ? Mat4d::mulAffine(world, curLocal) : curLocal;
         Vec3d pos = curFrame.translationVec();
         Vec3d rot = Mat4d::extractEulerXYZ(curFrame) * (180.0 / kPiD);
         Vec3d scl = curFrame.columnLengths();
         if (fieldId >= kPosX && fieldId <= kPosZ) {
-            const f64 m = std::clamp(newValue * invUnit, -1e7, 1e7);
+            const f64 m = newValue * invUnit;
+            if (!std::isfinite(m * 1000.0)) return;
             if (fieldId == kPosX) pos.x = m;
             else if (fieldId == kPosY) pos.y = m;
             else pos.z = m;
             curFrame.m[12] = pos.x; curFrame.m[13] = pos.y; curFrame.m[14] = pos.z;
         } else if (fieldId >= kRotX && fieldId <= kRotZ) {
-            const f64 deg = std::clamp(newValue, -1e6, 1e6);
+            const f64 deg = std::remainder(newValue, 360.0);
             if (fieldId == kRotX) rot.x = deg;
             else if (fieldId == kRotY) rot.y = deg;
             else rot.z = deg;
@@ -820,9 +823,9 @@ void EditorUi::applyCoordField(SceneStore& scene,
         } else if (fieldId >= kSclX && fieldId <= kSclZ) {
             const int ax = static_cast<int>(fieldId - kSclX);
             const f64 curLen = (ax == 0) ? scl.x : (ax == 1 ? scl.y : scl.z);
-            if (!(curLen > 1e-12)) return;
-            const f64 targetM = std::clamp(newValue * invUnit, 1e-6, 1e7);
-            const f64 ratio   = targetM / curLen;
+            if (!(curLen > 0)) return;
+            const f64 ratio = newValue * invUnit / curLen;
+            if (!(ratio > 0) || !std::isfinite(ratio)) return;
             curFrame.m[ax * 4 + 0] *= ratio;
             curFrame.m[ax * 4 + 1] *= ratio;
             curFrame.m[ax * 4 + 2] *= ratio;
@@ -830,6 +833,8 @@ void EditorUi::applyCoordField(SceneStore& scene,
             return;
         }
         const Mat4d nextLocal = isWorld ? Mat4d::mulAffine(Mat4d::inverseAffine(world), curFrame) : curFrame;
+        Mat4d inverse{};
+        if (!SceneFrame(nextLocal).finite() || !Mat4d::tryInverseAffine(nextLocal, inverse)) return;
         uvProjDirty_      = true;
         uvProjRecordUndo_ = recordUndo;
         uvProjBeforeHad_  = hadCustom;
@@ -842,7 +847,7 @@ void EditorUi::applyCoordField(SceneStore& scene,
 
     const bool hasCompEdit = (!pivotEdit && ctx.rootsSpan().size() == 1 && compSel &&
                               (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty()));
-    const f64 unitScale = displayUnitScale(displayUnit_);
+    const f64 unitScale = scene.displayUnit().perMeter();
     if (fieldId >= kPosX && fieldId <= kPosZ && !pivotEdit && !hasCompEdit && !ctx.symActive &&
         ctx.rootsSpan().size() == 1 && scene.kinds()[scene.toDense(ctx.rootsSpan().front())] != EntityKind::Camera) {
         scene.setObjectPositionMm(ctx.rootsSpan().front(), fieldId - kPosX, newValue * (1000. / unitScale),
@@ -866,18 +871,18 @@ void EditorUi::applyCoordField(SceneStore& scene,
     if (fieldId >= kPosX && fieldId <= kPosZ) {
         const Vec3d curPosM = relative.translationVec();
         Vec3d targetPosM = curPosM;
-        const f64 meters = std::clamp(newValue * invUnit, -1e7, 1e7);
+        const f64 meters = newValue * invUnit;
         if (fieldId == kPosX) targetPosM.x = meters;
         if (fieldId == kPosY) targetPosM.y = meters;
         if (fieldId == kPosZ) targetPosM.z = meters;
         const Vec3d dPosW = ctx.refFrame.transformVector(targetPosM - curPosM);
         worldDelta = Mat4d::translation(dPosW);
     } else if (fieldId >= kRotX && fieldId <= kRotZ) {
-        const f64 clampedDeg = std::clamp(newValue, -1e6, 1e6);
+        const f64 angleDeg = std::remainder(newValue, 360.0);
         Vec3d rotDeg = Mat4d::extractEulerXYZ(relative) * (180.0 / kPiD);
-        if (fieldId == kRotX) rotDeg.x = clampedDeg;
-        if (fieldId == kRotY) rotDeg.y = clampedDeg;
-        if (fieldId == kRotZ) rotDeg.z = clampedDeg;
+        if (fieldId == kRotX) rotDeg.x = angleDeg;
+        if (fieldId == kRotY) rotDeg.y = angleDeg;
+        if (fieldId == kRotZ) rotDeg.z = angleDeg;
 
         const Mat4d curR = Mat4d::polarDecomposeBasis(relative);
         const Mat4d reqR = Mat4d::trs({0.0, 0.0, 0.0}, rotDeg * (kPiD / 180.0), {1.0, 1.0, 1.0});
@@ -899,10 +904,10 @@ void EditorUi::applyCoordField(SceneStore& scene,
         }
         const int axis = static_cast<int>(fieldId - kSclX);
         const f64 curAxis = (axis == 0) ? curSizeM.x : (axis == 1 ? curSizeM.y : curSizeM.z);
-        if (!(curAxis > 1e-12)) return;
-        const f64 minFloor = std::max({1e-20, restMax, worldMax}) * (1.0 / 1048576.0);
+        if (!(curAxis > 0)) return;
+        const f64 minFloor = std::max(restMax, worldMax) * (1.0 / 1048576.0);
         const f64 minSize  = std::min(curAxis, minFloor);
-        const f64 targetM  = std::clamp(newValue * invUnit, minSize, 1e7);
+        const f64 targetM  = std::max(newValue * invUnit, minSize);
         stretchRatio = targetM / curAxis;
         if (!std::isfinite(stretchRatio) || !(stretchRatio > 0.0)) return;
         stretchAxis = {ctx.basis.m[axis * 4], ctx.basis.m[axis * 4 + 1], ctx.basis.m[axis * 4 + 2]};
@@ -916,6 +921,10 @@ void EditorUi::applyCoordField(SceneStore& scene,
                                      : worldDelta;
     const Vec3d effectiveStretchPivot = ctx.symActive ? ctx.symOccToSource.transformPoint(pivotW) : pivotW;
     const Vec3d effectiveStretchAxis  = ctx.symActive ? normalize(ctx.symOccToSource.transformVector(stretchAxis)) : stretchAxis;
+
+    if (!SceneFrame(effectiveDelta).finite()) return;
+    if (useStretch && !SceneFrame(Mat4d::applyStretchAbout(Mat4d::identity(), effectiveStretchAxis,
+                                                            stretchRatio, effectiveStretchPivot)).finite()) return;
 
     if (hasCompEdit) {
         hasPendingCompCoordDelta_ = true;
@@ -943,7 +952,7 @@ void EditorUi::applyCoordField(SceneStore& scene,
         if (pivotEdit) {
             const Mat4d pivWorldNew = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(beforeWorld, beforePivot.metres()));
             const Mat4d afterPivot  = Mat4d::mulAffine(Mat4d::inverseAffine(beforeWorld), pivWorldNew);
-            scene.setLocalPivot(rid, afterPivot);
+            if (!SceneFrame(pivWorldNew).finite()) return;
             entry.items.push_back({rid, beforeLocal, beforeLocal, beforePivot, afterPivot, true, scene.guids()[sl]});
         } else {
             const u32 pSlot = scene.parentSlots()[sl];
@@ -954,9 +963,16 @@ void EditorUi::applyCoordField(SceneStore& scene,
                                        ? Mat4d::applyStretchAbout(beforeWorld, effectiveStretchAxis, stretchRatio, effectiveStretchPivot)
                                        : Mat4d::mulAffine(effectiveDelta, beforeWorld);
             const Mat4d afterLocal = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newWorld);
-            scene.setLocalTransform(rid, afterLocal);
+            Mat4d inverse{};
+            if (!SceneFrame(newWorld).finite() || (useStretch && !Mat4d::tryInverseAffine(afterLocal, inverse))) return;
             entry.items.push_back({rid, beforeLocal, afterLocal, beforePivot, beforePivot, false, scene.guids()[sl]});
         }
+        if (!entry.items.back().finite()) return;
+    }
+    // A single overflowing parent transform must leave the selection intact.
+    for (const auto& item : entry.items) {
+        if (item.affectsPivot) scene.setLocalPivot(item.id, item.afterPivot);
+        else scene.setLocalTransform(item.id, item.afterLocal);
     }
     if (recordUndo && !entry.items.empty()) {
         scene.commitTransformDelta(std::move(entry));
@@ -975,14 +991,14 @@ void EditorUi::applyMaterialField(SceneStore& scene,
         case kMatHue:      m.h           = std::fmod(std::fmod(newValue, 360.0) + 360.0, 360.0); return true;
         case kMatSat:      m.s           = std::clamp(newValue, 0.0, 100.0); return true;
         case kMatLit:      m.l           = std::clamp(newValue, 0.0, 100.0); return true;
-        case kMatEmm:      m.emm         = std::clamp(newValue, 0.0, 1e9); return true;
+        case kMatEmm:      return m.setNumber("emm", newValue);
         case kMatRough:    m.rough       = std::clamp(newValue, 0.0, 100.0); return true;
         case kMatMetal:    m.metal       = std::clamp(newValue, 0.0, 100.0); return true;
         case kMatOpac:     m.opac        = std::clamp(newValue, 0.0, 100.0); return true;
-        case kMatBump:     m.bump        = std::clamp(newValue, 0.0, 1e9); return true;
+        case kMatBump:     return m.setNumber("bump", newValue);
         case kMatIor:      m.ior         = std::clamp(newValue, 1.0, 4.0); return true;
         case kMatSss:      m.sss         = std::clamp(newValue, 0.0, 100.0); return true;
-        case kMatSssRad:   m.sssRadius   = std::clamp(newValue, 0.001, 1e6); return true;
+        case kMatSssRad:   return m.setNumber("sssRadius", newValue);
         default: return false;
         }
     };
@@ -1039,103 +1055,10 @@ std::vector<EntityId> EditorUi::selectedSameTypeEntities(const SceneStore& scene
     return out;
 }
 
-std::vector<EditorUi::AttrEntitySnap> EditorUi::captureAttrSnaps(const SceneStore& scene, const std::vector<EntityId>& ids) {
-    std::vector<AttrEntitySnap> snaps;
-    snaps.reserve(ids.size());
-    for (EntityId eid : ids) {
-        if (!eid.isValid() || !scene.isAlive(eid)) continue;
-        const u32 sl = scene.toDense(eid);
-        AttrEntitySnap sn{};
-        sn.id   = eid;
-        sn.guid = scene.guids()[sl];
-        sn.kind = scene.kinds()[sl];
-        sn.name = scene.names()[sl];
-        switch (sn.kind) {
-        case EntityKind::Light:       if (const auto* p = scene.lightParams(eid))       sn.light = *p; break;
-        case EntityKind::Cloner:      if (const auto* p = scene.clonerParams(eid))      sn.cloner = *p; break;
-        case EntityKind::Extrude:     if (const auto* p = scene.extrudeParams(eid))     sn.extrude = *p; break;
-        case EntityKind::Lathe:       if (const auto* p = scene.latheParams(eid))       sn.lathe = *p; break;
-        case EntityKind::Sweep:       if (const auto* p = scene.sweepParams(eid))       sn.sweep = *p; break;
-        case EntityKind::Unite:       if (const auto* p = scene.uniteParams(eid))       sn.unite = *p; break;
-        case EntityKind::Boolean:     if (const auto* p = scene.booleanParams(eid))     sn.booleanP = *p; break;
-        case EntityKind::Symmetry:    if (const auto* p = scene.symmetryParams(eid))    sn.sym = *p; break;
-        case EntityKind::Camera:      if (const auto* p = scene.cameraParams(eid))      sn.cam = *p; break;
-        case EntityKind::SplinePatch:
-        case EntityKind::Spline:
-            if (const auto* p = scene.splinePatchParams(eid)) { sn.spPatch = *p; sn.hasSpPatch = true; }
-            if (const auto* p = scene.splineData(eid))        { sn.spData = *p; }
-            break;
-        case EntityKind::ParamSolid:  if (const auto* p = scene.paramSolidDesc(eid))    sn.paramSolid = *p; break;
-        case EntityKind::ParamSpline: if (const auto* p = scene.paramSplineDesc(eid))   sn.paramSpline = *p; break;
-        case EntityKind::Plant:       if (const auto* p = scene.plantParams(eid))       sn.plant = *p; break;
-        case EntityKind::StockAsset:  if (const auto* p = scene.stockAssetParams(eid))  sn.stock = *p; break;
-        case EntityKind::Instance:    if (const auto* p = scene.instanceParams(eid))    sn.inst = *p; break;
-        case EntityKind::Target:      if (const auto* p = scene.targetParams(eid))      sn.tgt = *p; break;
-        default: break;
-        }
-        snaps.push_back(std::move(sn));
-    }
-    return snaps;
-}
-
-void EditorUi::restoreAttrSnaps(SceneStore& scene, const std::vector<AttrEntitySnap>& snaps) {
-    for (const auto& sn : snaps) {
-        const EntityId eid = scene.findByGuid(sn.guid);
-        if (!eid.isValid() || !scene.isAlive(eid)) continue;
-        const u32 sl = scene.toDense(eid);
-        if (scene.names()[sl] != sn.name) scene.setName(eid, sn.name);
-        switch (sn.kind) {
-        case EntityKind::Light:       scene.setLightParams(eid, sn.light, false); break;
-        case EntityKind::Cloner:      scene.setClonerParams(eid, sn.cloner, false); break;
-        case EntityKind::Extrude:     scene.setExtrudeParams(eid, sn.extrude, false); break;
-        case EntityKind::Lathe:       scene.setLatheParams(eid, sn.lathe, false); break;
-        case EntityKind::Sweep:       scene.setSweepParams(eid, sn.sweep, false); break;
-        case EntityKind::Unite:       scene.setUniteParams(eid, sn.unite, false); break;
-        case EntityKind::Boolean:     scene.setBooleanParams(eid, sn.booleanP, false); break;
-        case EntityKind::Symmetry:    scene.setSymmetryParams(eid, sn.sym, false); break;
-        case EntityKind::Camera:      scene.setCameraParams(eid, sn.cam, false); break;
-        case EntityKind::SplinePatch:
-        case EntityKind::Spline:
-            if (sn.hasSpPatch) scene.setSplinePatchParams(eid, sn.spPatch, false);
-            else if (scene.splineData(eid)) scene.setSplineData(eid, sn.spData, false);
-            break;
-        case EntityKind::ParamSolid:  scene.setParamSolidDesc(eid, sn.paramSolid, false); break;
-        case EntityKind::ParamSpline: scene.setParamSplineDesc(eid, sn.paramSpline, false); break;
-        case EntityKind::Plant:       scene.setPlantParams(eid, sn.plant, false); break;
-        case EntityKind::StockAsset:
-            if (sn.stock.kind == "car") scene.applyStockCarColorPreset(eid, sn.stock.preset, false);
-            else scene.setStockAssetParams(eid, sn.stock, false);
-            break;
-        case EntityKind::Instance:    scene.setInstanceParams(eid, sn.inst, false); break;
-        case EntityKind::Target:      scene.setTargetParams(eid, sn.tgt, false); break;
-        default: break;
-        }
-    }
-}
-
-void EditorUi::commitAttrSnapsUndo(SceneStore& scene,
-                                   const char* label,
-                                   const std::vector<AttrEntitySnap>& before,
-                                   const std::vector<AttrEntitySnap>& after) {
-    if (before.empty() || after.empty()) return;
-    if ((before.front().kind == EntityKind::Unite || before.front().kind == EntityKind::Camera) &&
-        std::equal(before.begin(), before.end(), after.begin(), after.end(), [](const auto& a, const auto& b) {
-            if (a.kind != b.kind || a.guid != b.guid || a.name != b.name) return false;
-            if (a.kind == EntityKind::Unite) return a.unite == b.unite;
-            return a.kind == EntityKind::Camera && a.cam == b.cam;
-        })) return;
-    HistoryEntry he{};
-    he.label = label ? label : "Edit Attributes";
-    HistoryCustomOp op{};
-    op.approxBytes = (before.size() + after.size()) * 512u;
-    op.undoFn = [s = &scene, before]() { restoreAttrSnaps(*s, before); };
-    op.redoFn = [s = &scene, after]()  { restoreAttrSnaps(*s, after); };
-    he.ops.push_back(std::move(op));
-    scene.commitHistory(std::move(he));
-}
-
 EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f64 newValue, bool recordUndo) {
     if (!std::isfinite(newValue)) return EditorHostEvent::None;
+    if ((fieldId == kTlCurFrame || fieldId == kTlTotalFrames) && newValue > TimelineState::maxExactFrame)
+        return EditorHostEvent::None;
     if (fieldId == kTlCurFrame) {
         auto& tl = scene.animation().timeline();
         if (tl.playing) scene.animation().stopPlayback();
@@ -1148,8 +1071,11 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
     }
     if (fieldId == kTlTotalFrames) {
         auto& tl = scene.animation().timeline();
-        tl.endFrame = std::clamp(std::round(newValue), 1.0, 100000.0);
-        if (tl.currentFrame > tl.endFrame) tl.currentFrame = tl.endFrame;
+        tl.endFrame = std::max({1.0, tl.startFrame, std::round(newValue)});
+        if (tl.currentFrame > tl.endFrame) {
+            tl.currentFrame = tl.endFrame;
+            scene.animation().evaluateIntoScene(scene, tl.currentFrame);
+        }
         return EditorHostEvent::None;
     }
     if (fieldId == kMeshCreaseDeg) {
@@ -1159,13 +1085,15 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
         return EditorHostEvent::ApplyMeshCreaseAngle;
     }
     if (fieldId == kSoftSelRadius) {
-        pendingSoftSelRadius_ = static_cast<f32>(std::clamp(newValue / displayUnitScale(displayUnit_), 1e-12, 500.0));
+        const f64 radius = newValue / scene.displayUnit().perMeter();
+        if (!(radius > 0.0) || !std::isfinite(radius * 1000.0)) return EditorHostEvent::None;
+        pendingSoftSelRadius_ = radius;
         return EditorHostEvent::ApplySoftSelRadius;
     }
 
     const EntityId sel = scene.selectedEntity();
     if (!sel.isValid() || !scene.isAlive(sel)) return EditorHostEvent::None;
-    const f64 invSc = 1.0 / displayUnitScale(displayUnit_);
+    const f64 invSc = 1.0 / scene.displayUnit().perMeter();
 
     // Tag-level fields remain scoped to selected entity
     if (isMorphWeightField(fieldId)) {
@@ -1201,10 +1129,11 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
     if (fieldId == kQuadPatchCells) {
         if (auto* qt = scene.quadPatchTag(sel)) {
             const u32 beforeCells = qt->cells;
-            const u32 afterCells  = static_cast<u32>(std::clamp(std::lround(newValue), 6l, 6000l));
+            if (!cad::QuadSplinePatchParams::validTarget(newValue) || beforeCells == newValue) return EditorHostEvent::None;
+            const u32 afterCells  = static_cast<u32>(newValue);
             qt->cells = afterCells;
             scene.markCadDirty();
-            if (recordUndo && beforeCells != afterCells) {
+            if (recordUndo) {
                 const Guid128 g = scene.guids()[scene.toDense(sel)];
                 HistoryEntry he{}; he.label = "Edit Quad Patch";
                 HistoryCustomOp op{}; op.approxBytes = 64u;
@@ -1222,22 +1151,24 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
     }
     if (fieldId == kCurvSmooth || fieldId == kCurvAngle || fieldId == kCurvDev) {
         if (auto* ct = scene.curvatureTag(sel)) {
-            const CurvatureTag before = *ct;
-            if (fieldId == kCurvSmooth)     ct->smooth    = std::clamp(newValue * invSc, 0.0, 1e4);
-            else if (fieldId == kCurvAngle) ct->angleDeg  = std::clamp(newValue, 1.0, 60.0);
-            else                            ct->deviation = std::clamp(newValue * invSc, 1e-4, 1e4);
-            const CurvatureTag after = *ct;
+            const bool angle = fieldId == kCurvAngle;
+            if (!(angle ? CurvatureTag::validAngle(newValue) : CurvatureTag::validDistance(newValue, invSc))) return EditorHostEvent::None;
+            const auto field = angle ? &CurvatureTag::angleDeg : fieldId == kCurvSmooth ? &CurvatureTag::smooth : &CurvatureTag::deviation;
+            const f64 before = ct->*field, after = angle ? newValue : newValue * invSc;
+            if (before == after) return EditorHostEvent::None;
+            ct->*field = after;
             scene.markCadDirty();
             if (recordUndo) {
                 const Guid128 g = scene.guids()[scene.toDense(sel)];
                 HistoryEntry he{}; he.label = "Edit Curvature Tag";
-                HistoryCustomOp op{}; op.approxBytes = 256u;
-                op.undoFn = [s = &scene, g, before]() {
-                    if (EntityId e = s->findByGuid(g); e.isValid()) { if (auto* c = s->curvatureTag(e)) { *c = before; s->markCadDirty(); } }
+                HistoryCustomOp op{}; op.approxBytes = 128u;
+                auto restore = [s = &scene, g, field](f64 value) {
+                    if (EntityId e = s->findByGuid(g); e.isValid()) {
+                        if (auto* c = s->curvatureTag(e)) { c->*field = value; s->markCadDirty(); }
+                    }
                 };
-                op.redoFn = [s = &scene, g, after]() {
-                    if (EntityId e = s->findByGuid(g); e.isValid()) { if (auto* c = s->curvatureTag(e)) { *c = after; s->markCadDirty(); } }
-                };
+                op.undoFn = [restore, before] { restore(before); };
+                op.redoFn = [restore, after] { restore(after); };
                 he.ops.push_back(std::move(op));
                 scene.commitHistory(std::move(he));
             }
@@ -1252,13 +1183,17 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
             else if (fieldId == kPhysDamp)     pt->damping      = std::clamp(newValue, 0.0, 1.0);
             else if (fieldId == kPhysBend)     pt->bendStiff    = std::clamp(newValue, 0.0, 1.0);
             else if (fieldId == kPhysFollow)   pt->followStiff  = std::clamp(newValue, 0.0, 1.0);
-            else if (fieldId == kPhysGravityX) pt->gravity.x    = std::clamp(newValue, -100.0, 100.0);
-            else if (fieldId == kPhysGravityY) pt->gravity.y    = std::clamp(newValue, -100.0, 100.0);
-            else if (fieldId == kPhysGravityZ) pt->gravity.z    = std::clamp(newValue, -100.0, 100.0);
-            else if (fieldId == kPhysGroundY)  pt->groundY      = std::clamp(newValue * invSc, -1e5, 1e5);
-            else if (fieldId == kPhysIters)    pt->iterations   = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 32l));
+            else if (fieldId == kPhysGravityX) pt->gravity.x = newValue;
+            else if (fieldId == kPhysGravityY) pt->gravity.y = newValue;
+            else if (fieldId == kPhysGravityZ) pt->gravity.z = newValue;
+            else if (fieldId == kPhysGroundY)  pt->groundY = newValue * invSc;
+            else if (fieldId == kPhysIters) {
+                if (!SplinePhysicsTag::validSubsteps(newValue)) return EditorHostEvent::None;
+                pt->iterations = static_cast<u32>(newValue);
+            }
             else if (fieldId == kPhysVertMass) {
-                pt->vertexMass = std::clamp(newValue, 0.0, 1000.0);
+                if (!SplinePhysicsTag::validMass(newValue)) return EditorHostEvent::None;
+                pt->vertexMass = newValue;
                 if (const EntityId spSrc = scene.resolveSplineSource(sel); spSrc.isValid()) {
                     if (const auto* sd = scene.splineData(spSrc)) pt->syncNamedMasses(sd->cage);
                 }
@@ -1283,8 +1218,35 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
 
     std::vector<EntityId> targets = selectedSameTypeEntities(scene);
     if (targets.empty()) targets.push_back(sel);
+    if (fieldId == kPlantSeed && !(newValue >= 0 && newValue <= UINT32_MAX && std::floor(newValue) == newValue))
+        return EditorHostEvent::None;
+    const auto patchPlant = [&](plants::PlantParams& next) {
+        if (fieldId == kPlantSeed) next.seed = static_cast<u32>(newValue);
+        else if (fieldId == kPlantDay) next.dayOfYear = std::round(std::clamp(newValue, 1.0, 365.0));
+        else (fieldId == kPlantGrowth ? next.growth : next.density) = std::clamp(newValue, 0.0, 100.0);
+    };
+    if (fieldId >= kPlantSeed && fieldId <= kPlantDensity) {
+        for (EntityId target : targets) if (const auto* plant = scene.plantParams(target)) {
+            auto next = *plant;
+            patchPlant(next);
+            if (!plants::plantExpansionFits(next)) return EditorHostEvent::None;
+        }
+    }
+    if (fieldId == kUniteRes) {
+        if (!unite_kernel::valid_resolution(newValue)) return EditorHostEvent::None;
+        for (EntityId target : targets)
+            if (!scene.uniteResolutionFits(static_cast<u32>(newValue), target)) return EditorHostEvent::None;
+    }
+    if (fieldId == kSplineSubdiv) {
+        if (!patch_lod::validSubdivision(newValue)) return EditorHostEvent::None;
+        for (EntityId target : targets) {
+            const auto* sp = scene.splinePatchParams(target);
+            if (!scene.organicPatchFits(static_cast<u32>(newValue), target, sp && sp->hasPatchUV))
+                return EditorHostEvent::None;
+        }
+    }
     const bool batchUndo = recordUndo && targets.size() > 1u;
-    const std::vector<AttrEntitySnap> beforeSnaps = batchUndo ? captureAttrSnaps(scene, targets) : std::vector<AttrEntitySnap>{};
+    auto beforeSnaps = batchUndo ? scene.beginAttributes(targets) : std::vector<SceneStore::AttributeEdit>{};
     const bool perItemUndo = recordUndo && !batchUndo;
 
     for (EntityId tgt : targets) {
@@ -1294,12 +1256,13 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
             if (const LightParams* lp = scene.lightParams(tgt)) {
                 LightParams next = *lp;
                 if (fieldId == kLightInt) {
-                    next.intensity = static_cast<f32>(std::clamp(newValue * 0.01, 0.0, 10000.0));
+                    if (newValue == lp->percent() || !next.setPercent(newValue)) continue;
                 } else if (fieldId == kLightTemp) {
                     next.temperatureK = static_cast<f32>(std::clamp(newValue, 1000.0, 40000.0));
                     next.color = kelvinToLinearRgb(next.temperatureK);
                 } else if (fieldId == kLightRad) {
-                    next.radius = static_cast<f32>(std::clamp(newValue, 0.0, 90.0));
+                    if (newValue < 0 || newValue > LightParams::maxRadius(lp->kind) || newValue == lp->radius) continue;
+                    next.radius = newValue;
                 } else if (fieldId == kLightColR) {
                     next.color.x = static_cast<f32>(std::clamp(newValue, 0.0, 4.0));
                 } else if (fieldId == kLightColG) {
@@ -1345,15 +1308,18 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
         } else if (fieldId == kExtDepth || fieldId == kExtBevel || fieldId == kExtEndBevel) {
             if (const cad::ExtrudeParams* ep = scene.extrudeParams(tgt)) {
                 cad::ExtrudeParams next = *ep;
-                const f64 v = newValue * invSc;
+                const f64 mm = newValue * (1000 * invSc);
+                if (!std::isfinite(mm) || (fieldId != kExtDepth && mm < 0)) continue;
                 if (fieldId == kExtDepth) {
-                    next.depth = std::clamp(v, -1e4, 1e4);
+                    if (!next.exactDepth.assign(next.depth, mm)) continue;
                 } else if (fieldId == kExtBevel) {
-                    next.startBevelSize = std::clamp(v, 0.0, 1e3);
+                    if (ep->startMm() == mm) continue;
+                    next.exactStart.assign(next.startBevelSize, mm);
                     if (next.endBevelSize < 0.0) next.endBevelSize = next.bevelSize;
                     next.bevelSize = next.startBevelSize;
                 } else if (fieldId == kExtEndBevel) {
-                    next.endBevelSize = std::clamp(v, 0.0, 1e3);
+                    if (ep->endMm() == mm) continue;
+                    next.exactEnd.assign(next.endBevelSize, mm);
                     if (next.startBevelSize < 0.0) next.startBevelSize = next.bevelSize;
                 }
                 scene.setExtrudeParams(tgt, next, perItemUndo);
@@ -1367,31 +1333,37 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
         } else if (fieldId == kUniteRes || fieldId == kUniteSmooth || fieldId == kUniteOpt) {
             if (const cad::UniteParams* up = scene.uniteParams(tgt)) {
                 cad::UniteParams next = *up;
-                if (fieldId == kUniteRes)         next.resolution = static_cast<u32>(std::clamp(std::lround(newValue), 8l, 2048l));
-                else if (fieldId == kUniteSmooth) next.smoothingMm = std::clamp(newValue, 0.0, 100000.0);
-                else                              next.optimize   = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 100l));
+                if (fieldId == kUniteRes) {
+                    next.resolution = static_cast<u32>(newValue);
+                } else if (fieldId == kUniteSmooth) {
+                    if (!(newValue >= 0) || !std::isfinite(newValue)) continue;
+                    next.smoothingMm = newValue;
+                } else {
+                    if (!(newValue >= 0 && newValue <= 100 && std::trunc(newValue) == newValue)) continue;
+                    next.optimize = static_cast<u32>(newValue);
+                }
+                if (next == *up) continue;
                 scene.setUniteParams(tgt, next, perItemUndo);
             }
         } else if (fieldId >= kPlantSeed && fieldId <= kPlantDensity) {
             if (const plants::PlantParams* pp = scene.plantParams(tgt)) {
                 plants::PlantParams next = *pp;
-                if (fieldId == kPlantSeed)         next.seed      = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 99999l));
-                else if (fieldId == kPlantDay)     next.dayOfYear = std::round(std::clamp(newValue, 1.0, 365.0));
-                else if (fieldId == kPlantGrowth)  next.growth    = std::clamp(newValue, 0.0, 100.0);
-                else                               next.density   = std::clamp(newValue, 0.0, 100.0);
+                patchPlant(next);
+                if (next.seed == pp->seed && next.dayOfYear == pp->dayOfYear &&
+                    next.growth == pp->growth && next.density == pp->density) continue;
                 scene.setPlantParams(tgt, next, perItemUndo);
             }
         } else if (fieldId == kCamFov || fieldId == kCamResX || fieldId == kCamResY || fieldId == kCamSamples) {
             if (const CameraParams* cp = scene.cameraParams(tgt)) {
                 CameraParams next = *cp;
-                if (fieldId == kCamFov)          next.fovDeg  = std::clamp(newValue, 10.0, 140.0);
-                else if (fieldId == kCamResX)    next.resX    = static_cast<u32>(std::clamp<i64>(std::llround(newValue), 8ll, 8192ll));
-                else if (fieldId == kCamResY)    next.resY    = static_cast<u32>(std::clamp<i64>(std::llround(newValue), 8ll, 8192ll));
+                if (fieldId == kCamFov)          next.fovDeg  = validFovDeg(newValue) ? newValue : cp->fovDeg;
+                else if (fieldId == kCamResX)    next.resX    = CameraParams::clampSamples(newValue);
+                else if (fieldId == kCamResY)    next.resY    = CameraParams::clampSamples(newValue);
                 else if (fieldId == kCamSamples) next.samples = CameraParams::clampSamples(newValue);
                 if (next != *cp) scene.setCameraParams(tgt, next, perItemUndo);
             }
         } else if (fieldId == kSplineSubdiv) {
-            const u32 sub = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 256l));
+            const u32 sub = static_cast<u32>(newValue);
             if (const auto* sp = scene.splinePatchParams(tgt)) {
                 SplinePatchParams next = *sp;
                 next.subdiv = sub;
@@ -1408,7 +1380,8 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 scene.setSplineData(tgt, next, perItemUndo);
             }
         } else if (fieldId >= kParamDim1 && fieldId <= kParamDim5) {
-            const f64 v = std::clamp(newValue * invSc, 0.0, 1e5);
+            const f64 v = std::max(newValue * invSc, 0.0);
+            if (!std::isfinite(v * 1000.0)) continue;
             if (const auto* pd = scene.paramSolidDesc(tgt)) {
                 parametric::ParamSolidDesc next = *pd;
                 if (next.shape == SplineShapeType::Cube) {
@@ -1454,20 +1427,28 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
             } else if (const auto* ps = scene.paramSplineDesc(tgt)) {
                 parametric::ParamSplineDesc next = *ps;
                 if (next.shape == SplineShapeType::Gear || next.shape == SplineShapeType::Pulley) {
-                    const long minTeeth = (next.shape == SplineShapeType::Pulley) ? 8l : 4l;
-                    if (fieldId == kParamDim1)      next.teeth = static_cast<u32>(std::clamp(std::lround(newValue), minTeeth, 128l));
-                    else if (fieldId == kParamDim2) next.moduleMm = std::clamp(newValue * invSc * 1000.0, 0.01, 1000.0);
-                    else if (fieldId == kParamDim3) next.boreDiameter = std::clamp(newValue * invSc, 0.0, 1e5);
+                    if (fieldId == kParamDim1) {
+                        const bool pulley = next.shape == SplineShapeType::Pulley;
+                        if (newValue > (pulley ? spline_primitives::kMaxPulleyTeeth : spline_primitives::kMaxGearTeeth)) continue;
+                        next.teeth = static_cast<u32>(std::max(std::round(newValue), pulley ? 8.0 : 4.0));
+                    } else if (fieldId == kParamDim2) {
+                        if (!(v > 0.0)) continue;
+                        next.moduleMm = v * 1000.0;
+                    } else if (fieldId == kParamDim3) next.boreDiameter = v;
                     else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
                 } else if (next.shape == SplineShapeType::Helix) {
                     if (fieldId == kParamDim1)      next.startDiameter = v;
                     else if (fieldId == kParamDim2) next.endDiameter = v;
                     else if (fieldId == kParamDim3) next.pitch = v;
-                    else if (fieldId == kParamDim4) next.turns = std::clamp(newValue, 0.001, 256.0);
-                    else if (fieldId == kParamDim5) next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
+                    else if (fieldId == kParamDim4) {
+                        if (!(newValue > 0.0) || newValue > spline_primitives::kMaxTurns) continue;
+                        next.turns = newValue;
+                    } else if (fieldId == kParamDim5) next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
                 } else if (next.shape == SplineShapeType::Polyhedron) {
-                    if (fieldId == kParamDim1)      next.faces = static_cast<u32>(std::clamp(std::lround(newValue), 3l, 128l));
-                    else                            next.diameter = v;
+                    if (fieldId == kParamDim1) {
+                        if (newValue > kCageSpanCapacity) continue;
+                        next.faces = static_cast<u32>(std::max(std::round(newValue), 3.0));
+                    } else next.diameter = v;
                 } else if (next.shape == SplineShapeType::Text) {
                     if (fieldId == kParamDim1)      next.textHeight = v;
                     else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
@@ -1478,14 +1459,15 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                     if (fieldId == kParamDim1)      next.diameter = v;
                     else                            next.approxAngleDeg = std::clamp(newValue, 1.0, 180.0);
                 }
+                if ((next.shape == SplineShapeType::Helix && !std::isfinite(next.pitch * 1000.0 * next.turns)) ||
+                    (next.shape == SplineShapeType::Gear && !std::isfinite(next.moduleMm * next.teeth))) continue;
                 scene.setParamSplineDesc(tgt, next, perItemUndo);
             }
         }
     }
 
     if (batchUndo) {
-        const auto afterSnaps = captureAttrSnaps(scene, targets);
-        commitAttrSnapsUndo(scene, "Edit Attributes", beforeSnaps, afterSnaps);
+        scene.finishAttributes(beforeSnaps, "Edit Attributes");
     }
     return EditorHostEvent::None;
 }
@@ -1497,6 +1479,7 @@ std::string EditorUi::formatCompactNumber(f64 v, int maxDecimals) {
 EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore& scene, f64 unitScale) {
     NumericFieldSpec spec{};
     const f64 us = std::max(unitScale, 1e-6);
+    const f64 maxLength = std::numeric_limits<f64>::max() * std::min(1.0, us / 1000.0);
     if (fid >= kPosX && fid <= kPosZ) {
         spec.minVal = std::numeric_limits<f64>::lowest();
         spec.maxVal = std::numeric_limits<f64>::max();
@@ -1504,28 +1487,35 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
         return spec;
     }
     if (fid >= kRotX && fid <= kRotZ) {
-        spec.minVal = -1e6; spec.maxVal = 1e6; spec.stepFixed = 1.0; spec.prec = 2; spec.scrubQuantizePrec = false;
+        spec.minVal = std::numeric_limits<f64>::lowest(); spec.maxVal = std::numeric_limits<f64>::max();
+        spec.stepFixed = 1.0; spec.prec = 2; spec.scrubQuantizePrec = false;
         return spec;
     }
     if (fid >= kSclX && fid <= kSclZ) {
-        spec.minVal = 1e-6 * us; spec.maxVal = 1e7 * us; spec.minStep = 1e-6; spec.prec = 4; spec.scrubQuantizePrec = false;
+        spec.minVal = 0.0; spec.maxVal = std::numeric_limits<f64>::max(); spec.minStep = 1e-6; spec.prec = 4; spec.scrubQuantizePrec = false;
         return spec;
     }
     if (fid == kMatHue)    { spec.minVal = 0.0;   spec.maxVal = 360.0; spec.stepFixed = 1.0;  spec.prec = 1; spec.diagonal = true; return spec; }
     if (fid == kMatIor)    { spec.minVal = 1.0;   spec.maxVal = 4.0;   spec.stepFixed = 0.01; spec.prec = 3; spec.diagonal = true; return spec; }
-    if (fid == kMatSssRad) { spec.minVal = 0.001; spec.maxVal = 1e6;   spec.minStep   = 0.01; spec.prec = 3; spec.diagonal = true; return spec; }
-    if (fid == kMatEmm)    { spec.minVal = 0.0;   spec.maxVal = 1e9;   spec.stepFixed = 1.0;  spec.prec = 1; spec.diagonal = true; return spec; }
-    if (fid == kMatBump)   { spec.minVal = 0.0;   spec.maxVal = 1e9;   spec.stepFixed = 1.0;  spec.prec = 1; spec.diagonal = true; return spec; }
+    if (fid == kMatSssRad) { spec.minVal = MaterialRecord::minRadius; spec.maxVal = MaterialRecord::maxRadius; spec.minStep = 0.01; spec.prec = 3; spec.diagonal = true; return spec; }
+    if (fid == kMatEmm || fid == kMatBump) { spec.minVal = 0.0; spec.maxVal = MaterialRecord::maxStrength; spec.stepFixed = 1.0; spec.prec = 1; spec.diagonal = true; return spec; }
     if (isMaterialField(fid)) { spec.minVal = 0.0; spec.maxVal = 100.0; spec.stepFixed = 1.0; spec.prec = 1; spec.diagonal = true; return spec; }
 
     switch (fid) {
-    case kTlCurFrame:    spec.isInt = true; spec.minVal = 0.0;  spec.maxVal = 1e6; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kTlTotalFrames: spec.isInt = true; spec.minVal = 1.0;  spec.maxVal = 1e6; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kTlCurFrame:    spec.isInt = true; spec.minVal = 0.0;  spec.maxVal = TimelineState::maxExactFrame; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kTlTotalFrames: spec.isInt = true; spec.minVal = 1.0;  spec.maxVal = TimelineState::maxExactFrame; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kMeshCreaseDeg: spec.minVal = 0.0; spec.maxVal = 180.0; spec.stepFixed = 1.0; spec.prec = 2; return spec;
-    case kSoftSelRadius: spec.minVal = 1e-12 * us; spec.maxVal = 500.0 * us; spec.stepFixed = 0.001 * us; spec.minStep = 1e-6; spec.prec = 2; return spec;
-    case kLightInt:        spec.minVal = 0.0; spec.maxVal = 1e6; spec.stepFixed = 1.0; spec.prec = 1; return spec;
+    case kSoftSelRadius: spec.minVal = 0.0; spec.maxVal = std::numeric_limits<f64>::max(); spec.stepFixed = 0.001 * us; spec.minStep = 1e-6; spec.prec = 2; return spec;
+    case kLightInt:        spec.minVal = 0.0; spec.maxVal = maxLightPercent; spec.stepFixed = 1.0; spec.prec = 1; return spec;
     case kLightTemp:       spec.minVal = 1000.0; spec.maxVal = 40000.0; spec.stepFixed = 50.0; spec.prec = 0; return spec;
-    case kLightRad:        spec.minVal = 0.0; spec.maxVal = 90.0;  spec.stepFixed = 0.5; spec.prec = 1; return spec;
+    case kLightRad: {
+        const auto* light = scene.lightParams(scene.selectedEntity());
+        spec.minVal = 0.0;
+        spec.maxVal = LightParams::maxRadius(light ? light->kind : LightKind::Directional);
+        spec.stepFixed = 0.5;
+        spec.prec = 1;
+        return spec;
+    }
     case kLightColR:
     case kLightColG:
     case kLightColB:       spec.minVal = 0.0; spec.maxVal = 4.0;   spec.stepFixed = 0.02; spec.prec = 2; return spec;
@@ -1536,52 +1526,52 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     case kClnSeed:         spec.isInt = true; spec.minVal = 0.0; spec.maxVal = UINT32_MAX; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kClnSpaceX:
     case kClnSpaceY:
-    case kClnSpaceZ:       spec.minVal = -1e4 * us; spec.maxVal = 1e4 * us; spec.prec = 2; return spec;
-    case kClnRadius:       spec.minVal = 0.0; spec.maxVal = 1e4 * us; spec.prec = 2; return spec;
-    case kClnPoissonRad:   spec.minVal = 1e-6 * us; spec.maxVal = 1e4 * us; spec.prec = 2; return spec;
-    case kClnSplineStep:   spec.minVal = 1e-6 * us; spec.maxVal = 1e5 * us; spec.prec = 2; return spec;
-    case kClnSplineOffset: spec.minVal = -1e5 * us; spec.maxVal = 1e5 * us; spec.prec = 2; return spec;
-    case kClnAngle:      spec.minVal = -3600.0; spec.maxVal = 3600.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
+    case kClnSpaceZ:
+    case kClnSplineOffset: spec.minVal = -maxLength; spec.maxVal = maxLength; spec.prec = 2; return spec;
+    case kClnSplineStep:   spec.minVal = kClonerMinStep * us; spec.maxVal = maxLength; spec.prec = 2; return spec;
+    case kClnAngle:        spec.minVal = std::numeric_limits<f64>::lowest(); spec.maxVal = std::numeric_limits<f64>::max(); spec.stepFixed = 1.0; spec.prec = 1; return spec;
+    case kClnRadius:
+    case kClnPoissonRad:
     case kClnRandPosX:
     case kClnRandPosY:
-    case kClnRandPosZ:   spec.minVal = 0.0; spec.maxVal = 1e5 * us; spec.prec = 2; return spec;
+    case kClnRandPosZ:   spec.minVal = 0.0; spec.maxVal = maxLength; spec.prec = 2; return spec;
     case kClnRandAngX:
     case kClnRandAngY:
-    case kClnRandAngZ:   spec.minVal = 0.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
+    case kClnRandAngZ:   spec.minVal = 0.0; spec.maxVal = std::numeric_limits<f64>::max(); spec.stepFixed = 1.0; spec.prec = 1; return spec;
     case kClnRandSclX:
     case kClnRandSclY:
     case kClnRandSclZ:   spec.minVal = 0.0; spec.maxVal = 99.9; spec.stepFixed = 1.0; spec.prec = 1; return spec;
-    case kExtDepth:      spec.minVal = -1e4 * us; spec.maxVal = 1e4 * us; spec.prec = 2; return spec;
+    case kExtDepth:      spec.minVal = -maxLength; spec.maxVal = maxLength; spec.prec = 2; return spec;
     case kExtBevel:
-    case kExtEndBevel:   spec.minVal = 0.0; spec.maxVal = 1e3 * us; spec.prec = 2; return spec;
+    case kExtEndBevel:   spec.minVal = 0.0; spec.maxVal = maxLength; spec.prec = 2; return spec;
     case kLatAngle:      spec.minVal = 0.0; spec.maxVal = 360.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
-    case kUniteRes:      spec.isInt = true; spec.minVal = 8.0; spec.maxVal = 2048.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kUniteSmooth:   spec.minVal = 0.0; spec.maxVal = 100000.0; spec.prec = 6; return spec;
+    case kUniteRes:      spec.isInt = true; spec.minVal = 1.0; spec.maxVal = unite_kernel::maxResolution; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kUniteSmooth:   spec.minVal = 0.0; spec.maxVal = std::numeric_limits<f64>::max(); spec.prec = 6; return spec;
     case kUniteOpt:      spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 100.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kPlantSeed:     spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 99999.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kPlantSeed:     spec.isInt = true; spec.minVal = 0.0; spec.maxVal = UINT32_MAX; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kPlantDay:      spec.isInt = true; spec.minVal = 1.0; spec.maxVal = 365.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kPlantGrowth:
     case kPlantDensity:  spec.minVal = 0.0; spec.maxVal = 100.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
-    case kCurvSmooth:    spec.minVal = 0.0; spec.maxVal = 1e4 * us; spec.stepFixed = 1.0; spec.prec = 2; return spec;
-    case kCurvAngle:     spec.minVal = 1.0; spec.maxVal = 60.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
-    case kCurvDev:       spec.minVal = 1e-4 * us; spec.maxVal = 1e4 * us; spec.stepFixed = 0.05; spec.prec = 3; return spec;
+    case kCurvSmooth:    spec.minVal = 0.0; spec.maxVal = maxLength; spec.stepFixed = 1.0; spec.prec = 2; return spec;
+    case kCurvAngle:     spec.minVal = std::numeric_limits<f64>::denorm_min(); spec.maxVal = 180.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
+    case kCurvDev:       spec.minVal = 0.0; spec.maxVal = maxLength; spec.stepFixed = 0.05; spec.prec = 3; return spec;
     case kPhysStiff:
     case kPhysDamp:
     case kPhysBend:
     case kPhysFollow:    spec.minVal = 0.0; spec.maxVal = 1.0; spec.stepFixed = 0.02; spec.prec = 2; return spec;
     case kPhysGravityX:
     case kPhysGravityY:
-    case kPhysGravityZ:  spec.minVal = -100.0; spec.maxVal = 100.0; spec.stepFixed = 0.1; spec.prec = 2; return spec;
-    case kPhysGroundY:   spec.minVal = -1e5 * us; spec.maxVal = 1e5 * us; spec.prec = 2; return spec;
-    case kPhysIters:     spec.isInt = true; spec.minVal = 1.0; spec.maxVal = 32.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kPhysVertMass:  spec.minVal = 0.0;  spec.maxVal = 1000.0; spec.stepFixed = 0.05; spec.prec = 2; return spec;
-    case kCamFov:        spec.minVal = 10.0; spec.maxVal = 140.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
+    case kPhysGravityZ:  spec.maxVal = std::numeric_limits<f64>::max() / 1000.0; spec.minVal = -spec.maxVal; spec.stepFixed = 0.1; spec.prec = 2; return spec;
+    case kPhysGroundY:   spec.maxVal = SplinePhysicsTag::maxCoordinateMm * (us / 1000.0); spec.minVal = -spec.maxVal; spec.prec = 2; return spec;
+    case kPhysIters:     spec.isInt = true; spec.minVal = 1.0; spec.maxVal = UINT32_MAX; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kPhysVertMass:  spec.minVal = 0.0;  spec.maxVal = std::numeric_limits<f64>::max(); spec.stepFixed = 0.05; spec.prec = 2; return spec;
+    case kCamFov:        spec.minVal = kMinFovDeg; spec.maxVal = kMaxFovDeg; spec.stepFixed = 1.0; spec.prec = 1; return spec;
     case kCamResX:
-    case kCamResY:       spec.isInt = true; spec.minVal = 8.0; spec.maxVal = 8192.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kCamResY:
     case kCamSamples:    spec.isInt = true; spec.minVal = 1.0; spec.maxVal = static_cast<f64>(UINT32_MAX); spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kSplineSubdiv:  spec.isInt = true; spec.minVal = 1.0; spec.maxVal = 256.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kSplineSubdiv:  spec.isInt = true; spec.minVal = 1.0; spec.maxVal = patch_lod::maxPackedSubdivision; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kSplineApproxDeg: spec.minVal = 1.0; spec.maxVal = 180.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kQuadPatchCells:  spec.isInt = true; spec.minVal = 6.0; spec.maxVal = 6000.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kQuadPatchCells:  spec.isInt = true; spec.minVal = cad::QuadSplinePatchParams::minCells; spec.maxVal = UINT32_MAX; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     default: break;
     }
 
@@ -1591,6 +1581,9 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     }
 
     if (fid >= kParamDim1 && fid <= kParamDim5) {
+        // Check expansion before applying. Clamping a typo to the largest
+        // feasible count would allocate a full cage and create an Undo.
+        spec.maxVal = std::numeric_limits<f64>::max();
         const EntityId sel = scene.selectedEntity();
         if (sel.isValid() && scene.isAlive(sel)) {
             if (const auto* pd = scene.paramSolidDesc(sel)) {
@@ -1606,30 +1599,30 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
                     spec.minVal = 1.0; spec.maxVal = 180.0; spec.stepFixed = 1.0; spec.prec = 0;
                     return spec;
                 }
-                spec.minVal = 0.0; spec.maxVal = 1e5 * us; spec.prec = 2;
+                spec.minVal = 0.0; spec.prec = 2;
                 return spec;
             }
             if (const auto* ps = scene.paramSplineDesc(sel)) {
                 if ((ps->shape == SplineShapeType::Gear || ps->shape == SplineShapeType::Pulley) && fid == kParamDim1) {
                     spec.isInt = true;
                     spec.minVal = (ps->shape == SplineShapeType::Pulley) ? 8.0 : 4.0;
-                    spec.maxVal = 128.0; spec.stepFixed = 1.0; spec.prec = 0;
+                    spec.stepFixed = 1.0; spec.prec = 0;
                     return spec;
                 }
                 if ((ps->shape == SplineShapeType::Gear || ps->shape == SplineShapeType::Pulley) && fid == kParamDim2) {
-                    spec.minVal = 0.01 * us * 0.001; spec.maxVal = 1000.0 * us * 0.001; spec.prec = 3;
+                    spec.minVal = 0.0; spec.prec = 3;
                     return spec;
                 }
                 if ((ps->shape == SplineShapeType::Gear || ps->shape == SplineShapeType::Pulley) && fid == kParamDim3) {
-                    spec.minVal = 0.0; spec.maxVal = 1e5 * us; spec.prec = 2;
+                    spec.minVal = 0.0; spec.prec = 2;
                     return spec;
                 }
                 if (ps->shape == SplineShapeType::Polyhedron && fid == kParamDim1) {
-                    spec.isInt = true; spec.minVal = 3.0; spec.maxVal = 128.0; spec.stepFixed = 1.0; spec.prec = 0;
+                    spec.isInt = true; spec.minVal = 3.0; spec.stepFixed = 1.0; spec.prec = 0;
                     return spec;
                 }
                 if (ps->shape == SplineShapeType::Helix && fid == kParamDim4) {
-                    spec.minVal = 0.001; spec.maxVal = 256.0; spec.minStep = 1e-3; spec.prec = 3;
+                    spec.minVal = 0.0; spec.minStep = 1e-3; spec.prec = 3;
                     return spec;
                 }
                 const bool isApprox =
@@ -1644,7 +1637,7 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
                     spec.minVal = 1.0; spec.maxVal = 180.0; spec.stepFixed = 1.0; spec.prec = 0;
                     return spec;
                 }
-                spec.minVal = 0.0; spec.maxVal = 1e5 * us; spec.prec = 2;
+                spec.minVal = 0.0; spec.prec = 2;
                 return spec;
             }
         }
@@ -1654,14 +1647,14 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
 
 f64 EditorUi::readAttrNumericForEntity(const SceneStore& scene, EntityId sel, u32 fieldId, const EditorUiState& state) const {
     if (!sel.isValid() || !scene.isAlive(sel)) return 0.0;
-    const f64 sc = displayUnitScale(displayUnit_);
+    const f64 sc = scene.displayUnit().perMeter();
     if (fieldId == kMeshCreaseDeg) {
         if (const auto* pp = scene.plantParams(sel))      return static_cast<f64>(pp->creaseAngleDeg);
         if (const auto* sap = scene.stockAssetParams(sel)) return static_cast<f64>(sap->creaseAngleDeg);
         return static_cast<f64>(state.selectedCreaseDeg);
     }
     if (const LightParams* lp = scene.lightParams(sel)) {
-        if (fieldId == kLightInt)  return static_cast<f64>(lp->intensity) * 100.0;
+        if (fieldId == kLightInt)  return lp->percent();
         if (fieldId == kLightTemp) return static_cast<f64>(lp->temperatureK);
         if (fieldId == kLightRad)  return lp->radius;
         if (fieldId == kLightColR) return lp->color.x;
@@ -1698,9 +1691,9 @@ f64 EditorUi::readAttrNumericForEntity(const SceneStore& scene, EntityId sel, u3
         }
     }
     if (const cad::ExtrudeParams* ep = scene.extrudeParams(sel)) {
-        if (fieldId == kExtDepth)      return ep->depth * sc;
-        if (fieldId == kExtBevel)      return (ep->startBevelSize >= 0.0 ? ep->startBevelSize : ep->bevelSize) * sc;
-        if (fieldId == kExtEndBevel)   return (ep->endBevelSize >= 0.0 ? ep->endBevelSize : ep->bevelSize) * sc;
+        if (fieldId == kExtDepth)      return ep->offsetMm() * (sc / 1000);
+        if (fieldId == kExtBevel)      return ep->startMm() * (sc / 1000);
+        if (fieldId == kExtEndBevel)   return ep->endMm() * (sc / 1000);
     }
     if (const cad::LatheParams* lp = scene.latheParams(sel); lp && fieldId == kLatAngle) return lp->angleDeg;
     if (const cad::UniteParams* up = scene.uniteParams(sel)) {
@@ -1838,7 +1831,7 @@ f64 EditorUi::getCurrentNumericValue(const SceneStore& scene,
     if (fieldId == kTlCurFrame)    return scene.animation().timeline().currentFrame;
     if (fieldId == kTlTotalFrames) return scene.animation().timeline().endFrame;
     if (fieldId == kMeshCreaseDeg) return static_cast<f64>(state.selectedCreaseDeg);
-    if (fieldId == kSoftSelRadius) return static_cast<f64>(state.softSelRadius) * displayUnitScale(displayUnit_);
+    if (fieldId == kSoftSelRadius) return static_cast<f64>(state.softSelRadius) * scene.displayUnit().perMeter();
     if (fieldId >= kPosX && fieldId <= kSclZ) {
         Vec3d p{}, r{}, s{};
         readSelectedCoords(scene, space, pivotEdit, p, r, s, meshes, compSel);

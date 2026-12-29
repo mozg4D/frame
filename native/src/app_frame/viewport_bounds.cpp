@@ -1,5 +1,7 @@
 #include "viewport_tools.hpp"
+#include "editor/inspection.hpp"
 #include <cstring>
+#include <limits>
 
 namespace frame::app {
 
@@ -165,43 +167,24 @@ bool computeEntityTightWorldAabb(const SceneStore& scene,
                                  Vec3d& outLo,
                                  Vec3d& outHi) {
     if (!rootId.isValid() || !scene.isAlive(rootId)) return false;
-    outLo = {1e30, 1e30, 1e30};
-    outHi = {-1e30, -1e30, -1e30};
-    bool any = false;
-
-    auto expandPt = [&](Vec3d p) {
-        outLo.x = std::min(outLo.x, p.x); outLo.y = std::min(outLo.y, p.y); outLo.z = std::min(outLo.z, p.z);
-        outHi.x = std::max(outHi.x, p.x); outHi.y = std::max(outHi.y, p.y); outHi.z = std::max(outHi.z, p.z);
-        any = true;
-    };
-    auto expandLocalBox = [&](const Aabb3f& b, const Mat4d& world) {
-        if (b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z) return;
-        for (u32 m = 0; m < 8u; ++m) {
-            const Vec3d lp{
-                (m & 1u) ? static_cast<f64>(b.max.x) : static_cast<f64>(b.min.x),
-                (m & 2u) ? static_cast<f64>(b.max.y) : static_cast<f64>(b.min.y),
-                (m & 4u) ? static_cast<f64>(b.max.z) : static_cast<f64>(b.min.z)
-            };
-            expandPt(world.transformPoint(lp));
-        }
-    };
+    editor::PointBounds bounds;
     auto expandEntitySlot = [&](u32 slot, const Mat4d& world) {
         const u32 mi = scene.meshIndices()[slot];
         if (mi < assets.canonical.size() && assets.canonical[mi].bounds.min.x <= assets.canonical[mi].bounds.max.x) {
-            expandLocalBox(assets.canonical[mi].bounds, assets.canonical[mi].placedFrame(world));
+            bounds.addBox(assets.canonical[mi].placedFrame(world), assets.canonical[mi].bounds);
             return;
         }
         if (const auto* sd = scene.splineData(scene.entityIds()[slot]); sd && !sd->cage.vertices.empty()) {
             const Aabb3f sb = spline_edit::computeCageAabb(sd->cage);
-            expandLocalBox(sb, world);
+            bounds.addBox(world, sb);
             return;
         }
         if (mi != kInvalidU32) {
             const auto& ls = scene.localSpheres()[slot];
             const Vec3d wc = world.transformPoint({ls.x, ls.y, ls.z});
             const f64 r = std::max(static_cast<f64>(ls.r) * world.maxAxisScale(), 1e-4);
-            expandPt({wc.x - r, wc.y - r, wc.z - r});
-            expandPt({wc.x + r, wc.y + r, wc.z + r});
+            bounds.add({wc.x - r, wc.y - r, wc.z - r});
+            bounds.add({wc.x + r, wc.y + r, wc.z + r});
         }
     };
 
@@ -220,12 +203,12 @@ bool computeEntityTightWorldAabb(const SceneStore& scene,
                     if (occ.ownerId != rootId) continue;
                     if (occ.meshIndex < assets.canonical.size() &&
                         assets.canonical[occ.meshIndex].bounds.min.x <= assets.canonical[occ.meshIndex].bounds.max.x) {
-                        expandLocalBox(assets.canonical[occ.meshIndex].bounds, occ.world);
+                        bounds.addBox(occ.world, assets.canonical[occ.meshIndex].bounds);
                     }
                 }
             }
         }
-        if (!any) {
+        if (bounds.empty()) {
             expandEntitySlot(rootSlot, scene.worldTransforms()[rootSlot]);
             const auto kids = scene.childrenOf(rootId);
             if (!kids.empty()) {
@@ -238,13 +221,15 @@ bool computeEntityTightWorldAabb(const SceneStore& scene,
         }
     }
 
-    if (!any) {
+    if (bounds.empty()) {
         const Vec3d p = scene.worldTransforms()[rootSlot].translationVec();
         const f64 r = std::max(1e-5, cam.worldPerPixelAt(p, std::max(paneH, 1u)) * 12.0);
-        expandPt({p.x - r, p.y - r, p.z - r});
-        expandPt({p.x + r, p.y + r, p.z + r});
+        bounds.add({p.x - r, p.y - r, p.z - r});
+        bounds.add({p.x + r, p.y + r, p.z + r});
     }
-    return any;
+    outLo = bounds.min;
+    outHi = bounds.max;
+    return !bounds.empty();
 }
 
 void appendProjectedBoundsFlashBox(Vec3d lo,
@@ -270,7 +255,7 @@ void appendProjectedBoundsFlashBox(Vec3d lo,
     const bool ortho    = cam.isOrtho();
     const f64  nearP    = static_cast<f64>(cam.nearPlane());
     const f64  farP     = static_cast<f64>(cam.farPlane());
-    const f64  halfH    = std::max(cam.orthoHalfHeight(), 1e-6);
+    const f64  halfH    = cam.orthoHalfHeight();
     const f64  halfW    = halfH * aspect;
     const f64  tanHalfY = std::tan(static_cast<f64>(cam.fovYRad()) * 0.5);
     const f64  invTanY  = 1.0 / std::max(tanHalfY, 1e-6);
@@ -494,15 +479,16 @@ void appendSelectionBoundsFlashForPane(const SceneStore& scene,
 }
 
 bool computeSelectionOrSceneBoundsD(const SceneStore& scene, Vec3d& outMin, Vec3d& outMax) {
-    outMin = {1e30, 1e30, 1e30};
-    outMax = {-1e30, -1e30, -1e30};
+    constexpr f64 inf = std::numeric_limits<f64>::infinity();
+    outMin = {inf, inf, inf};
+    outMax = {-inf, -inf, -inf};
     bool any = false;
     auto expandSlot = [&](u32 slot) {
         if (scene.meshIndices()[slot] == kInvalidU32) return;
         const auto& ls = scene.localSpheres()[slot];
         const Mat4d w = scene.placedEntityWorld(scene.entityIds()[slot], scene.worldTransforms()[slot]);
         const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
-        const f64 r = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 1e-4);
+        const f64 r = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 0.0);
         outMin.x = std::min(outMin.x, wc.x - r);
         outMin.y = std::min(outMin.y, wc.y - r);
         outMin.z = std::min(outMin.z, wc.z - r);
@@ -543,7 +529,7 @@ void frameSelectionOrScene(const SceneStore& scene, ViewportCamera& cam) {
     if (computeSelectionOrSceneBoundsD(scene, lo, hi)) {
         const Vec3d c = (lo + hi) * 0.5;
         const f64 rad = length(hi - lo) * 0.5;
-        cam.frameBounds(c, std::max(rad * 1.45, 1e-4));
+        cam.frameBounds(c, rad * 1.45);
     } else if (cam.isOrtho()) {
         cam.setOrthoCenterAndHalfHeight({0.0, 1.0, 0.0}, 8.0);
     } else {
@@ -558,7 +544,7 @@ void frameAllPanes(const SceneStore& scene, std::array<ViewportPane, 4>& panes) 
         if (any) {
             const Vec3d c = (lo + hi) * 0.5;
             const f64 rad = length(hi - lo) * 0.5;
-            p.cam.frameBounds(c, std::max(rad * 1.45, 1e-4));
+            p.cam.frameBounds(c, rad * 1.45);
         } else if (p.cam.isOrtho()) {
             p.cam.setOrthoCenterAndHalfHeight({0.0, 1.0, 0.0}, 8.0);
         } else {

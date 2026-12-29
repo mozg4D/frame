@@ -30,10 +30,10 @@ export function transferSeed(count,paste){
 }
 
 export const transferCases=[
-  // live, retired, added, expected success
-  [510,0,1,true],[511,0,1,true],[512,0,1,false],[511,0,2,false],
-  [1,4094,2,true],[1,4095,1,true],[1,4096,1,false],[1,4095,2,false],
-  [1,1,0,true] // a retired-only source root must not overwrite the destination
+  // live, retired, added
+  [510,0,1],[511,0,1],[512,0,1],[511,0,2],
+  [1,4094,2],[1,4095,1],[1,4096,1],[1,4095,2],
+  [1,1,0] // a retired-only source root must not overwrite the destination
 ];
 
 export function transferDestination(live,retired){
@@ -153,42 +153,31 @@ async function roundTrip(from,to,file,state,label){
 
 export function authorTransferInterchange(web,desktop){
   return withTransfers(web,desktop,async({id,writer,call,paste,apply,hosts,results})=>{
-    for(const [live,retired,count,ok] of transferCases){
+    for(const [live,retired,count] of transferCases){
       const label=[id,writer,live,retired,count].join(' ');
       console.log('START',label);
       await prepare(call,transferSeed(count,paste),paste);
       const input=transferDestination(live,retired);
-      const pending=await destination(call,input,label);
-      const result={id,writer,live,retired,count,accepted:ok,readers:[]};
-      if(!ok){
-        // Both forms of the same input have positive controls in this suite.
-        await assert.rejects(()=>apply(count),/author (?:data|record|envelope|identity|history)|retired (?:author )?IDs|Merge failed|Paste produced no nodes/i);
-        assert.deepEqual(await before(call,input.root,'Resident',[0,1],label+' refused'),pending);
-        await history(call,'redo');
-        await before(call,input.root,'Pending',[1,0],label+' retained Redo');
-        await call('scene.update',{id:anchor,name:'Further edit'});
-        await history(call,'undo');
-        await before(call,input.root,'Pending',[1,1],label+' continued Undo');
-      }else{
-        await apply(count);
-        const state=await importedState(call,input.root,count,label);
-        await after(call,state,[1,0],label+' admitted');
-        await history(call,'undo');
-        const token=await before(call,state.inverse,'Resident',[0,1],label+' inverse');
-        if(count){
-          await conflict(()=>replace(call,'scene',[...input.root.records,{...sourceRecord(1),id:state.fresh}],token));
-          assert.deepEqual(await before(call,state.inverse,'Resident',[0,1],label+' no reuse'),token);
-        }
-        await history(call,'redo');
-        await after(call,state,[1,0],label+' replay');
-        const file=await save(call);
-        for(const [reader,to] of hosts){
-          await roundTrip(call,to,file,state,label+' to '+reader);
-          result.readers.push(reader);
-        }
+      await destination(call,input,label);
+      const result={id,writer,live,retired,count,accepted:true,readers:[]};
+      await apply(count);
+      const state=await importedState(call,input.root,count,label);
+      await after(call,state,[1,0],label+' admitted');
+      await history(call,'undo');
+      const token=await before(call,state.inverse,'Resident',[0,1],label+' inverse');
+      if(count){
+        await conflict(()=>replace(call,'scene',[...input.root.records,{...sourceRecord(1),id:state.fresh}],token));
+        assert.deepEqual(await before(call,state.inverse,'Resident',[0,1],label+' no reuse'),token);
+      }
+      await history(call,'redo');
+      await after(call,state,[1,0],label+' replay');
+      const file=await save(call);
+      for(const [reader,to] of hosts){
+        await roundTrip(call,to,file,state,label+' to '+reader);
+        result.readers.push(reader);
       }
       results.push(result);
-      console.log('PASS',label,ok?'admission and replay':'refusal and continuation');
+      console.log('PASS',label,'admission and replay');
     }
   });
 }

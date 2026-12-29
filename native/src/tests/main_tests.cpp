@@ -1,9 +1,11 @@
+#include "core/expansion_budget.hpp"
 #include "core/job_system.hpp"
 #include "mcp_hub/mcp_json.hpp"
 #include "core/math.hpp"
 #include "core/pure_math.hpp"
 #include "core/slot_map.hpp"
 #include "scene/animation_eval.hpp"
+#include "scene/lighting.hpp"
 #include "scene/morph_math.hpp"
 #include "core/types.hpp"
 #include "core/utf8_path.hpp"
@@ -20,7 +22,7 @@
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "geometry/belt_routing.hpp"
-#include "geometry/boolean_kernel.hpp"
+#include "geometry/boolean_kernel_internal.hpp"
 #include "geometry/cad_generators.hpp"
 #include "geometry/clearance_kernel.hpp"
 #include "geometry/stock_audit.hpp"
@@ -29,6 +31,7 @@
 #include "geometry/spline_generators.hpp"
 #include "geometry/spline_outline.hpp"
 #include "geometry/canonical_mesh.hpp"
+#include "geometry/mesh_incidence.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/gpu_geometry_generator.hpp"
@@ -230,6 +233,34 @@ static void testCoreMath() {
     const Vec4f farPt  = p.mulVec4({0.0f, 0.0f, -10000.0f, 1.0f});
     CHECK(std::abs(nearPt.z / nearPt.w - 1.0f) < 1e-5f, "Reverse-Z maps near plane to 1.0");
     CHECK((farPt.z / farPt.w) > 0.0f && (farPt.z / farPt.w) < 1e-4f, "Reverse-Z maps far plane near 0.0");
+
+    for (const f64 extent : {1e-20, 1e-8, 2e8, 1e25}) {
+        ViewportCamera cam(ViewKind::Top);
+        cam.setOrthoCenterAndHalfHeightMm({}, extent * 1000.0);
+        const auto before = cam.capturePose();
+        CHECK(cam.orthoHalfHeightMm() == extent * 1000.0 && std::abs(cam.orthoHalfHeight() / extent - 1.0) < 1e-14, "Ortho span preserves authored scale");
+        cam.updateMatrices(1, {});
+        const Mat4f ident = Mat4f::mul(cam.viewProjCameraRel(), cam.invViewProjCameraRel());
+        for (int i = 0; i < 16; ++i)
+            CHECK(std::abs(ident.m[i] - (i % 5 == 0 ? 1.0f : 0.0f)) < 1e-5f, "Ortho inverse is scale independent");
+        Vec2f screen{};
+        CHECK(cam.projectWorldToScreen({extent * 0.5, 0, 0}, 100, 100, screen) && std::abs(screen.x - 75) < 1e-4f, "Ortho projection follows span");
+        const auto mm = cam.projectWorldMmToScreen(nullptr, {extent * 500, 0, 0}, 100, 100);
+        CHECK(mm.visible && std::abs(mm.screen.x - 75) < 1e-8, "Shared projection agrees with ortho span");
+        cam.zoomAtCursor(1, 75, 50, 100, 100, nullptr);
+        CHECK(std::abs(cam.orthoHalfHeight() / extent - 0.87) < 1e-14 && cam.projectWorldToScreen({extent * 0.5, 0, 0}, 100, 100, screen) &&
+              std::abs(screen.x - 75) < 1e-4f, "Ortho wheel keeps cursor anchor at each scale");
+        cam.restorePose(before);
+        cam.setOrthoCenterAndHalfHeightMm({}, std::numeric_limits<f64>::max());
+        CHECK(cam.orthoHalfHeight() == before.orthoHalfHeight, "Unrepresentable scale leaves view unchanged");
+        cam.setViewKind(ViewKind::Perspective);
+        cam.setTargetAndAngles({}, 0, 0, extent);
+        const Vec3d origin{};
+        cam.zoomAtCursor(1, 50, 50, 100, 100, &origin);
+        CHECK(std::abs(cam.distance() / extent - 0.87) < 1e-14 && cam.projectWorldToScreen({}, 100, 100, screen) &&
+              cam.projectWorldMmToScreen(nullptr, {}, 100, 100).visible &&
+              std::abs(screen.x - 50) < 1e-4f, "Perspective wheel respects depth without a world-unit cap");
+    }
 
     // 3. Octahedral normal packing precision
     const Vec3f dirs[4] = {
@@ -453,6 +484,24 @@ static void testSoaScene500k(JobSystem& jobs) {
 }
 
 static void testMeshletizer() {
+    for (float angle : {30.f, 90.f, 160.f}) {
+        const auto rad = angle * 0.01745329252f;
+        CanonicalMesh mesh;
+        mesh.positions = {{-1, 0, 0}, {1, 0, 0}, {-1, 1, 0}, {1, -std::cos(rad), std::sin(rad)}};
+        mesh.indices = {0, 1, 2, 1, 0, 3};
+        auto reversed = mesh;
+        std::swap(reversed.indices[3], reversed.indices[4]);
+        mesh.computeCreaseNormalsPreservingRows();
+        reversed.computeCreaseNormalsPreservingRows();
+        const auto report = geometry::inspectTopology(reversed.positions, reversed.indices, 44, {}, true);
+        CHECK(report.orientationWarnings == 1 && std::abs(report.maxAngle - angle) < 1e-4 &&
+              report.hard == (angle > 44) && report.uniqueVertices == 4 && report.aliasMismatches == 0,
+              "Edge direction corrects the dihedral while retaining the winding warning");
+        CHECK(dot(mesh.normals[mesh.indices[0]], reversed.normals[reversed.indices[0]]) > .99999f &&
+              dot(mesh.normals[mesh.indices[4]], reversed.normals[reversed.indices[3]]) < -.99999f,
+              "Winding transports signed smooth aliases and preserves sharp folds");
+    }
+
     std::printf("[Test] CanonicalMesh & Meshletizer ...\n");
     // Coincident faces can have independent selections, edge masks and materials.
     CanonicalMesh duplicate{};
@@ -463,7 +512,47 @@ static void testMeshletizer() {
     duplicate.triMaterialIds = {1,1,1,2,0};
     duplicate.materialPalette = {7,11};
     duplicate.recomputeBounds();
-    const auto packed = buildMeshlets(duplicate);
+    auto packed = buildMeshlets(duplicate);
+    CHECK(packed.materialHigh.empty(), "Small material palettes add no triangle storage");
+    auto many = duplicate;
+    many.triMaterialIds = {0,255,256,257,65535};
+    many.materialPalette.resize(65535);
+    const auto verifySlots = [&](const MeshletizedMesh& draw) {
+        if (draw.materialHigh.size() != 2) return false;
+        for (size_t i = 0; i < draw.meshletTriToCanonTri.size(); ++i) {
+            const u32 high = (draw.materialHigh[i / 4] >> (8 * (i % 4))) & 255;
+            if ((high * 256 + (draw.meshletTriangles[i] >> 24)) != many.triMaterialIds[draw.meshletTriToCanonTri[i]]) return false;
+        }
+        return true;
+    };
+    CHECK(verifySlots(buildMeshlets(many)), "Wide material slots include 256 and the full uint16 range");
+    packed.syncMaterialTable(many);
+    CHECK(verifySlots(packed), "Material palette growth preserves exact triangle slots");
+    many.triMaterialIds.set(1, 511);
+    CHECK(packed.syncMaterialTable(many) && verifySlots(packed), "Repainting only high bits updates the same palette");
+    many.triMaterialIds.set(1, 255);
+    CHECK(packed.syncMaterialTable(many) && verifySlots(packed), "Undo repaints the compact extension");
+    many.materialPalette[0] = 100;
+    CHECK(!packed.syncMaterialTable(many) && packed.materialTable[0] == 100, "Palette-only remaps retain packed triangles");
+    CHECK(!many.triMaterialIds.wide() && many.triMaterialIds.byteSize() == 10, "Ordinary faces retain compact slots");
+    MaterialSlotMap slots;
+    const auto next = many.materialSlot(70000, slots);
+    many.triMaterialIds.set(4, next);
+    packed.syncMaterialTable(many);
+    CHECK(next == 65536 && many.materialSlot(70000, slots) == next && many.triMaterialIds.wide() &&
+          packed.materialHigh.size() == packed.totalTriangles, "First 32-bit material remains assigned");
+    for (size_t i = 0; i < packed.materialHigh.size(); ++i) {
+        CHECK(packed.materialHigh[i] == many.triMaterialIds[packed.meshletTriToCanonTri[i]],
+              "GPU face order preserves wide and inherited slots");
+    }
+    const auto wideGroups = many.facesByMaterial();
+    CHECK(wideGroups[254] == std::vector<u32>{1} && wideGroups[255] == std::vector<u32>{2} &&
+          wideGroups[65535] == std::vector<u32>{4} && wideGroups.front().empty(),
+          "HASH material groups preserve palette and face order without inherited faces");
+    many.triMaterialIds.set(4, 0);
+    CHECK(packed.syncMaterialTable(many) && std::count(packed.materialHigh.begin(), packed.materialHigh.end(), 0u) == 2,
+          "Removing a 32-bit face mask restores inheritance without changing the palette");
+    packed.syncMaterialTable(duplicate);
     std::vector<u32> seen(5);
     for (u32 m = 0; m < packed.lod0MeshletCount; ++m) {
         const auto& group = packed.meshlets[m];
@@ -766,6 +855,16 @@ static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& s
 static void testSplinePatchGenerator() {
     std::printf("[Test] SYNC-001 SplinePatch SPL1 Codec & Gregory Evaluator ...\n");
 
+    {
+        SplineAuthoringBlob many{}, restored{};
+        many.type = SplineShapeType::Spline;
+        for (u32 i = 0; i < 300; ++i) many.params.push_back({std::to_string(i), true});
+        std::vector<u8> bytes;
+        CHECK(encodeSplineBlob(many, bytes) && decodeSplineBlob(bytes, restored) && restored.params.size() == 300,
+              "SLP1 accepts a complete parameter list beyond 256");
+        bytes[5] = bytes[6] = 255;
+        CHECK(!decodeSplineBlob(bytes, restored), "SLP1 rejects an impossible count before reserving rows");
+    }
     // 1. Curved cube cage round-trip via SPL1 binary blob
     SplineAuthoringBlob blob{};
     blob.type = SplineShapeType::SplinePatch;
@@ -938,8 +1037,8 @@ static void testSplinePatchGenerator() {
              {0.f, 1u}, {8.f, 1u}, {8.01f, 3u}, {24.f, 3u}, {24.01f, 8u}, {320.f, 8u}}}) {
         CHECK(patch_lod::tier(8, pixels) == expected, "Organic 8 uses the 8 / 3 / 1 viewport tiers");
     }
-    CHECK(patch_lod::organic(256, 5000, 1) == 20 && patch_lod::organic(256, 5000, 0.4) == 8,
-          "Lower tiers scale the capped full grid, including very large surfaces");
+    CHECK(patch_lod::organic(257, 1) == 257 && patch_lod::organic(257, 0.4) == 103,
+          "Lower tiers scale the authored full Organic grid");
     CHECK(patch_lod::tier(256, 256) == 41 && patch_lod::tier(256, 8) == 1,
           "Maximum subdivision still reaches the coarsest tier");
     patch_lod::Profile cpu{}, gpu{};
@@ -963,7 +1062,7 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
     std::printf("[Test] SYNC-004 Binary HASH v1 Codec, Gzip, FrameValue & Real Web Assets ...\n");
 
     // 1. Gzip round-trip
-    std::vector<u8> sample(4096);
+    std::vector<u8> sample(4 * 32768 + 37); // Several DEFLATE history windows and a partial tail.
     for (size_t i = 0; i < sample.size(); ++i) sample[i] = static_cast<u8>((i % 37) ^ ((i >> 6) & 7));
     std::vector<u8> gz, ungz;
     std::string err;
@@ -971,6 +1070,24 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
     CHECK(gz.size() < sample.size(), "gzipCompress actually compressed repetitive data");
     CHECK(io::gzipDecompress(gz, ungz, 0, &err), "gzipDecompress succeeded");
     CHECK(ungz == sample, "gzip round-trip bit-exact");
+    {
+        size_t offset = 0;
+        auto compare = [&](std::span<const u8> block) {
+            if (block.size() > sample.size() - offset ||
+                !std::equal(block.begin(), block.end(), sample.begin() + offset)) return false;
+            offset += block.size();
+            return true;
+        };
+        CHECK(io::visitGzip(gz, sample.size(), compare) && offset == sample.size(), "Streaming gzip preserves history");
+        auto accept = [](auto) { return true; };
+        CHECK(!io::visitGzip(gz, sample.size() - 1, accept), "Streaming gzip counts already delivered bytes");
+        gz.back() ^= 64;
+        CHECK(!io::visitGzip(gz, 0, accept), "Forged gzip ISIZE is rejected");
+        gz.back() ^= 64;
+        gz[gz.size() - 8] ^= 1;
+        CHECK(!io::visitGzip(gz, 0, accept), "Streaming gzip validates the complete CRC");
+        gz[gz.size() - 8] ^= 1;
+    }
 
     // 2. FrameValue round-trip (nested object + array + typed float32/uint32 + bool/int/double/string/null)
     hash::FrameValue fv{};
@@ -1200,6 +1317,7 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
             SceneStore sc;
             std::vector<CanonicalMesh> ms;
             sc.setCanonicalMeshesRef(&ms);
+            sc.ensureDefaultMaterial();
             MaterialRecord mr{}; mr.uid = sc.allocateFreshGuid(); mr.name = "Paint";
             const u32 mid = sc.addMaterial(mr);
             CanonicalMesh cube{};
@@ -1228,6 +1346,11 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
             CHECK(hash::exportSceneToHash(sc, ms, bytes), "PLA + mat anim export succeeds");
             hash::HashDocument doc{};
             CHECK(hash::decodeHashBytes(bytes, doc), "PLA + mat anim decode succeeds");
+            CHECK(doc.materials.size() == 1 && doc.materials.front().uid == mr.uid,
+                  "Saving a painted mesh does not accumulate generated Defaults");
+            ms[0].materialPalette.push_back(0u);
+            CHECK(!sc.hasUnusedGeneratedDefault(ms), "An implicit palette binding retains Default");
+            ms[0].materialPalette.clear();
             const auto* gMats = doc.globalParameters ? doc.globalParameters->findKey("materials") : nullptr;
             CHECK(gMats && gMats->arrayVal.size() == 1 && gMats->arrayVal[0].arrayVal.size() == 3 &&
                   gMats->arrayVal[0].arrayVal[0].strVal.rfind("mat:", 0) == 0,
@@ -2793,6 +2916,99 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
 
     CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
 
+    {
+        SceneStore layers;
+        std::vector<CanonicalMesh> meshes(2);
+        meshes[0].positions = {{-1, -1, 0}, {1, -1, 0}, {1, -.1f, 0}};
+        meshes[1].positions = {{-1, -1, 0}, {1, -1, 0}, {0, 1, 0}};
+        for (auto& m : meshes) { m.indices = {0, 1, 2}; m.recomputeBounds(); }
+        EntityCreateDesc d{};
+        d.meshIndex = 0;
+        d.localSphere = meshes[0].sphere;
+        d.local = Mat4d::translation({0, 0, 2});
+        for (int i = 0; i < 512; ++i) layers.createEntity(d);
+        d.meshIndex = 1;
+        d.localSphere = meshes[1].sphere;
+        std::array<EntityId, 40> expected{};
+        for (size_t i = 0; i < expected.size(); ++i) {
+            d.local = Mat4d::translation({0, 0, -f64(i) * .01});
+            expected[i] = layers.createEntity(d);
+        }
+        layers.evaluateHierarchy(jobs);
+        const Vec3d origin{0, 0, 4}, direction{0, 0, -1};
+        const auto all = editor::rayPickAllEntities(layers, meshes, origin, direction);
+        const auto one = editor::rayPickAllEntities(layers, meshes, origin, direction, 1);
+        CHECK(all.size() == expected.size() && std::equal(all.begin(), all.end(), expected.begin(),
+              [](const auto& hit, EntityId id) { return hit.id == id; }) && one.size() == 1 && one[0].id == expected.front(),
+              "All layers survive any number of nearer sphere misses, with explicit result counts applied last");
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({}, 0, 0, 4);
+        cam.updateMatrices(16.0f / 9.0f, layers.gpuOrigin());
+        editor::ClickStackPicker stack;
+        bool cycles = true;
+        for (size_t i = 0; i <= expected.size(); ++i) {
+            const EntityId id = stack.resolveClick(layers, meshes, cam, 1280, 720, 640, 360, expected.front());
+            cycles &= id == expected[i % expected.size()];
+            layers.selectSingle(id);
+        }
+        CHECK(cycles, "Repeated picks cycle every layer past the former 32-result boundary");
+        layers.bumpMaterialRevision();
+        CHECK(stack.resolveClick(layers, meshes, cam, 1280, 720, 640, 360, expected.front()) == expected.front(),
+              "Material changes invalidate click stacks before advancing");
+        SceneStore tie;
+        MaterialRecord glass{};
+        glass.opac = 65;
+        const u32 mat = tie.addMaterial(std::move(glass));
+        meshes[0] = meshes[1];
+        meshes[0].materialPalette.resize(65536, mat);
+        meshes[0].triMaterialIds = {65536};
+        d.meshIndex = 0;
+        const EntityId masked = tie.createEntity(d);
+        d.meshIndex = 1;
+        const EntityId solid = tie.createEntity(d);
+        tie.evaluateHierarchy(jobs);
+        const auto hits = editor::rayPickAllEntities(tie, meshes, origin, direction);
+        CHECK(hits.size() == 2 && hits[0].id == solid && hits[1].id == masked,
+              "Opaque face wins equal depth against a transparent wide-slot mask");
+    }
+
+    for (bool generated : {false, true}) {
+        SceneStore colors;
+        if (generated) colors.ensureDefaultMaterial();
+        MaterialRecord red{};
+        red.uid = colors.allocateFreshGuid();
+        red.name = generated ? "Red" : "Default"; // An imported first slot is still authored.
+        red.s = 100;
+        const u32 explicitId = colors.addMaterial(std::move(red));
+        EntityCreateDesc d{};
+        d.meshIndex = 0;
+        const auto subject = colors.createEntity(d);
+        d.colorRgba8 = packRgba8(60, 150, 220, 255);
+        d.roughness8 = 40;
+        d.metallic8 = 110;
+        const auto inlineColor = colors.createEntity(d);
+        colors.evaluateHierarchy(jobs);
+        std::vector<GpuInstanceData> gpu;
+        std::vector<u32> dirty;
+        const auto sync = [&] { colors.syncGpuInstances({}, jobs, gpu, dirty); };
+        sync();
+        CHECK(((gpu[0].flagsAndMaterial & kEntityUseMaterialId) != 0) == generated &&
+              (!generated || !(gpu[0].flagsAndMaterial >> 8)) && colors.materialIds()[0] == kInvalidU32,
+              "Only the generated Default can shade an unassigned object without creating a tag");
+        const auto inlineFlags = gpu[1].flagsAndMaterial;
+        colors.setEntityMaterial(subject, explicitId);
+        colors.setEntityMaterial(inlineColor, explicitId);
+        sync();
+        CHECK((gpu[0].flagsAndMaterial & kEntityUseMaterialId) && (gpu[0].flagsAndMaterial >> 8) == explicitId,
+              "Explicit material zero remains addressable");
+        colors.setEntityMaterial(subject, kInvalidU32);
+        colors.setEntityMaterial(inlineColor, kInvalidU32);
+        sync();
+        CHECK(gpu[0].colorRgba8 == kUnboundColor && !(inlineFlags & kEntityUseMaterialId) &&
+              gpu[1].flagsAndMaterial == inlineFlags && gpu[1].colorRgba8 == d.colorRgba8,
+              "Removing the assignment restores both the neutral and custom inline appearance");
+    }
+
     // 1. Unified Chronological History across Create, Rename, Visibility, Enabled, Material, Reparent, Group, Ungroup, Duplicate, Paste, Rescale, AutoPivot, Delete
     EntityCreateDesc dA{};
     dA.name        = "PartA";
@@ -2976,27 +3192,27 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         CHECK(cs.textureAssets()[tIdx].encodedBytes.size() == 4096u && cs.textureAssets()[tIdx].path == "coalesce.png",
               "C-19 coalesceUndoEntriesSince retains leased texture payload");
 
-        // C-16: step cap <= 500 + transferHistory(true) never evicts just-undone entry
+        // C-16: byte pressure governs retention on both branches
         SceneStore bs;
         EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "StepGrp";
         const EntityId gid = bs.createEntity(gd);
         bs.clearHistory();
         for (int i = 1; i <= 520; ++i) bs.setObjectPositionMm(gid, 0u, static_cast<f64>(i), false, true);
-        CHECK(bs.undoDepth() == 500u, "C-16 enforces 500-step cap on undo stack");
-        CHECK(bs.undo() && bs.redoDepth() == 1u && bs.redo() && bs.undoDepth() == 500u,
-              "C-16 Undo/Redo round-trip at step cap");
+        CHECK(bs.undoDepth() == 520u, "C-16 retains all small actions beyond the old step limit");
+        CHECK(bs.undo() && bs.redoDepth() == 1u && bs.redo() && bs.undoDepth() == 520u,
+              "C-16 Undo/Redo round-trip with a long history");
 
-        // C-56: UndoMark coalescing stays 1-Undo atomic even at 500-step cap eviction
+        // C-56: UndoMark coalescing stays 1-Undo atomic across many older edits
         auto cam1Res = editor::createCamera(bs, Mat4d::identity());
-        CHECK(cam1Res.ok && cam1Res.affectedEntity.isValid(), "C-56 create initial camera at step cap");
+        CHECK(cam1Res.ok && cam1Res.affectedEntity.isValid(), "C-56 create initial camera with a long history");
         const EntityId cam1 = cam1Res.affectedEntity;
         for (int i = 0; i < 505; ++i) bs.setNameWithUndo(cam1, "Cam_" + std::to_string(i));
-        CHECK(bs.undoDepth() == 500u, "C-56 at 500-step cap before second camera");
+        CHECK(bs.undoDepth() == 1026u, "C-56 both edit sequences survive the first camera");
         auto cam2Res = editor::createCamera(bs, Mat4d::translation({1.0, 2.0, 3.0}));
-        CHECK(cam2Res.ok && cam2Res.affectedEntity.isValid(), "C-56 create second camera at step cap");
+        CHECK(cam2Res.ok && cam2Res.affectedEntity.isValid(), "C-56 create second camera with a long history");
         const EntityId cam2 = cam2Res.affectedEntity;
         CHECK(bs.undo() && !bs.isAlive(cam2) && (bs.flags()[bs.toDense(cam1)] & kEntityEnabled) != 0u,
-              "C-56 single Undo at step cap destroys Cam2 and re-enables Cam1");
+              "C-56 single Undo with a long history destroys Cam2 and re-enables Cam1");
 
         // C25-05: Oak Plant Undo+Redo with assigned Cube and addMaterialWithUndo restores exact Oak Bark index
         SceneStore os;
@@ -3349,6 +3565,22 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                   s9.meshIndices()[s9.toDense(e9a)] != s9.meshIndices()[s9.toDense(e9b)] &&
                   m9[s9.meshIndices()[s9.toDense(e9b)]].triMaterialIds.empty(),
                   "C43-01 direct UI assignMaskedMaterialWithUndo COW-clones shared meshIndex");
+            const auto ownerSlot = [&] { return s9.meshIndices()[s9.toDense(e9a)]; };
+            const auto faceSlot = [&](u32 face) {
+                const auto& slots = m9[ownerSlot()].triMaterialIds;
+                return face < slots.size() ? slots[face] : 0u;
+            };
+            const u32 detached = ownerSlot();
+            const Vec3f* positions = m9[detached].positions.data();
+            const std::vector<u32> secondMask = {3u};
+            CHECK(s9.assignMaskedMaterialWithUndo(e9a, mid9, secondMask, {}) && m9.size() == 2 &&
+                  ownerSlot() == detached && m9[detached].positions.data() == positions && faceSlot(0) && faceSlot(3),
+                  "Repeated mask edits retain the owner's geometry and keep the other mesh private");
+            CHECK(s9.undo() && faceSlot(0) && !faceSlot(3) && s9.undo() && ownerSlot() == 0 &&
+                  s9.redo() && faceSlot(0) && !faceSlot(3) && s9.redo() && faceSlot(3) && ownerSlot() == detached &&
+                  m9[detached].positions.data() == positions && m9[0].triMaterialIds.empty(),
+                  "Undo and Redo retain the shared source and reuse the original fork");
+
 
             // C43-02: non-Undo applySceneControlProperty visible/enabled preserves pending Redo
             s9.setNameWithUndo(e9b, "Sh9B_Tmp");
@@ -4006,6 +4238,15 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                     for (int k = 0; k < 12; ++k) badChunk.push_back(0u);
                     hash::HashDocument badDoc{};
                     CHECK(!hash::decodeHashBytes(badChunk, badDoc), "C-110 decodeHashBytes rejects unsupported chunk bFlags");
+                    auto* table = badChunk.data() + badChunk.size() - 36;
+                    std::memset(table + 20, 0, 4);
+                    CHECK(hash::decodeHashBytes(badChunk, badDoc) && badDoc.objects.size() == 1 &&
+                          badDoc.objects[0].positions.size() == 3, "Valid raw HASH chunk decodes");
+                    const u32 forged = 0xFFFFFFFCu;
+                    std::memcpy(table, &forged, 4);
+                    std::memcpy(table + 8, &forged, 4);
+                    CHECK(!hash::decodeHashBytes(badChunk, badDoc) && badDoc.objects.empty(),
+                          "A valid chunk count cannot justify an unbacked HASH output length");
                 }
 
                 // C-111 (C54-01) & C-112 (C54-02): History-leased mesh COW & shared convertMeshEntityToSplinePatchInPlace
@@ -4317,7 +4558,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                             EntityCreateDesc fg2d{}; fg2d.kind = EntityKind::Group; fg2d.name = "G2"; fg2d.parent = fc; const EntityId fg2 = fs.createEntity(fg2d);
                             fs.selectSingle(fg);
                             CHECK(fs.rescaleSelectedOrScene(10.0, true), "freezeGroupPivots rescale G");
-                            CHECK(!fs.hasGroupPivot(fs.toDense(fg2)), "freezeGroupPivots stops at Cloner boundary");
+                            CHECK(!fs.hasExplicitPivot(fs.toDense(fg2)), "freezeGroupPivots stops at Cloner boundary");
                         }
                         // R12 mirrored/sheared G + nonzero pivot on D + R13 2^50mm precision + HASH round-trip
                         {
@@ -4564,13 +4805,18 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                     CanonicalMesh palMesh = primitives::makeCube(1.0f, 1.0f, 1.0f);
                     palMesh.materialPalette = {palIdA, palIdB};
                     palMesh.triMaterialIds.assign(palMesh.indices.size() / 3u, 1u);
-                    palMesh.triMaterialIds[0] = 2u;
+                    palMesh.triMaterialIds.set(0, 2u);
                     msM.push_back(std::move(palMesh));
                     EntityCreateDesc mMD{}; mMD.name = "PalObj"; mMD.kind = EntityKind::Mesh; mMD.meshIndex = 0; mMD.materialId = palIdA;
                     const EntityId eM = scM.createEntity(mMD);
                     const std::string eMH = scM.guids()[scM.toDense(eM)].toHex();
                     editor::CommandBus busM;
                     editor::registerCoreSceneCommands(busM, scM, nullptr, &msM);
+                    const auto directIds = msM[0].triMaterialIds;
+                    const auto directPalette = msM[0].materialPalette;
+                    const auto originalPalette = [&] {
+                        return msM.size() == 1 && msM[0].materialPalette == directPalette && msM[0].triMaterialIds == directIds;
+                    };
                     const u64 rev0 = scM.meshPaletteRevision();
                     const std::string rAsg = editor::executeFrameAiJson(
                         "{\"op\":\"call\",\"tool\":\"material.assign\",\"args\":{\"id\":\"" + eMH +
@@ -4578,11 +4824,12 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                     const u64 rev1 = scM.meshPaletteRevision();
                     const bool uM1 = scM.undo();
                     const u64 rev2 = scM.meshPaletteRevision();
-                    const bool palAfterAsgUndo = (msM[0].materialPalette.size() == 2u && msM[0].triMaterialIds.size() == 12u);
+                    const bool palAfterAsgUndo = originalPalette();
                     const std::string rRem = editor::executeFrameAiJson(
                         "{\"op\":\"call\",\"tool\":\"material.remove\",\"args\":{\"id\":\"" + eMH + "\"}}", busM, scM);
                     const bool uM2 = scM.undo();
-                    const bool palAfterRemUndo = (msM[0].materialPalette.size() == 2u && msM[0].triMaterialIds.size() == 12u);
+                    const bool palAfterRemUndo = originalPalette() && scM.redo() && msM[0].materialPalette.empty() &&
+                                                  msM[0].triMaterialIds.empty() && scM.undo() && originalPalette();
                     CHECK(rAsg.find("\"ok\":true") != std::string::npos && rRem.find("\"ok\":true") != std::string::npos &&
                           uM1 && uM2 && palAfterAsgUndo && palAfterRemUndo && rev1 > rev0 && rev2 > rev1,
                           "C-119/C-120 material.assign/remove restore direct mesh palette on Undo and bump meshPaletteRevision");
@@ -4861,7 +5108,7 @@ static void testCorePolygonModelingAndPrimitives() {
     // 4. Single-Vertex Auto-Weld (stationary target pos, zero-area cleanup, UV & K.faces preserved)
     CanonicalMesh weldCube = primitives::makeCube(1.0f, 1.0f, 1.0f);
     weldCube.triMaterialIds.assign(12, 0u);
-    weldCube.triMaterialIds[0] = 2u;
+    weldCube.triMaterialIds.set(0, 2u);
     const auto wTopo = mesh_edit::LogicalMeshTopology::build(weldCube);
     // Find an adjacent edge (a, b) and move vertex a onto b!
     const u32 srcV = wTopo.uniqueEdges[0].a;
@@ -4954,6 +5201,12 @@ static void testRadiance() {
     CHECK(!io::inspectRadiance(data, 8192, 4096), "Reject a repeat past the scanline");
     CHECK(!io::inspectRadiance(make("-Y 8192 +X 16384", {}), 16384, 8192), "Reject empty large images before allocation");
     CHECK(!io::inspectRadiance(make("-Y 1 +X 18446744073709551617", {1,2,3,4}), 16384, 8192), "Reject width overflow");
+    data = make("-Y 1 +X 65537", {});
+    data.resize(data.size() + 65537 * 4, 128);
+    img = io::inspectRadiance(data);
+    CHECK(img && io::decodeRadiance(*img, pixels, 2, 1, 60000) && pixels[4] == .5f &&
+          !io::inspectRadiance(data, 65536, 1), "Large raw RGBE widths obey only explicit destination constraints");
+    CHECK(!io::inspectRadiance(make("-Y 1 +X 2147483649", {1,2,3,4})), "Reject wrapped RGBE row size");
     data = make("+Y 2 +X 1", {255,2,3,0, 128,64,32,129});
     img = io::inspectRadiance(data, 8192, 4096);
     const std::array<f32,8> topDown{1,.5f,.25f,1, 0,0,0,1};
@@ -5763,6 +6016,98 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
     const f64 volAfter = cad::computeSignedMeshVolume(meshes[sc.meshIndices()[sc.toDense(extId)]]);
     CHECK(volAfter > volBefore * 1.85, "Doubling Extrude depth doubles live solid volume");
 
+    // A bolt mounted on the blank is not a profile. An Instance of the
+    // actual profile, in contrast, must follow both its cage and its pivot.
+    {
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::ParamSolid;
+        desc.parent = extId;
+        desc.paramSolidDesc.shape = SplineShapeType::Bolt;
+        desc.paramSolidDesc.hardwareType = "DIN 912";
+        const auto bolt = sc.createEntity(desc);
+        desc = {};
+        desc.kind = EntityKind::Extrude;
+        const auto copy = sc.createEntity(desc);
+        desc.kind = EntityKind::Instance;
+        desc.parent = copy;
+        desc.instanceParams.sourceGuid = sc.guids()[sc.toDense(profileId)];
+        const auto link = sc.createEntity(desc);
+        auto evaluate = [&] {
+            sc.evaluateHierarchy(jobs);
+            sc.evaluateCadGenerators(meshes, rebuilt);
+        };
+        auto rebuiltOnly = [&](std::initializer_list<EntityId> owners) {
+            if (rebuilt.size() != owners.size()) return false;
+            for (auto id : owners) if (std::ranges::find(rebuilt, sc.meshIndices()[sc.toDense(id)]) == rebuilt.end()) return false;
+            return true;
+        };
+        evaluate();
+        CHECK(rebuiltOnly({extId, bolt, copy}), "Initial assembly publishes both blanks and the bolt");
+        sc.setLocalTransform(bolt, Mat4d::translation({0, .1, 0}));
+        evaluate();
+        CHECK(rebuilt.empty(), "Moving hardware mounted on an Extrude leaves all CAD geometry intact");
+        auto hw = *sc.paramSolidDesc(bolt);
+        hw.hardwareType = "DIN 7985 H";
+        sc.setParamSolidDesc(bolt, hw, true);
+        evaluate();
+        CHECK(rebuiltOnly({bolt}), "Changing a bolt type replaces one mesh");
+        CHECK(sc.undo(), "Undo type");
+        evaluate();
+        CHECK(rebuiltOnly({bolt}), "Undo replaces only the bolt");
+        CHECK(sc.redo(), "Redo type");
+        evaluate();
+        CHECK(rebuiltOnly({bolt}), "Redo replaces only the bolt");
+        const std::array ids{bolt};
+        const auto depth = sc.undoDepth();
+        const auto name = parametric::hardwareAutoName(hw);
+        sc.setName(bolt, name);
+        auto edit = sc.beginAttributes(ids);
+        auto next = hw;
+        next.hardwareType = "DIN 912";
+        const auto renamed = parametric::editHardware(hw, next, name);
+        CHECK(!renamed.empty() && parametric::editHardware(hw, next, "Motor bolt").empty(),
+              "Hardware edits keep manually authored names");
+        sc.setName(bolt, renamed);
+        sc.setParamSolidDesc(bolt, next, false);
+        sc.finishAttributes(edit);
+        CHECK(*sc.paramSolidDesc(bolt) == hw && sc.names()[sc.toDense(bolt)] == name && sc.undoDepth() == depth,
+              "Attribute cancel restores parameters and automatic name without a history step");
+        edit = sc.beginAttributes(ids);
+        sc.finishAttributes(edit, "Edit Attributes");
+        CHECK(sc.undoDepth() == depth, "Unchanged attributes do not consume history");
+        edit = sc.beginAttributes(ids);
+        sc.setName(bolt, renamed);
+        sc.setParamSolidDesc(bolt, next, false);
+        sc.finishAttributes(edit, "Edit Attributes");
+        evaluate();
+        CHECK(sc.undoDepth() == depth + 1 && rebuiltOnly({bolt}), "One viewport edit publishes a single bolt");
+        CHECK(sc.undo() && *sc.paramSolidDesc(bolt) == hw && sc.names()[sc.toDense(bolt)] == name,
+              "Typed attribute Undo restores both name and catalogue dimensions");
+        evaluate();
+        CHECK(rebuiltOnly({bolt}), "Attribute Undo also keeps unrelated geometry");
+        sc.clearHistory();
+
+        sc.setLocalTransform(link, Mat4d::translation({.1, 0, 0}));
+        evaluate();
+        CHECK(rebuiltOnly({copy}), "A profile occurrence moves in its own generator");
+        sc.setLocalPivot(profileId, Mat4d::translation({.1, 0, 0}));
+        evaluate();
+        CHECK(rebuiltOnly({copy}), "Only the Instance consumes the profile pivot");
+        sc.setLocalTransform(profileId, Mat4d::translation({0, .1, 0}));
+        evaluate();
+        CHECK(rebuiltOnly({extId}), "The Instance cancels the source world transform");
+        sc.setSplineData(profileId, *sc.splineData(profileId), false);
+        evaluate();
+        CHECK(rebuiltOnly({extId, copy}), "An edited cage reaches both direct and referenced consumers");
+        sc.setParamSolidDesc(bolt, hw, false);
+        sc.markCadDirty();
+        evaluate();
+        CHECK(rebuilt.size() >= 2, "A full invalidation supersedes a pending local change");
+        sc.destroyEntity(link);
+        sc.destroyEntity(copy);
+        sc.destroyEntity(bolt);
+        evaluate();
+    }
     const Guid128 profileGuid = sc.guids()[sc.toDense(profileId)];
     const auto rBake = bus.dispatch("scene.convert", {{"id", extId}});
     CHECK(rBake.ok && rBake.affectedEntity == extId && sc.kinds()[sc.toDense(extId)] == EntityKind::SplinePatch,
@@ -5781,6 +6126,24 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
 }
 
 static void testCadBooleanAndRetopology(JobSystem& jobs) {
+    {
+        // A cut produces a middle vertex on one side of a long edge and a
+        // zero-area triangle on the other. Exercise 4,101 repair boundaries.
+        std::vector<f32> points;
+        std::vector<u32> faces;
+        constexpr u32 n = 1367;
+        for (u32 i = 0; i < n; ++i) {
+            const f32 x = 4.0f * i;
+            points.insert(points.end(), {x,0,0, x+2,0,0, x,2,0, x,0,2, x+1,0,0});
+            for (u32 v : {0,2,1, 1,2,3, 2,0,3, 0,4,3, 4,1,3, 0,1,4}) faces.push_back(i * 5 + v);
+        }
+        cad::boolean_kernel::detail::CleanFloatResult out;
+        std::string error;
+        CHECK(cad::boolean_kernel::detail::cleanBooleanFloatMesh(points, faces, true, {}, {}, out, error) &&
+              out.check.topologyValid && out.check.conformedEdges == n &&
+              out.positions == points && out.indices.size() == faces.size(),
+              "Exact boundary repair retains small features and removes collinear faces across all shells");
+    }
     std::printf("[Test] Stage 3.6: Exact 3D CSG Boolean (Union/Subtract/Intersect) & Curvature-Guided Retopology ...\n");
 
     const CanonicalMesh boxA = primitives::makeCube(1.0f, 1.0f, 1.0f); // [0..1]^3, vol = 1.0
@@ -5901,6 +6264,17 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
         cSc.evaluateHierarchy(jobs);
         CHECK(!cSc.evaluateCadGenerators(cMeshes, creb) && creb.empty(),
               "Moving unrelated entity skips both SplinePatch and cached Boolean");
+
+        cSc.bumpMaterialRevision();
+        cSc.setLocalTransform(unrelId, Mat4d::translation({-6.0, 1.0, 0.0}));
+        cSc.evaluateHierarchy(jobs);
+        CHECK(!cSc.evaluateCadGenerators(cMeshes, creb) && creb.empty(),
+              "A material shelf revision must not invalidate the next unrelated edit");
+        cSc.markMeshPaletteDirty();
+        cSc.setLocalTransform(unrelId, Mat4d::translation({-7.0, 1.0, 0.0}));
+        cSc.evaluateHierarchy(jobs);
+        CHECK(cSc.evaluateCadGenerators(cMeshes, creb) && creb.size() == 1u && creb[0] == boolMeshIdx,
+              "Mesh palette changes still refresh Boolean face assignments");
 
         // Rigidly moving the Boolean parent (children inherit same relative transform) MUST NOT rebuild!
         cSc.setLocalTransform(boolId, Mat4d::translation({2.0, 3.0, 0.0}));
@@ -6581,7 +6955,7 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
         std::string adErr;
         CHECK(!sc.authorData().replace(Guid128{}, {"ctrl.main", "data", "frame.test", "v2", 0}, 999, &adErr),
               "AuthorData CAS mismatch rejected");
-        CHECK(sc.authorData().remove(Guid128{}, "ctrl.main", &adErr), "AuthorData remove tombstones id");
+        CHECK(sc.authorData().remove(Guid128{}, "ctrl.main"), "AuthorData remove tombstones id");
         CHECK(!sc.authorData().replace(Guid128{}, {"ctrl.main", "data", "frame.test", "reborn", 0}, std::nullopt, &adErr),
               "AuthorData tombstoned id cannot be reused in document");
         CHECK(sc.authorData().replace(Guid128{}, {"ctrl.v2", "data", "frame.test", "alive", 0}, std::nullopt, &adErr),
@@ -7391,7 +7765,15 @@ static void testFullCoreDx12Sync009OrganicIsoparmsAndGlass(JobSystem& jobs, cons
     CHECK(std::abs(orgVol - cpuOrgVol) < 0.05 && orgVol > 5.0 && cadVol > 5.0,
           "GPU csOrganicEval matches CPU Organic volume exactly and CAD/Organic both produce valid solid volumes");
     std::printf("  Volumes: CAD=%.3f, GPU_Organic=%.3f, CPU_Organic=%.3f\n", cadVol, orgVol, cpuOrgVol);
-    CHECK(clampSplinePatchSubdiv(256u, 5000u) < 256u, "FAST_PATCH_MAX_QUADS cap clamps extreme organic subdiv");
+    constexpr u64 patchMiB = 1ull << 20;
+    const patch_lod::Resources room{1024*patchMiB, 1024*patchMiB, 128*patchMiB};
+    CHECK(patch_lod::organicFits(1450, 1, 4, 4, false, room), "Organic above two million quads can fit");
+    CHECK(!patch_lod::organicFits(1450, 1, 4, 4, false, {room.host, room.device, 64*patchMiB}) &&
+          !patch_lod::organicFits(1450, 1, 4, 4, false, {room.host, 128*patchMiB, room.binding}) &&
+          !patch_lod::organicFits(1450, 1, 4, 4, false, {128*patchMiB, room.device, room.binding}) &&
+          !patch_lod::organicFits(UINT32_MAX, 1, 4, 4, false, room) &&
+          !patch_lod::organicFits(256, 5000, 4, 4, false, room),
+          "Organic refuses insufficient binding, GPU, host or index capacity before allocating");
 
     // 2. SolidIsoparms vs SolidWire vs Viewport Smart Glass Transparency in VisBufRenderer!
     render::VisBufRenderer visBuf;
@@ -7647,6 +8029,15 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         hdrBytes.pop_back();
         CHECK(!render::MaterialSystem::decodeRadianceHdrBytes(hdrBytes, hw, hh, hFloats) && !hw && !hh && hFloats.empty(),
               "No partial environment escapes the desktop decoder");
+        hdr = "#?RGBE\n\n-Y 1 +X 65537\n";
+        hdrBytes.assign(hdr.begin(), hdr.end());
+        hdrBytes.resize(hdrBytes.size() + 65537 * 4, 128);
+        CHECK(render::MaterialSystem::decodeRadianceHdrBytes(hdrBytes, hw, hh, hFloats) &&
+              hw == 65537 && hh == 1 && hFloats[hFloats.size() - 4] == .5f,
+              "Desktop decoder keeps the full source without a device constraint");
+        CHECK(render::MaterialSystem::decodeRadianceHdrBytes(hdrBytes, hw, hh, hFloats, 512) &&
+              hw == 512 && hh == 1 && hFloats.size() == 512 * 4 && hFloats.front() == .5f,
+              "Explicit device bounds select output samples during streamed RGBE decoding");
 #else
     reportUnavailable("Stage38: Windows MaterialSystem image decode and derived normal maps");
 #endif
@@ -8169,9 +8560,9 @@ static void testStage39HtmlUiParity(JobSystem& jobs, const std::filesystem::path
     // 2. All 7 Frame HTML Display Units (nm..km, default mm) + exact 256dip #panel / docked #frame-curves viewportRectPx
     {
         ui::EditorUi ed;
-        CHECK(ed.displayUnit() == ui::DisplayUnit::Millimeters, "Default DisplayUnit matches HTML (mm)");
-        CHECK(std::abs(ui::displayUnitScale(ui::DisplayUnit::Nanometers) - 1.0e9) < 1.0, "nm scale == 1e9");
-        CHECK(std::abs(ui::displayUnitScale(ui::DisplayUnit::Kilometers) - 0.001) < 1e-9, "km scale == 0.001");
+        CHECK(SceneStore{}.savedDisplayUnit() == kMillimeters, "Default DisplayUnit matches HTML (mm)");
+        CHECK(std::abs(kDisplayUnits[0].perMeter() - 1.0e9) < 1.0, "nm scale == 1e9");
+        CHECK(std::abs(kDisplayUnits[6].perMeter() - 0.001) < 1e-9, "km scale == 0.001");
         CHECK(ed.activeTab() == ui::PanelTab::Objects, "Default active tab matches HTML (Objects Library)");
 
         const Vec4f vpHide = ed.viewportRectPx(1440, 860, 1.0f, true);
@@ -11539,7 +11930,7 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
         CHECK(!editor::parseFiniteExpression("", badOut), "Rejects empty expression");
         CHECK(!editor::parseFiniteExpression("abc", badOut), "Rejects unknown identifier");
         const std::string longExpr(4100, '1');
-        CHECK(!editor::parseFiniteExpression(longExpr, badOut), "Rejects >4096 char expression");
+        CHECK(!editor::parseFiniteExpression(longExpr, badOut), "Reject an overflowing decimal literal");
     }
 
 #if !defined(FRAME_TEST_CPU_ONLY)
@@ -11555,7 +11946,11 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
               ui::EditorUi::formatCompactNumber(radius, 6) == "0.03", "G12-03 decimal radius differs from its display");
 
         SceneStore sc;
-        CHECK(ui::EditorUi::numericFieldSpec(ui::EditorUi::kCamResX, sc, 1000.0).minVal == 8.0, "CamResX minVal == 8");
+        for (const auto id : {ui::EditorUi::kCamResX, ui::EditorUi::kCamResY, ui::EditorUi::kCamSamples}) {
+            const auto spec = ui::EditorUi::numericFieldSpec(id, sc, 1000.0);
+            CHECK(spec.isInt && spec.minVal == 1.0 && spec.maxVal == static_cast<f64>(UINT32_MAX),
+                  "Camera dimensions and samples preserve positive integer values until rendering");
+        }
 
         EntityCreateDesc pd{}; pd.name = "Pulley"; pd.kind = EntityKind::ParamSpline;
         pd.paramSplineDesc.shape = SplineShapeType::Pulley;
@@ -11570,7 +11965,14 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
         CHECK(ui::EditorUi::numericFieldSpec(ui::EditorUi::kParamDim1, sc, 1000.0).minVal == 4.0, "Gear min teeth == 4");
         const f64 modMmMin = ui::EditorUi::numericFieldSpec(ui::EditorUi::kParamDim2, sc, 1000.0).minVal;
         const f64 modMMin  = ui::EditorUi::numericFieldSpec(ui::EditorUi::kParamDim2, sc, 1.0).minVal;
-        CHECK(std::abs(modMmMin - modMMin * 1000.0) < 1e-9, "Gear moduleMm spec scales with display units");
+        CHECK(modMmMin == 0 && modMMin == 0 &&
+              ui::EditorUi::numericFieldSpec(ui::EditorUi::kParamDim2, sc, 1000.0).maxVal > 1000.0 &&
+              ui::EditorUi::numericFieldSpec(ui::EditorUi::kParamDim1, sc, 1000.0).maxVal > 512.0,
+              "Gear edits are not clipped to historical module and tooth ranges");
+        CHECK(ui::EditorUi::numericFieldSpec(ui::EditorUi::kRotX, sc, 1000.0).maxVal > 1e6 &&
+              ui::EditorUi::numericFieldSpec(ui::EditorUi::kSclX, sc, 1000.0).maxVal > 1e10 &&
+              ui::EditorUi::numericFieldSpec(ui::EditorUi::kSoftSelRadius, sc, 1000.0).maxVal > 500000,
+              "Coordinate and Soft Selection fields preserve large finite input");
 
         // Context menus
         ui::EditorUi ui;
@@ -11824,8 +12226,8 @@ static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
         const auto sSub  = ui::EditorUi::numericFieldSpec(ui::EditorUi::kSplineSubdiv, sc, 1000.0);
         const auto sApp  = ui::EditorUi::numericFieldSpec(ui::EditorUi::kSplineApproxDeg, sc, 1000.0);
         CHECK(sTemp.minVal == 1000.0 && sTemp.maxVal == 40000.0 && sTemp.prec == 0, "kLightTemp bounds [1000,40000]");
-        CHECK(sRad.minVal == 0.0 && sRad.maxVal == 90.0, "kLightRad bounds [0,90]");
-        CHECK(sSub.isInt && sSub.minVal == 1.0 && sSub.maxVal == 256.0, "kSplineSubdiv bounds [1,256]");
+        CHECK(sRad.minVal == 0.0 && sRad.maxVal == 180.0, "kLightRad follows HASH angular size [0,180]");
+        CHECK(sSub.isInt && sSub.minVal == 1.0 && sSub.maxVal == patch_lod::maxPackedSubdivision, "kSplineSubdiv uses the packed index limit");
         CHECK(sApp.minVal == 1.0 && sApp.maxVal == 180.0 && sApp.prec == 0, "kSplineApproxDeg bounds [1,180]");
         CHECK(ui::EditorUi::isMaterialField(ui::EditorUi::kMatHue) &&
               ui::EditorUi::isMaterialField(ui::EditorUi::kMatSssRad) &&
@@ -12985,8 +13387,8 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                   "W5.1 scenes/crystals.hash detected as start:ready Scene Control program");
 
             CHECK(host.ensureBackgroundRuntime(nullptr), "W5.1 lazy hidden WebView2 runtime starts on demand");
-            host.syncDocument(bus, sc, sc.documentGeneration(), true);
-            const bool ready = host.waitUntilReady(bus, sc, 12000u);
+            host.syncDocument(sc, sc.documentGeneration(), true);
+            const bool ready = host.waitUntilReady(12000u);
             if (!ready && host.hasInitError()) {
                 reportUnavailable(("W5.1 WebView2 Runtime unavailable: " + host.lastError()).c_str());
             } else {
@@ -13073,7 +13475,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                       "W5.1 authorData.replace installs portable Scene Control program");
 
                 const u32 undoBeforeWebView = sc.undoDepth();
-                host.syncDocument(bus, sc, sc.documentGeneration(), true);
+                host.syncDocument(sc, sc.documentGeneration(), true);
 
                 // Pump WebView2 <-> CommandBus until the portable JS controller moves GantryX to 250 mm!
                 const f64 t1 = Clock::nowMs();
@@ -13100,7 +13502,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
 
                 // Clear scene (New) -> verify panel unmounts and empty instructions restore
                 sc.clear();
-                host.syncDocument(bus, sc, sc.documentGeneration(), true);
+                host.syncDocument(sc, sc.documentGeneration(), true);
                 const f64 t2 = Clock::nowMs();
                 while (host.mountedPanelCount() != 0u && (Clock::nowMs() - t2) < 4000.0) {
                     host.pump(bus, sc);
@@ -13178,7 +13580,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                         "]}}";
                     CHECK(editor::executeFrameAiJson(req2, bus, sc).find("\"ok\":true") != std::string::npos,
                           "W5.2 install multi-surface Scene Control program");
-                    host.syncDocument(bus, sc, sc.documentGeneration(), true);
+                    host.syncDocument(sc, sc.documentGeneration(), true);
 
                     // Wait until all 4 child WebView2 surfaces (2 overlays + 2 windows) finish NewWindowRequested + mount!
                     const f64 t3 = Clock::nowMs();
@@ -13248,7 +13650,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
 
                     // Clean up scene -> all 4 surfaces tear down
                     sc.clear();
-                    host.syncDocument(bus, sc, sc.documentGeneration(), true);
+                    host.syncDocument(sc, sc.documentGeneration(), true);
                     const f64 t5 = Clock::nowMs();
                     while (host.mountedPanelCount() != 0u && (Clock::nowMs() - t5) < 4000.0) {
                         host.pump(bus, sc);
@@ -14861,11 +15263,11 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             {
                 const Mat4d worldBefore = scUi.worldTransforms()[scUi.toDense(id1)];
                 const u32 u0 = scUi.undoDepth();
-                CHECK(editorUi.displayUnit() == ui::DisplayUnit::Millimeters, "W6.2 OP-06.06 default display unit is mm");
-                editorUi.stepDisplayUnit(+1);
-                CHECK(editorUi.displayUnit() == ui::DisplayUnit::Centimeters, "W6.2 OP-06.06 step +1 switches to cm");
-                editorUi.stepDisplayUnit(+2);
-                CHECK(editorUi.displayUnit() == ui::DisplayUnit::Meters, "W6.2 OP-06.06 step +2 switches to m");
+                CHECK(std::string_view(scUi.displayUnit().suffix) == "mm", "W6.2 OP-06.06 default display unit is mm");
+                scUi.stepDisplayUnit(+1);
+                CHECK(std::string_view(scUi.displayUnit().suffix) == "cm", "W6.2 OP-06.06 step +1 switches to cm");
+                scUi.stepDisplayUnit(+2);
+                CHECK(std::string_view(scUi.displayUnit().suffix) == "m", "W6.2 OP-06.06 step +2 switches to m");
                 pump(1440u, 860u, 1.0f, idle);
                 const Mat4d worldAfter = scUi.worldTransforms()[scUi.toDense(id1)];
                 bool exactSame = true;
@@ -14874,7 +15276,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
                 }
                 CHECK(exactSame && scUi.undoDepth() == u0,
                       "W6.2 OP-06.06 Display Units change display scaling only without mutating scene transforms or Undo");
-                editorUi.stepDisplayUnit(-3);
+                scUi.stepDisplayUnit(-3);
             }
         }
 
@@ -16749,6 +17151,66 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
         CHECK(rejoined == 0u && sc.materialIds()[sc.toDense(c1)] == 0u,
               "OP-13.01 Editing split material back to match default auto-rejoins default");
 
+        {
+            MaterialRecord value;
+            const auto base = GpuMaterial::from(value);
+            CHECK(base.baseColorAndEmissive.x == static_cast<f32>(std::pow(.5, 2.2)) && base.surfaceParams.x == .5f &&
+                  base.surfaceParams.z == 1.f && base.opticalParams.x == 1.5f && base.channels[0] == 4 && !value.needsRelief(),
+                  "OP-13.01 default GPU profile uses editor units");
+            value.h = 360; value.s = .00001; value.l = 51;
+            value.bump = 0; value.heightBump = -1e-8;
+            CHECK(value.needsRelief(), "OP-13.01 small negative relief is not discarded");
+            value.emm = MaterialRecord::maxStrength;
+            value.heightBump = -MaterialRecord::maxStrength;
+            value.sssRadius = MaterialRecord::minRadius;
+            value.normalY = -1; value.rough = 46; value.opac = 17.5;
+            const auto p = GpuMaterial::from(value);
+            CHECK(p.baseColorAndEmissive.x > p.baseColorAndEmissive.y &&
+                  p.baseColorAndEmissive.w == std::numeric_limits<f32>::max() &&
+                  p.surfaceParams.x == .46f && p.surfaceParams.z == .825f &&
+                  p.alphaNormalParams.z == -std::numeric_limits<f32>::max() && p.alphaNormalParams.w == -1.f &&
+                  p.opticalParams.z == std::numeric_limits<f32>::denorm_min(),
+                  "OP-13.01 tiny HSL differences, signed strengths and millimetre radii survive Float32 packing");
+        }
+
+        // Imported unmasked tags name the base binding; they are not additional users.
+        {
+            SceneStore shared;
+            MaterialRecord paint{}; paint.name = "Polymer"; paint.bump = 35; paint.rough = 46;
+            const auto mat = shared.addMaterial(paint);
+            const auto uid = shared.materials()[mat].uid;
+            EntityCreateDesc desc{}; desc.name = "Left"; desc.materialId = mat;
+            const auto left = shared.createEntity(desc);
+            MaterialFaceTag base{}; base.tagUid = shared.allocateFreshGuid(); base.materialId = mat;
+            shared.setMaterialTags(left, {base});
+            std::vector<std::pair<EntityId, u32>> previous;
+            const std::array owners{left};
+            CHECK(shared.countMaterialUsers(mat) == 1 && shared.beginAutoSplitMaterialEdit(mat, owners, previous) == kInvalidU32,
+                  "OP-13.01 an imported tag does not split a lone owner");
+            desc.name = "Right";
+            const auto right = shared.createEntity(desc);
+            shared.animation().setKey(uid, AnimChannelKind::MatRough, 10, 55);
+            const auto temp = shared.beginAutoSplitMaterialEdit(mat, owners, previous);
+            CHECK(temp < shared.materials().size(), "OP-13.01 shared edit creates a temporary resource");
+            if (temp < shared.materials().size()) {
+                const auto copy = shared.materials()[temp].uid;
+                auto local = shared.materials()[temp]; local.bump += 1e-7;
+                shared.updateMaterial(temp, local);
+                const auto split = shared.commitAutoSplitMaterialEdit(temp, mat, previous);
+                const auto current = [&] { const auto* tags = shared.materialTags(left); return tags && !tags->empty() ? tags->front().materialId : kInvalidU32; };
+                const auto keyed = [&](Guid128 owner) { return shared.animation().findTrack(owner, AnimChannelKind::MatRough); };
+                CHECK(split == temp && current() == temp && shared.materialIds()[shared.toDense(right)] == mat && keyed(copy) && keyed(uid),
+                      "OP-13.01 split retains distinct values, imported tags and both animations");
+                CHECK(shared.undo() && current() == mat && !keyed(copy) && keyed(uid) &&
+                      shared.redo() && current() == temp && keyed(copy) && keyed(uid),
+                      "OP-13.01 Undo and Redo transfer only the split material's keys");
+                local = shared.materials()[temp]; local.bump = paint.bump; shared.updateMaterial(temp, local);
+                CHECK(shared.deduplicateMaterialIfIdenticalWithUndo(temp) == mat && current() == mat && !keyed(copy) && keyed(uid) &&
+                      shared.undo() && current() == temp && keyed(copy) && shared.redo() && current() == mat && !keyed(copy) && keyed(uid),
+                      "OP-13.01 exact rejoin and replay preserve the original track");
+            }
+        }
+
         // Material parameter animation tracks (mat.s, mat.l, mat.emm, mat.bump, mat.ior, mat.sss, mat.sssRadius)
         MaterialRecord animMat{};
         animMat.name = "AnimMat";
@@ -17005,11 +17467,15 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
         CHECK(length(sunPos) < 1e-6, "OP-14.01 Sunlight spawns at world origin (0,0,0)");
         sc.setVisibleWithUndo(sunId, false);
         std::vector<GpuSceneLight> gpuLights;
-        sc.collectGpuLights(gpuLights);
+        const auto occupied = sc.collectGpuLights(gpuLights);
         CHECK(gpuLights.size() == 1u, "OP-14.01 Hidden Sunlight still illuminates scene (gated only on Enabled)");
+        CHECK(occupied == 1 && studioFillLights(occupied).size() == 2 &&
+              studioFillLights(occupied).front().sharpness == 48 && studioFillLights(3).empty() &&
+              studioFillLights(7).empty(), "OP-14.01 Authored lights replace studio slots in order");
         sc.setEnabledWithUndo(sunId, false);
-        sc.collectGpuLights(gpuLights);
-        CHECK(gpuLights.empty(), "OP-14.01 Disabled Sunlight turns off illumination");
+        const auto disabledSlots = sc.collectGpuLights(gpuLights);
+        CHECK(gpuLights.empty() && disabledSlots == occupied,
+              "OP-14.01 Disabled Sunlight stops illuminating and keeps its Solid slot");
         sc.setEnabledWithUndo(sunId, true);
 
         // Ancestor disable disables descendant Sunlight & Camera!
@@ -17945,9 +18411,13 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
 
-        // 1 Mi UTF-16 cap constant
-        size_t docLimit = SceneDocStore::kMaxUtf16CodeUnits;
-        CHECK(docLimit == 1048576u, "OP-17.01 SceneDocStore cap is 1 Mi UTF-16 code units");
+        {
+            SceneDocStore longDoc;
+            std::string text((1u << 20) + 7, 'x');
+            longDoc.loadFromHash(text);
+            CHECK(longDoc.text() == text && longDoc.setText(text + "y") && longDoc.text().size() == text.size() + 1,
+                  "Scene Doc preserves edits and imports beyond one megacharacter");
+        }
 
         // Typing coalescing + sealUndoBarrier + local Undo/Redo
         auto& doc = sc.documentation();
@@ -19103,6 +19573,123 @@ static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, con
 }
 #endif
 
+static std::string planarStepFixture() {
+    return
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t','2026',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
+        "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+        "#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('3D','3D'));\n"
+        "#10=CARTESIAN_POINT('',(0.,0.,0.));\n#11=CARTESIAN_POINT('',(10.,0.,0.));\n"
+        "#12=CARTESIAN_POINT('',(10.,20.,0.));\n#13=CARTESIAN_POINT('',(0.,20.,0.));\n"
+        "#14=DIRECTION('',(0.,0.,1.));\n#15=DIRECTION('',(1.,0.,0.));\n#16=DIRECTION('',(0.,1.,0.));\n"
+        "#17=AXIS2_PLACEMENT_3D('',#10,#14,#15);\n#18=PLANE('',#17);\n"
+        "#20=VERTEX_POINT('',#10);#21=VERTEX_POINT('',#11);#22=VERTEX_POINT('',#12);#23=VERTEX_POINT('',#13);\n"
+        "#24=VECTOR('',#15,1.);#25=VECTOR('',#16,1.);\n"
+        "#26=LINE('',#10,#24);#27=LINE('',#11,#25);#28=LINE('',#12,#24);#29=LINE('',#13,#25);\n"
+        "#30=EDGE_CURVE('',#20,#21,#26,.T.);#31=EDGE_CURVE('',#21,#22,#27,.T.);\n"
+        "#32=EDGE_CURVE('',#22,#23,#28,.F.);#33=EDGE_CURVE('',#23,#20,#29,.F.);\n"
+        "#34=ORIENTED_EDGE('',*,*,#30,.T.);#35=ORIENTED_EDGE('',*,*,#31,.T.);\n"
+        "#36=ORIENTED_EDGE('',*,*,#32,.T.);#37=ORIENTED_EDGE('',*,*,#33,.T.);\n"
+        "#38=EDGE_LOOP('',(#34,#35,#36,#37));#39=FACE_OUTER_BOUND('',#38,.T.);\n"
+        "#40=ADVANCED_FACE('',(#39),#18,.T.);#41=OPEN_SHELL('',(#40));\n"
+        "#42=SHELL_BASED_SURFACE_MODEL('Plate',(#41));\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n";
+}
+
+static void testCadPartitionPivot() {
+    SplineCageData cage;
+    const auto link = [&](u32 a, u32 b) {
+        const auto i = static_cast<u32>(cage.segments.size());
+        cage.segments.push_back({"e" + std::to_string(i), a, b, {}, {}});
+        cage.sequences.push_back({"s" + std::to_string(i), false, a, {i}});
+    };
+    const auto prism = [&](double x, double y, double side) {
+        const auto base = static_cast<u32>(cage.vertices.size());
+        for (double z : {0., 20.}) {
+            for (Vec3d p : {Vec3d{x,y,z}, {x+side,y,z}, {x+side,y+side,z}, {x,y+side,z}})
+                cage.vertices.push_back({"v" + std::to_string(cage.vertices.size()), p});
+        }
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 a = base + i, b = base + (i + 1) % 4;
+            link(a, b);
+            link(a + 4, b + 4);
+            link(a, a + 4);
+        }
+    };
+    prism(0, 0, 60);
+    for (double x : {5., 30.}) {
+        prism(x, x + 13, 6);
+        prism(x + 13, x, 6);
+    }
+    for (bool split : {false, true}) {
+        if (split) link(4, 6);
+        cage_resolver::ResolveResult result;
+        CHECK(cage_resolver::resolveCage(cage, {}, result) &&
+              result.status == cage_resolver::ResolveStatus::ClosedCandidate &&
+              result.diagnostics.components == 1 && result.diagnostics.eulerCharacteristic == -6 &&
+              result.diagnostics.genus == 4, "A face partition preserves one shell and four through holes");
+    }
+    SceneStore scene;
+    EntityCreateDesc desc{};
+    desc.kind = EntityKind::SplinePatch;
+    desc.hasExplicitPivot = true;
+    const auto owner = scene.createEntity(desc);
+    const auto id = scene.guids()[scene.toDense(owner)];
+    const auto saved = [&]() {
+        std::vector<u8> bytes;
+        hash::HashDocument doc;
+        return hash::exportSceneToHash(scene, {}, bytes) && hash::decodeHashBytes(bytes, doc) &&
+               doc.objects.size() == 1 && doc.objects[0].id == id && doc.objects[0].hasPivot &&
+               doc.objects[0].pivot.m[13] == 0.;
+    };
+    CHECK(saved(), "An explicit Patch origin must survive HASH export for Instance placement");
+    CHECK(scene.deleteEntitiesWithUndo({&owner,1}) && scene.undo() && saved(),
+          "Restoring a Patch preserves the explicit origin even when its matrix is identity");
+}
+
+static void testCadFileDepth() {
+    auto bytes = [](const std::string& s) { return std::span{reinterpret_cast<const u8*>(s.data()), s.size()}; };
+    std::string error;
+    std::string svg = R"(<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">)";
+    for (int i = 0; i < 600; ++i) svg += "<g>";
+    svg += R"(<path id="deep" d="M1 1 L5 5"/>)";
+    for (int i = 0; i < 600; ++i) svg += "</g>";
+    svg += R"(<path id="end" d="M1 1 L7 7"/></svg>)";
+    io::ParsedSvgScene scene;
+    CHECK(io::decodeSvgWeb(bytes(svg), "test.svg", scene, &error) && scene.objects.size() == 603 &&
+          scene.objects[601].parentIndex == 600 && scene.objects[602].parentIndex == 0,
+          "Deep SVG groups preserve the innermost contour and the following sibling");
+
+    std::string dxf = "0\nSECTION\n2\nBLOCKS\n";
+    for (int i = 0; i < 256; ++i) {
+        dxf += "0\nBLOCK\n2\nB" + std::to_string(i) + "\n10\n0\n20\n0\n";
+        dxf += i ? "0\nINSERT\n2\nB" + std::to_string(i - 1) + "\n10\n1\n20\n0\n"
+                 : "0\nLINE\n10\n0\n20\n0\n11\n1\n21\n0\n";
+        dxf += "0\nENDBLK\n";
+    }
+    dxf += "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB255\n10\n1\n20\n0\n70\n3\n44\n10\n0\nENDSEC\n0\nEOF\n";
+    io::ParsedDxfScene drawing;
+    CHECK(io::parseDxfWeb(bytes(dxf), drawing, &error) && drawing.items.size() == 1 &&
+          drawing.items[0].paths.size() == 3 && drawing.items[0].paths[2].curves[0][0].x == 276,
+          "DXF traverses nested block arrays in order without changing placement");
+    dxf.replace(dxf.find("2\nB254\n10\n1"), 6, "2\nB255");
+    CHECK(!io::parseDxfWeb(bytes(dxf), drawing, &error) && error.find("cyclic") != std::string::npos,
+          "DXF rejects a real block cycle");
+
+    auto step = planarStepFixture();
+    std::string nested = "#55=ITEM(" + std::string(4096, '(') + "#10" + std::string(4096, ')') + ");";
+    for (int i = 100; i <= 200; ++i)
+        nested += "#" + std::to_string(i) + "=SURFACE_CURVE('',#" + std::to_string(i == 100 ? 26 : i - 1) + ");";
+    step.replace(step.find("#26,.T."), 3, "#200");
+    step.insert(step.find("#30=EDGE_CURVE"), nested);
+    io::ParsedStepScene parts;
+    CHECK(io::parseStepWeb(bytes(step), parts, &error) && parts.parts.size() == 1 && parts.parts[0].indices.size() == 6,
+          "STEP reads nested aggregates and acyclic curve wrappers");
+    step.replace(step.find("#26);"), 3, "#200");
+    CHECK(!io::parseStepWeb(bytes(step), parts, &error) && error.find("cyclic") != std::string::npos,
+          "STEP rejects a real curve cycle");
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     {
         SceneStore scene;
@@ -19826,11 +20413,17 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(mesh_edit::web_poly::softSelectionWeights(xyz, 4, indices, 6, &seed, 1, 4.0, world.m, packed, err) &&
               native == packed && native.size() == 4 && native[3] > 0,
               "Soft Selection matches packed PWA topology through a UV seam under shear");
+        for (f64 radius : {1e-300, 1e100}) {
+            const auto w = mesh_edit::computeSoftSelectionWeights(topo, {&seed, 1}, radius, &world);
+            CHECK(mesh_edit::web_poly::softSelectionWeights(xyz, 4, indices, 6, &seed, 1, radius, world.m, packed, err) &&
+                  w == packed && w[0] == 1.f && w[3] == (radius > 1. ? 1.f : 0.f),
+                  "Soft Selection preserves world radii outside Float32 in both hosts");
+        }
         mesh_edit::ComponentSelection sel;
         sel.vertices = {0};
         CHECK(mesh_edit::deleteSelectedComponents(mesh, sel, mesh_edit::EditMode::Vertex) == 1 &&
               mesh.triCellIds == std::vector<u32>{27} && mesh.triCurvatureMask == std::vector<u8>{0} &&
-              mesh.triMaterialIds == std::vector<u16>{2} && mesh.triEdgeFlags == std::vector<u8>{5} &&
+              mesh.triMaterialIds.size() == 1 && mesh.triMaterialIds[0] == 2 && mesh.triEdgeFlags == std::vector<u8>{5} &&
               mesh.indices.size() == 3 && mesh.uvs.size() == mesh.positions.size() &&
               mesh.uvs[mesh.indices[0]].x == 0.25f, "Delete retains source face attributes and corner UVs");
         sel.edges = {mesh_edit::EdgeKey::make(0, 1)};
@@ -21461,12 +22054,29 @@ static void testSharedPwaCore(JobSystem& jobs) {
             bool foundHb = false;
             Vec3d hbDelta{};
             if (sbr.poses.size() == 1u) {
-                for (const auto& [k, d] : sbr.poses[0].deltas) {
+                for (const auto& [k, d] : sbr.poses[0].handles) {
                     if (k == "hb:s5") { foundHb = true; hbDelta = d; }
                 }
             }
             CHECK(foundHb && std::abs(hbDelta.x - 33.0) < 1e-8 && std::abs(hbDelta.y - 33.0) < 1e-8 && std::abs(hbDelta.z) < 1e-8,
                   "Phase 5a bakeSkeletonPoses spline polar handle rotates [0,-33,8] -> [+33,0,8]");
+            sbi.sampleTimes.clear();
+            auto& timing = sbi.sampling.emplace();
+            timing.keyframes = true;
+            timing.fps = 500;
+            timing.frameStart = TimelineState::maxExactFrame - 500;
+            const auto longClip = bakeSkeletonPoses(sbi);
+            CHECK(!longClip.error && longClip.poses.size() == 501 && longClip.frames.size() == 501 &&
+                  longClip.frames.back() == TimelineState::maxExactFrame &&
+                  longClip.frames[250] == timing.frameStart + 250, "Skeleton preserves every exact frame");
+            timing.frameStart++;
+            CHECK(bakeSkeletonPoses(sbi).error, "Skeleton frame overflow fails before allocation");
+            timing.keyframes = false;
+            timing.samples = UINT32_MAX;
+            CHECK(bakeSkeletonPoses(sbi).error, "Oversized skeleton expansion denied");
+            timing.samples = 1;
+            sbi.nodes[0].parent = 1;
+            CHECK(bakeSkeletonPoses(sbi).error, "Cyclic skeleton hierarchy denied");
         }
 
         // Phase 5b-1: Unified C++23 SVG, 3MF & DXF web_io codecs
@@ -21538,26 +22148,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
         // Phase 5b-2: Unified C++23 STEP (parseStepWeb) & glTF 2.0/GLB (decodeGltfWeb + extractGltfExternalUris)
         {
             // 1. Minimal ISO 10303-21 planar square face via parseStepWeb + surface_builder::buildSplineCell
-            const std::string minStep =
-                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t','2026',(''),(''),'','','');\n"
-                "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
-                "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
-                "#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('3D','3D'));\n"
-                "#10=CARTESIAN_POINT('',(0.,0.,0.));\n#11=CARTESIAN_POINT('',(10.,0.,0.));\n"
-                "#12=CARTESIAN_POINT('',(10.,20.,0.));\n#13=CARTESIAN_POINT('',(0.,20.,0.));\n"
-                "#14=DIRECTION('',(0.,0.,1.));\n#15=DIRECTION('',(1.,0.,0.));\n#16=DIRECTION('',(0.,1.,0.));\n"
-                "#17=AXIS2_PLACEMENT_3D('',#10,#14,#15);\n#18=PLANE('',#17);\n"
-                "#20=VERTEX_POINT('',#10);#21=VERTEX_POINT('',#11);#22=VERTEX_POINT('',#12);#23=VERTEX_POINT('',#13);\n"
-                "#24=VECTOR('',#15,1.);#25=VECTOR('',#16,1.);\n"
-                "#26=LINE('',#10,#24);#27=LINE('',#11,#25);#28=LINE('',#12,#24);#29=LINE('',#13,#25);\n"
-                "#30=EDGE_CURVE('',#20,#21,#26,.T.);#31=EDGE_CURVE('',#21,#22,#27,.T.);\n"
-                "#32=EDGE_CURVE('',#22,#23,#28,.F.);#33=EDGE_CURVE('',#23,#20,#29,.F.);\n"
-                "#34=ORIENTED_EDGE('',*,*,#30,.T.);#35=ORIENTED_EDGE('',*,*,#31,.T.);\n"
-                "#36=ORIENTED_EDGE('',*,*,#32,.T.);#37=ORIENTED_EDGE('',*,*,#33,.T.);\n"
-                "#38=EDGE_LOOP('',(#34,#35,#36,#37));#39=FACE_OUTER_BOUND('',#38,.T.);\n"
-                "#40=ADVANCED_FACE('',(#39),#18,.T.);#41=OPEN_SHELL('',(#40));\n"
-                "#42=SHELL_BASED_SURFACE_MODEL('Plate',(#41));\n"
-                "ENDSEC;\nEND-ISO-10303-21;\n";
+            const auto minStep = planarStepFixture();
             io::ParsedStepScene stpOut{};
             std::string stpErr;
             CHECK(io::parseStepWeb({reinterpret_cast<const u8*>(minStep.data()), minStep.size()}, stpOut, &stpErr) &&
@@ -21621,9 +22212,21 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(parseFiniteExpression("\xDB\xB1\xDB\xB2\xDB\xB3", v) && v == 123.0, "Phase 5c expr Persian 123");
         CHECK(parseFiniteExpression("hypot()", v) && v == 0.0, "Phase 5c expr 0-arg hypot() == 0");
         CHECK(!parseFiniteExpression(std::string("1\0+2", 4), v), "Phase 5c expr rejects embedded NUL");
-        CHECK(!parseFiniteExpression(std::string(4097, '1'), v), "Phase 5c expr rejects >4096 chars");
-        CHECK(!parseFiniteExpression(std::string(65535, ' ') + "1", v), "Phase 5c expr rejects >4096 padded raw");
-        CHECK(!parseFiniteExpression(std::string(129, '(') + "1" + std::string(129, ')'), v), "Phase 5c expr rejects >128 nesting");
+        const std::string zeros(80000, '0'), one = "1" + zeros + "e-80000";
+        CHECK(parseFiniteExpression(one, v) && v == 1., "Compensated decimal preserves all exponent digits");
+        CHECK(parseFiniteExpression(std::string(65535, ' ') + "=1,5", v) && v == 1.5, "Padded expression");
+        CHECK(parseFiniteExpression(std::string(32768, '(') + "-2^2" + std::string(32768, ')'), v) && v == -4.,
+              "Deep parentheses and unary precedence without recursion");
+        std::string powers;
+        for (unsigned i = 0; i < 32768; ++i) powers += "1^";
+        CHECK(parseFiniteExpression(powers + "-2^2", v) && v == 1. && !parseFiniteExpression(powers, v) && v == 1.,
+              "Deep right-associative powers reject incomplete tails without changing the field");
+        mcp::Json scalar;
+        CHECK(mcp::parseJson(one, scalar) && scalar.dblVal == 1. &&
+              mcp::parseJson("-0." + zeros + "1e79600", scalar) && scalar.dblVal == 0. && std::signbit(scalar.dblVal) &&
+              !mcp::parseJson("1" + zeros + "e-79600", scalar), "JSON shares finite decimal rounding and signed underflow");
+        CHECK(!mcp::parseJson("+1", scalar) && !mcp::parseJson("=1,5", scalar) && !mcp::parseJson("1.", scalar),
+              "JSON retains its strict number grammar");
 
         // 2. Fritsch-Butland unequal-interval auto-tangent parity & 1e308 overflow safety
         const f64 fbSlope = anim::autoSlopeFritschButland(0.0, 0.0, 10.0, 20.0, 50.0, 40.0);
@@ -21734,8 +22337,8 @@ static void testSharedPwaCore(JobSystem& jobs) {
               author_rules::isValidOwnerRef("0123456789abcdef0123456789abcdef") &&
               !author_rules::isValidOwnerRef("BAD"),
               "Phase 5c author_rules owner ref validation");
-        CHECK(author_rules::validateCasEnvelope(1, 1, 3, 3, 10, 20) == author_rules::CasStatus::Ok &&
-              author_rules::validateCasEnvelope(1, 2, 3, 3, 10, 20) == author_rules::CasStatus::EpochConflict &&
+        CHECK(author_rules::validateCasEnvelope(1, 1, 3, 3) == author_rules::CasStatus::Ok &&
+              author_rules::validateCasEnvelope(1, 2, 3, 3) == author_rules::CasStatus::EpochConflict &&
               author_rules::validateCasRecordStep(false, true, false, 0, 1) == author_rules::CasStatus::RetiredIdConflict &&
               author_rules::validateCasRecordStep(true, false, false, 0, 1) == author_rules::CasStatus::NewRecordRevNonZero,
               "Phase 5c author_rules CAS checks");
@@ -21844,7 +22447,7 @@ static void testWave5CoreUndoJobGeometryAndStep(JobSystem& jobs) {
                                          richMesh.indices.capacity() * sizeof(u32) +
                                          richMesh.vertexEdgeFlags.capacity() * sizeof(u8) +
                                          richMesh.vertexSoftWeights.capacity() * sizeof(f32) +
-                                         richMesh.triMaterialIds.capacity() * sizeof(u32);
+                                         richMesh.triMaterialIds.visit([](const auto& ids) { return ids.capacity() * sizeof(ids[0]); });
         CHECK(richMeshBytes >= minExpectedMeshBytes,
               "W5.2 canonicalMeshHeapBytes accounts for all vertex/UV/flag/weight/triangle buffers");
 
@@ -22763,6 +23366,27 @@ static void testPortableUngroup(JobSystem& jobs) {
         const auto pose = [](double x, HierarchyBasis basis = HierarchyBasis::Local) {
             return HierarchyPose{basis, 0, {1,0,0,0,1,0,0,0,1,x,0,0}};
         };
+        {
+            constexpr auto operand = HierarchyRole::Object;
+            constexpr auto dest = HierarchyRole::Destination;
+            HierarchyRow rows[]{{1,2,operand},{2,0,operand},{3,3,dest},{noParent,1,context}};
+            std::array<u32,4> scratch{};
+            std::array<HierarchyWrite,5> plan{};
+            const auto count = editHierarchy(HierarchyOp::Adopt, rows, scratch, plan);
+            auto writes = std::span(plan).first(count);
+            std::array<HierarchyPose,5> poses{pose(-42),pose(42.25),pose(3),pose(0x1p54),pose(0)};
+            CHECK(count == 3 && writes[1].node == 0 && writes[2].node == 1 &&
+                  placeHierarchy(rows, writes, poses) && poses[0].local == pose(.25).local &&
+                  poses[1].marked == HierarchyPose::unchanged && poses.back().local == pose(0).local,
+                  "Place every explicit input before its ancestor and preserve the common parent origin");
+            poses = {pose(-42),pose(42.25),pose(3),pose(100),pose(0,HierarchyBasis::Cloner)};
+            CHECK(placeHierarchy(rows, writes, poses) && poses[0].local == pose(103.25).local &&
+                  poses[1].local == pose(145.25).local, "Cloner inputs keep their world frames");
+            rows[1].parent = 3;
+            rows[2].parent = 0;
+            CHECK(!editHierarchy(HierarchyOp::Adopt, rows, scratch, plan),
+                  "Reject a generator destination below one of the operands");
+        }
         // Wrap 0 and 1 under the parent of 0. Their immediate parents are
         // siblings under 4. The common transform is intentionally singular.
         HierarchyRow tree[]{{2,0,selected},{3,1,selected},{4,2,context},{4,3,context},{noParent,4,context}};
@@ -22858,6 +23482,17 @@ static void testPortableUngroup(JobSystem& jobs) {
               "Desktop pipe and author data share JSON escaping");
     }
     {
+        PointBounds points;
+        const Vec3f xyz[] = {{1, 2, 3}, {-2, 4, 5}};
+        constexpr double x = 1e9 + .125;
+        Mat4d m{{0,1,0,0, -1,0,0,0, 0,0,-2,0, x,12,-3,1}};
+        points.addPoints(m, xyz);
+        m.m[12] += 9;
+        m.m[13] -= 3;
+        points.addPoints(m, xyz);
+        CHECK(points.min.x == x-4 && points.min.y == 7 && points.min.z == -13 &&
+              points.max.x == x+7 && points.max.y == 13 && points.max.z == -9,
+              "Point bounds keep the full Float64 origin of each occurrence");
         using Kind = InspectionKind;
         InspectionRow rows[6]{};
         rows[0].kind = rows[1].kind = rows[2].kind = Kind::Group;
@@ -23230,7 +23865,7 @@ static void testPortableUngroup(JobSystem& jobs) {
         desc.hasExplicitPivot = true;
         const auto authored = doc.createEntity(desc);
         const auto ag = doc.guids()[doc.toDense(a)];
-        const auto frozen = [&](EntityId id) { return doc.isAlive(id) && doc.hasGroupPivot(doc.toDense(id)); };
+        const auto frozen = [&](EntityId id) { return doc.isAlive(id) && doc.hasExplicitPivot(doc.toDense(id)); };
         const auto move = [&](double x, bool record = true) { return doc.setObjectPositionMm(p, 0, x, false, record); };
         doc.clearHistory();
         CHECK(move(0.) && !doc.undoDepth() && !frozen(p) && !frozen(a) && !frozen(b) &&
@@ -23265,9 +23900,9 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(doc.setObjectPositionMm(p, 0, 42.25, false, false), "Preview a numeric move");
         edit.items.push_back({p, before, doc.localFrames()[doc.toDense(p)], {}, {}, false, {}});
         doc.commitTransformDelta(std::move(edit));
-        CHECK(doc.hasGroupPivot(doc.toDense(a)) && doc.undoDepth() == 1 && doc.undo() &&
-              !doc.hasGroupPivot(doc.toDense(p)) && !doc.hasGroupPivot(doc.toDense(a)) && doc.redo() &&
-              doc.hasGroupPivot(doc.toDense(a)), "Commit a preview and replay its explicit origins in one step");
+        CHECK(doc.hasExplicitPivot(doc.toDense(a)) && doc.undoDepth() == 1 && doc.undo() &&
+              !doc.hasExplicitPivot(doc.toDense(p)) && !doc.hasExplicitPivot(doc.toDense(a)) && doc.redo() &&
+              doc.hasExplicitPivot(doc.toDense(a)), "Commit a preview and replay its explicit origins in one step");
     }
     {
         SceneStore doc;
@@ -24618,19 +25253,19 @@ static void testReplayAdmission(JobSystem& jobs) {
     {
         using enum editor::HistoryAction;
         const auto checkCut = [](editor::HistoryBranch undo, editor::HistoryBranch redo,
-                                 size_t cap, u64 used, editor::HistoryAction action,
+                                 u64 used, editor::HistoryAction action,
                                  size_t minimum, size_t maximum) {
-            const auto cut = editor::historyCut(undo, redo, cap, used, 1024);
+            const auto cut = editor::historyCut(undo, redo, used, 1024);
             return cut.action == action && cut.count == minimum && cut.available == maximum;
         };
-        CHECK(checkCut({2, 2}, {3, 3}, 3, 1024, Keep, 0, 0), "Exact protected capacity");
-        CHECK(checkCut({2, 2}, {3, 3}, 3, 1025, Blocked, 0, 0), "No legal inverse at one byte over");
-        CHECK(checkCut({5, 2}, {5, 1}, 5, 1025, RetireUndo, 1, 3), "Byte pressure keeps the Undo suffix");
-        CHECK(checkCut({2, 2}, {5, 3}, 5, 1025, RetireRedo, 1, 2), "Protect an entire Redo group");
-        CHECK(checkCut({7, 1}, {8, 2}, 5, 8, RetireUndo, 2, 2), "Trim the exact Undo step overflow");
-        CHECK(checkCut({5, 2}, {8, 1}, 5, 8, RetireRedo, 3, 3), "Trim the exact Redo step overflow");
-        CHECK(checkCut({5, 6}, {3, 2}, 7, 8, Blocked, 0, 0), "Reject an inconsistent protected range");
-        CHECK(checkCut({5, 1}, {8, 7}, 5, 8, Blocked, 0, 0), "A transfer cannot be split at the step limit");
+        CHECK(checkCut({2, 2}, {3, 3}, 1024, Keep, 0, 0), "Exact protected capacity");
+        CHECK(checkCut({2, 2}, {3, 3}, 1025, Blocked, 0, 0), "No legal inverse at one byte over");
+        CHECK(checkCut({5, 2}, {5, 1}, 1025, RetireUndo, 1, 3), "Byte pressure keeps the Undo suffix");
+        CHECK(checkCut({2, 2}, {5, 3}, 1025, RetireRedo, 1, 2), "Protect an entire Redo group");
+        CHECK(checkCut({70000, 1}, {8, 2}, 8, Keep, 0, 0), "Undo length alone never evicts");
+        CHECK(checkCut({5, 2}, {80000, 1}, 8, Keep, 0, 0), "Redo length alone never evicts");
+        CHECK(checkCut({5, 6}, {3, 2}, 8, Blocked, 0, 0), "Reject an inconsistent protected range");
+        CHECK(checkCut({5, 5}, {8, 9}, 8, Blocked, 0, 0), "Reject an inconsistent Redo suffix");
     }
     for (const bool undo : {false, true}) {
         const auto empty = editor::replayOrder(0, undo);
@@ -25066,7 +25701,7 @@ static void testAtomicHistory(JobSystem& jobs) {
                 auto& r = next.records["bulk"];
                 r.id = "bulk";
                 r.payload.assign(131072, 'X');
-                doc.publishAuthorChange(&entry, {}, std::move(next), 4096);
+                doc.publishAuthorChange(&entry, {}, std::move(next));
             }
             doc.clearHistory();
             int ran = 0;
@@ -25322,16 +25957,6 @@ static void testU3uSharedFieldsContract() {
     std::printf("[Test] U3u Shared FrameFields Contract & UTF-16 Boundaries ...\n");
     using namespace frame::editor::fields;
 
-    CHECK(validateResponse(262144, 8192, 64) == FieldStatus::Ok, "Inclusive field reply limits");
-    CHECK(validateResponse(262145, 8192, 64) == FieldStatus::ResponseBytes, "One extra encoded byte");
-    CHECK(validateResponse(262144, 8193, 64) == FieldStatus::ResponseStructure, "One extra nested value");
-    CHECK(validateResponse(262144, 8192, 65) == FieldStatus::ResponseStructure, "Excessive reply depth");
-    CHECK(validateResponse(std::numeric_limits<size_t>::max(), 1, 0) == FieldStatus::ResponseBytes &&
-          validateResponse(1, std::numeric_limits<size_t>::max(), 0) == FieldStatus::ResponseStructure,
-          "Full width counts are checked before narrowing");
-    CHECK(std::string_view(statusErrorCode(FieldStatus::ResponseStructure)) == "LIMIT_EXCEEDED" &&
-          std::string_view(statusErrorCode(FieldStatus::ResponseBytes)) == "LIMIT_EXCEEDED",
-          "Both field reply limits use the public error code");
 
     // G16-03. Exact 90 degrees has a zero dot product even at extreme aspect ratios.
     {
@@ -25409,7 +26034,7 @@ static void testU3uSharedFieldsContract() {
 
     CHECK(validateNativeNameUtf8(std::string(4095, 'a')), "UTF-16 name accepts 4095 ASCII");
     CHECK(validateNativeNameUtf8(std::string(4096, 'a')), "UTF-16 name accepts 4096 ASCII");
-    CHECK(!validateNativeNameUtf8(std::string(4097, 'a')), "UTF-16 name rejects 4097 ASCII");
+    CHECK(validateNativeNameUtf8(std::string(4097, 'a')), "UTF-16 name accepts 4097 ASCII");
     auto repeatUtf8 = [](std::string_view unit, size_t n) {
         std::string s; s.reserve(unit.size() * n);
         for (size_t i = 0; i < n; ++i) s.append(unit);
@@ -25422,12 +26047,12 @@ static void testU3uSharedFieldsContract() {
     const std::string astral2048 = repeatUtf8("\xF0\x9F\x98\x80", 2048);
     const std::string astral2049 = repeatUtf8("\xF0\x9F\x98\x80", 2049);
     const std::string combining = "e\xCC\x81";
-    CHECK(validateNativeNameUtf8(cyr2049) && validateNativeNameUtf8(cyr4096) && !validateNativeNameUtf8(cyr4097),
+    CHECK(validateNativeNameUtf8(cyr2049) && validateNativeNameUtf8(cyr4096) && validateNativeNameUtf8(cyr4097),
           "UTF-16 name Cyrillic 2049/4096/4097 boundaries");
-    CHECK(validateNativeNameUtf8(astral1025) && validateNativeNameUtf8(astral2048) && !validateNativeNameUtf8(astral2049),
+    CHECK(validateNativeNameUtf8(astral1025) && validateNativeNameUtf8(astral2048) && validateNativeNameUtf8(astral2049),
           "UTF-16 name astral 1025/2048/2049 boundaries");
-    CHECK(!validateNativeNameUtf8(std::string(4095, 'a') + "\xF0\x9F\x98\x80"),
-          "UTF-16 name rejects 4095 ASCII + astral (4097 UTF-16 units)");
+    CHECK(validateNativeNameUtf8(std::string(4095, 'a') + "\xF0\x9F\x98\x80"),
+          "UTF-16 name accepts 4095 ASCII + astral (4097 UTF-16 units)");
     CHECK(validateNativeNameUtf8(combining) && combining.size() == 3u, "UTF-16 name accepts NFD combining");
     CHECK(!validateNativeNameUtf8(std::string("a\0b", 3)), "UTF-16 name rejects embedded NUL");
     CHECK(!validateNativeNameUtf8("\xC0\xAF"), "UTF-16 name rejects overlong malformed UTF-8");
@@ -25439,8 +26064,8 @@ static void testU3uSharedFieldsContract() {
     const std::string cyrField = "param:" + repeatUtf8("\xD0\x96", 70);
     CHECK(validateFieldIdUtf8(cyrField) && author_rules::isValidFieldName(cyrField),
           "W-05 field ID checks UTF-16 code units, not UTF-8 bytes");
-    CHECK(!validateFieldIdUtf8("param:" + std::string(123, 'k')) && validateFieldIdUtf8("param:" + std::string(122, 'k')),
-          "Field ID exact 128 UTF-16 boundary");
+    CHECK(validateFieldIdUtf8("param:" + std::string(123, 'k')) && validateFieldIdUtf8("param:" + std::string(122, 'k')),
+          "Field IDs accept text beyond 128 UTF-16 units");
 
     CHECK(classifyField("cube", "name").isReadWrite && classifyField("cube", "visible").isReadWrite, "metadata RW");
     CHECK(!classifyField("cube", "enabled").supported, "enabled is NOT a FrameFields field");
@@ -26557,7 +27182,7 @@ static void testU3tRetopoViewportAndTools(JobSystem& jobs) {
     }
 }
 
-static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
+static void testEngineeringTools(JobSystem& jobs) {
     // 1. clearance_kernel: exact 3D triangle-triangle (surface-to-surface < vertex-to-vertex) + swept travel with excludePairs
     {
         // Two skew crossed strips separated by 4.5 mm along Y; endpoints are > 50 mm apart!
@@ -26644,10 +27269,17 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
               "belt_routing 3D raised return computes strictly longer pitch length than planar return");
 
         SplineCageData pitchCage{}, surfCage{};
-        CHECK(belt_routing::buildBeltPitchSplineCage(straight, 1000.0, pitchCage) && !pitchCage.segments.empty(),
+        const f64 angle = belt_routing::BeltRouteInput{}.approxAngleDeg;
+        CHECK(belt_routing::buildBeltPitchSplineCage(straight, angle, pitchCage) && !pitchCage.segments.empty() && pitchCage.approxAngle == angle,
               "belt_routing builds pitch spline cage");
-        CHECK(belt_routing::buildBeltSurfaceCage(straight, 1000.0, surfCage) && surfCage.vertices.size() >= 8u && !surfCage.segments.empty(),
+        CHECK(belt_routing::buildBeltSurfaceCage(straight, angle, surfCage) && surfCage.vertices.size() >= 8u && !surfCage.segments.empty() && surfCage.approxAngle == angle,
               "belt_routing builds 3D belt surface cage");
+        const auto pitchCount = pitchCage.segments.size(), surfaceCount = surfCage.segments.size();
+        CHECK(!belt_routing::buildBeltPitchSplineCage(straight, 1000.0, pitchCage) &&
+              !belt_routing::buildBeltSurfaceCage(straight, 1000.0, surfCage) &&
+              pitchCage.segments.size() == pitchCount && surfCage.segments.size() == surfaceCount &&
+              pitchCage.approxAngle == angle && surfCage.approxAngle == angle,
+              "belt_routing rejects invalid degrees without replacing existing cages");
     }
 
     // 3. stock_audit: installed vs spare yield separation + cutter allowance violation + nested hole contour
@@ -26848,2950 +27480,3102 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
         CHECK(!expReject.ok && expReject.message.find("MATERIAL_UNRESOLVED") != std::string::npos,
               "scene.export with strictMaterials:true rejects unresolved surface");
     }
+}
 
-    // -------------------------------------------------------------------------
-    // 6. Slice 6 Engineering, Hierarchy & Cloner Precision Regressions
-    //    (B-10, B-11, B-14, B-20, B-21, B-22)
-    // -------------------------------------------------------------------------
+// 6. Slice 6 Engineering, Hierarchy & Cloner Precision Regressions
+//    (B-10, B-11, B-14, B-20, B-21, B-22)
+static void testHierarchyPrecision(JobSystem& jobs) {
+    // B-10 & B-11: Exact LCA relative frames for Cloner, Instance, Nested Instance, Symmetry & SplinePatch at 2^54 mm
+    SceneStore s6;
+    Mat4d shearAnc = Mat4d::identity();
+    shearAnc.m[0] = 1.5; shearAnc.m[1] = 0.2;
+    shearAnc.m[4] = 0.125; shearAnc.m[5] = 1.2; shearAnc.m[6] = 0.3;
+    shearAnc.m[9] = 0.25; shearAnc.m[10] = 0.8;
+    shearAnc.m[12] = static_cast<f64>(1ULL << 54);
+    shearAnc.m[13] = 42.25;
+    shearAnc.m[14] = 35.125;
+
+    EntityCreateDesc ad{};
+    ad.kind = EntityKind::Group;
+    ad.name = "FarShearedAnc";
+    ad.local = SceneFrame::fromMm(shearAnc);
+    const EntityId anc = s6.createEntity(ad);
+
+    EntityCreateDesc srcd{};
+    srcd.kind = EntityKind::Group;
+    srcd.name = "SourceGrp";
+    srcd.parent = anc;
+    srcd.local = SceneFrame::fromMm(Mat4d::translation({10.0, 0.0, 0.0}));
+    srcd.pivot = SceneFrame::fromMm(Mat4d::translation({1.0, 0.5, 0.0}));
+    const EntityId src = s6.createEntity(srcd);
+
+    EntityCreateDesc leafd{};
+    leafd.kind = EntityKind::Mesh;
+    leafd.name = "LeafMesh";
+    leafd.parent = src;
+    leafd.meshIndex = 0u;
+    leafd.local = SceneFrame::fromMm(Mat4d::translation({0.25, -0.5, 1.125}));
+    s6.createEntity(leafd);
+
+    EntityCreateDesc inst1d{};
+    inst1d.kind = EntityKind::Instance;
+    inst1d.name = "Inst1";
+    inst1d.parent = anc;
+    inst1d.local = SceneFrame::fromMm(Mat4d::translation({50.0, 10.0, 0.0}));
+    inst1d.pivot = SceneFrame::fromMm(Mat4d::translation({2.0, -1.0, 0.25}));
+    inst1d.instanceParams.sourceGuid = s6.guids()[s6.toDense(src)];
+    const EntityId inst1 = s6.createEntity(inst1d);
+
+    EntityCreateDesc inst2d{};
+    inst2d.kind = EntityKind::Instance;
+    inst2d.name = "Inst2";
+    inst2d.parent = anc;
+    inst2d.local = SceneFrame::fromMm(Mat4d::translation({120.0, -30.0, 15.0}));
+    inst2d.instanceParams.sourceGuid = s6.guids()[s6.toDense(inst1)];
+    const EntityId inst2 = s6.createEntity(inst2d);
+
+    EntityCreateDesc clnd{};
+    clnd.kind = EntityKind::Cloner;
+    clnd.name = "ClonerFarInput";
+    clnd.clonerParams.mode = ClonerMode::Linear;
+    clnd.clonerParams.countX = 2u;
+    clnd.clonerParams.spacing = {0.01, 0.0, 0.0};
+    const EntityId cln = s6.createEntity(clnd);
+
+    EntityCreateDesc inRootd{};
+    inRootd.kind = EntityKind::Group;
+    inRootd.name = "FarInput";
+    inRootd.parent = cln;
+    inRootd.local = SceneFrame::fromMm(Mat4d::translation({static_cast<f64>(1ULL << 54), 42.25, 35.125}));
+    inRootd.pivot = SceneFrame::fromMm(Mat4d::translation({1.0, 0.0, 0.0}));
+    const EntityId inRoot = s6.createEntity(inRootd);
+
+    EntityCreateDesc inLeafd{};
+    inLeafd.kind = EntityKind::Mesh;
+    inLeafd.name = "FarLeaf";
+    inLeafd.parent = inRoot;
+    inLeafd.meshIndex = 0u;
+    inLeafd.local = SceneFrame::fromMm(Mat4d::translation({0.25, 2.0, 0.0}));
+    s6.createEntity(inLeafd);
+
+    EntityCreateDesc patchd{};
+    patchd.kind = EntityKind::SplinePatch;
+    patchd.name = "FarPatch";
+    patchd.parent = anc;
+    patchd.local = SceneFrame::fromMm(Mat4d::translation({10.0, 0.0, 0.0}));
+    patchd.splinePatchParams = SplinePatchParams{};
+    const EntityId farPatch = s6.createEntity(patchd);
+
+    EntityCreateDesc profd{};
+    profd.kind = EntityKind::Spline;
+    profd.name = "FarProfile";
+    profd.parent = farPatch;
+    profd.local = SceneFrame::fromMm(Mat4d::translation({0.25, 1.5, 0.0}));
+    profd.splineData.cage.vertices = {{"v0", {0.0, 0.0, 0.0}}, {"v1", {0.01, 0.0, 0.0}}};
+    profd.splineData.cage.segments = {{"s0", 0u, 1u, {0, 0, 0}, {0, 0, 0}}};
+    s6.createEntity(profd);
+
+    s6.evaluateHierarchy(jobs);
+
+    std::vector<EvaluatedOccurrence> loc1, loc2, clnOccs;
+    CHECK(s6.collectGeneratorLocalOccurrencesFor(inst1, loc1, true) && loc1.size() == 1u &&
+          std::abs(loc1[0].world.m[12] * 1000.0 + 0.75) < 1e-12 &&
+          std::abs(loc1[0].world.m[13] * 1000.0 + 1.0) < 1e-12 &&
+          std::abs(loc1[0].world.m[14] * 1000.0 - 1.125) < 1e-12,
+          "B-11: Instance local occurrence exact under 2^54 sheared ancestor");
+    CHECK(s6.collectGeneratorLocalOccurrencesFor(inst2, loc2, true) && loc2.size() == 1u &&
+          std::abs(loc2[0].world.m[12] * 1000.0 + 2.75) < 1e-12 &&
+          std::abs(loc2[0].world.m[13] * 1000.0) < 1e-12 &&
+          std::abs(loc2[0].world.m[14] * 1000.0 - 0.875) < 1e-12,
+          "B-11: Nested Instance local occurrence exact under 2^54 sheared ancestor");
+    CHECK(s6.collectGeneratorOccurrencesFor(cln, clnOccs, true) && clnOccs.size() == 2u &&
+          std::abs(clnOccs[0].world.m[12] * 1000.0 + 0.75) < 1e-12 &&
+          std::abs(clnOccs[0].world.m[13] * 1000.0 - 2.0) < 1e-12 &&
+          std::abs(clnOccs[1].world.m[12] * 1000.0 - 9.25) < 1e-12,
+          "B-10: Cloner pivot cancellation exact for 2^54 mm input");
+    SceneStore::ProfileSurface psurf{};
+    CHECK(s6.buildGeneratorCage(farPatch, psurf, SceneStore::ProfilePurpose::Display) &&
+          !psurf.cage.vertices.empty() &&
+          std::abs(psurf.cage.vertices[0].pos.x * 1000.0 - 0.25) < 1e-12 &&
+          std::abs(psurf.cage.vertices[0].pos.y * 1000.0 - 1.5) < 1e-12,
+          "B-11: SplinePatch generator cage exact under 2^54 sheared ancestor");
+
+    // B-14: surfaceSampleWorldFrame & buildSurfaceCofactorMeasure at scale 1e160
+    const Mat4d bigW = Mat4d::scale({1e160, 1e160, 1e160});
+    const Mat4d bigInv = Mat4d::scale({1e-160, 1e-160, 1e-160});
+    f64 bigCols[9]{};
+    CHECK(buildSurfaceCofactorMeasure(bigW, bigCols), "B-14: cofactor measure succeeds at scale 1e160");
+    const Mat4d bigSf = surfaceSampleWorldFrame(bigW, bigInv, {0.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
+    const f64 bigDet = dot(Vec3d{bigSf.m[0], bigSf.m[1], bigSf.m[2]},
+                           cross(Vec3d{bigSf.m[4], bigSf.m[5], bigSf.m[6]},
+                                 Vec3d{bigSf.m[8], bigSf.m[9], bigSf.m[10]}));
+    CHECK(std::isfinite(bigDet) && std::abs(bigDet - 1.0) < 1e-12,
+          "B-14: surfaceSampleWorldFrame keeps orthonormal det=1 at scale 1e160");
+
+    // B-20: scale-invariant clearance_kernel triangle predicates & grazing swept collision
     {
-        // B-10 & B-11: Exact LCA relative frames for Cloner, Instance, Nested Instance, Symmetry & SplinePatch at 2^54 mm
-        SceneStore s6;
-        Mat4d shearAnc = Mat4d::identity();
-        shearAnc.m[0] = 1.5; shearAnc.m[1] = 0.2;
-        shearAnc.m[4] = 0.125; shearAnc.m[5] = 1.2; shearAnc.m[6] = 0.3;
-        shearAnc.m[9] = 0.25; shearAnc.m[10] = 0.8;
-        shearAnc.m[12] = static_cast<f64>(1ULL << 54);
-        shearAnc.m[13] = 42.25;
-        shearAnc.m[14] = 35.125;
+        const f64 sm = 1e-6;
+        const auto pierce = clearance::triangleTriangleDistance(
+            {0, 0, 0}, {sm, 0, 0}, {0.5 * sm, sm, 0},
+            {0.4 * sm, 0.3 * sm, -0.5 * sm}, {0.6 * sm, 0.3 * sm, -0.5 * sm}, {0.5 * sm, 0.3 * sm, 0.5 * sm});
+        CHECK(pierce.valid && pierce.intersecting && pierce.distance == 0.0,
+              "B-20: micro-scale 1e-6 perpendicular pierce detected");
 
-        EntityCreateDesc ad{};
-        ad.kind = EntityKind::Group;
-        ad.name = "FarShearedAnc";
-        ad.local = SceneFrame::fromMm(shearAnc);
-        const EntityId anc = s6.createEntity(ad);
+        const f64 sd = 1e-7;
+        const auto disj = clearance::triangleTriangleDistance(
+            {0, 0, 0}, {sd, 0, 0}, {0, sd, 0},
+            {6 * sd, 0, 0}, {7 * sd, 0, 0}, {6 * sd, sd, 0});
+        CHECK(disj.valid && !disj.intersecting && std::abs(disj.distance - 5.0 * sd) < 1e-15,
+              "B-20: micro-scale 1e-7 disjoint coplanar triangles stay disjoint");
 
-        EntityCreateDesc srcd{};
-        srcd.kind = EntityKind::Group;
-        srcd.name = "SourceGrp";
-        srcd.parent = anc;
-        srcd.local = SceneFrame::fromMm(Mat4d::translation({10.0, 0.0, 0.0}));
-        srcd.pivot = SceneFrame::fromMm(Mat4d::translation({1.0, 0.5, 0.0}));
-        const EntityId src = s6.createEntity(srcd);
+        const auto gap = clearance::triangleTriangleDistance(
+            {0, 0, 0}, {10, 0, 0}, {0, 10, 0},
+            {1, 1, 1e-10}, {5, 1, 1e-10}, {1, 5, 1e-10});
+        CHECK(gap.valid && !gap.intersecting && std::abs(gap.distance - 1e-10) < 1e-18,
+              "B-20: parallel 1e-10 gap not falsely reported as coplanar hit");
 
-        EntityCreateDesc leafd{};
-        leafd.kind = EntityKind::Mesh;
-        leafd.name = "LeafMesh";
-        leafd.parent = src;
-        leafd.meshIndex = 0u;
-        leafd.local = SceneFrame::fromMm(Mat4d::translation({0.25, -0.5, 1.125}));
-        s6.createEntity(leafd);
+        const f64 sc = 1e-8;
+        const auto star = clearance::triangleTriangleDistance(
+            {0, -sc, 0}, {sc, sc, 0}, {-sc, sc, 0},
+            {0, 1.5 * sc, 0}, {sc, -0.5 * sc, 0}, {-sc, -0.5 * sc, 0});
+        CHECK(star.valid && star.intersecting && star.distance == 0.0,
+              "B-20: micro-scale 1e-8 Star-of-David coplanar crossing detected");
 
-        EntityCreateDesc inst1d{};
-        inst1d.kind = EntityKind::Instance;
-        inst1d.name = "Inst1";
-        inst1d.parent = anc;
-        inst1d.local = SceneFrame::fromMm(Mat4d::translation({50.0, 10.0, 0.0}));
-        inst1d.pivot = SceneFrame::fromMm(Mat4d::translation({2.0, -1.0, 0.25}));
-        inst1d.instanceParams.sourceGuid = s6.guids()[s6.toDense(src)];
-        const EntityId inst1 = s6.createEntity(inst1d);
+        const f64 B = 1e160;
+        const auto huge = clearance::triangleTriangleDistance(
+            {B, 0, 0}, {B + 1e155, 0, 0}, {B, 1e155, 0},
+            {B, 0, 1e155}, {B + 1e155, 0, 1e155}, {B, 1e155, 1e155});
+        CHECK(huge.valid && !huge.intersecting && std::abs(huge.distance - 1e155) < 1e143,
+              "B-20: 1e160 triangles compute exact 1e155 separation without overflow");
 
-        EntityCreateDesc inst2d{};
-        inst2d.kind = EntityKind::Instance;
-        inst2d.name = "Inst2";
-        inst2d.parent = anc;
-        inst2d.local = SceneFrame::fromMm(Mat4d::translation({120.0, -30.0, 15.0}));
-        inst2d.instanceParams.sourceGuid = s6.guids()[s6.toDense(inst1)];
-        const EntityId inst2 = s6.createEntity(inst2d);
+        clearance::ClearanceMesh mA{"A", "A", {{0, 0, 0}, {-0.1, 0, -0.1}, {-0.1, 0, 0.1}}, {0, 1, 2}};
+        const f64 rad01 = 0.1 * kPiD / 180.0;
+        const f64 slope01 = std::tan(rad01);
+        const f64 exactHit01 = 1.0 / slope01;
+        const f64 xEnd01 = exactHit01 + 2.0;
+        const f64 yEnd01 = 1.0 - xEnd01 * slope01;
+        clearance::ClearanceMesh mB{"B", "B", {
+            {0.0, 1.0, -10.0}, {xEnd01, yEnd01, -10.0}, {xEnd01, yEnd01, 10.0},
+            {0.0, 1.0, -10.0}, {xEnd01, yEnd01,  10.0}, {0.0, 1.0,  10.0}
+        }, {0, 1, 2, 3, 4, 5}};
+        clearance::SweptClearanceOptions optNan{};
+        optNan.direction = {std::numeric_limits<f64>::quiet_NaN(), 0.0, 0.0};
+        optNan.travelMin = 0.0;
+        optNan.travelMax = 100.0;
+        CHECK(!clearance::computeSweptClearance({mA}, {mB}, optNan).valid,
+              "B-20: computeSweptClearance rejects NaN direction");
 
-        EntityCreateDesc clnd{};
-        clnd.kind = EntityKind::Cloner;
-        clnd.name = "ClonerFarInput";
-        clnd.clonerParams.mode = ClonerMode::Linear;
-        clnd.clonerParams.countX = 2u;
-        clnd.clonerParams.spacing = {0.01, 0.0, 0.0};
-        const EntityId cln = s6.createEntity(clnd);
+        clearance::SweptClearanceOptions optGraze{};
+        optGraze.direction = {1.0, 0.0, 0.0};
+        optGraze.travelMin = 0.0;
+        optGraze.travelMax = xEnd01 + 50.0;
+        optGraze.clearanceMargin = 0.0;
+        optGraze.tolerance = 1e-6;
+        const auto gr = clearance::computeSweptClearance({mA}, {mB}, optGraze);
+        CHECK(gr.valid && !gr.clear && gr.firstContact.hit &&
+              std::abs(gr.firstContact.travel - exactHit01) < 1e-5,
+              "B-20: 0.1 deg shallow grazing collision pinpointed within 1e-5 mm");
+    }
 
-        EntityCreateDesc inRootd{};
-        inRootd.kind = EntityKind::Group;
-        inRootd.name = "FarInput";
-        inRootd.parent = cln;
-        inRootd.local = SceneFrame::fromMm(Mat4d::translation({static_cast<f64>(1ULL << 54), 42.25, 35.125}));
-        inRootd.pivot = SceneFrame::fromMm(Mat4d::translation({1.0, 0.0, 0.0}));
-        const EntityId inRoot = s6.createEntity(inRootd);
+    // B-21: belt_routing skew 90 deg, vertical +Y open span, 90 deg auto wrapSign, antiparallel Möbius-free cage
+    {
+        belt_routing::BeltRouteInput skewIn{};
+        skewIn.closed = true;
+        skewIn.rollers = {
+            {"R0", {0, 0, 0},   {0, 1, 0}, 30.0, belt_routing::BeltSide::Tooth, +1, 90.0},
+            {"R1", {10, 80, 0}, {0, 0, 1}, 50.0, belt_routing::BeltSide::Tooth, +1, -90.0},
+        };
+        const auto skewOut = belt_routing::solveBeltRoute(skewIn);
+        CHECK(skewOut.ok && skewOut.spans.size() == 2u,
+              "B-21: 90 deg skew pulleys with cB projecting inside rA solve cleanly");
 
-        EntityCreateDesc inLeafd{};
-        inLeafd.kind = EntityKind::Mesh;
-        inLeafd.name = "FarLeaf";
-        inLeafd.parent = inRoot;
-        inLeafd.meshIndex = 0u;
-        inLeafd.local = SceneFrame::fromMm(Mat4d::translation({0.25, 2.0, 0.0}));
-        s6.createEntity(inLeafd);
+        belt_routing::BeltRouteInput vertIn{};
+        vertIn.closed = false;
+        vertIn.hasStartAttachment = true; vertIn.startAttachment = {0, 0, 0};
+        vertIn.hasEndAttachment   = true; vertIn.endAttachment   = {0, 100, 0};
+        const auto vertOut = belt_routing::solveBeltRoute(vertIn);
+        SplineCageData vertCage{};
+        CHECK(vertOut.ok && belt_routing::buildBeltSurfaceCage(vertOut, 5.0, vertCage) &&
+              std::abs(dot(vertOut.spans[0].direction, vertOut.spans[0].startWidthDir)) < 1e-12 &&
+              vertCage.vertices.size() >= 4u &&
+              std::abs(length(vertCage.vertices[3].pos - vertCage.vertices[0].pos) - vertIn.section.width) < 1e-9,
+              "B-21: vertical +Y open belt keeps full orthogonal width");
 
-        EntityCreateDesc patchd{};
-        patchd.kind = EntityKind::SplinePatch;
-        patchd.name = "FarPatch";
-        patchd.parent = anc;
-        patchd.local = SceneFrame::fromMm(Mat4d::translation({10.0, 0.0, 0.0}));
-        patchd.splinePatchParams = SplinePatchParams{};
-        const EntityId farPatch = s6.createEntity(patchd);
+        belt_routing::BeltRouteInput antiIn{};
+        antiIn.closed = true;
+        antiIn.rollers = {
+            {"R0", {0, 0, 0},   {0, +1, 0}, 20.0, belt_routing::BeltSide::Tooth, +1, 0.0},
+            {"R1", {100, 0, 0}, {0, -1, 0}, 20.0, belt_routing::BeltSide::Tooth, -1, 0.0},
+        };
+        const auto antiOut = belt_routing::solveBeltRoute(antiIn);
+        SplineCageData antiCage{};
+        bool noFlips = antiOut.ok && belt_routing::buildBeltSurfaceCage(antiOut, 5.0, antiCage) && antiCage.vertices.size() >= 8u;
+        if (noFlips) {
+            const size_t nR = antiCage.vertices.size() / 4u;
+            for (size_t ri = 0; ri < nR; ++ri) {
+                const size_t rj = (ri + 1u) % nR;
+                const Vec3d wI = antiCage.vertices[ri * 4u + 3u].pos - antiCage.vertices[ri * 4u].pos;
+                const Vec3d wJ = antiCage.vertices[rj * 4u + 3u].pos - antiCage.vertices[rj * 4u].pos;
+                if (dot(wI, wJ) < 0.0) noFlips = false;
+            }
+        }
+        CHECK(noFlips, "B-21: antiparallel rollers (+Y,-Y) surface cage has zero Möbius width flips");
+    }
 
-        EntityCreateDesc profd{};
-        profd.kind = EntityKind::Spline;
-        profd.name = "FarProfile";
-        profd.parent = farPatch;
-        profd.local = SceneFrame::fromMm(Mat4d::translation({0.25, 1.5, 0.0}));
-        profd.splineData.cage.vertices = {{"v0", {0.0, 0.0, 0.0}}, {"v1", {0.01, 0.0, 0.0}}};
-        profd.splineData.cage.segments = {{"s0", 0u, 1u, {0, 0, 0}, {0, 0, 0}}};
-        s6.createEntity(profd);
+    // B-22: morph_math::samplePoseTrack delegates Bezier time inversion to anim::solveBezierTime
+    {
+        morph_math::PoseCurveTrack tr{};
+        morph_math::PoseCurveKey k0{};
+        k0.frame = 0; k0.v = {0.0, 0.0, 0.0}; k0.axes = {0}; k0.modesSoft = {true, true, true};
+        k0.toutMask = 1u; k0.tout = {0.0, 0.0, 0.0};
+        k0.houtMask = 1u; k0.hout = {0.0, 0.0, 0.0};
+        morph_math::PoseCurveKey k1{};
+        k1.frame = 100; k1.v = {100.0, 0.0, 0.0}; k1.axes = {0}; k1.modesSoft = {true, true, true};
+        k1.tinMask = 1u; k1.tin = {100.0, 0.0, 0.0};
+        k1.hinMask = 1u; k1.hin = {0.0, 0.0, 0.0};
+        tr.keys = {k0, k1};
+        const Vec3d mv = morph_math::samplePoseTrack(tr, 5e-10);
+        const f64 exactVal = 8.771053214638599e-6;
+        CHECK(std::abs(mv.x - exactVal) < 1e-14,
+              "B-22: morph_math::samplePoseTrack matches analytic cubic Bezier at steep handle f=5e-10");
+    }
+}
 
-        s6.evaluateHierarchy(jobs);
+// U3m Batch 1 regressions: C-143, C-135, C-136, C-147 + root closure, C-62, Plant/Car COW,
+// C-138, C-137, C-144, C-141, C-142, C-145, C-146.
+static void testSceneAndMeshOwnership(JobSystem& jobs) {
+    auto callU3m = [](editor::CommandBus& bus, SceneStore& sc, const std::string& tool, const std::string& args) {
+        return editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"" + tool + "\",\"args\":" + args + "}", bus, sc);
+    };
+    auto isHex32 = [](const std::string& s) {
+        if (s.size() != 32u) return false;
+        for (char c : s) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    };
+    auto b64Enc = [](const std::string& in) {
+        static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        for (size_t i = 0; i < in.size(); i += 3u) {
+            const u32 b0 = static_cast<unsigned char>(in[i]);
+            const u32 b1 = (i + 1u < in.size()) ? static_cast<unsigned char>(in[i + 1u]) : 0u;
+            const u32 b2 = (i + 2u < in.size()) ? static_cast<unsigned char>(in[i + 2u]) : 0u;
+            const u32 v = (b0 << 16) | (b1 << 8) | b2;
+            out.push_back(kTab[(v >> 18) & 63u]);
+            out.push_back(kTab[(v >> 12) & 63u]);
+            out.push_back((i + 1u < in.size()) ? kTab[(v >> 6) & 63u] : '=');
+            out.push_back((i + 2u < in.size()) ? kTab[v & 63u] : '=');
+        }
+        return out;
+    };
 
-        std::vector<EvaluatedOccurrence> loc1, loc2, clnOccs;
-        CHECK(s6.collectGeneratorLocalOccurrencesFor(inst1, loc1, true) && loc1.size() == 1u &&
-              std::abs(loc1[0].world.m[12] * 1000.0 + 0.75) < 1e-12 &&
-              std::abs(loc1[0].world.m[13] * 1000.0 + 1.0) < 1e-12 &&
-              std::abs(loc1[0].world.m[14] * 1000.0 - 1.125) < 1e-12,
-              "B-11: Instance local occurrence exact under 2^54 sheared ancestor");
-        CHECK(s6.collectGeneratorLocalOccurrencesFor(inst2, loc2, true) && loc2.size() == 1u &&
-              std::abs(loc2[0].world.m[12] * 1000.0 + 2.75) < 1e-12 &&
-              std::abs(loc2[0].world.m[13] * 1000.0) < 1e-12 &&
-              std::abs(loc2[0].world.m[14] * 1000.0 - 0.875) < 1e-12,
-              "B-11: Nested Instance local occurrence exact under 2^54 sheared ancestor");
-        CHECK(s6.collectGeneratorOccurrencesFor(cln, clnOccs, true) && clnOccs.size() == 2u &&
-              std::abs(clnOccs[0].world.m[12] * 1000.0 + 0.75) < 1e-12 &&
-              std::abs(clnOccs[0].world.m[13] * 1000.0 - 2.0) < 1e-12 &&
-              std::abs(clnOccs[1].world.m[12] * 1000.0 - 9.25) < 1e-12,
-              "B-10: Cloner pivot cancellation exact for 2^54 mm input");
-        SceneStore::ProfileSurface psurf{};
-        CHECK(s6.buildGeneratorCage(farPatch, psurf, SceneStore::ProfilePurpose::Display) &&
-              !psurf.cage.vertices.empty() &&
-              std::abs(psurf.cage.vertices[0].pos.x * 1000.0 - 0.25) < 1e-12 &&
-              std::abs(psurf.cage.vertices[0].pos.y * 1000.0 - 1.5) < 1e-12,
-              "B-11: SplinePatch generator cage exact under 2^54 sheared ancestor");
+    // C-143: coalesceUndoEntriesSince preserves exact historyBytes accounting across repeated coalesces.
+    {
+        SceneStore sc;
+        sc.ensureDefaultMaterial();
+        for (int round = 0; round < 10; ++round) {
+            const u32 mark = static_cast<u32>(sc.undoDepth());
+            EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "G";
+            sc.createEntityWithUndo(gd, "Step1");
+            sc.createEntityWithUndo(gd, "Step2");
+            sc.coalesceUndoEntriesSince(mark, "Coalesced");
+        }
+        while (sc.undo()) {}
+        EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "Drop";
+        sc.createEntityWithUndo(gd, "DropRedo");
+        CHECK(sc.historyBytes() < 64u * 1024u, "C-143 coalesceUndoEntriesSince does not leak historyBytes");
+    }
 
-        // B-14: surfaceSampleWorldFrame & buildSurfaceCofactorMeasure at scale 1e160
-        const Mat4d bigW = Mat4d::scale({1e160, 1e160, 1e160});
-        const Mat4d bigInv = Mat4d::scale({1e-160, 1e-160, 1e-160});
-        f64 bigCols[9]{};
-        CHECK(buildSurfaceCofactorMeasure(bigW, bigCols), "B-14: cofactor measure succeeds at scale 1e160");
-        const Mat4d bigSf = surfaceSampleWorldFrame(bigW, bigInv, {0.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
-        const f64 bigDet = dot(Vec3d{bigSf.m[0], bigSf.m[1], bigSf.m[2]},
-                               cross(Vec3d{bigSf.m[4], bigSf.m[5], bigSf.m[6]},
-                                     Vec3d{bigSf.m[8], bigSf.m[9], bigSf.m[10]}));
-        CHECK(std::isfinite(bigDet) && std::abs(bigDet - 1.0) < 1e-12,
-              "B-14: surfaceSampleWorldFrame keeps orthonormal det=1 at scale 1e160");
+    // C-135: transform.setLiveBatch, transform.apply, and transform.set reject post-inverse overflow atomically.
+    {
+        SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+        editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+        EntityCreateDesc pd{}; pd.kind = EntityKind::Group; pd.name = "SmallP";
+        pd.local = Mat4d::scale({0.001, 0.001, 0.001});
+        const EntityId par = sc.createEntity(pd);
+        ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "Ch"; md.meshIndex = 0u; md.parent = par;
+        const EntityId ch = sc.createEntity(md);
+        EntityCreateDesc sd{}; sd.kind = EntityKind::Mesh; sd.name = "Sib"; sd.meshIndex = 0u;
+        const EntityId sib = sc.createEntity(sd);
+        sc.evaluateHierarchy(jobs);
+        const std::string chHex = sc.guids()[sc.toDense(ch)].toHex();
+        const std::string sibHex = sc.guids()[sc.toDense(sib)].toHex();
+        const std::string rBatch = callU3m(bus, sc, "transform.setLiveBatch",
+            "{\"coordinates\":\"world\",\"items\":[{\"id\":\"" + sibHex + "\",\"position\":[123,0,0]},{\"id\":\"" + chHex + "\",\"position\":[1e307,0,0]}]}");
+        const std::string rApply = callU3m(bus, sc, "transform.apply",
+            "{\"ids\":[\"" + chHex + "\"],\"position\":[1e307,0,0]}");
+        const std::string rSet = callU3m(bus, sc, "transform.set",
+            "{\"ids\":[\"" + sibHex + "\",\"" + chHex + "\"],\"channel\":\"position\",\"axis\":0,\"value\":1e307}");
+        CHECK(rBatch.find("\"ok\":false") != std::string::npos &&
+              rApply.find("\"ok\":false") != std::string::npos &&
+              rSet.find("\"ok\":false") != std::string::npos &&
+              std::abs(sc.localTransforms()[sc.toDense(sib)].translationVec().x) < 1e-9 &&
+              sc.localFrames()[sc.toDense(ch)].finite(),
+              "C-135 transform.setLiveBatch/apply/set reject post-inverse overflow atomically");
+    }
 
-        // B-20: scale-invariant clearance_kernel triangle predicates & grazing swept collision
+    // C-136: mesh.toSplinePatch clears orphaned polygon MorphTag and restores it on Undo.
+    {
+        SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+        editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+        ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "MorphBox"; md.meshIndex = 0u;
+        const EntityId mb = sc.createEntityWithUndo(md, "Create");
+        const std::string hex = sc.guids()[sc.toDense(mb)].toHex();
+        callU3m(bus, sc, "morph.edit", "{\"id\":\"" + hex + "\",\"action\":\"addTag\"}");
+        const std::string rConv = callU3m(bus, sc, "mesh.toSplinePatch", "{\"id\":\"" + hex + "\"}");
+        const bool cleared = rConv.find("\"ok\":true") != std::string::npos &&
+                             sc.kinds()[sc.toDense(mb)] == EntityKind::SplinePatch &&
+                             sc.morphTag(mb) == nullptr;
+        const bool restored = sc.undo() && sc.kinds()[sc.toDense(mb)] == EntityKind::Mesh &&
+                              sc.morphTag(mb) != nullptr && !sc.morphTag(mb)->isSplineDomain;
+        CHECK(cleared && restored, "C-136 mesh.toSplinePatch clears orphaned polygon MorphTag and restores on Undo");
+    }
+
+    // C-147 + Hypothesis #3: SceneClipboard::paste mints canonical 32-hex root AuthorData IDs,
+    // clones outgoing-only closure (skipping incoming-only root records), and remaps inter-record refs.
+    {
+        SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+        ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "Hero"; md.meshIndex = 0u;
+        const EntityId hero = sc.createEntity(md);
+        const Guid128 heroG = sc.guids()[sc.toDense(hero)];
+        AuthorRecord rB{}; rB.id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; rB.name = "B"; rB.kind = "source"; rB.payload = "b";
+        AuthorRecord rA{}; rA.id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; rA.name = "A"; rA.kind = "source"; rA.payload = "a";
+        setFixtureRefs(rA, {
+            "{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}",
+            "{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rB.id + "\"}"
+        });
+        AuthorRecord rIn{}; rIn.id = "cccccccccccccccccccccccccccccccc"; rIn.name = "IncomingOnly"; rIn.kind = "source"; rIn.payload = "in";
+        setFixtureRefs(rIn, {"{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}"});
+        AuthorRecord rObj{}; rObj.id = "dddddddddddddddddddddddddddddddd"; rObj.name = "HeroOut"; rObj.kind = "source"; rObj.payload = "out";
+        setFixtureRefs(rObj, {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rA.id + "\"}"});
+        sc.authorData().replace(Guid128{}, rB);
+        sc.authorData().replace(Guid128{}, rA);
+        sc.authorData().replace(Guid128{}, rIn);
+        sc.authorData().replace(heroG, rObj);
+        sc.setSelection(std::array<EntityId, 1>{hero});
+        SceneClipboard clip;
+        CHECK(clip.copySelected(sc), "C-147 clipboard copySelected succeeds");
+        const auto pasted = clip.paste(sc, true);
+        const AuthorEnvelope* env = sc.authorData().find(Guid128{});
+        bool idsOk = pasted.size() == 1u && env && env->records.size() == 5u;
+        bool refRemapped = false;
+        if (idsOk) {
+            std::unordered_set<std::string> newIds;
+            for (const auto& [rid, rec] : env->records) {
+                if (!isHex32(rid) || !isHex32(rec.id)) idsOk = false;
+                if (rid != rA.id && rid != rB.id && rid != rIn.id) newIds.insert(rid);
+            }
+            for (const auto& nid : newIds) {
+                if (env->records.at(nid).name == "IncomingOnly") idsOk = false;
+                hash::FrameValue refs;
+                if (editor::author::readAuthorRefs(env->records.at(nid), refs))
+                    for (const auto& rf : refs.arrayVal) {
+                        const auto* owner = rf.findKey("owner");
+                        const auto* id = rf.findKey("id");
+                        if (owner && owner->strVal == "scene" && id && id->strVal != nid &&
+                            newIds.contains(id->strVal)) refRemapped = true;
+                    }
+            }
+        }
+        CHECK(idsOk && refRemapped, "C-147 clipboard paste allocates canonical 32-hex outgoing-only root AuthorData IDs and remaps inter-record refs");
+    }
+
+    // C-62: mesh.edit({op:"slice"}) assigns face tags to generated cap triangles.
+    {
+        SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+        editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+        ms.push_back(primitives::makeCube(0.4f, 0.4f, 0.4f));
+        EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "CutBox"; md.meshIndex = 0u;
+        const EntityId cube = sc.createEntity(md);
+        MaterialRecord mat{}; mat.uid = sc.allocateFreshGuid(); mat.name = "Red";
+        const u32 mid = sc.addMaterial(mat);
+        MaterialFaceTag tg{}; tg.tagUid = sc.allocateFreshGuid(); tg.materialId = mid;
+        for (u32 f = 0; f < 12u; ++f) tg.faceIndices.push_back(f);
+        sc.setMaterialTags(cube, {tg});
+        const auto r = bus.dispatch("mesh.edit", {{"id", cube}, {"op", std::string("slice")}});
+        const u32 newTris = static_cast<u32>(ms[sc.meshIndices()[sc.toDense(cube)]].indices.size() / 3u);
+        const auto* tags = sc.materialTags(cube);
+        CHECK(r.ok && newTris > 0u && tags && !tags->empty() && (*tags)[0].faceIndices.size() == newTris,
+              "C-62 slice preserves face-tag coverage on cap triangles");
+    }
+
+    // Hypothesis #1 & #2: Plant species-switch Undo restores materialTags; Car preset COW isolates sibling Car with 0 leaked mats on Undo.
+    {
+        SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+        MaterialRecord bark{}; bark.uid = sc.allocateFreshGuid(); bark.name = "Bark";
+        const u32 barkId = sc.addMaterial(bark);
+        plants::PlantParams pp{}; pp.preset = plants::PlantPreset::Oak;
+        EntityCreateDesc pd{}; pd.kind = EntityKind::Plant; pd.name = "Oak"; pd.plantParams = pp;
+        const EntityId tree = sc.createEntity(pd);
+        MaterialFaceTag bt{}; bt.tagUid = sc.allocateFreshGuid(); bt.materialId = barkId; bt.faceIndices = {0u, 1u};
+        sc.setMaterialTags(tree, {bt});
+        plants::PlantParams pine = pp; pine.preset = plants::PlantPreset::Pine;
+        sc.setPlantParams(tree, pine, true);
+        const bool uPlant = sc.undo() && sc.plantParams(tree)->preset == plants::PlantPreset::Oak &&
+                            sc.materialTags(tree) && sc.materialTags(tree)->size() == 1u;
+        CHECK(uPlant, "Plant species-switch Undo restores custom/species materialTags");
+
+        MaterialRecord paint{}; paint.uid = sc.allocateFreshGuid(); paint.name = "Car Paint"; paint.h = 210.0; paint.s = 80.0; paint.l = 50.0;
+        const u32 paintId = sc.addMaterial(paint);
+        const size_t matsBefore = sc.materials().size();
+        ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        ms[0].materialPalette = {paintId};
+        EntityCreateDesc cd{}; cd.kind = EntityKind::StockAsset; cd.name = "CarA"; cd.meshIndex = 0u;
+        cd.stockAssetParams.kind = "car"; cd.stockAssetParams.preset = "blue";
+        const EntityId carA = sc.createEntity(cd);
+        MaterialFaceTag ct{}; ct.tagUid = sc.allocateFreshGuid(); ct.materialId = paintId; ct.faceIndices = {0u};
+        sc.setMaterialTags(carA, {ct});
+        EntityCreateDesc cd2 = cd; cd2.name = "CarB";
+        const EntityId carB = sc.createEntity(cd2);
+        MaterialFaceTag ct2 = ct; ct2.tagUid = sc.allocateFreshGuid();
+        sc.setMaterialTags(carB, {ct2});
+        const bool applied = sc.applyStockCarColorPreset(carB, "red", true);
+        const u32 bMat = (*sc.materialTags(carB))[0].materialId;
+        const bool isolated = applied && bMat != paintId &&
+                              std::abs(sc.materials()[paintId].h - 210.0) < 1e-6 &&
+                              sc.materials().size() == matsBefore + 1u;
+        const bool uCar = isolated && sc.undo() && sc.materials().size() == matsBefore &&
+                          (*sc.materialTags(carB))[0].materialId == paintId;
+        const bool rCar = uCar && sc.redo() && sc.materials().size() == matsBefore + 1u &&
+                          (*sc.materialTags(carB))[0].materialId != paintId;
+        CHECK(isolated && uCar && rCar, "Car preset COW isolates duplicated Car and Undo/Redo leaks zero materials");
+    }
+
+    // C-138, C-137, C-144: EXE Player traversal, FileInstance traversal, base64 temp dir isolation.
+    {
+        const auto root = std::filesystem::temp_directory_path() / "frame_u3m_sec_test";
+        const auto sub = root / "proj";
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        std::filesystem::create_directories(sub, ec);
+        const std::string canary = "U3M_SEC_CANARY_42";
+        { std::ofstream f(root / "secret.txt", std::ios::binary); f << canary; }
+        const auto stub = root / "stub.exe";
+        { std::ofstream f(stub, std::ios::binary); f << std::string(512u, 'X'); }
+
+        // C-138
+        SceneStore pSc; std::vector<CanonicalMesh> pMs; pSc.ensureDefaultMaterial();
+        TextureAssetRecord pTa{}; pTa.uid = pSc.allocateFreshGuid(); pTa.path = "../secret.txt";
+        pSc.addTextureAsset(pTa);
+        io::ExePlayerExportOptions eOpts{}; eOpts.hostExePath = stub; eOpts.sceneBaseDir = sub; eOpts.appRootDir = sub;
+        std::string pErr;
+        CHECK(!io::exportSceneToExePlayerFile(pSc, pMs, root / "out.exe", eOpts, &pErr),
+              "C-138 EXE Player export rejects ../ path traversal");
+
+        // C-137
+        SceneStore extSc; std::vector<CanonicalMesh> extMs; extSc.setCanonicalMeshesRef(&extMs); extSc.ensureDefaultMaterial();
+        TextureAssetRecord eTa{}; eTa.uid = extSc.allocateFreshGuid(); eTa.path = "../secret.txt";
+        extSc.addTextureAsset(eTa);
+        extMs.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        EntityCreateDesc eMd{}; eMd.kind = EntityKind::Mesh; eMd.name = "M"; eMd.meshIndex = 0u;
+        extSc.createEntity(eMd);
+        std::vector<u8> hBytes; hash::exportSceneToHash(extSc, extMs, hBytes);
+        { std::ofstream f(sub / "ext.hash", std::ios::binary); f.write(reinterpret_cast<const char*>(hBytes.data()), static_cast<std::streamsize>(hBytes.size())); }
+        SceneStore fiSc; std::vector<CanonicalMesh> fiMs; fiSc.setCanonicalMeshesRef(&fiMs); fiSc.ensureDefaultMaterial();
+        EntityCreateDesc fiD{}; fiD.kind = EntityKind::Instance; fiD.name = "FI"; fiD.instanceParams.externalFile = "ext.hash";
+        fiSc.createEntity(fiD);
+        io::FileInstanceManager mgr; std::vector<u32> chg;
+        mgr.syncExternalInstances(fiSc, fiMs, jobs, sub, false, chg);
+        bool fiLeaked = false;
+        for (const auto& ta : fiSc.textureAssets()) {
+            if (std::string(ta.encodedBytes.begin(), ta.encodedBytes.end()).find(canary) != std::string::npos) fiLeaked = true;
+        }
+        CHECK(!fiLeaked, "C-137 FileInstance blocks ../ texture exfiltration");
+
+        // C-144
+        const auto sibTex = std::filesystem::temp_directory_path() / "frame_u3m_sib.txt";
+        const auto sibMtl = std::filesystem::temp_directory_path() / "frame_u3m_sib.mtl";
+        { std::ofstream f(sibTex, std::ios::binary); f << canary; }
+        { std::ofstream f(sibMtl, std::ios::binary); f << "newmtl M\nKd 1 0 0\nmap_Kd frame_u3m_sib.txt\n"; }
+        SceneStore oSc; std::vector<CanonicalMesh> oMs; oSc.setCanonicalMeshesRef(&oMs); oSc.ensureDefaultMaterial();
+        editor::CommandBus oBus; editor::registerCanonicalFrameAiCommands(oBus, oSc, &oMs);
+        const std::string objB64 = b64Enc("mtllib frame_u3m_sib.mtl\nusemtl M\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+        const std::string rOpen = callU3m(oBus, oSc, "scene.open", "{\"base64\":\"" + objB64 + "\",\"name\":\"t.obj\"}");
+        bool tmpLeaked = false;
+        for (const auto& ta : oSc.textureAssets()) {
+            if (std::string(ta.encodedBytes.begin(), ta.encodedBytes.end()).find(canary) != std::string::npos) tmpLeaked = true;
+        }
+        std::filesystem::remove(sibTex, ec);
+        std::filesystem::remove(sibMtl, ec);
+        std::filesystem::remove_all(root, ec);
+        CHECK(rOpen.find("\"ok\":true") != std::string::npos && !tmpLeaked,
+              "C-144 base64 scene.open isolates staging from shared temp directory");
+    }
+
+    // C-141, C-142, C-145, C-146: generator parent, convert eval, subset AuthorData closure, sampleTransforms GUID.
+    {
+        SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+        editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+
+        // C-141
+        callU3m(bus, sc, "scene.create", "{\"type\":\"group\",\"name\":\"Par\"}");
+        const EntityId par = sc.selectedEntity();
+        const std::string parHex = sc.guids()[sc.toDense(par)].toHex();
+        const std::string rU = callU3m(bus, sc, "scene.create", "{\"type\":\"unite\",\"name\":\"ChildU\",\"parent\":\"" + parHex + "\"}");
+        const EntityId cu = sc.selectedEntity();
+        CHECK(rU.find("\"ok\":true") != std::string::npos && sc.parentOf(cu) == par && !sc.parentOf(par).isValid(),
+              "C-141 scene.create generator with explicit selected parent does not invert hierarchy");
+
+        // C-146
+        const std::string rSamp = callU3m(bus, sc, "animation.sampleTransforms", "{\"ids\":[\"" + parHex + "\"],\"timeSec\":0.0}");
+        CHECK(rSamp.find("\\\"id\\\":\\\"" + parHex + "\\\"") != std::string::npos,
+              "C-146 animation.sampleTransforms emits canonical 32-hex GUID id");
+
+        // C-145
+        ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        EntityCreateDesc dA{}; dA.kind = EntityKind::Mesh; dA.name = "PartA"; dA.meshIndex = 0u;
+        const EntityId eA = sc.createEntity(dA);
+        EntityCreateDesc dB{}; dB.kind = EntityKind::Mesh; dB.name = "DepB"; dB.meshIndex = 0u;
+        const EntityId eB = sc.createEntity(dB);
+        const Guid128 gA = sc.guids()[sc.toDense(eA)], gB = sc.guids()[sc.toDense(eB)];
+        AuthorRecord rec{}; rec.id = "33333333333333333333333333333333"; rec.name = "RefB"; rec.kind = "source"; rec.payload = "1";
+        setFixtureRefs(rec, {"{\"kind\":\"object\",\"owner\":\"" + gB.toHex() + "\"}"});
+        sc.authorData().replace(gA, rec);
+        const auto subPath = std::filesystem::temp_directory_path() / "frame_u3m_sub.hash";
+        const std::string rSave = callU3m(bus, sc, "scene.saveAs",
+            "{\"path\":\"" + subPath.generic_string() + "\",\"ids\":[\"" + gA.toHex() + "\"]}");
+        SceneStore subSc; std::vector<CanonicalMesh> subMs; subSc.setCanonicalMeshesRef(&subMs);
+        hash::HashDocument doc{}; hash::HashImportResult hir{};
+        const bool subOk = rSave.find("\"ok\":true") != std::string::npos &&
+                           hash::loadHashFile(subPath, doc) &&
+                           hash::importHashToScene(doc, subSc, subMs, jobs, hir) &&
+                           subSc.findByGuid(gA).isValid() && subSc.findByGuid(gB).isValid();
+        std::error_code ec; std::filesystem::remove(subPath, ec);
+        CHECK(subOk, "C-145 subset HASH export preserves AuthorData refs dependency closure");
+
+        // C-142: scene.convert evaluates dirty CAD generators before baking nested Boolean(Unite),
+        // and Boolean_Subtract(Unite(Cube, Sphere), Cylinder) stays watertight across Unite settings.
+        SceneStore cvSc; std::vector<CanonicalMesh> cvMs; cvSc.setCanonicalMeshesRef(&cvMs); cvSc.ensureDefaultMaterial();
+        editor::CommandBus cvBus; editor::registerCanonicalFrameAiCommands(cvBus, cvSc, &cvMs);
+        callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"cube\",\"name\":\"C1\",\"params\":{\"size x\":200,\"size y\":200,\"size z\":200}}");
+        const std::string h1 = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+        callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"sphere\",\"name\":\"S1\",\"params\":{\"diameter\":240,\"angle approximation\":30}}");
+        const std::string h2 = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+        callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"cylinder\",\"name\":\"Cy\",\"params\":{\"diameter\":120,\"height\":300,\"angle approximation\":30}}");
+        const std::string h3 = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+        const EntityId cyId = cvSc.findByGuid(*Guid128::fromHex(h3));
+        const CanonicalMesh cyMesh = cvMs[cvSc.meshIndices()[cvSc.toDense(cyId)]];
+        std::vector<f32> cyPos;
+        cyPos.reserve(cyMesh.positions.size() * 3u);
+        for (const auto& p : cyMesh.positions) { cyPos.push_back(p.x); cyPos.push_back(p.y); cyPos.push_back(p.z); }
+        cad::boolean_kernel::RawPart rpCy{cyPos.data(), static_cast<u32>(cyMesh.positions.size()), cyMesh.indices.data(), static_cast<u32>(cyMesh.indices.size()), nullptr};
+        for (const auto& [uRes, uFast] : std::vector<std::pair<int, bool>>{{12, true}, {16, true}, {24, false}, {32, false}}) {
+            const std::string uArgs = "{\"type\":\"unite\",\"name\":\"U\",\"inputs\":[\"" + h1 + "\",\"" + h2 +
+                                      "\"],\"params\":{\"resolution\":" + std::to_string(uRes) + ",\"fast\":" + (uFast ? "true" : "false") + "}}";
+            callU3m(cvBus, cvSc, "scene.create", uArgs);
+            const EntityId uEnt = cvSc.selectedEntity();
+            const u32 uMi = cvSc.meshIndices()[cvSc.toDense(uEnt)];
+            CHECK(uMi < cvMs.size() && !cvMs[uMi].indices.empty(), "C-142 Unite operand built cleanly");
+            if (uMi < cvMs.size()) {
+                const CanonicalMesh& uMesh = cvMs[uMi];
+                std::vector<f32> uPos;
+                uPos.reserve(uMesh.positions.size() * 3u);
+                for (const auto& p : uMesh.positions) { uPos.push_back(p.x); uPos.push_back(p.y); uPos.push_back(p.z); }
+                cad::boolean_kernel::RawPart rpU{uPos.data(), static_cast<u32>(uMesh.positions.size()), uMesh.indices.data(), static_cast<u32>(uMesh.indices.size()), nullptr};
+                const auto br = cad::boolean_kernel::evaluateBoolean3D(
+                    cad::boolean_kernel::Op::Difference, {&rpU, 1}, {&rpCy, 1}, {}, {}, &jobs);
+                CHECK(br.ok && br.report.trusted && br.report.watertight &&
+                      br.report.postTransfer.boundaryEdges == 0u && br.report.postTransfer.nonManifoldEdges == 0u,
+                      "C-142 Boolean_Subtract(Unite(Cube, Sphere), Cylinder) stays watertight");
+            }
+        }
+        callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"unite\",\"name\":\"U1\",\"inputs\":[\"" + h1 + "\",\"" + h2 + "\"],\"params\":{\"resolution\":12,\"fast\":true}}");
+        const std::string hU = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+        callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"boolean\",\"name\":\"B1\",\"inputs\":[\"" + hU + "\",\"" + h3 + "\"]}");
+        const std::string hB = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+        cvSc.markCadDirty();
+        const std::string rConv = callU3m(cvBus, cvSc, "scene.convert", "{\"id\":\"" + hB + "\"}");
+        CHECK(rConv.find("\"ok\":true") != std::string::npos,
+              "C-142 scene.convert evaluates dirty CAD generators before baking nested Boolean(Unite)");
+
+        // Batch 2: O(1) live & history mesh-slot ownership index parity & lifecycle coverage.
         {
-            const f64 sm = 1e-6;
-            const auto pierce = clearance::triangleTriangleDistance(
-                {0, 0, 0}, {sm, 0, 0}, {0.5 * sm, sm, 0},
-                {0.4 * sm, 0.3 * sm, -0.5 * sm}, {0.6 * sm, 0.3 * sm, -0.5 * sm}, {0.5 * sm, 0.3 * sm, 0.5 * sm});
-            CHECK(pierce.valid && pierce.intersecting && pierce.distance == 0.0,
-                  "B-20: micro-scale 1e-6 perpendicular pierce detected");
+            SceneStore idxSc;
+            std::vector<CanonicalMesh> idxMs;
+            idxSc.setCanonicalMeshesRef(&idxMs);
+            idxSc.ensureDefaultMaterial();
+            auto pushBox = [&](const char* nm) -> u32 {
+                CanonicalMesh cm{};
+                cm.name = nm;
+                cm.positions = {{-0.5f,-0.5f,-0.5f},{0.5f,-0.5f,-0.5f},{0.5f,0.5f,-0.5f},{-0.5f,0.5f,-0.5f},
+                                {-0.5f,-0.5f,0.5f},{0.5f,-0.5f,0.5f},{0.5f,0.5f,0.5f},{-0.5f,0.5f,0.5f}};
+                cm.indices = {0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,2,3,7,2,7,6,0,4,7,0,7,3,1,2,6,1,6,5};
+                cm.recomputeBounds();
+                idxMs.push_back(std::move(cm));
+                return static_cast<u32>(idxMs.size() - 1u);
+            };
+            const u32 m0 = pushBox("M0");
+            const u32 m1 = pushBox("M1");
+            const u32 m2 = pushBox("M2");
+            const u32 m3 = pushBox("M3");
 
-            const f64 sd = 1e-7;
-            const auto disj = clearance::triangleTriangleDistance(
-                {0, 0, 0}, {sd, 0, 0}, {0, sd, 0},
-                {6 * sd, 0, 0}, {7 * sd, 0, 0}, {6 * sd, sd, 0});
-            CHECK(disj.valid && !disj.intersecting && std::abs(disj.distance - 5.0 * sd) < 1e-15,
-                  "B-20: micro-scale 1e-7 disjoint coplanar triangles stay disjoint");
+            // Live sharing + destroyEntity
+            EntityCreateDesc da{}; da.kind = EntityKind::Mesh; da.name = "A"; da.meshIndex = m0; da.localSphere = idxMs[m0].sphere;
+            EntityCreateDesc db{}; db.kind = EntityKind::Mesh; db.name = "B"; db.meshIndex = m0; db.localSphere = idxMs[m0].sphere;
+            const EntityId idxA = idxSc.createEntity(da);
+            const EntityId idxB = idxSc.createEntity(db);
+            const Guid128 mgA = idxSc.guids()[idxSc.toDense(idxA)];
+            const Guid128 mgB = idxSc.guids()[idxSc.toDense(idxB)];
+            CHECK(idxSc.isMeshSlotShared(idxA, m0) && idxSc.isMeshSlotShared(idxB, m0) && idxSc.isMeshSlotReferencedAnywhere(m0),
+                  "meshRef live sharing marks m0 shared");
+            idxSc.destroyEntity(idxB);
+            CHECK(!idxSc.isMeshSlotShared(idxA, m0) && idxSc.isMeshSlotReferencedAnywhere(m0),
+                  "meshRef destroyEntity decrements live count");
 
-            const auto gap = clearance::triangleTriangleDistance(
-                {0, 0, 0}, {10, 0, 0}, {0, 10, 0},
-                {1, 1, 1e-10}, {5, 1, 1e-10}, {1, 5, 1e-10});
-            CHECK(gap.valid && !gap.intersecting && std::abs(gap.distance - 1e-10) < 1e-18,
-                  "B-20: parallel 1e-10 gap not falsely reported as coplanar hit");
+            // destroyEntitiesBatch partial + full clear
+            EntityCreateDesc dc{}; dc.kind = EntityKind::Mesh; dc.name = "C"; dc.meshIndex = m1; dc.localSphere = idxMs[m1].sphere;
+            EntityCreateDesc dd{}; dd.kind = EntityKind::Mesh; dd.name = "D"; dd.meshIndex = m1; dd.localSphere = idxMs[m1].sphere;
+            EntityCreateDesc de{}; de.kind = EntityKind::Mesh; de.name = "E"; de.meshIndex = m2; de.localSphere = idxMs[m2].sphere;
+            const EntityId eC = idxSc.createEntity(dc);
+            const EntityId eD = idxSc.createEntity(dd);
+            const EntityId eE = idxSc.createEntity(de);
+            const Guid128 gC = idxSc.guids()[idxSc.toDense(eC)];
+            std::array<EntityId, 2> partialDel{eD, eE};
+            idxSc.destroyEntitiesBatch(partialDel);
+            CHECK(!idxSc.isMeshSlotShared(eC, m1) && idxSc.isMeshSlotReferencedAnywhere(m1) && !idxSc.isMeshSlotReferencedAnywhere(m2),
+                  "meshRef destroyEntitiesBatch partial updates counts accurately");
+            std::array<EntityId, 2> fullDel{idxA, eC};
+            idxSc.destroyEntitiesBatch(fullDel);
+            CHECK(!idxSc.isMeshSlotReferencedAnywhere(m0) && !idxSc.isMeshSlotReferencedAnywhere(m1),
+                  "meshRef destroyEntitiesBatch full clear zeroes live counts");
 
-            const f64 sc = 1e-8;
-            const auto star = clearance::triangleTriangleDistance(
-                {0, -sc, 0}, {sc, sc, 0}, {-sc, sc, 0},
-                {0, 1.5 * sc, 0}, {sc, -0.5 * sc, 0}, {-sc, -0.5 * sc, 0});
-            CHECK(star.valid && star.intersecting && star.distance == 0.0,
-                  "B-20: micro-scale 1e-8 Star-of-David coplanar crossing detected");
+            // HistoryEntityCreateOp late meshIndex capture on Undo + refreshLastCreateUndoSnapshot
+            EntityCreateDesc lateD{}; lateD.kind = EntityKind::Mesh; lateD.name = "Late";
+            const EntityId eLate = idxSc.createEntityWithUndo(lateD, "Create Late");
+            const Guid128 gLate = idxSc.guids()[idxSc.toDense(eLate)];
+            CHECK(!idxSc.isMeshSlotReferencedInHistory(m0, Guid128{}, false),
+                  "meshRef late create starts without history mesh ref");
+            idxSc.setMeshIndex(eLate, m0, idxMs[m0].sphere);
+            idxSc.refreshLastCreateUndoSnapshot(eLate);
+            CHECK(idxSc.isMeshSlotReferencedInHistory(m0, Guid128{}, false) &&
+                  !idxSc.isMeshSlotReferencedInHistory(m0, gLate, false),
+                  "meshRef refreshLastCreateUndoSnapshot tracks updated snap meshIndex");
+            CHECK(idxSc.undo() && idxSc.redo(), "meshRef Undo/Redo refreshed create entity");
 
-            const f64 B = 1e160;
-            const auto huge = clearance::triangleTriangleDistance(
-                {B, 0, 0}, {B + 1e155, 0, 0}, {B, 1e155, 0},
-                {B, 0, 1e155}, {B + 1e155, 0, 1e155}, {B, 1e155, 1e155});
-            CHECK(huge.valid && !huge.intersecting && std::abs(huge.distance - 1e155) < 1e143,
-                  "B-20: 1e160 triangles compute exact 1e155 separation without overflow");
+            const EntityId eLate2 = idxSc.createEntityWithUndo(lateD, "Create Late 2");
+            const Guid128 gLate2 = idxSc.guids()[idxSc.toDense(eLate2)];
+            idxSc.setMeshIndex(eLate2, m1, idxMs[m1].sphere);
+            CHECK(!idxSc.isMeshSlotReferencedInHistory(m1, Guid128{}, false),
+                  "meshRef unrefreshed m1 not yet in history");
+            CHECK(idxSc.undo() && idxSc.isMeshSlotReferencedInHistory(m1, Guid128{}, false) &&
+                  !idxSc.isMeshSlotReferencedInHistory(m1, gLate2, false),
+                  "meshRef Undo captures late meshIndex into historyMeshRefs");
+            CHECK(idxSc.redo(), "meshRef Redo restores late entity");
 
-            clearance::ClearanceMesh mA{"A", "A", {{0, 0, 0}, {-0.1, 0, -0.1}, {-0.1, 0, 0.1}}, {0, 1, 2}};
-            const f64 rad01 = 0.1 * kPiD / 180.0;
-            const f64 slope01 = std::tan(rad01);
-            const f64 exactHit01 = 1.0 / slope01;
-            const f64 xEnd01 = exactHit01 + 2.0;
-            const f64 yEnd01 = 1.0 - xEnd01 * slope01;
-            clearance::ClearanceMesh mB{"B", "B", {
-                {0.0, 1.0, -10.0}, {xEnd01, yEnd01, -10.0}, {xEnd01, yEnd01, 10.0},
-                {0.0, 1.0, -10.0}, {xEnd01, yEnd01,  10.0}, {0.0, 1.0,  10.0}
-            }, {0, 1, 2, 3, 4, 5}};
-            clearance::SweptClearanceOptions optNan{};
-            optNan.direction = {std::numeric_limits<f64>::quiet_NaN(), 0.0, 0.0};
-            optNan.travelMin = 0.0;
-            optNan.travelMax = 100.0;
-            CHECK(!clearance::computeSweptClearance({mA}, {mB}, optNan).valid,
-                  "B-20: computeSweptClearance rejects NaN direction");
+            // multiGuids promotion (1 -> 3 GUIDs) and demotion (3 -> 1 -> 0 GUIDs) + MetaMeshBinding + BatchDelete + CustomOp leases
+            const Guid128 g1 = idxSc.allocateFreshGuid();
+            const Guid128 g2 = idxSc.allocateFreshGuid();
+            const Guid128 g3 = idxSc.allocateFreshGuid();
+            {
+                HistoryEntry he1{}; he1.label = "G1";
+                HistoryEntityMetaOp mOp{}; mOp.entityGuid = g1;
+                MetaMeshBinding b0{}; b0.meshIndex = m2;
+                MetaMeshBinding b1{}; b1.meshIndex = m2;
+                mOp.payload = MetaBeforeAfter<MetaMeshBinding>{b0, b1};
+                he1.ops.push_back(mOp);
+                idxSc.commitHistory(std::move(he1));
+                CHECK(idxSc.isMeshSlotReferencedInHistory(m2, g2, false) &&
+                      !idxSc.isMeshSlotReferencedInHistory(m2, g1, false),
+                      "meshRef singleGuid ignores only owner");
 
-            clearance::SweptClearanceOptions optGraze{};
-            optGraze.direction = {1.0, 0.0, 0.0};
-            optGraze.travelMin = 0.0;
-            optGraze.travelMax = xEnd01 + 50.0;
-            optGraze.clearanceMargin = 0.0;
-            optGraze.tolerance = 1e-6;
-            const auto gr = clearance::computeSweptClearance({mA}, {mB}, optGraze);
-            CHECK(gr.valid && !gr.clear && gr.firstContact.hit &&
-                  std::abs(gr.firstContact.travel - exactHit01) < 1e-5,
-                  "B-20: 0.1 deg shallow grazing collision pinpointed within 1e-5 mm");
+                HistoryEntry he2{}; he2.label = "G23";
+                HistoryBatchDeleteOp bd{};
+                CompactMeshDeleteRecord r2{}; r2.guid = g2; r2.meshIndex = m2;
+                CompactMeshDeleteRecord r3{}; r3.guid = g3; r3.meshIndex = m2;
+                bd.records = {r2, r3};
+                he2.ops.push_back(std::move(bd));
+                idxSc.commitHistory(std::move(he2));
+                CHECK(idxSc.isMeshSlotReferencedInHistory(m2, g1, false) &&
+                      idxSc.isMeshSlotReferencedInHistory(m2, g2, false) &&
+                      idxSc.isMeshSlotReferencedInHistory(m2, g3, false),
+                      "meshRef multiGuids promotion tracks 3 distinct owners");
+
+                // Copy-construction isolation
+                SceneStore copySc = idxSc;
+                copySc.clearHistory();
+                CHECK(!copySc.isMeshSlotReferencedInHistory(m2, Guid128{}, true) &&
+                      idxSc.isMeshSlotReferencedInHistory(m2, g1, false),
+                      "meshRef SceneStore copy isolates multiGuids map");
+            }
+
+            // CustomOp meshLeases (includeCustomLeases true vs false) + coalesce + atomic commit/rollback
+            const auto mark = idxSc.undoMark();
+            {
+                HistoryEntry c1{}; c1.label = "Lease1";
+                HistoryCustomOp cop{}; cop.meshLeases.push_back(m3);
+                c1.ops.push_back(std::move(cop));
+                idxSc.commitHistory(std::move(c1));
+
+                HistoryEntry c2{}; c2.label = "Lease2";
+                HistoryCustomOp cop2{}; cop2.meshLeases.push_back(m3);
+                c2.ops.push_back(std::move(cop2));
+                idxSc.commitHistory(std::move(c2));
+            }
+            idxSc.coalesceUndoEntriesSince(mark, "Coalesced Leases");
+            CHECK(idxSc.isMeshSlotReferencedInHistory(m3, Guid128{}, true) &&
+                  !idxSc.isMeshSlotReferencedInHistory(m3, Guid128{}, false),
+                  "meshRef custom lease respected only when includeCustomLeases=true");
+
+            CHECK(idxSc.beginAtomicBatch(1u), "meshRef beginAtomicBatch for rollback");
+            {
+                HistoryEntry a1{}; a1.label = "AtomRb";
+                HistoryCustomOp aop{};
+                aop.meshLeases.push_back(m0);
+                aop.sceneUndoFn = [](SceneStore&) {};
+                aop.sceneRedoFn = [](SceneStore&) {};
+                a1.ops.push_back(std::move(aop));
+                idxSc.commitHistory(std::move(a1));
+            }
+            CHECK(idxSc.rollbackAtomicBatch(), "meshRef rollbackAtomicBatch succeeds");
+            std::vector<u8> refMask;
+            idxSc.collectReferencedMeshSlots(static_cast<u32>(idxMs.size()), refMask);
+            CHECK(refMask[m2] == 1u && refMask[m3] == 1u && idxSc.isMeshSlotReferencedAnywhere(m3),
+                  "meshRef collectReferencedMeshSlots agrees with historyMeshRefs");
+
+            CHECK(idxSc.beginAtomicBatch(1u), "meshRef beginAtomicBatch for commit");
+            {
+                HistoryEntry a2{}; a2.label = "AtomCommit";
+                HistoryEntityDeleteOp dop{}; dop.snap.guid = gC; dop.snap.meshIndex = m3;
+                a2.ops.push_back(std::move(dop));
+                idxSc.commitHistory(std::move(a2));
+            }
+            CHECK(idxSc.commitAtomicBatch() && idxSc.isMeshSlotReferencedInHistory(m3, mgA, false),
+                  "meshRef commitAtomicBatch retains entity mesh ref");
+
+            idxSc.clearHistory();
+            CHECK(!idxSc.isMeshSlotReferencedInHistory(m0, Guid128{}, true) &&
+                  !idxSc.isMeshSlotReferencedInHistory(m2, Guid128{}, true) &&
+                  !idxSc.isMeshSlotReferencedInHistory(m3, Guid128{}, true),
+                  "meshRef clearHistory releases all history refs");
+            (void)mgB;
+        }
+    }
+}
+
+// U3n Batch 1 regressions: C-148, C-200, C-155, C-190, C-172/173/161, C-149, C-150, C-151, C-201, C-202.
+static void testHistoryAndModelling(JobSystem& jobs) {
+    // C-148: exchangeSelection + saveGroupPayload + rollbackAtomicBatch exact historyBytes (no uint64 underflow)
+    SceneStore hSc;
+    const EntityId hgA = hSc.createGroup({}, "LongGroupName_0123456789_0123456789_0123456789");
+    const EntityId hgB = hSc.createGroup(hgA, "Child");
+    hSc.setSelection(std::array<EntityId, 2>{hgA, hgB});
+    CHECK(hSc.ungroup(std::array<EntityId, 1>{hgA}) == 1u && hSc.undo() && hSc.redo() && hSc.undo(),
+          "C-148 ungroup/undo/redo/undo succeeds");
+    CHECK(hSc.historyBytes() < (1ull << 40) && hSc.redoDepth() == 1u,
+          "C-148 exchangeSelection/saveGroupPayload do not underflow historyBytes");
+    const u64 hb0 = hSc.historyBytes();
+    CHECK(hSc.beginAtomicBatch(2u) && hSc.createGroup({}, "RollbackTemp").isValid() &&
+          hSc.rollbackAtomicBatch() && hSc.historyBytes() == hb0 && hSc.redoDepth() == 1u,
+          "C-148 rollbackAtomicBatch restores exact historyBytes and preserves Redo");
+
+    // C-200: copyMode reparent rejects Cloner cycle & singular parent without leaking duplicate or wiping Redo
+    SceneStore rSc;
+    const EntityId rootGrp = rSc.createGroup({}, "RootGrp");
+    EntityCreateDesc clD{}; clD.kind = EntityKind::Cloner; clD.name = "Cl"; clD.parent = rootGrp;
+    const EntityId cl = rSc.createEntity(clD);
+    const EntityId dstGrp = rSc.createGroup({}, "DstGrp");
+    ClonerParams cp{}; cp.mode = ClonerMode::Surface; cp.targetGuid = rSc.guids()[rSc.toDense(dstGrp)];
+    rSc.setClonerParams(cl, cp);
+    rSc.setNameWithUndo(dstGrp, "DstRenamed");
+    rSc.undo();
+    const u32 cntBefore = rSc.count();
+    const bool cycCopy = rSc.reparentOrReorderRootsWithUndo(std::array<EntityId, 1>{rootGrp}, dstGrp, 0, true);
+    CHECK(!cycCopy && rSc.count() == cntBefore && rSc.redoDepth() == 1u,
+          "C-200 copyMode Cloner cycle rejected with no leak or Redo wipe");
+    rSc.setLocalTransform(dstGrp, Mat4d::scale({0.0, 1.0, 1.0}));
+    rSc.evaluateHierarchy(jobs);
+    const EntityId plain = rSc.createGroup({}, "Plain");
+    rSc.setNameWithUndo(plain, "PlainRenamed");
+    rSc.undo();
+    const u32 cntSing = rSc.count();
+    const bool singCopy = rSc.reparentOrReorderRootsWithUndo(std::array<EntityId, 1>{plain}, dstGrp, 0, true);
+    CHECK(!singCopy && rSc.count() == cntSing && rSc.redoDepth() == 1u,
+          "C-200 copyMode singular parent rejected with no leak or Redo wipe");
+
+    // C-155: NTFS ADS and reserved Windows DOS device names rejected
+    std::filesystem::path safeOut;
+    const auto safeBase = std::filesystem::temp_directory_path() / "frame_u3n_safe_path";
+    std::error_code pEc;
+    std::filesystem::create_directories(safeBase, pEc);
+    CHECK(resolveSafeRelativePath(safeBase, "tex/albedo.png", safeOut) &&
+          !resolveSafeRelativePath(safeBase, "albedo.png:secret", safeOut) &&
+          !resolveSafeRelativePath(safeBase, "CON", safeOut) &&
+          !resolveSafeRelativePath(safeBase, "sub/NUL.png", safeOut) &&
+          !resolveSafeRelativePath(safeBase, "COM1.txt", safeOut) &&
+          hasUnsafeRelativePathSyntax("dir/lpt9.png", true) &&
+          hasUnsafeRelativePathSyntax("a.png:ads", true),
+          "C-155 path validation blocks NTFS ADS and reserved DOS device names");
+    std::filesystem::remove_all(safeBase, pEc);
+
+    // C-190: GLB & glTF JSON export never read asset.path from disk
+    const auto exfilDir = std::filesystem::temp_directory_path() / "frame_u3n_glb_exfil";
+    std::filesystem::create_directories(exfilDir, pEc);
+    const auto nonImgPath = exfilDir / "note.txt";
+    { std::ofstream f(nonImgPath, std::ios::binary); f << "PRIVATE_NON_IMG_TOKEN"; }
+    SceneStore gSc; std::vector<CanonicalMesh> gMs; gSc.setCanonicalMeshesRef(&gMs); gSc.ensureDefaultMaterial();
+    gMs.push_back(primitives::makeCube(1.0f));
+    TextureAssetRecord ta{}; ta.uid = gSc.allocateFreshGuid(); ta.path = nonImgPath.generic_string();
+    const u32 taIdx = gSc.addTextureAsset(ta);
+    MaterialRecord gm{}; gm.uid = gSc.allocateFreshGuid(); gm.name = "ExtRef";
+    gm.mapAssets[kMapColor] = taIdx; gm.mapGuids[kMapColor] = ta.uid;
+    const u32 gmId = gSc.addMaterial(gm);
+    EntityCreateDesc gd{}; gd.kind = EntityKind::Mesh; gd.name = "G"; gd.meshIndex = 0u; gd.materialId = gmId; gd.localSphere = gMs[0].sphere;
+    gSc.createEntity(gd); gSc.evaluateHierarchy(jobs);
+    std::vector<u8> glbOut, gltfOut;
+    CHECK(io::exportSceneToGlbBytes(gSc, gMs, glbOut) &&
+          io::exportSceneToGltfJsonBytes(gSc, gMs, gltfOut) &&
+          std::string(glbOut.begin(), glbOut.end()).find("PRIVATE_NON_IMG_TOKEN") == std::string::npos &&
+          std::string(gltfOut.begin(), gltfOut.end()).find("PRIVATE_NON_IMG_TOKEN") == std::string::npos,
+          "C-190 GLB/glTF export never reads unembedded asset.path from disk");
+    std::filesystem::remove_all(exfilDir, pEc);
+
+    // C-172, C-173, C-161: Tag-8 bomb cap, Tag-7 strict UTF-8, Tag-11 alignment, int64 >= 2^56, raw Float32 NaN
+    {
+        std::vector<u8> bomb;
+        auto pushU = [&](u64 n) { do { u8 b = static_cast<u8>(n & 0x7Fu); n >>= 7; if (n) b |= 0x80u; bomb.push_back(b); } while (n); };
+        bomb.push_back(9u); pushU(4001u);
+        bomb.push_back(7u); pushU(4096u); bomb.insert(bomb.end(), 4096u, static_cast<u8>('A'));
+        for (u64 i = 0; i < 4000u; ++i) { bomb.push_back(8u); bomb.push_back(0u); }
+        hash::FrameValue fvBomb{};
+        ExpansionBudget tightBudget{12u << 20};
+        CHECK(!hash::decodeFrameValue(bomb, fvBomb, tightBudget) && tightBudget.remaining == (12u << 20),
+              "C-172 Reject amplified strings over available memory without consuming the budget");
+        ExpansionBudget roomy{20u << 20};
+        CHECK(hash::decodeFrameValue(bomb, fvBomb, roomy) && fvBomb.arrayVal.size() == 4001 &&
+              fvBomb.arrayVal.back().strVal.size() == 4096 && roomy.remaining < (5u << 20),
+              "Repeated literals fit when storage is available");
+        const std::vector<u8> overlapping{9,4,9,3,0,0,0};
+        CHECK(!hash::decodeFrameValue(overlapping, fvBomb, roomy),
+              "Nested arrays cannot reuse bytes required by later siblings");
+
+        hash::FrameValue fvBad{};
+        const std::vector<u8> badUtf8{7u, 3u, 0xFFu, 0xFEu, 0x80u};
+        const std::vector<u8> badF64{11u, 7u, 5u, 1u, 2u, 3u, 4u, 5u};
+        const std::vector<u8> okClamped{11u, 8u, 5u, 1u, 2u, 3u, 4u, 5u};
+        CHECK(!hash::decodeFrameValue(badUtf8, fvBad) &&
+              !hash::decodeFrameValue(badF64, fvBad) &&
+              hash::decodeFrameValue(okClamped, fvBad),
+              "C-173 Tag-7 strict UTF-8 and Tag-11 Float64(kind 7) alignment vs Uint8Clamped(kind 8)");
+
+        hash::FrameValue fvBig{}; fvBig.kind = hash::FrameValue::Kind::Int; fvBig.intVal = (1LL << 57) + 42LL;
+        std::vector<u8> encBig;
+        CHECK(!hash::encodeFrameValue(fvBig, encBig), "C-161 encodeFrameValue rejects Int >= 2^56");
+
+        std::vector<u8> rawNan(26u + 12u, 0u);
+        const u16 f32Type = static_cast<u16>(hash::RecordType::Float32);
+        const u64 f32Len = 12u;
+        const f32 qnan = std::numeric_limits<f32>::quiet_NaN();
+        std::memcpy(rawNan.data(), &f32Type, 2u);
+        Guid128::fromSeed(98765ull).toWireBytes(rawNan.data() + 2u);
+        std::memcpy(rawNan.data() + 18u, &f32Len, 8u);
+        std::memcpy(rawNan.data() + 26u, &qnan, 4u);
+        hash::HashDocument nanDoc{};
+        CHECK(!hash::decodeHashBytes(rawNan, nanDoc), "C-161 decodeHashBytes rejects unpredicted raw Float32 NaN");
+    }
+
+    // C-149, C-150 Part 2, C-151 Part 2, C-201, C-202
+    {
+        // C-149: setPlantParamsAndNameWithUndo preserves customized Oak bark & librarySlots across species Undo
+        SceneStore pSc; std::vector<CanonicalMesh> pMs; pSc.setCanonicalMeshesRef(&pMs); pSc.ensureDefaultMaterial();
+        EntityCreateDesc pd{}; pd.kind = EntityKind::Plant; pd.name = "Oak";
+        pd.plantParams.preset = plants::PlantPreset::Oak; pd.plantParams.growth = 0.5; pd.plantParams.density = 0.3;
+        const EntityId pl = pSc.createEntity(pd);
+        std::vector<u32> reb;
+        pSc.evaluateCadGenerators(pMs, reb);
+        u32 oakBark = kInvalidU32; Guid128 oakBarkUid{};
+        for (u32 mi = 1u; mi < static_cast<u32>(pSc.materials().size()); ++mi) {
+            if (pSc.materials()[mi].name.find("Bark") != std::string::npos) {
+                oakBark = mi; oakBarkUid = pSc.materials()[mi].uid;
+            }
+        }
+        if (oakBark != kInvalidU32) {
+            MaterialRecord custom = pSc.materials()[oakBark];
+            custom.h = 215.0; custom.s = 77.0; custom.l = 42.0;
+            pSc.updateMaterial(oakBark, custom);
+            plants::PlantParams pine = *pSc.plantParams(pl);
+            pine.preset = plants::PlantPreset::Pine;
+            pSc.setPlantParamsAndNameWithUndo(pl, pine, "Pine");
+            pSc.evaluateCadGenerators(pMs, reb);
+            CHECK(pSc.undo(), "C-149 Undo species+name switch");
+            pSc.evaluateCadGenerators(pMs, reb);
+            const u32 restored = pSc.findMaterialByGuid(oakBarkUid);
+            CHECK(restored < pSc.materials().size() &&
+                  pSc.materials()[restored].name.find("Oak") != std::string::npos &&
+                  std::abs(pSc.materials()[restored].h - 215.0) < 1e-3,
+                  "C-149 Plant species switch Undo preserves authored Oak Bark material");
         }
 
-        // B-21: belt_routing skew 90 deg, vertical +Y open span, 90 deg auto wrapSign, antiparallel Möbius-free cage
-        {
-            belt_routing::BeltRouteInput skewIn{};
-            skewIn.closed = true;
-            skewIn.rollers = {
-                {"R0", {0, 0, 0},   {0, 1, 0}, 30.0, belt_routing::BeltSide::Tooth, +1, 90.0},
-                {"R1", {10, 80, 0}, {0, 0, 1}, 50.0, belt_routing::BeltSide::Tooth, +1, -90.0},
-            };
-            const auto skewOut = belt_routing::solveBeltRoute(skewIn);
-            CHECK(skewOut.ok && skewOut.spans.size() == 2u,
-                  "B-21: 90 deg skew pulleys with cB projecting inside rA solve cleanly");
+        // C-150 Part 2: no-op Car preset preserves Redo
+        SceneStore cSc; std::vector<CanonicalMesh> cMs; cSc.setCanonicalMeshesRef(&cMs); cSc.ensureDefaultMaterial();
+        MaterialRecord pMat{}; pMat.uid = cSc.allocateFreshGuid(); pMat.name = "Paint"; pMat.h = 210.0; pMat.s = 70.0; pMat.l = 45.0;
+        const u32 pId = cSc.addMaterial(pMat);
+        cMs.push_back(primitives::makeCube(1.0f));
+        EntityCreateDesc cd{}; cd.kind = EntityKind::StockAsset; cd.name = "Car"; cd.meshIndex = 0u;
+        cd.stockAssetParams.kind = "car"; cd.stockAssetParams.preset = "blue";
+        const EntityId car = cSc.createEntity(cd);
+        MaterialFaceTag ctg{}; ctg.tagUid = cSc.allocateFreshGuid(); ctg.materialId = pId;
+        cSc.setMaterialTags(car, {ctg});
+        CHECK(cSc.applyStockCarColorPreset(car, "red", true), "C-150 apply red");
+        cSc.setNameWithUndo(car, "CarRenamed");
+        cSc.undo();
+        CHECK(cSc.redoDepth() == 1u && cSc.applyStockCarColorPreset(car, "red", true) && cSc.redoDepth() == 1u,
+              "C-150 no-op Car preset preserves pending Redo");
 
-            belt_routing::BeltRouteInput vertIn{};
-            vertIn.closed = false;
-            vertIn.hasStartAttachment = true; vertIn.startAttachment = {0, 0, 0};
-            vertIn.hasEndAttachment   = true; vertIn.endAttachment   = {0, 100, 0};
-            const auto vertOut = belt_routing::solveBeltRoute(vertIn);
-            SplineCageData vertCage{};
-            CHECK(vertOut.ok && belt_routing::buildBeltSurfaceCage(vertOut, 5.0, vertCage) &&
-                  std::abs(dot(vertOut.spans[0].direction, vertOut.spans[0].startWidthDir)) < 1e-12 &&
-                  vertCage.vertices.size() >= 4u &&
-                  std::abs(length(vertCage.vertices[3].pos - vertCage.vertices[0].pos) - vertIn.section.width) < 1e-9,
-                  "B-21: vertical +Y open belt keeps full orthogonal width");
+        // C-151 Part 2: SceneClipboard::paste accounts real authorEnvelopeHeapBytes
+        SceneStore clSc; std::vector<CanonicalMesh> clMs; clSc.setCanonicalMeshesRef(&clMs); clSc.ensureDefaultMaterial();
+        clMs.push_back(primitives::makeCube(1.0f));
+        EntityCreateDesc hd{}; hd.kind = EntityKind::Mesh; hd.name = "Hero"; hd.meshIndex = 0u;
+        const EntityId hero = clSc.createEntity(hd);
+        AuthorRecord bigR{}; bigR.id = "44444444444444444444444444444444"; bigR.name = "Big"; bigR.kind = "source";
+        bigR.payload.assign(256u * 1024u, 'Z');
+        setFixtureRefs(bigR, {"{\"kind\":\"object\",\"owner\":\"" + clSc.guids()[clSc.toDense(hero)].toHex() + "\"}"});
+        AuthorRecord heroOut{}; heroOut.id = "44444444444444444444444444444445"; heroOut.name = "Out"; heroOut.kind = "source";
+        setFixtureRefs(heroOut, {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + bigR.id + "\"}"});
+        clSc.authorData().replace(Guid128{}, bigR);
+        clSc.authorData().replace(clSc.guids()[clSc.toDense(hero)], heroOut);
+        clSc.setSelection(std::array<EntityId, 1>{hero});
+        SceneClipboard clip; clip.copySelected(clSc);
+        const u64 clHb0 = clSc.historyBytes();
+        // A typed exchange retains the displaced root only. Paste
+        // displaces one payload. Undo displaces both live copies.
+        const auto oneRoot = [&] {
+            return clSc.historyBytes() >= clHb0 + bigR.payload.size() &&
+                   clSc.historyBytes() < clHb0 + 2 * bigR.payload.size();
+        };
+        CHECK(!clip.paste(clSc, true).empty() && oneRoot(),
+              "C-151 Paste retains one displaced root without duplicating the live payload");
+        const u64 pastedBytes = clSc.historyBytes();
+        CHECK(clSc.undo() && clSc.historyBytes() >= pastedBytes + bigR.payload.size() &&
+              clSc.historyBytes() >= clHb0 + 2 * bigR.payload.size(),
+              "C-151 Redo accounts both payloads in the displaced merged root");
+        CHECK(clSc.redo() && oneRoot(),
+              "C-151 Redo returns the merged root to the scene and releases its history charge");
 
-            belt_routing::BeltRouteInput antiIn{};
-            antiIn.closed = true;
-            antiIn.rollers = {
-                {"R0", {0, 0, 0},   {0, +1, 0}, 20.0, belt_routing::BeltSide::Tooth, +1, 0.0},
-                {"R1", {100, 0, 0}, {0, -1, 0}, 20.0, belt_routing::BeltSide::Tooth, -1, 0.0},
-            };
-            const auto antiOut = belt_routing::solveBeltRoute(antiIn);
-            SplineCageData antiCage{};
-            bool noFlips = antiOut.ok && belt_routing::buildBeltSurfaceCage(antiOut, 5.0, antiCage) && antiCage.vertices.size() >= 8u;
-            if (noFlips) {
-                const size_t nR = antiCage.vertices.size() / 4u;
-                for (size_t ri = 0; ri < nR; ++ri) {
-                    const size_t rj = (ri + 1u) % nR;
-                    const Vec3d wI = antiCage.vertices[ri * 4u + 3u].pos - antiCage.vertices[ri * 4u].pos;
-                    const Vec3d wJ = antiCage.vertices[rj * 4u + 3u].pos - antiCage.vertices[rj * 4u].pos;
-                    if (dot(wI, wJ) < 0.0) noFlips = false;
+        // C-201: palette compaction removes ghost Default chip
+        SceneStore mSc; std::vector<CanonicalMesh> mMs; mSc.setCanonicalMeshesRef(&mMs); mSc.ensureDefaultMaterial();
+        MaterialRecord bM{}; bM.name = "Blue"; const u32 bId = mSc.addMaterialWithUndo(bM);
+        MaterialRecord rM{}; rM.name = "Red";  const u32 rId = mSc.addMaterialWithUndo(rM);
+        CanonicalMesh palCube = primitives::makeCube(1.0f);
+        palCube.materialPalette = {rId};
+        palCube.triMaterialIds.assign(palCube.indices.size() / 3u, 0u);
+        palCube.triMaterialIds.set(0, 1u);
+        mMs.push_back(std::move(palCube));
+        EntityCreateDesc pmD{}; pmD.kind = EntityKind::Mesh; pmD.name = "Pal"; pmD.meshIndex = 0u; pmD.materialId = bId; pmD.localSphere = mMs[0].sphere;
+        const EntityId pmE = mSc.createEntityWithUndo(pmD, "Pal");
+        CHECK(mSc.collectEntityMaterialChips(pmE).size() == 2u &&
+              mSc.removeEntityMaterialTagWithUndo(pmE, 1u) &&
+              mSc.collectEntityMaterialChips(pmE).size() == 1u &&
+              mMs[mSc.meshIndices()[mSc.toDense(pmE)]].materialPalette.empty(),
+              "C-201 removeEntityMaterialTagWithUndo compacts palette without ghost Default chip");
+
+        // C-202: CurvatureTag cleared on convertMeshEntityToSplinePatchInPlace and restored on Undo
+        SceneStore kSc; std::vector<CanonicalMesh> kMs; kSc.setCanonicalMeshesRef(&kMs); kSc.ensureDefaultMaterial();
+        kMs.push_back(primitives::makeCube(1.0f));
+        EntityCreateDesc kd{}; kd.kind = EntityKind::Mesh; kd.name = "KMesh"; kd.meshIndex = 0u; kd.localSphere = kMs[0].sphere;
+        const EntityId kE = kSc.createEntity(kd);
+        CurvatureTag ct{}; ct.retopology = true;
+        kSc.addCurvatureTag(kE, ct);
+        SplineCageData cage{};
+        cage.vertices = {{"v1",{0,0,0}},{"v2",{1,0,0}},{"v3",{1,0,1}},{"v4",{0,0,1}}};
+        cage.segments = {{"s1",0,1,{},{},"q1"},{"s2",1,2,{},{},"q1"},{"s3",2,3,{},{},"q1"},{"s4",3,0,{},{},"q1"}};
+        cage.sequences = {{"q1",true,0,{0,1,2,3}}};
+        CHECK(kSc.convertMeshEntityToSplinePatchInPlace(kE, std::move(cage), kMs, true) &&
+              kSc.curvatureTags(kE) == nullptr,
+              "C-202 convertMeshEntityToSplinePatchInPlace clears orphaned CurvatureTag");
+        CHECK(kSc.undo() && kSc.curvatureTags(kE) != nullptr && kSc.curvatureTags(kE)->size() == 1u,
+              "C-202 applyConvertedSnapInPlace restores CurvatureTag on Undo");
+    }
+
+    // U3n Batch 2 native regressions: C-171, C-168, C-163, SLC1 OOB bridge indices.
+    {
+        unite_kernel::V tri[3]{{0,0,0},{1,0,0},{0,1,0}};
+        u32 lv[1]{0}, st[16]{}; f64 cs = 1.0;
+        CHECK(unite_kernel::prepare(tri, 1u, lv, st, 0u, &cs) == -2 && cs == 0.0,
+              "C-171 unite_kernel::prepare rejects resolution=0");
+        unite_kernel::resize_surface(nullptr, 4u, 6u);
+        unite_kernel::Surface* us = unite_kernel::begin_surface();
+        unite_kernel::resize_surface(us, 0x40000000u, 0u);
+        unite_kernel::end_surface(us);
+
+        f64 p3[3]{0,1,0}, pr[3]{0,1,0}, v3[3]{0,0,0}, rp[3]{0,1,0}, tp[3]{0,1,0}, im[1]{1.0};
+        f32 op[3]{}; f64 ke = 0, md = 0;
+        XpbdStepInputs xi{};
+        xi.vCount = 1u; xi.dt = 1.0 / 60.0; xi.substeps = 1u;
+        xi.damping = std::numeric_limits<f64>::quiet_NaN();
+        xi.pos = p3; xi.prevPos = pr; xi.vel = v3; xi.restPos = rp; xi.targetPos = tp; xi.invMass = im;
+        xi.outPosF32 = op; xi.outKineticEnergy = &ke; xi.outMaxDisplacement = &md;
+        stepSplineXpbdAndHandles(xi);
+        CHECK(std::isfinite(p3[1]) && p3[1] == 1.0 && std::isfinite(v3[1]),
+              "C-168 stepSplineXpbdAndHandles rejects NaN damping without poisoning state");
+
+        plants::PlantParams pp{}; pp.preset = plants::PlantPreset::Oak;
+        pp.heightMm = std::numeric_limits<f64>::quiet_NaN();
+        CanonicalMesh pm{};
+        CHECK(!plants::generateProceduralPlant(pp, pm),
+              "C-163 generateProceduralPlant rejects NaN heightMm");
+
+        SplineCageData slcCage{};
+        slcCage.vertices = {{"v1",{0,0,0}},{"v2",{1,0,0}}};
+        slcCage.segments = {{"s1",0,1,{},{},"q1"}};
+        spline_line_cut::Options slcOpts{}; slcOpts.hasPlan = true;
+        slcOpts.plan.points = {{0,0,0}};
+        slcOpts.plan.bridges = {{0u, 99u, 0u}};
+        spline_line_cut::Result slcRes{}; std::string slcErr;
+        CHECK(!spline_line_cut::execute(slcCage, slcOpts, slcRes, &slcErr),
+              "SLC1 spline_line_cut::execute rejects OOB plan bridge indices");
+    }
+
+    // U3n Batch 3A native regressions: C-197..199, C-174..175, C-177, C-180, C-183.
+    {
+        const f32 kNanF32 = std::numeric_limits<f32>::quiet_NaN();
+        const f32 kInfF32 = std::numeric_limits<f32>::infinity();
+        const f64 kNanF64 = std::numeric_limits<f64>::quiet_NaN();
+
+        // C-197: 0.1 mm cube slice + disjoint columns / hollow tube cap vertex remap
+        CanonicalMesh tinyCube = primitives::makeCube(1e-4f, 1e-4f, 1e-4f);
+        CanonicalMesh tinyOut{};
+        CHECK(cad::sliceMeshWithPlane(tinyCube, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, true, true, tinyOut) == cad::PlaneSliceResult::Sliced &&
+                  tinyOut.indices.size() >= 12u,
+              "C-197 sliceMeshWithPlane preserves 0.1 mm cube triangles");
+
+        // C-198: retopology non-finite parameter rejection
+        CanonicalMesh cube1 = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        CanonicalMesh smoothCopy = cube1;
+        CHECK(!cad::smoothMeshTaubin(smoothCopy, 1u, kNanF32, -0.47f, true),
+              "C-198 smoothMeshTaubin rejects NaN lambda");
+        CanonicalMesh remOut{};
+        CHECK(!cad::isotropicRemesh(cube1, kNanF32, 2u, true, remOut),
+              "C-198 isotropicRemesh rejects NaN targetEdgeLength");
+        cad::RetopoParams qp{};
+        qp.targetRatio = kNanF32;
+        CanonicalMesh qemOut{};
+        CHECK(!cad::retopologizeQem(cube1, qp, qemOut),
+              "C-198 retopologizeQem rejects NaN targetRatio");
+        qp.targetRatio = 0.5f; qp.curvatureWeight = kInfF32;
+        CHECK(!cad::retopologizeQem(cube1, qp, qemOut),
+              "C-198 retopologizeQem rejects Inf curvatureWeight");
+
+        // C-199: clearance_kernel NaN guards
+        const auto triNan = clearance::triangleTriangleDistance(
+            {kNanF64, 0, 0}, {1, 0, 0}, {0, 0, 0}, {100, 0, 0}, {101, 0, 0}, {100, 0, 0});
+        CHECK(!triNan.valid, "C-199 triangleTriangleDistance rejects NaN vertex");
+        clearance::ClearanceMesh cmNan{}; cmNan.id = "A";
+        cmNan.vertices = {{kNanF64, 0, 0}, {0, 0, 0}, {0, 0, 0}}; cmNan.indices = {0, 1, 2};
+        clearance::ClearanceMesh cmB{}; cmB.id = "B";
+        cmB.vertices = {{100, 0, 0}, {101, 0, 0}, {100, 1, 0}}; cmB.indices = {0, 1, 2};
+        CHECK(!clearance::computeClosestPoints({cmNan}, {cmB}).valid,
+              "C-199 computeClosestPoints rejects all-NaN mesh");
+        clearance::ClearanceMesh cmClean{}; cmClean.id = "C";
+        cmClean.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}; cmClean.indices = {0, 1, 2};
+        CHECK(!clearance::computeClosestPoints({cmClean}, {cmB}, {kNanF64, 0, 0}).valid,
+              "C-199 computeClosestPoints rejects NaN shiftA");
+
+        // C-175: triangulatePolygons2D hole bridge preserves hole cutout area
+        std::vector<std::vector<Vec2d>> holed = {
+            {{0, 0}, {100, 0}, {100, 100}, {0, 100}},
+            {{25, 25}, {75, 25}, {75, 75}, {25, 75}},
+        };
+        std::vector<Vec2d> tv; std::vector<u32> tt;
+        f64 holedArea = 0.0;
+        const bool triOk = cad::triangulatePolygons2D(holed, tv, tt);
+        for (size_t i = 0; i + 2 < tt.size(); i += 3) {
+            holedArea += 0.5 * std::abs(cross2(tv[tt[i + 1]] - tv[tt[i]], tv[tt[i + 2]] - tv[tt[i]]));
+        }
+        CHECK(triOk && std::abs(holedArea - 7500.0) < 1e-3,
+              "C-175 triangulatePolygons2D bridges hole cleanly without overlapping triangles");
+
+        // C-174: planar Boolean compacts micro-chords instead of breaking contours open
+        std::vector<std::array<f64, 2>> barA = {{0.0, 0.0}, {100000.0, 0.0}, {100000.0, 10.0}};
+        for (int k = 0; k <= 40; ++k) {
+            const f64 ang = static_cast<f64>(k) / 40.0 * (kPiD * 0.5);
+            barA.push_back({0.0016 * (1.0 - std::sin(ang)), 10.0 - 0.0016 * (1.0 - std::cos(ang))});
+        }
+        const auto pbRes = cad::boolean_kernel::evaluatePlanarBoolean(
+            {barA}, {{{50000.0, -5.0}, {60000.0, -5.0}, {60000.0, 15.0}, {50000.0, 15.0}}},
+            cad::boolean_kernel::Op::Union, nullptr);
+        CHECK(pbRes.ok && pbRes.contours.size() == 1u,
+              "C-174 evaluatePlanarBoolean closes contour across micro-chord arc");
+
+        // C-183: mesh_edit soft-selection NaN radius & insertVertexOnTriangleOrEdge NaN hit
+        const auto meTopo = mesh_edit::LogicalMeshTopology::build(cube1);
+        const u32 seedV[1] = {0u};
+        const auto sw = mesh_edit::computeSoftSelectionWeights(meTopo, seedV, kNanF32, nullptr);
+        bool swFin = !sw.empty();
+        for (f32 w : sw) if (!std::isfinite(w)) swFin = false;
+        u32 newLv = kInvalidU32;
+        CanonicalMesh insCube = cube1;
+        CHECK(swFin && !mesh_edit::insertVertexOnTriangleOrEdge(insCube, 0u, {kNanF32, 0.0f, 0.0f}, false, newLv) &&
+                  !mesh_edit::insertVertexOnTriangleOrEdge(insCube, 0u, {kNanF32, 0.0f, 0.0f}, true, newLv),
+              "C-183 mesh_edit guards NaN soft-selection radius and insert hit");
+
+        // C-177: autoWeldSingleVertex preserves triCellIds & triCurvatureMask
+        CanonicalMesh wMesh{};
+        wMesh.positions = {{0, 0, 0}, {1, 0, 0}, {0.5f, 1, 0}, {1.0001f, 0, 0}, {2, 0, 0}, {1.5f, 1, 0}};
+        wMesh.indices = {0, 1, 2, 3, 4, 5};
+        wMesh.triCellIds = {7u, 9u};
+        wMesh.triCurvatureMask = {1u, 2u};
+        wMesh.recomputeBounds();
+        const u32 movedAlias[1] = {3u};
+        const u32 weldedLv = mesh_edit::autoWeldSingleVertex(wMesh, 3u, 0.01f, movedAlias);
+        CHECK(weldedLv != kInvalidU32 && wMesh.triCellIds.size() == 2u && wMesh.triCurvatureMask.size() == 2u &&
+                  wMesh.triCellIds[0] == 7u && wMesh.triCellIds[1] == 9u &&
+                  wMesh.triCurvatureMask[0] == 1u && wMesh.triCurvatureMask[1] == 2u,
+              "C-177 autoWeldSingleVertex preserves triCellIds and triCurvatureMask");
+
+        // C-180: convertMeshToQuadSplinePatch rejects NaN mesh vertices
+        CanonicalMesh nanQuad = cube1;
+        nanQuad.positions[0].x = kNanF32;
+        SplineCageData qpCage{}; std::string qpErr;
+        CHECK(!cad::convertMeshToQuadSplinePatch(nanQuad, {}, qpCage, nullptr, nullptr, &qpErr),
+              "C-180 convertMeshToQuadSplinePatch rejects NaN vertex positions");
+    }
+
+    // U3n Batch 3B native regressions: C-156..160, C-210, C-219..221, C-191, C-182, C-206, C-169..170, C-185..186.
+    {
+        const f64 kNan64 = std::numeric_limits<f64>::quiet_NaN();
+        const f64 kInf64 = std::numeric_limits<f64>::infinity();
+
+        auto makePolyXZ = [](const std::vector<std::vector<Vec2d>>& loops) {
+            SplineCageData cg{};
+            u32 nid = 1u;
+            for (const auto& pts : loops) {
+                SplineSequence sq{}; sq.id = "q" + std::to_string(nid++); sq.closed = true;
+                const u32 bv = static_cast<u32>(cg.vertices.size()); sq.first = bv;
+                for (const Vec2d& p : pts) cg.vertices.push_back({"v" + std::to_string(nid++), {p.x, 0.0, p.y}});
+                for (size_t k = 0; k < pts.size(); ++k) {
+                    sq.segments.push_back(static_cast<u32>(cg.segments.size()));
+                    cg.segments.push_back({"s" + std::to_string(nid++), bv + static_cast<u32>(k), bv + static_cast<u32>((k + 1u) % pts.size()), {}, {}, sq.id});
                 }
+                cg.sequences.push_back(std::move(sq));
             }
-            CHECK(noFlips, "B-21: antiparallel rollers (+Y,-Y) surface cage has zero Möbius width flips");
+            cg.nextId = nid;
+            return cg;
+        };
+
+        // C-156 / C-210: stock_audit detects enveloped sheet hole
+        stock_audit::StockSheetInput si{}; si.id = "sh"; si.name = "Sh"; si.edgeAllowanceMm = 2.0; si.checkSheetEdge = true;
+        si.sheetCage = makePolyXZ({{{0, 0}, {100, 0}, {100, 100}, {0, 100}}, {{45, 45}, {55, 45}, {55, 55}, {45, 55}}});
+        stock_audit::StockContourInput pc{}; pc.id = "p"; pc.name = "P"; pc.consumerCount = 1u;
+        pc.cage = makePolyXZ({{{30, 30}, {70, 30}, {70, 70}, {30, 70}}});
+        si.contours.push_back(std::move(pc));
+        const auto sr = stock_audit::auditStockSheet(si);
+        CHECK(sr.ok && !sr.contours.empty() && sr.contours[0].outOfBounds && !sr.clearanceViolations.empty(),
+              "C-156/C-210 stock_audit flags contour covering interior sheet hole");
+
+        // C-159 / C-160: belt_routing rejects non-finite inputs and avoids Möbius closure bowtie snap
+        belt_routing::BeltRouteInput bi{};
+        bi.hasStartAttachment = true; bi.startAttachment = {kNan64, 0, 0};
+        bi.hasEndAttachment = true; bi.endAttachment = {100, 0, 0};
+        CHECK(!belt_routing::solveBeltRoute(bi).ok, "C-159 belt_routing rejects NaN attachment");
+
+        // C-219: spline_sampling scale-invariant TurnRate (4.5e153 and 1e-13)
+        auto semi = [](f64 s) -> std::array<Vec3d, 4> {
+            const f64 k = 0.5522847498307936 * s * 2.0;
+            return {Vec3d{-s, 0, 0}, Vec3d{-s, k, 0}, Vec3d{s, k, 0}, Vec3d{s, 0, 0}};
+        };
+        const auto s1 = semi(1.0), sBig = semi(4.5e153), sSmall = semi(1e-13);
+        std::vector<spline_sampling::AdaptiveBreak> b1, bBig, bSmall;
+        CHECK(spline_sampling::adaptiveCubicBreaks(s1.data(), 10.0, b1) &&
+                  spline_sampling::adaptiveCubicBreaks(sBig.data(), 10.0, bBig) &&
+                  spline_sampling::adaptiveCubicBreaks(sSmall.data(), 10.0, bSmall) &&
+                  bBig.size() == b1.size() && bSmall.size() == b1.size(),
+              "C-219 spline_sampling adaptiveCubicBreaks is scale-invariant across 1e-13..4.5e153");
+
+        // C-220: spline_generators rejects NaN/+Inf Extrude offset
+        SplineCageData sqMm = makePolyXZ({{{0, 0}, {10, 0}, {10, 10}, {0, 10}}});
+        spline_generators::GeneratorParams gp{}; gp.kind = spline_generators::GeneratorKind::Extrude; gp.extrude.offset = kInf64;
+        spline_generators::GeneratorOutput go{}; std::string gErr;
+        const std::span<const SplineCageData> sqSpan(&sqMm, 1);
+        CHECK(!spline_generators::generateSplineCage(gp, sqSpan, go, &gErr),
+              "C-220 generateSplineCage rejects +Inf Extrude offset");
+
+        // C-221 / C-186: frame_parametric overflow & spline_edit NaN guards + lround clamp
+        parametric::ParamSolidDesc huge{}; huge.shape = SplineShapeType::Cube;
+        huge.sizeX = 1e306; huge.sizeY = 1.0; huge.sizeZ = 1.0; huge.unitScale = 0.001;
+        SplineCageData hugeCage{};
+        CHECK(!parametric::generateParamSolidCage(huge, hugeCage),
+              "C-221 generateParamSolidCage rejects 1e306*1000 overflow");
+        SplineAuthoringBlob pBlob{}; pBlob.type = SplineShapeType::Polyhedron;
+        pBlob.params.push_back({"faces", 3.0e9});
+        const auto pDesc = parametric::paramSplineFromSplineBlob(pBlob, 0.001);
+        SplineCageData savedCage{};
+        savedCage.approxAngle = 17;
+        CHECK(pDesc.faces == 3000000000u && !parametric::generateParamSpline(pDesc, savedCage) &&
+              savedCage.vertices.empty() && savedCage.segments.empty() && savedCage.approxAngle == 17,
+              "C-186 oversized faces survive descriptor conversion and fail before expansion");
+        const auto cNan = spline_edit::makeCircleSpline(kNan64, 2);
+        bool cNanFin = !cNan.vertices.empty();
+        for (const auto& v : cNan.vertices) if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) cNanFin = false;
+        CHECK(cNanFin, "C-186 makeCircleSpline(NaN) emits finite vertices");
+
+        // C-206 / C-182 / C-170 / C-191: syncSplineNextId + duplicate segment validation
+        SplineCageData staleSq = makePolyXZ({{{0, 0}, {50, 0}, {50, 50}, {0, 50}}});
+        staleSq.nextId = 1u;
+        CHECK(syncSplineNextId(staleSq) > 9u,
+              "C-182/C-206 syncSplineNextId scans existing IDs");
+        staleSq.segments[1].id = staleSq.segments[0].id;
+        CHECK(!spline_authoring::validateSpline(staleSq).ok,
+              "C-191 validateSpline rejects duplicate segment IDs");
+
+        // C-185: extrudeSplinePatchCells extrudes hole loops
+        SplineCageData holeCell = makePolyXZ({{{0, 0}, {50, 0}, {50, 50}, {0, 50}}, {{15, 15}, {35, 15}, {35, 35}, {15, 35}}});
+        SplineCell cell{};
+        cell.loops.push_back({{0, false}, {1, false}, {2, false}, {3, false}});
+        cell.loops.push_back({{4, false}, {5, false}, {6, false}, {7, false}});
+        holeCell.sourceCells.push_back(std::move(cell));
+        std::vector<u32> newCells; const u32 selC[1] = {0u};
+        const u32 walls = spline_edit::extrudeSplinePatchCells(holeCell, selC, {0.0, 10.0, 0.0}, newCells);
+        CHECK(walls == 8u, "C-185 extrudeSplinePatchCells extrudes outer and hole walls");
+    }
+}
+
+// U3n Batch 3C native regressions: C-165, C-152, C-176, C-178, C-181, C-179, C79-04, C-193, C-192.
+static void testMorphAndSurfaceEditing() {
+    {
+        SceneStore clip;
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Mesh;
+        const auto entity = clip.createEntity(desc);
+        auto& tag = clip.ensureMorphTag(entity);
+        tag.uid = "clip";
+        tag.poses.resize(3);
+        const std::string name = "\xd0\xa1\xd0\xb3\xd0\xb8\xd0\xb1";
+        tag.poses[0].name = name;
+        tag.poses[1].name = name;
+        tag.poses[1].id = "alias";
+        tag.poses[2].name = "alias";
+        tag.poses[2].id = name;
+        const auto guid = clip.guids()[clip.toDense(entity)];
+        clip.animation().setPropertyKey(guid, "tag:clip:" + name, 0, 37);
+        clip.animation().setPropertyKey(guid, "tag:clip:alias", 0, 71);
+        clip.animation().evaluateIntoScene(clip, 0);
+        CHECK(tag.poses[0].weight == 37 && tag.poses[1].weight == 71 && !tag.poses[2].weight,
+              "UTF-8 pose tracks use the first name or ID match, even when aliases collide");
+        tag.poses[0].name = "Changed";
+        tag.poses[0].weight = 0;
+        clip.animation().evaluateIntoScene(clip, 0);
+        CHECK(!tag.poses[0].weight && tag.poses[1].weight == 71 && !tag.poses[2].weight,
+              "Rebinding aliases respects track order");
+    }
+
+    // C-165: MorphTag::evaluatePolygon stays reversible across >44 deg crease split
+    CanonicalMesh hinge{};
+    hinge.creaseAngleDeg = 44.0f;
+    hinge.positions = {{0, 0, 0}, {10, 0, 0}, {5, 0, 5}, {5, 0, -5}};
+    hinge.indices = {0, 2, 1, 0, 1, 3};
+    hinge.uvs = {{0, 0.5f}, {1, 0.5f}, {0.5f, 1}, {0.5f, 0}};
+    hinge.hasAuthoredUv = true;
+    hinge.computeCreaseNormals(); hinge.recomputeBounds();
+    MorphTag mt{}; mt.capturePolygonRest(hinge);
+    MorphPose mp{}; mp.id = "bend"; mp.name = "Bend"; mp.weight = 100.0;
+    mp.deltas.push_back({2u, Vec3f{0.0f, 5.0f, 0.0f}});
+    mt.poses.push_back(mp); mt.mode = MorphMode::Solve;
+    CanonicalMesh bent = hinge;
+    const bool e100 = mt.evaluatePolygon(bent);
+    mt.poses[0].weight = 0.0;
+    const bool e0 = mt.evaluatePolygon(bent);
+    f32 maxY0 = -1e9f;
+    for (const auto& p : bent.positions) maxY0 = std::max(maxY0, p.y);
+    CHECK(e100 && e0 && std::abs(maxY0) < 1e-4f,
+          "C-165 MorphTag::evaluatePolygon reverses crease-split mesh back to rest");
+
+    // C-152: adaptPolygonReference remaps same-count reordered vertices
+    CanonicalMesh box = primitives::makeCube(1.0f, 1.0f, 1.0f);
+    MorphTag mtR{}; mtR.capturePolygonRest(box);
+    MorphPose mpR{}; mpR.id = "up"; mpR.name = "Up"; mpR.weight = 100.0;
+    for (u32 vi = 0; vi < box.positions.size(); ++vi) {
+        if (box.positions[vi].y > 0.0f) mpR.deltas.push_back({vi, Vec3f{0.0f, 0.5f, 0.0f}});
+    }
+    mtR.poses.push_back(mpR);
+    CanonicalMesh revBox = box;
+    std::reverse(revBox.positions.begin(), revBox.positions.end());
+    for (u32& idx : revBox.indices) idx = static_cast<u32>(revBox.positions.size() - 1u - idx);
+    mtR.adaptPolygonReference(revBox);
+    mtR.mode = MorphMode::Solve;
+    CanonicalMesh revEval = revBox;
+    mtR.evaluatePolygon(revEval);
+    bool revOk = true;
+    for (size_t vi = 0; vi < revBox.positions.size(); ++vi) {
+        const f32 expY = revBox.positions[vi].y > 0.0f ? 1.0f : -0.5f;
+        if (std::abs(revEval.positions[vi].y - expY) > 1e-3f) revOk = false;
+    }
+    CHECK(revOk, "C-152 adaptPolygonReference remaps same-count vertex reorder");
+
+    // C-178: scene_programs rot.* preserves shear and extrude.bevel syncs start/endBevelSize
+    SceneStore spSc{};
+    Mat4d shMat = Mat4d::identity();
+    shMat.m[4] = 0.5;
+    EntityCreateDesc shD{}; shD.kind = EntityKind::Group; shD.name = "Sh"; shD.local = shMat;
+    const EntityId shId = spSc.createEntity(shD);
+    CHECK(spSc.applySceneControlProperty("Sh", "rot.z", 0.0, false),
+          "C-178 applySceneControlProperty accepts rot.z");
+    const Mat4d afterSh = spSc.localFrames()[spSc.toDense(shId)].millimetres();
+    const Vec3d col0{afterSh.m[0], afterSh.m[1], afterSh.m[2]};
+    const Vec3d col1{afterSh.m[4], afterSh.m[5], afterSh.m[6]};
+    CHECK(std::abs(dot(col0, col1) - 0.5) < 1e-4,
+          "C-178 scene_programs rot.z preserves entity shear");
+
+    EntityCreateDesc exD{}; exD.kind = EntityKind::Extrude; exD.name = "Ex";
+    exD.extrudeParams.bevelSize = 0.01; exD.extrudeParams.startBevelSize = 0.01; exD.extrudeParams.endBevelSize = 0.01;
+    const EntityId exId = spSc.createEntity(exD);
+    CHECK(spSc.applySceneControlProperty("Ex", "extrude.bevel", 0.05, false),
+          "C-178 applySceneControlProperty accepts extrude.bevel");
+    const auto* epAfter = spSc.extrudeParams(exId);
+    CHECK(epAfter && std::abs(epAfter->startBevelSize - 0.05) < 1e-6 &&
+              std::abs(epAfter->endBevelSize - 0.05) < 1e-6,
+          "C-178 extrude.bevel syncs startBevelSize and endBevelSize");
+
+    // C-181: failed Unite sets entityError
+    {
+        JobSystem uJobs(1);
+        SceneStore uSc{};
+        std::vector<CanonicalMesh> uMs;
+        uSc.setCanonicalMeshesRef(&uMs);
+        CanonicalMesh bad = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        bad.positions[0].x = std::numeric_limits<f32>::quiet_NaN();
+        uMs.push_back(std::move(bad));
+        EntityCreateDesc ud{}; ud.kind = EntityKind::Unite; ud.name = "UBad"; ud.uniteParams.resolution = 16u; ud.uniteParams.fast = true;
+        const EntityId uid = uSc.createEntity(ud);
+        EntityCreateDesc cd{}; cd.kind = EntityKind::Mesh; cd.name = "BadC"; cd.parent = uid; cd.meshIndex = 0u;
+        uSc.createEntity(cd);
+        uSc.evaluateHierarchy(uJobs);
+        std::vector<u32> uReb;
+        uSc.evaluateCadGenerators(uMs, uReb);
+        CHECK(uSc.entityError(uid) != nullptr,
+              "C-181 failed Unite sets entityError");
+    }
+
+    // C-192: SVG/DXF exporters skip hidden ancestor groups
+    {
+        JobSystem eJobs(1);
+        SceneStore hidSc{};
+        std::vector<CanonicalMesh> hMs;
+        EntityCreateDesc hg{}; hg.kind = EntityKind::Group; hg.name = "HG"; hg.flags = kEntityEnabled;
+        const EntityId hgId = hidSc.createEntity(hg);
+        EntityCreateDesc hs{}; hs.kind = EntityKind::Spline; hs.name = "HS"; hs.parent = hgId;
+        hs.flags = kEntityVisible | kEntityEnabled;
+        hs.splineData.cage = spline_edit::makeSquareSpline(0.1, 0.1);
+        hidSc.createEntity(hs);
+        hidSc.evaluateHierarchy(eJobs);
+        std::vector<u8> svgB, dxfB;
+        CHECK(!io::exportSceneToSvgBytes(hidSc, hMs, svgB, 1000.0) &&
+                  !io::exportSceneToDxfBytes(hidSc, hMs, dxfB, 1000.0),
+              "C-192 SVG and DXF exporters skip splines under hidden ancestor Groups");
+    }
+
+    // Batch 3D unit tests: C-166/C-167/C-170/C-184/C-207/C-208/C-209/C-211/C-216/C-217/C-218
+    {
+        const f32 kNanF3d = std::numeric_limits<f32>::quiet_NaN();
+        const f64 kNanD3d = std::numeric_limits<f64>::quiet_NaN();
+
+        // C-166/C-167: UV NaN guards, 400-tile margin=0.05 pack, welded cubic box
+        CanonicalMesh uvNanM = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        uv_tools::UvUnwrapParams uvBadA{}; uvBadA.angleLimitDeg = kNanF3d;
+        uv_tools::UvUnwrapParams uvBadM{}; uvBadM.islandMargin = kNanF3d;
+        CHECK(!uv_tools::unwrapUvSmart(uvNanM, uvBadA) && !uv_tools::unwrapUvSmart(uvNanM, uvBadM) &&
+              !uv_tools::projectUvBox(uvNanM, kNanF3d),
+              "C-166 unwrapUvSmart and projectUvBox reject NaN parameters");
+        CHECK(uv_tools::unwrapUvSmart(uvNanM) && !uv_tools::packUvIslands(uvNanM, kNanF3d),
+              "C-166 packUvIslands rejects NaN margin");
+        uv_tools::UvTransformParams uvBadTp{}; uvBadTp.offset = {kNanF3d, 0.0f};
+        const u32 uvSelArr[] = {0u, 1u, 2u};
+        CHECK(!uv_tools::transformUvSelection(uvNanM, uvSelArr, uvBadTp),
+              "C-166 transformUvSelection rejects NaN offset");
+        CanonicalMesh tile400{};
+        for (u32 ti = 0; ti < 400u; ++ti) {
+            const f32 ox = static_cast<f32>(ti % 20u) * 2.0f;
+            const f32 oy = static_cast<f32>(ti / 20u) * 2.0f;
+            const u32 bv = static_cast<u32>(tile400.positions.size());
+            tile400.positions.push_back({ox, oy, 0.0f});
+            tile400.positions.push_back({ox + 1.0f, oy, 0.0f});
+            tile400.positions.push_back({ox + 1.0f, oy + 1.0f, 0.0f});
+            tile400.positions.push_back({ox, oy + 1.0f, 0.0f});
+            tile400.indices.insert(tile400.indices.end(), {bv, bv + 1u, bv + 2u, bv, bv + 2u, bv + 3u});
+        }
+        tile400.computeCreaseNormals();
+        tile400.recomputeBounds();
+        uv_tools::UvUnwrapParams tileP{}; tileP.angleLimitDeg = 45.0f; tileP.islandMargin = 0.05f;
+        CHECK(uv_tools::unwrapUvSmart(tile400, tileP) &&
+                  uv_tools::computeUvIslands(tile400).size() == 400u,
+              "C-167 shelf packer handles 400 islands at margin=0.05");
+        CanonicalMesh weldCube{};
+        weldCube.positions = {
+            {0,0,0},{1,0,0},{1,1,0},{0,1,0},{0,0,1},{1,0,1},{1,1,1},{0,1,1}
+        };
+        weldCube.indices = {
+            0,2,1,0,3,2, 4,5,6,4,6,7, 0,1,5,0,5,4,
+            2,3,7,2,7,6, 0,4,7,0,7,3, 1,2,6,1,6,5
+        };
+        weldCube.computeCreaseNormals();
+        weldCube.recomputeBounds();
+        const bool cbOk = uv_tools::applyCubicBoxProjection(weldCube, Mat4d::identity());
+        const auto cbDiag = uv_tools::computeUvDiagnostics(weldCube);
+        CHECK(cbOk && cbDiag.degenerateTris == 0u && cbDiag.uvCoverage > 5.5f,
+              "C-167 applyCubicBoxProjection splits welded cube corners cleanly");
+
+        // C-170: bevelCage rejects negative and NaN size
+        SplineCageData bevSq = spline_edit::makeSquareSpline(0.1, 0.1);
+        spline_bevel::BevelArgs bevNeg{}; bevNeg.curve = true; bevNeg.size = -0.01;
+        spline_bevel::BevelArgs bevNan{}; bevNan.curve = true; bevNan.size = kNanD3d;
+        spline_bevel::BevelResult bevOut{};
+        CHECK(!spline_bevel::bevelCage(bevSq, bevNeg, bevOut) &&
+                  !spline_bevel::bevelCage(bevSq, bevNan, bevOut),
+              "C-170 bevelCage rejects negative and NaN size");
+
+        // C-184: ViewportCamera NaN guards
+        ViewportCamera nc(ViewKind::Perspective);
+        nc.orbit(kNanD3d, 0.0);
+        nc.pan(kNanD3d, 0.0, 600.0f);
+        nc.pan(10.0, 0.0, kNanF3d);
+        nc.zoom(kNanD3d);
+        nc.zoomAtCursor(kNanD3d, 400.0f, 300.0f, 800u, 600u);
+        nc.frameBounds({0.0, 0.0, 0.0}, kNanD3d);
+        nc.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, kNanD3d);
+        CHECK(std::isfinite(nc.positionWorld().x) && std::isfinite(nc.distance()) &&
+                  std::isfinite(nc.yawRad()) && std::isfinite(nc.pitchRad()),
+              "C-184 ViewportCamera guards navigation and framing against NaN");
+
+        // C-216/C-217: Floating-origin spline & UV-projection drag + snap visibility
+        {
+            JobSystem gzJobs(1);
+            SceneStore gzSc{};
+            std::vector<CanonicalMesh> gzMs;
+            gzSc.setCanonicalMeshesRef(&gzMs);
+            EntityCreateDesc sqFar{};
+            sqFar.name = "SqFar"; sqFar.kind = EntityKind::Spline;
+            sqFar.local = Mat4d::translation({200000.0, 0.0, 0.0});
+            sqFar.splineData.cage = spline_edit::makeSquareSpline(0.10, 0.10);
+            sqFar.localSphere = spline_edit::computeCageSphere(sqFar.splineData.cage);
+            const EntityId sqFarId = gzSc.createEntity(sqFar);
+            gzSc.evaluateHierarchy(gzJobs);
+            spline_edit::SplineSelection farSel;
+            for (u32 vi = 0; vi < static_cast<u32>(sqFar.splineData.cage.vertices.size()); ++vi) {
+                farSel.selectVertex(vi, true, false);
+            }
+            ViewportCamera farCam(ViewKind::Perspective);
+            farCam.setTargetAndAngles({200000.0, 0.0, 0.0}, 0.0, 0.45, 0.9);
+            Vec2f ps0{}, ps1{};
+            farCam.projectWorldToScreen({200000.10, 0.0, 0.0}, 1280u, 720u, ps0);
+            farCam.projectWorldToScreen({200000.075, 0.0, 0.0}, 1280u, 720u, ps1);
+            editor::TransformGizmo farGz;
+            const bool spBegan = farGz.beginSplineDrag(gzSc, sqFarId, farSel, farCam, 1280u, 720u, 1.0f, ps0.x, ps0.y, editor::GizmoPart::ScaleX);
+            if (spBegan) {
+                farGz.updateSplineDrag(gzSc, farSel, farCam, 1280u, 720u, ps1.x, ps1.y, false, {}, false, -1.0f, false);
+                farGz.endSplineDrag(gzSc, farSel);
+            }
+            f64 mnX = 1e300, mxX = -1e300;
+            if (const auto* sd = gzSc.splineData(sqFarId)) {
+                for (const auto& v : sd->cage.vertices) { mnX = std::min(mnX, v.pos.x); mxX = std::max(mxX, v.pos.x); }
+            }
+            CHECK(spBegan && (mxX - mnX) < 0.08,
+                  "C-216 beginSplineDrag scales relative to pivot at 200 km");
+
+            Mat4d farProj = Mat4d::identity();
+            const Mat4d farOwnerW = Mat4d::translation({200000.0, 0.0, 0.0});
+            const bool uvBegan = farGz.beginUvProjectionDrag(farOwnerW, Mat4d::scale({0.1, 0.1, 0.1}), farCam, 1280u, 720u, 1.0f, ps0.x, ps0.y, editor::GizmoPart::ScaleX);
+            Mat4d uvOutLocal = Mat4d::identity();
+            if (uvBegan) {
+                farGz.updateUvProjectionDrag(farCam, 1280u, 720u, ps1.x, ps1.y, false, uvOutLocal);
+                Mat4d bfr{};
+                farGz.endUvProjectionDrag(bfr, farProj);
+            }
+            CHECK(uvBegan && farProj.m[0] < 0.09,
+                  "C-216 beginUvProjectionDrag scales relative to pivot at 200 km");
+        }
+        {
+            JobSystem snJobs(1);
+            SceneStore snSc{};
+            std::vector<CanonicalMesh> snMs;
+            snMs.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+            snSc.setCanonicalMeshesRef(&snMs);
+            EntityCreateDesc mvD{}; mvD.name = "Mv"; mvD.kind = EntityKind::Mesh; mvD.meshIndex = 0u; mvD.localSphere = snMs[0].sphere;
+            const EntityId mvId = snSc.createEntity(mvD);
+            snSc.selectSingle(mvId);
+            EntityCreateDesc exD3d{}; exD3d.name = "Ex0"; exD3d.kind = EntityKind::Extrude; exD3d.extrudeParams.depth = 0.0;
+            const EntityId exId3d = snSc.createEntity(exD3d);
+            EntityCreateDesc chSp{}; chSp.name = "ExpSp"; chSp.kind = EntityKind::Spline; chSp.parent = exId3d;
+            const u32 spLv0 = spline_edit::appendSplinePoint(chSp.splineData.cage, Vec3d{5.0, 0.0, 0.0}, kInvalidU32);
+            spline_edit::appendSplinePoint(chSp.splineData.cage, Vec3d{5.0, 1.0, 0.0}, spLv0);
+            chSp.localSphere = spline_edit::computeCageSphere(chSp.splineData.cage);
+            snSc.createEntity(chSp);
+            snSc.evaluateHierarchy(snJobs);
+            ViewportCamera snCam(ViewKind::Perspective);
+            snCam.setTargetAndAngles({2.5, 0.0, 0.0}, 0.0, 0.2, 10.0);
+            Vec2f po{}, pt{};
+            snCam.projectWorldToScreen({0.0, 0.0, 0.0}, 1280u, 720u, po);
+            snCam.projectWorldToScreen({5.0, 0.0, 0.0}, 1280u, 720u, pt);
+            editor::TransformGizmo snGz;
+            snGz.setSnapEnabled(true);
+            const bool snBegan = snGz.beginDrag(snSc, snCam, 1280u, 720u, 1.0f, po.x, po.y, false, snMs, editor::GizmoPart::MoveScreen);
+            if (snBegan) {
+                snGz.updateDrag(snSc, snCam, 1280u, 720u, pt.x, pt.y, false, snMs, -1.0f, false);
+            }
+            CHECK(snBegan && snGz.hasActiveSnapTarget() && std::abs(snGz.activeSnapWorld().x - 5.0) < 1e-4,
+                  "C-217 findSnapVertexWorld snaps to direct child of empty Extrude");
+            if (snBegan) snGz.cancelDrag(snSc);
         }
 
-        // B-22: morph_math::samplePoseTrack delegates Bezier time inversion to anim::solveBezierTime
+        // C-207/C-208/C-209/C-211/C-218: FrameAI contracts
         {
-            morph_math::PoseCurveTrack tr{};
-            morph_math::PoseCurveKey k0{};
-            k0.frame = 0; k0.v = {0.0, 0.0, 0.0}; k0.axes = {0}; k0.modesSoft = {true, true, true};
-            k0.toutMask = 1u; k0.tout = {0.0, 0.0, 0.0};
-            k0.houtMask = 1u; k0.hout = {0.0, 0.0, 0.0};
-            morph_math::PoseCurveKey k1{};
-            k1.frame = 100; k1.v = {100.0, 0.0, 0.0}; k1.axes = {0}; k1.modesSoft = {true, true, true};
-            k1.tinMask = 1u; k1.tin = {100.0, 0.0, 0.0};
-            k1.hinMask = 1u; k1.hin = {0.0, 0.0, 0.0};
-            tr.keys = {k0, k1};
-            const Vec3d mv = morph_math::samplePoseTrack(tr, 5e-10);
-            const f64 exactVal = 8.771053214638599e-6;
-            CHECK(std::abs(mv.x - exactVal) < 1e-14,
-                  "B-22: morph_math::samplePoseTrack matches analytic cubic Bezier at steep handle f=5e-10");
+            JobSystem aiJobs(1);
+            SceneStore aiSc{};
+            std::vector<CanonicalMesh> aiMs;
+            aiSc.setCanonicalMeshesRef(&aiMs);
+            aiSc.ensureDefaultMaterial();
+            editor::CommandBus aiBus;
+            editor::registerCanonicalFrameAiCommands(aiBus, aiSc, &aiMs);
+            aiMs.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
+            EntityCreateDesc abD{}; abD.name = "AiBox"; abD.kind = EntityKind::Mesh; abD.meshIndex = 0u; abD.localSphere = aiMs[0].sphere;
+            const EntityId abId = aiSc.createEntity(abD);
+            const std::string abHex = aiSc.guids()[aiSc.toDense(abId)].toHex();
+            aiSc.evaluateHierarchy(aiJobs);
+            const u32 tcAb = static_cast<u32>(aiMs[0].indices.size() / 3u);
+            std::ostringstream uvBuf; uvBuf << "[";
+            for (u32 ti = 0; ti < tcAb; ++ti) { if (ti) uvBuf << ","; uvBuf << "2,0,4,0,4,2"; }
+            uvBuf << "]";
+            const auto rSetOk = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"uv.set\",\"args\":{\"id\":\"" + abHex + "\",\"triangles\":" + uvBuf.str() + "}}",
+                aiBus, aiSc);
+            const auto rCellsBad = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"uv.set\",\"args\":{\"id\":\"" + abHex + "\",\"cells\":[0]}}",
+                aiBus, aiSc);
+            const auto rRotOk = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"uv.transform\",\"args\":{\"id\":\"" + abHex + "\",\"rotate\":90,\"pivot\":[0,0]}}",
+                aiBus, aiSc);
+            const u32 miRotAb = aiSc.meshIndices()[aiSc.toDense(abId)];
+            CHECK(rSetOk.find("\"ok\":true") != std::string::npos &&
+                      rCellsBad.find("\"ok\":false") != std::string::npos &&
+                      rRotOk.find("\"ok\":true") != std::string::npos &&
+                      std::abs(aiMs[miRotAb].uvs[0].y - 2.0f) < 1e-3f,
+                  "C-207 uv.set rejects cells on mesh and uv.transform honors pivot");
+            aiSc.undo();
+            const auto rNormOk = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"uv.transform\",\"args\":{\"id\":\"" + abHex + "\",\"normalize\":true}}",
+                aiBus, aiSc);
+            const u32 miNormAb = aiSc.meshIndices()[aiSc.toDense(abId)];
+            CHECK(rNormOk.find("\"ok\":true") != std::string::npos && aiMs[miNormAb].uvs[0].x <= 1.001f,
+                  "C-207 uv.transform honors normalize");
+            aiSc.undo();
+            const auto rCompInf = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + abHex + "\"],\"mode\":\"vertex\",\"components\":[0,1]}}",
+                aiBus, aiSc);
+            const auto rCompSetInf = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"transform.set\",\"args\":{\"channel\":\"position\",\"axis\":0,\"value\":1e45}}",
+                aiBus, aiSc);
+            CHECK(rCompInf.find("\"ok\":true") != std::string::npos &&
+                      rCompSetInf.find("\"ok\":false") != std::string::npos,
+                  "C-208 transform.set rejects Float32 overflow in component mode");
+            editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + abHex + "\"],\"mode\":\"object\"}}",
+                aiBus, aiSc);
+            editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"view.set\",\"args\":{\"focus\":\"" + abHex + "\"}}",
+                aiBus, aiSc);
+            aiSc.clearSelection();
+            const auto rRectOk = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"selection.rectangle\",\"args\":{\"rect\":[0,0,1280,720],\"operation\":\"replace\"}}",
+                aiBus, aiSc);
+            const auto rRectBad = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"selection.rectangle\",\"args\":{\"rect\":[0,0,1280,720],\"operation\":\"bad\"}}",
+                aiBus, aiSc);
+            CHECK(rRectOk.find("\"ok\":true") != std::string::npos && aiSc.selectedCount() >= 1u &&
+                      rRectBad.find("\"ok\":false") != std::string::npos,
+                  "C-209 selection.rectangle selects visible entities and rejects invalid op");
+            EntityCreateDesc clD3d{}; clD3d.kind = EntityKind::Cloner; clD3d.name = "Cl3d";
+            const EntityId clId3d = aiSc.createEntity(clD3d);
+            aiSc.reparentEntity(abId, clId3d);
+            aiSc.evaluateHierarchy(aiJobs);
+            const std::string clHex3d = aiSc.guids()[aiSc.toDense(clId3d)].toHex();
+            const auto rClSet = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"transform.set\",\"args\":{\"ids\":[\"" + clHex3d + "\",\"" + abHex + "\"],\"channel\":\"position\",\"axis\":0,\"value\":500}}",
+                aiBus, aiSc);
+            aiSc.evaluateHierarchy(aiJobs);
+            CHECK(rClSet.find("\"ok\":true") != std::string::npos &&
+                      std::abs(aiSc.worldTransforms()[aiSc.toDense(clId3d)].translationVec().x - 0.5) < 1e-6 &&
+                      std::abs(aiSc.worldTransforms()[aiSc.toDense(abId)].translationVec().x - 0.5) < 1e-6,
+                  "C-211 transform.set explicitIds moves both Cloner and child");
         }
-
-        // U3m Batch 1 regressions: C-143, C-135, C-136, C-147 + root closure, C-62, Plant/Car COW,
-        // C-138, C-137, C-144, C-141, C-142, C-145, C-146.
-        {
-            auto callU3m = [](editor::CommandBus& bus, SceneStore& sc, const std::string& tool, const std::string& args) {
-                return editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"" + tool + "\",\"args\":" + args + "}", bus, sc);
-            };
-            auto isHex32 = [](const std::string& s) {
-                if (s.size() != 32u) return false;
-                for (char c : s) {
-                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-                }
-                return true;
-            };
-            auto b64Enc = [](const std::string& in) {
-                static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-                std::string out;
-                for (size_t i = 0; i < in.size(); i += 3u) {
-                    const u32 b0 = static_cast<unsigned char>(in[i]);
-                    const u32 b1 = (i + 1u < in.size()) ? static_cast<unsigned char>(in[i + 1u]) : 0u;
-                    const u32 b2 = (i + 2u < in.size()) ? static_cast<unsigned char>(in[i + 2u]) : 0u;
-                    const u32 v = (b0 << 16) | (b1 << 8) | b2;
-                    out.push_back(kTab[(v >> 18) & 63u]);
-                    out.push_back(kTab[(v >> 12) & 63u]);
-                    out.push_back((i + 1u < in.size()) ? kTab[(v >> 6) & 63u] : '=');
-                    out.push_back((i + 2u < in.size()) ? kTab[v & 63u] : '=');
-                }
-                return out;
-            };
-
-            // C-143: coalesceUndoEntriesSince preserves exact historyBytes accounting across repeated coalesces.
-            {
-                SceneStore sc;
-                sc.ensureDefaultMaterial();
-                for (int round = 0; round < 10; ++round) {
-                    const u32 mark = static_cast<u32>(sc.undoDepth());
-                    EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "G";
-                    sc.createEntityWithUndo(gd, "Step1");
-                    sc.createEntityWithUndo(gd, "Step2");
-                    sc.coalesceUndoEntriesSince(mark, "Coalesced");
-                }
-                while (sc.undo()) {}
-                EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "Drop";
-                sc.createEntityWithUndo(gd, "DropRedo");
-                CHECK(sc.historyBytes() < 64u * 1024u, "C-143 coalesceUndoEntriesSince does not leak historyBytes");
-            }
-
-            // C-135: transform.setLiveBatch, transform.apply, and transform.set reject post-inverse overflow atomically.
-            {
-                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
-                editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
-                EntityCreateDesc pd{}; pd.kind = EntityKind::Group; pd.name = "SmallP";
-                pd.local = Mat4d::scale({0.001, 0.001, 0.001});
-                const EntityId par = sc.createEntity(pd);
-                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
-                EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "Ch"; md.meshIndex = 0u; md.parent = par;
-                const EntityId ch = sc.createEntity(md);
-                EntityCreateDesc sd{}; sd.kind = EntityKind::Mesh; sd.name = "Sib"; sd.meshIndex = 0u;
-                const EntityId sib = sc.createEntity(sd);
-                sc.evaluateHierarchy(jobs);
-                const std::string chHex = sc.guids()[sc.toDense(ch)].toHex();
-                const std::string sibHex = sc.guids()[sc.toDense(sib)].toHex();
-                const std::string rBatch = callU3m(bus, sc, "transform.setLiveBatch",
-                    "{\"coordinates\":\"world\",\"items\":[{\"id\":\"" + sibHex + "\",\"position\":[123,0,0]},{\"id\":\"" + chHex + "\",\"position\":[1e307,0,0]}]}");
-                const std::string rApply = callU3m(bus, sc, "transform.apply",
-                    "{\"ids\":[\"" + chHex + "\"],\"position\":[1e307,0,0]}");
-                const std::string rSet = callU3m(bus, sc, "transform.set",
-                    "{\"ids\":[\"" + sibHex + "\",\"" + chHex + "\"],\"channel\":\"position\",\"axis\":0,\"value\":1e307}");
-                CHECK(rBatch.find("\"ok\":false") != std::string::npos &&
-                      rApply.find("\"ok\":false") != std::string::npos &&
-                      rSet.find("\"ok\":false") != std::string::npos &&
-                      std::abs(sc.localTransforms()[sc.toDense(sib)].translationVec().x) < 1e-9 &&
-                      sc.localFrames()[sc.toDense(ch)].finite(),
-                      "C-135 transform.setLiveBatch/apply/set reject post-inverse overflow atomically");
-            }
-
-            // C-136: mesh.toSplinePatch clears orphaned polygon MorphTag and restores it on Undo.
-            {
-                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
-                editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
-                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
-                EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "MorphBox"; md.meshIndex = 0u;
-                const EntityId mb = sc.createEntityWithUndo(md, "Create");
-                const std::string hex = sc.guids()[sc.toDense(mb)].toHex();
-                callU3m(bus, sc, "morph.edit", "{\"id\":\"" + hex + "\",\"action\":\"addTag\"}");
-                const std::string rConv = callU3m(bus, sc, "mesh.toSplinePatch", "{\"id\":\"" + hex + "\"}");
-                const bool cleared = rConv.find("\"ok\":true") != std::string::npos &&
-                                     sc.kinds()[sc.toDense(mb)] == EntityKind::SplinePatch &&
-                                     sc.morphTag(mb) == nullptr;
-                const bool restored = sc.undo() && sc.kinds()[sc.toDense(mb)] == EntityKind::Mesh &&
-                                      sc.morphTag(mb) != nullptr && !sc.morphTag(mb)->isSplineDomain;
-                CHECK(cleared && restored, "C-136 mesh.toSplinePatch clears orphaned polygon MorphTag and restores on Undo");
-            }
-
-            // C-147 + Hypothesis #3: SceneClipboard::paste mints canonical 32-hex root AuthorData IDs,
-            // clones outgoing-only closure (skipping incoming-only root records), and remaps inter-record refs.
-            {
-                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
-                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
-                EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "Hero"; md.meshIndex = 0u;
-                const EntityId hero = sc.createEntity(md);
-                const Guid128 heroG = sc.guids()[sc.toDense(hero)];
-                AuthorRecord rB{}; rB.id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; rB.name = "B"; rB.kind = "source"; rB.payload = "b";
-                AuthorRecord rA{}; rA.id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; rA.name = "A"; rA.kind = "source"; rA.payload = "a";
-                setFixtureRefs(rA, {
-                    "{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}",
-                    "{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rB.id + "\"}"
-                });
-                AuthorRecord rIn{}; rIn.id = "cccccccccccccccccccccccccccccccc"; rIn.name = "IncomingOnly"; rIn.kind = "source"; rIn.payload = "in";
-                setFixtureRefs(rIn, {"{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}"});
-                AuthorRecord rObj{}; rObj.id = "dddddddddddddddddddddddddddddddd"; rObj.name = "HeroOut"; rObj.kind = "source"; rObj.payload = "out";
-                setFixtureRefs(rObj, {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rA.id + "\"}"});
-                sc.authorData().replace(Guid128{}, rB);
-                sc.authorData().replace(Guid128{}, rA);
-                sc.authorData().replace(Guid128{}, rIn);
-                sc.authorData().replace(heroG, rObj);
-                sc.setSelection(std::array<EntityId, 1>{hero});
-                SceneClipboard clip;
-                CHECK(clip.copySelected(sc), "C-147 clipboard copySelected succeeds");
-                const auto pasted = clip.paste(sc, true);
-                const AuthorEnvelope* env = sc.authorData().find(Guid128{});
-                bool idsOk = pasted.size() == 1u && env && env->records.size() == 5u;
-                bool refRemapped = false;
-                if (idsOk) {
-                    std::unordered_set<std::string> newIds;
-                    for (const auto& [rid, rec] : env->records) {
-                        if (!isHex32(rid) || !isHex32(rec.id)) idsOk = false;
-                        if (rid != rA.id && rid != rB.id && rid != rIn.id) newIds.insert(rid);
-                    }
-                    for (const auto& nid : newIds) {
-                        if (env->records.at(nid).name == "IncomingOnly") idsOk = false;
-                        hash::FrameValue refs;
-                        if (editor::author::readAuthorRefs(env->records.at(nid), refs))
-                            for (const auto& rf : refs.arrayVal) {
-                                const auto* owner = rf.findKey("owner");
-                                const auto* id = rf.findKey("id");
-                                if (owner && owner->strVal == "scene" && id && id->strVal != nid &&
-                                    newIds.contains(id->strVal)) refRemapped = true;
-                            }
-                    }
-                }
-                CHECK(idsOk && refRemapped, "C-147 clipboard paste allocates canonical 32-hex outgoing-only root AuthorData IDs and remaps inter-record refs");
-            }
-
-            // C-62: mesh.edit({op:"slice"}) assigns face tags to generated cap triangles.
-            {
-                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
-                editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
-                ms.push_back(primitives::makeCube(0.4f, 0.4f, 0.4f));
-                EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "CutBox"; md.meshIndex = 0u;
-                const EntityId cube = sc.createEntity(md);
-                MaterialRecord mat{}; mat.uid = sc.allocateFreshGuid(); mat.name = "Red";
-                const u32 mid = sc.addMaterial(mat);
-                MaterialFaceTag tg{}; tg.tagUid = sc.allocateFreshGuid(); tg.materialId = mid;
-                for (u32 f = 0; f < 12u; ++f) tg.faceIndices.push_back(f);
-                sc.setMaterialTags(cube, {tg});
-                const auto r = bus.dispatch("mesh.edit", {{"id", cube}, {"op", std::string("slice")}});
-                const u32 newTris = static_cast<u32>(ms[sc.meshIndices()[sc.toDense(cube)]].indices.size() / 3u);
-                const auto* tags = sc.materialTags(cube);
-                CHECK(r.ok && newTris > 0u && tags && !tags->empty() && (*tags)[0].faceIndices.size() == newTris,
-                      "C-62 slice preserves face-tag coverage on cap triangles");
-            }
-
-            // Hypothesis #1 & #2: Plant species-switch Undo restores materialTags; Car preset COW isolates sibling Car with 0 leaked mats on Undo.
-            {
-                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
-                MaterialRecord bark{}; bark.uid = sc.allocateFreshGuid(); bark.name = "Bark";
-                const u32 barkId = sc.addMaterial(bark);
-                plants::PlantParams pp{}; pp.preset = plants::PlantPreset::Oak;
-                EntityCreateDesc pd{}; pd.kind = EntityKind::Plant; pd.name = "Oak"; pd.plantParams = pp;
-                const EntityId tree = sc.createEntity(pd);
-                MaterialFaceTag bt{}; bt.tagUid = sc.allocateFreshGuid(); bt.materialId = barkId; bt.faceIndices = {0u, 1u};
-                sc.setMaterialTags(tree, {bt});
-                plants::PlantParams pine = pp; pine.preset = plants::PlantPreset::Pine;
-                sc.setPlantParams(tree, pine, true);
-                const bool uPlant = sc.undo() && sc.plantParams(tree)->preset == plants::PlantPreset::Oak &&
-                                    sc.materialTags(tree) && sc.materialTags(tree)->size() == 1u;
-                CHECK(uPlant, "Plant species-switch Undo restores custom/species materialTags");
-
-                MaterialRecord paint{}; paint.uid = sc.allocateFreshGuid(); paint.name = "Car Paint"; paint.h = 210.0; paint.s = 80.0; paint.l = 50.0;
-                const u32 paintId = sc.addMaterial(paint);
-                const size_t matsBefore = sc.materials().size();
-                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
-                ms[0].materialPalette = {paintId};
-                EntityCreateDesc cd{}; cd.kind = EntityKind::StockAsset; cd.name = "CarA"; cd.meshIndex = 0u;
-                cd.stockAssetParams.kind = "car"; cd.stockAssetParams.preset = "blue";
-                const EntityId carA = sc.createEntity(cd);
-                MaterialFaceTag ct{}; ct.tagUid = sc.allocateFreshGuid(); ct.materialId = paintId; ct.faceIndices = {0u};
-                sc.setMaterialTags(carA, {ct});
-                EntityCreateDesc cd2 = cd; cd2.name = "CarB";
-                const EntityId carB = sc.createEntity(cd2);
-                MaterialFaceTag ct2 = ct; ct2.tagUid = sc.allocateFreshGuid();
-                sc.setMaterialTags(carB, {ct2});
-                const bool applied = sc.applyStockCarColorPreset(carB, "red", true);
-                const u32 bMat = (*sc.materialTags(carB))[0].materialId;
-                const bool isolated = applied && bMat != paintId &&
-                                      std::abs(sc.materials()[paintId].h - 210.0) < 1e-6 &&
-                                      sc.materials().size() == matsBefore + 1u;
-                const bool uCar = isolated && sc.undo() && sc.materials().size() == matsBefore &&
-                                  (*sc.materialTags(carB))[0].materialId == paintId;
-                const bool rCar = uCar && sc.redo() && sc.materials().size() == matsBefore + 1u &&
-                                  (*sc.materialTags(carB))[0].materialId != paintId;
-                CHECK(isolated && uCar && rCar, "Car preset COW isolates duplicated Car and Undo/Redo leaks zero materials");
-            }
-
-            // C-138, C-137, C-144: EXE Player traversal, FileInstance traversal, base64 temp dir isolation.
-            {
-                const auto root = std::filesystem::temp_directory_path() / "frame_u3m_sec_test";
-                const auto sub = root / "proj";
-                std::error_code ec;
-                std::filesystem::remove_all(root, ec);
-                std::filesystem::create_directories(sub, ec);
-                const std::string canary = "U3M_SEC_CANARY_42";
-                { std::ofstream f(root / "secret.txt", std::ios::binary); f << canary; }
-                const auto stub = root / "stub.exe";
-                { std::ofstream f(stub, std::ios::binary); f << std::string(512u, 'X'); }
-
-                // C-138
-                SceneStore pSc; std::vector<CanonicalMesh> pMs; pSc.ensureDefaultMaterial();
-                TextureAssetRecord pTa{}; pTa.uid = pSc.allocateFreshGuid(); pTa.path = "../secret.txt";
-                pSc.addTextureAsset(pTa);
-                io::ExePlayerExportOptions eOpts{}; eOpts.hostExePath = stub; eOpts.sceneBaseDir = sub; eOpts.appRootDir = sub;
-                std::string pErr;
-                CHECK(!io::exportSceneToExePlayerFile(pSc, pMs, root / "out.exe", eOpts, &pErr),
-                      "C-138 EXE Player export rejects ../ path traversal");
-
-                // C-137
-                SceneStore extSc; std::vector<CanonicalMesh> extMs; extSc.setCanonicalMeshesRef(&extMs); extSc.ensureDefaultMaterial();
-                TextureAssetRecord eTa{}; eTa.uid = extSc.allocateFreshGuid(); eTa.path = "../secret.txt";
-                extSc.addTextureAsset(eTa);
-                extMs.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
-                EntityCreateDesc eMd{}; eMd.kind = EntityKind::Mesh; eMd.name = "M"; eMd.meshIndex = 0u;
-                extSc.createEntity(eMd);
-                std::vector<u8> hBytes; hash::exportSceneToHash(extSc, extMs, hBytes);
-                { std::ofstream f(sub / "ext.hash", std::ios::binary); f.write(reinterpret_cast<const char*>(hBytes.data()), static_cast<std::streamsize>(hBytes.size())); }
-                SceneStore fiSc; std::vector<CanonicalMesh> fiMs; fiSc.setCanonicalMeshesRef(&fiMs); fiSc.ensureDefaultMaterial();
-                EntityCreateDesc fiD{}; fiD.kind = EntityKind::Instance; fiD.name = "FI"; fiD.instanceParams.externalFile = "ext.hash";
-                fiSc.createEntity(fiD);
-                io::FileInstanceManager mgr; std::vector<u32> chg;
-                mgr.syncExternalInstances(fiSc, fiMs, jobs, sub, false, chg);
-                bool fiLeaked = false;
-                for (const auto& ta : fiSc.textureAssets()) {
-                    if (std::string(ta.encodedBytes.begin(), ta.encodedBytes.end()).find(canary) != std::string::npos) fiLeaked = true;
-                }
-                CHECK(!fiLeaked, "C-137 FileInstance blocks ../ texture exfiltration");
-
-                // C-144
-                const auto sibTex = std::filesystem::temp_directory_path() / "frame_u3m_sib.txt";
-                const auto sibMtl = std::filesystem::temp_directory_path() / "frame_u3m_sib.mtl";
-                { std::ofstream f(sibTex, std::ios::binary); f << canary; }
-                { std::ofstream f(sibMtl, std::ios::binary); f << "newmtl M\nKd 1 0 0\nmap_Kd frame_u3m_sib.txt\n"; }
-                SceneStore oSc; std::vector<CanonicalMesh> oMs; oSc.setCanonicalMeshesRef(&oMs); oSc.ensureDefaultMaterial();
-                editor::CommandBus oBus; editor::registerCanonicalFrameAiCommands(oBus, oSc, &oMs);
-                const std::string objB64 = b64Enc("mtllib frame_u3m_sib.mtl\nusemtl M\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
-                const std::string rOpen = callU3m(oBus, oSc, "scene.open", "{\"base64\":\"" + objB64 + "\",\"name\":\"t.obj\"}");
-                bool tmpLeaked = false;
-                for (const auto& ta : oSc.textureAssets()) {
-                    if (std::string(ta.encodedBytes.begin(), ta.encodedBytes.end()).find(canary) != std::string::npos) tmpLeaked = true;
-                }
-                std::filesystem::remove(sibTex, ec);
-                std::filesystem::remove(sibMtl, ec);
-                std::filesystem::remove_all(root, ec);
-                CHECK(rOpen.find("\"ok\":true") != std::string::npos && !tmpLeaked,
-                      "C-144 base64 scene.open isolates staging from shared temp directory");
-            }
-
-            // C-141, C-142, C-145, C-146: generator parent, convert eval, subset AuthorData closure, sampleTransforms GUID.
-            {
-                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
-                editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
-
-                // C-141
-                callU3m(bus, sc, "scene.create", "{\"type\":\"group\",\"name\":\"Par\"}");
-                const EntityId par = sc.selectedEntity();
-                const std::string parHex = sc.guids()[sc.toDense(par)].toHex();
-                const std::string rU = callU3m(bus, sc, "scene.create", "{\"type\":\"unite\",\"name\":\"ChildU\",\"parent\":\"" + parHex + "\"}");
-                const EntityId cu = sc.selectedEntity();
-                CHECK(rU.find("\"ok\":true") != std::string::npos && sc.parentOf(cu) == par && !sc.parentOf(par).isValid(),
-                      "C-141 scene.create generator with explicit selected parent does not invert hierarchy");
-
-                // C-146
-                const std::string rSamp = callU3m(bus, sc, "animation.sampleTransforms", "{\"ids\":[\"" + parHex + "\"],\"timeSec\":0.0}");
-                CHECK(rSamp.find("\\\"id\\\":\\\"" + parHex + "\\\"") != std::string::npos,
-                      "C-146 animation.sampleTransforms emits canonical 32-hex GUID id");
-
-                // C-145
-                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
-                EntityCreateDesc dA{}; dA.kind = EntityKind::Mesh; dA.name = "PartA"; dA.meshIndex = 0u;
-                const EntityId eA = sc.createEntity(dA);
-                EntityCreateDesc dB{}; dB.kind = EntityKind::Mesh; dB.name = "DepB"; dB.meshIndex = 0u;
-                const EntityId eB = sc.createEntity(dB);
-                const Guid128 gA = sc.guids()[sc.toDense(eA)], gB = sc.guids()[sc.toDense(eB)];
-                AuthorRecord rec{}; rec.id = "33333333333333333333333333333333"; rec.name = "RefB"; rec.kind = "source"; rec.payload = "1";
-                setFixtureRefs(rec, {"{\"kind\":\"object\",\"owner\":\"" + gB.toHex() + "\"}"});
-                sc.authorData().replace(gA, rec);
-                const auto subPath = std::filesystem::temp_directory_path() / "frame_u3m_sub.hash";
-                const std::string rSave = callU3m(bus, sc, "scene.saveAs",
-                    "{\"path\":\"" + subPath.generic_string() + "\",\"ids\":[\"" + gA.toHex() + "\"]}");
-                SceneStore subSc; std::vector<CanonicalMesh> subMs; subSc.setCanonicalMeshesRef(&subMs);
-                hash::HashDocument doc{}; hash::HashImportResult hir{};
-                const bool subOk = rSave.find("\"ok\":true") != std::string::npos &&
-                                   hash::loadHashFile(subPath, doc) &&
-                                   hash::importHashToScene(doc, subSc, subMs, jobs, hir) &&
-                                   subSc.findByGuid(gA).isValid() && subSc.findByGuid(gB).isValid();
-                std::error_code ec; std::filesystem::remove(subPath, ec);
-                CHECK(subOk, "C-145 subset HASH export preserves AuthorData refs dependency closure");
-
-                // C-142: scene.convert evaluates dirty CAD generators before baking nested Boolean(Unite),
-                // and Boolean_Subtract(Unite(Cube, Sphere), Cylinder) stays watertight across Unite settings.
-                SceneStore cvSc; std::vector<CanonicalMesh> cvMs; cvSc.setCanonicalMeshesRef(&cvMs); cvSc.ensureDefaultMaterial();
-                editor::CommandBus cvBus; editor::registerCanonicalFrameAiCommands(cvBus, cvSc, &cvMs);
-                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"cube\",\"name\":\"C1\",\"params\":{\"size x\":200,\"size y\":200,\"size z\":200}}");
-                const std::string h1 = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
-                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"sphere\",\"name\":\"S1\",\"params\":{\"diameter\":240,\"angle approximation\":30}}");
-                const std::string h2 = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
-                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"cylinder\",\"name\":\"Cy\",\"params\":{\"diameter\":120,\"height\":300,\"angle approximation\":30}}");
-                const std::string h3 = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
-                const EntityId cyId = cvSc.findByGuid(*Guid128::fromHex(h3));
-                const CanonicalMesh cyMesh = cvMs[cvSc.meshIndices()[cvSc.toDense(cyId)]];
-                std::vector<f32> cyPos;
-                cyPos.reserve(cyMesh.positions.size() * 3u);
-                for (const auto& p : cyMesh.positions) { cyPos.push_back(p.x); cyPos.push_back(p.y); cyPos.push_back(p.z); }
-                cad::boolean_kernel::RawPart rpCy{cyPos.data(), static_cast<u32>(cyMesh.positions.size()), cyMesh.indices.data(), static_cast<u32>(cyMesh.indices.size()), nullptr};
-                for (const auto& [uRes, uFast] : std::vector<std::pair<int, bool>>{{12, true}, {16, true}, {24, false}, {32, false}}) {
-                    const std::string uArgs = "{\"type\":\"unite\",\"name\":\"U\",\"inputs\":[\"" + h1 + "\",\"" + h2 +
-                                              "\"],\"params\":{\"resolution\":" + std::to_string(uRes) + ",\"fast\":" + (uFast ? "true" : "false") + "}}";
-                    callU3m(cvBus, cvSc, "scene.create", uArgs);
-                    const EntityId uEnt = cvSc.selectedEntity();
-                    const u32 uMi = cvSc.meshIndices()[cvSc.toDense(uEnt)];
-                    CHECK(uMi < cvMs.size() && !cvMs[uMi].indices.empty(), "C-142 Unite operand built cleanly");
-                    if (uMi < cvMs.size()) {
-                        const CanonicalMesh& uMesh = cvMs[uMi];
-                        std::vector<f32> uPos;
-                        uPos.reserve(uMesh.positions.size() * 3u);
-                        for (const auto& p : uMesh.positions) { uPos.push_back(p.x); uPos.push_back(p.y); uPos.push_back(p.z); }
-                        cad::boolean_kernel::RawPart rpU{uPos.data(), static_cast<u32>(uMesh.positions.size()), uMesh.indices.data(), static_cast<u32>(uMesh.indices.size()), nullptr};
-                        const auto br = cad::boolean_kernel::evaluateBoolean3D(
-                            cad::boolean_kernel::Op::Difference, {&rpU, 1}, {&rpCy, 1}, {}, {}, &jobs);
-                        CHECK(br.ok && br.report.trusted && br.report.watertight &&
-                              br.report.postTransfer.boundaryEdges == 0u && br.report.postTransfer.nonManifoldEdges == 0u,
-                              "C-142 Boolean_Subtract(Unite(Cube, Sphere), Cylinder) stays watertight");
-                    }
-                }
-                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"unite\",\"name\":\"U1\",\"inputs\":[\"" + h1 + "\",\"" + h2 + "\"],\"params\":{\"resolution\":12,\"fast\":true}}");
-                const std::string hU = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
-                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"boolean\",\"name\":\"B1\",\"inputs\":[\"" + hU + "\",\"" + h3 + "\"]}");
-                const std::string hB = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
-                cvSc.markCadDirty();
-                const std::string rConv = callU3m(cvBus, cvSc, "scene.convert", "{\"id\":\"" + hB + "\"}");
-                CHECK(rConv.find("\"ok\":true") != std::string::npos,
-                      "C-142 scene.convert evaluates dirty CAD generators before baking nested Boolean(Unite)");
-
-                // Batch 2: O(1) live & history mesh-slot ownership index parity & lifecycle coverage.
-                {
-                    SceneStore idxSc;
-                    std::vector<CanonicalMesh> idxMs;
-                    idxSc.setCanonicalMeshesRef(&idxMs);
-                    idxSc.ensureDefaultMaterial();
-                    auto pushBox = [&](const char* nm) -> u32 {
-                        CanonicalMesh cm{};
-                        cm.name = nm;
-                        cm.positions = {{-0.5f,-0.5f,-0.5f},{0.5f,-0.5f,-0.5f},{0.5f,0.5f,-0.5f},{-0.5f,0.5f,-0.5f},
-                                        {-0.5f,-0.5f,0.5f},{0.5f,-0.5f,0.5f},{0.5f,0.5f,0.5f},{-0.5f,0.5f,0.5f}};
-                        cm.indices = {0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,2,3,7,2,7,6,0,4,7,0,7,3,1,2,6,1,6,5};
-                        cm.recomputeBounds();
-                        idxMs.push_back(std::move(cm));
-                        return static_cast<u32>(idxMs.size() - 1u);
-                    };
-                    const u32 m0 = pushBox("M0");
-                    const u32 m1 = pushBox("M1");
-                    const u32 m2 = pushBox("M2");
-                    const u32 m3 = pushBox("M3");
-
-                    // Live sharing + destroyEntity
-                    EntityCreateDesc da{}; da.kind = EntityKind::Mesh; da.name = "A"; da.meshIndex = m0; da.localSphere = idxMs[m0].sphere;
-                    EntityCreateDesc db{}; db.kind = EntityKind::Mesh; db.name = "B"; db.meshIndex = m0; db.localSphere = idxMs[m0].sphere;
-                    const EntityId idxA = idxSc.createEntity(da);
-                    const EntityId idxB = idxSc.createEntity(db);
-                    const Guid128 mgA = idxSc.guids()[idxSc.toDense(idxA)];
-                    const Guid128 mgB = idxSc.guids()[idxSc.toDense(idxB)];
-                    CHECK(idxSc.isMeshSlotShared(idxA, m0) && idxSc.isMeshSlotShared(idxB, m0) && idxSc.isMeshSlotReferencedAnywhere(m0),
-                          "meshRef live sharing marks m0 shared");
-                    idxSc.destroyEntity(idxB);
-                    CHECK(!idxSc.isMeshSlotShared(idxA, m0) && idxSc.isMeshSlotReferencedAnywhere(m0),
-                          "meshRef destroyEntity decrements live count");
-
-                    // destroyEntitiesBatch partial + full clear
-                    EntityCreateDesc dc{}; dc.kind = EntityKind::Mesh; dc.name = "C"; dc.meshIndex = m1; dc.localSphere = idxMs[m1].sphere;
-                    EntityCreateDesc dd{}; dd.kind = EntityKind::Mesh; dd.name = "D"; dd.meshIndex = m1; dd.localSphere = idxMs[m1].sphere;
-                    EntityCreateDesc de{}; de.kind = EntityKind::Mesh; de.name = "E"; de.meshIndex = m2; de.localSphere = idxMs[m2].sphere;
-                    const EntityId eC = idxSc.createEntity(dc);
-                    const EntityId eD = idxSc.createEntity(dd);
-                    const EntityId eE = idxSc.createEntity(de);
-                    const Guid128 gC = idxSc.guids()[idxSc.toDense(eC)];
-                    std::array<EntityId, 2> partialDel{eD, eE};
-                    idxSc.destroyEntitiesBatch(partialDel);
-                    CHECK(!idxSc.isMeshSlotShared(eC, m1) && idxSc.isMeshSlotReferencedAnywhere(m1) && !idxSc.isMeshSlotReferencedAnywhere(m2),
-                          "meshRef destroyEntitiesBatch partial updates counts accurately");
-                    std::array<EntityId, 2> fullDel{idxA, eC};
-                    idxSc.destroyEntitiesBatch(fullDel);
-                    CHECK(!idxSc.isMeshSlotReferencedAnywhere(m0) && !idxSc.isMeshSlotReferencedAnywhere(m1),
-                          "meshRef destroyEntitiesBatch full clear zeroes live counts");
-
-                    // HistoryEntityCreateOp late meshIndex capture on Undo + refreshLastCreateUndoSnapshot
-                    EntityCreateDesc lateD{}; lateD.kind = EntityKind::Mesh; lateD.name = "Late";
-                    const EntityId eLate = idxSc.createEntityWithUndo(lateD, "Create Late");
-                    const Guid128 gLate = idxSc.guids()[idxSc.toDense(eLate)];
-                    CHECK(!idxSc.isMeshSlotReferencedInHistory(m0, Guid128{}, false),
-                          "meshRef late create starts without history mesh ref");
-                    idxSc.setMeshIndex(eLate, m0, idxMs[m0].sphere);
-                    idxSc.refreshLastCreateUndoSnapshot(eLate);
-                    CHECK(idxSc.isMeshSlotReferencedInHistory(m0, Guid128{}, false) &&
-                          !idxSc.isMeshSlotReferencedInHistory(m0, gLate, false),
-                          "meshRef refreshLastCreateUndoSnapshot tracks updated snap meshIndex");
-                    CHECK(idxSc.undo() && idxSc.redo(), "meshRef Undo/Redo refreshed create entity");
-
-                    const EntityId eLate2 = idxSc.createEntityWithUndo(lateD, "Create Late 2");
-                    const Guid128 gLate2 = idxSc.guids()[idxSc.toDense(eLate2)];
-                    idxSc.setMeshIndex(eLate2, m1, idxMs[m1].sphere);
-                    CHECK(!idxSc.isMeshSlotReferencedInHistory(m1, Guid128{}, false),
-                          "meshRef unrefreshed m1 not yet in history");
-                    CHECK(idxSc.undo() && idxSc.isMeshSlotReferencedInHistory(m1, Guid128{}, false) &&
-                          !idxSc.isMeshSlotReferencedInHistory(m1, gLate2, false),
-                          "meshRef Undo captures late meshIndex into historyMeshRefs");
-                    CHECK(idxSc.redo(), "meshRef Redo restores late entity");
-
-                    // multiGuids promotion (1 -> 3 GUIDs) and demotion (3 -> 1 -> 0 GUIDs) + MetaMeshBinding + BatchDelete + CustomOp leases
-                    const Guid128 g1 = idxSc.allocateFreshGuid();
-                    const Guid128 g2 = idxSc.allocateFreshGuid();
-                    const Guid128 g3 = idxSc.allocateFreshGuid();
-                    {
-                        HistoryEntry he1{}; he1.label = "G1";
-                        HistoryEntityMetaOp mOp{}; mOp.entityGuid = g1;
-                        MetaMeshBinding b0{}; b0.meshIndex = m2;
-                        MetaMeshBinding b1{}; b1.meshIndex = m2;
-                        mOp.payload = MetaBeforeAfter<MetaMeshBinding>{b0, b1};
-                        he1.ops.push_back(mOp);
-                        idxSc.commitHistory(std::move(he1));
-                        CHECK(idxSc.isMeshSlotReferencedInHistory(m2, g2, false) &&
-                              !idxSc.isMeshSlotReferencedInHistory(m2, g1, false),
-                              "meshRef singleGuid ignores only owner");
-
-                        HistoryEntry he2{}; he2.label = "G23";
-                        HistoryBatchDeleteOp bd{};
-                        CompactMeshDeleteRecord r2{}; r2.guid = g2; r2.meshIndex = m2;
-                        CompactMeshDeleteRecord r3{}; r3.guid = g3; r3.meshIndex = m2;
-                        bd.records = {r2, r3};
-                        he2.ops.push_back(std::move(bd));
-                        idxSc.commitHistory(std::move(he2));
-                        CHECK(idxSc.isMeshSlotReferencedInHistory(m2, g1, false) &&
-                              idxSc.isMeshSlotReferencedInHistory(m2, g2, false) &&
-                              idxSc.isMeshSlotReferencedInHistory(m2, g3, false),
-                              "meshRef multiGuids promotion tracks 3 distinct owners");
-
-                        // Copy-construction isolation
-                        SceneStore copySc = idxSc;
-                        copySc.clearHistory();
-                        CHECK(!copySc.isMeshSlotReferencedInHistory(m2, Guid128{}, true) &&
-                              idxSc.isMeshSlotReferencedInHistory(m2, g1, false),
-                              "meshRef SceneStore copy isolates multiGuids map");
-                    }
-
-                    // CustomOp meshLeases (includeCustomLeases true vs false) + coalesce + atomic commit/rollback
-                    const auto mark = idxSc.undoMark();
-                    {
-                        HistoryEntry c1{}; c1.label = "Lease1";
-                        HistoryCustomOp cop{}; cop.meshLeases.push_back(m3);
-                        c1.ops.push_back(std::move(cop));
-                        idxSc.commitHistory(std::move(c1));
-
-                        HistoryEntry c2{}; c2.label = "Lease2";
-                        HistoryCustomOp cop2{}; cop2.meshLeases.push_back(m3);
-                        c2.ops.push_back(std::move(cop2));
-                        idxSc.commitHistory(std::move(c2));
-                    }
-                    idxSc.coalesceUndoEntriesSince(mark, "Coalesced Leases");
-                    CHECK(idxSc.isMeshSlotReferencedInHistory(m3, Guid128{}, true) &&
-                          !idxSc.isMeshSlotReferencedInHistory(m3, Guid128{}, false),
-                          "meshRef custom lease respected only when includeCustomLeases=true");
-
-                    CHECK(idxSc.beginAtomicBatch(1u), "meshRef beginAtomicBatch for rollback");
-                    {
-                        HistoryEntry a1{}; a1.label = "AtomRb";
-                        HistoryCustomOp aop{};
-                        aop.meshLeases.push_back(m0);
-                        aop.sceneUndoFn = [](SceneStore&) {};
-                        aop.sceneRedoFn = [](SceneStore&) {};
-                        a1.ops.push_back(std::move(aop));
-                        idxSc.commitHistory(std::move(a1));
-                    }
-                    CHECK(idxSc.rollbackAtomicBatch(), "meshRef rollbackAtomicBatch succeeds");
-                    std::vector<u8> refMask;
-                    idxSc.collectReferencedMeshSlots(static_cast<u32>(idxMs.size()), refMask);
-                    CHECK(refMask[m2] == 1u && refMask[m3] == 1u && idxSc.isMeshSlotReferencedAnywhere(m3),
-                          "meshRef collectReferencedMeshSlots agrees with historyMeshRefs");
-
-                    CHECK(idxSc.beginAtomicBatch(1u), "meshRef beginAtomicBatch for commit");
-                    {
-                        HistoryEntry a2{}; a2.label = "AtomCommit";
-                        HistoryEntityDeleteOp dop{}; dop.snap.guid = gC; dop.snap.meshIndex = m3;
-                        a2.ops.push_back(std::move(dop));
-                        idxSc.commitHistory(std::move(a2));
-                    }
-                    CHECK(idxSc.commitAtomicBatch() && idxSc.isMeshSlotReferencedInHistory(m3, mgA, false),
-                          "meshRef commitAtomicBatch retains entity mesh ref");
-
-                    idxSc.clearHistory();
-                    CHECK(!idxSc.isMeshSlotReferencedInHistory(m0, Guid128{}, true) &&
-                          !idxSc.isMeshSlotReferencedInHistory(m2, Guid128{}, true) &&
-                          !idxSc.isMeshSlotReferencedInHistory(m3, Guid128{}, true),
-                          "meshRef clearHistory releases all history refs");
-                    (void)mgB;
-                }
-
-                // U3n Batch 1 regressions: C-148, C-200, C-155, C-190, C-172/173/161, C-149, C-150, C-151, C-201, C-202.
-                {
-                    // C-148: exchangeSelection + saveGroupPayload + rollbackAtomicBatch exact historyBytes (no uint64 underflow)
-                    SceneStore hSc;
-                    const EntityId hgA = hSc.createGroup({}, "LongGroupName_0123456789_0123456789_0123456789");
-                    const EntityId hgB = hSc.createGroup(hgA, "Child");
-                    hSc.setSelection(std::array<EntityId, 2>{hgA, hgB});
-                    CHECK(hSc.ungroup(std::array<EntityId, 1>{hgA}) == 1u && hSc.undo() && hSc.redo() && hSc.undo(),
-                          "C-148 ungroup/undo/redo/undo succeeds");
-                    CHECK(hSc.historyBytes() < (1ull << 40) && hSc.redoDepth() == 1u,
-                          "C-148 exchangeSelection/saveGroupPayload do not underflow historyBytes");
-                    const u64 hb0 = hSc.historyBytes();
-                    CHECK(hSc.beginAtomicBatch(2u) && hSc.createGroup({}, "RollbackTemp").isValid() &&
-                          hSc.rollbackAtomicBatch() && hSc.historyBytes() == hb0 && hSc.redoDepth() == 1u,
-                          "C-148 rollbackAtomicBatch restores exact historyBytes and preserves Redo");
-
-                    // C-200: copyMode reparent rejects Cloner cycle & singular parent without leaking duplicate or wiping Redo
-                    SceneStore rSc;
-                    const EntityId rootGrp = rSc.createGroup({}, "RootGrp");
-                    EntityCreateDesc clD{}; clD.kind = EntityKind::Cloner; clD.name = "Cl"; clD.parent = rootGrp;
-                    const EntityId cl = rSc.createEntity(clD);
-                    const EntityId dstGrp = rSc.createGroup({}, "DstGrp");
-                    ClonerParams cp{}; cp.mode = ClonerMode::Surface; cp.targetGuid = rSc.guids()[rSc.toDense(dstGrp)];
-                    rSc.setClonerParams(cl, cp);
-                    rSc.setNameWithUndo(dstGrp, "DstRenamed");
-                    rSc.undo();
-                    const u32 cntBefore = rSc.count();
-                    const bool cycCopy = rSc.reparentOrReorderRootsWithUndo(std::array<EntityId, 1>{rootGrp}, dstGrp, 0, true);
-                    CHECK(!cycCopy && rSc.count() == cntBefore && rSc.redoDepth() == 1u,
-                          "C-200 copyMode Cloner cycle rejected with no leak or Redo wipe");
-                    rSc.setLocalTransform(dstGrp, Mat4d::scale({0.0, 1.0, 1.0}));
-                    rSc.evaluateHierarchy(jobs);
-                    const EntityId plain = rSc.createGroup({}, "Plain");
-                    rSc.setNameWithUndo(plain, "PlainRenamed");
-                    rSc.undo();
-                    const u32 cntSing = rSc.count();
-                    const bool singCopy = rSc.reparentOrReorderRootsWithUndo(std::array<EntityId, 1>{plain}, dstGrp, 0, true);
-                    CHECK(!singCopy && rSc.count() == cntSing && rSc.redoDepth() == 1u,
-                          "C-200 copyMode singular parent rejected with no leak or Redo wipe");
-
-                    // C-155: NTFS ADS and reserved Windows DOS device names rejected
-                    std::filesystem::path safeOut;
-                    const auto safeBase = std::filesystem::temp_directory_path() / "frame_u3n_safe_path";
-                    std::error_code pEc;
-                    std::filesystem::create_directories(safeBase, pEc);
-                    CHECK(resolveSafeRelativePath(safeBase, "tex/albedo.png", safeOut) &&
-                          !resolveSafeRelativePath(safeBase, "albedo.png:secret", safeOut) &&
-                          !resolveSafeRelativePath(safeBase, "CON", safeOut) &&
-                          !resolveSafeRelativePath(safeBase, "sub/NUL.png", safeOut) &&
-                          !resolveSafeRelativePath(safeBase, "COM1.txt", safeOut) &&
-                          hasUnsafeRelativePathSyntax("dir/lpt9.png", true) &&
-                          hasUnsafeRelativePathSyntax("a.png:ads", true),
-                          "C-155 path validation blocks NTFS ADS and reserved DOS device names");
-                    std::filesystem::remove_all(safeBase, pEc);
-
-                    // C-190: GLB & glTF JSON export never read asset.path from disk
-                    const auto exfilDir = std::filesystem::temp_directory_path() / "frame_u3n_glb_exfil";
-                    std::filesystem::create_directories(exfilDir, pEc);
-                    const auto nonImgPath = exfilDir / "note.txt";
-                    { std::ofstream f(nonImgPath, std::ios::binary); f << "PRIVATE_NON_IMG_TOKEN"; }
-                    SceneStore gSc; std::vector<CanonicalMesh> gMs; gSc.setCanonicalMeshesRef(&gMs); gSc.ensureDefaultMaterial();
-                    gMs.push_back(primitives::makeCube(1.0f));
-                    TextureAssetRecord ta{}; ta.uid = gSc.allocateFreshGuid(); ta.path = nonImgPath.generic_string();
-                    const u32 taIdx = gSc.addTextureAsset(ta);
-                    MaterialRecord gm{}; gm.uid = gSc.allocateFreshGuid(); gm.name = "ExtRef";
-                    gm.mapAssets[kMapColor] = taIdx; gm.mapGuids[kMapColor] = ta.uid;
-                    const u32 gmId = gSc.addMaterial(gm);
-                    EntityCreateDesc gd{}; gd.kind = EntityKind::Mesh; gd.name = "G"; gd.meshIndex = 0u; gd.materialId = gmId; gd.localSphere = gMs[0].sphere;
-                    gSc.createEntity(gd); gSc.evaluateHierarchy(jobs);
-                    std::vector<u8> glbOut, gltfOut;
-                    CHECK(io::exportSceneToGlbBytes(gSc, gMs, glbOut) &&
-                          io::exportSceneToGltfJsonBytes(gSc, gMs, gltfOut) &&
-                          std::string(glbOut.begin(), glbOut.end()).find("PRIVATE_NON_IMG_TOKEN") == std::string::npos &&
-                          std::string(gltfOut.begin(), gltfOut.end()).find("PRIVATE_NON_IMG_TOKEN") == std::string::npos,
-                          "C-190 GLB/glTF export never reads unembedded asset.path from disk");
-                    std::filesystem::remove_all(exfilDir, pEc);
-
-                    // C-172, C-173, C-161: Tag-8 bomb cap, Tag-7 strict UTF-8, Tag-11 alignment, int64 >= 2^56, raw Float32 NaN
-                    {
-                        std::vector<u8> bomb;
-                        auto pushU = [&](u64 n) { do { u8 b = static_cast<u8>(n & 0x7Fu); n >>= 7; if (n) b |= 0x80u; bomb.push_back(b); } while (n); };
-                        bomb.push_back(9u); pushU(4001u);
-                        bomb.push_back(7u); pushU(4096u); bomb.insert(bomb.end(), 4096u, static_cast<u8>('A'));
-                        for (u64 i = 0; i < 4000u; ++i) { bomb.push_back(8u); bomb.push_back(0u); }
-                        hash::FrameValue fvBomb{};
-                        CHECK(!hash::decodeFrameValue(bomb, fvBomb), "C-172 Tag-8 amplification bomb rejected");
-
-                        hash::FrameValue fvBad{};
-                        const std::vector<u8> badUtf8{7u, 3u, 0xFFu, 0xFEu, 0x80u};
-                        const std::vector<u8> badF64{11u, 7u, 5u, 1u, 2u, 3u, 4u, 5u};
-                        const std::vector<u8> okClamped{11u, 8u, 5u, 1u, 2u, 3u, 4u, 5u};
-                        CHECK(!hash::decodeFrameValue(badUtf8, fvBad) &&
-                              !hash::decodeFrameValue(badF64, fvBad) &&
-                              hash::decodeFrameValue(okClamped, fvBad),
-                              "C-173 Tag-7 strict UTF-8 and Tag-11 Float64(kind 7) alignment vs Uint8Clamped(kind 8)");
-
-                        hash::FrameValue fvBig{}; fvBig.kind = hash::FrameValue::Kind::Int; fvBig.intVal = (1LL << 57) + 42LL;
-                        std::vector<u8> encBig;
-                        CHECK(!hash::encodeFrameValue(fvBig, encBig), "C-161 encodeFrameValue rejects Int >= 2^56");
-
-                        std::vector<u8> rawNan(26u + 12u, 0u);
-                        const u16 f32Type = static_cast<u16>(hash::RecordType::Float32);
-                        const u64 f32Len = 12u;
-                        const f32 qnan = std::numeric_limits<f32>::quiet_NaN();
-                        std::memcpy(rawNan.data(), &f32Type, 2u);
-                        Guid128::fromSeed(98765ull).toWireBytes(rawNan.data() + 2u);
-                        std::memcpy(rawNan.data() + 18u, &f32Len, 8u);
-                        std::memcpy(rawNan.data() + 26u, &qnan, 4u);
-                        hash::HashDocument nanDoc{};
-                        CHECK(!hash::decodeHashBytes(rawNan, nanDoc), "C-161 decodeHashBytes rejects unpredicted raw Float32 NaN");
-                    }
-
-                    // C-149, C-150 Part 2, C-151 Part 2, C-201, C-202
-                    {
-                        // C-149: setPlantParamsAndNameWithUndo preserves customized Oak bark & librarySlots across species Undo
-                        SceneStore pSc; std::vector<CanonicalMesh> pMs; pSc.setCanonicalMeshesRef(&pMs); pSc.ensureDefaultMaterial();
-                        EntityCreateDesc pd{}; pd.kind = EntityKind::Plant; pd.name = "Oak";
-                        pd.plantParams.preset = plants::PlantPreset::Oak; pd.plantParams.growth = 0.5; pd.plantParams.density = 0.3;
-                        const EntityId pl = pSc.createEntity(pd);
-                        std::vector<u32> reb;
-                        pSc.evaluateCadGenerators(pMs, reb);
-                        u32 oakBark = kInvalidU32; Guid128 oakBarkUid{};
-                        for (u32 mi = 1u; mi < static_cast<u32>(pSc.materials().size()); ++mi) {
-                            if (pSc.materials()[mi].name.find("Bark") != std::string::npos) {
-                                oakBark = mi; oakBarkUid = pSc.materials()[mi].uid;
-                            }
-                        }
-                        if (oakBark != kInvalidU32) {
-                            MaterialRecord custom = pSc.materials()[oakBark];
-                            custom.h = 215.0; custom.s = 77.0; custom.l = 42.0;
-                            pSc.updateMaterial(oakBark, custom);
-                            plants::PlantParams pine = *pSc.plantParams(pl);
-                            pine.preset = plants::PlantPreset::Pine;
-                            pSc.setPlantParamsAndNameWithUndo(pl, pine, "Pine");
-                            pSc.evaluateCadGenerators(pMs, reb);
-                            CHECK(pSc.undo(), "C-149 Undo species+name switch");
-                            pSc.evaluateCadGenerators(pMs, reb);
-                            const u32 restored = pSc.findMaterialByGuid(oakBarkUid);
-                            CHECK(restored < pSc.materials().size() &&
-                                  pSc.materials()[restored].name.find("Oak") != std::string::npos &&
-                                  std::abs(pSc.materials()[restored].h - 215.0) < 1e-3,
-                                  "C-149 Plant species switch Undo preserves authored Oak Bark material");
-                        }
-
-                        // C-150 Part 2: no-op Car preset preserves Redo
-                        SceneStore cSc; std::vector<CanonicalMesh> cMs; cSc.setCanonicalMeshesRef(&cMs); cSc.ensureDefaultMaterial();
-                        MaterialRecord pMat{}; pMat.uid = cSc.allocateFreshGuid(); pMat.name = "Paint"; pMat.h = 210.0; pMat.s = 70.0; pMat.l = 45.0;
-                        const u32 pId = cSc.addMaterial(pMat);
-                        cMs.push_back(primitives::makeCube(1.0f));
-                        EntityCreateDesc cd{}; cd.kind = EntityKind::StockAsset; cd.name = "Car"; cd.meshIndex = 0u;
-                        cd.stockAssetParams.kind = "car"; cd.stockAssetParams.preset = "blue";
-                        const EntityId car = cSc.createEntity(cd);
-                        MaterialFaceTag ctg{}; ctg.tagUid = cSc.allocateFreshGuid(); ctg.materialId = pId;
-                        cSc.setMaterialTags(car, {ctg});
-                        CHECK(cSc.applyStockCarColorPreset(car, "red", true), "C-150 apply red");
-                        cSc.setNameWithUndo(car, "CarRenamed");
-                        cSc.undo();
-                        CHECK(cSc.redoDepth() == 1u && cSc.applyStockCarColorPreset(car, "red", true) && cSc.redoDepth() == 1u,
-                              "C-150 no-op Car preset preserves pending Redo");
-
-                        // C-151 Part 2: SceneClipboard::paste accounts real authorEnvelopeHeapBytes
-                        SceneStore clSc; std::vector<CanonicalMesh> clMs; clSc.setCanonicalMeshesRef(&clMs); clSc.ensureDefaultMaterial();
-                        clMs.push_back(primitives::makeCube(1.0f));
-                        EntityCreateDesc hd{}; hd.kind = EntityKind::Mesh; hd.name = "Hero"; hd.meshIndex = 0u;
-                        const EntityId hero = clSc.createEntity(hd);
-                        AuthorRecord bigR{}; bigR.id = "44444444444444444444444444444444"; bigR.name = "Big"; bigR.kind = "source";
-                        bigR.payload.assign(256u * 1024u, 'Z');
-                        setFixtureRefs(bigR, {"{\"kind\":\"object\",\"owner\":\"" + clSc.guids()[clSc.toDense(hero)].toHex() + "\"}"});
-                        AuthorRecord heroOut{}; heroOut.id = "44444444444444444444444444444445"; heroOut.name = "Out"; heroOut.kind = "source";
-                        setFixtureRefs(heroOut, {"{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + bigR.id + "\"}"});
-                        clSc.authorData().replace(Guid128{}, bigR);
-                        clSc.authorData().replace(clSc.guids()[clSc.toDense(hero)], heroOut);
-                        clSc.setSelection(std::array<EntityId, 1>{hero});
-                        SceneClipboard clip; clip.copySelected(clSc);
-                        const u64 clHb0 = clSc.historyBytes();
-                        // A typed exchange retains the displaced root only. Paste
-                        // displaces one payload. Undo displaces both live copies.
-                        const auto oneRoot = [&] {
-                            return clSc.historyBytes() >= clHb0 + bigR.payload.size() &&
-                                   clSc.historyBytes() < clHb0 + 2 * bigR.payload.size();
-                        };
-                        CHECK(!clip.paste(clSc, true).empty() && oneRoot(),
-                              "C-151 Paste retains one displaced root without duplicating the live payload");
-                        const u64 pastedBytes = clSc.historyBytes();
-                        CHECK(clSc.undo() && clSc.historyBytes() >= pastedBytes + bigR.payload.size() &&
-                              clSc.historyBytes() >= clHb0 + 2 * bigR.payload.size(),
-                              "C-151 Redo accounts both payloads in the displaced merged root");
-                        CHECK(clSc.redo() && oneRoot(),
-                              "C-151 Redo returns the merged root to the scene and releases its history charge");
-
-                        // C-201: palette compaction removes ghost Default chip
-                        SceneStore mSc; std::vector<CanonicalMesh> mMs; mSc.setCanonicalMeshesRef(&mMs); mSc.ensureDefaultMaterial();
-                        MaterialRecord bM{}; bM.name = "Blue"; const u32 bId = mSc.addMaterialWithUndo(bM);
-                        MaterialRecord rM{}; rM.name = "Red";  const u32 rId = mSc.addMaterialWithUndo(rM);
-                        CanonicalMesh palCube = primitives::makeCube(1.0f);
-                        palCube.materialPalette = {rId};
-                        palCube.triMaterialIds.assign(palCube.indices.size() / 3u, 0u);
-                        palCube.triMaterialIds[0] = 1u;
-                        mMs.push_back(std::move(palCube));
-                        EntityCreateDesc pmD{}; pmD.kind = EntityKind::Mesh; pmD.name = "Pal"; pmD.meshIndex = 0u; pmD.materialId = bId; pmD.localSphere = mMs[0].sphere;
-                        const EntityId pmE = mSc.createEntityWithUndo(pmD, "Pal");
-                        CHECK(mSc.collectEntityMaterialChips(pmE).size() == 2u &&
-                              mSc.removeEntityMaterialTagWithUndo(pmE, 1u) &&
-                              mSc.collectEntityMaterialChips(pmE).size() == 1u &&
-                              mMs[mSc.meshIndices()[mSc.toDense(pmE)]].materialPalette.empty(),
-                              "C-201 removeEntityMaterialTagWithUndo compacts palette without ghost Default chip");
-
-                        // C-202: CurvatureTag cleared on convertMeshEntityToSplinePatchInPlace and restored on Undo
-                        SceneStore kSc; std::vector<CanonicalMesh> kMs; kSc.setCanonicalMeshesRef(&kMs); kSc.ensureDefaultMaterial();
-                        kMs.push_back(primitives::makeCube(1.0f));
-                        EntityCreateDesc kd{}; kd.kind = EntityKind::Mesh; kd.name = "KMesh"; kd.meshIndex = 0u; kd.localSphere = kMs[0].sphere;
-                        const EntityId kE = kSc.createEntity(kd);
-                        CurvatureTag ct{}; ct.retopology = true;
-                        kSc.addCurvatureTag(kE, ct);
-                        SplineCageData cage{};
-                        cage.vertices = {{"v1",{0,0,0}},{"v2",{1,0,0}},{"v3",{1,0,1}},{"v4",{0,0,1}}};
-                        cage.segments = {{"s1",0,1,{},{},"q1"},{"s2",1,2,{},{},"q1"},{"s3",2,3,{},{},"q1"},{"s4",3,0,{},{},"q1"}};
-                        cage.sequences = {{"q1",true,0,{0,1,2,3}}};
-                        CHECK(kSc.convertMeshEntityToSplinePatchInPlace(kE, std::move(cage), kMs, true) &&
-                              kSc.curvatureTags(kE) == nullptr,
-                              "C-202 convertMeshEntityToSplinePatchInPlace clears orphaned CurvatureTag");
-                        CHECK(kSc.undo() && kSc.curvatureTags(kE) != nullptr && kSc.curvatureTags(kE)->size() == 1u,
-                              "C-202 applyConvertedSnapInPlace restores CurvatureTag on Undo");
-                    }
-
-                    // U3n Batch 2 native regressions: C-171, C-168, C-163, SLC1 OOB bridge indices.
-                    {
-                        unite_kernel::V tri[3]{{0,0,0},{1,0,0},{0,1,0}};
-                        u32 lv[1]{0}, st[16]{}; f64 cs = 1.0;
-                        CHECK(unite_kernel::prepare(tri, 1u, lv, st, 0u, &cs) == -2 && cs == 0.0,
-                              "C-171 unite_kernel::prepare rejects resolution=0");
-                        unite_kernel::resize_surface(nullptr, 4u, 6u);
-                        unite_kernel::Surface* us = unite_kernel::begin_surface();
-                        unite_kernel::resize_surface(us, 0x40000000u, 0u);
-                        unite_kernel::end_surface(us);
-
-                        f64 p3[3]{0,1,0}, pr[3]{0,1,0}, v3[3]{0,0,0}, rp[3]{0,1,0}, tp[3]{0,1,0}, im[1]{1.0};
-                        f32 op[3]{}; f64 ke = 0, md = 0;
-                        XpbdStepInputs xi{};
-                        xi.vCount = 1u; xi.dt = 1.0 / 60.0; xi.substeps = 1u;
-                        xi.damping = std::numeric_limits<f64>::quiet_NaN();
-                        xi.pos = p3; xi.prevPos = pr; xi.vel = v3; xi.restPos = rp; xi.targetPos = tp; xi.invMass = im;
-                        xi.outPosF32 = op; xi.outKineticEnergy = &ke; xi.outMaxDisplacement = &md;
-                        stepSplineXpbdAndHandles(xi);
-                        CHECK(std::isfinite(p3[1]) && p3[1] == 1.0 && std::isfinite(v3[1]),
-                              "C-168 stepSplineXpbdAndHandles rejects NaN damping without poisoning state");
-
-                        plants::PlantParams pp{}; pp.preset = plants::PlantPreset::Oak;
-                        pp.heightMm = std::numeric_limits<f64>::quiet_NaN();
-                        CanonicalMesh pm{};
-                        CHECK(!plants::generateProceduralPlant(pp, pm),
-                              "C-163 generateProceduralPlant rejects NaN heightMm");
-
-                        SplineCageData slcCage{};
-                        slcCage.vertices = {{"v1",{0,0,0}},{"v2",{1,0,0}}};
-                        slcCage.segments = {{"s1",0,1,{},{},"q1"}};
-                        spline_line_cut::Options slcOpts{}; slcOpts.hasPlan = true;
-                        slcOpts.plan.points = {{0,0,0}};
-                        slcOpts.plan.bridges = {{0u, 99u, 0u}};
-                        spline_line_cut::Result slcRes{}; std::string slcErr;
-                        CHECK(!spline_line_cut::execute(slcCage, slcOpts, slcRes, &slcErr),
-                              "SLC1 spline_line_cut::execute rejects OOB plan bridge indices");
-                    }
-
-                    // U3n Batch 3A native regressions: C-197..199, C-174..175, C-177, C-180, C-183.
-                    {
-                        const f32 kNanF32 = std::numeric_limits<f32>::quiet_NaN();
-                        const f32 kInfF32 = std::numeric_limits<f32>::infinity();
-                        const f64 kNanF64 = std::numeric_limits<f64>::quiet_NaN();
-
-                        // C-197: 0.1 mm cube slice + disjoint columns / hollow tube cap vertex remap
-                        CanonicalMesh tinyCube = primitives::makeCube(1e-4f, 1e-4f, 1e-4f);
-                        CanonicalMesh tinyOut{};
-                        CHECK(cad::sliceMeshWithPlane(tinyCube, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, true, true, tinyOut) == cad::PlaneSliceResult::Sliced &&
-                                  tinyOut.indices.size() >= 12u,
-                              "C-197 sliceMeshWithPlane preserves 0.1 mm cube triangles");
-
-                        // C-198: retopology non-finite parameter rejection
-                        CanonicalMesh cube1 = primitives::makeCube(1.0f, 1.0f, 1.0f);
-                        CanonicalMesh smoothCopy = cube1;
-                        CHECK(!cad::smoothMeshTaubin(smoothCopy, 1u, kNanF32, -0.47f, true),
-                              "C-198 smoothMeshTaubin rejects NaN lambda");
-                        CanonicalMesh remOut{};
-                        CHECK(!cad::isotropicRemesh(cube1, kNanF32, 2u, true, remOut),
-                              "C-198 isotropicRemesh rejects NaN targetEdgeLength");
-                        cad::RetopoParams qp{};
-                        qp.targetRatio = kNanF32;
-                        CanonicalMesh qemOut{};
-                        CHECK(!cad::retopologizeQem(cube1, qp, qemOut),
-                              "C-198 retopologizeQem rejects NaN targetRatio");
-                        qp.targetRatio = 0.5f; qp.curvatureWeight = kInfF32;
-                        CHECK(!cad::retopologizeQem(cube1, qp, qemOut),
-                              "C-198 retopologizeQem rejects Inf curvatureWeight");
-
-                        // C-199: clearance_kernel NaN guards
-                        const auto triNan = clearance::triangleTriangleDistance(
-                            {kNanF64, 0, 0}, {1, 0, 0}, {0, 0, 0}, {100, 0, 0}, {101, 0, 0}, {100, 0, 0});
-                        CHECK(!triNan.valid, "C-199 triangleTriangleDistance rejects NaN vertex");
-                        clearance::ClearanceMesh cmNan{}; cmNan.id = "A";
-                        cmNan.vertices = {{kNanF64, 0, 0}, {0, 0, 0}, {0, 0, 0}}; cmNan.indices = {0, 1, 2};
-                        clearance::ClearanceMesh cmB{}; cmB.id = "B";
-                        cmB.vertices = {{100, 0, 0}, {101, 0, 0}, {100, 1, 0}}; cmB.indices = {0, 1, 2};
-                        CHECK(!clearance::computeClosestPoints({cmNan}, {cmB}).valid,
-                              "C-199 computeClosestPoints rejects all-NaN mesh");
-                        clearance::ClearanceMesh cmClean{}; cmClean.id = "C";
-                        cmClean.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}; cmClean.indices = {0, 1, 2};
-                        CHECK(!clearance::computeClosestPoints({cmClean}, {cmB}, {kNanF64, 0, 0}).valid,
-                              "C-199 computeClosestPoints rejects NaN shiftA");
-
-                        // C-175: triangulatePolygons2D hole bridge preserves hole cutout area
-                        std::vector<std::vector<Vec2d>> holed = {
-                            {{0, 0}, {100, 0}, {100, 100}, {0, 100}},
-                            {{25, 25}, {75, 25}, {75, 75}, {25, 75}},
-                        };
-                        std::vector<Vec2d> tv; std::vector<u32> tt;
-                        f64 holedArea = 0.0;
-                        const bool triOk = cad::triangulatePolygons2D(holed, tv, tt);
-                        for (size_t i = 0; i + 2 < tt.size(); i += 3) {
-                            holedArea += 0.5 * std::abs(cross2(tv[tt[i + 1]] - tv[tt[i]], tv[tt[i + 2]] - tv[tt[i]]));
-                        }
-                        CHECK(triOk && std::abs(holedArea - 7500.0) < 1e-3,
-                              "C-175 triangulatePolygons2D bridges hole cleanly without overlapping triangles");
-
-                        // C-174: planar Boolean compacts micro-chords instead of breaking contours open
-                        std::vector<std::array<f64, 2>> barA = {{0.0, 0.0}, {100000.0, 0.0}, {100000.0, 10.0}};
-                        for (int k = 0; k <= 40; ++k) {
-                            const f64 ang = static_cast<f64>(k) / 40.0 * (kPiD * 0.5);
-                            barA.push_back({0.0016 * (1.0 - std::sin(ang)), 10.0 - 0.0016 * (1.0 - std::cos(ang))});
-                        }
-                        const auto pbRes = cad::boolean_kernel::evaluatePlanarBoolean(
-                            {barA}, {{{50000.0, -5.0}, {60000.0, -5.0}, {60000.0, 15.0}, {50000.0, 15.0}}},
-                            cad::boolean_kernel::Op::Union, nullptr);
-                        CHECK(pbRes.ok && pbRes.contours.size() == 1u,
-                              "C-174 evaluatePlanarBoolean closes contour across micro-chord arc");
-
-                        // C-183: mesh_edit soft-selection NaN radius & insertVertexOnTriangleOrEdge NaN hit
-                        const auto meTopo = mesh_edit::LogicalMeshTopology::build(cube1);
-                        const u32 seedV[1] = {0u};
-                        const auto sw = mesh_edit::computeSoftSelectionWeights(meTopo, seedV, kNanF32, nullptr);
-                        bool swFin = !sw.empty();
-                        for (f32 w : sw) if (!std::isfinite(w)) swFin = false;
-                        u32 newLv = kInvalidU32;
-                        CanonicalMesh insCube = cube1;
-                        CHECK(swFin && !mesh_edit::insertVertexOnTriangleOrEdge(insCube, 0u, {kNanF32, 0.0f, 0.0f}, false, newLv) &&
-                                  !mesh_edit::insertVertexOnTriangleOrEdge(insCube, 0u, {kNanF32, 0.0f, 0.0f}, true, newLv),
-                              "C-183 mesh_edit guards NaN soft-selection radius and insert hit");
-
-                        // C-177: autoWeldSingleVertex preserves triCellIds & triCurvatureMask
-                        CanonicalMesh wMesh{};
-                        wMesh.positions = {{0, 0, 0}, {1, 0, 0}, {0.5f, 1, 0}, {1.0001f, 0, 0}, {2, 0, 0}, {1.5f, 1, 0}};
-                        wMesh.indices = {0, 1, 2, 3, 4, 5};
-                        wMesh.triCellIds = {7u, 9u};
-                        wMesh.triCurvatureMask = {1u, 2u};
-                        wMesh.recomputeBounds();
-                        const u32 movedAlias[1] = {3u};
-                        const u32 weldedLv = mesh_edit::autoWeldSingleVertex(wMesh, 3u, 0.01f, movedAlias);
-                        CHECK(weldedLv != kInvalidU32 && wMesh.triCellIds.size() == 2u && wMesh.triCurvatureMask.size() == 2u &&
-                                  wMesh.triCellIds[0] == 7u && wMesh.triCellIds[1] == 9u &&
-                                  wMesh.triCurvatureMask[0] == 1u && wMesh.triCurvatureMask[1] == 2u,
-                              "C-177 autoWeldSingleVertex preserves triCellIds and triCurvatureMask");
-
-                        // C-180: convertMeshToQuadSplinePatch rejects NaN mesh vertices
-                        CanonicalMesh nanQuad = cube1;
-                        nanQuad.positions[0].x = kNanF32;
-                        SplineCageData qpCage{}; std::string qpErr;
-                        CHECK(!cad::convertMeshToQuadSplinePatch(nanQuad, {}, qpCage, nullptr, nullptr, &qpErr),
-                              "C-180 convertMeshToQuadSplinePatch rejects NaN vertex positions");
-                    }
-
-                    // U3n Batch 3B native regressions: C-156..160, C-210, C-219..221, C-191, C-182, C-206, C-169..170, C-185..186.
-                    {
-                        const f64 kNan64 = std::numeric_limits<f64>::quiet_NaN();
-                        const f64 kInf64 = std::numeric_limits<f64>::infinity();
-
-                        auto makePolyXZ = [](const std::vector<std::vector<Vec2d>>& loops) {
-                            SplineCageData cg{};
-                            u32 nid = 1u;
-                            for (const auto& pts : loops) {
-                                SplineSequence sq{}; sq.id = "q" + std::to_string(nid++); sq.closed = true;
-                                const u32 bv = static_cast<u32>(cg.vertices.size()); sq.first = bv;
-                                for (const Vec2d& p : pts) cg.vertices.push_back({"v" + std::to_string(nid++), {p.x, 0.0, p.y}});
-                                for (size_t k = 0; k < pts.size(); ++k) {
-                                    sq.segments.push_back(static_cast<u32>(cg.segments.size()));
-                                    cg.segments.push_back({"s" + std::to_string(nid++), bv + static_cast<u32>(k), bv + static_cast<u32>((k + 1u) % pts.size()), {}, {}, sq.id});
-                                }
-                                cg.sequences.push_back(std::move(sq));
-                            }
-                            cg.nextId = nid;
-                            return cg;
-                        };
-
-                        // C-156 / C-210: stock_audit detects enveloped sheet hole
-                        stock_audit::StockSheetInput si{}; si.id = "sh"; si.name = "Sh"; si.edgeAllowanceMm = 2.0; si.checkSheetEdge = true;
-                        si.sheetCage = makePolyXZ({{{0, 0}, {100, 0}, {100, 100}, {0, 100}}, {{45, 45}, {55, 45}, {55, 55}, {45, 55}}});
-                        stock_audit::StockContourInput pc{}; pc.id = "p"; pc.name = "P"; pc.consumerCount = 1u;
-                        pc.cage = makePolyXZ({{{30, 30}, {70, 30}, {70, 70}, {30, 70}}});
-                        si.contours.push_back(std::move(pc));
-                        const auto sr = stock_audit::auditStockSheet(si);
-                        CHECK(sr.ok && !sr.contours.empty() && sr.contours[0].outOfBounds && !sr.clearanceViolations.empty(),
-                              "C-156/C-210 stock_audit flags contour covering interior sheet hole");
-
-                        // C-159 / C-160: belt_routing rejects non-finite inputs and avoids Möbius closure bowtie snap
-                        belt_routing::BeltRouteInput bi{};
-                        bi.hasStartAttachment = true; bi.startAttachment = {kNan64, 0, 0};
-                        bi.hasEndAttachment = true; bi.endAttachment = {100, 0, 0};
-                        CHECK(!belt_routing::solveBeltRoute(bi).ok, "C-159 belt_routing rejects NaN attachment");
-
-                        // C-219: spline_sampling scale-invariant TurnRate (4.5e153 and 1e-13)
-                        auto semi = [](f64 s) -> std::array<Vec3d, 4> {
-                            const f64 k = 0.5522847498307936 * s * 2.0;
-                            return {Vec3d{-s, 0, 0}, Vec3d{-s, k, 0}, Vec3d{s, k, 0}, Vec3d{s, 0, 0}};
-                        };
-                        const auto s1 = semi(1.0), sBig = semi(4.5e153), sSmall = semi(1e-13);
-                        std::vector<spline_sampling::AdaptiveBreak> b1, bBig, bSmall;
-                        CHECK(spline_sampling::adaptiveCubicBreaks(s1.data(), 10.0, b1) &&
-                                  spline_sampling::adaptiveCubicBreaks(sBig.data(), 10.0, bBig) &&
-                                  spline_sampling::adaptiveCubicBreaks(sSmall.data(), 10.0, bSmall) &&
-                                  bBig.size() == b1.size() && bSmall.size() == b1.size(),
-                              "C-219 spline_sampling adaptiveCubicBreaks is scale-invariant across 1e-13..4.5e153");
-
-                        // C-220: spline_generators rejects NaN/+Inf Extrude offset
-                        SplineCageData sqMm = makePolyXZ({{{0, 0}, {10, 0}, {10, 10}, {0, 10}}});
-                        spline_generators::GeneratorParams gp{}; gp.kind = spline_generators::GeneratorKind::Extrude; gp.extrude.offset = kInf64;
-                        spline_generators::GeneratorOutput go{}; std::string gErr;
-                        const std::span<const SplineCageData> sqSpan(&sqMm, 1);
-                        CHECK(!spline_generators::generateSplineCage(gp, sqSpan, go, &gErr),
-                              "C-220 generateSplineCage rejects +Inf Extrude offset");
-
-                        // C-221 / C-186: frame_parametric overflow & spline_edit NaN guards + lround clamp
-                        parametric::ParamSolidDesc huge{}; huge.shape = SplineShapeType::Cube;
-                        huge.sizeX = 1e306; huge.sizeY = 1.0; huge.sizeZ = 1.0; huge.unitScale = 0.001;
-                        SplineCageData hugeCage{};
-                        CHECK(!parametric::generateParamSolidCage(huge, hugeCage),
-                              "C-221 generateParamSolidCage rejects 1e306*1000 overflow");
-                        SplineAuthoringBlob pBlob{}; pBlob.type = SplineShapeType::Polyhedron;
-                        pBlob.params.push_back({"faces", 3.0e9});
-                        const auto pDesc = parametric::paramSplineFromSplineBlob(pBlob, 0.001);
-                        CHECK(pDesc.faces >= 64u && pDesc.faces <= 4096u,
-                              "C-186 paramSplineFromSplineBlob clamps faces without 32-bit lround wrap");
-                        const auto cNan = spline_edit::makeCircleSpline(kNan64, 2);
-                        bool cNanFin = !cNan.vertices.empty();
-                        for (const auto& v : cNan.vertices) if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) cNanFin = false;
-                        CHECK(cNanFin, "C-186 makeCircleSpline(NaN) emits finite vertices");
-
-                        // C-206 / C-182 / C-170 / C-191: syncSplineNextId + duplicate segment validation
-                        SplineCageData staleSq = makePolyXZ({{{0, 0}, {50, 0}, {50, 50}, {0, 50}}});
-                        staleSq.nextId = 1u;
-                        CHECK(syncSplineNextId(staleSq) > 9u,
-                              "C-182/C-206 syncSplineNextId scans existing IDs");
-                        staleSq.segments[1].id = staleSq.segments[0].id;
-                        CHECK(!spline_authoring::validateSpline(staleSq).ok,
-                              "C-191 validateSpline rejects duplicate segment IDs");
-
-                        // C-185: extrudeSplinePatchCells extrudes hole loops
-                        SplineCageData holeCell = makePolyXZ({{{0, 0}, {50, 0}, {50, 50}, {0, 50}}, {{15, 15}, {35, 15}, {35, 35}, {15, 35}}});
-                        SplineCell cell{};
-                        cell.loops.push_back({{0, false}, {1, false}, {2, false}, {3, false}});
-                        cell.loops.push_back({{4, false}, {5, false}, {6, false}, {7, false}});
-                        holeCell.sourceCells.push_back(std::move(cell));
-                        std::vector<u32> newCells; const u32 selC[1] = {0u};
-                        const u32 walls = spline_edit::extrudeSplinePatchCells(holeCell, selC, {0.0, 10.0, 0.0}, newCells);
-                        CHECK(walls == 8u, "C-185 extrudeSplinePatchCells extrudes outer and hole walls");
-                    }
-
-                    // U3n Batch 3C native regressions: C-165, C-152, C-176, C-178, C-181, C-179, C79-04, C-193, C-192.
-                    {
-                        // C-165: MorphTag::evaluatePolygon stays reversible across >44 deg crease split
-                        CanonicalMesh hinge{};
-                        hinge.creaseAngleDeg = 44.0f;
-                        hinge.positions = {{0, 0, 0}, {10, 0, 0}, {5, 0, 5}, {5, 0, -5}};
-                        hinge.indices = {0, 2, 1, 0, 1, 3};
-                        hinge.uvs = {{0, 0.5f}, {1, 0.5f}, {0.5f, 1}, {0.5f, 0}};
-                        hinge.hasAuthoredUv = true;
-                        hinge.computeCreaseNormals(); hinge.recomputeBounds();
-                        MorphTag mt{}; mt.capturePolygonRest(hinge);
-                        MorphPose mp{}; mp.id = "bend"; mp.name = "Bend"; mp.weight = 100.0;
-                        mp.deltas.push_back({2u, Vec3f{0.0f, 5.0f, 0.0f}});
-                        mt.poses.push_back(mp); mt.mode = MorphMode::Solve;
-                        CanonicalMesh bent = hinge;
-                        const bool e100 = mt.evaluatePolygon(bent);
-                        mt.poses[0].weight = 0.0;
-                        const bool e0 = mt.evaluatePolygon(bent);
-                        f32 maxY0 = -1e9f;
-                        for (const auto& p : bent.positions) maxY0 = std::max(maxY0, p.y);
-                        CHECK(e100 && e0 && std::abs(maxY0) < 1e-4f,
-                              "C-165 MorphTag::evaluatePolygon reverses crease-split mesh back to rest");
-
-                        // C-152: adaptPolygonReference remaps same-count reordered vertices
-                        CanonicalMesh box = primitives::makeCube(1.0f, 1.0f, 1.0f);
-                        MorphTag mtR{}; mtR.capturePolygonRest(box);
-                        MorphPose mpR{}; mpR.id = "up"; mpR.name = "Up"; mpR.weight = 100.0;
-                        for (u32 vi = 0; vi < box.positions.size(); ++vi) {
-                            if (box.positions[vi].y > 0.0f) mpR.deltas.push_back({vi, Vec3f{0.0f, 0.5f, 0.0f}});
-                        }
-                        mtR.poses.push_back(mpR);
-                        CanonicalMesh revBox = box;
-                        std::reverse(revBox.positions.begin(), revBox.positions.end());
-                        for (u32& idx : revBox.indices) idx = static_cast<u32>(revBox.positions.size() - 1u - idx);
-                        mtR.adaptPolygonReference(revBox);
-                        mtR.mode = MorphMode::Solve;
-                        CanonicalMesh revEval = revBox;
-                        mtR.evaluatePolygon(revEval);
-                        bool revOk = true;
-                        for (size_t vi = 0; vi < revBox.positions.size(); ++vi) {
-                            const f32 expY = revBox.positions[vi].y > 0.0f ? 1.0f : -0.5f;
-                            if (std::abs(revEval.positions[vi].y - expY) > 1e-3f) revOk = false;
-                        }
-                        CHECK(revOk, "C-152 adaptPolygonReference remaps same-count vertex reorder");
-
-                        // C-178: scene_programs rot.* preserves shear and extrude.bevel syncs start/endBevelSize
-                        SceneStore spSc{};
-                        Mat4d shMat = Mat4d::identity();
-                        shMat.m[4] = 0.5;
-                        EntityCreateDesc shD{}; shD.kind = EntityKind::Group; shD.name = "Sh"; shD.local = shMat;
-                        const EntityId shId = spSc.createEntity(shD);
-                        CHECK(spSc.applySceneControlProperty("Sh", "rot.z", 0.0, false),
-                              "C-178 applySceneControlProperty accepts rot.z");
-                        const Mat4d afterSh = spSc.localFrames()[spSc.toDense(shId)].millimetres();
-                        const Vec3d col0{afterSh.m[0], afterSh.m[1], afterSh.m[2]};
-                        const Vec3d col1{afterSh.m[4], afterSh.m[5], afterSh.m[6]};
-                        CHECK(std::abs(dot(col0, col1) - 0.5) < 1e-4,
-                              "C-178 scene_programs rot.z preserves entity shear");
-
-                        EntityCreateDesc exD{}; exD.kind = EntityKind::Extrude; exD.name = "Ex";
-                        exD.extrudeParams.bevelSize = 0.01; exD.extrudeParams.startBevelSize = 0.01; exD.extrudeParams.endBevelSize = 0.01;
-                        const EntityId exId = spSc.createEntity(exD);
-                        CHECK(spSc.applySceneControlProperty("Ex", "extrude.bevel", 0.05, false),
-                              "C-178 applySceneControlProperty accepts extrude.bevel");
-                        const auto* epAfter = spSc.extrudeParams(exId);
-                        CHECK(epAfter && std::abs(epAfter->startBevelSize - 0.05) < 1e-6 &&
-                                  std::abs(epAfter->endBevelSize - 0.05) < 1e-6,
-                              "C-178 extrude.bevel syncs startBevelSize and endBevelSize");
-
-                        // C-181: failed Unite sets entityError
-                        {
-                            JobSystem uJobs(1);
-                            SceneStore uSc{};
-                            std::vector<CanonicalMesh> uMs;
-                            uSc.setCanonicalMeshesRef(&uMs);
-                            CanonicalMesh bad = primitives::makeCube(1.0f, 1.0f, 1.0f);
-                            bad.positions[0].x = std::numeric_limits<f32>::quiet_NaN();
-                            uMs.push_back(std::move(bad));
-                            EntityCreateDesc ud{}; ud.kind = EntityKind::Unite; ud.name = "UBad"; ud.uniteParams.resolution = 16u; ud.uniteParams.fast = true;
-                            const EntityId uid = uSc.createEntity(ud);
-                            EntityCreateDesc cd{}; cd.kind = EntityKind::Mesh; cd.name = "BadC"; cd.parent = uid; cd.meshIndex = 0u;
-                            uSc.createEntity(cd);
-                            uSc.evaluateHierarchy(uJobs);
-                            std::vector<u32> uReb;
-                            uSc.evaluateCadGenerators(uMs, uReb);
-                            CHECK(uSc.entityError(uid) != nullptr,
-                                  "C-181 failed Unite sets entityError");
-                        }
-
-                        // C-192: SVG/DXF exporters skip hidden ancestor groups
-                        {
-                            JobSystem eJobs(1);
-                            SceneStore hidSc{};
-                            std::vector<CanonicalMesh> hMs;
-                            EntityCreateDesc hg{}; hg.kind = EntityKind::Group; hg.name = "HG"; hg.flags = kEntityEnabled;
-                            const EntityId hgId = hidSc.createEntity(hg);
-                            EntityCreateDesc hs{}; hs.kind = EntityKind::Spline; hs.name = "HS"; hs.parent = hgId;
-                            hs.flags = kEntityVisible | kEntityEnabled;
-                            hs.splineData.cage = spline_edit::makeSquareSpline(0.1, 0.1);
-                            hidSc.createEntity(hs);
-                            hidSc.evaluateHierarchy(eJobs);
-                            std::vector<u8> svgB, dxfB;
-                            CHECK(!io::exportSceneToSvgBytes(hidSc, hMs, svgB, 1000.0) &&
-                                      !io::exportSceneToDxfBytes(hidSc, hMs, dxfB, 1000.0),
-                                  "C-192 SVG and DXF exporters skip splines under hidden ancestor Groups");
-                        }
-
-                        // Batch 3D unit tests: C-166/C-167/C-170/C-184/C-207/C-208/C-209/C-211/C-216/C-217/C-218
-                        {
-                            const f32 kNanF3d = std::numeric_limits<f32>::quiet_NaN();
-                            const f64 kNanD3d = std::numeric_limits<f64>::quiet_NaN();
-
-                            // C-166/C-167: UV NaN guards, 400-tile margin=0.05 pack, welded cubic box
-                            CanonicalMesh uvNanM = primitives::makeCube(1.0f, 1.0f, 1.0f);
-                            uv_tools::UvUnwrapParams uvBadA{}; uvBadA.angleLimitDeg = kNanF3d;
-                            uv_tools::UvUnwrapParams uvBadM{}; uvBadM.islandMargin = kNanF3d;
-                            CHECK(!uv_tools::unwrapUvSmart(uvNanM, uvBadA) && !uv_tools::unwrapUvSmart(uvNanM, uvBadM) &&
-                                  !uv_tools::projectUvBox(uvNanM, kNanF3d),
-                                  "C-166 unwrapUvSmart and projectUvBox reject NaN parameters");
-                            CHECK(uv_tools::unwrapUvSmart(uvNanM) && !uv_tools::packUvIslands(uvNanM, kNanF3d),
-                                  "C-166 packUvIslands rejects NaN margin");
-                            uv_tools::UvTransformParams uvBadTp{}; uvBadTp.offset = {kNanF3d, 0.0f};
-                            const u32 uvSelArr[] = {0u, 1u, 2u};
-                            CHECK(!uv_tools::transformUvSelection(uvNanM, uvSelArr, uvBadTp),
-                                  "C-166 transformUvSelection rejects NaN offset");
-                            CanonicalMesh tile400{};
-                            for (u32 ti = 0; ti < 400u; ++ti) {
-                                const f32 ox = static_cast<f32>(ti % 20u) * 2.0f;
-                                const f32 oy = static_cast<f32>(ti / 20u) * 2.0f;
-                                const u32 bv = static_cast<u32>(tile400.positions.size());
-                                tile400.positions.push_back({ox, oy, 0.0f});
-                                tile400.positions.push_back({ox + 1.0f, oy, 0.0f});
-                                tile400.positions.push_back({ox + 1.0f, oy + 1.0f, 0.0f});
-                                tile400.positions.push_back({ox, oy + 1.0f, 0.0f});
-                                tile400.indices.insert(tile400.indices.end(), {bv, bv + 1u, bv + 2u, bv, bv + 2u, bv + 3u});
-                            }
-                            tile400.computeCreaseNormals();
-                            tile400.recomputeBounds();
-                            uv_tools::UvUnwrapParams tileP{}; tileP.angleLimitDeg = 45.0f; tileP.islandMargin = 0.05f;
-                            CHECK(uv_tools::unwrapUvSmart(tile400, tileP) &&
-                                      uv_tools::computeUvIslands(tile400).size() == 400u,
-                                  "C-167 shelf packer handles 400 islands at margin=0.05");
-                            CanonicalMesh weldCube{};
-                            weldCube.positions = {
-                                {0,0,0},{1,0,0},{1,1,0},{0,1,0},{0,0,1},{1,0,1},{1,1,1},{0,1,1}
-                            };
-                            weldCube.indices = {
-                                0,2,1,0,3,2, 4,5,6,4,6,7, 0,1,5,0,5,4,
-                                2,3,7,2,7,6, 0,4,7,0,7,3, 1,2,6,1,6,5
-                            };
-                            weldCube.computeCreaseNormals();
-                            weldCube.recomputeBounds();
-                            const bool cbOk = uv_tools::applyCubicBoxProjection(weldCube, Mat4d::identity());
-                            const auto cbDiag = uv_tools::computeUvDiagnostics(weldCube);
-                            CHECK(cbOk && cbDiag.degenerateTris == 0u && cbDiag.uvCoverage > 5.5f,
-                                  "C-167 applyCubicBoxProjection splits welded cube corners cleanly");
-
-                            // C-170: bevelCage rejects negative and NaN size
-                            SplineCageData bevSq = spline_edit::makeSquareSpline(0.1, 0.1);
-                            spline_bevel::BevelArgs bevNeg{}; bevNeg.curve = true; bevNeg.size = -0.01;
-                            spline_bevel::BevelArgs bevNan{}; bevNan.curve = true; bevNan.size = kNanD3d;
-                            spline_bevel::BevelResult bevOut{};
-                            CHECK(!spline_bevel::bevelCage(bevSq, bevNeg, bevOut) &&
-                                      !spline_bevel::bevelCage(bevSq, bevNan, bevOut),
-                                  "C-170 bevelCage rejects negative and NaN size");
-
-                            // C-184: ViewportCamera NaN guards
-                            ViewportCamera nc(ViewKind::Perspective);
-                            nc.orbit(kNanD3d, 0.0);
-                            nc.pan(kNanD3d, 0.0, 600.0f);
-                            nc.pan(10.0, 0.0, kNanF3d);
-                            nc.zoom(kNanD3d);
-                            nc.zoomAtCursor(kNanD3d, 400.0f, 300.0f, 800u, 600u);
-                            nc.frameBounds({0.0, 0.0, 0.0}, kNanD3d);
-                            nc.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, kNanD3d);
-                            CHECK(std::isfinite(nc.positionWorld().x) && std::isfinite(nc.distance()) &&
-                                      std::isfinite(nc.yawRad()) && std::isfinite(nc.pitchRad()),
-                                  "C-184 ViewportCamera guards navigation and framing against NaN");
-
-                            // C-216/C-217: Floating-origin spline & UV-projection drag + snap visibility
-                            {
-                                JobSystem gzJobs(1);
-                                SceneStore gzSc{};
-                                std::vector<CanonicalMesh> gzMs;
-                                gzSc.setCanonicalMeshesRef(&gzMs);
-                                EntityCreateDesc sqFar{};
-                                sqFar.name = "SqFar"; sqFar.kind = EntityKind::Spline;
-                                sqFar.local = Mat4d::translation({200000.0, 0.0, 0.0});
-                                sqFar.splineData.cage = spline_edit::makeSquareSpline(0.10, 0.10);
-                                sqFar.localSphere = spline_edit::computeCageSphere(sqFar.splineData.cage);
-                                const EntityId sqFarId = gzSc.createEntity(sqFar);
-                                gzSc.evaluateHierarchy(gzJobs);
-                                spline_edit::SplineSelection farSel;
-                                for (u32 vi = 0; vi < static_cast<u32>(sqFar.splineData.cage.vertices.size()); ++vi) {
-                                    farSel.selectVertex(vi, true, false);
-                                }
-                                ViewportCamera farCam(ViewKind::Perspective);
-                                farCam.setTargetAndAngles({200000.0, 0.0, 0.0}, 0.0, 0.45, 0.9);
-                                Vec2f ps0{}, ps1{};
-                                farCam.projectWorldToScreen({200000.10, 0.0, 0.0}, 1280u, 720u, ps0);
-                                farCam.projectWorldToScreen({200000.075, 0.0, 0.0}, 1280u, 720u, ps1);
-                                editor::TransformGizmo farGz;
-                                const bool spBegan = farGz.beginSplineDrag(gzSc, sqFarId, farSel, farCam, 1280u, 720u, 1.0f, ps0.x, ps0.y, editor::GizmoPart::ScaleX);
-                                if (spBegan) {
-                                    farGz.updateSplineDrag(gzSc, farSel, farCam, 1280u, 720u, ps1.x, ps1.y, false, {}, false, -1.0f, false);
-                                    farGz.endSplineDrag(gzSc, farSel);
-                                }
-                                f64 mnX = 1e300, mxX = -1e300;
-                                if (const auto* sd = gzSc.splineData(sqFarId)) {
-                                    for (const auto& v : sd->cage.vertices) { mnX = std::min(mnX, v.pos.x); mxX = std::max(mxX, v.pos.x); }
-                                }
-                                CHECK(spBegan && (mxX - mnX) < 0.08,
-                                      "C-216 beginSplineDrag scales relative to pivot at 200 km");
-
-                                Mat4d farProj = Mat4d::identity();
-                                const Mat4d farOwnerW = Mat4d::translation({200000.0, 0.0, 0.0});
-                                const bool uvBegan = farGz.beginUvProjectionDrag(farOwnerW, Mat4d::scale({0.1, 0.1, 0.1}), farCam, 1280u, 720u, 1.0f, ps0.x, ps0.y, editor::GizmoPart::ScaleX);
-                                Mat4d uvOutLocal = Mat4d::identity();
-                                if (uvBegan) {
-                                    farGz.updateUvProjectionDrag(farCam, 1280u, 720u, ps1.x, ps1.y, false, uvOutLocal);
-                                    Mat4d bfr{};
-                                    farGz.endUvProjectionDrag(bfr, farProj);
-                                }
-                                CHECK(uvBegan && farProj.m[0] < 0.09,
-                                      "C-216 beginUvProjectionDrag scales relative to pivot at 200 km");
-                            }
-                            {
-                                JobSystem snJobs(1);
-                                SceneStore snSc{};
-                                std::vector<CanonicalMesh> snMs;
-                                snMs.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
-                                snSc.setCanonicalMeshesRef(&snMs);
-                                EntityCreateDesc mvD{}; mvD.name = "Mv"; mvD.kind = EntityKind::Mesh; mvD.meshIndex = 0u; mvD.localSphere = snMs[0].sphere;
-                                const EntityId mvId = snSc.createEntity(mvD);
-                                snSc.selectSingle(mvId);
-                                EntityCreateDesc exD3d{}; exD3d.name = "Ex0"; exD3d.kind = EntityKind::Extrude; exD3d.extrudeParams.depth = 0.0;
-                                const EntityId exId3d = snSc.createEntity(exD3d);
-                                EntityCreateDesc chSp{}; chSp.name = "ExpSp"; chSp.kind = EntityKind::Spline; chSp.parent = exId3d;
-                                const u32 spLv0 = spline_edit::appendSplinePoint(chSp.splineData.cage, Vec3d{5.0, 0.0, 0.0}, kInvalidU32);
-                                spline_edit::appendSplinePoint(chSp.splineData.cage, Vec3d{5.0, 1.0, 0.0}, spLv0);
-                                chSp.localSphere = spline_edit::computeCageSphere(chSp.splineData.cage);
-                                snSc.createEntity(chSp);
-                                snSc.evaluateHierarchy(snJobs);
-                                ViewportCamera snCam(ViewKind::Perspective);
-                                snCam.setTargetAndAngles({2.5, 0.0, 0.0}, 0.0, 0.2, 10.0);
-                                Vec2f po{}, pt{};
-                                snCam.projectWorldToScreen({0.0, 0.0, 0.0}, 1280u, 720u, po);
-                                snCam.projectWorldToScreen({5.0, 0.0, 0.0}, 1280u, 720u, pt);
-                                editor::TransformGizmo snGz;
-                                snGz.setSnapEnabled(true);
-                                const bool snBegan = snGz.beginDrag(snSc, snCam, 1280u, 720u, 1.0f, po.x, po.y, false, snMs, editor::GizmoPart::MoveScreen);
-                                if (snBegan) {
-                                    snGz.updateDrag(snSc, snCam, 1280u, 720u, pt.x, pt.y, false, snMs, -1.0f, false);
-                                }
-                                CHECK(snBegan && snGz.hasActiveSnapTarget() && std::abs(snGz.activeSnapWorld().x - 5.0) < 1e-4,
-                                      "C-217 findSnapVertexWorld snaps to direct child of empty Extrude");
-                                if (snBegan) snGz.cancelDrag(snSc);
-                            }
-
-                            // C-207/C-208/C-209/C-211/C-218: FrameAI contracts
-                            {
-                                JobSystem aiJobs(1);
-                                SceneStore aiSc{};
-                                std::vector<CanonicalMesh> aiMs;
-                                aiSc.setCanonicalMeshesRef(&aiMs);
-                                aiSc.ensureDefaultMaterial();
-                                editor::CommandBus aiBus;
-                                editor::registerCanonicalFrameAiCommands(aiBus, aiSc, &aiMs);
-                                aiMs.push_back(primitives::makeCube(0.2f, 0.2f, 0.2f));
-                                EntityCreateDesc abD{}; abD.name = "AiBox"; abD.kind = EntityKind::Mesh; abD.meshIndex = 0u; abD.localSphere = aiMs[0].sphere;
-                                const EntityId abId = aiSc.createEntity(abD);
-                                const std::string abHex = aiSc.guids()[aiSc.toDense(abId)].toHex();
-                                aiSc.evaluateHierarchy(aiJobs);
-                                const u32 tcAb = static_cast<u32>(aiMs[0].indices.size() / 3u);
-                                std::ostringstream uvBuf; uvBuf << "[";
-                                for (u32 ti = 0; ti < tcAb; ++ti) { if (ti) uvBuf << ","; uvBuf << "2,0,4,0,4,2"; }
-                                uvBuf << "]";
-                                const auto rSetOk = editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"uv.set\",\"args\":{\"id\":\"" + abHex + "\",\"triangles\":" + uvBuf.str() + "}}",
-                                    aiBus, aiSc);
-                                const auto rCellsBad = editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"uv.set\",\"args\":{\"id\":\"" + abHex + "\",\"cells\":[0]}}",
-                                    aiBus, aiSc);
-                                const auto rRotOk = editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"uv.transform\",\"args\":{\"id\":\"" + abHex + "\",\"rotate\":90,\"pivot\":[0,0]}}",
-                                    aiBus, aiSc);
-                                const u32 miRotAb = aiSc.meshIndices()[aiSc.toDense(abId)];
-                                CHECK(rSetOk.find("\"ok\":true") != std::string::npos &&
-                                          rCellsBad.find("\"ok\":false") != std::string::npos &&
-                                          rRotOk.find("\"ok\":true") != std::string::npos &&
-                                          std::abs(aiMs[miRotAb].uvs[0].y - 2.0f) < 1e-3f,
-                                      "C-207 uv.set rejects cells on mesh and uv.transform honors pivot");
-                                aiSc.undo();
-                                const auto rNormOk = editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"uv.transform\",\"args\":{\"id\":\"" + abHex + "\",\"normalize\":true}}",
-                                    aiBus, aiSc);
-                                const u32 miNormAb = aiSc.meshIndices()[aiSc.toDense(abId)];
-                                CHECK(rNormOk.find("\"ok\":true") != std::string::npos && aiMs[miNormAb].uvs[0].x <= 1.001f,
-                                      "C-207 uv.transform honors normalize");
-                                aiSc.undo();
-                                const auto rCompInf = editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + abHex + "\"],\"mode\":\"vertex\",\"components\":[0,1]}}",
-                                    aiBus, aiSc);
-                                const auto rCompSetInf = editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"transform.set\",\"args\":{\"channel\":\"position\",\"axis\":0,\"value\":1e45}}",
-                                    aiBus, aiSc);
-                                CHECK(rCompInf.find("\"ok\":true") != std::string::npos &&
-                                          rCompSetInf.find("\"ok\":false") != std::string::npos,
-                                      "C-208 transform.set rejects Float32 overflow in component mode");
-                                editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + abHex + "\"],\"mode\":\"object\"}}",
-                                    aiBus, aiSc);
-                                editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"view.set\",\"args\":{\"focus\":\"" + abHex + "\"}}",
-                                    aiBus, aiSc);
-                                aiSc.clearSelection();
-                                const auto rRectOk = editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"selection.rectangle\",\"args\":{\"rect\":[0,0,1280,720],\"operation\":\"replace\"}}",
-                                    aiBus, aiSc);
-                                const auto rRectBad = editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"selection.rectangle\",\"args\":{\"rect\":[0,0,1280,720],\"operation\":\"bad\"}}",
-                                    aiBus, aiSc);
-                                CHECK(rRectOk.find("\"ok\":true") != std::string::npos && aiSc.selectedCount() >= 1u &&
-                                          rRectBad.find("\"ok\":false") != std::string::npos,
-                                      "C-209 selection.rectangle selects visible entities and rejects invalid op");
-                                EntityCreateDesc clD3d{}; clD3d.kind = EntityKind::Cloner; clD3d.name = "Cl3d";
-                                const EntityId clId3d = aiSc.createEntity(clD3d);
-                                aiSc.reparentEntity(abId, clId3d);
-                                aiSc.evaluateHierarchy(aiJobs);
-                                const std::string clHex3d = aiSc.guids()[aiSc.toDense(clId3d)].toHex();
-                                const auto rClSet = editor::executeFrameAiJson(
-                                    "{\"op\":\"call\",\"tool\":\"transform.set\",\"args\":{\"ids\":[\"" + clHex3d + "\",\"" + abHex + "\"],\"channel\":\"position\",\"axis\":0,\"value\":500}}",
-                                    aiBus, aiSc);
-                                aiSc.evaluateHierarchy(aiJobs);
-                                CHECK(rClSet.find("\"ok\":true") != std::string::npos &&
-                                          std::abs(aiSc.worldTransforms()[aiSc.toDense(clId3d)].translationVec().x - 0.5) < 1e-6 &&
-                                          std::abs(aiSc.worldTransforms()[aiSc.toDense(abId)].translationVec().x - 0.5) < 1e-6,
-                                      "C-211 transform.set explicitIds moves both Cloner and child");
-                            }
-                        }
-
-                        // Batch 3E-1 unit tests: C-222..C-227, C-232..C-237, C-241..C-246
-                        {
-                            const f64 kNan3e = std::numeric_limits<f64>::quiet_NaN();
-                            const f64 kInf3e = std::numeric_limits<f64>::infinity();
-
-                            // C-234: iterative decodeGltfWeb handles 6000-node chain without stack overflow
-                            {
-                                const char* b64_3e = "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA";
-                                std::ostringstream g3e;
-                                g3e << "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
-                                    << "\"buffers\":[{\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64," << b64_3e << "\"}],"
-                                    << "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],"
-                                    << "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}],"
-                                    << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"nodes\":[";
-                                for (int ni3e = 0; ni3e < 6000; ++ni3e) {
-                                    if (ni3e > 0) g3e << ",";
-                                    if (ni3e + 1 < 6000) g3e << "{\"children\":[" << (ni3e + 1) << "]}";
-                                    else g3e << "{\"mesh\":0}";
-                                }
-                                g3e << "]}";
-                                const std::string gs3e = g3e.str();
-                                io::ParsedGltfScene go3e{};
-                                std::string ge3e;
-                                const bool gOk3e = io::decodeGltfWeb(
-                                    std::span<const u8>(reinterpret_cast<const u8*>(gs3e.data()), gs3e.size()), {}, go3e, &ge3e);
-                                CHECK(gOk3e && go3e.objects.size() == 6000u,
-                                      "C-234 decodeGltfWeb decodes 6000-node chain iteratively");
-                            }
-
-                            // C-235: FastPatch reuse OOB, NaN vertex, and +Inf lodScale rejected
-                            {
-                                fast_patch::FastPatchCageInput fp3e{};
-                                fp3e.approxAngle = 10.0;
-                                fp3e.vertices = {{0,0,0},{1,0,0},{1,1,0},{0,1,0}};
-                                auto addE3e = [&](const char* id3e, u32 a3e, u32 b3e) {
-                                    fast_patch::FastPatchEdgeInput e3e{}; e3e.id = id3e; e3e.a = a3e; e3e.b = b3e;
-                                    const Vec3d d3e = fp3e.vertices[b3e] - fp3e.vertices[a3e];
-                                    e3e.ha = d3e * (1.0 / 3.0); e3e.hb = d3e * (-1.0 / 3.0);
-                                    fp3e.edges.push_back(std::move(e3e));
-                                };
-                                addE3e("s1", 0, 1); addE3e("s2", 1, 2); addE3e("s3", 2, 3); addE3e("s4", 3, 0);
-                                fast_patch::FastPatchCellInput c3e{}; c3e.planar = true;
-                                c3e.loops.push_back({{0, false},{1, false},{2, false},{3, false}});
-                                fp3e.fills.push_back(std::move(c3e));
-                                fast_patch::FastPatchReuseInput ru3e{};
-                                ru3e.oldEdgeSubdivs = {4u, 4u, 4u, 4u};
-                                ru3e.oldEdgeVertOffset = {500000000u, 7u, 10u, 13u};
-                                ru3e.oldParameters = {0.25, 0.5, 0.75};
-                                fast_patch::FastPatchCompileOptions fo3e{}; fo3e.mode = fast_patch::FastPatchMode::Cad; fo3e.reuse = &ru3e;
-                                fast_patch::FastPatchTopologyResult fr3e{};
-                                const bool oobRej3e = !fast_patch::compileFastPatchTopology(fp3e, fo3e, fr3e);
-                                fast_patch::FastPatchCompileOptions fi3e{}; fi3e.lodScale = kInf3e;
-                                const bool infRej3e = !fast_patch::compileFastPatchTopology(fp3e, fi3e, fr3e);
-                                fp3e.vertices[0].x = kNan3e;
-                                fast_patch::FastPatchCompileOptions fn3e{};
-                                const bool nanRej3e = !fast_patch::compileFastPatchTopology(fp3e, fn3e, fr3e);
-                                CHECK(oobRej3e && infRej3e && nanRej3e,
-                                      "C-235 compileFastPatchTopology rejects reuse OOB, Inf lodScale, and NaN vertices");
-                            }
-
-                            // C-232/C-233: SVG <use> bomb & DXF empty-block bomb terminate fast
-                            {
-                                std::ostringstream svg3e;
-                                svg3e << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><defs><g id=\"g0\"/>";
-                                for (int lv3e = 1; lv3e <= 20; ++lv3e) {
-                                    svg3e << "<g id=\"g" << lv3e << "\">";
-                                    for (int f3e = 0; f3e < 4; ++f3e) svg3e << "<use href=\"#g" << (lv3e - 1) << "\"/>";
-                                    svg3e << "</g>";
-                                }
-                                svg3e << "</defs><use href=\"#g20\"/><path d=\"M 0 0 L 10 0 L 10 10 Z\"/></svg>";
-                                const std::string ss3e = svg3e.str();
-                                io::ParsedSvgScene so3e{}; io::SvgDecodeOptions sop3e{}; sop3e.strictNamespace = false; sop3e.preserveGroups = false;
-                                const f64 svgT0 = Clock::nowMs();
-                                (void)io::decodeSvgWeb(std::span<const u8>(reinterpret_cast<const u8*>(ss3e.data()), ss3e.size()), "b.svg", so3e, nullptr, sop3e);
-                                CHECK((Clock::nowMs() - svgT0) < 500.0,
-                                      "C-232 decodeSvgWeb caps exponential <use> DAG visits");
-
-                                const std::string dxf3e =
-                                    "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n8\n0\n2\nE\n70\n0\n10\n0\n20\n0\n30\n0\n0\nENDBLK\n"
-                                    "0\nBLOCK\n8\n0\n2\nB\n70\n0\n10\n0\n20\n0\n30\n0\n"
-                                    "0\nINSERT\n8\n0\n2\nE\n10\n0\n20\n0\n30\n0\n70\n1000\n71\n100\n0\nENDBLK\n0\nENDSEC\n"
-                                    "0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nB\n10\n0\n20\n0\n30\n0\n70\n1000\n71\n100\n0\nENDSEC\n0\nEOF\n";
-                                io::ParsedDxfScene do3e{};
-                                CHECK(!io::parseDxfWeb(std::span<const u8>(reinterpret_cast<const u8*>(dxf3e.data()), dxf3e.size()), do3e),
-                                      "C-233 parseDxfWeb aborts empty-block INSERT bomb");
-                            }
-
-                            // C-237: morph_math NaN guards
-                            {
-                                morph_math::MorphModel mm3e{};
-                                mm3e.reference.vertices = {{"v0", {0,0,0}}, {"v1", {10,0,0}}};
-                                morph_math::MorphChannel mc3e{}; mc3e.id = "m0"; mc3e.minVal = 0.0; mc3e.maxVal = 1.0;
-                                mc3e.directDeltas = true; mc3e.deltas = {{"v0", {10,0,0}}};
-                                mm3e.morphs.push_back(mc3e);
-                                const std::vector<f64> nw3e = {kNan3e};
-                                const auto ev3e = morph_math::evaluateModel(mm3e, nw3e);
-                                const std::vector<morph_math::InverseTarget> tg3e = {{"v0", {5,0,0}, 1.0}};
-                                morph_math::InverseOptions io3e{}; io3e.damping = kNan3e;
-                                const auto ir3e = morph_math::solveInverse(mm3e, tg3e, io3e);
-                                const std::vector<morph_math::InverseTarget> nt3e = {{"v0", {kNan3e,0,0}, 1.0}};
-                                const auto nr3e = morph_math::solveInverse(mm3e, nt3e, {});
-                                CHECK(!ev3e.pts.empty() && std::isfinite(ev3e.pts[0].x) &&
-                                          ir3e.converged && std::abs(ir3e.values[0] - 0.5) < 1e-2 &&
-                                          std::isfinite(nr3e.error),
-                                      "C-237 morph_math guards NaN weight, damping, and target");
-                            }
-
-                            // C-222/C-223: CAD generators NaN reject & 0.4 mm micro Lathe/Sweep
-                            {
-                                SplineCageData tr3e{};
-                                tr3e.vertices = {{"v1",{0.0002,0,0}},{"v2",{0.0006,0,0}},{"v3",{0.0006,0.0004,0}},{"v4",{0.0002,0.0004,0}}};
-                                tr3e.segments = {{"s1",0,1,{},{},"q1"},{"s2",1,2,{},{},"q1"},{"s3",2,3,{},{},"q1"},{"s4",3,0,{},{},"q1"}};
-                                tr3e.sequences = {{"q1",true,0,{0,1,2,3}}};
-                                SplineCageData tp3e{};
-                                tp3e.vertices = {{"v1",{0,0,0}},{"v2",{0,0,0.00015}}};
-                                tp3e.segments = {{"s1",0,1,{},{},"q1"}};
-                                tp3e.sequences = {{"q1",false,0,{0}}};
-                                cad::ExtrudeParams ep3e{}; ep3e.depth = kNan3e;
-                                cad::LatheParams lp3e{}; lp3e.segments = 16u; lp3e.angleDeg = 360.0;
-                                cad::LatheParams lpn3e{}; lpn3e.angleDeg = kNan3e;
-                                cad::SweepParams sp3e{}; sp3e.pathSubdiv = 8u; sp3e.profileSubdiv = 4u;
-                                cad::SweepParams spn3e{}; spn3e.twistDeg = kNan3e;
-                                CanonicalMesh em3e, lm3e, sm3e;
-                                CHECK(!cad::generateExtrude(tr3e, ep3e, em3e) &&
-                                          !cad::generateLathe(tr3e, lpn3e, lm3e) &&
-                                          !cad::generateSweep(tr3e, tp3e, spn3e, sm3e) &&
-                                          cad::generateLathe(tr3e, lp3e, lm3e) && lm3e.indices.size() >= 30u &&
-                                          cad::generateSweep(tr3e, tp3e, sp3e, sm3e) && sm3e.indices.size() >= 30u,
-                                      "C-222/C-223 CAD generators reject NaN and preserve 0.4 mm micro Lathe/Sweep");
-                            }
-
-                            // C-226/C-242/C-243/C-244/C-245/C-246
-                            {
-                                JobSystem exJobs3e(1);
-                                SceneStore exSc3e{};
-                                std::vector<CanonicalMesh> exMs3e;
-                                exMs3e.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
-                                exSc3e.setCanonicalMeshesRef(&exMs3e);
-                                exSc3e.ensureDefaultMaterial();
-                                TextureAssetRecord tx3e{}; tx3e.uid = exSc3e.allocateFreshGuid();
-                                tx3e.path = "a.png\nnewmtl Evil\nKd 1 0 0";
-                                const u32 ti3e = exSc3e.addTextureAsset(tx3e);
-                                MaterialRecord mr3e{}; mr3e.uid = exSc3e.allocateFreshGuid(); mr3e.name = "M"; mr3e.mapAssets[kMapColor] = ti3e;
-                                const u32 mi3e = exSc3e.addMaterial(mr3e);
-                                EntityCreateDesc ed3e{}; ed3e.name = "B"; ed3e.kind = EntityKind::Mesh; ed3e.meshIndex = 0u; ed3e.materialId = mi3e;
-                                ed3e.localSphere = exMs3e[0].sphere;
-                                exSc3e.createEntity(ed3e);
-                                exSc3e.evaluateHierarchy(exJobs3e);
-                                std::string o3e, mtl3e;
-                                CHECK(io::exportSceneToObjText(exSc3e, exMs3e, o3e, &mtl3e, "s.mtl", 1000.0) &&
-                                          mtl3e.find("\nnewmtl Evil") == std::string::npos,
-                                      "C-226 OBJ/MTL export strips newline directive injection");
-
-                                exSc3e.setLocalTransform(exSc3e.entityIds()[0], Mat4d::translation({1e36, 0.0, 0.0}));
-                                exSc3e.evaluateHierarchy(exJobs3e);
-                                std::vector<u8> sb3e, pb3e, gb3e;
-                                CHECK(!io::exportSceneToStlBytes(exSc3e, exMs3e, sb3e, 1000.0) &&
-                                          !io::exportSceneToPlyBytes(exSc3e, exMs3e, pb3e, true, 1000.0) &&
-                                          !io::exportSceneTo3mfBytes(exSc3e, exMs3e, sb3e, 1000.0) &&
-                                          !io::exportSceneToGlbBytes(exSc3e, exMs3e, gb3e),
-                                      "C-242 exporters reject coordinates overflowing Float32");
-
-                                SplineCageData pc3e = makeTestCurvedCubeCage(1.0f, 0.2f);
-                                SplinePatchOptions po3e{}; po3e.mode = SplinePatchMode::Organic; po3e.subdiv = 4u;
-                                CanonicalMesh pm3e{};
-                                RmfRibbonPlan full3e;
-                                po3e.coordScale = 1000.0;
-                                CHECK(buildRmfRibbonPlan(pc3e, po3e, full3e), "C-243 prepare Organic topology");
-                                pm3e.indices = full3e.indices;
-                                pm3e.positions.resize(full3e.aliasCount);
-                                pm3e.vertexEdgeFlags = full3e.aliasEdgeFlags;
-                                pm3e.triCurvatureMask.assign(pm3e.indices.size() / 3u, 1u);
-                                const auto masks3e = pm3e.triCurvatureMask;
-                                const u32 ch3e[1] = {0u};
-                                RmfRibbonDrag drag3e;
-                                const bool started3e = drag3e.begin(pc3e, ch3e, Mat4d::identity(), po3e, pm3e);
-                                pc3e.vertices[0].pos.x -= 0.1;
-                                CHECK(started3e && drag3e.update(pc3e) && pm3e.triCurvatureMask == masks3e &&
-                                      pm3e.indices == full3e.indices && drag3e.plan.cellCount == 3u,
-                                      "C-243 incident jobs keep triangle order and curvature masks");
-
-                                SceneStore vSc3e{};
-                                std::vector<CanonicalMesh> vMs3e;
-                                editor::CommandBus vBus3e;
-                                editor::registerCoreSceneCommands(vBus3e, vSc3e, nullptr, &vMs3e);
-                                CHECK(!vBus3e.dispatch("view.set", {{"focus", std::string("deadbeefdeadbeefdeadbeefdeadbeef")}}).ok &&
-                                          !vBus3e.dispatch("animation.seek", {{"frame", i64(1000000000LL)}}).ok,
-                                      "C-245/C-246 view.set rejects missing focus and animation.seek bounds frame");
-                            }
-
-                            // C-236: STEP unitVec(1e200,0,0) and full-precision 1e13 mm quad
-                            {
-                                auto buildStep3e = [](const char* dirX3e, const char* x0_3e, const char* x1_3e) {
-                                    std::ostringstream st3e;
-                                    st3e << "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\n"
-                                         << "FILE_NAME('t.stp','2026-01-01T00:00:00',('a'),('b'),'c','d','e');\n"
-                                         << "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
-                                         << "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
-                                         << "#100=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));\n"
-                                         << "#2=CARTESIAN_POINT('',(" << x0_3e << ",0.0,0.0));\n"
-                                         << "#3=CARTESIAN_POINT('',(" << x1_3e << ",0.0,0.0));\n"
-                                         << "#4=CARTESIAN_POINT('',(" << x1_3e << ",10.0,0.0));\n"
-                                         << "#5=CARTESIAN_POINT('',(" << x0_3e << ",10.0,0.0));\n"
-                                         << "#6=VERTEX_POINT('',#2);\n#7=VERTEX_POINT('',#3);\n"
-                                         << "#8=VERTEX_POINT('',#4);\n#9=VERTEX_POINT('',#5);\n"
-                                         << "#10=DIRECTION('',(" << dirX3e << ",0.0,0.0));\n"
-                                         << "#11=DIRECTION('',(0.0,1.0,0.0));\n#12=DIRECTION('',(-1.0,0.0,0.0));\n"
-                                         << "#13=DIRECTION('',(0.0,-1.0,0.0));\n#14=DIRECTION('',(0.0,0.0,1.0));\n"
-                                         << "#15=VECTOR('',#10,1.0);\n#16=VECTOR('',#11,1.0);\n"
-                                         << "#17=VECTOR('',#12,1.0);\n#18=VECTOR('',#13,1.0);\n"
-                                         << "#19=LINE('',#2,#15);\n#20=LINE('',#3,#16);\n"
-                                         << "#21=LINE('',#4,#17);\n#22=LINE('',#5,#18);\n"
-                                         << "#23=EDGE_CURVE('',#6,#7,#19,.T.);\n#24=EDGE_CURVE('',#7,#8,#20,.T.);\n"
-                                         << "#25=EDGE_CURVE('',#8,#9,#21,.T.);\n#26=EDGE_CURVE('',#9,#6,#22,.T.);\n"
-                                         << "#27=ORIENTED_EDGE('',*,*,#23,.T.);\n#28=ORIENTED_EDGE('',*,*,#24,.T.);\n"
-                                         << "#29=ORIENTED_EDGE('',*,*,#25,.T.);\n#30=ORIENTED_EDGE('',*,*,#26,.T.);\n"
-                                         << "#31=EDGE_LOOP('',(#27,#28,#29,#30));\n#32=FACE_OUTER_BOUND('',#31,.T.);\n"
-                                         << "#33=AXIS2_PLACEMENT_3D('',#2,#14,#10);\n#34=PLANE('',#33);\n"
-                                         << "#35=ADVANCED_FACE('',(#32),#34,.T.);\n#36=OPEN_SHELL('',(#35));\n"
-                                         << "#37=SHELL_BASED_SURFACE_MODEL('S',(#36));\nENDSEC;\nEND-ISO-10303-21;\n";
-                                    return st3e.str();
-                                };
-                                const std::string sd3e = buildStep3e("1.0E200", "0.0", "10.0");
-                                const std::string sb3e = buildStep3e("1.0", "10000000000000.0", "10000000000010.0");
-                                io::ParsedStepScene soDir3e{}, soBig3e{};
-                                std::string seDir3e, seBig3e;
-                                const bool okDir3e = io::parseStepWeb(
-                                    std::span<const u8>(reinterpret_cast<const u8*>(sd3e.data()), sd3e.size()), soDir3e, &seDir3e);
-                                const bool okBig3e = io::parseStepWeb(
-                                    std::span<const u8>(reinterpret_cast<const u8*>(sb3e.data()), sb3e.size()), soBig3e, &seBig3e);
-                                bool finBig3e = okBig3e && !soBig3e.parts.empty() && soBig3e.parts[0].indices.size() == 6u;
-                                if (finBig3e) {
-                                    for (f32 bv3e : soBig3e.parts[0].vertices) if (!std::isfinite(bv3e)) { finBig3e = false; break; }
-                                }
-                                CHECK(okDir3e && !soDir3e.parts.empty() && soDir3e.parts[0].indices.size() == 6u && finBig3e,
-                                      "C-236 parseStepWeb handles DIRECTION(1e200,0,0) and full-precision 1e13 mm quad");
-                            }
-
-                            // Batch 3E-3 unit tests: C-247..C-257
-                            {
-                                // C-247: PLA COW + Undo keeps lineage and deforms restored ancestor without mutating sibling
-                                {
-                                    SceneStore scPla;
-                                    std::vector<CanonicalMesh> msPla;
-                                    scPla.setCanonicalMeshesRef(&msPla);
-                                    scPla.ensureDefaultMaterial();
-                                    MaterialRecord redPla{}; redPla.name = "RedPla";
-                                    scPla.addMaterial(redPla);
-                                    CanonicalMesh cubePla = primitives::makeCube(1.0f, 1.0f, 1.0f);
-                                    msPla.push_back(cubePla);
-                                    EntityCreateDesc dPlaA{}; dPlaA.name = "PlaA"; dPlaA.kind = EntityKind::Mesh; dPlaA.meshIndex = 0u; dPlaA.localSphere = cubePla.sphere;
-                                    EntityCreateDesc dPlaB{}; dPlaB.name = "PlaB"; dPlaB.kind = EntityKind::Mesh; dPlaB.meshIndex = 0u; dPlaB.localSphere = cubePla.sphere;
-                                    const EntityId ePlaA = scPla.createEntity(dPlaA);
-                                    const EntityId ePlaB = scPla.createEntity(dPlaB);
-                                    const Guid128 gPlaA = scPla.guids()[scPla.toDense(ePlaA)];
-                                    scPla.clearHistory();
-                                    std::vector<Vec3f> p0Pla = cubePla.positions, p10Pla = cubePla.positions;
-                                    for (auto& pt : p10Pla) pt.x += 50.0f;
-                                    scPla.animation().setPointDeformKey(gPlaA, false, 0.0, p0Pla, InterpMode::Linear);
-                                    scPla.animation().setPointDeformKey(gPlaA, false, 10.0, p10Pla, InterpMode::Linear);
-                                    editor::CommandBus busPla;
-                                    editor::registerCoreSceneCommands(busPla, scPla, nullptr, &msPla);
-                                    const bool matOkPla = busPla.dispatch("material.assign", {
-                                        {"id", ePlaA}, {"material", std::string("RedPla")}, {"faces", std::string("[0]")}
-                                    }).ok;
-                                    std::vector<u32> rebPla;
-                                    const bool ev1Pla = scPla.animation().evaluatePointDeforms(scPla, msPla, 5.0, &rebPla);
-                                    const bool undoPla = scPla.undo();
-                                    const bool ev2Pla = scPla.animation().evaluatePointDeforms(scPla, msPla, 10.0, &rebPla);
-                                    f32 maxXPlaA = -1e9f, maxXPlaB = -1e9f;
-                                    for (const auto& pt : msPla[scPla.meshIndices()[scPla.toDense(ePlaA)]].positions) maxXPlaA = std::max(maxXPlaA, pt.x);
-                                    for (const auto& pt : msPla[scPla.meshIndices()[scPla.toDense(ePlaB)]].positions) maxXPlaB = std::max(maxXPlaB, pt.x);
-                                    CHECK(matOkPla && ev1Pla && undoPla && ev2Pla && maxXPlaA > 49.0f && maxXPlaB < 1.0f,
-                                          "C-247 PLA rebinds across COW + Undo without mutating sibling");
-                                }
-
-                                // C-248: SurfaceBuilder rejects empty knots, clamps approxAngle 3e9, rejects f32 +Inf
-                                {
-                                    std::vector<surface_builder::CubicEdge> edgesSb(4);
-                                    edgesSb[0].cp = {{{0,0,0}, {0.33,0,0}, {0.66,0,0}, {1,0,0}}};
-                                    edgesSb[1].cp = {{{1,0,0}, {1,0.33,0}, {1,0.66,0}, {1,1,0.2}}};
-                                    edgesSb[2].cp = {{{1,1,0.2}, {0.66,1,0.1}, {0.33,1,0.05}, {0,1,0}}};
-                                    edgesSb[3].cp = {{{0,1,0}, {0,0.66,0}, {0,0.33,0}, {0,0,0}}};
-                                    edgesSb[0].pieces.push_back(edgesSb[0].cp);
-                                    surface_builder::SurfacePatch spSb{};
-                                    std::string errSb;
-                                    CHECK(!surface_builder::SurfacePatch::make(edgesSb, {}, spSb, &errSb),
-                                          "C-248 SurfacePatch::make rejects piecewise edge with empty knots");
-                                    SplineCageData cage180{}, cageHuge{}, cageFar{};
-                                    cage180.version = cageHuge.version = cageFar.version = 1u;
-                                    cage180.nextId = cageHuge.nextId = cageFar.nextId = 20u;
-                                    cage180.approxAngle = 180.0; cageHuge.approxAngle = 3e9; cageFar.approxAngle = 15.0;
-                                    auto fillCurved = [](SplineCageData& c, f64 sc, f64 ox) {
-                                        c.vertices = {{"v1",{ox,0,0}},{"v2",{ox+sc,0,0}},{"v3",{ox+sc,sc,0.25*sc}},{"v4",{ox,sc,0}}};
-                                        const f64 h = 0.3 * sc;
-                                        c.segments = {{"s1",0,1,{h,0,0.1*sc},{-h,0,0.1*sc}},{"s2",1,2,{0,h,0.1*sc},{0,-h,0.05*sc}},
-                                                      {"s3",2,3,{-h,0,0.05*sc},{h,0,0.1*sc}},{"s4",3,0,{0,-h,0.1*sc},{0,h,0.1*sc}}};
-                                        SplineCell cell{}; cell.gridKind = 1u;
-                                        cell.loops.push_back({{0,false},{1,false},{2,false},{3,false}});
-                                        c.sourceCells.push_back(std::move(cell));
-                                    };
-                                    fillCurved(cage180, 1.0, 0.0); fillCurved(cageHuge, 1.0, 0.0); fillCurved(cageFar, 1e38, 1e39);
-                                    surface_builder::BuiltSplineSurface sf180{}, sfHuge{}, sfFar{};
-                                    const bool ok180Sb = surface_builder::buildSplineSurfaceFull(cage180, 0, nullptr, nullptr, sf180, &errSb);
-                                    const bool okHugeSb = surface_builder::buildSplineSurfaceFull(cageHuge, 0, nullptr, nullptr, sfHuge, &errSb);
-                                    const bool okFarSb = surface_builder::buildSplineSurfaceFull(cageFar, 15, nullptr, nullptr, sfFar, &errSb);
-                                    CHECK(ok180Sb && okHugeSb && sfHuge.triangles <= sf180.triangles * 2u && !okFarSb,
-                                          "C-248 buildSplineSurfaceFull clamps 3e9 approxAngle and rejects 1e39 f32 overflow");
-                                }
-
-                                // C-251: boolean_kernel OOB deser/PSLG reject + 1 mm cube at 10 km preserves 12 tris
-                                {
-                                    CanonicalMesh c1mm = primitives::makeCube(0.001f, 0.001f, 0.001f);
-                                    std::vector<f64> p10k;
-                                    for (const auto& pt : c1mm.positions) {
-                                        p10k.push_back(static_cast<f64>(pt.x) + 10000.0);
-                                        p10k.push_back(static_cast<f64>(pt.y));
-                                        p10k.push_back(static_cast<f64>(pt.z));
-                                    }
-                                    cad::boolean_kernel::PreparedMesh pm10k{}, pmBad{};
-                                    const bool ok10k = cad::boolean_kernel::prepareMeshFlatD(
-                                        p10k.data(), static_cast<u32>(c1mm.positions.size()),
-                                        c1mm.indices.data(), static_cast<u32>(c1mm.indices.size()), nullptr, pm10k);
-                                    std::vector<u8> serBad = cad::boolean_kernel::serializePreparedMesh(pm10k);
-                                    const size_t triEOff = 16u + sizeof(cad::boolean_kernel::PreparedStats) +
-                                                           pm10k.pos.size() * sizeof(f64) + pm10k.triV.size() * sizeof(u32);
-                                    const u32 badE = 999999u;
-                                    std::memcpy(serBad.data() + triEOff, &badE, sizeof(u32));
-                                    const auto pslgBad = cad::boolean_kernel::triangulatePSLGCore(
-                                        std::vector<f64>{0,0, 1,0, 1,1, 0,1}, std::vector<u32>{0,1,2,99}, {});
-                                    CHECK(ok10k && pm10k.faceCount == 12u &&
-                                          !cad::boolean_kernel::deserializePreparedMesh(serBad, pmBad) && !pslgBad.ok,
-                                          "C-251 boolean_kernel rejects OOB deser/PSLG and preserves 1 mm cube at 10 km");
-                                }
-
-                                // C-253/C-254/C-257a: Lathe OOB, ExtrusionPlan NaN/1e39, SVG/DXF/STEP 1e306, source_accuracy OOB
-                                {
-                                    SplineCageData badLathe{};
-                                    badLathe.version = 1u; badLathe.nextId = 10u;
-                                    badLathe.vertices = {{"v1",{10,0,0}},{"v2",{10,10,0}}};
-                                    badLathe.segments = {{"s1",999999u,1u,{},{}}};
-                                    spline_generators::GeneratorParams gpL{};
-                                    gpL.kind = spline_generators::GeneratorKind::Lathe; gpL.lathe.angleDeg = 360.0;
-                                    spline_generators::GeneratorOutput outL{};
-                                    spline_generators::ExtrusionPlan exPlan{};
-                                    exPlan.positions = {0,0,0, 10,0,0, 10,0,10, 0,0,10};
-                                    exPlan.isCornerVertex = {1,1,1,1}; exPlan.isHardCornerVertex = {1,1,1,1};
-                                    exPlan.indices = {0,1,2, 0,2,3}; exPlan.walls = {0,1, 1,2, 2,3, 3,0};
-                                    exPlan.normal = {0,1,0};
-                                    spline_generators::DirectExtrusionSurface dsNan{}, dsHuge{};
-                                    CHECK(!spline_generators::generateSplineCage(gpL, std::span<const SplineCageData>(&badLathe, 1u), outL) &&
-                                          !spline_generators::buildExtrusionSurfaceFromPlan(exPlan, std::numeric_limits<f64>::quiet_NaN(), true, true, false, dsNan) &&
-                                          !spline_generators::buildExtrusionSurfaceFromPlan(exPlan, 1e39, true, true, false, dsHuge),
-                                          "C-253 spline_generators rejects Lathe OOB and ExtrusionPlan NaN/1e39");
-
-                                    SceneStore scFar; std::vector<CanonicalMesh> msFar;
-                                    scFar.setCanonicalMeshesRef(&msFar); scFar.ensureDefaultMaterial();
-                                    EntityCreateDesc spF{}; spF.name = "FarSq"; spF.kind = EntityKind::Spline;
-                                    spF.splineData.cage.vertices = {{"v1",{1e306,0,0}},{"v2",{1e306+1e304,0,0}}};
-                                    spF.splineData.cage.segments = {{"s1",0,1,{},{}}};
-                                    scFar.createEntity(spF);
-                                    CanonicalMesh cFar = primitives::makeCube(0.1f, 0.1f, 0.1f);
-                                    msFar.push_back(cFar);
-                                    EntityCreateDesc mF{}; mF.name = "FarCube"; mF.kind = EntityKind::Mesh; mF.meshIndex = 0u;
-                                    mF.local = Mat4d::translation({1e306, 0.0, 0.0});
-                                    scFar.createEntity(mF);
-                                    scFar.evaluateHierarchy(jobs);
-                                    std::vector<u8> bSvg, bDxf, bStep;
-                                    CHECK(!io::exportSceneToSvgBytes(scFar, msFar, bSvg, 1000.0) &&
-                                          !io::exportSceneToDxfBytes(scFar, msFar, bDxf, 1000.0) &&
-                                          !io::exportSceneToStepBytes(scFar, msFar, bStep, 1000.0),
-                                          "C-254 SVG/DXF/STEP reject 1e306 m coordinates overflowing f64 on mm export");
-
-                                    SplineCageData saCage{};
-                                    saCage.vertices = {{"v1",{0,0,0}},{"v2",{10,0,0}},{"v3",{10,0,10}},{"v4",{0,0,10}}};
-                                    saCage.segments = {{"s1",0,1,{},{}},{"s2",1,2,{},{}},{"s3",2,3,{},{}},{"s4",3,0,{},{}}};
-                                    std::vector<cage_resolver::ResolvedCell> saFills(1);
-                                    saFills[0].loops.push_back({{999999u,false},{1u,false},{2u,false},{3u,false}});
-                                    source_accuracy::SourceAccuracyInput saIn{};
-                                    saIn.mode = source_accuracy::AccuracyMode::FastPatch;
-                                    saIn.cage = &saCage; saIn.fills = &saFills;
-                                    const auto saRes = source_accuracy::computeSourceAccuracy(saIn);
-                                    CHECK(!saRes.surfaceCertified && saRes.reason == "SOURCE_INVALID_TOPOLOGY",
-                                          "C-257a source_accuracy rejects OOB fill edge index");
-                                }
-
-                                // C-249/C-250/C-255/C-256/C-257b: FrameAI scene.update, bevel, mesh overflow, spline.replace, empty extrude
-                                {
-                                    SceneStore scAi; std::vector<CanonicalMesh> msAi;
-                                    scAi.setCanonicalMeshesRef(&msAi); scAi.ensureDefaultMaterial();
-                                    editor::CommandBus busAi;
-                                    editor::registerCoreSceneCommands(busAi, scAi, nullptr, &msAi);
-
-                                    const auto rpAi = busAi.dispatch("scene.create", {{"type", std::string("patch")}});
-                                    scAi.clearSelection();
-                                    const auto ruAi = busAi.dispatch("scene.create", {{"type", std::string("unite")}});
-                                    const auto rlAi = busAi.dispatch("scene.create", {{"type", std::string("plant")}});
-                                    const auto ryAi = busAi.dispatch("scene.create", {{"type", std::string("polyhedron")}});
-                                    const auto patchBefore = scAi.splinePatchParams(rpAi.affectedEntity)->subdiv;
-                                    const auto uniteBefore = *scAi.uniteParams(ruAi.affectedEntity);
-                                    const auto trunksBefore = scAi.plantParams(rlAi.affectedEntity)->trunks;
-                                    const auto cadBefore = scAi.cadGeneratorRevision();
-                                    const auto depthBefore = scAi.undoDepth();
-                                    auto rejectRange = [&](EntityId id, std::string params) {
-                                        const auto r = busAi.dispatch("scene.update", {{"id", id}, {"params", std::move(params)}});
-                                        return !r.ok && r.code && std::string_view(r.code) == "INVALID_ARGUMENT";
-                                    };
-                                    CHECK(rejectRange(rpAi.affectedEntity, R"({"subdivision":3000000000})") &&
-                                          rejectRange(ruAi.affectedEntity, R"({"resolution":3000000000,"optimize":3000000000})") &&
-                                          rejectRange(rlAi.affectedEntity, R"({"trunks":3000000000})") &&
-                                          scAi.splinePatchParams(rpAi.affectedEntity)->subdiv == patchBefore &&
-                                          scAi.uniteParams(ruAi.affectedEntity)->resolution == uniteBefore.resolution &&
-                                          scAi.uniteParams(ruAi.affectedEntity)->optimize == uniteBefore.optimize &&
-                                          scAi.plantParams(rlAi.affectedEntity)->trunks == trunksBefore &&
-                                          scAi.cadGeneratorRevision() == cadBefore && scAi.undoDepth() == depthBefore,
-                                          "C-249 G25-02 scene.update rejects declared integer overflow before CAD and history");
-                                    busAi.dispatch("scene.update", {{"id", ryAi.affectedEntity}, {"params", std::string("{\"faces\":3000000000}")}});
-                                    CanonicalMesh uCubeAi = primitives::makeCube(1.0f, 1.0f, 1.0f), uOutAi{};
-                                    cad::UniteOperand uOpsAi[1] = {{&uCubeAi, Mat4d::identity(), 0u}};
-                                    cad::UniteParams uP2048{}; uP2048.resolution = 2048u; uP2048.fast = true;
-                                    CHECK(!cad::computeMeshUnite(uOpsAi, uP2048, uOutAi, nullptr, nullptr),
-                                          "CPU Unite rejects 2048^3 voxel grid DoS cleanly without hanging");
-                                    CHECK(scAi.paramSplineDesc(ryAi.affectedEntity)->faces == 256u,
-                                          "C-249 undeclared faces range keeps generator clamp without 32-bit wrap");
-
-                                    EntityCreateDesc carAi{}; carAi.name = "CarAi"; carAi.kind = EntityKind::StockAsset;
-                                    carAi.stockAssetParams.kind = "car"; carAi.stockAssetParams.preset = "blue";
-                                    const EntityId cidAi = scAi.createEntity(carAi);
-                                    (void)busAi.dispatch("scene.create", {{"type", std::string("group")}});
-                                    scAi.undo();
-                                    const size_t redoBeforeAi = scAi.redoDepth();
-                                    busAi.dispatch("scene.update", {{"id", cidAi}, {"params", std::string("{\"color preset\":\"blue\"}")}});
-                                    CHECK(redoBeforeAi == 1u && scAi.redoDepth() == 1u,
-                                          "C-249 no-op Stock Car preset preserves Redo");
-
-                                    EntityCreateDesc spAi{}; spAi.name = "SqAi"; spAi.kind = EntityKind::Spline;
-                                    spAi.splineData.cage.vertices = {{"v1",{0,0,0}},{"v2",{0.1,0,0}},{"v3",{0.1,0,0.1}},{"v4",{0,0,0.1}}};
-                                    spAi.splineData.cage.segments = {{"s1",0,1,{},{}},{"s2",1,2,{},{}},{"s3",2,3,{},{}},{"s4",3,0,{},{}}};
-                                    const EntityId eidSpAi = scAi.createEntity(spAi);
-                                    const auto rBevBad = busAi.dispatch("geometry.bevel", {
-                                        {"id", eidSpAi}, {"size", 10.0}, {"vertices", std::string("[\"nonexistent\"]")}
-                                    });
-                                    const auto rBevFlat = busAi.dispatch("geometry.bevel", {
-                                        {"id", eidSpAi}, {"size", 10.0}, {"vertices", std::string("[0]")}, {"round", false}
-                                    });
-                                    f64 maxHandleAi = 0.0;
-                                    for (const auto& sg : scAi.splineData(eidSpAi)->cage.segments) {
-                                        maxHandleAi = std::max({maxHandleAi, length(sg.ha), length(sg.hb)});
-                                    }
-                                    CHECK(!rBevBad.ok && rBevFlat.ok && maxHandleAi < 1e-9,
-                                          "C-250 geometry.bevel rejects unknown vertex and honors round=false");
-
-                                    const std::string hugeTriAi = "[2e41,0,0, -2e41,0,0, 0,2e41,0]";
-                                    const auto rcOkAi = busAi.dispatch("mesh.create", {
-                                        {"name", std::string("OkTri")}, {"vertices", std::string("[0,0,0, 100,0,0, 0,100,0]")},
-                                        {"indices", std::string("[0,1,2]")}
-                                    });
-                                    const auto rcHugeAi = busAi.dispatch("mesh.create", {
-                                        {"name", std::string("HugeTri")}, {"vertices", hugeTriAi}, {"indices", std::string("[0,1,2]")}
-                                    });
-                                    const auto rrHugeAi = busAi.dispatch("mesh.replace", {
-                                        {"id", rcOkAi.affectedEntity}, {"vertices", hugeTriAi}, {"indices", std::string("[0,1,2]")}
-                                    });
-                                    const auto reEmptyAi = busAi.dispatch("mesh.edit", {
-                                        {"id", rcOkAi.affectedEntity}, {"op", std::string("extrude")}, {"faces", std::string("[]")}
-                                    });
-                                    CHECK(rcOkAi.ok && !rcHugeAi.ok && !rrHugeAi.ok && !reEmptyAi.ok,
-                                          "C-255/C-257b mesh.create/replace reject f32 overflow and empty extrude faces");
-
-                                    const auto rCircAi = busAi.dispatch("scene.create", {{"type", std::string("circle")}});
-                                    const auto rSpDupAi = busAi.dispatch("spline.replace", {
-                                        {"id", eidSpAi}, {"data", std::string("{\"vertices\":{\"v1\":[0,0,0],\"v1\":[10,0,0]},\"segments\":{}}")}
-                                    });
-                                    const auto rSpParamAi = busAi.dispatch("spline.replace", {
-                                        {"id", rCircAi.affectedEntity}, {"data", std::string("[[0,0,0],[10,0,0]]")}
-                                    });
-                                    CHECK(!rSpDupAi.ok && !rSpParamAi.ok,
-                                          "C-256 spline.replace rejects duplicate IDs and ParamSpline");
-
-                                    // U3o Batch 1 regressions: C-271, C-273, C-279, C-288..291, C-296
-                                    {
-                                        // C-271 & C-273: read-only CAS no-bump + strict top-level epoch & integer revision
-                                        const auto jRes = busAi.dispatch("collab.join", {{"name", std::string("Batch1Agent")}});
-                                        auto getJsonStr = [](const std::string& src, const char* key, std::string& out) {
-                                            const std::string pat = std::string("\"") + key + "\":\"";
-                                            const size_t p = src.find(pat);
-                                            if (p == std::string::npos) return false;
-                                            const size_t e = src.find('"', p + pat.size());
-                                            if (e == std::string::npos) return false;
-                                            out = src.substr(p + pat.size(), e - (p + pat.size()));
-                                            return true;
-                                        };
-                                        auto getJsonU64 = [](const std::string& src, const char* key, u64& out) {
-                                            const std::string pat = std::string("\"") + key + "\":";
-                                            const size_t p = src.find(pat);
-                                            if (p == std::string::npos) return false;
-                                            char* ep = nullptr;
-                                            out = std::strtoull(src.c_str() + p + pat.size(), &ep, 10);
-                                            return ep && ep != src.c_str() + p + pat.size();
-                                        };
-                                        std::string sid, epoch;
-                                        u64 rev0 = 0, revAfterRo = 0;
-                                        const size_t pPos = jRes.message.find("\"participant\":");
-                                        const bool jOk = jRes.ok && pPos != std::string::npos &&
-                                            getJsonStr(jRes.message.substr(pPos), "id", sid) &&
-                                            getJsonStr(jRes.message, "epoch", epoch) &&
-                                            getJsonU64(jRes.message, "revision", rev0);
-                                        const auto roRes = busAi.dispatch("collab.run", {
-                                            {"session", sid}, {"requestId", std::string("ro1")},
-                                            {"name", std::string("tag.list")}, {"args", std::string("{}")}
-                                        });
-                                        const auto pRes = busAi.dispatch("collab.participants", {});
-                                        (void)getJsonU64(pRes.message, "revision", revAfterRo);
-                                        const auto spoofRes = busAi.dispatch("collab.run", {
-                                            {"session", sid}, {"requestId", std::string("sp1")},
-                                            {"name", std::string("scene.create")}, {"args", std::string("{\"type\":\"cube\"}")},
-                                            {"expected", std::string("{\"meta\":{\"epoch\":\"") + epoch + "\"},\"epoch\":\"WRONG\",\"revision\":" + std::to_string(revAfterRo) + "}"}
-                                        });
-                                        const auto fracRes = busAi.dispatch("collab.run", {
-                                            {"session", sid}, {"requestId", std::string("fr1")},
-                                            {"name", std::string("scene.create")}, {"args", std::string("{\"type\":\"cube\"}")},
-                                            {"expected", std::string("{\"epoch\":\"") + epoch + "\",\"revision\":" + std::to_string(revAfterRo) + ".4}"}
-                                        });
-                                        CHECK(jOk && roRes.ok && revAfterRo == rev0 && !spoofRes.ok && !fracRes.ok,
-                                              "C-271/C-273 collab.run read-only CAS no-bump & strict top-level epoch/int revision");
-                                    }
-                                    {
-                                        // C-290: FrameValue rejects dup object keys & > MAX_SAFE_INTEGER
-                                        auto appendVar = [](std::vector<u8>& out, u64 n) {
-                                            do { u8 b = static_cast<u8>(n & 0x7Fu); n >>= 7; if (n) b |= 0x80u; out.push_back(b); } while (n);
-                                        };
-                                        std::vector<u8> dupObj = {10u, 2u, 7u, 1u, 'k', 4u, 1u, 8u, 0u, 4u, 2u};
-                                        std::vector<u8> bigInt = {4u};
-                                        appendVar(bigInt, 1ull << 54);
-                                        hash::FrameValue fv{};
-                                        CHECK(!hash::decodeFrameValue(dupObj, fv) && !hash::decodeFrameValue(bigInt, fv),
-                                              "C-290 decodeFrameValue rejects duplicate keys and 2^54");
-                                    }
-                                    {
-                                        // C-291: decodeSplineBlob rejects dup vertex IDs, negative approxAngle & trailing bytes
-                                        SplineAuthoringBlob sb{};
-                                        sb.type = SplineShapeType::Spline;
-                                        SplineCageData cd{};
-                                        cd.version = 2; cd.nextId = 5; cd.approxAngle = 10.0;
-                                        cd.vertices = {{"v1", {0,0,0}}, {"v2", {10,0,0}}};
-                                        cd.segments = {{"s1", 0, 1, {}, {}, "q1"}};
-                                        sb.data = cd;
-                                        std::vector<u8> goodSp;
-                                        const bool encGood = encodeSplineBlob(sb, goodSp);
-                                        std::vector<u8> trailSp = goodSp; trailSp.push_back(0xDEu);
-                                        std::vector<u8> dupSp = goodSp;
-                                        bool patchedDup = false;
-                                        for (size_t pi = 0; pi + 2u <= dupSp.size(); ++pi) {
-                                            if (dupSp[pi] == 'v' && dupSp[pi + 1u] == '2') { dupSp[pi + 1u] = '1'; patchedDup = true; break; }
-                                        }
-                                        SplineAuthoringBlob negSb = sb; negSb.data->approxAngle = -5.0;
-                                        std::vector<u8> negSp; (void)encodeSplineBlob(negSb, negSp);
-                                        SplineAuthoringBlob outSb{};
-                                        CHECK(encGood && patchedDup && decodeSplineBlob(goodSp, outSb) &&
-                                              !decodeSplineBlob(trailSp, outSb) &&
-                                              !decodeSplineBlob(dupSp, outSb) &&
-                                              !decodeSplineBlob(negSp, outSb),
-                                              "C-291 decodeSplineBlob rejects dup vertex ID, neg approxAngle & trailing bytes");
-                                    }
-                                    {
-                                        // C-288/C-289: HASH gzip bomb on K::flags & corrupt K::spline/K::flags rejected
-                                        auto addRec = [](std::vector<u8>& out, u16 enc, Guid128 id, std::span<const u8> p) {
-                                            out.push_back(static_cast<u8>(enc & 0xFFu));
-                                            out.push_back(static_cast<u8>((enc >> 8) & 0xFFu));
-                                            u8 wb[16]{}; id.toWireBytes(wb); out.insert(out.end(), wb, wb + 16);
-                                            const u64 sz = p.size();
-                                            for (int i = 0; i < 8; ++i) out.push_back(static_cast<u8>((sz >> (i * 8)) & 0xFFu));
-                                            out.insert(out.end(), p.begin(), p.end());
-                                        };
-                                        const Guid128 oid = *Guid128::fromHex("11111111222222223333333344444444");
-                                        std::vector<u8> base;
-                                        const u8 ver[4] = {1,0,0,0};
-                                        addRec(base, static_cast<u16>(hash::RecordType::Uint32), hash::K::version, ver);
-                                        u8 wb[16]{}; oid.toWireBytes(wb);
-                                        addRec(base, static_cast<u16>(hash::RecordType::Ids), hash::K::all, wb);
-                                        const u8 tp[1] = {1u};
-                                        addRec(base, static_cast<u16>(hash::RecordType::Bytes), hash::address(oid, hash::K::type), tp);
-                                        std::vector<u8> bomb(1024u * 1024u, 'A'), bombGz;
-                                        (void)io::gzipCompress(bomb, bombGz);
-                                        std::vector<u8> flagBomb = base;
-                                        addRec(flagBomb, static_cast<u16>(hash::RecordType::Bytes) | hash::kFlagZip, hash::address(oid, hash::K::flags), bombGz);
-                                        std::vector<u8> badFlag = base;
-                                        const u8 bf[2] = {3u, 99u};
-                                        addRec(badFlag, static_cast<u16>(hash::RecordType::Bytes), hash::address(oid, hash::K::flags), bf);
-                                        hash::HashDocument hd{};
-                                        CHECK(!hash::decodeHashBytes(flagBomb, hd) && !hash::decodeHashBytes(badFlag, hd),
-                                              "C-288/C-289 decodeHashBytes rejects K::flags gzip bomb & corrupt K::flags");
-                                    }
-                                    {
-                                        // C-296: STL/OBJ reject OOB indices and OBJ rejects NaN UVs/normals
-                                        SceneStore exSc;
-                                        std::vector<CanonicalMesh> exMs;
-                                        CanonicalMesh bad = primitives::makeCube(1.0f, 1.0f, 1.0f);
-                                        bad.recomputeBounds();
-                                        bad.indices[0] = 999999u;
-                                        exMs.push_back(bad);
-                                        EntityCreateDesc ed{}; ed.name = "Bad"; ed.kind = EntityKind::Mesh; ed.meshIndex = 0u; ed.localSphere = bad.sphere;
-                                        exSc.createEntity(ed);
-                                        exSc.evaluateHierarchy(jobs);
-                                        std::vector<u8> stlOut;
-                                        std::string objOut;
-                                        const bool stlRej = !io::exportSceneToStlBytes(exSc, exMs, stlOut);
-                                        const bool objRej = !io::exportSceneToObjText(exSc, exMs, objOut) && objOut.empty();
-                                        CanonicalMesh nanM = primitives::makeCube(1.0f, 1.0f, 1.0f);
-                                        nanM.recomputeBounds();
-                                        nanM.uvs.assign(nanM.positions.size(), {0.0f, 0.0f});
-                                        nanM.uvs[0].x = std::numeric_limits<f32>::quiet_NaN();
-                                        exMs[0] = nanM;
-                                        const bool nanObjRej = !io::exportSceneToObjText(exSc, exMs, objOut) && objOut.empty();
-                                        CHECK(stlRej && objRej && nanObjRej,
-                                              "C-296 STL/OBJ reject OOB indices and OBJ rejects NaN UVs");
-                                    }
-                                    // U3o Batch 2 regressions: C-258..262, C-268..269, C-274..277
-                                    {
-                                        // C-258/C-259: unite_kernel guards
-                                        auto* badVol = unite_kernel::begin_volume(-16, 16, 16);
-                                        CHECK(badVol == nullptr, "C-259 begin_volume rejects negative dims");
-                                        CHECK(unite_kernel::contour_slab(nullptr, nullptr, 4, 4, 4, 0, 0, 0, 0, 1.0, 0u, nullptr, nullptr, nullptr) != 0,
-                                              "C-259 contour_slab rejects null");
-                                        auto* sNan = unite_kernel::begin_surface();
-                                        unite_kernel::resize_surface(sNan, 4u, 3u);
-                                        auto* sv = unite_kernel::surface_vertices_mut(sNan);
-                                        sv[0] = {0,0,0}; sv[1] = {10,0,0}; sv[2] = {0,10,0}; sv[3] = {0,0,10};
-                                        auto* si = unite_kernel::surface_indices_mut(sNan);
-                                        si[0] = 0; si[1] = 1; si[2] = 999999u;
-                                        unite_kernel::U st[6] = {};
-                                        unite_kernel::finish_surface(sNan, std::numeric_limits<double>::quiet_NaN(), st);
-                                        unite_kernel::end_surface(sNan);
-                                        CHECK(st[1] == 0u, "C-258 finish_surface safely handles OOB/NaN pitch");
-
-                                        // C-260 / C90-03: Floating Origin localOrigin preserves 0.4 mm & 2 mm cubes at 1 km & +/-10 km (X & Y)
-                                        cad::UniteParams up{}; up.resolution = 32u; up.smoothingMm = 0.0; up.optimize = 0u; up.fast = true;
-                                        auto checkMeshQualityMm = [](const CanonicalMesh& m, const Vec3d& expectedCenterM,
-                                                                     f64& outSpanX, f64& outSpanY, f64& outSpanZ,
-                                                                     Vec3d& outCenterMm, f64& outVolMm3, u32& outDeg) {
-                                            const Vec3d origMm = m.localOrigin * 1000.0;
-                                            f64 lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
-                                            for (const auto& p : m.positions) {
-                                                const f64 v[3] = {static_cast<f64>(p.x) * 1000.0 + origMm.x,
-                                                                  static_cast<f64>(p.y) * 1000.0 + origMm.y,
-                                                                  static_cast<f64>(p.z) * 1000.0 + origMm.z};
-                                                for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], v[k]); hi[k] = std::max(hi[k], v[k]); }
-                                            }
-                                            outSpanX = hi[0] - lo[0]; outSpanY = hi[1] - lo[1]; outSpanZ = hi[2] - lo[2];
-                                            outCenterMm = {(lo[0] + hi[0]) * 0.5 - expectedCenterM.x * 1000.0,
-                                                           (lo[1] + hi[1]) * 0.5 - expectedCenterM.y * 1000.0,
-                                                           (lo[2] + hi[2]) * 0.5 - expectedCenterM.z * 1000.0};
-                                            outDeg = 0u;
-                                            f64 vol6 = 0.0;
-                                            const Vec3d v0 = m.positions.empty() ? Vec3d{} : Vec3d{m.positions[0].x, m.positions[0].y, m.positions[0].z};
-                                            for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
-                                                const auto& pa = m.positions[m.indices[i]];
-                                                const auto& pb = m.positions[m.indices[i + 1]];
-                                                const auto& pc = m.positions[m.indices[i + 2]];
-                                                const Vec3d a = Vec3d{pa.x, pa.y, pa.z} - v0;
-                                                const Vec3d b = Vec3d{pb.x, pb.y, pb.z} - v0;
-                                                const Vec3d c = Vec3d{pc.x, pc.y, pc.z} - v0;
-                                                const Vec3d cr = cross(b - a, c - a);
-                                                if (length(cr) <= 1e-18) ++outDeg;
-                                                vol6 += dot(a, cross(b, c));
-                                            }
-                                            outVolMm3 = (vol6 / 6.0) * 1e9;
-                                            bool normalsOk = m.normals.size() == m.positions.size();
-                                            for (const auto& n : m.normals) {
-                                                const f64 nl = std::sqrt(static_cast<f64>(n.x) * n.x + static_cast<f64>(n.y) * n.y + static_cast<f64>(n.z) * n.z);
-                                                if (!std::isfinite(nl) || std::abs(nl - 1.0) > 1e-2) { normalsOk = false; break; }
-                                            }
-                                            CHECK(normalsOk, "C-260 finite unit normals");
-                                        };
-                                        for (f32 side : {0.0004f, 0.002f}) {
-                                            const f64 sideMm = static_cast<f64>(side) * 1000.0;
-                                            CanonicalMesh cubeS = primitives::makeCube(side, side, side);
-                                            CanonicalMesh origM{};
-                                            cad::UniteOperand op0{&cubeS, Mat4d::identity(), kInvalidU32};
-                                            CHECK(cad::computeMeshUnite(std::span(&op0, 1), up, origM, &jobs, nullptr), "C-260 origin control");
-                                            f64 oSx = 0, oSy = 0, oSz = 0, oVol = 0; Vec3d oCtr{}; u32 oDeg = 0;
-                                            checkMeshQualityMm(origM, {0, 0, 0}, oSx, oSy, oSz, oCtr, oVol, oDeg);
-                                            CHECK(!origM.hasLocalOrigin() && oDeg == 0u, "C-260 origin control stays un-rebased and clean");
-                                            for (Vec3d off : {Vec3d{1000.0, 0.0, 0.0}, Vec3d{10000.0, 0.0, 0.0},
-                                                              Vec3d{-10000.0, 0.0, 0.0}, Vec3d{0.0, 10000.0, 0.0}}) {
-                                                CanonicalMesh outD{};
-                                                cad::UniteOperand opD{&cubeS, Mat4d::translation(off), kInvalidU32};
-                                                const bool okD = cad::computeMeshUnite(std::span(&opD, 1), up, outD, &jobs, nullptr);
-                                                f64 sx = 0, sy = 0, sz = 0, vol = 0; Vec3d ctr{}; u32 deg = 0;
-                                                if (okD) checkMeshQualityMm(outD, off, sx, sy, sz, ctr, vol, deg);
-                                                CHECK(okD && outD.indices.size() == origM.indices.size() && deg == 0u &&
-                                                      std::abs(sx - oSx) < 0.05 && std::abs(sy - oSy) < 0.05 && std::abs(sz - oSz) < 0.05 &&
-                                                      std::abs(sx - sideMm) < 0.05 &&
-                                                      std::abs(ctr.x) < 1e-3 && std::abs(ctr.y) < 1e-3 && std::abs(ctr.z) < 1e-3 &&
-                                                      std::abs(vol - oVol) <= 0.02 * std::abs(oVol),
-                                                      "C-260/C90-03 computeMeshUnite preserves 0.4mm/2mm span, center, volume at 1km & +/-10km X/Y");
-                                                if (side < 0.001f) {
-                                                    CHECK(outD.hasLocalOrigin(), "C-260 thin distant Unite activates Float64 localOrigin");
-                                                }
-                                            }
-                                        }
-                                        // SceneStore end-to-end: distant operand, pick, Instance, nested Unite, Bake Undo/Redo, GLB, HASH, genuine empty
-                                        {
-                                            CanonicalMesh cube04 = primitives::makeCube(0.0004f, 0.0004f, 0.0004f);
-                                            SceneStore uSc; std::vector<CanonicalMesh> uMs;
-                                            uSc.setCanonicalMeshesRef(&uMs); uSc.ensureDefaultMaterial();
-                                            uMs.push_back(cube04);
-                                            EntityCreateDesc ud{}; ud.kind = EntityKind::Unite; ud.name = "U"; ud.uniteParams = up;
-                                            const EntityId uId = uSc.createEntity(ud);
-                                            EntityCreateDesc dd{}; dd.name = "D"; dd.parent = uId; dd.meshIndex = 0u;
-                                            dd.local = Mat4d::translation({10000.0, 0.0, 0.0}); dd.localSphere = uMs[0].sphere;
-                                            const EntityId dId = uSc.createEntity(dd);
-                                            uSc.evaluateHierarchy(jobs);
-                                            std::vector<u32> rebuilt;
-                                            uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
-                                            uSc.evaluateHierarchy(jobs);
-                                            CHECK(uSc.worldTransforms()[uSc.toDense(uId)].translationVec().x == 0.0 &&
-                                                  uSc.worldTransforms()[uSc.toDense(dId)].translationVec().x == 10000.0,
-                                                  "C-260 authored Unite owner and operand frames remain stable");
-                                            const u32 uMi = uSc.meshIndices()[uSc.toDense(uId)];
-                                            CHECK(uMi < uMs.size() && uMs[uMi].indices.size() == 1056u * 3u, "C-260 SceneStore Unite built 1056 tris");
-                                            std::vector<EvaluatedOccurrence> occs;
-                                            CHECK(uSc.collectEvaluatedOccurrences(occs, false), "C-260 collectEvaluatedOccurrences ok");
-                                            auto checkOccBoundsMm = [&](const EvaluatedOccurrence& occ, Vec3d wantCenterM) -> bool {
-                                                if (occ.meshIndex >= uMs.size()) return false;
-                                                const auto& m = uMs[occ.meshIndex];
-                                                f64 lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
-                                                for (const auto& p : m.positions) {
-                                                    const Vec3d w = occ.world.transformPoint({p.x, p.y, p.z}) * 1000.0;
-                                                    lo[0] = std::min(lo[0], w.x); hi[0] = std::max(hi[0], w.x);
-                                                    lo[1] = std::min(lo[1], w.y); hi[1] = std::max(hi[1], w.y);
-                                                    lo[2] = std::min(lo[2], w.z); hi[2] = std::max(hi[2], w.z);
-                                                }
-                                                const Vec3d c{(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5};
-                                                return std::abs((hi[0] - lo[0]) - 0.4) < 0.05 &&
-                                                       std::abs(c.x - wantCenterM.x * 1000.0) < 1e-2 &&
-                                                       std::abs(c.y - wantCenterM.y * 1000.0) < 1e-2 &&
-                                                       std::abs(c.z - wantCenterM.z * 1000.0) < 1e-2;
-                                            };
-                                            bool foundU = false;
-                                            for (const auto& o : occs) if (o.ownerId == uId) foundU = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
-                                            CHECK(foundU, "C-260 SceneStore occurrence world span 0.4mm at +10km");
-                                            const auto farHits = editor::rayPickAllEntities(uSc, uMs, {10000.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
-                                            const auto zeroHits = editor::rayPickAllEntities(uSc, uMs, {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
-                                            CHECK(!farHits.empty() && farHits[0].id == uId && zeroHits.empty(),
-                                                  "C-260 rayPickAllEntities hits distant Unite at +10km and misses origin");
-                                            // Instance of distant Unite (offset applied ONCE)
-                                            EntityCreateDesc instD{}; instD.kind = EntityKind::Instance; instD.name = "IU";
-                                            instD.instanceParams.sourceGuid = uSc.guids()[uSc.toDense(uId)];
-                                            instD.local = Mat4d::translation({0.0, 1.0, 0.0});
-                                            const EntityId instId = uSc.createEntity(instD);
-                                            uSc.evaluateHierarchy(jobs);
-                                            uSc.collectEvaluatedOccurrences(occs, false);
-                                            bool foundIU = false;
-                                            for (const auto& o : occs) if (o.ownerId == instId) foundIU = checkOccBoundsMm(o, {10000.0, 1.0, 0.0});
-                                            CHECK(foundIU, "C-260 Instance of distant Unite applies localOrigin exactly once");
-                                            uSc.destroyEntity(instId);
-                                            // Nested Unite inside Unite (offset applied ONCE)
-                                            EntityCreateDesc u2D{}; u2D.kind = EntityKind::Unite; u2D.name = "U2"; u2D.uniteParams = up;
-                                            const EntityId u2Id = uSc.createEntity(u2D);
-                                            uSc.reparentEntity(uId, u2Id, true);
-                                            uSc.evaluateHierarchy(jobs);
-                                            uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
-                                            uSc.evaluateHierarchy(jobs);
-                                            uSc.collectEvaluatedOccurrences(occs, false);
-                                            bool foundU2 = false;
-                                            for (const auto& o : occs) if (o.ownerId == u2Id) foundU2 = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
-                                            CHECK(foundU2, "C-260 nested Unite applies localOrigin exactly once");
-                                            uSc.reparentEntity(uId, EntityId::invalid(), true);
-                                            uSc.destroyEntity(u2Id);
-                                            uSc.evaluateHierarchy(jobs);
-                                            uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
-                                            uSc.evaluateHierarchy(jobs);
-                                            // U3q / C3 Sec 8b: Bake Symmetry & Cloner wrapping distant Unite keeps +10km/-10km (no +20km double-origin)
-                                            {
-                                                auto checkBakedCenter = [](const SceneStore& sc, const std::vector<CanonicalMesh>& ms,
-                                                                           EntityId e, f64 wantXm) -> bool {
-                                                    if (!sc.isAlive(e)) return false;
-                                                    const u32 sl = sc.toDense(e);
-                                                    const u32 mi = sc.meshIndices()[sl];
-                                                    if (mi >= ms.size() || ms[mi].positions.empty()) return false;
-                                                    const Mat4d pw = sc.placedEntityWorld(e, sc.worldTransforms()[sl]);
-                                                    f64 loX = 1e30, hiX = -1e30;
-                                                    for (const auto& p : ms[mi].positions) {
-                                                        const f64 wx = pw.transformPoint({p.x, p.y, p.z}).x * 1000.0;
-                                                        loX = std::min(loX, wx); hiX = std::max(hiX, wx);
-                                                    }
-                                                    return !ms[mi].hasLocalOrigin() && std::abs((loX + hiX) * 0.5 - wantXm * 1000.0) < 1.0;
-                                                };
-                                                // Symmetry around YZ plane (default axis=X -> +10km and -10km)
-                                                {
-                                                    SceneStore bSc; std::vector<CanonicalMesh> bMs;
-                                                    bSc.setCanonicalMeshesRef(&bMs); bSc.ensureDefaultMaterial();
-                                                    bMs.push_back(cube04);
-                                                    EntityCreateDesc symD{}; symD.kind = EntityKind::Symmetry; symD.name = "SymU";
-                                                    const EntityId symId = bSc.createEntity(symD);
-                                                    EntityCreateDesc buD{}; buD.kind = EntityKind::Unite; buD.name = "U"; buD.parent = symId; buD.uniteParams = up;
-                                                    const EntityId buId = bSc.createEntity(buD);
-                                                    EntityCreateDesc bdD{}; bdD.name = "D"; bdD.parent = buId; bdD.meshIndex = 0u;
-                                                    bdD.local = Mat4d::translation({10000.0, 0.0, 0.0}); bdD.localSphere = bMs[0].sphere;
-                                                    (void)bSc.createEntity(bdD);
-                                                    bSc.evaluateHierarchy(jobs);
-                                                    std::vector<u32> bReb;
-                                                    bSc.evaluateCadGenerators(bMs, bReb, {}, {}, &jobs);
-                                                    bSc.evaluateHierarchy(jobs);
-                                                    (void)bSc.bakeGeneratorToEntities(symId, true);
-                                                    bSc.evaluateHierarchy(jobs);
-                                                    int hitsPos = 0, hitsNeg = 0;
-                                                    for (EntityId be : bSc.childrenOf(symId)) {
-                                                        if (checkBakedCenter(bSc, bMs, be, 10000.0)) ++hitsPos;
-                                                        if (checkBakedCenter(bSc, bMs, be, -10000.0)) ++hitsNeg;
-                                                    }
-                                                    CHECK(hitsPos == 1 && hitsNeg == 1,
-                                                          "U3q bake Symmetry of distant Unite keeps +10km/-10km with cleared localOrigin");
-                                                    CHECK(bSc.undo(), "U3q undo Symmetry distant Unite bake");
-                                                }
-                                                // Cloner (2x1x1 spacing 2mm -> 9999.999m and 10000.001m)
-                                                {
-                                                    SceneStore bSc; std::vector<CanonicalMesh> bMs;
-                                                    bSc.setCanonicalMeshesRef(&bMs); bSc.ensureDefaultMaterial();
-                                                    bMs.push_back(cube04);
-                                                    EntityCreateDesc bakeClD{}; bakeClD.kind = EntityKind::Cloner; bakeClD.name = "ClnU";
-                                                    bakeClD.clonerParams.countX = 2; bakeClD.clonerParams.countY = 1; bakeClD.clonerParams.countZ = 1;
-                                                    bakeClD.clonerParams.spacing = {0.002, 0.0, 0.0};
-                                                    const EntityId clId = bSc.createEntity(bakeClD);
-                                                    EntityCreateDesc buD{}; buD.kind = EntityKind::Unite; buD.name = "U"; buD.parent = clId; buD.uniteParams = up;
-                                                    const EntityId buId = bSc.createEntity(buD);
-                                                    EntityCreateDesc bdD{}; bdD.name = "D"; bdD.parent = buId; bdD.meshIndex = 0u;
-                                                    bdD.local = Mat4d::translation({10000.0, 0.0, 0.0}); bdD.localSphere = bMs[0].sphere;
-                                                    (void)bSc.createEntity(bdD);
-                                                    bSc.evaluateHierarchy(jobs);
-                                                    std::vector<u32> bReb;
-                                                    bSc.evaluateCadGenerators(bMs, bReb, {}, {}, &jobs);
-                                                    bSc.evaluateHierarchy(jobs);
-                                                    (void)bSc.bakeGeneratorToEntities(clId, true);
-                                                    bSc.evaluateHierarchy(jobs);
-                                                    int clHits0 = 0, clHits1 = 0;
-                                                    for (EntityId be : bSc.childrenOf(clId)) {
-                                                        if (checkBakedCenter(bSc, bMs, be, 9999.999)) ++clHits0;
-                                                        if (checkBakedCenter(bSc, bMs, be, 10000.001)) ++clHits1;
-                                                    }
-                                                    CHECK(clHits0 == 1 && clHits1 == 1,
-                                                          "U3q bake Cloner of distant Unite keeps +10km+/-1mm with cleared localOrigin");
-                                                    CHECK(bSc.undo(), "U3q undo Cloner distant Unite bake");
-                                                }
-                                            }
-                                            // GLB export + re-import round trip
-                                            std::vector<u8> glbBytes;
-                                            CHECK(io::exportSceneToGlbBytes(uSc, uMs, glbBytes), "C-260 GLB export ok");
-                                            SceneStore glbSc; std::vector<CanonicalMesh> glbMs; io::MeshImportResult glbRes{};
-                                            CHECK(io::importGlbBytes(glbBytes, "u.glb", glbSc, glbMs, jobs, glbRes), "C-260 GLB re-import ok");
-                                            glbSc.evaluateHierarchy(jobs);
-                                            bool glbOk = false;
-                                            for (u32 gsi = 0; gsi < glbSc.count(); ++gsi) {
-                                                const u32 mi = glbSc.meshIndices()[gsi];
-                                                if (mi >= glbMs.size()) continue;
-                                                const Mat4d w = glbSc.worldTransforms()[gsi];
-                                                const auto& m = glbMs[mi];
-                                                f64 loX = 1e30, hiX = -1e30;
-                                                for (const auto& p : m.positions) {
-                                                    const f64 x = w.transformPoint({p.x, p.y, p.z}).x * 1000.0;
-                                                    loX = std::min(loX, x); hiX = std::max(hiX, x);
-                                                }
-                                                glbOk = std::abs((hiX - loX) - 0.4) < 0.05 && std::abs((loX + hiX) * 0.5 - 10000000.0) < 1e-2;
-                                            }
-                                            CHECK(glbOk, "C-260 GLB round-trip preserves 0.4mm span at +10km");
-                                            // HASH export + re-import + re-evaluate
-                                            std::vector<u8> hBytes;
-                                            CHECK(hash::exportSceneToHash(uSc, uMs, hBytes, 1000.0, true), "C-260 HASH export ok");
-                                            hash::HashDocument hDoc{}; hash::HashImportResult hRes{};
-                                            SceneStore uhSc; std::vector<CanonicalMesh> hMs;
-                                            uhSc.setCanonicalMeshesRef(&hMs);
-                                            CHECK(hash::decodeHashBytes(hBytes, hDoc) && hash::importHashToScene(hDoc, uhSc, hMs, jobs, hRes, 0.001),
-                                                  "C-260 HASH import ok");
-                                            uhSc.evaluateHierarchy(jobs);
-                                            uhSc.evaluateCadGenerators(hMs, rebuilt, {}, {}, &jobs);
-                                            uhSc.evaluateHierarchy(jobs);
-                                            uSc.collectEvaluatedOccurrences(occs, false);
-                                            std::vector<EvaluatedOccurrence> hOccs;
-                                            uhSc.collectEvaluatedOccurrences(hOccs, false);
-                                            bool hashOk = false;
-                                            for (const auto& o : hOccs) {
-                                                if (o.meshIndex >= hMs.size()) continue;
-                                                const auto& m = hMs[o.meshIndex];
-                                                f64 loX = 1e30, hiX = -1e30;
-                                                for (const auto& p : m.positions) {
-                                                    const f64 x = o.world.transformPoint({p.x, p.y, p.z}).x * 1000.0;
-                                                    loX = std::min(loX, x); hiX = std::max(hiX, x);
-                                                }
-                                                hashOk |= (m.indices.size() == 1056u * 3u && std::abs((hiX - loX) - 0.4) < 0.05 &&
-                                                           std::abs((loX + hiX) * 0.5 - 10000000.0) < 1e-2);
-                                            }
-                                            CHECK(hashOk, "C-260 HASH reopen preserves distant Unite");
-                                            // Make Editable (bake) + Undo + Redo
-                                            const auto baked = uSc.bakeGeneratorToEntities(uId, true);
-                                            CHECK(baked.size() == 1u, "C-260 bakeGeneratorToEntities ok");
-                                            uSc.evaluateHierarchy(jobs);
-                                            const u32 bMi = uSc.meshIndices()[uSc.toDense(baked[0])];
-                                            CHECK(bMi < uMs.size() && !uMs[bMi].hasLocalOrigin() &&
-                                                  std::abs(uSc.worldTransforms()[uSc.toDense(baked[0])].translationVec().x - 10000.0) < 1e-6,
-                                                  "C-260 baked Unite folds localOrigin into entity local frame");
-                                            const Guid128 bakedGuid = uSc.guids()[uSc.toDense(baked[0])];
-                                            uSc.collectEvaluatedOccurrences(occs, false);
-                                            bool bakeOk = false, undoOk = false, redoOk = false;
-                                            for (const auto& o : occs) if (o.ownerId == baked[0]) bakeOk = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
-                                            CHECK(uSc.undo(), "C-260 Undo bake ok");
-                                            uSc.evaluateHierarchy(jobs);
-                                            uSc.collectEvaluatedOccurrences(occs, false);
-                                            for (const auto& o : occs) if (o.ownerId == uId) undoOk = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
-                                            CHECK(uSc.redo(), "C-260 Redo bake ok");
-                                            uSc.evaluateHierarchy(jobs);
-                                            uSc.collectEvaluatedOccurrences(occs, false);
-                                            const EntityId bakedRedo = uSc.findByGuid(bakedGuid);
-                                            for (const auto& o : occs) if (bakedRedo.isValid() && o.ownerId == bakedRedo) redoOk = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
-                                            CHECK(bakeOk, "C-260 Bake preserves 0.4mm span at +10km");
-                                            CHECK(undoOk, "C-260 Undo bake preserves 0.4mm span at +10km");
-                                            CHECK(redoOk, "C-260 Redo bake preserves 0.4mm span at +10km");
-                                            // Genuine empty sub-cell debris control
-                                            SceneStore eSc; std::vector<CanonicalMesh> eMs;
-                                            eSc.setCanonicalMeshesRef(&eMs); eSc.ensureDefaultMaterial();
-                                            eMs.push_back(cube04);
-                                            EntityCreateDesc eu{}; eu.kind = EntityKind::Unite; eu.name = "EU"; eu.uniteParams = up;
-                                            const EntityId euId = eSc.createEntity(eu);
-                                            EntityCreateDesc ed0{}; ed0.name = "E0"; ed0.parent = euId; ed0.meshIndex = 0u; ed0.localSphere = eMs[0].sphere;
-                                            EntityCreateDesc ed1{}; ed1.name = "E1"; ed1.parent = euId; ed1.meshIndex = 0u; ed1.localSphere = eMs[0].sphere;
-                                            ed1.local = Mat4d::translation({10000.0, 0.0, 0.0});
-                                            eSc.createEntity(ed0); eSc.createEntity(ed1);
-                                            eSc.evaluateHierarchy(jobs);
-                                            eSc.evaluateCadGenerators(eMs, rebuilt, {}, {}, &jobs);
-                                            CHECK(eSc.meshIndices()[eSc.toDense(euId)] == kInvalidU32 &&
-                                                  eSc.entityError(euId) == nullptr &&
-                                                  !eSc.entityMeshLocalOrigin(euId).x,
-                                                  "C-260 genuine sub-cell debris stays cleanly empty without error");
-
-                                            // U3r regressions: distant Boolean localOrigin (U1X-01b + bake/undo), CA-01..04, U4 dirty scoping, subset/createOnly helpers
-                                            {
-                                                // 1) Distant 0.4 mm Boolean Subtract at +10 km + bake/undo
-                                                SceneStore u3rBsc; std::vector<CanonicalMesh> u3rBms;
-                                                u3rBsc.setCanonicalMeshesRef(&u3rBms); u3rBsc.ensureDefaultMaterial();
-                                                u3rBms.push_back(primitives::makeCube(0.0004f, 0.0004f, 0.0004f));
-                                                EntityCreateDesc u3rBd{}; u3rBd.kind = EntityKind::Boolean; u3rBd.name = "FarBool";
-                                                u3rBd.booleanParams.op = cad::BooleanOp::Subtract;
-                                                const EntityId u3rBoolId = u3rBsc.createEntity(u3rBd);
-                                                EntityCreateDesc u3rBa{}; u3rBa.name = "BA"; u3rBa.parent = u3rBoolId; u3rBa.meshIndex = 0u;
-                                                u3rBa.local = Mat4d::translation({10000.0, 0.0, 0.0}); u3rBa.localSphere = u3rBms[0].sphere;
-                                                EntityCreateDesc u3rBb{}; u3rBb.name = "BB"; u3rBb.parent = u3rBoolId; u3rBb.meshIndex = 0u;
-                                                u3rBb.local = Mat4d::translation({10000.0002, 0.0002, 0.0002}); u3rBb.localSphere = u3rBms[0].sphere;
-                                                (void)u3rBsc.createEntity(u3rBa); (void)u3rBsc.createEntity(u3rBb);
-                                                u3rBsc.evaluateHierarchy(jobs);
-                                                std::vector<u32> u3rReb;
-                                                u3rBsc.evaluateCadGenerators(u3rBms, u3rReb, {}, {}, &jobs);
-                                                u3rBsc.evaluateHierarchy(jobs);
-                                                const u32 u3rBMi = u3rBsc.meshIndices()[u3rBsc.toDense(u3rBoolId)];
-                                                f64 u3rBvol = 0.0, u3rBloX = 1e30, u3rBhiX = -1e30;
-                                                if (u3rBMi < u3rBms.size()) {
-                                                    const auto& bm = u3rBms[u3rBMi];
-                                                    const Mat4d bpw = u3rBsc.placedEntityWorld(u3rBoolId, u3rBsc.worldTransforms()[u3rBsc.toDense(u3rBoolId)]);
-                                                    for (const auto& p : bm.positions) {
-                                                        const f64 wx = bpw.transformPoint({p.x, p.y, p.z}).x * 1000.0;
-                                                        u3rBloX = std::min(u3rBloX, wx); u3rBhiX = std::max(u3rBhiX, wx);
-                                                    }
-                                                    u3rBvol = std::abs(cad::computeSignedMeshVolume(bm)) * 1e9;
-                                                }
-                                                CHECK(u3rBMi < u3rBms.size() && u3rBms[u3rBMi].hasLocalOrigin() &&
-                                                      std::abs((u3rBhiX - u3rBloX) - 0.4) < 0.02 &&
-                                                      std::abs(u3rBvol - 0.056) < 0.002,
-                                                      "U3r distant 0.4mm Boolean Subtract at +10km preserves span/vol/localOrigin");
-                                                // Bake distant Boolean -> localOrigin folded & cleared, Undo restores
-                                                const auto u3rBBaked = u3rBsc.bakeGeneratorToEntities(u3rBoolId, true);
-                                                u3rBsc.evaluateHierarchy(jobs);
-                                                const u32 u3rBakeMi = u3rBBaked.empty() ? kInvalidU32 : u3rBsc.meshIndices()[u3rBsc.toDense(u3rBBaked[0])];
-                                                CHECK(u3rBakeMi < u3rBms.size() && !u3rBms[u3rBakeMi].hasLocalOrigin() &&
-                                                      std::abs(u3rBsc.worldTransforms()[u3rBsc.toDense(u3rBBaked[0])].translationVec().x - 10000.0) < 0.01,
-                                                      "U3r bake distant Boolean folds localOrigin cleanly");
-                                                CHECK(u3rBsc.undo(), "U3r undo distant Boolean bake");
-                                                // Shared subset builder + atomic createOnly write check
-                                                SceneStore u3rSub; std::string u3rSubErr;
-                                                const std::vector<EntityId> u3rIds{u3rBoolId};
-                                                CHECK(editor::buildSubsetSceneForIds(u3rBsc, u3rIds, u3rSub, u3rSubErr) && u3rSub.count() >= 1u,
-                                                      "U3r shared buildSubsetSceneForIds ok");
-                                                const auto u3rTmpFile = std::filesystem::temp_directory_path() /
-                                                    ("frame_u3r_co_" + u3rBsc.allocateFreshGuid().toHex() + ".hash");
-                                                const u8 u3rSample[4] = {'H','A','S','H'};
-                                                std::string u3rIoErr;
-                                                const bool u3rW1 = editor::writeBytesToFile(u3rTmpFile, u3rSample, true, u3rIoErr);
-                                                const bool u3rW2 = editor::writeBytesToFile(u3rTmpFile, u3rSample, true, u3rIoErr);
-                                                std::error_code u3rRmEc; std::filesystem::remove(u3rTmpFile, u3rRmEc);
-                                                CHECK(u3rW1 && !u3rW2 && u3rIoErr.find("FILE_EXISTS") != std::string::npos,
-                                                      "U3r shared writeBytesToFile enforces createOnly");
-                                                // Distant +10 km Boolean with Float64 cagePoints preserves display edges without Float32 pre-quantization
-                                                {
-                                                    const CanonicalMesh& fc = u3rBms[0];
-                                                    const Mat4d mxA = Mat4d::translation({10000000.0, 0.0, 0.0});
-                                                    const Mat4d mxB = Mat4d::translation({10000000.2, 0.2, 0.2});
-                                                    std::vector<f32> fcMm(fc.positions.size() * 3u);
-                                                    for (size_t vi = 0; vi < fc.positions.size(); ++vi) {
-                                                        fcMm[vi * 3u + 0u] = fc.positions[vi].x * 1000.0f;
-                                                        fcMm[vi * 3u + 1u] = fc.positions[vi].y * 1000.0f;
-                                                        fcMm[vi * 3u + 2u] = fc.positions[vi].z * 1000.0f;
-                                                    }
-                                                    cad::boolean_kernel::RawPart pA{fcMm.data(), static_cast<u32>(fc.positions.size()), fc.indices.data(), static_cast<u32>(fc.indices.size()), nullptr, {}, true};
-                                                    cad::boolean_kernel::RawPart pB{fcMm.data(), static_cast<u32>(fc.positions.size()), fc.indices.data(), static_cast<u32>(fc.indices.size()), nullptr, {}, true};
-                                                    std::memcpy(pA.matrix.data(), mxA.m, sizeof(mxA.m));
-                                                    std::memcpy(pB.matrix.data(), mxB.m, sizeof(mxB.m));
-                                                    cad::boolean_kernel::EvaluateSession bSess{};
-                                                    std::string bErr;
-                                                    const bool bOk = cad::boolean_kernel::beginBooleanSession(
-                                                        cad::boolean_kernel::Op::Difference, std::span(&pA, 1), std::span(&pB, 1), {}, {}, false, false, bSess, bErr, &jobs);
-                                                    // Exact 0.4 mm cube edge at X in [9999999.8, 10000000.2] mm — Float32 would collapse both to 10000000.0!
-                                                    const f64 cageF64[6] = {9999999.8, -0.2, -0.2, 10000000.2, -0.2, -0.2};
-                                                    const u32 cageLines[2] = {0u, 2u};
-                                                    const auto bRes = bOk ? cad::boolean_kernel::finishBooleanSession(bSess, nullptr, {}, cageLines, cageF64) : cad::boolean_kernel::BooleanResult{};
-                                                    bool matchedEdge = false;
-                                                    for (size_t ei = 0; ei + 1 < bRes.displayEdges.size(); ei += 2) {
-                                                        const u32 ia = bRes.displayEdges[ei], ib = bRes.displayEdges[ei + 1];
-                                                        if (ia * 3u + 2u < bRes.positions.size() && ib * 3u + 2u < bRes.positions.size()) {
-                                                            const f64 dx = std::abs(static_cast<f64>(bRes.positions[ib * 3u]) - static_cast<f64>(bRes.positions[ia * 3u]));
-                                                            if (dx > 0.35) matchedEdge = true;
-                                                        }
-                                                    }
-                                                    CHECK(bOk && bRes.ok && bRes.report.trusted && bRes.hasLocalOrigin &&
-                                                          !bRes.displayEdges.empty() && matchedEdge,
-                                                          "U3r distant +10km Boolean finishBooleanSession preserves Float64 cagePoints display edges");
-                                                }
-                                            }
-                                            testU3sDistantSplineGenerators(jobs);
-                                            testU3tRetopoViewportAndTools(jobs);
-                                            // C3-DELTA Slice 1 extended controls: quality relax (fast=false), sibling overlap/disjoint, moved parent + disable
-                                            {
-                                                cad::UniteParams upQ = up; upQ.fast = false;
-                                                CanonicalMesh q0{}, q10{};
-                                                cad::UniteOperand qo0{&cube04, Mat4d::identity(), kInvalidU32};
-                                                cad::UniteOperand qo10{&cube04, Mat4d::translation({10000.0, 0.0, 0.0}), kInvalidU32};
-                                                CHECK(cad::computeMeshUnite(std::span(&qo0, 1), upQ, q0, &jobs, nullptr) &&
-                                                      cad::computeMeshUnite(std::span(&qo10, 1), upQ, q10, &jobs, nullptr),
-                                                      "U1-QUALITY-RELAX-10KM build ok");
-                                                f64 qs0x=0,qs0y=0,qs0z=0,qv0=0, qs1x=0,qs1y=0,qs1z=0,qv1=0;
-                                                Vec3d qc0{}, qc1{}; u32 qd0=0, qd1=0;
-                                                checkMeshQualityMm(q0, {0,0,0}, qs0x,qs0y,qs0z,qc0,qv0,qd0);
-                                                checkMeshQualityMm(q10, {10000,0,0}, qs1x,qs1y,qs1z,qc1,qv1,qd1);
-                                                CHECK(q10.indices.size() == q0.indices.size() && qd1 == 0u &&
-                                                      std::abs(qs1x - qs0x) < 0.005 && std::abs(qc1.x) < 0.005 &&
-                                                      std::abs(qv1 - qv0) <= 0.01 * std::abs(qv0),
-                                                      "U1-QUALITY-RELAX-10KM matches origin control");
-                                            }
-                                            for (f64 dxM : {0.0003, 0.0010}) {
-                                                CanonicalMesh s0{}, s10{};
-                                                cad::UniteOperand ops0[2] = {{&cube04, Mat4d::identity(), kInvalidU32}, {&cube04, Mat4d::translation({dxM, 0, 0}), kInvalidU32}};
-                                                cad::UniteOperand ops10[2] = {{&cube04, Mat4d::translation({10000, 0, 0}), kInvalidU32}, {&cube04, Mat4d::translation({10000 + dxM, 0, 0}), kInvalidU32}};
-                                                CHECK(cad::computeMeshUnite(ops0, up, s0, &jobs, nullptr) &&
-                                                      cad::computeMeshUnite(ops10, up, s10, &jobs, nullptr),
-                                                      "U1-SIBLING-10KM build ok");
-                                                f64 sx0=0,sy0=0,sz0=0,v0=0, sx1=0,sy1=0,sz1=0,v1=0;
-                                                Vec3d c0{}, c1{}; u32 dg0=0, dg1=0;
-                                                checkMeshQualityMm(s0, {dxM * 0.5, 0, 0}, sx0,sy0,sz0,c0,v0,dg0);
-                                                checkMeshQualityMm(s10, {10000 + dxM * 0.5, 0, 0}, sx1,sy1,sz1,c1,v1,dg1);
-                                                CHECK(s10.indices.size() == s0.indices.size() && dg1 == 0u &&
-                                                      std::abs(sx1 - sx0) < 0.005 && std::abs(c1.x) < 0.005 &&
-                                                      std::abs(v1 - v0) <= 0.01 * std::abs(v0),
-                                                      "U1-SIBLING-OVERLAP/DISJOINT-10KM matches origin control");
-                                            }
-                                            {
-                                                SceneStore pSc; std::vector<CanonicalMesh> pMs;
-                                                pSc.setCanonicalMeshesRef(&pMs); pSc.ensureDefaultMaterial();
-                                                pMs.push_back(cube04);
-                                                EntityCreateDesc pD{}; pD.kind = EntityKind::Group; pD.name = "P";
-                                                pD.local = SceneFrame::fromMm(Mat4d::translation({6e6, -3e6, 0.0}));
-                                                const EntityId pId = pSc.createEntity(pD);
-                                                EntityCreateDesc puD{}; puD.kind = EntityKind::Unite; puD.name = "U"; puD.parent = pId; puD.uniteParams = up;
-                                                const EntityId puId = pSc.createEntity(puD);
-                                                EntityCreateDesc pdD{}; pdD.name = "D"; pdD.parent = puId; pdD.meshIndex = 0u; pdD.localSphere = pMs[0].sphere;
-                                                pdD.local = SceneFrame::fromMm(Mat4d::translation({4e6, 1.3e7, 0.0}));
-                                                const EntityId pdId = pSc.createEntity(pdD);
-                                                pSc.evaluateHierarchy(jobs);
-                                                pSc.evaluateCadGenerators(pMs, rebuilt, {}, {}, &jobs);
-                                                pSc.evaluateHierarchy(jobs);
-                                                pSc.setLocalTransform(pId, SceneFrame::fromMm(Mat4d::translation({7e6, -1e6, 0.0})));
-                                                pSc.evaluateHierarchy(jobs);
-                                                std::vector<EvaluatedOccurrence> pOccs;
-                                                pSc.collectEvaluatedOccurrences(pOccs, false);
-                                                bool movedOk = false;
-                                                for (const auto& o : pOccs) {
-                                                    if (o.ownerId != puId || o.meshIndex >= pMs.size()) continue;
-                                                    const auto& m = pMs[o.meshIndex];
-                                                    f64 lo[3] = {1e30,1e30,1e30}, hi[3] = {-1e30,-1e30,-1e30};
-                                                    for (const auto& pt : m.positions) {
-                                                        const Vec3d w = o.world.transformPoint({pt.x, pt.y, pt.z}) * 1000.0;
-                                                        lo[0] = std::min(lo[0], w.x); hi[0] = std::max(hi[0], w.x);
-                                                        lo[1] = std::min(lo[1], w.y); hi[1] = std::max(hi[1], w.y);
-                                                        lo[2] = std::min(lo[2], w.z); hi[2] = std::max(hi[2], w.z);
-                                                    }
-                                                    movedOk = std::abs((hi[0]-lo[0])-0.4) < 0.005 && std::abs((hi[1]-lo[1])-0.4) < 0.005 &&
-                                                              std::abs((lo[0]+hi[0])*0.5 - 1.1e7) < 0.005 && std::abs((lo[1]+hi[1])*0.5 - 1.2e7) < 0.005;
-                                                }
-                                                pSc.setEnabled(puId, false);
-                                                pSc.collectEvaluatedOccurrences(pOccs, false);
-                                                bool dSurvived = false;
-                                                for (const auto& o : pOccs) if (o.ownerId == pdId) dSurvived = true;
-                                                CHECK(movedOk && dSurvived, "U1-MOVED-PARENT-10KM tracks parent move and disable preserves operand D");
-                                            }
-                                            // C3-DELTA Section 4 regressions: Undo Delete (createEntity localOrigin), TransformGizmo computeFrame + vertex snap, scene.connect
-                                            {
-                                                SceneStore udSc; std::vector<CanonicalMesh> udMs;
-                                                udSc.setCanonicalMeshesRef(&udMs); udSc.ensureDefaultMaterial();
-                                                udMs.push_back(cube04);
-                                                EntityCreateDesc udU{}; udU.kind = EntityKind::Unite; udU.name = "UDU"; udU.uniteParams = up;
-                                                const EntityId udUId = udSc.createEntity(udU);
-                                                const Guid128 udUGuid = udSc.guids()[udSc.toDense(udUId)];
-                                                EntityCreateDesc udD{}; udD.name = "UDD"; udD.parent = udUId; udD.meshIndex = 0u; udD.localSphere = udMs[0].sphere;
-                                                udD.local = Mat4d::translation({10000.0, 0.0, 0.0});
-                                                udSc.createEntity(udD);
-                                                udSc.evaluateHierarchy(jobs);
-                                                udSc.evaluateCadGenerators(udMs, rebuilt, {}, {}, &jobs);
-                                                udSc.evaluateHierarchy(jobs);
-                                                const std::vector<EntityId> toDel{udUId};
-                                                udSc.deleteEntitiesWithUndo(toDel);
-                                                CHECK(!udSc.findByGuid(udUGuid).isValid(), "C-260 deleteEntitiesWithUndo removes distant Unite");
-                                                CHECK(udSc.undo(), "C-260 Undo delete distant Unite ok");
-                                                udSc.evaluateHierarchy(jobs);
-                                                const EntityId restoredU = udSc.findByGuid(udUGuid);
-                                                CHECK(restoredU.isValid() && std::abs(udSc.entityMeshLocalOrigin(restoredU).x - 10000.0) < 1e-3,
-                                                      "C-260 Undo delete restores entityMeshLocalOrigin_ without CAD rebuild");
-                                                std::vector<EvaluatedOccurrence> udOccs;
-                                                udSc.collectEvaluatedOccurrences(udOccs, false);
-                                                bool udOccOk = false;
-                                                for (const auto& o : udOccs) {
-                                                    if (o.ownerId != restoredU || o.meshIndex >= udMs.size()) continue;
-                                                    const auto& m = udMs[o.meshIndex];
-                                                    f64 loX = 1e30, hiX = -1e30;
-                                                    for (const auto& pt : m.positions) {
-                                                        const f64 x = o.world.transformPoint({pt.x, pt.y, pt.z}).x * 1000.0;
-                                                        loX = std::min(loX, x); hiX = std::max(hiX, x);
-                                                    }
-                                                    udOccOk = std::abs((hiX - loX) - 0.4) < 0.05 && std::abs((loX + hiX) * 0.5 - 1e7) < 1e-2;
-                                                }
-                                                const auto udHits = editor::rayPickAllEntities(udSc, udMs, {10000.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
-                                                const auto udMiss = editor::rayPickAllEntities(udSc, udMs, {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
-                                                CHECK(udOccOk && !udHits.empty() && udHits[0].id == restoredU && udMiss.empty(),
-                                                      "C-260 Undo delete keeps distant Unite at +10km for occurrences and ray pick");
-
-                                                // TransformGizmo::computeFrame on {restoredU (+10km), originCube (0)}
-                                                EntityCreateDesc originBox{}; originBox.name = "OriginBox"; originBox.kind = EntityKind::Mesh;
-                                                originBox.meshIndex = 0u; originBox.localSphere = udMs[0].sphere;
-                                                const EntityId originId = udSc.createEntity(originBox);
-                                                udSc.evaluateHierarchy(jobs);
-                                                const EntityId pairSel[2] = {restoredU, originId};
-                                                udSc.setSelection(pairSel);
-                                                editor::TransformGizmo gizU{};
-                                                Vec3d pivU{}; Mat4d basU{};
-                                                CHECK(gizU.computeFrame(udSc, pivU, basU) && std::abs(pivU.x - 5000.0) < 1.0,
-                                                      "C-260 TransformGizmo::computeFrame includes distant Unite localOrigin");
-
-                                                // TransformGizmo vertex snap onto distant Unite corner
-                                                EntityCreateDesc snapCube{}; snapCube.name = "SnapSrc"; snapCube.kind = EntityKind::Mesh;
-                                                snapCube.meshIndex = 0u; snapCube.localSphere = udMs[0].sphere;
-                                                snapCube.local = Mat4d::translation({10000.001, 0.0, 0.0});
-                                                const EntityId snapId = udSc.createEntity(snapCube);
-                                                udSc.evaluateHierarchy(jobs);
-                                                udSc.selectSingle(snapId);
-                                                ViewportCamera snapCam;
-                                                snapCam.setTargetAndAngles({10000.0005, 0.0, 0.0}, 0.0, 0.0, 0.01);
-                                                snapCam.updateMatrices(800.0f / 600.0f, {10000.0005, 0.0, 0.0});
-                                                const u32 udUMi = udSc.meshIndices()[udSc.toDense(restoredU)];
-                                                const Mat4d udUW = udSc.placedEntityWorld(restoredU, udSc.worldTransforms()[udSc.toDense(restoredU)]);
-                                                Vec2f cornerPx{};
-                                                const Vec3d cornerW = udUW.transformPoint({udMs[udUMi].positions[0].x, udMs[udUMi].positions[0].y, udMs[udUMi].positions[0].z});
-                                                const bool projOk = snapCam.projectWorldToScreen(cornerW, 800, 600, cornerPx, nullptr);
-                                                gizU.setSnapEnabled(true);
-                                                const bool dragStarted = gizU.beginDrag(udSc, snapCam, 800, 600, 1.0f, 400.0f, 300.0f, false, udMs, editor::GizmoPart::MoveX);
-                                                if (dragStarted && projOk) {
-                                                    gizU.updateDrag(udSc, snapCam, 800, 600, cornerPx.x, cornerPx.y, false, udMs);
-                                                }
-                                                const bool snapOk = dragStarted && projOk && gizU.hasActiveSnapTarget() &&
-                                                                    std::abs(gizU.activeSnapWorld().x - 10000.0) < 0.01;
-                                                if (dragStarted) gizU.cancelDrag(udSc);
-                                                CHECK(snapOk, "C-260 TransformGizmo vertex snap hits distant Unite at +10km");
-
-                                                // scene.connect multi-mesh with distant Unite + nearby cube at +10km + 1mm
-                                                editor::CommandBus cbU;
-                                                editor::registerCoreSceneCommands(cbU, udSc, nullptr, &udMs);
-                                                const auto connResU = cbU.dispatch("scene.connect", {{"ids", std::vector<EntityId>{restoredU, snapId}}});
-                                                udSc.evaluateHierarchy(jobs);
-                                                bool connBoundsOk = false;
-                                                if (connResU.ok && connResU.affectedEntity.isValid()) {
-                                                    const u32 cSlot = udSc.toDense(connResU.affectedEntity);
-                                                    const u32 cMi = udSc.meshIndices()[cSlot];
-                                                    if (cMi < udMs.size() && !udMs[cMi].positions.empty()) {
-                                                        const Mat4d cW = udSc.placedEntityWorld(connResU.affectedEntity, udSc.worldTransforms()[cSlot]);
-                                                        f64 loX = 1e30, hiX = -1e30;
-                                                        for (const auto& pt : udMs[cMi].positions) {
-                                                            const f64 x = cW.transformPoint({pt.x, pt.y, pt.z}).x * 1000.0;
-                                                            loX = std::min(loX, x); hiX = std::max(hiX, x);
-                                                        }
-                                                        connBoundsOk = loX > 9999999.5 && hiX < 10000001.5 && std::abs((hiX - loX) - 1.4) < 0.1;
-                                                    }
-                                                }
-                                                CHECK(connResU.ok && connBoundsOk, "C-260 scene.connect preserves distant Unite world placement");
-                                            }
-                                        }
-
-                                        // C-262: spline_primitives rejects overflow/NaN/negative inputs
-                                        spline_primitives::ProfileParams pg{}; pg.teeth = 20.0; pg.moduleMm = 1e308;
-                                        spline_primitives::ProfileParams ps{}; ps.w = -10.0; ps.h = 5.0;
-                                        spline_primitives::ProfileParams pt{}; pt.text = "A"; pt.textHeight = -5.0;
-                                        spline_primitives::BuiltPrimitive bp{};
-                                        CHECK(!spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Gear, pg, bp) &&
-                                              !spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Square, ps, bp) &&
-                                              !spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Text, pt, bp),
-                                              "C-262 spline_primitives rejects overflow/negative dims");
-
-                                        // C-268: quad_spline_patch rejects OOB index & NaN creaseAngleDeg
-                                        CanonicalMesh badQ = primitives::makeCube(1.0f, 1.0f, 1.0f);
-                                        badQ.indices[0] = 999999u;
-                                        cad::QuadSplinePatchParams qp{};
-                                        SplineCageData qc{};
-                                        const bool oobRejQ = !cad::convertMeshToQuadSplinePatch(badQ, qp, qc);
-                                        qp.creaseAngleDeg = std::numeric_limits<f32>::quiet_NaN();
-                                        const bool nanCreaseRejQ = !cad::convertMeshToQuadSplinePatch(primitives::makeCube(1.0f, 1.0f, 1.0f), qp, qc);
-                                        CHECK(oobRejQ && nanCreaseRejQ, "C-268 quad_spline_patch rejects OOB and NaN creaseAngleDeg");
-
-                                        // C-269: boolean_planar rejects [-1e308,+1e308] overflow
-                                        using V2 = std::array<f64, 2>;
-                                        std::vector<std::vector<V2>> bigA = {{{-1e308,-1e308},{1e308,-1e308},{1e308,1e308},{-1e308,1e308}}};
-                                        std::vector<std::vector<V2>> bigB = {{{0,0},{1e307,0},{1e307,1e307},{0,1e307}}};
-                                        CHECK(!cad::boolean_kernel::evaluatePlanarBoolean(bigA, bigB, cad::boolean_kernel::Op::Union, nullptr).ok,
-                                              "C-269 boolean_planar rejects bounds overflow");
-
-                                        // C-274/C-275/C-277: spline tools reject OOB cage indices cleanly
-                                        SplineCageData badCage{};
-                                        badCage.vertices = {{"v1", {0,0,0}}, {"v2", {10,0,0}}};
-                                        badCage.segments = {{"s1", 0u, 999u, {}, {}, "q1"}};
-                                        spline_line_cut::Options lco{}; lco.line = {{-5, 5}, {15, 5}};
-                                        spline_line_cut::Result lcr{};
-                                        spline_bevel::BevelArgs bva{}; bva.curve = true; bva.size = 1.0;
-                                        spline_bevel::BevelResult bvr{};
-                                        CHECK(!spline_outline_cage::analyzeSplineOutline(badCage, {"s1"}).ok &&
-                                              !spline_line_cut::execute(badCage, lco, lcr) &&
-                                              !spline_bevel::bevelCage(badCage, bva, bvr),
-                                              "C-274/C-275/C-277 outline/lineCut/bevel reject OOB spline cage");
-                                    }
-                                    {
-                                        // Batch 3 (C-263/C-270/C-272/C-278/C-284..287/C-292..295/C-297) regressions
-                                        // C-263: procedural_plants rejects NaN spread and 1e42 heightMm; tag.set clamps substeps=3e9 -> 32
-                                        plants::PlantParams pp = plants::defaultPlantParams(plants::PlantPreset::Oak);
-                                        pp.spread = std::numeric_limits<f64>::quiet_NaN();
-                                        plants::WebPlantResult webOut{};
-                                        const bool plantNanRej = !plants::generateProceduralPlantWeb(pp, false, webOut);
-                                        pp = plants::defaultPlantParams(plants::PlantPreset::Oak);
-                                        pp.heightMm = 1.0e42;
-                                        const bool plantBigRej = !plants::generateProceduralPlantWeb(pp, false, webOut);
-                                        CHECK(plantNanRej && plantBigRej, "C-263 procedural_plants rejects NaN spread and 1e42 heightMm");
-
-                                        // C-270: animation_eval rejects +Inf/NaN tangents cleanly
-                                        anim::AxisKey ak[2]{};
-                                        ak[0].frame = 0.0; ak[0].value = 0.0; ak[0].mode = static_cast<u8>(anim::KeyMode::Soft); ak[0].hasTout = 1u; ak[0].tout = std::numeric_limits<f64>::infinity();
-                                        ak[1].frame = 10.0; ak[1].value = 100.0; ak[1].mode = static_cast<u8>(anim::KeyMode::Soft); ak[1].autoTangent = 1u;
-                                        f64 ctrl8[8]{};
-                                        const bool segOk = anim::segmentControl(ak, 2u, 0u, ctrl8);
-                                        bool ctrlFin = segOk;
-                                        for (f64 v : ctrl8) if (!std::isfinite(v)) ctrlFin = false;
-                                        const f64 segEval = anim::evalCubicSegment(0.0, 0.0, anim::KeyMode::Soft,
-                                            std::numeric_limits<f64>::infinity(), 10.0, 10.0, 100.0, anim::KeyMode::Soft, -3.0, 0.0, 5.0);
-                                        CHECK(ctrlFin && std::isfinite(segEval), "C-270 animation_eval guards +Inf/NaN tangents");
-
-                                        // C-278/C-284/C-285/C-286: OOB index rejection in retopology, uv_tools & canonical_mesh
-                                        CanonicalMesh oobM = primitives::makeCube(10.0f, 10.0f, 10.0f);
-                                        oobM.indices[0] = 0x3FFFFFFFu;
-                                        CanonicalMesh retopoOut{};
-                                        cad::RetopoParams rp{}; rp.targetTriangles = 4u;
-                                        const u32 selF[1] = {0u};
-                                        CHECK(!cad::subdivideMesh(oobM, 1u, false, retopoOut) &&
-                                              !cad::retopologizeSelectedFaces(oobM, selF, rp, retopoOut) &&
-                                              !uv_tools::projectUvBox(oobM, 1.0f) &&
-                                              !uv_tools::projectUvPlanar(oobM, 1u) &&
-                                              !uv_tools::unwrapUvSmart(oobM, {}) &&
-                                              uv_tools::computeUvDiagnostics(oobM).triCount == 0u &&
-                                              buildMeshlets(oobM).meshlets.empty(),
-                                              "C-278/C-284..286 retopo/uv_tools/canonical_mesh reject OOB indices");
-                                        oobM.computeSmoothNormals();
-
-                                        // C-285: projectUvPlanar handles >1e30f coordinates without hardcoded 1e30f clamp
-                                        CanonicalMesh farM = primitives::makeCube(1e29f, 1e29f, 1e29f);
-                                        for (Vec3f& p : farM.positions) p.x += 2e30f;
-                                        const bool farPlanarOk = uv_tools::projectUvPlanar(farM, 1u);
-                                        f32 minU = std::numeric_limits<f32>::infinity(), maxU = -std::numeric_limits<f32>::infinity();
-                                        for (const Vec2f& uv : farM.uvs) { minU = std::min(minU, uv.x); maxU = std::max(maxU, uv.x); }
-                                        CHECK(farPlanarOk && minU >= 0.0f && minU <= 0.05f && maxU >= 0.95f && maxU <= 1.0f,
-                                              "C-285 projectUvPlanar uses +/-inf bounds for >1e30f coordinates");
-
-                                        // C-272: connectMeshes rejects NaN transform and applyLogicalVertexDelta rejects NaN matrix
-                                        CanonicalMesh cm1 = primitives::makeCube(1.0f, 1.0f, 1.0f);
-                                        Mat4d nanMat = Mat4d::identity();
-                                        nanMat.m[12] = std::numeric_limits<f64>::quiet_NaN();
-                                        mesh_edit::ConnectSource cs{&cm1, nanMat, kInvalidU32};
-                                        CanonicalMesh connOut{};
-                                        const auto topo1 = mesh_edit::LogicalMeshTopology::build(cm1);
-                                        const auto beforePos1 = cm1.positions;
-                                        const u32 lv0 = 0u;
-                                        mesh_edit::applyLogicalVertexDelta(cm1, topo1, std::span(&lv0, 1), beforePos1, nanMat);
-                                        CHECK(!mesh_edit::connectMeshes(std::span(&cs, 1), connOut) &&
-                                              std::isfinite(cm1.positions[0].x),
-                                              "C-272 connectMeshes and applyLogicalVertexDelta reject NaN transforms");
-
-                                        // C-295: rayPickAllEntities handles OOB indices and picks 0.4 um micro-triangle
-                                        SceneStore microSc;
-                                        std::vector<CanonicalMesh> microMs;
-                                        CanonicalMesh micro{};
-                                        const f32 s = 4.0e-7f;
-                                        micro.positions = {{-s, -s, 0.0f}, {s, -s, 0.0f}, {-s, s, 0.0f}};
-                                        micro.indices = {0u, 1u, 2u};
-                                        micro.recomputeBounds();
-                                        microMs.push_back(micro);
-                                        EntityCreateDesc md{}; md.name = "Micro"; md.kind = EntityKind::Mesh; md.meshIndex = 0u; md.localSphere = micro.sphere;
-                                        const EntityId mId = microSc.createEntity(md);
-                                        microSc.evaluateHierarchy(jobs);
-                                        const auto mHits = editor::rayPickAllEntities(microSc, microMs, {-static_cast<f64>(s) / 3.0, -static_cast<f64>(s) / 3.0, 1.0e-4}, {0.0, 0.0, -1.0}, 8);
-                                        microMs[0].indices[0] = 999999u;
-                                        const auto oobHits = editor::rayPickAllEntities(microSc, microMs, {0.0, 0.0, 1.0e-4}, {0.0, 0.0, -1.0}, 8);
-                                        CHECK(!mHits.empty() && mHits[0].id == mId && oobHits.empty(),
-                                              "C-295 rayPickAllEntities picks 0.4um triangle and guards OOB indices");
-
-                                        // C-287/C-292/C-293/C-294: setLiveBatch(local) reverse-order overflow, animation.key bounds & budget, uv.set empty reject
-                                        SceneStore b3Sc;
-                                        std::vector<CanonicalMesh> b3Ms;
-                                        b3Sc.setCanonicalMeshesRef(&b3Ms);
-                                        b3Sc.ensureDefaultMaterial();
-                                        editor::CommandBus b3Bus;
-                                        editor::registerCoreSceneCommands(b3Bus, b3Sc, nullptr, &b3Ms);
-                                        b3Ms.push_back(primitives::makeCube(10.0f, 10.0f, 10.0f));
-                                        EntityCreateDesc pd{}; pd.name = "P"; pd.kind = EntityKind::Group;
-                                        const EntityId pId = b3Sc.createEntity(pd);
-                                        EntityCreateDesc cd{}; cd.name = "C"; cd.kind = EntityKind::Mesh; cd.meshIndex = 0u; cd.parent = pId;
-                                        const EntityId cId = b3Sc.createEntity(cd);
-                                        b3Sc.evaluateHierarchy(jobs);
-                                        const std::string pHex = b3Sc.guids()[b3Sc.toDense(pId)].toHex();
-                                        const std::string cHex = b3Sc.guids()[b3Sc.toDense(cId)].toHex();
-                                        const auto revRes = b3Bus.dispatch("transform.setLiveBatch", {
-                                            {"coordinates", std::string("local")},
-                                            {"items", "[{\"id\":\"" + cHex + "\",\"position\":[1e200,0,0]},{\"id\":\"" + pHex + "\",\"scale\":[1e200,1,1]}]"}
-                                        });
-                                        const auto hugeKey = b3Bus.dispatch("animation.key", {
-                                            {"id", cId}, {"path", std::string("position")}, {"frame", i64{1000000000}}, {"value", std::string("[1,0,0]")}
-                                        });
-                                        const auto negKey = b3Bus.dispatch("animation.key", {
-                                            {"id", cId}, {"path", std::string("scale")}, {"frame", i64{0}}, {"value", std::string("[-10,1,1]")}
-                                        });
-                                        const auto emptyUv = b3Bus.dispatch("uv.set", {{"id", cId}, {"remove", false}});
-                                        EntityCreateDesc sd{}; sd.name = "S"; sd.kind = EntityKind::Spline;
-                                        const EntityId spId = b3Sc.createEntity(sd);
-                                        const auto tagSub = b3Bus.dispatch("tag.set", {
-                                            {"ids", std::vector<EntityId>{spId}}, {"kind", std::string("physics")},
-                                            {"enabled", true}, {"params", std::string("{\"substeps\":3000000000}")}
-                                        });
-                                        CHECK(!revRes.ok && !hugeKey.ok && !negKey.ok && !emptyUv.ok &&
-                                              tagSub.ok && b3Sc.physicsTag(spId) && b3Sc.physicsTag(spId)->iterations == 32u,
-                                              "C-263/C-287/C-292/C-294 liveBatch overflow, anim.key bounds/negScale, uv.set empty & substeps clamp");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    }
+}
+
+// Batch 3E-1 unit tests: C-222..C-227, C-232..C-237, C-241..C-246
+static void testViewAndAnimationInputs() {
+    const f64 kNan3e = std::numeric_limits<f64>::quiet_NaN();
+    const f64 kInf3e = std::numeric_limits<f64>::infinity();
+
+    // C-234: iterative decodeGltfWeb handles 6000-node chain without stack overflow
+    {
+        const char* b64_3e = "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA";
+        std::ostringstream g3e;
+        g3e << "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+            << "\"buffers\":[{\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64," << b64_3e << "\"}],"
+            << "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],"
+            << "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}],"
+            << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"nodes\":[";
+        for (int ni3e = 0; ni3e < 6000; ++ni3e) {
+            if (ni3e > 0) g3e << ",";
+            if (ni3e + 1 < 6000) g3e << "{\"children\":[" << (ni3e + 1) << "]}";
+            else g3e << "{\"mesh\":0}";
+        }
+        g3e << "]}";
+        const std::string gs3e = g3e.str();
+        io::ParsedGltfScene go3e{};
+        std::string ge3e;
+        const bool gOk3e = io::decodeGltfWeb(
+            std::span<const u8>(reinterpret_cast<const u8*>(gs3e.data()), gs3e.size()), {}, go3e, &ge3e);
+        CHECK(gOk3e && go3e.objects.size() == 6000u,
+              "C-234 decodeGltfWeb decodes 6000-node chain iteratively");
+    }
+
+    // C-235: FastPatch reuse OOB, NaN vertex, and +Inf lodScale rejected
+    {
+        fast_patch::FastPatchCageInput fp3e{};
+        fp3e.approxAngle = 10.0;
+        fp3e.vertices = {{0,0,0},{1,0,0},{1,1,0},{0,1,0}};
+        auto addE3e = [&](const char* id3e, u32 a3e, u32 b3e) {
+            fast_patch::FastPatchEdgeInput e3e{}; e3e.id = id3e; e3e.a = a3e; e3e.b = b3e;
+            const Vec3d d3e = fp3e.vertices[b3e] - fp3e.vertices[a3e];
+            e3e.ha = d3e * (1.0 / 3.0); e3e.hb = d3e * (-1.0 / 3.0);
+            fp3e.edges.push_back(std::move(e3e));
+        };
+        addE3e("s1", 0, 1); addE3e("s2", 1, 2); addE3e("s3", 2, 3); addE3e("s4", 3, 0);
+        fast_patch::FastPatchCellInput c3e{}; c3e.planar = true;
+        c3e.loops.push_back({{0, false},{1, false},{2, false},{3, false}});
+        fp3e.fills.push_back(std::move(c3e));
+        fast_patch::FastPatchReuseInput ru3e{};
+        ru3e.oldEdgeSubdivs = {4u, 4u, 4u, 4u};
+        ru3e.oldEdgeVertOffset = {500000000u, 7u, 10u, 13u};
+        ru3e.oldParameters = {0.25, 0.5, 0.75};
+        fast_patch::FastPatchCompileOptions fo3e{}; fo3e.mode = fast_patch::FastPatchMode::Cad; fo3e.reuse = &ru3e;
+        fast_patch::FastPatchTopologyResult fr3e{};
+        const bool oobRej3e = !fast_patch::compileFastPatchTopology(fp3e, fo3e, fr3e);
+        fast_patch::FastPatchCompileOptions fi3e{}; fi3e.lodScale = kInf3e;
+        const bool infRej3e = !fast_patch::compileFastPatchTopology(fp3e, fi3e, fr3e);
+        fp3e.vertices[0].x = kNan3e;
+        fast_patch::FastPatchCompileOptions fn3e{};
+        const bool nanRej3e = !fast_patch::compileFastPatchTopology(fp3e, fn3e, fr3e);
+        CHECK(oobRej3e && infRej3e && nanRej3e,
+              "C-235 compileFastPatchTopology rejects reuse OOB, Inf lodScale, and NaN vertices");
+    }
+
+    // C-232/C-233: SVG <use> bomb & DXF empty-block bomb terminate fast
+    {
+        std::ostringstream svg3e;
+        svg3e << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><defs><g id=\"g0\"/>";
+        for (int lv3e = 1; lv3e <= 20; ++lv3e) {
+            svg3e << "<g id=\"g" << lv3e << "\">";
+            for (int f3e = 0; f3e < 4; ++f3e) svg3e << "<use href=\"#g" << (lv3e - 1) << "\"/>";
+            svg3e << "</g>";
+        }
+        svg3e << "</defs><use href=\"#g20\"/><path d=\"M 0 0 L 10 0 L 10 10 Z\"/></svg>";
+        const std::string ss3e = svg3e.str();
+        io::ParsedSvgScene so3e{}; io::SvgDecodeOptions sop3e{}; sop3e.strictNamespace = false; sop3e.preserveGroups = false;
+        const f64 svgT0 = Clock::nowMs();
+        (void)io::decodeSvgWeb(std::span<const u8>(reinterpret_cast<const u8*>(ss3e.data()), ss3e.size()), "b.svg", so3e, nullptr, sop3e);
+        CHECK((Clock::nowMs() - svgT0) < 500.0,
+              "C-232 decodeSvgWeb caps exponential <use> DAG visits");
+
+        const std::string dxf3e =
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n8\n0\n2\nE\n70\n0\n10\n0\n20\n0\n30\n0\n0\nENDBLK\n"
+            "0\nBLOCK\n8\n0\n2\nB\n70\n0\n10\n0\n20\n0\n30\n0\n"
+            "0\nINSERT\n8\n0\n2\nE\n10\n0\n20\n0\n30\n0\n70\n1000\n71\n100\n0\nENDBLK\n0\nENDSEC\n"
+            "0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nB\n10\n0\n20\n0\n30\n0\n70\n1000\n71\n100\n0\nENDSEC\n0\nEOF\n";
+        io::ParsedDxfScene do3e{};
+        CHECK(!io::parseDxfWeb(std::span<const u8>(reinterpret_cast<const u8*>(dxf3e.data()), dxf3e.size()), do3e),
+              "C-233 parseDxfWeb aborts empty-block INSERT bomb");
+    }
+
+    // C-237: morph_math NaN guards
+    {
+        morph_math::MorphModel mm3e{};
+        mm3e.reference.vertices = {{"v0", {0,0,0}}, {"v1", {10,0,0}}};
+        morph_math::MorphChannel mc3e{}; mc3e.id = "m0"; mc3e.minVal = 0.0; mc3e.maxVal = 1.0;
+        mc3e.directDeltas = true; mc3e.deltas = {{"v0", {10,0,0}}};
+        mm3e.morphs.push_back(mc3e);
+        const std::vector<f64> nw3e = {kNan3e};
+        const auto ev3e = morph_math::evaluateModel(mm3e, nw3e);
+        const std::vector<morph_math::InverseTarget> tg3e = {{"v0", {5,0,0}, 1.0}};
+        morph_math::InverseOptions io3e{}; io3e.damping = kNan3e;
+        const auto ir3e = morph_math::solveInverse(mm3e, tg3e, io3e);
+        const std::vector<morph_math::InverseTarget> nt3e = {{"v0", {kNan3e,0,0}, 1.0}};
+        const auto nr3e = morph_math::solveInverse(mm3e, nt3e, {});
+        CHECK(!ev3e.pts.empty() && std::isfinite(ev3e.pts[0].x) &&
+                  ir3e.converged && std::abs(ir3e.values[0] - 0.5) < 1e-2 &&
+                  std::isfinite(nr3e.error),
+              "C-237 morph_math guards NaN weight, damping, and target");
+    }
+
+    // C-222/C-223: CAD generators NaN reject & 0.4 mm micro Lathe/Sweep
+    {
+        SplineCageData tr3e{};
+        tr3e.vertices = {{"v1",{0.0002,0,0}},{"v2",{0.0006,0,0}},{"v3",{0.0006,0.0004,0}},{"v4",{0.0002,0.0004,0}}};
+        tr3e.segments = {{"s1",0,1,{},{},"q1"},{"s2",1,2,{},{},"q1"},{"s3",2,3,{},{},"q1"},{"s4",3,0,{},{},"q1"}};
+        tr3e.sequences = {{"q1",true,0,{0,1,2,3}}};
+        SplineCageData tp3e{};
+        tp3e.vertices = {{"v1",{0,0,0}},{"v2",{0,0,0.00015}}};
+        tp3e.segments = {{"s1",0,1,{},{},"q1"}};
+        tp3e.sequences = {{"q1",false,0,{0}}};
+        cad::ExtrudeParams ep3e{}; ep3e.depth = kNan3e;
+        cad::LatheParams lp3e{}; lp3e.segments = 16u; lp3e.angleDeg = 360.0;
+        cad::LatheParams lpn3e{}; lpn3e.angleDeg = kNan3e;
+        cad::SweepParams sp3e{}; sp3e.pathSubdiv = 8u; sp3e.profileSubdiv = 4u;
+        cad::SweepParams spn3e{}; spn3e.twistDeg = kNan3e;
+        CanonicalMesh em3e, lm3e, sm3e;
+        CHECK(!cad::generateExtrude(tr3e, ep3e, em3e) &&
+                  !cad::generateLathe(tr3e, lpn3e, lm3e) &&
+                  !cad::generateSweep(tr3e, tp3e, spn3e, sm3e) &&
+                  cad::generateLathe(tr3e, lp3e, lm3e) && lm3e.indices.size() >= 30u &&
+                  cad::generateSweep(tr3e, tp3e, sp3e, sm3e) && sm3e.indices.size() >= 30u,
+              "C-222/C-223 CAD generators reject NaN and preserve 0.4 mm micro Lathe/Sweep");
+    }
+
+    // C-226/C-242/C-243/C-244/C-245/C-246
+    {
+        JobSystem exJobs3e(1);
+        SceneStore exSc3e{};
+        std::vector<CanonicalMesh> exMs3e;
+        exMs3e.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+        exSc3e.setCanonicalMeshesRef(&exMs3e);
+        exSc3e.ensureDefaultMaterial();
+        TextureAssetRecord tx3e{}; tx3e.uid = exSc3e.allocateFreshGuid();
+        tx3e.path = "a.png\nnewmtl Evil\nKd 1 0 0";
+        const u32 ti3e = exSc3e.addTextureAsset(tx3e);
+        MaterialRecord mr3e{}; mr3e.uid = exSc3e.allocateFreshGuid(); mr3e.name = "M"; mr3e.mapAssets[kMapColor] = ti3e;
+        const u32 mi3e = exSc3e.addMaterial(mr3e);
+        EntityCreateDesc ed3e{}; ed3e.name = "B"; ed3e.kind = EntityKind::Mesh; ed3e.meshIndex = 0u; ed3e.materialId = mi3e;
+        ed3e.localSphere = exMs3e[0].sphere;
+        exSc3e.createEntity(ed3e);
+        exSc3e.evaluateHierarchy(exJobs3e);
+        std::string o3e, mtl3e;
+        CHECK(io::exportSceneToObjText(exSc3e, exMs3e, o3e, &mtl3e, "s.mtl", 1000.0) &&
+                  mtl3e.find("\nnewmtl Evil") == std::string::npos,
+              "C-226 OBJ/MTL export strips newline directive injection");
+
+        exSc3e.setLocalTransform(exSc3e.entityIds()[0], Mat4d::translation({1e36, 0.0, 0.0}));
+        exSc3e.evaluateHierarchy(exJobs3e);
+        std::vector<u8> sb3e, pb3e, gb3e;
+        CHECK(!io::exportSceneToStlBytes(exSc3e, exMs3e, sb3e, 1000.0) &&
+                  !io::exportSceneToPlyBytes(exSc3e, exMs3e, pb3e, true, 1000.0) &&
+                  !io::exportSceneTo3mfBytes(exSc3e, exMs3e, sb3e, 1000.0) &&
+                  !io::exportSceneToGlbBytes(exSc3e, exMs3e, gb3e),
+              "C-242 exporters reject coordinates overflowing Float32");
+
+        SplineCageData pc3e = makeTestCurvedCubeCage(1.0f, 0.2f);
+        SplinePatchOptions po3e{}; po3e.mode = SplinePatchMode::Organic; po3e.subdiv = 4u;
+        CanonicalMesh pm3e{};
+        RmfRibbonPlan full3e;
+        po3e.coordScale = 1000.0;
+        CHECK(buildRmfRibbonPlan(pc3e, po3e, full3e), "C-243 prepare Organic topology");
+        pm3e.indices = full3e.indices;
+        pm3e.positions.resize(full3e.aliasCount);
+        pm3e.vertexEdgeFlags = full3e.aliasEdgeFlags;
+        pm3e.triCurvatureMask.assign(pm3e.indices.size() / 3u, 1u);
+        const auto masks3e = pm3e.triCurvatureMask;
+        const u32 ch3e[1] = {0u};
+        RmfRibbonDrag drag3e;
+        const bool started3e = drag3e.begin(pc3e, ch3e, Mat4d::identity(), po3e, pm3e);
+        pc3e.vertices[0].pos.x -= 0.1;
+        CHECK(started3e && drag3e.update(pc3e) && pm3e.triCurvatureMask == masks3e &&
+              pm3e.indices == full3e.indices && drag3e.plan.cellCount == 3u,
+              "C-243 incident jobs keep triangle order and curvature masks");
+
+        SceneStore vSc3e{};
+        std::vector<CanonicalMesh> vMs3e;
+        editor::CommandBus vBus3e;
+        editor::registerCoreSceneCommands(vBus3e, vSc3e, nullptr, &vMs3e);
+        CHECK(!vBus3e.dispatch("view.set", {{"focus", std::string("deadbeefdeadbeefdeadbeefdeadbeef")}}).ok &&
+                      vBus3e.dispatch("animation.seek", {{"frame", i64(1000000000LL)}}).ok &&
+                      vSc3e.animation().timeline().currentFrame == 1000000000.0 &&
+                      !vBus3e.dispatch("animation.seek", {{"frame", i64(9007199254740992LL)}}).ok,
+                  "Focus resolves a live object and animation accepts representable frame indices");
+    }
+
+    // C-236: STEP unitVec(1e200,0,0) and full-precision 1e13 mm quad
+    {
+        auto buildStep3e = [](const char* dirX3e, const char* x0_3e, const char* x1_3e) {
+            std::ostringstream st3e;
+            st3e << "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\n"
+                 << "FILE_NAME('t.stp','2026-01-01T00:00:00',('a'),('b'),'c','d','e');\n"
+                 << "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
+                 << "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+                 << "#100=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));\n"
+                 << "#2=CARTESIAN_POINT('',(" << x0_3e << ",0.0,0.0));\n"
+                 << "#3=CARTESIAN_POINT('',(" << x1_3e << ",0.0,0.0));\n"
+                 << "#4=CARTESIAN_POINT('',(" << x1_3e << ",10.0,0.0));\n"
+                 << "#5=CARTESIAN_POINT('',(" << x0_3e << ",10.0,0.0));\n"
+                 << "#6=VERTEX_POINT('',#2);\n#7=VERTEX_POINT('',#3);\n"
+                 << "#8=VERTEX_POINT('',#4);\n#9=VERTEX_POINT('',#5);\n"
+                 << "#10=DIRECTION('',(" << dirX3e << ",0.0,0.0));\n"
+                 << "#11=DIRECTION('',(0.0,1.0,0.0));\n#12=DIRECTION('',(-1.0,0.0,0.0));\n"
+                 << "#13=DIRECTION('',(0.0,-1.0,0.0));\n#14=DIRECTION('',(0.0,0.0,1.0));\n"
+                 << "#15=VECTOR('',#10,1.0);\n#16=VECTOR('',#11,1.0);\n"
+                 << "#17=VECTOR('',#12,1.0);\n#18=VECTOR('',#13,1.0);\n"
+                 << "#19=LINE('',#2,#15);\n#20=LINE('',#3,#16);\n"
+                 << "#21=LINE('',#4,#17);\n#22=LINE('',#5,#18);\n"
+                 << "#23=EDGE_CURVE('',#6,#7,#19,.T.);\n#24=EDGE_CURVE('',#7,#8,#20,.T.);\n"
+                 << "#25=EDGE_CURVE('',#8,#9,#21,.T.);\n#26=EDGE_CURVE('',#9,#6,#22,.T.);\n"
+                 << "#27=ORIENTED_EDGE('',*,*,#23,.T.);\n#28=ORIENTED_EDGE('',*,*,#24,.T.);\n"
+                 << "#29=ORIENTED_EDGE('',*,*,#25,.T.);\n#30=ORIENTED_EDGE('',*,*,#26,.T.);\n"
+                 << "#31=EDGE_LOOP('',(#27,#28,#29,#30));\n#32=FACE_OUTER_BOUND('',#31,.T.);\n"
+                 << "#33=AXIS2_PLACEMENT_3D('',#2,#14,#10);\n#34=PLANE('',#33);\n"
+                 << "#35=ADVANCED_FACE('',(#32),#34,.T.);\n#36=OPEN_SHELL('',(#35));\n"
+                 << "#37=SHELL_BASED_SURFACE_MODEL('S',(#36));\nENDSEC;\nEND-ISO-10303-21;\n";
+            return st3e.str();
+        };
+        const std::string sd3e = buildStep3e("1.0E200", "0.0", "10.0");
+        const std::string sb3e = buildStep3e("1.0", "10000000000000.0", "10000000000010.0");
+        io::ParsedStepScene soDir3e{}, soBig3e{};
+        std::string seDir3e, seBig3e;
+        const bool okDir3e = io::parseStepWeb(
+            std::span<const u8>(reinterpret_cast<const u8*>(sd3e.data()), sd3e.size()), soDir3e, &seDir3e);
+        const bool okBig3e = io::parseStepWeb(
+            std::span<const u8>(reinterpret_cast<const u8*>(sb3e.data()), sb3e.size()), soBig3e, &seBig3e);
+        bool finBig3e = okBig3e && !soBig3e.parts.empty() && soBig3e.parts[0].indices.size() == 6u;
+        if (finBig3e) {
+            for (f32 bv3e : soBig3e.parts[0].vertices) if (!std::isfinite(bv3e)) { finBig3e = false; break; }
+        }
+        CHECK(okDir3e && !soDir3e.parts.empty() && soDir3e.parts[0].indices.size() == 6u && finBig3e,
+              "C-236 parseStepWeb handles DIRECTION(1e200,0,0) and full-precision 1e13 mm quad");
+    }
+}
+
+// Batch 3E-3 unit tests: C-247..C-257
+static void testGeneratorInputs(JobSystem& jobs) {
+    // C-247: PLA COW + Undo keeps lineage and deforms restored ancestor without mutating sibling
+    {
+        SceneStore scPla;
+        std::vector<CanonicalMesh> msPla;
+        scPla.setCanonicalMeshesRef(&msPla);
+        scPla.ensureDefaultMaterial();
+        MaterialRecord redPla{}; redPla.name = "RedPla";
+        scPla.addMaterial(redPla);
+        CanonicalMesh cubePla = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        msPla.push_back(cubePla);
+        EntityCreateDesc dPlaA{}; dPlaA.name = "PlaA"; dPlaA.kind = EntityKind::Mesh; dPlaA.meshIndex = 0u; dPlaA.localSphere = cubePla.sphere;
+        EntityCreateDesc dPlaB{}; dPlaB.name = "PlaB"; dPlaB.kind = EntityKind::Mesh; dPlaB.meshIndex = 0u; dPlaB.localSphere = cubePla.sphere;
+        const EntityId ePlaA = scPla.createEntity(dPlaA);
+        const EntityId ePlaB = scPla.createEntity(dPlaB);
+        const Guid128 gPlaA = scPla.guids()[scPla.toDense(ePlaA)];
+        scPla.clearHistory();
+        std::vector<Vec3f> p0Pla = cubePla.positions, p10Pla = cubePla.positions;
+        for (auto& pt : p10Pla) pt.x += 50.0f;
+        scPla.animation().setPointDeformKey(gPlaA, false, 0.0, p0Pla, InterpMode::Linear);
+        scPla.animation().setPointDeformKey(gPlaA, false, 10.0, p10Pla, InterpMode::Linear);
+        editor::CommandBus busPla;
+        editor::registerCoreSceneCommands(busPla, scPla, nullptr, &msPla);
+        const bool matOkPla = busPla.dispatch("material.assign", {
+            {"id", ePlaA}, {"material", std::string("RedPla")}, {"faces", std::string("[0]")}
+        }).ok;
+        std::vector<u32> rebPla;
+        const bool ev1Pla = scPla.animation().evaluatePointDeforms(scPla, msPla, 5.0, &rebPla);
+        const bool undoPla = scPla.undo();
+        const bool ev2Pla = scPla.animation().evaluatePointDeforms(scPla, msPla, 10.0, &rebPla);
+        f32 maxXPlaA = -1e9f, maxXPlaB = -1e9f;
+        for (const auto& pt : msPla[scPla.meshIndices()[scPla.toDense(ePlaA)]].positions) maxXPlaA = std::max(maxXPlaA, pt.x);
+        for (const auto& pt : msPla[scPla.meshIndices()[scPla.toDense(ePlaB)]].positions) maxXPlaB = std::max(maxXPlaB, pt.x);
+        CHECK(matOkPla && ev1Pla && undoPla && ev2Pla && maxXPlaA > 49.0f && maxXPlaB < 1.0f,
+              "C-247 PLA rebinds across COW + Undo without mutating sibling");
+    }
+
+    // C-248: SurfaceBuilder rejects empty knots, clamps approxAngle 3e9, rejects f32 +Inf
+    {
+        std::vector<surface_builder::CubicEdge> edgesSb(4);
+        edgesSb[0].cp = {{{0,0,0}, {0.33,0,0}, {0.66,0,0}, {1,0,0}}};
+        edgesSb[1].cp = {{{1,0,0}, {1,0.33,0}, {1,0.66,0}, {1,1,0.2}}};
+        edgesSb[2].cp = {{{1,1,0.2}, {0.66,1,0.1}, {0.33,1,0.05}, {0,1,0}}};
+        edgesSb[3].cp = {{{0,1,0}, {0,0.66,0}, {0,0.33,0}, {0,0,0}}};
+        edgesSb[0].pieces.push_back(edgesSb[0].cp);
+        surface_builder::SurfacePatch spSb{};
+        std::string errSb;
+        CHECK(!surface_builder::SurfacePatch::make(edgesSb, {}, spSb, &errSb),
+              "C-248 SurfacePatch::make rejects piecewise edge with empty knots");
+        SplineCageData cage180{}, cageHuge{}, cageFar{};
+        cage180.version = cageHuge.version = cageFar.version = 1u;
+        cage180.nextId = cageHuge.nextId = cageFar.nextId = 20u;
+        cage180.approxAngle = 180.0; cageHuge.approxAngle = 3e9; cageFar.approxAngle = 15.0;
+        auto fillCurved = [](SplineCageData& c, f64 sc, f64 ox) {
+            c.vertices = {{"v1",{ox,0,0}},{"v2",{ox+sc,0,0}},{"v3",{ox+sc,sc,0.25*sc}},{"v4",{ox,sc,0}}};
+            const f64 h = 0.3 * sc;
+            c.segments = {{"s1",0,1,{h,0,0.1*sc},{-h,0,0.1*sc}},{"s2",1,2,{0,h,0.1*sc},{0,-h,0.05*sc}},
+                          {"s3",2,3,{-h,0,0.05*sc},{h,0,0.1*sc}},{"s4",3,0,{0,-h,0.1*sc},{0,h,0.1*sc}}};
+            SplineCell cell{}; cell.gridKind = 1u;
+            cell.loops.push_back({{0,false},{1,false},{2,false},{3,false}});
+            c.sourceCells.push_back(std::move(cell));
+        };
+        fillCurved(cage180, 1.0, 0.0); fillCurved(cageHuge, 1.0, 0.0); fillCurved(cageFar, 1e38, 1e39);
+        surface_builder::BuiltSplineSurface sf180{}, sfHuge{}, sfFar{};
+        const bool ok180Sb = surface_builder::buildSplineSurfaceFull(cage180, 0, nullptr, nullptr, sf180, &errSb);
+        const bool okHugeSb = surface_builder::buildSplineSurfaceFull(cageHuge, 0, nullptr, nullptr, sfHuge, &errSb);
+        const bool okFarSb = surface_builder::buildSplineSurfaceFull(cageFar, 15, nullptr, nullptr, sfFar, &errSb);
+        CHECK(ok180Sb && okHugeSb && sfHuge.triangles <= sf180.triangles * 2u && !okFarSb,
+              "C-248 buildSplineSurfaceFull clamps 3e9 approxAngle and rejects 1e39 f32 overflow");
+    }
+
+    // C-251: boolean_kernel OOB deser/PSLG reject + 1 mm cube at 10 km preserves 12 tris
+    {
+        CanonicalMesh c1mm = primitives::makeCube(0.001f, 0.001f, 0.001f);
+        std::vector<f64> p10k;
+        for (const auto& pt : c1mm.positions) {
+            p10k.push_back(static_cast<f64>(pt.x) + 10000.0);
+            p10k.push_back(static_cast<f64>(pt.y));
+            p10k.push_back(static_cast<f64>(pt.z));
+        }
+        cad::boolean_kernel::PreparedMesh pm10k{}, pmBad{};
+        const bool ok10k = cad::boolean_kernel::prepareMeshFlatD(
+            p10k.data(), static_cast<u32>(c1mm.positions.size()),
+            c1mm.indices.data(), static_cast<u32>(c1mm.indices.size()), nullptr, pm10k);
+        std::vector<u8> serBad = cad::boolean_kernel::serializePreparedMesh(pm10k);
+        const size_t triEOff = 16u + sizeof(cad::boolean_kernel::PreparedStats) +
+                               pm10k.pos.size() * sizeof(f64) + pm10k.triV.size() * sizeof(u32);
+        const u32 badE = 999999u;
+        std::memcpy(serBad.data() + triEOff, &badE, sizeof(u32));
+        const auto pslgBad = cad::boolean_kernel::triangulatePSLGCore(
+            std::vector<f64>{0,0, 1,0, 1,1, 0,1}, std::vector<u32>{0,1,2,99}, {});
+        CHECK(ok10k && pm10k.faceCount == 12u &&
+              !cad::boolean_kernel::deserializePreparedMesh(serBad, pmBad) && !pslgBad.ok,
+              "C-251 boolean_kernel rejects OOB deser/PSLG and preserves 1 mm cube at 10 km");
+    }
+
+    // C-253/C-254/C-257a: Lathe OOB, ExtrusionPlan NaN/1e39, SVG/DXF/STEP 1e306, source_accuracy OOB
+    {
+        SplineCageData badLathe{};
+        badLathe.version = 1u; badLathe.nextId = 10u;
+        badLathe.vertices = {{"v1",{10,0,0}},{"v2",{10,10,0}}};
+        badLathe.segments = {{"s1",999999u,1u,{},{}}};
+        spline_generators::GeneratorParams gpL{};
+        gpL.kind = spline_generators::GeneratorKind::Lathe; gpL.lathe.angleDeg = 360.0;
+        spline_generators::GeneratorOutput outL{};
+        spline_generators::ExtrusionPlan exPlan{};
+        exPlan.positions = {0,0,0, 10,0,0, 10,0,10, 0,0,10};
+        exPlan.isCornerVertex = {1,1,1,1}; exPlan.isHardCornerVertex = {1,1,1,1};
+        exPlan.indices = {0,1,2, 0,2,3}; exPlan.walls = {0,1, 1,2, 2,3, 3,0};
+        exPlan.normal = {0,1,0};
+        spline_generators::DirectExtrusionSurface dsNan{}, dsHuge{};
+        CHECK(!spline_generators::generateSplineCage(gpL, std::span<const SplineCageData>(&badLathe, 1u), outL) &&
+              !spline_generators::buildExtrusionSurfaceFromPlan(exPlan, std::numeric_limits<f64>::quiet_NaN(), true, true, false, dsNan) &&
+              !spline_generators::buildExtrusionSurfaceFromPlan(exPlan, 1e39, true, true, false, dsHuge),
+              "C-253 spline_generators rejects Lathe OOB and ExtrusionPlan NaN/1e39");
+
+        SceneStore scFar; std::vector<CanonicalMesh> msFar;
+        scFar.setCanonicalMeshesRef(&msFar); scFar.ensureDefaultMaterial();
+        EntityCreateDesc spF{}; spF.name = "FarSq"; spF.kind = EntityKind::Spline;
+        spF.splineData.cage.vertices = {{"v1",{1e306,0,0}},{"v2",{1e306+1e304,0,0}}};
+        spF.splineData.cage.segments = {{"s1",0,1,{},{}}};
+        scFar.createEntity(spF);
+        CanonicalMesh cFar = primitives::makeCube(0.1f, 0.1f, 0.1f);
+        msFar.push_back(cFar);
+        EntityCreateDesc mF{}; mF.name = "FarCube"; mF.kind = EntityKind::Mesh; mF.meshIndex = 0u;
+        mF.local = Mat4d::translation({1e306, 0.0, 0.0});
+        scFar.createEntity(mF);
+        scFar.evaluateHierarchy(jobs);
+        std::vector<u8> bSvg, bDxf, bStep;
+        CHECK(!io::exportSceneToSvgBytes(scFar, msFar, bSvg, 1000.0) &&
+              !io::exportSceneToDxfBytes(scFar, msFar, bDxf, 1000.0) &&
+              !io::exportSceneToStepBytes(scFar, msFar, bStep, 1000.0),
+              "C-254 SVG/DXF/STEP reject 1e306 m coordinates overflowing f64 on mm export");
+
+        SplineCageData saCage{};
+        saCage.vertices = {{"v1",{0,0,0}},{"v2",{10,0,0}},{"v3",{10,0,10}},{"v4",{0,0,10}}};
+        saCage.segments = {{"s1",0,1,{},{}},{"s2",1,2,{},{}},{"s3",2,3,{},{}},{"s4",3,0,{},{}}};
+        std::vector<cage_resolver::ResolvedCell> saFills(1);
+        saFills[0].loops.push_back({{999999u,false},{1u,false},{2u,false},{3u,false}});
+        source_accuracy::SourceAccuracyInput saIn{};
+        saIn.mode = source_accuracy::AccuracyMode::FastPatch;
+        saIn.cage = &saCage; saIn.fills = &saFills;
+        const auto saRes = source_accuracy::computeSourceAccuracy(saIn);
+        CHECK(!saRes.surfaceCertified && saRes.reason == "SOURCE_INVALID_TOPOLOGY",
+              "C-257a source_accuracy rejects OOB fill edge index");
+    }
+}
+
+// C-249/C-250/C-255/C-256/C-257b: FrameAI scene.update, bevel, mesh overflow, spline.replace, empty extrude
+static void testGeometryCommandRanges(JobSystem& jobs) {
+    SceneStore scAi; std::vector<CanonicalMesh> msAi;
+    scAi.setCanonicalMeshesRef(&msAi); scAi.ensureDefaultMaterial();
+    editor::CommandBus busAi;
+    editor::registerCoreSceneCommands(busAi, scAi, nullptr, &msAi);
+
+    const auto rpAi = busAi.dispatch("scene.create", {{"type", std::string("patch")}});
+    scAi.clearSelection();
+    const auto ruAi = busAi.dispatch("scene.create", {{"type", std::string("unite")}});
+    const auto rlAi = busAi.dispatch("scene.create", {{"type", std::string("plant")}});
+    const auto ryAi = busAi.dispatch("scene.create", {{"type", std::string("polyhedron")}});
+    const auto patchBefore = scAi.splinePatchParams(rpAi.affectedEntity)->subdiv;
+    const auto facesBefore = scAi.paramSplineDesc(ryAi.affectedEntity)->faces;
+    const auto uniteBefore = *scAi.uniteParams(ruAi.affectedEntity);
+    const auto trunksBefore = scAi.plantParams(rlAi.affectedEntity)->trunks;
+    const auto cadBefore = scAi.cadGeneratorRevision();
+    const auto depthBefore = scAi.undoDepth();
+    auto rejectRange = [&](EntityId id, std::string params) {
+        const auto r = busAi.dispatch("scene.update", {{"id", id}, {"params", std::move(params)}});
+        return !r.ok && r.code && std::string_view(r.code) == "INVALID_ARGUMENT";
+    };
+    CHECK(rejectRange(rpAi.affectedEntity, R"({"subdivision":3000000000})") &&
+          rejectRange(ruAi.affectedEntity, R"({"resolution":3000000000,"optimize":3000000000})") &&
+          rejectRange(rlAi.affectedEntity, R"({"trunks":3000000000})") &&
+          scAi.splinePatchParams(rpAi.affectedEntity)->subdiv == patchBefore &&
+          scAi.uniteParams(ruAi.affectedEntity)->resolution == uniteBefore.resolution &&
+          scAi.uniteParams(ruAi.affectedEntity)->optimize == uniteBefore.optimize &&
+          scAi.plantParams(rlAi.affectedEntity)->trunks == trunksBefore &&
+          scAi.cadGeneratorRevision() == cadBefore && scAi.undoDepth() == depthBefore,
+          "C-249 G25-02 scene.update rejects declared integer overflow before CAD and history");
+    CHECK(rejectRange(ryAi.affectedEntity, R"({"faces":3000000000})") &&
+          scAi.paramSplineDesc(ryAi.affectedEntity)->faces == facesBefore &&
+          scAi.cadGeneratorRevision() == cadBefore && scAi.undoDepth() == depthBefore,
+          "C-249 excessive faces leave the generator and history unchanged");
+    CanonicalMesh uCubeAi = primitives::makeCube(1.0f, 1.0f, 1.0f), uOutAi{};
+    cad::UniteOperand uOpsAi[1] = {{&uCubeAi, Mat4d::identity(), 0u}};
+    cad::UniteParams uP2048{}; uP2048.resolution = 2048u; uP2048.fast = true;
+    CHECK(!cad::computeMeshUnite(uOpsAi, uP2048, uOutAi, nullptr, nullptr),
+          "CPU Unite rejects 2048^3 voxel grid DoS cleanly without hanging");
+    CHECK(busAi.dispatch("scene.update", {{"id", ryAi.affectedEntity}, {"params", std::string(R"({"faces":719})")}}).ok &&
+          scAi.paramSplineDesc(ryAi.affectedEntity)->faces == 719u,
+          "C-249 the exact face count survives updates above the former ceiling");
+
+    EntityCreateDesc carAi{}; carAi.name = "CarAi"; carAi.kind = EntityKind::StockAsset;
+    carAi.stockAssetParams.kind = "car"; carAi.stockAssetParams.preset = "blue";
+    const EntityId cidAi = scAi.createEntity(carAi);
+    (void)busAi.dispatch("scene.create", {{"type", std::string("group")}});
+    scAi.undo();
+    const size_t redoBeforeAi = scAi.redoDepth();
+    busAi.dispatch("scene.update", {{"id", cidAi}, {"params", std::string("{\"color preset\":\"blue\"}")}});
+    CHECK(redoBeforeAi == 1u && scAi.redoDepth() == 1u,
+          "C-249 no-op Stock Car preset preserves Redo");
+
+    EntityCreateDesc spAi{}; spAi.name = "SqAi"; spAi.kind = EntityKind::Spline;
+    spAi.splineData.cage.vertices = {{"v1",{0,0,0}},{"v2",{0.1,0,0}},{"v3",{0.1,0,0.1}},{"v4",{0,0,0.1}}};
+    spAi.splineData.cage.segments = {{"s1",0,1,{},{}},{"s2",1,2,{},{}},{"s3",2,3,{},{}},{"s4",3,0,{},{}}};
+    const EntityId eidSpAi = scAi.createEntity(spAi);
+    const auto rBevBad = busAi.dispatch("geometry.bevel", {
+        {"id", eidSpAi}, {"size", 10.0}, {"vertices", std::string("[\"nonexistent\"]")}
+    });
+    const auto rBevFlat = busAi.dispatch("geometry.bevel", {
+        {"id", eidSpAi}, {"size", 10.0}, {"vertices", std::string("[0]")}, {"round", false}
+    });
+    f64 maxHandleAi = 0.0;
+    for (const auto& sg : scAi.splineData(eidSpAi)->cage.segments) {
+        maxHandleAi = std::max({maxHandleAi, length(sg.ha), length(sg.hb)});
+    }
+    CHECK(!rBevBad.ok && rBevFlat.ok && maxHandleAi < 1e-9,
+          "C-250 geometry.bevel rejects unknown vertex and honors round=false");
+
+    const std::string hugeTriAi = "[2e41,0,0, -2e41,0,0, 0,2e41,0]";
+    const auto rcOkAi = busAi.dispatch("mesh.create", {
+        {"name", std::string("OkTri")}, {"vertices", std::string("[0,0,0, 100,0,0, 0,100,0]")},
+        {"indices", std::string("[0,1,2]")}
+    });
+    const auto rcHugeAi = busAi.dispatch("mesh.create", {
+        {"name", std::string("HugeTri")}, {"vertices", hugeTriAi}, {"indices", std::string("[0,1,2]")}
+    });
+    const auto rrHugeAi = busAi.dispatch("mesh.replace", {
+        {"id", rcOkAi.affectedEntity}, {"vertices", hugeTriAi}, {"indices", std::string("[0,1,2]")}
+    });
+    const auto reEmptyAi = busAi.dispatch("mesh.edit", {
+        {"id", rcOkAi.affectedEntity}, {"op", std::string("extrude")}, {"faces", std::string("[]")}
+    });
+    CHECK(rcOkAi.ok && !rcHugeAi.ok && !rrHugeAi.ok && !reEmptyAi.ok,
+          "C-255/C-257b mesh.create/replace reject f32 overflow and empty extrude faces");
+
+    const auto rCircAi = busAi.dispatch("scene.create", {{"type", std::string("circle")}});
+    const auto rSpDupAi = busAi.dispatch("spline.replace", {
+        {"id", eidSpAi}, {"data", std::string("{\"vertices\":{\"v1\":[0,0,0],\"v1\":[10,0,0]},\"segments\":{}}")}
+    });
+    const auto rSpParamAi = busAi.dispatch("spline.replace", {
+        {"id", rCircAi.affectedEntity}, {"data", std::string("[[0,0,0],[10,0,0]]")}
+    });
+    CHECK(!rSpDupAi.ok && !rSpParamAi.ok,
+          "C-256 spline.replace rejects duplicate IDs and ParamSpline");
+
+    // U3o Batch 1 regressions: C-271, C-273, C-279, C-288..291, C-296
+    {
+        // C-271 & C-273: read-only CAS no-bump + strict top-level epoch & integer revision
+        const auto jRes = busAi.dispatch("collab.join", {{"name", std::string("Batch1Agent")}});
+        auto getJsonStr = [](const std::string& src, const char* key, std::string& out) {
+            const std::string pat = std::string("\"") + key + "\":\"";
+            const size_t p = src.find(pat);
+            if (p == std::string::npos) return false;
+            const size_t e = src.find('"', p + pat.size());
+            if (e == std::string::npos) return false;
+            out = src.substr(p + pat.size(), e - (p + pat.size()));
+            return true;
+        };
+        auto getJsonU64 = [](const std::string& src, const char* key, u64& out) {
+            const std::string pat = std::string("\"") + key + "\":";
+            const size_t p = src.find(pat);
+            if (p == std::string::npos) return false;
+            char* ep = nullptr;
+            out = std::strtoull(src.c_str() + p + pat.size(), &ep, 10);
+            return ep && ep != src.c_str() + p + pat.size();
+        };
+        std::string sid, epoch;
+        u64 rev0 = 0, revAfterRo = 0;
+        const size_t pPos = jRes.message.find("\"participant\":");
+        const bool jOk = jRes.ok && pPos != std::string::npos &&
+            getJsonStr(jRes.message.substr(pPos), "id", sid) &&
+            getJsonStr(jRes.message, "epoch", epoch) &&
+            getJsonU64(jRes.message, "revision", rev0);
+        const auto roRes = busAi.dispatch("collab.run", {
+            {"session", sid}, {"requestId", std::string("ro1")},
+            {"name", std::string("tag.list")}, {"args", std::string("{}")}
+        });
+        const auto pRes = busAi.dispatch("collab.participants", {});
+        (void)getJsonU64(pRes.message, "revision", revAfterRo);
+        const auto spoofRes = busAi.dispatch("collab.run", {
+            {"session", sid}, {"requestId", std::string("sp1")},
+            {"name", std::string("scene.create")}, {"args", std::string("{\"type\":\"cube\"}")},
+            {"expected", std::string("{\"meta\":{\"epoch\":\"") + epoch + "\"},\"epoch\":\"WRONG\",\"revision\":" + std::to_string(revAfterRo) + "}"}
+        });
+        const auto fracRes = busAi.dispatch("collab.run", {
+            {"session", sid}, {"requestId", std::string("fr1")},
+            {"name", std::string("scene.create")}, {"args", std::string("{\"type\":\"cube\"}")},
+            {"expected", std::string("{\"epoch\":\"") + epoch + "\",\"revision\":" + std::to_string(revAfterRo) + ".4}"}
+        });
+        CHECK(jOk && roRes.ok && revAfterRo == rev0 && !spoofRes.ok && !fracRes.ok,
+              "C-271/C-273 collab.run read-only CAS no-bump & strict top-level epoch/int revision");
+    }
+    {
+        // C-290: FrameValue rejects dup object keys & > MAX_SAFE_INTEGER
+        auto appendVar = [](std::vector<u8>& out, u64 n) {
+            do { u8 b = static_cast<u8>(n & 0x7Fu); n >>= 7; if (n) b |= 0x80u; out.push_back(b); } while (n);
+        };
+        std::vector<u8> dupObj = {10u, 2u, 7u, 1u, 'k', 4u, 1u, 8u, 0u, 4u, 2u};
+        std::vector<u8> bigInt = {4u};
+        appendVar(bigInt, 1ull << 54);
+        hash::FrameValue fv{};
+        CHECK(!hash::decodeFrameValue(dupObj, fv) && !hash::decodeFrameValue(bigInt, fv),
+              "C-290 decodeFrameValue rejects duplicate keys and 2^54");
+    }
+    {
+        // C-291: decodeSplineBlob rejects dup vertex IDs, negative approxAngle & trailing bytes
+        SplineAuthoringBlob sb{};
+        sb.type = SplineShapeType::Spline;
+        SplineCageData cd{};
+        cd.version = 2; cd.nextId = 5; cd.approxAngle = 10.0;
+        cd.vertices = {{"v1", {0,0,0}}, {"v2", {10,0,0}}};
+        cd.segments = {{"s1", 0, 1, {}, {}, "q1"}};
+        sb.data = cd;
+        std::vector<u8> goodSp;
+        const bool encGood = encodeSplineBlob(sb, goodSp);
+        std::vector<u8> trailSp = goodSp; trailSp.push_back(0xDEu);
+        std::vector<u8> dupSp = goodSp;
+        bool patchedDup = false;
+        for (size_t pi = 0; pi + 2u <= dupSp.size(); ++pi) {
+            if (dupSp[pi] == 'v' && dupSp[pi + 1u] == '2') { dupSp[pi + 1u] = '1'; patchedDup = true; break; }
+        }
+        SplineAuthoringBlob negSb = sb; negSb.data->approxAngle = -5.0;
+        std::vector<u8> negSp; (void)encodeSplineBlob(negSb, negSp);
+        SplineAuthoringBlob outSb{};
+        CHECK(encGood && patchedDup && decodeSplineBlob(goodSp, outSb) &&
+              !decodeSplineBlob(trailSp, outSb) &&
+              !decodeSplineBlob(dupSp, outSb) &&
+              !decodeSplineBlob(negSp, outSb),
+              "C-291 decodeSplineBlob rejects dup vertex ID, neg approxAngle & trailing bytes");
+    }
+    {
+        // C-288/C-289: HASH gzip bomb on K::flags & corrupt K::spline/K::flags rejected
+        auto addRec = [](std::vector<u8>& out, u16 enc, Guid128 id, std::span<const u8> p) {
+            out.push_back(static_cast<u8>(enc & 0xFFu));
+            out.push_back(static_cast<u8>((enc >> 8) & 0xFFu));
+            u8 wb[16]{}; id.toWireBytes(wb); out.insert(out.end(), wb, wb + 16);
+            const u64 sz = p.size();
+            for (int i = 0; i < 8; ++i) out.push_back(static_cast<u8>((sz >> (i * 8)) & 0xFFu));
+            out.insert(out.end(), p.begin(), p.end());
+        };
+        const Guid128 oid = *Guid128::fromHex("11111111222222223333333344444444");
+        std::vector<u8> base;
+        const u8 ver[4] = {1,0,0,0};
+        addRec(base, static_cast<u16>(hash::RecordType::Uint32), hash::K::version, ver);
+        u8 wb[16]{}; oid.toWireBytes(wb);
+        addRec(base, static_cast<u16>(hash::RecordType::Ids), hash::K::all, wb);
+        const u8 tp[1] = {1u};
+        addRec(base, static_cast<u16>(hash::RecordType::Bytes), hash::address(oid, hash::K::type), tp);
+        std::vector<u8> bomb(1024u * 1024u, 'A'), bombGz;
+        (void)io::gzipCompress(bomb, bombGz);
+        std::vector<u8> flagBomb = base;
+        addRec(flagBomb, static_cast<u16>(hash::RecordType::Bytes) | hash::kFlagZip, hash::address(oid, hash::K::flags), bombGz);
+        std::vector<u8> badFlag = base;
+        const u8 bf[2] = {3u, 99u};
+        addRec(badFlag, static_cast<u16>(hash::RecordType::Bytes), hash::address(oid, hash::K::flags), bf);
+        hash::HashDocument hd{};
+        CHECK(!hash::decodeHashBytes(flagBomb, hd) && !hash::decodeHashBytes(badFlag, hd),
+              "C-288/C-289 decodeHashBytes rejects K::flags gzip bomb & corrupt K::flags");
+    }
+    {
+        // C-296: STL/OBJ reject OOB indices and OBJ rejects NaN UVs/normals
+        SceneStore exSc;
+        std::vector<CanonicalMesh> exMs;
+        CanonicalMesh bad = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        bad.recomputeBounds();
+        bad.indices[0] = 999999u;
+        exMs.push_back(bad);
+        EntityCreateDesc ed{}; ed.name = "Bad"; ed.kind = EntityKind::Mesh; ed.meshIndex = 0u; ed.localSphere = bad.sphere;
+        exSc.createEntity(ed);
+        exSc.evaluateHierarchy(jobs);
+        std::vector<u8> stlOut;
+        std::string objOut;
+        const bool stlRej = !io::exportSceneToStlBytes(exSc, exMs, stlOut);
+        const bool objRej = !io::exportSceneToObjText(exSc, exMs, objOut) && objOut.empty();
+        CanonicalMesh nanM = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        nanM.recomputeBounds();
+        nanM.uvs.assign(nanM.positions.size(), {0.0f, 0.0f});
+        nanM.uvs[0].x = std::numeric_limits<f32>::quiet_NaN();
+        exMs[0] = nanM;
+        const bool nanObjRej = !io::exportSceneToObjText(exSc, exMs, objOut) && objOut.empty();
+        CHECK(stlRej && objRej && nanObjRej,
+              "C-296 STL/OBJ reject OOB indices and OBJ rejects NaN UVs");
+    }
+}
+
+// U3o Batch 2 regressions: C-258..262, C-268..269, C-274..277
+static void testUniteAndDistantGeometry(JobSystem& jobs) {
+    // C-258/C-259: unite_kernel guards
+    auto* badVol = unite_kernel::begin_volume(-16, 16, 16);
+    CHECK(badVol == nullptr, "C-259 begin_volume rejects negative dims");
+    CHECK(unite_kernel::contour_slab(nullptr, nullptr, 4, 4, 4, 0, 0, 0, 0, 1.0, 0u, nullptr, nullptr, nullptr) != 0,
+          "C-259 contour_slab rejects null");
+    auto* sNan = unite_kernel::begin_surface();
+    unite_kernel::resize_surface(sNan, 4u, 3u);
+    auto* sv = unite_kernel::surface_vertices_mut(sNan);
+    sv[0] = {0,0,0}; sv[1] = {10,0,0}; sv[2] = {0,10,0}; sv[3] = {0,0,10};
+    auto* si = unite_kernel::surface_indices_mut(sNan);
+    si[0] = 0; si[1] = 1; si[2] = 999999u;
+    unite_kernel::U st[6] = {};
+    unite_kernel::finish_surface(sNan, std::numeric_limits<double>::quiet_NaN(), st);
+    unite_kernel::end_surface(sNan);
+    CHECK(st[1] == 0u, "C-258 finish_surface safely handles OOB/NaN pitch");
+
+    // C-260 / C90-03: Floating Origin localOrigin preserves 0.4 mm & 2 mm cubes at 1 km & +/-10 km (X & Y)
+    cad::UniteParams up{}; up.resolution = 32u; up.smoothingMm = 0.0; up.optimize = 0u; up.fast = true;
+    auto checkMeshQualityMm = [](const CanonicalMesh& m, const Vec3d& expectedCenterM,
+                                 f64& outSpanX, f64& outSpanY, f64& outSpanZ,
+                                 Vec3d& outCenterMm, f64& outVolMm3, u32& outDeg) {
+        const Vec3d origMm = m.localOrigin * 1000.0;
+        f64 lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+        for (const auto& p : m.positions) {
+            const f64 v[3] = {static_cast<f64>(p.x) * 1000.0 + origMm.x,
+                              static_cast<f64>(p.y) * 1000.0 + origMm.y,
+                              static_cast<f64>(p.z) * 1000.0 + origMm.z};
+            for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], v[k]); hi[k] = std::max(hi[k], v[k]); }
+        }
+        outSpanX = hi[0] - lo[0]; outSpanY = hi[1] - lo[1]; outSpanZ = hi[2] - lo[2];
+        outCenterMm = {(lo[0] + hi[0]) * 0.5 - expectedCenterM.x * 1000.0,
+                       (lo[1] + hi[1]) * 0.5 - expectedCenterM.y * 1000.0,
+                       (lo[2] + hi[2]) * 0.5 - expectedCenterM.z * 1000.0};
+        outDeg = 0u;
+        f64 vol6 = 0.0;
+        const Vec3d v0 = m.positions.empty() ? Vec3d{} : Vec3d{m.positions[0].x, m.positions[0].y, m.positions[0].z};
+        for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+            const auto& pa = m.positions[m.indices[i]];
+            const auto& pb = m.positions[m.indices[i + 1]];
+            const auto& pc = m.positions[m.indices[i + 2]];
+            const Vec3d a = Vec3d{pa.x, pa.y, pa.z} - v0;
+            const Vec3d b = Vec3d{pb.x, pb.y, pb.z} - v0;
+            const Vec3d c = Vec3d{pc.x, pc.y, pc.z} - v0;
+            const Vec3d cr = cross(b - a, c - a);
+            if (length(cr) <= 1e-18) ++outDeg;
+            vol6 += dot(a, cross(b, c));
+        }
+        outVolMm3 = (vol6 / 6.0) * 1e9;
+        bool normalsOk = m.normals.size() == m.positions.size();
+        for (const auto& n : m.normals) {
+            const f64 nl = std::sqrt(static_cast<f64>(n.x) * n.x + static_cast<f64>(n.y) * n.y + static_cast<f64>(n.z) * n.z);
+            if (!std::isfinite(nl) || std::abs(nl - 1.0) > 1e-2) { normalsOk = false; break; }
+        }
+        CHECK(normalsOk, "C-260 finite unit normals");
+    };
+    for (f32 side : {0.0004f, 0.002f}) {
+        const f64 sideMm = static_cast<f64>(side) * 1000.0;
+        CanonicalMesh cubeS = primitives::makeCube(side, side, side);
+        CanonicalMesh origM{};
+        cad::UniteOperand op0{&cubeS, Mat4d::identity(), kInvalidU32};
+        CHECK(cad::computeMeshUnite(std::span(&op0, 1), up, origM, &jobs, nullptr), "C-260 origin control");
+        f64 oSx = 0, oSy = 0, oSz = 0, oVol = 0; Vec3d oCtr{}; u32 oDeg = 0;
+        checkMeshQualityMm(origM, {0, 0, 0}, oSx, oSy, oSz, oCtr, oVol, oDeg);
+        CHECK(!origM.hasLocalOrigin() && oDeg == 0u, "C-260 origin control stays un-rebased and clean");
+        for (Vec3d off : {Vec3d{1000.0, 0.0, 0.0}, Vec3d{10000.0, 0.0, 0.0},
+                          Vec3d{-10000.0, 0.0, 0.0}, Vec3d{0.0, 10000.0, 0.0}}) {
+            CanonicalMesh outD{};
+            cad::UniteOperand opD{&cubeS, Mat4d::translation(off), kInvalidU32};
+            const bool okD = cad::computeMeshUnite(std::span(&opD, 1), up, outD, &jobs, nullptr);
+            f64 sx = 0, sy = 0, sz = 0, vol = 0; Vec3d ctr{}; u32 deg = 0;
+            if (okD) checkMeshQualityMm(outD, off, sx, sy, sz, ctr, vol, deg);
+            CHECK(okD && outD.indices.size() == origM.indices.size() && deg == 0u &&
+                  std::abs(sx - oSx) < 0.05 && std::abs(sy - oSy) < 0.05 && std::abs(sz - oSz) < 0.05 &&
+                  std::abs(sx - sideMm) < 0.05 &&
+                  std::abs(ctr.x) < 1e-3 && std::abs(ctr.y) < 1e-3 && std::abs(ctr.z) < 1e-3 &&
+                  std::abs(vol - oVol) <= 0.02 * std::abs(oVol),
+                  "C-260/C90-03 computeMeshUnite preserves 0.4mm/2mm span, center, volume at 1km & +/-10km X/Y");
+            if (side < 0.001f) {
+                CHECK(outD.hasLocalOrigin(), "C-260 thin distant Unite activates Float64 localOrigin");
             }
         }
     }
+    // SceneStore end-to-end: distant operand, pick, Instance, nested Unite, Bake Undo/Redo, GLB, HASH, genuine empty
+    {
+        CanonicalMesh cube04 = primitives::makeCube(0.0004f, 0.0004f, 0.0004f);
+        SceneStore uSc; std::vector<CanonicalMesh> uMs;
+        uSc.setCanonicalMeshesRef(&uMs); uSc.ensureDefaultMaterial();
+        uMs.push_back(cube04);
+        EntityCreateDesc ud{}; ud.kind = EntityKind::Unite; ud.name = "U"; ud.uniteParams = up;
+        const EntityId uId = uSc.createEntity(ud);
+        EntityCreateDesc dd{}; dd.name = "D"; dd.parent = uId; dd.meshIndex = 0u;
+        dd.local = Mat4d::translation({10000.0, 0.0, 0.0}); dd.localSphere = uMs[0].sphere;
+        const EntityId dId = uSc.createEntity(dd);
+        uSc.evaluateHierarchy(jobs);
+        std::vector<u32> rebuilt;
+        uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
+        uSc.evaluateHierarchy(jobs);
+        CHECK(uSc.worldTransforms()[uSc.toDense(uId)].translationVec().x == 0.0 &&
+              uSc.worldTransforms()[uSc.toDense(dId)].translationVec().x == 10000.0,
+              "C-260 authored Unite owner and operand frames remain stable");
+        const u32 uMi = uSc.meshIndices()[uSc.toDense(uId)];
+        CHECK(uMi < uMs.size() && uMs[uMi].indices.size() == 1056u * 3u, "C-260 SceneStore Unite built 1056 tris");
+        std::vector<EvaluatedOccurrence> occs;
+        CHECK(uSc.collectEvaluatedOccurrences(occs, false), "C-260 collectEvaluatedOccurrences ok");
+        auto checkOccBoundsMm = [&](const EvaluatedOccurrence& occ, Vec3d wantCenterM) -> bool {
+            if (occ.meshIndex >= uMs.size()) return false;
+            const auto& m = uMs[occ.meshIndex];
+            f64 lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+            for (const auto& p : m.positions) {
+                const Vec3d w = occ.world.transformPoint({p.x, p.y, p.z}) * 1000.0;
+                lo[0] = std::min(lo[0], w.x); hi[0] = std::max(hi[0], w.x);
+                lo[1] = std::min(lo[1], w.y); hi[1] = std::max(hi[1], w.y);
+                lo[2] = std::min(lo[2], w.z); hi[2] = std::max(hi[2], w.z);
+            }
+            const Vec3d c{(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5};
+            return std::abs((hi[0] - lo[0]) - 0.4) < 0.05 &&
+                   std::abs(c.x - wantCenterM.x * 1000.0) < 1e-2 &&
+                   std::abs(c.y - wantCenterM.y * 1000.0) < 1e-2 &&
+                   std::abs(c.z - wantCenterM.z * 1000.0) < 1e-2;
+        };
+        bool foundU = false;
+        for (const auto& o : occs) if (o.ownerId == uId) foundU = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+        CHECK(foundU, "C-260 SceneStore occurrence world span 0.4mm at +10km");
+        const auto farHits = editor::rayPickAllEntities(uSc, uMs, {10000.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
+        const auto zeroHits = editor::rayPickAllEntities(uSc, uMs, {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
+        CHECK(!farHits.empty() && farHits[0].id == uId && zeroHits.empty(),
+              "C-260 rayPickAllEntities hits distant Unite at +10km and misses origin");
+        // Instance of distant Unite (offset applied ONCE)
+        EntityCreateDesc instD{}; instD.kind = EntityKind::Instance; instD.name = "IU";
+        instD.instanceParams.sourceGuid = uSc.guids()[uSc.toDense(uId)];
+        instD.local = Mat4d::translation({0.0, 1.0, 0.0});
+        const EntityId instId = uSc.createEntity(instD);
+        uSc.evaluateHierarchy(jobs);
+        uSc.collectEvaluatedOccurrences(occs, false);
+        bool foundIU = false;
+        for (const auto& o : occs) if (o.ownerId == instId) foundIU = checkOccBoundsMm(o, {10000.0, 1.0, 0.0});
+        CHECK(foundIU, "C-260 Instance of distant Unite applies localOrigin exactly once");
+        uSc.destroyEntity(instId);
+        // Nested Unite inside Unite (offset applied ONCE)
+        EntityCreateDesc u2D{}; u2D.kind = EntityKind::Unite; u2D.name = "U2"; u2D.uniteParams = up;
+        const EntityId u2Id = uSc.createEntity(u2D);
+        uSc.reparentEntity(uId, u2Id, true);
+        uSc.evaluateHierarchy(jobs);
+        uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
+        uSc.evaluateHierarchy(jobs);
+        uSc.collectEvaluatedOccurrences(occs, false);
+        bool foundU2 = false;
+        for (const auto& o : occs) if (o.ownerId == u2Id) foundU2 = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+        CHECK(foundU2, "C-260 nested Unite applies localOrigin exactly once");
+        uSc.reparentEntity(uId, EntityId::invalid(), true);
+        uSc.destroyEntity(u2Id);
+        uSc.evaluateHierarchy(jobs);
+        uSc.evaluateCadGenerators(uMs, rebuilt, {}, {}, &jobs);
+        uSc.evaluateHierarchy(jobs);
+        // U3q / C3 Sec 8b: Bake Symmetry & Cloner wrapping distant Unite keeps +10km/-10km (no +20km double-origin)
+        {
+            auto checkBakedCenter = [](const SceneStore& sc, const std::vector<CanonicalMesh>& ms,
+                                       EntityId e, f64 wantXm) -> bool {
+                if (!sc.isAlive(e)) return false;
+                const u32 sl = sc.toDense(e);
+                const u32 mi = sc.meshIndices()[sl];
+                if (mi >= ms.size() || ms[mi].positions.empty()) return false;
+                const Mat4d pw = sc.placedEntityWorld(e, sc.worldTransforms()[sl]);
+                f64 loX = 1e30, hiX = -1e30;
+                for (const auto& p : ms[mi].positions) {
+                    const f64 wx = pw.transformPoint({p.x, p.y, p.z}).x * 1000.0;
+                    loX = std::min(loX, wx); hiX = std::max(hiX, wx);
+                }
+                return !ms[mi].hasLocalOrigin() && std::abs((loX + hiX) * 0.5 - wantXm * 1000.0) < 1.0;
+            };
+            // Symmetry around YZ plane (default axis=X -> +10km and -10km)
+            {
+                SceneStore bSc; std::vector<CanonicalMesh> bMs;
+                bSc.setCanonicalMeshesRef(&bMs); bSc.ensureDefaultMaterial();
+                bMs.push_back(cube04);
+                EntityCreateDesc symD{}; symD.kind = EntityKind::Symmetry; symD.name = "SymU";
+                const EntityId symId = bSc.createEntity(symD);
+                EntityCreateDesc buD{}; buD.kind = EntityKind::Unite; buD.name = "U"; buD.parent = symId; buD.uniteParams = up;
+                const EntityId buId = bSc.createEntity(buD);
+                EntityCreateDesc bdD{}; bdD.name = "D"; bdD.parent = buId; bdD.meshIndex = 0u;
+                bdD.local = Mat4d::translation({10000.0, 0.0, 0.0}); bdD.localSphere = bMs[0].sphere;
+                (void)bSc.createEntity(bdD);
+                bSc.evaluateHierarchy(jobs);
+                std::vector<u32> bReb;
+                bSc.evaluateCadGenerators(bMs, bReb, {}, {}, &jobs);
+                bSc.evaluateHierarchy(jobs);
+                (void)bSc.bakeGeneratorToEntities(symId, true);
+                bSc.evaluateHierarchy(jobs);
+                int hitsPos = 0, hitsNeg = 0;
+                for (EntityId be : bSc.childrenOf(symId)) {
+                    if (checkBakedCenter(bSc, bMs, be, 10000.0)) ++hitsPos;
+                    if (checkBakedCenter(bSc, bMs, be, -10000.0)) ++hitsNeg;
+                }
+                CHECK(hitsPos == 1 && hitsNeg == 1,
+                      "U3q bake Symmetry of distant Unite keeps +10km/-10km with cleared localOrigin");
+                CHECK(bSc.undo(), "U3q undo Symmetry distant Unite bake");
+            }
+            // Cloner (2x1x1 spacing 2mm -> 9999.999m and 10000.001m)
+            {
+                SceneStore bSc; std::vector<CanonicalMesh> bMs;
+                bSc.setCanonicalMeshesRef(&bMs); bSc.ensureDefaultMaterial();
+                bMs.push_back(cube04);
+                EntityCreateDesc bakeClD{}; bakeClD.kind = EntityKind::Cloner; bakeClD.name = "ClnU";
+                bakeClD.clonerParams.countX = 2; bakeClD.clonerParams.countY = 1; bakeClD.clonerParams.countZ = 1;
+                bakeClD.clonerParams.spacing = {0.002, 0.0, 0.0};
+                const EntityId clId = bSc.createEntity(bakeClD);
+                EntityCreateDesc buD{}; buD.kind = EntityKind::Unite; buD.name = "U"; buD.parent = clId; buD.uniteParams = up;
+                const EntityId buId = bSc.createEntity(buD);
+                EntityCreateDesc bdD{}; bdD.name = "D"; bdD.parent = buId; bdD.meshIndex = 0u;
+                bdD.local = Mat4d::translation({10000.0, 0.0, 0.0}); bdD.localSphere = bMs[0].sphere;
+                (void)bSc.createEntity(bdD);
+                bSc.evaluateHierarchy(jobs);
+                std::vector<u32> bReb;
+                bSc.evaluateCadGenerators(bMs, bReb, {}, {}, &jobs);
+                bSc.evaluateHierarchy(jobs);
+                (void)bSc.bakeGeneratorToEntities(clId, true);
+                bSc.evaluateHierarchy(jobs);
+                int clHits0 = 0, clHits1 = 0;
+                for (EntityId be : bSc.childrenOf(clId)) {
+                    if (checkBakedCenter(bSc, bMs, be, 9999.999)) ++clHits0;
+                    if (checkBakedCenter(bSc, bMs, be, 10000.001)) ++clHits1;
+                }
+                CHECK(clHits0 == 1 && clHits1 == 1,
+                      "U3q bake Cloner of distant Unite keeps +10km+/-1mm with cleared localOrigin");
+                CHECK(bSc.undo(), "U3q undo Cloner distant Unite bake");
+            }
+        }
+        // GLB export + re-import round trip
+        std::vector<u8> glbBytes;
+        CHECK(io::exportSceneToGlbBytes(uSc, uMs, glbBytes), "C-260 GLB export ok");
+        SceneStore glbSc; std::vector<CanonicalMesh> glbMs; io::MeshImportResult glbRes{};
+        CHECK(io::importGlbBytes(glbBytes, "u.glb", glbSc, glbMs, jobs, glbRes), "C-260 GLB re-import ok");
+        glbSc.evaluateHierarchy(jobs);
+        bool glbOk = false;
+        for (u32 gsi = 0; gsi < glbSc.count(); ++gsi) {
+            const u32 mi = glbSc.meshIndices()[gsi];
+            if (mi >= glbMs.size()) continue;
+            const Mat4d w = glbSc.worldTransforms()[gsi];
+            const auto& m = glbMs[mi];
+            f64 loX = 1e30, hiX = -1e30;
+            for (const auto& p : m.positions) {
+                const f64 x = w.transformPoint({p.x, p.y, p.z}).x * 1000.0;
+                loX = std::min(loX, x); hiX = std::max(hiX, x);
+            }
+            glbOk = std::abs((hiX - loX) - 0.4) < 0.05 && std::abs((loX + hiX) * 0.5 - 10000000.0) < 1e-2;
+        }
+        CHECK(glbOk, "C-260 GLB round-trip preserves 0.4mm span at +10km");
+        // HASH export + re-import + re-evaluate
+        std::vector<u8> hBytes;
+        CHECK(hash::exportSceneToHash(uSc, uMs, hBytes, 1000.0, true), "C-260 HASH export ok");
+        hash::HashDocument hDoc{}; hash::HashImportResult hRes{};
+        SceneStore uhSc; std::vector<CanonicalMesh> hMs;
+        uhSc.setCanonicalMeshesRef(&hMs);
+        CHECK(hash::decodeHashBytes(hBytes, hDoc) && hash::importHashToScene(hDoc, uhSc, hMs, jobs, hRes, 0.001),
+              "C-260 HASH import ok");
+        uhSc.evaluateHierarchy(jobs);
+        uhSc.evaluateCadGenerators(hMs, rebuilt, {}, {}, &jobs);
+        uhSc.evaluateHierarchy(jobs);
+        uSc.collectEvaluatedOccurrences(occs, false);
+        std::vector<EvaluatedOccurrence> hOccs;
+        uhSc.collectEvaluatedOccurrences(hOccs, false);
+        bool hashOk = false;
+        for (const auto& o : hOccs) {
+            if (o.meshIndex >= hMs.size()) continue;
+            const auto& m = hMs[o.meshIndex];
+            f64 loX = 1e30, hiX = -1e30;
+            for (const auto& p : m.positions) {
+                const f64 x = o.world.transformPoint({p.x, p.y, p.z}).x * 1000.0;
+                loX = std::min(loX, x); hiX = std::max(hiX, x);
+            }
+            hashOk |= (m.indices.size() == 1056u * 3u && std::abs((hiX - loX) - 0.4) < 0.05 &&
+                       std::abs((loX + hiX) * 0.5 - 10000000.0) < 1e-2);
+        }
+        CHECK(hashOk, "C-260 HASH reopen preserves distant Unite");
+        // Make Editable (bake) + Undo + Redo
+        const auto baked = uSc.bakeGeneratorToEntities(uId, true);
+        CHECK(baked.size() == 1u, "C-260 bakeGeneratorToEntities ok");
+        uSc.evaluateHierarchy(jobs);
+        const u32 bMi = uSc.meshIndices()[uSc.toDense(baked[0])];
+        CHECK(bMi < uMs.size() && !uMs[bMi].hasLocalOrigin() &&
+              std::abs(uSc.worldTransforms()[uSc.toDense(baked[0])].translationVec().x - 10000.0) < 1e-6,
+              "C-260 baked Unite folds localOrigin into entity local frame");
+        const Guid128 bakedGuid = uSc.guids()[uSc.toDense(baked[0])];
+        uSc.collectEvaluatedOccurrences(occs, false);
+        bool bakeOk = false, undoOk = false, redoOk = false;
+        for (const auto& o : occs) if (o.ownerId == baked[0]) bakeOk = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+        CHECK(uSc.undo(), "C-260 Undo bake ok");
+        uSc.evaluateHierarchy(jobs);
+        uSc.collectEvaluatedOccurrences(occs, false);
+        for (const auto& o : occs) if (o.ownerId == uId) undoOk = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+        CHECK(uSc.redo(), "C-260 Redo bake ok");
+        uSc.evaluateHierarchy(jobs);
+        uSc.collectEvaluatedOccurrences(occs, false);
+        const EntityId bakedRedo = uSc.findByGuid(bakedGuid);
+        for (const auto& o : occs) if (bakedRedo.isValid() && o.ownerId == bakedRedo) redoOk = checkOccBoundsMm(o, {10000.0, 0.0, 0.0});
+        CHECK(bakeOk, "C-260 Bake preserves 0.4mm span at +10km");
+        CHECK(undoOk, "C-260 Undo bake preserves 0.4mm span at +10km");
+        CHECK(redoOk, "C-260 Redo bake preserves 0.4mm span at +10km");
+        // Genuine empty sub-cell debris control
+        SceneStore eSc; std::vector<CanonicalMesh> eMs;
+        eSc.setCanonicalMeshesRef(&eMs); eSc.ensureDefaultMaterial();
+        eMs.push_back(cube04);
+        EntityCreateDesc eu{}; eu.kind = EntityKind::Unite; eu.name = "EU"; eu.uniteParams = up;
+        const EntityId euId = eSc.createEntity(eu);
+        EntityCreateDesc ed0{}; ed0.name = "E0"; ed0.parent = euId; ed0.meshIndex = 0u; ed0.localSphere = eMs[0].sphere;
+        EntityCreateDesc ed1{}; ed1.name = "E1"; ed1.parent = euId; ed1.meshIndex = 0u; ed1.localSphere = eMs[0].sphere;
+        ed1.local = Mat4d::translation({10000.0, 0.0, 0.0});
+        eSc.createEntity(ed0); eSc.createEntity(ed1);
+        eSc.evaluateHierarchy(jobs);
+        eSc.evaluateCadGenerators(eMs, rebuilt, {}, {}, &jobs);
+        CHECK(eSc.meshIndices()[eSc.toDense(euId)] == kInvalidU32 &&
+              eSc.entityError(euId) == nullptr &&
+              !eSc.entityMeshLocalOrigin(euId).x,
+              "C-260 genuine sub-cell debris stays cleanly empty without error");
+
+        // U3r regressions: distant Boolean localOrigin (U1X-01b + bake/undo), CA-01..04, U4 dirty scoping, subset/createOnly helpers
+        {
+            // 1) Distant 0.4 mm Boolean Subtract at +10 km + bake/undo
+            SceneStore u3rBsc; std::vector<CanonicalMesh> u3rBms;
+            u3rBsc.setCanonicalMeshesRef(&u3rBms); u3rBsc.ensureDefaultMaterial();
+            u3rBms.push_back(primitives::makeCube(0.0004f, 0.0004f, 0.0004f));
+            EntityCreateDesc u3rBd{}; u3rBd.kind = EntityKind::Boolean; u3rBd.name = "FarBool";
+            u3rBd.booleanParams.op = cad::BooleanOp::Subtract;
+            const EntityId u3rBoolId = u3rBsc.createEntity(u3rBd);
+            EntityCreateDesc u3rBa{}; u3rBa.name = "BA"; u3rBa.parent = u3rBoolId; u3rBa.meshIndex = 0u;
+            u3rBa.local = Mat4d::translation({10000.0, 0.0, 0.0}); u3rBa.localSphere = u3rBms[0].sphere;
+            EntityCreateDesc u3rBb{}; u3rBb.name = "BB"; u3rBb.parent = u3rBoolId; u3rBb.meshIndex = 0u;
+            u3rBb.local = Mat4d::translation({10000.0002, 0.0002, 0.0002}); u3rBb.localSphere = u3rBms[0].sphere;
+            (void)u3rBsc.createEntity(u3rBa); (void)u3rBsc.createEntity(u3rBb);
+            u3rBsc.evaluateHierarchy(jobs);
+            std::vector<u32> u3rReb;
+            u3rBsc.evaluateCadGenerators(u3rBms, u3rReb, {}, {}, &jobs);
+            u3rBsc.evaluateHierarchy(jobs);
+            const u32 u3rBMi = u3rBsc.meshIndices()[u3rBsc.toDense(u3rBoolId)];
+            f64 u3rBvol = 0.0, u3rBloX = 1e30, u3rBhiX = -1e30;
+            if (u3rBMi < u3rBms.size()) {
+                const auto& bm = u3rBms[u3rBMi];
+                const Mat4d bpw = u3rBsc.placedEntityWorld(u3rBoolId, u3rBsc.worldTransforms()[u3rBsc.toDense(u3rBoolId)]);
+                for (const auto& p : bm.positions) {
+                    const f64 wx = bpw.transformPoint({p.x, p.y, p.z}).x * 1000.0;
+                    u3rBloX = std::min(u3rBloX, wx); u3rBhiX = std::max(u3rBhiX, wx);
+                }
+                u3rBvol = std::abs(cad::computeSignedMeshVolume(bm)) * 1e9;
+            }
+            CHECK(u3rBMi < u3rBms.size() && u3rBms[u3rBMi].hasLocalOrigin() &&
+                  std::abs((u3rBhiX - u3rBloX) - 0.4) < 0.02 &&
+                  std::abs(u3rBvol - 0.056) < 0.002,
+                  "U3r distant 0.4mm Boolean Subtract at +10km preserves span/vol/localOrigin");
+            // Bake distant Boolean -> localOrigin folded & cleared, Undo restores
+            const auto u3rBBaked = u3rBsc.bakeGeneratorToEntities(u3rBoolId, true);
+            u3rBsc.evaluateHierarchy(jobs);
+            const u32 u3rBakeMi = u3rBBaked.empty() ? kInvalidU32 : u3rBsc.meshIndices()[u3rBsc.toDense(u3rBBaked[0])];
+            CHECK(u3rBakeMi < u3rBms.size() && !u3rBms[u3rBakeMi].hasLocalOrigin() &&
+                  std::abs(u3rBsc.worldTransforms()[u3rBsc.toDense(u3rBBaked[0])].translationVec().x - 10000.0) < 0.01,
+                  "U3r bake distant Boolean folds localOrigin cleanly");
+            CHECK(u3rBsc.undo(), "U3r undo distant Boolean bake");
+            // Shared subset builder + atomic createOnly write check
+            SceneStore u3rSub; std::string u3rSubErr;
+            const std::vector<EntityId> u3rIds{u3rBoolId};
+            CHECK(editor::buildSubsetSceneForIds(u3rBsc, u3rIds, u3rSub, u3rSubErr) && u3rSub.count() >= 1u,
+                  "U3r shared buildSubsetSceneForIds ok");
+            const auto u3rTmpFile = std::filesystem::temp_directory_path() /
+                ("frame_u3r_co_" + u3rBsc.allocateFreshGuid().toHex() + ".hash");
+            const u8 u3rSample[4] = {'H','A','S','H'};
+            std::string u3rIoErr;
+            const bool u3rW1 = editor::writeBytesToFile(u3rTmpFile, u3rSample, true, u3rIoErr);
+            const bool u3rW2 = editor::writeBytesToFile(u3rTmpFile, u3rSample, true, u3rIoErr);
+            std::error_code u3rRmEc; std::filesystem::remove(u3rTmpFile, u3rRmEc);
+            CHECK(u3rW1 && !u3rW2 && u3rIoErr.find("FILE_EXISTS") != std::string::npos,
+                  "U3r shared writeBytesToFile enforces createOnly");
+            // Distant +10 km Boolean with Float64 cagePoints preserves display edges without Float32 pre-quantization
+            {
+                const CanonicalMesh& fc = u3rBms[0];
+                const Mat4d mxA = Mat4d::translation({10000000.0, 0.0, 0.0});
+                const Mat4d mxB = Mat4d::translation({10000000.2, 0.2, 0.2});
+                std::vector<f32> fcMm(fc.positions.size() * 3u);
+                for (size_t vi = 0; vi < fc.positions.size(); ++vi) {
+                    fcMm[vi * 3u + 0u] = fc.positions[vi].x * 1000.0f;
+                    fcMm[vi * 3u + 1u] = fc.positions[vi].y * 1000.0f;
+                    fcMm[vi * 3u + 2u] = fc.positions[vi].z * 1000.0f;
+                }
+                cad::boolean_kernel::RawPart pA{fcMm.data(), static_cast<u32>(fc.positions.size()), fc.indices.data(), static_cast<u32>(fc.indices.size()), nullptr, {}, true};
+                cad::boolean_kernel::RawPart pB{fcMm.data(), static_cast<u32>(fc.positions.size()), fc.indices.data(), static_cast<u32>(fc.indices.size()), nullptr, {}, true};
+                std::memcpy(pA.matrix.data(), mxA.m, sizeof(mxA.m));
+                std::memcpy(pB.matrix.data(), mxB.m, sizeof(mxB.m));
+                cad::boolean_kernel::EvaluateSession bSess{};
+                std::string bErr;
+                const bool bOk = cad::boolean_kernel::beginBooleanSession(
+                    cad::boolean_kernel::Op::Difference, std::span(&pA, 1), std::span(&pB, 1), {}, {}, false, false, bSess, bErr, &jobs);
+                // Exact 0.4 mm cube edge at X in [9999999.8, 10000000.2] mm — Float32 would collapse both to 10000000.0!
+                const f64 cageF64[6] = {9999999.8, -0.2, -0.2, 10000000.2, -0.2, -0.2};
+                const u32 cageLines[2] = {0u, 2u};
+                const auto bRes = bOk ? cad::boolean_kernel::finishBooleanSession(bSess, nullptr, {}, cageLines, cageF64) : cad::boolean_kernel::BooleanResult{};
+                bool matchedEdge = false;
+                for (size_t ei = 0; ei + 1 < bRes.displayEdges.size(); ei += 2) {
+                    const u32 ia = bRes.displayEdges[ei], ib = bRes.displayEdges[ei + 1];
+                    if (ia * 3u + 2u < bRes.positions.size() && ib * 3u + 2u < bRes.positions.size()) {
+                        const f64 dx = std::abs(static_cast<f64>(bRes.positions[ib * 3u]) - static_cast<f64>(bRes.positions[ia * 3u]));
+                        if (dx > 0.35) matchedEdge = true;
+                    }
+                }
+                CHECK(bOk && bRes.ok && bRes.report.trusted && bRes.hasLocalOrigin &&
+                      !bRes.displayEdges.empty() && matchedEdge,
+                      "U3r distant +10km Boolean finishBooleanSession preserves Float64 cagePoints display edges");
+            }
+        }
+        testU3sDistantSplineGenerators(jobs);
+        testU3tRetopoViewportAndTools(jobs);
+        // C3-DELTA Slice 1 extended controls: quality relax (fast=false), sibling overlap/disjoint, moved parent + disable
+        {
+            cad::UniteParams upQ = up; upQ.fast = false;
+            CanonicalMesh q0{}, q10{};
+            cad::UniteOperand qo0{&cube04, Mat4d::identity(), kInvalidU32};
+            cad::UniteOperand qo10{&cube04, Mat4d::translation({10000.0, 0.0, 0.0}), kInvalidU32};
+            CHECK(cad::computeMeshUnite(std::span(&qo0, 1), upQ, q0, &jobs, nullptr) &&
+                  cad::computeMeshUnite(std::span(&qo10, 1), upQ, q10, &jobs, nullptr),
+                  "U1-QUALITY-RELAX-10KM build ok");
+            f64 qs0x=0,qs0y=0,qs0z=0,qv0=0, qs1x=0,qs1y=0,qs1z=0,qv1=0;
+            Vec3d qc0{}, qc1{}; u32 qd0=0, qd1=0;
+            checkMeshQualityMm(q0, {0,0,0}, qs0x,qs0y,qs0z,qc0,qv0,qd0);
+            checkMeshQualityMm(q10, {10000,0,0}, qs1x,qs1y,qs1z,qc1,qv1,qd1);
+            CHECK(q10.indices.size() == q0.indices.size() && qd1 == 0u &&
+                  std::abs(qs1x - qs0x) < 0.005 && std::abs(qc1.x) < 0.005 &&
+                  std::abs(qv1 - qv0) <= 0.01 * std::abs(qv0),
+                  "U1-QUALITY-RELAX-10KM matches origin control");
+        }
+        for (f64 dxM : {0.0003, 0.0010}) {
+            CanonicalMesh s0{}, s10{};
+            cad::UniteOperand ops0[2] = {{&cube04, Mat4d::identity(), kInvalidU32}, {&cube04, Mat4d::translation({dxM, 0, 0}), kInvalidU32}};
+            cad::UniteOperand ops10[2] = {{&cube04, Mat4d::translation({10000, 0, 0}), kInvalidU32}, {&cube04, Mat4d::translation({10000 + dxM, 0, 0}), kInvalidU32}};
+            CHECK(cad::computeMeshUnite(ops0, up, s0, &jobs, nullptr) &&
+                  cad::computeMeshUnite(ops10, up, s10, &jobs, nullptr),
+                  "U1-SIBLING-10KM build ok");
+            f64 sx0=0,sy0=0,sz0=0,v0=0, sx1=0,sy1=0,sz1=0,v1=0;
+            Vec3d c0{}, c1{}; u32 dg0=0, dg1=0;
+            checkMeshQualityMm(s0, {dxM * 0.5, 0, 0}, sx0,sy0,sz0,c0,v0,dg0);
+            checkMeshQualityMm(s10, {10000 + dxM * 0.5, 0, 0}, sx1,sy1,sz1,c1,v1,dg1);
+            CHECK(s10.indices.size() == s0.indices.size() && dg1 == 0u &&
+                  std::abs(sx1 - sx0) < 0.005 && std::abs(c1.x) < 0.005 &&
+                  std::abs(v1 - v0) <= 0.01 * std::abs(v0),
+                  "U1-SIBLING-OVERLAP/DISJOINT-10KM matches origin control");
+        }
+        {
+            SceneStore pSc; std::vector<CanonicalMesh> pMs;
+            pSc.setCanonicalMeshesRef(&pMs); pSc.ensureDefaultMaterial();
+            pMs.push_back(cube04);
+            EntityCreateDesc pD{}; pD.kind = EntityKind::Group; pD.name = "P";
+            pD.local = SceneFrame::fromMm(Mat4d::translation({6e6, -3e6, 0.0}));
+            const EntityId pId = pSc.createEntity(pD);
+            EntityCreateDesc puD{}; puD.kind = EntityKind::Unite; puD.name = "U"; puD.parent = pId; puD.uniteParams = up;
+            const EntityId puId = pSc.createEntity(puD);
+            EntityCreateDesc pdD{}; pdD.name = "D"; pdD.parent = puId; pdD.meshIndex = 0u; pdD.localSphere = pMs[0].sphere;
+            pdD.local = SceneFrame::fromMm(Mat4d::translation({4e6, 1.3e7, 0.0}));
+            const EntityId pdId = pSc.createEntity(pdD);
+            pSc.evaluateHierarchy(jobs);
+            pSc.evaluateCadGenerators(pMs, rebuilt, {}, {}, &jobs);
+            pSc.evaluateHierarchy(jobs);
+            pSc.setLocalTransform(pId, SceneFrame::fromMm(Mat4d::translation({7e6, -1e6, 0.0})));
+            pSc.evaluateHierarchy(jobs);
+            std::vector<EvaluatedOccurrence> pOccs;
+            pSc.collectEvaluatedOccurrences(pOccs, false);
+            bool movedOk = false;
+            for (const auto& o : pOccs) {
+                if (o.ownerId != puId || o.meshIndex >= pMs.size()) continue;
+                const auto& m = pMs[o.meshIndex];
+                f64 lo[3] = {1e30,1e30,1e30}, hi[3] = {-1e30,-1e30,-1e30};
+                for (const auto& pt : m.positions) {
+                    const Vec3d w = o.world.transformPoint({pt.x, pt.y, pt.z}) * 1000.0;
+                    lo[0] = std::min(lo[0], w.x); hi[0] = std::max(hi[0], w.x);
+                    lo[1] = std::min(lo[1], w.y); hi[1] = std::max(hi[1], w.y);
+                    lo[2] = std::min(lo[2], w.z); hi[2] = std::max(hi[2], w.z);
+                }
+                movedOk = std::abs((hi[0]-lo[0])-0.4) < 0.005 && std::abs((hi[1]-lo[1])-0.4) < 0.005 &&
+                          std::abs((lo[0]+hi[0])*0.5 - 1.1e7) < 0.005 && std::abs((lo[1]+hi[1])*0.5 - 1.2e7) < 0.005;
+            }
+            pSc.setEnabled(puId, false);
+            pSc.collectEvaluatedOccurrences(pOccs, false);
+            bool dSurvived = false;
+            for (const auto& o : pOccs) if (o.ownerId == pdId) dSurvived = true;
+            CHECK(movedOk && dSurvived, "U1-MOVED-PARENT-10KM tracks parent move and disable preserves operand D");
+        }
+        // C3-DELTA Section 4 regressions: Undo Delete (createEntity localOrigin), TransformGizmo computeFrame + vertex snap, scene.connect
+        {
+            SceneStore udSc; std::vector<CanonicalMesh> udMs;
+            udSc.setCanonicalMeshesRef(&udMs); udSc.ensureDefaultMaterial();
+            udMs.push_back(cube04);
+            EntityCreateDesc udU{}; udU.kind = EntityKind::Unite; udU.name = "UDU"; udU.uniteParams = up;
+            const EntityId udUId = udSc.createEntity(udU);
+            const Guid128 udUGuid = udSc.guids()[udSc.toDense(udUId)];
+            EntityCreateDesc udD{}; udD.name = "UDD"; udD.parent = udUId; udD.meshIndex = 0u; udD.localSphere = udMs[0].sphere;
+            udD.local = Mat4d::translation({10000.0, 0.0, 0.0});
+            udSc.createEntity(udD);
+            udSc.evaluateHierarchy(jobs);
+            udSc.evaluateCadGenerators(udMs, rebuilt, {}, {}, &jobs);
+            udSc.evaluateHierarchy(jobs);
+            const std::vector<EntityId> toDel{udUId};
+            udSc.deleteEntitiesWithUndo(toDel);
+            CHECK(!udSc.findByGuid(udUGuid).isValid(), "C-260 deleteEntitiesWithUndo removes distant Unite");
+            CHECK(udSc.undo(), "C-260 Undo delete distant Unite ok");
+            udSc.evaluateHierarchy(jobs);
+            const EntityId restoredU = udSc.findByGuid(udUGuid);
+            CHECK(restoredU.isValid() && std::abs(udSc.entityMeshLocalOrigin(restoredU).x - 10000.0) < 1e-3,
+                  "C-260 Undo delete restores entityMeshLocalOrigin_ without CAD rebuild");
+            std::vector<EvaluatedOccurrence> udOccs;
+            udSc.collectEvaluatedOccurrences(udOccs, false);
+            bool udOccOk = false;
+            for (const auto& o : udOccs) {
+                if (o.ownerId != restoredU || o.meshIndex >= udMs.size()) continue;
+                const auto& m = udMs[o.meshIndex];
+                f64 loX = 1e30, hiX = -1e30;
+                for (const auto& pt : m.positions) {
+                    const f64 x = o.world.transformPoint({pt.x, pt.y, pt.z}).x * 1000.0;
+                    loX = std::min(loX, x); hiX = std::max(hiX, x);
+                }
+                udOccOk = std::abs((hiX - loX) - 0.4) < 0.05 && std::abs((loX + hiX) * 0.5 - 1e7) < 1e-2;
+            }
+            const auto udHits = editor::rayPickAllEntities(udSc, udMs, {10000.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
+            const auto udMiss = editor::rayPickAllEntities(udSc, udMs, {0.0, 0.0, 1.0}, {0.0, 0.0, -1.0}, 8);
+            CHECK(udOccOk && !udHits.empty() && udHits[0].id == restoredU && udMiss.empty(),
+                  "C-260 Undo delete keeps distant Unite at +10km for occurrences and ray pick");
+
+            // TransformGizmo::computeFrame on {restoredU (+10km), originCube (0)}
+            EntityCreateDesc originBox{}; originBox.name = "OriginBox"; originBox.kind = EntityKind::Mesh;
+            originBox.meshIndex = 0u; originBox.localSphere = udMs[0].sphere;
+            const EntityId originId = udSc.createEntity(originBox);
+            udSc.evaluateHierarchy(jobs);
+            const EntityId pairSel[2] = {restoredU, originId};
+            udSc.setSelection(pairSel);
+            editor::TransformGizmo gizU{};
+            Vec3d pivU{}; Mat4d basU{};
+            CHECK(gizU.computeFrame(udSc, pivU, basU) && std::abs(pivU.x - 5000.0) < 1.0,
+                  "C-260 TransformGizmo::computeFrame includes distant Unite localOrigin");
+
+            // TransformGizmo vertex snap onto distant Unite corner
+            EntityCreateDesc snapCube{}; snapCube.name = "SnapSrc"; snapCube.kind = EntityKind::Mesh;
+            snapCube.meshIndex = 0u; snapCube.localSphere = udMs[0].sphere;
+            snapCube.local = Mat4d::translation({10000.001, 0.0, 0.0});
+            const EntityId snapId = udSc.createEntity(snapCube);
+            udSc.evaluateHierarchy(jobs);
+            udSc.selectSingle(snapId);
+            ViewportCamera snapCam;
+            snapCam.setTargetAndAngles({10000.0005, 0.0, 0.0}, 0.0, 0.0, 0.01);
+            snapCam.updateMatrices(800.0f / 600.0f, {10000.0005, 0.0, 0.0});
+            const u32 udUMi = udSc.meshIndices()[udSc.toDense(restoredU)];
+            const Mat4d udUW = udSc.placedEntityWorld(restoredU, udSc.worldTransforms()[udSc.toDense(restoredU)]);
+            Vec2f cornerPx{};
+            const Vec3d cornerW = udUW.transformPoint({udMs[udUMi].positions[0].x, udMs[udUMi].positions[0].y, udMs[udUMi].positions[0].z});
+            const bool projOk = snapCam.projectWorldToScreen(cornerW, 800, 600, cornerPx, nullptr);
+            gizU.setSnapEnabled(true);
+            const bool dragStarted = gizU.beginDrag(udSc, snapCam, 800, 600, 1.0f, 400.0f, 300.0f, false, udMs, editor::GizmoPart::MoveX);
+            if (dragStarted && projOk) {
+                gizU.updateDrag(udSc, snapCam, 800, 600, cornerPx.x, cornerPx.y, false, udMs);
+            }
+            const bool snapOk = dragStarted && projOk && gizU.hasActiveSnapTarget() &&
+                                std::abs(gizU.activeSnapWorld().x - 10000.0) < 0.01;
+            if (dragStarted) gizU.cancelDrag(udSc);
+            CHECK(snapOk, "C-260 TransformGizmo vertex snap hits distant Unite at +10km");
+
+            // scene.connect multi-mesh with distant Unite + nearby cube at +10km + 1mm
+            editor::CommandBus cbU;
+            editor::registerCoreSceneCommands(cbU, udSc, nullptr, &udMs);
+            const auto connResU = cbU.dispatch("scene.connect", {{"ids", std::vector<EntityId>{restoredU, snapId}}});
+            udSc.evaluateHierarchy(jobs);
+            bool connBoundsOk = false;
+            if (connResU.ok && connResU.affectedEntity.isValid()) {
+                const u32 cSlot = udSc.toDense(connResU.affectedEntity);
+                const u32 cMi = udSc.meshIndices()[cSlot];
+                if (cMi < udMs.size() && !udMs[cMi].positions.empty()) {
+                    const Mat4d cW = udSc.placedEntityWorld(connResU.affectedEntity, udSc.worldTransforms()[cSlot]);
+                    f64 loX = 1e30, hiX = -1e30;
+                    for (const auto& pt : udMs[cMi].positions) {
+                        const f64 x = cW.transformPoint({pt.x, pt.y, pt.z}).x * 1000.0;
+                        loX = std::min(loX, x); hiX = std::max(hiX, x);
+                    }
+                    connBoundsOk = loX > 9999999.5 && hiX < 10000001.5 && std::abs((hiX - loX) - 1.4) < 0.1;
+                }
+            }
+            CHECK(connResU.ok && connBoundsOk, "C-260 scene.connect preserves distant Unite world placement");
+        }
+    }
+
+    // C-262: spline_primitives rejects overflow/NaN/negative inputs
+    spline_primitives::ProfileParams pg{}; pg.teeth = 20.0; pg.moduleMm = 1e308;
+    spline_primitives::ProfileParams ps{}; ps.w = -10.0; ps.h = 5.0;
+    spline_primitives::ProfileParams pt{}; pt.text = "A"; pt.textHeight = -5.0;
+    spline_primitives::BuiltPrimitive bp{};
+    CHECK(!spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Gear, pg, bp) &&
+          !spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Square, ps, bp) &&
+          !spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Text, pt, bp),
+          "C-262 spline_primitives rejects overflow/negative dims");
+
+    // C-268: quad_spline_patch rejects OOB index & NaN creaseAngleDeg
+    CanonicalMesh badQ = primitives::makeCube(1.0f, 1.0f, 1.0f);
+    badQ.indices[0] = 999999u;
+    cad::QuadSplinePatchParams qp{};
+    SplineCageData qc{};
+    const bool oobRejQ = !cad::convertMeshToQuadSplinePatch(badQ, qp, qc);
+    qp.creaseAngleDeg = std::numeric_limits<f32>::quiet_NaN();
+    const bool nanCreaseRejQ = !cad::convertMeshToQuadSplinePatch(primitives::makeCube(1.0f, 1.0f, 1.0f), qp, qc);
+    CHECK(oobRejQ && nanCreaseRejQ, "C-268 quad_spline_patch rejects OOB and NaN creaseAngleDeg");
+
+    // C-269: boolean_planar rejects [-1e308,+1e308] overflow
+    using V2 = std::array<f64, 2>;
+    std::vector<std::vector<V2>> bigA = {{{-1e308,-1e308},{1e308,-1e308},{1e308,1e308},{-1e308,1e308}}};
+    std::vector<std::vector<V2>> bigB = {{{0,0},{1e307,0},{1e307,1e307},{0,1e307}}};
+    CHECK(!cad::boolean_kernel::evaluatePlanarBoolean(bigA, bigB, cad::boolean_kernel::Op::Union, nullptr).ok,
+          "C-269 boolean_planar rejects bounds overflow");
+
+    // C-274/C-275/C-277: spline tools reject OOB cage indices cleanly
+    SplineCageData badCage{};
+    badCage.vertices = {{"v1", {0,0,0}}, {"v2", {10,0,0}}};
+    badCage.segments = {{"s1", 0u, 999u, {}, {}, "q1"}};
+    spline_line_cut::Options lco{}; lco.line = {{-5, 5}, {15, 5}};
+    spline_line_cut::Result lcr{};
+    spline_bevel::BevelArgs bva{}; bva.curve = true; bva.size = 1.0;
+    spline_bevel::BevelResult bvr{};
+    CHECK(!spline_outline_cage::analyzeSplineOutline(badCage, {"s1"}).ok &&
+          !spline_line_cut::execute(badCage, lco, lcr) &&
+          !spline_bevel::bevelCage(badCage, bva, bvr),
+          "C-274/C-275/C-277 outline/lineCut/bevel reject OOB spline cage");
+}
+
+static void testPlantAndTrackInputs(JobSystem& jobs) {
+    // Batch 3 (C-263/C-270/C-272/C-278/C-284..287/C-292..295/C-297) regressions
+    // C-263: procedural_plants rejects NaN spread and 1e42 heightMm; tag.set retains exact uint32 substeps
+    plants::PlantParams pp = plants::defaultPlantParams(plants::PlantPreset::Oak);
+    pp.spread = std::numeric_limits<f64>::quiet_NaN();
+    plants::WebPlantResult webOut{};
+    const bool plantNanRej = !plants::generateProceduralPlantWeb(pp, false, webOut);
+    pp = plants::defaultPlantParams(plants::PlantPreset::Oak);
+    pp.heightMm = 1.0e42;
+    const bool plantBigRej = !plants::generateProceduralPlantWeb(pp, false, webOut);
+    CHECK(plantNanRej && plantBigRej, "C-263 procedural_plants rejects NaN spread and 1e42 heightMm");
+
+    // C-270: animation_eval rejects +Inf/NaN tangents cleanly
+    anim::AxisKey ak[2]{};
+    ak[0].frame = 0.0; ak[0].value = 0.0; ak[0].mode = static_cast<u8>(anim::KeyMode::Soft); ak[0].hasTout = 1u; ak[0].tout = std::numeric_limits<f64>::infinity();
+    ak[1].frame = 10.0; ak[1].value = 100.0; ak[1].mode = static_cast<u8>(anim::KeyMode::Soft); ak[1].autoTangent = 1u;
+    f64 ctrl8[8]{};
+    const bool segOk = anim::segmentControl(ak, 2u, 0u, ctrl8);
+    bool ctrlFin = segOk;
+    for (f64 v : ctrl8) if (!std::isfinite(v)) ctrlFin = false;
+    const f64 segEval = anim::evalCubicSegment(0.0, 0.0, anim::KeyMode::Soft,
+        std::numeric_limits<f64>::infinity(), 10.0, 10.0, 100.0, anim::KeyMode::Soft, -3.0, 0.0, 5.0);
+    CHECK(ctrlFin && std::isfinite(segEval), "C-270 animation_eval guards +Inf/NaN tangents");
+
+    // C-278/C-284/C-285/C-286: OOB index rejection in retopology, uv_tools & canonical_mesh
+    CanonicalMesh oobM = primitives::makeCube(10.0f, 10.0f, 10.0f);
+    oobM.indices[0] = 0x3FFFFFFFu;
+    CanonicalMesh retopoOut{};
+    cad::RetopoParams rp{}; rp.targetTriangles = 4u;
+    const u32 selF[1] = {0u};
+    CHECK(!cad::subdivideMesh(oobM, 1u, false, retopoOut) &&
+          !cad::retopologizeSelectedFaces(oobM, selF, rp, retopoOut) &&
+          !uv_tools::projectUvBox(oobM, 1.0f) &&
+          !uv_tools::projectUvPlanar(oobM, 1u) &&
+          !uv_tools::unwrapUvSmart(oobM, {}) &&
+          uv_tools::computeUvDiagnostics(oobM).triCount == 0u &&
+          buildMeshlets(oobM).meshlets.empty(),
+          "C-278/C-284..286 retopo/uv_tools/canonical_mesh reject OOB indices");
+    oobM.computeSmoothNormals();
+
+    // C-285: projectUvPlanar handles >1e30f coordinates without hardcoded 1e30f clamp
+    CanonicalMesh farM = primitives::makeCube(1e29f, 1e29f, 1e29f);
+    for (Vec3f& p : farM.positions) p.x += 2e30f;
+    const bool farPlanarOk = uv_tools::projectUvPlanar(farM, 1u);
+    f32 minU = std::numeric_limits<f32>::infinity(), maxU = -std::numeric_limits<f32>::infinity();
+    for (const Vec2f& uv : farM.uvs) { minU = std::min(minU, uv.x); maxU = std::max(maxU, uv.x); }
+    CHECK(farPlanarOk && minU >= 0.0f && minU <= 0.05f && maxU >= 0.95f && maxU <= 1.0f,
+          "C-285 projectUvPlanar uses +/-inf bounds for >1e30f coordinates");
+
+    // C-272: connectMeshes rejects NaN transform and applyLogicalVertexDelta rejects NaN matrix
+    CanonicalMesh cm1 = primitives::makeCube(1.0f, 1.0f, 1.0f);
+    Mat4d nanMat = Mat4d::identity();
+    nanMat.m[12] = std::numeric_limits<f64>::quiet_NaN();
+    mesh_edit::ConnectSource cs{&cm1, nanMat, kInvalidU32};
+    CanonicalMesh connOut{};
+    const auto topo1 = mesh_edit::LogicalMeshTopology::build(cm1);
+    const auto beforePos1 = cm1.positions;
+    const u32 lv0 = 0u;
+    mesh_edit::applyLogicalVertexDelta(cm1, topo1, std::span(&lv0, 1), beforePos1, nanMat);
+    CHECK(!mesh_edit::connectMeshes(std::span(&cs, 1), connOut) &&
+          std::isfinite(cm1.positions[0].x),
+          "C-272 connectMeshes and applyLogicalVertexDelta reject NaN transforms");
+
+    // C-295: rayPickAllEntities handles OOB indices and picks 0.4 um micro-triangle
+    SceneStore microSc;
+    std::vector<CanonicalMesh> microMs;
+    CanonicalMesh micro{};
+    const f32 s = 4.0e-7f;
+    micro.positions = {{-s, -s, 0.0f}, {s, -s, 0.0f}, {-s, s, 0.0f}};
+    micro.indices = {0u, 1u, 2u};
+    micro.recomputeBounds();
+    microMs.push_back(micro);
+    EntityCreateDesc md{}; md.name = "Micro"; md.kind = EntityKind::Mesh; md.meshIndex = 0u; md.localSphere = micro.sphere;
+    const EntityId mId = microSc.createEntity(md);
+    microSc.evaluateHierarchy(jobs);
+    const auto mHits = editor::rayPickAllEntities(microSc, microMs, {-static_cast<f64>(s) / 3.0, -static_cast<f64>(s) / 3.0, 1.0e-4}, {0.0, 0.0, -1.0}, 8);
+    microMs[0].indices[0] = 999999u;
+    const auto oobHits = editor::rayPickAllEntities(microSc, microMs, {0.0, 0.0, 1.0e-4}, {0.0, 0.0, -1.0}, 8);
+    CHECK(!mHits.empty() && mHits[0].id == mId && oobHits.empty(),
+          "C-295 rayPickAllEntities picks 0.4um triangle and guards OOB indices");
+
+    // C-287/C-292/C-293/C-294: setLiveBatch(local) reverse-order overflow, animation.key bounds & budget, uv.set empty reject
+    SceneStore b3Sc;
+    std::vector<CanonicalMesh> b3Ms;
+    b3Sc.setCanonicalMeshesRef(&b3Ms);
+    b3Sc.ensureDefaultMaterial();
+    editor::CommandBus b3Bus;
+    editor::registerCoreSceneCommands(b3Bus, b3Sc, nullptr, &b3Ms);
+    b3Ms.push_back(primitives::makeCube(10.0f, 10.0f, 10.0f));
+    EntityCreateDesc pd{}; pd.name = "P"; pd.kind = EntityKind::Group;
+    const EntityId pId = b3Sc.createEntity(pd);
+    EntityCreateDesc cd{}; cd.name = "C"; cd.kind = EntityKind::Mesh; cd.meshIndex = 0u; cd.parent = pId;
+    const EntityId cId = b3Sc.createEntity(cd);
+    b3Sc.evaluateHierarchy(jobs);
+    const std::string pHex = b3Sc.guids()[b3Sc.toDense(pId)].toHex();
+    const std::string cHex = b3Sc.guids()[b3Sc.toDense(cId)].toHex();
+    const auto revRes = b3Bus.dispatch("transform.setLiveBatch", {
+        {"coordinates", std::string("local")},
+        {"items", "[{\"id\":\"" + cHex + "\",\"position\":[1e200,0,0]},{\"id\":\"" + pHex + "\",\"scale\":[1e200,1,1]}]"}
+    });
+    const auto hugeKey = b3Bus.dispatch("animation.key", {
+        {"id", cId}, {"path", std::string("position")}, {"frame", i64{1000000000}}, {"value", std::string("[1,0,0]")}
+    });
+    const auto negKey = b3Bus.dispatch("animation.key", {
+        {"id", cId}, {"path", std::string("scale")}, {"frame", i64{0}}, {"value", std::string("[-10,1,1]")}
+    });
+    const auto emptyUv = b3Bus.dispatch("uv.set", {{"id", cId}, {"remove", false}});
+    EntityCreateDesc sd{}; sd.name = "S"; sd.kind = EntityKind::Spline;
+    const EntityId spId = b3Sc.createEntity(sd);
+    const auto tagSub = b3Bus.dispatch("tag.set", {
+        {"ids", std::vector<EntityId>{spId}}, {"kind", std::string("physics")},
+        {"enabled", true}, {"params", std::string("{\"substeps\":3000000000}")}
+    });
+    CHECK(!revRes.ok && hugeKey.ok && !negKey.ok && !emptyUv.ok &&
+          tagSub.ok && b3Sc.physicsTag(spId) && b3Sc.physicsTag(spId)->iterations == 3000000000u,
+          "C-263/C-287/C-292/C-294 liveBatch overflow, anim.key large frame/negScale, uv.set empty and exact substeps");
+}
+
+static void testExpandedUniteGrid() {
+    using namespace unite_kernel;
+    constexpr u32 binding = 128u << 20;
+    CHECK(valid_resolution(1) && valid_resolution(maxResolution) &&
+          !valid_resolution(0) && !valid_resolution(1.5) && !valid_resolution(maxResolution + 1),
+          "Unite accepts whole resolutions fitting packed Hermite coordinates");
+    CHECK(grid_fits(maxResolution, 1, 0.0001, 0.0001, binding) &&
+          !grid_fits(maxResolution, 1, 1, 1, binding) && !grid_fits(8, 1, 1, 1, 64),
+          "Unite sizes the actual volume and the smallest GPU slab before changing the scene");
+    const auto slab = slab_layout(12, 12, maxGridAxis, binding);
+    CHECK(slab.depth && slab.depth <= maxGridAxis - 2,
+          "A tall Unite volume leaves room for neighboring samples");
+}
+static void testExpandedQuadPatch(JobSystem& jobs) {
+    using P = cad::QuadSplinePatchParams;
+    CHECK(!P::validTarget(5) && !P::validTarget(6.5) && !P::validTarget(4294967296.0) &&
+          P::validTarget(6) && P::validTarget(UINT32_MAX), "Quad Patch accepts whole proxy targets fitting its counter");
+    const auto mesh = primitives::makePlane(2, 2, 56, 56);
+    cad::QuadPatchGpuBvh bvh;
+    cad::QuadPatchGpuTopo topology;
+    const auto params = P::forMesh(mesh, UINT32_MAX);
+    CHECK(cad::buildQuadPatchGpuBvh(mesh, bvh) &&
+          cad::buildQuadPatchGpuTopo(mesh, bvh, params, topology, &jobs) &&
+          topology.proxyTris == mesh.indices.size() / 3 && topology.proxyTris > 6000 &&
+          topology.faceLoops.size() > 6000, "Quad Patch sizes the actual mesh without reducing to the old ceiling");
+    const auto provider = patch_lod::queryResources;
+    patch_lod::queryResources = [] { return patch_lod::Resources{.device = 1}; };
+    const bool fit = cad::buildQuadPatchGpuTopo(mesh, bvh, params, topology, &jobs);
+    patch_lod::queryResources = provider;
+    CHECK(!fit && topology.posScale.empty() && topology.segs.empty(), "Rejects oversized Quad Patch before emitting topology");
+
+    std::vector<CanonicalMesh> meshes{primitives::makeCube(1, 1, 1)}, loaded;
+    SceneStore scene, opened;
+    scene.setCanonicalMeshesRef(&meshes);
+    EntityCreateDesc desc{};
+    desc.kind = EntityKind::Mesh;
+    desc.name = "Large cell target";
+    desc.meshIndex = 0;
+    const auto id = scene.createEntity(desc);
+    const auto guid = scene.guids()[scene.toDense(id)];
+    scene.ensureQuadPatchTag(id).cells = UINT32_MAX;
+    std::vector<u8> bytes;
+    hash::HashDocument document{};
+    hash::HashImportResult result{};
+    CHECK(hash::exportSceneToHash(scene, meshes, bytes, 1000.0, true) &&
+          hash::decodeHashBytes(bytes, document) && hash::importHashToScene(document, opened, loaded, jobs, result),
+          "Quad Patch target round-trips through HASH");
+    const auto restored = opened.findByGuid(guid);
+    const auto* tag = restored.isValid() ? opened.quadPatchTag(restored) : nullptr;
+    CHECK(tag && tag->cells == UINT32_MAX, "HASH preserves the exact target on a coarse source");
+}
+
+static void testPhysicsStepCancellation() {
+    SceneStore scene;
+    std::vector<CanonicalMesh> meshes;
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, scene, nullptr, &meshes);
+    EntityCreateDesc desc{};
+    desc.kind = EntityKind::Spline;
+    desc.splineData.cage.vertices = {{"a", {0, 0, 0}}, {"b", {1, 0, 0}}};
+    desc.splineData.cage.segments = {{"s", 0u, 1u, {0.3, 0, 0}, {-0.3, 0, 0}}};
+    const auto a = scene.createEntity(desc), b = scene.createEntity(desc);
+    for (const auto id : {a,b}) {
+        CHECK(bus.dispatch("physics.configure", {{"id",id},{"enabled",true},{"defaultMass",1.0},
+            {"substeps",i64{3}},{"gravity",Vec3d{0,-100,0}},{"damping",0.0}}).ok, "Physics cancellation fixture");
+    }
+    const auto history = scene.undoDepth();
+    auto prev = std::move(SceneStore::physicsCheckpoint);
+    int polls = 0;
+    SceneStore::physicsCheckpoint = [&]() { return ++polls < 8; };
+    const auto result = bus.dispatch("physics.step", {{"steps",i64{5}},{"dt",0.25}});
+    SceneStore::physicsCheckpoint = std::move(prev);
+    CHECK(!result.ok && result.code && std::string_view(result.code) == "CANCELLED" &&
+          polls == 8 && scene.undoDepth() == history, "Physics cancels after a completed multi-cage step without history");
+    for (const auto id : {a,b}) {
+        const auto* pt = scene.physicsTag(id);
+        const auto* sd = scene.splineData(id);
+        CHECK(pt && pt->simStep == 0 && pt->lastKinetic == 0 && sd && sd->cage.vertices[1].pos.y == 0.0 &&
+              sd->cage.segments[0].ha.x == 0.3, "Escape restores initial physics positions, handles, velocity and counter");
+    }
+    CHECK(bus.dispatch("physics.step", {{"id",a},{"dt",0.25}}).ok &&
+          std::abs(scene.splineData(a)->cage.vertices[0].pos.y + 0.1 * 0.25 * 0.25 * 2.0 / 3.0) < 1e-12 &&
+          scene.physicsTag(a)->simStep == 1 && scene.physicsTag(b)->simStep == 0,
+          "After cancellation a direct step uses the requested dt and no residual velocity");
+    CHECK(bus.dispatch("physics.configure", {{"id",b},{"defaultMass",0.0},{"substeps",i64{UINT32_MAX}}}).ok &&
+          bus.dispatch("physics.step", {{"id",b},{"steps",i64{131073}}}).ok &&
+          scene.physicsTag(b)->simStep == 131073 && scene.physicsTag(b)->lastKinetic == 0,
+          "An exact fixed point advances counters without billions of identical substeps");
+}
+
+static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
+    testExpandedUniteGrid();
+    testExpandedQuadPatch(jobs);
+    testPhysicsStepCancellation();
+    testEngineeringTools(jobs);
+    testHierarchyPrecision(jobs);
+    testSceneAndMeshOwnership(jobs);
+    testHistoryAndModelling(jobs);
+    testMorphAndSurfaceEditing();
+    testViewAndAnimationInputs();
+    testGeneratorInputs(jobs);
+    testGeometryCommandRanges(jobs);
+    testUniteAndDistantGeometry(jobs);
+    testPlantAndTrackInputs(jobs);
 }
 
 int main(int argc, char** argv) {
@@ -29877,6 +30661,8 @@ int main(int argc, char** argv) {
             gFailures += runSurfaceCoverage(jobs);
             gAssertions += surfaceCoverageAssertionCount();
         }},
+        {"CadPartitionPivot", "cpu", [&]{ testCadPartitionPivot(); }},
+        {"CadFileDepth", "cpu", [&]{ testCadFileDepth(); }},
         {"SharedPwaCore", "cpu", [&]{ testSharedPwaCore(jobs); }},
         {"AtomicHistory", "cpu", [&]{ testAtomicHistory(jobs); }},
         {"PortableUngroup", "cpu", [&]{ testPortableUngroup(jobs); }},

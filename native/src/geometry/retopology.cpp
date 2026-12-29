@@ -151,10 +151,14 @@ struct SurfaceProjector {
         return idx;
     }
 
-    static f32 boxDistSq(const Aabb3f& b, Vec3f p) {
-        const f32 dx = std::max({b.min.x - p.x, 0.0f, p.x - b.max.x});
-        const f32 dy = std::max({b.min.y - p.y, 0.0f, p.y - b.max.y});
-        const f32 dz = std::max({b.min.z - p.z, 0.0f, p.z - b.max.z});
+    static f64 distanceSq(Vec3f p, Vec3f q) {
+        const f64 x = f64(p.x) - q.x, y = f64(p.y) - q.y, z = f64(p.z) - q.z;
+        return x * x + y * y + z * z;
+    }
+    template<class T = f32> static T boxDistSq(const Aabb3f& b, Vec3f p) {
+        const T dx = std::max({b.min.x - T(p.x), T(0), T(p.x) - b.max.x});
+        const T dy = std::max({b.min.y - T(p.y), T(0), T(p.y) - b.max.y});
+        const T dz = std::max({b.min.z - T(p.z), T(0), T(p.z) - b.max.z});
         return dx * dx + dy * dy + dz * dz;
     }
 
@@ -213,24 +217,23 @@ struct SurfaceProjector {
     }
 
     // Fast exact upper-bound predicate: returns true iff dist(p, mesh)^2 <= maxDistSq
-    bool withinDistSq(Vec3f p, f32 maxDistSq) const {
+    bool withinDistSq(Vec3f p, f64 maxDistSq) const {
         if (nodes.empty()) return true;
         u32 stack[64];
         u32 sp = 0;
         stack[sp++] = 0;
         while (sp > 0) {
             const Node& nd = nodes[stack[--sp]];
-            if (boxDistSq(nd.box, p) > maxDistSq) continue;
+            if (boxDistSq<f64>(nd.box, p) > maxDistSq) continue;
             if (nd.count > 0) {
                 for (u32 i = 0; i < nd.count; ++i) {
                     const Tri& tr = tris[order[nd.first + i]];
                     const Vec3f q = closestPointOnTri(p, tr.a, tr.b, tr.c);
-                    const Vec3f d = q - p;
-                    if (dot(d, d) <= maxDistSq) return true;
+                    if (distanceSq(q, p) <= maxDistSq) return true;
                 }
             } else {
-                const f32 dl = boxDistSq(nodes[nd.left].box, p);
-                const f32 dr = boxDistSq(nodes[nd.right].box, p);
+                const f64 dl = boxDistSq<f64>(nodes[nd.left].box, p);
+                const f64 dr = boxDistSq<f64>(nodes[nd.right].box, p);
                 if (dl < dr) {
                     if (dr <= maxDistSq && sp < 63) stack[sp++] = nd.right;
                     if (dl <= maxDistSq && sp < 63) stack[sp++] = nd.left;
@@ -498,7 +501,8 @@ bool retopologizeQem(const CanonicalMesh& input,
                      const RetopoParams& params,
                      CanonicalMesh& outMesh) {
     if (!std::isfinite(params.targetRatio) || !std::isfinite(params.curvatureWeight) ||
-        !std::isfinite(params.maxDeviation) || !std::isfinite(params.smoothRadius) ||
+        !std::isfinite(params.maxDeviation) || params.maxDeviation < 0 ||
+        !std::isfinite(params.smoothRadius) || params.smoothRadius < 0 ||
         !allReferencedPositionsFinite(input)) {
         return false;
     }
@@ -511,7 +515,7 @@ bool retopologizeQem(const CanonicalMesh& input,
     const u32 targetTris = (params.targetTriangles > 0)
                                ? std::clamp(params.targetTriangles, 4u, origTriCount)
                                : std::max(4u, static_cast<u32>(std::lround(static_cast<f64>(origTriCount) * std::clamp(params.targetRatio, 0.02f, 1.0f))));
-    if (targetTris >= origTriCount) {
+    if (targetTris >= origTriCount && (!params.smoothIterations || params.maxDeviation == 0)) {
         outMesh = input;
         if (params.smoothIterations > 0) smoothMeshTaubin(outMesh, params.smoothIterations);
         return true;
@@ -534,12 +538,12 @@ bool retopologizeQem(const CanonicalMesh& input,
     };
     struct QTri {
         u32  v[3]{};
-        u16  matSlot = 0;
+        u32  matSlot = 0;
         bool alive   = true;
         std::vector<Vec3f> origSamples;
     };
 
-    const bool useMaxDev = (params.maxDeviation > 1e-12);
+    const bool useMaxDev = params.maxDeviation > 0;
     SurfaceProjector origBvh{};
     if (useMaxDev) origBvh.build(input);
 
@@ -774,9 +778,11 @@ bool retopologizeQem(const CanonicalMesh& input,
     };
 
     // Exact bidirectional model-space surface deviation guard (tracks all original surface samples per live triangle!)
-    const f32 maxDevSqF = useMaxDev ? static_cast<f32>(params.maxDeviation * params.maxDeviation) : 0.0f;
-    // Slight 0.99 safety margin accounts for un-sampled interior triangle maxima between discrete barycentric probes
-    const f32 strictDevSqF = maxDevSqF * 0.96f;
+    // Compute in f64 even for tiny requested deviations. No two finite f32 points
+    // can be farther apart than the diagonal of the representable position cube.
+    const f64 radius = std::min(params.maxDeviation, 4.0 * std::numeric_limits<f32>::max());
+    const f64 maxDevSq = radius * radius;
+    const f64 strictDevSq = maxDevSq * 0.96;
     struct PendingSampleReassign { u32 triIdx; Vec3f pt; };
     std::vector<PendingSampleReassign> pendingReassign;
 
@@ -784,7 +790,7 @@ bool retopologizeQem(const CanonicalMesh& input,
         pendingReassign.clear();
         if (!useMaxDev) return false;
         const Vec3f newPf = newPos.toFloat();
-        if (!origBvh.withinDistSq(newPf, strictDevSqF)) return true;
+        if (!origBvh.withinDistSq(newPf, strictDevSq)) return true;
 
         struct RingTri { u32 ti; Vec3f p0, p1, p2; };
         std::vector<RingTri> ring;
@@ -820,7 +826,7 @@ bool retopologizeQem(const CanonicalMesh& input,
                     const f32 fv = static_cast<f32>(iv) * 0.25f;
                     const f32 fw = static_cast<f32>(iw) * 0.25f;
                     const Vec3f q = rt.p0 * fu + rt.p1 * fv + rt.p2 * fw;
-                    if (!origBvh.withinDistSq(q, strictDevSqF)) return true;
+                    if (!origBvh.withinDistSq(q, strictDevSq)) return true;
                 }
             }
         }
@@ -829,15 +835,14 @@ bool retopologizeQem(const CanonicalMesh& input,
         //    to at least one surviving triangle in `ring`!
         for (u32 ti : affectedTris) {
             for (const Vec3f& sp : tris[ti].origSamples) {
-                f32 bestD2 = std::numeric_limits<f32>::max();
+                f64 bestD2 = std::numeric_limits<f64>::infinity();
                 u32 bestTri = ring[0].ti;
                 for (const auto& rt : ring) {
                     const Vec3f cp = SurfaceProjector::closestPointOnTri(sp, rt.p0, rt.p1, rt.p2);
-                    const Vec3f dd = cp - sp;
-                    const f32 d2 = dot(dd, dd);
+                    const f64 d2 = SurfaceProjector::distanceSq(cp, sp);
                     if (d2 < bestD2) { bestD2 = d2; bestTri = rt.ti; }
                 }
-                if (bestD2 > strictDevSqF) return true;
+                if (bestD2 > strictDevSq) return true;
                 pendingReassign.push_back({bestTri, sp});
             }
         }
@@ -950,10 +955,10 @@ bool retopologizeQem(const CanonicalMesh& input,
             return true;
         }
         // Deviation-bounded post-smoothing: only accept per-vertex Taubin moves that preserve bidirectional maxDeviation!
-        const f32 smoothDevSqF = maxDevSqF * 0.90f;
+        const f64 smoothDevSq = maxDevSq * 0.90;
         auto vertMoveOk = [&](u32 lv, Vec3d candPos) -> bool {
             const Vec3f candF = candPos.toFloat();
-            if (!origBvh.withinDistSq(candF, smoothDevSqF)) return false;
+            if (!origBvh.withinDistSq(candF, smoothDevSq)) return false;
             struct RT { Vec3f p0, p1, p2; };
             std::vector<RT> ring;
             ring.reserve(verts[lv].tris.size());
@@ -969,19 +974,18 @@ bool retopologizeQem(const CanonicalMesh& input,
                         const int iw = 6 - iu - iv;
                         if (iu == 6 || iv == 6 || iw == 6) continue;
                         const Vec3f q = p0 * (iu / 6.0f) + p1 * (iv / 6.0f) + p2 * (iw / 6.0f);
-                        if (!origBvh.withinDistSq(q, smoothDevSqF)) return false;
+                        if (!origBvh.withinDistSq(q, smoothDevSq)) return false;
                     }
                 }
             }
             for (u32 ti : verts[lv].tris) {
                 for (const Vec3f& sp : tris[ti].origSamples) {
-                    f32 bestD2 = std::numeric_limits<f32>::max();
+                    f64 bestD2 = std::numeric_limits<f64>::infinity();
                     for (const auto& rt : ring) {
                         const Vec3f cp = SurfaceProjector::closestPointOnTri(sp, rt.p0, rt.p1, rt.p2);
-                        const Vec3f dd = cp - sp;
-                        bestD2 = std::min(bestD2, dot(dd, dd));
+                        bestD2 = std::min(bestD2, SurfaceProjector::distanceSq(cp, sp));
                     }
-                    if (bestD2 > smoothDevSqF) return false;
+                    if (bestD2 > smoothDevSq) return false;
                 }
             }
             return true;
@@ -1092,7 +1096,7 @@ bool retopologizeSelectedFaces(const CanonicalMesh& input,
     outMesh.materialPalette = input.materialPalette;
 
     std::vector<Vec2f> cornerUvs;
-    auto appendTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u16 matSlot) {
+    auto appendTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u32 matSlot) {
         const u32 base = static_cast<u32>(outMesh.positions.size());
         outMesh.positions.push_back(a); outMesh.positions.push_back(b); outMesh.positions.push_back(c);
         outMesh.indices.push_back(base); outMesh.indices.push_back(base + 1); outMesh.indices.push_back(base + 2);
@@ -1385,7 +1389,7 @@ bool subdivideMesh(const CanonicalMesh& input,
             const u32 mab = edgeMap[mesh_edit::EdgeKey::make(a, b)].midVert;
             const u32 mbc = edgeMap[mesh_edit::EdgeKey::make(b, c)].midVert;
             const u32 mca = edgeMap[mesh_edit::EdgeKey::make(c, a)].midVert;
-            const u16 mSlot = (t < cur.triMaterialIds.size()) ? cur.triMaterialIds[t] : 0u;
+            const u32 mSlot = (t < cur.triMaterialIds.size()) ? cur.triMaterialIds[t] : 0u;
 
             const Vec2f uvA  = hasUvs ? cur.uvs[ia] : Vec2f{0.0f, 0.0f};
             const Vec2f uvB  = hasUvs ? cur.uvs[ib] : Vec2f{0.0f, 0.0f};
@@ -1521,10 +1525,10 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
     outMesh.materialPalette = input.materialPalette;
 
     std::vector<Vec2f> cornerUvs;
-    struct CutSeg { Vec3f a, b; i32 srcFace = -1; u16 mSlot = 0u; };
+    struct CutSeg { Vec3f a, b; i32 srcFace = -1; u32 mSlot = 0u; };
     std::vector<CutSeg> cutSegments;
 
-    auto emitTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u16 mSlot, i32 srcFace) {
+    auto emitTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u32 mSlot, i32 srcFace) {
         const Vec3f cr = cross(b - a, c - a);
         if (dot(cr, cr) < areaEps2) return;
         const u32 base = static_cast<u32>(outMesh.positions.size());
@@ -1610,7 +1614,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
         const u32 i0 = input.indices[t * 3 + 0];
         const u32 i1 = input.indices[t * 3 + 1];
         const u32 i2 = input.indices[t * 3 + 2];
-        const u16 mSlot = (t < input.triMaterialIds.size()) ? input.triMaterialIds[t] : 0u;
+        const u32 mSlot = (t < input.triMaterialIds.size()) ? input.triMaterialIds[t] : 0u;
         const VData v[3] = {
             {input.positions[i0], hasUvs ? input.uvs[i0] : Vec2f{}},
             {input.positions[i1], hasUvs ? input.uvs[i1] : Vec2f{}},
@@ -1646,19 +1650,19 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
         std::vector<u8> used(cutSegments.size(), 0u);
         std::vector<std::vector<Vec2d>> loops2D;
         std::vector<Vec3f> allCap3D;
-        std::vector<std::pair<i32, u16>> allCapMeta;
+        std::vector<std::pair<i32, u32>> allCapMeta;
         for (size_t i = 0; i < cutSegments.size(); ++i) {
             if (used[i]) continue;
             used[i] = 1u;
-            const std::pair<i32, u16> initMeta{cutSegments[i].srcFace, cutSegments[i].mSlot};
+            const std::pair<i32, u32> initMeta{cutSegments[i].srcFace, cutSegments[i].mSlot};
             std::vector<Vec3f> chain{cutSegments[i].a, cutSegments[i].b};
-            std::vector<std::pair<i32, u16>> chainMeta{initMeta, initMeta};
+            std::vector<std::pair<i32, u32>> chainMeta{initMeta, initMeta};
             bool extended = true;
             while (extended) {
                 extended = false;
                 for (size_t j = 0; j < cutSegments.size(); ++j) {
                     if (used[j]) continue;
-                    const std::pair<i32, u16> segMeta{cutSegments[j].srcFace, cutSegments[j].mSlot};
+                    const std::pair<i32, u32> segMeta{cutSegments[j].srcFace, cutSegments[j].mSlot};
                     if (length(cutSegments[j].a - chain.back()) < eps * 10.0f) {
                         chain.push_back(cutSegments[j].b);
                         chainMeta.push_back(segMeta);
@@ -1716,7 +1720,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
             for (size_t t = 0; t + 2 < capT.size(); t += 3) {
                 const u32 ia = capT[t + 0], ib = capT[t + 2], ic = capT[t + 1];
                 const u32 oa = mapOrig(ia), ob = mapOrig(ib), oc = mapOrig(ic);
-                std::pair<i32, u16> triMeta{-1, u16{0u}};
+                std::pair<i32, u32> triMeta{-1, u32{0u}};
                 if (oa < allCapMeta.size()) triMeta = allCapMeta[oa];
                 else if (ob < allCapMeta.size()) triMeta = allCapMeta[ob];
                 else if (oc < allCapMeta.size()) triMeta = allCapMeta[oc];

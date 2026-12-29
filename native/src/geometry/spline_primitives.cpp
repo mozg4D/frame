@@ -22,11 +22,7 @@ constexpr f64 kTwoPi = 2.0 * kPiD;
 constexpr f64 kCircleKappa = 0.5522847498307936; // 4/3 * tan(pi/8)
 
 inline f64 cleanZero(f64 v) {
-    return (std::isfinite(v) && v != 0.0) ? v : 0.0;
-}
-
-inline f64 numOrZero(f64 v) {
-    return std::isfinite(v) ? v : 0.0;
+    return v == 0.0 ? 0.0 : v; // preserve overflow for isValidSplineCageGeometry
 }
 
 inline f64 jsRound(f64 v) {
@@ -60,12 +56,20 @@ struct CageBuilder {
         out.cage.approxAngle = clamped;
     }
 
-    u32 addSeq(bool closed) {
+    void reserve(size_t vertices, size_t segments) {
+        out.cage.vertices.reserve(vertices);
+        out.cage.segments.reserve(segments);
+        out.vertexIdNums.reserve(vertices);
+        out.segmentIdNums.reserve(segments);
+    }
+
+    u32 addSeq(bool closed, size_t spans = 0) {
         const u32 num = out.cage.nextId++;
         const u32 idx = static_cast<u32>(out.cage.sequences.size());
         SplineSequence seq{};
         seq.id = base36Id('q', num);
         seq.closed = closed;
+        seq.segments.reserve(spans);
         seq.first = kInvalidU32;
         out.cage.sequences.push_back(std::move(seq));
         out.sequenceIdNums.push_back(num);
@@ -104,14 +108,13 @@ struct CageBuilder {
 
     // Matches index.html $e(data, pts, handles)
     void addClosedPolygon(const std::vector<Vec3d>& pts, const std::vector<std::array<Vec3d, 2>>* handles = nullptr) {
-        const u32 seq = addSeq(true);
-        std::vector<u32> ids;
-        ids.reserve(pts.size());
-        for (const auto& p : pts) ids.push_back(addVertex(p));
-        for (size_t i = 0; i < ids.size(); ++i) {
+        const u32 seq = addSeq(true, pts.size());
+        const u32 first = static_cast<u32>(out.cage.vertices.size());
+        for (const auto& p : pts) addVertex(p);
+        for (u32 i = 0; i < pts.size(); ++i) {
             const Vec3d ha = handles ? (*handles)[i][0] : Vec3d{};
             const Vec3d hb = handles ? (*handles)[i][1] : Vec3d{};
-            addSegment(seq, ids[i], ids[(i + 1u) % ids.size()], ha, hb, handles != nullptr);
+            addSegment(seq, first + i, i + 1u == pts.size() ? first : first + i + 1u, ha, hb, handles != nullptr);
         }
     }
 
@@ -120,18 +123,26 @@ struct CageBuilder {
         bool soft = false;
     };
 
-    // Matches index.html Ge(data, cubics)
-    void addClosedCubics(const std::vector<Cubic>& cubics) {
-        if (cubics.empty()) return;
-        const u32 seq = addSeq(true);
+    // Fit each tooth once. Emit rotated controls directly into the cage so
+    // memory and fitting work never include a second copy of the outline.
+    bool addClosedCubics(const std::vector<Cubic>& cubics, u32 repeats = 1) {
+        if (cubics.size() > (kCageSpanCapacity - 4u) / repeats) return false;
+        const size_t spans = repeats * cubics.size();
+        if (out.cage.vertices.empty()) reserve(spans + 4, spans + 4); // room for the bore
+        const u32 seq = addSeq(true, spans);
         const u32 first = addVertex(cubics[0].p[0]);
         u32 prev = first;
-        for (size_t i = 0; i < cubics.size(); ++i) {
-            const auto& c = cubics[i];
-            const u32 next = (i + 1u == cubics.size()) ? first : addVertex(c.p[3]);
-            addSegment(seq, prev, next, c.p[1] - c.p[0], c.p[2] - c.p[3], c.soft);
-            prev = next;
+        const f64 step = kTwoPi / repeats;
+        for (u32 r = 0; r < repeats; ++r) {
+            const f64 co = std::cos(r * step), si = std::sin(r * step);
+            auto rotate = [&](Vec3d p) -> Vec3d { return {co * p.x - si * p.y, si * p.x + co * p.y, p.z}; };
+            for (const auto& c : cubics) {
+                const u32 next = (r + 1u == repeats && &c == &cubics.back()) ? first : addVertex(rotate(c.p[3]));
+                addSegment(seq, prev, next, rotate(c.p[1] - c.p[0]), rotate(c.p[2] - c.p[3]), c.soft);
+                prev = next;
+            }
         }
+        return true;
     }
 };
 
@@ -538,6 +549,14 @@ bool buildProfilePrimitive(ProfileKind kind,
         if (outError) *outError = "Invalid spline primitive scale or approximation";
         return false;
     }
+    auto tooLarge = [&] {
+        if (outError) *outError = "Spline controls exceed available expansion storage";
+        return false;
+    };
+    if ((kind == ProfileKind::Polyhedron && params.faces > kCageSpanCapacity) ||
+        (kind == ProfileKind::Helix && params.turns > kMaxTurns) ||
+        (kind == ProfileKind::Gear && params.teeth > kMaxGearTeeth) ||
+        (kind == ProfileKind::Pulley && params.teeth > kMaxPulleyTeeth)) return tooLarge();
     switch (kind) {
     case ProfileKind::Square:
         if (!std::isfinite(params.w) || !std::isfinite(params.h) || params.w < 0.0 || params.h < 0.0) {
@@ -561,7 +580,7 @@ bool buildProfilePrimitive(ProfileKind kind,
         if (!std::isfinite(params.startDiameter) || params.startDiameter < 0.0 ||
             !std::isfinite(params.endDiameter) || params.endDiameter < 0.0 ||
             !std::isfinite(params.turns) || params.turns < 0.0 ||
-            !std::isfinite(params.pitch) || params.pitch < 0.0) {
+            !std::isfinite(params.pitch) || params.pitch < 0.0 || !std::isfinite(params.pitch * params.turns)) {
             if (outError) *outError = "Invalid helix parameters";
             return false;
         }
@@ -596,8 +615,8 @@ bool buildProfilePrimitive(ProfileKind kind,
 
     switch (kind) {
     case ProfileKind::Square: {
-        const f64 wRaw = std::max(0.0, numOrZero(params.w));
-        const f64 hRaw = std::max(0.0, numOrZero(params.h));
+        const f64 wRaw = params.w;
+        const f64 hRaw = params.h;
         const f64 hw = 0.5 * wRaw;
         const f64 hh = 0.5 * hRaw;
         cb.addClosedPolygon({{-hw, -hh, 0.0}, {hw, -hh, 0.0}, {hw, hh, 0.0}, {-hw, hh, 0.0}}, nullptr);
@@ -611,7 +630,7 @@ bool buildProfilePrimitive(ProfileKind kind,
     }
 
     case ProfileKind::Circle: {
-        const f64 r = 0.5 * std::max(0.0, numOrZero(params.diameter));
+        const f64 r = 0.5 * params.diameter;
         const f64 k = kCircleKappa * r;
         const Vec3d s[4] = {{0.0, k, 0.0}, {-k, 0.0, 0.0}, {0.0, -k, 0.0}, {k, 0.0, 0.0}};
         std::vector<std::array<Vec3d, 2>> handles(4);
@@ -624,37 +643,33 @@ bool buildProfilePrimitive(ProfileKind kind,
     }
 
     case ProfileKind::Polyhedron: {
-        const f64 rawFaces = numOrZero(params.faces);
-        const u32 n = static_cast<u32>(std::max(3.0, jsRound(rawFaces != 0.0 ? rawFaces : 3.0)));
-        const f64 r = 0.5 * std::max(0.0, numOrZero(params.diameter));
-        std::vector<Vec3d> pts;
-        pts.reserve(n);
+        const u32 n = static_cast<u32>(std::max(3.0, jsRound(params.faces)));
+        const f64 r = 0.5 * params.diameter;
+        cb.reserve(n, n);
+        const u32 seq = cb.addSeq(true, n);
         for (u32 i = 0; i < n; ++i) {
             const f64 ang = 0.5 * kPiD - (static_cast<f64>(i) / static_cast<f64>(n)) * kTwoPi;
-            pts.push_back({std::cos(ang) * r, std::sin(ang) * r, 0.0});
+            cb.addVertex({std::cos(ang) * r, std::sin(ang) * r, 0.0});
         }
-        cb.addClosedPolygon(pts, nullptr);
+        for (u32 i = 0; i < n; ++i) cb.addSegment(seq, i, i + 1u == n ? 0 : i + 1u, {}, {});
         break;
     }
 
     case ProfileKind::Helix: {
-        const f64 d0 = std::max(0.0, numOrZero(params.startDiameter));
-        const f64 d1 = std::max(0.0, numOrZero(params.endDiameter));
-        const f64 turns = std::max(0.001, numOrZero(params.turns));
-        const f64 pitch = std::max(0.0, numOrZero(params.pitch));
+        const f64 d0 = params.startDiameter, d1 = params.endDiameter;
+        const f64 turns = params.turns > 0.0 ? params.turns : 0.001;
+        const f64 pitch = params.pitch;
         const f64 totalAng = kTwoPi * turns;
         const u32 segCount = static_cast<u32>(std::max(1.0, std::ceil(4.0 * turns)));
-        const u32 seq = cb.addSeq(false);
-        std::vector<u32> ids;
-        ids.reserve(static_cast<size_t>(segCount) + 1u);
+        cb.reserve(segCount + 1u, segCount);
+        const u32 seq = cb.addSeq(false, segCount);
         for (u32 i = 0; i <= segCount; ++i) {
             const f64 u = static_cast<f64>(i) / static_cast<f64>(segCount);
             const f64 ang = totalAng * u;
             const f64 r = 0.5 * (d0 + (d1 - d0) * u);
             const f64 z = (u - 0.5) * pitch * turns;
-            ids.push_back(cb.addVertex({r * std::cos(ang), r * std::sin(ang), z}));
+            cb.addVertex({r * std::cos(ang), r * std::sin(ang), z});
         }
-        const f64 drDa = 0.5 * (d1 - d0) / totalAng;
         const f64 dzDa = pitch / kTwoPi;
         for (u32 i = 0; i < segCount; ++i) {
             const f64 u0 = static_cast<f64>(i) / static_cast<f64>(segCount);
@@ -667,18 +682,18 @@ bool buildProfilePrimitive(ProfileKind kind,
             const f64 m = (4.0 / 3.0) * std::tan(da * 0.25);
             const f64 c0 = std::cos(a0), s0 = std::sin(a0);
             const f64 c1 = std::cos(a1), s1 = std::sin(a1);
-            const Vec3d ha{(drDa * c0 - ra * s0) * m, (drDa * s0 + ra * c0) * m, dzDa * da / 3.0};
-            const Vec3d hb{-(drDa * c1 - rb * s1) * m, -(drDa * s1 + rb * c1) * m, -dzDa * da / 3.0};
-            cb.addSegment(seq, ids[i], ids[i + 1u], ha, hb, true);
+            const f64 dr = 0.5 * (d1 - d0) * (m / totalAng);
+            const Vec3d ha{dr * c0 - ra * s0 * m, dr * s0 + ra * c0 * m, dzDa * da / 3.0};
+            const Vec3d hb{-dr * c1 + rb * s1 * m, -dr * s1 - rb * c1 * m, -dzDa * da / 3.0};
+            cb.addSegment(seq, i, i + 1u, ha, hb, true);
         }
         break;
     }
 
     case ProfileKind::Gear: {
-        const f64 rawTeeth = numOrZero(params.teeth);
+        const f64 rawTeeth = params.teeth;
         const u32 z = static_cast<u32>(std::max(4.0, jsRound(rawTeeth != 0.0 ? rawTeeth : 20.0)));
-        const f64 rawMod = numOrZero(params.moduleMm);
-        const f64 m = std::max(1e-12, rawMod != 0.0 ? rawMod : 2.0);
+        const f64 m = params.moduleMm > 0.0 ? params.moduleMm : 2.0;
         const f64 alpha = 20.0 * kPiD / 180.0;
         const f64 pitchAng = kTwoPi / static_cast<f64>(z);
         const f64 rp = m * static_cast<f64>(z) * 0.5;
@@ -700,101 +715,58 @@ bool buildProfilePrimitive(ProfileKind kind,
             const f64 c = std::cos(ang), s = std::sin(ang);
             return {p.x * c - p.y * s, p.x * s + p.y * c, 0.0};
         };
-        auto involutePt = [&](f64 t, f64 side, f64 rot) -> Vec3d {
-            const Vec3d raw{rb * (std::cos(t) + t * std::sin(t)), rb * (std::sin(t) - t * std::cos(t)), 0.0};
-            const Vec3d s = rot2(raw, -halfTooth - invA);
-            const Vec3d o = (side < 0.0) ? s : Vec3d{s.x, -s.y, 0.0};
-            return rot2(o, rot);
+        auto involutePt = [&](f64 t) -> Vec3d {
+            return rot2({rb * (std::cos(t) + t * std::sin(t)), rb * (std::sin(t) - t * std::cos(t)), 0.0}, -halfTooth - invA);
         };
-        auto involuteDeriv = [&](f64 t, f64 side, f64 rot) -> Vec3d {
-            const Vec3d v = rot2({rb * t * std::cos(t), rb * t * std::sin(t), 0.0}, -halfTooth - invA);
-            return rot2((side < 0.0) ? v : Vec3d{v.x, -v.y, 0.0}, rot);
+        auto involuteDeriv = [&](f64 t) -> Vec3d {
+            return rot2({rb * t * std::cos(t), rb * t * std::sin(t), 0.0}, -halfTooth - invA);
         };
         auto evalCubic = [](const std::array<Vec3d, 4>& c, f64 t) -> Vec3d {
             const f64 om = 1.0 - t;
             return c[0] * (om * om * om) + c[1] * (3.0 * om * om * t) + c[2] * (3.0 * om * t * t) + c[3] * (t * t * t);
         };
-        auto fitFlank = [&](f64 side, f64 rot) -> std::vector<CageBuilder::Cubic> {
-            std::vector<CageBuilder::Cubic> curves;
-            auto fit = [&](auto& self, f64 ta, f64 tb, int depth) -> void {
-                const Vec3d a = involutePt(ta, side, rot);
-                const Vec3d b = involutePt(tb, side, rot);
-                const Vec3d da = involuteDeriv(ta, side, rot);
-                const Vec3d db = involuteDeriv(tb, side, rot);
-                const f64 step = (tb - ta) / 3.0;
-                const std::array<Vec3d, 4> cp = {a, a + da * step, b - db * step, b};
-                f64 error = 0.0;
-                for (f64 u : {0.125, 0.25, 0.5, 0.75, 0.875}) {
-                    const Vec3d q = evalCubic(cp, u) - involutePt(ta + (tb - ta) * u, side, rot);
-                    error = std::max(error, length(q));
-                }
-                if (error > m * 0.008 && depth < 10) {
-                    const f64 mid = (ta + tb) * 0.5;
-                    self(self, ta, mid, depth + 1);
-                    self(self, mid, tb, depth + 1);
-                } else {
-                    CageBuilder::Cubic cc{};
-                    for (int k = 0; k < 4; ++k) cc.p[k] = cp[k];
-                    cc.soft = true;
-                    curves.push_back(cc);
-                }
-            };
-            const f64 pitchT = std::tan(alpha);
-            if (rootT < pitchT && pitchT < tipT) {
-                fit(fit, rootT, pitchT, 0);
-                fit(fit, pitchT, tipT, 0);
-            } else {
-                fit(fit, rootT, tipT, 0);
+        const Vec3d root = involutePt(rootT), tip = involutePt(tipT);
+        const f64 aRoot = std::atan2(root.y, root.x), aTip = std::atan2(tip.y, tip.x);
+        const Vec3d h{rf * std::cos(aRoot), rf * std::sin(aRoot), 0.0};
+        std::vector<CageBuilder::Cubic> tooth;
+        if (rf < rb) tooth.push_back({{h, h, root, root}, false});
+        auto fit = [&](auto& self, f64 ta, f64 tb) -> bool {
+            const Vec3d a = involutePt(ta), b = involutePt(tb);
+            const f64 step = (tb - ta) / 3.0;
+            const std::array<Vec3d, 4> cp = {a, a + involuteDeriv(ta) * step, b - involuteDeriv(tb) * step, b};
+            const f64 mid = (ta + tb) * 0.5;
+            for (f64 u : {0.125, 0.25, 0.5, 0.75, 0.875}) {
+                const Vec3d q = evalCubic(cp, u) - involutePt(ta + (tb - ta) * u);
+                if (std::hypot(q.x, q.y) > m * 0.008 && mid > ta && mid < tb)
+                    return self(self, ta, mid) && self(self, mid, tb);
             }
-            return curves;
+            if ((tooth.size() + 2) * 2 > (kCageSpanCapacity - 4u) / z) return false;
+            tooth.push_back({{cp[0], cp[1], cp[2], cp[3]}, true});
+            return true;
         };
+        const f64 pitchT = std::tan(alpha);
+        if (rootT < pitchT && pitchT < tipT) {
+            if (!fit(fit, rootT, pitchT) || !fit(fit, pitchT, tipT)) return tooLarge();
+        } else if (!fit(fit, rootT, tipT)) return tooLarge();
 
-        std::vector<CageBuilder::Cubic> cubics;
-        cubics.reserve(static_cast<size_t>(z) * 8u);
-        for (u32 i = 0; i < z; ++i) {
-            const f64 t = static_cast<f64>(i) * pitchAng;
-            const Vec3d pRootL = involutePt(rootT, -1.0, t);
-            const Vec3d pTipL = involutePt(tipT, -1.0, t);
-            const Vec3d pTipR = involutePt(tipT, 1.0, t);
-            const Vec3d pRootR = involutePt(rootT, 1.0, t);
-            const f64 aRootL = std::atan2(pRootL.y, pRootL.x);
-            const f64 aRootR = std::atan2(pRootR.y, pRootR.x);
-            const Vec3d hL{rf * std::cos(aRootL), rf * std::sin(aRootL), 0.0};
-            const Vec3d hR{rf * std::cos(aRootR), rf * std::sin(aRootR), 0.0};
-
-            if (std::hypot(hL.x - pRootL.x, hL.y - pRootL.y) > 1e-9) {
-                cubics.push_back({{hL, hL, pRootL, pRootL}, false});
-            }
-            auto left = fitFlank(-1.0, t);
-            cubics.insert(cubics.end(), left.begin(), left.end());
-
-            const f64 aTipL = std::atan2(pTipL.y, pTipL.x);
-            f64 aTipR = std::atan2(pTipR.y, pTipR.x);
-            while (aTipR < aTipL) aTipR += kTwoPi;
-            cubics.push_back(arcCubic(ra, aTipL, aTipR));
-
-            auto right = fitFlank(1.0, t);
-            for (auto it = right.rbegin(); it != right.rend(); ++it) {
-                cubics.push_back({{it->p[3], it->p[2], it->p[1], it->p[0]}, true});
-            }
-            if (std::hypot(pRootR.x - hR.x, pRootR.y - hR.y) > 1e-9) {
-                cubics.push_back({{pRootR, pRootR, hR, hR}, false});
-            }
-
-            const Vec3d nextRootL = involutePt(rootT, -1.0, t + pitchAng);
-            f64 aNext = std::atan2(nextRootL.y, nextRootL.x);
-            const f64 aCur = std::atan2(hR.y, hR.x);
-            while (aNext < aCur) aNext += kTwoPi;
-            cubics.push_back(arcCubic(rf, aCur, aNext));
+        const size_t flank = tooth.size();
+        tooth.push_back(arcCubic(ra, aTip, aTip > 0.0 ? kTwoPi - aTip : -aTip));
+        for (size_t i = flank; i-- > 0;) {
+            auto c = tooth[i];
+            std::reverse(std::begin(c.p), std::end(c.p));
+            for (auto& p : c.p) p.y = -p.y;
+            tooth.push_back(c);
         }
-        cb.addClosedCubics(cubics);
-        addBoreLoop(cb, std::min(std::max(0.0, numOrZero(params.boreDiameter)), 1.98 * rf));
+        const f64 next = aRoot + pitchAng;
+        tooth.push_back(arcCubic(rf, -aRoot, next < -aRoot ? next + kTwoPi : next));
+        if (!cb.addClosedCubics(tooth, z)) return tooLarge();
+        addBoreLoop(cb, std::min(params.boreDiameter, 1.98 * rf));
         break;
     }
 
     case ProfileKind::Pulley: {
         const PulleySpec spec = lookupPulley(params.pulleyProfile);
-        const f64 rawTeeth = numOrZero(params.teeth);
+        const f64 rawTeeth = params.teeth;
         const u32 z = static_cast<u32>(std::max(8.0, jsRound(rawTeeth != 0.0 ? rawTeeth : 20.0)));
         const f64 pitchAng = kTwoPi / static_cast<f64>(z);
         const f64 pitchDiam = static_cast<f64>(z) * spec.pitch / kPiD;
@@ -878,35 +850,21 @@ bool buildProfilePrimitive(ProfileKind kind,
             });
         }
 
-        auto mapPt = [&](Vec2d pt, f64 theta) -> Vec3d {
-            const f64 c = std::cos(theta), s = std::sin(theta);
-            const f64 rad = uRad - pt.y;
-            return {c * rad - s * pt.x, s * rad + c * pt.x, 0.0};
-        };
-
-        std::vector<CageBuilder::Cubic> cubics;
-        cubics.reserve(static_cast<size_t>(z) * (toothFlanks.size() + 1u));
-        for (u32 i = 0; i < z; ++i) {
-            const f64 theta = static_cast<f64>(i) * pitchAng;
-            for (const auto& f : toothFlanks) {
-                CageBuilder::Cubic cc{};
-                for (int k = 0; k < 4; ++k) cc.p[k] = mapPt(f[k], theta);
-                cc.soft = true;
-                cubics.push_back(cc);
-            }
-            const Vec3d pEnd = mapPt(sym.back(), theta);
-            const Vec3d pNext = mapPt(sym.front(), theta + pitchAng);
-            const f64 a0 = std::atan2(pEnd.y, pEnd.x);
-            f64 a1 = std::atan2(pNext.y, pNext.x);
-            while (a1 < a0) a1 += kTwoPi;
-            cubics.push_back(arcCubic(rOuter, a0, a1));
+        std::vector<CageBuilder::Cubic> tooth;
+        for (const auto& f : toothFlanks) {
+            CageBuilder::Cubic cc{};
+            for (int k = 0; k < 4; ++k) cc.p[k] = {uRad - f[k].y, f[k].x, 0.0};
+            cc.soft = true;
+            tooth.push_back(cc);
         }
-        cb.addClosedCubics(cubics);
+        const f64 a = std::atan2(sym.back().x, uRad - sym.back().y);
+        tooth.push_back(arcCubic(rOuter, a, pitchAng < 2 * a ? kTwoPi + pitchAng - a : pitchAng - a));
+        if (!cb.addClosedCubics(tooth, z)) return tooLarge();
 
         f64 maxDepth = -std::numeric_limits<f64>::infinity();
         for (const auto& pt : sym) maxDepth = std::max(maxDepth, pt.y);
         const f64 rootR = std::max(0.01, uRad - maxDepth);
-        addBoreLoop(cb, std::min(std::max(0.0, numOrZero(params.boreDiameter)), 1.98 * rootR));
+        addBoreLoop(cb, std::min(params.boreDiameter, 1.98 * rootR));
         break;
     }
 
@@ -953,7 +911,8 @@ bool buildProfilePrimitive(ProfileKind kind,
                 for (u32 ci : g->contourIndices) {
                     const auto& ctr = font.contours[ci];
                     if (ctr.empty()) continue;
-                    const u32 seq = cb.addSeq(true);
+                    if (ctr.size() > kCageSpanCapacity - cb.out.cage.vertices.size()) return tooLarge();
+                    const u32 seq = cb.addSeq(true, ctr.size());
                     std::vector<u32> ids(ctr.size(), kInvalidU32);
                     for (size_t i = 0; i < ctr.size(); ++i) {
                         const size_t nxt = (i + 1u) % ctr.size();

@@ -230,11 +230,11 @@ struct Mat4d {
     }
 
     Vec3d columnLengths() const {
-        return {
-            std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]),
-            std::sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]),
-            std::sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10])
+        const auto norm = [](f64 x, f64 y, f64 z) {
+            const f64 squared = x * x + y * y + z * z;
+            return std::isnormal(squared) ? std::sqrt(squared) : std::hypot(x, y, z);
         };
+        return {norm(m[0], m[1], m[2]), norm(m[4], m[5], m[6]), norm(m[8], m[9], m[10])};
     }
 
     // Maximum column Euclidean length (conservative upper bound on linear scale)
@@ -522,11 +522,11 @@ struct Mat4f {
 
     // Right-handed Infinite Reverse-Z Perspective (DX12 NDC z in [0, 1]: near -> 1.0, inf -> 0.0)
     // View space looks down -Z, +X right, +Y up.
-    static Mat4f perspectiveReverseZInfinite(f32 fovYRad, f32 aspect, f32 nearPlane) {
-        const f32 f = 1.0f / std::tan(fovYRad * 0.5f);
+    static Mat4f perspectiveReverseZInfinite(f64 fovYRad, f32 aspect, f32 nearPlane) {
+        const f32 f = static_cast<f32>(1.0 / std::tan(fovYRad * 0.5));
         Mat4f p{};
         for (f32& v : p.m) v = 0.0f;
-        p.m[0]  = f / std::max(aspect, 1e-4f);
+        p.m[0]  = f / std::max(aspect, std::numeric_limits<f32>::min());
         p.m[5]  = f;
         p.m[10] = 0.0f;
         p.m[11] = -1.0f;      // w_clip = -z_view
@@ -536,9 +536,12 @@ struct Mat4f {
 
     // Right-handed Orthographic Reverse-Z (DX12 NDC z in [0, 1]: z_view = -nearPlane -> 1.0, -farPlane -> 0.0)
     static Mat4f orthoReverseZ(f32 halfWidth, f32 halfHeight, f32 nearPlane, f32 farPlane) {
-        const f32 hw = std::max(halfWidth, 1e-5f);
-        const f32 hh = std::max(halfHeight, 1e-5f);
-        const f32 span = std::max(farPlane - nearPlane, 1e-3f);
+        // Keep a positive normal reciprocal on the GPU at any scene scale.
+        constexpr f32 minimum = std::numeric_limits<f32>::min();
+        const f32 hw = std::max(halfWidth, minimum);
+        const f32 hh = std::max(halfHeight, minimum);
+        const f32 span = farPlane - nearPlane;
+        if (!(span >= minimum) || !std::isfinite(span)) return {};
         Mat4f p{};
         for (f32& v : p.m) v = 0.0f;
         p.m[0]  = 1.0f / hw;
@@ -570,8 +573,10 @@ struct Mat4f {
     }
 
     static Mat4f inverse(const Mat4f& src) {
-        const f32* m = src.m;
-        f32 inv[16];
+        // Cofactors contain products of three projection terms. Evaluate in
+        // double so a valid narrow or wide orthographic view stays invertible.
+        f64 m[16], inv[16];
+        for (int i = 0; i < 16; ++i) m[i] = src.m[i];
         inv[0]  =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
         inv[4]  = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
         inv[8]  =  m[4]*m[9]*m[15]  - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
@@ -592,11 +597,20 @@ struct Mat4f {
         inv[11] = -m[0]*m[5]*m[11]  + m[0]*m[7]*m[9]   + m[4]*m[1]*m[11] - m[4]*m[3]*m[9]  - m[8]*m[1]*m[7]   + m[8]*m[3]*m[5];
         inv[15] =  m[0]*m[5]*m[10]  - m[0]*m[6]*m[9]   - m[4]*m[1]*m[10] + m[4]*m[2]*m[9]  + m[8]*m[1]*m[6]   - m[8]*m[2]*m[5];
 
-        f32 det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+        f64 det = 0, magnitude = 0;
+        for (int i = 0; i < 4; ++i) {
+            const f64 term = m[i] * inv[4*i];
+            det += term;
+            magnitude += std::abs(term);
+        }
+        if (!(std::abs(det) > 16 * std::numeric_limits<f64>::epsilon() * magnitude)) return {};
+        const f64 invDet = 1.0 / det;
         Mat4f out{};
-        if (std::abs(det) < 1e-20f) return out;
-        f32 invDet = 1.0f / det;
-        for (int i = 0; i < 16; ++i) out.m[i] = inv[i] * invDet;
+        for (int i = 0; i < 16; ++i) {
+            const f64 v = inv[i] * invDet;
+            if (!(std::abs(v) <= std::numeric_limits<f32>::max())) return {};
+            out.m[i] = static_cast<f32>(v);
+        }
         return out;
     }
 };

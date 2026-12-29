@@ -118,35 +118,11 @@ inline float3 frameSampleGgxVndf(float3 N, float3 V, float alpha, float u1, floa
     return normalize(T * Ne.x + B * Ne.y + N * Ne.z);
 }
 
-// Frame's linear studio sky/ground gradient and four soft light panels (matches FramePathTracer)
+#include "frame_studio.h"
 inline float3 frameEvalStudioDome(float3 dir, bool includeDefaultPanels) {
     float3 d = normalize(dir);
-    float3 baseDome = d.y >= 0.0f
-        ? lerp(float3(0.30f, 0.31f, 0.32f), float3(0.22f, 0.27f, 0.35f), pow(d.y, 0.6f))
-        : lerp(float3(0.24f, 0.24f, 0.25f), float3(0.055f, 0.058f, 0.064f), pow(-d.y, 0.55f));
-    if (includeDefaultPanels) {
-        const float3 dirs[4] = {
-            normalize(float3(-1.0f, 0.85f, 0.2f)),
-            normalize(float3(0.75f, 0.65f, -0.45f)),
-            normalize(float3(0.2f, 0.72f, 0.95f)),
-            normalize(float3(-0.4f, 0.35f, -0.85f))
-        };
-        const float3 colors[4] = {
-            float3(1.05f, 1.01f, 0.95f), float3(0.92f, 0.97f, 1.06f),
-            float3(1.0f, 1.0f, 1.03f), float3(0.96f, 0.98f, 1.02f)
-        };
-        const float sharp[4] = {32.0f, 14.0f, 18.0f, 10.0f};
-        const float energy[4] = {0.95f, 0.55f, 0.62f, 0.32f};
-        [unroll]
-        for (uint panel = 0u; panel < 4u; ++panel) {
-            float cosine = dot(d, dirs[panel]);
-            if (cosine > 0.0f) {
-                float q = max(0.0f, sharp[panel] * (1.0f - cosine));
-                baseDome += colors[panel] * (exp(-q * q * 0.45f) * energy[panel]);
-            }
-        }
-    }
-    return baseDome;
+    float3 sky = frameStudioSky(d.y);
+    return includeDefaultPanels ? frameAddStudioPanels(sky, d) : sky;
 }
 
 // --- GGX Microfacet BRDF + Multi-Scattering Energy Compensation ---

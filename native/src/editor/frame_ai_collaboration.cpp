@@ -7,54 +7,78 @@ namespace frame::editor::ai_detail {
 
 namespace {
 
-std::ostream& operator<<(std::ostream& out, const CollabFailure& error) {
-    return out << "{\"code\":" << jsonEscapeStr(error.code) << ",\"message\":" << jsonEscapeStr(error.message) << "}";
+constexpr size_t historyBytes = 4u * 1024u * 1024u;
+
+FrameValue failure(const CollabFailure& e) {
+    return reply::record({{"code", e.code}, {"message", e.message}});
 }
 
-// Only an authorized poll projects event details onto the wire.
-void writeEvent(std::ostream& out, const CollabEvent& ev) {
+size_t eventBytes(const CollabEvent& ev) {
+    size_t n = sizeof(ev) + ev.sessionId.size() + ev.toSessionId.size() + ev.type.size() + ev.documentId.size();
+    const auto add = [&](const auto& items) { for (const auto& s : items) n += sizeof(s) + s.size(); };
+    std::visit([&](const auto& d) {
+        if constexpr (requires { d.name; }) n += d.name.size();
+        if constexpr (requires { d.id; }) n += d.id.size();
+        if constexpr (requires { d.task; }) n += d.task.size();
+        if constexpr (requires { d.text; }) n += d.text.size();
+        if constexpr (requires { d.roots; }) add(d.roots);
+        if constexpr (requires { d.claims; }) add(d.claims);
+        if constexpr (requires { d.targets; }) { n += d.request.size() + d.code.size(); add(d.targets); }
+        if constexpr (requires { d.error; }) if (d.error) n += d.error->code.size() + d.error->message.size();
+    }, ev.detail);
+    return n;
+}
+
+FrameValue eventValue(const CollabEvent& ev) {
     using Event = CollabEvent;
-    const auto list = [&](const std::vector<std::string>& items) {
-        out << '[';
-        for (size_t i = 0; i < items.size(); ++i) {
-            if (i) out << ',';
-            out << jsonEscapeStr(items[i]);
-        }
-        out << ']';
-    };
-    std::visit([&](const auto& data) {
-        using T = std::remove_cvref_t<decltype(data)>;
+    using namespace reply;
+    auto out = record({{"cursor", ev.cursor}, {"time", ev.timeMs}, {"type", ev.type}, {"document", ev.documentId}});
+    if (!ev.sessionId.empty()) field(out, "session", ev.sessionId);
+    std::visit([&](const auto& d) {
+        using T = std::remove_cvref_t<decltype(d)>;
         if constexpr (std::is_same_v<T, Event::Command>) {
-            out << ",\"name\":" << jsonEscapeStr(data.name) << ",\"requestId\":"
-                << (ev.sessionId.empty() ? "null" : jsonEscapeStr(data.request)) << ",\"targets\":";
-            list(data.targets);
-            if (ev.sessionId.empty()) out << ",\"session\":null";
-            if (!data.code.empty()) out << ",\"code\":" << jsonEscapeStr(data.code);
+            field(out, "name", d.name);
+            if (ev.sessionId.empty()) field(out, "requestId", nullptr);
+            else field(out, "requestId", d.request);
+            field(out, "targets", list(d.targets));
+            if (ev.sessionId.empty()) field(out, "session", nullptr);
+            if (!d.code.empty()) field(out, "code", d.code);
         } else if constexpr (std::is_same_v<T, Event::Participant>) {
-            out << ",\"name\":" << jsonEscapeStr(data.name) << ",\"task\":" << jsonEscapeStr(data.task);
+            field(out, "name", d.name);
+            field(out, "task", d.task);
         } else if constexpr (std::is_same_v<T, Event::Departure>) {
-            out << ",\"reason\":" << jsonEscapeStr(data.reason);
+            field(out, "reason", d.reason);
         } else if constexpr (std::is_same_v<T, Event::Replaced>) {
-            out << ",\"releasedClaims\":" << data.released;
+            field(out, "releasedClaims", d.released);
         } else if constexpr (std::is_same_v<T, Event::Observed>) {
-            out << ",\"epoch\":" << jsonEscapeStr(data.epoch) << ",\"revision\":" << data.revision;
+            field(out, "epoch", d.epoch);
+            field(out, "revision", d.revision);
         } else if constexpr (std::is_same_v<T, Event::Claimed>) {
-            out << ",\"claim\":" << jsonEscapeStr(data.id) << ",\"rootCount\":" << data.count << ",\"roots\":";
-            list(data.roots);
-            out << ",\"task\":" << jsonEscapeStr(data.task);
+            field(out, "claim", d.id);
+            field(out, "rootCount", d.count);
+            field(out, "roots", list(d.roots));
+            field(out, "task", d.task);
         } else if constexpr (std::is_same_v<T, Event::Released>) {
-            out << ",\"count\":" << data.count << ",\"claims\":";
-            list(data.claims);
+            field(out, "count", d.count);
+            field(out, "claims", list(d.claims));
         } else if constexpr (std::is_same_v<T, Event::Message>) {
-            out << ",\"to\":" << (ev.toSessionId.empty() ? "null" : jsonEscapeStr(ev.toSessionId))
-                << ",\"text\":" << jsonEscapeStr(data.text);
+            if (ev.toSessionId.empty()) field(out, "to", nullptr);
+            else field(out, "to", ev.toSessionId);
+            field(out, "text", d.text);
         } else {
             static_assert(std::is_same_v<T, Event::Request>);
-            out << ",\"requestId\":" << jsonEscapeStr(data.id) << ",\"name\":" << jsonEscapeStr(data.name);
-            if (data.error) out << ",\"error\":" << *data.error;
-            else if (ev.type == "request.complete") out << ",\"error\":null";
+            field(out, "requestId", d.id);
+            field(out, "name", d.name);
+            if (d.error) field(out, "error", failure(*d.error));
+            else if (ev.type == "request.complete") field(out, "error", nullptr);
         }
     }, ev.detail);
+    return out;
+}
+
+i64 integer(const CommandArgs& args, const char* key, i64 fallback) {
+    const auto* n = CommandBus::getArg<i64>(args, key);
+    return n ? *n : fallback;
 }
 } // namespace
 
@@ -85,8 +109,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         ev.sessionId   = sess;
         ev.toSessionId = toSess;
         ev.detail      = std::move(detail);
+        ev.retainedBytes = eventBytes(ev);
+        state->collabEventBytes += ev.retainedBytes;
         state->collabEvents.push_back(std::move(ev));
-        if (state->collabEvents.size() > 2048u) state->collabEvents.pop_front();
+        while (state->collabEvents.size() > 1 && state->collabEventBytes > historyBytes) {
+            state->collabEventBytes -= state->collabEvents.front().retainedBytes;
+            state->collabEvents.pop_front();
+        }
     };
     auto dropCollabSession = [state, emitCollabEvent](const std::string& sid, const std::string& reason) {
         // Only the bounded payload queue borrows records. Drop its references
@@ -172,26 +201,17 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         emitCollabEvent(!result ? "command.started" : result->ok ? "command.completed" : "command.failed",
                         actor ? actor->sessionId : "", "", std::move(event));
     };
-    auto collabStatePrefix = [state]() -> std::string {
-        std::ostringstream o;
-        o << "\"stream\":" << jsonEscapeStr(state->collabStreamId)
-          << ",\"cursor\":" << state->collabEventCursor
-          << ",\"document\":{\"id\":" << jsonEscapeStr(state->collabDocId)
-          << ",\"epoch\":" << jsonEscapeStr(state->collabDocEpoch)
-          << ",\"revision\":" << state->fieldCasGeneration << ",\"ready\":true}"
-          << ",\"policy\":{\"defaultTTLSeconds\":1800,\"eventHistory\":2048,\"resultHistory\":128,"
-             "\"resultBytes\":4194304,\"singleResultBytes\":262144,\"advisory\":true}";
-        return o.str();
+    auto collabStatePrefix = [state]() {
+        return reply::record({{"stream", state->collabStreamId}, {"cursor", state->collabEventCursor},
+            {"document", reply::record({{"id", state->collabDocId}, {"epoch", state->collabDocEpoch},
+                {"revision", state->fieldCasGeneration}, {"ready", true}})},
+            {"policy", reply::record({{"defaultTTLSeconds", 1800}, {"eventHistory", historyBytes / 256},
+                {"resultHistory", historyBytes / 128}, {"eventBytes", historyBytes}, {"resultBytes", historyBytes},
+                {"singleResultBytes", historyBytes}, {"advisory", true}})}});
     };
-    auto formatParticipant = [](const CollabSession& s) -> std::string {
-        std::ostringstream o;
-        o << "{\"id\":" << jsonEscapeStr(s.id)
-          << ",\"name\":" << jsonEscapeStr(s.name)
-          << ",\"task\":" << jsonEscapeStr(s.task)
-          << ",\"lastSeenAt\":" << s.lastSeenMs
-          << ",\"expiresAt\":" << s.expiresAtMs
-          << ",\"pending\":" << s.pending << "}";
-        return o.str();
+    auto formatParticipant = [](const CollabSession& s) {
+        return reply::record({{"id", s.id}, {"name", s.name}, {"task", s.task},
+            {"lastSeenAt", s.lastSeenMs}, {"expiresAt", s.expiresAtMs}, {"pending", s.pending}});
     };
     auto ownerHashExists = [&scene](const std::string& token) -> bool {
         if (token == "scene") return true;
@@ -235,71 +255,42 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         for (const auto& id : b.roots) if (claimCovers(a, id)) return true;
         return false;
     };
-    auto formatClaim = [ownerHashExists](const CollabClaim& c) -> std::string {
-        std::ostringstream o;
-        o << "{\"id\":" << jsonEscapeStr(c.id)
-          << ",\"session\":" << jsonEscapeStr(c.sessionId)
-          << ",\"roots\":[";
-        for (size_t i = 0; i < c.roots.size(); ++i) {
-            if (i > 0) o << ",";
-            o << jsonEscapeStr(c.roots[i]);
-        }
-        o << "],\"descendants\":" << (c.descendants ? "true" : "false")
-          << ",\"task\":" << jsonEscapeStr(c.task)
-          << ",\"createdAt\":" << c.createdAtMs
-          << ",\"missing\":[";
-        bool firstM = true;
-        for (const auto& r : c.roots) {
-            if (r != "scene" && !ownerHashExists(r)) {
-                if (!firstM) o << ",";
-                firstM = false;
-                o << jsonEscapeStr(r);
-            }
-        }
-        o << "]}";
-        return o.str();
+    auto formatClaim = [ownerHashExists](const CollabClaim& c) {
+        auto missing = reply::array();
+        for (const auto& r : c.roots) if (r != "scene" && !ownerHashExists(r)) reply::item(missing, r);
+        return reply::record({{"id", c.id}, {"session", c.sessionId}, {"roots", reply::list(c.roots)},
+            {"descendants", c.descendants}, {"task", c.task}, {"createdAt", c.createdAtMs}, {"missing", std::move(missing)}});
     };
-    auto formatReceipt = [](const CollabRequestRecord& r, const std::string& sid, const std::string& reqId, bool includeResult, size_t* payloadBytes = nullptr) -> std::string {
-        std::ostringstream o;
-        o << "{\"session\":" << jsonEscapeStr(sid)
-          << ",\"requestId\":" << jsonEscapeStr(reqId)
-          << ",\"name\":" << jsonEscapeStr(r.name)
-          << ",\"document\":" << jsonEscapeStr(r.documentId)
-          << ",\"finalDocument\":" << jsonEscapeStr(r.finalDocumentId.empty() ? r.documentId : r.finalDocumentId)
-          << ",\"state\":" << (!r.error ? "\"complete\"" : "\"failed\"")
-          << ",\"startedAt\":" << r.startedAtMs
-          << ",\"finishedAt\":" << r.finishedAtMs
-          << ",\"resultAvailable\":" << (r.resultAvailable ? "true" : "false");
-        if (r.error) {
-            const auto start = o.tellp();
-            o << ",\"error\":" << *r.error;
-            if (payloadBytes) *payloadBytes = static_cast<size_t>(o.tellp() - start) + 1;
-        } else if (includeResult && r.resultAvailable) {
-            o << ",\"result\":" << (r.resultJson.empty() ? "null" : std::string_view(r.resultJson));
-        }
-        o << "}";
-        return std::move(o).str();
+    auto formatReceipt = [](const CollabRequestRecord& r, const std::string& sid, const std::string& reqId, bool include) {
+        auto out = CommandResult::fields({{"session", sid}, {"requestId", reqId}, {"name", r.name},
+            {"document", r.documentId}, {"finalDocument", r.finalDocumentId.empty() ? r.documentId : r.finalDocumentId},
+            {"state", r.error ? "failed" : "complete"}, {"startedAt", r.startedAtMs}, {"finishedAt", r.finishedAtMs},
+            {"resultAvailable", r.resultAvailable}});
+        if (r.error) reply::field(out.value->root, "error", failure(*r.error));
+        else if (include && r.resultAvailable && r.result) out.value->attach("result", r.result);
+        return out;
     };
     auto retainResult = [state](CollabSession& session, CollabRequestRecord& record) {
-        if (record.payloadBytes <= 262144u) {
-            state->collabResults.emplace_back(&session, &record);
-            state->collabResultBytes += record.payloadBytes;
-        } else {
+        record.payloadBytes = record.result ? record.result->freeze(historyBytes)
+            : sizeof(CollabRequestRecord) + record.error->message.size() + record.error->code.size();
+        if (record.payloadBytes > historyBytes) {
             record.resultAvailable = false;
-            std::string{}.swap(record.resultJson);
+            record.result.reset();
+            return;
         }
-        while (state->collabResults.size() > 128u || state->collabResultBytes > 4194304u) {
-            auto* old = state->collabResults.front().second;
+        state->collabResults.emplace_back(&session, &record);
+        state->collabResultBytes += record.payloadBytes;
+        while (state->collabResultBytes > historyBytes) {
+            auto& old = *state->collabResults.front().second;
             state->collabResults.pop_front();
-            state->collabResultBytes -= old->payloadBytes;
-            old->resultAvailable = false;
-            std::string{}.swap(old->resultJson);
+            state->collabResultBytes -= old.payloadBytes;
+            old.resultAvailable = false;
+            old.result.reset();
         }
     };
 
-    const auto validText = [](std::string_view value, size_t limit, bool allowBlank = false) {
-        const auto length = wellFormedUtf16Length(value);
-        return length && *length <= limit && (allowBlank || !SceneDocStore::isWhitespaceOnly(value));
+    const auto validText = [](std::string_view value, bool allowBlank = false) {
+        return wellFormedUtf16Length(value).has_value() && (allowBlank || !SceneDocStore::isWhitespaceOnly(value));
     };
     // Direct bus clients supply a serialized JSON array for this Any parameter.
     // Neither a malformed filter nor a non-string item may widen a claim.
@@ -308,8 +299,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         const ValueArgument raw{args, "ids"};
         const auto& list = raw.value();
         if (!raw || list.kind != FrameValue::Kind::Array ||
-            list.arrayVal.empty() || list.arrayVal.size() > 1000u)
-            return {false, "Provide 1..1000 native hashes or scene", {}, "INVALID_ARGUMENT"};
+            list.arrayVal.empty())
+            return {false, "Provide one or more native hashes or scene", {}, "INVALID_ARGUMENT"};
         std::unordered_set<std::string> seen;
         out.roots.reserve(list.arrayVal.size());
         for (const auto& token : list.arrayVal) {
@@ -322,40 +313,38 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         }
         return {true, ""};
     };
-    const auto claimHint = [](const std::vector<std::string>& values) {
-        return std::vector<std::string>(values.begin(), values.begin() + std::min<size_t>(16, values.size()));
-    };
 
     bus.registerCommand(
         {"collab.join", std::string(publicCommand("collab.join")->description),
          {{"name", ArgType::String, true}, {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
-        [&scene, state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
+        [&scene, state, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& name = *CommandBus::getArg<std::string>(args, "name");
-            if (!validText(name, 256u)) return {false, "name must be 1..256 chars", {}, "INVALID_ARGUMENT"};
+            if (!validText(name)) return {false, "Expected a nonblank Unicode name", {}, "INVALID_ARGUMENT"};
             const std::string task = CommandBus::getArg<std::string>(args, "task") ? *CommandBus::getArg<std::string>(args, "task") : "";
-            if (!validText(task, 4096u, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
-            const i64 ttl = static_cast<i64>(std::llround(readDouble(args, "ttlSeconds", 1800.0)));
-            if (ttl < 1 || ttl > 86400) return {false, "ttlSeconds must be 1..86400", {}, "INVALID_ARGUMENT"};
+            if (!validText(task, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
+            const i64 ttl = integer(args, "ttlSeconds", 1800);
+            if (ttl < 1) return {false, "Expected positive ttlSeconds", {}, "INVALID_ARGUMENT"};
             CollabSession s{};
             s.id          = scene.allocateFreshGuid().toHex();
             s.name        = name;
             s.task        = task;
-            s.ttlSeconds  = static_cast<u32>(ttl);
-            s.lastSeenMs  = nowMs();
-            s.expiresAtMs = s.lastSeenMs + static_cast<i64>(s.ttlSeconds) * 1000ll;
+            s.ttlSeconds = ttl;
+            s.renew(nowMs());
             const std::string sid = s.id;
             state->collabSessions[sid] = s;
             state->collabSessionOrder.push_back(sid);
             emitCollabEvent("participant.joined", sid, "", CollabEvent::Participant{s.name, s.task});
-            return {true, "{" + collabStatePrefix() + ",\"participant\":" + formatParticipant(s) + "}"};
+            auto root = collabStatePrefix();
+            reply::field(root, "participant", formatParticipant(s));
+            return CommandResult::data(std::move(root));
         });
 
     bus.registerCommand(
         {"collab.update", std::string(publicCommand("collab.update")->description),
          {{"session", ArgType::String, true}, {"name", ArgType::String, false},
           {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
-        [state, readDouble, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
+        [state, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             auto it = state->collabSessions.find(sid);
@@ -363,23 +352,19 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             auto& s = it->second;
             // Validate all fields BEFORE mutating participant presence (P04)!
             const auto* nArg = CommandBus::getArg<std::string>(args, "name");
-            if (nArg && !validText(*nArg, 256u)) {
-                return {false, "invalid name", {}, "INVALID_ARGUMENT"};
-            }
+            if (nArg && !validText(*nArg)) return {false, "Invalid name", {}, "INVALID_ARGUMENT"};
             const auto* task = CommandBus::getArg<std::string>(args, "task");
-            if (task && !validText(*task, 4096u, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
-            i64 newTtl = static_cast<i64>(s.ttlSeconds);
-            if (args.contains("ttlSeconds")) {
-                newTtl = static_cast<i64>(std::llround(readDouble(args, "ttlSeconds", 1800.0)));
-                if (newTtl < 1 || newTtl > 86400) return {false, "ttlSeconds out of range", {}, "INVALID_ARGUMENT"};
-            }
+            if (task && !validText(*task, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
+            const auto newTtl = integer(args, "ttlSeconds", s.ttlSeconds);
+            if (newTtl < 1) return {false, "Expected positive ttlSeconds", {}, "INVALID_ARGUMENT"};
             if (nArg) s.name = *nArg;
             if (task) s.task = *task;
-            if (args.contains("ttlSeconds")) s.ttlSeconds = static_cast<u32>(newTtl);
-            s.lastSeenMs  = nowMs();
-            s.expiresAtMs = s.lastSeenMs + static_cast<i64>(s.ttlSeconds) * 1000ll;
+            s.ttlSeconds = newTtl;
+            s.renew(nowMs());
             emitCollabEvent("participant.updated", sid, "", CollabEvent::Participant{s.name, s.task});
-            return {true, "{" + collabStatePrefix() + ",\"participant\":" + formatParticipant(s) + "}"};
+            auto root = collabStatePrefix();
+            reply::field(root, "participant", formatParticipant(s));
+            return CommandResult::data(std::move(root));
         });
 
     bus.registerCommand(
@@ -390,42 +375,39 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             const bool existed = state->collabSessions.contains(sid);
             if (existed) dropCollabSession(sid, "released");
-            return {true, std::string("{\"left\":") + (existed ? "true" : "false") + "}"};
+            return CommandResult::fields({{"left", existed}});
         });
 
     bus.registerCommand(
         {"collab.participants", std::string(publicCommand("collab.participants")->description),
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
-        [state, readDouble, syncCollab, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
+        [state, syncCollab, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
             syncCollab();
-            const size_t offset = static_cast<size_t>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "offset", 0.0)))));
-            const size_t limit  = static_cast<size_t>(std::clamp<i64>(static_cast<i64>(std::llround(readDouble(args, "limit", 100.0))), 1, 1000));
+            const auto offset = static_cast<size_t>(std::max<i64>(integer(args, "offset", 0), 0));
+            const auto limit = static_cast<size_t>(std::max<i64>(integer(args, "limit", 100), 1));
             const size_t total  = state->collabSessionOrder.size();
-            const size_t end    = std::min(total, offset + limit);
-            std::ostringstream oss;
-            oss << "{" << collabStatePrefix() << ",\"items\":[";
-            bool first = true;
-            for (size_t i = offset; i < end; ++i) {
-                auto it = state->collabSessions.find(state->collabSessionOrder[i]);
-                if (it == state->collabSessions.end()) continue;
-                if (!first) oss << ",";
-                first = false;
-                oss << formatParticipant(it->second);
-            }
-            oss << "],\"total\":" << total << ",\"nextOffset\":";
-            if (end < total) oss << end; else oss << "null";
-            oss << "}";
-            return {true, oss.str()};
+            const size_t start = std::min(total, offset);
+            const size_t end = start + std::min(limit, total - start);
+            auto root = collabStatePrefix();
+            reply::field(root, "items", reply::array());
+            reply::field(root, "total", total);
+            if (end < total) reply::field(root, "nextOffset", end);
+            else reply::field(root, "nextOffset", nullptr);
+            auto result = CommandResult::data(std::move(root));
+            result.value->view("items", end - start, [state, formatParticipant, start](size_t i, auto& item) {
+                item = formatParticipant(state->collabSessions.at(state->collabSessionOrder[start + i]));
+            });
+            return result;
         });
 
     bus.registerCommand(
         {"collab.claims", std::string(publicCommand("collab.claims")->description),
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}, {"session", ArgType::String, false},
           {"ids", ArgType::Any, false}, {"descendants", ArgType::Bool, false}}},
-        [state, readDouble, syncCollab, collabStatePrefix, readRoots, claimsIntersect, formatClaim](const CommandArgs& args) -> CommandResult {
+        [state, syncCollab, collabStatePrefix, readRoots, claimsIntersect, formatClaim](const CommandArgs& args) -> CommandResult {
             syncCollab();
-            const size_t offset = static_cast<size_t>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "offset", 0.0)))));
-            const size_t limit  = static_cast<size_t>(std::clamp<i64>(static_cast<i64>(std::llround(readDouble(args, "limit", 100.0))), 1, 1000));
+            const auto offset = static_cast<size_t>(std::max<i64>(integer(args, "offset", 0), 0));
+            const auto limit = static_cast<size_t>(std::max<i64>(integer(args, "limit", 100), 1));
             const std::string filterSess = CommandBus::getArg<std::string>(args, "session") ? *CommandBus::getArg<std::string>(args, "session") : "";
             const bool desc = CommandBus::getArg<bool>(args, "descendants") ? *CommandBus::getArg<bool>(args, "descendants") : true;
             CollabClaim scope{};
@@ -442,33 +424,33 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 if (claimsIntersect(it->second, scope)) matched.push_back(&it->second);
             }
             const size_t total = matched.size();
-            const size_t end   = std::min(total, offset + limit);
-            std::ostringstream oss;
-            oss << "{" << collabStatePrefix() << ",\"items\":[";
-            for (size_t i = offset; i < end; ++i) {
-                if (i > offset) oss << ",";
-                oss << formatClaim(*matched[i]);
-            }
-            oss << "],\"total\":" << total << ",\"nextOffset\":";
-            if (end < total) oss << end; else oss << "null";
-            oss << "}";
-            return {true, oss.str()};
+            const size_t start = std::min(total, offset);
+            const size_t end = start + std::min(limit, total - start);
+            auto root = collabStatePrefix();
+            reply::field(root, "items", reply::array());
+            reply::field(root, "total", total);
+            if (end < total) reply::field(root, "nextOffset", end);
+            else reply::field(root, "nextOffset", nullptr);
+            auto result = CommandResult::data(std::move(root));
+            result.value->view("items", end - start, [matched = std::move(matched), formatClaim, start](size_t i, auto& item) {
+                item = formatClaim(*matched[start + i]);
+            });
+            return result;
         });
 
     bus.registerCommand(
         {"collab.claim", std::string(publicCommand("collab.claim")->description),
          {{"session", ArgType::String, true}, {"ids", ArgType::Any, true},
           {"task", ArgType::String, false}, {"descendants", ArgType::Bool, false}}},
-        [&scene, state, nowMs, syncCollab, emitCollabEvent, readRoots, claimsIntersect, formatClaim, validText, claimHint](const CommandArgs& args) -> CommandResult {
+        [&scene, state, nowMs, syncCollab, emitCollabEvent, readRoots, claimsIntersect, formatClaim, validText](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             auto sit = state->collabSessions.find(sid);
             if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            sit->second.lastSeenMs  = nowMs();
-            sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
+            sit->second.renew(nowMs());
 
             const auto* task = CommandBus::getArg<std::string>(args, "task");
-            if (task && !validText(*task, 4096u, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
+            if (task && !validText(*task, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
             CollabClaim c{};
             if (auto result = readRoots(args, c, true); !result.ok) return result;
             c.id          = scene.allocateFreshGuid().toHex();
@@ -487,28 +469,25 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string cid = c.id;
             state->collabClaims[cid] = c;
             state->collabClaimOrder.push_back(cid);
-            emitCollabEvent("claim.created", sid, "", CollabEvent::Claimed{cid, c.task, c.roots.size(), claimHint(c.roots)});
-            std::ostringstream oss;
-            oss << "{\"claim\":" << formatClaim(c) << ",\"advisory\":true,\"overlaps\":[";
-            const size_t ovLim = std::min<size_t>(overlaps.size(), 100u);
-            for (size_t i = 0; i < ovLim; ++i) {
-                if (i > 0) oss << ",";
-                oss << formatClaim(*overlaps[i]);
-            }
-            oss << "],\"overlapCount\":" << overlaps.size() << "}";
-            return {true, oss.str()};
+            emitCollabEvent("claim.created", sid, "", CollabEvent::Claimed{cid, c.task, c.roots.size(), c.roots});
+            const size_t count = overlaps.size();
+            auto result = CommandResult::fields({{"claim", formatClaim(c)}, {"advisory", true},
+                {"overlaps", reply::array()}, {"overlapCount", count}});
+            result.value->bind(result.value->root, "overlaps", std::move(overlaps), [formatClaim](const auto* item, auto& row) {
+                row = formatClaim(*item);
+            });
+            return result;
         });
 
     bus.registerCommand(
         {"collab.release", std::string(publicCommand("collab.release")->description),
          {{"session", ArgType::String, true}, {"claim", ArgType::String, false}}},
-        [state, nowMs, syncCollab, emitCollabEvent, claimHint](const CommandArgs& args) -> CommandResult {
+        [state, nowMs, syncCollab, emitCollabEvent](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             auto sit = state->collabSessions.find(sid);
             if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            sit->second.lastSeenMs  = nowMs();
-            sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
+            sit->second.renew(nowMs());
 
             const std::string targetClaim = CommandBus::getArg<std::string>(args, "claim") ? *CommandBus::getArg<std::string>(args, "claim") : "";
             if (!targetClaim.empty()) {
@@ -530,16 +509,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
             }
             if (!released.empty()) {
-                emitCollabEvent("claim.released", sid, "", CollabEvent::Released{released.size(), claimHint(released)});
+                emitCollabEvent("claim.released", sid, "", CollabEvent::Released{released.size(), released});
             }
-            std::ostringstream oss;
-            oss << "{\"released\":[";
-            for (size_t i = 0; i < released.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << jsonEscapeStr(released[i]);
-            }
-            oss << "]}";
-            return {true, oss.str()};
+            return CommandResult::fields({{"released", reply::list(released)}});
         });
 
     bus.registerCommand(
@@ -550,68 +522,57 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
             auto sit = state->collabSessions.find(sid);
             if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            sit->second.lastSeenMs  = nowMs();
-            sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
+            sit->second.renew(nowMs());
             const std::string& text = *CommandBus::getArg<std::string>(args, "text");
-            if (!validText(text, 4096u)) return {false, "text must be 1..4096 chars", {}, "INVALID_ARGUMENT"};
+            if (!validText(text)) return {false, "Expected a nonblank Unicode message", {}, "INVALID_ARGUMENT"};
             const std::string to = CommandBus::getArg<std::string>(args, "to") ? *CommandBus::getArg<std::string>(args, "to") : "";
             if (!to.empty() && !state->collabSessions.contains(to)) return {false, "Recipient session not found", {}, "SESSION_EXPIRED"};
             emitCollabEvent("message", sid, to, CollabEvent::Message{text});
-            return {true, "{\"cursor\":" + std::to_string(state->collabEventCursor) + ",\"delivered\":true}"};
+            return CommandResult::fields({{"cursor", state->collabEventCursor}, {"delivered", true}});
         });
 
     bus.registerCommand(
         {"collab.events", std::string(publicCommand("collab.events")->description),
          {{"session", ArgType::String, false}, {"stream", ArgType::String, false},
           {"after", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
-        [state, readDouble, nowMs, syncCollab, collabStatePrefix](const CommandArgs& args) -> CommandResult {
+        [state, nowMs, syncCollab, collabStatePrefix](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const std::string sess = CommandBus::getArg<std::string>(args, "session") ? *CommandBus::getArg<std::string>(args, "session") : "";
             if (!sess.empty()) {
                 auto sit = state->collabSessions.find(sess);
                 if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-                sit->second.lastSeenMs  = nowMs();
-                sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
+                sit->second.renew(nowMs());
             }
             const std::string reqStream = CommandBus::getArg<std::string>(args, "stream") ? *CommandBus::getArg<std::string>(args, "stream") : "";
-            const u64 reqAfter = static_cast<u64>(std::max<i64>(0, static_cast<i64>(std::llround(readDouble(args, "after", 0.0)))));
-            const size_t limit = static_cast<size_t>(std::clamp<i64>(static_cast<i64>(std::llround(readDouble(args, "limit", 100.0))), 1, 1000));
+            const u64 reqAfter = static_cast<u64>(std::max<i64>(0, integer(args, "after", 0)));
+            const size_t limit = static_cast<size_t>(std::max<i64>(1, integer(args, "limit", 100)));
             const bool reset   = (!reqStream.empty() && reqStream != state->collabStreamId) || (reqAfter > state->collabEventCursor);
             const u64 after    = reset ? 0u : reqAfter;
             const u64 oldest   = state->collabEvents.empty() ? (state->collabEventCursor + 1u) : state->collabEvents.front().cursor;
             const bool truncated = (after + 1u < oldest);
 
             std::vector<const CollabEvent*> page;
+            u64 nextCursor = state->collabEventCursor;
+            size_t visited = 0;
             for (const auto& ev : state->collabEvents) {
-                if (ev.cursor > after) {
+                if (ev.cursor <= after) continue;
+                nextCursor = ev.cursor;
+                // A private message advances the cursor without revealing its contents to observers.
+                if (ev.type != "message" || ev.toSessionId.empty() || (!sess.empty() && (ev.toSessionId == sess || ev.sessionId == sess)))
                     page.push_back(&ev);
-                    if (page.size() >= limit) break;
-                }
+                if (++visited >= limit) break;
             }
-            const u64 nextCursor = page.empty() ? state->collabEventCursor : page.back()->cursor;
-            std::ostringstream oss;
-            oss << "{" << collabStatePrefix() << ",\"events\":[";
-            bool first = true;
-            for (const CollabEvent* ev : page) {
-                // Private direct messages (non-empty toSessionId) are only visible to sender or recipient,
-                // never to anonymous polls or third-party sessions (C-65 / C29-01).
-                if (ev->type == "message" && !ev->toSessionId.empty() &&
-                    (sess.empty() || (ev->toSessionId != sess && ev->sessionId != sess))) continue;
-                if (!first) oss << ",";
-                first = false;
-                oss << "{\"cursor\":" << ev->cursor
-                    << ",\"time\":" << ev->timeMs
-                    << ",\"type\":" << jsonEscapeStr(ev->type)
-                    << ",\"document\":" << jsonEscapeStr(ev->documentId);
-                if (!ev->sessionId.empty()) oss << ",\"session\":" << jsonEscapeStr(ev->sessionId);
-                writeEvent(oss, *ev);
-                oss << "}";
-            }
-            oss << "],\"nextCursor\":" << nextCursor
-                << ",\"hasMore\":" << (nextCursor < state->collabEventCursor ? "true" : "false")
-                << ",\"truncated\":" << (truncated ? "true" : "false")
-                << ",\"reset\":" << (reset ? "true" : "false") << "}";
-            return {true, oss.str()};
+            auto root = collabStatePrefix();
+            reply::field(root, "events", reply::array());
+            reply::field(root, "nextCursor", nextCursor);
+            reply::field(root, "hasMore", nextCursor < state->collabEventCursor);
+            reply::field(root, "truncated", truncated);
+            reply::field(root, "reset", reset);
+            auto result = CommandResult::data(std::move(root));
+            result.value->bind(result.value->root, "events", std::move(page), [](const CollabEvent* ev, auto& row) {
+                row = eventValue(*ev);
+            });
+            return result;
         });
 
     bus.registerCommand(
@@ -627,12 +588,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
             {
                 auto& sess = sit->second;
-                sess.lastSeenMs  = nowMs();
-                sess.expiresAtMs = sess.lastSeenMs + static_cast<i64>(sess.ttlSeconds) * 1000ll;
+                sess.renew(nowMs());
             }
 
-            if (!validText(reqId, 128u))
-                return {false, "Expected bounded Unicode text", {}, "INVALID_ARGUMENT"};
+            if (!validText(reqId)) return {false, "Expected a nonblank Unicode request ID", {}, "INVALID_ARGUMENT"};
             if (name.starts_with("collab."))
                 return {false, "Coordination calls do not need collab.run", {}, "INVALID_ARGUMENT"};
 
@@ -673,7 +632,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (rit != sit->second.requests.end()) {
                 if (rit->second.signature != sig)
                     return {false, "Use the same request ID only for the same command and arguments", {}, "REQUEST_ID_REUSED"};
-                return {true, formatReceipt(rit->second, sid, reqId, true)};
+                return formatReceipt(rit->second, sid, reqId, true);
             }
             if (pin && !pin->empty() && *pin != state->collabDocId)
                 return {false, "The document has been replaced; reread collaboration state", {}, "CONFLICT"};
@@ -700,30 +659,25 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     ~RestoreActor() { owner.collabActor = previous; }
                 } restore{*state, state->collabActor};
                 state->collabActor = &actor;
-                rec.resultJson = executeCommand(name, input, bus, scene, &status);
+                status.capture = &rec.result;
+                executeCommand(name, input, bus, scene, &status);
             }
             syncCollab();
             rec.finishedAtMs = nowMs();
             if (state->collabDocId != rec.documentId) rec.finalDocumentId = state->collabDocId;
-            if (status.completed) {
-                rec.payloadBytes = sizeof("{\"result\":}") - 1 + rec.resultJson.size();
-            } else {
-                rec.error = std::make_shared<CollabFailure>(std::move(status.errorCode), std::move(status.errorMessage));
-                std::string{}.swap(rec.resultJson);
-            }
-            // The original caller gets the payload even when too large to cache.
-            auto response = formatReceipt(rec, sid, reqId, true, &rec.payloadBytes);
+            if (!status.completed) rec.error = std::make_shared<CollabFailure>(std::move(status.errorCode), std::move(status.errorMessage));
+            // The first caller owns its answer even if it cannot be retained for a later poll.
+            auto response = formatReceipt(rec, sid, reqId, true);
             emitCollabEvent(status.completed ? "request.complete" : "request.failed", sid, "",
                             CollabEvent::Request{reqId, name, rec.error});
             if (auto found = state->collabSessions.find(sid); found != state->collabSessions.end()) {
                 auto& session = found->second;
                 --session.pending;
-                session.lastSeenMs = rec.finishedAtMs;
-                session.expiresAtMs = rec.finishedAtMs + static_cast<i64>(session.ttlSeconds) * 1000ll;
+                session.renew(rec.finishedAtMs);
                 auto& saved = session.requests.emplace(reqId, std::move(rec)).first->second;
                 retainResult(session, saved);
             }
-            return {true, std::move(response)};
+            return response;
         });
 
     bus.registerCommand(
@@ -735,12 +689,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string& reqId = *CommandBus::getArg<std::string>(args, "requestId");
             auto sit = state->collabSessions.find(sid);
             if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            sit->second.lastSeenMs = nowMs();
-            sit->second.expiresAtMs = sit->second.lastSeenMs + static_cast<i64>(sit->second.ttlSeconds) * 1000ll;
+            sit->second.renew(nowMs());
             auto rit = sit->second.requests.find(reqId);
             if (rit == sit->second.requests.end()) return {false, "Request ID has not been admitted in this session", {}, "NOT_FOUND"};
             const bool inc = CommandBus::getArg<bool>(args, "includeResult") ? *CommandBus::getArg<bool>(args, "includeResult") : true;
-            return {true, formatReceipt(rit->second, sid, reqId, inc)};
+            return formatReceipt(rit->second, sid, reqId, inc);
         });
 
     // =========================================================================
@@ -804,235 +757,12 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return false;
     };
 
-    auto readTypedParamValue = [&scene, meshes](EntityId eid, std::string_view typeName, const fields::NativeParamSpec& spec,
-                                                FrameValue& outVal, std::string& outHwType) -> bool {
-        const std::string_view key = spec.key;
-        outVal = FrameValue{};
-        outHwType.clear();
-        // A stored but invalid scalar is distinct from a missing parameter.
-        // The descriptor checks finiteness and kind before serializing any value.
-        auto setNum = [&](f64 v) -> bool {
-            outVal.kind = FrameValue::Kind::Double;
-            outVal.dblVal = (v == 0.0) ? 0.0 : v;
-            return true;
-        };
-        auto setBool = [&](bool b) -> bool {
-            outVal.kind = FrameValue::Kind::Bool;
-            outVal.boolVal = b;
-            return true;
-        };
-        auto setStr = [&](std::string_view s) -> bool {
-            if (!fields::validateParamStringUtf8(s)) return true; // Present, leave the invalid scalar null.
-            outVal.kind = FrameValue::Kind::String;
-            outVal.strVal.assign(s);
-            return true;
-        };
-
-        if (const auto* ps = scene.paramSolidDesc(eid)) {
-            outHwType = ps->hardwareType;
-            if (key == "size x")              return setNum(ps->exactSizeX.resolve(ps->sizeX, 1000.0));
-            if (key == "size y")              return setNum(ps->exactSizeY.resolve(ps->sizeY, 1000.0));
-            if (key == "size z")              return setNum(ps->exactSizeZ.resolve(ps->sizeZ, 1000.0));
-            if (key == "diameter")            return setNum(ps->exactDiameter.resolve(ps->diameter, 1000.0));
-            if (key == "outer diameter")      return setNum(ps->exactOuterDiameter.resolve(ps->outerDiameter, 1000.0));
-            if (key == "inner diameter")      return setNum(ps->exactInnerDiameter.resolve(ps->innerDiameter, 1000.0));
-            if (key == "height")              return setNum(ps->exactHeight.resolve(ps->height, 1000.0));
-            if (key == "cylinder height")     return setNum(ps->exactHeight.resolve(ps->height, 1000.0));
-            if (key == "total height")        return setNum(ps->exactTotalHeight.resolve(ps->totalHeight, 1000.0));
-            if (key == "length")              return setNum(ps->exactBoltLength.resolve(ps->boltLength, 1000.0));
-            if (key == "angle approximation") return setNum(ps->approxAngleDeg);
-            if (key == "type")                return setStr(ps->hardwareType);
-            if (key == "size")                return setStr(ps->hardwareSize);
-            return false;
-        }
-        if (const auto* sp = scene.paramSplineDesc(eid)) {
-            if (key == "side 1")              return setNum(sp->exactSide1.resolve(sp->side1, 1000.0));
-            if (key == "side 2")              return setNum(sp->exactSide2.resolve(sp->side2, 1000.0));
-            if (key == "diameter")            return setNum(sp->exactDiameter.resolve(sp->diameter, 1000.0));
-            if (key == "faces")               return setNum(static_cast<f64>(sp->faces));
-            if (key == "text")                return setStr(sp->text);
-            if (key == "start diameter")      return setNum(sp->exactStartDiameter.resolve(sp->startDiameter, 1000.0));
-            if (key == "end diameter")        return setNum(sp->exactEndDiameter.resolve(sp->endDiameter, 1000.0));
-            if (key == "pitch")               return setNum(sp->exactPitch.resolve(sp->pitch, 1000.0));
-            if (key == "turns")               return setNum(sp->turns);
-            if (key == "teeth")               return setNum(static_cast<f64>(sp->teeth));
-            if (key == "module")              return setNum(sp->moduleMm);
-            if (key == "bore diameter")       return setNum(sp->exactBoreDiameter.resolve(sp->boreDiameter, 1000.0));
-            if (key == "profile")             return setStr(sp->pulleyProfile);
-            if (key == "angle approximation") return setNum(sp->approxAngleDeg);
-            return false;
-        }
-        if (typeName == "spline") {
-            if (const auto* sd = scene.splineData(eid); sd && key == "angle approximation") {
-                return setNum(sd->approxAngleDeg);
-            }
-            return false;
-        }
-        if (const auto* pp = scene.splinePatchParams(eid)) {
-            if (key == "mode")        return setStr(pp->mode == SplinePatchMode::Organic ? "organic" : "cad");
-            if (key == "subdivision") return setNum(static_cast<f64>(pp->subdiv));
-            if (key == "auto lod")    return setBool(pp->autoLod);
-            return false;
-        }
-        if (const auto* ep = scene.extrudeParams(eid)) {
-            const f64 sf = (ep->startBevelSize >= 0.0) ? ep->startBevelSize : ep->bevelSize;
-            const f64 ef = (ep->endBevelSize >= 0.0) ? ep->endBevelSize : ep->bevelSize;
-            if (key == "offset")            return setNum(ep->depth * 1000.0);
-            if (key == "start cap")         return setBool(ep->capStart);
-            if (key == "end cap")           return setBool(ep->capEnd);
-            if (key == "start fillet")      return setNum(sf * 1000.0);
-            if (key == "end fillet")        return setNum(ef * 1000.0);
-            if (key == "start fillet type") return setStr(ep->startBevelRound ? "round" : "flat");
-            if (key == "end fillet type")   return setStr(ep->endBevelRound ? "round" : "flat");
-            return false;
-        }
-        if (const auto* lp = scene.latheParams(eid)) {
-            if (key == "angle") return setNum(lp->angleDeg);
-            return false;
-        }
-        if (const auto* sw = scene.sweepParams(eid)) {
-            if (key == "movement") return setStr(sw->parallelMovement ? "parallel" : "tangent");
-            return false;
-        }
-        if (const auto* bp = scene.booleanParams(eid)) {
-            if (key == "op") {
-                return setStr(bp->op == cad::BooleanOp::Union ? "union" :
-                              bp->op == cad::BooleanOp::Intersect ? "intersect" : "subtract");
-            }
-            return false;
-        }
-        if (const auto* up = scene.uniteParams(eid)) {
-            if (key == "resolution") return setNum(static_cast<f64>(up->resolution));
-            if (key == "smoothing")  return setNum(up->smoothingMm);
-            if (key == "optimize")   return setNum(static_cast<f64>(up->optimize));
-            if (key == "fast")       return setBool(up->fast);
-            return false;
-        }
-        if (const auto* sy = scene.symmetryParams(eid)) {
-            if (key == "Morph symmetry") return setBool(sy->morphSymmetry);
-            if (key == "X")              return setBool(sy->axisX);
-            if (key == "Y")              return setBool(sy->axisY);
-            if (key == "Z")              return setBool(sy->axisZ);
-            return false;
-        }
-        if (const auto* cp = scene.clonerParams(eid)) {
-            if (key == "type") {
-                return setStr(cp->mode == ClonerMode::Radial ? "radial" :
-                              cp->mode == ClonerMode::Surface ? "object" : "matrix");
-            }
-            if (key == "count")             return setNum(static_cast<f64>(cp->effectiveRadialOrObjectCount()));
-            if (key == "radius")            return setNum(cp->radius * 1000.0);
-            if (key == "angle")             return setNum(cp->endAngleDeg);
-            if (key == "count x")           return setNum(static_cast<f64>(cp->countX));
-            if (key == "count y")           return setNum(static_cast<f64>(cp->countY));
-            if (key == "count z")           return setNum(static_cast<f64>(cp->countZ));
-            if (key == "spacing x")         return setNum(cp->spacing.x * 1000.0);
-            if (key == "spacing y")         return setNum(cp->spacing.y * 1000.0);
-            if (key == "spacing z")         return setNum(cp->spacing.z * 1000.0);
-            if (key == "step")              return setNum(cp->splineStep * 1000.0);
-            if (key == "offset")            return setNum(cp->splineOffset * 1000.0);
-            if (key == "align")             return setStr(cp->splineAlignTangent ? "tangent" : "parallel");
-            if (key == "random position x") return setNum(cp->randomPos.x * 1000.0);
-            if (key == "random position y") return setNum(cp->randomPos.y * 1000.0);
-            if (key == "random position z") return setNum(cp->randomPos.z * 1000.0);
-            if (key == "random angle x")    return setNum(cp->randomAngleDeg.x);
-            if (key == "random angle y")    return setNum(cp->randomAngleDeg.y);
-            if (key == "random angle z")    return setNum(cp->randomAngleDeg.z);
-            if (key == "uniform scale")     return setBool(cp->uniformScale);
-            if (key == "random scale x")    return setNum(cp->randomScale.x);
-            if (key == "random scale y")    return setNum(cp->randomScale.y);
-            if (key == "random scale z")    return setNum(cp->randomScale.z);
-            if (key == "seed")              return setNum(static_cast<f64>(cp->seed));
-            return false;
-        }
-        if (const auto* ip = scene.instanceParams(eid)) {
-            if (key == "file") return setStr(ip->externalFile);
-            return false;
-        }
-        if (const auto* cp = scene.cameraParams(eid)) {
-            if (key == "resolution x")               return setNum(static_cast<f64>(cp->resX));
-            if (key == "resolution y")               return setNum(static_cast<f64>(cp->resY));
-            if (key == "samples")                    return setNum(static_cast<f64>(cp->samples));
-            if (key == "renderer")                   return setStr(cp->usePathTracer ? "Path tracer" : "Viewport");
-            if (key == "realtime")                   return setStr(cp->realtime ? "on" : "off");
-            if (key == "realtime during navigation") return setBool(cp->realtimeDuringNav);
-            if (key == "environment")                return setStr(cp->environment);
-            if (key == "environment image")          return setStr(cp->envImagePath);
-            return false;
-        }
-        if (const auto* lp = scene.lightParams(eid)) {
-            if (key == "intensity")     return setNum(static_cast<f64>(lp->intensity) * 100.0);
-            if (key == "temperature K") return setNum(static_cast<f64>(lp->temperatureK));
-            if (key == "angular size")  return setNum(static_cast<f64>(lp->radius));
-            return false;
-        }
-        if (const auto* pl = scene.plantParams(eid)) {
-            if (key == "type")             return setStr(plants::plantPresetId(pl->preset));
-            if (key == "detail")           return setStr(pl->detail.empty() ? "procedural" : pl->detail);
-            if (key == "height")           return setNum(pl->heightMm);
-            if (key == "trunks")           return setNum(static_cast<f64>(pl->trunks));
-            if (key == "spread")           return setNum(pl->spread);
-            if (key == "conifer shape")    return setNum(pl->coniferShape);
-            if (key == "branching")        return setNum(pl->branching);
-            if (key == "crookedness")      return setNum(pl->crookedness);
-            if (key == "trunk thickness")  return setNum(pl->trunkThickness);
-            if (key == "seed")             return setNum(static_cast<f64>(pl->seed));
-            if (key == "growth")           return setNum(pl->growth);
-            if (key == "day of year")      return setNum(pl->dayOfYear);
-            if (key == "twig thickness")   return setNum(pl->twigThickness);
-            if (key == "leaf density")     return setNum(pl->density);
-            if (key == "leaf slenderness") return setNum(pl->leafSlenderness);
-            if (key == "crease angle")     return setNum(pl->creaseAngleDeg);
-            return false;
-        }
-        if (const auto* sa = scene.stockAssetParams(eid)) {
-            if (sa->kind == "car" && key == "color preset") return setStr(sa->preset.empty() ? "blue" : sa->preset);
-            if (sa->kind == "human" && key == "type") return setStr(sa->preset.empty() ? "man" : sa->preset);
-            if (sa->kind == "human" && key == "pose") return setStr(sa->pose.empty() ? "stand" : sa->pose);
-            if (key == "crease angle") return setNum(sa->creaseAngleDeg);
-            return false;
-        }
-        if (typeName == "mesh" && key == "crease angle") {
-            const u32 mi = scene.meshIndices()[scene.toDense(eid)];
-            if (meshes && mi < meshes->size()) return setNum((*meshes)[mi].creaseAngleDeg);
-            return false;
-        }
-        return false;
-    };
-
-    auto appendF64 = [](std::string& out, f64 v) {
-        char buf[64]{};
-        const f64 n = (v == 0.0) ? 0.0 : v;
-        const int len = std::snprintf(buf, sizeof(buf), "%.17g", n);
-        if (len > 0) out.append(buf, static_cast<size_t>(len));
-        else out.push_back('0');
-    };
-    auto appendU64 = [](std::string& out, u64 v) {
-        char buf[32]{};
-        const int len = std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(v));
-        if (len > 0) out.append(buf, static_cast<size_t>(len));
-        else out.push_back('0');
-    };
-    auto appendFieldValue = [appendF64](const FrameValue& v, std::string& out) {
-        if (v.kind == FrameValue::Kind::String) { author::appendJsonEscaped(out, v.strVal); return; }
-        if (v.kind == FrameValue::Kind::Bool) { out += v.boolVal ? "true" : "false"; return; }
-        if (v.kind == FrameValue::Kind::Double) { appendF64(out, v.dblVal); return; }
-        out += "null";
-    };
-
     auto valueMatchesEnum = [](const FrameValue& v, const std::vector<std::string>& choices) -> bool {
         if (v.kind != FrameValue::Kind::String) return false;
         for (const auto& c : choices) {
             if (c == v.strVal) return true;
         }
         return false;
-    };
-
-    auto finishFieldRead = [](std::string&& body, size_t values, size_t depth) -> CommandResult {
-        const auto status = fields::validateResponse(body.size(), values, depth);
-        if (status != fields::FieldStatus::Ok)
-            return {false, fields::statusErrorMessage(status), {}, fields::statusErrorCode(status)};
-        return {true, std::move(body)};
     };
 
     struct FieldObservation {
@@ -1042,7 +772,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         std::vector<std::string> choices;
     };
     // Preflight and reference inspection only need the observed state.
-    auto observeField = [&scene, isFieldAnimated, readTypedParamValue, valueMatchesEnum](
+    auto observeField = [&scene, meshes, isFieldAnimated, valueMatchesEnum](
                             EntityId eid, std::string_view fieldId) {
         FieldObservation out;
         const u32 sl = scene.toDense(eid);
@@ -1059,7 +789,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         }
         const auto& spec = *cls.spec;
         std::string hwType;
-        const bool gotVal = readTypedParamValue(eid, typeName, spec, out.rawValue, hwType);
+        if (const auto* ps = scene.paramSolidDesc(eid)) hwType = ps->hardwareType;
+        const bool gotVal = readNativeParameter(scene, meshes, eid, typeName, spec.key, out.rawValue);
         const bool hasChoices = fields::resolveParamChoices(typeName, spec, hwType, out.choices);
         const bool validType = hasChoices ? valueMatchesEnum(out.rawValue, out.choices) :
                                (spec.kind == fields::ValueKind::Boolean ? out.rawValue.kind == FrameValue::Kind::Bool :
@@ -1070,105 +801,93 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     };
 
     // Write directly into the final response. Count the descriptor and its emitted values.
-    auto appendFieldDescriptor = [&scene, state, appendFieldValue, appendF64, appendU64](
-                                    std::string& oss, const FieldObservation& obs, const std::string& ownerTok,
-                                    EntityId eid, std::string_view fieldId, u64 curRev, f64 observedFrame) -> size_t {
-        const auto& cls = obs.cls;
-        oss += "{\"owner\":";
-        author::appendJsonEscaped(oss, ownerTok);
-        oss += ",\"field\":";
-        author::appendJsonEscaped(oss, fieldId);
-        if (!cls.supported) {
-            oss += ",\"epoch\":";
-            author::appendJsonEscaped(oss, state->collabDocEpoch);
-            oss += ",\"observedFrame\":";
-            appendF64(oss, observedFrame);
-            oss += ",\"revision\":null,\"availability\":\"unsupported-field\",\"schemaAvailable\":false}";
-            return 1u + 7u;
+    // Capture values at the command revision, including metadata. A later
+    // command in this batch can rename, animate or remove any of these owners.
+    struct FieldRow {
+        std::string owner, id;
+        FieldObservation observed;
+    };
+    auto fieldRow = [&scene, observeField](EntityId eid, const std::string& owner, std::string id) {
+        FieldRow row{owner, std::move(id), {}};
+        auto& obs = row.observed;
+        if (!eid.isValid() || !scene.isAlive(eid)) {
+            obs.availability = "missing-owner";
+            return row;
         }
-
-        if (cls.isMetadata) {
-            const bool isName = (fieldId == "name");
-            if (isName) {
-                oss += ",\"id\":\"name\",\"label\":\"Name\",\"type\":\"string\",\"unit\":null"
-                       ",\"access\":\"read-write\",\"phase\":\"authoring\",\"maxLength\":4096";
-            } else {
-                oss += ",\"id\":\"visible\",\"label\":\"Visible\",\"type\":\"boolean\",\"unit\":null"
-                       ",\"access\":\"read-write\",\"phase\":\"authoring\"";
-            }
-            oss += ",\"value\":";
+        obs = observeField(eid, row.id);
+        if (obs.cls.isMetadata) {
             const auto sl = scene.toDense(eid);
-            if (isName) author::appendJsonEscaped(oss, scene.names()[sl]);
-            else oss += (scene.flags()[sl] & kEntityVisible) != 0u ? "true" : "false";
-            oss += ",\"epoch\":";
-            author::appendJsonEscaped(oss, state->collabDocEpoch);
-            oss += ",\"revision\":";
-            appendU64(oss, curRev);
-            oss += ",\"availability\":\"available\"}";
-            return 1u + 12u + isName;
+            if (row.id == "name") reply::assign(obs.rawValue, scene.names()[sl]);
+            else reply::assign(obs.rawValue, (scene.flags()[sl] & kEntityVisible) != 0u);
         }
-
-        const auto& spec = *cls.spec;
-        size_t values = 1u + 15u;
-        const std::string_view jType = (spec.kind == fields::ValueKind::Boolean) ? "boolean" :
-                                       (spec.kind == fields::ValueKind::Number)  ? "number" : "string";
-        oss += ",\"id\":";
-        author::appendJsonEscaped(oss, fieldId);
-        oss += ",\"label\":";
-        author::appendJsonEscaped(oss, spec.key);
-        oss += ",\"type\":\"";
-        oss += jType;
-        oss.push_back('"');
-        if (!obs.choices.empty()) {
-            values += 1u + obs.choices.size();
-            oss += ",\"enum\":[";
-            for (size_t ci = 0u; ci < obs.choices.size(); ++ci) {
-                if (ci) oss.push_back(',');
-                author::appendJsonEscaped(oss, obs.choices[ci]);
+        return row;
+    };
+    auto describeFields = [state](u64 generation, f64 observedFrame) {
+        return [epoch = state->collabDocEpoch, generation, observedFrame](const FieldRow& row, FrameValue& out) {
+            using reply::field;
+            const auto& obs = row.observed;
+            const auto& cls = obs.cls;
+            out.kind = FrameValue::Kind::Object;
+            out.objectVal.clear();
+            out.objectVal.reserve(20);
+            field(out, "owner", row.owner);
+            field(out, "field", row.id);
+            if (!cls.supported) {
+                field(out, "epoch", epoch);
+                field(out, "observedFrame", observedFrame);
+                const bool missing = obs.availability == "missing-owner";
+                if (!missing) field(out, "revision", nullptr);
+                field(out, "availability", obs.availability);
+                if (!missing) field(out, "schemaAvailable", false);
+                return;
             }
-            oss.push_back(']');
-        }
-        const bool unitKnown = (spec.flags & fields::kFieldHasUnit) != 0u;
-        oss += ",\"unit\":";
-        if (unitKnown) author::appendJsonEscaped(oss, spec.unit);
-        else oss += "null";
-        oss += unitKnown ? ",\"unitKnown\":true" : ",\"unitKnown\":false";
-        oss += cls.isReadWrite ? ",\"access\":\"read-write\",\"phase\":\"authoring\""
-                               : ",\"access\":\"read-only\",\"phase\":\"current\"";
-        oss += ",\"epoch\":";
-        author::appendJsonEscaped(oss, state->collabDocEpoch);
-        oss += ",\"observedFrame\":";
-        appendF64(oss, observedFrame);
-        oss += ",\"revision\":";
-        if (cls.isReadWrite) appendU64(oss, curRev);
-        else oss += "null";
-        oss += ",\"schemaAvailable\":true,\"runtimeLoaded\":true";
-        if ((spec.flags & fields::kFieldHasMin) != 0u) { ++values; oss += ",\"minimum\":"; appendF64(oss, spec.minVal); }
-        if ((spec.flags & fields::kFieldHasMax) != 0u) { ++values; oss += ",\"maximum\":"; appendF64(oss, spec.maxVal); }
-        if ((spec.flags & fields::kFieldIsInteger) != 0u) { ++values; oss += ",\"integer\":true"; }
-        if (!cls.unavailableReason.empty()) {
-            ++values;
-            oss += ",\"writeUnavailable\":";
-            author::appendJsonEscaped(oss, cls.unavailableReason);
-        }
-
-        if (obs.availability == "available") {
-            ++values;
-            oss += ",\"value\":";
-            appendFieldValue(obs.rawValue, oss);
-        }
-        oss += ",\"availability\":\"";
-        oss += obs.availability;
-        oss += "\"}";
-        return values;
+            field(out, "id", row.id);
+            if (cls.isMetadata) {
+                const bool name = row.id == "name";
+                field(out, "label", name ? "Name" : "Visible");
+                field(out, "type", name ? "string" : "boolean");
+                field(out, "unit", nullptr);
+                field(out, "access", "read-write");
+                field(out, "phase", "authoring");
+                field(out, "value", obs.rawValue);
+                field(out, "epoch", epoch);
+                field(out, "revision", generation);
+            } else {
+                const auto& spec = *cls.spec;
+                field(out, "label", spec.key);
+                field(out, "type", spec.kind == fields::ValueKind::Boolean ? "boolean" :
+                                   spec.kind == fields::ValueKind::Number ? "number" : "string");
+                if (!obs.choices.empty()) {
+                    auto& choices = field(out, "enum", reply::array(obs.choices.size()));
+                    for (const auto& choice : obs.choices) reply::item(choices, choice);
+                }
+                const bool known = spec.flags & fields::kFieldHasUnit;
+                if (known) field(out, "unit", spec.unit);
+                else field(out, "unit", nullptr);
+                field(out, "unitKnown", known);
+                field(out, "access", cls.isReadWrite ? "read-write" : "read-only");
+                field(out, "phase", cls.isReadWrite ? "authoring" : "current");
+                field(out, "epoch", epoch);
+                field(out, "observedFrame", observedFrame);
+                if (cls.isReadWrite) field(out, "revision", generation);
+                else field(out, "revision", nullptr);
+                field(out, "schemaAvailable", true);
+                field(out, "runtimeLoaded", true);
+                if (spec.flags & fields::kFieldHasMin) field(out, "minimum", spec.minVal);
+                if (spec.flags & fields::kFieldHasMax) field(out, "maximum", spec.maxVal);
+                if (spec.flags & fields::kFieldIsInteger) field(out, "integer", true);
+                if (!cls.unavailableReason.empty()) field(out, "writeUnavailable", cls.unavailableReason);
+                if (obs.availability == "available") field(out, "value", obs.rawValue);
+            }
+            field(out, "availability", obs.availability);
+        };
     };
 
     bus.registerCommand(
         {"fields.list", "List canonical owner fields, or native typed fields when owner is omitted",
          {{"owner", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, state, syncCollab, fieldGeneration, observeField, appendFieldDescriptor, typedFieldRevision, finishFieldRead, appendU64](const CommandArgs& args) -> CommandResult {
+        [&scene, syncCollab, fieldGeneration, fieldRow, describeFields, typedFieldRevision](const CommandArgs& args) -> CommandResult {
             syncCollab();
-            std::string out;
             if (const auto* owner = CommandBus::getArg<std::string>(args, "owner")) {
                 if (!author_rules::isValidHex32(*owner)) {
                     return {false, "Canonical native owner hash required", {}, "INVALID_ARGUMENT"};
@@ -1183,31 +902,21 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 const std::string typeName = canonicalObjectType(scene, id);
                 const bool isIgnoredPlugin = pluginAuthoring(scene, id).has_value();
 
-                out.reserve(1024u);
-                out += "{\"owner\":";
-                author::appendJsonEscaped(out, *owner);
-                out += ",\"fields\":[";
-                size_t count = 0u, values = 3u; // envelope, owner and fields array
-                auto appendField = [&](std::string_view fid) -> bool {
-                    if (count >= fields::kMaxFieldsPerOwner) return false;
-                    const auto obs = observeField(id, fid);
-                    if (!obs.cls.supported) return true;
-                    if (count > 0u) out.push_back(',');
-                    values += appendFieldDescriptor(out, obs, *owner, id, fid, curRev, obsFrame);
-                    ++count;
-                    return true;
+                auto out = reply::object(2);
+                reply::field(out, "owner", *owner);
+                auto& fieldsOut = reply::field(out, "fields", reply::array());
+                const auto describe = describeFields(curRev, obsFrame);
+                auto append = [&](std::string fid) {
+                    const auto row = fieldRow(id, *owner, std::move(fid));
+                    if (row.observed.cls.supported) describe(row, fieldsOut.arrayVal.emplace_back());
                 };
-                appendField("name");
-                appendField("visible");
+                append("name");
+                append("visible");
                 if (!isIgnoredPlugin) {
-                    for (const auto& spec : fields::nativeParamsForType(typeName)) {
-                        const std::string fid = "param:" + std::string(spec.key);
-                        if (!fields::validateFieldIdUtf8(fid)) continue;
-                        if (!appendField(fid)) return {false, "Field list exceeds field budget", {}, "LIMIT_EXCEEDED"};
-                    }
+                    for (const auto& spec : fields::nativeParamsForType(typeName))
+                        append("param:" + std::string(spec.key));
                 }
-                out += "]}";
-                return finishFieldRead(std::move(out), values, 4u);
+                return CommandResult::data(std::move(out));
             } else {
                 Guid128 ownerGuid{};
                 if (const auto* id = CommandBus::getArg<EntityId>(args, "entity")) {
@@ -1218,19 +927,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 std::sort(fList.begin(), fList.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
                 const auto revision = typedFieldRevision();
                 if (!revision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-                out.push_back('[');
-                for (size_t i = 0; i < fList.size(); ++i) {
-                    if (i) out.push_back(',');
-                    out += "{\"name\":";
-                    author::appendJsonEscaped(out, fList[i].name);
-                    out += ",\"kind\":";
-                    author::appendJsonEscaped(out, fList[i].kind);
-                    out += ",\"rev\":";
-                    appendU64(out, *revision);
-                    out.push_back('}');
+                auto out = reply::array(fList.size());
+                for (const auto& entry : fList) {
+                    auto& row = reply::item(out, reply::object(3));
+                    reply::field(row, "name", entry.name);
+                    reply::field(row, "kind", entry.kind);
+                    reply::field(row, "rev", *revision);
                 }
-                out.push_back(']');
-                return {true, std::move(out)};
+                return CommandResult::data(std::move(out));
             }
         });
 
@@ -1238,7 +942,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         {"fields.read", "Read a native metadata/parameter field (Web canonical owner+field or legacy typed name)",
          {{"owner", ArgType::String, false}, {"field", ArgType::String, false},
           {"name", ArgType::String, false}, {"entity", ArgType::EntityId, false}}},
-        [&scene, state, syncCollab, fieldGeneration, observeField, appendFieldDescriptor, typedFieldRevision, finishFieldRead, appendF64, appendU64](const CommandArgs& args) -> CommandResult {
+        [&scene, syncCollab, fieldGeneration, fieldRow, describeFields, typedFieldRevision](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const auto* owner = CommandBus::getArg<std::string>(args, "owner");
             const auto* field = CommandBus::getArg<std::string>(args, "field");
@@ -1256,12 +960,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
                 const u64 curRev = fieldGeneration();
                 const f64 obsFrame = scene.animation().timeline().currentFrame;
-                const auto obs = observeField(eid, *field);
-                if (!obs.cls.supported) return {false, "Unsupported native field", {}, "UNSUPPORTED"};
-                std::string out;
-                out.reserve(320u);
-                const auto values = appendFieldDescriptor(out, obs, *owner, eid, *field, curRev, obsFrame);
-                return finishFieldRead(std::move(out), values, 2u);
+                const auto row = fieldRow(eid, *owner, *field);
+                if (!row.observed.cls.supported) return {false, "Unsupported native field", {}, "UNSUPPORTED"};
+                FrameValue out;
+                describeFields(curRev, obsFrame)(row, out);
+                return CommandResult::data(std::move(out));
             }
             const auto* nm = CommandBus::getArg<std::string>(args, "name");
             if (!nm) return {false, "Provide owner+field or name", {}, "INVALID_ARGUMENT"};
@@ -1274,31 +977,26 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             if (!fe) return {false, "FrameField not found: " + *nm, {}, "NOT_FOUND"};
             const auto revision = typedFieldRevision();
             if (!revision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-            std::string out;
-            out.reserve(128u);
-            out += "{\"name\":";
-            author::appendJsonEscaped(out, fe->name);
-            out += ",\"kind\":";
-            author::appendJsonEscaped(out, fe->kind);
-            out += ",\"rev\":";
-            appendU64(out, *revision);
-            if (fe->kind == "number") { out += ",\"value\":"; appendF64(out, fe->numVal); }
-            else if (fe->kind == "bool" || fe->kind == "boolean") out += fe->boolVal ? ",\"value\":true" : ",\"value\":false";
-            else { out += ",\"value\":"; author::appendJsonEscaped(out, fe->strVal); }
-            out.push_back('}');
-            return {true, std::move(out)};
+            auto out = reply::object(4);
+            reply::field(out, "name", fe->name);
+            reply::field(out, "kind", fe->kind);
+            reply::field(out, "rev", *revision);
+            if (fe->kind == "number") reply::field(out, "value", fe->numVal);
+            else if (fe->kind == "bool" || fe->kind == "boolean") reply::field(out, "value", fe->boolVal);
+            else reply::field(out, "value", fe->strVal);
+            return CommandResult::data(std::move(out));
         });
 
     bus.registerCommand(
-        {"fields.readBatch", "Read up to 128 ordered native fields in one synchronous epoch observation",
+        {"fields.readBatch", "Read ordered native fields in one synchronous epoch observation",
          {{"reads", ArgType::Any, true}, {"epoch", ArgType::String, false}}},
-        [&scene, state, syncCollab, fieldGeneration, observeField, appendFieldDescriptor, finishFieldRead, appendF64](const CommandArgs& args) -> CommandResult {
+        [&scene, state, syncCollab, fieldGeneration, fieldRow, describeFields](const CommandArgs& args) -> CommandResult {
             syncCollab();
             const ValueArgument readsInput{args, "reads"};
             if (!readsInput) return {false, "Invalid field batch", {}, "INVALID_ARGUMENT"};
             const auto& arr = readsInput.value();
             if (arr.kind != FrameValue::Kind::Array ||
-                arr.arrayVal.empty() || arr.arrayVal.size() > fields::kMaxBatchRequests) {
+                arr.arrayVal.empty()) {
                 return {false, "Invalid field batch", {}, "INVALID_ARGUMENT"};
             }
             for (const auto& item : arr.arrayVal) {
@@ -1317,37 +1015,21 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             }
             const u64 curRev = fieldGeneration();
             const f64 obsFrame = scene.animation().timeline().currentFrame;
-            std::string body;
-            body.reserve(arr.arrayVal.size() * 256u + 128u);
-            body += "{\"epoch\":";
-            author::appendJsonEscaped(body, state->collabDocEpoch);
-            body += ",\"observedFrame\":";
-            appendF64(body, obsFrame);
-            body += ",\"items\":[";
-            size_t values = 4u; // envelope, epoch, frame and items array
-            for (size_t i = 0; i < arr.arrayVal.size(); ++i) {
-                const std::string& ow = arr.arrayVal[i].findKey("owner")->strVal;
-                const std::string& fl = arr.arrayVal[i].findKey("field")->strVal;
-                if (i > 0) body.push_back(',');
-                const auto guid = Guid128::fromHex(ow);
-                const EntityId eid = guid ? scene.findByGuid(*guid) : EntityId::invalid();
-                if (!eid.isValid() || !scene.isAlive(eid)) {
-                    body += "{\"owner\":";
-                    author::appendJsonEscaped(body, ow);
-                    body += ",\"field\":";
-                    author::appendJsonEscaped(body, fl);
-                    body += ",\"epoch\":";
-                    author::appendJsonEscaped(body, state->collabDocEpoch);
-                    body += ",\"observedFrame\":";
-                    appendF64(body, obsFrame);
-                    body += ",\"availability\":\"missing-owner\"}";
-                    values += 6u;
-                    continue;
-                }
-                values += appendFieldDescriptor(body, observeField(eid, fl), ow, eid, fl, curRev, obsFrame);
+            auto out = reply::object(3);
+            reply::field(out, "epoch", state->collabDocEpoch);
+            reply::field(out, "observedFrame", obsFrame);
+            reply::field(out, "items", reply::array());
+            std::vector<FieldRow> rows;
+            rows.reserve(arr.arrayVal.size());
+            for (const auto& item : arr.arrayVal) {
+                const auto& owner = item.findKey("owner")->strVal;
+                const auto guid = Guid128::fromHex(owner);
+                rows.push_back(fieldRow(guid ? scene.findByGuid(*guid) : EntityId::invalid(),
+                                        owner, item.findKey("field")->strVal));
             }
-            body += "]}";
-            return finishFieldRead(std::move(body), values, 4u);
+            auto result = CommandResult::data(std::move(out));
+            result.value->bind(result.value->root, "items", std::move(rows), describeFields(curRev, obsFrame));
+            return result;
         });
 
     bus.registerCommand(
@@ -1356,14 +1038,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
           {"numValue", ArgType::Double, false}, {"boolValue", ArgType::Bool, false},
           {"value", ArgType::String, false}, {"entity", ArgType::EntityId, false},
           {"expectedRevision", ArgType::Int, false}}},
-        [&scene, meshes, state, readDouble, syncCollab, observeField, appendFieldDescriptor, typedFieldRevision, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble, syncCollab, observeField, fieldRow, describeFields, typedFieldRevision, fieldGeneration, observeFieldRevisions, valueMatchesEnum](const CommandArgs& args) -> CommandResult {
             syncCollab();
             if (args.contains("writes")) {
                 const ValueArgument writesInput{args, "writes"};
                 if (!writesInput) return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
                 const auto& arr = writesInput.value();
                 if (arr.kind != FrameValue::Kind::Array ||
-                    arr.arrayVal.empty() || arr.arrayVal.size() > fields::kMaxBatchRequests) {
+                    arr.arrayVal.empty()) {
                     return {false, "Invalid field write batch", {}, "INVALID_ARGUMENT"};
                 }
                 struct OwnerBag {
@@ -1553,18 +1235,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 for (const auto& ref : refs) {
                     if (ref.field->strVal != "param:type" || !scene.plantParams(ref.eid)) continue;
                     OwnerBag& bag = getBag(ref);
-                    const FrameValue* vl = ref.value;
-                    auto& pl = *bag.afterPlant;
-                    const auto pr = plants::parsePlantPreset(vl->strVal);
-                    if (pl.preset != pr) {
-                        const u32 savedSeed = pl.seed;
-                        const f64 savedGrowth = pl.growth, savedDay = pl.dayOfYear, savedDensity = pl.density, savedTwig = pl.twigThickness;
-                        const f64 savedCrease = pl.creaseAngleDeg;
-                        pl = plants::defaultPlantParams(pr, pl.unitScale);
-                        pl.seed = savedSeed; pl.growth = savedGrowth; pl.dayOfYear = savedDay;
-                        pl.density = savedDensity; pl.twigThickness = savedTwig; pl.creaseAngleDeg = savedCrease;
-                        bag.touchedParams = true;
-                    }
+                    bag.touchedParams |= setPlantProperty(*bag.afterPlant, "type", *ref.value);
                 }
 
                 for (const auto& ref : refs) {
@@ -1639,34 +1310,26 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         } else if (bag.afterCamera && pName == "samples" && vl->kind == FrameValue::Kind::Double) {
                             const u32 smp = static_cast<u32>(vl->dblVal);
                             if (bag.afterCamera->samples != smp) { bag.afterCamera->samples = smp; bag.touchedParams = true; }
-                        } else if (bag.afterPlant) {
-                            auto& pl = *bag.afterPlant;
-                            if (pName == "type" && vl->kind == FrameValue::Kind::String) {
-                                // Already applied in pre-pass before sibling plant fields.
-                            } else if (pName == "detail" && vl->kind == FrameValue::Kind::String) {
-                                if (pl.detail != vl->strVal) { pl.detail = vl->strVal; bag.touchedParams = true; }
-                            } else if (pName == "height" && vl->kind == FrameValue::Kind::Double && pl.heightMm != vl->dblVal) { pl.heightMm = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "trunks" && vl->kind == FrameValue::Kind::Double && pl.trunks != static_cast<u32>(vl->dblVal)) { pl.trunks = static_cast<u32>(vl->dblVal); bag.touchedParams = true; }
-                            else if (pName == "spread" && vl->kind == FrameValue::Kind::Double && pl.spread != vl->dblVal) { pl.spread = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "conifer shape" && vl->kind == FrameValue::Kind::Double && pl.coniferShape != vl->dblVal) { pl.coniferShape = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "branching" && vl->kind == FrameValue::Kind::Double && pl.branching != vl->dblVal) { pl.branching = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "crookedness" && vl->kind == FrameValue::Kind::Double && pl.crookedness != vl->dblVal) { pl.crookedness = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "trunk thickness" && vl->kind == FrameValue::Kind::Double && pl.trunkThickness != vl->dblVal) { pl.trunkThickness = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "seed" && vl->kind == FrameValue::Kind::Double && pl.seed != static_cast<u32>(vl->dblVal)) { pl.seed = static_cast<u32>(vl->dblVal); bag.touchedParams = true; }
-                            else if (pName == "growth" && vl->kind == FrameValue::Kind::Double && pl.growth != vl->dblVal) { pl.growth = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "day of year" && vl->kind == FrameValue::Kind::Double && pl.dayOfYear != vl->dblVal) { pl.dayOfYear = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "twig thickness" && vl->kind == FrameValue::Kind::Double && pl.twigThickness != vl->dblVal) { pl.twigThickness = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "leaf density" && vl->kind == FrameValue::Kind::Double && pl.density != vl->dblVal) { pl.density = vl->dblVal; bag.touchedParams = true; }
-                            else if (pName == "leaf slenderness" && vl->kind == FrameValue::Kind::Double && pl.leafSlenderness != vl->dblVal) { pl.leafSlenderness = vl->dblVal; bag.touchedParams = true; }
+                        } else if (bag.afterPlant && pName != "type") {
+                            bag.touchedParams |= setPlantProperty(*bag.afterPlant, pName, *vl);
                         }
                     }
                 }
-                // Extra Float32 geometry range guard for Cube dimensions when non-zero.
+                // Validate the combined write before touching any owner.
                 for (const auto& g : bagOrder) {
                     const auto& b = bags.at(g);
+                    if (b.touchedParams && b.afterPlant && !plants::plantExpansionFits(*b.afterPlant))
+                        return {false, "Plant exceeds geometry precision or memory capacity", {}, "INVALID_ARGUMENT"};
+                    if (b.touchedParams && b.afterUnite && b.afterUnite->resolution != b.beforeUnite->resolution &&
+                        !scene.uniteResolutionFits(b.afterUnite->resolution, scene.findByGuid(b.guid)))
+                        return {false, "Unite exceeds grid precision or memory capacity", {}, "INVALID_ARGUMENT"};
+                    if (b.touchedParams && b.afterPatch && b.afterPatch->mode == SplinePatchMode::Organic &&
+                        (b.beforePatch->mode != b.afterPatch->mode || b.beforePatch->subdiv != b.afterPatch->subdiv) &&
+                        !scene.organicPatchFits(b.afterPatch->subdiv, scene.findByGuid(b.guid), b.afterPatch->hasPatchUV))
+                        return {false, "Organic subdivision exceeds index or memory capacity", {}, "INVALID_ARGUMENT"};
                     if (b.touchedParams && b.afterSolid && b.afterSolid->shape == SplineShapeType::Cube) {
                         for (f64 dimM : {b.afterSolid->sizeX, b.afterSolid->sizeY, b.afterSolid->sizeZ}) {
-                            if (!std::isfinite(dimM) || !std::isfinite(static_cast<f32>(dimM)) || std::abs(dimM) > 1e15) {
+                            if (!std::isfinite(dimM) || !std::isfinite(static_cast<f32>(dimM))) {
                                 return {false, "Dimension parameter exceeds Float32 geometry range", {}, "INVALID_ARGUMENT"};
                             }
                         }
@@ -1758,8 +1421,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         if (cadDirty) {
                             targetScene.markCadDirty();
                             if (meshes) {
-                                std::vector<u32> reb;
-                                targetScene.evaluateCadGenerators(*meshes, reb);
+                                targetScene.publishCad(*meshes);
                             }
                         }
                     };
@@ -1791,17 +1453,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
 
                 const u64 postRev = fieldGeneration();
                 const f64 postFrame = scene.animation().timeline().currentFrame;
-                std::string out;
-                out.reserve(refs.size() * 256u + 16u);
-                out.push_back('[');
-                for (size_t i = 0u; i < refs.size(); ++i) {
-                    if (i > 0u) out.push_back(',');
-                    const auto& ref = refs[i];
-                    appendFieldDescriptor(out, observeField(ref.eid, ref.field->strVal), ref.owner->strVal,
-                                          ref.eid, ref.field->strVal, postRev, postFrame);
-                }
-                out.push_back(']');
-                return {true, std::move(out)};
+                std::vector<FieldRow> rows;
+                rows.reserve(refs.size());
+                for (const auto& ref : refs)
+                    rows.push_back(fieldRow(ref.eid, ref.owner->strVal, ref.field->strVal));
+                auto result = CommandResult::data(reply::array());
+                result.value->bind(result.value->root, {}, std::move(rows), describeFields(postRev, postFrame));
+                return result;
             }
 
             // Legacy native FrameFieldsStore path (used by native-specific/field-CAS/*)
@@ -1865,23 +1523,16 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return {true, "FrameField saved"};
         });
 
-    auto commitAuthorEnvelope = [&scene](Guid128 owner, AuthorEnvelope after, u32 inverseLimit) {
+    auto commitAuthorEnvelope = [&scene](Guid128 owner, AuthorEnvelope after) {
         HistoryEntry history{};
         history.label = "Replace AuthorData";
-        scene.publishAuthorChange(&history, owner, std::move(after), inverseLimit);
+        scene.publishAuthorChange(&history, owner, std::move(after));
         scene.commitHistory(std::move(history));
     };
     auto serializeAuthorEnvelope = [&scene, state, observeField](const std::string& ownerTok, Guid128 ownerGuid,
                                                               bool inspect = false) -> CommandResult {
         const AuthorEnvelope* env = scene.authorData().find(ownerGuid);
-        const u64 rev = env ? env->revision : 0ull;
-        using author::appendJsonEscaped;
         using Kind = hash::FrameValue::Kind;
-        std::string out = "{\"owner\":", observations;
-        appendJsonEscaped(out, ownerTok);
-        out += ",\"epoch\":";
-        appendJsonEscaped(out, state->collabDocEpoch);
-        out += ",\"data\":{\"records\":[";
         const auto observe = [&](const hash::FrameValue& ref) -> std::string_view {
             const auto* unresolved = ref.findKey("unresolved");
             const bool detached = unresolved && unresolved->kind == Kind::Bool && unresolved->boolVal;
@@ -1910,105 +1561,55 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const auto* field = ref.findKey("field");
             return field && field->kind == Kind::String ? observeField(id, field->strVal).availability : "invalid-reference";
         };
-        if (env) {
-            bool first = true;
-            for (const auto* rec : author::orderedAuthorRecords(*env)) {
-                if (!first) out += ',';
-                first = false;
-                const AuthorRecord& r = *rec;
-                out += "{\"id\":";
-                appendJsonEscaped(out, r.id);
-                out += ",\"kind\":";
-                appendJsonEscaped(out, r.kind);
-                out += ",\"name\":";
-                appendJsonEscaped(out, r.name);
-                out += ",\"payload\":";
-                if (r.kind == "source") {
-                    if (!r.rawDataValue.empty()) {
-                        // Even an unused payload must pass binary and JSON admission.
-                        hash::FrameValue data{};
-                        if (!hash::decodeFrameValue(r.rawDataValue, data))
-                            return {false, "Author payload contains an invalid binary value"};
-                        if (!frameValueJson(data)) return {false, "Author payload contains a non-JSON binary value"};
-                    }
-                    out += "{\"language\":";
-                    appendJsonEscaped(out, r.format);
-                    out += ",\"text\":";
-                    appendJsonEscaped(out, r.payload);
-                    out += '}';
-                } else if (!r.rawDataValue.empty()) {
-                    hash::FrameValue data{};
-                    if (!hash::decodeFrameValue(r.rawDataValue, data))
-                        return {false, "Author payload contains an invalid binary value"};
-                    if (r.kind == "opaque") out += "{\"data\":";
-                    if (!author::appendFrameValueJson(data, out))
-                        return {false, "Author payload contains a non-JSON binary value"};
-                    if (r.kind == "opaque") {
-                        out += ",\"format\":";
-                        appendJsonEscaped(out, r.format);
-                        out += ",\"version\":";
-                        if (!std::isfinite(r.payloadVersion)) return {false, "Invalid author payload version"};
-                        appendJsonNumber(out, r.payloadVersion);
-                        out += '}';
-                    }
-                } else if (r.format == "application/json") {
-                    FrameValue legacyPayload{};
-                    std::string error;
-                    if (!decodeArgumentText(r.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
-                    if (!validAuthorValue(legacyPayload, error)) return {false, error};
-                    out += r.payload;
-                } else appendJsonEscaped(out, r.payload);
-                out += ",\"refs\":[";
-                hash::FrameValue refs{};
-                if (!author::readAuthorRefs(r, refs)) return {false, "Author references contain an invalid binary value"};
-                for (size_t i = 0; i < refs.arrayVal.size(); ++i) {
-                    if (i) out += ',';
-                    const auto& ref = refs.arrayVal[i];
-                    const auto start = out.size();
-                    if (!author::appendFrameValueJson(ref, out))
-                        return {false, "Author references contain a non-JSON binary value"};
-                    if (!inspect || ref.kind != Kind::Object) continue;
-                    // The reply also carries each exact reference beside its
-                    // observed status. Reuse the bytes just written.
-                    if (!observations.empty()) observations += ',';
-                    observations += "{\"record\":";
-                    appendJsonEscaped(observations, r.id);
-                    observations += ",\"index\":";
-                    observations += std::to_string(i);
-                    observations += ",\"ref\":";
-                    observations.append(out, start, out.size() - start);
-                    observations += ",\"status\":";
-                    appendJsonEscaped(observations, observe(ref));
-                    observations += '}';
+        struct Observation {
+            std::string_view record;
+            size_t index;
+            const FrameValue* ref;
+            std::string_view status;
+        };
+        std::vector<Observation> observations;
+        auto records = reply::array(env ? env->records.size() : 0);
+        std::string error;
+        if (env) for (const auto* rec : author::orderedAuthorRecords(*env)) {
+            const auto& r = *rec;
+            FrameValue data, refs;
+            if (!r.rawDataValue.empty()) {
+                if (!hash::decodeFrameValue(r.rawDataValue, data))
+                    return {false, "Author payload contains an invalid binary value"};
+                if (!author::validateAuthorJsonValue(data, error))
+                    return {false, "Author payload contains a non-JSON binary value"};
+            }
+            if (r.kind == "source") {
+                data = reply::record({{"language", r.format}, {"text", r.payload}});
+            } else if (!r.rawDataValue.empty()) {
+                if (r.kind == "opaque") {
+                    if (!std::isfinite(r.payloadVersion)) return {false, "Invalid author payload version"};
+                    data = author::opaquePayloadFields(r.format, r.payloadVersion, std::move(data));
                 }
-                out += "],\"revision\":";
-                out += std::to_string(r.revision);
-                out += '}';
+            } else if (r.format == "application/json") {
+                if (!decodeArgumentText(r.payload, data)) return {false, "Legacy author JSON payload is malformed"};
+                if (!author::validateAuthorJsonValue(data, error)) return {false, error};
+            } else data = FrameValue::makeString(r.payload);
+            if (!author::readAuthorRefs(r, refs)) return {false, "Author references contain an invalid binary value"};
+            if (!author::validateAuthorJsonValue(refs, error))
+                return {false, "Author references contain a non-JSON binary value"};
+            if (inspect) for (size_t i = 0; i < refs.arrayVal.size(); ++i) {
+                const auto& ref = refs.arrayVal[i];
+                if (ref.kind == Kind::Object) observations.push_back({r.id, i, &ref, observe(ref)});
             }
+            reply::item(records, author::authorRecordFields(r, r.id, r.kind, std::move(data), std::move(refs)));
         }
-        out += ']';
-        if (env && !env->retired.empty()) {
-            std::vector<std::string_view> retired(env->retired.begin(), env->retired.end());
-            std::sort(retired.begin(), retired.end());
-            out += ",\"retired\":[";
-            for (size_t i = 0; i < retired.size(); ++i) {
-                if (i) out += ',';
-                appendJsonEscaped(out, retired[i]);
-            }
-            out += ']';
-        }
-        out += ",\"revision\":";
-        out += std::to_string(rev);
-        out += ",\"version\":";
-        out += std::to_string(env ? env->version : 1u);
-        out += "},\"runtime\":\"managed\"";
+        const AuthorEnvelope empty{};
+        auto result = CommandResult::fields({{"owner", ownerTok}, {"epoch", state->collabDocEpoch},
+            {"data", author::authorEnvelopeFields(env ? *env : empty, std::move(records))}, {"runtime", "managed"}});
         if (inspect) {
-            out += ",\"references\":[";
-            out += observations;
-            out += ']';
+            auto& root = result.value->root;
+            reply::field(root, "references", reply::array());
+            result.value->bind(root, "references", std::move(observations), [](const auto& ref, auto& row) {
+                row = reply::record({{"record", ref.record}, {"index", ref.index}, {"ref", *ref.ref}, {"status", ref.status}});
+            });
         }
-        out += '}';
-        return {true, std::move(out)};
+        return result;
     };
 
     auto resolveAuthorOwnerStrict = [resolveOwnerEntity](const std::string& ow, EntityId& outId, Guid128& outGuid, bool& outIsScene) -> CommandResult {
@@ -2077,8 +1678,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     std::trunc(rv->dblVal) != rv->dblVal || rv->dblVal < 0.0 || rv->dblVal >= 9007199254740991.0) {
                     return {false, "expected requires string epoch and integer revision", {}, "INVALID_ARGUMENT"};
                 }
-                if (!records || records->kind != FrameValue::Kind::Array || records->arrayVal.size() > AuthorDataStore::kMaxRecordsPerOwner) {
-                    return {false, "records must be an array of at most 512 records", {}, "INVALID_ARGUMENT"};
+                if (!records || records->kind != FrameValue::Kind::Array) {
+                    return {false, "records must be an array", {}, "INVALID_ARGUMENT"};
                 }
                 const AuthorEnvelope* curPtr = scene.authorData().find(guid);
                 const AuthorEnvelope& beforeEnv = curPtr ? *curPtr : emptyEnvelope;
@@ -2086,7 +1687,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 normalizeAuthorNumbers(*records);
                 const auto plan = author::planAuthorReplace(
                     prevFv, {}, state->collabDocEpoch, ep->strVal,
-                    static_cast<u64>(rv->dblVal), *records, scene.authorReplayLimit(guid));
+                    static_cast<u64>(rv->dblVal), *records);
                 if (plan.status != author::AuthorStatus::Ok) {
                     const char* code = author::statusErrorCode(plan.status);
                     return {false, plan.error, {}, code ? code : "INVALID_ARGUMENT"};
@@ -2096,7 +1697,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 std::string validationError;
                 if (const auto status = author::preflightAuthorLedger(scene.authorData(), guid, &afterEnv, {}, validationError);
                     status != author::AuthorStatus::Ok) return {false, validationError, {}, author::statusErrorCode(status)};
-                commitAuthorEnvelope(guid, std::move(afterEnv), plan.replayLimit);
+                commitAuthorEnvelope(guid, std::move(afterEnv));
                 return serializeAuthorEnvelope(isScene ? "scene" : guid.toHex(), guid);
             }
 
@@ -2127,7 +1728,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const auto* before = scene.authorData().find(ownerG);
             const AuthorEnvelope& beforeEnv = before ? *before : emptyEnvelope;
             if (expRevArg && static_cast<u64>(*expRevArg) != beforeEnv.revision) return {false, "CAS revision mismatch"};
-            if (rec.id.empty() || rec.id.size() > 128u) return {false, "Invalid authorData record id"};
+            if (!author_rules::isValidAuthorRecordId(rec.id)) return {false, "Invalid authorData record id"};
             if (beforeEnv.retired.contains(rec.id)) {
                 return {false, "Record id is permanently retired in this document"};
             }
@@ -2136,19 +1737,15 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 return {true, "AuthorData unchanged"};
             }
             AuthorEnvelope afterEnv = beforeEnv;
-            if (!afterEnv.records.contains(rec.id) && afterEnv.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) {
-                return {false, "Owner authorData record limit (512) reached"};
-            }
             rec.ordinal = afterEnv.ordinalForWrite(rec.id);
             rec.revision = ++afterEnv.revision;
             afterEnv.records[rec.id] = std::move(rec);
             std::string err;
-            auto limit = scene.authorReplayLimit(ownerG);
-            if (const auto status = author::preflightAuthorTransition(beforeEnv, afterEnv, err, limit);
+            if (const auto status = author::preflightAuthorTransition(beforeEnv, afterEnv, err);
                 status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
             if (const auto status = author::preflightAuthorLedger(scene.authorData(), ownerG, &afterEnv, {}, err);
                 status != author::AuthorStatus::Ok) return {false, err, {}, author::statusErrorCode(status)};
-            commitAuthorEnvelope(ownerG, std::move(afterEnv), limit);
+            commitAuthorEnvelope(ownerG, std::move(afterEnv));
             return {true, "AuthorData saved"};
         });
 }

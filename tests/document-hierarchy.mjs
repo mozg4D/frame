@@ -2333,12 +2333,12 @@ export async function historyInverseBoundary(page){
   return rows.length;
 }
 
-// Drive the real oldest-entry boundary or the one-step private fixture.
-// The parent and position of one atomic edit must retire together.
-export async function historyBoundary(page){
+// A long journal retains an atomic edit. Actual byte pressure retires it
+// together with the earlier operation in the other domain.
+export async function historyBoundary(page,pressure=false){
   const rows=[];
   for(const journal of ['position','parent']){
-    const row=await page.evaluate(async journal=>{
+    const row=await page.evaluate(async({journal,pressure})=>{
       const call=(name,args={})=>frameAI.call(name,args);
       await call('scene.new');
       const create=async name=>(await call('scene.create',{name,type:'group'})).hash;
@@ -2357,25 +2357,32 @@ export async function historyBoundary(page){
       else await call('transform.set',move(7).args);
       const batch=await call('api.batch',{atomic:true,commands:[parent(b),move(42.25)]});
       if(!batch.ok)throw Error(JSON.stringify(batch));
-      const start=await read(),steps=frameHistoryBudget.steps;
+      const start=await read(),steps=pressure?1:503;
       for(let i=0;i<steps;i++){
         const cmd=journal==='position'?move(i+1):parent(i%2?b:d);
         await call(cmd.name,cmd.args);
       }
+      if(pressure){
+        const original=window.frameUIUndoBytes,victim=undoStack.at(journal==='parent'?0:1);
+        if(!victim)throw Error('Missing mixed snapshot');
+        window.frameUIUndoBytes=()=>original()+(undoStack.includes(victim)?frameHistoryBudget.uiBytes:0);
+        try{frameTrimUIUndo();}finally{window.frameUIUndoBytes=original;}
+      }
       const full=await read();
       for(let i=0;i<steps;i++)if(!(await history('undo')).changed)throw Error('Missing recent edit '+i);
       const recent=await read(),changed=(await history('undo')).changed,last=await read();
-      for(let i=0;i<steps;i++)if(!(await history('redo')).changed)throw Error('Missing recent Redo '+i);
+      for(let i=0;i<steps+Number(changed);i++)if(!(await history('redo')).changed)throw Error('Missing recent Redo '+i);
       return {steps,journal,start,full,recent,changed,last,replayed:await read()};
-    },journal);
+    },{journal,pressure});
     const {steps,start,full,recent,changed,last,replayed}=row;
-    assert.deepEqual(start,[Math.min(2,steps),0,'Atomic Batch',true,42.25]);
-    assert.deepEqual(full,journal==='position'?[steps,0,'Position',true,steps]:[steps,0,'UI',steps%2===0,42.25]);
-    assert.deepEqual(recent,[0,steps,'',true,42.25]);
-    assert.equal(changed,false);
-    assert.deepEqual(last,recent);
+    const depth=steps+(pressure?0:2);
+    assert.deepEqual(start,[2,0,'Atomic Batch',true,42.25]);
+    assert.deepEqual(full,journal==='position'?[depth,0,'Position',true,steps]:[depth,0,'UI',steps%2===0,42.25]);
+    assert.deepEqual(recent,pressure?[0,steps,'',true,42.25]:[2,steps,'Atomic Batch',true,42.25]);
+    assert.equal(changed,!pressure);
+    assert.deepEqual(last,pressure?recent:journal==='position'?[1,steps+1,'UI',false,0]:[1,steps+1,'Position',false,7]);
     assert.deepEqual(replayed,full);
-    console.log('PASS PWA',steps,journal,'edits, complete retirement and full Redo');
+    console.log('PASS PWA',steps,journal,'edits,',pressure?'complete retirement':'complete retention','and full Redo');
     rows.push(row);
   }
   return rows;

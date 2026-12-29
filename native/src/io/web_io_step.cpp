@@ -24,10 +24,6 @@ namespace frame::io {
 namespace {
 
 constexpr f64 kPi = 3.1415926535897932384626433832795;
-constexpr size_t kMaxStepBytes = 512u * 1024u * 1024u;
-constexpr u64 kMaxStepTokens = 10000000ull;
-constexpr u32 kMaxStepDepth = 64u;
-constexpr size_t kMaxStepEntities = 1000000u;
 
 struct StepVal {
     enum class Kind : u8 { Null, Ref, Enum, Num, Str, List, Typed };
@@ -35,12 +31,12 @@ struct StepVal {
     u64 ref = 0;
     f64 num = 0.0;
     std::string str;   // Enum name, String text, or Typed wrapper name
-    std::vector<StepVal> list; // List elements, or Typed inner args (size 1: the value)
+    std::span<const StepVal> list; // List elements, or Typed inner args (size 1: the value)
 };
 
 struct StepComp {
     std::string type;
-    std::vector<StepVal> args;
+    std::span<const StepVal> args;
 };
 
 struct StepEntity {
@@ -51,7 +47,10 @@ struct StepEntity {
 struct StepCtx {
     std::string_view text;
     size_t at = 0;
-    u64 tokens = 0;
+    // Nested lists borrow flat storage. Neither reading nor releasing a
+    // deeply nested value recurses on the host stack.
+    std::vector<std::vector<StepVal>> lists;
+    std::vector<u64> refs;
     std::string error;
 
     bool fail(std::string_view msg) {
@@ -175,27 +174,14 @@ struct StepCtx {
         return out;
     }
 
-    bool parseValue(StepVal& out, u32 depth = 0) {
-        if (++tokens > kMaxStepTokens || depth > kMaxStepDepth) return fail("structure limit");
+    bool parseAtom(StepVal& out) {
         if (!skipSpace()) return false;
         if (at >= text.size()) return fail("unexpected end of file");
         const char c = text[at];
         if (c == '(') {
             ++at;
-            out = StepVal{};
             out.kind = StepVal::Kind::List;
-            if (!skipSpace()) return false;
-            if (at < text.size() && text[at] != ')') {
-                for (;;) {
-                    StepVal elem{};
-                    if (!parseValue(elem, depth + 1)) return false;
-                    out.list.push_back(std::move(elem));
-                    if (!skipSpace()) return false;
-                    if (at >= text.size() || text[at] != ',') break;
-                    ++at;
-                }
-            }
-            return take(")");
+            return true;
         }
         if (c == '\'') {
             ++at;
@@ -298,17 +284,41 @@ struct StepCtx {
                 return true;
             }
         }
-        // Typed value: WORD(...)
-        std::string w;
-        if (!parseWord(w)) return false;
-        StepVal inner{};
-        if (!parseValue(inner, depth + 1)) return false;
-        out = StepVal{};
         out.kind = StepVal::Kind::Typed;
-        out.str = std::move(w);
-        if (inner.kind == StepVal::Kind::List) out.list = std::move(inner.list);
-        else out.list.push_back(std::move(inner));
-        return true;
+        return parseWord(out.str) && take("(");
+    }
+
+    bool parseValue(StepVal& out) {
+        struct List { StepVal* owner; std::vector<StepVal> elements; };
+        std::vector<List> stack;
+        StepVal* v = &out;
+        for (;;) {
+            if (!parseAtom(*v)) return false;
+            if (v->kind == StepVal::Kind::Ref && !stack.empty()) refs.push_back(v->ref);
+            if (v->kind == StepVal::Kind::List || v->kind == StepVal::Kind::Typed) {
+                if (!skipSpace()) return false;
+                if (at >= text.size()) return fail("unexpected end of file");
+                if (text[at] != ')') {
+                    stack.push_back({v, {}});
+                    v = &stack.back().elements.emplace_back();
+                    continue;
+                }
+                ++at;
+            }
+            while (!stack.empty()) {
+                if (!skipSpace()) return false;
+                if (at < text.size() && text[at] == ',') {
+                    ++at;
+                    v = &stack.back().elements.emplace_back();
+                    break;
+                }
+                if (!take(")")) return false;
+                auto& list = stack.back();
+                list.owner->list = lists.emplace_back(std::move(list.elements));
+                stack.pop_back();
+            }
+            if (stack.empty()) return true;
+        }
     }
 };
 
@@ -595,7 +605,7 @@ struct StepEvaluator {
         return it == entities.end() ? nullptr : &it->second;
     }
 
-    const std::vector<StepVal>* getArgs(const StepVal& r, std::string_view type = {}) {
+    const std::span<const StepVal>* getArgs(const StepVal& r, std::string_view type = {}) {
         if (r.kind != StepVal::Kind::Ref) { fail("missing entity #0"); return nullptr; }
         const StepEntity* e = findEnt(r.ref);
         if (!e) { fail("missing entity #" + std::to_string(r.ref)); return nullptr; }
@@ -896,18 +906,40 @@ struct StepEvaluator {
         return closestOnRange([&](f64 t, Vec3d& q) { return c.evaluate(t, q); }, c.rangeA, c.rangeB, p, outT);
     }
 
-    std::shared_ptr<StepCurve> getCurve(const StepVal& r, int depth = 0) {
-        if (depth > 32) { fail("cyclic curve"); return nullptr; }
-        if (r.kind != StepVal::Kind::Ref) { fail("missing entity #0"); return nullptr; }
-        if (auto it = curveCache.find(r.ref); it != curveCache.end()) return it->second;
+    std::shared_ptr<StepCurve> getCurve(const StepVal& ref) {
+        std::vector<const StepVal*> path;
+        std::shared_ptr<StepCurve> base;
+        const StepVal* value = &ref;
+        for (;;) {
+            if (value->kind != StepVal::Kind::Ref) { fail("missing entity #0"); return nullptr; }
+            const auto [it, inserted] = curveCache.try_emplace(value->ref);
+            if (!inserted) {
+                if (!it->second) { fail("cyclic curve"); return nullptr; }
+                base = it->second;
+                break;
+            }
+            path.push_back(value);
+            const auto type = kindOf(*value);
+            if (type != "SURFACE_CURVE" && type != "SEAM_CURVE" && type != "TRIMMED_CURVE") break;
+            const auto* args = getArgs(*value);
+            if (!args || args->size() < 2) { fail("invalid curve reference"); return nullptr; }
+            value = &(*args)[1];
+        }
+        for (auto i = path.rbegin(); i != path.rend(); ++i) {
+            base = readCurve(**i, base);
+            if (!base) return nullptr;
+            curveCache[(*i)->ref] = base;
+        }
+        return base;
+    }
+
+    std::shared_ptr<StepCurve> readCurve(const StepVal& r, const std::shared_ptr<StepCurve>& base) {
         const std::string_view type = kindOf(r);
         const auto* a = getArgs(r);
         if (!a) return nullptr;
         std::shared_ptr<StepCurve> c;
         if (type == "SURFACE_CURVE" || type == "SEAM_CURVE") {
-            if (a->size() < 2) { fail("invalid SURFACE_CURVE"); return nullptr; }
-            c = getCurve((*a)[1], depth + 1);
-            if (!c) return nullptr;
+            return base;
         } else if (type == "LINE") {
             if (a->size() < 3) { fail("invalid LINE"); return nullptr; }
             c = std::make_shared<StepCurve>();
@@ -943,8 +975,6 @@ struct StepEvaluator {
             c->hasInverse = false;
         } else if (type == "TRIMMED_CURVE") {
             if (a->size() < 4) { fail("invalid TRIMMED_CURVE"); return nullptr; }
-            auto base = getCurve((*a)[1], depth + 1);
-            if (!base) return nullptr;
             c = std::make_shared<StepCurve>(*base);
             auto readParam = [&](const StepVal& listV, f64& out) -> bool {
                 if (listV.kind != StepVal::Kind::List) return fail("invalid TRIMMED_CURVE trim");
@@ -967,7 +997,6 @@ struct StepEvaluator {
             fail("unsupported curve " + std::string(type) + " #" + std::to_string(r.ref));
             return nullptr;
         }
-        curveCache[r.ref] = c;
         return c;
     }
 
@@ -1074,17 +1103,6 @@ std::vector<RawEdgeRef> reverseLoop(const std::vector<RawEdgeRef>& loop) {
     return out;
 }
 
-bool validateRefsRecursive(const StepVal& v, const std::unordered_map<u64, StepEntity>& ents, std::string& err) {
-    if (v.kind == StepVal::Kind::Ref && !ents.contains(v.ref)) {
-        err = "STEP: missing entity #" + std::to_string(v.ref);
-        return false;
-    }
-    for (const auto& c : v.list) {
-        if (!validateRefsRecursive(c, ents, err)) return false;
-    }
-    return true;
-}
-
 } // namespace
 
 bool parseStepWeb(std::span<const u8> bytes,
@@ -1093,11 +1111,6 @@ bool parseStepWeb(std::span<const u8> bytes,
                   const StepDecodeOptions& options) {
     out = ParsedStepScene{};
     if (outError) outError->clear();
-
-    if (bytes.size() > kMaxStepBytes) {
-        if (outError) *outError = "STEP: file exceeds 512 MiB";
-        return false;
-    }
 
     StepCtx ctx{};
     ctx.text = std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -1122,7 +1135,10 @@ bool parseStepWeb(std::span<const u8> bytes,
     if (!schema) { if (outError) *outError = "STEP: missing schema"; return false; }
     if (!ctx.take("DATA;")) { if (outError) *outError = ctx.error; return false; }
 
+    ctx.lists.clear();
+    ctx.refs.clear();
     StepEvaluator ev{};
+    ExpansionBudget expansion;
     for (;;) {
         if (!ctx.skipSpace()) { if (outError) *outError = ctx.error; return false; }
         if (ctx.startsWith("ENDSEC")) break;
@@ -1146,8 +1162,11 @@ bool parseStepWeb(std::span<const u8> bytes,
                     if (outError) *outError = ctx.error;
                     return false;
                 }
-                if (argsVal.kind == StepVal::Kind::List) comp.args = std::move(argsVal.list);
-                else comp.args.push_back(std::move(argsVal));
+                if (argsVal.kind != StepVal::Kind::List) {
+                    if (outError) *outError = "STEP: expected entity arguments";
+                    return false;
+                }
+                comp.args = argsVal.list;
                 ent.components.push_back(std::move(comp));
             }
         } else {
@@ -1157,17 +1176,16 @@ bool parseStepWeb(std::span<const u8> bytes,
                 if (outError) *outError = ctx.error;
                 return false;
             }
-            if (argsVal.kind == StepVal::Kind::List) comp.args = std::move(argsVal.list);
-            else comp.args.push_back(std::move(argsVal));
+            if (argsVal.kind != StepVal::Kind::List) {
+                if (outError) *outError = "STEP: expected entity arguments";
+                return false;
+            }
+            comp.args = argsVal.list;
             ent.components.push_back(std::move(comp));
         }
         if (!ctx.take(";")) { if (outError) *outError = ctx.error; return false; }
         ev.entityOrder.push_back(idVal.ref);
         ev.entities.emplace(idVal.ref, std::move(ent));
-        if (ev.entities.size() > kMaxStepEntities) {
-            if (outError) *outError = "STEP: entity limit";
-            return false;
-        }
     }
     if (!ctx.take("ENDSEC;") || !ctx.take("END-ISO-10303-21;") || !ctx.skipSpace()) {
         if (outError) *outError = ctx.error;
@@ -1178,18 +1196,13 @@ bool parseStepWeb(std::span<const u8> bytes,
         return false;
     }
 
-    // Validate all #references across all entities
-    for (u64 id : ev.entityOrder) {
-        const auto& ent = ev.entities.at(id);
-        for (const auto& c : ent.components) {
-            for (const auto& a : c.args) {
-                if (!validateRefsRecursive(a, ev.entities, ev.error)) {
-                    if (outError) *outError = ev.error;
-                    return false;
-                }
-            }
+    for (u64 ref : ctx.refs) {
+        if (!ev.entities.contains(ref)) {
+            if (outError) *outError = "STEP: missing entity #" + std::to_string(ref);
+            return false;
         }
     }
+    std::vector<u64>().swap(ctx.refs);
 
     // Length units
     std::vector<f64> scales;
@@ -1298,7 +1311,7 @@ bool parseStepWeb(std::span<const u8> bytes,
                     }
                 }
             } else if ((*a)[1].kind == StepVal::Kind::List) {
-                shells = (*a)[1].list;
+                shells.assign((*a)[1].list.begin(), (*a)[1].list.end());
             } else {
                 shells.push_back((*a)[1]);
             }
@@ -1411,8 +1424,8 @@ bool parseStepWeb(std::span<const u8> bytes,
             auto coordRoundoffTol = [](f64 baseTol, f64 maxAbsCoord) -> f64 {
                 return std::max(baseTol, maxAbsCoord * 16.0 * std::numeric_limits<f64>::epsilon());
             };
-            auto fitPiecesRec = [&](auto&& self, auto&& evalFn, const EdgeCurveMeta& baseMeta,
-                                    f64 ta, f64 tb, std::vector<FittedPiece>& pieces, int depth) -> bool {
+            auto fitPiece = [&](auto&& evalFn, const EdgeCurveMeta& baseMeta, f64 ta, f64 tb,
+                                std::vector<FittedPiece>& pieces, bool& split) -> bool {
                 std::array<Vec3d, 4> cp{};
                 if (!fitCubic(evalFn, ta, tb, cp)) return false;
                 static constexpr f64 kTests[5] = {0.125, 0.25, 0.5, 0.75, 0.875};
@@ -1429,10 +1442,8 @@ bool parseStepWeb(std::span<const u8> bytes,
                     maxErr = std::max(maxErr, length(evalBezier(cpOff, t) - (target - cp[0])));
                 }
                 if (maxErr > coordRoundoffTol(ev.tolerance * 0.1, maxAbs) || length(cp[0] - cp[3]) < ev.tolerance * 0.01) {
-                    if (depth >= 16 || pieces.size() > 200000u) return ev.fail("curve approximation limit");
-                    const f64 mid = (ta + tb) * 0.5;
-                    return self(self, evalFn, baseMeta, ta, mid, pieces, depth + 1) &&
-                           self(self, evalFn, baseMeta, mid, tb, pieces, depth + 1);
+                    split = true;
+                    return true;
                 }
                 EdgeCurveMeta pieceMeta = baseMeta;
                 pieceMeta.a = ta;
@@ -1480,8 +1491,12 @@ bool parseStepWeb(std::span<const u8> bytes,
                 meta.source = EdgeCurveMeta::Source::StepCurvePtr;
                 meta.curve = c.get();
                 std::vector<FittedPiece> pieces;
-                if (!fitPiecesRec(fitPiecesRec, [&](f64 t, Vec3d& outP) { return c->evaluate(t, outP); },
-                                  meta, ta, tb, pieces, 0)) return nullptr;
+                auto eval = [&](f64 t, Vec3d& outP) { return c->evaluate(t, outP); };
+                if (!fitIntervals(ta, tb, expansion, sizeof(SplineSegment) + sizeof(FittedPiece) + sizeof(EdgeCurveMeta),
+                    [&](f64 a, f64 b, bool& split) { return fitPiece(eval, meta, a, b, pieces, split); })) {
+                    if (ev.error.empty()) ev.fail("curve approximation did not converge");
+                    return nullptr;
+                }
                 auto [ins, _] = sourceEdges.emplace(r.ref, std::move(pieces));
                 return &ins->second;
             };
@@ -1743,7 +1758,6 @@ bool parseStepWeb(std::span<const u8> bytes,
             std::sort(orderedVerts.begin(), orderedVerts.end(), [&](u32 i, u32 j) { return vPos[i].x < vPos[j].x; });
 
             std::unordered_map<u32, std::vector<RawEdgeRef>> replacements;
-            u64 candidates = 0;
             std::vector<u32> activeEdgeList(activeEdges.begin(), activeEdges.end());
             std::sort(activeEdgeList.begin(), activeEdgeList.end());
             for (u32 eid : activeEdgeList) {
@@ -1774,7 +1788,6 @@ bool parseStepWeb(std::span<const u8> bytes,
                     if (vid == ea || vid == eb) continue;
                     const Vec3d& vp = vPos[vid];
                     if (vp.x < lo.x || vp.x > hi.x || vp.y < lo.y || vp.y > hi.y || vp.z < lo.z || vp.z > hi.z) continue;
-                    if (++candidates > 2000000ull) return ev.fail("shared boundary search limit");
                     const Vec3d P = ev.fromMm(vp);
                     f64 t = 0.0;
                     if (!ev.closestOnRange([&](f64 u, Vec3d& q) { return meta.evaluate(u, q); }, tMin, tMax, P, t)) return false;
@@ -1867,7 +1880,6 @@ bool parseStepWeb(std::span<const u8> bytes,
                 cage.sequences.push_back(std::move(seq));
             }
 
-            if (cells.size() > 100000u || cage.segments.size() > 200000u) return ev.fail("patch limit");
 
             std::vector<f32> positions;
             std::vector<u32> indices;
@@ -1965,10 +1977,10 @@ bool parseStepWeb(std::span<const u8> bytes,
                 }
 
                 for (u32 idx : raw.indices) indices.push_back(vmap[idx]);
-                if (indices.size() > 6000000u) return ev.fail("polygon tessellation limit");
+                if (indices.size() > UINT32_MAX) return ev.fail("triangle index overflow");
             }
 
-            if (out.parts.size() >= 50000u) return ev.fail("part limit");
+            if (out.parts.size() >= UINT32_MAX) return ev.fail("part index overflow");
             std::string partName;
             if (!a->empty() && (*a)[0].kind == StepVal::Kind::Str && !(*a)[0].str.empty()) {
                 partName = (*a)[0].str;

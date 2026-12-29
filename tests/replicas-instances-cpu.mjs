@@ -15,11 +15,11 @@ export async function instanceSplineCPUChecks(){
   const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
   const frameWasm=await loadActualBrowserFrameWasmCore();
   const lookup=Function(extractBetween(html,'function createFrameNodeLookup(', 'const frameLookupNode=')+';return createFrameNodeLookup;')()(()=>nodes);
-  const api=Function('globalThis','frameLookupNode','nodes','children','objectReference','supported','solids','generators','node',extractBetween(html,'function inputNode(','function addGenerator(')+';return {splineSources,dependencyValid,inputNode,generatorSources,consumesInput};')({frameWasm},lookup,nodes,children,objectReference,supported,new Set(['cube']),new Set(['extrude','sweep','lathe','spline_patch']),id=>nodes.find(n=>n.id===id));
+  const api=Function('globalThis','frameLookupNode','nodes','children','objectReference','supported','solids','generators','node',extractBetween(html,'function inputNode(','function addGenerator(')+';return {profileSources,dependencyValid,inputNode,generatorSources,consumesInput};')({frameWasm},lookup,nodes,children,objectReference,supported,new Set(['cube']),new Set(['extrude','sweep','lathe','spline_patch']),id=>nodes.find(n=>n.id===id));
   const add=(id,type,parent=null,object)=>{const n={id,nativeHash:'h'+id,name:id,type,parent,params:{object}};nodes.push(n);return n;};
   add('stock','group');
   const source=add('source','spline','stock'), copy=add('copy','instance',null,'hsource'), extrude=add('ex','extrude'), second=add('second','instance',null,'hcopy');
-  check('Direct spline, Instance and nested Instance retain one authored cage',()=>{assert.equal(api.splineSources(source)[0].node,source);assert.deepEqual(api.splineSources(copy).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['copy']]]);assert.deepEqual(api.splineSources(second).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['second','copy']]]);assert.equal(nodes.filter(n=>n.type==='spline').length,1);});
+  check('Direct spline, Instance and nested Instance retain one authored cage',()=>{assert.equal(api.profileSources([source],null,false)[0].node,source);assert.deepEqual(api.profileSources([copy],null,false).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['copy']]]);assert.deepEqual(api.profileSources([second],null,false).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['second','copy']]]);assert.equal(nodes.filter(n=>n.type==='spline').length,1);});
   check('Valid generator reparent is accepted without changing the source hierarchy',()=>{assert.ok(api.dependencyValid(new Map([['copy','ex']])));assert.equal(source.parent,'stock');});
   check('Direct self, chained Instance and generator-source cycles reject before mutation',()=>{assert.equal(api.dependencyValid(new Map(),new Map([['copy','hcopy']])),false);assert.equal(api.dependencyValid(new Map(),new Map([['copy','hsecond']])),false);assert.equal(api.dependencyValid(new Map([['copy','ex']]),new Map([['copy','hex']])),false);assert.equal(api.dependencyValid(new Map([['copy','stock']]),new Map([['copy','hstock']])),false);assert.equal(copy.parent,null);});
   check('A moved source must stay independent of its direct and nested Instances',()=>{
@@ -52,9 +52,18 @@ export async function instanceSplineCPUChecks(){
     nodes.splice(nodes.indexOf(direct),1);nodes.splice(nodes.indexOf(directSolid),1);});
   const patch=add('patch','spline_patch'),patchCage=add('patchCage','spline','patch'),patchSolid=add('patchSolid','cube','patch'),patchSolidCopy=add('patchSolidCopy','instance','patch','hpatchSolid');
   check('Patch consumes its cage while solid children and their Instances stay independent',()=>{assert.deepEqual(api.generatorSources(patch).map(r=>r.node.id),['patchCage']);assert.equal(api.consumesInput(patch,patchCage),true);assert.equal(api.consumesInput(patch,patchSolid),false);assert.equal(api.consumesInput(patch,patchSolidCopy,'hpatchSolid'),false);});
-  check('Other cage generator resolution is unchanged',()=>assert.deepEqual(api.splineSources(solid).map(r=>r.node.id),['solid']));
+  check('A deep Instance path reaches the original spline and rejects a real cycle',()=>{
+    let tip=source;
+    const old=nodes.length;
+    for(let i=0;i<320;i++)tip=add('link'+i,'instance',null,tip.nativeHash);
+    const [result]=api.profileSources([tip],null,false);
+    assert.equal(result.node,source);assert.equal(result.instances.length,320);
+    nodes[old].params.object=tip.nativeHash;
+    assert.throws(()=>api.profileSources([tip],null,false),/cycle/);
+    nodes.length=old;
+  });
   const mixedCopy=add('mixedCopy','instance',null,'hmixed');
-  check('Mixed group Instance filters each leaf without duplicating or losing occurrence frames',()=>assert.deepEqual(api.splineSources(mixedCopy,[],new Set(),true,null,true).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['profile',['mixedCopy']]]));
+  check('Mixed group Instance filters each leaf without duplicating or losing occurrence frames',()=>assert.deepEqual(api.profileSources([mixedCopy],null,true).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['profile',['mixedCopy']]]));
   const FM=Function('return ('+extractValue(html,'const FM=')+')')(),worlds=new Map(),pivots=new Map();
   const functions=extractBetween(html,'function splineOccurrenceFrame(','function instanceCreationFrame('),math=Function('FM','objectWorld','objectPivot','objectReference','objectRelativeFrame',functions+';return {splineOccurrenceFrame,splineOccurrencePivot};')(FM,h=>worlds.get(h)||FM.I(),h=>pivots.get(h)||FM.I(),objectReference,(from,to)=>FM.mul(FM.inv(worlds.get(to)||FM.I()),worlds.get(from)||FM.I())),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<1e-8),JSON.stringify({a:[...a],b:[...b]}));
   worlds.set('hsource',FM.translation([4800,200,30]));pivots.set('hsource',FM.translation([5,7,0]));worlds.set('hcopy',FM.translation([120,230,340]));worlds.set('hex',FM.translation([-10,20,30]));
@@ -194,7 +203,7 @@ export async function clonerCopyRollbackCPUChecks() {
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     const html=readFileSync(process.argv.slice(2).find(a=>!a.startsWith('--'))||'index.html','utf8');
-const scope=['retainBorrowed','meshRenderGroups','connectedSeedGroup','syncReplicas'].map(name=>extractFunction(html,name)).join('\n')+'\n'+extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(');
+const scope=['retainBorrowed','meshRenderGroups','connectedSeedGroup','ensureReplicaFlags','setFaceBase','syncReplicas'].map(name=>extractFunction(html,name)).join('\n')+'\n'+extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(');
 const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
 const harness=new Function('env','FrameWasmCore',`
  const {scene,nodes,track,FM}=env, noop=()=>{},pipeline={getBindGroupLayout:noop},
@@ -209,6 +218,7 @@ const harness=new Function('env','FrameWasmCore',`
   byId=new Map(nodes.map(n=>[n.id,n])),node=id=>byId.get(id),
   objectWorld=FM.I,objectRelativeFrame=FM.I,objectPivot=FM.I,meshLocalMatrix=m=>m?.localOrigin?[1,0,0,0,0,1,0,0,0,0,1,0,...m.localOrigin,1]:null,
   classifiedSurfaceWire=()=>false,replicaResources=()=>[],syncPoseWorld=()=>false,deferHoverMaps=noop,draw=noop,
+  allocateDrawBinding=(r,m)=>meshAllocator(r,m)('triangle ID base'),
   meshAllocator=(r,m)=>(label)=>{
    if(label==='triangle ID base'&&m.hashId===env.failOwner){
     if(++track.attempts===env.failAt)throw new RangeError('Injected out of memory allocating native occurrence');
@@ -229,20 +239,20 @@ const FM={I,inv:()=>I(),mul:(a,b)=>{const r=I();for(let k=12;k<15;k++)r[k]=a[k]+
 const root=(name,type,parent=null,params={})=>({id:name,nativeHash:name,type,parent,visible:true,enabled:true,params});
 const matrix=(count,spacing=12)=>({type:'matrix','count x':count,'count y':1,'count z':1,'spacing x':spacing,'spacing y':0,'spacing z':0});
 const A=root('A','cloner',null,matrix(2)),B=root('B','cloner',null,matrix(2)),a=root('a','mesh','A'),b=root('b','mesh','B');
-const source=hash=>({hashId:hash,triangleCount:4,count:12,vertexCount:4,normalCount:4,buffers:[],connected:{},boundsMin:[0,0,0],boundsMax:[1,1,1],version:0,indices:{},positions:{},normals:{},renderIndices:{},edgeCounts:[6]});
+const source=hash=>({hashId:hash,triangleCount:4,count:12,vertexCount:4,normalCount:4,buffers:[],replicaFlags:{size:16},connected:{workspace:{range:{label:"connected face range"}}},boundsMin:[0,0,0],boundsMax:[1,1,1],version:0,indices:{},positions:{},normals:{},renderIndices:{},edgeCounts:[6]});
 const scene={meshes:[source('a'),source('b')]},track={attempts:0,disposed:[],released:[],writes:[]},
  env={scene,nodes:[A,B,a,b],track,FM,failOwner:null,failAt:Infinity},api=harness(env,await loadActualBrowserFrameWasmCore());
 const outputs=name=>scene.meshes.filter(m=>m.hashId===name);
 api.syncReplicas();
 const oldA=outputs('A'),oldB=outputs('B'),oldPose=oldA.map(m=>m.replicaMatrix.slice()),oldFace=oldA.map(m=>m.faceBase);
 assert.equal(oldA.length,2);assert.equal(oldB.length,2);
-assert.ok([...oldA,...oldB].every(m=>m.connected.range===null),'Display does not allocate per-occurrence traversal ranges');
-const last=oldB[1], group=api.seed(last), range=last.connected.range;
-assert.equal(range.label,'instance face range');
+assert.ok([...oldA,...oldB].every(m=>m.connected.range===undefined),'Display does not allocate per-occurrence traversal ranges');
+const last=oldB[1], group=api.seed(last), range=last.connected.workspace.range;
+assert.equal(range.label,'connected face range');
 assert.equal(group[5],range);
 assert.deepEqual(track.writes.at(-1),[range,last.faceBase,last.triangleCount,0,0]);
 assert.equal(api.seed(last)[5],range);
-assert.ok([...oldA,oldB[0]].every(m=>m.connected.range===null));
+assert.ok([...oldA,oldB[0]].every(m=>m.connected.range===undefined));
 A.params=matrix(4,24);env.failOwner='A';env.failAt=2;api.syncReplicas(new Set(['A']));
 assert.match(A.splineError,/Injected out of memory/);assert.equal(track.attempts,2);
 assert.deepEqual(outputs('A'),oldA);assert.equal(outputs('A')[0],oldA[0]);

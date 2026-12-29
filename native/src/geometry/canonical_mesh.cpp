@@ -1,6 +1,6 @@
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/retopology.hpp"
-#include "geometry/triangle_rings.hpp"
+#include "geometry/mesh_incidence.hpp"
 
 #include <algorithm>
 #include <array>
@@ -120,7 +120,6 @@ u32 appendMeshlets(MeshletizedMesh& out, const CanonicalMesh& mesh,
                    std::span<const u32> indices, bool exact) {
     const u32 count = static_cast<u32>(indices.size() / 3);
     const u32 first = static_cast<u32>(out.meshlets.size());
-    const bool materials = exact && !mesh.materialPalette.empty() && mesh.triMaterialIds.size() == count;
     const bool edges = exact && mesh.triEdgeFlags.size() == count;
     const bool curvature = exact && mesh.triCurvatureMask.size() == count;
     if (exact) {
@@ -164,7 +163,6 @@ u32 appendMeshlets(MeshletizedMesh& out, const CanonicalMesh& mesh,
                 word |= static_cast<u32>(id) << (8 * k);
             }
             if (exact) out.meshletTriToCanonTri.push_back(t);
-            if (materials) word |= std::min<u32>(mesh.triMaterialIds[t], 255) << 24;
             if (edges) {
                 const u8 flags = mesh.triEdgeFlags[t];
                 word |= kTriHasEdgeMaskBit;
@@ -186,6 +184,20 @@ u32 appendMeshlets(MeshletizedMesh& out, const CanonicalMesh& mesh,
 }
 
 } // namespace
+
+std::vector<std::vector<u32>> CanonicalMesh::facesByMaterial() const {
+    std::vector<std::vector<u32>> groups(materialPalette.size());
+    triMaterialIds.visit([&](const auto& ids) {
+        std::vector<u32> counts(groups.size());
+        for (u32 slot : ids) if (slot && slot <= counts.size()) ++counts[slot - 1];
+        for (size_t i = 0; i < counts.size(); ++i) groups[i].reserve(counts[i]);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const u32 slot = ids[i];
+            if (slot && slot <= groups.size()) groups[slot - 1].push_back(static_cast<u32>(i));
+        }
+    });
+    return groups;
+}
 
 void CanonicalMesh::recomputeBounds() {
     bounds = Aabb3f{};
@@ -269,6 +281,7 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
                                std::span<const u32> hardEdgePairs,
                                bool preserveRows = false,
                                std::vector<u32>* splitSources = nullptr) {
+    if (!useHardEdgePairs) mesh.patchHardEdges.reset();
     auto& positions       = mesh.positions;
     auto& normals         = mesh.normals;
     auto& uvs             = mesh.uvs;
@@ -304,81 +317,14 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     // Round only the compared cosines to the shader's precision and keep ties smooth.
     const f32 threshold = polygonCreaseCos(mesh.creaseAngleDeg);
 
-    // 1. Group exact coincident Float32 3D positions into logical vertex coordinates (exact index.html parity)
-    //    so UV-seam / crease aliases share smooth groups across manifold edges without ever welding distinct
-    //    micro-scale or Boolean seam vertices into non-manifold edges.
-    struct ExactPosKey {
-        u32 x, y, z;
-        bool operator==(const ExactPosKey&) const = default;
-    };
-    struct ExactPosHash {
-        size_t operator()(const ExactPosKey& k) const noexcept {
-            u64 h = 14695981039346656037ull;
-            auto mix = [&](u64 v) { h ^= v; h *= 1099511628211ull; };
-            mix(static_cast<u64>(k.x));
-            mix(static_cast<u64>(k.y));
-            mix(static_cast<u64>(k.z));
-            return static_cast<size_t>(h);
-        }
-    };
-    std::vector<u32> coords(origVCount, 0u);
-    {
-        std::unordered_map<ExactPosKey, u32, ExactPosHash> coordMap;
-        coordMap.reserve(origVCount * 2u);
-        auto normBits = [](f32 c) noexcept -> u32 {
-            if (!std::isfinite(c)) return 0u;
-            return std::bit_cast<u32>(c == 0.0f ? 0.0f : c);
-        };
-        for (size_t v = 0; v < origVCount; ++v) {
-            const Vec3f& p = positions[v];
-            const ExactPosKey key{normBits(p.x), normBits(p.y), normBits(p.z)};
-            auto [it, inserted] = coordMap.emplace(key, static_cast<u32>(coordMap.size()));
-            coords[v] = it->second;
-        }
-    }
-
-    std::unordered_set<u64> hardEdgeSet;
-    if (useHardEdgePairs && hardEdgePairs.size() >= 2u) {
-        hardEdgeSet.reserve(hardEdgePairs.size());
-        for (size_t i = 0; i + 1u < hardEdgePairs.size(); i += 2u) {
-            const u32 va = hardEdgePairs[i];
-            const u32 vb = hardEdgePairs[i + 1u];
-            if (va >= origVCount || vb >= origVCount) continue;
-            const u32 ca = coords[va];
-            const u32 cb = coords[vb];
-            if (ca == cb) continue;
-            const u32 lo = std::min(ca, cb);
-            const u32 hi = std::max(ca, cb);
-            hardEdgeSet.insert((static_cast<u64>(lo) << 32u) | static_cast<u64>(hi));
-        }
-    }
-
-    // 2. Shared-edge Union-Find over triangle corners (exact index.html polygonCreaseData algorithm).
-    //    Adjacent faces across a shared edge with dihedral angle <= creaseAngleDeg join their endpoint
-    //    corners, keeping curved multi-triangle fans smooth even when total fan span > creaseAngleDeg,
-    //    while any edge strictly above creaseAngleDeg remains a crisp hard crease.
+    using geometry::nextCorner;
+    using geometry::prevCorner;
+    auto coords = geometry::positionRows(positions);
+    const auto hard = geometry::hardEdgeSet(coords, hardEdgePairs);
+    auto vertex = [&](u32 c) { return coords[indices[c]]; };
     std::vector<Vec3d> faceAreaD(triCount, Vec3d{0.0, 0.0, 0.0});
     std::vector<Vec3d> faceUnitND(triCount, Vec3d{0.0, 1.0, 0.0});
     std::vector<u8>    faceValid(triCount, 0u);
-
-    std::vector<u32> parent(cornerCount);
-    for (size_t i = 0; i < cornerCount; ++i) parent[i] = static_cast<u32>(i);
-    auto ufRoot = [&](u32 x) -> u32 {
-        while (parent[x] != x) {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        return x;
-    };
-    auto ufJoin = [&](u32 a, u32 b) {
-        a = ufRoot(a);
-        b = ufRoot(b);
-        if (a != b) parent[b] = a;
-    };
-
-    std::vector<u32> nextEdge(cornerCount, kInvalidU32);
-    std::unordered_map<u64, u32> edgeHeads;
-    edgeHeads.reserve(cornerCount);
 
     for (size_t f = 0; f < triCount; ++f) {
         const size_t at = f * 3u;
@@ -395,59 +341,63 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
         faceAreaD[f]  = fnD;
         faceUnitND[f] = fnD * (1.0 / lenD);
         faceValid[f]  = 1u;
+    }
 
-        for (u32 k = 0; k < 3u; ++k) {
-            const u32 ci = static_cast<u32>(at + k);
-            const u32 cj = static_cast<u32>(at + ((k + 1u) % 3u));
-            const u32 ca = coords[indices[ci]];
-            const u32 cb = coords[indices[cj]];
-            if (ca == cb) continue;
-            const u32 lo = std::min(ca, cb);
-            const u32 hi = std::max(ca, cb);
-            const u64 eKey = (static_cast<u64>(lo) << 32u) | static_cast<u64>(hi);
-            auto it = edgeHeads.find(eKey);
-            const u32 head = (it != edgeHeads.end()) ? it->second : kInvalidU32;
-            for (u32 e = head; e != kInvalidU32; e = nextEdge[e]) {
-                const size_t other = e / 3u;
-                if (useHardEdgePairs) {
-                    if (hardEdgeSet.contains(eKey)) continue;
-                } else {
-                    if (static_cast<f32>(dot(faceUnitND[f], faceUnitND[other])) < threshold) continue;
-                }
-                const u32 end = static_cast<u32>(other * 3u + ((e % 3u + 1u) % 3u));
-                if (coords[indices[e]] == ca) {
-                    ufJoin(ci, e);
-                    ufJoin(cj, end);
-                } else {
-                    ufJoin(ci, end);
-                    ufJoin(cj, e);
+    std::vector<u32> parent(cornerCount, kInvalidU32);
+    std::vector<Vec3f> fanNormal(cornerCount);
+    {
+        auto mate = geometry::edgeMates(std::span{indices}.first(cornerCount), coords, faceValid);
+        for (u32 c = 0; c < cornerCount; ++c) {
+            const u32 m = mate[c];
+            if (m >= cornerCount || m < c) continue;
+            const bool crease = useHardEdgePairs
+                ? hard.contains(geometry::edgeKey(vertex(c), vertex(nextCorner(c))))
+                : static_cast<f32>(geometry::dihedralCos(faceUnitND[c / 3], faceUnitND[m / 3],
+                                                        vertex(c) == vertex(m))) < threshold;
+            if (crease) mate[c] = mate[m] = geometry::omitted;
+        }
+
+        // Walk each fan in both directions, transporting winding just as in
+        // smoothWGSL. A reversed face needs the opposite alias for shading.
+        for (u32 root = 0; root < cornerCount; ++root) {
+            if (parent[root] != kInvalidU32) continue;
+            parent[root] = root;
+            if (!faceValid[root / 3]) continue;
+            Vec3d sum = faceAreaD[root / 3];
+            u32 opposite = kInvalidU32;
+            for (u32 edge : {root, prevCorner(root)}) {
+                bool flip = false;
+                while (mate[edge] < cornerCount) {
+                    const u32 m = mate[edge];
+                    const bool starts = vertex(m) == vertex(root);
+                    const u32 current = starts ? m : nextCorner(m);
+                    if (parent[current] != kInvalidU32) break;
+                    flip ^= vertex(edge) == vertex(m);
+                    if (flip && opposite == kInvalidU32) opposite = current;
+                    parent[current] = flip ? opposite : root;
+                    const auto area = faceAreaD[current / 3];
+                    sum = flip ? sum - area : sum + area;
+                    edge = starts ? prevCorner(m) : current;
                 }
             }
-            nextEdge[ci] = head;
-            edgeHeads[eKey] = ci;
+            const f64 len = length(sum);
+            if (len > 1e-24) {
+                fanNormal[root] = (sum * (1.0 / len)).toFloat();
+                if (opposite != kInvalidU32) fanNormal[opposite] = fanNormal[root] * -1.f;
+            }
         }
     }
-    edgeHeads.clear();
-
-    // 3. Accumulate area-weighted face normals per connected smooth component
-    std::vector<Vec3d> compSum(cornerCount, Vec3d{0.0, 0.0, 0.0});
-    for (size_t f = 0; f < triCount; ++f) {
-        if (!faceValid[f]) continue;
-        const size_t at = f * 3u;
-        for (u32 k = 0; k < 3u; ++k) {
-            const u32 r = ufRoot(static_cast<u32>(at + k));
-            parent[at + k] = r;
-            compSum[r] = compSum[r] + faceAreaD[f];
-        }
-    }
-
     auto smoothNormal = [&](u32 comp, size_t face) {
-        const Vec3d& sum = compSum[comp];
-        const f64 len = length(sum);
-        return len > 1e-24 ? (sum * (1.0 / len)).toFloat()
-                          : (faceValid[face] ? faceUnitND[face].toFloat() : Vec3f{0.f, 1.f, 0.f});
+        const auto n = fanNormal[comp];
+        return dot(n, n) > 0 ? n : faceUnitND[face].toFloat();
     };
 
+    if (preserveRows && useHardEdgePairs) {
+        normals.assign(origVCount, Vec3f{0.f, 1.f, 0.f});
+        for (size_t c = 0; c < cornerCount; ++c)
+            if (faceValid[c / 3]) normals[indices[c]] = smoothNormal(parent[c], c / 3);
+        return;
+    }
     if (preserveRows) {
         // Coincident rows may share a smooth normal, never an authored ID.
         // Reuse the coordinate map for the first fan. Only extra rows need
@@ -502,7 +452,7 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
         return;
     }
 
-    // 4. Emit deduplicated shading aliases keyed by (smoothComponent, UV, edgeFlag)
+    // Emit deduplicated shading aliases keyed by (smoothComponent, UV, edgeFlag)
     std::vector<Vec3f> newPos;
     std::vector<Vec3f> newNorm;
     std::vector<Vec2f> newUv;
@@ -616,6 +566,7 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
         if (useCornerUvs) mesh.hasAuthoredUv = true;
     }
     if (keepEdgeFlg) vertexEdgeFlags = std::move(newEdgeFlags);
+    if (useHardEdgePairs) mesh.patchHardEdges = geometry::remapHardEdges(hardEdgePairs, indices, newIdx);
     indices = std::move(newIdx);
 }
 
@@ -634,6 +585,10 @@ void CanonicalMesh::setPolygonCreaseAngle(f64 degrees) {
 
 void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
     computeShadingNormalsImpl(*this, std::as_bytes(cornerUvs), false, {});
+}
+
+void CanonicalMesh::computePatchAliasNormals(std::span<const u32> hardEdgePairs) {
+    computeShadingNormalsImpl(*this, {}, true, hardEdgePairs, true);
 }
 
 void CanonicalMesh::computePatchHardNormals(std::span<const u32> hardEdgePairs, std::span<const Vec2f> cornerUvs) {
@@ -656,7 +611,7 @@ void computeCanonicalMeshTopoHashes(const CanonicalMesh& mesh, u64& outIndicesHa
     mix(mesh.triEdgeFlags.size());
     for (u8 ef : mesh.triEdgeFlags) mix(ef);
     mix(mesh.triMaterialIds.size());
-    for (u16 mid : mesh.triMaterialIds) mix(mid);
+    mesh.triMaterialIds.visit([&](const auto& ids) { for (u32 mid : ids) mix(mid); });
     mix(mesh.triCurvatureMask.size());
     for (u8 cm : mesh.triCurvatureMask) mix(cm);
     mix(mesh.materialPalette.size());
@@ -820,6 +775,33 @@ bool updateMeshletVerticesAndBoundsInPlace(const CanonicalMesh& mesh,
     return true;
 }
 
+bool MeshletizedMesh::syncMaterialTable(const CanonicalMesh& mesh) {
+    bool changed = materialTable.size() != mesh.materialPalette.size();
+    if (!changed && materialTable.empty()) return false;
+    materialTable = mesh.materialPalette;
+    // Raster and DXR enumerate LOD0 triangles in the same meshlet order.
+    const bool wide = materialTable.size() > UINT16_MAX;
+    mesh.triMaterialIds.visit([&](const auto& ids) {
+        const bool masked = !materialTable.empty() && ids.size() == totalTriangles;
+        // A mask edit (or Undo) can paint a different face with the same palette.
+        for (size_t i = 0; !changed && i < meshletTriToCanonTri.size(); ++i) {
+            u32 old = meshletTriangles[i] >> 24;
+            if (wide) old = materialHigh[i];
+            else if (!materialHigh.empty()) old |= ((materialHigh[i / 4] >> ((i % 4) * 8)) & 255u) << 8;
+            changed = old != (masked ? ids[meshletTriToCanonTri[i]] : 0u);
+        }
+        if (!changed) return;
+        materialHigh.assign(wide ? totalTriangles : materialTable.size() > UINT8_MAX ? (size_t(totalTriangles) + 3) / 4 : 0, 0);
+        for (size_t i = 0; i < meshletTriToCanonTri.size(); ++i) {
+            const u32 slot = masked ? ids[meshletTriToCanonTri[i]] : 0;
+            meshletTriangles[i] = (meshletTriangles[i] & 0xffffffu) | (slot << 24);
+            if (wide) materialHigh[i] = slot;
+            else if (!materialHigh.empty()) materialHigh[i / 4] |= (slot >> 8) << ((i % 4) * 8);
+        }
+    });
+    return changed;
+}
+
 MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     MeshletizedMesh out{};
     const size_t vCount = mesh.positions.size();
@@ -838,7 +820,6 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     out.uvProjectionMatrix    = mesh.uvProjectionMatrix;
     out.hasCurvatureMask      = (mesh.triCurvatureMask.size() == triCount);
     out.hasSoftWeights   = (mesh.vertexSoftWeights.size() == vCount);
-    out.materialTable    = mesh.materialPalette;
 
     // Topology & triangle-metadata hashes for fast deformation check.
     computeCanonicalMeshTopoHashes(mesh, out.indicesHash, out.triMetaHash);
@@ -864,6 +845,8 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     }
 
     out.lod0MeshletCount = appendMeshlets(out, mesh, mesh.indices, true);
+
+    out.syncMaterialTable(mesh);
 
     // The sub-10px Solid proxy borrows the source vertex buffer. Keep exact
     // geometry when it cannot be reduced safely to at most two groups.

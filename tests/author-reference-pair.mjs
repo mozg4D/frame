@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {checkAuthor, guid, history, replace, save} from './document-author-checks.mjs';
 
 const escaped = 'param:"Ω"\\📐';
-const boundary = 'param:' + 'x'.repeat(120) + '📐';
+const longField = 'param:' + 'x'.repeat(4097) + '📐';
 
 function fixture(owner, revision = 0) {
   const id = guid(7), unresolved = {kind: 'record', owner: 'scene', id, unresolved: true};
@@ -13,7 +13,7 @@ function fixture(owner, revision = 0) {
     {kind: 'field', owner, field: revision ? 'visible' : 'name'},
     {kind: 'record', owner: 'scene', id},
     {...unresolved},
-    {kind: 'field', owner, field: boundary},
+    {kind: 'field', owner, field: longField},
     {...unresolved},
     {kind: 'field', owner, field: escaped},
     {kind: 'record', owner, id},
@@ -53,7 +53,7 @@ async function reopen(call, file, owner, label) {
   };
   assert.deepEqual(await depths(), [0, 1], label);
   for (const bad of [
-    {kind: 'field', owner, field: boundary + 'x'},
+    {kind: 'field', owner, field: ''},
     {kind: 'object', owner, unresolved: false}
   ]) {
     const {records} = fixture(owner, 1);

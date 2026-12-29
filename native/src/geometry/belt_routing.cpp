@@ -9,15 +9,25 @@ namespace frame::belt_routing {
 
 namespace {
 
-constexpr f64 kEps = 1e-10;
+f64 norm(const Vec3d& v) {
+    return std::hypot(v.x, v.y, v.z);
+}
+
+Vec3d unit(const Vec3d& v, f64 len) {
+    return {v.x / len, v.y / len, v.z / len};
+}
+
+f64 twistRadians(f64 degrees) {
+    return std::remainder(degrees, 360.0) * (kPiD / 180.0);
+}
 
 inline bool isFiniteVec3(const Vec3d& v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
 Vec3d safeNormalize(const Vec3d& v, const Vec3d& fallback) {
-    const f64 len = length(v);
-    return len > 1e-12 ? (v * (1.0 / len)) : fallback;
+    const f64 len = norm(v);
+    return len > 0.0 && std::isfinite(len) ? unit(v, len) : fallback;
 }
 
 Vec3d anyPerp(const Vec3d& n) {
@@ -37,12 +47,12 @@ bool pointToCircleTangent(const Vec3d& p0, const Vec3d& c, const Vec3d& n, f64 r
                           Vec3d& outRadial, Vec3d& outPoint, std::string& err) {
     const Vec3d d = c - p0;
     const Vec3d dxy = d - n * dot(d, n);
-    const f64 L = length(dxy);
-    if (L <= r + 1e-9) {
+    const f64 L = norm(dxy);
+    if (!std::isfinite(L) || L <= r) {
         err = "Start attachment lies inside or on the first roller pitch circle";
         return false;
     }
-    const Vec3d u = dxy * (1.0 / L);
+    const Vec3d u = unit(dxy, L);
     const Vec3d v = cross(n, u);
     const f64 cosPhi = std::clamp(-r / L, -1.0, 1.0);
     const f64 sinMag = std::sqrt(std::max(0.0, 1.0 - cosPhi * cosPhi));
@@ -57,12 +67,12 @@ bool circleToPointTangent(const Vec3d& c, const Vec3d& n, f64 r, i32 wrapSign, c
                           Vec3d& outRadial, Vec3d& outPoint, std::string& err) {
     const Vec3d d = p1 - c;
     const Vec3d dxy = d - n * dot(d, n);
-    const f64 L = length(dxy);
-    if (L <= r + 1e-9) {
+    const f64 L = norm(dxy);
+    if (!std::isfinite(L) || L <= r) {
         err = "End attachment lies inside or on the last roller pitch circle";
         return false;
     }
-    const Vec3d u = dxy * (1.0 / L);
+    const Vec3d u = unit(dxy, L);
     const Vec3d v = cross(n, u);
     const f64 cosPhi = std::clamp(r / L, -1.0, 1.0);
     const f64 sinMag = std::sqrt(std::max(0.0, 1.0 - cosPhi * cosPhi));
@@ -85,13 +95,13 @@ bool circleToCircleTangent(const Vec3d& cA, const Vec3d& nA, f64 rA, i32 sA,
         outCrossed = (sA != sBRel);
         const Vec3d d = cB - cA;
         const Vec3d dxy = d - nA * dot(d, nA);
-        const f64 L = length(dxy);
+        const f64 L = norm(dxy);
         const f64 rDelta = rA - static_cast<f64>(sA * sBRel) * rB;
-        if (L <= std::abs(rDelta) + 1e-9) {
+        if (!std::isfinite(L) || L <= std::abs(rDelta)) {
             err = "Adjacent rollers overlap or are concentric in belt plane; common tangent does not exist";
             return false;
         }
-        const Vec3d u = dxy * (1.0 / L);
+        const Vec3d u = unit(dxy, L);
         const Vec3d v = cross(nA, u);
         const f64 cosPhi = std::clamp(rDelta / L, -1.0, 1.0);
         const f64 sinMag = std::sqrt(std::max(0.0, 1.0 - cosPhi * cosPhi));
@@ -140,9 +150,9 @@ bool circleToCircleTangent(const Vec3d& cA, const Vec3d& nA, f64 rA, i32 sA,
         }
         if (!ok) continue;
         const Vec3d span = pB - pA;
-        const f64 spanLen = length(span);
-        if (!(spanLen > 1e-9)) continue;
-        const Vec3d dir = span * (1.0 / spanLen);
+        const f64 spanLen = norm(span);
+        if (!(spanLen > 0.0) || !std::isfinite(spanLen)) continue;
+        const Vec3d dir = unit(span, spanLen);
         if (std::abs(dot(dir, radA)) <= 1e-5 && std::abs(dot(dir, radB)) <= 1e-5) {
             outRadA = radA;
             outPtA  = pA;
@@ -187,6 +197,12 @@ i32 inferBaseWindingSign(const BeltRouteInput& input,
     }
 
     // Vote from geometric signed turn angles at each roller center along the ordered path.
+    f64 scale = 0.0;
+    auto include = [&](Vec3d v) { scale = std::max({scale, std::abs(v.x), std::abs(v.y), std::abs(v.z)}); };
+    for (const auto& r : input.rollers) include(r.center);
+    if (input.hasStartAttachment) include(input.startAttachment);
+    if (input.hasEndAttachment) include(input.endAttachment);
+    if (scale == 0.0) return 1;
     f64 score = 0.0;
     for (size_t i = 0; i < n; ++i) {
         Vec3d prevPt{};
@@ -218,7 +234,7 @@ i32 inferBaseWindingSign(const BeltRouteInput& input,
         if (!hasPrev || !hasNext) continue;
         const Vec3d vIn  = input.rollers[i].center - prevPt;
         const Vec3d vOut = nextPt - input.rollers[i].center;
-        const f64 turn = dot(axes[i], cross(vIn, vOut));
+        const f64 turn = dot(axes[i], cross(unit(vIn, scale), unit(vOut, scale)));
         const i32 axisFlip  = (dot(axes[i], refAxis) >= 0.0) ? 1 : -1;
         const i32 sideFlip  = (input.rollers[i].side == BeltSide::Tooth) ? 1 : -1;
         const i32 twistFlip = oddHalfTwists[i] ? -1 : 1;
@@ -236,12 +252,13 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
     res.section = input.section;
 
     if (!std::isfinite(input.initialTwistDeg) ||
-        !std::isfinite(input.section.width) ||
-        !std::isfinite(input.section.backingOffset) ||
-        !std::isfinite(input.section.tipOffset) ||
+        !(input.approxAngleDeg > 0.0 && input.approxAngleDeg <= 180.0) ||
+        !std::isfinite(input.section.width) || input.section.width <= 0.0 ||
+        !std::isfinite(input.section.backingOffset) || input.section.backingOffset < 0.0 ||
+        !std::isfinite(input.section.tipOffset) || input.section.tipOffset < 0.0 ||
         (input.hasStartAttachment && !isFiniteVec3(input.startAttachment)) ||
         (input.hasEndAttachment && !isFiniteVec3(input.endAttachment))) {
-        res.error = "Belt route inputs must be finite";
+        res.error = "Belt route requires finite inputs, positive width and angle, and non-negative offsets";
         return res;
     }
 
@@ -249,9 +266,9 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
     if (n == 0u) {
         if (!input.closed && input.hasStartAttachment && input.hasEndAttachment) {
             const Vec3d d = input.endAttachment - input.startAttachment;
-            const f64 len = length(d);
-            if (len <= kEps) {
-                res.error = "Start and end attachments coincide";
+            const f64 len = norm(d);
+            if (!std::isfinite(len) || len == 0.0) {
+                res.error = "Belt attachments require a finite, non-zero separation";
                 return res;
             }
             BeltSpanResult sp{};
@@ -259,14 +276,14 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
             sp.toId = "end";
             sp.startPoint = input.startAttachment;
             sp.endPoint = input.endAttachment;
-            sp.direction = d * (1.0 / len);
+            sp.direction = unit(d, len);
             sp.lengthMm = len;
             sp.twistDeg = input.initialTwistDeg;
             const Vec3d prefW = (std::abs(sp.direction.y) < 0.9) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0};
             sp.startWidthDir = safeNormalize(prefW - sp.direction * dot(prefW, sp.direction), anyPerp(sp.direction));
-            sp.endWidthDir = rotateAroundAxis(sp.startWidthDir, sp.direction, sp.twistDeg * kPiD / 180.0);
+            sp.endWidthDir = rotateAroundAxis(sp.startWidthDir, sp.direction, twistRadians(sp.twistDeg));
             sp.startToothDir = safeNormalize(cross(sp.startWidthDir, sp.direction), anyPerp(sp.direction));
-            sp.endToothDir = rotateAroundAxis(sp.startToothDir, sp.direction, sp.twistDeg * kPiD / 180.0);
+            sp.endToothDir = rotateAroundAxis(sp.startToothDir, sp.direction, twistRadians(sp.twistDeg));
             res.spans.push_back(sp);
             res.totalSpanMm = len;
             res.pitchLengthMm = len;
@@ -283,22 +300,20 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
 
     std::vector<Vec3d> axes(n);
     std::vector<bool> oddHalfTwists(n, false);
-    f64 twistAccum = input.initialTwistDeg;
+    f64 twistAccum = std::remainder(input.initialTwistDeg, 360.0);
     for (size_t i = 0; i < n; ++i) {
-        if (!isFiniteVec3(input.rollers[i].center) ||
-            !isFiniteVec3(input.rollers[i].axis) ||
-            !(length(input.rollers[i].axis) > 1e-12) ||
+        const f64 axisLength = norm(input.rollers[i].axis);
+        if (!isFiniteVec3(input.rollers[i].center) || !(axisLength > 0.0) || !std::isfinite(axisLength) ||
             !std::isfinite(input.rollers[i].pitchRadius) ||
             !(input.rollers[i].pitchRadius > 0.0) ||
             !std::isfinite(input.rollers[i].twistAfterDeg)) {
             res.error = "Roller parameters must be finite with positive pitchRadius and non-zero axis";
             return res;
         }
-        axes[i] = safeNormalize(input.rollers[i].axis, Vec3d{0.0, 1.0, 0.0});
+        axes[i] = unit(input.rollers[i].axis, axisLength);
         // Only true half-twists (~±180 deg mod 360) invert the belt side; a 90 deg quarter-twist does not.
-        const f64 remDeg = std::abs(std::remainder(twistAccum, 360.0));
-        oddHalfTwists[i] = (remDeg > 135.0);
-        twistAccum += input.rollers[i].twistAfterDeg;
+        oddHalfTwists[i] = std::abs(twistAccum) > 135.0;
+        twistAccum = std::remainder(twistAccum + std::remainder(input.rollers[i].twistAfterDeg, 360.0), 360.0);
     }
 
     const i32 baseSign = inferBaseWindingSign(input, axes, oddHalfTwists);
@@ -325,7 +340,7 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
 
     auto fillSpanFrame = [&](BeltSpanResult& sp, const Vec3d& wStart, const Vec3d& tStart, f64 twistDeg) {
         const Vec3d d = sp.endPoint - sp.startPoint;
-        sp.lengthMm = length(d);
+        sp.lengthMm = norm(d);
         sp.direction = safeNormalize(d, Vec3d{1.0, 0.0, 0.0});
         sp.twistDeg = twistDeg;
         Vec3d w0 = safeNormalize(wStart - sp.direction * dot(wStart, sp.direction), anyPerp(sp.direction));
@@ -334,7 +349,7 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
         w0 = safeNormalize(w0 - n0 * dot(w0, n0), cross(sp.direction, n0));
         sp.startWidthDir = w0;
         sp.startToothDir = n0;
-        const f64 rad = twistDeg * (kPiD / 180.0);
+        const f64 rad = twistRadians(twistDeg);
         sp.endWidthDir = rotateAroundAxis(w0, sp.direction, rad);
         sp.endToothDir = rotateAroundAxis(n0, sp.direction, rad);
     };
@@ -355,7 +370,7 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
         sp.startPoint = input.startAttachment;
         sp.endPoint = pt0;
         const Vec3d toothAtR0 = (res.rollers[0].side == BeltSide::Tooth) ? (-rad0) : rad0;
-        const f64 rad = input.initialTwistDeg * (kPiD / 180.0);
+        const f64 rad = twistRadians(input.initialTwistDeg);
         const Vec3d dir = safeNormalize(pt0 - input.startAttachment, Vec3d{1.0, 0.0, 0.0});
         fillSpanFrame(sp, rotateAroundAxis(res.rollers[0].axis, dir, -rad),
                       rotateAroundAxis(toothAtR0, dir, -rad), input.initialTwistDeg);
@@ -437,6 +452,7 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
     res.totalArcMm = 0.0;
     res.totalWrapDeg = 0.0;
     for (auto& r : res.rollers) {
+        if (!isFiniteVec3(r.entryPoint) || !isFiniteVec3(r.exitPoint)) return {false, "Belt contact point overflow"};
         const f64 wrapRad = computeWrapRad(r.axis, r.wrapSign, r.entryRadial, r.exitRadial);
         r.wrapAngleDeg = wrapRad * (180.0 / kPiD);
         r.arcLengthMm  = r.pitchRadius * wrapRad;
@@ -450,16 +466,17 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
     }
 
     res.pitchLengthMm = res.totalSpanMm + res.totalArcMm;
+    if (!std::isfinite(res.pitchLengthMm)) return {false, "Belt pitch length overflow"};
     res.ok = true;
     return res;
 }
 
 bool buildBeltPitchSplineCage(const BeltRouteResult& route,
                               f64 approxAngleDeg,
-                              SplineCageData& outCage) {
-    outCage = SplineCageData{};
-    if (!route.ok) return false;
-    outCage.approxAngle = std::clamp(approxAngleDeg > 0.0 ? approxAngleDeg : 5.0, 1.0, 45.0);
+                              SplineCageData& output) {
+    SplineCageData outCage{};
+    if (!route.ok || !(approxAngleDeg > 0.0 && approxAngleDeg <= 180.0)) return false;
+    outCage.approxAngle = approxAngleDeg;
 
     u32 nextId = 1u;
     auto addVert = [&](const Vec3d& p) -> u32 {
@@ -493,13 +510,17 @@ bool buildBeltPitchSplineCage(const BeltRouteResult& route,
         bool   isArc = false;
         size_t idx   = 0;
     };
+    // Each wrap needs at most four quarter-circle cubics.
+    const u64 maxSpans = route.spans.size() + 4ull * route.rollers.size();
+    if (maxSpans >= kCageSpanCapacity) return false;
     std::vector<Piece> pieces;
+    pieces.reserve(route.spans.size() + route.rollers.size());
     size_t spanIdx = 0u;
     if (!route.closed && !route.spans.empty() && route.spans[0].fromId == "start") {
         pieces.push_back({false, spanIdx++});
     }
     for (size_t i = 0; i < route.rollers.size(); ++i) {
-        if (route.rollers[i].arcLengthMm > 1e-9) {
+        if (route.rollers[i].arcLengthMm > 0.0) {
             pieces.push_back({true, i});
         }
         if (spanIdx < route.spans.size()) {
@@ -517,7 +538,7 @@ bool buildBeltPitchSplineCage(const BeltRouteResult& route,
 
         if (!pc.isArc) {
             const auto& sp = route.spans[pc.idx];
-            if (sp.lengthMm <= 1e-9) continue;
+            if (sp.lengthMm <= 0.0) continue;
             if (curVert == kInvalidU32) {
                 curVert = addVert(sp.startPoint);
                 firstVert = curVert;
@@ -558,20 +579,21 @@ bool buildBeltPitchSplineCage(const BeltRouteResult& route,
     seq.first = firstVert;
     outCage.sequences.push_back(std::move(seq));
     outCage.nextId = nextId;
+    if (!isValidSplineCageGeometry(outCage)) return false;
+    output = std::move(outCage);
     return true;
 }
 
 bool buildBeltSurfaceCage(const BeltRouteResult& route,
                           f64 approxAngleDeg,
-                          SplineCageData& outCage) {
-    outCage = SplineCageData{};
-    if (!route.ok) return false;
-    outCage.approxAngle = std::clamp(approxAngleDeg > 0.0 ? approxAngleDeg : 5.0, 1.0, 45.0);
+                          SplineCageData& output) {
+    SplineCageData outCage{};
+    if (!route.ok || !(approxAngleDeg > 0.0 && approxAngleDeg <= 180.0)) return false;
+    outCage.approxAngle = approxAngleDeg;
 
-    const f64 halfW = std::max(0.1, route.section.width * 0.5);
-    const f64 backD = std::max(0.0, route.section.backingOffset);
-    const f64 tipD  = std::max(0.0, route.section.tipOffset);
-    if (backD + tipD <= 1e-6) return false;
+    const f64 halfW = route.section.width * 0.5;
+    const f64 backD = route.section.backingOffset, tipD = route.section.tipOffset;
+    if (!(halfW > 0.0 && backD + tipD > 0.0) || !std::isfinite(backD + tipD)) return false;
 
     // Sample cross-section rings along the route (smoothly splitting twisted spans and arcs).
     struct RingFrame {
@@ -579,10 +601,29 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
         Vec3d toothDir; // Points toward tooth tip (+tipD)
         Vec3d widthDir; // Points along +width/2
     };
+    // A ring carries four perimeter edges, four rails and four quad loops.
+    // Price all twist samples before casting, reserving, or emitting any cage.
+    auto spanSteps = [](f64 deg) {
+        return std::abs(deg) > 1e-3 ? std::max(3.0, std::ceil(std::abs(deg) / 30.0)) : 1.0;
+    };
+    auto wrapSteps = [](f64 deg) { return std::max(2.0, std::ceil(deg / 22.5)); };
+    size_t ringCount = 0;
+    auto plan = [&](f64 steps) {
+        if (!(steps + 1.0 <= kCageSpanCapacity / 8u - ringCount)) return false;
+        ringCount += static_cast<size_t>(steps) + 1u;
+        return true;
+    };
+    for (const auto& sp : route.spans)
+        if (sp.lengthMm > 0.0 && !plan(spanSteps(sp.twistDeg))) return false;
+    for (const auto& r : route.rollers)
+        if (r.wrapAngleDeg > 0.0 && !plan(wrapSteps(r.wrapAngleDeg))) return false;
     std::vector<RingFrame> rings;
+    rings.reserve(ringCount);
+    const f64 distanceTolerance = std::max(16 * std::numeric_limits<f64>::epsilon() * route.pitchLengthMm,
+                                           std::min(1e-6, route.pitchLengthMm * 1e-10));
 
     auto pushRing = [&](const Vec3d& p, const Vec3d& toothDir, const Vec3d& widthDir) {
-        if (!rings.empty() && length(p - rings.back().pos) <= 1e-6 &&
+        if (!rings.empty() && norm(p - rings.back().pos) <= distanceTolerance &&
             length(toothDir - rings.back().toothDir) <= 1e-5 &&
             length(widthDir - rings.back().widthDir) <= 1e-5) {
             return;
@@ -592,10 +633,8 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
 
     size_t spanIdx = 0u;
     auto emitSpanRings = [&](const BeltSpanResult& sp) {
-        if (sp.lengthMm <= 1e-9) return;
-        const u32 segs = (std::abs(sp.twistDeg) > 1e-3)
-            ? std::max<u32>(3u, static_cast<u32>(std::ceil(std::abs(sp.twistDeg) / 30.0)))
-            : 1u;
+        if (sp.lengthMm <= 0.0) return;
+        const u32 segs = static_cast<u32>(spanSteps(sp.twistDeg));
         const f64 totalRad = sp.twistDeg * (kPiD / 180.0);
         const Vec3d baseW = (!rings.empty() && dot(sp.startWidthDir, rings.back().widthDir) < 0.0)
             ? (-sp.startWidthDir)
@@ -615,7 +654,7 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
         const Vec3d wDir = (!rings.empty() && dot(r.axis, rings.back().widthDir) < 0.0)
             ? (-r.axis)
             : r.axis;
-        const u32 segs = std::max<u32>(2u, static_cast<u32>(std::ceil(r.wrapAngleDeg / 22.5)));
+        const u32 segs = static_cast<u32>(wrapSteps(r.wrapAngleDeg));
         for (u32 k = 0; k <= segs; ++k) {
             const f64 a = static_cast<f64>(r.wrapSign) * totalRad * (static_cast<f64>(k) / static_cast<f64>(segs));
             const Vec3d e = rotateAroundAxis(r.entryRadial, r.axis, a);
@@ -635,13 +674,16 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
         }
     }
 
-    if (route.closed && rings.size() >= 2u && length(rings.back().pos - rings.front().pos) <= 1e-5) {
+    if (route.closed && rings.size() >= 2u && norm(rings.back().pos - rings.front().pos) <= distanceTolerance * 10) {
         rings.pop_back();
     }
     if (rings.size() < 2u) return false;
 
     u32 nextId = 1u;
     const size_t R = rings.size();
+    outCage.vertices.reserve(R * 4);
+    outCage.segments.reserve(R * 8);
+    outCage.sourceCells.reserve(R * 4);
     // 4 corners around the rectangular belt cross-section (CCW):
     // 0: (-backD, -halfW), 1: (+tipD, -halfW), 2: (+tipD, +halfW), 3: (-backD, +halfW)
     const f64 cN[4] = {-backD, tipD, tipD, -backD};
@@ -687,7 +729,8 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
             for (int c = 0; c < 4; ++c) {
                 const Vec3d d = outCage.vertices[ringVerts[0][(c + shift) % 4]].pos -
                                 outCage.vertices[ringVerts[R - 1u][c]].pos;
-                cost += dot(d, d);
+                const Vec3d normalized = unit(d, std::max({route.pitchLengthMm, halfW, backD, tipD}));
+                cost += dot(normalized, normalized);
             }
             if (cost < bestCost) {
                 bestCost = cost;
@@ -749,6 +792,8 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
     }
 
     outCage.nextId = nextId;
+    if (!isValidSplineCageGeometry(outCage)) return false;
+    output = std::move(outCage);
     return true;
 }
 

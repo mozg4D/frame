@@ -1,4 +1,5 @@
 #include "geometry/quad_spline_patch.hpp"
+#include "geometry/patch_lod.hpp"
 #include "geometry/retopology.hpp"
 
 #include <algorithm>
@@ -186,7 +187,6 @@ bool allIndicesValid(const CanonicalMesh& input) {
 void weldNormalizedMesh(const CanonicalMesh& input, Vec3d normCenter, f64 normScale, SimpleMesh& out) {
     out.pos.clear();
     out.idx.clear();
-    if (input.positions.empty() || input.indices.size() < 3u || !allIndicesValid(input)) return;
 
     const f64 invScale = 1.0 / std::max(normScale, 1e-9);
     out.diag = 1.0f;
@@ -452,7 +452,7 @@ struct DualPairCand {
     f32 score;
 };
 
-void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
+u64 pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
                             const std::vector<u32>& idx,
                             const std::unordered_set<u64>& lockedEdges,
                             bool ultraCoarse,
@@ -460,7 +460,7 @@ void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
     outFaces.clear();
     const u32 V = static_cast<u32>(pos.size());
     const u32 T = static_cast<u32>(idx.size() / 3u);
-    if (T == 0u) return;
+    if (T == 0u) return 0;
 
     std::vector<u32> vDeg(V, 0u);
     struct SharedEdge {
@@ -618,6 +618,8 @@ void pairTrianglesIntoQuads(const std::vector<Vec3f>& pos,
             outFaces.push_back({idx[t * 3u + 0u], idx[t * 3u + 1u], idx[t * 3u + 2u]});
         }
     }
+    // Each triangle pair removes exactly its shared edge.
+    return eMap.size() - (T - outFaces.size());
 }
 
 void midpointPureQuadSplit(const QuadPatchGpuBvh& bvh,
@@ -715,15 +717,9 @@ bool allPositionsFinite(const CanonicalMesh& mesh) {
     return true;
 }
 
-} // namespace
-
-// ============================================================================
-// Stage 1A: Build Unit-Normalized Flat GPU BVH (Cacheable Per Mesh Revision!)
-// ============================================================================
-bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, std::string* outError) {
-    outBvh = QuadPatchGpuBvh{};
-    if (input.positions.empty() || input.indices.size() < 3u) {
-        if (outError) *outError = "Input mesh has no triangles";
+bool validateQuadInput(const CanonicalMesh& input, std::string* outError) {
+    if (!QuadSplinePatchParams::inputFits(input.positions.size(), input.indices.size())) {
+        if (outError) *outError = "Invalid triangle counts or insufficient memory for Quad Patch";
         return false;
     }
     if (!allPositionsFinite(input)) {
@@ -734,8 +730,30 @@ bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, s
         if (outError) *outError = "Input mesh has out-of-range triangle indices";
         return false;
     }
+    return true;
+}
 
-    Vec3d rawMin{1e30, 1e30, 1e30}, rawMax{-1e30, -1e30, -1e30};
+} // namespace
+
+// ============================================================================
+// Stage 1A: Build Unit-Normalized Flat GPU BVH (Cacheable Per Mesh Revision!)
+// ============================================================================
+bool QuadSplinePatchParams::inputFits(u64 v, u64 count, u64 reservedBytes) {
+    // Indexed triangles use u32 offsets. Charge normalized positions, the weld map,
+    // triangle order, bounding boxes and the working proxy before copying input.
+    if (!v || !count || count % 3 || v > UINT32_MAX || count > UINT32_MAX) return false;
+    ExpansionBudget budget{ExpansionBudget::available()};
+    return budget.take(reservedBytes) &&
+           budget.take(v * (sizeof(SpatialKey) + sizeof(Vec3d) + sizeof(Vec3f) + 5 * sizeof(u64))) &&
+           budget.take(count / 3 * (sizeof(GpuBvhTri) + 2 * sizeof(GpuBvhNode) + 2 * sizeof(Vec3f) + sizeof(u32)));
+}
+
+bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, std::string* outError) {
+    outBvh = QuadPatchGpuBvh{};
+    if (!validateQuadInput(input, outError)) return false;
+
+    const auto& first = input.positions.front();
+    Vec3d rawMin{first.x, first.y, first.z}, rawMax = rawMin;
     for (const Vec3f& p : input.positions) {
         rawMin.x = std::min<f64>(rawMin.x, p.x); rawMin.y = std::min<f64>(rawMin.y, p.y); rawMin.z = std::min<f64>(rawMin.z, p.z);
         rawMax.x = std::max<f64>(rawMax.x, p.x); rawMax.y = std::max<f64>(rawMax.y, p.y); rawMax.z = std::max<f64>(rawMax.z, p.z);
@@ -850,7 +868,11 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
     outTopo.normScale  = bvh.normScale;
     outTopo.inputTris  = bvh.origTris;
 
-    const u32 targetCells = std::clamp<u32>(params.targetCells, 6u, 6000u);
+    const u32 targetCells = params.targetCells;
+    if (targetCells < QuadSplinePatchParams::minCells) {
+        if (outError) *outError = "Quad Patch needs at least six target cells";
+        return false;
+    }
     if (!std::isfinite(params.creaseAngleDeg)) {
         if (outError) *outError = "Non-finite creaseAngleDeg";
         return false;
@@ -858,6 +880,7 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
     const f32 creaseDeg   = std::clamp(params.creaseAngleDeg, 5.0f, 175.0f);
     const f32 creaseCos   = std::cos(creaseDeg * kPiF / 180.0f);
 
+    if (!validateQuadInput(input, outError) || bvh.nodes.empty() || bvh.origTris != input.indices.size() / 3u) return false;
     SimpleMesh wm{};
     weldNormalizedMesh(input, bvh.normCenter, bvh.normScale, wm);
     if (wm.pos.size() < 4u || wm.idx.size() < 6u) {
@@ -866,8 +889,8 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
     }
     const bool usePureQuadSplit = (targetCells >= 20u);
     const u32 desiredBaseTris = usePureQuadSplit
-        ? std::clamp<u32>(static_cast<u32>(std::lround(static_cast<f64>(targetCells) / 2.05)), 12u, 6000u)
-        : std::clamp<u32>(targetCells * 2u, 12u, 40u);
+        ? std::max(12u, static_cast<u32>(std::round(targetCells / 2.05)))
+        : targetCells * 2u;
 
     auto& basePos = wm.pos;
     auto& baseIdx = wm.idx;
@@ -931,7 +954,7 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
     optimizeBaseTriangulation(basePos, baseIdx, baseHardEdges, ultraCoarse);
 
     std::vector<std::vector<u32>> qFaces;
-    pairTrianglesIntoQuads(basePos, baseIdx, baseHardEdges, ultraCoarse, qFaces);
+    const u64 edges = pairTrianglesIntoQuads(basePos, baseIdx, baseHardEdges, ultraCoarse, qFaces);
     if (qFaces.empty()) {
         if (outError) *outError = "Quad pairing produced 0 faces";
         return false;
@@ -940,9 +963,23 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
     std::vector<Vec3f> qPos = std::move(basePos);
     std::unordered_set<u64> qHardEdges = std::move(baseHardEdges);
     std::unordered_set<u64> qOpenEdges = std::move(baseOpenEdges);
-    const bool hasNonQuadFace = std::any_of(qFaces.begin(), qFaces.end(),
-        [](const std::vector<u32>& f) { return f.size() != 4u; });
-    if (usePureQuadSplit || hasNonQuadFace) {
+    // A split emits one quad per corner, two half edges per shared edge and a
+    // spoke per corner. Adjacency packs two endpoints and four diagonals per quad.
+    const u64 faces = qFaces.size();
+    const bool split = usePureQuadSplit || 2 * faces != baseT;
+    const u64 cells = split ? baseT + 2 * faces : faces;
+    const u64 segments = split ? 2 * edges + cells : edges;
+    const u64 vertices = qPos.size() + (split ? edges + faces : 0);
+    const auto limits = patch_lod::resources();
+    const u64 workspace = vertices * (4 * sizeof(std::vector<u32>) + 7 * sizeof(Vec4f) + sizeof(GpuQuadVertTopo) + sizeof(GpuQuadVertHard)) +
+                          segments * (sizeof(GpuQuadSeg) + sizeof(std::vector<u32>) + 4 * sizeof(u64) + 4 * sizeof(Vec4f)) +
+                          cells * (2 * sizeof(std::vector<u32>) + 4 * sizeof(QuadPatchGpuTopo::FaceEdgeRef) + 2 * sizeof(Vec3f) + 16 * sizeof(u32));
+    if (segments > UINT32_MAX / 2 || cells > UINT32_MAX / 4 || vertices > UINT32_MAX || workspace > limits.host ||
+        (params.organicMode && !patch_lod::organicFits(params.subdiv, cells, segments, vertices, false, limits))) {
+        if (outError) *outError = "Insufficient memory or index range for the reduced Quad Patch";
+        return false;
+    }
+    if (split) {
         midpointPureQuadSplit(bvh, jobs, qPos, qFaces, qHardEdges, qOpenEdges);
     }
 
@@ -1013,8 +1050,10 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
 
     // Build unique segments and face loops
     std::unordered_map<u64, u32> segMap;
-    segMap.reserve(qFaces.size() * 2u);
+    segMap.reserve(segments);
+    outTopo.segs.reserve(segments);
     std::vector<std::vector<u32>> segIncidentFaces;
+    segIncidentFaces.reserve(segments);
     outTopo.faceLoops.resize(qFaces.size());
 
     for (size_t fi = 0; fi < qFaces.size(); ++fi) {
@@ -1066,6 +1105,9 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
     outTopo.vertTopo.resize(QV);
     outTopo.vertHard.resize(QV);
     outTopo.vertIncCount.resize(QV);
+    outTopo.adjData.reserve(2 * segments);
+    outTopo.diagData.reserve(4 * cells);
+    outTopo.incSegData.reserve(2 * segments);
 
     for (u32 q = 0u; q < QV; ++q) {
         f32 sumL = 0.0f;
@@ -1384,14 +1426,6 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
                                   const QuadPatchGpuSolveFn& gpuSolver,
                                   const QuadPatchGpuBvh* cachedBvh) {
     const auto tStart = std::chrono::steady_clock::now();
-    if (!allPositionsFinite(input)) {
-        if (outError) *outError = "Input mesh contains non-finite vertex positions";
-        return false;
-    }
-    if (!allIndicesValid(input)) {
-        if (outError) *outError = "Input mesh has out-of-range triangle indices";
-        return false;
-    }
     QuadPatchGpuBvh localBvh;
     const QuadPatchGpuBvh* bvhPtr = cachedBvh;
     if (!bvhPtr || bvhPtr->nodes.empty()) {

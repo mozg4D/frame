@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U4a'
+STAGE = 'U4b'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -47,6 +47,15 @@ PRIMITIVES = {'document.createElement', 'document.createTextNode', 'document.cre
 # Keep a row for the complete expression even if the grammar recovered only a
 # subtree. New parser gaps must be reviewed before accepting a new baseline.
 RECOVERIES = {
+    ('native/shaders/shared/frame_studio.h', '[unroll]'): ('U8', 'Slang panel loop attribute excluded by __cplusplus'),
+    ('native/src/editor/selection.hpp', 'enum : u32 { Visible'): ('U3', 'Effective visibility flags'),
+    ('native/src/geometry/clearance_kernel.hpp', 'enum : u32 { Visible'): ('U4', 'Candidate membership flags'),
+    ('native/src/geometry/spline_authoring.hpp', 'enum : u32 { FirstB'): ('U4', 'Spline end selection'),
+    ('native/src/scene/material.hpp', 'MaterialRecord::* member'): ('U5', 'Scalar material parameter binding'),
+    ('native/src/scene/material.hpp', 'this->*field.member = value'): ('U5', 'Update validated material parameter'),
+    ('native/src/ui/editor_ui_fields.cpp', 'ct->*field, after'): ('U4', 'Capture previous curvature setting'),
+    ('native/src/ui/editor_ui_fields.cpp', 'ct->*field = after'): ('U4', 'Edit curvature setting'),
+    ('native/src/ui/editor_ui_fields.cpp', 'c->*field = value'): ('U4', 'Replay curvature setting'),
     ('native/src/io/web_io_xml.cpp', 'ry = rx, true'): ('U7', 'SVG circle radius assignment'),
     ('native/src/scene/animation.cpp', 'Params::*... members'): ('U6', 'Capture parameter member pack'),
     ('native/src/scene/animation.cpp', 'params->*members'): ('U6', 'Read authoring member values'),
@@ -231,8 +240,9 @@ def run(args):
                          'patchIncidence', 'patchSampling', 'patchOrigin',
                          'cursorZoom', 'navigationPlane', 'chordParameter', 'navigationChord', 'navigationWinner',
                          'creaseCosine', 'curvePlot', 'curveBounds', 'meshClearance', 'radiance', 'animationSegment',
+                         'splineResolver', 'splineClassification',
                          'splineSplit', 'splineCopy', 'splineCut', 'tangentEdit', 'tangentCarry', 'splineBoundary', 'selection',
-                         'inspection', 'position', 'rescale', 'numericScrub', 'browserDrop', 'rowOrder',
+                         'inspection', 'position', 'rescale', 'numericScrub', 'numericExpression', 'browserDrop', 'rowOrder',
                          'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract', 'authorLedger',
                          'transactionJournal', 'historyCut', 'docSearch', 'docEdit', 'docRefs', 'docStatus', 'docAppend',
                          'browserCopy', 'duplicateRows', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs', 'instanceLocal', 'instanceBinding'):

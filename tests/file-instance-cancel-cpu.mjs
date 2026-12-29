@@ -124,7 +124,7 @@ for (const phase of batches) {
       const merged = incoming ? data.merge(data.root(),incoming,g.copyMapping,new Map([[id(1),mapped]])) : data.root();
       data.reserveObjects(g.copySpecs,merged)();
       nodes.push({nativeHash:hash,authorData});
-      g.authorInverse = data.setRoot(merged);
+      g.rootChanged = data.setRoot(merged);
       g.authorPublished = true;
       copies.push(hash);
     }

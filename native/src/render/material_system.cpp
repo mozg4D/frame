@@ -1,5 +1,7 @@
 #include "render/material_system.hpp"
 #include "core/utf8_path.hpp"
+#include "core/job_system.hpp"
+#include "core/expansion_budget.hpp"
 #include "io/radiance.hpp"
 
 #include <objbase.h>
@@ -79,7 +81,7 @@ u32 calcMipLevels(u32 w, u32 h) {
     return m;
 }
 
-std::vector<std::vector<u8>> generateMipChainRgba8(const DecodedImageRgba8& base) {
+std::vector<std::vector<u8>> generateMipChainRgba8(DecodedImageRgba8& base, JobSystem* jobs, u8* alpha) {
     std::vector<std::vector<u8>> mips;
     if (base.width == 0 || base.height == 0 || base.pixels.size() < static_cast<size_t>(base.width) * base.height * 4u) {
         return mips;
@@ -89,7 +91,8 @@ std::vector<std::vector<u8>> generateMipChainRgba8(const DecodedImageRgba8& base
 
     // Dilate RGB into fully transparent (a == 0) neighbor pixels on mip 0 (leaving alpha strictly 0)
     // so linear texture filtering at cutout foliage/decal borders never bleeds black (0,0,0) fringes.
-    std::vector<u8> mip0 = base.pixels;
+    auto mip0 = std::move(base.pixels);
+    bool translucent = false, midAlpha = false;
     bool hasZeroAlpha = false;
     bool hasOpaqueAlpha = false;
     const size_t pxCount = static_cast<size_t>(base.width) * base.height;
@@ -97,8 +100,11 @@ std::vector<std::vector<u8>> generateMipChainRgba8(const DecodedImageRgba8& base
         const u8 a = mip0[i * 4u + 3u];
         if (a == 0u) hasZeroAlpha = true;
         else hasOpaqueAlpha = true;
-        if (hasZeroAlpha && hasOpaqueAlpha) break;
+        translucent |= a < 250u;
+        midAlpha |= a > 16u && a < 250u;
+        if (hasZeroAlpha && hasOpaqueAlpha && (!alpha || midAlpha)) break;
     }
+    if (alpha) *alpha = midAlpha ? 2u : translucent ? 1u : 0u;
     if (hasZeroAlpha && hasOpaqueAlpha) {
         std::vector<u8> validMask(pxCount, 0u);
         for (size_t i = 0; i < pxCount; ++i) {
@@ -139,8 +145,7 @@ std::vector<std::vector<u8>> generateMipChainRgba8(const DecodedImageRgba8& base
             mip0.swap(nextPixels);
             validMask.swap(nextMask);
             if (!anyFilled) break;
-            nextPixels = mip0;
-            nextMask   = validMask;
+            if (pass != 2) { nextPixels = mip0; nextMask = validMask; }
         }
     }
     mips.push_back(std::move(mip0));
@@ -153,7 +158,8 @@ std::vector<std::vector<u8>> generateMipChainRgba8(const DecodedImageRgba8& base
         const auto& src = mips.back();
         std::vector<u8> dst(static_cast<size_t>(curW) * curH * 4u);
 
-        for (u32 y = 0; y < curH; ++y) {
+        const auto downsample = [&](u32 first, u32 last) {
+          for (u32 y = first; y < last; ++y) {
             const u32 sy0 = std::min(y * 2u, prevH - 1u);
             const u32 sy1 = std::min(y * 2u + 1u, prevH - 1u);
             for (u32 x = 0; x < curW; ++x) {
@@ -173,7 +179,7 @@ std::vector<std::vector<u8>> generateMipChainRgba8(const DecodedImageRgba8& base
                 const u32 aSum = a00 + a10 + a01 + a11;
                 dst[di + 3u] = static_cast<u8>((aSum + 2u) >> 2);
 
-                if (aSum > 0u) {
+                if (aSum > 0u && aSum < 4u * 255u) {
                     // Alpha-weighted RGB downsampling prevents transparent (0,0,0,0) pixels
                     // from darkening cutout foliage across mip levels!
                     for (u32 c = 0; c < 3u; ++c) {
@@ -193,7 +199,11 @@ std::vector<std::vector<u8>> generateMipChainRgba8(const DecodedImageRgba8& base
                     }
                 }
             }
-        }
+          }
+        };
+        const u32 grain = std::max(1u, 16384u / curW);
+        if (jobs && curH > grain) jobs->parallelFor(curH, grain, downsample);
+        else downsample(0, curH);
         mips.push_back(std::move(dst));
         prevW = curW;
         prevH = curH;
@@ -205,7 +215,7 @@ bool readFileBytes(const std::filesystem::path& path, std::vector<u8>& out) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f.is_open()) return false;
     const auto sz = f.tellg();
-    if (sz <= 0) return false;
+    if (sz <= 0 || static_cast<u64>(sz) > std::min<u64>(out.max_size(), ExpansionBudget::available(SIZE_MAX))) return false;
     out.resize(static_cast<size_t>(sz));
     f.seekg(0);
     f.read(reinterpret_cast<char*>(out.data()), sz);
@@ -246,20 +256,23 @@ bool MaterialSystem::generateDerivedNormalMapRgba8(const DecodedImageRgba8& colo
 bool MaterialSystem::decodeRadianceHdrBytes(std::span<const u8> bytes,
                                             u32& outW,
                                             u32& outH,
-                                            std::vector<f32>& outRgba32f) {
+                                            std::vector<f32>& outRgba32f,
+                                            u32 limit) {
     outW = outH = 0;
     outRgba32f.clear();
-    const auto image = io::inspectRadiance(bytes, 16384, 8192);
+    const auto image = io::inspectRadiance(bytes);
     if (!image) return false;
 
-    // Keep the full range through the desktop GGX prefilter.
-    outRgba32f.resize(static_cast<size_t>(image->width) * image->height * 4);
-    if (!io::decodeRadiance(*image, outRgba32f, image->width, image->height, std::numeric_limits<f32>::max())) {
+    const u32 w = std::min(image->width, limit), h = std::min(image->height, limit);
+    const u64 pixels = u64(w) * h;
+    if (!pixels || pixels > outRgba32f.max_size() / 4 || pixels > ExpansionBudget::available() / (4 * sizeof(f32))) return false;
+    outRgba32f.resize(static_cast<size_t>(pixels) * 4);
+    if (!io::decodeRadiance(*image, outRgba32f, w, h, std::numeric_limits<f32>::max())) {
         outRgba32f.clear();
         return false;
     }
-    outW = image->width;
-    outH = image->height;
+    outW = w;
+    outH = h;
     return true;
 }
 
@@ -286,6 +299,7 @@ bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedI
     }
 #endif
 
+    if (encodedBytes.size() > MAXDWORD) return false;
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool didInitCom = (comHr == S_OK || comHr == S_FALSE);
 
@@ -314,7 +328,9 @@ bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedI
         if (FAILED(decoder->GetFrame(0, &frame))) break;
 
         UINT w = 0, h = 0;
-        if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0) break;
+        if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 ||
+            w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            u64(w) * h * 4 > ExpansionBudget::available(SIZE_MAX)) break;
 
         gpu::ComPtr<IWICFormatConverter> converter;
         if (FAILED(factory->CreateFormatConverter(&converter))) break;
@@ -348,25 +364,47 @@ bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedI
 
 namespace {
 
-void buildGgxPrefilteredEnvMips(u32 baseW, u32 baseH, std::vector<f32>&& mip0, std::vector<std::vector<f32>>& outMips) {
-    const u32 numMips = std::min(calcMipLevels(baseW, baseH), 7u);
-    outMips.clear();
-    outMips.reserve(numMips);
-    outMips.push_back(std::move(mip0));
+// The final level provides diffuse irradiance, following the studio roughness profile.
+u32 envMipCount(u32 w, u32 h) { return std::min(calcMipLevels(w, h), 7u); }
+
+bool envFitsMemory(u32 w, u32 h, u64 available) {
+    // Budget the two separate peaks, converting the base then staging all half mips.
+    const u64 base = u64(w) * h * 4 * sizeof(f32);
+    const u64 ref = std::min(w, 64u) * std::min(h, 32u) * sizeof(Vec3f);
+    u64 staging = 0, mips = 0;
+    for (u32 m = envMipCount(w, h); m; --m) {
+        const u64 pitch = u64(w) * 4 * sizeof(u16);
+        mips += pitch * h;
+        staging = alignUp(staging, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) + alignUp(pitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) * h;
+        w = std::max(1u, w >> 1);
+        h = std::max(1u, h >> 1);
+    }
+    return std::max(base + base / 2 + ref, mips + staging) <= available;
+}
+
+void buildGgxPrefilteredEnvMips(u32 baseW, u32 baseH, std::vector<f32>&& mip0,
+                                std::vector<std::vector<u16>>& outMips, JobSystem* jobs) {
+    const u32 numMips = envMipCount(baseW, baseH);
+    outMips.resize(numMips);
 
     // Downsample base into a compact 64x32 reference radiance buffer for fast GGX/irradiance integration
     const u32 refW = std::min(baseW, 64u);
     const u32 refH = std::min(baseH, 32u);
     std::vector<Vec3f> refRad(static_cast<size_t>(refW) * refH);
-    const auto& src0 = outMips[0];
     for (u32 y = 0; y < refH; ++y) {
         const u32 sy = std::min(baseH - 1u, (y * baseH) / refH);
         for (u32 x = 0; x < refW; ++x) {
             const u32 sx = std::min(baseW - 1u, (x * baseW) / refW);
             const size_t idx = (static_cast<size_t>(sy) * baseW + sx) * 4u;
-            refRad[static_cast<size_t>(y) * refW + x] = {src0[idx + 0], src0[idx + 1], src0[idx + 2]};
+            refRad[static_cast<size_t>(y) * refW + x] = {mip0[idx], mip0[idx + 1], mip0[idx + 2]};
         }
     }
+
+    // Only the compact reference remains live during filtering.
+    auto& base = outMips.front();
+    base.resize(mip0.size());
+    for (size_t i = 0; i < mip0.size(); ++i) base[i] = floatToHalf(mip0[i]);
+    std::vector<f32>().swap(mip0);
 
     auto sampleRef = [&](Vec3f d) -> Vec3f {
         const f32 phi = std::atan2(d.z, d.x);
@@ -402,7 +440,8 @@ void buildGgxPrefilteredEnvMips(u32 baseW, u32 baseH, std::vector<f32>&& mip0, s
     for (u32 m = 1u; m < numMips; ++m) {
         curW = std::max(1u, curW >> 1u);
         curH = std::max(1u, curH >> 1u);
-        std::vector<f32> dst(static_cast<size_t>(curW) * curH * 4u, 0.0f);
+        auto& dst = outMips[m];
+        dst.resize(static_cast<size_t>(curW) * curH * 4u);
 
         const bool isIrradiance = (m + 1u == numMips);
         const f32 roughness = isIrradiance
@@ -412,7 +451,19 @@ void buildGgxPrefilteredEnvMips(u32 baseW, u32 baseH, std::vector<f32>&& mip0, s
         const f32 a2 = a * a;
         const u32 sampleCount = isIrradiance ? 48u : (m <= 2u ? 24u : 32u);
 
-        for (u32 y = 0; y < curH; ++y) {
+        // Each pixel of this mip uses the same local sample directions.
+        std::array<Vec3f, 48> directions;
+        for (u32 s = 0; s < sampleCount; ++s) {
+            const f32 xi1 = static_cast<f32>(s) / static_cast<f32>(sampleCount);
+            const f32 xi2 = radicalInverseVdC(s);
+            const f32 hPhi = 2.0f * 3.14159265f * xi1;
+            const f32 z = isIrradiance ? std::sqrt(std::max(0.0f, 1.0f - xi2))
+                : std::sqrt((1.0f - xi2) / std::max(1.0f + (a2 - 1.0f) * xi2, 1e-6f));
+            const f32 r = isIrradiance ? std::sqrt(xi2) : std::sqrt(std::max(0.0f, 1.0f - z * z));
+            directions[s] = {r * std::cos(hPhi), r * std::sin(hPhi), z};
+        }
+        auto filter = [&](u32 first, u32 last) {
+          for (u32 y = first; y < last; ++y) {
             const f32 v = (static_cast<f32>(y) + 0.5f) / static_cast<f32>(curH);
             const f32 theta = v * 3.14159265f;
             const f32 sinT = std::sin(theta);
@@ -428,21 +479,12 @@ void buildGgxPrefilteredEnvMips(u32 baseW, u32 baseH, std::vector<f32>&& mip0, s
                 Vec3f acc{0.0f, 0.0f, 0.0f};
                 f32 wSum = 0.0f;
                 for (u32 s = 0; s < sampleCount; ++s) {
-                    const f32 xi1 = static_cast<f32>(s) / static_cast<f32>(sampleCount);
-                    const f32 xi2 = radicalInverseVdC(s);
-                    const f32 hPhi = 2.0f * 3.14159265f * xi1;
+                    const Vec3f d = directions[s];
+                    const Vec3f H = normalize(T * d.x + B * d.y + N * d.z);
                     if (isIrradiance) {
-                        // Cosine-weighted hemisphere diffuse irradiance
-                        const f32 r = std::sqrt(xi2);
-                        const f32 hZ = std::sqrt(std::max(0.0f, 1.0f - xi2));
-                        const Vec3f L = normalize(T * (r * std::cos(hPhi)) + B * (r * std::sin(hPhi)) + N * hZ);
-                        acc = acc + sampleRef(L);
+                        acc = acc + sampleRef(H);
                         wSum += 1.0f;
                     } else {
-                        // Importance-sampled GGX specular prefilter
-                        const f32 cosH = std::sqrt((1.0f - xi2) / std::max(1.0f + (a2 - 1.0f) * xi2, 1e-6f));
-                        const f32 sinH = std::sqrt(std::max(0.0f, 1.0f - cosH * cosH));
-                        const Vec3f H = normalize(T * (sinH * std::cos(hPhi)) + B * (sinH * std::sin(hPhi)) + N * cosH);
                         const Vec3f L = normalize(H * (2.0f * dot(N, H)) - N);
                         const f32 NoL = dot(N, L);
                         if (NoL > 0.0f) {
@@ -453,13 +495,16 @@ void buildGgxPrefilteredEnvMips(u32 baseW, u32 baseH, std::vector<f32>&& mip0, s
                 }
                 const Vec3f res = (wSum > 1e-6f) ? (acc * (1.0f / wSum)) : sampleRef(N);
                 const size_t o = (static_cast<size_t>(y) * curW + x) * 4u;
-                dst[o + 0] = res.x;
-                dst[o + 1] = res.y;
-                dst[o + 2] = res.z;
-                dst[o + 3] = 1.0f;
+                dst[o + 0] = floatToHalf(res.x);
+                dst[o + 1] = floatToHalf(res.y);
+                dst[o + 2] = floatToHalf(res.z);
+                dst[o + 3] = floatToHalf(1.f);
             }
-        }
-        outMips.push_back(std::move(dst));
+          }
+        };
+        const u32 grain = std::max(1u, 512u / curW);
+        if (jobs && curH > grain) jobs->parallelFor(curH, grain, filter);
+        else filter(0, curH);
     }
 }
 
@@ -468,21 +513,15 @@ void uploadPrefilteredEnvTexture(gpu::Dx12Context& ctx,
                                  u32 h,
                                  std::vector<f32>&& mip0,
                                  gpu::GpuTexture& dstTex,
-                                 const wchar_t* debugName) {
-    std::vector<std::vector<f32>> fMips;
-    buildGgxPrefilteredEnvMips(w, h, std::move(mip0), fMips);
-    const u32 numMips = static_cast<u32>(fMips.size());
-
-    std::vector<std::vector<u8>> halfMips(numMips);
+                                 const wchar_t* debugName,
+                                 JobSystem* jobs) {
+    std::vector<std::vector<u16>> halfMips;
+    buildGgxPrefilteredEnvMips(w, h, std::move(mip0), halfMips, jobs);
+    const u32 numMips = static_cast<u32>(halfMips.size());
     std::vector<std::span<const u8>> mipSpans;
     mipSpans.reserve(numMips);
-    for (u32 m = 0; m < numMips; ++m) {
-        const auto& fm = fMips[m];
-        halfMips[m].resize(fm.size() * 2u);
-        auto* hDst = reinterpret_cast<u16*>(halfMips[m].data());
-        for (size_t i = 0; i < fm.size(); ++i) hDst[i] = floatToHalf(fm[i]);
-        mipSpans.emplace_back(halfMips[m].data(), halfMips[m].size());
-    }
+    for (const auto& mip : halfMips)
+        mipSpans.emplace_back(reinterpret_cast<const u8*>(mip.data()), mip.size() * sizeof(u16));
 
     if (dstTex.valid()) ctx.destroyTexture(dstTex);
     dstTex = ctx.createTexture2D(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, numMips, nullptr, debugName);
@@ -500,7 +539,8 @@ void uploadPrefilteredEnvTexture(gpu::Dx12Context& ctx,
 
 } // namespace
 
-bool MaterialSystem::init(gpu::Dx12Context& ctx) {
+bool MaterialSystem::init(gpu::Dx12Context& ctx, JobSystem* jobs) {
+    jobs_ = jobs;
     ctx_ = &ctx;
     materialCapacity_ = 256;
     materialCount_    = 0;
@@ -517,67 +557,19 @@ bool MaterialSystem::init(gpu::Dx12Context& ctx) {
     GpuMaterial defMat{};
     ctx_->uploadBufferDataSync(materialsBuf_, 0, &defMat, sizeof(GpuMaterial));
 
-    // The Web procedural dome and its four fill panels, prefiltered for VisBuf IBL.
-    // Keep an ambient-only variant: authored lights suppress the default panels.
-    constexpr u32 kStudioW = 256u, kStudioH = 128u;
-    std::vector<f32> studioMip0(static_cast<size_t>(kStudioW) * kStudioH * 4u, 0.0f);
-    std::vector<f32> ambientMip0(studioMip0.size());
-    const Vec3f directions[] = {
-        normalize(Vec3f{-1.0f, 0.85f, 0.2f}), normalize(Vec3f{0.75f, 0.65f, -0.45f}),
-        normalize(Vec3f{0.2f, 0.72f, 0.95f}), normalize(Vec3f{-0.4f, 0.35f, -0.85f})
-    };
-    const Vec3f colors[] = {{1.05f, 1.01f, 0.95f}, {0.92f, 0.97f, 1.06f}, {1.0f, 1.0f, 1.03f}, {0.96f, 0.98f, 1.02f}};
-    const f32 sharpness[] = {32.0f, 14.0f, 18.0f, 10.0f};
-    const f32 energy[] = {0.95f, 0.55f, 0.62f, 0.32f};
-    for (u32 y = 0; y < kStudioH; ++y) {
-        const f32 theta = (static_cast<f32>(y) + 0.5f) * kPiF / kStudioH;
-        const f32 sinT = std::sin(theta), cosT = std::cos(theta);
-        for (u32 x = 0; x < kStudioW; ++x) {
-            const f32 phi = ((static_cast<f32>(x) + 0.5f) / kStudioW - 0.5f) * (2.0f * kPiF);
-            const Vec3f d{sinT * std::cos(phi), cosT, sinT * std::sin(phi)};
-            const f32 t = std::pow(std::abs(d.y), d.y >= 0.0f ? 0.6f : 0.55f);
-            Vec3f rad = d.y >= 0.0f
-                ? Vec3f{0.30f, 0.31f, 0.32f} * (1.0f - t) + Vec3f{0.22f, 0.27f, 0.35f} * t
-                : Vec3f{0.24f, 0.24f, 0.25f} * (1.0f - t) + Vec3f{0.055f, 0.058f, 0.064f} * t;
-            const size_t at = (static_cast<size_t>(y) * kStudioW + x) * 4u;
-            ambientMip0[at] = rad.x; ambientMip0[at + 1u] = rad.y; ambientMip0[at + 2u] = rad.z; ambientMip0[at + 3u] = 1.0f;
-            for (u32 panel = 0; panel < 4u; ++panel) {
-                const f32 cosine = dot(d, directions[panel]);
-                if (cosine > 0.0f) {
-                    const f32 q = std::max(0.0f, sharpness[panel] * (1.0f - cosine));
-                    rad = rad + colors[panel] * (std::exp(-q * q * 0.45f) * energy[panel]);
-                }
-            }
-            studioMip0[at] = rad.x; studioMip0[at + 1u] = rad.y; studioMip0[at + 2u] = rad.z; studioMip0[at + 3u] = 1.0f;
-        }
-    }
-    uploadPrefilteredEnvTexture(*ctx_, kStudioW, kStudioH, std::move(studioMip0), studioEnvTex_, L"StudioPrefilteredHdri");
-    uploadPrefilteredEnvTexture(*ctx_, kStudioW, kStudioH, std::move(ambientMip0), studioAmbientEnvTex_, L"StudioAmbientPrefilteredHdri");
-    studioHasUserLights_ = false;
-    studioLightRevision_ = studioVisibilityRevision_ = studioStructureRevision_ = 0;
     return true;
 }
 
 void MaterialSystem::clearTextures() {
     if (!ctx_) return;
     ctx_->waitIdle();
-    for (auto& [uid, tex] : texturesByGuid_) {
-        ctx_->destroyTexture(tex);
-    }
+    for (auto& [uid, texture] : texturesByGuid_) releaseAsset(texture);
     texturesByGuid_.clear();
-    textureHashByGuid_.clear();
-    textureAlphaKindByGuid_.clear();
-    for (auto& [uid, tex] : derivedNormalsByGuid_) {
-        ctx_->destroyTexture(tex);
-    }
-    derivedNormalsByGuid_.clear();
-    derivedNormalHashByGuid_.clear();
     // Reopening a document can reuse an image ID with different bytes.
     if (envTex_.valid()) ctx_->destroyTexture(envTex_);
     envImagePath_.clear();
     setEnvironmentMode(0u);
     syncedRevision_ = 0;
-    studioLightRevision_ = studioVisibilityRevision_ = studioStructureRevision_ = 0;
 }
 
 void MaterialSystem::shutdown() {
@@ -587,8 +579,6 @@ void MaterialSystem::shutdown() {
         ctx_->destroyTexture(tex);
     }
     standaloneTexturesByPath_.clear();
-    if (studioEnvTex_.valid()) ctx_->destroyTexture(studioEnvTex_);
-    if (studioAmbientEnvTex_.valid()) ctx_->destroyTexture(studioAmbientEnvTex_);
     ctx_->destroyBuffer(materialsBuf_);
     matKindFlags_.clear();
     materialCapacity_ = 0;
@@ -610,24 +600,18 @@ u32 MaterialSystem::envBindingWord() const {
     return kInvalidU32; // Default procedural Frame studio dome (DXR analytic backdrop)
 }
 
-u32 MaterialSystem::envVisBufBindingWord() const {
-    if (envMode_ == 1u) return 0xFFFFFFFEu;
-    if (envMode_ == 2u) return envTex_.valid() && envTex_.srvIndex != kInvalidU32 ? envTex_.srvIndex : 0xFFFFFFFEu;
-    const auto& studio = studioHasUserLights_ ? studioAmbientEnvTex_ : studioEnvTex_;
-    if (studio.valid() && studio.srvIndex != kInvalidU32) return studio.srvIndex | 0x80000000u;
-    return kInvalidU32;
-}
-
 bool MaterialSystem::loadEnvironmentImageFromMemory(std::span<const u8> encodedBytes, const std::filesystem::path& cacheKey) {
     if (!ctx_ || encodedBytes.empty()) return false;
 
     u32 w = 0, h = 0;
     std::vector<f32> rgba32f;
-    if (!decodeRadianceHdrBytes(encodedBytes, w, h, rgba32f)) {
+    const auto available = ExpansionBudget::available();
+    if (!decodeRadianceHdrBytes(encodedBytes, w, h, rgba32f, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)) {
         DecodedImageRgba8 img{};
         if (!decodeImageBytes(encodedBytes, img) || img.width == 0 || img.height == 0) return false;
         w = img.width;
         h = img.height;
+        if (u64(w) * h * 4 * sizeof(f32) > ExpansionBudget::available()) return false;
         rgba32f.resize(static_cast<size_t>(w) * h * 4u);
         for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
             rgba32f[i * 4 + 0] = srgbTextureToLinear(static_cast<f32>(img.pixels[i * 4 + 0]) / 255.0f);
@@ -637,8 +621,9 @@ bool MaterialSystem::loadEnvironmentImageFromMemory(std::span<const u8> encodedB
         }
     }
 
+    if (!envFitsMemory(w, h, available)) return false;
     ctx_->waitIdle();
-    uploadPrefilteredEnvTexture(*ctx_, w, h, std::move(rgba32f), envTex_, L"EnvironmentHdriGgx");
+    uploadPrefilteredEnvTexture(*ctx_, w, h, std::move(rgba32f), envTex_, L"EnvironmentHdriGgx", jobs_);
 
     envImagePath_ = cacheKey;
     envMode_      = 2u;
@@ -653,153 +638,74 @@ bool MaterialSystem::loadEnvironmentImage(const std::filesystem::path& path) {
     return loadEnvironmentImageFromMemory(diskBytes, path);
 }
 
-u32 MaterialSystem::ensureDerivedNormalUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
-    if (!ctx_) return kInvalidU32;
-    // Embedded assets can retain identical bytes while their path selects another recipe.
-    const u64 contentHash = (computeAssetContentHash(asset, assetBaseDir, fallbackAssetDir_) ^ frame::normal_map::presetIndexFromPath(asset.path)) * 1099511628211ull;
-    if (auto it = derivedNormalsByGuid_.find(asset.uid); it != derivedNormalsByGuid_.end()) {
-        auto hit = derivedNormalHashByGuid_.find(asset.uid);
-        if (hit != derivedNormalHashByGuid_.end() && hit->second == contentHash) {
-            return it->second.srvIndex;
-        }
-        ctx_->waitIdle();
-        ctx_->destroyTexture(it->second);
-        derivedNormalsByGuid_.erase(it);
-        derivedNormalHashByGuid_.erase(asset.uid);
-    }
-
-    DecodedImageRgba8 colorImg{};
-    bool ok = false;
-    if (!asset.encodedBytes.empty()) {
-        ok = decodeImageBytes(asset.encodedBytes, colorImg);
-    } else if (!asset.path.empty()) {
-        const std::filesystem::path p = resolveTextureAssetPath(asset.path, assetBaseDir, fallbackAssetDir_);
-        std::vector<u8> diskBytes;
-        if (readFileBytes(p, diskBytes)) ok = decodeImageBytes(diskBytes, colorImg);
-    }
-    if (!ok) return kInvalidU32;
-
-    DecodedImageRgba8 normImg{};
-    if (!generateDerivedNormalMapRgba8(colorImg, normImg, 3.0f, asset.path)) return kInvalidU32;
-    auto mips = generateMipChainRgba8(normImg);
-    if (mips.empty()) return kInvalidU32;
-
-    const u32 mipCount = static_cast<u32>(mips.size());
-    gpu::GpuTexture tex = ctx_->createTexture2D(
-        normImg.width, normImg.height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, mipCount, nullptr, L"DerivedNormalMap");
-    std::vector<std::span<const u8>> mipSpans;
-    mipSpans.reserve(mipCount);
-    for (const auto& m : mips) mipSpans.emplace_back(m.data(), m.size());
-    ctx_->uploadTexture2DMipsSync(tex, mipSpans);
-
-    tex.srvIndex = ctx_->bindlessHeap().allocate();
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.Format                    = DXGI_FORMAT_R8G8B8A8_UNORM;
-    srv.ViewDimension             = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping   = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MostDetailedMip = 0;
-    srv.Texture2D.MipLevels       = mipCount;
-    ctx_->device()->CreateShaderResourceView(tex.resource.Get(), &srv, ctx_->bindlessHeap().cpu(tex.srvIndex));
-
-    const u32 srvIdx = tex.srvIndex;
-    derivedNormalsByGuid_.emplace(asset.uid, std::move(tex));
-    derivedNormalHashByGuid_[asset.uid] = contentHash;
-    return srvIdx;
+void MaterialSystem::releaseAsset(Texture& texture) {
+    if (texture.color.valid()) ctx_->destroyTexture(texture.color);
+    if (texture.normal.valid()) ctx_->destroyTexture(texture.normal);
+    texture = {};
 }
 
-u32 MaterialSystem::ensureTextureUploaded(const TextureAssetRecord& asset, const std::filesystem::path& assetBaseDir) {
-    if (!ctx_) return kInvalidU32;
-    const u64 contentHash = computeAssetContentHash(asset, assetBaseDir, fallbackAssetDir_);
-    if (auto it = texturesByGuid_.find(asset.uid); it != texturesByGuid_.end()) {
-        auto hit = textureHashByGuid_.find(asset.uid);
-        if (hit != textureHashByGuid_.end() && hit->second == contentHash) {
-            return it->second.srvIndex;
-        }
-        // P1-17: Content replaced under existing GUID -> retire stale color & derived normal jointly!
-        ctx_->waitIdle();
-        ctx_->destroyTexture(it->second);
-        texturesByGuid_.erase(it);
-        textureHashByGuid_.erase(asset.uid);
-        textureAlphaKindByGuid_.erase(asset.uid);
-        if (auto dit = derivedNormalsByGuid_.find(asset.uid); dit != derivedNormalsByGuid_.end()) {
-            ctx_->destroyTexture(dit->second);
-            derivedNormalsByGuid_.erase(dit);
-            derivedNormalHashByGuid_.erase(asset.uid);
-        }
-    }
-
-    DecodedImageRgba8 decoded{};
-    bool ok = false;
-    if (!asset.encodedBytes.empty()) {
-        ok = decodeImageBytes(asset.encodedBytes, decoded);
-    } else if (!asset.path.empty()) {
-        const std::filesystem::path p = resolveTextureAssetPath(asset.path, assetBaseDir, fallbackAssetDir_);
-        std::vector<u8> diskBytes;
-        if (readFileBytes(p, diskBytes)) {
-            ok = decodeImageBytes(diskBytes, decoded);
-        }
-    }
-    if (!ok || decoded.width == 0 || decoded.height == 0) {
-        return kInvalidU32;
-    }
-
-    // Detect RGBA alpha profile for Auto alphaMode (0=Opaque, 1=BinaryCutout, 2=SoftBlend)
-    u8 alphaKind = 0u;
-    {
-        bool anyTransparent = false;
-        bool anyMidAlpha    = false;
-        const size_t pxCount = static_cast<size_t>(decoded.width) * decoded.height;
-        const size_t step = std::max<size_t>(1, pxCount / 65536u);
-        for (size_t i = 0; i < pxCount; i += step) {
-            const u8 a = decoded.pixels[i * 4u + 3u];
-            if (a < 250u) {
-                anyTransparent = true;
-                if (a > 16u) anyMidAlpha = true;
-            }
-        }
-        if (anyTransparent) alphaKind = anyMidAlpha ? 2u : 1u;
-    }
-    textureAlphaKindByGuid_[asset.uid] = alphaKind;
-
-    // Clamp massive textures safely to DX12 16384 limit (all normal 1K..8K textures stay full-res)
-    auto mips = generateMipChainRgba8(decoded);
-    if (mips.empty()) return kInvalidU32;
-
-    const u32 mipCount = static_cast<u32>(mips.size());
-    gpu::GpuTexture tex = ctx_->createTexture2D(
-        decoded.width,
-        decoded.height,
-        DXGI_FORMAT_R8G8B8A8_UNORM,
-        D3D12_RESOURCE_FLAG_NONE,
-        mipCount,
-        nullptr,
-        L"MaterialTexture");
-
-    std::vector<std::span<const u8>> mipSpans;
-    mipSpans.reserve(mipCount);
-    for (const auto& m : mips) mipSpans.emplace_back(m.data(), m.size());
-    ctx_->uploadTexture2DMipsSync(tex, mipSpans);
-
+gpu::GpuTexture MaterialSystem::uploadImage(DecodedImageRgba8& image, const wchar_t* label, u8* alpha) {
+    auto mips = generateMipChainRgba8(image, jobs_, alpha);
+    if (mips.empty()) return {};
+    const u32 levels = static_cast<u32>(mips.size());
+    auto tex = ctx_->createTexture2D(image.width, image.height, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                     D3D12_RESOURCE_FLAG_NONE, levels, nullptr, label);
+    std::vector<std::span<const u8>> spans(mips.begin(), mips.end());
+    ctx_->uploadTexture2DMipsSync(tex, spans);
     tex.srvIndex = ctx_->bindlessHeap().allocate();
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.Format                    = DXGI_FORMAT_R8G8B8A8_UNORM;
-    srv.ViewDimension             = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping   = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MostDetailedMip = 0;
-    srv.Texture2D.MipLevels       = mipCount;
+    srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = levels;
     ctx_->device()->CreateShaderResourceView(tex.resource.Get(), &srv, ctx_->bindlessHeap().cpu(tex.srvIndex));
+    return tex;
+}
 
-    const u32 srvIdx = tex.srvIndex;
-    texturesByGuid_.emplace(asset.uid, std::move(tex));
-    textureHashByGuid_[asset.uid] = contentHash;
-    return srvIdx;
+MaterialSystem::Texture* MaterialSystem::ensureTextureUploaded(const TextureAssetRecord& asset,
+        const std::filesystem::path& base, bool derive) {
+    const u64 hash = computeAssetContentHash(asset, base, fallbackAssetDir_);
+    const u32 recipe = normal_map::presetIndexFromPath(asset.path);
+    auto it = texturesByGuid_.find(asset.uid);
+    if (it != texturesByGuid_.end()) {
+        auto& live = it->second;
+        if (live.hash != hash) {
+            ctx_->waitIdle();
+            releaseAsset(live);
+            texturesByGuid_.erase(it);
+        } else if (!derive || (live.normal.valid() && live.recipe == recipe)) return &live;
+    }
+
+    DecodedImageRgba8 decoded;
+    std::vector<u8> bytes;
+    if (asset.encodedBytes.empty() && (asset.path.empty() ||
+        !readFileBytes(resolveTextureAssetPath(asset.path, base, fallbackAssetDir_), bytes))) return nullptr;
+    if (!decodeImageBytes(asset.encodedBytes.empty() ? bytes : asset.encodedBytes, decoded)) return nullptr;
+
+    auto& live = texturesByGuid_[asset.uid];
+    live.hash = hash;
+    // Sample original pixels before mip preparation takes ownership of them.
+    if (derive) {
+        DecodedImageRgba8 map{decoded.width, decoded.height, {}};
+        if (live.normal.valid()) {
+            ctx_->waitIdle();
+            ctx_->destroyTexture(live.normal);
+        }
+        if (normal_map::generateDerivedNormalMapRgba8(decoded.pixels, decoded.width, decoded.height,
+                                                     map.pixels, 3.0f, asset.path, jobs_)) {
+            live.normal = uploadImage(map, L"DerivedNormalMap");
+            live.recipe = recipe;
+        }
+    }
+    if (!live.color.valid()) live.color = uploadImage(decoded, L"MaterialTexture", &live.alpha);
+    return &live;
 }
 
 u32 MaterialSystem::textureSrvForAsset(const SceneStore& scene, u32 assetIdx) const {
     const auto& assets = scene.textureAssets();
     if (assetIdx >= assets.size()) return kInvalidU32;
     auto it = texturesByGuid_.find(assets[assetIdx].uid);
-    return it != texturesByGuid_.end() ? it->second.srvIndex : kInvalidU32;
+    return it != texturesByGuid_.end() ? it->second.color.srvIndex : kInvalidU32;
 }
 
 u32 MaterialSystem::standaloneTextureSrv(const std::string& pathKey) const {
@@ -813,106 +719,43 @@ u32 MaterialSystem::ensureStandaloneTextureSrv(const std::filesystem::path& path
     if (auto it = standaloneTexturesByPath_.find(key); it != standaloneTexturesByPath_.end()) {
         return it->second.srvIndex;
     }
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
-        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
-        return kInvalidU32;
-    }
-    const std::streamsize sz = f.tellg();
-    if (sz <= 0 || sz > 64 * 1024 * 1024) {
-        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
-        return kInvalidU32;
-    }
-    f.seekg(0, std::ios::beg);
-    std::vector<u8> bytes(static_cast<size_t>(sz));
-    if (!f.read(reinterpret_cast<char*>(bytes.data()), sz)) {
-        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
-        return kInvalidU32;
-    }
+    std::vector<u8> bytes;
     DecodedImageRgba8 decoded{};
-    if (!decodeImageBytes(bytes, decoded) || decoded.width == 0 || decoded.height == 0) {
-        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
-        return kInvalidU32;
-    }
-    auto mips = generateMipChainRgba8(decoded);
-    if (mips.empty()) {
-        standaloneTexturesByPath_.emplace(key, gpu::GpuTexture{});
-        return kInvalidU32;
-    }
-    const u32 mipCount = static_cast<u32>(mips.size());
-    gpu::GpuTexture tex = ctx_->createTexture2D(
-        decoded.width, decoded.height, DXGI_FORMAT_R8G8B8A8_UNORM,
-        D3D12_RESOURCE_FLAG_NONE, mipCount, nullptr, L"LibraryTexture");
-    std::vector<std::span<const u8>> mipSpans;
-    mipSpans.reserve(mipCount);
-    for (const auto& m : mips) mipSpans.emplace_back(m.data(), m.size());
-    ctx_->uploadTexture2DMipsSync(tex, mipSpans);
-
-    tex.srvIndex = ctx_->bindlessHeap().allocate();
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-    srv.Format                    = DXGI_FORMAT_R8G8B8A8_UNORM;
-    srv.ViewDimension             = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Shader4ComponentMapping   = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Texture2D.MostDetailedMip = 0;
-    srv.Texture2D.MipLevels       = mipCount;
-    ctx_->device()->CreateShaderResourceView(tex.resource.Get(), &srv, ctx_->bindlessHeap().cpu(tex.srvIndex));
-
-    const u32 srvIdx = tex.srvIndex;
-    standaloneTexturesByPath_.emplace(key, std::move(tex));
-    return srvIdx;
+    gpu::GpuTexture tex{};
+    if (readFileBytes(path, bytes) && decodeImageBytes(bytes, decoded))
+        tex = uploadImage(decoded, L"LibraryTexture");
+    return standaloneTexturesByPath_.emplace(key, std::move(tex)).first->second.srvIndex;
 }
 
 void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesystem::path& assetBaseDir) {
     if (!ctx_) return;
-    if (studioLightRevision_ != scene.lightRevision() || studioVisibilityRevision_ != scene.visibilityRevision() ||
-        studioStructureRevision_ != scene.structureRevision()) {
-        std::vector<GpuSceneLight> lights;
-        scene.collectGpuLights(lights);
-        const bool hasLights = !lights.empty();
-        if (hasLights != studioHasUserLights_) { studioHasUserLights_ = hasLights; ++envRevision_; }
-        studioLightRevision_ = scene.lightRevision();
-        studioVisibilityRevision_ = scene.visibilityRevision();
-        studioStructureRevision_ = scene.structureRevision();
-    }
     const u64 rev = scene.materialRevision();
     if (rev == syncedRevision_) return;
 
     const auto& assets = scene.textureAssets();
-    // P1-18: Retire GPU cache entries whose TextureAssetRecord was pruned from SceneStore
+    // Release the color and any derived map together when an asset disappears.
     std::unordered_set<Guid128, Guid128Hash> liveUids;
-    liveUids.reserve(assets.size());
     for (const auto& a : assets) liveUids.insert(a.uid);
-
-    std::vector<Guid128> staleUids;
-    for (const auto& [uid, _] : texturesByGuid_) {
-        if (!liveUids.contains(uid)) staleUids.push_back(uid);
+    bool idle = false;
+    for (auto it = texturesByGuid_.begin(); it != texturesByGuid_.end();) {
+        if (liveUids.contains(it->first)) { ++it; continue; }
+        if (!idle) { ctx_->waitIdle(); idle = true; }
+        releaseAsset(it->second);
+        it = texturesByGuid_.erase(it);
     }
-    for (const auto& [uid, _] : derivedNormalsByGuid_) {
-        if (!liveUids.contains(uid)) staleUids.push_back(uid);
-    }
-    if (!staleUids.empty()) {
-        ctx_->waitIdle();
-        for (const Guid128& uid : staleUids) {
-            if (auto it = texturesByGuid_.find(uid); it != texturesByGuid_.end()) {
-                ctx_->destroyTexture(it->second);
-                texturesByGuid_.erase(it);
-            }
-            textureHashByGuid_.erase(uid);
-            textureAlphaKindByGuid_.erase(uid);
-            if (auto dit = derivedNormalsByGuid_.find(uid); dit != derivedNormalsByGuid_.end()) {
-                ctx_->destroyTexture(dit->second);
-                derivedNormalsByGuid_.erase(dit);
-            }
-            derivedNormalHashByGuid_.erase(uid);
-        }
-    }
-
-    std::vector<u32> assetSrvs(assets.size(), kInvalidU32);
-    for (size_t i = 0; i < assets.size(); ++i) {
-        assetSrvs[i] = ensureTextureUploaded(assets[i], assetBaseDir);
-    }
-
     const auto& mats = scene.materials();
+    std::vector<u8> derive(assets.size());
+    for (const auto& m : mats) {
+        const u32 color = m.mapAssets[kMapColor];
+        if (color < assets.size() && m.mapAssets[kMapNormal] >= assets.size() &&
+            m.needsRelief()) derive[color] = 1;
+    }
+    std::vector<Texture*> images(assets.size());
+    for (size_t i = 0; i < assets.size(); ++i)
+        images[i] = ensureTextureUploaded(assets[i], assetBaseDir, derive[i] != 0);
+    const auto srvOf = [&](u32 i) {
+        return i < images.size() && images[i] ? images[i]->color.srvIndex : kInvalidU32;
+    };
     materialCount_ = static_cast<u32>(mats.size());
 
     if (materialCount_ > materialCapacity_) {
@@ -931,40 +774,26 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
     matKindFlags_.assign(materialCount_, 0u);
     for (u32 i = 0; i < materialCount_; ++i) {
         const MaterialRecord& m = mats[i];
-        GpuMaterial gm{};
-        const Vec3f linRgb = MaterialRecord::hslToLinear(m.h, m.s, m.l);
-        gm.baseColorAndEmissive = {linRgb.x, linRgb.y, linRgb.z, static_cast<f32>(m.emm * 0.01)};
-        gm.surfaceParams = {
-            static_cast<f32>(std::clamp(m.rough * 0.01, 0.0, 1.0)),
-            static_cast<f32>(std::clamp(m.metal * 0.01, 0.0, 1.0)),
-            static_cast<f32>(std::clamp(1.0 - m.opac * 0.01, 0.0, 1.0)),
-            static_cast<f32>(m.bump * 0.01)
-        };
-        gm.opticalParams = {
-            static_cast<f32>(m.ior),
-            static_cast<f32>(std::clamp(m.sss * 0.01, 0.0, 1.0)),
-            static_cast<f32>(m.sssRadius),
-            static_cast<f32>(std::clamp(m.aoStrength * 0.01, 0.0, 1.0))
-        };
-        gm.alphaNormalParams = {
-            static_cast<f32>(m.alphaMode),
-            static_cast<f32>(std::clamp(m.alphaCutoff * 0.01, 0.0, 1.0)),
-            static_cast<f32>(m.heightBump * 0.01),
-            static_cast<f32>(m.normalY)
-        };
+        GpuMaterial gm = GpuMaterial::from(m);
 
         bool anyMap = false;
         for (u32 s = 0; s < 4; ++s) {
             const u32 a0 = m.mapAssets[s];
             const u32 a1 = m.mapAssets[s + 4];
-            gm.mapSrv0[s] = (a0 < assetSrvs.size()) ? assetSrvs[a0] : kInvalidU32;
-            gm.mapSrv1[s] = (a1 < assetSrvs.size()) ? assetSrvs[a1] : kInvalidU32;
+            gm.mapSrv0[s] = srvOf(a0);
+            gm.mapSrv1[s] = srvOf(a1);
             if (gm.mapSrv0[s] != kInvalidU32 || gm.mapSrv1[s] != kInvalidU32) anyMap = true;
         }
         // Reuse a derived OpenGL normal map when no explicit normal map is connected.
         if (gm.mapSrv1[2] == kInvalidU32 && m.mapAssets[kMapColor] < assets.size() &&
-            (m.bump > 1e-4 || m.heightBump > 1e-4)) {
-            const u32 dSrv = ensureDerivedNormalUploaded(assets[m.mapAssets[kMapColor]], assetBaseDir);
+            m.needsRelief()) {
+            const auto index = m.mapAssets[kMapColor];
+            if (!derive[index]) {
+                // An explicit normal image was present but could not be decoded.
+                images[index] = ensureTextureUploaded(assets[index], assetBaseDir, true);
+                derive[index] = 1;
+            }
+            const u32 dSrv = images[index] ? images[index]->normal.srvIndex : kInvalidU32;
             if (dSrv != kInvalidU32) {
                 gm.mapSrv1[2] = dSrv;
                 gm.alphaNormalParams.w = 1.0f;
@@ -974,10 +803,8 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
         // Auto alphaMode (0): auto-link RGBA color texture alpha when present and no separate opacity map overrides it!
         u32 effAlphaMode = m.alphaMode;
         if (effAlphaMode == 0u && gm.mapSrv0[0] != kInvalidU32 && gm.mapSrv0[1] == kInvalidU32 && m.mapAssets[kMapColor] < assets.size()) {
-            if (auto ait = textureAlphaKindByGuid_.find(assets[m.mapAssets[kMapColor]].uid); ait != textureAlphaKindByGuid_.end()) {
-                if (ait->second == 1u)      effAlphaMode = 2u; // Binary alpha -> Cutout
-                else if (ait->second == 2u) effAlphaMode = 3u; // Soft alpha -> Blend
-            }
+            const Texture* image = images[m.mapAssets[kMapColor]];
+            if (image && image->alpha) effAlphaMode = image->alpha + 1u;
         }
         gm.alphaNormalParams.x = static_cast<f32>(effAlphaMode);
         const bool isCutout = (effAlphaMode == 2u) && (gm.mapSrv0[0] != kInvalidU32 || gm.mapSrv0[1] != kInvalidU32);
@@ -985,10 +812,6 @@ void MaterialSystem::syncFromScene(const SceneStore& scene, const std::filesyste
         const bool isTrans  = !isCutout && (m.opac > 0.1 || hasTexBlend);
         if (isTrans)  matKindFlags_[i] |= 1u;
         if (isCutout) matKindFlags_[i] |= 2u;
-        gm.channels[0] = m.opacityChannel;
-        gm.channels[1] = m.roughChannel;
-        gm.channels[2] = m.metalChannel;
-        gm.channels[3] = m.aoChannel;
         gm.flags[0]    = (anyMap ? 1u : 0u) | (isTrans ? 2u : 0u) | (isCutout ? 4u : 0u);
         packed[i] = gm;
     }

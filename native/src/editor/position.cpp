@@ -1,6 +1,25 @@
 #include "editor/position.hpp"
+#include "scene/viewport_camera.hpp"
 
 namespace frame::editor {
+// The authored curve stays in its view plane. Perspective presents neutral PSR.
+bool placeSpline(ViewKind view, SplinePlacement& result, const Mat4d* drawingPlane) {
+    result = {};
+    auto& m = result.local.m;
+    if (view == ViewKind::Perspective && drawingPlane) {
+        result.local = *drawingPlane;
+    } else if (view == ViewKind::Front) {
+        m[0] = m[10] = 0;
+        m[2] = -1;
+        m[8] = 1;
+    } else if (view != ViewKind::Right) {
+        m[5] = m[10] = 0;
+        m[6] = 1;
+        m[9] = -1;
+    }
+    return view != ViewKind::Perspective || Mat4d::tryInverseAffine(result.local, result.pivot);
+}
+
 bool validPosition(Vec3d v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }

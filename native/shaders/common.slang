@@ -34,7 +34,7 @@ struct FrameConstants {
 struct GpuSceneLight {
     float4 posOrDirGpuOrigin; // xyz = direction toward light (w=0) or position relative to gpuOrigin (w=1)
     float4 colorAndIntensity; // rgb = linear color, w = intensity
-    float4 params;            // x = radius, y = enabled
+    float4 params;            // x = radius, y = positive sharpness when enabled, zw = raster energy and path flux
 };
 
 ConstantBuffer<FrameConstants> gFrame : register(b1);
@@ -170,6 +170,25 @@ static const uint kTriCurvatureMaskBit     = 1u << 22;
 static const uint kVisTransparentBit       = 0x80000000u;
 static const uint kInvalidVisId            = 0xFFFFFFFFu;
 static const uint kMeshDispatchDimX        = 1024u;
+
+// Large palettes append packed high bytes, or full slots above 65535 entries.
+// LOD1 proxy triangles have no per-face material.
+inline uint triangleMaterial(GpuMeshDesc mesh, uint flags, uint triangle, uint slot) {
+    if ((flags & kGpuInstanceOverrideMeshMats) == 0u && gFrame.bindless3.y != kInvalidVisId &&
+        (slot != 0u || mesh.matTableCount > 255u)) {
+        StructuredBuffer<uint> table = ResourceDescriptorHeap[gFrame.bindless3.y];
+        if (mesh.matTableCount > 255u && triangle < mesh.totalTriangles) {
+            uint extra = mesh.matTableBase + mesh.matTableCount;
+            if (mesh.matTableCount > 65535u) slot = table[extra + triangle];
+            else {
+                uint high = table[extra + (triangle >> 2u)];
+                slot |= ((high >> ((triangle & 3u) * 8u)) & 255u) << 8u;
+            }
+        }
+        if (slot != 0u && slot <= mesh.matTableCount) return table[mesh.matTableBase + slot - 1u];
+    }
+    return (flags & kEntityUseMaterialId) != 0u ? (flags >> 8u) & 0xFFFFFFu : kInvalidVisId;
+}
 
 inline float3 transformPointGpuOrigin(GpuInstanceData inst, float3 p) {
     return float3(

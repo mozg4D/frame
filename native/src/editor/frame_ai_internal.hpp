@@ -48,16 +48,20 @@
 
 namespace frame::editor::ai_detail {
 
-void appendJsonNumber(std::string& out, f64 value, int precision = std::numeric_limits<f64>::max_digits10);
+constexpr bool occurrenceOwner(EntityKind kind) {
+    return kind == EntityKind::Instance || kind == EntityKind::Symmetry || kind == EntityKind::Cloner;
+}
+
 std::string objectType(const SceneStore& scene, EntityId id, const hash::FrameValue* plugin);
 
+bool readNativeParameter(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                         EntityId id, std::string_view type, std::string_view key, FrameValue& out);
 bool decodeArgumentText(std::string_view src, FrameValue& out);
 void normalizeAuthorNumbers(FrameValue& value);
 FrameValue authorValue(FrameValue value);
 bool exactIndex(const FrameValue& value, i64& out);
 bool integerList(const FrameValue& value, std::vector<i64>& out);
 
-std::optional<std::string> frameValueJson(const hash::FrameValue& value);
 
 std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityId id);
 
@@ -80,6 +84,7 @@ std::string canonicalShadingName(u8 mode);
 
 bool parseCanonicalShadingMode(std::string_view raw, u8& outCode, std::string& outName);
 
+const CanonicalMesh* inspectionMesh(SceneStore& scene, std::vector<CanonicalMesh>& meshes, EntityId owner);
 u32 countCanonicalLogicalVertices(const CanonicalMesh& cm);
 u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
                                 std::vector<f32>& outPosMm,
@@ -87,6 +92,7 @@ u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
                                 bool& outAllFinite,
                                 bool& outIndicesValid);
 
+bool setPlantProperty(plants::PlantParams& p, std::string_view key, const FrameValue& value);
 bool validateCanonicalParams(std::string_view typeName, const FrameValue& params, std::string& outErr);
 
 bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32& outIdx);
@@ -122,7 +128,7 @@ struct CollabRequestRecord {
     i64         startedAtMs  = 0;
     i64         finishedAtMs = 0;
     std::shared_ptr<const CollabFailure> error;
-    std::string resultJson;
+    std::shared_ptr<reply::Data> result;
     bool        resultAvailable = true;
     size_t      payloadBytes = 0;
 };
@@ -131,7 +137,12 @@ struct CollabSession {
     std::string id;
     std::string name;
     std::string task;
-    u32         ttlSeconds  = 1800u;
+    i64         ttlSeconds  = 1800;
+    void renew(i64 now) {
+        lastSeenMs = now;
+        constexpr i64 maxTime = 9007199254740991ll;
+        expiresAtMs = ttlSeconds > (maxTime - now) / 1000 ? maxTime : now + ttlSeconds * 1000;
+    }
     i64         lastSeenMs  = 0;
     i64         expiresAtMs = 0;
     u32         pending     = 0u;
@@ -153,6 +164,7 @@ struct CollabEvent {
     std::string type;
     std::string documentId;
     std::string sessionId;
+    size_t retainedBytes = 0;
     std::string toSessionId;
     struct Participant { std::string name, task; };
     struct Departure { std::string reason; };
@@ -173,13 +185,12 @@ struct CollabEvent {
 struct FrameAiSessionState {
     std::shared_ptr<PluginHost>              ownedPlugins;
     PluginHost*                              plugins = nullptr;
-    io::FileInstanceManager                  fileMgr;
+    std::shared_ptr<io::FileInstanceManager> fileMgr;
     // Public IDs are opaque strings. A numeric prefix does not own a file.
     std::unordered_map<std::string, std::vector<u8>> exportHandles;
     std::deque<std::string>                          exportHandleOrder;
     size_t                                           exportHandleBytes = 0;
     u32                                      nextExportHandle = 1;
-    static constexpr size_t kMaxExportHandles = 16u;
     static constexpr size_t kMaxExportBytes   = 128u * 1024u * 1024u;
     void clearExportHandles() {
         exportHandles.clear();
@@ -189,20 +200,18 @@ struct FrameAiSessionState {
     bool releaseExportHandle(const std::string& id) {
         auto it = exportHandles.find(id);
         if (it == exportHandles.end()) return false;
-        exportHandleBytes -= std::min(exportHandleBytes, it->second.size());
+        exportHandleBytes -= std::min(exportHandleBytes, it->second.capacity());
         exportHandles.erase(it);
         exportHandleOrder.erase(std::remove(exportHandleOrder.begin(), exportHandleOrder.end(), id), exportHandleOrder.end());
         return true;
     }
     bool retainExportHandle(const std::string& id, std::vector<u8>&& data) {
-        const size_t sz = data.size();
-        while (!exportHandleOrder.empty() &&
-               (exportHandles.size() >= kMaxExportHandles ||
-                (exportHandleBytes + sz > kMaxExportBytes && !exportHandles.empty()))) {
+        const size_t sz = data.capacity();
+        while (!exportHandleOrder.empty() && exportHandleBytes + sz > kMaxExportBytes) {
             const std::string victim = exportHandleOrder.front();
             exportHandleOrder.pop_front();
             if (auto vit = exportHandles.find(victim); vit != exportHandles.end()) {
-                exportHandleBytes -= std::min(exportHandleBytes, vit->second.size());
+                exportHandleBytes -= std::min(exportHandleBytes, vit->second.capacity());
                 exportHandles.erase(vit);
             }
         }
@@ -212,8 +221,6 @@ struct FrameAiSessionState {
         exportHandleOrder.push_back(id);
         return true;
     }
-    std::string                              currentFilePath;
-    bool                                     externalModified = false;
     bool                                     pendingFileReq   = false;
     std::string                              requestedFilePath;
     bool                                     hostConnected    = false;
@@ -269,6 +276,7 @@ struct FrameAiSessionState {
     // borrows at most 128 nodes and drops them before erasing their session.
     std::deque<std::pair<const CollabSession*, CollabRequestRecord*>> collabResults;
     size_t                                          collabResultBytes = 0;
+    size_t                                          collabEventBytes = 0;
     std::unordered_map<std::string, CollabSession>  collabSessions;
     std::vector<std::string>                        collabSessionOrder;
     std::unordered_map<std::string, CollabClaim>    collabClaims;
@@ -440,10 +448,14 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
                                                                                std::optional<std::vector<MaterialFaceTag>> beforeMatTags = std::nullopt,
                                                                                bool beforeHadMesh = true,
                                                                                u32 beforeMeshIdx = kInvalidU32,
-                                                                               std::optional<MorphTag> beforeMorph = std::nullopt) {
+                                                                               std::optional<MorphTag> beforeMorph = std::nullopt,
+                                                                               std::shared_ptr<CanonicalMesh> beforeQuad = {}) {
         if (!meshes || mi >= meshes->size()) return;
         const u32 undoMeshIdx = (beforeMeshIdx != kInvalidU32) ? beforeMeshIdx : mi;
-        CanonicalMesh after = (*meshes)[mi];
+        // Quad Patch history holds the authored meshes, never a second
+        // copy of their tessellations, cages or acceleration structures.
+        auto afterQuad = beforeQuad ? scene.quadPatchTag(id)->sourceBackup : nullptr;
+        CanonicalMesh after = afterQuad ? CanonicalMesh{} : (*meshes)[mi];
         auto matTagsBytes = [](const std::vector<MaterialFaceTag>& tags) -> u64 {
             u64 b = static_cast<u64>(tags.capacity()) * sizeof(MaterialFaceTag);
             for (const auto& t : tags) {
@@ -468,7 +480,8 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
         HistoryEntry he{};
         he.label = label;
         HistoryCustomOp op{};
-        op.approxBytes = canonicalMeshBytes(before) + canonicalMeshBytes(after) +
+        op.approxBytes = canonicalMeshBytes(beforeQuad ? *beforeQuad : before) +
+                         canonicalMeshBytes(afterQuad ? *afterQuad : after) +
                          (hasMatTags ? (matTagsBytes(bTags) + matTagsBytes(aTags)) : 0ull) +
                          (hasMorph ? (sizeof(MorphTag) * (aMorph ? 2u : 1u) + morphTagHeapBytes(bMorph) +
                                       (aMorph ? morphTagHeapBytes(*aMorph) : 0ull)) : 0ull) + 256u;
@@ -477,14 +490,15 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
         const Guid128 g = scene.isAlive(id) ? scene.guids()[scene.toDense(id)] : Guid128{};
         op.sceneUndoFn = [meshes, restoreCompSel, mi, undoMeshIdx, beforeHadMesh, g, b = std::move(before),
                           bSel = std::move(beforeSel), hasMatTags, bt = std::move(bTags),
-                          hasMorph, bm = std::move(bMorph)](SceneStore& self) {
+                          hasMorph, bm = std::move(bMorph), quad = std::move(beforeQuad)](SceneStore& self) {
             const EntityId eid = self.findByGuid(g);
             if (beforeHadMesh) {
-                if (undoMeshIdx == mi && mi < meshes->size()) {
+                if (!quad && undoMeshIdx == mi && mi < meshes->size()) {
                     (*meshes)[mi] = b;
                 }
                 if (eid.isValid() && self.isAlive(eid) && undoMeshIdx < meshes->size()) {
                     self.setMeshIndex(eid, undoMeshIdx, (*meshes)[undoMeshIdx].sphere);
+                    if (quad) self.ensureQuadPatchTag(eid).resetSource(quad);
                     if (hasMatTags) self.setMaterialTags(eid, bt);
                     if (hasMorph) { self.ensureMorphTag(eid) = bm; self.markCadDirty(); }
                 }
@@ -497,12 +511,13 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
         };
         op.sceneRedoFn = [meshes, restoreCompSel, mi, g, a = std::move(after),
                           aSel = std::move(afterSel), hasMatTags, at = std::move(aTags),
-                          hasMorph, am = std::move(aMorph)](SceneStore& self) {
+                          hasMorph, am = std::move(aMorph), quad = std::move(afterQuad)](SceneStore& self) {
             if (mi < meshes->size()) {
-                (*meshes)[mi] = a;
+                if (!quad) (*meshes)[mi] = a;
                 const EntityId eid = self.findByGuid(g);
                 if (eid.isValid() && self.isAlive(eid)) {
                     self.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                    if (quad) self.ensureQuadPatchTag(eid).resetSource(quad);
                     if (hasMatTags) self.setMaterialTags(eid, at);
                     if (hasMorph) {
                         if (am) self.ensureMorphTag(eid) = *am;
@@ -552,8 +567,14 @@ inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* me
     };
 }
 
+void bindSplineReply(CommandResult& result, std::string_view name,
+                     std::shared_ptr<const SplineCageData> cage, bool editable);
+
 void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state);
+
+CommandResult includeMaterialWarnings(CommandResult result, std::vector<MaterialDiagnosticWarning> warnings,
+                                      const CommandArgs& args, bool always = false);
 
 void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state);

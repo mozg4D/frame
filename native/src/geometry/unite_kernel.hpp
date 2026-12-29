@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace frame::unite_kernel {
 
@@ -14,6 +15,30 @@ struct V {
 
 struct Surface;
 struct Volume;
+
+// Hermite records pack x and y into 15 bits each. The longest grid axis
+// includes ceil(2.x) cells of origin jitter and four cells of outer padding.
+inline constexpr U maxGridAxis = 1u << 15;
+inline constexpr U maxResolution = maxGridAxis - 7;
+bool valid_resolution(double resolution);
+bool grid_fits(U resolution, double dx, double dy, double dz, U bindingBytes = UINT32_MAX);
+
+struct SlabLayout {
+    U depth = 0;
+    U hermiteRecords = 0;
+};
+struct RasterLayout {
+    int dims[3]{}, fp = 0;
+    float origin[3]{}, inv = 0;
+    SlabLayout slab{};
+    U rangeCount = 0;
+};
+static_assert(sizeof(RasterLayout) == 11 * sizeof(U));
+SlabLayout slab_layout(U nx, U ny, U nz, U bindingBytes);
+// Stable regrouping by nesting depth. On success levels holds the per-level
+// counts and triangles are written to output (native) or in place (worker).
+bool prepare_raster(V* soup, U retained, U* levels, U resolution, double cellSize,
+                    U bindingBytes, RasterLayout& layout, std::vector<float>* output = nullptr);
 
 // Prepare polygon soup for directional solid rasterization.
 // stats[13]: retained, duplicates, degenerate, open edges, multi edges,

@@ -1,19 +1,24 @@
+#include "editor/command_service.hpp"
 #include "viewport_tools.hpp"
+#include "core/expansion_budget.hpp"
 #include "mcp_bridge_client.hpp"
 #include "../mcp_hub/mcp_json.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/author_contract.hpp"
 #include "render/sample_count.hpp"
+#include "editor/pixel_plan.hpp"
 #include <cstring>
+#include <semaphore>
 
 FRAME_EXPORT_DX12_AGILITY_SDK()
 
 using namespace frame;
 using namespace frame::app;
+namespace reply = frame::editor::reply;
 
 int main(int argc, char** argv) {
-    SceneStore::availableOccurrenceBytes = []() -> u64 {
+    ExpansionBudget::queryBytes = []() -> u64 {
         MEMORYSTATUSEX stats{};
         stats.dwLength = sizeof(stats);
         return GlobalMemoryStatusEx(&stats) ? std::min(stats.ullAvailPageFile, stats.ullAvailPhys) : UINT64_MAX;
@@ -264,6 +269,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    static auto& patchDevice = dx12;
+    patch_lod::queryResources = [] {
+        patch_lod::Resources limits{};
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (auto* adapter = patchDevice.adapter(); adapter &&
+            SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget)
+            limits.device = info.Budget - std::min(info.Budget, info.CurrentUsage);
+        return limits;
+    };
+
     std::wstring initialWinTitle = L"Frame";
     if (exePlayerMode && !exePlayerManifest.title.empty()) {
         const int wlen = MultiByteToWideChar(CP_UTF8, 0, exePlayerManifest.title.c_str(), -1, nullptr, 0);
@@ -423,7 +438,7 @@ int main(int argc, char** argv) {
     }
 
     render::MaterialSystem materials;
-    materials.init(dx12);
+    materials.init(dx12, &jobs);
     materials.setFallbackAssetDir(embeddedAssetsDir);
     hash::setFallbackAssetRoots({exeDir, exeDir / ".." / ".." / "..", embeddedAssetsDir});
 
@@ -566,21 +581,36 @@ int main(int argc, char** argv) {
         return isSurfaceSnapShadingMode(mode);
     };
     hostViewport.mainPerspective = &panes[0].cam;
+    hostViewport.decodeImage = [](std::span<const u8> bytes, std::vector<u8>& pixels, u32& w, u32& h) {
+        render::DecodedImageRgba8 image;
+        if (!render::MaterialSystem::decodeImageBytes(bytes, image)) return false;
+        w = image.width;
+        h = image.height;
+        pixels = std::move(image.pixels);
+        return true;
+    };
     hostViewport.evaluateHierarchy = [&]() {
         if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
     };
+    bool dxrBlasDirty = false;
+    auto rebuildChangedMesh = [&](u32 mi) {
+        assets.rebuildMesh(mi);
+        if (!gpuMeshesDirty && (mi >= assets.meshlets.size() || !renderer.replaceMesh(mi, assets.meshlets[mi])))
+            gpuMeshesDirty = true;
+        if (pathTracer.isSupported()) dxrBlasDirty = true;
+    };
     scene.hostPatchPublisher = [&](std::span<const u32> rebuilt) {
-        for (u32 mi : rebuilt) assets.rebuildMesh(mi);
-        gpuMeshesDirty = true;
+        const auto existing = assets.meshlets.size();
+        if (assets.syncAppendedFromCanonical()) gpuMeshesDirty = true;
+        for (u32 mi : rebuilt) if (mi < existing) rebuildChangedMesh(mi);
         scene.setSurfaceClonerMeshes(assets.canonical);
-        scene.evaluateHierarchy(jobs);
+        if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
     };
     hostViewport.stockSearchRoots = stockExtraSearchRoots();
     hostViewport.addStockMesh = [&](CanonicalMesh&& mesh) {
         gpuMeshesDirty = true;
         return assets.addMesh(std::move(mesh));
     };
-    editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
 
     CameraPoseSnapshot prePanPose{};
     bool               prePanPoseValid = false;
@@ -589,9 +619,14 @@ int main(int argc, char** argv) {
 
     mesh_edit::ComponentSelection  compSel{};
     mesh_edit::LogicalMeshTopology compTopo{};
+    struct SoftPreview {
+        std::vector<f32> weights;
+        std::vector<u32> seeds;
+        Mat4d world{};
+        f64 radius = 0.0;
+    } softPreview;
     u32                            compTopoMeshIdx = kInvalidU32;
     bool                           compTopoDirty   = true;
-    bool                           dxrBlasDirty    = false;
 
     spline_edit::SplineSelection   splineSel{};
     EntityId                       splineSelOwner  = EntityId::invalid();
@@ -645,15 +680,15 @@ int main(int argc, char** argv) {
         return activeSpline;
     };
 
-    std::filesystem::path currentFilePath = openFilePath;
-    io::FileInstanceManager fileInstanceMgr;
+    hostViewport.projectFiles = std::make_shared<io::FileInstanceManager>();
+    auto& fileInstanceMgr = *hostViewport.projectFiles;
+    fileInstanceMgr.setRootScenePath(openFilePath);
+    const auto& currentFilePath = fileInstanceMgr.rootScenePath();
     std::filesystem::file_time_type rootFileLastWrite{};
     u64 rootFileLastSize = 0;
     bool rootFileWatchValid = false;
-    bool rootFileExternalDirty = false;
     auto recordRootFileStamp = [&](const std::filesystem::path& p) {
         rootFileWatchValid = false;
-        rootFileExternalDirty = false;
         if (p.empty()) return;
         std::error_code ec;
         if (std::filesystem::exists(p, ec)) {
@@ -748,15 +783,35 @@ int main(int argc, char** argv) {
         dxrBlasDirty = false;
     };
 
+    // Offscreen renders can run before the next viewport tick. Both paths need
+    // the same packed mask, including edits that leave the palette unchanged.
+    u64 lastMeshPaletteRev = scene.meshPaletteRevision();
+    auto syncMeshPalettes = [&]() {
+        if (lastMeshPaletteRev == scene.meshPaletteRevision() || gpuMeshesDirty) return;
+        lastMeshPaletteRev = scene.meshPaletteRevision();
+        for (u32 mi = 0; mi < assets.canonical.size() && mi < assets.meshlets.size(); ++mi) {
+            auto& draw = assets.meshlets[mi];
+            const auto& mesh = assets.canonical[mi];
+            const bool remapped = draw.materialTable != mesh.materialPalette;
+            const bool slotsChanged = draw.syncMaterialTable(mesh);
+            if ((slotsChanged || remapped) && renderer.isMeshResident(mi) &&
+                !renderer.updateMeshMaterialTableInPlace(mi, draw, slotsChanged)) {
+                gpuMeshesDirty = true;
+                break;
+            }
+        }
+    };
+
     auto syncGpuMeshes = [&]() {
         assets.collectGarbage(scene, meshRefMask, meshLiveMask);
         fileInstanceMgr.pruneDeadMeshSlots(meshRefMask);
         lastAssetGcStructRev = scene.structureRevision();
         lastAssetGcHistRev   = scene.historyEvictionRevision();
         for (size_t i = 0; i < assets.canonical.size() && i < assets.meshlets.size(); ++i) {
-            assets.meshlets[i].materialTable = assets.canonical[i].materialPalette;
+            assets.meshlets[i].syncMaterialTable(assets.canonical[i]);
         }
         renderer.uploadMeshes(assets.meshlets, meshLiveMask);
+        lastMeshPaletteRev = scene.meshPaletteRevision();
         gpuMeshesDirty = false;
         if (pathTracer.isSupported()) dxrBlasDirty = true;
     };
@@ -779,6 +834,7 @@ int main(int argc, char** argv) {
         if (scene.kinds()[slot] != EntityKind::Mesh) return false;
         const u32 mIdx = scene.meshIndices()[slot];
         if (mIdx >= assets.canonical.size()) return false;
+        if (compTopoMeshIdx != mIdx || compTopoDirty) softPreview.weights.clear();
         if (compTopoMeshIdx != mIdx) {
             compTopo = mesh_edit::LogicalMeshTopology::build(assets.canonical[mIdx]);
             compSel.clear();
@@ -909,7 +965,7 @@ int main(int argc, char** argv) {
                              (hasMatTagsSnap ? (matTagsBytes(beforeMatTags) + matTagsBytes(afterMatTags)) : 0ull) +
                              256u;
 
-        auto restoreSelectionSafe = [&scene, &compSel, &compTopo, &compTopoMeshIdx, &compTopoDirty, &editMode, &gizmo, meshIdx, savedOwnerGuid, savedEditMode](
+        auto restoreSelectionSafe = [&scene, &compSel, &compTopo, &softPreview, &compTopoMeshIdx, &compTopoDirty, &editMode, &gizmo, meshIdx, savedOwnerGuid, savedEditMode](
                                         const mesh_edit::ComponentSelection& srcSel,
                                         const CanonicalMesh& m,
                                         const editor::TransformGizmo::TempComponentPivotState& pivState) {
@@ -923,6 +979,7 @@ int main(int argc, char** argv) {
             compSel.meshIndex = meshIdx;
             const u32 tc = static_cast<u32>(m.indices.size() / 3u);
             std::erase_if(compSel.faces, [tc](u32 f) { return f >= tc; });
+            softPreview.weights.clear();
             compTopo        = mesh_edit::LogicalMeshTopology::build(m);
             compTopoMeshIdx = meshIdx;
             compTopoDirty   = false;
@@ -1026,7 +1083,7 @@ int main(int argc, char** argv) {
         compSel.clear();
         compTopoDirty = true;
         editMode = mesh_edit::EditMode::Object;
-        currentFilePath.clear();
+        fileInstanceMgr.noteRootDocumentEvent({}, "reset", scene);
         recordRootFileStamp({});
         updateWindowTitle();
         editorUi.resetForNewScene();
@@ -1130,17 +1187,65 @@ int main(int argc, char** argv) {
     };
     loadRecentFiles();
 
+    constexpr std::array savedModes{render::ShadingMode::Solid, render::ShadingMode::SolidWire,
+        render::ShadingMode::SolidIsoparms, render::ShadingMode::Wireframe, render::ShadingMode::IsoparmsOnly,
+        render::ShadingMode::Off, render::ShadingMode::Render, render::ShadingMode::RenderWire,
+        render::ShadingMode::RenderIsoparms};
+    auto shadingModeToSavedCode = [&](render::ShadingMode mode) -> u8 {
+        const auto it = std::find(savedModes.begin(), savedModes.end(), mode);
+        return it == savedModes.end() ? u8{2} : static_cast<u8>(it - savedModes.begin());
+    };
+    auto savedCodeToShadingMode = [&](u8 code) {
+        return savedModes[code < savedModes.size() ? code : 2u];
+    };
+    auto restoreSavedViews = [&] {
+        for (u8 i = 0; i < 4; ++i) panes[i].shadingMode = savedCodeToShadingMode(scene.savedViewShading(i));
+        activePaneIdx = std::min<u32>(scene.savedActiveViewIndex(), 3u);
+        quadView = !scene.savedSingleView();
+    };
+    auto refreshLinkedParts = [&](bool verify) {
+        auto update = fileInstanceMgr.refresh(scene, assets.canonical, jobs, verify);
+        if (!update.message.empty()) statusBanner = update.message;
+        if (update.published) {
+            scene.hostPatchPublisher(update.meshes);
+            notifyFileInstanceUpdate(update.parts);
+        }
+        return update;
+    };
+    hostViewport.refreshLinkedParts = refreshLinkedParts;
+    hostViewport.onSaved = [&](const std::filesystem::path& path) {
+        recordRootFileStamp(path);
+        recordRecentFile(path);
+        updateWindowTitle();
+    };
+    editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
+
+    auto bindOpenedDocument = [&](const std::filesystem::path& path) {
+        recordRootFileStamp(path);
+        fileInstanceMgr.noteRootDocumentEvent(path, path.empty() ? "reset" : "opened", scene);
+        recordRecentFile(path);
+        updateWindowTitle();
+        if (resetTransientTools) resetTransientTools();
+        editorUi.resetForNewScene();
+        stackPicker.reset();
+        for (auto& p : panes) p.cam.resetSurfaceMemory();
+        compSel.clear();
+        compTopoDirty = true;
+        editMode = mesh_edit::EditMode::Object;
+    };
+
     auto loadSceneFile = [&](const std::filesystem::path& path, bool merge, bool recordMergeUndo = true,
-                             const char** errorCode = nullptr) -> bool {
+                             const char** errorCode = nullptr,
+                             std::optional<std::span<const u8>> payload = std::nullopt) -> bool {
         scene.documentation().sealUndoBarrier();
         const std::string ext = lowerExtension(path);
         const std::string pathUtf8 = pathToUtf8(path);
         const std::string fileUtf8 = pathToUtf8(path.filename());
         std::string err;
 
-        if (ext == ".hash") {
+        if (ext == ".hash" || (payload && ext.empty())) {
             hash::HashDocument doc{};
-            if (!hash::loadHashFile(path, doc, &err)) {
+            if (!(payload ? hash::decodeHashBytes(*payload, doc, &err) : hash::loadHashFile(path, doc, &err))) {
                 statusBanner = "Open failed: " + err;
                 std::fprintf(stderr, "[HASH] Failed to open %s: %s\n", pathUtf8.c_str(), err.c_str());
                 return false;
@@ -1152,26 +1257,7 @@ int main(int argc, char** argv) {
                     statusBanner = imp.authorError.code ? std::move(imp.authorError.message) : "Merge failed";
                     return false;
                 }
-                scene.ensureDefaultMaterial();
-                if (gpuPatchFn && scene.hasCadGenerators()) {
-                    scene.markSplinePatchesDirtyForGpu();
-                    std::vector<u32> reb;
-                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                        while (assets.meshlets.size() < assets.canonical.size()) {
-                            const u32 idx = static_cast<u32>(assets.meshlets.size());
-                            assets.spheres.push_back(assets.canonical[idx].sphere);
-                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                        }
-                        for (u32 mi : reb) {
-                            if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
-                        }
-                    }
-                }
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
+                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
                 syncGpuMeshes();
                 statusBanner = "Merged " + fileUtf8 + " (+" + std::to_string(imp.importedEntities) + " objs)";
             } else {
@@ -1182,36 +1268,10 @@ int main(int argc, char** argv) {
                 }
                 clearDocumentTextures();
                 installSceneMeshes(hashMeshes);
-                scene.ensureDefaultMaterial();
-                if (gpuPatchFn && scene.hasCadGenerators()) {
-                    scene.markSplinePatchesDirtyForGpu();
-                    std::vector<u32> reb;
-                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                        while (assets.meshlets.size() < assets.canonical.size()) {
-                            const u32 idx = static_cast<u32>(assets.meshlets.size());
-                            assets.spheres.push_back(assets.canonical[idx].sphere);
-                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                        }
-                        for (u32 mi : reb) {
-                            if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
-                        }
-                    }
-                }
+                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
                 syncGpuMeshes();
 
-                currentFilePath = path;
-                recordRootFileStamp(path);
-                fileInstanceMgr.noteRootDocumentEvent(path, "opened", scene);
-                recordRecentFile(path);
-                updateWindowTitle();
-                if (resetTransientTools) resetTransientTools();
-                editorUi.resetForNewScene();
-                stackPicker.reset();
-                for (auto& p : panes) p.cam.resetSurfaceMemory();
-                compSel.clear();
-                compTopoDirty = true;
-                editMode = mesh_edit::EditMode::Object;
-
+                bindOpenedDocument(payload ? std::filesystem::path{} : path);
                 if (!imp.importedCamera) {
                     frameAllPanes(scene, panes);
                 } else {
@@ -1225,29 +1285,10 @@ int main(int argc, char** argv) {
                 }
                 const bool hasCliShade = initialRenderI || initialRenderW || initialRender || initialIso ||
                                          initialWireSolid || initialWireOnly || initialSolid;
-                if (!hasCliShade) {
-                    auto mapSavedShade = [](u8 s) -> render::ShadingMode {
-                        switch (s) {
-                        case 0u: return render::ShadingMode::Solid;
-                        case 1u: return render::ShadingMode::SolidWire;
-                        case 2u: return render::ShadingMode::SolidIsoparms;
-                        case 3u: return render::ShadingMode::Wireframe;
-                        case 4u: return render::ShadingMode::IsoparmsOnly;
-                        case 5u: return render::ShadingMode::Off;
-                        case 6u: return render::ShadingMode::Render;
-                        case 7u: return render::ShadingMode::RenderWire;
-                        case 8u: return render::ShadingMode::RenderIsoparms;
-                        default: return render::ShadingMode::SolidIsoparms;
-                        }
-                    };
-                    for (u32 pi = 0; pi < 4u; ++pi) {
-                        panes[pi].shadingMode = mapSavedShade(scene.savedViewShading(static_cast<u8>(pi)));
-                    }
-                    activePaneIdx = std::min<u32>(scene.savedActiveViewIndex(), 3u);
-                    quadView      = !scene.savedSingleView();
-                }
-                statusBanner = "Opened " + fileUtf8 + " (" + std::to_string(imp.importedMaterials) + " mats, " +
-                               std::to_string(imp.importedFaceMasks) + " masks)";
+                if (!hasCliShade || payload) restoreSavedViews();
+                if (payload) statusBanner = "Opened base64 HASH (" + std::to_string(imp.importedEntities) + " entities)";
+                else statusBanner = "Opened " + fileUtf8 + " (" + std::to_string(imp.importedMaterials) + " mats, " +
+                                    std::to_string(imp.importedFaceMasks) + " masks)";
             }
             std::printf("[HASH] %s %s: %u entities, %u meshes (%u SplinePatches), %u mats, %u assets, %u masks\n",
                         merge ? "Merged" : "Loaded", pathUtf8.c_str(), imp.importedEntities, imp.importedMeshes,
@@ -1257,21 +1298,9 @@ int main(int argc, char** argv) {
 
         // Industry 3D & Vector formats: .glb, .gltf, .obj, .stl, .ply, .vtk, .3mf, .svg, .dxf
         io::MeshImportResult res{};
-        bool ok = false;
         std::vector<CanonicalMesh> tempMeshes;
-        std::vector<CanonicalMesh>& targetMeshes = merge ? assets.canonical : tempMeshes;
-
-        if (ext == ".glb")      ok = io::loadGlbFile(path, scene, targetMeshes, jobs, res, merge, &err);
-        else if (ext == ".obj") ok = io::loadObjFile(path, scene, targetMeshes, jobs, res, merge, 0.001, &err);
-        else if (ext == ".stl") ok = io::loadStlFile(path, scene, targetMeshes, jobs, res, merge, 0.001, &err);
-        else if (ext == ".step" || ext == ".stp") ok = io::importStepFile(path, scene, targetMeshes, jobs, res, merge, &err);
-        else if (ext == ".ply" || ext == ".vtk" || ext == ".3mf" || ext == ".svg" || ext == ".dxf" || ext == ".gltf") {
-            ok = io::loadExtraFormatFile(path, scene, targetMeshes, jobs, res, merge, 0.001, &err);
-        } else {
-            statusBanner = "Unsupported format: " + ext;
-            return false;
-        }
-
+        auto& targetMeshes = merge ? assets.canonical : tempMeshes;
+        const bool ok = io::loadExtraFormatFile(path, scene, targetMeshes, jobs, res, merge, 0.001, &err, payload);
         if (!ok) {
             statusBanner = "Import failed: " + err;
             std::fprintf(stderr, "[IO] Failed to load %s: %s\n", pathUtf8.c_str(), err.c_str());
@@ -1280,11 +1309,7 @@ int main(int argc, char** argv) {
 
         if (merge) {
             scene.ensureDefaultMaterial();
-            while (assets.meshlets.size() < assets.canonical.size()) {
-                const u32 idx = static_cast<u32>(assets.meshlets.size());
-                assets.spheres.push_back(assets.canonical[idx].sphere);
-                assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-            }
+            assets.syncAppendedFromCanonical();
             syncGpuMeshes();
             statusBanner = "Merged " + fileUtf8 + " (+" + std::to_string(res.importedEntities) + " objs)";
         } else {
@@ -1292,17 +1317,7 @@ int main(int argc, char** argv) {
             installSceneMeshes(tempMeshes);
             scene.ensureDefaultMaterial();
             syncGpuMeshes();
-            currentFilePath = path;
-            fileInstanceMgr.noteRootDocumentEvent(path, "opened", scene);
-            recordRecentFile(path);
-            updateWindowTitle();
-            if (resetTransientTools) resetTransientTools();
-            editorUi.resetForNewScene();
-            stackPicker.reset();
-            for (auto& p : panes) p.cam.resetSurfaceMemory();
-            compSel.clear();
-            compTopoDirty = true;
-            editMode = mesh_edit::EditMode::Object;
+            bindOpenedDocument(payload ? std::filesystem::path{} : path);
             scene.evaluateHierarchy(jobs);
             {
                 // Match index.html STL/mesh import framing floor (100 mm cube half-diagonal = 0.0866 m)
@@ -1328,40 +1343,19 @@ int main(int argc, char** argv) {
     render::ViewportTargets mainTargets;
     mainTargets.resize(dx12, mainWin.width(), mainWin.height());
 
-    std::function<void(const std::string& format)> beforeSaveLifecycleHook;
 
     auto exportSceneFile = [&](const std::filesystem::path& path) -> bool {
-        if (beforeSaveLifecycleHook) beforeSaveLifecycleHook(lowerExtension(path));
-        scene.documentation().sealUndoBarrier();
         const std::string ext = lowerExtension(path);
+        if (ext == ".hash" || ext.empty()) {
+            auto target = path;
+            if (ext.empty()) target += ".hash";
+            auto saved = cmdBus.dispatch("scene.saveAs", {{"path", pathToUtf8(target)}});
+            statusBanner = std::move(saved.message);
+            return saved.ok;
+        }
+        if (cmdBus.beforeSave) cmdBus.beforeSave(ext);
         const std::string fileUtf8 = pathToUtf8(path.filename());
         std::string err;
-        if (ext == ".hash" || ext.empty()) {
-            scene.setSavedDisplayUnit(static_cast<u8>(editorUi.displayUnit()));
-            for (u8 pi = 0u; pi < 4u; ++pi) {
-                scene.setSavedViewShading(pi, static_cast<u8>(panes[pi].shadingMode));
-            }
-            scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
-            scene.setSavedSingleView(!quadView);
-            std::vector<u8> bytes;
-            if (!hash::exportSceneToHash(scene, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
-                statusBanner = "Save failed: HASH encode error";
-                return false;
-            }
-            std::ofstream out(path, std::ios::binary | std::ios::trunc);
-            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            // Both watchers need the final size and modification time. A buffered
-            // write otherwise looks like an external edit on the next idle poll.
-            out.close();
-            if (!out.good()) { statusBanner = "Save failed: IO error"; return false; }
-            currentFilePath = path;
-            recordRootFileStamp(path);
-            fileInstanceMgr.noteRootDocumentEvent(path, "saved", scene);
-            recordRecentFile(path);
-            updateWindowTitle();
-            statusBanner = "Saved " + fileUtf8 + " (" + std::to_string(bytes.size() / 1024) + " KB)";
-            return true;
-        }
         if (!scene.ensureFullPatchMeshes(assets.canonical)) {
             statusBanner = "Cannot resolve full patch detail";
             return false;
@@ -1395,23 +1389,6 @@ int main(int argc, char** argv) {
             return true;
         }
         if (ext == ".exe") {
-            auto mapShadeToCode = [](render::ShadingMode m) -> u8 {
-                switch (m) {
-                case render::ShadingMode::Solid:          return 0u;
-                case render::ShadingMode::SolidWire:      return 1u;
-                case render::ShadingMode::SolidIsoparms:  return 2u;
-                case render::ShadingMode::Wireframe:      return 3u;
-                case render::ShadingMode::IsoparmsOnly:   return 4u;
-                case render::ShadingMode::Off:            return 5u;
-                case render::ShadingMode::Render:         return 6u;
-                case render::ShadingMode::RenderWire:     return 7u;
-                case render::ShadingMode::RenderIsoparms: return 8u;
-                default:                                  return 2u;
-                }
-            };
-            scene.setSavedDisplayUnit(static_cast<u8>(editorUi.displayUnit()));
-            scene.setSavedShadingMode(mapShadeToCode(panes[0].shadingMode));
-            scene.setSavedActiveViewIndex(0u);
             io::ExePlayerExportOptions exeOpts{};
             exeOpts.hostExePath       = overlaySourceExePath;
             exeOpts.sceneBaseDir      = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
@@ -1476,7 +1453,6 @@ int main(int argc, char** argv) {
         d.meshIndex   = mIdx;
         d.localSphere = assets.spheres[mIdx];
         d.materialId  = kInvalidU32;
-        d.colorRgba8  = packRgba8(128, 128, 128, 255);
         const EntityId eid = scene.createEntityWithUndo(d, "Create " + assets.canonical[mIdx].name);
         scene.evaluateHierarchy(jobs);
         scene.selectSingle(eid);
@@ -1592,18 +1568,14 @@ int main(int argc, char** argv) {
     };
 
     auto bakeQuadPatch = [&](EntityId target, u32 slot, const QuadPatchTag& tag, u32 mIdx) -> editor::CommandResult {
-        const u32 cells  = std::clamp<u32>(tag.cells, 6u, 6000u);
-        const u32 subdiv = (cells <= 200u) ? 6u : (cells <= 800u ? 5u : (cells <= 2500u ? 4u : 3u));
+        const u32 cells = tag.cells;
         const CanonicalMesh& srcMesh = (tag.hasSourceBackup && tag.sourceBackup) ? *tag.sourceBackup : assets.canonical[mIdx];
+        const auto qp = cad::QuadSplinePatchParams::forMesh(srcMesh, cells);
+        const u32 subdiv = qp.subdiv;
         SplineCageData bakedCage{};
         if (tag.liveCage && tag.appliedCells == cells) {
             bakedCage = *tag.liveCage;
         } else {
-            cad::QuadSplinePatchParams qp{};
-            qp.targetCells    = cells;
-            qp.creaseAngleDeg = static_cast<f32>(std::clamp(srcMesh.creaseAngleDeg, 5.0, 175.0));
-            qp.organicMode    = true;
-            qp.subdiv         = subdiv;
             if (!cad::convertMeshToQuadSplinePatch(srcMesh, qp, bakedCage, &jobs, nullptr, nullptr,
                                                    quadPatchGpuFn, tag.cachedBvh.get())) {
                 return {false, "Quad Patch bake failed"};
@@ -1704,11 +1676,7 @@ int main(int argc, char** argv) {
         if (sels.size() <= 1u) {
             if (k == EntityKind::Group) {
                 auto r = cmdBus.dispatch("scene.connect", {{"ids", std::vector<EntityId>{sel}}});
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
+                assets.syncAppendedFromCanonical();
                 syncGpuMeshes();
                 scene.evaluateHierarchy(jobs);
                 editorUi.scrollToSelected(scene);
@@ -1722,11 +1690,7 @@ int main(int argc, char** argv) {
                 k == EntityKind::StockAsset ||
                 (k == EntityKind::Spline && scene.meshIndices()[scene.toDense(sel)] != kInvalidU32)) {
                 auto r = performMakeEditableTarget(sel);
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
+                assets.syncAppendedFromCanonical();
                 syncGpuMeshes();
                 statusBanner = r.message;
                 editorUi.scrollToSelected(scene);
@@ -1737,11 +1701,7 @@ int main(int argc, char** argv) {
         if (sels.size() >= 2u) {
             auto r = cmdBus.dispatch("scene.connect", {{"ids", sels}});
             if (r.ok) {
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
+                assets.syncAppendedFromCanonical();
                 syncGpuMeshes();
                 scene.evaluateHierarchy(jobs);
                 editorUi.scrollToSelected(scene);
@@ -1993,12 +1953,28 @@ int main(int argc, char** argv) {
     };
 
     bool               softSelectionEnabled = false;
-    f32                softSelectionRadius   = 0.1f; // Exact HTML default: 100 mm = 0.1 m
+    f64                softSelectionRadius   = 0.1; // 100 mm
+    // Geodesic weights depend on topology, seeds and the owner's linear map.
+    // Reuse them across cameras and retain the gesture's original falloff.
+    auto previewWeights = [&](EntityId owner, u32 mi) -> std::span<const f32> {
+        if (editMode != mesh_edit::EditMode::Vertex || !softSelectionEnabled || compSel.vertices.empty()) return {};
+        if (gizmo.isComponentDragging()) return gizmo.componentSoftWeights();
+        const auto world = assets.canonical[mi].placedFrame(scene.worldTransforms()[scene.toDense(owner)]);
+        if (softPreview.weights.empty() || softPreview.radius != softSelectionRadius ||
+            !std::equal(world.m, world.m + 12, softPreview.world.m) || softPreview.seeds != compSel.vertices) {
+            softPreview.weights = mesh_edit::computeSoftSelectionWeights(compTopo, compSel.vertices, softSelectionRadius, &world);
+            softPreview.seeds = compSel.vertices;
+            softPreview.radius = softSelectionRadius;
+            softPreview.world = world;
+        }
+        return softPreview.weights;
+    };
     auto beginComponentDragWithCow = [&](EntityId owner, u32& mIdx, const ViewportCamera& cam,
                                          u32 viewW, u32 viewH, f32 uiSc, f32 mx, f32 my,
                                          bool ctrlDown, bool shiftDown,
                                          editor::GizmoPart forcedPart = editor::GizmoPart::None) -> bool {
         if (!owner.isValid() || !scene.isAlive(owner) || mIdx >= assets.canonical.size()) return false;
+        softPreview.weights.clear();
         if (!scene.isMeshSlotShared(owner, mIdx, /*includeCustomLeases=*/false)) {
             return gizmo.beginComponentDragEx(scene, owner, assets.canonical[mIdx], compTopo, compSel, editMode,
                                               cam, viewW, viewH, uiSc, mx, my,
@@ -2015,8 +1991,6 @@ int main(int argc, char** argv) {
         compTopoMeshIdx = mIdx;
         return true;
     };
-    u32                softHeatmapMeshIdx    = kInvalidU32;
-    u64                softHeatmapSig        = 0;
     std::vector<render::WorldLineVertex> worldSplineLines;
     bool               bgDragCacheActive     = false;
     render::ShadingMode bgDragCacheMode      = render::ShadingMode::Solid;
@@ -3076,31 +3050,9 @@ int main(int argc, char** argv) {
             const EntityKind sk = scene.kinds()[scene.toDense(selEnt)];
             const auto* sd = scene.splineData(selEnt);
             if (sk == EntityKind::SplinePatch || (sk == EntityKind::Spline && sd && sd->isSurfacePatch)) {
-                auto prevTags = scene.materialTags(selEnt) ? *scene.materialTags(selEnt) : std::vector<MaterialFaceTag>{};
-                auto nextTags = prevTags;
-                // Remove painted cells from prior cell tags and append/update tag for matId
-                std::unordered_set<u32> paintedSet(selectedPatchCells.begin(), selectedPatchCells.end());
-                for (auto& t : nextTags) {
-                    std::erase_if(t.cellIndices, [&](u32 c) { return paintedSet.contains(c); });
-                }
-                std::erase_if(nextTags, [](const MaterialFaceTag& t) { return t.cellIndices.empty() && t.faceIndices.empty(); });
-                MaterialFaceTag newTag{};
-                newTag.tagUid      = Guid128{};
-                newTag.materialId  = matId;
-                newTag.cellIndices = selectedPatchCells;
-                nextTags.push_back(std::move(newTag));
-                const Guid128 g = scene.guids()[scene.toDense(selEnt)];
-                scene.setMaterialTags(selEnt, nextTags);
-                scene.markCadDirty();
-                HistoryCustomOp op{};
-                op.undoFn = [&scene, g, prevTags]() {
-                    if (EntityId e = scene.findByGuid(g); e.isValid()) { scene.setMaterialTags(e, prevTags); scene.markCadDirty(); }
-                };
-                op.redoFn = [&scene, g, nextTags]() {
-                    if (EntityId e = scene.findByGuid(g); e.isValid()) { scene.setMaterialTags(e, nextTags); scene.markCadDirty(); }
-                };
-                scene.commitHistory(HistoryEntry{"Paint SplinePatch Cell Material", {std::move(op)}});
-                statusBanner = "Painted " + std::to_string(selectedPatchCells.size()) + " patch cell(s) with " + scene.materials()[matId].name;
+                if (scene.assignMaskedMaterialWithUndo(selEnt, matId, {}, selectedPatchCells))
+                    statusBanner = "Painted " + std::to_string(selectedPatchCells.size()) + " patch cell(s) with " + scene.materials()[matId].name;
+                else statusBanner = "Selected patch cells are no longer available";
                 return;
             }
         }
@@ -3751,7 +3703,7 @@ int main(int argc, char** argv) {
             roll = std::atan2(dot(camUp, -baseRight), dot(camUp, baseUp));
         }
         dstCam.setViewKind(ViewKind::Perspective);
-        if (const auto* cp = scene.cameraParams(camId)) dstCam.setFovDeg(static_cast<f32>(cp->fovDeg));
+        if (const auto* cp = scene.cameraParams(camId)) dstCam.setFovDeg(cp->fovDeg);
         dstCam.setTargetAndAngles(tgt, yaw, pitch, dist);
         dstCam.setRollRad(roll);
         lookThroughSyncedTransRev = scene.transformRevision();
@@ -3893,7 +3845,7 @@ int main(int argc, char** argv) {
             newLocal = Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[pSlot]), camW);
         }
         const Mat4d prevLocal = beforeLocalOpt ? *beforeLocalOpt : scene.localTransforms()[s];
-        cameraPivotDistMap[camId.raw] = std::max(srcCam.distance(), 1e-4);
+        cameraPivotDistMap[camId.raw] = srcCam.distance();
         scene.setLocalTransform(camId, newLocal);
         if (commitUndo) {
             f64 maxDiff = 0.0;
@@ -4024,38 +3976,85 @@ int main(int argc, char** argv) {
     u8   activeExportKind      = 0u;
     u32  activeExportPct       = 0u;
 
-    auto pumpExportCancelEvents = [&]() -> bool {
+    auto pumpCancelEvents = [window = mainWin.hwnd()]() -> bool {
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) { exportCancelRequested = true; PostQuitMessage(static_cast<int>(msg.wParam)); break; }
-            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) exportCancelRequested = true;
+            if (msg.message == WM_QUIT) { PostQuitMessage(static_cast<int>(msg.wParam)); return false; }
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && window &&
+                msg.hwnd == window && GetForegroundWindow() == window) return false;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        return true;
+    };
+    auto pumpExportCancelEvents = [&]() -> bool {
+        if (!pumpCancelEvents()) exportCancelRequested = true;
         return !exportCancelRequested;
     };
 
-    auto renderCameraFrameSync = [&](EntityId camEnt,
-                                     u32 rw,
-                                     u32 rh,
-                                     const CameraParams& cp,
-                                     u32 instCount,
-                                     render::PathTracerDenoiser denoiserPref,
-                                     gpu::DlssQuality dlssQualPref,
-                                     std::vector<u8>& outRgba,
-                                     const std::function<void(u32, u32)>& progressFn = {}) -> bool {
-        if (!camEnt.isValid() || !scene.isAlive(camEnt) || rw < 8u || rh < 8u) return false;
-        ViewportCamera renderCam{};
-        if (!syncViewportFromCameraEntity(camEnt, renderCam)) return false;
-        renderCam.updateMatrices(static_cast<f32>(rw) / static_cast<f32>(rh), scene.gpuOrigin());
-        dx12.waitIdle();
+    std::vector<GpuInstanceData> cpuInstances;
+    std::vector<u32> dirtySlots;
+    std::vector<GpuSceneLight> gpuLights;
+    u32 occupiedLightSlots = 0;
+    // Real synchronous DXR / VisBuf offscreen rendering for render.start / render.export / render.pixels / render.inspect (BUG-D002).
+    bool            aiRenderRunning = false;
+    bool            aiRenderVisible = false;
+    u32             aiRenderSamples = 1u;
+    u32             aiLastRenderW   = 0u;
+    u32             aiLastRenderH   = 0u;
+    std::vector<u8> aiLastRenderRgba;
+    bool            aiLastRenderDxr = false;
+    gpu::GpuTexture aiLastRenderHdr;
+    auto discardCameraOutput = [&] {
+        dx12.destroyTexture(aiLastRenderHdr);
+        aiLastRenderRgba.clear();
+        aiLastRenderDxr = aiRenderVisible = aiRenderRunning = false;
+    };
 
+    auto prepareOffscreen = [&](ViewportCamera& camera, u32 width, u32 height) {
+        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+        if (assets.syncAppendedFromCanonical()) gpuMeshesDirty = true;
+        if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
+        syncMeshPalettes();
+        if (gpuMeshesDirty) syncGpuMeshes();
+        materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
+            : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
+        scene.setSurfaceClonerMeshes(assets.canonical);
+        const auto focus = camera.isOrtho() ? camera.targetWorld() : camera.positionWorld();
+        scene.syncGpuInstances(focus, jobs, cpuInstances, dirtySlots);
+        occupiedLightSlots = scene.collectGpuLights(gpuLights);
+        camera.updateMatrices(static_cast<f32>(width) / static_cast<f32>(height), scene.gpuOrigin());
+        dx12.waitIdle();
+    };
+    auto uploadOffscreen = [&](auto* list) {
+        renderer.syncInstances(list, 0u, cpuInstances, true, dirtySlots, &materials);
+        renderer.syncLights(list, 0u, gpuLights, occupiedLightSlots);
+    };
+
+    auto renderCameraFrameSync = [&](EntityId camEnt, u32 rw, u32 rh, const CameraParams& cp,
+                                     render::PathTracerDenoiser denoiserPref, gpu::DlssQuality dlssQualPref,
+                                     std::vector<u8>& outRgba, const std::function<void(u32, u32)>& progressFn = {},
+                                     bool* usedDxr = nullptr, gpu::GpuTexture* linear = nullptr) -> bool {
+        constexpr u32 maxSide = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+        if (!rw || !rh || rw > maxSide || rh > maxSide) return false;
+        if (scene.hasCadGenerators()) scene.restoreSplinePatchFullLod();
+        if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
+        ViewportCamera renderCam = panes[activePaneIdx].cam;
+        if (camEnt.isValid() && (!scene.isAlive(camEnt) || !syncViewportFromCameraEntity(camEnt, renderCam))) return false;
+        syncCameraEnvironment(camEnt);
+        prepareOffscreen(renderCam, rw, rh);
         constexpr u32 kOfflinePtViewportId = 0x70000000u;
+        const u32 instCount = static_cast<u32>(cpuInstances.size());
         const bool doDxr = cp.usePathTracer && pathTracer.isSupported() && instCount > 0u;
-        // Viewport renderer uses 2x SSAA downsample when within 4K scratch budget (matching HTML OP-14.05!).
-        const u32 ssaaScale = (!doDxr && rw <= 4096u && rh <= 4096u) ? 2u : 1u;
-        const u32 targetW   = rw * ssaaScale;
-        const u32 targetH   = rh * ssaaScale;
+        if (usedDxr) *usedDxr = doDxr;
+        // Account for offscreen visibility, depth, HiZ, compositing, readback and DXR history.
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        const bool measured = SUCCEEDED(dx12.adapter()->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) && info.Budget;
+        const u64 freeBytes = measured ? info.Budget - std::min(info.Budget, info.CurrentUsage) : UINT64_MAX;
+        const u64 requested = u64(rw) * rh * (doDxr ? 224u : 64u);
+        if (requested > freeBytes) return false;
+        const u32 ssaaScale = !doDxr && rw <= maxSide/2 && rh <= maxSide/2 && 4 * requested <= freeBytes ? 2u : 1u;
+        const u32 targetW = rw * ssaaScale, targetH = rh * ssaaScale;
 
         render::ViewportTargets offTargets;
         offTargets.resize(dx12, targetW, targetH);
@@ -4071,10 +4070,11 @@ int main(int argc, char** argv) {
         bool cancelled = false;
         u32 doneSpp = 0u;
         for (u32 b = 0; b < batches; ++b) {
-            if (!pumpExportCancelEvents()) { cancelled = true; break; }
+            if (progressFn && !pumpExportCancelEvents()) { cancelled = true; break; }
             const u32 remaining = targetSamples - doneSpp;
             const u32 curSpp = std::min(batchSpp, remaining);
             auto* rcmd = dx12.beginFrameCommands(0u);
+            if (!b) uploadOffscreen(rcmd);
             renderer.renderViewport(rcmd, 0u, offTargets, nullptr, renderCam, scene.gpuOrigin(),
                                     instCount,
                                     doDxr ? render::ShadingMode::Render : render::ShadingMode::Solid,
@@ -4092,16 +4092,16 @@ int main(int argc, char** argv) {
                 ptCfg.enableAtrous    = (targetSamples <= 16u);
                 ptCfg.envRevision     = materials.envRevision();
                 if (!pathTracer.render(rcmd, 0u, offTargets, renderer, scene, renderCam, ptCfg, kOfflinePtViewportId)) {
-                    const float clearBg[4] = {30.0f / 255.0f, 30.0f / 255.0f, 30.0f / 255.0f, 1.0f};
-                    rcmd->ClearRenderTargetView(dx12.rtvHeap().cpu(offTargets.colorTex.rtvIndex), clearBg, 0, nullptr);
+                    cancelled = true;
                 }
             }
             dx12.submitFrameCommands(0u);
             dx12.waitIdle();
+            if (cancelled) break;
             doneSpp += curSpp;
             if (progressFn) progressFn(doneSpp, targetSamples);
         }
-        if (doDxr) pathTracer.freeViewport(kOfflinePtViewportId);
+        if (doDxr) pathTracer.freeViewport(kOfflinePtViewportId, cancelled ? nullptr : linear);
         if (cancelled) {
             offTargets.destroy(dx12);
             return false;
@@ -4172,89 +4172,9 @@ int main(int argc, char** argv) {
                 if (!hash::decodeBase64Url(*b64, bytes) || bytes.empty()) return {false, "Invalid base64 payload"};
                 const auto* nm = editor::CommandBus::getArg<std::string>(args, "name");
                 const std::string fileName = (nm && !nm->empty()) ? *nm : "scene.hash";
-                std::string ext = pathToUtf8(pathFromUtf8(fileName).extension());
-                for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (ext == ".hash" || ext.empty()) {
-                    hash::HashDocument doc{};
-                    hash::HashImportResult imp{};
-                    std::vector<CanonicalMesh> hashMeshes;
-                    std::string err;
-                    if (!hash::decodeHashBytes(bytes, doc, &err) || !hash::importHashToScene(doc, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam)) {
-                        return {false, err.empty() ? "Invalid HASH payload" : err};
-                    }
-                    clearDocumentTextures();
-                    installSceneMeshes(hashMeshes);
-                    scene.ensureDefaultMaterial();
-                    if (scene.hasCadGenerators()) {
-                        if (gpuPatchFn) scene.markSplinePatchesDirtyForGpu();
-                        std::vector<u32> reb;
-                        if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                            while (assets.meshlets.size() < assets.canonical.size()) {
-                                const u32 idx = static_cast<u32>(assets.meshlets.size());
-                                assets.spheres.push_back(assets.canonical[idx].sphere);
-                                assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                            }
-                            for (u32 mi : reb) {
-                                if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
-                            }
-                        }
-                    }
-                    syncGpuMeshes();
-                    auto mapShadeOpen = [](u8 s) -> render::ShadingMode {
-                        switch (s) {
-                        case 0u: return render::ShadingMode::Solid;
-                        case 1u: return render::ShadingMode::SolidWire;
-                        case 2u: return render::ShadingMode::SolidIsoparms;
-                        case 3u: return render::ShadingMode::Wireframe;
-                        case 4u: return render::ShadingMode::IsoparmsOnly;
-                        case 5u: return render::ShadingMode::Off;
-                        case 6u: return render::ShadingMode::Render;
-                        case 7u: return render::ShadingMode::RenderWire;
-                        case 8u: return render::ShadingMode::RenderIsoparms;
-                        default: return render::ShadingMode::SolidIsoparms;
-                        }
-                    };
-                    for (u32 pi = 0; pi < 4u; ++pi) {
-                        panes[pi].shadingMode = mapShadeOpen(scene.savedViewShading(static_cast<u8>(pi)));
-                    }
-                    activePaneIdx = std::min<u32>(scene.savedActiveViewIndex(), 3u);
-                    quadView      = !scene.savedSingleView();
-                    currentFilePath.clear();
-                    recordRootFileStamp({});
-                    editorUi.resetForNewScene();
-                    if (!imp.importedCamera) frameAllPanes(scene, panes);
-                    return {true, "Opened base64 HASH (" + std::to_string(imp.importedEntities) + " entities)"};
-                }
-                std::string safeExt;
-                for (char c : ext) {
-                    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.') safeExt.push_back(c);
-                }
-                if (safeExt.empty() || safeExt.front() != '.' || safeExt.size() == 1u ||
-                    safeExt.find("..") != std::string::npos) {
-                    safeExt = ".bin";
-                }
-                std::error_code tmpEc;
-                const auto baseTmp = std::filesystem::temp_directory_path(tmpEc);
-                if (tmpEc) return {false, "Failed to locate temporary directory"};
-                const auto stagingDir = baseTmp / ("frame_desktop_open_" + scene.allocateFreshGuid().toHex());
-                if (!std::filesystem::create_directories(stagingDir, tmpEc) || tmpEc) {
-                    return {false, "Failed to create isolated staging directory"};
-                }
-                struct TempDirGuard {
-                    std::filesystem::path dir;
-                    ~TempDirGuard() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
-                } guard{stagingDir};
-                const auto tmpPath = stagingDir / ("import" + safeExt);
-                {
-                    std::ofstream ofs(tmpPath, std::ios::binary);
-                    if (!ofs.is_open()) return {false, "Failed to stage base64 import"};
-                    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                }
-                const bool loaded = loadSceneFile(tmpPath, false);
-                if (!loaded) return {false, statusBanner.empty() ? ("Failed to open " + fileName) : statusBanner};
-                currentFilePath.clear();
-                recordRootFileStamp({});
-                return {true, "Opened " + fileName};
+                const auto label = pathFromUtf8(fileName).filename();
+                if (!loadSceneFile(label, false, true, nullptr, bytes)) return {false, statusBanner};
+                return {true, lowerExtension(label) == ".hash" || label.extension().empty() ? statusBanner : "Opened " + fileName};
             }
             if (p.empty()) return {false, "Provide path, url, or base64"};
             if (p.find("#scene=") != std::string::npos || p.find("#hash=") != std::string::npos) {
@@ -4265,44 +4185,10 @@ int main(int argc, char** argv) {
                 }
                 clearDocumentTextures();
                 installSceneMeshes(hashMeshes);
-                scene.ensureDefaultMaterial();
-                if (scene.hasCadGenerators()) {
-                    if (gpuPatchFn) scene.markSplinePatchesDirtyForGpu();
-                    std::vector<u32> reb;
-                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                        while (assets.meshlets.size() < assets.canonical.size()) {
-                            const u32 idx = static_cast<u32>(assets.meshlets.size());
-                            assets.spheres.push_back(assets.canonical[idx].sphere);
-                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                        }
-                        for (u32 mi : reb) {
-                            if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
-                        }
-                    }
-                }
+                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
                 syncGpuMeshes();
-                auto mapShadeShare = [](u8 s) -> render::ShadingMode {
-                    switch (s) {
-                    case 0u: return render::ShadingMode::Solid;
-                    case 1u: return render::ShadingMode::SolidWire;
-                    case 2u: return render::ShadingMode::SolidIsoparms;
-                    case 3u: return render::ShadingMode::Wireframe;
-                    case 4u: return render::ShadingMode::IsoparmsOnly;
-                    case 5u: return render::ShadingMode::Off;
-                    case 6u: return render::ShadingMode::Render;
-                    case 7u: return render::ShadingMode::RenderWire;
-                    case 8u: return render::ShadingMode::RenderIsoparms;
-                    default: return render::ShadingMode::SolidIsoparms;
-                    }
-                };
-                for (u32 pi = 0; pi < 4u; ++pi) {
-                    panes[pi].shadingMode = mapShadeShare(scene.savedViewShading(static_cast<u8>(pi)));
-                }
-                activePaneIdx = std::min<u32>(scene.savedActiveViewIndex(), 3u);
-                quadView      = !scene.savedSingleView();
-                currentFilePath.clear();
-                recordRootFileStamp({});
-                editorUi.resetForNewScene();
+                bindOpenedDocument({});
+                restoreSavedViews();
                 if (!imp.importedCamera) frameAllPanes(scene, panes);
                 return {true, "Loaded share URL (" + std::to_string(imp.importedEntities) + " entities)"};
             }
@@ -4317,99 +4203,6 @@ int main(int argc, char** argv) {
             const bool merged = loadSceneFile(pathFromUtf8(u), true, true, &code);
             return {merged, statusBanner, EntityId::invalid(), code};
         });
-    cmdBus.registerCommand({"scene.save", "Save current scene to active .hash file (or specified path)",
-        {{"path", editor::ArgType::String, false}, {"strictMaterials", editor::ArgType::Bool, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto warns = scene.validateMaterials(&assets.canonical);
-            const bool strict = editor::CommandBus::getArg<bool>(args, "strictMaterials") && *editor::CommandBus::getArg<bool>(args, "strictMaterials");
-            if (strict && !warns.empty()) {
-                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
-            }
-            const std::filesystem::path target = editor::CommandBus::getArg<std::string>(args, "path")
-                                                     ? pathFromUtf8(*editor::CommandBus::getArg<std::string>(args, "path"))
-                                                     : currentFilePath;
-            if (target.empty()) return {false, "No active file path; use scene.saveAs"};
-            return {exportSceneFile(target), statusBanner};
-        });
-    cmdBus.registerCommand({"scene.saveAs", "Save current scene to a new binary .hash path or return encoded payload",
-        {{"path", editor::ArgType::String, false}, {"name", editor::ArgType::String, false},
-         {"ids", editor::ArgType::EntityList, false}, {"includeData", editor::ArgType::Bool, false},
-         {"download", editor::ArgType::Bool, false}, {"createOnly", editor::ArgType::Bool, false},
-         {"strictMaterials", editor::ArgType::Bool, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto warns = scene.validateMaterials(&assets.canonical);
-            const bool strict = editor::CommandBus::getArg<bool>(args, "strictMaterials") && *editor::CommandBus::getArg<bool>(args, "strictMaterials");
-            if (strict && !warns.empty()) {
-                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
-            }
-            const auto* filterIds = editor::CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            const bool hasFilter  = (filterIds && !filterIds->empty());
-            const bool createOnly = editor::CommandBus::getArg<bool>(args, "createOnly") ? *editor::CommandBus::getArg<bool>(args, "createOnly") : false;
-            const auto* p         = editor::CommandBus::getArg<std::string>(args, "path");
-            if (p && !p->empty()) {
-                const std::filesystem::path outPath = pathFromUtf8(*p);
-                if (!hasFilter && !createOnly) {
-                    return {exportSceneFile(outPath), statusBanner};
-                }
-                std::string ext = lowerExtension(outPath);
-                if (ext != ".hash") return {false, "Save path must end in .hash"};
-                if (createOnly) {
-                    std::error_code ec;
-                    if (std::filesystem::exists(outPath, ec)) {
-                        return {false, "FILE_EXISTS: File already exists and createOnly is true: " + *p};
-                    }
-                }
-                if (beforeSaveLifecycleHook) beforeSaveLifecycleHook(".hash");
-                std::vector<u8> bytes;
-                if (hasFilter) {
-                    SceneStore subset;
-                    std::string subErr;
-                    if (!editor::buildSubsetSceneForIds(scene, *filterIds, subset, subErr)) {
-                        return {false, subErr};
-                    }
-                    if (!hash::exportSceneToHash(subset, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
-                        return {false, "HASH subset export failed"};
-                    }
-                } else {
-                    if (!hash::exportSceneToHash(scene, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
-                        return {false, "HASH export failed"};
-                    }
-                }
-                std::string ioErr;
-                if (!editor::writeBytesToFile(outPath, bytes, createOnly, ioErr)) {
-                    return {false, ioErr + ": " + *p};
-                }
-                if (!hasFilter) {
-                    currentFilePath = outPath;
-                    recordRootFileStamp(outPath);
-                }
-                return {true, "Saved " + *p + " (" + std::to_string(bytes.size()) + " B)"};
-            }
-            if (beforeSaveLifecycleHook) beforeSaveLifecycleHook(".hash");
-            std::vector<u8> bytes;
-            if (hasFilter) {
-                SceneStore subset;
-                std::string subErr;
-                if (!editor::buildSubsetSceneForIds(scene, *filterIds, subset, subErr)) {
-                    return {false, subErr};
-                }
-                if (!hash::exportSceneToHash(subset, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
-                    return {false, "HASH subset export failed"};
-                }
-            } else if (!hash::exportSceneToHash(scene, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
-                return {false, "HASH export failed"};
-            }
-            const bool inc = editor::CommandBus::getArg<bool>(args, "includeData") ? *editor::CommandBus::getArg<bool>(args, "includeData") : false;
-            std::string msg = "{\"bytes\":" + std::to_string(bytes.size());
-            if (inc) msg += ",\"base64\":\"" + hash::encodeBase64(bytes) + "\"";
-            msg += ",\"materialWarnings\":[";
-            for (size_t i = 0; i < warns.size(); ++i) {
-                if (i > 0u) msg += ",";
-                msg += "{\"id\":\"" + warns[i].entityHash + "\",\"kind\":\"" + warns[i].kind + "\",\"surface\":\"" + warns[i].surface + "\"}";
-            }
-            msg += "]}";
-            return {true, msg};
-        });
     performMakeEditableTarget = [&](EntityId target) -> editor::CommandResult {
         if (!target.isValid() || !scene.isAlive(target)) return {false, "No entity selected"};
         if (!scene.ensureFullPatchMeshes(assets.canonical)) return {false, "Cannot resolve full patch detail"};
@@ -4419,43 +4212,20 @@ int main(int argc, char** argv) {
             if (mIdx < assets.canonical.size()) return bakeQuadPatch(target, slot, *qt, mIdx);
         }
         if (scene.kinds()[slot] == EntityKind::Instance) {
-            fileInstanceMgr.setRootScenePath(currentFilePath);
             std::string error;
             if (!fileInstanceMgr.makeInstancesEditable(scene, assets.canonical, jobs, currentFilePath.parent_path(),
                                                        {&target, 1}, error)) return {false, std::move(error)};
-            while (assets.meshlets.size() < assets.canonical.size()) {
-                const u32 idx = static_cast<u32>(assets.meshlets.size());
-                assets.spheres.push_back(assets.canonical[idx].sphere);
-                assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-            }
+            assets.syncAppendedFromCanonical();
             gpuMeshesDirty = true;
             return {true, "Localized Instance", target};
         }
         // Evaluate hierarchy and CAD generators BEFORE baking so dirty/reloaded/undone
         // nested generators have fresh meshes ready (C-142).
         scene.evaluateHierarchy(jobs);
-        if (scene.hasCadGenerators()) {
-            std::vector<u32> reb;
-            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
-                for (u32 mi : reb) {
-                    if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
-                }
-                gpuMeshesDirty = true;
-                scene.evaluateHierarchy(jobs);
-            }
-        }
+        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
         const auto baked = scene.bakeGeneratorToEntities(target, true);
         if (baked.empty()) return {false, "Selected entity is not an active generator"};
-        while (assets.meshlets.size() < assets.canonical.size()) {
-            const u32 idx = static_cast<u32>(assets.meshlets.size());
-            assets.spheres.push_back(assets.canonical[idx].sphere);
-            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-        }
+        assets.syncAppendedFromCanonical();
         gpuMeshesDirty = true;
         return {true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked[0]};
     };
@@ -4466,149 +4236,12 @@ int main(int argc, char** argv) {
             auto res = performMakeEditableTarget(target);
             if (res.ok) {
                 scene.evaluateHierarchy(jobs);
-                if (scene.hasCadGenerators()) {
-                    std::vector<u32> reb;
-                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                        while (assets.meshlets.size() < assets.canonical.size()) {
-                            const u32 idx = static_cast<u32>(assets.meshlets.size());
-                            assets.spheres.push_back(assets.canonical[idx].sphere);
-                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                        }
-                        for (u32 mi : reb) {
-                            if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
-                        }
-                        gpuMeshesDirty = true;
-                        scene.evaluateHierarchy(jobs);
-                    }
-                }
+                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
                 const EntityId eid = (res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) ? res.affectedEntity
                                    : (scene.isAlive(target) ? target : EntityId::invalid());
                 res.affectedEntity = eid;
             }
             return res;
-        });
-    cmdBus.registerCommand({"scene.file", "Inspect active root file path, change cursor and external modification state", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            return {true, fileInstanceMgr.formatProjectChangesJson(scene, currentFilePath, 0u, 50u, std::nullopt)};
-        });
-    cmdBus.registerCommand({"scene.file.changes", "Report watched external changes, resumable cursor and per-part revisions",
-        {{"offset", editor::ArgType::Int, false}, {"limit", editor::ArgType::Int, false}, {"cursor", editor::ArgType::Int, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            u32 offset = 0u, limit = 50u;
-            std::optional<u64> reqCur;
-            if (const auto* o = editor::CommandBus::getArg<i64>(args, "offset")) offset = static_cast<u32>(std::max<i64>(0, *o));
-            if (const auto* l = editor::CommandBus::getArg<i64>(args, "limit"))  limit  = static_cast<u32>(std::clamp<i64>(*l, 1, 1000));
-            if (const auto* c = editor::CommandBus::getArg<i64>(args, "cursor")) reqCur = static_cast<u64>(std::max<i64>(0, *c));
-            return {true, fileInstanceMgr.formatProjectChangesJson(scene, currentFilePath, offset, limit, reqCur)};
-        });
-    cmdBus.registerCommand({"scene.file.wait", "Wait for a saved project or linked-file change after a cursor from scene.file.",
-        {{"after", editor::ArgType::Int, true}, {"timeoutMs", editor::ArgType::Int, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const i64 afterI = *editor::CommandBus::getArg<i64>(args, "after");
-            const i64 tmoI   = editor::CommandBus::getArg<i64>(args, "timeoutMs") ? *editor::CommandBus::getArg<i64>(args, "timeoutMs") : 30000;
-            if (afterI < 0 || tmoI < 0 || tmoI > 60000) return {false, "Invalid after or timeoutMs"};
-            const std::string res = fileInstanceMgr.waitForProjectChangeJson(scene, currentFilePath, static_cast<u64>(afterI), static_cast<u32>(tmoI));
-            // Also refresh any changed FileInstances into live scene geometry so callers see updated bounds immediately!
-            if (fileInstanceMgr.latestWatchCursor() > static_cast<u64>(afterI)) {
-                std::vector<u32> extChanged;
-                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
-                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner, &changedParts)) {
-                    while (assets.meshlets.size() < assets.canonical.size()) {
-                        const u32 idx = static_cast<u32>(assets.meshlets.size());
-                        assets.spheres.push_back(assets.canonical[idx].sphere);
-                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                    }
-                    for (u32 mi : extChanged) assets.rebuildMesh(mi);
-                    gpuMeshesDirty = true;
-                    notifyFileInstanceUpdate(changedParts);
-                }
-            }
-            return {true, res};
-        });
-    cmdBus.registerCommand({"scene.file.reload", "Reload active root file and external FileInstances from disk",
-        {{"baseVersion", editor::ArgType::String, true}, {"version", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            if (currentFilePath.empty()) return {false, "No open file to reload"};
-            const std::string& reqBase = *editor::CommandBus::getArg<std::string>(args, "baseVersion");
-            const std::string& reqVer  = *editor::CommandBus::getArg<std::string>(args, "version");
-            fileInstanceMgr.pollProjectChanges(scene, currentFilePath);
-            if (reqBase != fileInstanceMgr.rootBaseSignature()) {
-                return {false, "CONFLICT: Stale baseVersion token; reread scene.file before reloading"};
-            }
-            if (reqVer != fileInstanceMgr.rootDiskSignature()) {
-                return {false, "CONFLICT: Stale version token; reread scene.file.changes before reloading"};
-            }
-            return {loadSceneFile(currentFilePath, false), statusBanner};
-        });
-    cmdBus.registerCommand({"scene.file.sync", "Synchronize root document and external FileInstances with disk",
-        {{"verify", editor::ArgType::Bool, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const bool verify = editor::CommandBus::getArg<bool>(args, "verify") ? *editor::CommandBus::getArg<bool>(args, "verify") : false;
-            std::vector<u32> extChanged;
-            std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
-            const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-            fileInstanceMgr.setRootScenePath(currentFilePath);
-            fileInstanceMgr.pollProjectChanges(scene, currentFilePath);
-            const bool localDirtyBeforeSync = fileInstanceMgr.isLocalDirty(scene);
-            if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, verify, extChanged, &statusBanner, &changedParts)) {
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
-                for (u32 mi : extChanged) assets.rebuildMesh(mi);
-                gpuMeshesDirty = true;
-                notifyFileInstanceUpdate(changedParts);
-            }
-            fileInstanceMgr.clearModifiedPartsAfterSync(scene, currentFilePath);
-            if (!localDirtyBeforeSync) fileInstanceMgr.refreshLocalSavedRev(scene);
-            if (!currentFilePath.empty() && (rootFileExternalDirty || fileInstanceMgr.isRootExternalDirty())) {
-                if (localDirtyBeforeSync) {
-                    return {false, "CONFLICT: External disk modification detected while local changes exist; reload or saveAs"};
-                }
-                const bool ok = loadSceneFile(currentFilePath, false);
-                return {ok, statusBanner};
-            }
-            auto escJson = [](std::string_view s) {
-                std::string out = "\"";
-                for (char c : s) {
-                    if (c == '"') out += "\\\"";
-                    else if (c == '\\') out += "\\\\";
-                    else if (c == '\n') out += "\\n";
-                    else out.push_back(c);
-                }
-                out.push_back('"');
-                return out;
-            };
-            std::ostringstream oss;
-            oss << "{\"synced\":true,\"changed\":" << (!changedParts.empty() ? "true" : "false")
-                << ",\"cursor\":" << fileInstanceMgr.latestWatchCursor()
-                << ",\"message\":" << escJson(statusBanner.empty() ? "Synced" : statusBanner)
-                << ",\"changedFiles\":[";
-            for (size_t k = 0; k < changedParts.size(); ++k) {
-                if (k > 0) oss << ",";
-                oss << escJson(changedParts[k].file);
-            }
-            oss << "],\"changedParts\":[";
-            for (size_t k = 0; k < changedParts.size(); ++k) {
-                if (k > 0) oss << ",";
-                oss << "{\"id\":" << escJson(changedParts[k].guid.toHex())
-                    << ",\"name\":" << escJson(changedParts[k].name)
-                    << ",\"file\":" << escJson(changedParts[k].file)
-                    << ",\"revision\":" << changedParts[k].revision
-                    << ",\"version\":" << escJson(changedParts[k].version) << "}";
-            }
-            oss << "]}";
-            return {true, oss.str()};
-        });
-    cmdBus.registerCommand({"scene.share", "Encode current scene into exact web #scene=v1. gzip+base64url share link", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            std::string shareUrl;
-            if (!hash::encodeSceneToShareUrl(scene, assets.canonical, shareUrl, &panes[0].cam, "https://mozg4d.github.io/frame/")) {
-                return {false, "Scene exceeds 16 MiB share-link limit or failed to encode"};
-            }
-            return {true, "{\"url\":\"" + shareUrl + "\",\"length\":" + std::to_string(shareUrl.size()) + "}"};
         });
     // Keep the last submitted UI for each swap chain. These fully initialized
     // quads also describe custom controls, clipped text and viewport overlays.
@@ -4693,34 +4326,6 @@ int main(int argc, char** argv) {
         }
         dw->panes[dw->activePaneIdx].cam = cam;
         return true;
-    };
-    auto shadingModeToSavedCode = [](render::ShadingMode m) -> u8 {
-        switch (m) {
-        case render::ShadingMode::Solid:          return 0u;
-        case render::ShadingMode::SolidWire:      return 1u;
-        case render::ShadingMode::SolidIsoparms:  return 2u;
-        case render::ShadingMode::Wireframe:      return 3u;
-        case render::ShadingMode::IsoparmsOnly:   return 4u;
-        case render::ShadingMode::Off:            return 5u;
-        case render::ShadingMode::Render:         return 6u;
-        case render::ShadingMode::RenderWire:     return 7u;
-        case render::ShadingMode::RenderIsoparms: return 8u;
-        default:                                  return 2u;
-        }
-    };
-    auto savedCodeToShadingMode = [](u8 code) -> render::ShadingMode {
-        switch (code) {
-        case 0u: return render::ShadingMode::Solid;
-        case 1u: return render::ShadingMode::SolidWire;
-        case 2u: return render::ShadingMode::SolidIsoparms;
-        case 3u: return render::ShadingMode::Wireframe;
-        case 4u: return render::ShadingMode::IsoparmsOnly;
-        case 5u: return render::ShadingMode::Off;
-        case 6u: return render::ShadingMode::Render;
-        case 7u: return render::ShadingMode::RenderWire;
-        case 8u: return render::ShadingMode::RenderIsoparms;
-        default: return render::ShadingMode::SolidIsoparms;
-        }
     };
     auto activeViewportShadingRef = [&]() -> render::ShadingMode& {
         if (auto* dw = findDetachedWindow(activeViewportWindowId)) {
@@ -4945,24 +4550,12 @@ int main(int argc, char** argv) {
                 record.count = record.data.size();
             }
             const auto camArr = record.values();
-            static const char* kShadingNames[9] = {"solid", "solid-wire", "solid-isoparms", "wireframe", "isoparms", "off", "render", "render-wire", "render-isoparms"};
-            const char* shName = kShadingNames[activeShadeCode < 9u ? activeShadeCode : 2u];
+            const auto shName = editor::shadingName(activeShadeCode);
             const char* modeName = (editMode == mesh_edit::EditMode::Vertex) ? "vertex"
                                  : (editMode == mesh_edit::EditMode::Edge) ? "edge"
                                  : (editMode == mesh_edit::EditMode::Polygon) ? "polygon" : "object";
-            std::string camJson = "{\"index\":" + std::to_string(reportedIdx) +
-                                  ",\"single\":" + (reportedSingle ? "true" : "false") +
-                                  ",\"shading\":\"" + shName + "\"" +
-                                  ",\"mode\":\"" + modeName + "\"" +
-                                  ",\"camera\":[";
-            for (size_t i = 0; i < camArr.size(); ++i) {
-                if (i > 0) camJson += ",";
-                char numBuf[48];
-                std::snprintf(numBuf, sizeof(numBuf), "%.17g", camArr[i]);
-                camJson += numBuf;
-            }
-            camJson += "]}";
-            return {true, camJson};
+            return editor::CommandResult::fields({{"index", reportedIdx}, {"single", reportedSingle},
+                {"shading", shName}, {"mode", modeName}, {"camera", reply::list(camArr)}});
         });
 
     struct DetachedToolWindow {
@@ -4973,6 +4566,12 @@ int main(int argc, char** argv) {
     };
     std::vector<DetachedToolWindow> detachedToolWindows;
     const bool isHeadlessAiMode = aiPipeMode || (!aiScriptPath.empty() && aiExitAfterRun);
+    if (!isHeadlessAiMode) SceneStore::physicsCheckpoint = [pumpCancelEvents, last = GetTickCount64()]() mutable {
+        const auto now = GetTickCount64();
+        if (now == last) return true;
+        last = now;
+        return pumpCancelEvents();
+    };
     bool headlessUvWindowOpen   = false;
     ui::SceneControlHost sceneControlHost;
     f32 scEffUiScale = mainWin.dpiScale();
@@ -5023,57 +4622,40 @@ int main(int argc, char** argv) {
             scene.evaluateHierarchy(jobs);
             return;
         }
-        if (toolName == "scene.inspect" || toolName == "scene.list" || toolName == "scene.find" ||
-            toolName == "animation.sampleTransforms" || toolName == "authorData.get" ||
-            toolName == "authorData.inspect" || toolName == "view.project" || toolName == "view.pick" ||
-            toolName == "programs.status" || toolName == "programs.panel" || toolName == "programs.surfaces" ||
-            toolName == "mesh.inspect" || toolName == "material.list" || toolName == "material.inspect" ||
-            toolName.starts_with("measure.") || toolName.starts_with("diagnostics.")) {
+        if (editor::isReadOnlyToolName(toolName) || toolName == "programs.panel" || toolName == "programs.surfaces")
             return;
-        }
         if (toolName == "scene.new" || toolName == "scene.open") {
+            discardCameraOutput();
             ++sceneDocToken;
         }
         scene.setSurfaceClonerMeshes(assets.canonical);
         scene.evaluateHierarchy(jobs);
-        if (scene.hasCadGenerators()) {
-            std::vector<u32> reb;
-            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
-                for (u32 mi : reb) {
-                    if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
-                }
-                gpuMeshesDirty = true;
-                scene.evaluateHierarchy(jobs);
-            }
-        }
-        while (assets.meshlets.size() < assets.canonical.size()) {
-            const u32 idx = static_cast<u32>(assets.meshlets.size());
-            assets.spheres.push_back(assets.canonical[idx].sphere);
-            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-            gpuMeshesDirty = true;
-        }
+        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+        if (assets.syncAppendedFromCanonical()) gpuMeshesDirty = true;
     };
 
-    auto syncSceneControlIfNeeded = [&](bool forceDocChange = false) {
-        if (forceDocChange) ++sceneDocToken;
+    auto syncSceneControlIfNeeded = [&](bool starting = false) {
         const u64 effectiveDocToken = sceneDocToken + scene.documentGeneration();
         const u64 aRev = scene.authorData().globalCasGeneration();
         const u64 sRev = scene.structureRevision();
         const u64 pRev = scene.programs().revision();
         const bool docReset = (lastScDocToken != 0u) && (effectiveDocToken != lastScDocToken);
 
-        const bool anyChange = forceDocChange || docReset ||
+        const bool anyChange = starting ||
                                effectiveDocToken != lastScDocToken ||
                                aRev != lastScAuthorRev ||
                                sRev != lastScStructRev ||
                                pRev != lastScProgRev;
         if (!anyChange) return;
 
+        // A newly activated program subscribes to subsequent edits. Object creation
+        // and hierarchy evaluation before activation belong to the initial state.
+        if (docReset || !sceneControlHost.isStarted() || !sceneControlHost.isRuntimeReady()) {
+            lastScHistoryRev = scene.historyReplayRevision();
+            lastScTransformRev = scene.transformRevision();
+            lastScFieldsRev = scene.fields().revision();
+            lastScTimelineFrame = scene.animation().timeline().currentFrame;
+        }
         if (!exePlayerMode) {
             sceneControlHost.setPlayerAssetsRoot(
                 currentFilePath.empty() ? std::filesystem::current_path() : currentFilePath.parent_path(),
@@ -5088,8 +4670,7 @@ int main(int argc, char** argv) {
         }
 
         if (sceneControlHost.isStarted()) {
-            const bool docChanged = forceDocChange || docReset;
-            sceneControlHost.syncDocument(cmdBus, scene, effectiveDocToken, docChanged);
+            sceneControlHost.syncDocument(scene, effectiveDocToken, docReset);
         }
         lastScAuthorRev = aRev;
         lastScStructRev = sRev;
@@ -5097,10 +4678,16 @@ int main(int argc, char** argv) {
         lastScDocToken  = effectiveDocToken;
     };
 
-    beforeSaveLifecycleHook = [&](const std::string& ext) {
-        if (!sceneControlHost.isStarted()) return;
+    cmdBus.beforeSave = [&, active = false](const std::string& ext) mutable {
+        if (active) return;
+        active = true;
+        struct Reset { bool& flag; ~Reset() { flag = false; } } reset{active};
         const std::string fmt = (!ext.empty() && ext[0] == '.') ? ext.substr(1) : (ext.empty() ? "hash" : ext);
-        sceneControlHost.runBeforeSave(cmdBus, scene, fmt, 5000u, onScToolExecuted);
+        if (sceneControlHost.isStarted()) sceneControlHost.runBeforeSave(cmdBus, scene, fmt, 5000u, onScToolExecuted);
+        scene.documentation().sealUndoBarrier();
+        for (u8 pi = 0u; pi < 4u; ++pi) scene.setSavedViewShading(pi, shadingModeToSavedCode(panes[pi].shadingMode));
+        scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
+        scene.setSavedSingleView(!quadView);
     };
 
     auto notifySceneControlLifecycleEvents = [&]() {
@@ -5144,15 +4731,10 @@ int main(int argc, char** argv) {
     auto openOrFocusToolWindow = [&](ui::StandaloneToolKind kind) -> bool {
         if (kind == ui::StandaloneToolKind::SceneControl && sceneControlHost.isCompiledWithWebView2()) {
             syncSceneControlViewportMetrics();
+            const bool starting = !sceneControlHost.isStarted();
             const bool ok = sceneControlHost.open(mainWin.hwnd());
             if (ok) {
-                const u64 effectiveDocToken = sceneDocToken + scene.documentGeneration();
-                const bool docChanged = (lastScDocToken != 0u) && (effectiveDocToken != lastScDocToken);
-                sceneControlHost.syncDocument(cmdBus, scene, effectiveDocToken, docChanged);
-                lastScAuthorRev = scene.authorData().globalCasGeneration();
-                lastScStructRev = scene.structureRevision();
-                lastScProgRev   = scene.programs().revision();
-                lastScDocToken  = effectiveDocToken;
+                syncSceneControlIfNeeded(starting);
                 statusBanner = "Opened Scene Control window";
             }
             return ok;
@@ -5244,184 +4826,50 @@ int main(int argc, char** argv) {
 
     // Host override for canonical Scene Control managed runtime commands (On-Demand WebView2 Option B)
     if (sceneControlHost.isCompiledWithWebView2()) {
-        auto jsonStrEsc = [](std::string_view s) {
-            std::string out = "\"";
-            for (char c : s) {
-                if (c == '"') out += "\\\"";
-                else if (c == '\\') out += "\\\\";
-                else if (c == '\n') out += "\\n";
-                else if (c == '\r') out += "\\r";
-                else out.push_back(c);
-            }
-            out.push_back('"');
-            return out;
-        };
-
-        cmdBus.registerCommand({"programs.describe", "Describe Scene Control execution and native WebView2 host capabilities", {}},
+        cmdBus.attachHandler("programs.describe",
             [&](const editor::CommandArgs&) -> editor::CommandResult {
-                return {true, "{\"format\":\"frame.scene-control\",\"version\":1,"
-                              "\"capabilities\":{\"version\":1,\"contexts\":[\"main\",\"named-worker\"],"
-                              "\"arbitraryJavaScript\":true,\"sandboxed\":false,\"mainDOM\":true,\"coreAccess\":true,"
-                              "\"managedResources\":true,\"jobExecution\":true,\"structuredCloneMessaging\":true,"
-                              "\"panel\":true,\"surfaces\":true,\"surfaceModes\":[\"auto\",\"overlay\",\"window\"],"
-                              "\"multipleOverlays\":true,\"multipleWindows\":true,\"fullscreen\":true,"
-                              "\"customAttributes\":false,\"fieldSubscriptions\":true,\"frameLifecycle\":true,\"testCopies\":false},"
-                              "\"player\":{\"active\":" + std::string(exePlayerMode ? "true" : "false") +
-                              ",\"inlineMode\":" + std::string(exePlayerMode ? "true" : "false") +
-                              ",\"export\":\"scene.export (.exe, .html)\"},"
-                              "\"declarative\":{\"available\":true,\"widgets\":[\"slider\",\"toggle\",\"button\"]},"
-                              "\"managed\":{\"available\":true,\"runtime\":\"webview2\",\"lazy\":true,"
-                              "\"contexts\":[\"main\",\"named-worker\"],\"portableApi\":\"ctx.api.call / transform.setLiveBatch\"},"
-                              "\"panel\":{\"available\":true,\"open\":" +
-                              std::string(sceneControlHost.isWindowVisible() ? "true" : "false") +
-                              ",\"panels\":" + std::to_string(sceneControlHost.mountedPanelCount()) +
-                              ",\"register\":\"ctx.control.register(mount, {id, mode: \\\"auto\\\"|\\\"overlay\\\"|\\\"window\\\", anchor, x, y, right, bottom, width, height, zIndex, visible, title, resizable, background, defaultNavigation})\"},"
-                              "\"surfaces\":{\"available\":true,\"modes\":[\"auto\",\"overlay\",\"window\"],\"multipleOverlays\":true,\"multipleWindows\":true,\"fullscreen\":true,\"command\":\"programs.surfaces\"},"
-                              "\"subscriptions\":{\"subscribe\":\"ctx.subscribe(filter, handler) -> unsubscribe\",\"payload\":\"{ type, reason, revision, frame, playing, history, objects, poses, fields }\"},"
-                              "\"lifecycle\":{\"hooks\":\"ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or activate return hooks\"},"
-                              "\"sourceExecution\":true}"};
+                const auto modes = [] { return reply::list(std::array{"auto", "overlay", "window"}); };
+                const auto contexts = [] { return reply::list(std::array{"main", "named-worker"}); };
+                return editor::CommandResult::fields({{"format", "frame.scene-control"}, {"version", 1},
+                    {"capabilities", reply::record({{"version", 1}, {"contexts", contexts()}, {"arbitraryJavaScript", true},
+                        {"sandboxed", false}, {"mainDOM", true}, {"coreAccess", true}, {"managedResources", true},
+                        {"jobExecution", true}, {"structuredCloneMessaging", true}, {"panel", true}, {"surfaces", true},
+                        {"surfaceModes", modes()}, {"multipleOverlays", true}, {"multipleWindows", true}, {"fullscreen", true},
+                        {"customAttributes", false}, {"fieldSubscriptions", true}, {"frameLifecycle", true}, {"testCopies", false}})},
+                    {"player", reply::record({{"active", exePlayerMode}, {"inlineMode", exePlayerMode},
+                        {"export", "scene.export (.exe, .html)"}})},
+                    {"declarative", reply::record({{"available", true}, {"widgets", reply::list(std::array{"slider", "toggle", "button"})}})},
+                    {"managed", reply::record({{"available", true}, {"runtime", "webview2"}, {"lazy", true},
+                        {"contexts", contexts()}, {"portableApi", "ctx.api.call / transform.setLiveBatch"}})},
+                    {"panel", reply::record({{"available", true}, {"open", sceneControlHost.isWindowVisible()},
+                        {"panels", sceneControlHost.mountedPanelCount()},
+                        {"register", R"(ctx.control.register(mount, {id, mode: "auto"|"overlay"|"window", anchor, x, y, right, bottom, width, height, zIndex, visible, title, resizable, background, defaultNavigation}))"}})},
+                    {"surfaces", reply::record({{"available", true}, {"modes", modes()}, {"multipleOverlays", true},
+                        {"multipleWindows", true}, {"fullscreen", true}, {"command", "programs.surfaces"}})},
+                    {"subscriptions", reply::record({{"subscribe", "ctx.subscribe(filter, handler) -> unsubscribe"},
+                        {"payload", "{ type, reason, revision, frame, playing, history, objects, poses, fields }"}})},
+                    {"lifecycle", reply::record({{"hooks", "ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or activate return hooks"}})},
+                    {"sourceExecution", true}});
             });
 
-        auto ensureLiveWebView2 = [&]() -> bool {
+        auto ensureLiveWebView2 = [&]() {
             syncSceneControlViewportMetrics();
-            if (!sceneControlHost.isStarted()) {
-                if (!sceneControlHost.ensureBackgroundRuntime(isHeadlessAiMode ? nullptr : mainWin.hwnd())) return false;
-            }
-            const u64 effectiveDocToken = sceneDocToken + scene.documentGeneration();
-            const bool docChanged = (lastScDocToken != 0u) && (effectiveDocToken != lastScDocToken);
-            sceneControlHost.syncDocument(cmdBus, scene, effectiveDocToken, docChanged);
-            lastScAuthorRev = scene.authorData().globalCasGeneration();
-            lastScStructRev = scene.structureRevision();
-            lastScProgRev   = scene.programs().revision();
-            lastScDocToken  = effectiveDocToken;
+            const bool starting = !sceneControlHost.isStarted();
+            if (starting && !sceneControlHost.ensureBackgroundRuntime(isHeadlessAiMode ? nullptr : mainWin.hwnd()))
+                return false;
+            syncSceneControlIfNeeded(starting);
             return true;
         };
 
-        auto appendValidatedSurfaceArgs = [&](const editor::CommandArgs& args,
-                                              std::ostringstream& oss,
-                                              bool& firstField,
-                                              bool& hasAnyPatch,
-                                              std::string& outErr) -> bool {
-            auto addKey = [&](const char* k) {
-                if (!firstField) oss << ",";
-                firstField = false;
-                oss << jsonStrEsc(k) << ":";
-            };
-            auto validMode = [](std::string_view m) { return m == "auto" || m == "overlay" || m == "window"; };
-            auto validAnchor = [](std::string_view a) {
-                return a == "top-left" || a == "top-center" || a == "top-right" ||
-                       a == "center-left" || a == "center" || a == "center-right" ||
-                       a == "bottom-left" || a == "bottom-center" || a == "bottom-right" ||
-                       a == "stretch";
-            };
-            if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode")) {
-                if (!validMode(*m)) { outErr = "mode must be auto, overlay or window"; return false; }
-                addKey("mode"); oss << jsonStrEsc(*m); hasAnyPatch = true;
-            }
-            if (const auto* a = editor::CommandBus::getArg<std::string>(args, "anchor")) {
-                if (!validAnchor(*a)) { outErr = "Invalid surface anchor: " + *a; return false; }
-                addKey("anchor"); oss << jsonStrEsc(*a); hasAnyPatch = true;
-            }
-            auto emitOptNum = [&](const char* key, bool positiveOnly) -> bool {
-                auto it = args.find(key);
-                if (it == args.end()) return true;
-                if (std::holds_alternative<std::monostate>(it->second)) {
-                    addKey(key); oss << "null"; hasAnyPatch = true; return true;
-                }
-                f64 val = 0.0;
-                if (const auto* d = std::get_if<f64>(&it->second)) val = *d;
-                else if (const auto* i = std::get_if<i64>(&it->second)) val = static_cast<f64>(*i);
-                else if (const auto* u = std::get_if<u32>(&it->second)) val = static_cast<f64>(*u);
-                else { outErr = std::string(key) + " must be a finite number"; return false; }
-                if (!std::isfinite(val) || (positiveOnly && val < 1.0)) {
-                    outErr = std::string(key) + (positiveOnly ? " must be >= 1" : " must be finite");
-                    return false;
-                }
-                addKey(key); oss << val; hasAnyPatch = true;
-                return true;
-            };
-            auto emitOptSize = [&](const char* key) -> bool {
-                auto it = args.find(key);
-                if (it == args.end()) return true;
-                if (std::holds_alternative<std::monostate>(it->second)) {
-                    addKey(key); oss << "\"auto\""; hasAnyPatch = true; return true;
-                }
-                if (const auto* s = std::get_if<std::string>(&it->second)) {
-                    if (*s != "auto") { outErr = std::string(key) + " must be \"auto\" or a positive finite number"; return false; }
-                    addKey(key); oss << "\"auto\""; hasAnyPatch = true; return true;
-                }
-                return emitOptNum(key, true);
-            };
-            if (!emitOptNum("x", false) || !emitOptNum("y", false) || !emitOptNum("right", false) || !emitOptNum("bottom", false)) return false;
-            if (!emitOptSize("width") || !emitOptSize("height")) return false;
-            if (!emitOptNum("minWidth", true) || !emitOptNum("minHeight", true) || !emitOptNum("maxWidth", true) || !emitOptNum("maxHeight", true)) return false;
-            if (auto it = args.find("zIndex"); it != args.end()) {
-                if (std::holds_alternative<std::monostate>(it->second)) {
-                    addKey("zIndex"); oss << "null"; hasAnyPatch = true;
-                } else {
-                    f64 val = 0.0;
-                    if (const auto* d = std::get_if<f64>(&it->second)) val = *d;
-                    else if (const auto* i = std::get_if<i64>(&it->second)) val = static_cast<f64>(*i);
-                    else if (const auto* u = std::get_if<u32>(&it->second)) val = static_cast<f64>(*u);
-                    else { outErr = "zIndex must be an integer between -1000 and 10000"; return false; }
-                    if (!std::isfinite(val) || std::trunc(val) != val || val < -1000.0 || val > 10000.0) {
-                        outErr = "zIndex must be an integer between -1000 and 10000"; return false;
-                    }
-                    addKey("zIndex"); oss << static_cast<i64>(val); hasAnyPatch = true;
-                }
-            }
-            if (const auto* b = editor::CommandBus::getArg<bool>(args, "visible")) {
-                addKey("visible"); oss << (*b ? "true" : "false"); hasAnyPatch = true;
-            }
-            if (const auto* b = editor::CommandBus::getArg<bool>(args, "resizable")) {
-                addKey("resizable"); oss << (*b ? "true" : "false"); hasAnyPatch = true;
-            }
-            if (const auto* s = editor::CommandBus::getArg<std::string>(args, "title")) {
-                if (s->size() > 128u) { outErr = "title must be <= 128 chars"; return false; }
-                addKey("title"); oss << jsonStrEsc(*s); hasAnyPatch = true;
-            }
-            if (const auto* s = editor::CommandBus::getArg<std::string>(args, "background")) {
-                if (s->size() > 64u || s->find_first_of(";{}<>") != std::string::npos) {
-                    outErr = "Invalid background color"; return false;
-                }
-                addKey("background"); oss << jsonStrEsc(*s); hasAnyPatch = true;
-            }
-            return true;
-        };
-
-        const std::vector<editor::CommandParamSchema> surfaceSchemaParams = {
-            {"action", editor::ArgType::String, false}, {"id", editor::ArgType::String, false},
-            {"mode", editor::ArgType::String, false}, {"anchor", editor::ArgType::String, false},
-            {"x", editor::ArgType::Any, false}, {"y", editor::ArgType::Any, false},
-            {"right", editor::ArgType::Any, false}, {"bottom", editor::ArgType::Any, false},
-            {"width", editor::ArgType::Any, false}, {"height", editor::ArgType::Any, false},
-            {"minWidth", editor::ArgType::Any, false}, {"minHeight", editor::ArgType::Any, false},
-            {"maxWidth", editor::ArgType::Any, false}, {"maxHeight", editor::ArgType::Any, false},
-            {"zIndex", editor::ArgType::Any, false}, {"visible", editor::ArgType::Bool, false},
-            {"title", editor::ArgType::String, false}, {"resizable", editor::ArgType::Bool, false},
-            {"background", editor::ArgType::String, false}
-        };
-
-        cmdBus.registerCommand({"programs.panel", "Open, focus, close, inspect or configure Scene Control panel or surface (overlay/window)",
-            surfaceSchemaParams},
-            [&](const editor::CommandArgs& args) -> editor::CommandResult {
+        cmdBus.attachHandler("programs.panel",
+            [&, ensureLiveWebView2](const editor::CommandArgs& args) -> editor::CommandResult {
                 const auto* actP = editor::CommandBus::getArg<std::string>(args, "action");
                 const std::string act = (actP && !actP->empty()) ? *actP : "inspect";
                 if (act != "inspect" && act != "open" && act != "focus" && act != "close") {
                     return {false, "Invalid Scene Control panel action: " + act};
                 }
                 const auto* idP = editor::CommandBus::getArg<std::string>(args, "id");
-                std::ostringstream oss;
-                oss << "{\"action\":" << jsonStrEsc(act);
-                bool firstField = false;
-                if (idP && !idP->empty()) oss << ",\"id\":" << jsonStrEsc(*idP);
-                bool hasPatch = false;
-                std::string valErr;
-                if (!appendValidatedSurfaceArgs(args, oss, firstField, hasPatch, valErr)) {
-                    return {false, valErr};
-                }
-                oss << "}";
-
+                const bool hasPatch = args.size() > static_cast<size_t>(actP != nullptr) + (idP != nullptr);
                 if (!idP && !hasPatch) {
                     if (act == "open" || act == "focus") {
                         if (!openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl)) {
@@ -5431,24 +4879,17 @@ int main(int argc, char** argv) {
                         closeToolWindow(ui::StandaloneToolKind::SceneControl);
                     }
                     if (!sceneControlHost.isStarted()) {
-                        return {true, "{\"available\":true,\"open\":" +
-                                      std::string(sceneControlHost.isWindowVisible() ? "true" : "false") +
-                                      ",\"panels\":" + std::to_string(sceneControlHost.mountedPanelCount()) +
-                                      ",\"mode\":\"auto\",\"fullscreen\":" + std::string(mainWin.isFullscreen() ? "true" : "false") +
-                                      ",\"surfaces\":[],\"runtimeReady\":false}"};
+                        return editor::CommandResult::fields({{"available", true}, {"open", sceneControlHost.isWindowVisible()},
+                            {"panels", sceneControlHost.mountedPanelCount()}, {"mode", "auto"}, {"fullscreen", mainWin.isFullscreen()},
+                            {"surfaces", reply::array()}, {"runtimeReady", false}});
                     }
                 }
                 if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
-                std::string out;
-                const bool ok = sceneControlHost.callRuntimeCommand("panel", oss.str(), cmdBus, scene, out, 6000u, onScToolExecuted);
-                return {ok, out};
+                return sceneControlHost.requestCommand("panel", args, cmdBus, scene, 6000u, onScToolExecuted);
             });
 
-        std::vector<editor::CommandParamSchema> surfacesSchemaParams = surfaceSchemaParams;
-        surfacesSchemaParams.push_back({"enabled", editor::ArgType::Bool, false});
-        cmdBus.registerCommand({"programs.surfaces", "Manage unlimited Scene Control inline overlays and external windows (list, inspect, open, focus, close, update, remove, fullscreen)",
-            surfacesSchemaParams},
-            [&](const editor::CommandArgs& args) -> editor::CommandResult {
+        cmdBus.attachHandler("programs.surfaces",
+            [&, ensureLiveWebView2](const editor::CommandArgs& args) -> editor::CommandResult {
                 const auto* actP = editor::CommandBus::getArg<std::string>(args, "action");
                 const std::string act = (actP && !actP->empty()) ? *actP : "list";
                 if (act != "list" && act != "inspect" && act != "open" && act != "focus" &&
@@ -5460,122 +4901,48 @@ int main(int argc, char** argv) {
                         mainWin.setFullscreen(*en);
                         syncSceneControlViewportMetrics();
                     }
-                    return {true, std::string("{\"fullscreen\":") + (mainWin.isFullscreen() ? "true" : "false") + "}"};
+                    return editor::CommandResult::fields({{"fullscreen", mainWin.isFullscreen()}});
                 }
                 const auto* idP = editor::CommandBus::getArg<std::string>(args, "id");
                 if ((act == "open" || act == "focus" || act == "close" || act == "update" || act == "remove") &&
                     (!idP || idP->empty())) {
                     return {false, "Surface id is required for action: " + act};
                 }
-                std::ostringstream oss;
-                oss << "{\"action\":" << jsonStrEsc(act);
-                bool firstField = false;
-                if (idP && !idP->empty()) oss << ",\"id\":" << jsonStrEsc(*idP);
-                bool hasPatch = false;
-                std::string valErr;
-                if (!appendValidatedSurfaceArgs(args, oss, firstField, hasPatch, valErr)) {
-                    return {false, valErr};
-                }
-                oss << "}";
-
                 if (!sceneControlHost.isStarted()) {
                     if (act == "list") {
-                        return {true, std::string("{\"fullscreen\":") + (mainWin.isFullscreen() ? "true" : "false") + ",\"surfaces\":[]}"};
+                        return editor::CommandResult::fields({{"fullscreen", mainWin.isFullscreen()}, {"surfaces", reply::array()}});
                     }
                     if (act == "inspect") {
-                        if (idP && !idP->empty()) return {true, "null"};
-                        return {true, "{\"open\":false,\"panels\":0,\"mode\":\"auto\",\"fullscreen\":" +
-                                      std::string(mainWin.isFullscreen() ? "true" : "false") + ",\"surfaces\":[]}"};
+                        if (idP && !idP->empty()) return editor::CommandResult::data({});
+                        return editor::CommandResult::fields({{"open", false}, {"panels", 0}, {"mode", "auto"},
+                            {"fullscreen", mainWin.isFullscreen()}, {"surfaces", reply::array()}});
                     }
                     if (act == "remove") {
-                        return {true, "{\"id\":" + jsonStrEsc(*idP) + ",\"removed\":false}"};
+                        return editor::CommandResult::fields({{"id", *idP}, {"removed", false}});
                     }
                     return {false, "Unknown Scene Control surface: " + *idP};
                 }
                 if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
-                std::string out;
-                const bool ok = sceneControlHost.callRuntimeCommand("surfaces", oss.str(), cmdBus, scene, out, 6000u, onScToolExecuted);
-                return {ok, out};
+                return sceneControlHost.requestCommand("surfaces", args, cmdBus, scene, 6000u, onScToolExecuted);
             });
 
-        cmdBus.registerCommand({"programs.status", "Inspect managed Scene Control runtime status",
-            {{"owner", editor::ArgType::String, false}, {"id", editor::ArgType::String, false}}},
-            [&](const editor::CommandArgs& args) -> editor::CommandResult {
-                const auto* ow = editor::CommandBus::getArg<std::string>(args, "owner");
-                const auto* id = editor::CommandBus::getArg<std::string>(args, "id");
-                if (!sceneControlHost.isStarted() && !ui::SceneControlHost::hasAnySceneControlProgram(scene)) {
-                    return {true, sceneControlHost.cachedStatusJson()};
-                }
-                if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
-                std::string argJson = "{}";
-                if (ow && id) argJson = "{\"owner\":" + jsonStrEsc(*ow) + ",\"id\":" + jsonStrEsc(*id) + "}";
-                std::string out;
-                const bool ok = sceneControlHost.callRuntimeCommand("status", argJson, cmdBus, scene, out, 6000u, onScToolExecuted);
-                return {ok, out};
-            });
-
-        auto registerProgramTargetOp = [&](const char* toolName, const char* opName, const char* desc) {
-            cmdBus.registerCommand({toolName, desc,
-                {{"owner", editor::ArgType::String, true}, {"id", editor::ArgType::String, true}}},
-                [&, opName](const editor::CommandArgs& args) -> editor::CommandResult {
-                    if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
-                    const std::string& ow = *editor::CommandBus::getArg<std::string>(args, "owner");
-                    const std::string& id = *editor::CommandBus::getArg<std::string>(args, "id");
-                    std::string out;
-                    const bool ok = sceneControlHost.callRuntimeCommand(
-                        opName, "{\"owner\":" + jsonStrEsc(ow) + ",\"id\":" + jsonStrEsc(id) + "}",
-                        cmdBus, scene, out, 8000u, onScToolExecuted);
-                    return {ok, out};
-                });
+        auto programHandler = [&, ensureLiveWebView2](std::string_view op, u32 timeout) {
+            return [&, ensureLiveWebView2, op, timeout](const editor::CommandArgs& args) -> editor::CommandResult {
+                if (op == "status" && !sceneControlHost.isStarted() && !ui::SceneControlHost::hasAnySceneControlProgram(scene))
+                    return sceneControlHost.idleStatus();
+                if (op == "job" || op == "terminateContext") {
+                    if (!sceneControlHost.isStarted()) return {false, "Scene Control runtime is not started"};
+                } else if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
+                return sceneControlHost.requestCommand(op, args, cmdBus, scene, timeout, onScToolExecuted);
+            };
         };
-        registerProgramTargetOp("programs.start",   "start",   "Start a Scene Control program in the WebView2 runtime");
-        registerProgramTargetOp("programs.stop",    "stop",    "Stop a running Scene Control program");
-        registerProgramTargetOp("programs.restart", "restart", "Restart a Scene Control program");
-
-        cmdBus.registerCommand({"programs.invoke", "Invoke an exported method on a running Scene Control program",
-            {{"owner", editor::ArgType::String, true}, {"id", editor::ArgType::String, true},
-             {"method", editor::ArgType::String, true}, {"args", editor::ArgType::Any, false}}},
-            [&](const editor::CommandArgs& args) -> editor::CommandResult {
-                if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
-                const std::string& ow = *editor::CommandBus::getArg<std::string>(args, "owner");
-                const std::string& id = *editor::CommandBus::getArg<std::string>(args, "id");
-                const std::string& mt = *editor::CommandBus::getArg<std::string>(args, "method");
-                // WebView2 consumes the Scene Control protocol at this boundary.
-                std::string request = "{\"owner\":" + jsonStrEsc(ow) + ",\"id\":" + jsonStrEsc(id) +
-                                      ",\"method\":" + jsonStrEsc(mt) + ",\"args\":";
-                if (const auto* input = editor::CommandBus::getArg<editor::CommandValue>(args, "args")) {
-                    if (!editor::author::appendFrameValueJson(input->get(), request, true))
-                        return {false, "Invalid Scene Control arguments", {}, "INVALID_ARGUMENT"};
-                } else if (!args.contains("args")) request += "[]";
-                else return {false, "Expected Scene Control arguments array", {}, "INVALID_ARGUMENT"};
-                request += '}';
-                std::string out;
-                const bool ok = sceneControlHost.callRuntimeCommand(
-                    "invoke", request, cmdBus, scene, out, 8000u, onScToolExecuted);
-                return {ok, out};
-            });
-
-        cmdBus.registerCommand({"programs.job", "Poll a Scene Control program job receipt",
-            {{"jobId", editor::ArgType::String, true}}},
-            [&](const editor::CommandArgs& args) -> editor::CommandResult {
-                if (!sceneControlHost.isStarted()) return {false, "Scene Control runtime is not started"};
-                const std::string& jid = *editor::CommandBus::getArg<std::string>(args, "jobId");
-                std::string out;
-                const bool ok = sceneControlHost.callRuntimeCommand(
-                    "job", "{\"jobId\":" + jsonStrEsc(jid) + "}", cmdBus, scene, out, 5000u, onScToolExecuted);
-                return {ok, out};
-            });
-
-        cmdBus.registerCommand({"programs.terminateContext", "Terminate a named Worker context in Scene Control",
-            {{"context", editor::ArgType::String, true}}},
-            [&](const editor::CommandArgs& args) -> editor::CommandResult {
-                if (!sceneControlHost.isStarted()) return {false, "Scene Control runtime is not started"};
-                const std::string& ctxName = *editor::CommandBus::getArg<std::string>(args, "context");
-                std::string out;
-                const bool ok = sceneControlHost.callRuntimeCommand(
-                    "terminateContext", "{\"context\":" + jsonStrEsc(ctxName) + "}", cmdBus, scene, out, 5000u, onScToolExecuted);
-                return {ok, out};
-            });
+        cmdBus.attachHandler("programs.status", programHandler("status", 6000u));
+        cmdBus.attachHandler("programs.start", programHandler("start", 8000u));
+        cmdBus.attachHandler("programs.stop", programHandler("stop", 8000u));
+        cmdBus.attachHandler("programs.restart", programHandler("restart", 8000u));
+        cmdBus.attachHandler("programs.invoke", programHandler("invoke", 8000u));
+        cmdBus.attachHandler("programs.job", programHandler("job", 5000u));
+        cmdBus.attachHandler("programs.terminateContext", programHandler("terminateContext", 5000u));
     }
 
     cmdBus.registerCommand({"uv.window", "Open, focus, close, or inspect the detached uvedit UV inspection window.",
@@ -5593,169 +4960,48 @@ int main(int argc, char** argv) {
             } else if (act == "close") {
                 closeToolWindow(ui::StandaloneToolKind::UvEditor);
             }
-            return {true, "{\"open\":" + std::string(isToolWindowOpen(ui::StandaloneToolKind::UvEditor) ? "true" : "false") + "}"};
+            return editor::CommandResult::fields({{"open", isToolWindowOpen(ui::StandaloneToolKind::UvEditor)}});
         });
 
-    // Real synchronous DXR / VisBuf offscreen rendering for render.start / render.export / render.pixels / render.inspect (BUG-D002).
-    bool            aiRenderRunning = false;
-    bool            aiRenderVisible = false;
-    u32             aiRenderSamples = 1u;
-    u32             aiLastRenderW   = 0u;
-    u32             aiLastRenderH   = 0u;
-    std::vector<u8> aiLastRenderRgba;
-    bool            aiLastRenderDxr = false;
     u64             aiDiagFrameSeq  = 1u;
 
-    auto base64EncodeBytes = [](std::span<const u8> in) -> std::string {
-        static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        std::string out;
-        out.reserve(((in.size() + 2u) / 3u) * 4u);
-        size_t i = 0;
-        while (i + 2u < in.size()) {
-            const u32 v = (static_cast<u32>(in[i]) << 16) | (static_cast<u32>(in[i + 1]) << 8) | static_cast<u32>(in[i + 2]);
-            out.push_back(kTbl[(v >> 18) & 63u]);
-            out.push_back(kTbl[(v >> 12) & 63u]);
-            out.push_back(kTbl[(v >> 6)  & 63u]);
-            out.push_back(kTbl[v & 63u]);
-            i += 3u;
-        }
-        if (i < in.size()) {
-            u32 v = static_cast<u32>(in[i]) << 16;
-            out.push_back(kTbl[(v >> 18) & 63u]);
-            if (i + 1u < in.size()) {
-                v |= static_cast<u32>(in[i + 1]) << 8;
-                out.push_back(kTbl[(v >> 12) & 63u]);
-                out.push_back(kTbl[(v >> 6)  & 63u]);
-                out.push_back('=');
-            } else {
-                out.push_back(kTbl[(v >> 12) & 63u]);
-                out.push_back('=');
-                out.push_back('=');
-            }
-        }
-        return out;
-    };
-
-    auto renderAiOffscreenSync = [&](u32 reqW, u32 reqH, u32 reqSpp, bool preferDxr) -> bool {
-        // Ensure all CAD generators, meshes, materials and GPU instance buffers are fresh!
-        if (scene.hasCadGenerators()) {
-            scene.restoreSplinePatchFullLod();
-            std::vector<u32> reb;
-            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
-                for (u32 mi : reb) assets.rebuildMesh(mi);
-                gpuMeshesDirty = true;
-            }
-        }
-        if (assets.meshlets.size() < assets.canonical.size()) {
-            while (assets.meshlets.size() < assets.canonical.size()) {
-                const u32 idx = static_cast<u32>(assets.meshlets.size());
-                assets.spheres.push_back(assets.canonical[idx].sphere);
-                assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-            }
-            gpuMeshesDirty = true;
-        }
-        scene.evaluateHierarchy(jobs);
-        syncGpuMeshes();
-        materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
-                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
-        scene.setSurfaceClonerMeshes(assets.canonical);
-
-        // The offscreen renderer bypasses the window loop. Resolve its own enabled Camera once.
-        const EntityId camEnt = scene.firstEnabledCamera();
-        syncCameraEnvironment(camEnt);
-        const auto* cp = camEnt.isValid() ? scene.cameraParams(camEnt) : nullptr;
-        const u32 rw = std::clamp<u32>(reqW ? reqW : (cp ? cp->resX : 512u), 16u, 2048u);
-        const u32 rh = std::clamp<u32>(reqH ? reqH : (cp ? cp->resY : 384u), 16u, 2048u);
-        const u32 spp = std::clamp<u32>(reqSpp ? reqSpp : (cp ? cp->samples : 2u), 1u, 4096u);
-        const bool doDxr = preferDxr && (!cp || cp->usePathTracer) && pathTracer.isSupported();
-
-        ViewportCamera rCam = panes[activePaneIdx].cam;
-        if (camEnt.isValid()) syncViewportFromCameraEntity(camEnt, rCam);
-        const Vec3d rebaseFocus = rCam.isOrtho() ? rCam.targetWorld() : rCam.positionWorld();
-        std::vector<GpuInstanceData> tmpInst;
-        std::vector<u32> tmpDirty;
-        std::vector<GpuSceneLight> tmpLights;
-        scene.syncGpuInstances(rebaseFocus, jobs, tmpInst, tmpDirty);
-        scene.collectGpuLights(tmpLights);
-        rCam.updateMatrices(static_cast<f32>(rw) / static_cast<f32>(rh), scene.gpuOrigin());
-
-        dx12.waitIdle();
-        render::ViewportTargets offTargets;
-        offTargets.resize(dx12, rw, rh);
-        if (doDxr) {
-            if (dxrBlasDirty) syncDxrBlas();
-            pathTracer.resetAccumulation();
-        }
-
-        const u32 batchSpp = doDxr ? std::min(spp, 4u) : 1u;
-        const u32 batches  = doDxr ? ((spp + batchSpp - 1u) / batchSpp) : 1u;
-        for (u32 b = 0; b < batches; ++b) {
-            const u32 curSpp = std::min(batchSpp, spp - b * batchSpp);
-            auto* rcmd = dx12.beginFrameCommands(0u);
-            renderer.syncInstances(rcmd, 0u, tmpInst, true, tmpDirty);
-            renderer.syncLights(rcmd, 0u, tmpLights);
-            renderer.renderViewport(rcmd, 0u, offTargets, nullptr, rCam, scene.gpuOrigin(),
-                                    static_cast<u32>(tmpInst.size()),
-                                    doDxr ? render::ShadingMode::Render : render::ShadingMode::Solid,
-                                    true, rw / 2, rh / 2, static_cast<f32>(Clock::nowSeconds()),
-                                    false, &materials, doDxr, false);
-            if (doDxr) {
-                render::PathTracerSettings ptCfg{};
-                ptCfg.denoiser     = render::PathTracerDenoiser::Progressive;
-                ptCfg.dlssQuality  = gpu::DlssQuality::Off;
-                ptCfg.sppPerFrame  = curSpp;
-                ptCfg.maxBounces   = 4u;
-                ptCfg.enableGround = false;
-                ptCfg.showGrid     = false;
-                ptCfg.enableAtrous = true;
-                ptCfg.envRevision  = materials.envRevision();
-                pathTracer.render(rcmd, 0u, offTargets, renderer, scene, rCam, ptCfg, 2u);
-            }
-            dx12.submitFrameCommands(0u);
-            dx12.waitIdle();
-        }
-        aiLastRenderRgba = renderer.readbackColorRgbaSync(offTargets);
-        pathTracer.freeViewport(2u);
-        offTargets.destroy(dx12);
-        aiLastRenderW   = rw;
-        aiLastRenderH   = rh;
-        aiRenderSamples = spp;
-        aiLastRenderDxr = doDxr;
-        return aiLastRenderRgba.size() >= static_cast<size_t>(rw) * rh * 4u;
+    auto renderAiOffscreenSync = [&](u32 reqW = 0, u32 reqH = 0) {
+        const auto camera = scene.firstEnabledCamera();
+        const auto* params = camera.isValid() ? scene.cameraParams(camera) : nullptr;
+        CameraParams cp{};
+        if (params) cp = *params;
+        else { cp.resX = 512; cp.resY = 384; cp.samples = 2; }
+        aiLastRenderW = reqW ? reqW : cp.resX;
+        aiLastRenderH = reqH ? reqH : cp.resY;
+        aiRenderSamples = cp.samples;
+        discardCameraOutput();
+        return renderCameraFrameSync(camera, aiLastRenderW, aiLastRenderH, cp,
+                                     render::PathTracerDenoiser::Progressive, gpu::DlssQuality::Off,
+                                     aiLastRenderRgba, {}, &aiLastRenderDxr, &aiLastRenderHdr);
     };
 
     cmdBus.registerCommand({"render.start", "Start Camera / DXR Path Tracer rendering", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
             aiRenderRunning = true;
-            const bool ok = renderAiOffscreenSync(0u, 0u, 0u, true);
-            aiRenderVisible = ok;
-            char buf[256];
-            std::snprintf(buf, sizeof(buf),
-                "{\"running\":true,\"ready\":%s,\"visible\":%s,\"samples\":%u,\"width\":%u,\"height\":%u,\"dxr\":%s}",
-                ok ? "true" : "false", aiRenderVisible ? "true" : "false", aiRenderSamples, aiLastRenderW, aiLastRenderH, aiLastRenderDxr ? "true" : "false");
-            return {true, buf};
+            const bool ok = renderAiOffscreenSync();
+            aiRenderRunning = aiRenderVisible = ok;
+            if (!ok) return {false, "Camera render failed. Check resolution and available GPU memory"};
+            return editor::CommandResult::fields({{"running", true}, {"ready", true}, {"visible", aiRenderVisible},
+                {"samples", aiRenderSamples}, {"width", aiLastRenderW}, {"height", aiLastRenderH}, {"dxr", aiLastRenderDxr}});
         });
     cmdBus.registerCommand({"render.stop", "Stop Camera rendering or export", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
             aiRenderRunning = false;
             aiRenderVisible = false;
-            return {true, "{\"running\":false,\"visible\":false}"};
+            return editor::CommandResult::fields({{"running", false}, {"visible", false}});
         });
     cmdBus.registerCommand({"render.inspect", "Inspect Camera viewport preview and export status", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
             const bool hasImg = !aiLastRenderRgba.empty() && aiLastRenderW > 0u && aiLastRenderH > 0u;
-            char buf[320];
-            std::snprintf(buf, sizeof(buf),
-                "{\"running\":%s,\"visible\":%s,\"hasImage\":%s,\"sharedDevice\":true,\"samples\":%u,\"width\":%u,\"height\":%u,\"renderer\":\"%s\",\"shadingMode\":%u}",
-                aiRenderRunning ? "true" : "false", aiRenderVisible ? "true" : "false", hasImg ? "true" : "false",
-                aiRenderSamples, aiLastRenderW, aiLastRenderH,
-                aiLastRenderDxr ? "Path tracer" : "Viewport", static_cast<u32>(scene.savedShadingMode()));
-            return {true, buf};
+            return editor::CommandResult::fields({{"running", aiRenderRunning}, {"visible", aiRenderVisible},
+                {"hasImage", hasImg}, {"sharedDevice", true}, {"samples", aiRenderSamples},
+                {"width", aiLastRenderW}, {"height", aiLastRenderH}, {"renderer", aiLastRenderDxr ? "Path tracer" : "Viewport"},
+                {"shadingMode", static_cast<u32>(scene.savedShadingMode())}});
         });
     cmdBus.registerCommand({"render.export", "Render current frame or sequence synchronously and return PNG/MP4 bytes/metadata",
         {{"kind", editor::ArgType::String, true}, {"start", editor::ArgType::Int, false},
@@ -5768,40 +5014,18 @@ int main(int argc, char** argv) {
             u32 reqW = 0u, reqH = 0u;
             if (k == "view") {
                 const Vec4f r0 = panes[0].rectPx;
-                reqW = std::clamp<u32>(static_cast<u32>(std::max(1.0f, r0.z - r0.x)), 8u, 8192u);
-                reqH = std::clamp<u32>(static_cast<u32>(std::max(1.0f, r0.w - r0.y)), 8u, 8192u);
+                reqW = static_cast<u32>(std::max(1.0f, r0.z - r0.x));
+                reqH = static_cast<u32>(std::max(1.0f, r0.w - r0.y));
             }
-            if (!renderAiOffscreenSync(reqW, reqH, 0u, true)) {
-                return {false, "Render readback failed"};
-            }
+            if (!renderAiOffscreenSync(reqW, reqH))
+                return {false, "Camera render failed. Check resolution and available GPU memory"};
             aiRenderVisible = true;
-            std::error_code ec;
-            const auto tmpPng = std::filesystem::temp_directory_path(ec) /
-                                ("frame_native_render_" + std::to_string(GetCurrentProcessId()) + ".png");
-            if (!render::VisBufRenderer::saveRgbaToPngFile(tmpPng, aiLastRenderW, aiLastRenderH, aiLastRenderRgba)) {
-                return {false, "Failed to encode rendered PNG"};
-            }
             std::vector<u8> pngBytes;
-            {
-                std::ifstream pf(tmpPng, std::ios::binary | std::ios::ate);
-                if (pf.is_open()) {
-                    const auto sz = pf.tellg();
-                    if (sz > 0) {
-                        pngBytes.resize(static_cast<size_t>(sz));
-                        pf.seekg(0, std::ios::beg);
-                        pf.read(reinterpret_cast<char*>(pngBytes.data()), sz);
-                    }
-                }
-            }
-            std::filesystem::remove(tmpPng, ec);
-            std::ostringstream oss;
-            oss << "{\"kind\":\"" << k << "\",\"status\":\"complete\",\"ready\":true"
-                << ",\"width\":" << aiLastRenderW << ",\"height\":" << aiLastRenderH
-                << ",\"samples\":" << aiRenderSamples
-                << ",\"dxr\":" << (aiLastRenderDxr ? "true" : "false")
-                << ",\"mime\":\"image/png\",\"bytes\":" << pngBytes.size()
-                << ",\"dataUrl\":\"data:image/png;base64," << base64EncodeBytes(pngBytes) << "\"}";
-            return {true, oss.str()};
+            if (!render::VisBufRenderer::encodePng(aiLastRenderW, aiLastRenderH, aiLastRenderRgba, {}, &pngBytes))
+                return {false, "Failed to encode rendered PNG"};
+            return editor::CommandResult::fields({{"kind", k}, {"status", "complete"}, {"ready", true},
+                {"width", aiLastRenderW}, {"height", aiLastRenderH}, {"samples", aiRenderSamples}, {"dxr", aiLastRenderDxr},
+                {"mime", "image/png"}, {"bytes", pngBytes.size()}, {"dataUrl", "data:image/png;base64," + hash::encodeBase64(pngBytes)}});
         });
     // Both pixel operations borrow the same validated list of coordinates.
     const auto pixelPoints = [](const editor::CommandArgs& args) -> const std::vector<hash::FrameValue>* {
@@ -5811,9 +5035,53 @@ int main(int argc, char** argv) {
         for (const auto& point : points) if (point.arrayVal.size() != 2) return nullptr;
         return &points;
     };
-    const auto pixelIndex = [](f64 coordinate, u32 extent) -> u32 {
-        if (!extent || !(coordinate > 0.0)) return 0;
-        return coordinate >= extent ? extent - 1 : static_cast<u32>(coordinate);
+    const auto readPixels = [&](const auto& points, u32 w, u32 h, bool rendered, bool linear,
+                                const gpu::GpuTexture* texture) -> editor::CommandResult {
+        struct Pixel { u32 x, y; std::array<f64,4> rgba; };
+        auto pixels = std::make_shared<std::vector<Pixel>>(points.size());
+        editor::PixelPlan plan{w,h};
+        for (size_t i = 0; i < points.size(); ++i) {
+            const auto& point = points[i].arrayVal;
+            auto& p = (*pixels)[i];
+            if (!plan.place(point[0].asNumber(), point[1].asNumber(), rendered, p.x, p.y))
+                return {false, rendered ? "Camera coordinates must be within 0..1" : "Pixel is outside active view", {}, "INVALID_ARGUMENT"};
+        }
+        render::VisBufRenderer::ColorRows rows{};
+        if (texture && !points.empty()) {
+            rows = renderer.readbackRowsSync(*texture, {plan.left,plan.top,0,plan.right,plan.bottom,1});
+            if (!rows.data) return {false, "Pixel readback failed", {}, "NOT_READY"};
+        } else {
+            plan.left = plan.top = 0;
+            rows = {aiLastRenderRgba.data(), w*4};
+        }
+        size_t nonBg = 0;
+        f64 luma = 0;
+        for (auto& p : *pixels) {
+            const u8* row = rows.data + size_t(p.y - plan.top) * rows.pitch;
+            const auto at = (p.x - plan.left) * 4u;
+            if (linear) {
+                // The DXR accumulation stores scene-linear RGB and its sample count.
+                const auto* src = reinterpret_cast<const f32*>(row) + at;
+                std::copy_n(src, 4, p.rgba.begin());
+            } else {
+                std::copy_n(row + at, 4, p.rgba.begin());
+            }
+            const auto& c = p.rgba;
+            if (rendered) luma += 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            else if (std::abs(c[0]-16)>3 || std::abs(c[1]-16)>3 || std::abs(c[2]-16)>3) ++nonBg;
+        }
+        auto result = editor::CommandResult::fields({{rendered ? "sampled" : "available", true}, {"width", w},
+            {"height", h}, {"pixels", reply::array()}, {"colors", reply::array()}});
+        auto& data = *result.value;
+        if (linear) reply::field(data.root, "samples", aiRenderSamples);
+        if (rendered) reply::field(data.root, "meanLuma", points.empty() ? 0. : luma / points.size() / (linear ? 1. : 255.));
+        else reply::field(data.root, "nonBackgroundPixels", nonBg);
+        data.view("pixels", pixels->size(), [pixels](size_t i, auto& row) {
+            const auto& p = (*pixels)[i];
+            row = reply::record({{"x", p.x}, {"y", p.y}, {"rgba", reply::list(p.rgba)}});
+        });
+        data.view("colors", pixels->size(), [pixels](size_t i, auto& row) { row = reply::list((*pixels)[i].rgba); });
+        return result;
     };
     cmdBus.registerCommand({"render.pixels", "Sample display RGBA or linear radiance at coordinates in the rendered buffer",
         {{"points", editor::ArgType::Any, true}, {"linear", editor::ArgType::Bool, false}, {"view", editor::ArgType::Int, false}}},
@@ -5821,117 +5089,40 @@ int main(int argc, char** argv) {
             const auto* points = pixelPoints(args);
             if (!points) return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
             if (aiLastRenderRgba.empty() || aiLastRenderW == 0u || aiLastRenderH == 0u) {
-                renderAiOffscreenSync(0u, 0u, 0u, true);
+                if (!renderAiOffscreenSync()) return {false, "Camera render failed"};
             }
             const bool linear = editor::CommandBus::getArg<bool>(args, "linear") && *editor::CommandBus::getArg<bool>(args, "linear");
-            std::ostringstream oss, colsOss;
-            oss << "{\"sampled\":true,\"width\":" << aiLastRenderW << ",\"height\":" << aiLastRenderH << ",\"pixels\":[";
-            colsOss << "[";
-            f64 lumaSum = 0.0;
-            u32 lumaCnt = 0;
-            for (size_t i = 0; i < points->size(); ++i) {
-                if (i > 0) { oss << ","; colsOss << ","; }
-                const auto& point = (*points)[i].arrayVal;
-                const f64 sx = point[0].asNumber(), sy = point[1].asNumber();
-                u32 px = 0, py = 0;
-                if (aiLastRenderW > 0 && aiLastRenderH > 0) {
-                    if (sx >= 0.0 && sx <= 1.0 && sy >= 0.0 && sy <= 1.0) {
-                        px = std::min(aiLastRenderW - 1u, static_cast<u32>(std::llround(sx * static_cast<f64>(aiLastRenderW - 1u))));
-                        py = std::min(aiLastRenderH - 1u, static_cast<u32>(std::llround(sy * static_cast<f64>(aiLastRenderH - 1u))));
-                    } else {
-                        px = pixelIndex(sx, aiLastRenderW);
-                        py = pixelIndex(sy, aiLastRenderH);
-                    }
-                }
-                const size_t off = (static_cast<size_t>(py) * aiLastRenderW + px) * 4u;
-                f64 r = 0, g = 0, b = 0, a = 1;
-                if (off + 3u < aiLastRenderRgba.size()) {
-                    r = aiLastRenderRgba[off + 0] / 255.0;
-                    g = aiLastRenderRgba[off + 1] / 255.0;
-                    b = aiLastRenderRgba[off + 2] / 255.0;
-                    a = aiLastRenderRgba[off + 3] / 255.0;
-                    if (linear) {
-                        auto toLin = [](f64 c) { return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4); };
-                        r = toLin(r); g = toLin(g); b = toLin(b);
-                    }
-                }
-                const f64 luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                lumaSum += luma; ++lumaCnt;
-                if (linear) {
-                    oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":[" << r << "," << g << "," << b << "," << a << "]}";
-                    colsOss << "[" << r << "," << g << "," << b << "," << a << "]";
-                } else {
-                    const u32 r8 = static_cast<u32>(std::llround(r * 255.0));
-                    const u32 g8 = static_cast<u32>(std::llround(g * 255.0));
-                    const u32 b8 = static_cast<u32>(std::llround(b * 255.0));
-                    const u32 a8 = static_cast<u32>(std::llround(a * 255.0));
-                    oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":[" << r8 << "," << g8 << "," << b8 << "," << a8 << "]}";
-                    colsOss << "[" << r8 << "," << g8 << "," << b8 << "," << a8 << "]";
-                }
-            }
-            colsOss << "]";
-            const f64 meanLuma = lumaCnt > 0 ? (lumaSum / static_cast<f64>(lumaCnt)) : 0.0;
-            oss << "],\"colors\":" << colsOss.str() << ",\"meanLuma\":" << meanLuma << "}";
-            return {true, oss.str()};
+            if (linear && !aiLastRenderDxr)
+                return {false, "Viewport pixels are display RGBA", {}, "INVALID_ARGUMENT"};
+            if (linear && !aiLastRenderHdr.valid())
+                return {false, "Linear radiance is unavailable for this output", {}, "NOT_READY"};
+            return readPixels(*points, aiLastRenderW, aiLastRenderH, true, linear, linear ? &aiLastRenderHdr : nullptr);
         });
 
-    auto renderActiveViewportForDiagnostics = [&](render::ViewportTargets& dstTargets, u32& outW, u32& outH, f64* outCpuMs = nullptr, f64* outGpuMs = nullptr) -> bool {
-        if (scene.hasCadGenerators()) {
-            std::vector<u32> reb;
-            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
-                for (u32 mi : reb) {
-                    if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
-                }
-                gpuMeshesDirty = true;
-            }
-        }
-        while (assets.meshlets.size() < assets.canonical.size()) {
-            const u32 idx = static_cast<u32>(assets.meshlets.size());
-            assets.spheres.push_back(assets.canonical[idx].sphere);
-            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-            gpuMeshesDirty = true;
-        }
-        scene.evaluateHierarchy(jobs);
-        syncGpuMeshes();
-        materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
-                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
-        scene.setSurfaceClonerMeshes(assets.canonical);
-
+    struct FrameTiming { f64 prepareMs, cpuMs, gpuMs; };
+    auto renderActiveViewportForDiagnostics = [&](render::ViewportTargets& dstTargets, u32& outW, u32& outH) {
+        const auto started = Clock::nowMs();
         ViewportCamera cam{};
         render::ShadingMode shadeMode = render::ShadingMode::SolidIsoparms;
         activeViewportForApi(cam, outW, outH, &shadeMode);
-        const Vec3d rebaseFocus = cam.isOrtho() ? cam.targetWorld() : cam.positionWorld();
-        std::vector<GpuInstanceData> tmpInst;
-        std::vector<u32> tmpDirty;
-        std::vector<GpuSceneLight> tmpLights;
-        scene.syncGpuInstances(rebaseFocus, jobs, tmpInst, tmpDirty);
-        scene.collectGpuLights(tmpLights);
-        cam.updateMatrices(static_cast<f32>(outW) / static_cast<f32>(outH), scene.gpuOrigin());
-
-        dx12.waitIdle();
+        prepareOffscreen(cam, outW, outH);
         if (dstTargets.width != outW || dstTargets.height != outH) {
             dstTargets.resize(dx12, outW, outH);
         }
         const f64 t0 = Clock::nowMs();
         auto* rcmd = dx12.beginFrameCommands(0u);
-        renderer.syncInstances(rcmd, 0u, tmpInst, true, tmpDirty, &materials);
-        renderer.syncLights(rcmd, 0u, tmpLights);
+        uploadOffscreen(rcmd);
         renderer.renderViewport(rcmd, 0u, dstTargets, nullptr, cam, scene.gpuOrigin(),
-                                static_cast<u32>(tmpInst.size()), shadeMode,
+                                static_cast<u32>(cpuInstances.size()), shadeMode,
                                 false, outW / 2u, outH / 2u, static_cast<f32>(Clock::nowSeconds()),
                                 false, &materials, false, true);
         dx12.submitFrameCommands(0u);
         dx12.waitIdle();
         renderer.readCompletedReadbacks(0u);
-        const f64 cpuMs = Clock::nowMs() - t0;
-        if (outCpuMs) *outCpuMs = cpuMs;
-        if (outGpuMs) *outGpuMs = dx12.profiler().totalGpuMs();
-        return true;
+        // This synchronous command already waited for slot zero. Read its
+        // timestamps now so the caller observes this frame, including the first.
+        dx12.profiler().readCompleted(0u);
+        return FrameTiming{t0 - started, Clock::nowMs() - started, dx12.profiler().totalGpuMs()};
     };
 
     cmdBus.registerCommand({"diagnostics.pixels", "Read exact DX12 viewport framebuffer RGBA colors at CSS screen coordinates",
@@ -5942,65 +5133,36 @@ int main(int argc, char** argv) {
             render::ViewportTargets diagTargets;
             u32 rw = 0u, rh = 0u;
             renderActiveViewportForDiagnostics(diagTargets, rw, rh);
-            const std::vector<u8> rgba = renderer.readbackColorRgbaSync(diagTargets);
+            auto result = readPixels(*points, rw, rh, false, false, &diagTargets.colorTex);
             diagTargets.destroy(dx12);
-
-            std::ostringstream oss, colsOss;
-            oss << "{\"available\":true,\"width\":" << rw << ",\"height\":" << rh << ",\"pixels\":[";
-            colsOss << "[";
-            u32 nonBg = 0u;
-            for (size_t i = 0; i < points->size(); ++i) {
-                if (i > 0) { oss << ","; colsOss << ","; }
-                const auto& point = (*points)[i].arrayVal;
-                const u32 px = pixelIndex(point[0].asNumber(), rw);
-                const u32 py = pixelIndex(point[1].asNumber(), rh);
-                const size_t off = (static_cast<size_t>(py) * rw + px) * 4u;
-                u32 r8 = 0, g8 = 0, b8 = 0, a8 = 255;
-                if (off + 3u < rgba.size()) {
-                    r8 = rgba[off + 0]; g8 = rgba[off + 1]; b8 = rgba[off + 2]; a8 = rgba[off + 3];
-                }
-                if (std::abs(static_cast<int>(r8) - 16) > 3 || std::abs(static_cast<int>(g8) - 16) > 3 || std::abs(static_cast<int>(b8) - 16) > 3) {
-                    ++nonBg;
-                }
-                oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":[" << r8 << "," << g8 << "," << b8 << "," << a8 << "]}";
-                colsOss << "[" << r8 << "," << g8 << "," << b8 << "," << a8 << "]";
-            }
-            colsOss << "]";
-            oss << "],\"colors\":" << colsOss.str() << ",\"nonBackgroundPixels\":" << nonBg << "}";
-            return {true, oss.str()};
+            return result;
         });
 
     cmdBus.registerCommand({"diagnostics.frame", "Render N live DX12 frames and report distinct per-frame CPU/GPU timings and scene stats",
         {{"frames", editor::ArgType::Int, false}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
             const auto* nFramesP = editor::CommandBus::getArg<i64>(args, "frames");
-            const i64 nFrames = nFramesP ? std::clamp<i64>(*nFramesP, 1, 64) : 1;
+            const i64 nFrames = nFramesP ? *nFramesP : 1;
+            if (nFrames < 1) return {false, "frames must be positive", {}, "INVALID_ARGUMENT"};
             render::ViewportTargets diagTargets;
             u32 rw = 0u, rh = 0u;
-            std::ostringstream framesOss;
-            framesOss << "[";
+            auto frames = editor::reply::array();
             for (i64 fi = 0; fi < nFrames; ++fi) {
-                if (fi > 0) framesOss << ",";
-                f64 cpuMs = 0.0, gpuMs = 0.0;
-                renderActiveViewportForDiagnostics(diagTargets, rw, rh, &cpuMs, &gpuMs);
-                framesOss << "{\"id\":" << (aiDiagFrameSeq++) << ",\"cpuMs\":" << cpuMs << ",\"gpuMs\":" << gpuMs << "}";
+                const auto t = renderActiveViewportForDiagnostics(diagTargets, rw, rh);
+                editor::reply::item(frames, editor::reply::record({{"id", aiDiagFrameSeq++},
+                    {"cpuMs", t.cpuMs}, {"gpuMs", t.gpuMs}, {"prepareMs", t.prepareMs}}));
             }
-            framesOss << "]";
             diagTargets.destroy(dx12);
             const auto& cs = renderer.lastCullStats();
             auto base = editor::sceneDiagnostics(scene);
-            if (!base.ok || base.message.empty() || base.message.back() != '}') return base;
-            std::ostringstream wlOss;
-            wlOss << ",\"worklist\":{\"pages\":" << cs.worklistPages
-                  << ",\"visMeshlets\":" << cs.totalVisMeshlets
-                  << ",\"drawOverflow\":" << cs.drawMeshletOverflow
-                  << ",\"largeOverflow\":" << cs.largeItemOverflow
-                  << ",\"occludedOverflow\":" << cs.occludedOverflow
-                  << "},\"frames\":" << framesOss.str() << "}";
-            base.message = base.message.substr(0, base.message.size() - 1u) + wlOss.str();
+            editor::reply::field(base.value->root, "worklist", editor::reply::record({{"pages", cs.worklistPages},
+                {"visMeshlets", cs.totalVisMeshlets}, {"drawOverflow", cs.drawMeshletOverflow},
+                {"largeOverflow", cs.largeItemOverflow}, {"occludedOverflow", cs.occludedOverflow}}));
+            editor::reply::field(base.value->root, "frames", std::move(frames));
             return base;
         });
 
+    scene.ensureDefaultMaterial();
     // Initial scene boot BEFORE --ai-pipe / --ai-script so CLI automation sees --open / --merge / EXE Player documents!
     if (exePlayerMode && openFilePath.empty()) {
         std::vector<u8> playerHashBytes;
@@ -6026,30 +5188,15 @@ int main(int argc, char** argv) {
         }
         clearDocumentTextures();
         installSceneMeshes(hashMeshes);
-        scene.ensureDefaultMaterial();
         scene.evaluateHierarchy(jobs);
         if (scene.hasActiveGenerators()) {
             std::vector<u32> extChanged;
             if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, exePlayerFilesRoot, true, extChanged)) {
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
+                assets.syncAppendedFromCanonical();
                 for (u32 mi : extChanged) assets.rebuildMesh(mi);
             }
         }
-        if (scene.hasCadGenerators()) {
-            std::vector<u32> reb;
-            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
-                for (u32 mi : reb) assets.rebuildMesh(mi);
-            }
-        }
+        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
         syncGpuMeshes();
         if (pathTracer.isSupported()) dxrBlasDirty = true;
         scene.clearSelection();
@@ -6061,21 +5208,7 @@ int main(int argc, char** argv) {
         const bool hasCliShade = initialRenderI || initialRenderW || initialRender || initialIso ||
                                  initialWireSolid || initialWireOnly || initialSolid;
         if (!hasCliShade) {
-            auto mapSavedShade = [](u8 s) -> render::ShadingMode {
-                switch (s) {
-                case 0u: return render::ShadingMode::Solid;
-                case 1u: return render::ShadingMode::SolidWire;
-                case 2u: return render::ShadingMode::SolidIsoparms;
-                case 3u: return render::ShadingMode::Wireframe;
-                case 4u: return render::ShadingMode::IsoparmsOnly;
-                case 5u: return render::ShadingMode::Off;
-                case 6u: return render::ShadingMode::Render;
-                case 7u: return render::ShadingMode::RenderWire;
-                case 8u: return render::ShadingMode::RenderIsoparms;
-                default: return render::ShadingMode::SolidIsoparms;
-                }
-            };
-            const render::ShadingMode loadedMode = mapSavedShade(scene.savedShadingMode());
+            const auto loadedMode = savedCodeToShadingMode(scene.savedShadingMode());
             for (auto& p : panes) p.shadingMode = loadedMode;
         }
         std::printf("[FramePlayer] Loaded packed scene '%s': %u entities, %u meshes, %u mats\n",
@@ -6107,7 +5240,28 @@ int main(int argc, char** argv) {
         std::vector<GpuInstanceData> pipeInstances;
         std::vector<u32> pipeDirty;
         std::string line;
-        while (std::getline(std::cin, line)) {
+        bool hasInput = false;
+        std::binary_semaphore readLine(0);
+        std::atomic<bool> received{false};
+        std::jthread reader([&](std::stop_token stop) {
+            for (;;) {
+                readLine.acquire();
+                if (stop.stop_requested()) return;
+                hasInput = static_cast<bool>(std::getline(std::cin, line));
+                received.store(true);
+                sceneControlHost.wakePipe();
+            }
+        });
+        for (;;) {
+            readLine.release();
+            do {
+                sceneControlHost.waitPipe();
+                if (sceneControlHost.isStarted() && sceneControlHost.pump(cmdBus, scene, onScToolExecuted)) {
+                    syncSceneControlIfNeeded();
+                    notifySceneControlLifecycleEvents();
+                }
+            } while (!received.exchange(false));
+            if (!hasInput) break;
             if (line.size() >= 3u &&
                 static_cast<u8>(line[0]) == 0xEFu &&
                 static_cast<u8>(line[1]) == 0xBBu &&
@@ -6116,38 +5270,35 @@ int main(int argc, char** argv) {
             }
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
-            if (line.find("\"op\":\"quit\"") != std::string::npos || line.find("\"op\": \"quit\"") != std::string::npos) {
-                std::printf("{\"ok\":true,\"message\":\"bye\"}\n");
+            bool quit = false;
+            const std::string resp = editor::executeFrameAiJson(line, cmdBus, scene, nullptr, &quit);
+            if (quit) {
+                std::printf("%s\n", resp.c_str());
                 std::fflush(stdout);
                 break;
             }
-            const std::string resp = editor::executeFrameAiJson(line, cmdBus, scene);
             scene.setSurfaceClonerMeshes(assets.canonical);
             scene.evaluateHierarchy(jobs);
-            if (scene.hasCadGenerators()) {
-                std::vector<u32> reb;
-                if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                    while (assets.meshlets.size() < assets.canonical.size()) {
-                        const u32 idx = static_cast<u32>(assets.meshlets.size());
-                        assets.spheres.push_back(assets.canonical[idx].sphere);
-                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                    }
-                    for (u32 mi : reb) assets.rebuildMesh(mi);
-                    gpuMeshesDirty = true;
-                    scene.evaluateHierarchy(jobs);
-                }
-            }
+            scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
             if (scene.hasActiveGenerators() || !scene.lastEvaluatedOccurrences().empty()) {
                 scene.syncGpuInstances(scene.gpuOrigin(), jobs, pipeInstances, pipeDirty);
             } else {
                 pipeInstances.clear();
             }
+            if (sceneControlHost.isStarted()) {
+                syncSceneControlIfNeeded();
+                notifySceneControlLifecycleEvents();
+            }
             std::printf("%s\n", resp.c_str());
             std::fflush(stdout);
         }
+        reader.request_stop();
+        readLine.release();
+        reader.join();
         mainWin.setGeometryCallback(nullptr);
         sceneControlHost.shutdown();
         dx12.waitIdle();
+        discardCameraOutput();
         gpuUniteEval.shutdown();
         quadPatchSolver.shutdown();
         gpuSplineGen.shutdown();
@@ -6175,24 +5326,8 @@ int main(int argc, char** argv) {
             const std::string resp = editor::executeFrameAiJson(req, cmdBus, scene);
             scene.setSurfaceClonerMeshes(assets.canonical);
             scene.evaluateHierarchy(jobs);
-            if (scene.hasCadGenerators()) {
-                std::vector<u32> reb;
-                if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                    for (u32 mi : reb) {
-                        if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
-                    }
-                    scene.evaluateHierarchy(jobs);
-                }
-            }
-            if (assets.meshlets.size() > assets.canonical.size()) {
-                assets.meshlets.resize(assets.canonical.size());
-                assets.spheres.resize(assets.canonical.size());
-            }
-            while (assets.meshlets.size() < assets.canonical.size()) {
-                const u32 idx = static_cast<u32>(assets.meshlets.size());
-                assets.spheres.push_back(assets.canonical[idx].sphere);
-                assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-            }
+            scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+            assets.syncAppendedFromCanonical();
             for (u32 mi = 0; mi < static_cast<u32>(assets.canonical.size()); ++mi) {
                 assets.rebuildMesh(mi);
             }
@@ -6206,6 +5341,7 @@ int main(int argc, char** argv) {
         }
         if (aiExitAfterRun) {
             dx12.waitIdle();
+            discardCameraOutput();
             gpuUniteEval.shutdown();
             quadPatchSolver.shutdown();
             gpuSplineGen.shutdown();
@@ -6223,10 +5359,6 @@ int main(int argc, char** argv) {
     if (selectFirst && scene.count() > 0) {
         scene.selectSingle(scene.entityIds()[0]);
     }
-
-    std::vector<GpuInstanceData> cpuInstances;
-    std::vector<u32>             dirtySlots;
-    std::vector<GpuSceneLight>   gpuLights;
 
     bool  mainRightZoomAnchorValid = false;
     Vec3d mainRightZoomAnchor{};
@@ -6386,7 +5518,6 @@ int main(int argc, char** argv) {
     Vec4f marqueeRectPx{};
 
     u64 frameCounter        = 0;
-    u64 lastMeshPaletteRev  = scene.meshPaletteRevision();
     u64 lastBoundsFlashSelRev = selectFirst ? 0ull : scene.selectionRevision();
     f64 boundsFlashStartSec = -1.0;
     constexpr f64 kFlashDurSec = 0.35; // Match the browser's selection bounds fade.
@@ -6560,10 +5691,7 @@ int main(int argc, char** argv) {
                     fastUpdated.push_back(mi);
                 }
             }
-            if (!fastOk) {
-                assets.rebuildMesh(mi);
-                gpuMeshesDirty = true;
-            }
+            if (!fastOk) rebuildChangedMesh(mi);
         }
 
         if (!gpuMeshesDirty && pathTracer.isSupported() && !dxrBlasDirty) {
@@ -7266,27 +6394,20 @@ int main(int argc, char** argv) {
             const std::string curFile = currentFilePath.empty() ? std::string{} : pathToUtf8(currentFilePath);
             const std::string curName = currentFilePath.empty() ? std::string("Untitled") : pathToUtf8(currentFilePath.filename());
             mcpBridge.updateState(curName, curFile, GetForegroundWindow() == mainWin.hwnd());
-            mcpBridge.pollMainThread([&](std::string_view payloadJson, bool& outOk, std::string& outErr) -> std::string {
-                frame::mcp::Json reqObj;
-                const bool hasReqJson = frame::mcp::parseJson(payloadJson, reqObj) && reqObj.isObject();
-                const std::string reqOp = hasReqJson ? reqObj.getString("op") : std::string{};
-                const std::string reqTool = hasReqJson ? reqObj.getString("tool") : std::string{};
+            mcpBridge.pollMainThread([&](hash::FrameValue& request, u32 isolated, bool& outOk, std::string& outErr) -> std::string {
+                const std::string reqOp = request.getString("op");
+                const std::string reqTool = request.getString("tool");
 
                 // Special case: view.screenshot returns PNG base64 directly for MCP ImageContent
                 if (reqOp == "call" && reqTool == "view.screenshot") {
                     dx12.waitIdle();
                     auto rgba = renderer.readbackColorRgbaSync(mainTargets);
-                    const auto tmpPng = gpu::getFrameAppCacheRoot() / (L"mcp_shot_" + std::to_wstring(GetCurrentProcessId()) + L".png");
-                    if (!render::VisBufRenderer::saveRgbaToPngFile(tmpPng, mainTargets.width, mainTargets.height, rgba)) {
+                    std::vector<u8> bytes;
+                    if (!render::VisBufRenderer::encodePng(mainTargets.width, mainTargets.height, rgba, {}, &bytes)) {
                         outOk = false;
                         outErr = "Failed encoding viewport screenshot PNG";
                         return {};
                     }
-                    std::ifstream pf(tmpPng, std::ios::binary);
-                    std::vector<u8> bytes((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
-                    pf.close();
-                    std::error_code ec;
-                    std::filesystem::remove(tmpPng, ec);
                     const std::string b64 = McpBridgeClient::base64Encode(bytes.data(), bytes.size());
                     outOk = true;
                     return "{\"mimeType\":\"image/png\",\"width\":" + std::to_string(mainTargets.width) +
@@ -7294,7 +6415,7 @@ int main(int argc, char** argv) {
                            ",\"data\":\"" + b64 + "\"}";
                 }
 
-                const std::string resp = editor::executeFrameAiJson(payloadJson, cmdBus, scene);
+                const std::string resp = editor::executeFrameAiRequest(request, isolated, cmdBus, scene);
                 if (reqOp == "listTools" || (reqOp == "call" && editor::isReadOnlyToolName(reqTool))) {
                     outOk = true;
                     return resp;
@@ -7302,19 +6423,7 @@ int main(int argc, char** argv) {
 
                 scene.setSurfaceClonerMeshes(assets.canonical);
                 scene.evaluateHierarchy(jobs);
-                if (scene.hasCadGenerators()) {
-                    std::vector<u32> reb;
-                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
-                        while (assets.meshlets.size() < assets.canonical.size()) {
-                            const u32 idx = static_cast<u32>(assets.meshlets.size());
-                            assets.spheres.push_back(assets.canonical[idx].sphere);
-                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                        }
-                        for (u32 mi : reb) assets.rebuildMesh(mi);
-                        gpuMeshesDirty = true;
-                        scene.evaluateHierarchy(jobs);
-                    }
-                }
+                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
                 gpuMeshesDirty = true;
                 pathTracer.resetAccumulation();
                 outOk = true;
@@ -7422,29 +6531,13 @@ int main(int argc, char** argv) {
                     if (!wec && (wt != rootFileLastWrite || sz != rootFileLastSize)) {
                         rootFileLastWrite     = wt;
                         rootFileLastSize      = sz;
-                        rootFileExternalDirty = true;
                         statusBanner          = "External change detected: " + pathToUtf8(currentFilePath.filename()) + " (use scene.file.reload)";
                         editorUi.showToast("File modified on disk");
                         redraw = true;
                     }
                 }
             }
-            if (scene.hasActiveGenerators()) {
-                fileInstanceMgr.setRootScenePath(currentFilePath);
-                std::vector<u32> extChanged;
-                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
-                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, false, extChanged, &statusBanner, &changedParts)) {
-                    while (assets.meshlets.size() < assets.canonical.size()) {
-                        const u32 idx = static_cast<u32>(assets.meshlets.size());
-                        assets.spheres.push_back(assets.canonical[idx].sphere);
-                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                    }
-                    for (u32 mi : extChanged) assets.rebuildMesh(mi);
-                    gpuMeshesDirty = true;
-                    notifyFileInstanceUpdate(changedParts);
-                }
-            }
+            if (scene.hasActiveGenerators()) refreshLinkedParts(false);
         }
 
         // Collect sent input after both the Win32 and Scene Control pumps.
@@ -7808,7 +6901,7 @@ int main(int argc, char** argv) {
         auto emitMainUi = [&]() {
         // 2. Build 3D Scene Helpers, Spline/Component Overlays & 3D Gizmo for ALL visible panes (W3.6 + W3.7), then update Editor Yoga UI
         hoveredPaneIdx = paneIndexAt(in.mouseX, in.mouseY);
-        gizmo.setDisplayUnitScale(ui::displayUnitScale(editorUi.displayUnit()));
+        gizmo.setDisplayUnitScale(scene.displayUnit().perMeter());
         {
             EntityId compOwner{};
             u32 compMeshIdx = kInvalidU32;
@@ -8022,7 +7115,7 @@ int main(int argc, char** argv) {
                     else if (meshCloseHoleActive)  toolHiEdges = meshCloseHoleHoverEdges;
                     else if (meshLoopSelectActive) toolHiEdges = meshLoopSelectHoverEdges;
                     buildComponentOverlay(scene, assets, compOwner, compTopo, compSel, editMode, pCam, pW, pH,
-                                          uiState.effUiScale, softSelectionEnabled, softSelectionRadius, pOv, mcHovPtr, toolHiEdges);
+                                          uiState.effUiScale, previewWeights(compOwner, compMeshIdx), pOv, mcHovPtr, toolHiEdges);
                     if (hasMeshCompGizmoFrame && !hideGizmoForPolyTool) {
                         gizmo.buildDrawListFrame(mcGizPivot, mcGizBasis, mcGizAllowScale, mcGizAllowRot,
                                                  pCam, pW, pH, uiState.effUiScale, pGz, showGizmoHover);
@@ -8384,19 +7477,7 @@ int main(int argc, char** argv) {
             if (gpu::Win32Window::showOpenSceneDialog(mainWin.hwnd(), chosen, false)) {
                 auto r = editor::createFileInstance(scene, chosen.string(), chosen.stem().string() + "_Ref");
                 statusBanner = r.message;
-                std::vector<u32> changed;
-                std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
-                const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner, &changedParts)) {
-                    while (assets.meshlets.size() < assets.canonical.size()) {
-                        const u32 idx = static_cast<u32>(assets.meshlets.size());
-                        assets.spheres.push_back(assets.canonical[idx].sphere);
-                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                    }
-                    for (u32 mi : changed) assets.rebuildMesh(mi);
-                    gpuMeshesDirty = true;
-                    notifyFileInstanceUpdate(changedParts);
-                }
+                refreshLinkedParts(true);
                 editorUi.scrollToSelected(scene);
             }
             break;
@@ -8560,37 +7641,15 @@ int main(int argc, char** argv) {
                     InstanceParams np{};
                     np.externalFile = pathToUtf8(chosen);
                     scene.setInstanceParams(sel, np, true);
-                    std::vector<u32> changed;
-                    std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
-                    const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-                    if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner, &changedParts)) {
-                        while (assets.meshlets.size() < assets.canonical.size()) {
-                            const u32 idx = static_cast<u32>(assets.meshlets.size());
-                            assets.spheres.push_back(assets.canonical[idx].sphere);
-                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                        }
-                        for (u32 mi : changed) assets.rebuildMesh(mi);
-                        gpuMeshesDirty = true;
-                        notifyFileInstanceUpdate(changedParts);
-                    }
+                    refreshLinkedParts(true);
                 }
             }
             break;
         }
         case ui::EditorHostEvent::ReloadExternalInstances: {
-            std::vector<u32> changed;
-            std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
-            const std::filesystem::path baseDir = currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path();
-            if (fileInstanceMgr.syncExternalInstances(scene, assets.canonical, jobs, baseDir, true, changed, &statusBanner, &changedParts)) {
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                }
-                for (u32 mi : changed) assets.rebuildMesh(mi);
-                gpuMeshesDirty = true;
-                if (!changedParts.empty()) notifyFileInstanceUpdate(changedParts);
-                else editorUi.showToast("Updated files", 2.0);
+            const auto update = refreshLinkedParts(true);
+            if (update.published) {
+                if (update.parts.empty()) editorUi.showToast("Updated files", 2.0);
             } else {
                 statusBanner = "External File Instances up to date";
                 editorUi.showToast("Up to date", 1.8);
@@ -8983,10 +8042,10 @@ int main(int argc, char** argv) {
             EntityId owner{}; u32 mIdx = kInvalidU32;
             if (ensureComponentTopology(owner, mIdx)) {
                 const auto& cm = assets.canonical[mIdx];
-                u16 targetSlot = 0u;
+                u32 targetSlot = 0u;
                 for (size_t pi = 0; pi < cm.materialPalette.size(); ++pi) {
                     if (cm.materialPalette[pi] == editorUi.activeMaterialIndex()) {
-                        targetSlot = static_cast<u16>(pi + 1u);
+                        targetSlot = static_cast<u32>(pi + 1u);
                         break;
                     }
                 }
@@ -9297,14 +8356,14 @@ int main(int argc, char** argv) {
             if (lowerExtension(chosen) != ".png") chosen.replace_extension(".png");
             const CameraParams cp = scene.cameraParams(camEnt) ? *scene.cameraParams(camEnt) : CameraParams{};
             const Vec4f r0 = panes[0].rectPx;
-            const u32 vw = std::clamp<u32>(static_cast<u32>(std::max(1.0f, r0.z - r0.x)), 8u, 8192u);
-            const u32 vh = std::clamp<u32>(static_cast<u32>(std::max(1.0f, r0.w - r0.y)), 8u, 8192u);
+            const u32 vw = static_cast<u32>(std::max(1.0f, r0.z - r0.x));
+            const u32 vh = static_cast<u32>(std::max(1.0f, r0.w - r0.y));
             exportCancelRequested = false;
             activeExportKind = 1u;
             activeExportPct  = 0u;
             std::vector<u8> rgba;
             const bool rendered = renderCameraFrameSync(
-                camEnt, vw, vh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, rgba,
+                camEnt, vw, vh, cp, uiState.ptDenoiser, uiState.dlssQuality, rgba,
                 [&](u32 done, u32 total) { activeExportPct = render::pendingSamplePercent(done, total); });
             activeExportKind = 0u;
             activeExportPct  = 0u;
@@ -9328,17 +8387,14 @@ int main(int argc, char** argv) {
                 scene.setEnabled(camEnt, true);
                 scene.evaluateHierarchy(jobs);
             }
-            materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
-                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
             const CameraParams cp = scene.cameraParams(camEnt) ? *scene.cameraParams(camEnt) : CameraParams{};
-            const u32 rw = std::clamp(cp.resX, 8u, 8192u);
-            const u32 rh = std::clamp(cp.resY, 8u, 8192u);
+            const u32 rw = cp.resX, rh = cp.resY;
             exportCancelRequested = false;
             activeExportKind = 2u;
             activeExportPct  = 0u;
             std::vector<u8> rgba;
             const bool rendered = renderCameraFrameSync(
-                camEnt, rw, rh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, rgba,
+                camEnt, rw, rh, cp, uiState.ptDenoiser, uiState.dlssQuality, rgba,
                 [&](u32 done, u32 total) { activeExportPct = render::pendingSamplePercent(done, total); });
             activeExportKind = 0u;
             activeExportPct  = 0u;
@@ -9358,8 +8414,12 @@ int main(int argc, char** argv) {
             if (!gpu::Win32Window::showExportSceneDialog(mainWin.hwnd(), chosen, L"render.mp4")) break;
             if (lowerExtension(chosen) != ".mp4" && lowerExtension(chosen) != ".avi") chosen.replace_extension(".mp4");
             const CameraParams cp = scene.cameraParams(camEnt) ? *scene.cameraParams(camEnt) : CameraParams{};
-            const u32 rw = std::clamp(cp.resX, 16u, 4096u);
-            const u32 rh = std::clamp(cp.resY, 16u, 4096u);
+            const u32 rw = cp.resX, rh = cp.resY;
+            if (!rw || !rh || rw > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || rh > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+                statusBanner = "Video resolution exceeds the GPU texture dimensions";
+                editorUi.showToast(statusBanner);
+                break;
+            }
             const auto& tl = scene.animation().timeline();
             const i32 fStart = static_cast<i32>(std::floor(tl.startFrame));
             const i32 fEnd   = std::max(fStart, static_cast<i32>(std::ceil(tl.endFrame)));
@@ -9398,12 +8458,7 @@ int main(int argc, char** argv) {
                     std::vector<u32> physReb;
                     if (scene.stepSplinePhysics(1.0 / 60.0, assets.canonical, physReb, gpuPatchFn)) {
                         bool addedNewMesh = false;
-                        while (assets.meshlets.size() < assets.canonical.size()) {
-                            const u32 idx = static_cast<u32>(assets.meshlets.size());
-                            assets.spheres.push_back(assets.canonical[idx].sphere);
-                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                            addedNewMesh = true;
-                        }
+                        if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
                         if (addedNewMesh) gpuMeshesDirty = true;
                         updateDeformedMeshesFast(physReb);
                     }
@@ -9412,12 +8467,7 @@ int main(int argc, char** argv) {
                     std::vector<u32> rebuilt;
                     if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
                         bool addedNewMesh = false;
-                        while (assets.meshlets.size() < assets.canonical.size()) {
-                            const u32 idx = static_cast<u32>(assets.meshlets.size());
-                            assets.spheres.push_back(assets.canonical[idx].sphere);
-                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                            addedNewMesh = true;
-                        }
+                        if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
                         if (addedNewMesh) gpuMeshesDirty = true;
                         std::sort(rebuilt.begin(), rebuilt.end());
                         rebuilt.erase(std::unique(rebuilt.begin(), rebuilt.end()), rebuilt.end());
@@ -9430,16 +8480,6 @@ int main(int argc, char** argv) {
             syncAssetGarbage();
         }
         if (gpuMeshesDirty) syncGpuMeshes();
-                materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
-                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
-                const bool fu = scene.syncGpuInstances(scene.gpuOrigin(), jobs, cpuInstances, dirtySlots);
-                scene.collectGpuLights(gpuLights);
-                dx12.waitIdle();
-                auto* scmd = dx12.beginFrameCommands(0u);
-                renderer.syncInstances(scmd, 0u, cpuInstances, fu, dirtySlots);
-                renderer.syncLights(scmd, 0u, gpuLights);
-                dx12.submitFrameCommands(0u);
-                dx12.waitIdle();
             };
 
             // Restore physics to rest and preroll from frame 0 so simulation settles deterministically!
@@ -9459,7 +8499,7 @@ int main(int argc, char** argv) {
                 evalFrameAndSync(fi);
                 const u32 fIdx = static_cast<u32>(fi - fStart);
                 const bool okFrame = renderCameraFrameSync(
-                    camEnt, rw, rh, cp, static_cast<u32>(cpuInstances.size()), uiState.ptDenoiser, uiState.dlssQuality, fr,
+                    camEnt, rw, rh, cp, uiState.ptDenoiser, uiState.dlssQuality, fr,
                     [&](u32 done, u32 total) {
                         const f64 frac = (static_cast<f64>(fIdx) + (total > 0u ? static_cast<f64>(done) / static_cast<f64>(total) : 1.0)) /
                                          static_cast<f64>(std::max<u32>(totalFrames, 1u));
@@ -12823,7 +11863,7 @@ int main(int argc, char** argv) {
                         } else if (!dw.panes[dw.activePaneIdx].targets.visBufValid) {
                             Vec3d ro{}, rd{};
                             dCam.screenToWorldRay(dlx, dly, paneW, paneH, ro, rd);
-                            const auto hits = editor::rayPickAllEntities(scene, assets.canonical, ro, rd, 8);
+                            const auto hits = editor::rayPickAllEntities(scene, assets.canonical, ro, rd, 1);
                             if (!hits.empty()) {
                                 front = hits[0].id;
                                 dClickedSymOcc = hits[0].symOcc;
@@ -13082,7 +12122,7 @@ int main(int argc, char** argv) {
                     else if (meshCloseHoleActive)  dToolHi = meshCloseHoleHoverEdges;
                     else if (meshLoopSelectActive) dToolHi = meshLoopSelectHoverEdges;
                     buildComponentOverlay(scene, assets, dCompOwner, compTopo, compSel, editMode, pCam, pW, pH,
-                                          dUiScale, softSelectionEnabled, softSelectionRadius, pOv, mcHovPtr, dToolHi);
+                                          dUiScale, previewWeights(dCompOwner, dCompMeshIdx), pOv, mcHovPtr, dToolHi);
                     if (dHasCompFrame && !dHideGizmoPoly) {
                         gizmo.buildDrawListFrame(dCompPivot, dCompBasis, dCompAllowScale, dCompAllowRot,
                                                  pCam, pW, pH, dUiScale, pGz, showHover);
@@ -13131,12 +12171,7 @@ int main(int argc, char** argv) {
                 std::vector<u32> physRebuilt;
                 if (scene.stepSplinePhysics(1.0 / 60.0, assets.canonical, physRebuilt, gpuPatchFn)) {
                     bool addedNewMesh = false;
-                    while (assets.meshlets.size() < assets.canonical.size()) {
-                        const u32 idx = static_cast<u32>(assets.meshlets.size());
-                        assets.spheres.push_back(assets.canonical[idx].sphere);
-                        assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                        addedNewMesh = true;
-                    }
+                    if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
                     if (addedNewMesh) gpuMeshesDirty = true;
                     updateDeformedMeshesFast(physRebuilt);
                 }
@@ -13291,89 +12326,14 @@ int main(int argc, char** argv) {
             std::vector<u32> rebuiltMeshes;
             if (scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes, gpuPatchFn, quadPatchGpuFn, &jobs)) {
                 bool addedNewMesh = false;
-                while (assets.meshlets.size() < assets.canonical.size()) {
-                    const u32 idx = static_cast<u32>(assets.meshlets.size());
-                    assets.spheres.push_back(assets.canonical[idx].sphere);
-                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
-                    addedNewMesh = true;
-                }
+                if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
                 if (addedNewMesh) gpuMeshesDirty = true;
                 std::sort(rebuiltMeshes.begin(), rebuiltMeshes.end());
                 rebuiltMeshes.erase(std::unique(rebuiltMeshes.begin(), rebuiltMeshes.end()), rebuiltMeshes.end());
                 updateDeformedMeshesFast(rebuiltMeshes);
             }
         }
-        // P1-14: Per-vertex GPU Soft Selection heatmap updated IN-PLACE (zero mega-buffer rebuild, zero DXR reset!)
-        if (!benchmarkMode) {
-            auto applySoftWeightsFast = [&](u32 mi) {
-                if (mi >= assets.canonical.size()) return;
-                const auto& cm = assets.canonical[mi];
-                if (!gpuMeshesDirty && mi < assets.meshlets.size() && assets.meshlets[mi].vertices.size() == cm.positions.size()) {
-                    auto& ml = assets.meshlets[mi];
-                    const bool hasW = (cm.vertexSoftWeights.size() == cm.positions.size());
-                    ml.hasSoftWeights = hasW;
-                    for (size_t vi = 0; vi < ml.vertices.size(); ++vi) {
-                        ml.vertices[vi].pad = hasW
-                            ? static_cast<u32>(std::clamp(cm.vertexSoftWeights[vi], 0.0f, 1.0f) * 65535.0f + 0.5f)
-                            : 0u;
-                    }
-                    if (renderer.updateMeshVerticesInPlace(mi, ml, true, false)) return;
-                }
-                assets.rebuildMesh(mi);
-                gpuMeshesDirty = true;
-            };
-            EntityId ssOwner{}; u32 ssMeshIdx = kInvalidU32;
-            // Canonical HTML OP-10.11: Soft Selection uses vertex dot color gradient (#99a3b3 -> #ffd926 -> #ff7a14) only,
-            // never painting a blue/red surface heatmap over triangles!
-            const bool wantSoftHeat = false;
-            (void)ssOwner;
-            (void)ssMeshIdx;
-            if (wantSoftHeat) {
-                u64 sig = static_cast<u64>(ssMeshIdx) * 14695981039346656037ull;
-                sig ^= static_cast<u64>(editMode) * 1099511628211ull;
-                sig ^= static_cast<u64>(std::lround(softSelectionRadius * 10000.0f));
-                for (u32 v : compSel.vertices) sig = (sig ^ v) * 1099511628211ull;
-                for (const auto& e : compSel.edges) sig = (sig ^ (e.a * 65537u + e.b + 17u)) * 1099511628211ull;
-                for (u32 f : compSel.faces)    sig = (sig ^ (f + 31u)) * 1099511628211ull;
-                if (softHeatmapMeshIdx != ssMeshIdx || softHeatmapSig != sig) {
-                    if (softHeatmapMeshIdx != kInvalidU32 && softHeatmapMeshIdx != ssMeshIdx &&
-                        softHeatmapMeshIdx < assets.canonical.size() && !assets.canonical[softHeatmapMeshIdx].vertexSoftWeights.empty()) {
-                        assets.canonical[softHeatmapMeshIdx].vertexSoftWeights.clear();
-                        applySoftWeightsFast(softHeatmapMeshIdx);
-                    }
-                    auto& cm = assets.canonical[ssMeshIdx];
-                    const auto seeds = compSel.affectedLogicalVertices(cm, compTopo, editMode);
-                    const auto logWeights = mesh_edit::computeSoftSelectionWeights(compTopo, seeds, softSelectionRadius);
-                    cm.vertexSoftWeights.assign(cm.positions.size(), 0.0f);
-                    for (size_t vi = 0; vi < cm.positions.size() && vi < compTopo.vertToLogical.size(); ++vi) {
-                        const u32 lv = compTopo.vertToLogical[vi];
-                        if (lv < logWeights.size()) cm.vertexSoftWeights[vi] = logWeights[lv];
-                    }
-                    applySoftWeightsFast(ssMeshIdx);
-                    softHeatmapMeshIdx = ssMeshIdx;
-                    softHeatmapSig     = sig;
-                }
-            } else if (softHeatmapMeshIdx != kInvalidU32) {
-                if (softHeatmapMeshIdx < assets.canonical.size() && !assets.canonical[softHeatmapMeshIdx].vertexSoftWeights.empty()) {
-                    assets.canonical[softHeatmapMeshIdx].vertexSoftWeights.clear();
-                    applySoftWeightsFast(softHeatmapMeshIdx);
-                }
-                softHeatmapMeshIdx = kInvalidU32;
-                softHeatmapSig     = 0;
-            }
-        }
-        // P1-04: Propagate material palette remaps (e.g. Cleanup/Dedup + Undo/Redo) into resident meshMaterialTable[]
-        if (scene.meshPaletteRevision() != lastMeshPaletteRev) {
-            lastMeshPaletteRev = scene.meshPaletteRevision();
-            for (u32 mi = 0; mi < assets.canonical.size() && mi < assets.meshlets.size(); ++mi) {
-                if (assets.meshlets[mi].materialTable != assets.canonical[mi].materialPalette) {
-                    assets.meshlets[mi].materialTable = assets.canonical[mi].materialPalette;
-                    if (!gpuMeshesDirty && !renderer.updateMeshMaterialTableInPlace(mi, assets.meshlets[mi].materialTable)) {
-                        gpuMeshesDirty = true;
-                    }
-                }
-            }
-        }
+        syncMeshPalettes();
         if (!gpuMeshesDirty &&
             (scene.structureRevision() != lastAssetGcStructRev ||
              scene.historyEvictionRevision() != lastAssetGcHistRev)) {
@@ -13388,7 +12348,7 @@ int main(int argc, char** argv) {
                                       ? panes[activePaneIdx].cam.targetWorld()
                                       : panes[activePaneIdx].cam.positionWorld();
         bool fullUpload = scene.syncGpuInstances(rebaseFocus, jobs, cpuInstances, dirtySlots);
-        scene.collectGpuLights(gpuLights);
+        occupiedLightSlots = scene.collectGpuLights(gpuLights);
 
         const u32 activeInstanceCount = static_cast<u32>(cpuInstances.size());
 
@@ -13517,7 +12477,7 @@ int main(int argc, char** argv) {
         splinePreview.draw(cmd, frameIdx, renderer, gpuSplineGen);
 
         renderer.syncInstances(cmd, frameIdx, cpuInstances, fullUpload, dirtySlots, &materials);
-        renderer.syncLights(cmd, frameIdx, gpuLights);
+        renderer.syncLights(cmd, frameIdx, gpuLights, occupiedLightSlots);
 
         streamline.markSimulationEnd();
         streamline.markRenderSubmitStart();
@@ -13992,6 +12952,7 @@ int main(int argc, char** argv) {
         if (tw.win) tw.win->destroy();
     }
     detachedToolWindows.clear();
+    discardCameraOutput();
     gpuUniteEval.shutdown();
     quadPatchSolver.shutdown();
     gpuSplineGen.shutdown();

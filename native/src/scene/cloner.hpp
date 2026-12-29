@@ -7,7 +7,7 @@
 namespace frame {
 
 // PWA distance fields use millimetres, native fields use metres.
-inline constexpr f64 kClonerMinStep = 1e-9;
+inline constexpr f64 kClonerMinStep = std::numeric_limits<f64>::denorm_min();
 
 enum class ClonerMode : u8 {
     Grid    = 0,

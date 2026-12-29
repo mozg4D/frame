@@ -1,0 +1,54 @@
+#pragma once
+
+#include "geometry/canonical_mesh.hpp"
+#include "geometry/triangle_rings.hpp"
+
+#include <array>
+#include <optional>
+#include <unordered_set>
+
+namespace frame::geometry {
+
+// First exact Float32 position row. UVs, normals and signed zeros do not
+// separate coordinates. Authored vertex IDs remain independent.
+std::vector<u32> positionRows(std::span<const Vec3f> positions);
+
+constexpr u64 edgeKey(u32 x, u32 y) {
+    return x < y ? (u64{x} << 32) | y : (u64{y} << 32) | x;
+}
+
+std::vector<u32> remapHardEdges(std::span<const u32> pairs, std::span<const u32> before,
+                                std::span<const u32> after);
+
+using EdgeSet = std::unordered_set<u64>;
+EdgeSet hardEdgeSet(std::span<const u32> rows, std::span<const u32> pairs);
+
+// Each triangle corner names its outgoing edge. Keep only one representative
+// of a non-manifold edge, and never use it to connect two smoothing fans.
+constexpr u32 boundary = kInvalidU32, multiple = boundary - 1, omitted = boundary - 2;
+std::vector<u32> edgeMates(std::span<const u32> indices, std::span<const u32> rows,
+                           std::span<const u8> faceValid = {});
+
+inline f64 dihedralCos(Vec3d a, Vec3d b, bool sameDirection) {
+    const f64 d = dot(a, b);
+    return sameDirection ? -d : d;
+}
+
+struct Topology {
+    using Edge = std::array<u32, 2>;
+    struct Crease { Edge vertices, faces; f64 angle; };
+    u32 uniqueVertices = 0, edges = 0, orientationWarnings = 0;
+    u32 boundaries = 0, nonmanifolds = 0, hard = 0, soft = 0, aliasMismatches = 0;
+    f64 maxAngle = 0, signedVolume = 0;
+    std::vector<Edge> boundary, nonmanifold;
+    std::vector<u32> degenerate;
+    std::vector<Crease> creases;
+};
+
+// Validated triangle lists in caller units. Optional cross-tangent edges
+// supersede angle classification. Summary-only callers skip the lists.
+Topology inspectTopology(std::span<const Vec3f> positions, std::span<const u32> indices,
+                         f64 angle, std::optional<std::span<const u32>> patchHard, bool detail,
+                         std::vector<u32>* firstRows = nullptr);
+
+} // namespace frame::geometry

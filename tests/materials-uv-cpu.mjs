@@ -1,3 +1,5 @@
+import {keySource} from './hash-codec-fixture.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {isMainModule, runCPUSuite, createCapturedConsole} from "./test-policy.mjs";
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -17,13 +19,13 @@ function textureHistoryFixture(html){
  const no=()=>{},c={crypto:webcrypto,structuredClone,console,performance,TextEncoder,TextDecoder,Blob,Response,CompressionStream,DecompressionStream,Uint8Array,Uint32Array,Float32Array,Float64Array,Map,Set,
   materials:[{uid:id(1),name:'Default',h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:100,bump:0}],frameDefaultMaterials:[{uid:id(1),name:'Default',h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:100,bump:0}],nodes:[],selectionArea:'materials',selected:new Set(),selectedTags:new Set(),selectedTag:null,focusId:null,activeMaterial:0,materialAnchor:0,selectedMaterials:new Set([0]),materialSerial:0,materialThumbnails:new Map(),textureImages:new Map(),timelineFrame:0,timelineTotal:120,frameChannels:new Map(),frameAnimationRevision:0,frameChannelSelection:[],frameCurves:{context:[],selection:[],editing:false},undoStack:[],redoStack:[],frameUIUndoSequence:[],frameUIRedoSequence:[],frameUITransaction:0,frameBatchDepth:0,root:null,
   FrameAuthorData:{root:()=>c.root,changed:no,reset:no,history:x=>x,restoreNodes:x=>x,reserveNodes:()=>no,setRoot:x=>{c.root=x;},preflightHistory:no},FrameMorph:{sceneChannels:()=>c.frameChannels,historyState:()=>null,restoreEditor:no,request:no},FramePluginRecords:{replacer:undefined,reviver:undefined},FramePlugins:{dispatch:no},
-  framePackTrack:x=>x,frameUnpackTrack:x=>x,frameHistoryBudget:{bytes:1024*1024*1024,uiBytes:256*1024*1024,steps:500},framePruneTextureCards:no,frameTrimUIUndo:no,frameSyncMaterials:no,render:no,renderTree:no,renderMaterials:no,syncMaterial:no,frameIsPLAPath:()=>false,frameTarget:()=>true,frameEvaluateAnimation:no,frameRefreshAnimationUI:no,frameSelectEngineObjects:no,frameGetTrack:()=>null,$:()=>({dataset:{elementMode:'object'}}),window:{frameEngine:{requestLibrary:no,draw:no}},tagKey:(a,b)=>a+':'+b,
+  framePackTrack:x=>x,frameUnpackTrack:x=>x,frameHistoryBudget:{bytes:1024*1024*1024,uiBytes:256*1024*1024,uiSlot:192},framePruneTextureCards:no,frameTrimUIUndo:no,frameSyncMaterials:no,render:no,renderTree:no,renderMaterials:no,syncMaterial:no,frameIsPLAPath:()=>false,frameTarget:()=>true,frameEvaluateAnimation:no,frameRefreshAnimationUI:no,frameSelectEngineObjects:no,frameGetTrack:()=>null,$:()=>({dataset:{elementMode:'object'}}),window:{frameEngine:{requestLibrary:no,draw:no}},tagKey:(a,b)=>a+':'+b,
   metaUndo:[],metaRedo:[],scene:{records:new Map(),meshes:[]},nativeIOBusy:false,appearanceSignature:'',appearanceRevision:0,polygonResources:new Map(),uvResources:new Map(),frameMapFields:[],frameMaterialDefaults:{},materialKeys:['h','s','l','emm','rough','metal','opac','bump'],materialNumber:(m,k)=>m[k]||0,refreshMaterialOwners:no,renderer:{},draw:no,shadingMode:'solid',
  };
  c.node=n=>c.nodes.find(q=>q.id===n);c.children=n=>c.nodes.filter(q=>q.parent===n);c.own=h=>c.nodes.find(n=>n.nativeHash===h);
  c.rememberAppearance=(hash,type,value)=>{c.scene.records.set(hash,{id:hash,type,value});(c.scene.appearanceIds??=new Set()).add(hash);};c.putAppearance=(h,f,t,v)=>{const k=c.FrameHash.address(h,f);c.rememberAppearance(k,t,v);return k;};c.appearanceId=(h,f)=>c.FrameHash.address(h,f);c.appearanceValue=(h,f)=>c.scene.records.get(c.appearanceId(h,f))?.value;c.nativeValue=c.appearanceValue;
  c.window.frameMaterialState=()=>({library:c.materials,owners:c.nodes.map(n=>({hash:n.nativeHash,parent:null,tags:n.tags.filter(t=>t.kind==='material').map(t=>({uid:t.uid,kind:t.kind,materialUID:c.materials[t.material||0].uid}))})),assets:[],dirty:true});
- vm.createContext(c);vm.runInContext(range(html,'    let renderMaterialCache=null,','    function appearanceId(')+range(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+'\nconst FrameHash=createFrameHashCodec(),FrameValue=FrameHash.values;this.FrameHash=FrameHash;\n'+range(html.slice(html.indexOf('const FrameValue=FrameHash.values;')),'function frameValueKey(input){','// Derived normal images')+range(html,'function framePruneRemovedMaterials(','function remove(){')+range(html,'function frameMaterialTracks(','function materialCleanupPlan(')+range(html,'function replaceMaterials(','function deleteSelectedMaterials()')+range(html,'    function appearanceLibrary(','    function refreshMaterialOwners(')+range(html,'    async function decodeAppearancePlan(','    function validatePolygonSets(')+[
+ vm.createContext(c);vm.runInContext(range(html,'    let renderMaterialCache=null,','    function appearanceId(')+range(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+'\nconst FrameHash=createFrameHashCodec(),FrameValue=FrameHash.values;this.FrameHash=FrameHash;\n'+keySource+range(html,'function framePruneRemovedMaterials(','function remove(){')+range(html,'function frameMaterialTracks(','function materialCleanupPlan(')+range(html,'function replaceMaterials(','function deleteSelectedMaterials()')+range(html,'    function appearanceLibrary(','    function refreshMaterialOwners(')+range(html,'    async function decodeAppearancePlan(','    function validatePolygonSets(')+[
  'function snapshot(){','function checkpoint(before)','function commit(action, refresh=true)','function restore(value,heldAnimation=null){','const frameTextureRemovalHistory=','async function frameUndoUI(','function remove(){','function frameWithdrawChannels(','function frameSerializeChannels(','function frameRestoreChannels('
  ].map(x=>line(html,x)).join('\n')+'\n'+range(html,'function createFrameNodeLookup(','const current =')+'\n'+range(html,'function descendants(id){','function treeOrder('),c);
  c.run=s=>vm.runInContext(s,c);c.add=uid=>{const m={...c.frameDefaultMaterials[0],uid:id(uid),name:'Material '+uid};c.materials.push(m);return m;};
@@ -74,6 +76,7 @@ const {textureSlotDragChecks} = (() => {
   const line=(s,a)=>extractStatement(s,a);
 const range=(s,a,b)=>extractBetween(s,a,b);
 const plain=v=>JSON.parse(JSON.stringify(v)),slots={map:'colorAsset',opacityMap:'opacityAsset',emissionAsset:'emissionAsset',roughAsset:'roughAsset',metalAsset:'metalAsset',normalAsset:'normalAsset',aoAsset:'aoAsset'};
+let frameWasm;
 function fixture(html){
  const c=textureHistoryFixture(html),noop=()=>{},events=new Map(),buttons=new Map(),elements=new Map();
  const element=(id='',slot)=>{const classes=new Set();const e={id,dataset:slot?{slot,map:slot==='map'?undefined:slot}:{},style:{setProperty:noop},classList:{add:k=>classes.add(k),remove:k=>classes.delete(k),contains:k=>classes.has(k)},setPointerCapture:id=>{c.capture=id;},releasePointerCapture:id=>{c.capture=null;},matches:()=>false,closest:s=>s.includes('.me-tex-btn')&&slot?e:null,remove:()=>{elements.delete(e.id);if(e.parent){e.parent.children.splice(e.parent.children.indexOf(e),1);e.parent=null;}},children:[],replaceChildren:child=>{e.children=[child];child.parent=e;},append:child=>{e.children.push(child);child.parent=e;},insertBefore:(child,before)=>{if(child.parent)child.parent.children.splice(child.parent.children.indexOf(child),1);const i=before?e.children.indexOf(before):e.children.length;assert.ok(i>=0);e.children.splice(i,0,child);child.parent=e;},get firstChild(){return e.children[0]||null;},get nextSibling(){return e.parent?.children[e.parent.children.indexOf(e)+1]||null;},querySelector:()=>e.children[0],focus:noop,getContext:()=>({drawImage:noop})};return e;};
@@ -86,6 +89,7 @@ function fixture(html){
  for(const id of ['matList','texGrid','texScroll','frame-engine-canvas','tlCur','tlTotal'])elements.set(id,element(id));elements.get('frame-engine-canvas').dataset.elementMode='object';
  c.run(line(html,'function frameResourceURL(')+'\n'+line(html,'const frameModelExtensions=')+'\n'+line(html,'function frameIsModelFile('));
  c.run(range(html,'function materialNumericOptions(',"$('tabAddMaterial').onclick="));
+ c.FrameWasmCore=frameWasm;c.run(extractFunction(html,'frameUIMaterialSlots'));
  c.run(['const frameMapFields=','const frameMaterialDefaults=','const frameTextureSlots=','const frameMaterialKeys='].map(start=>line(html,start)).join('\n'));
  c.run(`this.frameMapFields=frameMapFields;this.frameMaterialDefaults=frameMaterialDefaults;this.frameTextureSlots=frameTextureSlots;this.materialKeys=frameMaterialKeys;`);c.materialNumber=(m,k)=>m[k]??c.frameMaterialDefaults[k]??0;
  c.run(range(html,'const frameMaterialAssets=new Map(),','function frameAuthoring('));c.run('this.frameMaterialAssets=frameMaterialAssets;this.frameAssetURLs=frameAssetURLs;this.frameTextureSources=frameTextureSources;');
@@ -103,6 +107,7 @@ function fixture(html){
  return c;
 }
 async function textureSlotDragChecks(){
+ frameWasm=await loadActualBrowserFrameWasmCore();
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const test=async(name,fn)=>{try{await fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false,error:e.stack});}};
  await test('HASH material images appear before built-ins, share decoded images and deduplicate every map slot',async()=>{
@@ -312,7 +317,58 @@ async function textureSlotDragChecks(){
 })();
 export {textureSlotDragChecks};
 
+export async function pathEmitterChecks(){
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
+ const check=(name,value)=>{assert.ok(value,name);checks.push({name,pass:true});};
+ const pack=Function(extractFunction(html,'pathFaceMaterials')+';return pathFaceMaterials')();
+ const code=extractBetween(html,'rebuildEmissiveTris(validOccs, matArray) {','syncFloatingOrigin(camPosWorld) {');
+ const limits={maxBufferSize:1<<20,maxStorageBufferBindingSize:1<<20};
+ const pt=Function('device','return {'+code+'}')({limits});
+ const count=16387,wideId=65536,ids=new Uint32Array(count).fill(1),table={};
+ const blas={triCount:count,triGeom:new Float32Array(count*12),triShading:new Uint32Array(count*4)};
+ for(let f=0;f<count;f++){blas.triShading[f*4+3]=f;blas.triGeom[f*12+4]=blas.triGeom[f*12+9]=1;}
+ const data=new Float32Array((wideId+1)*32);
+ const world=[1,0,0,0,0,1,0,0,0,0,1,0],occ={world,mesh:{materialTable:table},hasEmissive:true,grouped:true,blas,triOffset:128};
+ pt.instanceMeta=[{slot:3}];pt.faceMatEntries=new Map();
+ for(const id of [65535,wideId]){
+   data.fill(1,32,36);data.fill(1,id*32,id*32+4);data[id*32+3]=2;
+   ids[count-1]=id;
+   const entry=pack('mask',ids);
+   check('Face storage for material '+id,entry.wide===(id===wideId)&&entry.words.length===(entry.wide?count:Math.ceil(count/2)));
+   pt.faceMatEntries.set(table,entry);pt.rebuildEmissiveTris([occ],{data});
+   const a=pt.emissiveTris,words=new Uint32Array(a.buffer);
+   check('Every emitting face contributes to the CDF for material '+id,pt.emissiveCount===count&&a.byteLength===16*count&&
+     words.at(-4)===3&&words.at(-3)===count-1+128&&a.at(-2)===2*a[2]&&a.at(-1)===1);
+ }
+ limits.maxStorageBufferBindingSize=128;
+ assert.throws(()=>pt.rebuildEmissiveTris([occ],{data}),/GPU buffer/);
+ pt.rebuildEmissiveTris([],{data});
+ check('Empty PT scene drops the previous emitter table',!pt.emissiveCount&&!pt.totalEmissivePower&&!pt.emissiveTris);
+ return {pass:true,checks,browserVerified:false,gpuVerified:false};
+}
+
+export async function atlasPlannerChecks(){
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
+ const check=(name,value)=>{assert.ok(value,name);checks.push({name,pass:true});};
+ const {plan,code,tier,layer}=Function(extractBetween(html,'function atlasMipCount(w,h)','function atlasClampSize(w,h,maxDim)')+
+   ';return {plan:materialAtlasPlan,code:atlasCode,tier:atlasTier,layer:atlasLayer};')();
+ const pack=(dims,max,ids=[])=>plan(dims.map((_,uid)=>({uid})),dims,new Set(ids),max);
+ const filled=pack(Array(6).fill([64,64]),2,[1]),slots=new Set([0,...filled.entryTiers.map((t,i)=>t*2+filled.entrySlots[i])]);
+ const normal=filled.normalSlots.get(1);
+ check('Four arrays share free layers without overwriting the white slot',filled.tierCounts.every(n=>n===2)&&slots.size===7&&!slots.has(normal.tier*2+normal.layer));
+ assert.throws(()=>pack(Array(7).fill([64,64]),2,[1]),/Too many material texture layers/);
+ const wide=pack(Array(4096).fill([1,1]),4097),extended=code(wide.entryTiers[4095],wide.entrySlots[4095]);
+ check('Layer 4096 keeps both array and layer identifiers',tier(extended)===0&&layer(extended)===4096&&extended!==0);
+ const mixed=pack([[8192,16],[16,8192]],8,[0,1]);
+ check('Orthogonal rectangles retain full-size normals in smaller arrays',mixed.bytes<4*1024*1024&&mixed.entryTiers[0]!==mixed.entryTiers[1]&&[...mixed.normalSlots.values()].every(n=>!n.mip));
+ const square=pack([[8192,8192]],8,[0]);
+ check('A large square keeps its original normal scratch peak',square.normalSlots.get(0).mip===1&&square.tierW[2]===4096);
+ return {pass:true,checks,browserVerified:false,gpuVerified:false};
+}
+
 export const materialsUvCpuStages = [
+  {id: "atlasPlannerCPU", run: atlasPlannerChecks},
+  {id: "pathEmitterCPU", run: pathEmitterChecks},
   {id: "textureDndSourceContract", run: textureDndSourceContractChecks},
   {id: "textureSlotDragCPU", run: textureSlotDragChecks},
 ];

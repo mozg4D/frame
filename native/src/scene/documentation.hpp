@@ -12,19 +12,15 @@ namespace frame::doc {
 // The public document uses UTF-16 indices, including HASH tag 12. Hosts own
 // storage, version tokens and lookups in their live object tables.
 using Text = std::span<const u16>;
-inline constexpr u32 limit = 1u << 20;
+inline constexpr size_t limit = UINT32_MAX; // shared UTF-16 offset representation
 inline constexpr std::string_view divider = "\n\n--- Imported scene documentation ---\n";
 enum class Edit : u32 { Conflict, Ok, Split, TooLong };
 Edit replacement(Text current, u32 start, u32 end, Text expected, size_t insertedUnits);
 
-struct Search {
-    std::vector<u32> starts;
-    bool truncated = false;
-};
-Search search(Text current, Text query);
+std::vector<u32> search(Text current, Text query);
 
 struct Reference {
-    u32 line, start, end;
+    size_t line, start, end;
     std::optional<Guid128> id;
 };
 // Reference offsets index the supplied view. The grammar is ASCII so desktop

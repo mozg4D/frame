@@ -13,29 +13,13 @@ using namespace store_detail;
 // Unified Chronological Undo / Redo Engine
 // =============================================================================
 
-u32 SceneStore::authorReplayLimit(Guid128 owner) const {
-    // Skip unrelated entries, including large batches of geometry operations.
-    u32 limit = kInvalidU32;
-    const auto include = [&](const auto& entries) {
-        for (const auto& entry : entries) {
-            if (!entry.hasAuthor) continue;
-            for (const auto& op : entry.ops)
-                if (const auto* edit = std::get_if<HistoryAuthorOp>(&op); edit && edit->owner == owner)
-                    limit = std::min(limit, edit->inverseLimit);
-        }
-    };
-    include(history_.branch(true));
-    if (history_.recording()) include(history_.pending());
-    return limit;
-}
-
-void SceneStore::publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next, u32 inverseLimit) {
+void SceneStore::publishAuthorChange(HistoryEntry* history, Guid128 owner, AuthorEnvelope next) {
     if (!history) {
         authorData_.restoreEnvelope(owner, std::move(next));
         return;
     }
     history->hasAuthor = true;
-    auto& op = std::get<HistoryAuthorOp>(history->ops.emplace_back(HistoryAuthorOp{owner, std::move(next), inverseLimit}));
+    auto& op = std::get<HistoryAuthorOp>(history->ops.emplace_back(HistoryAuthorOp{owner, std::move(next)}));
     op.hadEnvelope = authorData_.exchangeEnvelope(owner, op.alternate);
 }
 
@@ -79,9 +63,9 @@ void SceneStore::freezeGroupPivots(EntityId owner, std::vector<Guid128>& frozen)
     hierarchyWork_.push_back(root);
     for (size_t i = 0; i < hierarchyWork_.size(); ++i) {
         const auto slot = hierarchyWork_[i];
-        if (kinds_[slot] == EntityKind::Group && !groupPivots_[slot] && localPivots_[slot] == SceneFrame{}) {
+        if (kinds_[slot] == EntityKind::Group && !explicitPivots_[slot] && localPivots_[slot] == SceneFrame{}) {
             frozen.push_back(guids_[slot]);
-            groupPivots_[slot] = true;
+            explicitPivots_[slot] = true;
         }
         if (kinds_[slot] != EntityKind::Cloner) {
             for (auto child : childSlotsOf(slot)) hierarchyWork_.push_back(child);
@@ -98,7 +82,7 @@ void SceneStore::replayGroupPivots(std::span<const Guid128> frozen, bool inverse
         if (!target.isValid()) continue;
         const auto slot = toDense(target);
         // Never overwrite an independent edit to the actual pivot.
-        if (kinds_[slot] == EntityKind::Group && localPivots_[slot] == SceneFrame{}) groupPivots_[slot] = !inverse;
+        if (kinds_[slot] == EntityKind::Group && localPivots_[slot] == SceneFrame{}) explicitPivots_[slot] = !inverse;
     }
 }
 
@@ -342,13 +326,8 @@ void SceneStore::enforceHistoryBudget(const std::vector<HistoryEntry>* protected
         history_.branch(false).shrink_to_fit();
         historyTextureRefs_.shrink_to_fit();
     }
-    // shrink_to_fit and prefix erasure can both move the inverse.
-    const auto branch = [protectedBranch](const auto& stack) -> editor::HistoryBranch {
-        return {stack.size(), &stack == protectedBranch ? 1u : 0u};
-    };
     for (;;) {
-        const auto cut = editor::historyCut(branch(history_.branch(true)), branch(history_.branch(false)),
-                                            kMaxHistorySteps, historyBytes(), kMaxHistoryBytes);
+        const auto cut = history_.cut(historyBytes(), kMaxHistoryBytes, protectedBranch);
         using enum editor::HistoryAction;
         if (cut.action == Keep) break;
         if (cut.action == Blocked) {
@@ -615,7 +594,9 @@ class ReplayProjection {
             if (count > saved.capacity()) inverseBytes += (count - saved.capacity()) * sizeof(T);
         };
         grow(item.stashedMeshPaletteGuids, mesh.materialPalette.size());
-        grow(item.stashedMeshTriMats, mesh.triMaterialIds.size());
+        const auto& saved = item.stashedMeshTriMats;
+        const auto capacity = saved.wide() == mesh.triMaterialIds.wide() ? saved.heapBytes() : 0u;
+        if (mesh.triMaterialIds.byteSize() > capacity) inverseBytes += mesh.triMaterialIds.byteSize() - capacity;
     }
 
     // The same owner can be rebound several times in one atomic edit.
@@ -842,6 +823,79 @@ public:
 
 } // namespace
 
+// Capture just the active parameter type. Gestures and commands publish the
+// same history records, including changes to an automatically assigned name.
+static void visitAttributes(const SceneStore& scene, EntityId id, auto&& read) {
+    using Field = EntityMetaField;
+    switch (scene.kinds()[scene.toDense(id)]) {
+    case EntityKind::Light:       read(Field::LightParams, scene.lightParams(id)); break;
+    case EntityKind::Cloner:      read(Field::ClonerParams, scene.clonerParams(id)); break;
+    case EntityKind::Extrude:     read(Field::ExtrudeParams, scene.extrudeParams(id)); break;
+    case EntityKind::Lathe:       read(Field::LatheParams, scene.latheParams(id)); break;
+    case EntityKind::Sweep:       read(Field::SweepParams, scene.sweepParams(id)); break;
+    case EntityKind::Unite:       read(Field::UniteParams, scene.uniteParams(id)); break;
+    case EntityKind::Boolean:     read(Field::BooleanParams, scene.booleanParams(id)); break;
+    case EntityKind::Symmetry:    read(Field::SymmetryParams, scene.symmetryParams(id)); break;
+    case EntityKind::Camera:      read(Field::CameraParams, scene.cameraParams(id)); break;
+    case EntityKind::SplinePatch:
+    case EntityKind::Spline:
+        if (const auto* p = scene.splinePatchParams(id)) read(Field::SplinePatchParams, p);
+        else read(Field::SplineData, scene.splineData(id));
+        break;
+    case EntityKind::ParamSolid:  read(Field::ParamSolidDesc, scene.paramSolidDesc(id)); break;
+    case EntityKind::ParamSpline: read(Field::ParamSplineDesc, scene.paramSplineDesc(id)); break;
+    case EntityKind::Plant:       read(Field::PlantParams, scene.plantParams(id)); break;
+    case EntityKind::StockAsset:  read(Field::StockAssetParams, scene.stockAssetParams(id)); break;
+    case EntityKind::Instance:    read(Field::InstanceParams, scene.instanceParams(id)); break;
+    case EntityKind::Target:      read(Field::TargetParams, scene.targetParams(id)); break;
+    default: break;
+    }
+}
+
+std::vector<SceneStore::AttributeEdit> SceneStore::beginAttributes(std::span<const EntityId> ids) const {
+    std::vector<AttributeEdit> edits;
+    edits.reserve(ids.size());
+    for (const auto id : ids) {
+        if (!isAlive(id)) continue;
+        const auto slot = toDense(id);
+        visitAttributes(*this, id, [&]<class T>(EntityMetaField field, const T* p) {
+            if (p) edits.push_back({names_[slot], HistoryEntityMetaOp::make(guids_[slot], field, *p, T{})});
+        });
+    }
+    return edits;
+}
+
+void SceneStore::finishAttributes(std::vector<AttributeEdit>& edits, const char* label) {
+    HistoryEntry entry{};
+    for (auto& [name, edit] : edits) {
+        const auto guid = edit.entityGuid;
+        const auto id = findByGuid(guid);
+        if (!isAlive(id)) continue;
+        const auto& current = names_[toDense(id)];
+        if (name != current) {
+            if (label) entry.ops.emplace_back(HistoryEntityMetaOp::make(guid, EntityMetaField::Name, std::move(name), current));
+            else setName(id, std::move(name));
+        }
+        visitAttributes(*this, id, [&]<class T>(EntityMetaField field, const T* p) {
+            auto* values = std::get_if<MetaBeforeAfter<T>>(&edit.payload);
+            if (!p || !values || field != edit.field) return;
+            if constexpr (requires { values->before == *p; }) if (values->before == *p) return;
+            if (label) {
+                values->after = *p;
+                entry.ops.emplace_back(std::move(edit));
+            } else {
+                HistoryOp op = std::move(edit);
+                applyHistoryOp(op, true, false);
+            }
+        });
+    }
+    edits.clear();
+    if (!entry.ops.empty()) {
+        entry.label = label;
+        commitHistory(std::move(entry));
+    }
+}
+
 bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
     bool ok = true;
     std::visit([&](auto& item) {
@@ -1029,6 +1083,13 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
             case EntityMetaField::PlantParams:
                 if (const auto* p = std::get_if<MetaBeforeAfter<plants::PlantParams>>(&item.payload)) setPlantParams(id, isUndo ? p->before : p->after, false);
                 break;
+            case EntityMetaField::StockAssetParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<StockAssetParams>>(&item.payload)) {
+                    const auto& stock = isUndo ? p->before : p->after;
+                    if (stock.kind == "car") applyStockCarColorPreset(id, stock.preset, false);
+                    else setStockAssetParams(id, stock, false);
+                }
+                break;
             }
         } else if constexpr (std::is_same_v<T, HistoryMaterialOp>) {
             if (item.isAdd) {
@@ -1100,7 +1161,7 @@ bool SceneStore::transferHistory(bool isUndo) {
         ReplayProjection projection(*this, entry.ops, beforeBytes);
         for (size_t i = 0; i < replay.count; ++i)
             if (!projection.accept(entry.ops[replay.index(i)], replay.undo)) return false;
-        if (editor::historyCut({1, 1}, {}, kMaxHistorySteps, projection.bytes(), kMaxHistoryBytes).action ==
+        if (editor::historyCut({1, 1}, {}, projection.bytes(), kMaxHistoryBytes).action ==
             editor::HistoryAction::Blocked) return false;
         history_.reserveInverse(isUndo);
 #if defined(__cpp_exceptions)
@@ -1266,7 +1327,6 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
                                     for (u32 pm : cm.materialPalette) {
                                         create->stashedMeshPaletteGuids.push_back(pm < materials_.size() ? materials_[pm].uid : Guid128{});
                                     }
-                                    create->stashedMeshTriMats.reserve(cm.triMaterialIds.size());
                                     create->stashedMeshTriMats = cm.triMaterialIds;
                                 }
                             }
@@ -1372,57 +1432,28 @@ std::vector<EntityId> SceneStore::selectedEntities() const {
     return out;
 }
 
-std::vector<EntityId> SceneStore::selectedRoots() const {
-    std::vector<EntityId> out;
-    if (selectedCount_ == 0) return out;
+std::vector<EntityId> SceneStore::distinctRoots(std::vector<EntityId> ids, bool transform) const {
+    if (ids.size() < 2) {
+        if (!ids.empty() && !isAlive(ids.front())) ids.clear();
+        return ids;
+    }
+    auto slot = [&](EntityId id) { return handles_.toDense(id); };
     const u32 n = count();
-    if (selectedList_.size() == 1u) {
-        const u32 s = handles_.toDense(selectedList_[0]);
-        if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) {
-            out.push_back(selectedList_[0]);
-            return out;
-        }
-    }
-    if (!selectedList_.empty() && selectedList_.size() <= (n / 16u) + 16u) {
-        std::vector<u32> slots;
-        slots.reserve(selectedList_.size());
-        for (EntityId sid : selectedList_) {
-            const u32 s = handles_.toDense(sid);
-            if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) slots.push_back(s);
-        }
-        if (slots.size() > 1u) std::sort(slots.begin(), slots.end());
-        out.reserve(slots.size());
-        for (u32 i : slots) {
-            bool ancestorSelected = false;
-            u32 p = parentSlots_[i];
-            u32 guard = 0;
-            while (p != kInvalidU32 && p < n && guard++ < n) {
-                if (flags_[p] & kEntitySelected) {
-                    ancestorSelected = true;
-                    break;
-                }
-                p = parentSlots_[p];
-            }
-            if (!ancestorSelected) out.push_back(entityIds_[i]);
-        }
-        return out;
-    }
-    out.reserve(selectedCount_);
-    for (u32 i = 0; i < n; ++i) {
-        if (!(flags_[i] & kEntitySelected)) continue;
-        bool ancestorSelected = false;
-        u32 p = parentSlots_[i];
-        u32 guard = 0;
-        while (p != kInvalidU32 && p < n && guard++ < n) {
-            if (flags_[p] & kEntitySelected) {
-                ancestorSelected = true;
-                break;
-            }
-            p = parentSlots_[p];
-        }
-        if (!ancestorSelected) out.push_back(entityIds_[i]);
-    }
-    return out;
+    auto parent = [&](u32 i) {
+        const u32 p = parentSlots_[i];
+        return p >= n || (transform && kinds_[p] == EntityKind::Cloner) ? kInvalidU32 : p;
+    };
+    auto compact = [&](auto marks) {
+        ids.resize(editor::compactRoots(std::span(ids), marks, slot, parent));
+    };
+    // A small edit in a large document only touches the selected ancestry.
+    if (ids.size() < n / 32u) compact(std::unordered_map<u32, u8>{});
+    else compact(std::vector<u8>(n));
+    return ids;
+}
+
+std::vector<EntityId> SceneStore::selectedRoots() const {
+    return distinctRoots(selectedEntities(), false);
 }
 
 const std::vector<EntityId>& SceneStore::selectedRootsCached() const {
@@ -1436,58 +1467,7 @@ const std::vector<EntityId>& SceneStore::selectedRootsCached() const {
 }
 
 std::vector<EntityId> SceneStore::selectedTransformRoots() const {
-    std::vector<EntityId> out;
-    if (selectedCount_ == 0) return out;
-    const u32 n = count();
-    if (selectedList_.size() == 1u) {
-        const u32 s = handles_.toDense(selectedList_[0]);
-        if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) {
-            out.push_back(selectedList_[0]);
-            return out;
-        }
-    }
-    if (!selectedList_.empty() && selectedList_.size() <= (n / 16u) + 16u) {
-        std::vector<u32> slots;
-        slots.reserve(selectedList_.size());
-        for (EntityId sid : selectedList_) {
-            const u32 s = handles_.toDense(sid);
-            if (s != kInvalidU32 && (flags_[s] & kEntitySelected)) slots.push_back(s);
-        }
-        if (slots.size() > 1u) std::sort(slots.begin(), slots.end());
-        out.reserve(slots.size());
-        for (u32 i : slots) {
-            bool ancestorSelected = false;
-            u32 p = parentSlots_[i];
-            u32 guard = 0;
-            while (p != kInvalidU32 && p < n && guard++ < n) {
-                if (kinds_[p] == EntityKind::Cloner) break;
-                if (flags_[p] & kEntitySelected) {
-                    ancestorSelected = true;
-                    break;
-                }
-                p = parentSlots_[p];
-            }
-            if (!ancestorSelected) out.push_back(entityIds_[i]);
-        }
-        return out;
-    }
-    out.reserve(selectedCount_);
-    for (u32 i = 0; i < n; ++i) {
-        if (!(flags_[i] & kEntitySelected)) continue;
-        bool ancestorSelected = false;
-        u32 p = parentSlots_[i];
-        u32 guard = 0;
-        while (p != kInvalidU32 && p < n && guard++ < n) {
-            if (kinds_[p] == EntityKind::Cloner) break;
-            if (flags_[p] & kEntitySelected) {
-                ancestorSelected = true;
-                break;
-            }
-            p = parentSlots_[p];
-        }
-        if (!ancestorSelected) out.push_back(entityIds_[i]);
-    }
-    return out;
+    return distinctRoots(selectedEntities(), true);
 }
 
 const std::vector<EntityId>& SceneStore::selectedTransformRootsCached() const {

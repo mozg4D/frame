@@ -11,11 +11,11 @@ const root=process.cwd(),load=name=>import(pathToFileURL(join(root,'tests',name+
 const {H}=await load('hash-codec-fixture');
 const owner='1'.repeat(32),hard=['hard','hard','hard'],mixed=['step','hard','hard'];
 
-async function pack(track) {
+async function pack(track,fps) {
   const {K,T,address}=H;
   const rows=[
     [K.version,T.uint32,new Uint32Array([1])],[K.all,T.ids,[owner]],
-    [K.parameters,T.value,{version:1,frame:0,total:120,materials:[]}],
+    [K.parameters,T.value,{version:1,frame:0,total:120,materials:[],...fps!==undefined&&{timeline:{fps}}}],
     [address(owner,'type'),T.bytes,new Uint8Array([0])],[address(owner,'name'),T.text,'Step'],
     [address(owner,'parameters'),T.value,{version:1,tags:[],animation:[['position',track]]}]
   ];
@@ -23,9 +23,9 @@ async function pack(track) {
   return Buffer.from(await blob.arrayBuffer()).toString('base64');
 }
 
-export async function stepFixture(modes=mixed) {
+export async function stepFixture(modes=mixed,fps) {
   const key=(v,mode)=>({v:[v,v,v],axes:[0,1,2],modes:mode,interp:mode[0],auto:[false,false,false]});
-  return pack({kind:'number',dimensions:3,base:[0,0,0],keys:[[0,key(0,modes)],[3,key(6,hard)]]});
+  return pack({kind:'number',dimensions:3,base:[0,0,0],keys:[[0,key(0,modes)],[3,key(6,hard)]]},fps);
 }
 
 const incomingFrames=[0,1,2,3,4,5,6],holdFrames=[0,1,2,3];
@@ -233,9 +233,60 @@ async function parentPath(api,label) {
   assert.deepEqual(q.keys[1].world,[104,0,0],label);
   assert.deepEqual(q.sample.world,[52,0,0],label);
   const transforms=await api.call('animation.sampleTransforms',{ids:[ids[0],ids[31],id],timeSec:0.1});
-  const matrices=transforms.objects?.map(x=>x.world)??transforms.items.map(x=>x.matrix);
+  const matrices=transforms.objects.map(x=>x.world);
   assert.deepEqual(matrices.map(m=>m[12]),[9,40,104],label);
   console.log('PASS',label,'motion and timed transforms through 96 animated ancestors including owner');
+}
+
+export async function nativeFrameRates(api) {
+  const open=base64=>api.call('scene.open',{name:'rate.hash',base64});
+  const check=async fps=>{
+    const timeSec=1/fps;
+    const sample=await api.call('animation.sampleTransforms',{ids:[owner],timeSec});
+    assert.deepEqual([sample.fps,sample.frame],[fps,timeSec*fps]);
+  };
+  for(const fps of [.625,60,480.25]){
+    await open(await stepFixture(hard,fps));
+    await check(fps);
+    await open(await save(api));
+    await check(fps);
+  }
+  for(const fps of [0,-1,Number.MIN_VALUE,'60']){
+    const invalid=await stepFixture(hard,fps);
+    await assert.rejects(()=>open(invalid));
+    await check(480.25);
+  }
+  console.log('PASS native HASH frame rates, timed samples and invalid imports');
+}
+
+export async function timedRig(api,label) {
+  const name='pro-animation-physics.hash',base64=readFileSync(join(root,'tests','scenes',name)).toString('base64');
+  await api.call('scene.open',{name,base64});
+  const inspect=async()=> (await api.call('scene.inspect')).objects;
+  const state=async()=>[(await api.call('animation.inspect')).frame,...(await inspect()).map(o=>o.worldMatrix)];
+  const rows=await inspect(),ids=rows.map(o=>o.hash).reverse();
+  const eye=rows.find(o=>o.type==='render').hash,aim=rows.find(o=>o.name==='Animated camera Target').hash;
+  const sample=(ids,timeSec)=>api.call('animation.sampleTransforms',{ids,timeSec});
+  async function check(ids,frame){
+    const before=await state(),timeSec=frame/60,result=await sample(ids,timeSec);
+    assert.deepEqual([result.timeSec,result.frame,result.fps],[timeSec,frame,60],label);
+    assert.deepEqual(result.objects.map(o=>o.id),ids,label);
+    assert.deepEqual(await state(),before,label+' timed sampling must not seek');
+    await api.call('animation.seek',{frame});
+    const live=new Map((await inspect()).map(o=>[o.hash,o.worldMatrix]));
+    for(const [i,{id,world}] of result.objects.entries()){
+      assert.equal(world.length,16,label);
+      assert.ok(world.every((x,j)=>Math.abs(x-live.get(id)[j])<1e-9),label+' timed world '+id);
+      if(label!=='PWA')assert.deepEqual(result.items[i],{id,pos:world.slice(12,15).map(x=>x*.001),matrix:world},label);
+    }
+  }
+  await check(ids,30);
+  for(const args of [[[eye,eye],0],[[eye],-1e-6],[[eye],2.000001]])
+    await assert.rejects(()=>sample(...args));
+  await api.call('scene.update',{id:aim,enabled:false});
+  await api.call('animation.key',{id:eye,path:'rotation',frame:0,value:[35,0,0],interpolation:'hard'});
+  await check([eye],120);
+  console.log('PASS',label,'timed arm and camera Targets, leveled camera, timeline and read-only sampling');
 }
 
 async function hosts() {
@@ -255,6 +306,8 @@ async function hosts() {
     }
   };
   await desktop(async exe=>{
+    await nativeFrameRates(exe);
+    await timedRig(exe,'EXE');
     if(process.argv.includes('--incoming')){await positionEdits(exe,'EXE');await parentPath(exe,'EXE');}
     const cases=[{modes:hard},{modes:mixed}];
     if(process.argv.includes('--incoming'))cases.push({modes:mixed,incoming:true});
@@ -267,6 +320,7 @@ async function hosts() {
   });
   const web=await webHost(root);
   try {
+    await timedRig(web,'PWA');
     if(process.argv.includes('--incoming')){await positionEdits(web,'PWA');await parentPath(web,'PWA');}
     for(const row of files){
       const {output,report}=await stepRoundTrip(web,row.native,row.modes,'EXE to PWA '+row.name,row.incoming);

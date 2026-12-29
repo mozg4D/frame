@@ -226,14 +226,7 @@ inline HitSurface resolveHitSurface(uint instIdx, uint primIdx, float2 bary, flo
     s.sssExitPos    = s.posGpu;
     s.sssExitNg     = -s.geoN;
 
-    uint resolvedMatId = kInvalidVisId;
-    if ((inst.flagsAndMaterial & kGpuInstanceOverrideMeshMats) == 0u &&
-        triMatSlot != 0u && gFrame.bindless3.y != kInvalidVisId && (triMatSlot - 1u) < mesh.matTableCount) {
-        StructuredBuffer<uint> meshMatTable = ResourceDescriptorHeap[gFrame.bindless3.y];
-        resolvedMatId = meshMatTable[mesh.matTableBase + (triMatSlot - 1u)];
-    } else if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
-        resolvedMatId = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
-    }
+    uint resolvedMatId = triangleMaterial(mesh, inst.flagsAndMaterial, primIdx, triMatSlot);
 
     if (resolvedMatId != kInvalidVisId && gFrame.bindless3.x != kInvalidVisId && resolvedMatId < gFrame.bindless3.z) {
         StructuredBuffer<GpuMaterial> materials = ResourceDescriptorHeap[gFrame.bindless3.x];
@@ -562,7 +555,7 @@ inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, 
         float  maxT = 1e5f;
         float  atten = 1.0f;
         if (gl.posOrDirGpuOrigin.w < 0.5f) {
-            float halfAngle = max(0.001f, gl.params.x) * (FRAME_PI / 360.0f);
+            float halfAngle = clamp(gl.params.x * (FRAME_PI / 360.0f), 0.004f, FRAME_PI * 0.45f);
             float cone = clamp(sin(halfAngle) / max(cos(halfAngle), 1e-4f), 0.0f, 1.5f);
             L = jitterLightDirUv(normalize(gl.posOrDirGpuOrigin.xyz), cone, uDisk);
         } else {
@@ -580,7 +573,7 @@ inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, 
         bool isBack = dot(s.shadingN, L) < 0.0f;
         float3 shadowOrig = isBack ? ptOffsetRay(s.sssExitPos, s.sssExitNg) : offsetOrigin;
         float3 vis = traceShadowVisibility(tlas, shadowOrig, L, maxT);
-        return brdf * (gl.colorAndIntensity.rgb * gl.colorAndIntensity.w * atten) * vis / pdfL;
+        return brdf * (gl.colorAndIntensity.rgb * (gl.posOrDirGpuOrigin.w < 0.5f ? gl.params.w : gl.colorAndIntensity.w) * atten) * vis / pdfL;
     }
 
     uint envWord = gFrame.bindless4.w;
@@ -588,12 +581,12 @@ inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, 
                   (envWord < 0xFFFFFFFEu && (envWord & 0x80000000u) != 0u);
     if (!studio) return float3(0.0f, 0.0f, 0.0f);
 
-    const float3 L0 = normalize(float3(-1.0f, 0.85f, 0.2f));
-    const float3 C0 = float3(1.05f, 1.01f, 0.95f) * 2.85f;
-    const float3 L1 = normalize(float3(0.75f, 0.65f, -0.45f));
-    const float3 C1 = float3(0.92f, 0.97f, 1.06f) * 1.25f;
-    const float3 L2 = normalize(float3(0.2f, 0.72f, 0.95f));
-    const float3 C2 = float3(1.0f, 1.0f, 1.03f) * 1.45f;
+    const float3 L0 = frameStudioPanels[0].direction;
+    const float3 C0 = frameStudioPanels[0].color * frameStudioPanels[0].flux;
+    const float3 L1 = frameStudioPanels[1].direction;
+    const float3 C1 = frameStudioPanels[1].color * frameStudioPanels[1].flux;
+    const float3 L2 = frameStudioPanels[2].direction;
+    const float3 C2 = frameStudioPanels[2].color * frameStudioPanels[2].flux;
 
     // Unbiased normal-aware importance selection across the 3 studio lights (strictly positive everywhere -> zero bias, ~2x lower shadow noise)
     float h0 = (s.sssThin > 0.0f) ? 1.0f : max(0.05f, saturate(dot(s.shadingN, L0) + 0.35f));
@@ -610,11 +603,11 @@ inline float3 evalStudioNEE(RaytracingAccelerationStructure tlas, HitSurface s, 
     float3 baseL = L0;
     float3 colL  = C0;
     float  pdfL  = p0;
-    float  halfAngle = 6.5f * (FRAME_PI / 180.0f);
+    float  halfAngle = frameStudioPanels[0].halfDegrees * (FRAME_PI / 180.0f);
     if (uSelect >= p0 && uSelect < p0 + p1) {
-        baseL = L1; colL = C1; pdfL = p1; halfAngle = 22.0f * (FRAME_PI / 180.0f);
+        baseL = L1; colL = C1; pdfL = p1; halfAngle = frameStudioPanels[1].halfDegrees * (FRAME_PI / 180.0f);
     } else if (uSelect >= p0 + p1) {
-        baseL = L2; colL = C2; pdfL = p2; halfAngle = 18.0f * (FRAME_PI / 180.0f);
+        baseL = L2; colL = C2; pdfL = p2; halfAngle = frameStudioPanels[2].halfDegrees * (FRAME_PI / 180.0f);
     }
 
     float3 T, B;
@@ -723,7 +716,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                         radialFade *= radialFade;
                         if (radialFade > 0.005f) {
                             // Trace soft shadow ray toward active scene light (or default studio key light) for crisp contact shadow!
-                            float3 Lkey = jitterLightDir(normalize(float3(-1.0f, 0.85f, 0.2f)), sin(6.5f * (FRAME_PI / 180.0f)), rng);
+                            float3 Lkey = jitterLightDir(frameStudioPanels[0].direction, sin(frameStudioPanels[0].halfDegrees * (FRAME_PI / 180.0f)), rng);
                             float  shadowMaxT = 500.0f;
                             uint   lCnt = gFrame.bindless4.y;
                             if (lCnt > 0u && gFrame.bindless4.x != kInvalidVisId) {
@@ -732,7 +725,7 @@ void csDxrPathTrace(uint3 dtid : SV_DispatchThreadID) {
                                 GpuSceneLight gl = lights[li];
                                 if (gl.params.y >= 0.5f) {
                                     if (gl.posOrDirGpuOrigin.w < 0.5f) {
-                                        float halfAngle = max(0.001f, gl.params.x) * (FRAME_PI / 360.0f);
+                                        float halfAngle = clamp(gl.params.x * (FRAME_PI / 360.0f), 0.004f, FRAME_PI * 0.45f);
                                         float cone = clamp(sin(halfAngle) / max(cos(halfAngle), 1e-4f), 0.0f, 1.5f);
                                         Lkey = jitterLightDir(normalize(gl.posOrDirGpuOrigin.xyz), cone, rng);
                                     } else {

@@ -7,6 +7,7 @@ std::string fmtCompact(f64 v, int maxDecimals) {
     if (std::abs(v) == 0.0) return "0";
     char buf[64];
     const f64 av = std::abs(v);
+    if (maxDecimals == 0 && av <= TimelineState::maxExactFrame) return std::to_string(std::llround(v));
     if (av >= 1e8 || (av < 1e-4 && maxDecimals > 0)) {
         std::snprintf(buf, sizeof(buf), "%.6g", v);
         std::string s(buf);
@@ -163,7 +164,8 @@ f64 numericWheelArrowStep(u32 fieldId, const SceneStore& scene, f64 curVal, f64 
 }
 
 f64 niceGridStep(f64 span, f64 targetDivs) {
-    if (!std::isfinite(span) || span <= 1e-12) return 1.0;
+    if (!std::isfinite(span)) return std::numeric_limits<f64>::infinity();
+    if (span <= 1e-12) return 1.0;
     const f64 raw = span / std::max(targetDivs, 1.0);
     const f64 p10 = std::pow(10.0, std::floor(std::log10(raw)));
     const f64 m   = raw / p10;
@@ -258,7 +260,7 @@ std::vector<f64> collectCurvesSampleFrames(const std::vector<const AnimationTrac
     }
     if (f1 < f0) { f0 = fStart; f1 = fEnd; }
     if (f1 <= f0 + 1e-6) { f0 = fStart; f1 = std::max(fStart + 1.0, fEnd); }
-    const u32 nUniform = static_cast<u32>(std::clamp(std::lround((f1 - f0) * 2.0), 96l, 256l));
+    const u32 nUniform = static_cast<u32>(std::lround(std::clamp((f1 - f0) * 2.0, 96.0, 256.0)));
     frames.reserve(frames.size() + nUniform + 2u);
     for (u32 i = 0; i <= nUniform; ++i) {
         frames.push_back(f0 + (f1 - f0) * (static_cast<f64>(i) / static_cast<f64>(nUniform)));

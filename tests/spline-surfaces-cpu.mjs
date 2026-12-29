@@ -71,6 +71,13 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
  const checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});},K=loadKernel(html),codec=shapeCodec(html),hash=Function(section(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+';return createFrameHashCodec();')();
  try{
   if(scope!=='planar'){
+    check('SLP1 counts follow available bytes and preserve UInt16 parameter capacity',()=>{
+      const params=Object.fromEntries(Array.from({length:300},(_,i)=>['param'+i,true]));
+      const bytes=codec.encode({type:'spline',params});
+      assert.equal(codec.decode(bytes.slice()).type,'spline');
+      const broken=bytes.slice();broken[5]=broken[6]=255;
+      assert.throws(()=>codec.decode(broken));
+    });
    const cases=[['zero',0,legacyZero?.5:1e-6],['negative zero',-0,legacyZero?.5:1e-6],['one',1,.999999],['negative',-2,1e-6],['above one',2,.999999],['small positive',1e-12,1e-6],['interior',.25,.25],['midpoint',.5,.5],['omitted',undefined,.5],['null',null,.5],['NaN',NaN,.5],['positive infinity',Infinity,.999999],['negative infinity',-Infinity,1e-6],['empty string','',.5],['zero string','0',.5],['one string','1',.999999],['numeric string','.25',.25],['invalid string','bad',.5],['false',false,.5],['object',{},.5]];
    for(const [label,input,expected]of cases){
     const {data,edge}=splitFixture(K),before=structuredClone(data),original=K.segmentPoints(data,edge),history=historyRuntime(html,data);let result;
@@ -226,6 +233,58 @@ display.hash='native-display';displays.set(display.hash,display);lookup.set(disp
 assert.deepEqual(new Map(samplesFor(data)),samples);
 const validAlternative={...display,edgeKeys:new Map(display.edgeKeys)};
 validAlternative.hash='another-current-native-display';displays.set(validAlternative.hash,validAlternative);lookup.set(validAlternative);
+// Binary control keys remain private to the display and cell caches.
+{
+  const [key,cells]=Function(keySource+extractFunction(html,'computeFastPatchCellSigs')+
+    ';return [frameSplineSegmentKey,computeFastPatchCellSigs];')();
+  const d=structuredClone(data),e=d.segments[entries[0]],p=d.vertices[e.a],info={mode:'cad'};
+  const a='1:\uD800\u0000',b='2:\uDC00\u0000',r={edge:a},s={edge:b};
+  d.segments[a]=d.segments[b]=e;
+  const sig=(loops=[[r,s]],n=1)=>cells(d,[{loops}],new Map([[a,0],[b,1]]),[n,1])[0];
+  const base=[key(d,e,info),sig()];
+  assert.equal(p[0],0);
+  for(const x of [-0,Number.MIN_VALUE,1,1+Number.EPSILON]){
+    p[0]=x;
+    assert.notEqual(key(d,e,info),base[0]);assert.notEqual(sig(),base[1]);
+  }
+  p[0]=0;
+  assert.deepEqual([key(d,e,info),sig()],base);
+  for(const other of [sig([[s,r]]),sig([[r],[s]]),sig([[{...r,reversed:true},s]]),sig(undefined,2)])
+    assert.notEqual(other,base[1]);
+  d.vertices[e.a]=Float64Array.from(p);
+  assert.notEqual(sig(),base[1]);
+}
+// A hidden source can be sampled before its parent appears. Only live edits
+// hold an earlier edge count. A stale full-resolution row must never override it.
+{
+  const scene={meshes:[]},edge=entries[0],fp={mode:'cad',controlStamp:1,fullLod:1,
+    edgeMap:new Map([[edge,0]]),lods:new Map([[1,{edgeSubdivs:[2]}]])};
+  let editing=false;
+  const {info,sample,key,cache}=Function('scene','FrameSpline','FrameWasmCore',
+    keySource+extractFunction(html,'displayPatchInfo')+extractFunction(html,'sampledDisplaySegment')+
+    "const frameNodeByHash=nativeHash=>({nativeHash,type:'spline_patch'}),splineSampleCache=new Map();let splineSampleBytes=0,splineSampleOldest=null;return {info:displayPatchInfo,sample:sampledDisplaySegment,key:frameSplineSegmentKey,cache:splineSampleCache};")
+    (scene,{isEditing:()=>editing,patchConfig:()=>({mode:'cad'})},globalThis.frameWasm);
+  const get=()=>{const p=info('patch');return sample(data,edge,key(data,data.segments[edge],p),p);};
+  const before=get(),plan={edgeMap:fp.edgeMap};
+  scene.meshes.push({hashId:'patch',fastPatch:fp});
+  assert.ok(before.length>3);
+  assert.equal(get(),before,'Linking a child reuses the exact adaptive samples');
+  assert.equal(info('patch',true,plan).plan,plan);
+  editing=true;
+  assert.equal(get().length,3,'A held live count must not reuse the adaptive entry');
+  assert.equal(info('patch',true,plan).plan,null);
+  editing=false;
+  fp.controlStamp++;
+  assert.equal(info('patch',true,plan).plan,null);
+  const warm={...plan,controlStamp:fp.controlStamp};
+  assert.equal(info('patch',true,warm).plan,warm);
+  assert.equal(info('patch',true,{...warm,edgeMap:new Map(fp.edgeMap)}).plan,null);
+  assert.equal(get(),before);
+  // Keep the test light while simulating a run of large cache entries.
+  const fake=Array.from({length:100},(_,i)=>({i,length:512*1024}));
+  for(const token of fake)sample(data,edge,token,info('patch'));
+  assert.deepEqual([...cache.keys()],fake.slice(-7),'Eviction keeps the newest rows across repeated turnover');
+}
 const first=entries[0],saved=display.edgeKeys.get(first);display.edgeKeys.set(first,'stale');
 assert.deepEqual(new Map(samplesFor(data)),samples,'a second current native display is a valid source');
 display.edgeKeys.set(first,saved);lookup.delete(validAlternative);displays.delete('another-current-native-display');

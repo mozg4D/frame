@@ -9,6 +9,11 @@
 
 namespace frame::editor {
 
+// Stored document mode, HASH ordinal and renderer pass are distinct domains.
+uint8_t shadingHashIndex(uint8_t saved);
+uint8_t shadingSavedCode(uint8_t ordinal);
+std::string_view shadingName(uint8_t saved);
+
 // Undo consumes a transaction from its end. Recovery exchanges only the
 // prefix that actually ran and visits it in the opposite direction.
 struct ReplayOrder {
@@ -26,7 +31,7 @@ struct HistoryCut {
     HistoryAction action;
     size_t count = 0, available = 0;
 };
-HistoryCut historyCut(HistoryBranch undo, HistoryBranch redo, size_t steps,
+HistoryCut historyCut(HistoryBranch undo, HistoryBranch redo,
                       uint64_t bytes, uint64_t limit);
 
 // Published operation numbers are stable ABI values. The catalogue also
@@ -235,8 +240,9 @@ inline constexpr std::string_view batchLiteralPath[] = {"authorData.replace","re
 enum class Token : uint32_t { Command = 0, Alias = 1, Reference = 2 };
 // A result index and the ASCII root length fit in the consumed WASM token
 // header. The remaining path is resolved against each host's actual result.
-struct BatchBinding { uint16_t source, keyLength; };
+struct BatchBinding { uint32_t source, keyLength; };
 struct BatchSymbols {
+    size_t writes = 0;
     const char* validate(Token type, std::string_view text, uint32_t index, bool atomic,
                          BatchBinding* binding = nullptr);
 private:
@@ -247,7 +253,7 @@ private:
 enum class Decision : uint32_t { Invalid = 0, Next = 1, Return = 2, Commit = 3, Rollback = 4 };
 struct Receipt {
     uint32_t completed;
-    int failedIndex;
+    int64_t failedIndex;
     bool ok() const { return failedIndex < 0; }
 };
 struct CommandService {
@@ -266,7 +272,7 @@ struct CommandService {
     Receipt receipt(uint32_t ticket, bool restored = false) const;
 private:
     uint32_t serial_ = 0, owner_ = 0, count_ = 0, next_ = 0, completed_ = 0;
-    int failed_ = -1;
+    int64_t failed_ = -1;
     Decision decision_ = Decision::Invalid;
     bool atomic_ = false, keepGoing_ = false;
 };

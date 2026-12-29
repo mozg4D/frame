@@ -17,6 +17,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -134,8 +135,144 @@ Mat4d unpackMat12(const std::array<f64, 12>& p) {
 // Unified Phase 5b-2 glTF 2.0 / GLB Importer (delegates to decodeGltfWeb)
 // =============================================================================
 
-static bool importGltfBytesImpl(std::span<const u8> bytes,
-                                std::span<const GltfExternalResource> externalResources,
+// Adapt decoded glTF to the same evaluator used by the browser. Keep the
+// candidate tag and its tracks local until the complete clip is representable.
+static bool applySkeletonClip(const ParsedGltfScene& data, const GltfSkinnedMeshRef* source,
+                              std::span<const u32> welded, SceneStore& scene, EntityId owner,
+                              const CanonicalMesh* mesh, GltfSkeletonImport& req, std::string* error) {
+    using namespace morph_math;
+    const auto& sk = data.skeletonData;
+    if (req.skinIndex >= sk.skins.size() ||
+        (req.animationIndex > 0 && req.animationIndex >= sk.animations.size()))
+        return gltfError(error, "Invalid skeleton skin or animation index");
+    const auto* anim = sk.animations.empty() ? nullptr : &sk.animations[req.animationIndex];
+    const auto& skin = sk.skins[req.skinIndex];
+    SkeletonBakeInput input{};
+    input.units = sk.units;
+    input.skin = {skin.joints, skin.inverseBindMatrices};
+    input.nodes.reserve(sk.nodes.size());
+    for (const auto& n : sk.nodes)
+        input.nodes.push_back({n.parent, {n.t[0], n.t[1], n.t[2]}, n.r, {n.s[0], n.s[1], n.s[2]}, n.hasMatrix, n.matrix});
+    if (anim) {
+        input.hasAnimation = true;
+        for (const auto& s : anim->samplers) {
+            const auto mode = s.interpolation == "STEP" ? GltfSamplerInterp::Step :
+                s.interpolation == "CUBICSPLINE" ? GltfSamplerInterp::CubicSpline : GltfSamplerInterp::Linear;
+            input.animation.samplers.push_back({mode, s.comps, s.times, s.values});
+        }
+        for (const auto& c : anim->channels) {
+            if (c.path != "translation" && c.path != "rotation" && c.path != "scale") continue;
+            const auto path = c.path == "rotation" ? GltfChannelPath::Rotation :
+                              c.path == "scale" ? GltfChannelPath::Scale : GltfChannelPath::Translation;
+            input.animation.channels.push_back({c.node, c.sampler, path});
+        }
+    }
+    if (source && size_t(source->meshIndex) < data.meshes.size()) {
+        input.meshNodeIndex = source->nodeIndex;
+        const auto& src = data.meshes[source->meshIndex];
+        if (src.hasSkin) {
+            input.hasSourceSkin = true;
+            auto& out = input.sourceSkin;
+            if (welded.empty()) out = {src.positions, src.skinJoints, src.skinWeights};
+            else {
+                out.positions.reserve(welded.size()*3);
+                out.joints.reserve(welded.size()*4);
+                out.weights.reserve(welded.size()*4);
+                for (size_t i : welded) {
+                    if (i >= src.positions.size()/3 || i >= src.skinJoints.size()/4 || i >= src.skinWeights.size()/4)
+                        return gltfError(error, "Missing skin vertex after welding");
+                    out.positions.insert(out.positions.end(), &src.positions[i*3], &src.positions[i*3]+3);
+                    out.joints.insert(out.joints.end(), &src.skinJoints[i*4], &src.skinJoints[i*4]+4);
+                    out.weights.insert(out.weights.end(), &src.skinWeights[i*4], &src.skinWeights[i*4]+4);
+                }
+            }
+        }
+    }
+    MorphTag tag;
+    if (const auto* old = scene.morphTag(owner)) tag = *old;
+    const EntityId spline = scene.resolveSplineSource(owner);
+    if (spline.isValid()) {
+        const auto* sd = scene.splineData(spline);
+        if (!sd) return gltfError(error, "Missing skeleton target spline");
+        if (!tag.isSplineDomain || tag.restCage.vertices.empty()) tag.captureSplineRest(sd->cage);
+        input.isSpline = true;
+        const auto& cage = tag.restCage;
+        for (const auto& v : cage.vertices) input.targetPositions.push_back(v.pos);
+        for (size_t i = 0; i < cage.segments.size(); ++i) {
+            const auto& s = cage.segments[i];
+            input.targetSegments.push_back({s.id.empty() ? "e" + std::to_string(i) : s.id, s.a, s.b, s.ha, s.hb});
+        }
+    } else {
+        if (!mesh || scene.kinds()[scene.toDense(owner)] != EntityKind::Mesh)
+            return gltfError(error, "Skeleton requires an editable spline or mesh");
+        if (tag.isSplineDomain || tag.restPositions.empty()) tag.capturePolygonRest(*mesh);
+        if (tag.restPositions.size() != mesh->positions.size())
+            return gltfError(error, "Skeleton mesh topology does not match its rest pose");
+        for (auto v : tag.restPositions) input.targetPositions.push_back({v.x,v.y,v.z});
+    }
+    input.sampleTimes = req.times;
+    input.sampling = req.timing;
+    auto baked = bakeSkeletonPoses(input);
+    if (baked.error) return gltfError(error, baked.error);
+
+    if (req.clearExisting) tag.poses.clear();
+    req.firstPose = tag.poses.size();
+    if (baked.poses.size() > UINT32_MAX - req.firstPose)
+        return gltfError(error, "Morph pose index overflow");
+    const Guid128 guid = scene.guids()[scene.toDense(owner)];
+    if (tag.uid.empty()) tag.uid = scene.allocateFreshGuid().toHex();
+    const std::string path = "tag:" + tag.uid + ":";
+    std::string prefix = anim && !anim->name.empty() ? anim->name : "Anim";
+    std::replace(prefix.begin(), prefix.end(), ':', '_');
+    std::unordered_set<std::string> names;
+    for (const auto& pose : tag.poses) names.insert(pose.name);
+    std::vector<AnimationTrack> added;
+    added.reserve(baked.frames.size());
+    tag.poses.reserve(req.firstPose + baked.poses.size());
+    for (size_t i = 0; i < baked.poses.size(); ++i) {
+        auto& pose = tag.poses.emplace_back();
+        pose.id = scene.allocateFreshGuid().toHex();
+        const auto base = prefix + "_" + std::to_string(i);
+        pose.name = base;
+        for (size_t j = 1; !names.insert(pose.name).second; ++j) pose.name = base + "_" + std::to_string(j);
+        auto& sourcePose = baked.poses[i];
+        pose.deltas.reserve(sourcePose.points.size());
+        pose.handleDeltas.reserve(sourcePose.handles.size());
+        for (const auto& [index, delta] : sourcePose.points) pose.deltas.emplace_back(index, delta.toFloat());
+        for (auto& [key, delta] : sourcePose.handles) pose.handleDeltas.emplace_back(std::move(key), delta.toFloat());
+        if (baked.frames.empty()) continue;
+        auto& track = added.emplace_back();
+        track.targetGuid = guid;
+        track.channel = AnimChannelKind::CustomProperty;
+        track.propertyPath = path + pose.name;
+        track.keys.reserve(std::min<size_t>(5, baked.frames.size()));
+        baked.poseKeys(i, [&](size_t key) {
+            auto& k = track.keys.emplace_back();
+            k.frame = baked.frames[key]; k.value = key == i ? 100.0 : 0.0;
+            k.interp = InterpMode::Linear; k.autoTangent = false;
+        });
+        pose.weight = track.evaluate(scene.animation().timeline().currentFrame);
+    }
+    tag.mode = MorphMode::Solve;
+    tag.activePoseIndex = static_cast<u32>(req.firstPose);
+    tag.activePoseId = tag.poses[req.firstPose].id;
+    ++tag.evalRevision;
+    auto& tracks = scene.animation().tracksMut();
+    tracks.reserve(tracks.size()+added.size());
+    scene.ensureMorphTag(owner) = std::move(tag);
+    if (req.clearExisting) std::erase_if(tracks, [&](const AnimationTrack& t) {
+        return t.targetGuid == guid && (t.propertyPath.starts_with(path) || t.propertyPath.starts_with("morph."));
+    });
+    for (auto& track : added) tracks.push_back(std::move(track));
+    auto& end = scene.animation().timeline().endFrame;
+    if (!baked.frames.empty()) end = std::max(end, baked.frames.back());
+    req.frames = std::move(baked.frames);
+    req.target = owner;
+    scene.markCadDirty();
+    return true;
+}
+
+static bool importGltfDecoded(const ParsedGltfScene& parsed, GltfSkeletonImport* request,
                                 const std::string& fallbackName,
                                 SceneStore& scene,
                                 std::vector<CanonicalMesh>& meshes,
@@ -145,13 +282,7 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
                                 std::string* outError,
                                 size_t meshBase) {
     outResult = MeshImportResult{};
-    ParsedGltfScene parsed{};
-    GltfDecodeOptions opts{};
-    opts.units = 1.0; // Frame.exe internal scene units = meters (glTF native)
-    opts.allowSkeletonOnly = false;
-    opts.strictExtensions = false;
-    opts.strictValidation = false;
-    if (!decodeGltfWeb(bytes, externalResources, parsed, outError, opts)) return false;
+
 
     // Capture pre-merge state so Undo/Redo atomically reverts imported textures, materials,
     // MorphTags (incl. step 5 & step 7 skeleton baking), animation tracks, and timeline endFrame (C-28 / C25-01).
@@ -214,15 +345,11 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
     }
 
     // 3. Meshes -> CanonicalMesh (preserving welded positions, crease-split UVs, face material slots, skin & morph targets)
-    struct SkinVertWeight {
-        std::array<u16, 4> joints{0, 0, 0, 0};
-        std::array<f32, 4> weights{1, 0, 0, 0};
-    };
     struct ImportedMeshInfo {
         u32                               meshIndex = kInvalidU32;
         u32                               baseMatId = kInvalidU32;
         BoundingSphere4f                  sphere{};
-        std::vector<SkinVertWeight>       skinVerts;
+        std::vector<u32>                  skinVerts;
         std::vector<GltfWebMorphTarget>   remappedMorphTargets;
     };
     struct PositionHash {
@@ -256,7 +383,7 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
         cm.indices = gm.indices;
 
         u32 baseMat = kInvalidU32;
-        std::unordered_map<u32, u16> matToSlot;
+        MaterialSlotMap matToSlot;
         const bool useTriMats = (gm.ranges.size() > 1u);
         if (useTriMats) cm.triMaterialIds.assign(tc, 0u);
         for (const auto& r : gm.ranges) {
@@ -266,16 +393,9 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
             }
             if (baseMat == kInvalidU32 && sceneMat != kInvalidU32) baseMat = sceneMat;
             if (useTriMats && sceneMat != kInvalidU32) {
-                u16 slot = 0;
-                if (auto it = matToSlot.find(sceneMat); it != matToSlot.end()) {
-                    slot = it->second;
-                } else if (cm.materialPalette.size() < 254u) {
-                    cm.materialPalette.push_back(sceneMat);
-                    slot = static_cast<u16>(cm.materialPalette.size());
-                    matToSlot.emplace(sceneMat, slot);
-                }
+                const auto slot = cm.materialSlot(sceneMat, matToSlot);
                 const size_t endT = std::min<size_t>(tc, static_cast<size_t>(r.start) + static_cast<size_t>(r.count));
-                for (size_t t = r.start; t < endT; ++t) cm.triMaterialIds[t] = slot;
+                if (r.start < endT) cm.triMaterialIds.fill(r.start, endT - r.start, slot);
             }
         }
 
@@ -303,15 +423,11 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
 
             if (gm.hasSkin && gm.skinJoints.size() == vc * 4u && gm.skinWeights.size() == vc * 4u) {
                 auto& outSk = meshInfos[mi].skinVerts;
-                outSk.resize(cm.positions.size());
-                for (size_t k = 0; k < cm.positions.size(); ++k) {
-                    if (auto it = posHash.find(qKey(cm.positions[k])); it != posHash.end()) {
-                        const u32 sv = it->second;
-                        outSk[k].joints = {gm.skinJoints[sv * 4u], gm.skinJoints[sv * 4u + 1u],
-                                           gm.skinJoints[sv * 4u + 2u], gm.skinJoints[sv * 4u + 3u]};
-                        outSk[k].weights = {gm.skinWeights[sv * 4u], gm.skinWeights[sv * 4u + 1u],
-                                            gm.skinWeights[sv * 4u + 2u], gm.skinWeights[sv * 4u + 3u]};
-                    }
+                outSk.reserve(cm.positions.size());
+                for (const auto& v : cm.positions) {
+                    const auto it = posHash.find(qKey(v));
+                    if (it == posHash.end()) return gltfError(outError, "Missing glTF skin vertex");
+                    outSk.push_back(it->second);
                 }
             }
             if (!gm.morphTargets.empty()) {
@@ -365,9 +481,6 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
             desc.meshIndex   = info.meshIndex;
             desc.materialId  = info.baseMatId;
             desc.localSphere = info.sphere;
-            if (info.baseMatId != kInvalidU32 && info.baseMatId < scene.materials().size()) {
-                desc.colorRgba8 = scene.materials()[info.baseMatId].previewRgba8();
-            }
         }
 
         const EntityId eid = scene.createEntity(desc);
@@ -395,8 +508,7 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
     }
 
     // 6. Optional glTF Animations -> 60fps AnimationSystem
-    f64 importedAnimMaxSec = 0.0;
-    if (parsed.hasSkeletonData && !parsed.skeletonData.animations.empty()) {
+    if (!request && parsed.hasSkeletonData && !parsed.skeletonData.animations.empty()) {
         const auto& anim0 = parsed.skeletonData.animations[0];
         f64 maxFrame = 60.0;
         for (const auto& ch : anim0.channels) {
@@ -405,7 +517,6 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
             if (!sp.valid || sp.times.empty()) continue;
             auto itE = gltfNodeToEntity.find(ch.node);
             if (itE == gltfNodeToEntity.end() || !itE->second.isValid()) continue;
-            for (f64 t : sp.times) importedAnimMaxSec = std::max(importedAnimMaxSec, t);
             const EntityId teid = itE->second;
             const Guid128 tg = scene.guids()[scene.toDense(teid)];
 
@@ -451,91 +562,32 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
         scene.animation().timeline().endFrame = std::max(scene.animation().timeline().endFrame, std::ceil(maxFrame));
     }
 
-    // 7. glTF Skeletal Skins + Joint Animations -> MorphTag Pose Baking
-    if (parsed.hasSkeletonData && !parsed.skeletonData.skins.empty() && !parsed.skeletonData.skinnedMeshes.empty()) {
-        scene.evaluateHierarchy(jobs);
-        for (const auto& sm : parsed.skeletonData.skinnedMeshes) {
-            if (sm.skinIndex < 0 || static_cast<size_t>(sm.skinIndex) >= parsed.skeletonData.skins.size()) continue;
-            if (sm.meshIndex < 0 || static_cast<size_t>(sm.meshIndex) >= meshInfos.size()) continue;
-            auto itSkE = gltfNodeToEntity.find(sm.nodeIndex);
-            if (itSkE == gltfNodeToEntity.end() || !itSkE->second.isValid()) continue;
-            const auto& info = meshInfos[static_cast<size_t>(sm.meshIndex)];
-            if (info.meshIndex < meshBase || info.meshIndex - meshBase >= meshes.size()) continue;
-            const CanonicalMesh& restMesh = meshes[info.meshIndex - meshBase];
-            if (info.skinVerts.size() != restMesh.positions.size()) continue;
-
-            const auto& sk = parsed.skeletonData.skins[static_cast<size_t>(sm.skinIndex)];
-            if (sk.joints.empty()) continue;
-            std::vector<EntityId> jointEntities;
-            jointEntities.reserve(sk.joints.size());
-            for (i32 jn : sk.joints) {
-                auto itJ = gltfNodeToEntity.find(jn);
-                jointEntities.push_back(itJ != gltfNodeToEntity.end() ? itJ->second : EntityId::invalid());
-            }
-            std::vector<Mat4d> invBinds(sk.joints.size(), Mat4d::identity());
-            for (size_t j = 0; j < sk.joints.size() && j < sk.inverseBindMatrices.size(); ++j) {
-                for (int k = 0; k < 16; ++k) invBinds[j].m[k] = sk.inverseBindMatrices[j][static_cast<size_t>(k)];
-            }
-
-            const EntityId skinnedEid = itSkE->second;
-            const Guid128 skinnedGuid = scene.guids()[scene.toDense(skinnedEid)];
-            auto& mt = scene.ensureMorphTag(skinnedEid);
-            if (mt.restPositions.empty()) mt.capturePolygonRest(restMesh);
-
-            const u32 numSamples = (importedAnimMaxSec > 1e-4) ? 10u : 1u;
-            const f64 maxFr = std::max(importedAnimMaxSec * 60.0, 1.0);
-            std::vector<f64> sampleFrames;
-            for (u32 s = 0; s < numSamples; ++s) {
-                sampleFrames.push_back((numSamples == 1u) ? 0.0 : (maxFr * static_cast<f64>(s) / static_cast<f64>(numSamples - 1u)));
-            }
-
-            std::vector<u32> bakedPoseIndices;
-            for (u32 s = 0; s < numSamples; ++s) {
-                scene.animation().evaluateIntoScene(scene, sampleFrames[s]);
-                scene.evaluateHierarchy(jobs);
-                const Mat4d invMeshW = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(skinnedEid)]);
-                std::vector<Mat4d> skinMats(jointEntities.size(), Mat4d::identity());
-                for (size_t j = 0; j < jointEntities.size(); ++j) {
-                    if (jointEntities[j].isValid() && scene.isAlive(jointEntities[j])) {
-                        const Mat4d& jW = scene.worldTransforms()[scene.toDense(jointEntities[j])];
-                        skinMats[j] = Mat4d::mulAffine(invMeshW, Mat4d::mulAffine(jW, invBinds[j]));
-                    }
-                }
-                CanonicalMesh posed = restMesh;
-                for (size_t vi = 0; vi < posed.positions.size(); ++vi) {
-                    const auto& sw = info.skinVerts[vi];
-                    const f32 wSum = sw.weights[0] + sw.weights[1] + sw.weights[2] + sw.weights[3];
-                    if (wSum <= 1e-5f) continue;
-                    const Vec3d vp{restMesh.positions[vi].x, restMesh.positions[vi].y, restMesh.positions[vi].z};
-                    Vec3d acc{0.0, 0.0, 0.0};
-                    for (int k = 0; k < 4; ++k) {
-                        if (sw.weights[k] <= 1e-6f || sw.joints[k] >= skinMats.size()) continue;
-                        acc = acc + skinMats[sw.joints[k]].transformPoint(vp) * (static_cast<f64>(sw.weights[k]) / static_cast<f64>(wSum));
-                    }
-                    if (!finiteFloat(acc.x) || !finiteFloat(acc.y) || !finiteFloat(acc.z)) {
-                        return gltfError(outError, "Non-finite skinned glTF position");
-                    }
-                    posed.positions[vi] = {static_cast<f32>(acc.x), static_cast<f32>(acc.y), static_cast<f32>(acc.z)};
-                }
-                bakedPoseIndices.push_back(mt.addPoseFromPolygon(posed, "Skel_" + std::to_string(s + 1u), MorphInterp::Linear));
-            }
-            if (numSamples > 1u) {
-                for (u32 p = 0; p < bakedPoseIndices.size(); ++p) {
-                    const std::string prop = "morph." + std::to_string(bakedPoseIndices[p]);
-                    for (u32 s = 0; s < numSamples; ++s) {
-                        scene.animation().setPropertyKey(skinnedGuid, prop, sampleFrames[s], (s == p) ? 100.0 : 0.0, InterpMode::Linear);
-                    }
-                }
-                scene.animation().evaluateIntoScene(scene, merge ? mergeTimelineBefore.currentFrame : 0.0);
-            } else if (!bakedPoseIndices.empty()) {
-                mt.setPoseWeight(bakedPoseIndices[0], 100.0);
-            }
-        }
+    // 7. Standard GLB imports and explicit clip imports share the C++ skeleton evaluator.
+    const auto& sk = parsed.skeletonData;
+    for (const auto& sm : sk.skinnedMeshes) {
+        if (size_t(sm.skinIndex) >= sk.skins.size() || size_t(sm.meshIndex) >= meshInfos.size()) continue;
+        if (request && size_t(sm.skinIndex) != request->skinIndex) continue;
+        const auto entity = gltfNodeToEntity.find(sm.nodeIndex);
+        if (entity == gltfNodeToEntity.end() || !entity->second.isValid()) continue;
+        const auto& info = meshInfos[sm.meshIndex];
+        if (info.meshIndex < meshBase || info.meshIndex - meshBase >= meshes.size()) continue;
+        const auto& rest = meshes[info.meshIndex - meshBase];
+        if (!request && (info.skinVerts.empty() || sk.skins[sm.skinIndex].joints.empty())) continue;
+        GltfSkeletonImport standard;
+        standard.skinIndex = size_t(sm.skinIndex);
+        standard.timing.duration = sk.animations.empty() ? 0.0 : sk.animations[0].duration;
+        standard.timing.keyframes = standard.timing.duration > 0;
+        standard.timing.samples = standard.timing.keyframes ? 0 : 1;
+        if (!applySkeletonClip(parsed, &sm, info.skinVerts, scene, entity->second, &rest,
+                               request ? *request : standard, outError)) return false;
+        if (request) break;
+        if (!standard.timing.keyframes) scene.morphTag(entity->second)->setPoseWeight(static_cast<u32>(standard.firstPose), 100);
     }
+    if (request && !request->target.isValid()) return gltfError(outError, "No editable mesh for the selected skin");
 
     if (merge) {
         HistoryEntry mergeHist{};
-        mergeHist.label = "Import GLB";
+        mergeHist.label = request ? "Import Skeleton Morph" : "Import GLB";
         std::vector<TextureAssetRecord> addedTexRecords;
         std::vector<Guid128> addedTexUids;
         for (size_t ti = mergeTexBefore; ti < scene.textureAssets().size(); ++ti) {
@@ -626,12 +678,20 @@ static bool importGltfStaged(std::span<const u8> bytes,
                              JobSystem& jobs,
                              MeshImportResult& outResult,
                              bool merge,
-                             std::string* outError) {
+                             std::string* outError,
+                             const ParsedGltfScene* source = nullptr, GltfSkeletonImport* request = nullptr) {
     outResult = {};
     if (outError) outError->clear();
 #if defined(__cpp_exceptions)
     try {
 #endif
+        ParsedGltfScene decoded;
+        if (!source) {
+            GltfDecodeOptions opts{};
+            opts.units = 1.0;
+            if (!decodeGltfWeb(bytes, externalResources, decoded, outError, opts)) return false;
+            source = &decoded;
+        }
         SceneStore staged = scene;
         if (!merge) staged.clear();
         staged.setCanonicalMeshesRef(nullptr);
@@ -639,7 +699,7 @@ static bool importGltfStaged(std::span<const u8> bytes,
         std::vector<CanonicalMesh> importedMeshes;
         MeshImportResult importedResult;
         const size_t meshBase = merge ? meshes.size() : 0;
-        if (!importGltfBytesImpl(bytes, externalResources, fallbackName, staged, importedMeshes, jobs, importedResult, merge, outError, meshBase)) {
+        if (!importGltfDecoded(*source, request, fallbackName, staged, importedMeshes, jobs, importedResult, merge, outError, meshBase)) {
             return false;
         }
         for (const auto& mesh : importedMeshes) {
@@ -666,6 +726,23 @@ static bool importGltfStaged(std::span<const u8> bytes,
         return gltfError(outError, "glTF allocation exceeds the supported container size");
     }
 #endif
+}
+
+bool importSkeleton(const ParsedGltfScene& data, const std::string& fallbackName,
+                    SceneStore& scene, std::vector<CanonicalMesh>& meshes, JobSystem& jobs,
+                    GltfSkeletonImport& request, std::string* error) {
+    if (!request.target.isValid()) {
+        MeshImportResult result{};
+        return importGltfStaged({}, {}, fallbackName, scene, meshes, jobs, result, true, error, &data, &request);
+    }
+    if (!scene.isAlive(request.target)) return gltfError(error, "Missing skeleton target");
+    const auto mi = scene.meshIndices()[scene.toDense(request.target)];
+    const GltfSkinnedMeshRef* source = nullptr;
+    for (const auto& sm : data.skeletonData.skinnedMeshes) {
+        if (size_t(sm.skinIndex) == request.skinIndex) { source = &sm; break; }
+    }
+    return applySkeletonClip(data, source, {}, scene, request.target, mi < meshes.size() ? &meshes[mi] : nullptr,
+                             request, error);
 }
 
 bool importGlbBytes(std::span<const u8> bytes, const std::string& fallbackName,
@@ -916,7 +993,7 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
         }
 
         MeshOutDesc meshOut{};
-        const bool hasFaceMasks = (m.triMaterialIds.size() == tc && !m.materialPalette.empty());
+        const bool hasFaceMasks = !occ.overrideMeshMaterialMasks && m.triMaterialIds.size() == tc && !m.materialPalette.empty();
         if (!hasFaceMasks) {
             std::vector<u32> idx(tc * 3);
             for (size_t t = 0; t < tc; ++t) {
@@ -939,7 +1016,7 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             std::vector<i32> matOrder;
             std::unordered_map<i32, std::vector<u32>> buckets;
             for (size_t t = 0; t < tc; ++t) {
-                const u16 slot = m.triMaterialIds[t];
+                const u32 slot = m.triMaterialIds[t];
                 i32 triMat = baseMatIdx;
                 if (slot > 0u && static_cast<size_t>(slot - 1u) < m.materialPalette.size()) {
                     const u32 gMat = m.materialPalette[slot - 1u];

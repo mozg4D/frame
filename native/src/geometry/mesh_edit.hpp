@@ -288,7 +288,7 @@ std::vector<u32> selectConnectedIsland(const CanonicalMesh& mesh, const LogicalM
 // When `ownerWorld` is provided, geodesic distances are measured in world units (matching canonical HTML).
 std::vector<f32> computeSoftSelectionWeights(const LogicalMeshTopology& topo,
                                              std::span<const u32> seedLogicalVerts,
-                                             f32 radius,
+                                             f64 radius,
                                              const Mat4d* ownerWorld = nullptr);
 
 // Applies weighted affine delta per logical vertex (Soft Selection sculpting!).
@@ -524,7 +524,7 @@ struct ConnectPartInput {
 struct ConnectOutput {
     PolyEditOutput   mesh{};
     std::vector<u32> materialPalette;
-    std::vector<u16> triMaterialIds;
+    FaceMaterialSlots triMaterialIds;
     std::vector<u8>  triEdgeFlags;
     std::vector<u32> triCellIds;
     bool             hasAnyUv        = false;

@@ -19,6 +19,18 @@ export async function hashNativeStateChecks() {
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const value={name:'\ufeffРусский 😀\n\t',empty:'',surrogates:'\ud800x\udfff',nullable:null,missing:undefined,flags:[true,false],numbers:[0,-0,Math.PI,Number.MIN_VALUE,Number.MAX_SAFE_INTEGER,-Number.MAX_SAFE_INTEGER,Infinity,-Infinity,NaN],typed:new Float64Array([0,-0,1/3]),bytes:new Uint8Array([0,255,13]),nested:[{name:'\ufeffРусский 😀\n\t'}]};
 assert.deepEqual(H.values.decode(H.values.encode(value)),value);
+{
+  const depth=16384;
+  let nested=-0;
+  for(let i=0;i<depth;i++)nested=i%2?{x:nested}:[nested];
+  const bytes=FrameValue.encode(nested);
+  let item=FrameValue.decode(bytes);
+  for(let i=depth-1;i>=0;i--)item=i%2?item.x:item[0];
+  assert.ok(Object.is(item,-0));
+  assert.throws(()=>FrameValue.decode(bytes.subarray(0,-1)));
+  const loop=[];loop.push(loop);
+  assert.throws(()=>FrameValue.encode(loop),/cyclic/);
+}
 const snapshot=H.snapshot(value);assert.deepEqual(H.openSnapshot(snapshot),value);assert.equal(snapshot.byteLength,26+H.values.encode(value).byteLength);
 const ui={nodes:[{id:'n1',type:'render'}],nativeFrames:[{hash:'a'.repeat(32),matrix:[1,0,0]}],nativePivot:[0,0,0]},uiBytes=H.snapshot(ui),navigated=H.snapshot({...ui,nativeFrames:[{hash:'a'.repeat(32),matrix:[2,0,0]}]});
 assert.deepEqual(H.openSnapshot(uiBytes),ui);assert(H.sameSnapshotContent(uiBytes,navigated),'Navigation records cannot create authoring Undo entries');assert(!H.sameSnapshotContent(uiBytes,H.snapshot({...ui,nodes:[]})));
@@ -110,7 +122,7 @@ async function hashSaveStreamingChecks(){
   let clock=0,yields=0,locks=0,unlocks=0,readbacks=0;
   const scene={records:new Map(rows.map(r=>[r.id,r])),meshes:[]},context={scene,renderer:{},nodes:[],FrameHash:H,createFrameHashWriteBatch,FramePlugins:{flush:async()=>{}},FrameMorph:{flush:async()=>{}},window:{FrameSpline:{flush:async()=>{}}},animationSerial:Promise.resolve(),appearanceQueue:Promise.resolve(),selectionQueue:Promise.resolve(),editSerial:Promise.resolve(),lazyTask:null,fastPatchFullLodLocks:0,ensureFastPatchFullLOD:async()=>{},frameSyncEngineVisibility(){},frameSyncMaterials(){},checkSession(){},ensureImportedUV(){},nativeCamera:()=>new Float64Array([1,2,3]),nativePut:(map,key,unused,type,value)=>map.set(key,{id:key,type,value}),nativeRecord:(id,type,value)=>({id,type,value}),displayUnitIndex:2,rescaleUnitIndex:2,morphStates:new Map([['mesh',{base:'rest'}]]),nativeReadGPU:async(gpu,resource,count)=>{assert.equal(resource,'rest');assert.equal(count,3);readbacks++;return new Uint8Array(base.slice().buffer);},performance:{now:()=>clock+=.25},setTimeout:fn=>{yields++;queueMicrotask(fn);},nativeIOStart:()=>{locks++;return ()=>{};},nativeIOEnd:()=>unlocks++,canvas:{dataset:{}}};
   context.FrameWasmCore=core;
-  const save=Function('context','with(context){'+pack+';return '+source+';}')(context);
+  const save=Function('context','with(context){'+extractFunction(html,'ensureFullPatchSources')+';'+pack+';return '+source+';}')(context);
   return {context,save,stats:()=>({yields,locks,unlocks,readbacks})};
  }
  const ids=[id(4),id(2),id(1),id(3),id(5)];
@@ -253,7 +265,7 @@ export async function hashBestEffortChecks(){
  const FramePlugins=runtimeFunction('types','tagDefinitions',[line('  function owner(n)'),line('  function referenceField('),line('  function remapAuthoring(')].join('\n')+';return {owner,referenceField,remapAuthoring,prepareAuthoring:async()=>{}};')(types,tagDefinitions);
  const FramePluginTags={params:(s,p)=>{for(const [k,v]of Object.entries(p))if(!Object.hasOwn(s.fields,k)||typeof v!==typeof s.fields[k])throw Error('Invalid plugin tag parameter');return {...s.fields,...p};}},FramePluginRecords={restore:structuredClone,native:structuredClone};
  const validate=runtimeFunction('FramePlugins','definitions','tagDefinitions','FramePluginTags',line('function frameValidateAuthoring(')+';return frameValidateAuthoring;')(FramePlugins,definitions,tagDefinitions,FramePluginTags);
- const channels=new Map(),restore=runtimeFunction('FramePlugins','definitions','tagDefinitions','FramePluginTags','FramePluginRecords','defaults','frameRestoreChannels',line('function frameRestoreAuthoring(')+';return frameRestoreAuthoring;')(FramePlugins,definitions,tagDefinitions,FramePluginTags,FramePluginRecords,f=>Object.fromEntries(Object.entries(f).map(([k,v])=>[k,Array.isArray(v)?v[0]:v])),(rows,owners)=>{for(const owner of owners)channels.delete(owner);for(const [id,p,t]of rows){if(!channels.has(id))channels.set(id,new Map());channels.get(id).set(p,t);}});
+ const channels=new Map(),restore=runtimeFunction('FramePlugins','definitions','tagDefinitions','FramePluginTags','FramePluginRecords','defaults','frameRestoreChannels','frameCreaseAngleKey','frameDefaultCreaseAngle',line('function frameRestoreAuthoring(')+';return frameRestoreAuthoring;')(FramePlugins,definitions,tagDefinitions,FramePluginTags,FramePluginRecords,f=>Object.fromEntries(Object.entries(f).map(([k,v])=>[k,Array.isArray(v)?v[0]:v])),(rows,owners)=>{for(const owner of owners)channels.delete(owner);for(const [id,p,t]of rows){if(!channels.has(id))channels.set(id,new Map());channels.get(id).set(p,t);}},'crease angle',44);
  const author=runtimeFunction('FramePlugins','FramePluginRecords','FrameMorph','frameCurves','framePackTrack','framePolygonCreaseType','frameCreaseAngleKey','framePolygonCreaseAngle','frameDefaultCreaseAngle',line('function frameAuthoring(')+';return frameAuthoring;')(FramePlugins,FramePluginRecords,{sceneChannels:()=>channels,serializedTags:(_n,t)=>structuredClone(t)},{},t=>t,()=>false,'crease angle',()=>44,44);
  const numeric={kind:'number',dimensions:1,base:1,keys:[[0,{v:1}],[60,{v:2}]]},vector={kind:'number',dimensions:3,base:[0,0,0],keys:[[0,{v:[0,0,0]}],[60,{v:[1,2,3]}]]},metadata={version:1,plugin:{id:'absent',type:'missing_type',params:{Owner:A,Text:B,Nested:{value:[1,true,'safe']}}},tags:[{uid:D,kind:'missing_tag',params:{Text:A}}],animation:[['param:gain',numeric],['tag:'+D+':Gain',numeric],['position',vector]]};
  try{
@@ -263,6 +275,14 @@ export async function hashBestEffortChecks(){
  check('Foreign manifest ID sharing known type does not use installed parameter schema',()=>assert.doesNotThrow(()=>validate({...metadata,plugin:{id:'foreign',type:'known_type',params:{Unknown:[1,2]}}})));
  for(const tag of [null,{kind:'missing',params:[]},{kind:'missing',params:{},uid:'bad'},{kind:'../bad',params:{}}])check('Malformed tag rejects '+JSON.stringify(tag),()=>assert.throws(()=>validate({...metadata,tags:[tag]}),/tag/));
  for(const a of [null,[],{}, {...metadata,animation:null},{...metadata,pluginReferencesUnresolved:false}])check('Malformed authoring envelope rejects '+JSON.stringify(a),()=>assert.throws(()=>validate(a)));
+ check('Native Quad Patch survives reopen as a built-in generator, with its UID and target',()=>{
+   const tag={kind:'quad_patch',uid:E,params:{cells:4294967295}}, node={id:H,type:'mesh',tags:[],params:{}};
+   restore(node,validate({version:1,tags:[tag],animation:[]}));
+   assert.deepEqual(node.tags,[]);assert.deepEqual(node.quadPatch,tag);assert.equal(node.ignoredAuthoring,undefined);
+   const saved=author(node);assert.deepEqual(saved.tags,[tag]);
+   restore(node,validate(saved));assert.deepEqual(node.quadPatch,tag);assert.deepEqual(author(node).tags,[tag]);
+   restore(node,null);assert.equal(node.quadPatch,undefined);
+ });
  const n={id:'n',type:'group',tags:[],params:{}},input=validate(metadata);restore(n,input);
  check('Unavailable payload is outside active node type, params and tags',()=>{assert.equal(n.type,'group');assert.deepEqual(n.params,{});assert.deepEqual(n.tags,[]);assert.deepEqual(n.ignoredAuthoring.plugin,metadata.plugin);});
  check('Only native transform animation remains live',()=>{assert.deepEqual([...channels.get(n.id).keys()],['position']);assert.deepEqual(n.ignoredAuthoring.animation.map(r=>r[0]),['param:gain','tag:'+D+':Gain']);});
@@ -301,6 +321,14 @@ export async function hashBestEffortChecks(){
  await assert.rejects(()=>nativeBlob({parent:B}).then(decode),/hierarchy/);checks.push('Actual preflight still rejects cycles');
  await assert.rejects(()=>nativeBlob({parent:F}).then(decode),/metadata/);checks.push('Actual preflight still rejects missing parent');
  await assert.rejects(()=>nativeBlob({authoring:{...metadata,recordValues:{[F]:{type:6,value:[1]}}}}).then(decode),/Inline plugin record values/);checks.push('Inline runtime-only binary data cannot bypass typed native preflight');
+ const extensionRows=Array.from({length:257},(_,i)=>({key:(BigInt(i)+0xabc000n).toString(16).padStart(32,'0'),type:7}));
+ const extras=await Promise.all(extensionRows.map(async({key,type})=>(await codec.pack({id:codec.address(A,key),type,value:key})).blob));
+ const expanded=await nativeBlob({authoring:{...metadata,pluginRecords:extensionRows},extra:extras}).then(decode);
+ check('Plugin records use their actual HASH addresses beyond 64 entries',()=>{
+   const a=expanded.objects[0].authoring;
+   assert.deepEqual(a.pluginRecords,extensionRows);
+   for(const {key} of extensionRows)assert.equal(a.recordValues[key].value,key);
+ });
  const aliasAuthoring={...metadata,pluginRecords:[{key:codec.address(A,'all'),type:4}]};
  await assert.rejects(()=>nativeBlob({authoring:aliasAuthoring}).then(decode),/overlaps a native property/);checks.push('XOR-address alias cannot overwrite global native roots');
  const aliasField={...metadata,pluginRecords:[{key:codec.K.parent,type:4}]};
@@ -358,7 +386,7 @@ async function hashDocsLifecycleChecks(){
    putAppearance:(h,f,type,value)=>{const id=h+':'+f;c.scene.records.set(id,{type,value});c.scene.appearanceIds.add(id);c.scene.appearanceActive.add(h);c.activeMaterial=9;c.selectedMaterials=new Set([9]);if(mode==='pre')throw Error('appearance write failed');},rememberAppearance:(id,type,value)=>c.scene.records.set(id,{type,value}),
    uploadPolygonSets:()=>{c.gpuAllocations.add(owned);c.polygonResources.set('imported',{resource:owned});c.uvResources.set('imported',{resource:owned});c.uvResources.set('importUV',{resource:uv});},
    restoreStructure:async(os,sel)=>{if(mode==='rollback'&&os.length===1)throw Error('rollback structure failed');c.objects=os;c.objectSelection=sel;c.frames={camera:99};},commitObjectCopy:()=>c.metaUndo.push('commit')};
-  c.FrameSpline={request:()=>{},flush:async()=>{await Promise.resolve();if(mode==='overflow'){c.docs.update({text:'x'.repeat(c.FrameDocumentation.limit),version:c.docs.get().version});c.latestDocs=plain(c.docs.get());return;}if(mode==='stale'){c.scene={meshes:[],records:new Map([['replacement',{value:1}]])};c.renderer={replacement:true};c.polygonResources=new Map([['replacement',{resource:baseline}]]);c.uvResources=new Map();c.library='Replacement library';c.docs.reset();c.latestDocs=plain(c.docs.get());throw Error('Scene changed');}throw Error('spline flush failed');}};
+  c.FrameSpline={request:()=>{},flush:async()=>{await Promise.resolve();if(mode==='docConflict'){c.docs.update({text:'Updated',version:c.docs.get().version});c.latestDocs=plain(c.docs.get());c.FrameDocumentation.merge=()=>{throw Error('Conflict at merge')};return;}if(mode==='stale'){c.scene={meshes:[],records:new Map([['replacement',{value:1}]])};c.renderer={replacement:true};c.polygonResources=new Map([['replacement',{resource:baseline}]]);c.uvResources=new Map();c.library='Replacement library';c.docs.reset();c.latestDocs=plain(c.docs.get());throw Error('Scene changed');}throw Error('spline flush failed');}};
   c.frameWasm=frameWasm;
   c.FrameAuthorData=authorRuntime().FrameAuthorData;
   vm.createContext(c);vm.runInContext(documentation+';globalThis.FrameDocumentation=FrameDocumentation;',c);
@@ -366,12 +394,12 @@ async function hashDocsLifecycleChecks(){
   c.window.frameDocumentation={get:()=>c.docs.get(),importText:text=>c.docs.update({text,version:c.docs.get().version})};
   c.beforeDocs=plain(c.docs.get());vm.runInContext(appearance,c);return c;
  }
- for(const mode of ['pre','flush','overflow','uv'])await check(`Merge ${mode}: same-scene atomic rollback, bytes, selection, docs and owned cleanup`,async()=>{
-  const c=env(mode),original=c.scene;await assert.rejects(c.mergeFile({name:'test.hash'}),mode==='overflow'?/Invalid/:mode==='pre'?/appearance/:mode==='uv'?/UV/:/spline/);
+ for(const mode of ['pre','flush','docConflict','uv'])await check(`Merge ${mode}: same-scene atomic rollback, bytes, selection, docs and owned cleanup`,async()=>{
+  const c=env(mode),original=c.scene;await assert.rejects(c.mergeFile({name:'test.hash'}),mode==='docConflict'?/Conflict at merge/:mode==='pre'?/appearance/:mode==='uv'?/UV/:/spline/);
   assert.equal(c.scene,original);assert.deepEqual(plain(c.objects),[{hash:'original',matrix:[1],pivot:[2]}]);assert.deepEqual([...c.objectSelection],['original']);assert.deepEqual(plain(c.frames),{camera:7});assert.deepEqual(c.scene.meshes,[c.originalMesh]);
   for(const [id,r]of c.originalRecords)if(id!=='parameters')assert.equal(c.scene.records.get(id),r);
   assert.deepEqual([...c.scene.appearanceIds],['oldmat:name']);assert.deepEqual([...c.scene.appearanceActive],['oldmat']);assert.equal(c.scene.records.size,c.originalRecords.size);assert.equal(c.library,'Old from bytes');assert.equal(c.activeMaterial,4);assert.deepEqual([...c.selectedMaterials],[4,5]);assert.deepEqual(c.metaUndo,['before']);assert.deepEqual(c.metaRedo,['redo']);assert.deepEqual(plain(c.docs.get()),c.latestDocs||c.beforeDocs);assert.equal(c.nativeIOBusy,false);
-  assert.equal(c.gpuAllocations.size,1);assert.ok(c.gpuAllocations.has(c.baseline));assert.equal(c.polygonResources.get('old').resource,c.baseline);assert.equal(c.polygonResources.size,1);assert.equal(c.uvResources.size,1);assert.ok(c.events.some(x=>x.startsWith('dispose:')));assert.equal(c.events.filter(x=>x==='release:uv').length,1);if(mode==='flush'||mode==='overflow')assert.equal(c.events.filter(x=>x==='release:owned').length,1);
+  assert.equal(c.gpuAllocations.size,1);assert.ok(c.gpuAllocations.has(c.baseline));assert.equal(c.polygonResources.get('old').resource,c.baseline);assert.equal(c.polygonResources.size,1);assert.equal(c.uvResources.size,1);assert.ok(c.events.some(x=>x.startsWith('dispose:')));assert.equal(c.events.filter(x=>x==='release:uv').length,1);if(mode==='flush'||mode==='docConflict')assert.equal(c.events.filter(x=>x==='release:owned').length,1);
  });
  await check('Stale Merge never restores replacement scene, global maps, library or documentation',async()=>{const c=env('stale');await assert.rejects(c.mergeFile({name:'test.hash'}),/Scene changed/);assert.deepEqual([...c.scene.records.keys()],['replacement']);assert.equal(c.library,'Replacement library');assert.deepEqual([...c.polygonResources.keys()],['replacement']);assert.equal(c.uvResources.size,0);assert.deepEqual(plain(c.docs.get()),c.latestDocs);assert.equal(c.events.filter(x=>x==='retire-atlas').length,0);assert.ok(c.events.some(x=>x.startsWith('dispose:')));assert.ok(!c.gpuAllocations.has(c.uv));assert.ok(c.gpuAllocations.has(c.baseline));});
  await check('Rollback failure still disposes owned mesh and UV exactly once',async()=>{const c=env('rollback');await assert.rejects(c.mergeFile({name:'test.hash'}),e=>e instanceof AggregateError&&e.errors.length===2);assert.equal(c.nativeIOBusy,false);assert.ok(c.events.some(x=>x.startsWith('dispose:')));assert.equal(c.gpuAllocations.size,1);});
@@ -635,7 +663,43 @@ console.log('SHA-256 vectors, chunk boundaries, unchanged export receipts, >16 M
   })();
 }
 
+function hashValueWireChecks() {
+  const pack = FrameValue.encode, read = FrameValue.decode;
+  const checks = [];
+  function exact(value,bytes) {
+    const wire=Uint8Array.from(bytes);
+    assert.deepEqual(pack(value),wire);
+    assert.deepEqual(read(wire),value);
+  }
+  exact([0,-1,2147483647,-2147483648],[14,4,0,1,254,255,255,255,15,255,255,255,255,15]);
+  exact(Number.MAX_SAFE_INTEGER,[4,255,255,255,255,255,255,255,15]);
+  exact({x:['x','\ud800']},[10,1,7,1,120,9,2,8,0,12,1,0,216]);
+  assert.deepEqual(read(pack([1,,3])),[1,undefined,3]);
+  assert.deepEqual(read(pack([-0,0.25,1])),[-0,0.25,1]);
+  checks.push('Vector kinds, safe integers, interned strings, lone surrogates and absent array entries');
+  const arrays=[Uint8Array,Int8Array,Uint16Array,Int16Array,Uint32Array,Int32Array,Float32Array,Float64Array,Uint8ClampedArray];
+  for(const [kind,ArrayType] of arrays.entries()){
+    const source=new ArrayType([1,2,3]);
+    const record=pack(source);
+    assert.deepEqual([...record.subarray(0,3)],[11,kind,source.byteLength]);
+    const larger=Buffer.alloc(record.byteLength+2,255);
+    larger.set(record,1);
+    const target=read(larger.subarray(1,-1));
+    larger.fill(0);
+    assert.deepEqual(target,source);
+    checks.push('Exact subview and independent typed payload '+ArrayType.name);
+  }
+  for(const bytes of [[4,128,0],[5,128,128,128,128,128,128,128,16],
+      [11,9,0],[11,6,1,0],[8,0],[10,1,1,0,0],[14,1,128,128,128,128,16],
+      [9,2,9,2,0,0],[10,2,7,1,97,0,8,0,1],[12,2,0,0],[7,1,192],[13,1,1],[0,0]]){
+    assert.throws(()=>read(Uint8Array.from(bytes)));
+    checks.push('Reject invalid packet '+bytes.join(','));
+  }
+  return {pass:true,checks};
+}
+
 export const hashCpuStages = [
+  {id: "hashValueWire", run: hashValueWireChecks},
   {id: "hashNativeState", run: hashNativeStateChecks},
   {id: "hashBulkReader", run: hashBulkReaderChecks},
   {id: "hashBinaryContract", run: hashBinaryContractChecks},

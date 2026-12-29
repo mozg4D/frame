@@ -45,6 +45,7 @@ inline u64 splitmix64(u64 x) {
     return x ^ (x >> 31);
 }
 
+template<bool Values = true>
 class FlatMapU64ToU64 {
 public:
     explicit FlatMapU64ToU64(size_t expected = 16) {
@@ -52,7 +53,7 @@ public:
         const size_t target = std::max<size_t>(16, expected * 2);
         while (cap < target) cap <<= 1;
         keys_.assign(cap, kEmpty_);
-        values_.assign(cap, 0u);
+        if constexpr (Values) values_.assign(cap, 0u);
         mask_ = cap - 1u;
     }
 
@@ -70,12 +71,12 @@ public:
         while (true) {
             if (keys_[idx] == kEmpty_) {
                 keys_[idx] = key;
-                values_[idx] = value;
+                if constexpr (Values) values_[idx] = value;
                 ++size_;
                 return true;
             }
             if (keys_[idx] == key) {
-                if (overwrite) values_[idx] = value;
+                if constexpr (Values) if (overwrite) values_[idx] = value;
                 return false;
             }
             idx = (idx + 1u) & mask_;
@@ -92,7 +93,7 @@ public:
             const u64 k = keys_[idx];
             if (k == kEmpty_) return false;
             if (k == key) {
-                if (outVal) *outVal = values_[idx];
+                if constexpr (Values) if (outVal) *outVal = values_[idx];
                 return true;
             }
             idx = (idx + 1u) & mask_;
@@ -104,12 +105,12 @@ private:
         std::vector<u64> oldKeys = std::move(keys_);
         std::vector<u64> oldVals = std::move(values_);
         keys_.assign(newCap, kEmpty_);
-        values_.assign(newCap, 0u);
+        if constexpr (Values) values_.assign(newCap, 0u);
         mask_ = newCap - 1u;
         size_ = 0u;
         for (size_t i = 0; i < oldKeys.size(); ++i) {
             if (oldKeys[i] != kEmpty_) {
-                insert(oldKeys[i], oldVals[i], false);
+                insert(oldKeys[i], Values ? oldVals[i] : 0u, false);
             }
         }
     }
@@ -290,45 +291,46 @@ static f64 edgeAngle(const FastPatchCageInput& cage, const FastPatchEdgeInput& e
     return e.hasApproxAngle && e.approxAngle != 0.0 ? e.approxAngle : cage.approxAngle;
 }
 
-void cadEdgeKnots(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<f64>& outT) {
+static std::span<const f64> cadEdgeKnots(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<f64>& outT) {
     const auto& e = cage.edges[eid];
-    cadEdgeKnots(cage.vertices[e.a], cage.vertices[e.b], e.ha, e.hb, edgeAngle(cage, e), count, outT);
+    return cadEdgeKnots(cage.vertices[e.a], cage.vertices[e.b], e.ha, e.hb, edgeAngle(cage, e), count, outT);
 }
 
-void cadEdgeKnots(Vec3d pa, Vec3d pb, Vec3d ha, Vec3d hb, f64 rawAngle, u32 count, std::vector<f64>& outT) {
-    outT.clear();
+std::span<const f64> cadEdgeKnots(Vec3d pa, Vec3d pb, Vec3d ha, Vec3d hb, f64 rawAngle, u32 count, std::vector<f64>& scratch) {
+    scratch.clear();
     std::vector<spline_sampling::AdaptiveBreak> breaks;
-    if (spline_sampling::isStraightCubic(pa, pb, ha, hb)) {
-        breaks.push_back({0.0, 0u});
-        breaks.push_back({1.0, 0u});
-    } else {
+    if (count != 1 && !spline_sampling::isStraightCubic(pa, pb, ha, hb)) {
         const f64 angle = std::max(1.0, jsRoundPos(rawAngle != 0.0 ? rawAngle : 10.0));
         const Vec3d d = vsub(pb, pa);
         const Vec3d rel[4] = {{0.0, 0.0, 0.0}, ha, vadd(d, hb), d};
         spline_sampling::adaptiveCubicBreaks(rel, angle, breaks);
-        if (breaks.size() < 2) {
-            breaks.clear();
-            breaks.push_back({0.0, 0u});
-            breaks.push_back({1.0, 0u});
-        }
+    }
+    if (breaks.size() < 2) {
+        static constexpr f64 endpoints[] = {0.0, 1.0};
+        if (count <= 1) return endpoints;
+        scratch.reserve(static_cast<size_t>(count) + 1);
+        for (u32 k = 0; k < count; ++k) scratch.push_back(static_cast<f64>(k) / count);
+        scratch.push_back(1.0);
+        return scratch;
     }
 
     const size_t last = breaks.size() - 1;
     if (count == 0u || count == last) {
-        outT.reserve(breaks.size());
-        for (const auto& b : breaks) outT.push_back(b.t);
-        return;
+        scratch.reserve(breaks.size());
+        for (const auto& b : breaks) scratch.push_back(b.t);
+        return scratch;
     }
 
-    outT.reserve(static_cast<size_t>(count) + 1u);
-    outT.push_back(breaks[0].t);
+    scratch.reserve(static_cast<size_t>(count) + 1u);
+    scratch.push_back(breaks[0].t);
     for (u32 k = 1; k < count; ++k) {
         const f64 at = static_cast<f64>(k) * static_cast<f64>(last) / static_cast<f64>(count);
         const size_t j = std::min(last - 1, static_cast<size_t>(std::floor(at)));
         const f64 frac = at - static_cast<f64>(j);
-        outT.push_back(breaks[j].t + (breaks[j + 1].t - breaks[j].t) * frac);
+        scratch.push_back(breaks[j].t + (breaks[j + 1].t - breaks[j].t) * frac);
     }
-    outT.push_back(breaks[last].t);
+    scratch.push_back(breaks[last].t);
+    return scratch;
 }
 
 void cadEdgeSamples(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<EdgeArcSample>& out) {
@@ -336,15 +338,27 @@ void cadEdgeSamples(const FastPatchCageInput& cage, u32 eid, u32 count, std::vec
     cadEdgeSamples(cage.vertices[e.a], cage.vertices[e.b], e.ha, e.hb, edgeAngle(cage, e), count, out);
 }
 
-void cadEdgeSamples(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle, u32 count, std::vector<EdgeArcSample>& out) {
+CadEdgeSampler::CadEdgeSampler(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb)
+    : cp{a, vadd(a, ha), vadd(b, hb), b} {}
+
+EdgeArcSample CadEdgeSampler::sample(f64 t, bool planarRing) const {
+    // Preserve endpoint-relative evaluation on the displayed planar Extrude rings.
+    const Vec3d p = planarRing ? bezEval(cp[0], cp[1], cp[2], cp[3], t) : spline_sampling::cubicPoint(cp, t);
+    return {t, t, p, spline_sampling::cubicDerivative(cp, t)};
+}
+
+static void sampleCadKnots(const CadEdgeSampler& curve, std::span<const f64> interior, std::vector<EdgeArcSample>& out) {
     out.clear();
-    const Vec3d cp[4] = {a, vadd(a, ha), vadd(b, hb), b};
-    std::vector<f64> knots;
-    cadEdgeKnots(a, b, ha, hb, angle, count, knots);
-    out.reserve(knots.size());
-    for (f64 t : knots) {
-        out.push_back({t, t, spline_sampling::cubicPoint(cp, t), spline_sampling::cubicDerivative(cp, t)});
-    }
+    out.reserve(interior.size() + 2);
+    out.push_back(curve.sample(0.0));
+    for (f64 t : interior) out.push_back(curve.sample(t));
+    out.push_back(curve.sample(1.0));
+}
+
+void cadEdgeSamples(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle, u32 count, std::vector<EdgeArcSample>& out) {
+    std::vector<f64> scratch;
+    const auto knots = cadEdgeKnots(a, b, ha, hb, angle, count, scratch);
+    sampleCadKnots({a, b, ha, hb}, knots.subspan(1, knots.size() - 2), out);
 }
 
 void organicEdgeSamples(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const Vec3d& hb, u32 n, std::vector<EdgeArcSample>& out) {
@@ -639,8 +653,8 @@ u32 quadTwistMin(const FastPatchCageInput& cage, const std::vector<FastPatchLoop
         const auto& e = cage.edges[loop[k].edge];
         P[k] = cage.vertices[loop[k].reversed ? e.b : e.a];
     }
-    std::vector<Vec3d> norms;
-    norms.reserve(4);
+    std::array<Vec3d, 4> norms;
+    size_t normCount = 0;
     for (size_t k = 0; k < 4; ++k) {
         const Vec3d& c = P[k];
         const Vec3d& a = P[(k + 1) % 4];
@@ -649,12 +663,12 @@ u32 quadTwistMin(const FastPatchCageInput& cage, const std::vector<FastPatchLoop
         const f64 vx = b.x - c.x, vy = b.y - c.y, vz = b.z - c.z;
         const f64 nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
         const f64 l = vhypot(nx, ny, nz);
-        if (l > 1e-12) norms.push_back({nx / l, ny / l, nz / l});
+        if (l > 1e-12) norms[normCount++] = {nx / l, ny / l, nz / l};
     }
     constexpr f64 kRadToDeg = 180.0 / 3.14159265358979323846;
     f64 maxAng = 0.0;
-    for (size_t i = 0; i < norms.size(); ++i) {
-        for (size_t j = i + 1; j < norms.size(); ++j) {
+    for (size_t i = 0; i < normCount; ++i) {
+        for (size_t j = i + 1; j < normCount; ++j) {
             const f64 dp = std::max(-1.0, std::min(1.0, vdot(norms[i], norms[j])));
             const f64 ang = std::acos(dp) * kRadToDeg;
             if (ang > maxAng) maxAng = ang;
@@ -1914,8 +1928,8 @@ FastPatchWirePackResult packFastPatchWire(const u32* indicesPtr,
         cageMap.insert(k, ref, true);
     }
 
-    const size_t estEdges = std::max<size_t>(16u, static_cast<size_t>(triCount) * 2u);
-    FlatMapU64ToU64 edgeMap(estEdges);
+    const size_t estEdges = (size_t(triCount) * 3 + cagePairCount + 1) / 2;
+    FlatMapU64ToU64<false> edgeMap(estEdges);
     out.lines.reserve(estEdges * 2u);
     out.triWireFlags.resize(triCount, 0u);
 
@@ -1986,7 +2000,8 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                                const u32* edgeVertOffset,
                                const FastPatchReuseInput* reuse,
                                std::vector<u32>& outPairs,
-                               std::string* outError) {
+                               std::string* outError,
+                               std::span<const f64> interior) {
     outPairs.clear();
     if (!edgeSubdivs || !edgeEndpoints || !edgeVertOffset) {
         if (outError) *outError = "Missing edge buffers for hard edge computation";
@@ -2179,7 +2194,7 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
         return vunit(vsub(cage.vertices[forward ? side.b : side.a], cage.vertices[vertId]), outT);
     };
 
-    std::vector<f64> knots;
+    std::vector<f64> fallbackKnots;
     for (u32 segId : ownerOrder) {
         const auto& owners = ownersMap[segId];
         if (owners.size() != 2 || owners[0].fi == owners[1].fi) continue;
@@ -2405,8 +2420,13 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
 
         const TransverseFn fn0 = mkTransverse(owners[0]);
         const TransverseFn fn1 = mkTransverse(owners[1]);
-        if (n > 1u) cadEdgeKnots(cage, segId, n, knots);
-        else knots.clear();
+        // Use the same exact row for positions and creases. Standalone or
+        // partial crease queries may have no parameter table.
+        const size_t base = edgeVertOffset[segId] - cage.vertices.size();
+        const bool packed = n > 1 && base < interior.size() && n - 1 <= interior.size() - base;
+        std::span<const f64> knots;
+        if (!packed && n > 1u) knots = cadEdgeKnots(cage, segId, n, fallbackKnots);
+        const auto knot = [&](u32 j) { return packed ? interior[base + j - 1] : knots[j]; };
 
         auto arcAt = [&](f64 t) -> f64 {
             const f64 z = (canonFlip ? 1.0 - t : t) * static_cast<f64>(kFastRmfSteps);
@@ -2419,8 +2439,8 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
 
         constexpr f64 kProbes[3] = {0.25, 0.5, 0.75};
         for (u32 j = 0; j < n; ++j) {
-            const f64 startArc = j ? arcAt(knots[j]) : 0.0;
-            const f64 endArc = (j + 1u < n) ? arcAt(knots[j + 1u]) : 1.0;
+            const f64 startArc = j ? arcAt(knot(j)) : 0.0;
+            const f64 endArc = (j + 1u < n) ? arcAt(knot(j + 1u)) : 1.0;
             bool hard = false;
             if (fn0.kind == TransverseFn::Kind::None || fn1.kind == TransverseFn::Kind::None) {
                 hard = true;
@@ -2457,35 +2477,62 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
     return true;
 }
 
+static u8 subdivisionCellCode(const FastPatchCageInput& cage, const FastPatchCellInput& fill, bool flat) {
+    if (flat) return 255u;
+    if (fill.loops.size() == 1 && fill.loops[0].size() == 4)
+        return static_cast<u8>(quadTwistMin(cage, fill.loops[0], 0u));
+    return 0u;
+}
+
+// Both the compiled plan and a warm key can carry an optional 8 MiB knot
+// cache. Larger plans still evaluate at the requested resolution, edge by edge.
+static constexpr size_t kCachedKnots = 8u * 1024u * 1024u / sizeof(f64);
+
 bool computeFastPatchSubdivKeyData(const FastPatchCageInput& cage,
                                    bool hasPatchUv,
                                    FastPatchSubdivKeyData& outData,
-                                   std::string* outError) {
+                                   std::string* outError,
+                                   const FastPatchReuseInput* prior) {
     outData = {};
     const size_t Ecage = cage.edges.size();
+    bool warm = prior && prior->oldKnotCount && prior->oldKnotCount <= kCachedKnots &&
+                prior->oldEdgeSubdivs.size() == Ecage && prior->oldEdgeVertOffset.size() == Ecage;
+    auto& parameters = outData.parameters;
+    if (warm) parameters.reserve(prior->oldKnotCount);
     outData.edgeSubdivs.resize(Ecage);
-    std::vector<f64> knots;
+    std::vector<f64> scratch;
     for (size_t i = 0; i < Ecage; ++i) {
         if (cage.edges[i].a >= cage.vertices.size() || cage.edges[i].b >= cage.vertices.size()) {
             if (outError) *outError = "Edge endpoint vertex index out of bounds";
             return false;
         }
-        cadEdgeKnots(cage, static_cast<u32>(i), 0u, knots);
+        const auto knots = cadEdgeKnots(cage, static_cast<u32>(i), 0u, scratch);
         outData.edgeSubdivs[i] = static_cast<u32>(std::max<size_t>(1, knots.size() - 1));
+        if (warm) {
+            warm = prior->oldEdgeSubdivs[i] == outData.edgeSubdivs[i] &&
+                   prior->oldEdgeVertOffset[i] == cage.vertices.size() + parameters.size() &&
+                   knots.size() - 2 <= prior->oldKnotCount - parameters.size();
+            if (warm && knots.size() > 2) parameters.insert(parameters.end(), knots.begin() + 1, knots.end() - 1);
+        }
     }
     outData.cellCodes.resize(cage.fills.size(), 0u);
     for (size_t i = 0; i < cage.fills.size(); ++i) {
         const auto& fill = cage.fills[i];
-        if (fill.loops.empty()) continue;
-        if (useFlatCap(cage, fill, 0u, hasPatchUv, outData.edgeSubdivs.data(), Ecage)) {
-            outData.cellCodes[i] = 255u;
-        } else if (fill.loops.size() == 1 && fill.loops[0].size() == 4) {
-            outData.cellCodes[i] = static_cast<u8>(quadTwistMin(cage, fill.loops[0], 0u));
-        } else {
-            outData.cellCodes[i] = 0u;
-        }
+        if (fill.loops.empty()) { warm = false; continue; }
+        outData.cellCodes[i] = subdivisionCellCode(cage, fill,
+            useFlatCap(cage, fill, 0u, hasPatchUv, outData.edgeSubdivs.data(), Ecage));
     }
-    return true;
+    if (!warm || parameters.size() != prior->oldKnotCount) {
+        parameters.clear();
+        return true;
+    }
+    std::vector<u32> endpoints(2 * Ecage);
+    for (size_t i = 0; i < Ecage; ++i) {
+        endpoints[2*i] = cage.edges[i].a;
+        endpoints[2*i+1] = cage.edges[i].b;
+    }
+    return computeFastPatchHardEdges(cage, outData.edgeSubdivs.data(), static_cast<u32>(Ecage),
+        endpoints.data(), prior->oldEdgeVertOffset.data(), nullptr, outData.patchHardEdges, outError, parameters);
 }
 
 std::vector<u32> earcut2D(const std::vector<f64>& coords, const std::vector<u32>& holeIndices) {
@@ -2566,12 +2613,24 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
 
     const FastPatchMode mode = options.mode;
     const bool angular = (mode == FastPatchMode::Cad);
-    const u32 rawSubdiv = std::min(kFastPatchMaxSubdiv, options.subdiv);
+    const u32 rawSubdiv = angular || options.subdiv ? options.subdiv : 6u;
     const f64 lodScale = options.lodScale > 0.0 ? options.lodScale : 1.0;
-    const u32 effOrgSubdiv = angular ? 0u : patch_lod::organic(rawSubdiv, Fcage, lodScale);
+    const u32 effOrgSubdiv = angular ? 0u : patch_lod::organic(rawSubdiv, lodScale);
+    if (!angular) {
+        auto limits = patch_lod::resources();
+        if (options.availableHeap) limits.host = options.availableHeap;
+        // A five-sided cell uses five half-width grids.
+        const size_t pentagons = std::count_if(cage.fills.begin(), cage.fills.end(),
+            [](const auto& fill) { return fill.loops[0].size() == 5; });
+        if (!patch_lod::organicFits(rawSubdiv, Fcage + (pentagons + 3) / 4, Ecage, Vcage,
+                                    options.hasPatchUv, limits, options.computeWirePack)) {
+            if (outError) *outError = "Organic subdivision exceeds index or memory capacity";
+            return false;
+        }
+    }
 
     const FastPatchReuseInput* reuse = options.reuse;
-    const bool hasReuseParams = reuse && !reuse->oldParameters.empty() &&
+    const bool hasReuseParams = angular && reuse && !reuse->oldParameters.empty() &&
                                 reuse->oldEdgeSubdivs.size() == Ecage &&
                                 reuse->oldEdgeVertOffset.size() == Ecage;
     std::unordered_set<u32> dirtyEdges;
@@ -2580,7 +2639,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         for (size_t eid = 0; eid < Ecage; ++eid) {
             if (dirtyEdges.contains(static_cast<u32>(eid))) continue;
             const u32 oldN = reuse->oldEdgeSubdivs[eid];
-            if (oldN < 1u || oldN > kFastPatchMaxSubdiv) {
+            if (oldN < 1u) {
                 if (outError) *outError = "Invalid FastPatch reuse edge subdivision";
                 return false;
             }
@@ -2607,41 +2666,46 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         }
     }
 
-    std::vector<std::vector<f64>> angularKnots(angular ? Ecage : 0);
+    // One dense table feeds tessellation, exact crease tests and optional
+    // reuse. Endpoints need no storage, including on straight segments.
+    std::vector<f64> parameters, scratch;
     std::vector<u32> edgeEndpoints(Ecage * 2);
     std::vector<u32> edgeSubdivs(Ecage);
     std::vector<u32> edgeVertOffset(Ecage);
-
-    for (size_t i = 0; i < Ecage; ++i) {
-        edgeEndpoints[i * 2] = cage.edges[i].a;
-        edgeEndpoints[i * 2 + 1] = cage.edges[i].b;
-        if (hasReuseParams && !dirtyEdges.contains(static_cast<u32>(i))) {
-            edgeSubdivs[i] = reuse->oldEdgeSubdivs[i];
-        } else if (angular) {
-            cadEdgeKnots(cage, static_cast<u32>(i), 0u, angularKnots[i]);
-            edgeSubdivs[i] = static_cast<u32>(std::max<size_t>(1, angularKnots[i].size() - 1));
-        } else {
-            edgeSubdivs[i] = effOrgSubdiv;
-        }
-    }
-
     u32 boundaryVertCount = static_cast<u32>(Vcage);
     u32 maxEdgeSubdiv = 1u;
     for (size_t i = 0; i < Ecage; ++i) {
-        const u32 n = edgeSubdivs[i];
-        if (n > maxEdgeSubdiv) maxEdgeSubdiv = n;
+        edgeEndpoints[i * 2] = cage.edges[i].a;
+        edgeEndpoints[i * 2 + 1] = cage.edges[i].b;
+        std::span<const f64> interior;
+        u32 n = effOrgSubdiv;
+        if (hasReuseParams && !dirtyEdges.contains(static_cast<u32>(i))) {
+            n = reuse->oldEdgeSubdivs[i];
+            if (n > 1u) interior = std::span{reuse->oldParameters}.subspan(reuse->oldEdgeVertOffset[i] - Vcage, n - 1);
+        } else if (angular) {
+            const auto knots = cadEdgeKnots(cage, static_cast<u32>(i), 0u, scratch);
+            n = static_cast<u32>(knots.size() - 1);
+            interior = knots.subspan(1, n - 1);
+        }
+        if (!n || n - 1u > UINT32_MAX - boundaryVertCount) {
+            if (outError) *outError = "FastPatch boundary index overflow";
+            return false;
+        }
+        if (interior.size() > parameters.max_size() - parameters.size()) {
+            if (outError) *outError = "FastPatch parameter table exceeds addressable memory";
+            return false;
+        }
+        if (!interior.empty()) parameters.insert(parameters.end(), interior.begin(), interior.end());
+        edgeSubdivs[i] = n;
+        maxEdgeSubdiv = std::max(maxEdgeSubdiv, n);
         edgeVertOffset[i] = boundaryVertCount;
-        boundaryVertCount += (n > 0u ? n - 1u : 0u);
+        boundaryVertCount += n - 1;
     }
 
-    const u32 knotCount = angular ? (boundaryVertCount - static_cast<u32>(Vcage)) : 0u;
+    const u32 knotCount = static_cast<u32>(parameters.size());
     std::vector<u32> knotTBits(knotCount, 0u);
     std::vector<u32> knotEdge(knotCount, 0u);
     std::vector<f64> fractions(knotCount, 0.0);
-    std::vector<f64> parameters;
-    if (options.cacheParameters && knotCount > 0u && knotCount <= 1048576u) {
-        parameters.resize(knotCount, 0.0);
-    }
 
     if (options.computeBoundaryPositions) {
         out.boundaryPositions.resize(boundaryVertCount);
@@ -2658,15 +2722,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
             Vec3d last = cp[0];
             f64 len = 0.0;
             for (u32 j = 1; j <= n; ++j) {
-                f64 t = 1.0;
-                if (j < n) {
-                    if (!angularKnots[eid].empty()) {
-                        t = angularKnots[eid][j];
-                    } else {
-                        t = reuse->oldParameters[reuse->oldEdgeVertOffset[eid] - Vcage + j - 1];
-                    }
-                    if (!parameters.empty()) parameters[base + j - 1] = t;
-                }
+                const f64 t = j < n ? parameters[base + j - 1] : 1.0;
                 const Vec3d p = (j == n) ? cp[3] : spline_sampling::cubicPoint(cp, t);
                 len += vlen(vsub(p, last));
                 last = p;
@@ -2713,9 +2769,13 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         return edgeVertOffset[eid] + (idx - 1u);
     };
 
-    size_t totalCageSubEdges = 0;
-    for (size_t eid = 0; eid < Ecage; ++eid) totalCageSubEdges += edgeSubdivs[eid];
-    FlatMapU64ToU64 cageSubEdgeSet(totalCageSubEdges);
+    const u64 totalCageSubEdges64 = u64(boundaryVertCount) - Vcage + Ecage;
+    if (totalCageSubEdges64 > std::min<u64>(UINT32_MAX / 3, SIZE_MAX / 32)) {
+        if (outError) *outError = "FastPatch cage edge index overflow";
+        return false;
+    }
+    const size_t totalCageSubEdges = static_cast<size_t>(totalCageSubEdges64);
+    FlatMapU64ToU64<false> cageSubEdgeSet(totalCageSubEdges);
     std::vector<u32> cageEdgePairs;
     std::vector<u32> cageEdgeRefs;
     cageEdgePairs.reserve(totalCageSubEdges * 2);
@@ -2752,6 +2812,14 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     std::vector<u32> virtualEdgeEndpoints;
 
     const bool hasUV = options.hasPatchUv;
+    if (!angular && effOrgSubdiv > 1 && std::all_of(cage.fills.begin(), cage.fills.end(),
+            [](const auto& f) { return f.loops.size() == 1 && f.loops[0].size() == 4; })) {
+        const size_t n = effOrgSubdiv, words = Fcage * n * n * 6;
+        aliasTasksList.reserve(Fcage * (n + 1) * (n + 1) * 4);
+        indicesList.reserve(words);
+        renderIndicesList.reserve(words);
+        if (hasUV) uvList.reserve(2 * words);
+    }
     std::unordered_map<std::string, size_t> uvKeyMap;
     if (hasUV) {
         for (size_t i = 0; i < options.patchUvByKey.size(); ++i) {
@@ -2877,10 +2945,12 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         if (it != sampleCache.end()) return it->second;
         std::vector<EdgeArcSample> samps;
         const u32 n = edgeSubdivs[eid];
+        const auto& e = cage.edges[eid];
         if (mode == FastPatchMode::Cad) {
-            cadEdgeSamples(cage, eid, n, samps);
+            const size_t base = edgeVertOffset[eid] - Vcage;
+            sampleCadKnots({cage.vertices[e.a], cage.vertices[e.b], e.ha, e.hb},
+                           std::span{parameters}.subspan(base, n - 1), samps);
         } else {
-            const auto& e = cage.edges[eid];
             organicEdgeSamples(cage.vertices[e.a], cage.vertices[e.b], e.ha, e.hb, n, samps);
         }
         return sampleCache.emplace(eid, std::move(samps)).first->second;
@@ -3022,12 +3092,17 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
             };
             const bool ruledCell = ((n1 == 1u && n3 == 1u) != (n0 == 1u && n2 == 1u));
             u32 rawTwistMin = 1u;
-            if (!angular && !ruledCell) rawTwistMin = 1u;
-            else if (mode == FastPatchMode::Cad && !ruledCell) {
-                std::vector<FastPatchLoopRef> qRefs;
-                qRefs.reserve(4);
-                for (size_t k = 0; k < 4; ++k) qRefs.push_back(gList[k].refs[0]);
-                rawTwistMin = quadTwistMin(cage, qRefs, 0u);
+            if (angular && !ruledCell) {
+                if (rawLoop.size() == 4) {
+                    // A flat cap may have fallen back to a curved quad.
+                    rawTwistMin = out.cellCodes.empty() || out.cellCodes[fi] == 255u
+                        ? quadTwistMin(cage, rawLoop, 0u) : out.cellCodes[fi];
+                } else {
+                    std::vector<FastPatchLoopRef> qRefs;
+                    qRefs.reserve(4);
+                    for (size_t k = 0; k < 4; ++k) qRefs.push_back(gList[k].refs[0]);
+                    rawTwistMin = quadTwistMin(cage, qRefs, 0u);
+                }
             }
             const u32 twistMin = (lodScale < 1.0 && rawTwistMin > 1u)
                                      ? std::max(1u, jsRoundPosU32(static_cast<f64>(rawTwistMin) * lodScale))
@@ -3753,12 +3828,15 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         bool flip = false;
     };
     std::vector<DeferredCap> deferredFlatCaps;
+    if (angular && options.captureSubdivKey) out.cellCodes.resize(Fcage);
     for (size_t fi = 0; fi < Fcage; ++fi) {
         const auto& fill = cage.fills[fi];
         const auto& loop = fill.loops[0];
         const size_t sides = loop.size();
         const bool flip = flips[fi] != 0u;
-        if (!useFlatCap(cage, fill, angular ? 0u : effOrgSubdiv, hasUV, edgeSubdivs.data(), Ecage) && fill.loops.size() == 1) {
+        const bool flat = useFlatCap(cage, fill, angular ? 0u : effOrgSubdiv, hasUV, edgeSubdivs.data(), Ecage);
+        if (!out.cellCodes.empty()) out.cellCodes[fi] = subdivisionCellCode(cage, fill, flat);
+        if (!flat && fill.loops.size() == 1) {
             std::vector<CollapsedGroup> groups;
             const bool shouldCollapse = (mode == FastPatchMode::Cad && fill.grid == FastPatchGridKind::None && (sides > 5 || !cellIsPlanar(cage, fill)));
             const std::vector<CollapsedGroup>* gPtr = nullptr;
@@ -3995,7 +4073,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
             const FastPatchReuseInput* hardReuse = (virtualEdgeEndpoints.empty() && deferredFlatCaps.empty()) ? reuse : nullptr;
             if (!computeFastPatchHardEdges(cage, edgeSubdivs.data(), static_cast<u32>(Ecage),
                                            edgeEndpoints.data(), edgeVertOffset.data(), hardReuse,
-                                           patchHardEdges, outError)) {
+                                           patchHardEdges, outError, parameters)) {
                 return false;
             }
         }
@@ -4034,10 +4112,9 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     }
 
     const size_t tailWords = knotCount > 0u ? 4u * ((2u * Ecage + knotCount + 3u) / 4u) : 0u;
-    std::vector<u32> aliasTasks(aliasTasksList.size() + tailWords, 0u);
-    if (!aliasTasksList.empty()) {
-        std::memcpy(aliasTasks.data(), aliasTasksList.data(), aliasTasksList.size() * sizeof(u32));
-    }
+    const size_t taskWords = aliasTasksList.size();
+    std::vector<u32> aliasTasks = std::move(aliasTasksList);
+    aliasTasks.resize(taskWords + tailWords, 0u);
     if (knotCount > 0u) {
         const u32 start = aliasCount * 4u + static_cast<u32>(Ecage) * 2u;
         for (size_t i = 0; i < Ecage; ++i) {
@@ -4045,7 +4122,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
             aliasTasks[4u * aliasCount + 2u * i + 1u] = edgeSubdivs[i];
         }
         if (options.rewriteBoundaryKnotTasks) {
-            for (size_t j = 0; j < aliasTasksList.size(); j += 4) {
+            for (size_t j = 0; j < taskWords; j += 4) {
                 const u32 v = aliasTasks[j + 1];
                 if ((aliasTasks[j] & 0x80000000u) == 0u || v < Vcage || v >= boundaryVertCount) continue;
                 const u32 k = v - static_cast<u32>(Vcage);
@@ -4056,7 +4133,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         std::memcpy(aliasTasks.data() + start, knotTBits.data(), knotCount * sizeof(u32));
     }
 
-    std::vector<u32> allEdgeEndpoints = edgeEndpoints;
+    std::vector<u32> allEdgeEndpoints = std::move(edgeEndpoints);
     if (!virtualEdgeEndpoints.empty()) {
         allEdgeEndpoints.insert(allEdgeEndpoints.end(), virtualEdgeEndpoints.begin(), virtualEdgeEndpoints.end());
     }
@@ -4086,7 +4163,10 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     out.cellDefs = std::move(cellDefsList);
     out.cellToFill = std::move(cellToFill);
     out.aliasTasks = std::move(aliasTasks);
-    out.parameters = std::move(parameters);
+    if (options.cacheParameters && knotCount <= kCachedKnots) {
+        if (parameters.capacity() > kCachedKnots) parameters.shrink_to_fit();
+        out.parameters = std::move(parameters);
+    }
     out.incidenceStarts = std::move(incStarts);
     out.incidenceCells = std::move(incCells);
     out.jobOffsets = std::move(jobOffsets);

@@ -138,7 +138,8 @@ void fillMeshHeader(MeshSlot& slot) {
     h.flags = (m.hasAuthoredUv ? 1u : 0u)
             | (h.triEdgeFlagsPtr ? 2u : 0u)
             | (h.triCellIdsPtr ? 4u : 0u)
-            | (h.triMatIdsPtr ? 8u : 0u);
+            | (h.triMatIdsPtr ? 8u : 0u)
+            | (m.triMaterialIds.wide() ? 16u : 0u);
     h.boundsMin[0] = m.bounds.min.x; h.boundsMin[1] = m.bounds.min.y; h.boundsMin[2] = m.bounds.min.z;
     h.boundsMax[0] = m.bounds.max.x; h.boundsMax[1] = m.bounds.max.y; h.boundsMax[2] = m.bounds.max.z;
     h.signedVolume = cad::computeSignedMeshVolume(m);
@@ -249,6 +250,26 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_boolean(
     return storeMeshResult(std::move(out));
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_plant_admit_v1(
+    uint32_t preset, double heightMm, double trunks, double branching, double coniferShape,
+    double growth, double density, uint32_t seed, double spread, double crookedness, double trunkThickness) {
+    if (preset >= static_cast<uint32_t>(plants::PlantPreset::Count) ||
+        !(trunks >= 1.0 && trunks <= UINT32_MAX && std::floor(trunks) == trunks)) return 0;
+    plants::PlantParams p;
+    p.preset = static_cast<plants::PlantPreset>(preset);
+    p.heightMm = heightMm;
+    p.trunks = static_cast<u32>(trunks);
+    p.branching = branching;
+    p.coniferShape = coniferShape;
+    p.growth = growth;
+    p.density = density;
+    p.seed = seed;
+    p.spread = spread;
+    p.crookedness = crookedness;
+    p.trunkThickness = trunkThickness;
+    return plants::plantExpansionFits(p);
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_plant_build_web(
     uint32_t preset, uint32_t seed, uint32_t trunks, uint32_t withPreview,
     double heightMm, double spread, double coniferShape, double branching,
@@ -260,7 +281,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plant_build_web(
                        : plants::PlantPreset::Oak;
     plants::PlantParams params = plants::defaultPlantParams(p, unitScale > 0.0 ? unitScale : 1.0);
     params.seed            = seed;
-    params.trunks          = trunks > 0u ? trunks : 1u;
+    params.trunks          = trunks;
     params.heightMm        = heightMm;
     params.spread          = spread;
     params.coniferShape    = coniferShape;
@@ -323,6 +344,17 @@ FRAME_WASM_EXPORT int frame_wasm_unite_prepare(
     unite_kernel::V* soup, uint32_t n, uint32_t* levels, uint32_t* stats,
     uint32_t resolution, double* cellSize) {
     return unite_kernel::prepare(soup, n, levels, stats, resolution, cellSize);
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_admit_v1(
+    uint32_t resolution, double dx, double dy, double dz, uint32_t bindingBytes) {
+    return unite_kernel::grid_fits(resolution, dx, dy, dz, bindingBytes);
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_prepare_raster(
+    unite_kernel::V* soup, uint32_t n, uint32_t* levels, uint32_t resolution,
+    double cellSize, uint32_t bindingBytes, unite_kernel::RasterLayout* layout) {
+    return layout && unite_kernel::prepare_raster(soup, n, levels, resolution, cellSize, bindingBytes, *layout);
 }
 
 FRAME_WASM_EXPORT unite_kernel::Surface* frame_wasm_unite_begin_surface() {

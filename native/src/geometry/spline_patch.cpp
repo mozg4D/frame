@@ -1,13 +1,16 @@
 #include "geometry/spline_patch.hpp"
-#include "geometry/cad_generators.hpp"
 #include "geometry/cage_resolver.hpp"
+#include "geometry/fast_patch_topology.hpp"
+#include "geometry/rmf_ribbon_plan.hpp"
+#include "geometry/spline_sampling.hpp"
+#include "geometry/surface_builder.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -51,8 +54,8 @@ struct ByteReader {
         at += 8;
         return std::isfinite(v);
     }
-    bool readCount(u32& count, size_t stride, u32 limit = 1000000u) {
-        return readU32(count) && count <= limit && count <= (size - at) / stride;
+    bool readCount(u32& count, size_t stride) {
+        return readU32(count) && count <= (size - at) / stride;
     }
     bool readBool(bool& v) {
         u8 b = 0;
@@ -116,10 +119,7 @@ struct ByteWriter {
     }
 };
 
-// ============================================================================
-// Exact Fast-Patch Gregory Surface Math (1:1 port of index.html frame-fast-patch-wgsl)
-// ============================================================================
-
+// Cubic helpers for the Organic evaluator.
 inline Vec3f safeUnit(Vec3f v) {
     const f32 l2 = dot(v, v);
     return l2 > 1e-24f ? (v * (1.0f / std::sqrt(l2))) : Vec3f{0.0f, 0.0f, 0.0f};
@@ -175,563 +175,6 @@ struct SurfSample {
     Vec3f pos{};
     Vec3f norm{0.0f, 1.0f, 0.0f};
 };
-
-struct CellPacket {
-    u32 sides = 0;
-    f32 flipSign = 1.0f;
-    std::array<Vec3f, 15> P{};  // Boundary cubic CPs (3 * k + {0,1,2})
-    std::array<Vec3f, 10> cd{}; // Cross-derivative CPs (2 * k + {0,1})
-    Vec3f flatNormal{0.0f, 1.0f, 0.0f};
-};
-
-std::array<Vec3f, 4> loadNormalizedEdge(const SplineCageData& cage, u32 segIdx, bool rev) {
-    const SplineSegment& seg = cage.segments[segIdx];
-    const Vec3f va = cage.vertices[seg.a].pos.toFloat();
-    const Vec3f vb = cage.vertices[seg.b].pos.toFloat();
-    const Vec3f ha = seg.ha.toFloat();
-    const Vec3f hb = seg.hb.toFloat();
-    const Vec3f p0 = rev ? vb : va;
-    const Vec3f p3 = rev ? va : vb;
-    const Vec3f hStart = rev ? hb : ha;
-    const Vec3f hEnd   = rev ? ha : hb;
-    const f32 ch = length(p3 - p0);
-    const bool straight = (ch > 1e-12f) && (length(hStart) <= 1e-6f * ch) && (length(hEnd) <= 1e-6f * ch);
-    const Vec3f p1 = straight ? mix3(p0, p3, 1.0f / 3.0f) : (p0 + hStart);
-    const Vec3f p2 = straight ? mix3(p0, p3, 2.0f / 3.0f) : (p3 + hEnd);
-    return {p0, p1, p2, p3};
-}
-
-CellPacket prepareGregoryPacket(const SplineCageData& cage,
-                                const std::vector<SplineCellEdgeRef>& loop,
-                                bool flip) {
-    CellPacket pkt{};
-    const u32 sides = static_cast<u32>(loop.size());
-    pkt.sides = sides;
-    pkt.flipSign = flip ? -1.0f : 1.0f;
-
-    for (u32 k = 0; k < sides; ++k) {
-        const auto cp = loadNormalizedEdge(cage, loop[k].edge, loop[k].reversed);
-        pkt.P[3u * k + 0u] = cp[0];
-        pkt.P[3u * k + 1u] = cp[1];
-        pkt.P[3u * k + 2u] = cp[2];
-    }
-
-    for (u32 k = 0; k < sides; ++k) {
-        const u32 prev  = (k + sides - 1u) % sides;
-        const u32 next  = (k + 1u) % sides;
-        const u32 next2 = (next + 1u) % sides;
-        const Vec3f p0 = pkt.P[3u * k];
-        const Vec3f p1 = pkt.P[3u * k + 1u];
-        const Vec3f p2 = pkt.P[3u * k + 2u];
-        const Vec3f p3 = pkt.P[3u * next];
-        const f32 ch = std::max(1e-12f, length(p3 - p0));
-        const Vec3f a0 = p1 - p0;
-        const Vec3f a1 = p2 - p1;
-        const Vec3f a3 = p3 - p2;
-        const Vec3f t0Fallback = length(p2 - p0) > 1e-6f * ch ? (p2 - p0) : (p3 - p0);
-        const Vec3f t3Fallback = length(p3 - p1) > 1e-6f * ch ? (p3 - p1) : (p3 - p0);
-        const Vec3f T0 = safeUnit(length(a0) > 1e-6f * ch ? a0 : t0Fallback);
-        const Vec3f T3 = safeUnit(length(a3) > 1e-6f * ch ? a3 : t3Fallback);
-
-        const Vec3f b0Raw   = pkt.P[3u * prev + 2u] - p0;
-        const Vec3f b0Chord = pkt.P[3u * prev] - p0;
-        const Vec3f b0 = length(b0Raw) > 1e-6f * std::max(1e-12f, length(b0Chord)) ? b0Raw : (b0Chord * (1.0f / 3.0f));
-        const Vec3f b3Raw   = pkt.P[3u * next + 1u] - p3;
-        const Vec3f b3Chord = pkt.P[3u * next2] - p3;
-        const Vec3f b3 = length(b3Raw) > 1e-6f * std::max(1e-12f, length(b3Chord)) ? b3Raw : (b3Chord * (1.0f / 3.0f));
-
-        const Vec3f g0Raw = b0 - T0 * dot(b0, T0);
-        const f32 h0 = length(g0Raw);
-        const Vec3f g0 = h0 > 1e-7f * std::max(1.0f, ch) ? (g0Raw / std::max(h0, 1e-20f)) : Vec3f{};
-        const Vec3f g3Raw = b3 - T3 * dot(b3, T3);
-        const f32 h3 = length(g3Raw);
-        const Vec3f g3 = h3 > 1e-7f * std::max(1.0f, ch) ? (g3Raw / std::max(h3, 1e-20f)) : Vec3f{};
-
-        const f32 a0Len = length(a0);
-        const f32 a3Len = length(a3);
-        const bool hasA0 = a0Len > 1e-6f * std::max(1.0f, ch);
-        const bool hasA3 = a3Len > 1e-6f * std::max(1.0f, ch);
-        const f32 k0 = hasA0 ? (dot(b0, T0) / std::max(a0Len, 1e-20f)) : 0.0f;
-        const f32 k3 = hasA3 ? (dot(b3, T3) / std::max(a3Len, 1e-20f)) : 0.0f;
-        const Vec3f res0 = hasA0 ? Vec3f{} : (T0 * dot(b0, T0));
-        const Vec3f res3 = hasA3 ? Vec3f{} : (T3 * dot(b3, T3));
-
-        f32 hm = 0.5f * (h0 + h3);
-        if (sides == 4u && h0 > 1e-7f * std::max(1.0f, ch) && h3 > 1e-7f * std::max(1.0f, ch)) {
-            const u32 opp  = (k + 2u) % 4u;
-            const u32 oppN = (opp + 1u) % 4u;
-            const Vec3f o0 = pkt.P[3u * opp], o1 = pkt.P[3u * opp + 1u], o2 = pkt.P[3u * opp + 2u], o3 = pkt.P[3u * oppN];
-            const Vec3f ch0 = o3 - p0;
-            const Vec3f ch1 = o0 - p3;
-            const Vec3f chM = bezEval(o0, o1, o2, o3, 0.5f) - bezEval(p0, p1, p2, p3, 0.5f);
-            const Vec3f gMid = safeUnit(g0 + g3);
-            if (length(gMid) > 0.5f) {
-                auto idealSpd = [](Vec3f cVec, Vec3f dir) -> f32 {
-                    const f32 Lc = length(cVec);
-                    if (Lc < 1e-12f) return 0.0f;
-                    const f32 dp = std::clamp(dot(dir, cVec) / Lc, 0.0f, 1.0f);
-                    return (2.0f * Lc) / (1.0f + dp);
-                };
-                const f32 hLin = 0.5f * (h0 + h3);
-                const f32 id0 = idealSpd(ch0, safeUnit(b0)) * (1.0f / 3.0f);
-                const f32 id1 = idealSpd(ch1, safeUnit(b3)) * (1.0f / 3.0f);
-                const f32 idM = idealSpd(chM, gMid) * (1.0f / 3.0f);
-                const f32 tau0 = (id0 > 1e-6f) ? std::clamp(length(b0) / std::max(id0, 1e-12f), 0.1f, 2.5f) : 1.0f;
-                const f32 tau1 = (id1 > 1e-6f) ? std::clamp(length(b3) / std::max(id1, 1e-12f), 0.1f, 2.5f) : 1.0f;
-                const f32 hTarget = 0.5f * (tau0 + tau1) * idM;
-                hm = std::clamp(2.0f * hTarget - hLin, 0.25f * hLin, 3.0f * std::max(h0, h3));
-            }
-        }
-
-        pkt.cd[2u * k + 0u] = (a1 * (2.0f * k0) + a0 * k3 + g0 * (2.0f * hm) + g3 * h0 + res0 * 2.0f + res3) * (1.0f / 3.0f);
-        pkt.cd[2u * k + 1u] = (a3 * k0 + a1 * (2.0f * k3) + g0 * h3 + g3 * (2.0f * hm) + res0 + res3 * 2.0f) * (1.0f / 3.0f);
-    }
-    return pkt;
-}
-
-Vec3f loadB0(const CellPacket& pkt, u32 k) {
-    const u32 prev = (k + pkt.sides - 1u) % pkt.sides;
-    const Vec3f p0  = pkt.P[3u * k];
-    const Vec3f raw = pkt.P[3u * prev + 2u] - p0;
-    const Vec3f ch  = pkt.P[3u * prev] - p0;
-    return length(raw) > 1e-6f * std::max(1e-12f, length(ch)) ? raw : (ch * (1.0f / 3.0f));
-}
-
-Vec3f loadB3(const CellPacket& pkt, u32 k) {
-    const u32 next  = (k + 1u) % pkt.sides;
-    const u32 next2 = (next + 1u) % pkt.sides;
-    const Vec3f p3  = pkt.P[3u * next];
-    const Vec3f raw = pkt.P[3u * next + 1u] - p3;
-    const Vec3f ch  = pkt.P[3u * next2] - p3;
-    return length(raw) > 1e-6f * std::max(1e-12f, length(ch)) ? raw : (ch * (1.0f / 3.0f));
-}
-
-SurfSample evalQuadGregory(const CellPacket& pkt, f32 u, f32 v) {
-    const Vec3f p00 = pkt.P[0],  p10 = pkt.P[1],  p20 = pkt.P[2];
-    const Vec3f p30 = pkt.P[3],  p31 = pkt.P[4],  p32 = pkt.P[5];
-    const Vec3f p33 = pkt.P[6],  p23 = pkt.P[7],  p13 = pkt.P[8];
-    const Vec3f p03 = pkt.P[9],  p02 = pkt.P[10], p01 = pkt.P[11];
-    const Vec3f d10 = pkt.cd[0], d20 = pkt.cd[1];
-    const Vec3f d11 = pkt.cd[2], d21 = pkt.cd[3];
-    const Vec3f d12 = pkt.cd[4], d22 = pkt.cd[5];
-    const Vec3f d13 = pkt.cd[6], d23 = pkt.cd[7];
-
-    const Vec3f f11v = p10 + d10, f21v = p20 + d20;
-    const Vec3f f21u = p31 + d11, f22u = p32 + d21;
-    const Vec3f f22v = p23 + d12, f12v = p13 + d22;
-    const Vec3f f12u = p02 + d13, f11u = p01 + d23;
-
-    const f32 um = 1.0f - u, vm = 1.0f - v;
-    const f32 bu0 = um * um * um, bu1 = 3.0f * um * um * u, bu2 = 3.0f * um * u * u, bu3 = u * u * u;
-    const f32 bv0 = vm * vm * vm, bv1 = 3.0f * vm * vm * v, bv2 = 3.0f * vm * v * v, bv3 = v * v * v;
-    const f32 dbu0 = -3.0f * um * um, dbu1 = 3.0f * um * (1.0f - 3.0f * u), dbu2 = 3.0f * u * (2.0f - 3.0f * u), dbu3 = 3.0f * u * u;
-    const f32 dbv0 = -3.0f * vm * vm, dbv1 = 3.0f * vm * (1.0f - 3.0f * v), dbv2 = 3.0f * v * (2.0f - 3.0f * v), dbv3 = 3.0f * v * v;
-
-    const f32 s00 = std::max(u + v, 1e-12f);
-    const f32 s10 = std::max(um + v, 1e-12f);
-    const f32 s11 = std::max(um + vm, 1e-12f);
-    const f32 s01 = std::max(u + vm, 1e-12f);
-
-    const Vec3f q11 = (f11v * u + f11u * v) / s00;
-    const Vec3f q21 = (f21v * um + f21u * v) / s10;
-    const Vec3f q22 = (f22v * um + f22u * vm) / s11;
-    const Vec3f q12 = (f12v * u + f12u * vm) / s01;
-
-    const Vec3f row0 = p00 * bu0 + p10 * bu1 + p20 * bu2 + p30 * bu3;
-    const Vec3f row1 = p01 * bu0 + q11 * bu1 + q21 * bu2 + p31 * bu3;
-    const Vec3f row2 = p02 * bu0 + q12 * bu1 + q22 * bu2 + p32 * bu3;
-    const Vec3f row3 = p03 * bu0 + p13 * bu1 + p23 * bu2 + p33 * bu3;
-    const Vec3f pos  = row0 * bv0 + row1 * bv1 + row2 * bv2 + row3 * bv3;
-
-    Vec3f du{}, dv{};
-    if (v <= 1e-6f) {
-        du = bezDeriv(p00, p10, p20, p30, u);
-        dv = bezEval(loadB0(pkt, 0), d10, d20, loadB3(pkt, 0), u) * 3.0f;
-    } else if (v >= 1.0f - 1e-6f) {
-        du = bezDeriv(p03, p13, p23, p33, u);
-        dv = bezEval(loadB3(pkt, 2), d22, d12, loadB0(pkt, 2), u) * -3.0f;
-    } else if (u <= 1e-6f) {
-        dv = bezDeriv(p00, p01, p02, p03, v);
-        du = bezEval(loadB3(pkt, 3), d23, d13, loadB0(pkt, 3), v) * 3.0f;
-    } else if (u >= 1.0f - 1e-6f) {
-        dv = bezDeriv(p30, p31, p32, p33, v);
-        du = bezEval(loadB0(pkt, 1), d11, d21, loadB3(pkt, 1), v) * -3.0f;
-    } else {
-        const Vec3f dq11u = (f11v - f11u) * (v / (s00 * s00));
-        const Vec3f dq11v = (f11u - f11v) * (u / (s00 * s00));
-        const Vec3f dq21u = (f21u - f21v) * (v / (s10 * s10));
-        const Vec3f dq21v = (f21u - f21v) * (um / (s10 * s10));
-        const Vec3f dq22u = (f22u - f22v) * (vm / (s11 * s11));
-        const Vec3f dq22v = (f22v - f22u) * (um / (s11 * s11));
-        const Vec3f dq12u = (f12v - f12u) * (vm / (s01 * s01));
-        const Vec3f dq12v = (f12v - f12u) * (u / (s01 * s01));
-
-        const Vec3f drow0u = p00 * dbu0 + p10 * dbu1 + p20 * dbu2 + p30 * dbu3;
-        const Vec3f drow1u = p01 * dbu0 + q11 * dbu1 + q21 * dbu2 + p31 * dbu3 + dq11u * bu1 + dq21u * bu2;
-        const Vec3f drow2u = p02 * dbu0 + q12 * dbu1 + q22 * dbu2 + p32 * dbu3 + dq12u * bu1 + dq22u * bu2;
-        const Vec3f drow3u = p03 * dbu0 + p13 * dbu1 + p23 * dbu2 + p33 * dbu3;
-        du = drow0u * bv0 + drow1u * bv1 + drow2u * bv2 + drow3u * bv3;
-        dv = row0 * dbv0 + row1 * dbv1 + row2 * dbv2 + row3 * dbv3
-           + (dq11v * bu1 + dq21v * bu2) * bv1 + (dq12v * bu1 + dq22v * bu2) * bv2;
-    }
-    return {pos, safeNorm(cross(du, dv)) * pkt.flipSign};
-}
-
-Vec3f evalTriPos(const CellPacket& pkt, f32 w1, f32 w2) {
-    const f32 w0 = std::max(0.0f, 1.0f - w1 - w2);
-    const Vec3f p300 = pkt.P[0], p210 = pkt.P[1], p120 = pkt.P[2];
-    const Vec3f p030 = pkt.P[3], p021 = pkt.P[4], p012 = pkt.P[5];
-    const Vec3f p003 = pkt.P[6], p102 = pkt.P[7], p201 = pkt.P[8];
-    const Vec3f d10 = pkt.cd[0], d20 = pkt.cd[1];
-    const Vec3f d11 = pkt.cd[2], d21 = pkt.cd[3];
-    const Vec3f d12 = pkt.cd[4], d22 = pkt.cd[5];
-
-    const Vec3f c0a = ((p210 + d10) * 3.0f - p201) * 0.5f;
-    const Vec3f c0b = ((p120 + d20) * 3.0f - p021) * 0.5f;
-    const Vec3f c1a = ((p021 + d11) * 3.0f - p120) * 0.5f;
-    const Vec3f c1b = ((p012 + d21) * 3.0f - p102) * 0.5f;
-    const Vec3f c2a = ((p102 + d12) * 3.0f - p012) * 0.5f;
-    const Vec3f c2b = ((p201 + d22) * 3.0f - p210) * 0.5f;
-
-    const Vec3f C0 = (c0a * w0 + c0b * w1) / std::max(w0 + w1, 1e-12f);
-    const Vec3f C1 = (c1a * w1 + c1b * w2) / std::max(w1 + w2, 1e-12f);
-    const Vec3f C2 = (c2a * w2 + c2b * w0) / std::max(w2 + w0, 1e-12f);
-    const f32 W0 = (w0 * w1) * (w0 * w1);
-    const f32 W1 = (w1 * w2) * (w1 * w2);
-    const f32 W2 = (w2 * w0) * (w2 * w0);
-    const f32 Wsum = W0 + W1 + W2;
-    const Vec3f C = (Wsum > 1e-24f)
-        ? ((C0 * W0 + C1 * W1 + C2 * W2) / std::max(Wsum, 1e-24f))
-        : ((c0a + c0b + c1a + c1b + c2a + c2b) * (1.0f / 6.0f));
-
-    const f32 w02 = w0 * w0, w12 = w1 * w1, w22 = w2 * w2;
-    return p300 * (w02 * w0) + p030 * (w12 * w1) + p003 * (w22 * w2)
-         + (p210 * (w02 * w1) + p120 * (w0 * w12) + p021 * (w12 * w2)
-          + p012 * (w1 * w22) + p102 * (w22 * w0) + p201 * (w2 * w02)) * 3.0f
-         + C * (6.0f * w0 * w1 * w2);
-}
-
-SurfSample evalTriGregory(const CellPacket& pkt, f32 w1, f32 w2) {
-    const f32 w0 = std::max(0.0f, 1.0f - w1 - w2);
-    const Vec3f pos = evalTriPos(pkt, w1, w2);
-    Vec3f n{};
-    if (w2 <= 1e-5f) {
-        const Vec3f tU = bezDeriv(pkt.P[0], pkt.P[1], pkt.P[2], pkt.P[3], w1);
-        const Vec3f tV = bezEval(loadB0(pkt, 0), pkt.cd[0], pkt.cd[1], loadB3(pkt, 0), w1) * 3.0f;
-        n = cross(tU, tV);
-    } else if (w0 <= 1e-5f) {
-        const Vec3f tU = bezDeriv(pkt.P[3], pkt.P[4], pkt.P[5], pkt.P[6], w2);
-        const Vec3f tV = bezEval(loadB0(pkt, 1), pkt.cd[2], pkt.cd[3], loadB3(pkt, 1), w2) * 3.0f;
-        n = cross(tU, tV);
-    } else if (w1 <= 1e-5f) {
-        const Vec3f tU = bezDeriv(pkt.P[6], pkt.P[7], pkt.P[8], pkt.P[0], w0);
-        const Vec3f tV = bezEval(loadB0(pkt, 2), pkt.cd[4], pkt.cd[5], loadB3(pkt, 2), w0) * 3.0f;
-        n = cross(tU, tV);
-    } else {
-        const f32 h = std::min(1e-3f, 0.25f * std::min(w0, std::min(w1, w2)));
-        const Vec3f du = evalTriPos(pkt, w1 + h, w2) - evalTriPos(pkt, w1 - h, w2);
-        const Vec3f dv = evalTriPos(pkt, w1, w2 + h) - evalTriPos(pkt, w1, w2 - h);
-        n = cross(du, dv);
-    }
-    return {pos, safeNorm(n) * pkt.flipSign};
-}
-
-Vec3f evalPentPos(const CellPacket& pkt, f32 x, f32 y) {
-    constexpr f32 scaleL = 1.051462224f;
-    constexpr f32 alphaH = 2.472135955f;
-    f32 d[5]{};
-    for (u32 i = 0; i < 5u; ++i) {
-        const u32 j = (i + 1u) % 5u;
-        const f32 ax = kPentVX[i], ay = kPentVY[i], bx = kPentVX[j], by = kPentVY[j];
-        d[i] = std::abs(((ay - by) * x + (bx - ax) * y + (ax * by - bx * ay)) * scaleL);
-    }
-    for (u32 i = 0; i < 5u; ++i) {
-        if (d[i] < 1e-5f) {
-            const f32 dp = d[(i + 4u) % 5u];
-            const f32 dn = d[(i + 1u) % 5u];
-            const f32 s  = dp / std::max(dp + dn, 1e-12f);
-            const u32 next = (i + 1u) % 5u;
-            return bezEval(pkt.P[3u * i], pkt.P[3u * i + 1u], pkt.P[3u * i + 2u], pkt.P[3u * next], s);
-        }
-    }
-    f32 sumW = 0.0f;
-    Vec3f acc{};
-    for (u32 k = 0; k < 5u; ++k) {
-        f32 w = 1.0f;
-        for (u32 j = 0; j < 5u; ++j) {
-            if (j != k) w *= d[j] * d[j];
-        }
-        const u32 prev = (k + 4u) % 5u, next = (k + 1u) % 5u;
-        const u32 opp0 = (k + 3u) % 5u, opp1 = (k + 2u) % 5u;
-        const f32 s  = d[prev] / std::max(d[prev] + d[next], 1e-12f);
-        const f32 d2 = d[opp1], d3 = d[opp0];
-        const f32 h  = d[k] / std::max(d[k] + alphaH * (d2 * d3) / std::max(d2 + d3, 1e-12f), 1e-12f);
-
-        const Vec3f A = bezEval(pkt.P[3u * k], pkt.P[3u * k + 1u], pkt.P[3u * k + 2u], pkt.P[3u * next], s);
-        const u32 o0n = (opp0 + 1u) % 5u;
-        const Vec3f opP0 = pkt.P[3u * o0n];
-        const Vec3f opP1 = bezEval(pkt.P[3u * opp0], pkt.P[3u * opp0 + 1u], pkt.P[3u * opp0 + 2u], opP0, 0.5f);
-        const Vec3f opP2 = pkt.P[3u * opp0];
-        const Vec3f opP3 = bezEval(pkt.P[3u * opp1], pkt.P[3u * opp1 + 1u], pkt.P[3u * opp1 + 2u], opP2, 0.5f);
-        const Vec3f opP4 = pkt.P[3u * opp1];
-        const Vec3f B = lagrange5(opP0, opP1, opP2, opP3, opP4, s);
-
-        const Vec3f chord = B - A;
-        const Vec3f rawDA = bezEval(loadB0(pkt, k), pkt.cd[2u * k], pkt.cd[2u * k + 1u], loadB3(pkt, k), s) * 3.0f;
-        const Vec3f dirA  = safeNorm(rawDA);
-        const Vec3f dA    = dirA * idealSpeed(chord, dirA);
-
-        const Vec3f eNextEnd = pkt.P[3u * ((next + 1u) % 5u)];
-        const Vec3f dB0 = safeNorm(pkt.P[3u * prev] - pkt.P[3u * prev + 1u]);
-        const Vec3f dB1 = safeNorm(eNextEnd - pkt.P[3u * next + 2u]);
-        const Vec3f dirB = safeNorm(mix3(dB0, dB1, s));
-        const Vec3f dB   = dirB * idealSpeed(-chord, -dirB);
-
-        const Vec3f Rk = hermiteEval(A, B, dA, dB, h);
-        acc = acc + Rk * w;
-        sumW += w;
-    }
-    return acc / std::max(sumW, 1e-24f);
-}
-
-SurfSample evalPentGregory(const CellPacket& pkt, f32 x, f32 y) {
-    constexpr f32 scaleL = 1.051462224f;
-    f32 d[5]{};
-    f32 minD = 1e9f;
-    u32 minK = 0;
-    for (u32 i = 0; i < 5u; ++i) {
-        const u32 j = (i + 1u) % 5u;
-        const f32 ax = kPentVX[i], ay = kPentVY[i], bx = kPentVX[j], by = kPentVY[j];
-        d[i] = std::abs(((ay - by) * x + (bx - ax) * y + (ax * by - bx * ay)) * scaleL);
-        if (d[i] < minD) {
-            minD = d[i];
-            minK = i;
-        }
-    }
-    const Vec3f pos = evalPentPos(pkt, x, y);
-    Vec3f n{};
-    if (minD <= 1e-4f) {
-        const u32 k    = minK;
-        const u32 next = (k + 1u) % 5u;
-        const f32 dp   = d[(k + 4u) % 5u];
-        const f32 dn   = d[next];
-        const f32 s    = dp / std::max(dp + dn, 1e-12f);
-        const Vec3f tU = bezDeriv(pkt.P[3u * k], pkt.P[3u * k + 1u], pkt.P[3u * k + 2u], pkt.P[3u * next], s);
-        const Vec3f tV = bezEval(loadB0(pkt, k), pkt.cd[2u * k], pkt.cd[2u * k + 1u], loadB3(pkt, k), s) * 3.0f;
-        n = cross(tU, tV);
-    } else {
-        const f32 h = std::min(2e-3f, 0.25f * minD);
-        const Vec3f du = evalPentPos(pkt, x + h, y) - evalPentPos(pkt, x - h, y);
-        const Vec3f dv = evalPentPos(pkt, x, y + h) - evalPentPos(pkt, x, y - h);
-        n = cross(du, dv);
-    }
-    return {pos, safeNorm(n) * pkt.flipSign};
-}
-
-Vec3f evalDigonPos(const CellPacket& pkt, f32 u, f32 v) {
-    const Vec3f e00 = pkt.P[0], e01 = pkt.P[1], e02 = pkt.P[2], e03 = pkt.P[3];
-    const Vec3f e10 = pkt.P[3], e11 = pkt.P[4], e12 = pkt.P[5], e13 = pkt.P[0];
-    const Vec3f A = bezEval(e00, e01, e02, e03, u);
-    const Vec3f B = bezEval(e13, e12, e11, e10, u);
-    if (u <= 1e-5f || u >= 1.0f - 1e-5f) return A;
-    const Vec3f chord = B - A;
-    const Vec3f raw0 = bezEval(loadB0(pkt, 0), pkt.cd[0], pkt.cd[1], loadB3(pkt, 0), u) * 3.0f;
-    const Vec3f raw1 = bezEval(loadB3(pkt, 1), pkt.cd[3], pkt.cd[2], loadB0(pkt, 1), u) * 3.0f;
-    const Vec3f dir0 = safeNorm(raw0);
-    const Vec3f dir1 = safeNorm(raw1);
-    const Vec3f d0   = dir0 * idealSpeed(chord, dir0);
-    const Vec3f d1   = -dir1 * idealSpeed(-chord, dir1);
-    return hermiteEval(A, B, d0, d1, v);
-}
-
-SurfSample evalDigonGregory(const CellPacket& pkt, f32 u, f32 v) {
-    const Vec3f e00 = pkt.P[0], e01 = pkt.P[1], e02 = pkt.P[2], e03 = pkt.P[3];
-    const Vec3f e10 = pkt.P[3], e11 = pkt.P[4], e12 = pkt.P[5], e13 = pkt.P[0];
-    const Vec3f pos = evalDigonPos(pkt, u, v);
-    Vec3f n{};
-    if (u <= 1e-5f) {
-        n = cross(e01 - e00, e12 - e13);
-    } else if (u >= 1.0f - 1e-5f) {
-        n = cross(e03 - e02, e10 - e11);
-    } else if (v <= 1e-5f) {
-        const Vec3f tU = bezDeriv(e00, e01, e02, e03, u);
-        const Vec3f tV = bezEval(loadB0(pkt, 0), pkt.cd[0], pkt.cd[1], loadB3(pkt, 0), u) * 3.0f;
-        n = cross(tU, tV);
-    } else if (v >= 1.0f - 1e-5f) {
-        const Vec3f tU = bezDeriv(e13, e12, e11, e10, u);
-        const Vec3f tV = bezEval(loadB3(pkt, 1), pkt.cd[3], pkt.cd[2], loadB0(pkt, 1), u) * 3.0f;
-        n = cross(tV, tU);
-    } else {
-        const f32 hu = std::min(1e-3f, 0.25f * std::min(u, 1.0f - u));
-        const f32 hv = std::min(1e-3f, 0.25f * std::min(v, 1.0f - v));
-        const Vec3f du = evalDigonPos(pkt, u + hu, v) - evalDigonPos(pkt, u - hu, v);
-        const Vec3f dv = evalDigonPos(pkt, u, v + hv) - evalDigonPos(pkt, u, v - hv);
-        n = cross(du, dv);
-    }
-    return {pos, safeNorm(n) * pkt.flipSign};
-}
-
-// Closed-shell component volume orientation (consistent edge-manifold BFS + positive signed volume,
-// matching index.html fastPatchClosedOrient so closed SplinePatch solids always have outward winding!)
-std::vector<bool> computeClosedCellFlips(const SplineCageData& cage, const std::vector<SplineCell>& cells) {
-    std::vector<bool> flips(cells.size(), false);
-    if (cells.empty() || cage.vertices.empty()) return flips;
-
-    struct EdgeUse {
-        u32  cell     = 0;
-        bool reversed = false;
-    };
-    std::unordered_map<u32, std::vector<EdgeUse>> inc;
-    for (u32 ci = 0; ci < static_cast<u32>(cells.size()); ++ci) {
-        for (const auto& loop : cells[ci].loops) {
-            for (const auto& r : loop) {
-                inc[r.edge].push_back(EdgeUse{ci, r.reversed});
-            }
-        }
-    }
-    if (inc.empty()) return flips;
-
-    // Build cell adjacency across manifold edges (exact incidence == 2) and track which cells touch open/non-manifold edges
-    std::vector<bool> cellTouchesBoundary(cells.size(), false);
-    struct AdjEdge {
-        u32  neighbor = 0;
-        bool sameDir  = false; // true if both cells traverse the shared edge in the same direction (one must flip)
-    };
-    std::vector<std::vector<AdjEdge>> adj(cells.size());
-    for (const auto& [edge, list] : inc) {
-        if (list.size() == 2u) {
-            const EdgeUse& a = list[0];
-            const EdgeUse& b = list[1];
-            if (a.cell == b.cell) {
-                cellTouchesBoundary[a.cell] = true;
-                continue;
-            }
-            const bool sameDir = (a.reversed == b.reversed);
-            adj[a.cell].push_back(AdjEdge{b.cell, sameDir});
-            adj[b.cell].push_back(AdjEdge{a.cell, sameDir});
-        } else {
-            for (const EdgeUse& u : list) cellTouchesBoundary[u.cell] = true;
-        }
-    }
-
-    const Vec3d origin = cage.vertices[0].pos;
-    auto cellSignedVol = [&](u32 ci) -> f64 {
-        if (cells[ci].loops.empty() || cells[ci].loops[0].empty()) return 0.0;
-        // Common reference point on outer loop so oppositely-wound hole loops subtract exact signed area!
-        const auto firstCp = loadNormalizedEdge(cage, cells[ci].loops[0][0].edge, cells[ci].loops[0][0].reversed);
-        const Vec3d refPt = Vec3d{firstCp[0].x, firstCp[0].y, firstCp[0].z} - origin;
-        Vec3d areaVec2{0.0, 0.0, 0.0};
-        for (const auto& loop : cells[ci].loops) {
-            std::vector<Vec3d> pts;
-            pts.reserve(loop.size() * 2u);
-            for (const auto& r : loop) {
-                const auto cp = loadNormalizedEdge(cage, r.edge, r.reversed);
-                const Vec3f mid = bezEval(cp[0], cp[1], cp[2], cp[3], 0.5f);
-                pts.push_back(Vec3d{cp[0].x, cp[0].y, cp[0].z} - origin);
-                pts.push_back(Vec3d{mid.x, mid.y, mid.z} - origin);
-            }
-            const size_t m = pts.size();
-            if (m < 3u) continue;
-            for (size_t i = 0; i < m; ++i) {
-                areaVec2 = areaVec2 + cross(pts[i] - refPt, pts[(i + 1u) % m] - refPt);
-            }
-        }
-        return dot(refPt, areaVec2) / 6.0;
-    };
-
-    // Per connected component: orient cells consistently across shared edges via BFS;
-    // if the component is a closed orientable shell, ensure positive signed volume (outward normals).
-    std::vector<u8> visited(cells.size(), 0u);
-    std::vector<u32> queue;
-    queue.reserve(cells.size());
-    for (u32 start = 0; start < static_cast<u32>(cells.size()); ++start) {
-        if (visited[start]) continue;
-        queue.clear();
-        std::vector<u32> comp;
-        visited[start] = 1u;
-        flips[start] = false;
-        queue.push_back(start);
-        bool isClosed = !cellTouchesBoundary[start];
-        bool isOrientable = true;
-
-        for (size_t qi = 0; qi < queue.size(); ++qi) {
-            const u32 u = queue[qi];
-            comp.push_back(u);
-            if (cellTouchesBoundary[u]) isClosed = false;
-            for (const AdjEdge& ae : adj[u]) {
-                const bool wantFlip = ae.sameDir ? !flips[u] : flips[u];
-                if (!visited[ae.neighbor]) {
-                    visited[ae.neighbor] = 1u;
-                    flips[ae.neighbor] = wantFlip;
-                    queue.push_back(ae.neighbor);
-                } else if (flips[ae.neighbor] != wantFlip) {
-                    isOrientable = false;
-                }
-            }
-        }
-
-        if (!isClosed || !isOrientable) {
-            // Open or non-orientable sheet: keep authored orientation
-            for (u32 ci : comp) flips[ci] = false;
-            continue;
-        }
-
-        f64 compVol = 0.0;
-        for (u32 ci : comp) {
-            const f64 v = cellSignedVol(ci);
-            compVol += flips[ci] ? -v : v;
-        }
-        if (compVol < 0.0) {
-            for (u32 ci : comp) flips[ci] = !flips[ci];
-        }
-    }
-    return flips;
-}
-
-std::vector<f64> edgeArcTable(const SplineCageData& cage, u32 segIdx, bool rev, u32 subdiv) {
-    const auto cp = loadNormalizedEdge(cage, segIdx, rev);
-    std::vector<f64> arc(subdiv + 1, 0.0);
-    Vec3f prev = cp[0];
-    for (u32 i = 1; i <= subdiv; ++i) {
-        const Vec3f p = bezEval(cp[0], cp[1], cp[2], cp[3], static_cast<f32>(i) / static_cast<f32>(subdiv));
-        arc[i] = arc[i - 1] + static_cast<f64>(length(p - prev));
-        prev = p;
-    }
-    const f64 total = arc[subdiv];
-    if (total > 1e-12) {
-        for (f64& v : arc) v /= total;
-    } else {
-        for (u32 i = 0; i <= subdiv; ++i) arc[i] = static_cast<f64>(i) / static_cast<f64>(subdiv);
-    }
-    return arc;
-}
-
-Vec2f evalPentMVC(f32 x, f32 y, const std::vector<Vec2f>& corners) {
-    f64 w[5]{};
-    f64 sum = 0.0;
-    for (int k = 0; k < 5; ++k) {
-        const f64 dx = kPentVX[k] - x, dy = kPentVY[k] - y;
-        if (std::hypot(dx, dy) < 1e-7) return corners[k];
-    }
-    for (int k = 0; k < 5; ++k) {
-        const int prev = (k + 4) % 5, next = (k + 1) % 5;
-        const f64 vx = kPentVX[k] - x, vy = kPentVY[k] - y, r = std::hypot(vx, vy);
-        const f64 px = kPentVX[prev] - x, py = kPentVY[prev] - y, rp = std::hypot(px, py);
-        const f64 nx = kPentVX[next] - x, ny = kPentVY[next] - y, rn = std::hypot(nx, ny);
-        const f64 t1 = std::tan(0.5 * std::acos(std::clamp((px * vx + py * vy) / (rp * r), -1.0, 1.0)));
-        const f64 t2 = std::tan(0.5 * std::acos(std::clamp((vx * nx + vy * ny) / (r * rn), -1.0, 1.0)));
-        w[k] = (t1 + t2) / r;
-        sum += w[k];
-    }
-    f64 u = 0.0, v = 0.0;
-    const f64 invS = sum > 1e-12 ? (1.0 / sum) : 1.0;
-    for (int k = 0; k < 5; ++k) {
-        const f64 wk = w[k] * invS;
-        u += wk * corners[k].x;
-        v += wk * corners[k].y;
-    }
-    return {static_cast<f32>(u), static_cast<f32>(v)};
-}
 
 using CellLoop = std::vector<SplineCellEdgeRef>;
 
@@ -956,23 +399,6 @@ std::vector<SplineCell> resolveFallbackCells(const SplineCageData& cage) {
     return cage_resolver::resolveCageCells(cage);
 }
 
-std::string buildCellEdgeKey(const SplineCageData& cage, const SplineCell& cell) {
-    std::vector<std::string> ids;
-    for (const auto& loop : cell.loops) {
-        for (const auto& r : loop) {
-            if (r.edge < cage.segments.size()) ids.push_back(cage.segments[r.edge].id);
-        }
-    }
-    std::sort(ids.begin(), ids.end());
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    std::string key;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (i > 0) key.push_back('|');
-        key += ids[i];
-    }
-    return key;
-}
-
 } // namespace
 
 const char* splineShapeTypeName(SplineShapeType type) {
@@ -1030,10 +456,10 @@ struct BoundaryEdges {
 // codec. Browser validation streams references without materializing a cage.
 bool readBoundaries(ByteReader& br, u16 version, size_t vertexCount, BoundaryEdges edges,
                     std::vector<SplineCell>* cells, std::span<const u32> vertexCells = {},
-                    u8* output = nullptr, bool editing = false) {
+                    u8* output = nullptr) {
     const bool v3 = version == 3;
     u32 cellCount = 0;
-    if (!br.readCount(cellCount, v3 ? 16u : 4u, editing ? 2000000u : 1000000u)) return false;
+    if (!br.readCount(cellCount, v3 ? 16u : 4u)) return false;
     if (!vertexCells.empty() && (!output || v3 || vertexCells.size() > cellCount)) return false;
     if (cells) cells->resize(cellCount);
     const auto key = [](u32 a, u32 b) {
@@ -1052,7 +478,7 @@ bool readBoundaries(ByteReader& br, u16 version, size_t vertexCount, BoundaryEdg
         const bool project = !vertexCells.empty() && vertexCells.front() == i;
         if (project) vertexCells = vertexCells.subspan(1);
         u32 loops = 1;
-        if (!v3 && !br.readCount(loops, 4u, editing ? 100000u : 1000000u)) return false;
+        if (!v3 && !br.readCount(loops, 4u)) return false;
         if (!loops || (project && loops != 1)) return false;
         if (cells) (*cells)[i].loops.resize(loops);
         for (u32 j = 0; j < loops; ++j) {
@@ -1115,7 +541,7 @@ bool readBoundaries(ByteReader& br, u16 version, size_t vertexCount, BoundaryEdg
 
 bool readSplineCells(std::span<const u8> bytes, SplineCageData& cage, size_t& used) {
     ByteReader br{bytes.data(),bytes.size()};
-    if (!readBoundaries(br, 4u, cage.vertices.size(), {cage.segments,{}}, &cage.sourceCells, {}, nullptr, true))
+    if (!readBoundaries(br, 4u, cage.vertices.size(), {cage.segments,{}}, &cage.sourceCells))
         return false;
     used = br.at;
     return true;
@@ -1163,11 +589,12 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
     }
     out.type = static_cast<SplineShapeType>(typeRaw);
 
-    if (!br.readU16(paramCount) || paramCount > 256) {
+    if (!br.readU16(paramCount) || paramCount > (br.size - br.at) / 4) {
         if (outError) *outError = "Invalid spline parameter count";
         return false;
     }
     out.params.reserve(paramCount);
+    std::unordered_set<std::string_view> keys;
     for (u16 i = 0; i < paramCount; ++i) {
         std::string key;
         u8 kind = 0;
@@ -1194,6 +621,10 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
             return false;
         }
         out.params.push_back(std::move(entry));
+        if (!keys.insert(out.params.back().key).second) {
+            if (outError) *outError = "Duplicate spline parameter";
+            return false;
+        }
     }
 
     bool hasData = false;
@@ -1338,7 +769,7 @@ bool encodeSplineBlob(SplineShapeType type, std::span<const SplineParamEntry> pa
                       const SplineCageData* cage, f64 scale, std::vector<u8>& outBytes, std::string* outError) {
     outBytes.clear();
     ByteWriter bw{outBytes};
-    if (params.size() > 256) {
+    if (params.size() > UINT16_MAX) {
         if (outError) *outError = "Too many spline parameters";
         return false;
     }
@@ -1651,23 +1082,6 @@ void connectSplineCellPaths(SplineCageData& cage, size_t firstEdge) {
 
 namespace {
 
-inline void loadOrientedEdgeCP(const SplineCageData& cage, SplineCellEdgeRef ref, Vec3f out[4]) {
-    const auto& seg = cage.segments[std::min<u32>(ref.edge, static_cast<u32>(cage.segments.size() - 1))];
-    const Vec3f pa{static_cast<f32>(cage.vertices[seg.a].pos.x), static_cast<f32>(cage.vertices[seg.a].pos.y), static_cast<f32>(cage.vertices[seg.a].pos.z)};
-    const Vec3f pb{static_cast<f32>(cage.vertices[seg.b].pos.x), static_cast<f32>(cage.vertices[seg.b].pos.y), static_cast<f32>(cage.vertices[seg.b].pos.z)};
-    const Vec3f ha{static_cast<f32>(seg.ha.x), static_cast<f32>(seg.ha.y), static_cast<f32>(seg.ha.z)};
-    const Vec3f hb{static_cast<f32>(seg.hb.x), static_cast<f32>(seg.hb.y), static_cast<f32>(seg.hb.z)};
-    const f32 ch = length(pb - pa);
-    const bool straight = (ch > 1e-12f && length(ha) <= 1e-6f * ch && length(hb) <= 1e-6f * ch);
-    const Vec3f p1 = straight ? mix3(pa, pb, 1.0f / 3.0f) : (pa + ha);
-    const Vec3f p2 = straight ? mix3(pa, pb, 2.0f / 3.0f) : (pb + hb);
-    if (ref.reversed) {
-        out[0] = pb; out[1] = p2; out[2] = p1; out[3] = pa;
-    } else {
-        out[0] = pa; out[1] = p1; out[2] = p2; out[3] = pb;
-    }
-}
-
 struct OrgEdgeCD {
     Vec3f d0{};
     Vec3f d1{};
@@ -1929,7 +1343,8 @@ SurfSample evalOrgDigonCpu(const Vec3f c0[4], const Vec3f c1[4], f32 uIn, f32 vI
     return {pos, safeNorm(n)};
 }
 
-inline Vec3f evalOrgPentPosCpu(const Vec3f ec[5][4], f32 x, f32 y, Vec3f refP) {
+inline Vec3f evalOrgPentPosCpu(const Vec3f ec[5][4], f32 x, f32 y, Vec3f refP,
+                               const surface_builder::SurfacePatch& map) {
     constexpr f32 scaleL = 1.051462224f;
     constexpr f32 alphaH = 2.472135955f;
     f32 d[5]{};
@@ -1943,7 +1358,7 @@ inline Vec3f evalOrgPentPosCpu(const Vec3f ec[5][4], f32 x, f32 y, Vec3f refP) {
     }
     if (minD < 1e-5f) {
         const f32 dp = d[(minK + 4) % 5], dn = d[(minK + 1) % 5];
-        const f32 s = dp / std::max(dp + dn, 1e-12f);
+        const auto s = static_cast<f32>(map.mapArcToBez(minK, dp / std::max(dp + dn, 1e-12f)));
         return bezEval(ec[minK][0], ec[minK][1], ec[minK][2], ec[minK][3], s);
     }
     Vec3f acc{0, 0, 0};
@@ -1952,7 +1367,7 @@ inline Vec3f evalOrgPentPosCpu(const Vec3f ec[5][4], f32 x, f32 y, Vec3f refP) {
         const int prev = (k + 4) % 5, next = (k + 1) % 5;
         const int opp0 = (k + 3) % 5, opp1 = (k + 2) % 5;
         const f32 w = (d[next] * d[next]) * (d[opp1] * d[opp1]) * (d[opp0] * d[opp0]);
-        const f32 s = d[prev] / std::max(d[prev] + d[next], 1e-12f);
+        const auto s = static_cast<f32>(map.mapArcToBez(k, d[prev] / std::max(d[prev] + d[next], 1e-12f)));
         const f32 d2 = d[opp1], d3 = d[opp0];
         const f32 h = d[k] / std::max(d[k] + alphaH * (d2 * d3) / std::max(d2 + d3, 1e-12f), 1e-12f);
 
@@ -1989,7 +1404,8 @@ inline Vec3f evalOrgPentPosCpu(const Vec3f ec[5][4], f32 x, f32 y, Vec3f refP) {
     return refP + acc * (1.0f / std::max(sumW, 1e-24f));
 }
 
-SurfSample evalOrgPentCpu(const Vec3f ec[5][4], f32 x, f32 y, f32 flipSign) {
+SurfSample evalOrgPentCpu(const Vec3f ec[5][4], f32 x, f32 y, f32 flipSign,
+                          const surface_builder::SurfacePatch& map) {
     constexpr f32 scaleL = 1.051462224f;
     const Vec3f refP = ec[0][0];
     f32 d[5]{};
@@ -2001,11 +1417,11 @@ SurfSample evalOrgPentCpu(const Vec3f ec[5][4], f32 x, f32 y, f32 flipSign) {
         d[i] = std::abs(((ay - by) * x + (bx - ax) * y + (ax * by - bx * ay)) * scaleL);
         if (d[i] < minD) { minD = d[i]; minK = i; }
     }
-    const Vec3f pos = evalOrgPentPosCpu(ec, x, y, refP);
+    const Vec3f pos = evalOrgPentPosCpu(ec, x, y, refP, map);
     Vec3f n{0, 0, 0};
     if (minD <= 1e-4f) {
         const int k = minK, prev = (k + 4) % 5, next = (k + 1) % 5;
-        const f32 s = d[prev] / std::max(d[prev] + d[next], 1e-12f);
+        const auto s = static_cast<f32>(map.mapArcToBez(k, d[prev] / std::max(d[prev] + d[next], 1e-12f)));
         Vec3f eCur[4], ePrev[4], eNext[4];
         orgShiftEdge(ec[k], refP, eCur);
         orgShiftEdge(ec[prev], refP, ePrev);
@@ -2016,944 +1432,293 @@ SurfSample evalOrgPentCpu(const Vec3f ec[5][4], f32 x, f32 y, f32 flipSign) {
         n = cross(tU, tV);
     } else {
         const f32 h = std::min(2e-3f, 0.25f * minD);
-        const Vec3f du = evalOrgPentPosCpu(ec, x + h, y, refP) - evalOrgPentPosCpu(ec, x - h, y, refP);
-        const Vec3f dv = evalOrgPentPosCpu(ec, x, y + h, refP) - evalOrgPentPosCpu(ec, x, y - h, refP);
+        const Vec3f du = evalOrgPentPosCpu(ec, x + h, y, refP, map) - evalOrgPentPosCpu(ec, x - h, y, refP, map);
+        const Vec3f dv = evalOrgPentPosCpu(ec, x, y + h, refP, map) - evalOrgPentPosCpu(ec, x, y - h, refP, map);
         n = cross(du, dv);
     }
     return {pos, safeNorm(n) * flipSign};
 }
 
+// Alias coordinates are grid fractions. Recover the same parameter on a
+// curved rim as the compute dispatch before interpolating interior rows.
+struct RibbonCell {
+    const RmfRibbonPlan& plan;
+    const u32* def = nullptr;
+    surface_builder::SurfacePatch patch{};
+    std::vector<surface_builder::CubicEdge> edges{};
+    Vec3f cp[5][4]{};
+
+    int revolution = -1;
+    Vec3d axis{};
+    f64 axial = 0, radial = 0;
+
+    // A rotation must carry all four profile controls, not just the endpoints.
+    bool rotated(u32 side) {
+        const auto& a = edges[side].cp;
+        const auto& arc = edges[side + 1].cp;
+        const auto& b = edges[side + 2].cp;
+        const auto& back = edges[(side + 3) % 4].cp;
+        const auto chord = arc[3] - arc[0], h = arc[1] - arc[0], g = arc[3] - arc[2];
+        const f64 d2 = dot(chord, chord), h2 = dot(h, h);
+        const auto cr = cross(h, g);
+        const f64 area = length(cr);
+        if (d2 < 1e-20 || area < 1e-5 * d2 || !h2) return false;
+        axis = cr * (1.0 / area);
+        axial = dot(h, chord) / d2;
+        radial = -dot(h, cross(axis, chord)) / d2;
+        const f64 eps = 2e-5 * std::max(length(a[3] - a[0]), std::sqrt(d2));
+        if (axial <= 0 || radial <= 0 || std::abs(dot(axis, chord)) > eps ||
+            length(g - (chord * axial + cross(axis, chord) * radial)) > eps) return false;
+        const auto other = back[0] - back[3], skew = cross(axis, other) * radial;
+        if (length((back[2] - back[3]) - (other * axial - skew)) > eps ||
+            length((back[0] - back[1]) - (other * axial + skew)) > eps) return false;
+        const f64 cs = dot(h, g) / h2, sn = area / h2;
+        if (std::abs(3 * std::sqrt(h2 / d2) * (1 + std::sqrt(std::max(0.0, 0.5 + 0.5 * cs))) - 2) > 0.001) return false;
+        for (u32 j = 0; j < 3; ++j) {
+            const auto d = a[j] - a[3];
+            const auto v = d * cs + cross(axis, d) * sn + axis * (dot(axis, d) * (1 - cs));
+            if (length((b[3 - j] - b[0]) - v) > eps) return false;
+        }
+        return true;
+    }
+
+    Vec3d position(f64 u, f64 v) const {
+        const auto edge = [&](u32 i, f64 s) {
+            return surface_builder::cubicEdgePoint(edges[i], patch.mapArcToBez(i, s));
+        };
+        if (revolution >= 0) {
+            const u32 r = static_cast<u32>(revolution);
+            const auto s = r ? v : u, t = r ? 1 - u : v;
+            const auto a = edge(r, s), b = edge(r + 2, 1 - s), d = b - a, skew = cross(axis, d) * radial;
+            const Vec3d p[]{a, a + d * axial - skew, b - d * axial - skew, b};
+            return spline_sampling::cubicPoint(p, patch.mapArcToBez(r + 1, t));
+        }
+        if (def[0] == 4 && def[7] == 1 && !patch.quadTranslation && !patch.hasQuadRuled) {
+            const auto blend = [](Vec3d a, Vec3d b, f64 t) { return a + (b - a) * t; };
+            const auto& a = edges[0].cp;
+            const auto& b = edges[2].cp;
+            return blend(edge(0, u), edge(2, 1 - u), v) + blend(edge(3, 1 - v), edge(1, v), u)
+                 - blend(blend(a[0], a[3], u), blend(b[3], b[0], u), v);
+        }
+        return patch.evaluate(u, v);
+    }
+
+    bool prepare(const SplineCageData& cage, f64 scale, const u32* cell, std::string* error) {
+        if (def == cell) return true;
+        def = cell;
+        const auto sides = def[0];
+        const bool organic = plan.mode == SplinePatchMode::Organic;
+        edges.resize(sides);
+        for (u32 k = 0; k < sides; ++k) {
+            const u32 packed = def[k + 2], e = packed >> 1;
+            const auto& pair = plan.cageEdges;
+            const auto a = cage.vertices[std::bit_cast<u32>(pair[2 * e].w)].pos * scale;
+            const auto b = cage.vertices[std::bit_cast<u32>(pair[2 * e + 1].w)].pos * scale;
+            // A virtual edge spans a chain of straight segments.
+            Vec3d ha{}, hb{};
+            if (e < cage.segments.size()) {
+                ha = cage.segments[e].ha * scale;
+                hb = cage.segments[e].hb * scale;
+            }
+            const f64 tol = 1e-6 * length(b - a);
+            if (length(ha) <= tol && length(hb) <= tol) {
+                ha = (b - a) * (1.0 / 3.0);
+                hb = -ha;
+            }
+            auto& pts = edges[k].cp;
+            pts = {a, a + ha, b + hb, b};
+            if (packed & 1u) std::reverse(pts.begin(), pts.end());
+            for (u32 j = 0; j < 4; ++j) cp[k][j] = pts[j].toFloat();
+        }
+        revolution = -1;
+        if (!organic) {
+            if (sides == 4) revolution = rotated(0) ? 0 : rotated(1) ? 1 : -1;
+            if (revolution < 0 && !surface_builder::SurfacePatch::make(edges, {.fastPatch = true}, patch, error)) return false;
+        }
+        patch.hasArcMaps = true;
+        patch.arcMaps.resize(sides);
+        for (u32 k = 0; k < sides; ++k) {
+            const u32 packed = def[k + 2];
+            auto& table = patch.arcMaps[k];
+            constexpr u32 steps = fast_patch::kFastRmfSteps;
+            static_assert(steps == spline_sampling::kOrganicDensitySteps);
+            table.resize(steps + 1);
+            const auto& edge = edges[k];
+            auto last = edge.cp[0];
+            f64 lengthSoFar = 0.0;
+            for (u32 j = 1; j <= steps; ++j) {
+                const f64 t = static_cast<f64>(j) / steps;
+                if (organic) {
+                    const auto i = packed & 1 ? steps - j : j;
+                    const auto row = 2 * plan.edgeCount + 4 * (packed >> 1);
+                    const f64 f = i ? std::bit_cast<std::array<f32, 4>>(
+                        plan.cageEdges[row + (i - 1) / 4])[(i - 1) % 4] : 0.0;
+                    table[j] = {packed & 1 ? 1.0 - f : f, t};
+                } else {
+                    const auto point = surface_builder::cubicEdgePoint(edge, t);
+                    lengthSoFar += length(point - last);
+                    table[j] = {lengthSoFar, t};
+                    last = point;
+                }
+            }
+            if (!organic) for (auto& q : table) q.t = lengthSoFar > 0 ? q.t / lengthSoFar : q.bezierT;
+        }
+        return true;
+    }
+
+    f64 fraction(u32 side, f64 q) const {
+        if (plan.mode == SplinePatchMode::Organic) return patch.mapArcToBez(side, q);
+        if (q <= 0 || q >= 1) return q;
+        const auto packed = def[2 + side];
+        const auto e = static_cast<size_t>(4) * plan.aliasCount + (packed & ~1u);
+        if (e + 1 >= plan.aliasTasks.size()) return q;
+        const auto n = plan.aliasTasks[e + 1];
+        if (n <= 1) return q;
+        const bool reverse = (packed & 1u) != 0;
+        const f64 z = (reverse ? 1.0 - q : q) * n;
+        const u32 j = std::min(static_cast<u32>(z), n - 1);
+        const auto offset = plan.aliasTasks[e] + j;
+        const f64 a = j ? std::bit_cast<f32>(plan.aliasTasks[offset - 1]) : 0;
+        const f64 b = j + 1 < n ? std::bit_cast<f32>(plan.aliasTasks[offset]) : 1;
+        const f64 t = std::lerp(a, b, z - j);
+        const f64 x = (reverse ? 1.0 - t : t) * (patch.arcMaps[side].size() - 1);
+        const auto i = std::min(static_cast<size_t>(x), patch.arcMaps[side].size() - 2);
+        return std::lerp(patch.arcMaps[side][i].t, patch.arcMaps[side][i + 1].t, x - i);
+    }
+
+    Vec2d triangle(f64 u, f64 v) const {
+        if (v <= 1e-6) return {fraction(0, u), v};
+        if (u + v >= 0.999999) { v = fraction(1, v); return {1 - v, v}; }
+        if (u <= 1e-6) return {u, 1 - fraction(2, 1 - v)};
+        const f64 b[3]{1 - u - v, u, v};
+        f64 mid[3], score[3], row[3]{};
+        for (u32 k = 0; k < 3; ++k) mid[k] = fraction(k, 0.5) - 0.5;
+        for (u32 k = 0; k < 3; ++k) score[k] = -mid[k] * mid[(k + 2) % 3];
+        const auto k = static_cast<u32>(std::max_element(score, score + 3) - score);
+        const auto left = (k + 1) % 3, right = (k + 2) % 3;
+        const auto f = std::clamp((score[k] - std::max({0.0, score[left], score[right]}) - 0.0001) / 0.0039, 0.0, 1.0);
+        if (f < 1) {
+            const auto sum = std::max(b[0] * u + u * v + v * b[0], 1e-8);
+            f64 shift[3];
+            for (u32 i = 0; i < 3; ++i) {
+                const auto next = b[(i + 1) % 3], span = b[i] + next, q = next / std::max(span, 1e-8);
+                shift[i] = (fraction(i, q) - q) * span * b[i] * next / sum;
+            }
+            u += shift[0] - shift[1];
+            v += shift[1] - shift[2];
+        }
+        if (!f) return {u, v};
+        const auto r = b[left] + b[right], q = fraction(left, b[right] / std::max(r, 1e-8));
+        auto h = std::lerp(fraction(k, r), 1 - fraction(right, 1 - r), q);
+        const auto first = safeNorm(cp[k][1] - cp[k][0]), last = safeNorm(cp[right][2] - cp[right][3]);
+        const auto scale = std::max(0.65f, length(mix3(first, last, static_cast<f32>(q))));
+        const auto falloff = (1 - h) * (1 - h);
+        h += h * (1 / scale - 1) * falloff * falloff;
+        row[k] = 1 - h;
+        row[left] = h * (1 - q);
+        row[right] = h * q;
+        const auto w = f * f * (3 - 2 * f);
+        return {std::lerp(u, row[1], w), std::lerp(v, row[2], w)};
+    }
+
+    Vec2d grid(f64 u, f64 v) const {
+        const auto sides = def[0], flags = def[1];
+        const bool organic = plan.mode == SplinePatchMode::Organic;
+        if (!organic && !(flags & 2u)) return {u, v};
+        if (sides == 3) return triangle(u, v);
+        if (sides == 2) return {std::lerp(fraction(0, u), 1 - fraction(1, 1 - u), v), v};
+        if (sides != 4) return {u, v};
+        if (!organic && (flags & 4u)) {
+            const bool ru = flags & 8u, rv = flags & 16u;
+            const auto ramp = [](f64 x, f64 y, f64 t, bool rev) {
+                const auto q = rev ? 1 - x : x;
+                if ((rev ? 1 - t : t) <= q) return t;
+                return std::lerp(x, t, std::lerp(q - 0.5 * q * q, 1.0, y * y * y * y));
+            };
+            return {ramp(u, rv ? 1 - v : v, rv ? fraction(0, u) : 1 - fraction(2, 1 - u), ru),
+                    ramp(v, ru ? 1 - u : u, ru ? 1 - fraction(3, 1 - v) : fraction(1, v), rv)};
+        }
+        return {std::lerp(fraction(0, u), 1 - fraction(2, 1 - u), v),
+                std::lerp(1 - fraction(3, 1 - v), fraction(1, v), u)};
+    }
+};
+
 } // namespace
 
-bool evaluateSplinePatch(const SplineCageData& inCage, const SplinePatchOptions& options,
+bool evaluateSplinePatch(const SplineCageData& cage, const SplinePatchOptions& options,
                          CanonicalMesh& outMesh, std::string* outError) {
-    std::vector<SplineCell> fallback;
-    const auto& inCells = !inCage.sourceCells.empty() ? inCage.sourceCells : (fallback = resolveFallbackCells(inCage));
-    outMesh = CanonicalMesh{};
-    outMesh.name = "SplinePatch";
-    if (inCells.empty()) {
-        if (outError) *outError = "SplinePatch cage contains no resolved cells";
-        return false;
-    }
-
-    // Normalize non-planar >5-sided cells (e.g. spatial cells whose sides were split by collinear straight vertices)
-    // by merging consecutive collinear straight segments so they evaluate cleanly as smooth 2..5-sided patches,
-    // matching index.html and rmf_ribbon_plan.cpp.
-    SplineCageData workCageStorage;
-    std::vector<SplineCell> workCellsStorage;
-    const SplineCageData* activeCagePtr = &inCage;
-    const std::vector<SplineCell>* activeCellsPtr = &inCells;
-    std::vector<std::vector<std::vector<SplineCellEdgeRef>>> cellSideOrigRefs(inCells.size());
-    {
-        auto isStraightEdgeCpu = [](const SplineCageData& cg, const SplineSegment& seg) -> bool {
-            if (seg.a >= cg.vertices.size() || seg.b >= cg.vertices.size()) return false;
-            const Vec3d d = cg.vertices[seg.b].pos - cg.vertices[seg.a].pos;
-            const f64 ch = length(d);
-            if (ch <= 1e-12) return true;
-            const f64 tol = 1e-6 * ch;
-            if (length(seg.ha) <= tol && length(seg.hb) <= tol) return true;
-            const Vec3d dir = d * (1.0 / ch);
-            const f64 pa = dot(seg.ha, dir);
-            const f64 pb = dot(seg.hb, -dir);
-            return length(seg.ha - dir * pa) <= 1e-4 * ch && length(seg.hb + dir * pb) <= 1e-4 * ch && pa >= 0.0 && pb >= 0.0;
-        };
-        auto cellIsPlanarCpu = [](const SplineCageData& cg, const SplineCell& cell) -> bool {
-            std::vector<Vec3d> pts;
-            for (const auto& lp : cell.loops) {
-                for (const auto& r : lp) {
-                    if (r.edge >= cg.segments.size()) continue;
-                    const auto& s = cg.segments[r.edge];
-                    if (s.a >= cg.vertices.size() || s.b >= cg.vertices.size()) continue;
-                    const Vec3d pa = cg.vertices[s.a].pos;
-                    const Vec3d pb = cg.vertices[s.b].pos;
-                    pts.push_back(pa);
-                    pts.push_back(pa + s.ha);
-                    pts.push_back(pb + s.hb);
-                    pts.push_back(pb);
-                }
-            }
-            if (pts.size() < 4u) return true;
-            const Vec3d o = pts[0];
-            f64 bestD2 = 0.0;
-            Vec3d farP = pts[1];
-            for (size_t i = 1; i < pts.size(); ++i) {
-                const f64 d2 = dot(pts[i] - o, pts[i] - o);
-                if (d2 > bestD2) { bestD2 = d2; farP = pts[i]; }
-            }
-            const f64 scale = std::sqrt(bestD2);
-            if (scale <= 1e-12) return true;
-            const Vec3d u = farP - o;
-            Vec3d bestN{0.0, 0.0, 0.0};
-            f64 bestN2 = 0.0;
-            for (size_t i = 1; i < pts.size(); ++i) {
-                const Vec3d c = cross(u, pts[i] - o);
-                const f64 n2 = dot(c, c);
-                if (n2 > bestN2) { bestN2 = n2; bestN = c; }
-            }
-            if (bestN2 <= 1e-24) return true;
-            const Vec3d n = bestN * (1.0 / std::sqrt(bestN2));
-            const f64 tol = std::max(1e-5, scale * 1e-4);
-            for (size_t i = 1; i < pts.size(); ++i) {
-                if (std::abs(dot(pts[i] - o, n)) > tol) return false;
-            }
-            return true;
-        };
-        auto ensureWork = [&]() {
-            if (activeCagePtr == &inCage) {
-                workCageStorage = inCage;
-                workCellsStorage = inCells;
-                activeCagePtr = &workCageStorage;
-                activeCellsPtr = &workCellsStorage;
-            }
-        };
-        for (size_t ci = 0; ci < activeCellsPtr->size(); ++ci) {
-            const auto& cellCheck = (*activeCellsPtr)[ci];
-            if (cellCheck.loops.size() != 1u || cellCheck.loops[0].size() <= 5u) continue;
-            if (cellIsPlanarCpu(*activeCagePtr, cellCheck)) continue;
-            ensureWork();
-            auto& lp = workCellsStorage[ci].loops[0];
-            auto& sideRefs = cellSideOrigRefs[ci];
-            sideRefs.resize(lp.size());
-            for (size_t k = 0; k < lp.size(); ++k) sideRefs[k] = {lp[k]};
-            bool merged = true;
-            while (merged && lp.size() > 2u) {
-                merged = false;
-                for (size_t i = 0; i < lp.size(); ++i) {
-                    const size_t j = (i + 1u) % lp.size();
-                    const auto& r0 = lp[i];
-                    const auto& r1 = lp[j];
-                    if (r0.edge >= workCageStorage.segments.size() || r1.edge >= workCageStorage.segments.size()) continue;
-                    const auto& s0 = workCageStorage.segments[r0.edge];
-                    const auto& s1 = workCageStorage.segments[r1.edge];
-                    if (!isStraightEdgeCpu(workCageStorage, s0) || !isStraightEdgeCpu(workCageStorage, s1)) continue;
-                    const u32 va  = r0.reversed ? s0.b : s0.a;
-                    const u32 vm  = r0.reversed ? s0.a : s0.b;
-                    const u32 vm2 = r1.reversed ? s1.b : s1.a;
-                    const u32 vb  = r1.reversed ? s1.a : s1.b;
-                    if (vm != vm2 || va == vb) continue;
-                    const Vec3d pa = workCageStorage.vertices[va].pos;
-                    const Vec3d pm = workCageStorage.vertices[vm].pos;
-                    const Vec3d pb = workCageStorage.vertices[vb].pos;
-                    const Vec3d span = pb - pa;
-                    const f64 spanLen = length(span);
-                    if (spanLen <= 1e-12 || dot(pm - pa, pb - pm) <= 0.0) continue;
-                    if (length(cross(pm - pa, span)) > 1e-6 * spanLen * spanLen) continue;
-                    SplineSegment syn{};
-                    syn.a = va;
-                    syn.b = vb;
-                    const u32 synIdx = static_cast<u32>(workCageStorage.segments.size());
-                    workCageStorage.segments.push_back(syn);
-                    const SplineCellEdgeRef mergedRef{synIdx, false};
-                    if (j == 0u) {
-                        auto chain = std::move(sideRefs[i]);
-                        chain.insert(chain.end(), sideRefs[0].begin(), sideRefs[0].end());
-                        sideRefs.pop_back();
-                        sideRefs[0] = std::move(chain);
-                        lp.pop_back();
-                        lp[0] = mergedRef;
-                    } else {
-                        sideRefs[i].insert(sideRefs[i].end(), sideRefs[j].begin(), sideRefs[j].end());
-                        sideRefs.erase(sideRefs.begin() + static_cast<ptrdiff_t>(j));
-                        lp[i] = mergedRef;
-                        lp.erase(lp.begin() + static_cast<ptrdiff_t>(j));
-                    }
-                    merged = true;
-                    break;
-                }
-            }
-        }
-    }
-    const SplineCageData& cage = *activeCagePtr;
-    const std::vector<SplineCell>& cells = *activeCellsPtr;
-
-    const f32 lodScale = std::clamp(options.lodScale, 1.0f / kFastPatchMaxSubdiv, 1.0f);
-    const u32 subdiv = patch_lod::organic(options.subdiv, cells.size(), lodScale);
-    const bool isOrganic = (options.mode == SplinePatchMode::Organic);
-
-    // SYNC-009 CAD per-edge adaptive subdivision (straight edges -> 1, curved -> angular approx + twist)
-    std::vector<u32> edgeSubdivs(cage.segments.size(), subdiv);
-    if (!isOrganic && !cage.segments.empty()) {
-        auto orientedCpD = [&](const SplineCellEdgeRef& ref) -> std::array<Vec3d, 4> {
-            const auto& seg = cage.segments[std::min<u32>(ref.edge, static_cast<u32>(cage.segments.size() - 1))];
-            const Vec3d pa = cage.vertices[seg.a].pos;
-            const Vec3d pb = cage.vertices[seg.b].pos;
-            const f64 ch = length(pb - pa);
-            const bool st = (ch > 1e-12 && length(seg.ha) <= 1e-6 * ch && length(seg.hb) <= 1e-6 * ch);
-            const Vec3d p1 = st ? (pa + (pb - pa) * (1.0 / 3.0)) : (pa + seg.ha);
-            const Vec3d p2 = st ? (pa + (pb - pa) * (2.0 / 3.0)) : (pb + seg.hb);
-            return ref.reversed ? std::array<Vec3d, 4>{pb, p2, p1, pa} : std::array<Vec3d, 4>{pa, p1, p2, pb};
-        };
-        auto evalBezD = [](const std::array<Vec3d, 4>& c, f64 t) -> Vec3d {
-            const f64 s = 1.0 - t;
-            return c[0] * (s * s * s) + c[1] * (3.0 * s * s * t) + c[2] * (3.0 * s * t * t) + c[3] * (t * t * t);
-        };
-        auto derivBezD = [](const std::array<Vec3d, 4>& c, f64 t) -> Vec3d {
-            const f64 s = 1.0 - t;
-            return (c[1] - c[0]) * (3.0 * s * s) + (c[2] - c[1]) * (6.0 * s * t) + (c[3] - c[2]) * (3.0 * t * t);
-        };
-        auto tangentBezD = [&](const std::array<Vec3d, 4>& c, f64 t) -> Vec3d {
-            Vec3d d = derivBezD(c, t);
-            f64 l = length(d);
-            if (l > 1e-12) return d * (1.0 / l);
-            d = (t < 0.5) ? (c[2] - c[0]) : (c[3] - c[1]);
-            l = length(d);
-            if (l > 1e-12) return d * (1.0 / l);
-            d = c[3] - c[0];
-            l = length(d);
-            return l > 1e-12 ? d * (1.0 / l) : Vec3d{1.0, 0.0, 0.0};
-        };
-        auto isStraightSeg = [&](const SplineSegment& seg) -> bool {
-            if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) return true;
-            const Vec3d d = cage.vertices[seg.b].pos - cage.vertices[seg.a].pos;
-            const f64 ch = length(d);
-            if (ch <= 1e-12) return true;
-            const f64 tol = 1e-6 * ch;
-            if (length(seg.ha) <= tol && length(seg.hb) <= tol) return true;
-            const Vec3d dir = d * (1.0 / ch);
-            const f64 pa = dot(seg.ha, dir);
-            const f64 pb = dot(seg.hb, -dir);
-            const Vec3d perpA = seg.ha - dir * pa;
-            const Vec3d perpB = seg.hb + dir * pb;
-            return length(perpA) <= 1e-4 * ch && length(perpB) <= 1e-4 * ch && pa >= 0.0 && pb >= 0.0;
-        };
-        for (u32 ei = 0; ei < static_cast<u32>(cage.segments.size()); ++ei) {
-            const auto& seg = cage.segments[ei];
-            if (isStraightSeg(seg)) {
-                edgeSubdivs[ei] = 1u;
-                continue;
-            }
-            const auto cp = orientedCpD({ei, false});
-            Vec3d prevT = tangentBezD(cp, 0.0);
-            f64 turnRad = 0.0;
-            for (u32 s = 1; s <= 16u; ++s) {
-                const Vec3d curT = tangentBezD(cp, static_cast<f64>(s) / 16.0);
-                turnRad += std::acos(std::clamp(dot(prevT, curT), -1.0, 1.0));
-                prevT = curT;
-            }
-            const f64 turnDeg = turnRad * (180.0 / kPiD);
-            if (turnDeg < 0.5) {
-                edgeSubdivs[ei] = 1u;
-                continue;
-            }
-            const f64 angDeg = std::clamp(seg.approxAngle.value_or(cage.approxAngle > 0.0 ? cage.approxAngle : 10.0), 1.0, 90.0);
-            u32 n = std::max<u32>(2u, static_cast<u32>(std::ceil(std::max(0.0, turnDeg - 0.05) / angDeg)));
-            if (lodScale < 0.999f) {
-                n = std::max<u32>(1u, static_cast<u32>(std::lround(static_cast<f64>(n) * static_cast<f64>(lodScale))));
-            }
-            edgeSubdivs[ei] = std::clamp<u32>(n, 1u, kFastPatchMaxSubdiv);
-        }
-        // Apply normal-twist subdivisions for non-planar 4-sided CAD cells
-        for (const auto& cell : cells) {
-            if (cell.loops.size() != 1 || cell.loops[0].size() != 4) continue;
-            const auto& lp = cell.loops[0];
-            std::vector<Vec3d> pts;
-            pts.reserve(16);
-            std::array<std::array<Vec3d, 4>, 4> E{};
-            for (u32 k = 0; k < 4; ++k) {
-                E[k] = orientedCpD(lp[k]);
-                for (int q = 0; q < 4; ++q) pts.push_back(E[k][q]);
-            }
-            const Vec3d o = pts[0];
-            f64 bestD2 = 0.0;
-            Vec3d farP = pts[1];
-            for (size_t i = 1; i < pts.size(); ++i) {
-                const f64 d2 = dot(pts[i] - o, pts[i] - o);
-                if (d2 > bestD2) { bestD2 = d2; farP = pts[i]; }
-            }
-            const f64 scale = std::sqrt(bestD2);
-            bool planar = true;
-            if (scale > 1e-12) {
-                const Vec3d u = farP - o;
-                Vec3d bestN{0, 0, 0};
-                f64 bestN2 = 0.0;
-                for (size_t i = 1; i < pts.size(); ++i) {
-                    const Vec3d c = cross(u, pts[i] - o);
-                    const f64 n2 = dot(c, c);
-                    if (n2 > bestN2) { bestN2 = n2; bestN = c; }
-                }
-                if (bestN2 > 1e-24) {
-                    const Vec3d n = bestN * (1.0 / std::sqrt(bestN2));
-                    const f64 tol = std::max(1e-5, scale * 1e-4);
-                    for (size_t i = 1; i < pts.size(); ++i) {
-                        if (std::abs(dot(pts[i] - o, n)) > tol) { planar = false; break; }
-                    }
-                }
-            }
-            if (planar) continue;
-            for (u32 k = 0; k < 4; ++k) {
-                const u32 eid = lp[k].edge;
-                if (eid >= cage.segments.size()) continue;
-                const auto& cur = E[k];
-                const auto& opp = E[(k + 2) & 3];
-                const auto& prev = E[(k + 3) & 3];
-                const auto& next = E[(k + 1) & 3];
-                bool hasPrevN = false;
-                Vec3d prevN{0, 0, 0};
-                f64 chordTurnRad = 0.0;
-                for (u32 s = 0; s <= 4; ++s) {
-                    const f64 t = static_cast<f64>(s) * 0.25;
-                    const Vec3d ch = evalBezD(opp, 1.0 - t) - evalBezD(cur, t);
-                    const f64 chL = length(ch);
-                    if (chL <= 1e-12) continue;
-                    const Vec3d cr = cross(tangentBezD(cur, t), ch);
-                    const f64 crL = length(cr);
-                    if (crL <= 1e-4 * chL) continue;
-                    const Vec3d cu = cr * (1.0 / crL);
-                    if (hasPrevN) chordTurnRad += std::acos(std::clamp(dot(prevN, cu), -1.0, 1.0));
-                    prevN = cu;
-                    hasPrevN = true;
-                }
-                f64 handleTurnRad = 0.0;
-                const Vec3d d0 = derivBezD(prev, 1.0);
-                const Vec3d d1 = derivBezD(next, 0.0);
-                const f64 d0L = length(d0), d1L = length(d1);
-                if (d0L > 1e-9 && d1L > 1e-9) {
-                    const Vec3d n0 = cross(tangentBezD(cur, 0.0), -d0);
-                    const Vec3d n1 = cross(tangentBezD(cur, 1.0), d1);
-                    const f64 n0L = length(n0), n1L = length(n1);
-                    if (n0L > 1e-4 * d0L && n1L > 1e-4 * d1L) {
-                        handleTurnRad = std::acos(std::clamp(dot(n0 * (1.0 / n0L), n1 * (1.0 / n1L)), -1.0, 1.0));
-                    }
-                }
-                const f64 twistDeg = std::max(chordTurnRad, handleTurnRad) * (180.0 / kPiD);
-                if (twistDeg <= 2.0) continue;
-                const auto& seg = cage.segments[eid];
-                const f64 angDeg = std::clamp(seg.approxAngle.value_or(cage.approxAngle > 0.0 ? cage.approxAngle : 10.0), 1.0, 90.0);
-                u32 nTwist = std::max<u32>(2u, static_cast<u32>(std::ceil(std::max(0.0, twistDeg - 0.05) / angDeg)));
-                if (lodScale < 0.999f) {
-                    nTwist = std::max<u32>(1u, static_cast<u32>(std::lround(static_cast<f64>(nTwist) * static_cast<f64>(lodScale))));
-                }
-                nTwist = std::clamp<u32>(nTwist, 1u, kFastPatchMaxSubdiv);
-                if (nTwist > edgeSubdivs[eid]) edgeSubdivs[eid] = nTwist;
-            }
-        }
-        // BUG-C011: Propagate CAD edge subdivisions across coupled cell edges so adjacent cells
-        // always sample any shared cage edge with identical step counts (zero T-junctions).
-        // Skip cells with collinearly merged straight sides (they stitch exact per-subsegment chains below).
-        for (int iter = 0; iter < 16; ++iter) {
-            bool changed = false;
-            for (size_t cellIdx = 0; cellIdx < cells.size(); ++cellIdx) {
-                if (cellIdx < cellSideOrigRefs.size() && !cellSideOrigRefs[cellIdx].empty()) continue;
-                const auto& cell = cells[cellIdx];
-                if (cell.loops.size() != 1) continue;
-                const auto& lp = cell.loops[0];
-                const size_t s = lp.size();
-                if (s == 4) {
-                    const u32 e0 = lp[0].edge, e1 = lp[1].edge, e2 = lp[2].edge, e3 = lp[3].edge;
-                    if (e0 < edgeSubdivs.size() && e2 < edgeSubdivs.size()) {
-                        const u32 m = std::max(edgeSubdivs[e0], edgeSubdivs[e2]);
-                        if (edgeSubdivs[e0] < m) { edgeSubdivs[e0] = m; changed = true; }
-                        if (edgeSubdivs[e2] < m) { edgeSubdivs[e2] = m; changed = true; }
-                    }
-                    if (e1 < edgeSubdivs.size() && e3 < edgeSubdivs.size()) {
-                        const u32 m = std::max(edgeSubdivs[e1], edgeSubdivs[e3]);
-                        if (edgeSubdivs[e1] < m) { edgeSubdivs[e1] = m; changed = true; }
-                        if (edgeSubdivs[e3] < m) { edgeSubdivs[e3] = m; changed = true; }
-                    }
-                } else if (s == 2 || s == 3 || s == 5) {
-                    u32 m = 1u;
-                    for (const auto& r : lp) {
-                        if (r.edge < edgeSubdivs.size()) m = std::max(m, edgeSubdivs[r.edge]);
-                    }
-                    for (const auto& r : lp) {
-                        if (r.edge < edgeSubdivs.size() && edgeSubdivs[r.edge] < m) {
-                            edgeSubdivs[r.edge] = m;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if (!changed) break;
-        }
-    }
-    auto edgeSub = [&](u32 eid) -> u32 {
-        return (!isOrganic && eid < edgeSubdivs.size()) ? std::max<u32>(1u, edgeSubdivs[eid]) : subdiv;
-    };
-
-    // BUG-C011: Canonical edge-direction Float64->Float32 boundary evaluator so adjacent cells
-    // traversing a shared cage edge in opposite directions emit bit-identical Float32 positions.
-    auto evalCanonicalEdgePos = [&](const SplineCellEdgeRef& ref, u32 step, u32 totalSteps) -> Vec3f {
-        if (ref.edge >= cage.segments.size()) return {};
-        const auto& seg = cage.segments[ref.edge];
-        if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) return {};
-        const u32 canonicalStep = ref.reversed ? (totalSteps - step) : step;
-        if (canonicalStep == 0u) return cage.vertices[seg.a].pos.toFloat();
-        if (canonicalStep >= totalSteps) return cage.vertices[seg.b].pos.toFloat();
-        const Vec3d pa = cage.vertices[seg.a].pos;
-        const Vec3d pb = cage.vertices[seg.b].pos;
-        const f64 ch = length(pb - pa);
-        const bool st = (ch > 1e-12 && length(seg.ha) <= 1e-6 * ch && length(seg.hb) <= 1e-6 * ch);
-        const Vec3d p1 = st ? (pa + (pb - pa) * (1.0 / 3.0)) : (pa + seg.ha);
-        const Vec3d p2 = st ? (pa + (pb - pa) * (2.0 / 3.0)) : (pb + seg.hb);
-        const f64 t = static_cast<f64>(canonicalStep) / static_cast<f64>(totalSteps);
-        const f64 s = 1.0 - t;
-        const Vec3d p = pa * (s * s * s) + p1 * (3.0 * s * s * t) + p2 * (3.0 * s * t * t) + pb * (t * t * t);
-        return p.toFloat();
-    };
-
-    const std::vector<bool> flips = computeClosedCellFlips(inCage, inCells);
-
-    auto getCellUV = [&](size_t ci, const SplineCell& cell, u32 sides) -> std::vector<Vec2f> {
-        if (options.patchUV) {
-            if (ci < options.patchUV->byIndex.size() && options.patchUV->byIndex[ci].size() >= sides) {
-                return options.patchUV->byIndex[ci];
-            }
-            const std::string key = buildCellEdgeKey(cage, cell);
-            auto it = options.patchUV->byKey.find(key);
-            if (it != options.patchUV->byKey.end() && it->second.size() >= sides) {
-                return it->second;
-            }
-        }
-        std::vector<Vec2f> def;
-        def.reserve(sides);
-        if (sides == 4) {
-            def = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
-        } else if (sides == 3) {
-            def = {{0, 0}, {1, 0}, {0, 1}};
-        } else if (sides == 2) {
-            def = {{0, 0}, {1, 0}};
-        } else if (sides == 5) {
-            for (int k = 0; k < 5; ++k) def.push_back({0.5f + 0.45f * kPentVX[k], 0.5f + 0.45f * kPentVY[k]});
-        } else {
-            for (u32 k = 0; k < sides; ++k) {
-                const f32 ang = 2.0f * kPiF * static_cast<f32>(k) / static_cast<f32>(sides);
-                def.push_back({0.5f + 0.45f * std::cos(ang), 0.5f + 0.45f * std::sin(ang)});
-            }
-        }
-        return def;
-    };
-
-    auto pushVertex = [&](const SurfSample& s, Vec2f uv, bool onCageEdge) -> u32 {
-        const u32 idx = static_cast<u32>(outMesh.positions.size());
-        outMesh.positions.push_back(s.pos);
-        outMesh.normals.push_back(s.norm);
-        outMesh.uvs.push_back(uv);
-        outMesh.vertexEdgeFlags.push_back(onCageEdge ? 1u : 0u);
-        return idx;
-    };
-
-    u32 activeCellId = 0u;
-    auto emitTri = [&](u32 a, u32 b, u32 c, bool flip, u8 edgeMask) {
-        if (flip) {
-            outMesh.indices.push_back(a);
-            outMesh.indices.push_back(c);
-            outMesh.indices.push_back(b);
-            // Remap edge bits (bit0=bc, bit1=ca, bit2=ab) under b<->c swap -> bit0 stays bc, bit1<->bit2 swap
-            const u8 swapped = static_cast<u8>((edgeMask & 1u) | ((edgeMask & 2u) << 1) | ((edgeMask & 4u) >> 1));
-            outMesh.triEdgeFlags.push_back(swapped);
-        } else {
-            outMesh.indices.push_back(a);
-            outMesh.indices.push_back(b);
-            outMesh.indices.push_back(c);
-            outMesh.triEdgeFlags.push_back(edgeMask);
-        }
-        outMesh.triCellIds.push_back(activeCellId);
-    };
-
-    for (size_t ci = 0; ci < cells.size(); ++ci) {
-        activeCellId = static_cast<u32>(ci);
-        const SplineCell& cell = cells[ci];
-        if (cell.loops.empty() || cell.loops[0].size() < 2) continue;
-        const auto& loop = cell.loops[0];
-        const u32 sides = static_cast<u32>(loop.size());
-        const bool flip = flips[ci];
-
-        if (cell.loops.size() == 1 && sides >= 2 && sides <= 5) {
-            const CellPacket pkt = prepareGregoryPacket(cage, loop, flip);
-            const std::vector<Vec2f> cUV = getCellUV(ci, cell, sides);
-
-            if (sides == 4) {
-                Vec3f oc0[4], oc1[4], oc2[4], oc3[4];
-                if (isOrganic) {
-                    loadOrientedEdgeCP(cage, loop[0], oc0);
-                    loadOrientedEdgeCP(cage, loop[1], oc1);
-                    loadOrientedEdgeCP(cage, loop[2], oc2);
-                    loadOrientedEdgeCP(cage, loop[3], oc3);
-                }
-                const bool hasMergedSide = (ci < cellSideOrigRefs.size() && cellSideOrigRefs[ci].size() == 4u);
-                if (hasMergedSide) {
-                    const auto& origRefs4 = cellSideOrigRefs[ci];
-                    auto evalQuadSurf = [&](f32 u, f32 v) -> SurfSample {
-                        return isOrganic ? evalOrgQuadCpu(oc0, oc1, oc2, oc3, u, v, flip ? -1.0f : 1.0f)
-                                         : evalQuadGregory(pkt, u, v);
-                    };
-                    auto evalQuadUv = [&](f32 u, f32 v) -> Vec2f {
-                        return {
-                            (1.0f - u) * (1.0f - v) * cUV[0].x + u * (1.0f - v) * cUV[1].x + u * v * cUV[2].x + (1.0f - u) * v * cUV[3].x,
-                            (1.0f - u) * (1.0f - v) * cUV[0].y + u * (1.0f - v) * cUV[1].y + u * v * cUV[2].y + (1.0f - u) * v * cUV[3].y
-                        };
-                    };
-                    std::vector<u8> localSideMask;
-                    std::vector<u32> localVerts;
-                    auto addLocalVert = [&](const SurfSample& s, Vec2f uv, u8 sm) -> u32 {
-                        const u32 li = static_cast<u32>(localVerts.size());
-                        localVerts.push_back(pushVertex(s, uv, sm != 0u));
-                        localSideMask.push_back(sm);
-                        return li;
-                    };
-                    auto emitLocalTri = [&](u32 la, u32 lb, u32 lc) {
-                        const u8 ma = localSideMask[la], mb = localSideMask[lb], mc = localSideMask[lc];
-                        u8 ef = 0u;
-                        if ((mb & mc) != 0u) ef |= 1u; // bc
-                        if ((mc & ma) != 0u) ef |= 2u; // ca
-                        if ((ma & mb) != 0u) ef |= 4u; // ab
-                        emitTri(localVerts[la], localVerts[lb], localVerts[lc], flip, ef);
-                    };
-                    auto stitchLocal = [&](const std::vector<u32>& oA, const std::vector<f32>& oT,
-                                           const std::vector<u32>& iA, const std::vector<f32>& iT) {
-                        size_t i = 0, j = 0;
-                        const size_t oMax = oA.size() - 1, iMax = iA.size() - 1;
-                        while (i < oMax || j < iMax) {
-                            bool advO = false;
-                            if (j == iMax) advO = true;
-                            else if (i < oMax) {
-                                const f32 midO = 0.5f * (oT[i] + oT[i + 1]);
-                                const f32 midI = 0.5f * (iT[j] + iT[j + 1]);
-                                advO = (midO <= midI + 1e-6f);
-                            }
-                            if (advO) { emitLocalTri(oA[i], oA[i + 1], iA[j]); ++i; }
-                            else      { emitLocalTri(oA[i], iA[j + 1], iA[j]); ++j; }
-                        }
-                    };
-                    const u32 ca[4] = {
-                        addLocalVert({evalCanonicalEdgePos(origRefs4[0].front(), 0u, 1u), evalQuadSurf(0.0f, 0.0f).norm}, cUV[0], (1u << 0) | (1u << 3)),
-                        addLocalVert({evalCanonicalEdgePos(origRefs4[1].front(), 0u, 1u), evalQuadSurf(1.0f, 0.0f).norm}, cUV[1], (1u << 0) | (1u << 1)),
-                        addLocalVert({evalCanonicalEdgePos(origRefs4[2].front(), 0u, 1u), evalQuadSurf(1.0f, 1.0f).norm}, cUV[2], (1u << 1) | (1u << 2)),
-                        addLocalVert({evalCanonicalEdgePos(origRefs4[3].front(), 0u, 1u), evalQuadSurf(0.0f, 1.0f).norm}, cUV[3], (1u << 2) | (1u << 3)),
-                    };
-                    auto buildChain = [&](u32 sideIdx, u32 c0, u32 c1, u8 sideBit, auto uvFn) {
-                        std::vector<u32> a{ca[c0]};
-                        std::vector<f32> t{0.0f};
-                        const auto& refs = origRefs4[sideIdx];
-                        if (refs.size() > 1u) {
-                            const Vec3f pfA = evalCanonicalEdgePos(refs.front(), 0u, 1u);
-                            const Vec3f pfB = evalCanonicalEdgePos(refs.back(), 1u, 1u);
-                            const Vec3d pa{pfA.x, pfA.y, pfA.z}, pb{pfB.x, pfB.y, pfB.z};
-                            const Vec3d chord = pb - pa;
-                            const f64 len2 = std::max(dot(chord, chord), 1e-24);
-                            for (size_t ri = 0; ri < refs.size(); ++ri) {
-                                const auto& origR = refs[ri];
-                                const u32 sub = edgeSub(origR.edge);
-                                const u32 kStart = (ri == 0u) ? 1u : 0u;
-                                for (u32 k = kStart; k < sub; ++k) {
-                                    const Vec3f pExact = evalCanonicalEdgePos(origR, k, sub);
-                                    const Vec3d pD{pExact.x, pExact.y, pExact.z};
-                                    const f32 s = static_cast<f32>(std::clamp(dot(pD - pa, chord) / len2, 0.0, 1.0));
-                                    const Vec2f uvP = uvFn(s);
-                                    SurfSample samp = evalQuadSurf(uvP.x, uvP.y);
-                                    samp.pos = pExact;
-                                    a.push_back(addLocalVert(samp, evalQuadUv(uvP.x, uvP.y), sideBit));
-                                    t.push_back(s);
-                                }
-                            }
-                        } else {
-                            const auto& origR = refs[0];
-                            const u32 sub = edgeSub(origR.edge);
-                            for (u32 k = 1u; k < sub; ++k) {
-                                const f32 s = static_cast<f32>(k) / static_cast<f32>(sub);
-                                const Vec2f uvP = uvFn(s);
-                                SurfSample samp = evalQuadSurf(uvP.x, uvP.y);
-                                samp.pos = evalCanonicalEdgePos(origR, k, sub);
-                                a.push_back(addLocalVert(samp, evalQuadUv(uvP.x, uvP.y), sideBit));
-                                t.push_back(s);
-                            }
-                        }
-                        a.push_back(ca[c1]);
-                        t.push_back(1.0f);
-                        return std::pair{std::move(a), std::move(t)};
-                    };
-                    auto [s0A, s0T] = buildChain(0, 0, 1, 1u << 0, [](f32 s) { return Vec2f{s, 0.0f}; });
-                    auto [s1A, s1T] = buildChain(1, 1, 2, 1u << 1, [](f32 s) { return Vec2f{1.0f, s}; });
-                    auto [s2A, s2T] = buildChain(2, 2, 3, 1u << 2, [](f32 s) { return Vec2f{1.0f - s, 1.0f}; });
-                    auto [s3A, s3T] = buildChain(3, 3, 0, 1u << 3, [](f32 s) { return Vec2f{0.0f, 1.0f - s}; });
-
-                    const u32 effNu = std::clamp<u32>(static_cast<u32>(std::max(s0A.size() - 1, s2A.size() - 1)), 2u, kFastPatchMaxSubdiv);
-                    const u32 effNv = std::clamp<u32>(static_cast<u32>(std::max(s1A.size() - 1, s3A.size() - 1)), 2u, kFastPatchMaxSubdiv);
-                    const u32 iw = effNu - 1u, ih = effNv - 1u;
-                    std::vector<u32> inA(static_cast<size_t>(iw) * ih);
-                    for (u32 j = 0; j < ih; ++j) {
-                        const f32 v = static_cast<f32>(j + 1u) / static_cast<f32>(effNv);
-                        for (u32 i = 0; i < iw; ++i) {
-                            const f32 u = static_cast<f32>(i + 1u) / static_cast<f32>(effNu);
-                            inA[static_cast<size_t>(j) * iw + i] = addLocalVert(evalQuadSurf(u, v), evalQuadUv(u, v), 0u);
-                        }
-                    }
-                    for (u32 j = 0; j + 1 < ih; ++j) {
-                        for (u32 i = 0; i + 1 < iw; ++i) {
-                            const u32 a = inA[static_cast<size_t>(j) * iw + i];
-                            const u32 b = inA[static_cast<size_t>(j) * iw + i + 1];
-                            const u32 c = inA[static_cast<size_t>(j + 1) * iw + i + 1];
-                            const u32 d = inA[static_cast<size_t>(j + 1) * iw + i];
-                            emitLocalTri(a, b, c);
-                            emitLocalTri(a, c, d);
-                        }
-                    }
-                    std::vector<u32> i0A, i1A, i2A, i3A;
-                    std::vector<f32> i0T, i1T, i2T, i3T;
-                    for (u32 i = 0; i < iw; ++i) { i0A.push_back(inA[i]); i0T.push_back(static_cast<f32>(i + 1u) / static_cast<f32>(effNu)); }
-                    for (u32 j = 0; j < ih; ++j) { i1A.push_back(inA[j * iw + (iw - 1)]); i1T.push_back(static_cast<f32>(j + 1u) / static_cast<f32>(effNv)); }
-                    for (u32 i = 0; i < iw; ++i) { i2A.push_back(inA[(ih - 1) * iw + (iw - 1 - i)]); i2T.push_back(static_cast<f32>(i + 1u) / static_cast<f32>(effNu)); }
-                    for (u32 j = 0; j < ih; ++j) { i3A.push_back(inA[(ih - 1 - j) * iw]); i3T.push_back(static_cast<f32>(j + 1u) / static_cast<f32>(effNv)); }
-                    stitchLocal(s0A, s0T, i0A, i0T);
-                    stitchLocal(s1A, s1T, i1A, i1T);
-                    stitchLocal(s2A, s2T, i2A, i2T);
-                    stitchLocal(s3A, s3T, i3A, i3T);
-                    continue;
-                }
-                const u32 nu = isOrganic ? subdiv : std::max(edgeSub(loop[0].edge), edgeSub(loop[2].edge));
-                const u32 nv = isOrganic ? subdiv : std::max(edgeSub(loop[1].edge), edgeSub(loop[3].edge));
-                const auto arcB = edgeArcTable(cage, loop[0].edge, loop[0].reversed, nu);
-                const auto arcR = edgeArcTable(cage, loop[1].edge, loop[1].reversed, nv);
-                const auto arcT = edgeArcTable(cage, loop[2].edge, !loop[2].reversed, nu);
-                const auto arcL = edgeArcTable(cage, loop[3].edge, !loop[3].reversed, nv);
-
-                const u32 nx1 = nu + 1;
-                std::vector<u32> grid(static_cast<size_t>(nx1) * (nv + 1));
-                for (u32 j = 0; j <= nv; ++j) {
-                    for (u32 i = 0; i <= nu; ++i) {
-                        const f32 u = static_cast<f32>(i) / static_cast<f32>(nu);
-                        const f32 v = static_cast<f32>(j) / static_cast<f32>(nv);
-                        SurfSample s = isOrganic
-                                           ? evalOrgQuadCpu(oc0, oc1, oc2, oc3, u, v, flip ? -1.0f : 1.0f)
-                                           : evalQuadGregory(pkt, u, v);
-                        if (j == 0)       s.pos = evalCanonicalEdgePos(loop[0], i, nu);
-                        else if (j == nv) s.pos = evalCanonicalEdgePos(loop[2], nu - i, nu);
-                        else if (i == nu) s.pos = evalCanonicalEdgePos(loop[1], j, nv);
-                        else if (i == 0)  s.pos = evalCanonicalEdgePos(loop[3], nv - j, nv);
-
-                        const f64 u0 = arcB[i], u1 = arcT[i], v0 = arcL[j], v1 = arcR[j];
-                        const f64 du = u1 - u0, dv = v1 - v0;
-                        const f64 denom = (1.0 - du * dv);
-                        const f64 ua = (u0 + du * v0) / (std::abs(denom) > 1e-12 ? denom : 1.0);
-                        const f64 va = v0 + dv * ua;
-                        const Vec2f uv{
-                            static_cast<f32>((1.0 - ua) * (1.0 - va) * cUV[0].x + ua * (1.0 - va) * cUV[1].x + ua * va * cUV[2].x + (1.0 - ua) * va * cUV[3].x),
-                            static_cast<f32>((1.0 - ua) * (1.0 - va) * cUV[0].y + ua * (1.0 - va) * cUV[1].y + ua * va * cUV[2].y + (1.0 - ua) * va * cUV[3].y)
-                        };
-                        const bool onEdge = (i == 0 || i == nu || j == 0 || j == nv);
-                        grid[j * nx1 + i] = pushVertex(s, uv, onEdge);
-                    }
-                }
-                for (u32 j = 0; j < nv; ++j) {
-                    for (u32 i = 0; i < nu; ++i) {
-                        const u32 a = grid[j * nx1 + i];
-                        const u32 b = grid[j * nx1 + (i + 1)];
-                        const u32 c = grid[(j + 1) * nx1 + (i + 1)];
-                        const u32 d = grid[(j + 1) * nx1 + i];
-                        u8 m1 = 0;
-                        if (i + 1 == nu) m1 |= 1u; // bc = right cage edge
-                        if (j == 0)      m1 |= 4u; // ab = bottom cage edge
-                        u8 m2 = 0;
-                        if (j + 1 == nv) m2 |= 1u; // cd = top cage edge
-                        if (i == 0)      m2 |= 2u; // da = left cage edge
-                        emitTri(a, b, c, flip, m1);
-                        emitTri(a, c, d, flip, m2);
-                    }
-                }
-            } else if (sides == 3) {
-                Vec3f tc0[4], tc1[4], tc2[4];
-                if (isOrganic) {
-                    loadOrientedEdgeCP(cage, loop[0], tc0);
-                    loadOrientedEdgeCP(cage, loop[1], tc1);
-                    loadOrientedEdgeCP(cage, loop[2], tc2);
-                }
-                const u32 nTri = isOrganic ? subdiv : std::max({edgeSub(loop[0].edge), edgeSub(loop[1].edge), edgeSub(loop[2].edge)});
-                const u32 n1 = nTri + 1;
-                std::vector<u32> grid(n1 * n1, kInvalidU32);
-                for (u32 j = 0; j <= nTri; ++j) {
-                    for (u32 i = 0; i <= nTri - j; ++i) {
-                        const f32 w1 = static_cast<f32>(i) / static_cast<f32>(nTri);
-                        const f32 w2 = static_cast<f32>(j) / static_cast<f32>(nTri);
-                        const f32 w0 = std::max(0.0f, 1.0f - w1 - w2);
-                        SurfSample s = isOrganic
-                                           ? evalOrgTriCpu(tc0, tc1, tc2, w1, w2, flip ? -1.0f : 1.0f)
-                                           : evalTriGregory(pkt, w1, w2);
-                        if (j == 0)            s.pos = evalCanonicalEdgePos(loop[0], i, nTri);
-                        else if (i + j == nTri) s.pos = evalCanonicalEdgePos(loop[1], j, nTri);
-                        else if (i == 0)       s.pos = evalCanonicalEdgePos(loop[2], nTri - j, nTri);
-                        const Vec2f uv{
-                            w0 * cUV[0].x + w1 * cUV[1].x + w2 * cUV[2].x,
-                            w0 * cUV[0].y + w1 * cUV[1].y + w2 * cUV[2].y
-                        };
-                        const bool onEdge = (i == 0 || j == 0 || i + j == nTri);
-                        grid[j * n1 + i] = pushVertex(s, uv, onEdge);
-                    }
-                }
-                for (u32 j = 0; j < nTri; ++j) {
-                    for (u32 i = 0; i < nTri - j; ++i) {
-                        const u32 a = grid[j * n1 + i];
-                        const u32 b = grid[j * n1 + (i + 1)];
-                        const u32 c = grid[(j + 1) * n1 + i];
-                        u8 m1 = 0;
-                        if (i + j + 1 == nTri) m1 |= 1u;
-                        if (i == 0)            m1 |= 2u;
-                        if (j == 0)            m1 |= 4u;
-                        emitTri(a, b, c, flip, m1);
-                        if (i + j + 1 < nTri) {
-                            const u32 d = grid[(j + 1) * n1 + (i + 1)];
-                            emitTri(b, d, c, flip, 0u);
-                        }
-                    }
-                }
-            } else if (sides == 5) {
-                Vec3f oPent[5][4];
-                if (isOrganic) {
-                    for (int k = 0; k < 5; ++k) loadOrientedEdgeCP(cage, loop[k], oPent[k]);
-                }
-                const u32 nPent = isOrganic ? subdiv : std::max({edgeSub(loop[0].edge), edgeSub(loop[1].edge), edgeSub(loop[2].edge), edgeSub(loop[3].edge), edgeSub(loop[4].edge)});
-                auto evalPentSample = [&](f32 px, f32 py) -> SurfSample {
-                    return isOrganic ? evalOrgPentCpu(oPent, px, py, flip ? -1.0f : 1.0f)
-                                     : evalPentGregory(pkt, px, py);
-                };
-                const u32 vC = pushVertex(evalPentSample(0.0f, 0.0f), evalPentMVC(0.0f, 0.0f, cUV), false);
-                if (nPent == 1) {
-                    u32 cv[5]{};
-                    for (int k = 0; k < 5; ++k) {
-                        SurfSample samp = evalPentSample(kPentVX[k], kPentVY[k]);
-                        samp.pos = evalCanonicalEdgePos(loop[k], 0u, 1u);
-                        cv[k] = pushVertex(samp, evalPentMVC(kPentVX[k], kPentVY[k], cUV), true);
-                    }
-                    for (int k = 0; k < 5; ++k) {
-                        emitTri(cv[k], cv[(k + 1) % 5], vC, flip, 4u);
-                    }
-                } else if (nPent % 2 == 0) {
-                    const u32 M = nPent / 2;
-                    f32 mX[5]{}, mY[5]{};
-                    for (int k = 0; k < 5; ++k) {
-                        const int nk = (k + 1) % 5;
-                        mX[k] = 0.5f * (kPentVX[k] + kPentVX[nk]);
-                        mY[k] = 0.5f * (kPentVY[k] + kPentVY[nk]);
-                    }
-                    for (int k = 0; k < 5; ++k) {
-                        const int prev = (k + 4) % 5;
-                        const u32 m1 = M + 1;
-                        std::vector<u32> g(m1 * m1);
-                        for (u32 t = 0; t <= M; ++t) {
-                            for (u32 s = 0; s <= M; ++s) {
-                                if (s == M && t == M) {
-                                    g[t * m1 + s] = vC;
-                                    continue;
-                                }
-                                const f32 fs = static_cast<f32>(s) / static_cast<f32>(M);
-                                const f32 ft = static_cast<f32>(t) / static_cast<f32>(M);
-                                const f32 x = (1.0f - fs) * (1.0f - ft) * kPentVX[k] + fs * (1.0f - ft) * mX[k] + (1.0f - fs) * ft * mX[prev];
-                                const f32 y = (1.0f - fs) * (1.0f - ft) * kPentVY[k] + fs * (1.0f - ft) * mY[k] + (1.0f - fs) * ft * mY[prev];
-                                SurfSample samp = evalPentSample(x, y);
-                                if (t == 0)      samp.pos = evalCanonicalEdgePos(loop[k], s, nPent);
-                                else if (s == 0) samp.pos = evalCanonicalEdgePos(loop[prev], nPent - t, nPent);
-                                g[t * m1 + s] = pushVertex(samp, evalPentMVC(x, y, cUV), t == 0 || s == 0);
-                            }
-                        }
-                        for (u32 t = 0; t < M; ++t) {
-                            for (u32 s = 0; s < M; ++s) {
-                                const u32 a = g[t * m1 + s];
-                                const u32 b = g[t * m1 + (s + 1)];
-                                const u32 c = g[(t + 1) * m1 + (s + 1)];
-                                const u32 d = g[(t + 1) * m1 + s];
-                                emitTri(a, b, c, flip, t == 0 ? 4u : 0u);
-                                emitTri(a, c, d, flip, s == 0 ? 2u : 0u);
-                            }
-                        }
-                    }
-                } else {
-                    // Odd N >= 3: concentric pentagonal rings (matching index.html lines 42599-42630)
-                    const u32 R = (nPent + 1) / 2;
-                    struct Ring { u32 segs; std::vector<u32> verts; };
-                    std::vector<Ring> rings;
-                    rings.reserve(R);
-                    for (u32 r = 1; r <= R; ++r) {
-                        const u32 segs = 2u * r - 1u;
-                        const f32 sc   = static_cast<f32>(r) / static_cast<f32>(R);
-                        Ring ring{segs, {}};
-                        ring.verts.reserve(5u * segs);
-                        for (int k = 0; k < 5; ++k) {
-                            const int nk = (k + 1) % 5;
-                            for (u32 j = 0; j < segs; ++j) {
-                                const f32 f = static_cast<f32>(j) / static_cast<f32>(segs);
-                                const f32 x = sc * (kPentVX[k] + (kPentVX[nk] - kPentVX[k]) * f);
-                                const f32 y = sc * (kPentVY[k] + (kPentVY[nk] - kPentVY[k]) * f);
-                                SurfSample samp = evalPentSample(x, y);
-                                if (r == R) samp.pos = evalCanonicalEdgePos(loop[k], j, segs);
-                                ring.verts.push_back(pushVertex(samp, evalPentMVC(x, y, cUV), r == R));
-                            }
-                        }
-                        rings.push_back(std::move(ring));
-                    }
-                    for (u32 k = 0; k < 5; ++k) {
-                        emitTri(rings[0].verts[k], rings[0].verts[(k + 1) % 5], vC, flip, 0u);
-                    }
-                    for (size_t r = 0; r + 1 < rings.size(); ++r) {
-                        const auto& inner = rings[r];
-                        const auto& outer = rings[r + 1];
-                        const u32 ki = inner.segs, ko = outer.segs;
-                        const bool outerIsCage = (r + 1 == rings.size() - 1);
-                        auto inIdx  = [&](u32 k, u32 j) { return (k * ki + j) % (5u * ki); };
-                        auto outIdx = [&](u32 k, u32 j) { return (k * ko + j) % (5u * ko); };
-                        for (u32 k = 0; k < 5; ++k) {
-                            const u8 cageMask = outerIsCage ? 4u : 0u;
-                            emitTri(outer.verts[outIdx(k, 0)], outer.verts[outIdx(k, 1)], inner.verts[inIdx(k, 0)], flip, cageMask);
-                            for (u32 j = 0; j < ki; ++j) {
-                                const u32 a = outer.verts[outIdx(k, j + 1)];
-                                const u32 b = outer.verts[outIdx(k, j + 2)];
-                                const u32 c = inner.verts[inIdx(k, j + 1)];
-                                const u32 d = inner.verts[inIdx(k, j)];
-                                emitTri(a, b, c, flip, cageMask);
-                                emitTri(a, c, d, flip, 0u);
-                            }
-                            emitTri(outer.verts[outIdx(k, ko - 1)], outer.verts[outIdx(k, ko)], inner.verts[inIdx(k, ki)], flip, cageMask);
-                        }
-                    }
-                }
-            } else if (sides == 2) {
-                Vec3f oDig0[4], oDig1[4];
-                if (isOrganic) {
-                    loadOrientedEdgeCP(cage, loop[0], oDig0);
-                    loadOrientedEdgeCP(cage, loop[1], oDig1);
-                }
-                auto evalDigSample = [&](f32 u, f32 v) -> SurfSample {
-                    return isOrganic ? evalOrgDigonCpu(oDig0, oDig1, u, v, flip ? -1.0f : 1.0f)
-                                     : evalDigonGregory(pkt, u, v);
-                };
-                const u32 nDig = isOrganic ? subdiv : std::max(edgeSub(loop[0].edge), edgeSub(loop[1].edge));
-                const u32 M = std::max(2u, (nDig + 1u) / 2u);
-                auto uvDig = [&](f32 u, f32 v) -> Vec2f {
-                    if (cUV.size() >= 4) {
-                        return {
-                            (1 - u) * (1 - v) * cUV[0].x + u * (1 - v) * cUV[1].x + u * v * cUV[2].x + (1 - u) * v * cUV[3].x,
-                            (1 - u) * (1 - v) * cUV[0].y + u * (1 - v) * cUV[1].y + u * v * cUV[2].y + (1 - u) * v * cUV[3].y
-                        };
-                    }
-                    return {
-                        cUV[0].x + (cUV[1].x - cUV[0].x) * u,
-                        cUV[0].y + (cUV[1].y - cUV[0].y) * u + (v - 0.5f) * 0.25f * std::sin(kPiF * u)
-                    };
-                };
-                SurfSample sStart = evalDigSample(0.0f, 0.5f);
-                sStart.pos = evalCanonicalEdgePos(loop[0], 0u, nDig);
-                SurfSample sEnd = evalDigSample(1.0f, 0.5f);
-                sEnd.pos = evalCanonicalEdgePos(loop[0], nDig, nDig);
-                const u32 vStart = pushVertex(sStart, uvDig(0.0f, 0.5f), true);
-                const u32 vEnd   = pushVertex(sEnd, uvDig(1.0f, 0.5f), true);
-                if (nDig == 1) {
-                    const u32 vm = pushVertex(evalDigSample(0.5f, 0.5f), uvDig(0.5f, 0.5f), false);
-                    emitTri(vStart, vEnd, vm, flip, 4u);
-                } else {
-                    std::vector<std::vector<u32>> cols;
-                    cols.reserve(nDig - 1);
-                    for (u32 i = 1; i < nDig; ++i) {
-                        std::vector<u32> col(M + 1);
-                        const f32 u = static_cast<f32>(i) / static_cast<f32>(nDig);
-                        for (u32 j = 0; j <= M; ++j) {
-                            const f32 v = static_cast<f32>(j) / static_cast<f32>(M);
-                            SurfSample samp = evalDigSample(u, v);
-                            if (j == 0)      samp.pos = evalCanonicalEdgePos(loop[0], i, nDig);
-                            else if (j == M) samp.pos = evalCanonicalEdgePos(loop[1], nDig - i, nDig);
-                            col[j] = pushVertex(samp, uvDig(u, v), j == 0 || j == M);
-                        }
-                        cols.push_back(std::move(col));
-                    }
-                    for (u32 j = 0; j < M; ++j) {
-                        emitTri(vStart, cols[0][j], cols[0][j + 1], flip, j == 0 ? 4u : (j + 1 == M ? 2u : 0u));
-                    }
-                    for (size_t i = 0; i + 1 < cols.size(); ++i) {
-                        for (u32 j = 0; j < M; ++j) {
-                            emitTri(cols[i][j], cols[i + 1][j], cols[i + 1][j + 1], flip, j == 0 ? 4u : 0u);
-                            emitTri(cols[i][j], cols[i + 1][j + 1], cols[i][j + 1], flip, j + 1 == M ? 2u : 0u);
-                        }
-                    }
-                    const auto& lastCol = cols.back();
-                    for (u32 j = 0; j < M; ++j) {
-                        emitTri(lastCol[j], vEnd, lastCol[j + 1], flip, j == 0 ? 4u : (j + 1 == M ? 1u : 0u));
-                    }
-                }
-            }
-        } else {
-            // Flat cap (>5 sides OR planar cell with holes): triangulate all loops via cad::triangulatePolygons2D
-            // and emit exact boundary edge flags (zero ear-clipping diagonals!)
-            std::vector<std::vector<Vec3d>> loopPos3D;
-            loopPos3D.reserve(cell.loops.size());
-            for (const auto& lp : cell.loops) {
-                std::vector<Vec3d> rp;
-                for (const auto& r : lp) {
-                    const u32 es = edgeSub(r.edge);
-                    for (u32 k = 0; k < es; ++k) {
-                        const Vec3f p = evalCanonicalEdgePos(r, k, es);
-                        rp.push_back({p.x, p.y, p.z});
-                    }
-                }
-                if (rp.size() >= 3) loopPos3D.push_back(std::move(rp));
-            }
-            if (loopPos3D.empty()) continue;
-
-            const auto& outer = loopPos3D[0];
-            Vec3d newell{0.0, 0.0, 0.0};
-            for (size_t i = 0; i < outer.size(); ++i) {
-                const Vec3d& a = outer[i];
-                const Vec3d& b = outer[(i + 1) % outer.size()];
-                newell.x += (a.y - b.y) * (a.z + b.z);
-                newell.y += (a.z - b.z) * (a.x + b.x);
-                newell.z += (a.x - b.x) * (a.y + b.y);
-            }
-            const f64 nLen = length(newell);
-            if (nLen <= 1e-18) continue;
-            const Vec3d nD = newell * (1.0 / nLen);
-            const Vec3d axU = normalize(std::abs(nD.x) < 0.8 ? cross(nD, {1.0, 0.0, 0.0}) : cross(nD, {0.0, 1.0, 0.0}));
-            const Vec3d axV = cross(nD, axU);
-            const Vec3d orig = outer[0];
-
-            std::vector<std::vector<Vec2d>> loops2D;
-            std::vector<Vec3f> flatPos3F;
-            f64 minU = 1e30, maxU = -1e30, minV = 1e30, maxV = -1e30;
-            for (const auto& rp : loopPos3D) {
-                std::vector<Vec2d> l2;
-                l2.reserve(rp.size());
-                for (const Vec3d& p : rp) {
-                    const Vec3d d = p - orig;
-                    const f64 u = dot(d, axU);
-                    const f64 v = dot(d, axV);
-                    minU = std::min(minU, u); maxU = std::max(maxU, u);
-                    minV = std::min(minV, v); maxV = std::max(maxV, v);
-                    l2.push_back({u, v});
-                    flatPos3F.push_back(p.toFloat());
-                }
-                loops2D.push_back(std::move(l2));
-            }
-
-            std::vector<Vec2d> triVerts2D;
-            std::vector<u32>   capTris;
-            std::vector<u8>    capEdges;
-            std::vector<u32>   vertOrigIdx;
-            if (!cad::triangulatePolygons2D(loops2D, triVerts2D, capTris, &capEdges, &vertOrigIdx)) continue;
-
-            const Vec3f outN = flip ? (-nD).toFloat() : nD.toFloat();
-            const f64 span = std::max({maxU - minU, maxV - minV, 1e-6});
-            std::vector<u32> capVerts(triVerts2D.size());
-            for (size_t i = 0; i < triVerts2D.size(); ++i) {
-                const u32 srcI = (i < vertOrigIdx.size() && vertOrigIdx[i] < flatPos3F.size()) ? vertOrigIdx[i] : 0u;
-                const Vec2f uv{
-                    static_cast<f32>((triVerts2D[i].x - minU) / span),
-                    static_cast<f32>((triVerts2D[i].y - minV) / span)
-                };
-                capVerts[i] = pushVertex({flatPos3F[srcI], outN}, uv, true);
-            }
-            for (size_t t = 0; t + 2 < capTris.size(); t += 3) {
-                const u8 ef = (t / 3 < capEdges.size()) ? capEdges[t / 3] : 0u;
-                emitTri(capVerts[capTris[t]], capVerts[capTris[t + 1]], capVerts[capTris[t + 2]], flip, ef);
-            }
-        }
-    }
-
-    if (outMesh.indices.empty()) {
+    outMesh = {};
+    RmfRibbonPlan plan;
+    if (!buildRmfRibbonPlan(cage, options, plan, outError)) return false;
+    if (plan.indices.empty()) {
         if (outError) *outError = "SplinePatch produced zero triangles";
         return false;
     }
-    if (options.outLodProfile && lodScale == 1.0f) {
-        const auto full = isOrganic || edgeSubdivs.empty() ? subdiv : *std::max_element(edgeSubdivs.begin(), edgeSubdivs.end());
-        *options.outLodProfile = {full, patch_lod::averageSize(inCells, inCage.segments, inCage.vertices,
-            [](const auto& vertex) { return vertex.pos; })};
+    const bool organic = plan.mode == SplinePatchMode::Organic;
+    const auto scale = options.coordScale > 0 ? options.coordScale : 1.0;
+    const auto invScale = static_cast<f32>(1.0 / scale);
+    // The same alias tasks, triangle order, source-cell IDs, seams and UVs
+    // back both compute and CPU consumers. Only interior positions need evaluation.
+    CanonicalMesh mesh;
+    mesh.name = "SplinePatch";
+    mesh.positions.resize(plan.aliasCount);
+    mesh.indices = std::move(plan.indices);
+    mesh.vertexEdgeFlags = std::move(plan.aliasEdgeFlags);
+    mesh.triEdgeFlags = std::move(plan.triEdgeFlags);
+    mesh.triCellIds = std::move(plan.triCellIds);
+    mesh.patchHardEdges = std::move(plan.patchHardEdges);
+    mesh.uvs = std::move(plan.aliasUvs);
+    mesh.hasAuthoredUv = plan.hasAuthoredUv;
+    for (const auto& [id, p] : plan.exactBoundaryPosOverrides) mesh.positions[id] = p * invScale;
+    RibbonCell cell{plan};
+    if (organic) {
+        mesh.normals.resize(plan.aliasCount);
+        for (size_t k = 0; k < plan.cellDefs.size(); k += 8) {
+            if (plan.cellDefs[k] != 6) continue;
+            // Caps have only rim aliases. Other cells supply analytic normals below.
+            mesh.computeSmoothNormals();
+            break;
+        }
     }
-    outMesh.hasAuthoredUv = (options.patchUV != nullptr);
-    outMesh.recomputeBounds();
+    for (u32 i = 0; i < plan.aliasCount; ++i) {
+        const auto* task = &plan.aliasTasks[4ull * i];
+        const auto* def = &plan.cellDefs[8ull * (task[0] & 0x7fffffffu)];
+        if (!organic && mesh.vertexEdgeFlags[i]) continue;
+        if (def[0] == 6u) continue; // Flat caps use exact rim positions.
+        if (!cell.prepare(cage, scale, def, outError)) return false;
+        const auto uv = cell.grid(std::bit_cast<f32>(task[2]), std::bit_cast<f32>(task[3]));
+        if (!organic) {
+            mesh.positions[i] = cell.position(uv.x, uv.y).toFloat() * invScale;
+        } else {
+            const auto [u, v] = uv.toFloat();
+            const auto flip = def[1] & 1u ? -1.0f : 1.0f;
+            const auto& c = cell.cp;
+            const auto sample = def[0] == 4 ? evalOrgQuadCpu(c[0], c[1], c[2], c[3], u, v, flip)
+                              : def[0] == 3 ? evalOrgTriCpu(c[0], c[1], c[2], u, v, flip)
+                              : def[0] == 5 ? evalOrgPentCpu(c, u, v, flip, cell.patch)
+                                            : evalOrgDigonCpu(c[0], c[1], u, v, flip);
+            if (!mesh.vertexEdgeFlags[i]) mesh.positions[i] = sample.pos * invScale;
+            mesh.normals[i] = sample.norm;
+        }
+    }
+    if (!organic) mesh.computePatchAliasNormals(*mesh.patchHardEdges);
+    mesh.recomputeBounds();
+    outMesh = std::move(mesh);
+    return true;
+}
+
+bool readSplinePatchSettings(const SplineAuthoringBlob& blob, SplinePatchMode& mode, u32& subdiv, bool& autoLod) {
+    if (auto m = blob.findStringParam("mode"))
+        mode = *m == "organic" ? SplinePatchMode::Organic : SplinePatchMode::Cad;
+    if (auto n = blob.findNumberParam("subdivision")) {
+        if (!patch_lod::validSubdivision(*n)) return false;
+        subdiv = static_cast<u32>(*n);
+    } else if (auto legacy = blob.findNumberParam("fsubdivision"); legacy && *legacy != 0) {
+        if (!patch_lod::validSubdivision(*legacy)) return false;
+        mode = SplinePatchMode::Organic;
+        subdiv = static_cast<u32>(*legacy);
+    }
+    if (auto lod = blob.findBoolParam("auto lod")) autoLod = *lod;
     return true;
 }
 
@@ -2964,22 +1729,7 @@ bool SplinePatchGenerator::generate(const GeneratorInputBlob& input, CanonicalMe
     if (!blob.data.has_value()) return false;
 
     SplinePatchOptions opts{};
-    if (auto m = blob.findStringParam("mode")) {
-        opts.mode = (*m == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
-    }
-    if (auto sub = blob.findNumberParam("subdivision")) {
-        opts.subdiv = (std::isfinite(*sub) && *sub >= 0.5)
-                          ? static_cast<u32>(std::clamp(std::floor(*sub + 0.5), 1.0, static_cast<f64>(kFastPatchMaxSubdiv)))
-                          : 6u;
-    } else if (auto fsub = blob.findNumberParam("fsubdivision")) {
-        if (std::isfinite(*fsub) && *fsub >= 0.5) {
-            opts.mode   = SplinePatchMode::Organic;
-            opts.subdiv = static_cast<u32>(std::clamp(std::floor(*fsub + 0.5), 1.0, static_cast<f64>(kFastPatchMaxSubdiv)));
-        } else {
-            opts.mode = SplinePatchMode::Cad;
-        }
-    }
-    if (auto lod = blob.findBoolParam("auto lod")) opts.autoLod = *lod;
+    if (!readSplinePatchSettings(blob, opts.mode, opts.subdiv, opts.autoLod)) return false;
 
     return evaluateSplinePatch(*blob.data, opts, outMesh);
 }

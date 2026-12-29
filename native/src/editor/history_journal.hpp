@@ -34,6 +34,10 @@ public:
     const Stack& pending() const noexcept { return pending_; }
     Stack& writable() noexcept { return recording_ ? pending_ : undo_; }
     auto depth(bool back) const noexcept { return branch(back).size(); }
+    HistoryCut cut(uint64_t bytes, uint64_t budget, const Stack* protect = nullptr) const {
+        return historyCut({undo_.size(), protect == &undo_ ? 1u : 0u},
+                          {redo_.size(), protect == &redo_ ? 1u : 0u}, bytes, budget);
+    }
     const Entry* head(bool back) const noexcept {
         const auto& stack = branch(back);
         return stack.empty() ? nullptr : &stack.back();

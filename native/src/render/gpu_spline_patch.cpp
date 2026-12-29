@@ -143,20 +143,7 @@ bool Dx12SplinePatchGenerator::dispatchGenerate(const GeneratorInputBlob& input,
         return false;
     }
     SplinePatchOptions opts{};
-    if (auto m = blob.findStringParam("mode")) {
-        opts.mode = (*m == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
-    }
-    if (auto sub = blob.findNumberParam("subdivision")) {
-        const i32 s = static_cast<i32>(std::lround(*sub));
-        if (s > 0) opts.subdiv = static_cast<u32>(std::clamp(s, 1, static_cast<i32>(kFastPatchMaxSubdiv)));
-    } else if (auto fs = blob.findNumberParam("fsubdivision")) {
-        const i32 s = static_cast<i32>(std::lround(*fs));
-        if (s > 0) {
-            opts.mode   = SplinePatchMode::Organic;
-            opts.subdiv = static_cast<u32>(std::clamp(s, 1, static_cast<i32>(kFastPatchMaxSubdiv)));
-        }
-    }
-    if (auto lod = blob.findBoolParam("auto lod")) opts.autoLod = *lod;
+    if (!readSplinePatchSettings(blob, opts.mode, opts.subdiv, opts.autoLod)) return false;
 
     RmfRibbonPlan plan{};
     if (!buildRmfRibbonPlan(*blob.data, opts, plan)) return false;
@@ -428,6 +415,7 @@ bool Dx12SplinePatchGenerator::readbackToCanonicalMesh(const RmfRibbonPlan& plan
     outMesh.uvs.resize(lastAliasCount_);
     outMesh.vertexEdgeFlags.resize(lastAliasCount_);
     outMesh.indices      = plan.indices;
+    outMesh.patchHardEdges = plan.patchHardEdges;
     outMesh.triCellIds   = plan.triCellIds;
     outMesh.triEdgeFlags = plan.triEdgeFlags;
     outMesh.hasAuthoredUv = plan.hasAuthoredUv;

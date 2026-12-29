@@ -34,9 +34,6 @@ inline Vec3d vcross(const Vec3d& a, const Vec3d& b) {
 }
 inline f64 vlen(const Vec3d& a) { return std::hypot(a.x, a.y, a.z); }
 inline f64 vdist(const Vec3d& a, const Vec3d& b) { return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z); }
-inline Vec3d vmix(const Vec3d& a, const Vec3d& b, f64 t) {
-    return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
-}
 inline bool isFinitePt(const Vec3d& p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); }
 
 inline Vec3d unitSafe(const Vec3d& e) {
@@ -60,18 +57,6 @@ inline Vec3d orthoAxis(const Vec3d& e) {
 inline u64 canonF64Bits(f64 v) {
     if (v == 0.0) v = 0.0;
     return std::bit_cast<u64>(v);
-}
-
-void splitCubicAt(const std::array<Vec3d, 4>& cp, f64 t,
-                  std::array<Vec3d, 4>& left, std::array<Vec3d, 4>& right) {
-    const Vec3d n = vmix(cp[0], cp[1], t);
-    const Vec3d r = vmix(cp[1], cp[2], t);
-    const Vec3d s = vmix(cp[2], cp[3], t);
-    const Vec3d o = vmix(n, r, t);
-    const Vec3d a = vmix(r, s, t);
-    const Vec3d i = vmix(o, a, t);
-    left = {cp[0], n, o, i};
-    right = {i, a, s, cp[3]};
 }
 
 struct SpanKey {
@@ -403,8 +388,7 @@ bool splitSpan(Vec3d a, Vec3d ha, Vec3d hb, Vec3d b, f64 t, f64 unitsPerMm,
                bool hasMotionFrames, SplitSpan& out) {
     if (!isFinitePt(a) || !isFinitePt(b) || !isFinitePt(ha) || !isFinitePt(hb)) return false;
     out.t = std::clamp(std::isnan(t) ? 0.5 : t, 1e-6, 0.999999);
-    std::array<Vec3d, 4> left{}, right{};
-    splitCubicAt({a, vadd(a, ha), vadd(b, hb), b}, out.t, left, right);
+    const auto [left, right] = cubicSplitAt({a, vadd(a, ha), vadd(b, hb), b}, out.t);
     out.point = left[3];
     if (!isFinitePt(out.point)) return false;
     const f64 epsilon = 1e-9 * unitsPerMm;
@@ -419,10 +403,80 @@ bool splitSpan(Vec3d a, Vec3d ha, Vec3d hb, Vec3d b, f64 t, f64 unitsPerMm,
     return isFinitePt(out.leftA) && isFinitePt(out.leftB) && isFinitePt(out.rightA) && isFinitePt(out.rightB);
 }
 
+static std::string base36Id(u32 value, char prefix) {
+    char id[8]; // Prefix and at most seven base-36 digits for a u32.
+    char* p = id + sizeof id;
+    do {
+        *--p = "0123456789abcdefghijklmnopqrstuvwxyz"[value % 36u];
+        value /= 36u;
+    } while (value);
+    *--p = prefix;
+    return {p, id + sizeof id};
+}
+
+std::string nextBase36Id(u32& nextId, char prefix) { return base36Id(nextId++, prefix); }
+
+bool SplitPlan::prepare(u32 adjacent, u32 occupied) {
+    if (occupied == 0) {
+        if (position == kInvalidU32 || adjacent > 15) return false;
+        const bool reversed = position == 0 ? (adjacent & FirstB) != 0 :
+            !(adjacent & PrevEndA) && (adjacent & (PrevStartB | PrevEndB));
+        position = insertion(position, reversed);
+    } else if (occupied == 1) {
+        next = right; // The vertex was occupied. Retry at the next ordinal.
+    } else if (occupied != 2) return false;
+    if (occupied != 2) {
+        if (next >= kInvalidU32 - 1) return false;
+        vertex = next++;
+    }
+    if (next == kInvalidU32) return false;
+    right = next++;
+    return true;
+}
+
+u32 SplitPlan::append(SplineCageData& cage, u32 segIdx, f64 t, f64 unitsPerMm, bool preserveHandles) const {
+    if (segIdx >= cage.segments.size()) return kInvalidU32;
+    auto& left = cage.segments[segIdx];
+    if (left.a >= cage.vertices.size() || left.b >= cage.vertices.size()) return kInvalidU32;
+    SplitSpan split;
+    if (!splitSpan(cage.vertices[left.a].pos, left.ha, left.hb, cage.vertices[left.b].pos,
+                   t, unitsPerMm, preserveHandles, split)) return kInvalidU32;
+    const u32 mid = static_cast<u32>(cage.vertices.size());
+    cage.vertices.push_back({base36Id(vertex, 'v'), split.point});
+    auto tail = left;
+    tail.id = base36Id(right, 's');
+    tail.a = mid;
+    tail.ha = split.rightA;
+    tail.hb = split.rightB;
+    left.b = mid;
+    left.ha = split.leftA;
+    left.hb = split.leftB;
+    cage.segments.push_back(std::move(tail));
+    cage.nextId = next;
+    return mid;
+}
+
+bool planSplitLinks(std::span<u32> links) {
+    if (links.size() % 2) return false;
+    for (size_t i = 0; i < links.size(); i += 2) {
+        auto& at = links[i];
+        auto& kind = links[i + 1];
+        if (at == kInvalidU32 || kind > 7) return false;
+        if (kind < 2) {
+            at = SplitPlan::insertion(at, kind != 0);
+        } else {
+            // Legacy vertex loops encode the current and following vertex
+            // as 3*(A/B) + next (0 = A, 1 = B, 2 = other) above the edge codes.
+            if (kind == 3 || kind == 5) { ++at; kind = 2; }
+            else kind = 3;
+        }
+    }
+    return true;
+}
+
 u32 splitSegment(SplineCageData& cage, u32 segIdx, f64 t, f64 unitsPerMm, bool hasMotionFrames) {
-    if (segIdx >= cage.segments.size() || cage.nextId > kInvalidU32 - 2u) return kInvalidU32;
+    if (segIdx >= cage.segments.size()) return kInvalidU32;
     const auto& edge = cage.segments[segIdx];
-    if (edge.a >= cage.vertices.size() || edge.b >= cage.vertices.size()) return kInvalidU32;
     auto seq = std::find_if(cage.sequences.begin(), cage.sequences.end(), [&](const auto& q) {
         return !edge.sequence.empty() && q.id == edge.sequence;
     });
@@ -435,72 +489,29 @@ u32 splitSegment(SplineCageData& cage, u32 segIdx, f64 t, f64 unitsPerMm, bool h
     auto& ids = seq->segments;
     auto at = std::find(ids.begin(), ids.end(), segIdx);
     if (at == ids.end()) return kInvalidU32;
-    bool reversed = seq->first == edge.b;
+    SplitPlan plan{cage.nextId, static_cast<u32>(at - ids.begin())};
+    u32 adjacent = seq->first == edge.b ? SplitPlan::FirstB : 0u;
     if (at != ids.begin()) {
         const u32 prev = *(at - 1);
         if (prev >= cage.segments.size()) return kInvalidU32;
         const auto& p = cage.segments[prev];
-        reversed = p.b != edge.a && (p.b == edge.b || p.a == edge.b);
+        if (p.b == edge.a) adjacent |= SplitPlan::PrevEndA;
+        if (p.a == edge.b) adjacent |= SplitPlan::PrevStartB;
+        if (p.b == edge.b) adjacent |= SplitPlan::PrevEndB;
     }
-    SplitSpan split;
-    if (!splitSpan(cage.vertices[edge.a].pos, edge.ha, edge.hb, cage.vertices[edge.b].pos,
-                   t, unitsPerMm, hasMotionFrames, split)) return kInvalidU32;
-    const u32 mid = static_cast<u32>(cage.vertices.size());
+    if (!plan.prepare(adjacent)) return kInvalidU32;
     const u32 fIdx = static_cast<u32>(cage.segments.size());
-    cage.vertices.push_back({nextBase36Id(cage.nextId, 'v'), split.point});
-    auto right = edge;
-    right.id = nextBase36Id(cage.nextId, 's');
-    right.a = mid;
-    right.ha = split.rightA;
-    right.hb = split.rightB;
-    auto& left = cage.segments[segIdx];
-    left.b = mid;
-    left.ha = split.leftA;
-    left.hb = split.leftB;
-    cage.segments.push_back(std::move(right));
-    ids.insert(reversed ? at : at + 1, fIdx);
-
-    for (auto& cell : cage.sourceCells) {
-        for (auto& loop : cell.loops) {
-            if (std::none_of(loop.begin(), loop.end(), [&](const auto& ref) { return ref.edge == segIdx; })) continue;
-            std::vector<SplineCellEdgeRef> nextLoop;
-            nextLoop.reserve(loop.size() + 1u);
-            for (const auto& ref : loop) {
-                if (ref.edge == segIdx) {
-                    if (ref.reversed) {
-                        nextLoop.push_back({fIdx, true});
-                        nextLoop.push_back(ref);
-                    } else {
-                        nextLoop.push_back(ref);
-                        nextLoop.push_back({fIdx, false});
-                    }
-                } else {
-                    nextLoop.push_back(ref);
-                }
-            }
-            loop = std::move(nextLoop);
+    const u32 mid = plan.append(cage, segIdx, t, unitsPerMm, hasMotionFrames);
+    if (mid == kInvalidU32) return kInvalidU32;
+    ids.insert(ids.begin() + plan.position, fIdx);
+    for (auto& cell : cage.sourceCells) for (auto& loop : cell.loops) {
+        for (u32 i = static_cast<u32>(loop.size()); i-- > 0;) {
+            const auto ref = loop[i];
+            if (ref.edge == segIdx)
+                loop.insert(loop.begin() + SplitPlan::insertion(i, ref.reversed), {fIdx, ref.reversed});
         }
     }
     return mid;
-}
-
-std::string nextBase36Id(u32& nextId, char prefix) {
-    u32 v = nextId++;
-    std::string out;
-    out.push_back(prefix);
-    if (v == 0u) {
-        out.push_back('0');
-        return out;
-    }
-    char buf[16];
-    int n = 0;
-    static constexpr char kDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
-    while (v > 0u) {
-        buf[n++] = kDigits[v % 36u];
-        v /= 36u;
-    }
-    for (int i = n - 1; i >= 0; --i) out.push_back(buf[i]);
-    return out;
 }
 
 bool unsplitCubic(const std::array<Vec3d, 4>& left,
@@ -535,8 +546,7 @@ bool unsplitCubic(const std::array<Vec3d, 4>& left,
         const Vec3d ha = vmul(L[1], 1.0 / t);
         const Vec3d hb = vmul(vsub(R[2], R[3]), 1.0 / (1.0 - t));
         const std::array<Vec3d, 4> cand = {L[0], ha, vadd(R[3], hb), R[3]};
-        std::array<Vec3d, 4> p{}, q{};
-        splitCubicAt(cand, t, p, q);
+        const auto [p, q] = cubicSplitAt(cand, t);
         bool ok = true;
         for (int k = 0; k < 4; ++k) {
             if (vdist(p[k], L[k]) > tolerance || vdist(q[k], R[k]) > tolerance) {

@@ -49,6 +49,7 @@ struct RmfRibbonPlan {
 
     // Mesh topology referencing alias vertices directly (3 * triCount)
     std::vector<u32> indices;
+    std::vector<u32> patchHardEdges;
     std::vector<u32> triCellIds;   // Original cage cell index per triangle (cell selection & K.faces masks!)
     std::vector<u8>  triEdgeFlags; // Exact per-triangle 3-bit cage seam mask (bit0=bc, bit1=ca, bit2=ab — ZERO false diagonals!)
     // Optional exact canonical positions for boundary aliases on collinearly merged straight sides (watertight Boolean/stitch)
@@ -65,7 +66,7 @@ struct RmfRibbonPlan {
 // supporting SYNC-009 Dual-Mode GPU SplinePatch:
 // - CAD mode: adaptive per-edge integral tangent turn + normal-twist refinement + planar mismatched-quad flat caps +
 //   progressive 2:1 concentric-ring quad transitions + 1-row narrow strip preservation.
-// - Organic mode: uniform Subdivision 1..256 (capped by kFastPatchMaxQuads) for 1-pass Ferguson/Farin/Charrot-Gregory csOrganicEval.
+// - Organic mode: uniform Subdivision checked against the full plan footprint for 1-pass Ferguson/Farin/Charrot-Gregory csOrganicEval.
 bool buildRmfRibbonPlan(const SplineCageData& cage,
                         const SplinePatchOptions& options,
                         RmfRibbonPlan& outPlan,

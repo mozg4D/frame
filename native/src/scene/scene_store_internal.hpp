@@ -37,6 +37,16 @@ u64 vectorHeapBytes(const std::vector<T>& values) {
     return static_cast<u64>(values.capacity()) * sizeof(T);
 }
 
+inline u64 vectorHeapBytes(const FaceMaterialSlots& slots) { return slots.heapBytes(); }
+
+inline u64 materialTagHeapBytes(const MaterialFaceTag& tag) {
+    u64 bytes = vectorHeapBytes(tag.faceIndices) + vectorHeapBytes(tag.cellIndices) +
+                vectorHeapBytes(tag.cellKeys) + stringHeapBytes(tag.surfaceName) + vectorHeapBytes(tag.surfaceNames);
+    for (const auto& key : tag.cellKeys) bytes += stringHeapBytes(key);
+    for (const auto& name : tag.surfaceNames) bytes += stringHeapBytes(name);
+    return bytes;
+}
+
 u64 splineCageHeapBytes(const SplineCageData& cage);
 
 u64 patchUvHeapBytes(const PatchUvTable& table);
@@ -77,18 +87,18 @@ struct ScopedHistoryReplay {
 
 bool materialsEqualExact(const MaterialRecord& a, const MaterialRecord& b);
 
-bool materialsMatchAppearance(const MaterialRecord& a, const MaterialRecord& b);
+bool materialsMatchAppearance(const SceneStore&, const MaterialRecord&, const MaterialRecord&);
 
 std::string remapGuidHexInText(std::string text,
                                const std::unordered_map<std::string, std::string>& hexMap);
 
-bool materialRecordsEquivalent(const MaterialRecord& a, const MaterialRecord& b);
+bool materialBindingsEqual(const SceneStore&, const MaterialRecord&, const MaterialRecord&);
 
 template <typename MapFn>
 inline bool remapOrCompactMeshPalette(CanonicalMesh& cm, MapFn&& mapMat) {
     const size_t oldSz = cm.materialPalette.size();
     if (oldSz == 0u) return false;
-    std::vector<u16> slotRemap(oldSz + 1u, 0u);
+    std::vector<u32> slotRemap(oldSz + 1u, 0u);
     std::vector<u32> nextPal;
     nextPal.reserve(oldSz);
     bool changed = false;
@@ -101,16 +111,17 @@ inline bool remapOrCompactMeshPalette(CanonicalMesh& cm, MapFn&& mapMat) {
         } else {
             if (newMat != oldMat) changed = true;
             nextPal.push_back(newMat);
-            const u16 newSlot = static_cast<u16>(nextPal.size());
+            const u32 newSlot = static_cast<u32>(nextPal.size());
             slotRemap[pi + 1u] = newSlot;
-            if (newSlot != static_cast<u16>(pi + 1u)) changed = true;
+            if (newSlot != pi + 1u) changed = true;
         }
     }
     if (!changed) return false;
     cm.materialPalette = std::move(nextPal);
-    for (u16& tm : cm.triMaterialIds) {
-        tm = (tm < slotRemap.size()) ? slotRemap[tm] : 0u;
-    }
+    cm.triMaterialIds.visit([&](auto& ids) {
+        // Compaction only removes slots, so every replacement fits the old width.
+        for (auto& tm : ids) tm = static_cast<std::remove_reference_t<decltype(tm)>>(tm < slotRemap.size() ? slotRemap[tm] : 0u);
+    });
     return true;
 }
 

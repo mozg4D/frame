@@ -22,8 +22,14 @@ namespace frame {
 
 class SceneDocStore {
 public:
-    static constexpr size_t kMaxUtf16CodeUnits = doc::limit;           // 1 Mi UTF-16 code units (index.html FrameDocumentation.limit)
+    static constexpr size_t kMaxUtf16CodeUnits = doc::limit;
     static constexpr size_t kMaxHistoryChars   = 4u * 1024u * 1024u; // 4 Mi character budget across local Undo/Redo history
+
+    static bool fits(std::string_view text, std::string_view added = {}) {
+        if (text.size() <= doc::limit && added.size() <= doc::limit - text.size()) return true;
+        const auto units = utf16CodeUnitCount(text);
+        return units <= doc::limit && utf16CodeUnitCount(added) <= doc::limit - units;
+    }
 
     static bool isWhitespaceOnly(std::string_view s) {
         size_t i = 0u;
@@ -71,7 +77,6 @@ public:
     void loadFromHash(std::string text) {
         reset();
         if (isWhitespaceOnly(text)) return;
-        clampToUtf16Cap(text);
         text_ = std::move(text);
     }
 
@@ -111,7 +116,7 @@ public:
     void sealUndoBarrier() { groupSealed_ = true; }
 
     bool setText(std::string newText, bool recordUndo = true, f64 nowSec = -1.0) {
-        clampToUtf16Cap(newText);
+        if (!fits(newText)) return false;
         if (newText == text_) return false;
         if (recordUndo) {
             DocPatch patch = computeDiff(text_, newText);
@@ -244,25 +249,6 @@ private:
         return DocPatch{pref, before.substr(pref, bEnd - pref), after.substr(pref, aEnd - pref)};
     }
 
-    static void clampToUtf16Cap(std::string& s) {
-        size_t units = 0, i = 0;
-        while (i < s.size()) {
-            const u8 c = static_cast<u8>(s[i]);
-            size_t step = 1;
-            size_t addU = 1;
-            if ((c & 0x80u) == 0u)      { step = 1; addU = 1; }
-            else if ((c & 0xE0u) == 0xC0u) { step = 2; addU = 1; }
-            else if ((c & 0xF0u) == 0xE0u) { step = 3; addU = 1; }
-            else if ((c & 0xF8u) == 0xF0u) { step = 4; addU = 2; } // UTF-16 surrogate pair
-            if (i + step > s.size() || units + addU > kMaxUtf16CodeUnits) {
-                s.resize(i);
-                return;
-            }
-            i += step;
-            units += addU;
-        }
-    }
-
     static constexpr size_t kMaxUndoSteps = 256;
     std::string             text_;
     std::vector<DocPatch>   undoStack_;
@@ -274,7 +260,7 @@ private:
 };
 
 // =============================================================================
-// AuthorData Store (FrameAuthorData contract: 512 records/owner, 4096 retired tombstones, CAS revision)
+// Author data keeps ordered records and retired IDs through history replay.
 // =============================================================================
 
 struct AuthorRecord {
@@ -289,8 +275,8 @@ struct AuthorRecord {
     f64                      payloadVersion = 1.0;
     // The records array already carries its order on the wire. Old object
     // maps have no array positions and use the ID tie-break instead.
-    static constexpr u16 kUnordered = 0xffffu;
-    u16 ordinal = kUnordered;
+    static constexpr size_t kUnordered = SIZE_MAX;
+    size_t ordinal = kUnordered;
 };
 
 struct AuthorEnvelope {
@@ -299,13 +285,13 @@ struct AuthorEnvelope {
     std::unordered_map<std::string, AuthorRecord> records;
     std::unordered_set<std::string>               retired; // Tombstones (never reused within document!)
 
-    u16 ordinalForWrite(const std::string& id) const {
+    size_t ordinalForWrite(const std::string& id) const {
         if (const auto it = records.find(id); it != records.end()) return it->second.ordinal;
         // Individual deletes and subset copies can leave gaps.
-        u16 next = 0;
+        size_t next = 0;
         for (const auto& [_, row] : records) {
             if (row.ordinal == AuthorRecord::kUnordered) return AuthorRecord::kUnordered;
-            if (row.ordinal >= next) next = static_cast<u16>(row.ordinal + 1u);
+            if (row.ordinal >= next) next = row.ordinal + 1u;
         }
         return next;
     }
@@ -315,8 +301,6 @@ struct AuthorEnvelope {
 
 class AuthorDataStore {
 public:
-    static constexpr size_t kMaxRecordsPerOwner = author_rules::kMaxRecordsPerOwner;
-    static constexpr size_t kMaxRetiredPerOwner = author_rules::kMaxRetiredPerOwner;
     using Ledger = author_rules::ReservationLedger;
     Ledger reservations() const { return ledger_; }
 
@@ -369,10 +353,6 @@ public:
                 if (outError) *outError = "Record id is permanently retired in this document";
                 return false;
             }
-            if (added && curEnv.records.size() >= kMaxRecordsPerOwner) {
-                if (outError) *outError = "Owner authorData record limit (512) reached";
-                return false;
-            }
         }
         const auto prior = reservedIds(ownerGuid);
         if (added) {
@@ -383,7 +363,7 @@ public:
             }
         }
         if (auto past = absent_.find(ownerGuid); past != absent_.end()) {
-            if (prior > kMaxRetiredPerOwner || past->second.contains(rec.id)) {
+            if (past->second.contains(rec.id)) {
                 if (outError) *outError = "Cannot reuse a retired author identity";
                 return false;
             }
@@ -399,16 +379,12 @@ public:
         return true;
     }
 
-    bool remove(Guid128 ownerGuid, const std::string& id, std::string* outError = nullptr) {
+    bool remove(Guid128 ownerGuid, const std::string& id) {
         auto it = envelopes_.find(ownerGuid);
         if (it == envelopes_.end()) return false;
         AuthorEnvelope& env = it->second;
         auto rit = env.records.find(id);
         if (rit == env.records.end()) return false;
-        if (env.retired.size() >= kMaxRetiredPerOwner) {
-            if (outError) *outError = "Owner retired tombstone cap (4096) reached";
-            return false;
-        }
         env.records.erase(rit);
         env.retired.insert(id);
         ++env.revision;
@@ -510,7 +486,7 @@ public:
     }
 
     bool write(Guid128 owner, FrameFieldEntry entry, u64 expectedRevision = 0, std::string* outError = nullptr) {
-        if (entry.name.empty() || entry.name.size() > 128) {
+        if (!author_rules::isValidFieldName(entry.name)) {
             if (outError) *outError = "Invalid FrameField name";
             return false;
         }
@@ -728,7 +704,7 @@ public:
     }
 
     bool set(SceneControlProgram prog) {
-        if (prog.id.empty() || prog.id.size() > 128) return false;
+        if (prog.id.empty()) return false;
         if (prog.title.empty()) prog.title = prog.id;
         if ((prog.widgets.empty() || prog.formulas.empty()) && !prog.source.empty()) {
             std::vector<SceneControlWidget> parsedW;

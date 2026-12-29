@@ -100,30 +100,26 @@ const merge = new Function(...Object.keys(host), 'plan',
   'const options={clipboard:true},newTracks=new Map();let specs,preparedAuthor,importedAuthorData,rootMapping,authorMapping;'+
   fragment('const {K,T}=FrameHash,get=(h,f)=>plan.records','          for(let i=0;i<plan.objects.length;i++)')+
   ';return specs;').bind(null,...Object.values(host));
-for (const spare of [9,10]) {
-  // The envelope uses 178 UTF-16 units before text. Adding the key
-  // unresolved to an outbound scene link costs another ten.
-  const value = ['x'.repeat(1048576), 'y'.repeat(1048576 - 178 - spare)];
+// A remapped unresolved link can cross the old envelope threshold.
+for (const extra of [0, 1024]) {
+  const value = ['x'.repeat(1048576), 'y'.repeat(1048576 + extra)];
   const source = {hash:a,type:1,...owner([ref(d)],value)};
   data.envelope(source.authoring.authorData);
   const plan = {roots:[a],objects:[source],records:new Map()};
-  const g = {space:scene, clipboard:plan}, limit = err => err.code === 'LIMIT_EXCEEDED';
-  await assert.rejects(paste(g), spare === 9 ? limit : err => err === admitted);
+  const g = {space:scene, clipboard:plan};
+  await assert.rejects(paste(g), err => err === admitted);
   assert.equal(data.busy, false);
   assert.equal(g.copyBefore, undefined);
   assert.deepEqual(scene.meshes, []);
-  if (spare === 9) {
-    assert.equal(g.copyMapping, undefined);
-    assert.throws(() => merge(plan), limit);
-  } else {
-    assert.equal(merge(plan)[0].authoring.authorData.records[0].refs[0].unresolved, true);
-  }
+  const record=merge(plan)[0].authoring.authorData.records[0];
+  assert.equal(record.refs[0].unresolved, true);
+  assert.deepEqual(record.payload.data,value);
 }
 
 // An owner has already reached the ledger when afterCopy or the final history
 // snapshot fails. The old Redo branch and both identity namespaces must survive.
 const transferSource = ['function planRowCopy(', 'async function duplicateGizmoObjects(', 'function pasteSelection(',
-  'async function publishObjectCopy(', 'async function cancelObjectCopy(', 'function commitObjectCopy(', 'async function mergeFile(']
+  'async function publishObjectCopy(', 'async function cancelObjectCopy(', 'function sameCopyValue(', 'function copiedLinks(', 'function commitObjectCopy(', 'async function mergeFile(']
   .map(name=>fragment(name)).join('\n');
 async function transferFault(paste, fault, populated = false) {
   const none = () => {}, resident = {hash:e,name:'Resident',type:0,matrix:[1],pivot:[2]};

@@ -61,6 +61,7 @@ export async function saveReport(report, defaultName) {
 }
 
 export function decodeNativeEnvelope(tool, envelope) {
+  if (tool === 'api.batch' && Array.isArray(envelope.results)) return envelope;
   if (!envelope.ok) {
     const error = Error(envelope.message || `Native command failed: ${tool}`);
     error.code = envelope.code || 'NATIVE_COMMAND_ERROR'; error.envelope = envelope; throw error;

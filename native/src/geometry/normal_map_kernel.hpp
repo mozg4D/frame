@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+namespace frame { class JobSystem; }
+
 namespace frame::normal_map {
 
 // Keep the authored decimal settings in Float64. The image kernel narrows once
@@ -48,6 +50,7 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
                                    u32 height,
                                    std::vector<u8>& outNormalRgba,
                                    f32 strength = 3.0f,
-                                   std::string_view pathHint = {});
+                                   std::string_view pathHint = {},
+                                   JobSystem* jobs = nullptr);
 
 } // namespace frame::normal_map

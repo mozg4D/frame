@@ -24,16 +24,24 @@ namespace frame::parametric {
 // =============================================================================
 
 struct ExactMmEntry {
+    bool operator==(const ExactMmEntry&) const = default;
     f64  mm    = 0.0;
     f64  scene = 0.0;
     bool set   = false;
     void record(f64 mmVal, f64 sceneVal) { mm = mmVal; scene = sceneVal; set = true; }
+    bool assign(f64& dst, f64 mmVal, f64 mmToSceneScale = 0.001) {
+        if (resolve(dst, 1.0 / mmToSceneScale) == mmVal) return false;
+        dst = mmVal * mmToSceneScale;
+        record(mmVal, dst);
+        return true;
+    }
     f64  resolve(f64 sceneVal, f64 sceneToMmScale) const {
         return (set && sceneVal == scene) ? mm : (sceneVal * sceneToMmScale);
     }
 };
 
 struct ParamSolidDesc {
+    bool operator==(const ParamSolidDesc&) const = default;
     SplineShapeType shape = SplineShapeType::Cube; // Cube, Cylinder, Tube, Sphere, Capsule, Nut, Washer, Bolt
 
     // Cube / Cylinder / Tube / Sphere / Capsule (matching web Frame SPL1 params)
@@ -66,6 +74,7 @@ struct ParamSolidDesc {
 };
 
 struct ParamSplineDesc {
+    bool operator==(const ParamSplineDesc&) const = default;
     SplineShapeType shape = SplineShapeType::Circle; // Square, Circle, Polyhedron, Text, Helix, Gear, Pulley
 
     f64         side1          = 0.1;   // Square side 1
@@ -177,6 +186,7 @@ HardwareSelection selectHardware(SplineShapeType shape, std::string_view type, s
                                  f64 preferredLengthMm);
 void                     clampHardwareToCatalogue(ParamSolidDesc& desc);
 std::string              hardwareAutoName(const ParamSolidDesc& desc);
+std::string              editHardware(const ParamSolidDesc& before, ParamSolidDesc& next, std::string_view name);
 
 // Authoritative Car Paint Presets (single C++23 source of truth for both Native and Web WASM)
 struct CarPaintPreset {

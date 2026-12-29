@@ -327,6 +327,38 @@ export async function objectMarqueeBrowserChecks(page){
 }
 
 // Object browser marquee
+async function objectRevealChecks(page){
+  const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
+  await call('scene.new');
+  const ids=await page.evaluate(()=>{
+    const root=create('group'),branch=create('group',root.id),other=create('group',root.id);
+    root.folded=branch.folded=other.folded=true;
+    for(let i=0;i<420;i++)create('group',branch.id,'Child '+i,true);
+    let target=branch;
+    for(let i=0;i<40;i++)target=create('group',target.id,'Level '+i,true);
+    render();
+    return [target.nativeHash,root.nativeHash,other.id];
+  });
+  const checks=[],timings=[];
+  for(const [i,hash] of [ids[0],ids[0],ids[1],ids[0]].entries()){
+    const start=performance.now();
+    await call('scene.select',{ids:[hash]});
+    const r=await page.evaluate(([hash,,other])=>{
+      const row=document.getElementById('row-'+frameNodeByHash(hash).id),box=document.getElementById('obScroll');
+      const a=row?.getBoundingClientRect(),b=box.getBoundingClientRect();
+      return {visible:!!a&&a.top>=b.top&&a.bottom<=b.bottom,scroll:box.scrollTop,folded:node(other).folded,
+        selected:row?.matches('.sel[aria-selected=true]'),active:row?.id===document.getElementById('obInner').getAttribute('aria-activedescendant'),
+        mounted:box.querySelectorAll('.ob-row').length};
+    },[hash,null,ids[2]]);
+    const ms=performance.now()-start;
+    assert.ok(r.visible&&r.folded&&r.selected&&r.active&&r.mounted<80&&ms<1000,JSON.stringify({r,ms}));
+    if(i===1)assert.equal(r.scroll,checks[0].detail.scroll);
+    checks.push({name:'Reveal selection '+i,pass:true,detail:r});timings.push({name:'Reveal '+i,ms,budgetMs:1000});
+  }
+  await call('scene.new');
+  return {pass:true,checks,timings};
+}
+
 export async function objectBrowserMarqueeChecks(page,{fixture}={}){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));};
  const inspect=()=>call('scene.inspect'),same=(a,b)=>a.length===b.length&&a.every((x,i)=>Math.abs(x-b[i])<1e-7),ids=ns=>ns.map(n=>n.hash),sorted=a=>[...a].sort().join(),matrices=s=>Object.fromEntries(s.objects.map(o=>[o.hash,o.worldMatrix]));
@@ -1785,6 +1817,7 @@ export const viewportGizmoBrowserStages = [
   {id: "selectionGizmoBrowser", run: selectionGizmoBrowserChecks, script: true, isolated: true},
   {id: "selectionBoundsFlashBrowser", run: selectionBoundsFlashBrowserChecks},
   {id: "objectMarqueeBrowser", run: objectMarqueeBrowserChecks},
+  {id: "objectReveal", run: objectRevealChecks},
   {id: "objectBrowserMarquee", run: objectBrowserMarqueeChecks},
   {id: "objectClickSelection", run: objectClickSelectionChecks, script: true},
   {id: "objectEnable", run: objectEnableChecks},
