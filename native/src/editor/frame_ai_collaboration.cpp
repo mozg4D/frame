@@ -1338,6 +1338,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     if (!scene.applyProperties(propUpdates, entry))
                         return {false, "Invalid native name", {}, "INVALID_ARGUMENT"};
                 }
+                bool touchedMeshCrease = false;
                 if (changedCount) {
                     // Allocate COW mesh slots upfront for any shared crease-angle owners.
                     std::vector<u32> creaseMeshLeases;
@@ -1433,19 +1434,17 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     op.meshLeases = std::move(creaseMeshLeases);
                     op.sceneUndoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, false); };
                     op.sceneRedoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, true); };
+                    for (const auto& b : *items) {
+                        if (b.touchedMeshCrease) { touchedMeshCrease = true; break; }
+                    }
                     entry.ops.emplace_back(std::move(op));
                     applyBags(scene, *items, true);
-                    if (meshes && observeFieldRevisions() == state->fieldObservedRevisions) {
-                        for (const auto& b : *items) {
-                            if (b.touchedMeshCrease) {
-                                state->fieldObservedReplayRev = scene.historyReplayRevision();
-                                ++state->fieldCasGeneration;
-                                break;
-                            }
-                        }
-                    }
                 }
                 if (!entry.ops.empty()) scene.commitHistory(std::move(entry));
+                if (meshes && touchedMeshCrease && observeFieldRevisions() == state->fieldObservedRevisions) {
+                    state->fieldObservedReplayRev = scene.historyReplayRevision();
+                    ++state->fieldCasGeneration;
+                }
 
                 const u64 postRev = fieldGeneration();
                 const f64 postFrame = scene.animation().timeline().currentFrame;

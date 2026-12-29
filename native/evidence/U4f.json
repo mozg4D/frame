@@ -1,7 +1,7 @@
 {
   "stage": "U4f",
-  "revision": "1265de60239f497c7e1a35589527510c88399143",
-  "coreSourceId": "eb1008971cbcb5f29111ca7359a88d743236ef5eaab707ab7e444863c7b560cc",
+  "revision": "a3c78647c88b9a9dff4101ecc8549518af91f449",
+  "coreSourceId": "346383ec7eb67e43303f52689f808183f8b262be73b9e610bab77ea2274c595f",
   "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
   "browser": {
     "vendor": "nvidia",
@@ -15,7 +15,7 @@
     "sites": {
       "call": 130589,
       "entry": 886,
-      "write": 57441,
+      "write": 57442,
       "mutator": 32229,
       "case": 1332,
       "conditional": 89
@@ -26,8 +26,8 @@
       "polygonWorker/worker"
     ],
     "recoveries": 15,
-    "sourceSHA256": "7e72aaeede0a46b04c2b4e20d122dffd8be545e25e2c73a4e1e5096aae282120",
-    "sitesSHA256": "5213cf013292b94427c65b76de5a181c9cef3560a0d76f614bc709f47f2ce711"
+    "sourceSHA256": "fcf04ecfcff2ef268a6f2f29d6809372693261cecfacc9277704b28491cdc47a",
+    "sitesSHA256": "7132dd66faaf4ea42e3602358b59d1da6c53d72df6898c736b7541f7b720c37f"
   },
   "public": {
     "live": {
@@ -52,7 +52,7 @@
     }
   },
   "links": {
-    "nativeMap": "5d35199519921691afab49c0d78bf02be1315b6ef067b2baf1a7f0a719702f3e",
+    "nativeMap": "0723a0486a7527796d081412f31138dd7d6661c17aa533c0ed84439ed8bfdc24",
     "wasmMap": "162bb7da0231bbb57cc675f710ae411eb2ca251915ca12617c4005022d133e9b",
     "hardwareSelection": {
       "symbol": "frame::parametric::chooseHardware",
@@ -671,9 +671,9 @@
       "wasmExport": "frame_wasm_edit_hierarchy_v1",
       "wasmStandalone": false
     },
-    "mappedPE": "1d2da27fc9331178416936f8a5ea2a56b1f4462b478ad4b2d804a4ef613477bf",
-    "mappedText": "1960600f755b53249d95b042680edaba458df73cbf122ed8628b0c6f1f02f461",
-    "shippedText": "1960600f755b53249d95b042680edaba458df73cbf122ed8628b0c6f1f02f461",
+    "mappedPE": "4ba848ea276397eb3315344d42a8c33c1c5e3f9e6b2fcc1644146412bb03dec1",
+    "mappedText": "619e60e12bd1379c7ec01c19ff54feea765a29c0ba92101dd50d179ba5ad3d5d",
+    "shippedText": "619e60e12bd1379c7ec01c19ff54feea765a29c0ba92101dd50d179ba5ad3d5d",
     "sameCode": true,
     "sameWasm": true,
     "libraries": {
@@ -2327,7 +2327,7 @@
     "sourceBytes": {
       "applicationJs": 4012036,
       "frameWasmCore": 363750,
-      "desktopCpp": 3686168,
+      "desktopCpp": 3686159,
       "headers": 1587547,
       "commonCpp": 5479345,
       "wasmAdapterCpp": 520381
@@ -2362,25 +2362,25 @@
   "artifacts": {
     "index.html": {
       "bytes": 4248033,
-      "sha256": "853433a4fe05c5a2889e2f4f4ed1711ed88aaf14c922586a7bb69a75603812a1"
+      "sha256": "c310ef5fd4a871d4b5cee8012933c435aa2c987a91b8f8df14088649bcc0b83d"
     },
     "frame-sw.js": {
       "bytes": 6106,
-      "sha256": "54a55f677e94b67bcf1d1ce6e27e25c5508a5907fa20fcac48b6ab540c4eb1b6"
+      "sha256": "648562c6128531962ff3f7d68bfb3d3b6bd4c1a51f7343aa580a1388918ae3b5"
     },
     "Frame.html": {
-      "bytes": 9063981,
-      "sha256": "478d7b3fab295560f24c546a080c27cc26d564a1a1427520fbe94e79d0c7bb6e"
+      "bytes": 9063993,
+      "sha256": "8066df2b5b9f3a3775969bf43d0f8ec6cca681b85f412e2caf86588f162626b1"
     },
     "wasm/frame-core.wasm": {
       "bytes": 5391107,
-      "sha256": "a153796b50f8d0dc857563577eb302b6d9b5769e1a1ec48ddc16adedaaf48d5a"
+      "sha256": "be71f0dc20b7ea30b72f65e827e9ac1b399854243b0f4f2182c6d2801e99e178"
     },
     "Frame.exe": {
-      "bytes": 25051305,
-      "sha256": "1d2da27fc9331178416936f8a5ea2a56b1f4462b478ad4b2d804a4ef613477bf"
+      "bytes": 25051310,
+      "sha256": "4ba848ea276397eb3315344d42a8c33c1c5e3f9e6b2fcc1644146412bb03dec1"
     }
   },
-  "reportSHA256": "60b96445179ba755ba5a7b2a9c37ba0e4102d39c110d8792419a2063725d4520",
+  "reportSHA256": "bd4d6b7dac630c1c90f06541bd95bd21b0f3a933529bdf87edde08c4d93e7f01",
   "problems": []
 }
