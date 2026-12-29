@@ -185,7 +185,7 @@ export async function nativeBuildSources(root) {
       else if (entry.isFile() && (/\.(?:cpp|hpp|h|c|cmake|py)$/.test(entry.name) || entry.name === 'CMakeLists.txt')) paths.add(relative(root, path).split(sep).join('/'));
     }
   }
-  for (const directory of ['native/src', 'native/tests', 'native/third_party/meshoptimizer']) await walk(join(root, directory));
+  for (const directory of ['native/src', 'native/tests']) await walk(join(root, directory));
   return [...paths].sort();
 }
 
@@ -340,7 +340,7 @@ export async function nativeHarnessSelfChecks() {
   await check('Build provenance rejects changed sources and swapped executables', async () => {
     const root = await mkdtemp(join(tmpdir(), 'frame-build-receipt-test-'));
     try {
-      const sources = ['native/CMakeLists.txt', 'native/tests/CMakeLists.txt', 'native/tests/build_cpu.py', 'index.html', 'native/src/core/test.cpp', 'native/third_party/meshoptimizer/test.cpp', 'native/tests/check_runner.py', 'native/third_party/meshoptimizer/tools/build.py'];
+      const sources = ['native/CMakeLists.txt', 'native/tests/CMakeLists.txt', 'native/tests/build_cpu.py', 'index.html', 'native/src/core/test.cpp', 'native/tests/check_runner.py', 'native/src/geometry/mesh.hpp'];
       const hashes = {};
       for (const path of sources) { await mkdir(join(root, path, '..'), {recursive: true}); await writeFile(join(root, path), path); hashes[path] = digest(path); }
       const executable = join(root, 'test-executable'), receiptPath = join(root, 'receipt.json');

@@ -6,18 +6,9 @@
 
 namespace unite_surface {
 
-static inline U nextCorner(U c) { return c % 3 == 2 ? c - 2 : c + 1; }
-static inline U prevCorner(U c) { return c % 3 == 0 ? c + 2 : c - 1; }
-
-struct Rings {
-    std::vector<U> head, next;
-    explicit Rings(size_t n, const std::vector<U>& t) : head(n, none), next(t.size()) {
-        for (U i = 0; i < static_cast<U>(t.size()); ++i) {
-            next[i] = head[t[i]];
-            head[t[i]] = i;
-        }
-    }
-};
+using Rings = geometry::TriangleRings;
+using geometry::nextCorner;
+using geometry::prevCorner;
 
 struct Features {
     std::vector<V> face;

@@ -25,7 +25,7 @@ def sha(path: Path) -> str:
 
 def source_identity() -> dict[str, str]:
     files = [ROOT / "index.html", ROOT / "native/CMakeLists.txt", ROOT / "native/tests/CMakeLists.txt", Path(__file__).resolve()]
-    for folder in (ROOT / "native/src", ROOT / "native/tests", ROOT / "native/third_party/meshoptimizer"):
+    for folder in (ROOT / "native/src", ROOT / "native/tests"):
         files += [path for path in folder.rglob("*") if path.is_file() and
                   (path.suffix in (".cpp", ".hpp", ".h", ".c", ".cmake", ".py") or path.name == "CMakeLists.txt")]
     return {path.relative_to(ROOT).as_posix(): sha(path) for path in sorted(set(files))}
@@ -58,7 +58,6 @@ def main() -> int:
         commands = [
             [args.cmake, "-S", str(ROOT / "native"), "-B", str(build),
              "-DFRAME_CPU_TESTS_ONLY=ON", "-DCMAKE_BUILD_TYPE=" + config,
-             "-DFRAME_MESHOPT_DIR=" + str(ROOT / "native/third_party/meshoptimizer"),
              "-DFRAME_TEST_COVERAGE=" + ("ON" if args.coverage else "OFF")],
             [args.cmake, "--build", str(build), "--config", config, "--clean-first",
              "--target", "frame_core_tests", "frame_core_bridge", "-j", str(args.jobs)],

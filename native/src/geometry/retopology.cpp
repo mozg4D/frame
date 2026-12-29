@@ -2,9 +2,11 @@
 
 #include "geometry/cad_generators.hpp"
 #include "geometry/mesh_edit.hpp"
+#include "geometry/triangle_rings.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <queue>
@@ -253,7 +255,240 @@ bool allReferencedPositionsFinite(const CanonicalMesh& mesh) {
     return true;
 }
 
+// A UV or crease seam must collapse as one geometric edge. Preserve the
+// first source row at each exact position and never weld nearby surfaces.
+void joinProxySeams(std::span<const Vec3f> p, std::vector<u32>& indices) {
+    auto hash = [p](u32 i) {
+        auto bits = [](f32 v) { return v == 0 ? 0u : std::bit_cast<u32>(v); };
+        // Mix the high mantissa and exponent bits too. On regular grids
+        // thousands of coordinates can have precisely the same low bits.
+        u64 h = bits(p[i].x) * 0x9e3779b97f4a7c15ull;
+        h ^= bits(p[i].y) * 0xbf58476d1ce4e5b9ull;
+        h ^= bits(p[i].z) * 0x94d049bb133111ebull;
+        return static_cast<size_t>(h ^ (h >> 32));
+    };
+    auto equal = [p](u32 a, u32 b) {
+        return p[a].x == p[b].x && p[a].y == p[b].y && p[a].z == p[b].z;
+    };
+    std::unordered_set<u32, decltype(hash), decltype(equal)> rows(p.size(), hash, equal);
+    std::vector<u32> remap(p.size());
+    for (u32 i = 0; i < p.size(); ++i) remap[i] = *rows.insert(i).first;
+    for (auto& i : indices) i = remap[i];
+}
+
 } // namespace
+
+// Endpoint-only QEM for temporary geometry. Use the editor's quadrics, but
+// batch independent collapses instead of allocating a full editable mesh,
+// interpolating UVs, splitting normals or moving any original position.
+void reduceProxy(std::span<const Vec3f> p, std::vector<u32>& indices, u32 target, ProxyPurpose purpose) {
+    using geometry::nextCorner;
+    using geometry::prevCorner;
+    if (indices.size() / 3 <= target) return;
+    const bool display = purpose == ProxyPurpose::Silhouette;
+    if (display) joinProxySeams(p, indices);
+    auto point = [&](u32 v) { return Vec3d{p[v].x, p[v].y, p[v].z}; };
+    std::vector<SymQuadric> q(p.size());
+    std::vector<u32> weight(p.size()), mark(p.size(), kInvalidU32);
+    std::vector<u8> boundary(p.size());
+    Aabb3f box{};
+    size_t count = 0;
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        const u32 a = indices[i], b = indices[i + 1], c = indices[i + 2];
+        const auto face = cross(point(b) - point(a), point(c) - point(a));
+        const auto len = length(face);
+        if (!(len > 0)) continue;
+        const auto n = face * (1.0 / len);
+        const auto plane = SymQuadric::fromPlane(n.x, n.y, n.z, -dot(n, point(a)));
+        for (u32 v : {a, b, c}) {
+            if (!weight[v]++) box.expand(p[v]);
+            q[v] += plane;
+            indices[count++] = v;
+        }
+    }
+    indices.resize(count);
+    if (count / 3 <= target) return;
+    const auto extent = box.max - box.min;
+    const double limit = 0.12 * std::max({extent.x, extent.y, extent.z});
+    // Favor short edges on flat regions. Silhouette vertices have no
+    // subsequent projection and relaxation, so penalize long moves more.
+    const double lengthPenalty = display ? 0.01 : 0.001;
+    struct Collapse { u32 a, b; f64 cost; };
+    std::vector<Collapse> candidates;
+    candidates.reserve(p.size());
+    std::vector<u8> touched(p.size());
+    std::vector<u32> active;
+    active.reserve(p.size());
+    bool first = true, keepBorder = false, alternatives = false;
+    bool deferExpensive = !display;
+    while (indices.size() / 3 > target) {
+        geometry::TriangleRings rings(p.size(), indices);
+        if (first) {
+            // An unmatched directed edge is a boundary. Penalize movement
+            // across it, including on completely flat sheets.
+            for (u32 a = 0; a < p.size(); ++a) {
+                if (rings.head[a] == kInvalidU32) continue;
+                active.push_back(a);
+                for (u32 i = rings.head[a]; i != kInvalidU32; i = rings.next[i])
+                    mark[indices[nextCorner(i)]] = a;
+                for (u32 i = rings.head[a]; i != kInvalidU32; i = rings.next[i]) {
+                    const u32 b = indices[prevCorner(i)];
+                    if (mark[b] == a) continue;
+                    boundary[a] = boundary[b] = 1;
+                    const auto edge = point(b) - point(a);
+                    const auto wall = normalize(cross(edge, cross(edge, point(indices[nextCorner(i)]) - point(a))));
+                    const auto plane = SymQuadric::fromPlane(wall.x, wall.y, wall.z, -dot(wall, point(a)), 100);
+                    q[a] += plane;
+                    q[b] += plane;
+                }
+            }
+            // A triangulated disk needs at least B - 2 faces for B boundary
+            // vertices. Lock them whenever the requested patch permits it.
+            keepBorder = !display && std::count(boundary.begin(), boundary.end(), u8{1}) <= target + 2;
+            first = false;
+        }
+        candidates.clear();
+        std::erase_if(active, [&](u32 a) { return rings.head[a] == kInvalidU32; });
+        for (u32 a : active) {
+            if (boundary[a] && keepBorder) continue;
+            Collapse best{a, kInvalidU32, std::numeric_limits<f64>::infinity()};
+            for (u32 i = rings.head[a]; i != kInvalidU32; i = rings.next[i]) {
+                const u32 b = indices[nextCorner(i)];
+                if (boundary[a] && !boundary[b]) continue;
+                const auto delta = point(b) - point(a);
+                const double error = std::max(0.0, q[a].evaluate(point(b))) / weight[a];
+                if (display && error > limit * limit) continue;
+                const double cost = error + lengthPenalty * dot(delta, delta);
+                if (alternatives) candidates.push_back({a, b, cost});
+                else if (cost < best.cost) best = {a, b, cost};
+            }
+            if (best.b != kInvalidU32) candidates.push_back(best);
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const Collapse& a, const Collapse& b) {
+            if (a.cost != b.cost) return a.cost < b.cost;
+            return a.a != b.a ? a.a < b.a : a.b < b.b;
+        });
+        if (candidates.empty()) break;
+        // Defer outlying costs (e.g. sheet corners) while cheaper edges
+        // can still collapse. Retry without this preference if stalled.
+        const size_t rank = (candidates.size() - 1) * 7 / 10;
+        const double cutoff = deferExpensive && !alternatives ? candidates[rank].cost * 1.5
+                                                             : std::numeric_limits<double>::infinity();
+        std::fill(touched.begin(), touched.end(), u8{0});
+        std::fill(mark.begin(), mark.end(), kInvalidU32);
+        size_t remaining = indices.size() / 3;
+        for (const auto& [a, b, cost] : candidates) {
+            if (remaining <= target || cost > cutoff) break;
+            if (touched[a] || touched[b]) continue;
+            // Only the faces on this edge may vanish. Reject folds,
+            // non-manifold links and tetrahedra collapsing to double faces.
+            u32 opposite[2]{}, uses = 0, degreeA = 0, degreeB = 0;
+            bool safe = true;
+            for (u32 i = rings.head[a]; i != kInvalidU32; i = rings.next[i]) {
+                if (indices[i] == kInvalidU32) continue;
+                ++degreeA;
+                const u32 u = indices[nextCorner(i)], v = indices[prevCorner(i)];
+                mark[u] = mark[v] = a;
+                if (u == b || v == b) {
+                    if (uses == 2) { safe = false; break; }
+                    opposite[uses++] = u == b ? v : u;
+                } else {
+                    const auto old = cross(point(u) - point(a), point(v) - point(a));
+                    const auto now = cross(point(u) - point(b), point(v) - point(b));
+                    const double alignment = dot(old, now);
+                    if (alignment <= 1e-4 * dot(old, old) ||
+                        alignment * alignment < 0.04 * dot(old, old) * dot(now, now)) { safe = false; break; }
+                }
+            }
+            if (!safe || !uses || (uses == 2 && (opposite[0] == opposite[1] || boundary[a]))) continue;
+            for (u32 i = rings.head[b]; i != kInvalidU32; i = rings.next[i]) {
+                if (indices[i] == kInvalidU32) continue;
+                ++degreeB;
+                for (u32 v : {indices[nextCorner(i)], indices[prevCorner(i)]})
+                    if (mark[v] == a && v != opposite[0] && (uses == 1 || v != opposite[1])) safe = false;
+                if (!safe) break;
+            }
+            if (!safe || (degreeA <= uses + 1 && degreeB <= uses + 1)) continue;
+            for (u32 i = rings.head[a]; i != kInvalidU32; i = rings.next[i]) {
+                if (indices[i] == kInvalidU32) continue;
+                if (indices[nextCorner(i)] == b || indices[prevCorner(i)] == b)
+                    indices[i] = indices[nextCorner(i)] = indices[prevCorner(i)] = kInvalidU32;
+                else indices[i] = b;
+            }
+            touched[a] = touched[b] = 1;
+            q[b] += q[a];
+            weight[b] += weight[a];
+            remaining -= uses;
+        }
+        // The nearest neighbor may fail the link or normal test. Consider
+        // the other incident edges once the remaining list fits in scratch.
+        const size_t previous = indices.size() / 3;
+        if (remaining == previous && deferExpensive) {
+            deferExpensive = false;
+            continue;
+        }
+        if (remaining == previous && (alternatives || indices.size() > p.size())) break;
+        alternatives = indices.size() <= p.size() && previous - remaining <= previous / 8;
+        std::erase(indices, kInvalidU32);
+    }
+
+    // Hundreds of disconnected foliage cards cannot collapse into one
+    // another. For sub-10px display only, sample whole islands. Preserve
+    // the six extremes, then prefer more surface per remaining vertex.
+    if (!display || indices.size() <= 2 * kMaxMeshletVertices) return;
+    geometry::TriangleRings rings(p.size(), indices);
+    std::fill(mark.begin(), mark.end(), kInvalidU32);
+    std::fill(touched.begin(), touched.end(), u8{0});
+    struct Island { u32 seed, rows; f64 coverage; };
+    std::vector<Island> islands;
+    std::array<u32, 6> extreme;
+    extreme.fill(indices.front());
+    for (u32 seed : indices) {
+        if (mark[seed] != kInvalidU32) continue;
+        active.clear();
+        active.push_back(seed);
+        mark[seed] = seed;
+        f64 area = 0;
+        for (size_t j = 0; j < active.size(); ++j) {
+            // A large connected surface needs its full topology.
+            if (active.size() > kMaxMeshletVertices) return;
+            const u32 a = active[j];
+            if (p[a].x < p[extreme[0]].x) extreme[0] = a;
+            if (p[a].x > p[extreme[1]].x) extreme[1] = a;
+            if (p[a].y < p[extreme[2]].y) extreme[2] = a;
+            if (p[a].y > p[extreme[3]].y) extreme[3] = a;
+            if (p[a].z < p[extreme[4]].z) extreme[4] = a;
+            if (p[a].z > p[extreme[5]].z) extreme[5] = a;
+            for (u32 i = rings.head[a]; i != kInvalidU32; i = rings.next[i]) {
+                const u32 b = indices[nextCorner(i)];
+                if (mark[b] == kInvalidU32) {
+                    mark[b] = seed;
+                    active.push_back(b);
+                }
+                if (i % 3 == 0) area += length(cross(point(b) - point(a), point(indices[i + 2]) - point(a)));
+            }
+        }
+        islands.push_back({seed, static_cast<u32>(active.size()), area / static_cast<f64>(active.size())});
+    }
+    for (u32 v : extreme) touched[mark[v]] = 1;
+    // A face with three new rows can leave two slots unused per group.
+    u32 budget = 2 * (kMaxMeshletVertices - 2);
+    const size_t top = std::min<size_t>(islands.size(), budget / 3);
+    std::partial_sort(islands.begin(), islands.begin() + top, islands.end(), [&](const Island& a, const Island& b) {
+        if (touched[a.seed] != touched[b.seed]) return touched[a.seed] > touched[b.seed];
+        return a.coverage != b.coverage ? a.coverage > b.coverage : a.seed < b.seed;
+    });
+    for (size_t i = 0; i < top; ++i) {
+        const auto& island = islands[i];
+        if (island.rows > budget) {
+            if (touched[island.seed]) return;
+            continue;
+        }
+        budget -= island.rows;
+        touched[island.seed] = 1;
+    }
+    std::erase_if(indices, [&](u32 v) { return !touched[mark[v]]; });
+}
 
 // =============================================================================
 // 1. Curvature-Guided QEM Retopology

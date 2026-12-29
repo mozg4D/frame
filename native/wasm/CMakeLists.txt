@@ -12,9 +12,6 @@ endif()
 
 set(FRAME_NATIVE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(FRAME_SRC_DIR     "${FRAME_NATIVE_ROOT}/src")
-set(FRAME_THIRD_PARTY "${FRAME_NATIVE_ROOT}/third_party")
-set(FRAME_MESHOPT_DIR "${FRAME_THIRD_PARTY}/meshoptimizer")
-
 set(FRAME_WASM_OPT_LEVEL "O3" CACHE STRING "WASM optimization level: O3 (speed), Os (balanced), Oz (size)")
 option(FRAME_WASM_SIMD "Enable WASM SIMD128" ON)
 
@@ -40,17 +37,7 @@ if(FRAME_WASM_SIMD)
     target_compile_options(frame_wasm_opts INTERFACE -msimd128)
 endif()
 
-# 1. meshoptimizer (platform-agnostic)
-set(MESHOPT_BUILD_DEMO OFF CACHE BOOL "" FORCE)
-set(MESHOPT_BUILD_GLTFPACK OFF CACHE BOOL "" FORCE)
-set(MESHOPT_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-add_subdirectory("${FRAME_MESHOPT_DIR}" third_party_build/meshoptimizer EXCLUDE_FROM_ALL)
-target_compile_options(meshoptimizer PRIVATE ${FRAME_OPT_FLAG} -flto -fno-exceptions -fno-rtti)
-if(FRAME_WASM_SIMD)
-    target_compile_options(meshoptimizer PRIVATE -msimd128)
-endif()
-
-# 2. Platform-agnostic Frame Core Libraries
+# Platform-agnostic Frame Core Libraries
 include("${FRAME_SRC_DIR}/core_sources.cmake")
 add_library(frame_core STATIC
     ${FRAME_CORE_SOURCES}
@@ -62,7 +49,7 @@ add_library(frame_geometry STATIC
     ${FRAME_GEOMETRY_SOURCES}
 )
 target_include_directories(frame_geometry PUBLIC "${FRAME_SRC_DIR}")
-target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
+target_link_libraries(frame_geometry PUBLIC frame_core)
 
 add_library(frame_scene STATIC
     ${FRAME_SCENE_SOURCES}

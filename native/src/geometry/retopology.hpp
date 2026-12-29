@@ -6,6 +6,13 @@
 
 namespace frame::cad {
 
+enum class ProxyPurpose { Silhouette, QuadPatch };
+
+// Reduce a validated triangle list in place using only original vertex rows.
+// The display mesh can have split shading rows. Patch input is already welded.
+void reduceProxy(std::span<const Vec3f> positions, std::vector<u32>& indices,
+                 u32 targetTriangles, ProxyPurpose purpose);
+
 struct RetopoParams {
     u32  targetTriangles   = 0;     // If 0, computed from `targetRatio * inputTriangles`
     f32  targetRatio       = 0.5f;  // Fraction of original triangles (0.05 .. 1.0)

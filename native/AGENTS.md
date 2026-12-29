@@ -7,7 +7,7 @@ For the Windows C++23 and DirectX 12 editor, follow the [unified core plan](../U
 - **Desktop target** — Windows 10/11 x64, direct DirectX 12 Agility SDK 621. Keep DX12 in the host and shared editor logic portable.
 - **Portable toolchain (gitignored in `native/.toolchain/` and `native/third_party/`):**
   - Official Microsoft **MSVC 19.44 (`14.44.35207`)** (`C++23`), **Windows 11 SDK `10.0.26100.0`**, **CMake `4.5.1`**, **Ninja `1.13.2`**, **Slang `v2026.23.1`**.
-  - SDKs: **Agility SDK `1.621.0`**, **D3D12MA `v3.3.0`**, **Meta Yoga `v3.2.1`**, **meshoptimizer `v1.3`**, **WinPixEventRuntime `1.0.240308001`**, **NVIDIA Streamline `v2.14.16`**, **DirectML `1.15.4`**, **JoltPhysics `v5.7.0`**.
+  - SDKs: **Agility SDK `1.621.0`**, **D3D12MA `v3.3.0`**, **Meta Yoga `v3.2.1`**, **WinPixEventRuntime `1.0.240308001`**, **NVIDIA Streamline `v2.14.16`**, **DirectML `1.15.4`**, **JoltPhysics `v5.7.0`**.
 - **Build & Verify:**
   - From the repository root run `native\build.cmd RelWithDebInfo` for native development or `npm run build:pair` for a release pair. Keep builds sharing a Ninja directory sequential.
   - Select the relevant suite with `native\build\RelWithDebInfo\frame_tests.exe --suite=<name>`. Follow the [test policy](../tests/README.md).

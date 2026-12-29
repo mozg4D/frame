@@ -27,7 +27,6 @@ set(FRAME_AGILITY_DIR "${FRAME_THIRD_PARTY}/agility_sdk/build/native")
 set(FRAME_WINPIX_DIR  "${FRAME_THIRD_PARTY}/winpix")
 set(FRAME_D3D12MA_DIR    "${FRAME_THIRD_PARTY}/d3d12ma")
 set(FRAME_YOGA_DIR       "${FRAME_THIRD_PARTY}/yoga")
-set(FRAME_MESHOPT_DIR    "${FRAME_THIRD_PARTY}/meshoptimizer")
 set(FRAME_STREAMLINE_DIR "${FRAME_THIRD_PARTY}/streamline")
 set(FRAME_LIBWEBP_DIR    "${FRAME_THIRD_PARTY}/libwebp")
 set(FRAME_WEBVIEW2_DIR   "${FRAME_THIRD_PARTY}/webview2")
@@ -63,13 +62,7 @@ target_compile_definitions(frame_compile_opts INTERFACE
 # Third-party libraries (clean warnings & exact Agility SDK header order)
 # =============================================================================
 
-# 1. meshoptimizer (platform-agnostic, WASM-ready)
-set(MESHOPT_BUILD_DEMO OFF CACHE BOOL "" FORCE)
-set(MESHOPT_BUILD_GLTFPACK OFF CACHE BOOL "" FORCE)
-set(MESHOPT_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-add_subdirectory("${FRAME_MESHOPT_DIR}" third_party_build/meshoptimizer EXCLUDE_FROM_ALL)
-
-# 2. D3D12MemoryAllocator (compiled directly against Agility SDK 621 headers)
+# D3D12MemoryAllocator (compiled directly against Agility SDK 621 headers)
 add_library(frame_d3d12ma STATIC
     "${FRAME_D3D12MA_DIR}/src/D3D12MemAlloc.cpp"
 )
@@ -83,7 +76,7 @@ target_compile_definitions(frame_d3d12ma PRIVATE
 )
 target_compile_options(frame_d3d12ma PRIVATE /W0 /EHsc)
 
-# 3. Meta Yoga v3.2.1 (CSS Flexbox layout engine, zero /WX surprises)
+# Meta Yoga v3.2.1 (CSS Flexbox layout engine, zero /WX surprises)
 file(GLOB_RECURSE FRAME_YOGA_SOURCES CONFIGURE_DEPENDS
     "${FRAME_YOGA_DIR}/yoga/*.cpp"
 )
@@ -92,7 +85,7 @@ target_include_directories(frame_yoga PUBLIC "${FRAME_YOGA_DIR}")
 target_compile_features(frame_yoga PUBLIC cxx_std_20)
 target_compile_options(frame_yoga PRIVATE /W0 /EHsc /utf-8)
 
-# 4. Google libwebp decoder (BSD, static C library for WebP textures on all Windows machines without Store codec)
+# Google libwebp decoder (BSD, static C library for WebP textures on all Windows machines without Store codec)
 set(FRAME_HAS_LIBWEBP OFF)
 if(EXISTS "${FRAME_LIBWEBP_DIR}/CMakeLists.txt")
     set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
@@ -126,7 +119,7 @@ add_library(frame_geometry STATIC
     ${FRAME_GEOMETRY_SOURCES}
 )
 target_include_directories(frame_geometry PUBLIC src)
-target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
+target_link_libraries(frame_geometry PUBLIC frame_core)
 
 add_library(frame_scene STATIC
     ${FRAME_SCENE_SOURCES}

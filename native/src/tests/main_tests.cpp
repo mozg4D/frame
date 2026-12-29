@@ -454,6 +454,46 @@ static void testSoaScene500k(JobSystem& jobs) {
 
 static void testMeshletizer() {
     std::printf("[Test] CanonicalMesh & Meshletizer ...\n");
+    // Coincident faces can have independent selections, edge masks and materials.
+    CanonicalMesh duplicate{};
+    duplicate.positions = {{0,0,0}, {1,0,0}, {0,1,0}};
+    duplicate.indices = {0,1,2, 0,1,2, 2,0,1, 1,0,2, 0,0,0};
+    duplicate.triEdgeFlags = {1,2,4,7,0};
+    duplicate.triCurvatureMask = {1,0,1,0,0};
+    duplicate.triMaterialIds = {1,1,1,2,0};
+    duplicate.materialPalette = {7,11};
+    duplicate.recomputeBounds();
+    const auto packed = buildMeshlets(duplicate);
+    std::vector<u32> seen(5);
+    for (u32 m = 0; m < packed.lod0MeshletCount; ++m) {
+        const auto& group = packed.meshlets[m];
+        for (u32 i = 0; i < group.triangleCount; ++i) {
+            const u32 id = packed.resolveCanonicalTriangle(m, i);
+            CHECK(id < seen.size(), "Every packed face maps to a canonical triangle");
+            if (id >= seen.size()) continue;
+            ++seen[id];
+            const u32 word = packed.meshletTriangles[group.triangleOffset + i];
+            CHECK((word >> 24) == duplicate.triMaterialIds[id] &&
+                  bool(word & kTriCurvatureMaskBit) == bool(duplicate.triCurvatureMask[id]),
+                  "Coincident faces retain independent material and curvature slots");
+            const u32 bits[] = {kTriEdgeBcBit, kTriEdgeCaBit, kTriEdgeAbBit};
+            CHECK(word & kTriHasEdgeMaskBit, "Authored zero edge mask is explicit");
+            for (u32 k = 0; k < 3; ++k) {
+                const u32 local = (word >> (8 * k)) & kTriIdxMask;
+                CHECK(local < group.vertexCount && packed.meshletVertices[group.vertexOffset + local] ==
+                      duplicate.indices[id * 3 + k], "Packing preserves triangle corners and winding");
+                CHECK(bool(word & bits[k]) == bool(duplicate.triEdgeFlags[id] & (1u << k)),
+                      "Edge masks match their opposite corners");
+            }
+        }
+    }
+    CHECK(std::all_of(seen.begin(), seen.end(), [](u32 count) { return count == 1; }),
+          "Picking distinguishes repeated triangles with identical indices");
+    duplicate.indices.pop_back();
+    CHECK(buildMeshlets(duplicate).meshlets.empty(), "Reject an incomplete index triple");
+    duplicate.indices.push_back(0);
+    duplicate.positions[0].x = std::numeric_limits<f32>::quiet_NaN();
+    CHECK(buildMeshlets(duplicate).meshlets.empty(), "Invalid coordinates cannot reach culling or proxy construction");
     const CanonicalMesh knot = primitives::makeHeroTorusKnot(3.0f, 128, 24);
     const MeshletizedMesh ml = buildMeshlets(knot);
     CHECK(ml.totalTriangles == knot.indices.size() / 3, "Meshletizer preserves exact triangle count");
@@ -470,6 +510,55 @@ static void testMeshletizer() {
         sumTris += m.triangleCount;
     }
     CHECK(sumTris == ml.totalTriangles, "Sum of LOD0 meshlet triangles matches canonical mesh");
+    CHECK(ml.meshletTriToCanonTri.size() == sumTris && ml.lod1MeshletOffset == ml.lod0MeshletCount &&
+          ml.resolveCanonicalTriangle(ml.lod1MeshletOffset, 0) == kInvalidU32, "Only exact triangles are pickable");
+    bool bounded = true, conservative = true, hasCone = false;
+    for (const auto& m : ml.meshlets) {
+        hasCone |= m.coneCutoff < 0.99f;
+        for (u32 i = 0; i < m.triangleCount; ++i) {
+            const u32 word = ml.meshletTriangles[m.triangleOffset + i];
+            Vec3f p[3]{};
+            for (u32 k = 0; k < 3; ++k) {
+                const u32 local = (word >> (8 * k)) & kTriIdxMask;
+                if (local >= m.vertexCount) { bounded = false; continue; }
+                const u32 row = ml.meshletVertices[m.vertexOffset + local];
+                if (row >= knot.positions.size()) { bounded = false; continue; }
+                p[k] = knot.positions[row];
+                bounded &= length(p[k] - m.boundCenter) <= m.boundRadius + 1e-6f;
+            }
+            if (m.coneCutoff < 0.99f) {
+                const auto n = normalize(cross(p[1] - p[0], p[2] - p[0]));
+                const f32 cosine = dot(n, m.coneAxis);
+                conservative &= cosine > 0 && cosine * cosine + m.coneCutoff * m.coneCutoff >= 0.99999f;
+            }
+        }
+    }
+    CHECK(bounded, "Both LODs use original vertices inside their culling spheres");
+    CHECK(hasCone && conservative, "Enabled culling cones contain every face normal");
+    auto ids = ml.meshletTriToCanonTri;
+    std::sort(ids.begin(), ids.end());
+    CHECK(!ids.empty() && ids.front() == 0 && ids.back() + 1 == ml.totalTriangles &&
+          std::adjacent_find(ids.begin(), ids.end()) == ids.end(), "Meshlet traversal visits each ID exactly once");
+    const auto repeat = buildMeshlets(knot);
+    CHECK(ml.meshletVertices == repeat.meshletVertices && ml.meshletTriangles == repeat.meshletTriangles &&
+          ml.meshletTriToCanonTri == repeat.meshletTriToCanonTri, "Both levels have deterministic packing");
+    // The forest fixture instances this source 60,025 times. Keeping every
+    // isolated leaf in the subpixel view forces a full-detail draw per tree.
+    auto oak = plants::defaultPlantParams(plants::PlantPreset::Oak);
+    oak.density = 100;
+    CanonicalMesh tree{};
+    CHECK(plants::generateProceduralPlant(oak, tree, 1, 2), "Dense oak generated");
+    const auto forest = buildMeshlets(tree);
+    CHECK(forest.lod1MeshletCount > 0 && forest.lod1MeshletCount <= 2 &&
+          forest.meshletTriToCanonTri.size() == tree.indices.size() / 3, "Distant foliage keeps a compact proxy and exact picking");
+    Aabb3f crown{};
+    for (u32 i = 0; i < forest.lod1MeshletCount; ++i) {
+        const auto& group = forest.meshlets[forest.lod1MeshletOffset + i];
+        for (u32 k = 0; k < group.vertexCount; ++k)
+            crown.expand(tree.positions[forest.meshletVertices[group.vertexOffset + k]]);
+    }
+    CHECK(length(crown.min - tree.bounds.min) < 1e-5f && length(crown.max - tree.bounds.max) < 1e-5f,
+          "The oak silhouette spans the original trunk and crown");
     std::printf("  HeroTorusKnot: %u tris -> %u LOD0 meshlets (avg %.1f tris/ml) + %u LOD1 proxy meshlet | closed=%d\n",
                 ml.totalTriangles, ml.lod0MeshletCount,
                 static_cast<f64>(ml.totalTriangles) / ml.lod0MeshletCount,

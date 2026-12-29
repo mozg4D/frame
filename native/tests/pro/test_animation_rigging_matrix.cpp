@@ -1,6 +1,6 @@
 // Frame animation/rigging conformance matrix, C++23, CPU only.
 // Build frame_test_core with FRAME_CPU_TESTS_ONLY=ON, then link this TU against
-// libframe_test_core + meshoptimizer + Threads. See work/pro-w4c-animation-rigging.md.
+// libframe_test_core + Threads. See work/pro-w4c-animation-rigging.md.
 // No production replacements, assertion elision under NDEBUG, or expected failures.
 // Exit: 0 = all selected cases passed, 1 = conformance failure, 2 = invalid CLI.
 #include "core/job_system.hpp"

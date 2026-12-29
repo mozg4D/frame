@@ -1,5 +1,5 @@
 // Frame native CPU I/O round-trip, corruption, and real-fixture contract matrix.
-// Standalone C++23: link this translation unit against frame_test_core + meshoptimizer.
+// Link this standalone C++23 test against frame_test_core.
 // Build/run instructions, capability boundaries and active failures: work/pro-w3a-io-matrix.md.
 // All checks are active under NDEBUG. A failure is never an expected-pass allowlist entry.
 // Linux fork/wait4 watchdogs are required for malformed inputs; no renderer/GPU dependency.

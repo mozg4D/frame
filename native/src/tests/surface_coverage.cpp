@@ -325,6 +325,23 @@ void quadTests(JobSystem&jobs){
     CanonicalMesh deg;deg.positions={{0,0,0},{0,0,0},{0,0,0}};deg.indices={0,1,2};
     SplineCageData empty;cad::QuadSplinePatchParams params;
     check(!cad::convertMeshToQuadSplinePatch(deg,params,empty,&jobs,nullptr,&error),"collapsed triangle cannot invent a quad cage");
+    context="Quad proxy reduction";
+    for (const auto& source : {primitives::makePlane(2,2,32,32), primitives::makeHeroTorusKnot(3,128,24)}) {
+        cad::QuadPatchGpuTopo topology;
+        if (!check(cad::buildQuadPatchGpuBvh(source,bvh,&error) &&
+                   cad::buildQuadPatchGpuTopo(source,bvh,params,topology,&jobs,&error),
+                   "dense proxy builds from the original BVH") || !validateTopology(topology)) continue;
+        check(topology.proxyTris >= 12 && topology.proxyTris <= params.targetCells &&
+              topology.faceLoops.size() <= 2 * params.targetCells, "coarse cages reduce dense inputs near the target");
+        if (source.bounds.min.y == source.bounds.max.y) {
+            for (double x : {-1.0, 1.0}) for (double z : {-1.0, 1.0}) {
+                check(std::any_of(topology.posScale.begin(), topology.posScale.end(), [&](const auto& v) {
+                    const auto p = xyz(v) * topology.normScale + topology.normCenter;
+                    return close(p.x,x,1e-5) && close(p.z,z,1e-5);
+                }), "boundary reduction retains each sheet corner");
+            }
+        }
+    }
     for(const std::string&shape:std::vector<std::string>{"plane","cube","sphere","torus"}){
         CanonicalMesh mesh=shape=="plane"?primitives::makePlane(2,2,8,8):shape=="cube"?primitives::makeCube(2,2,2):shape=="sphere"?primitives::makeSphere(1,24,16):primitives::makeTorus(1,.3f,24,12);
         context="Quad BVH "+shape;

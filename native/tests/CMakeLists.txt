@@ -1,18 +1,7 @@
 # Configured through: cmake -S native -B native/build/cpu -DFRAME_CPU_TESTS_ONLY=ON
 set(FRAME_TEST_SRC "${CMAKE_CURRENT_LIST_DIR}/../src")
-set(FRAME_MESHOPT_DIR "${CMAKE_CURRENT_LIST_DIR}/../third_party/meshoptimizer"
-    CACHE PATH "Existing meshoptimizer v1.3 source checkout")
 option(FRAME_TEST_COVERAGE "Instrument portable native tests for gcov coverage" OFF)
 
-if(NOT EXISTS "${FRAME_MESHOPT_DIR}/CMakeLists.txt")
-    message(FATAL_ERROR
-        "meshoptimizer sources missing. Clone tag v1.3 into native/third_party/meshoptimizer, "
-        "or pass -DFRAME_MESHOPT_DIR=<source-directory>. No substitute geometry is used.")
-endif()
-set(MESHOPT_BUILD_DEMO OFF CACHE BOOL "" FORCE)
-set(MESHOPT_BUILD_GLTFPACK OFF CACHE BOOL "" FORCE)
-set(MESHOPT_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-add_subdirectory("${FRAME_MESHOPT_DIR}" meshoptimizer EXCLUDE_FROM_ALL)
 find_package(Threads REQUIRED)
 
 include("${FRAME_TEST_SRC}/core_sources.cmake")
@@ -26,7 +15,7 @@ add_library(frame_test_core STATIC
     ${FRAME_EDITOR_SOURCES}
 )
 target_include_directories(frame_test_core PUBLIC "${FRAME_TEST_SRC}")
-target_link_libraries(frame_test_core PUBLIC meshoptimizer Threads::Threads)
+target_link_libraries(frame_test_core PUBLIC Threads::Threads)
 target_compile_features(frame_test_core PUBLIC cxx_std_23)
 # A newly added production core translation unit must not silently disappear
 # from portable tests or the coverage denominator.

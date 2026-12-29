@@ -1,6 +1,5 @@
 #include "geometry/quad_spline_patch.hpp"
-
-#include "meshoptimizer.h"
+#include "geometry/retopology.hpp"
 
 #include <algorithm>
 #include <array>
@@ -865,93 +864,15 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
         if (outError) *outError = "Welded mesh is degenerate";
         return false;
     }
-    const u32 weldedT = static_cast<u32>(wm.idx.size() / 3u);
-
-    std::vector<Vec3f> smoothNrm(wm.pos.size(), {0.0f, 0.0f, 0.0f});
-    for (u32 t = 0u; t < weldedT; ++t) {
-        const u32 a = wm.idx[t * 3u + 0u];
-        const u32 b = wm.idx[t * 3u + 1u];
-        const u32 c = wm.idx[t * 3u + 2u];
-        const Vec3f fn = cross(wm.pos[b] - wm.pos[a], wm.pos[c] - wm.pos[a]);
-        smoothNrm[a] = smoothNrm[a] + fn;
-        smoothNrm[b] = smoothNrm[b] + fn;
-        smoothNrm[c] = smoothNrm[c] + fn;
-    }
-    for (Vec3f& n : smoothNrm) n = safeNorm(n);
-
     const bool usePureQuadSplit = (targetCells >= 20u);
     const u32 desiredBaseTris = usePureQuadSplit
         ? std::clamp<u32>(static_cast<u32>(std::lround(static_cast<f64>(targetCells) / 2.05)), 12u, 6000u)
         : std::clamp<u32>(targetCells * 2u, 12u, 40u);
 
-    std::vector<Vec3f> basePos = wm.pos;
-    std::vector<u32>   baseIdx = wm.idx;
-    if (weldedT > desiredBaseTris) {
-        const f32 attrWeights[3] = {0.35f, 0.35f, 0.35f};
-        const u32 opts = meshopt_SimplifyLockBorder |
-                         meshopt_SimplifyRegularizeLight |
-                         meshopt_SimplifyErrorClamped;
-        f32 resErr = 0.0f;
-        size_t outCnt = meshopt_simplifyWithUpdate(
-            baseIdx.data(), baseIdx.size(),
-            &basePos[0].x, basePos.size(), sizeof(Vec3f),
-            &smoothNrm[0].x, sizeof(Vec3f),
-            attrWeights, 3u,
-            nullptr,
-            static_cast<size_t>(desiredBaseTris) * 3u,
-            1e3f,
-            opts,
-            &resErr);
-        if (outCnt > static_cast<size_t>(desiredBaseTris) * 3u * 4u / 3u) {
-            baseIdx.resize(outCnt);
-            outCnt = meshopt_simplifyWithUpdate(
-                baseIdx.data(), baseIdx.size(),
-                &basePos[0].x, basePos.size(), sizeof(Vec3f),
-                nullptr, 0u, nullptr, 0u, nullptr,
-                static_cast<size_t>(desiredBaseTris) * 3u,
-                1e3f,
-                meshopt_SimplifyLockBorder | meshopt_SimplifyPermissive,
-                &resErr);
-        }
-        if (outCnt > static_cast<size_t>(desiredBaseTris) * 3u * 2u) {
-            baseIdx.resize(outCnt);
-            std::vector<u32> sloppyIdx(baseIdx.size());
-            const size_t sc = meshopt_simplifySloppy(
-                sloppyIdx.data(), baseIdx.data(), baseIdx.size(),
-                &basePos[0].x, basePos.size(), sizeof(Vec3f),
-                nullptr,
-                static_cast<size_t>(desiredBaseTris) * 3u,
-                1.0f, &resErr);
-            if (sc >= 12u) {
-                sloppyIdx.resize(sc);
-                baseIdx.swap(sloppyIdx);
-                outCnt = sc;
-            }
-        }
-        if (outCnt >= 12u) baseIdx.resize(outCnt);
-    }
+    auto& basePos = wm.pos;
+    auto& baseIdx = wm.idx;
+    reduceProxy(basePos, baseIdx, desiredBaseTris, ProxyPurpose::QuadPatch);
 
-    {
-        std::vector<u32> cleanIdx;
-        cleanIdx.reserve(baseIdx.size());
-        std::unordered_set<TriKey, TriKeyHash> seen;
-        const size_t nT = baseIdx.size() / 3u;
-        for (size_t t = 0; t < nT; ++t) {
-            const u32 a = baseIdx[t * 3u + 0u];
-            const u32 b = baseIdx[t * 3u + 1u];
-            const u32 c = baseIdx[t * 3u + 2u];
-            if (a == b || b == c || c == a) continue;
-            const Vec3f cr = cross(basePos[b] - basePos[a], basePos[c] - basePos[a]);
-            if (dot(cr, cr) <= 1e-24f) continue;
-            u32 sa = a, sb = b, sc = c;
-            if (sa > sb) std::swap(sa, sb);
-            if (sb > sc) std::swap(sb, sc);
-            if (sa > sb) std::swap(sa, sb);
-            if (!seen.emplace(TriKey{sa, sb, sc}).second) continue;
-            cleanIdx.push_back(a); cleanIdx.push_back(b); cleanIdx.push_back(c);
-        }
-        baseIdx.swap(cleanIdx);
-    }
     compactActiveVerts(basePos, baseIdx);
     const u32 baseT = static_cast<u32>(baseIdx.size() / 3u);
     outTopo.proxyTris = baseT;

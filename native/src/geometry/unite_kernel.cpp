@@ -2,6 +2,7 @@
 // Prepare polygon soup for directional solid rasterization, sparse volume filtering,
 // adaptive contouring, and region/QEM contour refinement.
 #include "geometry/unite_kernel.hpp"
+#include "geometry/triangle_rings.hpp"
 
 #include <algorithm>
 #include <array>

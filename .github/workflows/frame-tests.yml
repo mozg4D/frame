@@ -43,10 +43,6 @@ jobs:
           npm ci
       - name: Check source identity and packaged EXE and WASM files
         run: npm run test:pair -- --artifacts-only
-      - name: Fetch the desktop meshoptimizer revision
-        run: |
-          git clone --depth=1 --branch v1.3 https://github.com/zeux/meshoptimizer.git native/third_party/meshoptimizer
-          test "$(git -C native/third_party/meshoptimizer rev-parse HEAD)" = '9e1f07b159d3cb777f1c67ed31fc11fd117986f4'
       - name: Clean native build with execution coverage
         run: python3 native/tests/build_cpu.py --build-dir=native/build/coverage --coverage --jobs=3
       - name: Run existing and new portable contracts

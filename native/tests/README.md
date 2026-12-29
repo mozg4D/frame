@@ -7,27 +7,22 @@ does not provide substitute GPU, UI, image-decode, or hardware timing results.
 
 ## Build and run
 
-Requirements: CMake 3.28+, Python 3, a C++23 compiler, threads, and the same meshoptimizer
-v1.3 sources used by the desktop build. Dependencies and binaries remain ignored.
+The portable build needs CMake 3.28+, Python 3, a C++23 compiler and threads.
+All geometry sources are part of the repository.
 
 ```sh
-git clone --depth=1 --branch v1.3 https://github.com/zeux/meshoptimizer.git native/third_party/meshoptimizer
 python3 native/tests/build_cpu.py --build-dir native/build/cpu
 ctest --test-dir native/build/cpu --output-on-failure --output-junit native-cpu.xml
 node tests/native-shared.mjs --binary=native/build/cpu/frame_core_bridge
 ```
 
 On Windows the executable names end in `.exe`. Pass `--cmake=/absolute/path/to/cmake`
-when CMake is not on `PATH`. The wrapper performs a clean build, hashes source and
-meshoptimizer inputs before and after the build, rejects changing inputs, and
-writes `build-receipt.json` with the resulting executable hashes. It explicitly
-selects the checkout above, overriding a cached external dependency path. The
-receipt certifies build provenance; tests must still run afterward. Its status is
-invalidated before a new build begins.
+when CMake is outside `PATH`. The wrapper performs a clean build and checks source
+hashes before and after compilation. It rejects changing inputs and records the
+executable hashes in `build-receipt.json`. Each new build invalidates the previous
+receipt. Run the tests separately to verify behavior.
 
-Direct CMake builds remain available with `-DFRAME_CPU_TESTS_ONLY=ON`; they can
-select another meshoptimizer checkout with `-DFRAME_MESHOPT_DIR`. Such builds do
-not acquire a source provenance receipt from the wrapper.
+Direct CMake builds with `-DFRAME_CPU_TESTS_ONLY=ON` omit the wrapper's receipt.
 
 The named CTest suites run in separate processes, so a crash cannot prevent the
 remaining suites from running. They run serially because some existing fixtures

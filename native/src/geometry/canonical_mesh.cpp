@@ -1,11 +1,13 @@
 #include "geometry/canonical_mesh.hpp"
-
-#include <meshoptimizer.h>
+#include "geometry/retopology.hpp"
+#include "geometry/triangle_rings.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -75,145 +77,112 @@ bool detectClosedSolid(const CanonicalMesh& mesh) {
     return openEdges == 0 && signedVol6 > 0.0;
 }
 
-struct TriKey {
-    u32 a, b, c;
-    bool operator==(const TriKey&) const = default;
-};
-struct TriKeyHash {
-    size_t operator()(const TriKey& k) const noexcept {
-        u64 h = static_cast<u64>(k.a) * 0x9e3779b97f4a7c15ull;
-        h ^= static_cast<u64>(k.b) * 0xbf58476d1ce4e5b9ull + (h << 6) + (h >> 2);
-        h ^= static_cast<u64>(k.c) * 0x94d049bb133111ebull + (h << 6) + (h >> 2);
-        return static_cast<size_t>(h);
+// A mesh shader group needs one sphere and a conservative normal cone. Work
+// from the actual indexed corners, including aliases and degenerate faces.
+void finishMeshlet(GpuMeshlet& group, const MeshletizedMesh& out) {
+    auto point = [&](u32 local) { return out.vertices[out.meshletVertices[group.vertexOffset + local]].pos; };
+    Aabb3f box{};
+    for (u32 i = 0; i < group.vertexCount; ++i) box.expand(point(i));
+    group.boundCenter = box.min * 0.5f + box.max * 0.5f;
+    f32 radius2 = 0;
+    for (u32 i = 0; i < group.vertexCount; ++i) {
+        const auto delta = point(i) - group.boundCenter;
+        radius2 = std::max(radius2, dot(delta, delta));
     }
-};
+    group.boundRadius = std::nextafter(std::sqrt(radius2), std::numeric_limits<f32>::infinity());
 
-u32 appendMeshletsForIndices(MeshletizedMesh& out,
-                             const CanonicalMesh& mesh,
-                             const std::vector<u32>& indices,
-                             u8 triMatSlot = 0,
-                             const std::vector<u32>* canonTriIds = nullptr) {
-    const size_t vCount = mesh.positions.size();
-    const size_t iCount = indices.size();
-    if (vCount == 0 || iCount < 3) return 0;
+    std::array<Vec3f, kMaxMeshletTriangles> normals;
+    Vec3f sum{};
+    for (u32 i = 0; i < group.triangleCount; ++i) {
+        const u32 tri = out.meshletTriangles[group.triangleOffset + i];
+        const auto a = point(tri & kTriIdxMask);
+        const auto b = point((tri >> 8) & kTriIdxMask);
+        const auto c = point((tri >> 16) & kTriIdxMask);
+        const auto n = cross(b - a, c - a);
+        const f32 len = length(n);
+        if (!(len > 0) || !std::isfinite(len)) return;
+        normals[i] = n / len;
+        sum = sum + normals[i];
+    }
+    group.coneAxis = normalize(sum);
+    f32 cosine = 1;
+    for (u32 i = 0; i < group.triangleCount; ++i)
+        cosine = std::min(cosine, dot(group.coneAxis, normals[i]));
+    // The shader compares the view direction with sin(half-angle). Widen
+    // for float rounding and leave culling disabled across a hemisphere.
+    if (cosine > 0) {
+        cosine = std::max(0.0f, cosine - 1e-6f);
+        group.coneCutoff = std::sqrt(1.0f - cosine * cosine);
+    }
+}
 
-    std::unordered_map<TriKey, u32, TriKeyHash> triLookup;
-    if (canonTriIds && canonTriIds->size() == iCount / 3) {
-        triLookup.reserve(canonTriIds->size());
-        for (size_t t = 0; t < canonTriIds->size(); ++t) {
-            triLookup.emplace(TriKey{indices[t * 3 + 0], indices[t * 3 + 1], indices[t * 3 + 2]}, (*canonTriIds)[t]);
-        }
+u32 appendMeshlets(MeshletizedMesh& out, const CanonicalMesh& mesh,
+                   std::span<const u32> indices, bool exact) {
+    const u32 count = static_cast<u32>(indices.size() / 3);
+    const u32 first = static_cast<u32>(out.meshlets.size());
+    const bool materials = exact && !mesh.materialPalette.empty() && mesh.triMaterialIds.size() == count;
+    const bool edges = exact && mesh.triEdgeFlags.size() == count;
+    const bool curvature = exact && mesh.triCurvatureMask.size() == count;
+    if (exact) {
+        out.meshlets.reserve((count + kMaxMeshletTriangles - 1) / kMaxMeshletTriangles + 2);
+        out.meshletTriangles.reserve(count + 2 * kMaxMeshletTriangles);
+        out.meshletTriToCanonTri.reserve(count);
     }
 
-    std::vector<u32> optIndices(iCount);
-    meshopt_optimizeVertexCache(optIndices.data(), indices.data(), iCount, vCount);
-
-    const size_t maxMeshlets = meshopt_buildMeshletsBound(iCount, kMaxMeshletVertices, kMaxMeshletTriangles);
-    std::vector<meshopt_Meshlet> rawMeshlets(maxMeshlets);
-    std::vector<u32> rawVerts(maxMeshlets * kMaxMeshletVertices);
-    std::vector<u8>  rawTris(maxMeshlets * kMaxMeshletTriangles * 3);
-
-    const size_t meshletCount = meshopt_buildMeshlets(
-        rawMeshlets.data(),
-        rawVerts.data(),
-        rawTris.data(),
-        optIndices.data(),
-        iCount,
-        &mesh.positions[0].x,
-        vCount,
-        sizeof(Vec3f),
-        kMaxMeshletVertices,
-        kMaxMeshletTriangles,
-        0.25f
-    );
-    if (meshletCount == 0) return 0;
-
-    const u32 vertBaseOffset = static_cast<u32>(out.meshletVertices.size());
-    const meshopt_Meshlet& last = rawMeshlets[meshletCount - 1];
-    const size_t usedVerts = static_cast<size_t>(last.vertex_offset) + last.vertex_count;
-    out.meshletVertices.insert(out.meshletVertices.end(), rawVerts.begin(), rawVerts.begin() + usedVerts);
-
-    out.meshlets.reserve(out.meshlets.size() + meshletCount);
-    out.meshletTriangles.reserve(out.meshletTriangles.size() + iCount / 3);
-    if (canonTriIds) out.meshletTriToCanonTri.reserve(out.meshletTriToCanonTri.size() + iCount / 3);
-    const u32 matBits = static_cast<u32>(triMatSlot) << 24u;
-
-    for (size_t m = 0; m < meshletCount; ++m) {
-        const meshopt_Meshlet& rm = rawMeshlets[m];
-        const meshopt_Bounds bounds = meshopt_computeMeshletBounds(
-            &rawVerts[rm.vertex_offset],
-            &rawTris[rm.triangle_offset],
-            rm.triangle_count,
-            &mesh.positions[0].x,
-            vCount,
-            sizeof(Vec3f)
-        );
-
-        GpuMeshlet gm{};
-        gm.vertexOffset   = vertBaseOffset + rm.vertex_offset;
-        gm.triangleOffset = static_cast<u32>(out.meshletTriangles.size());
-        gm.vertexCount    = rm.vertex_count;
-        gm.triangleCount  = rm.triangle_count;
-        gm.boundCenter    = {bounds.center[0], bounds.center[1], bounds.center[2]};
-        gm.boundRadius    = bounds.radius;
-        gm.coneAxis       = {bounds.cone_axis[0], bounds.cone_axis[1], bounds.cone_axis[2]};
-        gm.coneCutoff     = bounds.cone_cutoff;
-        out.meshlets.push_back(gm);
-
-        const bool hasTriEdges = (mesh.triEdgeFlags.size() == mesh.indices.size() / 3);
-        const bool hasCurvMask = (mesh.triCurvatureMask.size() == mesh.indices.size() / 3);
-        for (u32 t = 0; t < rm.triangle_count; ++t) {
-            const u32 i0 = rawTris[rm.triangle_offset + t * 3 + 0] & kTriIdxMask;
-            const u32 i1 = rawTris[rm.triangle_offset + t * 3 + 1] & kTriIdxMask;
-            const u32 i2 = rawTris[rm.triangle_offset + t * 3 + 2] & kTriIdxMask;
-            u32 canonTri = kInvalidU32;
-            u32 rot      = 0u;
-            if (canonTriIds) {
-                const u32 v0 = rawVerts[rm.vertex_offset + i0];
-                const u32 v1 = rawVerts[rm.vertex_offset + i1];
-                const u32 v2 = rawVerts[rm.vertex_offset + i2];
-                auto it = triLookup.find(TriKey{v0, v1, v2});
-                if (it != triLookup.end()) {
-                    canonTri = it->second; rot = 0u;
-                } else if ((it = triLookup.find(TriKey{v1, v2, v0})) != triLookup.end()) {
-                    canonTri = it->second; rot = 1u;
-                } else if ((it = triLookup.find(TriKey{v2, v0, v1})) != triLookup.end()) {
-                    canonTri = it->second; rot = 2u;
+    // The current group's vertex range doubles as a breadth-first queue.
+    // Consume each corner once, including at high-valence poles. Restart at
+    // the first remaining source triangle for disconnected components.
+    geometry::TriangleRings rings(mesh.positions.size(), indices);
+    constexpr u8 missing = kMaxMeshletVertices;
+    std::vector<u8> local(mesh.positions.size(), missing), emitted(count, 0);
+    u32 seed = 0;
+    while (seed < count) {
+        GpuMeshlet group{};
+        group.vertexOffset = static_cast<u32>(out.meshletVertices.size());
+        group.triangleOffset = static_cast<u32>(out.meshletTriangles.size());
+        u32 cursor = group.vertexOffset;
+        while (group.triangleCount < kMaxMeshletTriangles && seed < count) {
+            u32 t = seed;
+            while (cursor < out.meshletVertices.size()) {
+                auto& corner = rings.head[out.meshletVertices[cursor]];
+                while (corner != kInvalidU32 && emitted[corner / 3]) corner = rings.next[corner];
+                if (corner != kInvalidU32) { t = corner / 3; break; }
+                ++cursor;
+            }
+            const u32* v = indices.data() + 3 * t;
+            const u32 needed = (local[v[0]] == missing) +
+                               (local[v[1]] == missing && v[1] != v[0]) +
+                               (local[v[2]] == missing && v[2] != v[0] && v[2] != v[1]);
+            if (group.vertexCount + needed > kMaxMeshletVertices) break;
+            u32 word = 0;
+            for (u32 k = 0; k < 3; ++k) {
+                auto& id = local[v[k]];
+                if (id == missing) {
+                    id = static_cast<u8>(group.vertexCount++);
+                    out.meshletVertices.push_back(v[k]);
                 }
-                out.meshletTriToCanonTri.push_back(canonTri);
+                word |= static_cast<u32>(id) << (8 * k);
             }
-            u32 extraBits = 0u;
-            if (hasTriEdges && canonTri != kInvalidU32 && canonTri < mesh.triEdgeFlags.size()) {
-                const u8 ef = mesh.triEdgeFlags[canonTri];
-                // Rotate per-triangle edge bits (bit0=bc opp v0, bit1=ca opp v1, bit2=ab opp v2) to match meshopt vertex rotation
-                bool bc = (ef & 1u) != 0u;
-                bool ca = (ef & 2u) != 0u;
-                bool ab = (ef & 4u) != 0u;
-                if (rot == 1u) {
-                    // TriKey{v1,v2,v0} == {a,b,c} => (v0,v1,v2) = (c,a,b)
-                    // => opp v0(c) is ab, opp v1(a) is bc, opp v2(b) is ca
-                    bool nb = ab, nc = bc, na = ca;
-                    bc = nb; ca = nc; ab = na;
-                } else if (rot == 2u) {
-                    // TriKey{v2,v0,v1} == {a,b,c} => (v0,v1,v2) = (b,c,a)
-                    // => opp v0(b) is ca, opp v1(c) is ab, opp v2(a) is bc
-                    bool nb = ca, nc = ab, na = bc;
-                    bc = nb; ca = nc; ab = na;
-                }
-                extraBits |= kTriHasEdgeMaskBit;
-                if (bc) extraBits |= kTriEdgeBcBit;
-                if (ca) extraBits |= kTriEdgeCaBit;
-                if (ab) extraBits |= kTriEdgeAbBit;
+            if (exact) out.meshletTriToCanonTri.push_back(t);
+            if (materials) word |= std::min<u32>(mesh.triMaterialIds[t], 255) << 24;
+            if (edges) {
+                const u8 flags = mesh.triEdgeFlags[t];
+                word |= kTriHasEdgeMaskBit;
+                if (flags & 1) word |= kTriEdgeBcBit;
+                if (flags & 2) word |= kTriEdgeCaBit;
+                if (flags & 4) word |= kTriEdgeAbBit;
             }
-            if (hasCurvMask && canonTri != kInvalidU32 && canonTri < mesh.triCurvatureMask.size() &&
-                mesh.triCurvatureMask[canonTri] != 0u) {
-                extraBits |= kTriCurvatureMaskBit;
-            }
-            out.meshletTriangles.push_back(i0 | (i1 << 8) | (i2 << 16) | extraBits | matBits);
+            if (curvature && mesh.triCurvatureMask[t]) word |= kTriCurvatureMaskBit;
+            out.meshletTriangles.push_back(word);
+            ++group.triangleCount;
+            emitted[t] = 1;
+            while (seed < count && emitted[seed]) ++seed;
         }
+        finishMeshlet(group, out);
+        out.meshlets.push_back(group);
+        for (u32 k = 0; k < group.vertexCount; ++k) local[out.meshletVertices[group.vertexOffset + k]] = missing;
     }
-
-    return static_cast<u32>(meshletCount);
+    return static_cast<u32>(out.meshlets.size()) - first;
 }
 
 } // namespace
@@ -855,12 +824,12 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     MeshletizedMesh out{};
     const size_t vCount = mesh.positions.size();
     const size_t iCount = mesh.indices.size();
-    if (vCount == 0 || iCount < 3) return out;
+    if (vCount == 0 || iCount < 3 || iCount % 3 || iCount > kInvalidU32 || vCount > kInvalidU32) return out;
 
     const size_t triCount = iCount / 3;
-    for (size_t c = 0; c < triCount * 3; ++c) {
-        if (mesh.indices[c] >= vCount) return out;
-    }
+    for (const auto& p : mesh.positions)
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return out;
+    for (u32 row : mesh.indices) if (row >= vCount) return out;
     out.localSphere    = mesh.sphere;
     out.totalTriangles   = static_cast<u32>(triCount);
     out.isClosedSolid         = detectClosedSolid(mesh);
@@ -894,58 +863,26 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
                             : 0u;
     }
 
-    // 2. Exact canonical LOD0 meshlets (preserving per-triangle material mask slots in bits [24..31]!)
-    const bool hasTriMats = (mesh.triMaterialIds.size() == triCount) && !mesh.materialPalette.empty();
-    if (!hasTriMats) {
-        std::vector<u32> canonIds(triCount);
-        for (size_t t = 0; t < triCount; ++t) canonIds[t] = static_cast<u32>(t);
-        out.lod0MeshletCount = appendMeshletsForIndices(out, mesh, mesh.indices, 0u, &canonIds);
-    } else {
-        // Group triangles by clamped local material slot (0..255) so meshopt keeps exact per-triangle materials!
-        std::unordered_map<u8, std::vector<u32>> grouped;
-        std::unordered_map<u8, std::vector<u32>> groupedCanonIds;
-        for (size_t t = 0; t < triCount; ++t) {
-            const u8 slot = static_cast<u8>(std::min<u16>(mesh.triMaterialIds[t], 255u));
-            auto& vec = grouped[slot];
-            vec.push_back(mesh.indices[t * 3 + 0]);
-            vec.push_back(mesh.indices[t * 3 + 1]);
-            vec.push_back(mesh.indices[t * 3 + 2]);
-            groupedCanonIds[slot].push_back(static_cast<u32>(t));
-        }
-        // Deterministic ascending slot order
-        std::vector<u8> slots;
-        slots.reserve(grouped.size());
-        for (const auto& [s, _] : grouped) slots.push_back(s);
-        std::sort(slots.begin(), slots.end());
+    out.lod0MeshletCount = appendMeshlets(out, mesh, mesh.indices, true);
 
-        u32 totalLod0 = 0;
-        for (u8 slot : slots) {
-            totalLod0 += appendMeshletsForIndices(out, mesh, grouped[slot], slot, &groupedCanonIds[slot]);
-        }
-        out.lod0MeshletCount = totalLod0;
-    }
-
-    // 3. Optional source-owned silhouette proxy LOD1 (1 compact meshlet for sub-10px Solid viewport draws!)
-    // Uses exact original vertices; Picking, Wireframe, Curvature, Path Tracer & Export always use LOD0.
+    // The sub-10px Solid proxy borrows the source vertex buffer. Keep exact
+    // geometry when it cannot be reduced safely to at most two groups.
     if (out.lod0MeshletCount > 1 && out.totalTriangles > 64) {
-        const size_t targetTris = std::clamp<size_t>(out.totalTriangles / 8, 24, 56);
-        std::vector<u32> lod1Indices(iCount);
-        f32 resultError = 0.0f;
-        const size_t lod1IndexCount = meshopt_simplify(
-            lod1Indices.data(),
-            mesh.indices.data(),
-            iCount,
-            &mesh.positions[0].x,
-            vCount,
-            sizeof(Vec3f),
-            targetTris * 3,
-            0.12f,
-            meshopt_SimplifyPermissive,
-            &resultError);
-        if (lod1IndexCount >= 12 && lod1IndexCount < iCount / 2) {
-            lod1Indices.resize(lod1IndexCount);
-            out.lod1MeshletOffset = static_cast<u32>(out.meshlets.size());
-            out.lod1MeshletCount  = appendMeshletsForIndices(out, mesh, lod1Indices, 0u);
+        auto proxy = mesh.indices;
+        cad::reduceProxy(mesh.positions, proxy, std::clamp(out.totalTriangles / 8, 24u, 56u),
+                         cad::ProxyPurpose::Silhouette);
+        if (proxy.size() >= 12 && proxy.size() < iCount / 2 && proxy.size() <= 6 * kMaxMeshletTriangles) {
+            const size_t vertices = out.meshletVertices.size();
+            const u32 groups = appendMeshlets(out, mesh, proxy, false);
+            if (groups <= 2) {
+                out.lod1MeshletOffset = out.lod0MeshletCount;
+                out.lod1MeshletCount = groups;
+            } else {
+                // Disconnected pieces can exhaust local rows before the triangle limit.
+                out.meshlets.resize(out.lod0MeshletCount);
+                out.meshletVertices.resize(vertices);
+                out.meshletTriangles.resize(triCount);
+            }
         }
     }
 
