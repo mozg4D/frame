@@ -1,4 +1,5 @@
 #include "editor/scene_creation.hpp"
+#include "editor/creation_edit.hpp"
 #include "editor/position.hpp"
 #include "geometry/spline_edit.hpp"
 
@@ -9,12 +10,26 @@
 namespace frame::editor {
 namespace {
 
+void fillParentPlacement(const SceneStore& scene, EntityId parent, creation::PlacementInput& in) {
+    if (!parent.isValid() || !scene.isAlive(parent)) return;
+    const u32 pSlot = scene.toDense(parent);
+    in.hasParent = true;
+    in.parentIsCloner = (scene.kinds()[pSlot] == EntityKind::Cloner);
+    in.parentWorldMm = scene.liveWorldFrame(pSlot).packedMm();
+}
+
 CommandResult commitShape(SceneStore& scene, EntityCreateDesc& d, u32 viewKindRaw = 0) {
+    if (d.parent.isValid() && !scene.isAlive(d.parent)) return {false, "Parent entity not alive", {}, "NOT_FOUND"};
     if (d.kind != EntityKind::ParamSolid) {
-        SplinePlacement placed{};
-        if (!placeSpline(static_cast<ViewKind>(viewKindRaw), placed)) return {false, "Invalid creation plane"};
-        d.local = placed.local;
-        d.pivot = placed.pivot;
+        creation::PlacementInput pi{};
+        pi.type = creation::ObjectType::Spline;
+        pi.viewKind = static_cast<ViewKind>(viewKindRaw);
+        creation::PlacementResult placed{};
+        if (!creation::planCreationPlacement(pi, placed))
+            return {false, "Invalid creation plane", {}, "INVALID_ARGUMENT"};
+        d.local = SceneFrame::fromMm(placed.localMm);
+        d.pivot = SceneFrame::fromMm(placed.pivotMm);
+        d.hasExplicitPivot = placed.hasExplicitPivot;
     }
     d.materialId = kInvalidU32;
     const auto id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
@@ -86,9 +101,12 @@ CommandResult createSolid(SceneStore& scene, const std::string& t, EntityId pare
     return commitShape(scene, d);
 }
 
-CommandResult createProfile(SceneStore& scene, const std::string& t, u32 viewKindRaw, const std::string& text) {
+CommandResult createProfile(SceneStore& scene, const std::string& t, u32 viewKindRaw,
+                            const std::string& text, EntityId parent) {
+    if (parent.isValid() && !scene.isAlive(parent)) return {false, "Invalid profile parent"};
     EntityCreateDesc d{};
     d.kind = EntityKind::ParamSpline;
+    d.parent = parent;
     auto& ps = d.paramSplineDesc;
     using enum SplineShapeType;
     ps.approxAngleDeg = 10;
@@ -105,9 +123,11 @@ CommandResult createProfile(SceneStore& scene, const std::string& t, u32 viewKin
     return commitShape(scene, d, viewKindRaw);
 }
 
-CommandResult createEditableSpline(SceneStore& scene, std::string_view kind, u32 viewKindRaw) {
+CommandResult createEditableSpline(SceneStore& scene, std::string_view kind, u32 viewKindRaw, EntityId parent) {
+    if (parent.isValid() && !scene.isAlive(parent)) return {false, "Invalid spline parent"};
     EntityCreateDesc d{};
     d.kind = EntityKind::Spline;
+    d.parent = parent;
     if (kind == "arc") {
         d.name = "ArcSpline";
         d.splineData.cage = spline_edit::makeArcSpline(1.0, 0.0, 180.0, 2);
@@ -222,29 +242,43 @@ CommandResult createUnite(SceneStore& scene, const cad::UniteParams& params,
     return wrapChildren(scene, d, roots, d.name, true, parent);
 }
 
-CommandResult createInstance(SceneStore& scene, EntityId src) {
+CommandResult createInstance(SceneStore& scene, EntityId src, EntityId parent) {
+    if (parent.isValid() && !scene.isAlive(parent)) return {false, "Parent entity not alive", {}, "NOT_FOUND"};
     EntityCreateDesc d{};
     d.kind = EntityKind::Instance;
+    d.parent = parent;
+    creation::PlacementInput pi{};
+    pi.type = creation::ObjectType::Instance;
+    fillParentPlacement(scene, parent, pi);
     if (src.isValid() && scene.isAlive(src)) {
         const u32 sSlot = scene.toDense(src);
         // Frame contract: new Instance inherits exact source name (including empty) and source pivot world pose!
         d.name = scene.names()[sSlot];
-        const Mat4d srcPivotW = Mat4d::mulAffine(scene.computeLiveWorldTransform(sSlot), scene.localPivots()[sSlot]);
-        d.local = srcPivotW;
+        pi.hasBoundSource = true;
+        pi.sourceOrPlaneOrCamMm = scene.liveWorldFrame(sSlot).packedMm();
+        pi.sourcePivotMm = scene.pivotFrames()[sSlot].packedMm();
         d.instanceParams.sourceGuid = scene.guids()[sSlot];
     } else {
         // Canonical HTML contract: unbound Instance retains default name "Instance".
         d.name = "Instance";
     }
+    creation::PlacementResult placed{};
+    if (!creation::planCreationPlacement(pi, placed)) {
+        return {false, "Invalid parent or instance frame", {}, "INVALID_ARGUMENT"};
+    }
+    d.local = SceneFrame::fromMm(placed.localMm);
+    d.pivot = SceneFrame::fromMm(placed.pivotMm);
     const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Instance");
     return {true, "Created Instance", id};
 }
 
-CommandResult createFileInstance(SceneStore& scene, const std::string& path, const std::string& name) {
+CommandResult createFileInstance(SceneStore& scene, const std::string& path, const std::string& name, EntityId parent) {
     if (path.empty()) return {false, "External file path must not be empty"};
+    if (parent.isValid() && !scene.isAlive(parent)) return {false, "Parent entity not alive", {}, "NOT_FOUND"};
     EntityCreateDesc d{};
     d.name = name;
     d.kind = EntityKind::Instance;
+    d.parent = parent;
     d.instanceParams.externalFile = path;
     d.flags = kEntityVisible | kEntityEnabled;
     const EntityId id = createSelectedEntityWithUndo(scene, d, "Create File Instance");
@@ -278,10 +312,12 @@ CommandResult createCloner(SceneStore& scene, ClonerMode mode,
     return wrapChildren(scene, d, roots, d.name, false, parent);
 }
 
-CommandResult createLight(SceneStore& scene, bool isPoint) {
+CommandResult createLight(SceneStore& scene, bool isPoint, EntityId parent) {
+    if (parent.isValid() && !scene.isAlive(parent)) return {false, "Parent entity not alive", {}, "NOT_FOUND"};
     EntityCreateDesc d{};
     d.name = isPoint ? "PointLight" : "Infinite light";
     d.kind = EntityKind::Light;
+    d.parent = parent;
     if (isPoint) {
         d.local = Mat4d::translation({3.0, 5.0, 3.0});
     } else {
@@ -293,7 +329,15 @@ CommandResult createLight(SceneStore& scene, bool isPoint) {
                 if (!lp || lp->kind == LightKind::Directional) ++dirCount;
             }
         }
-        d.local = infiniteLightFrame(dirCount);
+        creation::PlacementInput pi{};
+        pi.type = creation::ObjectType::Infinite;
+        pi.existingDirLights = dirCount;
+        fillParentPlacement(scene, parent, pi);
+        creation::PlacementResult placed{};
+        if (!creation::planCreationPlacement(pi, placed)) {
+            return {false, "Invalid parent or light frame", {}, "INVALID_ARGUMENT"};
+        }
+        d.local = SceneFrame::fromMm(placed.localMm);
     }
     d.lightParams.kind      = isPoint ? LightKind::Point : LightKind::Directional;
     d.lightParams.color     = kelvinToLinearRgb(d.lightParams.temperatureK);
@@ -303,11 +347,21 @@ CommandResult createLight(SceneStore& scene, bool isPoint) {
     return {true, "Created " + d.name, lid};
 }
 
-CommandResult createCamera(SceneStore& scene, const Mat4d& pose, const CameraParams& params) {
+CommandResult createCamera(SceneStore& scene, const Mat4d& pose, const CameraParams& params, EntityId parent) {
+    if (parent.isValid() && !scene.isAlive(parent)) return {false, "Parent entity not alive", {}, "NOT_FOUND"};
+    creation::PlacementInput pi{};
+    pi.type = creation::ObjectType::Render;
+    fillParentPlacement(scene, parent, pi);
+    pi.sourceOrPlaneOrCamMm = SceneFrame(pose).packedMm();
+    creation::PlacementResult placed{};
+    if (!creation::planCreationPlacement(pi, placed)) {
+        return {false, "Invalid parent or camera frame", {}, "INVALID_ARGUMENT"};
+    }
     EntityCreateDesc d{};
     d.name = "Camera";
     d.kind = EntityKind::Camera;
-    d.local = pose;
+    d.parent = parent;
+    d.local = SceneFrame::fromMm(placed.localMm);
     d.cameraParams = params;
     // Disable all previously enabled Cameras atomically in the SAME Undo entry (OP-14.02 contract)!
     std::vector<std::pair<EntityId, bool>> disablePrevCams;
@@ -327,13 +381,15 @@ CommandResult createTarget(SceneStore& scene, EntityId parent, std::string_view 
     return {true, "Created Target constraint", id};
 }
 
-CommandResult createPlant(SceneStore& scene, const std::string& pStr) {
+CommandResult createPlant(SceneStore& scene, const std::string& pStr, EntityId parent) {
+    if (parent.isValid() && !scene.isAlive(parent)) return {false, "Parent entity not alive", {}, "NOT_FOUND"};
     plants::PlantPreset preset = plants::PlantPreset::Oak;
     if (!plants::tryParsePlantPreset(pStr, preset)) {
         return {false, "Unknown plant preset: " + pStr};
     }
     EntityCreateDesc d{};
     d.kind = EntityKind::Plant;
+    d.parent = parent;
     d.plantParams = plants::defaultPlantParams(preset, 0.001);
     d.name = plants::plantPresetDisplayName(preset);
     const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);

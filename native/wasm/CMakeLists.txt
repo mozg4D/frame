@@ -186,7 +186,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_measure_points_v1
     _frame_wasm_light_profiles_v1
     _frame_wasm_studio_fill_v1
-    _frame_wasm_infinite_light_v1
+    _frame_wasm_creation_catalog_v1
+    _frame_wasm_validate_params_v1
+    _frame_wasm_plan_creation_placement_v1
+    _frame_wasm_validate_create_inputs_v1
     _frame_wasm_pixel_plan_v1
     _frame_wasm_place_spline_v1
     _frame_wasm_inverse_affine_v1

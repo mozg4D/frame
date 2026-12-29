@@ -1,5 +1,6 @@
 #include "frame_ai_internal.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/creation_edit.hpp"
 #include "editor/fields_contract.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/ungroup.hpp"
@@ -865,16 +866,126 @@ std::optional<ClonerMode> readClonerMode(const FrameValue& params) {
     return ClonerMode::Grid;
 }
 
-bool validateTubeParams(const parametric::ParamSolidDesc& tube, const FrameValue& params, std::string& error) {
-    f64 outer = tube.exactOuterDiameter.resolve(tube.outerDiameter, 1000.0);
-    f64 inner = tube.exactInnerDiameter.resolve(tube.innerDiameter, 1000.0);
-    if (!numberField(params, "outer diameter", outer)) numberField(params, "outerDiameter", outer);
-    if (!numberField(params, "inner diameter", inner)) numberField(params, "innerDiameter", inner);
-    if (!(outer > 0.0)) error = "Tube outer diameter must be finite and positive";
-    else if (!(inner > 0.0)) error = "Tube inner diameter must be finite and positive";
-    else if (!(inner < outer)) error = "Tube inner diameter must be less than outer diameter";
-    else return true;
-    return false;
+creation::ObjectType canonicalTypeForCommand(std::string_view lower) noexcept {
+    if (const auto direct = creation::parseCanonicalType(lower); direct != creation::ObjectType::Unknown)
+        return direct;
+    if (lower == "splinepatch" || lower == "patch" || lower == "spline patch") return creation::ObjectType::SplinePatch;
+    if (lower == "camera") return creation::ObjectType::Render;
+    if (lower == "plant") return creation::ObjectType::Tree;
+    if (lower == "ngon") return creation::ObjectType::Polyhedron;
+    if (lower == "arc" || lower == "hole") return creation::ObjectType::Spline;
+    if (lower == "fileinstance" || lower == "file_instance") return creation::ObjectType::Instance;
+    if (lower == "light" || lower == "pointlight" || lower == "sunlight" || lower == "point light" ||
+        lower == "directional light" || lower == "point") return creation::ObjectType::Infinite;
+    if (lower == "empty") return creation::ObjectType::Group;
+    return creation::ObjectType::Unknown;
+}
+
+bool normalizeDesktopParams(creation::ObjectType type, const FrameValue& in, FrameValue& out) {
+    if (in.kind != FrameValue::Kind::Object) { out = in; return true; }
+    out = FrameValue::makeObject();
+    out.objectVal.reserve(in.objectVal.size());
+    auto mapKey = [type](std::string_view key) -> std::string_view {
+        if (creation::isCanonicalParamKey(type, key)) return key;
+        if (key == "creaseAngle") return "crease angle";
+        switch (type) {
+        case creation::ObjectType::Cube:
+            if (key == "sizeX" || key == "width") return "size x";
+            if (key == "sizeY") return "size y";
+            if (key == "sizeZ" || key == "depth") return "size z";
+            break;
+        case creation::ObjectType::Tube:
+            if (key == "outerDiameter") return "outer diameter";
+            if (key == "innerDiameter") return "inner diameter";
+            break;
+        case creation::ObjectType::SplinePatch:
+            if (key == "subdiv") return "subdivision";
+            break;
+        case creation::ObjectType::Boolean:
+            if (key == "operation") return "op";
+            break;
+        case creation::ObjectType::Symmetry:
+            if (key == "morph symmetry") return "Morph symmetry";
+            if (key == "x") return "X";
+            if (key == "y") return "Y";
+            if (key == "z") return "Z";
+            break;
+        case creation::ObjectType::Cloner:
+            if (key == "mode") return "type";
+            if (key == "random rotation x") return "random angle x";
+            if (key == "random rotation y") return "random angle y";
+            if (key == "random rotation z") return "random angle z";
+            break;
+        case creation::ObjectType::Instance:
+            if (key == "path") return "file";
+            break;
+        case creation::ObjectType::Render:
+            if (key == "navigation realtime") return "realtime during navigation";
+            break;
+        case creation::ObjectType::Infinite:
+            if (key == "temperature" || key == "temperature k") return "temperature K";
+            if (key == "radius") return "angular size";
+            break;
+        case creation::ObjectType::Tree:
+            if (key == "density") return "leaf density";
+            if (key == "preset") return "type";
+            break;
+        case creation::ObjectType::Human:
+            if (key == "preset") return "type";
+            break;
+        case creation::ObjectType::Car:
+            if (key == "preset") return "color preset";
+            break;
+        default: break;
+        }
+        return key;
+    };
+    for (const auto& [k, v] : in.objectVal) {
+        const auto mapped = mapKey(k);
+        if (out.findKey(mapped) != nullptr) return false; // Ambiguous duplicate/alias (e.g. file + path)
+        if (type == creation::ObjectType::Cloner && mapped == "type" && v.kind == FrameValue::Kind::String) {
+            const std::string lo = toLowerCopy(v.strVal);
+            if (lo == "surface") {
+                out.set(std::string(mapped), FrameValue::makeString("object"));
+                continue;
+            }
+        }
+        out.set(std::string(mapped), v);
+    }
+    return true;
+}
+
+FrameValue currentCanonicalParams(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                                  EntityId id, creation::ObjectType type) {
+    const auto* spec = creation::typeSpec(type);
+    FrameValue base = FrameValue::makeObject();
+    if (!spec) return base;
+    visitParameters(scene, meshes, id, spec->key, [&](std::string_view key, const auto& value) {
+        FrameValue fv;
+        reply::assign(fv, value);
+        if (fv.kind == FrameValue::Kind::Double && fv.dblVal == 0.0) fv.dblVal = 0.0;
+        base.set(std::string(key), std::move(fv));
+    });
+    return base;
+}
+
+creation::ObjectType nearestNonGroupAncestorType(const SceneStore& scene, EntityId parent) {
+    EntityId cur = parent;
+    u32 guard = 0u;
+    while (cur.isValid() && scene.isAlive(cur) && guard++ <= scene.count()) {
+        const u32 slot = scene.toDense(cur);
+        if (scene.kinds()[slot] != EntityKind::Group) {
+            return creation::parseCanonicalType(canonicalObjectType(scene, cur));
+        }
+        cur = scene.parentOf(cur);
+    }
+    return creation::ObjectType::Unknown;
+}
+
+bool instanceAcceptsShapeWithParams(const SceneStore& scene, const InstanceParams& ip) {
+    if (!ip.externalFile.empty() || !ip.sourceGuid.isValid()) return false;
+    const EntityId src = scene.findByGuid(ip.sourceGuid);
+    return src.isValid() && scene.isAlive(src) && acceptsShapeInput(scene, src);
 }
 
 // Resolve once, before changing parent, name, selection or history. A live
@@ -1052,76 +1163,54 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     // =========================================================================
     // 2. Scene, File & Host (canonical Web schemas!)
     // =========================================================================
-    auto validateHardwareParams = [](SplineShapeType shape, std::string_view curType,
-                                         std::string_view curSize, const FrameValue& pobj,
-                                         std::string& outErr, parametric::HardwareSelection* result = nullptr) {
-        if (shape != SplineShapeType::Nut && shape != SplineShapeType::Washer && shape != SplineShapeType::Bolt)
-            return true;
-        const auto* family = pobj.findKey("type");
-        const auto* size = pobj.findKey("size");
-        const auto* length = pobj.findKey("length");
-        if (!result && !family && !size && !length) return true;
-        auto choice = parametric::selectHardware(shape, family ? family->strVal : curType, size ? size->strVal : curSize,
-                                                 length ? length->dblVal : 20.0);
-        if (family && (family->kind != FrameValue::Kind::String || family->strVal != choice.type))
-            outErr = "Type is not listed in this hardware catalogue";
-        else if (size && (size->kind != FrameValue::Kind::String || size->strVal != choice.size))
-            outErr = "Size is not listed in this hardware catalogue";
-        else if (length && (length->kind != FrameValue::Kind::Double || choice.lengths.empty() || length->dblVal != choice.lengthMm))
-            outErr = "Length is not listed in this hardware catalogue";
-        else {
-            if (result) *result = std::move(choice);
-            return true;
-        }
-        return false;
-    };
-
     bus.registerCommand(
         {"scene.catalogue", "List creatable primitives, splines, CAD generators, DIN hardware, plants, lights, cameras and stock assets",
          {{"type", ArgType::String, true}, {"params", ArgType::Any, false}}},
-        [validateHardwareParams](const CommandArgs& args) -> CommandResult {
+        [](const CommandArgs& args) -> CommandResult {
             const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
-            if (t.empty()) return {false, "type must not be empty"};
-            if (t == "nut" || t == "washer" || t == "bolt") {
-                const SplineShapeType shape = (t == "nut") ? SplineShapeType::Nut
-                                            : (t == "washer") ? SplineShapeType::Washer
-                                                              : SplineShapeType::Bolt;
-                const ValueArgument pArg{args, "params"};
-                const auto& pView = pArg.value();
-                if (args.contains("params") && (!pArg || pView.kind != FrameValue::Kind::Object))
-                    return {false, "params must be a JSON object", {}, "INVALID_ARGUMENT"};
-                parametric::HardwareSelection selection;
-                std::string err;
-                if (!validateCanonicalParams(t, pView, err) ||
-                    !validateHardwareParams(shape, {}, {}, pView, err, &selection))
-                    return {false, err, {}, "INVALID_ARGUMENT"};
-                const bool bolt = shape == SplineShapeType::Bolt;
-                f64 angle = 20.0;
-                numberField(pView, "angle approximation", angle);
-                auto params = reply::record({{"type", selection.type}, {"size", selection.size}, {"angle approximation", angle}});
-                auto choices = reply::record({{"type", reply::list(selection.types)}, {"size", reply::list(selection.sizes)}});
-                if (bolt) reply::field(params, "length", selection.lengthMm);
-                auto result = CommandResult::fields({{"type", t}, {"params", std::move(params)},
-                    {"size", selection.size}, {"sizes", reply::list(selection.sizes)}});
-                if (bolt) {
-                    reply::field(result.value->root, "length", selection.lengthMm);
-                    reply::field(result.value->root, "lengths", reply::list(selection.lengths));
-                    reply::field(choices, "length", reply::list(selection.lengths));
-                }
-                reply::field(result.value->root, "choices", std::move(choices));
-                return result;
+            if (t.empty()) return {false, "type must not be empty", {}, "INVALID_ARGUMENT"};
+            const ValueArgument pArg{args, "params"};
+            const auto& pView = pArg.value();
+            if (args.contains("params") && (!pArg || pView.kind != FrameValue::Kind::Object))
+                return {false, "params must be a JSON object", {}, "INVALID_ARGUMENT"};
+            const auto objType = canonicalTypeForCommand(t);
+            if (objType == creation::ObjectType::Unknown)
+                return {false, "Unsupported object type: " + t, {}, "UNSUPPORTED"};
+            FrameValue normIn = FrameValue::makeObject();
+            if (pView.kind == FrameValue::Kind::Object && !normalizeDesktopParams(objType, pView, normIn))
+                return {false, "Conflicting duplicate parameter alias", {}, "INVALID_ARGUMENT"};
+            creation::ParamValidationResult vr;
+            if (creation::validateAndNormalizeParams(objType, nullptr, normIn, creation::ParamMode::Catalogue, {}, vr) !=
+                creation::ParamStatus::Ok) {
+                return {false, vr.errorMessage, {}, vr.errorCode ? vr.errorCode : "INVALID_ARGUMENT"};
             }
-            const auto names = [](std::initializer_list<const char*> items) { return reply::list(items); };
-            return CommandResult::fields({
-                {"type", t},
-                {"solids", names({"cube","cylinder","tube","sphere","capsule","cone","torus","plane","beveledBox"})},
-                {"hardware", names({"nut","washer","bolt"})},
-                {"splines", names({"spline","circle","square","polyhedron","text","helix","gear","pulley","arc","hole"})},
-                {"generators", names({"splinePatch","extrude","lathe","sweep","boolean","unite","group","instance","symmetry","cloner","fileInstance"})},
-                {"scene", names({"light","pointLight","camera","target"})},
-                {"plants", names({"oak","spruce","pine","birch","palm","willow","bush","fern","grass","daisy","poppy","lavender","iris","poplar","shrub","tall-grass"})},
-                {"stock", names({"car","human"})}
-            });
+            const auto* spec = creation::typeSpec(objType);
+            auto choices = reply::object();
+            for (const auto& def : creation::creationDefaultsForType(objType)) {
+                if (def.kind != fields::ValueKind::Enum) continue;
+                if (const auto* fSpec = fields::findNativeParam(spec->key, def.key)) {
+                    std::vector<std::string> list;
+                    if (fields::resolveParamChoices(spec->key, *fSpec, "", list)) {
+                        reply::field(choices, std::string(def.key), reply::list(list));
+                    }
+                }
+            }
+            auto result = CommandResult::fields({{"type", std::string(spec->key)},
+                {"params", std::move(vr.effectiveParams)}});
+            if (vr.hasHardware) {
+                const bool bolt = objType == creation::ObjectType::Bolt;
+                reply::field(choices, "type", reply::list(vr.hardware.types));
+                reply::field(choices, "size", reply::list(vr.hardware.sizes));
+                reply::field(result.value->root, "size", vr.hardware.size);
+                reply::field(result.value->root, "sizes", reply::list(vr.hardware.sizes));
+                if (bolt) {
+                    reply::field(result.value->root, "length", vr.hardware.lengthMm);
+                    reply::field(result.value->root, "lengths", reply::list(vr.hardware.lengths));
+                    reply::field(choices, "length", reply::list(vr.hardware.lengths));
+                }
+            }
+            reply::field(result.value->root, "choices", std::move(choices));
+            return result;
         });
 
     auto normalizeHumanPreset = [](const std::string& raw) -> std::string {
@@ -1183,8 +1272,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (numberField(pj, "size z", nv))              setDim(ps.sizeZ, ps.exactSizeZ, nv);
                 else if (numberField(pj, "sizeZ", nv))          setDim(ps.sizeZ, ps.exactSizeZ, nv);
                 else if (numberField(pj, "depth", nv))          setDim(ps.sizeZ, ps.exactSizeZ, nv);
-                bool hasDiam = false, hasCylH = false, hasTotH = false;
-                if (numberField(pj, "diameter", nv))            { setDim(ps.diameter, ps.exactDiameter, nv); hasDiam = true; }
+                if (numberField(pj, "diameter", nv))            setDim(ps.diameter, ps.exactDiameter, nv);
                 if (numberField(pj, "outer diameter", nv) || numberField(pj, "outerDiameter", nv)) {
                     setDim(ps.outerDiameter, ps.exactOuterDiameter, nv);
                 }
@@ -1193,20 +1281,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 if (numberField(pj, "height", nv) || numberField(pj, "cylinder height", nv)) {
                     setDim(ps.height, ps.exactHeight, nv);
-                    hasCylH = true;
                 }
                 if (numberField(pj, "total height", nv)) {
                     setDim(ps.totalHeight, ps.exactTotalHeight, nv);
-                    hasTotH = true;
-                }
-                // Synchronize Capsule cylinder height / total height / diameter (BUG-P034)
-                if (ps.shape == SplineShapeType::Capsule) {
-                    if (hasTotH && !hasCylH) {
-                        setDbl(ps.totalHeight, std::max(ps.totalHeight, ps.diameter));
-                        setDbl(ps.height, std::max(0.0, ps.totalHeight - ps.diameter));
-                    } else if (hasCylH || hasDiam) {
-                        setDbl(ps.totalHeight, ps.height + ps.diameter);
-                    }
                 }
                 if (numberField(pj, "length", nv))              setDim(ps.boltLength, ps.exactBoltLength, nv);
                 if (numberField(pj, "angle approximation", nv)) setEq(ps.approxAngleDeg, std::clamp(nv, 1.0, 180.0));
@@ -1250,13 +1327,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (const auto* cur = scene.splineData(id)) {
                 auto sd = *cur;
                 if (numberField(pj, "angle approximation", nv)) {
-                    const f64 ang = std::clamp(nv, 3.0, 60.0);
+                    const f64 ang = std::clamp(nv, 1.0, 180.0);
                     if (std::abs(sd.approxAngleDeg - ang) > 1e-12) {
                         sd.approxAngleDeg = ang;
                         sd.cage.approxAngle = ang;
                         for (auto& seg : sd.cage.segments) seg.approxAngle = ang;
                         record(EntityMetaField::SplineData, *cur, sd);
-                    scene.setSplineData(id, sd, false);
+                        scene.setSplineData(id, sd, false);
                         changed = true;
                     }
                 }
@@ -1565,201 +1642,123 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.create", "Create a Frame object by canonical type in one Undo transaction. New groups and Targets start at the parent origin.",
          {{"type", ArgType::String, true}, {"name", ArgType::String, false}, {"parent", ArgType::EntityId, false},
           {"inputs", ArgType::EntityList, false}, {"params", ArgType::Any, false}}},
-        [&scene, meshes, state, normalizeHumanPreset, normalizeHumanPose, applyCanonicalParams, validateHardwareParams](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, normalizeHumanPreset, normalizeHumanPose, applyCanonicalParams](const CommandArgs& args) -> CommandResult {
             const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
-            const ValueArgument paramInput{args, "params"};
-            if (const auto* name = CommandBus::getArg<std::string>(args, "name"); name && !fields::validateNativeNameUtf8(*name))
+            const auto* nameArg = CommandBus::getArg<std::string>(args, "name");
+            const std::optional<std::string_view> explicitName = nameArg ? std::optional<std::string_view>(*nameArg) : std::nullopt;
+            if (explicitName && !fields::validateNativeNameUtf8(*explicitName))
                 return {false, "Invalid native name", {}, "INVALID_ARGUMENT"};
-            const auto& pView = paramInput.value();
-            if (args.contains("params") && (!paramInput || pView.kind != FrameValue::Kind::Object))
+            const ValueArgument paramInput{args, "params"};
+            const auto& rawParams = paramInput.value();
+            if (args.contains("params") && (!paramInput || rawParams.kind != FrameValue::Kind::Object))
                 return {false, "params must be a JSON object", {}, "INVALID_ARGUMENT"};
-            std::optional<Guid128> reference;
-            if (t == "target" && !pView.objectVal.empty()) {
-                if (!readTargetReference(scene, pView, reference))
-                    return {false, "Invalid Target object reference", {}, "INVALID_ARGUMENT"};
-            } else if (!pView.objectVal.empty()) {
-                std::string pErr;
-                if (!validateCanonicalParams(t, pView, pErr)) return {false, pErr, {}, "INVALID_ARGUMENT"};
-                if (t == "tube") {
-                    const parametric::ParamSolidDesc defTube{};
-                    if (!validateTubeParams(defTube, pView, pErr)) {
-                        return {false, pErr, {}, "INVALID_ARGUMENT"};
-                    }
-                }
-                if (t == "nut" || t == "washer" || t == "bolt") {
-                    const SplineShapeType shape = (t == "nut") ? SplineShapeType::Nut
-                                                : (t == "washer") ? SplineShapeType::Washer
-                                                                  : SplineShapeType::Bolt;
-                    if (!validateHardwareParams(shape, "", "", pView, pErr)) return {false, pErr, {}, "INVALID_ARGUMENT"};
-                }
+
+            const bool legacyMeshPrim = (t == "plane" || t == "torus" || t == "cone" || t == "beveledbox");
+            const auto objType = canonicalTypeForCommand(t);
+            if (!legacyMeshPrim && objType == creation::ObjectType::Unknown)
+                return {false, "Unsupported object type: " + t, {}, "UNSUPPORTED"};
+            if (!legacyMeshPrim && objType == creation::ObjectType::Mesh)
+                return {false, "Unsupported object type: " + t, {}, "UNSUPPORTED"};
+
+            const bool isPointLight = (objType == creation::ObjectType::Infinite) &&
+                                      (t == "pointlight" || t == "point light" ||
+                                       (rawParams.kind == FrameValue::Kind::Object &&
+                                        rawParams.findKey("point") && rawParams.findKey("point")->isBool() &&
+                                        rawParams.findKey("point")->boolVal));
+            FrameValue pView = FrameValue::makeObject();
+            if (rawParams.kind == FrameValue::Kind::Object) {
+                if (legacyMeshPrim) pView = rawParams;
+                else if (!normalizeDesktopParams(objType, rawParams, pView))
+                    return {false, "Conflicting duplicate parameter alias", {}, "INVALID_ARGUMENT"};
             }
+
+            creation::ParamValidationResult vr{};
+            if (!legacyMeshPrim && !isPointLight) {
+                if (creation::validateAndNormalizeParams(objType, nullptr, pView, creation::ParamMode::Create, {}, vr) !=
+                    creation::ParamStatus::Ok) {
+                    return {false, vr.errorMessage, {}, vr.errorCode ? vr.errorCode : "INVALID_ARGUMENT"};
+                }
+                pView = vr.normalizedPatch;
+            }
+
             const auto* parentArg = CommandBus::getArg<EntityId>(args, "parent");
             if (parentArg && parentArg->isValid() && !scene.isAlive(*parentArg)) {
-                return {false, "Parent entity not alive"};
+                return {false, "Parent entity not alive", {}, "NOT_FOUND"};
             }
-            const bool groupType = t == "group" || t == "empty";
-            const bool hierarchyOwner = groupType || t == "target";
-            const bool profileGenerator = t == "extrude" || t == "lathe" || t == "sweep";
-            const bool patchGenerator = t == "splinepatch" || t == "spline_patch" || t == "patch" || t == "spline patch";
-            const auto* inputs = CommandBus::getArg<std::vector<EntityId>>(args, "inputs");
-            if (inputs && !inputs->empty()) {
-                const bool shapeInputs = patchGenerator || t == "lathe" || t == "sweep";
-                if (!shapeInputs && t != "extrude" && t != "unite" && t != "boolean" && t != "cloner" && t != "symmetry")
-                    return {false, "inputs require a generator", {}, "INVALID_ARGUMENT"};
-                for (EntityId inp : *inputs) {
-                    if (!inp.isValid() || !scene.isAlive(inp)) return {false, "Input entity not alive", {}, "NOT_FOUND"};
-                    if (shapeInputs && !acceptsShapeInput(scene, inp))
-                        return {false, "Generator inputs must contain native splines, spline Instances or groups", {}, "INVALID_ARGUMENT"};
-                }
-            }
-            const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};
-            const bool hasExplicitInputs = (inputs != nullptr);
-            const bool instance = t == "instance" || t == "fileinstance" || t == "file_instance";
             const EntityId explicitParent = (parentArg && parentArg->isValid()) ? *parentArg : EntityId::invalid();
 
-            CommandResult res{};
-            const bool solid = t == "cube" || t == "cylinder" || t == "tube" || t == "sphere" ||
-                               t == "capsule" || t == "nut" || t == "washer" || t == "bolt";
-            if (solid) {
-                res = createSolid(scene, t, parentArg ? *parentArg : EntityId::invalid());
-            } else if (t == "square" || t == "circle" || t == "polyhedron" || t == "ngon" ||
-                       t == "text" || t == "helix" || t == "gear" || t == "pulley") {
-                std::string text = "Text";
-                stringField(pView, "text", text);
-                res = createProfile(scene, t, static_cast<u32>(activePane(*state).camera.viewKind()), text);
-            } else if (t == "spline" || t == "arc" || t == "hole") {
-                res = createEditableSpline(scene, t, static_cast<u32>(activePane(*state).camera.viewKind()));
-            } else if (patchGenerator) {
-                SplinePatchParams patch{};
-                if (!readPatchResolution(pView, patch.mode, patch.subdiv))
-                    return {false, "Invalid Organic subdivision", {}, "INVALID_ARGUMENT"};
-                boolField(pView, "auto lod", patch.autoLod);
-                res = createPatch(scene, patch, sources, explicitParent, hasExplicitInputs);
-            } else if (profileGenerator) {
-                const auto kind = t == "extrude" ? EntityKind::Extrude : t == "lathe" ? EntityKind::Lathe : EntityKind::Sweep;
-                const std::optional<std::span<const EntityId>> optSrc = hasExplicitInputs
-                    ? std::optional<std::span<const EntityId>>(sources) : std::nullopt;
-                res = createProfileGenerator(scene, kind, optSrc, 0.01, 0.0, explicitParent);
-            } else if (t == "boolean") {
-                res = createBoolean(scene, sources, explicitParent, hasExplicitInputs);
-            } else if (t == "unite") {
-                cad::UniteParams up{};
-                f64 resolution;
-                if (numberField(pView, "resolution", resolution)) {
-                    if (!unite_kernel::valid_resolution(resolution)) return {false, "Invalid Unite resolution", {}, "INVALID_ARGUMENT"};
-                    up.resolution = static_cast<u32>(resolution);
+            const auto* inputs = CommandBus::getArg<std::vector<EntityId>>(args, "inputs");
+            const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};
+            if (!sources.empty()) {
+                if (legacyMeshPrim) return {false, "inputs require a generator", {}, "INVALID_ARGUMENT"};
+                std::vector<creation::CreateInputRow> rows;
+                rows.reserve(sources.size());
+                for (EntityId inp : sources) {
+                    const bool alive = inp.isValid() && scene.isAlive(inp);
+                    rows.push_back({alive ? scene.toDense(inp) : kInvalidU32, alive, alive && acceptsShapeInput(scene, inp)});
                 }
-                res = createUnite(scene, up, sources, explicitParent, hasExplicitInputs);
-            } else if (hierarchyOwner) {
-                const auto* name = CommandBus::getArg<std::string>(args, "name");
-                const auto label = name ? std::string_view{*name} : std::string_view{};
-                const auto parent = parentArg ? *parentArg : EntityId::invalid();
-                if (groupType) {
-                    const auto id = scene.createGroup(parent, label);
-                    if (!id.isValid()) return {false, "Invalid group parent"};
-                    res = {true, "Created Group", id};
-                } else res = createTarget(scene, parent, label, reference.value_or(Guid128{}));
-            } else if (instance) {
-                InstanceParams ip;
-                if (!readInstanceSource(scene, pView, ip, true))
-                    return {false, "Invalid instance source", {}, "INVALID_ARGUMENT"};
-                const auto& file = ip.externalFile;
-                if (t == "instance" && file.empty()) {
-                    // Only explicit API arguments bind a source. Selection belongs to the UI command.
-                    const auto source = ip.sourceGuid.isValid() ? scene.findByGuid(ip.sourceGuid) : EntityId::invalid();
-                    if (source.isValid() && explicitParent.isValid() &&
-                        !scene.isInstanceLinkValid(EntityId::invalid(), source, explicitParent))
-                        return {false, "Instance parent/object would create a cycle", {}, "INVALID_ARGUMENT"};
-                    res = createInstance(scene, source);
-                } else {
-                    const auto* name = CommandBus::getArg<std::string>(args, "name");
-                    res = createFileInstance(scene, file, name ? *name : "FileInstance");
+                const auto inpStatus = creation::validateCreateInputs(objType, rows);
+                if (inpStatus != creation::ParamStatus::Ok) {
+                    return {false, creation::paramStatusMessage(inpStatus), {},
+                            creation::paramStatusCode(inpStatus) ? creation::paramStatusCode(inpStatus) : "INVALID_ARGUMENT"};
                 }
-                if (!file.empty() && res.ok && meshes) state->viewport.refreshLinkedParts(false);
-            } else if (t == "car" || t == "human") {
-                StockAssetParams sap{};
-                sap.kind = t;
-                std::string preset, pose;
-                if (!stringField(pView, "type", preset) && !stringField(pView, "preset", preset))
-                    stringField(pView, "color preset", preset);
-                stringField(pView, "pose", pose);
-                sap.preset = t == "human" ? normalizeHumanPreset(preset) : (preset.empty() ? "blue" : preset);
-                sap.pose = t == "human" ? normalizeHumanPose(pose) : "stand";
-                const auto* name = CommandBus::getArg<std::string>(args, "name");
-                const std::string displayName = name && !name->empty() ? *name : (t == "human" ? "Human" : "Car");
-                hash::LoadedStockAsset loaded{};
-                std::string error;
-                if (!hash::loadStockAssetCombinedMesh(sap, scene, loaded, &error, 0.001, &state->viewport.stockSearchRoots))
-                    return {false, error};
-                loaded.mesh.name       = displayName;
-                sap.librarySlots       = std::move(loaded.librarySlots);
-                sap.hasAuthoredCarPaint = loaded.hasAuthoredCarPaint;
-                sap.authoredPaintHsl    = loaded.authoredPaintHsl;
-                sap.hasAuthoredCarSeams = loaded.hasAuthoredCarSeams;
-                sap.authoredSeamsHsl    = loaded.authoredSeamsHsl;
-                const std::string desiredPreset = sap.preset;
+            }
 
-                EntityCreateDesc d{};
-                d.name             = displayName;
-                d.kind             = EntityKind::StockAsset;
-                d.stockAssetParams = std::move(sap);
-                d.localSphere      = loaded.mesh.sphere;
-                d.materialId       = loaded.baseMaterialId;
-                d.flags            = kEntityVisible | kEntityEnabled;
-                if (state->viewport.addStockMesh) {
-                    d.meshIndex = state->viewport.addStockMesh(std::move(loaded.mesh));
-                } else if (meshes) {
-                    d.meshIndex = static_cast<u32>(meshes->size());
-                    meshes->push_back(std::move(loaded.mesh));
-                }
-                auto beforeSelection = scene.captureSelection();
-                const EntityId id = scene.createEntity(d, SceneStore::Insert::Front);
-                if (!loaded.materialTags.empty()) scene.setMaterialTags(id, std::move(loaded.materialTags));
-                if (t == "car" && desiredPreset != "blue") scene.applyStockCarColorPreset(id, desiredPreset, false);
-                HistoryEntry history{};
-                history.label = "Create " + displayName;
-                history.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(id)});
-                commitCreationWithSelection(scene, std::move(history), id, std::move(beforeSelection));
-                res = {true, "Created " + displayName, id};
-            } else if (t == "symmetry") {
-                res = createSymmetry(scene, 0, sources, explicitParent, hasExplicitInputs);
-            } else if (t == "cloner") {
-                // Resolve before creation, so a new name cannot capture its own target.
+            // Reference & capacity preflight before any scene mutation.
+            std::optional<Guid128> reference;
+            InstanceParams resolvedInstance{};
+            EntityId boundInstanceSource = EntityId::invalid();
+            if (objType == creation::ObjectType::Target && !pView.objectVal.empty()) {
+                if (!readTargetReference(scene, pView, reference))
+                    return {false, "Invalid Target object reference", {}, "INVALID_ARGUMENT"};
+            } else if (objType == creation::ObjectType::Cloner) {
                 if (const auto* object = pView.findKey("object")) {
                     reference = resolveObjectReference(scene, object->strVal);
                     if (!reference) return {false, "Object reference does not exist", {}, "INVALID_ARGUMENT"};
                 }
-                res = createCloner(scene, readClonerMode(pView).value_or(ClonerMode::Grid), sources,
-                                   explicitParent, hasExplicitInputs, reference.value_or(Guid128{}));
-            } else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" || t == "point light" || t == "directional light") {
-                bool isPt = (t == "pointlight" || t == "point light");
-                boolField(pView, "point", isPt);
-                if (!validLightRadius(pView, isPt, 0))
-                    return {false, "Invalid light radius", {}, "INVALID_ARGUMENT"};
-                res = createLight(scene, isPt);
-            } else if (t == "camera" || t == "render") {
-                const auto [cam, vw, vh] = activePane(*state);
-                Vec3d rD{}, uD{}, fD{};
-                cam.basisFloat64(rD, uD, fD);
-                const Vec3d pos = cam.positionWorld();
-                Mat4d camPose = Mat4d::identity();
-                camPose.m[0]  = fD.x;  camPose.m[1]  = fD.y;  camPose.m[2]  = fD.z;
-                camPose.m[4]  = uD.x;  camPose.m[5]  = uD.y;  camPose.m[6]  = uD.z;
-                camPose.m[8]  = -rD.x; camPose.m[9]  = -rD.y; camPose.m[10] = -rD.z;
-                camPose.m[12] = pos.x; camPose.m[13] = pos.y; camPose.m[14] = pos.z;
-                res = createCamera(scene, camPose);
-            } else if (t == "plant" || t == "tree") {
-                std::string preset = "oak";
-                if (!stringField(pView, "preset", preset)) stringField(pView, "type", preset);
-                auto pp = plants::defaultPlantParams(plants::parsePlantPreset(preset));
-                patchPlant(pp, pView);
-                if (!plants::plantExpansionFits(pp))
-                    return {false, "Plant exceeds geometry precision or memory capacity", {}, "INVALID_ARGUMENT"};
-                res = createPlant(scene, preset);
-            } else if (t == "plane" || t == "torus" || t == "cone" || t == "beveledbox") {
+            } else if (objType == creation::ObjectType::Instance) {
+                if (!readInstanceSource(scene, pView, resolvedInstance, true))
+                    return {false, "Invalid instance source", {}, "INVALID_ARGUMENT"};
+                if (resolvedInstance.externalFile.empty() && resolvedInstance.sourceGuid.isValid()) {
+                    boundInstanceSource = scene.findByGuid(resolvedInstance.sourceGuid);
+                    if (explicitParent.isValid() &&
+                        !scene.isInstanceLinkValid(EntityId::invalid(), boundInstanceSource, explicitParent))
+                        return {false, "Instance parent/object would create a cycle", {}, "INVALID_ARGUMENT"};
+                }
+                if (explicitParent.isValid() &&
+                    !creation::instanceAllowedUnderAncestor(
+                        nearestNonGroupAncestorType(scene, explicitParent),
+                        instanceAcceptsShapeWithParams(scene, resolvedInstance))) {
+                    return {false, "Generator input Instance must reference native spline geometry", {}, "INVALID_ARGUMENT"};
+                }
+            }
+
+            std::string resolvedName;
+            if (!legacyMeshPrim) {
+                const bool hasBoundSrc = boundInstanceSource.isValid() && scene.isAlive(boundInstanceSource);
+                const std::string_view srcName = hasBoundSrc
+                    ? std::string_view(scene.names()[scene.toDense(boundInstanceSource)]) : std::string_view{};
+                const FrameValue& effForName = vr.effectiveParams.kind == FrameValue::Kind::Object
+                    ? vr.effectiveParams : creation::defaultParamsObject(objType, true);
+                const auto nameSt = creation::resolveCreateName(
+                    objType, explicitName, effForName, hasBoundSrc, srcName, resolvedName);
+                if (nameSt != creation::ParamStatus::Ok) {
+                    return {false, creation::paramStatusMessage(nameSt), {}, "INVALID_ARGUMENT"};
+                }
+                if (!explicitName) {
+                    if (isPointLight) resolvedName = "PointLight";
+                    else if (t == "arc") resolvedName = "ArcSpline";
+                    else if (t == "hole") resolvedName = "HollowProfile";
+                }
+            }
+
+            const bool hierarchyOwner = (objType == creation::ObjectType::Group || objType == creation::ObjectType::Target);
+            CommandResult res{};
+            if (legacyMeshPrim) {
                 EntityCreateDesc d{};
-                d.name = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : t;
+                d.name = nameArg ? *nameArg : t;
                 d.kind = EntityKind::Mesh;
+                d.parent = explicitParent;
                 f64 sx = 2.0, sz = 2.0;
                 numberField(pView, "sizeX", sx);
                 numberField(pView, "sizeZ", sz);
@@ -1775,21 +1774,137 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + d.name);
                 res = {true, "Created " + d.name, id};
+            } else if ((creation::typeSpec(objType)->flags & creation::kTypeSolid) != 0u) {
+                res = createSolid(scene, std::string(creation::typeSpec(objType)->key), explicitParent);
+            } else if (objType == creation::ObjectType::Square || objType == creation::ObjectType::Circle ||
+                       objType == creation::ObjectType::Polyhedron || objType == creation::ObjectType::Text ||
+                       objType == creation::ObjectType::Helix || objType == creation::ObjectType::Gear ||
+                       objType == creation::ObjectType::Pulley) {
+                std::string text = "Text";
+                stringField(pView, "text", text);
+                res = createProfile(scene, std::string(creation::typeSpec(objType)->key),
+                                    static_cast<u32>(activePane(*state).camera.viewKind()), text, explicitParent);
+            } else if (objType == creation::ObjectType::Spline) {
+                res = createEditableSpline(scene, t, static_cast<u32>(activePane(*state).camera.viewKind()), explicitParent);
+            } else if (objType == creation::ObjectType::SplinePatch) {
+                SplinePatchParams patch{};
+                if (!readPatchResolution(pView, patch.mode, patch.subdiv))
+                    return {false, "Invalid Organic subdivision", {}, "INVALID_ARGUMENT"};
+                boolField(pView, "auto lod", patch.autoLod);
+                res = createPatch(scene, patch, sources, explicitParent, true);
+            } else if (objType == creation::ObjectType::Extrude || objType == creation::ObjectType::Lathe ||
+                       objType == creation::ObjectType::Sweep) {
+                const auto kind = objType == creation::ObjectType::Extrude ? EntityKind::Extrude
+                                : objType == creation::ObjectType::Lathe   ? EntityKind::Lathe
+                                                                           : EntityKind::Sweep;
+                res = createProfileGenerator(scene, kind, std::optional<std::span<const EntityId>>(sources),
+                                             0.01, 0.0, explicitParent);
+            } else if (objType == creation::ObjectType::Boolean) {
+                res = createBoolean(scene, sources, explicitParent, true);
+            } else if (objType == creation::ObjectType::Unite) {
+                cad::UniteParams up{};
+                f64 resolution;
+                if (numberField(pView, "resolution", resolution)) {
+                    if (!unite_kernel::valid_resolution(resolution))
+                        return {false, "Invalid Unite resolution", {}, "INVALID_ARGUMENT"};
+                    up.resolution = static_cast<u32>(resolution);
+                }
+                res = createUnite(scene, up, sources, explicitParent, true);
+            } else if (hierarchyOwner) {
+                const std::string_view label = explicitName.value_or(std::string_view{});
+                if (objType == creation::ObjectType::Group) {
+                    const auto id = scene.createGroup(explicitParent, label);
+                    if (!id.isValid()) return {false, "Invalid group parent"};
+                    res = {true, "Created Group", id};
+                } else {
+                    res = createTarget(scene, explicitParent, label, reference.value_or(Guid128{}));
+                }
+            } else if (objType == creation::ObjectType::Instance) {
+                const auto& file = resolvedInstance.externalFile;
+                if (t != "fileinstance" && t != "file_instance" && file.empty()) {
+                    res = createInstance(scene, boundInstanceSource, explicitParent);
+                } else {
+                    res = createFileInstance(scene, file, resolvedName, explicitParent);
+                }
+                if (!file.empty() && res.ok && meshes) state->viewport.refreshLinkedParts(false);
+            } else if (objType == creation::ObjectType::Car || objType == creation::ObjectType::Human) {
+                const bool isHuman = (objType == creation::ObjectType::Human);
+                StockAssetParams sap{};
+                sap.kind = isHuman ? "human" : "car";
+                std::string preset, pose;
+                if (!stringField(pView, "type", preset)) stringField(pView, "color preset", preset);
+                stringField(pView, "pose", pose);
+                sap.preset = isHuman ? normalizeHumanPreset(preset) : (preset.empty() ? "blue" : preset);
+                sap.pose = isHuman ? normalizeHumanPose(pose) : "stand";
+                hash::LoadedStockAsset loaded{};
+                std::string error;
+                if (!hash::loadStockAssetCombinedMesh(sap, scene, loaded, &error, 0.001, &state->viewport.stockSearchRoots))
+                    return {false, error};
+                loaded.mesh.name       = resolvedName;
+                sap.librarySlots       = std::move(loaded.librarySlots);
+                sap.hasAuthoredCarPaint = loaded.hasAuthoredCarPaint;
+                sap.authoredPaintHsl    = loaded.authoredPaintHsl;
+                sap.hasAuthoredCarSeams = loaded.hasAuthoredCarSeams;
+                sap.authoredSeamsHsl    = loaded.authoredSeamsHsl;
+                const std::string desiredPreset = sap.preset;
+
+                EntityCreateDesc d{};
+                d.name             = resolvedName;
+                d.kind             = EntityKind::StockAsset;
+                d.parent           = explicitParent;
+                d.stockAssetParams = std::move(sap);
+                d.localSphere      = loaded.mesh.sphere;
+                d.materialId       = loaded.baseMaterialId;
+                d.flags            = kEntityVisible | kEntityEnabled;
+                if (state->viewport.addStockMesh) {
+                    d.meshIndex = state->viewport.addStockMesh(std::move(loaded.mesh));
+                } else if (meshes) {
+                    d.meshIndex = static_cast<u32>(meshes->size());
+                    meshes->push_back(std::move(loaded.mesh));
+                }
+                auto beforeSelection = scene.captureSelection();
+                const EntityId id = scene.createEntity(d, SceneStore::Insert::Front);
+                if (!loaded.materialTags.empty()) scene.setMaterialTags(id, std::move(loaded.materialTags));
+                if (!isHuman && desiredPreset != "blue") scene.applyStockCarColorPreset(id, desiredPreset, false);
+                HistoryEntry history{};
+                history.label = "Create " + resolvedName;
+                history.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(id)});
+                commitCreationWithSelection(scene, std::move(history), id, std::move(beforeSelection));
+                res = {true, "Created " + resolvedName, id};
+            } else if (objType == creation::ObjectType::Symmetry) {
+                res = createSymmetry(scene, 0, sources, explicitParent, true);
+            } else if (objType == creation::ObjectType::Cloner) {
+                res = createCloner(scene, readClonerMode(pView).value_or(ClonerMode::Grid), sources,
+                                   explicitParent, true, reference.value_or(Guid128{}));
+            } else if (objType == creation::ObjectType::Infinite) {
+                if (isPointLight && !validLightRadius(rawParams, true, 0))
+                    return {false, "Invalid light radius", {}, "INVALID_ARGUMENT"};
+                res = createLight(scene, isPointLight, explicitParent);
+            } else if (objType == creation::ObjectType::Render) {
+                const ViewportCamera& cam = *state->perspective();
+                Vec3d rD{}, uD{}, fD{};
+                cam.basisFloat64(rD, uD, fD);
+                const Vec3d pos = cam.positionWorld();
+                Mat4d camPose = Mat4d::identity();
+                camPose.m[0]  = fD.x;  camPose.m[1]  = fD.y;  camPose.m[2]  = fD.z;
+                camPose.m[4]  = uD.x;  camPose.m[5]  = uD.y;  camPose.m[6]  = uD.z;
+                camPose.m[8]  = -rD.x; camPose.m[9]  = -rD.y; camPose.m[10] = -rD.z;
+                camPose.m[12] = pos.x; camPose.m[13] = pos.y; camPose.m[14] = pos.z;
+                res = createCamera(scene, camPose, {}, explicitParent);
+            } else if (objType == creation::ObjectType::Tree) {
+                std::string preset = "oak";
+                stringField(pView, "type", preset);
+                res = createPlant(scene, preset, explicitParent);
             } else {
-                return {false, "Unknown scene.create type: " + t};
+                return {false, "Unknown scene.create type: " + t, {}, "UNSUPPORTED"};
             }
 
             if (res.ok && res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) {
-                // The hierarchy and solid constructors already placed their
-                // objects. Only existing objects retain world pose on a move.
-                if (!hierarchyOwner) {
-                    const bool hasExplicitName = CommandBus::getArg<std::string>(args, "name") != nullptr;
-                    if (const auto* nm = CommandBus::getArg<std::string>(args, "name"))
-                        scene.setName(res.affectedEntity, *nm);
-                    if (!solid && parentArg && parentArg->isValid() && scene.parentOf(res.affectedEntity) != *parentArg)
-                        scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
-                    if (!instance && !pView.objectVal.empty())
-                        applyCanonicalParams(res.affectedEntity, pView, reference, nullptr, !hasExplicitName);
+                if (!hierarchyOwner && !legacyMeshPrim) {
+                    if (objType != creation::ObjectType::Instance && !pView.objectVal.empty()) {
+                        applyCanonicalParams(res.affectedEntity, pView, reference, nullptr, false);
+                    }
+                    scene.setName(res.affectedEntity, resolvedName);
                     scene.refreshLastCreateUndoSnapshot(res.affectedEntity, sources);
                 }
                 {
@@ -1831,7 +1946,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.update", "Update entity name, parent, visible, enabled, or params (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"name", ArgType::String, false}, {"parent", ArgType::EntityId, false},
           {"visible", ArgType::Bool, false}, {"enabled", ArgType::Bool, false}, {"params", ArgType::Any, false}}},
-        [&scene, meshes, applyCanonicalParams, validateHardwareParams](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, applyCanonicalParams](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const u32 sl = scene.toDense(id);
@@ -1989,7 +2104,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             std::optional<InstanceParams> instanceSource;
             const bool editsParams = kind != EntityKind::Target && args.contains("params");
             const ValueArgument input{args, "params"};
-            const auto& pobj = input.value();
+            const auto& rawPobj = input.value();
+            const auto canonType = creation::parseCanonicalType(canonicalObjectType(scene, id));
+            const bool isPluginOwned = pluginAuthoring(scene, id).has_value();
+            FrameValue pobj = rawPobj;
+            if (rawPobj.kind == FrameValue::Kind::Object && !isPluginOwned && canonType != creation::ObjectType::Unknown) {
+                if (!normalizeDesktopParams(canonType, rawPobj, pobj))
+                    return {false, "Conflicting duplicate parameter alias", {}, "INVALID_ARGUMENT"};
+            }
 
             SceneStore::PropertyUpdate update{id, {}, {}, {}};
             EntityId afterPar = beforePar;
@@ -2006,23 +2128,27 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (p->isValid() && !scene.isAlive(*p)) return {false, "Parent not found", {}, "NOT_FOUND"};
                 afterPar = *p;
             }
+            creation::ParamValidationResult vr{};
+            FrameValue baseParams{};
+            bool hasValidatedParams = false;
             if (args.contains("params")) {
-                if (pobj.kind != FrameValue::Kind::Object) {
+                if (rawPobj.kind != FrameValue::Kind::Object) {
                     return {false, "params must be a JSON object", {}, "INVALID_ARGUMENT"};
                 }
-                if (!pluginAuthoring(scene, id).has_value()) {
-                    std::string error;
-                    if (!validateCanonicalParams(canonicalObjectType(scene, id), pobj, error)) {
-                        return {false, error, {}, "INVALID_ARGUMENT"};
+                const bool isPointLight = (kind == EntityKind::Light && scene.lightParams(id) &&
+                                           scene.lightParams(id)->kind == LightKind::Point);
+                if (!isPluginOwned && !isPointLight && canonType != creation::ObjectType::Unknown) {
+                    baseParams = currentCanonicalParams(scene, meshes, id, canonType);
+                    if (creation::validateAndNormalizeParams(canonType, &baseParams, pobj,
+                                                             creation::ParamMode::Update, {}, vr) !=
+                        creation::ParamStatus::Ok) {
+                        return {false, vr.errorMessage, {}, vr.errorCode ? vr.errorCode : "INVALID_ARGUMENT"};
                     }
-                }
-                if (const auto* current = scene.plantParams(id)) {
-                    auto next = *current;
-                    if (patchPlant(next, pobj) && !plants::plantExpansionFits(next))
-                        return {false, "Plant exceeds geometry precision or memory capacity", {}, "INVALID_ARGUMENT"};
+                    pobj = vr.normalizedPatch;
+                    hasValidatedParams = true;
                 }
                 if (const auto* light = scene.lightParams(id); light &&
-                    !validLightRadius(pobj, light->kind == LightKind::Point, light->radius))
+                    !validLightRadius(rawPobj, light->kind == LightKind::Point, light->radius))
                     return {false, "Invalid light radius", {}, "INVALID_ARGUMENT"};
                 f64 resolution;
                 if (const auto* up = scene.uniteParams(id); up && numberField(pobj, "resolution", resolution) &&
@@ -2035,16 +2161,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (!readPatchResolution(pobj, mode, n) || (mode == SplinePatchMode::Organic &&
                         (mode != patch->mode || n != patch->subdiv) && !scene.organicPatchFits(n, id, patch->hasPatchUV)))
                         return {false, "Organic subdivision exceeds index or memory capacity", {}, "INVALID_ARGUMENT"};
-                }
-                if (kind == EntityKind::ParamSolid) {
-                    if (const auto* cur = scene.paramSolidDesc(id)) {
-                        std::string error;
-                        if (!validateHardwareParams(cur->shape, cur->hardwareType, cur->hardwareSize, pobj, error)) {
-                            return {false, error, {}, "INVALID_ARGUMENT"};
-                        }
-                        if (cur->shape == SplineShapeType::Tube && !validateTubeParams(*cur, pobj, error))
-                            return {false, error, {}, "INVALID_ARGUMENT"};
-                    }
                 }
                 if (kind == EntityKind::Instance && !pobj.objectVal.empty()) {
                     const auto* current = scene.instanceParams(id);
@@ -2068,6 +2184,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                 } else if (kind == EntityKind::Target && !readTargetReference(scene, pobj, reference)) {
                     return {false, "Invalid Target object reference", {}, "INVALID_ARGUMENT"};
+                }
+            }
+            if (kind == EntityKind::Instance && (afterPar != beforePar || instanceSource.has_value())) {
+                const InstanceParams* nextIp = instanceSource ? &*instanceSource : scene.instanceParams(id);
+                if (afterPar.isValid() && nextIp &&
+                    !creation::instanceAllowedUnderAncestor(
+                        nearestNonGroupAncestorType(scene, afterPar),
+                        instanceAcceptsShapeWithParams(scene, *nextIp))) {
+                    return {false, "Generator input Instance must reference native spline geometry", {}, "INVALID_ARGUMENT"};
                 }
             }
 
@@ -2121,6 +2246,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             } else if (editsParams && !pobj.objectVal.empty()) {
                 const auto beforeName = scene.names()[scene.toDense(id)];
                 paramsChanged = applyCanonicalParams(id, pobj, reference, &he, !update.name.has_value());
+                if (paramsChanged && hasValidatedParams) {
+                    if (auto autoNext = creation::resolveUpdateAutoName(
+                            canonType, beforeName, update.name.has_value(), baseParams, vr.effectiveParams)) {
+                        scene.setName(id, *autoNext);
+                    }
+                }
                 const auto& afterName = scene.names()[scene.toDense(id)];
                 if (beforeName != afterName) {
                     editor::property::PropertyBatch nameBatch;

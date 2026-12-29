@@ -2548,13 +2548,7 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     if (resolvedKind == EntityKind::Instance) {
         instanceParams_[id.raw] = desc.instanceParams;
     } else if (resolvedKind == EntityKind::Symmetry) {
-        SymmetryParams sp = desc.symmetryParams;
-        if (!sp.axisX && !sp.axisY && !sp.axisZ) {
-            if (sp.axis == 0) sp.axisX = true;
-            else if (sp.axis == 1) sp.axisY = true;
-            else sp.axisZ = true;
-        }
-        symmetryParams_[id.raw] = sp;
+        symmetryParams_[id.raw] = desc.symmetryParams;
     } else if (resolvedKind == EntityKind::Cloner) {
         clonerParams_[id.raw] = desc.clonerParams;
     } else if (resolvedKind == EntityKind::Light) {

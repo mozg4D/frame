@@ -15,6 +15,7 @@
 #include "editor/selection.hpp"
 #include "editor/solo_edit.hpp"
 #include "editor/delete_edit.hpp"
+#include "editor/creation_edit.hpp"
 #include "editor/numeric_scrub.hpp"
 #include "editor/inspection.hpp"
 #include "editor/scene_creation.hpp"
@@ -20596,9 +20597,233 @@ static void testU4hSoloAndDelete() {
     }
 }
 
+static void testU4iCreationAndParams() {
+    using namespace frame::editor::creation;
+    // 1. Canonical 33-type catalog & authored-origin primitivePivot parity.
+    CHECK(allTypeSpecs().size() == static_cast<size_t>(ObjectType::Count) &&
+          static_cast<size_t>(ObjectType::Count) == 33u,
+          "U4i canonical catalog contains all 33 types");
+    CHECK(parseCanonicalType("spline_patch") == ObjectType::SplinePatch &&
+          parseCanonicalType("render") == ObjectType::Render &&
+          parseCanonicalType("infinite") == ObjectType::Infinite &&
+          parseCanonicalType("unknown_type") == ObjectType::Unknown,
+          "U4i parseCanonicalType resolves canonical keys strictly");
+    u32 authoredOriginCount = 0u;
+    for (const auto& sp : allTypeSpecs()) {
+        if (hasPrimitivePivot(sp.type)) ++authoredOriginCount;
+    }
+    CHECK(authoredOriginCount == 20u &&
+          hasPrimitivePivot(ObjectType::Cube) && hasPrimitivePivot(ObjectType::Lathe) &&
+          hasPrimitivePivot(ObjectType::Car) && !hasPrimitivePivot(ObjectType::Extrude) &&
+          !hasPrimitivePivot(ObjectType::Mesh) && !hasPrimitivePivot(ObjectType::Group),
+          "U4i primitivePivot matches exact 20 authored-origin types");
+
+    // 2. Tube C-121, Capsule independent heights, Hardware clamping, Instance conflict, Tree Create vs Update, Render rays-per-pixel strip.
+    {
+        ParamValidationResult vr;
+        hash::FrameValue badTube = hash::FrameValue::makeObject();
+        badTube.set("outer diameter", hash::FrameValue::makeNumber(50.0));
+        badTube.set("inner diameter", hash::FrameValue::makeNumber(80.0));
+        CHECK(validateAndNormalizeParams(ObjectType::Tube, nullptr, badTube, ParamMode::Create, {}, vr) ==
+              ParamStatus::TubeInverted,
+              "U4i Tube rejects inverted inner >= outer diameter (C-121)");
+
+        hash::FrameValue capPatch = hash::FrameValue::makeObject();
+        capPatch.set("cylinder height", hash::FrameValue::makeNumber(120.0));
+        capPatch.set("total height", hash::FrameValue::makeNumber(300.0));
+        CHECK(validateAndNormalizeParams(ObjectType::Capsule, nullptr, capPatch, ParamMode::Update, {}, vr) ==
+              ParamStatus::Ok &&
+              vr.effectiveParams.getNumber("cylinder height") == 120.0 &&
+              vr.effectiveParams.getNumber("total height") == 300.0,
+              "U4i Capsule keeps cylinder height and total height independent");
+
+        hash::FrameValue boltFamily = hash::FrameValue::makeObject();
+        boltFamily.set("type", hash::FrameValue::makeString("ISO 7380-1"));
+        hash::FrameValue boltBase = defaultParamsObject(ObjectType::Bolt, true);
+        boltBase.set("size", hash::FrameValue::makeString("M20"));
+        boltBase.set("length", hash::FrameValue::makeNumber(30.0));
+        CHECK(validateAndNormalizeParams(ObjectType::Bolt, &boltBase, boltFamily, ParamMode::Update, {}, vr) ==
+              ParamStatus::Ok && vr.hasHardware &&
+              vr.effectiveParams.getString("type") == "ISO 7380-1" &&
+              vr.effectiveParams.getString("size") != "M20",
+              "U4i Bolt family switch clamps unsupported size/length via selectHardware");
+
+        hash::FrameValue badBolt = hash::FrameValue::makeObject();
+        badBolt.set("type", hash::FrameValue::makeString("ISO 7380-1"));
+        badBolt.set("size", hash::FrameValue::makeString("M20"));
+        CHECK(validateAndNormalizeParams(ObjectType::Bolt, nullptr, badBolt, ParamMode::Create, {}, vr) ==
+              ParamStatus::HardwareInvalidSize,
+              "U4i Bolt rejects explicit unsupported size for chosen family");
+
+        hash::FrameValue instConflict = hash::FrameValue::makeObject();
+        instConflict.set("object", hash::FrameValue::makeString("Cube"));
+        instConflict.set("file", hash::FrameValue::makeString("part.hash"));
+        CHECK(validateAndNormalizeParams(ObjectType::Instance, nullptr, instConflict, ParamMode::Create, {}, vr) ==
+              ParamStatus::InstanceConflict,
+              "U4i Instance rejects simultaneous Object and File");
+
+        hash::FrameValue instObj = hash::FrameValue::makeObject();
+        instObj.set("object", hash::FrameValue::makeString("Cube"));
+        CHECK(validateAndNormalizeParams(ObjectType::Instance, nullptr, instObj, ParamMode::Update, {}, vr) ==
+              ParamStatus::Ok && vr.normalizedPatch.findKey("file") &&
+              vr.normalizedPatch.getString("file").empty(),
+              "U4i Instance Object switch clears File atomically");
+
+        hash::FrameValue treeBirch = hash::FrameValue::makeObject();
+        treeBirch.set("type", hash::FrameValue::makeString("birch"));
+        CHECK(validateAndNormalizeParams(ObjectType::Tree, nullptr, treeBirch, ParamMode::Create, {}, vr) ==
+              ParamStatus::Ok && vr.effectiveParams.getNumber("seed") == 75.0 &&
+              vr.effectiveParams.getNumber("height") == 13000.0,
+              "U4i Tree Create uses species authored defaults including seed=75 for Birch");
+
+        hash::FrameValue treeBase = defaultParamsObject(ObjectType::Tree, true);
+        treeBase.set("seed", hash::FrameValue::makeNumber(999.0));
+        CHECK(validateAndNormalizeParams(ObjectType::Tree, &treeBase, treeBirch, ParamMode::Update, {}, vr) ==
+              ParamStatus::Ok && vr.effectiveParams.getNumber("seed") == 999.0 &&
+              vr.effectiveParams.getNumber("height") == 13000.0,
+              "U4i Tree Update species switch preserves user seed while adopting species silhouette");
+
+        hash::FrameValue renderLegacy = hash::FrameValue::makeObject();
+        renderLegacy.set("rays per pixel", hash::FrameValue::makeInt(8));
+        renderLegacy.set("samples", hash::FrameValue::makeInt(32));
+        CHECK(validateAndNormalizeParams(ObjectType::Render, nullptr, renderLegacy, ParamMode::Update, {}, vr) ==
+              ParamStatus::Ok && vr.normalizedPatch.findKey("rays per pixel") == nullptr &&
+              vr.normalizedPatch.getNumber("samples") == 32.0,
+              "U4i Render strips finite legacy rays-per-pixel while accepting Int FrameValue");
+    }
+
+    // 3. Naming & balanced tryInverseAffine placement & O(K) input admission.
+    {
+        std::string name;
+        const auto birch = defaultParamsObject(ObjectType::Tree, true);
+        CHECK(resolveCreateName(ObjectType::Car, std::string_view(""), defaultParamsObject(ObjectType::Car, true),
+                                false, {}, name) == ParamStatus::Ok && name.empty(),
+              "U4i resolveCreateName preserves explicit empty name on stock Car");
+        CHECK(resolveCreateName(ObjectType::Instance, std::nullopt, defaultParamsObject(ObjectType::Instance, true),
+                                true, "SourcePart", name) == ParamStatus::Ok && name == "SourcePart",
+              "U4i resolveCreateName inherits bound Instance source name");
+        CHECK(resolveCreateName(ObjectType::Instance, std::nullopt, defaultParamsObject(ObjectType::Instance, true),
+                                false, {}, name) == ParamStatus::Ok && name == "Instance",
+              "U4i resolveCreateName defaults unbound/file Instance to Instance");
+        CHECK(resolveCreateName(ObjectType::Tree, std::nullopt, birch, false, {}, name) == ParamStatus::Ok &&
+              name == "Oak",
+              "U4i resolveCreateName resolves default Tree name Oak");
+
+        PlacementInput pi{};
+        pi.type = ObjectType::Instance;
+        pi.hasParent = true;
+        pi.hasBoundSource = true;
+        pi.parentWorldMm = {2,0,0, 0,2,0, 0,0,2, 100,200,300};
+        pi.sourceOrPlaneOrCamMm = {1,0,0, 0,1,0, 0,0,1, 120,240,360};
+        pi.sourcePivotMm = {1,0,0, 0,1,0, 0,0,1, 10,0,0};
+        PlacementResult pr{};
+        CHECK(planCreationPlacement(pi, pr) &&
+              std::abs(pr.localMm[9] - 15.0) < 1e-12 &&
+              std::abs(pr.localMm[10] - 20.0) < 1e-12 &&
+              std::abs(pr.localMm[11] - 30.0) < 1e-12,
+              "U4i planCreationPlacement composes inv(parent)*source*pivot in Float64 mm");
+
+        pi.parentIsCloner = true;
+        CHECK(planCreationPlacement(pi, pr) &&
+              std::abs(pr.localMm[9] - 130.0) < 1e-12,
+              "U4i planCreationPlacement respects Cloner parent inheritance cut");
+
+        pi.parentIsCloner = false;
+        pi.parentWorldMm = {0,0,0, 0,0,0, 0,0,0, 0,0,0};
+        CHECK(!planCreationPlacement(pi, pr),
+              "U4i planCreationPlacement rejects singular parent world frame");
+
+        const CreateInputRow dupRows[2] = {{1u, true, true}, {1u, true, true}};
+        CHECK(validateCreateInputs(ObjectType::Boolean, dupRows) == ParamStatus::DuplicateInput,
+              "U4i validateCreateInputs rejects duplicate generator inputs");
+        const CreateInputRow nonShape[1] = {{2u, true, false}};
+        CHECK(validateCreateInputs(ObjectType::SplinePatch, nonShape) == ParamStatus::InvalidShapeInput &&
+              validateCreateInputs(ObjectType::Unite, nonShape) == ParamStatus::Ok &&
+              validateCreateInputs(ObjectType::Cube, nonShape) == ParamStatus::NonGeneratorInputs,
+              "U4i validateCreateInputs enforces generator and shape-only rules");
+        CHECK(!instanceAllowedUnderAncestor(ObjectType::SplinePatch, false) &&
+              instanceAllowedUnderAncestor(ObjectType::SplinePatch, true) &&
+              instanceAllowedUnderAncestor(ObjectType::Unite, false),
+              "U4i instanceAllowedUnderAncestor rejects non-shape under Patch and allows under Unite");
+    }
+
+    // 4. End-to-end CommandBus parity (scene.catalogue all 33 types, Tube C-121, explicitInputs, Symmetry all-false, Instance ancestor, Camera parent placement).
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        sc.setCanonicalMeshesRef(&ms);
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+
+        for (const auto& sp : allTypeSpecs()) {
+            const auto cat = bus.dispatch("scene.catalogue", {{"type", std::string(sp.key)}});
+            CHECK(cat.ok && cat.value && cat.value->root.getString("type") == sp.key,
+                  "U4i scene.catalogue succeeds for every canonical type");
+        }
+
+        const auto badTube = bus.dispatch("scene.create", {{"type", std::string("tube")},
+            {"params", std::string(R"({"outer diameter":40,"inner diameter":60})")}});
+        CHECK(!badTube.ok && sc.count() == 0u && sc.undoDepth() == 0u,
+              "U4i Desktop scene.create rejects inverted Tube atomically before mutation");
+        const auto badPoint = bus.dispatch("scene.create", {{"type", std::string("cube")},
+            {"params", std::string(R"({"point":true,"unknown":1})")}});
+        CHECK(!badPoint.ok && sc.count() == 0u,
+              "U4i Desktop scene.create never bypasses param validation on point=true for non-lights");
+
+        const auto b1 = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("SelectedBox")}});
+        const auto dupBool = bus.dispatch("scene.create", {{"type", std::string("boolean")},
+            {"inputs", std::vector<EntityId>{b1.affectedEntity, b1.affectedEntity}}});
+        CHECK(!dupBool.ok && sc.count() == 1u,
+              "U4i Desktop scene.create rejects duplicate generator inputs");
+
+        // Omitting inputs on scene.create must NOT steal selected SelectedBox!
+        const auto emptyUni = bus.dispatch("scene.create", {{"type", std::string("unite")}});
+        CHECK(emptyUni.ok && sc.childrenOf(emptyUni.affectedEntity).empty() &&
+              !sc.parentOf(b1.affectedEntity).isValid(),
+              "U4i Desktop scene.create without inputs never steals active selection");
+
+        // Symmetry with all axes false must persist X=false.
+        const auto sym = bus.dispatch("scene.create", {{"type", std::string("symmetry")},
+            {"params", std::string(R"({"X":false,"Y":false,"Z":false})")}});
+        CHECK(sym.ok && sc.symmetryParams(sym.affectedEntity) &&
+              !sc.symmetryParams(sym.affectedEntity)->axisX &&
+              !sc.symmetryParams(sym.affectedEntity)->axisY &&
+              !sc.symmetryParams(sym.affectedEntity)->axisZ,
+              "U4i Desktop Symmetry preserves explicit all-false axes");
+
+        // Instance of Camera cannot be created under SplinePatch (shape-only), CAN be created under Unite!
+        const auto cam = bus.dispatch("scene.create", {{"type", std::string("render")}});
+        const auto patch = bus.dispatch("scene.create", {{"type", std::string("spline_patch")}});
+        const std::string camObjParam = std::string("{\"object\":\"") + sc.guids()[sc.toDense(cam.affectedEntity)].toHex() + "\"}";
+        const auto badInst = bus.dispatch("scene.create", {{"type", std::string("instance")},
+            {"parent", patch.affectedEntity},
+            {"params", camObjParam}});
+        CHECK(!badInst.ok, "U4i Desktop rejects non-shape Instance creation under SplinePatch");
+        const auto okInst = bus.dispatch("scene.create", {{"type", std::string("instance")},
+            {"parent", emptyUni.affectedEntity},
+            {"params", camObjParam}});
+        CHECK(okInst.ok && sc.parentOf(okInst.affectedEntity) == emptyUni.affectedEntity,
+              "U4i Desktop allows non-shape Instance creation under Unite");
+
+        // Tree Create birch gets Birch seed=75; Update to oak preserves seed=75 and auto-renames Birch -> Oak!
+        const auto tr = bus.dispatch("scene.create", {{"type", std::string("tree")},
+            {"params", std::string(R"({"type":"birch"})")}});
+        CHECK(tr.ok && sc.names()[sc.toDense(tr.affectedEntity)] == "Birch" &&
+              sc.plantParams(tr.affectedEntity)->seed == 75u,
+              "U4i Desktop Tree Create birch gets Birch name and seed=75");
+        const auto trUp = bus.dispatch("scene.update", {{"id", tr.affectedEntity},
+            {"params", std::string(R"({"type":"oak"})")}});
+        CHECK(trUp.ok && sc.names()[sc.toDense(tr.affectedEntity)] == "Oak" &&
+              sc.plantParams(tr.affectedEntity)->seed == 75u,
+              "U4i Desktop Tree Update oak preserves seed=75 and auto-renames to Oak");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
+    testU4iCreationAndParams();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

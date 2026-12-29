@@ -428,12 +428,7 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
         bool useX = sp ? sp->axisX : true;
         bool useY = sp ? sp->axisY : false;
         bool useZ = sp ? sp->axisZ : false;
-        if (!useX && !useY && !useZ && sp) {
-            if (sp->axis == 0) useX = true;
-            else if (sp->axis == 1) useY = true;
-            else useZ = true;
-        }
-        // Build all 2^k simultaneous mirror matrices (X, Y, Z combinations -> 2/4/8 occurrences!)
+        // Build all 2^k simultaneous mirror matrices (X, Y, Z combinations -> 1/2/4/8 occurrences!)
         std::vector<Mat4d> symLocals{Mat4d::identity()};
         auto expandAxis = [&](u8 ax) {
             const Mat4d m = makeMirrorMatrix(ax, (sp && ax == sp->axis) ? off : 0.0);

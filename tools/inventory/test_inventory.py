@@ -9,7 +9,7 @@ from unittest.mock import patch
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
 from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
+                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -737,9 +737,9 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(has_lto_position_helper(good.replace('??placePosition@editor@frame@@', '??other@editor@frame@@')))
 
         pc = {'frame::editor::ai_detail::registerCollaborationAndData',
-              'frame::editor::ai_detail::validateCanonicalParams'}
+              'frame::editor::creation::validateAndNormalizeParams'}
         web = {'frame::editor::fields::validateWriteBatch'}
-        objects = {'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_values.cpp'}
+        objects = {'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'creation_edit.cpp'}
         abis = ['frame_wasm_field_validate_text_v1',
                 'frame_wasm_field_write_preflight_v1',
                 'frame_wasm_field_native_options_v2',
@@ -892,6 +892,29 @@ class InventoryTests(unittest.TestCase):
             require_delete_links(del_pc, del_pc, {'scene_hierarchy.cpp'}, set(del_abis), del_abis, set(del_abis))
         with self.assertRaises(ValueError):
             require_delete_links(del_pc, del_pc, del_objs, set(), [], set())
+
+    def test_u4i_creation_link_proof(self):
+        pc = {'frame::editor::creation::validateAndNormalizeParams',
+              'frame::editor::creation::planCreationPlacement',
+              'frame::editor::creation::validateCreateInputs',
+              'frame::editor::creation::resolveCreateName'}
+        objs = {'creation_edit.cpp', 'scene_creation.cpp', 'frame_ai_tools.cpp'}
+        abis = ['frame_wasm_creation_catalog_v1',
+                'frame_wasm_validate_params_v1',
+                'frame_wasm_plan_creation_placement_v1',
+                'frame_wasm_validate_create_inputs_v1']
+        proof = require_creation_links(pc, pc, objs, set(abis), abis, set(abis))
+        self.assertEqual(proof['wasmExports'], abis)
+        self.assertTrue(proof['wasmValidateStandalone'])
+        self.assertTrue(proof['wasmPlacementStandalone'])
+        for missing in abis:
+            with self.assertRaises(ValueError):
+                require_creation_links(pc, pc, objs, set(abis), abis, set(abis) - {missing})
+        for missing in pc:
+            with self.assertRaises(ValueError):
+                require_creation_links(pc - {missing}, pc, objs, set(abis), abis, set(abis))
+        with self.assertRaises(ValueError):
+            require_creation_links(pc, pc, {'scene_creation.cpp'}, set(abis), abis, set(abis))
 
 
 if __name__ == '__main__':

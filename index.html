@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-fT5ojXZfYNXRbpcYarkQN4MjuvORoQ6fIpLH5ON9ktY=">
-<meta name="frame-version" content="2026 29 dec 22:45">
+<meta name="frame-wasm" content="sha256-Sd4HluFwd2eBD35FjkEfU2w8+Way7Xk+fwhsebBDdZk=">
+<meta name="frame-version" content="2026 29 dec 23:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -1544,13 +1544,14 @@ function planarExtrusion(profile,params){return requireSplineWasm().planarExtrus
     const kind = type === "nut" ? 6 : type === "washer" ? 7 : type === "bolt" ? 8 : 0;
     return kind ? requireSplineWasm().hardwareSelection(kind, params.type, params.size, params.length) : null;
   }
+let cachedPrimitivePivotSet = null;
 function primitivePivot(type,params){
-    if ([
-        'spline', 'square', 'circle', 'polyhedron', 'text', 'helix', 'gear', 'pulley', 'cube', 'cylinder',
-        'tube', 'sphere', 'capsule', 'nut', 'washer', 'bolt', 'car', 'tree', 'human', 'lathe'
-      ].includes(type))
-      return [0, 0, 0];
-    return null;
+    if (!cachedPrimitivePivotSet) {
+      const cat = globalThis.frameWasm?.isReady?.() ? globalThis.frameWasm.creationCatalog()
+        : requireSplineWasm().creationCatalog?.();
+      if (cat?.primitivePivotSet) cachedPrimitivePivotSet = cat.primitivePivotSet;
+    }
+    return cachedPrimitivePivotSet?.has(type) ? [0, 0, 0] : null;
   }
 function applyCageInPlace(dst,src,withCells=false){
   dst.next=src.next;dst.vertices=src.vertices;dst.segments=src.segments;dst.sequences=src.sequences;dst.freeHandles=src.freeHandles;
@@ -16811,13 +16812,15 @@ function hardwareName(n) {
   return null;
 }
 function create(type, parent=null, name=definitions[type][0], append=false) {
-  const n={id:'n'+(++serial),type,name,parent,folded:false,visible:true,enabled:true,tags:[],params:defaults(definitions[type][2]),transform:[0,0,1,0,0,1,0,0,1]};
+  const catEntry = globalThis.frameWasm?.isReady?.() ? globalThis.frameWasm.creationCatalog().byKey.get(type) : null;
+  const n={id:'n'+(++serial),type,name,parent,folded:false,visible:true,enabled:true,tags:[],params:catEntry?{...catEntry.defaults}:defaults(definitions[type][2]),transform:[0,0,1,0,0,1,0,0,1]};
   if (FramePlugins.owner(n))
     n.nativeHash = crypto.randomUUID().replaceAll('-', '');
-  if (type === 'cloner') n.params.type = 'matrix';
-  if (type === 'sweep') n.params.movement = 'tangent';
+  if (!catEntry) {
+    const fb = {cloner:['type','matrix'],sweep:['movement','tangent'],render:['environment','default']}[type];
+    if (fb) n.params[fb[0]] = fb[1];
+  }
   if (type === 'render') {
-    n.params.environment = 'default';
     const placement = window.frameEngine?.cameraPlacement(node(parent)?.nativeHash);
     if (placement) {
       n.creationFrame = placement.matrix; }
@@ -38130,7 +38133,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     const {ex,mem,err,alloc,takeBytes,td,te}=rt;
     const sp=createSplineWasmHelpers(td,te);
     let wPrimitives=0,wResolves=0,wGenerators=0,wOutlines=0,wLineCuts=0,wBevels=0,wRecognitions=0,wSurfaceOps=0,wSurfaceBuilds=0,wSourceAccuracies=0,wSplineAuthorOps=0;
-    let rawPtr=0,cpPtr=0,densPtr=0,tPtr=0,flagsPtr=0,cap=0;
+    let rawPtr=0,cpPtr=0,densPtr=0,tPtr=0,flagsPtr=0,cap=0,wCreationCatalog=null;
     const ensure=minCap=>{
       if(rawPtr&&minCap<=cap)return;
       const next=Math.max(512,cap*2,minCap);
@@ -38188,6 +38191,37 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return r;
       },
       hardwareCatalogue(){return sp.hardwareCatalogue(ex,mem);},
+      creationCatalog(){
+        if(wCreationCatalog)return wCreationCatalog;
+        const h=ex.frame_wasm_creation_catalog_v1()>>>0;
+        if(!h)throw Error(err()||'Invalid creation catalog');
+        const raw=takeBytes(h);
+        const dv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        let o=0;
+        const count=dv.getUint32(o,true);o+=4;
+        const list=new Array(count),byKey=new Map(),primitivePivotSet=new Set();
+        for(let i=0;i<count;i++){
+          const typeId=raw[o],pivotPolicy=raw[o+1];o+=4;
+          const flags=dv.getUint32(o,true);o+=4;
+          const keyLen=dv.getUint16(o,true),nameLen=dv.getUint16(o+2,true);o+=4;
+          const key=td.decode(raw.subarray(o,o+keyLen));o+=keyLen;
+          const defaultName=td.decode(raw.subarray(o,o+nameLen));o+=nameLen;
+          const pCount=dv.getUint32(o,true);o+=4;
+          const defs={};
+          for(let j=0;j<pCount;j++){
+            const kind=raw[o],bVal=raw[o+1],kLen=dv.getUint16(o+2,true);o+=4;
+            const pKey=td.decode(raw.subarray(o,o+kLen));o+=kLen;
+            if(kind===0){defs[pKey]=dv.getFloat64(o,true);o+=8;}
+            else if(kind===1)defs[pKey]=bVal!==0;
+            else{const sLen=dv.getUint16(o,true);o+=2;defs[pKey]=td.decode(raw.subarray(o,o+sLen));o+=sLen;}
+          }
+          const entry={typeId,key,defaultName,pivotPolicy,flags,defaults:defs};
+          list[i]=entry;byKey.set(key,entry);
+          if(pivotPolicy===0)primitivePivotSet.add(key);
+        }
+        if(o!==raw.byteLength)throw Error('Malformed creation catalog');
+        return (wCreationCatalog={list,byKey,primitivePivotSet});
+      },
       hardwareSelection(kind,type,size,length,update){return sp.hardwareSelection(ex,mem,kind,type,size,length,update);},
       hardwareAutoName(type,params){return sp.hardwareAutoName(ex,takeBytes,type,params);},
       resolveCage(data,previous=null){wResolves++;return sp.resolveCage(ex,mem,err,alloc,takeBytes,data,previous);},
@@ -39505,7 +39539,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       throw Object.assign(Error(message),{code:'INVALID_ARGUMENT'});
     }finally{ex.frame_wasm_free(ptr);}
   }
-  let inverseWords,txScratchPtr=0;
+  let inverseWords,txScratchPtr=0,cachedCreationCatalog=null;
   function ensureTxScratch(){
     if(!txScratchPtr){txScratchPtr=ex.frame_wasm_alloc(512)>>>0;if(!txScratchPtr)throw Error('Frame WASM OOM');}
     return txScratchPtr;
@@ -39708,13 +39742,154 @@ const {FrameWasmCore,measureClearance}=(()=>{
       }
       finally{this.commandStep(ticket,ok);this.closeCommand(ticket);}
     },
-    infiniteLight(count){
+    creationCatalog(){
       requireReady();
-      const ptr=ex.frame_wasm_alloc(96)>>>0;
+      if(cachedCreationCatalog)return cachedCreationCatalog;
+      const h=ex.frame_wasm_creation_catalog_v1()>>>0;
+      if(!h)throw Error(lastError()||'Invalid creation catalog');
+      try{
+        const raw=new Uint8Array(mem.buffer,ex.frame_wasm_bytes_ptr(h)>>>0,ex.frame_wasm_bytes_len(h)>>>0);
+        const dv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        let o=0;
+        const count=dv.getUint32(o,true);o+=4;
+        const list=new Array(count),byKey=new Map(),primitivePivotSet=new Set();
+        for(let i=0;i<count;i++){
+          const typeId=raw[o],pivotPolicy=raw[o+1];o+=4;
+          const flags=dv.getUint32(o,true);o+=4;
+          const keyLen=dv.getUint16(o,true),nameLen=dv.getUint16(o+2,true);o+=4;
+          const key=td.decode(raw.subarray(o,o+keyLen));o+=keyLen;
+          const defaultName=td.decode(raw.subarray(o,o+nameLen));o+=nameLen;
+          const pCount=dv.getUint32(o,true);o+=4;
+          const defs={};
+          for(let j=0;j<pCount;j++){
+            const kind=raw[o],bVal=raw[o+1],kLen=dv.getUint16(o+2,true);o+=4;
+            const pKey=td.decode(raw.subarray(o,o+kLen));o+=kLen;
+            if(kind===0){defs[pKey]=dv.getFloat64(o,true);o+=8;}
+            else if(kind===1)defs[pKey]=bVal!==0;
+            else{const sLen=dv.getUint16(o,true);o+=2;defs[pKey]=td.decode(raw.subarray(o,o+sLen));o+=sLen;}
+          }
+          const entry={typeId,key,defaultName,pivotPolicy,flags,defaults:defs};
+          list[i]=entry;byKey.set(key,entry);
+          if(pivotPolicy===0)primitivePivotSet.add(key);
+        }
+        if(o!==raw.byteLength)throw Error('Malformed creation catalog');
+        return (cachedCreationCatalog={list,byKey,primitivePivotSet});
+      }finally{ex.frame_wasm_bytes_free(h);}
+    },
+    validateParams(type,patch={},base=null,mode=1,cap=null){
+      requireReady();
+      const typeBytes=te.encode(String(type??''));
+      const baseBytes=base&&Object.keys(base).length?FrameHash.values.encode(base):null;
+      const patchBytes=patch&&Object.keys(patch).length?FrameHash.values.encode(patch):null;
+      const hasPatch=!!cap?.patch,hasUnite=!!cap?.unite;
+      const capFlags=(hasPatch?1:0)|(cap?.patch?.uv?2:0)|(hasUnite?4:0);
+      const totalBytes=20+(hasPatch?12:0)+(hasUnite?28:0)+typeBytes.length+(baseBytes?.length||0)+(patchBytes?.length||0);
+      if(totalBytes>0xffffffff)throw RangeError('Parameter payload exceeds WASM memory');
+      const ptr=ex.frame_wasm_alloc(totalBytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      let h=0;
+      try{
+        const dv=new DataView(mem.buffer,ptr,totalBytes),u8=new Uint8Array(mem.buffer,ptr,totalBytes);
+        let o=0;
+        dv.setUint32(o,mode>>>0,true);o+=4;
+        dv.setUint32(o,capFlags>>>0,true);o+=4;
+        dv.setUint32(o,typeBytes.length>>>0,true);o+=4;
+        dv.setUint32(o,(baseBytes?.length||0)>>>0,true);o+=4;
+        dv.setUint32(o,(patchBytes?.length||0)>>>0,true);o+=4;
+        if(hasPatch){
+          dv.setUint32(o,(cap.patch.cells??1)>>>0,true);
+          dv.setUint32(o+4,(cap.patch.edges??4)>>>0,true);
+          dv.setUint32(o+8,(cap.patch.vertices??4)>>>0,true);
+          o+=12;
+        }
+        if(hasUnite){
+          dv.setFloat64(o,+(cap.unite.dx??0),true);
+          dv.setFloat64(o+8,+(cap.unite.dy??0),true);
+          dv.setFloat64(o+16,+(cap.unite.dz??0),true);
+          dv.setUint32(o+24,(cap.unite.bindingBytes??0xffffffff)>>>0,true);
+          o+=28;
+        }
+        u8.set(typeBytes,o);o+=typeBytes.length;
+        if(baseBytes){u8.set(baseBytes,o);o+=baseBytes.length;}
+        if(patchBytes){u8.set(patchBytes,o);o+=patchBytes.length;}
+        h=ex.frame_wasm_validate_params_v1(ptr,totalBytes)>>>0;
+        if(!h)throw Error(lastError()||'Invalid parameter validation request');
+        const raw=new Uint8Array(mem.buffer,ex.frame_wasm_bytes_ptr(h)>>>0,ex.frame_wasm_bytes_len(h)>>>0);
+        const rv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        let ro=0;
+        const status=rv.getUint32(ro,true);ro+=4;
+        const outFlags=rv.getUint32(ro,true);ro+=4;
+        const codeLen=rv.getUint32(ro,true),msgLen=rv.getUint32(ro+4,true),normLen=rv.getUint32(ro+8,true),effLen=rv.getUint32(ro+12,true);ro+=16;
+        const errorCode=codeLen?td.decode(raw.subarray(ro,ro+codeLen)):null;ro+=codeLen;
+        const errorMessage=msgLen?td.decode(raw.subarray(ro,ro+msgLen)):'';ro+=msgLen;
+        const normalizedPatch=normLen?FrameHash.values.decode(raw.subarray(ro,ro+normLen)):{};ro+=normLen;
+        const effectiveParams=effLen?FrameHash.values.decode(raw.subarray(ro,ro+effLen)):{};ro+=effLen;
+        let hardware=null;
+        if(outFlags&1){
+          const tLen=rv.getUint16(ro,true),sLen=rv.getUint16(ro+2,true);ro+=4;
+          const lengthMm=rv.getFloat64(ro,true);ro+=8;
+          const tc=rv.getUint32(ro,true),sc=rv.getUint32(ro+4,true),lc=rv.getUint32(ro+8,true);ro+=12;
+          const hwType=td.decode(raw.subarray(ro,ro+tLen));ro+=tLen;
+          const hwSize=td.decode(raw.subarray(ro,ro+sLen));ro+=sLen;
+          const types=new Array(tc);for(let i=0;i<tc;i++){const l=rv.getUint16(ro,true);ro+=2;types[i]=td.decode(raw.subarray(ro,ro+l));ro+=l;}
+          const sizes=new Array(sc);for(let i=0;i<sc;i++){const l=rv.getUint16(ro,true);ro+=2;sizes[i]=td.decode(raw.subarray(ro,ro+l));ro+=l;}
+          const lengths=new Array(lc);for(let i=0;i<lc;i++){lengths[i]=rv.getFloat64(ro,true);ro+=8;}
+          hardware={type:hwType,size:hwSize,length:lengthMm,types,sizes,lengths};
+        }
+        if(ro!==raw.byteLength)throw Error('Malformed parameter validation response');
+        return {status,ok:status===0,errorCode,errorMessage,normalizedPatch,effectiveParams,hardware};
+      }finally{if(h)ex.frame_wasm_bytes_free(h);ex.frame_wasm_free(ptr);}
+    },
+    planCreationPlacement(opts){
+      requireReady();
+      const spec=this.creationCatalog().byKey.get(opts?.type);
+      if(!spec)return null;
+      const base=ensureTxScratch();
+      const u32=new Uint32Array(mem.buffer,base,4);
+      const hasParent=!!opts.parentWorldMm;
+      const flags=(hasParent?1:0)|(opts.parentIsCloner?2:0)|(opts.hasBoundSource?4:0)|(opts.hasDrawingPlane?8:0);
+      u32[0]=spec.typeId>>>0;
+      u32[1]=flags>>>0;
+      u32[2]=(opts.viewKind??0)>>>0;
+      u32[3]=(opts.existingDirLights??0)>>>0;
+      const f=new Float64Array(mem.buffer,base+16,36);
+      const id12=[1,0,0,0,1,0,0,0,1,0,0,0];
+      pack12(f,0,opts.parentWorldMm||id12);
+      pack12(f,12,opts.sourceOrPlaneOrCamMm||id12);
+      pack12(f,24,opts.sourcePivotMm||id12);
+      const outFrames=base+304,outFlags=base+496;
+      if(!ex.frame_wasm_plan_creation_placement_v1(base,304,outFrames,outFlags))return null;
+      const resF=new Float64Array(mem.buffer,outFrames,24);
+      const resFlags=new Uint32Array(mem.buffer,outFlags,1)[0];
+      return {
+        local:Array.from(resF.subarray(0,12)),
+        pivot:Array.from(resF.subarray(12,24)),
+        hasExplicitPivot:(resFlags&1)!==0,
+        pivotPolicy:resFlags>>>1
+      };
+    },
+    validateCreateInputs(type,rows){
+      requireReady();
+      const spec=this.creationCatalog().byKey.get(type);
+      if(!spec)return 1;
+      const count=rows?.length||0;
+      if(!count){
+        const st=ex.frame_wasm_validate_create_inputs_v1(spec.typeId>>>0,0,0)>>>0;
+        if(st===0xffffffff)throw Error('Invalid create inputs');
+        return st;
+      }
+      if(count>0x1fffffff)throw RangeError('Create inputs exceed WASM memory');
+      const ptr=ex.frame_wasm_alloc(count*8)>>>0;
       if(!ptr)throw Error('Frame WASM OOM');
       try{
-        if(!ex.frame_wasm_infinite_light_v1(ptr,count))throw Error('Invalid light frame');
-        return Array.from(new Float64Array(mem.buffer,ptr,12));
+        const words=new Uint32Array(mem.buffer,ptr,count*2);
+        for(let i=0;i<count;i++){
+          words[i*2]=(rows[i].slot??i)>>>0;
+          words[i*2+1]=((rows[i].alive!==false?1:0)|(rows[i].acceptsShape?2:0))>>>0;
+        }
+        const st=ex.frame_wasm_validate_create_inputs_v1(spec.typeId>>>0,ptr,count>>>0)>>>0;
+        if(st===0xffffffff)throw Error('Invalid create inputs');
+        return st;
       }finally{ex.frame_wasm_free(ptr);}
     },
     studioFill(occupied){
@@ -48956,8 +49131,16 @@ window.frameEngine=(()=>{
         m.set(inverseView([-panX - orbitOffset[0], -panY - orbitOffset[1], 3.2 - orbitOffset[2]]).map(
             (v, i) => v / scene.scale + scene.center[i]
           ), 12);
+        const clonerParent = !!(parent && typeof frameNodeByHash === 'function' && frameNodeByHash(parent)?.type === 'cloner');
+        const placed = FrameWasmCore.planCreationPlacement({
+          type: 'render',
+          parentWorldMm: parent ? FM.pack(objectWorld(parent)) : null,
+          parentIsCloner: clonerParent,
+          sourceOrPlaneOrCamMm: FM.pack(m)
+        });
+        if (!placed) return null;
         return {
-          matrix: Array.from(FM.pack(parent ? FM.mul(FM.inv(objectWorld(parent)), m) : m)),
+          matrix: placed.local,
           fov: perspectiveFov
         };
       } finally {
@@ -50130,7 +50313,11 @@ window.frameEngine=(()=>{
       path.setAttribute('d',projectedBoundsFlash(cubeProjectionBounds,rect,clippingPlanes(),aux.frame));svg.append(path);
     }
 
-    function infinitePlacement(){return FM.unpack(FrameWasmCore.infiniteLight(scene?.lightObjects?.length||0));}
+    function infinitePlacement(){
+      const placed=FrameWasmCore.planCreationPlacement({type:'infinite',existingDirLights:scene?.lightObjects?.length||0});
+      if(!placed)throw Error('Invalid light frame');
+      return FM.unpack(placed.local);
+    }
     function initializeLight(hash, m) {
       if (!scene || nativeValue(hash, 'type')?.[0] !== 2)return;
       const parent = transformParent(hash);
@@ -74068,10 +74255,24 @@ return splinePipelinePromise;
       return K.transformWholeSplineData(structuredClone(data), K.matrix(matrix));
     }
     function splineOccurrencePivot(source,target,instances=[],matrix=splineOccurrenceFrame(source,target,instances)){return Array.from(FM.rigid(FM.mul(matrix,objectPivot(source))));}
-    function instanceCreationFrame(source,parent){return Array.from(FM.pack(FM.mul(parent?FM.inv(objectWorld(parent)):FM.I(),FM.mul(objectWorld(source),objectPivot(source)))));}
+    function instanceCreationFrame(source,parent){
+      const clonerParent=!!(parent&&typeof frameNodeByHash==='function'&&frameNodeByHash(parent)?.type==='cloner');
+      const placed=FrameWasmCore.planCreationPlacement({
+        type:'instance',hasBoundSource:true,
+        parentWorldMm:parent?FM.pack(objectWorld(parent)):null,
+        parentIsCloner:clonerParent,
+        sourceOrPlaneOrCamMm:FM.pack(objectWorld(source)),
+        sourcePivotMm:FM.pack(objectPivot(source))
+      });
+      return placed?placed.local:null;
+    }
     function splinePlacement(drawing = false) {
       const kind = frameViewKind(activeView);
-      if (kind !== 0 || !drawing) return FrameWasmCore.placeSpline(kind);
+      if (kind !== 0 || !drawing) {
+        const p = FrameWasmCore.planCreationPlacement({ type: 'spline', viewKind: kind });
+        if (!p) throw Error('Invalid spline creation frame');
+        return { frame: p.local, pivot: p.pivot };
+      }
       const active = viewIndex, saved = captureCamera();
       try {
         restoreCamera(saved);
@@ -74079,7 +74280,11 @@ return splinePipelinePromise;
         m.set(inverseView([1, 0, 0]), 0);
         m.set(inverseView([0, 1, 0]), 4);
         m.set(inverseView([0, 0, 1]), 8);
-        return FrameWasmCore.placeSpline(kind, FM.pack(m));
+        const p = FrameWasmCore.planCreationPlacement({
+          type: 'spline', viewKind: kind, hasDrawingPlane: true, sourceOrPlaneOrCamMm: FM.pack(m)
+        });
+        if (!p) throw Error('Invalid spline creation frame');
+        return { frame: p.local, pivot: p.pivot };
       } finally {
         viewIndex = active;
         restoreCamera(saved);
@@ -77272,40 +77477,39 @@ return splinePipelinePromise;
           fail('INVALID_ARGUMENT','Target link would create a transform cycle');
         return {...params,object:ref?.nativeHash??''};
       }
-      function parameters(type,params,base={},owner){if(type==='render'){
-        for(const key of ['rays per pixel'])if(Object.hasOwn(params,key)){
-          if(!Number.isFinite(params[key]))fail('INVALID_ARGUMENT','Invalid Camera parameter '+key);
-          delete params[key];
-        }
-    }
+      function parameters(type,params,base={},owner,mode=1){
     const fields = definitions[type]?.[2];
     if (!fields) fail('UNSUPPORTED', 'Unsupported object type: ' + type);
-    const values = { ...defaults(fields), ...base }, hardware = ['nut', 'washer', 'bolt'].includes(type);
+    const values = { ...defaults(fields), ...base };
     // The command also restricts keys and the effective type of a saved
     // value or mixed enum. The shared validator checks the declaration.
     for (const k of Object.keys(params)) {
+      if (type === 'render' && k === 'rays per pixel') {
+        if (!Number.isFinite(params[k])) fail('INVALID_ARGUMENT', 'Invalid Camera parameter ' + k);
+        continue;
+      }
       if (!Object.hasOwn(values, k))
         fail('INVALID_ARGUMENT', 'Unknown ' + type + ' parameter: ' + k);
       if (typeof params[k] !== typeof values[k])
         fail('INVALID_ARGUMENT', 'Invalid parameter ' + k);
     }
+    const core = globalThis.frameWasm;
+    const isBuiltIn = !!(core?.isReady?.() && core.creationCatalog?.().byKey.has(type));
     if (type === 'instance') {
+      if (isBuiltIn) {
+        const res = core.validateParams(type, params, base, mode);
+        if (!res.ok) fail(res.errorCode || 'INVALID_ARGUMENT', res.errorMessage);
+      }
       try { return FramePlugins.parameterPatch(owner || {type,params:values}, params); }
       catch (error) { fail('INVALID_ARGUMENT', error.message); }
     }
     FrameParameters.validate(type, params, owner);
-    FramePlugins.owner({ type })?.editor?.parameters?.({ type, params: values }, params);
-    if (hardware) {
-      const options = FrameSpline.K().catalogue(type, { ...values, ...params });
-      if (Object.hasOwn(params, 'size') && !options.sizes.includes(params.size))
-        fail('INVALID_ARGUMENT', 'Size is not listed in this hardware catalogue');
-      params.size = options.size;
-      if (options.lengths) {
-        if (Object.hasOwn(params, 'length') && !options.lengths.includes(params.length))
-          fail('INVALID_ARGUMENT', 'Length is not listed in this hardware catalogue');
-        params.length = options.length;
-      }
+    if (isBuiltIn) {
+      const res = core.validateParams(type, params, base, mode);
+      if (!res.ok) fail(res.errorCode || 'INVALID_ARGUMENT', res.errorMessage);
+      return res.normalizedPatch;
     }
+    FramePlugins.owner({ type })?.editor?.parameters?.({ type, params: values }, params);
     return params;
   }
       function commandParameterPatch(n, checked) {
@@ -77315,8 +77519,9 @@ return splinePipelinePromise;
           ? FramePlugins.parameterPatch(n, checked) : checked;
       }
       register('scene.catalogue', a => {
-          const params = parameters(a.type, a.params || {}), fields = definitions[a.type][2],
-            values = { ...defaults(fields), ...params },
+          const params = parameters(a.type, a.params || {}, {}, null, 2), fields = definitions[a.type][2],
+            catEntry = globalThis.frameWasm?.isReady?.() ? globalThis.frameWasm.creationCatalog().byKey.get(a.type) : null,
+            values = { ...(catEntry ? catEntry.defaults : defaults(fields)), ...params },
             catalogue = FrameSpline.K().catalogue(a.type, values),
             baseChoices = Object.fromEntries(Object.entries(fields).filter(([, v]) => Array.isArray(v)));
           return {
@@ -77501,23 +77706,33 @@ return splinePipelinePromise;
             'instance', 'cloner', 'symmetry'
           ].includes(a.type))
           fail('UNSUPPORTED', 'Unsupported object type: ' + a.type);
-        const checked = parameters(a.type, a.params || {});
+        const checked = parameters(a.type, a.params || {}, {}, null, 0);
         const parent = a.parent ? resolve(a.parent) : null, inputs = refs(a.inputs || []);
         if (a.type === 'unite' && inputs.length && !FrameParameters.uniteFits(null, checked.resolution, inputs, parent))
           fail('INVALID_ARGUMENT', 'Unite exceeds grid precision or memory capacity');
         if (a.type === 'spline_patch' && inputs.length && !FrameParameters.patchFits(null, checked, inputs))
           fail('INVALID_ARGUMENT', 'Organic subdivision exceeds index or memory capacity');
-        if (new Set(inputs).size !== inputs.length)
-          fail('INVALID_ARGUMENT', 'Duplicate generator input');
-        if (inputs.length && !FrameSpline.generators.has(a.type) && !['cloner', 'symmetry'].includes(
-            a.type
-          ))
-          fail('INVALID_ARGUMENT', 'inputs require a generator');
-        if (!['extrude', 'boolean', 'unite', 'cloner', 'symmetry'].includes(a.type) &&
-            inputs.some(n => !FrameSpline.acceptsInput(n)))
-          fail('INVALID_ARGUMENT',
-          'Generator inputs must contain native splines, spline Instances or groups'
-        );
+        if (inputs.length) {
+          const core = globalThis.frameWasm;
+          if (core?.isReady?.() && core.creationCatalog?.().byKey.has(a.type)) {
+            const slotMap = new Map();
+            const rows = inputs.map(n => {
+              let slot = slotMap.get(n);
+              if (slot === undefined) { slot = slotMap.size; slotMap.set(n, slot); }
+              return { slot, alive: true, acceptsShape: FrameSpline.acceptsInput(n) };
+            });
+            const st = core.validateCreateInputs(a.type, rows);
+            if (st === 19) fail('INVALID_ARGUMENT', 'Duplicate generator input');
+            if (st === 20) fail('INVALID_ARGUMENT', 'inputs require a generator');
+            if (st === 21) fail('INVALID_ARGUMENT', 'Generator inputs must contain native splines, spline Instances or groups');
+            if (st !== 0) fail('INVALID_ARGUMENT', 'Invalid generator inputs');
+          } else {
+            if (new Set(inputs).size !== inputs.length)
+              fail('INVALID_ARGUMENT', 'Duplicate generator input');
+            if (!FrameSpline.generators.has(a.type) && !['cloner', 'symmetry'].includes(a.type))
+              fail('INVALID_ARGUMENT', 'inputs require a generator');
+          }
+        }
         const pending = {
           id: Symbol('new object'), type: a.type, parent: parent?.id || null, params: checked
         },
@@ -77540,7 +77755,28 @@ return splinePipelinePromise;
           4,inputs.map(n=>n.id),frameLookupNode,children,hierarchyPose,parent,a.type==='cloner');
         if (inputs.length && !adoption)
           fail('INVALID_ARGUMENT', 'Parent would create a transform cycle or invalid frame');
+        if (a.type === 'instance' && typeof parent !== 'undefined' && parent && typeof node === 'function') {
+          let owner = parent;
+          while (owner && owner.type === 'group') owner = node(owner.parent);
+          const oSpec = owner && globalThis.frameWasm?.isReady?.()
+            ? globalThis.frameWasm.creationCatalog().byKey.get(owner.type) : null;
+          if (oSpec && (oSpec.flags & 32) !== 0 && !FrameSpline.acceptsInput({ type: 'instance', params: { ...params, object: instanceSource?.nativeHash || '' } }))
+            fail('INVALID_ARGUMENT', 'Generator input Instance must reference native spline geometry');
+        }
         setViewerMode('element', 'object');
+        const preInstanceFrame = instanceSource && typeof instanceCreationFrame === 'function'
+          ? instanceCreationFrame(instanceSource.nativeHash, parent?.nativeHash || null) : null;
+        if (instanceSource && typeof instanceCreationFrame === 'function' && !preInstanceFrame)
+          fail('INVALID_ARGUMENT', 'Invalid parent or instance frame');
+        if (a.type === 'render' && parent && globalThis.frameEngine?.cameraPlacement &&
+            !globalThis.frameEngine.cameraPlacement(parent.nativeHash))
+          fail('INVALID_ARGUMENT', 'Invalid parent or camera frame');
+        if (a.type === 'infinite' && parent && globalThis.frameWasm?.isReady?.() && typeof objectWorld === 'function') {
+          if (!globalThis.frameWasm.planCreationPlacement({
+            type: 'infinite', existingDirLights: scene?.lightObjects?.length || 0,
+            parentWorldMm: FM.pack(objectWorld(parent.nativeHash)), parentIsCloner: parent.type === 'cloner'
+          })) fail('INVALID_ARGUMENT', 'Invalid parent or light frame');
+        }
         const journal={createGroup:a.type==='group'};
         let n;
         commit(() => {
@@ -77550,7 +77786,7 @@ return splinePipelinePromise;
             if (instanceSource) {
               n.name = a.name ?? instanceSource.name;
               n.params.object = instanceSource.nativeHash;
-              n.creationFrame = instanceCreationFrame(instanceSource.nativeHash,
+              n.creationFrame = preInstanceFrame ?? instanceCreationFrame(instanceSource.nativeHash,
                 node(n.parent)?.nativeHash
               );
             }
@@ -78144,8 +78380,9 @@ return splinePipelinePromise;
             let owner = a.parent !== undefined ? parent : node(n.parent);
             while (owner && owner.type === 'group')
               owner = node(owner.parent);
-            if (owner && !['extrude', 'boolean'].includes(owner.type) &&
-                FrameSpline.generators.has(owner.type) && !FrameSpline.acceptsInput(
+            const oSpec = owner && globalThis.frameWasm?.isReady?.()
+              ? globalThis.frameWasm.creationCatalog().byKey.get(owner.type) : null;
+            if (oSpec && (oSpec.flags & 32) !== 0 && !FrameSpline.acceptsInput(
                 { ...n, params: { ...n.params, ...params } }
               ))
               fail('INVALID_ARGUMENT', 'Generator input Instance must reference native spline geometry');

@@ -723,6 +723,28 @@ def require_numeric_scrub_links(pc, web, objects, functions, exports, refs):
                 scrubStandalone=impls[0] in pc, wasmScrubStandalone=impls[0] in web)
 
 
+def require_creation_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 creation catalog, parameter validation, placement and input admission."""
+    impls = ('frame::editor::creation::validateAndNormalizeParams',
+             'frame::editor::creation::planCreationPlacement',
+             'frame::editor::creation::validateCreateInputs',
+             'frame::editor::creation::resolveCreateName')
+    abis = ('frame_wasm_creation_catalog_v1',
+            'frame_wasm_validate_params_v1',
+            'frame_wasm_plan_creation_placement_v1',
+            'frame_wasm_validate_create_inputs_v1')
+    needed_objs = {'creation_edit.cpp', 'scene_creation.cpp', 'frame_ai_tools.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(impls) <= pc
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable creation edit link evidence')
+    return dict(desktop=impls[0], implementation=impls[0],
+                desktopOperations=list(impls), wasmExports=list(abis),
+                wasmValidateStandalone='frame::editor::creation::validateAndNormalizeParams' in web,
+                wasmPlacementStandalone='frame::editor::creation::planCreationPlacement' in web)
+
+
 def require_fields_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 fields contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_field_validate_text_v1',
@@ -730,8 +752,8 @@ def require_fields_links(pc, web, objects, functions, exports, refs):
             'frame_wasm_field_native_options_v2',
             'frame_wasm_field_validate_number_v1')
     consumer = 'frame::editor::ai_detail::registerCollaborationAndData'
-    checker = 'frame::editor::ai_detail::validateCanonicalParams'
-    if ({'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_values.cpp'} - objects
+    checker = 'frame::editor::creation::validateAndNormalizeParams'
+    if ({'fields_contract.cpp', 'frame_ai_collaboration.cpp', 'creation_edit.cpp'} - objects
             or checker not in pc
             or consumer not in pc
             or not set(abis) <= (functions & set(exports) & refs)):
@@ -1111,6 +1133,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    propertyEdits=require_property_links(pc, web, objects, functions, exports, refs),
                    soloState=require_solo_links(pc, web, objects, functions, exports, refs),
                    deletePlan=require_delete_links(pc, web, objects, functions, exports, refs),
+                   creationEdit=require_creation_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

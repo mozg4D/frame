@@ -53,7 +53,7 @@ struct ParamSolidDesc {
     f64 innerDiameter  = 0.05; // Tube inner diameter
     f64 height         = 0.1;  // Cylinder / Tube / Capsule cylinder height
     f64 totalHeight    = 0.2;  // Capsule total height
-    f64 approxAngleDeg = 15.0; // Angle approximation (degrees)
+    f64 approxAngleDeg = 10.0; // Angle approximation (degrees)
 
     // DIN Hardware (Nut / Washer / Bolt)
     std::string hardwareType = "regular"; // e.g. "regular","flange","self-locking","high","DIN 125","DIN 912","DIN 933"
@@ -91,7 +91,7 @@ struct ParamSplineDesc {
     f64         moduleMm       = 2.0;   // Gear module (mm, scaled by unitScale)
     f64         boreDiameter   = 0.005; // Gear / Pulley bore diameter
     std::string pulleyProfile  = "GT2"; // "GT2", "GT3", "GT5", "H3M", "H5M"
-    f64         approxAngleDeg = 15.0;
+    f64         approxAngleDeg = 10.0;
     f64         unitScale      = 0.001;
 
     // Bit-exact authored millimetre cache (prevents *0.001 / *1000.0 ULP drift on HASH roundtrip)

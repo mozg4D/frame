@@ -471,7 +471,7 @@ def public_rows(scan, sources, registry):
                    'await unpackInstance(n)' if single else 'await frameEngine.unpackInstance(n, copies)'),
             'Keep the placement. Cancel only the source pivot in the new local frame. Reject a singular inverse.', 'U3', 'shared')
     instance_reads = {
-        'scene.create': 'readInstanceSource(scene, pView, ip, true)',
+        'scene.create': 'readInstanceSource(scene, pView, resolvedInstance, true)',
         'scene.update': 'readInstanceSource(scene, pobj, proposed)',
     }
     for name, instance_read in instance_reads.items():
@@ -1153,17 +1153,30 @@ def public_rows(scan, sources, registry):
                    'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
             'Write group placement, parent links and selection in authored order. Host journals remain separate.',
             'U2.2', 'shared')
-    for name, consumer in (('scene.catalogue', 'validateHardwareParams(shape, {}, {}, pView'),
-                           ('scene.create', 'validateHardwareParams(shape, "", "", pView'),
-                           ('scene.update', 'validateHardwareParams(cur->shape, cur->hardwareType')):
+    for name, mode in (('scene.catalogue', 'creation::ParamMode::Catalogue'),
+                       ('scene.create', 'creation::ParamMode::Create'),
+                       ('scene.update', 'creation::ParamMode::Update')):
         add(name, 'portable hardware selection',
             locate(sources, 'geometry/frame_parametric.cpp', 'HardwareChoice chooseHardware(',
                    'const auto selected = chooseHardware(shape,', 'std::ranges::min(lengths,') +
-            locate(sources, 'editor/frame_ai_tools.cpp', 'parametric::selectHardware(', consumer) +
+            locate(sources, 'editor/creation_edit.cpp', 'parametric::selectHardware(') +
+            locate(sources, 'editor/frame_ai_tools.cpp', mode) +
             locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'choice = chooseHardware(', 'frame_wasm_hardware_catalog_v1(') +
             locate(sources, WEB, 'requireSplineWasm().hardwareSelection(kind,', 'ex.frame_wasm_hardware_choice_v1('),
             'Resolve family, size, default and nearest length in catalogue order. Host validation and publication remain.',
             'U4', 'shared')
+        add(name, 'portable creation catalog, parameter validation, placement and input admission',
+            locate(sources, 'editor/creation_edit.cpp', 'validateAndNormalizeParams(',
+                   'planCreationPlacement(', 'validateCreateInputs(', 'resolveCreateName(') +
+            locate(sources, 'editor/scene_creation.cpp', 'creation::planCreationPlacement(') +
+            locate(sources, 'editor/frame_ai_tools.cpp', mode) +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp',
+                   'frame_wasm_creation_catalog_v1(', 'frame_wasm_validate_params_v1(',
+                   'frame_wasm_plan_creation_placement_v1(', 'frame_wasm_validate_create_inputs_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_creation_catalog_v1(', 'ex.frame_wasm_validate_params_v1(',
+                   'ex.frame_wasm_plan_creation_placement_v1(', 'ex.frame_wasm_validate_create_inputs_v1('),
+            'Validate canonical parameters, hardware/tube/tree/instance invariants, placement frames and generator inputs from one C++23 core.',
+            'U3', 'shared')
     # Check source against the actual public projections on both hosts.
     # Native-only fields extensions have a second, wider low-level form.
     catalog_file = 'native/src/editor/command_catalog.cpp'
@@ -1216,13 +1229,12 @@ def public_rows(scan, sources, registry):
     for name, instance_read in instance_reads.items():
         add(name, 'portable numeric parameter validation',
             locate(sources, WEB, 'core.validateFieldNumber(flags, value,', 'ex.frame_wasm_field_validate_number_v1(') +
-            locate(sources, 'editor/frame_ai_values.cpp', 'validateNumericValue(flags & kFieldHasMin, spec->minVal') +
+            locate(sources, 'editor/creation_edit.cpp', 'fields::validateNumericValue(') +
             locate(sources, 'editor/fields_contract.cpp', 'FieldStatus validateNumericValue(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_field_validate_number_v1(',
                    'validateNumericValue(hasMin, minimum, hasMax, maximum,'),
             'Use identical finite, range and safe integer decisions given the same declaration.', 'U3', 'shared')
         add(name, 'host parameter adapters and dependency guards',
-            locate(sources, 'editor/frame_ai_values.cpp', 'bool validateCanonicalParams(', 'sceneParam(type, key)') +
             locate(sources, 'editor/frame_ai_tools.cpp', instance_read) +
             locate(sources, WEB, 'const FrameParameters=', 'FrameParameters.validate(', 'function dependencyValid('),
             'Keep explicit and implicit inputs, parameter types, dynamic choices and cycle checks consistent before publishing owners.')

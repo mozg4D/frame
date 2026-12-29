@@ -2108,6 +2108,82 @@ export async function wasmContractMatrix() {
     core.solo.clear();
   });
 
+  await check('U4i portable creation catalog, parameter validation, placement and create-input WASM ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    const ex = api.exports;
+    const cat = core.creationCatalog();
+    assert.equal(cat.list.length, 33);
+    assert.equal(cat.primitivePivotSet.size, 20);
+    assert.equal(cat.byKey.get('cloner').defaults.type, 'matrix');
+    assert.equal(cat.byKey.get('sweep').defaults.movement, 'tangent');
+    assert.equal(cat.byKey.get('render').defaults.environment, 'default');
+    assert.equal(cat.byKey.get('cylinder').defaults['angle approximation'], 10);
+
+    const tubeBad = core.validateParams('tube', { 'outer diameter': 50, 'inner diameter': 80 }, null, 0);
+    assert.equal(tubeBad.ok, false);
+    assert.equal(tubeBad.errorCode, 'INVALID_ARGUMENT');
+
+    const boltClamp = core.validateParams('bolt', { type: 'ISO 7380-1' }, { type: 'DIN 912', size: 'M20', length: 30 }, 1);
+    assert.equal(boltClamp.ok, true);
+    assert.equal(boltClamp.hardware.type, 'ISO 7380-1');
+    assert.notEqual(boltClamp.normalizedPatch.size, 'M20');
+
+    const boltBad = core.validateParams('bolt', { type: 'ISO 7380-1', size: 'M20' }, null, 0);
+    assert.equal(boltBad.ok, false);
+
+    const instConflict = core.validateParams('instance', { object: 'Cube', file: 'part.hash' }, null, 0);
+    assert.equal(instConflict.ok, false);
+    assert.equal(instConflict.errorMessage, 'Choose either Object or File');
+
+    const treeCreate = core.validateParams('tree', { type: 'birch' }, null, 0);
+    assert.equal(treeCreate.ok, true);
+    assert.equal(treeCreate.effectiveParams.seed, 75);
+    assert.equal(treeCreate.effectiveParams.height, 13000);
+
+    const treeUpdate = core.validateParams('tree', { type: 'birch' }, { type: 'oak', seed: 999 }, 1);
+    assert.equal(treeUpdate.ok, true);
+    assert.equal(treeUpdate.effectiveParams.seed, 999);
+    assert.equal(treeUpdate.effectiveParams.height, 13000);
+
+    const camStrip = core.validateParams('render', { 'rays per pixel': 8, samples: 32 }, null, 1);
+    assert.equal(camStrip.ok, true);
+    assert.equal('rays per pixel' in camStrip.normalizedPatch, false);
+    assert.equal(camStrip.normalizedPatch.samples, 32);
+
+    const instPlaced = core.planCreationPlacement({
+      type: 'instance', hasBoundSource: true,
+      parentWorldMm: [2,0,0, 0,2,0, 0,0,2, 100,200,300],
+      sourceOrPlaneOrCamMm: [1,0,0, 0,1,0, 0,0,1, 120,240,360],
+      sourcePivotMm: [1,0,0, 0,1,0, 0,0,1, 10,0,0]
+    });
+    assert.ok(instPlaced && Math.abs(instPlaced.local[9] - 15) < 1e-12 && Math.abs(instPlaced.local[10] - 20) < 1e-12);
+    const clonerPlaced = core.planCreationPlacement({
+      type: 'instance', hasBoundSource: true, parentIsCloner: true,
+      parentWorldMm: [2,0,0, 0,2,0, 0,0,2, 100,200,300],
+      sourceOrPlaneOrCamMm: [1,0,0, 0,1,0, 0,0,1, 120,240,360],
+      sourcePivotMm: [1,0,0, 0,1,0, 0,0,1, 10,0,0]
+    });
+    assert.ok(clonerPlaced && Math.abs(clonerPlaced.local[9] - 130) < 1e-12);
+    assert.equal(core.planCreationPlacement({
+      type: 'instance', hasBoundSource: true,
+      parentWorldMm: [0,0,0, 0,0,0, 0,0,0, 0,0,0],
+      sourceOrPlaneOrCamMm: [1,0,0, 0,1,0, 0,0,1, 0,0,0],
+      sourcePivotMm: [1,0,0, 0,1,0, 0,0,1, 0,0,0]
+    }), null);
+    const l0 = core.planCreationPlacement({ type: 'infinite', existingDirLights: 0 });
+    const l1 = core.planCreationPlacement({ type: 'infinite', existingDirLights: 1 });
+    assert.ok(l0 && l1 && l0.local[0] !== l1.local[0]);
+
+    assert.equal(core.validateCreateInputs('boolean', [{ slot: 0, alive: true, acceptsShape: false }, { slot: 0, alive: true, acceptsShape: false }]), 19);
+    assert.equal(core.validateCreateInputs('cube', [{ slot: 0, alive: true, acceptsShape: true }]), 20);
+    assert.equal(core.validateCreateInputs('spline_patch', [{ slot: 0, alive: true, acceptsShape: false }]), 21);
+    assert.equal(core.validateCreateInputs('unite', [{ slot: 0, alive: true, acceptsShape: false }]), 0);
+    assert.equal(ex.frame_wasm_validate_params_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_plan_creation_placement_v1(0, 0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_validate_create_inputs_v1(999, 0, 0) >>> 0, 0xffffffff);
+    return { types: cat.list.length, primitivePivots: cat.primitivePivotSet.size };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

@@ -2030,9 +2030,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (auto v = obj.spline->findNumberParam("offset"))       desc.symmetryParams.offset = (*v) * mmToSceneScale;
             if (auto v = obj.spline->findBoolParam("weld"))           desc.symmetryParams.weld = *v;
             if (auto v = obj.spline->findNumberParam("weldTolerance")) desc.symmetryParams.weldTolerance = (*v) * mmToSceneScale;
-            if (!desc.symmetryParams.axisX && !desc.symmetryParams.axisY && !desc.symmetryParams.axisZ) {
-                desc.symmetryParams.axisX = true;
-            }
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Cloner) {
             desc.kind = EntityKind::Cloner;
             const std::string ctype = obj.spline->findStringParam("type").value_or("matrix");

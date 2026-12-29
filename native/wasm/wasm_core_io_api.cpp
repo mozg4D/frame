@@ -8,6 +8,7 @@
 #include "editor/transform_edit.hpp"
 #include "editor/solo_edit.hpp"
 #include "editor/delete_edit.hpp"
+#include "editor/creation_edit.hpp"
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
@@ -530,11 +531,289 @@ bool positionSpan(double* words, size_t count) {
 }
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_infinite_light_v1(double* output, uint32_t count) {
-    if (!positionSpan(output, 12)) return 0;
-    const auto packed = infiniteLightFrame(count).packedAffine();
-    std::memcpy(output, packed.data(), sizeof(packed));
-    return 1;
+FRAME_WASM_EXPORT uint32_t frame_wasm_creation_catalog_v1() {
+    setLastError("");
+    const auto specs = editor::creation::allTypeSpecs();
+    std::vector<u8> out;
+    out.reserve(4096);
+    auto pushU8 = [&](u8 v) { out.push_back(v); };
+    auto pushU16 = [&](u16 v) {
+        const size_t at = out.size();
+        out.resize(at + 2u);
+        std::memcpy(out.data() + at, &v, 2u);
+    };
+    auto pushU32 = [&](u32 v) {
+        const size_t at = out.size();
+        out.resize(at + 4u);
+        std::memcpy(out.data() + at, &v, 4u);
+    };
+    auto pushF64 = [&](f64 v) {
+        const size_t at = out.size();
+        out.resize(at + 8u);
+        std::memcpy(out.data() + at, &v, 8u);
+    };
+    auto pushStr = [&](std::string_view s) {
+        const size_t at = out.size();
+        out.resize(at + s.size());
+        if (!s.empty()) std::memcpy(out.data() + at, s.data(), s.size());
+    };
+
+    pushU32(static_cast<u32>(specs.size()));
+    for (const auto& sp : specs) {
+        pushU8(static_cast<u8>(sp.type));
+        pushU8(static_cast<u8>(sp.pivotPolicy));
+        pushU16(0u);
+        pushU32(sp.flags);
+        pushU16(static_cast<u16>(sp.key.size()));
+        pushU16(static_cast<u16>(sp.defaultName.size()));
+        pushStr(sp.key);
+        pushStr(sp.defaultName);
+        const auto defs = editor::creation::creationDefaultsForType(sp.type);
+        pushU32(static_cast<u32>(defs.size()));
+        for (const auto& d : defs) {
+            u8 kindCode = 0u;
+            switch (d.kind) {
+            case editor::fields::ValueKind::Number:  kindCode = 0u; break;
+            case editor::fields::ValueKind::Boolean: kindCode = 1u; break;
+            case editor::fields::ValueKind::String:  kindCode = 2u; break;
+            case editor::fields::ValueKind::Enum:    kindCode = 3u; break;
+            }
+            pushU8(kindCode);
+            pushU8(d.boolVal ? 1u : 0u);
+            pushU16(static_cast<u16>(d.key.size()));
+            pushStr(d.key);
+            if (kindCode == 0u) {
+                pushF64(d.numVal);
+            } else if (kindCode == 2u || kindCode == 3u) {
+                pushU16(static_cast<u16>(d.strVal.size()));
+                pushStr(d.strVal);
+            }
+        }
+    }
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_validate_params_v1(const uint8_t* data, u32 bytes) {
+    setLastError("");
+    if (!data || bytes < 20u || !validInputBytes(data, bytes)) {
+        setLastError("Invalid parameter validation packet");
+        return 0u;
+    }
+    auto readU32 = [&](size_t& cur, u32& v) -> bool {
+        if (cur > bytes || bytes - cur < 4u) return false;
+        std::memcpy(&v, data + cur, 4u);
+        cur += 4u;
+        return true;
+    };
+    auto readF64 = [&](size_t& cur, f64& v) -> bool {
+        if (cur > bytes || bytes - cur < 8u) return false;
+        std::memcpy(&v, data + cur, 8u);
+        cur += 8u;
+        return true;
+    };
+
+    size_t cur = 0u;
+    u32 modeRaw = 0u, capFlags = 0u, typeKeyLen = 0u, baseLen = 0u, patchLen = 0u;
+    if (!readU32(cur, modeRaw) || !readU32(cur, capFlags) ||
+        !readU32(cur, typeKeyLen) || !readU32(cur, baseLen) || !readU32(cur, patchLen) ||
+        modeRaw > 2u || (capFlags & ~7u) != 0u ||
+        ((capFlags & 2u) != 0u && (capFlags & 1u) == 0u) || typeKeyLen == 0u) {
+        setLastError("Invalid parameter validation header");
+        return 0u;
+    }
+
+    editor::creation::CapacityContext cap{};
+    if ((capFlags & 1u) != 0u) {
+        cap.hasPatch = true;
+        cap.patchHasUv = (capFlags & 2u) != 0u;
+        if (!readU32(cur, cap.patchCells) || !readU32(cur, cap.patchEdges) || !readU32(cur, cap.patchVertices)) {
+            setLastError("Truncated patch capacity header");
+            return 0u;
+        }
+    }
+    if ((capFlags & 4u) != 0u) {
+        cap.hasUnite = true;
+        if (!readF64(cur, cap.uniteDx) || !readF64(cur, cap.uniteDy) ||
+            !readF64(cur, cap.uniteDz) || !readU32(cur, cap.uniteBindingBytes)) {
+            setLastError("Truncated unite capacity header");
+            return 0u;
+        }
+    }
+    if (static_cast<u64>(typeKeyLen) + static_cast<u64>(baseLen) + static_cast<u64>(patchLen) !=
+        static_cast<u64>(bytes - cur)) {
+        setLastError("Mismatched parameter validation packet length");
+        return 0u;
+    }
+
+    const std::string_view typeKey(reinterpret_cast<const char*>(data + cur), typeKeyLen);
+    cur += typeKeyLen;
+
+    hash::FrameValue baseVal;
+    const hash::FrameValue* basePtr = nullptr;
+    if (baseLen > 0u) {
+        std::string err;
+        if (!hash::decodeFrameValue({data + cur, baseLen}, baseVal, &err) ||
+            baseVal.kind != hash::FrameValue::Kind::Object) {
+            setLastError("Invalid base FrameValue payload");
+            return 0u;
+        }
+        basePtr = &baseVal;
+        cur += baseLen;
+    }
+
+    hash::FrameValue patchVal = hash::FrameValue::makeObject();
+    if (patchLen > 0u) {
+        std::string err;
+        if (!hash::decodeFrameValue({data + cur, patchLen}, patchVal, &err) ||
+            patchVal.kind != hash::FrameValue::Kind::Object) {
+            setLastError("Invalid patch FrameValue payload");
+            return 0u;
+        }
+        cur += patchLen;
+    }
+
+    editor::creation::ParamValidationResult res;
+    const auto objType = editor::creation::parseCanonicalType(typeKey);
+    if (objType == editor::creation::ObjectType::Unknown) {
+        res.status = editor::creation::ParamStatus::UnsupportedType;
+        res.errorCode = "UNSUPPORTED";
+        res.errorMessage = "Unsupported object type: " + std::string(typeKey);
+    } else {
+        editor::creation::validateAndNormalizeParams(
+            objType, basePtr, patchVal, static_cast<editor::creation::ParamMode>(modeRaw), cap, res);
+    }
+
+    std::vector<u8> normBytes, effBytes;
+    if (res.status == editor::creation::ParamStatus::Ok) {
+        std::string err;
+        if (!hash::encodeFrameValue(res.normalizedPatch, normBytes, &err) ||
+            !hash::encodeFrameValue(res.effectiveParams, effBytes, &err)) {
+            setLastError("Failed to encode validated parameters");
+            return 0u;
+        }
+    }
+
+    const std::string_view codeSv = res.errorCode ? std::string_view(res.errorCode) : std::string_view{};
+    const std::string_view msgSv = res.errorMessage;
+    std::vector<u8> out;
+    out.reserve(24u + codeSv.size() + msgSv.size() + normBytes.size() + effBytes.size() + (res.hasHardware ? 256u : 0u));
+    auto pushU16 = [&](u16 v) {
+        const size_t at = out.size();
+        out.resize(at + 2u);
+        std::memcpy(out.data() + at, &v, 2u);
+    };
+    auto pushU32 = [&](u32 v) {
+        const size_t at = out.size();
+        out.resize(at + 4u);
+        std::memcpy(out.data() + at, &v, 4u);
+    };
+    auto pushF64 = [&](f64 v) {
+        const size_t at = out.size();
+        out.resize(at + 8u);
+        std::memcpy(out.data() + at, &v, 8u);
+    };
+    auto pushSpan = [&](const void* p, size_t n) {
+        if (!n) return;
+        const size_t at = out.size();
+        out.resize(at + n);
+        std::memcpy(out.data() + at, p, n);
+    };
+
+    pushU32(static_cast<u32>(res.status));
+    pushU32(res.hasHardware ? 1u : 0u);
+    pushU32(static_cast<u32>(codeSv.size()));
+    pushU32(static_cast<u32>(msgSv.size()));
+    pushU32(static_cast<u32>(normBytes.size()));
+    pushU32(static_cast<u32>(effBytes.size()));
+    pushSpan(codeSv.data(), codeSv.size());
+    pushSpan(msgSv.data(), msgSv.size());
+    pushSpan(normBytes.data(), normBytes.size());
+    pushSpan(effBytes.data(), effBytes.size());
+
+    if (res.hasHardware) {
+        pushU16(static_cast<u16>(res.hardware.type.size()));
+        pushU16(static_cast<u16>(res.hardware.size.size()));
+        pushF64(res.hardware.lengthMm);
+        pushU32(static_cast<u32>(res.hardware.types.size()));
+        pushU32(static_cast<u32>(res.hardware.sizes.size()));
+        pushU32(static_cast<u32>(res.hardware.lengths.size()));
+        pushSpan(res.hardware.type.data(), res.hardware.type.size());
+        pushSpan(res.hardware.size.data(), res.hardware.size.size());
+        for (const auto& t : res.hardware.types) {
+            pushU16(static_cast<u16>(t.size()));
+            pushSpan(t.data(), t.size());
+        }
+        for (const auto& s : res.hardware.sizes) {
+            pushU16(static_cast<u16>(s.size()));
+            pushSpan(s.data(), s.size());
+        }
+        for (f64 len : res.hardware.lengths) pushF64(len);
+    }
+
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plan_creation_placement_v1(
+    const uint8_t* data, u32 bytes, double* outFrames24, uint32_t* outFlags) {
+    if (!data || bytes != 304u || !validInputBytes(data, 304u) ||
+        !positionSpan(outFrames24, 24u) || !outFlags ||
+        (reinterpret_cast<uintptr_t>(outFlags) % alignof(u32)) != 0 ||
+        !validInputBytes(outFlags, sizeof(u32))) {
+        return 0u;
+    }
+    const uintptr_t inBeg = reinterpret_cast<uintptr_t>(data), inEnd = inBeg + 304u;
+    const uintptr_t fBeg = reinterpret_cast<uintptr_t>(outFrames24), fEnd = fBeg + 24u * sizeof(double);
+    const uintptr_t flBeg = reinterpret_cast<uintptr_t>(outFlags), flEnd = flBeg + sizeof(u32);
+    if ((inBeg < fEnd && fBeg < inEnd) || (inBeg < flEnd && flBeg < inEnd) || (fBeg < flEnd && flBeg < fEnd)) {
+        return 0u;
+    }
+    u32 hdr[4]{};
+    std::memcpy(hdr, data, 16u);
+    if (hdr[0] >= static_cast<u32>(editor::creation::ObjectType::Count) ||
+        (hdr[1] & ~15u) != 0u || ((hdr[1] & 2u) != 0u && (hdr[1] & 1u) == 0u) || hdr[2] > 3u) {
+        return 0u;
+    }
+    constexpr ViewKind kWebViews[]{ViewKind::Perspective, ViewKind::Top, ViewKind::Right, ViewKind::Front};
+    editor::creation::PlacementInput in{};
+    in.type = static_cast<editor::creation::ObjectType>(hdr[0]);
+    in.hasParent = (hdr[1] & 1u) != 0u;
+    in.parentIsCloner = (hdr[1] & 2u) != 0u;
+    in.hasBoundSource = (hdr[1] & 4u) != 0u;
+    in.hasDrawingPlane = (hdr[1] & 8u) != 0u;
+    in.viewKind = kWebViews[hdr[2]];
+    in.existingDirLights = hdr[3];
+    std::memcpy(in.parentWorldMm.data(), data + 16u, 96u);
+    std::memcpy(in.sourceOrPlaneOrCamMm.data(), data + 112u, 96u);
+    std::memcpy(in.sourcePivotMm.data(), data + 208u, 96u);
+
+    editor::creation::PlacementResult res{};
+    if (!editor::creation::planCreationPlacement(in, res)) return 0u;
+    std::memcpy(outFrames24, res.localMm.data(), 96u);
+    std::memcpy(outFrames24 + 12u, res.pivotMm.data(), 96u);
+    *outFlags = (res.hasExplicitPivot ? 1u : 0u) | (static_cast<u32>(res.pivotPolicy) << 1u);
+    return 1u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_validate_create_inputs_v1(u32 typeId, const uint32_t* rows, u32 count) {
+    if (typeId >= static_cast<u32>(editor::creation::ObjectType::Count)) return kInvalidU32;
+    if (count == 0u) {
+        if (rows != nullptr) return kInvalidU32;
+        return static_cast<u32>(editor::creation::validateCreateInputs(
+            static_cast<editor::creation::ObjectType>(typeId), {}));
+    }
+    if (!rows || (reinterpret_cast<uintptr_t>(rows) % alignof(u32)) != 0 ||
+        count > UINT32_MAX / 8u || !validInputBytes(rows, static_cast<size_t>(count) * 8u)) {
+        return kInvalidU32;
+    }
+    std::vector<editor::creation::CreateInputRow> inputRows(count);
+    for (u32 i = 0u; i < count; ++i) {
+        const u32 slot = rows[static_cast<size_t>(i) * 2u];
+        const u32 fl = rows[static_cast<size_t>(i) * 2u + 1u];
+        if ((fl & ~3u) != 0u) return kInvalidU32;
+        inputRows[i] = {slot, (fl & 1u) != 0u, (fl & 2u) != 0u};
+    }
+    return static_cast<u32>(editor::creation::validateCreateInputs(
+        static_cast<editor::creation::ObjectType>(typeId), inputRows));
 }
 
 // Read-only StudioLobe rows for the renderer. Each row is eight Float64s.

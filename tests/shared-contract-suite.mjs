@@ -2497,6 +2497,57 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       afterRollback.selection.primary===a.hash,{batchFail,sel:afterRollback.selection});
   });
 
+  add('creation/u4i-unified-create-params-placement','creation',async()=>{
+    const state=async()=>await call('scene.inspect');
+    const row=async h=>(await state()).objects.find(o=>o.hash===h);
+    // 1. scene.catalogue across diverse built-in types (solids, curves, hardware, stock, generators).
+    for(const t of ['cube','tube','bolt','nut','washer','tree','car','cloner','spline_patch','render']){
+      const cat=await call('scene.catalogue',{type:t});
+      check(`scene.catalogue(${t}) returns canonical type and params`,cat.type===t&&!!cat.params,cat);
+    }
+    // 2. Tube C-121 atomic rejection on Create & Update.
+    await rejected('scene.create',{type:'tube',params:{'outer diameter':40,'inner diameter':60}});
+    check('rejected Tube create adds no objects',(await state()).objects.length===0);
+    const tube=await create('tube','GoodTube',{params:{'outer diameter':100,'inner diameter':40}});
+    await rejected('scene.update',{id:tube.hash,params:{'inner diameter':100}});
+    check('rejected Tube update preserves original inner diameter',(await row(tube.hash)).params['inner diameter']===40);
+    // 3. Symmetry all-false axes & explicit inputs isolation.
+    const sym=await create('symmetry','ZeroSym',{params:{X:false,Y:false,Z:false}});
+    const symRow=await row(sym.hash);
+    check('Symmetry preserves explicit all-false axes',symRow.params.X===false&&symRow.params.Y===false&&symRow.params.Z===false,symRow.params);
+    const box=await create('cube','SelCube');
+    const emptyUnite=await create('unite','EmptyUnite');
+    check('scene.create generator without inputs never steals active selection',(await row(box.hash)).parent==null&&!(await state()).objects.some(o=>o.parent===emptyUnite.hash));
+    // 4. Duplicate generator input rejected atomically.
+    await rejected('scene.create',{type:'boolean',inputs:[box.hash,box.hash]});
+    // 5. Instance shape-only ancestor validation (reject under SplinePatch, allow under Unite).
+    const cam=await create('render','CamSrc');
+    const patch=await create('spline_patch','ShapePatch');
+    await rejected('scene.create',{type:'instance',parent:patch.hash,params:{object:cam.hash}});
+    const instInUnite=await create('instance','InstInUnite',{parent:emptyUnite.hash,params:{object:cam.hash}});
+    check('non-shape Instance allowed under Unite',instInUnite.parent===emptyUnite.hash,instInUnite);
+    await rejected('scene.update',{id:instInUnite.hash,parent:patch.hash});
+    check('moving non-shape Instance into SplinePatch rejected atomically',(await row(instInUnite.hash)).parent===emptyUnite.hash);
+    // 6. Tree Create birch adopts Birch preset seed=75; Update to oak preserves seed=75 & auto-renames Birch->Oak.
+    const birch=await call('scene.create',{type:'tree',params:{type:'birch'}});
+    check('Tree Create birch receives Birch auto-name and Birch seed=75',birch.name==='Birch'&&birch.params.seed===75&&birch.params.height===13000,birch);
+    await call('scene.update',{id:birch.hash,params:{type:'oak'}});
+    const oakRow=await row(birch.hash);
+    check('Tree Update to oak preserves user seed=75 and auto-renames to Oak',oakRow.name==='Oak'&&oakRow.params.seed===75&&oakRow.params.height===10000,oakRow);
+    await history('undo');
+    const undoneTree=await row(birch.hash);
+    check('Tree Update Undo restores Birch name and height',undoneTree.name==='Birch'&&undoneTree.params.height===13000,undoneTree);
+    // 7. Camera creation under translated parent keeps exact world pose via balanced tryInverseAffine.
+    const par=await create('group','CamParent');
+    await call('transform.set',{ids:[par.hash],channel:'position',axis:0,value:250});
+    await call('transform.set',{ids:[par.hash],channel:'position',axis:1,value:-120});
+    await call('transform.set',{ids:[par.hash],channel:'position',axis:2,value:400});
+    const childCam=await create('render','ChildCam',{parent:par.hash});
+    const childCamRow=await row(childCam.hash);
+    check('Camera created under translated parent stays parented cleanly with finite worldMatrix',
+      childCamRow.parent===par.hash&&childCamRow.worldMatrix.every(Number.isFinite),childCamRow);
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

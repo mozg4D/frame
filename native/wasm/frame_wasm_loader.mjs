@@ -1012,6 +1012,8 @@ export async function loadFrameWasm(wasmSource) {
         return runBytePacket(swept ? ex.frame_wasm_clearance_swept : ex.frame_wasm_clearance_closest, buf);
     }
 
+    let cachedCreationCatalog = null;
+
     const api = {
         exports: ex,
         memory: mem,
@@ -3693,6 +3695,40 @@ export async function loadFrameWasm(wasmSource) {
 
         nativeFieldOptions() {
             return readFrameFieldOptions(mem.buffer, ex.frame_wasm_field_native_options_v2());
+        },
+
+        creationCatalog() {
+            if (cachedCreationCatalog) return cachedCreationCatalog;
+            const h = ex.frame_wasm_creation_catalog_v1() >>> 0;
+            if (!h) throw Error(lastErr() || 'Invalid creation catalog');
+            try {
+                const raw = new Uint8Array(mem.buffer, ex.frame_wasm_bytes_ptr(h) >>> 0, ex.frame_wasm_bytes_len(h) >>> 0);
+                const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                let o = 0;
+                const count = dv.getUint32(o, true); o += 4;
+                const list = new Array(count), byKey = new Map(), primitivePivotSet = new Set();
+                for (let i = 0; i < count; i++) {
+                    const typeId = raw[o], pivotPolicy = raw[o + 1]; o += 4;
+                    const flags = dv.getUint32(o, true); o += 4;
+                    const keyLen = dv.getUint16(o, true), nameLen = dv.getUint16(o + 2, true); o += 4;
+                    const key = textDecoder.decode(raw.subarray(o, o + keyLen)); o += keyLen;
+                    const defaultName = textDecoder.decode(raw.subarray(o, o + nameLen)); o += nameLen;
+                    const pCount = dv.getUint32(o, true); o += 4;
+                    const defs = {};
+                    for (let j = 0; j < pCount; j++) {
+                        const kind = raw[o], bVal = raw[o + 1], kLen = dv.getUint16(o + 2, true); o += 4;
+                        const pKey = textDecoder.decode(raw.subarray(o, o + kLen)); o += kLen;
+                        if (kind === 0) { defs[pKey] = dv.getFloat64(o, true); o += 8; }
+                        else if (kind === 1) defs[pKey] = bVal !== 0;
+                        else { const sLen = dv.getUint16(o, true); o += 2; defs[pKey] = textDecoder.decode(raw.subarray(o, o + sLen)); o += sLen; }
+                    }
+                    const entry = { typeId, key, defaultName, pivotPolicy, flags, defaults: defs };
+                    list[i] = entry; byKey.set(key, entry);
+                    if (pivotPolicy === 0) primitivePivotSet.add(key);
+                }
+                if (o !== raw.byteLength) throw Error('Malformed creation catalog');
+                return (cachedCreationCatalog = { list, byKey, primitivePivotSet });
+            } finally { ex.frame_wasm_bytes_free(h); }
         },
 
         authorValidate(mode, bytes) {

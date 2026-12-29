@@ -92,7 +92,6 @@ u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
                                 bool& outIndicesValid);
 
 bool setPlantProperty(plants::PlantParams& p, std::string_view key, const FrameValue& value);
-bool validateCanonicalParams(std::string_view typeName, const FrameValue& params, std::string& outErr);
 
 bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32& outIdx);
 

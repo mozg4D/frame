@@ -8040,14 +8040,15 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::CreateLight:       statusBanner = editor::createLight(scene).message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::CreateTarget:      statusBanner = editor::createTarget(scene).message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::CreateCamera: {
-            // Place new Camera at current main Perspective pose (+X forward, +Y up, +Z = -right)!
+            // Place new Camera at current main Perspective pose (+X forward, +Y up, +Z = -right) in Float64!
             const ViewportCamera& p0 = panes[0].cam;
-            const Vec3f rF = p0.right(), uF = p0.up(), fF = p0.forward();
+            Vec3d rD{}, uD{}, fD{};
+            p0.basisFloat64(rD, uD, fD);
             const Vec3d pos = p0.positionWorld();
             Mat4d camPose = Mat4d::identity();
-            camPose.m[0] = fF.x;  camPose.m[1] = fF.y;  camPose.m[2] = fF.z;
-            camPose.m[4] = uF.x;  camPose.m[5] = uF.y;  camPose.m[6] = uF.z;
-            camPose.m[8] = -rF.x; camPose.m[9] = -rF.y; camPose.m[10] = -rF.z;
+            camPose.m[0] = fD.x;  camPose.m[1] = fD.y;  camPose.m[2] = fD.z;
+            camPose.m[4] = uD.x;  camPose.m[5] = uD.y;  camPose.m[6] = uD.z;
+            camPose.m[8] = -rD.x; camPose.m[9] = -rD.y; camPose.m[10] = -rD.z;
             camPose.m[12] = pos.x; camPose.m[13] = pos.y; camPose.m[14] = pos.z;
             statusBanner = editor::createCamera(scene, camPose).message;
             editorUi.scrollToSelected(scene);

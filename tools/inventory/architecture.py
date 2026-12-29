@@ -22,6 +22,7 @@ DECISIONS = {
     'portable object property edits': 'propertyEdits',
     'portable Solo state and effective visibility': 'soloState',
     'portable delete planning and focus recovery': 'deletePlan',
+    'portable creation catalog, parameter validation, placement and input admission': 'creationEdit',
     'portable rescale': 'rescale',
     'portable numeric scrub': 'numericScrub',
     'portable numeric expression': 'numericExpression',
@@ -140,6 +141,12 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4i', 'native/src/editor/frame_ai_values.cpp', 'bool validateCanonicalParams(', 'Desktop-only canonical parameter validator duplicating fields and domain rules'),
+    ('U4i', 'native/src/editor/frame_ai_values.cpp', 'static const fields::NativeParamSpec* sceneParam(', 'Desktop-only scene parameter key alias table'),
+    ('U4i', 'native/src/editor/frame_ai_tools.cpp', 'bool validateTubeParams(', 'Desktop-only Tube diameter invariant validator'),
+    ('U4i', 'native/src/editor/frame_ai_tools.cpp', 'auto validateHardwareParams =', 'Desktop-only hardware family/size/length validator lambda'),
+    ('U4i', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_infinite_light_v1(', 'Single-purpose infinite light WASM export superseded by planCreationPlacement'),
+    ('U4i', WEB, "if (type === 'cloner') n.params.type = 'matrix';", 'Ad-hoc JS creation default override for Cloner/Sweep/Render'),
     ('U4h', WEB, 'let frameSoloIds=null;', 'Pre-expanded JS Solo node-ID snapshot set'),
     ('U4h', WEB, 'frameSoloIds=new Set(nodes.filter((_,i)=>mask[i]&8).map(n=>n.id));', 'Static descendant snapshot on Solo enable'),
     ('U4h', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_visibility_v1(', 'Legacy visibility-only WASM export without SoloState'),
