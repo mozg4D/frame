@@ -86,6 +86,17 @@ void SceneStore::replayGroupPivots(std::span<const Guid128> frozen, bool inverse
     }
 }
 
+void SceneStore::replayFrozenPivots(std::span<const editor::transform::FrozenPivot> frozen, bool inverse) {
+    if (inverse && !frozen.empty()) frozenGroupRoot_ = EntityId::invalid();
+    for (const auto& fp : frozen) {
+        const auto target = findByGuid(fp.owner);
+        if (!target.isValid()) continue;
+        const auto slot = toDense(target);
+        // Soft conditional replay: never overwrite an independent edit to the actual pivot.
+        if (kinds_[slot] == EntityKind::Group && localPivots_[slot] == fp.frame) explicitPivots_[slot] = !inverse;
+    }
+}
+
 bool SceneStore::setObjectPositionMm(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo) {
     if (!isAlive(id)) return false;
     const u32 slot = toDense(id);
@@ -104,6 +115,7 @@ bool SceneStore::setObjectPositionMm(EntityId id, u32 axis, f64 value, bool obje
     if (!editor::packLocal(local, packed)) return false;
     const auto after = before.updatedMm(packed);
     setLocalTransform(id, after);
+    livePoseOverridden_.erase(guids_[slot]);
     if (recordUndo) {
         HistoryEntry history{};
         history.label = "Position";
@@ -115,29 +127,65 @@ bool SceneStore::setObjectPositionMm(EntityId id, u32 axis, f64 value, bool obje
     return true;
 }
 
+bool SceneStore::appendTransformBatch(HistoryEntry& history, const TransformDeltaEntry& entry, bool freezePivots) {
+    using namespace editor::transform;
+    if (entry.items.empty()) return false;
+    std::vector<TransformRequest> reqs;
+    reqs.reserve(entry.items.size());
+    for (const auto& item : entry.items) {
+        if (!item.finite()) return false;
+        Guid128 g = item.guid;
+        if (!g.isValid() && isAlive(item.id)) g = guids_[handles_.toDense(item.id)];
+        if (!g.isValid()) return false;
+        TransformRequest r{};
+        r.owner = g;
+        if (item.affectsPivot) {
+            r.mask               = Pivot;
+            r.beforePivotPresent = true;
+            r.afterPivotPresent  = true;
+            r.beforePivot        = item.beforePivot;
+            r.afterPivot         = item.afterPivot;
+        } else {
+            r.mask        = Local;
+            r.beforeLocal = item.beforeLocal;
+            r.afterLocal  = item.afterLocal;
+        }
+        reqs.push_back(r);
+    }
+
+    TransformBatch planned;
+    if (planTransformBatch(reqs, {}, planned) != BatchPlanStatus::Ok) return false;
+    if (planned.empty()) return false;
+
+    std::vector<Guid128> frozenGuids = entry.frozenGroupPivots;
+    if (freezePivots) {
+        for (const auto& edit : planned.edits) {
+            if ((edit.mask & Local) && !(edit.mask & Pivot)) {
+                const EntityId id = findByGuid(edit.owner);
+                if (id.isValid()) freezeGroupPivots(id, frozenGuids);
+            }
+        }
+    }
+    if (!frozenGuids.empty()) {
+        std::vector<FrozenPivot> frozen;
+        frozen.reserve(frozenGuids.size());
+        for (const auto& fg : frozenGuids) {
+            if (fg.isValid()) frozen.push_back(FrozenPivot{fg, false, SceneFrame{}});
+        }
+        if (planTransformBatch(reqs, frozen, planned) != BatchPlanStatus::Ok || planned.empty()) return false;
+    }
+    for (const auto& edit : planned.edits) {
+        if (edit.mask & Local) livePoseOverridden_.erase(edit.owner);
+    }
+    history.ops.emplace_back(std::move(planned));
+    return true;
+}
+
 void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
     if (entry.items.empty()) return;
-    // A gesture commits directly from the UI. Reject the entire delta if any frame is invalid.
-    for (const auto& item : entry.items) {
-        if (!item.finite()) return;
-    }
-    // No-op guard (AGENTS.md:23): unchanged gestures must never create Undo or clear Redo!
-    entry.items.erase(std::remove_if(entry.items.begin(), entry.items.end(), [](const TransformDeltaEntry::Item& it) {
-        return it.affectsPivot ? it.beforePivot == it.afterPivot
-                               : it.beforeLocal == it.afterLocal;
-    }), entry.items.end());
-    if (entry.items.empty()) return;
-    // Stamp stable GUIDs so Undo/Redo stays valid even across create/delete cycles!
-    for (auto& item : entry.items) {
-        if (!item.guid.isValid() && isAlive(item.id)) {
-            item.guid = guids_[handles_.toDense(item.id)];
-        }
-        if (!item.affectsPivot && item.guid.isValid())
-            freezeGroupPivots(findByGuid(item.guid), entry.frozenGroupPivots);
-    }
     HistoryEntry h{};
     h.label = entry.items[0].affectsPivot ? "Pivot" : "Transform";
-    h.ops.push_back(std::move(entry));
+    if (!appendTransformBatch(h, entry, true)) return;
     commitHistory(std::move(h));
 }
 
@@ -645,6 +693,61 @@ class ReplayProjection {
         }
         return true;
     }
+    struct ProjectedTransform {
+        SceneFrame local{};
+        SceneFrame pivot{};
+    };
+    std::optional<std::unordered_map<Guid128, ProjectedTransform, Guid128Hash>> transforms;
+    void projectTransform(Guid128 owner, const SceneFrame& local, const SceneFrame& pivot) {
+        if (transforms) transforms->insert_or_assign(owner, ProjectedTransform{local, pivot});
+    }
+    void projectLocal(Guid128 owner, const SceneFrame& local) {
+        if (!transforms) return;
+        auto it = transforms->find(owner);
+        if (it != transforms->end()) {
+            it->second.local = local;
+        } else {
+            const auto id = scene.findByGuid(owner);
+            const SceneFrame piv = id.isValid() ? scene.pivotFrames()[scene.toDense(id)] : SceneFrame{};
+            transforms->emplace(owner, ProjectedTransform{local, piv});
+        }
+    }
+    bool transformBatch(const editor::transform::TransformBatch& batch, bool undo) {
+        using namespace editor::transform;
+        if (batch.edits.empty()) return false;
+        for (const auto& edit : batch.edits) {
+            if (!link(edit.owner)) return false;
+            TransformTarget target{};
+            if (transforms) {
+                auto it = transforms->find(edit.owner);
+                if (it == transforms->end()) {
+                    const auto id = scene.findByGuid(edit.owner);
+                    if (!id.isValid()) return false;
+                    const u32 sl = scene.toDense(id);
+                    it = transforms->emplace(edit.owner, ProjectedTransform{scene.localFrames()[sl], scene.pivotFrames()[sl]}).first;
+                }
+                const u32 liveFlags = (scene.isCameraNavigated(edit.owner) ||
+                                       scene.animation().entityTrackFingerprint(edit.owner) != 0u ||
+                                       scene.isLivePoseOverridden(edit.owner))
+                                      ? AllowLocalDrift : 0u;
+                const TransformState cur{liveFlags, true, false, it->second.local, it->second.pivot, {1,0,0,0,1,0,0,0,1,0,0,0}};
+                if (!resolveTransformEdit(edit, cur, undo, target)) return false;
+                if (target.mask & Local) it->second.local = target.local;
+                if (target.mask & Pivot) it->second.pivot = target.pivot;
+            } else {
+                const auto id = scene.findByGuid(edit.owner);
+                if (!id.isValid()) return false;
+                const u32 sl = scene.toDense(id);
+                const u32 liveFlags = (scene.isCameraNavigated(edit.owner) ||
+                                       scene.animation().entityTrackFingerprint(edit.owner) != 0u ||
+                                       scene.isLivePoseOverridden(edit.owner))
+                                      ? AllowLocalDrift : 0u;
+                const TransformState cur{liveFlags, true, false, scene.localFrames()[sl], scene.pivotFrames()[sl], {1,0,0,0,1,0,0,0,1,0,0,0}};
+                if (!resolveTransformEdit(edit, cur, undo, target)) return false;
+            }
+        }
+        return true;
+    }
     void projectSource(Guid128 owner, const InstanceParams& p) {
         if (sources) (*sources)[owner] = p.externalFile.empty() ? Link{p.sourceGuid} : Link{};
     }
@@ -702,6 +805,8 @@ class ReplayProjection {
         if (restore && snap.hasInstance) projectSource(snap.guid, snap.instanceParams);
         if (restore) projectProperty(snap.guid, snap.flags, snap.name);
         else if (props) props->erase(snap.guid);
+        if (restore) projectTransform(snap.guid, snap.local, snap.pivot);
+        else if (transforms) transforms->erase(snap.guid);
         const bool isGroup = snap.kind == EntityKind::Group;
         if (isGroup && !restore && !group(snap.guid)) return false;
         if (snap.groupPayload) {
@@ -746,6 +851,9 @@ public:
         if (ops.size() > 1 && std::any_of(ops.begin(), ops.end(), [](const HistoryOp& op) {
             return std::holds_alternative<editor::property::PropertyBatch>(op);
         })) props.emplace();
+        if (ops.size() > 1 && std::any_of(ops.begin(), ops.end(), [](const HistoryOp& op) {
+            return std::holds_alternative<editor::transform::TransformBatch>(op);
+        })) transforms.emplace();
     }
 
     bool accept(const HistoryOp& op, bool undo) {
@@ -773,21 +881,31 @@ public:
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
                 if (!lifetime(item.snap, undo)) return false;
-                for (auto child : item.detachedChildren)
+                for (size_t ci = 0; ci < item.detachedChildren.size(); ++ci) {
+                    const auto child = item.detachedChildren[ci];
                     if (!move(child, undo ? item.snap.guid : Guid128{})) return false;
+                    if (undo && ci < item.detachedChildLocals.size()) projectLocal(child, item.detachedChildLocals[ci]);
+                }
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
                 for (const auto& rec : item.records) {
                     if (!lifetime(rec.guid, {}, undo)) return false;
-                    if (undo) projectProperty(rec.guid, rec.flags, "");
-                    else if (props) props->erase(rec.guid);
+                    if (undo) {
+                        projectProperty(rec.guid, rec.flags, "");
+                        projectTransform(rec.guid, rec.local, SceneFrame{});
+                    } else {
+                        if (props) props->erase(rec.guid);
+                        if (transforms) transforms->erase(rec.guid);
+                    }
                 }
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
                 const auto current = link(item.edit.owner);
                 const auto* next = current ? editor::parentTarget(item.edit, *current, undo) : nullptr;
-                return next && (!item.selection || selection(*item.selection, true)) &&
-                       move(item.edit.owner, next->parent);
+                if (!next || (item.selection && !selection(*item.selection, true)) ||
+                    !move(item.edit.owner, next->parent)) return false;
+                projectLocal(item.edit.owner, next->local);
+                return true;
             } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
                 if (!selection(item.selection, true)) return false;
                 if (item.expandedOwner.isValid() && !link(item.expandedOwner)) return false;
@@ -796,14 +914,17 @@ public:
                     if (!link(p.owner) || (p.neighbor.isValid() && !link(p.neighbor))) return false;
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryPositionOp>) {
-                return link(item.owner) && editor::validPosition(undo ? item.change.before : item.change.after);
-            } else if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
-                for (const auto& delta : item.items) {
-                    if (delta.guid.isValid()) {
-                        if (!link(delta.guid)) return false;
-                    } else if (!scene.isAlive(delta.id) || !link(scene.guids()[scene.toDense(delta.id)])) return false;
+                if (!link(item.owner) || !editor::validPosition(undo ? item.change.before : item.change.after)) return false;
+                if (transforms) {
+                    SceneFrame cur{};
+                    if (auto it = transforms->find(item.owner); it != transforms->end()) cur = it->second.local;
+                    else if (const auto id = scene.findByGuid(item.owner); id.isValid()) cur = scene.localFrames()[scene.toDense(id)];
+                    if (!item.apply(cur, undo)) return false;
+                    projectLocal(item.owner, cur);
                 }
                 return true;
+            } else if constexpr (std::is_same_v<T, editor::transform::TransformBatch>) {
+                return transformBatch(item, undo);
             } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
                 if (const auto* p = std::get_if<MetaBeforeAfter<InstanceParams>>(&item.payload))
                     projectSource(item.entityGuid, undo ? p->before : p->after);
@@ -957,15 +1078,33 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
     bool ok = true;
     std::visit([&](auto& item) {
         using T = std::decay_t<decltype(item)>;
-        if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
-            for (const auto& ti : item.items) {
-                const auto target = ti.guid.isValid() ? findByGuid(ti.guid) :
-                                    isAlive(ti.id) ? ti.id : EntityId::invalid();
-                if (!target.isValid()) { ok = false; continue; }
-                if (ti.affectsPivot) setLocalPivot(target, isUndo ? ti.beforePivot : ti.afterPivot);
-                else                 setLocalTransform(target, isUndo ? ti.beforeLocal : ti.afterLocal);
+        if constexpr (std::is_same_v<T, editor::transform::TransformBatch>) {
+            using namespace editor::transform;
+            std::vector<std::pair<EntityId, TransformTarget>> resolved;
+            resolved.reserve(item.edits.size());
+            for (const auto& edit : item.edits) {
+                const auto targetId = findByGuid(edit.owner);
+                if (!targetId.isValid()) { ok = false; break; }
+                const u32 sl = handles_.toDense(targetId);
+                const u32 liveFlags = (isCameraNavigated(edit.owner) ||
+                                       animation_.entityTrackFingerprint(edit.owner) != 0u ||
+                                       isLivePoseOverridden(edit.owner))
+                                      ? AllowLocalDrift : 0u;
+                const TransformState cur{liveFlags, true, false, localTransforms_[sl], localPivots_[sl], {1,0,0,0,1,0,0,0,1,0,0,0}};
+                TransformTarget tgt{};
+                if (!resolveTransformEdit(edit, cur, isUndo, tgt)) { ok = false; break; }
+                resolved.emplace_back(targetId, tgt);
             }
-            if (ok) replayGroupPivots(item.frozenGroupPivots, isUndo);
+            if (ok) {
+                for (const auto& [targetId, tgt] : resolved) {
+                    if (tgt.mask & Pivot) setLocalPivot(targetId, tgt.pivot);
+                    if (tgt.mask & Local) {
+                        setLocalTransform(targetId, tgt.local);
+                        livePoseOverridden_.erase(tgt.owner);
+                    }
+                }
+                replayFrozenPivots(item.frozenPivots, isUndo);
+            }
         } else if constexpr (std::is_same_v<T, HistoryEntityCreateOp>) {
             // replayHistory batches entity removals for the whole transaction.
             if (isUndo) { ok = false; return; }
@@ -1272,29 +1411,23 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
             if (!cid.isValid() || !isAlive(cid)) continue;
             // Collect camera and its transform-inheriting ancestor chain (Cloner children ignore Cloner transform).
             std::vector<Guid128> chainGuids;
-            std::vector<EntityId> chainIds;
             chainGuids.push_back(cg);
-            chainIds.push_back(cid);
             u32 curSlot = handles_.toDense(cid);
             for (u32 depth = 0; curSlot != kInvalidU32 && depth < count(); ++depth) {
                 const u32 pSlot = parentSlots_[curSlot];
                 if (pSlot == kInvalidU32 || kinds_[pSlot] == EntityKind::Cloner) break;
                 chainGuids.push_back(guids_[pSlot]);
-                chainIds.push_back(entityIds_[pSlot]);
                 curSlot = pSlot;
             }
             const auto inChainGuid = [&](Guid128 g) {
                 return std::find(chainGuids.begin(), chainGuids.end(), g) != chainGuids.end();
             };
-            const auto inChainId = [&](EntityId id) {
-                return std::find(chainIds.begin(), chainIds.end(), id) != chainIds.end();
-            };
             // Only preserve if this history entry is NOT an explicit authored transform on this camera or its ancestors.
             bool explicitCameraTransform = false;
             for (const auto& op : entry.ops) {
-                if (const auto* td = std::get_if<TransformDeltaEntry>(&op)) {
-                    for (const auto& it : td->items) {
-                        if (inChainGuid(it.guid) || inChainId(it.id)) { explicitCameraTransform = true; break; }
+                if (const auto* tb = std::get_if<editor::transform::TransformBatch>(&op)) {
+                    for (const auto& ed : tb->edits) {
+                        if ((ed.mask & editor::transform::Local) && inChainGuid(ed.owner)) { explicitCameraTransform = true; break; }
                     }
                 } else if (const auto* po = std::get_if<HistoryPositionOp>(&op)) {
                     if (inChainGuid(po->owner)) explicitCameraTransform = true;
@@ -1451,10 +1584,9 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
             manualAnimOverrideRev_[g] = animation_.entityTrackFingerprint(g);
         };
         for (const auto& op : entry.ops) {
-            if (const auto* td = std::get_if<TransformDeltaEntry>(&op)) {
-                for (const auto& it : td->items) {
-                    if (it.guid.isValid()) noteTransformReplay(it.guid);
-                    else if (isAlive(it.id)) noteTransformReplay(guids_[handles_.toDense(it.id)]);
+            if (const auto* tb = std::get_if<editor::transform::TransformBatch>(&op)) {
+                for (const auto& ed : tb->edits) {
+                    if ((ed.mask & editor::transform::Local) && ed.owner.isValid()) noteTransformReplay(ed.owner);
                 }
             } else if (const auto* po = std::get_if<HistoryPositionOp>(&op)) {
                 if (po->owner.isValid()) noteTransformReplay(po->owner);

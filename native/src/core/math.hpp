@@ -156,9 +156,13 @@ struct Mat4d {
         return r;
     }
 
-    static Mat4d trs(Vec3d t, Vec3d eulerXYZ, Vec3d s) {
+    static Mat4d fromEulerXYZ(Vec3d eulerXYZ) {
         // Canonical Frame Euler order Rx * Ry * Rz matching PWA FM.fromEuler and ClonerPlacements (B-12).
-        Mat4d r = mul(mul(rotationX(eulerXYZ.x), rotationY(eulerXYZ.y)), rotationZ(eulerXYZ.z));
+        return mul(mul(rotationX(eulerXYZ.x), rotationY(eulerXYZ.y)), rotationZ(eulerXYZ.z));
+    }
+
+    static Mat4d trs(Vec3d t, Vec3d eulerXYZ, Vec3d s) {
+        Mat4d r = fromEulerXYZ(eulerXYZ);
         // Scale columns
         r.m[0] *= s.x; r.m[1] *= s.x; r.m[2]  *= s.x;
         r.m[4] *= s.y; r.m[5] *= s.y; r.m[6]  *= s.y;
@@ -384,6 +388,12 @@ struct Mat4d {
                 nc = c * factor;
             } else if (std::abs(sProj) <= sLen * 1e-13) {
                 nc = c;
+            } else if (maxC > 1e150 || maxC < 1e-150) {
+                if (maxC < 1e-150 && std::abs(factor) > 1e150) {
+                    nc = sPerp * maxC + u * ((factor * maxC) * sProj);
+                } else {
+                    nc = (sPerp + u * (factor * sProj)) * maxC;
+                }
             } else {
                 const f64 proj = dot(c, u);
                 const Vec3d perp = c - u * proj;
@@ -417,7 +427,7 @@ struct Mat4d {
     }
 
     // Higham iterative Float64 polar decomposition of upper-left 3x3 -> pure right-handed orthonormal rotation Q
-    // (Frame contract: scale-normalized Frobenius-scaled iteration converging even at extreme aspect ratios!)
+    // (Frame contract: balanced 3x3 inversion + overflow-safe Frobenius gain without arbitrary det cutoffs!)
     static Mat4d polarDecomposeBasis(const Mat4d& a) {
         f64 q[9] = {
             a.m[0], a.m[1], a.m[2],
@@ -432,20 +442,16 @@ struct Mat4d {
             const f64 invMax = 1.0 / maxAbs;
             for (f64& v : q) v *= invMax;
 
-            const Vec3d k0{q[0], q[1], q[2]};
-            const Vec3d k1{q[3], q[4], q[5]};
-            const Vec3d k2{q[6], q[7], q[8]};
-            const Vec3d adj0 = cross(k1, k2);
-            const Vec3d adj1 = cross(k2, k0);
-            const Vec3d adj2 = cross(k0, k1);
-            const f64 det = dot(k0, adj0);
-            if (!std::isfinite(det) || std::abs(det) < 1e-100) break;
-            const f64 invDet = 1.0 / det;
-            if (!std::isfinite(invDet)) break;
+            Mat4d qm{};
+            qm.m[0] = q[0]; qm.m[1] = q[1]; qm.m[2]  = q[2];
+            qm.m[4] = q[3]; qm.m[5] = q[4]; qm.m[6]  = q[5];
+            qm.m[8] = q[6]; qm.m[9] = q[7]; qm.m[10] = q[8];
+            Mat4d invQ{};
+            if (!tryInverseAffine(qm, invQ)) break;
             const f64 invT[9] = {
-                adj0.x * invDet, adj0.y * invDet, adj0.z * invDet,
-                adj1.x * invDet, adj1.y * invDet, adj1.z * invDet,
-                adj2.x * invDet, adj2.y * invDet, adj2.z * invDet
+                invQ.m[0], invQ.m[4], invQ.m[8],
+                invQ.m[1], invQ.m[5], invQ.m[9],
+                invQ.m[2], invQ.m[6], invQ.m[10]
             };
             f64 maxI = 0.0;
             for (f64 v : invT) maxI = std::max(maxI, std::abs(v));
@@ -458,13 +464,15 @@ struct Mat4d {
                 normIScaled2 += s * s;
             }
             const f64 normQ = std::sqrt(normQ2);
-            const f64 normI = maxI * std::sqrt(normIScaled2);
-            if (!(normQ > 0.0) || !(normI > 0.0) || !std::isfinite(normI)) break;
-            const f64 gain = std::sqrt(normI / normQ);
-            const f64 invGain = std::sqrt(normQ / normI);
-            if (!(gain > 0.0) || !std::isfinite(gain) || !std::isfinite(invGain)) break;
+            const f64 normIScaled = std::sqrt(normIScaled2);
+            if (!(normQ > 0.0) || !(normIScaled > 0.0)) break;
+            const f64 sqrtMaxI = std::sqrt(maxI);
+            const f64 sqrtRatio = std::sqrt(normIScaled / normQ);
+            const f64 gain = sqrtMaxI * sqrtRatio;
+            const f64 scaledInvGain = sqrtMaxI / sqrtRatio;
+            if (!(gain > 0.0) || !std::isfinite(gain) || !std::isfinite(scaledInvGain)) break;
             for (int i = 0; i < 9; ++i) {
-                q[i] = 0.5 * (gain * q[i] + invT[i] * invGain);
+                q[i] = 0.5 * (gain * q[i] + (invT[i] * invMaxI) * scaledInvGain);
             }
             err = 0.0;
             for (int i = 0; i < 3; ++i) {
@@ -489,6 +497,15 @@ struct Mat4d {
         return out;
     }
 
+    // Translation-preserving polar-decomposed rigid frame (matching PWA FM.rigid).
+    static Mat4d rigidFrame(const Mat4d& a) {
+        Mat4d out = polarDecomposeBasis(a);
+        out.m[12] = a.m[12];
+        out.m[13] = a.m[13];
+        out.m[14] = a.m[14];
+        return out;
+    }
+
     // Extracts XYZ Euler angles (radians) from polar-decomposed orthonormal rotation matching Mat4d::trs (Rx * Ry * Rz, B-12)
     static Vec3d extractEulerXYZ(const Mat4d& a) {
         const Mat4d r = polarDecomposeBasis(a);
@@ -505,7 +522,8 @@ struct Mat4d {
             rx = std::atan2(r.m[6], r.m[5]);
             rz = 0.0;
         }
-        return {rx, ry, rz};
+        const auto clean = [](f64 v) { return std::abs(v) < 1e-12 ? 0.0 : v; };
+        return {clean(rx), clean(ry), clean(rz)};
     }
 };
 

@@ -791,15 +791,17 @@ function affineChecks() {
   });
   check('Parent plus child selection applies world delta once and retains descendant shear', () => {
     const f = pivotFixture(), root = affine(true), child = affine();
-    f.add('parent', 'group', null, root); f.add('child', 'mesh', 'parent', child, [[0, 0, 0], [1, 2, 3]]);
-    f.context.objectSelection = ['parent', 'child'];
-    assert.deepEqual(Array.from(f.api.selectedRoots()), ['parent']);
-    const before = f.api.objectTransformSnapshot(['parent']), delta = FM.mul(FM.translation([5, 7, 9]), FM.rotation([1, 2, 3], .37));
-    f.api.applyObjectDelta(delta, before, ['parent'], false);
-    near(f.api.objectWorld('parent'), FM.mul(delta, root));
-    near(f.api.objectWorld('child'), FM.mul(delta, FM.mul(root, child)));
-    assert.deepEqual(Array.from(f.api.objectLocal('child')), Array.from(child));
+    const P = '1'.repeat(32), C = '2'.repeat(32);
+    f.add(P, 'group', null, root); f.add(C, 'mesh', P, child, [[0, 0, 0], [1, 2, 3]]);
+    f.context.objectSelection = [P, C];
+    assert.deepEqual(Array.from(f.api.selectedRoots()), [P]);
+    const before = f.api.objectTransformSnapshot([P]), delta = FM.mul(FM.translation([5, 7, 9]), FM.rotation([1, 2, 3], .37));
+    f.api.applyObjectDelta(delta, before, [P], false);
+    near(f.api.objectWorld(P), FM.mul(delta, root));
+    near(f.api.objectWorld(C), FM.mul(delta, FM.mul(root, child)));
+    assert.deepEqual(Array.from(f.api.objectLocal(C)), Array.from(child));
     assert.equal(f.api.commitFrames(before), true); assert.equal(f.context.metaUndo.length, 1);
+    assert.ok(f.context.metaUndo[0].transformBatch instanceof Uint8Array);
     assert.deepEqual(Array.from(f.context.metaRedo), []);
   });
   check('Pivot editing moves neither world frame nor mesh bounds, and cancel restores absence of pivot', () => {
@@ -1073,13 +1075,12 @@ function historyChecks() {
     assert.deepEqual(released, ['B']);
     assert.equal(e.undoBytes, 0, 'Idempotent retirement does not underflow accounting');
   });
-  bug('W3C-H3', 'RAM admission must charge retained before/after affine history arrays', () => {
+  bug('W3C-H3', 'RAM admission must charge retained affine TransformBatch history payloads', () => {
     const e = uiFixture(), owner = e.object(1, 0);
     run(e, take('    const FM=', '\n    const CAMERA_RELATIVE_WGSL=') +
-      line('    function snapshotFrames(') + line('    function frameSnapshotsEqual(') +
-      line('    function commitFrames('));
+      line('    function snapshotFrames(') + line('    function commitFrames('));
     const FM = run(e, 'FM');
-    Object.assign(e, {poseRecordCache: null, cameraNavigationRevisions: new Map(),
+    Object.assign(e, {poseRecordCache: null, cameraNavigationRevisions: new Map(), liveBatchOverridden: new Set(),
       componentPivot: null, displayUnitIndex: 2, rescaleUnitIndex: 2, notifyTransformUI: no, notifyProgramTransform: no,
       poseObjects: () => [{hash: owner.nativeHash, parent: null}],
       objectWorld: hash => FM.unpack(e.nativeValue(hash, 'matrix'))});
@@ -1089,11 +1090,11 @@ function historyChecks() {
     e.scene.records.get(address).value[9] = 4;
     assert.equal(e.commitFrames(before), true);
     const action = e.metaUndo[0];
-    const typedBytes = [action.before, action.after].reduce((total, snapshot) =>
-      total + [...snapshot.worlds.values()].reduce((n, a) => n + a.byteLength, 0) +
-      [...snapshot.records.values()].reduce((n, row) => n +
-        ['matrix', 'pivot', 'projection'].reduce((m, key) => m + (row[key]?.byteLength || 0), 0), 0), 0);
-    assert.equal(typedBytes, 448, 'Real snapshots retain two matrices and two world arrays');
+    assert.ok(action.transformBatch instanceof Uint8Array && action.transformBatch.byteLength > 0,
+      'Transform commits store immutable compact FTB\\x01 binary batches instead of whole-scene snapshots');
+    assert.equal(action.before, undefined);
+    assert.equal(action.after, undefined);
+    const typedBytes = action.transformBatch.byteLength;
     assert.ok(e.reserveUIUndo(0) <= budget - typedBytes,
       'W3C-H3: retained affine metadata consumes RAM but admission still offers the entire budget');
   });

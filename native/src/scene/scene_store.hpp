@@ -8,6 +8,7 @@
 #include "editor/history_journal.hpp"
 #include "editor/parent_edit.hpp"
 #include "editor/property_edit.hpp"
+#include "editor/transform_edit.hpp"
 #include "scene/cloner.hpp"
 #include "scene/lighting.hpp"
 #include "scene/scene_frame.hpp"
@@ -719,7 +720,7 @@ struct HistoryBatchDeleteOp {
 };
 
 using HistoryOp = std::variant<
-    TransformDeltaEntry,
+    editor::transform::TransformBatch,
     HistoryEntityCreateOp,
     HistoryEntityDeleteOp,
     HistoryBatchDeleteOp,
@@ -869,6 +870,8 @@ public:
         std::optional<std::string_view> name;
         std::optional<bool> visible, enabled;
     };
+    editor::property::PlanStatus propertyPlan(std::span<const PropertyUpdate> changes,
+                                              editor::property::PropertyBatch& out) const;
     bool applyProperties(std::span<const PropertyUpdate> changes, HistoryEntry& history);
     bool setNameWithUndo(EntityId id, std::string name);
     bool setVisibleWithUndo(EntityId id, bool visible);
@@ -1120,6 +1123,17 @@ public:
         const u32 s = handles_.toDense(camId);
         if (kinds_[s] != EntityKind::Camera) return;
         ++cameraNavRevisions_[guids_[s]];
+    }
+
+    bool isCameraNavigated(Guid128 guid) const {
+        auto it = cameraNavRevisions_.find(guid);
+        return it != cameraNavRevisions_.end() && it->second > 0u;
+    }
+    void markLivePoseOverridden(Guid128 guid) {
+        if (guid.isValid()) livePoseOverridden_.insert(guid);
+    }
+    bool isLivePoseOverridden(Guid128 guid) const {
+        return livePoseOverridden_.contains(guid);
     }
 
     // Procedural CAD Generator & Tag evaluation -> zero cost when absent!
@@ -1377,6 +1391,7 @@ public:
     Mat4d objectFrameMm(u32 slot, bool objectSpace) const;
     bool setObjectPositionMm(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo);
     void commitTransformDelta(TransformDeltaEntry&& entry);
+    bool appendTransformBatch(HistoryEntry& history, const TransformDeltaEntry& entry, bool freezePivots = false);
     struct AttributeEdit {
         std::string name;
         HistoryEntityMetaOp params;
@@ -1586,8 +1601,6 @@ private:
     std::vector<editor::VisibilityRow> displayRows() const;
     u32 localVisibility(u32 slot) const;
     u32 effectiveVisibility(u32 slot) const;
-    editor::property::PlanStatus propertyPlan(std::span<const PropertyUpdate> changes,
-                                              editor::property::PropertyBatch& out) const;
     void publishEnabled(u32 slot, bool enabled);
     void markVisibilityDirty(u32 slot);
     void markDirtySlot(u32 denseSlot);
@@ -1603,6 +1616,7 @@ private:
     bool exchangeRows(HistoryRowsOp& saved, bool inverse, bool unchanged);
     void freezeGroupPivots(EntityId owner, std::vector<Guid128>& frozen);
     void replayGroupPivots(std::span<const Guid128> frozen, bool inverse);
+    void replayFrozenPivots(std::span<const editor::transform::FrozenPivot> frozen, bool inverse);
     bool transferHistory(bool isUndo);
     bool replayHistory(HistoryEntry& entry, editor::ReplayOrder replay);
     bool applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged);
@@ -1863,6 +1877,7 @@ private:
     };
     mutable CameraLock cameraLock_;
     std::unordered_map<Guid128, u64, Guid128Hash> cameraNavRevisions_;
+    std::unordered_set<Guid128, Guid128Hash>      livePoseOverridden_;
     std::unordered_map<Guid128, u64, Guid128Hash> manualAnimOverrideRev_;
     bool evaluatingAnimation_ = false;
 

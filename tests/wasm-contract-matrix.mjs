@@ -1920,6 +1920,120 @@ export async function wasmContractMatrix() {
     }
   });
 
+  await check('U4g portable transform math, coordPose, delta, liveBatch, autoPivot and FTB\\x01 history WASM ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    // 1. rigidFrame extreme anisotropic (1, 1e-200, 1e-200) & reflection sign fix.
+    const aniso = new Float64Array([1,0,0,0, 0,1e-200,0,0, 0,0,1e-200,0, 42.5,-7,3.25,1]);
+    const rf = core.rigidFrame(aniso);
+    assert.ok(Math.abs(rf[0] - 1) < 1e-12 && Math.abs(rf[5] - 1) < 1e-12 && Math.abs(rf[10] - 1) < 1e-12);
+    assert.deepEqual([...rf.slice(12, 15)], [42.5, -7, 3.25]);
+    const refl = new Float64Array([-1,0,0,0, 0,1,0,0, 0,0,1,0, 1,2,3,1]);
+    const rfRefl = core.rigidFrame(refl);
+    assert.ok(rfRefl[0] > 0.999999999999);
+
+    // 2. extractEulerXYZ / fromEulerXYZ & applyStretch extreme scale.
+    const rot = core.fromEulerXYZ([0.3, -0.4, 0.5]);
+    const eul = core.extractEulerXYZ(rot);
+    assert.ok(Math.abs(eul[0] - 0.3) < 1e-12 && Math.abs(eul[1] + 0.4) < 1e-12 && Math.abs(eul[2] - 0.5) < 1e-12);
+    assert.equal(api.exports.frame_wasm_euler_xyz_v1(2, 0,0,0, 0,0,0, 0,0,0), 0);
+    const tinyM = new Float64Array([1e-200,1e-200,0,0, 0,1e-200,0,0, 0,0,1e-200,0, 0,0,0,1]);
+    const stretched = core.applyStretch(tinyM, [1,0,0], 1e160, [0,0,0]);
+    assert.ok(Number.isFinite(stretched[0]) && Math.abs(stretched[0] - 1e-40) < 1e-50);
+    assert.equal(api.exports.frame_wasm_apply_stretch_v1(0, 0), 0);
+
+    // 3. roundoffTolerance & minScaleSize.
+    const tol = core.roundoffTolerance([1e-6, 0, 0]);
+    assert.ok(tol > 0 && tol < 1e-18);
+    assert.equal(core.roundoffTolerance([]), 0);
+    assert.ok(Number.isNaN(api.exports.frame_wasm_roundoff_tolerance_v1(0, 1)));
+    assert.equal(core.minScaleSize(10, 20), 20 * 2 ** -20);
+
+    // 4. coordPose cancellation-free at 2^54 mm + +-180 wrap no-op + Overflow vs BelowMinimumScale.
+    const farMm = 2 ** 54;
+    const rot180 = core.fromEulerXYZ([0, 0, Math.PI]);
+    rot180[12] = farMm;
+    const refFar = new Float64Array([1,0,0,0, 0,1,0,0, 0,0,1,0, farMm,0,0,1]);
+    const cp = core.coordPose({ explicitFrame: rot180, refWorld: refFar, worldSpace: false });
+    assert.equal(cp.status, 0);
+    assert.equal(cp.position[0], 0);
+    assert.equal(cp.basis[12], farMm);
+    const opp180 = cp.rotation[2] >= 0 ? -180 : 180;
+    const tdNoop = core.transformDelta({
+      selectionFrame: cp.selectionFrame, referenceFrame: cp.referenceFrame, basis: cp.basis,
+      position: cp.position, rotation: cp.rotation, currentSize: [10, 10, 10],
+      minScaleFloor: 1e-5, channel: 1, axis: 2, value: opp180, editPivot: false, strictSize: false
+    }, 0);
+    assert.equal(tdNoop.status, 1);
+    const tdOverflow = core.transformDelta({
+      selectionFrame: cp.selectionFrame, referenceFrame: cp.referenceFrame, basis: cp.basis,
+      position: cp.position, rotation: cp.rotation, currentSize: [1e-200, 10, 10],
+      sizeTarget: [1e200, 10, 10], minScaleFloor: 1e-300, editPivot: false, strictSize: true
+    }, 1);
+    assert.equal(tdOverflow.status, 4);
+
+    // 5. applyObjectDelta identity no-op, descendant overflow (C-135), nested kRootTarget rejection.
+    const id16 = new Float64Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+    const r0 = { txParent: 0xffffffff, isRoot: true, local: [1,0,0,0,1,0,0,0,1,10,0,0], pivot: [1,0,0,0,1,0,0,0,1,0,0,0], world: [1,0,0,0,1,0,0,0,1,10,0,0] };
+    const r1 = { txParent: 0, isRoot: false, local: [1,0,0,0,1,0,0,0,1,1e307,0,0], pivot: [1,0,0,0,1,0,0,0,1,0,0,0], world: [1,0,0,0,1,0,0,0,1,1e307,0,0] };
+    assert.equal(core.applyObjectDelta(id16, [r0, r1], {}).status, 1);
+    const bigScale = new Float64Array([1e5,0,0,0, 0,1e5,0,0, 0,0,1e5,0, 0,0,0,1]);
+    bigScale._stretch = { uniform: true, k: 1e5, pivot: [0,0,0] };
+    assert.equal(core.applyObjectDelta(bigScale, [r0, r1], { checkInvert: true }).status, 4);
+    const shift = new Float64Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 5,0,0,1]);
+    assert.equal(core.applyObjectDelta(shift, [r0, { ...r1, isRoot: true }], {}).status, 2);
+
+    // 6. planLiveBatch order-independence + scale-only preserves tiny angle without Euler loss.
+    const tinyAngle = core.fromEulerXYZ([0, 0, 5e-13]);
+    const lbNodes = () => [
+      { txParent: 0xffffffff, local: id16, world: id16 },
+      { txParent: 0, local: tinyAngle, world: tinyAngle }
+    ];
+    const itP = { nodeIndex: 0, position: [100, 0, 0] };
+    const itC = { nodeIndex: 1, scale: [2, 1, 1] };
+    const resA = core.planLiveBatch(lbNodes(), [itP, itC], true);
+    const resB = core.planLiveBatch(lbNodes(), [itC, itP], true);
+    assert.equal(resA.status, 0);
+    assert.equal(resB.status, 0);
+    assert.deepEqual([...resA.updated[1].local], [...resB.updated[1].local]);
+    assert.ok(Math.abs(resA.updated[1].local[1] - 1e-12) < 1e-18);
+
+    // 7. autoPivot at 2^54 mm and 1e200 mm.
+    const ap = core.autoPivot({
+      refOrigin: [farMm, 0, 0], boxMinRel: [0, 0, 0], boxMaxRel: [10, 20, 30], eyeWorld: [farMm - 100, -50, -50]
+    }, [{ world: refFar, pivot: id16 }]);
+    assert.equal(ap.status, 0);
+    assert.deepEqual([...ap.updated[0].pivot.slice(12, 15)], [10, 20, 30]);
+    const apHuge = core.autoPivot({
+      refOrigin: [0, 0, 0], boxMinRel: [0, 0, 0], boxMaxRel: [1e200, 0, 0], eyeWorld: [-1e200, 0, 0]
+    }, []);
+    assert.equal(apHuge.status, 0);
+    assert.equal(apHuge.bestWorld[0], 1e200);
+
+    // 8. planTransformBatch / replayTransformBatch ("FTB\x01") including frozenPivots + stale vs AllowLocalDrift.
+    const gA = 'a'.repeat(32), gB = 'b'.repeat(32);
+    const id12 = [1,0,0,0,1,0,0,0,1,0,0,0];
+    const moved12 = [1,0,0,0,1,0,0,0,1,12.5,-3,4];
+    const piv12 = [1,0,0,0,1,0,0,0,1,1,2,3];
+    const blob = core.planTransformBatch(
+      [{ owner: gA, mask: 1, beforeLocal: id12, afterLocal: moved12 }],
+      [{ owner: gB, frame: piv12 }]
+    );
+    assert.ok(blob instanceof Uint8Array && blob.byteLength > 16);
+    assert.equal(new DataView(blob.buffer, blob.byteOffset, blob.byteLength).getUint32(0, true), 0x01425446);
+    const undoW = core.replayTransformBatch(blob, () => ({ local: moved12, pivot: null, projection: null, allowLocalDrift: false }), true);
+    assert.equal(undoW.edits.length, 1);
+    assert.deepEqual([...undoW.edits[0].local], id12);
+    assert.equal(undoW.frozenPivots.length, 1);
+    assert.equal(undoW.frozenPivots[0].owner, gB);
+    assert.deepEqual([...undoW.frozenPivots[0].frame], piv12);
+    assert.throws(() => core.replayTransformBatch(blob, () => ({ local: [1,0,0,0,1,0,0,0,1,99,0,0], pivot: null, projection: null, allowLocalDrift: false }), true),
+      err => err?.code === 'HISTORY_CONFLICT');
+    const driftW = core.replayTransformBatch(blob, () => ({ local: [1,0,0,0,1,0,0,0,1,99,0,0], pivot: null, projection: null, allowLocalDrift: true }), true);
+    assert.deepEqual([...driftW.edits[0].local], id12);
+    const corrupt = blob.slice(); corrupt[0] ^= 0xff;
+    assert.throws(() => core.replayTransformBatch(corrupt, () => ({ local: moved12 }), true), err => err?.code === 'HISTORY_CONFLICT');
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

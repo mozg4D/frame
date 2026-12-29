@@ -618,12 +618,47 @@ def require_affine_inverse_links(pc, web, objects, functions, exports, refs):
     """Verify balanced Float64 affine inverse linkage across Desktop and WASM."""
     impl = 'frame::Mat4d::tryInverseAffine'
     abi = 'frame_wasm_inverse_affine_v1'
-    if ({'frame_ai_editing.cpp', 'position.cpp'} - objects
+    if ({'transform_edit.cpp', 'position.cpp'} - objects
             or impl not in pc or impl not in web
             or abi not in (functions & set(exports) & refs)):
         raise ValueError('Missing portable affine inverse link evidence')
     return dict(desktop=impl, implementation=impl, wasmExport=abi,
                 desktopStandalone=impl in pc, wasmStandalone=impl in web)
+
+
+def require_transform_edit_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 affine math, deltas, live batch, autoPivot and FTB\\x01 history across Desktop and WASM."""
+    impls = ('frame::editor::transform::computeCoordPose',
+             'frame::editor::transform::buildNumericDelta',
+             'frame::editor::transform::buildTransformApplyDelta',
+             'frame::editor::transform::planObjectDelta',
+             'frame::editor::transform::planLiveBatch',
+             'frame::editor::transform::planAutoPivot',
+             'frame::editor::transform::planTransformBatch',
+             'frame::editor::transform::resolveTransformEdit')
+    abis = ('frame_wasm_rigid_frame_v1',
+            'frame_wasm_euler_xyz_v1',
+            'frame_wasm_apply_stretch_v1',
+            'frame_wasm_roundoff_tolerance_v1',
+            'frame_wasm_min_scale_size_v1',
+            'frame_wasm_coord_pose_v1',
+            'frame_wasm_transform_delta_v1',
+            'frame_wasm_apply_object_delta_v1',
+            'frame_wasm_plan_live_batch_v1',
+            'frame_wasm_auto_pivot_v1',
+            'frame_wasm_transform_plan_v1',
+            'frame_wasm_transform_replay_v1')
+    needed_objs = {'transform_edit.cpp', 'frame_ai_editing.cpp', 'editor_ui_fields.cpp',
+                   'scene_hierarchy.cpp', 'scene_history.cpp'}
+    if (needed_objs - objects
+            or not set(impls) <= pc
+            or not set(abis) <= (functions & set(exports) & refs)):
+        raise ValueError('Missing portable transform edit link evidence')
+    return dict(desktop=impls[0], implementation=impls[0],
+                desktopOperations=list(impls), wasmExports=list(abis),
+                wasmPlanStandalone='frame::editor::transform::planTransformBatch' in web,
+                wasmReplayStandalone='frame::editor::transform::resolveTransformEdit' in web,
+                wasmLiveBatchStandalone='frame::editor::transform::planLiveBatch' in web)
 
 
 def require_property_links(pc, web, objects, functions, exports, refs):
@@ -1040,6 +1075,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    position=dict(desktop=position[0], positionStandalone=position[0] in pc,
                                  positionHelper=position_helper, writeStandalone=position[1] in pc, wasmExports=position_abi),
                    affineInverse=require_affine_inverse_links(pc, web, objects, functions, exports, refs),
+                   transformEdit=require_transform_edit_links(pc, web, objects, functions, exports, refs),
                    propertyEdits=require_property_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,

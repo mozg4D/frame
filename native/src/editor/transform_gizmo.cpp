@@ -557,7 +557,7 @@ bool TransformGizmo::computeFrame(const SceneStore& scene, Vec3d& outPivotWorld,
         }
     }
 
-    if (coordSpace_ == CoordSpace::Object || pivotEdit_) {
+    if (coordSpace_ == CoordSpace::Object) {
         outBasis = Mat4d::polarDecomposeBasis(primaryPivotWorld);
     } else {
         outBasis = Mat4d::identity();
@@ -1473,8 +1473,9 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
     startScaleFlat_ = {false, false, false};
     std::array<f64, 3> minDot{+1e30, +1e30, +1e30};
     std::array<f64, 3> maxDot{-1e30, -1e30, -1e30};
+    Vec3d worldMin{+1e300, +1e300, +1e300};
+    Vec3d worldMax{-1e300, -1e300, -1e300};
     f64 restMaxAbs = 0.0;
-    f64 worldMaxAbs = 0.0;
     bool anyGeometry = false;
     const Vec3d ax0 = basisAxis(startBasis_, 0);
     const Vec3d ax1 = basisAxis(startBasis_, 1);
@@ -1488,8 +1489,9 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
         minDot[0] = std::min(minDot[0], p0); maxDot[0] = std::max(maxDot[0], p0);
         minDot[1] = std::min(minDot[1], p1); maxDot[1] = std::max(maxDot[1], p1);
         minDot[2] = std::min(minDot[2], p2); maxDot[2] = std::max(maxDot[2], p2);
-        // Measure translation-invariant span relative to pivot (not distance from world origin, B-18).
-        worldMaxAbs = std::max({worldMaxAbs, std::abs(d.x), std::abs(d.y), std::abs(d.z)});
+        worldMin.x = std::min(worldMin.x, wp.x); worldMax.x = std::max(worldMax.x, wp.x);
+        worldMin.y = std::min(worldMin.y, wp.y); worldMax.y = std::max(worldMax.y, wp.y);
+        worldMin.z = std::min(worldMin.z, wp.z); worldMax.z = std::max(worldMax.z, wp.z);
         anyGeometry = true;
     };
     std::unordered_set<u32> selectedSubtreeRaws;
@@ -1582,7 +1584,10 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
             }
         }
     }
-    const f64 minSizeFloor = std::max({1e-20, restMaxAbs, worldMaxAbs}) * (1.0 / 1048576.0);
+    const f64 worldSpanMax = anyGeometry
+        ? std::max({0.0, worldMax.x - worldMin.x, worldMax.y - worldMin.y, worldMax.z - worldMin.z})
+        : 0.0;
+    const f64 minSizeFloor = editor::transform::minimumScaleSize(restMaxAbs, worldSpanMax);
     for (int i = 0; i < 3; ++i) {
         const f64 ext = anyGeometry ? std::max(0.0, maxDot[i] - minDot[i]) : 0.0;
         if (anyGeometry && ext < 1e-12) {
@@ -1596,7 +1601,7 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
             if (startScaleSpan_[i] < 1e-12) startScaleSpan_[i] = std::max(ext * 0.5, startWorldSize_);
             startScaleSize_[i] = (ext > 1e-12) ? ext : (startScaleSpan_[i] * 2.0);
         }
-        startMinScale_[i] = std::max(1e-20, minSizeFloor);
+        startMinScale_[i] = minSizeFloor;
     }
 
     Vec3d rayO{}, rayD{};
@@ -1656,32 +1661,32 @@ void TransformGizmo::updateDrag(SceneStore& scene,
     }
 
     // Frame Symmetry contract: conjugate displayed occurrence delta back to authored source!
-    const Mat4d effectiveDelta = symOccActive_
-                                     ? Mat4d::mulAffine(symOccToSource_, Mat4d::mulAffine(worldDelta, symSourceToOcc_))
-                                     : worldDelta;
+    using namespace editor::transform;
+    WorldDelta wd{};
+    wd.delta = worldDelta.packedAffine();
+    if (lastStretchActive_) {
+        wd.pivot       = startPivotWorld_;
+        wd.stretchKind = lastStretchUniform_ ? kStretchUniform : kStretchAxis;
+        wd.axes[0]     = lastStretchAxis_;
+        wd.factors     = {lastStretchFactor_, 1.0, 1.0};
+    }
+    WorldDelta eff = wd;
+    if (symOccActive_ && conjugateWorldDelta(wd, symSourceToOcc_, eff) != Status::Ok) return;
+    const Mat4d effectiveDelta = Mat4d::unpackAffine(eff.delta.data());
 
     for (const auto& snap : snapshots_) {
         if (!scene.isAlive(snap.id)) continue;
         if (dragPivotEdit_) {
-            const Mat4d invBeforeWorld = Mat4d::inverseAffine(snap.beforeWorld);
-            const Mat4d pivotWorldNew  = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(snap.beforeWorld, snap.beforePivot.metres()));
-            const Mat4d newLocalPivot  = Mat4d::mulAffine(invBeforeWorld, pivotWorldNew);
-            scene.setLocalPivot(snap.id, newLocalPivot);
+            Mat4d invBeforeWorld{};
+            if (!editor::transform::tryInverseAffine(snap.beforeWorld, invBeforeWorld)) continue;
+            const Mat4d pivotWorldNew = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(snap.beforeWorld, snap.beforePivot.metres()));
+            const Mat4d newLocalPivot = Mat4d::mulAffine(invBeforeWorld, pivotWorldNew);
+            if (SceneFrame(newLocalPivot).finite()) scene.setLocalPivot(snap.id, newLocalPivot);
         } else {
             Mat4d newWorld{};
-            if (lastStretchActive_) {
-                const Vec3d stretchPivot = symOccActive_ ? symOccToSource_.transformPoint(startPivotWorld_) : startPivotWorld_;
-                if (lastStretchUniform_) {
-                    newWorld = Mat4d::applyUniformScaleAbout(snap.beforeWorld, lastStretchFactor_, stretchPivot);
-                } else {
-                    const Vec3d stretchAxis = symOccActive_ ? normalize(symOccToSource_.transformVector(lastStretchAxis_)) : lastStretchAxis_;
-                    newWorld = Mat4d::applyStretchAbout(snap.beforeWorld, stretchAxis, lastStretchFactor_, stretchPivot);
-                }
-            } else {
-                newWorld = Mat4d::mulAffine(effectiveDelta, snap.beforeWorld);
-            }
+            if (applyWorldDeltaToWorld(snap.beforeWorld, eff, newWorld) != Status::Ok) continue;
             const Mat4d newLocal = Mat4d::mulAffine(snap.parentWorldInv, newWorld);
-            scene.setLocalTransform(snap.id, newLocal);
+            if (SceneFrame(newLocal).finite()) scene.setLocalTransform(snap.id, newLocal);
         }
     }
 }

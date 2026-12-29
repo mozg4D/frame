@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-vnHw3CC36jC3L2XoJ+msGzmYVCQ7D08hgsbSgB6Z4Xg=">
-<meta name="frame-version" content="2026 29 dec 20:30">
+<meta name="frame-wasm" content="sha256-76u3MjOWpssIdnalt+35uNBOA+E/AODUEJSW4u80Xns=">
+<meta name="frame-version" content="2026 29 dec 22:00">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -8541,7 +8541,7 @@ function numericExpressionValue(source){
   return globalThis.frameWasm.evalExpression(source);
 }
 // Derived quantities supply their own scale; authored scalars have no zero cutoff.
-function numericRoundoffTolerance(values){return Number.EPSILON*16*values.reduce((scale,v)=>Number.isFinite(v)?Math.max(scale,Math.abs(v)):scale,0);}
+function numericRoundoffTolerance(values){return globalThis.frameWasm.roundoffTolerance(values);}
 function compactNumberText(v,digits=8,zeroTolerance=0){
   v=Number(v);if(!Number.isFinite(v))return '';
   if(v===0||Math.abs(v)<=zeroTolerance)return '0';
@@ -16839,15 +16839,63 @@ function framePlanProperties(rows, ensureIds=false) {
 function frameAssignProperties(n,values){
   for(const [owner,patch] of framePlanProperties([[n,values]]).changes)Object.assign(owner,patch);
 }
-let framePropertyRefresh=false;
+let framePropertyRefresh=null;
+function frameQueuePropertyRefresh(changes){
+  const q=framePropertyRefresh??(framePropertyRefresh={names:new Set(),visible:new Set()});
+  for(const [n,p] of changes){
+    if(p.name!==undefined)q.names.add(n);
+    if(p.visible!==undefined)q.visible.add(n);
+  }
+}
+function framePatchTreeRowName(n,width){
+  const row=$('row-'+n.id);
+  if(!row)return;
+  const depth=Math.max(0,(Number(row.getAttribute('aria-level'))||1)-1);
+  const {nameWidth,tagWidth,namePan,tagPan}=frameBrowserRowLayout(n,depth,width);
+  n.namePan=namePan;n.tagPan=tagPan;
+  const nameBox=row.querySelector('.ob-namebox'),nameEl=row.querySelector('.ob-name');
+  if(nameBox)nameBox.style.width=nameWidth+'px';
+  if(nameEl){nameEl.textContent=n.name;nameEl.title=n.name;nameEl.style.transform=`translateX(${namePan}px)`;}
+  const tagBox=row.querySelector('.ob-tagbox'),tagsEl=row.querySelector('.ob-tags');
+  if(tagBox)tagBox.style.width=tagWidth+'px';
+  if(tagsEl)tagsEl.style.transform=`translateX(${tagPan}px)`;
+  const fold=row.querySelector('.ob-foldcell');
+  if(fold)fold.title=(n.folded?'Expand ':'Collapse ')+n.name;
+  const show=row.querySelector('.ob-show');
+  if(show)show.title=(n.visible?'Hide ':'Show ')+n.name;
+  const en=row.querySelector('.ob-enable');
+  if(en)en.title=(n.enabled?'Disable ':'Enable ')+n.name;
+  for(const btn of row.querySelectorAll('.ob-tag')){
+    const t=n.tags[+btn.dataset.tag];
+    if(t&&tagDefinitions[t.kind])btn.setAttribute('aria-label',`${n.name}: ${tagDefinitions[t.kind].name}`);
+  }
+}
 function frameRefreshProperties(){
-  if(!framePropertyRefresh)return;
-  framePropertyRefresh=false;
+  const q=framePropertyRefresh;
+  if(!q)return;
+  framePropertyRefresh=null;
   FramePlugins.dispatch('documentChanged');
-  renderTree();
-  renderAttributes();
+  if(q.names.size){
+    const inner=$('obInner'),width=$('obScroll').clientWidth;
+    measureContext.font=getComputedStyle(inner).font;
+    for(const n of q.names)framePatchTreeRowName(n,width);
+    const content=$('attrContent');
+    if(content){
+      for(const drop of content.querySelectorAll('.cloner-object-drop')){
+        const owner=node(drop.dataset.owner),field=drop.dataset.field;
+        if(!owner||!field)continue;
+        const peers=selected.size>1?[...selected].map(node).filter(x=>x&&x.type===owner.type):[owner];
+        const vals=peers.map(x=>x.params?.[field]??''),mixed=vals.some(v=>v!==vals[0]);
+        const next=mixed?'multiple':(objectReference(vals[0])?.name||'Drop object');
+        if(drop.textContent!==next)drop.textContent=next;
+      }
+    }
+    if(frameCurves?.open)frameDrawCurves();
+  }
+  if(q.visible.size){
+    for(const n of q.visible)patchTreeRowControl(n,'visible');
+  }
   syncHUD();
-  frameRefreshAnimationUI();
 }
 function framePublishPropertyWrites(changes, replay=false, before=null) {
   const visible=[];
@@ -16863,7 +16911,7 @@ function framePublishPropertyWrites(changes, replay=false, before=null) {
   if(full)render();
   else{
     if(visible.length)frameSyncEngineVisibilityFast(visible);
-    framePropertyRefresh=true;
+    frameQueuePropertyRefresh(changes);
     if(!frameAtomicHistory&&!window.frameEngine?.replayingHistoryGroup)frameRefreshProperties();
   }
 }
@@ -17598,6 +17646,7 @@ function selectTag(owner,index,event={}){
   if(tag.kind!=='uv'&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey)activateTab(tag.kind==='material'?'tabMaterialMgr':'tabAttributes');refreshSelection();syncMaterial();
 }
 function render() {
+  framePropertyRefresh=null;
   window.frameEngine?.restorePolygonVersions?.(nodes);
   FramePlugins.dispatch('documentChanged');
   frameReadHierarchy(() => {
@@ -18764,6 +18813,7 @@ for(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){
       deferText: true,
       zeroTolerance: () => {
         const state = window.frameEngine?.transformState;
+        if (!state) return 0;
         return numericRoundoffTolerance(channel === 'rotation' ?
             [360] : channel === 'position' ? [...(state?.position || []), ...(state?.size || [])] : state?.size ||
             []) / (channel === 'rotation' ? 1 : unitMillimeters[displayUnitIndex]);
@@ -19658,7 +19708,7 @@ function finishTreePaint(g, commit) {
     checkpoint(FrameHash.snapshot({ propertyBatch: blob }));
     if (enable) render();
     else {
-      framePropertyRefresh = true;
+      frameQueuePropertyRefresh(changes);
       if (!frameAtomicHistory && !window.frameEngine?.replayingHistoryGroup) frameRefreshProperties();
     }
     return;
@@ -24220,32 +24270,72 @@ function frameSyncEngineVisibilityFast(toggledNodes = []) {
     return;
   }
   const visible = frameComputeEffectiveVisibility();
-  const affectedIds = new Set();
+  const subtreeIds = new Set(), strictAncestors = new Set(), deepAncestors = new Set();
   for (const t of toggledNodes) {
     if (!t) continue;
-    affectedIds.add(t.id);
-    for (let p = node(t.parent); p; p = node(p.parent)) affectedIds.add(p.id);
-    for (const did of descendants(t.id)) affectedIds.add(did);
+    subtreeIds.add(t.id);
+    for (const did of descendants(t.id)) subtreeIds.add(did);
+    let p = node(t.parent), depth = 1;
+    while (p) {
+      strictAncestors.add(p.id);
+      if (depth >= 2) deepAncestors.add(p.id);
+      p = node(p.parent);
+      depth++;
+    }
   }
-  let needsReplicas = false, pluginSync = false, hasLight = false;
-  for (const id of affectedIds) {
+  let pluginSync = false, hasLight = false;
+  const replicaOwners = new Set();
+  for (const id of subtreeIds) {
     const q = node(id);
     if (!q) continue;
-    if (q.type === 'infinite') hasLight = true;
+    if (q.type === 'infinite' || q.type === 'render' || q.type === 'target') hasLight = true;
     if (FramePlugins.owner(q)) pluginSync = true;
-    if (['instance', 'cloner', 'symmetry'].includes(q.type)) needsReplicas = true;
   }
-  if (!needsReplicas) {
+  for (const id of strictAncestors) {
+    const q = node(id);
+    if (!q) continue;
+    if (FramePlugins.owner(q)) pluginSync = true;
+    if (deepAncestors.has(id) && (q.type === 'cloner' || q.type === 'symmetry')) replicaOwners.add(id);
+  }
+  // Only strict descendants of an Instance source (never the source root itself) alter replica occurrences.
+  if (strictAncestors.size) {
     for (const q of nodes) {
-      if ((q.type === 'instance' || q.type === 'cloner') && q.params?.object) {
+      if (q.type === 'instance' && q.params?.object) {
         const ref = objectReference(q.params.object, q);
-        if (ref && affectedIds.has(ref.id)) { needsReplicas = true; break; }
+        if (ref && strictAncestors.has(ref.id)) replicaOwners.add(q.id);
+      }
+    }
+  }
+  // Transitive closure of downstream replica owners only when an upstream replica owner changed.
+  if (replicaOwners.size) {
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const id of [...replicaOwners]) {
+        for (let p = node(node(id)?.parent); p; p = node(p.parent)) {
+          if ((p.type === 'cloner' || p.type === 'symmetry') && !replicaOwners.has(p.id)) {
+            replicaOwners.add(p.id);
+            grew = true;
+          }
+        }
+      }
+      for (const q of nodes) {
+        if ((q.type === 'instance' || q.type === 'cloner') && !replicaOwners.has(q.id) && q.params?.object) {
+          const ref = objectReference(q.params.object, q);
+          if (ref) {
+            let hit = replicaOwners.has(ref.id);
+            for (let p = node(ref.parent); !hit && p; p = node(p.parent)) if (replicaOwners.has(p.id)) hit = true;
+            if (!hit) for (const did of descendants(ref.id)) if (replicaOwners.has(did)) { hit = true; break; }
+            if (hit) { replicaOwners.add(q.id); grew = true; }
+          }
+        }
       }
     }
   }
   const entries = [];
-  for (const n of nodes) {
-    if (!n.nativeHash) continue;
+  for (const id of subtreeIds) {
+    const n = node(id);
+    if (!n?.nativeHash) continue;
     entries.push({
       hash: n.nativeHash,
       index: n.engineIndex,
@@ -24253,7 +24343,12 @@ function frameSyncEngineVisibilityFast(toggledNodes = []) {
       effectiveVisible: visible(n)
     });
   }
-  window.frameEngine.syncVisibilityFast(entries, { needsReplicas, pluginSync, hasLight });
+  window.frameEngine.syncVisibilityFast(entries, {
+    needsReplicas: replicaOwners.size > 0,
+    replicaOwners: replicaOwners.size ? replicaOwners : null,
+    pluginSync,
+    hasLight
+  });
 }
 function frameSyncEngineVisibility(){
   if(window.frameEngine?.restoringSplines)return;
@@ -39257,7 +39352,38 @@ const {FrameWasmCore,measureClearance}=(()=>{
       throw Object.assign(Error(message),{code:'INVALID_ARGUMENT'});
     }finally{ex.frame_wasm_free(ptr);}
   }
-  let inverseWords;
+  let inverseWords,txScratchPtr=0;
+  function ensureTxScratch(){
+    if(!txScratchPtr){txScratchPtr=ex.frame_wasm_alloc(512)>>>0;if(!txScratchPtr)throw Error('Frame WASM OOM');}
+    return txScratchPtr;
+  }
+  function pack12(dst,off,m){
+    if(m.length===12){for(let i=0;i<12;i++)dst[off+i]=m[i];return;}
+    dst[off]=m[0];dst[off+1]=m[1];dst[off+2]=m[2];
+    dst[off+3]=m[4];dst[off+4]=m[5];dst[off+5]=m[6];
+    dst[off+6]=m[8];dst[off+7]=m[9];dst[off+8]=m[10];
+    dst[off+9]=m[12];dst[off+10]=m[13];dst[off+11]=m[14];
+  }
+  function unpack12(src,off){
+    const a=new Float64Array(16);
+    a[0]=src[off];a[1]=src[off+1];a[2]=src[off+2];
+    a[4]=src[off+3];a[5]=src[off+4];a[6]=src[off+5];
+    a[8]=src[off+6];a[9]=src[off+7];a[10]=src[off+8];
+    a[12]=src[off+9];a[13]=src[off+10];a[14]=src[off+11];
+    a[15]=1;
+    return a;
+  }
+  function hex16At(bytes,off){
+    let s='';for(let k=0;k<16;k++)s+=bytes[off+k].toString(16).padStart(2,'0');return s;
+  }
+  function writeGuid16(dst,off,hex){
+    if(typeof hex!=='string'||hex.length!==32)throw RangeError('Invalid GUID');
+    for(let k=0;k<16;k++){
+      const v=parseInt(hex.slice(k*2,k*2+2),16);
+      if(!Number.isInteger(v)||v<0||v>255)throw RangeError('Invalid GUID');
+      dst[off+k]=v;
+    }
+  }
   const api=Object.freeze({
     journal,commandAdmission,
     MODULE_PATH,
@@ -39506,6 +39632,387 @@ const {FrameWasmCore,measureClearance}=(()=>{
       if(!p)throw Error('Singular transformation');
       if(!inverseWords?.length||inverseWords.buffer!==mem.buffer)inverseWords=new Float64Array(mem.buffer,p,16);
       return inverseWords.slice();
+    },
+    rigidFrame(a){
+      requireReady();
+      const p=ex.frame_wasm_rigid_frame_v1(a[0],a[1],a[2],a[4],a[5],a[6],a[8],a[9],a[10],a[12],a[13],a[14])>>>0;
+      return new Float64Array(mem.buffer,p,16).slice();
+    },
+    extractEulerXYZ(a){
+      requireReady();
+      const p=ex.frame_wasm_euler_xyz_v1(0,a[0],a[1],a[2],a[4],a[5],a[6],a[8],a[9],a[10])>>>0;
+      if(!p)throw Error('Invalid Euler extraction');
+      const v=new Float64Array(mem.buffer,p,3);
+      return [v[0],v[1],v[2]];
+    },
+    fromEulerXYZ(e){
+      requireReady();
+      const p=ex.frame_wasm_euler_xyz_v1(1,e[0],e[1],e[2],0,0,0,0,0,0)>>>0;
+      if(!p)throw Error('Invalid Euler construction');
+      return new Float64Array(mem.buffer,p,16).slice();
+    },
+    applyStretch(m,axis,k,pivot){
+      requireReady();
+      const ptr=ensureTxScratch();
+      const w=new Float64Array(mem.buffer,ptr,19);
+      pack12(w,0,m);
+      w[12]=pivot[0];w[13]=pivot[1];w[14]=pivot[2];
+      w[15]=axis[0];w[16]=axis[1];w[17]=axis[2];
+      w[18]=k;
+      if(!ex.frame_wasm_apply_stretch_v1(ptr,0))return new Float64Array(m);
+      return unpack12(new Float64Array(mem.buffer,ptr,12),0);
+    },
+    applyUniformScale(m,k,pivot){
+      requireReady();
+      const ptr=ensureTxScratch();
+      const w=new Float64Array(mem.buffer,ptr,19);
+      pack12(w,0,m);
+      w[12]=pivot[0];w[13]=pivot[1];w[14]=pivot[2];
+      w[15]=0;w[16]=0;w[17]=0;w[18]=k;
+      if(!ex.frame_wasm_apply_stretch_v1(ptr,1))return new Float64Array(m);
+      return unpack12(new Float64Array(mem.buffer,ptr,12),0);
+    },
+    roundoffTolerance(values){
+      requireReady();
+      const n=values?.length||0;
+      if(!n)return 0;
+      if(n<=64){
+        const ptr=ensureTxScratch();
+        const f=new Float64Array(mem.buffer,ptr,n);
+        for(let i=0;i<n;i++)f[i]=values[i];
+        return ex.frame_wasm_roundoff_tolerance_v1(ptr,n);
+      }
+      if(n>0x1fffffff)throw RangeError('Roundoff values exceed WASM memory');
+      const ptr=ex.frame_wasm_alloc(n*8)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const f=new Float64Array(mem.buffer,ptr,n);
+        for(let i=0;i<n;i++)f[i]=values[i];
+        return ex.frame_wasm_roundoff_tolerance_v1(ptr,n);
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    minScaleSize(rest,world){
+      requireReady();
+      return ex.frame_wasm_min_scale_size_v1(rest,world);
+    },
+    coordPose(req){
+      requireReady();
+      const ptr=ensureTxScratch();
+      new Uint8Array(mem.buffer,ptr,512).fill(0);
+      const f=new Float64Array(mem.buffer,ptr,64),u=new Uint32Array(mem.buffer,ptr,128);
+      let flags=0;
+      if(req.singleRoot){flags|=1;pack12(f,0,req.leadWorld);pack12(f,12,req.leadPivot);}
+      if(req.worldSpace)flags|=2;
+      if(req.explicitFrame){flags|=4;pack12(f,24,req.explicitFrame);}
+      if(req.occurrence){flags|=8;pack12(f,36,req.occurrence);}
+      if(req.refWorld){flags|=16;pack12(f,48,req.refWorld);}
+      if(req.leadOrientation){flags|=32;pack12(f,0,req.leadWorld);}
+      if(req.boundsCenter){f[60]=req.boundsCenter[0];f[61]=req.boundsCenter[1];f[62]=req.boundsCenter[2];}
+      u[126]=flags;u[127]=0;
+      const status=ex.frame_wasm_coord_pose_v1(ptr)>>>0;
+      if(status!==0)return {status};
+      const out=new Float64Array(mem.buffer,ptr,42);
+      return {
+        status:0,
+        selectionFrame:unpack12(out,0),
+        referenceFrame:unpack12(out,12),
+        basis:unpack12(out,24),
+        position:[out[36],out[37],out[38]],
+        rotation:[out[39],out[40],out[41]]
+      };
+    },
+    transformDelta(req,mode){
+      requireReady();
+      const ptr=ensureTxScratch();
+      new Uint8Array(mem.buffer,ptr,464).fill(0);
+      const f=new Float64Array(mem.buffer,ptr,58),u=new Uint32Array(mem.buffer,ptr,116);
+      pack12(f,0,req.selectionFrame);
+      pack12(f,12,req.referenceFrame);
+      pack12(f,24,req.basis);
+      f[36]=req.position[0];f[37]=req.position[1];f[38]=req.position[2];
+      f[39]=req.rotation[0];f[40]=req.rotation[1];f[41]=req.rotation[2];
+      const sz=req.currentSize||[0,0,0];
+      f[42]=sz[0];f[43]=sz[1];f[44]=sz[2];
+      let specFlags=0;
+      if(req.positionTarget){specFlags|=1;f[45]=req.positionTarget[0];f[46]=req.positionTarget[1];f[47]=req.positionTarget[2];}
+      if(req.rotationTarget){specFlags|=2;f[48]=req.rotationTarget[0];f[49]=req.rotationTarget[1];f[50]=req.rotationTarget[2];}
+      if(req.sizeTarget){specFlags|=4;f[51]=req.sizeTarget[0];f[52]=req.sizeTarget[1];f[53]=req.sizeTarget[2];}
+      if(req.editPivot)specFlags|=8;
+      if(req.strictSize)specFlags|=16;
+      f[54]=req.minScaleFloor||0;
+      u[110]=specFlags;u[111]=0;
+      f[56]=req.value??0;
+      u[114]=req.channel??0;u[115]=req.axis??0;
+      const status=ex.frame_wasm_transform_delta_v1(ptr,mode)>>>0;
+      if(status!==0)return {status};
+      const outF=new Float64Array(mem.buffer,ptr,40),outU=new Uint32Array(mem.buffer,ptr,80);
+      const delta=unpack12(outF,0),stretchKind=outU[78],flags=outU[79];
+      delta._rawWorldDelta=new Uint8Array(mem.buffer,ptr,320).slice();
+      if(stretchKind===1)delta._stretch={axis:[outF[27],outF[28],outF[29]],k:outF[36],pivot:[outF[24],outF[25],outF[26]]};
+      else if(stretchKind===2)delta._stretch={uniform:true,k:outF[36],pivot:[outF[24],outF[25],outF[26]]};
+      else if(stretchKind===3)delta._stretch={
+        axes:[[outF[27],outF[28],outF[29]],[outF[30],outF[31],outF[32]],[outF[33],outF[34],outF[35]]],
+        factors:[outF[36],outF[37],outF[38]],pivot:[outF[24],outF[25],outF[26]]
+      };
+      if(flags&1)delta._post=unpack12(outF,12);
+      return {status:0,delta};
+    },
+    applyObjectDelta(delta,rows,opts={}){
+      requireReady();
+      const count=rows.length;
+      if(count>0x00d00000)throw RangeError('Transform delta batch exceeds WASM memory');
+      const total=424+count*296;
+      const ptr=ex.frame_wasm_alloc(total)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        new Uint8Array(mem.buffer,ptr,424).fill(0);
+        const hf=new Float64Array(mem.buffer,ptr,53),hu=new Uint32Array(mem.buffer,ptr,106);
+        if(delta._rawWorldDelta){
+          new Uint8Array(mem.buffer,ptr,320).set(delta._rawWorldDelta);
+        }else{
+          pack12(hf,0,delta);
+          if(delta._post){pack12(hf,12,delta._post);hu[79]=1;}
+          const st=delta._stretch;
+          if(st){
+            hf[24]=st.pivot[0];hf[25]=st.pivot[1];hf[26]=st.pivot[2];
+            if(st.uniform){hu[78]=2;hf[36]=hf[37]=hf[38]=st.k;}
+            else if(st.axes){
+              hu[78]=3;
+              for(let a=0;a<3;a++){hf[27+a*3]=st.axes[a][0];hf[28+a*3]=st.axes[a][1];hf[29+a*3]=st.axes[a][2];}
+              hf[36]=st.factors[0];hf[37]=st.factors[1];hf[38]=st.factors[2];
+            }else{
+              hu[78]=1;
+              hf[27]=st.axis[0];hf[28]=st.axis[1];hf[29]=st.axis[2];
+              hf[36]=st.k;hf[37]=1;hf[38]=1;
+            }
+          }
+        }
+        let hflags=0;
+        if(opts.occurrence){hflags|=1;pack12(hf,40,opts.occurrence);}
+        if(opts.editPivot)hflags|=2;
+        if(opts.checkInvert)hflags|=4;
+        hu[104]=hflags;hu[105]=0;
+        const rowsPtr=count?ptr+424:0;
+        if(count){
+          const rf=new Float64Array(mem.buffer,rowsPtr,count*37),ru=new Uint32Array(mem.buffer,rowsPtr,count*74);
+          for(let i=0;i<count;i++){
+            const r=rows[i],uo=i*74,fo=i*37;
+            ru[uo]=r.txParent>>>0;
+            ru[uo+1]=r.isRoot?1:0;
+            pack12(rf,fo+1,r.local);
+            pack12(rf,fo+13,r.pivot);
+            pack12(rf,fo+25,r.world);
+          }
+        }
+        const status=ex.frame_wasm_apply_object_delta_v1(ptr,rowsPtr,count)>>>0;
+        if(status!==0)return {status,updated:[]};
+        const outF=new Float64Array(mem.buffer,rowsPtr,count*37),outU=new Uint32Array(mem.buffer,rowsPtr,count*74);
+        const updated=[],frameOff=opts.editPivot?13:1;
+        for(let i=0;i<count;i++){
+          if(outU[i*74+1]&0x100)updated.push({index:i,matrix:unpack12(outF,i*37+frameOff)});
+        }
+        return {status:0,updated};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    planLiveBatch(nodesList,itemsList,worldSpace){
+      requireReady();
+      const nc=nodesList.length,ic=itemsList.length;
+      if(!ic)return {status:1,updated:[]};
+      const nodesBytes=nc*200,itemsBytes=ic*208,total=nodesBytes+itemsBytes;
+      if(total>0xffffffff)throw RangeError('Live transform batch exceeds WASM memory');
+      const ptr=ex.frame_wasm_alloc(total)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const nodesPtr=nc?ptr:0,itemsPtr=ptr+nodesBytes;
+        if(nc){
+          const nf=new Float64Array(mem.buffer,nodesPtr,nc*25),nu=new Uint32Array(mem.buffer,nodesPtr,nc*50);
+          for(let i=0;i<nc;i++){
+            const r=nodesList[i],uo=i*50,fo=i*25;
+            nu[uo]=r.txParent>>>0;nu[uo+1]=0;
+            pack12(nf,fo+1,r.local);
+            pack12(nf,fo+13,r.world);
+          }
+        }
+        new Uint8Array(mem.buffer,itemsPtr,itemsBytes).fill(0);
+        const itf=new Float64Array(mem.buffer,itemsPtr,ic*26),itu=new Uint32Array(mem.buffer,itemsPtr,ic*52);
+        for(let i=0;i<ic;i++){
+          const it=itemsList[i],uo=i*52,fo=i*26;
+          let fl=0;
+          if(it.matrix){fl|=1;for(let k=0;k<16;k++)itf[fo+1+k]=it.matrix[k];}
+          else{
+            if(it.position){fl|=2;itf[fo+17]=it.position[0];itf[fo+18]=it.position[1];itf[fo+19]=it.position[2];}
+            if(it.rotation){fl|=4;itf[fo+20]=it.rotation[0];itf[fo+21]=it.rotation[1];itf[fo+22]=it.rotation[2];}
+            if(it.scale){fl|=8;itf[fo+23]=it.scale[0];itf[fo+24]=it.scale[1];itf[fo+25]=it.scale[2];}
+          }
+          itu[uo]=it.nodeIndex>>>0;itu[uo+1]=fl;
+        }
+        const status=ex.frame_wasm_plan_live_batch_v1(nodesPtr,nc,itemsPtr,ic,worldSpace?1:0)>>>0;
+        if(status!==0&&status!==1)return {status,error:lastErr()||'Invalid live transform batch',updated:[]};
+        const outF=new Float64Array(mem.buffer,nodesPtr,nc*25),outU=new Uint32Array(mem.buffer,nodesPtr,nc*50);
+        const updated=[];
+        for(let i=0;i<nc;i++){
+          if(outU[i*50+1]&0x100)updated.push({index:i,local:unpack12(outF,i*25+1),world:unpack12(outF,i*25+13)});
+        }
+        return {status,updated};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    autoPivot(header,rootsList=[]){
+      requireReady();
+      const rc=rootsList.length,total=224+rc*200;
+      if(total>0xffffffff)throw RangeError('Auto pivot roots exceed WASM memory');
+      const ptr=ex.frame_wasm_alloc(total)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        new Uint8Array(mem.buffer,ptr,224).fill(0);
+        const hf=new Float64Array(mem.buffer,ptr,28),hu=new Uint32Array(mem.buffer,ptr,56);
+        hf[0]=header.refOrigin[0];hf[1]=header.refOrigin[1];hf[2]=header.refOrigin[2];
+        hf[3]=header.boxMinRel[0];hf[4]=header.boxMinRel[1];hf[5]=header.boxMinRel[2];
+        hf[6]=header.boxMaxRel[0];hf[7]=header.boxMaxRel[1];hf[8]=header.boxMaxRel[2];
+        hf[9]=header.eyeWorld[0];hf[10]=header.eyeWorld[1];hf[11]=header.eyeWorld[2];
+        if(header.occurrence){pack12(hf,12,header.occurrence);hu[54]=1;}
+        hu[55]=0;
+        const rootsPtr=rc?ptr+224:0;
+        if(rc){
+          const rf=new Float64Array(mem.buffer,rootsPtr,rc*25),ru=new Uint32Array(mem.buffer,rootsPtr,rc*50);
+          for(let i=0;i<rc;i++){
+            const r=rootsList[i],fo=i*25,uo=i*50;
+            pack12(rf,fo,r.world);
+            pack12(rf,fo+12,r.pivot);
+            ru[uo+48]=0;ru[uo+49]=0;
+          }
+        }
+        const status=ex.frame_wasm_auto_pivot_v1(ptr,rootsPtr,rc)>>>0;
+        if(status!==0&&status!==1)return {status,updated:[]};
+        const outH=new Float64Array(mem.buffer,ptr,28);
+        const bestWorld=[outH[24],outH[25],outH[26]];
+        const updated=[];
+        if(rc){
+          const outF=new Float64Array(mem.buffer,rootsPtr,rc*25),outU=new Uint32Array(mem.buffer,rootsPtr,rc*50);
+          for(let i=0;i<rc;i++){
+            if(outU[i*50+48]&0x100)updated.push({index:i,pivot:unpack12(outF,i*25+12)});
+          }
+        }
+        return {status,bestWorld,updated};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    planTransformBatch(requests,frozenPivots=[]){
+      requireReady();
+      const rc=requests.length,fc=frozenPivots.length;
+      if(!rc)return null;
+      const id12=[1,0,0,0,1,0,0,0,1,0,0,0];
+      const isId12=f=>f.length===12&&id12.every((v,i)=>f[i]===v);
+      let total=8;
+      for(const r of requests){
+        let frames=0;
+        if(r.mask&1)frames+=2;
+        if(r.mask&2){if(r.beforePivot)frames++;if(r.afterPivot)frames++;}
+        if(r.mask&4){if(r.beforeProj)frames++;if(r.afterProj)frames++;}
+        total+=24+frames*96;
+      }
+      for(const fp of frozenPivots)total+=24+(fp.frame&&!isId12(fp.frame)?96:0);
+      if(total>0xffffffff)throw RangeError('Transform batch exceeds WASM memory');
+      const ptr=ex.frame_wasm_alloc(total)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const raw=new Uint8Array(mem.buffer,ptr,total),dv=new DataView(mem.buffer,ptr,total);
+        dv.setUint32(0,rc,true);dv.setUint32(4,fc,true);
+        let pos=8;
+        const writeF=arr=>{
+          const f=new Float64Array(mem.buffer,ptr+pos,12);
+          pack12(f,0,arr);pos+=96;
+        };
+        for(const r of requests){
+          writeGuid16(raw,pos,r.owner);pos+=16;
+          let fl=r.mask&7;
+          if((r.mask&2)&&r.beforePivot)fl|=256;
+          if((r.mask&2)&&r.afterPivot)fl|=512;
+          if((r.mask&4)&&r.beforeProj)fl|=1024;
+          if((r.mask&4)&&r.afterProj)fl|=2048;
+          dv.setUint32(pos,fl,true);dv.setUint32(pos+4,0,true);pos+=8;
+          if(r.mask&1){writeF(r.beforeLocal);writeF(r.afterLocal);}
+          if(r.mask&2){if(r.beforePivot)writeF(r.beforePivot);if(r.afterPivot)writeF(r.afterPivot);}
+          if(r.mask&4){if(r.beforeProj)writeF(r.beforeProj);if(r.afterProj)writeF(r.afterProj);}
+        }
+        for(const fp of frozenPivots){
+          writeGuid16(raw,pos,fp.owner);pos+=16;
+          const hasF=!!(fp.frame&&!isId12(fp.frame));
+          dv.setUint32(pos,hasF?1:0,true);dv.setUint32(pos+4,0,true);pos+=8;
+          if(hasF)writeF(fp.frame);
+        }
+        const handle=ex.frame_wasm_transform_plan_v1(ptr,total)>>>0;
+        if(!handle)throw Error(lastErr()||'Invalid transform batch');
+        const blob=takeBytes(handle);
+        return blob.byteLength?blob:null;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    replayTransformBatch(blob,readState,inverse){
+      requireReady();
+      if(!(blob instanceof Uint8Array)||blob.byteLength<16)
+        throw Object.assign(Error('Invalid transform history record'),{code:'HISTORY_CONFLICT'});
+      const bdv=new DataView(blob.buffer,blob.byteOffset,blob.byteLength);
+      const editCount=bdv.getUint32(8,true),flagsOff=16+editCount*16;
+      if(flagsOff+editCount*4>blob.byteLength)
+        throw Object.assign(Error('Invalid transform history record'),{code:'HISTORY_CONFLICT'});
+      const hashes=new Array(editCount),lives=new Array(editCount),masks=new Uint32Array(editCount);
+      const alignPad=(8-((8+blob.byteLength)&7))&7;
+      let total=8+blob.byteLength+alignPad;
+      for(let i=0;i<editCount;i++){
+        hashes[i]=hex16At(blob,16+i*16);
+        const mask=bdv.getUint32(flagsOff+i*4,true)&7;
+        masks[i]=mask;
+        const live=readState(hashes[i]);
+        lives[i]=live;
+        total+=8;
+        if(live){
+          if(mask&1)total+=96;
+          if((mask&2)&&live.pivot)total+=96;
+          if((mask&4)&&live.projection)total+=96;
+        }
+      }
+      if(total>0xffffffff)throw RangeError('Transform replay exceeds WASM memory');
+      const ptr=ex.frame_wasm_alloc(total)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const raw=new Uint8Array(mem.buffer,ptr,total),dv=new DataView(mem.buffer,ptr,total);
+        dv.setUint32(0,blob.byteLength,true);dv.setUint32(4,0,true);
+        raw.set(blob,8);
+        if(alignPad)raw.fill(0,8+blob.byteLength,8+blob.byteLength+alignPad);
+        let pos=8+blob.byteLength+alignPad;
+        const writeF=arr=>{pack12(new Float64Array(mem.buffer,ptr+pos,12),0,arr);pos+=96;};
+        for(let i=0;i<editCount;i++){
+          const live=lives[i],mask=masks[i];
+          if(!live){dv.setUint32(pos,0xffffffff,true);dv.setUint32(pos+4,0,true);pos+=8;continue;}
+          const st=(live.allowLocalDrift?1:0)|(live.pivot?256:0)|(live.projection?512:0);
+          dv.setUint32(pos,st,true);dv.setUint32(pos+4,0,true);pos+=8;
+          if(mask&1)writeF(live.local);
+          if((mask&2)&&live.pivot)writeF(live.pivot);
+          if((mask&4)&&live.projection)writeF(live.projection);
+        }
+        const handle=ex.frame_wasm_transform_replay_v1(ptr,total,inverse?1:0)>>>0;
+        if(!handle)throw Object.assign(Error(lastErr()||'Transform history no longer matches this document'),{code:'HISTORY_CONFLICT'});
+        const out=takeBytes(handle),odv=new DataView(out.buffer,out.byteOffset,out.byteLength);
+        const outEdits=odv.getUint32(0,true),outFrozen=odv.getUint32(4,true);
+        let op=8;
+        const readF=()=>{const r=new Float64Array(12);for(let k=0;k<12;k++)r[k]=odv.getFloat64(op+k*8,true);op+=96;return r;};
+        const edits=new Array(outEdits);
+        for(let i=0;i<outEdits;i++){
+          const fl=odv.getUint32(op,true);op+=8;
+          const mask=fl&7,hasPivot=!!(fl&256),hasProjection=!!(fl&512);
+          const item={hash:hashes[i],mask,hasPivot,hasProjection};
+          if(mask&1)item.local=readF();
+          if((mask&2)&&hasPivot)item.pivot=readF();
+          if((mask&4)&&hasProjection)item.projection=readF();
+          edits[i]=item;
+        }
+        const id12=new Float64Array([1,0,0,0,1,0,0,0,1,0,0,0]);
+        const frozenPivots=new Array(outFrozen);
+        for(let i=0;i<outFrozen;i++){
+          const owner=hex16At(out,op),ff=odv.getUint32(op+16,true);op+=24;
+          const frame=(ff&1)?readF():id12;
+          frozenPivots[i]={owner,frame};
+        }
+        return {edits,frozenPivots};
+      }finally{ex.frame_wasm_free(ptr);}
     },
     position(local,parent,pivot,axis,value,objectSpace){
       requireReady();
@@ -44653,78 +45160,12 @@ window.frameEngine=(()=>{
         return a;
       };
       const stretch=(axis,k)=>{const a=I(),u=unit(axis);for(let i=0;i<3;i++)for(let j=0;j<3;j++)a[j*4+i]+=(k-1)*u[i]*u[j];return a;};
-      const applyStretch = (m, axis, k, pivot) => {
-        const maxAxis = Math.max(Math.abs(axis[0]), Math.abs(axis[1]), Math.abs(axis[2]));
-        const u = maxAxis > 0 && Number.isFinite(maxAxis)
-          ? (() => { const s = scale(axis, 1 / maxAxis); return scale(s, 1 / Math.hypot(...s)); })()
-          : [0, 0, 0];
-        const out = new Float64Array(m);
-        for (let j = 0; j < 3; j++) {
-          const c = [m[j * 4], m[j * 4 + 1], m[j * 4 + 2]], len = Math.hypot(...c);
-          if (!(len > 0)) continue;
-          const proj = dot(c, u), px = c[0] - proj * u[0], py = c[1] - proj * u[1], pz = c[2] - proj * u[2], perp =
-            Math.hypot(px, py, pz);
-          if (perp <= len * 1e-13) {
-            out[j * 4] = c[0] * k;
-            out[j * 4 + 1] = c[1] * k;
-            out[j * 4 + 2] = c[2] * k;
-          } else if (Math.abs(proj) <= len * 1e-13) {
-            out[j * 4] = c[0];
-            out[j * 4 + 1] = c[1];
-            out[j * 4 + 2] = c[2];
-          } else {
-            const kp = k * proj;
-            out[j * 4] = px + kp * u[0];
-            out[j * 4 + 1] = py + kp * u[1];
-            out[j * 4 + 2] = pz + kp * u[2];
-          }
-        }
-        const dp = [m[12] - pivot[0], m[13] - pivot[1], m[14] - pivot[2]], dproj = dot(dp, u), dscale = (k - 1) * dproj;
-        out[12] = pivot[0] + dp[0] + dscale * u[0];
-        out[13] = pivot[1] + dp[1] + dscale * u[1];
-        out[14] = pivot[2] + dp[2] + dscale * u[2];
-        return out;
-      };
-      const applyUniformScale=(m,k,pivot)=>{const out=new Float64Array(m);for(let j=0;j<3;j++)for(let i=0;i<3;i++)out[j*4+i]=m[j*4+i]*k;for(let i=0;i<3;i++)out[12+i]=pivot[i]+(m[12+i]-pivot[i])*k;return out;};
+      const applyStretch=(m,axis,k,pivot)=>FrameWasmCore.applyStretch(m,axis,k,pivot);
+      const applyUniformScale=(m,k,pivot)=>FrameWasmCore.applyUniformScale(m,k,pivot);
       const shear=(a,b,k)=>{const m=I();for(let i=0;i<3;i++)for(let j=0;j<3;j++)m[j*4+i]+=k*a[i]*b[j];return m;};
-      const rigid = a => {
-        let r = I(), error = Infinity;
-        const slots = [0, 1, 2, 4, 5, 6, 8, 9, 10];
-        for (const k of slots) r[k] = a[k];
-        for (let n = 0; n < 40; n++) {
-          const scale = Math.max(...slots.map(k => Math.abs(r[k])));
-          if (!(scale > 0) || !Number.isFinite(scale)) break;
-          for (const k of slots) r[k] /= scale;
-          let v;
-          try {
-            v = inv(r); } catch {
-            break; }
-          const gain = Math.sqrt(Math.hypot(...slots.map(k => v[k]))) / Math.sqrt(
-            Math.hypot(...slots.map(k => r[k]))
-          );
-          if (!(gain > 0) || !Number.isFinite(gain)) break;
-          for (let i = 0; i < 3; i++)
-            for (let j = 0; j < 3; j++) r[j * 4 + i] = (gain * r[j * 4 + i] + v[i * 4 + j] / gain) / 2;
-          error = 0;
-          for (let i = 0; i < 3; i++)
-            for (let j = 0; j < 3; j++) {
-            let value = 0;
-            for (let k = 0; k < 3; k++) value += r[i * 4 + k] * r[j * 4 + k];
-            error = Math.max(error, Math.abs(value - (i === j ? 1 : 0)));
-          }
-          if (error < 1e-15) break;
-        }
-        if (!Number.isFinite(error) || error > 1e-9) r = I();
-        if (determinant(r) < 0) for (let i = 0; i < 3; i++) r[i] *= -1;
-        r.set(a.slice(12, 15), 12);
-        return r;
-      };
-      const euler = a => {
-        const r = rigid(a), y = Math.asin(Math.max(-1, Math.min(1, r[8])));
-        return (Math.hypot(r[0], r[4]) > 1e-6 ? [Math.atan2(-r[9], r[10]), y, Math.atan2(-r[4], r[0])] :
-            [Math.atan2(r[6], r[5]), y, 0]).map(v => Math.abs(v) < 1e-12 ? 0 : v);
-      };
-      const fromEuler=e=>mul(mul(rotation([1,0,0],e[0]),rotation([0,1,0],e[1])),rotation([0,0,1],e[2]));
+      const rigid=a=>FrameWasmCore.rigidFrame(a);
+      const euler=a=>FrameWasmCore.extractEulerXYZ(a);
+      const fromEuler=e=>FrameWasmCore.fromEulerXYZ(e);
       const equal=(a,b,t=1e-12)=>a.every((n,i)=>Math.abs(n-b[i])<=t*Math.max(1,Math.abs(n),Math.abs(b[i])));
       const pack=a=>new Float64Array([0,1,2,4,5,6,8,9,10,12,13,14].map(i=>a[i]));
       const unpack = v => {
@@ -44758,6 +45199,7 @@ window.frameEngine=(()=>{
       objectSelection = [], objectSelectionOccurrence = null, componentPivot = null,
       coordinateMode = 'object', pivotEditing = false, quantize = false, snapping = false;
     let metaUndo=[],metaRedo=[],coreNumeric=null,measurementSerial=0,measurementCache=null,coordinateCache=null;
+    const liveBatchOverridden=new Set();
     const poseWorlds=new Map(),poseConstraints=new Map();let poseRecordCache=null,cameraDrivers=null;
     function nativeValue(h,field){if(!h)return undefined;return scene?.records?.get(FrameHash.address(h,field))?.value;}
     function poseObjects(){const records=scene?.records;if(!records)return [];if(poseRecordCache?.records!==records)poseRecordCache={records,objects:nativeObjects(records)};return poseRecordCache.objects;}
@@ -45839,18 +46281,34 @@ window.frameEngine=(()=>{
         draw(changed || objectSelection.some(h => splineDisplays.has(h)));
       }
     }
-    function frameSnapshotsEqual(a, b) {
-      if (a.units.join() !== b.units.join() || a.records.size !== b.records.size)
-        return false;
-      for (const [h, x] of a.records) {
-        const y = b.records.get(h);
-        if (!y || x.parent !== y.parent) return false;
-        for (const f of ['matrix', 'pivot', 'projection'])
-          if (!!x[f] !== !!y[f] || x[f] && !FM.equal(x[f], y[f]))
-          return false;
+    function restoreTransformBatch(action,back,plan){
+      if(action.transformBatch){
+        const writes=plan?.get(action)||prepareTransformWrite(action.transformBatch,back);
+        poseRecordCache=null;
+        for(const w of writes.edits){
+          if(w.mask&1){putFrame(w.hash,'matrix',FM.unpack(w.local),0);liveBatchOverridden.delete(w.hash);}
+          if(w.mask&2){
+            if(w.hasPivot)nativePut(scene.records,w.hash,'pivot',FrameHash.T.float64,w.pivot.slice());
+            else scene.records.delete(FrameHash.address(w.hash,'pivot'));
+          }
+          if(w.mask&4){
+            if(w.hasProjection)nativePut(scene.records,w.hash,'projection',FrameHash.T.float64,w.projection.slice());
+            else scene.records.delete(FrameHash.address(w.hash,'projection'));
+          }
+        }
+        for(const {owner,frame} of writes.frozenPivots){
+          if(!frameNodeByHash(owner))continue;
+          const live=nativeValue(owner,'pivot');
+          if(back){
+            if(live&&FM.equal(live,frame,0))scene.records.delete(FrameHash.address(owner,'pivot'));
+          }else if(!live)nativePut(scene.records,owner,'pivot',FrameHash.T.float64,frame.slice());
+        }
       }
-      return (!a.componentPivot && !b.componentPivot) || (a.componentPivot &&
-          b.componentPivot && FM.equal(a.componentPivot, b.componentPivot));
+      if(action.componentPivot){
+        const cp=back?action.componentPivot.before:action.componentPivot.after;
+        componentPivot=cp&&new Float64Array(cp);
+      }
+      publishRestoredFrames(true);
     }
     function commitFrames(before) {
       const scope = before.poseScope?.work;
@@ -45869,13 +46327,68 @@ window.frameEngine=(()=>{
         }
         action={position};
         delete before.position;
+        if(typeof liveBatchOverridden!=='undefined')liveBatchOverridden.delete(position.hash);
       }else{
-        const after=snapshotFrames(before.hashes);
-        if(frameSnapshotsEqual(before,after))return false;
-        action={before,after};
+        const id12=FM.pack(FM.I());
+        const eqExact=(a,b)=>!!a===!!b&&(!a||FM.equal(a,b,0));
+        const compBefore=before.componentPivot||null,compAfter=componentPivot||null;
+        const compChanged=!eqExact(compBefore,compAfter);
+        const unitsChanged=!!before.units&&typeof displayUnitIndex==='number'&&
+          (before.units[0]!==displayUnitIndex||before.units[1]!==rescaleUnitIndex);
+        let parentChanged=false;
+        const reqs=[],frozen=[];
+        if(before.records instanceof Map){
+          for(const [h,row] of before.records){
+            const curParent=typeof scene?.records?.get==='function'&&typeof FrameHash!=='undefined'
+              ?(scene.records.get(FrameHash.address(h,'parent'))?.value?.[0]??null):row.parent;
+            if(curParent!==row.parent){parentChanged=true;break;}
+            const curMat=nativeValue(h,'matrix')||null;
+            const curPiv=nativeValue(h,'pivot')||null;
+            const curProj=nativeValue(h,'projection')||null;
+            const beforeMat=row.matrix||id12,afterMat=curMat||id12;
+            const matDiff=!FM.equal(beforeMat,afterMat,0);
+            const pivDiff=!eqExact(row.pivot||null,curPiv);
+            const projDiff=!eqExact(row.projection||null,curProj);
+            const implicitFreeze=!before.editPivot&&!row.pivot&&!!curPiv;
+            let mask=0;
+            if(matDiff)mask|=1;
+            if(pivDiff&&!implicitFreeze)mask|=2;
+            if(projDiff)mask|=4;
+            if(mask){
+              reqs.push({
+                owner:h,mask,
+                beforeLocal:beforeMat,afterLocal:afterMat,
+                beforePivot:row.pivot||null,afterPivot:curPiv,
+                beforeProj:row.projection||null,afterProj:curProj
+              });
+            }
+            if(implicitFreeze)frozen.push({owner:h,frame:curPiv});
+          }
+        }
+        if(parentChanged||unitsChanged){
+          const after=snapshotFrames(before.hashes);
+          action={before,after};
+        }else{
+          const blob=reqs.length?FrameWasmCore.planTransformBatch(reqs,frozen):null;
+          if(!blob&&!compChanged){
+            if(before.pivots||before.ancestorsFrozen)restoreFrames(before,false);
+            delete before.pivots;delete before.ancestorsFrozen;delete before.editPivot;
+            return false;
+          }
+          action={};
+          if(blob)action.transformBatch=blob;
+          if(compChanged)action.componentPivot={
+            before:compBefore&&new Float64Array(compBefore),
+            after:compAfter&&new Float64Array(compAfter)
+          };
+          if(typeof liveBatchOverridden!=='undefined')for(const r of reqs)if(r.mask&1)liveBatchOverridden.delete(r.owner);
+          before.records?.clear?.();
+          before.worlds?.clear?.();
+        }
       }
       delete before.pivots;
       delete before.ancestorsFrozen;
+      delete before.editPivot;
       releaseRedo();
       action.sequence=FrameWasmCore.journal.record(action.position?'Position':'Transform');
       metaUndo.push(action);
@@ -45953,10 +46466,12 @@ window.frameEngine=(()=>{
       const cacheKey=[poseEpoch,selectionGeneration,selectionScope,coordinateMode,pivotEditing,componentPivot?.join(','),geometryKey].join(':');if(coordinateCache?.key===cacheKey)return coordinateCache.value;
       const frame = selectionFrame();
       if (!frame) return null;
-      const ref = referenceFrame(), relative = FM.mul(FM.inv(ref), frame),
-        position = Array.from(relative.slice(12, 15)),
-        rotation = FM.euler(relative).map(v => v * 180 / Math.PI);
-      const basis=coordinateMode==='world'?FM.I():FM.rigid(frame),occurrence=objectOccurrenceTransform(),measurementBasis=occurrence?FM.mul(FM.inv(occurrence),basis):basis;
+      const ref = referenceFrame(), worldSpace = coordinateMode === 'world';
+      const cp = FrameWasmCore.coordPose({ explicitFrame: frame, refWorld: worldSpace ? null : ref, worldSpace });
+      const position = cp.status === 0 ? cp.position : Array.from(FM.mul(FM.inv(ref), frame).slice(12, 15));
+      const rotation = cp.status === 0 ? cp.rotation : FM.euler(FM.mul(FM.inv(ref), frame)).map(v => v * 180 / Math.PI);
+      const basis = cp.status === 0 ? cp.basis : (worldSpace ? FM.I() : FM.rigid(frame));
+      const occurrence = objectOccurrenceTransform(), measurementBasis = occurrence ? FM.mul(FM.inv(occurrence), basis) : basis;
       const key=relativeMeasurementKey(measurementBasis,geometryKey);
       const splineSize = selectionScope === 'components' ? splineSelectionSize(basis) : null;
       if (splineSize) {
@@ -46054,33 +46569,42 @@ window.frameEngine=(()=>{
       draw(changed || objectSelection.some(h => splineDisplays.has(h)), false, retained);
     }
     function applyObjectDelta(delta,before,roots=selectedRoots(),editPivot=pivotEditing,occurrence=objectOccurrenceTransform()){
-      if(FM.equal(delta,FM.I())){if(before.pivots||before.ancestorsFrozen){restoreFrames(before);delete before.pivots;delete before.ancestorsFrozen;}return;}
-      let stretch=delta._stretch||null,post=delta._post||null;
-      if(occurrence&&!FM.equal(delta,FM.I())){
-        const invOcc=FM.inv(occurrence);
-        delta=FM.mul(invOcc,FM.mul(delta,occurrence));
-        if(stretch){
-          const p=FM.point(invOcc,stretch.pivot);
-          if(stretch.uniform)stretch={uniform:true,k:stretch.k,pivot:p};
-          else if(stretch.axes)stretch={axes:stretch.axes.map(a=>FM.unit(FM.point(invOcc,a,0))),factors:stretch.factors,pivot:p};
-          else stretch={axis:FM.unit(FM.point(invOcc,stretch.axis,0)),k:stretch.k,pivot:p};
+      before.editPivot=!!editPivot;
+      if(!delta._stretch&&FM.equal(delta,FM.I(),0)){
+        if(before.pivots||before.ancestorsFrozen){restoreFrames(before);delete before.pivots;delete before.ancestorsFrozen;}
+        return;
+      }
+      const saved=before.worlds,id12=FM.pack(FM.I());
+      const rowHashes=[],hashToIdx=new Map(),rootSet=new Set(roots);
+      const addRow=h=>{let i=hashToIdx.get(h);if(i===undefined){i=rowHashes.length;hashToIdx.set(h,i);rowHashes.push(h);}return i;};
+      for(const h of roots){addRow(h);const p=transformParent(h);if(p)addRow(p);}
+      if(!editPivot){
+        const allObjs=poseObjects(),txKids=new Map();
+        for(const o of allObjs){const tp=transformParent(o.hash);if(tp){let list=txKids.get(tp);if(!list)txKids.set(tp,list=[]);list.push(o.hash);}}
+        const stack=[...roots];
+        while(stack.length){
+          const cur=stack.pop();
+          for(const ch of txKids.get(cur)||[]){if(!hashToIdx.has(ch)){addRow(ch);stack.push(ch);}}
         }
-        if(post)post=FM.mul(invOcc,FM.mul(post,occurrence));
       }
-      const applyWorld=w=>{
-        if(!stretch)return FM.mul(delta,w);
-        let m=w;
-        if(stretch.uniform)m=FM.applyUniformScale(m,stretch.k,stretch.pivot);
-        else if(stretch.axes){for(let k=0;k<3;k++)if(stretch.factors[k]!==1)m=FM.applyStretch(m,stretch.axes[k],stretch.factors[k],stretch.pivot);}
-        else m=FM.applyStretch(m,stretch.axis,stretch.k,stretch.pivot);
-        return post?FM.mul(post,m):m;
-      };
+      const rows=rowHashes.map(h=>{
+        const tp=transformParent(h),rec=before.records?.get(h);
+        return {
+          txParent:tp&&hashToIdx.has(tp)?hashToIdx.get(tp):0xffffffff,
+          isRoot:rootSet.has(h),
+          local:rec?.matrix||nativeValue(h,'matrix')||id12,
+          pivot:before.pivots?.get(h)||rec?.pivot||objectPivot(h),
+          world:saved?.get(h)||objectWorld(h)
+        };
+      });
+      const res=FrameWasmCore.applyObjectDelta(delta,rows,{occurrence,editPivot,checkInvert:!!delta._stretch});
+      if(res.status===1){
+        if(before.pivots||before.ancestorsFrozen){restoreFrames(before);delete before.pivots;delete before.ancestorsFrozen;}
+        return;
+      }
+      if(res.status!==0)throw Object.assign(Error(res.status===4?'Transform overflows finite range':'Transform is not finite and invertible'),{code:'INVALID_ARGUMENT'});
       freezeObjectFrames(before,roots,editPivot);
-      const saved = before.worlds;
-      if(editPivot){for(const h of roots){const original=before.pivots.get(h),world=saved.get(h);putFrame(h,'pivot',FM.mul(FM.inv(world),FM.mul(delta,FM.mul(world,original))));}}
-      else{
-        for(const h of roots){const parent=transformParent(h),parentWorld=parent?saved.get(parent):FM.I();putFrame(h,'matrix',FM.mul(FM.inv(parentWorld),applyWorld(saved.get(h))));}
-      }
+      for(const u of res.updated)putFrame(rowHashes[u.index],editPivot?'pivot':'matrix',u.matrix);
       publishObjectFrames(before,roots,editPivot);
     }
     function poseRay(mesh, ray) {
@@ -46442,7 +46966,7 @@ window.frameEngine=(()=>{
         }
       }
       const world = Math.max(...selectionBox.max.map((v, i) => Math.abs(v - selectionBox.min[i])));
-      return Math.max(Number.MIN_VALUE, Math.max(rest, world) * 2 ** -20);
+      return FrameWasmCore.minScaleSize(rest, world);
     }
     function scaleResponse(axis, pivot, extent) {
       if (auxiliaryState()?.kind === 'mapping') return 2;
@@ -46492,28 +47016,23 @@ window.frameEngine=(()=>{
     }
     function beginNumeric(){if(!scene||!selectionBox||editFinishing||nativeIOBusy)return null;const t=transformTransaction();coreNumeric=t;return t;}
     function numericDelta(t,channel,index,value){
-      const s=t.state,frame=t.frame,pivot=Array.from(frame.slice(12,15)),ref=referenceFrame();let delta=FM.I();
-      if(channel==='position'){const p=[...s.position];p[index]=value;delta=FM.translation(FM.point(ref,FM.sub(p,s.position),0));}
-      if (channel === 'rotation') {
-        const e = [...s.rotation];
-        e[index] = value;
-        const local = FM.mul(FM.fromEuler(e.map(v => v * Math.PI / 180)),
-          FM.inv(FM.fromEuler(s.rotation.map(v => v * Math.PI / 180)))
-        ), rotationRef = FM.rigid(ref);
-        rotationRef.set([0, 0, 0], 12);
-        delta = FM.about(FM.mul(FM.mul(rotationRef, local), FM.inv(rotationRef)), pivot);
-      }
-      if (channel === 'size') {
-        if (pivotEditing) return FM.I();
-        if (!(s.size[index] > 0)) return FM.I();
-        value = Math.max(Math.min(s.size[index], minimumScaleSize()), value);
-        const k = value / s.size[index],
-          basis = coordinateMode === 'world' ? FM.I() : FM.rigid(frame),
-          axis = Array.from(basis.slice(index * 4, index * 4 + 3));
-        delta = FM.about(FM.stretch(axis, k), pivot);
-        delta._stretch = { axis, k, pivot };
-      }
-      return delta;
+      const s=t.state,frame=t.frame,ref=referenceFrame();
+      const ch=channel==='position'?0:channel==='rotation'?1:2;
+      const res=FrameWasmCore.transformDelta({
+        selectionFrame:frame,
+        referenceFrame:ref,
+        basis:coordinateMode==='world'?FM.I():FM.rigid(frame),
+        position:s.position,
+        rotation:s.rotation,
+        currentSize:s.size,
+        minScaleFloor:ch===2?minimumScaleSize():0,
+        channel:ch,
+        axis:index,
+        value,
+        editPivot:pivotEditing,
+        strictSize:false
+      },0);
+      return res.status===0?res.delta:FM.I();
     }
     function applyObjectPosition(t,axis,value){
       const before=t.before,hash=t.roots[0],parent=transformParent(hash);
@@ -46688,7 +47207,7 @@ window.frameEngine=(()=>{
         }
       }
       if(!roots.length)return;
-      const before = snapshotFrames();
+      const before = snapshotFrames(roots, false);
       freezePivots(roots);
       for (const [h, next] of updates) putFrame(h, 'matrix', next);
       syncPoseWorld();syncReplicas();selectionBox=all?null:objectBoundsUnion(hashes);if(!commitFrames(before))notifyTransformUI();draw();
@@ -46696,21 +47215,25 @@ window.frameEngine=(()=>{
     function autoPivot(){
       const f = selectionFrame();
       if (!f) return;
-      const before = snapshotFrames(), box = selectionBox,
+      const isObjects = selectionScope === 'objects', roots = isObjects ? selectedRoots() : [];
+      const before = snapshotFrames(isObjects ? roots : [], false);
+      if (isObjects) before.editPivot = true;
+      const box = selectionBox,
         eye = cameraRay(canvas.getBoundingClientRect().left + canvas.clientWidth / 2,
         canvas.getBoundingClientRect().top + canvas.clientHeight / 2
       ).origin.map((v, i) => v / scene.scale + scene.center[i]);
-      let best = null, distance = -Infinity;
-      for(let mask=0;mask<8;mask++){const p=box.min.map((v,i)=>mask>>i&1?box.max[i]:v),d=FM.dot(FM.sub(p,eye),FM.sub(p,eye));if(d>distance){best=p;distance=d;}}
-      const occurrence=objectOccurrenceTransform();if(occurrence)best=FM.point(FM.inv(occurrence),best);
-      if (selectionScope === 'objects')
-        for (const h of selectedRoots()) {
-        const p = objectPivot(h);
-        p.set(FM.point(FM.inv(objectWorld(h)), best), 12);
-        putFrame(h, 'pivot', p);
+      const refOrigin = [box.min[0], box.min[1], box.min[2]],
+        boxMaxRel = [box.max[0] - refOrigin[0], box.max[1] - refOrigin[1], box.max[2] - refOrigin[2]];
+      const res = FrameWasmCore.autoPivot({
+        refOrigin, boxMinRel: [0, 0, 0], boxMaxRel, eyeWorld: eye,
+        occurrence: objectOccurrenceTransform()
+      }, isObjects ? roots.map(h => ({ world: objectWorld(h), pivot: objectPivot(h) })) : []);
+      if (res.status !== 0 && res.status !== 1) return;
+      if (isObjects) {
+        for (const u of res.updated) putFrame(roots[u.index], 'pivot', u.pivot);
       } else {
         componentPivot = FM.rigid(f);
-        componentPivot.set(best, 12);
+        componentPivot.set(res.bestWorld, 12);
       }
       const changed = syncReplicas();
       measurementCache = null;
@@ -59135,7 +59658,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         if (!action) continue;
         const refs = [
           action.before, action.after, action.frames, action.frameBefore, action.morphs,
-          action.appearance, action.position
+          action.appearance, action.position, action.transformBatch, action.componentPivot
         ];
         if (action.metadataReferences && refs.every((value, i) => value === action.metadataReferences[i]))
           continue;
@@ -59530,6 +60053,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }finally{appearanceRestorePin=null;}
       }else{
         if(action.position)restorePosition(action.position,back);
+        else if(action.transformBatch||action.componentPivot)restoreTransformBatch(action,back,plan);
         else restoreFrames(state,true,back?action.after:action.before);
         from.pop();
       }
@@ -59902,6 +60426,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
 
     function releaseEditHistory(){
       FrameWasmCore.journal.clear();
+      if(typeof liveBatchOverridden!=='undefined')liveBatchOverridden.clear();
       undoStack=[];
       frameUIUndoSequence=[];
       releaseRedo();
@@ -66549,34 +67074,97 @@ state.pending = false; }
       if(!present||edit.length!==6||!edit.every(Number.isFinite))
         throw Object.assign(Error('Position history no longer matches this document'),{code:'HISTORY_CONFLICT'});
     }
-    // A position, parent, property or selection may refer to a transient group or
+    function ownerAllowsLocalDrift(hash){
+      if((cameraNavigationRevisions.get(hash)||0)>0||typeof liveBatchOverridden!=='undefined'&&liveBatchOverridden.has(hash))return true;
+      const n=frameNodeByHash(hash),tracks=n&&frameChannels.get(n.id);
+      return !!(tracks&&(tracks.get('position')?.keys.size||tracks.get('rotation')?.keys.size||tracks.get('scale')?.keys.size));
+    }
+    function prepareTransformWrite(blob,back,links,frameState){
+      const id12=FM.pack(FM.I());
+      const read=hash=>{
+        if(links?.has(hash)&&links.get(hash)===undefined)return null;
+        if(frameState?.has(hash)){
+          const f=frameState.get(hash);
+          return f?{local:f.local,pivot:f.pivot,projection:f.projection,allowLocalDrift:ownerAllowsLocalDrift(hash)}:null;
+        }
+        if(!links?.has(hash)&&!frameNodeByHash(hash))return null;
+        return {
+          local:nativeValue(hash,'matrix')||id12,
+          pivot:nativeValue(hash,'pivot')||null,
+          projection:nativeValue(hash,'projection')||null,
+          allowLocalDrift:ownerAllowsLocalDrift(hash)
+        };
+      };
+      const writes=FrameWasmCore.replayTransformBatch(blob,read,back);
+      if(frameState){
+        for(const w of writes.edits){
+          const cur=read(w.hash);
+          if(!cur)continue;
+          frameState.set(w.hash,{
+            local:(w.mask&1)?w.local:cur.local,
+            pivot:(w.mask&2)?(w.hasPivot?w.pivot:null):cur.pivot,
+            projection:(w.mask&4)?(w.hasProjection?w.projection:null):cur.projection
+          });
+        }
+        for(const {owner,frame} of writes.frozenPivots){
+          const cur=read(owner);
+          if(!cur)continue;
+          let nextPiv=cur.pivot;
+          if(back){if(nextPiv&&FM.equal(nextPiv,frame,0))nextPiv=null;}
+          else if(!nextPiv)nextPiv=frame;
+          frameState.set(owner,{local:cur.local,pivot:nextPiv,projection:cur.projection});
+        }
+      }
+      return writes;
+    }
+    // A position, transform, parent, property or selection may refer to a transient group or
     // copy. Admit both journals in replay order before the first write.
     function prepareHistoryReplay(back,steps){
       const meta=back?metaUndo:metaRedo;
       const position=step=>step.kind==='metadata'&&meta[step.index].position;
+      const txBatch=step=>step.kind==='metadata'&&meta[step.index].transformBatch;
       if(!steps[0].group){
         const move=position(steps[0]);
         if(move)admitPosition(move);
+        const tb=txBatch(steps[0]);
+        if(tb)return new Map([[meta[steps[0].index],prepareTransformWrite(tb,back)]]);
         return null;
       }
       const stack=back?undoStack:redoStack;
       const copy=step=>step.kind==='metadata'&&meta[step.index].after?.copyLinks;
-      const last=steps.findLastIndex(step=>position(step)||copy(step)||
+      const last=steps.findLastIndex(step=>position(step)||txBatch(step)||copy(step)||
         step.kind==='ui'&&frameHierarchySnapshots.has(stack[step.index]));
       if(last<0)return null;
-      const plan=new Map(),links=new Map(),propState=new Map();
+      const plan=new Map(),links=new Map(),propState=new Map(),frameState=new Map(),id12=FM.pack(FM.I());
       let current,projection;
       function projectLinks(changes){
         for(const [hash,parent] of changes){
           links.set(hash,parent);
+          if(parent===undefined)frameState.delete(hash);
           if(current){
             if(parent===undefined)current.delete(hash);else current.add(hash);
           }
         }
       }
       for(let n=0;n<=last;n++){
-        const step=steps[n],i=step.index,move=position(step);
-        if(move)admitPosition(move,links);
+        const step=steps[n],i=step.index,move=position(step),tb=txBatch(step);
+        if(move){
+          admitPosition(move,links);
+          const cur=frameState.get(move.hash)||{local:nativeValue(move.hash,'matrix')||id12,pivot:nativeValue(move.hash,'pivot')||null,projection:nativeValue(move.hash,'projection')||null};
+          const nextLocal=FrameWasmCore.replayPosition(cur.local,move.edit,back);
+          frameState.set(move.hash,{local:nextLocal,pivot:cur.pivot,projection:cur.projection});
+          if(move.frozen)for(const [fh,fp] of move.frozen){
+            const fc=frameState.get(fh)||{local:nativeValue(fh,'matrix')||id12,pivot:nativeValue(fh,'pivot')||null,projection:nativeValue(fh,'projection')||null};
+            let nextP=fc.pivot;
+            if(back){if(nextP&&FM.equal(nextP,fp,0))nextP=null;}
+            else if(!nextP)nextP=fp;
+            frameState.set(fh,{local:fc.local,pivot:nextP,projection:fc.projection});
+          }
+        }
+        if(tb){
+          const action=meta[i];
+          plan.set(action,prepareTransformWrite(tb,back,links,frameState));
+        }
         if(copy(step)){
           const action=meta[i],{objects:copies,copyLinks:records}=action.after;
           projection??=historyRows(nodes);
@@ -66593,6 +67181,8 @@ state.pending = false; }
             projection.project(o.hash,back?null:{nativeHash:o.hash,type:o.spline?.type??(o.type===0?'group':'mesh'),
               params:o.spline?.params,visible:!!(f&1),enabled:!!(f&2),name:o.name??''});
             propState.delete(o.hash);
+            if(back)frameState.delete(o.hash);
+            else frameState.set(o.hash,{local:o.matrix?new Float64Array(o.matrix):id12,pivot:o.pivot?new Float64Array(o.pivot):null,projection:o.projection?new Float64Array(o.projection):null});
           }
           plan.set(action,changes);
           projectLinks(changes);
@@ -66605,9 +67195,10 @@ state.pending = false; }
               seen.add(o.hash);
               links.set(o.hash,o.parent??null);
               propState.set(o.hash,{visible:!!(f&1),enabled:!!(f&2),name:o.name??''});
+              frameState.set(o.hash,{local:o.matrix?new Float64Array(o.matrix):id12,pivot:o.pivot?new Float64Array(o.pivot):null,projection:o.projection?new Float64Array(o.projection):null});
             }
-            for(const row of nodes)if(!seen.has(row.nativeHash)){links.set(row.nativeHash,undefined);propState.delete(row.nativeHash);}
-            for(const [h] of [...links])if(!seen.has(h)){links.set(h,undefined);propState.delete(h);}
+            for(const row of nodes)if(!seen.has(row.nativeHash)){links.set(row.nativeHash,undefined);propState.delete(row.nativeHash);frameState.delete(row.nativeHash);}
+            for(const [h] of [...links])if(!seen.has(h)){links.set(h,undefined);propState.delete(h);frameState.delete(h);}
             current=null;
           }
         }
@@ -66617,8 +67208,17 @@ state.pending = false; }
         if(state.parentEdits||state.groupEdits||state.rowOrder||state.instanceEdit||state.propertyBatch){
           const writes=prepareHistoryWrite(state,back,links,projection,propState);
           plan.set(stack[i],writes);
-          if(writes.parents)for(const [hash,row] of writes.parents)links.set(hash,row.parent);
-          if(writes.groups)projectLinks(writes.groups);
+          if(writes.parents)for(const [hash,row] of writes.parents){
+            links.set(hash,row.parent);
+            const fc=frameState.get(hash)||{local:nativeValue(hash,'matrix')||id12,pivot:nativeValue(hash,'pivot')||null,projection:nativeValue(hash,'projection')||null};
+            frameState.set(hash,{local:row.local,pivot:fc.pivot,projection:fc.projection});
+          }
+          if(writes.groups){
+            projectLinks(writes.groups);
+            if(writes.groupRows)for(const gr of writes.groupRows){
+              frameState.set(gr.nativeHash,{local:gr.creationFrame?new Float64Array(gr.creationFrame):id12,pivot:gr.creationPivot?new Float64Array(gr.creationPivot):null,projection:null});
+            }
+          }
         }
         if(n<last&&state.shapeEdit){
           for(const r of state.shapeEdit){
@@ -66629,6 +67229,7 @@ state.pending = false; }
         }
         if(n<last&&state.nodes){
           propState.clear();
+          frameState.clear();
           projection=historyRows(state.nodes);
           if(!frameStableRows.has(stack[i])&&!state.groupEdits){
             if(!current){
@@ -66988,7 +67589,6 @@ state.pending = false; }
         }
       }
       for (const mesh of scene.meshes) {
-        if (mesh.replicaMatrix) continue;
         const entry = byHash.get(mesh.hashId);
         if (!entry) continue;
         const nextVis = !!entry.effectiveVisible && !mesh.frameSourceConsumed;
@@ -66997,7 +67597,18 @@ state.pending = false; }
           changed = true;
         }
       }
-      for (const d of splineDisplays.values()) {
+      for (const c of scene.curveReplicas || []) {
+        const entry = byHash.get(c.hashId);
+        if (!entry) continue;
+        const nextVis = !!entry.effectiveVisible && !c.frameSourceConsumed;
+        if (c.frameVisible !== nextVis) {
+          c.frameVisible = nextVis;
+          changed = true;
+        }
+      }
+      for (const h of byHash.keys()) {
+        const d = splineDisplays.get(h);
+        if (!d) continue;
         const n = frameNodeByHash(d.hash);
         let vis = !!n, generated = false, p = n;
         while (p) {
@@ -67018,13 +67629,13 @@ state.pending = false; }
         }
       }
       if (opts.needsReplicas) {
-        if (syncReplicas()) changed = true;
+        if (syncReplicas(opts.replicaOwners || null)) changed = true;
       }
       if (changed || opts.hasLight || opts.pluginSync) {
+        if (changed && objectSelectionOccurrence) objectSelectionOccurrence.epoch = -1;
         if (selectionScope === 'objects' && objectSelection.length)
           selectionBox = objectBoundsUnion();
         visibilityEpoch++;
-        geometryPoseEpoch++;
         deferHoverMaps();
         sceneFrameDirty = true;
         draw(true);
@@ -67104,6 +67715,7 @@ state.pending = false; }
     function nativeSceneEvent(name, preparedImages, validatedGroups = null) {
       FrameAuthorData.reset();
       cameraNavigationRevisions.clear();
+      if(typeof liveBatchOverridden!=='undefined')liveBatchOverridden.clear();
       splineMaterialOrigins.clear();
       endPolygonTool();
       polygonTools.soft = false;
@@ -78400,47 +79012,33 @@ return splinePipelinePromise;
         if (a.coordinates) setTransformOptions({ coordinates: a.coordinates });
         coordinateState();
         await measureQueue;
-        const state = coordinateState();
-        if (a.size?.some((v, k) => state.size[k] > 0 ? v < Math.min(state.size[k], minimumScaleSize()) : v !== 0))
+        const state = coordinateState(), minFloor = a.size ? minimumScaleSize() : 0;
+        if (a.size?.some((v, k) => state.size[k] > 0 ? v < Math.min(state.size[k], minFloor) : v !== 0))
           fail('INVALID_ARGUMENT', 'Size is below the native minimum or changes a flat dimension');
         const t = beginNumeric();
         if (!t) fail('BUSY', 'Numeric transform is unavailable');
         try {
-          const pivot = Array.from(t.frame.slice(12, 15)), ref = referenceFrame(), rotationRef =
-            FM.rigid(ref);
-          rotationRef.set([0, 0, 0], 12);
-          let delta = FM.I(), stretchMeta = null, postDelta = FM.I();
-          if (a.size) {
-            const scale = FM.I(), basis = coordinateMode === 'world' ? FM.I() : FM.rigid(t.frame);
-            basis.set([0, 0, 0], 12);
-            const factors = [0, 1, 2].map(k => t.state.size[k] > 0 ? a.size[k] / t.state.size[k] : 1);
-            for (let k = 0; k < 3; k++) scale[k * 5] = factors[k];
-            delta = FM.about(FM.mul(basis, FM.mul(scale, FM.inv(basis))), pivot);
-            stretchMeta = {
-              axes: [0, 4, 8].map(i => Array.from(basis.slice(i, i + 3))), factors, pivot
-            };
-          }
-          if (a.rotation) {
-            const rotation = FM.mul(FM.fromEuler(a.rotation.map(v => v * Math.PI / 180)),
-              FM.inv(FM.fromEuler(t.state.rotation.map(v => v * Math.PI / 180)))
-            ),
-              rotD = FM.about(FM.mul(rotationRef, FM.mul(rotation, FM.inv(rotationRef))), pivot);
-            delta = FM.mul(rotD, delta);
-            postDelta = FM.mul(rotD, postDelta);
-          }
-          if (a.position) {
-            const transD = FM.translation(FM.point(ref, FM.sub(a.position, t.state.position), 0));
-            delta = FM.mul(transD, delta);
-            postDelta = FM.mul(transD, postDelta);
-          }
-          if (stretchMeta) {
-            delta._stretch = stretchMeta;
-            if (!FM.equal(postDelta, FM.I())) delta._post = postDelta;
-          }
-          if (!FM.invertible(delta))
-            fail('INVALID_ARGUMENT', 'Transform is not finite and invertible');
+          const res = FrameWasmCore.transformDelta({
+            selectionFrame: t.frame,
+            referenceFrame: referenceFrame(),
+            basis: coordinateMode === 'world' ? FM.I() : FM.rigid(t.frame),
+            position: t.state.position,
+            rotation: t.state.rotation,
+            currentSize: t.state.size,
+            positionTarget: a.position,
+            rotationTarget: a.rotation,
+            sizeTarget: a.size,
+            minScaleFloor: minFloor,
+            editPivot: pivotEditing,
+            strictSize: true
+          }, 1);
+          if (res.status !== 0 && res.status !== 1)
+            fail('INVALID_ARGUMENT', res.status === 5 || res.status === 6
+              ? 'Size is below the native minimum or changes a flat dimension'
+              : res.status === 7 ? 'Invalid size or Pivot Edit is active'
+              : 'Transform is not finite and invertible');
           t.kind = a.position && !a.rotation && !a.size ? 'move' : 'numeric';
-          if (!FM.equal(delta, FM.I())) applyNumericDelta(t, delta);
+          if (res.status === 0) applyNumericDelta(t, res.delta);
           finishNumeric(t, true);
           await editSerial;
           await settle();
@@ -78453,105 +79051,48 @@ return splinePipelinePromise;
       register('transform.setLiveBatch', a => {
         const coords=a.coordinates||'local';
         if(!scene)fail('NOT_READY','Scene is not ready');
-        const planned=[];
-        const stagedWorld=new Map(),stagedLocal=new Map();
-        const getLocal=h=>stagedLocal.get(h)||objectLocal(h);
-        const getWorld=h=>{
-          if(stagedWorld.has(h))return stagedWorld.get(h);
-          const p=transformParent(h);
-          if(!p)return objectWorld(h);
-          let anc=p,dirty=false;
-          const seen=new Set();
-          while(anc&&!seen.has(anc)){
-            seen.add(anc);
-            if(stagedWorld.has(anc)||stagedLocal.has(anc)){dirty=true;break;}
-            anc=transformParent(anc);
-          }
-          if(!dirty)return objectWorld(h);
-          const w=FM.mul(getWorld(p),getLocal(h));
-          stagedWorld.set(h,w);
-          return w;
-        };
-        const depthOf=h=>{
-          let d=0,cur=transformParent(h);
-          const seen=new Set();
-          while(cur&&!seen.has(cur)){seen.add(cur);d++;cur=transformParent(cur);}
-          return d;
-        };
-        const validAffine = m => {
-          if (!m || m.length < 16) return false;
-          for (let i = 0; i < 16; i++) if (!Number.isFinite(m[i])) return false;
-          return FM.invertible(m);
-        };
-        const entries=a.items.map((item,idx)=>{const n=resolve(item.id);return{item,idx,n,depth:depthOf(n.nativeHash)};});
-        entries.sort((x,y)=>(x.depth-y.depth)||(x.idx-y.idx));
-        for(const {item,n} of entries){
+        const nodeHashes=[],hashToIdx=new Map();
+        const addNode=h=>{let i=hashToIdx.get(h);if(i===undefined){i=nodeHashes.length;hashToIdx.set(h,i);nodeHashes.push(h);}return i;};
+        const itemsList=[];
+        for(const item of a.items){
+          const n=resolve(item.id);
           if(!item.matrix&&!item.position&&!item.rotation&&!item.scale)fail('INVALID_ARGUMENT','Each item requires matrix, position, rotation, or scale');
           if(item.scale?.some(v=>!(v>0&&Number.isFinite(v))))fail('INVALID_ARGUMENT','Scale components must be positive finite numbers');
-          let target;
-          if(item.matrix){
-            if (Math.abs(item.matrix[3]) > 1e-9 || Math.abs(item.matrix[7]) > 1e-9 ||
-                Math.abs(item.matrix[11]) > 1e-9 || Math.abs(item.matrix[15] - 1) > 1e-9)
-              fail('INVALID_ARGUMENT', 'Matrix must be a valid column-major 4x4 affine matrix');
-            target=Float64Array.from(item.matrix);
-            if(!validAffine(target))fail('INVALID_ARGUMENT','Matrix must be finite and invertible');
-          }else{
-            const cur=coords==='world'?getWorld(n.nativeHash):getLocal(n.nativeHash);
-            if(!item.rotation&&!item.scale){
-              target=Float64Array.from(cur);
-              target[12]=item.position[0];target[13]=item.position[1];target[14]=item.position[2];target[15]=1;
-            }else{
-              const sx0=Math.hypot(cur[0],cur[1],cur[2])||1,sy0=Math.hypot(cur[4],cur[5],cur[6])||1,sz0=Math.hypot(cur[8],cur[9],cur[10])||1;
-              const sc=item.scale||[sx0,sy0,sz0];
-              const basis=item.rotation?FM.fromEuler(item.rotation.map(v=>v*Math.PI/180)):FM.rigid(cur);
-              target=FM.I();
-              for(let col=0;col<3;col++){
-                const s=sc[col];
-                target[col*4+0]=basis[col*4+0]*s;
-                target[col*4+1]=basis[col*4+1]*s;
-                target[col*4+2]=basis[col*4+2]*s;
-              }
-              const pos=item.position||[cur[12],cur[13],cur[14]];
-              target[12]=pos[0];target[13]=pos[1];target[14]=pos[2];target[15]=1;
-            }
-            if(!validAffine(target))fail('INVALID_ARGUMENT','Transform is not finite and invertible');
-          }
-          const parent=transformParent(n.nativeHash);
-          let local=target;
-          if(coords==='world'&&parent){
-            const invP=FM.inv(getWorld(parent));
-            if(!validAffine(invP))fail('INVALID_ARGUMENT','Parent transform is not invertible');
-            local=FM.mul(invP,target);
-          }
-          if(!validAffine(local))
-            fail('INVALID_ARGUMENT','Transform is not finite and invertible in parent space');
-          const world=coords==='world'?target:(parent?FM.mul(getWorld(parent),local):local);
-          if(!validAffine(world))
-            fail('INVALID_ARGUMENT','Transform overflows finite range');
-          stagedLocal.set(n.nativeHash,local);
-          stagedWorld.set(n.nativeHash,world);
-          planned.push({hash:n.nativeHash,local});
+          const idx=addNode(n.nativeHash);
+          itemsList.push({nodeIndex:idx,matrix:item.matrix,position:item.position,rotation:item.rotation,scale:item.scale});
         }
-        stagedWorld.clear();
-        for(const p of planned)if(!validAffine(getWorld(p.hash)))fail('INVALID_ARGUMENT','Transform overflows finite range');
-        if(typeof nodes!=='undefined'){
-          for(const nd of nodes){
-            const nh=nd?.nativeHash;
-            if(!nh||stagedLocal.has(nh))continue;
-            let anc=transformParent(nh),touched=false;
-            const seen=new Set();
-            while(anc&&!seen.has(anc)){
-              seen.add(anc);
-              if(stagedLocal.has(anc)){touched=true;break;}
-              anc=transformParent(anc);
-            }
-            if(touched&&!validAffine(getWorld(nh)))fail('INVALID_ARGUMENT','Descendant transform overflows finite range');
-          }
+        const allObjs=poseObjects(),txKids=new Map();
+        for(const o of allObjs){
+          const tp=transformParent(o.hash);
+          if(tp){let list=txKids.get(tp);if(!list)txKids.set(tp,list=[]);list.push(o.hash);}
         }
-        for(const p of planned)putFrame(p.hash,'matrix',p.local);
+        const stack=nodeHashes.slice();
+        while(stack.length){
+          const cur=stack.pop();
+          for(const ch of txKids.get(cur)||[]){if(!hashToIdx.has(ch)){addNode(ch);stack.push(ch);}}
+        }
+        for(const h of nodeHashes.slice()){
+          let p=transformParent(h),guard=0;
+          while(p&&guard++<allObjs.length){if(!hashToIdx.has(p))addNode(p);p=transformParent(p);}
+        }
+        const nodesList=nodeHashes.map(h=>{
+          const tp=transformParent(h);
+          return {
+            txParent:tp&&hashToIdx.has(tp)?hashToIdx.get(tp):0xffffffff,
+            local:objectLocal(h),
+            world:objectWorld(h)
+          };
+        });
+        const planned=FrameWasmCore.planLiveBatch(nodesList,itemsList,coords==='world');
+        if(planned.status!==0&&planned.status!==1)fail('INVALID_ARGUMENT',planned.error||'Transform is not finite and invertible');
+        for(const u of planned.updated){
+          const h=nodeHashes[u.index];
+          putFrame(h,'matrix',u.local);
+          liveBatchOverridden.add(h);
+        }
         syncPoseWorld();notifyTransformUI();draw(false);
-        if(planned.length)notifyProgramTransform();
-        return {updated:planned.length,coordinates:coords};
+        if(planned.updated.length)notifyProgramTransform();
+        return {updated:itemsList.length,coordinates:coords};
       });
       register('measure.gap', async a => {
         const resolveSet = v => (Array.isArray(v) ? v : [v]).map(resolve);

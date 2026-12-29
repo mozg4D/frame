@@ -259,9 +259,6 @@ size_t utf8NextChar(const std::string& s, size_t pos);
 
 std::string withCaretMarker(const std::string& s, size_t caret);
 
-// Display-only zero tolerance (16 machine epsilons at vector scale; never mutates underlying authored value!)
-f64 clampDisplayZero(f64 v, f64 scaleRef);
-
 editor::NumericScrubSpec toNumericScrubSpec(const EditorUi::NumericFieldSpec& spec);
 
 f64 niceGridStep(f64 span, f64 targetDivs);

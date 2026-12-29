@@ -2022,7 +2022,7 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     // Record before the delete so Undo restores the Target first.
     if (!freezeDelta.items.empty()) {
         for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
-        hist.ops.push_back(std::move(freezeDelta));
+        appendTransformBatch(hist, freezeDelta, false);
     }
 
     // Exit any active MorphEditSession on deleted entities BEFORE snapshotting so
@@ -2528,8 +2528,7 @@ bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
     if (recordUndo) {
         HistoryEntry h{};
         h.label = (factor > 1.0) ? "Rescale x10" : "Rescale /10";
-        h.ops.push_back(std::move(delta));
-        commitHistory(std::move(h));
+        if (appendTransformBatch(h, delta, false)) commitHistory(std::move(h));
     }
     return true;
 }
@@ -2674,48 +2673,35 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
     if (!anyPt) return false;
 
     const Vec3d eyeMm = cameraEyeWorld ? (*cameraEyeWorld * 1000.0) : Vec3d{-7071.0678, 5000.0, -7071.0678};
-    const Vec3d eyeRelMm = eyeMm - refOriginMm;
-    Vec3d bestRelMm = boxMin;
-    f64 bestDistSq = -1.0;
-    for (int mask = 0; mask < 8; ++mask) {
-        const Vec3d corner{
-            (mask & 1) ? boxMax.x : boxMin.x,
-            (mask & 2) ? boxMax.y : boxMin.y,
-            (mask & 4) ? boxMax.z : boxMin.z
-        };
-        const Vec3d diff = corner - eyeRelMm;
-        const f64 d2 = dot(diff, diff);
-        if (d2 > bestDistSq) {
-            bestDistSq = d2;
-            bestRelMm = corner;
-        }
+    editor::transform::AutoPivotHeader hdr{};
+    hdr.refOriginMm   = refOriginMm;
+    hdr.boxMinRelMm   = boxMin;
+    hdr.boxMaxRelMm   = boxMax;
+    hdr.eyeWorldMm    = eyeMm;
+    hdr.hasOccurrence = applySym ? 1u : 0u;
+    if (applySym) {
+        Mat4d symMm = activeSymOcc_.sourceToOcc;
+        symMm.m[12] *= 1000.0; symMm.m[13] *= 1000.0; symMm.m[14] *= 1000.0;
+        hdr.occurrence = symMm.packedAffine();
     }
+    std::vector<editor::transform::AutoPivotRow> rows(roots.size());
+    for (size_t i = 0; i < roots.size(); ++i) {
+        const u32 slot = handles_.toDense(roots[i]);
+        rows[i].world = worldTransforms_[slot].packedMm();
+        rows[i].pivot = localPivots_[slot].packedMm();
+    }
+    const auto st = editor::transform::planAutoPivot(hdr, rows);
+    if (st != editor::transform::Status::Ok) return st == editor::transform::Status::Unchanged;
 
     TransformDeltaEntry delta{};
     delta.items.reserve(roots.size());
-
-    for (EntityId id : roots) {
+    for (size_t i = 0; i < roots.size(); ++i) {
+        if (!(rows[i].flags & editor::transform::kRootChanged)) continue;
+        const EntityId id = roots[i];
         const u32 slot = handles_.toDense(id);
-        const Mat4d beforePivotMm = localPivots_[slot].millimetres();
-        Mat4d afterPivotMm = beforePivotMm;
-        Mat4d rootW = worldTransforms_[slot].millimetres();
-        Vec3d relTarget = (refOriginMm - rootW.translationVec()) + bestRelMm;
-        if (applySym) {
-            Mat4d symMm = activeSymOcc_.sourceToOcc;
-            symMm.m[12] *= 1000.0; symMm.m[13] *= 1000.0; symMm.m[14] *= 1000.0;
-            const Vec3d worldBestMm = Mat4d::inverseAffine(symMm).transformPoint(refOriginMm + bestRelMm);
-            relTarget = worldBestMm - rootW.translationVec();
-        }
-        Mat4d linearW = rootW;
-        linearW.m[12] = linearW.m[13] = linearW.m[14] = 0.0;
-        const Vec3d chosenLocalMm = Mat4d::inverseAffine(linearW).transformVector(relTarget);
-        afterPivotMm.m[12] = chosenLocalMm.x;
-        afterPivotMm.m[13] = chosenLocalMm.y;
-        afterPivotMm.m[14] = chosenLocalMm.z;
-        if (mat4dAlmostEqual(beforePivotMm, afterPivotMm)) continue;
-
         const auto prior = localPivots_[slot];
-        const auto afterFrame = SceneFrame::fromMm(afterPivotMm);
+        const auto afterFrame = SceneFrame::fromMm(rows[i].pivot);
+        if (mat4dAlmostEqual(prior.millimetres(), afterFrame.millimetres())) continue;
         setLocalPivot(id, afterFrame);
         delta.items.push_back({id, localTransforms_[slot], localTransforms_[slot], prior, afterFrame, true, guids_[slot]});
     }
@@ -2723,8 +2709,7 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
     if (!delta.items.empty() && recordUndo) {
         HistoryEntry h{};
         h.label = "Auto Pivot";
-        h.ops.push_back(std::move(delta));
-        commitHistory(std::move(h));
+        if (appendTransformBatch(h, delta, false)) commitHistory(std::move(h));
     }
     return true;
 }
@@ -2944,7 +2929,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         TransformDeltaEntry freezeDelta{};
         if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
             for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
-            if (recordUndo) hist.ops.push_back(std::move(freezeDelta));
+            if (recordUndo) appendTransformBatch(hist, freezeDelta, false);
         }
         for (EntityId child : toDestroy) {
             if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(child)});
@@ -2974,7 +2959,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 }
             }
             if (recordUndo && !childShiftDelta.items.empty()) {
-                hist.ops.push_back(std::move(childShiftDelta));
+                appendTransformBatch(hist, childShiftDelta, false);
             }
             CanonicalMesh copy = (*canonicalMeshesMut_)[before.meshIndex];
             copy.localOrigin = {0.0, 0.0, 0.0};
@@ -3088,7 +3073,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         TransformDeltaEntry freezeDelta{};
         if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
             for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
-            if (recordUndo) hist.ops.push_back(std::move(freezeDelta));
+            if (recordUndo) appendTransformBatch(hist, freezeDelta, false);
         }
 
         for (EntityId desc : toDestroy) {

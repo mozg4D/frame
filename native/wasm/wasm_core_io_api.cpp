@@ -5,6 +5,7 @@
 #include "editor/selection.hpp"
 #include "editor/parent_edit.hpp"
 #include "editor/property_edit.hpp"
+#include "editor/transform_edit.hpp"
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
@@ -587,7 +588,174 @@ FRAME_WASM_EXPORT const double* frame_wasm_inverse_affine_v1(
     double cx, double cy, double cz, double tx, double ty, double tz) {
     static Mat4d inverse;
     const Mat4d a{{ax, ay, az, 0, bx, by, bz, 0, cx, cy, cz, 0, tx, ty, tz, 1}};
-    return Mat4d::tryInverseAffine(a, inverse) ? inverse.m : nullptr;
+    return editor::transform::tryInverseAffine(a, inverse) ? inverse.m : nullptr;
+}
+
+FRAME_WASM_EXPORT const double* frame_wasm_rigid_frame_v1(
+    double ax, double ay, double az, double bx, double by, double bz,
+    double cx, double cy, double cz, double tx, double ty, double tz) {
+    static Mat4d out;
+    const Mat4d a{{ax, ay, az, 0, bx, by, bz, 0, cx, cy, cz, 0, tx, ty, tz, 1}};
+    out = editor::transform::rigidFrame(a);
+    return out.m;
+}
+
+FRAME_WASM_EXPORT const double* frame_wasm_euler_xyz_v1(
+    uint32_t mode, double a0, double a1, double a2,
+    double b0, double b1, double b2, double c0, double c1, double c2) {
+    static Mat4d out;
+    if (mode == 0u) {
+        const Mat4d a{{a0, a1, a2, 0, b0, b1, b2, 0, c0, c1, c2, 0, 0, 0, 0, 1}};
+        const Vec3d e = editor::transform::extractEulerXYZ(a);
+        out = Mat4d{};
+        out.m[0] = e.x;
+        out.m[1] = e.y;
+        out.m[2] = e.z;
+        return out.m;
+    }
+    if (mode == 1u) {
+        out = editor::transform::fromEulerXYZ({a0, a1, a2});
+        return out.m;
+    }
+    return nullptr;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_apply_stretch_v1(double* words, uint32_t uniform) {
+    if (!positionSpan(words, 19) || uniform > 1u) return 0u;
+    for (int i = 0; i < 15; ++i) if (!std::isfinite(words[i])) return 0u;
+    if (!std::isfinite(words[18])) return 0u;
+    const Mat4d m = positionFrame(words);
+    const Vec3d pivot{words[12], words[13], words[14]};
+    const Vec3d axis{words[15], words[16], words[17]};
+    const double factor = words[18];
+    if (!uniform && (!std::isfinite(axis.x) || !std::isfinite(axis.y) || !std::isfinite(axis.z) ||
+                     std::max({std::abs(axis.x), std::abs(axis.y), std::abs(axis.z)}) == 0.0)) {
+        return 0u;
+    }
+    const Mat4d out = uniform
+        ? editor::transform::applyUniformScaleAbout(m, factor, pivot)
+        : editor::transform::applyStretchAbout(m, axis, factor, pivot);
+    std::memcpy(words, out.packedAffine().data(), 12 * sizeof(double));
+    return 1u;
+}
+
+FRAME_WASM_EXPORT double frame_wasm_roundoff_tolerance_v1(const double* values, uint32_t count) {
+    if (count == 0u) return 0.0;
+    if (!values || count > UINT32_MAX / sizeof(double) ||
+        reinterpret_cast<uintptr_t>(values) % alignof(double) != 0u ||
+        !validInputBytes(values, static_cast<size_t>(count) * sizeof(double))) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return frame::numericRoundoffTolerance({values, count});
+}
+
+FRAME_WASM_EXPORT double frame_wasm_min_scale_size_v1(double restMaxAbs, double worldSpanMax) {
+    return editor::transform::minimumScaleSize(restMaxAbs, worldSpanMax);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_coord_pose_v1(void* packet) {
+    using namespace editor::transform;
+    if (!packet || reinterpret_cast<uintptr_t>(packet) % alignof(CoordPoseRequest) != 0u ||
+        !validInputBytes(packet, sizeof(CoordPoseRequest))) {
+        return static_cast<uint32_t>(Status::InvalidInput);
+    }
+    CoordPoseRequest req{};
+    std::memcpy(&req, packet, sizeof(req));
+    CoordPose pose{};
+    const Status st = computeCoordPose(req, pose);
+    if (st == Status::Ok) std::memcpy(packet, &pose, sizeof(pose));
+    return static_cast<uint32_t>(st);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_transform_delta_v1(void* packet, uint32_t mode) {
+    using namespace editor::transform;
+    if (!packet || mode > 1u ||
+        reinterpret_cast<uintptr_t>(packet) % alignof(TransformDeltaRequest) != 0u ||
+        !validInputBytes(packet, sizeof(TransformDeltaRequest))) {
+        return static_cast<uint32_t>(Status::InvalidInput);
+    }
+    TransformDeltaRequest req{};
+    std::memcpy(&req, packet, sizeof(req));
+    WorldDelta delta{};
+    Status st = Status::InvalidInput;
+    if (mode == 0u) {
+        if (req.channel > 2u) return static_cast<uint32_t>(Status::InvalidInput);
+        st = buildNumericDelta(req.pose, req.currentSizeMm, req.spec.minScaleFloorMm,
+                               static_cast<Channel>(req.channel), req.axis, req.value,
+                               (req.spec.flags & kApplyEditPivot) != 0u,
+                               (req.spec.flags & kApplyStrictSize) != 0u, delta);
+    } else {
+        st = buildTransformApplyDelta(req.pose, req.currentSizeMm, req.spec, delta);
+    }
+    if (st == Status::Ok) std::memcpy(packet, &delta, sizeof(delta));
+    return static_cast<uint32_t>(st);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_apply_object_delta_v1(
+    const void* header, editor::transform::ObjectDeltaRow* rows, uint32_t rowCount) {
+    using namespace editor::transform;
+    if (!header || reinterpret_cast<uintptr_t>(header) % alignof(ObjectDeltaHeader) != 0u ||
+        !validInputBytes(header, sizeof(ObjectDeltaHeader))) {
+        return static_cast<uint32_t>(Status::InvalidInput);
+    }
+    if (rowCount > 0u) {
+        if (!rows || rowCount > UINT32_MAX / sizeof(ObjectDeltaRow) ||
+            reinterpret_cast<uintptr_t>(rows) % alignof(ObjectDeltaRow) != 0u ||
+            !validInputBytes(rows, static_cast<size_t>(rowCount) * sizeof(ObjectDeltaRow))) {
+            return static_cast<uint32_t>(Status::InvalidInput);
+        }
+    }
+    ObjectDeltaHeader hdr{};
+    std::memcpy(&hdr, header, sizeof(hdr));
+    return static_cast<uint32_t>(planObjectDelta({rows, rowCount}, hdr));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plan_live_batch_v1(
+    editor::transform::LiveBatchNode* nodes, uint32_t nodeCount,
+    const editor::transform::LiveBatchItem* items, uint32_t itemCount, uint32_t worldSpace) {
+    using namespace editor::transform;
+    setLastError("");
+    if (worldSpace > 1u) {
+        setLastError("Invalid coordinate space");
+        return static_cast<uint32_t>(Status::InvalidInput);
+    }
+    if (nodeCount > 0u && (!nodes || nodeCount > UINT32_MAX / sizeof(LiveBatchNode) ||
+        reinterpret_cast<uintptr_t>(nodes) % alignof(LiveBatchNode) != 0u ||
+        !validInputBytes(nodes, static_cast<size_t>(nodeCount) * sizeof(LiveBatchNode)))) {
+        setLastError("Invalid live transform nodes");
+        return static_cast<uint32_t>(Status::InvalidInput);
+    }
+    if (itemCount > 0u && (!items || itemCount > UINT32_MAX / sizeof(LiveBatchItem) ||
+        reinterpret_cast<uintptr_t>(items) % alignof(LiveBatchItem) != 0u ||
+        !validInputBytes(items, static_cast<size_t>(itemCount) * sizeof(LiveBatchItem)))) {
+        setLastError("Invalid live transform items");
+        return static_cast<uint32_t>(Status::InvalidInput);
+    }
+    const Status st = planLiveBatch({nodes, nodeCount}, {items, itemCount}, worldSpace != 0u);
+    if (st == Status::SingularFrame) setLastError("Transform matrix must be invertible");
+    else if (st == Status::Overflow) setLastError("Transform exceeds finite Float64 range");
+    else if (st == Status::Cycle) setLastError("Transform hierarchy cycle");
+    else if (st == Status::InvalidInput) setLastError("Invalid live transform item");
+    return static_cast<uint32_t>(st);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_auto_pivot_v1(
+    void* header, editor::transform::AutoPivotRow* roots, uint32_t rootCount) {
+    using namespace editor::transform;
+    if (!header || reinterpret_cast<uintptr_t>(header) % alignof(AutoPivotHeader) != 0u ||
+        !validInputBytes(header, sizeof(AutoPivotHeader))) {
+        return static_cast<uint32_t>(Status::InvalidInput);
+    }
+    if (rootCount > 0u && (!roots || rootCount > UINT32_MAX / sizeof(AutoPivotRow) ||
+        reinterpret_cast<uintptr_t>(roots) % alignof(AutoPivotRow) != 0u ||
+        !validInputBytes(roots, static_cast<size_t>(rootCount) * sizeof(AutoPivotRow)))) {
+        return static_cast<uint32_t>(Status::InvalidInput);
+    }
+    AutoPivotHeader hdr{};
+    std::memcpy(&hdr, header, sizeof(hdr));
+    const Status st = planAutoPivot(hdr, {roots, rootCount});
+    if (st == Status::Ok || st == Status::Unchanged) std::memcpy(header, &hdr, sizeof(hdr));
+    return static_cast<uint32_t>(st);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_position_v1(double* words, uint32_t axis, double value, uint32_t objectSpace) {
@@ -1528,6 +1696,255 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_property_paint_v1(const uint8_t* data, u32
     if (!editor::property::encodePropertyBatch(batch, out)) {
         setLastError("Invalid property paint state");
         return 0u;
+    }
+    return storeBytesResult(std::move(out));
+}
+
+// Plan a TransformBatch from binary request + frozen-pivot records and emit
+// an immutable FTB\x01 wire blob (or empty bytes on no-op).
+FRAME_WASM_EXPORT uint32_t frame_wasm_transform_plan_v1(const uint8_t* data, u32 bytes) {
+    using namespace editor::transform;
+    setLastError("");
+    if (!data || bytes < 8u || (reinterpret_cast<uintptr_t>(data) % 8u) != 0u || !validInputBytes(data, bytes)) {
+        setLastError("Invalid transform batch");
+        return 0u;
+    }
+    size_t cursor = 0u;
+    auto readU32 = [&](u32& v) -> bool {
+        if (cursor > bytes || bytes - cursor < 4u) return false;
+        std::memcpy(&v, data + cursor, 4u);
+        cursor += 4u;
+        return true;
+    };
+    auto readPacked = [&](editor::PackedFrame& p) -> bool {
+        if (cursor > bytes || bytes - cursor < sizeof(editor::PackedFrame)) return false;
+        std::memcpy(p.data(), data + cursor, sizeof(editor::PackedFrame));
+        cursor += sizeof(editor::PackedFrame);
+        return true;
+    };
+
+    u32 reqCount = 0u, frozenCount = 0u;
+    if (!readU32(reqCount) || !readU32(frozenCount)) {
+        setLastError("Invalid transform batch");
+        return 0u;
+    }
+    if (reqCount == 0u && frozenCount == 0u) {
+        if (cursor != bytes) { setLastError("Invalid transform batch"); return 0u; }
+        return storeBytesResult({});
+    }
+    if (static_cast<u64>(reqCount) * 24ull > bytes - cursor) {
+        setLastError("Invalid transform batch");
+        return 0u;
+    }
+    std::vector<TransformRequest> reqs;
+    reqs.reserve(reqCount);
+    constexpr u32 kAllowedReqFlags = kBatchChannelMask | BeforePivotPresent | AfterPivotPresent |
+                                     BeforeProjPresent | AfterProjPresent;
+    for (u32 i = 0u; i < reqCount; ++i) {
+        if (bytes - cursor < 24u) { setLastError("Invalid transform batch"); return 0u; }
+        TransformRequest r{};
+        r.owner = Guid128::fromWireBytes(data + cursor);
+        cursor += 16u;
+        u32 flags = 0u, pad = 0u;
+        if (!readU32(flags) || !readU32(pad) || pad != 0u || (flags & ~kAllowedReqFlags) != 0u) {
+            setLastError("Invalid transform batch");
+            return 0u;
+        }
+        r.mask = flags & kBatchChannelMask;
+        r.beforePivotPresent = (flags & BeforePivotPresent) != 0u;
+        r.afterPivotPresent  = (flags & AfterPivotPresent) != 0u;
+        r.beforeProjPresent  = (flags & BeforeProjPresent) != 0u;
+        r.afterProjPresent   = (flags & AfterProjPresent) != 0u;
+        if (r.mask & Local) {
+            editor::PackedFrame b{}, a{};
+            if (!readPacked(b) || !readPacked(a)) { setLastError("Invalid transform batch"); return 0u; }
+            r.beforeLocal = SceneFrame::fromMm(b);
+            r.afterLocal  = SceneFrame::fromMm(a);
+        }
+        if (r.mask & Pivot) {
+            if (r.beforePivotPresent) {
+                editor::PackedFrame b{};
+                if (!readPacked(b)) { setLastError("Invalid transform batch"); return 0u; }
+                r.beforePivot = SceneFrame::fromMm(b);
+            }
+            if (r.afterPivotPresent) {
+                editor::PackedFrame a{};
+                if (!readPacked(a)) { setLastError("Invalid transform batch"); return 0u; }
+                r.afterPivot = SceneFrame::fromMm(a);
+            }
+        } else if (r.beforePivotPresent || r.afterPivotPresent) {
+            setLastError("Invalid transform batch");
+            return 0u;
+        }
+        if (r.mask & Projection) {
+            if (r.beforeProjPresent && !readPacked(r.beforeProj)) { setLastError("Invalid transform batch"); return 0u; }
+            if (r.afterProjPresent && !readPacked(r.afterProj)) { setLastError("Invalid transform batch"); return 0u; }
+        } else if (r.beforeProjPresent || r.afterProjPresent) {
+            setLastError("Invalid transform batch");
+            return 0u;
+        }
+        reqs.push_back(r);
+    }
+
+    if (static_cast<u64>(frozenCount) * 24ull > bytes - cursor) {
+        setLastError("Invalid transform batch");
+        return 0u;
+    }
+    std::vector<FrozenPivot> frozen;
+    frozen.reserve(frozenCount);
+    for (u32 i = 0u; i < frozenCount; ++i) {
+        if (bytes - cursor < 24u) { setLastError("Invalid transform batch"); return 0u; }
+        FrozenPivot fp{};
+        fp.owner = Guid128::fromWireBytes(data + cursor);
+        cursor += 16u;
+        u32 fflags = 0u, pad = 0u;
+        if (!readU32(fflags) || !readU32(pad) || pad != 0u || (fflags & ~FrozenHasFrame) != 0u) {
+            setLastError("Invalid transform batch");
+            return 0u;
+        }
+        fp.hasFrame = (fflags & FrozenHasFrame) != 0u;
+        if (fp.hasFrame) {
+            editor::PackedFrame f{};
+            if (!readPacked(f)) { setLastError("Invalid transform batch"); return 0u; }
+            fp.frame = SceneFrame::fromMm(f);
+        }
+        frozen.push_back(fp);
+    }
+    if (cursor != bytes) {
+        setLastError("Invalid transform batch");
+        return 0u;
+    }
+
+    TransformBatch batch;
+    const BatchPlanStatus st = planTransformBatch(reqs, frozen, batch);
+    if (st != BatchPlanStatus::Ok) {
+        setLastError(st == BatchPlanStatus::NonFinite ? "Transform exceeds finite Float64 range" : "Invalid transform batch");
+        return 0u;
+    }
+    if (batch.empty()) return storeBytesResult({});
+    std::vector<u8> out;
+    if (!encodeTransformBatch(batch, out)) {
+        setLastError("Invalid transform batch");
+        return 0u;
+    }
+    return storeBytesResult(std::move(out));
+}
+
+// Validate live/projected transform states against an immutable FTB\x01 blob and
+// emit exact target frames for Undo (inverse=1) or Redo (inverse=0).
+FRAME_WASM_EXPORT uint32_t frame_wasm_transform_replay_v1(const uint8_t* data, u32 bytes, u32 inverse) {
+    using namespace editor::transform;
+    setLastError("");
+    if (inverse > 1u || !data || bytes < 8u || (reinterpret_cast<uintptr_t>(data) % 8u) != 0u ||
+        !validInputBytes(data, bytes)) {
+        setLastError("Invalid transform history record");
+        return 0u;
+    }
+    size_t cursor = 0u;
+    auto readU32 = [&](u32& v) -> bool {
+        if (cursor > bytes || bytes - cursor < 4u) return false;
+        std::memcpy(&v, data + cursor, 4u);
+        cursor += 4u;
+        return true;
+    };
+    auto readPacked = [&](editor::PackedFrame& p) -> bool {
+        if (cursor > bytes || bytes - cursor < sizeof(editor::PackedFrame)) return false;
+        std::memcpy(p.data(), data + cursor, sizeof(editor::PackedFrame));
+        cursor += sizeof(editor::PackedFrame);
+        return true;
+    };
+
+    u32 blobLen = 0u, pad = 0u;
+    if (!readU32(blobLen) || !readU32(pad) || pad != 0u || blobLen > bytes - cursor) {
+        setLastError("Invalid transform history record");
+        return 0u;
+    }
+    TransformBatch batch;
+    if (!decodeTransformBatch({data + cursor, blobLen}, batch)) {
+        setLastError("Invalid transform history record");
+        return 0u;
+    }
+    cursor += blobLen;
+    const size_t alignPad = (8u - (cursor & 7u)) & 7u;
+    if (alignPad > bytes - cursor) {
+        setLastError("Invalid transform history record");
+        return 0u;
+    }
+    for (size_t k = 0u; k < alignPad; ++k) {
+        if (data[cursor + k] != 0u) { setLastError("Invalid transform history record"); return 0u; }
+    }
+    cursor += alignPad;
+
+    std::vector<u8> out;
+    out.reserve(8u + batch.edits.size() * 104u);
+    auto appendU32 = [&](u32 v) {
+        const size_t at = out.size();
+        out.resize(at + 4u);
+        std::memcpy(out.data() + at, &v, 4u);
+    };
+    auto appendPacked = [&](const editor::PackedFrame& p) {
+        const size_t at = out.size();
+        out.resize(at + sizeof(editor::PackedFrame));
+        std::memcpy(out.data() + at, p.data(), sizeof(editor::PackedFrame));
+    };
+    appendU32(static_cast<u32>(batch.edits.size()));
+    appendU32(static_cast<u32>(batch.frozenPivots.size()));
+
+    for (const auto& edit : batch.edits) {
+        u32 liveStatus = 0u, livePad = 0u;
+        if (!readU32(liveStatus) || !readU32(livePad) || livePad != 0u) {
+            setLastError("Invalid transform history record");
+            return 0u;
+        }
+        if (liveStatus == kInvalidU32) {
+            setLastError("Transform history no longer matches this document");
+            return 0u;
+        }
+        if ((liveStatus & ~(AllowLocalDrift | (1u << 8) | (1u << 9))) != 0u) {
+            setLastError("Invalid transform history record");
+            return 0u;
+        }
+        TransformState cur{};
+        cur.liveFlags    = liveStatus & AllowLocalDrift;
+        cur.pivotPresent = (liveStatus & (1u << 8)) != 0u;
+        cur.projPresent  = (liveStatus & (1u << 9)) != 0u;
+        if (edit.mask & Local) {
+            editor::PackedFrame l{};
+            if (!readPacked(l)) { setLastError("Invalid transform history record"); return 0u; }
+            cur.local = SceneFrame::fromMm(l);
+        }
+        if ((edit.mask & Pivot) && cur.pivotPresent) {
+            editor::PackedFrame p{};
+            if (!readPacked(p)) { setLastError("Invalid transform history record"); return 0u; }
+            cur.pivot = SceneFrame::fromMm(p);
+        }
+        if ((edit.mask & Projection) && cur.projPresent) {
+            if (!readPacked(cur.proj)) { setLastError("Invalid transform history record"); return 0u; }
+        }
+        TransformTarget target{};
+        if (!resolveTransformEdit(edit, cur, inverse != 0u, target)) {
+            setLastError("Transform history no longer matches this document");
+            return 0u;
+        }
+        const u32 outFlags = target.mask | (target.pivotPresent ? (1u << 8) : 0u) |
+                             (target.projPresent ? (1u << 9) : 0u);
+        appendU32(outFlags);
+        appendU32(0u);
+        if (target.mask & Local) appendPacked(target.local.packedMm());
+        if ((target.mask & Pivot) && target.pivotPresent) appendPacked(target.pivot.packedMm());
+        if ((target.mask & Projection) && target.projPresent) appendPacked(target.proj);
+    }
+    if (cursor != bytes) {
+        setLastError("Invalid transform history record");
+        return 0u;
+    }
+    for (const auto& fp : batch.frozenPivots) {
+        u8 rawGuid[16];
+        fp.owner.toWireBytes(rawGuid);
+        out.insert(out.end(), rawGuid, rawGuid + 16u);
+        appendU32(fp.hasFrame ? FrozenHasFrame : 0u);
+        appendU32(0u);
+        if (fp.hasFrame) appendPacked(fp.frame.packedMm());
     }
     return storeBytesResult(std::move(out));
 }

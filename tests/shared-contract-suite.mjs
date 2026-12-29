@@ -2345,6 +2345,64 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       boltFail.ok===false&&boltFail.rolledBack===true&&(await row(bolt.hash)).name==='CustomBolt',boltFail);
   });
 
+  add('transforms/u4g-unified-affine-and-parity','transforms',async()=>{
+    const row=async id=>(await call('scene.inspect')).objects.find(o=>o.hash===id);
+    const pivotWorld=o=>{
+      const w=o.worldMatrix,p=o.pivot||[1,0,0,0,1,0,0,0,1,0,0,0];
+      return [
+        w[0]*p[9]+w[4]*p[10]+w[8]*p[11]+w[12],
+        w[1]*p[9]+w[5]*p[10]+w[9]*p[11]+w[13],
+        w[2]*p[9]+w[6]*p[10]+w[10]*p[11]+w[14]
+      ];
+    };
+    // 1. transform.apply explicit ids, strict size rejection preserving state, and +-180 wrap no-op.
+    const box=await create('cube','U4gBox');
+    const initPos=pivotWorld(await row(box.hash));
+    const r0=await call('transform.apply',{ids:[box.hash],position:[25,-10,5],rotation:[0,0,180],size:[20,10,15],coordinates:'world'});
+    check('transform.apply updates position, rotation and size in 1 Undo',
+      closeVector(r0.position,[25,-10,5],1e-4)&&closeVector(r0.size,[20,10,15],1e-3),r0);
+    await rejected('transform.apply',{ids:[box.hash],size:[1e-30,10,15],coordinates:'world'});
+    check('rejected tiny scale leaves prior transform intact',closeVector(pivotWorld(await row(box.hash)),[25,-10,5],1e-4));
+    const depthBefore=(await call('edit.history',{action:'status'})).undoDepth;
+    await call('transform.apply',{ids:[box.hash],rotation:[0,0,-180],coordinates:'world'});
+    check('+-180 deg wrap is a no-op without adding Undo or shifting position',
+      (await call('edit.history',{action:'status'})).undoDepth===depthBefore&&
+      closeVector(pivotWorld(await row(box.hash)),[25,-10,5],1e-4));
+    await history('undo');
+    check('transform.apply Undo restores origin',closeVector(pivotWorld(await row(box.hash)),initPos,1e-4));
+    await history('redo');
+    check('transform.apply Redo restores transform',closeVector(pivotWorld(await row(box.hash)),[25,-10,5],1e-4));
+
+    // 2. transform.setLiveBatch order independence ([child,parent] vs [parent,child]) + Undo drift survival.
+    const worldPos=o=>o.worldMatrix.slice(12,15);
+    const parent=await create('group','U4gParent');
+    const child=await create('cube','U4gChild',{parent:parent.hash});
+    await call('transform.apply',{ids:[parent.hash],position:[10,0,0],coordinates:'world'});
+    await call('transform.setLiveBatch',{coordinates:'world',items:[
+      {id:child.hash,position:[130,20,0],scale:[1e-15,1,1]},
+      {id:parent.hash,position:[100,0,0]}
+    ]});
+    const pRow=await row(parent.hash),cRow=await row(child.hash);
+    check('setLiveBatch accepts [child,parent] order and 1e-15 positive scale',
+      closeVector(worldPos(pRow),[100,0,0],1e-4)&&
+      closeVector(worldPos(cRow),[130,20,0],1e-4),{parent:worldPos(pRow),child:worldPos(cRow)});
+    await history('undo');
+    const pAfterUndo=await row(parent.hash);
+    check('Undo succeeds via AllowLocalDrift after transform.setLiveBatch override',
+      closeVector(worldPos(pAfterUndo),[0,0,0],1e-4),worldPos(pAfterUndo));
+
+    // 3. U4f parity: explicit name wins over hardware auto-name, and root Instance source visible toggle keeps Instance visible.
+    const bolt=await create('bolt','InitBolt');
+    await call('scene.update',{id:bolt.hash,name:'CustomM10Bolt',params:{size:'M10',length:30}});
+    check('explicit name wins when hardware params change in same scene.update',
+      (await row(bolt.hash)).name==='CustomM10Bolt');
+    const inst=await create('instance','BoltInstance',{params:{object:bolt.hash}});
+    await call('scene.update',{id:bolt.hash,visible:false});
+    const instRow=await row(inst.hash);
+    const boltRow=await row(bolt.hash);
+    check('hiding root Instance source keeps Instance visible',boltRow.visible===false&&instRow.visible===true,{boltRow,instRow});
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

@@ -34,6 +34,14 @@ public:
     static SceneFrame fromMm(const Mat4d& mm) {
         return fromMm(mm.packedAffine());
     }
+    const editor::PackedFrame& rawValues() const noexcept { return values_; }
+    u8 metreAxes() const noexcept { return static_cast<u8>(metreAxes_ & 7ull); }
+    static SceneFrame fromRaw(const editor::PackedFrame& raw, u8 metreAxes) noexcept {
+        SceneFrame frame;
+        frame.values_ = raw;
+        frame.metreAxes_ = metreAxes & 7u;
+        return frame;
+    }
     editor::PackedFrame packedMm() const {
         auto mm = values_;
         if (metreAxes_) for (unsigned i = 0; i < 3; ++i)

@@ -404,7 +404,7 @@ u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& p
             item.affectsPivot = false;
             tde.items.push_back(item);
         }
-        if (!tde.items.empty()) hist.ops.push_back(std::move(tde));
+        if (!tde.items.empty()) appendTransformBatch(hist, tde, false);
     }
 
     for (const auto& [matIdx, pair] : log.materials) {

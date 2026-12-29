@@ -14,6 +14,11 @@ from contracts import APP, WEB, locate
 DECISIONS = {
     'portable single-root position': 'position',
     'portable affine inverse': 'affineInverse',
+    'portable transform math': 'transformEdit',
+    'portable transform deltas and object application': 'transformEdit',
+    'portable live transform batch': 'transformEdit',
+    'portable auto pivot': 'transformEdit',
+    'portable object transform history': 'transformEdit',
     'portable object property edits': 'propertyEdits',
     'portable rescale': 'rescale',
     'portable numeric scrub': 'numericScrub',
@@ -132,6 +137,14 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4g', WEB, 'function frameSnapshotsEqual(', 'Whole-scene JS transform snapshot equality loop'),
+    ('U4g', WEB, 'const applyStretch = (m, axis, k, pivot) => {', 'Independent JS affine stretch math'),
+    ('U4g', WEB, 'const rigid = a => {', 'Independent JS polar decomposition loop'),
+    ('U4g', WEB, 'let delta = FM.I(), stretchMeta = null, postDelta = FM.I();', 'Independent JS transform.apply delta builder'),
+    ('U4g', WEB, 'const stagedWorld=new Map(),stagedLocal=new Map();', 'Independent JS transform.setLiveBatch planner'),
+    ('U4g', 'native/src/editor/frame_ai_editing.cpp', 'auto descendantsWorldFinite =', 'Desktop-only descendant finiteness helper'),
+    ('U4g', 'native/src/ui/editor_ui_helpers.cpp', 'f64 clampDisplayZero(', 'Desktop-only display-zero floor helper'),
+    ('U4g', 'native/src/core/math.hpp', 'if (!std::isfinite(det) || std::abs(det) < 1e-100) break;', 'Arbitrary polar decomposition determinant cutoff'),
     ('U4f', WEB, 'function framePropertySnapshot(', 'Reverse-only JS property snapshot encoder'),
     ('U4f', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_properties_v1(', 'Mask-only property projection ABI'),
     ('U4f', 'native/src/editor/selection.hpp', 'void projectProperties(', 'Header-only property projection stub'),

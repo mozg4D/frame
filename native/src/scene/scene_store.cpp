@@ -69,8 +69,8 @@ u64 HistoryEntry::approxBytes() const {
     for (const auto& op : ops) {
         std::visit([&](const auto& item) {
             using T = std::decay_t<decltype(item)>;
-            if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
-                total += vectorHeapBytes(item.items) + vectorHeapBytes(item.frozenGroupPivots);
+            if constexpr (std::is_same_v<T, editor::transform::TransformBatch>) {
+                total += item.heapBytes();
             } else if constexpr (std::is_same_v<T, HistoryPositionOp>) {
                 total += vectorHeapBytes(item.frozenGroupPivots);
             } else if constexpr (std::is_same_v<T, HistoryEntityCreateOp>) {
@@ -778,6 +778,7 @@ void SceneStore::clear() {
     hasCustomSiblingOrder_ = false;
     cameraParams_.clear();
     cameraNavRevisions_.clear();
+    livePoseOverridden_.clear();
     manualAnimOverrideRev_.clear();
     evaluatingAnimation_ = false;
     splineData_.clear();

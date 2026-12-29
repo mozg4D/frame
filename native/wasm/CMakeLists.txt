@@ -190,6 +190,16 @@ set(CORE_IO_EXPORTS
     _frame_wasm_pixel_plan_v1
     _frame_wasm_place_spline_v1
     _frame_wasm_inverse_affine_v1
+    _frame_wasm_rigid_frame_v1
+    _frame_wasm_euler_xyz_v1
+    _frame_wasm_apply_stretch_v1
+    _frame_wasm_roundoff_tolerance_v1
+    _frame_wasm_min_scale_size_v1
+    _frame_wasm_coord_pose_v1
+    _frame_wasm_transform_delta_v1
+    _frame_wasm_apply_object_delta_v1
+    _frame_wasm_plan_live_batch_v1
+    _frame_wasm_auto_pivot_v1
     _frame_wasm_position_v1
     _frame_wasm_replay_position_v1
     _frame_wasm_plan_rescale_v1
@@ -228,6 +238,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_property_plan_v1
     _frame_wasm_property_replay_v1
     _frame_wasm_property_paint_v1
+    _frame_wasm_transform_plan_v1
+    _frame_wasm_transform_replay_v1
     _frame_wasm_visibility_v1
     _frame_wasm_reveal_row_v1
     _frame_wasm_order_selection_v1

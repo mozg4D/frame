@@ -10953,7 +10953,7 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
                 const SceneFrame aF = SceneFrame::fromMm(Mat4d::translation({50.0, 0.0, 0.0}));
                 scA.setLocalTransform(eid, aF);
                 TransformDeltaEntry tde{}; tde.items.push_back({eid, bF, aF, {}, {}, false, eg});
-                scA.commitHistory(HistoryEntry{"Move", {tde}});
+                scA.commitTransformDelta(std::move(tde));
                 CHECK(scA.undo() && scA.redo() && std::abs(scA.localFrames()[scA.toDense(eid)].millimetres().m[12] - 50.0) < 1e-6,
                       "C-36 replayHistory does not clobber Redo manual transform on keyed entity");
 
@@ -20208,6 +20208,159 @@ static void testBrowserFlagPaint() {
               !(s2.flags()[s2.toDense(cam1)] & kEntityEnabled) &&
               (s2.flags()[s2.toDense(cam2)] & kEntityEnabled),
               "Atomic property batch Redo replays projected create + rename + hide + Cam2");
+    }
+    // U4g: Portable affine math, coordinate poses, deltas, live batch, autoPivot, TransformBatch & U4f parity.
+    {
+        using namespace editor::transform;
+        // 1. Extreme polarDecomposeBasis / rigidFrame (no 1e-100 det cutoff) & applyStretchAbout extreme scale.
+        Mat4d tinyAniso = Mat4d::identity();
+        tinyAniso.m[0] = 1.0; tinyAniso.m[5] = 1e-200; tinyAniso.m[10] = 1e-200;
+        tinyAniso.m[12] = 42.5; tinyAniso.m[13] = -7.0; tinyAniso.m[14] = 3.25;
+        const Mat4d rf = rigidFrame(tinyAniso);
+        CHECK(std::abs(rf.m[0] - 1.0) < 1e-12 && std::abs(rf.m[5] - 1.0) < 1e-12 &&
+              std::abs(rf.m[10] - 1.0) < 1e-12 && rf.m[12] == 42.5 && rf.m[13] == -7.0 && rf.m[14] == 3.25,
+              "U4g rigidFrame decomposes extreme anisotropic (1, 1e-200, 1e-200) and keeps translation");
+        Mat4d extremeCol = Mat4d::identity();
+        extremeCol.m[0] = 1e-200; extremeCol.m[1] = 1e-200; extremeCol.m[5] = 1e-200; extremeCol.m[10] = 1e-200;
+        const Mat4d stretched = applyStretchAbout(extremeCol, {1.0, 0.0, 0.0}, 1e160, {0.0, 0.0, 0.0});
+        CHECK(std::isfinite(stretched.m[0]) && std::abs(stretched.m[0] - 1e-40) < 1e-50 &&
+              std::abs(stretched.m[1] - 1e-200) < 1e-210,
+              "U4g applyStretchAbout scales tiny columns by huge factor without overflow");
+
+        // 2. Display-zero tolerance preserves tiny 1e-6 mm values and scale validation separates Overflow vs BelowMinimumScale.
+        const f64 tolSmall = coordDisplayZeroTolerance(Channel::Position, {1e-6, 0.0, 0.0}, {1e-6, 1e-6, 1e-6});
+        CHECK(clampDisplayZeroValue(1e-6, tolSmall) == 1e-6 &&
+              clampDisplayZeroValue(1e-22, tolSmall) == 0.0,
+              "U4g coordDisplayZeroTolerance preserves 1e-6 mm while zeroing float dust");
+        f64 fOut = 1.0;
+        CHECK(validateApplyScaleAxis(1e-200, 1e200, 1e-300, fOut) == Status::Overflow,
+              "U4g validateApplyScaleAxis reports Overflow on factor overflow");
+        CHECK(validateApplyScaleAxis(10.0, 1e-20, minimumScaleSize(10.0, 10.0), fOut) == Status::BelowMinimumScale,
+              "U4g validateApplyScaleAxis reports BelowMinimumScale below native floor");
+        CHECK(validateApplyScaleAxis(0.0, 5.0, 1e-6, fOut) == Status::ZeroThickness &&
+              validateApplyScaleAxis(-1.0, 5.0, 1e-6, fOut) == Status::InvalidInput,
+              "U4g validateApplyScaleAxis rejects ZeroThickness and negative currentSize");
+
+        // 3. computeCoordPose cancellation-free at 2^54 mm + +-180 wrap rotation no-op.
+        const f64 farMm = std::ldexp(1.0, 54);
+        CoordPoseRequest cpr{};
+        cpr.leadWorld = Mat4d::mulAffine(Mat4d::translation({farMm, 0.0, 0.0}),
+                                         fromEulerXYZ({0.0, 0.0, kPiD})).packedAffine();
+        cpr.leadPivot = Mat4d::identity().packedAffine();
+        cpr.refWorld  = Mat4d::translation({farMm, 0.0, 0.0}).packedAffine();
+        cpr.flags     = kPoseSingleRoot | kPoseHasRefWorld;
+        CoordPose cp{};
+        CHECK(computeCoordPose(cpr, cp) == Status::Ok &&
+              cp.positionMm.x == 0.0 && cp.basis[9] == farMm &&
+              std::abs(std::abs(cp.rotationDeg.z) - 180.0) < 1e-9,
+              "U4g computeCoordPose cancels 2^54 mm reference origin and preserves basis translation");
+        WorldDelta rotNoOp{};
+        const f64 opp180 = (cp.rotationDeg.z >= 0.0) ? -180.0 : 180.0;
+        CHECK(buildNumericDelta(cp, {10.0, 10.0, 10.0}, 1e-5, Channel::Rotation, 2u, opp180, false, false, rotNoOp) == Status::Unchanged,
+              "U4g +-180 deg wrap is exact Unchanged with zero 2^54 mm drift");
+
+        // 4. planObjectDelta identity guard, overlapping kRootTarget rejection & C-135 descendant overflow.
+        ObjectDeltaRow oRows[2]{};
+        oRows[0].txParent = kInvalidU32; oRows[0].flags = kRootTarget;
+        oRows[0].local = Mat4d::translation({10.0, 0.0, 0.0}).packedAffine();
+        oRows[0].pivot = Mat4d::identity().packedAffine();
+        oRows[0].world = oRows[0].local;
+        oRows[1].txParent = 0u; oRows[1].flags = 0u;
+        oRows[1].local = Mat4d::translation({1e307, 0.0, 0.0}).packedAffine();
+        oRows[1].pivot = Mat4d::identity().packedAffine();
+        oRows[1].world = Mat4d::translation({1e307, 0.0, 0.0}).packedAffine();
+        ObjectDeltaHeader oHdr{};
+        oHdr.delta.delta = Mat4d::identity().packedAffine();
+        CHECK(planObjectDelta(oRows, oHdr) == Status::Unchanged,
+              "U4g planObjectDelta returns Unchanged on identity delta");
+        oHdr.delta.delta = Mat4d::scale({1e5, 1e5, 1e5}).packedAffine();
+        oHdr.delta.stretchKind = kStretchUniform;
+        oHdr.delta.factors = {1e5, 1e5, 1e5};
+        CHECK(planObjectDelta(oRows, oHdr) == Status::Overflow && oRows[0].local[9] == 10.0,
+              "U4g planObjectDelta rejects descendant overflow without mutating root");
+        oRows[1].flags = kRootTarget;
+        oHdr.delta = WorldDelta{};
+        oHdr.delta.delta = Mat4d::translation({1.0, 0.0, 0.0}).packedAffine();
+        CHECK(planObjectDelta(oRows, oHdr) == Status::InvalidInput,
+              "U4g planObjectDelta rejects nested ancestor+descendant kRootTarget");
+
+        // 5. planLiveBatch parent/child order invariance & scale-only preserving tiny angle without Euler loss.
+        LiveBatchNode lbA[2]{}, lbB[2]{};
+        lbA[0].txParent = kInvalidU32;
+        lbA[0].local = Mat4d::identity().packedAffine(); lbA[0].world = lbA[0].local;
+        lbA[1].txParent = 0u;
+        lbA[1].local = fromEulerXYZ({0.0, 0.0, 5e-13}).packedAffine(); lbA[1].world = lbA[1].local;
+        lbB[0] = lbA[0]; lbB[1] = lbA[1];
+        LiveBatchItem itParentFirst[2]{}, itChildFirst[2]{};
+        itParentFirst[0].nodeIndex = 0u; itParentFirst[0].flags = kLiveHasPosition; itParentFirst[0].positionMm = {100.0, 0.0, 0.0};
+        itParentFirst[1].nodeIndex = 1u; itParentFirst[1].flags = kLiveHasScale; itParentFirst[1].scale = {2.0, 1.0, 1.0};
+        itChildFirst[0] = itParentFirst[1]; itChildFirst[1] = itParentFirst[0];
+        CHECK(planLiveBatch(lbA, itParentFirst, true) == Status::Ok &&
+              planLiveBatch(lbB, itChildFirst, true) == Status::Ok &&
+              lbA[1].local == lbB[1].local &&
+              std::abs(lbA[1].local[1] - 2.0 * 5e-13) < 1e-18,
+              "U4g planLiveBatch is parent/child order-independent and preserves sub-1e-12 rad orientation on scale-only");
+
+        // 6. planAutoPivot cancellation-free at 2^54 mm and overflow-safe at 1e200 mm.
+        AutoPivotHeader apHdr{};
+        apHdr.refOriginMm = {farMm, 0.0, 0.0};
+        apHdr.boxMinRelMm = {0.0, 0.0, 0.0};
+        apHdr.boxMaxRelMm = {10.0, 20.0, 30.0};
+        apHdr.eyeWorldMm  = {farMm - 100.0, -50.0, -50.0};
+        AutoPivotRow apRow{};
+        apRow.world = Mat4d::translation({farMm, 0.0, 0.0}).packedAffine();
+        apRow.pivot = Mat4d::identity().packedAffine();
+        CHECK(planAutoPivot(apHdr, {&apRow, 1u}) == Status::Ok &&
+              apRow.pivot[9] == 10.0 && apRow.pivot[10] == 20.0 && apRow.pivot[11] == 30.0,
+              "U4g planAutoPivot solves exact relative corner at 2^54 mm");
+        AutoPivotHeader hugeAp{};
+        hugeAp.boxMinRelMm = {0.0, 0.0, 0.0}; hugeAp.boxMaxRelMm = {1e200, 0.0, 0.0};
+        hugeAp.eyeWorldMm = {-1e200, 0.0, 0.0};
+        CHECK(planAutoPivot(hugeAp, {}) == Status::Ok && hugeAp.outBestWorldMm.x == 1e200,
+              "U4g planAutoPivot hypot avoids dist2 overflow at 1e200 mm");
+
+        // 7. TransformBatch ("FTB\x01") codec + stale vs AllowLocalDrift + SceneStore end-to-end.
+        const Guid128 gA{0xAA01u, 1u}, gB{0xBB02u, 2u};
+        TransformRequest trq{};
+        trq.owner = gA; trq.mask = Local;
+        trq.beforeLocal = SceneFrame{};
+        trq.afterLocal = SceneFrame::fromMm(Mat4d::translation({12.5, -3.0, 4.0}));
+        FrozenPivot fpB{gB, true, SceneFrame::fromMm(Mat4d::translation({1.0, 2.0, 3.0}))};
+        TransformBatch tb{}, tbDec{};
+        std::vector<u8> wire;
+        CHECK(planTransformBatch({&trq, 1u}, {&fpB, 1u}, tb) == BatchPlanStatus::Ok &&
+              encodeTransformBatch(tb, wire) && decodeTransformBatch(wire, tbDec) &&
+              tbDec.edits.size() == 1u && tbDec.frozenPivots.size() == 1u &&
+              tbDec.edits[0].afterLocal == trq.afterLocal && tbDec.frozenPivots[0].frame == fpB.frame,
+              "U4g TransformBatch FTB\\x01 encodes/decodes edits and frozen pivots losslessly");
+        TransformState staleCur{0u, true, false, SceneFrame::fromMm(Mat4d::translation({99.0, 0.0, 0.0})), SceneFrame{}, {1,0,0,0,1,0,0,0,1,0,0,0}};
+        TransformTarget tgt{};
+        CHECK(!resolveTransformEdit(tbDec.edits[0], staleCur, true, tgt),
+              "U4g resolveTransformEdit rejects stale local frame without AllowLocalDrift");
+        staleCur.liveFlags = AllowLocalDrift;
+        CHECK(resolveTransformEdit(tbDec.edits[0], staleCur, true, tgt) && tgt.local == trq.beforeLocal,
+              "U4g resolveTransformEdit honors AllowLocalDrift after live pose override");
+
+        // 8. U4f Desktop scene.update parity: explicit name + bolt params, invalid name pre-reparent.
+        SceneStore scPar;
+        std::vector<CanonicalMesh> parMeshes;
+        editor::CommandBus parBus;
+        editor::registerCoreSceneCommands(parBus, scPar, nullptr, &parMeshes);
+        const auto pBolt = parBus.dispatch("scene.create", {{"type", std::string("bolt")}, {"name", std::string("InitBolt")}});
+        CHECK(pBolt.ok && pBolt.affectedEntity.isValid(), "U4g parity setup creates bolt");
+        const auto pUpd = parBus.dispatch("scene.update", {
+            {"id", pBolt.affectedEntity}, {"name", std::string("CustomM10")},
+            {"params", std::string("{\"size\":\"M10\",\"length\":30}")}
+        });
+        CHECK(pUpd.ok && scPar.names()[scPar.toDense(pBolt.affectedEntity)] == "CustomM10",
+              "U4g Desktop scene.update preserves explicit name when hardware params also change");
+        const auto pGrp = parBus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("ParentGrp")}});
+        const auto pBad = parBus.dispatch("scene.update", {
+            {"id", pBolt.affectedEntity}, {"parent", pGrp.affectedEntity}, {"name", std::string("bad\0name", 8)}
+        });
+        CHECK(!pBad.ok && !scPar.parentOf(pBolt.affectedEntity).isValid() &&
+              scPar.names()[scPar.toDense(pBolt.affectedEntity)] == "CustomM10",
+              "U4g Desktop scene.update rejects invalid name before reparenting");
     }
 }
 

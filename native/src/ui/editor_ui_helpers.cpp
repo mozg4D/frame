@@ -139,11 +139,6 @@ std::string withCaretMarker(const std::string& s, size_t caret) {
     return s.substr(0, c) + "|" + s.substr(c);
 }
 
-f64 clampDisplayZero(f64 v, f64 scaleRef) {
-    const f64 tol = 16.0 * std::numeric_limits<f64>::epsilon() * std::max(scaleRef, 1.0);
-    return (std::abs(v) <= tol) ? 0.0 : v;
-}
-
 editor::NumericScrubSpec toNumericScrubSpec(const EditorUi::NumericFieldSpec& spec) {
     editor::NumericScrubSpec out{};
     out.minVal    = spec.minVal;
@@ -306,15 +301,20 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
 
     Vec3d mn{+1e30, +1e30, +1e30};
     Vec3d mx{-1e30, -1e30, -1e30};
-    f64 restMax  = 0.0;
-    f64 worldMax = 0.0;
-    bool anyPt   = false;
+    Vec3d wMn{+1e300, +1e300, +1e300};
+    Vec3d wMx{-1e300, -1e300, -1e300};
+    f64 restMax = 0.0;
+    bool anyPt  = false;
     auto pushWorldPt = [&](Vec3d wp) {
         const Vec3d p{dot(wp, axX), dot(wp, axY), dot(wp, axZ)};
         mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
         mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
-        worldMax = std::max({worldMax, std::abs(wp.x), std::abs(wp.y), std::abs(wp.z)});
+        wMn.x = std::min(wMn.x, wp.x); wMn.y = std::min(wMn.y, wp.y); wMn.z = std::min(wMn.z, wp.z);
+        wMx.x = std::max(wMx.x, wp.x); wMx.y = std::max(wMx.y, wp.y); wMx.z = std::max(wMx.z, wp.z);
         anyPt = true;
+    };
+    auto worldSpanMax = [&]() -> f64 {
+        return anyPt ? std::max({0.0, wMx.x - wMn.x, wMx.y - wMn.y, wMx.z - wMn.z}) : 0.0;
     };
     auto pushMeshAabb = [&](const Mat4d& dispW, const Aabb3f& b) {
         if (b.min.x > b.max.x) return;
@@ -338,7 +338,9 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
         const f64 wex = std::abs(wx.x) * e.x + std::abs(wy.x) * e.y + std::abs(wz.x) * e.z;
         const f64 wey = std::abs(wx.y) * e.x + std::abs(wy.y) * e.y + std::abs(wz.y) * e.z;
         const f64 wez = std::abs(wx.z) * e.x + std::abs(wy.z) * e.y + std::abs(wz.z) * e.z;
-        worldMax = std::max({worldMax, std::abs(wc.x) + wex, std::abs(wc.y) + wey, std::abs(wc.z) + wez});
+        wMn.x = std::min(wMn.x, wc.x - wex); wMx.x = std::max(wMx.x, wc.x + wex);
+        wMn.y = std::min(wMn.y, wc.y - wey); wMx.y = std::max(wMx.y, wc.y + wey);
+        wMn.z = std::min(wMn.z, wc.z - wez); wMx.z = std::max(wMx.z, wc.z + wez);
         anyPt = true;
     };
 
@@ -366,7 +368,9 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
                 mn.x = std::min(mn.x, pcx - r); mx.x = std::max(mx.x, pcx + r);
                 mn.y = std::min(mn.y, pcy - r); mx.y = std::max(mx.y, pcy + r);
                 mn.z = std::min(mn.z, pcz - r); mx.z = std::max(mx.z, pcz + r);
-                worldMax = std::max({worldMax, std::abs(wc.x) + r, std::abs(wc.y) + r, std::abs(wc.z) + r});
+                wMn.x = std::min(wMn.x, wc.x - r); wMx.x = std::max(wMx.x, wc.x + r);
+                wMn.y = std::min(wMn.y, wc.y - r); wMx.y = std::max(wMx.y, wc.y + r);
+                wMn.z = std::min(wMn.z, wc.z - r); wMx.z = std::max(wMx.z, wc.z + r);
                 anyPt = true;
             }
         };
@@ -390,7 +394,7 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
         if (!anyPt) return false;
         outMin = mn; outMax = mx;
         if (outRestMaxAbs)  *outRestMaxAbs  = restMax;
-        if (outWorldMaxAbs) *outWorldMaxAbs = worldMax;
+        if (outWorldMaxAbs) *outWorldMaxAbs = worldSpanMax();
         return true;
     }
 
@@ -432,7 +436,7 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
         if (anyPt) {
             outMin = mn; outMax = mx;
             if (outRestMaxAbs)  *outRestMaxAbs  = restMax;
-            if (outWorldMaxAbs) *outWorldMaxAbs = worldMax;
+            if (outWorldMaxAbs) *outWorldMaxAbs = worldSpanMax();
             return true;
         }
     }
@@ -505,7 +509,7 @@ bool measureRootsBoundsInBasis(const SceneStore& scene,
     outMin = mn;
     outMax = mx;
     if (outRestMaxAbs)  *outRestMaxAbs  = restMax;
-    if (outWorldMaxAbs) *outWorldMaxAbs = worldMax;
+    if (outWorldMaxAbs) *outWorldMaxAbs = worldSpanMax();
     return true;
 }
 

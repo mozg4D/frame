@@ -278,10 +278,64 @@ def public_rows(scan, sources, registry):
         add(name, 'portable affine inverse',
             locate(sources, 'core/math.hpp', 'static bool balancedLinearInverse(', 'static bool tryInverseAffine(', 'bool invertible() const') +
             locate(sources, 'editor/position.cpp', 'Mat4d::tryInverseAffine(basis, inverse)') +
-            locate(sources, 'editor/frame_ai_editing.cpp', '!delta.invertible()', '!target.invertible()', 'Mat4d::tryInverseAffine(parentW, invParent)') +
+            locate(sources, 'editor/transform_edit.cpp', '!delta.invertible()', '!target.invertible()', 'Mat4d::tryInverseAffine(parentW, invParent)') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_inverse_affine_v1(') +
             locate(sources, WEB, 'ex.frame_wasm_inverse_affine_v1(', 'const inv=a=>FrameWasmCore.inverseAffine(a);', 'const invertible=a=>FrameWasmCore.inverseAffine(a,true);'),
             'Invert representable Float64 affines with two-sided power-of-two balancing and reject singular or non-finite inverses without arbitrary determinant thresholds.',
+            'U3', 'shared')
+        add(name, 'portable transform math',
+            locate(sources, 'core/math.hpp', 'static Mat4d rigidFrame(', 'static Vec3d extractEulerXYZ(', 'static Mat4d fromEulerXYZ(',
+                   'static Mat4d applyStretchAbout(', 'static Mat4d applyUniformScaleAbout(') +
+            locate(sources, 'editor/transform_edit.cpp', 'f64 minimumScaleSize(', 'f64 coordDisplayZeroTolerance(',
+                   'Mat4d rigidFrame(', 'Vec3d extractEulerXYZ(', 'Mat4d fromEulerXYZ(', 'Mat4d applyStretchAbout(') +
+            locate(sources, 'ui/editor_ui_fields.cpp', 'coordDisplayZeroTolerance(Channel::Position,', 'minimumScaleSize(restMaxM * 1000.0,') +
+            locate(sources, 'editor/transform_gizmo.cpp', 'editor::transform::minimumScaleSize(restMaxAbs,') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_rigid_frame_v1(', 'frame_wasm_euler_xyz_v1(',
+                   'frame_wasm_apply_stretch_v1(', 'frame_wasm_roundoff_tolerance_v1(', 'frame_wasm_min_scale_size_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_rigid_frame_v1(', 'ex.frame_wasm_euler_xyz_v1(',
+                   'ex.frame_wasm_apply_stretch_v1(', 'ex.frame_wasm_roundoff_tolerance_v1(', 'ex.frame_wasm_min_scale_size_v1(',
+                   'globalThis.frameWasm.roundoffTolerance(values)', 'FrameWasmCore.minScaleSize(rest, world)'),
+            'Share polar decomposition, Euler XYZ, overflow-safe axis/uniform stretch, relative display-zero tolerance and minimum scale floor in canonical Float64 mm.',
+            'U3', 'shared')
+    for name in ('transform.set', 'transform.apply'):
+        add(name, 'portable transform deltas and object application',
+            locate(sources, 'editor/transform_edit.cpp', 'Status computeCoordPose(', 'Status buildNumericDelta(',
+                   'Status buildTransformApplyDelta(', 'Status conjugateWorldDelta(', 'Status planObjectDelta(') +
+            locate(sources, 'editor/frame_ai_editing.cpp', 'computeCoordPose(req, pose)', 'buildTransformApplyDelta(edit.pose,',
+                   'buildNumericDelta(edit.pose,', 'planObjectDelta(rows, hdr)') +
+            locate(sources, 'ui/editor_ui_fields.cpp', 'buildNumericDelta(pose,', 'conjugateWorldDelta(wd,', 'planObjectDelta(rows, hdr)') +
+            locate(sources, 'editor/transform_gizmo.cpp', 'conjugateWorldDelta(wd, symSourceToOcc_,') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_coord_pose_v1(', 'frame_wasm_transform_delta_v1(',
+                   'frame_wasm_apply_object_delta_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_coord_pose_v1(', 'ex.frame_wasm_transform_delta_v1(',
+                   'ex.frame_wasm_apply_object_delta_v1(', 'FrameWasmCore.coordPose(', 'FrameWasmCore.transformDelta(',
+                   'FrameWasmCore.applyObjectDelta('),
+            'Compute cancellation-free coordinate poses, numeric/apply deltas, Symmetry conjugation and descendant-checked root transform application.',
+            'U3', 'shared')
+    add('transform.setLiveBatch', 'portable live transform batch',
+        locate(sources, 'editor/transform_edit.cpp', 'Status planLiveBatch(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'planLiveBatch(batchNodes, batchItems, worldSpace)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_plan_live_batch_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_plan_live_batch_v1(', 'FrameWasmCore.planLiveBatch('),
+        'Sort parent-first, preserve shear on position-only edits and exact rotation on scale-only edits, and preflight descendant finiteness before mutating.',
+        'U3', 'shared')
+    add('Auto Pivot', 'portable auto pivot',
+        locate(sources, 'editor/transform_edit.cpp', 'Status planAutoPivot(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::transform::planAutoPivot(hdr, rows)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_auto_pivot_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_auto_pivot_v1(', 'FrameWasmCore.autoPivot('),
+        'Choose the farthest AABB corner with overflow-safe hypot, undo Symmetry occurrence and solve local pivots relative to the reference origin.',
+        'U3', 'shared')
+    for name in ('edit.history', 'transform.apply', 'transform.set'):
+        add(name, 'portable object transform history',
+            locate(sources, 'editor/transform_edit.cpp', 'BatchPlanStatus planTransformBatch(', 'bool resolveTransformEdit(',
+                   'bool encodeTransformBatch(', 'bool decodeTransformBatch(') +
+            locate(sources, 'scene/scene_history.cpp', 'planTransformBatch(reqs, frozen, planned)', 'resolveTransformEdit(edit, cur,') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_transform_plan_v1(', 'frame_wasm_transform_replay_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_transform_plan_v1(', 'ex.frame_wasm_transform_replay_v1(',
+                   'FrameWasmCore.planTransformBatch(', 'FrameWasmCore.replayTransformBatch(',
+                   'function restoreTransformBatch(', 'function prepareTransformWrite('),
+            'Plan compact immutable FTB\\x01 transform journals with frozen default pivots and validate live or projected state with AllowLocalDrift on Undo/Redo.',
             'U3', 'shared')
     add('transform.set', 'portable single-root position',
         locate(sources, 'editor/position.cpp', 'PositionResult placePosition(', 'bool writePosition(') +

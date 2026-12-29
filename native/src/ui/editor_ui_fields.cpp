@@ -637,11 +637,20 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
         const Vec3d rawP  = frame.translationVec();
         const Vec3d rawR  = Mat4d::extractEulerXYZ(frame) * (180.0 / kPiD);
         const Vec3d rawS  = frame.columnLengths();
-        const f64 pRef    = std::max({length(rawP), length(rawS), 1.0});
-        outPos    = {clampDisplayZero(rawP.x, pRef) * uScale, clampDisplayZero(rawP.y, pRef) * uScale, clampDisplayZero(rawP.z, pRef) * uScale};
-        outRotDeg = {clampDisplayZero(rawR.x, 360.0), clampDisplayZero(rawR.y, 360.0), clampDisplayZero(rawR.z, 360.0)};
-        const f64 sRef = std::max(length(rawS), 1.0);
-        outSize   = {clampDisplayZero(rawS.x, sRef) * uScale, clampDisplayZero(rawS.y, sRef) * uScale, clampDisplayZero(rawS.z, sRef) * uScale};
+        using namespace editor::transform;
+        const f64 pTol = coordDisplayZeroTolerance(Channel::Position, rawP * 1000.0, rawS * 1000.0);
+        const f64 rTol = coordDisplayZeroTolerance(Channel::Rotation, rawP * 1000.0, rawS * 1000.0);
+        const f64 sTol = coordDisplayZeroTolerance(Channel::Size,     rawP * 1000.0, rawS * 1000.0);
+        const f64 dispPerMm = uScale / 1000.0;
+        outPos    = {clampDisplayZeroValue(rawP.x * 1000.0, pTol) * dispPerMm,
+                     clampDisplayZeroValue(rawP.y * 1000.0, pTol) * dispPerMm,
+                     clampDisplayZeroValue(rawP.z * 1000.0, pTol) * dispPerMm};
+        outRotDeg = {clampDisplayZeroValue(rawR.x, rTol),
+                     clampDisplayZeroValue(rawR.y, rTol),
+                     clampDisplayZeroValue(rawR.z, rTol)};
+        outSize   = {clampDisplayZeroValue(rawS.x * 1000.0, sTol) * dispPerMm,
+                     clampDisplayZeroValue(rawS.y * 1000.0, sTol) * dispPerMm,
+                     clampDisplayZeroValue(rawS.z * 1000.0, sTol) * dispPerMm};
         return;
     }
 
@@ -696,23 +705,26 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
         sizeM = ctx.selFrame.columnLengths();
     }
 
-    const f64 posScaleRef = std::max({length(rawPos), length(sizeM) * 1000., 1000.});
+    using namespace editor::transform;
+    const Vec3d sizeMm = sizeM * 1000.0;
+    const f64 posTol = coordDisplayZeroTolerance(Channel::Position, rawPos, sizeMm);
+    const f64 rotTol = coordDisplayZeroTolerance(Channel::Rotation, rawPos, sizeMm);
+    const f64 szTol  = coordDisplayZeroTolerance(Channel::Size,     rawPos, sizeMm);
     const f64 displayPerMm = uScale / 1000.;
     outPos = {
-        clampDisplayZero(rawPos.x, posScaleRef) * displayPerMm,
-        clampDisplayZero(rawPos.y, posScaleRef) * displayPerMm,
-        clampDisplayZero(rawPos.z, posScaleRef) * displayPerMm
+        clampDisplayZeroValue(rawPos.x, posTol) * displayPerMm,
+        clampDisplayZeroValue(rawPos.y, posTol) * displayPerMm,
+        clampDisplayZeroValue(rawPos.z, posTol) * displayPerMm
     };
     outRotDeg = {
-        clampDisplayZero(rawRot.x, 360.0),
-        clampDisplayZero(rawRot.y, 360.0),
-        clampDisplayZero(rawRot.z, 360.0)
+        clampDisplayZeroValue(rawRot.x, rotTol),
+        clampDisplayZeroValue(rawRot.y, rotTol),
+        clampDisplayZeroValue(rawRot.z, rotTol)
     };
-    const f64 szScaleRef = std::max(length(sizeM), 1.0);
     outSize = {
-        clampDisplayZero(sizeM.x, szScaleRef) * uScale,
-        clampDisplayZero(sizeM.y, szScaleRef) * uScale,
-        clampDisplayZero(sizeM.z, szScaleRef) * uScale
+        clampDisplayZeroValue(sizeMm.x, szTol) * displayPerMm,
+        clampDisplayZeroValue(sizeMm.y, szTol) * displayPerMm,
+        clampDisplayZeroValue(sizeMm.z, szTol) * displayPerMm
     };
 
     if (!hasCompSel && cleanTransforms) {
@@ -807,85 +819,82 @@ void EditorUi::applyCoordField(SceneStore& scene,
                                 space != editor::CoordSpace::World, recordUndo);
         return;
     }
-    const Mat4d relative = Mat4d::mulAffine(Mat4d::inverseAffine(ctx.refFrame), ctx.selFrame);
-    const Vec3d pivotW   = ctx.selFrame.translationVec();
-    const f64 invUnit    = 1.0 / unitScale;
-
-    Mat4d worldDelta = Mat4d::identity();
-    bool useStretch = false;
-    Vec3d stretchAxis{1.0, 0.0, 0.0};
-    f64 stretchRatio = 1.0;
-
-    auto aboutPivot = [](const Mat4d& linearW, Vec3d piv) -> Mat4d {
-        return Mat4d::mulAffine(Mat4d::translation(piv),
-                                Mat4d::mulAffine(linearW, Mat4d::translation(piv * -1.0)));
+    using namespace editor::transform;
+    const auto toMmMat = [](Mat4d m) {
+        m.m[12] *= 1000.0; m.m[13] *= 1000.0; m.m[14] *= 1000.0;
+        return m;
     };
+    const auto toMetreMat = [](Mat4d m) {
+        m.m[12] *= 0.001; m.m[13] *= 0.001; m.m[14] *= 0.001;
+        return m;
+    };
+    CoordPose pose{};
+    CoordPoseRequest poseReq{};
+    poseReq.explicitFrame = toMmMat(ctx.selFrame).packedAffine();
+    poseReq.flags         = kPoseHasExplicitFrame | (space == editor::CoordSpace::World ? kPoseWorldSpace : 0u);
+    if (space != editor::CoordSpace::World) {
+        poseReq.refWorld = toMmMat(ctx.refFrame).packedAffine();
+        poseReq.flags   |= kPoseHasRefWorld;
+    }
+    if (computeCoordPose(poseReq, pose) != Status::Ok) return;
+    pose.basis = ctx.basis.packedAffine();
 
+    Channel chan = Channel::Position;
+    u32 axis = 0u;
+    f64 valCanonical = newValue;
+    Vec3d curSizeMm{};
+    f64 minFloorMm = 0.0;
     if (fieldId >= kPosX && fieldId <= kPosZ) {
-        const Vec3d curPosM = relative.translationVec();
-        Vec3d targetPosM = curPosM;
-        const f64 meters = newValue * invUnit;
-        if (fieldId == kPosX) targetPosM.x = meters;
-        if (fieldId == kPosY) targetPosM.y = meters;
-        if (fieldId == kPosZ) targetPosM.z = meters;
-        const Vec3d dPosW = ctx.refFrame.transformVector(targetPosM - curPosM);
-        worldDelta = Mat4d::translation(dPosW);
+        chan = Channel::Position;
+        axis = fieldId - kPosX;
+        valCanonical = newValue * (1000.0 / unitScale);
     } else if (fieldId >= kRotX && fieldId <= kRotZ) {
-        const f64 angleDeg = std::remainder(newValue, 360.0);
-        Vec3d rotDeg = Mat4d::extractEulerXYZ(relative) * (180.0 / kPiD);
-        if (fieldId == kRotX) rotDeg.x = angleDeg;
-        if (fieldId == kRotY) rotDeg.y = angleDeg;
-        if (fieldId == kRotZ) rotDeg.z = angleDeg;
-
-        const Mat4d curR = Mat4d::polarDecomposeBasis(relative);
-        const Mat4d reqR = Mat4d::trs({0.0, 0.0, 0.0}, rotDeg * (kPiD / 180.0), {1.0, 1.0, 1.0});
-        const Mat4d relDeltaR = Mat4d::mulAffine(reqR, Mat4d::inverseAffine(curR));
-        Mat4d refR = ctx.refFrame;
-        refR.m[12] = refR.m[13] = refR.m[14] = 0.0;
-        const Mat4d worldRot = Mat4d::mulAffine(refR, Mat4d::mulAffine(relDeltaR, Mat4d::inverseAffine(refR)));
-        worldDelta = aboutPivot(worldRot, pivotW);
+        chan = Channel::Rotation;
+        axis = fieldId - kRotX;
     } else if (fieldId >= kSclX && fieldId <= kSclZ && !pivotEdit) {
-        Vec3d curSizeM{};
-        f64 restMax = 0.0, worldMax = 0.0;
+        chan = Channel::Size;
+        axis = fieldId - kSclX;
+        valCanonical = newValue * (1000.0 / unitScale);
+        f64 restMaxM = 0.0, worldSpanM = 0.0;
         Vec3d mn{}, mx{};
         if (measureRootsBoundsInBasis(scene, ctx.rootsSpan(), ctx.basis, ctx.symActive, ctx.symSourceToOcc,
-                                      meshes, compSel, mn, mx, &restMax, &worldMax)) {
-            curSizeM = {std::max(0.0, mx.x - mn.x), std::max(0.0, mx.y - mn.y), std::max(0.0, mx.z - mn.z)};
+                                      meshes, compSel, mn, mx, &restMaxM, &worldSpanM)) {
+            curSizeMm = Vec3d{std::max(0.0, mx.x - mn.x), std::max(0.0, mx.y - mn.y), std::max(0.0, mx.z - mn.z)} * 1000.0;
         } else {
-            curSizeM = ctx.selFrame.columnLengths();
-            worldMax = std::max({curSizeM.x, curSizeM.y, curSizeM.z});
+            curSizeMm  = ctx.selFrame.columnLengths() * 1000.0;
+            worldSpanM = std::max({curSizeMm.x, curSizeMm.y, curSizeMm.z}) * 0.001;
         }
-        const int axis = static_cast<int>(fieldId - kSclX);
-        const f64 curAxis = (axis == 0) ? curSizeM.x : (axis == 1 ? curSizeM.y : curSizeM.z);
-        if (!(curAxis > 0)) return;
-        const f64 minFloor = std::max(restMax, worldMax) * (1.0 / 1048576.0);
-        const f64 minSize  = std::min(curAxis, minFloor);
-        const f64 targetM  = std::max(newValue * invUnit, minSize);
-        stretchRatio = targetM / curAxis;
-        if (!std::isfinite(stretchRatio) || !(stretchRatio > 0.0)) return;
-        stretchAxis = {ctx.basis.m[axis * 4], ctx.basis.m[axis * 4 + 1], ctx.basis.m[axis * 4 + 2]};
-        useStretch = true;
+        minFloorMm = minimumScaleSize(restMaxM * 1000.0, worldSpanM * 1000.0);
     } else {
         return;
     }
 
-    const Mat4d effectiveDelta = ctx.symActive
-                                     ? Mat4d::mulAffine(ctx.symOccToSource, Mat4d::mulAffine(worldDelta, ctx.symSourceToOcc))
-                                     : worldDelta;
-    const Vec3d effectiveStretchPivot = ctx.symActive ? ctx.symOccToSource.transformPoint(pivotW) : pivotW;
-    const Vec3d effectiveStretchAxis  = ctx.symActive ? normalize(ctx.symOccToSource.transformVector(stretchAxis)) : stretchAxis;
+    WorldDelta wd{};
+    if (buildNumericDelta(pose, curSizeMm, minFloorMm, chan, axis, valCanonical, pivotEdit, false, wd) != Status::Ok) return;
 
-    if (!SceneFrame(effectiveDelta).finite()) return;
+    const Mat4d symOccMm = toMmMat(ctx.symSourceToOcc);
+    WorldDelta eff = wd;
+    if (ctx.symActive) {
+        if (conjugateWorldDelta(wd, symOccMm, eff) != Status::Ok) return;
+    }
+
+    const Mat4d effectiveDeltaM = toMetreMat(Mat4d::unpackAffine(eff.delta.data()));
+    const bool useStretch = (eff.stretchKind == kStretchAxis);
+    const Vec3d effectiveStretchPivotM = eff.pivot * 0.001;
+    const Vec3d effectiveStretchAxis   = normalize(eff.axes[0]);
+    const f64 stretchRatio             = eff.factors.x;
+
+    if (!SceneFrame(effectiveDeltaM).finite()) return;
     if (useStretch && !SceneFrame(Mat4d::applyStretchAbout(Mat4d::identity(), effectiveStretchAxis,
-                                                            stretchRatio, effectiveStretchPivot)).finite()) return;
+                                                           stretchRatio, effectiveStretchPivotM)).finite()) return;
 
     if (hasCompEdit) {
         hasPendingCompCoordDelta_ = true;
-        pendingCompDelta_         = effectiveDelta;
+        pendingCompDelta_         = effectiveDeltaM;
         pendingCompUseStretch_    = useStretch;
         pendingCompStretchAxis_   = effectiveStretchAxis;
         pendingCompStretchRatio_  = stretchRatio;
-        pendingCompStretchPivot_  = effectiveStretchPivot;
+        pendingCompStretchPivot_  = effectiveStretchPivotM;
         pendingCompRecordUndo_    = recordUndo;
         pendingCompIsRevert_      = false;
         pendingCompIsLive_        = !recordUndo;
@@ -893,34 +902,82 @@ void EditorUi::applyCoordField(SceneStore& scene,
     }
 
     const auto applyRoots = ctx.rootsSpan();
-    TransformDeltaEntry entry{};
-    entry.items.reserve(applyRoots.size());
+    std::vector<EntityId> rowIds;
+    std::unordered_map<u32, u32> slotToRow;
+    auto ensureRow = [&](EntityId eid) -> u32 {
+        const u32 sl = scene.toDense(eid);
+        auto [it, inserted] = slotToRow.try_emplace(sl, static_cast<u32>(rowIds.size()));
+        if (inserted) rowIds.push_back(eid);
+        return it->second;
+    };
+    std::vector<u32> rootRows;
+    rootRows.reserve(applyRoots.size());
     for (EntityId rid : applyRoots) {
         if (!scene.isAlive(rid)) continue;
+        const u32 rIdx = ensureRow(rid);
+        rootRows.push_back(rIdx);
+        const u32 sl = scene.toDense(rid);
+        const u32 pSlot = scene.parentSlots()[sl];
+        if (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner) {
+            ensureRow(scene.entityIds()[pSlot]);
+        }
+        if (!pivotEdit) {
+            std::vector<EntityId> stack;
+            for (EntityId ch : scene.childrenOf(rid)) stack.push_back(ch);
+            while (!stack.empty()) {
+                const EntityId cur = stack.back();
+                stack.pop_back();
+                if (!scene.isAlive(cur)) continue;
+                const u32 cSl = scene.toDense(cur);
+                const u32 cpSl = scene.parentSlots()[cSl];
+                if (cpSl == kInvalidU32 || scene.kinds()[cpSl] == EntityKind::Cloner) continue;
+                ensureRow(cur);
+                if (scene.kinds()[cSl] != EntityKind::Cloner) {
+                    for (EntityId ch : scene.childrenOf(cur)) stack.push_back(ch);
+                }
+            }
+        }
+    }
+
+    std::vector<ObjectDeltaRow> rows(rowIds.size());
+    for (size_t i = 0; i < rowIds.size(); ++i) {
+        const u32 sl = scene.toDense(rowIds[i]);
+        const u32 pSlot = scene.parentSlots()[sl];
+        u32 txParent = kInvalidU32;
+        if (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner) {
+            if (auto it = slotToRow.find(pSlot); it != slotToRow.end()) txParent = it->second;
+        }
+        rows[i].txParent = txParent;
+        rows[i].local    = scene.localFrames()[sl].packedMm();
+        rows[i].pivot    = scene.pivotFrames()[sl].packedMm();
+        rows[i].world    = scene.liveWorldFrame(sl).packedMm();
+    }
+    for (u32 rIdx : rootRows) rows[rIdx].flags |= kRootTarget;
+
+    ObjectDeltaHeader hdr{};
+    hdr.delta = wd;
+    hdr.flags = (pivotEdit ? kObjDeltaEditPivot : 0u) |
+                (ctx.symActive ? kObjDeltaHasOccurrence : 0u) |
+                (useStretch ? kObjDeltaCheckInvert : 0u);
+    if (ctx.symActive) hdr.occurrence = symOccMm.packedAffine();
+
+    if (planObjectDelta(rows, hdr) != Status::Ok) return;
+
+    TransformDeltaEntry entry{};
+    entry.items.reserve(rootRows.size());
+    for (u32 rIdx : rootRows) {
+        if (!(rows[rIdx].flags & kRootChanged)) continue;
+        const EntityId rid = rowIds[rIdx];
         const u32 sl = scene.toDense(rid);
         const auto beforeLocal = scene.localFrames()[sl];
         const auto beforePivot = scene.pivotFrames()[sl];
-        const Mat4d beforeWorld = scene.computeLiveWorldTransform(sl);
-
         if (pivotEdit) {
-            const Mat4d pivWorldNew = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(beforeWorld, beforePivot.metres()));
-            const Mat4d afterPivot  = Mat4d::mulAffine(Mat4d::inverseAffine(beforeWorld), pivWorldNew);
-            if (!SceneFrame(pivWorldNew).finite()) return;
+            const auto afterPivot = beforePivot.updatedMm(rows[rIdx].pivot);
             entry.items.push_back({rid, beforeLocal, beforeLocal, beforePivot, afterPivot, true, scene.guids()[sl]});
         } else {
-            const u32 pSlot = scene.parentSlots()[sl];
-            const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
-                                      ? scene.computeLiveWorldTransform(pSlot)
-                                      : Mat4d::identity();
-            const Mat4d newWorld = useStretch
-                                       ? Mat4d::applyStretchAbout(beforeWorld, effectiveStretchAxis, stretchRatio, effectiveStretchPivot)
-                                       : Mat4d::mulAffine(effectiveDelta, beforeWorld);
-            const Mat4d afterLocal = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newWorld);
-            Mat4d inverse{};
-            if (!SceneFrame(newWorld).finite() || (useStretch && !Mat4d::tryInverseAffine(afterLocal, inverse))) return;
+            const auto afterLocal = beforeLocal.updatedMm(rows[rIdx].local);
             entry.items.push_back({rid, beforeLocal, afterLocal, beforePivot, beforePivot, false, scene.guids()[sl]});
         }
-        if (!entry.items.back().finite()) return;
     }
     // A single overflowing parent transform must leave the selection intact.
     for (const auto& item : entry.items) {

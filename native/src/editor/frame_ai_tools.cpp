@@ -1139,7 +1139,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     // Shared Web-canonical parameter applier (mm -> scene meters * 0.001, matching index.html definitions)
     auto applyCanonicalParams = [&scene, meshes, normalizeHumanPreset, normalizeHumanPose](
-            EntityId id, const FrameValue& pj, const std::optional<Guid128>& clonerTarget, HistoryEntry* entry = nullptr) -> bool {
+            EntityId id, const FrameValue& pj, const std::optional<Guid128>& clonerTarget,
+            HistoryEntry* entry = nullptr, bool allowAutoName = true) -> bool {
         if (pj.objectVal.empty() || !id.isValid() || !scene.isAlive(id)) return false;
         const u32 sl = scene.toDense(id);
         const EntityKind kind = scene.kinds()[sl];
@@ -1212,11 +1213,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (stringField(pj, "type", sv))                setEq(ps.hardwareType, sv);
                 if (stringField(pj, "size", sv))                setEq(ps.hardwareSize, sv);
                 if (changed) {
-                    auto nextName = parametric::editHardware(*cur, ps, scene.names()[sl]);
+                    auto nextName = parametric::editHardware(*cur, ps,
+                        allowAutoName ? std::string_view(scene.names()[sl]) : std::string_view{});
                     if (*cur == ps) return false;
                     record(EntityMetaField::ParamSolidDesc, *cur, ps);
                     scene.setParamSolidDesc(id, ps, false);
-                    if (!nextName.empty()) scene.setName(id, std::move(nextName));
+                    if (allowAutoName && !nextName.empty()) scene.setName(id, std::move(nextName));
                 }
             }
         } else if (kind == EntityKind::ParamSpline) {
@@ -1437,7 +1439,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (const auto* cur = scene.plantParams(id)) {
                 auto pp = *cur;
                 if (patchPlant(pp, pj)) {
-                    if (pp.preset != cur->preset && scene.names()[sl] == plants::plantPresetDisplayName(cur->preset))
+                    if (allowAutoName && pp.preset != cur->preset &&
+                        scene.names()[sl] == plants::plantPresetDisplayName(cur->preset))
                         scene.setName(id, plants::plantPresetDisplayName(pp.preset));
                     scene.setPlantParams(id, pp, false);
                     scene.markCadDirty();
@@ -1780,11 +1783,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 // The hierarchy and solid constructors already placed their
                 // objects. Only existing objects retain world pose on a move.
                 if (!hierarchyOwner) {
+                    const bool hasExplicitName = CommandBus::getArg<std::string>(args, "name") != nullptr;
                     if (const auto* nm = CommandBus::getArg<std::string>(args, "name"))
                         scene.setName(res.affectedEntity, *nm);
                     if (!solid && parentArg && parentArg->isValid() && scene.parentOf(res.affectedEntity) != *parentArg)
                         scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
-                    if (!instance && !pView.objectVal.empty()) applyCanonicalParams(res.affectedEntity, pView, reference);
+                    if (!instance && !pView.objectVal.empty())
+                        applyCanonicalParams(res.affectedEntity, pView, reference, nullptr, !hasExplicitName);
                     scene.refreshLastCreateUndoSnapshot(res.affectedEntity, sources);
                 }
                 {
@@ -2054,6 +2059,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
 
+            // Pre-validate property edits before mutating parent/Target links so failures stay atomic.
+            if (update.name || update.visible || update.enabled) {
+                editor::property::PropertyBatch previewProps;
+                const auto propSt = scene.propertyPlan({&update, 1}, previewProps);
+                if (propSt != editor::property::PlanStatus::Ok) {
+                    return {false, propSt == editor::property::PlanStatus::InvalidName
+                                ? "Invalid native name" : "Invalid property update", {}, "INVALID_ARGUMENT"};
+                }
+            }
+            const u64 cadRevBefore = scene.cadGeneratorRevision();
             const bool captureAssets = editsParams && !pobj.objectVal.empty() &&
                 (kind == EntityKind::StockAsset || kind == EntityKind::Plant ||
                  pobj.findKey("crease angle") || pobj.findKey("creaseAngle"));
@@ -2090,11 +2105,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     else
                         he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::InstanceParams, prior, *instanceSource));
                     scene.setInstanceParams(id, *instanceSource, false);
-                    if (meshes) scene.publishCad(*meshes);
                 }
             } else if (editsParams && !pobj.objectVal.empty()) {
                 const auto beforeName = scene.names()[scene.toDense(id)];
-                paramsChanged = applyCanonicalParams(id, pobj, reference, &he);
+                paramsChanged = applyCanonicalParams(id, pobj, reference, &he, !update.name.has_value());
                 const auto& afterName = scene.names()[scene.toDense(id)];
                 if (beforeName != afterName) {
                     editor::property::PropertyBatch nameBatch;
@@ -2102,8 +2116,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (editor::property::planPropertyEdits({&req, 1}, nameBatch) == editor::property::PlanStatus::Ok && !nameBatch.empty())
                         he.ops.emplace_back(std::move(nameBatch));
                 }
-                if (paramsChanged && meshes) scene.publishCad(*meshes);
             }
+            const bool cadDirty = paramsChanged || instanceSource.has_value() ||
+                                  (afterPar != beforePar && scene.hasCadGenerators()) ||
+                                  (scene.cadGeneratorRevision() != cadRevBefore);
+            if (cadDirty && meshes) scene.publishCad(*meshes);
 
             if (captureAssets && paramsChanged) {
                 for (size_t mi = matsBeforeParams; mi < scene.materials().size(); ++mi) {
@@ -2527,7 +2544,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             TransformDeltaEntry freezeDelta{};
                             if (scene.freezeTargetsForRemovedEntities(toDelete, freezeDelta) && !freezeDelta.items.empty()) {
                                 for (const auto& item : freezeDelta.items) scene.setLocalTransform(item.id, item.afterLocal);
-                                he.ops.push_back(std::move(freezeDelta));
+                                scene.appendTransformBatch(he, freezeDelta, false);
                             }
                             for (EntityId delId : toDelete) {
                                 if (!scene.isAlive(delId)) continue;
@@ -2685,7 +2702,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     TransformDeltaEntry freezeDelta{};
                     if (scene.freezeTargetsForRemovedEntities(toDeleteSplines, freezeDelta) && !freezeDelta.items.empty()) {
                         for (const auto& item : freezeDelta.items) scene.setLocalTransform(item.id, item.afterLocal);
-                        he.ops.push_back(std::move(freezeDelta));
+                        scene.appendTransformBatch(he, freezeDelta, false);
                     }
                     for (EntityId sid : toDeleteSplines) {
                         if (!scene.isAlive(sid)) continue;
@@ -2786,7 +2803,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             TransformDeltaEntry freezeDelta{};
             if (scene.freezeTargetsForRemovedEntities(toDeleteMeshes, freezeDelta) && !freezeDelta.items.empty()) {
                 for (const auto& item : freezeDelta.items) scene.setLocalTransform(item.id, item.afterLocal);
-                he.ops.push_back(std::move(freezeDelta));
+                scene.appendTransformBatch(he, freezeDelta, false);
             }
             for (EntityId srcId : toDeleteMeshes) {
                 if (!scene.isAlive(srcId)) continue;
