@@ -201,6 +201,8 @@ struct GltfDecodeOptions {
     bool strictValidation  = false;  // If true, fail on malformed buffers/nodes/indices (desktop GLB strict tests)
     // Synchronous file hosts may resolve a URI on first use, while browser workers receive a preloaded table.
     std::function<bool(std::string_view, std::span<const u8>&)> externalResource;
+    // Opt in only if BIN and explicit resources outlive all image payload reads.
+    bool borrowInputImages = false;
 };
 
 struct GltfWebTexTransform {
@@ -245,6 +247,8 @@ struct GltfWebImage {
     bool            valid = false;
     std::string     name;
     std::vector<u8> bytes;
+    std::span<const u8> borrowed;
+    std::span<const u8> payload() const { return borrowed.empty() ? std::span<const u8>(bytes) : borrowed; }
 };
 
 struct GltfWebMaterialRange {

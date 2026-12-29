@@ -4,7 +4,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
-#include "io/mesh_io.hpp"
+#include "io/gltf_io.hpp"
 #include "scene/scene_store.hpp"
 #include "scene/viewport_camera.hpp"
 
@@ -62,7 +62,7 @@ bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
                         std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                         bool merge = false, std::string* outError = nullptr);
 bool exportSceneToGltfJsonBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
-                                std::vector<u8>& outBytes);
+                                std::vector<u8>& outBytes, const GltfImageSource& source = {}, std::string* error = nullptr);
 
 // Packages the matching application source, HASH and required local resources.
 // Pass the saved Perspective camera; SceneStore does not own viewport poses.
@@ -86,6 +86,6 @@ bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
                          std::optional<std::span<const u8>> payload = std::nullopt);
 bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& scene,
                          std::span<const CanonicalMesh> meshes, f64 sceneToMmScale = 1000.0,
-                         std::string* outError = nullptr);
+                         std::string* outError = nullptr, const GltfImageSource& source = {});
 
 } // namespace frame::io

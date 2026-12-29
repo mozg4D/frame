@@ -74,13 +74,39 @@ export async function wasmContractMatrix() {
     assert.deepEqual(exports.sort(), [...references].sort());
   });
 
+  await check('STL reflected, odd-length and out-of-range blocks', async () => {
+    const world = Float64Array.of(-2,0,0,0, 0,3,0,0, 0,0,4,0, 11,12,13,1);
+    const count = 4097, vertices = Float32Array.of(0,0,0, 1,0,0, 0,1,0);
+    const raw = {vertices, indices:Uint32Array.from({length:count*3},(_,i) => i%3)};
+    const expected = new Uint8Array(50);
+    new Float32Array(expected.buffer,0,12).set([0,-1,0, 11,-13,12, 11,-13,15, 9,-13,12]);
+    for (const core of [api, await loadActualBrowserFrameWasmCore()]) {
+      const block = core.stlRecords(raw,world,0,count);
+      assert.equal(block.byteLength,count*50);
+      assert.deepEqual(core.stlRecords(raw,world,count-1,1),expected);
+      assert.deepEqual(block.slice(0,50),expected);
+      assert.deepEqual(block.slice(-50),expected);
+      const degenerate = {vertices,indices:Uint32Array.of(0,0,0)};
+      assert.deepEqual(core.stlRecords(degenerate,world,0,1).slice(0,12),new Uint8Array(12));
+      assert.throws(() => core.stlRecords({vertices,indices:Uint32Array.of(0,1,3)},world,0,1),/Float32/);
+      const invalid = world.slice();
+      invalid[12] = Number.MAX_VALUE;
+      assert.throws(() => core.stlRecords(raw,invalid,0,1),/Float32/);
+      assert.deepEqual(block.slice(-50),expected);
+    }
+  });
+
   await check('glTF sparse zero runs, GLTE resources and GLB chunk bounds', async () => {
-    const count = 100000002, bytes = new Uint8Array(32), uri = 'positions-\u03bb\ud83d\udd2c.bin';
+    const count = 100000002, uri = 'positions-\u03bb\ud83d\udd2c.bin';
+    const png = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII=', 'base64'));
+    const bytes = new Uint8Array(32 + png.length);
+    bytes.set(png,32);
     new Float32Array(bytes.buffer, 0, 6).set([1,0,0, 0,1,0]);
-    new Uint32Array(bytes.buffer, 24).set([count - 2, count - 1]);
+    new Uint32Array(bytes.buffer, 24, 2).set([count - 2, count - 1]);
     const resources = [{uri, bytes}], doc = {
-      asset:{version:'2.0'}, buffers:[{uri,byteLength:32}],
-      bufferViews:[{buffer:0,byteLength:24},{buffer:0,byteOffset:24,byteLength:8}],
+      asset:{version:'2.0'}, buffers:[{uri,byteLength:bytes.length}],
+      bufferViews:[{buffer:0,byteLength:24},{buffer:0,byteOffset:24,byteLength:8},{buffer:0,byteOffset:32,byteLength:png.length}],
+      images:[{bufferView:2,mimeType:'image/png'}],
       accessors:[{type:'VEC3',componentType:5126,count,min:[0,0,0],max:[1,1,0],
         sparse:{count:2,indices:{bufferView:1,componentType:5125},values:{bufferView:0}}}],
       meshes:[{primitives:[{attributes:{POSITION:0}}]}],
@@ -98,6 +124,8 @@ export async function wasmContractMatrix() {
         assert.deepEqual(out.objects.map(o => [o.name,o.parentIndex]),[['C',-1],['Root',-1],['B',1],['A',1]]);
         assert.deepEqual([...out.meshes[0].vertices],[0,0,0,1,0,0,0,1,0]);
         assert.deepEqual([...out.meshes[0].indices],[0,1,2]);
+        assert.deepEqual(out.images[0],png);
+        assert.notEqual(out.meshes[0].vertices.buffer,out.meshes[0].indices.buffer);
       }
       const short = Buffer.from(glb);
       short.writeUInt32LE(short.length - 4,8);
@@ -135,7 +163,18 @@ export async function wasmContractMatrix() {
       assert(result);
       assert.equal(finish(active),0);
       assert.equal(finish(result),0);
-      assert.deepEqual([...browser.unpackGlto(payload(result)).meshes[0].indices],[0,1,2]);
+      const owned = browser.unpackGlto(payload(result));
+      assert.deepEqual([...owned.meshes[0].indices],[0,1,2]);
+      const splitImages = Function(browser.workerRuntimeSource('mesh') + ';return readFrameGltoImages;')();
+      const split = splitImages(payload(result),true), view = browser.unpackGlto(split.rawBytes,split);
+      assert.equal(view.meshes[0].vertices.buffer,split.rawBytes.buffer);
+      assert.equal(view.meshes[0].indices.buffer,split.rawBytes.buffer);
+      assert.notEqual(view.images[0].buffer,split.rawBytes.buffer);
+      ex.frame_wasm_bytes_free(result);
+      result = 0;
+      memory.grow(1);
+      assert.deepEqual(view,owned);
+      assert.deepEqual(view.images[0],png);
     } finally {
       for (const h of [active,failed,result]) ex.frame_wasm_bytes_free(h);
       ex.frame_wasm_free(p);
@@ -940,6 +979,29 @@ export async function wasmContractMatrix() {
     assert.deepEqual(core.propertyChanges([[a,{name:'a',enabled:true}]]),[]);
     const path=api.exports.frame_wasm_profile_paths_v1;
     for(const p of [0,end-8,end-3])assert.equal(path(p,1,0,1,0),0);
+  });
+
+  await check('Stock layout projects deep sheets and resolves Instance suffixes without recursion',async()=>{
+    const count=100003,none=0xffffffff,layout=api.exports.frame_wasm_stock_layout_v1;
+    const p=api.exports.frame_wasm_alloc(count*56+4);assert.ok(p);
+    try{
+      const v=new Uint32Array(api.memory.buffer,p,14*count+1),base=5*count;
+      for(const ptr of [0,p+1,api.memory.buffer.byteLength-56])assert.equal(layout(ptr,1,1)>>>0,none);
+      assert.equal(layout(p,none,1)>>>0,none);
+      for(let i=0;i<count;i++){
+        v[5*i]=i?i-1:none;v[5*i+1]=i;v[base+6*i]=1;v[base+6*i+1]=none;
+      }
+      v[base+6*(count-1)]=v[base+6*(count-2)]=2;v[14*count]=0;
+      assert.equal(layout(p,count,1),1);assert.equal(v[11*count],count-2);
+      assert.equal(layout(p,count,none),1);assert.equal(layout(p,count,0),0);
+      v[14*count]=count;assert.equal(layout(p,count,1)>>>0,none);
+      for(let i=0;i<count-1;i++){v[5*i]=none;v[base+6*i]=8;v[base+6*i+1]=i+1;}
+      v[5*(count-1)]=none;assert.equal(layout(p,count,none),0);
+      assert.equal(v[base+1],count-1);assert.equal(v[base+6*(count-1)+2],0);
+      v[base+6*(count-1)]=8;v[base+6*(count-1)+1]=0;
+      assert.equal(layout(p,count,none)>>>0,none);
+      v[base]=10;assert.equal(layout(p,count,none)>>>0,none);
+    }finally{api.exports.frame_wasm_free(p);}
   });
 
   await check('Replica proposals use bounded caller scratch and follow every adopted source',async()=>{

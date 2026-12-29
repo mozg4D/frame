@@ -1,6 +1,7 @@
 #include "geometry/uv_tools.hpp"
 
 #include "geometry/mesh_edit.hpp"
+#include "geometry/position_index.hpp"
 #include "io/gzip_codec.hpp"
 #include <charconv>
 
@@ -1058,45 +1059,75 @@ bool projectUvFaces(const UvFaces& f, std::span<Vec2f> triangles, std::span<Vec2
     return true;
 }
 
-LoopStats measureUv(std::span<const std::span<const Vec2d>> loops) {
-    // Quantize as doubles. An int32 key aliases islands beyond 21,475 UV units.
-    struct Vertex {
-        f64 u, v;
-        bool operator==(const Vertex&) const = default;
-    };
-    struct Hash {
-        size_t operator()(Vertex p) const { return std::hash<f64>{}(p.u) ^ (std::hash<f64>{}(p.v) << 1); }
-    };
-    std::unordered_map<Vertex, size_t, Hash> owner;
-    std::vector<size_t> parent(loops.size());
-    auto root = [&](size_t i) {
+bool measureUv(LoopStats& result, std::span<const Vec2f> triangles,
+               std::span<const std::span<const Vec2d>> cells, u64 availableBytes) {
+    // Borrow the caller's triangle stream or varying-length loops. Slot rows
+    // refer back to the original coordinates, so hash collisions are harmless.
+    const bool mesh = !triangles.empty();
+    if (mesh && (!cells.empty() || triangles.size() % 3)) return false;
+    const size_t count = mesh ? triangles.size() / 3 : cells.size();
+    u64 corners = triangles.size();
+    if (count > kInvalidU32 || corners > kInvalidU32) return false;
+    for (const auto loop : cells) {
+        if (loop.size() == 1 || loop.size() > kInvalidU32 - corners) return false;
+        corners += loop.size();
+    }
+    if (!corners) { result = {{}, {1, 1}}; return true; }
+    const u64 slots = corners + corners / 2 + 1;
+    if (slots > std::vector<u32>{}.max_size() || count > std::vector<u32>{}.max_size() ||
+        slots + count + (mesh ? 0 : count + corners) > availableBytes / sizeof(u32)) return false;
+    std::vector<u32> parent(count), table(static_cast<size_t>(slots), kInvalidU32);
+    std::vector<u32> first(mesh ? 0 : count), owner(mesh ? 0 : static_cast<size_t>(corners));
+    auto root = [&](u32 i) {
         while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; }
         return i;
     };
+    auto point = [&](u32 row) {
+        if (mesh) return Vec2d{triangles[row].x, triangles[row].y};
+        const u32 i = owner[row];
+        return cells[i][row - first[i]];
+    };
+    // Keep both quantized coordinates as doubles. int32 aliases unrelated
+    // islands beyond 21,475 UV units. At huge exponents compare exact inputs.
+    auto quantize = [](f64 v) { return std::floor(v * 1e5 + .5); };
+    auto same = [&](f64 key, f64 p, f64 q) { return std::isfinite(key) ? key == quantize(q) : p == q; };
     LoopStats s{{INFINITY, INFINITY}, {-INFINITY, -INFINITY}};
-    for (size_t i = 0; i < loops.size(); ++i) {
-        const auto loop = loops[i];
-        if (loop.size() < 2) continue;
+    u32 row = 0;
+    for (u32 i = 0; i < count; ++i) {
+        const auto n = mesh ? 3u : static_cast<u32>(cells[i].size());
+        if (!n) continue;
+        if (!mesh) first[i] = row;
         parent[i] = i;
         ++s.islands;
         f64 area = 0;
-        for (size_t k = 0; k < loop.size(); ++k) {
-            const auto p = loop[k], q = loop[(k + 1) % loop.size()];
+        Vec2d origin{}, last{};
+        for (u32 k = 0; k < n; ++k, ++row) {
+            if (!mesh) owner[row] = i;
+            const auto p = point(row);
+            if (!std::isfinite(p.x) || !std::isfinite(p.y)) return false;
             s.min = {std::min(s.min.x, p.x), std::min(s.min.y, p.y)};
             s.max = {std::max(s.max.x, p.x), std::max(s.max.y, p.y)};
             if (p.x < -1e-5 || p.x > 1.00001 || p.y < -1e-5 || p.y > 1.00001) ++s.outside;
-            area += p.x * q.y - q.x * p.y;
-            const auto [it, added] = owner.emplace(Vertex{std::floor(p.x * 1e5 + .5), std::floor(p.y * 1e5 + .5)}, i);
-            if (!added) {
-                const auto a = root(it->second), b = root(i);
+            if (!k) origin = p;
+            if (k > 1) area += (last.x - origin.x) * (p.y - origin.y) - (p.x - origin.x) * (last.y - origin.y);
+            last = p;
+            const f64 u = quantize(p.x), v = quantize(p.y);
+            const u64 key = std::bit_cast<u64>(u) ^ std::rotl(std::bit_cast<u64>(v), 31);
+            const auto prior = geometry::detail::findRow(table, key, row, [&](u32 j) {
+                const auto q = point(j);
+                return same(u, p.x, q.x) && same(v, p.y, q.y);
+            });
+            if (prior != row) {
+                const u32 a = root(mesh ? prior / 3 : owner[prior]), b = root(i);
                 if (a != b) { parent[a] = b; --s.islands; }
             }
         }
         if (area < -2e-10) ++s.flipped;
         s.area += std::abs(area) * .5;
     }
-    if (!s.islands) { s.min = {}; s.max = {1, 1}; }
-    return s;
+    if (!std::isfinite(s.area)) return false;
+    result = s;
+    return true;
 }
 
 bool transformUvPoints(std::span<Vec2d> points, Vec2d scale, Vec2d translate, f64 degrees,

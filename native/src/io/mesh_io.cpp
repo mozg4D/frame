@@ -505,6 +505,34 @@ bool loadStlFile(const std::filesystem::path& path,
     return importStlBytes(bytes, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
 }
 
+bool writeStlTriangles(std::span<const Vec3f> positions, std::span<const u32> indices,
+                       const Mat4d& world, f64 sceneToMmScale, std::span<u8> records) {
+    const size_t triangles = records.size() / 50;
+    if (records.size() % 50 || (indices.empty() ? positions.size() : indices.size()) != triangles * 3) return false;
+    const bool flip = world.determinant3x3() < 0;
+    constexpr f64 limit = std::numeric_limits<f32>::max();
+    for (size_t t = 0; t < triangles; ++t) {
+        Vec3d p[3];
+        for (size_t k = 0; k < 3; ++k) {
+            const size_t j = 3*t + k, index = indices.empty() ? j : indices[j];
+            if (index >= positions.size()) return false;
+            const auto v = positions[index];
+            const auto w = world.transformPoint({v.x, v.y, v.z}) * sceneToMmScale;
+            if (!(std::abs(w.x) <= limit && std::abs(w.y) <= limit && std::abs(w.z) <= limit)) return false;
+            p[flip && k ? 3-k : k] = {w.x, -w.z, w.y};
+        }
+        // Match the editor before rounding positions for the Z-up Float32 file.
+        const Vec3d n = cross(p[1]-p[0], p[2]-p[0]);
+        const auto normal = n * (1.0 / std::max(1e-30, length(n)));
+        const Vec3f row[]{normal.toFloat(), p[0].toFloat(), p[1].toFloat(), p[2].toFloat()};
+        static_assert(sizeof(row) == 48);
+        u8* dst = records.data() + 50*t;
+        std::memcpy(dst, row, sizeof(row));
+        dst[48] = dst[49] = 0;
+    }
+    return true;
+}
+
 bool exportSceneToStlBytes(const SceneStore& scene,
                            std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes,
@@ -516,7 +544,8 @@ bool exportSceneToStlBytes(const SceneStore& scene,
     for (const auto& occ : occs) {
         if (occ.meshIndex < meshes.size()) totalTris += meshes[occ.meshIndex].indices.size() / 3;
     }
-    if (totalTris == 0 || totalTris > 0xFFFFFFFFull) return false;
+    if (!totalTris || totalTris > std::numeric_limits<u32>::max() ||
+        totalTris > (outBytes.max_size() - 84) / 50) return false;
 
     outBytes.assign(84u + static_cast<size_t>(totalTris) * 50u, 0u);
     const char hdr[] = "Frame Native Binary STL Export (mm, Z-up)";
@@ -524,51 +553,18 @@ bool exportSceneToStlBytes(const SceneStore& scene,
     const u32 triCountU32 = static_cast<u32>(totalTris);
     std::memcpy(outBytes.data() + 80, &triCountU32, 4);
 
-    u8* dst = outBytes.data() + 84;
+    size_t offset = 84;
     for (const auto& occ : occs) {
         if (occ.meshIndex >= meshes.size()) continue;
         const CanonicalMesh& m = meshes[occ.meshIndex];
-        const size_t tc = m.indices.size() / 3;
-        const bool flipWinding = (occ.world.determinant3x3() < 0.0);
-
-        auto toStlZUp = [&](const Vec3f& lp, Vec3f& outP) -> bool {
-            const Vec3d wp = occ.world.transformPoint({lp.x, lp.y, lp.z}) * sceneToMmScale;
-            if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z)) return false;
-            const f32 x = static_cast<f32>(wp.x);
-            const f32 y = static_cast<f32>(-wp.z);
-            const f32 z = static_cast<f32>(wp.y);
-            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
-            // Inverse of STL Z-up -> Frame Y-up: (x, y, z)_frame -> (x, -z, y)_stl
-            outP = {x, y, z};
-            return true;
-        };
-
-        for (size_t t = 0; t < tc; ++t) {
-            const u32 i0 = m.indices[t * 3 + 0];
-            const u32 i1 = m.indices[t * 3 + (flipWinding ? 2 : 1)];
-            const u32 i2 = m.indices[t * 3 + (flipWinding ? 1 : 2)];
-            if (i0 >= m.positions.size() || i1 >= m.positions.size() || i2 >= m.positions.size()) {
-                outBytes.clear();
-                return false;
-            }
-            Vec3f p0{}, p1{}, p2{};
-            if (!toStlZUp(m.positions[i0], p0) ||
-                !toStlZUp(m.positions[i1], p1) ||
-                !toStlZUp(m.positions[i2], p2)) {
-                outBytes.clear();
-                return false;
-            }
-            Vec3f fn = normalize(cross(p1 - p0, p2 - p0));
-            if (!std::isfinite(fn.x) || !std::isfinite(fn.y) || !std::isfinite(fn.z)) {
-                outBytes.clear();
-                return false;
-            }
-            const f32 rec[12] = {fn.x, fn.y, fn.z, p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z};
-            std::memcpy(dst, rec, 48);
-            dst[48] = 0;
-            dst[49] = 0;
-            dst += 50;
+        if (m.indices.empty()) continue;
+        const size_t bytes = m.indices.size() / 3 * 50;
+        if (!writeStlTriangles(m.positions, m.indices, occ.world, sceneToMmScale,
+                               {outBytes.data() + offset, bytes})) {
+            outBytes.clear();
+            return false;
         }
+        offset += bytes;
     }
     return true;
 }

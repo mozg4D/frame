@@ -965,6 +965,42 @@ async function stepImportChecks(page){
 })();
 export {stepImportChecks};
 
+async function stlExportChecks(page){
+  return page.evaluate(async()=>{
+    const checks=[],timings=[],call=(name,args={})=>frameAI.call(name,args);
+    const check=(name,pass,detail)=>checks.push({name,pass,detail});
+    let reference;
+    for(const paged of [false,true]){
+      await call('scene.new');
+      const name=paged?'Paged STL':'Buffer STL';
+      const base=await call('mesh.create',{vertices:[4,0,0,5,0,0,4,2,0,4,0,3],indices:[0,2,1,0,1,3,0,3,2,1,2,3],...paged?{storage:'texture'}:{}});
+      const mirror=await call('scene.create',{type:'symmetry',inputs:[base.hash],params:{X:true,Y:false,Z:false}});
+      await call('scene.create',{type:'cloner',inputs:[mirror.hash],params:{'count x':512,'count y':1,'count z':1,'spacing x':13}});
+      await call('diagnostics.frame',{frames:2});
+      check(name+' source backend',!!frameEngine.scene.meshes.find(m=>m.hashId===base.hash).paged===paged);
+      const chunks=[],map=GPUBuffer.prototype.mapAsync;
+      let reads=0,closed=false,output;
+      const writable={write:part=>chunks.push(part),close:()=>{closed=true;}};
+      GPUBuffer.prototype.mapAsync=function(...args){
+        if(this.label==='paired geometry readback'||this.label==='bounded HASH slice readback')reads++;
+        return map.apply(this,args);
+      };
+      const start=performance.now();
+      try{output=await frameEngine.saveSTL(paged?writable:null);}
+      finally{GPUBuffer.prototype.mapAsync=map;}
+      const ms=performance.now()-start,limit=1500;
+      timings.push({name,ms,limit});
+      check(name+' export latency',ms<limit,{ms,limit});
+      check(name+' reuses one source for 1024 occurrences',reads===(paged?2:1),{reads});
+      const bytes=new Uint8Array(await (paged?new Blob(chunks):output).arrayBuffer());
+      check(name+' records',bytes.length===84+4096*50&&new DataView(bytes.buffer).getUint32(80,true)===4096);
+      if(paged)check('Streamed STL matches the Blob byte for byte',closed&&output.bytes===reference.length&&reference.every((v,i)=>bytes[i]===v));
+      else reference=bytes;
+    }
+    return {pass:checks.every(c=>c.pass),checks,timings};
+  });
+}
+
 export const fileIoBrowserStages = [
   {id: "filePermissionActivation", run: () => filePermissionActivationChecks({executablePath: process.env.FRAME_BROWSER}), browserOnly: true},
   {id: "fileBridgeBrowser", run: fileBridgeBrowserChecks, isolated: true},
@@ -976,6 +1012,7 @@ export const fileIoBrowserStages = [
   {id: "projectFilesBrowser", run: projectFilesBrowserChecks, script: true, isolated: true},
   {id: "importPerformance", run: importPerformanceChecks},
   {id: "geometryFormats", run: geometryFormatChecks, isolated: true},
+  {id: "stlExport", run: stlExportChecks, isolated: true},
   {id: "objImport", run: objImportChecks},
   {id: "printFormats", run: printFormatChecks, isolated: true},
   {id: "svgImport", run: svgImportChecks},

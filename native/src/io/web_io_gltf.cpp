@@ -491,7 +491,7 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
         std::span<const u8> data;
         size_t stride = 0;
     };
-    auto getBufferView = [&](i64 id, BVSlice& outBv, std::string& err) -> bool {
+    auto getBufferView = [&](i64 id, BVSlice& outBv, std::string& err, bool* fromInput = nullptr) -> bool {
         if (!bufferViewsVal || !bufferViewsVal->isArray() || id < 0 ||
             static_cast<u64>(id) >= bufferViewsVal->arrayVal.size()) {
             err = "Invalid glTF bufferView";
@@ -511,7 +511,9 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
             err = "Invalid glTF bufferView";
             return false;
         }
-        const auto data = buffers[static_cast<size_t>(bufIdx)].view;
+        const auto& buffer = buffers[static_cast<size_t>(bufIdx)];
+        const auto data = buffer.view;
+        if (fromInput) *fromInput = buffer.owned.empty();
         if (static_cast<u64>(at) > data.size() || static_cast<u64>(len) > data.size() - static_cast<size_t>(at)) {
             err = "Invalid glTF bufferView";
             return false;
@@ -658,10 +660,9 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
 
             std::vector<u8> owned;
             std::span<const u8> rawSpan;
-            bool fetched = false;
+            bool fromInput = true;
             if (uriVal && uriVal->isString()) {
-                fetched = resolveUri(imgUri, owned, rawSpan);
-                if (!fetched) {
+                if (!resolveUri(imgUri, owned, rawSpan)) {
                     out.report.missingImages.push_back(!imgUri.empty() ? imgUri : ("image:" + std::to_string(i)));
                     continue;
                 }
@@ -669,9 +670,8 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
                 i64 bvIdx = -1;
                 BVSlice bv{};
                 std::string bvErr;
-                if (safeInt(bvVal, bvIdx) && getBufferView(bvIdx, bv, bvErr)) {
+                if (safeInt(bvVal, bvIdx) && getBufferView(bvIdx, bv, bvErr, &fromInput)) {
                     rawSpan = bv.data;
-                    fetched = true;
                 } else {
                     out.report.missingImages.push_back("image:" + std::to_string(i));
                     continue;
@@ -694,8 +694,10 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
             } else {
                 out.images[i].name = "glb_image_" + std::to_string(i);
             }
-            if (!owned.empty() && rawSpan.data() == owned.data() && rawSpan.size() == owned.size()) {
+            if (!owned.empty()) {
                 out.images[i].bytes = std::move(owned);
+            } else if (fromInput && options.borrowInputImages && !options.externalResource) {
+                out.images[i].borrowed = rawSpan;
             } else {
                 out.images[i].bytes.assign(rawSpan.begin(), rawSpan.end());
             }

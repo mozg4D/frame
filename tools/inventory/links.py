@@ -490,6 +490,29 @@ def require_radiance_links(pc, web, objects, functions, exports, refs):
     return dict(implementation=kernel, desktop=desktop, wasmExports=[abi])
 
 
+def require_mesh_record_links(pc, objects, functions, exports, refs):
+    # Both short kernels fold into the exported WASM wrappers after LTO.
+    # contracts.py also traces the calls inside each wrapper and consumer.
+    kernels = {'frame::io::writeStlTriangles', 'frame::uv_tools::measureUv'}
+    abi = {'frame_wasm_write_stl', 'frame_wasm_uv_cell_stats', 'frame_wasm_uv_stats'}
+    if ({'mesh_io.cpp', 'uv_tools.cpp', 'frame_ai_animation.cpp', 'frame_ai_tools.cpp'} - objects or
+            kernels - pc or abi - (functions & set(exports) & refs)):
+        raise ValueError('Missing STL or UV kernel, consumer or ABI')
+    return dict(desktop=sorted(kernels), wasmExports=sorted(abi))
+
+
+def require_stock_links(pc, web, objects, functions, exports, refs):
+    # The WASM linker folds both entry points into their wrappers. Require
+    # their hierarchy and geometric kernels in the shipping symbol table.
+    pc_ops = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet'}
+    kernels = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance'}
+    abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit'}
+    if ({'ungroup.cpp', 'stock_audit.cpp', 'frame_ai_views.cpp'} - objects or
+            pc_ops - pc or kernels - web or abi - (functions & set(exports) & refs)):
+        raise ValueError('Missing stock layout, geometry or consumer')
+    return dict(desktop=sorted(pc_ops), wasmKernels=sorted(kernels), wasmExports=sorted(abi))
+
+
 def require_clearance_links(pc, web, objects, functions, exports, refs):
     shared = {'frame::clearance::' + name for name in
               ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
@@ -836,6 +859,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         web.add('frame::(anonymous namespace)::readBoundaries')
     if re.search(r'^\d+:frame::io::\(anonymous namespace\)::scanlines\(frame::io::RadianceImage const&', wasm, re.M):
         web.add('frame::io::(anonymous namespace)::scanlines')
+    if re.search(r'^\d+:frame::stock_audit::\(anonymous namespace\)::shapeToShapeDistance\(', wasm, re.M):
+        web.add('frame::stock_audit::(anonymous namespace)::shapeToShapeDistance')
     exports = sorted(n for n in registry['exports'] if n.startswith('frame_wasm_'))
     verify_wasm_symbols((wasm_dir / 'frame_core_io_wasm.wasm').read_bytes(), wasm, exports)
     # ICF can give two export names the same implementation address.
@@ -967,6 +992,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                    pointProjection=project_links,
                    curvePlot=require_curve_links(pc, web, objects, functions, exports, refs, native),
                    meshClearance=require_clearance_links(pc, web, objects, functions, exports, refs),
+                   meshRecords=require_mesh_record_links(pc, objects, functions, exports, refs),
+                   stockAudit=require_stock_links(pc, web, objects, functions, exports, refs),
                    radiance=require_radiance_links(pc, web, objects, functions, exports, refs),
                    animationSegment=require_segment_links(pc, web, objects, functions, exports, refs),
                    curveBounds=require_curve_bounds_links(pc, web, objects, functions, exports, refs),

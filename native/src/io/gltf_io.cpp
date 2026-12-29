@@ -1,4 +1,8 @@
 #include "io/gltf_io.hpp"
+#include "core/expansion_budget.hpp"
+#include "geometry/normal_map_kernel.hpp"
+#include "io/gltf_channels.hpp"
+#include "io/gzip_codec.hpp"
 #include "io/extra_io.hpp"
 #include "io/web_io.hpp"
 #include "core/utf8_path.hpp"
@@ -12,6 +16,7 @@
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <map>
 #include <new>
 #include <optional>
 #include <sstream>
@@ -295,11 +300,12 @@ static bool importGltfDecoded(const ParsedGltfScene& parsed, GltfSkeletonImport*
     std::vector<u32> imageToAssetIdx(parsed.images.size(), kInvalidU32);
     for (size_t i = 0; i < parsed.images.size(); ++i) {
         const auto& img = parsed.images[i];
-        if (!img.valid || img.bytes.empty()) continue;
+        const auto bytes = img.payload();
+        if (!img.valid || bytes.empty()) continue;
         TextureAssetRecord rec{};
         rec.uid = nextImportGuid();
         rec.path = img.name.empty() ? ("glb_image_" + std::to_string(i)) : img.name;
-        rec.encodedBytes = img.bytes;
+        rec.encodedBytes.assign(bytes.begin(), bytes.end());
         imageToAssetIdx[i] = scene.addTextureAsset(std::move(rec));
         ++outResult.importedAssets;
     }
@@ -334,8 +340,14 @@ static bool importGltfDecoded(const ParsedGltfScene& parsed, GltfSkeletonImport*
                 if (a < scene.textureAssets().size()) mr.mapGuids[slot] = scene.textureAssets()[a].uid;
             }
         };
+        mr.opacityChannel = 3;
+        mr.roughChannel = 1;
+        mr.metalChannel = 2;
         bindMap(kMapColor, gm.image);
+        if (gm.alphaMode == 2 || gm.alphaMode == 3) bindMap(kMapOpacity, gm.image);
         bindMap(kMapMetalRough, gm.metalRoughImage);
+        bindMap(kMapRough, gm.metalRoughImage);
+        bindMap(kMapMetal, gm.metalRoughImage);
         bindMap(kMapNormal, gm.normalImage);
         bindMap(kMapAo, gm.aoImage);
         bindMap(kMapEmission, gm.emissionImage);
@@ -664,6 +676,7 @@ static bool importGltfStaged(std::span<const u8> bytes,
         if (!source) {
             GltfDecodeOptions opts{};
             opts.units = 1.0;
+            opts.borrowInputImages = !folder;
             std::unordered_map<std::string, std::optional<std::vector<u8>>> files;
             if (folder) opts.externalResource = [&](std::string_view uri, std::span<const u8>& view) {
                 auto [it, fresh] = files.try_emplace(std::string(uri));
@@ -778,9 +791,78 @@ bool loadGlbFile(const std::filesystem::path& path,
 // GLB Exporter (Spec-compliant binary glTF 2.0 with PBR materials & UVs)
 // =============================================================================
 
+// Decode only embedded bytes. A linked file remains a URI and is never
+// opened during export. Decode each source once, even for repeated channels.
+static std::vector<u8> bakeGltfImage(const SceneStore& scene, const gltf_channels::Image& image,
+                                     const GltfImageSource& reader) {
+    using namespace gltf_channels;
+    struct Source {
+        u32 w = 0, h = 0, lanes = 0;
+        std::vector<u8> pixels;
+    };
+    std::array<Source, 3> sources;
+    u32 w = 0, h = 0;
+    for (u32 i = 0; i < 3; ++i) {
+        const u32 id = image.src[i];
+        if (id == kInvalidU32) continue;
+        u32 owner = 0;
+        while (image.src[owner] != id) ++owner;
+        auto& source = sources[owner];
+        source.lanes |= 1u << i;
+        if (owner != i) continue;
+        const auto& asset = scene.textureAssets()[id];
+        if (asset.encodedBytes.empty() || !reader.decode(asset, source.pixels, source.w, source.h) ||
+            !source.w || !source.h || source.pixels.size() % 4 || u64(source.w) * source.h != source.pixels.size() / 4) return {};
+        w = std::max(w, source.w);
+        h = std::max(h, source.h);
+    }
+    const u64 pixels = u64(w) * h;
+    const u64 bytesPerPixel = image.kind() >= Derive ? 32 : 8;
+    if (!pixels || pixels > std::min<u64>(SIZE_MAX, ExpansionBudget::available()) / bytesPerPixel) return {};
+    std::vector<u8> result;
+    if (image.kind() == Direct || image.kind() == FlipGreen) result = std::move(sources[0].pixels);
+    else if (image.kind() == Derive || image.kind() == DeriveFlipped) {
+        const auto& asset = scene.textureAssets()[image.src[0]];
+        if (!normal_map::generateDerivedNormalMapRgba8(sources[0].pixels, w, h, result, 3.f, asset.path)) return {};
+        sources[0] = {};
+    } else {
+        result.assign(static_cast<size_t>(pixels) * 4, 255);
+        for (auto& source : sources) if (!source.pixels.empty()) {
+            if (source.w == w && source.h == h) {
+                for (size_t i = 0; i < result.size(); i += 4)
+                    gltf_channels::write(result.data() + i, source.pixels.data() + i, image.op, source.lanes);
+            } else {
+                // Match drawImage at texel centres for mixed-size sources.
+                for (u32 y = 0; y < h; ++y) {
+                    const auto v = std::max(0., (y + .5) * source.h / h - .5);
+                    const u32 y0 = static_cast<u32>(v), y1 = std::min(y0 + 1, source.h - 1);
+                    const auto* a = source.pixels.data() + size_t(y0) * source.w * 4;
+                    const auto* b = source.pixels.data() + size_t(y1) * source.w * 4;
+                    for (u32 x = 0; x < w; ++x) {
+                        const auto u = std::max(0., (x + .5) * source.w / w - .5);
+                        const u32 x0 = static_cast<u32>(u), x1 = std::min(x0 + 1, source.w - 1);
+                        u8 rgba[4];
+                        for (u32 c = 0; c < 4; ++c) {
+                            const auto i = size_t(x0) * 4 + c, j = size_t(x1) * 4 + c;
+                            const auto top = std::lerp(double(a[i]), double(a[j]), u - x0);
+                            const auto bottom = std::lerp(double(b[i]), double(b[j]), u - x0);
+                            rgba[c] = static_cast<u8>(std::lerp(top, bottom, v - y0) + .5);
+                        }
+                        gltf_channels::write(result.data() + (size_t(y) * w + x) * 4, rgba, image.op, source.lanes);
+                    }
+                }
+            }
+            source = {};
+        }
+    }
+    if (image.kind() == FlipGreen || image.kind() == DeriveFlipped)
+        for (size_t i = 1; i < result.size(); i += 4) result[i] = 255 - result[i];
+    return encodeRgbaPng(w, h, result, true);
+}
+
 static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
                            std::span<const CanonicalMesh> meshes,
-                           std::vector<u8>& outBytes) {
+                           std::vector<u8>& outBytes, const GltfImageSource& source, std::string* error) {
     std::vector<EvaluatedOccurrence> occs;
     if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
     if (occs.empty()) return false;
@@ -793,7 +875,12 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
         bool hasMinMax = false;
         Vec3f mn{}, mx{};
     };
-    struct PrimDesc { u32 posAcc, normAcc, uvAcc, idxAcc; i32 matIdx; bool hasUv; };
+    struct MaterialRow {
+        u32 source;
+        bool cubic = false;
+        auto operator<=>(const MaterialRow&) const = default;
+    };
+    struct PrimDesc { u32 posAcc, normAcc, uvAcc, idxAcc; MaterialRow material; bool hasUv; };
     struct MeshOutDesc { std::vector<PrimDesc> prims; };
     struct NodeDesc { std::string name; u32 meshIdx; bool hasTranslation = false; Vec3d translation{}; };
 
@@ -801,6 +888,15 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
     std::vector<AccDesc>     accs;
     std::vector<MeshOutDesc> outMeshes;
     std::vector<NodeDesc>    nodes;
+    // Keep shelf order but export only materials referenced by visible primitives.
+    // An imported material at slot zero need not be Frame's implicit Default.
+    std::map<MaterialRow, u32> materials;
+    const u32 fallback = scene.isDefaultMaterial(0) ? 0 : kInvalidU32;
+    MaterialRecord neutral;
+    neutral.name = "Default";
+    auto materialAt = [&](u32 id) -> const MaterialRecord& {
+        return id < scene.materials().size() ? scene.materials()[id] : neutral;
+    };
 
     bool formatOverflow = false;
     auto appendBin = [&](const void* data, size_t len, u32 target) -> u32 {
@@ -873,12 +969,10 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             wNorm[v] = normalize(wn).toFloat();
         }
 
-        const i32 baseMatIdx = (occ.materialId != kInvalidU32 && occ.materialId < scene.materials().size())
-                                   ? static_cast<i32>(occ.materialId)
-                                   : -1;
-        auto matHasTextures = [&](i32 mid) -> bool {
-            if (mid < 0 || static_cast<size_t>(mid) >= scene.materials().size()) return false;
-            const auto& mat = scene.materials()[static_cast<size_t>(mid)];
+        const bool hasFaceMasks = !occ.overrideMeshMaterialMasks && m.triMaterialIds.size() == tc && !m.materialPalette.empty();
+        const u32 baseMatIdx = occ.materialId < scene.materials().size() ? occ.materialId : fallback;
+        auto matHasTextures = [&](u32 mid) -> bool {
+            const auto& mat = materialAt(mid);
             for (u32 s = 0; s < kMapSlotCount; ++s) {
                 if (mat.mapAssets[s] != kInvalidU32 || mat.mapGuids[s].isValid()) return true;
             }
@@ -886,9 +980,9 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
         };
         bool needsCubicUv = (!m.hasAuthoredUv || m.uvs.size() != vc) &&
                             (m.hasCustomUvProjection || matHasTextures(baseMatIdx));
-        if (!needsCubicUv && (!m.hasAuthoredUv || m.uvs.size() != vc)) {
+        if (hasFaceMasks && !needsCubicUv && (!m.hasAuthoredUv || m.uvs.size() != vc)) {
             for (u32 gMid : m.materialPalette) {
-                if (matHasTextures(static_cast<i32>(gMid))) { needsCubicUv = true; break; }
+                if (matHasTextures(gMid)) { needsCubicUv = true; break; }
             }
         }
 
@@ -965,7 +1059,6 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
         }
 
         MeshOutDesc meshOut{};
-        const bool hasFaceMasks = !occ.overrideMeshMaterialMasks && m.triMaterialIds.size() == tc && !m.materialPalette.empty();
         if (!hasFaceMasks) {
             std::vector<u32> idx(tc * 3);
             for (size_t t = 0; t < tc; ++t) {
@@ -982,19 +1075,19 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             const u32 idxBv  = appendBin(idx.data(), idx.size() * 4, 34963u);
             const u32 idxAcc = static_cast<u32>(accs.size());
             accs.push_back({idxBv, static_cast<u32>(idx.size()), 5125u, "SCALAR", false, {}, {}});
-            meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, baseMatIdx, hasUv});
+            meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, {baseMatIdx}, hasUv});
         } else {
             // Preserve per-face material masks as distinct glTF primitives (BUG-P025).
-            std::vector<i32> matOrder;
-            std::unordered_map<i32, std::vector<u32>> buckets;
+            std::vector<u32> matOrder;
+            std::unordered_map<u32, std::vector<u32>> buckets;
             for (size_t t = 0; t < tc; ++t) {
                 const u32 slot = m.triMaterialIds[t];
-                i32 triMat = baseMatIdx;
+                u32 triMat = baseMatIdx;
                 if (slot > 0u && static_cast<size_t>(slot - 1u) < m.materialPalette.size()) {
                     const u32 gMat = m.materialPalette[slot - 1u];
-                    triMat = (gMat < scene.materials().size()) ? static_cast<i32>(gMat) : -1;
+                    triMat = gMat < scene.materials().size() ? gMat : fallback;
                 }
-                auto [it, inserted] = buckets.emplace(triMat, std::vector<u32>{});
+                auto [it, inserted] = buckets.try_emplace(triMat);
                 if (inserted) matOrder.push_back(triMat);
                 if (flatCorners) {
                     it->second.push_back(static_cast<u32>(t * 3 + 0));
@@ -1006,16 +1099,25 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
                     it->second.push_back(m.indices[t * 3 + (flipWinding ? 1 : 2)]);
                 }
             }
-            for (i32 matIdx : matOrder) {
+            for (u32 matIdx : matOrder) {
                 const auto& bucket = buckets[matIdx];
                 if (bucket.empty()) continue;
                 const u32 idxBv  = appendBin(bucket.data(), bucket.size() * 4, 34963u);
                 const u32 idxAcc = static_cast<u32>(accs.size());
                 accs.push_back({idxBv, static_cast<u32>(bucket.size()), 5125u, "SCALAR", false, {}, {}});
-                meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, matIdx, hasUv});
+                meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, {matIdx}, hasUv});
             }
         }
         if (meshOut.prims.empty()) continue;
+        // A shared material can be applied both through authored UVs and box
+        // projection. Only a tangent-space normal requires two export records.
+        for (auto& prim : meshOut.prims) {
+            auto& row = prim.material;
+            const auto& material = materialAt(row.source);
+            row.cubic = flatCorners && (material.bump > 0 || material.mapAssets[kMapNormal] != kInvalidU32 ||
+                                        material.mapGuids[kMapNormal].isValid());
+            materials.try_emplace(row);
+        }
         const u32 meshOutIdx = static_cast<u32>(outMeshes.size());
         outMeshes.push_back(std::move(meshOut));
         nodes.push_back({m.name.empty() ? ("Mesh_" + std::to_string(oi)) : m.name, meshOutIdx, separateTrans, occTrans});
@@ -1024,36 +1126,60 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
     if (outMeshes.empty() || formatOverflow) return false;
     struct ImageOut { u32 view = 0; std::string name, mime, uri; };
     std::vector<ImageOut> images;
-    std::vector<u32> assetToImage(scene.textureAssets().size(), kInvalidU32);
-    std::vector<bool> usedAssets(scene.textureAssets().size(), false);
-    auto materialAsset = [&](const MaterialRecord& material, u32 slot) -> u32 {
-        u32 index = material.mapAssets[slot];
-        if (index >= scene.textureAssets().size() && material.mapGuids[slot].isValid()) index = scene.findTextureAssetByGuid(material.mapGuids[slot]);
-        return index;
+    using gltf_channels::Image;
+    const auto& assets = scene.textureAssets();
+    std::map<Image, u32> textureIndices;
+    auto mapsFor = [&](const MaterialRow& row) {
+        auto material = materialAt(row.source);
+        for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+            if (material.mapAssets[slot] >= assets.size())
+                material.mapAssets[slot] = material.mapGuids[slot].isValid()
+                    ? scene.findTextureAssetByGuid(material.mapGuids[slot]) : kInvalidU32;
+        }
+        const auto base = material.mapAssets[kMapColor];
+        const bool alpha = material.alphaMode == 0 && base < assets.size() && source.hasAlpha && source.hasAlpha(assets[base].uid);
+        auto maps = gltf_channels::plan(material, row.cubic, alpha);
+        if (maps.normal.kind() >= gltf_channels::Derive && assets[base].encodedBytes.empty())
+            maps.normal = {};
+        if (maps.normal.kind() == gltf_channels::FlipGreen && assets[maps.normal.src[0]].encodedBytes.empty())
+            maps.normal.op = gltf_channels::Direct;
+        return std::pair{maps, Image{0, {material.mapAssets[kMapEmission], kInvalidU32, kInvalidU32}}};
     };
-    for (const auto& material : scene.materials()) for (u32 slot : {kMapColor, kMapMetalRough, kMapNormal, kMapAo, kMapEmission}) {
-        const u32 index = materialAsset(material, slot);
-        if (index < usedAssets.size()) usedAssets[index] = true;
+    u32 materialCount = 0;
+    for (auto& [row, index] : materials) {
+        index = materialCount++;
+        const auto [maps, emission] = mapsFor(row);
+        for (const auto& image : {maps.color, maps.metalRough, maps.normal, maps.occlusion, emission})
+            if (image.op || image.src[0] != kInvalidU32) textureIndices.try_emplace(image, kInvalidU32);
     }
-    for (size_t i = 0; i < usedAssets.size(); ++i) {
-        if (!usedAssets[i]) continue;
-        const auto& asset = scene.textureAssets()[i];
+    bool webp = false;
+    for (auto& [recipe, id] : textureIndices) {
+        const auto input = std::ranges::find_if(recipe.src, [&](u32 token) { return token < assets.size(); });
+        if (input == recipe.src.end()) return false;
+        const auto& asset = assets[*input];
+        id = static_cast<u32>(images.size());
         std::span<const u8> data = asset.encodedBytes;
-        if (data.empty()) {
+        if (data.empty() && !recipe.op) {
             if (asset.path.empty()) return false;
-            assetToImage[i] = static_cast<u32>(images.size());
             images.push_back({0, asset.path, {}, asset.path});
             continue;
         }
-        const std::string mime = imageMime(data);
+        std::string mime = imageMime(data);
+        std::vector<u8> baked;
+        if (recipe.op || mime == "image/bmp") {
+            if (!source.decode) return gltfError(error, "GLB texture channels require an image decoder");
+            baked = bakeGltfImage(scene, recipe, source);
+            if (baked.empty()) return gltfError(error, "Cannot bake GLB channels from the embedded texture data");
+            data = baked;
+            mime = "image/png";
+        }
         if (mime.empty()) return false;
-        const u32 view = appendBin(data.data(), data.size(), 0);
-        assetToImage[i] = static_cast<u32>(images.size());
-        images.push_back({view, asset.path, mime, {}});
+        webp |= mime == "image/webp";
+        images.push_back({appendBin(data.data(), data.size(), 0), asset.path, mime, {}});
     }
-    auto textureIndex = [&](const MaterialRecord& material, u32 slot) -> u32 {
-        const u32 asset = materialAsset(material, slot);
-        return asset < assetToImage.size() ? assetToImage[asset] : kInvalidU32;
+    auto textureIndex = [&](const Image& image) {
+        const auto it = textureIndices.find(image);
+        return it == textureIndices.end() ? kInvalidU32 : it->second;
     };
     if (formatOverflow || bin.size() > std::numeric_limits<u32>::max() - 3u) return false;
     while (bin.size() & 3u) bin.push_back(0u);
@@ -1085,25 +1211,30 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             js << ",\"name\":\"" << jsonEscape(images[i].name) << "\"}";
         }
         js << "],\"textures\":[";
-        for (size_t i = 0; i < images.size(); ++i) js << (i ? "," : "") << "{\"source\":" << i << "}";
+        for (size_t i = 0; i < images.size(); ++i) {
+            if (i) js << ",";
+            if (images[i].mime == "image/webp") js << "{\"extensions\":{\"EXT_texture_webp\":{\"source\":" << i << "}}}";
+            else js << "{\"source\":" << i << "}";
+        }
         js << "],";
     }
-    if (!scene.materials().empty()) {
+    if (!materials.empty()) {
         bool usesIor = false;
         js << "\"materials\":[";
-        for (size_t i = 0; i < scene.materials().size(); ++i) {
-            const auto& m = scene.materials()[i];
+        for (const auto& [row, i] : materials) {
+            const auto& m = materialAt(row.source);
+            const auto [maps, emissive] = mapsFor(row);
             const Vec3f lin = MaterialRecord::hslToLinear(m.h, m.s, m.l);
             const f64 alpha = std::clamp(1.0 - m.opac * 0.01, 0.0, 1.0);
             js << (i ? "," : "") << "{\"name\":\"" << jsonEscape(m.name) << "\",\"pbrMetallicRoughness\":{"
                << "\"baseColorFactor\":[" << lin.x << "," << lin.y << "," << lin.z << "," << alpha << "],"
                << "\"metallicFactor\":" << std::clamp(m.metal * 0.01, 0.0, 1.0) << ","
                << "\"roughnessFactor\":" << std::clamp(m.rough * 0.01, 0.0, 1.0);
-            const u32 color = textureIndex(m, kMapColor), mr = textureIndex(m, kMapMetalRough);
+            const u32 color = textureIndex(maps.color), mr = textureIndex(maps.metalRough);
             if (color != kInvalidU32) js << ",\"baseColorTexture\":{\"index\":" << color << "}";
             if (mr != kInvalidU32) js << ",\"metallicRoughnessTexture\":{\"index\":" << mr << "}";
             js << "}";
-            const u32 normal = textureIndex(m, kMapNormal), ao = textureIndex(m, kMapAo), emission = textureIndex(m, kMapEmission);
+            const u32 normal = textureIndex(maps.normal), ao = textureIndex(maps.occlusion), emission = textureIndex(emissive);
             if (normal != kInvalidU32) js << ",\"normalTexture\":{\"index\":" << normal << ",\"scale\":" << m.bump * .01 << "}";
             if (ao != kInvalidU32) js << ",\"occlusionTexture\":{\"index\":" << ao << ",\"strength\":" << std::clamp(m.aoStrength * .01, 0.0, 1.0) << "}";
             if (emission != kInvalidU32) js << ",\"emissiveTexture\":{\"index\":" << emission << "}";
@@ -1111,8 +1242,8 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
                 const f64 ef = (m.emm > 0) ? (m.emm * 0.01) : 1.0;
                 js << ",\"emissiveFactor\":[" << ef << "," << ef << "," << ef << "]";
             }
-            const u32 alphaMode = m.alphaMode ? m.alphaMode : (m.opac > 0.5 ? 3 : 1);
-            js << ",\"alphaMode\":\"" << (alphaMode == 2 ? "MASK" : (alphaMode == 3 ? "BLEND" : "OPAQUE")) << "\"";
+            const u32 alphaMode = maps.alphaMode;
+            js << ",\"doubleSided\":true,\"alphaMode\":\"" << (alphaMode == 2 ? "MASK" : (alphaMode == 3 ? "BLEND" : "OPAQUE")) << "\"";
             if (alphaMode == 2) js << ",\"alphaCutoff\":" << std::clamp(m.alphaCutoff * .01, 0.0, 1.0);
             if (m.ior != 1.5) {
                 usesIor = true;
@@ -1121,7 +1252,13 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             js << "}";
         }
         js << "],";
-        if (usesIor) js << "\"extensionsUsed\":[\"KHR_materials_ior\"],";
+        if (usesIor || webp) {
+            js << "\"extensionsUsed\":[";
+            if (usesIor) js << "\"KHR_materials_ior\"";
+            if (webp) js << (usesIor ? "," : "") << "\"EXT_texture_webp\"";
+            js << "],";
+            if (webp) js << "\"extensionsRequired\":[\"EXT_texture_webp\"],";
+        }
     }
 
     js << "\"meshes\":[";
@@ -1133,7 +1270,7 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
                << ",\"NORMAL\":" << p.normAcc;
             if (p.hasUv) js << ",\"TEXCOORD_0\":" << p.uvAcc;
             js << "},\"indices\":" << p.idxAcc;
-            if (p.matIdx >= 0) js << ",\"material\":" << p.matIdx;
+            js << ",\"material\":" << materials.at(p.material);
             js << "}";
         }
         js << "]}";
@@ -1173,7 +1310,9 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
     const u32 binLen   = static_cast<u32>(bin.size());
     const u32 totalLen = 12u + 8u + jsonLen + 8u + binLen;
 
+    outBytes = std::move(bin);
     outBytes.resize(totalLen);
+    if (binLen) std::memmove(outBytes.data() + 28 + jsonLen, outBytes.data(), binLen);
     auto writeU32 = [&](size_t off, u32 v) { std::memcpy(outBytes.data() + off, &v, 4); };
     writeU32(0, 0x46546C67u); // "glTF"
     writeU32(4, 2u);
@@ -1186,16 +1325,16 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
     const size_t binOff = 20u + jsonLen;
     writeU32(binOff + 0, binLen);
     writeU32(binOff + 4, 0x004E4942u); // "BIN\0"
-    if (binLen > 0) std::memcpy(outBytes.data() + binOff + 8, bin.data(), binLen);
     return true;
 }
 
-bool exportSceneToGlbBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes, std::vector<u8>& outBytes) {
+bool exportSceneToGlbBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes, std::vector<u8>& outBytes,
+                           const GltfImageSource& source, std::string* error) {
 #if defined(__cpp_exceptions)
     try {
 #endif
         std::vector<u8> output;
-        if (!exportSceneToGlbBytesImpl(scene, meshes, output)) return false;
+        if (!exportSceneToGlbBytesImpl(scene, meshes, output, source, error)) return false;
         outBytes = std::move(output);
         return true;
 #if defined(__cpp_exceptions)
@@ -1207,10 +1346,10 @@ bool exportSceneToGlbBytes(const SceneStore& scene, std::span<const CanonicalMes
 bool saveGlbFile(const std::filesystem::path& path,
                  const SceneStore& scene,
                  std::span<const CanonicalMesh> meshes,
-                 std::string* outError) {
+                 std::string* outError, const GltfImageSource& source) {
     std::vector<u8> bytes;
-    if (!exportSceneToGlbBytes(scene, meshes, bytes)) {
-        if (outError) *outError = "No visible geometry to export as GLB";
+    if (!exportSceneToGlbBytes(scene, meshes, bytes, source, outError)) {
+        if (outError && outError->empty()) *outError = "No visible geometry to export as GLB";
         return false;
     }
     std::ofstream f(path, std::ios::binary | std::ios::trunc);

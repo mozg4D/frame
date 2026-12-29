@@ -1,6 +1,304 @@
 // Zero-dependency ESM loader for Frame standalone WASM cores (works in Browser, Web Workers & Node.js).
 // Reads TypedArray views directly from WASM linear memory and releases C++ handles deterministically.
 
+function readFrameUvStats(ex,takeBytes,uv,triCount,counts){
+  const cells=counts!=null,width=cells?8:4;
+  if(!ArrayBuffer.isView(uv)||uv.constructor.name!==(cells?'Float64Array':'Float32Array')||
+     (cells?uv.length%2||!ArrayBuffer.isView(counts)||counts.constructor.name!=='Uint32Array':
+      !Number.isInteger(triCount)||triCount<0||triCount*6>uv.length))throw Error('Invalid UV stats input');
+  const n=cells?uv.length:triCount*6,m=counts?.length||0,heap=ex.memory.buffer;
+  // A live WASM input keeps its byte offset through memory growth. Stage only external views.
+  if(uv.buffer===heap&&!uv.byteOffset)uv=uv.slice(0,n);
+  if(counts?.buffer===heap&&!counts.byteOffset)counts=counts.slice();
+  const u=uv.buffer===heap?uv.byteOffset:0,c=counts?.buffer===heap?counts.byteOffset:0;
+  const bytes=u?0:n*width,total=bytes+(c?0:m*4);
+  if(total>0xffffffff)throw Error('UV stats input exceeds WASM memory');
+  const p=total?ex.frame_wasm_alloc(total)>>>0:0;
+  if(total&&!p)throw Error('Frame WASM OOM');
+  try{
+    if(bytes)new Uint8Array(ex.memory.buffer,p,bytes).set(new Uint8Array(uv.buffer,uv.byteOffset,bytes));
+    if(m&&!c)new Uint32Array(ex.memory.buffer,p+bytes,m).set(counts);
+    const h=cells?ex.frame_wasm_uv_cell_stats(u||p,n/2,c||p+bytes,m):ex.frame_wasm_uv_stats(u||p,triCount);
+    return takeBytes(h,raw=>{
+      const f=new Float64Array(raw.buffer,raw.byteOffset,9);
+      return {bounds:{min:[f[1],f[2]],max:[f[3],f[4]]},uvArea:f[5],flippedCount:f[6],outOfUnitRangeCount:f[7],islandCount:f[8]};
+    });
+  }finally{if(p)ex.frame_wasm_free(p);}
+}
+
+function createFrameFastPatch(begin,lastErr,takeBytes,stats,patchBytes=()=>0,patchBinding=()=>0){
+  function organicPatchFits(n,cells=1,edges=4,vertices=4,uv=false,bytes=patchBytes(),binding=patchBinding()){
+    return !!begin().frame_wasm_fast_patch_admit_v1(n,cells,edges,vertices,+uv,bytes,binding);
+  }
+  function ids(list){
+    const result=new Map();
+    for(let i=0;i<list.length;i++)result.set(list[i],i);
+    return result;
+  }
+  // A WASM allocation detaches earlier views of the same memory. Other inputs stay borrowed.
+  const stable=(a,heap)=>heap&&a?.buffer===heap?a.slice():a;
+  function encode(data,fills,opts,target,heap){
+    const cageVertIds=opts.cageVertIds||Object.keys(data.vertices);
+    const cageEdgeIds=opts.cageEdgeIds||Object.keys(data.segments);
+    const vertMap=opts.vertMap||ids(cageVertIds);
+    const edgeMap=opts.edgeMap||ids(cageEdgeIds);
+    const seqs=Array.isArray(data.sequences)?data.sequences:[];
+    const seqMap=new Map();
+    for(let i=0;i<seqs.length;i++)seqMap.set(seqs[i].id,i);
+    const Vcage=cageVertIds.length,Ecage=cageEdgeIds.length,fillList=fills||[],Fcage=fillList.length;
+    const organic=opts.mode==='organic'||(opts.mode!=='cad'&&opts.subdiv>0);
+    const subdiv=opts.subdiv??(organic?6:0);
+    if(!Number.isInteger(subdiv)||subdiv<0||subdiv>0xffffffff||
+        organic&&!organicPatchFits(subdiv,Fcage,Ecage,Vcage,!!opts.patchUV,opts.bytes,opts.binding))
+      throw RangeError('Organic subdivision exceeds index or memory capacity');
+    const lodScale=opts.lodScale>0?opts.lodScale:1;
+    const patchUV=opts.patchUV||null,hasPatchUv=!!patchUV;
+    const ringEdges=opts.ringEdges,hasRingEdges=ringEdges!=null;
+    const reuse=opts.reuse;
+    const flags=(organic?1:0)|(hasPatchUv?2:0)|(hasRingEdges?4:0)|(opts.cacheParameters?8:0)|(reuse?16:0)|(opts.captureSubdivKey?32:0);
+    let totalBytes=48+Vcage*24+Ecage*72;
+    const seqSegs=new Array(seqs.length);
+    for(let i=0;i<seqs.length;i++){
+      const segIds=seqs[i].segments||[],mapped=[];
+      for(let j=0;j<segIds.length;j++){const idx=edgeMap.get(segIds[j]);if(idx!==undefined)mapped.push(idx);}
+      seqSegs[i]=mapped;totalBytes+=8+mapped.length*4;
+    }
+    for(let fi=0;fi<Fcage;fi++){
+      const loops=fillList[fi].loops||[];totalBytes+=12;
+      for(let li=0;li<loops.length;li++)totalBytes+=4+loops[li].length*8;
+    }
+    let uvEntries=null;
+    if(hasPatchUv){
+      uvEntries=new Array(Fcage);
+      for(let fi=0;fi<Fcage;fi++){
+        const fill=fillList[fi];
+        const entry=patchUV.byIndex?.[fi]??patchUV.byKey?.get(fill.edgeKey??
+          [...new Set(fill.loops.flatMap(l=>l.map(r=>r.edge)))].sort().join('|'))??null;
+        uvEntries[fi]=entry&&entry.length?entry:null;
+        totalBytes+=4+(uvEntries[fi]?uvEntries[fi].length*16:0);
+      }
+    }
+    const ringIndices=[];
+    if(hasRingEdges){
+      for(const id of ringEdges){const idx=edgeMap.get(id);if(idx!==undefined)ringIndices.push(idx);}
+      totalBytes+=ringIndices.length*4;
+    }
+    // FPP1 writes the old knot count in place of the offsets length. Offsets
+    // share the subdivision count. Only the parameter row stores Float64s.
+    let rows;
+    if(reuse){
+      const lod=reuse.lod,row=v=>stable(v,heap)||[];
+      rows=[row(reuse.jobs?.edges),row(reuse.jobs?.cells),row(lod?.edgeSubdivs),row(lod?.edgeVertOffset),
+        row(lod?.parameters),row(lod?.patchHardEdges),row(lod?.incidence?.starts),row(lod?.incidence?.cells)];
+      if(rows[2].length!==rows[3].length)throw RangeError('Incomplete FastPatch reuse rows');
+      totalBytes+=32+rows[4].length*4;
+      for(const r of rows)totalBytes+=r.length*4;
+    }
+    let held;
+    if(heap){
+      const pin=v=>{if(v?.buffer===heap)(held??=new Map()).set(v,[v[0],v[1],v[2]]);};
+      for(const id of cageVertIds)pin(data.vertices[id]);
+      for(const id of cageEdgeIds){const e=data.segments[id];pin(e.ha);pin(e.hb);}
+      if(uvEntries)for(const entry of uvEntries)if(entry)for(const p of entry)pin(p);
+    }
+    const bytes=target?target(totalBytes):new Uint8Array(packetSize(totalBytes));
+    const w=new Uint32Array(bytes.buffer,bytes.byteOffset,totalBytes/4);
+    // The fixed-size prefix is 8-byte aligned. UV and cached knot rows after
+    // variable-length sequences may be aligned to only four bytes.
+    const f=new Float64Array(bytes.buffer,bytes.byteOffset,6+3*Vcage+9*Ecage);
+    let o=0;
+    w[o++]=0x31505046;w[o++]=flags;w[o++]=subdiv;
+    w[o++]=Vcage;w[o++]=Ecage;w[o++]=seqs.length;
+    w[o++]=Fcage;w[o++]=ringIndices.length;
+    f[4]=+(data.approximation?.angle??10)||10;f[5]=lodScale;
+    let j=6;
+    for(let i=0;i<Vcage;i++){
+      const row=data.vertices[cageVertIds[i]],p=held?.get(row)??row;
+      f[j++]=p[0];f[j++]=p[1];f[j++]=p[2];
+    }
+    o=j*2;
+    for(let i=0;i<Ecage;i++){
+      const e=data.segments[cageEdgeIds[i]],angle=e.approximation?.angle;
+      const ha=held?.get(e.ha)??e.ha??[0,0,0],hb=held?.get(e.hb)??e.hb??[0,0,0];
+      w[o++]=vertMap.get(e.a);w[o++]=vertMap.get(e.b);
+      w[o++]=e.sequence===undefined?0xffffffff:seqMap.get(e.sequence)??0xffffffff;w[o++]=+(angle!=null);
+      j=o/2;
+      f[j++]=+angle||0;
+      f[j++]=ha[0];f[j++]=ha[1];f[j++]=ha[2];
+      f[j++]=hb[0];f[j++]=hb[1];f[j++]=hb[2];
+      o=j*2;
+    }
+    const d=hasPatchUv||reuse?new DataView(bytes.buffer,bytes.byteOffset,totalBytes):null;
+    for(let i=0;i<seqs.length;i++){
+      const mapped=seqSegs[i];w[o++]=seqs[i].closed?1:0;w[o++]=mapped.length;
+      for(let j=0;j<mapped.length;j++){w[o++]=mapped[j];}
+    }
+    for(let fi=0;fi<Fcage;fi++){
+      const fill=fillList[fi],gridKind=fill.grid==='lathe'?2:fill.grid?1:0,loops=fill.loops||[];
+      w[o++]=gridKind;w[o++]=fill.planar?1:0;w[o++]=loops.length;
+      for(let li=0;li<loops.length;li++){
+        const loop=loops[li];w[o++]=loop.length;
+        for(let ri=0;ri<loop.length;ri++){const r=loop[ri];w[o++]=edgeMap.get(r.edge);w[o++]=r.reversed?1:0;}
+      }
+    }
+    if(hasPatchUv){
+      for(let fi=0;fi<Fcage;fi++){
+        const entry=uvEntries[fi],n=entry?entry.length:0;w[o++]=n;
+        for(let k=0;k<n;k++){const p=held?.get(entry[k])??entry[k];d.setFloat64(4*o,p[0],true);o+=2;d.setFloat64(4*o,p[1],true);o+=2;}
+      }
+    }
+    if(hasRingEdges){w.set(ringIndices,o);o+=ringIndices.length;}
+    if(rows){
+      for(let i=0;i<rows.length;i++)w[o++]=i===3?reuse.lod?.knotCount||0:rows[i].length;
+      for(let i=0;i<rows.length;i++){
+        const r=rows[i];
+        if(i===4)for(let j=0;j<r.length;j++){d.setFloat64(4*o,r[j],true);o+=2;}
+        else{w.set(r,o);o+=r.length;}
+      }
+    }
+    return {bytes,cageVertIds,cageEdgeIds,edgeMap,vertMap};
+  }
+
+  function packetSize(size){
+    if(!Number.isSafeInteger(size)||size>0xffffffff)throw RangeError('FastPatch input exceeds WASM address space');
+    return size;
+  }
+  function allocate(ex,size){
+    const ptr=ex.frame_wasm_alloc(packetSize(size)||4);
+    if(!ptr)throw Error('Frame WASM OOM');
+    return ptr;
+  }
+
+  function fastPatchWirePack(indices,pairs,refs){
+    const ex=begin(),mem=ex.memory;
+    if(stats)stats.fastPatchPacks++;
+    const i=indices.length,p=pairs.length;
+    if(i%3||p%2||refs.length!==p)throw RangeError('Incomplete FastPatch wire rows');
+    indices=stable(indices,mem.buffer);pairs=stable(pairs,mem.buffer);refs=stable(refs,mem.buffer);
+    const ptr=allocate(ex,4*(i+2*p));
+    let h=0;
+    try{
+      const words=new Uint32Array(mem.buffer,ptr,i+2*p);
+      words.set(indices);words.set(pairs,i);words.set(refs,i+p);
+      h=ex.frame_wasm_fast_patch_wire_pack(ptr,i/3,ptr+i*4,ptr+(i+p)*4,p/2);
+      if(!h)throw Error(lastErr());
+      const hp=ex.frame_wasm_fast_patch_wire_header(h);
+      if(!hp)throw Error('Invalid WASM FastPatch wire header');
+      const d=new DataView(mem.buffer,hp,40);
+      const word=i=>d.getUint32(i*4,true);
+      const row=(i,n)=>new Uint32Array(mem.buffer,word(i),n).slice();
+      return {uniqueEdges:word(0),lines:row(5,word(0)*2),triWireFlags:row(6,word(1)),
+        wireMasks:row(7,word(2)),lineStream:row(8,word(3)),cageSubEdges:row(9,word(4)*3)};
+    }finally{
+      if(h)ex.frame_wasm_fast_patch_wire_free(h);
+      ex.frame_wasm_free(ptr);
+    }
+  }
+
+  // Temporary packets go straight into the current linear memory. The public packer owns its bytes.
+  function withPacket(ex,data,fills,opts,run,extra=0){
+    let ptr=0;
+    try{
+      const packed=encode(data,fills,opts,size=>{
+        ptr=allocate(ex,size+extra);
+        return new Uint8Array(ex.memory.buffer,ptr,size);
+      },ex.memory.buffer);
+      return run(ptr,packed.bytes.byteLength,packed);
+    }finally{if(ptr)ex.frame_wasm_free(ptr);}
+  }
+
+  function compileFastPatchTopology(data,resolvedCells,optsOrN=0,patchUVArg=null){
+    const ex=begin(),mem=ex.memory;
+    if(stats){stats.fastPatchPlans++;stats.fastPatchPacks++;}
+    const opts=optsOrN&&typeof optsOrN==='object'?optsOrN:{subdiv:optsOrN};
+    const bytes=opts.bytes??patchBytes(),binding=opts.binding??patchBinding();
+    return withPacket(ex,data,resolvedCells.fills,{mode:opts.mode,subdiv:opts.subdiv??opts.fsubdiv,
+      lodScale:opts.lodScale,patchUV:opts.patchUV??patchUVArg,ringEdges:opts.ringEdges,
+      cacheParameters:opts.cacheParameters,captureSubdivKey:opts.captureSubdivKey,reuse:opts.reuse,bytes,binding},
+      (pIn,length,packed)=>{
+      const h=ex.frame_wasm_fast_patch_compile(pIn,length,bytes,binding);
+      if(!h)throw Error(lastErr());
+      try{
+        const hp=ex.frame_wasm_fast_patch_plan_header(h);if(!hp)throw Error('Invalid WASM FastPatch plan header');
+        const d=new DataView(mem.buffer);let o=hp;
+        const u32=()=>{const x=d.getUint32(o,true);o+=4;return x;};
+        // Read WasmFastPatchPlanHeader in wire order. Borrow rows converted here,
+        // copy only arrays that survive release of the native plan.
+        const mode=u32()===1?'organic':'cad',subdiv=u32(),rawSubdiv=u32(),maxEdgeSubdiv=u32(),flags=u32();
+        const vertexCount=u32(),boundaryVertCount=u32(),triangleCount=u32(),aliasCount=u32();
+        const gpuCellCount=u32(),uniqueEdges=u32(),knotCount=u32(),base=u32(),virtual=u32(),fills=u32();
+        const hard=u32(),defs=u32(),tasks=u32(),masks=u32(),stream=u32(),subEdges=u32();
+        const starts=u32(),cells=u32(),offsets=u32(),uvLen=u32(),paramsLen=u32();
+        const view=n=>new Uint32Array(mem.buffer,u32(),n),copy=n=>view(n).slice();
+        const virt=view(virtual*2),edgeEndpoints=copy((base+virtual)*2);
+        const edgeSubdivs=copy(base),edgeVertOffset=copy(base),patchHardEdges=copy(hard);
+        const cellDefs=copy(defs),aliasTasks=copy(tasks),indices=copy(triangleCount*3),renderIndices=copy(triangleCount*3);
+        const lines=copy(uniqueEdges*2),wireMasks=copy(masks),triWireFlags=copy(triangleCount),lineStream=copy(stream);
+        const refs=view(subEdges*3),faces=view(fills*2),ranges=view(fills*2);
+        const incidence=flags&2?{starts:copy(starts),cells:copy(cells),offsets:copy(offsets)}:null;
+        if(!incidence)o+=12;
+        const uvPtr=u32(),paramsPtr=u32(),codes=u32();
+        const lodScale=d.getFloat64(o,true),avgPatchSize=d.getFloat64(o+8,true);
+        const {cageVertIds,edgeMap}=packed,cageEdgeIds=virtual?packed.cageEdgeIds.slice():packed.cageEdgeIds;
+        for(let i=0;i<virt.length;i+=2)cageEdgeIds.push([cageVertIds[virt[i]],cageVertIds[virt[i+1]]]);
+        const cageSubEdgeRefs=[],faceRanges=new Array(fills),cellRanges=new Array(fills);
+        for(let i=0;i<refs.length;i+=3)cageSubEdgeRefs.push(refs[i],[packed.cageEdgeIds[refs[i+1]],refs[i+2]]);
+        for(let i=0;i<fills;i++){
+          faceRanges[i]=[faces[2*i],faces[2*i+1]];
+          cellRanges[i]=[ranges[2*i],ranges[2*i+1]];
+        }
+        return {
+          mode,subdiv,rawSubdiv,lodScale,maxEdgeSubdiv,closed:!!(flags&1),
+          vertexCount,boundaryVertCount,triangleCount,aliasCount,gpuCellCount,uniqueEdges,avgPatchSize,
+          cageVertIds,cageEdgeIds,edgeMap,edgeEndpoints,edgeSubdivs,edgeVertOffset,patchHardEdges,
+          cellDefs,aliasTasks,knotCount,incidence,parameters:flags&8?new Float64Array(mem.buffer,paramsPtr,paramsLen).slice():null,
+          ...(codes?{cellCodes:new Uint8Array(mem.buffer,codes,fills).slice()}:{}),
+          indices,renderIndices,lines,wireMasks,triWireFlags,cageSubEdgeRefs,lineStream,
+          faceRanges,cellRanges,uv:flags&4?new Float32Array(mem.buffer,uvPtr,uvLen).slice():null
+        };
+      }finally{ex.frame_wasm_fast_patch_plan_free(h);}
+    });
+  }
+
+  function fastPatchHardEdges(data,fills,edgeMap,edgeSubdivs,edgeVertOffset,edgeEndpoints,partial=null){
+    const ex=begin();
+    if(stats)stats.fastPatchPlans++;
+    const n=edgeSubdivs.length,cageEdgeIds=new Array(n);
+    if(edgeVertOffset.length<n||edgeEndpoints.length<2*n)throw RangeError('Incomplete FastPatch edge table');
+    const heap=ex.memory.buffer;
+    edgeSubdivs=stable(edgeSubdivs,heap);edgeVertOffset=stable(edgeVertOffset,heap);edgeEndpoints=stable(edgeEndpoints,heap);
+    for(const [id,i] of edgeMap)if(i<n)cageEdgeIds[i]=id;
+    return withPacket(ex,data,fills,{mode:'cad',cageEdgeIds,edgeMap,reuse:partial},(pIn,length)=>{
+      const row=pIn+length,words=new Uint32Array(ex.memory.buffer,row,n*4);
+      words.set(edgeSubdivs);
+      words.set(edgeVertOffset.length===n?edgeVertOffset:edgeVertOffset.slice(0,n),n);
+      words.set(edgeEndpoints.length===2*n?edgeEndpoints:(edgeEndpoints.subarray?.(0,2*n)??edgeEndpoints.slice(0,2*n)),2*n);
+      const raw=takeBytes(ex.frame_wasm_fast_patch_hard_edges(pIn,length,row,n,row+n*8,row+n*4));
+      return new Uint32Array(raw.buffer,raw.byteOffset,raw.byteLength/4);
+    },n*16);
+  }
+
+  function fastPatchSubdivKey(data,fills,hasPatchUv=false,prior=null){
+    const ex=begin();
+    const {edgeSubdivs:counts,edgeVertOffset,knotCount}=prior||{};
+    const reuse=knotCount?{lod:{edgeSubdivs:counts,edgeVertOffset,knotCount}}:null;
+    return withPacket(ex,data,fills||[],{mode:'cad',reuse,patchUV:hasPatchUv?{}:null},(pIn,length,packed)=>{
+      const raw=takeBytes(ex.frame_wasm_fast_patch_subdiv_key(pIn,length));
+      const edgeCount=packed.cageEdgeIds.length,fillCount=fills?fills.length:0;
+      const edgeSubdivs=new Uint32Array(raw.buffer,raw.byteOffset,edgeCount).slice();
+      const cellCodes=raw.slice(edgeCount*4,edgeCount*4+fillCount);
+      const start=Math.ceil((edgeCount*4+fillCount)/8)*8;
+      if(!reuse||raw.byteLength<=start)return {edgeSubdivs,cellCodes};
+      // Only crease pairs survive publication. Release the transient knot rows with the packet.
+      const parameters=new Float64Array(raw.buffer,raw.byteOffset+start,knotCount);
+      const patchHardEdges=new Uint32Array(raw.buffer,parameters.byteOffset+parameters.byteLength).slice();
+      return {edgeSubdivs,cellCodes,parameters,patchHardEdges};
+    });
+  }
+  return {fastPatchWirePack,packFastPatchInput:(data,fills,opts={})=>encode(data,fills,opts),organicPatchFits,
+    compileFastPatchTopology,fastPatchHardEdges,fastPatchSubdivKey};
+}
+
 function createFramePrimitives(te, td, unpackSpr1, unpackSgo1) {
     const profile = {square:1, circle:2, polyhedron:3, helix:4, gear:5, pulley:6, text:7};
     const solid = {cube:1, cylinder:2, tube:3, sphere:4, capsule:5, nut:6, washer:7, bolt:8};
@@ -178,6 +476,214 @@ function readFrameFieldOptions(buffer, header) {
   return out;
 }
 
+function readFrameGltoImages(bytes,split=false){
+  const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  if(bytes.byteLength<8||d.getUint32(0,true)!==0x4f544c47)throw Error('Invalid GLTO response');
+  const images=new Array(d.getUint32(4,true));
+  let o=8;
+  for(let i=0;i<images.length;i++){
+    if(!bytes[o++]){images[i]=null;continue;}
+    const n=d.getUint32(o,true);o+=4;
+    images[i]=new Uint8Array(bytes.buffer,bytes.byteOffset+o,n).slice();o+=n;
+  }
+  // Textures outlive upload. Transfer them separately so they cannot keep
+  // the geometry packet alive. Keep its Float64 fields aligned.
+  const offset=split?o&7:o;
+  return {images,offset,rawBytes:split?bytes.slice(o-offset):bytes};
+}
+
+function createFrameMeshPackets(te,td,begin,alloc,free,take){
+  function decode(bytes,operation,unpack,extra,options){
+    const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes);
+    const p=u8.byteLength?alloc(u8):0;
+    let aux=0;
+    try{
+      const n=extra?.byteLength||0;
+      if(n)aux=alloc(extra);
+      const handle=options===undefined?operation(p,u8.byteLength,aux,n)
+        :operation(p,u8.byteLength,aux,n,options.units??1000,options.allowSkeletonOnly?1:0);
+      return take(handle,unpack);
+    }finally{if(aux)free(aux);if(p)free(p);}
+  }
+
+  function reader(bytes,magic,name,view=false,o=4){
+    const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+    if(magic&&(bytes.byteLength<8||d.getUint32(0,true)!==magic))throw Error('Invalid '+name+' response');
+    const rU8=()=>bytes[o++],rU32=()=>{const v=d.getUint32(o,true);o+=4;return v;};
+    const rI32=()=>{const v=d.getInt32(o,true);o+=4;return v;},rF64=()=>{const v=d.getFloat64(o,true);o+=8;return v;};
+    const rStr=()=>{const n=rU32(),s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;};
+    const a4=()=>{o+=(-o)&3;},a8=()=>{o+=(-o)&7;};
+    // Only the private, transferred worker packet may back geometry views.
+    function array(Type,count,borrow=view){
+      if(!count)return new Type();
+      const p=bytes.byteOffset+o,n=Type.BYTES_PER_ELEMENT;
+      o+=count*n;
+      if(p%n)return new Type(new Uint8Array(bytes.buffer,p,count*n).slice().buffer);
+      const a=new Type(bytes.buffer,p,count);
+      return borrow?a:a.slice();
+    }
+    return {rU8,rU32,rI32,rF64,rStr,a4,a8,array};
+  }
+
+  const api={
+    stlRecords(raw,world,first,count){
+      const ex=begin(),bytes=count*50,size=128+bytes+2*(count&1);
+      if(!Number.isInteger(first)||first<0||!Number.isInteger(count)||count<1||
+         3*(first+count)>raw.indices.length||world.length!==16||size>0xffffffff)throw Error('Invalid STL block');
+      const p=ex.frame_wasm_alloc(size);
+      if(!p)throw Error('Frame WASM OOM');
+      try{
+        // Store aligned corners at the tail. Each 36-byte triangle is read
+        // before its 50-byte record can reach the next triangle.
+        const buffer=ex.memory.buffer,xyz=new Float32Array(buffer,p+size-count*36,count*9);
+        new Float64Array(buffer,p,16).set(world);
+        const {vertices,indices}=raw;
+        for(let i=0,j=first*3;i<xyz.length;i+=3){
+          const k=indices[j++]*3;
+          xyz[i]=vertices[k];xyz[i+1]=vertices[k+1];xyz[i+2]=vertices[k+2];
+        }
+        if(!ex.frame_wasm_write_stl(p,xyz.byteOffset,count,p+128))throw Error('STL coordinate exceeds Float32 range');
+        return new Uint8Array(buffer,p+128,bytes).slice();
+      }finally{free(p);}
+    },
+    unpackSvgo(bytes){
+      const {rU8,rU32,rI32,rF64,rStr}=reader(bytes,0x4f475653,'SVGO');
+      const oc=rU32(),objects=new Array(oc);
+      for(let i=0;i<oc;i++){
+        const parentIndex=rI32(),isSpline=rU8()!==0,name=rStr(),matrix=new Float64Array(12);
+        for(let k=0;k<12;k++)matrix[k]=rF64();
+        let data=null;
+        if(isSpline){
+          const next=rU32(),angle=Math.max(1,Math.round(rF64()||10)),vc=rU32(),vIds=new Array(vc),vertices={};
+          for(let j=0;j<vc;j++){const id=rStr();vIds[j]=id;vertices[id]=[rF64(),rF64(),rF64()];}
+          const sc=rU32(),sIds=new Array(sc),segments={};
+          for(let j=0;j<sc;j++){const id=rStr(),a=vIds[rU32()],b=vIds[rU32()],ha=[rF64(),rF64(),rF64()],hb=[rF64(),rF64(),rF64()],sequence=rStr();sIds[j]=id;segments[id]={id,a,b,ha,hb,sequence};}
+          const qc=rU32(),sequences=new Array(qc);
+          for(let j=0;j<qc;j++){const id=rStr(),closed=rU8()!==0,fi=rU32(),sn=rU32(),segs=new Array(sn);for(let k=0;k<sn;k++)segs[k]=sIds[rU32()];sequences[j]={id,segments:segs,closed,first:fi===0xffffffff?null:vIds[fi]};}
+          data={version:2,approximation:{angle},next,vertices,segments,sequences,freeHandles:{}};
+        }
+        objects[i]={parentIndex,isSpline,name,matrix,data};
+      }
+      return {objects};
+    },
+    unpack3mfo(bytes,view=false){
+      const {rU8,rU32,rI32,rF64,rStr,a4,array}=reader(bytes,0x4f464d33,'3MFO',view);
+      const mc=rU32(),materials=new Array(mc);
+      for(let i=0;i<mc;i++)materials[i]={name:rStr(),h:rF64(),s:rF64(),l:rF64(),rough:rF64(),metal:rF64(),opac:rF64(),alphaMode:rU8()};
+      const msc=rU32(),meshes=new Array(msc);
+      for(let i=0;i<msc;i++){
+        const vc=rU32(),tc=rU32();a4();
+        const vertices=array(Float32Array,vc*3),indices=array(Uint32Array,tc*3);
+        const rc=rU32(),ranges=new Array(rc);
+        for(let j=0;j<rc;j++){const start=rU32(),count=rU32(),mat=rI32();ranges[j]={start,count,material:mat<0?undefined:mat};}
+        meshes[i]={vertices,indices,ranges,nativeExact:true,vertexCount:vc,triangleCount:tc};
+      }
+      const oc=rU32(),objects=new Array(oc);
+      for(let i=0;i<oc;i++){const parentIndex=rI32(),name=rStr(),matrix=new Float64Array(12);for(let k=0;k<12;k++)matrix[k]=rF64();objects[i]={parentIndex,name,matrix,meshIndex:rI32()};}
+      return {materials,meshes,objects};
+    },
+    unpackDxfo(bytes,view=false){
+      const {rU8,rU32,rI32,rF64,rStr,a4,a8,array}=reader(bytes,0x4f465844,'DXFO',view);
+      const version=rStr()||null,encoding=rStr()||null,hasUnits=rU8()!==0,uVal=rI32(),scale=rF64(),entities=rF64(),expanded=rF64(),curves=rF64(),triangles=rF64(),partial=rU8()!==0;
+      const skipped={},sc=rU32();for(let i=0;i<sc;i++)skipped[rStr()]=rF64();
+      const features={},fc=rU32();for(let i=0;i<fc;i++)features[rStr()]=rF64();
+      const report={format:'DXF',version,encoding,units:hasUnits?uVal:null,scale,entities,expanded,curves,triangles,skipped,features,partial};
+      const ic=rU32(),items=new Array(ic);
+      for(let i=0;i<ic;i++){
+        const name=rStr(),visible=rU8()!==0,isMesh=rU8()!==0;
+        if(isMesh){
+          const vc=rU32(),tc=rU32();a4();
+          const vertices=array(Float32Array,vc*3),indices=array(Uint32Array,tc*3);
+          items[i]={name,visible,raw:{vertices,indices,vertexCount:vc,triangleCount:tc,nativeExact:true,ranges:[]}};
+        }else{
+          const pc=rU32(),paths=new Array(pc);
+          for(let j=0;j<pc;j++){
+            const closed=rU8()!==0,cc=rU32();a8();
+            const f64=array(Float64Array,cc*12,true);
+            const cArr=new Array(cc);
+            for(let k=0;k<cc;k++){const b=k*12;cArr[k]=[[f64[b],f64[b+1],f64[b+2]],[f64[b+3],f64[b+4],f64[b+5]],[f64[b+6],f64[b+7],f64[b+8]],[f64[b+9],f64[b+10],f64[b+11]]];}
+            paths[j]={closed,curves:cArr};
+          }
+          items[i]={name,visible,paths};
+        }
+      }
+      return {items,report};
+    },
+    decodeSvg(bytes,fileName='scene.svg'){
+      return decode(bytes,begin().frame_wasm_decode_svg,api.unpackSvgo,te.encode(String(fileName??'scene.svg')));
+    },
+    decode3mf(bytes){return decode(bytes,begin().frame_wasm_decode_3mf,api.unpack3mfo);},
+    parseDxf(bytes){return decode(bytes,begin().frame_wasm_parse_dxf,api.unpackDxfo);},
+    packGlte(resources){
+      const encs=resources.map(r=>{const uri=te.encode(String(r.uri||'')),data=!r.missing&&r.bytes?(r.bytes instanceof Uint8Array?r.bytes:new Uint8Array(r.bytes)):null;return {missing:!!r.missing,uri,data};});
+      let total=8;for(const e of encs)total+=1+4+e.uri.byteLength+4+(e.data?e.data.byteLength:0);
+      const out=new Uint8Array(total),d=new DataView(out.buffer);
+      out[0]=0x47;out[1]=0x4c;out[2]=0x54;out[3]=0x45;d.setUint32(4,encs.length,true);
+      let o=8;for(const e of encs){out[o++]=e.missing?1:0;d.setUint32(o,e.uri.byteLength,true);o+=4;out.set(e.uri,o);o+=e.uri.byteLength;const dl=e.data?e.data.byteLength:0;d.setUint32(o,dl,true);o+=4;if(dl){out.set(e.data,o);o+=dl;}}
+      return out;
+    },
+    unpackStpo(bytes,view=false){
+      const {rU32,rStr,a4,array}=reader(bytes,0x4f505453,'STPO',view);
+      const pc=rU32(),parts=new Array(pc);
+      for(let i=0;i<pc;i++){
+        const name=rStr(),vc=rU32(),tc=rU32();a4();
+        const vertices=array(Float32Array,vc*3),indices=array(Uint32Array,tc*3);
+        parts[i]={name,raw:{vertices,indices}};
+      }
+      return {parts};
+    },
+    unpackGlto(bytes,split=null){
+      const {images,offset}=split||readFrameGltoImages(bytes);
+      const {rU8,rU32,rI32,rF64,rStr,a4,a8,array}=reader(bytes,0,null,!!split,offset);
+      const rStrVec=()=>{const n=rU32(),a=new Array(n);for(let i=0;i<n;i++)a[i]=rStr();return a;};
+      const rF32A=n=>array(Float32Array,n),rU32A=n=>array(Uint32Array,n),rU16A=n=>array(Uint16Array,n),rF64A=n=>array(Float64Array,n);
+      const mc=rU32(),materials=new Array(mc);
+      for(let i=0;i<mc;i++){
+        const name=rStr(),h=rF64(),s=rF64(),l=rF64(),rough=rF64(),metal=rF64(),emm=rF64(),opac=rF64(),bump=rF64(),aoStrength=rF64(),alphaCutoff=rF64(),ior=rF64(),alphaMode=rU8();
+        const normalImage=rI32(),aoImage=rI32(),image=rI32(),emissionImage=rI32(),metalRoughImage=rI32(),texcoord=rI32();
+        const emissionFactor=rU8()?[rF64(),rF64(),rF64()]:null;
+        let transform=undefined;
+        if(rU8()){const tf=rU8(),ox=rF64(),oy=rF64(),sx=rF64(),sy=rF64(),rot=rF64(),tc=rI32();transform={};if(tf&1)transform.offset=[ox,oy];if(tf&2)transform.scale=[sx,sy];if(tf&4)transform.rotation=rot;if(tf&8)transform.texCoord=tc;}
+        materials[i]={name,h,s,l,rough,metal,emm,opac,bump,opacityChannel:3,roughChannel:1,metalChannel:2,aoChannel:0,aoStrength,alphaMode,alphaCutoff,ior,
+          normalImage:normalImage>=0?normalImage:undefined,aoImage:aoImage>=0?aoImage:undefined,image:image>=0?image:undefined,
+          emissionImage:emissionImage>=0?emissionImage:undefined,emissionFactor,metalRoughImage:metalRoughImage>=0?metalRoughImage:undefined,texcoord,transform};
+      }
+      const msc=rU32(),meshes=new Array(msc);
+      for(let i=0;i<msc;i++){
+        const vc=rU32(),tc=rU32(),hasUV=rU8()!==0,hasSkin=rU8()!==0;a4();
+        const vertices=rF32A(vc*3),indices=rU32A(tc*3),uv=hasUV?rF32A(tc*6):null,skinning=hasSkin?{joints:rU16A(vc*4),weights:rF32A(vc*4)}:null;
+        const rc=rU32(),ranges=new Array(rc);for(let j=0;j<rc;j++){const start=rU32(),count=rU32(),mat=rI32();ranges[j]={start,count,material:mat>=0?mat:undefined};}
+        meshes[i]={vertices,indices,uv,skinning,ranges,nativeExact:true,vertexCount:vc,triangleCount:tc};
+      }
+      const oc=rU32(),objects=new Array(oc);
+      for(let i=0;i<oc;i++){const parentIndex=rI32(),meshIndex=rI32(),name=rStr(),matrix=new Float64Array(12);for(let k=0;k<12;k++)matrix[k]=rF64();objects[i]={parentIndex,meshIndex,name,matrix};}
+      let skeletonData=null;
+      if(rU8()){
+        const units=rF64(),nc=rU32(),nodes=new Array(nc);
+        for(let i=0;i<nc;i++){const index=rI32(),parent=rI32(),skin=rI32(),mesh=rI32(),name=rStr(),cc=rU32(),children=new Array(cc);for(let j=0;j<cc;j++)children[j]=rI32();let matrix=null;if(rU8()){matrix=new Float64Array(16);for(let k=0;k<16;k++)matrix[k]=rF64();}const t=[rF64(),rF64(),rF64()],r=[rF64(),rF64(),rF64(),rF64()],s=[rF64(),rF64(),rF64()];nodes[i]={index,name,parent,children,matrix,t,r,s,skin:skin>=0?skin:null,mesh:mesh>=0?mesh:null};}
+        const skc=rU32(),skins=new Array(skc);
+        for(let i=0;i<skc;i++){const index=rI32(),skeleton=rI32(),name=rStr(),jc=rU32(),joints=new Array(jc);for(let j=0;j<jc;j++)joints[j]=rI32();const ic2=rU32(),inverseBindMatrices=new Array(ic2);for(let j=0;j<ic2;j++){const m=new Float64Array(16);for(let k=0;k<16;k++)m[k]=rF64();inverseBindMatrices[j]=m;}skins[i]={index,name,skeleton:skeleton>=0?skeleton:null,joints,inverseBindMatrices};}
+        const ac=rU32(),animations=new Array(ac);
+        for(let i=0;i<ac;i++){const index=rI32(),name=rStr(),duration=rF64(),spc=rU32(),samplers=new Array(spc);for(let j=0;j<spc;j++){if(rU8()){const comps=rU32(),interpolation=rStr(),tl=rU32();a8();const times=rF64A(tl),vl=rU32();a8();const values=rF64A(vl);samplers[j]={times,values,comps,interpolation};}else samplers[j]=null;}const chc=rU32(),channels=new Array(chc);for(let j=0;j<chc;j++){const node=rI32(),sampler=rI32(),path=rStr();channels[j]={node,path,sampler};}animations[i]={index,name,duration,channels,samplers};}
+        const smc=rU32(),skinnedMeshes=new Array(smc);for(let i=0;i<smc;i++){const nodeIndex=rI32(),meshIndex=rI32(),gltfMeshIndex=rI32(),skinIndex=rI32(),name=rStr();skinnedMeshes[i]={nodeIndex,meshIndex:gltfMeshIndex,skinIndex,name,raw:meshes[meshIndex]};}
+        skeletonData={nodes,skins,animations,skinnedMeshes,units};
+      }
+      const missingBuffers=rStrVec(),missingImages=rStrVec(),skippedImages=rStrVec();
+      const spc=rU32(),skippedPrimitives=new Array(spc);for(let i=0;i<spc;i++)skippedPrimitives[i]={mesh:rI32(),primitive:rI32(),reason:rStr()};
+      const smsc=rU32(),skippedMeshes=new Array(smsc);for(let i=0;i<smsc;i++)skippedMeshes[i]=rI32();
+      const snc=rU32(),skippedNodes=new Array(snc);for(let i=0;i<snc;i++)skippedNodes[i]={node:rI32(),reason:rStr()};
+      const unsupportedExtensions=rStrVec(),ignoredFeatures=rStrVec();
+      return {objects,meshes,materials,images,skeletonData,importReport:{format:'glTF',missingBuffers,missingImages,skippedImages,skippedPrimitives,skippedMeshes,skippedNodes,unsupportedExtensions,ignoredFeatures}};
+    },
+    parseStep(bytes){return decode(bytes,begin().frame_wasm_parse_step,api.unpackStpo);},
+    decodeGltf(bytes,externalResources=null,options={}){
+      return decode(bytes,begin().frame_wasm_decode_gltf,api.unpackGlto,
+        externalResources?.length?api.packGlte(externalResources):null,options);
+    }
+  };
+  return api;
+}
+
 function readFrameParsedMesh(buffer, header, kind) {
   if (!header) throw Error("Invalid WASM parsed mesh header");
   const h = new Uint32Array(buffer, header, 10), vertexCount = h[0], triangleCount = h[1];
@@ -349,6 +855,8 @@ export async function loadFrameWasm(wasmSource) {
     const inst = await WebAssembly.instantiate(mod, wasi.imports);
     let hardware;
     const primitives = createFramePrimitives(textEncoder, textDecoder, unpackSpr1, unpackSgo1);
+    const {decodeSvg, decode3mf, parseDxf, parseStep, decodeGltf, stlRecords} =
+        createFrameMeshPackets(textEncoder, textDecoder, () => ex, allocBytes, p => ex.frame_wasm_free(p), takeBytesHandle);
     const ex = inst.exports;
     const mem = ex.memory;
     wasi.setMemory(mem);
@@ -430,12 +938,13 @@ export async function loadFrameWasm(wasmSource) {
         }
     }
 
-    function takeBytesHandle(handle) {
+    function takeBytesHandle(handle, read) {
         if (!handle) throw new Error(lastError());
         try {
             const len = ex.frame_wasm_bytes_len(handle);
             const ptr = ex.frame_wasm_bytes_ptr(handle);
-            return (ptr && len) ? new Uint8Array(mem.buffer, ptr, len).slice() : new Uint8Array(0);
+            const bytes = ptr && len ? new Uint8Array(mem.buffer, ptr, len) : new Uint8Array();
+            return read ? read(bytes) : bytes.slice();
         } finally {
             ex.frame_wasm_bytes_free(handle);
         }
@@ -1487,403 +1996,7 @@ export async function loadFrameWasm(wasmSource) {
             };
         },
 
-        fastPatchWirePack(indices, cageEdgePairs, cageEdgeRefs) {
-            const ix = indices.length ? allocBytes(indices) : 0;
-            const cp = cageEdgePairs.length ? allocBytes(cageEdgePairs) : 0;
-            const cr = cageEdgeRefs.length ? allocBytes(cageEdgeRefs) : 0;
-            let h = 0;
-            try {
-                h = ex.frame_wasm_fast_patch_wire_pack(ix, indices.length / 3, cp, cr, cageEdgePairs.length / 2);
-                if (!h) throw new Error(lastError());
-                const hp = ex.frame_wasm_fast_patch_wire_header(h);
-                const view = dv();
-                const uniqueEdges = view.getUint32(hp + 0, true);
-                const triCount = view.getUint32(hp + 4, true);
-                const wireMasksLen = view.getUint32(hp + 8, true);
-                const lineStreamLen = view.getUint32(hp + 12, true);
-                const cageSubEdgeCount = view.getUint32(hp + 16, true);
-                const lp = view.getUint32(hp + 20, true);
-                const tfp = view.getUint32(hp + 24, true);
-                const wmp = view.getUint32(hp + 28, true);
-                const lsp = view.getUint32(hp + 32, true);
-                const cep = view.getUint32(hp + 36, true);
-                return {
-                    uniqueEdges,
-                    lines: lp ? new Uint32Array(mem.buffer, lp, uniqueEdges * 2).slice() : new Uint32Array(0),
-                    triWireFlags: tfp ? new Uint32Array(mem.buffer, tfp, triCount).slice() : new Uint32Array(0),
-                    wireMasks: wmp ? new Uint32Array(mem.buffer, wmp, wireMasksLen).slice() : new Uint32Array(0),
-                    lineStream: lsp ? new Uint32Array(mem.buffer, lsp, lineStreamLen).slice() : new Uint32Array(0),
-                    cageSubEdges: cep ? new Uint32Array(mem.buffer, cep, cageSubEdgeCount * 3).slice() : new Uint32Array(0),
-                };
-            } finally {
-                if (h) ex.frame_wasm_fast_patch_wire_free(h);
-                if (ix) ex.frame_wasm_free(ix); if (cp) ex.frame_wasm_free(cp); if (cr) ex.frame_wasm_free(cr);
-            }
-        },
-
-        packFastPatchInput(data, fills, opts = {}) {
-            const cageVertIds = opts.cageVertIds || Object.keys(data.vertices);
-            const cageEdgeIds = opts.cageEdgeIds || Object.keys(data.segments);
-            const vertMap = opts.vertMap || new Map(cageVertIds.map((id, i) => [id, i]));
-            const edgeMap = opts.edgeMap || new Map(cageEdgeIds.map((id, i) => [id, i]));
-            const seqs = Array.isArray(data.sequences) ? data.sequences : [];
-            const seqMap = new Map(seqs.map((q, i) => [q.id, i]));
-            const Vcage = cageVertIds.length;
-            const Ecage = cageEdgeIds.length;
-            const fillList = fills || [];
-            const Fcage = fillList.length;
-
-            const mode = opts.mode === 'organic' ? 'organic' : (opts.mode === 'cad' ? 'cad' : ((opts.subdiv ?? 0) > 0 ? 'organic' : 'cad'));
-            const subdiv = opts.subdiv ?? (mode === 'organic' ? 6 : 0);
-            if (!Number.isInteger(subdiv) || subdiv < 0 || subdiv > 0xffffffff ||
-                mode === 'organic' && !api.organicPatchFits(subdiv, Fcage, Ecage, Vcage, !!opts.patchUV))
-                throw RangeError('Organic subdivision exceeds index or memory capacity');
-            const lodScale = opts.lodScale > 0 ? opts.lodScale : 1;
-            const patchUV = opts.patchUV || null;
-            const hasPatchUv = !!patchUV;
-            const hasRingEdges = opts.ringEdges != null;
-            const ringEdges = hasRingEdges ? opts.ringEdges : null;
-            const cacheParameters = !!opts.cacheParameters;
-            const reuse = opts.reuse || null;
-
-            const flags = (mode === 'organic' ? 1 : 0) |
-                (hasPatchUv ? 2 : 0) |
-                (hasRingEdges ? 4 : 0) |
-                (cacheParameters ? 8 : 0) |
-                (reuse ? 16 : 0) |
-                (opts.captureSubdivKey ? 32 : 0);
-
-            let totalBytes = 48 + Vcage * 24 + Ecage * 72;
-            const seqSegs = new Array(seqs.length);
-            for (let i = 0; i < seqs.length; i++) {
-                const segIds = seqs[i].segments || [];
-                const mapped = [];
-                for (let j = 0; j < segIds.length; j++) {
-                    const idx = edgeMap.get(segIds[j]);
-                    if (idx !== undefined) mapped.push(idx);
-                }
-                seqSegs[i] = mapped;
-                totalBytes += 8 + mapped.length * 4;
-            }
-            for (let fi = 0; fi < Fcage; fi++) {
-                const loops = fillList[fi].loops || [];
-                totalBytes += 12;
-                for (let li = 0; li < loops.length; li++) {
-                    totalBytes += 4 + loops[li].length * 8;
-                }
-            }
-            let uvEntries = null;
-            if (hasPatchUv) {
-                uvEntries = new Array(Fcage);
-                for (let fi = 0; fi < Fcage; fi++) {
-                    const fill = fillList[fi];
-                    if (fill.edgeKey === undefined) {
-                        fill.edgeKey = [...new Set(fill.loops.flatMap(l => l.map(r => r.edge)))].sort().join('|');
-                    }
-                    const entry = patchUV.byIndex?.[fi] ?? patchUV.byKey?.get(fill.edgeKey) ?? null;
-                    uvEntries[fi] = entry && entry.length ? entry : null;
-                    totalBytes += 4 + (uvEntries[fi] ? uvEntries[fi].length * 16 : 0);
-                }
-            }
-            const ringIndices = [];
-            if (hasRingEdges) {
-                for (const id of ringEdges) {
-                    const idx = edgeMap.get(id);
-                    if (idx !== undefined) ringIndices.push(idx);
-                }
-                totalBytes += ringIndices.length * 4;
-            }
-            let rDirtyE = null, rDirtyC = null, rOldSub = null, rOldOff = null, rOldParams = null, rOldHard = null, rIncS = null, rIncC = null, rOldKnot = 0;
-            if (reuse) {
-                rDirtyE = reuse.jobs?.edges || [];
-                rDirtyC = reuse.jobs?.cells || [];
-                const lod = reuse.lod;
-                rOldSub = lod?.edgeSubdivs || [];
-                rOldOff = lod?.edgeVertOffset || [];
-                rOldKnot = lod?.knotCount || 0;
-                rOldParams = lod?.parameters || [];
-                rOldHard = lod?.patchHardEdges || [];
-                rIncS = lod?.incidence?.starts || [];
-                rIncC = lod?.incidence?.cells || [];
-                totalBytes += 32 + (rDirtyE.length + rDirtyC.length + rOldSub.length + rOldOff.length + rOldHard.length + rIncS.length + rIncC.length) * 4 + rOldParams.length * 8;
-            }
-
-            const buf = new ArrayBuffer(totalBytes);
-            const v = new DataView(buf);
-            let o = 0;
-            v.setUint32(o, 0x31505046, true); o += 4;
-            v.setUint32(o, flags, true); o += 4;
-            v.setUint32(o, subdiv, true); o += 4;
-            v.setUint32(o, Vcage, true); o += 4;
-            v.setUint32(o, Ecage, true); o += 4;
-            v.setUint32(o, seqs.length, true); o += 4;
-            v.setUint32(o, Fcage, true); o += 4;
-            v.setUint32(o, ringIndices.length, true); o += 4;
-            v.setFloat64(o, +(data.approximation?.angle ?? 10) || 10, true); o += 8;
-            v.setFloat64(o, lodScale, true); o += 8;
-
-            for (let i = 0; i < Vcage; i++) {
-                const p = data.vertices[cageVertIds[i]];
-                v.setFloat64(o, p[0], true); v.setFloat64(o + 8, p[1], true); v.setFloat64(o + 16, p[2], true); o += 24;
-            }
-            for (let i = 0; i < Ecage; i++) {
-                const e = data.segments[cageEdgeIds[i]];
-                const ha = e.ha || [0, 0, 0], hb = e.hb || [0, 0, 0];
-                const sq = e.sequence !== undefined ? seqMap.get(e.sequence) : undefined;
-                const hasAng = e.approximation?.angle !== undefined && e.approximation?.angle !== null;
-                v.setUint32(o, vertMap.get(e.a), true); o += 4;
-                v.setUint32(o, vertMap.get(e.b), true); o += 4;
-                v.setUint32(o, sq !== undefined ? sq : 0xffffffff, true); o += 4;
-                v.setUint32(o, hasAng ? 1 : 0, true); o += 4;
-                v.setFloat64(o, hasAng ? +e.approximation.angle || 0 : 0, true); o += 8;
-                v.setFloat64(o, ha[0], true); v.setFloat64(o + 8, ha[1], true); v.setFloat64(o + 16, ha[2], true); o += 24;
-                v.setFloat64(o, hb[0], true); v.setFloat64(o + 8, hb[1], true); v.setFloat64(o + 16, hb[2], true); o += 24;
-            }
-            for (let i = 0; i < seqs.length; i++) {
-                const mapped = seqSegs[i];
-                v.setUint32(o, seqs[i].closed ? 1 : 0, true); o += 4;
-                v.setUint32(o, mapped.length, true); o += 4;
-                for (let j = 0; j < mapped.length; j++) { v.setUint32(o, mapped[j], true); o += 4; }
-            }
-            for (let fi = 0; fi < Fcage; fi++) {
-                const fill = fillList[fi];
-                const gridKind = fill.grid === 'lathe' ? 2 : fill.grid ? 1 : 0;
-                const loops = fill.loops || [];
-                v.setUint32(o, gridKind, true); o += 4;
-                v.setUint32(o, fill.planar ? 1 : 0, true); o += 4;
-                v.setUint32(o, loops.length, true); o += 4;
-                for (let li = 0; li < loops.length; li++) {
-                    const loop = loops[li];
-                    v.setUint32(o, loop.length, true); o += 4;
-                    for (let ri = 0; ri < loop.length; ri++) {
-                        const r = loop[ri];
-                        v.setUint32(o, edgeMap.get(r.edge), true); o += 4;
-                        v.setUint32(o, r.reversed ? 1 : 0, true); o += 4;
-                    }
-                }
-            }
-            if (hasPatchUv) {
-                for (let fi = 0; fi < Fcage; fi++) {
-                    const entry = uvEntries[fi];
-                    const n = entry ? entry.length : 0;
-                    v.setUint32(o, n, true); o += 4;
-                    for (let k = 0; k < n; k++) {
-                        v.setFloat64(o, entry[k][0], true); v.setFloat64(o + 8, entry[k][1], true); o += 16;
-                    }
-                }
-            }
-            if (hasRingEdges) {
-                for (let i = 0; i < ringIndices.length; i++) { v.setUint32(o, ringIndices[i], true); o += 4; }
-            }
-            if (reuse) {
-                v.setUint32(o, rDirtyE.length, true); o += 4;
-                v.setUint32(o, rDirtyC.length, true); o += 4;
-                v.setUint32(o, rOldSub.length, true); o += 4;
-                v.setUint32(o, rOldKnot >>> 0, true); o += 4;
-                v.setUint32(o, rOldParams.length, true); o += 4;
-                v.setUint32(o, rOldHard.length, true); o += 4;
-                v.setUint32(o, rIncS.length, true); o += 4;
-                v.setUint32(o, rIncC.length, true); o += 4;
-                for (let i = 0; i < rDirtyE.length; i++) { v.setUint32(o, rDirtyE[i], true); o += 4; }
-                for (let i = 0; i < rDirtyC.length; i++) { v.setUint32(o, rDirtyC[i], true); o += 4; }
-                for (let i = 0; i < rOldSub.length; i++) { v.setUint32(o, rOldSub[i], true); o += 4; }
-                for (let i = 0; i < rOldOff.length; i++) { v.setUint32(o, rOldOff[i], true); o += 4; }
-                for (let i = 0; i < rOldParams.length; i++) { v.setFloat64(o, rOldParams[i], true); o += 8; }
-                for (let i = 0; i < rOldHard.length; i++) { v.setUint32(o, rOldHard[i], true); o += 4; }
-                for (let i = 0; i < rIncS.length; i++) { v.setUint32(o, rIncS[i], true); o += 4; }
-                for (let i = 0; i < rIncC.length; i++) { v.setUint32(o, rIncC[i], true); o += 4; }
-            }
-            return { bytes: new Uint8Array(buf), cageVertIds, cageEdgeIds, edgeMap, vertMap };
-        },
-
-        organicPatchFits(n, cells = 1, edges = 4, vertices = 4, uv = false, bytes = 0, binding = 0) {
-            return !!ex.frame_wasm_fast_patch_admit_v1(n, cells, edges, vertices, +uv, bytes, binding);
-        },
-        compileFastPatchTopology(data, resolvedCells, optsOrN = 0, patchUVArg = null) {
-            const opts = typeof optsOrN === 'object' && optsOrN !== null ? optsOrN : { subdiv: optsOrN, lodScale: 1, patchUV: patchUVArg };
-            const mode = opts.mode === 'organic' ? 'organic' : (opts.mode === 'cad' ? 'cad' : ((opts.subdiv ?? opts.fsubdiv ?? 0) > 0 ? 'organic' : 'cad'));
-            const subdiv = opts.subdiv ?? opts.fsubdiv ?? (mode === 'organic' ? 6 : 0);
-            const lodScale = opts.lodScale > 0 ? opts.lodScale : 1;
-            const patchUV = opts.patchUV ?? patchUVArg ?? null;
-            const fills = resolvedCells.fills;
-            const packed = api.packFastPatchInput(data, fills, {
-                mode, subdiv, lodScale, patchUV,
-                ringEdges: opts.ringEdges ?? null,
-                cacheParameters: !!opts.cacheParameters,
-                captureSubdivKey: !!opts.captureSubdivKey,
-                reuse: opts.reuse || null,
-            });
-            const pIn = allocBytes(packed.bytes);
-            let h = 0;
-            try {
-                h = ex.frame_wasm_fast_patch_compile(pIn, packed.bytes.byteLength, opts.bytes ?? 0, opts.binding ?? 0);
-                if (!h) throw new Error(lastError());
-                const hp = ex.frame_wasm_fast_patch_plan_header(h);
-                if (!hp) throw new Error('Invalid WASM FastPatch plan header');
-                const view = dv();
-                let o = hp;
-                const u32 = () => { const x = view.getUint32(o, true); o += 4; return x; };
-                const resMode = u32() === 1 ? 'organic' : 'cad';
-                const resSubdiv = u32();
-                const resRawSubdiv = u32();
-                const maxEdgeSubdiv = u32();
-                const resFlags = u32();
-                const vertexCount = u32();
-                const boundaryVertCount = u32();
-                const triangleCount = u32();
-                const aliasCount = u32();
-                const gpuCellCount = u32();
-                const uniqueEdges = u32();
-                const knotCount = u32();
-                const baseEdgeCount = u32();
-                const virtualEdgeCount = u32();
-                const fillCount = u32();
-                const patchHardEdgesLen = u32();
-                const cellDefsLen = u32();
-                const aliasTasksLen = u32();
-                const wireMasksLen = u32();
-                const lineStreamLen = u32();
-                const cageSubEdgeCount = u32();
-                const incStartsLen = u32();
-                const incCellsLen = u32();
-                const jobOffsetsLen = u32();
-                const uvLen = u32();
-                const paramsLen = u32();
-                const virtualEdgeEndpointsPtr = u32();
-                const edgeEndpointsPtr = u32();
-                const edgeSubdivsPtr = u32();
-                const edgeVertOffsetPtr = u32();
-                const patchHardEdgesPtr = u32();
-                const cellDefsPtr = u32();
-                const aliasTasksPtr = u32();
-                const indicesPtr = u32();
-                const renderIndicesPtr = u32();
-                const linesPtr = u32();
-                const wireMasksPtr = u32();
-                const triWireFlagsPtr = u32();
-                const lineStreamPtr = u32();
-                const cageSubEdgesPtr = u32();
-                const faceRangesPtr = u32();
-                const cellRangesPtr = u32();
-                const incStartsPtr = u32();
-                const incCellsPtr = u32();
-                const jobOffsetsPtr = u32();
-                const uvPtr = u32();
-                const paramsPtr = u32();
-                const cellCodesPtr = u32();
-                const resLodScale = view.getFloat64(o, true); o += 8;
-                const avgPatchSize = view.getFloat64(o, true);
-
-                const sliceU32 = (ptr, len) => (ptr && len) ? new Uint32Array(mem.buffer, ptr, len).slice() : new Uint32Array(0);
-                const sliceF32 = (ptr, len) => (ptr && len) ? new Float32Array(mem.buffer, ptr, len).slice() : new Float32Array(0);
-                const sliceF64 = (ptr, len) => (ptr && len) ? new Float64Array(mem.buffer, ptr, len).slice() : new Float64Array(0);
-
-                const virtRaw = sliceU32(virtualEdgeEndpointsPtr, virtualEdgeCount * 2);
-                const allEdgeIds = virtualEdgeCount ? packed.cageEdgeIds.slice() : packed.cageEdgeIds;
-                if (virtualEdgeCount) {
-                    for (let i = 0; i < virtualEdgeCount; i++) {
-                        allEdgeIds.push([packed.cageVertIds[virtRaw[i * 2]], packed.cageVertIds[virtRaw[i * 2 + 1]]]);
-                    }
-                }
-                const cseRaw = sliceU32(cageSubEdgesPtr, cageSubEdgeCount * 3);
-                const cageSubEdgeRefs = [];
-                for (let i = 0; i < cseRaw.length; i += 3) {
-                    cageSubEdgeRefs.push(cseRaw[i], [packed.cageEdgeIds[cseRaw[i + 1]], cseRaw[i + 2]]);
-                }
-                const frRaw = sliceU32(faceRangesPtr, fillCount * 2);
-                const crRaw = sliceU32(cellRangesPtr, fillCount * 2);
-                const faceRanges = new Array(fillCount);
-                const cellRanges = new Array(fillCount);
-                for (let i = 0; i < fillCount; i++) {
-                    faceRanges[i] = [frRaw[i * 2], frRaw[i * 2 + 1]];
-                    cellRanges[i] = [crRaw[i * 2], crRaw[i * 2 + 1]];
-                }
-                const incidence = (resFlags & 2) ? {
-                    starts: sliceU32(incStartsPtr, incStartsLen),
-                    cells: sliceU32(incCellsPtr, incCellsLen),
-                    offsets: sliceU32(jobOffsetsPtr, jobOffsetsLen),
-                } : null;
-
-                return {
-                    mode: resMode, subdiv: resSubdiv, rawSubdiv: resRawSubdiv, lodScale: resLodScale, maxEdgeSubdiv,
-                    closed: (resFlags & 1) !== 0, vertexCount, boundaryVertCount, triangleCount, aliasCount, gpuCellCount,
-                    uniqueEdges, avgPatchSize,
-                    cageVertIds: packed.cageVertIds, cageEdgeIds: allEdgeIds, edgeMap: packed.edgeMap,
-                    edgeEndpoints: sliceU32(edgeEndpointsPtr, (baseEdgeCount + virtualEdgeCount) * 2),
-                    edgeSubdivs: sliceU32(edgeSubdivsPtr, baseEdgeCount),
-                    edgeVertOffset: sliceU32(edgeVertOffsetPtr, baseEdgeCount),
-                    patchHardEdges: sliceU32(patchHardEdgesPtr, patchHardEdgesLen),
-                    cellDefs: sliceU32(cellDefsPtr, cellDefsLen),
-                    aliasTasks: sliceU32(aliasTasksPtr, aliasTasksLen),
-                    knotCount, incidence,
-                    parameters: (resFlags & 8) ? sliceF64(paramsPtr, paramsLen) : null,
-                    ...(cellCodesPtr ? {cellCodes: new Uint8Array(mem.buffer, cellCodesPtr, fillCount).slice()} : {}),
-                    indices: sliceU32(indicesPtr, triangleCount * 3),
-                    renderIndices: sliceU32(renderIndicesPtr, triangleCount * 3),
-                    lines: sliceU32(linesPtr, uniqueEdges * 2),
-                    wireMasks: sliceU32(wireMasksPtr, wireMasksLen),
-                    triWireFlags: sliceU32(triWireFlagsPtr, triangleCount),
-                    cageSubEdgeRefs,
-                    lineStream: sliceU32(lineStreamPtr, lineStreamLen),
-                    faceRanges, cellRanges,
-                    uv: (resFlags & 4) ? sliceF32(uvPtr, uvLen) : null,
-                };
-            } finally {
-                if (h) ex.frame_wasm_fast_patch_plan_free(h);
-                if (pIn) ex.frame_wasm_free(pIn);
-            }
-        },
-
-        fastPatchHardEdges(data, fills, edgeMap, edgeSubdivs, edgeVertOffset, edgeEndpoints, partial = null) {
-            const baseEdgeCount = edgeSubdivs.length;
-            const cageEdgeIds = new Array(baseEdgeCount);
-            for (const [id, idx] of edgeMap) if (idx < baseEdgeCount) cageEdgeIds[idx] = id;
-            const packed = api.packFastPatchInput(data, fills, {
-                mode: 'cad', cageEdgeIds, edgeMap,
-                reuse: partial || null,
-            });
-            const subArr = edgeSubdivs instanceof Uint32Array ? edgeSubdivs : Uint32Array.from(edgeSubdivs);
-            const offArr = edgeVertOffset instanceof Uint32Array ? edgeVertOffset : Uint32Array.from(edgeVertOffset);
-            const epArr = edgeEndpoints instanceof Uint32Array ? edgeEndpoints : Uint32Array.from(edgeEndpoints);
-            const epBase = epArr.length > baseEdgeCount * 2 ? epArr.subarray(0, baseEdgeCount * 2) : epArr;
-            const pIn = allocBytes(packed.bytes);
-            const pSub = baseEdgeCount ? allocBytes(subArr) : 0;
-            const pOff = baseEdgeCount ? allocBytes(offArr) : 0;
-            const pEp = baseEdgeCount ? allocBytes(epBase) : 0;
-            try {
-                const raw = takeBytesHandle(ex.frame_wasm_fast_patch_hard_edges(pIn, packed.bytes.byteLength, pSub, baseEdgeCount, pEp, pOff));
-                return raw.byteLength ? new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2).slice() : new Uint32Array(0);
-            } finally {
-                if (pEp) ex.frame_wasm_free(pEp);
-                if (pOff) ex.frame_wasm_free(pOff);
-                if (pSub) ex.frame_wasm_free(pSub);
-                if (pIn) ex.frame_wasm_free(pIn);
-            }
-        },
-
-        fastPatchSubdivKey(data, fills, hasPatchUv = false, prior = null) {
-            const {edgeSubdivs: counts, edgeVertOffset, knotCount} = prior || {};
-            const reuse = knotCount ? {lod: {edgeSubdivs: counts, edgeVertOffset, knotCount}} : null;
-            const packed = api.packFastPatchInput(data, fills || [], {
-                mode: 'cad', reuse,
-                patchUV: hasPatchUv ? { byIndex: [], byKey: new Map() } : null,
-            });
-            const pIn = allocBytes(packed.bytes);
-            try {
-                const raw = takeBytesHandle(ex.frame_wasm_fast_patch_subdiv_key(pIn, packed.bytes.byteLength));
-                const edgeCount = packed.cageEdgeIds.length;
-                const fillCount = fills ? fills.length : 0;
-                const edgeSubdivs = edgeCount ? new Uint32Array(raw.buffer, raw.byteOffset, edgeCount).slice() : new Uint32Array(0);
-                const cellCodes = fillCount ? new Uint8Array(raw.buffer, raw.byteOffset + edgeCount * 4, fillCount).slice() : new Uint8Array(0);
-                const start = Math.ceil((edgeCount * 4 + fillCount) / 8) * 8;
-                if (!reuse || raw.byteLength <= start) return { edgeSubdivs, cellCodes };
-                const parameters = new Float64Array(raw.buffer, raw.byteOffset + start, knotCount);
-                const patchHardEdges = new Uint32Array(raw.buffer, parameters.byteOffset + parameters.byteLength).slice();
-                return { edgeSubdivs, cellCodes, parameters, patchHardEdges };
-            } finally {
-                if (pIn) ex.frame_wasm_free(pIn);
-            }
-        },
+        ...createFrameFastPatch(()=>ex,lastError,takeBytesHandle),
 
         uvUnwrapMesh(positions, indices, method, axis = 1, padding = 0.01, scale = 1, subsetFaces = null) {
             const p = allocBytes(positions), ix = allocBytes(indices);
@@ -1896,19 +2009,7 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
-        uvStats(uvF32, triCount) {
-            const u = triCount ? allocBytes(uvF32) : 0;
-            try {
-                const raw = takeBytesHandle(ex.frame_wasm_uv_stats(u, triCount >>> 0));
-                const d = new Float64Array(raw.buffer, raw.byteOffset, 9);
-                return {
-                    bounds: d[0] ? { min: [d[1], d[2]], max: [d[3], d[4]] } : { min: [0, 0], max: [1, 1] },
-                    uvArea: d[5], flippedCount: d[6], outOfUnitRangeCount: d[7], islandCount: d[8],
-                };
-            } finally {
-                if (u) ex.frame_wasm_free(u);
-            }
-        },
+        uvStats(uv, triCount, counts = null) { return readFrameUvStats(ex, takeBytesHandle, uv, triCount, counts); },
 
         parseMeshFormat(kind, bytes) {
             const u8Bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -3405,62 +3506,7 @@ export async function loadFrameWasm(wasmSource) {
         morphBakeSkeleton(input) {
             return morphHelpers.morphBakeSkeleton(ex, allocBytes, takeBytesHandle, input);
         },
-        decodeSvg(bytes, fileName = 'scene.svg') {
-            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-            const nameArr = textEncoder.encode(String(fileName ?? 'scene.svg'));
-            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
-            const pName = nameArr.byteLength ? allocBytes(nameArr) : 0;
-            try {
-                return unpackSvgo(takeBytesHandle(ex.frame_wasm_decode_svg(pData, u8Arr.byteLength >>> 0, pName, nameArr.byteLength >>> 0)));
-            } finally {
-                if (pName) ex.frame_wasm_free(pName);
-                if (pData) ex.frame_wasm_free(pData);
-            }
-        },
-        decode3mf(bytes) {
-            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
-            try {
-                return unpack3mfo(takeBytesHandle(ex.frame_wasm_decode_3mf(pData, u8Arr.byteLength >>> 0)));
-            } finally {
-                if (pData) ex.frame_wasm_free(pData);
-            }
-        },
-        parseDxf(bytes) {
-            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
-            try {
-                return unpackDxfo(takeBytesHandle(ex.frame_wasm_parse_dxf(pData, u8Arr.byteLength >>> 0)));
-            } finally {
-                if (pData) ex.frame_wasm_free(pData);
-            }
-        },
-        parseStep(bytes) {
-            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
-            try {
-                return unpackStpo(takeBytesHandle(ex.frame_wasm_parse_step(pData, u8Arr.byteLength >>> 0)));
-            } finally {
-                if (pData) ex.frame_wasm_free(pData);
-            }
-        },
-        decodeGltf(bytes, externalResources = null, options = {}) {
-            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-            const extArr = externalResources && externalResources.length ? packGlte(externalResources) : null;
-            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
-            const pExt = extArr && extArr.byteLength ? allocBytes(extArr) : 0;
-            try {
-                return unpackGlto(takeBytesHandle(ex.frame_wasm_decode_gltf(
-                    pData, u8Arr.byteLength >>> 0,
-                    pExt, extArr ? (extArr.byteLength >>> 0) : 0,
-                    options.units ?? 1000,
-                    options.allowSkeletonOnly ? 1 : 0
-                )));
-            } finally {
-                if (pExt) ex.frame_wasm_free(pExt);
-                if (pData) ex.frame_wasm_free(pData);
-            }
-        },
+        decodeSvg, decode3mf, parseDxf, parseStep, decodeGltf, stlRecords,
 
         // --- Phase 5c-2: Single-Source Pure Math, Target Orientation, Animation & AuthorData ---
         evalExpression(source) {
@@ -3675,402 +3721,6 @@ export async function loadFrameWasm(wasmSource) {
             return takeBytesHandle(h);
         },
     };
-
-    function unpackSvgo(bytes) {
-        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f475653) throw new Error('Invalid SVGO response');
-        let o = 4;
-        const rU8 = () => bytes[o++];
-        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
-        const rI32 = () => { const v = d.getInt32(o, true); o += 4; return v; };
-        const rF64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
-        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
-        const objCount = rU32();
-        const objects = new Array(objCount);
-        for (let i = 0; i < objCount; i++) {
-            const parentIndex = rI32();
-            const isSpline = rU8() !== 0;
-            const name = rStr();
-            const matrix = new Float64Array(12);
-            for (let k = 0; k < 12; k++) matrix[k] = rF64();
-            let data = null;
-            if (isSpline) {
-                const next = rU32();
-                const angle = Math.max(1, Math.round(rF64() || 10));
-                const vc = rU32();
-                const vIds = new Array(vc);
-                const vertices = {};
-                for (let j = 0; j < vc; j++) {
-                    const id = rStr();
-                    vIds[j] = id;
-                    vertices[id] = [rF64(), rF64(), rF64()];
-                }
-                const sc = rU32();
-                const sIds = new Array(sc);
-                const segments = {};
-                for (let j = 0; j < sc; j++) {
-                    const id = rStr();
-                    const a = vIds[rU32()], b = vIds[rU32()];
-                    const ha = [rF64(), rF64(), rF64()], hb = [rF64(), rF64(), rF64()];
-                    const sequence = rStr();
-                    sIds[j] = id;
-                    segments[id] = { id, a, b, ha, hb, sequence };
-                }
-                const qc = rU32();
-                const sequences = new Array(qc);
-                for (let j = 0; j < qc; j++) {
-                    const id = rStr();
-                    const closed = rU8() !== 0;
-                    const firstIdx = rU32();
-                    const sn = rU32();
-                    const segs = new Array(sn);
-                    for (let k = 0; k < sn; k++) segs[k] = sIds[rU32()];
-                    sequences[j] = { id, segments: segs, closed, first: firstIdx === 0xffffffff ? null : vIds[firstIdx] };
-                }
-                data = { version: 2, approximation: { angle }, next, vertices, segments, sequences, freeHandles: {} };
-            }
-            objects[i] = { parentIndex, isSpline, name, matrix, data };
-        }
-        return { objects };
-    }
-
-    function unpack3mfo(bytes) {
-        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f464d33) throw new Error('Invalid 3MFO response');
-        let o = 4;
-        const rU8 = () => bytes[o++];
-        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
-        const rI32 = () => { const v = d.getInt32(o, true); o += 4; return v; };
-        const rF64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
-        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
-        const align4 = () => { o = (o + 3) & ~3; };
-        const matCount = rU32();
-        const materials = new Array(matCount);
-        for (let i = 0; i < matCount; i++) {
-            materials[i] = {
-                name: rStr(),
-                h: rF64(), s: rF64(), l: rF64(),
-                rough: rF64(), metal: rF64(), opac: rF64(),
-                alphaMode: rU8(),
-            };
-        }
-        const meshCount = rU32();
-        const meshes = new Array(meshCount);
-        for (let i = 0; i < meshCount; i++) {
-            const vc = rU32(), tc = rU32();
-            align4();
-            const posBytes = vc * 12;
-            const vertices = vc
-                ? (((bytes.byteOffset + o) & 3) === 0
-                    ? new Float32Array(bytes.buffer, bytes.byteOffset + o, vc * 3).slice()
-                    : new Float32Array(bytes.slice(o, o + posBytes).buffer))
-                : new Float32Array(0);
-            o += posBytes;
-            const idxBytes = tc * 12;
-            const indices = tc
-                ? (((bytes.byteOffset + o) & 3) === 0
-                    ? new Uint32Array(bytes.buffer, bytes.byteOffset + o, tc * 3).slice()
-                    : new Uint32Array(bytes.slice(o, o + idxBytes).buffer))
-                : new Uint32Array(0);
-            o += idxBytes;
-            const rc = rU32();
-            const ranges = new Array(rc);
-            for (let j = 0; j < rc; j++) {
-                const start = rU32(), count = rU32(), mat = rI32();
-                ranges[j] = { start, count, material: mat < 0 ? undefined : mat };
-            }
-            meshes[i] = { vertices, indices, ranges, nativeExact: true, vertexCount: vc, triangleCount: tc };
-        }
-        const objCount = rU32();
-        const objects = new Array(objCount);
-        for (let i = 0; i < objCount; i++) {
-            const parentIndex = rI32();
-            const name = rStr();
-            const matrix = new Float64Array(12);
-            for (let k = 0; k < 12; k++) matrix[k] = rF64();
-            const meshIndex = rI32();
-            objects[i] = { parentIndex, name, matrix, meshIndex };
-        }
-        return { materials, meshes, objects };
-    }
-
-    function unpackDxfo(bytes) {
-        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f465844) throw new Error('Invalid DXFO response');
-        let o = 4;
-        const rU8 = () => bytes[o++];
-        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
-        const rI32 = () => { const v = d.getInt32(o, true); o += 4; return v; };
-        const rF64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
-        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
-        const align4 = () => { o = (o + 3) & ~3; };
-        const align8 = () => { o = (o + 7) & ~7; };
-        const version = rStr() || null;
-        const encoding = rStr() || null;
-        const hasUnits = rU8() !== 0;
-        const unitsVal = rI32();
-        const scale = rF64();
-        const entities = rF64(), expanded = rF64(), curves = rF64(), triangles = rF64();
-        const partial = rU8() !== 0;
-        const skipped = {}, sc = rU32();
-        for (let i = 0; i < sc; i++) skipped[rStr()] = rF64();
-        const features = {}, fc = rU32();
-        for (let i = 0; i < fc; i++) features[rStr()] = rF64();
-        const report = {
-            format: 'DXF', version, encoding, units: hasUnits ? unitsVal : null,
-            scale, entities, expanded, curves, triangles, skipped, features, partial,
-        };
-        const itemCount = rU32();
-        const items = new Array(itemCount);
-        for (let i = 0; i < itemCount; i++) {
-            const name = rStr();
-            const visible = rU8() !== 0;
-            const isMesh = rU8() !== 0;
-            if (isMesh) {
-                const vc = rU32(), tc = rU32();
-                align4();
-                const posBytes = vc * 12;
-                const vertices = vc
-                    ? (((bytes.byteOffset + o) & 3) === 0
-                        ? new Float32Array(bytes.buffer, bytes.byteOffset + o, vc * 3).slice()
-                        : new Float32Array(bytes.slice(o, o + posBytes).buffer))
-                    : new Float32Array(0);
-                o += posBytes;
-                const idxBytes = tc * 12;
-                const indices = tc
-                    ? (((bytes.byteOffset + o) & 3) === 0
-                        ? new Uint32Array(bytes.buffer, bytes.byteOffset + o, tc * 3).slice()
-                        : new Uint32Array(bytes.slice(o, o + idxBytes).buffer))
-                    : new Uint32Array(0);
-                o += idxBytes;
-                items[i] = {
-                    name, visible,
-                    raw: { vertices, indices, vertexCount: vc, triangleCount: tc, nativeExact: true, ranges: [] },
-                };
-            } else {
-                const pc = rU32();
-                const paths = new Array(pc);
-                for (let j = 0; j < pc; j++) {
-                    const closed = rU8() !== 0;
-                    const cc = rU32();
-                    align8();
-                    const cArr = new Array(cc);
-                    const f64 = ((bytes.byteOffset + o) & 7) === 0
-                        ? new Float64Array(bytes.buffer, bytes.byteOffset + o, cc * 12)
-                        : new Float64Array(bytes.slice(o, o + cc * 96).buffer);
-                    o += cc * 96;
-                    for (let k = 0; k < cc; k++) {
-                        const b = k * 12;
-                        cArr[k] = [
-                            [f64[b], f64[b + 1], f64[b + 2]],
-                            [f64[b + 3], f64[b + 4], f64[b + 5]],
-                            [f64[b + 6], f64[b + 7], f64[b + 8]],
-                            [f64[b + 9], f64[b + 10], f64[b + 11]],
-                        ];
-                    }
-                    paths[j] = { closed, curves: cArr };
-                }
-                items[i] = { name, visible, paths };
-            }
-        }
-        return { items, report };
-    }
-
-    function packGlte(resources) {
-        const encs = resources.map(r => {
-            const uri = textEncoder.encode(String(r.uri || ''));
-            const data = (!r.missing && r.bytes) ? (r.bytes instanceof Uint8Array ? r.bytes : new Uint8Array(r.bytes)) : null;
-            return { missing: !!r.missing, uri, data };
-        });
-        let total = 8;
-        for (const e of encs) total += 1 + 4 + e.uri.byteLength + 4 + (e.data ? e.data.byteLength : 0);
-        const out = new Uint8Array(total);
-        const d = new DataView(out.buffer);
-        out[0] = 0x47; out[1] = 0x4c; out[2] = 0x54; out[3] = 0x45; // GLTE
-        d.setUint32(4, encs.length, true);
-        let o = 8;
-        for (const e of encs) {
-            out[o++] = e.missing ? 1 : 0;
-            d.setUint32(o, e.uri.byteLength, true); o += 4;
-            out.set(e.uri, o); o += e.uri.byteLength;
-            const dl = e.data ? e.data.byteLength : 0;
-            d.setUint32(o, dl, true); o += 4;
-            if (dl) { out.set(e.data, o); o += dl; }
-        }
-        return out;
-    }
-
-    function unpackStpo(bytes) {
-        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f505453) throw new Error('Invalid STPO response');
-        let o = 4;
-        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
-        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
-        const align4 = () => { o = (o + 3) & ~3; };
-        const pc = rU32();
-        const parts = new Array(pc);
-        for (let i = 0; i < pc; i++) {
-            const name = rStr();
-            const vc = rU32(), tc = rU32();
-            align4();
-            const pb = vc * 12;
-            const vertices = vc ? (((bytes.byteOffset + o) & 3) === 0 ? new Float32Array(bytes.buffer, bytes.byteOffset + o, vc * 3).slice() : new Float32Array(bytes.slice(o, o + pb).buffer)) : new Float32Array(0);
-            o += pb;
-            const ib = tc * 12;
-            const indices = tc ? (((bytes.byteOffset + o) & 3) === 0 ? new Uint32Array(bytes.buffer, bytes.byteOffset + o, tc * 3).slice() : new Uint32Array(bytes.slice(o, o + ib).buffer)) : new Uint32Array(0);
-            o += ib;
-            parts[i] = { name, raw: { vertices, indices } };
-        }
-        return { parts };
-    }
-
-    function unpackGlto(bytes) {
-        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f544c47) throw new Error('Invalid GLTO response');
-        let o = 4;
-        const rU8 = () => bytes[o++];
-        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
-        const rI32 = () => { const v = d.getInt32(o, true); o += 4; return v; };
-        const rF64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
-        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
-        const rStrVec = () => { const n = rU32(), a = new Array(n); for (let i = 0; i < n; i++) a[i] = rStr(); return a; };
-        const a4 = () => { o = (o + 3) & ~3; };
-        const a8 = () => { o = (o + 7) & ~7; };
-        const rF32Arr = count => {
-            const b = count * 4;
-            const arr = count ? (((bytes.byteOffset + o) & 3) === 0 ? new Float32Array(bytes.buffer, bytes.byteOffset + o, count).slice() : new Float32Array(bytes.slice(o, o + b).buffer)) : new Float32Array(0);
-            o += b; return arr;
-        };
-        const rU32Arr = count => {
-            const b = count * 4;
-            const arr = count ? (((bytes.byteOffset + o) & 3) === 0 ? new Uint32Array(bytes.buffer, bytes.byteOffset + o, count).slice() : new Uint32Array(bytes.slice(o, o + b).buffer)) : new Uint32Array(0);
-            o += b; return arr;
-        };
-        const rU16Arr = count => {
-            const b = count * 2;
-            const arr = count ? (((bytes.byteOffset + o) & 1) === 0 ? new Uint16Array(bytes.buffer, bytes.byteOffset + o, count).slice() : new Uint16Array(bytes.slice(o, o + b).buffer)) : new Uint16Array(0);
-            o += b; return arr;
-        };
-        const rF64Arr = count => {
-            const b = count * 8;
-            const arr = count ? (((bytes.byteOffset + o) & 7) === 0 ? new Float64Array(bytes.buffer, bytes.byteOffset + o, count).slice() : new Float64Array(bytes.slice(o, o + b).buffer)) : new Float64Array(0);
-            o += b; return arr;
-        };
-
-        const imgCount = rU32(), images = new Array(imgCount);
-        for (let i = 0; i < imgCount; i++) {
-            if (rU8()) { const len = rU32(); images[i] = bytes.slice(o, o + len); o += len; }
-            else images[i] = null;
-        }
-        const matCount = rU32(), materials = new Array(matCount);
-        for (let i = 0; i < matCount; i++) {
-            const name = rStr();
-            const h = rF64(), s = rF64(), l = rF64(), rough = rF64(), metal = rF64(), emm = rF64(), opac = rF64(), bump = rF64(), aoStrength = rF64(), alphaCutoff = rF64();
-            const alphaMode = rU8();
-            const normalImage = rI32(), aoImage = rI32(), image = rI32(), emissionImage = rI32(), metalRoughImage = rI32(), texcoord = rI32();
-            const emissionFactor = rU8() ? [rF64(), rF64(), rF64()] : null;
-            let transform = undefined;
-            if (rU8()) {
-                const tf = rU8(), ox = rF64(), oy = rF64(), sx = rF64(), sy = rF64(), rot = rF64(), tc = rI32();
-                transform = {};
-                if (tf & 1) transform.offset = [ox, oy];
-                if (tf & 2) transform.scale = [sx, sy];
-                if (tf & 4) transform.rotation = rot;
-                if (tf & 8) transform.texCoord = tc;
-            }
-            materials[i] = {
-                name, h, s, l, rough, metal, emm, opac, bump,
-                opacityChannel: 3, roughChannel: 1, metalChannel: 2, aoChannel: 0,
-                aoStrength, alphaMode, alphaCutoff,
-                normalImage: normalImage >= 0 ? normalImage : undefined,
-                aoImage: aoImage >= 0 ? aoImage : undefined,
-                image: image >= 0 ? image : undefined,
-                emissionImage: emissionImage >= 0 ? emissionImage : undefined,
-                emissionFactor,
-                metalRoughImage: metalRoughImage >= 0 ? metalRoughImage : undefined,
-                texcoord, transform,
-            };
-        }
-        const meshCount = rU32(), meshes = new Array(meshCount);
-        for (let i = 0; i < meshCount; i++) {
-            const vc = rU32(), tc = rU32(), hasUV = rU8() !== 0, hasSkin = rU8() !== 0;
-            a4();
-            const vertices = rF32Arr(vc * 3);
-            const indices = rU32Arr(tc * 3);
-            const uv = hasUV ? rF32Arr(tc * 6) : null;
-            const skinning = hasSkin ? { joints: rU16Arr(vc * 4), weights: rF32Arr(vc * 4) } : null;
-            const rc = rU32(), ranges = new Array(rc);
-            for (let j = 0; j < rc; j++) {
-                const start = rU32(), count = rU32(), mat = rI32();
-                ranges[j] = { start, count, material: mat >= 0 ? mat : undefined };
-            }
-            meshes[i] = { vertices, indices, uv, skinning, ranges, nativeExact: true, vertexCount: vc, triangleCount: tc };
-        }
-        const objCount = rU32(), objects = new Array(objCount);
-        for (let i = 0; i < objCount; i++) {
-            const parentIndex = rI32(), meshIndex = rI32(), name = rStr();
-            const matrix = new Float64Array(12);
-            for (let k = 0; k < 12; k++) matrix[k] = rF64();
-            objects[i] = { parentIndex, meshIndex, name, matrix };
-        }
-        let skeletonData = null;
-        if (rU8()) {
-            const units = rF64();
-            const nc = rU32(), nodes = new Array(nc);
-            for (let i = 0; i < nc; i++) {
-                const index = rI32(), parent = rI32(), skin = rI32(), mesh = rI32(), name = rStr();
-                const cc = rU32(), children = new Array(cc);
-                for (let j = 0; j < cc; j++) children[j] = rI32();
-                let matrix = null;
-                if (rU8()) { matrix = new Float64Array(16); for (let k = 0; k < 16; k++) matrix[k] = rF64(); }
-                const t = [rF64(), rF64(), rF64()], r = [rF64(), rF64(), rF64(), rF64()], s = [rF64(), rF64(), rF64()];
-                nodes[i] = { index, name, parent, children, matrix, t, r, s, skin: skin >= 0 ? skin : null, mesh: mesh >= 0 ? mesh : null };
-            }
-            const skc = rU32(), skins = new Array(skc);
-            for (let i = 0; i < skc; i++) {
-                const index = rI32(), skeleton = rI32(), name = rStr();
-                const jc = rU32(), joints = new Array(jc);
-                for (let j = 0; j < jc; j++) joints[j] = rI32();
-                const ic = rU32(), inverseBindMatrices = new Array(ic);
-                for (let j = 0; j < ic; j++) { const m = new Float64Array(16); for (let k = 0; k < 16; k++) m[k] = rF64(); inverseBindMatrices[j] = m; }
-                skins[i] = { index, name, skeleton: skeleton >= 0 ? skeleton : null, joints, inverseBindMatrices };
-            }
-            const ac = rU32(), animations = new Array(ac);
-            for (let i = 0; i < ac; i++) {
-                const index = rI32(), name = rStr(), duration = rF64();
-                const spc = rU32(), samplers = new Array(spc);
-                for (let j = 0; j < spc; j++) {
-                    if (rU8()) {
-                        const comps = rU32(), interpolation = rStr();
-                        const tl = rU32(); a8(); const times = rF64Arr(tl);
-                        const vl = rU32(); a8(); const values = rF64Arr(vl);
-                        samplers[j] = { times, values, comps, interpolation };
-                    } else samplers[j] = null;
-                }
-                const chc = rU32(), channels = new Array(chc);
-                for (let j = 0; j < chc; j++) { const node = rI32(), sampler = rI32(), path = rStr(); channels[j] = { node, path, sampler }; }
-                animations[i] = { index, name, duration, channels, samplers };
-            }
-            const smc = rU32(), skinnedMeshes = new Array(smc);
-            for (let i = 0; i < smc; i++) {
-                const nodeIndex = rI32(), meshIndex = rI32(), gltfMeshIndex = rI32(), skinIndex = rI32(), name = rStr();
-                skinnedMeshes[i] = { nodeIndex, meshIndex: gltfMeshIndex, skinIndex, name, raw: meshes[meshIndex] };
-            }
-            skeletonData = { nodes, skins, animations, skinnedMeshes, units };
-        }
-        const missingBuffers = rStrVec(), missingImages = rStrVec(), skippedImages = rStrVec();
-        const spc = rU32(), skippedPrimitives = new Array(spc);
-        for (let i = 0; i < spc; i++) skippedPrimitives[i] = { mesh: rI32(), primitive: rI32(), reason: rStr() };
-        const smsc = rU32(), skippedMeshes = new Array(smsc);
-        for (let i = 0; i < smsc; i++) skippedMeshes[i] = rI32();
-        const snc = rU32(), skippedNodes = new Array(snc);
-        for (let i = 0; i < snc; i++) skippedNodes[i] = { node: rI32(), reason: rStr() };
-        const unsupportedExtensions = rStrVec(), ignoredFeatures = rStrVec();
-        return {
-            objects, meshes, materials, images, skeletonData,
-            importReport: { format: 'glTF', missingBuffers, missingImages, skippedImages, skippedPrimitives, skippedMeshes, skippedNodes, unsupportedExtensions, ignoredFeatures },
-        };
-    }
 
     function unpackSpr1(bytes) {
         const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

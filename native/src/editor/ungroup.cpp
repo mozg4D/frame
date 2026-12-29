@@ -306,6 +306,89 @@ u32 projectBrowser(std::span<BrowserNode> nodes, std::span<BrowserRow> rows) {
     return count;
 }
 
+u32 projectStock(std::span<BrowserNode> nodes, std::span<StockRow> stock, std::span<BrowserRow> sheets,
+                 std::span<const u32> roots, bool discover) {
+    using S = StockRow;
+    const u32 end = kInvalidU32;
+    const size_t n = nodes.size();
+    if (stock.size() != n || sheets.size() != n || n >= end) return end;
+    for (u32 i = 0; i < n; ++i) {
+        nodes[i].flags = 0;
+        auto& s = stock[i];
+        const u32 kind = s.flags & (S::Group | S::Profile | S::Generator | S::Instance);
+        if ((kind & (kind - 1)) || (s.source != end && s.source >= n)) return end;
+        s = {s.flags & (S::Group | S::Profile | S::Generator | S::Instance | S::Disabled), s.source};
+    }
+    if (projectBrowser(nodes, sheets) != n) return end; // Reject cyclic or invalid parents.
+    for (const auto& row : sheets) {
+        const u32 i = row.denseSlot, p = nodes[i].parent;
+        if (p != end) stock[i].flags |= stock[p].flags & S::Disabled;
+    }
+    // Resolve shared suffixes once, including disabled sources of live Instances.
+    auto unresolved = [&](u32 i) { return i != end && (stock[i].flags & S::Instance) && !(stock[i].flags & S::Resolved); };
+    for (u32 i = 0; i < n; ++i) if (unresolved(i)) {
+        u32 target = i;
+        while (unresolved(target)) {
+            if (stock[target].flags & S::Walking) return end;
+            stock[target].flags |= S::Walking;
+            target = stock[target].source;
+        }
+        if (target != end && (stock[target].flags & S::Instance)) target = stock[target].source;
+        for (u32 j = i; unresolved(j);) {
+            auto& s = stock[j];
+            s.flags = (s.flags & ~S::Walking) | S::Resolved;
+            j = s.source;
+            s.source = target;
+        }
+    }
+    auto link = [&](u32 profile, u32 use, u32 consumer) {
+        if (profile == end || !(stock[profile].flags & S::Profile)) return;
+        auto& s = stock[use];
+        s.consumer = consumer;
+        s.nextUse = stock[profile].firstUse;
+        stock[profile].firstUse = use;
+    };
+    for (size_t k = n; k--;) {
+        const auto i = static_cast<u32>(k);
+        const auto flags = stock[i].flags;
+        if (flags & S::Disabled) continue;
+        if (flags & S::Instance) {
+            const auto p = nodes[i].parent;
+            link(stock[i].source, i, p != end && (stock[p].flags & S::Generator) ? p : i);
+        } else if (flags & S::Generator) {
+            for (u32 c = nodes[i].first; c != end; c = nodes[c].next)
+                if (stock[c].flags & S::Profile) link(c, c, i);
+        }
+    }
+    // Collapse repeated references under one generator without scanning older consumers.
+    u32 count = 0;
+    for (u32 i = 0; i < n; ++i) if (stock[i].flags & S::Profile) {
+        for (auto* p = &stock[i].firstUse; *p != end;) {
+            auto& use = stock[*p];
+            auto& last = stock[use.consumer].lastProfile;
+            if (last == i) *p = use.nextUse;
+            else { last = i; p = &use.nextUse; }
+        }
+        if (discover) for (u32 c = nodes[i].first; c != end; c = nodes[c].next)
+            if (stock[c].flags & S::Profile) { sheets[count++].denseSlot = i; break; }
+    }
+    if (!discover) for (u32 root : roots) {
+        if (root >= n) return end;
+        for (u32 i = root;;) {
+            auto& flags = stock[i].flags;
+            if (!(flags & S::Listed)) {
+                flags |= S::Listed;
+                if (flags & S::Profile) sheets[count++].denseSlot = i;
+                else if ((flags & S::Group) && nodes[i].first != end) { i = nodes[i].first; continue; }
+            }
+            while (i != root && nodes[i].next == end) i = nodes[i].parent;
+            if (i == root) break;
+            i = nodes[i].next;
+        }
+    }
+    return count;
+}
+
 double revealRow(double scroll, double extent, double top, double height) {
     top = std::max(0.0, top);
     return std::clamp(scroll, std::max(0.0, top - std::max(0.0, extent - height)), top);

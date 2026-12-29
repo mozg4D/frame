@@ -218,6 +218,35 @@ def public_rows(scan, sources, registry):
             locate(sources, 'render/material_system.cpp', 'decodeRadianceHdrBytes(encodedBytes,', 'uploadPrefilteredEnvTexture(*ctx_, w, h,') +
             locate(sources, WEB, "register('" + op + "'", 'decodeRGBE(envAsset.bytes)', 'globalThis.frameWasm.packEnvF16Cdf('),
             'Desktop prefilters full-range HDR. The WebGPU camera uses a bounded half-float environment and sampling CDF.', 'U5')
+    add('scene.export', 'portable STL records',
+        locate(sources, 'io/mesh_io.cpp', 'bool writeStlTriangles(', 'writeStlTriangles(m.positions, m.indices, occ.world,') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'io::exportSceneToStlBytes(*exportScene, ms, bytes, 1000.0)') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_write_stl(', 'frame::io::writeStlTriangles(') +
+        locate(sources, WEB, 'FrameWasmCore.stlRecords(raw,world,first,', 'ex.frame_wasm_write_stl('),
+        'Transform coordinates, account for reflection and emit binary triangle records. Hosts supply mesh spans and headers.', 'U7', 'shared')
+    add('uv.inspect', 'portable Patch UV statistics',
+        locate(sources, 'geometry/uv_tools.cpp', 'bool measureUv(') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'measurePatch(stats, table, cells)', 'uv_tools::measureUv(stats, {}, loops,') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_uv_cell_stats(', 'frame_wasm_uv_stats(', 'uv_tools::measureUv(') +
+        locate(sources, WEB, 'FrameWasmCore.uvStats(uv,0,counts)', 'ex.frame_wasm_uv_cell_stats(', 'ex.frame_wasm_uv_stats('),
+        'Measure translated Float64 Patch loops. Desktop polygon inspections retain additional diagnostics.', 'U5', 'shared')
+    add('uv.inspect', 'host UV storage access and separate desktop polygon diagnostics',
+        locate(sources, 'editor/frame_ai_animation.cpp', 'uv_tools::computeUvDiagnostics(cm)') +
+        locate(sources, WEB, 'const uv=await readUV(mesh),triCount=mesh.triangleCount,maxItems='),
+        'The desktop mesh includes additional texel reports. WebGPU exposes the authored corner buffer.', 'U5')
+    add('stock.audit', 'portable stock audit',
+        locate(sources, 'editor/ungroup.cpp', 'u32 projectStock(', 'projectBrowser(nodes, sheets)') +
+        locate(sources, 'geometry/stock_audit.cpp', 'StockSheetReport auditStockSheet(', 'shapeToShapeDistance(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'projectStock(tree, stock, sheets, roots, discover)', 'stock_audit::auditStockSheet(sinp)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_stock_layout_v1(', 'editor::projectStock(') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_stock_audit(', 'stock_audit::auditStockSheet(inp)') +
+        locate(sources, WEB, 'FrameWasmCore.stockLayout(nodes,roots,frameLookupNode)', 'ex.frame_wasm_stock_layout_v1(',
+               'FrameWasmCore.stockAudit({', 'ex.frame_wasm_stock_audit('),
+        'Expand stock groups, follow consumer chains, deduplicate generators and audit sheet clearance.', 'U4', 'shared')
+    add('stock.audit', 'host stock inputs and report assembly',
+        locate(sources, 'editor/frame_ai_views.cpp', 'auto resolveCageMm =', 'sumSheetArea += rep.sheetAreaMm2') +
+        locate(sources, WEB, 'const roots=a.sheets===undefined?', 'sumSheetArea += rep.sheetAreaMm2'),
+        'Hosts bind document IDs, supply control nets and aggregate per-sheet results.', 'U4')
     add('measure.gap', 'portable mesh clearance',
         locate(sources, 'geometry/clearance_kernel.cpp', 'bool groupParts(', 'bool normalizeDirection(',
                'Mat4d projectionFrame(', 'bool selectProjectionCopies(', 'void ProjectionInterval::project(', 'ProjectedGap measureProjection(',

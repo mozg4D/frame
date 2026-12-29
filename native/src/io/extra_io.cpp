@@ -1298,10 +1298,10 @@ bool exportSceneToDxfBytes(const SceneStore& scene, std::span<const CanonicalMes
 }
 
 bool exportSceneToGltfJsonBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
-                                std::vector<u8>& outBytes) {
+                                std::vector<u8>& outBytes, const GltfImageSource& source, std::string* error) {
     outBytes.clear();
     std::vector<u8> glb;
-    if (!exportSceneToGlbBytes(scene, meshes, glb) || glb.size() < 20) return false;
+    if (!exportSceneToGlbBytes(scene, meshes, glb, source, error) || glb.size() < 20) return false;
     const u32 jsonLen  = readU32LE(glb.data() + 12);
     const u32 jsonType = readU32LE(glb.data() + 16);
     if (jsonType != 0x4E4F534Au || 20u + jsonLen > glb.size()) return false;
@@ -1764,7 +1764,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
 
 bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& scene,
                          std::span<const CanonicalMesh> meshes, f64 sceneToMmScale,
-                         std::string* outError) {
+                         std::string* outError, const GltfImageSource& source) {
     std::string ext = pathToUtf8(path.extension());
     for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     std::vector<u8> out;
@@ -1792,7 +1792,7 @@ bool saveExtraFormatFile(const std::filesystem::path& path, const SceneStore& sc
         return saveStepFile(path, scene, meshes, sceneToMmScale, outError);
     }
     if (ext == ".gltf") {
-        if (!exportSceneToGltfJsonBytes(scene, meshes, out)) return false;
+        if (!exportSceneToGltfJsonBytes(scene, meshes, out, source, outError)) return false;
         return writeFileBytes(path, out, outError);
     }
     if (ext == ".html" || ext == ".htm") {

@@ -130,7 +130,8 @@ struct LoopStats {
     size_t flipped = 0, outside = 0, islands = 0;
 };
 
-LoopStats measureUv(std::span<const std::span<const Vec2d>> loops);
+bool measureUv(LoopStats& result, std::span<const Vec2f> triangles,
+               std::span<const std::span<const Vec2d>> cells, u64 availableBytes);
 bool transformUvPoints(std::span<Vec2d> points, Vec2d scale, Vec2d translate, f64 degrees,
                        std::optional<Vec2d> pivot, bool normalize, f64 padding);
 

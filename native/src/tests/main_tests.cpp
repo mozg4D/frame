@@ -12,6 +12,7 @@
 #include "editor/command_bus.hpp"
 #include "editor/command_service.hpp"
 #include "editor/ungroup.hpp"
+#include "editor/selection.hpp"
 #include "editor/numeric_scrub.hpp"
 #include "editor/inspection.hpp"
 #include "editor/scene_creation.hpp"
@@ -3667,7 +3668,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                   s9.redoDepth() == 1u,
                   "C43-02 non-Undo SceneControl visible/enabled preserves pending Redo");
 
-            // C43-03: light f32 finite clamp, bogus morph reject, reflection preservation, formula depth cap
+            // C43-03: light f32 finite clamp, bogus morph reject, reflection preservation, deep formula application
             EntityCreateDesc l9d{}; l9d.name = "Lgt9"; l9d.kind = EntityKind::Light;
             const EntityId l9 = s9.createEntity(l9d);
             SceneControlProgram p9{}; p9.id = "p9"; p9.enabled = true;
@@ -3689,8 +3690,13 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                   !s9.applySceneControlProperty("Sh9B", "morph.bogus", 90.0, false) &&
                   std::abs(s9.morphTag(e9b)->poses[0].weight - 25.0) < 1e-6 &&
                   s9.localFrames()[s9.toDense(ref9)].millimetres().determinant3x3() < 0.0 &&
-                  s9.evaluateSceneControlProgram(pDepth9) == 0u,
-                  "C43-03 SceneControl guards light f32 overflow, bogus morph, reflection sign, and formula depth");
+                  s9.evaluateSceneControlProgram(pDepth9) == 1u &&
+                  s9.localFrames()[s9.toDense(ref9)].metres().m[12] == 1.0 &&
+                  s9.localFrames()[s9.toDense(ref9)].millimetres().determinant3x3() < 0.0,
+                  "C43-03 finite lights, invalid morph and 64 nested signs on a reflected frame");
+            pDepth9.formulas.front().expression += "e-";
+            CHECK(!s9.evaluateSceneControlProgram(pDepth9) && s9.localFrames()[s9.toDense(ref9)].metres().m[12] == 1.0,
+                  "C43-03 malformed deep formula leaves the prior transform intact");
 
             // C43-04: scene.update crease angle COW-clones shared meshIndex and restores on Undo/Redo
             EntityCreateDesc d9c{}; d9c.name = "Cr9C"; d9c.kind = EntityKind::Mesh; d9c.meshIndex = 0u;
@@ -5423,6 +5429,29 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
         CHECK(io::exportSceneToStlBytes(srcScene, srcMeshes, stlBytes, 1000.0), "Export Binary STL");
         CHECK(stlBytes.size() >= 84u, "Binary STL header + triangles written");
 
+        const Vec3f positions[]{{0,0,0},{1,0,0},{0,1,0}};
+        const u32 corners[]{0,1,2};
+        std::array<u8,50> indexed{}, expanded{};
+        Mat4d world = Mat4d::scale({-2,3,4});
+        world.m[12] = 11;
+        world.m[13] = 12;
+        world.m[14] = 13;
+        CHECK(io::writeStlTriangles(positions, corners, world, 1.0, indexed) &&
+              io::writeStlTriangles(positions, {}, world, 1.0, expanded) && indexed == expanded,
+              "STL indexed and expanded corners agree");
+        std::array<f32,12> row{};
+        std::memcpy(row.data(), indexed.data(), sizeof(row));
+        const std::array<f32,12> expected{0,-1,0, 11,-13,12, 11,-13,15, 9,-13,12};
+        CHECK(row == expected && indexed[48] == 0 && indexed[49] == 0, "STL mirrored Z-up order and normal");
+        world.m[12] = 1073741824.0;
+        CHECK(io::writeStlTriangles(positions, corners, world, 1.0, indexed), "STL far from origin");
+        std::memcpy(row.data(), indexed.data(), sizeof(row));
+        CHECK(row[1] == -1 && row[3] == row[9], "STL computes the normal before Float32 rounding");
+        const u32 badCorners[]{0,1,3};
+        CHECK(!io::writeStlTriangles(positions, badCorners, world, 1.0, indexed), "STL rejects invalid corners");
+        world.m[12] = std::numeric_limits<f64>::max();
+        CHECK(!io::writeStlTriangles(positions, corners, world, 1.0, indexed), "STL rejects Float32 overflow");
+
         SceneStore dst;
         std::vector<CanonicalMesh> dstMeshes;
         io::MeshImportResult res{};
@@ -6481,6 +6510,20 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
     std::printf("[Test] Stage 3.6: Smart UV Unwrap/Projections, Keyframed Timeline & HASH Round-Trip ...\n");
 
     // 1. Smart UV Unwrap + Projections + Diagnostics
+    {
+        constexpr std::array<Vec2f, 6> tris{{{25000,0},{25001,0},{25000,1},{35000,0},{35000,1},{35001,0}}};
+        uv_tools::LoopStats s;
+        CHECK(uv_tools::measureUv(s, tris, {}, 256) && s.islands == 2 && s.area == 1 && s.flipped == 1 && s.outside == 6,
+              "UV statistics separate distant charts beyond signed 32-bit quantization");
+        std::array<Vec2d, 3> loop{{{1e12,1e12},{1e12+1,1e12},{1e12,1e12+1}}};
+        const std::array<std::span<const Vec2d>, 3> cells{loop, {}, loop};
+        CHECK(uv_tools::measureUv(s, {}, cells, 256) && s.islands == 1 && s.area == 1 && !s.flipped,
+              "UV loop statistics preserve small areas at large offsets and skip empty cells");
+        loop[1].x = std::numeric_limits<f64>::infinity();
+        CHECK(!uv_tools::measureUv(s, {}, cells, 256) && !uv_tools::measureUv(s, tris, {}, 1) &&
+              !uv_tools::measureUv(s, std::span(tris).first(5), {}, 256) && s.islands == 1 && !s.flipped,
+              "Invalid, truncated and over-budget UV statistics preserve the previous result");
+    }
     CanonicalMesh box = primitives::makeBeveledBox(1.2f, 0.9f, 0.7f, 0.08f);
     CHECK(uv_tools::unwrapUvSmart(box), "Smart UV Unwrap succeeds on BeveledBox");
     const auto diag = uv_tools::computeUvDiagnostics(box);
@@ -17542,6 +17585,37 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
         const std::string glbStr(reinterpret_cast<const char*>(glbBytes.data()), glbBytes.size());
         CHECK(glbStr.find("TEXCOORD_0") != std::string::npos && glbStr.find("emissiveFactor") != std::string::npos,
               "OP-13.06 GLB export baked cubic TEXCOORD_0 and emitted emissiveFactor");
+
+        TextureAssetRecord other{};
+        other.path = "channels.png";
+        other.encodedBytes = io::encodeRgbaPng(1, 1, std::array<u8, 4>{242, 194, 222, 255}, true);
+        const u32 otherIdx = sc.addTextureAsset(other);
+        emMat = sc.materials()[emMatId];
+        emMat.mapAssets[kMapNormal] = emMat.mapAssets[kMapRough] = emIdx;
+        emMat.mapAssets[kMapOpacity] = emMat.mapAssets[kMapMetal] = emMat.mapAssets[kMapAo] = otherIdx;
+        emMat.roughChannel = 2;
+        emMat.metalChannel = 1;
+        emMat.opacityChannel = 0;
+        sc.updateMaterial(emMatId, emMat);
+        std::string packError;
+        CHECK(!io::exportSceneToGlbBytes(sc, meshes, glbBytes, {}, &packError) &&
+              packError.find("decoder") != std::string::npos && glbBytes.size() == glbStr.size(),
+              "OP-13.06 Missing decoder fails channel packing without replacing output");
+        io::GltfImageSource reader;
+        reader.decode = [](const TextureAssetRecord& asset, std::vector<u8>& pixels, u32& width, u32& height) {
+            width = height = 1;
+            if (asset.path == "em.png") pixels = {17, 64, 200, 128};
+            else pixels = {242, 194, 222, 255};
+            return true;
+        };
+        auto containsPixel = [&](std::array<u8, 4> rgba) {
+            const auto png = io::encodeRgbaPng(1, 1, rgba, true);
+            return !png.empty() && !std::ranges::search(glbBytes, png).empty();
+        };
+        CHECK(io::exportSceneToGlbBytes(sc, meshes, glbBytes, reader) &&
+              containsPixel({17, 64, 200, 121}) && containsPixel({242, 200, 194, 255}) &&
+              containsPixel({17, 191, 200, 128}),
+              "OP-13.06 GLB packs opacity once, custom ORM channels and cubic normal Y in the export copy");
     }
 
     // =========================================================================
@@ -22354,6 +22428,25 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   gltfOut.objects.size() == 3u && std::abs(gltfOut.objects[1].matrix[9] - 1000.0) < 1e-6 &&
                   gltfOut.materials.size() == 1u && std::abs(gltfOut.materials[0].rough - 75.0) < 1e-6,
                   "Phase 5b-2 decodeGltfWeb decodes EXT_mesh_gpu_instancing + KHR_materials_pbrSpecularGlossiness");
+
+            const std::string pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII=";
+            std::vector<u8> png;
+            CHECK(hash::decodeBase64Url(pixel, png), "glTF texture fixture");
+            const auto tagged = synGltf.substr(0, synGltf.size()-1)
+                + R"(,"images":[{"uri":"pixel.png"},{"uri":"data:image/png;base64,)" + pixel + R"("}]})";
+            const std::span<const u8> json{reinterpret_cast<const u8*>(tagged.data()), tagged.size()};
+            const io::GltfExternalResource resources[]{extRes, {"pixel.png", png, false}};
+            CHECK(io::decodeGltfWeb(json, resources, gltfOut, &gltfErr) && gltfOut.images.size() == 2 &&
+                  gltfOut.images[0].bytes == png, "glTF owns image data by default");
+            const auto owned = std::move(gltfOut.images);
+            io::GltfDecodeOptions opts{};
+            opts.borrowInputImages = true;
+            CHECK(io::decodeGltfWeb(json, resources, gltfOut, &gltfErr, opts) && gltfOut.images.size() == 2 &&
+                  gltfOut.images[0].bytes.empty() && gltfOut.images[0].payload().data() == png.data() &&
+                  gltfOut.images[1].bytes == png, "glTF borrows explicit resources but owns transient data URIs");
+            std::fill(png.begin(), png.end(), u8{});
+            CHECK(owned.size() == 2 && gltfOut.images.size() == 2 && owned[0].bytes != png &&
+                  owned[0].bytes == gltfOut.images[1].bytes, "glTF owned textures outlive input storage");
         }
     }
 
@@ -30728,7 +30821,65 @@ static void testPhysicsStepCancellation() {
           "An exact fixed point advances counters without billions of identical substeps");
 }
 
+static void testStockHierarchy() {
+    using namespace frame::editor;
+    using S = StockRow;
+    constexpr u32 none = kInvalidU32, n = 100003, sheet = n - 6, profile = n - 5;
+    std::vector<BrowserNode> tree(n);
+    std::vector<BrowserRow> rows(n);
+    std::vector<S> stock(n);
+    for (u32 i = 0; i < n; ++i) {
+        tree[i] = {i ? i - 1 : none, static_cast<i32>(i), 0};
+        stock[i] = {S::Group};
+    }
+    stock[sheet] = stock[profile] = {S::Profile};
+    tree[profile + 1].parent = none;
+    stock[profile + 1] = {S::Generator};
+    for (u32 i = profile + 2; i < n; ++i) {
+        tree[i].parent = profile + 1;
+        stock[i] = {S::Instance, profile};
+    }
+    const u32 roots[]{0, 3, sheet};
+    CHECK(projectStock(tree, stock, rows, roots, false) == 1 && rows[0].denseSlot == sheet &&
+        stock[profile].firstUse == profile + 2 && stock[profile + 2].consumer == profile + 1 &&
+        stock[profile + 2].nextUse == none, "Stock expands deep groups once and counts one generator for repeated inputs");
+    CHECK(projectStock(tree, stock, rows, {}, false) == 0 && projectStock(tree, stock, rows, {}, true) == 1,
+        "Stock distinguishes an omitted sheet selection from an explicit empty list");
+    tree[profile + 1].parent = sheet - 1;
+    stock[0].flags |= S::Disabled;
+    CHECK(projectStock(tree, stock, rows, {}, true) == 1 && stock[profile].firstUse == none,
+        "Stock respects a disabled ancestor more than 100 levels above an Instance");
+    for (u32 i = 0; i < n; ++i) {
+        tree[i].parent = none;
+        stock[i] = {S::Instance, i + 1};
+    }
+    stock[n-1] = {S::Profile};
+    const auto links = projectStock(tree, stock, rows, {}, true);
+    u32 used = 0;
+    for (u32 i = stock[n-1].firstUse; i != none && used < n; i = stock[i].nextUse) ++used;
+    CHECK(!links && used == n-1 && stock[0].source == n-1, "Stock resolves deep shared Instance paths in input order");
+    stock[n-1] = {S::Instance, 0};
+    CHECK(projectStock(tree, stock, rows, {}, true) == none, "Stock rejects Instance cycles");
+    tree[0].parent = 0;
+    CHECK(projectStock(tree, stock, rows, {}, true) == none, "Stock rejects parent cycles");
+}
+
 static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
+    {
+        const FormulaVariables vars{{"Head.X", 12.5}, {"frame", 8}};
+        const std::string deep = std::string(100000, '(') + "Head.X+frame" + std::string(100000, ')');
+        f64 x = -4;
+        CHECK(parseFiniteExpression(deep, x, &vars) && x == 20.5, "Scene Control uses iterative numeric evaluation at arbitrary depth");
+        CHECK(parseFiniteExpression("clamp(lerp(Head.X,7.5,0.5),20,0)-2^3^2", x, &vars) && x == -502,
+            "Scene formulas preserve named values, swapped clamp bounds and right-associative powers");
+        CHECK(parseFiniteExpression("-2^2", x, &vars) && x == 4 && parseFiniteExpression("-2^2", x) && x == -4,
+            "Saved program and input field unary binding are preserved");
+        CHECK(parseFiniteExpression("1e-20/1e-20", x, &vars) && x == 1 && !parseFiniteExpression("1/0", x, &vars),
+            "Nonzero finite divisors are valid in scene formulas");
+        for (const auto* bad : {"head.x", "1.2.3", "12e+", "1,5", "min(1)", "2**3", "=", "lerp(1,2)"})
+            CHECK(!parseFiniteExpression(bad, x, &vars) && x == 1, "Incomplete or unknown scene expression leaves the result unchanged");
+    }
+    testStockHierarchy();
     testExpandedUniteGrid();
     testExpandedQuadPatch(jobs);
     testPhysicsStepCancellation();

@@ -2,9 +2,22 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for ownership, open work and acceptance criteria. The [earlier sync log](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/WEB_SYNC.md) and [original receipts](https://github.com/mozg4D/frame/tree/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence) preserve earlier builds, benchmark methods and investigations.
 
+## U4d Stock, expressions and mesh export
+
+[Evidence](evidence/U4d.json) · Version `2026 29 dec 16:57` · Core `dbb5df9b9a116e88a55ac30a30569c734bf39f10b98200fd460e584eaf3e77a7`
+
+- Stock discovery follows group and Instance paths in [one traversal](src/editor/ungroup.cpp). It retains authored order and visits each stock owner once. The shared stock and clearance cases passed on both hosts. The matrix includes a hierarchy of 100,003 rows.
+- [Numeric expressions](src/core/pure_math.cpp) share the iterative parser with formulas. The two grammars keep their own operators, variable lookup and precedence. Tests cover 100,000 nested parentheses, a small nonzero divisor and invalid suffixes.
+- Both hosts emit [binary STL records](src/io/mesh_io.cpp) from transformed coordinates. On 1,024 reflected occurrences, the browser read the same source once on Buffer and twice on PagedTexture. Output matched byte for byte. One GPU trial per backend took 7.9 and 8.9 ms, down from 2,369 and 5,110 ms. Host headers remain distinct.
+- [Patch UV statistics](src/geometry/uv_tools.cpp) preserve Float64 loops and subtract a local reference before forming areas. The GLB writer uses the visible material set and accounts for authored and projected UVs separately. A desktop selection of four bolts kept 1,360 triangles and one material in 56,004 bytes, down from 599,388 bytes. The loader borrows the BIN section until handoff.
+- The WebGPU navigation atlas reuses verified slots when a part replacement and a view LOD change share a draw. A further edit invalidates the candidate. Browser navigation and reveal passed 44 checks. Simulated copies and owner ranges passed 19 more.
+- The focused native run covered 2,063 assertions across 13 suites. The shipped WASM is 5,369,399 bytes, up 4,520 from U4c.
+
+Using the U4b assembly and protocol, the ten warm bolt edits took a median of 4.55 ms on Windows and 57.46 ms in the PWA. Including the additional frame took 7.32 and 84.49 ms. Median frame costs were 2.32 ms CPU and 1.51 ms GPU on Windows, 12.65 ms CPU and 2.74 ms GPU in the PWA. Undo and Redo restored 876 and 340 triangles in both. These are command and queue timings.
+
 ## U4c Surface planning and imports
 
-[Evidence](evidence/U4c.json) · Version `2026 29 dec 16:03` · Core `52740593a46c22de6d24d44e1d8ef8f21a4a56f96d9d065d9efb1b48b166f239`
+[Paired delivery](https://github.com/mozg4D/frame/tree/85a08850853ce78a1da914f52539030224621a3c) · [Evidence](evidence/U4c.json) · Version `2026 29 dec 16:03` · Core `52740593a46c22de6d24d44e1d8ef8f21a4a56f96d9d065d9efb1b48b166f239`
 
 - The glTF worker keeps one C++ document across external resource discovery and decode. Cancellation releases it. Shared decoding covers data URIs, sparse accessors and vertex lookup. Host adapters still own file access. Repeated prepare, cancel and finish paths ran 1,500 times without growing the WASM heap.
 - CAD twist refinement and Organic digons use requested quality and available memory. The planner checks allocations before constructing a grid. WebGPU keeps navigation atlas ranges across compatible changes and skips unused tails on draws. Shape dispatch coalesces identical primitive requests during load.

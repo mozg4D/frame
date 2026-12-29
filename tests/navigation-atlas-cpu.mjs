@@ -182,6 +182,25 @@ export async function navigationAtlasCPU() {
     f.check(large);
     checks.push({name: 'Changing a repeated part reuses capacities, preserves face IDs and grows on demand', pass:true});
   }
+  for (const interrupted of [false, true]) {
+    const f = fixture(), first = f.bind();
+    f.env.scene.topologyRevision = 1;
+    for (const i of [7, 213]) f.meshes[i] = {...f.meshes[i]};
+    f.change(f.small);
+    if (interrupted) f.env.navigationRevision++;
+    f.copied.length = f.writes.length = 0;
+    const next = f.bind(); // LOD creates a fresh plan after replacing the part.
+    if (interrupted) {
+      f.check(next);
+      assert.notEqual(next.heap, first.heap);
+    } else {
+      f.check(next, first);
+      assert.equal(next.heap, first.heap);
+      assert.equal(f.copied.length, 5);
+      assert.equal(f.writes.length, 1);
+    }
+    checks.push({name: 'Replacement during LOD ' + (interrupted ? 'expires on edit' : 'keeps valid slots'), pass: true});
+  }
   for (const cause of ['larger', 'replacement', 'origin', 'edit', 'device', 'pipeline',
     'interrupted', 'reorder', 'aliased', 'unretained', 'extra']) {
     const f = fixture(), first = f.bind();

@@ -7,13 +7,17 @@
 #include <limits>
 #include <span>
 #include <string_view>
+#include <unordered_map>
 
 namespace frame {
 
 // Finite arithmetic for desktop fields and WASM. Normalize Unicode digits,
 // operators and decimal commas, then evaluate without recursive descent.
 // Invalid or incomplete input leaves outValue unchanged.
-bool parseFiniteExpression(std::string_view input, f64& outValue);
+// Scene Control supplies named, case-sensitive inputs and uses its saved
+// formula grammar. Fields use display normalization and built-in constants.
+using FormulaVariables = std::unordered_map<std::string, f64>;
+bool parseFiniteExpression(std::string_view input, f64& outValue, const FormulaVariables* variables = nullptr);
 
 // Scale-relative computed-zero display tolerance (16 * DBL_EPSILON * max finite |value|).
 f64 numericRoundoffTolerance(std::span<const f64> values);

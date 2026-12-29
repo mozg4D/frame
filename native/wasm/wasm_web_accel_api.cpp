@@ -27,6 +27,7 @@
 #include "geometry/surface_recognition.hpp"
 #include "geometry/uv_tools.hpp"
 #include "io/mesh_io.hpp"
+#include "io/gltf_channels.hpp"
 #include "io/polygon_import.hpp"
 #include "io/radiance.hpp"
 #include "scene/morph_physics.hpp"
@@ -128,65 +129,6 @@ std::unordered_map<uint32_t, std::unique_ptr<FastPatchWireSlot>> gFastPatchWires
 std::unordered_map<uint32_t, std::unique_ptr<FastPatchPlanSlot>> gFastPatchPlans;
 std::unordered_map<uint32_t, std::unique_ptr<ParsedMeshSlot>>    gParsedMeshes;
 std::unordered_map<uint32_t, std::unique_ptr<frame::ClonerPathPlan>> gClonerPaths;
-
-// =============================================================================
-// Fast Open-Addressed 64-bit Hash Table (zero per-entry heap allocations)
-// =============================================================================
-
-inline uint64_t mix64(uint64_t k) {
-    k ^= k >> 33;
-    k *= 0xff51afd7ed558ccdULL;
-    k ^= k >> 33;
-    k *= 0xc4ceb9fe1a85ec53ULL;
-    k ^= k >> 33;
-    return k;
-}
-
-struct FlatMapU64ToU64 {
-    std::vector<uint64_t> keys;
-    std::vector<uint64_t> vals;
-    std::vector<uint8_t>  used;
-    size_t mask = 0;
-
-    explicit FlatMapU64ToU64(size_t expected) {
-        size_t cap = 16;
-        const size_t target = expected * 2u + 8u;
-        while (cap < target) cap <<= 1u;
-        keys.assign(cap, 0u);
-        vals.assign(cap, 0u);
-        used.assign(cap, 0u);
-        mask = cap - 1u;
-    }
-
-    // Returns true if newly inserted; updates value on overwrite if overwrite==true.
-    inline bool insert(uint64_t k, uint64_t v, bool overwrite, uint64_t* existingOut = nullptr) {
-        size_t s = static_cast<size_t>(mix64(k)) & mask;
-        while (used[s]) {
-            if (keys[s] == k) {
-                if (existingOut) *existingOut = vals[s];
-                if (overwrite) vals[s] = v;
-                return false;
-            }
-            s = (s + 1u) & mask;
-        }
-        used[s] = 1u;
-        keys[s] = k;
-        vals[s] = v;
-        return true;
-    }
-
-    inline bool find(uint64_t k, uint64_t* out = nullptr) const {
-        size_t s = static_cast<size_t>(mix64(k)) & mask;
-        while (used[s]) {
-            if (keys[s] == k) {
-                if (out) *out = vals[s];
-                return true;
-            }
-            s = (s + 1u) & mask;
-        }
-        return false;
-    }
-};
 
 // =============================================================================
 // Path Tracer Helpers: Binned-SAH Child-Pair BVH2 & Float16 / RGBE
@@ -1954,8 +1896,8 @@ FRAME_WASM_EXPORT void frame_wasm_fast_patch_wire_free(uint32_t handle) {
 namespace {
 
 // The linear-memory high-water mark includes reusable free blocks. Charge live
-// allocations once, before decoding the cage, including the retained input packet.
-uint64_t patchHeapBytes() {
+// allocations once per operation, including the retained input packet.
+uint64_t liveHeapBytes() {
     const auto capacity = frame::ExpansionBudget::available();
     const uint64_t live = mallinfo().uordblks;
     return capacity - std::min(capacity, live);
@@ -1975,7 +1917,7 @@ struct FppReader {
     const uint8_t* ptr = nullptr;
     size_t len = 0u;
     size_t pos = 0u;
-    frame::ExpansionBudget heap{patchHeapBytes()};
+    frame::ExpansionBudget heap{liveHeapBytes()};
 
     bool readBytes(void* dst, size_t n) {
         if (n > len - pos) return false;
@@ -2179,7 +2121,7 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
 FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_admit_v1(double n, uint32_t cells,
         uint32_t edges, uint32_t vertices, uint32_t uv, double bytes, double binding) {
     using namespace frame::patch_lod;
-    Resources limits{.host = patchHeapBytes()};
+    Resources limits{.host = liveHeapBytes()};
     if (!validSubdivision(n) || !patchLimits(limits, bytes, binding)) return 0;
     return organicFits(static_cast<uint32_t>(n), cells, edges, vertices, uv != 0, limits);
 }
@@ -2513,6 +2455,29 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_uv_transform(frame::Vec2d* points, uint32_
     return 1;
 }
 
+static uint32_t uvStatsResult(std::span<const frame::Vec2f> triangles,
+    std::span<const std::span<const frame::Vec2d>> loops, uint64_t available) {
+    frame::uv_tools::LoopStats s;
+    if (available < 9 * sizeof(double) || !frame::uv_tools::measureUv(s, triangles, loops, available)) {
+        setLastError("Invalid UV coordinates or insufficient memory for statistics");
+        return 0;
+    }
+    const double values[] = {double(s.islands != 0), s.min.x, s.min.y, s.max.x, s.max.y, s.area,
+                             double(s.flipped), double(s.outside), double(s.islands)};
+    std::vector<uint8_t> out(sizeof(values));
+    std::memcpy(out.data(), values, sizeof(values));
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_stats(const frame::Vec2f* points, uint32_t triCount) {
+    setLastError("");
+    if (!readableStrideRange(points, uint64_t(triCount), 3u, sizeof(*points), alignof(frame::Vec2f))) {
+        setLastError("Invalid UV stats buffer");
+        return 0;
+    }
+    return uvStatsResult({points, size_t(triCount) * 3}, {}, liveHeapBytes());
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_uv_cell_stats(const frame::Vec2d* points, uint32_t n,
     const uint32_t* counts, uint32_t cellCount) {
     setLastError("");
@@ -2521,21 +2486,27 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_uv_cell_stats(const frame::Vec2d* points, 
         setLastError("Invalid UV cell statistics buffers");
         return 0;
     }
-    std::vector<std::span<const frame::Vec2d>> loops;
-    size_t at = 0;
+    size_t at = 0, used = 0;
     for (size_t i = 0; i < cellCount; ++i) {
         if (!counts[i]) continue;
         if (counts[i] < 2 || counts[i] > n - at) { setLastError("Invalid UV cell size"); return 0; }
+        at += counts[i];
+        ++used;
+    }
+    if (at != n) { setLastError("Invalid UV cell count"); return 0; }
+    frame::ExpansionBudget heap{liveHeapBytes()};
+    std::vector<std::span<const frame::Vec2d>> loops;
+    if (used > loops.max_size() || !heap.take(uint64_t(used) * sizeof(loops.front()))) {
+        setLastError("Insufficient memory for UV cells");
+        return 0;
+    }
+    loops.reserve(used);
+    at = 0;
+    for (size_t i = 0; i < cellCount; ++i) if (counts[i]) {
         loops.emplace_back(points + at, counts[i]);
         at += counts[i];
     }
-    if (at != n) { setLastError("Invalid UV cell count"); return 0; }
-    const auto s = frame::uv_tools::measureUv(loops);
-    const double values[] = {double(!loops.empty()), s.min.x, s.min.y, s.max.x, s.max.y, s.area,
-                             double(s.flipped), double(s.outside), double(s.islands)};
-    std::vector<uint8_t> out(sizeof(values));
-    std::memcpy(out.data(), values, sizeof(values));
-    return storeBytesResult(std::move(out));
+    return uvStatsResult({}, loops, heap.remaining);
 }
 
 // Compact authored parameters and layer IDs in place. Solid uses the 28-word
@@ -2583,16 +2554,44 @@ FRAME_WASM_EXPORT int32_t frame_wasm_material_profiles(uint8_t* data, uint32_t c
     return combined;
 }
 
+static frame::MaterialRecord readMaterialMaps(const uint32_t* row) {
+    frame::MaterialRecord m;
+    std::copy_n(row, m.mapAssets.size(), m.mapAssets.begin());
+    m.opacityChannel = row[8]; m.roughChannel = row[9]; m.metalChannel = row[10];
+    m.aoChannel = row[11]; m.alphaMode = row[12];
+    return m;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_glb_plans(uint32_t* data, uint32_t count) {
+    using namespace frame::gltf_channels;
+    static_assert(sizeof(Plan) == 17 * sizeof(uint32_t));
+    if (!readableRange(data, count, sizeof(Plan), alignof(uint32_t))) return -1;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto* row = data + 17 * i;
+        auto m = readMaterialMaps(row);
+        m.normalY = (row[13] & 1) ? -1 : 1;
+        m.opac = row[14];
+        const auto maps = plan(m, row[13] & 2, row[13] & 4);
+        std::memcpy(row, &maps, sizeof(maps));
+    }
+    return 0;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_glb_pixels(uint8_t* data, uint32_t pixels, uint32_t op, uint32_t lanes) {
+    if (!readableRange(data, pixels, 8, 1)) return -1;
+    for (uint32_t i = 0; i < pixels; ++i)
+        frame::gltf_channels::write(data + 4 * i, data + 4 * (pixels + i), op, lanes);
+    return 0;
+}
+
 // Eight borrowed image tokens followed by four channel selectors and alpha mode.
 // The actual bump amount stays on the host unless an empty normal slot initializes it.
 FRAME_WASM_EXPORT int32_t frame_wasm_material_texture(uint32_t* row, uint32_t slot,
         uint32_t image, uint32_t channel, uint32_t flags) {
     if (!readableRange(row, 13, sizeof(*row), alignof(uint32_t)) || slot >= frame::kMapSlotCount ||
         (channel != frame::kInvalidU32 && channel > 4)) return -1;
-    frame::MaterialRecord m;
-    std::copy_n(row, m.mapAssets.size(), m.mapAssets.begin());
-    m.opacityChannel = row[8]; m.roughChannel = row[9]; m.metalChannel = row[10];
-    m.aoChannel = row[11]; m.alphaMode = row[12]; m.bump = (flags & 16) != 0;
+    auto m = readMaterialMaps(row);
+    m.bump = (flags & 16) != 0;
     m.editMap(slot, image, {}, {.channel = channel, .packed = bool(flags & 1), .uv = bool(flags & 2),
                                 .load = bool(flags & 4), .alpha = bool(flags & 8)});
     std::copy(m.mapAssets.begin(), m.mapAssets.end(), row);
@@ -2656,82 +2655,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_uv_template(
     return storeBytesResult(std::move(png));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_uv_stats(const float* uvPtr, uint32_t triCount) {
-    setLastError("");
-    if (triCount > 0u && (!uvPtr || !readableStrideRange(uvPtr, static_cast<uint64_t>(triCount), 6u, sizeof(float), alignof(float)))) {
-        setLastError("Invalid UV stats buffer");
-        return 0u;
-    }
-    std::vector<uint8_t> out(9u * sizeof(double), 0u);
-    double* res = reinterpret_cast<double*>(out.data());
-    if (triCount == 0u) {
-        res[0] = 0.0; res[1] = 0.0; res[2] = 0.0; res[3] = 1.0; res[4] = 1.0;
-        return storeBytesResult(std::move(out));
-    }
-
-    std::vector<uint32_t> parent(triCount);
-    for (uint32_t i = 0; i < triCount; ++i) parent[i] = i;
-    auto findRoot = [&](uint32_t x) {
-        while (parent[x] != x) {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        return x;
-    };
-    auto unite = [&](uint32_t a, uint32_t b) {
-        a = findRoot(a); b = findRoot(b);
-        if (a != b) parent[a] = b;
-    };
-
-    FlatMapU64ToU64 vertToIsland(static_cast<size_t>(triCount) * 2u);
-    double minU = std::numeric_limits<double>::infinity(), minV = minU;
-    double maxU = -minU, maxV = -minU;
-    double area = 0.0;
-    uint32_t flipped = 0u, outOfRange = 0u;
-
-    for (uint32_t i = 0; i < triCount; ++i) {
-        const size_t o = static_cast<size_t>(i) * 6u;
-        const double u[3] = {uvPtr[o], uvPtr[o + 2], uvPtr[o + 4]};
-        const double v[3] = {uvPtr[o + 1], uvPtr[o + 3], uvPtr[o + 5]};
-        double signed2 = 0.0;
-        for (int k = 0; k < 3; ++k) {
-            const int nk = (k + 1) % 3;
-            const double pu = u[k], pv = v[k];
-            if (pu < minU) minU = pu; if (pu > maxU) maxU = pu;
-            if (pv < minV) minV = pv; if (pv > maxV) maxV = pv;
-            if (pu < -1e-5 || pu > 1.0 + 1e-5 || pv < -1e-5 || pv > 1.0 + 1e-5) ++outOfRange;
-            signed2 += pu * v[nk] - u[nk] * pv;
-            const int32_t qu = static_cast<int32_t>(std::floor(pu * 1e5 + 0.5));
-            const int32_t qv = static_cast<int32_t>(std::floor(pv * 1e5 + 0.5));
-            const uint64_t vk = (static_cast<uint64_t>(static_cast<uint32_t>(qu)) << 32) |
-                                static_cast<uint64_t>(static_cast<uint32_t>(qv));
-            uint64_t prev = 0u;
-            if (!vertToIsland.insert(vk, i, false, &prev)) {
-                unite(static_cast<uint32_t>(prev), i);
-            }
-        }
-        const double signedArea = signed2 * 0.5;
-        if (signedArea < -1e-10) ++flipped;
-        area += std::abs(signedArea);
-    }
-
-    uint32_t islands = 0u;
-    for (uint32_t i = 0; i < triCount; ++i) {
-        if (findRoot(i) == i) ++islands;
-    }
-    const bool finiteBounds = std::isfinite(minU);
-    res[0] = finiteBounds ? 1.0 : 0.0;
-    res[1] = finiteBounds ? minU : 0.0;
-    res[2] = finiteBounds ? minV : 0.0;
-    res[3] = finiteBounds ? maxU : 1.0;
-    res[4] = finiteBounds ? maxV : 1.0;
-    res[5] = area;
-    res[6] = static_cast<double>(flipped);
-    res[7] = static_cast<double>(outOfRange);
-    res[8] = static_cast<double>(islands);
-    return storeBytesResult(std::move(out));
-}
-
 // =============================================================================
 // 9. Polygon file readers
 // =============================================================================
@@ -2755,6 +2678,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_vtk(const uint8_t* data, uint32_t si
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* data, uint32_t size) {
     return parsePolygon(data, size, frame::io::parseObj);
+}
+
+FRAME_WASM_EXPORT bool frame_wasm_write_stl(const frame::Mat4d* world, const frame::Vec3f* points,
+                                              uint32_t count, uint8_t* out) {
+    if (!count || !readableRange(world, 1, sizeof(frame::Mat4d), alignof(frame::Mat4d)) ||
+        !readableRange(points, count, 3*sizeof(frame::Vec3f), alignof(frame::Vec3f)) || !readableRange(out, count, 50)) return false;
+    return frame::io::writeStlTriangles({points, size_t(count)*3}, {}, *world, 1.0, {out, size_t(count)*50});
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_parse_stl(const uint8_t* dataPtr, uint32_t byteLen) {

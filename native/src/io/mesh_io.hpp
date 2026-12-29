@@ -72,6 +72,10 @@ bool loadStlFile(const std::filesystem::path& path,
                  f64 mmToSceneScale = 0.001,
                  std::string* outError = nullptr);
 
+// Empty indices mean consecutive corners. Each 50-byte record is in millimetres, Z-up.
+bool writeStlTriangles(std::span<const Vec3f> positions, std::span<const u32> indices,
+                       const Mat4d& world, f64 sceneToMmScale, std::span<u8> records);
+
 bool exportSceneToStlBytes(const SceneStore& scene,
                            std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes,

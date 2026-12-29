@@ -255,6 +255,89 @@ export async function wasmGeometryBridgeCPU() {
   assert.equal(probe.step, 1);
   assert.equal(probe.live.size, 0);
   check('Primitive bridge preserves authored origins and complete cell plans in one allocation across heap growth');
+  const {data,resolved} = core.paramSolidCage('bolt', bolt, true, true);
+  for (const fill of resolved.fills) Object.freeze(fill);
+  const planOpts = {mode:'cad',cacheParameters:true,captureSubdivKey:true};
+  assert.throws(() => probe.core.compileFastPatchTopology(data,resolved,{...planOpts,bytes:1}), /capacity/);
+  assert.equal(probe.live.size,0);
+  const plan = core.compileFastPatchTopology(data,resolved,planOpts);
+  const rows = Uint32Array.of(9,0,1,2,0,2,3).subarray(1);
+  const pairs = Uint32Array.of(0,1,1,2), refs = Uint32Array.of(4,0xffffffff,2,0x80000000);
+  const wire = core.fastPatchWirePack(rows,pairs,refs);
+  const replay = {lod:plan,jobs:{edges:Uint32Array.of(0),cells:Uint32Array.of(0)}};
+  const calls = [
+    m => m.fastPatchWirePack(rows,pairs,refs),
+    m => m.fastPatchSubdivKey(data,resolved.fills,false,plan),
+    m => m.fastPatchHardEdges(data,resolved.fills,plan.edgeMap,plan.edgeSubdivs,plan.edgeVertOffset,plan.edgeEndpoints,replay),
+    m => m.compileFastPatchTopology(data,resolved,{...planOpts,reuse:replay})
+  ];
+  for(const run of calls) {
+    const expected = run(core);
+    assert.deepEqual(run(loader),expected);
+    Object.assign(probe,{step:0,fail:1,grow:0});
+    assert.throws(()=>run(probe.core),/OOM/);
+    assert.equal(probe.live.size,0);
+    Object.assign(probe,{step:0,fail:0,grow:1});
+    assert.deepEqual(run(probe.core),expected);
+    assert.equal(probe.step,1);
+    assert.equal(probe.live.size,0);
+  }
+  const scratch = ex.frame_wasm_alloc(96);
+  try {
+    const words = new Uint32Array(ex.memory.buffer,scratch+4,rows.length+pairs.length+refs.length);
+    words.set(rows); words.set(pairs,rows.length); words.set(refs,rows.length+pairs.length);
+    probe.step=0;
+    assert.deepEqual(probe.core.fastPatchWirePack(words.subarray(0,6),words.subarray(6,10),words.subarray(10)),wire);
+    const id = Object.keys(data.vertices)[0], xyz = new Float64Array(ex.memory.buffer,scratch+8,3);
+    xyz.set(data.vertices[id]);
+    const borrowed = {...data,vertices:{...data.vertices,[id]:xyz}};
+    probe.step=0;
+    assert.deepEqual(probe.core.compileFastPatchTopology(borrowed,resolved,planOpts),plan);
+  } finally { ex.frame_wasm_free(scratch); }
+  assert.throws(()=>probe.core.fastPatchWirePack({length:0xffffffff},[],[]),/address/);
+  assert.throws(()=>probe.core.fastPatchWirePack(rows,pairs,refs.subarray(1)),/Incomplete/);
+  assert.equal(probe.live.size,0);
+  check('Fast Patch plans, partial keys, hard edges and wire survive growth and allocation faults in one input block');
+  const allowance = 2 ** 21, fits = () => probe.core.organicPatchFits(16,1,4,4,false,allowance,2 ** 33);
+  assert.ok(fits());
+  const held = ex.frame_wasm_alloc(allowance);
+  assert.ok(held);
+  try { assert.equal(fits(),false); } finally { ex.frame_wasm_free(held); }
+  assert.ok(fits());
+  check('Patch admission counts live allocations and recovers after a temporary buffer is released');
+  const disjoint = Float32Array.of(9,25000,0,25001,0,25000,1,35000,0,35000,1,35001,0).subarray(1);
+  const loops = Float64Array.from([9,...disjoint]).subarray(1), sizes = Uint32Array.of(9,3,0,3).subarray(1);
+  const expectedUV = {bounds:{min:[25000,0],max:[35001,1]},uvArea:1,flippedCount:1,outOfUnitRangeCount:6,islandCount:2};
+  for (const m of [core,loader]) {
+    assert.deepEqual(m.uvStats(disjoint,2),expectedUV);
+    assert.deepEqual(m.uvStats(loops,0,sizes),expectedUV);
+    assert.equal(m.uvStats(disjoint,1).islandCount,1);
+    assert.deepEqual(m.uvStats(new Float32Array(),0),m.uvStats(new Float64Array(),0,new Uint32Array(2)));
+    const v = 1e12;
+    assert.equal(m.uvStats(Float64Array.of(v,v,v+1,v,v,v+1),0,Uint32Array.of(3)).uvArea,.5);
+    assert.throws(()=>m.uvStats(disjoint,3),/UV/);
+    assert.throws(()=>m.uvStats(loops,2),/UV/);
+    assert.throws(()=>m.uvStats(loops,0,Uint32Array.of(3,2)),/UV/);
+    assert.throws(()=>m.uvStats(Float32Array.of(NaN,1,2,3,4,5),1),/UV/);
+  }
+  Object.assign(probe,{step:0,fail:1,grow:0});
+  assert.throws(()=>probe.core.uvStats(loops,0,sizes),/OOM/);
+  const uvPtr = ex.frame_wasm_alloc(128);
+  try {
+    const vertices = new Float64Array(ex.memory.buffer,uvPtr+8,loops.length);
+    const counts = new Uint32Array(ex.memory.buffer,uvPtr+108,sizes.length);
+    vertices.set(loops); counts.set(sizes);
+    Object.assign(probe,{step:0,fail:0,grow:1});
+    assert.deepEqual(probe.core.uvStats(vertices,0,counts),expectedUV);
+    assert.equal(probe.step,0);
+    assert.deepEqual(probe.core.uvStats(vertices,0,sizes),expectedUV);
+    assert.equal(probe.step,1);
+    assert.equal(ex.frame_wasm_uv_stats(uvPtr+2,1),0);
+    assert.equal(ex.frame_wasm_uv_stats(uvPtr,0xffffffff),0);
+    assert.equal(ex.frame_wasm_uv_cell_stats(uvPtr,6,uvPtr+1,3),0);
+  } finally { ex.frame_wasm_free(uvPtr); }
+  assert.equal(probe.live.size,0);
+  check('UV statistics retain distant islands, shifted and borrowed views, precise loop areas and allocation failures');
   for (const [kind, params, faces] of [
     ['cube', {'size x': 40, 'size y': 40, 'size z': 40}, 6],
     ['sphere', {diameter: 100}, 8],

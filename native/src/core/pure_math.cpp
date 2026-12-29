@@ -43,11 +43,14 @@ bool evalConstant(std::string_view name, f64& out) {
     return false;
 }
 
-bool evalFunction(std::string_view name, std::span<const f64> args, f64& out) {
+bool evalFunction(std::string_view name, std::span<const f64> args, f64& out, bool formula) {
     const size_t n = args.size();
     auto check1 = [&]() -> bool { return n == 1u; };
     auto check2 = [&]() -> bool { return n == 2u; };
     f64 r = 0.0;
+    if (formula && name != "abs" && name != "sqrt" && name != "sin" && name != "cos" && name != "tan" &&
+        name != "ceil" && name != "floor" && name != "clamp" && name != "lerp" &&
+        !(check2() && (name == "min" || name == "max"))) return false;
     if (name == "abs"   && check1()) r = std::abs(args[0]);
     else if (name == "sqrt"  && check1()) { if (args[0] < 0.0) return false; r = std::sqrt(args[0]); }
     else if (name == "cbrt"  && check1()) r = std::cbrt(args[0]);
@@ -73,7 +76,11 @@ bool evalFunction(std::string_view name, std::span<const f64> args, f64& out) {
     else if (name == "pow"   && check2()) r = std::pow(args[0], args[1]);
     else if (name == "rad"   && check1()) r = args[0] * (kPiD / 180.0);
     else if (name == "deg"   && check1()) r = args[0] * (180.0 / kPiD);
-    else if (name == "clamp" && n == 3u)  r = std::max(args[1], std::min(args[2], args[0]));
+    else if (name == "clamp" && n == 3u) {
+        const bool swap = formula && args[2] < args[1];
+        r = std::max(args[swap ? 2 : 1], std::min(args[swap ? 1 : 2], args[0]));
+    }
+    else if (formula && name == "lerp" && n == 3u) r = args[0] + (args[1] - args[0]) * args[2];
     else if (name == "min"   && n >= 1u) { r = args[0]; for (size_t k = 1; k < n; ++k) r = std::min(r, args[k]); }
     else if (name == "max"   && n >= 1u) { r = args[0]; for (size_t k = 1; k < n; ++k) r = std::max(r, args[k]); }
     else if (name == "hypot") r = safeHypot(args);
@@ -115,11 +122,11 @@ bool expressionText(std::string_view input, std::string& out) {
     return true;
 }
 
-int precedence(char op) {
+int precedence(char op, bool formula) {
     switch (op) {
     case '+': case '-': return 1;
     case '*': case '/': case '%': return 2;
-    case '~': return 3;  // unary minus
+    case '~': return formula ? 5 : 3;  // saved formulas bind unary signs before powers
     case '^': return 4;
     default: return 0;
     }
@@ -127,7 +134,8 @@ int precedence(char op) {
 
 } // namespace
 
-bool parseFiniteExpression(std::string_view input, f64& outValue) {
+bool parseFiniteExpression(std::string_view input, f64& outValue, const FormulaVariables* variables) {
+    const bool formula = variables != nullptr;
     auto digit = [](char c) { return c >= '0' && c <= '9'; };
     auto space = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
     while (!input.empty() && space(input.front())) input.remove_prefix(1);
@@ -140,11 +148,12 @@ bool parseFiniteExpression(std::string_view input, f64& outValue) {
         if (readFiniteDecimal(input.data(), end, value) == end) { outValue = value; return true; }
     }
     std::string text;
-    if (!expressionText(input, text)) return false;
+    if (formula) text.assign(input);
+    else if (!expressionText(input, text)) return false;
     size_t at = 0;
     auto skipSpace = [&] { while (space(text[at])) ++at; };
     skipSpace();
-    if (text[at] == '=') ++at;
+    if (!formula && text[at] == '=') ++at;
 
     // Reduce in input order. Only open parentheses, pending powers and
     // function arguments need storage, regardless of the number of terms.
@@ -153,7 +162,7 @@ bool parseFiniteExpression(std::string_view input, f64& outValue) {
     std::vector<char> ops;
     std::vector<f64> values;
     auto reduce = [&](int level) {
-        while (!ops.empty() && precedence(ops.back()) >= level) {
+        while (!ops.empty() && precedence(ops.back(), formula) >= level) {
             const char op = ops.back();
             ops.pop_back();
             if (op == '~') { values.back() = -values.back(); continue; }
@@ -183,7 +192,7 @@ bool parseFiniteExpression(std::string_view input, f64& outValue) {
             if (c == '-') { ops.push_back('~'); continue; }
             f64 value;
             if (digit(c) || c == '.') {
-                if (digit(c) && (groups.empty() || groups.back().name.empty())) {
+                if (!formula && digit(c) && (groups.empty() || groups.back().name.empty())) {
                     size_t j = at;
                     while (digit(text[j])) ++j;
                     if (text[j] == ',' && digit(text[j + 1])) text[j] = '.';
@@ -194,14 +203,18 @@ bool parseFiniteExpression(std::string_view input, f64& outValue) {
             } else {
                 std::string_view name;
                 if (c != '(') {
-                    auto letter = [](char x) { return (x >= 'a' && x <= 'z') || x == '_'; };
+                    auto letter = [&](char x) { return (x >= 'a' && x <= 'z') || (formula && x >= 'A' && x <= 'Z') || x == '_'; };
                     if (!letter(c)) return false;
                     const size_t start = at - 1;
-                    while (letter(text[at]) || digit(text[at])) ++at;
+                    while (letter(text[at]) || digit(text[at]) || (formula && text[at] == '.')) ++at;
                     name = std::string_view(text).substr(start, at - start);
                     skipSpace();
                     if (text[at] != '(') {
-                        if (!evalConstant(name, value)) return false;
+                        if (variables) {
+                            const auto it = variables->find(std::string(name));
+                            if (it == variables->end() || !std::isfinite(it->second)) return false;
+                            value = it->second;
+                        } else if (!evalConstant(name, value)) return false;
                         values.push_back(value);
                         operand = false;
                         continue;
@@ -214,7 +227,7 @@ bool parseFiniteExpression(std::string_view input, f64& outValue) {
                     ops.push_back('(');
                     continue;
                 }
-                if (!evalFunction(name, {}, value)) return false;
+                if (!evalFunction(name, {}, value, formula)) return false;
                 ++at;
             }
             values.push_back(value);
@@ -229,16 +242,17 @@ bool parseFiniteExpression(std::string_view input, f64& outValue) {
             }
             if (!name.empty()) {
                 f64 result;
-                if (!evalFunction(name, std::span<const f64>(values).subspan(first), result)) return false;
+                if (!evalFunction(name, std::span<const f64>(values).subspan(first), result, formula)) return false;
                 values.resize(first);
                 values.push_back(result);
             }
             groups.pop_back();
             ops.pop_back();
         } else {
-            if (c == '*' && text[at] == '*') { c = '^'; ++at; }
-            const int level = precedence(c);
-            if (!level || c == '~' || (c != '^' && !reduce(level))) return false;
+            if (formula && c == '%') return false;
+            if (!formula && c == '*' && text[at] == '*') { c = '^'; ++at; }
+            const int level = precedence(c, formula);
+            if (!level || c == '~' || !reduce(level + (c == '^'))) return false;
             ops.push_back(c);
             operand = true;
         }

@@ -221,6 +221,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_profile_paths_v1
     _frame_wasm_selection_roots_v1
     _frame_wasm_browser_rows_v1
+    _frame_wasm_stock_layout_v1
     _frame_wasm_properties_v1
     _frame_wasm_visibility_v1
     _frame_wasm_reveal_row_v1
@@ -293,6 +294,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_uv_transform
     _frame_wasm_uv_cell_stats
     _frame_wasm_material_profiles
+    _frame_wasm_glb_plans
+    _frame_wasm_glb_pixels
     _frame_wasm_material_texture
     _frame_wasm_material_aliases
     _frame_wasm_patch_mask
@@ -302,6 +305,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_parse_vtk
     _frame_wasm_parse_obj
     _frame_wasm_parse_stl
+    _frame_wasm_write_stl
     _frame_wasm_parsed_mesh_header
     _frame_wasm_parsed_mesh_free
     _frame_wasm_spline_is_straight

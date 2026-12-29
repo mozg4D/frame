@@ -371,6 +371,7 @@ static uint32_t decodeGltf(const uint8_t* dataPtr, uint32_t byteLen,
     io::GltfDecodeOptions opts{};
     opts.units = (units > 0.0) ? units : 1000.0;
     opts.allowSkeletonOnly = (allowSkeletonOnly != 0u);
+    opts.borrowInputImages = true;
     opts.strictExtensions = false;
     opts.strictValidation = false;
     const bool ok = doc ? doc->decode(externals, parsed, &err, opts)
@@ -390,8 +391,9 @@ static uint32_t decodeGltf(const uint8_t* dataPtr, uint32_t byteLen,
     for (const auto& img : parsed.images) {
         w.writeU8(img.valid ? 1u : 0u);
         if (img.valid) {
-            w.writeU32(static_cast<uint32_t>(img.bytes.size()));
-            w.writeRaw(img.bytes.data(), img.bytes.size());
+            const auto bytes = img.payload();
+            w.writeU32(static_cast<uint32_t>(bytes.size()));
+            w.writeRaw(bytes.data(), bytes.size());
         }
     }
 
@@ -409,6 +411,7 @@ static uint32_t decodeGltf(const uint8_t* dataPtr, uint32_t byteLen,
         w.writeF64(m.bump);
         w.writeF64(m.aoStrength);
         w.writeF64(m.alphaCutoff);
+        w.writeF64(m.ior);
         w.writeU8(m.alphaMode);
         w.writeI32(m.normalImage);
         w.writeI32(m.aoImage);

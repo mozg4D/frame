@@ -3179,8 +3179,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::string objTxt;
                 ok = io::exportSceneToObjText(*exportScene, ms, objTxt, nullptr, "", 1000.0);
                 bytes.assign(objTxt.begin(), objTxt.end());
-            } else if (fmt == "glb")       ok = io::exportSceneToGlbBytes(*exportScene, ms, bytes);
-            else if (fmt == "gltf")        ok = io::exportSceneToGltfJsonBytes(*exportScene, ms, bytes);
+            } else if (fmt == "glb")       ok = io::exportSceneToGlbBytes(*exportScene, ms, bytes, {state->viewport.decodeImage, state->viewport.textureHasAlpha}, &hashErr);
+            else if (fmt == "gltf")        ok = io::exportSceneToGltfJsonBytes(*exportScene, ms, bytes, {state->viewport.decodeImage, state->viewport.textureHasAlpha}, &hashErr);
             else if (fmt == "ply")         ok = io::exportSceneToPlyBytes(*exportScene, ms, bytes, true, 1000.0);
             else if (fmt == "vtk")         ok = io::exportSceneToVtkBytes(*exportScene, ms, bytes, 1000.0);
             else if (fmt == "3mf")         ok = io::exportSceneTo3mfBytes(*exportScene, ms, bytes, 1000.0);

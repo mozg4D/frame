@@ -1314,6 +1314,19 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_browser_rows_v1(editor::BrowserNode* nodes
     return editor::projectBrowser({nodes, count}, {reinterpret_cast<editor::BrowserRow*>(nodes + count), count});
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_stock_layout_v1(editor::BrowserNode* nodes, u32 count, u32 roots) {
+    static_assert(sizeof(editor::BrowserNode) == 20 && sizeof(editor::StockRow) == 24 && sizeof(editor::BrowserRow) == 12);
+    const u32 size = roots == kInvalidU32 ? 0 : roots;
+    const u64 bytes = u64(count) * 56 + u64(size) * 4;
+    if (!bytes) return 0;
+    if (!nodes || bytes > UINT32_MAX || reinterpret_cast<uintptr_t>(nodes) % alignof(u32) ||
+        !validInputBytes(nodes, static_cast<u32>(bytes))) return kInvalidU32;
+    auto* stock = reinterpret_cast<editor::StockRow*>(nodes + count);
+    auto* out = reinterpret_cast<editor::BrowserRow*>(stock + count);
+    return editor::projectStock({nodes, count}, {stock, count}, {out, count},
+        {reinterpret_cast<u32*>(out + count), size}, roots == kInvalidU32);
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_parts_v1(clearance::PartRow* rows, u32 count) {
     static_assert(sizeof(clearance::PartRow) == 16);
     return count && rows && count <= UINT32_MAX / sizeof(*rows) &&

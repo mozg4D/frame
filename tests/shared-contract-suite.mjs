@@ -133,6 +133,29 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await history('redo');await roundtrip();await verify(259);
   });
 
+  add('stock/layout','primitives',async()=>{
+    const cmds=[],ref=id=>({$ref:id+'.hash'});
+    const addNode=(as,type,args={})=>cmds.push({name:'scene.create',as,args:{name:as,type,...args}});
+    for(let i=0;i<21;i++)addNode('group'+i,'group',i?{parent:ref('group'+(i-1))}:{});
+    addNode('sheet','square',{parent:ref('group20'),params:{'side 1':500,'side 2':500}});
+    addNode('part','square',{parent:ref('sheet'),params:{'side 1':50,'side 2':50}});
+    for(let i=0;i<21;i++)addNode('copy'+i,'instance',{params:{object:ref(i?'copy'+(i-1):'part')}});
+    const batch=await call('api.batch',{commands:cmds});
+    check('assembled a nested stock layout',batch.ok&&batch.completed===cmds.length,batch.failedIndex);
+    const id=as=>batch.results[cmds.findIndex(c=>c.as===as)].result.hash;
+    const roots={sheets:[id('group0'),id('group2'),id('sheet')]};
+    for(const args of [roots,{}]){
+      const r=await call('stock.audit',args),part=r.sheets[0]?.contours[0];
+      check('one deep sheet with all consumer IDs',r.summary.sheetCount===1&&part?.consumerCount===21&&
+        new Set(part.consumerIds).size===21&&part.consumerIds.includes(id('copy20')),r.summary);
+    }
+    await call('scene.update',{id:id('copy20'),enabled:false});
+    const report=()=>call('stock.audit',roots).then(r=>r.sheets[0].contours[0].consumerCount);
+    check('disabled Instance releases one use',await report()===20);
+    await history('undo');check('Undo restores use',await report()===21);
+    await roundtrip();check('round-trip retains all uses',await report()===21);
+  });
+
   add('cad/expanded-distances','primitives',async()=>{
     const radius=1000000001, span=radius*5;
     const section={width:1000001,backingOffset:1000002,tipOffset:1000003};
@@ -1509,15 +1532,19 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       if(mask?.type===0)return mask.data;
     }
   }
+  const materialGlb=async()=>{
+    const {base64}=await call('scene.export',{format:'glb',includeData:true}),raw=decode64(base64);
+    const size=new DataView(raw.buffer).getUint32(12,true);
+    return {base64,raw,doc:JSON.parse(new TextDecoder().decode(raw.subarray(20,20+size)))};
+  };
   const materialIndices=async(label,expected)=>{
-    const raw=decode64((await call('scene.export',{format:'glb',includeData:true})).base64);
-    const size=new DataView(raw.buffer).getUint32(12,true),doc=JSON.parse(new TextDecoder().decode(raw.subarray(20,20+size)));
-    const counts={};
+    const {doc}=await materialGlb(),counts={};
     for(const node of doc.nodes)if(node.mesh!==undefined)for(const part of doc.meshes[node.mesh].primitives){
-      const name=doc.materials[part.material]?.name||'Default';
+      const name=doc.materials?.[part.material]?.name;
       counts[name]=(counts[name]||0)+doc.accessors[part.indices].count;
     }
-    check(label,Object.keys(counts).length===Object.keys(expected).length&&Object.keys(expected).every(k=>counts[k]===expected[k]),counts);
+    check(label,doc.materials?.length===Object.keys(expected).length&&Object.keys(counts).length===Object.keys(expected).length&&
+      Object.keys(expected).every(k=>counts[k]===expected[k]),{counts,materials:doc.materials?.map(m=>m.name)});
   };
   add('materials/mask-visible-cut','materials',async()=>{
     await call('view.set',{index:2,single:true,mode:'object',shading:'solid-isoparms'});
@@ -1612,6 +1639,55 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await roundtrip();
     const saved=await texture('normal',{remove:true});
     check('HASH retains all packed and independent bindings',saved.assets.every((v,i)=>v===uv.assets[i]),saved);
+  });
+  add('materials/texture-glb','materials',async()=>{
+    const id=await mesh({vertices:[0,0,0,50,0,0,0,50,0],indices:[0,1,2]},'UV triangle');
+    const alpha='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMITKyvBwAD6QGxaW35NgAAAABJRU5ErkJggg==',
+      opaque='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMITKz/DwAEaQIxHJxhNgAAAABJRU5ErkJggg==';
+    const {uid:unused}=await call('material.create',{name:'Unused',params:{h:135,s:72,l:35}});
+    const spare=await call('material.texture',{material:unused,slot:'roughness',base64:opaque,channel:'b'});
+    const fallback=(await materialGlb()).doc,neutral=fallback.materials?.[fallback.meshes[0].primitives[0].material],
+      neutralPbr=neutral?.pbrMetallicRoughness;
+    check('Unassigned mesh uses Frame Default and skips unrelated shelf images',neutral?.name==='Default'&&
+      !fallback.images?.length&&fallback.materials.length===1&&neutralPbr.metallicFactor===0&&neutralPbr.roughnessFactor===.5&&
+      neutralPbr.baseColorFactor.slice(0,3).every(v=>Math.abs(v-.5**2.2)<1e-6),neutral);
+    const {uid:material}=await call('material.create',{name:'Grain',params:{metal:55,rough:81,ior:1.7}});
+    await call('material.assign',{id,material});
+    await call('uv.set',{id,triangles:[0,0,1,0,0,1]});
+    const texture=(slot,input)=>call('material.texture',{material,slot,...input}),
+      orm=(await texture('roughness',{asset:spare.assets[4],packed:true})).assets[4],
+      color=(await texture('baseColor',{base64:alpha})).assets[0];
+    await texture('opacity',{asset:color,channel:'a'});
+    const {base64,raw,doc}=await materialGlb(),m=doc.materials.find(x=>x.name==='Grain'),p=m.pbrMetallicRoughness;
+    const direct=(ref,base64)=>{
+      const image=doc.images[doc.textures[ref.index].source],view=doc.bufferViews[image.bufferView],
+        start=new DataView(raw.buffer).getUint32(12,true)+28+(view.byteOffset||0),data=decode64(base64);
+      return data.length===view.byteLength&&data.every((v,i)=>v===raw[start+i]);
+    };
+    check('GLB keeps packed ORM bytes and shares one texture with AO',doc.materials.length===1&&!!p.metallicRoughnessTexture&&
+      p.metallicRoughnessTexture.index===m.occlusionTexture?.index&&direct(p.metallicRoughnessTexture,opaque),m);
+    check('GLB keeps linked alpha and IOR',m.alphaMode==='BLEND'&&direct(p.baseColorTexture,alpha)&&
+      doc.extensionsUsed?.includes('KHR_materials_ior')&&Math.abs(m.extensions.KHR_materials_ior.ior-1.7)<1e-6,m);
+    await texture('opacity',{remove:true});
+    const solid=await materialGlb();
+    check('Removing linked alpha exports OPAQUE',solid.doc.materials.find(x=>x.name==='Grain').alphaMode==='OPAQUE');
+    await texture('metalness',{asset:color,channel:'r'});
+    await texture('opacity',{asset:orm,channel:'luminance'});
+    if(nativeExtensions&&!managedPrograms){
+      const error=await rejected('scene.export',{format:'glb',includeData:true});
+      check('CPU export reports a missing decoder',/decoder/i.test(error.message));
+    }else{
+      const packed=(await materialGlb()).doc.materials.find(x=>x.name==='Grain');
+      check('GLB combines independent channels without overwriting the AO image',packed.alphaMode==='BLEND'&&
+        !!packed.pbrMetallicRoughness.metallicRoughnessTexture&&packed.pbrMetallicRoughness.metallicRoughnessTexture.index!==packed.occlusionTexture?.index,packed);
+    }
+    for(const [mode,bytes]of [['OPAQUE',solid.base64],['BLEND',base64]]){
+      await call('scene.open',{name:'Grain.glb',base64:bytes});
+      const mat=(await inspect()).materials.find(x=>x.name==='Grain');
+      const {assets}=await call('material.texture',{material:mat.uid,slot:'normal',remove:true});
+      check(mode+' reopens with the same IOR, alpha binding and ORM slots',Math.abs(mat.ior-1.7)<1e-6&&!!assets[0]&&
+        assets[1]===(mode==='BLEND'?assets[0]:null)&&!!assets[3]&&[4,5,7].every(i=>assets[i]===assets[3]),{assets,ior:mat.ior});
+    }
   });
   add('materials/shared-instance','materials',async()=>{
     const source=await mesh(),make=async(name,h,rough=46)=>(await call('material.create',{name,params:{h,s:84,l:51,bump:35,rough}})).uid;

@@ -39,7 +39,7 @@ function historyRuntime(html,data,initialKeys=null){
       clear(removed){edit.selection.clear();if(removed){edits.clear();edit=null;}}
     };`)(initialKeys,hash=>c.nodes.find(n=>n.nativeHash===hash));
  }
- vm.createContext(c);vm.runInContext(section(html,'function snapshot(){','function descendants(')+';globalThis.testHistory={commit,undo:()=>frameUndoUI(true),redo:()=>frameUndoUI(false),data:()=>nodes[0].splineData,stacks:()=>[undoStack.length,redoStack.length]};',c);
+ vm.createContext(c);vm.runInContext(extractFunction(html,'setMaterialRows')+'\n'+section(html,'function snapshot(){','function descendants(')+';globalThis.testHistory={commit,undo:()=>frameUndoUI(true),redo:()=>frameUndoUI(false),data:()=>nodes[0].splineData,stacks:()=>[undoStack.length,redoStack.length]};',c);
  return Object.assign(c.testHistory,{spline:c.window.FrameSpline});
 }
 function splitFixture(K,curved=true){

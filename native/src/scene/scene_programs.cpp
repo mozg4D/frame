@@ -8,129 +8,6 @@ using namespace store_detail;
 
 namespace {
 
-struct FormulaParser {
-    std::string_view src;
-    size_t           pos = 0;
-    const std::unordered_map<std::string, f64>& vars;
-    bool             ok  = true;
-
-    void skipWs() {
-        while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
-    }
-    bool match(char c) {
-        skipWs();
-        if (pos < src.size() && src[pos] == c) { ++pos; return true; }
-        return false;
-    }
-    f64 parseExpr(int depth = 0) {
-        if (depth > 32) { ok = false; return 0.0; }
-        f64 v = parseTerm(depth + 1);
-        while (ok) {
-            if (match('+'))      v += parseTerm(depth + 1);
-            else if (match('-')) v -= parseTerm(depth + 1);
-            else break;
-        }
-        return v;
-    }
-    f64 parseTerm(int depth) {
-        if (depth > 32) { ok = false; return 0.0; }
-        f64 v = parsePow(depth + 1);
-        while (ok) {
-            if (match('*')) v *= parsePow(depth + 1);
-            else if (match('/')) {
-                const f64 d = parsePow(depth + 1);
-                if (std::abs(d) < 1e-15) { ok = false; return 0.0; }
-                v /= d;
-            } else break;
-        }
-        return v;
-    }
-    f64 parsePow(int depth) {
-        if (depth > 32) { ok = false; return 0.0; }
-        f64 v = parseUnary(depth + 1);
-        if (ok && match('^')) {
-            const f64 e = parsePow(depth + 1);
-            v = std::pow(v, e);
-        }
-        return v;
-    }
-    f64 parseUnary(int depth) {
-        if (depth > 32) { ok = false; return 0.0; }
-        if (match('+')) return parseUnary(depth + 1);
-        if (match('-')) return -parseUnary(depth + 1);
-        return parsePrimary(depth + 1);
-    }
-    f64 parsePrimary(int depth) {
-        if (depth > 32) { ok = false; return 0.0; }
-        skipWs();
-        if (pos >= src.size()) { ok = false; return 0.0; }
-        if (match('(')) {
-            const f64 v = parseExpr(depth + 1);
-            if (!match(')')) ok = false;
-            return v;
-        }
-        if (std::isdigit(static_cast<unsigned char>(src[pos])) || src[pos] == '.') {
-            const size_t st = pos;
-            while (pos < src.size() && (std::isdigit(static_cast<unsigned char>(src[pos])) || src[pos] == '.')) ++pos;
-            if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E')) {
-                ++pos;
-                if (pos < src.size() && (src[pos] == '+' || src[pos] == '-')) ++pos;
-                while (pos < src.size() && std::isdigit(static_cast<unsigned char>(src[pos]))) ++pos;
-            }
-            const std::string tok(src.substr(st, pos - st));
-            char* ep = nullptr;
-            const f64 v = std::strtod(tok.c_str(), &ep);
-            if (!ep || ep == tok.c_str() || !std::isfinite(v)) { ok = false; return 0.0; }
-            return v;
-        }
-        if (std::isalpha(static_cast<unsigned char>(src[pos])) || src[pos] == '_') {
-            const size_t st = pos;
-            while (pos < src.size() && (std::isalnum(static_cast<unsigned char>(src[pos])) || src[pos] == '_' || src[pos] == '.')) ++pos;
-            const std::string ident(src.substr(st, pos - st));
-            if (match('(')) {
-                std::vector<f64> args;
-                if (!match(')')) {
-                    for (;;) {
-                        args.push_back(parseExpr(depth + 1));
-                        if (!ok) return 0.0;
-                        if (match(',')) continue;
-                        if (match(')')) break;
-                        ok = false;
-                        return 0.0;
-                    }
-                }
-                if (ident == "sin"   && args.size() == 1) return std::sin(args[0]);
-                if (ident == "cos"   && args.size() == 1) return std::cos(args[0]);
-                if (ident == "tan"   && args.size() == 1) return std::tan(args[0]);
-                if (ident == "abs"   && args.size() == 1) return std::abs(args[0]);
-                if (ident == "sqrt"  && args.size() == 1 && args[0] >= 0.0) return std::sqrt(args[0]);
-                if (ident == "floor" && args.size() == 1) return std::floor(args[0]);
-                if (ident == "ceil"  && args.size() == 1) return std::ceil(args[0]);
-                if (ident == "min"   && args.size() == 2) return std::min(args[0], args[1]);
-                if (ident == "max"   && args.size() == 2) return std::max(args[0], args[1]);
-                if (ident == "clamp" && args.size() == 3) return std::clamp(args[0], std::min(args[1], args[2]), std::max(args[1], args[2]));
-                if (ident == "lerp"  && args.size() == 3) return args[0] + (args[1] - args[0]) * args[2];
-                ok = false;
-                return 0.0;
-            }
-            if (auto it = vars.find(ident); it != vars.end()) return it->second;
-            ok = false;
-            return 0.0;
-        }
-        ok = false;
-        return 0.0;
-    }
-};
-
-bool evalSceneControlFormula(std::string_view expr, const std::unordered_map<std::string, f64>& vars, f64& outVal) {
-    FormulaParser p{expr, 0, vars, true};
-    const f64 v = p.parseExpr(0);
-    p.skipWs();
-    if (!p.ok || p.pos != expr.size() || !std::isfinite(v)) return false;
-    outVal = v;
-    return true;
-}
-
 struct ProgramChangeLog {
     std::unordered_map<Guid128, std::pair<SceneFrame, SceneFrame>, Guid128Hash> transforms;
     std::unordered_map<u32, std::pair<MaterialRecord, MaterialRecord>> materials;
@@ -489,7 +366,7 @@ bool SceneStore::applySceneControlWidget(const SceneControlWidget& w) {
 
 static u32 evaluateSceneControlProgramImpl(SceneStore& self, const SceneControlProgram& prog, ProgramChangeLog* log) {
     if (!prog.enabled) return 0u;
-    std::unordered_map<std::string, f64> vars;
+    FormulaVariables vars;
     vars["pi"]    = kPiD;
     vars["frame"] = self.animation().timeline().currentFrame;
     for (const auto& f : self.fields().list(Guid128{})) {
@@ -504,14 +381,14 @@ static u32 evaluateSceneControlProgramImpl(SceneStore& self, const SceneControlP
             f64 evalV = wv;
             if (!w.formula.empty()) {
                 f64 tmp = 0.0;
-                if (evalSceneControlFormula(w.formula, vars, tmp)) evalV = tmp;
+                if (parseFiniteExpression(w.formula, tmp, &vars)) evalV = tmp;
             }
             if (applySceneControlPropertyImpl(self, w.targetEntity, w.propertyPath, evalV, evalV > 0.5, log)) ++applied;
         }
     }
     for (const auto& fm : prog.formulas) {
         f64 res = 0.0;
-        if (evalSceneControlFormula(fm.expression, vars, res)) {
+        if (parseFiniteExpression(fm.expression, res, &vars)) {
             if (applySceneControlPropertyImpl(self, fm.targetEntity, fm.propertyPath, res, res > 0.5, log)) ++applied;
         }
     }

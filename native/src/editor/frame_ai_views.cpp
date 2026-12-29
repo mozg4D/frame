@@ -2,6 +2,7 @@
 #include "frame_ai_internal.hpp"
 #include "core/text_encoding.hpp"
 #include "editor/inspection.hpp"
+#include "editor/selection.hpp"
 #include "geometry/belt_routing.hpp"
 #include "geometry/clearance_kernel.hpp"
 #include "geometry/stock_audit.hpp"
@@ -922,14 +923,6 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const bool checkEdge = CommandBus::getArg<bool>(args, "checkSheetEdge")
                 ? *CommandBus::getArg<bool>(args, "checkSheetEdge") : false;
 
-            auto isSplineEntity = [&](EntityId e) -> bool {
-                if (!e.isValid() || !scene.isAlive(e)) return false;
-                const EntityKind k = scene.kinds()[scene.toDense(e)];
-                return k == EntityKind::Spline || k == EntityKind::ParamSpline;
-            };
-            auto isGeneratorKind = [](EntityKind k) -> bool {
-                return k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep || k == EntityKind::SplinePatch;
-            };
             auto resolveCageMm = [&](EntityId e, SplineCageData& outCage, f64& outScale) -> bool {
                 if (const auto* sd = scene.splineData(e); sd && !sd->cage.vertices.empty() && !sd->cage.segments.empty()) {
                     outCage = sd->cage;
@@ -947,56 +940,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 }
                 return false;
             };
-            // Build reverse consumer map: contourGuid -> list of assembled consumer GUID hex strings
-            std::unordered_map<Guid128, std::vector<std::string>, Guid128Hash> consumerMap;
-            auto recordConsumer = [&](Guid128 targetGuid, const std::string& consumerHex) {
-                auto& list = consumerMap[targetGuid];
-                if (std::find(list.begin(), list.end(), consumerHex) == list.end()) list.push_back(consumerHex);
-            };
-            for (u32 i = 0; i < scene.count(); ++i) {
-                const EntityId eid = scene.entityIds()[i];
-                if (!scene.isSlotEnabledEffective(i)) continue;
-                const EntityKind k = scene.kinds()[i];
-                if (k == EntityKind::Instance) {
-                    if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) {
-                        // Chase Instance -> Instance chains
-                        Guid128 target = ip->sourceGuid;
-                        for (u32 hop = 0; hop < scene.count(); ++hop) {
-                            const EntityId te = scene.findByGuid(target);
-                            if (!te.isValid() || !scene.isAlive(te)) break;
-                            if (scene.kinds()[scene.toDense(te)] != EntityKind::Instance) break;
-                            const auto* nip = scene.instanceParams(te);
-                            if (!nip || !nip->sourceGuid.isValid()) break;
-                            target = nip->sourceGuid;
-                        }
-                        const EntityId parent = scene.parentOf(eid);
-                        EntityId consumer = eid;
-                        if (parent.isValid() && scene.isAlive(parent) && isGeneratorKind(scene.kinds()[scene.toDense(parent)])) {
-                            consumer = parent;
-                        }
-                        recordConsumer(target, scene.guids()[scene.toDense(consumer)].toHex());
-                    }
-                } else if (isGeneratorKind(k)) {
-                    for (EntityId ch : scene.childrenOf(eid)) {
-                        if (isSplineEntity(ch)) {
-                            recordConsumer(scene.guids()[scene.toDense(ch)], scene.guids()[i].toHex());
-                        }
-                    }
-                }
-            }
-
-            // Resolve requested sheet entities (expanding Group containers into child sheet splines)
-            std::vector<EntityId> sheetEntities;
-            std::unordered_set<u32> seenSheets;
-            const auto addSheetCandidate = [&](EntityId root) {
-                scene.visitSubtree(root, [&](EntityId e, u32 sl) {
-                    if (!seenSheets.insert(e.raw).second) return false;
-                    if (scene.kinds()[sl] == EntityKind::Group) return true;
-                    if (isSplineEntity(e)) sheetEntities.push_back(e);
-                    return false;
-                });
-            };
-
+            std::vector<u32> roots;
+            bool discover = true;
+            const auto addSheetCandidate = [&](EntityId root) { roots.push_back(scene.toDense(root)); };
             auto resolveEntityTok = [&](std::string_view tok) -> EntityId {
                 if (tok.empty()) return EntityId::invalid();
                 if (tok.size() == 32u) {
@@ -1012,6 +958,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             };
 
             if (auto it = args.find("sheets"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
+                discover = false;
                 if (const auto* eid = std::get_if<EntityId>(&it->second)) {
                     addSheetCandidate(*eid);
                 } else if (const auto* list = std::get_if<std::vector<EntityId>>(&it->second)) {
@@ -1033,26 +980,39 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         addSheetCandidate(e);
                     }
                 }
-            } else {
-                // Auto-discover all stock sheets: any spline with >= 1 direct child spline
-                for (u32 i = 0; i < scene.count(); ++i) {
-                    const EntityId e = scene.entityIds()[i];
-                    if (!isSplineEntity(e)) continue;
-                    bool hasSplineChild = false;
-                    for (EntityId ch : scene.childrenOf(e)) {
-                        if (isSplineEntity(ch)) { hasSplineChild = true; break; }
-                    }
-                    if (hasSplineChild && seenSheets.insert(e.raw).second) sheetEntities.push_back(e);
-                }
             }
-
+            using S = StockRow;
+            std::vector<BrowserNode> tree(scene.count());
+            std::vector<BrowserRow> sheets(scene.count());
+            std::vector<S> stock(scene.count());
+            for (u32 i = 0; i < scene.count(); ++i) {
+                const auto id = scene.entityIds()[i];
+                tree[i] = {scene.parentSlots()[i], scene.siblingOrderOf(id), 0};
+                auto& row = stock[i];
+                switch (scene.kinds()[i]) {
+                    case EntityKind::Group: row.flags = S::Group; break;
+                    case EntityKind::Spline: case EntityKind::ParamSpline: row.flags = S::Profile; break;
+                    case EntityKind::Extrude: case EntityKind::Lathe: case EntityKind::Sweep:
+                    case EntityKind::SplinePatch: row.flags = S::Generator; break;
+                    case EntityKind::Instance:
+                        row.flags = S::Instance;
+                        if (auto* p = scene.instanceParams(id); p && p->sourceGuid.isValid())
+                            row.source = scene.toDense(scene.findByGuid(p->sourceGuid));
+                        break;
+                    default: break;
+                }
+                if (!(scene.flags()[i] & kEntityEnabled)) row.flags |= S::Disabled;
+            }
+            const auto count = projectStock(tree, stock, sheets, roots, discover);
+            if (count == kInvalidU32) return {false, "Invalid stock hierarchy", {}, "INVALID_ARGUMENT"};
             std::vector<stock_audit::StockSheetReport> reports;
-            reports.reserve(sheetEntities.size());
+            reports.reserve(count);
             f64 sumSheetArea = 0.0, sumInstalled = 0.0, sumSpare = 0.0;
             u32 sumInstalledCnt = 0u, sumSpareCnt = 0u, sumViolations = 0u;
 
-            for (EntityId sheetId : sheetEntities) {
-                const u32 ssl = scene.toDense(sheetId);
+            for (u32 i = 0; i < count; ++i) {
+                const u32 ssl = sheets[i].denseSlot;
+                const EntityId sheetId = scene.entityIds()[ssl];
                 stock_audit::StockSheetInput sinp{};
                 sinp.id = scene.guids()[ssl].toHex();
                 sinp.name = scene.names()[ssl];
@@ -1066,9 +1026,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 sinp.worldMatrix.m[14] *= 1000.0;
                 if (!resolveCageMm(sheetId, sinp.sheetCage, sinp.coordScale)) continue;
 
-                for (EntityId ch : scene.childrenOf(sheetId)) {
-                    if (!isSplineEntity(ch)) continue;
-                    const u32 csl = scene.toDense(ch);
+                for (u32 csl = tree[ssl].first; csl != kInvalidU32; csl = tree[csl].next) {
+                    if (!(stock[csl].flags & S::Profile)) continue;
+                    const auto ch = scene.entityIds()[csl];
                     stock_audit::StockContourInput cinp{};
                     cinp.id = scene.guids()[csl].toHex();
                     cinp.name = scene.names()[csl];
@@ -1077,10 +1037,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     cinp.worldMatrix.m[13] *= 1000.0;
                     cinp.worldMatrix.m[14] *= 1000.0;
                     if (!resolveCageMm(ch, cinp.cage, cinp.coordScale)) continue;
-                    if (auto cit = consumerMap.find(scene.guids()[csl]); cit != consumerMap.end()) {
-                        cinp.consumerIds = cit->second;
-                        cinp.consumerCount = static_cast<u32>(cit->second.size());
-                    }
+                    for (u32 k = stock[csl].firstUse; k != kInvalidU32; k = stock[k].nextUse)
+                        cinp.consumerIds.push_back(scene.guids()[stock[k].consumer].toHex());
+                    cinp.consumerCount = static_cast<u32>(cinp.consumerIds.size());
                     sinp.contours.push_back(std::move(cinp));
                 }
 

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -510,6 +510,27 @@ class InventoryTests(unittest.TestCase):
             for name in required:
                 with self.assertRaises(ValueError):
                     require_radiance_links(*args[:i], required - {name}, *args[i+1:])
+
+    def test_mesh_record_links(self):
+        pc = {'frame::io::writeStlTriangles', 'frame::uv_tools::measureUv'}
+        abi = {'frame_wasm_write_stl', 'frame_wasm_uv_cell_stats', 'frame_wasm_uv_stats'}
+        args = [pc, {'mesh_io.cpp', 'uv_tools.cpp', 'frame_ai_animation.cpp', 'frame_ai_tools.cpp'}, abi, abi, abi]
+        self.assertEqual(set(require_mesh_record_links(*args)['wasmExports']), abi)
+        for i, required in enumerate(args):
+            for name in required:
+                with self.assertRaises(ValueError):
+                    require_mesh_record_links(*args[:i], required - {name}, *args[i+1:])
+
+    def test_stock_links(self):
+        pc = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet'}
+        web = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance'}
+        abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit'}
+        args = [pc, web, {'ungroup.cpp', 'stock_audit.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
+        self.assertEqual(set(require_stock_links(*args)['wasmExports']), abi)
+        for i, required in enumerate(args):
+            for name in required:
+                with self.assertRaises(ValueError):
+                    require_stock_links(*args[:i], required - {name}, *args[i+1:])
 
     def test_clearance_links(self):
         shared = {'frame::clearance::' + name for name in

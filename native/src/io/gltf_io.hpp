@@ -8,6 +8,7 @@
 #include "scene/scene_store.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -51,13 +52,18 @@ bool loadGlbFile(const std::filesystem::path& path,
                  bool merge = false,
                  std::string* outError = nullptr);
 
+struct GltfImageSource {
+    std::function<bool(const TextureAssetRecord&, std::vector<u8>&, u32&, u32&)> decode;
+    std::function<bool(const Guid128&)> hasAlpha;
+};
+
 bool exportSceneToGlbBytes(const SceneStore& scene,
                            std::span<const CanonicalMesh> meshes,
-                           std::vector<u8>& outBytes);
+                           std::vector<u8>& outBytes, const GltfImageSource& source = {}, std::string* error = nullptr);
 
 bool saveGlbFile(const std::filesystem::path& path,
                  const SceneStore& scene,
                  std::span<const CanonicalMesh> meshes,
-                 std::string* outError = nullptr);
+                 std::string* outError = nullptr, const GltfImageSource& source = {});
 
 } // namespace frame::io

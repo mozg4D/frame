@@ -86,13 +86,17 @@ static reply::Value uvTextureInfo(const SceneStore& scene, EntityId id) {
         {"tier", nullptr}, {"atlasWidth", 0}, {"atlasHeight", 0}, {"hasAlpha", nullptr}});
 }
 
-static void patchStats(reply::Value& out, const PatchUvTable* table, const std::vector<UvCell>& cells) {
+static bool measurePatch(uv_tools::LoopStats& stats, const PatchUvTable* table, const std::vector<UvCell>& cells) {
+    if (!table) return true;
     std::vector<std::span<const Vec2d>> loops;
-    if (table) {
-        loops.reserve(cells.size());
-        for (size_t i = 0; i < cells.size(); ++i) loops.push_back(table->loop(i, cells[i].key));
-    }
-    const auto s = table ? uv_tools::measureUv(loops) : uv_tools::LoopStats{};
+    ExpansionBudget heap{ExpansionBudget::available()};
+    if (cells.size() > loops.max_size() || !heap.take(cells.size() * sizeof(loops.front()))) return false;
+    loops.reserve(cells.size());
+    for (size_t i = 0; i < cells.size(); ++i) loops.push_back(table->loop(i, cells[i].key));
+    return uv_tools::measureUv(stats, {}, loops, heap.remaining);
+}
+
+static void patchStats(reply::Value& out, const uv_tools::LoopStats& s) {
     reply::field(out, "bounds", reply::record({{"min", reply::numbers(s.min.x, s.min.y)}, {"max", reply::numbers(s.max.x, s.max.y)}}));
     reply::field(out, "uvArea", s.area);
     reply::field(out, "flippedCount", s.flipped);
@@ -130,7 +134,9 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
             {"hasUV", table != nullptr}, {"tagUid", nullptr}, {"cellCount", cells.size()}, {"texture", uvTextureInfo(scene, id)}}, id);
         auto& root = result.value->root;
         if (table && table->uid.isValid()) reply::assign(*root.findKeyMut("tagUid"), table->uid.toHex());
-        patchStats(root, table, cells);
+        uv_tools::LoopStats stats;
+        if (!measurePatch(stats, table, cells)) return {false, "Invalid UV coordinates or insufficient memory for statistics", {}, "INVALID_ARGUMENT"};
+        patchStats(root, stats);
         if (const auto* include = CommandBus::getArg<bool>(args, "includeCells"); include && *include) {
             const size_t n = maxItems ? std::min(cells.size(), static_cast<size_t>(*maxItems)) : cells.size();
             auto& rows = reply::field(root, "cells", reply::array(n));
@@ -220,6 +226,9 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
         uv.byIndex[i].assign(loop.begin(), loop.end());
         uv.byKey[cells[i].key] = uv.byIndex[i];
     }
+    uv_tools::LoopStats stats;
+    if (op != Operation::UvSet && !measurePatch(stats, &uv, cells))
+        return {false, "Invalid UV coordinates or insufficient memory for statistics", {}, "INVALID_ARGUMENT"};
     if (changed) {
         if (!uv.uid.isValid()) uv.uid = scene.allocateFreshGuid();
         ++uv.revision;
@@ -235,7 +244,7 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
         reply::field(result.value->root, "method", method ? *method : "atlas");
         reply::field(result.value->root, "cellCount", selected.size());
     } else reply::field(result.value->root, "transformed", selected.size());
-    patchStats(result.value->root, &uv, cells);
+    patchStats(result.value->root, stats);
     return result;
 }
 } // namespace

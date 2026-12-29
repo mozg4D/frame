@@ -685,6 +685,8 @@ int main(int argc, char** argv) {
         pixels = std::move(image.pixels);
         return true;
     };
+    hostViewport.textureHasAlpha = [&](const Guid128& uid) { return materials.textureHasAlpha(uid); };
+    const io::GltfImageSource exportTextures{hostViewport.decodeImage, hostViewport.textureHasAlpha};
     std::filesystem::file_time_type rootFileLastWrite{};
     u64 rootFileLastSize = 0;
     bool rootFileWatchValid = false;
@@ -1362,7 +1364,7 @@ int main(int argc, char** argv) {
             return false;
         }
         if (ext == ".glb") {
-            if (!io::saveGlbFile(path, scene, assets.canonical, &err)) { statusBanner = "GLB export failed: " + err; return false; }
+            if (!io::saveGlbFile(path, scene, assets.canonical, &err, exportTextures)) { statusBanner = "GLB export failed: " + err; return false; }
             statusBanner = "Exported " + fileUtf8;
             return true;
         }
@@ -1406,7 +1408,7 @@ int main(int argc, char** argv) {
         }
         if (ext == ".ply" || ext == ".vtk" || ext == ".3mf" || ext == ".svg" || ext == ".dxf" ||
             ext == ".step" || ext == ".stp" || ext == ".gltf") {
-            if (!io::saveExtraFormatFile(path, scene, assets.canonical, 1000.0, &err)) { statusBanner = "Export failed: " + err; return false; }
+            if (!io::saveExtraFormatFile(path, scene, assets.canonical, 1000.0, &err, exportTextures)) { statusBanner = "Export failed: " + err; return false; }
             statusBanner = "Exported " + fileUtf8;
             return true;
         }

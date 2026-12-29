@@ -490,6 +490,7 @@ function environment(wasm=globalThis.frameWasm){
  ${fragment('function snapshot(){')}
  ${fragment('function checkpoint(before){')}
  ${fragment('function commit(action, refresh=true){')}
+ ${extractFunction(html,'setMaterialRows')}
  ${fragment('function restore(value,heldAnimation=null){')}
  ${fragment('const frameTextureRemovalHistory=')}
  ${fragment('async function frameUndoUI(back){')}
