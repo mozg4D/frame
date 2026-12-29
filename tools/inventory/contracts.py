@@ -318,6 +318,20 @@ def public_rows(scan, sources, registry):
                'ex.frame_wasm_numeric_edit_v1(', 'FrameWasmCore.numericEdit('),
         'Keep typed precision and share integer bounds, wheel and arrow increments, modifiers and 6-DIP scrub rounding across hosts.',
         'U3', 'shared')
+    for name in ('scene.update', 'fields.write', 'edit.history'):
+        add(name, 'portable object property edits',
+            locate(sources, 'editor/property_edit.cpp', 'PlanStatus planPropertyEdits(', 'bool resolvePropertyEdit(',
+                   'bool finishPropertyPaint(', 'bool encodePropertyBatch(', 'bool decodePropertyBatch(') +
+            locate(sources, 'scene/scene_properties.cpp', 'return planPropertyEdits(requests, out);',
+                   'editor::property::finishPropertyPaint(enable, rows, commit, batch)') +
+            locate(sources, 'scene/scene_history.cpp', 'editor::property::resolvePropertyEdit(edit,') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_property_plan_v1(',
+                   'frame_wasm_property_replay_v1(', 'frame_wasm_property_paint_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_property_plan_v1(', 'ex.frame_wasm_property_replay_v1(',
+                   'ex.frame_wasm_property_paint_v1(', 'function frameWriteProperties(',
+                   'function finishTreePaint(', 'function preparePropertyWrite('),
+            'Validate UTF-8 names, coalesce duplicate owners, resolve competing Camera Enable ownership, run interactive paint commit/rollback and replay immutable bidirectional PropertyBatch records across both hosts.',
+            'U3', 'shared')
     for name in ('scene.update', 'fields.write'):
         add(name, 'portable polygon crease cosine',
             locate(sources, 'geometry/canonical_mesh.cpp', 'f32 polygonCreaseCos(', 'polygonCreaseCos(mesh.creaseAngleDeg)',

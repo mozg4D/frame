@@ -9,7 +9,7 @@ from unittest.mock import patch
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
 from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
+                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_property_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -664,6 +664,22 @@ class InventoryTests(unittest.TestCase):
             for name in required:
                 with self.assertRaises(ValueError):
                     require_affine_inverse_links(*args[:i], set(required) - {name}, *args[i + 1:])
+
+    def test_property_links(self):
+        pc = {'frame::editor::property::planPropertyEdits',
+              'frame::editor::property::resolvePropertyEdit',
+              'frame::editor::property::finishPropertyPaint'}
+        objects = {'property_edit.cpp', 'scene_properties.cpp', 'scene_history.cpp'}
+        abis = {'frame_wasm_property_plan_v1', 'frame_wasm_property_replay_v1', 'frame_wasm_property_paint_v1'}
+        args = [pc, set(), objects, abis, list(abis), abis]
+        proof = require_property_links(*args)
+        self.assertEqual(proof['implementation'], 'frame::editor::property::planPropertyEdits')
+        self.assertEqual(set(proof['desktopOperations']), pc)
+        self.assertEqual(set(proof['wasmExports']), abis)
+        for i in (0, 2, 3, 4, 5):
+            for missing in args[i]:
+                with self.subTest(stage=i, missing=missing), self.assertRaises(ValueError):
+                    require_property_links(*args[:i], set(args[i]) - {missing}, *args[i + 1:])
 
     def test_numeric_scrub_link_proof_requires_objects_symbols_and_wasm_stages(self):
         pc = {'frame::editor::advanceNumericScrub', 'frame::editor::numericStepFor', 'frame::editor::numericEdit'}

@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U4e'
+STAGE = 'U4f'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -244,7 +244,7 @@ def run(args):
                          'creaseCosine', 'curvePlot', 'curveBounds', 'meshClearance', 'radiance', 'animationSegment',
                          'splineResolver', 'splineClassification',
                          'splineSplit', 'splineCopy', 'splineCut', 'tangentEdit', 'tangentCarry', 'splineBoundary', 'selection',
-                         'inspection', 'position', 'affineInverse', 'rescale', 'numericScrub', 'numericExpression', 'browserDrop', 'rowOrder',
+                         'inspection', 'position', 'affineInverse', 'propertyEdits', 'rescale', 'numericScrub', 'numericExpression', 'browserDrop', 'rowOrder',
                          'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract', 'authorLedger',
                          'transactionJournal', 'historyCut', 'docSearch', 'docEdit', 'docRefs', 'docStatus', 'docAppend',
                          'browserCopy', 'duplicateRows', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs', 'instanceLocal', 'instanceBinding'):

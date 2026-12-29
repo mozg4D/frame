@@ -972,11 +972,87 @@ export async function wasmContractMatrix() {
     assert.throws(resolve,/cycle/);
     const end=api.memory.buffer.byteLength,rowsApi=api.exports.frame_wasm_browser_rows_v1;
     for(const p of [0,end-24,end-3])assert.equal(rowsApi(p,1)>>>0,none);
-    for(const p of [0,end-16,end-3])assert.equal(api.exports.frame_wasm_properties_v1(p,1),0);
-    const a={type:'render',name:'a',enabled:true},b={type:'render',name:'b',enabled:false};
-    assert.deepEqual(core.propertyChanges([[a,{name:'a',enabled:true}],[b,{enabled:true}]]),
-      [[a,{enabled:false}],[b,{enabled:true}]]);
-    assert.deepEqual(core.propertyChanges([[a,{name:'a',enabled:true}]]),[]);
+    assert.equal(api.exports.frame_wasm_properties_v1,undefined);
+    for(const p of [0,end-2,end-1]){
+      assert.equal(api.exports.frame_wasm_property_plan_v1(p,4)>>>0,0);
+      assert.equal(api.exports.frame_wasm_property_replay_v1(p,4,0)>>>0,0);
+      assert.equal(api.exports.frame_wasm_property_paint_v1(p,24,0,1)>>>0,0);
+    }
+    assert.equal(api.exports.frame_wasm_property_replay_v1(0,0,2)>>>0,0);
+    assert.equal(api.exports.frame_wasm_property_paint_v1(0,24,2,1)>>>0,0);
+    const ha='a'.repeat(32),hb='b'.repeat(32),hc='c'.repeat(32);
+    const a={nativeHash:ha,type:'render',name:'CamA',visible:true,enabled:true};
+    const b={nativeHash:hb,type:'render',name:'CamB',visible:true,enabled:false};
+    const c={nativeHash:hc,type:'cube',name:'Cube',visible:true,enabled:true};
+    const planned=core.planProperties([[a,{name:'CamA',enabled:true}],[b,{enabled:true}],[c,{visible:false}],[c,{name:'Болт 🔩'}]]);
+    assert.ok(planned.blob instanceof Uint8Array&&planned.blob.byteLength>12);
+    assert.deepEqual(planned.changes,[[a,{enabled:false}],[b,{enabled:true}],[c,{visible:false,name:'Болт 🔩'}]]);
+    assert.deepEqual(core.planProperties([[a,{name:'CamA',enabled:true}]]),{blob:null,changes:[]});
+    assert.deepEqual(core.planProperties([[c,{visible:false}],[c,{visible:true}]]),{blob:null,changes:[]});
+    assert.throws(()=>core.planProperties([[c,{name:'bad\0name'}]]),e=>e.code==='INVALID_ARGUMENT');
+    assert.throws(()=>core.planProperties([[c,{name:'bad\ud800'}]]),e=>e.code==='INVALID_ARGUMENT');
+    for(const [owner,patch] of planned.changes)Object.assign(owner,patch);
+    const map=new Map([[ha,a],[hb,b],[hc,c]]);
+    const undoWrites=core.replayProperties(planned.blob,h=>map.get(h),true);
+    assert.deepEqual(undoWrites,[
+      {hash:ha,mask:2,patch:{enabled:true}},
+      {hash:hb,mask:2,patch:{enabled:false}},
+      {hash:hc,mask:5,patch:{visible:true,name:'Cube'}},
+    ]);
+    for(const {hash,patch} of undoWrites)Object.assign(map.get(hash),patch);
+    const redoWrites=core.replayProperties(planned.blob,h=>map.get(h),false);
+    assert.deepEqual(redoWrites,[
+      {hash:ha,mask:2,patch:{enabled:false}},
+      {hash:hb,mask:2,patch:{enabled:true}},
+      {hash:hc,mask:5,patch:{visible:false,name:'Болт 🔩'}},
+    ]);
+    // Stale live state or missing owner or corrupted blob must throw HISTORY_CONFLICT.
+    c.name='Drifted';
+    assert.throws(()=>core.replayProperties(planned.blob,h=>map.get(h),false),e=>e.code==='HISTORY_CONFLICT');
+    c.name='Cube';
+    assert.throws(()=>core.replayProperties(planned.blob,h=>h===hc?null:map.get(h),false),e=>e.code==='HISTORY_CONFLICT');
+    const badBlob=planned.blob.slice();badBlob[4]^=1;
+    assert.throws(()=>core.replayProperties(badBlob,h=>map.get(h),false),e=>e.code==='HISTORY_CONFLICT');
+    // Paint commit vs rollback (including displaced camera and net no-op).
+    a.enabled=false;b.enabled=true;
+    const paintCommit=core.finishPropertyPaint(true,[[b,false],[a,true],[b,true]],true);
+    assert.deepEqual(paintCommit.changes,[[b,{enabled:true}],[a,{enabled:false}]]);
+    const paintCancel=core.finishPropertyPaint(true,[[b,false],[a,true],[b,true]],false);
+    assert.deepEqual(paintCancel.changes,[[b,{enabled:false}],[a,{enabled:true}]]);
+    assert.deepEqual(core.finishPropertyPaint(true,[[a,false],[b,true]],true),{blob:null,changes:[]});
+    // Regression: competing camera C enabled, A/B off, batch [A on, B on, B off, C({})] must
+    // displace C (never leave A and C enabled together) and round-trip Undo/Redo and reverse order.
+    const camA={nativeHash:ha,type:'render',name:'CamA',visible:true,enabled:false};
+    const camB={nativeHash:hb,type:'render',name:'CamB',visible:true,enabled:false};
+    const camC={nativeHash:hc,type:'render',name:'CamC',visible:true,enabled:true};
+    const dupCamPlan=core.planProperties([[camA,{enabled:true}],[camB,{enabled:true}],[camB,{enabled:false}],[camC,{}]]);
+    assert.ok(dupCamPlan.blob instanceof Uint8Array);
+    assert.deepEqual(dupCamPlan.changes,[[camA,{enabled:true}],[camC,{enabled:false}]]);
+    for(const [owner,patch] of dupCamPlan.changes)Object.assign(owner,patch);
+    assert.deepEqual([camA.enabled,camB.enabled,camC.enabled],[true,false,false]);
+    const camMap=new Map([[ha,camA],[hb,camB],[hc,camC]]);
+    const camUndo=core.replayProperties(dupCamPlan.blob,h=>camMap.get(h),true);
+    assert.deepEqual(camUndo,[{hash:ha,mask:2,patch:{enabled:false}},{hash:hc,mask:2,patch:{enabled:true}}]);
+    for(const {hash,patch} of camUndo)Object.assign(camMap.get(hash),patch);
+    assert.deepEqual([camA.enabled,camB.enabled,camC.enabled],[false,false,true]);
+    const camRedo=core.replayProperties(dupCamPlan.blob,h=>camMap.get(h),false);
+    assert.deepEqual(camRedo,[{hash:ha,mask:2,patch:{enabled:true}},{hash:hc,mask:2,patch:{enabled:false}}]);
+    for(const {hash,patch} of camRedo)Object.assign(camMap.get(hash),patch);
+    const revPlan=core.planProperties([[camC,{enabled:true}],[camB,{enabled:true}],[camB,{enabled:false}],[camA,{}]]);
+    assert.deepEqual(revPlan.changes,[[camC,{enabled:true}],[camA,{enabled:false}]]);
+    for(const [owner,patch] of revPlan.changes)Object.assign(owner,patch);
+    assert.deepEqual(core.planProperties([[camB,{enabled:true}],[camA,{enabled:true}],[camA,{enabled:false}],[camC,{}]]).changes,
+      [[camB,{enabled:true}],[camC,{enabled:false}]]);
+    assert.deepEqual(core.planProperties([[camA,{enabled:true}],[camB,{enabled:true}],[camA,{enabled:true}],[camC,{}]]).changes,
+      [[camA,{enabled:true}],[camC,{enabled:false}]]);
+    assert.deepEqual(core.planProperties([[camA,{enabled:true}],[camB,{enabled:true}],[camB,{enabled:false}],[camA,{enabled:false}],[camC,{}]]),
+      {blob:null,changes:[]});
+    // Duplicate JS owners without nativeHash still coalesce identically through synthetic GUIDs.
+    const nhA={type:'render',name:'CamA',visible:true,enabled:false};
+    const nhB={type:'render',name:'CamB',visible:true,enabled:false};
+    const nhC={type:'render',name:'CamC',visible:true,enabled:true};
+    assert.deepEqual(core.planProperties([[nhA,{enabled:true}],[nhB,{enabled:true}],[nhB,{enabled:false}],[nhC,{}]]).changes,
+      [[nhA,{enabled:true}],[nhC,{enabled:false}]]);
     const path=api.exports.frame_wasm_profile_paths_v1;
     for(const p of [0,end-8,end-3])assert.equal(path(p,1,0,1,0),0);
   });

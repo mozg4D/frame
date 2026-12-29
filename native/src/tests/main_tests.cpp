@@ -20017,6 +20017,198 @@ static void testBrowserFlagPaint() {
     scene.destroyEntity(c);
     CHECK(scene.enabledCameraSlots() == (std::vector<u32>{scene.toDense(a), scene.toDense(extra)}),
           "Live camera enumeration keeps dense slot order after deletion and slot reuse");
+
+    // Portable PropertyBatch planning, binary codec, stale replay rejection, and atomic compound projection
+    {
+        using namespace frame::editor::property;
+        const Guid128 gA = Guid128::fromSeed(101), gB = Guid128::fromSeed(202), gC = Guid128::fromSeed(303);
+        const PropertyRequest reqs[] = {
+            {gA, Visible | Enabled | Camera, Enabled, Enabled, "CamA", "CamA"},
+            {gB, Visible | Camera, Enabled, Enabled, "CamB", "CamB"},
+            {gC, Visible | Enabled, Visible, 0u, "", ""},
+            {gC, Visible | Enabled, Name, 0u, "Cube", "Renamed 🔩"},
+        };
+        PropertyBatch batch;
+        CHECK(planPropertyEdits(reqs, batch) == PlanStatus::Ok && batch.edits.size() == 3u,
+              "planPropertyEdits coalesces duplicate flag+name edits and resolves competing camera");
+        CHECK(batch.edits[0].owner == gA && batch.edits[0].mask == Enabled &&
+              batch.edits[0].beforeFlags == Enabled && batch.edits[0].afterFlags == 0u,
+              "Displaced camera records bidirectional Enabled true->false");
+        CHECK(batch.edits[1].owner == gB && batch.edits[1].mask == Enabled &&
+              batch.edits[1].beforeFlags == 0u && batch.edits[1].afterFlags == Enabled,
+              "Winning camera records bidirectional Enabled false->true");
+        CHECK(batch.edits[2].owner == gC && batch.edits[2].mask == (Visible | Name) &&
+              batch.edits[2].beforeName == "Cube" && batch.edits[2].afterName == "Renamed 🔩",
+              "Duplicate owner coalescing keeps first beforeName when flag edit preceded name edit");
+
+        std::vector<u8> wire;
+        PropertyBatch decoded;
+        CHECK(encodePropertyBatch(batch, wire) && decodePropertyBatch(wire, decoded) &&
+              decoded.edits.size() == batch.edits.size() &&
+              decoded.edits[2].afterName == "Renamed 🔩",
+              "Binary PropertyBatch wire codec round-trips UTF-8 names and flags exactly");
+        std::vector<u8> corrupt = wire;
+        corrupt.push_back(0u);
+        CHECK(!decodePropertyBatch(corrupt, decoded), "Trailing byte rejected by decodePropertyBatch");
+        corrupt = wire;
+        corrupt[4] ^= 1u;
+        CHECK(!decodePropertyBatch(corrupt, decoded), "Mismatched summary mask rejected by decodePropertyBatch");
+        corrupt = wire;
+        corrupt.resize(corrupt.size() - 1u);
+        CHECK(!decodePropertyBatch(corrupt, decoded), "Truncated PropertyBatch rejected");
+
+        const PropertyRequest badName[] = {
+            {gC, Visible | Enabled, Name, 0u, "Cube", std::string_view("bad\0name", 8)},
+        };
+        CHECK(planPropertyEdits(badName, batch) == PlanStatus::InvalidName,
+              "planPropertyEdits rejects NUL bytes in native names");
+        const PropertyRequest noop[] = {
+            {gC, Visible | Enabled, Visible | Name, Visible, "Cube", "Cube"},
+        };
+        CHECK(planPropertyEdits(noop, batch) == PlanStatus::Ok && batch.empty(),
+              "Unchanged property requests produce an empty no-op batch");
+
+        // Regression: duplicate camera owners with a trailing off must still displace
+        // the previously enabled peer camera C so two cameras are never enabled together.
+        const PropertyRequest dupCam[] = {
+            {gA, Visible | Camera, Enabled, Enabled, "CamA", "CamA"},
+            {gB, Visible | Camera, Enabled, Enabled, "CamB", "CamB"},
+            {gB, Visible | Camera, Enabled, 0u,      "CamB", "CamB"},
+            {gC, Visible | Enabled | Camera, 0u, 0u, "CamC", "CamC"},
+        };
+        CHECK(planPropertyEdits(dupCam, batch) == PlanStatus::Ok && batch.edits.size() == 2u,
+              "planPropertyEdits resolves A on, B on, B off against peer enabled C");
+        CHECK(batch.edits[0].owner == gA && batch.edits[0].mask == Enabled &&
+              batch.edits[0].beforeFlags == 0u && batch.edits[0].afterFlags == Enabled,
+              "Surviving earlier camera A wins Enable");
+        CHECK(batch.edits[1].owner == gC && batch.edits[1].mask == Enabled &&
+              batch.edits[1].beforeFlags == Enabled && batch.edits[1].afterFlags == 0u,
+              "Peer enabled camera C is displaced instead of staying enabled alongside A");
+        // Verify reverse direction (Undo) and forward direction (Redo) through resolvePropertyEdit.
+        PropertyTarget undoA{}, undoC{}, redoA{}, redoC{};
+        CHECK(resolvePropertyEdit(batch.edits[0], {Visible | Enabled | Camera, "CamA"}, true, undoA) &&
+              undoA.mask == Enabled && undoA.flags == 0u &&
+              resolvePropertyEdit(batch.edits[1], {Visible | Camera, "CamC"}, true, undoC) &&
+              undoC.mask == Enabled && undoC.flags == Enabled,
+              "Undo of duplicate-owner camera batch restores C and disables A");
+        CHECK(resolvePropertyEdit(batch.edits[0], {Visible | Camera, "CamA"}, false, redoA) &&
+              redoA.mask == Enabled && redoA.flags == Enabled &&
+              resolvePropertyEdit(batch.edits[1], {Visible | Enabled | Camera, "CamC"}, false, redoC) &&
+              redoC.mask == Enabled && redoC.flags == 0u,
+              "Redo of duplicate-owner camera batch re-enables A and displaces C");
+        // Reversed owner order [B on, A on, A off, C(mask=0)] must be symmetric.
+        const PropertyRequest revDupCam[] = {
+            {gB, Visible | Camera, Enabled, Enabled, "CamB", "CamB"},
+            {gA, Visible | Camera, Enabled, Enabled, "CamA", "CamA"},
+            {gA, Visible | Camera, Enabled, 0u,      "CamA", "CamA"},
+            {gC, Visible | Enabled | Camera, 0u, 0u, "CamC", "CamC"},
+        };
+        CHECK(planPropertyEdits(revDupCam, batch) == PlanStatus::Ok && batch.edits.size() == 2u &&
+              batch.edits[0].owner == gB && batch.edits[0].afterFlags == Enabled &&
+              batch.edits[1].owner == gC && batch.edits[1].afterFlags == 0u,
+              "Symmetric reverse duplicate-owner batch activates B and displaces C");
+        // Re-enabling an earlier duplicate owner [A on, B on, A on, C(mask=0)] gives A precedence.
+        const PropertyRequest reenableCam[] = {
+            {gA, Visible | Camera, Enabled, Enabled, "CamA", "CamA"},
+            {gB, Visible | Camera, Enabled, Enabled, "CamB", "CamB"},
+            {gA, Visible | Camera, Enabled, Enabled, "CamA", "CamA"},
+            {gC, Visible | Enabled | Camera, 0u, 0u, "CamC", "CamC"},
+        };
+        CHECK(planPropertyEdits(reenableCam, batch) == PlanStatus::Ok && batch.edits.size() == 2u &&
+              batch.edits[0].owner == gA && batch.edits[0].afterFlags == Enabled &&
+              batch.edits[1].owner == gC && batch.edits[1].afterFlags == 0u,
+              "Later duplicate re-enable gives A precedence over B and displaces C");
+        // Cancelling every newly enabled camera [A on, B on, B off, A off, C(mask=0)] is a no-op.
+        const PropertyRequest cancelAllCam[] = {
+            {gA, Visible | Camera, Enabled, Enabled, "CamA", "CamA"},
+            {gB, Visible | Camera, Enabled, Enabled, "CamB", "CamB"},
+            {gB, Visible | Camera, Enabled, 0u,      "CamB", "CamB"},
+            {gA, Visible | Camera, Enabled, 0u,      "CamA", "CamA"},
+            {gC, Visible | Enabled | Camera, 0u, 0u, "CamC", "CamC"},
+        };
+        CHECK(planPropertyEdits(cancelAllCam, batch) == PlanStatus::Ok && batch.empty(),
+              "Turning off all newly enabled duplicate cameras leaves peer C enabled as a no-op");
+    }
+    {
+        // End-to-end SceneStore regression for duplicate-owner camera batch + reverse batch + Undo/Redo.
+        SceneStore scCam;
+        EntityCreateDesc camDesc{};
+        camDesc.kind = EntityKind::Camera;
+        camDesc.name = "CamC";
+        const auto camC = scCam.createEntity(camDesc);
+        camDesc.flags &= ~kEntityEnabled;
+        camDesc.name = "CamA";
+        const auto camA = scCam.createEntity(camDesc);
+        camDesc.name = "CamB";
+        const auto camB = scCam.createEntity(camDesc);
+        const auto onlyActive = [&](EntityId id) {
+            return scCam.enabledCameraSlots() == std::vector<u32>{scCam.toDense(id)};
+        };
+        CHECK(onlyActive(camC), "Initial SceneStore camera state has only C enabled");
+        const std::pair<EntityId, bool> forwardBatch[] = {{camA, true}, {camB, true}, {camB, false}};
+        CHECK(scCam.setEnabledBatchWithUndo(forwardBatch) && onlyActive(camA) && scCam.undoDepth() == 1u,
+              "SceneStore batch [A on, B on, B off] enables only A and displaces C");
+        CHECK(scCam.undo() && onlyActive(camC), "SceneStore Undo restores only C");
+        CHECK(scCam.redo() && onlyActive(camA), "SceneStore Redo restores only A");
+        const std::pair<EntityId, bool> reverseBatch[] = {{camC, true}, {camB, true}, {camB, false}};
+        CHECK(scCam.setEnabledBatchWithUndo(reverseBatch) && onlyActive(camC) && scCam.undoDepth() == 2u,
+              "Reverse SceneStore batch [C on, B on, B off] restores only C and displaces A");
+        CHECK(scCam.undo() && onlyActive(camA) && scCam.redo() && onlyActive(camC),
+              "Undo/Redo of reverse duplicate-owner camera batch preserves single-camera invariant");
+    }
+    {
+        SceneStore s2;
+        EntityCreateDesc cd{};
+        cd.kind = EntityKind::Group;
+        cd.name = "Alpha";
+        const auto obj = s2.createEntity(cd);
+        CHECK(s2.setNameWithUndo(obj, "Beta") && s2.undoDepth() == 1u, "Rename commits PropertyBatch");
+        CHECK(s2.undo() && s2.names()[s2.toDense(obj)] == "Alpha" && s2.redoDepth() == 1u, "Rename Undo restores Alpha");
+        CHECK(!s2.setNameWithUndo(obj, std::string("bad\0name", 8)) && s2.names()[s2.toDense(obj)] == "Alpha" &&
+              s2.redoDepth() == 1u, "Invalid name rejected without mutating or clearing Redo");
+        CHECK(!s2.setNameWithUndo(obj, "Alpha") && !s2.setVisibleWithUndo(obj, true) && s2.redoDepth() == 1u,
+              "No-op name and visibility edits preserve Redo");
+        CHECK(s2.redo() && s2.names()[s2.toDense(obj)] == "Beta", "Redo succeeds after rejected and no-op edits");
+        // Out-of-band drift must be caught by resolvePropertyEdit during Undo preflight.
+        s2.setName(obj, "Drifted");
+        CHECK(!s2.undo() && s2.names()[s2.toDense(obj)] == "Drifted" && s2.undoDepth() == 1u,
+              "Stale live property state rejects Undo cleanly without popping history");
+        s2.setName(obj, "Beta");
+        CHECK(s2.undo() && s2.names()[s2.toDense(obj)] == "Alpha", "Matching live state allows Undo");
+
+        // Atomic compound batch: create + rename + hide + competing camera enable -> 1 Undo / 1 Redo + rollback
+        EntityCreateDesc camDesc{};
+        camDesc.kind = EntityKind::Camera;
+        camDesc.name = "Cam1";
+        const auto cam1 = s2.createEntity(camDesc);
+        camDesc.name = "Cam2";
+        camDesc.flags &= ~kEntityEnabled;
+        const auto cam2 = s2.createEntity(camDesc);
+        CHECK(s2.beginAtomicBatch(4, 1u << 20), "Begin atomic property batch");
+        const auto created = s2.createEntityWithUndo(cd, "Create");
+        const Guid128 createdGuid = s2.guids()[s2.toDense(created)];
+        CHECK(s2.setNameWithUndo(created, "CreatedRenamed"), "Batch rename");
+        CHECK(s2.setVisibleWithUndo(created, false), "Batch hide");
+        CHECK(s2.setEnabledWithUndo(cam2, true), "Batch camera activation");
+        CHECK(s2.commitAtomicBatch(), "Commit atomic property batch");
+        CHECK(s2.names()[s2.toDense(created)] == "CreatedRenamed" &&
+              !(s2.flags()[s2.toDense(created)] & kEntityVisible) &&
+              !(s2.flags()[s2.toDense(cam1)] & kEntityEnabled) &&
+              (s2.flags()[s2.toDense(cam2)] & kEntityEnabled),
+              "Atomic property batch publishes create, rename, visibility and competing camera");
+        CHECK(s2.undo() && !s2.findByGuid(createdGuid).isValid() &&
+              (s2.flags()[s2.toDense(cam1)] & kEntityEnabled) &&
+              !(s2.flags()[s2.toDense(cam2)] & kEntityEnabled),
+              "Atomic property batch Undo removes created entity and restores Cam1");
+        CHECK(s2.redo(), "Atomic property batch Redo succeeds");
+        const auto restored = s2.findByGuid(createdGuid);
+        CHECK(restored.isValid() && s2.isAlive(restored) &&
+              s2.names()[s2.toDense(restored)] == "CreatedRenamed" &&
+              !(s2.flags()[s2.toDense(restored)] & kEntityVisible) &&
+              !(s2.flags()[s2.toDense(cam1)] & kEntityEnabled) &&
+              (s2.flags()[s2.toDense(cam2)] & kEntityEnabled),
+              "Atomic property batch Redo replays projected create + rename + hide + Cam2");
+    }
 }
 
 static void testSharedPwaCore(JobSystem& jobs) {

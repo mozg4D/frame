@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-ReOhvXpe3EkyiDVLs8NUBQg4PImArNDlVlwLq2/ajyU=">
-<meta name="frame-version" content="2026 29 dec 18:35">
+<meta name="frame-wasm" content="sha256-oVN5a1D40NyFdWNXfrMCttm1dp4aHsSN3Bat7ar0jVo=">
+<meta name="frame-version" content="2026 29 dec 20:09">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -14014,7 +14014,9 @@ const FrameFields=(()=>{
    else if (wrote)
      commit(() => {
        for (const p of plans.values()) {
-         Object.assign(p.n, p.metadata);
+         if (Object.keys(p.metadata).length)
+           for (const [owner, patch] of globalThis.frameWasm.planProperties([[p.n, p.metadata]]).changes)
+             Object.assign(owner, patch);
          if (Object.keys(p.params).length) Object.assign(p.n.params, p.params);
        }
      });
@@ -16825,20 +16827,17 @@ function create(type, parent=null, name=definitions[type][0], append=false) {
 }
 // A shape edit carries only authored data. The owner identity survives Undo
 // of an intervening delete, reorder or document-wide metadata transaction.
-function framePropertyChanges(rows) {
-  if(rows.some(([n,p])=>n.type==='render'&&p.enabled)){
-    const edited=new Set(rows.map(([n])=>n));
-    for(const n of nodes)if(n.type==='render'&&n.enabled&&!edited.has(n))rows.push([n,{}]);
+function framePlanProperties(rows, ensureIds=false) {
+  const list=rows.slice();
+  if(list.some(([n,p])=>n.type==='render'&&p.enabled)){
+    const edited=new Set(list.map(([n])=>n));
+    for(const n of nodes)if(n.type==='render'&&n.enabled&&!edited.has(n))list.push([n,{}]);
   }
-  return globalThis.frameWasm.propertyChanges(rows);
+  if(ensureIds)for(const [n] of list)n.nativeHash??=FrameHash.newId();
+  return globalThis.frameWasm.planProperties(list);
 }
 function frameAssignProperties(n,values){
-  for(const [owner,patch] of framePropertyChanges([[n,values]]))Object.assign(owner,patch);
-}
-function framePropertySnapshot(rows) {
-  return FrameHash.snapshot({propertyEdits:rows.map(([n,patch])=>({
-    hash:n.nativeHash,type:n.type,values:Object.fromEntries(Object.keys(patch).map(k=>[k,n[k]]))
-  }))});
+  for(const [owner,patch] of framePlanProperties([[n,values]]).changes)Object.assign(owner,patch);
 }
 let framePropertyRefresh=false;
 function frameRefreshProperties(){
@@ -16850,28 +16849,28 @@ function frameRefreshProperties(){
   syncHUD();
   frameRefreshAnimationUI();
 }
-function frameWriteProperties(rows, replay=false, admit) {
-  const changes=framePropertyChanges(rows);
-  if(!changes.length&&!replay)return;
-  const before=framePropertySnapshot(changes);
-  const inverse=admit?admit(before):before;
+function framePublishPropertyWrites(changes, replay=false, before=null) {
   const visible=[];
   let full=false;
   for(const [n,p] of changes){
     Object.assign(n,p);
     if(p.enabled!==undefined)full=true;
     if(p.visible!==undefined)visible.push(n);
-    if(p.name!==undefined)window.frameEngine.syncName(n);
+    if(p.name!==undefined)window.frameEngine?.syncName?.(n);
   }
   if(replay)FrameAuthorData.reset();
-  else checkpoint(before);
+  else if(before)checkpoint(before);
   if(full)render();
   else{
     if(visible.length)frameSyncEngineVisibilityFast(visible);
     framePropertyRefresh=true;
-    if(!frameAtomicHistory&&!window.frameEngine.replayingHistoryGroup)frameRefreshProperties();
+    if(!frameAtomicHistory&&!window.frameEngine?.replayingHistoryGroup)frameRefreshProperties();
   }
-  return inverse;
+}
+function frameWriteProperties(rows) {
+  const {blob,changes}=framePlanProperties(rows,true);
+  if(!blob)return;
+  framePublishPropertyWrites(changes,false,FrameHash.snapshot({propertyBatch:blob}));
 }
 function frameShapeSnapshot(owners) {
   return FrameHash.snapshot({shapeEdit:owners.map(n=>({
@@ -16980,7 +16979,7 @@ function checkpoint(before) {
     aliases = frameChangedMaterials.size ? frameShareBoundMaterials(frameChangedMaterials) : undefined;
   frameChangedMaterials.clear();
   const edits = arguments[1]?.parentEdits;
-  const compact = old.parentOnly || old.groupOnly || old.instanceEdit || old.shapeEdit || old.propertyEdits;
+  const compact = old.parentOnly || old.groupOnly || old.instanceEdit || old.shapeEdit || old.propertyBatch;
   const shapes = old.shapeEdit && frameHistoryOwners(old.shapeEdit);
   if (shapes && FrameHash.sameSnapshotContent(before,frameShapeSnapshot(shapes))) return aliases;
   const removedCards = compact ? null : framePruneRemovedMaterials(old);
@@ -16990,7 +16989,7 @@ function checkpoint(before) {
       FrameHash.sameSnapshotContent(before, snapshot()))
     return aliases;
   // Program descriptors depend on enabled owners, never on labels or visibility.
-  FrameAuthorData.changed(false,!old.propertyEdits||old.propertyEdits.some(r=>r.values.enabled!==undefined));
+  FrameAuthorData.changed(false,!old.propertyBatch||(old.propertyBatch[4]&2)!==0);
   const timeline = old.timeline;
   if (timeline && timeline.frame !== timelineFrame)
     timeline.restoreFrame = true;
@@ -17018,7 +17017,7 @@ function checkpoint(before) {
   undoStack.push(before);
   const batch=window.frameAtomicPending?.();
   if(batch)batch.snapshots+=before.byteLength+frameHistoryBudget.uiSlot;
-  if (old.parentEdits || old.groupEdits || old.rowOrder || old.instanceEdit) frameHierarchySnapshots.add(before);
+  if (old.parentEdits || old.groupEdits || old.rowOrder || old.instanceEdit || old.propertyBatch) frameHierarchySnapshots.add(before);
   // A full metadata snapshot in a batch carries payloads for the same
   // objects. It has no authority to insert or remove a missing owner.
   if (window.frameAtomicPending?.() && old.nodes?.length === nodes.length &&
@@ -17029,7 +17028,7 @@ function checkpoint(before) {
   frameUIRedoSequence = [];
   frameTrimUIUndo();
   if (shapes) framePublishShapes(shapes);
-  else if (!old.propertyEdits && !old.instanceEdit) {
+  else if (!old.propertyBatch && !old.instanceEdit) {
     frameSyncMaterials();
     window.FrameSpline?.request();
     window.frameEngine?.requestLibrary();
@@ -17138,16 +17137,21 @@ async function frameUndoUI(back) {
     b = back ? frameUIRedoSequence : frameUIUndoSequence;
   if (!from.length) return;
   const target = from.at(-1), state = FrameHash.openSnapshot(target);
-  if (state.shapeEdit || state.propertyEdits) {
-    const owners=frameHistoryOwners(state.shapeEdit||state.propertyEdits);
-    let admitted;
-    if(state.propertyEdits)
-      admitted=frameWriteProperties(state.propertyEdits.map((r,i)=>[owners[i],r.values]),true,arguments[2]);
-    else {
-      const reverse=frameShapeSnapshot(owners);
-      admitted=arguments[2]?arguments[2](reverse):reverse;
-      frameRestoreShapes(state.shapeEdit,owners);
-    }
+  if (state.propertyBatch) {
+    const writes=arguments[1]?.get(target)?.properties??window.frameEngine.preparePropertyWrite(state.propertyBatch,back);
+    const admitted=arguments[2]?arguments[2](target):target;
+    framePublishPropertyWrites(writes.map(({hash,patch})=>[frameNodeByHash(hash),patch]),true);
+    from.pop();
+    to.push(admitted);
+    b.push(a.pop()||0);
+    if(!arguments[2])frameTrimUIUndo();
+    return;
+  }
+  if (state.shapeEdit) {
+    const owners=frameHistoryOwners(state.shapeEdit);
+    const reverse=frameShapeSnapshot(owners);
+    const admitted=arguments[2]?arguments[2](reverse):reverse;
+    frameRestoreShapes(state.shapeEdit,owners);
     from.pop();
     to.push(admitted);
     b.push(a.pop()||0);
@@ -19631,7 +19635,7 @@ function paintTreeControl(id) {
     return;
   g.seen.add(id);
   const value=g.action==='visible'?FrameFields.validate('visible',g.value):g.value;
-  for(const [owner,patch] of framePropertyChanges([[n,{[g.action]:value}]])){
+  for(const [owner,patch] of framePlanProperties([[n,{[g.action]:value}]]).changes){
     if(!g.prevValues.has(owner))g.prevValues.set(owner,owner[g.action]);
     owner[g.action]=patch[g.action];
     patchTreeRowControl(owner,g.action);
@@ -19641,6 +19645,36 @@ function paintTreeControl(id) {
   } else {
     frameSyncEngineVisibility();
     window.frameEngine?.updateSplineVisibility();
+  }
+}
+function finishTreePaint(g, commit) {
+  const enable = g.action === 'enabled';
+  const origins = [...g.prevValues];
+  if (!origins.length) return;
+  if (commit) for (const [n] of origins) n.nativeHash ??= FrameHash.newId();
+  const { blob, changes } = globalThis.frameWasm.finishPropertyPaint(enable, origins, commit);
+  if (!blob) return;
+  if (commit) {
+    checkpoint(FrameHash.snapshot({ propertyBatch: blob }));
+    if (enable) render();
+    else {
+      framePropertyRefresh = true;
+      if (!frameAtomicHistory && !window.frameEngine?.replayingHistoryGroup) frameRefreshProperties();
+    }
+    return;
+  }
+  const visible = [];
+  for (const [owner, patch] of changes) {
+    Object.assign(owner, patch);
+    patchTreeRowControl(owner, g.action);
+    if (!enable) visible.push(owner);
+  }
+  if (enable) render();
+  else {
+    if (visible.length) frameSyncEngineVisibilityFast(visible);
+    renderTree();
+    renderAttributes();
+    syncHUD();
   }
 }
 FrameViewWindows.onDocument('pointermove',e=>{
@@ -19677,15 +19711,7 @@ FrameViewWindows.onDocument('pointermove',e=>{
 FrameViewWindows.onDocument('pointerup',e=>{
   const g=treeGesture;if(!g)return;treeGesture=null;$('obScroll').style.cursor='';endTreeCursor();
   if(g.kind==='context'){if(g.id&&Math.hypot(e.clientX-g.x,e.clientY-g.y)<6)objectMenu(e.clientX,e.clientY,g.id,g.tag,g.action);return;}
-  if(g.kind==='paint'){
-    const rows=[];
-    for(const [n,prev] of g.prevValues)if(n[g.action]!==prev){
-      rows.push([n,{[g.action]:n[g.action]}]);
-      n[g.action]=prev;
-    }
-    if(rows.length)frameWriteProperties(rows);
-    return;
-  }if(g.kind==='pan')return;
+  if(g.kind==='paint'){finishTreePaint(g,true);return;}if(g.kind==='pan')return;
   g.box?.remove();hideTreeDrop();
   if (g.moved) {
     finishTreeMarquee(g);
@@ -19715,10 +19741,12 @@ FrameViewWindows.onDocument('pointerup',e=>{
   if(g.id){selectRow(g.id,g.original);if(g.kind==='fold')toggleFold(node(g.id));}else if(!g.add)clearTreeSelection();
 });
 function cancelTreeGesture(refreshNodeDrag = true) {
-  const nodeDrag = refreshNodeDrag && treeGesture?.kind === 'node';
-  finishTreeMarquee(treeGesture, true);
-  treeGesture?.box?.remove();
+  const g = treeGesture;
+  const nodeDrag = refreshNodeDrag && g?.kind === 'node';
   treeGesture = null;
+  if (g?.kind === 'paint') finishTreePaint(g, false);
+  finishTreeMarquee(g, true);
+  g?.box?.remove();
   hideTreeDrop();
   endTreeCursor();
   $('obScroll').style.cursor = '';
@@ -39979,37 +40007,182 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return out;
       }finally{ex.frame_wasm_free(ptr);}
     },
-    propertyChanges(rows){
+    planProperties(rows){
       requireReady();
-      const count=rows.length,bytes=count*24;
-      if(!count)return [];
-      if(bytes>0xffffffff)throw RangeError('Properties exceed WASM memory');
-      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      const count=rows.length;
+      if(!count)return {blob:null,changes:[]};
+      const hexAt=(bytes,off)=>{let s='';for(let k=0;k<16;k++)s+=bytes[off+k].toString(16).padStart(2,'0');return s;};
+      const synth=new Map();
+      const putGuid=(n,dst,off)=>{
+        const hex=n.nativeHash;
+        if(typeof hex==='string'&&hex.length===32){
+          for(let k=0;k<16;k++)dst[off+k]=parseInt(hex.slice(k*2,k*2+2),16);
+          return hexAt(dst,off);
+        }
+        let id=synth.get(n);
+        if(!id){id=synth.size+1;synth.set(n,id);}
+        dst[off]=id&255;dst[off+1]=(id>>>8)&255;dst[off+2]=(id>>>16)&255;dst[off+3]=(id>>>24)&255;
+        dst[off+15]=1;
+        return hexAt(dst,off);
+      };
+      const prepared=new Array(count),byKey=new Map();
+      let total=4;
+      for(let i=0;i<count;i++){
+        const [n,p]=rows[i],hasName=p.name!==undefined;
+        if(hasName&&(typeof p.name!=='string'||!p.name.isWellFormed()))
+          throw Object.assign(Error('Invalid native name'),{code:'INVALID_ARGUMENT'});
+        const beforeB=hasName?te.encode(String(n.name??'')):null;
+        const afterB=hasName?te.encode(p.name):null;
+        total+=36+(beforeB?beforeB.byteLength+afterB.byteLength:0);
+        prepared[i]={n,p,beforeB,afterB};
+      }
+      if(total>0xffffffff)throw RangeError('Properties exceed WASM memory');
+      const ptr=ex.frame_wasm_alloc(total)>>>0;
       if(!ptr)throw Error('Frame WASM OOM');
       try{
-        const data=new Uint32Array(mem.buffer,ptr,count*6),names=new Map();
-        const atom=s=>names.get(s)??(names.set(s,names.size),names.size-1);
-        for(let i=0,j=0;i<count;i++){
-          const [n,p]=rows[i];
-          data[j++]=i;
-          data[j++]=(n.visible?1:0)|(n.enabled?2:0)|(n.type==='render'?8:0);
-          data[j++]=(p.visible!==undefined?1:0)|(p.enabled!==undefined?2:0)|(p.name!==undefined?4:0);
-          data[j++]=(p.visible?1:0)|(p.enabled?2:0);
-          data[j++]=p.name===undefined?0:atom(n.name);
-          data[j++]=p.name===undefined?0:atom(p.name);
+        const raw=new Uint8Array(mem.buffer,ptr,total),dv=new DataView(mem.buffer,ptr,total);
+        raw.fill(0);
+        dv.setUint32(0,count,true);
+        let at=4;
+        for(let i=0;i<count;i++){
+          const {n,p,beforeB,afterB}=prepared[i];
+          const key=putGuid(n,raw,at);
+          if(!byKey.has(key))byKey.set(key,n);
+          at+=16;
+          dv.setUint32(at,(n.visible?1:0)|(n.enabled?2:0)|(n.type==='render'?8:0),true);at+=4;
+          dv.setUint32(at,(p.visible!==undefined?1:0)|(p.enabled!==undefined?2:0)|(p.name!==undefined?4:0),true);at+=4;
+          dv.setUint32(at,(p.visible?1:0)|(p.enabled?2:0),true);at+=4;
+          dv.setUint32(at,beforeB?beforeB.byteLength:0,true);at+=4;
+          dv.setUint32(at,afterB?afterB.byteLength:0,true);at+=4;
+          if(beforeB){raw.set(beforeB,at);at+=beforeB.byteLength;raw.set(afterB,at);at+=afterB.byteLength;}
         }
-        if(!ex.frame_wasm_properties_v1(ptr,count))throw Error('Invalid property edit');
-        const out=[];
-        for(let i=0,j=0;i<count;i++,j+=6){
-          const mask=data[j+2],value=data[j+3];
-          if(!mask)continue;
-          const [n,p]=rows[i],write={};
-          if(mask&1)write.visible=!!(value&1);
-          if(mask&2)write.enabled=!!(value&2);
-          if(mask&4)write.name=p.name;
-          out.push([n,write]);
+        const handle=ex.frame_wasm_property_plan_v1(ptr,total)>>>0;
+        if(!handle){
+          const msg=lastErr()||'Invalid property edit';
+          throw Object.assign(Error(msg),msg==='Invalid native name'?{code:'INVALID_ARGUMENT'}:{});
         }
-        return out;
+        const blob=takeBytes(handle);
+        if(!blob.byteLength)return {blob:null,changes:[]};
+        const bdv=new DataView(blob.buffer,blob.byteOffset,blob.byteLength);
+        const outCount=bdv.getUint32(8,true),recOff=12+outCount*16;
+        let nameOff=recOff+outCount*12;
+        const changes=new Array(outCount);
+        for(let i=0;i<outCount;i++){
+          const key=hexAt(blob,12+i*16);
+          const packed=bdv.getUint32(recOff+i*12,true);
+          const beforeLen=bdv.getUint32(recOff+i*12+4,true);
+          const afterLen=bdv.getUint32(recOff+i*12+8,true);
+          const mask=packed&0xff,afterFlags=(packed>>>16)&0xff,write={};
+          if(mask&1)write.visible=!!(afterFlags&1);
+          if(mask&2)write.enabled=!!(afterFlags&2);
+          if(mask&4){
+            nameOff+=beforeLen;
+            write.name=groupText.decode(blob.subarray(nameOff,nameOff+afterLen));
+            nameOff+=afterLen;
+          }
+          changes[i]=[byKey.get(key),write];
+        }
+        return {blob,changes};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    replayProperties(blob,readState,inverse){
+      requireReady();
+      if(!(blob instanceof Uint8Array)||blob.byteLength<12)
+        throw Object.assign(Error('Invalid property history record'),{code:'HISTORY_CONFLICT'});
+      const bdv=new DataView(blob.buffer,blob.byteOffset,blob.byteLength);
+      const count=bdv.getUint32(8,true),recOff=12+count*16;
+      if(!count||recOff+count*12>blob.byteLength)
+        throw Object.assign(Error('Invalid property history record'),{code:'HISTORY_CONFLICT'});
+      const hexAt=(bytes,off)=>{let s='';for(let k=0;k<16;k++)s+=bytes[off+k].toString(16).padStart(2,'0');return s;};
+      const hashes=new Array(count),states=new Array(count);
+      let total=4+blob.byteLength;
+      for(let i=0;i<count;i++){
+        const hash=hexAt(blob,12+i*16);
+        hashes[i]=hash;
+        const mask=bdv.getUint32(recOff+i*12,true)&0xff;
+        const live=readState(hash,mask);
+        if(!live||((mask&4)&&(typeof live.name!=='string'||!live.name.isWellFormed()))){states[i]={flags:0xffffffff,nameB:null};total+=8;continue;}
+        const nameB=(mask&4)?te.encode(String(live.name??'')):null;
+        states[i]={flags:(live.visible?1:0)|(live.enabled?2:0),nameB};
+        total+=8+(nameB?nameB.byteLength:0);
+      }
+      if(total>0xffffffff)throw RangeError('Property replay exceeds WASM memory');
+      const ptr=ex.frame_wasm_alloc(total)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const raw=new Uint8Array(mem.buffer,ptr,total),dv=new DataView(mem.buffer,ptr,total);
+        dv.setUint32(0,blob.byteLength,true);
+        raw.set(blob,4);
+        let at=4+blob.byteLength;
+        for(let i=0;i<count;i++){
+          const {flags,nameB}=states[i];
+          dv.setUint32(at,flags,true);at+=4;
+          dv.setUint32(at,nameB?nameB.byteLength:0,true);at+=4;
+          if(nameB){raw.set(nameB,at);at+=nameB.byteLength;}
+        }
+        const handle=ex.frame_wasm_property_replay_v1(ptr,total,inverse?1:0)>>>0;
+        if(!handle)throw Object.assign(Error(lastErr()||'Property history no longer matches this document'),{code:'HISTORY_CONFLICT'});
+        const out=takeBytes(handle);
+        const odv=new DataView(out.buffer,out.byteOffset,out.byteLength);
+        const n=odv.getUint32(0,true),writes=new Array(n);
+        let pos=4;
+        for(let i=0;i<n;i++){
+          const mask=odv.getUint32(pos,true);pos+=4;
+          const flags=odv.getUint32(pos,true);pos+=4;
+          const len=odv.getUint32(pos,true);pos+=4;
+          const patch={};
+          if(mask&1)patch.visible=!!(flags&1);
+          if(mask&2)patch.enabled=!!(flags&2);
+          if(mask&4){patch.name=groupText.decode(out.subarray(pos,pos+len));pos+=len;}
+          writes[i]={hash:hashes[i],mask,patch};
+        }
+        return writes;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    finishPropertyPaint(enable,origins,commit){
+      requireReady();
+      const count=origins.length,bytes=count*24;
+      if(!count)return {blob:null,changes:[]};
+      if(bytes>0xffffffff)throw RangeError('Property paint exceeds WASM memory');
+      const hexAt=(bytes,off)=>{let s='';for(let k=0;k<16;k++)s+=bytes[off+k].toString(16).padStart(2,'0');return s;};
+      const byKey=new Map(),synth=new Map(),ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const raw=new Uint8Array(mem.buffer,ptr,bytes),dv=new DataView(mem.buffer,ptr,bytes);
+        raw.fill(0);
+        const field=enable?'enabled':'visible';
+        for(let i=0;i<count;i++){
+          const [n,before]=origins[i],off=i*24,hex=n.nativeHash;
+          let key='';
+          if(typeof hex==='string'&&hex.length===32){
+            for(let k=0;k<16;k++)raw[off+k]=parseInt(hex.slice(k*2,k*2+2),16);
+            key=hexAt(raw,off);
+          }else{
+            let id=synth.get(n);
+            if(!id){id=synth.size+1;synth.set(n,id);}
+            raw[off]=id&255;raw[off+1]=(id>>>8)&255;raw[off+2]=(id>>>16)&255;raw[off+3]=(id>>>24)&255;raw[off+15]=1;
+            key=hexAt(raw,off);
+          }
+          if(!byKey.has(key))byKey.set(key,n);
+          dv.setUint32(off+16,before?1:0,true);
+          dv.setUint32(off+20,n[field]?1:0,true);
+        }
+        const handle=ex.frame_wasm_property_paint_v1(ptr,bytes,enable?1:0,commit?1:0)>>>0;
+        if(!handle)throw Error(lastErr()||'Invalid property paint state');
+        const blob=takeBytes(handle);
+        if(!blob.byteLength)return {blob:null,changes:[]};
+        const bdv=new DataView(blob.buffer,blob.byteOffset,blob.byteLength);
+        const outCount=bdv.getUint32(8,true),recOff=12+outCount*16;
+        const changes=new Array(outCount);
+        for(let i=0;i<outCount;i++){
+          const key=hexAt(blob,12+i*16);
+          const packed=bdv.getUint32(recOff+i*12,true);
+          const mask=packed&0xff,afterFlags=(packed>>>16)&0xff,write={};
+          if(mask&1)write.visible=!!(afterFlags&1);
+          if(mask&2)write.enabled=!!(afterFlags&2);
+          changes[i]=[byKey.get(key),write];
+        }
+        return {blob,changes};
       }finally{ex.frame_wasm_free(ptr);}
     },
     selectionRoots(ids,parentOf){
@@ -66319,7 +66492,31 @@ state.pending = false; }
       }finally{frameUITransaction--;}
       return true;
     }
-    function prepareHistoryWrite(state,back,links,projection){
+    function preparePropertyWrite(blob,back,links,projection,propState){
+      const read=hash=>{
+        if(links?.has(hash)&&links.get(hash)===undefined)return null;
+        if(propState?.has(hash))return propState.get(hash);
+        if(projection){
+          const slot=projection.slotOf(hash);
+          return slot===0xffffffff?null:projection.at(slot);
+        }
+        return frameNodeByHash(hash)||null;
+      };
+      const writes=FrameWasmCore.replayProperties(blob,read,back);
+      if(propState){
+        for(const {hash,patch} of writes){
+          const base=read(hash);
+          propState.set(hash,{
+            visible:patch.visible!==undefined?patch.visible:!!base.visible,
+            enabled:patch.enabled!==undefined?patch.enabled:!!base.enabled,
+            name:patch.name!==undefined?patch.name:base.name
+          });
+        }
+      }
+      return writes;
+    }
+    function prepareHistoryWrite(state,back,links,projection,propState){
+      if(state.propertyBatch)return {properties:preparePropertyWrite(state.propertyBatch,back,links,projection,propState)};
       if(state.selectionRecord)projection??=historyRows(nodes);
       const groups=state.groupEdits&&frameProjectOwners(state.groupEdits,back,links,state.nodes,projection);
       let groupRows,placement;
@@ -66338,6 +66535,7 @@ state.pending = false; }
           if(parent===undefined?!!row:!row||row.type!=='group'||row.nativeHash!==hash)parentConflict();
           projection.project(hash,row);
           links.set(hash,parent);
+          propState?.delete(hash);
         }
       }
       if(state.groupOnly||state.rowOrder)placement=preparePlacements(state,projection,groups);
@@ -66351,7 +66549,7 @@ state.pending = false; }
       if(!present||edit.length!==6||!edit.every(Number.isFinite))
         throw Object.assign(Error('Position history no longer matches this document'),{code:'HISTORY_CONFLICT'});
     }
-    // A position, parent or selection may refer to a transient group or
+    // A position, parent, property or selection may refer to a transient group or
     // copy. Admit both journals in replay order before the first write.
     function prepareHistoryReplay(back,steps){
       const meta=back?metaUndo:metaRedo;
@@ -66366,7 +66564,7 @@ state.pending = false; }
       const last=steps.findLastIndex(step=>position(step)||copy(step)||
         step.kind==='ui'&&frameHierarchySnapshots.has(stack[step.index]));
       if(last<0)return null;
-      const plan=new Map(),links=new Map();
+      const plan=new Map(),links=new Map(),propState=new Map();
       let current,projection;
       function projectLinks(changes){
         for(const [hash,parent] of changes){
@@ -66391,33 +66589,59 @@ state.pending = false; }
           }
           for(const o of copies){
             if(back?!changes.has(o.hash):changes.get(o.hash)!==o.parent)parentConflict();
-            projection.project(o.hash,back?null:{nativeHash:o.hash,type:o.spline?.type??(o.type===0?'group':'mesh'),params:o.spline?.params});
+            const f=o.flags??3;
+            projection.project(o.hash,back?null:{nativeHash:o.hash,type:o.spline?.type??(o.type===0?'group':'mesh'),
+              params:o.spline?.params,visible:!!(f&1),enabled:!!(f&2),name:o.name??''});
+            propState.delete(o.hash);
           }
           plan.set(action,changes);
           projectLinks(changes);
+        }else if(n<last&&step.kind==='metadata'&&meta[i].copy){
+          const list=(back?meta[i].before:meta[i].after)?.objects;
+          if(list){
+            const seen=new Set();
+            for(const o of list){
+              const f=o.flags??3;
+              seen.add(o.hash);
+              links.set(o.hash,o.parent??null);
+              propState.set(o.hash,{visible:!!(f&1),enabled:!!(f&2),name:o.name??''});
+            }
+            for(const row of nodes)if(!seen.has(row.nativeHash)){links.set(row.nativeHash,undefined);propState.delete(row.nativeHash);}
+            for(const [h] of [...links])if(!seen.has(h)){links.set(h,undefined);propState.delete(h);}
+            current=null;
+          }
         }
         if(step.kind!=='ui')continue;
         projection??=historyRows(nodes);
         const state=FrameHash.openSnapshot(stack[i]);
-        if(state.parentEdits||state.groupEdits||state.rowOrder||state.instanceEdit){
-          const writes=prepareHistoryWrite(state,back,links,projection);
+        if(state.parentEdits||state.groupEdits||state.rowOrder||state.instanceEdit||state.propertyBatch){
+          const writes=prepareHistoryWrite(state,back,links,projection,propState);
           plan.set(stack[i],writes);
           if(writes.parents)for(const [hash,row] of writes.parents)links.set(hash,row.parent);
           if(writes.groups)projectLinks(writes.groups);
         }
-        if(n<last&&state.nodes&&!frameStableRows.has(stack[i])){
-          projection=historyRows(state.nodes);
-          if(state.groupEdits)continue;
-          if(!current){
-            current=new Set(nodes.map(n=>n.nativeHash));
-            for(const [hash,parent] of links)if(parent===undefined)current.delete(hash);else current.add(hash);
+        if(n<last&&state.shapeEdit){
+          for(const r of state.shapeEdit){
+            const slot=projection.slotOf(r.hash);
+            const prev=propState.get(r.hash)??(slot===0xffffffff?null:projection.at(slot))??frameNodeByHash(r.hash);
+            if(prev)propState.set(r.hash,{visible:!!prev.visible,enabled:!!prev.enabled,name:r.name});
           }
-          const next=new Set(),ids=new Map();
-          for(const n of state.nodes){next.add(n.nativeHash);ids.set(n.id,n.nativeHash);}
-          for(const hash of current)if(!next.has(hash))links.set(hash,undefined);
-          for(const n of state.nodes)if(!current.has(n.nativeHash))
-            links.set(n.nativeHash,n.parent==null?null:ids.get(n.parent));
-          current=next;
+        }
+        if(n<last&&state.nodes){
+          propState.clear();
+          projection=historyRows(state.nodes);
+          if(!frameStableRows.has(stack[i])&&!state.groupEdits){
+            if(!current){
+              current=new Set(nodes.map(n=>n.nativeHash));
+              for(const [hash,parent] of links)if(parent===undefined)current.delete(hash);else current.add(hash);
+            }
+            const next=new Set(),ids=new Map();
+            for(const n of state.nodes){next.add(n.nativeHash);ids.set(n.id,n.nativeHash);}
+            for(const hash of current)if(!next.has(hash))links.set(hash,undefined);
+            for(const n of state.nodes)if(!current.has(n.nativeHash))
+              links.set(n.nativeHash,n.parent==null?null:ids.get(n.parent));
+            current=next;
+          }
         }
       }
       return plan;
@@ -76992,16 +77216,21 @@ return splinePipelinePromise;
               else if (!frameConstraintHierarchyValid(n,nextParent))
                 fail('INVALID_ARGUMENT','Invalid constraint after detachment');
             }
-            const compact=!!change&&!detached&&!frameBatchDepth&&n.type==='group'&&elementMode==='object'&&
-              a.name===undefined&&a.visible===undefined&&a.enabled===undefined&&a.params===undefined;
-            commitParentChanges(change ? [change] : [], () => {
-                if(a.name!==undefined||a.visible!==undefined||a.enabled!==undefined)frameAssignProperties(n,a);
-                const prior = hardwareName(n), auto = n.name === prior;
-                Object.assign(n.params, commandParameterPatch(n, params));
-                if (n.type === 'instance' && params?.file === '') delete n.fileMount;
-                if (a.name === undefined && auto) n.name = hardwareName(n);
-              },{compact});
-            committed = true;
+            if(!change?.changed&&a.params===undefined&&!detached&&!frameBatchDepth&&n.nativeHash){
+              if(a.name!==undefined||a.visible!==undefined||a.enabled!==undefined)frameWriteProperties([[n,a]]);
+              committed=true;
+            }else{
+              const compact=!!change&&!detached&&!frameBatchDepth&&n.type==='group'&&elementMode==='object'&&
+                a.name===undefined&&a.visible===undefined&&a.enabled===undefined&&a.params===undefined;
+              commitParentChanges(change ? [change] : [], () => {
+                  if(a.name!==undefined||a.visible!==undefined||a.enabled!==undefined)frameAssignProperties(n,a);
+                  const prior = hardwareName(n), auto = n.name === prior;
+                  Object.assign(n.params, commandParameterPatch(n, params));
+                  if (n.type === 'instance' && params?.file === '') delete n.fileMount;
+                  if (a.name === undefined && auto) n.name = hardwareName(n);
+                },{compact});
+              committed = true;
+            }
           } finally {
             if (detached) {
               frameBatchDepth--;
@@ -79940,7 +80169,7 @@ return splinePipelinePromise;
       saveGLB,
       loadHash,
       syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows, commitInstanceSource, syncInstanceSource,
-      prepareHistoryWrite, publishParentWrites, groupSnapshot, exchangeHierarchyEdit,
+      preparePropertyWrite, prepareHistoryWrite, publishParentWrites, groupSnapshot, exchangeHierarchyEdit,
       syncVisibilityFast,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
         action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(

@@ -225,7 +225,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_selection_roots_v1
     _frame_wasm_browser_rows_v1
     _frame_wasm_stock_layout_v1
-    _frame_wasm_properties_v1
+    _frame_wasm_property_plan_v1
+    _frame_wasm_property_replay_v1
+    _frame_wasm_property_paint_v1
     _frame_wasm_visibility_v1
     _frame_wasm_reveal_row_v1
     _frame_wasm_order_selection_v1

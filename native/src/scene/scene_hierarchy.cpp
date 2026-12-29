@@ -3237,19 +3237,12 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
 
     // Helper to disable + hide baked generator in one Undo so consumed child sources never double-render!
     auto disableAndHideGenerator = [&](HistoryEntry& hist) {
-        const bool wasEnabled = (flags_[gSlot] & kEntityEnabled) != 0;
-        const bool wasVisible = (flags_[gSlot] & kEntityVisible) != 0;
-        if (wasEnabled) {
+        if (recordUndo) {
+            const PropertyUpdate update{genId, {}, false, false};
+            applyProperties({&update, 1}, hist);
+        } else {
             setEnabled(genId, false);
-            if (recordUndo) {
-                hist.ops.push_back(HistoryEntityMetaOp::make<bool>(guids_[gSlot], EntityMetaField::Enabled, true, false));
-            }
-        }
-        if (wasVisible) {
             setVisible(genId, false);
-            if (recordUndo) {
-                hist.ops.push_back(HistoryEntityMetaOp::make<bool>(guids_[gSlot], EntityMetaField::Visible, true, false));
-            }
         }
     };
 

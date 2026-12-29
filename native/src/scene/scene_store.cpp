@@ -93,12 +93,12 @@ u64 HistoryEntry::approxBytes() const {
             } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
                 total += vectorHeapBytes(item.keys) + vectorHeapBytes(item.placements) +
                          vectorHeapBytes(item.retired) + vectorHeapBytes(item.selection.ordered);
+            } else if constexpr (std::is_same_v<T, editor::property::PropertyBatch>) {
+                total += item.heapBytes();
             } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
                 std::visit([&](const auto& pay) {
                     using P = std::decay_t<decltype(pay)>;
-                    if constexpr (std::is_same_v<P, MetaBeforeAfter<std::string>>) {
-                        total += stringHeapBytes(pay.before) + stringHeapBytes(pay.after);
-                    } else if constexpr (std::is_same_v<P, MetaBeforeAfter<InstanceParams>>) {
+                    if constexpr (std::is_same_v<P, MetaBeforeAfter<InstanceParams>>) {
                         total += stringHeapBytes(pay.before.externalFile) + stringHeapBytes(pay.after.externalFile);
                     } else if constexpr (std::is_same_v<P, MetaBeforeAfter<CameraParams>>) {
                         total += cameraHeapBytes(pay.before) + cameraHeapBytes(pay.after);

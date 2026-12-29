@@ -363,6 +363,40 @@ async function objectRevealChecks(page){
     if(i===1)assert.equal(r.scroll,checks[0].detail.scroll);
     checks.push({name:'Reveal selection '+i,pass:true,detail:r});timings.push({name:'Reveal '+i,ms,budgetMs:1000});
   }
+  // Browser flag paint: Escape cancels live competing-camera preview without losing Redo; release commits 1 Undo.
+  await call('scene.new');
+  const camA=(await call('scene.create',{type:'render',name:'PaintCamA'})).hash;
+  const camB=(await call('scene.create',{type:'render',name:'PaintCamB'})).hash;
+  const box=(await call('scene.create',{type:'cube',name:'PaintBox'})).hash;
+  await call('scene.update',{id:box,name:'PaintBox2'});
+  await call('edit.history',{action:'undo'});
+  const histBeforePaint=await call('edit.history',{action:'status'});
+  const rowA=await page.evaluate(h=>'row-'+frameNodeByHash(h).id,camA);
+  const enA=await page.locator(`#${rowA} .ob-enable`).boundingBox();
+  assert.ok(enA,'Camera A enable button visible');
+  await page.mouse.move(enA.x+enA.width/2,enA.y+enA.height/2);
+  await page.mouse.down();
+  const previewState=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled,btnA:document.getElementById('row-'+frameNodeByHash(a).id)?.querySelector('.ob-enable')?.getAttribute('aria-pressed')}),[camA,camB]);
+  assert.equal(previewState.a,true);assert.equal(previewState.b,false);assert.equal(previewState.btnA,'true');
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  const afterCancel=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled,btnA:document.getElementById('row-'+frameNodeByHash(a).id)?.querySelector('.ob-enable')?.getAttribute('aria-pressed'),btnB:document.getElementById('row-'+frameNodeByHash(b).id)?.querySelector('.ob-enable')?.getAttribute('aria-pressed')}),[camA,camB]);
+  const histAfterCancel=await call('edit.history',{action:'status'});
+  assert.equal(afterCancel.a,false);assert.equal(afterCancel.b,true);assert.equal(afterCancel.btnA,'false');assert.equal(afterCancel.btnB,'true');
+  assert.equal(histAfterCancel.undoDepth,histBeforePaint.undoDepth);
+  assert.equal(histAfterCancel.redoDepth,histBeforePaint.redoDepth);
+  checks.push({name:'Browser Enable paint Escape restores competing cameras and preserves Redo',pass:true,detail:afterCancel});
+  // Commit paint on release -> 1 Undo restores CamB and Redo switches back to CamA.
+  await page.mouse.click(enA.x+enA.width/2,enA.y+enA.height/2);
+  const afterCommit=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled}),[camA,camB]);
+  assert.equal(afterCommit.a,true);assert.equal(afterCommit.b,false);
+  await call('edit.history',{action:'undo'});
+  const afterUndo=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled}),[camA,camB]);
+  assert.equal(afterUndo.a,false);assert.equal(afterUndo.b,true);
+  await call('edit.history',{action:'redo'});
+  const afterRedo=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled}),[camA,camB]);
+  assert.equal(afterRedo.a,true);assert.equal(afterRedo.b,false);
+  checks.push({name:'Browser Enable paint commit + Undo/Redo uses portable PropertyBatch',pass:true,detail:{afterCommit,afterUndo,afterRedo}});
   await call('scene.new');
   return {pass:true,checks,timings};
 }

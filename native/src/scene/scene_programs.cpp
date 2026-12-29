@@ -19,6 +19,8 @@ struct ProgramChangeLog {
         FrameFieldEntry after{};
     };
     std::vector<FieldDelta>          fields;
+    SceneStore::FlagChanges          visibleChanges;
+    SceneStore::FlagChanges          enableChanges;
     std::vector<HistoryEntityMetaOp> metaOps;
     struct TagDelta {
         Guid128          guid{};
@@ -138,11 +140,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
 
     if (p == "visible" || p == "enabled") {
         const bool enable = p == "enabled";
-        SceneStore::FlagChanges previous;
-        self.setPropertyFlag(target, enable, boolVal, log ? &previous : nullptr);
-        if (log) for (const auto& [id, before] : previous)
-            log->metaOps.push_back(HistoryEntityMetaOp::make(self.guids()[self.toDense(id)],
-                enable ? EntityMetaField::Enabled : EntityMetaField::Visible, before, !before));
+        self.setPropertyFlag(target, enable, boolVal, log ? &(enable ? log->enableChanges : log->visibleChanges) : nullptr);
         return true;
     }
     if (p == "physics.enabled") {
@@ -414,6 +412,22 @@ u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& p
             hist.ops.push_back(HistoryMaterialOp{matIdx, false, pair.first, pair.second});
         }
     }
+
+    auto appendProgramFlags = [&](bool enable, const SceneStore::FlagChanges& changes) {
+        if (changes.empty()) return;
+        std::vector<editor::property::PaintRow> rows;
+        rows.reserve(changes.size());
+        for (const auto& [id, before] : changes) {
+            const u32 slot = handles_.toDense(id);
+            if (slot == kInvalidU32) continue;
+            rows.push_back({guids_[slot], before, (flags_[slot] & (enable ? kEntityEnabled : kEntityVisible)) != 0u});
+        }
+        editor::property::PropertyBatch batch;
+        if (editor::property::finishPropertyPaint(enable, rows, true, batch) && !batch.empty())
+            hist.ops.emplace_back(std::move(batch));
+    };
+    appendProgramFlags(false, log.visibleChanges);
+    appendProgramFlags(true, log.enableChanges);
 
     if (!log.metaOps.empty()) {
         std::vector<HistoryEntityMetaOp> coalesced;

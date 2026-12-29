@@ -2072,7 +2072,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (!scene.isInstanceLinkValid(id, source))
                     return {false, "Object reference would create a dependency cycle", {}, "INVALID_ARGUMENT"};
             }
-            if (update.name || update.visible || update.enabled) scene.applyProperties({&update, 1}, he);
+            if (update.name || update.visible || update.enabled) {
+                if (!scene.applyProperties({&update, 1}, he))
+                    return {false, "Invalid native name", {}, "INVALID_ARGUMENT"};
+            }
 
             bool paramsChanged = false;
             const size_t matsBeforeParams = scene.materials().size();
@@ -2093,8 +2096,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 const auto beforeName = scene.names()[scene.toDense(id)];
                 paramsChanged = applyCanonicalParams(id, pobj, reference, &he);
                 const auto& afterName = scene.names()[scene.toDense(id)];
-                if (beforeName != afterName)
-                    he.ops.emplace_back(HistoryEntityMetaOp::make(g, EntityMetaField::Name, beforeName, afterName));
+                if (beforeName != afterName) {
+                    editor::property::PropertyBatch nameBatch;
+                    const editor::property::PropertyRequest req{g, 0u, editor::property::Name, 0u, beforeName, afterName};
+                    if (editor::property::planPropertyEdits({&req, 1}, nameBatch) == editor::property::PlanStatus::Ok && !nameBatch.empty())
+                        he.ops.emplace_back(std::move(nameBatch));
+                }
                 if (paramsChanged && meshes) scene.publishCad(*meshes);
             }
 

@@ -1050,8 +1050,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 }
                 struct OwnerBag {
                     Guid128 guid{};
-                    std::optional<std::string> beforeName, afterName;
-                    std::optional<bool> beforeVis, afterVis;
                     std::optional<parametric::ParamSolidDesc> beforeSolid, afterSolid;
                     std::optional<SplinePatchParams> beforePatch, afterPatch;
                     std::optional<cad::UniteParams> beforeUnite, afterUnite;
@@ -1059,15 +1057,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     std::optional<CameraParams> beforeCamera, afterCamera;
                     std::optional<StockAssetParams> beforeStock, afterStock;
                     std::vector<std::pair<Guid128, std::pair<u32, f64>>> beforeMeshCrease, afterMeshCrease;
-                    bool touchedName = false, touchedVis = false, touchedParams = false, touchedMeshCrease = false;
+                    bool touchedParams = false, touchedMeshCrease = false;
                     bool capturedParams = false;
 
-                    bool changed() const { return touchedName || touchedVis || touchedParams; }
+                    bool changed() const { return touchedParams; }
                     u64 nestedBytes() const {
                         using namespace store_detail;
                         u64 bytes = vectorHeapBytes(beforeMeshCrease) + vectorHeapBytes(afterMeshCrease);
-                        if (beforeName) bytes += stringHeapBytes(*beforeName);
-                        if (afterName) bytes += stringHeapBytes(*afterName);
                         if (beforeSolid) bytes += solidHeapBytes(*beforeSolid) + solidHeapBytes(*afterSolid);
                         if (beforePatch) bytes += patchUvHeapBytes(beforePatch->patchUV) + patchUvHeapBytes(afterPatch->patchUV);
                         if (beforePlant) bytes += plantHeapBytes(*beforePlant) + plantHeapBytes(*afterPlant);
@@ -1102,11 +1098,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         b.guid = guid;
                         bagOrder.push_back(guid);
                     }
-                    // Metadata alone must not snapshot an owner's patch UVs or library slots.
-                    const auto& field = ref.field->strVal;
-                    if (field == "name") b.beforeName = scene.names()[sl];
-                    else if (field == "visible") b.beforeVis = (scene.flags()[sl] & kEntityVisible) != 0u;
-                    else if (!b.capturedParams) {
+                    // Metadata uses the portable PropertyBatch path without snapshotting params.
+                    if (!b.capturedParams) {
                         b.capturedParams = true;
                         if (const auto* ps = scene.paramSolidDesc(eid)) { b.beforeSolid = *ps; b.afterSolid = *ps; }
                         if (const auto* sp = scene.splinePatchParams(eid)) { b.beforePatch = *sp; b.afterPatch = *sp; }
@@ -1238,15 +1231,16 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     bag.touchedParams |= setPlantProperty(*bag.afterPlant, "type", *ref.value);
                 }
 
+                std::vector<SceneStore::PropertyUpdate> propUpdates;
                 for (const auto& ref : refs) {
-                    OwnerBag& bag = getBag(ref);
                     const FrameValue* fl = ref.field;
                     const FrameValue* vl = ref.value;
                     if (fl->strVal == "name" && vl->kind == FrameValue::Kind::String) {
-                        if (vl->strVal != *bag.beforeName) { bag.afterName = vl->strVal; bag.touchedName = true; }
+                        propUpdates.push_back({ref.eid, vl->strVal, {}, {}});
                     } else if (fl->strVal == "visible" && vl->kind == FrameValue::Kind::Bool) {
-                        if (vl->boolVal != *bag.beforeVis) { bag.afterVis = vl->boolVal; bag.touchedVis = true; }
+                        propUpdates.push_back({ref.eid, {}, vl->boolVal, {}});
                     } else if (fl->strVal.starts_with("param:")) {
+                        OwnerBag& bag = getBag(ref);
                         const std::string_view pName = std::string_view(fl->strVal).substr(6);
                         if (pName == "crease angle") {
                             const f64 target = vl->dblVal;
@@ -1338,6 +1332,12 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
 
                 size_t changedCount = 0;
                 for (const auto& g : bagOrder) if (bags.at(g).changed()) ++changedCount;
+                HistoryEntry entry{};
+                entry.label = "Fields Write";
+                if (!propUpdates.empty()) {
+                    if (!scene.applyProperties(propUpdates, entry))
+                        return {false, "Invalid native name", {}, "INVALID_ARGUMENT"};
+                }
                 if (changedCount) {
                     // Allocate COW mesh slots upfront for any shared crease-angle owners.
                     std::vector<u32> creaseMeshLeases;
@@ -1373,8 +1373,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         for (const auto& b : items) {
                             const EntityId eid = targetScene.findByGuid(b.guid);
                             if (!eid.isValid() || !targetScene.isAlive(eid)) continue;
-                            if (b.touchedName) targetScene.setName(eid, forward ? *b.afterName : *b.beforeName);
-                            if (b.touchedVis)  targetScene.setVisible(eid, forward ? *b.afterVis : *b.beforeVis);
                             if (b.touchedParams) {
                                 if (b.beforeSolid && b.afterSolid) {
                                     targetScene.setParamSolidDesc(eid, forward ? *b.afterSolid : *b.beforeSolid, false);
@@ -1435,11 +1433,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     op.meshLeases = std::move(creaseMeshLeases);
                     op.sceneUndoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, false); };
                     op.sceneRedoFn = [applyBags, items](SceneStore& self) { applyBags(self, *items, true); };
-                    HistoryEntry entry{};
-                    entry.label = "Fields Write";
                     entry.ops.emplace_back(std::move(op));
                     applyBags(scene, *items, true);
-                    scene.commitHistory(std::move(entry));
                     if (meshes && observeFieldRevisions() == state->fieldObservedRevisions) {
                         for (const auto& b : *items) {
                             if (b.touchedMeshCrease) {
@@ -1450,6 +1445,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         }
                     }
                 }
+                if (!entry.ops.empty()) scene.commitHistory(std::move(entry));
 
                 const u64 postRev = fieldGeneration();
                 const f64 postFrame = scene.animation().timeline().currentFrame;

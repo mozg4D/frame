@@ -21,51 +21,44 @@ std::vector<u32> SceneStore::enabledCameraSlots() const {
     return slots;
 }
 
-std::vector<editor::property::PropertyWrite<std::string_view>> SceneStore::propertyPlan(
-        std::span<const PropertyUpdate> changes) const {
+editor::property::PlanStatus SceneStore::propertyPlan(
+        std::span<const PropertyUpdate> changes, editor::property::PropertyBatch& out) const {
     using namespace editor::property;
-    std::vector<PropertyWrite<std::string_view>> rows;
-    rows.reserve(changes.size());
+    std::vector<PropertyRequest> requests;
+    requests.reserve(changes.size());
     bool activate = false;
     auto append = [&](u32 s, const PropertyUpdate& change) {
         const u32 before = (flags_[s] & kEntityVisible ? Visible : 0u) |
             (flags_[s] & kEntityEnabled ? Enabled : 0u) | (kinds_[s] == EntityKind::Camera ? Camera : 0u);
         const u32 mask = (change.name ? Name : 0u) | (change.visible ? Visible : 0u) | (change.enabled ? Enabled : 0u);
-        const u32 value = (change.visible.value_or(false) ? Visible : 0u) | (change.enabled.value_or(false) ? Enabled : 0u);
-        rows.push_back({s, before, mask, value, names_[s], change.name.value_or(names_[s])});
-        activate |= (before & Camera) && (value & Enabled);
+        const u32 after = (change.visible.value_or(false) ? Visible : 0u) | (change.enabled.value_or(false) ? Enabled : 0u);
+        requests.push_back({guids_[s], before, mask, after, names_[s], change.name.value_or(names_[s])});
+        activate |= (before & Camera) && (mask & Enabled) && (after & Enabled);
     };
     for (const auto& change : changes) {
         const auto s = handles_.toDense(change.id);
         if (s != kInvalidU32) append(s, change);
     }
     if (activate) for (u32 s : enabledCameraSlots())
-        if (std::ranges::none_of(rows, [s](const auto& row) { return row.slot == s; })) append(s, {});
-    projectProperties<std::string_view>(rows);
-    return rows;
+        if (std::ranges::none_of(requests, [g = guids_[s]](const auto& row) { return row.owner == g; })) append(s, {});
+    return planPropertyEdits(requests, out);
 }
 
-void SceneStore::applyProperties(std::span<const PropertyUpdate> changes, HistoryEntry& history) {
+bool SceneStore::applyProperties(std::span<const PropertyUpdate> changes, HistoryEntry& history) {
     using namespace editor::property;
-    for (const auto& r : propertyPlan(changes)) {
-        const auto id = entityIds_[r.slot];
-        const auto guid = guids_[r.slot];
-        if (r.mask & Name) {
-            history.ops.emplace_back(HistoryEntityMetaOp::make(guid, EntityMetaField::Name,
-                std::string(r.previous), std::string(r.next)));
-            setName(id, std::string(r.next));
-        }
-        if (r.mask & Visible) {
-            const bool value = (r.value & Visible) != 0;
-            history.ops.emplace_back(HistoryEntityMetaOp::make(guid, EntityMetaField::Visible, !value, value));
-            setVisible(id, value);
-        }
-        if (r.mask & Enabled) {
-            const bool value = (r.value & Enabled) != 0;
-            history.ops.emplace_back(HistoryEntityMetaOp::make(guid, EntityMetaField::Enabled, !value, value));
-            publishEnabled(r.slot, value);
-        }
+    PropertyBatch batch;
+    if (propertyPlan(changes, batch) != PlanStatus::Ok) return false;
+    if (batch.empty()) return true;
+    for (const auto& edit : batch.edits) {
+        const auto id = findByGuid(edit.owner);
+        if (!id.isValid()) continue;
+        const auto slot = handles_.toDense(id);
+        if (edit.mask & Name) setName(id, edit.afterName);
+        if (edit.mask & Visible) setVisible(id, (edit.afterFlags & Visible) != 0u);
+        if (edit.mask & Enabled) publishEnabled(slot, (edit.afterFlags & Enabled) != 0u);
     }
+    history.ops.emplace_back(std::move(batch));
+    return true;
 }
 
 // Camera activation also edits the displaced camera. Preview and program
@@ -81,38 +74,48 @@ void SceneStore::setPropertyFlag(EntityId id, bool enable, bool value, FlagChang
     };
     if (enable && value && kinds_[slot] == EntityKind::Camera) {
         const PropertyUpdate update{id, {}, {}, true};
-        for (const auto& row : propertyPlan({&update, 1}))
-            if (row.mask & Enabled) write(row.slot, (row.value & Enabled) != 0);
+        PropertyBatch batch;
+        if (propertyPlan({&update, 1}, batch) == PlanStatus::Ok) {
+            for (const auto& edit : batch.edits) {
+                if (!(edit.mask & Enabled)) continue;
+                const auto eid = findByGuid(edit.owner);
+                if (eid.isValid()) write(handles_.toDense(eid), (edit.afterFlags & Enabled) != 0u);
+            }
+        }
     } else write(slot, value);
 }
 
 void SceneStore::finishPropertyPaint(bool enable, FlagChanges& previous, bool commit) {
-    HistoryEntry edit;
-    std::unordered_set<u32> cameras;
-    // The same camera can be displaced and then visited directly. Compare
-    // the first prior value with the live result and keep no intermediate states.
+    using namespace editor::property;
+    std::vector<PaintRow> rows;
+    rows.reserve(previous.size());
     for (const auto& [id, before] : previous) {
         const auto slot = handles_.toDense(id);
-        if (slot == kInvalidU32 || (enable && kinds_[slot] == EntityKind::Camera && !cameras.insert(id.raw).second)) continue;
-        const bool after = (flags_[slot] & (enable ? kEntityEnabled : kEntityVisible)) != 0;
-        if (before == after) continue;
-        if (commit) edit.ops.emplace_back(HistoryEntityMetaOp::make(guids_[slot],
-            enable ? EntityMetaField::Enabled : EntityMetaField::Visible, before, after));
-        else if (enable) publishEnabled(slot, before);
-        else setVisible(id, before);
+        if (slot == kInvalidU32) continue;
+        rows.push_back({guids_[slot], before, (flags_[slot] & (enable ? kEntityEnabled : kEntityVisible)) != 0u});
     }
     previous.clear();
-    if (!edit.ops.empty()) {
+    PropertyBatch batch;
+    if (!editor::property::finishPropertyPaint(enable, rows, commit, batch) || batch.empty()) return;
+    if (commit) {
+        HistoryEntry edit;
         edit.label = enable ? "Toggle Enable" : "Toggle Visibility";
+        edit.ops.emplace_back(std::move(batch));
         commitHistory(std::move(edit));
+    } else {
+        for (const auto& edit : batch.edits) {
+            const auto id = findByGuid(edit.owner);
+            if (!id.isValid()) continue;
+            if (enable) publishEnabled(handles_.toDense(id), (edit.afterFlags & Enabled) != 0u);
+            else setVisible(id, (edit.afterFlags & Visible) != 0u);
+        }
     }
 }
 
 static bool changeProperties(SceneStore& scene, std::span<const SceneStore::PropertyUpdate> changes, const char* label) {
     HistoryEntry history{};
     history.label = label;
-    scene.applyProperties(changes, history);
-    if (history.ops.empty()) return false;
+    if (!scene.applyProperties(changes, history) || history.ops.empty()) return false;
     scene.commitHistory(std::move(history));
     return true;
 }
@@ -725,7 +728,10 @@ bool SceneStore::setPlantParamsAndNameWithUndo(EntityId id, const plants::PlantP
         h.ops.push_back(HistoryEntityMetaOp::make<plants::PlantParams>(guids_[slot], EntityMetaField::PlantParams, beforeP, afterP));
     }
     if (!newName.empty() && newName != beforeName) {
-        h.ops.push_back(HistoryEntityMetaOp::make<std::string>(guids_[slot], EntityMetaField::Name, beforeName, newName));
+        editor::property::PropertyBatch nameBatch;
+        const editor::property::PropertyRequest req{guids_[slot], 0u, editor::property::Name, 0u, beforeName, newName};
+        if (editor::property::planPropertyEdits({&req, 1}, nameBatch) == editor::property::PlanStatus::Ok && !nameBatch.empty())
+            h.ops.emplace_back(std::move(nameBatch));
     }
     commitHistory(std::move(h));
     return true;

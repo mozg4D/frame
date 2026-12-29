@@ -602,6 +602,49 @@ class ReplayProjection {
     // The same owner can be rebound several times in one atomic edit.
     // Project just its Object GUID. A file binding has no Object endpoint.
     std::optional<std::unordered_map<Guid128, Link, Guid128Hash>> sources;
+    struct ProjectedProps {
+        u32 flags = 0;
+        std::string name;
+    };
+    std::optional<std::unordered_map<Guid128, ProjectedProps, Guid128Hash>> props;
+    void projectProperty(Guid128 owner, u8 entityFlags, std::string_view name) {
+        if (!props) return;
+        const u32 f = ((entityFlags & kEntityVisible) ? editor::property::Visible : 0u) |
+                      ((entityFlags & kEntityEnabled) ? editor::property::Enabled : 0u);
+        props->insert_or_assign(owner, ProjectedProps{f, std::string(name)});
+    }
+    bool propertyBatch(const editor::property::PropertyBatch& batch, bool undo) {
+        if (batch.edits.empty()) return false;
+        for (const auto& edit : batch.edits) {
+            if (!link(edit.owner)) return false;
+            editor::property::PropertyTarget target{};
+            if (props) {
+                auto it = props->find(edit.owner);
+                if (it == props->end()) {
+                    const auto id = scene.findByGuid(edit.owner);
+                    if (!id.isValid()) return false;
+                    const u32 sl = scene.toDense(id);
+                    const u32 f = ((scene.flags()[sl] & kEntityVisible) ? editor::property::Visible : 0u) |
+                                  ((scene.flags()[sl] & kEntityEnabled) ? editor::property::Enabled : 0u);
+                    it = props->emplace(edit.owner, ProjectedProps{f, scene.names()[sl]}).first;
+                }
+                if (!editor::property::resolvePropertyEdit(edit, {it->second.flags, it->second.name}, undo, target))
+                    return false;
+                const u32 fm = target.mask & editor::property::kFlagMask;
+                it->second.flags = (it->second.flags & ~fm) | (target.flags & fm);
+                if (target.mask & editor::property::Name) it->second.name.assign(target.name);
+            } else {
+                const auto id = scene.findByGuid(edit.owner);
+                if (!id.isValid()) return false;
+                const u32 sl = scene.toDense(id);
+                const u32 f = ((scene.flags()[sl] & kEntityVisible) ? editor::property::Visible : 0u) |
+                              ((scene.flags()[sl] & kEntityEnabled) ? editor::property::Enabled : 0u);
+                if (!editor::property::resolvePropertyEdit(edit, {f, scene.names()[sl]}, undo, target))
+                    return false;
+            }
+        }
+        return true;
+    }
     void projectSource(Guid128 owner, const InstanceParams& p) {
         if (sources) (*sources)[owner] = p.externalFile.empty() ? Link{p.sourceGuid} : Link{};
     }
@@ -657,6 +700,8 @@ class ReplayProjection {
     }
     bool lifetime(const EntitySnapshot& snap, bool restore) {
         if (restore && snap.hasInstance) projectSource(snap.guid, snap.instanceParams);
+        if (restore) projectProperty(snap.guid, snap.flags, snap.name);
+        else if (props) props->erase(snap.guid);
         const bool isGroup = snap.kind == EntityKind::Group;
         if (isGroup && !restore && !group(snap.guid)) return false;
         if (snap.groupPayload) {
@@ -698,6 +743,9 @@ public:
         if (ops.size() > 1 && std::any_of(ops.begin(), ops.end(), [](const HistoryOp& op) {
             return std::holds_alternative<editor::InstanceBinding>(op);
         })) sources.emplace();
+        if (ops.size() > 1 && std::any_of(ops.begin(), ops.end(), [](const HistoryOp& op) {
+            return std::holds_alternative<editor::property::PropertyBatch>(op);
+        })) props.emplace();
     }
 
     bool accept(const HistoryOp& op, bool undo) {
@@ -729,8 +777,11 @@ public:
                     if (!move(child, undo ? item.snap.guid : Guid128{})) return false;
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
-                for (const auto& rec : item.records)
+                for (const auto& rec : item.records) {
                     if (!lifetime(rec.guid, {}, undo)) return false;
+                    if (undo) projectProperty(rec.guid, rec.flags, "");
+                    else if (props) props->erase(rec.guid);
+                }
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
                 const auto current = link(item.edit.owner);
@@ -759,6 +810,8 @@ public:
                 return link(item.entityGuid).has_value();
             } else if constexpr (std::is_same_v<T, editor::InstanceBinding>) {
                 return binding(item, undo);
+            } else if constexpr (std::is_same_v<T, editor::property::PropertyBatch>) {
+                return propertyBatch(item, undo);
             } else if constexpr (std::is_same_v<T, HistoryMaterialOp>) {
                 auto hasMat = [&](Guid128 uid) -> bool {
                     if (!uid.isValid()) return false;
@@ -873,8 +926,12 @@ void SceneStore::finishAttributes(std::vector<AttributeEdit>& edits, const char*
         if (!isAlive(id)) continue;
         const auto& current = names_[toDense(id)];
         if (name != current) {
-            if (label) entry.ops.emplace_back(HistoryEntityMetaOp::make(guid, EntityMetaField::Name, std::move(name), current));
-            else setName(id, std::move(name));
+            if (label) {
+                editor::property::PropertyBatch nameBatch;
+                const editor::property::PropertyRequest req{guid, 0u, editor::property::Name, 0u, name, current};
+                if (editor::property::planPropertyEdits({&req, 1}, nameBatch) == editor::property::PlanStatus::Ok && !nameBatch.empty())
+                    entry.ops.emplace_back(std::move(nameBatch));
+            } else setName(id, std::move(name));
         }
         visitAttributes(*this, id, [&]<class T>(EntityMetaField field, const T* p) {
             auto* values = std::get_if<MetaBeforeAfter<T>>(&edit.payload);
@@ -1010,19 +1067,26 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
             if (!id.isValid()) { ok = false; return; }
             if (item.selection && !exchangeSelection(*item.selection)) { ok = false; return; }
             ok = installParentFrame(handles_.toDense(id), item.edit, isUndo, true);
+        } else if constexpr (std::is_same_v<T, editor::property::PropertyBatch>) {
+            for (const auto& edit : item.edits) {
+                const EntityId id = findByGuid(edit.owner);
+                if (!id.isValid()) { ok = false; return; }
+                const u32 slot = handles_.toDense(id);
+                const u32 liveFlags = ((flags_[slot] & kEntityVisible) ? editor::property::Visible : 0u) |
+                                      ((flags_[slot] & kEntityEnabled) ? editor::property::Enabled : 0u);
+                editor::property::PropertyTarget target{};
+                if (!editor::property::resolvePropertyEdit(edit, {liveFlags, names_[slot]}, isUndo, target)) {
+                    ok = false;
+                    return;
+                }
+                if (target.mask & editor::property::Name) setName(id, std::string(target.name));
+                if (target.mask & editor::property::Visible) setVisible(id, (target.flags & editor::property::Visible) != 0u);
+                if (target.mask & editor::property::Enabled) publishEnabled(slot, (target.flags & editor::property::Enabled) != 0u);
+            }
         } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
             EntityId id = findByGuid(item.entityGuid);
             if (!id.isValid()) { ok = false; return; }
             switch (item.field) {
-            case EntityMetaField::Name:
-                if (const auto* p = std::get_if<MetaBeforeAfter<std::string>>(&item.payload)) setName(id, isUndo ? p->before : p->after);
-                break;
-            case EntityMetaField::Visible:
-                if (const auto* p = std::get_if<MetaBeforeAfter<bool>>(&item.payload)) setVisible(id, isUndo ? p->before : p->after);
-                break;
-            case EntityMetaField::Enabled:
-                if (const auto* p = std::get_if<MetaBeforeAfter<bool>>(&item.payload)) setEnabled(id, isUndo ? p->before : p->after);
-                break;
             case EntityMetaField::MaterialId:
                 if (const auto* p = std::get_if<MetaBeforeAfter<u32>>(&item.payload)) setEntityMaterial(id, isUndo ? p->before : p->after);
                 break;

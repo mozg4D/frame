@@ -86,34 +86,6 @@ struct VisibilityRow {
 };
 bool projectVisibility(std::span<VisibilityRow> rows);
 
-// Only requested rows and the camera peers of an activation participate.
-// Names are borrowed views or request-local string identities. The resulting
-// mask describes both the forward write and its complete inverse.
-namespace property {
-enum Bit : u32 { Visible = 1, Enabled = 2, Name = 4, Camera = 8 };
-template<class Text>
-struct PropertyWrite {
-    u32 slot, before, mask, value;
-    Text previous, next;
-};
-template<class Text>
-void projectProperties(std::span<PropertyWrite<Text>> rows) {
-    u32 camera = kInvalidU32;
-    for (const auto& row : rows)
-        if ((row.before & Camera) && (row.mask & row.value & Enabled)) camera = row.slot;
-    for (auto& row : rows) {
-        if ((row.before & Camera) && camera != kInvalidU32) {
-            row.mask |= Enabled;
-            if (row.slot == camera) row.value |= Enabled;
-            else row.value &= ~Enabled;
-        }
-        row.mask &= ((row.before ^ row.value) & (Visible | Enabled)) |
-                    (row.previous != row.next ? Name : 0u);
-    }
-}
-
-} // namespace property
-
 // A history record holds stable identities in selection order. The host
 // resolves those identities in the document at this step, which may already
 // contain a restored group. A stale UI handle or dense slot is never an ID.

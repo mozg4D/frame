@@ -626,6 +626,24 @@ def require_affine_inverse_links(pc, web, objects, functions, exports, refs):
                 desktopStandalone=impl in pc, wasmStandalone=impl in web)
 
 
+def require_property_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 object property planning, paint, and typed replay across Desktop and WASM."""
+    impls = ('frame::editor::property::planPropertyEdits',
+             'frame::editor::property::resolvePropertyEdit',
+             'frame::editor::property::finishPropertyPaint')
+    abis = ('frame_wasm_property_plan_v1',
+            'frame_wasm_property_replay_v1',
+            'frame_wasm_property_paint_v1')
+    if ({'property_edit.cpp', 'scene_properties.cpp', 'scene_history.cpp'} - objects
+            or not set(impls) <= pc
+            or not set(abis) <= (functions & set(exports) & refs)):
+        raise ValueError('Missing portable object property link evidence')
+    return dict(desktop=impls[0], implementation=impls[0],
+                desktopOperations=list(impls), wasmExports=list(abis),
+                wasmPlanStandalone='frame::editor::property::planPropertyEdits' in web,
+                wasmReplayStandalone='frame::editor::property::resolvePropertyEdit' in web)
+
+
 def require_numeric_scrub_links(pc, web, objects, functions, exports, refs):
     """Verify typed input, keyboard and wheel steps, and scrubbing on both hosts."""
     impls = ('frame::editor::advanceNumericScrub', 'frame::editor::numericStepFor', 'frame::editor::numericEdit')
@@ -1022,6 +1040,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    position=dict(desktop=position[0], positionStandalone=position[0] in pc,
                                  positionHelper=position_helper, writeStandalone=position[1] in pc, wasmExports=position_abi),
                    affineInverse=require_affine_inverse_links(pc, web, objects, functions, exports, refs),
+                   propertyEdits=require_property_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

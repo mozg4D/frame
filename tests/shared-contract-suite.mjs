@@ -2213,6 +2213,138 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     }
   },{intent:'rejection'});
 
+  add('properties/unified-metadata-and-history','properties',async()=>{
+    const box=await create('cube','PropBox');
+    const cam1=await create('render','CamOne');
+    const cam2=await create('render','CamTwo');
+    const row=async id=>(await call('scene.inspect')).objects.find(o=>o.hash===id);
+    check('second created camera takes active Enable',(await row(cam1.hash)).enabled===false&&(await row(cam2.hash)).enabled===true);
+
+    // Rename (UTF-8 + empty) and visibility + no-op parent stay compact and reversible.
+    await call('scene.update',{id:box.hash,name:'Болт 🔩',visible:false});
+    check('scene.update publishes UTF-8 name and visibility',(await row(box.hash)).name==='Болт 🔩'&&(await row(box.hash)).visible===false);
+    await history('undo');
+    check('Undo restores original name and visibility',(await row(box.hash)).name==='PropBox'&&(await row(box.hash)).visible===true);
+    const statusBeforeNoop=await call('edit.history',{action:'status'});
+    await call('scene.update',{id:box.hash,name:'PropBox',visible:true,parent:''});
+    await rejected('scene.update',{id:box.hash,name:'bad\0name'});
+    const statusAfterNoop=await call('edit.history',{action:'status'});
+    check('no-op and invalid name preserve Redo branch',statusAfterNoop.undoDepth===statusBeforeNoop.undoDepth&&statusAfterNoop.redoDepth===statusBeforeNoop.redoDepth&&statusAfterNoop.redoDepth>=1,{statusBeforeNoop,statusAfterNoop});
+    await history('redo');
+    check('Redo survives no-op and rejection',(await row(box.hash)).name==='Болт 🔩'&&(await row(box.hash)).visible===false);
+
+    // Empty string name is a valid authored name.
+    await call('scene.update',{id:box.hash,name:''});
+    check('empty authored name round-trips',(await row(box.hash)).name==='');
+    await history('undo');
+    check('Undo from empty name restores previous UTF-8 name',(await row(box.hash)).name==='Болт 🔩');
+
+    // Atomic batch combining create + rename + hide + competing Camera Enable -> 1 Undo / 1 Redo.
+    const batchOk=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.create',args:{type:'cube',name:'BatchCube'},as:'c'},
+      {name:'scene.update',args:{id:{$ref:'c.hash'},name:'BatchRenamed',visible:false}},
+      {name:'scene.update',args:{id:cam1.hash,enabled:true}},
+    ]});
+    check('atomic property batch succeeds',batchOk.ok===true,batchOk);
+    const createdHash=batchOk.results[0].result.hash;
+    check('atomic batch applied rename, hide and Cam1 ownership',
+      (await row(createdHash)).name==='BatchRenamed'&&(await row(createdHash)).visible===false&&
+      (await row(cam1.hash)).enabled===true&&(await row(cam2.hash)).enabled===false);
+    await history('undo');
+    check('one Undo reverses entire atomic batch including Cam2 restoration',
+      !(await row(createdHash))&&(await row(cam1.hash)).enabled===false&&(await row(cam2.hash)).enabled===true);
+    await history('redo');
+    check('one Redo replays entire atomic batch including Cam1 ownership',
+      (await row(createdHash)).name==='BatchRenamed'&&(await row(createdHash)).visible===false&&
+      (await row(cam1.hash)).enabled===true&&(await row(cam2.hash)).enabled===false);
+
+    // Atomic rollback restores name, visible, competing camera and preserves prior Redo.
+    await history('undo');
+    const beforeFail=await call('edit.history',{action:'status'});
+    const batchFail=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.update',args:{id:box.hash,name:'Transient',visible:true}},
+      {name:'scene.update',args:{id:cam1.hash,enabled:true}},
+      {name:'scene.update',args:{id:'0'.repeat(32),name:'Missing'}},
+    ]});
+    const afterFail=await call('edit.history',{action:'status'});
+    check('failed atomic property batch rolls back all properties and preserves Redo',
+      batchFail.ok===false&&batchFail.rolledBack===true&&
+      (await row(box.hash)).name==='Болт 🔩'&&(await row(box.hash)).visible===false&&
+      (await row(cam1.hash)).enabled===false&&(await row(cam2.hash)).enabled===true&&
+      afterFail.undoDepth===beforeFail.undoDepth&&afterFail.redoDepth===beforeFail.redoDepth,
+      {batchFail,beforeFail,afterFail});
+
+    // fields.write metadata batch uses the unified property journal.
+    const fb=await call('fields.readBatch',{reads:[
+      {owner:box.hash,field:'name'},{owner:box.hash,field:'visible'},
+      {owner:cam1.hash,field:'name'},
+    ]});
+    await call('fields.write',{writes:[
+      {owner:box.hash,field:'name',value:'FieldNamed',epoch:fb.items[0].epoch,revision:fb.items[0].revision},
+      {owner:box.hash,field:'visible',value:true,epoch:fb.items[1].epoch,revision:fb.items[1].revision},
+      {owner:cam1.hash,field:'name',value:'CamAlpha',epoch:fb.items[2].epoch,revision:fb.items[2].revision},
+    ]});
+    check('fields.write metadata updates both owners',(await row(box.hash)).name==='FieldNamed'&&(await row(box.hash)).visible===true&&(await row(cam1.hash)).name==='CamAlpha');
+    await history('undo');
+    check('fields.write metadata Undo restores both owners',(await row(box.hash)).name==='Болт 🔩'&&(await row(box.hash)).visible===false&&(await row(cam1.hash)).name==='CamOne');
+    await history('redo');
+    check('fields.write metadata Redo restores both owners',(await row(box.hash)).name==='FieldNamed'&&(await row(box.hash)).visible===true&&(await row(cam1.hash)).name==='CamAlpha');
+
+    // Multi-camera sequential switch + reverse off in one atomic batch -> single Undo/Redo.
+    const cam3=await create('render','CamThree');
+    check('third created camera owns Enable exclusively',
+      (await row(cam1.hash)).enabled===false&&(await row(cam2.hash)).enabled===false&&(await row(cam3.hash)).enabled===true);
+    const camSeq=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.update',args:{id:cam1.hash,enabled:true}},
+      {name:'scene.update',args:{id:cam2.hash,enabled:true}},
+      {name:'scene.update',args:{id:cam2.hash,enabled:false}},
+    ]});
+    check('atomic multi-camera batch [A on, B on, B off] settles cleanly with no dual active cameras',
+      camSeq.ok===true&&(await row(cam1.hash)).enabled===false&&(await row(cam2.hash)).enabled===false&&(await row(cam3.hash)).enabled===false,
+      camSeq);
+    await history('undo');
+    check('Undo of multi-camera batch restores CamThree exclusively',
+      (await row(cam1.hash)).enabled===false&&(await row(cam2.hash)).enabled===false&&(await row(cam3.hash)).enabled===true);
+    await history('redo');
+    check('Redo of multi-camera batch replays all-off state cleanly',
+      (await row(cam1.hash)).enabled===false&&(await row(cam2.hash)).enabled===false&&(await row(cam3.hash)).enabled===false);
+
+    // Atomic duplicate of a hidden object followed by visibility show must survive Undo and Redo.
+    const hidden=await create('cube','HiddenSource');
+    await call('scene.update',{id:hidden.hash,visible:false});
+    const dupShow=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.duplicate',args:{ids:[hidden.hash]},as:'dup'},
+      {name:'scene.update',args:{id:{$ref:'dup.objects.0.hash'},visible:true}},
+    ]});
+    check('atomic duplicate(hidden) + show succeeds',dupShow.ok===true,dupShow);
+    const dupHash=dupShow.results[0].result.objects[0].hash;
+    check('duplicated hidden object is shown',(await row(dupHash))?.visible===true);
+    await history('undo');
+    check('Undo of duplicate(hidden) + show removes duplicate',!(await row(dupHash)));
+    await history('redo');
+    check('Redo of duplicate(hidden) + show restores shown duplicate',(await row(dupHash))?.visible===true);
+
+    // Atomic hardware shapeEdit auto-rename + PropertyBatch custom rename must survive Undo, Redo and rollback.
+    const bolt=await create('bolt','DIN 912 M6*20');
+    const boltInitial=(await row(bolt.hash)).name;
+    const boltBatch=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.update',args:{id:bolt.hash,params:{size:'M8'}}},
+      {name:'scene.update',args:{id:bolt.hash,name:'CustomBolt'}},
+    ]});
+    check('atomic bolt auto-rename + custom rename succeeds',boltBatch.ok===true&&(await row(bolt.hash)).name==='CustomBolt',boltBatch);
+    await history('undo');
+    check('Undo of bolt shapeEdit + rename restores initial auto-name',(await row(bolt.hash)).name===boltInitial);
+    await history('redo');
+    check('Redo of bolt shapeEdit + rename restores CustomBolt',(await row(bolt.hash)).name==='CustomBolt');
+    const boltFail=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.update',args:{id:bolt.hash,name:boltInitial}},
+      {name:'scene.update',args:{id:bolt.hash,params:{size:'M10'}}},
+      {name:'scene.update',args:{id:'0'.repeat(32),name:'Missing'}},
+    ]});
+    check('failed atomic rename + bolt shapeEdit rolls back cleanly',
+      boltFail.ok===false&&boltFail.rolledBack===true&&(await row(bolt.hash)).name==='CustomBolt',boltFail);
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

@@ -14,6 +14,7 @@ from contracts import APP, WEB, locate
 DECISIONS = {
     'portable single-root position': 'position',
     'portable affine inverse': 'affineInverse',
+    'portable object property edits': 'propertyEdits',
     'portable rescale': 'rescale',
     'portable numeric scrub': 'numericScrub',
     'portable numeric expression': 'numericExpression',
@@ -124,13 +125,19 @@ PARTIAL = {
     'scene.export': 'separate scene dependency discovery and HASH assembly',
     'uv.inspect': 'host UV storage access and separate desktop polygon diagnostics',
     'scene.create': 'separate constructors, reference lookup and installation',
-    'scene.update': 'separate metadata writers, asset resolution and history',
+    'scene.update': 'separate parameter writers, asset resolution and mixed history',
     'scene.convert': 'separate Instance materialization and generator conversion',
     'scene.connect': 'separate editable conversion, grouping and resource lifetimes',
 }
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4f', WEB, 'function framePropertySnapshot(', 'Reverse-only JS property snapshot encoder'),
+    ('U4f', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_properties_v1(', 'Mask-only property projection ABI'),
+    ('U4f', 'native/src/editor/selection.hpp', 'void projectProperties(', 'Header-only property projection stub'),
+    ('U4f', 'native/src/scene/scene_history.cpp', 'case EntityMetaField::Enabled:', 'Side-effect desktop Enabled history replay'),
+    ('U4f', 'native/src/editor/frame_ai_collaboration.cpp', 'if (b.touchedName) targetScene.setName(', 'Custom-closure desktop fields metadata replay'),
+    ('U4f', 'native/src/scene/scene_properties.cpp', 'std::unordered_set<u32> cameras;', 'Desktop-only property paint deduplication loop'),
     ('U4e', 'native/src/core/math.hpp', 'if (!std::isfinite(det) || std::abs(det) < 1e-100) return false;', 'Arbitrary native affine determinant threshold'),
     ('U4e', 'native/src/editor/frame_ai_editing.cpp', 'std::abs(delta.determinant3x3()) < 1e-24', 'Desktop transform determinant cutoff'),
     ('U4e', WEB, 'invDet = invS / d', 'Independent JavaScript affine inverse'),

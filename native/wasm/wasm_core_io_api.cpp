@@ -4,6 +4,7 @@
 #include "scene/scene_store.hpp"
 #include "editor/selection.hpp"
 #include "editor/parent_edit.hpp"
+#include "editor/property_edit.hpp"
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
@@ -1351,11 +1352,184 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_visibility_v1(editor::VisibilityRow* rows,
         editor::projectVisibility({rows, count});
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_properties_v1(editor::property::PropertyWrite<u32>* rows, u32 count) {
-    if (!count || !rows || count > UINT32_MAX / sizeof(*rows) ||
-        reinterpret_cast<uintptr_t>(rows) % alignof(u32) || !validInputBytes(rows, count * sizeof(*rows))) return 0;
-    editor::property::projectProperties<u32>({rows, count});
-    return 1;
+// Plan object property mutations (name, visible, enabled, competing Camera Enable),
+// returning an immutable binary PropertyBatch journal (0 bytes = no-op, handle 0 = error).
+FRAME_WASM_EXPORT uint32_t frame_wasm_property_plan_v1(const uint8_t* data, u32 bytes) {
+    setLastError("");
+    if (!data || bytes < 4u || !validInputBytes(data, bytes)) {
+        setLastError("Invalid property edit");
+        return 0u;
+    }
+    auto readU32 = [&](size_t& cursor, u32& v) -> bool {
+        if (cursor > bytes || bytes - cursor < sizeof(u32)) return false;
+        std::memcpy(&v, data + cursor, sizeof(u32));
+        cursor += sizeof(u32);
+        return true;
+    };
+    size_t cursor = 0;
+    u32 count = 0;
+    if (!readU32(cursor, count)) { setLastError("Invalid property edit"); return 0u; }
+    if (count == 0u) {
+        if (cursor != bytes) { setLastError("Invalid property edit"); return 0u; }
+        return storeBytesResult({});
+    }
+    if (static_cast<u64>(count) * 36ull > bytes - cursor) {
+        setLastError("Invalid property edit");
+        return 0u;
+    }
+    std::vector<editor::property::PropertyRequest> requests;
+    requests.reserve(count);
+    for (u32 i = 0; i < count; ++i) {
+        if (bytes - cursor < 36u) { setLastError("Invalid property edit"); return 0u; }
+        editor::property::PropertyRequest req{};
+        req.owner = Guid128::fromWireBytes(data + cursor);
+        cursor += 16u;
+        u32 beforeLen = 0, afterLen = 0;
+        if (!readU32(cursor, req.beforeFlags) || !readU32(cursor, req.mask) ||
+            !readU32(cursor, req.afterFlags) || !readU32(cursor, beforeLen) ||
+            !readU32(cursor, afterLen)) {
+            setLastError("Invalid property edit");
+            return 0u;
+        }
+        if (static_cast<u64>(beforeLen) + static_cast<u64>(afterLen) > bytes - cursor) {
+            setLastError("Invalid property edit");
+            return 0u;
+        }
+        if ((req.mask & editor::property::Name) == 0u && (beforeLen != 0u || afterLen != 0u)) {
+            setLastError("Invalid property edit");
+            return 0u;
+        }
+        req.beforeName = {reinterpret_cast<const char*>(data + cursor), beforeLen};
+        cursor += beforeLen;
+        req.afterName = {reinterpret_cast<const char*>(data + cursor), afterLen};
+        cursor += afterLen;
+        requests.push_back(req);
+    }
+    if (cursor != bytes) { setLastError("Invalid property edit"); return 0u; }
+
+    editor::property::PropertyBatch batch;
+    const auto status = editor::property::planPropertyEdits(requests, batch);
+    if (status == editor::property::PlanStatus::InvalidName) {
+        setLastError("Invalid native name");
+        return 0u;
+    }
+    if (status != editor::property::PlanStatus::Ok) {
+        setLastError("Invalid property edit");
+        return 0u;
+    }
+    if (batch.empty()) return storeBytesResult({});
+    std::vector<u8> out;
+    if (!editor::property::encodePropertyBatch(batch, out)) {
+        setLastError("Invalid property edit");
+        return 0u;
+    }
+    return storeBytesResult(std::move(out));
+}
+
+// Validate live or projected property states against an immutable PropertyBatch blob
+// and return resolved target writes for Undo (inverse=1) or Redo (inverse=0).
+FRAME_WASM_EXPORT uint32_t frame_wasm_property_replay_v1(const uint8_t* data, u32 bytes, u32 inverse) {
+    setLastError("");
+    if (inverse > 1u || !data || bytes < 4u || !validInputBytes(data, bytes)) {
+        setLastError("Invalid property history record");
+        return 0u;
+    }
+    auto readU32 = [&](size_t& cursor, u32& v) -> bool {
+        if (cursor > bytes || bytes - cursor < sizeof(u32)) return false;
+        std::memcpy(&v, data + cursor, sizeof(u32));
+        cursor += sizeof(u32);
+        return true;
+    };
+    size_t cursor = 0;
+    u32 blobLen = 0;
+    if (!readU32(cursor, blobLen) || blobLen == 0u || blobLen > bytes - cursor) {
+        setLastError("Invalid property history record");
+        return 0u;
+    }
+    editor::property::PropertyBatch batch;
+    if (!editor::property::decodePropertyBatch({data + cursor, blobLen}, batch)) {
+        setLastError("Invalid property history record");
+        return 0u;
+    }
+    cursor += blobLen;
+
+    std::vector<u8> out;
+    auto appendU32 = [&](u32 v) {
+        const size_t at = out.size();
+        out.resize(at + sizeof(u32));
+        std::memcpy(out.data() + at, &v, sizeof(u32));
+    };
+    appendU32(static_cast<u32>(batch.edits.size()));
+
+    for (const auto& edit : batch.edits) {
+        u32 liveFlags = 0, liveNameLen = 0;
+        if (!readU32(cursor, liveFlags) || !readU32(cursor, liveNameLen) ||
+            liveNameLen > bytes - cursor) {
+            setLastError("Invalid property history record");
+            return 0u;
+        }
+        if ((edit.mask & editor::property::Name) == 0u && liveNameLen != 0u) {
+            setLastError("Invalid property history record");
+            return 0u;
+        }
+        const std::string_view liveName{reinterpret_cast<const char*>(data + cursor), liveNameLen};
+        cursor += liveNameLen;
+
+        editor::property::PropertyTarget target{};
+        if (liveFlags == kInvalidU32 ||
+            !editor::property::resolvePropertyEdit(edit, {liveFlags, liveName}, inverse != 0u, target)) {
+            setLastError("Property history no longer matches this document");
+            return 0u;
+        }
+        appendU32(target.mask);
+        appendU32(target.flags);
+        const u32 outNameLen = (target.mask & editor::property::Name) ? static_cast<u32>(target.name.size()) : 0u;
+        appendU32(outNameLen);
+        if (outNameLen) out.insert(out.end(), target.name.begin(), target.name.end());
+    }
+    if (cursor != bytes) {
+        setLastError("Invalid property history record");
+        return 0u;
+    }
+    return storeBytesResult(std::move(out));
+}
+
+// Resolve a Browser flag-paint gesture into a committed PropertyBatch (commit=1)
+// or exact rollback batch restoring initial pre-gesture values (commit=0).
+FRAME_WASM_EXPORT uint32_t frame_wasm_property_paint_v1(const uint8_t* data, u32 bytes, u32 enable, u32 commit) {
+    setLastError("");
+    if (enable > 1u || commit > 1u || (bytes % 24u) != 0u || (bytes && (!data || !validInputBytes(data, bytes)))) {
+        setLastError("Invalid property paint state");
+        return 0u;
+    }
+    const u32 count = bytes / 24u;
+    if (count == 0u) return storeBytesResult({});
+    std::vector<editor::property::PaintRow> rows;
+    rows.reserve(count);
+    for (u32 i = 0; i < count; ++i) {
+        const u8* row = data + static_cast<size_t>(i) * 24u;
+        const Guid128 owner = Guid128::fromWireBytes(row);
+        u32 before = 0, current = 0;
+        std::memcpy(&before, row + 16u, 4u);
+        std::memcpy(&current, row + 20u, 4u);
+        if (before > 1u || current > 1u) {
+            setLastError("Invalid property paint state");
+            return 0u;
+        }
+        rows.push_back({owner, before != 0u, current != 0u});
+    }
+    editor::property::PropertyBatch batch;
+    if (!editor::property::finishPropertyPaint(enable != 0u, rows, commit != 0u, batch)) {
+        setLastError("Invalid property paint state");
+        return 0u;
+    }
+    if (batch.empty()) return storeBytesResult({});
+    std::vector<u8> out;
+    if (!editor::property::encodePropertyBatch(batch, out)) {
+        setLastError("Invalid property paint state");
+        return 0u;
+    }
+    return storeBytesResult(std::move(out));
 }
 
 FRAME_WASM_EXPORT double frame_wasm_reveal_row_v1(double scroll, double extent, double top, double height) {

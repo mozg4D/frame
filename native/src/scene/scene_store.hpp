@@ -7,6 +7,7 @@
 #include "editor/selection.hpp"
 #include "editor/history_journal.hpp"
 #include "editor/parent_edit.hpp"
+#include "editor/property_edit.hpp"
 #include "scene/cloner.hpp"
 #include "scene/lighting.hpp"
 #include "scene/scene_frame.hpp"
@@ -577,10 +578,7 @@ struct HistoryReparentOp {
 };
 
 enum class EntityMetaField : u8 {
-    Name = 0,
-    Visible,
-    Enabled,
-    MaterialId,
+    MaterialId = 0,
     Color,
     MeshIndex,
     InstanceParams,
@@ -615,8 +613,6 @@ struct MetaMeshBinding {
 
 using HistoryMetaPayload = std::variant<
     std::monostate,
-    MetaBeforeAfter<std::string>,
-    MetaBeforeAfter<bool>,
     MetaBeforeAfter<u32>,
     MetaBeforeAfter<MetaMeshBinding>,
     MetaBeforeAfter<InstanceParams>,
@@ -639,7 +635,7 @@ using HistoryMetaPayload = std::variant<
 
 struct HistoryEntityMetaOp {
     Guid128            entityGuid{};
-    EntityMetaField    field = EntityMetaField::Name;
+    EntityMetaField    field = EntityMetaField::MaterialId;
     HistoryMetaPayload payload{};
 
     template <typename T>
@@ -737,7 +733,8 @@ using HistoryOp = std::variant<
     HistoryAuthorOp,
     HistoryLocalizeOp,
     HistorySelectionOp,
-    editor::InstanceBinding>;
+    editor::InstanceBinding,
+    editor::property::PropertyBatch>;
 
 struct HistoryEntry {
     std::string            label;
@@ -872,7 +869,7 @@ public:
         std::optional<std::string_view> name;
         std::optional<bool> visible, enabled;
     };
-    void applyProperties(std::span<const PropertyUpdate> changes, HistoryEntry& history);
+    bool applyProperties(std::span<const PropertyUpdate> changes, HistoryEntry& history);
     bool setNameWithUndo(EntityId id, std::string name);
     bool setVisibleWithUndo(EntityId id, bool visible);
     bool setEnabledWithUndo(EntityId id, bool enabled);
@@ -1589,7 +1586,8 @@ private:
     std::vector<editor::VisibilityRow> displayRows() const;
     u32 localVisibility(u32 slot) const;
     u32 effectiveVisibility(u32 slot) const;
-    std::vector<editor::property::PropertyWrite<std::string_view>> propertyPlan(std::span<const PropertyUpdate> changes) const;
+    editor::property::PlanStatus propertyPlan(std::span<const PropertyUpdate> changes,
+                                              editor::property::PropertyBatch& out) const;
     void publishEnabled(u32 slot, bool enabled);
     void markVisibilityDirty(u32 slot);
     void markDirtySlot(u32 denseSlot);
