@@ -1,6 +1,66 @@
 // Zero-dependency ESM loader for Frame standalone WASM cores (works in Browser, Web Workers & Node.js).
 // Reads TypedArray views directly from WASM linear memory and releases C++ handles deterministically.
 
+function createFramePrimitives(te, td, unpackSpr1, unpackSgo1) {
+    const profile = {square:1, circle:2, polyhedron:3, helix:4, gear:5, pulley:6, text:7};
+    const solid = {cube:1, cylinder:2, tube:3, sphere:4, capsule:5, nut:6, washer:7, bolt:8};
+    function angle(p) {
+        const raw = Number.isFinite(+p.approximation) ? +p.approximation :
+            Number.isFinite(+p['angle approximation']) ? +p['angle approximation'] :
+            Number.isFinite(+p.subdivs) ? 360 / Math.max(3, +p.subdivs) : 10;
+        return Math.max(1, Math.min(180, Math.round(raw)));
+    }
+    const number = v => Number.isFinite(+v) ? +v : 0;
+    // A single allocation holds the Float64 fields followed by the two UTF-8 strings.
+    function invoke(ex, take, values, label, size, run) {
+        const a = label ? te.encode(label) : null, b = size ? te.encode(size) : null;
+        const n = a?.byteLength || 0, m = b?.byteLength || 0, bytes = values.length * 8 + n + m;
+        const ptr = bytes <= 0xffffffff ? ex.frame_wasm_alloc(bytes || 1) >>> 0 : 0;
+        if (!ptr) throw Error('Frame WASM OOM');
+        try {
+            const t = ptr + values.length * 8, s = t + n, buffer = ex.memory.buffer;
+            if (values.length) new Float64Array(buffer, ptr, values.length).set(values);
+            if (n) new Uint8Array(buffer, t, n).set(a);
+            if (m) new Uint8Array(buffer, s, m).set(b);
+            return take(run(ptr, n ? t : 0, n, m ? s : 0, m));
+        } finally { ex.frame_wasm_free(ptr); }
+    }
+    return {
+        splinePrimitive(ex, take, type, params, offset) {
+            const kind = profile[type], p = params || {}, text = type === 'text';
+            if (!Number.isInteger(kind)) throw Error('Unsupported spline primitive type: ' + type);
+            const fields = [
+                text ? p.textHeight ?? p['text height'] : p.w ?? p['side 1'], p.h ?? p['side 2'],
+                p.diameter, p.faces, p.startDiameter ?? p['start diameter'], p.endDiameter ?? p['end diameter'],
+                p.turns, p.pitch, p.teeth, p.module, p.boreDiameter ?? p['bore diameter']
+            ].map(number);
+            const label = text ? String(p.text ?? 'Text') : String(p.profile || 'GT2');
+            return unpackSpr1(invoke(ex, take, fields, label, '', (v, t, n) =>
+                ex.frame_wasm_spline_primitive(kind, v, t, n, angle(p), +!!offset)));
+        },
+        hardwareAutoName(ex, take, type, params) {
+            const kind = solid[type], p = params || {};
+            if (!(kind >= 6)) return null;
+            return td.decode(invoke(ex, take, [], String(p.type ?? ''), String(p.size ?? ''), (_, t, n, s, m) =>
+                ex.frame_wasm_hardware_auto_name(kind, t, n, s, m, Number(p.length) || 0)));
+        },
+        paramSolidCage(ex, take, type, params, offset, resolve) {
+            const kind = solid[type], p = params || {};
+            if (!Number.isInteger(kind)) throw Error('Unsupported parametric solid type: ' + type);
+            const fields = [
+                p.sizeX ?? p['size x'] ?? p.size, p.sizeY ?? p['size y'] ?? p.size, p.sizeZ ?? p['size z'] ?? p.size,
+                p.diameter, p.d1 ?? p['outer diameter'], p.d2 ?? p['inner diameter'],
+                type === 'capsule' ? p.cylinderHeight ?? p['cylinder height'] ?? p.height : p.height,
+                p.totalHeight ?? p['total height'], p.length, angle(p)
+            ].map(number);
+            const label = String((type === 'nut' ? p.kind : p.standard) || p.type || '');
+            const flags = (offset ? 1 : 0) | (resolve ? 2 : 0);
+            return unpackSgo1(invoke(ex, take, fields, label, String(p.size || ''), (v, t, n, s, m) =>
+                ex.frame_wasm_param_solid_cage(kind, v, t, n, s, m, flags)));
+        }
+    };
+}
+
 function readFrameHardware(ex, mem) {
   const header = ex.frame_wasm_hardware_catalog_v1();
   const h = new Uint32Array(mem.buffer, header, 10), d = new DataView(mem.buffer);
@@ -288,6 +348,7 @@ export async function loadFrameWasm(wasmSource) {
     const wasi = createMinimalWasiImports();
     const inst = await WebAssembly.instantiate(mod, wasi.imports);
     let hardware;
+    const primitives = createFramePrimitives(textEncoder, textDecoder, unpackSpr1, unpackSgo1);
     const ex = inst.exports;
     const mem = ex.memory;
     wasi.setMemory(mem);
@@ -1655,7 +1716,7 @@ export async function loadFrameWasm(wasmSource) {
             const pIn = allocBytes(packed.bytes);
             let h = 0;
             try {
-                h = ex.frame_wasm_fast_patch_compile(pIn, packed.bytes.byteLength);
+                h = ex.frame_wasm_fast_patch_compile(pIn, packed.bytes.byteLength, opts.bytes ?? 0, opts.binding ?? 0);
                 if (!h) throw new Error(lastError());
                 const hp = ex.frame_wasm_fast_patch_plan_header(h);
                 if (!hp) throw new Error('Invalid WASM FastPatch plan header');
@@ -2059,46 +2120,8 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
-        splinePrimitive(type, params = {}, applyOffset = false) {
-            const kindMap = { square: 1, circle: 2, polyhedron: 3, helix: 4, gear: 5, pulley: 6, text: 7 };
-            const kind = kindMap[type] || 0;
-            if (!kind) throw new Error('Unsupported spline primitive type: ' + type);
-            const p = params || {};
-            const n = (k1, k2) => {
-                const v = k2 !== undefined && p[k1] === undefined ? p[k2] : p[k1];
-                const num = Number(v);
-                return Number.isFinite(num) ? num : 0;
-            };
-            const rawApprox = Number.isFinite(+p.approximation) ? +p.approximation
-                : Number.isFinite(+p['angle approximation']) ? +p['angle approximation']
-                : Number.isFinite(+p.subdivs) ? 360 / Math.max(3, +p.subdivs)
-                : 10;
-            const approx = Math.max(1, Math.min(180, Math.round(rawApprox)));
-            const arr = new Float64Array(11);
-            arr[0] = type === 'text' ? n('textHeight', 'text height') : n('w', 'side 1');
-            arr[1] = n('h', 'side 2');
-            arr[2] = n('diameter');
-            arr[3] = n('faces');
-            arr[4] = n('startDiameter', 'start diameter');
-            arr[5] = n('endDiameter', 'end diameter');
-            arr[6] = n('turns');
-            arr[7] = n('pitch');
-            arr[8] = n('teeth');
-            arr[9] = n('module');
-            arr[10] = n('boreDiameter', 'bore diameter');
-            const profStr = type === 'text' ? String(p.text ?? 'Text') : String(p.profile || 'GT2');
-            const profBytes = textEncoder.encode(profStr);
-            const pArr = allocBytes(arr);
-            const pProf = profBytes.length ? allocBytes(profBytes) : 0;
-            let bytes;
-            try {
-                const h = ex.frame_wasm_spline_primitive(kind, pArr, pProf, profBytes.length, approx, applyOffset ? 1 : 0);
-                bytes = takeBytesHandle(h);
-            } finally {
-                if (pProf) ex.frame_wasm_free(pProf);
-                ex.frame_wasm_free(pArr);
-            }
-            return unpackSpr1(bytes);
+        splinePrimitive(type, params, offset = false) {
+            return primitives.splinePrimitive(ex, takeBytesHandle, type, params, offset);
         },
 
         splineFontControlBytes() {
@@ -2114,22 +2137,8 @@ export async function loadFrameWasm(wasmSource) {
             return (hardware ??= readFrameHardware(ex, mem)).select(kind, type, size, length, update);
         },
 
-        hardwareAutoName(type, params = {}) {
-            const kindMap = { nut: 6, washer: 7, bolt: 8 };
-            const kind = kindMap[type] || 0;
-            if (!kind) return null;
-            const typeBytes = textEncoder.encode(String(params.type || ''));
-            const sizeBytes = textEncoder.encode(String(params.size || ''));
-            const pType = typeBytes.length ? allocBytes(typeBytes) : 0;
-            const pSize = sizeBytes.length ? allocBytes(sizeBytes) : 0;
-            try {
-                const h = ex.frame_wasm_hardware_auto_name(kind, pType, typeBytes.length, pSize, sizeBytes.length, Number(params.length) || 0);
-                if (!h) throw new Error(lastError());
-                return textDecoder.decode(takeBytesHandle(h));
-            } finally {
-                if (pSize) ex.frame_wasm_free(pSize);
-                if (pType) ex.frame_wasm_free(pType);
-            }
+        hardwareAutoName(type, params) {
+            return primitives.hardwareAutoName(ex, takeBytesHandle, type, params);
         },
 
         affineTransform(positions, matrix, doubles = true, destination = null, destinationOffset = 0) {
@@ -2164,54 +2173,8 @@ export async function loadFrameWasm(wasmSource) {
             return result;
         },
 
-        paramSolidCage(type, params = {}, applyOffset = false) {
-            const kindMap = { cube: 1, cylinder: 2, tube: 3, sphere: 4, capsule: 5, nut: 6, washer: 7, bolt: 8 };
-            const kind = kindMap[type] || 0;
-            if (!kind) throw new Error('Unsupported parametric solid type: ' + type);
-            const p = params || {};
-            const num = (...keys) => {
-                for (const k of keys) {
-                    if (p[k] !== undefined && p[k] !== null) {
-                        const v = Number(p[k]);
-                        if (Number.isFinite(v)) return v;
-                    }
-                }
-                return 0;
-            };
-            const rawApprox = Number.isFinite(+p.approximation) ? +p.approximation
-                : (p['angle approximation'] !== undefined && Number.isFinite(+p['angle approximation']) ? +p['angle approximation']
-                : (Number.isFinite(+p.subdivs) ? 360 / Math.max(3, +p.subdivs) : 10));
-            const approx = Math.max(1, Math.min(180, Math.round(rawApprox)));
-            const arr = new Float64Array([
-                num('sizeX', 'size x', 'size'),
-                num('sizeY', 'size y', 'size'),
-                num('sizeZ', 'size z', 'size'),
-                num('diameter'),
-                num('d1', 'outer diameter'),
-                num('d2', 'inner diameter'),
-                type === 'capsule' ? num('cylinderHeight', 'cylinder height', 'height') : num('height'),
-                num('totalHeight', 'total height'),
-                num('length'),
-                approx,
-            ]);
-            const typeStr = type === 'nut' ? String(p.kind || p.type || '') : String(p.standard || p.type || '');
-            const sizeStr = String(p.size || '');
-            const typeBytes = textEncoder.encode(typeStr);
-            const sizeBytes = textEncoder.encode(sizeStr);
-            const pArr = allocBytes(arr);
-            const pType = typeBytes.length ? allocBytes(typeBytes) : 0;
-            const pSize = sizeBytes.length ? allocBytes(sizeBytes) : 0;
-            let bytes;
-            try {
-                const h = ex.frame_wasm_param_solid_cage(
-                    kind, pArr, pType, typeBytes.length, pSize, sizeBytes.length, applyOffset ? 1 : 0);
-                bytes = takeBytesHandle(h);
-            } finally {
-                if (pSize) ex.frame_wasm_free(pSize);
-                if (pType) ex.frame_wasm_free(pType);
-                ex.frame_wasm_free(pArr);
-            }
-            return unpackSgo1(bytes);
+        paramSolidCage(type, params, offset = false, resolve = false) {
+            return primitives.paramSolidCage(ex, takeBytesHandle, type, params, offset, resolve);
         },
 
         resolveCage(data, previous = null) {
@@ -5055,6 +5018,7 @@ export async function loadFrameWasm(wasmSource) {
             out.parameters = new Float64Array(pCopy.buffer);
         }
         if (rflags & 64) out.profileToken = rd32();
+        if (rflags & 128) out.resolved = unpackCgo1(bytes.subarray(ref.o), out.data, null);
         return out;
     }
 

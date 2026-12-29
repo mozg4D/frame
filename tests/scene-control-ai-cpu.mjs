@@ -41,7 +41,7 @@ function environment(){
  const code=`
  const nodes=[{id:'a',nativeHash:input.A,parent:null},{id:'b',nativeHash:input.B,parent:'a'},{id:'c',nativeHash:input.C,parent:null}],tools=new Map(),copy=structuredClone;
  const FrameAuthorData={documentToken:'document-1',epoch:'epoch-1',generation:0,ready:true};
- let tail=Promise.resolve(),sequence=0,nativeIOBusy=false,undoBusy=false,frameUITransaction=0,numericSession=null,treeGesture=null;
+ let frameAtomicHistory=null,tail=Promise.resolve(),sequence=0,nativeIOBusy=false,undoBusy=false,frameUITransaction=0,numericSession=null,treeGesture=null;
  const api={ready:Promise.resolve(),transforming:false},scene={},heldPointers=new Set(),boxDrag=null,drag=null,window={dispatchEvent(){}},CustomEvent=class{},docs={get:()=>({version:'doc:0'})};
  const settle=async()=>{},settleDocument=settle,anyParams={type:'object',properties:{},additionalProperties:true};
  ${fragment('const fail=(code,message)=>')}
@@ -753,7 +753,7 @@ const queue=fragment('let documentationWindow=null;','async function settleDocum
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const tick=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
 function env(){
- const events=[],c={FrameWasmCore:commandCore,copy:structuredClone,events,tail:Promise.resolve(),sequence:0,nativeIOBusy:false,scene:{},FrameAuthorData:{ready:true,json:x=>structuredClone(x),busy:false},undoBusy:false,frameUITransaction:0,numericSession:null,treeGesture:null,api:{ready:Promise.resolve(),transforming:false},heldPointers:new Set(),boxDrag:null,drag:null,docs:{get:()=>({version:'epoch:0'})},tools:new Map(),validate:()=>{},json:x=>structuredClone(x),fail:(code,message)=>{throw Object.assign(Error(message),{code});},settle:async()=>{events.push('settle');},window:{dispatchEvent:()=>{}},CustomEvent:class{},canvas:{dataset:{ready:'true'}},objectActionQueue:Promise.resolve(),clipboardSerial:Promise.resolve(),selectionQueue:Promise.resolve(),editSerial:Promise.resolve(),appearanceQueue:Promise.resolve(),replicaQueue:Promise.resolve(),animationSerial:Promise.resolve()};
+ const events=[],c={frameAtomicHistory:null,FrameWasmCore:commandCore,copy:structuredClone,events,tail:Promise.resolve(),sequence:0,nativeIOBusy:false,scene:{},FrameAuthorData:{ready:true,json:x=>structuredClone(x),busy:false},undoBusy:false,frameUITransaction:0,numericSession:null,treeGesture:null,api:{ready:Promise.resolve(),transforming:false},heldPointers:new Set(),boxDrag:null,drag:null,docs:{get:()=>({version:'epoch:0'})},tools:new Map(),validate:()=>{},json:x=>structuredClone(x),fail:(code,message)=>{throw Object.assign(Error(message),{code});},settle:async()=>{events.push('settle');},window:{dispatchEvent:()=>{}},CustomEvent:class{},canvas:{dataset:{ready:'true'}},objectActionQueue:Promise.resolve(),clipboardSerial:Promise.resolve(),selectionQueue:Promise.resolve(),editSerial:Promise.resolve(),appearanceQueue:Promise.resolve(),replicaQueue:Promise.resolve(),animationSerial:Promise.resolve()};
  vm.createContext(c);
  vm.runInContext(queue+fragment('async function settleDocument(replace=false)')+'\n'+fragment('frameNativeFileTask=(run,')+'\n'+call+'\nfunction popup(value){documentationWindow=value;}',c);
  const catalogue=vm.runInContext('commandCatalog',c);

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -17,13 +18,12 @@ namespace frame {
 
 // =============================================================================
 // Scene Documentation Store (FrameDocumentation contract: compact diff undo,
-// 1s word-grouped typing coalescing, flush/seal barriers, 4M UTF-16 cap, HASH persistence)
+// 1s word-grouped typing coalescing, flush/seal barriers, HASH persistence)
 // =============================================================================
 
 class SceneDocStore {
 public:
     static constexpr size_t kMaxUtf16CodeUnits = doc::limit;
-    static constexpr size_t kMaxHistoryChars   = 4u * 1024u * 1024u; // 4 Mi character budget across local Undo/Redo history
 
     static bool fits(std::string_view text, std::string_view added = {}) {
         if (text.size() <= doc::limit && added.size() <= doc::limit - text.size()) return true;
@@ -31,16 +31,19 @@ public:
         return units <= doc::limit && utf16CodeUnitCount(added) <= doc::limit - units;
     }
 
-    static bool isWhitespaceOnly(std::string_view s) {
+    static bool isWhitespaceOnly(std::string_view s) { return allWhitespaceClass(s, true); }
+
+private:
+    static bool allWhitespaceClass(std::string_view s, bool spaces) {
         size_t i = 0u;
         while (i < s.size()) {
             const u8 b0 = static_cast<u8>(s[i]);
             if (b0 < 0x80u) {
-                if (b0 != ' ' && b0 != '\t' && b0 != '\r' && b0 != '\n' && b0 != '\f' && b0 != '\v') return false;
+                if ((b0 == ' ' || (b0 >= '\t' && b0 <= '\r')) != spaces) return false;
                 ++i;
             } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < s.size()) {
                 const u32 cp = ((b0 & 0x1Fu) << 6u) | (static_cast<u8>(s[i + 1u]) & 0x3Fu);
-                if (cp != 0x00A0u) return false;
+                if ((cp == 0x00A0u) != spaces) return false;
                 i += 2u;
             } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < s.size()) {
                 const u32 cp = ((b0 & 0x0Fu) << 12u) |
@@ -49,15 +52,17 @@ public:
                 const bool isWs = (cp == 0x1680u) || (cp >= 0x2000u && cp <= 0x200Au) ||
                                   (cp == 0x2028u) || (cp == 0x2029u) || (cp == 0x202Fu) ||
                                   (cp == 0x205Fu) || (cp == 0x3000u) || (cp == 0xFEFFu);
-                if (!isWs) return false;
+                if (isWs != spaces) return false;
                 i += 3u;
             } else {
-                return false;
+                if (spaces) return false;
+                ++i;
             }
         }
         return true;
     }
 
+public:
     static std::string normalizeForPersistence(std::string_view s) {
         if (isWhitespaceOnly(s)) return {};
         return std::string(s);
@@ -68,7 +73,7 @@ public:
         undoStack_.clear();
         redoStack_.clear();
         lastEditSec_  = -1e30;
-        groupSealed_  = true;
+        undoBytes_ = lastKind_ = 0;
         ++epoch_;
         // An empty document can have an outstanding reader, too.
         ++revision_;
@@ -112,92 +117,34 @@ public:
     }
 
     // Explicit flush/seal barrier so subsequent typing starts a fresh Undo group (e.g. on blur/paste/save)
-    void flushUndoGroup() { groupSealed_ = true; }
-    void sealUndoBarrier() { groupSealed_ = true; }
+    void flushUndoGroup() { lastKind_ = 0; }
+    void sealUndoBarrier() { flushUndoGroup(); }
 
     bool setText(std::string newText, bool recordUndo = true, f64 nowSec = -1.0) {
-        if (!fits(newText)) return false;
-        if (newText == text_) return false;
-        if (recordUndo) {
-            DocPatch patch = computeDiff(text_, newText);
-            const bool isWordBoundary = (patch.inserted.find(' ') != std::string::npos ||
-                                         patch.inserted.find('\n') != std::string::npos ||
-                                         patch.removed.find(' ') != std::string::npos ||
-                                         patch.removed.find('\n') != std::string::npos);
-            const bool withinTime = (nowSec >= 0.0 && lastEditSec_ >= 0.0 && (nowSec - lastEditSec_) <= 1.0);
-            bool coalesced = false;
-            if (!groupSealed_ && !undoStack_.empty() && withinTime && !isWordBoundary) {
-                DocPatch& prev = undoStack_.back();
-                // Coalesce contiguous single-word append typing (prev inserted right before patch.offset)
-                if (patch.removed.empty() && prev.removed.empty() &&
-                    patch.offset == prev.offset + prev.inserted.size() &&
-                    patch.inserted.size() <= 4u) {
-                    prev.inserted += patch.inserted;
-                    coalesced = true;
-                }
-                // Coalesce contiguous backspace deletion
-                else if (patch.inserted.empty() && prev.inserted.empty() &&
-                         patch.offset + patch.removed.size() == prev.offset &&
-                         patch.removed.size() <= 4u) {
-                    prev.removed.insert(0, patch.removed);
-                    prev.offset = patch.offset;
-                    coalesced = true;
-                }
-                // Coalesce contiguous forward-delete (VK_DELETE)
-                else if (patch.inserted.empty() && prev.inserted.empty() &&
-                         patch.offset == prev.offset &&
-                         patch.removed.size() <= 4u) {
-                    prev.removed += patch.removed;
-                    coalesced = true;
-                }
-            }
-            if (!coalesced) {
-                if (undoStack_.size() >= kMaxUndoSteps) undoStack_.erase(undoStack_.begin());
-                undoStack_.push_back(std::move(patch));
-            }
-            redoStack_.clear();
-            enforceHistoryCharBudget();
-            groupSealed_ = isWordBoundary;
-            if (nowSec >= 0.0) lastEditSec_ = nowSec;
-        }
+        if (!fits(newText) || newText == text_) return false;
+        if (recordUndo) record(computeDiff(text_, newText), nowSec, nowSec < 0 ? "" : "insertText");
+        else sealUndoBarrier();
         text_ = std::move(newText);
         ++revision_;
         return true;
     }
 
-    bool undo() {
-        if (undoStack_.empty()) return false;
-        const DocPatch& top = undoStack_.back();
-        if (top.offset > text_.size() || top.inserted.size() > text_.size() - top.offset ||
-            text_.compare(top.offset, top.inserted.size(), top.inserted) != 0) {
-            return false;
-        }
-        groupSealed_ = true;
-        DocPatch p = std::move(undoStack_.back());
-        undoStack_.pop_back();
-        text_.replace(p.offset, p.inserted.size(), p.removed);
-        redoStack_.push_back(std::move(p));
-        enforceHistoryCharBudget();
+    // Keyboard edits already know the byte range. Do not copy or diff the entire document.
+    bool edit(size_t start, size_t count, std::string_view insert, f64 nowSec, std::string_view type) {
+        const auto boundary = [&](size_t i) { return i == text_.size() || (u8(text_[i]) & 0xc0) != 0x80; };
+        if (start > text_.size() || count > text_.size() - start || !boundary(start) || !boundary(start + count)) return false;
+        if (text_.size() - count + insert.size() > doc::limit &&
+            utf16CodeUnitCount(text_) - utf16CodeUnitCount(std::string_view(text_).substr(start, count)) +
+                utf16CodeUnitCount(insert) > doc::limit) return false;
+        if (text_.compare(start, count, insert) == 0) return false;
+        record({start, text_.substr(start, count), std::string(insert)}, nowSec, type);
+        text_.replace(start, count, insert);
         ++revision_;
         return true;
     }
 
-    bool redo() {
-        if (redoStack_.empty()) return false;
-        const DocPatch& top = redoStack_.back();
-        if (top.offset > text_.size() || top.removed.size() > text_.size() - top.offset ||
-            text_.compare(top.offset, top.removed.size(), top.removed) != 0) {
-            return false;
-        }
-        groupSealed_ = true;
-        DocPatch p = std::move(redoStack_.back());
-        redoStack_.pop_back();
-        text_.replace(p.offset, p.removed.size(), p.inserted);
-        undoStack_.push_back(std::move(p));
-        enforceHistoryCharBudget();
-        ++revision_;
-        return true;
-    }
+    bool undo(size_t* caret = nullptr) { return step(true, caret); }
+    bool redo(size_t* caret = nullptr) { return step(false, caret); }
 
     const std::string& text() const { return text_; }
     u64 epoch() const { return epoch_; }
@@ -223,19 +170,46 @@ private:
         std::string inserted;
     };
 
-    void enforceHistoryCharBudget() {
-        auto totalChars = [&]() {
-            size_t n = 0;
-            for (const auto& p : undoStack_) n += p.removed.size() + p.inserted.size();
-            for (const auto& p : redoStack_) n += p.removed.size() + p.inserted.size();
-            return n;
-        };
-        while (totalChars() > kMaxHistoryChars && undoStack_.size() > 1u) {
-            undoStack_.erase(undoStack_.begin());
+    static i64 charge(const DocPatch& p) {
+        return doc::history::docPatchBytes(p.removed.size() + p.inserted.size());
+    }
+    void record(DocPatch p, f64 nowSec, std::string_view type) {
+        using namespace doc::history;
+        const int kind = docEditKind(type, type == "insertText" && !allWhitespaceClass(p.inserted, false));
+        DocPatch* prev = undoStack_.empty() ? nullptr : &undoStack_.back();
+        undoBytes_ += charge(p);
+        if (prev && joinDocEdits(kind, lastKind_, (nowSec - lastEditSec_) * 1000,
+                p.offset, p.removed.size(), p.inserted.size(), prev->offset, prev->removed.size(), prev->inserted.size())) {
+            if (kind == 1) prev->inserted += p.inserted;
+            else if (kind == 2) { prev->removed.insert(0, p.removed); prev->offset = p.offset; }
+            else prev->removed += p.removed;
+            undoBytes_ -= docPatchBytes(0);
+        } else undoStack_.push_back(std::move(p));
+        redoStack_.clear();
+        while (trimDocEdits(undoBytes_, undoStack_.size(), docHistoryBudget())) {
+            undoBytes_ -= charge(undoStack_.front());
+            undoStack_.pop_front();
         }
-        while (totalChars() > kMaxHistoryChars && redoStack_.size() > 1u) {
-            redoStack_.erase(redoStack_.begin());
-        }
+        lastKind_ = kind;
+        lastEditSec_ = nowSec;
+    }
+
+    bool step(bool backwards, size_t* caret) {
+        auto& from = backwards ? undoStack_ : redoStack_;
+        auto& to = backwards ? redoStack_ : undoStack_;
+        if (from.empty()) return false;
+        auto& p = from.back();
+        const auto& expected = backwards ? p.inserted : p.removed;
+        const auto& replacement = backwards ? p.removed : p.inserted;
+        if (p.offset > text_.size() || text_.compare(p.offset, expected.size(), expected) != 0) return false;
+        sealUndoBarrier();
+        text_.replace(p.offset, expected.size(), replacement);
+        if (caret) *caret = p.offset + replacement.size();
+        undoBytes_ += backwards ? -charge(p) : charge(p);
+        to.push_back(std::move(p));
+        from.pop_back();
+        ++revision_;
+        return true;
     }
 
     static DocPatch computeDiff(const std::string& before, const std::string& after) {
@@ -246,15 +220,18 @@ private:
         while (bEnd > pref && aEnd > pref && before[bEnd - 1] == after[aEnd - 1]) {
             --bEnd; --aEnd;
         }
+        // A replacement can share only the leading or trailing bytes of a code point.
+        while (pref && pref < before.size() && (u8(before[pref]) & 0xc0) == 0x80) --pref;
+        while (bEnd < before.size() && (u8(before[bEnd]) & 0xc0) == 0x80) { ++bEnd; ++aEnd; }
         return DocPatch{pref, before.substr(pref, bEnd - pref), after.substr(pref, aEnd - pref)};
     }
 
-    static constexpr size_t kMaxUndoSteps = 256;
+    i64                     undoBytes_ = 0;
     std::string             text_;
-    std::vector<DocPatch>   undoStack_;
-    std::vector<DocPatch>   redoStack_;
+    std::deque<DocPatch>   undoStack_;
+    std::deque<DocPatch>   redoStack_;
     f64                     lastEditSec_ = -1e30;
-    bool                    groupSealed_ = true;
+    int                     lastKind_ = 0;
     u64                     epoch_       = 1;
     u64                     revision_    = 0;
 };

@@ -74,6 +74,75 @@ export async function wasmContractMatrix() {
     assert.deepEqual(exports.sort(), [...references].sort());
   });
 
+  await check('glTF sparse zero runs, GLTE resources and GLB chunk bounds', async () => {
+    const count = 100000002, bytes = new Uint8Array(32), uri = 'positions-\u03bb\ud83d\udd2c.bin';
+    new Float32Array(bytes.buffer, 0, 6).set([1,0,0, 0,1,0]);
+    new Uint32Array(bytes.buffer, 24).set([count - 2, count - 1]);
+    const resources = [{uri, bytes}], doc = {
+      asset:{version:'2.0'}, buffers:[{uri,byteLength:32}],
+      bufferViews:[{buffer:0,byteLength:24},{buffer:0,byteOffset:24,byteLength:8}],
+      accessors:[{type:'VEC3',componentType:5126,count,min:[0,0,0],max:[1,1,0],
+        sparse:{count:2,indices:{bufferView:1,componentType:5125},values:{bufferView:0}}}],
+      meshes:[{primitives:[{attributes:{POSITION:0}}]}],
+      nodes:[{name:'Root',children:[2,1]},{name:'A',mesh:0},{name:'B',mesh:0},{name:'C',mesh:0}],
+      scenes:[{nodes:[3,0]}],scene:0
+    };
+    const json = Buffer.from(JSON.stringify(doc).replace('"uri"', '"u\\u0072i"'));
+    const glb = Buffer.alloc(20 + Math.ceil(json.length / 4)*4, 32);
+    for (const [i,n] of [0x46546c67,2,glb.length,glb.length-20,0x4e4f534a].entries()) glb.writeUInt32LE(n,i*4);
+    json.copy(glb,20);
+    const browser = await loadActualBrowserFrameWasmCore();
+    for (const core of [api, browser]) {
+      for (const input of [json,glb]) {
+        const out = core.decodeGltf(input,resources,{units:1});
+        assert.deepEqual(out.objects.map(o => [o.name,o.parentIndex]),[['C',-1],['Root',-1],['B',1],['A',1]]);
+        assert.deepEqual([...out.meshes[0].vertices],[0,0,0,1,0,0,0,1,0]);
+        assert.deepEqual([...out.meshes[0].indices],[0,1,2]);
+      }
+      const short = Buffer.from(glb);
+      short.writeUInt32LE(short.length - 4,8);
+      assert.throws(() => core.decodeGltf(short,resources),/GLB/);
+      const bad = {...doc,accessors:[{type:'VEC3',componentType:5121,count:3,bufferView:0,byteOffset:2**32}]};
+      assert.throws(() => core.decodeGltf(Buffer.from(JSON.stringify(bad)),resources),/geometry|accessor/i);
+    }
+
+    // Worker requests are single-use. Abandoning one or failing GLTE validation
+    // must release its document without affecting any other byte result.
+    const {exports:ex,memory} = api, packet = browser.packGlte(resources);
+    const alloc = data => {
+      const p = ex.frame_wasm_alloc(data.length);
+      new Uint8Array(memory.buffer,p,data.length).set(data);
+      return p;
+    };
+    const payload = h => new Uint8Array(memory.buffer,ex.frame_wasm_bytes_ptr(h),ex.frame_wasm_bytes_len(h));
+    const p = alloc(glb), q = alloc(packet);
+    const open = () => ex.frame_wasm_prepare_gltf(p,glb.length);
+    const finish = (h,n=packet.length) => ex.frame_wasm_finish_gltf(h,q,n,1,0);
+    const active = open(), cancelled = open(), failed = open();
+    let result = 0;
+    try {
+      assert(active && cancelled && failed);
+      ex.frame_wasm_bytes_free(cancelled);
+      assert.equal(ex.frame_wasm_bytes_len(cancelled),0);
+      assert.equal(finish(cancelled),0);
+      assert.equal(finish(failed,3),0);
+      assert.equal(finish(failed),0);
+      memory.grow(1);
+      const uris = payload(active);
+      assert.equal(new DataView(uris.buffer,uris.byteOffset).getUint32(0,true),uris.length - 4);
+      assert.equal(new TextDecoder().decode(uris.subarray(4)),uri);
+      result = finish(active);
+      assert(result);
+      assert.equal(finish(active),0);
+      assert.equal(finish(result),0);
+      assert.deepEqual([...browser.unpackGlto(payload(result)).meshes[0].indices],[0,1,2]);
+    } finally {
+      for (const h of [active,failed,result]) ex.frame_wasm_bytes_free(h);
+      ex.frame_wasm_free(p);
+      ex.frame_wasm_free(q);
+    }
+  });
+
   await check('Camera detail uses projected cells across bounded batches, views and visible copies',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     const view={camPos:[0,0,100],halfH:100,focal:1,ortho:false};

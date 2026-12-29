@@ -81,7 +81,7 @@ u32 calcMipLevels(u32 w, u32 h) {
     return m;
 }
 
-std::vector<std::vector<u8>> generateMipChainRgba8(DecodedImageRgba8& base, JobSystem* jobs, u8* alpha) {
+std::vector<std::vector<u8>> generateMipChainRgba8(DecodedImageRgba8& base, JobSystem* jobs, u8* alpha, bool* linked) {
     std::vector<std::vector<u8>> mips;
     if (base.width == 0 || base.height == 0 || base.pixels.size() < static_cast<size_t>(base.width) * base.height * 4u) {
         return mips;
@@ -92,7 +92,7 @@ std::vector<std::vector<u8>> generateMipChainRgba8(DecodedImageRgba8& base, JobS
     // Dilate RGB into fully transparent (a == 0) neighbor pixels on mip 0 (leaving alpha strictly 0)
     // so linear texture filtering at cutout foliage/decal borders never bleeds black (0,0,0) fringes.
     auto mip0 = std::move(base.pixels);
-    bool translucent = false, midAlpha = false;
+    bool translucent = false, midAlpha = false, hasAlpha = false;
     bool hasZeroAlpha = false;
     bool hasOpaqueAlpha = false;
     const size_t pxCount = static_cast<size_t>(base.width) * base.height;
@@ -100,10 +100,12 @@ std::vector<std::vector<u8>> generateMipChainRgba8(DecodedImageRgba8& base, JobS
         const u8 a = mip0[i * 4u + 3u];
         if (a == 0u) hasZeroAlpha = true;
         else hasOpaqueAlpha = true;
+        hasAlpha |= a < 255u;
         translucent |= a < 250u;
         midAlpha |= a > 16u && a < 250u;
         if (hasZeroAlpha && hasOpaqueAlpha && (!alpha || midAlpha)) break;
     }
+    if (linked) *linked = hasAlpha;
     if (alpha) *alpha = midAlpha ? 2u : translucent ? 1u : 0u;
     if (hasZeroAlpha && hasOpaqueAlpha) {
         std::vector<u8> validMask(pxCount, 0u);
@@ -211,17 +213,6 @@ std::vector<std::vector<u8>> generateMipChainRgba8(DecodedImageRgba8& base, JobS
     return mips;
 }
 
-bool readFileBytes(const std::filesystem::path& path, std::vector<u8>& out) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f.is_open()) return false;
-    const auto sz = f.tellg();
-    if (sz <= 0 || static_cast<u64>(sz) > std::min<u64>(out.max_size(), ExpansionBudget::available(SIZE_MAX))) return false;
-    out.resize(static_cast<size_t>(sz));
-    f.seekg(0);
-    f.read(reinterpret_cast<char*>(out.data()), sz);
-    return static_cast<bool>(f);
-}
-
 u16 floatToHalf(f32 f) {
     u32 x = 0;
     std::memcpy(&x, &f, 4);
@@ -276,9 +267,32 @@ bool MaterialSystem::decodeRadianceHdrBytes(std::span<const u8> bytes,
     return true;
 }
 
+bool MaterialSystem::readFileBytes(const std::filesystem::path& path, std::vector<u8>& out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f.is_open()) return false;
+    const auto sz = f.tellg();
+    if (sz <= 0 || static_cast<u64>(sz) > std::min<u64>(out.max_size(), ExpansionBudget::available(SIZE_MAX))) return false;
+    out.resize(static_cast<size_t>(sz));
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(out.data()), sz);
+    return static_cast<bool>(f);
+}
+
+bool MaterialSystem::decodeTexture(const TextureAssetRecord& asset, const std::filesystem::path& base,
+                                   DecodedImageRgba8& out) const {
+    if (!asset.encodedBytes.empty()) return decodeImageBytes(asset.encodedBytes, out);
+    std::vector<u8> bytes;
+    return !asset.path.empty() && readFileBytes(resolveTextureAssetPath(asset.path, base, fallbackAssetDir_), bytes)
+        && decodeImageBytes(bytes, out);
+}
+
 bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedImageRgba8& outImage) {
     outImage = DecodedImageRgba8{};
     if (encodedBytes.empty()) return false;
+    auto fits = [](u32 w, u32 h) {
+        return w && h && w <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION && h <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+               u64(w) * h * 4 <= ExpansionBudget::available(SIZE_MAX);
+    };
 
 #ifdef FRAME_HAS_LIBWEBP
     // Fast native libwebp path for RIFF/WEBP (works on all Windows machines without Microsoft Store WebP codec!)
@@ -286,16 +300,15 @@ bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedI
         std::memcmp(encodedBytes.data(), "RIFF", 4) == 0 &&
         std::memcmp(encodedBytes.data() + 8, "WEBP", 4) == 0) {
         int w = 0, h = 0;
-        u8* rgba = WebPDecodeRGBA(encodedBytes.data(), encodedBytes.size(), &w, &h);
-        if (rgba && w > 0 && h > 0) {
-            outImage.width  = static_cast<u32>(w);
+        if (!WebPGetInfo(encodedBytes.data(), encodedBytes.size(), &w, &h) || !fits(w, h)) return false;
+        outImage.pixels.resize(static_cast<size_t>(w) * h * 4u);
+        if (WebPDecodeRGBAInto(encodedBytes.data(), encodedBytes.size(), outImage.pixels.data(),
+                               outImage.pixels.size(), w * 4)) {
+            outImage.width = static_cast<u32>(w);
             outImage.height = static_cast<u32>(h);
-            const size_t nBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
-            outImage.pixels.assign(rgba, rgba + nBytes);
-            WebPFree(rgba);
             return true;
         }
-        if (rgba) WebPFree(rgba);
+        outImage = {};
     }
 #endif
 
@@ -328,9 +341,7 @@ bool MaterialSystem::decodeImageBytes(std::span<const u8> encodedBytes, DecodedI
         if (FAILED(decoder->GetFrame(0, &frame))) break;
 
         UINT w = 0, h = 0;
-        if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 ||
-            w > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || h > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-            u64(w) * h * 4 > ExpansionBudget::available(SIZE_MAX)) break;
+        if (FAILED(frame->GetSize(&w, &h)) || !fits(w, h)) break;
 
         gpu::ComPtr<IWICFormatConverter> converter;
         if (FAILED(factory->CreateFormatConverter(&converter))) break;
@@ -644,8 +655,8 @@ void MaterialSystem::releaseAsset(Texture& texture) {
     texture = {};
 }
 
-gpu::GpuTexture MaterialSystem::uploadImage(DecodedImageRgba8& image, const wchar_t* label, u8* alpha) {
-    auto mips = generateMipChainRgba8(image, jobs_, alpha);
+gpu::GpuTexture MaterialSystem::uploadImage(DecodedImageRgba8& image, const wchar_t* label, Texture* source) {
+    auto mips = generateMipChainRgba8(image, jobs_, source ? &source->alpha : nullptr, source ? &source->hasAlpha : nullptr);
     if (mips.empty()) return {};
     const u32 levels = static_cast<u32>(mips.size());
     auto tex = ctx_->createTexture2D(image.width, image.height, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -677,10 +688,7 @@ MaterialSystem::Texture* MaterialSystem::ensureTextureUploaded(const TextureAsse
     }
 
     DecodedImageRgba8 decoded;
-    std::vector<u8> bytes;
-    if (asset.encodedBytes.empty() && (asset.path.empty() ||
-        !readFileBytes(resolveTextureAssetPath(asset.path, base, fallbackAssetDir_), bytes))) return nullptr;
-    if (!decodeImageBytes(asset.encodedBytes.empty() ? bytes : asset.encodedBytes, decoded)) return nullptr;
+    if (!decodeTexture(asset, base, decoded)) return nullptr;
 
     auto& live = texturesByGuid_[asset.uid];
     live.hash = hash;
@@ -697,7 +705,7 @@ MaterialSystem::Texture* MaterialSystem::ensureTextureUploaded(const TextureAsse
             live.recipe = recipe;
         }
     }
-    if (!live.color.valid()) live.color = uploadImage(decoded, L"MaterialTexture", &live.alpha);
+    if (!live.color.valid()) live.color = uploadImage(decoded, L"MaterialTexture", &live);
     return &live;
 }
 

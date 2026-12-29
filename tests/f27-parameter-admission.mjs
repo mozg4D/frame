@@ -160,6 +160,42 @@ function checkSkeleton(wasm) {
   console.log('PASS shared skeleton sampling, moving handles, Linear extrapolation and damped inverse');
 }
 
+function checkPatchSampling(wasm,kernel) {
+  const build = (points,handles,angle) => {
+    const data=kernel.createSplineData({angle}), q=kernel.addSplineSequence(data);
+    const ids=points.map(p=>kernel.addSplineVertex(data,p));
+    const loop=ids.map((id,i)=>({edge:kernel.addSplineSegment(data,q,id,ids[(i+1)%ids.length],
+      ...(handles?.[i]??[[0,0,0],[0,0,0]])),reversed:false}));
+    data.sequences[0].closed=true;
+    const resolved={fills:[{id:'0',loops:[loop],planar:false}]};
+    return opts=>wasm.compileFastPatchTopology(data,resolved,opts);
+  };
+  const saddle=[[-1,-1,1],[1,-1,-1],[1,1,1],[-1,1,-1]];
+  for (const angle of [1,2,5,7,10]) {
+    const plan=build(saddle,null,angle);
+    // The cosine of the maximum corner-normal turn on this saddle is -1/3.
+    const wanted=Math.ceil(Math.acos(-1/3)*180/Math.PI/angle);
+    for (const lodScale of [1,.25]) {
+      const r=plan({mode:'cad',captureSubdivKey:true,lodScale});
+      assert.equal(r.cellCodes[0],wanted);
+      const inside=(Math.round(wanted*lodScale)-1)**2;
+      assert.equal(r.vertexCount,4+inside);
+      assert.equal(r.triangleCount,2+2*inside);
+    }
+  }
+  const compile=build(saddle,null,1), options={mode:'cad',bytes:2**33,binding:2**30};
+  for (const limit of [{bytes:65536},{binding:65536}])
+    assert.throws(()=>compile({...options,...limit}),/capacity/);
+  assert.equal(compile(options).triangleCount,23764,'request after refusal remains valid');
+  const lens=build([[-1,0,0],[1,0,0]],[[[0,1,0],[0,1,0]],[[0,-1,0],[0,-1,0]]],5);
+  for (const subdiv of [32,33,64,128]) {
+    const r=lens({mode:'organic',subdiv});
+    assert.equal(r.triangleCount,2*Math.ceil(subdiv/2)*(subdiv-1));
+    assert.equal(r.aliasCount,r.vertexCount);
+  }
+  console.log('PASS CAD saddle and Organic digon sampling, LOD and memory refusal');
+}
+
 function checkQuadPatch(wasm) {
   const worker = Function('module', wasm.splineWorkerRuntimeSource() +
     '\nreturn createWorkerSplineBridge(createWorkerWasmRuntime(module));')(wasm.compiledModule());
@@ -174,6 +210,19 @@ function checkQuadPatch(wasm) {
     assert.equal(plan.triangleCount,fills*2*level*level);
   }
   for (const n of [5,6.5,4294967296,Infinity]) assert.throws(()=>cage(n),/Quad Patch/);
+  const fold = (degrees, angle) => {
+    const a = degrees*Math.PI/180, x = degrees === 90 ? 0 : Math.cos(a), z = Math.sin(a);
+    const points = Float32Array.of(-1,0,0, 0,0,0, x,0,z, -1,1,0, 0,1,0, x,1,z);
+    const indices = Uint32Array.of(0,1,4, 0,4,3, 1,2,5, 1,5,4);
+    const {data} = wasm.decodeQuadPatch(worker.quadPatchBytes(points, indices, angle, 64));
+    return Object.values(data.segments).filter(e=>e.soft).length;
+  };
+  for (const [bend, hard, soft] of [[3,0,5],[3,1,5],[90,89.999999,90],[177,175,178],[177,175,180]])
+    assert.equal(fold(bend, hard) + 2, fold(bend, soft), 'Both half edges must follow the authored angle');
+  for (const angle of [-1,181,NaN]) assert.throws(()=>fold(90, angle), /Quad Patch|crease angle/);
+  const tiny = xyz.map(v=>v*1e-14);
+  assert.equal(wasm.decodeQuadPatch(worker.quadPatchBytes(tiny,faces,44,64)).resolved.fills.length,24);
+  assert.throws(()=>worker.quadPatchBytes(tiny.fill(0),faces,44,64), /extent/);
   console.log('PASS Quad Patch worker and Organic Fast Patch plans');
 }
 
@@ -425,6 +474,7 @@ async function cpu() {
   console.log('PASS generator inputs, hierarchy and Instance, Cloner and Target paths');
 
   const kernel = Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
+  checkPatchSampling(frameWasm,kernel);
   const edge = kernel.undirectedEdgeKey;
   for (const b of [2 ** 20 + 2, 2 ** 26 - 1, 2 ** 26, 2 ** 32 - 1]) {
     assert.equal(edge(0,b), edge(b,0));

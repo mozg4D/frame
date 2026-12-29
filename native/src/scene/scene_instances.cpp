@@ -1223,9 +1223,7 @@ u32 SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
 u32 SceneStore::packGpuMaterial(u8 flags, u32 material, u32 color, u8 rough, u8 metal, u8 type) const {
     // The generated Default is the same MaterialRecord used for web path
     // tracing. An imported first slot never supplies the unassigned color.
-    if (material == kInvalidU32 && generatedDefaultMaterial_.isValid() &&
-        !materials_.empty() && materials_.front().uid == generatedDefaultMaterial_ &&
-        isUnboundAppearance(color, rough, metal, type)) material = 0;
+    if (material == kInvalidU32 && isDefaultMaterial(0) && isUnboundAppearance(color, rough, metal, type)) material = 0;
     if (material < materials_.size()) return u32(flags | kEntityUseMaterialId) | (material << 8);
     return u32(flags & ~kEntityUseMaterialId) | (u32(rough) << 8) | (u32(metal) << 16) | (u32(type) << 24);
 }

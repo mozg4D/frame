@@ -1,5 +1,6 @@
 #include "frame_wasm_abi.hpp"
 #include "core/expansion_budget.hpp"
+#include <malloc.h>
 #include "geometry/belt_routing.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/clearance_kernel.hpp"
@@ -1952,11 +1953,29 @@ FRAME_WASM_EXPORT void frame_wasm_fast_patch_wire_free(uint32_t handle) {
 
 namespace {
 
+// The linear-memory high-water mark includes reusable free blocks. Charge live
+// allocations once, before decoding the cage, including the retained input packet.
+uint64_t patchHeapBytes() {
+    const auto capacity = frame::ExpansionBudget::available();
+    const uint64_t live = mallinfo().uordblks;
+    return capacity - std::min(capacity, live);
+}
+
+bool patchLimits(frame::patch_lod::Resources& limits, double bytes, double binding) {
+    if (!(bytes >= 0 && bytes <= 0x1p53 && binding >= 0 && binding <= 0x1p53)) return false;
+    if (bytes) {
+        const auto held = frame::ExpansionBudget::available() - limits.host;
+        limits.total = bytes > held ? static_cast<uint64_t>(bytes) - held : 0;
+    }
+    if (binding) limits.binding = static_cast<uint64_t>(binding);
+    return true;
+}
+
 struct FppReader {
     const uint8_t* ptr = nullptr;
     size_t len = 0u;
     size_t pos = 0u;
-    frame::ExpansionBudget heap{frame::ExpansionBudget::available()};
+    frame::ExpansionBudget heap{patchHeapBytes()};
 
     bool readBytes(void* dst, size_t n) {
         if (n > len - pos) return false;
@@ -2019,11 +2038,11 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
     const bool hasReuse = (flags & 16u) != 0u;
 
     // Check the whole mandatory wire layout before the first allocation.
-    // Charge decoded arrays as well as the retained input, including nested rows.
+    // Charge the decoded arrays, including nested rows.
     const uint64_t minimum = 24ull * vertCount + 72ull * edgeCount + 8ull * seqCount +
         (opts.hasPatchUv ? 16ull : 12ull) * fillCount + (opts.hasRingEdges ? 4ull * ringEdgeCount : 0) +
         (hasReuse ? 32u : 0u);
-    if (minimum > len - r.pos || !r.heap.take(len) || !r.resize(cage.vertices, vertCount, 24u) ||
+    if (minimum > len - r.pos || !r.resize(cage.vertices, vertCount, 24u) ||
         !r.resize(cage.edges, edgeCount, 72u) || !r.resize(cage.sequences, seqCount, 8u) ||
         !r.resize(cage.fills, fillCount, 12u) ||
         (opts.hasPatchUv && !r.resize(opts.patchUvByIndex, fillCount, 4u))) {
@@ -2146,8 +2165,8 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
         opts.reuse = &reuse;
     }
 
-    opts.availableHeap = r.heap.remaining;
-    if (!opts.availableHeap) { err = "FastPatch input exhausts the available heap"; return false; }
+    opts.available.host = r.heap.remaining;
+    if (!opts.available.host) { err = "FastPatch input exhausts the available heap"; return false; }
     if (r.pos != r.len) {
         err = "Unexpected trailing bytes in FastPatch input";
         return false;
@@ -2160,14 +2179,8 @@ bool parseFastPatchInput(const uint8_t* data, uint32_t len,
 FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_admit_v1(double n, uint32_t cells,
         uint32_t edges, uint32_t vertices, uint32_t uv, double bytes, double binding) {
     using namespace frame::patch_lod;
-    if (!validSubdivision(n) || !(bytes >= 0 && bytes <= 0x1p53) ||
-        !(binding >= 0 && binding <= 0x1p53)) return 0;
-    Resources limits{};
-    if (bytes) {
-        limits.device = static_cast<uint64_t>(bytes);
-        limits.host = std::min(limits.host, limits.device);
-    }
-    if (binding) limits.binding = static_cast<uint64_t>(binding);
+    Resources limits{.host = patchHeapBytes()};
+    if (!validSubdivision(n) || !patchLimits(limits, bytes, binding)) return 0;
     return organicFits(static_cast<uint32_t>(n), cells, edges, vertices, uv != 0, limits);
 }
 
@@ -2285,7 +2298,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_edge_v1(const double* controls,
     return static_cast<uint32_t>(knots.size());
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen,
+        double bytes, double binding) {
     setLastError("");
     frame::fast_patch::FastPatchCageInput cage;
     frame::fast_patch::FastPatchCompileOptions opts;
@@ -2293,6 +2307,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr
     std::string err;
     if (!parseFastPatchInput(inputPtr, inputLen, cage, opts, reuse, err)) {
         setLastError(err);
+        return 0u;
+    }
+    if (!patchLimits(opts.available, bytes, binding)) {
+        setLastError("Invalid FastPatch device limits");
         return 0u;
     }
     opts.rewriteBoundaryKnotTasks = true;
@@ -2563,6 +2581,24 @@ FRAME_WASM_EXPORT int32_t frame_wasm_material_profiles(uint8_t* data, uint32_t c
         std::memcpy(data + i * stride, out, stride);
     }
     return combined;
+}
+
+// Eight borrowed image tokens followed by four channel selectors and alpha mode.
+// The actual bump amount stays on the host unless an empty normal slot initializes it.
+FRAME_WASM_EXPORT int32_t frame_wasm_material_texture(uint32_t* row, uint32_t slot,
+        uint32_t image, uint32_t channel, uint32_t flags) {
+    if (!readableRange(row, 13, sizeof(*row), alignof(uint32_t)) || slot >= frame::kMapSlotCount ||
+        (channel != frame::kInvalidU32 && channel > 4)) return -1;
+    frame::MaterialRecord m;
+    std::copy_n(row, m.mapAssets.size(), m.mapAssets.begin());
+    m.opacityChannel = row[8]; m.roughChannel = row[9]; m.metalChannel = row[10];
+    m.aoChannel = row[11]; m.alphaMode = row[12]; m.bump = (flags & 16) != 0;
+    m.editMap(slot, image, {}, {.channel = channel, .packed = bool(flags & 1), .uv = bool(flags & 2),
+                                .load = bool(flags & 4), .alpha = bool(flags & 8)});
+    std::copy(m.mapAssets.begin(), m.mapAssets.end(), row);
+    row[8] = m.opacityChannel; row[9] = m.roughChannel; row[10] = m.metalChannel;
+    row[11] = m.aoChannel; row[12] = m.alphaMode;
+    return m.bump == 100 ? 1 : 0;
 }
 
 struct MaterialAliasRow {
@@ -3183,10 +3219,20 @@ void writeCgo1(WireBufWriter& w, const frame::cage_resolver::ResolveResult& res)
     w.u32v(d.coincidentSpans);
 }
 
-uint32_t packCgo1(const frame::cage_resolver::ResolveResult& res) {
-    WireBufWriter w;
+uint32_t packCgo1(const frame::cage_resolver::ResolveResult& res, WireBufWriter w = {}) {
     writeCgo1(w, res);
     return storeBytesResult(std::move(w.data));
+}
+
+uint32_t resolveCageBytes(const frame::SplineCageData& cage, const frame::cage_resolver::ResolveOptions& opts,
+                          WireBufWriter w = {}) {
+    frame::cage_resolver::ResolveResult res;
+    std::string err;
+    if (!frame::cage_resolver::resolveCage(cage, opts, res, &err)) {
+        setLastError(err.empty() ? "Cage resolve failed" : err);
+        return 0u;
+    }
+    return packCgo1(res, std::move(w));
 }
 
 } // namespace
@@ -3286,13 +3332,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cage_resolve(const uint8_t* inPtr, uint32_
         setLastError("Malformed CGR1 cage payload");
         return 0u;
     }
-    frame::cage_resolver::ResolveResult res;
-    std::string err;
-    if (!frame::cage_resolver::resolveCage(cage, opts, res, &err)) {
-        setLastError(err.empty() ? "Cage resolve failed" : err);
-        return 0u;
-    }
-    return packCgo1(res);
+    return resolveCageBytes(cage, opts);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_cage_ring_candidate(uint32_t sequences) {
@@ -4115,7 +4155,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_cage(uint32_t shapeKind,
                                                        uint32_t typeLen,
                                                        const char* sizePtr,
                                                        uint32_t sizeLen,
-                                                       uint32_t applyOffset) {
+                                                       uint32_t options) {
     setLastError("");
     if (shapeKind < 1u || shapeKind > 8u || !params10 ||
         !readableRange(params10, 10u, sizeof(double), alignof(double))) {
@@ -4159,18 +4199,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_cage(uint32_t shapeKind,
     frame::SplineCageData cage{};
     frame::spline_generators::GeneratedCellPlan resolved{};
     if (!frame::parametric::buildParamSolidCageUnified(
-            desc, cage, &resolved, applyOffset != 0u, /*populateSourceCells=*/false)) {
+            desc, cage, &resolved, (options & 1u) != 0u, /*populateSourceCells=*/false)) {
         setLastError("Parametric solid cage generation failed");
         return 0u;
     }
 
     uint8_t rflags = 1u; // hasCage
     if (resolved.present) rflags |= 4u; // hasResolved
+    else if (options & 2u) rflags |= 128u; // Append CGO1 before returning the cage to the worker.
     WireBufWriter w;
     w.tag("SGO1");
     w.u8v(rflags);
     writeCage(w, cage);
     if (resolved.present) writeResolvedPlan(w, resolved);
+    else if (rflags & 128u) return resolveCageBytes(cage, {}, std::move(w));
     return storeBytesResult(std::move(w.data));
 }
 

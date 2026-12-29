@@ -581,14 +581,6 @@ int main(int argc, char** argv) {
         return isSurfaceSnapShadingMode(mode);
     };
     hostViewport.mainPerspective = &panes[0].cam;
-    hostViewport.decodeImage = [](std::span<const u8> bytes, std::vector<u8>& pixels, u32& w, u32& h) {
-        render::DecodedImageRgba8 image;
-        if (!render::MaterialSystem::decodeImageBytes(bytes, image)) return false;
-        w = image.width;
-        h = image.height;
-        pixels = std::move(image.pixels);
-        return true;
-    };
     hostViewport.evaluateHierarchy = [&]() {
         if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
     };
@@ -684,6 +676,15 @@ int main(int argc, char** argv) {
     auto& fileInstanceMgr = *hostViewport.projectFiles;
     fileInstanceMgr.setRootScenePath(openFilePath);
     const auto& currentFilePath = fileInstanceMgr.rootScenePath();
+    auto textureBase = [&] { return exePlayerMode ? exePlayerFilesRoot : currentFilePath.parent_path(); };
+    hostViewport.decodeImage = [&](const TextureAssetRecord& asset, std::vector<u8>& pixels, u32& w, u32& h) {
+        render::DecodedImageRgba8 image;
+        if (!materials.decodeTexture(asset, textureBase(), image)) return false;
+        w = image.width;
+        h = image.height;
+        pixels = std::move(image.pixels);
+        return true;
+    };
     std::filesystem::file_time_type rootFileLastWrite{};
     u64 rootFileLastSize = 0;
     bool rootFileWatchValid = false;
@@ -3461,30 +3462,31 @@ int main(int argc, char** argv) {
         statusBanner = "Updated " + paramsCopy.kind + " (" + paramsCopy.preset + " / " + paramsCopy.pose + ")";
     };
 
-    auto applyTextureFileToMaterial = [&](const std::filesystem::path& imgPath, u32 mapSlot, u32 requestedMatId, bool createIfDefault = true, bool assignSelectedOnSplit = true) -> u32 {
+    auto applyTextureFileToMaterial = [&](const std::filesystem::path& imgPath, u32 mapSlot, EntityId target = EntityId::invalid()) -> u32 {
         if (mapSlot >= kMapSlotCount) mapSlot = kMapColor;
-        std::ifstream f(imgPath, std::ios::binary | std::ios::ate);
-        if (!f.is_open()) { statusBanner = "Failed to open texture image"; return kInvalidU32; }
-        const std::streamsize sz = f.tellg();
-        if (sz <= 0 || sz > 64 * 1024 * 1024) { statusBanner = "Invalid texture file size"; return kInvalidU32; }
-        f.seekg(0, std::ios::beg);
-        TextureAssetRecord rec{};
-        rec.uid  = Guid128{};
+        TextureAssetRecord rec;
+        if (!render::MaterialSystem::readFileBytes(imgPath, rec.encodedBytes)) {
+            statusBanner = "Failed to read texture image";
+            return kInvalidU32;
+        }
         rec.path = imgPath.string();
-        rec.encodedBytes.resize(static_cast<size_t>(sz));
-        f.read(reinterpret_cast<char*>(rec.encodedBytes.data()), sz);
-
-        // Detect RGBA alpha transparency on color maps & _orm/_arm packed textures!
         bool colorHasAlpha = false;
         if (mapSlot == kMapColor) {
-            render::DecodedImageRgba8 img{};
-            if (render::MaterialSystem::decodeImageBytes(rec.encodedBytes, img) && img.pixels.size() >= 4u) {
-                const size_t pxCount = img.pixels.size() / 4u;
-                const size_t step = std::max<size_t>(1u, pxCount / 16384u);
-                for (size_t i = 0; i < pxCount; i += step) {
-                    if (img.pixels[i * 4u + 3u] < 250u) { colorHasAlpha = true; break; }
-                }
+            render::DecodedImageRgba8 img;
+            if (!render::MaterialSystem::decodeImageBytes(rec.encodedBytes, img)) {
+                statusBanner = "Invalid texture image";
+                return kInvalidU32;
             }
+            colorHasAlpha = MaterialRecord::hasAlpha(img.pixels);
+        }
+        const u32 assetIdx = scene.deduplicateOrAddTextureAsset(std::move(rec));
+        if (target.isValid()) {
+            const u32 mid = scene.assignColorTextureWithUndo(target, assetIdx, colorHasAlpha);
+            if (mid != kInvalidU32) {
+                editorUi.setActiveMaterialIndex(mid);
+                statusBanner = "Applied texture to " + scene.names()[scene.toDense(target)];
+            }
+            return mid;
         }
         std::string lowerStem = imgPath.stem().string();
         for (char& ch : lowerStem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -3492,55 +3494,15 @@ int main(int argc, char** argv) {
                                 lowerStem.ends_with("_arm") || lowerStem.ends_with("-arm") ||
                                 lowerStem.find("_orm_") != std::string::npos || lowerStem.find("_arm_") != std::string::npos);
 
-        const u32 assetIdx = scene.deduplicateOrAddTextureAsset(std::move(rec));
         if (scene.materials().empty()) cmdBus.dispatch("material.create");
-
         const SceneStore::UndoMark startMark = scene.undoMark();
-        u32 matId = std::min(requestedMatId, static_cast<u32>(scene.materials().size()) - 1u);
-        const bool wasDefault = scene.isDefaultMaterial(matId);
-        if (createIfDefault && wasDefault) {
-            MaterialRecord cloned = scene.materials()[0];
-            cloned.uid  = Guid128{};
-            cloned.name = imgPath.stem().string();
-            if (mapSlot == kMapColor) { cloned.h = 0.0; cloned.s = 0.0; cloned.l = 100.0; }
-            matId = scene.addMaterialWithUndo(std::move(cloned));
-            editorUi.setActiveMaterialIndex(matId);
-            if (assignSelectedOnSplit) {
-                const auto selEnts = scene.selectedEntities();
-                if (!selEnts.empty()) scene.setEntityMaterialWithUndo(selEnts, matId);
-            }
-        }
-
-        if (isOrmFile && (mapSlot == kMapRough || mapSlot == kMapMetal || mapSlot == kMapAo || mapSlot == kMapMetalRough)) {
-            const MaterialRecord before = scene.materials()[matId];
-            MaterialRecord after = before;
-            const Guid128 aGuid = scene.textureAssets()[assetIdx].uid;
-            bool hasUvForMat = false;
-            for (u32 si = 0; si < scene.count() && !hasUvForMat; ++si) {
-                const u32 mi = scene.meshIndices()[si];
-                if (mi < assets.canonical.size() && assets.canonical[mi].hasAuthoredUv && !assets.canonical[mi].uvs.empty()) {
-                    if (scene.effectiveMaterialId(scene.entityIds()[si]) == matId) hasUvForMat = true;
-                }
-            }
-            if (hasUvForMat) { after.mapAssets[kMapAo] = assetIdx; after.mapGuids[kMapAo] = aGuid; after.aoChannel = 0u; }
-            after.mapAssets[kMapRough]      = assetIdx; after.mapGuids[kMapRough] = aGuid; after.roughChannel = 1u;
-            after.mapAssets[kMapMetal]      = assetIdx; after.mapGuids[kMapMetal] = aGuid; after.metalChannel = 2u;
-            after.mapAssets[kMapMetalRough] = kInvalidU32; after.mapGuids[kMapMetalRough] = Guid128{};
-            scene.updateMaterialWithUndo(matId, before, after);
-        } else {
-            scene.setMaterialMapAssetWithUndo(matId, mapSlot, assetIdx);
-            if (mapSlot == kMapColor && colorHasAlpha && matId < scene.materials().size()) {
-                const MaterialRecord before = scene.materials()[matId];
-                MaterialRecord after = before;
-                after.mapAssets[kMapOpacity] = assetIdx;
-                after.mapGuids[kMapOpacity]  = scene.textureAssets()[assetIdx].uid;
-                after.opacityChannel         = 3u;
-                after.alphaMode              = 0u;
-                scene.updateMaterialWithUndo(matId, before, after);
-            }
-        }
+        editorUi.ensureEditableMaterial(scene, cmdBus);
+        const u32 matId = editorUi.activeMaterialIndex();
+        const bool packed = isOrmFile && (mapSlot == kMapRough || mapSlot == kMapMetal || mapSlot == kMapAo || mapSlot == kMapMetalRough);
+        scene.setMaterialMapAssetWithUndo(matId, mapSlot, assetIdx,
+            {.packed = packed, .uv = packed && scene.materialHasUv(matId, assets.canonical), .load = true, .alpha = colorHasAlpha});
         scene.coalesceUndoEntriesSince(startMark, "Assign Texture");
-        materials.syncFromScene(scene, imgPath.parent_path());
+        materials.syncFromScene(scene, textureBase());
         static const char* kSlotNames[8] = {"Color", "Opacity", "Emission", "MetalRough", "Rough", "Metal", "Normal", "AO"};
         statusBanner = std::string("Loaded ") + kSlotNames[mapSlot] + " map: " + imgPath.filename().string();
         return matId;
@@ -3630,7 +3592,7 @@ int main(int argc, char** argv) {
     auto loadMaterialTexture = [&](u32 mapSlot) {
         std::filesystem::path imgPath;
         if (!gpu::Win32Window::showOpenTextureDialog(mainWin.hwnd(), imgPath)) return;
-        applyTextureFileToMaterial(imgPath, mapSlot, editorUi.activeMaterialIndex(), true);
+        applyTextureFileToMaterial(imgPath, mapSlot);
     };
 
     auto saveIncrementalHash = [&]() {
@@ -4017,8 +3979,7 @@ int main(int argc, char** argv) {
         if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
         syncMeshPalettes();
         if (gpuMeshesDirty) syncGpuMeshes();
-        materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
-            : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
+        materials.syncFromScene(scene, textureBase());
         scene.setSurfaceClonerMeshes(assets.canonical);
         const auto focus = camera.isOrtho() ? camera.targetWorld() : camera.positionWorld();
         scene.syncGpuInstances(focus, jobs, cpuInstances, dirtySlots);
@@ -6714,7 +6675,7 @@ int main(int argc, char** argv) {
                     for (u32 s = 0; s < 8u; ++s) {
                         const Vec4f& r = slotRects[s];
                         if (dropX >= r.x && dropX <= r.z && dropY >= r.y && dropY <= r.w) {
-                            applyTextureFileToMaterial(imgPath, s, editorUi.activeMaterialIndex(), true, true);
+                            applyTextureFileToMaterial(imgPath, s);
                             editorUi.showToast(statusBanner);
                             handled = true;
                             break;
@@ -6724,20 +6685,16 @@ int main(int argc, char** argv) {
                 if (!handled && editorUi.activeTab() == ui::PanelTab::Textures) {
                     const Vec4f pr = editorUi.lastPanelsRectPx();
                     if (dropX >= pr.x && dropX <= pr.z && dropY >= pr.y && dropY <= pr.w) {
+                        bool imported = false;
                         for (const auto& ip : in.droppedFiles) {
-                            std::ifstream tf(ip, std::ios::binary | std::ios::ate);
-                            if (!tf) continue;
-                            const std::streamsize sz = tf.tellg();
-                            if (sz <= 0 || sz > 64 * 1024 * 1024) continue;
-                            tf.seekg(0, std::ios::beg);
-                            TextureAssetRecord rec{};
+                            TextureAssetRecord rec;
+                            if (!render::MaterialSystem::readFileBytes(ip, rec.encodedBytes)) continue;
                             rec.path = ip.string();
-                            rec.encodedBytes.resize(static_cast<size_t>(sz));
-                            tf.read(reinterpret_cast<char*>(rec.encodedBytes.data()), sz);
                             scene.deduplicateOrAddTextureAsset(std::move(rec));
+                            imported = true;
                         }
-                        materials.syncFromScene(scene, imgPath.parent_path());
-                        statusBanner = "Imported texture(s) into Textures library";
+                        if (imported) materials.syncFromScene(scene, textureBase());
+                        statusBanner = imported ? "Imported texture(s) into Textures library" : "Failed to read texture image";
                         editorUi.showToast(statusBanner);
                         handled = true;
                     }
@@ -6753,12 +6710,7 @@ int main(int argc, char** argv) {
                             pathTracer.resetAccumulation();
                             statusBanner = "Loaded Camera environment: " + imgPath.filename().string();
                         } else {
-                            const u32 curMat = scene.effectiveMaterialId(rowEnt);
-                            const u32 matId = applyTextureFileToMaterial(imgPath, kMapColor, (curMat != kInvalidU32) ? curMat : 0u, true, false);
-                            if (matId != kInvalidU32) {
-                                scene.setEntityMaterialWithUndo({&rowEnt, 1}, matId);
-                                statusBanner = "Applied texture to " + scene.names()[scene.toDense(rowEnt)];
-                            }
+                            applyTextureFileToMaterial(imgPath, kMapColor, rowEnt);
                         }
                         editorUi.showToast(statusBanner);
                         handled = true;
@@ -6781,19 +6733,14 @@ int main(int argc, char** argv) {
                             }
                         } else if (pk.hitValid != 0u && scene.isAlive(EntityId{pk.entityRaw})) {
                             const EntityId hitId{pk.entityRaw};
-                            const u32 curMat = scene.effectiveMaterialId(hitId);
-                            const u32 matId = applyTextureFileToMaterial(imgPath, kMapColor, (curMat != kInvalidU32) ? curMat : 0u, true, false);
-                            if (matId != kInvalidU32) {
-                                scene.setEntityMaterialWithUndo({&hitId, 1}, matId);
-                                statusBanner = "Applied texture to " + scene.names()[scene.toDense(hitId)];
-                                editorUi.showToast(statusBanner);
-                                handled = true;
-                            }
+                            applyTextureFileToMaterial(imgPath, kMapColor, hitId);
+                            editorUi.showToast(statusBanner);
+                            handled = true;
                         }
                     }
                 }
                 if (!handled) {
-                    applyTextureFileToMaterial(imgPath, kMapColor, editorUi.activeMaterialIndex(), true, true);
+                    applyTextureFileToMaterial(imgPath, kMapColor);
                     editorUi.showToast(statusBanner);
                 }
             } else {
@@ -7528,9 +7475,15 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::LoadMaterialMap:
             loadMaterialTexture(editorUi.activeMapSlot());
             break;
+        case ui::EditorHostEvent::AssignTextureToSelection:
+            if (scene.isAlive(scene.selectedEntity()) && !editorUi.pendingTexturePath().empty()) {
+                applyTextureFileToMaterial(editorUi.pendingTexturePath(), kMapColor, scene.selectedEntity());
+                editorUi.showToast(statusBanner);
+            }
+            break;
         case ui::EditorHostEvent::ApplyLibraryTexture:
             if (!editorUi.pendingTexturePath().empty()) {
-                applyTextureFileToMaterial(editorUi.pendingTexturePath(), editorUi.activeMapSlot(), editorUi.activeMaterialIndex(), true);
+                applyTextureFileToMaterial(editorUi.pendingTexturePath(), editorUi.activeMapSlot());
                 editorUi.showToast(statusBanner);
             }
             break;
@@ -7539,12 +7492,13 @@ int main(int argc, char** argv) {
             if (pk.hitValid != 0u && !scene.materials().empty()) {
                 const EntityId hitId{pk.entityRaw};
                 if (scene.isAlive(hitId)) {
-                    const u32 matId = std::min(editorUi.activeMaterialIndex(), static_cast<u32>(scene.materials().size()) - 1u);
+                    u32 matId = std::min(editorUi.activeMaterialIndex(), static_cast<u32>(scene.materials().size()) - 1u);
                     if (editMode == mesh_edit::EditMode::Polygon && hitId == scene.selectedEntity() &&
                         (!compSel.faces.empty() || !selectedPatchCells.empty())) {
                         performMeshAssignFaceMaterial();
                     } else {
-                        scene.setEntityMaterialWithUndo({&hitId, 1}, matId);
+                        scene.setEntityMaterialWithUndo({&hitId, 1}, matId, &matId);
+                        editorUi.setActiveMaterialIndex(matId);
                         statusBanner = "Assigned " + scene.materials()[matId].name + " to " + scene.names()[scene.toDense(hitId)];
                     }
                     editorUi.showToast(statusBanner);
@@ -7554,39 +7508,17 @@ int main(int argc, char** argv) {
         }
         case ui::EditorHostEvent::AssignTextureAtViewport: {
             const auto pk = pickMainPixel(in.mouseX, in.mouseY);
-            const u32 embAssetIdx = editorUi.pendingTextureAssetIdx();
-            if (pk.hitValid != 0u && (embAssetIdx < scene.textureAssets().size() || !editorUi.pendingTexturePath().empty())) {
-                const EntityId hitId{pk.entityRaw};
-                if (scene.isAlive(hitId)) {
-                    const SceneStore::UndoMark startMark = scene.undoMark();
-                    u32 matId = kInvalidU32;
-                    if (embAssetIdx < scene.textureAssets().size()) {
-                        MaterialRecord m{};
-                        m.name = "mat" + std::to_string(scene.materials().size());
-                        m.h = 0.0; m.s = 0.0; m.l = 100.0;
-                        m.mapAssets[kMapColor] = embAssetIdx;
-                        m.mapGuids[kMapColor]  = scene.textureAssets()[embAssetIdx].uid;
-                        for (u32 mi = 1u; mi < static_cast<u32>(scene.materials().size()); ++mi) {
-                            if (scene.materials()[mi].mapAssets[kMapColor] == embAssetIdx &&
-                                std::abs(scene.materials()[mi].l - 100.0) < 1e-4 &&
-                                scene.materials()[mi].mapAssets == m.mapAssets) {
-                                matId = mi;
-                                break;
-                            }
-                        }
-                        if (matId == kInvalidU32) matId = scene.addMaterialWithUndo(std::move(m));
-                        editorUi.setActiveMaterialIndex(matId);
-                    } else {
-                        matId = applyTextureFileToMaterial(editorUi.pendingTexturePath(), kMapColor, 0u, true, false);
-                    }
-                    if (matId != kInvalidU32) {
-                        scene.setEntityMaterialWithUndo({&hitId, 1}, matId);
-                        scene.coalesceUndoEntriesSince(startMark, "Assign Texture");
-                        statusBanner = "Applied texture to " + scene.names()[scene.toDense(hitId)];
-                        editorUi.showToast(statusBanner);
-                    }
-                }
-            }
+            const EntityId target{pk.entityRaw};
+            if (!pk.hitValid || !scene.isAlive(target)) break;
+            const u32 image = editorUi.pendingTextureAssetIdx();
+            if (image < scene.textureAssets().size()) {
+                const bool alpha = materials.textureHasAlpha(scene.textureAssets()[image].uid);
+                editorUi.setActiveMaterialIndex(scene.assignColorTextureWithUndo(target, image, alpha));
+                statusBanner = "Applied texture to " + scene.names()[scene.toDense(target)];
+            } else if (!editorUi.pendingTexturePath().empty()) {
+                applyTextureFileToMaterial(editorUi.pendingTexturePath(), kMapColor, target);
+            } else break;
+            editorUi.showToast(statusBanner);
             break;
         }
         case ui::EditorHostEvent::ApplyCurvatureAtViewport: {
@@ -8597,22 +8529,13 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::ImportCustomTexture: {
             std::filesystem::path texPath;
             if (gpu::Win32Window::showOpenTextureDialog(mainWin.hwnd(), texPath)) {
-                std::ifstream tf(texPath, std::ios::binary | std::ios::ate);
-                if (tf) {
-                    const std::streamsize sz = tf.tellg();
-                    if (sz > 0 && sz <= 64 * 1024 * 1024) {
-                        tf.seekg(0, std::ios::beg);
-                        TextureAssetRecord rec{};
-                        rec.uid  = Guid128{};
-                        rec.path = texPath.string();
-                        rec.encodedBytes.resize(static_cast<size_t>(sz));
-                        tf.read(reinterpret_cast<char*>(rec.encodedBytes.data()), sz);
-                        scene.addTextureAsset(std::move(rec));
-                        scene.bumpMaterialRevision();
-                        statusBanner = "Imported texture: " + texPath.filename().string();
-                        editorUi.showToast(statusBanner);
-                    }
-                }
+                TextureAssetRecord rec;
+                if (render::MaterialSystem::readFileBytes(texPath, rec.encodedBytes)) {
+                    rec.path = texPath.string();
+                    scene.deduplicateOrAddTextureAsset(std::move(rec));
+                    statusBanner = "Imported texture: " + texPath.filename().string();
+                } else statusBanner = "Failed to read texture image";
+                editorUi.showToast(statusBanner);
             }
             break;
         }
@@ -12341,8 +12264,7 @@ int main(int argc, char** argv) {
         }
         if (gpuMeshesDirty) syncGpuMeshes();
         if (dxrBlasDirty && pathTracer.isSupported() && anyPaneWantsDxr) syncDxrBlas();
-        materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
-                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
+        materials.syncFromScene(scene, textureBase());
         scene.setSurfaceClonerMeshes(assets.canonical);
         const Vec3d rebaseFocus = panes[activePaneIdx].cam.isOrtho()
                                       ? panes[activePaneIdx].cam.targetWorld()

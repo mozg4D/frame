@@ -8,6 +8,7 @@
 #include "geometry/mesh_boolean.hpp"
 #include "geometry/procedural_plants.hpp"
 #include "geometry/unite_kernel.hpp"
+#include "io/web_io.hpp"
 
 #include <cstdlib>
 #include <cmath>
@@ -36,6 +37,11 @@ namespace {
 std::string gLastError;
 uint32_t gNextHandle = 1u;
 
+struct BytesSlot {
+    std::vector<uint8_t> bytes;
+    std::unique_ptr<io::GltfDocument> gltf;
+};
+
 struct MeshSlot {
     CanonicalMesh  mesh;
     WasmMeshHeader header{};
@@ -47,7 +53,7 @@ struct WebPlantSlot {
 };
 
 std::unordered_map<uint32_t, std::unique_ptr<MeshSlot>>             gMeshes;
-std::unordered_map<uint32_t, std::vector<uint8_t>>                  gBytes;
+std::unordered_map<uint32_t, BytesSlot>                             gBytes;
 std::unordered_map<uint32_t, std::unique_ptr<WebPlantSlot>>         gWebPlants;
 
 inline uint32_t ptrToU32(const void* p) {
@@ -162,8 +168,13 @@ void setLastError(std::string msg) {
 
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes) {
     const uint32_t h = gNextHandle++;
-    gBytes.emplace(h, std::move(bytes));
+    gBytes.emplace(h, BytesSlot{std::move(bytes), {}});
     return h;
+}
+
+std::unique_ptr<io::GltfDocument>* gltfDocumentSlot(uint32_t handle) {
+    auto it = gBytes.find(handle);
+    return it == gBytes.end() ? nullptr : &it->second.gltf;
 }
 
 } // namespace frame::wasm_abi
@@ -210,12 +221,12 @@ FRAME_WASM_EXPORT void frame_wasm_mesh_free(uint32_t handle) {
 
 FRAME_WASM_EXPORT const uint8_t* frame_wasm_bytes_ptr(uint32_t handle) {
     auto it = gBytes.find(handle);
-    return (it != gBytes.end() && !it->second.empty()) ? it->second.data() : nullptr;
+    return (it != gBytes.end() && !it->second.bytes.empty()) ? it->second.bytes.data() : nullptr;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_bytes_len(uint32_t handle) {
     auto it = gBytes.find(handle);
-    return it != gBytes.end() ? static_cast<uint32_t>(it->second.size()) : 0u;
+    return it != gBytes.end() ? static_cast<uint32_t>(it->second.bytes.size()) : 0u;
 }
 
 FRAME_WASM_EXPORT void frame_wasm_bytes_free(uint32_t handle) {

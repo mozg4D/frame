@@ -218,7 +218,11 @@ h=history();h.reset('hello');h.record('hello','hello word',s(5),s(10),'insertTex
 h=history();h.reset('abc');h.record('abc','ab',s(3),s(2),'deleteContentBackward',1);h.record('ab','a',s(2),s(1),'deleteContentBackward',2);check('Consecutive backspace is one step',h.step().text,'abc');check('Deletion redo is exact',h.step(false).text,'a');
 h=history();h.reset('abc');h.record('abc','bc',s(0),s(0),'deleteContentForward',1);h.record('bc','c',s(0),s(0),'deleteContentForward',2);check('Consecutive Delete is one step',h.step().text,'abc');
 h=history();h.reset('A');h.record('A','Aone',s(1),s(4),'insertText',1);h.breakGroup();h.record('Aone','Aonetwo',s(4),s(7),'insertText',2);check('Explicit boundary stops grouping',h.step().text,'Aone');h.record('Aone','Aone new',s(4),s(8),'insertFromPaste',3);check('New edit clears redo',h.step(false),null);h.reset('other scene');check('Scene reset clears old undo',h.step(),null);
-h=history({limit:3,maxCharacters:5});h.reset('');text='';time=0;for(let i=0;i<10;i++)type(String(i),'insertFromPaste');check('History count is bounded',h.state.undo,3);check('History payload is bounded',h.state.characters<=5,true);
+h=history({budget:3*194});h.reset('');text='';time=0;for(let i=0;i<10;i++)type(String(i),'insertFromPaste');check('Patch metadata and payload both consume memory',h.state.undo,3);check('Pressure drops old payloads',h.state.characters,3);
+type('x'.repeat(500),'insertFromPaste');check('A single oversized entry stays editable',h.state.undo,1);check('Oversized patch restores previous text',h.step().text,'0123456789');check('Pressure dropped the old prefix',h.step(),null);
+h=history();h.reset('');text='';time=0;for(let i=0;i<513;i++)type('x','insertFromPaste');check('All 513 small patches fit',h.state.undo,513);
+let replay=true;for(let i=513;i;i--)replay&&=h.step()?.text.length===i-1;for(let i=1;i<=513;i++)replay&&=h.step(false)?.text.length===i;check('Every small patch replays in both directions',replay,true);
+h=history();h.reset('');text='';time=0;type('a');type('b');type('\u00a0');type('cd');check('NBSP is its own group',h.state.undo,3);
 h=history();h.reset('start');h.record('start','start Ω',s(5),s(7),'insertCompositionText',1);check('Composition is a single transaction',h.step().text,'start');
 console.log(JSON.stringify({pass:true,assertions:checks.length,checks},null,2));
 // Deterministic independent text oracle: unrelated prefix/suffix must survive

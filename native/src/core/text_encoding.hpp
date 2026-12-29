@@ -24,7 +24,7 @@ inline void appendCodePoint(std::string& out, std::uint32_t cp) {
 
 // Called just after the 'u'. Strict consumers and object keys pass no flag.
 inline bool readJsonUnit(std::string_view src, std::size_t& at, std::string& out,
-                         std::uint32_t* isolated = nullptr) {
+                         std::uint32_t* isolated = nullptr, bool replaceIsolated = false) {
     const auto hex = [&](std::uint32_t& value) {
         if (src.size() - at < 4) return false;
         for (unsigned i = 0; i < 4; ++i) {
@@ -48,8 +48,9 @@ inline bool readJsonUnit(std::string_view src, std::size_t& at, std::string& out
         else at = next;
     }
     if (cp >= 0xd800u && cp <= 0xdfffu) {
-        if (!isolated) return false;
-        *isolated = 1;
+        if (replaceIsolated) cp = 0xfffdu;
+        else if (isolated) *isolated = 1;
+        else return false;
     }
     appendCodePoint(out, cp);
     return true;

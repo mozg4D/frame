@@ -328,26 +328,25 @@ bool EditorUi::getCurvesStateForApi(const SceneStore& scene,
 }
 
 void EditorUi::handleDocKeyInput(SceneStore& scene, const gpu::WindowInputState& input) {
-    std::string txt = scene.documentation().text();
+    auto& doc = scene.documentation();
+    const auto& txt = doc.text();
     docCaret_ = std::min(docCaret_, txt.size());
-    bool changed = false;
+    while (docCaret_ < txt.size() && (u8(txt[docCaret_]) & 0xc0) == 0x80) --docCaret_;
     const bool docCtrl  = input.keyPressedCtrl || input.ctrlDown;
     const bool docShift = input.shiftDown;
 
     if (input.keyPressed == VK_ESCAPE) {
         if (!standaloneDocOpen_) editingDoc_ = false;
-        scene.documentation().sealUndoBarrier();
+        doc.sealUndoBarrier();
         return;
     }
     if (docCtrl && input.keyPressed == 'Z') {
-        if (docShift) scene.documentation().redo();
-        else          scene.documentation().undo();
-        docCaret_ = std::min(docCaret_, scene.documentation().text().size());
+        if (docShift) doc.redo(&docCaret_);
+        else          doc.undo(&docCaret_);
         return;
     }
     if (docCtrl && input.keyPressed == 'Y') {
-        scene.documentation().redo();
-        docCaret_ = std::min(docCaret_, scene.documentation().text().size());
+        doc.redo(&docCaret_);
         return;
     }
     if (docCtrl && input.keyPressed == 'C') {
@@ -360,33 +359,27 @@ void EditorUi::handleDocKeyInput(SceneStore& scene, const gpu::WindowInputState&
             std::string clean;
             clean.reserve(clip.size());
             for (char c : clip) { if (c != '\r') clean.push_back(c); }
-            std::string cand = txt;
-            cand.insert(docCaret_, clean);
-            if (SceneDocStore::fits(cand)) {
-                scene.documentation().sealUndoBarrier();
-                docCaret_ += clean.size();
-                scene.documentation().setText(std::move(cand), true, -1.0);
-                scene.documentation().sealUndoBarrier();
-            } else {
-                showToast("Documentation offset exceeds uint32");
+            if (!clean.empty()) {
+                if (doc.edit(docCaret_, 0, clean, Clock::nowSeconds(), "insertFromPaste")) docCaret_ += clean.size();
+                else showToast("Documentation offset exceeds uint32");
             }
         }
         return;
     }
     if (input.keyPressed == VK_LEFT) {
         docCaret_ = utf8PrevChar(txt, docCaret_);
-        scene.documentation().sealUndoBarrier();
+        doc.sealUndoBarrier();
     } else if (input.keyPressed == VK_RIGHT) {
         docCaret_ = utf8NextChar(txt, docCaret_);
-        scene.documentation().sealUndoBarrier();
+        doc.sealUndoBarrier();
     } else if (input.keyPressed == VK_HOME) {
         size_t ls = txt.rfind('\n', docCaret_ > 0 ? docCaret_ - 1 : 0);
         docCaret_ = (ls == std::string::npos || docCaret_ == 0) ? 0 : (ls + 1);
-        scene.documentation().sealUndoBarrier();
+        doc.sealUndoBarrier();
     } else if (input.keyPressed == VK_END) {
         size_t le = txt.find('\n', docCaret_);
         docCaret_ = (le == std::string::npos) ? txt.size() : le;
-        scene.documentation().sealUndoBarrier();
+        doc.sealUndoBarrier();
     } else if (input.keyPressed == VK_UP) {
         size_t curLineStart = (docCaret_ > 0) ? txt.rfind('\n', docCaret_ - 1) : std::string::npos;
         curLineStart = (curLineStart == std::string::npos) ? 0 : curLineStart + 1;
@@ -397,7 +390,7 @@ void EditorUi::handleDocKeyInput(SceneStore& scene, const gpu::WindowInputState&
             prevStart = (prevStart == std::string::npos) ? 0 : prevStart + 1;
             docCaret_ = std::min(prevStart + col, prevEnd);
         }
-        scene.documentation().sealUndoBarrier();
+        doc.sealUndoBarrier();
     } else if (input.keyPressed == VK_DOWN) {
         size_t curLineStart = (docCaret_ > 0) ? txt.rfind('\n', docCaret_ - 1) : std::string::npos;
         curLineStart = (curLineStart == std::string::npos) ? 0 : curLineStart + 1;
@@ -409,43 +402,23 @@ void EditorUi::handleDocKeyInput(SceneStore& scene, const gpu::WindowInputState&
             if (nextEnd == std::string::npos) nextEnd = txt.size();
             docCaret_ = std::min(nextStart + col, nextEnd);
         }
-        scene.documentation().sealUndoBarrier();
+        doc.sealUndoBarrier();
     } else if (input.keyPressed == VK_BACK) {
         if (docCaret_ > 0) {
             const size_t prev = utf8PrevChar(txt, docCaret_);
-            txt.erase(prev, docCaret_ - prev);
-            docCaret_ = prev;
-            changed = true;
+            if (doc.edit(prev, docCaret_ - prev, {}, Clock::nowSeconds(), "deleteContentBackward")) docCaret_ = prev;
         }
     } else if (input.keyPressed == VK_DELETE) {
-        if (docCaret_ < txt.size()) {
-            const size_t nxt = utf8NextChar(txt, docCaret_);
-            txt.erase(docCaret_, nxt - docCaret_);
-            changed = true;
-        }
-    } else if (input.keyPressed == VK_RETURN) {
-        if (SceneDocStore::fits(txt, "\n")) {
-            txt.insert(docCaret_, 1, '\n');
-            ++docCaret_;
-            changed = true;
-        }
-    } else if (!input.textInput.empty() && !input.ctrlDown) {
+        if (docCaret_ < txt.size())
+            doc.edit(docCaret_, utf8NextChar(txt, docCaret_) - docCaret_, {}, Clock::nowSeconds(), "deleteContentForward");
+    } else if (input.keyPressed == VK_RETURN || (!input.textInput.empty() && !input.ctrlDown)) {
         std::string add;
-        for (u8 b : input.textInput) {
-            if (b >= 32u || b >= 0x80u) add.push_back(static_cast<char>(b));
-        }
+        if (input.keyPressed == VK_RETURN) add = "\n";
+        else for (u8 b : input.textInput) if (b >= 32u) add.push_back(static_cast<char>(b));
         if (!add.empty()) {
-            if (SceneDocStore::fits(txt, add)) {
-                txt.insert(docCaret_, add);
-                docCaret_ += add.size();
-                changed = true;
-            } else {
-                showToast("Documentation offset exceeds uint32");
-            }
+            if (doc.edit(docCaret_, 0, add, Clock::nowSeconds(), "insertText")) docCaret_ += add.size();
+            else showToast("Documentation offset exceeds uint32");
         }
-    }
-    if (changed) {
-        scene.documentation().setText(std::move(txt), true, Clock::nowSeconds());
     }
 }
 
@@ -621,40 +594,20 @@ void EditorUi::ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus
     const bool isDef = scene.isDefaultMaterial(activeMaterial_);
     // In Materials Shelf focus, editing a non-Default material modifies the shared material directly!
     if (selectionArea_ == SelectionArea::Materials && !isDef) return;
-    const bool isLiveDrag = isScrubbing();
-    if (isLiveDrag) {
-        if (!matAutoSplitActive_) {
-            const auto sel = scene.selectedEntities();
-            std::vector<std::pair<EntityId, u32>> beforeAssigns;
-            const u32 tempId = scene.beginAutoSplitMaterialEdit(activeMaterial_, sel, beforeAssigns);
-            if (tempId != kInvalidU32) {
-                matAutoSplitActive_        = true;
-                matAutoSplitOrigId_        = activeMaterial_;
-                matAutoSplitTempId_        = tempId;
-                matAutoSplitBeforeAssigns_ = std::move(beforeAssigns);
-                activeMaterial_            = tempId;
-            }
-        }
-        return;
-    }
-    const auto sel = scene.selectedEntities();
-    u32 selUsing = 0u;
-    for (EntityId eid : sel) {
-        if (!scene.isAlive(eid)) continue;
-        const u32 curM = scene.materialIds()[scene.toDense(eid)];
-        if (curM == activeMaterial_ || (isDef && curM == kInvalidU32)) ++selUsing;
-    }
-    const bool sharedWithOthers = (selUsing > 0u) && (scene.countMaterialUsers(activeMaterial_) > selUsing);
-    if (isDef || sharedWithOthers) {
-        MaterialRecord cloned = scene.materials()[activeMaterial_];
-        cloned.uid  = Guid128{};
-        cloned.name = "mat" + std::to_string(scene.materials().size());
-        const SceneStore::UndoMark startMark = scene.undoMark();
-        activeMaterial_ = scene.addMaterialWithUndo(std::move(cloned));
-        if (!sel.empty()) {
-            scene.setEntityMaterialWithUndo(sel, activeMaterial_);
-        }
-        scene.coalesceUndoEntriesSince(startMark, "Split Material");
+    if (matAutoSplitActive_) return;
+    std::vector<std::pair<EntityId, u32>> before;
+    const u32 temp = scene.beginAutoSplitMaterialEdit(activeMaterial_, scene.selectedEntities(), before);
+    if (temp == kInvalidU32) return;
+    if (isScrubbing()) {
+        matAutoSplitActive_ = true;
+        matAutoSplitOrigId_ = activeMaterial_;
+        matAutoSplitTempId_ = temp;
+        matAutoSplitBeforeAssigns_ = std::move(before);
+        activeMaterial_ = temp;
+    } else {
+        // The slot/key edit follows this call. Its untouched clone must stay
+        // separate even though it still matches the source exactly.
+        activeMaterial_ = scene.commitAutoSplitMaterialEdit(temp, activeMaterial_, before, false);
     }
 }
 

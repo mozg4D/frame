@@ -19,7 +19,8 @@ using hash::FrameValue;
 // trivia out of the values passed to editor commands and FrameHash.
 class JsonParser {
 public:
-    explicit JsonParser(std::string_view src) : src_(src) {}
+    explicit JsonParser(std::string_view src, bool replaceIsolated = false)
+        : src_(src), replaceIsolated_(replaceIsolated) {}
 
     bool parse(FrameValue& out, uint32_t* isolated = nullptr, bool replaceDuplicate = false) {
         struct Level {
@@ -87,6 +88,7 @@ private:
     std::string_view src_;
     size_t           pos_ = 0;
     uint32_t         isolated_ = 0;
+    bool             replaceIsolated_;
 
     void skipWs() {
         // JSON admits exactly these four whitespace bytes, not locale-dependent C whitespace.
@@ -130,7 +132,7 @@ private:
                 case 'r': out.push_back('\r'); break;
                 case 't': out.push_back('\t'); break;
                 case 'u':
-                    if (!unicode::readJsonUnit(src_, pos_, out, isolated)) return false;
+                    if (!unicode::readJsonUnit(src_, pos_, out, isolated, replaceIsolated_)) return false;
                     break;
                 default: return false;
                 }

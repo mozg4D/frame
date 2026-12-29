@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U4b'
+STAGE = 'U4c'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -49,6 +49,8 @@ PRIMITIVES = {'document.createElement', 'document.createTextNode', 'document.cre
 RECOVERIES = {
     ('native/shaders/shared/frame_studio.h', '[unroll]'): ('U8', 'Slang panel loop attribute excluded by __cplusplus'),
     ('native/src/editor/selection.hpp', 'enum : u32 { Visible'): ('U3', 'Effective visibility flags'),
+    ('native/src/geometry/position_index.hpp', '[[clang::always_inline]]'): ('U7', 'Inline vertex lookup in the Emscripten import loop'),
+    ('native/src/geometry/position_index.hpp', 'template<class T>'): ('U7', 'Insert STL and CAD positions through the Emscripten inline specialization'),
     ('native/src/geometry/clearance_kernel.hpp', 'enum : u32 { Visible'): ('U4', 'Candidate membership flags'),
     ('native/src/geometry/spline_authoring.hpp', 'enum : u32 { FirstB'): ('U4', 'Spline end selection'),
     ('native/src/scene/material.hpp', 'MaterialRecord::* member'): ('U5', 'Scalar material parameter binding'),

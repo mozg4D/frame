@@ -151,11 +151,17 @@ class Scan:
             elif kind in ('preproc_if', 'preproc_ifdef', 'preproc_elif'):
                 self.site(scope, n, line(n), 'conditional', short(n, 80), trigger)
             elif kind == 'array' and n.parent.type == 'arguments' and short(n.parent.parent, 10) == 'new Blob([':
-                # Literal fragments of the import and polygon worker factories.
-                parts = [a for a in n.named_children if a.type == 'string']
-                if any(b'onmessage' in part.text for part in parts):
-                    body = '\n'.join(ast.literal_eval(p.text.decode()) for p in parts)
-                    self.embedded.append((path, scope['owner'] + '/worker', body, line(parts[0])))
+                # A named function body is already indexed at its declaration.
+                # Retain its reference when the factory assigns it to onmessage.
+                parts = n.named_children
+                if any(p.type == 'string' and b'onmessage' in p.text for p in parts):
+                    body = []
+                    for p in parts:
+                        if p.type == 'string':
+                            body.append(ast.literal_eval(p.text.decode()))
+                        elif p.type == 'call_expression' and p.text.endswith(b'.toString()') and body and body[-1].rstrip().endswith('='):
+                            body[-1] += p.text.decode().removesuffix('.toString()')
+                    self.embedded.append((path, scope['owner'] + '/worker', '\n'.join(body), line(parts[0])))
             elif kind == 'template_string' and b'onmessage' in n.text and n.parent.type == 'variable_declarator':
                 body = n.text[1:-1].decode()
                 if '$' + '{' not in body:

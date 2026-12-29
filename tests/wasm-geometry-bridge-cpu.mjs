@@ -231,6 +231,30 @@ export async function wasmGeometryBridgeCPU() {
   assert.equal(worker.earcut2D([0,0, 1,0, 1,1, 0,1]).length, 6);
   assert.equal(/frame_wasm_clearance_(closest|swept)/.test(source), false, 'Editor-only mesh serializers in worker');
   check('Spline worker triangulates independently of the editor-only clearance adapters');
+  const bolt = {type:'DIN 7985 H', size:'M3', length:10, 'angle approximation':12};
+  for (const [type, params] of [
+    ['bolt', bolt], ['bolt', {...bolt, type:'DIN 912'}], ['nut', {type:'regular', size:'M5'}],
+    ['washer', {type:'DIN 9021', size:'M5'}], ['cube', {'size x':7.125, 'size y':11, 'size z':15}],
+    ['cylinder', {height:8, diameter:6}], ['tube', {height:9, 'inner diameter':3, 'outer diameter':8}],
+    ['sphere', {diameter:4}], ['capsule', {'cylinder height':3, 'total height':7, diameter:4}]
+  ]) {
+    const single = core.paramSolidCage(type, params, true);
+    const resolved = single.resolved ?? core.resolveCage(single.data);
+    for (const bridge of [core, worker, loader]) {
+      const result = bridge.paramSolidCage(type, params, true, true);
+      assert.deepEqual(result.data, single.data);
+      assert.deepEqual(result.resolved, resolved, type + ' combined cells differ from standalone resolution');
+    }
+  }
+  const shifted = core.paramSolidCage('cube', {'size x':0, 'size y':0, 'size z':0}, true);
+  for (const point of Object.values(shifted.data.vertices)) assert.deepEqual(point, [0,0,0]);
+  Object.assign(probe, {step:0, fail:1, grow:0});
+  assert.throws(() => probe.core.paramSolidCage('bolt', bolt, true, true), /OOM/);
+  Object.assign(probe, {step:0, fail:0, grow:1});
+  assert.deepEqual(probe.core.paramSolidCage('bolt', bolt, true, true), core.paramSolidCage('bolt', bolt, true, true));
+  assert.equal(probe.step, 1);
+  assert.equal(probe.live.size, 0);
+  check('Primitive bridge preserves authored origins and complete cell plans in one allocation across heap growth');
   for (const [kind, params, faces] of [
     ['cube', {'size x': 40, 'size y': 40, 'size z': 40}, 6],
     ['sphere', {diameter: 100}, 8],

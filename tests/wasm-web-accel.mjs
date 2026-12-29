@@ -967,7 +967,7 @@ async function main() {
             const pt = [a[0]+dx*t, a[1]+dy*t, a[2]+dz*t];
             if (!tangent) return Float64Array.from([1,0,0,0, 0,1,0,0, 0,0,1,0, pt[0],pt[1],pt[2],1]);
             const dl = Math.hypot(dx, dy, dz);
-            const x = dl > 1e-12 ? [dx/dl, dy/dl, dz/dl] : [1, 0, 0];
+            const x = dl > 0 ? [dx/dl, dy/dl, dz/dl] : [1, 0, 0];
             const up = Math.abs(x[1]) < 0.95 ? [0, 1, 0] : [0, 0, 1];
             const cr = [x[1]*up[2]-x[2]*up[1], x[2]*up[0]-x[0]*up[2], x[0]*up[1]-x[1]*up[0]];
             const cl = Math.hypot(...cr);
@@ -982,7 +982,7 @@ async function main() {
                 const pts = [];
                 for (const p of seq.points) {
                     const q = refPathTransform(rel, p);
-                    if (!pts.length || Math.hypot(q[0]-pts.at(-1)[0], q[1]-pts.at(-1)[1], q[2]-pts.at(-1)[2]) > 1e-10) pts.push(q);
+                    if (!pts.length || q.some((v, i) => v !== pts.at(-1)[i])) pts.push(q);
                 }
                 if (pts.length < 2) continue;
                 const lens = [0];
@@ -1066,10 +1066,21 @@ async function main() {
         assert.throws(() => core.createClonerPath(pathSeqs, pathRel, 0, 0, false));
         assert.throws(() => core.createClonerPath(pathSeqs, pathRel, -1, 0, false));
         assert.throws(() => core.createClonerPath(pathSeqs, pathRel, 1, Infinity, false));
-        // Zero-length segment sequence with duplicate endpoints after dedup (<2) yields 0 placements cleanly
-        const degenerateTwo = core.createClonerPath([{ closed: false, points: [[0,0,0],[1e-12,0,0]] }], pathRel, 1, 0, false);
-        assert.equal(degenerateTwo.length, 0);
-        degenerateTwo.dispose();
+        // Only identical endpoints collapse. Even short paths retain their tangent and spacing.
+        const identity = Float64Array.from([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+        for (const api of [core, loader]) for (const [length, step, count] of [[0, 1, 0], [1e-12, 1, 1], [1e-12, 5e-13, 3]]) {
+            const plan = api.createClonerPath([{ closed: false, points: [[0,0,0],[0,length,0]] }], identity, step, 0, true);
+            try {
+                assert.equal(plan.length, count);
+                if (!count) continue;
+                const next = api.clonerPlacements({ type: 'object', align: 'tangent' }, { length: count, pathHandle: plan.handle }, 0, 1);
+                for (let i = 0; i < count; ++i) {
+                    const m = next();
+                    assert.equal(m[1], 1);
+                    assert.equal(m[13], i * step);
+                }
+            } finally { plan.dispose(); }
+        }
         // Ensure production frameClonerPathPlan no longer duplicates JS binary search / arc-length table
         const pathPlanSrc = extractBetween('function frameClonerPathPlan(', 'function clonerDraftFits(');
         assert(!/while\(lo<hi\)|lengths\.push/.test(pathPlanSrc), 'frameClonerPathPlan must delegate to WASM ClonerPathPlan');
@@ -3854,8 +3865,12 @@ async function main() {
             assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 5, 10, 20), 0);
             assert.equal(loader.authorValidateCasEnvelope(1, 2, 5, 5, 10, 20), 1);
             assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 4, 10, 20), 2);
-            assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 5, 513, 0), 6);
-            assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 5, 0, 4097), 7);
+            // Compare-and-swap depends on identity and revision, including in large documents.
+            for (const [live, retired] of [[513, 0], [0, 4097], [65537, 65537]]) {
+                assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 5, live, retired), 0);
+                assert.equal(loader.authorValidateCasEnvelope(1, 2, 5, 5, live, retired), 1);
+                assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 4, live, retired), 2);
+            }
             assert.equal(loader.authorValidateCasRecordStep(true, false, false, 0, 0), 0);
             assert.equal(loader.authorValidateCasRecordStep(true, false, false, 0, 1), 4);
             assert.equal(loader.authorValidateCasRecordStep(false, true, false, 0, 1), 3);

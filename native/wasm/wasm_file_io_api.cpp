@@ -313,12 +313,24 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_step(const uint8_t* dataPtr,
 // 5. glTF 2.0 / GLB Decoder: returns "GLTO" binary wire response
 // =============================================================================
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_decode_gltf(const uint8_t* dataPtr,
-                                                  uint32_t byteLen,
-                                                  const uint8_t* extPtr,
-                                                  uint32_t extLen,
-                                                  double units,
-                                                  uint32_t allowSkeletonOnly) {
+// The worker keeps the primary allocation alive until this handle is freed.
+// Free before finish cancels the pending decode and releases its document.
+FRAME_WASM_EXPORT uint32_t frame_wasm_prepare_gltf(const uint8_t* data, uint32_t len) {
+    setLastError("");
+    if (!readableRange(data, len, 1u)) { setLastError("Invalid glTF input buffer"); return 0; }
+    auto doc = std::make_unique<io::GltfDocument>();
+    std::string error;
+    if (!doc->read({data, len}, false, &error)) { setLastError(std::move(error)); return 0; }
+    WireWriter uris;
+    for (auto uri : doc->externalUris()) uris.writeStr(uri);
+    const auto h = storeBytesResult(std::move(uris.buf));
+    *gltfDocumentSlot(h) = std::move(doc);
+    return h;
+}
+
+static uint32_t decodeGltf(const uint8_t* dataPtr, uint32_t byteLen,
+                           const uint8_t* extPtr, uint32_t extLen, double units,
+                           uint32_t allowSkeletonOnly, std::unique_ptr<io::GltfDocument> doc) {
     setLastError("");
     if (!readableRange(dataPtr, byteLen, 1u) || !readableRange(extPtr, extLen, 1u)) {
         setLastError("Invalid glTF input buffer");
@@ -326,14 +338,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_gltf(const uint8_t* dataPtr,
     }
 
     std::vector<io::GltfExternalResource> externals;
-    if (extPtr && extLen >= 8u) {
-        if (std::memcmp(extPtr, "GLTE", 4) != 0) {
+    if (extLen) {
+        if (!extPtr || extLen < 8u || std::memcmp(extPtr, "GLTE", 4) != 0) {
             setLastError("Invalid GLTE external resource packet");
             return 0u;
         }
         size_t o = 4u;
         auto rdU32 = [&](uint32_t& out) -> bool {
-            if (o + 4u > extLen) return false;
+            if (extLen - o < 4u) return false;
             std::memcpy(&out, extPtr + o, 4u);
             o += 4u;
             return true;
@@ -346,17 +358,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_gltf(const uint8_t* dataPtr,
             const uint8_t missing = extPtr[o++];
             uint32_t uLen = 0, dLen = 0;
             if (!rdU32(uLen) || uLen > extLen - o) { setLastError("Truncated GLTE URI"); return 0u; }
-            std::string uri(reinterpret_cast<const char*>(extPtr + o), uLen);
+            const std::string_view uri(reinterpret_cast<const char*>(extPtr + o), uLen);
             o += uLen;
             if (!rdU32(dLen) || dLen > extLen - o) { setLastError("Truncated GLTE payload"); return 0u; }
-            io::GltfExternalResource res{};
-            res.uri = std::move(uri);
-            res.missing = (missing != 0u);
-            if (!res.missing && dLen > 0u) {
-                res.bytes.assign(extPtr + o, extPtr + o + dLen);
-            }
+            externals.push_back({uri, std::span<const uint8_t>(extPtr + o, dLen), missing != 0});
             o += dLen;
-            externals.push_back(std::move(res));
         }
     }
 
@@ -367,7 +373,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_gltf(const uint8_t* dataPtr,
     opts.allowSkeletonOnly = (allowSkeletonOnly != 0u);
     opts.strictExtensions = false;
     opts.strictValidation = false;
-    if (!io::decodeGltfWeb(std::span<const u8>(dataPtr, byteLen), externals, parsed, &err, opts)) {
+    const bool ok = doc ? doc->decode(externals, parsed, &err, opts)
+                        : io::decodeGltfWeb({dataPtr, byteLen}, externals, parsed, &err, opts);
+    doc.reset();
+    if (!ok) {
         setLastError(err.empty() ? "glTF decode failed" : err);
         return 0u;
     }
@@ -558,6 +567,19 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_gltf(const uint8_t* dataPtr,
     writeStrVec(r.ignoredFeatures);
 
     return storeBytesResult(std::move(w.buf));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_decode_gltf(const uint8_t* data, uint32_t len,
+                                                  const uint8_t* ext, uint32_t extLen,
+                                                  double units, uint32_t allowSkeletonOnly) {
+    return decodeGltf(data, len, ext, extLen, units, allowSkeletonOnly, {});
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_finish_gltf(uint32_t h, const uint8_t* ext,
+                                                  uint32_t extLen, double units, uint32_t allowSkeletonOnly) {
+    auto* doc = gltfDocumentSlot(h);
+    if (!doc || !*doc) { setLastError("Invalid prepared glTF handle"); return 0; }
+    return decodeGltf(nullptr, 0, ext, extLen, units, allowSkeletonOnly, std::move(*doc));
 }
 
 } // namespace frame::wasm_abi

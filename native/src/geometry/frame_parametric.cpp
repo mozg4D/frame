@@ -1361,16 +1361,11 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
         }
     }
 
-    if (applyAuthoredOriginOffset) {
-        Vec3d offsetMm{0.0, 0.0, 0.0};
-        if (desc.shape == SplineShapeType::Cube) {
-            offsetMm = {0.5 * sxMm, 0.5 * syMm, 0.5 * szMm};
-        } else if (desc.shape == SplineShapeType::Cylinder || desc.shape == SplineShapeType::Tube) {
-            offsetMm = {0.0, 0.5 * hMm, 0.0};
-        }
-        if (offsetMm.x != 0.0 || offsetMm.y != 0.0 || offsetMm.z != 0.0) {
-            for (auto& v : outCage.vertices) v.pos = v.pos + offsetMm;
-        }
+    if (applyAuthoredOriginOffset && (desc.shape == SplineShapeType::Cube ||
+        desc.shape == SplineShapeType::Cylinder || desc.shape == SplineShapeType::Tube)) {
+        const Vec3d offsetMm = desc.shape == SplineShapeType::Cube
+            ? Vec3d{0.5 * sxMm, 0.5 * syMm, 0.5 * szMm} : Vec3d{0.0, 0.5 * hMm, 0.0};
+        for (auto& v : outCage.vertices) v.pos = v.pos + offsetMm;
     }
 
     if (std::abs(desc.unitScale - 1.0) > 1e-12) {

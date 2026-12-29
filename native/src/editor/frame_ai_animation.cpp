@@ -1424,7 +1424,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             }
             std::vector<u8> texture;
             if (const auto* asset = enabled("includeTexture") ? uvTexture(scene, id) : nullptr) {
-                if (!state->viewport.decodeImage || !state->viewport.decodeImage(asset->encodedBytes, texture,
+                if (asset->encodedBytes.empty() || !state->viewport.decodeImage || !state->viewport.decodeImage(*asset, texture,
                     layout.textureWidth, layout.textureHeight))
                     return {false, "Cannot decode UV template texture", {}, "INVALID_ARGUMENT"};
                 layout.texture = texture;

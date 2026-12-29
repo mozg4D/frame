@@ -637,17 +637,22 @@ def require_ledger_links(pc, web, objects, functions, exports, refs):
                 desktopStandalone=owner in pc, wasmStandalone=owner in web)
 
 
-def require_value_wire(sources, pc, web, objects):
+def require_projection(sources, label, header, namespace):
     from frame_value import value_wire
 
+    emitted = value_wire(sources['native/src/' + header], namespace)
+    binding = f'    // generated {label}\n{emitted}\n    // end {label}'
+    if sources['index.html'].count(binding) != 1:
+        raise ValueError(f'Rebuild the {label} projection')
+    return sha256(emitted.encode()).hexdigest()
+
+
+def require_value_wire(sources, pc, web, objects):
     codecs = {'frame::hash::encodeFrameValue', 'frame::hash::decodeFrameValue'}
     if 'frame_value.cpp' not in objects or not codecs <= pc & web:
         raise ValueError('Missing native or WASM FrameValue codec')
-    emitted = value_wire(sources['native/src/core/frame_value_wire.hpp'])
-    binding = '    // generated FrameValue wire\n' + emitted + '\n    // end FrameValue wire'
-    if sources['index.html'].count(binding) != 1:
-        raise ValueError('Rebuild the FrameValue wire projection')
-    return dict(symbols=sorted(codecs), projectionSHA256=sha256(emitted.encode()).hexdigest())
+    return dict(symbols=sorted(codecs), projectionSHA256=require_projection(
+        sources, 'FrameValue wire', 'core/frame_value_wire.hpp', 'frame::hash::wire'))
 
 
 def require_author_links(pc, web, objects, functions, exports, refs):
@@ -982,6 +987,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),
                    fieldsContract=fields_links,
                    valueWire=require_value_wire(sources, pc, web, objects),
+                   documentHistorySHA256=require_projection(sources, 'document history', 'scene/documentation.hpp', 'frame::doc::history'),
                    authorContract=author_links,
                    authorLedger=require_ledger_links(pc, web, objects, functions, exports, refs),
                    transactionJournal=require_journal_links(native, wasm, functions, exports, refs),

@@ -26,6 +26,11 @@ enum MaterialMapSlot : u32 {
     kMapSlotCount  = 8,
 };
 
+struct MaterialMapEdit {
+    u32 channel = kInvalidU32;
+    bool packed = false, uv = false, load = false, alpha = false, initNormal = true;
+};
+
 // Raw texture asset stored inside SceneStore (WASM-clean: holds encoded PNG/JPEG/WebP bytes or path)
 struct TextureAssetRecord {
     Guid128         uid{};
@@ -77,6 +82,70 @@ struct MaterialRecord {
     };
     std::array<Guid128, kMapSlotCount> mapGuids{};
     bool                               isRuntimeExternal = false; // FileInstance scoped material (not persisted as scene library!)
+
+    static bool hasAlpha(std::span<const u8> rgba) {
+        for (size_t i = 3; i < rgba.size(); i += 4) if (rgba[i] != 255) return true;
+        return false;
+    }
+
+    bool setMapChannel(u32 slot, u32 channel) {
+        u32* dst = slot == kMapOpacity ? &opacityChannel : slot == kMapRough ? &roughChannel :
+                   slot == kMapMetal ? &metalChannel : slot == kMapAo ? &aoChannel : nullptr;
+        if (!dst || channel > 4 || *dst == channel) return false;
+        *dst = channel;
+        return true;
+    }
+
+    // Asset indices are local identities. WASM uses small tokens for equal JS
+    // references, desktop supplies both the index and the persistent image UID.
+    bool editMap(u32 slot, u32 image, Guid128 guid = {}, MaterialMapEdit op = {}) {
+        if (slot >= kMapSlotCount) return false;
+        bool changed = false;
+        auto set = [&](auto& dst, const auto& src) {
+            if (dst != src) { dst = src; changed = true; }
+        };
+        auto bind = [&](u32 target, u32 asset = kInvalidU32, Guid128 uid = {}) {
+            set(mapAssets[target], asset);
+            set(mapGuids[target], uid);
+        };
+        if (image != kInvalidU32 && op.packed) {
+            bind(kMapRough, image, guid); set(roughChannel, 1u);
+            bind(kMapMetal, image, guid); set(metalChannel, 2u);
+            if (op.uv) { bind(kMapAo, image, guid); set(aoChannel, 0u); }
+            bind(kMapMetalRough);
+            return changed;
+        }
+        if ((slot == kMapRough || slot == kMapMetal) && mapAssets[kMapMetalRough] != kInvalidU32) {
+            for (const u32 target : {kMapRough, kMapMetal}) if (mapAssets[target] == kInvalidU32) {
+                bind(target, mapAssets[kMapMetalRough], mapGuids[kMapMetalRough]);
+                setMapChannel(target, target == kMapRough ? 1u : 2u);
+            }
+            bind(kMapMetalRough);
+        }
+        const bool shared = mapAssets[kMapColor] != kInvalidU32 && mapAssets[kMapColor] == mapAssets[kMapOpacity];
+        if (image == kInvalidU32) {
+            if (shared && opacityChannel == 3u) {
+                if (slot == kMapOpacity) set(alphaMode, 1u);
+                if (slot == kMapColor) bind(kMapOpacity);
+            }
+            bind(slot);
+            return changed;
+        }
+        // A reused image preserves target settings. A fresh load initializes
+        // the slot and may link the color alpha without replacing a separate mask.
+        if (slot == kMapColor && op.load) {
+            set(alphaMode, 0u);
+            if (op.alpha && (shared || mapAssets[kMapOpacity] == kInvalidU32)) {
+                bind(kMapOpacity, image, guid);
+                set(opacityChannel, 3u);
+            } else if (shared) bind(kMapOpacity);
+        }
+        if (slot == kMapNormal && op.initNormal && !bump && (op.load || mapAssets[slot] == kInvalidU32))
+            set(bump, 100.);
+        if (op.channel == kInvalidU32 && op.load) op.channel = slot == kMapOpacity ? 4u : 0u;
+        bind(slot, image, guid);
+        return setMapChannel(slot, op.channel) || changed;
+    }
 
     // Match hsl2rgb in the editor. Keep the conversion in Float64 until the
     // final GPU write, including very dark finishes and tiny saturations.

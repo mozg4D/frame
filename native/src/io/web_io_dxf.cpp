@@ -1,4 +1,5 @@
 #include "io/web_io.hpp"
+#include "geometry/position_index.hpp"
 
 #include "io/dxf_codepages.hpp"
 #include "io/polygon_import.hpp"
@@ -299,27 +300,6 @@ struct DxfRecord {
     std::string         type;
     std::vector<DxfTag> tags;
 };
-
-struct WeldKey {
-    u32 x = 0, y = 0, z = 0;
-    bool operator==(const WeldKey&) const = default;
-};
-struct WeldKeyHash {
-    size_t operator()(const WeldKey& k) const noexcept {
-        u64 h = static_cast<u64>(k.x) * 0x9E3779B185EBCA87ull;
-        h ^= static_cast<u64>(k.y) * 0xC2B2AE3D27D4EB4Full;
-        h ^= static_cast<u64>(k.z) * 0x165667B19E3779F9ull;
-        h ^= h >> 33;
-        return static_cast<size_t>(h);
-    }
-};
-
-inline u32 canonicalF32Bits(f32 v) {
-    if (v == 0.0f) v = 0.0f; // Canonicalize -0.0f -> +0.0f (matches JS String(-0) === "0")
-    u32 bits = 0;
-    std::memcpy(&bits, &v, 4);
-    return bits;
-}
 
 enum class DxfStatus : u8 { Ok, EntityError, Fatal };
 
@@ -747,7 +727,7 @@ bool parseDxfWeb(std::span<const u8> bytes,
         std::vector<DxfCurvePath>                       paths;
         std::vector<f32>                                vertices;
         std::vector<u32>                                indices;
-        std::unordered_map<WeldKey, u32, WeldKeyHash>   weld;
+        geometry::PositionIndex                         weld;
     };
     std::vector<Bucket> buckets;
     std::unordered_map<std::string, size_t> bucketIndex;
@@ -893,20 +873,8 @@ bool parseDxfWeb(std::span<const u8> bytes,
             (!active.empty() && !expansion.take(u64{verts.size()} * sizeof(Vec3f) + u64{ix.size()} * sizeof(u32)))) return overflow();
         std::vector<u32> ids(dedup.size());
         for (size_t i = 0; i < dedup.size(); ++i) {
-            const auto [x, y, z] = verts[i];
-            const WeldKey wk{canonicalF32Bits(x), canonicalF32Bits(y), canonicalF32Bits(z)};
-            auto it = target.weld.find(wk);
-            if (it == target.weld.end()) {
-                if (target.vertices.size() >= UINT32_MAX / 3u * 3u) return overflow();
-                const u32 vid = static_cast<u32>(target.vertices.size() / 3u);
-                target.weld.emplace(wk, vid);
-                target.vertices.push_back(x);
-                target.vertices.push_back(y);
-                target.vertices.push_back(z);
-                ids[i] = vid;
-            } else {
-                ids[i] = it->second;
-            }
+            ids[i] = target.weld.insert(verts[i], target.vertices);
+            if (ids[i] == kInvalidU32) return overflow();
         }
         for (u32 idx : ix) target.indices.push_back(ids[idx]);
         out.report.triangles += ix.size() / 3u;

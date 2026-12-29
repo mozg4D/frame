@@ -2972,6 +2972,83 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
               "Opaque face wins equal depth against a transparent wide-slot mask");
     }
 
+    {
+        MaterialRecord m;
+        CHECK(m.editMap(kMapRough, 1, {}, {.packed = true}) && m.roughChannel == 1 && m.metalChannel == 2 &&
+              m.mapAssets[kMapMetal] == 1 && m.mapAssets[kMapAo] == kInvalidU32, "Packed ORM skips AO without UV");
+        CHECK(m.editMap(kMapMetal, 1, {}, {.packed = true, .uv = true}) && m.mapAssets[kMapAo] == 1 && m.aoChannel == 0 &&
+              !m.editMap(kMapMetal, 1, {}, {.packed = true, .uv = true}), "Packed ORM binds AO with UV only once");
+        CHECK(m.editMap(kMapColor, 2, {}, {.load = true, .alpha = true}) && m.mapAssets[kMapOpacity] == 2 &&
+              m.opacityChannel == 3 && m.editMap(kMapColor, 3, {}, {.load = true}) &&
+              m.mapAssets[kMapOpacity] == kInvalidU32, "Fresh opaque color removes a linked alpha");
+        CHECK(m.editMap(kMapOpacity, 4, {}, {.channel = 4}) && m.editMap(kMapColor, 5, {}, {.load = true, .alpha = true}) &&
+              m.opacityChannel == 4 && m.mapAssets[kMapOpacity] == 4, "Fresh color preserves a separate opacity texture");
+        CHECK(m.editMap(kMapNormal, 2) && m.bump == 100, "First normal initializes strength");
+        m.bump = 0;
+        CHECK(m.editMap(kMapNormal, 3) && m.bump == 0 && m.editMap(kMapNormal, 4, {}, {.load = true}) && m.bump == 100,
+              "Reusing a normal preserves zero strength while a fresh load initializes it");
+        CHECK(m.editMap(kMapNormal, kInvalidU32) && !m.editMap(kMapNormal, kInvalidU32), "Clearing an empty slot is a no-op");
+    }
+
+    {
+        SceneStore slots;
+        slots.ensureDefaultMaterial();
+        const auto a = slots.createEntity(EntityCreateDesc{}), b = slots.createEntity(EntityCreateDesc{});
+        const auto asset = slots.addTextureAsset({});
+        MaterialRecord candidate;
+        candidate.l = 100;
+        candidate.editMap(kMapColor, asset, slots.textureAssets()[asset].uid);
+        const auto animated = slots.addMaterial(candidate);
+        slots.animation().setPropertyKey(slots.materials()[animated].uid, "rough", 0, 50);
+        candidate.rough = 71;
+        const auto other = slots.addMaterial(candidate);
+        const auto before = slots.undoDepth();
+        const auto paint = slots.assignColorTextureWithUndo(a, asset, false);
+        CHECK(paint < slots.materials().size() && paint != animated && paint != other &&
+              slots.materials()[paint].rough == 50 && slots.undoDepth() == before + 1,
+              "Texture drop skips animated and nonmatching appearances in one Undo");
+        CHECK(slots.undo() && slots.materialIds()[slots.toDense(a)] == kInvalidU32 && slots.redo() &&
+              slots.materialIds()[slots.toDense(a)] == paint, "Texture drop restores the binding through Undo/Redo");
+        CHECK(slots.assignColorTextureWithUndo(b, asset, false) == paint, "Texture drop reuses an exact match");
+        const auto copy = slots.duplicateMaterialWithUndo(paint);
+        u32 bound = copy;
+        CHECK(slots.setEntityMaterialWithUndo({&b, 1}, copy, &bound) && bound == paint && copy >= slots.materials().size(),
+              "UI receives the surviving slot when a duplicate binding rejoins");
+        std::vector<std::pair<EntityId, u32>> prior;
+        const u32 temp = slots.beginAutoSplitMaterialEdit(paint, {&a, 1}, prior);
+        CHECK(temp != kInvalidU32 && slots.commitAutoSplitMaterialEdit(temp, paint, prior, false) == temp &&
+              slots.setMaterialMapAssetWithUndo(temp, kMapNormal, asset) &&
+              slots.materials()[paint].mapAssets[kMapNormal] == kInvalidU32 &&
+              slots.materialIds()[slots.toDense(a)] == temp && slots.materialIds()[slots.toDense(b)] == paint,
+              "A split stays separate until the pending texture edit is applied");
+        const auto linked = slots.assignColorTextureWithUndo(b, asset, true);
+        CHECK(linked < slots.materials().size() && linked != paint && slots.materials()[linked].mapAssets[kMapOpacity] == asset &&
+              slots.materials()[linked].opacityChannel == 3, "A translucent drop binds the original alpha channel");
+    }
+
+    for (const bool colored : {false, true}) {
+        SceneStore imported, destination;
+        MaterialRecord first{};
+        first.name = "Default";
+        first.uid = imported.allocateFreshGuid();
+        if (colored) first.s = 95;
+        const u32 material = imported.addMaterial(first);
+        CHECK(material == 0 && !imported.isDefaultMaterial(material) && imported.renameMaterialWithUndo(material, "Paint") &&
+              imported.undo() && imported.materials()[0].uid == first.uid && imported.materials()[0].name == "Default",
+              "An imported Default stays editable and keeps its UID, even when identical to the placeholder");
+        EntityCreateDesc desc{};
+        desc.materialId = material;
+        const EntityId owner = imported.createEntity(desc);
+        imported.selectSingle(owner);
+        SceneClipboard clipboard;
+        destination.ensureDefaultMaterial();
+        CHECK(clipboard.copySelected(imported), "Copy an authored first material");
+        const auto pasted = clipboard.paste(destination);
+        CHECK(pasted.size() == 1 && destination.materials().size() == 2 && destination.isDefaultMaterial(0) &&
+              destination.effectiveMaterialId(pasted.front()) == 1 && destination.materials()[1].s == first.s,
+              "A pasted authored Default stays separate from the destination's immutable slot");
+    }
+
     for (bool generated : {false, true}) {
         SceneStore colors;
         if (generated) colors.ensureDefaultMaterial();
@@ -9430,7 +9507,7 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         CHECK(io::importStepBytes(stepBytes, "AnalyticRT", sStep, mStep, jobs, rStep) && rStep.importedMeshes >= 1u,
               "Analytic STEP output round-trips through importStepBytes");
 
-        // SceneDocStore compact diff undo + 1s word coalescing + seal barrier + 4M cap
+        // SceneDocStore compact diff undo + 1s word coalescing + seal barrier + memory budget
         SceneDocStore docS;
         docS.setText("h", true, 10.0);
         docS.setText("he", true, 10.1);
@@ -9490,8 +9567,11 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
               !bus.hasCommand("view.edgeAngles") && !bus.hasCommand("mesh.retopologize"),
               "Canonical tools are registered without native aliases");
 
-        // Directional signed measure.gap + uncapped vertex count (> 3000 verts!)
-        CanonicalMesh hiMesh = primitives::makeHeroTorusKnot(1.0f, 128, 16); // >2048 verts!
+        // UV seams duplicate positions. The sole minimum is beyond 2048 and
+        // missed by strides of both two and three, even after welding.
+        CanonicalMesh hiMesh = primitives::makeHeroTorusKnot(1.0f, 256, 16);
+        hiMesh.positions[254u * 17u + 15u].x = -6.25f;
+        hiMesh.recomputeBounds();
         CanonicalMesh cubeA  = primitives::makeCube(1.0f, 1.0f, 1.0f);
         CanonicalMesh cubeB  = primitives::makeCube(1.0f, 1.0f, 1.0f);
         meshes.push_back(cubeA); // 0
@@ -9519,8 +9599,9 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         dh.local = Mat4d::translation({10.0, 0.0, 0.0});
         const EntityId idH = sc.createEntity(dh);
         const auto hiGap = bus.dispatch("measure.gap", {{"from", idA}, {"to", idH}, {"direction", Vec3d{1.0, 0.0, 0.0}}});
-        CHECK(hiGap.ok && hiGap.message.find("\"verticesB\":" + std::to_string(hiMesh.positions.size())) != std::string::npos,
-              "measure.gap inspects ALL vertices without 2048 stride cap");
+        CHECK(hiGap.ok && hiGap.message.find("\"verticesA\":8,\"verticesB\":4096}") != std::string::npos &&
+              hiGap.message.find("\"signedGapMm\":3250,\"signedGapMeters\":3.25,") != std::string::npos,
+              "measure.gap counts logical vertices and measures the unique off-stride extremum beyond 2048");
 
         // Logical crease-alias diagnostics.normals
         const auto nrmRes = bus.dispatch("diagnostics.normals", {{"id", idA}});
@@ -10568,8 +10649,12 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
                 CHECK(instRes.ok && instRes.affectedEntity.isValid() &&
                       std::abs(sc2.worldTransforms()[sc2.toDense(instRes.affectedEntity)].m[13] - 0.3) < 1e-6 &&
                       boolRes.ok && boolRes.affectedEntity.isValid() &&
-                      std::abs(sc2.worldTransforms()[sc2.toDense(boolRes.affectedEntity)].m[12] - 0.5) < 1e-6,
-                      "C-58 createInstance & createBoolean evaluate dirty world transforms");
+                      std::abs(sc2.worldTransforms()[sc2.toDense(boolRes.affectedEntity)].m[12]) < 1e-12 &&
+                      sc2.parentOf(ea) == boolRes.affectedEntity &&
+                      sc2.parentOf(eb) == boolRes.affectedEntity &&
+                      std::abs(sc2.worldTransforms()[sc2.toDense(ea)].m[12] - 0.5) < 1e-12 &&
+                      std::abs(sc2.worldTransforms()[sc2.toDense(eb)].m[13] - 0.3) < 1e-12,
+                      "C-58 Instance and Boolean preserve dirty operand frames with the owner at the parent origin");
             }
 
             // C-24 / C18-01a: Boolean Make Editable preserves externally-instanced operand & Instance bake mints fresh tagUid
@@ -16866,7 +16951,19 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
         const u32 m3Idx = sc.addMaterialWithUndo(m3);
         (void)m2Idx;
         sc.setEntityMaterialWithUndo(std::vector<EntityId>{a}, m1Idx);
-        sc.setEntityMaterialWithUndo(std::vector<EntityId>{c}, m3Idx);
+        // Names alone do not distinguish two live appearances. Undo the rejoin
+        // before testing pruning with a genuinely exclusive material on A.
+        const auto shelfCount = sc.materials().size();
+        CHECK(sc.setEntityMaterialWithUndo(std::vector<EntityId>{c}, m3Idx) &&
+              sc.materialIds()[sc.toDense(c)] == m1Idx && sc.materials().size() + 1 == shelfCount,
+              "OP-11.06 Identical live appearances rejoin despite different names");
+        CHECK(sc.undo() && sc.materials().size() == shelfCount && sc.materials()[m3Idx].name == "SharedAC",
+              "OP-11.06 Undo restores the separate shelf entry");
+        m3.rough = 75;
+        sc.updateMaterial(m3Idx, m3);
+        CHECK(sc.setEntityMaterialWithUndo(std::vector<EntityId>{c}, m3Idx) &&
+              sc.materialIds()[sc.toDense(a)] == m1Idx && sc.materialIds()[sc.toDense(c)] == m3Idx,
+              "OP-11.06 Distinct appearances stay separate before pruning");
         CHECK(sc.transferMaterialTagWithUndo(a, 0u, b, true), "OP-11.07 Ctrl-copy material tag from A to B");
         CHECK(sc.materialIds()[sc.toDense(b)] == m1Idx, "OP-11.07 B received copied material tag");
         CHECK(sc.removeEntityMaterialTagWithUndo(b, 0u), "OP-11.07 Remove material tag from B (owner B survives)");
@@ -18062,6 +18159,19 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
     // 2. OP-15.03: Morph Tag (Modelling/Edit/Solve, EditSession, Save-in-Edit HASH,
     //    SplinePatch spline-domain + handleDeltas HASH round-trip, rename/remove pose tracks)
     // -------------------------------------------------------------------------
+    // An empty Patch has no implicit cage. Bind an authored, editable source.
+    const auto createDeformablePatch = [&jobs](SceneStore& sc, editor::CommandBus& bus, std::string name) {
+        EntityCreateDesc input{};
+        input.kind = EntityKind::Spline;
+        input.splineData.cage = makeTestCurvedCubeCage(1.f, .2f);
+        const auto child = sc.createEntity(input);
+        const auto created = bus.dispatch("scene.create", {
+            {"type", std::string("spline_patch")}, {"name", std::move(name)}, {"inputs", std::vector<EntityId>{child}}
+        });
+        sc.evaluateHierarchy(jobs);
+        CHECK(created.ok && sc.parentOf(child) == created.affectedEntity, "Patch owns its explicit editable source");
+        return std::pair{created.affectedEntity, child};
+    };
     {
         SceneStore sc;
         std::vector<CanonicalMesh> meshes;
@@ -18075,10 +18185,12 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
 
         // Create SplinePatch + MorphTag on SplinePatch (verify resolveSplineSource & resolveMorphOwner!)
-        const EntityId spId = bus.dispatch("scene.create", {{"type", std::string("splinePatch")}, {"name", std::string("MorphPatch")}}).affectedEntity;
-        sc.evaluateHierarchy(jobs);
+        const auto [spId, child] = createDeformablePatch(sc, bus, "MorphPatch");
         const EntityId spSrc = sc.resolveSplineSource(spId);
-        CHECK(spSrc.isValid() && sc.splineData(spSrc) != nullptr, "OP-15.03 resolveSplineSource locates spline cage for SplinePatch");
+        const auto* source = sc.splineData(spSrc);
+        const bool valid = spSrc == child && source && source->cage.vertices.size() == 8 && source->cage.segments.size() == 12;
+        CHECK(valid, "OP-15.03 SplinePatch resolves the authored source with vertices and handles");
+        if (!valid) return;
 
         MorphTag mt{};
         mt.uid = sc.allocateFreshGuid().toHex();
@@ -18203,10 +18315,12 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
 
-        const EntityId spId = bus.dispatch("scene.create", {{"type", std::string("splinePatch")}, {"name", std::string("PhysPatch")}}).affectedEntity;
-        sc.evaluateHierarchy(jobs);
+        const auto [spId, child] = createDeformablePatch(sc, bus, "PhysPatch");
         const EntityId spSrc = sc.resolveSplineSource(spId);
-        CHECK(spSrc.isValid() && sc.splineData(spSrc) != nullptr, "OP-15.04 SplinePatch resolves spline source");
+        const auto* source = sc.splineData(spSrc);
+        const bool valid = spSrc == child && source && source->cage.vertices.size() == 8 && source->cage.segments.size() == 12;
+        CHECK(valid, "OP-15.04 SplinePatch resolves the authored source with vertices and handles");
+        if (!valid) return;
 
         SplinePhysicsTag phys{};
         phys.enabled      = true;
@@ -18401,7 +18515,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
     }
 
     // -------------------------------------------------------------------------
-    // 5. OP-17.01: Scene Documentation (1 Mi cap, word grouping, sealUndoBarrier,
+    // 5. OP-17.01: Scene Documentation (offset range, word grouping, sealUndoBarrier,
     //    cross-epoch monotonic revision, whitespace normalization, HASH Merge append)
     // -------------------------------------------------------------------------
     {
@@ -18431,6 +18545,31 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
               "OP-17.01 Local Doc Undo steps cleanly across sealed groups");
         CHECK(doc.redo() && doc.text() == "Hel" && doc.redo() && doc.text() == "Hello",
               "OP-17.01 Local Doc Redo restores both groups");
+
+        SceneDocStore journal;
+        for (size_t i = 0; i < 513; ++i)
+            journal.edit(i, 0, "x", 0, "insertFromPaste");
+        bool replay = journal.undoDepth() == 513;
+        for (size_t i = 513; i; --i) replay &= journal.undo() && journal.text().size() == i - 1;
+        for (size_t i = 1; i <= 513; ++i) replay &= journal.redo() && journal.text().size() == i;
+        CHECK(replay, "Doc retains and replays 513 small patches in both directions");
+        journal.loadFromHash("abbc");
+        size_t caret = 0;
+        journal.edit(1, 1, {}, 1, "deleteContentForward");
+        journal.edit(1, 1, {}, 1.5, "deleteContentForward");
+        CHECK(journal.undo(&caret) && caret == 3 && journal.text() == "abbc" &&
+            journal.redo(&caret) && caret == 1 && journal.text() == "ac", "Doc forward delete preserves repeated characters and byte position");
+        journal.reset();
+        journal.edit(0, 0, "\xd0\x90", 1, "insertText");
+        journal.edit(2, 0, "\xd0\x91", 2, "insertText");
+        journal.edit(4, 0, "\xc2\xa0", 2.1, "insertText");
+        journal.edit(6, 0, "xy", 2.2, "insertText");
+        CHECK(!journal.edit(1, 1, {}, 3, "deleteContentBackward") && journal.undoDepth() == 3 &&
+            journal.undo(&caret) && caret == 6 && journal.undo(&caret) && caret == 4 && journal.undo() && journal.text().empty(),
+            "Doc groups UTF-8 words, splits on NBSP and rejects a split code point");
+        journal.setText(std::string(size_t(frame::doc::history::docHistoryBudget()) + 1, 'a'), true);
+        CHECK(journal.undoDepth() == 1 && journal.redoDepth() == 0 && journal.undo() && journal.text().empty(),
+            "Doc retains the most recent oversized patch and discards stale redo");
 
         // Cross-epoch monotonic revision after edit rejects stale CAS
         const u64 oldRev = doc.revision();
@@ -20262,6 +20401,26 @@ static void testSharedPwaCore(JobSystem& jobs) {
             dig.edges[0].ha.z = 5.0; dig.edges[0].hb.z = 5.0;
             CHECK(compileFastPatchTopology(dig, {}, res, &fpErr) && res.gpuCellCount == 1u && res.cellDefs[0] == 2u,
                   "FastPatch non-planar curved CAD digon stays ruled 2-sided cell");
+            CHECK(compileFastPatchTopology(dig, {.mode=FastPatchMode::Organic,.subdiv=64}, res, &fpErr) &&
+                  res.triangleCount == 2 * 32 * 63, "FastPatch digon refines across both axes");
+        }
+        {
+            FastPatchCageInput saddle;
+            saddle.approxAngle = 1;
+            saddle.vertices = {{-1,-1,1}, {1,-1,-1}, {1,1,1}, {-1,1,-1}};
+            saddle.edges = {{"a",0,1},{"b",1,2},{"c",2,3},{"d",3,0}};
+            saddle.fills = {{{{{0,false},{1,false},{2,false},{3,false}}}}};
+            FastPatchCompileOptions opts;
+            opts.captureSubdivKey = true;
+            FastPatchTopologyResult res;
+            CHECK(compileFastPatchTopology(saddle, opts, res, &fpErr) && res.cellCodes.size() == 1 &&
+                  res.cellCodes[0] == 110 && res.triangleCount == 23764, "FastPatch saddle follows 109.47 degrees of normal rotation");
+            opts.available = {.host = 1ull << 33, .device = 1ull << 33, .binding = 65536};
+            CHECK(!compileFastPatchTopology(saddle, opts, res, &fpErr) && res.indices.empty() && !res.triangleCount,
+                  "CAD growth must fit a single binding even when aggregate memory exceeds 4 GiB");
+            opts.available = {.host = 65536};
+            CHECK(!compileFastPatchTopology(saddle, opts, res, &fpErr) && res.indices.empty() && !res.triangleCount,
+                  "CAD growth must fit remaining host memory before allocating its grid");
         }
         // 2. Graded corner quad in all 4 orientations (bit 2 + bits 3/4)
         for (int rot = 0; rot < 4; ++rot) {
@@ -22145,7 +22304,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   "Phase 5b-1 importDxfBytes preserves root Group + exact UTF-8 layer name matching PWA");
         }
 
-        // Phase 5b-2: Unified C++23 STEP (parseStepWeb) & glTF 2.0/GLB (decodeGltfWeb + extractGltfExternalUris)
+        // Phase 5b-2: Unified C++23 STEP (parseStepWeb) & glTF 2.0/GLB (decodeGltfWeb + GltfDocument::externalUris)
         {
             // 1. Minimal ISO 10303-21 planar square face via parseStepWeb + surface_builder::buildSplineCell
             const auto minStep = planarStepFixture();
@@ -22165,14 +22324,14 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   stpErr.find("mapped assemblies") != std::string::npos,
                   "Phase 5b-2 parseStepWeb rejects MAPPED_ITEM atomically when rejectAssemblies=true");
 
-            // 2. glTF 2.0 decodeGltfWeb: KHR_materials_pbrSpecularGlossiness + KHR_texture_transform + EXT_mesh_gpu_instancing + extractGltfExternalUris
+            // 2. glTF 2.0 decodeGltfWeb: KHR_materials_pbrSpecularGlossiness + KHR_texture_transform + EXT_mesh_gpu_instancing + GltfDocument::externalUris
             const std::string extGltf =
                 "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":36,\"uri\":\"mesh.bin\"}],"
                 "\"images\":[{\"uri\":\"albedo.png\"},{\"uri\":\"data:image/png;base64,AA==\"}]}";
-            std::vector<std::string> uris;
-            CHECK(io::extractGltfExternalUris({reinterpret_cast<const u8*>(extGltf.data()), extGltf.size()}, uris) &&
-                  uris.size() == 2u && uris[0] == "mesh.bin" && uris[1] == "albedo.png",
-                  "Phase 5b-2 extractGltfExternalUris extracts non-data buffer and image URIs");
+            io::GltfDocument manifest;
+            CHECK(manifest.read({reinterpret_cast<const u8*>(extGltf.data()), extGltf.size()}, false, nullptr) &&
+                  manifest.externalUris() == std::vector<std::string_view>({"mesh.bin", "albedo.png"}),
+                  "Phase 5b-2 GltfDocument::externalUris extracts non-data buffer and image URIs");
 
             std::vector<u8> binData(60, 0u);
             const f32 verts[9] = {0.f,0.f,0.f, 1.f,0.f,0.f, 0.f,1.f,0.f};
@@ -29121,14 +29280,14 @@ static void testViewAndAnimationInputs() {
             if (ni3e + 1 < 6000) g3e << "{\"children\":[" << (ni3e + 1) << "]}";
             else g3e << "{\"mesh\":0}";
         }
-        g3e << "]}";
+        g3e << "],\"extras\":" << std::string(8192, '[') << "0" << std::string(8192, ']') << "}";
         const std::string gs3e = g3e.str();
         io::ParsedGltfScene go3e{};
         std::string ge3e;
         const bool gOk3e = io::decodeGltfWeb(
             std::span<const u8>(reinterpret_cast<const u8*>(gs3e.data()), gs3e.size()), {}, go3e, &ge3e);
-        CHECK(gOk3e && go3e.objects.size() == 6000u,
-              "C-234 decodeGltfWeb decodes 6000-node chain iteratively");
+        CHECK(gOk3e && go3e.objects.size() == 6000u && go3e.objects.back().parentIndex == 5998 &&
+              go3e.objects.back().meshIndex == 0, "C-234 iterative glTF node and JSON depth preserve the leaf mesh");
     }
 
     // C-235: FastPatch reuse OOB, NaN vertex, and +Inf lodScale rejected
@@ -30502,6 +30661,13 @@ static void testExpandedQuadPatch(JobSystem& jobs) {
     const bool fit = cad::buildQuadPatchGpuTopo(mesh, bvh, params, topology, &jobs);
     patch_lod::queryResources = provider;
     CHECK(!fit && topology.posScale.empty() && topology.segs.empty(), "Rejects oversized Quad Patch before emitting topology");
+    auto tiny = primitives::makeCube(1, 1, 1);
+    for (auto& p : tiny.positions) p = p * 1e-20f;
+    tiny.creaseAngleDeg = 89.999999;
+    CHECK(P::forMesh(tiny, 64).creaseAngleDeg == tiny.creaseAngleDeg &&
+          cad::buildQuadPatchGpuBvh(tiny, bvh) && bvh.normScale > 0.0 && bvh.normScale < 1e-19 &&
+          cad::buildQuadPatchGpuTopo(tiny, bvh, P::forMesh(tiny, 64), topology, &jobs) &&
+          topology.faceLoops.size() == 24, "Quad Patch preserves crease precision and tiny nonzero source extents");
 
     std::vector<CanonicalMesh> meshes{primitives::makeCube(1, 1, 1)}, loaded;
     SceneStore scene, opened;

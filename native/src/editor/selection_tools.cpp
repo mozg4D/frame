@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <string>
 #include <unordered_map>
@@ -291,7 +292,10 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
     // would violate strict weak ordering for chains of nearly equal depths.
     std::vector<RayPickHit> uniqueHits;
     uniqueHits.reserve(std::min<size_t>(hits.size(), maxResults));
-    std::unordered_map<u64, f64> previous;
+    // Direct slots are unique. Allocate the deduplication table only for
+    // generators, where multiple occurrences may select the same owner.
+    std::optional<std::unordered_map<u64, f64>> previous;
+    if (generated && !hits.empty()) previous.emplace();
     for (auto first = hits.begin(); first != hits.end() && uniqueHits.size() < maxResults;) {
         auto end = first + 1;
         while (end != hits.end() && end->distance - first->distance <= 1e-5) ++end;
@@ -302,8 +306,8 @@ std::vector<RayPickHit> rayPickAllEntities(const SceneStore& scene,
             const auto* occ = generated ? &occurrences[first->index] : nullptr;
             const bool sym = occ && occ->isSymmetryOccurrence && occ->symmetrySourceId.isValid();
             const auto id = sym ? occ->symmetrySourceId : occ ? occ->ownerId : scene.entityIds()[first->index];
-            if (generated) {
-                const auto [it, fresh] = previous.try_emplace((u64(id.raw) << 1) | u64(sym), first->distance);
+            if (previous) {
+                const auto [it, fresh] = previous->try_emplace((u64(id.raw) << 1) | u64(sym), first->distance);
                 if (!fresh && std::abs(it->second - first->distance) <= 1e-4) continue;
                 it->second = first->distance;
             }
@@ -414,7 +418,6 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
     if (sameSpot) {
         // Keep initial click anchor (lastX_, lastY_) intact while building stacked hits!
         saveContext();
-        stack_.clear();
         stackIndex_ = 0;
 
         Vec3d ro{}, rd{};
@@ -436,7 +439,6 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
             return lastReturned_.id;
         }
         if (gpuFrontHit.isValid() && scene.isAlive(gpuFrontHit)) {
-            if (stack_.empty()) stack_.push_back(frontEntry);
             lastReturned_ = frontEntry;
             if (outSymOcc) *outSymOcc = frontEntry.symOcc;
             return gpuFrontHit;
@@ -447,21 +449,16 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
     }
 
     // Fresh spot (or invalidated by camera / scene / selection change): restart stack at new anchor
-    stack_.clear();
-    stackIndex_ = 0;
+    reset();
     if (gpuFrontHit.isValid() && scene.isAlive(gpuFrontHit)) {
         lastX_        = mouseX;
         lastY_        = mouseY;
         hasLastClick_ = true;
         saveContext();
-        stack_.push_back(frontEntry);
         lastReturned_ = frontEntry;
         if (outSymOcc) *outSymOcc = frontEntry.symOcc;
         return gpuFrontHit;
     }
-    hasLastClick_ = false;
-    lastSelection_.clear();
-    lastReturned_ = {};
     return EntityId::invalid();
 }
 

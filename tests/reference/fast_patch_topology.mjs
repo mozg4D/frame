@@ -217,7 +217,7 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
       const c=P[k],a=P[(k+1)%4],b=P[(k+3)%4];
       const ux=a[0]-c[0],uy=a[1]-c[1],uz=a[2]-c[2],vx=b[0]-c[0],vy=b[1]-c[1],vz=b[2]-c[2];
       const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,l=Math.hypot(nx,ny,nz);
-      if(l>1e-12)norms.push([nx/l,ny/l,nz/l]);
+      if(l>0&&Number.isFinite(l))norms.push([nx/l,ny/l,nz/l]);
     }
     let maxAng=0;
     for(let i=0;i<norms.length;i++)for(let j=i+1;j<norms.length;j++){
@@ -225,8 +225,8 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
       const ang=Math.acos(dp)*(180/Math.PI);if(ang>maxAng)maxAng=ang;
     }
     if(maxAng<=1.0)return 1;
-    const angDeg=Math.max(1,Math.min(90,+(data.approximation?.angle??10)||10));
-    return Math.max(2,Math.min(16,Math.ceil(maxAng/angDeg)));
+    const angDeg=Math.max(1,+(data.approximation?.angle??10)||10);
+    return Math.max(2,Math.ceil(maxAng/angDeg));
   }
   function fastPatchSubdivKey(data,fills,modeOrSubdiv,subdivOrUV=null,patchUVArg=null,prior=null,changes=null){
     const mode=typeof modeOrSubdiv==='string'?modeOrSubdiv:(modeOrSubdiv>0?'organic':'cad');
@@ -993,7 +993,7 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
           }
           const schedule=[];
           let cur=ns.slice();
-          while(schedule.length<16){
+          while(true){
             const hi=Math.max(...cur),lo=Math.min(...cur);
             if(hi<=1)break;
             const mid=Math.max(lo,Math.ceil(hi/2));
@@ -1025,7 +1025,7 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
         }
       }else if(sides===2){
         const n0=S[0].n,n1=S[1].n;
-        const nu=Math.max(2,n0,n1),M=Math.max(2,Math.min(16,Math.ceil(nu/2)));
+        const nu=Math.max(2,n0,n1),M=Math.max(2,Math.ceil(nu/2));
         const vStart=S[0].vert(0),vEnd=S[0].vert(n0);
         const aStart=addAlias(ci,vStart,0,0.5),aEnd=addAlias(ci,vEnd,1,0.5);
         const uvDig = (u, v) => cUV ? (cUV.length >= 4 ?

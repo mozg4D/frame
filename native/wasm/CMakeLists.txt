@@ -293,6 +293,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_uv_transform
     _frame_wasm_uv_cell_stats
     _frame_wasm_material_profiles
+    _frame_wasm_material_texture
     _frame_wasm_material_aliases
     _frame_wasm_patch_mask
     _frame_wasm_uv_template
@@ -396,6 +397,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_parse_dxf
     _frame_wasm_parse_step
     _frame_wasm_decode_gltf
+    _frame_wasm_prepare_gltf
+    _frame_wasm_finish_gltf
     _frame_wasm_eval_expr
     _frame_wasm_target_orient
     _frame_wasm_pick_chord_v1

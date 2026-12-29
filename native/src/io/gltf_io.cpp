@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +13,7 @@
 #include <limits>
 #include <locale>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -24,8 +24,6 @@
 namespace frame::io {
 
 namespace {
-
-constexpr size_t kMaxGltfJsonBytes = 64u * 1024u * 1024u;
 
 bool gltfError(std::string* error, std::string message) {
     if (error) *error = std::move(message);
@@ -80,7 +78,8 @@ bool readGltfFileBytes(const std::filesystem::path& path, std::vector<u8>& bytes
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return gltfError(error, "Failed to open glTF resource: " + pathToUtf8(path));
     const auto size = file.tellg();
-    if (size < 0 || static_cast<u64>(size) > limit || static_cast<u64>(size) > bytes.max_size())
+    if (size < 0 || static_cast<u64>(size) > limit || static_cast<u64>(size) > bytes.max_size() ||
+        static_cast<u64>(size) > ExpansionBudget::available(UINT64_MAX))
         return gltfError(error, "glTF resource size is invalid or exceeds its format limit");
     bytes.resize(static_cast<size_t>(size));
     file.seekg(0, std::ios::beg);
@@ -117,7 +116,7 @@ bool readGltfRelativeUri(std::string_view uri, const std::filesystem::path& base
     if (!resolveSafeRelativePath(base, decoded, safePath)) {
         return gltfError(error, "Blocked out-of-directory glTF resource URI: " + std::string(uri));
     }
-    return readGltfFileBytes(safePath, out, std::numeric_limits<u32>::max(), error);
+    return readGltfFileBytes(safePath, out, out.max_size(), error);
 }
 
 Mat4d unpackMat12(const std::array<f64, 12>& p) {
@@ -352,20 +351,6 @@ static bool importGltfDecoded(const ParsedGltfScene& parsed, GltfSkeletonImport*
         std::vector<u32>                  skinVerts;
         std::vector<GltfWebMorphTarget>   remappedMorphTargets;
     };
-    struct PositionHash {
-        size_t operator()(const std::array<u32, 3>& p) const noexcept {
-            return (static_cast<size_t>(p[0]) * 73856093u) ^
-                   (static_cast<size_t>(p[1]) * 19349663u) ^
-                   (static_cast<size_t>(p[2]) * 83492791u);
-        }
-    };
-    auto qKey = [](Vec3f p) {
-        return std::array<u32, 3>{
-            std::bit_cast<u32>(p.x == 0.0f ? 0.0f : p.x),
-            std::bit_cast<u32>(p.y == 0.0f ? 0.0f : p.y),
-            std::bit_cast<u32>(p.z == 0.0f ? 0.0f : p.z)
-        };
-    };
 
     std::vector<ImportedMeshInfo> meshInfos(parsed.meshes.size());
     for (size_t mi = 0; mi < parsed.meshes.size(); ++mi) {
@@ -376,10 +361,7 @@ static bool importGltfDecoded(const ParsedGltfScene& parsed, GltfSkeletonImport*
 
         CanonicalMesh cm{};
         cm.name = gm.name.empty() ? (fallbackName + "_" + std::to_string(mi)) : gm.name;
-        cm.positions.resize(vc);
-        for (size_t v = 0; v < vc; ++v) {
-            cm.positions[v] = {gm.positions[v * 3u], gm.positions[v * 3u + 1u], gm.positions[v * 3u + 2u]};
-        }
+        cm.assignScaledPositions(gm.positions, 1.0);
         cm.indices = gm.indices;
 
         u32 baseMat = kInvalidU32;
@@ -407,7 +389,6 @@ static bool importGltfDecoded(const ParsedGltfScene& parsed, GltfSkeletonImport*
             }
         }
 
-        const std::vector<Vec3f> preSplitPos = cm.positions;
         cm.creaseAngleDeg = 44.0f;
         cm.computeCreaseNormals(cornerUvs.empty() ? std::span<const Vec2f>{} : std::span<const Vec2f>(cornerUvs));
         cm.recomputeBounds();
@@ -416,19 +397,15 @@ static bool importGltfDecoded(const ParsedGltfScene& parsed, GltfSkeletonImport*
             return gltfError(outError, "glTF mesh bounds exceed finite geometry range");
         }
 
-        if ((gm.hasSkin && gm.skinJoints.size() == vc * 4u && gm.skinWeights.size() == vc * 4u) || !gm.morphTargets.empty()) {
-            std::unordered_map<std::array<u32, 3>, u32, PositionHash> posHash;
-            posHash.reserve(preSplitPos.size());
-            for (u32 k = 0; k < preSplitPos.size(); ++k) posHash.try_emplace(qKey(preSplitPos[k]), k);
-
-            if (gm.hasSkin && gm.skinJoints.size() == vc * 4u && gm.skinWeights.size() == vc * 4u) {
-                auto& outSk = meshInfos[mi].skinVerts;
-                outSk.reserve(cm.positions.size());
-                for (const auto& v : cm.positions) {
-                    const auto it = posHash.find(qKey(v));
-                    if (it == posHash.end()) return gltfError(outError, "Missing glTF skin vertex");
-                    outSk.push_back(it->second);
-                }
+        const bool skin = gm.hasSkin && gm.skinJoints.size() == vc * 4u && gm.skinWeights.size() == vc * 4u;
+        if (skin || !gm.morphTargets.empty()) {
+            // Shading splits change rows, never corner order. The decoder already
+            // welded the original vertices and assigned each its first input row.
+            std::vector<u32> sources(cm.positions.size(), kInvalidU32);
+            for (size_t c = 0; c < cm.indices.size(); ++c) {
+                if (cm.indices[c] >= sources.size() || gm.indices[c] >= vc)
+                    return gltfError(outError, "Invalid glTF shading row");
+                sources[cm.indices[c]] = gm.indices[c];
             }
             if (!gm.morphTargets.empty()) {
                 meshInfos[mi].remappedMorphTargets.resize(gm.morphTargets.size());
@@ -437,15 +414,13 @@ static bool importGltfDecoded(const ParsedGltfScene& parsed, GltfSkeletonImport*
                     deltaByOrig.reserve(gm.morphTargets[ti].deltas.size());
                     for (const auto& [ov, dv] : gm.morphTargets[ti].deltas) deltaByOrig.emplace(ov, dv);
                     auto& dstMt = meshInfos[mi].remappedMorphTargets[ti];
-                    for (size_t k = 0; k < cm.positions.size(); ++k) {
-                        if (auto it = posHash.find(qKey(cm.positions[k])); it != posHash.end()) {
-                            if (auto dit = deltaByOrig.find(it->second); dit != deltaByOrig.end()) {
-                                dstMt.deltas.push_back({static_cast<u32>(k), dit->second});
-                            }
-                        }
+                    for (size_t k = 0; k < sources.size(); ++k) {
+                        if (auto it = deltaByOrig.find(sources[k]); it != deltaByOrig.end())
+                            dstMt.deltas.push_back({static_cast<u32>(k), it->second});
                     }
                 }
             }
+            if (skin) meshInfos[mi].skinVerts = std::move(sources);
         }
 
         if (meshBase + meshes.size() >= kInvalidU32) return gltfError(outError, "Too many glTF meshes");
@@ -671,7 +646,7 @@ static bool importGltfDecoded(const ParsedGltfScene& parsed, GltfSkeletonImport*
 }
 
 static bool importGltfStaged(std::span<const u8> bytes,
-                             std::span<const GltfExternalResource> externalResources,
+                             const std::filesystem::path* folder,
                              const std::string& fallbackName,
                              SceneStore& scene,
                              std::vector<CanonicalMesh>& meshes,
@@ -689,7 +664,16 @@ static bool importGltfStaged(std::span<const u8> bytes,
         if (!source) {
             GltfDecodeOptions opts{};
             opts.units = 1.0;
-            if (!decodeGltfWeb(bytes, externalResources, decoded, outError, opts)) return false;
+            std::unordered_map<std::string, std::optional<std::vector<u8>>> files;
+            if (folder) opts.externalResource = [&](std::string_view uri, std::span<const u8>& view) {
+                auto [it, fresh] = files.try_emplace(std::string(uri));
+                auto& data = it->second;
+                if (fresh && !readGltfRelativeUri(uri, *folder, data.emplace(), nullptr)) data.reset();
+                if (!data) return false;
+                view = *data;
+                return true;
+            };
+            if (!decodeGltfWeb(bytes, {}, decoded, outError, opts)) return false;
             source = &decoded;
         }
         SceneStore staged = scene;
@@ -760,21 +744,9 @@ bool importGltfJsonFile(const std::filesystem::path& path, SceneStore& scene,
     try {
 #endif
         std::vector<u8> jsonBytes;
-        if (!readGltfFileBytes(path, jsonBytes, kMaxGltfJsonBytes, outError)) return false;
-        std::vector<std::string> uris;
-        extractGltfExternalUris(jsonBytes, uris);
-        std::vector<GltfExternalResource> externals;
-        externals.reserve(uris.size());
-        for (const auto& uri : uris) {
-            GltfExternalResource res{};
-            res.uri = uri;
-            std::string rErr;
-            if (!readGltfRelativeUri(uri, path.parent_path(), res.bytes, &rErr)) {
-                res.missing = true;
-            }
-            externals.push_back(std::move(res));
-        }
-        return importGltfStaged(jsonBytes, externals, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, outError);
+        if (!readGltfFileBytes(path, jsonBytes, jsonBytes.max_size(), outError)) return false;
+        const auto folder = path.parent_path();
+        return importGltfStaged(jsonBytes, &folder, pathToUtf8(path.stem()), scene, meshes, jobs, outResult, merge, outError);
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) { return gltfError(outError, "Insufficient memory for glTF resources"); }
       catch (const std::length_error&) { return gltfError(outError, "Oversized glTF resource allocation"); }
@@ -1192,10 +1164,10 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
 
     js << "\"buffers\":[{\"byteLength\":" << bin.size() << "}]}";
 
-    std::string jsonStr = js.str();
+    std::string jsonStr = std::move(js).str();
     while (jsonStr.size() & 3u) jsonStr.push_back(' ');
 
-    if (jsonStr.size() > kMaxGltfJsonBytes || bin.size() > std::numeric_limits<u32>::max() - 28u ||
+    if (bin.size() > std::numeric_limits<u32>::max() - 28u ||
         jsonStr.size() > std::numeric_limits<u32>::max() - 28u - bin.size()) return false;
     const u32 jsonLen  = static_cast<u32>(jsonStr.size());
     const u32 binLen   = static_cast<u32>(bin.size());

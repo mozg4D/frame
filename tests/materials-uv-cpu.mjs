@@ -110,6 +110,19 @@ async function textureSlotDragChecks(){
  frameWasm=await loadActualBrowserFrameWasmCore();
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const test=async(name,fn)=>{try{await fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false,error:e.stack});}};
+  await test('Large material libraries keep identity and imported Default rows remain editable',async()=>{
+   const c=fixture(html),library=c.materials,system=library[0],neutral={...system,uid:'f'.repeat(32)},colored={...neutral,h:68,s:95};
+   const shown=c.run('('+line(html,'function frameMaterialInLibrary(')+')');
+   assert.equal(shown(system,0),false);
+   for(const first of [neutral,colored]){
+     c.frameInstallMaterialState({assets:[],library:[first]});
+     assert.equal(c.materials,library);assert.equal(shown(c.materials[0],0),true);
+   }
+   const rows=Array(131072).fill(neutral);rows[rows.length-1]=colored;
+   c.setMaterialRows(rows);
+   assert.equal(c.materials,library);assert.equal(library.length,rows.length);assert.equal(library.at(-1),colored);
+   c.setMaterialRows([system]);assert.equal(library.length,1);assert.equal(library[0],system);
+ });
  await test('HASH material images appear before built-ins, share decoded images and deduplicate every map slot',async()=>{
   const c=fixture(html),m=c.materials[1];
   for(const slot of ['map','opacityMap','emissionAsset','roughAsset','metalAsset','normalAsset','aoAsset'])await c.loadMaterialTexture('blob:'+slot,slot,m);
@@ -173,6 +186,25 @@ async function textureSlotDragChecks(){
    if(kind==='url'){const other=c.addMaterial(),alias='a'.repeat(32);c.frameMaterialAssets.set(alias,{uid:alias,url:'blob:shared'});other.emissionAsset=alias;}
    if(kind.startsWith('environment'))c.nodes.push({id:'env',type:'render',params:{'environment image':kind==='environment-id'?asset:'blob:shared'},tags:[]});
    c.renderTextures();c.removeMaterialTexture('roughAsset');assert.ok(c.$('texGrid').children.some(card=>card.dataset.texture==='blob:shared'),kind);
+  }
+ });
+ await test('Replacing color removes linked alpha but preserves a separate luminance mask',async()=>{
+  const c=fixture(html),m=c.materials[1];
+  c.alpha=true;await c.loadMaterialTexture('blob:linked','map');
+  assert.equal(m.opacityAsset,m.colorAsset);assert.equal(m.opacityChannel,3);
+  c.alpha=false;await c.loadMaterialTexture('blob:opaque','map');
+  assert.equal(m.opacityAsset,undefined);assert.equal(m.opacityMap,null);assert.equal(m.opacityTexture,null);
+  await c.loadMaterialTexture('blob:mask','opacityMap');
+  const mask=m.opacityAsset,img=m.opacityMap;
+  c.alpha=true;await c.loadMaterialTexture('blob:new','map');
+  assert.equal(m.opacityAsset,mask);assert.equal(m.opacityMap,img);assert.equal(m.opacityChannel,4);
+ });
+ await test('Both single-map edits retain the other channel of a combined image',async()=>{
+  for(const [field,other,key,ch] of [['roughAsset','metalAsset','metalChannel',2],['metalAsset','roughAsset','roughChannel',1]]){
+   const c=fixture(html),m=c.materials[1],asset=c.frameMaterialAsset('blob:legacy');
+   m.metalRoughAsset=asset;
+   await c.loadMaterialTexture('blob:single',field);
+   assert.equal(m.metalRoughAsset,undefined);assert.equal(m[other],asset);assert.equal(m[key],ch);
   }
  });
  await test('Linked base alpha removes its last shelf reference together, while packed ORM survives until its last slot',async()=>{

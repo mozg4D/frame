@@ -2055,7 +2055,7 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     // newly-unreferenced materials while preserving Default and unrelated shelf materials (AGENTS.md:154)!
     const u32 origMatCount = static_cast<u32>(materials_.size());
     std::vector<u8> candidatePruneMats(origMatCount, 0u);
-    const bool hasDefaultMat = (!materials_.empty() && materials_[0].name == "Default");
+    const bool hasDefaultMat = isDefaultMaterial(0);
     if (origMatCount > (hasDefaultMat ? 1u : 0u)) {
         for (EntityId id : toDelete) {
             const u32 slot = handles_.toDense(id);

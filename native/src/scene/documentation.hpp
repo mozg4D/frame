@@ -32,3 +32,25 @@ const char* referenceStatus(bool valid, size_t owners);
 enum class Append : u32 { Reject, Skip, First, Join };
 Append admission(size_t currentUnits, size_t incomingUnits);
 } // namespace frame::doc
+
+// Projected into the synchronous editor in the detached document window.
+// Offsets use each host's native string units. The budget includes patch metadata.
+namespace frame::doc::history {
+inline constexpr int docEditKind(std::string_view type, bool boundary) {
+    if (type == "insertText" && !boundary) return 1;
+    if (type == "deleteContentBackward") return 2;
+    if (type == "deleteContentForward") return 3;
+    return 0;
+}
+inline constexpr bool joinDocEdits(int kind, int previous, double elapsed, i64 start, i64 erased, i64 added, i64 anchor, i64 before, i64 after) {
+    if (!kind || kind != previous || elapsed < 0 || elapsed > 1000) return false;
+    if (kind == 1) return !erased && !before && start == anchor + after;
+    if (added || after) return false;
+    return kind == 2 ? start + erased == anchor : start == anchor;
+}
+inline constexpr i64 docPatchBytes(i64 payload) { return 192 + payload; }
+inline constexpr i64 docHistoryBudget() { return 8 * 1024 * 1024; }
+inline constexpr bool trimDocEdits(i64 bytes, i64 entries, i64 budget) {
+    return bytes > budget && entries > 1;
+}
+} // namespace frame::doc::history

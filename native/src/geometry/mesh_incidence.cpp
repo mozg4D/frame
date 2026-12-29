@@ -1,44 +1,22 @@
 #include "geometry/mesh_incidence.hpp"
+#include "geometry/position_index.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <numbers>
 
 namespace frame::geometry {
-namespace {
-
-// One row index per occupied slot. Resolve collisions against the original
-// arrays so even tiny CAD details cannot be lost to a quantized hash.
-template<class Equal>
-u32 findRow(std::vector<u32>& table, u64 key, u32 row, Equal same) {
-    key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ull;
-    key = (key ^ (key >> 27)) * 0x94d049bb133111ebull;
-    size_t slot = (key ^ (key >> 31)) % table.size();
-    while (table[slot] != kInvalidU32) {
-        if (same(table[slot])) return table[slot];
-        if (++slot == table.size()) slot = 0;
-    }
-    return table[slot] = row;
-}
-
-} // namespace
 
 std::vector<u32> positionRows(std::span<const Vec3f> positions) {
     std::vector<u32> rows(positions.size());
     std::vector<u32> table(rows.size() + rows.size() / 2 + 1, kInvalidU32);
-    auto bits = [](f32 c) { return c == 0 ? 0u : std::bit_cast<u32>(c); };
     for (u32 i = 0; i < rows.size(); ++i) {
         const auto p = positions[i];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
             rows[i] = i;
             continue;
         }
-        const u64 key = ((u64{bits(p.x)} << 32) | bits(p.y)) ^ (bits(p.z) * 0x9e3779b97f4a7c15ull);
-        rows[i] = findRow(table, key, i, [&](u32 j) {
-            const auto q = positions[j];
-            return p.x == q.x && p.y == q.y && p.z == q.z;
-        });
+        rows[i] = detail::positionRow(table, i, p, [&](u32 j) { return positions[j]; });
     }
     return rows;
 }
@@ -79,7 +57,7 @@ std::vector<u32> edgeMates(std::span<const u32> indices, std::span<const u32> ro
     for (u32 c = 0; c < indices.size(); ++c) {
         if (!faceValid.empty() && !faceValid[c / 3]) continue;
         const u64 k = key(c);
-        const u32 first = findRow(table, k, c, [&](u32 j) { return key(j) == k; });
+        const u32 first = detail::findRow(table, k, c, [&](u32 j) { return key(j) == k; });
         if (first == c) mate[c] = boundary;
         else if (mate[first] == boundary) {
             mate[first] = c;

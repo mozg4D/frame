@@ -908,6 +908,7 @@ function historyChecks() {
   assert.ok(budgetExpression, 'History budget declaration exists');
   const budget = vm.runInNewContext(budgetExpression, {frameHistoryBudget: desktop});
   const no = () => {};
+  const retireMetadata = line('    const morphStates=') + line('function releaseMorphState(') + line('    function releaseMetadataAction(');
   function uiFixture() {
     // The existing fixture executes the actual binary HASH codec, snapshot,
     // checkpoint, restore and frameUndoUI; only DOM/native transports are inert.
@@ -929,7 +930,7 @@ function historyChecks() {
     e.frameEvaluateAnimation = frame => e.evaluations.push(frame);
     run(e, line('function frameSnapshotBytes(') + line('window.frameUIUndoBytes=') + line('window.frameClearUIRedo=') +
       line('window.frameHistorySequence=') + line('function frameTrimUIUndo(){') +
-      line('    function releaseMetadataAction(') + take('    let replayingHistoryGroup=', '    function trimMetadataHistory(') +
+      retireMetadata + take('    let replayingHistoryGroup=', '    function trimMetadataHistory(') +
       line('    function trimMetadataHistory(') +
       line('    function releaseRedo(') + line('    function reserveUIUndo('));
     const note = extractValue(html, 'noteUIUndo:');
@@ -1057,14 +1058,19 @@ function historyChecks() {
     assert.equal(old.ram, null);
   });
   check('Native metadata retirement releases archives and only detached held meshes', () => {
-    const e = uiFixture(), live = {}, detached = {};
+    const e = uiFixture(), live = {hashId:'A'}, detached = {hashId:'B'}, replaced = {hashId:'A'};
     e.scene.meshes = [live]; e.undoBytes = 48;
-    const action = {archive: [{}], archiveBytes: 48, held: [live, detached]};
+    const states = run(e, 'morphStates'), released = [];
+    e.releaseGPU = item => released.push(item);
+    for (const mesh of [live, detached]) states.set(mesh.hashId, {mesh, buffers:[mesh.hashId]});
+    const action = {archive: [{}], archiveBytes: 48, held: [live, detached, replaced]};
     e.releaseMetadataAction(action);
     assert.equal(e.undoBytes, 0);
     assert.equal(action.archive, null); assert.equal(action.held, null);
-    assert.deepEqual(e.disposed, [detached]);
+    assert.deepEqual(e.disposed, [detached, replaced]);
+    assert.deepEqual([...states.keys()], ['A']);
     e.releaseMetadataAction(action);
+    assert.deepEqual(released, ['B']);
     assert.equal(e.undoBytes, 0, 'Idempotent retirement does not underflow accounting');
   });
   bug('W3C-H3', 'RAM admission must charge retained before/after affine history arrays', () => {
@@ -1215,7 +1221,7 @@ function historyChecks() {
       nativeReadGPU: async (_, value) => value.bytes.slice(),
       released, stats, buffer,
     };
-    const e = load(line('    function releaseMetadataAction(') +
+    const e = load(retireMetadata +
       take('    let replayingHistoryGroup=', '    function trimMetadataHistory(') +
       line('    function releaseRedo(') + line('    function reserveUIUndo(') +
       take('    async function archiveRedoRecord(', '    let historySerial=') +

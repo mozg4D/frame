@@ -559,20 +559,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
          {{"material", ArgType::String, true}, {"slot", ArgType::String, true}, {"url", ArgType::String, false},
           {"asset", ArgType::String, false}, {"base64", ArgType::String, false}, {"name", ArgType::String, false},
           {"channel", ArgType::String, false}, {"packed", ArgType::Bool, false}, {"remove", ArgType::Bool, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             u32 mid = kInvalidU32;
-            if (!resolveMaterialToken(scene, *CommandBus::getArg<std::string>(args, "material"), mid) || mid >= scene.materials().size()) return {false, "Material not found"};
-            const std::string slotS = toLowerCopy(*CommandBus::getArg<std::string>(args, "slot"));
+            if (!resolveMaterialToken(scene, *CommandBus::getArg<std::string>(args, "material"), mid) || mid >= scene.materials().size())
+                return {false, "Material not found", {}, "NOT_FOUND"};
+            const auto& name = *CommandBus::getArg<std::string>(args, "slot");
+            const std::string slotS = toLowerCopy(name);
+            const bool numeric = slotS.size() == 1 && slotS[0] >= '0' && slotS[0] <= '7';
             u32 slot = kInvalidU32;
-            bool isNumericSlot = false;
-            if (slotS == "0") { slot = kMapColor; isNumericSlot = true; }
-            else if (slotS == "1") { slot = kMapOpacity; isNumericSlot = true; }
-            else if (slotS == "2") { slot = kMapEmission; isNumericSlot = true; }
-            else if (slotS == "3") { slot = kMapMetalRough; isNumericSlot = true; }
-            else if (slotS == "4") { slot = kMapRough; isNumericSlot = true; }
-            else if (slotS == "5") { slot = kMapMetal; isNumericSlot = true; }
-            else if (slotS == "6") { slot = kMapNormal; isNumericSlot = true; }
-            else if (slotS == "7") { slot = kMapAo; isNumericSlot = true; }
+            if (numeric) slot = slotS[0] - '0';
             else if (slotS == "basecolor" || slotS == "color" || slotS == "albedo") slot = kMapColor;
             else if (slotS == "opacity" || slotS == "alpha") slot = kMapOpacity;
             else if (slotS == "emissive" || slotS == "emission") slot = kMapEmission;
@@ -583,92 +578,74 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             else if (slotS == "ao" || slotS == "occlusion") slot = kMapAo;
             if (slot >= kMapSlotCount) return {false, "Unsupported texture slot: " + slotS};
 
-            std::optional<u32> reqChannel;
-            if (const auto* chStr = CommandBus::getArg<std::string>(args, "channel"); chStr && !chStr->empty()) {
-                const std::string ch = toLowerCopy(*chStr);
-                if (ch == "r" || ch == "0") reqChannel = 0u;
-                else if (ch == "g" || ch == "1") reqChannel = 1u;
-                else if (ch == "b" || ch == "2") reqChannel = 2u;
-                else if (ch == "a" || ch == "3") reqChannel = 3u;
-                else if (ch == "l" || ch == "luma" || ch == "4") reqChannel = 4u;
-                else return {false, "Unsupported texture channel: " + *chStr};
+            const auto* asset = CommandBus::getArg<std::string>(args, "asset");
+            const auto* url = CommandBus::getArg<std::string>(args, "url");
+            const auto* b64 = CommandBus::getArg<std::string>(args, "base64");
+            const auto* channel = CommandBus::getArg<std::string>(args, "channel");
+            const auto* rem = CommandBus::getArg<bool>(args, "remove");
+            const auto* pack = CommandBus::getArg<bool>(args, "packed");
+            const bool remove = rem && *rem;
+            const int sources = !!asset + !!url + !!b64;
+            MaterialMapEdit op;
+            op.packed = pack && *pack;
+            op.initNormal = !numeric;
+            if (!remove && !sources && !channel && !op.packed) {
+                // Preserve the desktop slot query.
+                return CommandResult::fields({{"materialId", mid}, {"slot", slotS}, {"assetId", scene.materials()[mid].mapAssets[slot]}});
             }
-            const bool packedOrm = CommandBus::getArg<bool>(args, "packed") ? *CommandBus::getArg<bool>(args, "packed") : false;
-
-            if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
-                if (!scene.clearMaterialMapWithUndo(mid, slot)) return {false, "Cannot modify Default material"};
-                return {true, "Cleared texture slot"};
+            if (scene.isDefaultMaterial(mid)) return {false, "Default material is immutable", {}, "INVALID_ARGUMENT"};
+            if (remove ? (sources || channel || op.packed) : sources != 1)
+                return {false, "Provide exactly one texture source or remove", {}, "INVALID_ARGUMENT"};
+            const bool orm = slot == kMapRough || slot == kMapMetal || slot == kMapAo;
+            if ((op.packed && !orm && slot != kMapMetalRough) || (channel && !orm && slot != kMapOpacity))
+                return {false, "This slot does not take a packed/channel option", {}, "INVALID_ARGUMENT"};
+            if (channel) {
+                const auto ch = toLowerCopy(*channel);
+                if (ch == "r" || ch == "0") op.channel = 0;
+                else if (ch == "g" || ch == "1") op.channel = 1;
+                else if (ch == "b" || ch == "2") op.channel = 2;
+                else if (ch == "a" || ch == "3") op.channel = 3;
+                else if (ch == "luminance" || ch == "l" || ch == "luma" || ch == "4") op.channel = 4;
+                else return {false, "Unsupported texture channel", {}, "INVALID_ARGUMENT"};
             }
-
-            auto applyTextureBinding = [&](u32 aid) -> CommandResult {
-                if (scene.isDefaultMaterial(mid)) return {false, "Default material is immutable"};
-                const MaterialRecord before = scene.materials()[mid];
-                MaterialRecord after = before;
-                const Guid128 aGuid = scene.textureAssets()[aid].uid;
-                if (packedOrm) {
-                    after.mapAssets[kMapRough]      = aid;
-                    after.mapGuids[kMapRough]       = aGuid;
-                    after.mapAssets[kMapMetal]      = aid;
-                    after.mapGuids[kMapMetal]       = aGuid;
-                    after.mapAssets[kMapAo]         = aid;
-                    after.mapGuids[kMapAo]          = aGuid;
-                    after.mapAssets[kMapMetalRough] = kInvalidU32;
-                    after.mapGuids[kMapMetalRough]  = Guid128{};
-                    after.roughChannel = 1u; // G
-                    after.metalChannel = 2u; // B
-                    after.aoChannel    = 0u; // R
-                } else {
-                    after.mapAssets[slot] = aid;
-                    after.mapGuids[slot]  = aGuid;
-                    if (reqChannel) {
-                        if (slot == kMapOpacity) after.opacityChannel = *reqChannel;
-                        else if (slot == kMapRough) after.roughChannel = *reqChannel;
-                        else if (slot == kMapMetal) after.metalChannel = *reqChannel;
-                        else if (slot == kMapAo) after.aoChannel = *reqChannel;
-                    }
-                    if (slot == kMapNormal && !isNumericSlot && after.bump == 0.0) {
-                        after.bump = 100.0;
-                    }
-                }
-                const bool unchanged = (before.mapAssets == after.mapAssets &&
-                                        before.mapGuids == after.mapGuids &&
-                                        before.opacityChannel == after.opacityChannel &&
-                                        before.roughChannel == after.roughChannel &&
-                                        before.metalChannel == after.metalChannel &&
-                                        before.aoChannel == after.aoChannel &&
-                                        before.bump == after.bump);
-                if (!unchanged) {
-                    scene.updateMaterialWithUndo(mid, before, after);
-                }
-                return {true, "Assigned texture to slot " + slotS};
-            };
-
-            if (const auto* assetTok = CommandBus::getArg<std::string>(args, "asset"); assetTok && !assetTok->empty()) {
+            if (op.packed || slot == kMapAo)
+                op.uv = scene.materialHasUv(mid, meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{});
+            if (slot == kMapAo && !op.uv && !numeric)
+                return {false, "AO requires a UV tag", {}, "INVALID_ARGUMENT"};
+            if (remove) {
+                scene.clearMaterialMapWithUndo(mid, slot);
+            } else {
                 u32 aid = kInvalidU32;
-                for (u32 i = 0; i < scene.textureAssets().size(); ++i) {
-                    if (scene.textureAssets()[i].uid.toHex() == *assetTok || std::to_string(i) == *assetTok) { aid = i; break; }
-                }
-                if (aid == kInvalidU32) return {false, "Texture asset not found"};
-                return applyTextureBinding(aid);
-            }
-            const std::string* url = CommandBus::getArg<std::string>(args, "url");
-            const std::string* b64 = CommandBus::getArg<std::string>(args, "base64");
-            if ((url && !url->empty()) || (b64 && !b64->empty())) {
-                if (scene.isDefaultMaterial(mid)) return {false, "Default material is immutable"};
-                TextureAssetRecord rec{};
-                rec.uid  = scene.allocateFreshGuid();
-                rec.path = (url && !url->empty()) ? *url
-                         : (CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : "embedded.png");
-                if (b64 && !b64->empty()) {
-                    if (!decodeBase64Any(*b64, rec.encodedBytes) || rec.encodedBytes.empty()) {
-                        return {false, "Invalid base64 texture payload"};
+                if (asset) {
+                    for (u32 i = 0; i < scene.textureAssets().size(); ++i) {
+                        if (scene.textureAssets()[i].uid.toHex() == *asset || std::to_string(i) == *asset) { aid = i; break; }
                     }
+                    if (aid == kInvalidU32) return {false, "Texture asset not found", {}, "NOT_FOUND"};
+                } else {
+                    op.load = true;
+                    TextureAssetRecord rec;
+                    const auto* fileName = CommandBus::getArg<std::string>(args, "name");
+                    rec.path = url ? *url : fileName ? *fileName : "embedded.png";
+                    if (url && url->empty()) return {false, "Empty texture URL", {}, "INVALID_ARGUMENT"};
+                    if (b64 && (!decodeBase64Any(*b64, rec.encodedBytes) || rec.encodedBytes.empty()))
+                        return {false, "Invalid base64 texture payload", {}, "INVALID_ARGUMENT"};
+                    if (state->viewport.decodeImage) {
+                        std::vector<u8> rgba;
+                        if (!state->viewport.decodeImage(rec, rgba, rec.width, rec.height))
+                            return {false, "Invalid image", {}, "INVALID_ARGUMENT"};
+                        op.alpha = slot == kMapColor && MaterialRecord::hasAlpha(rgba);
+                    }
+                    aid = scene.addTextureAsset(std::move(rec));
                 }
-                const u32 aid = scene.addTextureAsset(std::move(rec));
-                return applyTextureBinding(aid);
+                scene.setMaterialMapAssetWithUndo(mid, slot, aid, op);
             }
-            const auto& m = scene.materials()[mid];
-            return CommandResult::fields({{"materialId", mid}, {"slot", slotS}, {"assetId", m.mapAssets[slot]}});
+            const auto& material = scene.materials()[mid];
+            auto assets = reply::array(kMapSlotCount);
+            for (const u32 id : material.mapAssets) {
+                if (id < scene.textureAssets().size()) reply::item(assets, scene.textureAssets()[id].uid.toHex());
+                else reply::item(assets, nullptr);
+            }
+            return CommandResult::fields({{"material", material.uid.toHex()}, {"slot", name}, {"assets", std::move(assets)}});
         });
 
     bus.registerCommand(

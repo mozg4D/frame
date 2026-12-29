@@ -2,6 +2,7 @@
 #include "io/hash_codec.hpp"
 #include "core/utf8_path.hpp"
 #include "core/expansion_budget.hpp"
+#include "core/base64.hpp"
 #include "editor/author_contract.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
@@ -5900,41 +5901,7 @@ bool parseShareInput(std::string_view input, ShareInput& parsed) {
 }
 
 bool decodeShareBase64(std::string_view input, bool canonical, std::vector<u8>& outBytes) {
-    outBytes.clear();
-    if (canonical && (input.empty() || input.size() % 4u == 1u)) return false;
-    auto decodeChar = [&](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '-' || (!canonical && c == '+')) return 62;
-        if (c == '_' || (!canonical && c == '/')) return 63;
-        return -1;
-    };
-    outBytes.reserve(input.size() / 4u * 3u + 2u);
-    u32 accum = 0;
-    int bits = 0;
-    size_t digits = 0, padding = 0;
-    for (char c : input) {
-        if (!canonical && std::isspace(static_cast<unsigned char>(c))) continue;
-        if (!canonical && c == '=') { if (++padding > 2u) { outBytes.clear(); return false; } continue; }
-        const int v = decodeChar(c);
-        if (v < 0 || padding != 0u) { outBytes.clear(); return false; }
-        accum = (accum << 6) | static_cast<u32>(v);
-        bits += 6;
-        ++digits;
-        if (bits >= 8) {
-            bits -= 8;
-            outBytes.push_back(static_cast<u8>((accum >> bits) & 0xFFu));
-        }
-    }
-    const bool badPadding = padding && ((digits + padding) % 4u != 0u || (padding == 1u ? bits != 2 : bits != 4));
-    // Canonical base64url has zero unused low bits; alternate spellings must
-    // not silently replace the scene with a different accepted envelope.
-    if (outBytes.empty() || bits == 6 || badPadding || (canonical && bits && (accum & ((1u << bits) - 1u)))) {
-        outBytes.clear();
-        return false;
-    }
-    return true;
+    return decodeBase64Any(input, outBytes, canonical ? Base64Kind::ShareV1 : Base64Kind::LegacyShare);
 }
 
 } // namespace

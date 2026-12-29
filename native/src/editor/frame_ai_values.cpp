@@ -281,45 +281,6 @@ std::string sha256Hex(const u8* data, size_t len) {
     return std::string(hex, 64u);
 }
 
-bool decodeBase64Any(std::string_view input, std::vector<u8>& outBytes) {
-    outBytes.clear();
-    std::string cleaned;
-    cleaned.reserve(input.size());
-    for (char c : input) {
-        if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
-        cleaned.push_back(c);
-    }
-    if (cleaned.empty()) return true;
-    auto valOf = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return 26 + (c - 'a');
-        if (c >= '0' && c <= '9') return 52 + (c - '0');
-        if (c == '+' || c == '-') return 62;
-        if (c == '/' || c == '_') return 63;
-        return -1;
-    };
-    size_t pad = 0;
-    while (!cleaned.empty() && cleaned.back() == '=') {
-        cleaned.pop_back();
-        ++pad;
-    }
-    if (pad > 2u || (cleaned.size() % 4u) == 1u) return false;
-    outBytes.reserve((cleaned.size() * 3u) / 4u);
-    u32 accum = 0;
-    int bits = 0;
-    for (char c : cleaned) {
-        const int v = valOf(c);
-        if (v < 0) { outBytes.clear(); return false; }
-        accum = (accum << 6) | static_cast<u32>(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            outBytes.push_back(static_cast<u8>((accum >> bits) & 0xFFu));
-        }
-    }
-    return true;
-}
-
 std::string canonicalShadingName(u8 mode) { return std::string(shadingName(mode)); }
 
 bool parseCanonicalShadingMode(std::string_view raw, u8& outCode, std::string& outName) {

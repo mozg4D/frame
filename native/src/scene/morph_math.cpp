@@ -112,16 +112,22 @@ struct AdjacencyGraph {
 AdjacencyGraph buildAdjacency(const ReferenceData& data, const PointMap& pm) {
     AdjacencyGraph g{};
     g.adj.resize(pm.size());
-    std::vector<std::unordered_set<u32>> seen(pm.size());
     auto addEdge = [&](const std::string& x, const std::string& y) {
         auto ix = pm.lookup.find(x);
         auto iy = pm.lookup.find(y);
         if (ix == pm.lookup.end() || iy == pm.lookup.end()) return;
         const u32 ux = ix->second, uy = iy->second;
-        if (seen[ux].insert(uy).second) g.adj[ux].push_back(uy);
-        if (seen[uy].insert(ux).second) g.adj[uy].push_back(ux);
+        g.adj[ux].push_back(uy);
+        g.adj[uy].push_back(ux);
     };
     visitReferenceLinks(data, addEdge, addEdge);
+    // Keep the first occurrence in each row without a hash table per point.
+    std::vector<u32> seen(pm.size(), kInvalidU32);
+    for (u32 src = 0; src < g.adj.size(); ++src) {
+        std::erase_if(g.adj[src], [&](u32 slot) {
+            return std::exchange(seen[slot], src) == src;
+        });
+    }
     return g;
 }
 
@@ -697,66 +703,88 @@ std::vector<std::vector<u32>> linkedHandles(const MorphModel& model, const Point
     return out;
 }
 
-CompiledModel compileModel(const MorphModel& model, bool compileNative) {
+CompiledModel prepareModel(const MorphModel& model, bool allPoints) {
     CompiledModel cm{};
     cm.refMap = extractPoints(model.reference);
     cm.handles = linkedHandles(model, cm.refMap);
+    cm.inOut.assign(cm.refMap.size(), allPoints);
+    cm.morphs.resize(model.morphs.size());
+    return cm;
+}
+
+// Inverse compilation visits channels in reverse dependency order. Filter
+// while resolving the original IDs so sparse and region data are never cloned.
+bool compileChannel(CompiledModel& cm, const MorphModel& model, size_t i, std::span<const u8> reach = {}) {
+    const auto& src = model.morphs[i];
+    auto& dst = cm.morphs[i];
+    dst.minVal = src.minVal;
+    dst.maxVal = src.maxVal;
+    dst.value = src.value;
+    dst.interp = src.interpolation;
+    dst.nativeCurves = src.nativeCurves;
+    dst.directDeltas = src.directDeltas;
+    dst.relativeHandles = src.relativeHandles;
+    const bool sparse = src.directDeltas && !src.deltas.empty();
+    const bool filter = !reach.empty() && !src.nativeCurves;
+    bool active = false;
+    if (sparse) {
+        if (!filter) dst.deltas.reserve(src.deltas.size());
+        for (const auto& [id, d] : src.deltas) {
+            const u32 s = lookupSlot(cm.refMap, id);
+            if (s >= cm.refMap.size()) continue;
+            if (filter) {
+                if (src.relativeHandles && s < cm.handles.size())
+                    for (u32 h : cm.handles[s]) if (cm.inOut[h]) { cm.inOut[s] = 1u; break; }
+                if (!cm.inOut[s]) continue;
+                active |= reach[s] != 0;
+            }
+            dst.deltas.emplace_back(s, d);
+        }
+    }
+    const bool pruneRegions = filter && !sparse;
+    dst.keys.reserve(src.keys.size());
+    for (const auto& k : src.keys) {
+        CompiledKey ck{};
+        ck.q = k.q;
+        ck.slopeIn = k.hasSlopeIn ? k.slopeIn : 1.;
+        ck.slopeOut = k.hasSlopeOut ? k.slopeOut : 1.;
+        if (!pruneRegions) ck.regions.reserve(k.regions.size());
+        for (const auto& r : k.regions) {
+            CompiledRegion cr{};
+            if (!pruneRegions) cr.ids.reserve(r.ids.size());
+            for (const auto& id : r.ids) {
+                const u32 s = lookupSlot(cm.refMap, id);
+                if (s >= cm.refMap.size()) continue;
+                if (pruneRegions) {
+                    if (!cm.inOut[s]) continue;
+                    active |= reach[s] != 0;
+                } else if (src.nativeCurves) active |= cm.inOut[s] != 0;
+                cr.ids.push_back(s);
+            }
+            if (pruneRegions && cr.ids.empty()) continue;
+            cr.supportKey = r.supportKey.empty() ? joinSupportIds(r.ids) : r.supportKey;
+            cr.frame = compileFrame(r.frame, cm.refMap);
+            cr.referenceFrame = r.referenceFrame;
+            cr.r = r.r;
+            cr.t = r.t;
+            cr.s = r.s;
+            ck.regions.push_back(std::move(cr));
+        }
+        dst.keys.push_back(std::move(ck));
+    }
+    if (src.nativeCurves) compileNativeChannel(model.reference, src, cm.refMap, dst.nativeData);
+    return active;
+}
+
+CompiledModel compileModel(const MorphModel& model) {
+    auto cm = prepareModel(model, !model.hasSubsetPoints);
     if (model.hasSubsetPoints) {
-        cm.inOut.assign(cm.refMap.size(), 0u);
         for (const auto& sid : model.subsetPoints) {
             const u32 s = lookupSlot(cm.refMap, sid);
             if (s < cm.inOut.size()) cm.inOut[s] = 1u;
         }
-    } else {
-        cm.inOut.assign(cm.refMap.size(), 1u);
     }
-
-    cm.morphs.resize(model.morphs.size());
-    for (size_t i = 0; i < model.morphs.size(); ++i) {
-        const auto& src = model.morphs[i];
-        auto& dst = cm.morphs[i];
-        dst.minVal = src.minVal;
-        dst.maxVal = src.maxVal;
-        dst.value  = src.value;
-        dst.interp = src.interpolation;
-        dst.nativeCurves = src.nativeCurves;
-        dst.directDeltas = src.directDeltas;
-        dst.relativeHandles = src.relativeHandles;
-        if (src.directDeltas && !src.deltas.empty()) {
-            dst.deltas.reserve(src.deltas.size());
-            for (const auto& [id, d] : src.deltas) {
-                const u32 s = lookupSlot(cm.refMap, id);
-                if (s < cm.refMap.size()) dst.deltas.emplace_back(s, d);
-            }
-        }
-        dst.keys.reserve(src.keys.size());
-        for (const auto& k : src.keys) {
-            CompiledKey ck{};
-            ck.q = k.q;
-            ck.slopeIn  = k.hasSlopeIn  ? k.slopeIn  : 1.0;
-            ck.slopeOut = k.hasSlopeOut ? k.slopeOut : 1.0;
-            ck.regions.reserve(k.regions.size());
-            for (const auto& r : k.regions) {
-                CompiledRegion cr{};
-                cr.supportKey = r.supportKey.empty() ? joinSupportIds(r.ids) : r.supportKey;
-                cr.ids.reserve(r.ids.size());
-                for (const auto& id : r.ids) {
-                    const u32 s = lookupSlot(cm.refMap, id);
-                    if (s < cm.refMap.size()) cr.ids.push_back(s);
-                }
-                cr.frame = compileFrame(r.frame, cm.refMap);
-                cr.referenceFrame = r.referenceFrame;
-                cr.r = r.r;
-                cr.t = r.t;
-                cr.s = r.s;
-                ck.regions.push_back(std::move(cr));
-            }
-            dst.keys.push_back(std::move(ck));
-        }
-        if (compileNative && src.nativeCurves) {
-            compileNativeChannel(model.reference, src, cm.refMap, dst.nativeData);
-        }
-    }
+    for (size_t i = 0; i < model.morphs.size(); ++i) compileChannel(cm, model, i);
     return cm;
 }
 
@@ -801,28 +829,23 @@ struct CompiledSubset {
 
 CompiledSubset buildInverseSubset(const MorphModel& tag, std::span<const InverseTarget> targets) {
     CompiledSubset out{};
-    const PointMap refMap = extractPoints(tag.reference);
-    const auto handles = linkedHandles(tag, refMap);
+    out.model = prepareModel(tag, false);
+    const auto& refMap = out.model.refMap;
+    auto& needed = out.model.inOut;
     const size_t nPts = refMap.size();
-    std::vector<u8> needed(nPts, 0u);
-    std::vector<u32> targetSeeds;
-    targetSeeds.reserve(targets.size());
-    out.targetSlots.resize(targets.size(), kInvalidU32);
-    for (size_t ti = 0; ti < targets.size(); ++ti) {
-        const u32 s = lookupSlot(refMap, targets[ti].id);
-        out.targetSlots[ti] = s;
-        if (s < nPts) {
-            needed[s] = 1u;
-            targetSeeds.push_back(s);
-        }
+    out.targetSlots.reserve(targets.size());
+    for (const auto& target : targets) {
+        const u32 s = lookupSlot(refMap, target.id);
+        out.targetSlots.push_back(s);
+        if (s < nPts) needed[s] = 1u;
     }
-    const std::vector<u8> reach = computeReachableMask(tag.reference, refMap, targetSeeds);
+    // Sparse channels touch only targets and incident handle endpoints.
+    // Region frames may also depend on controls outside the connected component.
+    const bool local = std::all_of(tag.morphs.begin(), tag.morphs.end(), [](const auto& m) {
+        return !m.nativeCurves && m.transformGroups.empty() && (m.keys.empty() || (m.directDeltas && !m.deltas.empty()));
+    });
+    const auto reach = local ? std::vector<u8>(nPts, 1u) : computeReachableMask(tag.reference, refMap, out.targetSlots);
 
-    MorphModel subsetTag{};
-    subsetTag.reference = tag.reference;
-    subsetTag.morphs.resize(tag.morphs.size());
-
-    std::vector<u32> indicesRev;
     for (size_t i = tag.morphs.size(); i-- > 0u;) {
         const auto& m = tag.morphs[i];
         for (const auto& g : m.transformGroups) {
@@ -843,105 +866,34 @@ CompiledSubset buildInverseSubset(const MorphModel& tag, std::span<const Inverse
             }
         }
 
-        if (m.nativeCurves) {
-            bool active = false;
-            for (const auto& k : m.keys) {
-                for (const auto& r : k.regions) {
-                    for (const auto& id : r.ids) {
-                        const u32 s = lookupSlot(refMap, id);
-                        if (s < nPts && needed[s]) { active = true; break; }
-                    }
-                    if (active) break;
-                }
-                if (active) break;
-            }
-            if (active) indicesRev.push_back(static_cast<u32>(i));
-            subsetTag.morphs[i] = m;
-            continue;
-        }
-
-        if (m.directDeltas && !m.deltas.empty()) {
-            MorphChannel pruned = m;
-            pruned.deltas.clear();
-            bool active = false;
-            for (const auto& [id, d] : m.deltas) {
-                const u32 s = lookupSlot(refMap, id);
-                if (m.relativeHandles && s < handles.size())
-                    for (u32 h : handles[s]) if (needed[h]) { needed[s] = 1u; break; }
-                if (s < nPts && needed[s]) {
-                    pruned.deltas.emplace_back(id, d);
-                    if (reach[s]) active = true;
-                }
-            }
-            if (active) indicesRev.push_back(static_cast<u32>(i));
-            subsetTag.morphs[i] = std::move(pruned);
-            continue;
-        }
-
-        bool grew = true;
-        while (grew) {
-            grew = false;
-            for (const auto& k : m.keys) {
-                for (const auto& r : k.regions) {
-                    bool hit = false;
-                    for (const auto& id : r.ids) {
-                        const u32 s = lookupSlot(refMap, id);
-                        if (s < nPts && needed[s]) { hit = true; break; }
-                    }
-                    if (hit) {
-                        for (const auto& ax : r.frame.axes) {
-                            const u32 s = lookupSlot(refMap, ax);
-                            if (s < nPts && !needed[s]) { needed[s] = 1u; grew = true; }
+        if (!m.nativeCurves && !(m.directDeltas && !m.deltas.empty())) {
+            bool grew = true;
+            while (grew) {
+                grew = false;
+                for (const auto& k : m.keys) {
+                    for (const auto& r : k.regions) {
+                        bool hit = false;
+                        for (const auto& id : r.ids) {
+                            const u32 s = lookupSlot(refMap, id);
+                            if (s < nPts && needed[s]) { hit = true; break; }
                         }
-                        for (const auto& an : r.frame.anchor.ids) {
-                            const u32 s = lookupSlot(refMap, an);
-                            if (s < nPts && !needed[s]) { needed[s] = 1u; grew = true; }
+                        if (hit) {
+                            for (const auto& ax : r.frame.axes) {
+                                const u32 s = lookupSlot(refMap, ax);
+                                if (s < nPts && !needed[s]) { needed[s] = 1u; grew = true; }
+                            }
+                            for (const auto& an : r.frame.anchor.ids) {
+                                const u32 s = lookupSlot(refMap, an);
+                                if (s < nPts && !needed[s]) { needed[s] = 1u; grew = true; }
+                            }
                         }
                     }
                 }
             }
         }
-
-        MorphChannel pruned = m;
-        pruned.keys.clear();
-        pruned.keys.reserve(m.keys.size());
-        bool active = false;
-        for (const auto& k : m.keys) {
-            MorphKey pk{};
-            pk.q = k.q;
-            pk.hasSlopeIn = k.hasSlopeIn;
-            pk.slopeIn = k.slopeIn;
-            pk.hasSlopeOut = k.hasSlopeOut;
-            pk.slopeOut = k.slopeOut;
-            for (const auto& r : k.regions) {
-                std::vector<std::string> keptIds;
-                for (const auto& id : r.ids) {
-                    const u32 s = lookupSlot(refMap, id);
-                    if (s < nPts && needed[s]) {
-                        keptIds.push_back(id);
-                        if (reach[s]) active = true;
-                    }
-                }
-                if (!keptIds.empty()) {
-                    MorphRegion pr = r;
-                    pr.supportKey = r.supportKey.empty() ? joinSupportIds(r.ids) : r.supportKey;
-                    pr.ids = std::move(keptIds);
-                    pk.regions.push_back(std::move(pr));
-                }
-            }
-            pruned.keys.push_back(std::move(pk));
-        }
-        if (active) indicesRev.push_back(static_cast<u32>(i));
-        subsetTag.morphs[i] = std::move(pruned);
+        if (compileChannel(out.model, tag, i, reach)) out.activeIndices.push_back(static_cast<u32>(i));
     }
-
-    subsetTag.hasSubsetPoints = true;
-    for (size_t s = 0; s < nPts; ++s) {
-        if (needed[s]) subsetTag.subsetPoints.push_back(refMap.ids[s]);
-    }
-    std::reverse(indicesRev.begin(), indicesRev.end());
-    out.activeIndices = std::move(indicesRev);
-    out.model = compileModel(subsetTag, true);
+    std::reverse(out.activeIndices.begin(), out.activeIndices.end());
     return out;
 }
 
@@ -2116,7 +2068,7 @@ PoseTracksResult buildPoseTracks(const ReferenceData& reference, const MorphChan
     MorphChannel nonNative = channel;
     nonNative.nativeCurves = false;
     singleModel.morphs.push_back(std::move(nonNative));
-    const CompiledModel compiledSingle = compileModel(singleModel, false);
+    const CompiledModel compiledSingle = compileModel(singleModel);
     std::vector<Vec3d> tmpPts;
     std::vector<EvalRegionItem> tmpItems;
 
@@ -2303,7 +2255,7 @@ bool displayPoint(Vec3d point, f64 unitsPerMm) {
 
 static bool evaluateInto(const MorphModel& model, PointMap& out, std::span<const f64> values,
                          std::optional<f64> displayUnits) {
-    CompiledModel cm = compileModel(model, true);
+    CompiledModel cm = compileModel(model);
     std::vector<Vec3d> outPts;
     std::vector<EvalRegionItem> scratch;
     evaluateCompiled(cm, values, outPts, scratch);

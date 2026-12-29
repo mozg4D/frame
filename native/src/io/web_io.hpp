@@ -1,12 +1,14 @@
 #pragma once
 
 #include "core/expansion_budget.hpp"
+#include "core/frame_value.hpp"
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/spline_patch.hpp"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <numeric>
 #include <span>
@@ -187,9 +189,9 @@ bool parseStepWeb(std::span<const u8> bytes,
 // -----------------------------------------------------------------------------
 
 struct GltfExternalResource {
-    std::string     uri;
-    std::vector<u8> bytes;
-    bool            missing = false;
+    std::string_view    uri;
+    std::span<const u8> bytes; // Borrowed for the synchronous decode.
+    bool                missing = false;
 };
 
 struct GltfDecodeOptions {
@@ -197,6 +199,8 @@ struct GltfDecodeOptions {
     bool allowSkeletonOnly = false;
     bool strictExtensions  = false;  // If true, fail on unsupported extensionsRequired
     bool strictValidation  = false;  // If true, fail on malformed buffers/nodes/indices (desktop GLB strict tests)
+    // Synchronous file hosts may resolve a URI on first use, while browser workers receive a preloaded table.
+    std::function<bool(std::string_view, std::span<const u8>&)> externalResource;
 };
 
 struct GltfWebTexTransform {
@@ -366,8 +370,18 @@ struct ParsedGltfScene {
     GltfImportReport             report{};
 };
 
-bool extractGltfExternalUris(std::span<const u8> primaryBytes,
-                             std::vector<std::string>& outUris);
+// The input owns the GLB binary span throughout the decode. A worker may
+// resolve external resources between parsing and decoding the same document.
+struct GltfDocument {
+    hash::FrameValue doc;
+    std::span<const u8> binChunk{};
+    bool hasBin = false;
+
+    bool read(std::span<const u8> primaryBytes, bool strict, std::string* error);
+    std::vector<std::string_view> externalUris() const;
+    bool decode(std::span<const GltfExternalResource> externalResources,
+                ParsedGltfScene& out, std::string* error, const GltfDecodeOptions& options) const;
+};
 
 bool decodeGltfWeb(std::span<const u8> primaryBytes,
                    std::span<const GltfExternalResource> externalResources,

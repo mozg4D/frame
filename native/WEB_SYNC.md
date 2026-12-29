@@ -2,9 +2,21 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for ownership, open work and acceptance criteria. The [earlier sync log](https://github.com/mozg4D/frame/blob/38b61e421742d13dc57330692f6a157432fa7efe/native/WEB_SYNC.md) and [original receipts](https://github.com/mozg4D/frame/tree/38b61e421742d13dc57330692f6a157432fa7efe/native/evidence) preserve earlier builds, benchmark methods and investigations.
 
+## U4c Surface planning and imports
+
+[Evidence](evidence/U4c.json) · Version `2026 29 dec 16:03` · Core `52740593a46c22de6d24d44e1d8ef8f21a4a56f96d9d065d9efb1b48b166f239`
+
+- The glTF worker keeps one C++ document across external resource discovery and decode. Cancellation releases it. Shared decoding covers data URIs, sparse accessors and vertex lookup. Host adapters still own file access. Repeated prepare, cancel and finish paths ran 1,500 times without growing the WASM heap.
+- CAD twist refinement and Organic digons use requested quality and available memory. The planner checks allocations before constructing a grid. WebGPU keeps navigation atlas ranges across compatible changes and skips unused tails on draws. Shape dispatch coalesces identical primitive requests during load.
+- Shared texture-slot rules cover packed channels and linked alpha. Reassigning a map checks all other material properties before reuse. An imported material named Default keeps its identity. A broken image leaves the assignment intact.
+- Scene Doc projects [C++ edit rules](src/scene/documentation.hpp) into the detached editor. Both hosts group adjacent typing and forward or backward deletion separately. History retains small edits by memory charge and always keeps the latest patch. Native keyboard input applies a known range directly. The window still owns IME, selections and remote patch transformation.
+- Focused checks include 513 document steps in each direction, UTF-8 boundaries, six expanded creation cases, 51 import comparisons and SHA verification of the generated document policy. The shipped WASM is 5,364,879 bytes, down 13,348 bytes from U4b.
+
+On the U4b assembly and protocol, the ten alternating bolt edits took a median of 4.56 ms on Windows and 58.44 ms in the PWA. Adding a fresh frame brought these to 7.22 and 90.42 ms. During updates, median frame times were 2.27 ms CPU and 1.52 ms GPU on Windows and 12.10 ms CPU and 2.75 ms GPU in the PWA. Both returned 876 and 340 triangles after Undo and Redo. In six paired WASM import trials the large STL took 147.74 ms against 152.69 ms in U4b. The MetalRoughSpheres GLB used 94,371,840 bytes of WASM memory against 106,430,464.
+
 ## U4b Shared document operations
 
-[Evidence](evidence/U4b.json) · Version `2026 29 dec 15:37` · Core `0ff57a2d512e04a87642ac085f1f180bc2a6bb80e9570409494db78d7c811c1c`
+[Paired delivery](https://github.com/mozg4D/frame/tree/1ded5db87cc5b6db3b608e2940d8701da0d0929a) · [Evidence](evidence/U4b.json) · Version `2026 29 dec 15:37` · Core `0ff57a2d512e04a87642ac085f1f180bc2a6bb80e9570409494db78d7c811c1c`
 
 ### Ownership
 

@@ -44,13 +44,16 @@ for name, values in (("units", [repr(x) for x in labels]), ("unitMillimeters", s
     if count != 1:
         raise SystemExit(f"Expected one {name} table")
 
-wire = (root / "native/src/core/frame_value_wire.hpp").read_text(encoding="utf-8")
-updated, count = re.subn(r"    // generated FrameValue wire\n.*?    // end FrameValue wire",
-    lambda _: "    // generated FrameValue wire\n" + value_wire(wire) + "\n    // end FrameValue wire",
-    updated, flags=re.S)
-if count != 1:
-    raise SystemExit("Expected one FrameValue wire binding")
-
+for label, path, namespace in (
+    ("FrameValue wire", "core/frame_value_wire.hpp", "frame::hash::wire"),
+    ("document history", "scene/documentation.hpp", "frame::doc::history"),
+):
+    wire = (root / "native/src" / path).read_text(encoding="utf-8")
+    begin, end = "    // generated " + label + "\n", "\n    // end " + label
+    updated, count = re.subn(begin + ".*?" + end,
+        lambda _: begin + value_wire(wire, namespace) + end, updated, flags=re.S)
+    if count != 1:
+        raise SystemExit(f"Expected one {label} binding")
 
 shading = next(rule["properties"]["shading"]["enum"] for _, name, _, _, rule in rows if name == "view.set")
 updated, count = re.subn(r"const viewShadingNames=.*?; // generated", lambda _:
@@ -157,7 +160,7 @@ if count != 1:
 # Keep each worker helper in its own script or factory, including offline players.
 loader = (root / "native/wasm/frame_wasm_loader.mjs").read_text(encoding="utf-8")
 for name in ("readFrameParsedMesh", "readFrameBooleanResult", "readFrameHardware", "readFramePresets",
-             "readFrameFieldOptions", "readSplineCellReport"):
+             "readFrameFieldOptions", "readSplineCellReport", "createFramePrimitives"):
     code = re.findall(r"^function " + name + r"\(.*?^\}$", loader, re.M | re.S)
     if len(code) != 1:
         raise SystemExit(f"Expected one module reader for {name}")

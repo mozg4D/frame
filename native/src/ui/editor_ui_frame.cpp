@@ -6220,10 +6220,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (assetDragKind_ == DragAssetKind::Material) {
                     activeMaterial_ = assetDragMatIdx_;
                     if (dropTagEnt.isValid() && dropTagChipIdx != kInvalidU32) {
-                        scene.replaceEntityMaterialTagWithUndo(dropTagEnt, dropTagChipIdx, activeMaterial_);
+                        scene.replaceEntityMaterialTagWithUndo(dropTagEnt, dropTagChipIdx, activeMaterial_, &activeMaterial_);
                     } else if (dropRowEnt.isValid()) {
                         const EntityId arr[1] = {dropRowEnt};
-                        scene.setEntityMaterialWithUndo(arr, activeMaterial_);
+                        scene.setEntityMaterialWithUndo(arr, activeMaterial_, &activeMaterial_);
                     } else if (droppedInVp) {
                         hostEvent      = EditorHostEvent::AssignMaterialAtViewport;
                     }
@@ -6259,33 +6259,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         scene.selectSingle(dropRowEnt);
                         activeMapSlot_ = kMapColor;
                         if (assetDragTexAssetIdx_ != kInvalidU32 && assetDragTexAssetIdx_ < scene.textureAssets().size()) {
-                            // Create/reuse an l:100 textured material and bind initial 1000mm cubic projection if un-unwrapped!
-                            const SceneStore::UndoMark startMark = scene.undoMark();
-                            MaterialRecord m{};
-                            m.name = "mat" + std::to_string(scene.materials().size());
-                            m.h = 0.0; m.s = 0.0; m.l = 100.0;
-                            m.mapAssets[kMapColor] = assetDragTexAssetIdx_;
-                            m.mapGuids[kMapColor]  = scene.textureAssets()[assetDragTexAssetIdx_].uid;
-                            u32 reuseId = kInvalidU32;
-                            for (u32 mi = 1u; mi < static_cast<u32>(scene.materials().size()); ++mi) {
-                                if (scene.materials()[mi].mapAssets[kMapColor] == assetDragTexAssetIdx_ &&
-                                    std::abs(scene.materials()[mi].l - 100.0) < 1e-4 &&
-                                    scene.materials()[mi].mapAssets == m.mapAssets) {
-                                    reuseId = mi;
-                                    break;
-                                }
-                            }
-                            if (reuseId != kInvalidU32) {
-                                activeMaterial_ = reuseId;
-                            } else {
-                                activeMaterial_ = scene.addMaterialWithUndo(std::move(m));
-                            }
-                            const EntityId arr[1] = {dropRowEnt};
-                            scene.setEntityMaterialWithUndo(arr, activeMaterial_);
-                            scene.coalesceUndoEntriesSince(startMark, "Assign Texture");
+                            activeMaterial_ = scene.assignColorTextureWithUndo(dropRowEnt, assetDragTexAssetIdx_,
+                                matSys.textureHasAlpha(scene.textureAssets()[assetDragTexAssetIdx_].uid));
                         } else {
                             pendingTexturePath_ = assetDragTexPath_;
-                            hostEvent           = EditorHostEvent::ApplyLibraryTexture;
+                            hostEvent = EditorHostEvent::AssignTextureToSelection;
                         }
                     } else if (!droppedSlot && droppedInVp && (assetDragTexAssetIdx_ != kInvalidU32 || !assetDragTexPath_.empty())) {
                         pendingTexturePath_     = assetDragTexPath_;
@@ -7103,22 +7081,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             aIdx = curM.mapAssets[kMapMetalRough];
                         }
                         if (aIdx != kInvalidU32 && aIdx < scene.textureAssets().size()) {
-                            bool hasUvForMat = false;
-                            for (u32 si = 0; si < scene.count() && !hasUvForMat; ++si) {
-                                const u32 mi = scene.meshIndices()[si];
-                                if (mi < meshes.size() && meshes[mi].hasAuthoredUv && !meshes[mi].uvs.empty()) {
-                                    if (scene.effectiveMaterialId(scene.entityIds()[si]) == activeMaterial_) hasUvForMat = true;
-                                }
-                            }
-                            const Guid128 g = scene.textureAssets()[aIdx].uid;
+                            const bool uv = scene.materialHasUv(activeMaterial_, meshes);
                             commitOneShotMaterialEdit(scene, [&](MaterialRecord& m) {
-                                if (hasUvForMat) {
-                                    m.mapAssets[kMapAo] = aIdx; m.mapGuids[kMapAo] = g; m.aoChannel = 0u;
-                                }
-                                m.mapAssets[kMapRough]      = aIdx; m.mapGuids[kMapRough] = g; m.roughChannel = 1u;
-                                m.mapAssets[kMapMetal]      = aIdx; m.mapGuids[kMapMetal] = g; m.metalChannel = 2u;
-                                m.mapAssets[kMapMetalRough] = kInvalidU32; m.mapGuids[kMapMetalRough] = Guid128{};
-                                return true;
+                                return m.editMap(menuContextSlot_, aIdx, scene.textureAssets()[aIdx].uid,
+                                                 {.packed = true, .uv = uv});
                             }, "Apply ORM Map");
                         }
                     } else if (item.uiAction >= kActMenuMapChBase && item.uiAction < kActMenuMapChBase + 5u &&
@@ -7126,11 +7092,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         const u32 ch = item.uiAction - kActMenuMapChBase;
                         const u32 slotCtx = menuContextSlot_;
                         commitOneShotMaterialEdit(scene, [&](MaterialRecord& m) {
-                            if (slotCtx == kMapOpacity)     m.opacityChannel = ch;
-                            else if (slotCtx == kMapRough)  m.roughChannel   = ch;
-                            else if (slotCtx == kMapMetal)  m.metalChannel   = ch;
-                            else if (slotCtx == kMapAo)     m.aoChannel      = ch;
-                            return true;
+                            return m.setMapChannel(slotCtx, ch);
                         }, "Switch Texture Channel");
                     } else if (item.uiAction == kActMenuCurvesFit) {
                         curvesFitRequested_ = true;
@@ -7391,7 +7353,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             }
                         }
                     } else if (item.uiAction == kActMenuMatAssign && scene.selectedCount() > 0) {
-                        scene.setEntityMaterialWithUndo(scene.selectedEntities(), activeMaterial_);
+                        scene.setEntityMaterialWithUndo(scene.selectedEntities(), activeMaterial_, &activeMaterial_);
                     } else if (item.uiAction == kActMenuMatDup) {
                         const u32 ni = scene.duplicateMaterialWithUndo(activeMaterial_);
                         if (ni != kInvalidU32) activeMaterial_ = ni;

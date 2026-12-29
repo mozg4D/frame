@@ -20,12 +20,12 @@ struct QuadSplinePatchParams {
         return n >= minCells && n <= UINT32_MAX && n == std::trunc(n);
     }
     static QuadSplinePatchParams forMesh(const CanonicalMesh& mesh, u32 cells) {
-        return {cells, static_cast<f32>(std::clamp(mesh.creaseAngleDeg, 5.0, 175.0)), true,
+        return {cells, mesh.creaseAngleDeg, true,
                 cells <= 200 ? 6u : cells <= 800 ? 5u : cells <= 2500 ? 4u : 3u};
     }
 
     u32  targetCells    = 64;    // Approximate. An existing coarser proxy needs no reduction.
-    f32  creaseAngleDeg = 40.0f; // Hard crease dihedral threshold (degrees)
+    f64  creaseAngleDeg = 40.0;  // Hard crease dihedral threshold (degrees)
     bool organicMode    = true;  // Organic (smooth Gregory/Ferguson) vs CAD mode
     u32  subdiv         = 6;     // Default evaluation subdivision for the resulting SplinePatch
 };

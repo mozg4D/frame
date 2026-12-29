@@ -18,8 +18,6 @@ namespace frame::cad {
 
 namespace {
 
-constexpr f32 kPiF = 3.14159265358979323846f;
-
 inline u64 uEdgeKey(u32 a, u32 b) {
     if (a > b) std::swap(a, b);
     return (static_cast<u64>(a) << 32) | static_cast<u64>(b);
@@ -188,7 +186,7 @@ void weldNormalizedMesh(const CanonicalMesh& input, Vec3d normCenter, f64 normSc
     out.pos.clear();
     out.idx.clear();
 
-    const f64 invScale = 1.0 / std::max(normScale, 1e-9);
+    const f64 invScale = 1.0 / normScale;
     out.diag = 1.0f;
 
     const f64 invEps = 1.0 / 1e-5; // Exact scale-invariant weld in unit-diagonal space!
@@ -331,6 +329,13 @@ void fitCubicBezierHandles(Vec3f P0, Vec3f P3, const std::array<Vec3f, 7>& sampl
     outHb = hb;
 }
 
+// Float unit normals can have squared length below one even on a flat face.
+bool exceedsCrease(Vec3f a, Vec3f b, f32 threshold) {
+    const Vec3d u{a.x, a.y, a.z}, v{b.x, b.y, b.z};
+    const f64 scale = std::sqrt(dot(u, u) * dot(v, v));
+    return scale > 0.0 && static_cast<f32>(dot(u, v) / scale) < threshold;
+}
+
 bool isTrueSurfaceCrease(const QuadPatchGpuBvh& bvh, Vec3f a, Vec3f b, Vec3f c0, Vec3f c1, f32 creaseCos) {
     const Vec3f mid = (a + b) * 0.5f;
     const f32 elen = length(b - a);
@@ -342,7 +347,7 @@ bool isTrueSurfaceCrease(const QuadPatchGpuBvh& bvh, Vec3f a, Vec3f b, Vec3f c0,
     const ClosestHit h0 = queryFlatBvh(bvh, mid + d0 * step);
     const ClosestHit h1 = queryFlatBvh(bvh, mid + d1 * step);
     if (h0.triIdx == kInvalidU32 || h1.triIdx == kInvalidU32) return false;
-    return dot(h0.nrm, h1.nrm) < creaseCos;
+    return exceedsCrease(h0.nrm, h1.nrm, creaseCos);
 }
 
 // ============================================================================
@@ -759,7 +764,11 @@ bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, s
         rawMax.x = std::max<f64>(rawMax.x, p.x); rawMax.y = std::max<f64>(rawMax.y, p.y); rawMax.z = std::max<f64>(rawMax.z, p.z);
     }
     outBvh.normCenter = (rawMin + rawMax) * 0.5;
-    outBvh.normScale  = std::max(length(rawMax - rawMin), 1e-9);
+    outBvh.normScale  = length(rawMax - rawMin);
+    if (!(outBvh.normScale > 0.0)) {
+        if (outError) *outError = "Quad Patch requires a nonzero mesh extent";
+        return false;
+    }
     const f64 invScale = 1.0 / outBvh.normScale;
 
     const u32 nTris = static_cast<u32>(input.indices.size() / 3u);
@@ -873,14 +882,13 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
         if (outError) *outError = "Quad Patch needs at least six target cells";
         return false;
     }
-    if (!std::isfinite(params.creaseAngleDeg)) {
-        if (outError) *outError = "Non-finite creaseAngleDeg";
+    if (!(params.creaseAngleDeg >= 0.0 && params.creaseAngleDeg <= 180.0)) {
+        if (outError) *outError = "Quad Patch crease angle must be in [0, 180]";
         return false;
     }
-    const f32 creaseDeg   = std::clamp(params.creaseAngleDeg, 5.0f, 175.0f);
-    const f32 creaseCos   = std::cos(creaseDeg * kPiF / 180.0f);
-
-    if (!validateQuadInput(input, outError) || bvh.nodes.empty() || bvh.origTris != input.indices.size() / 3u) return false;
+    const f32 creaseCos = polygonCreaseCos(params.creaseAngleDeg);
+    if (!validateQuadInput(input, outError) || bvh.nodes.empty() || bvh.origTris != input.indices.size() / 3u ||
+        !(bvh.normScale > 0.0) || !std::isfinite(bvh.normScale)) return false;
     SimpleMesh wm{};
     weldNormalizedMesh(input, bvh.normCenter, bvh.normScale, wm);
     if (wm.pos.size() < 4u || wm.idx.size() < 6u) {
@@ -942,7 +950,7 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
                 const u32 u = static_cast<u32>(ek >> 32);
                 const u32 v = static_cast<u32>(ek & 0xFFFFFFFFu);
                 const u32 t0 = list[0], t1 = list[1];
-                if (dot(tNrm[t0], tNrm[t1]) < creaseCos &&
+                if (exceedsCrease(tNrm[t0], tNrm[t1], creaseCos) &&
                     isTrueSurfaceCrease(bvh, basePos[u], basePos[v], tCent[t0], tCent[t1], creaseCos)) {
                     baseHardEdges.insert(ek);
                 }
@@ -1086,7 +1094,7 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
         }
         const u32 f0 = segIncidentFaces[si][0];
         const u32 f1 = segIncidentFaces[si][1];
-        if (dot(qFaceNrm[f0], qFaceNrm[f1]) < creaseCos &&
+        if (exceedsCrease(qFaceNrm[f0], qFaceNrm[f1], creaseCos) &&
             isTrueSurfaceCrease(bvh, qPos[sg.a], qPos[sg.b], qFaceCent[f0], qFaceCent[f1], creaseCos)) {
             sg.isHard = 1u;
         }

@@ -61,7 +61,9 @@ export async function saveReport(report, defaultName) {
 }
 
 export function decodeNativeEnvelope(tool, envelope) {
-  if (tool === 'api.batch' && Array.isArray(envelope.results)) return envelope;
+  // Dispatch reports completed even when an item fails. Rejection before
+  // dispatch carries an empty results array without a command receipt.
+  if (tool === 'api.batch' && Array.isArray(envelope.results) && Number.isInteger(envelope.completed)) return envelope;
   if (!envelope.ok) {
     const error = Error(envelope.message || `Native command failed: ${tool}`);
     error.code = envelope.code || 'NATIVE_COMMAND_ERROR'; error.envelope = envelope; throw error;
@@ -483,6 +485,10 @@ export async function nativeHarnessSelfChecks() {
     assert.equal(Object.hasOwn(decoded, 'hash'), false);
     assert.deepEqual(decodeNativeEnvelope('protocol.control', {ok: true, message: 'Created', entity: 7, guid: 'raw-guid'}),
       {message: 'Created', entity: 7, guid: 'raw-guid'});
+    const invalid = {ok:false,code:'INVALID_ARGUMENT',message:'Missing commands',results:[]};
+    assert.throws(()=>decodeNativeEnvelope('api.batch',invalid),e=>e.code===invalid.code&&e.envelope===invalid);
+    const receipt = {ok:false,completed:0,results:[{index:0,ok:false}]};
+    assert.equal(decodeNativeEnvelope('api.batch',receipt),receipt);
     const rejected = {ok: false, message: 'Actual native rejection', error: 'specific-code'};
     assert.throws(() => decodeNativeEnvelope('protocol.control', rejected), error => error.code === 'NATIVE_COMMAND_ERROR' && error.envelope === rejected);
     assert.throws(() => decodeNativeEnvelope('protocol.control', {ok: true, message: '{"broken":'}), /malformed JSON data/);

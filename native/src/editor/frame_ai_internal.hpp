@@ -4,6 +4,7 @@
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
 
+#include "core/base64.hpp"
 #include "core/job_system.hpp"
 #include "core/utf8_path.hpp"
 #include "geometry/cad_generators.hpp"
@@ -77,8 +78,6 @@ bool validAuthorValue(const FrameValue& value, std::string& error);
 std::string toLowerCopy(std::string_view s);
 
 std::string sha256Hex(const u8* data, size_t len);
-
-bool decodeBase64Any(std::string_view input, std::vector<u8>& outBytes);
 
 std::string canonicalShadingName(u8 mode);
 

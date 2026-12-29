@@ -94,7 +94,7 @@ struct FastPatchCompileOptions {
     u32 subdiv = 0u;
     f64 lodScale = 1.0;
     bool hasPatchUv = false;
-    u64 availableHeap = 0;
+    patch_lod::Resources available{.host = 0};
     // Indexed by fill index; empty vector means fall back to key or default.
     std::vector<std::vector<Vec2d>> patchUvByIndex;
     // Optional key lookup entries (key = sorted unique edge IDs joined with '|').
@@ -181,7 +181,7 @@ struct FastPatchTopologyResult {
 
 struct FastPatchSubdivKeyData {
     std::vector<u32> edgeSubdivs;
-    // Per fill: 255 = 'C' (flat cap), 0 = '0', else twist minimum 1..16.
+    // Per fill: 255 = 'C' (flat cap), 0 = '0', else twist minimum 1..180.
     std::vector<u8> cellCodes;
     // Only present when a previous layout matches all boundary rows.
     std::vector<f64> parameters;

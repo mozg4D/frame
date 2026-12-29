@@ -1,4 +1,5 @@
 #include "io/mesh_io.hpp"
+#include "geometry/position_index.hpp"
 #include "io/polygon_import.hpp"
 #include "core/utf8_path.hpp"
 
@@ -140,22 +141,6 @@ bool writeFileAllBytes(const std::filesystem::path& path, std::span<const u8> by
         return false;
     }
     return true;
-}
-
-struct ExactVec3Key {
-    u32 x, y, z;
-    bool operator==(const ExactVec3Key&) const = default;
-};
-ExactVec3Key makeExactPosKey(Vec3f p) {
-    // Normalize -0.0f -> +0.0f so coincident vertices hash identically without tolerance chaining
-    if (p.x == 0.0f) p.x = 0.0f;
-    if (p.y == 0.0f) p.y = 0.0f;
-    if (p.z == 0.0f) p.z = 0.0f;
-    ExactVec3Key k{};
-    std::memcpy(&k.x, &p.x, 4);
-    std::memcpy(&k.y, &p.y, 4);
-    std::memcpy(&k.z, &p.z, 4);
-    return k;
 }
 
 void rgbToFrameHsl(f32 r, f32 g, f32 b, f64& outH, f64& outS, f64& outL) {
@@ -320,70 +305,13 @@ bool decodeStlGeometry(std::span<const u8> bytes, f64 mmToSceneScale, StlPolicy 
         if (outError) *outError = "STL contains no triangles.";
         return false;
     }
-    // Flat open-addressed Float32 bit-exact weld table (zero per-vertex heap node allocations)
-    struct FlatPosWeldTable {
-        std::vector<u32> slots; // 0 = empty, else vertIndex + 1
-        size_t mask = 0;
-
-        void init(size_t expectedVerts) {
-            size_t cap = 64u;
-            const size_t target = std::max<size_t>(64u, expectedVerts * 2u);
-            while (cap < target) cap <<= 1u;
-            slots.assign(cap, 0u);
-            mask = cap - 1u;
-        }
-
-        static u32 hashBits(u32 x, u32 y, u32 z) {
-            u32 h = (x * 0x8da6b343u) ^ (y * 0xd8163841u) ^ (z * 0xcb1ab31fu);
-            h = (h ^ (h >> 16)) * 0x85ebca6bu;
-            return h ^ (h >> 13);
-        }
-
-        void grow(const std::vector<Vec3f>& positions) {
-            const size_t newCap = slots.empty() ? 64u : (slots.size() * 2u);
-            slots.assign(newCap, 0u);
-            mask = newCap - 1u;
-            for (u32 idx = 0; idx < static_cast<u32>(positions.size()); ++idx) {
-                const ExactVec3Key k = makeExactPosKey(positions[idx]);
-                size_t s = hashBits(k.x, k.y, k.z) & mask;
-                while (slots[s] != 0u) s = (s + 1u) & mask;
-                slots[s] = idx + 1u;
-            }
-        }
-
-        u32 findOrInsert(Vec3f p, std::vector<Vec3f>& positions) {
-            if (p.x == 0.0f) p.x = 0.0f;
-            if (p.y == 0.0f) p.y = 0.0f;
-            if (p.z == 0.0f) p.z = 0.0f;
-            if ((positions.size() + 1u) * 10u >= slots.size() * 7u) {
-                grow(positions);
-            }
-            const auto k = makeExactPosKey(p);
-            size_t s = hashBits(k.x, k.y, k.z) & mask;
-            while (true) {
-                const u32 entry = slots[s];
-                if (entry == 0u) {
-                    const u32 id = static_cast<u32>(positions.size());
-                    positions.push_back(p);
-                    slots[s] = id + 1u;
-                    return id;
-                }
-                const u32 idx = entry - 1u;
-                const auto cur = makeExactPosKey(positions[idx]);
-                if (cur == k) return idx;
-                s = (s + 1u) & mask;
-            }
-        }
-    } vertWeld;
-    vertWeld.init(isBinary ? binaryTriCount : 256u);
-
+    geometry::PositionIndex vertWeld(isBinary ? binaryTriCount : 256u);
     auto addWeldedVert = [&](f32 sx, f32 sy, f32 sz) -> u32 {
         // Frame contract: STL Z-up -> Frame Y-up: (x, y, z)_stl -> (x, z, -y)_frame
         Vec3f p{};
-        if (positions.size() >= kInvalidU32) return kInvalidU32;
         if (mmToSceneScale == 1.0) p = {sx, sz, -sy};
         else if (!scaledPosition(sx, sz, -sy, mmToSceneScale, p)) return kInvalidU32;
-        return vertWeld.findOrInsert(p, positions);
+        return vertWeld.insert(p, positions, true);
     };
 
     if (isBinary) {

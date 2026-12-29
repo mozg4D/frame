@@ -95,12 +95,13 @@ export async function navigationAtlasCPU() {
       }
       env.syncFastPatchLodScene(gpu, true, false, camera);
     }
-    function check(atlas) {
+    function check(atlas, previous) {
       const {heap, draws, owners} = atlas;
       assert.equal(atlas.group[0], heap);
       assert.equal(atlas.group[1], draws);
       assert.equal(atlas.group[2], owners);
-      let faces = 0, id = 0;
+      let faces = 0, id = 0, end = 0;
+      const prior = previous && Array.from(previous.packed.values());
       for (const m of meshes) {
         const row = atlas.packed.get(m);
         if (m.transparent || m.splineHighlightActive || m.parts || !m.positions.usage) {
@@ -109,7 +110,10 @@ export async function navigationAtlasCPU() {
         }
         assert.equal(row.id, id);
         assert.equal(row.surface, !m.materialBindings.grouped && !m.materialBindings.uv);
-        assert.equal(row.first, faces);
+        const first = prior ? prior[id].first : faces;
+        assert.equal(row.first, first);
+        assert.ok(first >= end && first + row.count <= owners.size / 4);
+        end = first + row.count;
         assert.equal(row.count, m.triangleCount);
         const d = draws.words.subarray(76 * id, 76 * (id + 1));
         assert.deepEqual(d.subarray(0, 32), m.frameWords);
@@ -120,9 +124,9 @@ export async function navigationAtlasCPU() {
           if (!buffer) { assert.equal(d[slot], 0); continue; }
           assert.deepEqual(heap.words.subarray(d[slot], d[slot] + buffer.words.length), buffer.words);
         }
-        assert.deepEqual([...d.subarray(68, 72)], [faces, m.faceBase + 1, m.materialBindings.base, +m.posed + 2 * wire]);
+        assert.deepEqual([...d.subarray(68, 72)], [first, m.faceBase + 1, m.materialBindings.base, +m.posed + 2 * wire]);
         assert.deepEqual([...d.subarray(73)], [m.edgeCounts[0], m.triangleCount, 0]);
-        assert.ok(owners.words.subarray(faces, faces + m.triangleCount).every(v => v === id));
+        assert.ok(owners.words.subarray(first, first + m.triangleCount).every(v => v === id));
         faces += m.triangleCount;
         id++;
       }
@@ -155,6 +159,28 @@ export async function navigationAtlasCPU() {
     assert.deepEqual(f.released, lines);
     assert.ok(initialCopies > 600);
     checks.push({name: 'Keep unaffected buffers, refresh exact ranges, retire old line jobs', pass: true, initialCopies});
+  }
+  {
+    const f = fixture(), first = f.bind();
+    const scene = f.env.scene;
+    for (const tier of [f.small, f.full, f.small]) {
+      f.copied.length = f.writes.length = 0;
+      for (const i of [7, 213]) f.meshes[i] = {...f.meshes[i], ...tier};
+      scene.topologyRevision = (scene.topologyRevision || 0) + 1;
+      const next = f.bind();
+      f.check(next, first);
+      assert.equal(next.heap, first.heap);
+      assert.equal(next.owners, first.owners);
+      assert.equal(f.copied.length, 5);
+      assert.equal(f.writes.length, 1);
+      assert.equal(f.writes[0][0], first.draws);
+    }
+    for (const i of [7, 213]) Object.assign(f.meshes[i], f.tier(77));
+    scene.topologyRevision++;
+    const large = f.bind();
+    assert.notEqual(large.heap, first.heap);
+    f.check(large);
+    checks.push({name: 'Changing a repeated part reuses capacities, preserves face IDs and grows on demand', pass:true});
   }
   for (const cause of ['larger', 'replacement', 'origin', 'edit', 'device', 'pipeline',
     'interrupted', 'reorder', 'aliased', 'unretained', 'extra']) {

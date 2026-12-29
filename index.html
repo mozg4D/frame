@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-l6wFnOf0BH1kPKF+wFhxt+xRIxW2JborQtwcEU0IiGY=">
-<meta name="frame-version" content="2026 29 dec 15:37">
+<meta name="frame-wasm" content="sha256-r9wOgEHTGrxNAbeU8NesqFRRQRFIhOAIGR6M+TW7DQY=">
+<meta name="frame-version" content="2026 29 dec 16:03">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -677,6 +677,25 @@ return {edit,selectionAfter,presentation,rebase,rescueRecord,readRescue,session}
 
 // Local text history.
 const {history}=(()=>{
+    // generated document history
+    function docEditKind(type, boundary) {
+        if (type == "insertText" && !boundary) return 1;
+        if (type == "deleteContentBackward") return 2;
+        if (type == "deleteContentForward") return 3;
+        return 0;
+    }
+    function joinDocEdits(kind, previous, elapsed, start, erased, added, anchor, before, after) {
+        if (!kind || kind != previous || elapsed < 0 || elapsed > 1000) return false;
+        if (kind == 1) return !erased && !before && start == anchor + after;
+        if (added || after) return false;
+        return kind == 2 ? start + erased == anchor : start == anchor;
+    }
+    function docPatchBytes(payload) { return 192 + payload; }
+    function docHistoryBudget() { return 8 * 1024 * 1024; }
+    function trimDocEdits(bytes, entries, budget) {
+        return bytes > budget && entries > 1;
+    }
+    // end document history
 const selection=(s,text)=>({start:Math.max(0,Math.min(text.length,s.start)),end:Math.max(0,Math.min(text.length,s.end)),direction:s.direction||'none'});
 const same=(a,b)=>a.start===b.start&&a.end===b.end&&a.direction===b.direction;
 // Detach patch payloads: a small slice must not retain an old megabyte document.
@@ -704,17 +723,14 @@ function moveSelection(s,e,length){
 // Local-only patch history. External changes transform disjoint entries; an
 // overlapping historical entry and its older dependencies are dropped rather
 // than reverting someone else's text. No scene history or storage is involved.
-function history({limit=128,maxCharacters=4*1048576}={}){
- let current='',undo=[],redo=[],group=null;
- const trim = () => {
-   while (undo.length + redo.length > limit || [...undo, ...redo].reduce(
-       (n, e) => n + e.before.length + e.after.length,
-       0
-     ) > maxCharacters) {
-     if (undo.length) undo.shift();
-     else redo.shift();
-   }
-   if (group && !undo.includes(group)) group = null;
+function history({budget=docHistoryBudget()}={}){
+ let current='',undo=[],head=0,undoBytes=0,redo=[],group=null;
+ const charge=e=>docPatchBytes(2*(e.before.length+e.after.length));
+ const trim=()=>{
+  while(trimDocEdits(undoBytes,undo.length-head,budget)){
+   undoBytes-=charge(undo[head]);undo[head++]=null;
+  }
+  if(head*2>undo.length){undo=undo.slice(head);head=0;}
  };
  const entry=(before,after,a,b)=>({...delta(before,after),selectionBefore:selection(a,before),selectionAfter:selection(b,after)});
  function transform(stack,from,to,backwards){
@@ -729,27 +745,31 @@ function history({limit=128,maxCharacters=4*1048576}={}){
   return out.reverse();
  }
  return {
-  reset(text){current=text;undo=[];redo=[];group=null;},
-  remote(text){if(text===current)return;undo=transform(undo,current,text,true);redo=transform(redo,current,text,false);current=text;group=null;trim();},
+  reset(text){current=text;undo=[];head=undoBytes=0;redo=[];group=null;},
+  remote(text){if(text===current)return;undo=transform(undo,current,text,true);head=0;undoBytes=undo.reduce((n,e)=>n+charge(e),0);redo=transform(redo,current,text,false);current=text;group=null;},
   breakGroup(){group=null;},
   record(before,after,a,b,type='',time=performance.now()){
    if(before!==current)this.remote(before);
    if(before===after)return;
-   const e=entry(before,after,a,b);let merge=false;
-   if(group&&group.type===type&&time-group.time<=1000&&same(group.selectionAfter,e.selectionBefore)){
-    if(type==='insertText'&&!group.before&&!e.before&&group.start+group.after.length===e.start&&!/\s/u.test(group.after+e.after)){group.after+=e.after;merge=true;}
-    else if(type==='deleteContentBackward'&&!group.after&&!e.after&&e.start+e.before.length===group.start){group.before=e.before+group.before;group.start=e.start;merge=true;}
-    else if(type==='deleteContentForward'&&!group.after&&!e.after&&e.start===group.start){group.before+=e.before;merge=true;}
-   }
-   if(merge){group.selectionAfter=e.selectionAfter;group.time=time;}else{group={...e,type,time};undo.push(group);}
+   const e=entry(before,after,a,b),kind=docEditKind(type,/\s/u.test(e.after));
+   const merge=group&&same(group.selectionAfter,e.selectionBefore)&&joinDocEdits(kind,group.kind,time-group.time,
+    e.start,e.before.length,e.after.length,group.start,group.before.length,group.after.length);
+   if(merge){
+    if(kind===1)group.after+=e.after;
+    else if(kind===2){group.before=e.before+group.before;group.start=e.start;}
+    else group.before+=e.before;
+    group.selectionAfter=e.selectionAfter;group.time=time;
+   }else{group={...e,kind,time};undo.push(group);}
+   undoBytes+=charge(e)-(merge?docPatchBytes(0):0);
    redo=[];current=after;trim();
   },
   step(backwards=true){
-   group=null;const from=backwards?undo:redo,to=backwards?redo:undo,e=from.pop();if(!e)return null;
-   try{current=replace(current,e,backwards);to.push(e);return {text:current,selection:backwards?e.selectionBefore:e.selectionAfter};}
-   catch{from.length=0;return null;}
+   group=null;if(backwards&&head===undo.length)return null;
+   const from=backwards?undo:redo,to=backwards?redo:undo,e=from.pop();if(!e)return null;
+   try{current=replace(current,e,backwards);to.push(e);undoBytes+=backwards?-charge(e):charge(e);return {text:current,selection:backwards?e.selectionBefore:e.selectionAfter};}
+   catch{from.length=0;if(backwards)head=undoBytes=0;return null;}
   },
-  get state(){return {text:current,undo:undo.length,redo:redo.length,characters:[...undo,...redo].reduce((n,e)=>n+e.before.length+e.after.length,0)};}
+  get state(){return {text:current,undo:undo.length-head,redo:redo.length,characters:[...undo.slice(head),...redo].reduce((n,e)=>n+e.before.length+e.after.length,0)};}
  };
 }
 return {history};
@@ -1422,13 +1442,13 @@ function he(e, t, n = {}) {
   function ye(e){return requireSplineWasm().hardwareSelection(8,e.standard,e.size,e.length,e);}
   function He(e){const n=hwCat().nuts;return Object.keys(n[e]||n.hex);}
   function Ue(e){const w=hwCat().washers;return Object.keys(w[e]||w.DIN125);}
-function Ze(e,t){
-  const r=requireSplineWasm().paramSolidCage(e,t||{},false);
+function Ze(e,t,applyOffset=false,resolve=false){
+  const r=requireSplineWasm().paramSolidCage(e,t||{},applyOffset,resolve);
   if(r.resolved)generatedCellPlans.set(r.data,r.resolved);
   return r.data;
 }
-  function et(e,t){
-    return requireSplineWasm().splinePrimitive(e,t,false);
+  function et(e,t,applyOffset=false){
+    return requireSplineWasm().splinePrimitive(e,t,applyOffset);
   }
   function tt(e, t, n, options = {}) {
     const r = requireSplineWasm().generateSplineCage('extrude', [e], {
@@ -1520,19 +1540,6 @@ function extrusionCage(profile,params,delta,ends=[]){
 }
 function planarExtrusion(profile,params){return requireSplineWasm().planarExtrusion(profile,params);}
   const zt = new Set(["cube", "cylinder", "tube", "sphere", "capsule", "nut", "washer", "bolt"]);
-  function qt(e, t) {
-    return {
-      ...t,
-      w: t["side 1"],
-      h: t["side 2"],
-      sizeX: t["size x"],
-      sizeY: t["size y"],
-    sizeZ: t["size z"], d1: t["outer diameter"], d2: t["inner diameter"],
-    cylinderHeight: t["cylinder height"], totalHeight: t["total height"],
-    startDiameter: t["start diameter"], endDiameter: t["end diameter"], boreDiameter: t["bore diameter"],
-    approximation: t["angle approximation"]
-    };
-  }
   function Et(type, params) {
     const kind = type === "nut" ? 6 : type === "washer" ? 7 : type === "bolt" ? 8 : 0;
     return kind ? requireSplineWasm().hardwareSelection(kind, params.type, params.size, params.length) : null;
@@ -1588,16 +1595,8 @@ setSegmentsAsSequence:function(e,t){const r=requireSplineWasm().splineSetSegment
   createSplinePlanarTools: p, createParametricCageData: Ze, nutSizeOptions: He,
   washerSizeOptions: Ue, normalizeScrewParams: ye, screwSizeOptions: be, screwLengthOptions: ve,
   buildSplineSurface: d, scalarBezier: At, merge: kt,
-  primitive: function(e, t) {
-    const n = qt(e, t);
-    const data = zt.has(e) ? Ze(e, n) : et(e, n);
-    const offset = e === "square" ? [n.w, n.h, 0] :
-      e === "cube" ? [n.sizeX ?? n.size, n.sizeY ?? n.size, n.sizeZ ?? n.size] :
-      e === "cylinder" || e === "tube" ? [0, n.height, 0] : null;
-    if (offset)
-      for (const p of Object.values(data.vertices))
-      for (let k = 0; k < 3; k++) p[k] += .5 * Math.max(0, +offset[k] || 0);
-    return data;
+  primitive(type, params, resolve = false) {
+    return zt.has(type) ? Ze(type, params, true, resolve) : et(type, params, true);
   },
   generate: function(e, t, n, axis=null) {
     if (!t[0]) throw Error("Choose a spline profile");
@@ -2489,7 +2488,7 @@ if (gen.direct) {
   result.resolved = result.resolved ? { ...result.resolved, generation: generated.token } : { generation: generated.token };
 }
 } else if (m.op === 'primitive') {
-const data = K.primitive(m.type, m.params), resolved = K.takeGeneratedCells(data);
+const data = K.primitive(m.type, m.params, m.resolve), resolved = K.takeGeneratedCells(data);
 result = resolved ? { data, resolved }: data;
 } else if (m.op === 'resolve') result = K.buildSplineSurface.resolve(m.data);
 else throw Error('Unknown spline operation');
@@ -17073,8 +17072,7 @@ function restore(value, heldAnimation = null) {
     selectedTags = new Set(s.selectedTags || []);
     if (parentWrites) window.frameEngine.publishParentWrites(parentWrites);
     if (s.materials)
-      materials.splice(0, materials.length,
-      ...(window.frameFiles?.restoreMaterials(s.materials) || s.materials).map(
+      setMaterialRows((window.frameFiles?.restoreMaterials(s.materials) || s.materials).map(
         m => ({
             ...m, map: textureImages.get(m.texture) || null,
             opacityMap: textureImages.get(m.opacityTexture) || null
@@ -19955,7 +19953,12 @@ function replaceMaterials(next,aliases=new Map()){
       if (old !== undefined) slot.materialUID = next[index(old)].uid;
     }
   }
-  activeMaterial=index(activeMaterial);materialAnchor=index(materialAnchor);selectedMaterials=new Set([...selectedMaterials].map(index));materials.splice(0,materials.length,...next);materialThumbnails.clear();
+  activeMaterial=index(activeMaterial);materialAnchor=index(materialAnchor);selectedMaterials=new Set([...selectedMaterials].map(index));setMaterialRows(next);materialThumbnails.clear();
+}
+// Keep the shared array identity without passing each row as a function argument.
+function setMaterialRows(rows){
+  materials.length=rows.length;
+  for(let i=0;i<rows.length;i++)materials[i]=rows[i];
 }
 function insertMaterialCopies(records, index = 1) {
   if (!records.length) return;
@@ -19963,9 +19966,7 @@ function insertMaterialCopies(records, index = 1) {
         ...m, uid: crypto.randomUUID().replaceAll('-', ''), name: 'mat' + (++materialSerial)
       }));
   commit(() => {
-      const next = [...materials];
-      next.splice(index, 0, ...copies);
-      replaceMaterials(next);
+      replaceMaterials(materials.slice(0,index).concat(copies,materials.slice(index)));
       activeMaterial = materialAnchor = index;
       selectedMaterials = new Set(copies.map((m, i) => index + i));
     }, false);
@@ -20036,7 +20037,7 @@ $('tabDelUnused').onclick = async() => {
     fileOperationError(error); }
 };
 
-function frameMaterialInLibrary(m,i){return m.uid!==frameDefaultMaterials[0].uid&&(i!==0||m.name!=='Default');}
+function frameMaterialInLibrary(m){return m.uid!==frameDefaultMaterials[0].uid;}
 let materialPreviewObserver;
 function paintMaterialCard(canvas){
   const m=materials[+canvas.parentElement.dataset.material];
@@ -20104,7 +20105,7 @@ function renderMaterials(){
   if(materialShelfFrame){FrameViewWindows.cancelFrame(materialShelfFrame);materialShelfFrame=0;}
   hideMaterialNameTip();
   materialPreviewObserver?.disconnect();
-  $('matList').innerHTML = materials.map((m, i) => !frameMaterialInLibrary(m, i) ?
+  $('matList').innerHTML = materials.map((m, i) => !frameMaterialInLibrary(m) ?
       '' : `<div class="mat-card${selectedMaterials.has(i) ? ' sel' : ''}" data-material="${i}" role="button" tabindex="0" aria-pressed="${selectedMaterials.has(
         i
       )}" aria-label="${escapeHTML(m.name)} material"><canvas width="53" height="53" aria-label="${escapeHTML(
@@ -20568,6 +20569,7 @@ function frameViewportAt(x, y, doc = FrameViewWindows.inputDocument) {
 const frameDefaultMaterials=materials.map(m=>({...m}));
 const frameMaterialCatalogKey=list=>frameValueKey(list.map(({map,opacityMap,...m})=>m));
 const frameDefaultMaterialKey=frameMaterialCatalogKey(materials);
+const frameMaterialCatalogChanged=()=>materials.length!==frameDefaultMaterials.length||frameMaterialCatalogKey(materials)!==frameDefaultMaterialKey;
 function frameMaterialImageError(url,img){if(textureImages.get(url)===img)textureImages.delete(url);}
 const frameImageDecodes=new WeakMap();
 function frameDecodeMaterialImage(url,img){
@@ -20640,7 +20642,7 @@ function frameMaterialState(){
     library: materials,
     owners,
     assets: [...used].map(id => frameMaterialAssets.get(id)),
-    dirty: used.size > 0 || owners.some(o => o.tags.length) || frameMaterialCatalogKey(materials) !== frameDefaultMaterialKey
+    dirty: used.size > 0 || owners.some(o => o.tags.length) || frameMaterialCatalogChanged()
   };
 }
 window.frameMaterialState=frameMaterialState;
@@ -20723,8 +20725,7 @@ function frameInstallMaterialState(data,prepared){
   const live=new Set([...installed.values()].map(a=>a.url));for(const a of prior)if(!live.has(a.url)&&!shelf.has(a.url)&&!pinned(a)){frameForgetImage(a);}
   frameMaterialAssets.clear();for(const [id,asset]of installed)frameMaterialAssets.set(id,asset);
   const list=data?.library?.length?data.library:frameDefaultMaterials;
-  materials.splice(0, materials.length,
-    ...list.map(m => {
+  setMaterialRows(list.map(m => {
         const copy = { ...m, map: null, opacityMap: null };
         for (const [field, slot, path] of [
             ['colorAsset', 'map', 'texture'],
@@ -21437,92 +21438,31 @@ async function instanceMaterialTexture(asset,slot,material=materials[activeMater
   const [field,ch]=frameTextureSlots[slot];if(material[field]===asset&&(!ch||channel===null||material[ch]===channel)&&!packed)return;
   return loadMaterialTexture(source.url,slot,material,channel??(ch?material[ch]??frameMaterialDefaults[ch]:null),packed,true,target);
 }
+function frameEditTexture(m,slot,asset=null,url=null,img=null,channel=null,packed=false,instance=false){
+  const opacity=m.opacityAsset,load=asset&&!instance;
+  FrameWasmCore.materialTexture(m,frameMapFields,frameMaterialKeys,frameMaterialDefaults,frameTextureSlots[slot][0],asset,channel,
+    (packed?1:0)|(packed&&frameMaterialUV(m)?2:0)|(load?4:0)|(load&&slot==='map'&&frameHasAlpha(img)?8:0));
+  if(slot==='map'){m.texture=url;m.map=img;}
+  if(slot==='opacityMap'||m.opacityAsset!==opacity){
+    m.opacityTexture=m.opacityAsset?url:null;
+    m.opacityMap=m.opacityAsset?img:null;
+  }
+}
 async function loadMaterialTexture(url,slot='map',material=materials[activeMaterial],channel=null,packed=false,instance=false,target=frameMaterialEditTarget(material)){
   if(!frameTextureSlots[slot])throw Error('Unknown texture slot');if(slot==='aoAsset'&&!frameMaterialUV(material))throw Error('AO requires a UV tag');
   const img=frameMaterialImage(url);if(!img.complete||!img.naturalWidth)await frameDecodeMaterialImage(url,img);
   if(target&&(!nodes.includes(target.owner)||target.tag&&(!target.owner.tags.includes(target.tag)||materials[target.tag.material??0]!==material)))return;
   if (!materials.includes(material)) return;
   textureImages.set(url, img);
-  const asset = frameMaterialAsset(url), [field, ch] = frameTextureSlots[slot],
-    alpha = !instance && slot === 'map' && frameHasAlpha(img), previousColor = material.colorAsset,
-    previousNormal = material.normalAsset;
+  const asset = frameMaterialAsset(url);
   retainTextureCard(url,'Texture');
-  commit(() => {
-      const m = editableMaterial(material, target);
-      if ((slot === 'roughAsset' || slot === 'metalAsset') && m.metalRoughAsset) {
-        m.roughAsset ??= m.metalRoughAsset;
-        m.metalAsset ??= m.metalRoughAsset;
-        m.roughChannel ??= 1;
-        m.metalChannel ??= 2;
-        delete m.metalRoughAsset;
-      }
-      m[field] = asset;
-      if (ch) m[ch] = channel ?? (slot === 'opacityMap' ? 4 : 0);
-      if (slot === 'map') {
-        m.texture = url;
-        m.map = img;
-        if (!instance) {
-          m.alphaMode = 0;
-          if (alpha && (!m.opacityAsset || m.opacityAsset === previousColor)) {
-            m.opacityTexture = url;
-            m.opacityMap = img;
-            m.opacityAsset = asset;
-            m.opacityChannel = 3;
-          } else if (m.opacityAsset === previousColor) {
-            m.opacityTexture = null;
-            m.opacityMap = null;
-            delete m.opacityAsset;
-          }
-        }
-      }
-      if (slot === 'opacityMap') {
-        m.opacityTexture = url;
-        m.opacityMap = img;
-      }
-      if (slot === 'normalAsset' && !m.bump && (!instance || !previousNormal))
-        m.bump = 100;
-      if (packed) {
-        m.roughAsset = m.metalAsset = asset;
-        m.roughChannel = 1;
-        m.metalChannel = 2;
-        if (frameMaterialUV(m)) {
-          m.aoAsset = asset;
-          m.aoChannel = 0;
-        }
-        delete m.metalRoughAsset;
-      }
-    }, false);
+  commit(()=>frameEditTexture(editableMaterial(material,target),slot,asset,url,img,channel,packed,instance),false);
   frameTextureRefresh();
 }
 function removeMaterialTexture(slot, target = frameMaterialEditTarget(materials[activeMaterial])) {
   const material = materials[activeMaterial], previous = [{ ...material }],
-    [field] = frameTextureSlots[slot], before = undoStack.at(-1);
-  commit(() => {
-      const m = editableMaterial(material, target);
-      if ((slot === 'roughAsset' || slot === 'metalAsset') && m.metalRoughAsset) {
-        m.roughAsset ??= m.metalRoughAsset;
-        m.metalAsset ??= m.metalRoughAsset;
-        m.roughChannel ??= 1;
-        m.metalChannel ??= 2;
-        delete m.metalRoughAsset;
-      }
-      if (slot === 'opacityMap' && m.opacityAsset === m.colorAsset && m.opacityChannel === 3)
-        m.alphaMode = 1;
-      if (slot === 'map' && m.opacityAsset === m.colorAsset && m.opacityChannel === 3) {
-        delete m.opacityAsset;
-        m.opacityTexture = null;
-        m.opacityMap = null;
-      }
-      delete m[field];
-      if (slot === 'map') {
-        m.texture = null;
-        m.map = null;
-      }
-      if (slot === 'opacityMap') {
-        m.opacityTexture = null;
-        m.opacityMap = null;
-      }
-    }, false);
+    before = undoStack.at(-1);
+  commit(()=>frameEditTexture(editableMaterial(material,target),slot),false);
   const entry = undoStack.at(-1), cards = framePruneTextureCards(previous);
   if (entry && entry !== before) frameTextureRemovalHistory.set(entry, cards);
   frameTextureRefresh();
@@ -21592,27 +21532,16 @@ async function assignTexture(owner,url){
   if (nodes !== documentNodes || !nodes.includes(n)) return;
   retainTextureCard(url,'Texture');
   commit(() => {
-      let index = materials.findIndex(m => m.texture === url && (!m.opacityTexture ||
-            m.opacityTexture === url && m.opacityChannel === 3) && !frameMapFields.slice(2).some(k => m[k]) &&
-          !frameChannels.has('mat:' + m.uid) && Object.values(materialFields).every(
-          key => m[key] === (key === 'l' ? 100 : frameDefaultMaterials[0][key])
-        ));
+      const paint = { ...frameDefaultMaterials[0], ...frameMaterialDefaults, l:100,
+        ...Object.fromEntries(frameMapFields.map(k => [k, null])) };
+      frameEditTexture(paint,'map',frameMaterialAsset(url),url,img);
+      let index = materials.findIndex(m => m.texture === url && !frameChannels.has('mat:' + m.uid) &&
+        frameMapFields.every(k => (m[k]||null) === paint[k]) &&
+        frameMaterialKeys.every(k => (m[k]??frameMaterialDefaults[k]??0) === (paint[k]??0)));
       if (index < 0) {
-        materials.push({
-            ...frameDefaultMaterials[0],
-            ...frameMaterialDefaults,
-            l: 100,
-            ...Object.fromEntries(frameMapFields.map(k => [k, null])),
-            uid: crypto.randomUUID().replaceAll('-', ''),
-            name: 'mat' + (++materialSerial),
-            texture: url,
-            map: img,
-            alphaMode: 0,
-            opacityTexture: frameHasAlpha(img) ? url : null,
-            opacityMap: frameHasAlpha(img) ? img : null,
-            ...frameHasAlpha(img) ? { opacityAsset: frameMaterialAsset(url), opacityChannel: 3 }: {}
-          });
-        index = materials.length - 1;
+        paint.uid = FrameHash.newId();
+        paint.name = 'mat' + (++materialSerial);
+        index = materials.push(paint) - 1;
       }
       frameSetMaterialTag(n, index, uid || null, null, cellMeta);
       activeMaterial = materialAnchor = index;
@@ -23111,7 +23040,7 @@ const FrameFileSources=(()=>{
   selectedMaterials = new Set([...selectedMaterials].map(i => indices.get(prior[i]?.uid)).filter(
       i => i !== undefined
     ));
-  materials.splice(0, materials.length, ...keep);
+  setMaterialRows(keep);
   for (const m of prior)
     if (!indices.has(m.uid)) ownedMaterials.delete(m.uid);
   renderMaterials();
@@ -27824,7 +27753,8 @@ window.FrameSpline=(()=>{
           else if(generators.has(n.type))data=await generate(n,inputs,old,construction,profileKey);
           else if(n.type==='spline')data=(n.splineData??=K().createSplineData({angle:n.params['angle approximation']}));
           else{
-            const primRes=await call(construction?'cold:'+construction.group.id+':0':0,'primitive',{type:n.type,params:n.params});
+            const primRes=await call(construction?'cold:'+construction.group.id+':0':0,'primitive',{type:n.type,params:n.params,
+              resolve:n.enabled&&(!old||['bolt','nut','washer'].includes(n.type))});
             if(primRes?.data&&primRes?.resolved){data=primRes.data;resolvedCages.set(data,primRes.resolved);}else data=primRes;
           }
           if (node(n.id) !== n || !editingNow && n.type !== 'spline' && frameValueKey(shape(n)) !== token) {
@@ -36390,8 +36320,67 @@ const {FrameWasmCore,measureClearance}=(()=>{
     };
   }
   function createSplineWasmHelpers(td,te){
-    const PRIMITIVE_KINDS={square:1,circle:2,polyhedron:3,helix:4,gear:5,pulley:6,text:7};
-    const SOLID_KINDS={cube:1,cylinder:2,tube:3,sphere:4,capsule:5,nut:6,washer:7,bolt:8};
+    // generated createFramePrimitives
+    function createFramePrimitives(te, td, unpackSpr1, unpackSgo1) {
+        const profile = {square:1, circle:2, polyhedron:3, helix:4, gear:5, pulley:6, text:7};
+        const solid = {cube:1, cylinder:2, tube:3, sphere:4, capsule:5, nut:6, washer:7, bolt:8};
+        function angle(p) {
+            const raw = Number.isFinite(+p.approximation) ? +p.approximation :
+                Number.isFinite(+p['angle approximation']) ? +p['angle approximation'] :
+                Number.isFinite(+p.subdivs) ? 360 / Math.max(3, +p.subdivs) : 10;
+            return Math.max(1, Math.min(180, Math.round(raw)));
+        }
+        const number = v => Number.isFinite(+v) ? +v : 0;
+        // A single allocation holds the Float64 fields followed by the two UTF-8 strings.
+        function invoke(ex, take, values, label, size, run) {
+            const a = label ? te.encode(label) : null, b = size ? te.encode(size) : null;
+            const n = a?.byteLength || 0, m = b?.byteLength || 0, bytes = values.length * 8 + n + m;
+            const ptr = bytes <= 0xffffffff ? ex.frame_wasm_alloc(bytes || 1) >>> 0 : 0;
+            if (!ptr) throw Error('Frame WASM OOM');
+            try {
+                const t = ptr + values.length * 8, s = t + n, buffer = ex.memory.buffer;
+                if (values.length) new Float64Array(buffer, ptr, values.length).set(values);
+                if (n) new Uint8Array(buffer, t, n).set(a);
+                if (m) new Uint8Array(buffer, s, m).set(b);
+                return take(run(ptr, n ? t : 0, n, m ? s : 0, m));
+            } finally { ex.frame_wasm_free(ptr); }
+        }
+        return {
+            splinePrimitive(ex, take, type, params, offset) {
+                const kind = profile[type], p = params || {}, text = type === 'text';
+                if (!Number.isInteger(kind)) throw Error('Unsupported spline primitive type: ' + type);
+                const fields = [
+                    text ? p.textHeight ?? p['text height'] : p.w ?? p['side 1'], p.h ?? p['side 2'],
+                    p.diameter, p.faces, p.startDiameter ?? p['start diameter'], p.endDiameter ?? p['end diameter'],
+                    p.turns, p.pitch, p.teeth, p.module, p.boreDiameter ?? p['bore diameter']
+                ].map(number);
+                const label = text ? String(p.text ?? 'Text') : String(p.profile || 'GT2');
+                return unpackSpr1(invoke(ex, take, fields, label, '', (v, t, n) =>
+                    ex.frame_wasm_spline_primitive(kind, v, t, n, angle(p), +!!offset)));
+            },
+            hardwareAutoName(ex, take, type, params) {
+                const kind = solid[type], p = params || {};
+                if (!(kind >= 6)) return null;
+                return td.decode(invoke(ex, take, [], String(p.type ?? ''), String(p.size ?? ''), (_, t, n, s, m) =>
+                    ex.frame_wasm_hardware_auto_name(kind, t, n, s, m, Number(p.length) || 0)));
+            },
+            paramSolidCage(ex, take, type, params, offset, resolve) {
+                const kind = solid[type], p = params || {};
+                if (!Number.isInteger(kind)) throw Error('Unsupported parametric solid type: ' + type);
+                const fields = [
+                    p.sizeX ?? p['size x'] ?? p.size, p.sizeY ?? p['size y'] ?? p.size, p.sizeZ ?? p['size z'] ?? p.size,
+                    p.diameter, p.d1 ?? p['outer diameter'], p.d2 ?? p['inner diameter'],
+                    type === 'capsule' ? p.cylinderHeight ?? p['cylinder height'] ?? p.height : p.height,
+                    p.totalHeight ?? p['total height'], p.length, angle(p)
+                ].map(number);
+                const label = String((type === 'nut' ? p.kind : p.standard) || p.type || '');
+                const flags = (offset ? 1 : 0) | (resolve ? 2 : 0);
+                return unpackSgo1(invoke(ex, take, fields, label, String(p.size || ''), (v, t, n, s, m) =>
+                    ex.frame_wasm_param_solid_cage(kind, v, t, n, s, m, flags)));
+            }
+        };
+    }
+    // end createFramePrimitives
     // generated readFrameHardware
     function readFrameHardware(ex, mem) {
       const header = ex.frame_wasm_hardware_catalog_v1();
@@ -36923,6 +36912,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       if(rf&16)out.delta=[r64(),r64(),r64()];
       if(rf&32){const pc=r32(),pCopy=bytes.slice(ref.o,ref.o+pc*8);ref.o+=pc*8;out.parameters=new Float64Array(pCopy.buffer);}
       if(rf&64)out.profileToken=r32();
+      if(rf&128)out.resolved=unpackCgo1(bytes.subarray(ref.o),out.data,null);
       return out;
     }
     return {
@@ -36939,80 +36929,10 @@ const {FrameWasmCore,measureClearance}=(()=>{
         const get=i=>[row[i],row[i+1],row[i+2]];
         return [get(0),get(3),get(6),get(9),get(12),row[15]];
       },
-      splinePrimitive(ex,mem,err,alloc,takeBytes,type,params,applyOffset){
-        const kind=PRIMITIVE_KINDS[type];
-        if(!kind)throw Error('Unsupported spline primitive type: '+type);
-        const p=params||{};
-        const n=(k1,k2)=>{const v=k2!==undefined&&p[k1]===undefined?p[k2]:p[k1];const num=Number(v);return Number.isFinite(num)?num:0;};
-        const rawApprox=Number.isFinite(+p.approximation)?+p.approximation
-          :(p['angle approximation']!==undefined&&Number.isFinite(+p['angle approximation'])?+p['angle approximation']
-          :(Number.isFinite(+p.subdivs)?360/Math.max(3,+p.subdivs):10));
-        const approx=Math.max(1,Math.min(180,Math.round(rawApprox)));
-        const isText=type==='text';
-        const arr=new Float64Array([
-          isText?(p.textHeight!==undefined||p['text height']!==undefined?n('textHeight','text height'):100):n('w','side 1'),
-          n('h','side 2'),n('diameter'),n('faces'),
-          n('startDiameter','start diameter'),n('endDiameter','end diameter'),
-          n('turns'),n('pitch'),n('teeth'),n('module'),n('boreDiameter','bore diameter')
-        ]);
-        const profBytes=te.encode(isText?String(p.text??'Text'):String(p.profile||'GT2'));
-        const pArr=alloc(arr),pProf=profBytes.length?alloc(profBytes):0;
-        let bytes;
-        try{
-          const h=ex.frame_wasm_spline_primitive(kind,pArr,pProf,profBytes.length,approx,applyOffset?1:0);
-          if(!h)throw Error(err());
-          bytes=takeBytes(h);
-        }finally{
-          if(pProf)ex.frame_wasm_free(pProf);
-          ex.frame_wasm_free(pArr);
-        }
-        return unpackSpr1(bytes);
-      },
+      ...createFramePrimitives(te,td,unpackSpr1,unpackSgo1),
       hardwareCatalogue(ex,mem){return hardwareView(ex,mem).catalogue;},
       hardwareSelection(ex,mem,kind,type,size,length,update){
         return hardwareView(ex,mem).select(kind,type,size,length,update);
-      },
-      hardwareAutoName(ex,mem,err,alloc,takeBytes,type,params={}){
-        const kind=SOLID_KINDS[type];
-        if(kind!==6&&kind!==7&&kind!==8)return null;
-        const p=params||{},typeBytes=te.encode(String(p.type??'')),sizeBytes=te.encode(String(p.size??''));
-        const pType=typeBytes.length?alloc(typeBytes):0,pSize=sizeBytes.length?alloc(sizeBytes):0;
-        try{
-          const h=ex.frame_wasm_hardware_auto_name(kind,pType,typeBytes.length,pSize,sizeBytes.length,Number(p.length)||0);
-          if(!h)throw Error(err());
-          return td.decode(takeBytes(h));
-        }finally{if(pSize)ex.frame_wasm_free(pSize);if(pType)ex.frame_wasm_free(pType);}
-      },
-      paramSolidCage(ex,mem,err,alloc,takeBytes,type,params,applyOffset){
-        const kind=SOLID_KINDS[type];
-        if(!kind)throw Error('Unsupported parametric solid type: '+type);
-        const p=params||{};
-        const num=(...keys)=>{for(const k of keys)if(p[k]!==undefined&&p[k]!==null){const v=Number(p[k]);if(Number.isFinite(v))return v;}return 0;};
-        const rawApprox=Number.isFinite(+p.approximation)?+p.approximation
-          :(p['angle approximation']!==undefined&&Number.isFinite(+p['angle approximation'])?+p['angle approximation']
-          :(Number.isFinite(+p.subdivs)?360/Math.max(3,+p.subdivs):10));
-        const approx=Math.max(1,Math.min(180,Math.round(rawApprox)));
-        const arr=new Float64Array([
-          num('sizeX','size x','size'),num('sizeY','size y','size'),num('sizeZ','size z','size'),
-          num('diameter'),num('d1','outer diameter'),num('d2','inner diameter'),
-          type==='capsule'?num('cylinderHeight','cylinder height','height'):num('height'),
-          num('totalHeight','total height'),num('length'),approx
-        ]);
-        const typeStr=type==='nut'?String(p.kind||p.type||''):String(p.standard||p.type||'');
-        const sizeStr=String(p.size||'');
-        const typeBytes=te.encode(typeStr),sizeBytes=te.encode(sizeStr);
-        const pArr=alloc(arr),pType=typeBytes.length?alloc(typeBytes):0,pSize=sizeBytes.length?alloc(sizeBytes):0;
-        let bytes;
-        try{
-          const h=ex.frame_wasm_param_solid_cage(kind,pArr,pType,typeBytes.length,pSize,sizeBytes.length,applyOffset?1:0);
-          if(!h)throw Error(err());
-          bytes=takeBytes(h);
-        }finally{
-          if(pSize)ex.frame_wasm_free(pSize);
-          if(pType)ex.frame_wasm_free(pType);
-          ex.frame_wasm_free(pArr);
-        }
-        return unpackSgo1(bytes);
       },
       resolveCage(ex,mem,err,alloc,takeBytes,data,previous){
         const cgr=packCgr1(data,previous),pIn=alloc(cgr);
@@ -37758,11 +37678,16 @@ const {FrameWasmCore,measureClearance}=(()=>{
           edges.set(new Float32Array(mem.buffer,pE+s*4,e-s),s);
         }finally{ex.frame_wasm_free(pE);ex.frame_wasm_free(pV);}
       },
-      splinePrimitive(type,params,applyOffset=false){wPrimitives++;return sp.splinePrimitive(ex,mem,err,alloc,takeBytes,type,params,applyOffset);},
-      paramSolidCage(type,params,applyOffset=false){wPrimitives++;return sp.paramSolidCage(ex,mem,err,alloc,takeBytes,type,params,applyOffset);},
+      splinePrimitive(type,params,applyOffset=false){wPrimitives++;return sp.splinePrimitive(ex,takeBytes,type,params,applyOffset);},
+      paramSolidCage(type,params,offset=false,resolve=false){
+        wPrimitives++;
+        const r=sp.paramSolidCage(ex,takeBytes,type,params,offset,resolve);
+        if(resolve&&r.resolved&&!r.resolved.diagnostics?.generatedFamily)wResolves++;
+        return r;
+      },
       hardwareCatalogue(){return sp.hardwareCatalogue(ex,mem);},
       hardwareSelection(kind,type,size,length,update){return sp.hardwareSelection(ex,mem,kind,type,size,length,update);},
-      hardwareAutoName(type,params){return sp.hardwareAutoName(ex,mem,err,alloc,takeBytes,type,params);},
+      hardwareAutoName(type,params){return sp.hardwareAutoName(ex,takeBytes,type,params);},
       resolveCage(data,previous=null){wResolves++;return sp.resolveCage(ex,mem,err,alloc,takeBytes,data,previous);},
       translatedRingCells(data){wResolves++;return sp.translatedRingCells(ex,mem,err,alloc,takeBytes,data);},
       cubicFit(p0,p3,ta,tb,samples,options){wOutlines++;return sp.cubicFit(ex,mem,err,alloc,takeBytes,p0,p3,ta,tb,samples,options);},
@@ -38172,6 +38097,16 @@ const {FrameWasmCore,measureClearance}=(()=>{
     finally{ex.frame_wasm_mesh_free(h);}
   }
   function requireReady(){if(!ex)throw Error('Frame WASM core not ready'+(loadError?': '+loadError:''));}
+  function patchBytes(){
+    const ram=globalThis.navigator?.deviceMemory*2**30;
+    if(!(ram>0))return 0;
+    const live=(globalThis.frameEngine?.allocatedBufferBytes?.()||0)+(globalThis.performance?.memory?.usedJSHeapSize||0);
+    return Math.max(1,ram-live); // 0 denotes an unavailable estimate.
+  }
+  function patchBinding(){
+    const limits=globalThis.frameEngine?.scene?.gpu?.device?.limits;
+    return limits?Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize):0;
+  }
   let documentLayout=null;
   function hashLayout(){
     if(documentLayout)return documentLayout;
@@ -40584,11 +40519,8 @@ const {FrameWasmCore,measureClearance}=(()=>{
       requireReady();
       return !!ex.frame_wasm_unite_admit_v1(resolution,dx,dy,dz,binding);
     },
-    organicPatchFits(n,cells=1,edges=4,vertices=4,uv=false,bytes,binding){
+    organicPatchFits(n,cells=1,edges=4,vertices=4,uv=false,bytes=patchBytes(),binding=patchBinding()){
       requireReady();
-      const limits=globalThis.frameEngine?.scene?.gpu?.device?.limits;
-      bytes??=typeof frameHistoryBudget==='undefined'?0:frameHistoryBudget.bytes;
-      binding??=limits?Math.min(limits.maxBufferSize,limits.maxStorageBufferBindingSize):0;
       return !!ex.frame_wasm_fast_patch_admit_v1(n,cells,edges,vertices,+uv,bytes,binding);
     },
     compileFastPatchTopology(data,resolvedCells,optsOrN=0,patchUVArg=null){
@@ -40603,7 +40535,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const packed=api.packFastPatchInput(data,fills,{mode,subdiv,lodScale,patchUV,ringEdges:opts.ringEdges??null,cacheParameters:!!opts.cacheParameters,captureSubdivKey:!!opts.captureSubdivKey,reuse:opts.reuse||null});
       const pIn=allocCopy(packed.bytes);let h=0;
       try{
-        h=ex.frame_wasm_fast_patch_compile(pIn,packed.bytes.byteLength);
+        h=ex.frame_wasm_fast_patch_compile(pIn,packed.bytes.byteLength,opts.bytes??patchBytes(),opts.binding??patchBinding());
         if(!h)throw Error(lastErr());
         const hp=ex.frame_wasm_fast_patch_plan_header(h);if(!hp)throw Error('Invalid WASM FastPatch plan header');
         const d=new DataView(mem.buffer);let o=hp;
@@ -40717,6 +40649,27 @@ const {FrameWasmCore,measureClearance}=(()=>{
         const flags=ex.frame_wasm_material_profiles(p,n,+path);
         if(flags<0)throw Error('Invalid GPU material parameters');
         write(new Float32Array(mem.buffer,p,(n+1)*stride/4),flags);
+      }finally{ex.frame_wasm_free(p);}
+    },
+    materialTexture(m,fields,keys,defaults,field,asset=null,channel=null,flags=0){
+      requireReady();
+      const p=ex.frame_wasm_alloc(52)>>>0;
+      if(!p)throw Error('Frame WASM OOM');
+      try{
+        const row=new Uint32Array(mem.buffer,p,13),refs=fields.map(k=>m[k]);
+        refs.push(asset);
+        for(let i=0;i<8;i++)row[i]=refs[i]?refs.indexOf(refs[i]):-1;
+        for(let i=8;i<13;i++)row[i]=m[keys[i]]??defaults[keys[i]];
+        const init=ex.frame_wasm_material_texture(p,fields.indexOf(field),asset?refs.indexOf(asset):-1,
+          channel??-1,flags|(m.bump?16:0));
+        if(init<0)throw Error('Invalid texture slot or channel');
+        const out=new Uint32Array(mem.buffer,p,13);
+        for(let i=0;i<8;i++){
+          const id=refs[out[i]];
+          if(id)m[fields[i]]=id;else if(refs[i])delete m[fields[i]];
+        }
+        for(let i=8;i<13;i++)if(out[i] !== (m[keys[i]]??defaults[keys[i]]))m[keys[i]]=out[i];
+        if(init)m.bump=100;
       }finally{ex.frame_wasm_free(p);}
     },
     materialAliases(materials,order,keys,defaults,bindings){
@@ -40847,13 +40800,18 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const raw=takeBytes(ex.frame_wasm_plant_bark_pixels()),plane=192*192*4;
       return {color:raw.slice(0,plane),normal:raw.slice(plane,plane*2)};
     },
-    splinePrimitive(type,params,applyOffset=false){requireReady();stats.splinePrimitives++;return spHelpers.splinePrimitive(ex,mem,lastErr,allocCopy,takeBytes,type,params,applyOffset);},
+    splinePrimitive(type,params,applyOffset=false){requireReady();stats.splinePrimitives++;return spHelpers.splinePrimitive(ex,takeBytes,type,params,applyOffset);},
     splineFontControlBytes(){requireReady();return takeBytes(ex.frame_wasm_spline_font_control_bytes());},
     hardwareCatalogue(){requireReady();return spHelpers.hardwareCatalogue(ex,mem);},
     hardwareSelection(kind,type,size,length,update){requireReady();return spHelpers.hardwareSelection(ex,mem,kind,type,size,length,update);},
-    hardwareAutoName(type,params){requireReady();return spHelpers.hardwareAutoName(ex,mem,lastErr,allocCopy,takeBytes,type,params);},
+    hardwareAutoName(type,params){requireReady();return spHelpers.hardwareAutoName(ex,takeBytes,type,params);},
     affineTransform(positions,matrix,doubles=true,destination=null,destinationOffset=0){requireReady();mainAffine??=createWasmAffineTransform({ex,mem,err:lastErr});return mainAffine(positions,matrix,doubles,destination,destinationOffset);},
-    paramSolidCage(type,params,applyOffset=false){requireReady();stats.splinePrimitives++;return spHelpers.paramSolidCage(ex,mem,lastErr,allocCopy,takeBytes,type,params,applyOffset);},
+    paramSolidCage(type,params,offset=false,resolve=false){
+      requireReady();stats.splinePrimitives++;
+      const r=spHelpers.paramSolidCage(ex,takeBytes,type,params,offset,resolve);
+      if(resolve&&r.resolved&&!r.resolved.diagnostics?.generatedFamily)stats.cageResolves++;
+      return r;
+    },
     resolveCage(data,previous=null){requireReady();stats.cageResolves++;return spHelpers.resolveCage(ex,mem,lastErr,allocCopy,takeBytes,data,previous);},
     translatedRingCells(data){requireReady();stats.cageResolves++;return spHelpers.translatedRingCells(ex,mem,lastErr,allocCopy,takeBytes,data);},
     normalMapPresets(){requireReady();return readFramePresets(mem.buffer,ex.frame_wasm_normal_map_presets_v1());},
@@ -53466,11 +53424,14 @@ plainSurfaceWire: plain
       ];
       const aligned = old && old.device === r.device && old.system === r.navigationPipelines &&
         old.scene === scene && old.originRev === floatingOriginRebases && old.rows.length === list.length;
-      if (aligned && old.lodRevision === undefined &&
+      if (aligned && old.topology === scene.topologyRevision && old.lodRevision === undefined &&
           list.every((m, i) => stamp(m).every((value, k) => old.rows[i][k] === value)))
         return plan.atlas = old;
-      const retained = aligned && old.lodRevision === navigationRevision &&
-        list.every((m, i) => m === old.rows[i][0]);
+      // A replacement can recreate just the occurrences of the edited source.
+      // Revalidate every slot and redraw all IDs in authored order.
+      const retained = aligned && (old.replacing === plan ||
+        (old.lodRevision === undefined ? old.topology !== scene.topologyRevision :
+          old.lodRevision === navigationRevision && list.every((m, i) => m === old.rows[i][0])));
       const stride=76,resources=new Map(),packed=new Map(),limit=Math.min(96*1024*1024,r.device.limits.maxStorageBufferBindingSize);
       let bytes=0,faces=0;
       for(const m of list){
@@ -53480,7 +53441,7 @@ plainSurfaceWire: plain
         const extra=requests.reduce((n,[b,size])=>n+(resources.has(b)?0:size),0);
         if(bytes+extra>limit||(faces+m.triangleCount)*4>limit)continue;
         const prior=retained&&old.stamps.get(m);
-        const changed=prior&&(prior[7]!==m.version||prior[5]!==m.wireDisplayVersion);
+        const changed=retained&&(!prior||prior[7]!==m.version||prior[5]!==m.wireDisplayVersion);
         for(const [b,size]of requests){
           let slot=resources.get(b);
           if(!slot){resources.set(b,slot={buffer:b,offset:bytes/4,size,capacity:size});bytes+=size;}
@@ -53489,7 +53450,7 @@ plainSurfaceWire: plain
         packed.set(m,{first:faces,count:m.triangleCount,id:packed.size,surface:!m.materialBindings.grouped&&!m.materialBindings.uv});faces+=m.triangleCount;
       }
       if(packed.size<256){retireNavigationAtlas(r);return null;}
-      // Reuse the last allocation only across a camera tier change. Smaller tiers
+      // Replacement meshes and smaller tiers
       // keep each slot's capacity so returning to a larger tier needs no repack.
       const slots=[...resources.values()],reuse=retained&&old.slots.length===slots.length&&
         old.draws.size>=packed.size*stride*4&&old.owners.size>=faces*4&&
@@ -53504,7 +53465,15 @@ plainSurfaceWire: plain
         const heap=reuse?old.heap:make('navigation geometry',bytes),
           draws=reuse?old.draws:make('navigation frames',packed.size*stride*4),
           owners=reuse?old.owners:make('navigation face owners',faces*4);
-        const table=new Uint32Array(packed.size*stride),mapping=new Uint32Array(faces),encoder=r.device.createCommandEncoder();
+        // A shorter replacement leaves an unused tail. Its next neighbour keeps
+        // the same first triangle. issueDenseNavigation splits draws at gaps.
+        let previous=reuse&&(old.replacing===plan||old.lodRevision===undefined)&&packed.size===old.packed.size&&old.packed.values();
+        if(previous)for(const row of packed.values()){
+          const before=previous.next().value;
+          if(row.count>(before.capacity??before.count)){previous=null;break;}
+        }
+        if(previous)previous=old.packed.values();
+        const table=new Uint32Array(packed.size*stride),mapping=previous?null:new Uint32Array(faces),encoder=r.device.createCommandEncoder();
         for(let i=0;i<slots.length;i++){
           const slot=slots[i],prev=reuse&&old.slots[i];
           if(prev){
@@ -53513,17 +53482,23 @@ plainSurfaceWire: plain
           }
           if(slot.size)encoder.copyBufferToBuffer(slot.buffer,0,heap,slot.offset*4,slot.size);
         }
-        for(const [m,row]of packed){const at=row.id*stride,wire=m.splineWireEdges;table.set(m.frameWords,at);table.set(m.mappingWords,at+32);
+        for(const [m,row]of packed){
+          if(previous){
+            const before=previous.next().value;
+            row.first=before.first;row.capacity=before.capacity??before.count;
+          }else mapping.fill(row.id,row.first,row.first+row.count);
+          const at=row.id*stride,wire=m.splineWireEdges;table.set(m.frameWords,at);table.set(m.mappingWords,at+32);
           row.mask=resources.get(wire)?.offset||0;table.set([resources.get(m.positions).offset,resources.get(m.normals).offset,resources.get(m.renderIndices).offset,row.mask,
             row.first,m.faceBase+1,m.materialBindings.base,Number(!!m.posed)|(wire?2:0),resources.get(m.lines)?.offset||0,m.edgeCounts[0],m.triangleCount,0],at+64);
-          mapping.fill(row.id,row.first,row.first+row.count);
         }
-        r.device.queue.writeBuffer(draws,0,table);r.device.queue.writeBuffer(owners,0,mapping);r.device.queue.submit([encoder.finish()]);
+        r.device.queue.writeBuffer(draws,0,table);
+        if(mapping)r.device.queue.writeBuffer(owners,0,mapping);
+        r.device.queue.submit([encoder.finish()]);
         const system=r.navigationPipelines,group=reuse?old.group:r.device.createBindGroup({layout:system.packed,entries:[heap,draws,owners].map((buffer,binding)=>({binding,resource:{buffer}}))});
         const rows = list.map(stamp), stamps = new Map(rows.map(row => [row[0], row]));
         const atlas = r.navigationAtlas = {
           scene, originRev: floatingOriginRebases, system, packed, rows, stamps, buffers, group, heap,
-          draws, owners, faces, slots, device: r.device
+          draws, owners, faces, slots, device: r.device, topology: scene.topologyRevision
         };
         return plan.atlas = atlas;
       }catch(error){for(const b of buffers)releaseGPU(b);throw error;}
@@ -63925,23 +63900,78 @@ fn occupied(p:vec2i,channel:u32)->bool{
       runImport(file.name, () => file.arrayBuffer());
     });
 
-    async function parseInWorker(wasmKind,buffer,extra=null){
-      if (typeof wasmKind !== 'string' || !wasmKind) throw Error('Unsupported parser kind');
+    async function parseFileWorker({data}){
+      try{
+        const {kind,extra}=data,rt=createWorkerWasmRuntime(data.module);
+        if(!rt)throw Error('WASM_UNAVAILABLE');
+        const {ex,mem}=rt,n=data.buffer.byteLength,p=n?rt.alloc(new Uint8Array(data.buffer)):0;
+        data.buffer=null;
+        let pn=0,request=0,mesh=0;
+        try{
+          let h;
+          if(kind==='dxf')h=ex.frame_wasm_parse_dxf(p,n);
+          else if(kind==='3mf')h=ex.frame_wasm_decode_3mf(p,n);
+          else if(kind==='step')h=ex.frame_wasm_parse_step(p,n);
+          else if(kind==='svg'){
+            const name=rt.te.encode(String(extra??'scene.svg'));
+            pn=name.length?rt.alloc(name):0;
+            h=ex.frame_wasm_decode_svg(p,n,pn,name.length);
+          }else if(kind==='gltf'){
+            request=ex.frame_wasm_prepare_gltf(p,n);
+            if(!request)throw Error(rt.err());
+            const length=ex.frame_wasm_bytes_len(request);
+            let extLen=0;
+            if(length){
+              const ptr=ex.frame_wasm_bytes_ptr(request),view=new DataView(mem.buffer,ptr,length),uris=[];
+              const text=new TextDecoder('utf-8',{ignoreBOM:true});
+              for(let i=0;i<length;){
+                const size=view.getUint32(i,true);i+=4;
+                uris.push(text.decode(new Uint8Array(mem.buffer,ptr+i,size)));i+=size;
+              }
+              const packet=await new Promise(resolve=>{self.onmessage=e=>resolve(e.data);postMessage({uris});});
+              extLen=packet.byteLength;pn=rt.alloc(new Uint8Array(packet));
+            }
+            h=ex.frame_wasm_finish_gltf(request,pn,extLen,extra?.units??1000,extra?.allowSkeletonOnly?1:0);
+          }else{
+            const parse=kind==='ply'?ex.frame_wasm_parse_ply:kind==='vtk'?ex.frame_wasm_parse_vtk:kind==='stl'?ex.frame_wasm_parse_stl:ex.frame_wasm_parse_obj;
+            mesh=parse(p,n);
+            if(!mesh)throw Error(rt.err());
+            const result=readFrameParsedMesh(mem.buffer,ex.frame_wasm_parsed_mesh_header(mesh),kind);
+            const transfers=[result.vertices.buffer,result.indices.buffer];
+            if(result.uv)transfers.push(result.uv.buffer);
+            postMessage({result,wasmUsed:true},transfers);return;
+          }
+          const rawBytes=rt.takeBytes(h);
+          postMessage({rawBytes,wasmUsed:true},[rawBytes.buffer]);
+        }finally{
+          if(mesh)ex.frame_wasm_parsed_mesh_free(mesh);
+          if(request)ex.frame_wasm_bytes_free(request);
+          if(pn)ex.frame_wasm_free(pn);
+          if(p)ex.frame_wasm_free(p);
+        }
+      }catch(error){postMessage({error:error.message});}
+    }
+    async function parseInWorker(wasmKind,buffer,extra=null,resources=null){
+      if(typeof wasmKind!=='string'||!wasmKind)throw Error('Unsupported parser kind');
       if(!FrameWasmCore.isReady())await FrameWasmCore.ready;
       const wasmMod=FrameWasmCore.compiledModule();
       if(!wasmMod)throw Error('Frame WASM core unavailable for '+wasmKind.toUpperCase());
       const url=parseInWorker._wasmUrl??=URL.createObjectURL(new Blob([
-        FrameWasmCore.workerRuntimeSource('mesh'),
-        ';onmessage=e=>{try{const {buffer:buf,module:mod,kind,extra}=e.data;const rt=createWorkerWasmRuntime(mod);if(!rt)throw Error("WASM_UNAVAILABLE");const u8=new Uint8Array(buf),p=u8.byteLength?rt.alloc(u8):0;let h=0,pn=0;try{if(kind==="dxf"||kind==="3mf"||kind==="svg"||kind==="step"||kind==="gltf"){if(kind==="dxf")h=rt.ex.frame_wasm_parse_dxf(p,u8.byteLength>>>0);else if(kind==="3mf")h=rt.ex.frame_wasm_decode_3mf(p,u8.byteLength>>>0);else if(kind==="step")h=rt.ex.frame_wasm_parse_step(p,u8.byteLength>>>0);else if(kind==="gltf"){const eu=extra?.extBuf?new Uint8Array(extra.extBuf):null;pn=eu&&eu.byteLength?rt.alloc(eu):0;h=rt.ex.frame_wasm_decode_gltf(p,u8.byteLength>>>0,pn,eu?(eu.byteLength>>>0):0,extra?.units??1000,extra?.allowSkeletonOnly?1:0);}else{const nb=rt.te.encode(String(extra??"scene.svg"));pn=nb.byteLength?rt.alloc(nb):0;h=rt.ex.frame_wasm_decode_svg(p,u8.byteLength>>>0,pn,nb.byteLength>>>0);}if(!h)throw Error(rt.err());const len=rt.ex.frame_wasm_bytes_len(h),ptr=rt.ex.frame_wasm_bytes_ptr(h);const rawBytes=ptr&&len?new Uint8Array(rt.mem.buffer,ptr,len).slice():new Uint8Array(0);rt.ex.frame_wasm_bytes_free(h);h=0;postMessage({rawBytes,wasmUsed:true},[rawBytes.buffer]);}else{if(kind==="ply")h=rt.ex.frame_wasm_parse_ply(p,u8.byteLength>>>0);else if(kind==="vtk")h=rt.ex.frame_wasm_parse_vtk(p,u8.byteLength>>>0);else if(kind==="stl")h=rt.ex.frame_wasm_parse_stl(p,u8.byteLength>>>0);else h=rt.ex.frame_wasm_parse_obj(p,u8.byteLength>>>0);if(!h)throw Error(rt.err());const res=readFrameParsedMesh(rt.mem.buffer,rt.ex.frame_wasm_parsed_mesh_header(h),kind),tr=[res.vertices.buffer,res.indices.buffer];if(res.uv)tr.push(res.uv.buffer);postMessage({result:res,wasmUsed:true},tr);}}finally{if(h){if(kind==="dxf"||kind==="3mf"||kind==="svg"||kind==="step"||kind==="gltf")rt.ex.frame_wasm_bytes_free(h);else rt.ex.frame_wasm_parsed_mesh_free(h);}if(pn)rt.ex.frame_wasm_free(pn);if(p)rt.ex.frame_wasm_free(p);}}catch(error){postMessage({error:error.message});}};'
+        FrameWasmCore.workerRuntimeSource('mesh'),';onmessage=',parseFileWorker.toString()
       ],{type:'text/javascript'}));
       const worker=new Worker(url);
       try{
-        const transfers=[buffer];
-        if(extra?.extBuf)transfers.push(extra.extBuf);
         const msg=await new Promise((resolve,reject)=>{
-          worker.onmessage=e=>e.data.error?reject(Error(e.data.error)):resolve(e.data);
+          worker.onmessage=async({data})=>{
+            if(data.error)return reject(Error(data.error));
+            if(!data.uris)return resolve(data);
+            try{
+              const packet=await resources(data.uris);
+              worker.postMessage(packet,[packet]);
+            }catch(error){reject(error);}
+          };
           worker.onerror=e=>reject(Error(e.message));
-          worker.postMessage({buffer,module:wasmMod,kind:wasmKind,extra},transfers);
+          worker.postMessage({buffer,module:wasmMod,kind:wasmKind,extra},[buffer]);
         });
         if(msg.wasmUsed)FrameWasmCore.recordWorkerStat('parse');
         if(wasmKind==='dxf')return FrameWasmCore.unpackDxfo(msg.rawBytes);
@@ -68769,7 +68799,6 @@ state.pending = false; }
 
     // Native glTF 2.0 decoder: best-effort transient CPU import data, canonical meshes/UV/masks use the existing owners.
     async function decodeGLTF(file,{files=[],baseURL=null,units=1000,readResource=null,allowSkeletonOnly=false}={}){
-      const buf=await file.arrayBuffer(),bytes=new Uint8Array(buf),view=new DataView(buf);
       const readURI=async uri=>{
         if(typeof uri!=='string')throw Error('Missing glTF resource URI');
         if(readResource)return readResource(uri);
@@ -68780,28 +68809,13 @@ state.pending = false; }
         const r=await fetch(u);if(!r.ok)throw new DOMException('glTF resource HTTP '+r.status+': '+path,r.status===404?'NotFoundError':'NetworkError');
         return new Uint8Array(await r.arrayBuffer());
       };
-      let extBuf=null;
-      try{
-        let jsonText=null;
-        if(bytes.length>=12&&view.getUint32(0,true)===0x46546c67){
-          const total=Math.min(bytes.length,view.getUint32(8,true));
-          for(let at=12;at+8<=total;){const n=view.getUint32(at,true),kind=view.getUint32(at+4,true);at+=8;if(at+n>bytes.length)break;if(kind===0x4e4f534a){const s=new TextDecoder().decode(bytes.subarray(at,at+n));if(s.includes('"uri"'))jsonText=s;break;}at+=n;}
-        }else jsonText=new TextDecoder().decode(bytes);
-        if(jsonText){
-          const doc=JSON.parse(jsonText.replace(/^\uFEFF/,'').replace(/\0+$/,''));
-          const uris=new Set();
-          for(const b of doc?.buffers||[])if(typeof b?.uri==='string'&&!b.uri.startsWith('data:'))uris.add(b.uri);
-          for(const im of doc?.images||[])if(typeof im?.uri==='string'&&!im.uri.startsWith('data:'))uris.add(im.uri);
-          if(uris.size){
-            const resources=await Promise.all([...uris].map(async uri=>{
-              try{return {uri,missing:false,bytes:await readURI(uri)};}
-              catch(e){if(e?.code==='SOURCE_FOLDER_REQUIRED'||e?.grant)throw e;return {uri,missing:true,bytes:null};}
-            }));
-            extBuf=FrameWasmCore.packGlte(resources).buffer;
-          }
-        }
-      }catch(e){if(e?.code==='SOURCE_FOLDER_REQUIRED'||e?.grant)throw e;}
-      const parsed=await parseInWorker('gltf',buf,{extBuf,units,allowSkeletonOnly:!!allowSkeletonOnly});
+      const parsed=await parseInWorker('gltf',await file.arrayBuffer(),{units,allowSkeletonOnly:!!allowSkeletonOnly},async uris=>{
+        const resources=await Promise.all(uris.map(async uri=>{
+          try{return {uri,bytes:await readURI(uri)};}
+          catch(e){if(e?.code==='SOURCE_FOLDER_REQUIRED'||e?.grant)throw e;return {uri,missing:true};}
+        }));
+        return FrameWasmCore.packGlte(resources).buffer;
+      });
       const hashes=parsed.objects.map(()=>FrameHash.newId());
       const objects=parsed.objects.map((o,i)=>({
         hash:hashes[i],name:o.name,parent:o.parentIndex>=0?hashes[o.parentIndex]:null,
@@ -70280,10 +70294,13 @@ state.pending = false; }
     function syncFastPatchLodScene(gpu,triChanged,rebuildReplicas,lodOnly=false){
       if(!gpu||!scene)return;
       // View LOD keeps the owners. Each bundle block rechecks bindings, indices and counts before replay.
+      const replacing = frameNavigation && gpu.navigationAtlas?.scene === scene && gpu.navigationAtlas.topology !== scene.topologyRevision;
       if(!lodOnly&&gpu.geometryBundles?.scene===scene)gpu.geometryBundles=null;
-      if(lodOnly&&gpu.navigationAtlas&&navigationScene?.ready&&navigationScene===frameNavigation&&
-        navigationScene.atlas===gpu.navigationAtlas)gpu.navigationAtlas.lodRevision=navigationRevision;
-      else retireNavigationAtlas(gpu);
+      if(replacing || (lodOnly&&gpu.navigationAtlas&&navigationScene?.ready&&navigationScene===frameNavigation&&
+          navigationScene.atlas===gpu.navigationAtlas)){
+        gpu.navigationAtlas.lodRevision=navigationRevision;
+        if(replacing)gpu.navigationAtlas.replacing=frameNavigation;
+      }else retireNavigationAtlas(gpu);
       if(navigationScene?.scene===scene)navigationScene.ready=false;
       retireOrderedReplicas(gpu);
       if(gpu.surfaceScene===scene){gpu.surfaceScene=null;gpu.surfaceKey=null;}
@@ -76958,25 +76975,26 @@ return splinePipelinePromise;
             activeMaterial = materials.indexOf(m);
             await instanceMaterialTexture(a.asset, slot, m, chIdx, a.packed, null);
           } else {
-            let bytes, libraryPath = null;
-            if (a.url) {
-              const u = new URL(a.url, location.href);
-              if (u.origin !== location.origin || !['http:', 'https:'].includes(u.protocol))
-                fail('INVALID_ARGUMENT', 'Only same-origin texture URLs are supported');
+            let bytes = null, libraryPath = null;
+            if (a.url !== undefined) {
+              if (!a.url) fail('INVALID_ARGUMENT', 'Empty texture URL');
+              const u = parseSameOriginURL(a.url, 'Only same-origin texture URLs are supported');
               const library = textureFiles.find(name => new URL('textures/' + name, location.href).href === u.href);
               if (library) libraryPath = 'textures/' + library;
-              const r = await fetch(u);
-              if (!r.ok) fail('IO_ERROR', 'Texture HTTP ' + r.status);
-              bytes = new Uint8Array(await r.arrayBuffer());
+              else {
+                const r = await fetchChecked(u,'Texture HTTP ');
+                bytes = new Uint8Array(await r.arrayBuffer());
+              }
             } else bytes = sceneBase64Bytes(a.base64);
-            if (bytes.length > 128 * 1024 * 1024)
-              fail('LIMIT', 'Image exceeds 128 MiB');
-            try {
-              (await createImageBitmap(new Blob([bytes]))).close();
-            } catch {
-              fail('INVALID_ARGUMENT', 'Invalid image'); }
             const url = libraryPath || URL.createObjectURL(new Blob([bytes]));
-            frameMaterialAsset(url, libraryPath ? null : bytes);
+            try {
+              const img = frameMaterialImage(url);
+              if (!img.complete || !img.naturalWidth) await frameDecodeMaterialImage(url, img);
+            } catch {
+              if (!libraryPath) URL.revokeObjectURL(url);
+              fail('INVALID_ARGUMENT', 'Invalid image');
+            }
+            frameMaterialAsset(url, bytes);
             activeMaterial = materials.indexOf(m);
             await loadMaterialTexture(url, slot, m, chIdx, a.packed, false, null);
           }
@@ -79420,7 +79438,7 @@ return splinePipelinePromise;
         if(!scene||!api.idle||!isIdle()||!FrameAuthorData.ready||nodes.length||sceneFileHandle||sceneFileName!=='scene.hash'||
           metaUndo.length||metaRedo.length||undoGPU||undoRAM.length||undoStack.length||redoStack.length||nativeClipboard||materialClipboard.length||
           playing||timelineFrame||timelineTotal!==120||timelineLoop||frameChannels.size||FrameAuthorData.root()||docs.get().text||
-          frameMaterialCatalogKey(materials)!==frameDefaultMaterialKey||documentationWindow?.open||FrameViewWindows.size||FrameSceneControl.inspect().open||
+          frameMaterialCatalogChanged()||documentationWindow?.open||FrameViewWindows.size||FrameSceneControl.inspect().open||
           numericSession||frameOpenPickerPending||FrameProjectFile.opening||['pending','selecting','running'].includes(frameFilePermissionRequest?.state))return;
         admit();
       });
@@ -79873,6 +79891,7 @@ return splinePipelinePromise;
       redoEdit: () => requestHistory(false),
       get gizmoState() {
         return publicGizmoState(lastGizmoState); },
+      allocatedBufferBytes,
       get gizmoStates() {
         return [...gizmoViewStates.values()].map(publicGizmoState);
       }, get scene() {

@@ -437,9 +437,10 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
     return false;
 }
 
-bool SceneStore::replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u32 newMaterialId) {
+bool SceneStore::replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u32 newMaterialId, u32* boundId) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32 || newMaterialId >= materials_.size()) return false;
+    if (boundId) *boundId = newMaterialId;
     const auto chips = collectEntityMaterialChips(id);
     if (chipIndex >= chips.size()) return false;
     const EntityMaterialChip chip = chips[chipIndex];
@@ -447,7 +448,7 @@ bool SceneStore::replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u3
 
     if (chip.tagIndex == kInvalidU32 && chip.representsBaseMat) {
         if (baseMat == newMaterialId) return true;
-        return setEntityMaterialWithUndo(std::span<const EntityId>(&id, 1u), newMaterialId);
+        return setEntityMaterialWithUndo(std::span<const EntityId>(&id, 1u), newMaterialId, boundId);
     }
     if (chip.tagIndex != kInvalidU32) {
         auto it = materialTags_.find(id.raw);
@@ -675,7 +676,9 @@ bool SceneStore::setPlantParamsAndNameWithUndo(EntityId id, const plants::PlantP
     return true;
 }
 
-bool SceneStore::setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 materialId) {
+bool SceneStore::setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 materialId, u32* boundId) {
+    if (materialId != kInvalidU32 && materialId >= materials_.size()) return false;
+    if (boundId) *boundId = materialId;
     HistoryEntry h{};
     h.label = "Assign Material";
     for (EntityId id : ids) {
@@ -687,7 +690,8 @@ bool SceneStore::setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 ma
         h.ops.push_back(std::move(op));
     }
     if (h.ops.empty()) return false;
-    commitMaterialBinding(std::move(h), materialId);
+    const u32 result = commitMaterialBinding(std::move(h), materialId);
+    if (boundId) *boundId = result;
     return true;
 }
 

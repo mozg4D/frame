@@ -663,7 +663,7 @@ u32 quadTwistMin(const FastPatchCageInput& cage, const std::vector<FastPatchLoop
         const f64 vx = b.x - c.x, vy = b.y - c.y, vz = b.z - c.z;
         const f64 nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
         const f64 l = vhypot(nx, ny, nz);
-        if (l > 1e-12) norms[normCount++] = {nx / l, ny / l, nz / l};
+        if (l > 0.0 && std::isfinite(l)) norms[normCount++] = {nx / l, ny / l, nz / l};
     }
     constexpr f64 kRadToDeg = 180.0 / 3.14159265358979323846;
     f64 maxAng = 0.0;
@@ -676,8 +676,8 @@ u32 quadTwistMin(const FastPatchCageInput& cage, const std::vector<FastPatchLoop
     }
     if (maxAng <= 1.0) return 1u;
     const f64 rawAng = cage.approxAngle != 0.0 ? cage.approxAngle : 10.0;
-    const f64 angDeg = std::max(1.0, std::min(90.0, rawAng));
-    return std::max(2u, std::min(16u, static_cast<u32>(std::ceil(maxAng / angDeg))));
+    const f64 angDeg = std::max(1.0, rawAng);
+    return std::max(2u, static_cast<u32>(std::ceil(maxAng / angDeg)));
 }
 
 bool closedOrient(const FastPatchCageInput& cage, std::vector<u8>& outFlips) {
@@ -2616,9 +2616,8 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     const u32 rawSubdiv = angular || options.subdiv ? options.subdiv : 6u;
     const f64 lodScale = options.lodScale > 0.0 ? options.lodScale : 1.0;
     const u32 effOrgSubdiv = angular ? 0u : patch_lod::organic(rawSubdiv, lodScale);
+    const auto limits = options.available.host ? options.available : patch_lod::resources();
     if (!angular) {
-        auto limits = patch_lod::resources();
-        if (options.availableHeap) limits.host = options.availableHeap;
         // A five-sided cell uses five half-width grids.
         const size_t pentagons = std::count_if(cage.fills.begin(), cage.fills.end(),
             [](const auto& fill) { return fill.loops[0].size() == 5; });
@@ -2702,6 +2701,19 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         boundaryVertCount += n - 1;
     }
 
+    const u64 totalCageSubEdges64 = u64(boundaryVertCount) - Vcage + Ecage;
+    if (totalCageSubEdges64 > std::min<u64>(UINT32_MAX / 3, SIZE_MAX / 32)) {
+        if (outError) *outError = "FastPatch cage edge index overflow";
+        return false;
+    }
+    const size_t totalCageSubEdges = static_cast<size_t>(totalCageSubEdges64);
+    const auto planFits = [&](u64 corners, u64 aliases) {
+        if (patch_lod::planFits(corners, aliases, totalCageSubEdges, Fcage, Ecage, Vcage,
+                                options.hasPatchUv, limits, options.computeWirePack)) return true;
+        if (outError) *outError = "FastPatch exceeds index or memory capacity";
+        return false;
+    };
+    if (!planFits(0, 0)) return false;
     const u32 knotCount = static_cast<u32>(parameters.size());
     std::vector<u32> knotTBits(knotCount, 0u);
     std::vector<u32> knotEdge(knotCount, 0u);
@@ -2769,12 +2781,6 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         return edgeVertOffset[eid] + (idx - 1u);
     };
 
-    const u64 totalCageSubEdges64 = u64(boundaryVertCount) - Vcage + Ecage;
-    if (totalCageSubEdges64 > std::min<u64>(UINT32_MAX / 3, SIZE_MAX / 32)) {
-        if (outError) *outError = "FastPatch cage edge index overflow";
-        return false;
-    }
-    const size_t totalCageSubEdges = static_cast<size_t>(totalCageSubEdges64);
     FlatMapU64ToU64<false> cageSubEdgeSet(totalCageSubEdges);
     std::vector<u32> cageEdgePairs;
     std::vector<u32> cageEdgeRefs;
@@ -2993,6 +2999,16 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
                matches(0, 2) && matches(1, 3);
     };
 
+    // A stitched disk with B rim vertices and I interior samples uses B + 2I - 2 triangles.
+    // Check the running plan before allocating an interior grid, including graded cells.
+    const auto gridFits = [&](u64 rim, u64 inside) {
+        if (inside > UINT32_MAX - nextVert) {
+            if (outError) *outError = "FastPatch interior vertex index overflow";
+            return false;
+        }
+        return planFits(indicesList.size() + 3 * (rim + 2 * inside - 2), aliasTasksList.size() / 4 + rim + inside);
+    };
+
     auto emitCurvedCell = [&](size_t fi, const FastPatchCellInput& fill, bool flip, const std::vector<CollapsedGroup>* groups) {
         const auto& rawLoop = fill.loops[0];
         std::vector<CollapsedGroup> localGroups;
@@ -3114,6 +3130,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
             };
             const u32 nu = std::max(interior(std::max(n0, n2)), twistMin);
             const u32 nv = std::max(interior(std::max(n1, n3)), twistMin);
+            if (angular && !gridFits(u64{n0} + n1 + n2 + n3, u64{nu - 1} * (nv - 1))) return false;
             const u32 cv0[4] = {sideVert(0, 0), sideVert(1, 0), sideVert(2, 0), sideVert(3, 0)};
             const bool regular = (nu > 1u && nv > 1u && !anyMerged && n0 == nu && n2 == nu && n1 == nv && n3 == nv);
             const bool followEdges = (angular && !anyMerged && nu > 1u && nv > 1u && std::max({n0, n1, n2, n3}) > 1u);
@@ -3349,6 +3366,15 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
             }
         } else if (sides == 3) {
             const u32 n0 = S[0].n, n1 = S[1].n, n2 = S[2].n;
+            const bool regular = !anyMerged && n0 == n1 && n1 == n2;
+            const u32 median = std::clamp(n0, std::min(n1, n2), std::max(n1, n2));
+            if (!regular && median * lodScale > UINT32_MAX) {
+                if (outError) *outError = "FastPatch triangle grid exceeds index capacity";
+                return false;
+            }
+            const u32 M = regular ? n0 : std::max(3u, jsRoundPosU32(median * lodScale));
+            const u64 inside = M > 2 ? u64{M - 1} * (M - 2) / 2 : 0;
+            if (angular && !gridFits(u64{n0} + n1 + n2, inside)) return false;
             auto uvT = [&](f64 w1, f64 w2) -> Vec2d {
                 if (!hasUV) return {};
                 return {
@@ -3356,9 +3382,8 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
                     (1 - w1 - w2) * cUV[0].y + w1 * cUV[1].y + w2 * cUV[2].y,
                 };
             };
-            if (!anyMerged && n0 == n1 && n1 == n2) {
+            if (regular) {
                 if (angular && n0 > 1u) cellDefsList[ci * 8 + 1] |= 2u;
-                const u32 M = n0;
                 const u32 m1 = M + 1u;
                 std::vector<u32> gv(static_cast<size_t>(m1) * m1, 0u);
                 std::vector<u32> ga(gv.size(), 0u);
@@ -3446,8 +3471,6 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
                     mkSide(1, 1, 2, [](f64 t) { return 1.0 - t; }, [](f64 t) { return t; }),
                     mkSide(2, 2, 0, [](f64) { return 0.0; }, [](f64 t) { return 1.0 - t; }),
                 };
-                const u32 median = n0 + n1 + n2 - std::min({n0, n1, n2}) - std::max({n0, n1, n2});
-                const u32 M = std::max(3u, jsRoundPosU32(static_cast<f64>(median) * lodScale));
                 const u32 stride = M + 1u;
                 std::vector<u32> gv(static_cast<size_t>(stride) * M, 0u);
                 std::vector<u32> ga(gv.size(), 0u);
@@ -3502,12 +3525,30 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
             auto uvPent = [&](f64 x, f64 y) -> Vec2d {
                 return hasUV ? pentMVC(x, y, cUV) : Vec2d{};
             };
-            const u32 vC = nextVert++;
-            const u32 aC = addAlias(ci, vC, 0.0, 0.0);
-            const Vec2d uvC = uvPent(0.0, 0.0);
             const bool uniform = !anyMerged &&
                                  ns[1] == ns[0] && ns[2] == ns[0] && ns[3] == ns[0] && ns[4] == ns[0] &&
                                  (!angular || ns[0] == 1u);
+            std::vector<std::array<u32, 5>> schedule;
+            u64 inside = 1; // common center
+            if (!uniform || ns[0] % 2u != 0u) {
+                std::array<u32, 5> ring = {ns[0], ns[1], ns[2], ns[3], ns[4]};
+                for (;;) {
+                    const auto [small, large] = std::minmax_element(ring.begin(), ring.end());
+                    const u32 hi = *large, lo = *small;
+                    if (hi <= 1) break;
+                    // The longest span decreases strictly, even when all five are equal.
+                    const u32 target = std::max(lo == hi ? 1u : lo, hi / 2 + hi % 2);
+                    for (u32& n : ring) {
+                        n = n >= target / 2 + target % 2 ? target : 2 * n;
+                        inside += n;
+                    }
+                    schedule.push_back(ring);
+                }
+            }
+            if (angular && !gridFits(u64{ns[0]} + ns[1] + ns[2] + ns[3] + ns[4], inside)) return false;
+            const u32 vC = nextVert++;
+            const u32 aC = addAlias(ci, vC, 0.0, 0.0);
+            const Vec2d uvC = uvPent(0.0, 0.0);
             if (uniform && ns[0] % 2u == 0u) {
                 const u32 subdiv = ns[0];
                 const u32 M = subdiv / 2u;
@@ -3618,29 +3659,6 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
                     ch.T.push_back(1.0);
                     if (hasUV) ch.U.push_back(cuv[nk]);
                 }
-                std::vector<std::array<u32, 5>> schedule;
-                std::array<u32, 5> cur = {ns[0], ns[1], ns[2], ns[3], ns[4]};
-                while (schedule.size() < 16) {
-                    const u32 hi = *std::max_element(cur.begin(), cur.end());
-                    const u32 lo = *std::min_element(cur.begin(), cur.end());
-                    if (hi <= 1u) break;
-                    const u32 mid = std::max(lo, (hi + 1u) / 2u);
-                    std::array<u32, 5> next{};
-                    bool same = true;
-                    bool allOne = true;
-                    for (size_t k = 0; k < 5; ++k) {
-                        const u32 c = cur[k];
-                        next[k] = (hi == lo) ? std::max(1u, (c + 1u) / 2u)
-                                : (c > mid)  ? std::max(mid, (c + 1u) / 2u)
-                                             : std::min(mid, c * 2u);
-                        if (next[k] != cur[k]) same = false;
-                        if (next[k] != 1u) allOne = false;
-                    }
-                    if (same) break;
-                    cur = next;
-                    schedule.push_back(cur);
-                    if (allOne) break;
-                }
                 const f64 R = static_cast<f64>(schedule.size() + 1);
                 for (size_t r = 1; r <= schedule.size(); ++r) {
                     const f64 sc = (R - static_cast<f64>(r)) / R;
@@ -3691,7 +3709,8 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         } else if (sides == 2) {
             const u32 n0 = S[0].n, n1 = S[1].n;
             const u32 nu = std::max({2u, n0, n1});
-            const u32 M = std::max(2u, std::min(16u, (nu + 1u) / 2u));
+            const u32 M = std::max(2u, nu / 2 + nu % 2);
+            if (angular && !gridFits(u64{n0} + n1, u64{nu - 1} * (M - 1))) return false;
             const u32 vStart = sideVert(0, 0);
             const u32 vEnd = sideVert(0, n0);
             const u32 aStart = addAlias(ci, vStart, 0.0, 0.5);
@@ -3821,6 +3840,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
         faceRanges[fi * 2 + 1] = static_cast<u32>(indicesList.size() / 3) - firstTri;
         cellRanges[fi * 2] = firstVert;
         cellRanges[fi * 2 + 1] = nextVert - firstVert;
+        return true;
     };
 
     struct DeferredCap {
@@ -3846,7 +3866,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
             }
             const size_t effSides = gPtr ? gPtr->size() : sides;
             if (effSides >= 2 && effSides <= 5) {
-                emitCurvedCell(fi, fill, flip, gPtr);
+                if (!emitCurvedCell(fi, fill, flip, gPtr)) return false;
                 continue;
             }
         }
@@ -3900,7 +3920,7 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
 
         if (built.indices.empty()) {
             if (tryCurvedFallback && fill.loops.size() == 1 && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5) {
-                emitCurvedCell(fi, fill, flip, nullptr);
+                if (!emitCurvedCell(fi, fill, flip, nullptr)) return false;
                 continue;
             }
             if (outError) *outError = "SurfaceBuilder: invalid or degenerate planar contour";

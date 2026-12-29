@@ -1586,6 +1586,33 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await history('redo');
     check('Redo restores the original unassigned color',closeVector(await sample(),base,0));
   });
+  add('materials/texture-slots','materials',async()=>{
+    const id=await mesh({vertices:[0,0,0,50,0,0,0,50,0],indices:[0,1,2]},'UV triangle');
+    const {uid:material}=await call('material.create',{name:'Slot checks'});
+    await call('material.assign',{id,material});
+    const texture=(slot,input)=>call('material.texture',{material,slot,...input});
+    const base64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMITKyvBwAD6QGxaW35NgAAAABJRU5ErkJggg==';
+    const first=await texture('roughness',{base64,packed:true}),asset=first.assets?.[4];
+    check('Packed map binds G/B but leaves AO empty without UV',first.material===material&&first.slot==='roughness'&&
+      first.assets?.length===8&&!!asset&&first.assets[5]===asset&&first.assets[7]===null,first);
+    await rejected('material.texture',{material,slot:'ao',asset});
+    await rejected('material.texture',{material,slot:'opacity',asset,base64});
+    await rejected('material.texture',{material,slot:'normal',asset,channel:'g'});
+    const opacity=await texture('opacity',{asset,channel:'luminance'});
+    check('Opacity accepts the public luminance selector',opacity.assets[1]===asset,opacity);
+    const color=await texture('baseColor',{base64});
+    check('Loading color preserves a separate mask',!!color.assets[0]&&color.assets[1]===asset,color);
+    const normal=await texture('normal',{asset});
+    check('First normal initializes strength',normal.assets[6]===asset&&(await inspect()).materials.find(m=>m.uid===material).bump===100);
+    await texture('normal',{remove:true});
+    check('Removing twice is harmless',(await texture('normal',{remove:true})).assets[6]===null);
+    await call('uv.set',{id,triangles:[0,0,1,0,0,1]});
+    const uv=await texture('roughness',{asset,packed:true});
+    check('Packed map binds AO to a UV-tagged owner',[4,5,7].every(i=>uv.assets[i]===asset),uv);
+    await roundtrip();
+    const saved=await texture('normal',{remove:true});
+    check('HASH retains all packed and independent bindings',saved.assets.every((v,i)=>v===uv.assets[i]),saved);
+  });
   add('materials/shared-instance','materials',async()=>{
     const source=await mesh(),make=async(name,h,rough=46)=>(await call('material.create',{name,params:{h,s:84,l:51,bump:35,rough}})).uid;
     const base=await make('Base',20),accent=await make('Accent',95),own=await make('Local',240);

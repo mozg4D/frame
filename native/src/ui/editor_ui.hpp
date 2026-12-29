@@ -222,6 +222,7 @@ enum class EditorHostEvent : u32 {
     ToggleUvProjectionMode,
     DropOpenFiles,
     DropMergeFiles,
+    AssignTextureToSelection,
 };
 
 enum class StandaloneToolKind : u8 {
@@ -505,6 +506,7 @@ public:
     SelectionArea selectionArea() const { return selectionArea_; }
     const std::unordered_set<u32>& selectedMaterials() const { return selectedMaterials_; }
     void          setSelectedMaterials(std::unordered_set<u32> s) { selectedMaterials_ = std::move(s); }
+    void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
     void          syncActiveMaterialToSelection(const SceneStore& scene);
     EntityId      uvViewerTarget() const { return uvViewerTarget_; }
     const std::array<Vec4f, 8>& lastMatTexSlotRectsPx() const { return lastMatTexSlotRects_; }
@@ -743,7 +745,6 @@ private:
     };
 
     void ensureTreeCache(SceneStore& scene, bool reveal = false);
-    void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
     void commitOneShotMaterialEdit(SceneStore& scene,
                                    const std::function<bool(MaterialRecord&)>& mutator,
                                    const char* undoLabel);

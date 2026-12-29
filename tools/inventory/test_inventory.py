@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -39,6 +39,16 @@ class InventoryTests(unittest.TestCase):
         sources[header] = sources[header].replace('value & 127', 'value & 126')
         with self.assertRaises(ValueError):
             require_value_wire(sources, symbols, symbols, unit)
+
+    def test_document_projection(self):
+        root = Path(__file__).resolve().parents[2]
+        header = 'native/src/scene/documentation.hpp'
+        sources = {k: (root / k).read_text(encoding='utf-8') for k in (header, 'index.html')}
+        args = sources, 'document history', 'scene/documentation.hpp', 'frame::doc::history'
+        self.assertEqual(len(require_projection(*args)), 64)
+        sources[header] = sources[header].replace('elapsed > 1000', 'elapsed > 1001')
+        with self.assertRaises(ValueError):
+            require_projection(*args)
 
     def test_receipt_selection(self):
         with patch('architecture.subprocess.check_output') as git:
@@ -238,6 +248,12 @@ class InventoryTests(unittest.TestCase):
         self.assertIn('edit.history', routes)
         self.assertIn('case Event::Undo', routes)
         self.assertTrue(any('keyPressed' in r for r in routes))
+
+    def test_named_worker_reference(self):
+        scan = scan_text("new Blob([prefix(),';onmessage=',parseWorker.toString()]);")
+        self.assertEqual(scan.embedded[0][2], ';onmessage=parseWorker')
+        scan.parse(*scan.embedded[0])
+        self.assertFalse(scan.recoveries)
 
     def test_workers_and_multiple_writes_on_one_line(self):
         scan = scan_text("new Blob(['onmessage=e=>{a.x=0;a.x=1;}']);")

@@ -874,8 +874,10 @@ public:
     bool setEnabledWithUndo(EntityId id, bool enabled);
     bool setVisibleBatchWithUndo(std::span<const std::pair<EntityId, bool>> changes);
     bool setEnabledBatchWithUndo(std::span<const std::pair<EntityId, bool>> changes);
-    bool setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 materialId);
-    bool replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u32 newMaterialId);
+    // Rejoining an identical appearance can remove the incoming slot.
+    bool setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 materialId, u32* boundId = nullptr);
+    bool replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u32 newMaterialId, u32* boundId = nullptr);
+    u32 assignColorTextureWithUndo(EntityId id, u32 asset, bool alpha);
     bool assignMaskedMaterialWithUndo(EntityId id,
                                       u32 materialId,
                                       std::span<const u32> faceIndices,
@@ -1286,7 +1288,8 @@ public:
 
     // Material & Texture Asset Library (WASM-clean authoring store)
     bool isDefaultMaterial(u32 materialId) const {
-        return materialId == 0u && !materials_.empty() && materials_[0].name == "Default";
+        return materialId == 0u && generatedDefaultMaterial_.isValid() && !materials_.empty() &&
+               materials_[0].uid == generatedDefaultMaterial_;
     }
     bool isMaterialReferencedLive(u32 matIdx, std::span<const CanonicalMesh> meshes = {}) const;
     void eraseMaterialAtAndRemap(u32 removeIdx, std::vector<CanonicalMesh>* meshesOverride = nullptr);
@@ -1316,11 +1319,13 @@ public:
                                        std::span<const std::pair<EntityId, u32>> beforeAssigns);
     u32  commitAutoSplitMaterialEdit(u32 tempMatId,
                                      u32 origMatId,
-                                     std::span<const std::pair<EntityId, u32>> beforeAssigns);
+                                     std::span<const std::pair<EntityId, u32>> beforeAssigns,
+                                     bool rejoin = true);
     u32  deduplicateMaterialIfIdenticalWithUndo(u32 matId);
     u32  pruneUnusedTextureAssets();
     bool renameMaterialWithUndo(u32 materialId, std::string newName);
-    bool setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx);
+    bool materialHasUv(u32 materialId, std::span<const CanonicalMesh> meshes = {}) const;
+    bool setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx, MaterialMapEdit edit = {});
     bool clearMaterialMapWithUndo(u32 materialId, u32 mapSlot);
     bool setMaterialMapChannelWithUndo(u32 materialId, u32 mapSlot, u8 channel);
     void updateMaterial(u32 materialId, const MaterialRecord& mat);

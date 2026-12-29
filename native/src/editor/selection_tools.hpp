@@ -48,7 +48,7 @@ public:
                           bool allowCycle = true);
 
     void reset() {
-        stack_.clear();
+        std::vector<StackEntry>{}.swap(stack_);
         stackIndex_ = 0;
         hasLastClick_ = false;
         lastSelection_.clear();

@@ -3,12 +3,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/heap.h>
 #endif
+
+namespace frame::io { struct GltfDocument; }
 
 namespace frame::wasm_abi {
 
@@ -287,6 +290,7 @@ static_assert(sizeof(WasmBooleanResultHeader) == 64);
 // Internal shared helpers between wasm_geometry_api.cpp, wasm_core_io_api.cpp, wasm_web_accel_api.cpp and wasm_boolean_api.cpp
 void setLastError(std::string msg);
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes);
+std::unique_ptr<io::GltfDocument>* gltfDocumentSlot(uint32_t handle);
 
 inline bool readableRange(const void* ptr, uint64_t count, size_t width, size_t alignment = 1u) {
     if (!ptr) return count == 0u;

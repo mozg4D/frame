@@ -268,6 +268,9 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
         if (matId == kInvalidU32 || matId >= scene.materials().size()) return;
         if (frozenMaterials_.contains(matId)) return;
         MaterialRecord material = scene.materials()[matId];
+        // A generated placeholder follows the destination's own Default.
+        // Authored materials always carry a UID, including imported slot zero.
+        if (scene.isDefaultMaterial(matId)) material.uid = {};
         for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
             u32 assetIndex = material.mapAssets[slot];
             if (assetIndex >= scene.textureAssets().size() && material.mapGuids[slot].isValid()) {
@@ -551,7 +554,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
                 mCopy.mapAssets[slot] = it != textureRemap.end() ? it->second : kInvalidU32;
                 if (it != textureRemap.end()) mCopy.mapGuids[slot] = scene.textureAssets()[it->second].uid;
             }
-            if (origMatId == 0u && mCopy.name == "Default") {
+            if (origMatId == 0u && !mCopy.uid.isValid()) {
                 const u32 defId = scene.ensureDefaultMaterial();
                 matIdRemap.emplace(origMatId, defId);
                 continue;
@@ -1025,10 +1028,15 @@ u32 SceneStore::ensureDefaultMaterial() {
     return 0u;
 }
 
+static bool isNeutralDefault(const MaterialRecord& material) {
+    const MaterialRecord defaults{};
+    return material.name == "Default" && material.toParamsArray() == defaults.toParamsArray() &&
+           material.mapAssets == defaults.mapAssets && material.mapGuids == defaults.mapGuids;
+}
+
 bool SceneStore::hasUnusedGeneratedDefault(std::span<const CanonicalMesh> meshes) const {
-    if (!generatedDefaultMaterial_.isValid() || materials_.empty()) return false;
+    if (!isDefaultMaterial(0)) return false;
     const auto& first = materials_.front();
-    if (first.uid != generatedDefaultMaterial_ || first.name != "Default") return false;
 
     if (isMaterialReferencedLive(0, meshes)) return false;
     for (const auto& track : animation_.tracks()) if (track.targetGuid == first.uid) return false;
@@ -1043,15 +1051,16 @@ bool SceneStore::hasUnusedGeneratedDefault(std::span<const CanonicalMesh> meshes
         return false;
     };
     if (usesDefault(plantParams_) || usesDefault(stockAssetParams_)) return false;
-    const MaterialRecord defaults{};
-    return first.toParamsArray() == defaults.toParamsArray() &&
-           first.mapAssets == defaults.mapAssets && first.mapGuids == defaults.mapGuids;
+    return isNeutralDefault(first);
 }
 
 u32 SceneStore::addMaterial(MaterialRecord mat) {
     captureMaterialTextureGuids(mat);
     if (!mat.uid.isValid()) {
         mat.uid = allocateFreshGuid();
+        // Direct native construction of a placeholder has no UID. An imported
+        // or authored UID is always editable, even for an identical first row.
+        if (materials_.empty() && isNeutralDefault(mat)) generatedDefaultMaterial_ = mat.uid;
     }
     if (auto it = materialGuidMap_.find(mat.uid); it != materialGuidMap_.end()) {
         // An authored replacement owns this UID even if its values match.
@@ -1126,38 +1135,57 @@ bool SceneStore::renameMaterialWithUndo(u32 materialId, std::string newName) {
     return true;
 }
 
-bool SceneStore::setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx) {
+u32 SceneStore::assignColorTextureWithUndo(EntityId id, u32 asset, bool alpha) {
+    if (!isAlive(id) || asset >= textureAssets_.size()) return kInvalidU32;
+    MaterialRecord texture;
+    texture.l = 100;
+    texture.editMap(kMapColor, asset, textureAssets_[asset].uid, {.load = true, .alpha = alpha});
+    u32 mid = kInvalidU32;
+    for (u32 i = 0; i < materials_.size(); ++i) {
+        if (materials_[i].mapAssets[kMapColor] == asset && materialsMatchAppearance(*this, materials_[i], texture)) {
+            mid = i;
+            break;
+        }
+    }
+    const UndoMark mark = undoMark();
+    if (mid == kInvalidU32) {
+        texture.name = "mat" + std::to_string(materials_.size());
+        mid = addMaterialWithUndo(std::move(texture));
+    }
+    setEntityMaterialWithUndo({&id, 1}, mid, &mid);
+    coalesceUndoEntriesSince(mark, "Assign Texture");
+    return mid;
+}
+
+bool SceneStore::materialHasUv(u32 materialId, std::span<const CanonicalMesh> meshes) const {
+    if (materialId >= materials_.size()) return false;
+    if (meshes.empty() && canonicalMeshesMut_) meshes = *canonicalMeshesMut_;
+    for (u32 i = 0; i < count(); ++i) {
+        const u32 mi = meshIndices_[i];
+        if (mi >= meshes.size() || !meshes[mi].hasAuthoredUv || meshes[mi].uvs.empty()) {
+            const auto* patch = splinePatchParams(entityIds_[i]);
+            if (!patch || !patch->hasPatchUV) continue;
+        }
+        // As in frameMaterialUV, the first tagged owner defines the UV context.
+        for (u32 slot = i, depth = 0; slot < count() && depth++ < count(); slot = parentSlots_[slot]) {
+            if (materialIds_[slot] == materialId) return true;
+            const auto* tags = materialTags(entityIds_[slot]);
+            if (tags && !tags->empty()) {
+                for (const auto& tag : *tags) if (tag.materialId == materialId) return true;
+                break;
+            }
+            if (materialIds_[slot] != kInvalidU32) break;
+        }
+    }
+    return false;
+}
+
+bool SceneStore::setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 assetIdx, MaterialMapEdit edit) {
     if (materialId >= materials_.size() || isDefaultMaterial(materialId) || mapSlot >= kMapSlotCount || assetIdx >= textureAssets_.size()) return false;
     const MaterialRecord before = materials_[materialId];
     MaterialRecord after = before;
-    const bool unpackingMr = (mapSlot == kMapRough || mapSlot == kMapMetal) && before.mapAssets[kMapMetalRough] != kInvalidU32;
-    if (!unpackingMr &&
-        before.mapAssets[mapSlot] == assetIdx &&
-        before.mapGuids[mapSlot] == textureAssets_[assetIdx].uid) {
-        return true;
-    }
-    if (unpackingMr) {
-        const u32 mrIdx = before.mapAssets[kMapMetalRough];
-        const Guid128 mrGuid = (mrIdx < textureAssets_.size()) ? textureAssets_[mrIdx].uid : before.mapGuids[kMapMetalRough];
-        if (after.mapAssets[kMapRough] == kInvalidU32) {
-            after.mapAssets[kMapRough] = mrIdx;
-            after.mapGuids[kMapRough]  = mrGuid;
-            after.roughChannel         = 1u;
-        }
-        if (after.mapAssets[kMapMetal] == kInvalidU32) {
-            after.mapAssets[kMapMetal] = mrIdx;
-            after.mapGuids[kMapMetal]  = mrGuid;
-            after.metalChannel         = 2u;
-        }
-        after.mapAssets[kMapMetalRough] = kInvalidU32;
-        after.mapGuids[kMapMetalRough]  = Guid128{};
-    }
-    if (mapSlot == kMapNormal && before.mapAssets[kMapNormal] == kInvalidU32 && before.bump <= 0.0) {
-        after.bump = 100.0;
-    }
-    after.mapAssets[mapSlot] = assetIdx;
-    after.mapGuids[mapSlot]  = textureAssets_[assetIdx].uid;
     const Guid128 assignedGuid = textureAssets_[assetIdx].uid;
+    if (!after.editMap(mapSlot, assetIdx, assignedGuid, edit)) return true;
     const bool wasHidden = assignedGuid.isValid() && hiddenTextureCards_.contains(assignedGuid);
     if (wasHidden) hiddenTextureCards_.erase(assignedGuid);
 
@@ -1180,61 +1208,17 @@ bool SceneStore::setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 as
 bool SceneStore::clearMaterialMapWithUndo(u32 materialId, u32 mapSlot) {
     if (materialId >= materials_.size() || isDefaultMaterial(materialId) || mapSlot >= kMapSlotCount) return false;
     const MaterialRecord before = materials_[materialId];
-    const bool backedByMr = (mapSlot == kMapRough || mapSlot == kMapMetal) &&
-                            before.mapAssets[mapSlot] == kInvalidU32 &&
-                            before.mapAssets[kMapMetalRough] != kInvalidU32;
-    if (before.mapAssets[mapSlot] == kInvalidU32 && !backedByMr) return false;
-
     MaterialRecord after = before;
-    std::vector<u32> clearedAssets;
-    auto noteCleared = [&](u32 ai) {
-        if (ai < textureAssets_.size() &&
-            std::find(clearedAssets.begin(), clearedAssets.end(), ai) == clearedAssets.end()) {
-            clearedAssets.push_back(ai);
-        }
-    };
-
-    if ((mapSlot == kMapRough || mapSlot == kMapMetal) && before.mapAssets[kMapMetalRough] != kInvalidU32) {
-        const u32 mrIdx = before.mapAssets[kMapMetalRough];
-        const Guid128 mrGuid = (mrIdx < textureAssets_.size()) ? textureAssets_[mrIdx].uid : before.mapGuids[kMapMetalRough];
-        noteCleared(mrIdx);
-        if (after.mapAssets[kMapRough] == kInvalidU32) {
-            after.mapAssets[kMapRough] = mrIdx;
-            after.mapGuids[kMapRough]  = mrGuid;
-            after.roughChannel         = 1u;
-        }
-        if (after.mapAssets[kMapMetal] == kInvalidU32) {
-            after.mapAssets[kMapMetal] = mrIdx;
-            after.mapGuids[kMapMetal]  = mrGuid;
-            after.metalChannel         = 2u;
-        }
-        after.mapAssets[kMapMetalRough] = kInvalidU32;
-        after.mapGuids[kMapMetalRough]  = Guid128{};
-    }
-
-    const bool sharedColorAlpha =
-        before.mapAssets[kMapColor] != kInvalidU32 &&
-        before.mapAssets[kMapOpacity] == before.mapAssets[kMapColor] &&
-        before.opacityChannel == 3u;
-    noteCleared(after.mapAssets[mapSlot]);
-    after.mapAssets[mapSlot] = kInvalidU32;
-    after.mapGuids[mapSlot]  = Guid128{};
-
-    if (mapSlot == kMapOpacity && sharedColorAlpha) {
-        after.alphaMode = 1u; // Explicit clear of shared color alpha keeps color RGB opaque.
-    } else if (mapSlot == kMapColor && sharedColorAlpha) {
-        noteCleared(after.mapAssets[kMapOpacity]);
-        after.mapAssets[kMapOpacity] = kInvalidU32;
-        after.mapGuids[kMapOpacity]  = Guid128{};
-    }
+    if (!after.editMap(mapSlot, kInvalidU32)) return false;
 
     ScopedHistoryReplay pendingHistory(historyReplay_);
     updateMaterial(materialId, after);
 
     // Hide any texture card whose LAST live reference was explicitly cleared (restorable via Undo!).
     std::vector<Guid128> newlyHidden;
-    for (u32 ai : clearedAssets) {
-        if (ai < textureAssets_.size() && !isTextureReferencedLive(ai)) {
+    for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+        const u32 ai = before.mapAssets[slot];
+        if (ai != after.mapAssets[slot] && ai < textureAssets_.size() && !isTextureReferencedLive(ai)) {
             const Guid128 g = textureAssets_[ai].uid;
             if (g.isValid() && !hiddenTextureCards_.contains(g)) {
                 hiddenTextureCards_.insert(g);
@@ -1266,15 +1250,9 @@ bool SceneStore::clearMaterialMapWithUndo(u32 materialId, u32 mapSlot) {
 
 bool SceneStore::setMaterialMapChannelWithUndo(u32 materialId, u32 mapSlot, u8 channel) {
     if (materialId >= materials_.size() || isDefaultMaterial(materialId)) return false;
-    if (channel > 4u) return false;
     const MaterialRecord before = materials_[materialId];
     MaterialRecord after = before;
-    bool changed = false;
-    if (mapSlot == kMapOpacity && after.opacityChannel != channel) { after.opacityChannel = channel; changed = true; }
-    else if (mapSlot == kMapRough && after.roughChannel != channel) { after.roughChannel = channel; changed = true; }
-    else if (mapSlot == kMapMetal && after.metalChannel != channel) { after.metalChannel = channel; changed = true; }
-    else if (mapSlot == kMapAo && after.aoChannel != channel) { after.aoChannel = channel; changed = true; }
-    if (!changed) return false;
+    if (!after.setMapChannel(mapSlot, channel)) return false;
     updateMaterialWithUndo(materialId, before, after);
     return true;
 }
@@ -1405,19 +1383,20 @@ void SceneStore::rollbackAutoSplitMaterialEdit(u32 tempMatId,
 
 u32 SceneStore::commitAutoSplitMaterialEdit(u32 tempMatId,
                                             u32 origMatId,
-                                            std::span<const std::pair<EntityId, u32>> beforeAssigns) {
+                                            std::span<const std::pair<EntityId, u32>> beforeAssigns,
+                                            bool rejoin) {
     if (tempMatId >= materials_.size()) return origMatId;
 
     // Auto-rejoin if edited material matches an existing material (including Default or origMatId!)
-    const u32 matchId = findIdenticalMaterial(tempMatId, true);
+    const u32 matchId = rejoin ? findIdenticalMaterial(tempMatId, true) : kInvalidU32;
     if (matchId != kInvalidU32) {
-        const u32 finalId = (matchId > tempMatId) ? (matchId - 1u) : matchId;
+        u32 finalId = (matchId > tempMatId) ? (matchId - 1u) : matchId;
         rollbackAutoSplitMaterialEdit(tempMatId, beforeAssigns);
         if (finalId != origMatId && !beforeAssigns.empty()) {
             std::vector<EntityId> targets;
             targets.reserve(beforeAssigns.size());
             for (const auto& [eid, pm] : beforeAssigns) targets.push_back(eid);
-            setEntityMaterialWithUndo(targets, finalId);
+            setEntityMaterialWithUndo(targets, finalId, &finalId);
         }
         return finalId;
     }
@@ -1791,7 +1770,6 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
 
 bool SceneStore::deleteMaterialWithUndo(u32 materialId) {
     if (materialId >= materials_.size() || materials_.size() <= 1u) return false;
-    if (materialId == 0 && materials_[0].name == "Default") return false;
     return deleteMaterialsBatchWithUndo(std::span<const u32>(&materialId, 1u));
 }
 

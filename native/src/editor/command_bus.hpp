@@ -210,7 +210,7 @@ struct HostViewportAccessor {
     std::shared_ptr<io::FileInstanceManager> projectFiles;
     std::function<io::FileUpdate(bool)> refreshLinkedParts;
     std::function<void(const std::filesystem::path&)> onSaved;
-    std::function<bool(std::span<const u8>, std::vector<u8>&, u32&, u32&)> decodeImage{};
+    std::function<bool(const TextureAssetRecord&, std::vector<u8>&, u32&, u32&)> decodeImage{};
 };
 
 CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,

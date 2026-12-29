@@ -28,6 +28,8 @@ public:
     bool init(gpu::Dx12Context& ctx, JobSystem* jobs = nullptr);
     void shutdown();
 
+    static bool readFileBytes(const std::filesystem::path& path, std::vector<u8>& out);
+    bool decodeTexture(const TextureAssetRecord& asset, const std::filesystem::path& base, DecodedImageRgba8& out) const;
     // Standalone WIC image decoder (PNG/JPEG/BMP/WebP/TIFF/GIF from memory bytes -> RGBA8)
     static bool decodeImageBytes(std::span<const u8> encodedBytes, DecodedImageRgba8& outImage);
 
@@ -70,6 +72,10 @@ public:
 
     // Returns ResourceDescriptorHeap SRV index for a SceneStore texture asset index (or kInvalidU32 if unavailable)
     u32 textureSrvForAsset(const SceneStore& scene, u32 assetIdx) const;
+    bool textureHasAlpha(Guid128 uid) const {
+        const auto it = texturesByGuid_.find(uid);
+        return it != texturesByGuid_.end() && it->second.hasAlpha;
+    }
 
     // Lazily decodes & uploads a standalone library texture (e.g. built-in textures/*.webp) and caches its SRV
     u32 ensureStandaloneTextureSrv(const std::filesystem::path& path);
@@ -84,9 +90,10 @@ private:
         u64 hash = 0;
         u32 recipe = 0;
         u8 alpha = 0; // Opaque, cutout, blend
+        bool hasAlpha = false; // Any non-opaque texel for authoring, including near-opaque pixels.
     };
     void releaseAsset(Texture& texture);
-    gpu::GpuTexture uploadImage(DecodedImageRgba8& image, const wchar_t* label, u8* alpha = nullptr);
+    gpu::GpuTexture uploadImage(DecodedImageRgba8& image, const wchar_t* label, Texture* source = nullptr);
     Texture* ensureTextureUploaded(const TextureAssetRecord&, const std::filesystem::path&, bool derive);
 
     JobSystem*        jobs_ = nullptr;
