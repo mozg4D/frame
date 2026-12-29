@@ -274,6 +274,15 @@ def public_rows(scan, sources, registry):
                'sd->cage.controlBounds(&display)') +
         locate(sources, WEB, 'const packMeshes = async (list) =>', 'measureFrameBounds(fromMeshes,reference,false,toMeshes)'),
         'Hosts supply visible full-detail occurrences. WebGPU reduces projection-only bounds and adds plugin bounds. Both hosts keep control bounds separate from surface distances.', 'U4')
+    for name in ('transform.set', 'transform.apply', 'transform.setLiveBatch'):
+        add(name, 'portable affine inverse',
+            locate(sources, 'core/math.hpp', 'static bool balancedLinearInverse(', 'static bool tryInverseAffine(', 'bool invertible() const') +
+            locate(sources, 'editor/position.cpp', 'Mat4d::tryInverseAffine(basis, inverse)') +
+            locate(sources, 'editor/frame_ai_editing.cpp', '!delta.invertible()', '!target.invertible()', 'Mat4d::tryInverseAffine(parentW, invParent)') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_inverse_affine_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_inverse_affine_v1(', 'const inv=a=>FrameWasmCore.inverseAffine(a);', 'const invertible=a=>FrameWasmCore.inverseAffine(a,true);'),
+            'Invert representable Float64 affines with two-sided power-of-two balancing and reject singular or non-finite inverses without arbitrary determinant thresholds.',
+            'U3', 'shared')
     add('transform.set', 'portable single-root position',
         locate(sources, 'editor/position.cpp', 'PositionResult placePosition(', 'bool writePosition(') +
         locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::setObjectPositionMm(', 'HistoryPositionOp::capture(', 'bool HistoryPositionOp::apply(', 'editor::writePosition(') +
@@ -300,11 +309,14 @@ def public_rows(scan, sources, registry):
         'Read Unicode field expressions, preserving finite Float64 values, decimal commas and right-associative powers. Public commands receive numbers.',
         'U3', 'shared')
     add('transform.set', 'portable numeric scrub',
-        locate(sources, 'editor/numeric_scrub.cpp', 'i32 advanceNumericScrub(') +
-        locate(sources, 'ui/editor_ui_frame.cpp', 'editor::advanceNumericScrub(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_numeric_scrub_step_v1(') +
-        locate(sources, WEB, 'ex.frame_wasm_numeric_scrub_step_v1(', 'FrameWasmCore.numericScrubStep('),
-        'Advance 6-DIP numeric scrub notches with shared precision-12 rounding, step floors, zero-crossing memory and non-finite break across both editors.',
+        locate(sources, 'editor/numeric_scrub.cpp', 'i32 advanceNumericScrub(', 'f64 numericStepFor(', 'f64 numericEdit(') +
+        locate(sources, 'ui/editor_ui_frame.cpp', 'editor::advanceNumericScrub(', 'editor::numericStepFor(', 'editor::numericEdit(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_numeric_scrub_step_v2(',
+               'frame_wasm_numeric_step_v1(', 'frame_wasm_numeric_edit_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_numeric_scrub_step_v2(', 'FrameWasmCore.numericScrubStep(',
+               'ex.frame_wasm_numeric_step_v1(', 'FrameWasmCore.numericStepFor(',
+               'ex.frame_wasm_numeric_edit_v1(', 'FrameWasmCore.numericEdit('),
+        'Keep typed precision and share integer bounds, wheel and arrow increments, modifiers and 6-DIP scrub rounding across hosts.',
         'U3', 'shared')
     for name in ('scene.update', 'fields.write'):
         add(name, 'portable polygon crease cosine',

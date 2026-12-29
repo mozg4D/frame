@@ -12,6 +12,7 @@ import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {H} from './hash-codec-fixture.mjs';
 import {extractBetween,hasCode} from './source-extract.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {syncUiIcons} from '../tools/sync-ui-icons.mjs';
 import {syncSlangWgsl} from '../tools/sync-slang-wgsl.mjs';
 
@@ -19,6 +20,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const f32 = Math.fround;
 
 export async function webSyncContractChecks(options = {}) {
+  const FrameWasmCore = await loadActualBrowserFrameWasmCore();
   const html = await readFile(join(root, 'index.html'), 'utf8');
   const checks = [];
   const check = async (name, fn) => {
@@ -55,6 +57,7 @@ export async function webSyncContractChecks(options = {}) {
     let writes = 0;
     const uniform = new Uint32Array(32), spans = [];
     const ctx = {
+      FrameWasmCore,
       scene: {
         center: [0, 0, 0],
         scale: 2 / Math.hypot(100, 100, 100),
@@ -205,7 +208,7 @@ export async function webSyncContractChecks(options = {}) {
 
     // Verify Float64 relative inverse math directly at 10 km with rotation + nonuniform scale
     const fmSrc = extractBetween(html, 'const FM=(()=>{', 'const CAMERA_RELATIVE_WGSL=');
-    const ctx = {};
+    const ctx = {FrameWasmCore};
     vm.createContext(ctx);
     vm.runInContext(fmSrc + '\nthis.FM = FM;', ctx);
     const FM = ctx.FM;

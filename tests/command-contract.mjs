@@ -384,6 +384,25 @@ try {
     return {expected,actual:await read()};
   },[part.hash,paint.uid]);
   assert.deepEqual(detached.actual,detached.expected,'Inspection replies own their shape, material, bounds and selection data');
+  const ownership=await page.evaluate(async()=>{
+    const clone=globalThis.structuredClone;
+    let copies=0;
+    try{
+      globalThis.structuredClone=function(value,...rest){
+        if(value?.results?.[0]?.result?.objects)copies++;
+        return clone(value,...rest);
+      };
+      const command={name:'scene.inspect'};
+      const {results}=await frameAI.call('api.batch',{commands:[command,command]});
+      const first=results[0].result.objects[0],expected=first.params.type;
+      first.params.type='Detached';
+      first.tags[0].uid='Detached';
+      const independent=other=>other.params.type===expected&&other.tags[0].uid!=='Detached';
+      return {copies,sibling:independent(results[1].result.objects[0]),
+        live:independent((await frameAI.call('scene.inspect')).objects[0])};
+    }finally{globalThis.structuredClone=clone;}
+  });
+  assert.deepEqual(ownership,{copies:0,sibling:true,live:true});
   for(const [host,call,raw] of [['PWA',web,rawWeb],['EXE',desktop.call,rawDesktop]]){
     await call('scene.new');
     const {hash}=await call('scene.create',{type:'group',name:'Original'});
@@ -416,6 +435,14 @@ try {
     assert.deepEqual((await state()).names,['After']);
     const longName='\u{1f680}'.repeat(2048)+'x';
     await call('scene.update',{id:hash,name:longName});
+    assert.deepEqual((await state()).names,[longName]);
+    const update=name=>({name:'scene.update',args:{id:ref('start.objects.0.hash'),name}});
+    const old=ref('start.objects.0.name'),inspect={name:'scene.inspect'};
+    const replay=await raw('api.batch',{atomic:true,commands:[
+      {...inspect,as:'start'},update('Short'),inspect,update(old),update('Changed'),update(old),inspect
+    ]});
+    assert.equal(replay.completed,7);
+    assert.deepEqual([0,2,6].map(i=>replay.results[i].result.objects[0].name),[longName,'Short',longName]);
     assert.deepEqual((await state()).names,[longName]);
     await call('scene.delete',{ids:Array(10001).fill(hash)});
     assert.deepEqual((await state()).names,[]);

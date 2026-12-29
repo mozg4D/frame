@@ -2562,6 +2562,26 @@ static frame::MaterialRecord readMaterialMaps(const uint32_t* row) {
     return m;
 }
 
+// Local projection + two borrowed Float32 xyz spans. The UV output is
+// narrower than the positions, so it can replace them from the front.
+FRAME_WASM_EXPORT int32_t frame_wasm_glb_project(uint8_t* data, uint32_t count) {
+    using namespace frame;
+    if (!readableRange(data, sizeof(Mat4d) + uint64_t(count) * 2 * sizeof(Vec3f), 1, alignof(Mat4d))) return -1;
+    gltf_channels::Projection projection;
+    static_assert(sizeof(Mat4d) == 128 && sizeof(Vec3f) == 12 && sizeof(Vec2f) == 8);
+    Mat4d matrix;
+    std::memcpy(&matrix, data, sizeof(matrix));
+    if (!projection.set(matrix)) return -1;
+    data += sizeof(Mat4d);
+    const auto* points = reinterpret_cast<const Vec3f*>(data);
+    for (uint32_t i = 0; i < count; ++i) {
+        Vec2f uv;
+        if (!projection.uv(points[i], points[count + i], uv)) return -1;
+        std::memcpy(data + i * sizeof(Vec2f), &uv, sizeof(uv));
+    }
+    return 0;
+}
+
 FRAME_WASM_EXPORT int32_t frame_wasm_glb_plans(uint32_t* data, uint32_t count) {
     using namespace frame::gltf_channels;
     static_assert(sizeof(Plan) == 17 * sizeof(uint32_t));

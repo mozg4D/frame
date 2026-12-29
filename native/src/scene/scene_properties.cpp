@@ -10,7 +10,19 @@ using namespace store_detail;
 // Undo-Aware Property Mutators & Generator Parameters
 // =============================================================================
 
-void SceneStore::applyProperties(std::span<const PropertyUpdate> changes, HistoryEntry& history) {
+std::vector<u32> SceneStore::enabledCameraSlots() const {
+    std::vector<u32> slots;
+    for (const auto& [raw, camera] : cameraParams_) {
+        const u32 slot = handles_.toDense(EntityId{raw});
+        if (slot != kInvalidU32 && (flags_[slot] & kEntityEnabled)) slots.push_back(slot);
+    }
+    // Keep dense publication order even after a slot swap or a file with several active Cameras.
+    if (slots.size() > 1) std::sort(slots.begin(), slots.end());
+    return slots;
+}
+
+std::vector<editor::property::PropertyWrite<std::string_view>> SceneStore::propertyPlan(
+        std::span<const PropertyUpdate> changes) const {
     using namespace editor::property;
     std::vector<PropertyWrite<std::string_view>> rows;
     rows.reserve(changes.size());
@@ -27,12 +39,15 @@ void SceneStore::applyProperties(std::span<const PropertyUpdate> changes, Histor
         const auto s = handles_.toDense(change.id);
         if (s != kInvalidU32) append(s, change);
     }
-    if (activate) for (u32 s = 0; s < count(); ++s) {
-        if (kinds_[s] != EntityKind::Camera || !(flags_[s] & kEntityEnabled)) continue;
+    if (activate) for (u32 s : enabledCameraSlots())
         if (std::ranges::none_of(rows, [s](const auto& row) { return row.slot == s; })) append(s, {});
-    }
     projectProperties<std::string_view>(rows);
-    for (const auto& r : rows) {
+    return rows;
+}
+
+void SceneStore::applyProperties(std::span<const PropertyUpdate> changes, HistoryEntry& history) {
+    using namespace editor::property;
+    for (const auto& r : propertyPlan(changes)) {
         const auto id = entityIds_[r.slot];
         const auto guid = guids_[r.slot];
         if (r.mask & Name) {
@@ -48,8 +63,48 @@ void SceneStore::applyProperties(std::span<const PropertyUpdate> changes, Histor
         if (r.mask & Enabled) {
             const bool value = (r.value & Enabled) != 0;
             history.ops.emplace_back(HistoryEntityMetaOp::make(guid, EntityMetaField::Enabled, !value, value));
-            setEnabled(id, value);
+            publishEnabled(r.slot, value);
         }
+    }
+}
+
+// Camera activation also edits the displaced camera. Preview and program
+// writes capture every changed row, including peers outside the gesture.
+void SceneStore::setPropertyFlag(EntityId id, bool enable, bool value, FlagChanges* previous) {
+    using namespace editor::property;
+    const auto slot = handles_.toDense(id);
+    if (slot == kInvalidU32 || bool(flags_[slot] & (enable ? kEntityEnabled : kEntityVisible)) == value) return;
+    const auto write = [&](u32 s, bool next) {
+        if (previous) previous->emplace_back(entityIds_[s], !next);
+        if (enable) publishEnabled(s, next);
+        else setVisible(entityIds_[s], next);
+    };
+    if (enable && value && kinds_[slot] == EntityKind::Camera) {
+        const PropertyUpdate update{id, {}, {}, true};
+        for (const auto& row : propertyPlan({&update, 1}))
+            if (row.mask & Enabled) write(row.slot, (row.value & Enabled) != 0);
+    } else write(slot, value);
+}
+
+void SceneStore::finishPropertyPaint(bool enable, FlagChanges& previous, bool commit) {
+    HistoryEntry edit;
+    std::unordered_set<u32> cameras;
+    // The same camera can be displaced and then visited directly. Compare
+    // the first prior value with the live result and keep no intermediate states.
+    for (const auto& [id, before] : previous) {
+        const auto slot = handles_.toDense(id);
+        if (slot == kInvalidU32 || (enable && kinds_[slot] == EntityKind::Camera && !cameras.insert(id.raw).second)) continue;
+        const bool after = (flags_[slot] & (enable ? kEntityEnabled : kEntityVisible)) != 0;
+        if (before == after) continue;
+        if (commit) edit.ops.emplace_back(HistoryEntityMetaOp::make(guids_[slot],
+            enable ? EntityMetaField::Enabled : EntityMetaField::Visible, before, after));
+        else if (enable) publishEnabled(slot, before);
+        else setVisible(id, before);
+    }
+    previous.clear();
+    if (!edit.ops.empty()) {
+        edit.label = enable ? "Toggle Enable" : "Toggle Visibility";
+        commitHistory(std::move(edit));
     }
 }
 

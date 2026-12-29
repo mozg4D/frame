@@ -311,11 +311,7 @@ CommandResult createCamera(SceneStore& scene, const Mat4d& pose, const CameraPar
     d.cameraParams = params;
     // Disable all previously enabled Cameras atomically in the SAME Undo entry (OP-14.02 contract)!
     std::vector<std::pair<EntityId, bool>> disablePrevCams;
-    for (u32 i = 0; i < scene.count(); ++i) {
-        if (scene.kinds()[i] == EntityKind::Camera && (scene.flags()[i] & kEntityEnabled) != 0u) {
-            disablePrevCams.emplace_back(scene.entityIds()[i], false);
-        }
-    }
+    for (u32 i : scene.enabledCameraSlots()) disablePrevCams.emplace_back(scene.entityIds()[i], false);
     const SceneStore::UndoMark undoMark = scene.undoMark();
     if (!disablePrevCams.empty()) {
         scene.setEnabledBatchWithUndo(disablePrevCams);

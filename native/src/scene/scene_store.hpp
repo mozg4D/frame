@@ -847,6 +847,10 @@ public:
     void updateLocalSphere(EntityId id, BoundingSphere4f localSphere);
     void setVisible(EntityId id, bool visible);
     void setEnabled(EntityId id, bool enabled);
+    std::vector<u32> enabledCameraSlots() const;
+    using FlagChanges = std::vector<std::pair<EntityId, bool>>;
+    void setPropertyFlag(EntityId id, bool enable, bool value, FlagChanges* previous = nullptr);
+    void finishPropertyPaint(bool enable, FlagChanges& previous, bool commit);
     bool isFolded(EntityId id) const;
     bool setFolded(EntityId id, bool folded);
     bool hasExplicitPivot(u32 slot) const { return explicitPivots_[slot]; }
@@ -1585,6 +1589,8 @@ private:
     std::vector<editor::VisibilityRow> displayRows() const;
     u32 localVisibility(u32 slot) const;
     u32 effectiveVisibility(u32 slot) const;
+    std::vector<editor::property::PropertyWrite<std::string_view>> propertyPlan(std::span<const PropertyUpdate> changes) const;
+    void publishEnabled(u32 slot, bool enabled);
     void markVisibilityDirty(u32 slot);
     void markDirtySlot(u32 denseSlot);
     u32 packGpuMaterial(u8 flags, u32 material, u32 color, u8 rough, u8 metal, u8 type) const;
@@ -1824,7 +1830,8 @@ private:
     bool validReplicaGraph(std::span<const EntityId> roots, EntityId parent,
                            std::optional<EntityId> replacement = std::nullopt,
                            const EntityCreateDesc* pending = nullptr) const;
-    bool prepareParentFrame(u32 slot, u32 parent, SceneFrame& local) const;
+    struct HierarchyFrames;
+    std::vector<TimedTransform> queryWorldTransforms(std::span<const EntityId> owners, std::optional<f64> frame) const;
     bool projectHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, u32 destination,
                           std::vector<editor::HierarchyRow>& rows, std::vector<u32>& slots,
                           std::vector<editor::HierarchyWrite>& writes) const;

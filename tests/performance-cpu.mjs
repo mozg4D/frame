@@ -276,7 +276,7 @@ await check('Nonpivot component, motion and plugin completions retain their exis
 await check('Cancellation retains restore notification and clears the numeric transaction before both existing publications',()=>{const {env,api}=fixture();api.finishNumeric({before:{value:0,pivot:null}},false);assert.equal(env.value,0);assert.equal(env.events.length,2);assert.equal(env.metaUndo.length,0);assert(env.events.every(e=>e.numeric===null&&e.value===0));});
 await check('Pending geometry completion retains immediate and eventual frame publications',async()=>{const {env,api}=fixture(),drag={ready:true};api.finishNumeric({before:{value:0,pivot:null},drag},true);assert.equal(env.events.length,1);assert(drag.released&&!drag.cancel);await env.editSerial;assert.equal(env.events.length,2);assert.equal(env.metaUndo.length,1);});
 await check('Frame commit reports actual publication and an equal frame preserves Redo',()=>{const {env,api}=fixture();assert.equal(api.commitFrames({value:1,pivot:null}),false);assert.equal(env.redoReleased,0);assert.equal(api.commitFrames({value:0,pivot:null}),true);assert.equal(env.events.length,1);});
-await check('Actual scene rescale and automatic object/component pivots publish their final frame once',async()=>{const frameWasm=await loadActualBrowserFrameWasmCore(),FM=Function('return ('+extractValue(html,'const FM=')+')')(),wrappers=extractBetween(html,'async function rescaleScene(','let gpuEpoch=0;');for(const operation of ['rescale','objectPivot','componentPivot']){const {env}=fixture();Object.assign(env,{FM,FrameWasmCore:frameWasm,scene:{scale:1,center:[0,0,0]},editDrag:null,editFinishing:false,nativeIOBusy:false,selected:new Set(['id']),node:()=>({nativeHash:'hash'}),poseObjects:()=>[{hash:'hash',parent:null}],transformParent:()=>null,objectOccurrenceTransform:()=>null,objectLocal:()=>FM.I(),objectWorld:()=>FM.I(),objectPivot:()=>FM.I(),freezePivots(){},putFrame:()=>env.value++,syncPoseWorld(){},syncReplicas:()=>false,objectBoundsUnion:()=>({min:[0,0,0],max:[1,1,1]}),selectionBox:{min:[0,0,0],max:[1,1,1]},selectionFrame:()=>FM.I(),cameraRay:()=>({origin:[0,0,10]}),canvas:{clientWidth:100,clientHeight:100,getBoundingClientRect:()=>({left:0,top:0})},selectionScope:operation==='componentPivot'?'components':'objects',selectedRoots:()=>['hash']});const api=Function('env','with(env){'+commit+'\n'+notify+'\n'+wrappers+';return {rescaleScene,autoPivot};}')(env);if(operation==='rescale')await api.rescaleScene(.1);else api.autoPivot();assert.equal(env.events.length,1,operation);assert.equal(env.metaUndo.length,1,operation);assert.equal(env.draws.length,1,operation);assert.equal(env.events[0].pivot,env.componentPivot);}});
+await check('Actual scene rescale and automatic object/component pivots publish their final frame once',async()=>{const frameWasm=await loadActualBrowserFrameWasmCore(),FM=Function('FrameWasmCore','return ('+extractValue(html,'const FM=')+')')(frameWasm),wrappers=extractBetween(html,'async function rescaleScene(','let gpuEpoch=0;');for(const operation of ['rescale','objectPivot','componentPivot']){const {env}=fixture();Object.assign(env,{FM,FrameWasmCore:frameWasm,scene:{scale:1,center:[0,0,0]},editDrag:null,editFinishing:false,nativeIOBusy:false,selected:new Set(['id']),node:()=>({nativeHash:'hash'}),poseObjects:()=>[{hash:'hash',parent:null}],transformParent:()=>null,objectOccurrenceTransform:()=>null,objectLocal:()=>FM.I(),objectWorld:()=>FM.I(),objectPivot:()=>FM.I(),freezePivots(){},putFrame:()=>env.value++,syncPoseWorld(){},syncReplicas:()=>false,objectBoundsUnion:()=>({min:[0,0,0],max:[1,1,1]}),selectionBox:{min:[0,0,0],max:[1,1,1]},selectionFrame:()=>FM.I(),cameraRay:()=>({origin:[0,0,10]}),canvas:{clientWidth:100,clientHeight:100,getBoundingClientRect:()=>({left:0,top:0})},selectionScope:operation==='componentPivot'?'components':'objects',selectedRoots:()=>['hash']});const api=Function('env','with(env){'+commit+'\n'+notify+'\n'+wrappers+';return {rescaleScene,autoPivot};}')(env);if(operation==='rescale')await api.rescaleScene(.1);else api.autoPivot();assert.equal(env.events.length,1,operation);assert.equal(env.metaUndo.length,1,operation);assert.equal(env.draws.length,1,operation);assert.equal(env.events[0].pivot,env.componentPivot);}});
 const report={pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};await mkdir(new URL('results/',import.meta.url),{recursive:true});await writeFile(new URL('results/transform-notification-work.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report));
     return finalizeCapturedScript("transformNotificationWork", _logs);
   })();
@@ -300,9 +300,9 @@ const {materialBindingFixture, materialBindingCacheChecks} = (() => {
   // CPU regression over the owning runtime functions. GPU resources below only
 // record writes/copies/bindings; this test makes no native GPU timing claim.
 
-function fixture(html){
+function materialFixture(html,core){
  const extract=(name,next)=>extractBetween(html,'function '+name+'(','function '+next+'(');
- const FM=Function('return ('+extractValue(html,'const FM=')+')')();
+ const FM=Function('FrameWasmCore','return ('+extractValue(html,'const FM=')+')')(core);
  const counters={libraryScans:0,libraryReads:0,projectionBuilds:0,allocations:0,groups:0,writes:0,copies:0,releases:0};
  const allocations=[],projections=new Map(),sets=new Map(),state={meshLayout:{}},scene={records:new Map()},FrameHash={K:{materials:'library'}},GPUBufferUsage={STORAGE:1,COPY_DST:2,UNIFORM:4};
  const allocate=(label,size=64)=>{const b={label,size,bytes:new Uint8Array(size),destroyed:false};allocations.push(b);counters.allocations++;return b;};
@@ -324,6 +324,7 @@ function fixture(html){
 
 
 async function materialBindingCacheChecks(root=new URL('../',import.meta.url)){
+ const core=await loadActualBrowserFrameWasmCore(),fixture=html=>materialFixture(html,core);
  const html=await readFile(new URL('index.html',root),'utf8'),checks=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  check('Material reorder, insertion, deletion and missing references use current library indices',()=>{
   const f=fixture(html),m=f.mesh();f.library(['a','b']);f.invoke(m);assert.equal(f.words(m)[0],1);const first=m.materialTable;
@@ -386,7 +387,7 @@ async function materialBindingCacheChecks(root=new URL('../',import.meta.url)){
  });
  return {pass:true,native:false,sourceSHA256:createHash('sha256').update(html).digest('hex'),checks};
 }
-  return {materialBindingFixture: fixture, materialBindingCacheChecks};
+  return {materialBindingFixture: materialFixture, materialBindingCacheChecks};
 })();
 export {materialBindingFixture, materialBindingCacheChecks};
 
@@ -444,7 +445,7 @@ export async function renderMaterialFrameCacheChecks(){
   await check('No material snapshot survives an asynchronous continuation',async()=>{await api.scope(async()=>{assert.ok(api.cache);assert.equal(api.transparent(mesh),false);await Promise.resolve();assert.equal(api.cache,null);put('paint','parameters',[0,0,0,0,0,0,1]);assert.equal(api.transparent(mesh),true);});put('paint','parameters',params);});
   await check('UV resizing publishes one current canonical resource and subsequent scoped queries see it',()=>{const oldCount=mesh.count;mesh.count=9;env.hook=()=>{assert.equal(api.uv(mesh),data);const next=api.ensure(mesh);assert.equal(next.count,18);assert.equal(api.uv(mesh),next);assert.equal(api.ensure(mesh),next);};api.frame();assert.equal(count.copy,1);mesh.count=oldCount;api.put('uvTag','uv',1,data);});
   await check('Material-state and alpha classification changes refresh transparency within a synchronous frame',()=>{put('paint','maps',['image']);const p=[...params];p[12]=0;put('paint','parameters',p);env.renderer.materialState.alphaAssets=new Map([['image',false]]);env.hook=()=>{assert.equal(api.transparent(mesh),false);env.renderer.materialState={alphaAssets:new Map([['image',true]])};assert.equal(api.transparent(mesh),true);env.shadingMode='wireframe';assert.equal(api.transparent(mesh),false);env.shadingMode='solid';};api.frame();put('paint','parameters',params);put('paint','maps',[]);});
-  await check('Actual native material binding publication runs once per mesh in a frame while shared GPU state stays current',()=>{const f=materialBindingFixture(html);f.r.materialState=f.state;f.library(['a']);const meshes=Array.from({length:1000},(_,i)=>f.mesh('mesh-'+i));meshes.forEach(f.invoke);const before=f.counters.materialCalls;f.api.withRenderMaterials(()=>{for(let repeat=0;repeat<4;repeat++)for(const m of meshes)f.invoke(m);});assert.equal(f.counters.materialCalls-before,meshes.length);details.push({materialQueries:4000,materialPublications:f.counters.materialCalls-before});f.api.withRenderMaterials(()=>{const m=meshes[0],first=f.invoke(m);m.materialBindings=null;assert.notEqual(f.invoke(m).bindings,first.bindings);});});
+  await check('Actual native material binding publication runs once per mesh in a frame while shared GPU state stays current',async()=>{const f=materialBindingFixture(html,await loadActualBrowserFrameWasmCore());f.r.materialState=f.state;f.library(['a']);const meshes=Array.from({length:1000},(_,i)=>f.mesh('mesh-'+i));meshes.forEach(f.invoke);const before=f.counters.materialCalls;f.api.withRenderMaterials(()=>{for(let repeat=0;repeat<4;repeat++)for(const m of meshes)f.invoke(m);});assert.equal(f.counters.materialCalls-before,meshes.length);details.push({materialQueries:4000,materialPublications:f.counters.materialCalls-before});f.api.withRenderMaterials(()=>{const m=meshes[0],first=f.invoke(m);m.materialBindings=null;assert.notEqual(f.invoke(m).bindings,first.bindings);});});
   return {pass:true,native:false,checks,details};
  }catch(error){return {pass:false,native:false,checks,details,error:error.stack};}
 }
@@ -553,7 +554,7 @@ const {splineNavigationBoundsChecks} = (() => {
 // No browser/GPU, fixtures on disk, alternate sampling or polygon scene.
 
 function runtime(html,FrameWasmCore){
- const FM=Function('return ('+extractValue(html,'const FM=')+')')();
+ const FM=Function('FrameWasmCore','return ('+extractValue(html,'const FM=')+')')(FrameWasmCore);
  const env={FrameWasmCore,scene:{center:[0,0,0],scale:1},splineDisplays:new Map(),viewIndex:0,shadingMode:'isoparms',elementMode:'object',selected:new Set(),projectionCalls:0,reference:false,navigationScene:null,FM,
   frameNodeByHash:hash=>({id:hash}),splineShown:d=>d.visible!==false,FrameSpline:{isEditable:()=>true},objectWorld:hash=>env.splineDisplays.get(hash).world,splineProjectionKey:()=>'',splineProjection:d=>d.cache,frameViewKind:()=>env.ortho?2:0,
   cameraRay:(x,y)=>env.ortho?{origin:[x,-y,3.2],direction:[0,0,-1]}:{origin:[0,0,3.2],direction:[x,-y,-1]}};
@@ -770,7 +771,7 @@ export async function bakedClonerSelectionChecks(){
 export async function affineSourceInvalidationChecks() {
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
-    const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),FM=Function('return ('+extractValue(html,'const FM=')+')')(),locals=new Map(),parents=new Map(),types=new Map(),refs=new Map(),pivots=new Map(),constraints=new Map(),worldOverrides=new Map();
+    const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),FM=Function('FrameWasmCore','return ('+extractValue(html,'const FM=')+')')(await loadActualBrowserFrameWasmCore()),locals=new Map(),parents=new Map(),types=new Map(),refs=new Map(),pivots=new Map(),constraints=new Map(),worldOverrides=new Map();
 const add=(hash,parent,matrix=FM.I(),type='group')=>{locals.set(hash,matrix);parents.set(hash,parent);types.set(hash,type);return hash;},parent=hash=>types.get(parents.get(hash))==='cloner'?null:parents.get(hash),world=hash=>worldOverrides.get(hash)||(parent(hash)?FM.mul(world(parent(hash)),locals.get(hash)):locals.get(hash))||FM.I(),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<=2e-8*Math.max(1,Math.abs(v),Math.abs(b[i]))));
 add('root',null);add('stock','root',FM.translation([1000,20,-5]));add('family','stock',FM.translation([30,40,50]));add('source','family',FM.translation([4,5,6]),'spline');add('target','root',FM.translation([-80,7,13]));add('outer','target',FM.translation([21,-12,4]),'instance');add('inner','stock',FM.translation([17,2,3]),'instance');refs.set('familyRef',{nativeHash:'family'});refs.set('stockRef',{nativeHash:'stock'});pivots.set('family',FM.translation([2,3,4]));pivots.set('stock',FM.translation([5,6,7]));pivots.set('source',FM.translation([1,2,3]));
 const relativeSource=extractBetween(html,'function objectRelativeFrame(','function splineInFrame('),occurrenceSource=extractBetween(html,'function splineOccurrenceFrame(','function instanceCreationFrame(');

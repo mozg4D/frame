@@ -454,7 +454,7 @@ export async function runBrowserSuite(suiteName, stages, {
       const out = (await (delegateReload ? fn(fixture, {reloadPage: async () => { await fixture.reload(); return documents.at(-1); }, session: activeSession}) : fn(fixture, {session: activeSession}))) ?? {pass: true};
       await collect();
       const consoleCheck = consumeExpectedConsoleErrors(fixtureConsole, out.expectedConsoleErrors || []);
-      report.consoleErrors.push(...consoleCheck.unexpected.map(m => `${stageName}: ${m.text}`));
+      report.consoleErrors.push(...consoleCheck.unexpected.map(text => `${stageName}: ${text}`));
       out.gpu = {validation: documents.map(d => d.validation).filter(Boolean).join('\n') || null, uncaptured: documents.flatMap(d => d.uncaptured || []), documents};
       if (documents.some(failed) || out.checks?.some(c => c?.pass === false)) {
         out.pass = false;

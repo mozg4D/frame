@@ -1387,6 +1387,16 @@ export async function wasmContractMatrix() {
       assert.equal(api.exports.frame_wasm_duplicate_rows_v1(ptr,n),0);
     }
     const place=api.exports.frame_wasm_position_v1,replay=api.exports.frame_wasm_replay_position_v1;
+    const mixed=[1e200,0,0,0,0,1,0,0,0,0,-1e-200,0,0,0,0,1];
+    const inverse=core.inverseAffine(mixed);
+    assert.equal(inverse[0],1e-200);
+    assert.equal(inverse[10],-1e200);
+    mixed[14]=1e200;
+    assert.equal(core.inverseAffine(mixed,true),false);
+    assert.throws(()=>core.inverseAffine(mixed),/Singular transformation/);
+    mixed[14]=mixed[10]=0;
+    assert.equal(core.inverseAffine(mixed,true),false);
+    assert.equal(inverse[10],-1e200);
     for(const ptr of [0,end-265,end-256,0xfffffff8])assert.equal(place(ptr,0,42.25,0),0);
     for(const ptr of [0,end-145,end-136,0xfffffff8])assert.equal(replay(ptr,1),0);
     assert.equal(place(end-264,7,1,0),0);
@@ -1442,54 +1452,74 @@ export async function wasmContractMatrix() {
         assert.equal(rf[1],1e155);
       }finally{api.exports.frame_wasm_free(rp);}
     }
-    // Portable numeric scrub ABI matrix (88B align 8)
+    // Portable numeric scrub ABI matrix (48B align 8 state, args by value)
     {
-      const scrub=api.exports.frame_wasm_numeric_scrub_step_v1;
+      const step=api.exports.frame_wasm_numeric_step_v1, edit=api.exports.frame_wasm_numeric_edit_v1;
+      assert.equal(step(1000,1,0,1e-6,0,0,0,1,1),100);
+      assert.equal(step(1000,1,0,1e-6,0,0,1,0,0),1);
+      assert.equal(step(1000,1,0,1e-6,0,1,1,0,1),1);
+      assert.equal(step(1000,10,.5,1e-6,1,4,1,1,1),.5);
+      assert.equal(edit(-1.5,1,-Infinity,Infinity,0,1,0),-1);
+      assert.equal(edit(10.6,1,0,10.5,0,1,1),10);
+      assert.ok(Number.isNaN(step(1,0,1,0,0,4,0,0,0))&&Number.isNaN(edit(1,1,5,1,0,0,0)));
+      const scrub=api.exports.frame_wasm_numeric_scrub_step_v2;
       assert.equal(typeof scrub,'function');
-      assert.equal(scrub(0),-1);
-      assert.equal(scrub(end-87),-1);
-      assert.equal(scrub(end-84),-1); // unaligned (8-byte alignment required)
-      const sp=api.exports.frame_wasm_alloc(88);
+      assert.equal(scrub(0,6,0,1,-Infinity,Infinity,0,1e-6,0,0),-1);
+      assert.equal(scrub(end-40,6,0,1,-Infinity,Infinity,0,1e-6,0,0),-1); // partial packet
+      assert.equal(scrub(end-44,6,0,1,-Infinity,Infinity,0,1e-6,0,0),-1); // unaligned (8-byte alignment required)
+      const sp=api.exports.frame_wasm_alloc(48);
       assert.ok(sp);
       try{
-        const sf=new Float64Array(api.memory.buffer,sp,11);
-        const si=new Int32Array(api.memory.buffer,sp,22);
-        const su=new Uint32Array(api.memory.buffer,sp,22);
-        const setScrub=(opts={})=>{
-          sf[0]=opts.minVal??-Infinity;sf[1]=opts.maxVal??Infinity;
-          sf[2]=opts.stepFixed??0;sf[3]=opts.minStep??1e-6;sf[4]=opts.unit??1;
-          sf[5]=opts.dx??0;sf[6]=opts.dy??0;
-          sf[7]=opts.value??0;sf[8]=opts.accum??0;sf[9]=opts.crossing??1;
-          si[20]=opts.prec??0;su[21]=opts.flags??0;
+        const sf=new Float64Array(api.memory.buffer,sp,6);
+        const setState=(opts={})=>{
+          sf[0]=opts.value??0;sf[1]=opts.accum??0;sf[2]=opts.crossing??1;
+          sf[3]=opts.origin??0;sf[4]=opts.originStep??1;sf[5]=opts.travel??0;
         };
-        // Invalid unit / NaN / min>max
-        setScrub({unit:0});assert.equal(scrub(sp),-1);
-        setScrub({minVal:5,maxVal:1});assert.equal(scrub(sp),-1);
-        setScrub({dx:NaN});assert.equal(scrub(sp),-1);
+        const runScrub=(opts={})=>scrub(
+          sp,opts.dx??0,opts.dy??0,opts.unit??1,opts.minVal??-Infinity,opts.maxVal??Infinity,
+          opts.stepFixed??0,opts.minStep??1e-6,opts.prec??0,opts.flags??0);
+        // Invalid unit / NaN / min>max reject without mutating state
+        setState({value:7,accum:2,crossing:0.5});
+        assert.equal(runScrub({unit:0,dx:6}),-1);assert.deepEqual([...sf.slice(0,3)],[7,2,0.5]);
+        assert.equal(runScrub({minVal:5,maxVal:1,dx:6}),-1);assert.deepEqual([...sf.slice(0,3)],[7,2,0.5]);
+        assert.equal(runScrub({dx:NaN}),-1);assert.deepEqual([...sf.slice(0,3)],[7,2,0.5]);
+        // Zero displacement returns 0 without mutating state
+        setState({value:1.234567891234567,accum:0,crossing:0.1});
+        assert.equal(runScrub({dx:0,dy:0}),0);assert.equal(sf[0],1.234567891234567);
         // Sub-6-DIP accumulation returns 0 without stepping
-        setScrub({value:1,dx:4,crossing:0.1});
-        assert.equal(scrub(sp),0);assert.equal(sf[7],1);assert.equal(sf[8],4);
-        // 0.1 + 0.1 + 0.1 === 0.3 exact (precision-12)
-        setScrub({value:0,dx:18,stepFixed:0.1,crossing:0.1,flags:4});
-        assert.equal(scrub(sp),1);assert.equal(sf[7],0.3);
+        setState({value:1,crossing:0.1});
+        assert.equal(runScrub({dx:4}),0);assert.equal(sf[0],1);assert.equal(sf[1],4);
+        // 0.1 + 0.1 + 0.1 === 0.3 exact without precision12
+        setState({value:0,crossing:0.1});
+        assert.equal(runScrub({dx:18,stepFixed:0.1,flags:4}),1);assert.equal(sf[0],0.3);
+        // Exact 2275800000000 + 17, one move vs 102 x 1px, and reversal
+        setState({value:2275800000000,crossing:1});
+        assert.equal(runScrub({dx:102,stepFixed:1,flags:4}),1);assert.equal(sf[0],2275800000017);assert.equal(sf[1],0);
+        setState({value:2275800000000,crossing:1});
+        for(let i=0;i<102;i++)assert.ok(runScrub({dx:1,stepFixed:1,flags:4})>=0);
+        assert.equal(sf[0],2275800000017);assert.equal(sf[1],0);
+        assert.equal(runScrub({dx:-12,stepFixed:1,flags:4}),1);assert.equal(sf[0],2275800000015);
+        // +1e9 px fixed 0.1 -> 16666666.6 remainder 4 (no notch cap)
+        setState({value:0,crossing:0.1});
+        assert.equal(runScrub({dx:1e9,stepFixed:0.1,flags:4}),1);assert.equal(sf[0],16666666.6);assert.equal(sf[1],4);
         // Zero-crossing retains crossing step
-        setScrub({value:0,dx:6,crossing:0.05});
-        assert.equal(scrub(sp),1);assert.equal(sf[7],0.05);
+        setState({value:0,crossing:0.05});
+        assert.equal(runScrub({dx:6}),1);assert.equal(sf[0],0.05);
         // Overflow stops cleanly without clamping to minVal (-1.797e308)
-        setScrub({minVal:-1e308,maxVal:1e308,value:1e308,dx:6,stepFixed:1e308,crossing:1e308,flags:4});
-        assert.equal(scrub(sp),1);assert.equal(sf[7],1e308);
+        setState({value:1e308,crossing:1e308});
+        assert.equal(runScrub({minVal:-1e308,maxVal:1e308,dx:6,stepFixed:1e308,flags:4}),1);assert.equal(sf[0],1e308);
         // Precision floor near 1e-5
-        setScrub({value:1e-5,dx:6,prec:4,flags:8,crossing:1e-4});
-        assert.equal(scrub(sp),1);assert.equal(sf[7],0.0001);
+        setState({value:1e-5,crossing:1e-4});
+        assert.equal(runScrub({dx:6,prec:4,flags:8}),1);assert.equal(sf[0],0.0001);
         // C3-DELTA 6c: crossing <= 0 rejected; post-round clamp; Sterbenz 0.49999999999999994
-        setScrub({value:1,dx:6,crossing:0});assert.equal(scrub(sp),-1);
-        setScrub({value:1,dx:6,crossing:-1});assert.equal(scrub(sp),-1);
-        setScrub({minVal:1e-6,maxVal:1e7,value:1e-5,dx:-6,prec:4,flags:8,crossing:1e-4});
-        assert.equal(scrub(sp),1);assert.equal(sf[7],1e-6);
-        setScrub({minVal:1,maxVal:10.5,value:10,dx:6,stepFixed:1,flags:5,crossing:1});
-        assert.equal(scrub(sp),1);assert.equal(sf[7],10);
-        setScrub({value:0.49999999999999994,dx:6,stepFixed:0,flags:5,crossing:1});
-        assert.equal(scrub(sp),1);assert.equal(sf[7],0);
+        setState({value:1,crossing:0});assert.equal(runScrub({dx:6}),-1);
+        setState({value:1,crossing:-1});assert.equal(runScrub({dx:6}),-1);
+        setState({value:1e-5,crossing:1e-4});
+        assert.equal(runScrub({minVal:1e-6,maxVal:1e7,dx:-6,prec:4,flags:8}),1);assert.equal(sf[0],1e-6);
+        setState({value:10,crossing:1});
+        assert.equal(runScrub({minVal:1,maxVal:10.5,dx:6,stepFixed:1,flags:5}),1);assert.equal(sf[0],10);
+        setState({value:0.49999999999999994,crossing:1});
+        assert.equal(runScrub({dx:6,stepFixed:0,flags:5}),1);assert.equal(sf[0],0);
       }finally{api.exports.frame_wasm_free(sp);}
     }
     const change=api.exports.frame_wasm_change_parent_v1,order=api.exports.frame_wasm_order_selection_v1;

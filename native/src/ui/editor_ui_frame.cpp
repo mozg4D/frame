@@ -174,6 +174,32 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     };
 
+    auto exactFieldOwner = [&](u32 fid) -> u64 {
+        return isMaterialField(fid) ? (static_cast<u64>(activeMaterial_) | (1ull << 63))
+                                    : static_cast<u64>(scene.selectedEntity().raw);
+    };
+    auto fmtFieldDisplay = [&](u32 fid, f64 val, int dec) -> std::string {
+        if (exactNumFieldId_ == fid) {
+            if (exactNumOwner_ == exactFieldOwner(fid) && exactNumValue_ == val &&
+                std::signbit(exactNumValue_) == std::signbit(val)) {
+                return fmtExact(val);
+            }
+            exactNumFieldId_ = kNumNone;
+        }
+        return fmtCompact(val, dec);
+    };
+    auto noteStepDisplay = [&](u32 fid, f64 prev, f64 next, int dec) -> std::string {
+        const std::string text = fmtCompact(next, dec);
+        if (next != prev && text == fmtCompact(prev, dec)) {
+            exactNumFieldId_ = fid;
+            exactNumOwner_   = exactFieldOwner(fid);
+            exactNumValue_   = next;
+            return fmtExact(next);
+        }
+        if (exactNumFieldId_ == fid) exactNumFieldId_ = kNumNone;
+        return text;
+    };
+
     auto beginNumericEdit = [&](u32 fid, bool selectAll) {
         const auto spec = numericFieldSpec(fid, scene, scene.displayUnit().perMeter());
         const bool isMixed = isAttrFieldMixed(scene, fid, state);
@@ -181,7 +207,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         editFieldId_         = fid;
         editStartValue_      = curVal;
         editFieldMixedBlank_ = isMixed;
-        editBuffer_          = isMixed ? std::string{} : fmtCompact(curVal, spec.prec);
+        editBuffer_          = isMixed ? std::string{} : fmtFieldDisplay(fid, curVal, spec.prec);
         editCaret_           = editBuffer_.size();
         editDirty_           = false;
         editSelectAll_       = isMixed ? false : selectAll;
@@ -298,13 +324,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             f64 parsed = 0.0;
             if (editor::parseFiniteExpression(editBuffer_, parsed)) {
                 const auto spec = numericFieldSpec(editFieldId_, scene, scene.displayUnit().perMeter());
-                parsed = clampToNumericSpec(spec, parsed);
+                parsed = editor::numericEdit(toNumericScrubSpec(spec), parsed, false);
                 if (!std::isfinite(parsed)) {
                     if (editSessionMutated_) revertActiveNumericField();
                     else clearNumericEditState();
                     return;
                 }
-                if (spec.isInt) parsed = clampToNumericSpec(spec, std::round(parsed));
+                if (exactNumFieldId_ == editFieldId_) exactNumFieldId_ = kNumNone;
                 if (editSessionMutated_) {
                     if (isCoordEd) {
                         applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, false, meshes, compSel);
@@ -349,16 +375,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     };
 
     auto startNumericScrub = [&](u32 fid) {
+        if (editFieldId_ != kNumNone) commitActiveNumericField(false);
         const auto spec = numericFieldSpec(fid, scene, scene.displayUnit().perMeter());
         scrubFieldId_      = fid;
         scrubStartMouseX_  = input.mouseX;
         scrubStartMouseY_  = input.mouseY;
         scrubPrevMouseX_   = input.mouseX;
         scrubPrevMouseY_   = input.mouseY;
-        scrubAccumDip_     = 0.0;
         scrubStartValue_   = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, state, meshes, compSel);
-        scrubLastValue_    = scrubStartValue_;
-        scrubCrossingStep_ = stepForNumericSpec(spec, scrubStartValue_);
+        scrubState_        = {scrubStartValue_, 0.0, editor::numericStepFor(toNumericScrubSpec(spec), scrubStartValue_)};
         if (fid == kMeshCreaseDeg) pendingCreaseBeforeDeg_ = std::clamp(scrubStartValue_, 0.0, 180.0);
         scrubMutated_      = false;
         scrubEntity_       = scene.selectedEntity();
@@ -830,12 +855,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (editor::parseFiniteExpression(editBuffer_, parsed)) baseVal = parsed;
             }
             const auto spec = numericFieldSpec(editFieldId_, scene, scene.displayUnit().perMeter());
-            const f64 mult = input.shiftDown ? 10.0 : ((input.ctrlDown || input.altDown) ? 0.1 : 1.0);
-            const f64 step = numericWheelArrowStep(editFieldId_, scene, baseVal, scene.displayUnit().perMeter()) * mult;
-            f64 nextVal = clampToNumericSpec(spec, baseVal + (input.keyPressed == VK_UP ? step : -step));
+            const auto numeric = toNumericScrubSpec(spec);
+            const f64 step = editor::numericStepFor(numeric, baseVal, true, input.shiftDown, input.altDown);
+            const f64 nextVal = editor::numericEdit(numeric, baseVal + (input.keyPressed == VK_UP ? step : -step), true);
             if (!std::isfinite(nextVal)) { editSelectAll_ = false; }
             else {
-            if (spec.isInt) nextVal = clampToNumericSpec(spec, std::round(nextVal));
             if (editFieldId_ >= kPosX && editFieldId_ <= kSclZ) {
                 applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, nextVal, false, meshes, compSel);
                 if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
@@ -846,7 +870,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (ev != EditorHostEvent::None) hostEvent = ev;
             }
             editStartValue_      = nextVal;
-            editBuffer_          = fmtCompact(nextVal, spec.prec);
+            editBuffer_          = noteStepDisplay(editFieldId_, baseVal, nextVal, spec.prec);
             editCaret_           = editBuffer_.size();
             editDirty_           = false;
             editFieldMixedBlank_ = false;
@@ -1116,7 +1140,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (std::abs(dy) >= 4.0f * sc && std::abs(dy) >= std::abs(dx) * 0.35f) {
                 const u32 promoteFid = pendingNumScrubField_;
                 pendingNumScrubField_ = kNumNone;
-                if (editFieldId_ != kNumNone) commitActiveNumericField(false);
                 startNumericScrub(promoteFid);
                 scrubPrevMouseX_          = pendingNumScrubStartX_;
                 scrubPrevMouseY_          = pendingNumScrubStartY_;
@@ -1175,10 +1198,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     if (ev != EditorHostEvent::None) hostEvent = ev;
                 }
             }
+            if (exactNumFieldId_ == scrubFieldId_) exactNumFieldId_ = kNumNone;
             scrubFieldId_             = kNumNone;
             scrubMutated_             = false;
             scrubIsCompCoord_         = false;
-            scrubAccumDip_            = 0.0;
+            scrubState_               = {};
             scrubBeforeAttr_.clear();
             suppressNextNumEditClick_ = false;
         } else if (input.leftDown) {
@@ -1192,16 +1216,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             scrubPrevMouseY_ = input.mouseY;
 
             const auto spec = numericFieldSpec(scrubFieldId_, scene, scene.displayUnit().perMeter());
-            editor::NumericScrubState scrubState{scrubLastValue_, scrubAccumDip_, scrubCrossingStep_};
+            const f64 prevVal = scrubState_.value;
             const i32 scrubRc = editor::advanceNumericScrub(
-                toNumericScrubSpec(spec), scrubState,
+                toNumericScrubSpec(spec), scrubState_,
                 static_cast<f64>(rawDx) / static_cast<f64>(sc),
                 static_cast<f64>(rawDy) / static_cast<f64>(sc));
-            if (scrubRc >= 0) scrubAccumDip_ = scrubState.accum;
             if (scrubRc > 0) {
-                scrubCrossingStep_ = scrubState.crossing;
-                const f64 curVal = scrubState.value;
-                scrubLastValue_ = curVal;
+                const f64 curVal = scrubState_.value;
                 if (isCoordScrub) {
                     applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), scrubFieldId_, curVal, false, meshes, compSel);
                     if (uvProjDirty_) hostEvent = EditorHostEvent::UvProjectionEdited;
@@ -1213,9 +1234,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     if (ev != EditorHostEvent::None) hostEvent = ev;
                 }
                 scrubMutated_ = true;
+                const std::string steppedText = noteStepDisplay(scrubFieldId_, prevVal, curVal, spec.prec);
                 if (editFieldId_ == scrubFieldId_) {
                     editStartValue_      = curVal;
-                    editBuffer_          = fmtCompact(curVal, spec.prec);
+                    editBuffer_          = steppedText;
                     editCaret_           = editBuffer_.size();
                     editDirty_           = false;
                     editSelectAll_       = false;
@@ -1261,7 +1283,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             const auto& rs = scrubBeforeRoots_[0];
                             scene.setLocalTransform(rs.id, rs.beforeLocal);
                             scene.setObjectPositionMm(rs.id, scrubFieldId_ - kPosX,
-                                                      scrubLastValue_ * (1000.0 / scene.displayUnit().perMeter()),
+                                                      scrubState_.value * (1000.0 / scene.displayUnit().perMeter()),
                                                       gizmo.coordSpace() != editor::CoordSpace::World, true);
                         } else if (!scrubBeforeRoots_.empty()) {
                             TransformDeltaEntry entry{};
@@ -1313,17 +1335,17 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 } else if (!scrubBeforeAttr_.empty()) {
                     scene.finishAttributes(scrubBeforeAttr_, "Edit Attributes");
                 } else if (scrubFieldId_ == kMeshCreaseDeg) {
-                    finishCreaseEdit(scrubStartValue_, scrubLastValue_);
-                } else if (scrubLastValue_ != scrubStartValue_) {
+                    finishCreaseEdit(scrubStartValue_, scrubState_.value);
+                } else if (scrubState_.value != scrubStartValue_) {
                     applyLightOrGenField(scene, scrubFieldId_, scrubStartValue_, false);
-                    const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubLastValue_, true);
+                    const EditorHostEvent ev = applyLightOrGenField(scene, scrubFieldId_, scrubState_.value, true);
                     if (ev != EditorHostEvent::None) hostEvent = ev;
                 }
             }
             scrubFieldId_     = kNumNone;
             scrubMutated_     = false;
             scrubIsCompCoord_ = false;
-            scrubAccumDip_    = 0.0;
+            scrubState_       = {};
             scrubBeforeAttr_.clear();
         }
     }
@@ -1440,33 +1462,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
 
-    // Tree Show/Enable drag painting (live preview during drag, Escape reverts all with 0 Undo, release commits 1 batch Undo!)
+    // Preview each touched row once. A Camera can additionally change a peer.
+    const auto paintTreeRow = [&](u32 slot) {
+        if (treePaintIsEnable_ && !canEntityDisable(scene.kinds()[slot])) return;
+        const auto id = scene.entityIds()[slot];
+        if (treePaintSeen_.insert(id.raw).second)
+            scene.setPropertyFlag(id, treePaintIsEnable_, treePaintVal_, &treePaintOriginals_);
+    };
     if (treePainting_) {
-        if (input.keyPressed == VK_ESCAPE) {
-            for (const auto& [eid, origVal] : treePaintOriginals_) {
-                if (!scene.isAlive(eid)) continue;
-                if (treePaintIsEnable_) scene.setEnabled(eid, origVal);
-                else                    scene.setVisible(eid, origVal);
-            }
+        if (input.keyPressed == VK_ESCAPE || !input.leftDown) {
+            scene.finishPropertyPaint(treePaintIsEnable_, treePaintOriginals_, input.keyPressed != VK_ESCAPE);
             treePainting_ = false;
             treePaintSeen_.clear();
-            treePaintOriginals_.clear();
-        } else if (!input.leftDown) {
-            std::vector<std::pair<EntityId, bool>> paintedChanges;
-            paintedChanges.reserve(treePaintOriginals_.size());
-            for (const auto& [eid, origVal] : treePaintOriginals_) {
-                if (!scene.isAlive(eid)) continue;
-                if (treePaintIsEnable_) scene.setEnabled(eid, origVal);
-                else                    scene.setVisible(eid, origVal);
-                paintedChanges.emplace_back(eid, treePaintVal_);
-            }
-            if (!paintedChanges.empty()) {
-                if (treePaintIsEnable_) scene.setEnabledBatchWithUndo(paintedChanges);
-                else                    scene.setVisibleBatchWithUndo(paintedChanges);
-            }
-            treePainting_ = false;
-            treePaintSeen_.clear();
-            treePaintOriginals_.clear();
         } else {
             const f32 colX0 = treePaintIsEnable_ ? lastEnColX0_ : lastVisColX0_;
             const f32 colX1 = treePaintIsEnable_ ? lastEnColX1_ : lastVisColX1_;
@@ -1480,21 +1487,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         const u32 rowIdx = firstRow + off;
                         if (rowIdx < totalRows) {
                             const u32 slot = flatFastPath_ ? rowIdx : treeRows_[rowIdx].denseSlot;
-                            const EntityId eid = scene.entityIds()[slot];
-                            if (!treePaintSeen_.contains(eid.raw)) {
-                                treePaintSeen_.insert(eid.raw);
-                                if (treePaintIsEnable_) {
-                                    if (canEntityDisable(scene.kinds()[slot])) {
-                                        const bool orig = (scene.flags()[slot] & kEntityEnabled) != 0;
-                                        treePaintOriginals_.emplace_back(eid, orig);
-                                        scene.setEnabled(eid, treePaintVal_);
-                                    }
-                                } else {
-                                    const bool orig = (scene.flags()[slot] & kEntityVisible) != 0;
-                                    treePaintOriginals_.emplace_back(eid, orig);
-                                    scene.setVisible(eid, treePaintVal_);
-                                }
-                            }
+                            paintTreeRow(slot);
                         }
                         break;
                     }
@@ -1703,7 +1696,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (showMultPlaceholder) {
                 yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
             } else {
-                yoga.addText(editing ? editBuffer_ : fmtCompact(val, decimals),
+                yoga.addText(editing ? editBuffer_ : fmtFieldDisplay(fieldId, val, decimals),
                              FontKind::Mono, 14.0f,
                              editing ? packRgba8(255, 255, 255, 255) : effValCol);
             }
@@ -1770,7 +1763,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (showMult) {
                 yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
             } else {
-                yoga.addText(ed ? editBuffer_ : fmtCompact(vals[i], dec), FontKind::Mono, 14.0f,
+                yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(fids[i], vals[i], dec), FontKind::Mono, 14.0f,
                              ed ? packRgba8(255, 255, 255, 255) : vCol);
             }
             yoga.endBox();
@@ -2990,7 +2983,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 const u32 nId = yoga.beginBox(inp, kActNumEditBase + rf[i]);
                                 if (ed) activeNumEditNode = nId;
                                 if (showM) yoga.addText("multiple", FontKind::Mono, 14.0f, palette::kTextDim);
-                                else yoga.addText(ed ? editBuffer_ : fmtCompact(rv[i], 0), FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
+                                else yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(rf[i], rv[i], 0), FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
                                 yoga.endBox();
                             }
                             yoga.endBox(); yoga.endBox();
@@ -3266,7 +3259,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             inp.blocksViewportInput = true;
                             const u32 nId = yoga.beginBox(inp, kActNumEditBase + hslFids[i]);
                             if (ed) activeNumEditNode = nId;
-                            yoga.addText(ed ? editBuffer_ : fmtCompact(hslVals[i], 1),
+                            yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(hslFids[i], hslVals[i], 1),
                                          FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : hslValCol);
                             yoga.endBox();
 
@@ -3381,7 +3374,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         inp.blocksViewportInput = true;
                         const u32 nId = yoga.beginBox(inp, kActNumEditBase + fieldId);
                         if (ed) { activeNumEditNode = nId; activeNumEditPadDip = 3.0f; }
-                        yoga.addText(ed ? editBuffer_ : fmtCompact(val, dec),
+                        yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(fieldId, val, dec),
                                      FontKind::Mono, 14.0f, ed ? packRgba8(255, 255, 255, 255) : mValCol);
                         yoga.endBox();
 
@@ -3786,7 +3779,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 inp.blocksViewportInput = true;
                 const u32 nId = yoga.beginBox(inp, kActNumEditBase + fid);
                 if (ed) activeNumEditNode = nId;
-                yoga.addText(ed ? editBuffer_ : fmtCompact(val, 0), FontKind::Mono, 14.0f, palette::kTextEdit);
+                yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(fid, val, 0), FontKind::Mono, 14.0f, palette::kTextEdit);
                 yoga.endBox();
             };
 
@@ -4008,7 +4001,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     if (ed) activeNumEditNode = nId;
                     if (hasSel && !disabled) {
                         const u32 tc = ed ? packRgba8(255, 255, 255, 255) : channelColor(ch, palette::kTextEdit);
-                        yoga.addText(ed ? editBuffer_ : fmtCompact(val, 4), FontKind::Mono, 14.0f, tc);
+                        yoga.addText(ed ? editBuffer_ : fmtFieldDisplay(fid, val, 4), FontKind::Mono, 14.0f, tc);
                     }
                     yoga.endBox();
                 };
@@ -5615,11 +5608,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const u32 fid = wheelFid;
             const auto spec = numericFieldSpec(fid, scene, scene.displayUnit().perMeter());
             const f64 cur = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, state, meshes, compSel);
-            const f64 mult = input.shiftDown ? 10.0 : (input.altDown ? 0.1 : 1.0);
-            const f64 step = numericWheelArrowStep(fid, scene, cur, scene.displayUnit().perMeter()) * mult;
-            f64 nextVal = clampToNumericSpec(spec, cur + (input.wheelDelta > 0.0f ? step : -step));
+            const auto numeric = toNumericScrubSpec(spec);
+            const f64 step = editor::numericStepFor(numeric, cur);
+            const f64 nextVal = editor::numericEdit(numeric, cur + (input.wheelDelta > 0.0f ? step : -step), true);
             if (std::isfinite(nextVal)) {
-            if (spec.isInt) nextVal = clampToNumericSpec(spec, std::round(nextVal));
             if (fid >= kPosX && fid <= kSclZ) {
                 applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, nextVal, true, meshes, compSel);
                 if (uvProjDirty_) hostEvent = EditorHostEvent::UvProjectionEdited;
@@ -5630,9 +5622,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 const EditorHostEvent ev = applyLightOrGenField(scene, fid, nextVal, true);
                 if (ev != EditorHostEvent::None) hostEvent = ev;
             }
+            const std::string steppedText = noteStepDisplay(fid, cur, nextVal, spec.prec);
             if (editFieldId_ == fid) {
                 editStartValue_      = nextVal;
-                editBuffer_          = fmtCompact(nextVal, spec.prec);
+                editBuffer_          = steppedText;
                 editCaret_           = editBuffer_.size();
                 editDirty_           = false;
                 editSelectAll_       = false;
@@ -5897,39 +5890,20 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             assetDragging_   = false;
             assetDragStartX_ = input.mouseX;
             assetDragStartY_ = input.mouseY;
-        } else if (actPressed >= kActRowShowBase && actPressed < kActRowShowBase + 100000u) {
-            const u32 off = actPressed - kActRowShowBase;
+        } else if ((actPressed >= kActRowShowBase && actPressed < kActRowShowBase + 100000u) ||
+                   (actPressed >= kActRowEnableBase && actPressed < kActRowEnableBase + 100000u)) {
+            const bool enable = actPressed >= kActRowEnableBase;
+            const u32 off = actPressed - (enable ? kActRowEnableBase : kActRowShowBase);
             const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
+            const u32 firstRow = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
             if (firstRow + off < totalRows) {
-                const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
-                const EntityId eid = scene.entityIds()[sl];
-                const bool origVis = (scene.flags()[sl] & kEntityVisible) != 0;
-                treePainting_      = true;
-                treePaintIsEnable_ = false;
-                treePaintVal_      = !origVis;
+                const u32 slot = flatFastPath_ ? firstRow + off : treeRows_[firstRow + off].denseSlot;
+                treePainting_ = true;
+                treePaintIsEnable_ = enable;
+                treePaintVal_ = !(scene.flags()[slot] & (enable ? kEntityEnabled : kEntityVisible));
                 treePaintSeen_.clear();
                 treePaintOriginals_.clear();
-                treePaintSeen_.insert(eid.raw);
-                treePaintOriginals_.emplace_back(eid, origVis);
-                scene.setVisible(eid, treePaintVal_);
-            }
-        } else if (actPressed >= kActRowEnableBase && actPressed < kActRowEnableBase + 100000u) {
-            const u32 off = actPressed - kActRowEnableBase;
-            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-            const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
-            if (firstRow + off < totalRows) {
-                const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
-                const EntityId eid = scene.entityIds()[sl];
-                const bool origEn = (scene.flags()[sl] & kEntityEnabled) != 0;
-                treePainting_      = true;
-                treePaintIsEnable_ = true;
-                treePaintVal_      = !origEn;
-                treePaintSeen_.clear();
-                treePaintOriginals_.clear();
-                treePaintSeen_.insert(eid.raw);
-                treePaintOriginals_.emplace_back(eid, origEn);
-                scene.setEnabled(eid, treePaintVal_);
+                paintTreeRow(slot);
             }
         } else if (actPressed >= kActRowTagMatBase && actPressed < kActRowTagMatBase + 100000u) {
             const u32 rel = actPressed - kActRowTagMatBase;

@@ -184,7 +184,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
     scrubFieldId_             = kNumNone;
     scrubMutated_             = false;
     scrubIsCompCoord_         = false;
-    scrubAccumDip_            = 0.0;
+    scrubState_               = {};
     scrubBeforeRoots_.clear();
     scrubBeforeAttr_.clear();
     pendingNumScrubField_     = kNumNone;
@@ -237,14 +237,9 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         browserMarqueePrevSel_.clear();
     }
     if (treePainting_) {
-        for (const auto& [eid, origVal] : treePaintOriginals_) {
-            if (!scene.isAlive(eid)) continue;
-            if (treePaintIsEnable_) scene.setEnabled(eid, origVal);
-            else                    scene.setVisible(eid, origVal);
-        }
+        scene.finishPropertyPaint(treePaintIsEnable_, treePaintOriginals_, false);
         treePainting_ = false;
         treePaintSeen_.clear();
-        treePaintOriginals_.clear();
     }
     // P1-11: Focus-loss shares exact Escape rollback for Curves drag and UV drag!
     if (curvesDragKind_ != 0u) {

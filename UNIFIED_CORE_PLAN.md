@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**[U4d](native/WEB_SYNC.md#u4d-stock-expressions-and-mesh-export) shares stock traversal, expression parsing, Patch UV statistics and STL triangle encoding. U3 document ownership and broad manual acceptance remain open.** Retain the [four native argument extensions](#u3-document-editing-and-input). A candidate for user review must pass the [acceptance checklist](#manual-acceptance).
+**[U4e](native/WEB_SYNC.md#u4e-affine-inverse-camera-ownership-numeric-scrubbing-and-instanced-glb) shares balanced Float64 affine inversion, competing Camera Enable ownership, Float64 numeric scrubbing v2 and GLB projection. U3 document ownership and broad manual acceptance remain open.** Retain the [four native argument extensions](#u3-document-editing-and-input). A candidate for user review must pass the [acceptance checklist](#manual-acceptance).
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -109,7 +109,7 @@ U0–U2 established the initial route. U3 expands document ownership. Move each 
 
 ### U3. Document, editing and input
 
-The [current evidence](native/evidence/U4d.json) distinguishes shared calculations from complete operations. Keep the existing Target, hierarchy, spline, navigation, author data, Instance, copy, Scene Doc, command and history regressions. Native callers still use additional arguments for `fields.list`, `fields.read`, `fields.write` and `authorData.replace`. Check the [shared tests](tests/shared-contract-suite.mjs) and [native callers](native/src/tests/main_tests.cpp) before changing any of those envelopes.
+The [current evidence](native/evidence/U4e.json) distinguishes shared calculations from complete operations. Keep the existing Target, hierarchy, spline, navigation, author data, Instance, copy, Scene Doc, command and history regressions. Native callers still use additional arguments for `fields.list`, `fields.read`, `fields.write` and `authorData.replace`. Check the [shared tests](tests/shared-contract-suite.mjs) and [native callers](native/src/tests/main_tests.cpp) before changing any of those envelopes.
 
 - [ ] Move identity, creation defaults, names, ordering, hierarchy validation, visibility, enable, Solo, presets, group, duplicate, copy, paste, delete, reparent, rescale and Make Editable to the shared document. Reuse `scene_creation.cpp`, `scene_hierarchy.cpp` and `scene_properties.cpp`. Retire the corresponding JS authoring decisions and direct native UI mutations.
 - [ ] Unify world and object coordinates, pivots, shear, mirrored occurrences, Target, camera constraints, bounds, numeric expressions and display rounding. Keep typed input separate from display formatting. Preserve the playhead, camera navigation and user selection across unrelated history.

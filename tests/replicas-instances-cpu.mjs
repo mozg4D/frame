@@ -64,7 +64,7 @@ export async function instanceSplineCPUChecks(){
   });
   const mixedCopy=add('mixedCopy','instance',null,'hmixed');
   check('Mixed group Instance filters each leaf without duplicating or losing occurrence frames',()=>assert.deepEqual(api.profileSources([mixedCopy],null,true).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['profile',['mixedCopy']]]));
-  const FM=Function('return ('+extractValue(html,'const FM=')+')')(),worlds=new Map(),pivots=new Map();
+  const FM=Function('FrameWasmCore','return ('+extractValue(html,'const FM=')+')')(frameWasm),worlds=new Map(),pivots=new Map();
   const functions=extractBetween(html,'function splineOccurrenceFrame(','function instanceCreationFrame('),math=Function('FM','objectWorld','objectPivot','objectReference','objectRelativeFrame',functions+';return {splineOccurrenceFrame,splineOccurrencePivot};')(FM,h=>worlds.get(h)||FM.I(),h=>pivots.get(h)||FM.I(),objectReference,(from,to)=>FM.mul(FM.inv(worlds.get(to)||FM.I()),worlds.get(from)||FM.I())),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<1e-8),JSON.stringify({a:[...a],b:[...b]}));
   worlds.set('hsource',FM.translation([4800,200,30]));pivots.set('hsource',FM.translation([5,7,0]));worlds.set('hcopy',FM.translation([120,230,340]));worlds.set('hex',FM.translation([-10,20,30]));
   check('Source stock placement cancels, authored source pivot stays at occurrence origin',()=>{const m=math.splineOccurrenceFrame('hsource','hex',[copy]);near(FM.point(m,[5,7,0]),[130,210,310]);near(FM.point(m,[15,27,0]),[140,230,310]);});
@@ -286,7 +286,8 @@ function part(a,b){
 }
 const snippets=part('function bindNumber(input,o){',"FrameViewWindows.onDocument('pointerdown',e=>{if(numericSession")+
  part('const frameClonerCountFields=',"FrameViewWindows.onDocument('pointerdown',");
-const setup=new Function('stat',`
+const numericCore=await (await import('./wasm-browser-core.mjs')).loadActualBrowserFrameWasmCore();
+const setup=new Function('stat','FrameWasmCore',`
  ${snippets}
  class Control extends EventTarget {
    constructor(){super();this.open=false;this.textContent='Cancel';this.dataset={};this.style={};this.value='';}
@@ -325,7 +326,7 @@ const setup=new Function('stat',`
  };
  return {owner,selected,engine,controls,make};
 `);
-const fresh=x=>{const stat={estimates:[],history:[],attempts:[],dialogs:0,restored:0,errors:[],...x};return {stat,...setup(stat)};};
+const fresh=x=>{const stat={estimates:[],history:[],attempts:[],dialogs:0,restored:0,errors:[],...x};return {stat,...setup(stat,numericCore)};};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 const type=(input,value)=>{input.focus();input.value=String(value);input.fire('input');};
 const key=(input,name)=>input.fire('keydown',{key:name});

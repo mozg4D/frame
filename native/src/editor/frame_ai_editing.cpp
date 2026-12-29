@@ -232,7 +232,7 @@ struct ObjectTransform {
     }
 
     const char* stage(bool editPivot, bool stretchOnly = false) {
-        if (std::abs(delta.determinant3x3()) < 1e-24) return "Transform is not invertible";
+        if (!delta.invertible()) return "Transform is not invertible";
         auto isIdentityMat = [](const Mat4d& m) -> bool {
             const Mat4d idM = Mat4d::identity();
             for (int i = 0; i < 16; ++i) {
@@ -1603,7 +1603,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     target.m[13] *= 0.001;
                     target.m[14] *= 0.001;
                     target.m[15] = 1.0;
-                    if (std::abs(target.determinant3x3()) < 1e-24) {
+                    if (!target.invertible()) {
                         return {false, "matrix must be invertible"};
                     }
                 } else {
@@ -1648,7 +1648,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         target.m[12] = posM.x;             target.m[13] = posM.y;             target.m[14] = posM.z;
                         target.m[15] = 1.0;
                     }
-                    if (std::abs(target.determinant3x3()) < 1e-24) {
+                    if (!target.invertible()) {
                         return {false, "Transform is not invertible"};
                     }
                 }
@@ -1687,10 +1687,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                           ? stagedWorldOf(stagedWorldOf, pSlot)
                                           : Mat4d::identity();
                 if (worldSpace) {
-                    const Mat4d invParent = Mat4d::inverseAffine(parentW);
-                    if (!mat4dAllFinite(invParent)) return {false, "Transform overflows finite range"};
+                    Mat4d invParent;
+                    if (!Mat4d::tryInverseAffine(parentW, invParent)) return {false, "Parent transform is not invertible"};
                     const Mat4d local = Mat4d::mulAffine(invParent, p.target);
-                    if (!sceneFrameMatFinite(local) || !sceneFrameMatFinite(p.target)) {
+                    if (!sceneFrameMatFinite(local) || !local.invertible() || !sceneFrameMatFinite(p.target)) {
                         return {false, "Transform overflows finite range"};
                     }
                     stagedLocal[p.id.raw] = local;
@@ -1713,7 +1713,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     if (!scene.isAlive(cur)) continue;
                     const u32 cSl = scene.toDense(cur);
                     const Mat4d cw = stagedWorldOf(stagedWorldOf, cSl);
-                    if (!sceneFrameMatFinite(cw)) return {false, "Transform overflows finite range"};
+                    if (!sceneFrameMatFinite(cw) || !cw.invertible()) return {false, "Transform overflows finite range"};
                     if (scene.kinds()[cSl] != EntityKind::Cloner) {
                         for (EntityId childId : scene.childrenOf(cur)) stack.push_back(childId);
                     }

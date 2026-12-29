@@ -136,29 +136,13 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
     const u32 sl = self.toDense(target);
     const Guid128 tGuid = self.guids()[sl];
 
-    if (p == "visible") {
-        const bool before = (self.flags()[sl] & kEntityVisible) != 0;
-        self.setVisible(target, boolVal);
-        if (log && before != boolVal) {
-            log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(tGuid, EntityMetaField::Visible, before, boolVal));
-        }
-        return true;
-    }
-    if (p == "enabled") {
-        const bool before = (self.flags()[sl] & kEntityEnabled) != 0;
-        if (log && boolVal && !before && self.kinds()[sl] == EntityKind::Camera) {
-            for (u32 ci = 0; ci < self.count(); ++ci) {
-                if (ci != sl && self.kinds()[ci] == EntityKind::Camera &&
-                    (self.flags()[ci] & kEntityEnabled) != 0) {
-                    log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(
-                        self.guids()[ci], EntityMetaField::Enabled, true, false));
-                }
-            }
-        }
-        self.setEnabled(target, boolVal);
-        if (log && before != boolVal) {
-            log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(tGuid, EntityMetaField::Enabled, before, boolVal));
-        }
+    if (p == "visible" || p == "enabled") {
+        const bool enable = p == "enabled";
+        SceneStore::FlagChanges previous;
+        self.setPropertyFlag(target, enable, boolVal, log ? &previous : nullptr);
+        if (log) for (const auto& [id, before] : previous)
+            log->metaOps.push_back(HistoryEntityMetaOp::make(self.guids()[self.toDense(id)],
+                enable ? EntityMetaField::Enabled : EntityMetaField::Visible, before, !before));
         return true;
     }
     if (p == "physics.enabled") {

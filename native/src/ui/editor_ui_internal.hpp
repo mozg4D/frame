@@ -5,7 +5,6 @@
 #include "editor/plugin_host.hpp"
 
 #include "editor/selection_tools.hpp"
-#include "editor/numeric_scrub.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -210,6 +209,7 @@ constexpr u32 kActRowTagQuadPatchBase = 1000000u;
 
 // Compact HTML-style numeric formatting (matches index.html compactNumberText!)
 std::string fmtCompact(f64 v, int maxDecimals = 4);
+std::string fmtExact(f64 v);
 
 std::string fmtCount(u32 v);
 
@@ -263,14 +263,6 @@ std::string withCaretMarker(const std::string& s, size_t caret);
 f64 clampDisplayZero(f64 v, f64 scaleRef);
 
 editor::NumericScrubSpec toNumericScrubSpec(const EditorUi::NumericFieldSpec& spec);
-
-f64 niceLogStep(f64 v);
-
-f64 stepForNumericSpec(const EditorUi::NumericFieldSpec& spec, f64 curVal);
-
-f64 clampToNumericSpec(const EditorUi::NumericFieldSpec& spec, f64 v);
-
-f64 numericWheelArrowStep(u32 fieldId, const SceneStore& scene, f64 curVal, f64 unitScale);
 
 f64 niceGridStep(f64 span, f64 targetDivs);
 

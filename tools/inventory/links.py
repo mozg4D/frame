@@ -614,16 +614,28 @@ def require_expression_links(pc, web, objects, functions, exports, refs):
     return dict(desktop=impl, implementation=impl, wasmExport=abi, wasmStandalone=impl in web)
 
 
-def require_numeric_scrub_links(pc, web, objects, functions, exports, refs):
-    """Verify shared portable C++23 numeric scrub linkage across Desktop and WASM."""
-    impl = 'frame::editor::advanceNumericScrub'
-    abi = 'frame_wasm_numeric_scrub_step_v1'
-    if ({'numeric_scrub.cpp', 'editor_ui_frame.cpp'} - objects
-            or impl not in pc
+def require_affine_inverse_links(pc, web, objects, functions, exports, refs):
+    """Verify balanced Float64 affine inverse linkage across Desktop and WASM."""
+    impl = 'frame::Mat4d::tryInverseAffine'
+    abi = 'frame_wasm_inverse_affine_v1'
+    if ({'frame_ai_editing.cpp', 'position.cpp'} - objects
+            or impl not in pc or impl not in web
             or abi not in (functions & set(exports) & refs)):
-        raise ValueError('Missing portable numeric scrub link evidence')
+        raise ValueError('Missing portable affine inverse link evidence')
     return dict(desktop=impl, implementation=impl, wasmExport=abi,
-                scrubStandalone=impl in pc, wasmScrubStandalone=impl in web)
+                desktopStandalone=impl in pc, wasmStandalone=impl in web)
+
+
+def require_numeric_scrub_links(pc, web, objects, functions, exports, refs):
+    """Verify typed input, keyboard and wheel steps, and scrubbing on both hosts."""
+    impls = ('frame::editor::advanceNumericScrub', 'frame::editor::numericStepFor', 'frame::editor::numericEdit')
+    abis = ('frame_wasm_numeric_scrub_step_v2', 'frame_wasm_numeric_step_v1', 'frame_wasm_numeric_edit_v1')
+    if ({'numeric_scrub.cpp', 'editor_ui_frame.cpp'} - objects or not set(impls) <= pc
+            or not set(abis) <= (functions & set(exports) & refs)):
+        raise ValueError('Missing portable numeric input link evidence')
+    return dict(desktop=impls[0], implementation=impls[0], wasmExport=abis[0],
+                desktopOperations=list(impls), wasmExports=list(abis),
+                scrubStandalone=impls[0] in pc, wasmScrubStandalone=impls[0] in web)
 
 
 def require_fields_links(pc, web, objects, functions, exports, refs):
@@ -1009,6 +1021,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
                    position=dict(desktop=position[0], positionStandalone=position[0] in pc,
                                  positionHelper=position_helper, writeStandalone=position[1] in pc, wasmExports=position_abi),
+                   affineInverse=require_affine_inverse_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

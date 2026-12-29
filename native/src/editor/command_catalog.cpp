@@ -1004,7 +1004,8 @@ constexpr Rule collabRequestInput{.type = Type::Object, .properties = collabRequ
 constexpr CommandSpec definitions[] = {
     {Operation::Ungroup, "scene.ungroup", Atomic | CommitReceipt, ResultType::PromotedObjects,
      R"help(Ungroup selected Group roots, preserving child world transforms in one Undo.)help", &ungroupInput},
-    {Operation::Batch, "api.batch", CommitReceipt, ResultType::BatchReceipt,
+    // Each completed command already owns its reply before entering the batch receipt.
+    {Operation::Batch, "api.batch", CommitReceipt | DetachedReply, ResultType::BatchReceipt,
      R"help(Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.)help", &batchInput},
     {Operation::Group, "scene.group", Atomic | CommitReceipt, ResultType::BranchObject,
      R"help(Group selected roots at the first Browser row, preserving hierarchy and world transforms.)help", &groupInput},

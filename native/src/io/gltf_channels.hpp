@@ -6,6 +6,32 @@
 
 namespace frame::gltf_channels {
 
+// One local projection per shading vertex. Hard seams already have distinct
+// normals, and authored UVs remain face-varying at the host boundary.
+struct Projection {
+    Mat4d inverse, normal;
+
+    bool set(const Mat4d& frame) {
+        if (!Mat4d::tryInverseAffine(frame, inverse)) return false;
+        const auto lengths = frame.columnLengths();
+        const auto scale = std::max({lengths.x, lengths.y, lengths.z});
+        if (!(scale > 0) || !std::isfinite(scale)) return false;
+        for (u32 i = 0; i < 3; ++i) for (u32 j = 0; j < 3; ++j)
+            normal.m[j * 4 + i] = frame.m[i * 4 + j] / scale;
+        return true;
+    }
+
+    bool uv(Vec3f position, Vec3f direction, Vec2f& out) const {
+        const auto q = inverse.transformPoint({position.x, position.y, position.z});
+        const auto n = normal.transformVector({direction.x, direction.y, direction.z});
+        const auto x = std::abs(n.x), y = std::abs(n.y), z = std::abs(n.z);
+        if (x >= y && x >= z) out = {f32((n.x < 0 ? q.z : -q.z) + .5), f32(.5 - q.y)};
+        else if (y >= z) out = {f32(q.x + .5), f32((n.y < 0 ? -q.z : q.z) + .5)};
+        else out = {f32((n.z < 0 ? -q.x : q.x) + .5), f32(.5 - q.y)};
+        return std::isfinite(out.x) && std::isfinite(out.y);
+    }
+};
+
 // Each image uses at most three input textures. A direct link preserves its
 // encoded bytes. Other recipes combine decoded RGBA8 pixels in the export copy.
 enum Kind : u32 { Direct, ReplaceAlpha, MultiplyAlpha, Orm, Occlusion, FlipGreen, Derive, DeriveFlipped };

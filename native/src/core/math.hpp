@@ -269,7 +269,46 @@ struct Mat4d {
         return r;
     }
 
-    // Exact Float64 affine inverse (preserves non-uniform scale, reflection & shear, scale-normalized for extreme scales!)
+    // Balance both sides before scaling. For A = R B C, each result
+    // entry is (B^-1)[i,j] / (C[i] R[j]). Keep powers of two separate so
+    // the ratio of two finite axes need not itself fit in a double.
+    static bool balancedLinearInverse(const Mat4d& a, Mat4d& inv) {
+        int cols[3], rows[3];
+        for (int j = 0; j < 3; ++j) {
+            const auto* p = a.m + 4*j;
+            const f64 scale = std::max({std::abs(p[0]), std::abs(p[1]), std::abs(p[2])});
+            if (!(scale > 0) || !std::isfinite(scale)) return false;
+            cols[j] = std::ilogb(scale);
+        }
+        Mat4d b;
+        for (int i = 0; i < 3; ++i) {
+            int e = std::numeric_limits<int>::min();
+            for (int j = 0; j < 3; ++j) {
+                const auto v = a.m[4*j+i];
+                if (!std::isfinite(v)) return false;
+                if (v) e = std::max(e, std::ilogb(v) - cols[j]);
+            }
+            if (e == std::numeric_limits<int>::min()) return false;
+            rows[i] = e;
+            for (int j = 0; j < 3; ++j) b.m[4*j+i] = std::scalbn(a.m[4*j+i], -e - cols[j]);
+        }
+        const Vec3d x{b.m[0], b.m[1], b.m[2]}, y{b.m[4], b.m[5], b.m[6]}, z{b.m[8], b.m[9], b.m[10]};
+        const Vec3d adj[]{cross(y, z), cross(z, x), cross(x, y)};
+        const f64 det = dot(x, adj[0]);
+        if (!det) return false;
+        int exponent;
+        const auto factor = std::frexp(det, &exponent);
+        for (int i = 0; i < 3; ++i) {
+            const auto v = adj[i];
+            if (!v.x && !v.y && !v.z) return false;
+            inv.m[i]   = std::scalbn(v.x / factor, -cols[i] - rows[0] - exponent);
+            inv.m[i+4] = std::scalbn(v.y / factor, -cols[i] - rows[1] - exponent);
+            inv.m[i+8] = std::scalbn(v.z / factor, -cols[i] - rows[2] - exponent);
+        }
+        return true;
+    }
+
+    // Same order as the original browser inverse for ordinary transforms.
     static bool tryInverseAffine(const Mat4d& a, Mat4d& result) {
         const Vec3d c0{a.m[0], a.m[1], a.m[2]};
         const Vec3d c1{a.m[4], a.m[5], a.m[6]};
@@ -286,22 +325,31 @@ struct Mat4d {
         const Vec3d r1 = cross(s2, s0);
         const Vec3d r2 = cross(s0, s1);
         const f64 det = dot(s0, r0);
-        if (!std::isfinite(det) || std::abs(det) < 1e-100) return false;
-        const f64 invDet = invS / det;
-        if (!std::isfinite(invDet)) return false;
         Mat4d inv{};
-        // Rows of adjugate divided by det = rows of A^{-1} -> write into columns
-        inv.m[0] = r0.x * invDet; inv.m[4] = r0.y * invDet; inv.m[8]  = r0.z * invDet;
-        inv.m[1] = r1.x * invDet; inv.m[5] = r1.y * invDet; inv.m[9]  = r1.z * invDet;
-        inv.m[2] = r2.x * invDet; inv.m[6] = r2.y * invDet; inv.m[10] = r2.z * invDet;
+        const f64 invDet = det ? invS / det : 0.;
+        // Roundoff only selects a more accurate calculation. It is not a rejection threshold.
+        if (std::abs(det) > 16 * std::numeric_limits<f64>::epsilon() && std::isnormal(invDet)) {
+            inv.m[0] = r0.x * invDet; inv.m[4] = r0.y * invDet; inv.m[8]  = r0.z * invDet;
+            inv.m[1] = r1.x * invDet; inv.m[5] = r1.y * invDet; inv.m[9]  = r1.z * invDet;
+            inv.m[2] = r2.x * invDet; inv.m[6] = r2.y * invDet; inv.m[10] = r2.z * invDet;
+        } else if (!balancedLinearInverse(a, inv)) return false;
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 3; ++i)
+                if (!std::isfinite(inv.m[4 * j + i])) return false;
         const Vec3d t = a.translationVec();
         const Vec3d invT = inv.transformVector({-t.x, -t.y, -t.z});
+        if (!std::isfinite(invT.x) || !std::isfinite(invT.y) || !std::isfinite(invT.z)) return false;
         inv.m[12] = invT.x;
         inv.m[13] = invT.y;
         inv.m[14] = invT.z;
         result = inv;
         return true;
     }
+    bool invertible() const {
+        Mat4d unused;
+        return tryInverseAffine(*this, unused);
+    }
+
     static Mat4d inverseAffine(const Mat4d& a) {
         Mat4d result{};
         tryInverseAffine(a, result);

@@ -2020,6 +2020,22 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
     CHECK(!editor::parseFiniteExpression("1 / 0", v), "Expr parser rejects div-by-zero");
     CHECK(!editor::parseFiniteExpression("12 + abc", v), "Expr parser rejects invalid text");
 
+    {
+        const auto rotation = Mat4d::rotationAxisAngle({1, 2, -1}, .623);
+        Mat4d scale, inverse;
+        scale.m[0] = 1e200; scale.m[10] = -1e-200;
+        for (bool rows : {false, true}) {
+            const auto m = rows ? Mat4d::mulAffine(scale, rotation) : Mat4d::mulAffine(rotation, scale);
+            CHECK(Mat4d::tryInverseAffine(m, inverse), "Mixed scale and reflection remain invertible");
+            const auto product = rows ? Mat4d::mulAffine(inverse, m) : Mat4d::mulAffine(m, inverse);
+            bool identity = true;
+            for (int i = 0; i < 16; ++i) identity &= std::abs(product.m[i] - Mat4d{}.m[i]) < 1e-14;
+            CHECK(identity, "Balanced inverse preserves rotation on either side");
+        }
+        scale.m[14] = 1e200;
+        CHECK(!scale.invertible(), "An unrepresentable inverse translation is rejected");
+    }
+
     // 2. Higham Polar Decomposition on sheared affine matrix preserves exact orthonormality
     Mat4d sheared = Mat4d::rotationY(0.7);
     sheared.m[4] += 0.45 * sheared.m[0]; // Inject strong XY shear
@@ -4840,10 +4856,44 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                             editor::NumericScrubState ust{0.0, 0.0, 0.1};
                             CHECK(editor::advanceNumericScrub(us, ust, 6.0, 0.0) == 1 && std::abs(ust.value - 0.1) < 1e-15,
                                   "U3q numeric_scrub honors unit scale");
-                            // Huge dx DoS clamp (100000 max steps) finishes quickly and stays finite
-                            editor::NumericScrubState dos{0.0, 0.0, 1.0};
-                            CHECK(editor::advanceNumericScrub(fs, dos, 1e9, 0.0) == 1 && std::isfinite(dos.value),
-                                  "U3q numeric_scrub caps huge dx DoS cleanly");
+                            // Huge dx finishes quickly in closed form without arbitrary 10k/1e12 notch caps
+                            editor::NumericScrubState dos{0.0, 0.0, 0.1};
+                            CHECK(editor::advanceNumericScrub(fs, dos, 1e9, 0.0) == 1 &&
+                                  dos.value == 16666666.6 && dos.accum == 4.0,
+                                  "U3q numeric_scrub exact +1e9 px fixed 0.1 without notch cap");
+                            // Exact large integer + 17 without precision12 truncation, split == unified, reversal & zero move
+                            {
+                                editor::NumericScrubSpec exactSpec{};
+                                exactSpec.stepFixed = 1.0; exactSpec.flags = editor::kNumericScrubFlagHasFixedStep;
+                                editor::NumericScrubState bigA{2275800000000.0, 0.0, 1.0}, bigB = bigA;
+                                CHECK(editor::advanceNumericScrub(exactSpec, bigA, 102.0, 0.0) == 1 &&
+                                      bigA.value == 2275800000017.0 && bigA.accum == 0.0,
+                                      "U3q numeric_scrub preserves exact 2275800000000 + 17");
+                                for (int i = 0; i < 102; ++i) CHECK(editor::advanceNumericScrub(exactSpec, bigB, 1.0, 0.0) >= 0, "split step");
+                                CHECK(bigB.value == bigA.value && bigB.accum == bigA.accum,
+                                      "U3q numeric_scrub 102x1px matches single 102px move");
+                                CHECK(editor::advanceNumericScrub(exactSpec, bigA, 0.0, 0.0) == 0 &&
+                                      bigA.value == 2275800000017.0,
+                                      "U3q numeric_scrub zero displacement does not mutate");
+                                CHECK(editor::advanceNumericScrub(exactSpec, bigA, -12.0, 0.0) == 1 &&
+                                      bigA.value == 2275800000015.0,
+                                      "U3q numeric_scrub direction reversal steps back accurately");
+                                editor::NumericScrubSpec tinySpec{};
+                                tinySpec.stepFixed = 1e-10; tinySpec.flags = editor::kNumericScrubFlagHasFixedStep;
+                                editor::NumericScrubState tinySt{29.823, 0.0, 1e-10};
+                                CHECK(editor::advanceNumericScrub(tinySpec, tinySt, 12.0, 0.0) == 1 &&
+                                      tinySt.value > 29.823 && std::abs(tinySt.value - (29.823 + 2e-10)) < 1e-15,
+                                      "U3q numeric_scrub preserves tiny steps on large base without precision12 freeze");
+                                // Off-grid hasPrec/isInt first-step quantization parity (1+11 == 12 notches)
+                                editor::NumericScrubSpec offInt{};
+                                offInt.unit = 1000.0; offInt.flags = editor::kNumericScrubFlagInt | editor::kNumericScrubFlagDiagonal;
+                                editor::NumericScrubState o1{4.8145, 0.0, 0.1}, o2 = o1;
+                                CHECK(editor::advanceNumericScrub(offInt, o1, -84.0, 21.0) == 1 && o1.value == 3.615,
+                                      "U3q numeric_scrub off-grid int first-step quantization matches step-by-step");
+                                CHECK(editor::advanceNumericScrub(offInt, o2, -9.0, 0.0) == 1 &&
+                                      editor::advanceNumericScrub(offInt, o2, -75.0, 21.0) == 1 && o2.value == o1.value,
+                                      "U3q numeric_scrub off-grid int split equals unified");
+                            }
                             // Invalid inputs return -1
                             editor::NumericScrubSpec badUnit{}; badUnit.unit = 0.0;
                             editor::NumericScrubSpec badRange{}; badRange.minVal = 5.0; badRange.maxVal = 1.0;
@@ -4867,8 +4917,20 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                                   "U3q numeric_scrub re-clamps fractional int maxVal (10, never 11)");
                             editor::NumericScrubSpec intOnly{}; intOnly.flags = editor::kNumericScrubFlagInt;
                             CHECK(editor::numericRound(intOnly, 0.49999999999999994) == 0.0 &&
-                                  !std::signbit(editor::numericPrecision12(-0.0)),
+                                  !std::signbit(editor::numericClamp(intOnly, -0.0)),
                                   "U3q numeric_scrub Sterbenz jsRound and -0.0 normalization");
+                            const editor::NumericScrubSpec base{};
+                            CHECK(editor::numericStepFor(base, 1000) == 100 &&
+                                  editor::numericStepFor(base, 1000, true) == 1 &&
+                                  editor::numericStepFor(base, 1000, true, true, true) == 10 &&
+                                  editor::numericStepFor(base, 1000, true, false, true) == .1 &&
+                                  editor::numericStepFor(intOnly, 1000, true, false, true) == 1,
+                                  "Wheel follows scale while arrow, Shift and Alt keep exact display steps");
+                            CHECK(editor::numericEdit(intOnly, -1.5, false) == -1 &&
+                                  editor::numericEdit(fracMax, 10.6, true) == 10 &&
+                                  editor::numericEdit(ps, .1234567890123, false) == .1234567890123 &&
+                                  editor::numericEdit(ps, .1234567890123, true) == .1235,
+                                  "Numeric input preserves typed precision and constrains integer and stepped edits");
                             editor::NumericScrubState zeroCross{1.0, 0.0, 0.0}, negCross{1.0, 0.0, -1.0};
                             CHECK(editor::advanceNumericScrub(fs, zeroCross, 6.0, 0.0) == -1 &&
                                   editor::advanceNumericScrub(fs, negCross, 6.0, 0.0) == -1,
@@ -19903,7 +19965,62 @@ static void testCadFileDepth() {
           "STEP rejects a real curve cycle");
 }
 
+static void testBrowserFlagPaint() {
+    SceneStore scene;
+    EntityCreateDesc d;
+    d.kind = EntityKind::Camera;
+    const auto a = scene.createEntity(d);
+    d.flags &= ~kEntityEnabled;
+    const auto b = scene.createEntity(d), c = scene.createEntity(d);
+    d.kind = EntityKind::Group;
+    d.flags |= kEntityEnabled;
+    d.parent = a;
+    const auto child = scene.createEntity(d);
+    const auto active = [&](EntityId id) {
+        return scene.enabledCameraSlots() == std::vector<u32>{scene.toDense(id)};
+    };
+    SceneStore::FlagChanges edits;
+    const auto paint = [&](EntityId id) { scene.setPropertyFlag(id, true, true, &edits); };
+    paint(b);
+    CHECK(active(b) && edits.size() == 2 && !scene.isSlotEnabledEffective(scene.toDense(child)),
+          "Camera preview includes the displaced camera and its branch");
+    scene.finishPropertyPaint(true, edits, false);
+    CHECK(active(a) && edits.empty() && !scene.undoDepth() && scene.isSlotEnabledEffective(scene.toDense(child)),
+          "Escape and loss of focus restore the previous camera without history");
+    paint(b);
+    paint(a);
+    scene.finishPropertyPaint(true, edits, true);
+    CHECK(active(a) && !scene.undoDepth(), "Painting back to the initial camera is a no-op");
+    paint(b);
+    paint(a);
+    paint(c);
+    scene.finishPropertyPaint(true, edits, true);
+    CHECK(active(c) && scene.undoDepth() == 1 && scene.undo() && active(a),
+          "Undo after crossing three cameras restores the original one");
+    paint(b);
+    scene.finishPropertyPaint(true, edits, false);
+    CHECK(scene.redo() && active(c), "Cancelling a camera preview keeps Redo");
+    scene.setPropertyFlag(child, false, false, &edits);
+    scene.finishPropertyPaint(false, edits, true);
+    const auto visible = [&] { return scene.flags()[scene.toDense(child)] & kEntityVisible; };
+    CHECK(!visible() && scene.undo() && visible() && scene.redo() && !visible() && active(c),
+          "Show paint keeps visibility distinct from camera ownership");
+    SceneControlProgram program;
+    program.formulas.push_back({scene.guids()[scene.toDense(a)].toHex(), "enabled", "1"});
+    CHECK(scene.evaluateSceneControlProgramWithUndo(program, "Activate camera") == 1 &&
+          active(a) && scene.undo() && active(c) && scene.redo() && active(a),
+          "Program activation records both camera changes");
+    scene.destroyEntity(b);
+    d.kind = EntityKind::Camera;
+    d.parent = EntityId::invalid();
+    const auto extra = scene.createEntity(d);
+    scene.destroyEntity(c);
+    CHECK(scene.enabledCameraSlots() == (std::vector<u32>{scene.toDense(a), scene.toDense(extra)}),
+          "Live camera enumeration keeps dense slot order after deletion and slot reuse");
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
+    testBrowserFlagPaint();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

@@ -21,6 +21,7 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -882,7 +883,12 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
     };
     struct PrimDesc { u32 posAcc, normAcc, uvAcc, idxAcc; MaterialRow material; bool hasUv; };
     struct MeshOutDesc { std::vector<PrimDesc> prims; };
-    struct NodeDesc { std::string name; u32 meshIdx; bool hasTranslation = false; Vec3d translation{}; };
+    struct NodeDesc { size_t occurrence; u32 meshIdx; };
+    struct Streams { u32 pos = 0, norm = 0, uv = 0, idx = kInvalidU32; };
+    // glTF nodes carry placement. Geometry depends on the source and local
+    // box, while a material override can change just the primitive bindings.
+    std::map<std::pair<u32, std::array<f64, 16>>, Streams> geometry;
+    std::map<std::tuple<u32, u32, bool>, u32> bindings;
 
     std::vector<BvDesc>      bvs;
     std::vector<AccDesc>     accs;
@@ -920,55 +926,11 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
         const size_t tc = m.indices.size() / 3;
         if (vc == 0 || tc == 0) continue;
         if (vc >= kInvalidU32 || m.indices.size() >= kInvalidU32 || m.indices.size() % 3) return false;
-        for (u32 index : m.indices) if (index >= vc) return false;
-
-        const bool flipWinding = (occ.world.determinant3x3() < 0.0);
-        const Mat4d invT = Mat4d::inverseAffine(occ.world);
-        const Vec3d occTrans = occ.world.translationVec();
-        const Vec3d occTransMm = occTrans * 1000.0;
-        if (!std::isfinite(occTrans.x) || !std::isfinite(occTrans.y) || !std::isfinite(occTrans.z) ||
-            !std::isfinite(static_cast<f32>(occTrans.x)) || !std::isfinite(static_cast<f32>(occTrans.y)) ||
-            !std::isfinite(static_cast<f32>(occTrans.z)) ||
-            !std::isfinite(occTransMm.x) || !std::isfinite(occTransMm.y) || !std::isfinite(occTransMm.z) ||
-            !std::isfinite(static_cast<f32>(occTransMm.x)) || !std::isfinite(static_cast<f32>(occTransMm.y)) ||
-            !std::isfinite(static_cast<f32>(occTransMm.z))) {
-            return false;
-        }
-        const bool separateTrans = m.hasLocalOrigin() ||
-            std::max({std::abs(occTrans.x), std::abs(occTrans.y), std::abs(occTrans.z)}) > 10.0;
-        Mat4d posFrame = occ.world;
-        if (separateTrans) {
-            posFrame.m[12] = 0.0;
-            posFrame.m[13] = 0.0;
-            posFrame.m[14] = 0.0;
-        }
-
-        std::vector<Vec3f> wPos(vc);
-        std::vector<Vec3f> wNorm(vc);
-        Aabb3f box{};
-        for (size_t v = 0; v < vc; ++v) {
-            const Vec3d wp = posFrame.transformPoint({m.positions[v].x, m.positions[v].y, m.positions[v].z});
-            const Vec3d wpMm = wp * 1000.0;
-            if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) ||
-                !std::isfinite(static_cast<f32>(wp.x)) || !std::isfinite(static_cast<f32>(wp.y)) ||
-                !std::isfinite(static_cast<f32>(wp.z)) ||
-                !std::isfinite(wpMm.x) || !std::isfinite(wpMm.y) || !std::isfinite(wpMm.z) ||
-                !std::isfinite(static_cast<f32>(wpMm.x)) || !std::isfinite(static_cast<f32>(wpMm.y)) ||
-                !std::isfinite(static_cast<f32>(wpMm.z))) {
-                return false;
-            }
-            wPos[v] = wp.toFloat();
-            box.expand(wPos[v]);
-            const Vec3f ln = (v < m.normals.size()) ? m.normals[v] : Vec3f{0, 1, 0};
-            Vec3d wn{
-                invT.m[0] * ln.x + invT.m[1] * ln.y + invT.m[2]  * ln.z,
-                invT.m[4] * ln.x + invT.m[5] * ln.y + invT.m[6]  * ln.z,
-                invT.m[8] * ln.x + invT.m[9] * ln.y + invT.m[10] * ln.z
-            };
-            if (flipWinding) wn = -wn;
-            wNorm[v] = normalize(wn).toFloat();
-        }
-
+        const auto validPoint = [](Vec3d p) {
+            return finiteFloat(p.x * 1000.0) && finiteFloat(p.y * 1000.0) && finiteFloat(p.z * 1000.0);
+        };
+        if (!validPoint(occ.world.translationVec())) return false;
+        if (!std::ranges::all_of(occ.world.m, finiteFloat)) return false;
         const bool hasFaceMasks = !occ.overrideMeshMaterialMasks && m.triMaterialIds.size() == tc && !m.materialPalette.empty();
         const u32 baseMatIdx = occ.materialId < scene.materials().size() ? occ.materialId : fallback;
         auto matHasTextures = [&](u32 mid) -> bool {
@@ -986,95 +948,64 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             }
         }
 
-        u32 posAcc = 0, nrmAcc = 0, uvAcc = 0;
-        bool hasUv = (m.hasAuthoredUv && m.uvs.size() == vc);
-        bool flatCorners = false;
-        if (needsCubicUv && tc * 3 < kInvalidU32) {
-            // Bake exact GPU cubic projection UVs into split corners so box seams stay crisp!
-            const Mat4d proj = m.hasCustomUvProjection
-                                   ? m.uvProjectionMatrix
-                                   : SceneStore::initialCubicProjectionForWorld(occ.world);
-            const Mat4d invProj = Mat4d::inverseAffine(proj);
-            const Vec3d colLen = proj.columnLengths();
-            const f64 maxCol = std::max({colLen.x, colLen.y, colLen.z, 1e-12});
-            const f64 invMaxCol = 1.0 / maxCol;
-            auto xformProjNorm = [&](Vec3d n) -> Vec3d {
-                return {
-                    (proj.m[0] * n.x + proj.m[1] * n.y + proj.m[2]  * n.z) * invMaxCol,
-                    (proj.m[4] * n.x + proj.m[5] * n.y + proj.m[6]  * n.z) * invMaxCol,
-                    (proj.m[8] * n.x + proj.m[9] * n.y + proj.m[10] * n.z) * invMaxCol
-                };
-            };
-            const size_t cc = tc * 3;
-            std::vector<Vec3f> cPos(cc);
-            std::vector<Vec3f> cNorm(cc);
-            std::vector<Vec2f> cUv(cc);
-            for (size_t t = 0; t < tc; ++t) {
-                const u32 i0 = m.indices[t * 3 + 0];
-                const u32 i1 = m.indices[t * 3 + (flipWinding ? 2 : 1)];
-                const u32 i2 = m.indices[t * 3 + (flipWinding ? 1 : 2)];
-                const Vec3d lp0{m.positions[i0].x, m.positions[i0].y, m.positions[i0].z};
-                const Vec3d lp1{m.positions[i1].x, m.positions[i1].y, m.positions[i1].z};
-                const Vec3d lp2{m.positions[i2].x, m.positions[i2].y, m.positions[i2].z};
-                Vec3d fn = cross(lp1 - lp0, lp2 - lp0);
-                if (flipWinding) fn = -fn;
-                const Vec3d pn = xformProjNorm(fn);
-                const f64 ax = std::abs(pn.x), ay = std::abs(pn.y), az = std::abs(pn.z);
-                const u32 axis = (ax >= ay && ax >= az) ? 0u : ((ay >= ax && ay >= az) ? 1u : 2u);
-                const u32 idx3[3] = {i0, i1, i2};
-                const Vec3d lp3[3] = {lp0, lp1, lp2};
-                for (int c = 0; c < 3; ++c) {
-                    const size_t outV = t * 3 + static_cast<size_t>(c);
-                    cPos[outV]  = wPos[idx3[c]];
-                    cNorm[outV] = wNorm[idx3[c]];
-                    const Vec3d pp = invProj.transformPoint(lp3[c]);
-                    if (axis == 0u)      cUv[outV] = {static_cast<f32>((pn.x < 0.0 ? pp.z : -pp.z) + 0.5), static_cast<f32>(-pp.y + 0.5)};
-                    else if (axis == 1u) cUv[outV] = {static_cast<f32>(pp.x + 0.5), static_cast<f32>((pn.y < 0.0 ? -pp.z : pp.z) + 0.5)};
-                    else                 cUv[outV] = {static_cast<f32>((pn.z < 0.0 ? -pp.x : pp.x) + 0.5), static_cast<f32>(-pp.y + 0.5)};
-                }
+        Mat4d projection;
+        if (needsCubicUv) {
+            projection = m.hasCustomUvProjection ? m.uvProjectionMatrix : SceneStore::initialCubicProjectionForWorld(occ.world);
+            for (f64 value : projection.m) if (!std::isfinite(value)) return false;
+        }
+        const auto layout = std::pair{occ.meshIndex, needsCubicUv ? std::to_array(projection.m) : std::array<f64, 16>{}};
+        auto [stream, first] = geometry.try_emplace(layout);
+        auto& [posAcc, nrmAcc, uvAcc, idxAcc] = stream->second;
+        const bool hasUv = needsCubicUv || (m.hasAuthoredUv && m.uvs.size() == vc);
+        if (first) {
+            for (u32 index : m.indices) if (index >= vc) return false;
+            Aabb3f box;
+            std::vector<Vec3f> normals(vc);
+            for (size_t i = 0; i < vc; ++i) {
+                const auto& p = m.positions[i];
+                if (!validPoint({p.x, p.y, p.z})) return false;
+                box.expand(p);
+                normals[i] = i < m.normals.size() ? normalize(m.normals[i]) : Vec3f{0, 1, 0};
             }
-            const u32 posBv = appendBin(cPos.data(),  cPos.size() * 12, 34962u);
-            const u32 nrmBv = appendBin(cNorm.data(), cNorm.size() * 12, 34962u);
-            const u32 uvBv  = appendBin(cUv.data(),   cUv.size() * 8, 34962u);
             posAcc = static_cast<u32>(accs.size());
-            accs.push_back({posBv, static_cast<u32>(cc), 5126u, "VEC3", true, box.min, box.max});
+            accs.push_back({appendBin(m.positions.data(), vc * 12, 34962u), u32(vc), 5126u, "VEC3", true, box.min, box.max});
             nrmAcc = static_cast<u32>(accs.size());
-            accs.push_back({nrmBv, static_cast<u32>(cc), 5126u, "VEC3", false, {}, {}});
-            uvAcc  = static_cast<u32>(accs.size());
-            accs.push_back({uvBv,  static_cast<u32>(cc), 5126u, "VEC2", false, {}, {}});
-            hasUv = true;
-            flatCorners = true;
-        } else {
-            const u32 posBv = appendBin(wPos.data(),  wPos.size() * 12, 34962u);
-            const u32 nrmBv = appendBin(wNorm.data(), wNorm.size() * 12, 34962u);
-            posAcc = static_cast<u32>(accs.size());
-            accs.push_back({posBv, static_cast<u32>(vc), 5126u, "VEC3", true, box.min, box.max});
-            nrmAcc = static_cast<u32>(accs.size());
-            accs.push_back({nrmBv, static_cast<u32>(vc), 5126u, "VEC3", false, {}, {}});
+            accs.push_back({appendBin(normals.data(), vc * 12, 34962u), u32(vc), 5126u, "VEC3"});
             if (hasUv) {
-                const u32 uvBv = appendBin(m.uvs.data(), m.uvs.size() * 8, 34962u);
+                const Vec2f* uv = m.uvs.data();
+                std::vector<Vec2f> generated;
+                if (needsCubicUv) {
+                    gltf_channels::Projection map;
+                    if (!map.set(projection)) return false;
+                    generated.resize(vc);
+                    for (size_t i = 0; i < vc; ++i)
+                        if (!map.uv(m.positions[i], normals[i], generated[i])) return false;
+                    uv = generated.data();
+                }
                 uvAcc = static_cast<u32>(accs.size());
-                accs.push_back({uvBv, static_cast<u32>(vc), 5126u, "VEC2", false, {}, {}});
+                accs.push_back({appendBin(uv, vc * 8, 34962u), u32(vc), 5126u, "VEC2"});
             }
         }
-
+        // Certify world-space Float32 millimetres without walking a large
+        // instance again. A loose box at the representable edge needs the exact test.
+        const auto& bounds = accs[posAcc];
+        const auto inRange = [&](Vec3f p) { return validPoint(occ.world.transformPoint({p.x, p.y, p.z})); };
+        for (u32 i = 0; i < 8; ++i) {
+            if (inRange({(i & 1 ? bounds.mx : bounds.mn).x, (i & 2 ? bounds.mx : bounds.mn).y,
+                         (i & 4 ? bounds.mx : bounds.mn).z})) continue;
+            if (!std::ranges::all_of(m.positions, inRange)) return false;
+            break;
+        }
+        auto [binding, newBinding] = bindings.try_emplace(std::tuple{posAcc, baseMatIdx, hasFaceMasks},
+                                                         static_cast<u32>(outMeshes.size()));
+        nodes.push_back({oi, binding->second});
+        if (!newBinding) continue;
         MeshOutDesc meshOut{};
         if (!hasFaceMasks) {
-            std::vector<u32> idx(tc * 3);
-            for (size_t t = 0; t < tc; ++t) {
-                if (flatCorners) {
-                    idx[t * 3 + 0] = static_cast<u32>(t * 3 + 0);
-                    idx[t * 3 + 1] = static_cast<u32>(t * 3 + 1);
-                    idx[t * 3 + 2] = static_cast<u32>(t * 3 + 2);
-                } else {
-                    idx[t * 3 + 0] = m.indices[t * 3 + 0];
-                    idx[t * 3 + 1] = m.indices[t * 3 + (flipWinding ? 2 : 1)];
-                    idx[t * 3 + 2] = m.indices[t * 3 + (flipWinding ? 1 : 2)];
-                }
+            if (idxAcc == kInvalidU32) {
+                idxAcc = static_cast<u32>(accs.size());
+                accs.push_back({appendBin(m.indices.data(), m.indices.size() * 4, 34963u), u32(m.indices.size()), 5125u, "SCALAR"});
             }
-            const u32 idxBv  = appendBin(idx.data(), idx.size() * 4, 34963u);
-            const u32 idxAcc = static_cast<u32>(accs.size());
-            accs.push_back({idxBv, static_cast<u32>(idx.size()), 5125u, "SCALAR", false, {}, {}});
             meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, {baseMatIdx}, hasUv});
         } else {
             // Preserve per-face material masks as distinct glTF primitives (BUG-P025).
@@ -1089,38 +1020,29 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
                 }
                 auto [it, inserted] = buckets.try_emplace(triMat);
                 if (inserted) matOrder.push_back(triMat);
-                if (flatCorners) {
-                    it->second.push_back(static_cast<u32>(t * 3 + 0));
-                    it->second.push_back(static_cast<u32>(t * 3 + 1));
-                    it->second.push_back(static_cast<u32>(t * 3 + 2));
-                } else {
-                    it->second.push_back(m.indices[t * 3 + 0]);
-                    it->second.push_back(m.indices[t * 3 + (flipWinding ? 2 : 1)]);
-                    it->second.push_back(m.indices[t * 3 + (flipWinding ? 1 : 2)]);
-                }
+                const auto firstIndex = m.indices.begin() + t * 3;
+                it->second.insert(it->second.end(), firstIndex, firstIndex + 3);
             }
             for (u32 matIdx : matOrder) {
                 const auto& bucket = buckets[matIdx];
                 if (bucket.empty()) continue;
                 const u32 idxBv  = appendBin(bucket.data(), bucket.size() * 4, 34963u);
-                const u32 idxAcc = static_cast<u32>(accs.size());
-                accs.push_back({idxBv, static_cast<u32>(bucket.size()), 5125u, "SCALAR", false, {}, {}});
-                meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, {matIdx}, hasUv});
+                const u32 group = static_cast<u32>(accs.size());
+                accs.push_back({idxBv, static_cast<u32>(bucket.size()), 5125u, "SCALAR"});
+                meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, group, {matIdx}, hasUv});
             }
         }
-        if (meshOut.prims.empty()) continue;
+        if (meshOut.prims.empty()) return false;
         // A shared material can be applied both through authored UVs and box
         // projection. Only a tangent-space normal requires two export records.
         for (auto& prim : meshOut.prims) {
             auto& row = prim.material;
             const auto& material = materialAt(row.source);
-            row.cubic = flatCorners && (material.bump > 0 || material.mapAssets[kMapNormal] != kInvalidU32 ||
+            row.cubic = needsCubicUv && (material.bump > 0 || material.mapAssets[kMapNormal] != kInvalidU32 ||
                                         material.mapGuids[kMapNormal].isValid());
             materials.try_emplace(row);
         }
-        const u32 meshOutIdx = static_cast<u32>(outMeshes.size());
         outMeshes.push_back(std::move(meshOut));
-        nodes.push_back({m.name.empty() ? ("Mesh_" + std::to_string(oi)) : m.name, meshOutIdx, separateTrans, occTrans});
     }
 
     if (outMeshes.empty() || formatOverflow) return false;
@@ -1194,10 +1116,13 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
 
     js << "\"nodes\":[";
     for (size_t i = 0; i < nodes.size(); ++i) {
-        js << (i ? "," : "") << "{\"name\":\"" << jsonEscape(nodes[i].name) << "\",\"mesh\":" << nodes[i].meshIdx;
-        if (nodes[i].hasTranslation) {
-            js << ",\"translation\":[" << nodes[i].translation.x << "," << nodes[i].translation.y << "," << nodes[i].translation.z << "]";
-        }
+        const auto oi = nodes[i].occurrence;
+        const auto& occ = occs[oi];
+        const auto& name = meshes[occ.meshIndex].name;
+        js << (i ? "," : "") << "{\"name\":\"" << jsonEscape(name.empty() ? "Mesh_" + std::to_string(oi) : name)
+           << "\",\"mesh\":" << nodes[i].meshIdx << ",\"matrix\":[";
+        for (u32 k = 0; k < 16; ++k) js << (k ? "," : "") << occ.world.m[k];
+        js << "]";
         js << "}";
     }
     js << "],";

@@ -189,10 +189,13 @@ set(CORE_IO_EXPORTS
     _frame_wasm_infinite_light_v1
     _frame_wasm_pixel_plan_v1
     _frame_wasm_place_spline_v1
+    _frame_wasm_inverse_affine_v1
     _frame_wasm_position_v1
     _frame_wasm_replay_position_v1
     _frame_wasm_plan_rescale_v1
-    _frame_wasm_numeric_scrub_step_v1
+    _frame_wasm_numeric_step_v1
+    _frame_wasm_numeric_edit_v1
+    _frame_wasm_numeric_scrub_step_v2
     _frame_wasm_field_validate_text_v1
     _frame_wasm_field_validate_number_v1
     _frame_wasm_field_write_preflight_v1
@@ -294,6 +297,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_uv_transform
     _frame_wasm_uv_cell_stats
     _frame_wasm_material_profiles
+    _frame_wasm_glb_project
     _frame_wasm_glb_plans
     _frame_wasm_glb_pixels
     _frame_wasm_material_texture

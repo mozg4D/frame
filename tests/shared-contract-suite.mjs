@@ -758,6 +758,15 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await history('undo');
     check('patch UV removal is reversible',(await read()).tagUid===one.tagUid);
   });
+  add('transform/affine-inverse-scale','transform',async()=>{
+    const {hash:id}=await create('group','Scale'),set=matrix=>({items:[{id,matrix}]});
+    const tiny=[1e-9,0,0,0,0,1e-9,0,0,0,0,1e-9,0,0,0,0,1];
+    await call('transform.setLiveBatch',set(tiny));
+    check('Small nonsingular frames survive a live update',(await object(id)).matrix[0]===1e-9);
+    const invalid=tiny.slice();invalid[10]=0;
+    await rejected('transform.setLiveBatch',set(invalid));
+    check('Rejecting a singular update leaves the live frame intact',(await object(id)).matrix[8]===1e-9);
+  });
   add('uv/exact-explicit-corners','uv',async()=>{
     const id=await mesh(),corners=Array.from({length:4},(_,i)=>[i+0.125,0.25,i+0.75,0.25,i+0.125,0.875]).flat();
     await call('uv.set',{id,triangles:corners});const info=await call('uv.inspect',{id,includeTriangles:true});
@@ -1687,6 +1696,33 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       const {assets}=await call('material.texture',{material:mat.uid,slot:'normal',remove:true});
       check(mode+' reopens with the same IOR, alpha binding and ORM slots',Math.abs(mat.ior-1.7)<1e-6&&!!assets[0]&&
         assets[1]===(mode==='BLEND'?assets[0]:null)&&!!assets[3]&&[4,5,7].every(i=>assets[i]===assets[3]),{assets,ior:mat.ior});
+    }
+  });
+  add('materials/texture-layout','materials',async()=>{
+    const source=await mesh({vertices:[0,0,0,50,0,0,50,50,0,0,50,0],indices:[0,1,2,0,2,3]}),
+      triangles=[0,0,1,0,1,1,.25,.75,1,1,0,1];
+    await call('uv.set',{id:source,triangles});
+    const {hash:copy}=await create('instance','UV copy',{params:{object:source}});
+    await call('transform.set',{ids:[copy],channel:'position',axis:0,value:125,coordinates:'world'});
+    const {base64,raw,doc}=await materialGlb(),view=new DataView(raw.buffer),start=28+view.getUint32(12,true);
+    const address=id=>{
+      const a=doc.accessors[id],v=doc.bufferViews[a.bufferView];
+      return start+(v.byteOffset||0)+(a.byteOffset||0);
+    };
+    const placed=doc.nodes.filter(n=>n.mesh!==undefined);
+    check('GLB instances share one vertex and index layout',doc.meshes.length===1&&placed.length===2&&placed.every(n=>n.mesh===0),placed);
+    const part=doc.meshes[0].primitives[0],indices=address(part.indices),uv=address(part.attributes.TEXCOORD_0);
+    const corners=Array.from({length:doc.accessors[part.indices].count},(_,i)=>{
+      const p=uv+8*view.getUint32(indices+4*i,true);
+      return [view.getFloat32(p,true),view.getFloat32(p+4,true)];
+    });
+    check('GLB keeps both UV corners at a shared point',closeVector(corners.flat(),triangles,0),corners);
+    await call('scene.open',{name:'untextured.glb',base64});
+    const owners=(await inspect()).objects.filter(o=>o.type==='mesh');
+    check('Shared GLB geometry reopens as two editable objects',owners.length===2);
+    for(const {hash:id} of owners){
+      const {triangles:faces}=await call('uv.inspect',{id,includeTriangles:true});
+      check('Frame GLB preserves authored UVs before adding a map',closeVector(faces?.flatMap(t=>t.uv.flat()),triangles,0),faces);
     }
   });
   add('materials/shared-instance','materials',async()=>{

@@ -902,6 +902,11 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
     }
 
     // Meshes (lazy cached by glTF mesh index -> index in out.meshes, or -1 if null/skipped)
+    // Frame exports explicit UV tags before an image is assigned. Other
+    // producers may supply unused accessors, which do not create UV tags.
+    const auto* generator = asset->findKey("generator");
+    const bool frameExport = generator && generator->isString() &&
+                             (generator->strVal == "Frame" || generator->strVal == "Frame Native");
     const size_t gltfMeshCount = (meshesVal && meshesVal->isArray()) ? meshesVal->arrayVal.size() : 0u;
     if (gltfMeshCount > INT32_MAX) return fail("glTF mesh index overflow");
     std::vector<i32> builtMesh(gltfMeshCount, -2); // -2 = unbuilt, -1 = skipped/null, >=0 = out.meshes idx
@@ -1023,7 +1028,7 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
             const bool matHasAnyTex = material && (material->image >= 0 || material->emissionImage >= 0 ||
                                                    material->metalRoughImage >= 0 || material->normalImage >= 0 ||
                                                    material->aoImage >= 0);
-            if (hasTex && matHasAnyTex) hasUV = true;
+            if (hasTex && (matHasAnyTex || frameExport)) hasUV = true;
 
             // All missing POSITION rows weld to the same zero vertex. Insert it at
             // its first source index so first-wins skin and morph data keep their order.

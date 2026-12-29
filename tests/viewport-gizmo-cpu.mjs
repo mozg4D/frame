@@ -16,7 +16,7 @@ const numberAPI=Function(numbers+';return {compactNumberText,numericRoundoffTole
 const bindSource=section('function bindNumber(input,o){',"FrameViewWindows.onDocument('pointerdown'");
 const hudSource=extractStatement(html,"for(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){$(id).ariaLabel=");
 const units=[1e-6,1e-3,1,10,100,1000,1e6];
-function binding(initial,options={},unit=2,source=bindSource,FrameWasmCore=null){
+function binding(initial,options={},unit=2,source=bindSource,FrameWasmCore=globalThis.frameWasm){
  let value=initial,sets=0,commits=0,restores=0;
  const events=new Map(),captures=new Set(),document={activeElement:null,body:{classList:{remove(){},add(){}}}};
  const input={value:'',placeholder:'',dataset:{},style:{},closest:()=>null,addEventListener:(name,fn)=>events.set(name,fn),setPointerCapture:id=>captures.add(id),hasPointerCapture:id=>captures.has(id),releasePointerCapture:id=>captures.delete(id),select(){}};
@@ -77,6 +77,14 @@ async function numericDisplayChecks(){
    const x=binding(1.234567891234567);x.input.focus();x.fire('keydown',{key:'ArrowUp'});const exact=1.234567891234567+1;assert.equal(x.value(),exact);x.input.blur();assert.equal(x.value(),exact);assert.equal(x.counts().sets,1);
    const residue=binding(2e-13,{zeroTolerance:()=>1e-12,keyStep:1e-13});residue.input.focus();residue.fire('keydown',{key:'ArrowUp'});assert.equal(residue.value(),3.0000000000000003e-13);residue.input.blur();assert.equal(residue.counts().sets,1);
   });
+  check('Arrow and wheel keep distinct steps at large magnitudes and preserve display units',()=>{
+   const x=bind(1000);x.input.focus();x.fire('keydown',{key:'ArrowUp'});assert.equal(x.value(),1001);
+   x.fire('keydown',{key:'Escape'});assert.equal(x.value(),1000);
+   x.input._stepWheel({deltaY:-1,shiftKey:true});assert.equal(x.value(),1100);
+   const n=bind(1000,{int:true});n.input.focus();n.fire('keydown',{key:'ArrowUp',altKey:true});assert.equal(n.value(),1001);
+   const cm=bind(1000,{length:true},3);cm.input.focus();cm.fire('keydown',{key:'ArrowUp'});assert.equal(cm.value(),1010);
+   cm.fire('keydown',{key:'ArrowDown',altKey:true});assert.equal(cm.value(),1009);
+  });
   check('Arrow keys resolve a newly typed expression before stepping',()=>{
    const x=binding(0,{deferText:true});x.input.focus();x.type('2+3');x.fire('keydown',{key:'ArrowDown'});assert.equal(x.value(),4);x.input.blur();assert.equal(x.value(),4);
   });
@@ -116,8 +124,20 @@ async function numericDisplayChecks(){
   check('Scrub click, threshold and mismatched pointer leave precise values unchanged',()=>{
    const initial=1.234567891234567,x=binding(initial);x.input.focus();x.input._scrubStart({pointerId:3,clientX:100,clientY:100});x.input._scrubMove({pointerId:9,clientX:200,clientY:100,preventDefault(){}});assert.equal(x.input._scrubEnd({pointerId:9}),false);assert.equal(x.captures.has(3),true);x.input._scrubMove({pointerId:3,clientX:101,clientY:100,preventDefault(){}});assert.equal(x.input._scrubEnd({pointerId:3}),false);assert.equal(x.value(),initial);assert.equal(x.counts().sets,0);assert.equal(x.captures.size,0);x.input.blur();assert.equal(x.counts().sets,0);
   });
-  check('Untouched scrub starts from precise data, then retained scrub rounding applies',()=>{
-   const initial=1.234567891234567,x=bind(initial);x.input.focus();x.input._scrubStart({pointerId:4,clientX:100,clientY:100});assert.equal(x.counts().sets,0);x.input._scrubMove({pointerId:4,clientX:112,clientY:100,preventDefault(){}});x.input._scrubEnd({pointerId:4});assert.equal(x.value(),1.43456789123);assert.equal(x.counts().sets,1);assert.equal(x.counts().commits,1);assert.equal(x.captures.size,0);x.input.focus();x.input.blur();assert.equal(x.value(),1.43456789123);assert.equal(x.counts().sets,1);
+  check('Untouched scrub starts from precise data and preserves Float64 without 12-digit rounding',()=>{
+   const initial=1.234567891234567,expected=initial+.2,x=bind(initial);x.input.focus();x.input._scrubStart({pointerId:4,clientX:100,clientY:100});assert.equal(x.counts().sets,0);x.input._scrubMove({pointerId:4,clientX:112,clientY:100,preventDefault(){}});x.input._scrubEnd({pointerId:4});const after=x.value();assert(Math.abs(after-expected)<=4e-16&&after!==1.43456789123);assert.equal(x.counts().sets,1);assert.equal(x.counts().commits,1);assert.equal(x.captures.size,0);x.input.focus();x.input.blur();assert.equal(x.value(),after);assert.equal(x.counts().sets,1);
+  });
+  check('Segmented 1px scrub equals single move and hidden compact steps show exact text until changed',()=>{
+   const a=bind(0,{stepFixed:.1}),b=bind(0,{stepFixed:.1});
+   a.input._scrubStart({pointerId:1,clientX:100,clientY:100});a.input._scrubMove({pointerId:1,clientX:106,clientY:100,preventDefault(){}});a.input._scrubEnd({pointerId:1});
+   b.input._scrubStart({pointerId:2,clientX:100,clientY:100});for(let i=1;i<=6;i++)b.input._scrubMove({pointerId:2,clientX:100+i,clientY:100,preventDefault(){}});b.input._scrubEnd({pointerId:2});
+   assert.equal(a.value(),0.1);assert.equal(b.value(),a.value());
+   const big=bind(2275800000000,{stepFixed:1});
+   assert.equal(big.input.value,'2.2758e+12');
+   big.input._scrubStart({pointerId:3,clientX:100,clientY:100});big.input._scrubMove({pointerId:3,clientX:202,clientY:100,preventDefault(){}});big.input._scrubEnd({pointerId:3});
+   assert.equal(big.value(),2275800000017);assert.equal(big.input.value,'2275800000017');
+   big.input.focus();big.input.blur();assert.equal(big.value(),2275800000017);assert.equal(big.input.value,'2275800000017');
+   big.input.focus();big.type('2275800000017');big.input.blur();assert.equal(big.input.value,'2.2758e+12');
   });
   check('Interrupted scrub completion is idempotent and permits a new edit',()=>{
    const x=bind(5,{stepFixed:.1});x.input.focus();x.input._scrubStart({pointerId:5,clientX:0,clientY:0});x.input._scrubMove({pointerId:5,clientX:12,clientY:0,preventDefault(){}});assert.equal(x.input._scrubEnd({}),true);assert.equal(x.input._scrubEnd({pointerId:5}),false);assert.equal(x.counts().commits,1);assert.equal(x.session(),undefined);assert.equal(x.captures.size,0);x.input.focus();x.type('6');x.fire('keydown',{key:'Enter'});assert.equal(x.value(),6);assert.equal(x.counts().commits,2);

@@ -1466,8 +1466,13 @@ struct MotionPath {
 
 std::vector<SceneStore::TimedTransform> SceneStore::sampleWorldTransforms(
         std::span<const EntityId> owners, f64 frame) const {
+    return queryWorldTransforms(owners, frame);
+}
+
+std::vector<SceneStore::TimedTransform> SceneStore::queryWorldTransforms(
+        std::span<const EntityId> owners, std::optional<f64> frame) const {
     using Row = editor::TargetRow;
-    if (owners.empty() || owners.size() > count() || !std::isfinite(frame)) return {};
+    if (owners.empty() || owners.size() > count() || (frame && !std::isfinite(*frame))) return {};
     TargetGraph graph;
     graph.requested = owners;
     if (!readTargetGraph(graph, true)) return {};
@@ -1483,8 +1488,8 @@ std::vector<SceneStore::TimedTransform> SceneStore::sampleWorldTransforms(
         row.object = row.object ? row.object - 1 : used++;
     std::vector<TimedTransform> samples(used);
     const auto& tracks = animation_.tracks();
-    std::vector<PsrEval> channels(tracks.empty() ? 0 : used);
-    if (!tracks.empty()) {
+    std::vector<PsrEval> channels(!frame || tracks.empty() ? 0 : used);
+    if (!channels.empty()) {
         std::unordered_map<Guid128, u32, Guid128Hash> slots;
         slots.reserve(used);
         for (u32 i = 0; i < rows.size(); ++i)
@@ -1494,7 +1499,7 @@ std::vector<SceneStore::TimedTransform> SceneStore::sampleWorldTransforms(
             const auto it = slots.find(tr.targetGuid);
             if (it == slots.end()) continue;
             const auto i = it->second;
-            const f64 value = tr.evaluate(frame);
+            const f64 value = tr.evaluate(*frame);
             if (!std::isfinite(value)) return {};
             setPsrValue(channels[rows[i].object], localTransforms_[handles_.toDense(graph.owners[i])], tr.channel, value);
         }

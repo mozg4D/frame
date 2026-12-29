@@ -600,10 +600,69 @@ struct SceneStore::CopyPlacement {
     HistorySelectionOp selection;
 };
 
+// An aimed owner or a horizon-corrected Camera supplies a resolved world
+// frame. All other rows stay local so the planner can cancel common paths.
+// A dirty edit evaluates only the requested drivers, without sampling keys.
+struct SceneStore::HierarchyFrames {
+    const SceneStore& scene;
+    std::unordered_map<u32, u32> aimed;
+    std::vector<EntityId> pending;
+    std::vector<TimedTransform> samples;
+
+    explicit HierarchyFrames(const SceneStore& source) : scene(source) {
+        for (const auto& [raw, params] : scene.targetParams_) {
+            const auto target = scene.handles_.toDense(EntityId{raw});
+            if (target == kInvalidU32 || !(scene.flags_[target] & kEntityEnabled) || !params.targetGuid.isValid()) continue;
+            const auto owner = scene.handles_.toDense(scene.findByGuid(params.targetGuid));
+            if (owner != kInvalidU32) aimed.try_emplace(owner, kInvalidU32);
+        }
+    }
+
+    editor::HierarchyBasis basis(u32 slot) {
+        using Basis = editor::HierarchyBasis;
+        const auto kind = scene.kinds_[slot];
+        const bool cloner = kind == EntityKind::Cloner;
+        if (kind != EntityKind::Camera && !aimed.contains(slot)) return cloner ? Basis::Cloner : Basis::Local;
+        if (scene.hasDirtyTransforms()) {
+            auto& index = aimed.try_emplace(slot, kInvalidU32).first->second;
+            if (index == kInvalidU32) {
+                index = static_cast<u32>(pending.size());
+                pending.push_back(scene.entityIds_[slot]);
+            }
+        }
+        return cloner ? Basis::WorldCloner : Basis::World;
+    }
+
+    bool resolve() {
+        if (pending.size() != samples.size()) samples = scene.queryWorldTransforms(pending, std::nullopt);
+        return samples.size() == pending.size();
+    }
+
+    const SceneFrame& world(u32 slot) const {
+        return samples.empty() ? scene.worldTransforms_[slot] : samples[aimed.at(slot)].world;
+    }
+
+    bool read(std::span<const u32> slots, const editor::HierarchyWrite& first,
+              std::span<editor::HierarchyPose> poses) {
+        for (u32 i = 0; i < slots.size(); ++i) poses[i].basis = basis(slots[i]);
+        if (!resolve()) return false;
+        for (u32 i = 0; i < slots.size(); ++i) {
+            const u32 s = slots[i];
+            poses[i].local = (poses[i].basis >= editor::HierarchyBasis::World ? world(s) : scene.localTransforms_[s]).packedMm();
+        }
+        if (first.node == editor::newGroup && first.anchor != editor::noParent)
+            poses.back().local = scene.localTransforms_[slots[first.anchor]].packedMm();
+        return true;
+    }
+
+    bool parent(u32 slot, u32 newParentSlot, SceneFrame& afterLocal);
+};
+
 bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> roots, EntityId target,
                                                 int zone, bool copyMode) {
     using editor::RowRole;
     if (roots.empty() || (zone != 2 && !isAlive(target))) return false;
+    HierarchyFrames frames(*this);
     const auto slots = authoredSlots();
     std::vector<u32> index(count());
     for (u32 i = 0; i < count(); ++i) index[slots[i]] = i;
@@ -645,7 +704,7 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> roots,
             member.root = copy.roots++;
             auto& local = copy.locals.emplace_back(localTransforms_[slots[i]]);
             if (parentOf(entity(i)) != parent &&
-                !prepareParentFrame(slots[i], row.parent == editor::noParent ? kInvalidU32 : slots[row.parent], local))
+                !frames.parent(slots[i], row.parent == editor::noParent ? kInvalidU32 : slots[row.parent], local))
                 return false;
         }
 
@@ -756,7 +815,7 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> roots,
         if (before == after) continue;
         const auto slot = slots[i];
         SceneFrame local{};
-        if (!prepareParentFrame(slot, after.isValid() ? handles_.toDense(after) : kInvalidU32, local)) return false;
+        if (!frames.parent(slot, after.isValid() ? handles_.toDense(after) : kInvalidU32, local)) return false;
         hist.ops.push_back(HistoryReparentOp{guid(id), guid(before), guid(after), localTransforms_[slot], local});
     }
     // A failed inverse or an overflowing local on any root rejects the entire
@@ -1082,30 +1141,31 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
     }
 }
 
-bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, SceneFrame& afterLocal) const {
-    // Read the live authoring paths even before hierarchy evaluation. No
-    // scene-sized copy or rank scan is needed for direct parent assignment.
+bool SceneStore::HierarchyFrames::parent(u32 slot, u32 newParentSlot, SceneFrame& afterLocal) {
     std::vector<editor::ParentFrame> path;
     const auto append = [&](u32 at, bool owner) {
         const auto start = path.size();
         while (at != kInvalidU32) {
-            if (at >= count() || path.size() - start >= count()) return false;
-            const bool cut = !owner && kinds_[at] == EntityKind::Cloner;
-            auto& row = path.emplace_back(editor::ParentFrame{at, cut ? 1u : 0u, {}});
-            row.local = cut ? SceneFrame{}.packedMm() : localTransforms_[at].packedMm();
+            if (at >= scene.count() || path.size() - start >= scene.count()) return false;
+            const bool cut = !owner && scene.kinds_[at] == EntityKind::Cloner;
+            const bool absolute = cut || basis(at) >= editor::HierarchyBasis::World;
+            path.push_back({at, absolute, cut ? SceneFrame{}.packedMm() : scene.localTransforms_[at].packedMm()});
             owner = false;
-            at = parentSlots_[at];
+            at = scene.parentSlots_[at];
         }
         return true;
     };
     if (!append(slot, true)) return false;
     const auto split = path.size();
-    if (!append(newParentSlot, false)) return false;
+    if (!append(newParentSlot, false) || !resolve()) return false;
+    for (auto& row : path)
+        if (row.absolute && (row.slot == slot || scene.kinds_[row.slot] != EntityKind::Cloner))
+            row.local = world(row.slot).packedMm();
     const std::span<const editor::ParentFrame> rows(path);
     editor::ParentChange change{};
     if (editor::changeParent(rows.first(split), rows.subspan(split), change) != editor::ParentResult::Changed)
         return false;
-    afterLocal = localTransforms_[slot].updatedMm(change.local);
+    afterLocal = scene.localTransforms_[slot].updatedMm(change.local);
     return true;
 }
 
@@ -1163,17 +1223,14 @@ EntityId SceneStore::createGeneratorWithInputs(const EntityCreateDesc& desc, std
         std::vector<HierarchyWrite> writes;
         if (!projectHierarchy(HierarchyOp::Adopt, inputs, destination, rows, slots, writes)) return {};
         std::vector<HierarchyPose> poses(rows.size() + 1);
-        for (u32 i = 0; i < slots.size(); ++i) {
-            const auto slot = slots[i];
-            if (kinds_[slot] == EntityKind::Cloner) poses[i].basis = HierarchyBasis::Cloner;
-            poses[i].local = localTransforms_[slot].packedMm();
-        }
         if (desc.kind == EntityKind::Cloner) poses.back().basis = HierarchyBasis::Cloner;
+        if (!HierarchyFrames(*this).read(slots, writes.front(), poses)) return {};
         if (!editor::placeHierarchy(rows, writes, poses)) return {};
         for (size_t i = 1; i < writes.size(); ++i) {
             const auto at = writes[i].node, slot = slots[at], prior = parentSlots_[slot];
             history.ops.emplace_back(HistoryReparentOp{guids_[slot], prior == kInvalidU32 ? Guid128{} : guids_[prior],
-                {}, localTransforms_[slot], localTransforms_[slot].updatedMm(poses[at].local)});
+                {}, localTransforms_[slot], poses[at].marked == HierarchyPose::unchanged
+                    ? localTransforms_[slot] : localTransforms_[slot].updatedMm(poses[at].local)});
         }
     }
 
@@ -1248,7 +1305,7 @@ bool SceneStore::applyParentChange(EntityId id, EntityId newParent, bool preserv
     const auto   beforeLocal   = localTransforms_[slot];
 
     auto afterLocal = beforeLocal;
-    if (preserveWorldFrame && !prepareParentFrame(slot, newParentSlot, afterLocal)) return false;
+    if (preserveWorldFrame && !HierarchyFrames(*this).parent(slot, newParentSlot, afterLocal)) return false;
     HistoryReparentOp op{entityGuid, oldParentGuid, newParentGuid, beforeLocal, afterLocal};
     if (transaction) op.selection = captureSelection();
     if (!installParentFrame(slot, op.edit, false)) return false;
@@ -1409,39 +1466,8 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     // or recording history. A singular relative destination rejects the edit.
     std::vector<editor::HierarchyPose> poses;
     if (op != HierarchyOp::Create) {
-        // On Ungroup with active Targets, evaluate live Target-aimed frames so promoted
-        // children of a Target-aimed Group preserve their aimed world pose (C-23 / C10-04).
-        std::unordered_map<u32, SceneFrame> aimedEffectiveLocals;
-        if (op == HierarchyOp::Ungroup && !targetParams_.empty()) {
-            TargetGraph graph;
-            if (readTargetGraph(graph, true) && !graph.rows.empty()) {
-                const u32 head = editor::targetOrder(graph.rows);
-                if (head != editor::TargetRow::none) {
-                    std::vector<SceneFrame> evaluated(graph.rows.size());
-                    auto gSlot = [&](u32 gi) { return handles_.toDense(graph.owners[gi]); };
-                    for (u32 gi = head; gi != editor::TargetRow::none; gi = graph.rows[gi].incoming) {
-                        const auto& gr = graph.rows[gi];
-                        const u32 gs = gSlot(gi);
-                        const SceneFrame* pF = (gr.parent == editor::TargetRow::none) ? nullptr : &evaluated[gr.parent];
-                        const SceneFrame* tF = (gr.first == editor::TargetRow::none) ? nullptr : &evaluated[gr.first];
-                        evaluated[gi] = evaluatedFrame(gs, pF, tF);
-                        if (gr.first != editor::TargetRow::none) {
-                            const Mat4d effLocalMm = pF
-                                ? Mat4d::mulAffine(Mat4d::inverseAffine(pF->millimetres()), evaluated[gi].millimetres())
-                                : evaluated[gi].millimetres();
-                            aimedEffectiveLocals.emplace(gs, SceneFrame::fromMm(effLocalMm));
-                        }
-                    }
-                }
-            }
-        }
         poses.resize(rows.size() + 1);
-        for (u32 i = 0; i < slots.size(); ++i) {
-            const u32 s = slots[i];
-            if (kinds_[s] == EntityKind::Cloner) poses[i].basis = editor::HierarchyBasis::Cloner;
-            auto ait = aimedEffectiveLocals.find(s);
-            poses[i].local = (ait != aimedEffectiveLocals.end()) ? ait->second.packedMm() : localTransforms_[s].packedMm();
-        }
+        if (!HierarchyFrames(*this).read(slots, writes.front(), poses)) return 0;
         if (!editor::placeHierarchy(rows, writes, poses)) return 0;
     }
 

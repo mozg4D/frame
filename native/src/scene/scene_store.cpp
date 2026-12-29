@@ -3431,19 +3431,11 @@ void SceneStore::setVisible(EntityId id, bool visible) {
 }
 
 void SceneStore::setEnabled(EntityId id, bool enabled) {
-    const u32 slot = handles_.toDense(id);
-    if (slot == kInvalidU32) return;
-    const bool was = (flags_[slot] & kEntityEnabled) != 0;
-    if (was == enabled) return;
-    // Camera mutual-exclusivity invariant: at most one Camera may be enabled at any time (C-15.2 / C6-03 / C29-04).
-    if (enabled && kinds_[slot] == EntityKind::Camera) {
-        for (u32 i = 0; i < count(); ++i) {
-            if (i != slot && kinds_[i] == EntityKind::Camera && (flags_[i] & kEntityEnabled) != 0) {
-                flags_[i] &= static_cast<u8>(~kEntityEnabled);
-                markDirtySlot(i);
-            }
-        }
-    }
+    setPropertyFlag(id, true, enabled);
+}
+
+void SceneStore::publishEnabled(u32 slot, bool enabled) {
+    const auto id = entityIds_[slot];
     if (enabled) flags_[slot] |= kEntityEnabled;
     else flags_[slot] &= static_cast<u8>(~kEntityEnabled);
     markVisibilityDirty(slot);

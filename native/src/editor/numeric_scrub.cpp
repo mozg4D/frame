@@ -1,10 +1,7 @@
 #include "editor/numeric_scrub.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
-#include <cstdio>
-#include <system_error>
 
 namespace frame::editor {
 
@@ -28,9 +25,14 @@ f64 niceNumericStep(f64 v) {
     return std::pow(10.0, std::floor(std::log10(std::abs(v))) - 1.0);
 }
 
-f64 numericStepFor(const NumericScrubSpec& spec, f64 curVal) {
+f64 numericStepFor(const NumericScrubSpec& spec, f64 curVal, bool keyboard, bool shift, bool alt) {
     const f64 unit = safeUnit(spec);
-    if ((spec.flags & kNumericScrubFlagHasFixedStep) != 0u) return spec.stepFixed / unit;
+    const bool fixed = (spec.flags & kNumericScrubFlagHasFixedStep) != 0u;
+    if (keyboard) {
+        const f64 step = fixed ? spec.stepFixed / unit : 1.0;
+        return step * (shift ? 10.0 : alt && !(spec.flags & kNumericScrubFlagInt) ? .1 : 1.0);
+    }
+    if (fixed) return spec.stepFixed / unit;
     if ((spec.flags & kNumericScrubFlagInt) != 0u) {
         return std::max(1.0, jsRound(niceNumericStep(curVal) * unit)) / unit;
     }
@@ -44,7 +46,9 @@ f64 numericClamp(const NumericScrubSpec& spec, f64 v) {
     const f64 unit = safeUnit(spec);
     const f64 scaled = v * unit;
     if (!std::isfinite(scaled)) return std::numeric_limits<f64>::quiet_NaN();
-    return std::clamp(scaled, spec.minVal, spec.maxVal) / unit;
+    if (scaled < spec.minVal) return spec.minVal / unit;
+    if (scaled > spec.maxVal) return spec.maxVal / unit;
+    return v == 0 ? 0.0 : v;
 }
 
 f64 numericRound(const NumericScrubSpec& spec, f64 v) {
@@ -57,28 +61,28 @@ f64 numericRound(const NumericScrubSpec& spec, f64 v) {
     return (jsRound(scaled * power) / power) / unit;
 }
 
-f64 numericPrecision12(f64 v) {
-    if (!std::isfinite(v)) return v;
-    if (v == 0.0) return 0.0;
-    char buf[64]{};
-#if defined(__EMSCRIPTEN__)
-    // Preserve -103 KiB Ryu .rodata saving in WASM; glibc/musl snprintf uses "C" locale.
-    const int len = std::snprintf(buf, sizeof(buf), "%.12g", v);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(buf)) return v;
-    for (int i = 0; i < len; ++i) {
-        if (buf[i] == ',') buf[i] = '.';
+f64 numericEdit(const NumericScrubSpec& spec, f64 value, bool quantize) {
+    value = numericClamp(spec, value);
+    if (!std::isfinite(value)) return value;
+    if (spec.flags & kNumericScrubFlagInt) {
+        const f64 lo = std::ceil(spec.minVal), hi = std::floor(spec.maxVal), unit = safeUnit(spec);
+        if (lo > hi) return std::numeric_limits<f64>::quiet_NaN();
+        return std::clamp(jsRound(value * unit), lo, hi) / unit;
     }
-    f64 out = v;
-    const auto parsed = std::from_chars(buf, buf + len, out);
-    return (parsed.ec == std::errc{}) ? ((out == 0.0) ? 0.0 : out) : v;
-#else
-    // Native exact IEEE-754 formatting (matches JS toPrecision(12) symmetric midpoint rounding, no UCRT lock).
-    const auto tc = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, 12);
-    if (tc.ec != std::errc{}) return v;
-    f64 out = v;
-    const auto parsed = std::from_chars(buf, tc.ptr, out);
-    return (parsed.ec == std::errc{}) ? ((out == 0.0) ? 0.0 : out) : v;
-#endif
+    return quantize && (spec.flags & kNumericScrubFlagHasPrec) ? numericClamp(spec, numericRound(spec, value)) : value;
+}
+
+// Decimal ticks such as 0.1 are exact integer subdivisions of one unit.
+// Keep the original Float64 when it is off that grid.
+static f64 shiftNumeric(f64 value, f64 step, f64 ticks) {
+    if (step == 0) return value;
+    const f64 scale = std::round(1 / step);
+    if (scale >= 1 && std::isfinite(scale) && step == 1 / scale) {
+        const f64 at = std::round(value * scale);
+        if (std::abs(at) <= 0x1p53 && at / scale == value) return (at + ticks) / scale;
+        return value + ticks / scale;
+    }
+    return std::fma(ticks, step, value);
 }
 
 i32 advanceNumericScrub(const NumericScrubSpec& spec, NumericScrubState& state, f64 dxDip, f64 dyDip) {
@@ -93,43 +97,67 @@ i32 advanceNumericScrub(const NumericScrubSpec& spec, NumericScrubState& state, 
         std::isnan(spec.minVal) || std::isnan(spec.maxVal) || spec.minVal > spec.maxVal ||
         (hasFixed && (!std::isfinite(spec.stepFixed) || spec.stepFixed < 0.0)) ||
         !std::isfinite(spec.minStep) || spec.minStep < 0.0 ||
-        (hasPrec && (spec.prec < -12 || spec.prec > 12))) {
+        !std::isfinite(state.travel) || !std::isfinite(state.origin) ||
+        (state.travel != 0 && (!(state.originStep > 0) || !std::isfinite(state.originStep))) ||
+        (hasPrec && !isInt && !(std::pow(10.0, static_cast<f64>(spec.prec)) > 0))) {
         return -1;
     }
 
     constexpr f64 kInvSqrt2 = 0.70710678118654752440;
-    const f64 gain = dxDip - dyDip;
-    state.accum += isDiag ? (gain * kInvSqrt2) : gain;
-    if (!std::isfinite(state.accum)) return -1;
+    // Re-evaluate from the turn, not a previously rounded field. One move
+    // and a series of coalesced moves therefore reach the same value.
+    const f64 gain = isDiag ? kInvSqrt2 : 1.0, dx = dxDip - dyDip;
+    if (!dx) return 0;
+    const bool restart = state.travel == 0 || std::signbit(dx) != std::signbit(state.travel);
+    const f64 travel = (restart ? state.accum / gain : state.travel) + dx;
+    if (!std::isfinite(travel)) return -1;
+    const f64 total = travel * gain;
+    const f64 count = std::trunc(total / 6);
+    const f64 oldCount = restart ? 0 : std::trunc(state.travel * gain / 6);
+    if (restart) {
+        state.origin = state.value;
+        state.originStep = state.crossing;
+    }
+    state.travel = travel;
+    state.accum = std::fmod(total, 6);
+    if (count == oldCount) return 0;
 
-    const f64 rawQ = std::trunc(state.accum / 6.0);
-    if (!std::isfinite(rawQ)) return -1;
-    const i64 q = (rawQ > 1e12) ? 1000000000000LL : (rawQ < -1e12) ? -1000000000000LL : static_cast<i64>(rawQ);
-    if (q == 0) return 0;
-
-    state.accum -= rawQ * 6.0;
-    const i64 steps = std::min<i64>(std::abs(q), 10000LL);
-    const f64 sign  = (q > 0) ? 1.0 : -1.0;
-
-    for (i64 i = 0; i < steps; ++i) {
-        const f64 prevVal = state.value;
-        const f64 step = (isDiag || state.value == 0.0) ? state.crossing : numericStepFor(spec, state.value);
+    const f64 sign = count > 0 ? 1 : -1;
+    state.value = state.origin;
+    state.crossing = state.originStep;
+    f64 remaining = std::abs(count);
+    const f64 initial = state.origin * spec.unit;
+    bool first = initial < spec.minVal || initial > spec.maxVal ||
+                 ((isInt || hasPrec) && numericEdit(spec, state.origin, true) != state.origin) ||
+                 (!isDiag && (!hasFixed || (state.origin == 0 && state.originStep != spec.stepFixed / spec.unit)));
+    while (remaining > 0) {
+        const f64 value = state.value, magnitude = std::abs(value);
+        const f64 step = isDiag || value == 0 ? state.crossing : numericStepFor(spec, value);
         state.crossing = step;
-        const f64 next = numericClamp(spec, state.value + sign * step);
-        if (!std::isfinite(next)) break;
-        const f64 rounded = (isInt || hasPrec) ? numericRound(spec, next) : numericPrecision12(next);
-        f64 clamped = numericClamp(spec, rounded);
-        if (isInt && std::isfinite(clamped)) {
-            const f64 unit     = safeUnit(spec);
-            const f64 ceilMin  = std::isfinite(spec.minVal) ? std::ceil(spec.minVal) : spec.minVal;
-            const f64 floorMax = std::isfinite(spec.maxVal) ? std::floor(spec.maxVal) : spec.maxVal;
-            if (ceilMin <= floorMax) {
-                clamped = std::clamp(clamped * unit, ceilMin, floorMax) / unit;
+        f64 run = first ? 1.0 : remaining;
+        first = false;
+        if (run > 1 && !isDiag && !hasFixed) {
+            // The logarithmic increment changes only on decade boundaries.
+            if (magnitude < 1e-9) run = 1;
+            else {
+                const f64 exponent = std::floor(std::log10(magnitude));
+                const f64 edge = std::pow(10.0, exponent + (sign * value > 0 ? 1 : 0));
+                run = std::clamp(std::floor(std::abs(edge - magnitude) / step), 1.0, remaining);
             }
         }
-        if (!std::isfinite(clamped)) break;
-        state.value = (clamped == 0.0) ? 0.0 : clamped;
-        if (state.value == prevVal) break;
+        f64 raw = shiftNumeric(value, step, run * sign);
+        if (!std::isfinite(raw * spec.unit)) {
+            // Keep the last whole notch representable in both coordinate systems.
+            const f64 limit = std::copysign(std::numeric_limits<f64>::max() / std::max(1.0, spec.unit), sign);
+            const f64 fits = std::floor((limit - value) / (sign * step));
+            run = std::isfinite(fits) ? fits : std::floor((limit / step - value / step) * sign);
+            if (!(run >= 1 && run <= remaining)) break;
+            raw = std::fma(run, sign * step, value);
+        }
+        const f64 next = numericEdit(spec, raw, true);
+        if (!std::isfinite(next) || next == value) break;
+        state.value = next;
+        remaining -= run;
     }
     return 1;
 }

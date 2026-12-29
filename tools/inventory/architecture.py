@@ -13,6 +13,7 @@ from contracts import APP, WEB, locate
 # Keyed to the checked cross-host call sites in contracts.py and final links in links.py.
 DECISIONS = {
     'portable single-root position': 'position',
+    'portable affine inverse': 'affineInverse',
     'portable rescale': 'rescale',
     'portable numeric scrub': 'numericScrub',
     'portable numeric expression': 'numericExpression',
@@ -130,6 +131,11 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4e', 'native/src/core/math.hpp', 'if (!std::isfinite(det) || std::abs(det) < 1e-100) return false;', 'Arbitrary native affine determinant threshold'),
+    ('U4e', 'native/src/editor/frame_ai_editing.cpp', 'std::abs(delta.determinant3x3()) < 1e-24', 'Desktop transform determinant cutoff'),
+    ('U4e', WEB, 'invDet = invS / d', 'Independent JavaScript affine inverse'),
+    ('U4e', 'native/src/editor/numeric_scrub.cpp', 'f64 numericPrecision12(', 'Precision-12 scrub truncation'),
+    ('U4e', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_numeric_scrub_step_v1(', 'Legacy 32-byte numeric scrub ABI'),
     ('U4b', WEB, 'inputs.map(child => prepareParentChange(child,', 'One WASM parent solve per generator input'),
     ('U4b', 'native/src/editor/scene_creation.cpp', 'd.local = scene.computeLiveWorldTransform(first)', 'Boolean origin inherited from the first operand'),
     ('U4b', 'native/src/app_frame/main.cpp', 'appendValidatedSurfaceArgs', 'Second desktop Scene Control argument encoder'),

@@ -580,6 +580,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_place_spline_v1(double* words, uint32_t vi
     return 1;
 }
 
+// Borrowed until the next synchronous call on this WASM instance.
+FRAME_WASM_EXPORT const double* frame_wasm_inverse_affine_v1(
+    double ax, double ay, double az, double bx, double by, double bz,
+    double cx, double cy, double cz, double tx, double ty, double tz) {
+    static Mat4d inverse;
+    const Mat4d a{{ax, ay, az, 0, bx, by, bz, 0, cx, cy, cz, 0, tx, ty, tz, 1}};
+    return Mat4d::tryInverseAffine(a, inverse) ? inverse.m : nullptr;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_position_v1(double* words, uint32_t axis, double value, uint32_t objectSpace) {
     using namespace editor;
     if (!positionSpan(words, 33) || objectSpace > 1) return 0;
@@ -617,31 +626,33 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plan_rescale_v1(editor::RescaleRow* rows, 
     return static_cast<uint32_t>(editor::planRescale({rows, count}, factor));
 }
 
-FRAME_WASM_EXPORT int32_t frame_wasm_numeric_scrub_step_v1(void* abiPtr) {
-    using Abi = editor::NumericScrubAbi;
-    static_assert(sizeof(Abi) == 88 && alignof(Abi) == 8);
-    if (!abiPtr || (reinterpret_cast<uintptr_t>(abiPtr) % alignof(Abi)) != 0u ||
-        !validInputBytes(abiPtr, sizeof(Abi))) {
+FRAME_WASM_EXPORT double frame_wasm_numeric_step_v1(double value, double unit, double fixed,
+    double minStep, int32_t prec, uint32_t flags, bool keyboard, bool shift, bool alt) {
+    if (!(unit > 0) || !std::isfinite(unit) || !std::isfinite(value) || !std::isfinite(fixed) ||
+        !std::isfinite(minStep) || minStep < 0) return std::numeric_limits<double>::quiet_NaN();
+    const editor::NumericScrubSpec spec{.stepFixed = fixed, .minStep = minStep, .unit = unit, .prec = prec, .flags = flags};
+    return editor::numericStepFor(spec, value, keyboard, shift, alt);
+}
+
+FRAME_WASM_EXPORT double frame_wasm_numeric_edit_v1(double value, double unit, double lo,
+    double hi, int32_t prec, uint32_t flags, bool quantize) {
+    if (!(unit > 0) || !std::isfinite(unit) || !(lo <= hi)) return std::numeric_limits<double>::quiet_NaN();
+    const editor::NumericScrubSpec spec{.minVal = lo, .maxVal = hi, .unit = unit, .prec = prec, .flags = flags};
+    return editor::numericEdit(spec, value, quantize);
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_numeric_scrub_step_v2(void* ptr, double dx, double dy, double unit,
+    double lo, double hi, double fixed, double minStep, int32_t prec, uint32_t flags) {
+    using State = editor::NumericScrubState;
+    static_assert(sizeof(State) == 48 && alignof(State) == 8);
+    if (!ptr || (reinterpret_cast<uintptr_t>(ptr) % alignof(State)) != 0u ||
+        !validInputBytes(ptr, sizeof(State))) {
         return -1;
     }
-    Abi abi{};
-    std::memcpy(&abi, abiPtr, sizeof(Abi));
-    editor::NumericScrubSpec spec{};
-    spec.minVal    = abi.minVal;
-    spec.maxVal    = abi.maxVal;
-    spec.stepFixed = abi.stepFixed;
-    spec.minStep   = abi.minStep;
-    spec.unit      = abi.unit;
-    spec.prec      = abi.prec;
-    spec.flags     = abi.flags;
-    editor::NumericScrubState state{abi.value, abi.accum, abi.crossing};
-    const int32_t rc = editor::advanceNumericScrub(spec, state, abi.dxDip, abi.dyDip);
-    if (rc >= 0) {
-        abi.value    = state.value;
-        abi.accum    = state.accum;
-        abi.crossing = state.crossing;
-        std::memcpy(abiPtr, &abi, sizeof(Abi));
-    }
+    State state{};
+    std::memcpy(&state, ptr, sizeof(state));
+    const int32_t rc = editor::advanceNumericScrub({lo, hi, fixed, minStep, unit, prec, flags}, state, dx, dy);
+    if (rc >= 0) std::memcpy(ptr, &state, sizeof(state));
     return rc;
 }
 

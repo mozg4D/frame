@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "editor/command_bus.hpp"
+#include "editor/numeric_scrub.hpp"
 #include "editor/selection.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "geometry/canonical_mesh.hpp"
@@ -1175,10 +1176,11 @@ private:
     f32                         scrubStartMouseY_        = 0.0f;
     f32                         scrubPrevMouseX_         = 0.0f;
     f32                         scrubPrevMouseY_         = 0.0f;
-    f64                         scrubAccumDip_           = 0.0;
-    f64                         scrubCrossingStep_       = 1.0;
+    editor::NumericScrubState   scrubState_{};
     f64                         scrubStartValue_         = 0.0;
-    f64                         scrubLastValue_          = 0.0;
+    u32                         exactNumFieldId_         = kNumNone;
+    u64                         exactNumOwner_           = 0u;
+    f64                         exactNumValue_           = 0.0;
     EntityId                    scrubEntity_             = EntityId::invalid();
     SceneFrame scrubBeforeLocal_{};
     SceneFrame scrubBeforePivot_{};

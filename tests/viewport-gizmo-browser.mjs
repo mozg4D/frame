@@ -85,8 +85,16 @@ async function trustedNumericInteractions(page,call,check,timed){
   await timed('Trusted untouched scalar click, Enter and Tab',async()=>{await input.click();await input.press('Enter');await input.click();await tabTransfer(input,'input[data-field="temperature K"]','Untouched scalar Tab',scalarCanonical,initial);});await scalarHistory(scalarDefault.old,initial,'Untouched Tab adds no history beyond scalar setup',true);
   await timed('Trusted repeated modifier arrows',async()=>{await input.click();await input.press('ArrowUp');await input.press('Shift+ArrowUp');await input.press('Alt+ArrowDown');await input.press('Enter');check('Native modifier arrows start from precise source',await value()===initial+1+10-.1);});await clean('Modifier arrows');await undo(initial,'Repeated arrows form one exact Undo');await call('edit.history',{action:'redo'});check('Arrow Redo keeps exact stepped value',await value()===initial+1+10-.1);await undo(initial,'Arrow baseline restored');
   await input.click();await input.press('ArrowUp');await input.press('Escape');check('Escape reverts a trusted arrow edit exactly',await value()===initial);await clean('Arrow cancellation');
-  await timed('Trusted vertical scrub and release',()=>scrub());check('Native scrub begins from precise value and retains existing 12-digit notch rounding',await value()===1.43456789123);await clean('Scrub release');await undo(initial,'Scrub release makes exactly one Undo');
-  await timed('Trusted scrub capture-loss interruption',()=>scrub(true));check('Capture loss commits the same completed scrub result',await value()===1.43456789123);await clean('Capture loss');await undo(initial,'Interrupted scrub is exactly one Undo');
+  await timed('Trusted vertical scrub and release',()=>scrub());const scrubbed=await value();check('Native scrub begins from precise value and preserves Float64 precision',Math.abs(scrubbed-(initial+.2))<=4e-16&&scrubbed!==1.43456789123,{scrubbed,expected:initial+.2});await clean('Scrub release');await undo(initial,'Scrub release makes exactly one Undo');
+  await timed('Trusted scrub capture-loss interruption',()=>scrub(true));
+  const interrupted=await value();
+  check('Unexpected capture loss rolls the scrub back exactly',interrupted===initial,{interrupted,initial});
+  await clean('Capture loss');
+  await call('edit.history',{action:'redo'});
+  const replayed=await value();
+  check('Interrupted scrub preserves Redo of the previous completed scrub',replayed===scrubbed,{replayed,scrubbed});
+  await undo(initial,'Interrupted scrub adds no Undo of its own');
+  await scalarHistory(scalarDefault.old,initial,'Capture loss preserves the original scalar setup',true);
   await timed('Trusted focused wheel followed by Tab transfer',async()=>{await input.click();await wheel(-120);await tabTransfer(input,'input[data-field="temperature K"]','Focused wheel Tab',scalarCanonical,initial+.1);});await scalarHistory(initial,initial+.1,'Wheel and Tab are exactly one transaction');
   await input.click();await input.fill('7e-9');await tabTransfer(input,'input[data-field="temperature K"]','Typed tiny scalar Tab',scalarCanonical,7e-9);await scalarHistory(initial,7e-9,'Typed Tab is exactly one transaction');
   await input.click();await input.fill('8e-10');await input.press('Escape');check('Repeated tiny edit Escape restores precise original',await value()===initial);await clean('Repeated Escape');

@@ -20,33 +20,22 @@ struct NumericScrubSpec {
     u32 flags     =  0u;
 };
 
-struct NumericScrubState {
+struct alignas(8) NumericScrubState {
     f64 value    = 0.0;
     f64 accum    = 0.0;
     f64 crossing = 1.0;
+    // Relative to the latest direction change. Never persisted with the field.
+    f64 origin = 0.0, originStep = 1.0, travel = 0.0;
 };
 
-struct alignas(8) NumericScrubAbi {
-    f64 minVal;    // 0
-    f64 maxVal;    // 8
-    f64 stepFixed; // 16
-    f64 minStep;   // 24
-    f64 unit;      // 32
-    f64 dxDip;     // 40
-    f64 dyDip;     // 48
-    f64 value;     // 56 (in/out)
-    f64 accum;     // 64 (in/out)
-    f64 crossing;  // 72 (in/out)
-    i32 prec;      // 80
-    u32 flags;     // 84
-};
-static_assert(sizeof(NumericScrubAbi) == 88u && alignof(NumericScrubAbi) == 8u);
+static_assert(sizeof(NumericScrubState) == 6 * sizeof(f64));
 
 f64 niceNumericStep(f64 v);
-f64 numericStepFor(const NumericScrubSpec& spec, f64 curVal);
+f64 numericStepFor(const NumericScrubSpec& spec, f64 curVal, bool keyboard = false,
+                   bool shift = false, bool alt = false);
+f64 numericEdit(const NumericScrubSpec& spec, f64 value, bool quantize);
 f64 numericClamp(const NumericScrubSpec& spec, f64 v);
 f64 numericRound(const NumericScrubSpec& spec, f64 v);
-f64 numericPrecision12(f64 v);
 // Returns 1 if one or more 6-DIP notches stepped, 0 if accum updated without crossing, -1 on invalid inputs.
 i32 advanceNumericScrub(const NumericScrubSpec& spec, NumericScrubState& state, f64 dxDip, f64 dyDip);
 

@@ -967,8 +967,50 @@ export async function cameraHorizon(host,call){
     await call('edit.history',{action:'redo'});
     await capture('redo');
   }
-  assert.equal(checks,25);
-  console.log('PASS',host,checks,'Camera horizons, dependent projections, shear and pole');
+  // Competing camera ownership, mixed reparent/property update, atomic rollback and no-op replay.
+  {
+    await call('scene.new');
+    const holder=await make('Holder'),first=await make('First','render'),second=await make('Second','render');
+    const history=action=>call('edit.history',{action});
+    const row=(id,patch)=>({name:'scene.update',args:{id,...patch}});
+    const initial=[['First',null,true,false],['Second',null,true,true]];
+    const switched=[['First / 1',holder,false,true],initial[1].with(3,false)];
+    const checkCam=async(label,want)=>{
+      const {objects}=await call('scene.inspect');
+      const actual=[first,second].map(id=>{
+        const {name,parent,visible,enabled}=objects.find(o=>o.hash===id);
+        return [name,parent,visible,enabled];
+      });
+      assert.deepEqual(actual,want,host+' camera ownership '+label);
+      checks++;
+    };
+    await history('clear');
+    await checkCam('latest camera',initial);
+    const activate=row(first,{parent:holder,name:'First / 1',visible:false,enabled:true});
+    await call(activate.name,activate.args);
+    await checkCam('mixed activation',switched);
+    await history('undo');await checkCam('undo activation',initial);
+    await history('redo');await checkCam('redo activation',switched);
+    await history('undo');
+    const compete=row(second,{name:'Second / 2',params:{renderer:'Viewport'},enabled:true});
+    let failed;
+    try{failed=await call('api.batch',{atomic:true,commands:[activate,compete,row('f'.repeat(32),{name:'Missing'})]});}
+    catch(error){failed={ok:false,rolledBack:true,error};}
+    assert.equal(failed.ok,false,host+' failed competing camera batch');
+    if(failed.failedIndex!==undefined)assert.deepEqual([failed.failedIndex,failed.completed,failed.rolledBack],[2,0,true]);
+    await checkCam('rollback',initial);
+    assert.equal((await history('status')).redoDepth,1,host+' camera rollback preserves Redo');
+    const done=await call('api.batch',{atomic:true,commands:[activate,compete]});
+    assert.equal(done.ok,true,host+' competing camera batch succeeded');
+    const result=[switched[0].with(3,false),['Second / 2',null,true,true]];
+    await checkCam('competing activations',result);
+    await history('undo');await checkCam('batch undo',initial);
+    await history('redo');await checkCam('batch redo',result);
+    await call('scene.update',{id:second,visible:true,enabled:true});
+    assert.equal((await history('status')).undoDepth,1,host+' no-op camera activation');
+  }
+  assert.equal(checks,33);
+  console.log('PASS',host,checks,'Camera horizons, ownership, dependent projections, shear and pole');
   return checks;
 }
 
@@ -1121,7 +1163,79 @@ export async function targetDependencies(host,call){
     await snapshot(label,'bound',owner,y,[offset,0,0]);
   }
   assert.equal(checks,33);
-  console.log('PASS',host,checks,'Target dependencies, competing bindings, tiny distances and projected axes');
+  // A constrained parent exposes its evaluated world frame. Group and
+  // same-parent adoption must still retain the authored anchor and roll.
+  await call('scene.new');
+  const offset=(id,axis,value)=>call('transform.set',{ids:[id],channel:'position',axis,value,coordinates:'object'});
+  const aim=async(name,parent,axis,value,object)=>{
+    const id=await make(name,parent,'target');
+    await offset(id,axis,value);
+    await bind(id,object);
+    return id;
+  };
+  const left=await make('Left'),right=await make('Right'),free=await make('Free');
+  const pair=await make('Pair',left),subject=await make('Subject',pair),child=await make('Child',subject);
+  const camera=await make('Camera',null,'render'),eye=await make('Eye',camera);
+  await offset(child,0,42.25);await offset(child,1,17.5);await offset(eye,1,17.5);
+  await offset(pair,0,4.25);await offset(free,2,8.375);
+  const a=await aim('First',null,1,100,left),b=await aim('Second',null,2,-100,right);
+  const goal=await aim('Goal',pair,2,100,subject);
+  const c=Math.cos(.64),s=Math.sin(.64);
+  await call('transform.setLiveBatch',{coordinates:'world',items:[{id:camera,matrix:[1,0,0,0,0,c,s,0,0,-s,c,0,0,0,0,1]}]});
+  const read=async()=>new Map((await call('scene.inspect')).objects.map(o=>[o.hash,o]));
+  const baseline=await read();
+  function compare(rows,expected,label,edit=false){
+    const why=host+' '+label;
+    if(!edit)assert.equal(rows.size,expected.size,why+' count');
+    for(const [id,o] of expected){
+      const live=rows.get(id);
+      assert.ok(live,why+' '+o.name);
+      if(!edit)assert.equal(live.parent,o.parent,why+' parent '+o.name);
+      for(const k of edit?['worldMatrix']:['worldMatrix','matrix'])assert.ok(
+        live[k].length===o[k].length&&live[k].every((v,i)=>Math.abs(v-o[k][i])<1e-8),
+        why+' '+k+' '+o.name+' '+live[k]+' != '+o[k]);
+    }
+    for(const [id,owner] of [[a,left],[b,right],[goal,subject]])
+      assert.equal(rows.get(id).params.object,owner,why+' binding '+rows.get(id).name);
+    checks++;
+  }
+  for(const [label,id,apply] of [
+    ['child',child,()=>update(child,{parent:right})],
+    ['camera',eye,()=>update(eye,{parent:right})],
+    ['locator',goal,()=>update(goal,{parent:right})],
+    ['owner',subject,()=>update(subject,{parent:right})],
+    ['group',child,()=>call('scene.group',{ids:[child,free]})],
+    ['anchor',subject,()=>call('scene.group',{ids:[subject]})],
+    ['both',subject,()=>call('scene.group',{ids:[subject,goal]})],
+    ['generator',child,()=>call('scene.create',{type:'symmetry',inputs:[child]})],
+    ['same',subject,()=>call('scene.create',{type:'symmetry',parent:pair,inputs:[subject]})],
+    ['subtree',pair,()=>update(pair,{parent:right})]
+  ]){
+    await history('clear');
+    await apply();
+    const after=await read(),owner=after.get(id);
+    assert.notEqual(owner.parent,baseline.get(id).parent,label+' changes parent');
+    compare(after,baseline,label,true);
+    if(label==='same')assert.deepEqual(owner.matrix,baseline.get(id).matrix,label+' unchanged local');
+    if(label==='anchor')assert.deepEqual(after.get(owner.parent).matrix,baseline.get(id).matrix,label+' authored anchor');
+    await history('undo');compare(await read(),baseline,label+' undo');
+    await history('redo');compare(await read(),after,label+' redo');
+    if(label!=='subtree'){
+      await history('undo');compare(await read(),baseline,label+' second undo');
+      continue;
+    }
+    const saved=await call('scene.export',{format:'hash',includeData:true});
+    await call('scene.new');
+    await call('scene.open',{name:'constraint.hash',base64:saved.base64});
+    compare(await read(),after,label+' HASH');
+    await update(goal,{enabled:false});
+    const released=await read();
+    assert.notDeepEqual(released.get(child).worldMatrix,after.get(child).worldMatrix,'Goal release');
+    await history('undo');compare(await read(),after,'undo release');
+    await history('redo');compare(await read(),released,'redo release');
+  }
+  assert.equal(checks,75);
+  console.log('PASS',host,checks,'Target dependencies, evaluated parent changes, bindings, history and HASH');
   return checks;
 }
 

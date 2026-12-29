@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-n8CnLIoqieCyr7kmemr5sJWuJLHG6Ya/XvZhI83BL8Q=">
-<meta name="frame-version" content="2026 29 dec 16:57">
+<meta name="frame-wasm" content="sha256-ReOhvXpe3EkyiDVLs8NUBQg4PImArNDlVlwLq2/ajyU=">
+<meta name="frame-version" content="2026 29 dec 18:35">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -16819,7 +16819,7 @@ function create(type, parent=null, name=definitions[type][0], append=false) {
     const placement = window.frameEngine?.cameraPlacement(node(parent)?.nativeHash);
     if (placement) {
       n.creationFrame = placement.matrix; }
-    for (const other of nodes) if (other.type === 'render') other.enabled = false;
+    frameAssignProperties(n,{enabled:true});
   }
   if(name===definitions[type][0])n.name=hardwareName(n)||name;if(append)nodes.push(n);else nodes.unshift(n);FramePlugins.dispatch('created',n);return n;
 }
@@ -16831,6 +16831,9 @@ function framePropertyChanges(rows) {
     for(const n of nodes)if(n.type==='render'&&n.enabled&&!edited.has(n))rows.push([n,{}]);
   }
   return globalThis.frameWasm.propertyChanges(rows);
+}
+function frameAssignProperties(n,values){
+  for(const [owner,patch] of framePropertyChanges([[n,values]]))Object.assign(owner,patch);
 }
 function framePropertySnapshot(rows) {
   return FrameHash.snapshot({propertyEdits:rows.map(([n,patch])=>({
@@ -17829,14 +17832,29 @@ function bindNumber(input,o){
   }
   input.type='text';input.inputMode='decimal';input.spellcheck=false;input.autocomplete='off';input.dataset.numeric='';
   input.closest('.attr-row,.row,.me-hsl,.me-params,#timeline')?.classList.add('numeric-row');
-  const clamp=v=>{const value=v*unit;if(!Number.isFinite(value))return NaN;const range=input._numericRange||o;return Math.max(range.min??-Infinity,Math.min(range.max??Infinity,value))/unit;};
   const rounded=v=>{const value=v*unit,power=10**(o.prec??0);return(o.int?Math.round(value):o.prec==null||!Number.isFinite(value*power)?value:Math.round(value*power)/power)/unit;};
-  const nice=v=>Math.abs(v)<1e-9?1:10**(Math.floor(Math.log10(Math.abs(v)))-1);
-  const stepFor=v=>o.stepFixed!=null?o.stepFixed/unit:o.int?Math.max(1,Math.round(nice(v)*unit))/unit:Math.max((o.minStep??1e-6)/unit,o.prec==null?0:10**-o.prec/unit,nice(v));
+  const scrub={stepFixed:o.stepFixed??0,minStep:o.minStep??1e-6,unit,prec:o.prec??0,
+    flags:(o.int?1:0)|(o.diagonal?2:0)|(o.stepFixed!=null?4:0)|(o.prec!=null?8:0)};
+  const keys=o.keyStep==null?scrub:{...scrub,stepFixed:o.keyStep,flags:scrub.flags|4};
+  const stepFor=(v,key)=>FrameWasmCore.numericStepFor(key?keys:scrub,v,key);
   const format=v=>compactNumberText(rounded(v),8,o.zeroTolerance?.()??0);
+  const ownerKey=()=>typeof selected!=='undefined'&&selected?Array.from(selected).join(','):'';
   // A rounded display is never written back without an explicit text edit.
-  let before=null,customBefore=null,drag=null,writing=false,cancelling=false,textEdited=false,stagedValue,liveBefore=null;
+  let before=null,customBefore=null,drag=null,writing=false,cancelling=false,textEdited=false,stagedValue,liveBefore=null,exactValue,exactOwner='';
    const read=()=>stagedValue??o.get();
+  const formatValue=v=>{
+    if(exactValue!==undefined){
+      if(Object.is(v,exactValue)&&ownerKey()===exactOwner)return String(v);
+      exactValue=undefined;
+    }
+    return format(v);
+  };
+  const stepText=(prev,next)=>{
+    const text=format(next);
+    if(next!==prev&&text===format(prev)){exactValue=next;exactOwner=ownerKey();return String(next);}
+    exactValue=undefined;
+    return text;
+  };
   const begin = () => {
     if (numericSession?.input !== input) numericSession?.finish(true);
     if (before === null) {
@@ -17846,16 +17864,16 @@ function bindNumber(input,o){
     }
     numericSession = { input, finish };
   };
-  function display(force=false){if(force||document.activeElement!==input&&!drag?.moved){input.value=o.multiple?.()?'':format(read());input.placeholder=o.multiple?.()?'multiple':'';}}
+  function display(force=false){if(force||document.activeElement!==input&&!drag?.moved){const mult=!!o.multiple?.();if(mult)exactValue=undefined;input.value=mult?'':formatValue(read());input.placeholder=mult?'multiple':'';}}
   function apply(value, round = false, live = false) {
+    exactValue = undefined;
     if (!Number.isFinite(value) || !Number.isFinite(value * unit))
       return read();
     // Reject oversized cages before an edit. Clamping a typo to the largest
     // feasible count would allocate a full profile and record it in history.
     if (o.profile && (value * unit > o.profile.maximum || !o.int && value * unit < o.profile.minimum))
       return read();
-    value = clamp(value);
-    if (o.int || round && o.prec != null) value = clamp(rounded(value));
+    value = FrameWasmCore.numericEdit(scrub,value,input._numericRange||o,round);
     if (!Number.isFinite(value) || !Number.isFinite(value * unit))
       return read();
     if (o.stage) {
@@ -17941,32 +17959,27 @@ function bindNumber(input,o){
     textEdited = false;
     drag = {
       id: e.pointerId, x: e.clientX, y: e.clientY, moved: false, accum: 0, crossing: stepFor(read()),
+      origin: 0, originStep: 1, travel: 0,
       range: read()
     };
     try {
       input.setPointerCapture(e.pointerId); } catch {}
   };
   input._scrubMove=e=>{
-    if(!drag||drag.id!==e.pointerId)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;
+    if(!drag||drag.id!==e.pointerId)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
     if(!drag.moved){if(Math.abs(dx)+Math.abs(dy)<2)return;drag.moved=true;input.blur();document.body.classList.add('number-dragging');}
+    drag.x=e.clientX;drag.y=e.clientY;
     e.preventDefault();frameEdgePointer(e,input);input.style.userSelect='none';
-    if(o.scrubRange){const [lo,hi]=o.scrubRange();if(hi>lo){drag.range=Math.max(lo,Math.min(hi,drag.range+(dx-dy)*(hi-lo)/1500));apply(drag.range,false,true);}input.value=format(read());return;}
+    if(o.scrubRange){if(dx===dy)return;const prev=read(),[lo,hi]=o.scrubRange();if(hi>lo){drag.range=Math.max(lo,Math.min(hi,drag.range+(dx-dy)*(hi-lo)/1500));const next=apply(drag.range,false,true);input.value=stepText(prev,next);}return;}
     const range=input._numericRange||o;
-    const scrubFlags=(o.int?1:0)|(o.diagonal?2:0)|(o.stepFixed!=null?4:0)|(o.prec!=null?8:0);
-    const res=FrameWasmCore.numericScrubStep({
-      minVal:range.min??-Infinity,
-      maxVal:range.max??Infinity,
-      stepFixed:o.stepFixed??0,
-      minStep:o.minStep??1e-6,
-      unit,
-      prec:o.prec??0,
-      flags:scrubFlags
-    },{value:read(),accum:drag.accum,crossing:drag.crossing},dx,dy);
+    scrub.minVal=range.min;scrub.maxVal=range.max;
+    const prev=read();
+    const res=FrameWasmCore.numericScrubStep(scrub,{value:prev,accum:drag.accum,crossing:drag.crossing},dx,dy,drag);
     if(res.rc<0)return;
     drag.accum=res.accum;
     if(res.rc===0)return;
     drag.crossing=res.crossing;
-    apply(res.value,false,true);input.value=format(read());getSelection()?.removeAllRanges();
+    const next=apply(res.value,false,true);input.value=stepText(prev,next);getSelection()?.removeAllRanges();
   };
   const endScrub = (accept, e = {}) => {
     if (!drag || e.pointerId !== undefined && e.pointerId !== drag.id)
@@ -18009,11 +18022,10 @@ function bindNumber(input,o){
         begin();
         const parsed = textEdited ? numericExpressionValue(input.value) : null,
           value = parsed ?? read(),
-          step = ((o.keyStep ?? o.stepFixed ?? unit) / unit) * (e.shiftKey ? 10 : e.altKey &&
-            !o.int?.1 : 1);
-        apply(value + (e.key === 'ArrowUp' ? step : -step), true, true);
+          step = stepFor(value,e);
+        const next = apply(value + (e.key === 'ArrowUp' ? step : -step), true, true);
         textEdited = false;
-        input.value = format(read());
+        input.value = stepText(value, next);
       } else if (e.key === 'Enter') {
         e.preventDefault();
         input.blur();
@@ -18027,7 +18039,7 @@ function bindNumber(input,o){
       }
     }
   );
-  input._stepWheel=e=>{if(!e.deltaY)return;begin();const step=stepFor(read()),value=apply(read()+(e.deltaY<0?step:-step),true);input.value=format(value);finish(true);};
+  input._stepWheel=e=>{if(!e.deltaY)return;begin();const prev=read(),step=stepFor(prev),value=apply(prev+(e.deltaY<0?step:-step),true);input.value=stepText(prev,value);finish(true);};
   input._sync=display;display(true);
 }
 FrameViewWindows.onDocument('pointerdown',e=>{if(numericSession&&!numericSession.input.contains(e.target)){numericSession.input.blur();numericSession?.finish(true);}},{capture:true});
@@ -24224,17 +24236,20 @@ function frameSyncEngineVisibility(){
     if (!m.replicaMatrix && !canonicalIndices.has(m.hashId))
       canonicalIndices.set(m.hashId, i);
   }
-  const camera = nodes.find(n => n.type === 'render' && n.enabled);
-  if (camera)
-    for (const n of nodes) if (n.type === 'render' && n !== camera)
-    n.enabled = false;
-  for (const n of nodes)
+  let camera,conflict=false;
+  for(const n of nodes){
+    if(n.type==='render'&&n.enabled){
+      if(camera)conflict=true;
+      else camera=n;
+    }
     if (window.FrameSpline?.supported.has(n.type) && n.engineIndex !== undefined &&
       window.frameEngine.scene?.meshes[n.engineIndex]?.hashId !== n.nativeHash) {
     const i = meshIndices.get(n.nativeHash) ?? -1;
     if (i < 0) delete n.engineIndex;
-    else n.engineIndex = i;
+      else n.engineIndex = i;
+    }
   }
+  if(conflict)frameAssignProperties(camera,{enabled:true});
   const visible = frameComputeEffectiveVisibility();
   const eligible = nodes.filter(n => n.emptyMesh || FramePlugins.owner(n) ||
       n.type === 'group' || n.type === 'infinite' || n.engineIndex !== undefined ||
@@ -39214,6 +39229,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       throw Object.assign(Error(message),{code:'INVALID_ARGUMENT'});
     }finally{ex.frame_wasm_free(ptr);}
   }
+  let inverseWords;
   const api=Object.freeze({
     journal,commandAdmission,
     MODULE_PATH,
@@ -39455,6 +39471,14 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return {frame:Array.from(out.subarray(0,12)),pivot:Array.from(out.subarray(12))};
       }finally{ex.frame_wasm_free(ptr);}
     },
+    inverseAffine(a,checkOnly=false){
+      requireReady();
+      const p=ex.frame_wasm_inverse_affine_v1(a[0],a[1],a[2],a[4],a[5],a[6],a[8],a[9],a[10],a[12],a[13],a[14])>>>0;
+      if(checkOnly)return !!p;
+      if(!p)throw Error('Singular transformation');
+      if(!inverseWords?.length||inverseWords.buffer!==mem.buffer)inverseWords=new Float64Array(mem.buffer,p,16);
+      return inverseWords.slice();
+    },
     position(local,parent,pivot,axis,value,objectSpace){
       requireReady();
       if(local.length!==12||parent.length!==12||pivot.length!==3||!Number.isInteger(axis)||axis<0||axis>2)
@@ -39515,29 +39539,25 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return {status,flags,locals};
       }finally{ex.frame_wasm_free(ptr);}
     },
-    numericScrubStep(spec,state,dxDip,dyDip){
+    numericStepFor(spec,value,key){
       requireReady();
-      const ptr=ex.frame_wasm_alloc(88)>>>0;
+      return ex.frame_wasm_numeric_step_v1(value,spec.unit,spec.stepFixed,spec.minStep,spec.prec,spec.flags,!!key,!!key?.shiftKey,!!key?.altKey);
+    },
+    numericEdit(spec,value,range,quantize){
+      requireReady();
+      return ex.frame_wasm_numeric_edit_v1(value,spec.unit,range.min??-Infinity,range.max??Infinity,spec.prec,spec.flags,quantize);
+    },
+    numericScrubStep(spec,state,dxDip,dyDip,run){
+      requireReady();
+      const ptr=ex.frame_wasm_alloc(48)>>>0;
       if(!ptr)throw Error('Frame WASM OOM');
       try{
-        const f64=new Float64Array(mem.buffer,ptr,11);
-        const i32=new Int32Array(mem.buffer,ptr,22);
-        const u32=new Uint32Array(mem.buffer,ptr,22);
-        f64[0]=spec.minVal??-Infinity;
-        f64[1]=spec.maxVal??Infinity;
-        f64[2]=spec.stepFixed??0;
-        f64[3]=spec.minStep??1e-6;
-        f64[4]=spec.unit??1;
-        f64[5]=dxDip;
-        f64[6]=dyDip;
-        f64[7]=state.value;
-        f64[8]=state.accum;
-        f64[9]=state.crossing;
-        i32[20]=spec.prec??0;
-        u32[21]=spec.flags>>>0;
-        const rc=ex.frame_wasm_numeric_scrub_step_v1(ptr)|0;
-        const outF64=new Float64Array(mem.buffer,ptr,11);
-        return {rc,value:outF64[7],accum:outF64[8],crossing:outF64[9]};
+        const f=new Float64Array(mem.buffer,ptr,6);
+        f[0]=state.value;f[1]=state.accum;f[2]=state.crossing;f[3]=run?.origin??0;f[4]=run?.originStep??1;f[5]=run?.travel??0;
+        const rc=ex.frame_wasm_numeric_scrub_step_v2(ptr,dxDip,dyDip,spec.unit??1,spec.minVal??-Infinity,spec.maxVal??Infinity,spec.stepFixed??0,spec.minStep??1e-6,spec.prec??0,spec.flags>>>0)|0;
+        const out=new Float64Array(mem.buffer,ptr,6);
+        if(run&&rc>=0){run.origin=out[3];run.originStep=out[4];run.travel=out[5];}
+        return {rc,value:out[0],accum:out[1],crossing:out[2]};
       }finally{ex.frame_wasm_free(ptr);}
     },
     changeParent(source,destination){
@@ -40974,6 +40994,25 @@ const {FrameWasmCore,measureClearance}=(()=>{
         const flags=ex.frame_wasm_material_profiles(p,n,+path);
         if(flags<0)throw Error('Invalid GPU material parameters');
         write(new Float32Array(mem.buffer,p,(n+1)*stride/4),flags);
+      }finally{ex.frame_wasm_free(p);}
+    },
+    glbProjection(matrix,points,normals){
+      requireReady();
+      const n=points.length/3,rows=Math.min(n,Math.floor(1048576/24)),uv=new Float32Array(n*2);
+      if(!n)return uv;
+      const p=ex.frame_wasm_alloc(128+rows*24)>>>0;
+      if(!p)throw Error('Frame WASM OOM');
+      try{
+        new Float64Array(mem.buffer,p,16).set(matrix);
+        const data=new Float32Array(mem.buffer,p+128,rows*6);
+        for(let i=0;i<n;i+=rows){
+          const count=Math.min(rows,n-i);
+          data.set(points.subarray(i*3,(i+count)*3));
+          data.set(normals.subarray(i*3,(i+count)*3),count*3);
+          if(ex.frame_wasm_glb_project(p,count)<0)throw Error('Invalid GLB projection');
+          uv.set(data.subarray(0,count*2),i*2);
+        }
+        return uv;
       }finally{ex.frame_wasm_free(p);}
     },
     glbPlans(materials){
@@ -44428,29 +44467,8 @@ window.frameEngine=(()=>{
         scale = (a, k) => a.map(n => n * k),
         unit = a => scale(a, 1 / Math.max(1e-30, Math.hypot(...a)));
       const determinant=a=>dot(Array.from(a.slice(0,3)),cross(Array.from(a.slice(4,7)),Array.from(a.slice(8,11))));
-      const inv = a => {
-        const maxAbs = Math.max(
-          Math.abs(a[0]), Math.abs(a[1]), Math.abs(a[2]),
-          Math.abs(a[4]), Math.abs(a[5]), Math.abs(a[6]),
-          Math.abs(a[8]), Math.abs(a[9]), Math.abs(a[10])
-        );
-        if (!(maxAbs > 0) || !Number.isFinite(maxAbs))
-          throw Error('Singular transformation');
-        const invS = 1 / maxAbs;
-        const x = [a[0] * invS, a[1] * invS, a[2] * invS],
-          y = [a[4] * invS, a[5] * invS, a[6] * invS],
-          z = [a[8] * invS, a[9] * invS, a[10] * invS],
-          d = dot(x, cross(y, z)),
-          invDet = invS / d;
-        if (!Number.isFinite(d) || d === 0 || !Number.isFinite(invDet))
-          throw Error('Singular transformation');
-        const rows = [
-          scale(cross(y, z), invDet), scale(cross(z, x), invDet), scale(cross(x, y), invDet)
-        ], b = I();
-        for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) b[j * 4 + i] = rows[i][j];
-        b.set(point(b, Array.from(a.slice(12, 15)), -0).map(n => -n), 12);
-        return b;
-      };
+      const inv=a=>FrameWasmCore.inverseAffine(a);
+      const invertible=a=>FrameWasmCore.inverseAffine(a,true);
       const translation=p=>{const a=I();a.set(p,12);return a;};
       const about=(linear,p)=>mul(mul(translation(p),linear),translation(scale(p,-1)));
       const rotation = (axis, angle) => {
@@ -44554,7 +44572,7 @@ window.frameEngine=(()=>{
         a[15] = 1;
         return a;
       };
-      return {I,mul,point,dot,cross,add,sub,scale,unit,determinant,inv,translation,about,rotation,stretch,applyStretch,applyUniformScale,shear,rigid,euler,fromEuler,equal,pack,unpack};
+      return {I,mul,point,dot,cross,add,sub,scale,unit,determinant,inv,invertible,translation,about,rotation,stretch,applyStretch,applyUniformScale,shear,rigid,euler,fromEuler,equal,pack,unpack};
     })();
 
     const CAMERA_RELATIVE_WGSL=`fn frameCameraRelative(rotation:mat4x4f)->mat4x4f{var relative=rotation;relative[3].z=rotation[3].z-3.2;return relative;}
@@ -48133,7 +48151,7 @@ window.frameEngine=(()=>{
         }
         // Projection belongs to the occurrence. Only a normal's Y convention
         // can require a second glTF material for the same authored resource.
-        let projection,normalProjection;
+        let projection;
         const addMaterial = (uid=null) => {
           const maps=uid&&appearanceValue(uid,'maps')||[];
           const normal=maps[6]&&maps[6]!==FrameHash.K.zero?maps[6]:maps[0]&&maps[0]!==FrameHash.K.zero&&'normal:'+maps[0];
@@ -48215,16 +48233,8 @@ window.frameEngine=(()=>{
             }
           }else groups.push({start:0,count:part.triangleCount*3,materialIndex:uniformMaterial});
           const layout={positions,normals,uv,indices:aliases,groups};
-          if(!U&&groups.some(g=>input.materials[g.materialIndex].textured)){
-            if(!projection){
-              // Both the vertices and box live in object space, just as in localProjectionWords.
-              const frame=projectionMatrix(mesh);
-              projection=FM.inv(frame);
-              normalProjection=projectionNormalMatrix(frame);
-            }
-            layout.projection=projection;
-            layout.normalProjection=normalProjection;
-          }
+          if(!U&&groups.some(g=>input.materials[g.materialIndex].textured))
+            layout.projection=projection??=projectionMatrix(mesh);
           if(cacheable){
             if(!layouts){layouts=new Map();mappedReplicas.set(mesh.renderIndices,layouts);}
             layouts.set(layoutKey,{uvResource:U.resource,positionsResource:mesh.positions,normalsResource:mesh.normals,layout});
@@ -48917,11 +48927,11 @@ window.frameEngine=(()=>{
             svg.append(path, pick);
             continue;
           }
-          const target = nodes.some(n => n.nativeHash === hash && n.type === 'target');
-          if (target) {
+          if (helper?.type === 'target') {
             const geometry = nativeHelperShape(hash),
-              p = worldScreen(geometry.points[0]).map((v, j) => v - (j ? rect.top : rect.left)),
-              circle = document.createElementNS(svg.namespaceURI, 'circle');
+              p = worldScreen(geometry.points[0]).map((v, j) => v - (j ? rect.top : rect.left));
+            if (!p.every(Number.isFinite)) continue;
+            const circle = document.createElementNS(svg.namespaceURI, 'circle');
             circle.classList.add('frame-target-helper');
             circle.dataset.hash = hash;
             circle.setAttribute('cx', p[0]);
@@ -48983,10 +48993,20 @@ window.frameEngine=(()=>{
       return FM.mul(FM.inv(linear),axes);
     }
     function storedProjection(mesh){
+      const cache=currentRenderMaterialCache();
+      if(cache?.meshProjections.has(mesh))return cache.meshProjections.get(mesh);
+      let found;
       for(let source=mesh;source;source=source.replicaSource){
-        const saved=nativeValue(source.hashId,'projection');
-        if(saved)return saved;
+        const h=source.hashId;
+        let saved;
+        if(cache){
+          if(cache.projections.has(h))saved=cache.projections.get(h);
+          else{saved=nativeValue(h,'projection');cache.projections.set(h,saved);}
+        }else saved=nativeValue(h,'projection');
+        if(saved){found=saved;break;}
       }
+      cache?.meshProjections.set(mesh,found);
+      return found;
     }
     function projectionMatrix(mesh){
       const saved=storedProjection(mesh);
@@ -49099,15 +49119,22 @@ window.frameEngine=(()=>{
         records: scene?.records,
         epoch: renderMaterialEpoch,
         values: new Map(),
+        tagLists: new Map(),
+        materialRefs: new Map(),
+        projections: new Map(),
+        meshProjections: new Map(),
         uvTags: new Map(),
-        uv: new WeakMap(),
-        ensuredUV: new WeakMap(),
-        materials: new WeakMap(),
-        transparent: new WeakMap(),
-        blend: new WeakMap(),
+        uv: new Map(),
+        ensuredUV: new Map(),
+        materials: new Map(),
+        transparent: new Map(),
+        blend: new Map(),
         transparentMaterials: new Map(),
         transparentState: renderer?.materialState,
-        transparentAlpha: renderer?.materialState?.alphaAssets
+        transparentAlpha: renderer?.materialState?.alphaAssets,
+        library: null,
+        materialOrder: undefined,
+        hasMaterialOrder: false
       };
     }
     function currentRenderMaterialCache() {
@@ -49135,6 +49162,18 @@ window.frameEngine=(()=>{
     function appearanceRecord(h, f) {
       const cache = currentRenderMaterialCache();
       if (!cache) return scene?.records?.get(appearanceId(h, f));
+      if (f === 'tags') {
+        if (cache.tagLists.has(h)) return cache.tagLists.get(h);
+        const rec = scene?.records?.get(appearanceId(h, f));
+        cache.tagLists.set(h, rec);
+        return rec;
+      }
+      if (f === 'material') {
+        if (cache.materialRefs.has(h)) return cache.materialRefs.get(h);
+        const rec = scene?.records?.get(appearanceId(h, f));
+        cache.materialRefs.set(h, rec);
+        return rec;
+      }
       let fields = cache.values.get(h);
       if (fields && Object.hasOwn(fields, f)) return fields[f];
       if (!fields) cache.values.set(h, fields = Object.create(null));
@@ -50912,7 +50951,7 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
       const cache=currentRenderMaterialCache(),state=renderer?.materialState;
       if(cache&&(cache.transparentState!==state||cache.transparentAlpha!==state?.alphaAssets)){
         cache.transparentState=state;cache.transparentAlpha=state?.alphaAssets;
-        cache.transparent=new WeakMap();cache.blend=new WeakMap();cache.transparentMaterials.clear();
+        cache.transparent.clear();cache.blend.clear();cache.transparentMaterials.clear();
       }
       const items=blendOnly?cache?.blend:cache?.transparent;
       if(items?.has(mesh))return items.get(mesh);
@@ -51677,6 +51716,7 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
       if(frameNavigation&&polygonWire()&&r.nativeSurfaceLines&&depth===r.depth&&!background&&frameNavigation.geometry){
         const state=r.nativeSurfaceLines;
         if(issueDenseNavigationLines(r,pass,frameNavigation,depth,ids,planes))return;
+        validateNavigationLines(r,frameNavigation);
         if(!frameNavigation.lineBlocks){
           state.depthGuard=false;const global=nativeLineGlobal(r,state,depth,ids,planes);frameNavigation.lineBlocks=new Map();
           for(const segment of frameNavigation.geometry){
@@ -53515,8 +53555,10 @@ plainSurfaceWire: plain
       if(saved.mesh!==mesh||saved.bindings!==b||saved.shading!==mesh.shadingBindGroup||!mesh.materialTags?.length||
         mesh.parts||mesh.paged||saved.posed!==mesh.posed||saved.wireEdges!==mesh.splineWireEdges||
         row.indices!==mesh.renderIndices||row.count!==mesh.count||b.positions!==mesh.positions||b.appearance!==mesh.appearanceKey)return false;
-      const library=materialLibraryGPU(r);
-      if(saved.library!==library||draw.library!==library.group||saved.order!==scene.records.get(FrameHash.K.materials)?.value||saved.mapped!==meshUsesMaterialMaps(library,mesh)||
+      const cache=currentRenderMaterialCache();
+      const library=cache?(cache.library??=materialLibraryGPU(r)):materialLibraryGPU(r);
+      const order=cache?(cache.hasMaterialOrder?cache.materialOrder:(cache.hasMaterialOrder=true,cache.materialOrder=scene.records.get(FrameHash.K.materials)?.value)):scene.records.get(FrameHash.K.materials)?.value;
+      if(saved.library!==library||draw.library!==library.group||saved.order!==order||saved.mapped!==meshUsesMaterialMaps(library,mesh)||
         b.libraryKey!==library.indicesKey||b.groups.get(mesh)?.group!==row.group)return false;
       return mesh.mappingUniform&&(b.uv||mesh.mappingProjectionSource===storedProjection(mesh)&&(mesh.mappingProjectionSource||mesh.mappingFrameSource===mesh.frameWorld))&&
         b.uv===ensureImportedUV(mesh)?.resource&&saved.transparent===(polygonWire()&&!!mesh.splineWireEdges&&materialTransparent(mesh));
@@ -53599,17 +53641,23 @@ plainSurfaceWire: plain
         list.push(m);
       }
       if(list.length<256)return null;
-      const old = r.navigationAtlas,
-        stamp = m => [
-        m, m.positions, m.normals, m.renderIndices, m.splineWireEdges, m.wireDisplayVersion, m.lines,
-        m.version, m.frameWords, m.mappingWords, m.materialBindings, m.materialBindings.base,
-        m.materialBindings.grouped, m.materialBindings.uv, m.faceBase, m.triangleCount, m.edgeCounts[0]
-      ];
+      const old = r.navigationAtlas;
       const aligned = old && old.device === r.device && old.system === r.navigationPipelines &&
         old.scene === scene && old.originRev === floatingOriginRebases && old.rows.length === list.length;
-      if (aligned && old.topology === scene.topologyRevision && old.lodRevision === undefined &&
-          list.every((m, i) => stamp(m).every((value, k) => old.rows[i][k] === value)))
-        return plan.atlas = old;
+      if (aligned && old.topology === scene.topologyRevision && old.lodRevision === undefined) {
+        let same = true;
+        for (let i = 0; i < list.length; i++) {
+          const m = list[i], o = old.rows[i], b = m.materialBindings;
+          if (o[0] !== m || o[1] !== m.positions || o[2] !== m.normals || o[3] !== m.renderIndices ||
+              o[4] !== m.splineWireEdges || o[5] !== m.wireDisplayVersion || o[6] !== m.lines ||
+              o[7] !== m.version || o[8] !== m.frameWords || o[9] !== m.mappingWords ||
+              o[10] !== b || o[11] !== b.base || o[12] !== b.grouped || o[13] !== b.uv ||
+              o[14] !== m.faceBase || o[15] !== m.triangleCount || o[16] !== m.edgeCounts[0]) {
+            same = false; break;
+          }
+        }
+        if (same) return plan.atlas = old;
+      }
       // A replacement can recreate just the occurrences of the edited source.
       // Revalidate every slot and redraw all IDs in authored order.
       // A simultaneous LOD change replaces the plan itself. Its revision
@@ -53617,21 +53665,46 @@ plainSurfaceWire: plain
       const retained = aligned && (old.lodRevision === undefined ? old.topology !== scene.topologyRevision :
         old.lodRevision === navigationRevision && (old.replacing || list.every((m, i) => m === old.rows[i][0])));
       const stride=76,resources=new Map(),packed=new Map(),limit=Math.min(96*1024*1024,r.device.limits.maxStorageBufferBindingSize);
+      const copySrc=GPUBufferUsage.COPY_SRC;
       let bytes=0,faces=0;
-      for(const m of list){
-        const wire=m.splineWireEdges,edges=m.edgeCounts[0],requests=[[m.positions,m.vertexCount*12],[m.normals,m.normals.size],[m.renderIndices,m.count*4]];
-        if(wire)requests.push([wire,(1+m.triangleCount+Math.ceil(edges/32))*4],[m.lines,edges*8]);
-        if(requests.some(([b,length])=>!(b.usage&GPUBufferUsage.COPY_SRC)||length>b.size))continue;
-        const extra=requests.reduce((n,[b,size])=>n+(resources.has(b)?0:size),0);
+      const checkBuf=(b,len)=>{
+        const s=resources.get(b);
+        if(s)return len<=s.bufSize?0:-1;
+        const size=b.size;
+        return (b.usage&copySrc)&&len<=size?len:-1;
+      };
+      const addBuf=(b,len,changed)=>{
+        let s=resources.get(b);
+        if(!s){s={buffer:b,offset:bytes/4,size:len,capacity:len,bufSize:b.size};resources.set(b,s);bytes+=len;}
+        if(changed)s.changed=true;
+        return s;
+      };
+      for(let i=0;i<list.length;i++){
+        const m=list[i],wire=m.splineWireEdges,edges=m.edgeCounts[0];
+        const pLen=m.vertexCount*12,nSlot0=resources.get(m.normals),nLen=nSlot0?nSlot0.bufSize:m.normals.size,iLen=m.count*4;
+        const ep=checkBuf(m.positions,pLen);if(ep<0)continue;
+        const en=checkBuf(m.normals,nLen);if(en<0)continue;
+        const ei=checkBuf(m.renderIndices,iLen);if(ei<0)continue;
+        let wLen=0,lLen=0,ew=0,el=0;
+        if(wire){
+          wLen=(1+m.triangleCount+Math.ceil(edges/32))*4;lLen=edges*8;
+          ew=checkBuf(wire,wLen);if(ew<0)continue;
+          el=checkBuf(m.lines,lLen);if(el<0)continue;
+        }
+        let extra=ep;
+        if(en&&m.normals!==m.positions)extra+=en;
+        if(ei&&m.renderIndices!==m.positions&&m.renderIndices!==m.normals)extra+=ei;
+        if(wire){
+          if(ew&&wire!==m.positions&&wire!==m.normals&&wire!==m.renderIndices)extra+=ew;
+          if(el&&m.lines!==m.positions&&m.lines!==m.normals&&m.lines!==m.renderIndices&&m.lines!==wire)extra+=el;
+        }
         if(bytes+extra>limit||(faces+m.triangleCount)*4>limit)continue;
         const prior=retained&&old.stamps.get(m);
         const changed=retained&&(!prior||prior[7]!==m.version||prior[5]!==m.wireDisplayVersion);
-        for(const [b,size]of requests){
-          let slot=resources.get(b);
-          if(!slot){resources.set(b,slot={buffer:b,offset:bytes/4,size,capacity:size});bytes+=size;}
-          if(changed)slot.changed=true;
-        }
-        packed.set(m,{first:faces,count:m.triangleCount,id:packed.size,surface:!m.materialBindings.grouped&&!m.materialBindings.uv});faces+=m.triangleCount;
+        const pSlot=addBuf(m.positions,pLen,changed),nSlot=addBuf(m.normals,nLen,changed),iSlot=addBuf(m.renderIndices,iLen,changed);
+        const wSlot=wire?addBuf(wire,wLen,changed):null,lSlot=wire?addBuf(m.lines,lLen,changed):null;
+        packed.set(m,{first:faces,count:m.triangleCount,id:packed.size,surface:!m.materialBindings.grouped&&!m.materialBindings.uv,pSlot,nSlot,iSlot,wSlot,lSlot});
+        faces+=m.triangleCount;
       }
       if(packed.size<256){retireNavigationAtlas(r);return null;}
       // Replacement meshes and smaller tiers
@@ -53657,7 +53730,8 @@ plainSurfaceWire: plain
           if(row.count>(before.capacity??before.count)){previous=null;break;}
         }
         if(previous)previous=old.packed.values();
-        const table=new Uint32Array(packed.size*stride),mapping=previous?null:new Uint32Array(faces),encoder=r.device.createCommandEncoder();
+        const table=reuse&&previous&&old.table?.length===packed.size*stride?old.table:new Uint32Array(packed.size*stride),
+          mapping=previous?null:new Uint32Array(faces),encoder=r.device.createCommandEncoder();
         for(let i=0;i<slots.length;i++){
           const slot=slots[i],prev=reuse&&old.slots[i];
           if(prev){
@@ -53671,18 +53745,27 @@ plainSurfaceWire: plain
             const before=previous.next().value;
             row.first=before.first;row.capacity=before.capacity??before.count;
           }else mapping.fill(row.id,row.first,row.first+row.count);
-          const at=row.id*stride,wire=m.splineWireEdges;table.set(m.frameWords,at);table.set(m.mappingWords,at+32);
-          row.mask=resources.get(wire)?.offset||0;table.set([resources.get(m.positions).offset,resources.get(m.normals).offset,resources.get(m.renderIndices).offset,row.mask,
-            row.first,m.faceBase+1,m.materialBindings.base,Number(!!m.posed)|(wire?2:0),resources.get(m.lines)?.offset||0,m.edgeCounts[0],m.triangleCount,0],at+64);
+          const at=row.id*stride,wOff=row.wSlot?row.wSlot.offset:0;
+          table.set(m.frameWords,at);table.set(m.mappingWords,at+32);
+          row.mask=wOff;
+          table[at+64]=row.pSlot.offset;table[at+65]=row.nSlot.offset;table[at+66]=row.iSlot.offset;table[at+67]=wOff;
+          table[at+68]=row.first;table[at+69]=m.faceBase+1;table[at+70]=m.materialBindings.base;table[at+71]=Number(!!m.posed)|(row.wSlot?2:0);
+          table[at+72]=row.lSlot?row.lSlot.offset:0;table[at+73]=m.edgeCounts[0];table[at+74]=m.triangleCount;table[at+75]=0;
         }
         r.device.queue.writeBuffer(draws,0,table);
         if(mapping)r.device.queue.writeBuffer(owners,0,mapping);
         r.device.queue.submit([encoder.finish()]);
         const system=r.navigationPipelines,group=reuse?old.group:r.device.createBindGroup({layout:system.packed,entries:[heap,draws,owners].map((buffer,binding)=>({binding,resource:{buffer}}))});
-        const rows = list.map(stamp), stamps = new Map(rows.map(row => [row[0], row]));
+        const rows=new Array(list.length),stamps=new Map();
+        for(let i=0;i<list.length;i++){
+          const m=list[i],b=m.materialBindings;
+          const row=[m,m.positions,m.normals,m.renderIndices,m.splineWireEdges,m.wireDisplayVersion,m.lines,
+            m.version,m.frameWords,m.mappingWords,b,b.base,b.grouped,b.uv,m.faceBase,m.triangleCount,m.edgeCounts[0]];
+          rows[i]=row;stamps.set(m,row);
+        }
         const atlas = r.navigationAtlas = {
           scene, originRev: floatingOriginRebases, system, packed, rows, stamps, buffers, group, heap,
-          draws, owners, faces, slots, device: r.device, topology: scene.topologyRevision
+          draws, owners, table, faces, slots, device: r.device, topology: scene.topologyRevision
         };
         return plan.atlas = atlas;
       }catch(error){for(const b of buffers)releaseGPU(b);throw error;}
@@ -53958,10 +54041,39 @@ plainSurfaceWire: plain
       const pending=[];let count=0;
       const flush=()=>{if(pending.length){pass.executeBundles(pending);r.geometryBundles.executions+=pending.length;pending.length=0;pass.setBindGroup(0,r.bindGroup);}};
       for(const {segment,rows}of groups){
-        count+=rows.length;if(rows.length===segment.rows.length){pending.push(segment.bundle);continue;}
+        count+=rows.length;if(rows.length===segment.rows.length){
+          if(!segment.bundle){
+            const encoder=r.device.createRenderBundleEncoder({
+              label:'ordered scene surfaces',
+              colorFormats:(polygonWire()?r.wireTargets:r.surfaceTargets).map(target=>target.format),
+              depthStencilFormat:'depth24plus'
+            });
+            encoder.setBindGroup(0,r.bindGroup);
+            for(const row of segment.rows)issueOpaqueMesh(encoder,row.draw);
+            segment.bundle=encoder.finish();
+            if(r.geometryBundles)r.geometryBundles.builds++;
+          }
+          pending.push(segment.bundle);continue;
+        }
         flush();for(const row of rows)issueOpaqueMesh(pass,row.draw);
       }
       flush();return count;
+    }
+    function validateNavigationLines(r,plan){
+      if(plan.linesValidated)return;
+      plan.linesValidated=true;
+      const previous=plan.previous,segments=plan.geometry;
+      const proof=[];
+      for(const s of segments)
+        for(const {mesh:m}of s.rows)
+        proof.push(m.splineWireEdges,m.lines,m.indices,m.renderIndices,m.normals,m.positions,
+        m.objectFrame,m.faceBase,m.edgeCounts?.[0],m.wireDisplayVersion,
+        m.splineHighlightActive,splineLineStreams.get(m.splineWireEdges),materialTransparent(m));
+      plan.lineProof=proof;
+      plan.sameLines=!!(plan.sameGeometry&&previous&&previous.lineState===r.nativeSurfaceLines&&
+        previous.lineProof?.length===proof.length&&proof.every((v,i)=>v===previous.lineProof[i]));
+      plan.lineState=r.nativeSurfaceLines;
+      if(plan.sameLines)plan.lineBlocks=previous.lineBlocks;
     }
     function validateNavigationGeometry(r,plan,segments){
       const previous = r.validatedNavigation,
@@ -53974,22 +54086,6 @@ plainSurfaceWire: plain
       plan.boundsVersions=segments.map(s=>s.boundsVersion);
       if(plan.sameGeometry&&plan.boundsVersions.every((v,i)=>v===previous.boundsVersions[i])){
         plan.surfaceTree=previous.surfaceTree;plan.surfaceLeaves=previous.surfaceLeaves;plan.allSegments=previous.allSegments;
-      }
-      if (polygonWire()) {
-        const proof = [];
-        for (const s of segments)
-          for (const { mesh: m } of s.rows)
-          proof.push(m.splineWireEdges, m.lines, m.indices, m.renderIndices, m.normals, m.positions,
-          m.objectFrame,
-          m.faceBase,
-          m.edgeCounts?.[0],
-          m.wireDisplayVersion,
-          m.splineHighlightActive,
-          splineLineStreams.get(m.splineWireEdges),
-          materialTransparent(m)
-        );
-        plan.lineProof=proof;plan.sameLines=plan.sameGeometry&&previous.lineState===r.nativeSurfaceLines&&previous.lineProof?.length===proof.length&&proof.every((v,i)=>v===previous.lineProof[i]);
-        plan.lineState=r.nativeSurfaceLines;if(plan.sameLines)plan.lineBlocks=previous.lineBlocks;
       }
       if(previous)previous.previous=null;plan.previous=aligned?previous:null;r.validatedNavigation=plan;
     }
@@ -54023,15 +54119,14 @@ plainSurfaceWire: plain
             const prior = row.draw?.revision;
             row.draw = opaqueMeshDraw(r, mesh, row.draw, true);
             if (prior !== row.draw.revision) changed = true;
-            for (let k = 0; k < 3; k++) {
-              if (row.min?.[k] !== mesh.boundsMin[k] || row.max?.[k] !== mesh.boundsMax[k])
-                boundsChanged = true;
-            }
-            row.min ??= [0, 0, 0];
-            row.max ??= [0, 0, 0];
-            for (let k = 0; k < 3; k++) {
-              row.min[k] = mesh.boundsMin[k];
-              row.max[k] = mesh.boundsMax[k];
+            const bMin = mesh.boundsMin, bMax = mesh.boundsMax;
+            let rMin = row.min, rMax = row.max;
+            if (!rMin || rMin[0] !== bMin[0] || rMin[1] !== bMin[1] || rMin[2] !== bMin[2] ||
+                rMax[0] !== bMax[0] || rMax[1] !== bMax[1] || rMax[2] !== bMax[2]) {
+              boundsChanged = true;
+              if (!rMin) { rMin = row.min = [0, 0, 0]; rMax = row.max = [0, 0, 0]; }
+              rMin[0] = bMin[0]; rMin[1] = bMin[1]; rMin[2] = bMin[2];
+              rMax[0] = bMax[0]; rMax[1] = bMax[1]; rMax[2] = bMax[2];
             }
           }
         }
@@ -54051,8 +54146,10 @@ plainSurfaceWire: plain
             }
             segment.rows.push(row);
           }
+          const deferBundles = !!(retained && scene.meshes.length >= 512);
           for (const segment of block.segments) {
             if (!segment.rows) continue;
+            if (deferBundles) { segment.bundle = null; continue; }
             const encoder = r.device.createRenderBundleEncoder(
               {
                 label: 'ordered scene surfaces',
@@ -65962,10 +66059,8 @@ state.pending = false; }
         const rows=[];
         for(let n=start;n;n=node(n.parent)){
           if(rows.length>=nodes.length)throw Error('Invalid parent path');
-          const h=n.nativeHash,cut=n!==owner&&n.type==='cloner';
-          const absolute=cut||poseConstraints.has(h)||n.type==='render';
-          const local=cut?FM.I():absolute?objectWorld(h):objectLocal(h);
-          rows.push({slot:frameLookupNode(n.id,'slot'),absolute,local:FM.pack(local)});
+          const {basis,local}=hierarchyPose(n,false,n!==owner);
+          rows.push({slot:frameLookupNode(n.id,'slot'),absolute:basis>=2,local});
         }
         return rows;
       };
@@ -65976,8 +66071,9 @@ state.pending = false; }
       if((before?.id??null)!==(owner.parent??null)||after!==(parent??null))return null;
       return {changed:true,owner,before,after,local:change.local};
     }
-    function hierarchyPose(n,anchor){
+    function hierarchyPose(n,anchor,inherited=false){
       const h=n.nativeHash,cloner=n.type==='cloner';
+      if(inherited&&cloner)return {basis:3,local:FM.pack(FM.I())};
       const absolute=poseConstraints.has(h)||n.type==='render';
       if(absolute)return {basis:cloner?3:2,local:FM.pack(objectWorld(h)),authored:anchor?FM.pack(objectLocal(h)):null};
       return {basis:cloner?1:0,local:FM.pack(objectLocal(h))};
@@ -67416,58 +67512,61 @@ state.pending = false; }
         else(doc.nodes[parentId].children ??= []).push(id);
         return id;
       };
-      for(const mesh of input.meshes){
-        const p=mesh.positions,n=mesh.normals,P=mesh.projection,N=mesh.normalProjection;
-        const split=mesh.uv||P,indices=split?new Uint32Array(mesh.indices.length):mesh.indices;
-        const positions=new Float32Array(split?indices.length*3:p.length);
-        const normals=split?new Float32Array(positions.length):n;
-        const uv=mesh.uv||(P?new Float32Array(indices.length*2):null);
-        const axis=(m,v,j,k)=>m[k]*v[j]+m[k+4]*v[j+1]+m[k+8]*v[j+2];
-        if(split)for(let i=0;i<indices.length;i++){
+      // Position arrays identify immutable GPU readbacks. UVs may be views
+      // into one shared buffer. Mask ranges and projection are occurrence-local.
+      const layouts=new Map(),bindings=new Map();
+      function materialize(mesh){
+        const p=mesh.positions,n=mesh.normals,P=mesh.projection,U=mesh.uv;
+        const cached=layouts.get(p),source=cached?.source;
+        if(source&&source.normals===n&&source.indices===mesh.indices&&
+            source.uv?.buffer===U?.buffer&&source.uv?.byteOffset===U?.byteOffset&&source.uv?.length===U?.length&&
+            (source.projection===P||P&&source.projection&&P.every((x,i)=>x===source.projection[i]))&&
+            source.groups.length===mesh.groups.length&&source.groups.every((g,i)=>g.start===mesh.groups[i].start&&g.count===mesh.groups[i].count)){
+          if(source.groups.every((g,i)=>g.materialIndex===mesh.groups[i].materialIndex))return cached;
+          return {source:mesh,primitives:cached.primitives.map((p,i)=>({...p,material:mesh.groups[i].materialIndex}))};
+        }
+        // Only authored per-corner UVs can differ for the same shading vertex.
+        const indices=U?new Uint32Array(mesh.indices.length):mesh.indices;
+        const positions=new Float32Array(U?indices.length*3:p.length);
+        const normals=U?new Float32Array(positions.length):n;
+        if(U)for(let i=0;i<indices.length;i++){
           const j=mesh.indices[i]*3;
           indices[i]=i;
           for(let k=0;k<3;k++){
             positions[3*i+k]=p[j+k]/1000;
             normals[3*i+k]=n[j+k];
           }
-          if(!P)continue;
-          // Only direction and dominant axis matter, independent of normal length.
-          const nx=axis(N,n,j,0),ny=axis(N,n,j,1),nz=axis(N,n,j,2);
-          const x=axis(P,p,j,0)+P[12],y=axis(P,p,j,1)+P[13],z=axis(P,p,j,2)+P[14];
-          const ax=Math.abs(nx),ay=Math.abs(ny),az=Math.abs(nz);
-          if(ax>=ay&&ax>=az){
-            uv[2*i]=(nx<0?z:-z)+.5;uv[2*i+1]=.5-y;
-          }else if(ay>=az){
-            uv[2*i]=x+.5;uv[2*i+1]=(ny<0?-z:z)+.5;
-          }else{
-            uv[2*i]=(nz<0?-x:x)+.5;uv[2*i+1]=.5-y;
-          }
         }
         else for(let i=0;i<p.length;i++)positions[i]=p[i]/1000;
-        const attributes = {
-          POSITION: accessor(positions, 3, 'VEC3', true), NORMAL: accessor(normals, 3, 'VEC3')
-        };
-        if (uv) attributes.TEXCOORD_0 = accessor(uv, 2, 'VEC2');
-        const primitives = mesh.groups.map(g => ({
-              attributes,
-              indices: accessor(indices.subarray(g.start, g.start + g.count), 1, 'SCALAR'),
-              material: g.materialIndex
-            })), owner = ensureNode(mesh.hash),
-          relative = FM.mul(FM.inv(objectWorld(mesh.hash)), mesh.matrix);
-        if (FM.equal(relative, FM.I())) {
-          const n = doc.nodes[owner];
-          if (n.mesh === undefined) {
-            n.mesh = doc.meshes.length;
-            doc.meshes.push({ primitives });
-          } else doc.meshes[n.mesh].primitives.push(...primitives);
-        } else {
-          const matrix = Array.from(relative);
-          for (let i = 12; i < 15; i++) matrix[i] /= 1000;
-          (doc.nodes[owner].children ??= []).push(doc.nodes.length);
-          doc.nodes.push({ name: mesh.name, matrix, mesh: doc.meshes.length });
-          doc.meshes.push({ primitives });
+        const attributes={POSITION:accessor(positions,3,'VEC3',true),NORMAL:accessor(normals,3,'VEC3')};
+        if(U||P)attributes.TEXCOORD_0=accessor(U||FrameWasmCore.glbProjection(P,p,n),2,'VEC2');
+        const primitives=mesh.groups.map(g=>({attributes,material:g.materialIndex,
+          indices:accessor(indices.subarray(g.start,g.start+g.count),1,'SCALAR')}));
+        const layout={source:mesh,primitives};
+        layouts.set(p,layout);
+        return layout;
+      }
+      for(const mesh of input.meshes){
+        const layout=materialize(mesh),owner=ensureNode(mesh.hash);
+        const relative=FM.mul(FM.inv(objectWorld(mesh.hash)),mesh.matrix);
+        let node=owner;
+        if(!FM.equal(relative,FM.I())){
+          const matrix=Array.from(relative);
+          for(let i=12;i<15;i++)matrix[i]/=1000;
+          node=doc.nodes.length;
+          (doc.nodes[owner].children??=[]).push(node);
+          doc.nodes.push({name:mesh.name,matrix});
+        }
+        // Multiple paged pieces may share one owner. Detach once before appending.
+        let binding=bindings.get(node);
+        if(!binding)bindings.set(node,layout);
+        else{
+          if(binding.source)bindings.set(node,binding={primitives:binding.primitives.slice()});
+          for(const primitive of layout.primitives)binding.primitives.push(primitive);
         }
       }
+      for(const [node,layout] of bindings)
+        doc.nodes[node].mesh=layout.id??=doc.meshes.push({primitives:layout.primitives})-1;
       if (!doc.meshes.length) throw Error('GLB needs a visible surface');
       doc.buffers.push({ byteLength: length });
       const json = new TextEncoder().encode(JSON.stringify(doc)), jsonLength =
@@ -70453,8 +70552,8 @@ state.pending = false; }
       // View LOD keeps the owners. Each bundle block rechecks bindings, indices and counts before replay.
       const replacing = frameNavigation && gpu.navigationAtlas?.scene === scene && gpu.navigationAtlas.topology !== scene.topologyRevision;
       if(!lodOnly&&gpu.geometryBundles?.scene===scene)gpu.geometryBundles=null;
-      if(replacing || (lodOnly&&gpu.navigationAtlas&&navigationScene?.ready&&navigationScene===frameNavigation&&
-          navigationScene.atlas===gpu.navigationAtlas)){
+      if(replacing || (lodOnly&&frameNavigation&&gpu.navigationAtlas?.scene===scene&&
+          gpu.navigationAtlas.topology===scene.topologyRevision)){
         gpu.navigationAtlas.lodRevision=navigationRevision;
         gpu.navigationAtlas.replacing=!!replacing;
       }else retireNavigationAtlas(gpu);
@@ -76263,14 +76362,16 @@ return splinePipelinePromise;
               const moved=[];
               for(const {node:owner,local,unchanged} of adoption)if(owner&&!unchanged)
                 moved.push({owner,local,before:node(owner.parent),after:n});
-              for(const child of inputs)child.parent=n.id;
+              // A pending identity owner can preserve the local coordinates.
+              // Publish its link as well so sync does not reproject a resolved pose.
+              n.nativeHash ??= FrameHash.newId();
+              for(const child of inputs){
+                child.parent=n.id;
+                nativePut(scene.records,child.nativeHash,'parent',FrameHash.T.ids,[n.nativeHash]);
+              }
               if(moved.length){
-                n.nativeHash ??= FrameHash.newId();
                 journal.parentEdits = parentJournal(moved);
-                for (const {owner,local} of moved) {
-                  putFrame(owner.nativeHash, 'matrix', FM.unpack(local));
-                  nativePut(scene.records, owner.nativeHash, 'parent', FrameHash.T.ids, [n.nativeHash]);
-                }
+                for(const {owner,local} of moved)putFrame(owner.nativeHash,'matrix',FM.unpack(local));
                 syncPoseWorld();
               }
               const set = new Set(inputs);
@@ -76894,11 +76995,7 @@ return splinePipelinePromise;
             const compact=!!change&&!detached&&!frameBatchDepth&&n.type==='group'&&elementMode==='object'&&
               a.name===undefined&&a.visible===undefined&&a.enabled===undefined&&a.params===undefined;
             commitParentChanges(change ? [change] : [], () => {
-                if (n.type === 'render' && a.enabled)
-                  for (const other of nodes)
-                  if (other.type === 'render') other.enabled = false;
-                for (const k of ['name', 'visible', 'enabled'])
-                  if (a[k] !== undefined) n[k] = a[k];
+                if(a.name!==undefined||a.visible!==undefined||a.enabled!==undefined)frameAssignProperties(n,a);
                 const prior = hardwareName(n), auto = n.name === prior;
                 Object.assign(n.params, commandParameterPatch(n, params));
                 if (n.type === 'instance' && params?.file === '') delete n.fileMount;
@@ -78111,7 +78208,7 @@ return splinePipelinePromise;
             delta._stretch = stretchMeta;
             if (!FM.equal(postDelta, FM.I())) delta._post = postDelta;
           }
-          if (!Array.from(delta).every(Number.isFinite) || FM.determinant(delta) === 0)
+          if (!FM.invertible(delta))
             fail('INVALID_ARGUMENT', 'Transform is not finite and invertible');
           t.kind = a.position && !a.rotation && !a.size ? 'move' : 'numeric';
           if (!FM.equal(delta, FM.I())) applyNumericDelta(t, delta);
@@ -78155,8 +78252,7 @@ return splinePipelinePromise;
         const validAffine = m => {
           if (!m || m.length < 16) return false;
           for (let i = 0; i < 16; i++) if (!Number.isFinite(m[i])) return false;
-          const det = FM.determinant(m);
-          return Number.isFinite(det) && Math.abs(det) >= 1e-24;
+          return FM.invertible(m);
         };
         const entries=a.items.map((item,idx)=>{const n=resolve(item.id);return{item,idx,n,depth:depthOf(n.nativeHash)};});
         entries.sort((x,y)=>(x.depth-y.depth)||(x.idx-y.idx));
@@ -79554,7 +79650,7 @@ return splinePipelinePromise;
       const vertexCount=vertices.length/3,triangleCount=indices.length/3;
       for(let i=0;i<indices.length;i++)if(indices[i]>=vertexCount)throw Error('Mesh index out of vertex bounds');
       const frame=matrix?Float64Array.from(matrix):FM.I();
-      if(frame.length!==16||!frame.every(Number.isFinite)||!FM.determinant(frame))throw Error('Valid invertible affine matrix required');
+      if(frame.length!==16||!frame.every(Number.isFinite)||!FM.invertible(frame))throw Error('Valid invertible affine matrix required');
       const parentNode=parent?frameNodeByHash(parent):null;
       if(parent&&!parentNode)throw Error('Parent object not found');
       const gpu=renderer,space=scene;

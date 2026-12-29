@@ -48,7 +48,7 @@ function script(id) {
 }
 function load(code, globals = {}) {
   const context = vm.createContext({console, performance, TextEncoder, TextDecoder,
-    structuredClone, frameWasm, ...globals});
+    structuredClone, frameWasm, FrameWasmCore: frameWasm, ...globals});
   vm.runInContext(code, context, {filename: 'index.html:w3c-extract', timeout: 2000});
   return context;
 }
@@ -297,7 +297,7 @@ function numericChecks() {
     x.drag(7, 12, 0); assert.equal(x.counts().commits, 0);
     assert.equal(x.input._scrubEnd({pointerId: 99}), false); assert.ok(x.captures.has(7));
     assert.equal(x.input._scrubEnd({pointerId: 7}), true);
-    assert.equal(x.value(), 1.33456789123); assert.equal(x.counts().commits, 1);
+    assert.equal(x.value(), 1.234567891234567 + .1); assert.equal(x.counts().commits, 1);
     assert.equal(x.captures.size, 0); assert.equal(x.input._scrubEnd({pointerId: 7}), false);
     const noMotion = binding(2e-13, {zeroTolerance: () => 1e-12});
     noMotion.drag(7, 1, 0); noMotion.input._scrubEnd({pointerId: 7});

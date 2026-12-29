@@ -244,7 +244,7 @@ export async function creationSanityCPUChecks(){
    const actual=[edge.ha[1],edge.hb[0],edge.hb[1]];
    assert.ok(edge.soft&&actual.every((value,i)=>Math.abs(value-expected[i])<1e-9),profile);
   });
-  const FM=Function('return ('+extractValue(html,'const FM=')+')')();
+  const FM=Function('FrameWasmCore','return ('+extractValue(html,'const FM=')+')')(globalThis.frameWasm);
   const functions=extractBetween(html,'function splinePlacement(','function splinePlanePoint(');
   const make=view=>Function('FM','frameViewKind','activeView','FrameWasmCore',functions+';return {initialize:initializeSplineCreation};')(FM,x=>x,view,globalThis.frameWasm);
   const expected=[FM.unpack([1,0,0,0,0,1,0,-1,0,0,0,0]),FM.unpack([1,0,0,0,0,1,0,-1,0,0,0,0]),FM.I(),FM.unpack([0,0,-1,0,1,0,1,0,0,0,0,0])];
@@ -273,16 +273,17 @@ export async function creationSanityCPUChecks(){
    if(type==='square'||type==='cube')assert.ok(Object.values(data.vertices).some(p=>p.every(v=>v===0)));
    else {const bottom=Object.values(data.vertices).filter(p=>p[1]===0);assert.ok(bottom.length>=4);close([0,1,2].map(k=>bottom.reduce((n,p)=>n+p[k],0)/bottom.length),[0,0,0]);}
   });
-  // The mounting changes are translations only: retain topology, tangent vectors and every cubic sample.
-  const offsetSource="const offset=e===\"square\"?[n.w,n.h,0]:e===\"cube\"?[n.sizeX??n.size,n.sizeY??n.size,n.sizeZ??n.size]:e===\"cylinder\"||e===\"tube\"?[0,n.height,0]:null;if(offset)for(const p of Object.values(data.vertices))for(let k=0;k<3;k++)p[k]+=.5*Math.max(0,+offset[k]||0);";assert.ok(hasCode(kernelSource,offsetSource));const legacy=Function('return ('+replaceCode(kernelSource,offsetSource,'')+')')()();
+  // Compare authored geometry with the same core's unmounted cage.
+  const centered=(type,params)=>['cube','cylinder','tube','sphere','capsule'].includes(type)
+    ?frameWasm.paramSolidCage(type,params,false).data:frameWasm.splinePrimitive(type,params,false);
   for(const [type,params,min,max]of anchored)check(type+' mounting preserves exact cage topology and cubic shape '+JSON.stringify(params),()=>{
-   const current=K.primitive(type,params),old=legacy.primitive(type,params),offset=type==='square'||type==='cube'?max.map(v=>v/2):[0,max[1]/2,0];
+   const current=K.primitive(type,params),old=centered(type,params),offset=type==='square'||type==='cube'?max.map(v=>v/2):[0,max[1]/2,0];
    assert.deepEqual(current.segments,old.segments);assert.deepEqual(current.sequences,old.sequences);assert.deepEqual(current.approximation,old.approximation);
    for(const id of Object.keys(old.vertices))close(current.vertices[id],old.vertices[id].map((v,k)=>v+offset[k]));
-   for(const id of Object.keys(old.segments))for(const t of [0,.125,.5,.875,1])close(K.cubicPoint(K.segmentPoints(current,id),t),legacy.cubicPoint(legacy.segmentPoints(old,id),t).map((v,k)=>v+offset[k]));
+   for(const id of Object.keys(old.segments))for(const t of [0,.125,.5,.875,1])close(K.cubicPoint(K.segmentPoints(current,id),t),K.cubicPoint(K.segmentPoints(old,id),t).map((v,k)=>v+offset[k]));
    if(offset.some(v=>v>0)){const before=bounds(old);assert.ok(before.min.some((v,k)=>Math.abs(v-min[k])>1e-9),'Pre-fix geometry must fail the mounting oracle');}
   });
-  check('Other primitive families keep their exact authored cages',()=>{for(const [type,params]of [['circle',{diameter:100}],['polyhedron',{faces:5,diameter:100}],['sphere',{diameter:100}],['capsule',{diameter:100,'cylinder height':100,'total height':200}],['helix',{'start diameter':30,'end diameter':50,pitch:12,turns:2.5}]])assert.deepEqual(K.primitive(type,params),legacy.primitive(type,params));});
+  check('Other primitive families keep their exact authored cages',()=>{for(const [type,params]of [['circle',{diameter:100}],['polyhedron',{faces:5,diameter:100}],['sphere',{diameter:100}],['capsule',{diameter:100,'cylinder height':100,'total height':200}],['helix',{'start diameter':30,'end diameter':50,pitch:12,turns:2.5}]])assert.deepEqual(K.primitive(type,params),centered(type,params));});
   const definitionSource=extractBetween(html,'const approximation =','const generatorTypes');
   const {definitions,defaults}=Function('boltLabels',definitionSource+'\n'+extractStatement(html,'const defaults = fields =>')+
    ';return {definitions,defaults};')(globalThis.frameWasm.hardwareCatalogue().boltLabels);

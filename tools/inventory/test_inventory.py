@@ -9,7 +9,7 @@ from unittest.mock import patch
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
 from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
+                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -654,21 +654,31 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 require_expression_links(*args[:i], set(), *args[i + 1:])
 
-    def test_numeric_scrub_link_proof_requires_objects_symbol_and_wasm_export(self):
-        pc = {'frame::editor::advanceNumericScrub'}
+    def test_affine_inverse_links(self):
+        impl, abi = 'frame::Mat4d::tryInverseAffine', 'frame_wasm_inverse_affine_v1'
+        args = [{impl}, {impl}, {'frame_ai_editing.cpp', 'position.cpp'}, {abi}, [abi], {abi}]
+        proof = require_affine_inverse_links(*args)
+        self.assertEqual(proof['implementation'], impl)
+        self.assertEqual(proof['wasmExport'], abi)
+        for i, required in enumerate(args):
+            for name in required:
+                with self.assertRaises(ValueError):
+                    require_affine_inverse_links(*args[:i], set(required) - {name}, *args[i + 1:])
+
+    def test_numeric_scrub_link_proof_requires_objects_symbols_and_wasm_stages(self):
+        pc = {'frame::editor::advanceNumericScrub', 'frame::editor::numericStepFor', 'frame::editor::numericEdit'}
         objects = {'numeric_scrub.cpp', 'editor_ui_frame.cpp'}
-        functions = {'frame_wasm_numeric_scrub_step_v1'}
-        exports = ['frame_wasm_numeric_scrub_step_v1']
-        refs = {'frame_wasm_numeric_scrub_step_v1'}
-        proof = require_numeric_scrub_links(pc, set(), objects, functions, exports, refs)
+        abis = {'frame_wasm_numeric_scrub_step_v2', 'frame_wasm_numeric_step_v1', 'frame_wasm_numeric_edit_v1'}
+        args = [pc, set(), objects, abis, list(abis), abis]
+        proof = require_numeric_scrub_links(*args)
         self.assertEqual(proof['implementation'], 'frame::editor::advanceNumericScrub')
-        self.assertEqual(proof['wasmExport'], 'frame_wasm_numeric_scrub_step_v1')
-        with self.assertRaises(ValueError):
-            require_numeric_scrub_links(set(), set(), objects, functions, exports, refs)
-        with self.assertRaises(ValueError):
-            require_numeric_scrub_links(pc, set(), {'editor_ui_frame.cpp'}, functions, exports, refs)
-        with self.assertRaises(ValueError):
-            require_numeric_scrub_links(pc, set(), objects, set(), exports, refs)
+        self.assertEqual(proof['wasmExport'], 'frame_wasm_numeric_scrub_step_v2')
+        self.assertEqual(set(proof['desktopOperations']), pc)
+        self.assertEqual(set(proof['wasmExports']), abis)
+        for i in (0, 2, 3, 4, 5):
+            for missing in args[i]:
+                with self.subTest(stage=i, missing=missing), self.assertRaises(ValueError):
+                    require_numeric_scrub_links(*args[:i], set(args[i]) - {missing}, *args[i + 1:])
 
     def test_lto_place_position_helper_requires_code_symbol_and_position_obj(self):
         good = (

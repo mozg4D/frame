@@ -1,4 +1,5 @@
 #include "editor_ui_internal.hpp"
+#include <charconv>
 
 namespace frame::ui::ui_detail {
 
@@ -21,6 +22,17 @@ std::string fmtCompact(f64 v, int maxDecimals) {
         while (!s.empty() && s.back() == '0') s.pop_back();
         if (!s.empty() && s.back() == '.') s.pop_back();
     }
+    if (s == "-0") s = "0";
+    return s;
+}
+
+std::string fmtExact(f64 v) {
+    if (!std::isfinite(v)) return "0";
+    if (v == 0.0) return "0";
+    char buf[64]{};
+    const auto tc = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general);
+    if (tc.ec != std::errc{}) return fmtCompact(v, 8);
+    std::string s(buf, tc.ptr);
     if (s == "-0") s = "0";
     return s;
 }
@@ -145,22 +157,6 @@ editor::NumericScrubSpec toNumericScrubSpec(const EditorUi::NumericFieldSpec& sp
                     (spec.stepFixed > 0.0 ? editor::kNumericScrubFlagHasFixedStep : 0u) |
                     ((spec.scrubQuantizePrec && spec.prec >= 0) ? editor::kNumericScrubFlagHasPrec : 0u);
     return out;
-}
-
-f64 niceLogStep(f64 v) {
-    return editor::niceNumericStep(v);
-}
-
-f64 stepForNumericSpec(const EditorUi::NumericFieldSpec& spec, f64 curVal) {
-    return editor::numericStepFor(toNumericScrubSpec(spec), curVal);
-}
-
-f64 clampToNumericSpec(const EditorUi::NumericFieldSpec& spec, f64 v) {
-    return editor::numericClamp(toNumericScrubSpec(spec), v);
-}
-
-f64 numericWheelArrowStep(u32 fieldId, const SceneStore& scene, f64 curVal, f64 unitScale) {
-    return stepForNumericSpec(EditorUi::numericFieldSpec(fieldId, scene, unitScale), curVal);
 }
 
 f64 niceGridStep(f64 span, f64 targetDivs) {
