@@ -1106,9 +1106,13 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
     if (local) local->completed = local->ok = result.ok;
     if (result.projection || commandSpec(tool)) {
         if (local && result.ok) return result.message;
-        // Direct pipe clients also read the primary copy handle and GUID.
+        // Direct pipe clients also read the primary copy/paste handle and GUID.
         if (result.ok && tool == "scene.duplicate")
             return serializeResult(duplicateStatus(scene.selectionOrder().size(), result.affectedEntity), scene, result.message);
+        if (result.ok && tool == "edit.paste" && result.affectedEntity.isValid())
+            return serializeResult(
+                CommandResult{true, "Pasted " + std::to_string(scene.selectionOrder().size()) + " root(s)", result.affectedEntity},
+                scene, result.message);
         if (result.ok) return R"({"ok":true,"result":)" + result.message + "}";
         if (!result.code) result.code = "INVALID_ARGUMENT";
     }

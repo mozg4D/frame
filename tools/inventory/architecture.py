@@ -52,8 +52,10 @@ DECISIONS = {
     'portable Browser row order': 'rowOrder',
     'portable motion slot restoration': 'rowOrder',
     'portable Browser drop': 'browserDrop',
-    'portable Browser copy placement': 'browserCopy',
-    'portable duplicate branch plan': 'duplicateRows',
+    'portable Browser copy placement': 'copyEdit',
+    'portable duplicate branch plan': 'copyEdit',
+    'portable clipboard capture plan': 'copyEdit',
+    'portable clipboard paste plan': 'copyEdit',
     'portable owner lifetime': 'parentAssignment',
     'portable author root merge': 'authorMerge',
     'portable outgoing record traversal': 'authorClosure',
@@ -141,6 +143,12 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4j', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_duplicate_rows_v1(', 'Legacy row-only duplicate WASM export superseded by frame_wasm_copy_plan_v1'),
+    ('U4j', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_copy_rows_v1(', 'Legacy row-only copy drop WASM export superseded by frame_wasm_copy_plan_v1'),
+    ('U4j', WEB, 'function unitePasteParent(){', 'JS-only Unite auto-paste parent walker superseded by copy_edit::resolveUnitePasteParent'),
+    ('U4j', 'native/src/editor/command_bus.cpp', 'if (!clipboard->copySelected(scene)) return {false, "Nothing selected to copy"};', 'Desktop-only empty edit.copy error diverging from non-destructive no-op contract'),
+    ('U4j', 'native/src/editor/command_bus.cpp', 'if (!clipboard || clipboard->empty()) return {false, "Clipboard is empty"};', 'Desktop-only empty edit.paste error diverging from non-destructive no-op contract'),
+    ('U4j', 'native/src/scene/scene_store.cpp', 'EntityId unitePasteTarget = EntityId::invalid();', 'Desktop-only Unite paste parenting and cycle walker superseded by copy_edit::planPaste'),
     ('U4i', 'native/src/editor/frame_ai_values.cpp', 'bool validateCanonicalParams(', 'Desktop-only canonical parameter validator duplicating fields and domain rules'),
     ('U4i', 'native/src/editor/frame_ai_values.cpp', 'static const fields::NativeParamSpec* sceneParam(', 'Desktop-only scene parameter key alias table'),
     ('U4i', 'native/src/editor/frame_ai_tools.cpp', 'bool validateTubeParams(', 'Desktop-only Tube diameter invariant validator'),

@@ -2548,6 +2548,57 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       childCamRow.parent===par.hash&&childCamRow.worldMatrix.every(Number.isFinite),childCamRow);
   });
 
+  add('copy-paste/u4j-unified-duplicate-copy-paste','copy-paste',async()=>{
+    const row=async h=>(await inspect()).objects.find(o=>o.hash===h);
+    // 1. Empty edit.copy returns {objects:0, roots:0} and empty edit.paste returns {objects:[]} without mutating selection.
+    const box=await create('cube','HeroBox');
+    await call('scene.select',{ids:[box.hash]});
+    const emptyBeforeCopy=await call('edit.paste');
+    check('empty clipboard edit.paste returns {objects:[]} preserving selection',
+      Array.isArray(emptyBeforeCopy.objects)&&emptyBeforeCopy.objects.length===0&&(await row(box.hash)).selected===true,emptyBeforeCopy);
+
+    const cp=await call('edit.copy');
+    check('edit.copy returns {objects:1, roots:1}',cp.objects===1&&cp.roots===1,cp);
+    await call('scene.select',{ids:[]});
+    const cpEmpty=await call('edit.copy');
+    check('empty selection edit.copy returns {objects:0, roots:0} without clobbering clipboard',
+      cpEmpty.objects===0&&cpEmpty.roots===0,cpEmpty);
+
+    // 2. Paste uses preserved clipboard, returns {objects:[...]} and Undo/Redo restores exact scene count.
+    const p1=await call('edit.paste');
+    check('edit.paste installs preserved HeroBox and returns {objects:[1]}',
+      Array.isArray(p1.objects)&&p1.objects.length===1&&p1.objects[0].name==='HeroBox'&&p1.objects[0].hash!==box.hash,p1);
+    await history('undo');
+    check('edit.paste Undo removes pasted HeroBox',(await inspect()).objects.length===1);
+    await history('redo');
+    check('edit.paste Redo restores pasted HeroBox',(await inspect()).objects.length===2);
+
+    // 3. Unite auto-paste parenting: selecting a translated Unite parents pasted root under Unite keeping world pose.
+    const unite=await create('unite','PasteUnite',{params:{resolution:32}});
+    await call('transform.set',{ids:[unite.hash],channel:'position',axis:0,value:120});
+    await call('scene.select',{ids:[unite.hash]});
+    const pUnite=await call('edit.paste');
+    check('edit.paste with Unite selected parents pasted root under Unite',
+      pUnite.objects?.length===1&&pUnite.objects[0].parent===unite.hash,pUnite);
+    await history('undo');
+    check('Unite edit.paste Undo removes pasted child',(await inspect()).objects.length===3);
+
+    // 4. CameraTransfer: duplicating an enabled Camera clears enabled on the duplicate.
+    const cam=await create('render','MainCam');
+    await call('scene.update',{id:cam.hash,enabled:true});
+    const dupCam=await call('scene.duplicate',{ids:[cam.hash]});
+    check('scene.duplicate disables copied Camera when resident Camera is enabled',
+      dupCam.objects?.length===1&&dupCam.objects[0].enabled===false&&(await row(cam.hash)).enabled===true,dupCam);
+
+    // 5. Missing external Instance reference on edit.paste rejects with NOT_FOUND.
+    const src=await create('cube','InstSrc');
+    const inst=await create('instance','ExtInst',{params:{object:src.hash}});
+    await call('scene.select',{ids:[inst.hash]});
+    await call('edit.copy');
+    await call('scene.delete',{ids:[src.hash]});
+    await rejected('edit.paste',{},'NOT_FOUND');
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

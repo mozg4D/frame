@@ -308,14 +308,21 @@ void registerCoreSceneCommands(CommandBus& bus,
         {"edit.copy", "Copy selected root hierarchies into scene clipboard", {}},
         [&scene, clipboard](const CommandArgs&) -> CommandResult {
             if (!clipboard) return {false, "Clipboard unavailable"};
-            if (!clipboard->copySelected(scene)) return {false, "Nothing selected to copy"};
-            return {true, "Copied " + std::to_string(clipboard->count()) + " node(s)"};
+            if (scene.selectedRoots().empty()) {
+                return CommandResult::fields({{"objects", static_cast<i64>(0)}, {"roots", static_cast<i64>(0)}});
+            }
+            if (!clipboard->copySelected(scene)) return {false, "Copy failed"};
+            return CommandResult::fields({
+                {"objects", static_cast<i64>(clipboard->count())},
+                {"roots", static_cast<i64>(clipboard->rootCount())}
+            });
         });
 
     bus.registerCommand(
         {"edit.paste", "Paste clipboard hierarchies into scene (one Undo)", {}},
         [&scene, clipboard](const CommandArgs&) -> CommandResult {
-            if (!clipboard || clipboard->empty()) return {false, "Clipboard is empty"};
+            if (!clipboard) return {false, "Clipboard unavailable"};
+            if (clipboard->empty()) return {true, "Pasted 0 root(s)", EntityId::invalid()};
             AuthorTransferError error;
             const auto pasted = clipboard->paste(scene, true, &error);
             if (error.code) return {false, std::move(error.message), EntityId::invalid(), error.code};

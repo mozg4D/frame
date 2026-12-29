@@ -9,6 +9,7 @@
 #include "editor/solo_edit.hpp"
 #include "editor/delete_edit.hpp"
 #include "editor/creation_edit.hpp"
+#include "editor/copy_edit.hpp"
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
@@ -2469,13 +2470,278 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_instance_source_v1(int32_t object, int32_t
     return InstanceParams::sourceWrites(object, file);
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_duplicate_rows_v1(editor::MoveRow* rows, uint32_t count) {
-    return editor::duplicateRows(browserRows(rows, count));
+// =============================================================================
+// U4j Unified Copy / Paste / Duplicate Binary WASM ABI
+// =============================================================================
+
+namespace {
+
+inline u32 rdU32(const uint8_t* p) noexcept { u32 v; std::memcpy(&v, p, 4); return v; }
+inline i32 rdI32(const uint8_t* p) noexcept { i32 v; std::memcpy(&v, p, 4); return v; }
+inline f64 rdF64(const uint8_t* p) noexcept { f64 v; std::memcpy(&v, p, 8); return v; }
+
+inline void wrU32(std::vector<u8>& out, u32 v) {
+    const size_t at = out.size();
+    out.resize(at + 4);
+    std::memcpy(out.data() + at, &v, 4);
+}
+inline void wrGuid(std::vector<u8>& out, const Guid128& g) {
+    const size_t at = out.size();
+    out.resize(at + 16);
+    g.toWireBytes(out.data() + at);
+}
+inline void wrFrame(std::vector<u8>& out, const editor::PackedFrame& f) {
+    const size_t at = out.size();
+    out.resize(at + 96);
+    std::memcpy(out.data() + at, f.data(), 96);
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_copy_rows_v1(editor::MoveRow* rows, uint32_t count,
-                                                   uint32_t target, int32_t zone) {
-    return editor::copyRows(browserRows(rows, count), target, zone);
+bool decodeCopySceneNodes(const uint8_t*& cur, u32 count, std::vector<editor::copy::SceneNode>& out) {
+    out.resize(count);
+    for (u32 i = 0; i < count; ++i) {
+        auto& nd = out[i];
+        nd.guid = Guid128::fromWireBytes(cur); cur += 16;
+        nd.parent = rdU32(cur); cur += 4;
+        nd.order = rdI32(cur); cur += 4;
+        const u8 kind = cur[0];
+        const u8 flags = cur[1];
+        const u8 resolvedWorld = cur[2];
+        if (kind > static_cast<u8>(editor::copy::NodeKind::Instance) ||
+            (flags & ~7u) != 0u || resolvedWorld > 1u ||
+            cur[3] != 0u || cur[4] != 0u || cur[5] != 0u || cur[6] != 0u || cur[7] != 0u) {
+            return false;
+        }
+        cur += 8;
+        nd.kind = static_cast<editor::copy::NodeKind>(kind);
+        nd.flags = flags;
+        nd.resolvedWorld = resolvedWorld;
+        for (u32 k = 0; k < 12; ++k) {
+            nd.local[k] = rdF64(cur);
+            cur += 8;
+        }
+    }
+    return true;
+}
+
+bool decodeCopyRefs(const uint8_t*& cur, u32 count, std::vector<editor::copy::ObjectRef>& out) {
+    out.resize(count);
+    for (u32 i = 0; i < count; ++i) {
+        auto& r = out[i];
+        r.ownerSlot = rdU32(cur); cur += 4;
+        const u32 kind = rdU32(cur); cur += 4;
+        if (kind > static_cast<u32>(editor::copy::RefKind::PhysicsCollider)) return false;
+        r.kind = static_cast<editor::copy::RefKind>(kind);
+        r.target = Guid128::fromWireBytes(cur); cur += 16;
+    }
+    return true;
+}
+
+std::vector<u8> encodeCopyPlan(editor::copy::Status st, const editor::copy::CopyPlan& plan) {
+    const u32 mc = static_cast<u32>(plan.members.size());
+    const u32 rc = static_cast<u32>(plan.resolvedRefs.size());
+    const u32 sc = static_cast<u32>(plan.selectedMemberIdx.size());
+    std::vector<u8> out;
+    out.reserve(40u + static_cast<size_t>(mc) * 164u + static_cast<size_t>(sc) * 4u + static_cast<size_t>(rc) * 24u);
+    wrU32(out, 0x4F505043u); // 'CPPO'
+    wrU32(out, static_cast<u32>(st));
+    wrU32(out, plan.cut);
+    wrU32(out, plan.unitePasteParent);
+    wrU32(out, plan.uniteParentFellBack ? 1u : 0u);
+    wrU32(out, mc);
+    wrU32(out, rc);
+    wrU32(out, sc);
+    wrU32(out, plan.primaryMemberIdx);
+    wrU32(out, 0u);
+    for (const auto& m : plan.members) {
+        wrU32(out, m.sourceSlot);
+        wrU32(out, m.authoredRank);
+        wrU32(out, m.rootOrdinal);
+        out.push_back(m.destFlags);
+        out.push_back(m.overrideLocal ? 1u : 0u);
+        out.push_back(0u);
+        out.push_back(0u);
+        wrGuid(out, m.sourceGuid);
+        wrGuid(out, m.destGuid);
+        wrGuid(out, m.destParent);
+        wrFrame(out, m.destLocal);
+    }
+    for (u32 idx : plan.authoredMembers) wrU32(out, idx);
+    for (u32 idx : plan.selectedMemberIdx) wrU32(out, idx);
+    for (const auto& r : plan.resolvedRefs) {
+        wrU32(out, r.refIndex);
+        wrU32(out, static_cast<u32>(r.resolution));
+        wrGuid(out, r.destTarget);
+    }
+    return out;
+}
+
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_clipboard_capture_v1(const uint8_t* ptr, uint32_t bytes) {
+    setLastError("");
+    if (!validInputBytes(ptr, bytes) || bytes < 16u) {
+        setLastError("Invalid clipboard capture buffer");
+        return 0u;
+    }
+    if (rdU32(ptr) != 0x50435043u || rdU32(ptr + 4) != 0u) { // 'CPCP'
+        setLastError("Invalid clipboard capture header");
+        return 0u;
+    }
+    const u32 nodeCount = rdU32(ptr + 8);
+    const u32 selCount = rdU32(ptr + 12);
+    const uint64_t expected = 16ull + static_cast<uint64_t>(nodeCount) * 8ull + static_cast<uint64_t>(selCount) * 4ull;
+    if (expected != bytes) {
+        setLastError("Invalid clipboard capture payload length");
+        return 0u;
+    }
+    const uint8_t* cur = ptr + 16;
+    std::vector<editor::copy::SceneNode> nodes(nodeCount);
+    for (u32 i = 0; i < nodeCount; ++i) {
+        nodes[i].parent = rdU32(cur); cur += 4;
+        nodes[i].order = rdI32(cur); cur += 4;
+    }
+    std::vector<u32> sel(selCount);
+    for (u32 i = 0; i < selCount; ++i) {
+        sel[i] = rdU32(cur); cur += 4;
+    }
+    editor::copy::CapturePlan plan{};
+    const auto st = editor::copy::planClipboardCapture(nodes, sel, plan);
+    const u32 rc = static_cast<u32>(plan.roots.size());
+    const u32 mc = static_cast<u32>(plan.installOrder.size());
+    std::vector<u8> out;
+    out.reserve(16u + static_cast<size_t>(rc) * 4u + static_cast<size_t>(mc) * 13u);
+    wrU32(out, 0x4F435043u); // 'CPCO'
+    wrU32(out, static_cast<u32>(st));
+    wrU32(out, rc);
+    wrU32(out, mc);
+    for (u32 v : plan.roots) wrU32(out, v);
+    for (u32 v : plan.authoredOrder) wrU32(out, v);
+    for (u32 v : plan.installOrder) wrU32(out, v);
+    for (u32 v : plan.flatRank) wrU32(out, v);
+    out.insert(out.end(), plan.isRootMask.begin(), plan.isRootMask.end());
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_copy_plan_v1(const uint8_t* ptr, uint32_t bytes) {
+    setLastError("");
+    if (!validInputBytes(ptr, bytes) || bytes < 32u) {
+        setLastError("Invalid copy plan buffer");
+        return 0u;
+    }
+    if (rdU32(ptr) != 0x4C505043u) { // 'CPPL'
+        setLastError("Invalid copy plan magic");
+        return 0u;
+    }
+    const u32 mode = rdU32(ptr + 4);
+    if (mode > 1u) {
+        setLastError("Invalid copy plan mode");
+        return 0u;
+    }
+    const u32 nodeCount = rdU32(ptr + 8);
+    const u32 refCount = rdU32(ptr + 12);
+    const u32 reqCount = rdU32(ptr + 16);
+    const u32 targetSlot = rdU32(ptr + 20);
+    const i32 zone = rdI32(ptr + 24);
+    const u32 freshGuidCount = rdU32(ptr + 28);
+    const uint64_t expected = 32ull
+        + static_cast<uint64_t>(nodeCount) * 128ull
+        + static_cast<uint64_t>(refCount) * 24ull
+        + static_cast<uint64_t>(freshGuidCount) * 16ull
+        + static_cast<uint64_t>(reqCount) * 4ull;
+    if (expected != bytes) {
+        setLastError("Invalid copy plan payload length");
+        return 0u;
+    }
+    const uint8_t* cur = ptr + 32;
+    std::vector<editor::copy::SceneNode> nodes;
+    std::vector<editor::copy::ObjectRef> refs;
+    if (!decodeCopySceneNodes(cur, nodeCount, nodes) || !decodeCopyRefs(cur, refCount, refs)) {
+        setLastError("Invalid copy plan node or reference record");
+        return 0u;
+    }
+    std::vector<Guid128> fresh(freshGuidCount);
+    for (u32 i = 0; i < freshGuidCount; ++i) {
+        fresh[i] = Guid128::fromWireBytes(cur);
+        cur += 16;
+    }
+    std::vector<u32> req(reqCount);
+    for (u32 i = 0; i < reqCount; ++i) {
+        req[i] = rdU32(cur);
+        cur += 4;
+    }
+    editor::copy::CopyPlan plan{};
+    const auto st = (mode == 0u)
+        ? editor::copy::planDuplicate(nodes, refs, req, fresh, plan)
+        : editor::copy::planCopyDrop(nodes, refs, req, targetSlot, zone, fresh, plan);
+    return storeBytesResult(encodeCopyPlan(st, plan));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_paste_plan_v1(const uint8_t* ptr, uint32_t bytes) {
+    setLastError("");
+    if (!validInputBytes(ptr, bytes) || bytes < 32u) {
+        setLastError("Invalid paste plan buffer");
+        return 0u;
+    }
+    if (rdU32(ptr) != 0x53505043u) { // 'CPPS'
+        setLastError("Invalid paste plan magic");
+        return 0u;
+    }
+    const u32 flags = rdU32(ptr + 4);
+    if ((flags & ~1u) != 0u) {
+        setLastError("Invalid paste plan flags");
+        return 0u;
+    }
+    const bool hasUniteWorld = (flags & 1u) != 0u;
+    const u32 destNodeCount = rdU32(ptr + 8);
+    const u32 destRefCount = rdU32(ptr + 12);
+    const u32 destSelCount = rdU32(ptr + 16);
+    const u32 clipNodeCount = rdU32(ptr + 20);
+    const u32 clipRefCount = rdU32(ptr + 24);
+    const u32 freshGuidCount = rdU32(ptr + 28);
+    const uint64_t expected = 32ull
+        + (hasUniteWorld ? 96ull : 0ull)
+        + static_cast<uint64_t>(destNodeCount) * 128ull
+        + static_cast<uint64_t>(destRefCount) * 24ull
+        + static_cast<uint64_t>(clipNodeCount) * 128ull
+        + static_cast<uint64_t>(clipRefCount) * 24ull
+        + static_cast<uint64_t>(freshGuidCount) * 16ull
+        + static_cast<uint64_t>(destSelCount) * 4ull;
+    if (expected != bytes) {
+        setLastError("Invalid paste plan payload length");
+        return 0u;
+    }
+    const uint8_t* cur = ptr + 32;
+    editor::PackedFrame uniteWorld{};
+    if (hasUniteWorld) {
+        for (u32 k = 0; k < 12; ++k) {
+            uniteWorld[k] = rdF64(cur);
+            cur += 8;
+        }
+    }
+    std::vector<editor::copy::SceneNode> destNodes, clipNodes;
+    std::vector<editor::copy::ObjectRef> destRefs, clipRefs;
+    if (!decodeCopySceneNodes(cur, destNodeCount, destNodes) ||
+        !decodeCopyRefs(cur, destRefCount, destRefs) ||
+        !decodeCopySceneNodes(cur, clipNodeCount, clipNodes) ||
+        !decodeCopyRefs(cur, clipRefCount, clipRefs)) {
+        setLastError("Invalid paste plan node or reference record");
+        return 0u;
+    }
+    std::vector<Guid128> fresh(freshGuidCount);
+    for (u32 i = 0; i < freshGuidCount; ++i) {
+        fresh[i] = Guid128::fromWireBytes(cur);
+        cur += 16;
+    }
+    std::vector<u32> destSel(destSelCount);
+    for (u32 i = 0; i < destSelCount; ++i) {
+        destSel[i] = rdU32(cur);
+        cur += 4;
+    }
+    editor::copy::CopyPlan plan{};
+    const auto st = editor::copy::planPaste(
+        destNodes, destRefs, destSel, clipNodes, clipRefs, fresh,
+        hasUniteWorld ? &uniteWorld : nullptr, plan);
+    return storeBytesResult(encodeCopyPlan(st, plan));
 }
 
 // Caller-owned rows, root scratch and ordered writes, in a single span.

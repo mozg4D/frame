@@ -745,6 +745,27 @@ def require_creation_links(pc, web, objects, functions, exports, refs):
                 wasmPlacementStandalone='frame::editor::creation::planCreationPlacement' in web)
 
 
+def require_copy_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 clipboard capture, duplicate, Browser copy drop, and paste planner linkage."""
+    impls = ('frame::editor::copy::planClipboardCapture',
+             'frame::editor::copy::planDuplicate',
+             'frame::editor::copy::planCopyDrop',
+             'frame::editor::copy::planPaste')
+    abis = ('frame_wasm_clipboard_capture_v1',
+            'frame_wasm_copy_plan_v1',
+            'frame_wasm_paste_plan_v1')
+    needed_objs = {'copy_edit.cpp', 'scene_store.cpp', 'scene_hierarchy.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(impls) <= pc
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable copy/paste/duplicate link evidence')
+    return dict(desktop=impls[0], implementation=impls[0],
+                desktopOperations=list(impls), wasmExports=list(abis),
+                wasmCaptureStandalone='frame::editor::copy::planClipboardCapture' in web,
+                wasmPasteStandalone='frame::editor::copy::planPaste' in web)
+
+
 def require_fields_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 fields contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_field_validate_text_v1',
@@ -865,13 +886,9 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
         'authorClosure': ('frame::editor::author::AuthorClosure::follow', 'frame::editor::author::AuthorClosure::include',
                           'frame_wasm_author_transform_v1', 'author_contract.cpp'),
         # Both single-line wrappers inline into the desktop consumer. Require the
-        # actual linked algorithm for both modes and the distinct ABI for each.
+        # actual linked algorithm for browser drop and its distinct ABI.
         'browserDrop': ('frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo',
                         'frame_wasm_move_rows_v1', 'ungroup.cpp'),
-        'duplicateRows': ('frame::editor::duplicateRows', 'frame::SceneStore::duplicateEntities',
-                          'frame_wasm_duplicate_rows_v1', 'ungroup.cpp'),
-        'browserCopy': ('frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo',
-                        'frame_wasm_copy_rows_v1', 'ungroup.cpp'),
     }
     linked = functions & set(exports) & refs
     proof = {}
@@ -1134,6 +1151,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    soloState=require_solo_links(pc, web, objects, functions, exports, refs),
                    deletePlan=require_delete_links(pc, web, objects, functions, exports, refs),
                    creationEdit=require_creation_links(pc, web, objects, functions, exports, refs),
+                   copyEdit=require_copy_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

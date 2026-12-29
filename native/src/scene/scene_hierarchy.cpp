@@ -2,6 +2,7 @@
 #include "core/expansion_budget.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/delete_edit.hpp"
+#include "editor/copy_edit.hpp"
 #include "editor/rescale.hpp"
 #include "editor/ungroup.hpp"
 
@@ -593,11 +594,14 @@ struct SceneStore::CopyPlacement {
         u32 slot = kInvalidU32;
         u32 root = kInvalidU32;
         i32 order = kInvalidSiblingOrder;
+        u8  destFlags = 0u;
+        bool overrideLocal = false;
+        SceneFrame destLocal{};
     };
     std::vector<Member> members; // parent-first, with independent authored keys
     u32 roots = 0;
+    bool isDrop = false;
     Guid128 parent{};
-    std::vector<SceneFrame> locals; // Browser drop roots only
     HistorySelectionOp selection;
 };
 
@@ -663,8 +667,72 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> roots,
                                                 int zone, bool copyMode) {
     using editor::RowRole;
     if (roots.empty() || (zone != 2 && !isAlive(target))) return false;
+    for (EntityId id : roots) {
+        if (!isAlive(id)) return false;
+    }
     HierarchyFrames frames(*this);
     const auto slots = authoredSlots();
+    if (copyMode) {
+        std::vector<editor::copy::SceneNode> nodes;
+        std::vector<editor::copy::ObjectRef> refs;
+        fillCopySceneInput(nodes, refs);
+        for (u32 s = 0; s < count(); ++s) {
+            if (frames.basis(s) >= editor::HierarchyBasis::World) nodes[s].resolvedWorld = 1u;
+        }
+        if (!frames.resolve()) return false;
+        for (u32 s = 0; s < count(); ++s) {
+            if (nodes[s].resolvedWorld) nodes[s].local = frames.world(s).packedMm();
+        }
+        std::vector<u32> requestedSlots;
+        requestedSlots.reserve(roots.size());
+        for (EntityId id : roots) requestedSlots.push_back(handles_.toDense(id));
+        const u32 targetSlot = (zone == 2) ? kInvalidU32 : handles_.toDense(target);
+        editor::copy::CopyPlan plan{};
+        if (editor::copy::planCopyDrop(nodes, refs, requestedSlots, targetSlot, zone, {}, plan) !=
+            editor::copy::Status::Ok) {
+            return false;
+        }
+        const u32 added = static_cast<u32>(plan.members.size());
+        CopyPlacement copy;
+        copy.isDrop = true;
+        copy.roots = static_cast<u32>(plan.selectedMemberIdx.size());
+        copy.members.resize(added);
+        copy.selection.before = captureSelection();
+        copy.selection.wasCustom = hasCustomSiblingOrder_;
+        for (u32 mi = 0; mi < added; ++mi) {
+            const auto& pm = plan.members[mi];
+            auto& member = copy.members[mi];
+            member.slot = pm.sourceSlot;
+            member.root = pm.rootOrdinal;
+            member.destFlags = pm.destFlags;
+            member.overrideLocal = pm.overrideLocal;
+            if (pm.overrideLocal) {
+                member.destLocal = localTransforms_[pm.sourceSlot].updatedMm(pm.destLocal);
+            }
+            if (pm.rootOrdinal == 0u) copy.parent = pm.destParent;
+        }
+
+        // Give snapshots their final keys even if a child precedes its parent
+        // on disk. Only the shifted originals need separate history writes.
+        const u32 total = count() + added;
+        int64_t last = kInvalidSiblingOrder;
+        for (u32 i = 0, src = 0, branch = 0; i < total; ++i) {
+            const bool insert = i >= plan.cut && i < plan.cut + added;
+            const u32 memberIdx = insert ? plan.authoredMembers[branch++] : 0u;
+            const u32 s = insert ? plan.members[memberIdx].sourceSlot : slots[src++];
+            const auto old = siblingOrders_[s];
+            const int64_t preferred = !insert ? old : i ? last + 1 :
+                static_cast<int64_t>(firstSiblingOrder_) - added;
+            const int64_t upper = INT32_MAX - 16LL - (total - i - 1);
+            last = std::clamp(preferred, last + 1, upper);
+            if (insert) copy.members[memberIdx].order = static_cast<i32>(last);
+            else if (old != last) copy.selection.keys.push_back({guids_[s], old, static_cast<i32>(last)});
+        }
+        if (duplicatePlanned(copy, true, nullptr, nullptr).empty()) return false;
+        if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
+        return true;
+    }
+
     std::vector<u32> index(count());
     for (u32 i = 0; i < count(); ++i) index[slots[i]] = i;
     std::vector<editor::MoveRow> rows;
@@ -674,7 +742,6 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> roots,
         rows.push_back({parent == kInvalidU32 ? editor::noParent : index[parent], RowRole::Still});
     }
     for (EntityId id : roots) {
-        if (!isAlive(id)) return false;
         rows[index[handles_.toDense(id)]].role = RowRole::Requested;
     }
     const auto at = zone == 2 ? editor::noParent : index[handles_.toDense(target)];
@@ -684,74 +751,6 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> roots,
     const auto guid = [&](EntityId id) {
         return id.isValid() ? guids_[handles_.toDense(id)] : Guid128{};
     };
-    if (copyMode) {
-        const auto cut = editor::copyRows(rows, at, zone);
-        if (cut == editor::noParent) return false;
-        CopyPlacement copy;
-        const auto added = static_cast<u32>(std::count_if(rows.begin(), rows.end(),
-            [](const auto& row) { return row.role != RowRole::Still; }));
-        if (added >= editor::newGroup - count()) return false;
-        copy.members.resize(added);
-        copy.selection.before = captureSelection();
-        copy.selection.wasCustom = hasCustomSiblingOrder_;
-        for (u32 i = 0; i < rows.size(); ++i) {
-            const auto& row = rows[i];
-            if (row.role == RowRole::Still) continue;
-            auto& member = copy.members[row.source];
-            member.slot = slots[i];
-            if (!row.root()) continue;
-            const auto parent = entity(row.parent);
-            if (!copy.roots) copy.parent = guid(parent);
-            member.root = copy.roots++;
-            auto& local = copy.locals.emplace_back(localTransforms_[slots[i]]);
-            if (parentOf(entity(i)) != parent &&
-                !frames.parent(slots[i], row.parent == editor::noParent ? kInvalidU32 : slots[row.parent], local))
-                return false;
-        }
-
-        // Internal links will be remapped as a unit. Check external dependencies
-        // against the destination before allocating a single owner or mesh.
-        if (copy.parent.isValid()) {
-            const auto parent = findByGuid(copy.parent);
-            const auto external = [&](Guid128 id) {
-                const auto source = findByGuid(id);
-                return source.isValid() && rows[index[handles_.toDense(source)]].role == RowRole::Still
-                    ? source : EntityId::invalid();
-            };
-            for (u32 i = 0; i < rows.size(); ++i) {
-                if (rows[i].role == RowRole::Still) continue;
-                const auto sub = entity(i);
-                if (const auto* tp = targetParams(sub); tp && external(tp->targetGuid).isValid() &&
-                    !validTargetGraph(EntityId::invalid(), parent, tp->targetGuid)) return false;
-                const auto validLink = [&](Guid128 id) {
-                    const auto source = external(id);
-                    return !source.isValid() || isInstanceLinkValid(EntityId::invalid(), source, parent);
-                };
-                if (const auto* ip = instanceParams(sub); ip && !validLink(ip->sourceGuid)) return false;
-                if (const auto* cp = clonerParams(sub); cp && !validLink(cp->targetGuid)) return false;
-            }
-        }
-
-        // Give snapshots their final keys even if a child precedes its parent
-        // on disk. Only the shifted originals need separate history writes.
-        const u32 total = count() + added;
-        int64_t last = kInvalidSiblingOrder;
-        for (u32 i = 0, src = 0, branch = 0; i < total; ++i) {
-            const bool insert = i >= cut && i < cut + added;
-            if (insert) while (rows[branch].role == RowRole::Still) ++branch;
-            const u32 s = slots[insert ? branch++ : src++];
-            const auto old = siblingOrders_[s];
-            const int64_t preferred = !insert ? old : i ? last + 1 :
-                static_cast<int64_t>(firstSiblingOrder_) - added;
-            const int64_t upper = INT32_MAX - 16LL - (total - i - 1);
-            last = std::clamp(preferred, last + 1, upper);
-            if (insert) copy.members[rows[branch - 1].source].order = static_cast<i32>(last);
-            else if (old != last) copy.selection.keys.push_back({guids_[s], old, static_cast<i32>(last)});
-        }
-        if (duplicatePlanned(copy, true, nullptr, nullptr).empty()) return false;
-        if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
-        return true;
-    }
 
     // The viewport's cached roots are in dense storage order. Selection
     // order survives a slot swap and is independent of the clicked row.
@@ -1643,51 +1642,36 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
                                                     std::string* authorError, PendingDuplicate* pending) {
     if (authorError) authorError->clear();
     if (rootIds.empty() || (pending && !pending->created.empty())) return {};
-    CopyPlacement plan;
-    {
-        using editor::RowRole;
-        // A single leaf has no internal links. Its external parent stays on
-        // the snapshot and the portable planner needs just one row.
-        const auto only = rootIds.size() == 1 ? toDense(rootIds.front()) : kInvalidU32;
-        const bool leaf = only != kInvalidU32 && (childIndexRevision_ == structureRevision_
-            ? childSlotsOf(only).empty() : std::find(parentSlots_.begin(), parentSlots_.end(), only) == parentSlots_.end());
-        std::vector<editor::MoveRow> rows;
-        if (leaf) {
-            rows.push_back({editor::noParent, RowRole::Requested});
-        } else {
-            rows.reserve(count());
-            for (auto parent : parentSlots_) rows.push_back({parent, RowRole::Still});
-            for (auto id : rootIds) if (isAlive(id)) rows[toDense(id)].role = RowRole::Requested;
-        }
-        const auto added = editor::duplicateRows(rows);
-        if (!added || added >= editor::newGroup - count()) return {};
 
-        // Preserve request order for selection, document order for insertion
-        // and the planner's parent-first order for restore and Redo.
-        plan.members.resize(added);
-        for (auto id : rootIds) {
-            if (!isAlive(id)) continue;
-            const auto& row = rows[leaf ? 0 : toDense(id)];
-            if (!row.root()) continue;
-            auto& member = plan.members[row.source];
-            if (member.root == kInvalidU32) member.root = plan.roots++;
-        }
-        std::vector<u32> included;
-        included.reserve(added);
-        for (u32 s = 0; s < rows.size(); ++s) if (rows[s].role != RowRole::Still) included.push_back(s);
-        const auto before = [&](u32 a, u32 b) {
-            return siblingOrders_[a] != siblingOrders_[b] ? siblingOrders_[a] < siblingOrders_[b] : a < b;
-        };
-        if (!std::is_sorted(included.begin(), included.end(), before)) std::sort(included.begin(), included.end(), before);
-        TransferRows front(*this, added);
-        for (u32 i = 0; i < added; ++i) {
-            const auto slot = included[i];
-            auto& member = plan.members[rows[slot].source];
-            member.slot = leaf ? only : slot;
-            member.order = front.key(i);
-        }
-        plan.selection = std::move(front).takeSelection();
+    std::vector<editor::copy::SceneNode> nodes;
+    std::vector<editor::copy::ObjectRef> refs;
+    fillCopySceneInput(nodes, refs);
+    std::vector<u32> requestedSlots;
+    requestedSlots.reserve(rootIds.size());
+    for (EntityId id : rootIds) {
+        if (isAlive(id)) requestedSlots.push_back(toDense(id));
     }
+    if (requestedSlots.empty()) return {};
+
+    editor::copy::CopyPlan copyPlan{};
+    if (editor::copy::planDuplicate(nodes, refs, requestedSlots, {}, copyPlan) != editor::copy::Status::Ok) {
+        return {};
+    }
+
+    const u32 added = static_cast<u32>(copyPlan.members.size());
+    TransferRows front(*this, added);
+    CopyPlacement plan;
+    plan.roots = static_cast<u32>(copyPlan.selectedMemberIdx.size());
+    plan.members.resize(added);
+    for (u32 mi = 0; mi < added; ++mi) {
+        const auto& pm = copyPlan.members[mi];
+        auto& member = plan.members[mi];
+        member.slot = pm.sourceSlot;
+        member.root = pm.rootOrdinal;
+        member.order = front.key(pm.authoredRank);
+        member.destFlags = pm.destFlags;
+    }
+    plan.selection = std::move(front).takeSelection();
     return duplicatePlanned(plan, recordUndo, authorError, pending);
 }
 
@@ -1698,9 +1682,9 @@ std::vector<EntityId> SceneStore::duplicatePlanned(CopyPlacement& plan, bool rec
     for (const auto& member : plan.members) {
         auto& snap = snaps.emplace_back(snapshotEntity(entityIds_[member.slot]));
         snap.siblingOrder = member.order;
-        if (!plan.locals.empty() && member.root != kInvalidU32) {
+        if (plan.isDrop && member.root != kInvalidU32) {
             snap.parentGuid = plan.parent;
-            snap.local = plan.locals[member.root];
+            if (member.overrideLocal) snap.local = member.destLocal;
         }
     }
 
@@ -1714,13 +1698,13 @@ std::vector<EntityId> SceneStore::duplicatePlanned(CopyPlacement& plan, bool rec
     }
 
     HistoryMotionOp motion;
-    auto cameras = cameraTransfer();
     HistoryMotionOp::MorphNames morphs;
     if (animation_.hasTracks())
         motion.copyFrom(animation_, [&](Guid128 owner) { return remap.contains(owner); });
     std::vector<EntityId> newRoots(plan.roots);
     for (size_t i = 0; i < snaps.size(); ++i) {
         auto& copy = snaps[i];
+        const auto& member = plan.members[i];
         const Guid128 original = copy.guid;
         copy.guid = remap[original];
         if (auto it = remap.find(copy.parentGuid); it != remap.end()) {
@@ -1759,9 +1743,10 @@ std::vector<EntityId> SceneStore::duplicatePlanned(CopyPlacement& plan, bool rec
             const u32 clonedIdx = cloneMeshIndex(copy.meshIndex);
             if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
         }
-        copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
-        if (copy.kind == EntityKind::Camera)
-            copy.flags = cameras.admit(copy.flags, kEntityEnabled);
+        copy.flags = static_cast<u8>(
+            (copy.flags & ~(kEntitySelected | kEntityHovered | kEntityVisible | kEntityEnabled)) |
+            ((member.destFlags & editor::copy::kFlagVisible) ? kEntityVisible : 0u) |
+            ((member.destFlags & editor::copy::kFlagEnabled) ? kEntityEnabled : 0u));
         const EntityId nid = restoreEntitySnapshot(copy);
         if (!nid.isValid()) {
             snaps.resize(i);
@@ -1769,7 +1754,7 @@ std::vector<EntityId> SceneStore::duplicatePlanned(CopyPlacement& plan, bool rec
             finishDuplicate(rollback, false);
             return {};
         }
-        const auto root = plan.members[i].root;
+        const auto root = member.root;
         if (root != kInvalidU32) newRoots[root] = nid;
     }
     motion.publish(*this, remap, morphs);
@@ -1778,7 +1763,7 @@ std::vector<EntityId> SceneStore::duplicatePlanned(CopyPlacement& plan, bool rec
     if (pending || recordUndo) {
         PendingDuplicate complete{std::move(snaps), std::move(plan.selection), std::move(motion)};
         if (pending) *pending = std::move(complete);
-        else finishDuplicate(complete, true, plan.locals.empty() ? "Duplicate" : "Copy & Place");
+        else finishDuplicate(complete, true, !plan.isDrop ? "Duplicate" : "Copy & Place");
     }
     return newRoots;
 }
@@ -1795,7 +1780,7 @@ void SceneStore::finishDuplicate(PendingDuplicate& pending, bool commit, const c
             if (id.isValid()) discard.push_back(id);
             authorData_.discardOwner(snap.guid);
         }
-        destroyEntitiesBatch(discard);
+        destroyEntitiesBatch(discard, false);
         writeRowKeys(selection.keys, *selection.wasCustom, true);
         restoreSelection(selection.before);
     } else {

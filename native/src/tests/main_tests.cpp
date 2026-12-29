@@ -20820,10 +20820,196 @@ static void testU4iCreationAndParams() {
     }
 }
 
+static void testU4jCopyPasteDuplicate() {
+    using namespace frame::editor;
+    using namespace frame::editor::copy;
+    auto mkGuid = [](u64 lo) -> Guid128 { return Guid128{0x004A000000000000ull, lo}; };
+    auto mkTrans = [](f64 x, f64 y, f64 z) -> PackedFrame {
+        return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, x, y, z};
+    };
+
+    // 1. planClipboardCapture: empty -> NoOp; antichain + parent-first + flatRank order invariance.
+    {
+        SceneNode n0{mkGuid(1), 2u, 10, NodeKind::Other, kFlagVisible | kFlagEnabled, 0u, mkTrans(1, 0, 0)}; // child before parent!
+        SceneNode n1{mkGuid(2), kInvalidU32, 20, NodeKind::Other, kFlagVisible | kFlagEnabled, 0u, mkTrans(2, 0, 0)};
+        SceneNode n2{mkGuid(3), kInvalidU32, 30, NodeKind::Other, kFlagVisible | kFlagEnabled, 0u, mkTrans(3, 0, 0)}; // parent of n0
+        std::array<SceneNode, 3> nodes{n0, n1, n2};
+
+        CapturePlan emptyCap{};
+        CHECK(planClipboardCapture(nodes, {}, emptyCap) == Status::NoOp,
+              "U4j planClipboardCapture empty selection returns NoOp");
+
+        CapturePlan cap{};
+        const std::array<u32, 2> sel{0u, 2u}; // child + parent -> only parent is root, both captured parent-first
+        CHECK(planClipboardCapture(nodes, sel, cap) == Status::Ok &&
+              cap.roots.size() == 1u && cap.roots[0] == 2u &&
+              cap.installOrder.size() == 2u && cap.installOrder[0] == 2u && cap.installOrder[1] == 0u &&
+              cap.authoredOrder[0] == 0u && cap.authoredOrder[1] == 2u &&
+              cap.flatRank[0] == 1u && cap.flatRank[1] == 0u &&
+              cap.isRootMask[0] == 1u && cap.isRootMask[1] == 0u,
+              "U4j planClipboardCapture antichain installs parent before child and tracks flatRank");
+    }
+
+    // 2. planDuplicate: request-order roots & primary, internal vs external refs, CameraTransfer.
+    {
+        SceneNode cam{mkGuid(10), kInvalidU32, 1, NodeKind::Camera, kFlagVisible | kFlagEnabled, 0u, kIdentityPackedFrame};
+        SceneNode src{mkGuid(11), kInvalidU32, 2, NodeKind::Other, kFlagVisible | kFlagEnabled, 0u, kIdentityPackedFrame};
+        SceneNode inst{mkGuid(12), kInvalidU32, 3, NodeKind::Instance, kFlagVisible | kFlagEnabled, 0u, kIdentityPackedFrame};
+        std::array<SceneNode, 3> nodes{cam, src, inst};
+        std::array<ObjectRef, 1> refs{ObjectRef{2u, RefKind::Instance, mkGuid(11)}};
+        std::array<u32, 2> req{2u, 0u}; // inst requested first, cam second (external src stays external)
+        std::array<Guid128, 2> fresh{mkGuid(100), mkGuid(101)};
+        CopyPlan plan{};
+        CHECK(planDuplicate(nodes, refs, req, fresh, plan) == Status::Ok &&
+              plan.members.size() == 2u &&
+              plan.selectedMemberIdx.size() == 2u &&
+              plan.members[plan.selectedMemberIdx[0]].sourceSlot == 2u &&
+              plan.members[plan.selectedMemberIdx[1]].sourceSlot == 0u &&
+              plan.primaryMemberIdx == plan.selectedMemberIdx[0] &&
+              plan.resolvedRefs.size() == 1u &&
+              plan.resolvedRefs[0].resolution == RefResolution::KeepExternal &&
+              plan.resolvedRefs[0].destTarget == mkGuid(11),
+              "U4j planDuplicate preserves request-order roots/primary and keeps external ref");
+        // Resident camera is enabled -> duplicated camera must lose kFlagEnabled.
+        const auto& camCopy = plan.members[plan.selectedMemberIdx[1]];
+        CHECK((camCopy.destFlags & kFlagEnabled) == 0u && (camCopy.destFlags & kFlagVisible) != 0u,
+              "U4j planDuplicate CameraTransfer disables copied Camera when resident Camera is enabled");
+    }
+
+    // 3. planCopyDrop: Target/Instance/active-Cloner cycle rejection, dormant Cloner allowed, Cloner inheritance cut.
+    {
+        // Scene: [0]=GroupA(x=10), [1]=Instance(->GroupA), [2]=Cloner(x=50), [3]=Cube(local x=5)
+        SceneNode grpA{mkGuid(20), kInvalidU32, 0, NodeKind::Other, kFlagVisible | kFlagEnabled, 0u, mkTrans(10, 0, 0)};
+        SceneNode instA{mkGuid(21), kInvalidU32, 1, NodeKind::Instance, kFlagVisible | kFlagEnabled, 0u, kIdentityPackedFrame};
+        SceneNode cln{mkGuid(22), kInvalidU32, 2, NodeKind::Cloner, kFlagVisible | kFlagEnabled, 0u, mkTrans(50, 0, 0)};
+        SceneNode cube{mkGuid(23), 0u, 3, NodeKind::Other, kFlagVisible | kFlagEnabled, 0u, mkTrans(5, 0, 0)};
+        std::array<SceneNode, 4> nodes{grpA, instA, cln, cube};
+        std::array<ObjectRef, 1> refs{ObjectRef{1u, RefKind::Instance, mkGuid(20)}};
+        CopyPlan cycPlan{};
+        const std::array<u32, 1> reqInst{1u};
+        CHECK(planCopyDrop(nodes, refs, reqInst, 0u, 0, {}, cycPlan) == Status::CycleDetected,
+              "U4j planCopyDrop rejects dropping Instance inside its own external source");
+
+        // Dropping Cube (under GroupA x=10, local x=5 -> world x=15) into Cloner (x=50): Cloner cuts inheritance -> destLocal.x == 15!
+        CopyPlan clnPlan{};
+        const std::array<u32, 1> reqCube{3u};
+        CHECK(planCopyDrop(nodes, refs, reqCube, 2u, 0, {}, clnPlan) == Status::Ok &&
+              clnPlan.members.size() == 1u && clnPlan.members[0].overrideLocal &&
+              std::abs(clnPlan.members[0].destLocal[9] - 15.0) < 1e-9,
+              "U4j planCopyDrop into Cloner cuts Cloner parent transform and preserves world pose (x=15)");
+    }
+
+    // 4. planPaste: MissingExternalRef -> NOT_FOUND (Instance/Target/active-Cloner), dormant Cloner allowed,
+    //    Unite auto-paste + singular fallback + cycle fallback.
+    {
+        SceneNode unite{mkGuid(30), kInvalidU32, 0, NodeKind::Unite, kFlagVisible | kFlagEnabled, 0u, mkTrans(100, 0, 0)};
+        SceneNode extTarget{mkGuid(31), kInvalidU32, 1, NodeKind::Other, kFlagVisible | kFlagEnabled, 0u, kIdentityPackedFrame};
+        std::array<SceneNode, 2> dest{unite, extTarget};
+        std::array<u32, 1> selUnite{0u};
+
+        // Empty clipboard -> NoOp but still reports unitePasteParent=0!
+        CopyPlan emptyP{};
+        CHECK(planPaste(dest, {}, selUnite, {}, {}, {}, nullptr, emptyP) == Status::NoOp &&
+              emptyP.unitePasteParent == 0u,
+              "U4j planPaste empty clipboard returns NoOp with resolved unitePasteParent");
+
+        // Missing external Instance -> MissingExternalRef (NOT_FOUND)
+        SceneNode clipInst{mkGuid(40), kInvalidU32, 0, NodeKind::Instance, kFlagVisible | kFlagEnabled, 0u, mkTrans(125, 0, 0)};
+        std::array<SceneNode, 1> clip1{clipInst};
+        std::array<ObjectRef, 1> missRef{ObjectRef{0u, RefKind::Instance, mkGuid(999)}};
+        CopyPlan missPlan{};
+        CHECK(planPaste(dest, {}, selUnite, clip1, missRef, {}, nullptr, missPlan) == Status::MissingExternalRef &&
+              std::string_view(statusCode(Status::MissingExternalRef)) == "NOT_FOUND",
+              "U4j planPaste rejects missing external Instance with NOT_FOUND");
+
+        // Dormant Cloner pointing to missing GUID is allowed!
+        SceneNode clipCln{mkGuid(41), kInvalidU32, 0, NodeKind::Cloner, kFlagVisible | kFlagEnabled, 0u, mkTrans(125, 0, 0)};
+        std::array<SceneNode, 1> clipDormant{clipCln};
+        std::array<ObjectRef, 1> dormantRef{ObjectRef{0u, RefKind::ClonerDormant, mkGuid(999)}};
+        const PackedFrame uniteWorld = mkTrans(100, 0, 0);
+        CopyPlan dormantPlan{};
+        CHECK(planPaste(dest, {}, selUnite, clipDormant, dormantRef, {}, &uniteWorld, dormantPlan) == Status::Ok &&
+              dormantPlan.unitePasteParent == 0u && dormantPlan.members.size() == 1u &&
+              dormantPlan.members[0].overrideLocal &&
+              std::abs(dormantPlan.members[0].destLocal[9] - 25.0) < 1e-9,
+              "U4j planPaste allows dormant Cloner and localizes into Unite parent (125 - 100 = 25)");
+
+        // Singular Unite world matrix falls back to document root cleanly without NaN!
+        const PackedFrame singular{0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0};
+        CopyPlan fallbackPlan{};
+        CHECK(planPaste(dest, {}, selUnite, clipDormant, dormantRef, {}, &singular, fallbackPlan) == Status::Ok &&
+              fallbackPlan.unitePasteParent == kInvalidU32 && fallbackPlan.uniteParentFellBack &&
+              !fallbackPlan.members[0].destParent.isValid(),
+              "U4j planPaste singular Unite world falls back cleanly to document root");
+    }
+
+    // 5. Desktop CommandBus / SceneClipboard end-to-end: non-destructive empty edit.copy & edit.paste,
+    //    {objects, roots} + {objects:[...]} reply shapes, NOT_FOUND on missing external ref, Undo/Redo.
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.ensureDefaultMaterial();
+        SceneClipboard clip;
+        CommandBus bus;
+        registerCoreSceneCommands(bus, sc, &clip);
+        registerCanonicalFrameAiCommands(bus, sc, &meshes);
+
+        // Empty copy is a non-destructive no-op returning {objects:0, roots:0}
+        const auto emptyCopy = bus.dispatch("edit.copy");
+        CHECK(emptyCopy.ok && emptyCopy.value &&
+              emptyCopy.value->root.findKey("objects") && emptyCopy.value->root.getNumber("objects", -1) == 0.0 &&
+              emptyCopy.value->root.findKey("roots") && emptyCopy.value->root.getNumber("roots", -1) == 0.0,
+              "U4j empty edit.copy succeeds as non-destructive no-op with {objects:0, roots:0}");
+
+        // Empty paste is a non-destructive no-op returning {objects:[]} without mutating selection/Undo
+        const auto c1 = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("Box1")}});
+        CHECK(c1.ok && sc.isAlive(c1.affectedEntity), "U4j create Box1");
+        sc.selectSingle(c1.affectedEntity);
+        auto emptyPaste = bus.dispatch("edit.paste", {}, 0u, CommandBus::Reply::Api);
+        if (emptyPaste.value) emptyPaste.value->freeze();
+        CHECK(emptyPaste.ok && emptyPaste.value && emptyPaste.value->root.findKey("objects") &&
+              emptyPaste.value->root.findKey("objects")->arrayVal.empty() &&
+              sc.count() == 1u && sc.selectedCount() == 1u && sc.selectionOrder()[0] == c1.affectedEntity,
+              "U4j empty edit.paste returns {objects:[]} and preserves existing selection");
+
+        // Copy Box1 -> clear selection -> empty copy MUST preserve Box1 in clipboard!
+        const auto cp1 = bus.dispatch("edit.copy");
+        CHECK(cp1.ok && cp1.value && cp1.value->root.getNumber("objects", -1) == 1.0 &&
+              cp1.value->root.getNumber("roots", -1) == 1.0,
+              "U4j edit.copy reports {objects:1, roots:1}");
+        sc.clearSelection();
+        const auto cpEmpty2 = bus.dispatch("edit.copy");
+        CHECK(cpEmpty2.ok && cpEmpty2.value && cpEmpty2.value->root.getNumber("objects", -1) == 0.0 && !clip.empty(),
+              "U4j empty edit.copy does NOT clobber prior clipboard");
+
+        // Paste Box1 returns {objects:[...]} and Undo/Redo restores cleanly
+        auto p1 = bus.dispatch("edit.paste", {}, 0u, CommandBus::Reply::Api);
+        if (p1.value) p1.value->freeze();
+        CHECK(p1.ok && p1.value && p1.value->root.findKey("objects") &&
+              p1.value->root.findKey("objects")->arrayVal.size() == 1u && sc.count() == 2u,
+              "U4j edit.paste installs preserved clipboard and projects {objects:[...]}");
+        CHECK(sc.undo() && sc.count() == 1u && sc.redo() && sc.count() == 2u,
+              "U4j edit.paste Undo/Redo restores exact count");
+
+        // Copy Instance pointing to Box1 -> delete Box1 -> edit.paste rejects with NOT_FOUND
+        const auto inst = bus.dispatch("scene.create", {{"type", std::string("instance")},
+            {"params", std::string("{\"object\":\"") + sc.guids()[sc.toDense(c1.affectedEntity)].toHex() + "\"}"}});
+        CHECK(inst.ok && sc.isAlive(inst.affectedEntity), "U4j create Instance");
+        sc.selectSingle(inst.affectedEntity);
+        CHECK(bus.dispatch("edit.copy").ok, "U4j copy Instance");
+        CHECK(sc.deleteEntitiesWithUndo(std::array<EntityId, 1>{c1.affectedEntity}), "U4j delete Instance source");
+        const auto badPaste = bus.dispatch("edit.paste", {}, 0u, CommandBus::Reply::Api);
+        CHECK(!badPaste.ok && badPaste.code && std::string_view(badPaste.code) == "NOT_FOUND",
+              "U4j edit.paste rejects missing external Instance with NOT_FOUND");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
     testU4iCreationAndParams();
+    testU4jCopyPasteDuplicate();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

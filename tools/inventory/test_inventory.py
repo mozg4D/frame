@@ -9,7 +9,7 @@ from unittest.mock import patch
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
 from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
+                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -768,18 +768,17 @@ class InventoryTests(unittest.TestCase):
               'frame::InstanceParams::applySource', 'frame::editor::registerCanonicalFrameAiCommands',
               'frame::editor::author::mergeAuthorEnvelopes', 'frame::AuthorTransfer::prepare',
               'frame::editor::author::AuthorClosure::follow', 'frame::editor::author::AuthorClosure::include',
-              'frame::editor::duplicateRows', 'frame::SceneStore::duplicateEntities',
               'frame::editor::planDrop', 'frame::SceneStore::reparentOrReorderRootsWithUndo'}
         objects = {'command_service.cpp', 'documentation.cpp', 'author_contract.cpp', 'ungroup.cpp', 'file_instance.cpp',
                    'scene_instances.cpp', 'scene_hierarchy.cpp', 'parent_edit.cpp'}
-        abi = {'frame_wasm_history_cut_v2', 'frame_wasm_doc_status_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1', 'frame_wasm_copy_rows_v1',
-               'frame_wasm_move_rows_v1', 'frame_wasm_duplicate_rows_v1'}
+        abi = {'frame_wasm_history_cut_v2', 'frame_wasm_doc_status_v1', 'frame_wasm_doc_v1', 'frame_wasm_write_instance_v1', 'frame_wasm_instance_local_v1', 'frame_wasm_instance_source_v1', 'frame_wasm_author_transform_v1',
+               'frame_wasm_move_rows_v1'}
         web = {'frame::Mat4d::tryInverseAffine', 'frame::doc::references'}
         for missing in web:
             with self.assertRaises(ValueError):
                 require_transfer_links(pc, web - {missing}, objects, abi, abi, abi)
         proof = require_transfer_links(pc, web, objects, abi, abi, abi)
-        self.assertEqual(set(proof), {'authorClosure', 'authorMerge', 'browserCopy', 'browserDrop', 'duplicateRows',
+        self.assertEqual(set(proof), {'authorClosure', 'authorMerge', 'browserDrop',
                                       'historyCut', 'docSearch', 'docEdit', 'docRefs', 'docStatus', 'docAppend',
                                       'scopedRefs', 'instanceSource', 'instanceLocal', 'instanceBinding'})
         for missing in objects:
@@ -915,6 +914,28 @@ class InventoryTests(unittest.TestCase):
                 require_creation_links(pc - {missing}, pc, objs, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):
             require_creation_links(pc, pc, {'scene_creation.cpp'}, set(abis), abis, set(abis))
+
+    def test_u4j_copy_link_proof(self):
+        pc = {'frame::editor::copy::planClipboardCapture',
+              'frame::editor::copy::planDuplicate',
+              'frame::editor::copy::planCopyDrop',
+              'frame::editor::copy::planPaste'}
+        objs = {'copy_edit.cpp', 'scene_store.cpp', 'scene_hierarchy.cpp'}
+        abis = ['frame_wasm_clipboard_capture_v1',
+                'frame_wasm_copy_plan_v1',
+                'frame_wasm_paste_plan_v1']
+        proof = require_copy_links(pc, pc, objs, set(abis), abis, set(abis))
+        self.assertEqual(proof['wasmExports'], abis)
+        self.assertTrue(proof['wasmCaptureStandalone'])
+        self.assertTrue(proof['wasmPasteStandalone'])
+        for missing in abis:
+            with self.assertRaises(ValueError):
+                require_copy_links(pc, pc, objs, set(abis), abis, set(abis) - {missing})
+        for missing in pc:
+            with self.assertRaises(ValueError):
+                require_copy_links(pc - {missing}, pc, objs, set(abis), abis, set(abis))
+        with self.assertRaises(ValueError):
+            require_copy_links(pc, pc, {'scene_store.cpp'}, set(abis), abis, set(abis))
 
 
 if __name__ == '__main__':

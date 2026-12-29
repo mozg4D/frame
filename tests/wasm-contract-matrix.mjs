@@ -1374,25 +1374,74 @@ export async function wasmContractMatrix() {
     assert.equal(move(['outer'],other,'after'),null);
     assert.equal(move(['missing'],first,'child'),null);
     assert.equal(move(['leaf'],first,'unknown'),null);
-    const poses=rows.map(({id:hash,parent})=>({hash,parent}));
-    const copy=(ids,anchor,mode)=>core.moveRows(poses,ids,anchor,mode,lookup,true);
-    const duplicate=ids=>core.moveRows(poses,ids,null,null,lookup,'duplicate');
-    assert.deepEqual(duplicate(['leaf','outer','first','first']),{
-      cut:0,roots:['outer','first'],objects:poses
-    });
-    assert.deepEqual(duplicate(['other','leaf']),{cut:0,roots:['other','leaf'],objects:[poses[0],poses[3]]});
-    assert.equal(duplicate(['missing']),null);
-    assert.equal(duplicate([]),null);
-    assert.equal(core.moveRows(poses.map(p=>({...p,parent:p.hash})),['first'],null,null,lookup,'duplicate'),null);
-    for(const [mode,cut,parent] of [['before',1,null],['child',2,'first'],['after',2,null]]){
-      assert.deepEqual(copy(['leaf','outer','outer'],poses[1],mode),{
-        cut,roots:[{node:poses[2],parent}],primary:poses[2],moving:[poses[0],poses[2],poses[3]]
-      });
+    const mkHash = n => n.toString(16).padStart(32, '0');
+    const hLeaf = mkHash(1), hFirst = mkHash(2), hOuter = mkHash(3), hOther = mkHash(4);
+    const poses = [
+      { hash: hLeaf, parent: hOuter, flags: 3 },
+      { hash: hFirst, parent: null, flags: 3 },
+      { hash: hOuter, parent: null, flags: 3 },
+      { hash: hOther, parent: hOuter, flags: 3 },
+    ];
+    // U4j: clipboardCapture, planCopy (duplicate & drop), planPaste
+    const emptyCap = core.clipboardCapture(poses, []);
+    assert.equal(emptyCap.status, 1);
+    const cap = core.clipboardCapture(poses, [hLeaf, hOuter]);
+    assert.equal(cap.status, 0);
+    assert.deepEqual(cap.roots, [2]);
+    assert.deepEqual(cap.authoredOrder, [0, 2, 3]);
+    assert.equal(cap.installOrder[0], 2);
+    assert.equal(cap.isRootMask[0], 1);
+
+    const dup1 = core.planCopy('duplicate', poses, [hLeaf, hOuter, hFirst, hFirst]);
+    assert.equal(dup1.status, 0);
+    assert.equal(dup1.cut, 0);
+    assert.deepEqual(dup1.selectedMemberIdx.map(mi => poses[dup1.members[mi].sourceSlot].hash), [hOuter, hFirst]);
+    assert.deepEqual(dup1.authoredMembers.map(mi => poses[dup1.members[mi].sourceSlot].hash), [hLeaf, hFirst, hOuter, hOther]);
+    const dup2 = core.planCopy('duplicate', poses, [hOther, hLeaf]);
+    assert.equal(dup2.status, 0);
+    assert.deepEqual(dup2.selectedMemberIdx.map(mi => poses[dup2.members[mi].sourceSlot].hash), [hOther, hLeaf]);
+    assert.deepEqual(dup2.authoredMembers.map(mi => poses[dup2.members[mi].sourceSlot].hash), [hLeaf, hOther]);
+    assert.equal(core.planCopy('duplicate', poses, [mkHash(99)]).status, 2);
+    assert.equal(core.planCopy('duplicate', poses, []).status, 2);
+    assert.equal(core.planCopy('duplicate', poses.map(p => ({ ...p, parent: p.hash })), [hFirst]).status, 2);
+
+    for (const [mode, cut, parent] of [['before', 1, null], ['child', 2, hFirst], ['after', 2, null]]) {
+      const dr = core.planCopy('drop', poses, [hLeaf, hOuter, hOuter], { target: hFirst, mode });
+      assert.equal(dr.status, 0);
+      assert.equal(dr.cut, cut);
+      assert.equal(dr.selectedMemberIdx.length, 1);
+      assert.equal(dr.members[dr.selectedMemberIdx[0]].sourceSlot, 2);
+      assert.equal(dr.members[dr.selectedMemberIdx[0]].destParent, parent);
+      assert.deepEqual(dr.authoredMembers.map(mi => dr.members[mi].sourceSlot), [0, 2, 3]);
     }
-    assert.equal(copy(['outer','first'],null,'end').cut,0);
-    assert.equal(copy(['outer','first'],null,'end').primary,poses[1]);
-    assert.equal(copy(['outer'],poses[0],'child'),null);
-    assert.equal(copy(['outer','stale'],poses[1],'before'),null);
+    const dropEnd = core.planCopy('drop', poses, [hOuter, hFirst], { target: null, mode: 'end' });
+    assert.equal(dropEnd.status, 0);
+    assert.equal(dropEnd.cut, 0);
+    assert.equal(dropEnd.members[dropEnd.primaryMemberIdx].sourceSlot, 1);
+    assert.equal(core.planCopy('drop', poses, [hOuter], { target: hLeaf, mode: 'child' }).status, 3);
+    assert.equal(core.planCopy('drop', poses, [hOuter, mkHash(99)], { target: hFirst, mode: 'before' }).status, 2);
+
+    // U4j cycle rejection on BrowserDrop & Unite paste + NOT_FOUND on missing external Instance
+    const hUnite = mkHash(50), hInst = mkHash(51), hMiss = mkHash(52);
+    const destWithUnite = [
+      { hash: hUnite, parent: null, flags: 3, spline: { type: 'unite', params: {} }, matrix: [1,0,0,0,1,0,0,0,1,100,0,0] },
+      { hash: hFirst, parent: null, flags: 3, matrix: [1,0,0,0,1,0,0,0,1,0,0,0] },
+    ];
+    const clipMissInst = [{ hash: hInst, parent: null, flags: 3, spline: { type: 'instance', params: { object: hMiss } }, matrix: [1,0,0,0,1,0,0,0,1,125,0,0] }];
+    assert.equal(core.planPaste(destWithUnite, [hUnite], []).status, 1);
+    assert.equal(core.planPaste(destWithUnite, [hUnite], []).unitePasteParent, 0);
+    assert.equal(core.planPaste(destWithUnite, [hUnite], clipMissInst).status, 5);
+    const clipCube = [{ hash: hInst, parent: null, flags: 3, matrix: [1,0,0,0,1,0,0,0,1,125,0,0] }];
+    const pUnite = core.planPaste(destWithUnite, [hUnite], clipCube, { uniteParentWorldMm: [1,0,0,0,1,0,0,0,1,100,0,0] });
+    assert.equal(pUnite.status, 0);
+    assert.equal(pUnite.unitePasteParent, 0);
+    assert.equal(pUnite.members[0].destParent, hUnite);
+    assert.equal(pUnite.members[0].overrideLocal, true);
+    assert.ok(Math.abs(pUnite.members[0].destLocal[9] - 25) < 1e-9);
+    const pSing = core.planPaste(destWithUnite, [hUnite], clipCube, { uniteParentWorldMm: [0,0,0,0,0,0,0,0,0,10,0,0] });
+    assert.equal(pSing.status, 0);
+    assert.equal(pSing.uniteParentFellBack, true);
+    assert.equal(pSing.members[0].destParent, null);
     assert.deepEqual(core.orderSelection(rows,[other,first,other,leaf],lookup),{objects:[leaf,first,other],primary:other});
     assert.deepEqual(core.orderSelection(rows,[],lookup),{objects:[],primary:null});
     assert.deepEqual(core.orderSelection(rows,[first],lookup),{objects:[first],primary:first});
@@ -1459,8 +1508,11 @@ export async function wasmContractMatrix() {
       assert.equal(restoreOrder(p,n,c),0);
     for(const [ptr,n] of [[0,1],[end-12,0],[end-13,1],[end-8,1],[end-12,0xffffffff]]){
       assert.equal(drop(ptr,n,0,0),0);
-      assert.equal(api.exports.frame_wasm_copy_rows_v1(ptr,n,0,0)>>>0,none);
-      assert.equal(api.exports.frame_wasm_duplicate_rows_v1(ptr,n),0);
+    }
+    for(const fn of [api.exports.frame_wasm_clipboard_capture_v1, api.exports.frame_wasm_copy_plan_v1, api.exports.frame_wasm_paste_plan_v1]){
+      assert.equal(fn(0, 16) >>> 0, 0);
+      assert.equal(fn(end - 8, 16) >>> 0, 0);
+      assert.equal(fn(end - 16, 4) >>> 0, 0);
     }
     const place=api.exports.frame_wasm_position_v1,replay=api.exports.frame_wasm_replay_position_v1;
     const mixed=[1e200,0,0,0,0,1,0,0,0,0,-1e-200,0,0,0,0,1];

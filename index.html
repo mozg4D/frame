@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-Sd4HluFwd2eBD35FjkEfU2w8+Way7Xk+fwhsebBDdZk=">
-<meta name="frame-version" content="2026 29 dec 23:45">
+<meta name="frame-wasm" content="sha256-XcBDVxtlUTajIzRUzK7zvpRUcFvYqUCH353MxttF2s8=">
+<meta name="frame-version" content="2026 30 dec 00:50">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -41331,12 +41331,11 @@ const {FrameWasmCore,measureClearance}=(()=>{
       if(write&2)patch.file=file??'';
       return patch;
     },
-    moveRows(list,ids,target,mode,lookup,copy=false){
+    moveRows(list,ids,target,mode,lookup){
       requireReady();
       const count=list.length,bytes=count*12,none=0xffffffff;
-      const duplicate=copy==='duplicate',key=copy?'hash':'id';
       const zone=target?({before:-1,child:0,after:1})[mode]:2;
-      const at=target?lookup(target[key],'slot'):none;
+      const at=target?lookup(target.id,'slot'):none;
       if(!count||!Number.isInteger(zone)||at==null||target&&list[at]!==target)return null;
       if(bytes>0xffffffff)throw RangeError('Browser rows exceed WASM memory');
       const ptr=ex.frame_wasm_alloc(bytes)>>>0;
@@ -41357,27 +41356,216 @@ const {FrameWasmCore,measureClearance}=(()=>{
           if(!data[i*3+1])data[i*3+1]=first?4:1;
           first=false;
         }
-        const cut=duplicate?(ex.frame_wasm_duplicate_rows_v1(ptr,count)?0:none):
-          copy?ex.frame_wasm_copy_rows_v1(ptr,count,at,zone)>>>0:null;
-        if(copy?cut===none:!ex.frame_wasm_move_rows_v1(ptr,count,at,zone))return null;
-        const order=copy?null:new Array(count),roots=[],moving=[];
+        if(!ex.frame_wasm_move_rows_v1(ptr,count,at,zone))return null;
+        const order=new Array(count),roots=[],moving=[];
         let primary;
         for(let i=0;i<count;i++){
-          if(order)order[i]=list[data[i*3+2]];
+          order[i]=list[data[i*3+2]];
           const role=data[i*3+1];
           if(role>=2)moving.push(list[i]);
           if(role===4)primary=list[i];
-          if(!duplicate&&(role===2||role===4))roots.push({node:list[i],parent:list[data[i*3]]?.[key]??null});
+          if(role===2||role===4)roots.push({node:list[i],parent:list[data[i*3]]?.id??null});
         }
-        if(duplicate){
-          // Source rows remain in document order. Selection follows the request.
-          for(const id of ids){
-            const p=lookup(id,'slot')*3+1;
-            if(data[p]===2){roots.push(id);data[p]=4;}
+        return {order,roots,primary,moving};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    clipboardCapture(objects,selectedHashes){
+      requireReady();
+      const list=objects||[],sel=Array.from(selectedHashes||[]),n=list.length,s=sel.length,none=0xffffffff;
+      const bytes=16+n*8+s*4;
+      if(bytes>0xffffffff)throw RangeError('Clipboard capture exceeds WASM memory');
+      const index=new Map();
+      for(let i=0;i<n;i++)index.set(list[i].hash,i);
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,0x50435043,true);dv.setUint32(4,0,true);dv.setUint32(8,n>>>0,true);dv.setUint32(12,s>>>0,true);
+      let off=16;
+      for(let i=0;i<n;i++){
+        const p=list[i].parent;
+        dv.setUint32(off,(p!=null&&index.has(p)?index.get(p):none)>>>0,true);
+        dv.setInt32(off+4,i|0,true);
+        off+=8;
+      }
+      for(let i=0;i<s;i++){
+        const slot=index.get(sel[i]);
+        if(slot==null)return {status:2,roots:[],authoredOrder:[],installOrder:[],flatRank:[],isRootMask:[]};
+        dv.setUint32(off,slot>>>0,true);
+        off+=4;
+      }
+      const p=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_clipboard_capture_v1(p,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        if(raw.byteLength<16||rd.getUint32(0,true)!==0x4F435043)throw Error('Malformed clipboard capture response');
+        const status=rd.getUint32(4,true),rc=rd.getUint32(8,true),mc=rd.getUint32(12,true);
+        if(raw.byteLength!==16+rc*4+mc*13)throw Error('Malformed clipboard capture response');
+        let ro=16;
+        const roots=new Array(rc),authoredOrder=new Array(mc),installOrder=new Array(mc),flatRank=new Array(mc),isRootMask=new Array(mc);
+        for(let i=0;i<rc;i++){roots[i]=rd.getUint32(ro,true);ro+=4;}
+        for(let i=0;i<mc;i++){authoredOrder[i]=rd.getUint32(ro,true);ro+=4;}
+        for(let i=0;i<mc;i++){installOrder[i]=rd.getUint32(ro,true);ro+=4;}
+        for(let i=0;i<mc;i++){flatRank[i]=rd.getUint32(ro,true);ro+=4;}
+        for(let i=0;i<mc;i++)isRootMask[i]=raw[ro++];
+        return {status,roots,authoredOrder,installOrder,flatRank,isRootMask};
+      }finally{ex.frame_wasm_free(p);}
+    },
+    planCopy(mode,objects,requestedHashes,destination=null,opts=null){
+      requireReady();
+      const none=0xffffffff,list=objects||[],reqs=Array.from(requestedHashes||[]),n=list.length;
+      const modeNum=mode==='drop'?1:0;
+      const index=new Map();
+      for(let i=0;i<n;i++)index.set(list[i].hash,i);
+      let targetSlot=none,zone=0;
+      if(modeNum===1){
+        const target=destination?.target;
+        zone=target==null?2:({before:-1,child:0,after:1})[destination?.mode];
+        if(!Number.isInteger(zone))return {status:3,members:[],authoredMembers:[],selectedMemberIdx:[],resolvedRefs:[],cut:0,unitePasteParent:none,uniteParentFellBack:false,primaryMemberIdx:none};
+        if(target!=null){
+          const slot=index.get(target);
+          if(slot==null)return {status:3,members:[],authoredMembers:[],selectedMemberIdx:[],resolvedRefs:[],cut:0,unitePasteParent:none,uniteParentFellBack:false,primaryMemberIdx:none};
+          targetSlot=slot;
+        }
+      }
+      const reqSlots=new Array(reqs.length);
+      for(let i=0;i<reqs.length;i++){
+        const slot=index.get(reqs[i]);
+        if(slot==null)return {status:2,members:[],authoredMembers:[],selectedMemberIdx:[],resolvedRefs:[],cut:0,unitePasteParent:none,uniteParentFellBack:false,primaryMemberIdx:none};
+        reqSlots[i]=slot;
+      }
+      const isHex=s=>typeof s==='string'&&s.length===32&&/^[0-9a-f]{32}$/i.test(s);
+      const wrHex=(u8,o,s)=>{if(!isHex(s)){u8.fill(0,o,o+16);return;}for(let k=0;k<16;k++)u8[o+k]=parseInt(s.slice(k*2,k*2+2),16);};
+      const rdHex=(u8,o)=>{let z=0;for(let k=0;k<16;k++)z|=u8[o+k];if(!z)return null;let s='';for(let k=0;k<16;k++)s+=u8[o+k].toString(16).padStart(2,'0');return s;};
+      const kindOf=o=>{const t=o?.spline?.type||o?.type;return t==='render'?1:t==='cloner'?2:t==='unite'?3:t==='target'?4:t==='instance'?5:0;};
+      const refs=[];
+      for(let i=0;i<n;i++){
+        const o=list[i],t=o?.spline?.type,ref=o?.spline?.params?.object;
+        if(isHex(ref)){
+          if(t==='instance')refs.push([i,0,ref]);
+          else if(t==='target')refs.push([i,1,ref]);
+          else if(t==='cloner')refs.push([i,o.spline.params?.type==='object'?2:3,ref]);
+        }
+        for(const tag of o?.authoring?.tags||[])if(tag?.kind==='physics'&&Array.isArray(tag.colliders))for(const c of tag.colliders)if(isHex(c))refs.push([i,4,c]);
+      }
+      const fresh=opts?.freshGuids||[];
+      const bytes=32+n*128+refs.length*24+fresh.length*16+reqSlots.length*4;
+      if(bytes>0xffffffff)throw RangeError('Copy plan exceeds WASM memory');
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      const id12=[1,0,0,0,1,0,0,0,1,0,0,0],resolveWorld=opts?.resolveWorld;
+      dv.setUint32(0,0x4C505043,true);dv.setUint32(4,modeNum,true);dv.setUint32(8,n>>>0,true);dv.setUint32(12,refs.length>>>0,true);
+      dv.setUint32(16,reqSlots.length>>>0,true);dv.setUint32(20,targetSlot>>>0,true);dv.setInt32(24,zone|0,true);dv.setUint32(28,fresh.length>>>0,true);
+      let off=32;
+      for(let i=0;i<n;i++){
+        const o=list[i],rw=resolveWorld?resolveWorld(o,i):null;
+        wrHex(buf,off,o.hash);
+        const p=o.parent!=null&&index.has(o.parent)?index.get(o.parent):none;
+        dv.setUint32(off+16,p>>>0,true);dv.setInt32(off+20,i|0,true);
+        buf[off+24]=kindOf(o);buf[off+25]=(o.flags??3)&7;buf[off+26]=rw?.resolvedWorld?1:0;
+        const m=(rw?.local&&rw.local.length===12)?rw.local:(o.matrix&&o.matrix.length===12?o.matrix:id12);
+        for(let k=0;k<12;k++)dv.setFloat64(off+32+k*8,m[k],true);
+        off+=128;
+      }
+      for(const [slot,rk,tgt] of refs){dv.setUint32(off,slot>>>0,true);dv.setUint32(off+4,rk>>>0,true);wrHex(buf,off+8,tgt);off+=24;}
+      for(const g of fresh){wrHex(buf,off,g);off+=16;}
+      for(const s of reqSlots){dv.setUint32(off,s>>>0,true);off+=4;}
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_copy_plan_v1(ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        if(raw.byteLength<40||rd.getUint32(0,true)!==0x4F505043)throw Error('Malformed copy plan response');
+        const status=rd.getUint32(4,true),cut=rd.getUint32(8,true),unitePasteParent=rd.getUint32(12,true),
+          pFlags=rd.getUint32(16,true),mc=rd.getUint32(20,true),rc=rd.getUint32(24,true),sc=rd.getUint32(28,true),primaryMemberIdx=rd.getUint32(32,true);
+        if(raw.byteLength!==40+mc*164+sc*4+rc*24)throw Error('Malformed copy plan response');
+        let ro=40;
+        const members=new Array(mc);
+        for(let i=0;i<mc;i++){
+          const sourceSlot=rd.getUint32(ro,true),authoredRank=rd.getUint32(ro+4,true),rootOrdinal=rd.getUint32(ro+8,true),
+            destFlags=raw[ro+12],overrideLocal=raw[ro+13]!==0,
+            sourceGuid=rdHex(raw,ro+16),destGuid=rdHex(raw,ro+32),destParent=rdHex(raw,ro+48),destLocal=new Float64Array(12);
+          for(let k=0;k<12;k++)destLocal[k]=rd.getFloat64(ro+64+k*8,true);
+          members[i]={sourceSlot,authoredRank,rootOrdinal,destFlags,overrideLocal,sourceGuid,destGuid,destParent,destLocal};
+          ro+=160;
+        }
+        const authoredMembers=new Array(mc),selectedMemberIdx=new Array(sc),resolvedRefs=new Array(rc);
+        for(let i=0;i<mc;i++){authoredMembers[i]=rd.getUint32(ro,true);ro+=4;}
+        for(let i=0;i<sc;i++){selectedMemberIdx[i]=rd.getUint32(ro,true);ro+=4;}
+        for(let i=0;i<rc;i++){resolvedRefs[i]={refIndex:rd.getUint32(ro,true),resolution:rd.getUint32(ro+4,true),destTarget:rdHex(raw,ro+8)};ro+=24;}
+        return {status,cut,unitePasteParent,uniteParentFellBack:(pFlags&1)!==0,members,authoredMembers,selectedMemberIdx,primaryMemberIdx,resolvedRefs};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    planPaste(destObjects,destSelectedHashes,clipObjects,opts=null){
+      requireReady();
+      const none=0xffffffff,dList=destObjects||[],cList=clipObjects||[],dn=dList.length,cn=cList.length;
+      const dIndex=new Map(),cIndex=new Map();
+      for(let i=0;i<dn;i++)dIndex.set(dList[i].hash,i);
+      for(let i=0;i<cn;i++)cIndex.set(cList[i].hash,i);
+      const dSel=[];
+      for(const h of destSelectedHashes||[]){const slot=dIndex.get(h);if(slot!=null)dSel.push(slot);}
+      const isHex=s=>typeof s==='string'&&s.length===32&&/^[0-9a-f]{32}$/i.test(s);
+      const wrHex=(u8,o,s)=>{if(!isHex(s)){u8.fill(0,o,o+16);return;}for(let k=0;k<16;k++)u8[o+k]=parseInt(s.slice(k*2,k*2+2),16);};
+      const rdHex=(u8,o)=>{let z=0;for(let k=0;k<16;k++)z|=u8[o+k];if(!z)return null;let s='';for(let k=0;k<16;k++)s+=u8[o+k].toString(16).padStart(2,'0');return s;};
+      const kindOf=o=>{const t=o?.spline?.type||o?.type;return t==='render'?1:t==='cloner'?2:t==='unite'?3:t==='target'?4:t==='instance'?5:0;};
+      const collectRefs=list=>{
+        const out=[];
+        for(let i=0;i<list.length;i++){
+          const o=list[i],t=o?.spline?.type,ref=o?.spline?.params?.object;
+          if(isHex(ref)){
+            if(t==='instance')out.push([i,0,ref]);
+            else if(t==='target')out.push([i,1,ref]);
+            else if(t==='cloner')out.push([i,o.spline.params?.type==='object'?2:3,ref]);
           }
-          return {cut,roots,objects:moving};
+          for(const tag of o?.authoring?.tags||[])if(tag?.kind==='physics'&&Array.isArray(tag.colliders))for(const c of tag.colliders)if(isHex(c))out.push([i,4,c]);
         }
-        return copy?{cut,roots,primary,moving}:{order,roots,primary,moving};
+        return out;
+      };
+      const dRefs=collectRefs(dList),cRefs=collectRefs(cList),fresh=opts?.freshGuids||[];
+      const uWorld=opts?.uniteParentWorldMm&&opts.uniteParentWorldMm.length===12?opts.uniteParentWorldMm:null;
+      const bytes=32+(uWorld?96:0)+dn*128+dRefs.length*24+cn*128+cRefs.length*24+fresh.length*16+dSel.length*4;
+      if(bytes>0xffffffff)throw RangeError('Paste plan exceeds WASM memory');
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer),id12=[1,0,0,0,1,0,0,0,1,0,0,0];
+      dv.setUint32(0,0x53505043,true);dv.setUint32(4,uWorld?1:0,true);dv.setUint32(8,dn>>>0,true);dv.setUint32(12,dRefs.length>>>0,true);
+      dv.setUint32(16,dSel.length>>>0,true);dv.setUint32(20,cn>>>0,true);dv.setUint32(24,cRefs.length>>>0,true);dv.setUint32(28,fresh.length>>>0,true);
+      let off=32;
+      if(uWorld){for(let k=0;k<12;k++)dv.setFloat64(off+k*8,uWorld[k],true);off+=96;}
+      const writeNodes=(list,idxMap)=>{
+        for(let i=0;i<list.length;i++){
+          const o=list[i];
+          wrHex(buf,off,o.hash);
+          const p=o.parent!=null&&idxMap.has(o.parent)?idxMap.get(o.parent):none;
+          dv.setUint32(off+16,p>>>0,true);dv.setInt32(off+20,i|0,true);
+          buf[off+24]=kindOf(o);buf[off+25]=(o.flags??3)&7;buf[off+26]=0;
+          const m=o.matrix&&o.matrix.length===12?o.matrix:id12;
+          for(let k=0;k<12;k++)dv.setFloat64(off+32+k*8,m[k],true);
+          off+=128;
+        }
+      };
+      writeNodes(dList,dIndex);
+      for(const [slot,rk,tgt] of dRefs){dv.setUint32(off,slot>>>0,true);dv.setUint32(off+4,rk>>>0,true);wrHex(buf,off+8,tgt);off+=24;}
+      writeNodes(cList,cIndex);
+      for(const [slot,rk,tgt] of cRefs){dv.setUint32(off,slot>>>0,true);dv.setUint32(off+4,rk>>>0,true);wrHex(buf,off+8,tgt);off+=24;}
+      for(const g of fresh){wrHex(buf,off,g);off+=16;}
+      for(const s of dSel){dv.setUint32(off,s>>>0,true);off+=4;}
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_paste_plan_v1(ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        if(raw.byteLength<40||rd.getUint32(0,true)!==0x4F505043)throw Error('Malformed paste plan response');
+        const status=rd.getUint32(4,true),cut=rd.getUint32(8,true),unitePasteParent=rd.getUint32(12,true),
+          pFlags=rd.getUint32(16,true),mc=rd.getUint32(20,true),rc=rd.getUint32(24,true),sc=rd.getUint32(28,true),primaryMemberIdx=rd.getUint32(32,true);
+        if(raw.byteLength!==40+mc*164+sc*4+rc*24)throw Error('Malformed paste plan response');
+        let ro=40;
+        const members=new Array(mc);
+        for(let i=0;i<mc;i++){
+          const sourceSlot=rd.getUint32(ro,true),authoredRank=rd.getUint32(ro+4,true),rootOrdinal=rd.getUint32(ro+8,true),
+            destFlags=raw[ro+12],overrideLocal=raw[ro+13]!==0,
+            sourceGuid=rdHex(raw,ro+16),destGuid=rdHex(raw,ro+32),destParent=rdHex(raw,ro+48),destLocal=new Float64Array(12);
+          for(let k=0;k<12;k++)destLocal[k]=rd.getFloat64(ro+64+k*8,true);
+          members[i]={sourceSlot,authoredRank,rootOrdinal,destFlags,overrideLocal,sourceGuid,destGuid,destParent,destLocal};
+          ro+=160;
+        }
+        const authoredMembers=new Array(mc),selectedMemberIdx=new Array(sc),resolvedRefs=new Array(rc);
+        for(let i=0;i<mc;i++){authoredMembers[i]=rd.getUint32(ro,true);ro+=4;}
+        for(let i=0;i<sc;i++){selectedMemberIdx[i]=rd.getUint32(ro,true);ro+=4;}
+        for(let i=0;i<rc;i++){resolvedRefs[i]={refIndex:rd.getUint32(ro,true),resolution:rd.getUint32(ro+4,true),destTarget:rdHex(raw,ro+8)};ro+=24;}
+        return {status,cut,unitePasteParent,uniteParentFellBack:(pFlags&1)!==0,members,authoredMembers,selectedMemberIdx,primaryMemberIdx,resolvedRefs};
       }finally{ex.frame_wasm_free(ptr);}
     },
     editHierarchy(op,ids,lookup,children,readPose,parent=null,cloner=false){
@@ -59457,27 +59645,65 @@ fn occupied(p:vec2i,channel:u32)->bool{
       else await selectObjects(indices, {objectHashes: selection});
       draw();
     }
-    function planRowCopy(objects, sources, destination, external = false) {
-      const {target, mode} = destination || {}, index = new Map();
-      for (let i = 0; i < objects.length; ++i) index.set(objects[i].hash, i);
-      const anchor = target == null ? null : objects[index.get(target)];
-      if (target != null && !anchor) throw Error('Missing copy destination');
-      // An external clipboard parent does not belong to the copied branch.
-      const lookup = h => index.get(h) ?? (external ? 0xffffffff : null);
-      const plan = FrameWasmCore.moveRows(objects, sources, anchor, mode, lookup, destination ? true : 'duplicate');
-      if (!plan) throw Error('Invalid copy destination or hierarchy cycle');
-      if (!destination) return plan;
-      const changes = new Map();
-      frameReadHierarchy(() => {
-        for (const {node: {hash}, parent} of plan.roots) {
-          const source = frameNodeByHash(hash), into = parent == null ? null : frameNodeByHash(parent);
-          if (!source || (parent != null && !into)) throw Error('Missing copy owner');
-          const change = prepareParentChange(source, into);
-          if (!change) throw Error('Invalid copy parent frame');
-          if (change.changed) changes.set(hash, {parent, matrix: change.local});
+    function planRowCopy(objects, sources, destination, external = false, precomputed = null) {
+      let plan = precomputed, sourceObjects = objects;
+      if (!plan) {
+        if (external) {
+          if (sources) {
+            const cap = FrameWasmCore.clipboardCapture(objects, sources);
+            if (cap.status !== 0) throw Error('Invalid clipboard hierarchy or paste destination');
+            sourceObjects = cap.authoredOrder.map(i => objects[i]);
+          }
+          const dest = typeof poseObjects === 'function' ? poseObjects() : [];
+          const sel = typeof selectedRoots === 'function' ? selectedRoots() : (objectSelection || []);
+          let uniteWorld = null;
+          if (typeof objectWorld === 'function' && dest.some(o => o.spline?.type === 'unite')) {
+            const probe = FrameWasmCore.planPaste(dest, sel, []);
+            if (probe.unitePasteParent !== 0xffffffff && dest[probe.unitePasteParent]) {
+              uniteWorld = FM.pack(objectWorld(dest[probe.unitePasteParent].hash));
+            }
+          }
+          plan = FrameWasmCore.planPaste(dest, sel, sourceObjects, uniteWorld ? { uniteParentWorldMm: uniteWorld } : null);
+          if (plan.status === 5) throw Object.assign(Error('Clipboard references an object absent from this scene'), { code: 'NOT_FOUND' });
+          if (plan.status !== 0) throw Error('Invalid clipboard hierarchy or paste destination');
+        } else if (destination) {
+          const {target} = destination;
+          if (target != null && !objects.some(o => o.hash === target)) throw Error('Missing copy destination');
+          frameReadHierarchy(() => {
+            plan = FrameWasmCore.planCopy('drop', objects, sources, destination, {
+              resolveWorld(o) {
+                const n = frameNodeByHash(o.hash);
+                if (!n) return null;
+                const {basis, local} = hierarchyPose(n, false, false);
+                return { resolvedWorld: basis >= 2, local };
+              }
+            });
+          });
+          if (!plan || plan.status !== 0) {
+            throw Error(plan?.status === 4 ? 'Copy destination would create a dependency cycle' : 'Invalid copy destination or hierarchy cycle');
+          }
+        } else {
+          plan = FrameWasmCore.planCopy('duplicate', objects, sources, null);
+          if (!plan || plan.status !== 0) throw Error('Invalid copy destination or hierarchy cycle');
         }
-      });
-      return {changes, cut: plan.cut, roots: plan.roots.map(r => r.node.hash), objects: plan.moving};
+      }
+      const members = new Map(), changes = (destination || (external && plan.unitePasteParent !== 0xffffffff)) ? new Map() : null;
+      for (const m of plan.members) {
+        const src = sourceObjects[m.sourceSlot];
+        members.set(src.hash, m);
+        if (changes && m.rootOrdinal !== 0xffffffff) {
+          const ch = { parent: m.destParent || null };
+          if (m.overrideLocal) ch.matrix = m.destLocal.slice();
+          changes.set(src.hash, ch);
+        }
+      }
+      return {
+        changes,
+        members,
+        cut: plan.cut,
+        roots: plan.selectedMemberIdx.map(mi => sourceObjects[plan.members[mi].sourceSlot].hash),
+        objects: plan.authoredMembers.map(mi => sourceObjects[plan.members[mi].sourceSlot])
+      };
     }
     async function duplicateGizmoObjects(g){const finishAuthoring=FrameAuthorData.begin();try{
       await FramePlugins.flush({author:true});
@@ -59487,7 +59713,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }
       const existingMeshes = new Set(scene.meshes), gpu = renderer, currentObjects = poseObjects(),
         implicit = g.clipboard?.roots || (!g.copySources && selectedRoots()),
-        drop = planRowCopy(g.clipboard?.objects || currentObjects, g.copySources || implicit, g.destination, !!g.clipboard),
+        drop = planRowCopy(g.clipboard?.objects || currentObjects, g.copySources || implicit, g.destination, !!g.clipboard, g.pastePlan || null),
         // A Cloner breaks transform inheritance for an implicit drag selection.
         roots = implicit || drop.roots, sources = drop.objects,
         mapping = new Map(sources.map(o => [o.hash, FrameHash.newId()])), specs = [],
@@ -59539,6 +59765,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
             matrix: o.matrix?.slice(),
             pivot: o.pivot?.slice()
           };
+          const member = drop.members?.get(o.hash);
+          if (member && (o.flags !== undefined || o.spline?.type === 'render')) {
+            n.flags = ((o.flags ?? 0) & ~7) | (member.destFlags & 7);
+          }
           const change = drop.changes?.get(o.hash);
           if (change) Object.assign(n, change);
           if (n.authoring?.instanceCloud)
@@ -59547,10 +59777,18 @@ fn occupied(p:vec2i,channel:u32)->bool{
           if (n.authoring?.recordValues)
             for (const record of Object.values(n.authoring.recordValues))
             if (record.type === 4) record.value = record.value.map(h => mapping.get(h) || h);
+          const tagIds = (n.authoring?.library || n.authoring?.cellMasks || n.authoring?.patchUV)
+            ? new Map((o.tags || []).map((t, idx) => [t.uid, n.tags[idx]?.uid]).filter(([, v]) => v)) : null;
           if (n.authoring?.library) {
-            const tagIds = new Map((o.tags || []).map((t, i) => [t.uid, n.tags[i].uid]));
             for (const slot of n.authoring.library.slots)
               slot.uid = tagIds.get(slot.uid) || FrameHash.newId();
+          }
+          if (n.authoring?.cellMasks) {
+            for (const cm of n.authoring.cellMasks)
+              if (cm.tagUid) cm.tagUid = tagIds.get(cm.tagUid) || FrameHash.newId();
+          }
+          if (n.authoring?.patchUV?.uid) {
+            n.authoring.patchUV.uid = tagIds.get(n.authoring.patchUV.uid) || FrameHash.newId();
           }
           if (n.spline?.params.object && mapping.has(n.spline.params.object))
             n.spline.params.object = mapping.get(n.spline.params.object);
@@ -59587,8 +59825,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
           }
           specs.push(n);
         }
-        globalThis.frameWasm.transferCameras(specs, cameraConfig);
-        if(g.pasteParent)parentClipboardRoots(specs,g.pasteParent);
         if (scene !== g.space) throw new DOMException('Scene changed', 'AbortError');
         g.rollbackAuthor = FrameAuthorData.provisionalCopies(specs);
         for(const mesh of created)scene.meshes.push(mesh);
@@ -59661,7 +59897,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       put(K.all, T.ids, clip.objects.map(o => o.hash));
       if (authorData)
         put(K.parameters, T.value, { version: 1, frame: 0, total: 120, materials: [], authorData });
-      const materialIds = new Set(), tagIds = new Set(), roots = new Set(clip.roots);
+      const materialIds = new Set(), tagIds = new Set(), assets = new Set(), roots = new Set(clip.roots);
       for (const o of clip.objects) {
         for (const field of [
             'type', 'name', 'parent', 'flags', 'matrix', 'pivot', 'projection', 'light', 'spline',
@@ -59671,6 +59907,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
         if (!o.parent) records.delete(FrameHash.address(o.hash, 'parent'));
         if (o.matrix)
           put(FrameHash.address(o.hash, 'matrix'), T.float64, o.matrix.slice());
+        const envId = o.spline?.type === 'render' && o.spline.params?.['environment image'];
+        if (envId && (scene.records.has(FrameHash.address(envId, 'image')) || scene.records.has(FrameHash.address(envId, 'path'))))
+          assets.add(envId);
         for(const {key}of o.authoring?.pluginRecords||[])capture(scene.records.get(FrameHash.address(o.hash,key)));for(const slot of o.authoring?.library?.slots||[])materialIds.add(slot.materialUID);
         for(const tag of o.tags||[]){if(!derivedStockTags?.has(tag.uid))tagIds.add(tag.uid);if(tag.materialUID)materialIds.add(tag.materialUID);}
         if (o.type === 1 && !(derivedStockTags && o.authoring?.library) &&
@@ -59700,7 +59939,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
       }
       for(const uid of tagIds)for(const field of ['material','faces','uv'])capture(scene.records.get(FrameHash.address(uid,field)));
-      const assets = new Set();
       for (const uid of materialIds) {
         for (const field of ['name', 'parameters', 'maps'])
           capture(scene.records.get(FrameHash.address(uid, field)));
@@ -59885,8 +60123,12 @@ fn occupied(p:vec2i,channel:u32)->bool{
     function copySelection(){
       const task=clipboardSerial.then(async()=>{
         await FramePlugins.flush({author:true});await FrameMorph.flush();await selectionQueue;await editSerial;await FrameSpline.flush();frameSyncEngineVisibility();frameSyncMaterials();
-        const gpu = renderer, roots = selectedRoots(), rootSet = new Set(roots),
-          objects = roots.length ? structuredClone(planRowCopy(poseObjects(), roots).objects) : [],
+        const gpu = renderer, currentObjects = poseObjects(), selRoots = selectedRoots(),
+          cap = FrameWasmCore.clipboardCapture(currentObjects, selRoots);
+        if (cap.status === 1) return { objects: 0, roots: 0 }; // Non-destructive no-op: preserve prior clipboard!
+        if (cap.status !== 0) throw Error('Invalid clipboard selection');
+        const roots = cap.roots.map(i => currentObjects[i].hash), rootSet = new Set(roots),
+          objects = structuredClone(cap.authoredOrder.map(i => currentObjects[i])),
           resources = new Map(),
           next = { gpu, roots, objects, resources, token: crypto.randomUUID() };
         for(const o of objects)if(rootSet.has(o.hash)){o.matrix=FM.pack(objectWorld(o.hash));o.parent=null;}
@@ -59921,27 +60163,39 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }catch(error){if(scoped)await gpu.device.popErrorScope();disposeClipboard(next);throw error;}
       });clipboardSerial=task.then(()=>{},()=>{});return task;
     }
-    function unitePasteParent(){
-      const roots=selectedRoots().map(frameNodeByHash);
-      if(roots.length===1&&roots[0]?.type==='unite')return roots[0].nativeHash;
-      const parent=node(roots[0]?.parent);
-      if(parent&&roots.every(n=>n?.parent===parent.id)){
-        for(let n=parent;n;n=node(n.parent))if(n.type==='unite')return parent.nativeHash;
-      }
-      return null;
-    }
     function parentClipboardRoots(specs,parent){
       if(!parent||!frameNodeByHash(parent))return;
-      const inverse=frameNodeByHash(parent).type==='cloner'?FM.I():FM.inv(objectWorld(parent));
-      for(const spec of specs)if(!spec.parent){
-        spec.matrix=FM.pack(FM.mul(inverse,FM.unpack(spec.matrix)));spec.parent=parent;
+      const curObjects=poseObjects(),curRoots=selectedRoots(),
+        probe=FrameWasmCore.planPaste(curObjects,curRoots,[]),
+        liveParent=probe.unitePasteParent!==0xffffffff?curObjects[probe.unitePasteParent]?.hash:null;
+      if(!liveParent||liveParent!==parent)return;
+      const plan=FrameWasmCore.planPaste(curObjects,curRoots,specs,{uniteParentWorldMm:FM.pack(objectWorld(liveParent))});
+      if(plan.status!==0||plan.unitePasteParent===0xffffffff)return;
+      for(const m of plan.members){
+        if(m.rootOrdinal===0xffffffff)continue;
+        const spec=specs[m.sourceSlot];
+        spec.parent=m.destParent;
+        if(m.overrideLocal)spec.matrix=m.destLocal.slice();
       }
     }
     function pasteSelection() {
       const task = objectActionQueue.then(async() => {
           await clipboardSerial;
           await selectionQueue;
-          const pasteParent = unitePasteParent(), shared = await sharedClipboard();
+          await editSerial;
+          const resolvePasteParent = () => {
+            const curObjects = poseObjects(), curRoots = selectedRoots();
+            if (!curObjects.some(o => o.spline?.type === 'unite')) return { curObjects, curRoots, pasteParent: null };
+            const probe = FrameWasmCore.planPaste(curObjects, curRoots, []);
+            return {
+              curObjects, curRoots,
+              pasteParent: probe.unitePasteParent !== 0xffffffff ? curObjects[probe.unitePasteParent].hash : null
+            };
+          };
+          const shared = await sharedClipboard();
+          await selectionQueue;
+          await editSerial;
+          const { curObjects, curRoots, pasteParent } = resolvePasteParent();
           if (shared)
             return mergeFile(new File([shared], 'clipboard.hash'), { clipboard: true, pasteParent });
           if (!nativeClipboard?.roots.length) return [];
@@ -59949,20 +60203,26 @@ fn occupied(p:vec2i,channel:u32)->bool{
             releaseClipboard();
             throw Error('Clipboard GPU session expired');
           }
-          const hashes = new Set(nativeClipboard.objects.map(o => o.hash));
-          for (const o of nativeClipboard.objects) {
-            const ref = o.spline?.params.object;
-            if (ref && ref !== 'Drop object' && !hashes.has(ref) && !poseObjects().some(o => o.hash === ref))
-              throw Error('Clipboard references an object absent from this scene');
-          }
+          const uniteWorld = pasteParent && typeof objectWorld === 'function' ? FM.pack(objectWorld(pasteParent)) : null;
+          const pastePlan = FrameWasmCore.planPaste(
+            curObjects, curRoots, nativeClipboard.objects,
+            uniteWorld ? { uniteParentWorldMm: uniteWorld } : null
+          );
+          if (pastePlan.status === 5)
+            throw Object.assign(Error('Clipboard references an object absent from this scene'), { code: 'NOT_FOUND' });
+          if (pastePlan.status !== 0)
+            throw Error('Invalid clipboard hierarchy or paste destination');
           const clipMats = nativeClipboard.records?.get(FrameHash.K.materials)?.value || [];
-          if (clipMats.some(uid => !materials.some(m => m.uid === uid))) {
+          const clipAssets = nativeClipboard.records?.get(FrameHash.K.assets)?.value || [];
+          const missingMat = clipMats.some(uid => !materials.some(m => m.uid === uid));
+          const missingAsset = clipAssets.some(uid =>
+            !scene.records.has(FrameHash.address(uid, 'image')) && !scene.records.has(FrameHash.address(uid, 'path'))
+          );
+          if (missingMat || missingAsset) {
             const blob = await clipboardBlob(nativeClipboard);
             return mergeFile(new File([blob], 'clipboard.hash'), { clipboard: true, pasteParent });
           }
-          await selectionQueue;
-          await editSerial;
-          return publishObjectCopy({ space: scene, clipboard: nativeClipboard, pasteParent });
+          return publishObjectCopy({ space: scene, clipboard: nativeClipboard, pastePlan });
         });
       objectActionQueue = task.catch(() => {});
       return task;
@@ -69440,12 +69700,11 @@ state.pending = false; }
           }
           const planHashes = new Set(plan.objects.map(o => o.hash));
           if (options.clipboard) {
-            const existingHashes = new Set(poseObjects().map(p => p.hash));
-            for (const o of plan.objects) {
-              const ref = o.spline?.params.object;
-              if (ref && ref !== 'Drop object' && !planHashes.has(ref) && !existingHashes.has(ref))
-                throw Error('Clipboard references an object absent from this scene');
-            }
+            const pre = FrameWasmCore.planPaste(poseObjects(), [], plan.objects);
+            if (pre.status === 5)
+              throw Object.assign(Error('Clipboard references an object absent from this scene'), { code: 'NOT_FOUND' });
+            if (pre.status !== 0 && pre.status !== 1)
+              throw Error('Invalid clipboard hierarchy');
           }
           const { K, T }= FrameHash,
             get = (h, f) => plan.records.get(FrameHash.address(h, f))?.value,
@@ -78327,7 +78586,7 @@ return splinePipelinePromise;
       register('edit.paste', async() => {
           const hashes = await pasteSelection();
           await settle();
-          return { objects: hashes.map(h => describe(resolve(h))) };
+          return { objects: hashes.length ? inspectSceneObjects(hashes.map(h => resolve(h))) : [] };
         }
       );
       register('scene.duplicate', async a => {

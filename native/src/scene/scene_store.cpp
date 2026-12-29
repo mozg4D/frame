@@ -2,6 +2,7 @@
 #include "material_aliases.hpp"
 #include "editor/selection.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/copy_edit.hpp"
 
 namespace frame {
 
@@ -257,12 +258,98 @@ editor::CameraTransfer SceneStore::cameraTransfer() const {
     return {};
 }
 
+namespace {
+
+editor::copy::NodeKind toCopyNodeKind(EntityKind kind) noexcept {
+    using NK = editor::copy::NodeKind;
+    switch (kind) {
+    case EntityKind::Camera:   return NK::Camera;
+    case EntityKind::Cloner:   return NK::Cloner;
+    case EntityKind::Unite:    return NK::Unite;
+    case EntityKind::Target:   return NK::Target;
+    case EntityKind::Instance: return NK::Instance;
+    default:                   return NK::Other;
+    }
+}
+
+u8 toCopyFlags(u8 entityFlags, bool folded) noexcept {
+    u8 f = 0u;
+    if (entityFlags & kEntityVisible) f |= editor::copy::kFlagVisible;
+    if (entityFlags & kEntityEnabled) f |= editor::copy::kFlagEnabled;
+    if (folded)                       f |= editor::copy::kFlagFolded;
+    return f;
+}
+
+} // namespace
+
+void SceneStore::fillCopySceneInput(std::vector<editor::copy::SceneNode>& nodes,
+                                    std::vector<editor::copy::ObjectRef>& refs) const {
+    const u32 n = count();
+    nodes.resize(n);
+    refs.clear();
+    for (u32 s = 0; s < n; ++s) {
+        auto& nd = nodes[s];
+        nd.guid          = guids_[s];
+        nd.parent        = parentSlots_[s];
+        nd.order         = siblingOrders_[s];
+        nd.kind          = toCopyNodeKind(kinds_[s]);
+        nd.flags         = toCopyFlags(flags_[s], folded_[s] != 0u);
+        nd.resolvedWorld = 0u;
+        nd.local         = localTransforms_[s].packedMm();
+    }
+    for (const auto& [raw, ip] : instanceParams_) {
+        const u32 s = handles_.toDense(EntityId{raw});
+        if (s < n && ip.sourceGuid.isValid()) {
+            refs.push_back({s, editor::copy::RefKind::Instance, ip.sourceGuid});
+        }
+    }
+    for (const auto& [raw, tp] : targetParams_) {
+        const u32 s = handles_.toDense(EntityId{raw});
+        if (s < n && tp.targetGuid.isValid()) {
+            refs.push_back({s, editor::copy::RefKind::Target, tp.targetGuid});
+        }
+    }
+    for (const auto& [raw, cp] : clonerParams_) {
+        const u32 s = handles_.toDense(EntityId{raw});
+        if (s < n && cp.targetGuid.isValid()) {
+            const auto rk = (cp.mode == ClonerMode::Surface)
+                                ? editor::copy::RefKind::ClonerActive
+                                : editor::copy::RefKind::ClonerDormant;
+            refs.push_back({s, rk, cp.targetGuid});
+        }
+    }
+    for (const auto& [raw, pt] : physicsTags_) {
+        const u32 s = handles_.toDense(EntityId{raw});
+        if (s >= n) continue;
+        for (const auto& cg : pt.colliderEntityGuids) {
+            if (cg.isValid()) refs.push_back({s, editor::copy::RefKind::PhysicsCollider, cg});
+        }
+    }
+}
+
 bool SceneClipboard::copySelected(const SceneStore& scene) {
-    clear();
     const auto roots = scene.selectedRoots();
-    if (roots.empty()) return false;
+    if (roots.empty()) return false; // Non-destructive no-op: preserve prior clipboard!
+
+    std::vector<editor::copy::SceneNode> nodes;
+    std::vector<editor::copy::ObjectRef> refs;
+    scene.fillCopySceneInput(nodes, refs);
+    std::vector<u32> selSlots;
+    selSlots.reserve(roots.size());
+    for (EntityId id : roots) {
+        if (scene.isAlive(id)) selSlots.push_back(scene.toDense(id));
+    }
+    editor::copy::CapturePlan cap{};
+    if (editor::copy::planClipboardCapture(nodes, selSlots, cap) != editor::copy::Status::Ok ||
+        cap.installOrder.empty()) {
+        return false;
+    }
+
+    clear();
+    rootCount_ = static_cast<u32>(cap.roots.size());
 
     std::unordered_set<u32> captured;
+    captured.reserve(cap.installOrder.size());
     std::unordered_set<Guid128, Guid128Hash> capturedTextures;
     auto freezeMaterialById = [&](u32 matId) {
         if (matId == kInvalidU32 || matId >= scene.materials().size()) return;
@@ -285,22 +372,17 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
     };
 
     const std::vector<CanonicalMesh>* srcMeshes = scene.canonicalMeshes();
-    struct CaptureFrame {
-        EntityId id;
-        bool     isRoot;
-    };
-    std::vector<CaptureFrame> captureStack;
-    captureStack.reserve(roots.size());
-    for (size_t ri = roots.size(); ri-- > 0;) captureStack.push_back({roots[ri], true});
-    while (!captureStack.empty()) {
-        const auto [id, isRoot] = captureStack.back();
-        captureStack.pop_back();
-        if (!scene.isAlive(id) || !captured.insert(id.raw).second) continue;
+    entries_.reserve(cap.installOrder.size());
+    for (size_t i = 0; i < cap.installOrder.size(); ++i) {
+        const u32 s = cap.installOrder[i];
+        const EntityId id = scene.entityIds()[s];
+        const bool isRoot = cap.isRootMask[i] != 0u;
+        captured.insert(id.raw);
         EntitySnapshot snap = scene.snapshotEntity(id);
+        snap.siblingOrder = static_cast<i32>(cap.flatRank[i]);
         if (isRoot) {
-            // Preserve world frame for top-level clipboard items so Paste works even if original parent is deleted!
-            const u32 s = scene.toDense(id);
-            snap.local      = scene.worldFrames()[s];
+            // Preserve live world frame for top-level clipboard items even when transforms are dirty!
+            snap.local      = scene.liveWorldFrame(s);
             snap.parentGuid = Guid128{};
         }
         // Freeze canonical mesh geometry directly inside SceneClipboard (independent of scene & survives New/Open!)
@@ -340,25 +422,6 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
             freezeMaterialById(snap.plantMatBinding.foliageMatId);
         }
         entries_.push_back(std::move(snap));
-        const auto kids = scene.childrenOf(id);
-        for (size_t ki = kids.size(); ki-- > 0;) {
-            captureStack.push_back({kids[ki], false});
-        }
-    }
-    // Save the flat source rank independently of parent-first snapshot order.
-    {
-        const auto earlier = [&](const EntitySnapshot& a, const EntitySnapshot& b) {
-            if (a.siblingOrder != b.siblingOrder) return a.siblingOrder < b.siblingOrder;
-            return scene.toDense(scene.findByGuid(a.guid)) < scene.toDense(scene.findByGuid(b.guid));
-        };
-        std::vector<u32> flat;
-        if (!std::is_sorted(entries_.begin(), entries_.end(), earlier)) {
-            flat.resize(entries_.size());
-            for (u32 i = 0; i < flat.size(); ++i) flat[i] = i;
-            std::sort(flat.begin(), flat.end(), [&](u32 a, u32 b) { return earlier(entries_[a], entries_[b]); });
-        }
-        for (size_t i = 0; i < entries_.size(); ++i)
-            entries_[flat.empty() ? i : flat[i]].siblingOrder = static_cast<i32>(i);
     }
     frozenRoot_ = AuthorTransfer::reachable(scene, entries_);
     if (scene.animation().hasTracks())
@@ -376,23 +439,87 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
     std::vector<EntityId> newRoots;
     if (entries_.empty()) return newRoots;
 
-    // Remap every captured GUID to a fresh GUID so multiple pastes produce independent hierarchies
-    AuthorTransfer author;
-    auto& guidRemap = author.owners;
-    guidRemap.reserve(entries_.size());
-    for (const auto& e : entries_) {
-        guidRemap.emplace(e.guid, scene.allocateFreshGuid());
-        if (e.hasAuthorData) author.objects.emplace(e.guid, e.authorEnvelope);
+    // Build portable destination + clipboard inputs and run the single C++23 paste planner.
+    std::vector<editor::copy::SceneNode> destNodes;
+    std::vector<editor::copy::ObjectRef> destRefs;
+    scene.fillCopySceneInput(destNodes, destRefs);
+
+    const auto curSelRoots = scene.selectedRoots();
+    std::vector<u32> destSelRoots;
+    destSelRoots.reserve(curSelRoots.size());
+    for (EntityId id : curSelRoots) {
+        if (scene.isAlive(id)) destSelRoots.push_back(scene.toDense(id));
     }
 
-    // Reject pasting an Instance whose external source object is absent from the destination scene (AGENTS.md:227)
-    for (const auto& e : entries_) {
+    const u32 cn = static_cast<u32>(entries_.size());
+    std::unordered_map<Guid128, u32, Guid128Hash> clipIndex;
+    clipIndex.reserve(cn);
+    for (u32 i = 0; i < cn; ++i) clipIndex.emplace(entries_[i].guid, i);
+
+    std::vector<editor::copy::SceneNode> clipNodes(cn);
+    std::vector<editor::copy::ObjectRef> clipRefs;
+    std::vector<Guid128> freshGuids(cn);
+    for (u32 i = 0; i < cn; ++i) {
+        const auto& e = entries_[i];
+        auto& nd = clipNodes[i];
+        nd.guid          = e.guid;
+        nd.parent        = kInvalidU32;
+        if (e.parentGuid.isValid()) {
+            if (auto it = clipIndex.find(e.parentGuid); it != clipIndex.end()) nd.parent = it->second;
+        }
+        nd.order         = e.siblingOrder;
+        nd.kind          = toCopyNodeKind(e.kind);
+        nd.flags         = toCopyFlags(e.flags, e.folded);
+        nd.resolvedWorld = 0u;
+        nd.local         = e.local.packedMm();
+        freshGuids[i]    = scene.allocateFreshGuid();
+
         if (e.hasInstance && e.instanceParams.sourceGuid.isValid()) {
-            if (!guidRemap.contains(e.instanceParams.sourceGuid) &&
-                !scene.findByGuid(e.instanceParams.sourceGuid).isValid()) {
-                return newRoots;
+            clipRefs.push_back({i, editor::copy::RefKind::Instance, e.instanceParams.sourceGuid});
+        }
+        if (e.hasTarget && e.targetParams.targetGuid.isValid()) {
+            clipRefs.push_back({i, editor::copy::RefKind::Target, e.targetParams.targetGuid});
+        }
+        if (e.hasCloner && e.clonerParams.targetGuid.isValid()) {
+            const auto rk = (e.clonerParams.mode == ClonerMode::Surface)
+                                ? editor::copy::RefKind::ClonerActive
+                                : editor::copy::RefKind::ClonerDormant;
+            clipRefs.push_back({i, rk, e.clonerParams.targetGuid});
+        }
+        if (e.hasPhysicsTag) {
+            for (const auto& cg : e.physicsTag.colliderEntityGuids) {
+                if (cg.isValid()) clipRefs.push_back({i, editor::copy::RefKind::PhysicsCollider, cg});
             }
         }
+    }
+
+    const u32 uniteCand = editor::copy::resolveUnitePasteParent(destNodes, destSelRoots);
+    editor::PackedFrame uniteWorldMm{};
+    const editor::PackedFrame* uniteWorldPtr = nullptr;
+    if (uniteCand != kInvalidU32 && uniteCand < scene.count()) {
+        uniteWorldMm = scene.liveWorldFrame(uniteCand).packedMm();
+        uniteWorldPtr = &uniteWorldMm;
+    }
+
+    editor::copy::CopyPlan plan{};
+    const auto planStatus = editor::copy::planPaste(
+        destNodes, destRefs, destSelRoots, clipNodes, clipRefs, freshGuids, uniteWorldPtr, plan);
+    if (planStatus == editor::copy::Status::NoOp) return newRoots;
+    if (planStatus != editor::copy::Status::Ok) {
+        if (error) {
+            error->code = editor::copy::statusCode(planStatus);
+            error->message = editor::copy::statusMessage(planStatus);
+        }
+        return {};
+    }
+
+    AuthorTransfer author;
+    auto& guidRemap = author.owners;
+    guidRemap.reserve(plan.members.size());
+    for (const auto& m : plan.members) {
+        guidRemap.emplace(m.sourceGuid, m.destGuid);
+        const auto& e = entries_[m.sourceSlot];
+        if (e.hasAuthorData) author.objects.emplace(e.guid, e.authorEnvelope);
     }
 
     if (auto failure = author.prepare(scene, editor::author::authorEnvelopeValue(frozenRoot_)); failure.code) {
@@ -400,62 +527,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
         return {};
     }
 
-    // Unite paste parenting rule (index.html:35446-35461):
-    // If a single Unite is selected, or all selected roots share a parent inside a Unite ancestor,
-    // parent pasted roots under that target while preserving clipboard world poses!
-    EntityId unitePasteTarget = EntityId::invalid();
-    {
-        const auto curSelRoots = scene.selectedRoots();
-        if (curSelRoots.size() == 1u && scene.isAlive(curSelRoots[0]) &&
-            scene.kinds()[scene.toDense(curSelRoots[0])] == EntityKind::Unite) {
-            unitePasteTarget = curSelRoots[0];
-        } else if (!curSelRoots.empty()) {
-            EntityId commonParent = scene.parentOf(curSelRoots[0]);
-            bool sameParent = commonParent.isValid();
-            for (size_t i = 1; i < curSelRoots.size() && sameParent; ++i) {
-                if (scene.parentOf(curSelRoots[i]) != commonParent) sameParent = false;
-            }
-            if (sameParent) {
-                for (EntityId anc = commonParent; anc.isValid() && scene.isAlive(anc); anc = scene.parentOf(anc)) {
-                    if (scene.kinds()[scene.toDense(anc)] == EntityKind::Unite) {
-                        unitePasteTarget = commonParent;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if (unitePasteTarget.isValid()) {
-        // Never allow Unite auto-parenting to create a Target or Instance cycle (C-06 / C2-06).
-        for (const auto& e : entries_) {
-            if (e.hasTarget && e.targetParams.targetGuid.isValid() && !guidRemap.contains(e.targetParams.targetGuid)) {
-                const EntityId tgtObj = scene.findByGuid(e.targetParams.targetGuid);
-                if (tgtObj.isValid() &&
-                    (tgtObj == unitePasteTarget || scene.isAncestorOf(tgtObj, unitePasteTarget) ||
-                     !scene.validTargetGraph(EntityId::invalid(), unitePasteTarget, e.targetParams.targetGuid))) {
-                    unitePasteTarget = EntityId::invalid();
-                    break;
-                }
-            }
-            if (e.hasInstance && e.instanceParams.sourceGuid.isValid() && !guidRemap.contains(e.instanceParams.sourceGuid)) {
-                const EntityId srcObj = scene.findByGuid(e.instanceParams.sourceGuid);
-                if (srcObj.isValid() && !scene.isInstanceLinkValid(EntityId::invalid(), srcObj, unitePasteTarget)) {
-                    unitePasteTarget = EntityId::invalid();
-                    break;
-                }
-            }
-        }
-    }
-    const Guid128 unitePasteParentGuid = unitePasteTarget.isValid()
-                                             ? scene.guids()[scene.toDense(unitePasteTarget)]
-                                             : Guid128{};
-    const bool uniteParentIsCloner = unitePasteTarget.isValid() &&
-                                     scene.kinds()[scene.toDense(unitePasteTarget)] == EntityKind::Cloner;
-    const Mat4d invUniteParentWorld = (unitePasteTarget.isValid() && !uniteParentIsCloner)
-                                          ? Mat4d::inverseAffine(scene.liveWorldFrame(scene.toDense(unitePasteTarget)).millimetres())
-                                          : Mat4d::identity();
-
-    SceneStore::TransferRows rows(scene, recordUndo ? entries_.size() : 0);
+    SceneStore::TransferRows rows(scene, recordUndo ? plan.members.size() : 0);
     HistoryEntry hist{};
     hist.label = "Paste";
 
@@ -508,7 +580,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
             }));
         }
         index = scene.addTextureAsset(std::move(restored));
-        if (recordUndo && index < scene.textureAssets().size()) {
+        if (index < scene.textureAssets().size()) {
             addedTextures.push_back(scene.textureAssets()[index]);
         }
         textureRemap.emplace(asset.uid, index);
@@ -542,6 +614,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
     // Share existing live materials (AGENTS.md:155: Copies share material assets, NEVER duplicate immutable Default!);
     // recreate from frozen snapshot ONLY when the material is absent from the destination scene (deleted / New / Open).
     std::unordered_map<u32, u32> matIdRemap;
+    std::vector<Guid128> addedMaterialGuids;
     if (!frozenMaterials_.empty()) {
         std::vector<u32> matKeys;
         matKeys.reserve(frozenMaterials_.size());
@@ -582,31 +655,28 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
             mCopy.uid = scene.allocateFreshGuid();
             const u32 newMatId = scene.addMaterial(mCopy);
             matIdRemap.emplace(origMatId, newMatId);
+            addedMaterialGuids.push_back(mCopy.uid);
             if (recordUndo) {
                 hist.ops.push_back(HistoryMaterialOp{newMatId, true, {}, mCopy});
             }
         }
     }
 
-    auto cameras = scene.cameraTransfer();
     HistoryMotionOp::MorphNames morphs;
-    for (const auto& orig : entries_) {
+    std::vector<EntityId> createdByMember(plan.members.size(), EntityId::invalid());
+    std::vector<EntityId> createdSoFar;
+    createdSoFar.reserve(plan.members.size());
+    for (size_t mi = 0; mi < plan.members.size(); ++mi) {
+        const auto& member = plan.members[mi];
+        const auto& orig = entries_[member.sourceSlot];
         EntitySnapshot copy = orig;
-        copy.guid = guidRemap[orig.guid];
-        copy.siblingOrder = rows.key(orig.siblingOrder);
-        if (orig.parentGuid.isValid()) {
-            if (auto it = guidRemap.find(orig.parentGuid); it != guidRemap.end()) {
-                copy.parentGuid = it->second;
-            } else {
-                copy.parentGuid = Guid128{};
-            }
-        } else if (unitePasteParentGuid.isValid()) {
-            copy.parentGuid = unitePasteParentGuid;
-            if (!uniteParentIsCloner) {
-                copy.local = SceneFrame::fromMm(Mat4d::mulAffine(invUniteParentWorld, orig.local.millimetres()));
-            }
+        copy.guid = member.destGuid;
+        copy.siblingOrder = rows.key(member.authoredRank);
+        copy.parentGuid = member.destParent;
+        if (member.overrideLocal) {
+            copy.local = SceneFrame::fromMm(member.destLocal);
         }
-        // Remap internal object references (Instance, Target, Surface Cloner, AuthorData) via object-only guidRemap
+        // Remap internal object references (Instance, Target, Surface Cloner, PhysicsTag) via object-only guidRemap
         if (copy.hasInstance && copy.instanceParams.sourceGuid.isValid()) {
             if (auto it = guidRemap.find(copy.instanceParams.sourceGuid); it != guidRemap.end()) {
                 copy.instanceParams.sourceGuid = it->second;
@@ -682,15 +752,43 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
                 if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
             }
         }
-        copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
-        if (copy.kind == EntityKind::Camera)
-            copy.flags = cameras.admit(copy.flags, kEntityEnabled);
+        copy.flags = static_cast<u8>(
+            (copy.flags & ~(kEntitySelected | kEntityHovered | kEntityVisible | kEntityEnabled)) |
+            ((member.destFlags & editor::copy::kFlagVisible) ? kEntityVisible : 0u) |
+            ((member.destFlags & editor::copy::kFlagEnabled) ? kEntityEnabled : 0u));
         const EntityId nid = scene.restoreEntitySnapshot(copy);
-        if (nid.isValid()) {
-            if (!orig.parentGuid.isValid()) newRoots.push_back(nid);
-            if (recordUndo) {
-                hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+        if (!nid.isValid()) {
+            // Atomic rollback on mid-loop restore failure: tear down entities without freezing Targets,
+            // plus materials, textures, and provisional author reservations.
+            scene.destroyEntitiesBatch(createdSoFar, false);
+            for (size_t ri = 0; ri <= mi; ++ri) scene.authorData().discardOwner(plan.members[ri].destGuid);
+            for (size_t ri = addedMaterialGuids.size(); ri-- > 0;) {
+                const u32 mid = scene.findMaterialByGuid(addedMaterialGuids[ri]);
+                if (mid < scene.materials().size()) scene.eraseMaterialAtAndRemap(mid);
             }
+            for (const auto& ta : addedTextures) {
+                const u32 idx = scene.findTextureAssetByGuid(ta.uid);
+                if (idx < scene.textureAssets().size() && !scene.isTextureReferencedLive(idx)) {
+                    scene.removeTextureAssetByGuid(ta.uid);
+                }
+            }
+            if (error) {
+                error->code = "COMMAND_FAILED";
+                error->message = "Paste failed while installing copied hierarchy";
+            }
+            return {};
+        }
+        createdByMember[mi] = nid;
+        createdSoFar.push_back(nid);
+        if (recordUndo) {
+            hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+        }
+    }
+
+    newRoots.reserve(plan.selectedMemberIdx.size());
+    for (u32 idx : plan.selectedMemberIdx) {
+        if (idx < createdByMember.size() && createdByMember[idx].isValid()) {
+            newRoots.push_back(createdByMember[idx]);
         }
     }
 
@@ -701,7 +799,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
     }
     author.publishRoot(scene, recordUndo ? &hist : nullptr);
 
-    if (!recordUndo && !newRoots.empty()) scene.setSelection(newRoots);
+    if (!recordUndo && !newRoots.empty()) scene.selectObjectRows(newRoots);
     if (recordUndo && !hist.ops.empty()) {
         rows.publish(scene, newRoots, hist);
         scene.commitHistory(std::move(hist));
@@ -2870,11 +2968,11 @@ void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
     }
 }
 
-void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
+void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids, bool freezeTargetOwners) {
     const u32 n = count();
     if (ids.empty() || n == 0u) return;
     if (ids.size() == 1u) {
-        destroyEntity(ids[0]);
+        destroyEntity(ids[0], freezeTargetOwners);
         return;
     }
 
@@ -2890,7 +2988,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     if (doomedCount == 0u) return;
 
     // Preserve Target-freeze contract for any surviving owner constrained by a deleted enabled Target
-    if (!historyReplay_ && !targetParams_.empty()) {
+    if (freezeTargetOwners && !historyReplay_ && !targetParams_.empty()) {
         TransformDeltaEntry freezeDelta{};
         if (freezeDeletedTargets(ids, doomed, freezeDelta)) {
             for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);

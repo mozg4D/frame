@@ -1082,6 +1082,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return;
         }
         const bool promoted = op == Operation::Ungroup || op == Operation::Duplicate ||
+            op == Operation::EditPaste ||
             (op == Operation::Connect && result.projection == ResultType::PromotedObjects);
         if (!promoted) {
             if (op != Operation::Create && op != Operation::Update && op != Operation::Group) return;
@@ -1097,7 +1098,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return;
             }
         }
-        const auto ids = promoted ? scene.selectionOrder() : std::span<const EntityId>(&result.affectedEntity, 1);
+        const bool emptyPaste = op == Operation::EditPaste && !result.affectedEntity.isValid();
+        const auto ids = emptyPaste ? std::span<const EntityId>{}
+                       : promoted   ? scene.selectionOrder()
+                                    : std::span<const EntityId>(&result.affectedEntity, 1);
         const auto [cam, vw, vh] = activePane(*state);
         SceneInspection inspection;
         if (!ids.empty() && !inspection.read(scene, meshes, cam, vh, ids, op == Operation::Create)) {

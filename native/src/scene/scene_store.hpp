@@ -10,6 +10,7 @@
 #include "editor/property_edit.hpp"
 #include "editor/transform_edit.hpp"
 #include "editor/solo_edit.hpp"
+#include "editor/copy_edit.hpp"
 #include "scene/cloner.hpp"
 #include "scene/lighting.hpp"
 #include "scene/scene_frame.hpp"
@@ -782,6 +783,7 @@ public:
                                 AuthorTransferError* error = nullptr) const;
     void clear() {
         entries_.clear();
+        rootCount_ = 0u;
         frozenMeshes_.clear();
         frozenMaterials_.clear();
         frozenTextures_.clear();
@@ -790,9 +792,11 @@ public:
     }
     bool empty() const { return entries_.empty(); }
     u32  count() const { return static_cast<u32>(entries_.size()); }
+    u32  rootCount() const { return rootCount_; }
 
 private:
     std::vector<EntitySnapshot>              entries_;
+    u32                                      rootCount_ = 0u;
     std::unordered_map<u32, CanonicalMesh>   frozenMeshes_;
     std::unordered_map<u32, MaterialRecord>  frozenMaterials_;
     std::vector<TextureAssetRecord>          frozenTextures_;
@@ -830,7 +834,7 @@ public:
     EntityId createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label = "Create");
     void     refreshLastCreateUndoSnapshot(EntityId id, std::span<const EntityId> inputs = {});
     void     destroyEntity(EntityId id, bool freezeTargetOwner = true);
-    void     destroyEntitiesBatch(std::span<const EntityId> ids);
+    void     destroyEntitiesBatch(std::span<const EntityId> ids, bool freezeTargetOwners = true);
     bool     isAlive(EntityId id) const { return handles_.isAlive(id); }
 
     u32 count() const { return static_cast<u32>(entityIds_.size()); }
@@ -1265,6 +1269,8 @@ public:
     };
     std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true,
                                             std::string* authorError = nullptr, PendingDuplicate* pending = nullptr);
+    void                  fillCopySceneInput(std::vector<editor::copy::SceneNode>& nodes,
+                                             std::vector<editor::copy::ObjectRef>& refs) const;
     void finishDuplicate(PendingDuplicate& pending, bool commit, const char* label = "Ctrl-Duplicate");
     bool                  deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees = false,
                                                  std::optional<HistoryCustomOp> selection = {});

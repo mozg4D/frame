@@ -968,14 +968,30 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function restoreGroupChannels(', 'FrameWasmCore.restoreSlots(', 'ex.frame_wasm_restore_slots_v1('),
         'Reinsert withdrawn animation at saved slots in live order. Each host owns the track payload. WASM passes indices only.', 'U3', 'shared')
     add('scene.duplicate', 'portable duplicate branch plan',
-        locate(sources, 'editor/ungroup.cpp', 'uint32_t duplicateRows(', 'duplicateRows(rows, &preferred)') +
-        locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicateEntities(', 'editor::duplicateRows(rows)', 'copy.members[row.source]') +
+        locate(sources, 'editor/copy_edit.cpp', 'planDuplicate(', 'duplicateRows(rows)') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicateEntities(', 'editor::copy::planDuplicate(') +
         locate(sources, 'editor/command_bus.cpp', 'scene.duplicateEntities(ids, true, &authorError)') +
         locate(sources, 'editor/transform_gizmo.cpp', 'scene.duplicateEntities(origRoots, false, nullptr, &pendingCopy_)') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::duplicateRows(browserRows(') +
-        locate(sources, WEB, 'planRowCopy(g.clipboard?.objects || currentObjects,', 'FrameWasmCore.moveRows(objects,', 'ex.frame_wasm_duplicate_rows_v1('),
-        'Resolve roots and descendants in place, reject cycles and issue parent-first installation indices while preserving source slots.',
-        'U3', 'shared')
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_copy_plan_v1(', 'editor::copy::planDuplicate(') +
+        locate(sources, WEB, 'planRowCopy(g.clipboard?.objects || currentObjects,', "FrameWasmCore.planCopy('duplicate',", 'ex.frame_wasm_copy_plan_v1('),
+        'Resolve roots and descendants in place, reject cycles, admit CameraTransfer and issue parent-first installation indices while preserving source slots.',
+        'U4j', 'shared')
+    add('edit.copy', 'portable clipboard capture plan',
+        locate(sources, 'editor/copy_edit.cpp', 'planClipboardCapture(') +
+        locate(sources, 'scene/scene_store.cpp', 'SceneClipboard::copySelected(', 'editor::copy::planClipboardCapture(') +
+        locate(sources, 'editor/command_bus.cpp', 'clipboard->copySelected(scene)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_clipboard_capture_v1(', 'editor::copy::planClipboardCapture(') +
+        locate(sources, WEB, 'function copySelection(', 'FrameWasmCore.clipboardCapture(', 'ex.frame_wasm_clipboard_capture_v1('),
+        'Compute non-destructive antichain roots, parent-first installation order and flat authoring ranks across both hosts.',
+        'U4j', 'shared')
+    add('edit.paste', 'portable clipboard paste plan',
+        locate(sources, 'editor/copy_edit.cpp', 'planPaste(', 'resolveUnitePasteParent(') +
+        locate(sources, 'scene/scene_store.cpp', 'SceneClipboard::paste(', 'editor::copy::planPaste(') +
+        locate(sources, 'editor/command_bus.cpp', 'clipboard->paste(scene, true, &error)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_paste_plan_v1(', 'editor::copy::planPaste(') +
+        locate(sources, WEB, 'function pasteSelection(', 'FrameWasmCore.planPaste(', 'ex.frame_wasm_paste_plan_v1('),
+        'Preflight missing external refs (NOT_FOUND), Unite auto-paste parenting, Target/Instance/Cloner cycles, balanced tryInverseAffine fallback and CameraTransfer.',
+        'U4j', 'shared')
     add('scene.duplicate', 'portable owner lifetime',
         locate(sources, 'editor/parent_edit.cpp', 'bool writeOwnerLink(') +
         locate(sources, 'scene/scene_history.cpp', 'lifetime(item.snap, !undo)', 'editor::writeOwnerLink(current') +
@@ -984,27 +1000,26 @@ def public_rows(scan, sources, registry):
         'Verify owner availability and parent links before replaying a copy. Ordinary and atomic Duplicate project inserted rows before dependent commands. Placement snapshots remain host-owned.', 'U3', 'shared')
     add('scene.duplicate', 'portable transfer camera and channel references',
         locate(sources, 'editor/parent_edit.cpp', 'CameraTransfer::admit(', 'std::string_view channelReference(') +
-        locate(sources, 'scene/scene_hierarchy.cpp', 'copy.flags = cameras.admit(') +
-        locate(sources, 'scene/scene_store.cpp', 'copy.flags = cameras.admit(') +
+        locate(sources, 'editor/copy_edit.cpp', 'camTransfer.admit(') +
         locate(sources, 'scene/animation.cpp', 'editor::channelReference(propertyPath)', 'tr.rebindTag(oldName, newName)') +
         locate(sources, 'io/hash_codec.cpp', 'desc.flags = cameras.admit(', 'tr.rebindTag(previousMorphUid') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'cameras.admit(', 'editor::channelReference(') +
         locate(sources, WEB, 'ex.frame_wasm_camera_transfer_v1(', 'ex.frame_wasm_channel_reference_v1(',
                'globalThis.frameWasm.channelPath(path,', 'globalThis.frameWasm.transferCameras(specs,'),
-        'Retain one authored camera and identify the referenced channel token. Track and point storage, local ID maps and replay remain with the hosts.', 'U3', 'shared')
+        'Retain one authored camera and identify the referenced channel token. Track and point storage, local ID maps and replay remain with the hosts.', 'U4j', 'shared')
     add('scene.duplicate', 'host copy payload installation and history',
         locate(sources, WEB, 'async function duplicateGizmoObjects(', 'function commitObjectCopy(', 'async function undoObjectCopy(',
                'const added=nativeObjects(records,objects.map(', 'function notifyObjects(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::duplicatePlanned(', 'SceneStore::finishDuplicate('),
         'Allocate GUIDs, bind transferred animation to its owners, clone geometry and exchange the payload through the host journal. Browser prefix edits retain identical live suffix rows.', 'U3')
     add('scene.update', 'portable Browser copy placement',
-        locate(sources, 'editor/ungroup.cpp', 'uint32_t planDrop(', 'uint32_t copyRows(', 'return planDrop(rows, target, zone, true)') +
-        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::copyRows(', 'SceneStore::reparentOrReorderRootsWithUndo(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::copyRows(') +
+        locate(sources, 'editor/copy_edit.cpp', 'planCopyDrop(', 'copyRows(rows, authTarget, zone)') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::copy::planCopyDrop(', 'SceneStore::reparentOrReorderRootsWithUndo(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::copy::planCopyDrop(') +
         locate(sources, 'ui/editor_ui_frame.cpp', 'scene.reparentOrReorderRootsWithUndo(browserDragRoots_, tgt, zone, copy)') +
-        locate(sources, WEB, 'window.frameEngine.duplicateRows(ids,', 'function planRowCopy(', 'FrameWasmCore.moveRows(objects,', 'ex.frame_wasm_copy_rows_v1('),
-        'Find copy roots, descendants, parent and insertion cut before changing selection. Reject stale or cyclic drops.',
-        'U3', 'shared')
+        locate(sources, WEB, 'window.frameEngine.duplicateRows(ids,', 'function planRowCopy(', "FrameWasmCore.planCopy('drop',", 'ex.frame_wasm_copy_plan_v1('),
+        'Find copy roots, descendants, parent, local frames, external dependency cycles and insertion cut before changing selection. Reject stale or cyclic drops.',
+        'U4j', 'shared')
     add('scene.update', 'portable Browser drop', locate(sources, 'editor/ungroup.cpp', 'bool moveRows(', 'return planDrop(rows, target, zone, false)') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::moveRows(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::moveRows(') +

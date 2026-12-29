@@ -3731,6 +3731,205 @@ export async function loadFrameWasm(wasmSource) {
             } finally { ex.frame_wasm_bytes_free(h); }
         },
 
+        clipboardCapture(objects, selectedHashes) {
+            const list = objects || [], sel = Array.from(selectedHashes || []), n = list.length, s = sel.length, none = 0xffffffff;
+            const bytes = 16 + n * 8 + s * 4;
+            if (bytes > 0xffffffff) throw RangeError('Clipboard capture exceeds WASM memory');
+            const index = new Map();
+            for (let i = 0; i < n; i++) index.set(list[i].hash, i);
+            const buf = new Uint8Array(bytes), dv = new DataView(buf.buffer);
+            dv.setUint32(0, 0x50435043, true); dv.setUint32(4, 0, true); dv.setUint32(8, n >>> 0, true); dv.setUint32(12, s >>> 0, true);
+            let off = 16;
+            for (let i = 0; i < n; i++) {
+                const p = list[i].parent;
+                dv.setUint32(off, (p != null && index.has(p) ? index.get(p) : none) >>> 0, true);
+                dv.setInt32(off + 4, i | 0, true);
+                off += 8;
+            }
+            for (let i = 0; i < s; i++) {
+                const slot = index.get(sel[i]);
+                if (slot == null) return { status: 2, roots: [], authoredOrder: [], installOrder: [], flatRank: [], isRootMask: [] };
+                dv.setUint32(off, slot >>> 0, true);
+                off += 4;
+            }
+            const p = allocBytes(buf);
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_clipboard_capture_v1(p, bytes >>> 0));
+                const rd = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                if (raw.byteLength < 16 || rd.getUint32(0, true) !== 0x4F435043) throw Error('Malformed clipboard capture response');
+                const status = rd.getUint32(4, true), rc = rd.getUint32(8, true), mc = rd.getUint32(12, true);
+                if (raw.byteLength !== 16 + rc * 4 + mc * 13) throw Error('Malformed clipboard capture response');
+                let ro = 16;
+                const roots = new Array(rc), authoredOrder = new Array(mc), installOrder = new Array(mc), flatRank = new Array(mc), isRootMask = new Array(mc);
+                for (let i = 0; i < rc; i++) { roots[i] = rd.getUint32(ro, true); ro += 4; }
+                for (let i = 0; i < mc; i++) { authoredOrder[i] = rd.getUint32(ro, true); ro += 4; }
+                for (let i = 0; i < mc; i++) { installOrder[i] = rd.getUint32(ro, true); ro += 4; }
+                for (let i = 0; i < mc; i++) { flatRank[i] = rd.getUint32(ro, true); ro += 4; }
+                for (let i = 0; i < mc; i++) isRootMask[i] = raw[ro++];
+                return { status, roots, authoredOrder, installOrder, flatRank, isRootMask };
+            } finally { ex.frame_wasm_free(p); }
+        },
+
+        planCopy(mode, objects, requestedHashes, destination = null, opts = null) {
+            const none = 0xffffffff, list = objects || [], reqs = Array.from(requestedHashes || []), n = list.length;
+            const modeNum = mode === 'drop' ? 1 : 0;
+            const index = new Map();
+            for (let i = 0; i < n; i++) index.set(list[i].hash, i);
+            let targetSlot = none, zone = 0;
+            if (modeNum === 1) {
+                const target = destination?.target;
+                zone = target == null ? 2 : ({ before: -1, child: 0, after: 1 })[destination?.mode];
+                if (!Number.isInteger(zone)) return { status: 3, members: [], authoredMembers: [], selectedMemberIdx: [], resolvedRefs: [], cut: 0, unitePasteParent: none, uniteParentFellBack: false, primaryMemberIdx: none };
+                if (target != null) {
+                    const slot = index.get(target);
+                    if (slot == null) return { status: 3, members: [], authoredMembers: [], selectedMemberIdx: [], resolvedRefs: [], cut: 0, unitePasteParent: none, uniteParentFellBack: false, primaryMemberIdx: none };
+                    targetSlot = slot;
+                }
+            }
+            const reqSlots = new Array(reqs.length);
+            for (let i = 0; i < reqs.length; i++) {
+                const slot = index.get(reqs[i]);
+                if (slot == null) return { status: 2, members: [], authoredMembers: [], selectedMemberIdx: [], resolvedRefs: [], cut: 0, unitePasteParent: none, uniteParentFellBack: false, primaryMemberIdx: none };
+                reqSlots[i] = slot;
+            }
+            const isHex = s => typeof s === 'string' && s.length === 32 && /^[0-9a-f]{32}$/i.test(s);
+            const wrHex = (u8, o, s) => { if (!isHex(s)) { u8.fill(0, o, o + 16); return; } for (let k = 0; k < 16; k++) u8[o + k] = parseInt(s.slice(k * 2, k * 2 + 2), 16); };
+            const rdHex = (u8, o) => { let z = 0; for (let k = 0; k < 16; k++) z |= u8[o + k]; if (!z) return null; let s = ''; for (let k = 0; k < 16; k++) s += u8[o + k].toString(16).padStart(2, '0'); return s; };
+            const kindOf = o => { const t = o?.spline?.type || o?.type; return t === 'render' ? 1 : t === 'cloner' ? 2 : t === 'unite' ? 3 : t === 'target' ? 4 : t === 'instance' ? 5 : 0; };
+            const refs = [];
+            for (let i = 0; i < n; i++) {
+                const o = list[i], t = o?.spline?.type, ref = o?.spline?.params?.object;
+                if (isHex(ref)) {
+                    if (t === 'instance') refs.push([i, 0, ref]);
+                    else if (t === 'target') refs.push([i, 1, ref]);
+                    else if (t === 'cloner') refs.push([i, o.spline.params?.type === 'object' ? 2 : 3, ref]);
+                }
+                for (const tag of o?.authoring?.tags || []) if (tag?.kind === 'physics' && Array.isArray(tag.colliders)) for (const c of tag.colliders) if (isHex(c)) refs.push([i, 4, c]);
+            }
+            const fresh = opts?.freshGuids || [];
+            const bytes = 32 + n * 128 + refs.length * 24 + fresh.length * 16 + reqSlots.length * 4;
+            if (bytes > 0xffffffff) throw RangeError('Copy plan exceeds WASM memory');
+            const buf = new Uint8Array(bytes), dv = new DataView(buf.buffer);
+            const id12 = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], resolveWorld = opts?.resolveWorld;
+            dv.setUint32(0, 0x4C505043, true); dv.setUint32(4, modeNum, true); dv.setUint32(8, n >>> 0, true); dv.setUint32(12, refs.length >>> 0, true);
+            dv.setUint32(16, reqSlots.length >>> 0, true); dv.setUint32(20, targetSlot >>> 0, true); dv.setInt32(24, zone | 0, true); dv.setUint32(28, fresh.length >>> 0, true);
+            let off = 32;
+            for (let i = 0; i < n; i++) {
+                const o = list[i], rw = resolveWorld ? resolveWorld(o, i) : null;
+                wrHex(buf, off, o.hash);
+                const p = o.parent != null && index.has(o.parent) ? index.get(o.parent) : none;
+                dv.setUint32(off + 16, p >>> 0, true); dv.setInt32(off + 20, i | 0, true);
+                buf[off + 24] = kindOf(o); buf[off + 25] = (o.flags ?? 3) & 7; buf[off + 26] = rw?.resolvedWorld ? 1 : 0;
+                const m = (rw?.local && rw.local.length === 12) ? rw.local : (o.matrix && o.matrix.length === 12 ? o.matrix : id12);
+                for (let k = 0; k < 12; k++) dv.setFloat64(off + 32 + k * 8, m[k], true);
+                off += 128;
+            }
+            for (const [slot, rk, tgt] of refs) { dv.setUint32(off, slot >>> 0, true); dv.setUint32(off + 4, rk >>> 0, true); wrHex(buf, off + 8, tgt); off += 24; }
+            for (const g of fresh) { wrHex(buf, off, g); off += 16; }
+            for (const s of reqSlots) { dv.setUint32(off, s >>> 0, true); off += 4; }
+            const ptr = allocBytes(buf);
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_copy_plan_v1(ptr, bytes >>> 0));
+                const rd = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                if (raw.byteLength < 40 || rd.getUint32(0, true) !== 0x4F505043) throw Error('Malformed copy plan response');
+                const status = rd.getUint32(4, true), cut = rd.getUint32(8, true), unitePasteParent = rd.getUint32(12, true),
+                    pFlags = rd.getUint32(16, true), mc = rd.getUint32(20, true), rc = rd.getUint32(24, true), sc = rd.getUint32(28, true), primaryMemberIdx = rd.getUint32(32, true);
+                if (raw.byteLength !== 40 + mc * 164 + sc * 4 + rc * 24) throw Error('Malformed copy plan response');
+                let ro = 40;
+                const members = new Array(mc);
+                for (let i = 0; i < mc; i++) {
+                    const sourceSlot = rd.getUint32(ro, true), authoredRank = rd.getUint32(ro + 4, true), rootOrdinal = rd.getUint32(ro + 8, true),
+                        destFlags = raw[ro + 12], overrideLocal = raw[ro + 13] !== 0,
+                        sourceGuid = rdHex(raw, ro + 16), destGuid = rdHex(raw, ro + 32), destParent = rdHex(raw, ro + 48), destLocal = new Float64Array(12);
+                    for (let k = 0; k < 12; k++) destLocal[k] = rd.getFloat64(ro + 64 + k * 8, true);
+                    members[i] = { sourceSlot, authoredRank, rootOrdinal, destFlags, overrideLocal, sourceGuid, destGuid, destParent, destLocal };
+                    ro += 160;
+                }
+                const authoredMembers = new Array(mc), selectedMemberIdx = new Array(sc), resolvedRefs = new Array(rc);
+                for (let i = 0; i < mc; i++) { authoredMembers[i] = rd.getUint32(ro, true); ro += 4; }
+                for (let i = 0; i < sc; i++) { selectedMemberIdx[i] = rd.getUint32(ro, true); ro += 4; }
+                for (let i = 0; i < rc; i++) { resolvedRefs[i] = { refIndex: rd.getUint32(ro, true), resolution: rd.getUint32(ro + 4, true), destTarget: rdHex(raw, ro + 8) }; ro += 24; }
+                return { status, cut, unitePasteParent, uniteParentFellBack: (pFlags & 1) !== 0, members, authoredMembers, selectedMemberIdx, primaryMemberIdx, resolvedRefs };
+            } finally { ex.frame_wasm_free(ptr); }
+        },
+
+        planPaste(destObjects, destSelectedHashes, clipObjects, opts = null) {
+            const none = 0xffffffff, dList = destObjects || [], cList = clipObjects || [], dn = dList.length, cn = cList.length;
+            const dIndex = new Map(), cIndex = new Map();
+            for (let i = 0; i < dn; i++) dIndex.set(dList[i].hash, i);
+            for (let i = 0; i < cn; i++) cIndex.set(cList[i].hash, i);
+            const dSel = [];
+            for (const h of destSelectedHashes || []) { const slot = dIndex.get(h); if (slot != null) dSel.push(slot); }
+            const isHex = s => typeof s === 'string' && s.length === 32 && /^[0-9a-f]{32}$/i.test(s);
+            const wrHex = (u8, o, s) => { if (!isHex(s)) { u8.fill(0, o, o + 16); return; } for (let k = 0; k < 16; k++) u8[o + k] = parseInt(s.slice(k * 2, k * 2 + 2), 16); };
+            const rdHex = (u8, o) => { let z = 0; for (let k = 0; k < 16; k++) z |= u8[o + k]; if (!z) return null; let s = ''; for (let k = 0; k < 16; k++) s += u8[o + k].toString(16).padStart(2, '0'); return s; };
+            const kindOf = o => { const t = o?.spline?.type || o?.type; return t === 'render' ? 1 : t === 'cloner' ? 2 : t === 'unite' ? 3 : t === 'target' ? 4 : t === 'instance' ? 5 : 0; };
+            const collectRefs = list => {
+                const out = [];
+                for (let i = 0; i < list.length; i++) {
+                    const o = list[i], t = o?.spline?.type, ref = o?.spline?.params?.object;
+                    if (isHex(ref)) {
+                        if (t === 'instance') out.push([i, 0, ref]);
+                        else if (t === 'target') out.push([i, 1, ref]);
+                        else if (t === 'cloner') out.push([i, o.spline.params?.type === 'object' ? 2 : 3, ref]);
+                    }
+                    for (const tag of o?.authoring?.tags || []) if (tag?.kind === 'physics' && Array.isArray(tag.colliders)) for (const c of tag.colliders) if (isHex(c)) out.push([i, 4, c]);
+                }
+                return out;
+            };
+            const dRefs = collectRefs(dList), cRefs = collectRefs(cList), fresh = opts?.freshGuids || [];
+            const uWorld = opts?.uniteParentWorldMm && opts.uniteParentWorldMm.length === 12 ? opts.uniteParentWorldMm : null;
+            const bytes = 32 + (uWorld ? 96 : 0) + dn * 128 + dRefs.length * 24 + cn * 128 + cRefs.length * 24 + fresh.length * 16 + dSel.length * 4;
+            if (bytes > 0xffffffff) throw RangeError('Paste plan exceeds WASM memory');
+            const buf = new Uint8Array(bytes), dv = new DataView(buf.buffer), id12 = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+            dv.setUint32(0, 0x53505043, true); dv.setUint32(4, uWorld ? 1 : 0, true); dv.setUint32(8, dn >>> 0, true); dv.setUint32(12, dRefs.length >>> 0, true);
+            dv.setUint32(16, dSel.length >>> 0, true); dv.setUint32(20, cn >>> 0, true); dv.setUint32(24, cRefs.length >>> 0, true); dv.setUint32(28, fresh.length >>> 0, true);
+            let off = 32;
+            if (uWorld) { for (let k = 0; k < 12; k++) dv.setFloat64(off + k * 8, uWorld[k], true); off += 96; }
+            const writeNodes = (list, idxMap) => {
+                for (let i = 0; i < list.length; i++) {
+                    const o = list[i];
+                    wrHex(buf, off, o.hash);
+                    const p = o.parent != null && idxMap.has(o.parent) ? idxMap.get(o.parent) : none;
+                    dv.setUint32(off + 16, p >>> 0, true); dv.setInt32(off + 20, i | 0, true);
+                    buf[off + 24] = kindOf(o); buf[off + 25] = (o.flags ?? 3) & 7; buf[off + 26] = 0;
+                    const m = o.matrix && o.matrix.length === 12 ? o.matrix : id12;
+                    for (let k = 0; k < 12; k++) dv.setFloat64(off + 32 + k * 8, m[k], true);
+                    off += 128;
+                }
+            };
+            writeNodes(dList, dIndex);
+            for (const [slot, rk, tgt] of dRefs) { dv.setUint32(off, slot >>> 0, true); dv.setUint32(off + 4, rk >>> 0, true); wrHex(buf, off + 8, tgt); off += 24; }
+            writeNodes(cList, cIndex);
+            for (const [slot, rk, tgt] of cRefs) { dv.setUint32(off, slot >>> 0, true); dv.setUint32(off + 4, rk >>> 0, true); wrHex(buf, off + 8, tgt); off += 24; }
+            for (const g of fresh) { wrHex(buf, off, g); off += 16; }
+            for (const s of dSel) { dv.setUint32(off, s >>> 0, true); off += 4; }
+            const ptr = allocBytes(buf);
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_paste_plan_v1(ptr, bytes >>> 0));
+                const rd = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                if (raw.byteLength < 40 || rd.getUint32(0, true) !== 0x4F505043) throw Error('Malformed paste plan response');
+                const status = rd.getUint32(4, true), cut = rd.getUint32(8, true), unitePasteParent = rd.getUint32(12, true),
+                    pFlags = rd.getUint32(16, true), mc = rd.getUint32(20, true), rc = rd.getUint32(24, true), sc = rd.getUint32(28, true), primaryMemberIdx = rd.getUint32(32, true);
+                if (raw.byteLength !== 40 + mc * 164 + sc * 4 + rc * 24) throw Error('Malformed paste plan response');
+                let ro = 40;
+                const members = new Array(mc);
+                for (let i = 0; i < mc; i++) {
+                    const sourceSlot = rd.getUint32(ro, true), authoredRank = rd.getUint32(ro + 4, true), rootOrdinal = rd.getUint32(ro + 8, true),
+                        destFlags = raw[ro + 12], overrideLocal = raw[ro + 13] !== 0,
+                        sourceGuid = rdHex(raw, ro + 16), destGuid = rdHex(raw, ro + 32), destParent = rdHex(raw, ro + 48), destLocal = new Float64Array(12);
+                    for (let k = 0; k < 12; k++) destLocal[k] = rd.getFloat64(ro + 64 + k * 8, true);
+                    members[i] = { sourceSlot, authoredRank, rootOrdinal, destFlags, overrideLocal, sourceGuid, destGuid, destParent, destLocal };
+                    ro += 160;
+                }
+                const authoredMembers = new Array(mc), selectedMemberIdx = new Array(sc), resolvedRefs = new Array(rc);
+                for (let i = 0; i < mc; i++) { authoredMembers[i] = rd.getUint32(ro, true); ro += 4; }
+                for (let i = 0; i < sc; i++) { selectedMemberIdx[i] = rd.getUint32(ro, true); ro += 4; }
+                for (let i = 0; i < rc; i++) { resolvedRefs[i] = { refIndex: rd.getUint32(ro, true), resolution: rd.getUint32(ro + 4, true), destTarget: rdHex(raw, ro + 8) }; ro += 24; }
+                return { status, cut, unitePasteParent, uniteParentFellBack: (pFlags & 1) !== 0, members, authoredMembers, selectedMemberIdx, primaryMemberIdx, resolvedRefs };
+            } finally { ex.frame_wasm_free(ptr); }
+        },
+
         authorValidate(mode, bytes) {
             const u8 = ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) : new Uint8Array(bytes);
             ensurePureAnimScratch(u8.byteLength + 16, 0, 0);

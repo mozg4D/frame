@@ -1125,7 +1125,7 @@ constexpr CommandSpec definitions[] = {
      R"help(Read authored animation channels from the same timeline/curve editor.)help", &physicsResetInput},
     {Operation::EditCopy, "edit.copy", Write, ResultType::Handler,
      R"help(Copy selected native objects to the GPU-owned clipboard, preserving source-time geometry and authoring.)help", &noArguments},
-    {Operation::EditPaste, "edit.paste", Write, ResultType::Handler,
+    {Operation::EditPaste, "edit.paste", Write, ResultType::PromotedObjects,
      R"help(Paste an independent clipboard copy through the native copy Undo transaction.)help", &noArguments},
     {Operation::DocsGet, "docs.get", ReadOnly | Atomic, ResultType::Handler,
      R"help(Read the full current scene documentation and concurrency version.)help", &noArguments},
