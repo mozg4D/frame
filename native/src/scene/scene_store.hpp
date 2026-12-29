@@ -11,6 +11,7 @@
 #include "editor/transform_edit.hpp"
 #include "editor/solo_edit.hpp"
 #include "editor/copy_edit.hpp"
+#include "editor/convert_edit.hpp"
 #include "scene/cloner.hpp"
 #include "scene/lighting.hpp"
 #include "scene/scene_frame.hpp"
@@ -1279,6 +1280,12 @@ public:
                                             const Vec3d* cameraEyeWorld = nullptr,
                                             std::span<const CanonicalMesh> meshes = {});
     std::vector<EntityId> bakeGeneratorToEntities(EntityId genId, bool recordUndo = true);
+    void buildConvertInputs(std::vector<editor::convert::SceneNode>& outNodes,
+                            std::vector<editor::convert::RefEdge>& outRefs,
+                            std::vector<u32>& outSoloLive) const;
+    bool applyConvertCleanup(const editor::convert::CleanupPlan& plan,
+                             HistoryEntry* hist,
+                             bool recordUndo);
     void finishInstanceLocalization(EntityId owner, HistoryEntry* history);
     bool localizeInstances(std::span<const EntityId> ids, const std::function<bool(EntityId)>& readFile);
     bool                  convertMeshEntityToSplinePatchInPlace(EntityId meshId,
@@ -1410,6 +1417,7 @@ public:
     void commitHistory(HistoryEntry&& entry);
     void coalesceUndoEntriesSince(UndoMark mark, std::string label);
     void coalesceUndoEntriesSince(u32 startDepth, std::string label);
+    bool inAtomicBatch() const noexcept { return history_.recording(); }
     bool beginAtomicBatch(size_t calls, u64 byteLimit = kMaxHistoryBytes);
     bool atomicBatchFailed() const { return history_.failed; }
     bool commitAtomicBatch();
@@ -1572,13 +1580,13 @@ public:
     // Fast lookup by stable HASH GUID
     EntityId findByGuid(Guid128 guid) const;
     Guid128  allocateFreshGuid();
+    void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out,
+                                      std::vector<std::string>* sourcePaths = nullptr) const;
 
 private:
     editor::ProfileNode profileNode(u32 slot) const;
     enum class CadChange : u8 { Geometry, Local, Pivot };
     void changeCadInput(EntityId id, CadChange change);
-    void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out,
-                                      std::vector<std::string>* sourcePaths = nullptr) const;
     void collectPatchSources(EntityId owner, std::vector<SplineCageData>& cages, std::vector<std::string>* paths,
                              std::vector<EntityId>* consumed = nullptr) const;
     bool resolvePatchSources(EntityId owner, SplineCageData* surface, std::vector<std::string>* keys) const;

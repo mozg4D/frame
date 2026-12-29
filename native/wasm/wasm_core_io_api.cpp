@@ -10,6 +10,7 @@
 #include "editor/delete_edit.hpp"
 #include "editor/creation_edit.hpp"
 #include "editor/copy_edit.hpp"
+#include "editor/convert_edit.hpp"
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
@@ -2742,6 +2743,235 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_paste_plan_v1(const uint8_t* ptr, uint32_t
         destNodes, destRefs, destSel, clipNodes, clipRefs, fresh,
         hasUniteWorld ? &uniteWorld : nullptr, plan);
     return storeBytesResult(encodeCopyPlan(st, plan));
+}
+
+namespace {
+
+bool decodeConvertSceneNodes(const uint8_t*& cur, u32 count, std::vector<editor::convert::SceneNode>& out) {
+    out.resize(count);
+    for (u32 i = 0; i < count; ++i) {
+        auto& n = out[i];
+        n.parent = rdU32(cur);
+        n.order  = rdI32(cur + 4);
+        const u32 kindRaw = rdU32(cur + 8);
+        if (kindRaw > 18u && kindRaw != 255u) return false;
+        n.kind   = static_cast<editor::convert::ConvertKind>(kindRaw);
+        n.flags  = rdU32(cur + 12);
+        cur += 16;
+    }
+    return true;
+}
+
+bool decodeConvertRefs(const uint8_t*& cur, u32 count, std::vector<editor::convert::RefEdge>& out) {
+    out.resize(count);
+    for (u32 i = 0; i < count; ++i) {
+        auto& r = out[i];
+        r.ownerSlot  = rdU32(cur);
+        r.targetSlot = rdU32(cur + 4);
+        const u32 rk = rdU32(cur + 8);
+        if (rk > 3u) return false;
+        r.kind = static_cast<editor::convert::RefKind>(rk);
+        cur += 12;
+    }
+    return true;
+}
+
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plan_convert_v1(const uint8_t* ptr, uint32_t bytes) {
+    setLastError("");
+    if (!validInputBytes(ptr, bytes) || bytes < 44u) {
+        setLastError("Invalid convert plan buffer");
+        return 0u;
+    }
+    if (rdU32(ptr) != 0x4C505643u) { // 'CVPL'
+        setLastError("Invalid convert plan magic");
+        return 0u;
+    }
+    const u32 nodeCount            = rdU32(ptr + 4);
+    const u32 refCount             = rdU32(ptr + 8);
+    const u32 consumedCount        = rdU32(ptr + 12);
+    const u32 soloCount            = rdU32(ptr + 16);
+    const u32 targetSlot           = rdU32(ptr + 20);
+    const u32 ownerSlot            = rdU32(ptr + 24);
+    const u32 liftExternalDestSlot = rdU32(ptr + 28);
+    const u32 liftNestedDestSlot   = rdU32(ptr + 32);
+    const u32 optFlags             = rdU32(ptr + 36);
+    const u32 reserved             = rdU32(ptr + 40);
+    if (reserved != 0u || (optFlags & ~127u) != 0u) {
+        setLastError("Invalid convert plan options");
+        return 0u;
+    }
+    const uint64_t expected = 44ull
+        + static_cast<uint64_t>(nodeCount) * 16ull
+        + static_cast<uint64_t>(refCount) * 12ull
+        + static_cast<uint64_t>(consumedCount) * 4ull
+        + static_cast<uint64_t>(soloCount) * 4ull;
+    if (expected != bytes) {
+        setLastError("Invalid convert plan payload length");
+        return 0u;
+    }
+    const uint8_t* cur = ptr + 44;
+    std::vector<editor::convert::SceneNode> nodes;
+    std::vector<editor::convert::RefEdge> refs;
+    if (!decodeConvertSceneNodes(cur, nodeCount, nodes) || !decodeConvertRefs(cur, refCount, refs)) {
+        setLastError("Invalid convert plan node or reference record");
+        return 0u;
+    }
+    std::vector<u32> consumed(consumedCount);
+    for (u32 i = 0; i < consumedCount; ++i) { consumed[i] = rdU32(cur); cur += 4; }
+    std::vector<u32> solo(soloCount);
+    for (u32 i = 0; i < soloCount; ++i) { solo[i] = rdU32(cur); cur += 4; }
+
+    editor::convert::CleanupOptions opts{};
+    opts.ownerSlot                     = ownerSlot;
+    opts.liftExternalDestSlot          = liftExternalDestSlot;
+    opts.liftNestedDestSlot            = liftNestedDestSlot;
+    opts.removeAllDescendants          = (optFlags & 1u) != 0u;
+    opts.expandConsumedSubtrees        = (optFlags & 2u) != 0u;
+    opts.liftNonConsumedDirectChildren = (optFlags & 4u) != 0u;
+    opts.includeOwnerInDelete          = (optFlags & 8u) != 0u;
+    opts.soloActive                    = (optFlags & 16u) != 0u;
+    const bool allowPlainMeshRecognize = (optFlags & 32u) != 0u;
+    const bool cleanupOnly             = (optFlags & 64u) != 0u;
+
+    editor::convert::ConvertPlan plan{};
+    editor::convert::Status st = editor::convert::Status::Ok;
+    if (cleanupOnly) {
+        plan.action = editor::convert::ConvertAction::NoOp;
+        st = editor::convert::planConsumedCleanup(nodes, refs, consumed, solo, opts, plan.cleanup);
+    } else {
+        st = editor::convert::planConvert(nodes, refs, targetSlot, consumed, solo, opts, allowPlainMeshRecognize, plan);
+    }
+
+    const u32 lc = static_cast<u32>(plan.cleanup.liftOps.size());
+    const u32 dc = static_cast<u32>(plan.cleanup.deleteOrder.size());
+    const u32 fc = static_cast<u32>(plan.cleanup.targetFreezeSlots.size());
+    const u32 km = static_cast<u32>(plan.cleanup.keepExternalMask.size());
+    std::vector<u8> out;
+    out.reserve(28u + static_cast<size_t>(lc) * 8u + static_cast<size_t>(dc + fc) * 4u + static_cast<size_t>(km));
+    wrU32(out, 0x4F505643u); // 'CVPO'
+    wrU32(out, static_cast<u32>(st));
+    wrU32(out, static_cast<u32>(plan.action));
+    wrU32(out, lc);
+    wrU32(out, dc);
+    wrU32(out, fc);
+    wrU32(out, (plan.cleanup.soloExited ? 1u : 0u) | (km > 0u ? 2u : 0u));
+    for (const auto& op : plan.cleanup.liftOps) {
+        wrU32(out, op.slot);
+        wrU32(out, op.destParentSlot);
+    }
+    for (u32 s : plan.cleanup.deleteOrder) wrU32(out, s);
+    for (u32 s : plan.cleanup.targetFreezeSlots) wrU32(out, s);
+    if (km > 0u) out.insert(out.end(), plan.cleanup.keepExternalMask.begin(), plan.cleanup.keepExternalMask.end());
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plan_connect_v1(const uint8_t* ptr, uint32_t bytes) {
+    setLastError("");
+    if (!validInputBytes(ptr, bytes) || bytes < 16u) {
+        setLastError("Invalid connect plan buffer");
+        return 0u;
+    }
+    if (rdU32(ptr) != 0x4C504E43u) { // 'CNPL'
+        setLastError("Invalid connect plan magic");
+        return 0u;
+    }
+    const u32 nodeCount = rdU32(ptr + 4);
+    const u32 reqCount  = rdU32(ptr + 8);
+    const u32 reserved  = rdU32(ptr + 12);
+    if (reserved != 0u) {
+        setLastError("Invalid connect plan header");
+        return 0u;
+    }
+    const uint64_t expected = 16ull
+        + static_cast<uint64_t>(nodeCount) * 16ull
+        + static_cast<uint64_t>(reqCount) * 4ull;
+    if (expected != bytes) {
+        setLastError("Invalid connect plan payload length");
+        return 0u;
+    }
+    const uint8_t* cur = ptr + 16;
+    std::vector<editor::convert::SceneNode> nodes;
+    if (!decodeConvertSceneNodes(cur, nodeCount, nodes)) {
+        setLastError("Invalid connect plan node record");
+        return 0u;
+    }
+    std::vector<u32> req(reqCount);
+    for (u32 i = 0; i < reqCount; ++i) { req[i] = rdU32(cur); cur += 4; }
+
+    editor::convert::ConnectPlan plan{};
+    const auto st = editor::convert::planConnect(nodes, req, plan);
+    size_t stepWords = 0u;
+    for (const auto& step : plan.steps) stepWords += 3u + step.slots.size();
+    std::vector<u8> out;
+    out.reserve(20u + (plan.roots.size() + stepWords) * 4u);
+    wrU32(out, 0x4F504E43u); // 'CNPO'
+    wrU32(out, static_cast<u32>(st));
+    wrU32(out, static_cast<u32>(plan.roots.size()));
+    wrU32(out, static_cast<u32>(plan.steps.size()));
+    wrU32(out, plan.allInstances ? 1u : 0u);
+    for (u32 r : plan.roots) wrU32(out, r);
+    for (const auto& step : plan.steps) {
+        wrU32(out, static_cast<u32>(step.kind));
+        wrU32(out, static_cast<u32>(step.singleAction));
+        wrU32(out, static_cast<u32>(step.slots.size()));
+        for (u32 s : step.slots) wrU32(out, s);
+    }
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_bake_local_origin_v1(const uint8_t* ptr, uint32_t bytes) {
+    setLastError("");
+    if (!validInputBytes(ptr, bytes) || bytes < 232u) {
+        setLastError("Invalid local origin bake buffer");
+        return 0u;
+    }
+    if (rdU32(ptr) != 0x4F4C4B42u) { // 'BKLO'
+        setLastError("Invalid local origin bake magic");
+        return 0u;
+    }
+    const u32 childCount = rdU32(ptr + 4);
+    if (rdU32(ptr + 8) != 0u || rdU32(ptr + 12) != 0u) {
+        setLastError("Invalid local origin bake header");
+        return 0u;
+    }
+    const uint64_t expected = 232ull + static_cast<uint64_t>(childCount) * 96ull;
+    if (expected != bytes) {
+        setLastError("Invalid local origin bake payload length");
+        return 0u;
+    }
+    const uint8_t* cur = ptr + 16;
+    editor::PackedFrame ownerLocal{}, ownerPivot{};
+    for (u32 k = 0; k < 12; ++k) { ownerLocal[k] = rdF64(cur); cur += 8; }
+    for (u32 k = 0; k < 12; ++k) { ownerPivot[k] = rdF64(cur); cur += 8; }
+    Vec3d originMm{};
+    originMm.x = rdF64(cur); cur += 8;
+    originMm.y = rdF64(cur); cur += 8;
+    originMm.z = rdF64(cur); cur += 8;
+    std::vector<editor::PackedFrame> children(childCount);
+    for (u32 i = 0; i < childCount; ++i) {
+        for (u32 k = 0; k < 12; ++k) { children[i][k] = rdF64(cur); cur += 8; }
+    }
+    editor::convert::LocalOriginBakeResult res{};
+    const auto st = editor::convert::bakeLocalOriginFrame(ownerLocal, ownerPivot, originMm, children, res);
+    std::vector<u8> out;
+    out.reserve(16u + (st == editor::convert::Status::Ok ? (192u + static_cast<size_t>(childCount) * 96u) : 0u));
+    wrU32(out, 0x4F4F4B42u); // 'BKOO'
+    wrU32(out, static_cast<u32>(st));
+    wrU32(out, st == editor::convert::Status::Ok ? childCount : 0u);
+    wrU32(out, 0u);
+    if (st == editor::convert::Status::Ok) {
+        auto wrFrame = [&](const editor::PackedFrame& f) {
+            const size_t base = out.size();
+            out.resize(base + 96u);
+            std::memcpy(out.data() + base, f.data(), 96u);
+        };
+        wrFrame(res.ownerLocalMm);
+        wrFrame(res.ownerPivotMm);
+        for (const auto& cf : res.childLocalsMm) wrFrame(cf);
+    }
+    return storeBytesResult(std::move(out));
 }
 
 // Caller-owned rows, root scratch and ordered writes, in a single span.

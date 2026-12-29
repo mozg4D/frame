@@ -3,6 +3,7 @@
 #include "editor/author_contract.hpp"
 #include "editor/delete_edit.hpp"
 #include "editor/copy_edit.hpp"
+#include "editor/convert_edit.hpp"
 #include "editor/rescale.hpp"
 #include "editor/ungroup.hpp"
 
@@ -2713,7 +2714,13 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     symmetryParams_.erase(target.raw);
     booleanParams_.erase(target.raw);
     booleanEvalReports_.erase(target.raw);
+    uniteParams_.erase(target.raw);
+    plantParams_.erase(target.raw);
+    plantMatBindings_.erase(target.raw);
+    stockAssetParams_.erase(target.raw);
     resolvedSplineSummaries_.erase(target.raw);
+    entityErrors_.erase(target.raw);
+    lastGeneratorErrors_.erase(target.raw);
     if (snap.hasSpline)      splineData_[target.raw]        = snap.splineData;
     if (snap.hasSplinePatch) splinePatchParams_[target.raw] = snap.splinePatchParams;
     if (snap.hasParamSolid)  paramSolidDescs_[target.raw]   = snap.paramSolidDesc;
@@ -2721,6 +2728,10 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     if (snap.hasCloner)      clonerParams_[target.raw]      = snap.clonerParams;
     if (snap.hasSymmetry)    symmetryParams_[target.raw]    = snap.symmetryParams;
     if (snap.hasBoolean)     booleanParams_[target.raw]     = snap.booleanParams;
+    if (snap.hasUnite)       uniteParams_[target.raw]       = snap.uniteParams;
+    if (snap.hasPlant)       plantParams_[target.raw]       = snap.plantParams;
+    if (snap.hasPlantMatBinding) plantMatBindings_[target.raw] = snap.plantMatBinding;
+    if (snap.hasStockAsset)  stockAssetParams_[target.raw]  = snap.stockAssetParams;
     if (!snap.materialTags.empty()) materialTags_[target.raw] = snap.materialTags;
     else materialTags_.erase(target.raw);
     if (!snap.curvatureTags.empty()) curvatureTags_[target.raw] = snap.curvatureTags;
@@ -2737,61 +2748,304 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     fullGpuUploadPending_ = true;
 }
 
+namespace {
+
+editor::convert::ConvertKind toConvertKind(EntityKind k) noexcept {
+    using CK = editor::convert::ConvertKind;
+    switch (k) {
+    case EntityKind::Group:       return CK::Group;
+    case EntityKind::Mesh:        return CK::Mesh;
+    case EntityKind::Instance:    return CK::Instance;
+    case EntityKind::Symmetry:    return CK::Symmetry;
+    case EntityKind::Cloner:      return CK::Cloner;
+    case EntityKind::Light:       return CK::Light;
+    case EntityKind::Camera:      return CK::Camera;
+    case EntityKind::Spline:      return CK::Spline;
+    case EntityKind::Extrude:     return CK::Extrude;
+    case EntityKind::Lathe:       return CK::Lathe;
+    case EntityKind::Sweep:       return CK::Sweep;
+    case EntityKind::Boolean:     return CK::Boolean;
+    case EntityKind::SplinePatch: return CK::SplinePatch;
+    case EntityKind::Target:      return CK::Target;
+    case EntityKind::Unite:       return CK::Unite;
+    case EntityKind::ParamSolid:  return CK::ParamSolid;
+    case EntityKind::ParamSpline: return CK::ParamSpline;
+    case EntityKind::Plant:       return CK::Plant;
+    case EntityKind::StockAsset:  return CK::StockAsset;
+    default:                      return CK::Unknown;
+    }
+}
+
+} // namespace
+
+void SceneStore::buildConvertInputs(std::vector<editor::convert::SceneNode>& outNodes,
+                                    std::vector<editor::convert::RefEdge>& outRefs,
+                                    std::vector<u32>& outSoloLive) const {
+    using namespace editor::convert;
+    const u32 n = count();
+    outNodes.assign(n, {});
+    outRefs.clear();
+    outSoloLive.clear();
+    for (u32 i = 0u; i < n; ++i) {
+        const EntityId eid = entityIds_[i];
+        SceneNode sn{};
+        sn.parent = parentSlots_[i];
+        sn.order  = siblingOrderOf(eid);
+        sn.kind   = toConvertKind(kinds_[i]);
+        u32 f = 0u;
+        if ((flags_[i] & kEntityEnabled) != 0u) f |= kFlagEnabled;
+        if (meshIndices_[i] != kInvalidU32) {
+            f |= kFlagHasMesh;
+            if (canonicalMeshesMut_ && meshIndices_[i] < canonicalMeshesMut_->size() &&
+                (*canonicalMeshesMut_)[meshIndices_[i]].hasLocalOrigin()) {
+                f |= kFlagHasLocalOrigin;
+            }
+        }
+        if (const auto* sd = splineData(eid); sd && (!sd->cage.segments.empty() || !sd->cage.vertices.empty())) {
+            f |= kFlagHasSpline;
+        } else if (kinds_[i] == EntityKind::ParamSpline) {
+            f |= kFlagHasSpline;
+        }
+        if (quadPatchTag(eid) != nullptr) f |= kFlagHasQuadPatch;
+        if (morphTag(eid) != nullptr || resolveMorphOwner(eid).isValid()) f |= kFlagHasMorphTag;
+        if (effectiveObjectError(eid) != nullptr) f |= kFlagHasBuildError;
+        if (const auto* ip = instanceParams(eid); ip && !ip->externalFile.empty()) f |= kFlagIsFileInstance;
+        sn.flags = f;
+        outNodes[i] = sn;
+
+        auto pushRef = [&](Guid128 refG, RefKind rk) {
+            if (!refG.isValid()) return;
+            const EntityId refE = findByGuid(refG);
+            if (!refE.isValid() || !isAlive(refE)) return;
+            outRefs.push_back({i, handles_.toDense(refE), rk});
+        };
+        if (const auto* ip = instanceParams(eid)) pushRef(ip->sourceGuid, RefKind::Instance);
+        if (const auto* tp = targetParams(eid))   pushRef(tp->targetGuid, RefKind::Target);
+        if (const auto* cp = clonerParams(eid))   pushRef(cp->targetGuid, RefKind::Cloner);
+        if (const auto* pt = physicsTag(eid)) {
+            for (const Guid128& cg : pt->colliderEntityGuids) pushRef(cg, RefKind::Physics);
+        }
+    }
+    if (solo_.active()) {
+        for (const Guid128& sg : solo_.roots()) {
+            const EntityId se = findByGuid(sg);
+            if (se.isValid() && isAlive(se)) outSoloLive.push_back(handles_.toDense(se));
+        }
+    }
+}
+
+bool SceneStore::applyConvertCleanup(const editor::convert::CleanupPlan& plan,
+                                     HistoryEntry* hist,
+                                     bool recordUndo) {
+    // Resolve all dense slots to stable EntityIds BEFORE any destroyEntity swaps slots!
+    struct ResolvedLift {
+        EntityId id{};
+        EntityId destParent{};
+    };
+    std::vector<ResolvedLift> lifts;
+    lifts.reserve(plan.liftOps.size());
+    for (const auto& op : plan.liftOps) {
+        if (op.slot >= entityIds_.size()) continue;
+        const EntityId dest = (op.destParentSlot != kInvalidU32 && op.destParentSlot < entityIds_.size())
+            ? entityIds_[op.destParentSlot] : EntityId::invalid();
+        lifts.push_back({entityIds_[op.slot], dest});
+    }
+    std::vector<EntityId> deleteIds;
+    deleteIds.reserve(plan.deleteOrder.size());
+    for (u32 s : plan.deleteOrder) {
+        if (s < entityIds_.size()) deleteIds.push_back(entityIds_[s]);
+    }
+
+    for (const auto& l : lifts) {
+        if (!isAlive(l.id)) continue;
+        if (l.destParent.isValid() && !isAlive(l.destParent)) continue;
+        const u32 slot = handles_.toDense(l.id);
+        const Guid128 oldParent = (parentSlots_[slot] != kInvalidU32) ? guids_[parentSlots_[slot]] : Guid128{};
+        const Guid128 newParent = l.destParent.isValid() ? guids_[handles_.toDense(l.destParent)] : Guid128{};
+        const auto beforeLoc = localTransforms_[slot];
+        if (reparentEntity(l.id, l.destParent, true, false) && hist && recordUndo) {
+            hist->ops.push_back(HistoryReparentOp{guids_[handles_.toDense(l.id)], oldParent, newParent,
+                                                  beforeLoc, localTransforms_[handles_.toDense(l.id)]});
+        }
+    }
+
+    TransformDeltaEntry freezeDelta{};
+    if (freezeTargetsForRemovedEntities(deleteIds, freezeDelta) && !freezeDelta.items.empty()) {
+        for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
+        if (hist && recordUndo) appendTransformBatch(*hist, freezeDelta, false);
+    }
+
+    for (EntityId delId : deleteIds) {
+        if (!isAlive(delId)) continue;
+        if (hist && recordUndo) {
+            HistoryEntityDeleteOp delOp{};
+            delOp.snap = snapshotEntity(delId);
+            for (EntityId ch : childrenOf(delId)) {
+                if (isAlive(ch)) {
+                    const u32 cs = handles_.toDense(ch);
+                    delOp.detachedChildren.push_back(guids_[cs]);
+                    delOp.detachedChildLocals.push_back(localTransforms_[cs]);
+                }
+            }
+            hist->ops.push_back(std::move(delOp));
+        }
+        destroyEntity(delId, /*freezeTargetOwner=*/false);
+    }
+
+    if (plan.soloExited) clearIsolate();
+    return true;
+}
+
 std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool recordUndo) {
+    using namespace editor::convert;
     std::vector<EntityId> baked;
     if (!isAlive(genId)) return baked;
     const u32 gSlot = handles_.toDense(genId);
     const EntityKind k = kinds_[gSlot];
 
-    // 1. Parametric Spline -> IN-PLACE editable Spline (matches HTML FrameSpline.toEditable, 1 Undo!)
+    // Helper: fold canonical mesh localOrigin into owner local frame, owner pivot, and surviving direct children
+    // via portable editor::convert::bakeLocalOriginFrame. Clones canonical mesh slot so Undo keeps original localOrigin.
+    auto bakeMeshOriginIntoSnap = [&](EntityId owner, const EntitySnapshot& before, EntitySnapshot& after,
+                                      HistoryEntry& hist) -> bool {
+        if (before.meshIndex == kInvalidU32 || !canonicalMeshesMut_ ||
+            before.meshIndex >= canonicalMeshesMut_->size() ||
+            !(*canonicalMeshesMut_)[before.meshIndex].hasLocalOrigin()) {
+            return true;
+        }
+        const Vec3d origMm = (*canonicalMeshesMut_)[before.meshIndex].localOrigin * 1000.0;
+        const auto survivors = childrenOf(owner);
+        std::vector<EntityId> aliveChildren;
+        std::vector<editor::PackedFrame> childLocalsMm;
+        aliveChildren.reserve(survivors.size());
+        childLocalsMm.reserve(survivors.size());
+        for (EntityId ch : survivors) {
+            if (!isAlive(ch)) continue;
+            aliveChildren.push_back(ch);
+            childLocalsMm.push_back(localTransforms_[handles_.toDense(ch)].packedMm());
+        }
+        LocalOriginBakeResult res{};
+        if (bakeLocalOriginFrame(before.local.packedMm(), before.pivot.packedMm(), origMm, childLocalsMm, res) != Status::Ok) {
+            return false;
+        }
+        TransformDeltaEntry childShiftDelta{};
+        for (size_t i = 0u; i < aliveChildren.size(); ++i) {
+            const EntityId ch = aliveChildren[i];
+            const u32 cs = handles_.toDense(ch);
+            const SceneFrame cBefore = localTransforms_[cs];
+            const SceneFrame cAfter  = SceneFrame::fromMm(res.childLocalsMm[i]);
+            const SceneFrame cPiv    = localPivots_[cs];
+            setLocalTransform(ch, cAfter);
+            if (recordUndo) {
+                childShiftDelta.items.push_back({ch, cBefore, cAfter, cPiv, cPiv, false, guids_[cs]});
+            }
+        }
+        if (recordUndo && !childShiftDelta.items.empty()) {
+            appendTransformBatch(hist, childShiftDelta, false);
+        }
+        CanonicalMesh copy = (*canonicalMeshesMut_)[before.meshIndex];
+        copy.localOrigin = {0.0, 0.0, 0.0};
+        copy.provenanceId = nextCanonicalMeshProvenanceId();
+        const u32 newSlot = static_cast<u32>(canonicalMeshesMut_->size());
+        canonicalMeshesMut_->push_back(std::move(copy));
+        after.local = SceneFrame::fromMm(res.ownerLocalMm);
+        after.pivot = SceneFrame::fromMm(res.ownerPivotMm);
+        after.meshIndex = newSlot;
+        return true;
+    };
+
+    auto pushInPlaceUndoOp = [&](HistoryEntry& hist, Guid128 targetGuid,
+                                 const EntitySnapshot& before, EntitySnapshot after) {
+        if (!recordUndo) return;
+        HistoryCustomOp op{};
+        op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
+        if (before.meshIndex != kInvalidU32) op.meshLeases.push_back(before.meshIndex);
+        if (after.meshIndex != kInvalidU32 && after.meshIndex != before.meshIndex) op.meshLeases.push_back(after.meshIndex);
+        auto restore = [targetGuid](SceneStore& self, const EntitySnapshot& snap) {
+            if (const EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                self.applyConvertedSnapInPlace(e, snap);
+                self.selectSingle(e);
+            }
+        };
+        op.sceneUndoFn = [restore, before](SceneStore& self) { restore(self, before); };
+        op.sceneRedoFn = [restore, after = std::move(after)](SceneStore& self) { restore(self, after); };
+        hist.ops.push_back(std::move(op));
+    };
+
+    // Helper: pre-validate localOrigin bake with ALL post-cleanup surviving direct children
+    // (surviving direct children + lifted children targeting ownerSlot) BEFORE any mutation.
+    auto preflightBakeMeshOrigin = [&](u32 ownerSlot, const EntitySnapshot& before,
+                                       const CleanupPlan& cleanup) -> bool {
+        if (before.meshIndex == kInvalidU32 || !canonicalMeshesMut_ ||
+            before.meshIndex >= canonicalMeshesMut_->size() ||
+            !(*canonicalMeshesMut_)[before.meshIndex].hasLocalOrigin()) {
+            return true;
+        }
+        const Vec3d origMm = (*canonicalMeshesMut_)[before.meshIndex].localOrigin * 1000.0;
+        std::vector<u8> delMask(entityIds_.size(), 0u);
+        for (u32 ds : cleanup.deleteOrder) {
+            if (ds < delMask.size()) delMask[ds] = 1u;
+        }
+        std::vector<u8> liftedMask(entityIds_.size(), 0u);
+        for (const auto& op : cleanup.liftOps) {
+            if (op.slot < liftedMask.size()) liftedMask[op.slot] = 1u;
+        }
+        std::vector<editor::PackedFrame> childLocalsMm;
+        for (EntityId ch : childrenOf(entityIds_[ownerSlot])) {
+            if (!isAlive(ch)) continue;
+            const u32 cs = handles_.toDense(ch);
+            if (cs < delMask.size() && (delMask[cs] || liftedMask[cs])) continue;
+            childLocalsMm.push_back(localTransforms_[cs].packedMm());
+        }
+        Mat4d ownerWorldInv{};
+        const bool hasInv = Mat4d::tryInverseAffine(worldTransforms_[ownerSlot].metres(), ownerWorldInv);
+        for (const auto& op : cleanup.liftOps) {
+            if (op.destParentSlot != ownerSlot || op.slot >= entityIds_.size()) continue;
+            if (hasInv) {
+                const Mat4d repLocal = Mat4d::mulAffine(ownerWorldInv, worldTransforms_[op.slot].metres());
+                childLocalsMm.push_back(SceneFrame(repLocal).packedMm());
+            } else {
+                childLocalsMm.push_back(localTransforms_[op.slot].packedMm());
+            }
+        }
+        LocalOriginBakeResult checkRes{};
+        return bakeLocalOriginFrame(before.local.packedMm(), before.pivot.packedMm(), origMm, childLocalsMm, checkRes) == Status::Ok;
+    };
+
+    // 1. Parametric Spline -> IN-PLACE editable Spline (preserves approxAngleDeg, pivot, GUID, 1 Undo)
     if (k == EntityKind::ParamSpline) {
+        const auto* ps = paramSplineDesc(genId);
+        const f64 approxDeg = (ps && std::isfinite(ps->approxAngleDeg) && ps->approxAngleDeg > 0.0)
+            ? ps->approxAngleDeg : 10.0;
         const SplineNodeData* sd = splineData(genId);
         SplineCageData bakedCage{};
         if (sd && !sd->cage.vertices.empty()) {
             bakedCage = sd->cage;
-        } else if (const auto* ps = paramSplineDesc(genId)) {
+        } else if (ps) {
             parametric::generateParamSpline(*ps, bakedCage);
         }
         if (!bakedCage.vertices.empty()) {
+            bakedCage.approxAngle = approxDeg;
+            for (auto& seg : bakedCage.segments) seg.approxAngle = approxDeg;
             const EntitySnapshot beforeSnap = snapshotEntity(genId);
             const Guid128 targetGuid = guids_[gSlot];
 
-            kinds_[gSlot] = EntityKind::Spline;
-            paramSplineDescs_.erase(genId.raw);
-            SplineNodeData nextSd{};
-            nextSd.cage           = std::move(bakedCage);
-            nextSd.isSurfacePatch = false;
-            localSpheres_[gSlot]  = spline_edit::computeCageSphere(nextSd.cage);
-            splineData_[genId.raw] = std::move(nextSd);
-            assignMeshIndexSlot(gSlot, kInvalidU32);
-            markDirtySlot(gSlot);
-            markCadDirty();
-            ++structureRevision_; ++cadStructureRevision_;
-            fullGpuUploadPending_ = true;
+            EntitySnapshot afterSnap = beforeSnap;
+            afterSnap.kind = EntityKind::Spline;
+            afterSnap.hasParamSpline = false;
+            afterSnap.paramSplineDesc = {};
+            afterSnap.hasSpline = true;
+            afterSnap.splineData = {};
+            afterSnap.splineData.cage = std::move(bakedCage);
+            afterSnap.splineData.isSurfacePatch = false;
+            afterSnap.splineData.approxAngleDeg = approxDeg;
+            afterSnap.localSphere = spline_edit::computeCageSphere(afterSnap.splineData.cage);
+            afterSnap.meshIndex = kInvalidU32;
+            applyConvertedSnapInPlace(genId, afterSnap);
 
-            const EntitySnapshot afterSnap = snapshotEntity(genId);
             if (recordUndo) {
                 HistoryEntry hist{};
                 hist.label = "Make Editable";
-                HistoryCustomOp op{};
-                op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(beforeSnap) + snapshotHeapBytes(afterSnap) + 128u;
-                if (beforeSnap.meshIndex != kInvalidU32) op.meshLeases.push_back(beforeSnap.meshIndex);
-                if (afterSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(afterSnap.meshIndex);
-                op.sceneUndoFn = [targetGuid, beforeSnap](SceneStore& self) {
-                    const EntityId e = self.findByGuid(targetGuid);
-                    if (e.isValid()) {
-                        self.applyConvertedSnapInPlace(e, beforeSnap);
-                        self.selectSingle(e);
-                    }
-                };
-                op.sceneRedoFn = [targetGuid, afterSnap](SceneStore& self) {
-                    const EntityId e = self.findByGuid(targetGuid);
-                    if (e.isValid()) {
-                        self.applyConvertedSnapInPlace(e, afterSnap);
-                        self.selectSingle(e);
-                    }
-                };
-                hist.ops.push_back(std::move(op));
+                pushInPlaceUndoOp(hist, targetGuid, beforeSnap, std::move(afterSnap));
                 commitHistory(std::move(hist));
             }
             baked.push_back(genId);
@@ -2800,8 +3054,8 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         }
     }
 
-    // The first conversion keeps the owner and creates editable spline children.
-    // The second conversion bakes the patch to a polygon on that same owner.
+    // 2. Parametric Solid / Extrude / Lathe / Sweep -> IN-PLACE SplinePatch + child Spline(s),
+    //    and SplinePatch -> IN-PLACE Mesh (full LOD, localOrigin fold, external-ref cleanup)
     const bool profile = k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep;
     const bool toPatch = profile || k == EntityKind::ParamSolid;
     if (toPatch || (k == EntityKind::SplinePatch && meshIndices_[gSlot] != kInvalidU32)) {
@@ -2822,88 +3076,32 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
 
         const EntitySnapshot before = snapshotEntity(genId);
         const Guid128 targetGuid = guids_[gSlot];
-        bool hasBakeLocalOrigin = false;
-        Vec3d bakeOrigMm{0.0, 0.0, 0.0};
-        SceneFrame bakeNextLocal = before.local;
-        SceneFrame bakeNextPivot = before.pivot;
-        if (!toPatch && before.meshIndex != kInvalidU32 && canonicalMeshesMut_ &&
-            before.meshIndex < canonicalMeshesMut_->size() &&
-            (*canonicalMeshesMut_)[before.meshIndex].hasLocalOrigin()) {
-            bakeOrigMm = (*canonicalMeshesMut_)[before.meshIndex].localOrigin * 1000.0;
-            Mat4d afterLocalMm = before.local.millimetres();
-            const Vec3d shiftMm = afterLocalMm.transformVector(bakeOrigMm);
-            afterLocalMm.m[12] += shiftMm.x;
-            afterLocalMm.m[13] += shiftMm.y;
-            afterLocalMm.m[14] += shiftMm.z;
-            Mat4d afterPivotMm = before.pivot.millimetres();
-            afterPivotMm.m[12] -= bakeOrigMm.x;
-            afterPivotMm.m[13] -= bakeOrigMm.y;
-            afterPivotMm.m[14] -= bakeOrigMm.z;
-            bakeNextLocal = SceneFrame::fromMm(afterLocalMm);
-            bakeNextPivot = SceneFrame::fromMm(afterPivotMm);
-            if (!bakeNextLocal.finite() || !bakeNextPivot.finite()) return baked;
-            hasBakeLocalOrigin = true;
+
+        std::vector<SceneNode> cNodes;
+        std::vector<RefEdge> cRefs;
+        std::vector<u32> cSolo;
+        buildConvertInputs(cNodes, cRefs, cSolo);
+        std::vector<u32> consumedSlots;
+        consumedSlots.reserve(consumed.size());
+        for (EntityId c : consumed) {
+            if (isAlive(c)) consumedSlots.push_back(handles_.toDense(c));
         }
+        const u32 ownerParentSlot = parentSlots_[gSlot];
+        CleanupOptions opts{};
+        opts.ownerSlot                     = gSlot;
+        opts.liftExternalDestSlot          = ownerParentSlot;
+        opts.liftNestedDestSlot            = toPatch ? ownerParentSlot : gSlot;
+        opts.removeAllDescendants          = false;
+        opts.expandConsumedSubtrees        = false;
+        opts.liftNonConsumedDirectChildren = toPatch;
+        opts.soloActive                    = solo_.active();
+        CleanupPlan cleanup{};
+        if (planConsumedCleanup(cNodes, cRefs, consumedSlots, cSolo, opts, cleanup) != Status::Ok) return baked;
+        if (!toPatch && !preflightBakeMeshOrigin(gSlot, before, cleanup)) return baked;
+
         HistoryEntry hist{};
         hist.label = "Make Editable";
-        // Extra inputs and nested children survive, with their world transforms.
-        const EntityId destination = profile ? parentOf(genId) : genId;
-        const Guid128 destGuid = destination.isValid() ? guids_[handles_.toDense(destination)] : Guid128{};
-        auto lift = [&](EntityId child) {
-            const u32 slot = handles_.toDense(child);
-            const auto oldParent = guids_[parentSlots_[slot]];
-            const auto local = localTransforms_[slot];
-            if (reparentEntity(child, destination, true, false) && recordUndo)
-                hist.ops.push_back(HistoryReparentOp{guids_[slot], oldParent, destGuid, local, localTransforms_[slot]});
-        };
-        const auto direct = childrenOf(genId);
-        // Preserve any consumed child referenced externally by outside Instances/Targets/Cloners/Physics.
-        std::unordered_set<u32> consumedSet;
-        for (EntityId child : consumed) consumedSet.insert(child.raw);
-        std::unordered_set<u32> keepExternalConsumed;
-        for (u32 i = 0; i < count(); ++i) {
-            const EntityId eid = entityIds_[i];
-            if (eid == genId || consumedSet.contains(eid.raw)) continue;
-            auto checkExt = [&](Guid128 refG) {
-                if (!refG.isValid()) return;
-                const EntityId refE = findByGuid(refG);
-                if (refE.isValid() && consumedSet.contains(refE.raw)) keepExternalConsumed.insert(refE.raw);
-            };
-            if (const auto* ip = instanceParams(eid)) checkExt(ip->sourceGuid);
-            if (const auto* tp = targetParams(eid))   checkExt(tp->targetGuid);
-            if (const auto* cp = clonerParams(eid))   checkExt(cp->targetGuid);
-            if (const auto* pt = physicsTag(eid)) {
-                for (const Guid128& cg : pt->colliderEntityGuids) checkExt(cg);
-            }
-        }
-        std::vector<EntityId> toDestroy;
-        toDestroy.reserve(consumed.size());
-        for (EntityId child : direct) {
-            if (consumedSet.contains(child.raw)) {
-                if (keepExternalConsumed.contains(child.raw)) {
-                    // Lift externally-referenced consumed child out to parentOf(genId) intact
-                    const EntityId extDest = parentOf(genId);
-                    const Guid128 extDestGuid = extDest.isValid() ? guids_[handles_.toDense(extDest)] : Guid128{};
-                    const u32 slot = handles_.toDense(child);
-                    const auto oldParent = guids_[parentSlots_[slot]];
-                    const auto local = localTransforms_[slot];
-                    if (reparentEntity(child, extDest, true, false) && recordUndo)
-                        hist.ops.push_back(HistoryReparentOp{guids_[slot], oldParent, extDestGuid, local, localTransforms_[slot]});
-                } else {
-                    for (EntityId nested : childrenOf(child)) lift(nested);
-                    toDestroy.push_back(child);
-                }
-            } else if (profile) lift(child);
-        }
-        TransformDeltaEntry freezeDelta{};
-        if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
-            for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
-            if (recordUndo) appendTransformBatch(hist, freezeDelta, false);
-        }
-        for (EntityId child : toDestroy) {
-            if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(child)});
-            destroyEntity(child, /*freezeTargetOwner=*/false);
-        }
+        applyConvertCleanup(cleanup, &hist, recordUndo);
 
         EntitySnapshot after = before;
         after.kind = toPatch ? EntityKind::SplinePatch : EntityKind::Mesh;
@@ -2912,49 +3110,10 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         after.hasSpline = after.hasParamSolid = false;
         after.splinePatchParams = {};
         after.splineData = {};
-        if (hasBakeLocalOrigin) {
-            const Mat4d invShiftMm = Mat4d::translation(bakeOrigMm * -1.0);
-            TransformDeltaEntry childShiftDelta{};
-            for (EntityId survivor : childrenOf(genId)) {
-                if (!isAlive(survivor)) continue;
-                const u32 sSlot = handles_.toDense(survivor);
-                const SceneFrame cBefore = localTransforms_[sSlot];
-                const SceneFrame cAfter = SceneFrame::fromMm(Mat4d::mulAffine(invShiftMm, cBefore.millimetres()));
-                if (!cAfter.finite()) continue;
-                const SceneFrame cPiv = localPivots_[sSlot];
-                setLocalTransform(survivor, cAfter);
-                if (recordUndo) {
-                    childShiftDelta.items.push_back({survivor, cBefore, cAfter, cPiv, cPiv, false, guids_[sSlot]});
-                }
-            }
-            if (recordUndo && !childShiftDelta.items.empty()) {
-                appendTransformBatch(hist, childShiftDelta, false);
-            }
-            CanonicalMesh copy = (*canonicalMeshesMut_)[before.meshIndex];
-            copy.localOrigin = {0.0, 0.0, 0.0};
-            copy.provenanceId = nextCanonicalMeshProvenanceId();
-            const u32 newSlot = static_cast<u32>(canonicalMeshesMut_->size());
-            canonicalMeshesMut_->push_back(std::move(copy));
-            after.local = bakeNextLocal;
-            after.pivot = bakeNextPivot;
-            after.meshIndex = newSlot;
-        }
+        if (!toPatch && !bakeMeshOriginIntoSnap(genId, before, after, hist)) return baked;
+
         applyConvertedSnapInPlace(genId, after);
-        if (recordUndo) {
-            HistoryCustomOp op{};
-            op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
-            if (before.meshIndex != kInvalidU32) op.meshLeases.push_back(before.meshIndex);
-            if (after.meshIndex != kInvalidU32 && after.meshIndex != before.meshIndex) op.meshLeases.push_back(after.meshIndex);
-            auto restore = [targetGuid](SceneStore& self, const EntitySnapshot& snap) {
-                if (const EntityId e = self.findByGuid(targetGuid); e.isValid()) {
-                    self.applyConvertedSnapInPlace(e, snap);
-                    self.selectSingle(e);
-                }
-            };
-            op.sceneUndoFn = [restore, before](SceneStore& self) { restore(self, before); };
-            op.sceneRedoFn = [restore, after = std::move(after)](SceneStore& self) { restore(self, after); };
-            hist.ops.push_back(std::move(op));
-        }
+        pushInPlaceUndoOp(hist, targetGuid, before, std::move(after));
         if (toPatch) {
             const f64 solidApproxDeg = (k == EntityKind::ParamSolid && before.hasParamSolid)
                 ? before.paramSolidDesc.approxAngleDeg : 10.0;
@@ -2975,83 +3134,13 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(id)});
             }
         }
-        if (recordUndo) {
-            commitHistory(std::move(hist));
-        }
+        if (recordUndo) commitHistory(std::move(hist));
         baked.push_back(genId);
         setSelection(baked);
         return baked;
     }
 
-    auto removeBakedDescendants = [&](EntityId genParent, HistoryEntry& hist) {
-        // Reverse breadth-first order lets Undo recreate parents before their children.
-        std::vector<EntityId> oldDescs = childrenOf(genId);
-        for (size_t i = 0; i < oldDescs.size(); ++i) {
-            for (EntityId child : childrenOf(oldDescs[i])) oldDescs.push_back(child);
-        }
-        std::reverse(oldDescs.begin(), oldDescs.end());
-
-        // Identify any descendants externally referenced by outside Instances/Targets/Cloners/Physics
-        // so Make Editable preserves externally needed sources instead of breaking them (C-15.3 / C4-06).
-        std::unordered_set<u32> oldDescSet;
-        for (EntityId d : oldDescs) oldDescSet.insert(d.raw);
-        std::unordered_set<u32> keepExternal;
-        for (u32 i = 0; i < count(); ++i) {
-            const EntityId eid = entityIds_[i];
-            if (eid == genId || oldDescSet.contains(eid.raw)) continue;
-            auto markIfDesc = [&](Guid128 refG) {
-                if (!refG.isValid()) return;
-                const EntityId refE = findByGuid(refG);
-                if (refE.isValid() && oldDescSet.contains(refE.raw)) {
-                    for (EntityId sub : subtreeOf(refE)) {
-                        if (oldDescSet.contains(sub.raw)) keepExternal.insert(sub.raw);
-                    }
-                }
-            };
-            if (const auto* ip = instanceParams(eid)) markIfDesc(ip->sourceGuid);
-            if (const auto* tp = targetParams(eid))   markIfDesc(tp->targetGuid);
-            if (const auto* cp = clonerParams(eid))   markIfDesc(cp->targetGuid);
-            if (const auto* pt = physicsTag(eid)) {
-                for (const Guid128& cg : pt->colliderEntityGuids) markIfDesc(cg);
-            }
-        }
-
-        std::vector<EntityId> toDestroy;
-        toDestroy.reserve(oldDescs.size());
-        for (EntityId desc : oldDescs) {
-            if (!keepExternal.contains(desc.raw)) toDestroy.push_back(desc);
-        }
-
-        // Reparent top-level externally needed sources out to genParent preserving world pose before deleting oldDescs
-        for (EntityId desc : oldDescs) {
-            if (!keepExternal.contains(desc.raw) || !isAlive(desc)) continue;
-            const EntityId par = parentOf(desc);
-            if (par.isValid() && !keepExternal.contains(par.raw)) {
-                const u32 ds = handles_.toDense(desc);
-                const Guid128 dGuid = guids_[ds];
-                const Guid128 oldPG = guids_[handles_.toDense(par)];
-                const Guid128 newPG = genParent.isValid() ? guids_[handles_.toDense(genParent)] : Guid128{};
-                const auto beforeLoc = localTransforms_[ds];
-                if (reparentEntity(desc, genParent, true, false) && recordUndo) {
-                    hist.ops.push_back(HistoryReparentOp{dGuid, oldPG, newPG, beforeLoc, localTransforms_[handles_.toDense(desc)]});
-                }
-            }
-        }
-
-        // Freeze any surviving Targets constrained by deleted descendants BEFORE destroying them (C-24 / C11-01)
-        TransformDeltaEntry freezeDelta{};
-        if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
-            for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
-            if (recordUndo) appendTransformBatch(hist, freezeDelta, false);
-        }
-
-        for (EntityId desc : toDestroy) {
-            if (!isAlive(desc)) continue;
-            if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
-            destroyEntity(desc, /*freezeTargetOwner=*/false);
-        }
-    };
-
+    // Helper for baked child mesh occurrences (Cloner / Symmetry / Group)
     auto setBakedMesh = [&](EntityCreateDesc& md, const EvaluatedOccurrence& occ) {
         const Vec3d origM = (occ.meshIndex != kInvalidU32 && canonicalMeshesMut_ &&
                              occ.meshIndex < canonicalMeshesMut_->size())
@@ -3059,13 +3148,14 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                                 : Vec3d{0.0, 0.0, 0.0};
         const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
         if (hasOrig) {
-            const Vec3d origMm = origM * 1000.0;
-            md.pivot = SceneFrame::fromMm(Mat4d::mulAffine(Mat4d::translation({-origMm.x, -origMm.y, -origMm.z}), md.pivot.millimetres()));
+            LocalOriginBakeResult origRes{};
+            if (bakeLocalOriginFrame(kIdentityPackedFrame, md.pivot.packedMm(), origM * 1000.0, {}, origRes) == Status::Ok) {
+                md.pivot = SceneFrame::fromMm(origRes.ownerPivotMm);
+            }
         }
-        md.meshIndex   = cloneMeshIndex(occ.meshIndex);
+        md.meshIndex = cloneMeshIndex(occ.meshIndex);
         if (hasOrig && md.meshIndex != kInvalidU32 && canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {
             if (md.meshIndex == occ.meshIndex) {
-                // Keep original mesh slot untouched so Undo restores generator localOrigin (C-260).
                 CanonicalMesh copy = (*canonicalMeshesMut_)[occ.meshIndex];
                 copy.localOrigin = {0.0, 0.0, 0.0};
                 copy.provenanceId = nextCanonicalMeshProvenanceId();
@@ -3084,9 +3174,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         md.flags       = kEntityVisible | kEntityEnabled;
     };
 
-    // 2. Boolean -> IN-PLACE editable Mesh (3D) or editable Spline (2D planar) in 1 Undo!
-    // Matches PWA FrameSpline.toEditable: keeps owner GUID, removes consumed operand children,
-    // and materializes per-material face masks for multi-material 3D Boolean results.
+    // 3. Boolean -> IN-PLACE editable Mesh (3D) or editable Spline (2D planar) in 1 Undo!
     if (k == EntityKind::Boolean) {
         const SplineNodeData* boolSpline = splineData(genId);
         const bool isPlanarSplineBool = (meshIndices_[gSlot] == kInvalidU32 && boolSpline && !boolSpline->cage.segments.empty());
@@ -3094,9 +3182,23 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         if (isPlanarSplineBool || isSolidMeshBool) {
             const EntitySnapshot before = snapshotEntity(genId);
             const Guid128 targetGuid = guids_[gSlot];
+            std::vector<SceneNode> cNodes;
+            std::vector<RefEdge> cRefs;
+            std::vector<u32> cSolo;
+            buildConvertInputs(cNodes, cRefs, cSolo);
+            CleanupOptions opts{};
+            opts.ownerSlot            = gSlot;
+            opts.liftExternalDestSlot = parentSlots_[gSlot];
+            opts.liftNestedDestSlot   = gSlot;
+            opts.removeAllDescendants = true;
+            opts.soloActive           = solo_.active();
+            CleanupPlan cleanup{};
+            if (planConsumedCleanup(cNodes, cRefs, {}, cSolo, opts, cleanup) != Status::Ok) return baked;
+            if (isSolidMeshBool && !preflightBakeMeshOrigin(gSlot, before, cleanup)) return baked;
+
             HistoryEntry hist{};
             hist.label = "Make Editable";
-            removeBakedDescendants(parentOf(genId), hist);
+            applyConvertCleanup(cleanup, &hist, recordUndo);
 
             EntitySnapshot after = before;
             after.hasBoolean = false;
@@ -3110,39 +3212,14 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 after.kind = EntityKind::Mesh;
                 after.hasSpline = false;
                 after.splineData = {};
-                const u32 origSlotMi = meshIndices_[gSlot];
-                const Vec3d origM = (origSlotMi != kInvalidU32 && canonicalMeshesMut_ &&
-                                     origSlotMi < canonicalMeshesMut_->size())
-                                        ? (*canonicalMeshesMut_)[origSlotMi].localOrigin
-                                        : Vec3d{0.0, 0.0, 0.0};
-                const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
-                if (hasOrig) {
-                    const Vec3d origMm = origM * 1000.0;
-                    Mat4d bakedLocalMm = after.local.millimetres();
-                    const Vec3d shiftMm = bakedLocalMm.transformVector(origMm);
-                    bakedLocalMm.m[12] += shiftMm.x;
-                    bakedLocalMm.m[13] += shiftMm.y;
-                    bakedLocalMm.m[14] += shiftMm.z;
-                    after.local = SceneFrame::fromMm(bakedLocalMm);
-                    Mat4d bakedPivotMm = after.pivot.millimetres();
-                    bakedPivotMm.m[12] -= origMm.x;
-                    bakedPivotMm.m[13] -= origMm.y;
-                    bakedPivotMm.m[14] -= origMm.z;
-                    after.pivot = SceneFrame::fromMm(bakedPivotMm);
+                const u32 origSlotMi = before.meshIndex;
+                if (origSlotMi != kInvalidU32 && canonicalMeshesMut_ &&
+                    origSlotMi < canonicalMeshesMut_->size() &&
+                    (*canonicalMeshesMut_)[origSlotMi].hasLocalOrigin()) {
+                    if (!bakeMeshOriginIntoSnap(genId, before, after, hist)) return baked;
+                } else {
+                    after.meshIndex = cloneMeshIndex(origSlotMi);
                 }
-                after.meshIndex = cloneMeshIndex(origSlotMi);
-                if (hasOrig && after.meshIndex != kInvalidU32 && canonicalMeshesMut_ && after.meshIndex < canonicalMeshesMut_->size()) {
-                    if (after.meshIndex == origSlotMi) {
-                        CanonicalMesh copy = (*canonicalMeshesMut_)[origSlotMi];
-                        copy.localOrigin = {0.0, 0.0, 0.0};
-                        copy.provenanceId = nextCanonicalMeshProvenanceId();
-                        after.meshIndex = static_cast<u32>(canonicalMeshesMut_->size());
-                        canonicalMeshesMut_->push_back(std::move(copy));
-                    } else {
-                        (*canonicalMeshesMut_)[after.meshIndex].localOrigin = {0.0, 0.0, 0.0};
-                    }
-                }
-                // Materialize per-material face tags from Boolean mesh palette & triMaterialIds
                 if (canonicalMeshesMut_ && after.meshIndex < canonicalMeshesMut_->size()) {
                     const CanonicalMesh& bm = (*canonicalMeshesMut_)[after.meshIndex];
                     const size_t tc = bm.indices.size() / 3u;
@@ -3160,180 +3237,212 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                             tag.authoredFaceMaskBytes = maskBytes;
                             bakedTags.push_back(std::move(tag));
                         }
-                        if (!bakedTags.empty()) {
-                            after.materialTags = std::move(bakedTags);
-                        }
+                        if (!bakedTags.empty()) after.materialTags = std::move(bakedTags);
                     }
                 }
             }
             applyConvertedSnapInPlace(genId, after);
-            if (recordUndo) {
-                HistoryCustomOp op{};
-                op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
-                if (before.meshIndex != kInvalidU32) op.meshLeases.push_back(before.meshIndex);
-                if (after.meshIndex != kInvalidU32)  op.meshLeases.push_back(after.meshIndex);
-                auto restore = [targetGuid](SceneStore& self, const EntitySnapshot& snap) {
-                    if (const EntityId e = self.findByGuid(targetGuid); e.isValid()) {
-                        self.applyConvertedSnapInPlace(e, snap);
-                        self.selectSingle(e);
-                    }
-                };
-                op.sceneUndoFn = [restore, before](SceneStore& self) { restore(self, before); };
-                op.sceneRedoFn = [restore, after = std::move(after)](SceneStore& self) { restore(self, after); };
-                hist.ops.push_back(std::move(op));
-                commitHistory(std::move(hist));
-            }
+            pushInPlaceUndoOp(hist, targetGuid, before, std::move(after));
+            if (recordUndo) commitHistory(std::move(hist));
             baked.push_back(genId);
             setSelection(baked);
             return baked;
         }
     }
 
-    // Helper to disable + hide baked generator in one Undo so consumed child sources never double-render!
-    auto disableAndHideGenerator = [&](HistoryEntry& hist) {
-        if (recordUndo) {
-            const PropertyUpdate update{genId, {}, false, false};
-            applyProperties({&update, 1}, hist);
-        } else {
-            setEnabled(genId, false);
-            setVisible(genId, false);
-        }
-    };
-
-    // StockAsset whose meshes live on child entities (e.g. UI-created Stock Car / Human)
-    if (k == EntityKind::StockAsset && meshIndices_[gSlot] == kInvalidU32) {
-        std::vector<EvaluatedOccurrence> occs;
-        for (EntityId ch : childrenOf(genId)) {
-            collectSubtreeMeshes(ch, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0);
-        }
-        if (!occs.empty()) {
-            const EntityId genParent = parentOf(genId);
-            const u32 gpSlot = genParent.isValid() ? handles_.toDense(genParent) : kInvalidU32;
-            const Mat4d invParentW = (gpSlot != kInvalidU32) ? Mat4d::inverseAffine(worldTransforms_[gpSlot].metres()) : Mat4d::identity();
-            const std::string baseName = names_[gSlot].empty() ? "Stock" : names_[gSlot];
-            HistoryEntry hist{};
-            hist.label = "Make Editable";
-            EntityId containerParent = genParent;
-            Mat4d invContainerW = invParentW;
-            if (occs.size() > 1) {
-                EntityCreateDesc gd{};
-                gd.name   = baseName + "_Editable";
-                gd.kind   = EntityKind::Group;
-                gd.parent = genParent;
-                gd.local  = localTransforms_[gSlot];
-                gd.pivot  = localPivots_[gSlot];
-                gd.flags  = kEntityVisible | kEntityEnabled;
-                containerParent = createEntity(gd);
-                worldTransforms_[handles_.toDense(containerParent)] = worldTransforms_[gSlot];
-                invContainerW = Mat4d::inverseAffine(worldTransforms_[gSlot].metres());
-                baked.push_back(containerParent);
-                if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(containerParent)});
-            }
-            for (size_t i = 0; i < occs.size(); ++i) {
-                const auto& occ = occs[i];
-                EntityCreateDesc md{};
-                md.name        = (occs.size() == 1) ? (baseName + "_Editable") : (baseName + "_" + std::to_string(i + 1));
-                md.kind        = EntityKind::Mesh;
-                md.parent      = containerParent;
-                md.local       = Mat4d::mulAffine(invContainerW, occ.world);
-                setBakedMesh(md, occ);
-                const EntityId eid = createEntity(md);
-                if (auto it = materialTags_.find(occ.sourceId.raw); it != materialTags_.end() && !it->second.empty()) {
-                    auto copiedTags = it->second;
-                    for (auto& tg : copiedTags) tg.tagUid = allocateFreshGuid();
-                    materialTags_[eid.raw] = std::move(copiedTags);
+    // 4. Unite -> IN-PLACE editable Mesh keeping owner GUID (matches PWA toEditable + bakeUniteOrigin, 1 Undo!)
+    if (k == EntityKind::Unite && meshIndices_[gSlot] != kInvalidU32) {
+        const EntitySnapshot before = snapshotEntity(genId);
+        const Guid128 targetGuid = guids_[gSlot];
+        // Collect consumed Unite operands & emptied Groups iteratively (matches PWA uniteBakeSources).
+        std::unordered_set<u32> uniteConsumedSet;
+        std::vector<u32> uniteConsumedSlots;
+        struct UVisit { EntityId id; bool input; bool expanded; };
+        std::vector<UVisit> uStack;
+        for (EntityId ch : childrenOf(genId)) uStack.push_back({ch, false, false});
+        while (!uStack.empty()) {
+            auto top = uStack.back();
+            uStack.pop_back();
+            if (!isAlive(top.id)) continue;
+            const u32 cs = handles_.toDense(top.id);
+            const EntityKind ck = kinds_[cs];
+            const bool isOperandKind = (ck == EntityKind::Mesh || ck == EntityKind::ParamSolid ||
+                ck == EntityKind::Extrude || ck == EntityKind::Lathe || ck == EntityKind::Sweep ||
+                ck == EntityKind::SplinePatch || ck == EntityKind::Boolean || ck == EntityKind::Unite ||
+                ck == EntityKind::Plant || ck == EntityKind::StockAsset ||
+                ck == EntityKind::Instance || ck == EntityKind::Cloner || ck == EntityKind::Symmetry ||
+                (ck == EntityKind::Spline && meshIndices_[cs] != kInvalidU32));
+            const bool isOperand = (meshIndices_[cs] != kInvalidU32) ||
+                ((flags_[cs] & kEntityEnabled) != 0u && isOperandKind) ||
+                (top.input && (isOperandKind || ck == EntityKind::Spline || ck == EntityKind::ParamSpline));
+            const bool childrenAreInputs = isOperand && (ck == EntityKind::Extrude || ck == EntityKind::Lathe ||
+                ck == EntityKind::Sweep || ck == EntityKind::SplinePatch || ck == EntityKind::Boolean ||
+                ck == EntityKind::Unite || ck == EntityKind::Instance || ck == EntityKind::Cloner ||
+                ck == EntityKind::Symmetry);
+            if (!top.expanded) {
+                uStack.push_back({top.id, top.input, true});
+                for (EntityId ch : childrenOf(top.id)) {
+                    uStack.push_back({ch, childrenAreInputs || (top.input && ck == EntityKind::Group), false});
                 }
-                if (occs.size() == 1) baked.push_back(eid);
-                if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(eid)});
-            }
-            disableAndHideGenerator(hist);
-            if (recordUndo && !hist.ops.empty()) commitHistory(std::move(hist));
-            if (!baked.empty()) setSelection(baked);
-            return baked;
-        }
-    }
-
-    // Direct CAD / Parametric surface generator bake -> standalone Mesh in 1 Undo!
-    if ((k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
-         k == EntityKind::Boolean || k == EntityKind::Spline ||
-         k == EntityKind::Unite || k == EntityKind::ParamSolid || k == EntityKind::Plant ||
-         k == EntityKind::StockAsset) &&
-        (meshIndices_[gSlot] != kInvalidU32 || k == EntityKind::Plant)) {
-        const EntityId genParent = parentOf(genId);
-        const std::string baseName = names_[gSlot].empty() ? "Baked" : names_[gSlot];
-        SceneFrame bakedLocal = localTransforms_[gSlot];
-        SceneFrame bakedPivot = localPivots_[gSlot];
-        const Vec3d origM = (meshIndices_[gSlot] != kInvalidU32 && canonicalMeshesMut_ &&
-                             meshIndices_[gSlot] < canonicalMeshesMut_->size())
-                                ? (*canonicalMeshesMut_)[meshIndices_[gSlot]].localOrigin
-                                : Vec3d{0.0, 0.0, 0.0};
-        const bool hasOrig = (origM.x != 0.0 || origM.y != 0.0 || origM.z != 0.0);
-        if (hasOrig) {
-            const Vec3d origMm = origM * 1000.0;
-            Mat4d bakedLocalMm = bakedLocal.millimetres();
-            const Vec3d shiftMm = bakedLocalMm.transformVector(origMm);
-            bakedLocalMm.m[12] += shiftMm.x;
-            bakedLocalMm.m[13] += shiftMm.y;
-            bakedLocalMm.m[14] += shiftMm.z;
-            bakedLocal = SceneFrame::fromMm(bakedLocalMm);
-            Mat4d bakedPivotMm = bakedPivot.millimetres();
-            bakedPivotMm.m[12] -= origMm.x;
-            bakedPivotMm.m[13] -= origMm.y;
-            bakedPivotMm.m[14] -= origMm.z;
-            bakedPivot = SceneFrame::fromMm(bakedPivotMm);
-            if (!bakedLocal.finite() || !bakedPivot.finite()) return baked;
-        }
-        EntityCreateDesc md{};
-        md.name        = baseName + "_Editable";
-        md.kind        = EntityKind::Mesh;
-        md.parent      = genParent;
-        md.local       = bakedLocal;
-        md.pivot       = bakedPivot;
-        md.meshIndex   = (meshIndices_[gSlot] != kInvalidU32) ? cloneMeshIndex(meshIndices_[gSlot]) : kInvalidU32;
-        if (hasOrig && md.meshIndex != kInvalidU32 && canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {
-            if (md.meshIndex == meshIndices_[gSlot]) {
-                // Keep original mesh slot untouched so Undo restores generator localOrigin (C-260).
-                CanonicalMesh copy = (*canonicalMeshesMut_)[meshIndices_[gSlot]];
-                copy.localOrigin = {0.0, 0.0, 0.0};
-                copy.provenanceId = nextCanonicalMeshProvenanceId();
-                md.meshIndex = static_cast<u32>(canonicalMeshesMut_->size());
-                canonicalMeshesMut_->push_back(std::move(copy));
             } else {
-                (*canonicalMeshesMut_)[md.meshIndex].localOrigin = {0.0, 0.0, 0.0};
+                const auto kids = childrenOf(top.id);
+                bool allKidsRemoved = !kids.empty();
+                for (EntityId ch : kids) {
+                    if (!uniteConsumedSet.contains(ch.raw)) { allKidsRemoved = false; break; }
+                }
+                if (isOperand || (ck == EntityKind::Group && allKidsRemoved)) {
+                    if (uniteConsumedSet.insert(top.id.raw).second) uniteConsumedSlots.push_back(cs);
+                }
             }
         }
-        md.materialId  = materialIds_[gSlot];
-        md.localSphere = localSpheres_[gSlot];
-        md.colorRgba8  = colorRgba8_[gSlot];
-        md.roughness8  = roughness8_[gSlot];
-        md.metallic8   = metallic8_[gSlot];
-        md.matType     = matTypes_[gSlot];
-        md.flags       = kEntityVisible | kEntityEnabled;
-        const EntityId eid = createEntity(md);
-        if (auto it = materialTags_.find(genId.raw); it != materialTags_.end() && !it->second.empty()) {
-            auto copiedTags = it->second;
-            for (auto& tg : copiedTags) tg.tagUid = allocateFreshGuid();
-            materialTags_[eid.raw] = std::move(copiedTags);
-        }
-        baked.push_back(eid);
+
+        std::vector<SceneNode> cNodes;
+        std::vector<RefEdge> cRefs;
+        std::vector<u32> cSolo;
+        buildConvertInputs(cNodes, cRefs, cSolo);
+        CleanupOptions opts{};
+        opts.ownerSlot            = gSlot;
+        opts.liftExternalDestSlot = parentSlots_[gSlot];
+        opts.liftNestedDestSlot   = gSlot;
+        opts.removeAllDescendants = false;
+        opts.expandConsumedSubtrees = false;
+        opts.soloActive           = solo_.active();
+        CleanupPlan cleanup{};
+        if (planConsumedCleanup(cNodes, cRefs, uniteConsumedSlots, cSolo, opts, cleanup) != Status::Ok) return baked;
+        if (!preflightBakeMeshOrigin(gSlot, before, cleanup)) return baked;
 
         HistoryEntry hist{};
         hist.label = "Make Editable";
-        if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(eid)});
+        applyConvertCleanup(cleanup, &hist, recordUndo);
 
-        disableAndHideGenerator(hist);
-        if (recordUndo && !hist.ops.empty()) commitHistory(std::move(hist));
+        EntitySnapshot after = before;
+        after.kind = EntityKind::Mesh;
+        after.hasUnite = false;
+        after.uniteParams = {};
+        if (canonicalMeshesMut_ && before.meshIndex < canonicalMeshesMut_->size() &&
+            (*canonicalMeshesMut_)[before.meshIndex].hasLocalOrigin()) {
+            if (!bakeMeshOriginIntoSnap(genId, before, after, hist)) return baked;
+        } else {
+            after.meshIndex = cloneMeshIndex(before.meshIndex);
+        }
+        applyConvertedSnapInPlace(genId, after);
+        pushInPlaceUndoOp(hist, targetGuid, before, std::move(after));
+        if (recordUndo) commitHistory(std::move(hist));
+        baked.push_back(genId);
         setSelection(baked);
         return baked;
     }
 
-    if (k != EntityKind::Instance && k != EntityKind::Symmetry && k != EntityKind::Cloner) return baked;
+    // 5. StockAsset & Plant -> IN-PLACE editable Mesh keeping owner GUID & mount pivot (matches PWA bakeLibrary, 1 Undo!)
+    if (k == EntityKind::StockAsset || k == EntityKind::Plant) {
+        const EntitySnapshot before = snapshotEntity(genId);
+        const Guid128 targetGuid = guids_[gSlot];
+        if (k == EntityKind::StockAsset && meshIndices_[gSlot] == kInvalidU32) {
+            // UI multi-child StockAsset hierarchy: combine descendant meshes into genId IN-PLACE!
+            std::vector<EvaluatedOccurrence> occs;
+            for (EntityId ch : childrenOf(genId)) {
+                collectSubtreeMeshes(ch, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, nullptr, false, true, true);
+            }
+            if (occs.empty() || !canonicalMeshesMut_) return baked;
+            Mat4d invGenW{};
+            if (!Mat4d::tryInverseAffine(worldTransforms_[gSlot].metres(), invGenW)) return baked;
+            std::vector<mesh_edit::ConnectSource> srcs;
+            srcs.reserve(occs.size());
+            for (const auto& occ : occs) {
+                if (occ.meshIndex < canonicalMeshesMut_->size() && !(*canonicalMeshesMut_)[occ.meshIndex].indices.empty()) {
+                    srcs.push_back({&(*canonicalMeshesMut_)[occ.meshIndex], Mat4d::mulAffine(invGenW, occ.world), occ.materialId});
+                }
+            }
+            if (srcs.empty()) return baked;
+            CanonicalMesh combined{};
+            if (!mesh_edit::connectMeshes(srcs, combined)) return baked;
+            combined.name = names_[gSlot].empty() ? "Stock" : names_[gSlot];
+            const u32 newMi = static_cast<u32>(canonicalMeshesMut_->size());
+            const BoundingSphere4f sph = combined.sphere;
+            canonicalMeshesMut_->push_back(std::move(combined));
 
-    const EntityId genParent = parentOf(genId);
-    const std::string baseName = names_[gSlot].empty() ? "Baked" : names_[gSlot];
+            std::vector<SceneNode> cNodes;
+            std::vector<RefEdge> cRefs;
+            std::vector<u32> cSolo;
+            buildConvertInputs(cNodes, cRefs, cSolo);
+            CleanupOptions opts{};
+            opts.ownerSlot            = gSlot;
+            opts.liftExternalDestSlot = parentSlots_[gSlot];
+            opts.liftNestedDestSlot   = gSlot;
+            opts.removeAllDescendants = true;
+            opts.soloActive           = solo_.active();
+            CleanupPlan cleanup{};
+            if (planConsumedCleanup(cNodes, cRefs, {}, cSolo, opts, cleanup) != Status::Ok) return baked;
 
-    // Frame contract: Unpacking an internal Instance clones the complete independent source hierarchy
-    // (preserving Groups, Meshes, ParamSplines, parameters, pivots) at the Instance's evaluated placement!
+            HistoryEntry hist{};
+            hist.label = "Make Editable";
+            applyConvertCleanup(cleanup, &hist, recordUndo);
+
+            EntitySnapshot after = before;
+            after.kind = EntityKind::Mesh;
+            after.hasStockAsset = false;
+            after.stockAssetParams = {};
+            after.meshIndex = newMi;
+            after.localSphere = sph;
+            applyConvertedSnapInPlace(genId, after);
+            pushInPlaceUndoOp(hist, targetGuid, before, std::move(after));
+            if (recordUndo) commitHistory(std::move(hist));
+            baked.push_back(genId);
+            setSelection(baked);
+            return baked;
+        }
+        if (meshIndices_[gSlot] != kInvalidU32 || k == EntityKind::Plant) {
+            HistoryEntry hist{};
+            hist.label = "Make Editable";
+            EntitySnapshot after = before;
+            after.kind = EntityKind::Mesh;
+            after.hasPlant = false;
+            after.hasPlantMatBinding = false;
+            after.plantParams = {};
+            after.plantMatBinding = {};
+            after.hasStockAsset = false;
+            after.stockAssetParams = {};
+            if (before.meshIndex != kInvalidU32) {
+                if (canonicalMeshesMut_ && before.meshIndex < canonicalMeshesMut_->size() &&
+                    (*canonicalMeshesMut_)[before.meshIndex].hasLocalOrigin()) {
+                    if (!bakeMeshOriginIntoSnap(genId, before, after, hist)) return baked;
+                } else {
+                    after.meshIndex = cloneMeshIndex(before.meshIndex);
+                }
+            }
+            applyConvertedSnapInPlace(genId, after);
+            pushInPlaceUndoOp(hist, targetGuid, before, std::move(after));
+            if (recordUndo) commitHistory(std::move(hist));
+            baked.push_back(genId);
+            setSelection(baked);
+            return baked;
+        }
+    }
+
+    // 6. Legacy fallback for Spline with generated mesh (in-place -> Mesh)
+    if (k == EntityKind::Spline && meshIndices_[gSlot] != kInvalidU32) {
+        const EntitySnapshot before = snapshotEntity(genId);
+        const Guid128 targetGuid = guids_[gSlot];
+        HistoryEntry hist{};
+        hist.label = "Make Editable";
+        EntitySnapshot after = before;
+        after.kind = EntityKind::Mesh;
+        after.hasSpline = false;
+        after.splineData = {};
+        if (!bakeMeshOriginIntoSnap(genId, before, after, hist)) return baked;
+        applyConvertedSnapInPlace(genId, after);
+        pushInPlaceUndoOp(hist, targetGuid, before, std::move(after));
+        if (recordUndo) commitHistory(std::move(hist));
+        baked.push_back(genId);
+        setSelection(baked);
+        return baked;
+    }
+
+    if (k != EntityKind::Instance && k != EntityKind::Symmetry && k != EntityKind::Cloner && k != EntityKind::Group) {
+        return baked;
+    }
+
+    // 7. Internal Instance -> IN-PLACE Group with complete independent authored source hierarchy
     if (k == EntityKind::Instance) {
         if (const auto* ip = instanceParams(genId); ip && ip->sourceGuid.isValid()) {
             const EntityId src = findByGuid(ip->sourceGuid);
@@ -3403,7 +3512,6 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                             if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
                         }
                         if (ownMat != kInvalidU32) {
-                            // Owner/ancestor material on Instance overrides source material and face masks (C-113 / C54-03).
                             copy.materialId = (si == 0) ? ownMat : kInvalidU32;
                             copy.materialTags.clear();
                             if (canonicalMeshesMut_ && copy.meshIndex < canonicalMeshesMut_->size()) {
@@ -3433,16 +3541,111 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 }
             }
         }
-    }
-
-    std::vector<EvaluatedOccurrence> occs;
-    if (!collectGeneratorOccurrencesFor(genId, occs, true)) return baked;
-    if (occs.empty()) return baked;
-    if (occs.size() > ExpansionBudget::available() / (sizeof(EntitySnapshot) + 256u)) {
         return baked;
     }
 
-    // In-place conversion of Cloner / Symmetry into Group (matches PWA bakeCloner, 1 Undo).
+    // 8. Group / Cloner / Symmetry -> IN-PLACE Group of editable evaluated meshes AND curves!
+    // Evaluate Cloner/Symmetry occurrences FIRST so lastGeneratorErrors_ reflects live params
+    // (not a stale error cleared by a recent setClonerParams/setSymmetryParams call).
+    std::vector<EvaluatedOccurrence> occs;
+    if (k == EntityKind::Group) {
+        for (EntityId ch : childrenOf(genId)) {
+            collectSubtreeMeshes(ch, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, nullptr, false, true, true);
+        }
+    } else {
+        if (!collectGeneratorOccurrencesFor(genId, occs, true)) return baked;
+    }
+
+    std::vector<SceneNode> cNodes;
+    std::vector<RefEdge> cRefs;
+    std::vector<u32> cSolo;
+    buildConvertInputs(cNodes, cRefs, cSolo);
+    CleanupOptions cleanOpts{};
+    cleanOpts.ownerSlot            = gSlot;
+    cleanOpts.liftExternalDestSlot = parentSlots_[gSlot];
+    cleanOpts.liftNestedDestSlot   = gSlot;
+    cleanOpts.removeAllDescendants = true;
+    cleanOpts.soloActive           = solo_.active();
+    ConvertPlan cPlan{};
+    if (planConvert(cNodes, cRefs, gSlot, {}, cSolo, cleanOpts, false, cPlan) != Status::Ok ||
+        cPlan.action != ConvertAction::BakeReplicaGroup) {
+        return baked;
+    }
+
+    // Also collect bare curve occurrences (Spline / ParamSpline without generated mesh) under Group/Symmetry
+    // so curve children are preserved alongside meshes (matching PWA bakeCloner).
+    struct BakedCurveOcc {
+        std::string    name;
+        Mat4d          localMetres = Mat4d::identity();
+        SceneFrame     pivot{};
+        SplineCageData cage{};
+        f64            approxDeg = 10.0;
+    };
+    std::vector<BakedCurveOcc> curveOccs;
+    const Mat4d genWorld = worldTransforms_[gSlot].metres();
+    Mat4d invGenW{};
+    if (!Mat4d::tryInverseAffine(genWorld, invGenW)) return baked;
+    if (k == EntityKind::Group || k == EntityKind::Symmetry) {
+        std::vector<Mat4d> mirrors;
+        mirrors.push_back(Mat4d::identity());
+        if (k == EntityKind::Symmetry) {
+            if (const auto* sp = symmetryParams(genId)) {
+                const bool axes[3] = {sp->axisX, sp->axisY, sp->axisZ};
+                for (int a = 0; a < 3; ++a) {
+                    if (!axes[a]) continue;
+                    Mat4d refl = Mat4d::identity();
+                    refl.m[a * 5] = -1.0;
+                    std::vector<Mat4d> expanded;
+                    expanded.reserve(mirrors.size() * 2u);
+                    for (const auto& m : mirrors) {
+                        expanded.push_back(m);
+                        expanded.push_back(Mat4d::mulAffine(refl, m));
+                    }
+                    mirrors = std::move(expanded);
+                }
+            }
+        }
+        std::vector<EntityId> cStack;
+        for (EntityId ch : childrenOf(genId)) cStack.push_back(ch);
+        std::reverse(cStack.begin(), cStack.end());
+        while (!cStack.empty()) {
+            const EntityId cur = cStack.back();
+            cStack.pop_back();
+            if (!isAlive(cur)) continue;
+            const u32 cs = handles_.toDense(cur);
+            if ((flags_[cs] & kEntityEnabled) == 0u) continue;
+            const EntityKind ck = kinds_[cs];
+            if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline) {
+                if (meshIndices_[cs] != kInvalidU32) continue;
+                SplineCageData cage{};
+                f64 approxDeg = 10.0;
+                if (const auto* sd = splineData(cur); sd && !sd->cage.vertices.empty()) {
+                    cage = sd->cage;
+                    approxDeg = sd->approxAngleDeg;
+                } else if (const auto* ps = paramSplineDesc(cur)) {
+                    parametric::generateParamSpline(*ps, cage);
+                    approxDeg = ps->approxAngleDeg;
+                }
+                if (!cage.vertices.empty()) {
+                    const Mat4d relM = Mat4d::mulAffine(invGenW, worldTransforms_[cs].metres());
+                    for (const auto& mir : mirrors) {
+                        curveOccs.push_back({names_[cs], Mat4d::mulAffine(mir, relM), localPivots_[cs], cage, approxDeg});
+                    }
+                }
+            } else if (ck == EntityKind::Group) {
+                auto kids = childrenOf(cur);
+                std::reverse(kids.begin(), kids.end());
+                for (EntityId ch : kids) cStack.push_back(ch);
+            }
+        }
+    }
+
+    if (k != EntityKind::Group && occs.empty() && curveOccs.empty()) return baked;
+    const size_t totalCreated = occs.size() + curveOccs.size();
+    if (totalCreated > ExpansionBudget::available() / (sizeof(EntitySnapshot) + 256u)) {
+        return baked;
+    }
+
     struct SourceMeta {
         std::string name;
         SceneFrame pivot{};
@@ -3465,12 +3668,10 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
 
     const EntitySnapshot before = snapshotEntity(genId);
     const Guid128 targetGuid = guids_[gSlot];
-    const Mat4d genWorld = worldTransforms_[gSlot].metres();
-    const Mat4d invGenW = Mat4d::inverseAffine(genWorld);
 
     HistoryEntry hist{};
     hist.label = "Make Editable";
-    removeBakedDescendants(genParent, hist);
+    applyConvertCleanup(cPlan.cleanup, &hist, recordUndo);
 
     EntitySnapshot after = before;
     after.kind = EntityKind::Group;
@@ -3482,25 +3683,14 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     after.meshIndex = kInvalidU32;
     applyConvertedSnapInPlace(genId, after);
     lastGeneratorErrors_.erase(genId.raw);
-    if (recordUndo) {
-        HistoryCustomOp op{};
-        op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
-        auto restore = [targetGuid](SceneStore& self, const EntitySnapshot& snap) {
-            if (const EntityId e = self.findByGuid(targetGuid); e.isValid()) {
-                self.applyConvertedSnapInPlace(e, snap);
-                self.selectSingle(e);
-            }
-        };
-        op.sceneUndoFn = [restore, before](SceneStore& self) { restore(self, before); };
-        op.sceneRedoFn = [restore, after = std::move(after)](SceneStore& self) { restore(self, after); };
-        hist.ops.push_back(std::move(op));
-    }
+    pushInPlaceUndoOp(hist, targetGuid, before, std::move(after));
 
+    size_t childCounter = 0u;
     for (size_t i = 0; i < occs.size(); ++i) {
         const auto& occ = occs[i];
         const auto& sm = srcMeta[i];
         EntityCreateDesc md{};
-        md.name        = (sm.name.empty() ? std::string("Object") : sm.name) + " " + std::to_string(i + 1);
+        md.name        = (sm.name.empty() ? std::string("Object") : sm.name) + " " + std::to_string(++childCounter);
         md.kind        = EntityKind::Mesh;
         md.parent      = genId;
         md.local       = Mat4d::mulAffine(invGenW, occ.world);
@@ -3518,6 +3708,21 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             for (auto& tg : copiedTags) tg.tagUid = allocateFreshGuid();
             materialTags_[eid.raw] = std::move(copiedTags);
         }
+        if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(eid)});
+    }
+    for (auto& co : curveOccs) {
+        EntityCreateDesc cd{};
+        cd.name        = (co.name.empty() ? std::string("Spline") : co.name) + " " + std::to_string(++childCounter);
+        cd.kind        = EntityKind::Spline;
+        cd.parent      = genId;
+        cd.local       = co.localMetres;
+        cd.pivot       = co.pivot;
+        cd.flags       = kEntityVisible | kEntityEnabled;
+        cd.splineData.cage           = std::move(co.cage);
+        cd.splineData.isSurfacePatch = false;
+        cd.splineData.approxAngleDeg = co.approxDeg;
+        cd.localSphere = spline_edit::computeCageSphere(cd.splineData.cage);
+        const EntityId eid = createEntity(cd);
         if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(eid)});
     }
 
@@ -3681,7 +3886,10 @@ bool SceneStore::bakeQuadPatchTagToSplinePatchWithUndo(EntityId id,
         op.meshLeases.push_back(mIdx);
         if (undoMi != mIdx) op.meshLeases.push_back(undoMi);
         op.sceneUndoFn = [&meshes, ownerGuid, undoMi, undoSnap, beforeMesh](SceneStore& self) {
-            if (undoMi < meshes.size()) meshes[undoMi] = beforeMesh;
+            if (undoMi < meshes.size()) {
+                meshes[undoMi] = beforeMesh;
+                meshes[undoMi].provenanceId = nextCanonicalMeshProvenanceId();
+            }
             if (const EntityId e = self.findByGuid(ownerGuid); e.isValid() && self.isAlive(e)) {
                 self.applyConvertedSnapInPlace(e, undoSnap);
                 self.selectSingle(e);

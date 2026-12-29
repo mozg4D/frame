@@ -1570,149 +1570,38 @@ int main(int argc, char** argv) {
         }
     };
 
-    auto bakeQuadPatch = [&](EntityId target, u32 slot, const QuadPatchTag& tag, u32 mIdx) -> editor::CommandResult {
-        const u32 cells = tag.cells;
-        const CanonicalMesh& srcMesh = (tag.hasSourceBackup && tag.sourceBackup) ? *tag.sourceBackup : assets.canonical[mIdx];
-        const auto qp = cad::QuadSplinePatchParams::forMesh(srcMesh, cells);
-        const u32 subdiv = qp.subdiv;
-        SplineCageData bakedCage{};
-        if (tag.liveCage && tag.appliedCells == cells) {
-            bakedCage = *tag.liveCage;
-        } else {
-            if (!cad::convertMeshToQuadSplinePatch(srcMesh, qp, bakedCage, &jobs, nullptr, nullptr,
-                                                   quadPatchGpuFn, tag.cachedBvh.get())) {
-                return {false, "Quad Patch bake failed"};
-            }
-        }
-        if (tag.hasSourceBackup && tag.sourceBackup) {
-            assets.canonical[mIdx] = *tag.sourceBackup;
-            assets.rebuildMesh(mIdx);
-            gpuMeshesDirty = true;
-        }
-        EntityCreateDesc origDesc{};
-        origDesc.name        = scene.names()[slot];
-        origDesc.guid        = scene.guids()[slot];
-        origDesc.kind        = scene.kinds()[slot];
-        origDesc.parent      = scene.parentOf(target);
-        origDesc.local       = scene.localFrames()[slot];
-        origDesc.pivot       = scene.pivotFrames()[slot];
-        origDesc.meshIndex   = mIdx;
-        origDesc.materialId  = scene.materialIds()[slot];
-        origDesc.localSphere = assets.spheres[mIdx];
-        origDesc.colorRgba8  = scene.colors()[slot];
-        origDesc.flags       = scene.flags()[slot];
-
-        EntityCreateDesc patchDesc{};
-        patchDesc.name                      = origDesc.name;
-        patchDesc.guid                      = scene.allocateFreshGuid();
-        patchDesc.kind                      = EntityKind::SplinePatch;
-        patchDesc.parent                    = origDesc.parent;
-        patchDesc.local                     = origDesc.local;
-        patchDesc.pivot                     = origDesc.pivot;
-        patchDesc.materialId                = origDesc.materialId;
-        patchDesc.colorRgba8                = origDesc.colorRgba8;
-        patchDesc.flags                     = origDesc.flags;
-        patchDesc.splineData.cage           = std::move(bakedCage);
-        patchDesc.splineData.isSurfacePatch = true;
-        patchDesc.splineData.subdiv         = subdiv;
-        patchDesc.splinePatchParams.mode    = SplinePatchMode::Organic;
-        patchDesc.splinePatchParams.subdiv  = subdiv;
-        patchDesc.splinePatchParams.autoLod = false;
-        patchDesc.localSphere               = spline_edit::computeCageSphere(patchDesc.splineData.cage);
-
-        const u32 savedCells   = cells;
-        const Guid128 origGuid = origDesc.guid;
-        const Guid128 patchGuid = patchDesc.guid;
-        scene.destroyEntity(target);
-        const EntityId pid = scene.createEntity(patchDesc);
-        scene.selectSingle(pid);
-        scene.markCadDirty();
-
-        HistoryEntry he{};
-        he.label = "Bake Quad Patch";
-        HistoryCustomOp op{};
-        op.approxBytes = 4096u;
-        if (origDesc.meshIndex != kInvalidU32)  op.meshLeases.push_back(origDesc.meshIndex);
-        if (patchDesc.meshIndex != kInvalidU32) op.meshLeases.push_back(patchDesc.meshIndex);
-        op.undoFn = [s = &scene, origDesc, patchGuid, savedCells]() {
-            if (EntityId p = s->findByGuid(patchGuid); p.isValid()) s->destroyEntity(p);
-            EntityId e = s->createEntity(origDesc);
-            auto& q = s->ensureQuadPatchTag(e);
-            q.cells = savedCells;
-            s->selectSingle(e);
-            s->markCadDirty();
-        };
-        op.redoFn = [s = &scene, patchDesc, origGuid]() {
-            if (EntityId e = s->findByGuid(origGuid); e.isValid()) s->destroyEntity(e);
-            EntityId p = s->createEntity(patchDesc);
-            s->selectSingle(p);
-            s->markCadDirty();
-        };
-        he.ops.push_back(std::move(op));
-        scene.commitHistory(std::move(he));
-        return {true, "Baked Quad Patch to editable SplinePatch", pid};
-    };
-    std::function<editor::CommandResult(EntityId)> performMakeEditableTarget;
     auto performConnectOrMakeEditable = [&]() {
         const EntityId sel = scene.selectedEntity();
         if (!sel.isValid() || !scene.isAlive(sel)) return;
-        for (EntityId sid : scene.selectedEntities()) {
+        const auto sels = scene.selectedEntities();
+        for (EntityId sid : sels) {
             if (scene.resolveMorphOwner(sid).isValid()) {
-                statusBanner = "Cannot convert object with Morph Tag (remove Morph Tag first)";
+                statusBanner = "Finish or remove Morph before changing topology";
                 editorUi.showToast(statusBanner);
                 return;
             }
         }
-        if (auto* qt = scene.quadPatchTag(sel)) {
-            const u32 slot = scene.toDense(sel);
-            const u32 mIdx = scene.meshIndices()[slot];
-            if (mIdx < assets.canonical.size()) {
-                const auto result = bakeQuadPatch(sel, slot, *qt, mIdx);
-                if (result.ok) editorUi.scrollToSelected(scene);
-                statusBanner = result.ok ? "Baked Quad Patch to editable Spline Patch" : result.message;
-                return;
-            }
-        }
-        const auto sels = scene.selectedEntities();
-        const EntityKind k = scene.kinds()[scene.toDense(sel)];
-        // Single-selection generator / Group / FileInstance -> Make Editable or Connect Group
+        editor::CommandResult r{};
         if (sels.size() <= 1u) {
+            const EntityKind k = scene.kinds()[scene.toDense(sel)];
             if (k == EntityKind::Group) {
-                auto r = cmdBus.dispatch("scene.connect", {{"ids", std::vector<EntityId>{sel}}});
-                assets.syncAppendedFromCanonical();
-                syncGpuMeshes();
-                scene.evaluateHierarchy(jobs);
-                editorUi.scrollToSelected(scene);
-                statusBanner = r.message;
-                return;
+                r = cmdBus.dispatch("scene.connect", {{"ids", std::vector<EntityId>{sel}}});
+            } else {
+                r = cmdBus.dispatch("scene.convert", {{"id", sel}});
             }
-            if (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner ||
-                k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
-                k == EntityKind::Boolean || k == EntityKind::SplinePatch || k == EntityKind::Unite ||
-                k == EntityKind::ParamSolid || k == EntityKind::ParamSpline || k == EntityKind::Plant ||
-                k == EntityKind::StockAsset ||
-                (k == EntityKind::Spline && scene.meshIndices()[scene.toDense(sel)] != kInvalidU32)) {
-                auto r = performMakeEditableTarget(sel);
-                assets.syncAppendedFromCanonical();
-                syncGpuMeshes();
-                statusBanner = r.message;
-                editorUi.scrollToSelected(scene);
-                return;
-            }
+        } else {
+            r = cmdBus.dispatch("scene.connect", {{"ids", sels}});
         }
-        // Connect >=2 selected polygon meshes or splines (consumes unreferenced sources, preserves UVs/masks/winding/parent in 1 Undo!)
-        if (sels.size() >= 2u) {
-            auto r = cmdBus.dispatch("scene.connect", {{"ids", sels}});
-            if (r.ok) {
-                assets.syncAppendedFromCanonical();
-                syncGpuMeshes();
-                scene.evaluateHierarchy(jobs);
-                editorUi.scrollToSelected(scene);
-                statusBanner = r.message;
-                return;
-            }
+        if (r.ok) {
+            scene.evaluateHierarchy(jobs);
+            scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+            assets.syncAppendedFromCanonical();
+            syncGpuMeshes();
+            editorUi.scrollToSelected(scene);
         }
-        statusBanner = "Select 2+ meshes/splines to Connect, or a generator/group to Make Editable";
+        statusBanner = r.message.empty()
+            ? "Select 2+ meshes/splines to Connect, or a generator/group to Make Editable"
+            : r.message;
     };
 
     auto performSplineToggleSmooth = [&]() {
@@ -4165,46 +4054,6 @@ int main(int argc, char** argv) {
             const char* code = nullptr;
             const bool merged = loadSceneFile(pathFromUtf8(u), true, true, &code);
             return {merged, statusBanner, EntityId::invalid(), code};
-        });
-    performMakeEditableTarget = [&](EntityId target) -> editor::CommandResult {
-        if (!target.isValid() || !scene.isAlive(target)) return {false, "No entity selected"};
-        if (!scene.ensureFullPatchMeshes(assets.canonical)) return {false, "Cannot resolve full patch detail"};
-        const u32 slot = scene.toDense(target);
-        if (auto* qt = scene.quadPatchTag(target)) {
-            const u32 mIdx = scene.meshIndices()[slot];
-            if (mIdx < assets.canonical.size()) return bakeQuadPatch(target, slot, *qt, mIdx);
-        }
-        if (scene.kinds()[slot] == EntityKind::Instance) {
-            std::string error;
-            if (!fileInstanceMgr.makeInstancesEditable(scene, assets.canonical, jobs, currentFilePath.parent_path(),
-                                                       {&target, 1}, error)) return {false, std::move(error)};
-            assets.syncAppendedFromCanonical();
-            gpuMeshesDirty = true;
-            return {true, "Localized Instance", target};
-        }
-        // Evaluate hierarchy and CAD generators BEFORE baking so dirty/reloaded/undone
-        // nested generators have fresh meshes ready (C-142).
-        scene.evaluateHierarchy(jobs);
-        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
-        const auto baked = scene.bakeGeneratorToEntities(target, true);
-        if (baked.empty()) return {false, "Selected entity is not an active generator"};
-        assets.syncAppendedFromCanonical();
-        gpuMeshesDirty = true;
-        return {true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked[0]};
-    };
-    cmdBus.registerCommand({"scene.convert", "Convert generator/parametric object or recursively localize external FileInstance (Make Editable)",
-        {{"id", editor::ArgType::EntityId, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const EntityId target = *editor::CommandBus::getArg<EntityId>(args, "id");
-            auto res = performMakeEditableTarget(target);
-            if (res.ok) {
-                scene.evaluateHierarchy(jobs);
-                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
-                const EntityId eid = (res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) ? res.affectedEntity
-                                   : (scene.isAlive(target) ? target : EntityId::invalid());
-                res.affectedEntity = eid;
-            }
-            return res;
         });
     // Keep the last submitted UI for each swap chain. These fully initialized
     // quads also describe custom controls, clipped text and viewport overlays.

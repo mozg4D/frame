@@ -21005,11 +21005,280 @@ static void testU4jCopyPasteDuplicate() {
     }
 }
 
+static void testU4kConvertAndConnect() {
+    using namespace frame::editor;
+    using namespace frame::editor::convert;
+    std::printf("Running U4k portable convert/connect & localOrigin tests...\n");
+
+    // 1. classifyConvert across kinds + error/QuadPatch flags
+    CHECK(classifyConvert(ConvertKind::ParamSpline, kFlagEnabled) == ConvertAction::ParamSplineToSpline, "U4k classify ParamSpline");
+    CHECK(classifyConvert(ConvertKind::ParamSolid, kFlagEnabled) == ConvertAction::SolidOrProfileToPatch, "U4k classify ParamSolid");
+    CHECK(classifyConvert(ConvertKind::Extrude, kFlagEnabled) == ConvertAction::SolidOrProfileToPatch, "U4k classify Extrude");
+    CHECK(classifyConvert(ConvertKind::SplinePatch, kFlagEnabled) == ConvertAction::PatchToMesh, "U4k classify SplinePatch");
+    CHECK(classifyConvert(ConvertKind::Unite, kFlagEnabled | kFlagHasMesh) == ConvertAction::UniteToMesh, "U4k classify Unite");
+    CHECK(classifyConvert(ConvertKind::Boolean, kFlagEnabled | kFlagHasMesh) == ConvertAction::BooleanToMesh, "U4k classify Boolean 3D");
+    CHECK(classifyConvert(ConvertKind::Boolean, kFlagEnabled | kFlagHasSpline) == ConvertAction::BooleanToSpline, "U4k classify Boolean 2D");
+    CHECK(classifyConvert(ConvertKind::Plant, kFlagEnabled) == ConvertAction::AssetToMesh, "U4k classify Plant");
+    CHECK(classifyConvert(ConvertKind::StockAsset, kFlagEnabled) == ConvertAction::AssetToMesh, "U4k classify StockAsset");
+    CHECK(classifyConvert(ConvertKind::Instance, kFlagEnabled) == ConvertAction::UnpackInstance, "U4k classify Instance");
+    CHECK(classifyConvert(ConvertKind::Group, kFlagEnabled) == ConvertAction::BakeReplicaGroup, "U4k classify Group");
+    CHECK(classifyConvert(ConvertKind::Mesh, kFlagEnabled | kFlagHasQuadPatch) == ConvertAction::QuadPatchToPatch, "U4k classify QuadPatch");
+    CHECK(classifyConvert(ConvertKind::Mesh, kFlagEnabled, true) == ConvertAction::MeshToPatch, "U4k classify plain Mesh recognize");
+    CHECK(classifyConvert(ConvertKind::Mesh, kFlagEnabled, false) == ConvertAction::Unsupported, "U4k classify plain Mesh disallowed");
+    CHECK(classifyConvert(ConvertKind::Cloner, kFlagEnabled | kFlagHasBuildError) == ConvertAction::RejectError, "U4k classify buildError");
+    CHECK(classifyConvert(ConvertKind::Light, kFlagEnabled) == ConvertAction::Unsupported, "U4k classify Light unsupported");
+
+    // 2. planConsumedCleanup: transitive external refs + Target protection + post-order + Solo exit
+    {
+        // 0: Boolean (owner), 1: InnerInst (child of 0), 2: LeafMesh (child of 0),
+        // 3: TargetKeptMesh (child of 0), 4: OutsideInst -> 1, 5: OutsideTarget -> 3, 6: DisposableMesh (child of 0)
+        // InnerInst(1) -> LeafMesh(2), so keeping 1 transitively keeps 2!
+        std::vector<SceneNode> ns = {
+            {kInvalidU32, 0, ConvertKind::Boolean, kFlagEnabled | kFlagHasMesh},
+            {0u, 1, ConvertKind::Instance, kFlagEnabled},
+            {0u, 2, ConvertKind::Mesh, kFlagEnabled | kFlagHasMesh},
+            {0u, 3, ConvertKind::Mesh, kFlagEnabled | kFlagHasMesh},
+            {kInvalidU32, 4, ConvertKind::Instance, kFlagEnabled},
+            {kInvalidU32, 5, ConvertKind::Target, kFlagEnabled},
+            {0u, 6, ConvertKind::Mesh, kFlagEnabled | kFlagHasMesh},
+        };
+        std::vector<RefEdge> refs = {
+            {4u, 1u, RefKind::Instance},
+            {1u, 2u, RefKind::Instance},
+            {5u, 3u, RefKind::Target},
+        };
+        CleanupOptions opts{};
+        opts.ownerSlot            = 0u;
+        opts.liftExternalDestSlot = kInvalidU32;
+        opts.liftNestedDestSlot   = 0u;
+        opts.removeAllDescendants = true;
+        opts.soloActive           = true;
+        std::array<u32, 1> soloLive = {6u};
+        CleanupPlan plan{};
+        const auto st = planConsumedCleanup(ns, refs, {}, soloLive, opts, plan);
+        CHECK(st == Status::Ok, "U4k transitive cleanup ok");
+        CHECK(plan.keepExternalMask[1] == 1u && plan.keepExternalMask[2] == 1u &&
+              plan.keepExternalMask[3] == 1u && plan.keepExternalMask[6] == 0u,
+              "U4k transitive external-ref closure preserves InnerInst(1), LeafMesh(2), and Target-kept Mesh(3)");
+        CHECK(plan.deleteOrder.size() == 1u && plan.deleteOrder[0] == 6u, "U4k only unreferenced slot 6 deleted");
+        CHECK(plan.liftOps.size() == 3u, "U4k lifts all 3 externally-referenced top-level slots to root");
+        CHECK(plan.soloExited, "U4k C-26 solo exits when last soloed slot 6 deleted");
+
+        // Cycle rejection
+        ns[0].parent = 1u;
+        CHECK(planConsumedCleanup(ns, refs, {}, {}, opts, plan) == Status::InvalidInput, "U4k cycle rejected");
+    }
+
+    // 3. planConnect: antichain dedup, Morph rejection, MergePatches, mixed families
+    {
+        std::vector<SceneNode> ns = {
+            {kInvalidU32, 0, ConvertKind::Group, kFlagEnabled},       // 0
+            {0u, 1, ConvertKind::Mesh, kFlagEnabled},                 // 1 (child of 0)
+            {kInvalidU32, 2, ConvertKind::SplinePatch, kFlagEnabled}, // 2
+            {kInvalidU32, 3, ConvertKind::SplinePatch, kFlagEnabled}, // 3
+            {kInvalidU32, 4, ConvertKind::Spline, kFlagEnabled},      // 4
+            {kInvalidU32, 5, ConvertKind::ParamSpline, kFlagEnabled}, // 5
+            {kInvalidU32, 6, ConvertKind::Light, kFlagEnabled},       // 6
+        };
+        ConnectPlan cp{};
+        std::array<u32, 6> req = {0u, 1u, 2u, 3u, 4u, 5u};
+        CHECK(planConnect(ns, req, cp) == Status::Ok, "U4k planConnect mixed ok");
+        CHECK(cp.roots.size() == 5u && cp.roots[0] == 0u && cp.roots[1] == 2u, "U4k antichain drops child 1 under root 0");
+        CHECK(cp.steps.size() == 3u &&
+              cp.steps[0].kind == ConnectStepKind::ConnectReplicaGroup &&
+              cp.steps[1].kind == ConnectStepKind::MergePatches &&
+              cp.steps[2].kind == ConnectStepKind::MergeSplines,
+              "U4k planConnect emits ReplicaGroup + MergePatches + MergeSplines in order");
+
+        // Morph tag rejection on multi-merge
+        ns[3].flags |= kFlagHasMorphTag;
+        CHECK(planConnect(ns, std::array<u32, 2>{2u, 3u}, cp) == Status::RejectMorph, "U4k planConnect rejects Morph merge");
+
+        // Unsupported Light rejection
+        CHECK(planConnect(ns, std::array<u32, 1>{6u}, cp) == Status::Unsupported, "U4k planConnect rejects Light");
+    }
+
+    // 4. bakeLocalOriginFrame exact Float64 math + finiteness check
+    {
+        PackedFrame loc{2,0,0, 0,3,0, 0,0,4, 100,200,300};
+        PackedFrame piv{1,0,0, 0,1,0, 0,0,1, 10,20,30};
+        PackedFrame ch{1,0,0, 0,1,0, 0,0,1, 50,60,70};
+        LocalOriginBakeResult res{};
+        CHECK(bakeLocalOriginFrame(loc, piv, {5.0, -10.0, 2.5}, std::array<PackedFrame, 1>{ch}, res) == Status::Ok,
+              "U4k bakeLocalOriginFrame ok");
+        CHECK(std::abs(res.ownerLocalMm[9] - 110.0) < 1e-12 &&
+              std::abs(res.ownerLocalMm[10] - 170.0) < 1e-12 &&
+              std::abs(res.ownerLocalMm[11] - 310.0) < 1e-12 &&
+              std::abs(res.ownerPivotMm[9] - 5.0) < 1e-12 &&
+              std::abs(res.ownerPivotMm[10] - 30.0) < 1e-12 &&
+              std::abs(res.childLocalsMm[0][9] - 45.0) < 1e-12 &&
+              std::abs(res.childLocalsMm[0][10] - 70.0) < 1e-12,
+              "U4k bakeLocalOriginFrame exact Float64 mm transform");
+        CHECK(bakeLocalOriginFrame(loc, piv, {std::numeric_limits<f64>::quiet_NaN(), 0, 0}, {}, res) == Status::InvalidInput,
+              "U4k bakeLocalOriginFrame rejects NaN");
+    }
+
+    // 5. End-to-end SceneStore + CommandBus: in-place Unite, ParamSpline approxAngle, Group(mesh+curve), 2-SplinePatch connect
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        SceneClipboard clip;
+        sc.setCanonicalMeshesRef(&ms);
+        CommandBus bus;
+        registerCoreSceneCommands(bus, sc, &clip, &ms);
+        JobSystem jobs(1);
+
+        // 5a. ParamSpline Make Editable preserves approxAngleDeg = 5.0
+        const auto cr = bus.dispatch("scene.create", {{"type", std::string("circle")}, {"params", std::string("{\"angle approximation\":5}")}});
+        CHECK(cr.ok && cr.affectedEntity.isValid(), "U4k create circle");
+        const Guid128 circGuid = sc.guids()[sc.toDense(cr.affectedEntity)];
+        const auto convC = bus.dispatch("scene.convert", {{"id", cr.affectedEntity}});
+        CHECK(convC.ok && convC.affectedEntity == cr.affectedEntity &&
+              sc.guids()[sc.toDense(cr.affectedEntity)] == circGuid &&
+              sc.kinds()[sc.toDense(cr.affectedEntity)] == EntityKind::Spline &&
+              sc.splineData(cr.affectedEntity) && std::abs(sc.splineData(cr.affectedEntity)->approxAngleDeg - 5.0) < 1e-9,
+              "U4k ParamSpline convert keeps GUID and 5 deg approxAngleDeg");
+
+        // 5b. Unite Make Editable IN-PLACE keeping GUID + external Instance keeps operand alive + Undo/Redo!
+        CHECK(bus.dispatch("scene.new").ok, "U4k clear for Unite");
+        const auto b1 = bus.dispatch("scene.create", {{"type", std::string("cube")}});
+        const auto b2 = bus.dispatch("scene.create", {{"type", std::string("cube")}});
+        sc.setLocalTransform(b2.affectedEntity, Mat4d::translation({0.04, 0.0, 0.0}));
+        const auto u = bus.dispatch("scene.create", {{"type", std::string("unite")},
+            {"inputs", std::vector<EntityId>{b1.affectedEntity, b2.affectedEntity}},
+            {"params", std::string("{\"resolution\":32}")}});
+        const Guid128 uGuid = sc.guids()[sc.toDense(u.affectedEntity)];
+        const Guid128 b1Guid = sc.guids()[sc.toDense(b1.affectedEntity)];
+        const Guid128 b2Guid = sc.guids()[sc.toDense(b2.affectedEntity)];
+        const auto extInst = bus.dispatch("scene.create", {{"type", std::string("instance")},
+            {"params", std::string("{\"object\":\"") + b1Guid.toHex() + "\"}"}});
+        CHECK(extInst.ok, "U4k create external Instance referencing Unite operand");
+        const auto convU = bus.dispatch("scene.convert", {{"id", u.affectedEntity}});
+        CHECK(convU.ok && convU.affectedEntity == u.affectedEntity &&
+              sc.guids()[sc.toDense(u.affectedEntity)] == uGuid &&
+              sc.kinds()[sc.toDense(u.affectedEntity)] == EntityKind::Mesh,
+              "U4k Unite converts IN-PLACE keeping exact GUID");
+        CHECK(sc.findByGuid(b1Guid).isValid() && !sc.parentOf(sc.findByGuid(b1Guid)).isValid() &&
+              !sc.findByGuid(b2Guid).isValid(),
+              "U4k Unite bake preserves externally referenced operand (lifted to root) and removes unreferenced operand");
+        CHECK(sc.undo() && sc.kinds()[sc.toDense(sc.findByGuid(uGuid))] == EntityKind::Unite &&
+              sc.findByGuid(b2Guid).isValid(),
+              "U4k Unite convert Undo restores Unite and removed operand");
+        CHECK(sc.redo() && sc.kinds()[sc.toDense(sc.findByGuid(uGuid))] == EntityKind::Mesh &&
+              !sc.findByGuid(b2Guid).isValid(),
+              "U4k Unite convert Redo restores baked Mesh");
+
+        // 5c. Group Make Editable preserves BOTH mesh and curve children in-place!
+        CHECK(bus.dispatch("scene.new").ok, "U4k clear for Group bake");
+        const auto gm = bus.dispatch("scene.create", {{"type", std::string("cube")}});
+        const auto gs = bus.dispatch("scene.create", {{"type", std::string("square")}});
+        const auto grp = bus.dispatch("scene.group", {{"ids", std::vector<EntityId>{gm.affectedEntity, gs.affectedEntity}}});
+        const Guid128 grpGuid = sc.guids()[sc.toDense(grp.affectedEntity)];
+        const auto convG = bus.dispatch("scene.convert", {{"id", grp.affectedEntity}});
+        CHECK(convG.ok && convG.affectedEntity == grp.affectedEntity &&
+              sc.guids()[sc.toDense(grp.affectedEntity)] == grpGuid &&
+              sc.kinds()[sc.toDense(grp.affectedEntity)] == EntityKind::Group,
+              "U4k Group converts in-place keeping GUID");
+        bool sawMesh = false, sawSpline = false;
+        for (EntityId ch : sc.childrenOf(grp.affectedEntity)) {
+            const EntityKind ck = sc.kinds()[sc.toDense(ch)];
+            if (ck == EntityKind::Mesh) sawMesh = true;
+            if (ck == EntityKind::Spline) sawSpline = true;
+        }
+        CHECK(sawMesh && sawSpline, "U4k Group convert preserves BOTH baked mesh and baked curve");
+
+        // 5d. scene.connect 2 SplinePatches -> 1 SplinePatch (NOT polygon mesh!) + PromotedObjects + Undo!
+        CHECK(bus.dispatch("scene.new").ok, "U4k clear for SplinePatch connect");
+        const auto p1 = bus.dispatch("scene.create", {{"type", std::string("cube")}});
+        const auto p2 = bus.dispatch("scene.create", {{"type", std::string("cube")}});
+        sc.setLocalTransform(p2.affectedEntity, Mat4d::translation({0.2, 0.0, 0.0}));
+        CHECK(bus.dispatch("scene.convert", {{"id", p1.affectedEntity}}).ok &&
+              bus.dispatch("scene.convert", {{"id", p2.affectedEntity}}).ok,
+              "U4k convert cubes to SplinePatches");
+        const auto connP = bus.dispatch("scene.connect", {{"ids", std::vector<EntityId>{p1.affectedEntity, p2.affectedEntity}}}, 0u, CommandBus::Reply::Api);
+        CHECK(connP.ok && connP.affectedEntity.isValid() &&
+              sc.kinds()[sc.toDense(connP.affectedEntity)] == EntityKind::SplinePatch &&
+              sc.childrenOf(connP.affectedEntity).size() == 1u &&
+              !sc.isAlive(p1.affectedEntity) && !sc.isAlive(p2.affectedEntity),
+              "U4k scene.connect 2 SplinePatches merges into 1 SplinePatch with merged child spline");
+        CHECK(connP.value && connP.value->root.findKey("objects") != nullptr,
+              "U4k scene.connect projects PromotedObjects {objects:[...]} envelope");
+        CHECK(sc.undo() && sc.count() >= 4u, "U4k SplinePatch connect Undo restores both patches and their source splines");
+
+        // 5e. Reviewer regressions: C1 OOB parent, H1 externally preserved ownerSlot keeps children,
+        //     M3 [Group, CameraInsideGroup] compacts to [Group], M4 [Mesh, Group] preserves Mesh anchor order,
+        //     M6 Group with enabled errored descendant rejects planConnect.
+        {
+            const std::vector<SceneNode> badParent = {
+                {1u, 0, ConvertKind::Group, kFlagEnabled},
+                {999999u, 1, ConvertKind::Mesh, kFlagEnabled},
+            };
+            CleanupPlan badPlan{};
+            const std::array<u32, 1> badCons = {0u};
+            CHECK(planConsumedCleanup(badParent, {}, badCons, {}, {}, badPlan) == Status::InvalidInput,
+                  "U4k C1 OOB parent index at slot 1 rejects safely without OOB read");
+
+            // H1: includeOwnerInDelete=true where ownerSlot itself is externally referenced by Inst ->
+            //     ownerSlot survives AND its child stays under ownerSlot (no lift!).
+            const std::vector<SceneNode> h1Nodes = {
+                {kInvalidU32, 0, ConvertKind::Group,    kFlagEnabled}, // 0: ownerSlot (referenced by 2)
+                {0u,          1, ConvertKind::Mesh,     kFlagEnabled}, // 1: child of ownerSlot
+                {kInvalidU32, 2, ConvertKind::Instance, kFlagEnabled}, // 2: external ref to 0
+            };
+            const std::vector<RefEdge> h1Refs = {{2u, 0u, RefKind::Instance}};
+            CleanupOptions h1Opts{};
+            h1Opts.ownerSlot = 0u;
+            h1Opts.removeAllDescendants = true;
+            h1Opts.includeOwnerInDelete = true;
+            CleanupPlan h1Plan{};
+            CHECK(planConsumedCleanup(h1Nodes, h1Refs, {}, {}, h1Opts, h1Plan) == Status::Ok &&
+                  h1Plan.deleteOrder.empty() && h1Plan.liftOps.empty() &&
+                  h1Plan.keepExternalMask[0] == 1u && h1Plan.keepExternalMask[1] == 1u,
+                  "U4k H1 externally preserved ownerSlot keeps its children attached (zero spurious lifts)");
+
+            // M3 + M6: [Group, CameraInsideGroup] compacts to [Group]; enabled errored child rejects planConnect.
+            const std::vector<SceneNode> m3Nodes = {
+                {kInvalidU32, 0, ConvertKind::Group,  kFlagEnabled},
+                {0u,          1, ConvertKind::Camera, kFlagEnabled},
+                {0u,          2, ConvertKind::Mesh,   kFlagEnabled | kFlagHasMesh},
+            };
+            ConnectPlan m3Plan{};
+            const std::array<u32, 2> m3Req = {0u, 1u};
+            CHECK(planConnect(m3Nodes, m3Req, m3Plan) == Status::Ok &&
+                  m3Plan.roots.size() == 1u && m3Plan.roots[0] == 0u,
+                  "U4k M3 [Group, CameraInsideGroup] compacts antichain before connectable check");
+
+            std::vector<SceneNode> m6Nodes = m3Nodes;
+            m6Nodes[2].flags |= kFlagHasBuildError;
+            ConnectPlan m6Plan{};
+            const std::array<u32, 1> m6Req = {0u};
+            CHECK(planConnect(m6Nodes, m6Req, m6Plan) == Status::RejectError,
+                  "U4k M6 planConnect rejects Group with enabled errored descendant");
+
+            // M4: End-to-end [Mesh1, Group1] preserves Mesh1 as merge anchor (name & frame of Mesh1, not Group1!)
+            CHECK(bus.dispatch("scene.new").ok, "U4k clear for M4 anchor order");
+            const auto ma = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("AnchorMesh")}});
+            const auto mb = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("GroupChild")}});
+            CHECK(bus.dispatch("scene.convert", {{"id", ma.affectedEntity}}).ok &&
+                  bus.dispatch("scene.convert", {{"id", ma.affectedEntity}}).ok, "U4k M4 convert AnchorMesh to Mesh");
+            CHECK(bus.dispatch("scene.convert", {{"id", mb.affectedEntity}}).ok &&
+                  bus.dispatch("scene.convert", {{"id", mb.affectedEntity}}).ok, "U4k M4 convert GroupChild to Mesh");
+            const auto mg = bus.dispatch("scene.group", {{"ids", std::vector<EntityId>{mb.affectedEntity}}});
+            CHECK(mg.ok && mg.affectedEntity.isValid(), "U4k M4 create group");
+            const auto connM4 = bus.dispatch("scene.connect", {{"ids", std::vector<EntityId>{ma.affectedEntity, mg.affectedEntity}}}, 0u, CommandBus::Reply::Api);
+            CHECK(connM4.ok && connM4.affectedEntity.isValid() &&
+                  sc.names()[sc.toDense(connM4.affectedEntity)] == "AnchorMesh",
+                  "U4k M4 scene.connect([Mesh, Group]) preserves Mesh1 as anchor (not Group)");
+        }
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
     testU4iCreationAndParams();
     testU4jCopyPasteDuplicate();
+    testU4kConvertAndConnect();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

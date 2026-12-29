@@ -56,6 +56,9 @@ DECISIONS = {
     'portable duplicate branch plan': 'copyEdit',
     'portable clipboard capture plan': 'copyEdit',
     'portable clipboard paste plan': 'copyEdit',
+    'portable convert and cleanup plan': 'convertEdit',
+    'portable connect planner': 'convertEdit',
+    'portable local origin bake': 'convertEdit',
     'portable owner lifetime': 'parentAssignment',
     'portable author root merge': 'authorMerge',
     'portable outgoing record traversal': 'authorClosure',
@@ -143,6 +146,12 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4k', 'native/src/app_frame/main.cpp', 'cmdBus.registerCommand({"scene.convert",', 'Shadowed desktop scene.convert registration duplicating core command'),
+    ('U4k', 'native/src/app_frame/main.cpp', 'auto bakeQuadPatch = [&](', 'Legacy GUID-destroying desktop QuadPatch bake handler'),
+    ('U4k', WEB, 'if (!Number.isFinite(det) || Math.abs(det) < 1e-24) throw Error(', 'Inline JS connectObjectsNow inv12 with arbitrary 1e-24 cutoff'),
+    ('U4k', 'native/src/scene/scene_hierarchy.cpp', 'std::unordered_set<u32> keepExternalConsumed;', 'Duplicated inline external-ref scan in desktop bakeGeneratorToEntities'),
+    ('U4k', 'native/src/editor/frame_ai_tools.cpp', 'std::unordered_set<Guid128, Guid128Hash> externallyRefSplines;', 'Duplicated inline external-ref scan in desktop scene.connect splines'),
+    ('U4k', 'native/src/editor/frame_ai_tools.cpp', 'std::unordered_set<Guid128, Guid128Hash> externallyReferenced;', 'Duplicated inline external-ref scan in desktop scene.connect meshes'),
     ('U4j', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_duplicate_rows_v1(', 'Legacy row-only duplicate WASM export superseded by frame_wasm_copy_plan_v1'),
     ('U4j', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_copy_rows_v1(', 'Legacy row-only copy drop WASM export superseded by frame_wasm_copy_plan_v1'),
     ('U4j', WEB, 'function unitePasteParent(){', 'JS-only Unite auto-paste parent walker superseded by copy_edit::resolveUnitePasteParent'),

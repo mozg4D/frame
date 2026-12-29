@@ -453,13 +453,13 @@ def public_rows(scan, sources, registry):
                    'changed |= remapAuthorRefsArray(', 'const bool changed = remapAuthorRefsArray(') +
             locate(sources, 'io/file_instance.cpp', 'owners.emplace_back("scene",', 'editor::author::remapStoredAuthorEnvelope(') +
             locate(sources, 'editor/frame_ai_tools.cpp', 'state->fileMgr->makeInstancesEditable(',
-                   'return localize({&id, 1});' if single else 'auto result = localize(list);') +
+                   'return localize({&id, 1});' if single else 'auto result = localize(instIds);') +
             locate(sources, 'io/file_instance.cpp', 'return localizeFileInstance(scene, meshes, jobs,',
                    'bool ready = localizeExternalFileRecursive(resolved,') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::author::remapAuthorEnvelope(') +
             locate(sources, WEB, "authorMapping.set('scene', fileRoot)", 'FrameAuthorData.remap(importedAuthorData,',
                    'globalThis.frameWasm.authorTransform(0,', 'ex.frame_wasm_author_transform_v1(',
-                   'await unpackInstance(n)' if single else 'await frameEngine.unpackInstance(n, copies)'),
+                   'await unpackInstance(n)' if single else 'await frameEngine.unpackInstance(firstEntry.node, copies)'),
             'Resolve record IDs within the linked scope. Move scene references to the local file root. Keep unresolved links inert.',
             'U3', 'shared')
         add(name, 'portable Instance pivot cancellation',
@@ -468,8 +468,31 @@ def public_rows(scan, sources, registry):
             locate(sources, 'scene/scene_hierarchy.cpp', 'InstanceParams::localizeFrame(', 'SceneFrame::fromMm(rootLocal)') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', '!InstanceParams::localizeFrame(') +
             locate(sources, WEB, 'ex.frame_wasm_instance_local_v1(', 'globalThis.frameWasm.instanceLocal(objectPivot(',
-                   'await unpackInstance(n)' if single else 'await frameEngine.unpackInstance(n, copies)'),
+                   'await unpackInstance(n)' if single else 'await frameEngine.unpackInstance(firstEntry.node, copies)'),
             'Keep the placement. Cancel only the source pivot in the new local frame. Reject a singular inverse.', 'U3', 'shared')
+    add('scene.convert', 'portable convert and cleanup plan',
+        locate(sources, 'editor/convert_edit.cpp', 'planConvert(', 'planConsumedCleanup(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::buildConvertInputs(', 'SceneStore::applyConvertCleanup(', 'planConsumedCleanup(', 'planConvert(') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'planConvert(cNodes, cRefs, slot,') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_plan_convert_v1(', 'editor::convert::planConvert(', 'editor::convert::planConsumedCleanup(') +
+        locate(sources, WEB, 'function frameApplyConvertCleanup(', 'globalThis.frameWasm.planConvert(', 'ex.frame_wasm_plan_convert_v1('),
+        'Classify Make Editable stages across all kinds, reject active descendant build errors, preserve transitive external references, freeze surviving Targets and delete consumed inputs in strict post-order.',
+        'U4k', 'shared')
+    add('scene.connect', 'portable connect planner',
+        locate(sources, 'editor/convert_edit.cpp', 'planConnect(', 'isConnectableKind(') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'planConnect(cNodes, reqSlots, plan)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_plan_connect_v1(', 'editor::convert::planConnect(') +
+        locate(sources, WEB, 'globalThis.frameWasm.planConnect(nodes, liveTargets)', 'ex.frame_wasm_plan_connect_v1('),
+        'Filter top-level antichain roots, reject non-convertible kinds and Morph-tagged topology merges, and schedule ordered family steps (Instance, ReplicaGroup, QuadPatch, Spline, Mesh, SplinePatch).',
+        'U4k', 'shared')
+    for name in ('scene.convert', 'scene.connect'):
+        add(name, 'portable local origin bake',
+            locate(sources, 'editor/convert_edit.cpp', 'bakeLocalOriginFrame(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'bakeLocalOriginFrame(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_bake_local_origin_v1(', 'editor::convert::bakeLocalOriginFrame(') +
+            locate(sources, WEB, 'FrameWasmCore.bakeLocalOrigin(', 'globalThis.frameWasm.bakeLocalOrigin(', 'ex.frame_wasm_bake_local_origin_v1('),
+            'Fold mesh localOrigin into owner local frame, owner pivot and surviving direct children in exact Float64 millimetres with finiteness validation.',
+            'U4k', 'shared')
     instance_reads = {
         'scene.create': 'readInstanceSource(scene, pView, resolvedInstance, true)',
         'scene.update': 'readInstanceSource(scene, pobj, proposed)',

@@ -1,6 +1,7 @@
 #include "frame_ai_internal.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/creation_edit.hpp"
+#include "editor/convert_edit.hpp"
 #include "editor/fields_contract.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/ungroup.hpp"
@@ -1082,8 +1083,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return;
         }
         const bool promoted = op == Operation::Ungroup || op == Operation::Duplicate ||
-            op == Operation::EditPaste ||
-            (op == Operation::Connect && result.projection == ResultType::PromotedObjects);
+            op == Operation::EditPaste || op == Operation::Connect;
         if (!promoted) {
             if (op != Operation::Create && op != Operation::Update && op != Operation::Group) return;
             const auto id = result.affectedEntity;
@@ -2591,394 +2591,55 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return {false, std::move(error)};
         return {true, "Localized Instances", ids.front()};
     };
-    bus.registerCommand(
-        {"scene.connect", "Connect specified meshes/splines/groups into one object or bake generator (1 Undo)",
-         {{"ids", ArgType::EntityList, true}}},
-        [&scene, meshes, localize](const CommandArgs& args) -> CommandResult {
-            const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            if (list.empty()) return {false, "No entities provided to connect"};
-            if (meshes && !scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
-            if (std::all_of(list.begin(), list.end(), [&](EntityId id) {
-                return scene.isAlive(id) && scene.instanceParams(id);
-            })) {
-                auto result = localize(list);
-                if (result.ok) result.projection = ResultType::PromotedObjects;
-                return result;
-            }
-            if (list.size() == 1) {
-                const EntityId single = list[0];
-                if (!single.isValid() || !scene.isAlive(single)) return {false, "Entity not alive"};
-                const u32 ssl = scene.toDense(single);
-                if (scene.kinds()[ssl] == EntityKind::Group && meshes) {
-                    JobSystem jobs(1);
-                    scene.evaluateHierarchy(jobs);
-                    std::vector<EvaluatedOccurrence> occs;
-                    scene.collectEvaluatedOccurrences(occs, false);
-                    const Mat4d baseInv = Mat4d::inverseAffine(scene.worldTransforms()[ssl]);
-                    std::vector<mesh_edit::ConnectSource> srcs;
-                    for (const auto& o : occs) {
-                        if ((o.ownerId == single || scene.isAncestorOf(single, o.ownerId)) &&
-                            o.meshIndex < meshes->size() && !(*meshes)[o.meshIndex].indices.empty()) {
-                            srcs.push_back({&(*meshes)[o.meshIndex], Mat4d::mulAffine(baseInv, o.world), o.materialId});
-                        }
-                    }
-                    if (!srcs.empty()) {
-                        CanonicalMesh combined{};
-                        if (mesh_edit::connectMeshes(srcs, combined)) {
-                            combined.name = scene.names()[ssl] + "_Connected";
-                            const u32 newMi = static_cast<u32>(meshes->size());
-                            const BoundingSphere4f sph = combined.sphere;
-                            meshes->push_back(std::move(combined));
-                            const EntityId par = scene.parentOf(single);
-                            const EntityId tfPar = scene.transformParentOf(single);
-                            const Mat4d localM = tfPar.isValid()
-                                ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(tfPar)]), scene.worldTransforms()[ssl])
-                                : scene.worldTransforms()[ssl];
-                            EntityCreateDesc d{};
-                            d.name        = (*meshes)[newMi].name;
-                            d.kind        = EntityKind::Mesh;
-                            d.parent      = par;
-                            d.local       = localM;
-                            d.meshIndex   = newMi;
-                            d.localSphere = sph;
-                            d.materialId  = scene.effectiveMaterialId(single);
-                            HistoryEntry he{};
-                            he.label = "Connect Group";
-                            const EntityId nid = scene.createEntity(d);
-                            he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
-                            const auto sub = scene.subtreeOf(single);
-                            std::unordered_set<u32> subSet;
-                            for (EntityId sId : sub) subSet.insert(sId.raw);
-                            // Preserve any descendant externally referenced by outside Instances/Targets/Cloners/Physics (C-44 / C21-02a)
-                            std::unordered_set<u32> keepExt;
-                            for (u32 i = 0; i < scene.count(); ++i) {
-                                const EntityId eid = scene.entityIds()[i];
-                                if (eid == nid || subSet.contains(eid.raw)) continue;
-                                auto markExt = [&](Guid128 rg) {
-                                    if (!rg.isValid()) return;
-                                    const EntityId re = scene.findByGuid(rg);
-                                    if (re.isValid() && subSet.contains(re.raw)) {
-                                        for (EntityId ds : scene.subtreeOf(re)) {
-                                            if (subSet.contains(ds.raw)) keepExt.insert(ds.raw);
-                                        }
-                                    }
-                                };
-                                if (const auto* ip = scene.instanceParams(eid)) markExt(ip->sourceGuid);
-                                if (const auto* tp = scene.targetParams(eid))   markExt(tp->targetGuid);
-                                if (const auto* cp = scene.clonerParams(eid))   markExt(cp->targetGuid);
-                                if (const auto* pt = scene.physicsTag(eid)) {
-                                    for (const Guid128& cg : pt->colliderEntityGuids) markExt(cg);
-                                }
-                            }
-                            std::vector<EntityId> toDelete;
-                            for (auto it = sub.rbegin(); it != sub.rend(); ++it) {
-                                if (!keepExt.contains(it->raw)) toDelete.push_back(*it);
-                            }
-                            for (EntityId ke : sub) {
-                                if (!keepExt.contains(ke.raw) || !scene.isAlive(ke)) continue;
-                                const EntityId kePar = scene.parentOf(ke);
-                                if (kePar.isValid() && !keepExt.contains(kePar.raw)) {
-                                    const u32 ks = scene.toDense(ke);
-                                    const Guid128 kG = scene.guids()[ks];
-                                    const Guid128 oldPG = scene.guids()[scene.toDense(kePar)];
-                                    const Guid128 newPG = par.isValid() ? scene.guids()[scene.toDense(par)] : Guid128{};
-                                    const auto beforeLoc = scene.localFrames()[ks];
-                                    if (scene.reparentEntity(ke, par, true, false)) {
-                                        he.ops.push_back(HistoryReparentOp{kG, oldPG, newPG, beforeLoc, scene.localFrames()[scene.toDense(ke)]});
-                                    }
-                                }
-                            }
-                            // Freeze any surviving Target constrained by a deleted entity BEFORE destroying (C-07 / C2-07)
-                            TransformDeltaEntry freezeDelta{};
-                            if (scene.freezeTargetsForRemovedEntities(toDelete, freezeDelta) && !freezeDelta.items.empty()) {
-                                for (const auto& item : freezeDelta.items) scene.setLocalTransform(item.id, item.afterLocal);
-                                scene.appendTransformBatch(he, freezeDelta, false);
-                            }
-                            for (EntityId delId : toDelete) {
-                                if (!scene.isAlive(delId)) continue;
-                                HistoryEntityDeleteOp delOp{};
-                                delOp.snap = scene.snapshotEntity(delId);
-                                for (EntityId ch : scene.childrenOf(delId)) {
-                                    if (scene.isAlive(ch)) {
-                                        delOp.detachedChildren.push_back(scene.guids()[scene.toDense(ch)]);
-                                        delOp.detachedChildLocals.push_back(scene.localFrames()[scene.toDense(ch)]);
-                                    }
-                                }
-                                scene.destroyEntity(delId, /*freezeTargetOwner=*/false);
-                                he.ops.push_back(std::move(delOp));
-                            }
-                            scene.commitHistory(std::move(he));
-                            scene.selectSingle(nid);
-                            return {true, "Connected Group (" + std::to_string(srcs.size()) + " surface(s))", nid};
-                        }
-                    }
-                }
-                const auto baked = scene.bakeGeneratorToEntities(single, true);
-                if (!baked.empty()) return {true, "Baked generator (" + std::to_string(baked.size()) + ")", baked[0]};
-                return {false, "Select >=2 meshes/splines or a generator to connect"};
-            }
-            if (!meshes) return {false, "Mesh store unavailable"};
-            for (EntityId id : list) {
-                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            }
+    auto runConvertOne = [&scene, meshes, localize](EntityId id) -> CommandResult {
+        using namespace convert;
+        if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+        if (meshes && !scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
+
+        // Evaluate hierarchy and CAD generators BEFORE classification/baking so dirty/reloaded/undone
+        // nested generators (e.g. Boolean(Unite(...))) have fresh meshes/errors ready (C-142).
+        {
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
-
-            // Check if all selected entities are Spline / ParamSpline -> merge into ONE editable Spline in list[0]'s frame!
-            bool allSplines = true;
-            for (EntityId id : list) {
-                const EntityKind ek = scene.kinds()[scene.toDense(id)];
-                if (ek != EntityKind::Spline && ek != EntityKind::ParamSpline) { allSplines = false; break; }
+            if (meshes && scene.hasCadGenerators()) {
+                scene.publishCad(*meshes);
+                scene.evaluateHierarchy(jobs);
             }
-            if (allSplines) {
-                const u32 baseSl = scene.toDense(list[0]);
-                const Mat4d baseInv = Mat4d::inverseAffine(scene.worldTransforms()[baseSl]);
-                SplineNodeData merged{};
-                std::vector<EntityId> consumedSplines;
-                std::unordered_set<u32> seenS;
-                std::unordered_set<std::string> usedVertIds;
-                std::unordered_set<std::string> usedSegIds;
-                std::unordered_set<std::string> usedSeqIds;
-                u32 nextUniqueId = 1u;
-                auto allocUniqueId = [&](std::unordered_set<std::string>& used, const char* prefix, std::string id) -> std::string {
-                    if (!id.empty() && used.insert(id).second) return id;
-                    std::string cand;
-                    do {
-                        cand = std::string(prefix) + std::to_string(nextUniqueId++);
-                    } while (!used.insert(cand).second);
-                    return cand;
-                };
-                for (EntityId id : list) {
-                    if (!seenS.insert(id.raw).second) continue;
-                    const SplineNodeData* sd = scene.splineData(id);
-                    SplineCageData tmpCage{};
-                    if (sd && !sd->cage.vertices.empty()) {
-                        tmpCage = sd->cage;
-                    } else if (const auto* ps = scene.paramSplineDesc(id)) {
-                        parametric::generateParamSpline(*ps, tmpCage);
-                    }
-                    if (tmpCage.vertices.empty()) continue;
-                    const Mat4d rel = Mat4d::mulAffine(baseInv, scene.worldTransforms()[scene.toDense(id)]);
-                    const u32 vOff = static_cast<u32>(merged.cage.vertices.size());
-                    const u32 sOff = static_cast<u32>(merged.cage.segments.size());
-                    for (auto v : tmpCage.vertices) {
-                        v.id = allocUniqueId(usedVertIds, "v", std::move(v.id));
-                        v.pos = rel.transformPoint(v.pos);
-                        merged.cage.vertices.push_back(std::move(v));
-                    }
-                    for (auto seg : tmpCage.segments) {
-                        seg.id = allocUniqueId(usedSegIds, "s", std::move(seg.id));
-                        seg.a += vOff;
-                        seg.b += vOff;
-                        seg.ha = rel.transformVector(seg.ha);
-                        seg.hb = rel.transformVector(seg.hb);
-                        merged.cage.segments.push_back(std::move(seg));
-                    }
-                    for (auto fh : tmpCage.freeHandles) {
-                        fh.vertex += vOff;
-                        fh.in = rel.transformVector(fh.in);
-                        fh.out = rel.transformVector(fh.out);
-                        merged.cage.freeHandles.push_back(std::move(fh));
-                    }
-                    for (auto seq : tmpCage.sequences) {
-                        const std::string oldSeqId = seq.id;
-                        seq.id = allocUniqueId(usedSeqIds, "q", std::move(seq.id));
-                        if (seq.first != kInvalidU32) seq.first += vOff;
-                        for (u32& si : seq.segments) {
-                            si += sOff;
-                            if (si < merged.cage.segments.size()) merged.cage.segments[si].sequence = seq.id;
-                        }
-                        if (!oldSeqId.empty()) {
-                            for (size_t si = sOff; si < merged.cage.segments.size(); ++si) {
-                                if (merged.cage.segments[si].sequence == oldSeqId) {
-                                    merged.cage.segments[si].sequence = seq.id;
-                                }
-                            }
-                        }
-                        merged.cage.sequences.push_back(std::move(seq));
-                    }
-                    merged.cage.nextId = std::max(merged.cage.nextId, tmpCage.nextId);
-                    consumedSplines.push_back(id);
-                }
-                if (consumedSplines.size() >= 2 && !merged.cage.vertices.empty()) {
-                    merged.cage.nextId = syncSplineNextId(merged.cage);
-                    const EntityId par = scene.parentOf(list[0]);
-                    const EntityId tfPar = scene.transformParentOf(list[0]);
-                    const Mat4d localM = tfPar.isValid()
-                        ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(tfPar)]), scene.worldTransforms()[baseSl])
-                        : scene.worldTransforms()[baseSl];
-                    EntityCreateDesc d{};
-                    d.name        = scene.names()[baseSl];
-                    d.kind        = EntityKind::Spline;
-                    d.parent      = par;
-                    d.local       = localM;
-                    d.pivot       = scene.pivotFrames()[baseSl];
-                    d.splineData  = std::move(merged);
-                    d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
-                    std::unordered_set<u32> consumedSplineSet;
-                    for (EntityId sid : consumedSplines) consumedSplineSet.insert(sid.raw);
-                    std::unordered_set<Guid128, Guid128Hash> externallyRefSplines;
-                    for (u32 i = 0; i < scene.count(); ++i) {
-                        const EntityId eid = scene.entityIds()[i];
-                        if (consumedSplineSet.contains(eid.raw)) continue;
-                        if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) externallyRefSplines.insert(ip->sourceGuid);
-                        if (const auto* tp = scene.targetParams(eid); tp && tp->targetGuid.isValid()) externallyRefSplines.insert(tp->targetGuid);
-                        if (const auto* cp = scene.clonerParams(eid); cp && cp->targetGuid.isValid()) externallyRefSplines.insert(cp->targetGuid);
-                        if (const auto* pt = scene.physicsTag(eid)) {
-                            for (const auto& cg : pt->colliderEntityGuids) if (cg.isValid()) externallyRefSplines.insert(cg);
-                        }
-                    }
-                    std::vector<EntityId> toDeleteSplines;
-                    for (EntityId sid : consumedSplines) {
-                        if (!scene.isAlive(sid)) continue;
-                        if (externallyRefSplines.contains(scene.guids()[scene.toDense(sid)])) continue;
-                        toDeleteSplines.push_back(sid);
-                    }
-                    auto splineDepth = [&](EntityId eid) -> u32 {
-                        u32 dep = 0u;
-                        for (EntityId p = scene.parentOf(eid); p.isValid() && dep < scene.count(); p = scene.parentOf(p)) ++dep;
-                        return dep;
-                    };
-                    std::sort(toDeleteSplines.begin(), toDeleteSplines.end(), [&](EntityId a, EntityId b) {
-                        return splineDepth(a) > splineDepth(b);
-                    });
+        }
 
-                    HistoryEntry he{};
-                    he.label = "Connect Splines";
-                    const EntityId nid = scene.createEntity(d);
-                    he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
-                    TransformDeltaEntry freezeDelta{};
-                    if (scene.freezeTargetsForRemovedEntities(toDeleteSplines, freezeDelta) && !freezeDelta.items.empty()) {
-                        for (const auto& item : freezeDelta.items) scene.setLocalTransform(item.id, item.afterLocal);
-                        scene.appendTransformBatch(he, freezeDelta, false);
-                    }
-                    for (EntityId sid : toDeleteSplines) {
-                        if (!scene.isAlive(sid)) continue;
-                        HistoryEntityDeleteOp delOp{};
-                        delOp.snap = scene.snapshotEntity(sid);
-                        for (EntityId ch : scene.childrenOf(sid)) {
-                            if (scene.isAlive(ch)) {
-                                delOp.detachedChildren.push_back(scene.guids()[scene.toDense(ch)]);
-                                delOp.detachedChildLocals.push_back(scene.localFrames()[scene.toDense(ch)]);
-                            }
-                        }
-                        scene.destroyEntity(sid, /*freezeTargetOwner=*/false);
-                        he.ops.push_back(std::move(delOp));
-                    }
-                    scene.commitHistory(std::move(he));
-                    scene.selectSingle(nid);
-                    scene.markCadDirty();
-                    return {true, "Connected " + std::to_string(consumedSplines.size()) + " splines", nid};
-                }
+        const u32 slot = scene.toDense(id);
+        if (scene.kinds()[slot] == EntityKind::Cloner || scene.kinds()[slot] == EntityKind::Symmetry) {
+            std::vector<EvaluatedOccurrence> probe;
+            (void)scene.collectGeneratorOccurrencesFor(id, probe, true);
+        }
+        std::vector<SceneNode> cNodes;
+        std::vector<RefEdge> cRefs;
+        std::vector<u32> cSolo;
+        scene.buildConvertInputs(cNodes, cRefs, cSolo);
+        CleanupOptions emptyOpts{};
+        emptyOpts.ownerSlot = slot;
+        ConvertPlan cPlan{};
+        const Status st = planConvert(cNodes, cRefs, slot, {}, cSolo, emptyOpts, true, cPlan);
+        if (st == Status::Unsupported || st == Status::RejectError || st == Status::RejectMorph || st == Status::InvalidInput) {
+            if (st == Status::RejectError) {
+                if (const auto* err = scene.effectiveObjectError(id)) return {false, *err, {}, statusCode(st)};
             }
+            return {false, statusMessage(st), {}, statusCode(st)};
+        }
 
-            const u32 baseSl = scene.toDense(list[0]);
-            const Mat4d baseW = scene.placedEntityWorld(list[0], scene.worldTransforms()[baseSl]);
-            const Mat4d baseInv = Mat4d::inverseAffine(baseW);
-            std::vector<mesh_edit::ConnectSource> srcs;
-            std::vector<EntityId> consumedIds;
-            std::unordered_set<u32> consumedSet;
-            for (EntityId id : list) {
-                if (!scene.isAlive(id) || !consumedSet.insert(id.raw).second) continue;
-                const u32 sl = scene.toDense(id);
-                const u32 mi = scene.meshIndices()[sl];
-                if (mi >= meshes->size()) continue;
-                const Mat4d srcW = scene.placedEntityWorld(id, scene.worldTransforms()[sl]);
-                srcs.push_back({&(*meshes)[mi], Mat4d::mulAffine(baseInv, srcW), scene.effectiveMaterialId(id)});
-                consumedIds.push_back(id);
+        if (cPlan.action == ConvertAction::NoOp) {
+            // Editable Spline with generated mesh still supports legacy mesh bake if present; otherwise no-op/unsupported.
+            if (scene.kinds()[slot] == EntityKind::Spline && scene.meshIndices()[slot] != kInvalidU32) {
+                const auto baked = scene.bakeGeneratorToEntities(id, true);
+                if (!baked.empty()) return {true, "Baked 1 entity(s)", baked.front()};
             }
-            if (srcs.size() < 2) return {false, "Need at least 2 meshes to connect"};
-            const EntityId basePar = scene.parentOf(list[0]);
-            const EntityId baseTfPar = scene.transformParentOf(list[0]);
-            const Mat4d baseLocal = baseTfPar.isValid()
-                ? Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(baseTfPar)]), baseW)
-                : baseW;
-            if (!SceneFrame(baseLocal).finite()) return {false, "Connected transform is not finite"};
-            CanonicalMesh combined{};
-            if (!mesh_edit::connectMeshes(srcs, combined)) return {false, "Connect failed"};
-            combined.name = scene.names()[baseSl] + "_Connected";
-            const u32 newMi = static_cast<u32>(meshes->size());
-            const BoundingSphere4f sph = combined.sphere;
-            meshes->push_back(std::move(combined));
-            EntityCreateDesc d{};
-            d.name = (*meshes)[newMi].name;
-            d.kind = EntityKind::Mesh;
-            d.parent = basePar;
-            d.local = baseLocal;
-            d.meshIndex = newMi;
-            d.localSphere = sph;
-            d.materialId = scene.effectiveMaterialId(list[0]);
+            if (scene.kinds()[slot] == EntityKind::Spline) {
+                return {true, "Already editable spline", id};
+            }
+            return {false, "Selected entity is not an active generator", {}, "INVALID_ARGUMENT"};
+        }
 
-            // Determine ordinary independent sources with no external dependants (AGENTS.md Connect contract)
-            std::unordered_set<Guid128, Guid128Hash> externallyReferenced;
-            for (u32 i = 0; i < scene.count(); ++i) {
-                const EntityId eid = scene.entityIds()[i];
-                if (consumedSet.contains(eid.raw)) continue;
-                const EntityId par = scene.parentOf(eid);
-                if (par.isValid() && consumedSet.contains(par.raw)) {
-                    externallyReferenced.insert(scene.guids()[scene.toDense(par)]);
-                }
-                if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) externallyReferenced.insert(ip->sourceGuid);
-                if (const auto* tp = scene.targetParams(eid); tp && tp->targetGuid.isValid()) externallyReferenced.insert(tp->targetGuid);
-                if (const auto* cp = scene.clonerParams(eid); cp && cp->targetGuid.isValid()) externallyReferenced.insert(cp->targetGuid);
-                if (const auto* pt = scene.physicsTag(eid)) {
-                    for (const auto& cg : pt->colliderEntityGuids) if (cg.isValid()) externallyReferenced.insert(cg);
-                }
-            }
-
-            std::vector<EntityId> toDeleteMeshes;
-            for (EntityId srcId : consumedIds) {
-                if (!scene.isAlive(srcId)) continue;
-                const u32 sl = scene.toDense(srcId);
-                if (scene.kinds()[sl] != EntityKind::Mesh) continue;
-                if (externallyReferenced.contains(scene.guids()[sl])) continue;
-                toDeleteMeshes.push_back(srcId);
-            }
-            // Destroy deepest children BEFORE parents so Undo recreates parents first (C-44 / C21-01)!
-            auto meshDepth = [&](EntityId eid) -> u32 {
-                u32 dep = 0u;
-                for (EntityId p = scene.parentOf(eid); p.isValid() && dep < scene.count(); p = scene.parentOf(p)) ++dep;
-                return dep;
-            };
-            std::sort(toDeleteMeshes.begin(), toDeleteMeshes.end(), [&](EntityId a, EntityId b) {
-                return meshDepth(a) > meshDepth(b);
-            });
-
-            HistoryEntry he{};
-            he.label = "Connect Meshes";
-            const EntityId nid = scene.createEntity(d);
-            he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
-            TransformDeltaEntry freezeDelta{};
-            if (scene.freezeTargetsForRemovedEntities(toDeleteMeshes, freezeDelta) && !freezeDelta.items.empty()) {
-                for (const auto& item : freezeDelta.items) scene.setLocalTransform(item.id, item.afterLocal);
-                scene.appendTransformBatch(he, freezeDelta, false);
-            }
-            for (EntityId srcId : toDeleteMeshes) {
-                if (!scene.isAlive(srcId)) continue;
-                HistoryEntityDeleteOp delOp{};
-                delOp.snap = scene.snapshotEntity(srcId);
-                for (EntityId ch : scene.childrenOf(srcId)) {
-                    if (scene.isAlive(ch)) {
-                        delOp.detachedChildren.push_back(scene.guids()[scene.toDense(ch)]);
-                        delOp.detachedChildLocals.push_back(scene.localFrames()[scene.toDense(ch)]);
-                    }
-                }
-                scene.destroyEntity(srcId, /*freezeTargetOwner=*/false);
-                he.ops.push_back(std::move(delOp));
-            }
-            scene.commitHistory(std::move(he));
-            scene.selectSingle(nid);
-            return {true, "Connected " + std::to_string(srcs.size()) + " meshes", nid};
-        });
-
-    bus.registerCommand(
-        {"scene.convert", "Convert generator/parametric object or external FileInstance to editable entities (Make Editable)",
-         {{"id", ArgType::EntityId, true}}},
-        [&scene, meshes, localize](const CommandArgs& args) -> CommandResult {
-            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
-            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            if (meshes && !scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
-            const u32 slot = scene.toDense(id);
+        if (cPlan.action == ConvertAction::QuadPatchToPatch) {
             if (const QuadPatchTag* qt = scene.quadPatchTag(id); qt != nullptr && meshes) {
                 const u32 mIdx = scene.meshIndices()[slot];
                 if (mIdx < meshes->size()) {
@@ -3001,9 +2662,245 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     return {true, "Baked Quad Patch to editable SplinePatch", id};
                 }
             }
-            if (scene.kinds()[slot] == EntityKind::Instance) return localize({&id, 1});
-            // Evaluate hierarchy and CAD generators BEFORE baking so dirty/reloaded/undone
-            // nested generators (e.g. Boolean(Unite(...))) have fresh meshes ready (C-142).
+            return {false, "Quad Patch bake failed"};
+        }
+
+        if (cPlan.action == ConvertAction::MeshToPatch) {
+            if (!meshes) return {false, "Mesh store unavailable"};
+            const u32 mIdx = scene.meshIndices()[slot];
+            if (mIdx >= meshes->size()) return {false, "Object cannot be converted", {}, "UNSUPPORTED"};
+            SplineCageData cage{};
+            const f32 ang = static_cast<f32>(std::clamp((*meshes)[mIdx].creaseAngleDeg, 1.0, 180.0));
+            if (!spline_edit::convertMeshToSplinePatch((*meshes)[mIdx], cage, ang)) {
+                return {false, "Object cannot be converted", {}, "UNSUPPORTED"};
+            }
+            if (!scene.convertMeshEntityToSplinePatchInPlace(id, std::move(cage), *meshes, true)) {
+                return {false, "To SplinePatch failed"};
+            }
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+            return {true, "Converted mesh to editable SplinePatch", id};
+        }
+
+        if (cPlan.action == ConvertAction::UnpackInstance) {
+            return localize({&id, 1});
+        }
+
+        const auto baked = scene.bakeGeneratorToEntities(id, true);
+        if (baked.empty()) return {false, "Selected entity is not an active generator"};
+        CommandResult r{true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked.front()};
+        JobSystem jobs(1);
+        scene.evaluateHierarchy(jobs);
+        if (meshes && scene.hasCadGenerators()) {
+            scene.publishCad(*meshes);
+            scene.evaluateHierarchy(jobs);
+        }
+        r.affectedEntity = (r.affectedEntity.isValid() && scene.isAlive(r.affectedEntity)) ? r.affectedEntity
+                         : (scene.isAlive(id) ? id : EntityId::invalid());
+        return r;
+    };
+
+    auto mergeSplineCagesInFrame = [&scene](const std::vector<EntityId>& list,
+                                            bool fromPatch,
+                                            SplineCageData& outCage,
+                                            std::vector<EntityId>& outConsumed) -> bool {
+        outCage = {};
+        outConsumed.clear();
+        if (list.empty() || !scene.isAlive(list[0])) return false;
+        const u32 baseSl = scene.toDense(list[0]);
+        Mat4d baseInv{};
+        if (!Mat4d::tryInverseAffine(scene.worldTransforms()[baseSl], baseInv)) return false;
+
+        std::unordered_set<u32> seen;
+        std::unordered_set<std::string> usedVertIds, usedSegIds, usedSeqIds;
+        u32 nextUniqueId = 1u;
+        auto allocUniqueId = [&](std::unordered_set<std::string>& used, const char* prefix, std::string idStr) -> std::string {
+            if (!idStr.empty() && used.insert(idStr).second) return idStr;
+            std::string cand;
+            do { cand = std::string(prefix) + std::to_string(nextUniqueId++); } while (!used.insert(cand).second);
+            return cand;
+        };
+
+        auto appendCage = [&](const SplineCageData& tmpCage, const Mat4d& rel) {
+            const u32 vOff = static_cast<u32>(outCage.vertices.size());
+            const u32 sOff = static_cast<u32>(outCage.segments.size());
+            for (auto v : tmpCage.vertices) {
+                v.id = allocUniqueId(usedVertIds, "v", std::move(v.id));
+                v.pos = rel.transformPoint(v.pos);
+                outCage.vertices.push_back(std::move(v));
+            }
+            for (auto seg : tmpCage.segments) {
+                seg.id = allocUniqueId(usedSegIds, "s", std::move(seg.id));
+                seg.a += vOff;
+                seg.b += vOff;
+                seg.ha = rel.transformVector(seg.ha);
+                seg.hb = rel.transformVector(seg.hb);
+                outCage.segments.push_back(std::move(seg));
+            }
+            for (auto fh : tmpCage.freeHandles) {
+                fh.vertex += vOff;
+                fh.in = rel.transformVector(fh.in);
+                fh.out = rel.transformVector(fh.out);
+                outCage.freeHandles.push_back(std::move(fh));
+            }
+            for (auto seq : tmpCage.sequences) {
+                const std::string oldSeqId = seq.id;
+                seq.id = allocUniqueId(usedSeqIds, "q", std::move(seq.id));
+                if (seq.first != kInvalidU32) seq.first += vOff;
+                for (u32& si : seq.segments) {
+                    si += sOff;
+                    if (si < outCage.segments.size()) outCage.segments[si].sequence = seq.id;
+                }
+                if (!oldSeqId.empty()) {
+                    for (size_t si = sOff; si < outCage.segments.size(); ++si) {
+                        if (outCage.segments[si].sequence == oldSeqId) outCage.segments[si].sequence = seq.id;
+                    }
+                }
+                outCage.sequences.push_back(std::move(seq));
+            }
+            outCage.nextId = std::max(outCage.nextId, tmpCage.nextId);
+        };
+
+        for (EntityId id : list) {
+            if (!scene.isAlive(id) || !seen.insert(id.raw).second) continue;
+            if (fromPatch) {
+                const Mat4d rel = Mat4d::mulAffine(baseInv, scene.worldTransforms()[scene.toDense(id)]);
+                bool gotAny = false;
+                for (EntityId ch : scene.childrenOf(id)) {
+                    std::vector<SplineCageData> inputs;
+                    scene.collectSplineCagesInGenSpace(id, ch, inputs);
+                    for (const auto& c : inputs) {
+                        if (!c.vertices.empty()) { appendCage(c, rel); gotAny = true; }
+                    }
+                }
+                if (!gotAny) {
+                    if (const auto* sd = scene.splineData(id); sd && !sd->cage.vertices.empty()) {
+                        appendCage(sd->cage, rel);
+                        gotAny = true;
+                    }
+                }
+                if (gotAny) outConsumed.push_back(id);
+            } else {
+                const SplineNodeData* sd = scene.splineData(id);
+                SplineCageData tmpCage{};
+                if (sd && !sd->cage.vertices.empty()) {
+                    tmpCage = sd->cage;
+                } else if (const auto* ps = scene.paramSplineDesc(id)) {
+                    parametric::generateParamSpline(*ps, tmpCage);
+                }
+                if (tmpCage.vertices.empty()) continue;
+                const Mat4d rel = Mat4d::mulAffine(baseInv, scene.worldTransforms()[scene.toDense(id)]);
+                appendCage(tmpCage, rel);
+                outConsumed.push_back(id);
+            }
+        }
+        if (outConsumed.size() < 2u || outCage.vertices.empty()) return false;
+        outCage.nextId = syncSplineNextId(outCage);
+        return true;
+    };
+
+    auto connectMeshList = [&scene, meshes](const std::vector<EntityId>& list, EntityId& outCreated) -> CommandResult {
+        using namespace convert;
+        outCreated = EntityId::invalid();
+        if (!meshes) return {false, "Mesh store unavailable"};
+        if (list.size() < 2u || !scene.isAlive(list[0])) return {false, "Need at least 2 meshes to connect"};
+        JobSystem jobs(1);
+        scene.evaluateHierarchy(jobs);
+
+        const u32 baseSl = scene.toDense(list[0]);
+        const Mat4d baseW = scene.placedEntityWorld(list[0], scene.worldTransforms()[baseSl]);
+        Mat4d baseInv{};
+        if (!Mat4d::tryInverseAffine(baseW, baseInv)) return {false, "Cannot invert transform"};
+
+        std::vector<mesh_edit::ConnectSource> srcs;
+        std::vector<EntityId> consumedIds;
+        std::unordered_set<u32> consumedSet;
+        for (EntityId id : list) {
+            if (!scene.isAlive(id) || !consumedSet.insert(id.raw).second) continue;
+            if (scene.morphTag(id) != nullptr || scene.resolveMorphOwner(id).isValid()) {
+                return {false, "Finish or remove Morph before changing topology", {}, "INVALID_ARGUMENT"};
+            }
+            const u32 sl = scene.toDense(id);
+            const u32 mi = scene.meshIndices()[sl];
+            if (mi >= meshes->size()) continue;
+            const Mat4d srcW = scene.placedEntityWorld(id, scene.worldTransforms()[sl]);
+            srcs.push_back({&(*meshes)[mi], Mat4d::mulAffine(baseInv, srcW), scene.effectiveMaterialId(id)});
+            consumedIds.push_back(id);
+        }
+        if (srcs.size() < 2u) return {false, "Need at least 2 meshes to connect"};
+
+        const EntityId basePar = scene.parentOf(list[0]);
+        const EntityId baseTfPar = scene.transformParentOf(list[0]);
+        Mat4d baseLocal = baseW;
+        if (baseTfPar.isValid()) {
+            Mat4d invTfPar{};
+            if (!Mat4d::tryInverseAffine(scene.worldTransforms()[scene.toDense(baseTfPar)], invTfPar)) {
+                return {false, "Cannot invert parent transform"};
+            }
+            baseLocal = Mat4d::mulAffine(invTfPar, baseW);
+        }
+        if (!SceneFrame(baseLocal).finite()) return {false, "Connected transform is not finite"};
+
+        CanonicalMesh combined{};
+        if (!mesh_edit::connectMeshes(srcs, combined)) return {false, "Connect failed"};
+        combined.name = scene.names()[baseSl];
+        const u32 newMi = static_cast<u32>(meshes->size());
+        const BoundingSphere4f sph = combined.sphere;
+        meshes->push_back(std::move(combined));
+
+        EntityCreateDesc d{};
+        d.name        = (*meshes)[newMi].name;
+        d.kind        = EntityKind::Mesh;
+        d.parent      = basePar;
+        d.local       = baseLocal;
+        d.pivot       = scene.pivotFrames()[baseSl];
+        d.meshIndex   = newMi;
+        d.localSphere = sph;
+        d.materialId  = scene.effectiveMaterialId(list[0]);
+
+        HistoryEntry he{};
+        he.label = "Connect Meshes";
+        const EntityId nid = scene.createEntity(d);
+        scene.evaluateHierarchy(jobs);
+        he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+
+        std::vector<SceneNode> cNodes;
+        std::vector<RefEdge> cRefs;
+        std::vector<u32> cSolo;
+        scene.buildConvertInputs(cNodes, cRefs, cSolo);
+        std::vector<u32> consumedSlots;
+        consumedSlots.reserve(consumedIds.size());
+        for (EntityId cid : consumedIds) {
+            if (scene.isAlive(cid)) {
+                const u32 cs = scene.toDense(cid);
+                if (scene.kinds()[cs] == EntityKind::Mesh) consumedSlots.push_back(cs);
+            }
+        }
+        CleanupOptions opts{};
+        opts.ownerSlot              = scene.toDense(nid);
+        opts.liftExternalDestSlot   = basePar.isValid() ? scene.toDense(basePar) : kInvalidU32;
+        opts.liftNestedDestSlot     = scene.toDense(nid);
+        opts.removeAllDescendants   = false;
+        opts.expandConsumedSubtrees = false;
+        opts.soloActive             = scene.isIsolated();
+        CleanupPlan cleanup{};
+        if (planConsumedCleanup(cNodes, cRefs, consumedSlots, cSolo, opts, cleanup) == Status::Ok) {
+            scene.applyConvertCleanup(cleanup, &he, true);
+        }
+        scene.commitHistory(std::move(he));
+        outCreated = nid;
+        return {true, "Connected " + std::to_string(srcs.size()) + " meshes", nid};
+    };
+
+    bus.registerCommand(
+        {"scene.connect", "Connect specified meshes/splines/groups into one object or bake generator (1 Undo)",
+         {{"ids", ArgType::EntityList, true}}},
+        [&scene, meshes, localize, runConvertOne, mergeSplineCagesInFrame, connectMeshList](const CommandArgs& args) -> CommandResult {
+            using namespace convert;
+            const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            if (list.empty()) return {false, "No entities provided to connect", {}, "INVALID_ARGUMENT"};
+            if (meshes && !scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
+
             {
                 JobSystem jobs(1);
                 scene.evaluateHierarchy(jobs);
@@ -3012,21 +2909,398 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     scene.evaluateHierarchy(jobs);
                 }
             }
-            const auto baked = scene.bakeGeneratorToEntities(id, true);
-            if (baked.empty()) return {false, "Selected entity is not an active generator"};
-            CommandResult r{true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked.front()};
-            if (r.ok) {
-                JobSystem jobs(1);
-                scene.evaluateHierarchy(jobs);
-                if (meshes && scene.hasCadGenerators()) {
-                    scene.publishCad(*meshes);
-                    scene.evaluateHierarchy(jobs);
-                }
-                const EntityId eid = (r.affectedEntity.isValid() && scene.isAlive(r.affectedEntity)) ? r.affectedEntity
-                                   : (scene.isAlive(id) ? id : EntityId::invalid());
-                r.affectedEntity = eid;
+
+            std::vector<SceneNode> cNodes;
+            std::vector<RefEdge> cRefs;
+            std::vector<u32> cSolo;
+            scene.buildConvertInputs(cNodes, cRefs, cSolo);
+            std::vector<u32> reqSlots;
+            reqSlots.reserve(list.size());
+            for (EntityId id : list) {
+                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+                reqSlots.push_back(scene.toDense(id));
             }
-            return r;
+
+            ConnectPlan plan{};
+            const Status planSt = planConnect(cNodes, reqSlots, plan);
+            if (planSt != Status::Ok) {
+                return {false, statusMessage(planSt), {}, statusCode(planSt)};
+            }
+
+            // Fast path: all top-level roots are Instances -> atomic FileInstanceManager localization.
+            if (plan.allInstances) {
+                std::vector<EntityId> instIds;
+                instIds.reserve(plan.roots.size());
+                for (u32 r : plan.roots) instIds.push_back(scene.entityIds()[r]);
+                auto result = localize(instIds);
+                if (result.ok) result.projection = ResultType::PromotedObjects;
+                return result;
+            }
+
+            // Resolve every step's slots to stable EntityIds and preserve root request order!
+            std::unordered_map<u32, u32> rootRankBySlot;
+            rootRankBySlot.reserve(plan.roots.size());
+            for (u32 ri = 0u; ri < plan.roots.size(); ++ri) rootRankBySlot[plan.roots[ri]] = ri;
+
+            struct ResolvedStep {
+                ConnectStepKind       kind = ConnectStepKind::PassThroughMesh;
+                ConvertAction         singleAction = ConvertAction::NoOp;
+                std::vector<EntityId> ids;
+                std::vector<u32>      ranks;
+            };
+            std::vector<ResolvedStep> steps;
+            steps.reserve(plan.steps.size());
+            for (const auto& s : plan.steps) {
+                ResolvedStep rs{};
+                rs.kind = s.kind;
+                rs.singleAction = s.singleAction;
+                rs.ids.reserve(s.slots.size());
+                rs.ranks.reserve(s.slots.size());
+                for (u32 sl : s.slots) {
+                    rs.ids.push_back(scene.entityIds()[sl]);
+                    const auto it = rootRankBySlot.find(sl);
+                    rs.ranks.push_back(it != rootRankBySlot.end() ? it->second : kInvalidU32);
+                }
+                steps.push_back(std::move(rs));
+            }
+
+            const bool ownBatch = (steps.size() > 1u && !scene.inAtomicBatch());
+            if (ownBatch && !scene.beginAtomicBatch(steps.size() + 4u)) {
+                return {false, "Cannot reserve atomic history", {}, "HISTORY_BUDGET"};
+            }
+            auto failOut = [&](CommandResult err) -> CommandResult {
+                if (ownBatch) scene.rollbackAtomicBatch();
+                return err;
+            };
+
+            struct RankedId { u32 rank = kInvalidU32; EntityId id = EntityId::invalid(); };
+            std::vector<RankedId> converted;
+            std::vector<RankedId> meshBucket;
+            JobSystem jobs(1);
+
+            for (auto& step : steps) {
+                const u32 firstRank = step.ranks.empty() ? kInvalidU32 : step.ranks[0];
+                switch (step.kind) {
+                case ConnectStepKind::UnpackInstance: {
+                    auto r = localize(step.ids);
+                    if (!r.ok) return failOut(std::move(r));
+                    converted.push_back({firstRank, step.ids[0]});
+                    break;
+                }
+                case ConnectStepKind::QuadPatchToPatch:
+                case ConnectStepKind::ConvertSingle: {
+                    auto r = runConvertOne(step.ids[0]);
+                    if (!r.ok) return failOut(std::move(r));
+                    const EntityId outId = r.affectedEntity.isValid() ? r.affectedEntity : step.ids[0];
+                    if (step.kind == ConnectStepKind::ConvertSingle && meshes && scene.isAlive(outId) &&
+                        scene.kinds()[scene.toDense(outId)] == EntityKind::Mesh &&
+                        scene.meshIndices()[scene.toDense(outId)] < meshes->size()) {
+                        meshBucket.push_back({firstRank, outId});
+                    } else {
+                        converted.push_back({firstRank, outId});
+                    }
+                    break;
+                }
+                case ConnectStepKind::PassThroughMesh: {
+                    meshBucket.push_back({firstRank, step.ids[0]});
+                    break;
+                }
+                case ConnectStepKind::ConnectReplicaGroup: {
+                    const EntityId grp = step.ids[0];
+                    if (!scene.isAlive(grp)) return failOut({false, "Entity not alive"});
+                    const u32 gsl = scene.toDense(grp);
+                    const EntityKind gk = scene.kinds()[gsl];
+                    scene.evaluateHierarchy(jobs);
+
+                    // Check if replica group has ONLY surfaces (no bare curves) -> collapse to 1 Mesh!
+                    bool hasBareCurve = false;
+                    {
+                        std::vector<EntityId> st = scene.childrenOf(grp);
+                        while (!st.empty() && !hasBareCurve) {
+                            const EntityId c = st.back(); st.pop_back();
+                            if (!scene.isAlive(c)) continue;
+                            const u32 cs = scene.toDense(c);
+                            if ((scene.flags()[cs] & kEntityEnabled) == 0u) continue;
+                            const EntityKind ck = scene.kinds()[cs];
+                            if ((ck == EntityKind::Spline || ck == EntityKind::ParamSpline) && scene.meshIndices()[cs] == kInvalidU32) {
+                                hasBareCurve = true;
+                            } else if (ck == EntityKind::Group || ck == EntityKind::Symmetry || ck == EntityKind::Cloner) {
+                                for (EntityId ch : scene.childrenOf(c)) st.push_back(ch);
+                            }
+                        }
+                    }
+
+                    std::vector<EvaluatedOccurrence> occs;
+                    if (meshes && !hasBareCurve) {
+                        if (gk == EntityKind::Group) {
+                            scene.collectEvaluatedOccurrences(occs, false);
+                            std::erase_if(occs, [&](const EvaluatedOccurrence& o) {
+                                return !(o.ownerId == grp || scene.isAncestorOf(grp, o.ownerId));
+                            });
+                        } else {
+                            if (!scene.collectGeneratorOccurrencesFor(grp, occs, true)) {
+                                return failOut({false, "Cannot evaluate generator occurrences"});
+                            }
+                        }
+                    }
+
+                    std::vector<mesh_edit::ConnectSource> srcs;
+                    Mat4d baseInv{};
+                    if (meshes && !hasBareCurve && !occs.empty() &&
+                        Mat4d::tryInverseAffine(scene.worldTransforms()[gsl], baseInv)) {
+                        for (const auto& o : occs) {
+                            if (o.meshIndex < meshes->size() && !(*meshes)[o.meshIndex].indices.empty()) {
+                                srcs.push_back({&(*meshes)[o.meshIndex], Mat4d::mulAffine(baseInv, o.world), o.materialId});
+                            }
+                        }
+                    }
+
+                    if (!srcs.empty()) {
+                        CanonicalMesh combined{};
+                        if (!mesh_edit::connectMeshes(srcs, combined)) return failOut({false, "Connect failed"});
+                        combined.name = scene.names()[gsl];
+                        const u32 newMi = static_cast<u32>(meshes->size());
+                        const BoundingSphere4f sph = combined.sphere;
+                        meshes->push_back(std::move(combined));
+
+                        const EntityId par = scene.parentOf(grp);
+                        const EntityId tfPar = scene.transformParentOf(grp);
+                        Mat4d localM = scene.worldTransforms()[gsl];
+                        if (tfPar.isValid()) {
+                            Mat4d invTf{};
+                            if (!Mat4d::tryInverseAffine(scene.worldTransforms()[scene.toDense(tfPar)], invTf)) {
+                                return failOut({false, "Cannot invert parent transform"});
+                            }
+                            localM = Mat4d::mulAffine(invTf, localM);
+                        }
+                        EntityCreateDesc d{};
+                        d.name        = (*meshes)[newMi].name;
+                        d.kind        = EntityKind::Mesh;
+                        d.parent      = par;
+                        d.local       = localM;
+                        d.pivot       = scene.pivotFrames()[gsl];
+                        d.meshIndex   = newMi;
+                        d.localSphere = sph;
+                        d.materialId  = scene.effectiveMaterialId(grp);
+
+                        HistoryEntry he{};
+                        he.label = "Connect Group";
+                        const EntityId nid = scene.createEntity(d);
+                        he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+
+                        std::vector<SceneNode> gNodes;
+                        std::vector<RefEdge> gRefs;
+                        std::vector<u32> gSolo;
+                        scene.buildConvertInputs(gNodes, gRefs, gSolo);
+                        CleanupOptions gOpts{};
+                        gOpts.ownerSlot            = scene.toDense(grp);
+                        gOpts.liftExternalDestSlot = par.isValid() ? scene.toDense(par) : kInvalidU32;
+                        gOpts.liftNestedDestSlot   = gOpts.liftExternalDestSlot;
+                        gOpts.removeAllDescendants = true;
+                        gOpts.includeOwnerInDelete = true;
+                        gOpts.soloActive           = scene.isIsolated();
+                        CleanupPlan gClean{};
+                        if (planConsumedCleanup(gNodes, gRefs, {}, gSolo, gOpts, gClean) == Status::Ok) {
+                            scene.applyConvertCleanup(gClean, &he, true);
+                        }
+                        scene.commitHistory(std::move(he));
+                        meshBucket.push_back({firstRank, nid});
+                    } else {
+                        const auto baked = scene.bakeGeneratorToEntities(grp, true);
+                        if (baked.empty()) return failOut({false, "Cannot connect empty group or generator"});
+                        converted.push_back({firstRank, baked[0]});
+                    }
+                    break;
+                }
+                case ConnectStepKind::MergeSplines: {
+                    scene.evaluateHierarchy(jobs);
+                    SplineNodeData merged{};
+                    std::vector<EntityId> consumedSplines;
+                    if (!mergeSplineCagesInFrame(step.ids, false, merged.cage, consumedSplines)) {
+                        return failOut({false, "Need at least 2 valid splines to connect"});
+                    }
+                    const u32 baseSl = scene.toDense(step.ids[0]);
+                    const EntityId par = scene.parentOf(step.ids[0]);
+                    const EntityId tfPar = scene.transformParentOf(step.ids[0]);
+                    Mat4d localM = scene.worldTransforms()[baseSl];
+                    if (tfPar.isValid()) {
+                        Mat4d invTf{};
+                        if (!Mat4d::tryInverseAffine(scene.worldTransforms()[scene.toDense(tfPar)], invTf)) {
+                            return failOut({false, "Cannot invert parent transform"});
+                        }
+                        localM = Mat4d::mulAffine(invTf, localM);
+                    }
+                    EntityCreateDesc d{};
+                    d.name        = scene.names()[baseSl];
+                    d.kind        = EntityKind::Spline;
+                    d.parent      = par;
+                    d.local       = localM;
+                    d.pivot       = scene.pivotFrames()[baseSl];
+                    d.splineData  = std::move(merged);
+                    d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
+
+                    HistoryEntry he{};
+                    he.label = "Connect Splines";
+                    const EntityId nid = scene.createEntity(d);
+                    scene.evaluateHierarchy(jobs);
+                    he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+
+                    std::vector<SceneNode> sNodes;
+                    std::vector<RefEdge> sRefs;
+                    std::vector<u32> sSolo;
+                    scene.buildConvertInputs(sNodes, sRefs, sSolo);
+                    std::vector<u32> sSlots;
+                    sSlots.reserve(consumedSplines.size());
+                    for (EntityId sid : consumedSplines) if (scene.isAlive(sid)) sSlots.push_back(scene.toDense(sid));
+                    CleanupOptions sOpts{};
+                    sOpts.ownerSlot              = scene.toDense(nid);
+                    sOpts.liftExternalDestSlot   = par.isValid() ? scene.toDense(par) : kInvalidU32;
+                    sOpts.liftNestedDestSlot     = scene.toDense(nid);
+                    sOpts.removeAllDescendants   = false;
+                    sOpts.expandConsumedSubtrees = false;
+                    sOpts.soloActive             = scene.isIsolated();
+                    CleanupPlan sClean{};
+                    if (planConsumedCleanup(sNodes, sRefs, sSlots, sSolo, sOpts, sClean) == Status::Ok) {
+                        scene.applyConvertCleanup(sClean, &he, true);
+                    }
+                    scene.commitHistory(std::move(he));
+                    scene.markCadDirty();
+                    converted.push_back({firstRank, nid});
+                    break;
+                }
+                case ConnectStepKind::MergePatches: {
+                    scene.evaluateHierarchy(jobs);
+                    SplineCageData mergedCage{};
+                    std::vector<EntityId> consumedPatches;
+                    if (!mergeSplineCagesInFrame(step.ids, true, mergedCage, consumedPatches)) {
+                        return failOut({false, "Need at least 2 valid spline patches to connect"});
+                    }
+                    const u32 baseSl = scene.toDense(step.ids[0]);
+                    const EntityId par = scene.parentOf(step.ids[0]);
+                    const EntityId tfPar = scene.transformParentOf(step.ids[0]);
+                    Mat4d localM = scene.worldTransforms()[baseSl];
+                    if (tfPar.isValid()) {
+                        Mat4d invTf{};
+                        if (!Mat4d::tryInverseAffine(scene.worldTransforms()[scene.toDense(tfPar)], invTf)) {
+                            return failOut({false, "Cannot invert parent transform"});
+                        }
+                        localM = Mat4d::mulAffine(invTf, localM);
+                    }
+                    EntityCreateDesc patchD{};
+                    patchD.name        = scene.names()[baseSl];
+                    patchD.kind        = EntityKind::SplinePatch;
+                    patchD.parent      = par;
+                    patchD.local       = localM;
+                    patchD.pivot       = scene.pivotFrames()[baseSl];
+                    patchD.materialId  = scene.effectiveMaterialId(step.ids[0]);
+                    if (const auto* pp = scene.splinePatchParams(step.ids[0])) patchD.splinePatchParams = *pp;
+
+                    EntityCreateDesc srcD{};
+                    srcD.name        = "Spline";
+                    srcD.kind        = EntityKind::Spline;
+                    srcD.splineData.cage           = std::move(mergedCage);
+                    srcD.splineData.isSurfacePatch = false;
+                    srcD.splineData.approxAngleDeg = 10.0;
+                    srcD.localSphere = spline_edit::computeCageSphere(srcD.splineData.cage);
+
+                    // Collect consumed SplinePatch roots AND their direct consumed profile spline children.
+                    std::vector<EntityId> toRemove = consumedPatches;
+                    for (EntityId pid : consumedPatches) {
+                        for (EntityId ch : scene.childrenOf(pid)) {
+                            std::vector<SplineCageData> inputs;
+                            scene.collectSplineCagesInGenSpace(pid, ch, inputs);
+                            if (!inputs.empty()) toRemove.push_back(ch);
+                        }
+                    }
+
+                    HistoryEntry he{};
+                    he.label = "Connect Spline Patches";
+                    const EntityId nid = scene.createEntity(patchD);
+                    srcD.parent = nid;
+                    const EntityId srcId = scene.createEntity(srcD);
+                    scene.evaluateHierarchy(jobs);
+                    he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+                    he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(srcId)});
+
+                    std::vector<SceneNode> pNodes;
+                    std::vector<RefEdge> pRefs;
+                    std::vector<u32> pSolo;
+                    scene.buildConvertInputs(pNodes, pRefs, pSolo);
+                    std::vector<u32> pSlots;
+                    pSlots.reserve(toRemove.size());
+                    for (EntityId rid : toRemove) if (scene.isAlive(rid)) pSlots.push_back(scene.toDense(rid));
+                    CleanupOptions pOpts{};
+                    pOpts.ownerSlot              = scene.toDense(nid);
+                    pOpts.liftExternalDestSlot   = par.isValid() ? scene.toDense(par) : kInvalidU32;
+                    pOpts.liftNestedDestSlot     = scene.toDense(nid);
+                    pOpts.removeAllDescendants   = false;
+                    pOpts.expandConsumedSubtrees = false;
+                    pOpts.soloActive             = scene.isIsolated();
+                    CleanupPlan pClean{};
+                    if (planConsumedCleanup(pNodes, pRefs, pSlots, pSolo, pOpts, pClean) == Status::Ok) {
+                        scene.applyConvertCleanup(pClean, &he, true);
+                    }
+                    scene.commitHistory(std::move(he));
+                    scene.markCadDirty();
+                    if (meshes) {
+                        scene.publishCad(*meshes);
+                        scene.evaluateHierarchy(jobs);
+                    }
+                    converted.push_back({firstRank, nid});
+                    break;
+                }
+                case ConnectStepKind::MergeMeshes: {
+                    for (size_t i = 0u; i < step.ids.size(); ++i) {
+                        const u32 rk = (i < step.ranks.size()) ? step.ranks[i] : firstRank;
+                        meshBucket.push_back({rk, step.ids[i]});
+                    }
+                    break;
+                }
+                }
+            }
+
+            if (!meshBucket.empty()) {
+                std::stable_sort(meshBucket.begin(), meshBucket.end(),
+                                 [](const RankedId& a, const RankedId& b) { return a.rank < b.rank; });
+                if (meshBucket.size() >= 2u) {
+                    std::vector<EntityId> allMeshes;
+                    allMeshes.reserve(meshBucket.size());
+                    for (const auto& item : meshBucket) allMeshes.push_back(item.id);
+                    EntityId merged = EntityId::invalid();
+                    auto r = connectMeshList(allMeshes, merged);
+                    if (!r.ok) return failOut(std::move(r));
+                    converted.push_back({meshBucket[0].rank, merged});
+                } else {
+                    converted.push_back(meshBucket[0]);
+                }
+            }
+
+            if (ownBatch && !scene.commitAtomicBatch()) {
+                scene.rollbackAtomicBatch();
+                return {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};
+            }
+
+            std::stable_sort(converted.begin(), converted.end(),
+                             [](const RankedId& a, const RankedId& b) { return a.rank < b.rank; });
+            std::vector<EntityId> liveConverted;
+            liveConverted.reserve(converted.size());
+            for (const auto& item : converted) {
+                if (item.id.isValid() && scene.isAlive(item.id)) liveConverted.push_back(item.id);
+            }
+            if (liveConverted.empty()) return {false, "Nothing was connected"};
+            scene.setSelectionWithPrimary(liveConverted, liveConverted[0]);
+            scene.evaluateHierarchy(jobs);
+            CommandResult out{true, "Connected " + std::to_string(liveConverted.size()) + " object(s)", liveConverted[0]};
+            out.projection = ResultType::PromotedObjects;
+            return out;
+        });
+
+    bus.registerCommand(
+        {"scene.convert", "Convert generator/parametric object or external FileInstance to editable entities (Make Editable)",
+         {{"id", ArgType::EntityId, true}}},
+        [runConvertOne](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            return runConvertOne(id);
         });
 
     bus.registerCommand(

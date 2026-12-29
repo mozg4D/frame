@@ -179,6 +179,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_clipboard_capture_v1
     _frame_wasm_copy_plan_v1
     _frame_wasm_paste_plan_v1
+    _frame_wasm_plan_convert_v1
+    _frame_wasm_plan_connect_v1
+    _frame_wasm_bake_local_origin_v1
     _frame_wasm_instance_source_v1
     _frame_wasm_doc_v1
     _frame_wasm_doc_status_v1

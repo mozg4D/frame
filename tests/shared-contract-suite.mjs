@@ -2599,6 +2599,69 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await rejected('edit.paste',{},'NOT_FOUND');
   });
 
+  add('convert/u4k-unified-convert-and-connect','convert',async()=>{
+    const row=async h=>(await inspect()).objects.find(o=>o.hash===h)||null;
+    // 1. ParamSpline convert keeps GUID & approxAngleDeg (5 deg) across Undo/Redo.
+    const circ=await create('circle','FineCirc',{params:{'angle approximation':5}});
+    const convC=await call('scene.convert',{id:circ.hash});
+    check('ParamSpline convert keeps GUID and editable spline type',
+      convC.hash===circ.hash&&convC.type==='spline',convC);
+    await history('undo');
+    check('ParamSpline convert Undo restores circle',(await row(circ.hash))?.type==='circle');
+    await history('redo');
+    check('ParamSpline convert Redo restores spline',(await row(circ.hash))?.type==='spline');
+
+    // 2. Unite convert IN-PLACE keeping GUID + external Instance preserves referenced operand!
+    await call('scene.new');
+    const b1=await create('cube','UB1'),b2=await create('cube','UB2');
+    await call('transform.setLiveBatch',{coordinates:'world',items:[{id:b2.hash,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,40,0,0,1]}]});
+    const u=await create('unite','U4kUnite',{inputs:[b1.hash,b2.hash],params:{resolution:32}});
+    const extInst=await create('instance','KeepB1',{params:{object:b1.hash}});
+    const convU=await call('scene.convert',{id:u.hash});
+    check('Unite converts in-place keeping GUID and mesh type',
+      convU.hash===u.hash&&convU.type==='mesh'&&convU.mesh?.triangles>0,convU);
+    const b1After=await row(b1.hash),b2After=await row(b2.hash);
+    check('Unite bake preserves externally referenced operand at root and deletes unreferenced operand',
+      !!b1After&&b1After.parent===null&&!b2After&&!!(await row(extInst.hash)),{b1After,b2After});
+    await history('undo');
+    check('Unite convert Undo restores unite and both operands',
+      (await row(u.hash))?.type==='unite'&&!!(await row(b2.hash)));
+    await history('redo');
+    check('Unite convert Redo restores baked mesh',(await row(u.hash))?.type==='mesh'&&!(await row(b2.hash)));
+
+    // 3. Group convert IN-PLACE keeping GUID and preserving BOTH mesh and curve children.
+    await call('scene.new');
+    const gm=await create('cube','GrpBox'),gs=await create('square','GrpSq');
+    const grp=await call('scene.group',{ids:[gm.hash,gs.hash]});
+    const convG=await call('scene.convert',{id:grp.hash});
+    const gKids=(await inspect()).objects.filter(o=>o.parent===grp.hash);
+    check('Group convert keeps GUID and preserves both mesh and spline children',
+      convG.hash===grp.hash&&convG.type==='group'&&gKids.some(o=>o.type==='mesh')&&gKids.some(o=>o.type==='spline'),
+      {convG,gKids});
+
+    // 4. scene.connect 2 SplinePatches -> 1 SplinePatch with {objects:[...]} envelope + Undo.
+    await call('scene.new');
+    const c1=await create('cube','P1'),c2=await create('cube','P2');
+    await call('transform.setLiveBatch',{coordinates:'world',items:[{id:c2.hash,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,200,0,0,1]}]});
+    await call('scene.convert',{id:c1.hash});
+    await call('scene.convert',{id:c2.hash});
+    const connP=await call('scene.connect',{ids:[c1.hash,c2.hash]});
+    check('scene.connect 2 SplinePatches returns {objects:[spline_patch]}',
+      connP.objects?.length===1&&connP.objects[0].type==='spline_patch',connP);
+    await history('undo');
+    check('SplinePatch connect Undo restores both patches',
+      (await row(c1.hash))?.type==='spline_patch'&&(await row(c2.hash))?.type==='spline_patch');
+
+    // 5. scene.connect 2 Meshes returns {objects:[mesh]} and rejects non-convertible Light.
+    await call('scene.convert',{id:c1.hash});
+    await call('scene.convert',{id:c2.hash});
+    const connM=await call('scene.connect',{ids:[c1.hash,c2.hash]});
+    check('scene.connect 2 Meshes returns {objects:[mesh]}',
+      connM.objects?.length===1&&connM.objects[0].type==='mesh'&&connM.objects[0].mesh?.triangles>0,connM);
+    const light=await create('infinite','NonConnLight');
+    await rejected('scene.connect',{ids:[light.hash]},'UNSUPPORTED');
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

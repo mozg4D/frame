@@ -1021,7 +1021,7 @@ constexpr CommandSpec definitions[] = {
      R"help(Undo or redo one transaction. Return the current selection and changed (false on an empty stack). Status and inspect report both depths, memory and host labels. Clear discards both stacks and returns status. Excluded from atomic batches.)help", &historyInput},
     {Operation::Inspect, "scene.inspect", ReadOnly | Atomic | CommitReceipt | DetachedReply, ResultType::SceneDescription,
      R"help(Read scene, selection, camera and performance state. Groups and Targets report direct inputs in authored order and world bounds in mm. Empty branches use a 12 pixel helper radius in the active view. No geometry readback.)help", &noArguments},
-    {Operation::Connect, "scene.connect", Atomic | CommitReceipt, ResultType::Handler,
+    {Operation::Connect, "scene.connect", Atomic | CommitReceipt, ResultType::PromotedObjects,
      R"help(Convert one stage and connect compatible selected object families.)help", &connectInput},
     {Operation::Convert, "scene.convert", Atomic | CommitReceipt, ResultType::Handler,
      R"help(One To Editable step: Unite -> evaluated polygon mesh; parametric solid -> spline patch -> polygon mesh; parametric curve -> editable spline; Instance -> independent authored hierarchy; Group, Cloner or Symmetry -> named group of editable evaluated objects.)help", &convertInput},

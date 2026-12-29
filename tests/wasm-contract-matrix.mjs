@@ -1509,7 +1509,8 @@ export async function wasmContractMatrix() {
     for(const [ptr,n] of [[0,1],[end-12,0],[end-13,1],[end-8,1],[end-12,0xffffffff]]){
       assert.equal(drop(ptr,n,0,0),0);
     }
-    for(const fn of [api.exports.frame_wasm_clipboard_capture_v1, api.exports.frame_wasm_copy_plan_v1, api.exports.frame_wasm_paste_plan_v1]){
+    for(const fn of [api.exports.frame_wasm_clipboard_capture_v1, api.exports.frame_wasm_copy_plan_v1, api.exports.frame_wasm_paste_plan_v1,
+      api.exports.frame_wasm_plan_convert_v1, api.exports.frame_wasm_plan_connect_v1, api.exports.frame_wasm_bake_local_origin_v1]){
       assert.equal(fn(0, 16) >>> 0, 0);
       assert.equal(fn(end - 8, 16) >>> 0, 0);
       assert.equal(fn(end - 16, 4) >>> 0, 0);
@@ -2234,6 +2235,79 @@ export async function wasmContractMatrix() {
     assert.equal(ex.frame_wasm_plan_creation_placement_v1(0, 0, 0, 0), 0);
     assert.equal(ex.frame_wasm_validate_create_inputs_v1(999, 0, 0) >>> 0, 0xffffffff);
     return { types: cat.list.length, primitivePivots: cat.primitivePivotSet.size };
+  });
+
+  await check('U4k portable convert/connect planner & localOrigin bake ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    const prevObjRef = globalThis.objectReference;
+    try {
+      const n0 = { id: 'n0', nativeHash: '0'.repeat(31) + '1', parent: null, type: 'boolean', enabled: true, engineIndex: 0, params: {}, tags: [] };
+      const n1 = { id: 'n1', nativeHash: '0'.repeat(31) + '2', parent: 'n0', type: 'instance', enabled: true, params: { object: n0.nativeHash }, tags: [] };
+      const n2 = { id: 'n2', nativeHash: '0'.repeat(31) + '3', parent: 'n0', type: 'mesh', enabled: true, engineIndex: 1, params: {}, tags: [] };
+      const n3 = { id: 'n3', nativeHash: '0'.repeat(31) + '4', parent: 'n0', type: 'mesh', enabled: true, engineIndex: 2, params: {}, tags: [] };
+      const n4 = { id: 'n4', nativeHash: '0'.repeat(31) + '5', parent: null, type: 'instance', enabled: true, params: { object: n1.nativeHash }, tags: [] };
+      const n5 = { id: 'n5', nativeHash: '0'.repeat(31) + '6', parent: null, type: 'target', enabled: true, params: { object: n3.nativeHash }, tags: [] };
+      const n6 = { id: 'n6', nativeHash: '0'.repeat(31) + '7', parent: 'n0', type: 'mesh', enabled: true, engineIndex: 3, params: {}, tags: [] };
+      n1.params.object = n2.nativeHash;
+      const list = [n0, n1, n2, n3, n4, n5, n6];
+      globalThis.objectReference = ref => list.find(x => x.nativeHash === ref) || null;
+
+      const conv = core.planConvert(list, n0, {
+        ownerNode: n0, liftExternalDestNode: null, liftNestedDestNode: n0, removeAllDescendants: true,
+        soloActive: true, soloLiveNodes: [n6]
+      });
+      assert.equal(conv.status, 0);
+      assert.equal(conv.action, 7); // BooleanToMesh
+      assert.deepEqual(conv.deleteOrder, [6]);
+      assert.equal(conv.soloExited, true);
+      assert.equal(conv.liftOps.length, 3);
+      assert.equal(conv.keepExternalMask[1], 1);
+      assert.equal(conv.keepExternalMask[2], 1);
+      assert.equal(conv.keepExternalMask[3], 1);
+      assert.equal(conv.keepExternalMask[6], 0);
+
+      const g0 = { id: 'g0', nativeHash: 'a'.repeat(32), parent: null, type: 'group', enabled: true, params: {}, tags: [] };
+      const g1 = { id: 'g1', nativeHash: 'b'.repeat(32), parent: 'g0', type: 'mesh', enabled: true, engineIndex: 0, params: {}, tags: [] };
+      const p0 = { id: 'p0', nativeHash: 'c'.repeat(32), parent: null, type: 'spline_patch', enabled: true, params: {}, tags: [] };
+      const p1 = { id: 'p1', nativeHash: 'd'.repeat(32), parent: null, type: 'spline_patch', enabled: true, params: {}, tags: [] };
+      const lt = { id: 'lt', nativeHash: 'e'.repeat(32), parent: null, type: 'infinite', enabled: true, params: {}, tags: [] };
+      const camInG = { id: 'cam', nativeHash: 'f'.repeat(32), parent: 'g0', type: 'render', enabled: true, params: {}, tags: [] };
+      const conn = core.planConnect([g0, g1, p0, p1, lt, camInG], [g0, g1, camInG, p0, p1]);
+      assert.equal(conn.status, 0);
+      assert.deepEqual(conn.roots, [0, 2, 3]);
+      assert.equal(conn.steps.length, 2);
+      assert.equal(conn.steps[0].kind, 1); // ConnectReplicaGroup
+      assert.equal(conn.steps[1].kind, 7); // MergePatches
+      assert.equal(core.planConnect([g0, g1, p0, p1, lt], [lt]).status, 3); // Unsupported
+      // C2: default planConvert without soloLiveNodes must NOT falsely set soloExited!
+      const noSoloConv = core.planConvert(list, n0, {
+        ownerNode: n0, liftExternalDestNode: null, liftNestedDestNode: n0, removeAllDescendants: true
+      });
+      assert.equal(noSoloConv.status, 0);
+      assert.equal(noSoloConv.soloExited, false);
+      // M6: Group with enabled errored child rejects planConnect
+      const errChild = { ...g1, splineError: 'Broken child' };
+      assert.equal(core.planConnect([g0, errChild], [g0]).status, 5); // RejectError
+      p1.tags = [{ kind: 'morph' }];
+      assert.equal(core.planConnect([g0, g1, p0, p1, lt], [p0, p1]).status, 4); // RejectMorph
+
+      const baked = core.bakeLocalOrigin(
+        [2,0,0, 0,3,0, 0,0,4, 100,200,300],
+        [1,0,0, 0,1,0, 0,0,1, 10,20,30],
+        [5,-10,2.5],
+        [[1,0,0, 0,1,0, 0,0,1, 50,60,70]]
+      );
+      assert.equal(baked.status, 0);
+      assert.ok(Math.abs(baked.ownerLocalMm[9] - 110) < 1e-12 && Math.abs(baked.ownerLocalMm[10] - 170) < 1e-12);
+      assert.ok(Math.abs(baked.ownerPivotMm[9] - 5) < 1e-12 && Math.abs(baked.childLocalsMm[0][9] - 45) < 1e-12);
+      assert.equal(core.bakeLocalOrigin([1,0,0,0,1,0,0,0,1,0,0,0],[1,0,0,0,1,0,0,0,1,0,0,0],[NaN,0,0],[]).status, 2);
+      assert.equal(ex.frame_wasm_plan_convert_v1(0, 0), 0);
+      assert.equal(ex.frame_wasm_plan_connect_v1(0, 0), 0);
+      assert.equal(ex.frame_wasm_bake_local_origin_v1(0, 0), 0);
+      return { convertAction: conv.action, connectSteps: conn.steps.length };
+    } finally {
+      globalThis.objectReference = prevObjRef;
+    }
   });
 
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',

@@ -766,6 +766,28 @@ def require_copy_links(pc, web, objects, functions, exports, refs):
                 wasmPasteStandalone='frame::editor::copy::planPaste' in web)
 
 
+def require_convert_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 convert/connect planner and localOrigin bake linkage."""
+    impls = ('frame::editor::convert::planConsumedCleanup',
+             'frame::editor::convert::planConvert',
+             'frame::editor::convert::planConnect',
+             'frame::editor::convert::bakeLocalOriginFrame')
+    abis = ('frame_wasm_plan_convert_v1',
+            'frame_wasm_plan_connect_v1',
+            'frame_wasm_bake_local_origin_v1')
+    needed_objs = {'convert_edit.cpp', 'scene_hierarchy.cpp', 'frame_ai_tools.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(impls) <= pc
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable convert/connect link evidence')
+    return dict(desktop=impls[1], implementation=impls[1],
+                desktopOperations=list(impls), wasmExports=list(abis),
+                wasmConvertStandalone='frame::editor::convert::planConvert' in web,
+                wasmConnectStandalone='frame::editor::convert::planConnect' in web,
+                wasmOriginStandalone='frame::editor::convert::bakeLocalOriginFrame' in web)
+
+
 def require_fields_links(pc, web, objects, functions, exports, refs):
     """Verify shared portable C++23 fields contract linkage across Desktop and WASM."""
     abis = ('frame_wasm_field_validate_text_v1',
@@ -1152,6 +1174,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    deletePlan=require_delete_links(pc, web, objects, functions, exports, refs),
                    creationEdit=require_creation_links(pc, web, objects, functions, exports, refs),
                    copyEdit=require_copy_links(pc, web, objects, functions, exports, refs),
+                   convertEdit=require_convert_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

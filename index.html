@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-XcBDVxtlUTajIzRUzK7zvpRUcFvYqUCH353MxttF2s8=">
-<meta name="frame-version" content="2026 30 dec 00:50">
+<meta name="frame-wasm" content="sha256-Hsl0+C1mk5wcRiInpePVzy1B9PomfoRaJGx+xvzcDPI=">
+<meta name="frame-version" content="2026 30 dec 01:55">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13549,16 +13549,16 @@ const FrameAuthorData=(()=>{
      },
      get generation() {
        return generation; },
-     reset(runtime = false) {
+     reset(runtime = false, programs = true) {
        // A batch can replay private changes while cancelling. It never
        // publishes an Undo. Invalidate field observations in the same epoch.
-       if (globalThis.frameAtomicPending?.()) return this.changed(runtime);
+       if (globalThis.frameAtomicPending?.()) return this.changed(runtime, programs);
        // A staged group can still be reversed if the last inverse does not fit.
        if (globalThis.frameEngine?.replayingHistoryGroup) return;
        if (!runtime) ++fileRevision;
        epoch = crypto.randomUUID();
        generation = 0;
-       notify('history');
+       if (programs) notify('history');
      },
      get epoch() {
        return epoch; },
@@ -16879,9 +16879,13 @@ function frameRefreshProperties(){
   framePropertyRefresh=null;
   FramePlugins.dispatch('documentChanged');
   if(q.names.size){
-    const inner=$('obInner'),width=$('obScroll').clientWidth;
-    measureContext.font=getComputedStyle(inner).font;
-    for(const n of q.names)framePatchTreeRowName(n,width);
+    let hasMounted=false;
+    for(const n of q.names){if($('row-'+n.id)){hasMounted=true;break;}}
+    if(hasMounted){
+      const inner=$('obInner'),width=$('obScroll').clientWidth;
+      measureContext.font=getComputedStyle(inner).font;
+      for(const n of q.names)framePatchTreeRowName(n,width);
+    }
     const content=$('attrContent');
     if(content){
       for(const drop of content.querySelectorAll('.cloner-object-drop')){
@@ -16909,7 +16913,7 @@ function framePublishPropertyWrites(changes, replay=false, before=null) {
     if(p.visible!==undefined)visible.push(n);
     if(p.name!==undefined)window.frameEngine?.syncName?.(n);
   }
-  if(replay)FrameAuthorData.reset();
+  if(replay)FrameAuthorData.reset(false,full);
   else if(before)checkpoint(before);
   if(full)render();
   else{
@@ -19236,49 +19240,120 @@ async function connectObjects(targets = [...selected].map(node)) {
     } finally { frameHistoryPins.delete(before); }
   }
 }
-async function connectObjectsNow(targets, copies){
-  await FrameSpline.flush();
-  const requested = new Set(targets.filter(Boolean).map(n => n.id)),
-    original = targets.filter(n => {
-      if (!n || !nodes.includes(n)) return false;
-      for (let p = node(n.parent); p; p = node(p.parent))
-        if (requested.has(p.id)) return false;
-      return true;
-    }), groups = new Map(), converted = [];
-  for(const n of original){
-    if (n.type === 'instance') {
-      converted.push(await frameEngine.unpackInstance(n, copies));
-      continue;
-    }
-    if (['group', 'cloner', 'symmetry'].includes(n.type)) {
-      const result = await frameEngine.connectReplicas(n, copies);
-      if (result.type === 'mesh') {
-        if (!groups.has('mesh')) groups.set('mesh', []);
-        groups.get('mesh').push(result);
-      } else converted.push(result);
-      continue;
-    }
-    if (n.quadPatch) {
-      converted.push(await FrameGeometry.toPatch(n));
-      continue;
-    }
-    const kind = isSplineObject(n) ? 'spline' :
-      n.type === 'mesh' ? 'mesh' : n.type === 'spline_patch' ? 'spline_patch' : null;
-    if (kind) {
-      if (!groups.has(kind)) groups.set(kind, []);
-      groups.get(kind).push(n);
-    } else if (FrameSpline.supported.has(n.type) || ['instance', 'cloner', 'symmetry', 'car', 'tree',
-        'human'
-      ].includes(n.type)) {
-      await FrameSpline.toEditable(n);
-      converted.push(n);
+function frameApplyConvertCleanup(plan, snapshotNodes) {
+  if (!plan) return;
+  const lifts = (plan.liftOps || []).map(({ slot, destParentSlot }) => {
+    const child = snapshotNodes[slot];
+    const dest = destParentSlot === 0xffffffff ? null : snapshotNodes[destParentSlot];
+    if (!child) return null;
+    const local = child.nativeHash
+      ? (window.frameEngine?.reparentLocalFrame?.(child.nativeHash, dest ? dest.nativeHash : null) || null)
+      : null;
+    return { child, dest, local };
+  }).filter(Boolean);
+  const toDelete = (plan.deleteOrder || []).map(slot => snapshotNodes[slot]).filter(Boolean);
+  const removedHashes = new Set(toDelete.map(c => c.nativeHash).filter(Boolean));
+  if (removedHashes.size) window.frameEngine?.preflightDeleteTargetFreeze?.(removedHashes);
+  for (const { child, dest, local } of lifts) {
+    child.parent = dest ? dest.id : null;
+    if (local && child.nativeHash) {
+      child.creationFrame = local;
+      window.frameEngine?.setLocalFrame?.(child.nativeHash, local, dest ? dest.nativeHash : null);
     }
   }
-  for(const [kind,list]of groups){if(list.length===1){if(kind!=='mesh')await FrameSpline.toEditable(list[0]);converted.push(list[0]);continue;}
-    if(list.some(n=>n.tags.some(t=>t.kind==='morph')))throw Error('Finish or remove Morph before changing topology');
+  const removedIds = new Set(toDelete.map(c => c.id));
+  for (const child of toDelete) {
+    window.frameEngine?.removeSpline?.(child.nativeHash);
+    window.FrameSpline?.states?.delete(child.id);
+    frameChannels.delete(child.id);
+  }
+  if (removedIds.size) nodes = nodes.filter(c => !removedIds.has(c.id));
+  const soloPruned = !!(removedIds.size && globalThis.frameWasm?.solo?.active?.() &&
+    globalThis.frameWasm.solo.prune(nodes.map(c => c.nativeHash).filter(Boolean)));
+  if (plan.soloExited || soloPruned) {
+    globalThis.frameWasm?.solo?.clear?.();
+    if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
+    if (typeof frameSyncSoloUI === 'function') frameSyncSoloUI();
+  } else if (removedIds.size && globalThis.frameWasm?.solo?.active?.()) {
+    if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
+  }
+}
+async function connectObjectsNow(targets, copies){
+  await FrameSpline.flush();
+  const liveTargets = targets.filter(n => n && nodes.includes(n));
+  if (!liveTargets.length) return [];
+  const cPlan = globalThis.frameWasm.planConnect(nodes, liveTargets);
+  if (cPlan.status === 4) throw Error('Finish or remove Morph before changing topology');
+  if (cPlan.status === 5) {
+    const broken = liveTargets.find(n => n.fileError || n.splineError);
+    throw Error(broken ? broken.name + ': ' + (broken.fileError || broken.splineError) : 'Object has an active build error');
+  }
+  if (cPlan.status === 3) throw Error('Choose convertible geometry');
+  if (cPlan.status !== 0) throw Error('Invalid connect selection');
+  const snapshotNodes = nodes.slice();
+  const rootRank = new Map(cPlan.roots.map((s, idx) => [snapshotNodes[s], idx]));
+  const groups = new Map(), converted = [];
+  const pushGroup = (kind, n, rank) => {
+    if (!groups.has(kind)) groups.set(kind, []);
+    groups.get(kind).push({ node: n, rank });
+  };
+  const ensureFullPatch = async n => {
+    if (n?.type !== 'spline_patch') return;
+    const m = window.frameEngine?.scene?.meshes?.find(x => x.hashId === n.nativeHash && !x.replicaMatrix);
+    if (m?.fastPatch) await window.frameEngine.ensureFastPatchFullLOD(m);
+  };
+  const resolvedSteps = cPlan.steps.map(st => ({
+    kind: st.kind,
+    entries: st.slots.map(s => ({ node: snapshotNodes[s], rank: rootRank.get(snapshotNodes[s]) ?? 0x7fffffff })).filter(e => e.node)
+  }));
+  for (const step of resolvedSteps) {
+    const firstEntry = step.entries[0];
+    if (!firstEntry) continue;
+    if (step.kind === 0) {
+      converted.push({ node: await frameEngine.unpackInstance(firstEntry.node, copies), rank: firstEntry.rank });
+      continue;
+    }
+    if (step.kind === 1) {
+      const result = await frameEngine.connectReplicas(firstEntry.node, copies);
+      if (result.type === 'mesh') pushGroup('mesh', result, firstEntry.rank);
+      else converted.push({ node: result, rank: firstEntry.rank });
+      continue;
+    }
+    if (step.kind === 2) {
+      converted.push({ node: await FrameGeometry.toPatch(firstEntry.node), rank: firstEntry.rank });
+      continue;
+    }
+    if (step.kind === 3) {
+      const n = firstEntry.node;
+      await ensureFullPatch(n);
+      await FrameSpline.toEditable(n);
+      if (n.type === 'mesh') pushGroup('mesh', n, firstEntry.rank);
+      else converted.push({ node: n, rank: firstEntry.rank });
+      continue;
+    }
+    if (step.kind === 4) {
+      pushGroup('mesh', firstEntry.node, firstEntry.rank);
+      continue;
+    }
+    const kind = step.kind === 5 ? 'spline' : step.kind === 6 ? 'mesh' : 'spline_patch';
+    for (const e of step.entries) pushGroup(kind, e.node, e.rank);
+  }
+  for (const [kind, entries] of groups) {
+    entries.sort((a, b) => a.rank - b.rank);
+    const list = entries.map(e => e.node), firstRank = entries[0].rank;
+    if (list.length === 1) {
+      if (kind !== 'mesh') {
+        await ensureFullPatch(list[0]);
+        await FrameSpline.toEditable(list[0]);
+      }
+      converted.push({ node: list[0], rank: firstRank });
+      continue;
+    }
+    if (list.some(n => n.tags.some(t => t.kind === 'morph')))
+      throw Error('Finish or remove Morph before changing topology');
     const first = list[0],
-      sourceRefs = new Set(list.flatMap(n => [n.id, n.nativeHash])),
       local = frameEngine.packLocalFrame(first.nativeHash),
+      pivot = frameEngine.packLocalPivot(first.nativeHash),
       combined = kind === 'mesh' ? await frameEngine.connectMeshes(list) : null,
       data = kind === 'mesh' ? null : FrameSpline.mergeData(list.map(
         n => {
@@ -19288,89 +19363,92 @@ async function connectObjectsNow(targets, copies){
           if (!d) throw Error('Spline is not ready');
           return frameEngine.splineInFrame(d, q.nativeHash, first.nativeHash);
         }
-      ), kind === 'spline_patch'),
-      removedPre = new Set(list.slice(1).map(n => n.id)),
-      sourcesPre = new Set(list.flatMap(n => n.type === 'spline_patch' ? [FrameSpline.sourceNode(n)].filter(Boolean).map(c => c.id) : [])),
-      mul12 = (a, b) => [
-        a[0]*b[0]+a[3]*b[1]+a[6]*b[2], a[1]*b[0]+a[4]*b[1]+a[7]*b[2], a[2]*b[0]+a[5]*b[1]+a[8]*b[2],
-        a[0]*b[3]+a[3]*b[4]+a[6]*b[5], a[1]*b[3]+a[4]*b[4]+a[7]*b[5], a[2]*b[3]+a[5]*b[4]+a[8]*b[5],
-        a[0]*b[6]+a[3]*b[7]+a[6]*b[8], a[1]*b[6]+a[4]*b[7]+a[7]*b[8], a[2]*b[6]+a[5]*b[7]+a[8]*b[8],
-        a[0]*b[9]+a[3]*b[10]+a[6]*b[11]+a[9], a[1]*b[9]+a[4]*b[10]+a[7]*b[11]+a[10], a[2]*b[9]+a[5]*b[10]+a[8]*b[11]+a[11]
-      ],
-      inv12 = m => {
-        const a=m[0],d=m[1],g=m[2],b=m[3],e=m[4],h=m[5],c=m[6],f=m[7],i=m[8];
-        const a00=e*i-f*h,a01=-(d*i-f*g),a02=d*h-e*g,det=a*a00+b*a01+c*a02;
-        if (!Number.isFinite(det) || Math.abs(det) < 1e-24) throw Error('Cannot invert transform');
-        const inv=1/det;
-        const r00=a00*inv,r01=(c*h-b*i)*inv,r02=(b*f-c*e)*inv;
-        const r10=a01*inv,r11=(a*i-c*g)*inv,r12=(c*d-a*f)*inv;
-        const r20=a02*inv,r21=(b*g-a*h)*inv,r22=(a*e-b*d)*inv;
-        const tx=m[9],ty=m[10],tz=m[11];
-        return [r00,r10,r20,r01,r11,r21,r02,r12,r22,
-          -(r00*tx+r01*ty+r02*tz),-(r10*tx+r11*ty+r12*tz),-(r20*tx+r21*ty+r22*tz)];
-      },
-      world12 = target => {
-        let m = frameEngine.packLocalFrame(target.nativeHash);
-        const seen = new Set([target.id]);
-        for (let p = node(target.parent); p && !seen.has(p.id); p = node(p.parent)) {
-          seen.add(p.id);
-          if (p.type === 'cloner') break;
-          m = mul12(frameEngine.packLocalFrame(p.nativeHash), m);
-        }
-        return m;
-      },
-      reparented = nodes.filter(n => removedPre.has(n.parent) && !sourcesPre.has(n.id)).map(n => ({
-        n,
-        local: typeof frameEngine.reparentLocalFrame === 'function'
-          ? frameEngine.reparentLocalFrame(n.nativeHash, first.nativeHash)
-          : mul12(inv12(world12(first)), world12(n))
-      })),
-      orig = combined?.localOrigin || null,
-      localAdjusted = orig ? mul12(local, [1,0,0,0,1,0,0,0,1,orig[0],orig[1],orig[2]]) : local,
-      negT = orig ? [1,0,0,0,1,0,0,0,1,-orig[0],-orig[1],-orig[2]] : null,
-      firstChildren = orig ? nodes.filter(c => c.parent === first.id && !removedPre.has(c.id) && !sourcesPre.has(c.id)).map(c => ({
-        n: c,
-        local: frameEngine.shiftLocalFrame(c.nativeHash, [-orig[0], -orig[1], -orig[2]])
-      })) : [];
-    if (orig && !localAdjusted.every(Number.isFinite)) throw Error('Connected transform is not finite');
-    if (negT) for (const r of reparented) r.local = mul12(negT, r.local);
+      ), kind === 'spline_patch');
+    const consumedList = [
+      ...list.slice(1),
+      ...list.flatMap(n => n.type === 'spline_patch' ? [FrameSpline.sourceNode(n)].filter(Boolean) : [])
+    ];
+    const cleanSnap = nodes.slice();
+    const cleanPlan = globalThis.frameWasm.planConvert(cleanSnap, first, {
+      cleanupOnly: true,
+      ownerNode: first,
+      consumedNodes: consumedList,
+      liftExternalDestNode: node(first.parent),
+      liftNestedDestNode: first,
+      removeAllDescendants: false,
+      expandConsumedSubtrees: false,
+      liftNonConsumedDirectChildren: false
+    });
+    if (cleanPlan.status !== 0) throw Error('Invalid connect cleanup');
+    const orig = combined?.localOrigin || null;
+    let localAdjusted = local, pivotAdjusted = pivot;
+    const removedSet = new Set((cleanPlan.deleteOrder || []).map(s => cleanSnap[s]?.id).filter(Boolean));
+    const sourceRefs = new Set(
+      [first, ...list.slice(1).filter(n => removedSet.has(n.id))].flatMap(n => [n.id, n.nativeHash])
+    );
+    const survivingDirectFirstChildren = orig ? nodes.filter(c => c.parent === first.id && !removedSet.has(c.id)) : [];
+    const liftedToFirst = (cleanPlan.liftOps || [])
+      .filter(op => cleanSnap[op.destParentSlot] === first)
+      .map(op => cleanSnap[op.slot])
+      .filter(Boolean);
+    const childOrigins = orig ? [...survivingDirectFirstChildren, ...liftedToFirst] : [];
+    const childPreLocals = orig ? childOrigins.map(c =>
+      c.parent === first.id
+        ? frameEngine.packLocalFrame(c.nativeHash)
+        : frameEngine.reparentLocalFrame(c.nativeHash, first.nativeHash)
+    ) : [];
+    let bakedChildren = [];
+    if (orig) {
+      const baked = globalThis.frameWasm.bakeLocalOrigin(local, pivot, orig, childPreLocals);
+      if (baked.status !== 0) throw Error('Connected transform is not finite');
+      localAdjusted = baked.ownerLocalMm;
+      pivotAdjusted = baked.ownerPivotMm;
+      bakedChildren = baked.childLocalsMm;
+    }
     commit(() => {
-        const removed = removedPre, sources = sourcesPre;
-        for (const { n } of reparented) n.parent = first.id;
-        for (const n of list) {
-          frameEngine.removeSpline(n.nativeHash, kind === 'mesh');
-          FrameSpline.states.delete(n.id);
+      frameApplyConvertCleanup(cleanPlan, cleanSnap);
+      frameEngine.removeSpline(first.nativeHash, kind === 'mesh');
+      FrameSpline.states.delete(first.id);
+      first.nativeHash = FrameHash.newId();
+      if (orig) {
+        for (let i = 0; i < childOrigins.length; i++) {
+          const ch = childOrigins[i];
+          if (!nodes.includes(ch)) continue;
+          ch.parent = first.id;
+          ch.creationFrame = bakedChildren[i];
+          frameEngine.setLocalFrame?.(ch.nativeHash, bakedChildren[i], first.nativeHash);
         }
-        nodes = nodes.filter(n => !removed.has(n.id) && !sources.has(n.id));
-        first.nativeHash = FrameHash.newId();
-        for (const { n, local: childLocal } of reparented)
-          frameEngine.setLocalFrame?.(n.nativeHash, childLocal, first.nativeHash);
-        for (const { n, local: childLocal } of firstChildren) {
-          n.creationFrame = childLocal;
-          frameEngine.setLocalFrame?.(n.nativeHash, childLocal, first.nativeHash);
+      } else {
+        for (const ch of liftedToFirst) {
+          if (!nodes.includes(ch)) continue;
+          frameEngine.setLocalFrame?.(ch.nativeHash, ch.creationFrame, first.nativeHash);
         }
-        for (const q of nodes)
-          if (sourceRefs.has(q.params.object))
+      }
+      for (const q of nodes)
+        if (sourceRefs.has(q.params.object))
           q.params.object = first.nativeHash;
-        first.creationFrame = localAdjusted;
-        delete first.engineIndex;
-        delete first.splineData;
-        first.type = kind;
-        first.params = defaults(definitions[kind][2]);
-        if (kind === 'mesh') {
-          combined.mesh.hashId = first.nativeHash;
-          first.engineIndex = frameEngine.scene.meshes.length;
-          frameEngine.scene.meshes.push(combined.mesh);
-          first.tags = combined.tags;
-        } else if (kind === 'spline_patch') {
-          const q = FrameSpline.sourceNode(first, true);
-          q.splineData = data;
-          q.params['angle approximation'] = data.approximation?.angle || 10;
-        } else first.splineData = data;
-      });
-    converted.push(first);
+      first.creationFrame = localAdjusted;
+      if (orig) first.creationPivot = pivotAdjusted;
+      delete first.engineIndex;
+      delete first.splineData;
+      first.type = kind;
+      first.params = defaults(definitions[kind][2]);
+      if (kind === 'mesh') {
+        combined.mesh.hashId = first.nativeHash;
+        first.engineIndex = frameEngine.scene.meshes.length;
+        frameEngine.scene.meshes.push(combined.mesh);
+        first.tags = combined.tags;
+      } else if (kind === 'spline_patch') {
+        const q = FrameSpline.sourceNode(first, true);
+        q.splineData = data;
+        q.params['angle approximation'] = data.approximation?.angle || 10;
+      } else first.splineData = data;
+    });
+    converted.push({ node: first, rank: firstRank });
   }
-  selected = new Set(converted.filter(n => nodes.includes(n)).map(n => n.id));
+  converted.sort((a, b) => a.rank - b.rank);
+  const convertedNodes = converted.map(e => e.node);
+  selected = new Set(convertedNodes.filter(n => nodes.includes(n)).map(n => n.id));
   focusId = anchorId = [...selected][0] || null;
   selectedTag = null;
   selectedTags.clear();
@@ -19378,7 +19456,7 @@ async function connectObjectsNow(targets, copies){
   FrameSpline.request();
   await FrameSpline.flush();
   await frameSelectEngineObjects();
-  return converted;
+  return convertedNodes;
 }
 function objectMenu(x,y,id=focusId,tagIndex=null,action=null){
   const n=node(id);if(!n)return;
@@ -24373,7 +24451,7 @@ FrameViewWindows.onWindow('frame-engine-selection',e=>{
 function frameSelectEngineObjects(flash=true,restoring=false){return frameReadHierarchy(()=>{
   const ids=new Set(roots(selected).flatMap(id=>[id,...descendants(id)])),hashes=new Set(nodes.filter(n=>ids.has(n.id)).map(n=>n.nativeHash));
   return window.frameEngine?.selectObjects((window.frameEngine.scene?.meshes || []).map(
-      (m, i) => hashes.has(m.hashId) ? i : -1
+      (m, i) => !m.frameSourceHidden && hashes.has(m.hashId) ? i : -1
     ).filter(i => i >= 0),
     {
       flash, restoring, preserveTags: !flash,
@@ -24440,51 +24518,24 @@ function frameSyncEngineVisibilityFast(toggledNodes = [], opts = {}) {
     }
   }
   let pluginSync = false, hasLight = false;
-  const replicaOwners = new Set();
   for (const id of subtreeIds) {
     const q = node(id);
     if (!q) continue;
     if (q.type === 'infinite' || q.type === 'render' || q.type === 'target') hasLight = true;
     if (FramePlugins.owner(q)) pluginSync = true;
   }
+  const replicaOwners = new Set();
   for (const id of strictAncestors) {
     const q = node(id);
     if (!q) continue;
     if (FramePlugins.owner(q)) pluginSync = true;
-    if (deepAncestors.has(id) && (q.type === 'cloner' || q.type === 'symmetry')) replicaOwners.add(id);
+    if (deepAncestors.has(id) && q.type === 'cloner' && children(q.id).length > 1) replicaOwners.add(q.id);
   }
-  // Only strict descendants of an Instance source (never the source root itself) alter replica occurrences.
-  if (strictAncestors.size) {
-    for (const q of nodes) {
-      if (q.type === 'instance' && q.params?.object) {
-        const ref = objectReference(q.params.object, q);
-        if (ref && strictAncestors.has(ref.id)) replicaOwners.add(q.id);
-      }
-    }
-  }
-  // Transitive closure of downstream replica owners only when an upstream replica owner changed.
-  if (replicaOwners.size) {
-    let grew = true;
-    while (grew) {
-      grew = false;
-      for (const id of [...replicaOwners]) {
-        for (let p = node(node(id)?.parent); p; p = node(p.parent)) {
-          if ((p.type === 'cloner' || p.type === 'symmetry') && !replicaOwners.has(p.id)) {
-            replicaOwners.add(p.id);
-            grew = true;
-          }
-        }
-      }
-      for (const q of nodes) {
-        if ((q.type === 'instance' || q.type === 'cloner') && !replicaOwners.has(q.id) && q.params?.object) {
-          const ref = objectReference(q.params.object, q);
-          if (ref) {
-            let hit = replicaOwners.has(ref.id);
-            for (let p = node(ref.parent); !hit && p; p = node(p.parent)) if (replicaOwners.has(p.id)) hit = true;
-            if (!hit) for (const did of descendants(ref.id)) if (replicaOwners.has(did)) { hit = true; break; }
-            if (hit) { replicaOwners.add(q.id); grew = true; }
-          }
-        }
+  for (const q of nodes) {
+    if (q.type === 'cloner' && q.params?.type === 'object' && q.params?.object) {
+      const target = objectReference(q.params.object, q);
+      if (target && (subtreeIds.has(target.id) || strictAncestors.has(target.id))) {
+        replicaOwners.add(q.id);
       }
     }
   }
@@ -24501,7 +24552,7 @@ function frameSyncEngineVisibilityFast(toggledNodes = [], opts = {}) {
   }
   window.frameEngine.syncVisibilityFast(entries, {
     needsReplicas: replicaOwners.size > 0,
-    replicaOwners: replicaOwners.size ? replicaOwners : null,
+    replicaOwners: replicaOwners.size > 0 ? replicaOwners : null,
     pluginSync,
     hasLight
   });
@@ -28267,7 +28318,8 @@ window.FrameSpline=(()=>{
         }
       }
       requireEvaluationScene(engine, evaluationSpace);
-      await engine.updateSplineVisibility();
+      if (scope) engine.updateSplineVisibility(scope);
+      else await engine.updateSplineVisibility();
       requireEvaluationScene(engine, evaluationSpace);
       if (!scope && !drawing && selectionArea === 'objects' && [...selected].some(
           id => supported.has(node(id)?.type)
@@ -28445,10 +28497,12 @@ window.FrameSpline=(()=>{
     if (!data) return;
     commit(() => {
     if(n.type==='extrude'||K().primitivePivot(n.type,n.params))n.creationPivot=window.frameEngine.packLocalPivot(n.nativeHash);
-    const wasBoolean = n.type === 'boolean', wasUnite = n.type === 'unite',
-      surface = n.type === 'spline_patch' || (wasBoolean || wasUnite) && n.engineIndex >= 0,
+    const wasBoolean = n.type === 'boolean', wasUnite = n.type === 'unite', wasPatch = n.type === 'spline_patch',
+      wasProfile = ['extrude', 'lathe', 'sweep'].includes(n.type),
+      surface = wasPatch || (wasBoolean || wasUnite) && n.engineIndex >= 0,
       consumed = new Set();
-    const bakedOrigin = wasUnite && surface ? window.frameEngine.bakeUniteOrigin(n.nativeHash) : null;
+    const bakedOrigin = surface && (wasUnite || wasBoolean || wasPatch)
+      ? window.frameEngine.bakeUniteOrigin(n.nativeHash) : null;
     if (bakedOrigin) {
       n.creationFrame = bakedOrigin.frame;
       n.creationPivot = bakedOrigin.pivot;
@@ -28458,6 +28512,22 @@ window.FrameSpline=(()=>{
       for (const row of n.type === 'sweep' ? rows.slice(0, 2) : rows)
         consumed.add(row.instances[0]?.id || row.node.id);
     }
+    const cleanSnap = nodes.slice();
+    const consumedList = wasUnite
+      ? [...uniteBakeSources(n)].map(node).filter(Boolean)
+      : wasBoolean
+      ? []
+      : [...consumed].map(node).filter(Boolean);
+    const cleanPlan = globalThis.frameWasm.planConvert(cleanSnap, n, {
+      cleanupOnly: true,
+      ownerNode: n,
+      consumedNodes: consumedList,
+      liftExternalDestNode: node(n.parent),
+      liftNestedDestNode: (surface || wasBoolean) ? n : node(n.parent),
+      removeAllDescendants: wasBoolean,
+      expandConsumedSubtrees: false,
+      liftNonConsumedDirectChildren: wasProfile || (!surface && !wasBoolean && solids.has(n.type))
+    });
     if (wasBoolean && surface)
       n.tags = [...window.frameEngine.bakeBooleanMaterials(n.nativeHash), ...n.tags];
     window.frameEngine.removeSpline(n.nativeHash, true);
@@ -28468,34 +28538,26 @@ window.FrameSpline=(()=>{
     if (surface || wasBoolean) {
       if (n.type === 'mesh')
         for (const t of n.tags) if (t.kind === 'uv') delete t.patchUV;
-      const removed = wasUnite ? uniteBakeSources(n) : wasBoolean ? new Set(descendants(n.id)) : consumed;
-      for (const child of nodes)
-        if (!removed.has(child.id) && removed.has(child.parent))
-        child.parent = n.id;
-      for (const id of removed) {
-        const child = node(id);
-        window.frameEngine.removeSpline(child.nativeHash);
-        states.delete(id);
-      }
-      nodes = nodes.filter(c => !removed.has(c.id));
+      frameApplyConvertCleanup(cleanPlan, cleanSnap);
       if (bakedOrigin) {
-        const neg = [-bakedOrigin.offset[0], -bakedOrigin.offset[1], -bakedOrigin.offset[2]];
-        for (const child of nodes)
-          if (child.parent === n.id && child.nativeHash)
-            child.creationFrame = window.frameEngine.shiftLocalFrame(child.nativeHash, neg);
+        const survivors = nodes.filter(child => child.parent === n.id && child.nativeHash);
+        const childLocals = survivors.map(c => window.frameEngine.packLocalFrame(c.nativeHash));
+        const shifted = globalThis.frameWasm.bakeLocalOrigin(
+          window.frameEngine.packLocalFrame(n.nativeHash),
+          window.frameEngine.packLocalPivot(n.nativeHash),
+          bakedOrigin.offset,
+          childLocals
+        );
+        if (shifted.status === 0) {
+          for (let i = 0; i < survivors.length; i++) {
+            survivors[i].creationFrame = shifted.childLocalsMm[i];
+            window.frameEngine.setLocalFrame?.(survivors[i].nativeHash, shifted.childLocalsMm[i], n.nativeHash);
+          }
+        }
       }
       if (wasBoolean && !surface) n.splineData = structuredClone(data);
-    }
-    else {
-      for (const child of nodes)
-        if (!consumed.has(child.id) && (child.parent === n.id || consumed.has(child.parent)))
-        child.parent = n.parent;
-      for (const id of consumed) {
-        const child = node(id);
-        window.frameEngine.removeSpline(child.nativeHash);
-        states.delete(id);
-      }
-      nodes = nodes.filter(c => !consumed.has(c.id));
+    } else {
+      frameApplyConvertCleanup(cleanPlan, cleanSnap);
       if (n.engineIndex !== undefined) {
         window.frameEngine.removeSpline(n.nativeHash);
         delete n.engineIndex;
@@ -39121,7 +39183,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
         words[4*i+1]=0;
       }
       const unique=new Set(meshes);
-      for(const m of unique)if(m.frameVisible!==false&&slots.has(m.hashId))words[4*slots.get(m.hashId)+1]=1;
+      for(const m of unique)if(m.frameVisible!==false&&!m.frameSourceHidden&&slots.has(m.hashId))words[4*slots.get(m.hashId)+1]=1;
       for(let side=0;side<2;side++)for(let i=roots[side].length;i--;)
         words[4*slots.get(roots[side][i].nativeHash)+2+side]=i;
       if(!ex.frame_wasm_clearance_parts_v1(ptr,count))throw Error('Invalid part hierarchy');
@@ -39131,7 +39193,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
         if(words[4*i+1]&(2<<side))ids[side].push(hash);
       for(const m of unique){
         const i=slots.get(m.hashId);
-        if(i==null||!!(words[4*i+1]&1)!==(m.frameVisible!==false))continue;
+        if(i==null||m.frameSourceHidden||!!(words[4*i+1]&1)!==(m.frameVisible!==false))continue;
         for(let side=0;side<2;side++)groups[side][words[4*i+2+side]]?.push(m);
       }
       return [ids[0],ids[1],groups[0].flat(),groups[1].flat()];
@@ -41566,6 +41628,189 @@ const {FrameWasmCore,measureClearance}=(()=>{
         for(let i=0;i<sc;i++){selectedMemberIdx[i]=rd.getUint32(ro,true);ro+=4;}
         for(let i=0;i<rc;i++){resolvedRefs[i]={refIndex:rd.getUint32(ro,true),resolution:rd.getUint32(ro+4,true),destTarget:rdHex(raw,ro+8)};ro+=24;}
         return {status,cut,unitePasteParent,uniteParentFellBack:(pFlags&1)!==0,members,authoredMembers,selectedMemberIdx,primaryMemberIdx,resolvedRefs};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    planConvert(nodeList,targetNode,opts=null){
+      requireReady();
+      const none=0xffffffff,list=nodeList||[],n=list.length,byId=new Map();
+      for(let i=0;i<n;i++)byId.set(list[i].id,i);
+      const kindOf=t=>{
+        switch(t){
+          case 'group':return 0;case 'mesh':return 1;case 'instance':return 2;case 'symmetry':return 3;
+          case 'cloner':return 4;case 'infinite':return 5;case 'render':return 6;case 'spline':return 7;
+          case 'extrude':return 8;case 'lathe':return 9;case 'sweep':return 10;case 'boolean':return 11;
+          case 'spline_patch':return 12;case 'target':return 13;case 'unite':return 14;
+          case 'cube':case 'cylinder':case 'tube':case 'sphere':case 'capsule':case 'nut':case 'washer':case 'bolt':return 15;
+          case 'square':case 'circle':case 'polyhedron':case 'text':case 'helix':case 'gear':case 'pulley':return 16;
+          case 'tree':return 17;case 'car':case 'human':return 18;
+          default:return 255;
+        }
+      };
+      const meshSet=new Set();
+      for(const m of globalThis.frameEngine?.scene?.meshes||[])if(!m.replicaMatrix)meshSet.add(m.hashId);
+      const refs=[];
+      for(let i=0;i<n;i++){
+        const q=list[i],p=q.params;
+        if(p?.object&&typeof objectReference==='function'){
+          const ref=objectReference(p.object,q);
+          const ts=ref&&byId.has(ref.id)?byId.get(ref.id):none;
+          if(ts!==none){
+            if(q.type==='instance')refs.push([i,ts,0]);
+            else if(q.type==='target')refs.push([i,ts,1]);
+            else if(q.type==='cloner')refs.push([i,ts,2]);
+          }
+        }
+        for(const tag of q.tags||[]){
+          const col=tag?.kind==='physics'?(tag.params?.colliders||tag.colliders):null;
+          if(Array.isArray(col)&&typeof objectReference==='function'){
+            for(const c of col){
+              if(typeof c!=='string')continue;
+              const ref=objectReference(c,q),ts=ref&&byId.has(ref.id)?byId.get(ref.id):none;
+              if(ts!==none)refs.push([i,ts,3]);
+            }
+          }
+        }
+      }
+      const slotOf=x=>x&&byId.has(x.id)?byId.get(x.id):none;
+      const consumed=(opts?.consumedNodes||[]).map(slotOf).filter(s=>s!==none);
+      const soloActive=!!(opts?.soloActive&&Array.isArray(opts?.soloLiveNodes));
+      const solo=(opts?.soloLiveNodes||[]).map(slotOf).filter(s=>s!==none);
+      const targetSlot=slotOf(targetNode);
+      const ownerSlot=opts?.ownerNode!==undefined?slotOf(opts.ownerNode):targetSlot;
+      const liftExtSlot=opts?.liftExternalDestNode?slotOf(opts.liftExternalDestNode):none;
+      const liftNestSlot=opts?.liftNestedDestNode?slotOf(opts.liftNestedDestNode):none;
+      const optFlags=(opts?.removeAllDescendants?1:0)|(opts?.expandConsumedSubtrees?2:0)|
+        (opts?.liftNonConsumedDirectChildren?4:0)|(opts?.includeOwnerInDelete?8:0)|
+        (soloActive?16:0)|(opts?.allowPlainMeshRecognize?32:0)|(opts?.cleanupOnly?64:0);
+      const bytes=44+n*16+refs.length*12+consumed.length*4+solo.length*4;
+      if(bytes>0xffffffff)throw RangeError('Convert plan exceeds WASM memory');
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,0x4C505643,true);dv.setUint32(4,n>>>0,true);dv.setUint32(8,refs.length>>>0,true);
+      dv.setUint32(12,consumed.length>>>0,true);dv.setUint32(16,solo.length>>>0,true);
+      dv.setUint32(20,targetSlot>>>0,true);dv.setUint32(24,ownerSlot>>>0,true);
+      dv.setUint32(28,liftExtSlot>>>0,true);dv.setUint32(32,liftNestSlot>>>0,true);
+      dv.setUint32(36,optFlags>>>0,true);dv.setUint32(40,0,true);
+      let off=44;
+      for(let i=0;i<n;i++){
+        const q=list[i],p=q.parent!=null&&byId.has(q.parent)?byId.get(q.parent):none;
+        const hasMesh=q.engineIndex>=0||meshSet.has(q.nativeHash);
+        const hasSpline=!!(q.splineData||globalThis.FrameSpline?.states?.get(q.id)?.data||q.type==='spline');
+        const fl=(q.enabled?1:0)|(hasMesh?2:0)|(hasSpline?4:0)|(q.quadPatch?8:0)|
+          (q.tags?.some(t=>t.kind==='morph')?16:0)|(q.fileError||q.splineError?32:0)|
+          (q.type==='instance'&&q.params?.file?64:0);
+        dv.setUint32(off,p>>>0,true);dv.setInt32(off+4,i|0,true);
+        dv.setUint32(off+8,kindOf(q.type)>>>0,true);dv.setUint32(off+12,fl>>>0,true);
+        off+=16;
+      }
+      for(const [os,ts,rk] of refs){dv.setUint32(off,os>>>0,true);dv.setUint32(off+4,ts>>>0,true);dv.setUint32(off+8,rk>>>0,true);off+=12;}
+      for(const s of consumed){dv.setUint32(off,s>>>0,true);off+=4;}
+      for(const s of solo){dv.setUint32(off,s>>>0,true);off+=4;}
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_plan_convert_v1(ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        if(raw.byteLength<28||rd.getUint32(0,true)!==0x4F505643)throw Error('Malformed convert plan response');
+        const status=rd.getUint32(4,true),action=rd.getUint32(8,true),
+          lc=rd.getUint32(12,true),dc=rd.getUint32(16,true),fc=rd.getUint32(20,true),oFlags=rd.getUint32(24,true);
+        const km=(oFlags&2)?n:0;
+        if(raw.byteLength!==28+lc*8+(dc+fc)*4+km)throw Error('Malformed convert plan response');
+        let ro=28;
+        const liftOps=new Array(lc);
+        for(let i=0;i<lc;i++){liftOps[i]={slot:rd.getUint32(ro,true),destParentSlot:rd.getUint32(ro+4,true)};ro+=8;}
+        const deleteOrder=new Array(dc),targetFreezeSlots=new Array(fc);
+        for(let i=0;i<dc;i++){deleteOrder[i]=rd.getUint32(ro,true);ro+=4;}
+        for(let i=0;i<fc;i++){targetFreezeSlots[i]=rd.getUint32(ro,true);ro+=4;}
+        const keepExternalMask=km?raw.slice(ro,ro+km):new Uint8Array(0);
+        return {status,action,liftOps,deleteOrder,targetFreezeSlots,soloExited:(oFlags&1)!==0,keepExternalMask};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    planConnect(nodeList,reqNodes){
+      requireReady();
+      const none=0xffffffff,list=nodeList||[],n=list.length,byId=new Map();
+      for(let i=0;i<n;i++)byId.set(list[i].id,i);
+      const kindOf=t=>{
+        switch(t){
+          case 'group':return 0;case 'mesh':return 1;case 'instance':return 2;case 'symmetry':return 3;
+          case 'cloner':return 4;case 'infinite':return 5;case 'render':return 6;case 'spline':return 7;
+          case 'extrude':return 8;case 'lathe':return 9;case 'sweep':return 10;case 'boolean':return 11;
+          case 'spline_patch':return 12;case 'target':return 13;case 'unite':return 14;
+          case 'cube':case 'cylinder':case 'tube':case 'sphere':case 'capsule':case 'nut':case 'washer':case 'bolt':return 15;
+          case 'square':case 'circle':case 'polyhedron':case 'text':case 'helix':case 'gear':case 'pulley':return 16;
+          case 'tree':return 17;case 'car':case 'human':return 18;
+          default:return 255;
+        }
+      };
+      const meshSet=new Set();
+      for(const m of globalThis.frameEngine?.scene?.meshes||[])if(!m.replicaMatrix)meshSet.add(m.hashId);
+      const req=[];
+      for(const r of reqNodes||[]){const s=r&&byId.has(r.id)?byId.get(r.id):none;if(s!==none)req.push(s);}
+      const bytes=16+n*16+req.length*4;
+      if(bytes>0xffffffff)throw RangeError('Connect plan exceeds WASM memory');
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,0x4C504E43,true);dv.setUint32(4,n>>>0,true);dv.setUint32(8,req.length>>>0,true);dv.setUint32(12,0,true);
+      let off=16;
+      for(let i=0;i<n;i++){
+        const q=list[i],p=q.parent!=null&&byId.has(q.parent)?byId.get(q.parent):none;
+        const hasMesh=q.engineIndex>=0||meshSet.has(q.nativeHash);
+        const hasSpline=!!(q.splineData||globalThis.FrameSpline?.states?.get(q.id)?.data||q.type==='spline');
+        const fl=(q.enabled?1:0)|(hasMesh?2:0)|(hasSpline?4:0)|(q.quadPatch?8:0)|
+          (q.tags?.some(t=>t.kind==='morph')?16:0)|(q.fileError||q.splineError?32:0)|
+          (q.type==='instance'&&q.params?.file?64:0);
+        dv.setUint32(off,p>>>0,true);dv.setInt32(off+4,i|0,true);
+        dv.setUint32(off+8,kindOf(q.type)>>>0,true);dv.setUint32(off+12,fl>>>0,true);
+        off+=16;
+      }
+      for(const s of req){dv.setUint32(off,s>>>0,true);off+=4;}
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_plan_connect_v1(ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        if(raw.byteLength<20||rd.getUint32(0,true)!==0x4F504E43)throw Error('Malformed connect plan response');
+        const status=rd.getUint32(4,true),rc=rd.getUint32(8,true),sc=rd.getUint32(12,true),fl=rd.getUint32(16,true);
+        let ro=20;
+        if(raw.byteLength<ro+rc*4)throw Error('Malformed connect plan response');
+        const roots=new Array(rc);
+        for(let i=0;i<rc;i++){roots[i]=rd.getUint32(ro,true);ro+=4;}
+        const steps=new Array(sc);
+        for(let i=0;i<sc;i++){
+          if(raw.byteLength<ro+12)throw Error('Malformed connect plan response');
+          const kind=rd.getUint32(ro,true),singleAction=rd.getUint32(ro+4,true),cnt=rd.getUint32(ro+8,true);ro+=12;
+          if(raw.byteLength<ro+cnt*4)throw Error('Malformed connect plan response');
+          const slots=new Array(cnt);
+          for(let j=0;j<cnt;j++){slots[j]=rd.getUint32(ro,true);ro+=4;}
+          steps[i]={kind,singleAction,slots};
+        }
+        if(ro!==raw.byteLength)throw Error('Malformed connect plan response');
+        return {status,roots,steps,allInstances:(fl&1)!==0};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    bakeLocalOrigin(ownerLocal12,ownerPivot12,origin3,childLocals12=[]){
+      requireReady();
+      const cc=childLocals12.length,bytes=232+cc*96;
+      if(bytes>0xffffffff)throw RangeError('Local origin bake exceeds WASM memory');
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,0x4F4C4B42,true);dv.setUint32(4,cc>>>0,true);dv.setUint32(8,0,true);dv.setUint32(12,0,true);
+      let off=16;
+      for(let k=0;k<12;k++){dv.setFloat64(off,ownerLocal12[k],true);off+=8;}
+      for(let k=0;k<12;k++){dv.setFloat64(off,ownerPivot12[k],true);off+=8;}
+      for(let k=0;k<3;k++){dv.setFloat64(off,origin3[k],true);off+=8;}
+      for(let i=0;i<cc;i++){
+        const c=childLocals12[i];
+        for(let k=0;k<12;k++){dv.setFloat64(off,c[k],true);off+=8;}
+      }
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_bake_local_origin_v1(ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        if(raw.byteLength<16||rd.getUint32(0,true)!==0x4F4F4B42)throw Error('Malformed local origin bake response');
+        const status=rd.getUint32(4,true),outCc=rd.getUint32(8,true);
+        if(status!==0)return {status,ownerLocalMm:null,ownerPivotMm:null,childLocalsMm:[]};
+        if(raw.byteLength!==16+192+outCc*96)throw Error('Malformed local origin bake response');
+        let ro=16;
+        const rd12=()=>{const a=new Array(12);for(let k=0;k<12;k++){a[k]=rd.getFloat64(ro,true);ro+=8;}return a;};
+        const ownerLocalMm=rd12(),ownerPivotMm=rd12(),childLocalsMm=new Array(outCc);
+        for(let i=0;i<outCc;i++)childLocalsMm[i]=rd12();
+        return {status,ownerLocalMm,ownerPivotMm,childLocalsMm};
       }finally{ex.frame_wasm_free(ptr);}
     },
     editHierarchy(op,ids,lookup,children,readPose,parent=null,cloner=false){
@@ -46792,9 +47037,9 @@ window.frameEngine=(()=>{
         if (!list) map.set(key, list = []);
         list.push(value);
       };
-      for (const mesh of scene.meshes) add(index.meshes, mesh.hashId, mesh);
+      for (const mesh of scene.meshes) if (!mesh.frameSourceHidden) add(index.meshes, mesh.hashId, mesh);
       for (const curve of scene.curveReplicas || [])
-        add(index.curves, curve.hashId, curve);
+        if (!curve.frameSourceHidden) add(index.curves, curve.hashId, curve);
       return index;
     }
     function objectSelectionBounds(hash, index = null) {
@@ -46814,10 +47059,10 @@ window.frameEngine=(()=>{
       const plugin = pluginBounds(h);
       if (plugin) return plugin;
       const owned = inspection?.meshes.get(h) || [],
-        copies = inspection ? owned.filter(m => m.replicaMatrix) :
-        scene?.meshes.filter(m => m.hashId === h && m.replicaMatrix),
-        curveCopies = inspection ? inspection.curves.get(h) || [] :
-        (scene?.curveReplicas || []).filter(m => m.hashId === h);
+        copies = (inspection ? owned.filter(m => m.replicaMatrix) :
+        scene?.meshes.filter(m => m.hashId === h && m.replicaMatrix)).filter(m => !m.frameSourceHidden),
+        curveCopies = (inspection ? inspection.curves.get(h) || [] :
+        (scene?.curveReplicas || []).filter(m => m.hashId === h)).filter(m => !m.frameSourceHidden);
       if (copies?.length || curveCopies.length) {
         const boxes = [];
         for (const m of copies || []) {
@@ -46850,7 +47095,7 @@ window.frameEngine=(()=>{
       if (cage) return cage;
       const ids = new Set(objectDescendants(h)),
         meshes = inspection ? [...ids].flatMap(id => inspection.meshes.get(id) || []) :
-        scene.meshes.filter(m => ids.has(m.hashId));
+        scene.meshes.filter(m => ids.has(m.hashId) && !m.frameSourceHidden);
       const boxes = [
         ...meshes.map(m => ({ min: m.boundsMin, max: m.boundsMax })),
         ...[...ids].flatMap(h => [splineBounds(h), pluginBounds(h), cloudBounds(h)]).filter(Boolean)
@@ -47133,7 +47378,7 @@ window.frameEngine=(()=>{
         if(n?.instanceCloud){cloudBounds(h);const cached=cloudBoundCache.get(n);if(cached?.bounds)pushBox(cached.bounds,FM.mul(inverse,objectWorld(h)));}
         const pb=pluginBounds(h);if(pb)pushBox(pb,inverse);
       }
-      for(const c of scene.curveReplicas||[]){if(allHashes.has(c.hashId)&&c.display)pushDisplay(c.display,FM.mul(objectWorld(c.hashId),c.replicaMatrix));}
+      for(const c of scene.curveReplicas||[]){if(!c.frameSourceHidden&&allHashes.has(c.hashId)&&c.display)pushDisplay(c.display,FM.mul(objectWorld(c.hashId),c.replicaMatrix));}
       if(displays.length){
         const b=FrameWasmCore.measureDisplays(displays);
         for(let k=0;k<3;k++){min[k]=Math.min(min[k],b.min[k]);max[k]=Math.max(max[k],b.max[k]);}
@@ -47296,7 +47541,7 @@ window.frameEngine=(()=>{
         return {
           txParent:tp&&hashToIdx.has(tp)?hashToIdx.get(tp):0xffffffff,
           isRoot:rootSet.has(h),
-          local:rec?.matrix||nativeValue(h,'matrix')||id12,
+          local:rec?(rec.matrix||id12):(nativeValue(h,'matrix')||id12),
           pivot:before.pivots?.get(h)||rec?.pivot||objectPivot(h),
           world:saved?.get(h)||objectWorld(h)
         };
@@ -48443,7 +48688,7 @@ window.frameEngine=(()=>{
           let source=mesh;while(source.replicaSource)source=source.replicaSource;
           emit(c.id,source,FM.mul(objectRelativeFrame(c.nativeHash,hash),local),id);
         }
-        for(const mesh of owners.get(c.nativeHash)||[])append(mesh,mesh.replicaMatrix||meshLocalMatrix(mesh)||FM.I(),mesh.replicaKey||mesh.hashId);
+        for(const mesh of owners.get(c.nativeHash)||[])if(!mesh.frameSourceHidden)append(mesh,mesh.replicaMatrix||meshLocalMatrix(mesh)||FM.I(),mesh.replicaKey||mesh.hashId);
         if(c.instanceCloud)for(const {source,local} of nativeCloudPlacements(c))append(source,local,c.nativeHash);
         if(polygonGenerator(c.type)||['instance','cloner','symmetry'].includes(c.type))return;
         for(const child of children(c.id))collect(child);
@@ -48542,7 +48787,7 @@ window.frameEngine=(()=>{
                           const { material, materialUID, ...tag }= t;
                           return [(materials[material || 0] || materials[0]).uid, tag];
                         }),
-                      (byOwner.get(c.nativeHash) || []).map(m => {
+                      (byOwner.get(c.nativeHash) || []).filter(m => !m.frameSourceHidden).map(m => {
                           let source = m;
                           while (source.replicaSource)
                             source = source.replicaSource;
@@ -48574,7 +48819,7 @@ window.frameEngine=(()=>{
           signature() === key;
       const op={union:0,subtract:1,intersect:2}[n.params.op];
       const {rootMeshes,operands,contourData}=frameReadHierarchy(()=>{
-        const index=replicaPublicationIndex(),owned=c=>index.meshes.get(c.nativeHash)||[];
+        const index=replicaPublicationIndex(),owned=c=>(index.meshes.get(c.nativeHash)||[]).filter(m=>!m.frameSourceHidden);
         const surfaces=roots.map(root=>owned(root).length>0||descendants(root.id).some(id=>owned(node(id)).length>0));
         if(surfaces.some(Boolean)){
           if(!surfaces.every(Boolean))throw Error('Use two polygon/surface operands or two planar spline operands');
@@ -48591,6 +48836,7 @@ window.frameEngine=(()=>{
             if(['instance','cloner','symmetry'].includes(c.type)){
               const data=[];let edges=0;
               for(const m of index.curves.get(c.nativeHash)||[]){
+                if(m.frameSourceHidden)continue;
                 let source=m;while(source.replicaSource)source=source.replicaSource;
                 const owner=frameNodeByHash(source.hashId),d=m.display?.data||FrameSpline.states.get(owner?.id)?.data||owner?.splineData;
                 if(!d)continue;
@@ -53913,9 +54159,9 @@ plainSurfaceWire: plain
       return bytes;
     }
     function orderedReplicaPlan(r){
-      const meshes=scene.meshes,prior=r.orderedReplicas,topology=scene.topologyRevision,minimum=frameNavigation?32:256,sharedKey=surfaceLineColorState;
-      if(prior?.meshes===meshes&&prior.epoch===poseEpoch&&prior.originRev===floatingOriginRebases&&prior.topology===topology&&prior.minimum===minimum&&(!prior.hasLines||prior.sharedKey===sharedKey))return prior;
-      const plan={scene,meshes,epoch:poseEpoch,originRev:floatingOriginRebases,topology,minimum,sharedKey,runs:[],instances:0,ordinary:0};
+      const meshes=scene.meshes,prior=r.orderedReplicas,topology=scene.topologyRevision,visEpoch=visibilityEpoch,minimum=frameNavigation?32:256,sharedKey=surfaceLineColorState;
+      if(prior?.meshes===meshes&&prior.epoch===poseEpoch&&prior.originRev===floatingOriginRebases&&prior.topology===topology&&prior.visEpoch===visEpoch&&prior.minimum===minimum&&(!prior.hasLines||prior.sharedKey===sharedKey))return prior;
+      const plan={scene,meshes,epoch:poseEpoch,originRev:floatingOriginRebases,topology,visEpoch,minimum,sharedKey,runs:[],instances:0,ordinary:0};
       for(let i=0;i<meshes.length;){
         const first=meshes[i],source=first.replicaSource,canonical=source&&replicaOwner(source);
         // A nested Instance can reference a different intermediate occurrence per row.
@@ -58621,7 +58867,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
     function selectObjectHashes(hits, operation = 'replace', occurrence = null) {
       const hashes = [...frameMergeSelection(objectSelection, hits, operation)],
         owned = new Set(hashes.flatMap(h => objectDescendants(h))),
-        indices = scene.meshes.map((m, i) => owned.has(m.hashId) ? i : -1).filter(i => i >= 0);
+        indices = scene.meshes.map((m, i) => !m.frameSourceHidden && owned.has(m.hashId) ? i : -1).filter(i => i >= 0);
       return selectObjects(indices, { objectHashes: hashes, occurrence });
     }
     async function captureSelectionBits(gpu, mode, operation) {
@@ -59639,7 +59885,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       notifyObjects(runtime,primary,copy&&(added?owners:copy.removed).map(o=>o.hash),plainGroups);
       syncReplicas();
       const hashes = scene.meshes.length && new Set(selection.flatMap(h => objectDescendants(h)));
-      const indices = scene.meshes.map((m, i) => hashes.has(m.hashId) ? i : -1).filter(i => i >= 0);
+      const indices = scene.meshes.map((m, i) => !m.frameSourceHidden && hashes.has(m.hashId) ? i : -1).filter(i => i >= 0);
       // Copy replay owns the selection while queued user input is fenced.
       if (undoBusy) applyObjectSelection(indices, {objectHashes: selection, flash: false});
       else await selectObjects(indices, {objectHashes: selection});
@@ -64777,7 +65023,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         finally{if(generation===selectionGeneration){selectionBusy=false;touchActivity();}}
       });return selectionQueue;
     }
-    function currentSelectionMeshes(){return selectedMeshes.includes(selectedMesh)?selectedMeshes:selectedMesh?[selectedMesh]:[];}
+    function currentSelectionMeshes(){return selectedMeshes.includes(selectedMesh)?selectedMeshes.filter(m=>!m.frameSourceHidden):selectedMesh&&!selectedMesh.frameSourceHidden?[selectedMesh]:[];}
     async function refreshSelectionBounds(){const boxes=[];for(const mesh of currentSelectionMeshes()){const box=await readBounds(mesh,true);if(box)boxes.push(box);}selectionBox=unionSelectionBounds(boxes);}
     function unionSelectionBounds(boxes){
       if(!boxes.length)return null;
@@ -65841,7 +66087,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       objectSelectionOccurrence=selectionScope==='objects'&&objectSelection.length===1&&occurrence?.hash===objectSelection[0]?occurrence:null;
       const gpu = renderer, previous = new Set(selectedMeshes);
       clearBoxSelection(gpu);
-      selectedMeshes = indices.map(i => scene.meshes[i]).filter(Boolean);
+      selectedMeshes = indices.map(i => scene.meshes[i]).filter(m => m && !m.frameSourceHidden);
       selectedMesh = selectedMeshes[0] || null;
       const next = new Set(selectedMeshes), cleared = new Set(), e = gpu.device.createCommandEncoder();
       for (const mesh of scene.meshes)
@@ -66586,13 +66832,13 @@ state.pending = false; }
       const p={...n.params,...changes};
       if(p.type!=='object')return frameClonerPlacementCount(p);
       const target=objectReference(p.object);if(!target||target===n)return null;
-      if(scene.meshes.some(m=>m.hashId===target.nativeHash))return frameClonerPlacementCount(p);
+      if(scene.meshes.some(m=>m.hashId===target.nativeHash&&!m.frameSourceHidden))return frameClonerPlacementCount(p);
       if(!target.splineData&&!FrameSpline.states.get(target.id)?.data)return null;
       const plan=frameClonerPathPlan(n,target,p);
       try{return plan.length;}finally{plan.dispose?.();}
     }
     function objectPlacements(n,target,checkCount,resolveTargetMesh){
-      const mesh=resolveTargetMesh?resolveTargetMesh(target):scene.meshes.find(m=>m.hashId===target.nativeHash);
+      const mesh=resolveTargetMesh?resolveTargetMesh(target):scene.meshes.find(m=>m.hashId===target.nativeHash&&!m.frameSourceHidden);
       if(mesh)return surfacePlacements(n,target,mesh,checkCount);
       const plan=frameClonerPathPlan(n,target,n.params);
       replicaPlacements.set(n.id,{isPath:true,targetHash:target.nativeHash,ownerHash:n.nativeHash,ownerWorld:objectWorld(n.nativeHash).slice(),targetWorld:objectWorld(target.nativeHash).slice()});
@@ -66633,8 +66879,8 @@ state.pending = false; }
       const surfaces = [], curves = [];
       function visit(q) {
         if (!q || !q.enabled) return;
-        const own = scene.meshes.filter(m => m.hashId === q.nativeHash),
-          lines = (scene.curveReplicas || []).filter(m => m.hashId === q.nativeHash);
+        const own = scene.meshes.filter(m => m.hashId === q.nativeHash && !m.frameSourceHidden),
+          lines = (scene.curveReplicas || []).filter(m => m.hashId === q.nativeHash && !m.frameSourceHidden);
         if (own.length || lines.length) {
           for (const m of own) surfaces.push(m);
           for (const m of lines) curves.push(m);
@@ -66762,10 +67008,20 @@ state.pending = false; }
         for (const c of children(q.id)) { const b = checkBroken(c); if (b) return b; }
         return null;
       };
-      const broken = (n.fileError || n.splineError) ? n : checkBroken(n);
-      if (broken) throw Error(broken.name + ': ' + (broken.fileError || broken.splineError));
+      const cleanSnap = nodes.slice();
+      const cPlan = FrameWasmCore.planConvert(cleanSnap, n, {
+        ownerNode: n,
+        liftExternalDestNode: node(n.parent),
+        liftNestedDestNode: n,
+        removeAllDescendants: true
+      });
+      if (cPlan.status === 5) {
+        const broken = (n.fileError || n.splineError) ? n : checkBroken(n);
+        throw Error(broken ? broken.name + ': ' + (broken.fileError || broken.splineError) : 'Object has an active build error');
+      }
+      if (cPlan.status !== 0) throw Error('Object cannot be converted');
       const { surfaces, curves }= evaluatedGeometry(n), before = snapshot(), created = [],
-        sourceNodes = new Map(nodes.map(n => [n.nativeHash, n])), removed = new Set(descendants(n.id));
+        sourceNodes = new Map(nodes.map(n => [n.nativeHash, n]));
       try {
         for (const [index, source] of [...surfaces, ...curves].entries()) {
           let canonical = source;
@@ -66850,7 +67106,14 @@ state.pending = false; }
         initializeCreaseSettings(renderer, mesh, inheritCreaseSettings(canonical));
         child.engineIndex = scene.meshes.length - 1;
         meshRenderGroups(renderer, mesh);
-        putFrame(child.nativeHash, 'pivot', objectPivot(canonical.hashId));
+        let childPivot = objectPivot(canonical.hashId);
+        if (canonical.localOrigin) {
+          const origBake = FrameWasmCore.bakeLocalOrigin(
+            [1,0,0,0,1,0,0,0,1,0,0,0], Array.from(FM.pack(childPivot)), canonical.localOrigin, []
+          );
+          if (origBake.status === 0) childPivot = FM.unpack(origBake.ownerPivotMm);
+        }
+        putFrame(child.nativeHash, 'pivot', childPivot);
         child.tags = (source.materialTags || []).map(tag =>
             ({
               uid: FrameHash.newId(), kind: 'material',
@@ -66864,8 +67127,7 @@ state.pending = false; }
           child.tags.push({ uid, kind: 'uv', params: {} });
         }
       }
-      nodes = nodes.filter(c => !removed.has(c.id));
-      for (const id of removed) frameChannels.delete(id);
+      frameApplyConvertCleanup(cPlan, cleanSnap);
       n.type = 'group';
       n.params = {};
       n.enabled = true;
@@ -66907,20 +67169,50 @@ state.pending = false; }
         }
         return n;
       }
+      const cleanSnap = nodes.slice();
+      const cPlan = FrameWasmCore.planConvert(cleanSnap, n, {
+        ownerNode: n,
+        liftExternalDestNode: node(n.parent),
+        liftNestedDestNode: n,
+        removeAllDescendants: true
+      });
+      if (cPlan.status === 5) throw Error('Object has an active build error');
+      if (cPlan.status !== 0) throw Error('Object cannot be converted');
       const combined = await connectMeshes(surfaces.map(() => n), surfaces), oldHash = n.nativeHash,
         local = Array.from(FM.pack(objectLocal(oldHash))),
-        pivot = Array.from(FM.pack(objectPivot(oldHash))), removed = new Set(descendants(n.id));
-      for (const id of removed) {
-        FrameSpline.states.delete(id);
-        frameChannels.delete(id);
+        pivot = Array.from(FM.pack(objectPivot(oldHash)));
+      const orig = combined.localOrigin || null;
+      const removedSet = new Set((cPlan.deleteOrder || []).map(s => cleanSnap[s]?.id).filter(Boolean));
+      const survivingDirect = orig ? nodes.filter(c => c.parent === n.id && !removedSet.has(c.id)) : [];
+      const liftedToN = orig ? (cPlan.liftOps || []).filter(op => cleanSnap[op.destParentSlot] === n).map(op => cleanSnap[op.slot]).filter(Boolean) : [];
+      const childOrigins = orig ? [...survivingDirect, ...liftedToN] : [];
+      const childPreLocals = orig ? childOrigins.map(c =>
+        c.parent === n.id ? packLocalFrame(c.nativeHash) : reparentLocalFrame(c.nativeHash, oldHash)
+      ) : [];
+      let localAdjusted = local, pivotAdjusted = pivot, bakedChildren = [];
+      if (orig) {
+        const baked = FrameWasmCore.bakeLocalOrigin(local, pivot, orig, childPreLocals);
+        if (baked.status !== 0) throw Error('Connected transform is not finite');
+        localAdjusted = baked.ownerLocalMm;
+        pivotAdjusted = baked.ownerPivotMm;
+        bakedChildren = baked.childLocalsMm;
       }
-      nodes = nodes.filter(q => !removed.has(q.id));
+      frameApplyConvertCleanup(cPlan, cleanSnap);
+      if (orig) {
+        for (let i = 0; i < childOrigins.length; i++) {
+          const ch = childOrigins[i];
+          if (!nodes.includes(ch)) continue;
+          ch.parent = n.id;
+          ch.creationFrame = bakedChildren[i];
+          setLocalFrame(ch.nativeHash, bakedChildren[i], oldHash);
+        }
+      }
       n.type = 'mesh';
       n.params = defaults(definitions.mesh[2]);
       n.enabled = true;
       n.nativeHash = FrameHash.newId();
-      n.creationFrame = local;
-      n.creationPivot = pivot;
+      n.creationFrame = localAdjusted;
+      n.creationPivot = pivotAdjusted;
       n.tags = [...combined.tags, ...n.tags.filter(t => !['material', 'uv'].includes(t.kind))];
       delete n.splineData;
       for (const q of nodes)
@@ -67205,9 +67497,9 @@ state.pending = false; }
         return objectPlacements(n,target,checkCount,t=>{
           if(ownerSet.has(t)){
             const rows=evaluate(t);
-            return rows.find(m=>!m.curve)||null;
+            return rows.find(m=>!m.curve&&!m.frameSourceHidden)||null;
           }
-          return scene.meshes.find(m=>m.hashId===t.nativeHash)||null;
+          return scene.meshes.find(m=>m.hashId===t.nativeHash&&!m.frameSourceHidden)||null;
         });
       }
       function evaluate(n) {
@@ -67215,21 +67507,28 @@ state.pending = false; }
         if (seen.has(n.id)) throw Error('Instance dependency cycle');
         seen.add(n.id);
         takePriorLayout(n.nativeHash);
-        let sources = [], families = new Map();
-        function collect(c, root = c, consumer = null) {
-          if (!c?.enabled || c !== root && !c.visible) return;
+        let sources = [], families = new Map(), sourceVisChains = [];
+        const multiFamilyCloner = n.type === 'cloner' && (sourceChildren.get(n.id)?.length || 0) > 1;
+        function collect(c, root = c, consumer = null, visChain = []) {
+          if (!c?.enabled) return;
+          if (multiFamilyCloner && c !== root && !c.visible) return;
+          const nextChain = c !== root && c.nativeHash ? [...visChain, c.nativeHash] : visChain;
           const own = ownerSet.has(c) ? evaluate(c) : sourceByHash.get(c.nativeHash) || [];
           for (const source of own)
             if (!consumer || !consumedInput(consumer, c, source)) {
             sources.push(source);
             families.set(source, root);
+            const inherited = source.replicaVisChain;
+            sourceVisChains.push(inherited?.length
+              ? (nextChain.length ? [...nextChain, ...inherited] : inherited)
+              : (nextChain.length ? nextChain : null));
           }
           if (ownerSet.has(c) || polygonGenerator(c.type) && own.some(m => !m.curve) && !c.splineError)
             return;
           const next = own.some(m => !m.curve) && !c.splineError && FrameSpline.generators.has(c.type) ?
             c : c.type === 'group' ? consumer : null;
           for (const child of sourceChildren.get(c.id) || [])
-            collect(child, root, next);
+            collect(child, root, next, nextChain);
         }
         if (n.enabled) {
           if (n.type === 'instance') {
@@ -67263,7 +67562,8 @@ state.pending = false; }
         planned=frameReplicaLayout(planned,source.curve?{meshes:0,curves:count,faces:0}:
           {meshes:count,curves:0,faces:count*source.triangleCount});
       }
-      for(const source of sources){
+      for(let srcIdx=0;srcIdx<sources.length;srcIdx++){
+        const source=sources[srcIdx],visChain=sourceVisChains[srcIdx];
         const sourceFrame=target=>{
           const frame=objectRelativeFrame(source.hashId,target);
           const placement=source.replicaMatrix||meshLocalMatrix(source);
@@ -67296,10 +67596,11 @@ state.pending = false; }
           if(source.curve){
             let m=curveByKey.get(key);
             if(!m){
-              m={curve:true,hashId:n.nativeHash,replicaKey:key,replicaSource:source,replicaMatrix:local,sourceWorld:objectWorld(source.hashId).slice(),display:source.display,buffers:[]};
+              m={curve:true,hashId:n.nativeHash,replicaKey:key,replicaSource:source,replicaMatrix:local,sourceWorld:objectWorld(source.hashId).slice(),display:source.display,buffers:[],replicaVisChain:visChain};
               builtCurves.push(m);curveUpdated=true;
               m.uniform=meshAllocator(renderer,m)('instance curve frame',80,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
             }else{
+              m.replicaVisChain=visChain;
               if(m.display!==source.display||m.replicaSource!==source||!FM.equal(m.replicaMatrix,local)||!m.sourceWorld||!FM.equal(m.sourceWorld,objectWorld(source.hashId)))
                 updates.push({curve:true,m,source,local});
               builtCurves.push(m);
@@ -67317,7 +67618,7 @@ state.pending = false; }
               shadingBindGroup:null,edgeBindGroup:null,curveUniform:null,curveGroups:null,mappingUniform:null,mappingSignature:null,
               materialTable:null,materialTableEntry:null,drawIds:new Map(),hashId:n.nativeHash,splineGenerated:true,materialBindings:null,
               appearanceKey:null,replicaMatrix:local,localOrigin:null,replicaSource:source,replicaVersion:signature,replicaPositions:source.positions,
-              replicaNormals:source.normals,replicaParts:source.parts,replicaKey:key,frameWorld:null,frameInverse:null,
+              replicaNormals:source.normals,replicaParts:source.parts,replicaKey:key,replicaVisChain:visChain,frameWorld:null,frameInverse:null,
               localBoundsMin:[...(source.localBoundsMin||source.boundsMin)],localBoundsMax:[...(source.localBoundsMax||source.boundsMax)]};
             retainBorrowed(m.borrowed);
             built.push(m);
@@ -67325,7 +67626,7 @@ state.pending = false; }
             if(source.parts)m.parts=source.parts.map(p=>({...p,owner:m}));
             if(!lazyBindings)meshRenderGroups(renderer,m);
             changed=true;
-          }
+          }else m.replicaVisChain=visChain;
           const lo=source.localBoundsMin||source.boundsMin,hi=source.localBoundsMax||source.boundsMax;
           const bounds=m.replicaBoundsRevision!==source.geometryRevision||lo.some((v,k)=>v!==m.localBoundsMin[k])||hi.some((v,k)=>v!==m.localBoundsMax[k]);
           if(reused){
@@ -67395,7 +67696,9 @@ state.pending = false; }
         scene.curveReplicas = [...curves, ...builtCurves];
         for (const m of [...built, ...builtCurves]) {
           const n = nodeByHash.get(m.hashId);
-          m.frameVisible = vis(n) && n.enabled && frameSoloContains(n);
+          const srcHidden = !!(m.replicaVisChain?.length && m.replicaVisChain.some(h => { const sn = nodeByHash.get(h); return !sn || !sn.visible; }));
+          m.frameSourceHidden = srcHidden;
+          m.frameVisible = vis(n) && n.enabled && frameSoloContains(n) && !srcHidden;
         }
       for(const m of built)poseSplineLoadMesh(m,FM.mul(objectWorld(m.hashId),m.replicaMatrix));return changed;}
       const scopedMeshes=requested?built.slice():undefined;
@@ -67458,7 +67761,9 @@ state.pending = false; }
           p = node(p.parent);
         }
         m.frameSourceConsumed = hidden;
-        const visible = vis(n) && n.enabled && frameSoloContains(n) && !hidden;
+        const srcHidden = !!(m.replicaVisChain?.length && m.replicaVisChain.some(h => { const sn = ownerByHash.get(h); return !sn || !sn.visible; }));
+        m.frameSourceHidden = srcHidden;
+        const visible = vis(n) && n.enabled && frameSoloContains(n) && !hidden && !srcHidden;
         visibilityChanged ||= m.frameVisible !== visible;
         m.frameVisible = visible;
       }
@@ -67494,7 +67799,7 @@ state.pending = false; }
       }
       if (selectionScope === 'objects') {
         const hashes = new Set(objectSelection.flatMap(h => objectDescendants(h)));
-        selectedMeshes = scene.meshes.filter(m => hashes.has(m.hashId));
+        selectedMeshes = scene.meshes.filter(m => !m.frameSourceHidden && hashes.has(m.hashId));
         selectedMesh = selectedMeshes[0] || null;
       }
       if (changed) {
@@ -67502,15 +67807,16 @@ state.pending = false; }
           (m, i) => m.replicaKey !== built[i]?.replicaKey || m.triangleCount !== built[i]?.triangleCount
         );
         const batch=shapeEdit&&splineRecordBatch?.scope===shapeEdit?splineRecordBatch:null;
-        if (layoutChanged||batch?.topology) publishTopology(renderer, [],undefined,false,shapeEdit?scopedMeshes:null,batch);
+        const scopedOwners = (shapeEdit || requested) && scopedMeshes ? scopedMeshes : null;
+        if (layoutChanged||batch?.topology) publishTopology(renderer, [],undefined,false,scopedOwners,batch);
         else {
           clearFeatureDraws(renderer);
           clearPickGroups(renderer);
           for (const m of scopedMeshes||built) setFaceBase(renderer,m,byKey.get(m.replicaKey).faceBase);
-          refreshMaterialOwners(shapeEdit?scopedMeshes:scene.meshes);
+          refreshMaterialOwners(scopedOwners||scene.meshes);
         }
       }
-      const poseOwners=shapeEdit?new Set(scopedMeshes.map(m=>m.hashId)):null;
+      const poseOwners=(shapeEdit||requested)&&scopedMeshes?new Set(scopedMeshes.map(m=>m.hashId)):null;
       const posed = syncPoseWorld(scopedMeshes,poseOwners);
       const updated = changed || posed || visibilityChanged || curveUpdated;
       if (selectionScope === 'objects' && objectSelection.length) {
@@ -68395,22 +68701,47 @@ state.pending = false; }
           }
         }
       }
-      for (const mesh of scene.meshes) {
-        const entry = byHash.get(mesh.hashId);
-        if (!entry) continue;
-        const nextVis = !!entry.effectiveVisible && !mesh.frameSourceConsumed;
-        if (mesh.frameVisible !== nextVis) {
-          mesh.frameVisible = nextVis;
+      const replicaOwnerVis = (() => {
+        const cache = new WeakMap();
+        const check = (n, child = false) => {
+          if (!n) return false;
+          const slot = child ? 2 : 1, cached = cache.get(n) || 0;
+          if (cached & slot) return !!(cached & (slot << 2));
+          const val = !!(n.visible && (n.enabled || FramePlugins.owner(n)?.viewport?.enabledAffectsVisibility === false ||
+            child && (window.FrameSpline?.generators.has(n.type) || ['cloner', 'symmetry'].includes(n.type))) &&
+            (!n.parent || check(node(n.parent), true)));
+          cache.set(n, (cache.get(n) || 0) | slot | (val ? slot << 2 : 0));
+          return val;
+        };
+        return check;
+      })();
+      let sourceHiddenChanged = false;
+      const updateReplicaRow = row => {
+        const entry = byHash.get(row.hashId);
+        let nextVis;
+        if (row.replicaVisChain?.length && row.replicaVisChain.some(h => byHash.has(h))) {
+          const srcHidden = row.replicaVisChain.some(h => { const sn = frameNodeByHash(h); return !sn || !sn.visible; });
+          if (!!row.frameSourceHidden !== srcHidden) sourceHiddenChanged = true;
+          row.frameSourceHidden = srcHidden;
+          const owner = frameNodeByHash(row.hashId);
+          nextVis = !!(owner && replicaOwnerVis(owner) && owner.enabled && frameSoloContains(owner)) &&
+            !row.frameSourceConsumed && !srcHidden;
+        } else if (entry) {
+          nextVis = !!entry.effectiveVisible && !row.frameSourceConsumed && !row.frameSourceHidden;
+        } else return;
+        if (row.frameVisible !== nextVis) {
+          row.frameVisible = nextVis;
           changed = true;
         }
-      }
-      for (const c of scene.curveReplicas || []) {
-        const entry = byHash.get(c.hashId);
-        if (!entry) continue;
-        const nextVis = !!entry.effectiveVisible && !c.frameSourceConsumed;
-        if (c.frameVisible !== nextVis) {
-          c.frameVisible = nextVis;
-          changed = true;
+      };
+      for (const mesh of scene.meshes) updateReplicaRow(mesh);
+      for (const c of scene.curveReplicas || []) updateReplicaRow(c);
+      if (sourceHiddenChanged) {
+        measurementCache = null;
+        if (selectionScope === 'objects') {
+          const hashes = new Set(objectSelection.flatMap(h => objectDescendants(h)));
+          selectedMeshes = scene.meshes.filter(m => !m.frameSourceHidden && hashes.has(m.hashId));
+          selectedMesh = selectedMeshes[0] || null;
         }
       }
       for (const h of byHash.keys()) {
@@ -68440,8 +68771,11 @@ state.pending = false; }
       }
       if (changed || opts.soloOnly || opts.hasLight || opts.pluginSync) {
         if (changed && objectSelectionOccurrence) objectSelectionOccurrence.epoch = -1;
-        if (selectionScope === 'objects' && objectSelection.length)
+        if (selectionScope === 'objects' && objectSelection.length) {
           selectionBox = objectBoundsUnion();
+          if (sourceHiddenChanged && !splineLoadBatch && typeof notifyTransformUI === 'function')
+            notifyTransformUI();
+        }
         visibilityEpoch++;
         deferHoverMaps();
         sceneFrameDirty = true;
@@ -72350,6 +72684,7 @@ state.pending = false; }
         const accBounds=lo
           ?{min:this.localBoundsMin.map((v,k)=>v+lo[k]),max:this.localBoundsMax.map((v,k)=>v+lo[k])}
           :{min:this.localBoundsMin,max:this.localBoundsMax};
+        if(!fp.cellSigs)fp.cellSigs=computeFastPatchCellSigs(fp.data,fp.resolvedCells.fills,fp.edgeMap,lod.edgeSubdivs);
         fp.proof=computeFastPatchSourceAccuracy(fp.data,fp.resolvedCells,fp.edgeMap,lod.edgeSubdivs,
           fp.mode,accBounds,fp.planarProofs,fp.cellSigs);
         fp.proofStamp=fp.controlStamp;
@@ -72489,17 +72824,21 @@ state.pending = false; }
         if(b)applyFastPatchExactBounds(next,b.min,b.max);
       }
       if(!nodes.includes(n)||scene!==space||!current()){disposeMesh(next);return false;}
-      const nextSigs=computeFastPatchCellSigs(data,resolvedCells.fills,compiled.edgeMap,lodFull.edgeSubdivs);
-      const nextProofs=new Map();
-      let cachedCount=0;
-      if(priorCellSigs?.length){
-        const priorSet=new Set(priorCellSigs);
-        for(let i=0;i<nextSigs.length;i++)if(priorSet.has(nextSigs[i])){
-          cachedCount++;
-          if(priorPlanarProofs?.has(nextSigs[i]))nextProofs.set(nextSigs[i],priorPlanarProofs.get(nextSigs[i]));
+      if(n.type==='spline_patch'||priorCellSigs?.length){
+        const nextSigs=computeFastPatchCellSigs(data,resolvedCells.fills,compiled.edgeMap,lodFull.edgeSubdivs);
+        const nextProofs=new Map();
+        let cachedCount=0;
+        if(priorCellSigs?.length){
+          const priorSet=new Set(priorCellSigs);
+          for(let i=0;i<nextSigs.length;i++)if(priorSet.has(nextSigs[i])){
+            cachedCount++;
+            if(priorPlanarProofs?.has(nextSigs[i]))nextProofs.set(nextSigs[i],priorPlanarProofs.get(nextSigs[i]));
+          }
         }
+        next.fastPatch.cellSigs=nextSigs;next.fastPatch.planarProofs=nextProofs;next.fastPatch.lastCachedCells=cachedCount;
+      }else{
+        next.fastPatch.cellSigs=null;next.fastPatch.planarProofs=new Map();next.fastPatch.lastCachedCells=0;
       }
-      next.fastPatch.cellSigs=nextSigs;next.fastPatch.planarProofs=nextProofs;next.fastPatch.lastCachedCells=cachedCount;
       Object.defineProperty(next,'sourceAccuracy',{get:fastPatchSourceAccuracy,configurable:true});
       if(quadSource){
         // The caller swaps the complete surface and its immutable source
@@ -75252,8 +75591,11 @@ return splinePipelinePromise;
       splineHover = null;
       insertMarker.hidden = true;
     }
-    function updateSplineVisibility() {
-      for (const d of splineDisplays.values()) {
+    function updateSplineVisibility(scope = null) {
+      const displays = scope
+        ? [...scope.roots].map(r => splineDisplays.get(r.nativeHash)).filter(Boolean)
+        : splineDisplays.values();
+      for (const d of displays) {
         const n = frameNodeByHash(d.hash);
         let visible = !!n, generated = false, p = n;
         while (p) {
@@ -75272,6 +75614,7 @@ return splinePipelinePromise;
       if (selectionScope === 'objects' && objectSelection.length)
         selectionBox = objectBoundsUnion();
       sceneFrameDirty = true;
+      if (scope) { void draw(true); return; }
       return draw(true);
     }
     let focusPointer = null;
@@ -77529,7 +77872,7 @@ return splinePipelinePromise;
           };
         }
       );
-      const resolve=ref=>frameNodeByReference(ref)||fail('NOT_FOUND','Object not found: '+ref),refs=ids=>ids.map(resolve),copy=v=>structuredClone(v),meshOf=n=>scene.meshes.find(m=>m.hashId===n.nativeHash);
+      const resolve=ref=>frameNodeByReference(ref)||fail('NOT_FOUND','Object not found: '+ref),refs=ids=>ids.map(resolve),copy=v=>structuredClone(v),meshOf=n=>replicaPublicationIndex().meshes.get(n.nativeHash)?.find(m=>!m.frameSourceHidden);
       async function settle(allowGesture = false) {
         await api.ready;
         await historySerial;
@@ -77614,7 +77957,7 @@ return splinePipelinePromise;
           enabled: n.enabled,
           selected: selected.has(n.id),
           editable: n.type === 'mesh' || FrameSpline.isEditable(n),
-          sources: branch ? branch.sources : nativeInputHashes(n, inspection?.children),
+          sources: branch ? branch.sources : nativeInputHashes(n, inspection?.children || frameHierarchyIndex().byParent),
           params: copy(n.params),
           evaluation: state?.report ? { report: copy(state.report), empty: !!state.empty }: null,
           matrix: n.nativeHash ? Array.from(FM.pack(objectLocal(n.nativeHash))) : null,
@@ -77681,7 +78024,7 @@ return splinePipelinePromise;
             if(parent==null||!h)return {parent,kind};
             // Match nodeBounds on the whole subtree. Pass current geometry
             // boxes only. No descendant helper or viewport hit area is data.
-            const boxes=(index.meshes.get(h)||[]).map(m=>({min:m.boundsMin,max:m.boundsMax}));
+            const boxes=(index.meshes.get(h)||[]).filter(m=>!m.frameSourceHidden).map(m=>({min:m.boundsMin,max:m.boundsMax}));
             for(const b of [splineBounds(h),pluginBounds(h,n),cloudBounds(h)])if(b)boxes.push(b);
             return {parent,kind,box:unionSelectionBounds(boxes)};
           });
@@ -77908,8 +78251,10 @@ return splinePipelinePromise;
           const lights=sceneLights();
           const ownerHashes = new Set(poseObjects().map(o => o.hash));
           const all=new Set(),positions=new Set(),indices=new Set();
-          let historyMeshes=0,vertices=0,triangles=0,replicas=scene.curveReplicas?.length||0;
+          let historyMeshes=0,vertices=0,triangles=0,replicas=0;
+          for(const c of scene.curveReplicas||[])if(!c.frameSourceHidden)replicas++;
           for(const m of scene.meshes){
+            if(m.frameSourceHidden)continue;
             all.add(m.positions);
             if(m.replicaMatrix)replicas++;
             if(ownerHashes.has(m.hashId)){positions.add(m.positions);indices.add(m.indices);}
@@ -78659,7 +79004,10 @@ return splinePipelinePromise;
                 Object.assign(n.params,params);
                 if(auto)n.name=hardwareName(n);
               },true,options);
-              await settle();
+              await FrameSpline.flush();
+              await replicaQueue;
+              const pm=meshOf(n);
+              if(pm?.fastPatch&&(pm.fastPatch.normalTask||pm.fastPatch.boundsDirty))await refreshFastPatchBounds(pm);
               return describe(n);
             }
           }
@@ -79696,6 +80044,10 @@ return splinePipelinePromise;
           if (!FrameSpline.supported.has(n.type) && !['car', 'tree', 'human'].includes(n.type))
             fail('UNSUPPORTED', 'Object cannot be converted');
           await choose([n]);
+          if (n.type === 'spline_patch') {
+            const pm = scene?.meshes.find(m => m.hashId === n.nativeHash && !m.replicaMatrix);
+            if (pm?.fastPatch) await ensureFastPatchFullLOD(pm);
+          }
           await FrameSpline.toEditable(n);
           await settle();
           await choose([n]);
@@ -80788,8 +81140,8 @@ return splinePipelinePromise;
       register('diagnostics.replicas', a => {
           const n = resolve(a.id),
             copies = [
-            ...scene.meshes.filter(m => m.hashId === n.nativeHash && m.replicaMatrix),
-            ...(scene.curveReplicas || []).filter(m => m.hashId === n.nativeHash)
+            ...scene.meshes.filter(m => m.hashId === n.nativeHash && m.replicaMatrix && !m.frameSourceHidden),
+            ...(scene.curveReplicas || []).filter(m => m.hashId === n.nativeHash && !m.frameSourceHidden)
           ];
           const surfaces = copies.filter(m => !m.curve), own = new Set(copies.flatMap(m => m.buffers)),
             bytes = resources => [...resources].reduce((s, b) => s + (gpuAllocations.get(b) || b.size || 0),
@@ -81401,15 +81753,19 @@ return splinePipelinePromise;
       bakeUniteOrigin: hash => {
         const mesh = scene?.meshes.find(m => m.hashId === hash && !m.replicaMatrix);
         if (!mesh?.localOrigin) return null;
-        const o = mesh.localOrigin.slice(), T = FM.translation(o), Tinv = FM.translation([-o[0], -o[1], -o[2]]);
-        return {
-          frame: Array.from(FM.pack(FM.mul(objectLocal(hash), T))),
-          pivot: Array.from(FM.pack(FM.mul(Tinv, objectPivot(hash)))),
-          offset: o
-        };
+        const o = mesh.localOrigin.slice();
+        const res = FrameWasmCore.bakeLocalOrigin(
+          Array.from(FM.pack(objectLocal(hash))),
+          Array.from(FM.pack(objectPivot(hash))),
+          o, []
+        );
+        if (res.status !== 0) return null;
+        return { frame: res.ownerLocalMm, pivot: res.ownerPivotMm, offset: o };
       },
       shiftLocalFrame: (hash, delta) => Array.from(FM.pack(FM.mul(FM.translation(delta), objectLocal(hash)))),
-      reparentLocalFrame: (childHash, targetParentHash) => Array.from(FM.pack(FM.mul(FM.inv(objectWorld(targetParentHash)), objectWorld(childHash)))),
+      reparentLocalFrame: (childHash, targetParentHash) => Array.from(FM.pack(
+        targetParentHash ? FM.mul(FM.inv(objectWorld(targetParentHash)), objectWorld(childHash)) : objectWorld(childHash)
+      )),
       setLocalFrame: (hash, frame, parentHash) => {
         if (!scene) return;
         if (parentHash !== undefined) {

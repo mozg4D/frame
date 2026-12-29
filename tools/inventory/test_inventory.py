@@ -9,7 +9,7 @@ from unittest.mock import patch
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
 from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
+                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -936,6 +936,29 @@ class InventoryTests(unittest.TestCase):
                 require_copy_links(pc - {missing}, pc, objs, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):
             require_copy_links(pc, pc, {'scene_store.cpp'}, set(abis), abis, set(abis))
+
+    def test_u4k_convert_link_proof(self):
+        pc = {'frame::editor::convert::planConsumedCleanup',
+              'frame::editor::convert::planConvert',
+              'frame::editor::convert::planConnect',
+              'frame::editor::convert::bakeLocalOriginFrame'}
+        objs = {'convert_edit.cpp', 'scene_hierarchy.cpp', 'frame_ai_tools.cpp'}
+        abis = ['frame_wasm_plan_convert_v1',
+                'frame_wasm_plan_connect_v1',
+                'frame_wasm_bake_local_origin_v1']
+        proof = require_convert_links(pc, pc, objs, set(abis), abis, set(abis))
+        self.assertEqual(proof['wasmExports'], abis)
+        self.assertTrue(proof['wasmConvertStandalone'])
+        self.assertTrue(proof['wasmConnectStandalone'])
+        self.assertTrue(proof['wasmOriginStandalone'])
+        for missing in abis:
+            with self.assertRaises(ValueError):
+                require_convert_links(pc, pc, objs, set(abis), abis, set(abis) - {missing})
+        for missing in pc:
+            with self.assertRaises(ValueError):
+                require_convert_links(pc - {missing}, pc, objs, set(abis), abis, set(abis))
+        with self.assertRaises(ValueError):
+            require_convert_links(pc, pc, {'scene_hierarchy.cpp'}, set(abis), abis, set(abis))
 
 
 if __name__ == '__main__':
