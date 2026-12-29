@@ -285,14 +285,12 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
          {{"enabled", ArgType::Bool, true}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const bool en = *CommandBus::getArg<bool>(args, "enabled");
-            if (!en) {
-                scene.clearIsolate();
-                return {true, "Solo OFF"};
+            const auto sel = en ? scene.selectedEntities() : std::vector<EntityId>{};
+            const auto st = scene.setSolo(en, sel);
+            if (st == editor::solo::Status::EmptySelection) {
+                return {false, "Select object(s) to solo", {}, "INVALID_ARGUMENT"};
             }
-            const auto sel = scene.selectedEntities();
-            if (sel.empty()) return {false, "Select object(s) to solo"};
-            scene.setIsolated(sel);
-            return {true, "Solo ON (" + std::to_string(sel.size()) + " selected)"};
+            return CommandResult::fields({{"enabled", scene.isIsolated()}});
         });
 
     bus.registerCommand(

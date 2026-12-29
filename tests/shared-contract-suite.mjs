@@ -2403,6 +2403,100 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('hiding root Instance source keeps Instance visible',boltRow.visible===false&&instRow.visible===true,{boltRow,instRow});
   });
 
+  add('visibility/solo-and-delete-unified','visibility',async()=>{
+    const state=async()=>await call('scene.inspect');
+    // 1. view.solo: empty rejection preserves prior Solo state, structured {enabled}, scene.inspect().view.solo, dynamic child inheritance.
+    const parent=await create('group','SoloParent');
+    const peer=await create('cube','PeerBox');
+    await call('scene.select',{ids:[]});
+    await rejected('view.solo',{enabled:true});
+    check('empty view.solo keeps Solo OFF',(await state()).view.solo===false);
+
+    await call('scene.select',{ids:[parent.hash]});
+    const onRes=await call('view.solo',{enabled:true});
+    check('view.solo({enabled:true}) returns {enabled:true} and updates scene.inspect().view.solo',
+      onRes.enabled===true&&(await state()).view.solo===true,onRes);
+
+    // Rejecting empty view.solo while ALREADY active must keep Solo ON!
+    await call('scene.select',{ids:[]});
+    await rejected('view.solo',{enabled:true});
+    check('rejected empty view.solo preserves active Solo',(await state()).view.solo===true);
+
+    // Newly created child under soloed parent inherits Solo without toggling Solo.
+    const dynChild=await create('cube','DynChild',{parent:parent.hash});
+    check('dynamic child under soloed parent keeps Solo active',(await state()).view.solo===true&&!!dynChild.hash);
+
+    // C-26: Solo {parent, peer}; delete parent (subtree includes dynChild) -> peer survives so Solo stays ON; Undo restores parent+dynChild inside Solo; delete both -> Solo exits!
+    await call('scene.select',{ids:[parent.hash,peer.hash]});
+    await call('view.solo',{enabled:true});
+    const delParent=await call('scene.delete',{ids:[dynChild.hash,parent.hash,parent.hash]});
+    check('scene.delete returns deduplicated requested hashes and keeps Solo active while peer survives (C-26)',
+      stringify(delParent.deleted)===stringify([dynChild.hash,parent.hash])&&(await state()).view.solo===true,delParent);
+    await history('undo');
+    const afterUndoParent=await state();
+    check('Undo after C-26 delete restores subtree and keeps Solo active',
+      afterUndoParent.view.solo===true&&afterUndoParent.objects.some(o=>o.hash===parent.hash)&&afterUndoParent.objects.some(o=>o.hash===dynChild.hash));
+    await call('scene.delete',{ids:[parent.hash,peer.hash]});
+    check('deleting all solo roots exits Solo cleanly',(await state()).view.solo===false);
+    await call('view.solo',{enabled:false});
+
+    // 2. scene.delete: empty ids no-op, unrelated selection preservation, partial primary recovery + Undo/Redo.
+    const a=await create('cube','DelA');
+    const b=await create('cube','DelB');
+    const c=await create('cube','DelC');
+    const u=await create('cube','Unselected');
+    await call('scene.select',{ids:[b.hash,a.hash,c.hash]}); // authored order [c,b,a], primary=b!
+    const selInit=(await state()).selection;
+    const depthBefore=(await call('edit.history',{action:'status'})).undoDepth;
+    const emptyRes=await call('scene.delete',{ids:[]});
+    const selAfterEmpty=(await state()).selection;
+    check('scene.delete({ids:[]}) is a no-op returning {deleted:[]} without touching Undo or selection',
+      stringify(emptyRes.deleted)==='[]'&&(await call('edit.history',{action:'status'})).undoDepth===depthBefore&&
+      stringify(selAfterEmpty.objects)===stringify(selInit.objects)&&selAfterEmpty.primary===selInit.primary,{emptyRes,selInit,selAfterEmpty});
+
+    // Deleting unselected node leaves selection & primary untouched across Delete, Undo, Redo.
+    const delU=await call('scene.delete',{ids:[u.hash]});
+    const selAfterU=(await state()).selection;
+    check('deleting unselected object preserves selection and primary',
+      stringify(delU.deleted)===stringify([u.hash])&&stringify(selAfterU.objects)===stringify(selInit.objects)&&selAfterU.primary===selInit.primary,
+      {delU,selAfterU,selInit});
+    await history('undo');
+    const selUndoU=(await state()).selection;
+    check('Undo of unselected delete preserves selection and primary',
+      stringify(selUndoU.objects)===stringify(selInit.objects)&&selUndoU.primary===selInit.primary,{selUndoU,selInit});
+    await history('redo');
+    const selRedoU=(await state()).selection;
+    check('Redo of unselected delete preserves selection and primary',
+      stringify(selRedoU.objects)===stringify(selInit.objects)&&selRedoU.primary===selInit.primary,{selRedoU,selInit});
+
+    // Partial delete removing primary recovers primary to first surviving selected in authored order, and Undo restores original primary!
+    const expectedSurviving=selInit.objects.filter(h=>h!==b.hash);
+    await call('scene.delete',{ids:[b.hash]});
+    const selPartial=(await state()).selection;
+    check('deleting primary recovers primary to first surviving selected object',
+      stringify(selPartial.objects)===stringify(expectedSurviving)&&selPartial.primary===expectedSurviving[0],
+      {selPartial,expectedSurviving});
+    await history('undo');
+    const selRestored=(await state()).selection;
+    check('Undo of partial delete restores full selection and original primary',
+      stringify(selRestored.objects)===stringify(selInit.objects)&&selRestored.primary===b.hash,{selRestored,selInit});
+    await history('redo');
+    const selRedone=(await state()).selection;
+    check('Redo of partial delete restores surviving selection and recovered primary',
+      stringify(selRedone.objects)===stringify(expectedSurviving)&&selRedone.primary===expectedSurviving[0],{selRedone,expectedSurviving});
+
+    // 3. Atomic api.batch delete rollback preserves object, selection, and Solo.
+    await call('scene.select',{ids:[a.hash]});
+    const batchFail=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.delete',args:{ids:[a.hash]}},
+      {name:'scene.delete',args:{ids:['0'.repeat(32)]}}
+    ]});
+    const afterRollback=await state();
+    check('failed atomic batch delete rolls back object and selection cleanly',
+      batchFail.ok===false&&batchFail.rolledBack===true&&afterRollback.objects.some(o=>o.hash===a.hash)&&
+      afterRollback.selection.primary===a.hash,{batchFail,sel:afterRollback.selection});
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

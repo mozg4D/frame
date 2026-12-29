@@ -2034,6 +2034,80 @@ export async function wasmContractMatrix() {
     assert.throws(() => core.replayTransformBatch(corrupt, () => ({ local: moved12 }), true), err => err?.code === 'HISTORY_CONFLICT');
   });
 
+  await check('U4h portable SoloState, dynamic visibility and iterative delete planner WASM ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    core.solo.clear();
+    assert.equal(core.solo.active(), false);
+    assert.equal(core.solo.rootCount(), 0);
+    // Empty enable returns EmptySelection (2) without activating Solo.
+    assert.equal(core.solo.set(true, []), 2);
+    assert.equal(core.solo.active(), false);
+    const gA = '0000000000000000000000000000000a', gB = '0000000000000000000000000000000b',
+      gC = '0000000000000000000000000000000c', gD = '0000000000000000000000000000000d';
+    assert.equal(core.solo.set(true, [gB, gA, gB]), 0);
+    assert.equal(core.solo.active(), true);
+    assert.equal(core.solo.rootCount(), 2);
+    assert.equal(core.solo.set(true, [gA, gB]), 1); // Unchanged
+    // Empty enable while already active returns EmptySelection without mutating active Solo!
+    assert.equal(core.solo.set(true, []), 2);
+    assert.equal(core.solo.active(), true);
+    assert.equal(core.solo.rootCount(), 2);
+
+    // Dynamic Solo visibility: child gD under solo root gA inherits Solo; peer gC hidden.
+    const visNodes = [
+      { id: 0, parent: null, nativeHash: gA },
+      { id: 1, parent: 0, nativeHash: gD },
+      { id: 2, parent: null, nativeHash: gC }
+    ];
+    const visLookup = id => (id == null ? null : id);
+    const visFlags = core.visibility(visNodes, visLookup, () => 3, true);
+    assert.equal((visFlags[0] & 24) === 24, true);
+    assert.equal((visFlags[1] & 24) === 24, true);
+    assert.equal((visFlags[2] & 24) === 24, false);
+
+    // C-26 prune retains gA while gB survives; exits when 0 live.
+    assert.equal(core.solo.prune([gB, gC]), false);
+    assert.equal(core.solo.active(), true);
+    assert.equal(core.solo.rootCount(), 2);
+    assert.equal(core.solo.prune([gC]), true);
+    assert.equal(core.solo.active(), false);
+
+    // Toggle + invalid action / bounds guards on raw WASM exports.
+    assert.equal(core.solo.toggle([]), false);
+    assert.equal(core.solo.toggle([gA]), true);
+    assert.equal(core.solo.toggle([]), false);
+    assert.equal(api.exports.frame_wasm_solo_v1(99, 0, 0) >>> 0, 0xffffffff);
+    assert.equal(api.exports.frame_wasm_solo_v1(0, 0, 1) >>> 0, 0xffffffff);
+    assert.equal(api.exports.frame_wasm_solo_v1(1, 0, 1) >>> 0, 0xffffffff);
+    assert.equal(api.exports.frame_wasm_solo_visibility_v1(0, 0, 1, 0), 0);
+    assert.equal(api.exports.frame_wasm_solo_visibility_v1(8, 0, 1, 2), 0);
+    assert.equal(api.exports.frame_wasm_plan_delete_v1(0, 24), 0);
+
+    // planDelete: post-order [Branch, Root] -> [Leaf, ChildA, Branch, Root], focus recovery & C-26 Solo exit.
+    core.solo.set(true, [gA]);
+    const delNodes = [
+      { id: 'r', parent: null, nativeHash: gA },
+      { id: 'b', parent: 'r', nativeHash: gB },
+      { id: 'l', parent: 'b', nativeHash: gC },
+      { id: 'p', parent: null, nativeHash: gD }
+    ];
+    const slotMap = new Map(delNodes.map((n, i) => [n.id, i]));
+    const dl = id => slotMap.get(id) ?? null;
+    const noop = core.planDelete(delNodes, [], ['p', 'b'], 'b', dl);
+    assert.equal(noop.status, 1);
+    assert.equal(noop.selectionChanged, false);
+    assert.equal(noop.soloExited, false);
+    const plan = core.planDelete(delNodes, ['b', 'r', 'b'], ['p', 'b'], 'b', dl);
+    assert.equal(plan.status, 0);
+    assert.deepEqual(plan.requestedUnique, [1, 0]);
+    assert.deepEqual(plan.deleteOrder, [2, 1, 0]);
+    assert.deepEqual(plan.afterSelection, [3]);
+    assert.equal(plan.afterPrimary, 3);
+    assert.equal(plan.selectionChanged, true);
+    assert.equal(plan.soloExited, true);
+    core.solo.clear();
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

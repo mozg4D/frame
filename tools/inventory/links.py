@@ -614,6 +614,38 @@ def require_expression_links(pc, web, objects, functions, exports, refs):
     return dict(desktop=impl, implementation=impl, wasmExport=abi, wasmStandalone=impl in web)
 
 
+def require_solo_links(pc, web, objects, functions, exports, refs):
+    """Verify portable SoloState and dynamic Solo visibility projection across Desktop and WASM."""
+    impls = ('frame::editor::solo::SoloState::set', 'frame::editor::solo::projectSoloVisibility')
+    callers = ('frame::SceneStore::setSolo', 'frame::SceneStore::displayRows')
+    abis = ('frame_wasm_solo_v1', 'frame_wasm_solo_visibility_v1')
+    needed_objs = {'solo_edit.cpp', 'scene_store.cpp', 'scene_instances.cpp', 'frame_ai_views.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or (impls[0] not in pc and callers[0] not in pc)
+            or (impls[1] not in pc and callers[1] not in pc)
+            or not set(abis) <= linked
+            or 'frame_wasm_visibility_v1' in set(exports)):
+        raise ValueError('Missing portable Solo link evidence')
+    return dict(desktop=list(impls), callers=list(callers), wasmExports=list(abis),
+                desktopStandalone=[s in pc for s in impls], wasmStandalone=[s in web for s in impls])
+
+
+def require_delete_links(pc, web, objects, functions, exports, refs):
+    """Verify portable iterative post-order delete planner and focus recovery across Desktop and WASM."""
+    impl = 'frame::editor::del::planDelete'
+    caller = 'frame::SceneStore::deleteEntitiesWithUndo'
+    abi = 'frame_wasm_plan_delete_v1'
+    needed_objs = {'delete_edit.cpp', 'scene_hierarchy.cpp', 'frame_ai_tools.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or (impl not in pc and caller not in pc)
+            or abi not in linked):
+        raise ValueError('Missing portable delete plan link evidence')
+    return dict(desktop=impl, caller=caller, wasmExport=abi,
+                desktopStandalone=impl in pc, wasmStandalone=impl in web)
+
+
 def require_affine_inverse_links(pc, web, objects, functions, exports, refs):
     """Verify balanced Float64 affine inverse linkage across Desktop and WASM."""
     impl = 'frame::Mat4d::tryInverseAffine'
@@ -1077,6 +1109,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                    affineInverse=require_affine_inverse_links(pc, web, objects, functions, exports, refs),
                    transformEdit=require_transform_edit_links(pc, web, objects, functions, exports, refs),
                    propertyEdits=require_property_links(pc, web, objects, functions, exports, refs),
+                   soloState=require_solo_links(pc, web, objects, functions, exports, refs),
+                   deletePlan=require_delete_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

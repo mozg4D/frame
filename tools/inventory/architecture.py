@@ -20,6 +20,8 @@ DECISIONS = {
     'portable auto pivot': 'transformEdit',
     'portable object transform history': 'transformEdit',
     'portable object property edits': 'propertyEdits',
+    'portable Solo state and effective visibility': 'soloState',
+    'portable delete planning and focus recovery': 'deletePlan',
     'portable rescale': 'rescale',
     'portable numeric scrub': 'numericScrub',
     'portable numeric expression': 'numericExpression',
@@ -131,12 +133,20 @@ PARTIAL = {
     'uv.inspect': 'host UV storage access and separate desktop polygon diagnostics',
     'scene.create': 'separate constructors, reference lookup and installation',
     'scene.update': 'separate parameter writers, asset resolution and mixed history',
+    'scene.delete': 'separate geometry/material snapshots and host history payloads',
     'scene.convert': 'separate Instance materialization and generator conversion',
     'scene.connect': 'separate editable conversion, grouping and resource lifetimes',
 }
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4h', WEB, 'let frameSoloIds=null;', 'Pre-expanded JS Solo node-ID snapshot set'),
+    ('U4h', WEB, 'frameSoloIds=new Set(nodes.filter((_,i)=>mask[i]&8).map(n=>n.id));', 'Static descendant snapshot on Solo enable'),
+    ('U4h', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_visibility_v1(', 'Legacy visibility-only WASM export without SoloState'),
+    ('U4h', 'native/src/scene/scene_store.hpp', 'std::unordered_set<Guid128, Guid128Hash>    isolatedEntityGuids_;', 'Desktop-only isolated GUID hash set'),
+    ('U4h', 'native/src/scene/scene_hierarchy.cpp', 'if (selectedCount_ > 0 && selectedCount_ <= 4096u)', 'Desktop 4096-capped untyped delete selection HistoryCustomOp'),
+    ('U4h', 'native/src/editor/frame_ai_tools.cpp', 'if (targets.empty()) return {false, "No entities to delete"};', 'Desktop empty scene.delete rejection'),
+    ('U4h', 'native/src/scene/scene_store.cpp', 'if (freezeTargetOwner && !historyReplay_ && (flags_[slot] & kEntityEnabled) != 0)', 'Desktop legacy un-pivoted Target freeze in destroyEntity'),
     ('U4g', WEB, 'function frameSnapshotsEqual(', 'Whole-scene JS transform snapshot equality loop'),
     ('U4g', WEB, 'const applyStretch = (m, axis, k, pivot) => {', 'Independent JS affine stretch math'),
     ('U4g', WEB, 'const rigid = a => {', 'Independent JS polar decomposition loop'),

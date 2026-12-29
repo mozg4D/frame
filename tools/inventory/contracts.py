@@ -928,6 +928,25 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.orderSelection(', 'function selectionInfo()'),
         'Order requested objects by authored row. Keep primary focus independent of that order through API and Browser clicks.',
         'U2.2', 'shared')
+    add('view.solo', 'portable Solo state and effective visibility',
+        locate(sources, 'editor/solo_edit.cpp', 'Status SoloState::set(', 'bool projectSoloVisibility(') +
+        locate(sources, 'scene/scene_store.cpp', 'editor::solo::Status SceneStore::setSolo(', 'solo_.prune(') +
+        locate(sources, 'scene/scene_instances.cpp', 'editor::solo::projectSoloVisibility(solo_, guids_, rows)') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'scene.setSolo(en,') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_solo_v1(', 'frame_wasm_solo_visibility_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_solo_v1(', 'ex.frame_wasm_solo_visibility_v1(',
+               'function frameSetSolo(', 'function framePruneSolo('),
+        'Store canonical Solo root GUIDs, propagate Solo dynamically via VisibilityRow, reject empty API solo without mutating active Solo, and prune per C-26.',
+        'U3', 'shared')
+    add('scene.delete', 'portable delete planning and focus recovery',
+        locate(sources, 'editor/delete_edit.cpp', 'Status planDelete(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::del::planDelete(', 'HistorySelectionOp selOp{};') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'scene.deleteEntitiesWithUndo(targets, true)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_plan_delete_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_plan_delete_v1(', 'wasm.planDelete(nodes,',
+               'function preflightDeleteTargetFreeze('),
+        'Plan iterative post-order subtree deletion, no-op empty ids, preflight Target freeze, C-26 Solo exit and uncapped selection/primary focus recovery.',
+        'U3', 'shared')
     add('edit.history', 'ordered object selection replay', locate(sources, 'editor/selection.hpp', 'bool writeSelection(') +
         locate(sources, 'editor/ungroup.cpp', 'bool selectionFocus(') +
         locate(sources, 'scene/scene_history.cpp', 'editor::selectionFocus(', 'bool SceneStore::exchangeSelection(') +

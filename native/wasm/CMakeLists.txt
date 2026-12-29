@@ -240,7 +240,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_property_paint_v1
     _frame_wasm_transform_plan_v1
     _frame_wasm_transform_replay_v1
-    _frame_wasm_visibility_v1
+    _frame_wasm_solo_v1
+    _frame_wasm_solo_visibility_v1
+    _frame_wasm_plan_delete_v1
     _frame_wasm_reveal_row_v1
     _frame_wasm_order_selection_v1
     _frame_wasm_toggle_selection_v1

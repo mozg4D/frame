@@ -1115,7 +1115,7 @@ std::vector<editor::VisibilityRow> SceneStore::displayRows() const {
             lastCsgEvalCache_.contains(entityIds_[i].raw) && lastCsgEvalCache_.at(entityIds_[i].raw).kind == 2u;
         if (meshIndices_[i] != kInvalidU32 || empty) rows[i].flags |= V::Consume;
     }
-    if (!editor::projectVisibility(rows)) rows.clear();
+    if (!editor::solo::projectSoloVisibility(solo_, guids_, rows)) rows.clear();
     return rows;
 }
 

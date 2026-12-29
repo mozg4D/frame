@@ -13,6 +13,8 @@
 #include "editor/command_service.hpp"
 #include "editor/ungroup.hpp"
 #include "editor/selection.hpp"
+#include "editor/solo_edit.hpp"
+#include "editor/delete_edit.hpp"
 #include "editor/numeric_scrub.hpp"
 #include "editor/inspection.hpp"
 #include "editor/scene_creation.hpp"
@@ -20364,8 +20366,239 @@ static void testBrowserFlagPaint() {
     }
 }
 
+static void testU4hSoloAndDelete() {
+    // 1. Portable SoloState & projectSoloVisibility
+    {
+        using namespace frame::editor::solo;
+        using V = frame::editor::VisibilityRow;
+        SoloState solo;
+        const Guid128 gA{1u, 10u}, gB{2u, 20u}, gC{3u, 30u}, gChild{4u, 40u};
+        CHECK(!solo.active() && solo.rootCount() == 0u, "U4h SoloState starts inactive");
+        CHECK(solo.set(false, {}) == Status::Unchanged && !solo.active(), "U4h disable when off is Unchanged");
+        CHECK(solo.set(true, {}) == Status::EmptySelection && !solo.active(), "U4h enable on empty selection returns EmptySelection");
+
+        const std::array<Guid128, 3> dupInput{gB, gA, gB};
+        CHECK(solo.set(true, dupInput) == Status::Ok && solo.active() && solo.rootCount() == 2u &&
+              solo.hasRoot(gA) && solo.hasRoot(gB) && !solo.hasRoot(gC),
+              "U4h SoloState deduplicates and sorts valid roots");
+        const std::array<Guid128, 2> sameInput{gA, gB};
+        CHECK(solo.set(true, sameInput) == Status::Unchanged, "U4h repeat enable with identical set is Unchanged");
+        CHECK(solo.set(true, {}) == Status::EmptySelection && solo.active() && solo.rootCount() == 2u,
+              "U4h EmptySelection never mutates active SoloState");
+
+        // Dynamic hierarchy inheritance: slot 0=A (solo root), slot 1=Child(parent=0), slot 2=C(root, non-solo), slot 3=HiddenA_Child
+        const std::array<u32, 3> parents{kInvalidU32, 0u, kInvalidU32};
+        const std::array<Guid128, 3> guids{gA, gChild, gC};
+        CHECK(solo.isSlotInSolo(0u, parents, guids) && solo.isSlotInSolo(1u, parents, guids) &&
+              !solo.isSlotInSolo(2u, parents, guids),
+              "U4h isSlotInSolo dynamically inherits Solo down child hierarchy");
+
+        std::array<V, 3> rows{
+            V{kInvalidU32, V::Visible | V::Enabled},
+            V{0u, V::Visible | V::Enabled},
+            V{kInvalidU32, V::Visible | V::Enabled}
+        };
+        CHECK(projectSoloVisibility(solo, guids, rows) &&
+              V::shown(rows[0].flags) && V::shown(rows[1].flags) && !V::shown(rows[2].flags),
+              "U4h projectSoloVisibility shows solo root & dynamic descendant while hiding peer");
+
+        // Hidden parent hides soloed child
+        std::array<V, 2> hiddenRows{
+            V{kInvalidU32, V::Enabled}, // hidden parent C
+            V{0u, V::Visible | V::Enabled} // soloed child A
+        };
+        const std::array<Guid128, 2> hiddenGuids{gC, gA};
+        CHECK(projectSoloVisibility(solo, hiddenGuids, hiddenRows) && !V::shown(hiddenRows[1].flags),
+              "U4h hidden parent still hides soloed descendant");
+
+        // Raw VisibilityRow mode (empty guids) preserves caller Solo bit
+        std::array<V, 2> rawRows{
+            V{kInvalidU32, V::Visible | V::Enabled | V::Solo},
+            V{0u, V::Visible | V::Enabled}
+        };
+        CHECK(projectSoloVisibility(solo, {}, rawRows) && V::shown(rawRows[1].flags),
+              "U4h raw projectSoloVisibility preserves caller Solo bit");
+
+        // C-26 prune: retain gA when gB still live; exit when zero live
+        CHECK(!solo.prune([&](Guid128 g) { return g == gB; }) && solo.active() && solo.hasRoot(gA) && solo.hasRoot(gB),
+              "U4h C-26 prune keeps deleted root GUID while peer root survives");
+        CHECK(solo.prune([&](Guid128) { return false; }) && !solo.active() && solo.rootCount() == 0u,
+              "U4h C-26 prune exits Solo when zero roots survive");
+        CHECK(!solo.toggle({}) && !solo.active(), "U4h toggle on empty selection stays inactive");
+        CHECK(solo.toggle(sameInput) && solo.active() && !solo.toggle({}) && !solo.active(),
+              "U4h toggle activates on selection and deactivates on empty selection");
+    }
+
+    // 2. Portable planDelete (post-order, flat detach, 100k deep chain, focus recovery, cycles, C-26)
+    {
+        using namespace frame::editor::del;
+        // Hierarchy: 0(Root) -> 1(Branch, order 2), 2(LeafOfBranch, parent=1), 3(ChildA, parent=0, order 1), 4(Peer)
+        const std::array<DeleteNode, 5> nodes{
+            DeleteNode{kInvalidU32, 0},
+            DeleteNode{0u, 2},
+            DeleteNode{1u, 0},
+            DeleteNode{0u, 1},
+            DeleteNode{kInvalidU32, 1},
+        };
+        DeletePlan plan;
+        // Empty request -> NoOp
+        const std::array<u32, 2> sel{4u, 1u};
+        CHECK(planDelete(nodes, {}, sel, 1u, {}, {true, false}, plan) == Status::NoOp &&
+              !plan.selectionChanged && !plan.soloExited && plan.afterSelection.size() == 2u && plan.afterPrimary == 1u,
+              "U4h planDelete empty request is true NoOp preserving selection and focus");
+
+        // Request [Branch, Root, Branch] -> strict post-order children before parents, requestedUnique=[1, 0]
+        const std::array<u32, 3> req{1u, 0u, 1u};
+        const std::array<u32, 1> soloOnlyRoot{0u};
+        CHECK(planDelete(nodes, req, sel, 1u, soloOnlyRoot, {true, true}, plan) == Status::Ok &&
+              plan.requestedUnique.size() == 2u && plan.requestedUnique[0] == 1u && plan.requestedUnique[1] == 0u &&
+              plan.deletedRoots.size() == 1u && plan.deletedRoots[0] == 0u &&
+              plan.deleteOrder.size() == 4u && plan.deleteOrder.back() == 0u &&
+              plan.afterSelection.size() == 1u && plan.afterSelection[0] == 4u && plan.afterPrimary == 4u &&
+              plan.selectionChanged && plan.soloExited,
+              "U4h planDelete enforces strict post-order, focus recovery to first survivor, and C-26 solo exit");
+        // Verify child 2 appears before parent 1, and 1 & 3 appear before parent 0
+        auto posOf = [&](u32 s) {
+            return static_cast<size_t>(std::find(plan.deleteOrder.begin(), plan.deleteOrder.end(), s) - plan.deleteOrder.begin());
+        };
+        CHECK(posOf(2u) < posOf(1u) && posOf(1u) < posOf(0u) && posOf(3u) < posOf(0u),
+              "U4h planDelete emits every descendant strictly before its ancestor");
+
+        // Unselected delete keeps selectionChanged=false
+        const std::array<u32, 1> delUnselected{3u};
+        const std::array<u32, 2> selKeep{4u, 0u};
+        CHECK(planDelete(nodes, delUnselected, selKeep, 0u, soloOnlyRoot, {true, true}, plan) == Status::Ok &&
+              !plan.selectionChanged && !plan.soloExited && plan.afterSelection.size() == 2u && plan.afterPrimary == 0u,
+              "U4h planDelete preserves unrelated selection, primary, and surviving Solo root");
+
+        // Flat detach mode
+        const std::array<u32, 1> delFlat{0u};
+        CHECK(planDelete(nodes, delFlat, {}, kInvalidU32, {}, {false, false}, plan) == Status::Ok &&
+              plan.deleteOrder.size() == 1u && plan.deleteOrder[0] == 0u && plan.detachedChildren.size() == 2u,
+              "U4h planDelete flat mode detaches surviving direct children");
+
+        // Cycle rejection
+        const std::array<DeleteNode, 2> cyc{DeleteNode{1u, 0}, DeleteNode{0u, 0}};
+        const std::array<u32, 1> req0{0u};
+        CHECK(planDelete(cyc, req0, {}, kInvalidU32, {}, {true, false}, plan) == Status::InvalidInput,
+              "U4h planDelete rejects parent cycles");
+
+        // 100,000-deep chain iterative traversal (zero recursion)
+        constexpr u32 kDeep = 100000u;
+        std::vector<DeleteNode> deep(kDeep);
+        for (u32 i = 0; i < kDeep; ++i) deep[i] = {i == 0u ? kInvalidU32 : i - 1u, 0};
+        CHECK(planDelete(deep, req0, {}, kInvalidU32, {}, {true, false}, plan) == Status::Ok &&
+              plan.deleteOrder.size() == kDeep && plan.deleteOrder.front() == kDeep - 1u && plan.deleteOrder.back() == 0u,
+              "U4h planDelete handles 100,000-deep hierarchy iteratively in strict post-order");
+    }
+
+    // 3. Desktop SceneStore + CommandBus parity: view.solo, scene.inspect, scene.delete, 5,000-selection no-cap Undo/Redo
+    {
+        SceneStore sc;
+        editor::CommandBus bus;
+        editor::registerCanonicalFrameAiCommands(bus, sc);
+
+        const auto gRes = bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("SoloParent")}});
+        const auto cRes = bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("Peer")}});
+        const EntityId gId = gRes.affectedEntity, pId = cRes.affectedEntity;
+
+        // Empty selection rejects view.solo({enabled:true}) with INVALID_ARGUMENT
+        sc.clearSelection();
+        const auto badSolo = bus.dispatch("view.solo", {{"enabled", true}});
+        CHECK(!badSolo.ok && badSolo.code && std::string_view(badSolo.code) == "INVALID_ARGUMENT" && !sc.isIsolated(),
+              "U4h view.solo rejects empty selection with INVALID_ARGUMENT");
+
+        sc.selectSingle(gId);
+        const auto onSolo = bus.dispatch("view.solo", {{"enabled", true}});
+        const auto* onVal = onSolo.value ? onSolo.value->root.findKey("enabled") : nullptr;
+        CHECK(onSolo.ok && onVal && onVal->kind == hash::FrameValue::Kind::Bool && onVal->boolVal && sc.isIsolated(),
+              "U4h view.solo returns structured {enabled:true}");
+
+        // Rejecting empty view.solo while ALREADY active leaves Solo intact!
+        sc.clearSelection();
+        const auto keepSolo = bus.dispatch("view.solo", {{"enabled", true}});
+        CHECK(!keepSolo.ok && keepSolo.code && std::string_view(keepSolo.code) == "INVALID_ARGUMENT" && sc.isIsolated(),
+              "U4h rejected empty view.solo leaves active Solo untouched");
+
+        // Dynamic child created under soloed group inherits Solo visibility
+        const auto chRes = bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("DynChild")}, {"parent", gId}});
+        const EntityId chId = chRes.affectedEntity;
+        CHECK(sc.isEntityIsolated(chId) && sc.isSlotVisibleEffective(sc.toDense(chId)) &&
+              !sc.isSlotVisibleEffective(sc.toDense(pId)),
+              "U4h child created under soloed group dynamically inherits Solo visibility");
+
+        // scene.inspect exposes view.solo alongside isolated
+        const auto insp = bus.dispatch("scene.inspect", {});
+        const auto* viewObj = insp.value ? insp.value->root.findKey("view") : nullptr;
+        const auto* viewSolo = viewObj ? viewObj->findKey("solo") : nullptr;
+        const auto* topIso = insp.value ? insp.value->root.findKey("isolated") : nullptr;
+        CHECK(insp.ok && viewSolo && viewSolo->kind == hash::FrameValue::Kind::Bool && viewSolo->boolVal &&
+              topIso && topIso->kind == hash::FrameValue::Kind::Bool && topIso->boolVal,
+              "U4h scene.inspect reports view.solo matching isolated");
+
+        // scene.delete({ids:[]}) is a true no-op preserving selection, Undo depth, and Solo
+        sc.selectSingle(pId);
+        const u32 depth0 = sc.undoDepth();
+        const auto emptyDel = bus.dispatch("scene.delete", {{"ids", std::vector<EntityId>{}}});
+        const auto* delArr = emptyDel.value ? emptyDel.value->root.findKey("deleted") : nullptr;
+        CHECK(emptyDel.ok && delArr && delArr->kind == hash::FrameValue::Kind::Array && delArr->arrayVal.empty() &&
+              sc.undoDepth() == depth0 && sc.selectedEntity() == pId && sc.isIsolated(),
+              "U4h scene.delete({ids:[]}) is a no-op returning {deleted:[]}");
+
+        // Deleting unselected peer does NOT disturb current selection
+        sc.selectSingle(gId);
+        const auto delPeer = bus.dispatch("scene.delete", {{"ids", std::vector<EntityId>{pId}}});
+        const auto* peerArr = delPeer.value ? delPeer.value->root.findKey("deleted") : nullptr;
+        CHECK(delPeer.ok && peerArr && peerArr->kind == hash::FrameValue::Kind::Array && peerArr->arrayVal.size() == 1u &&
+              sc.selectedCount() == 1u && sc.selectedEntity() == gId && sc.isIsolated(),
+              "U4h scene.delete returns {deleted:[hex]} and preserves unrelated selection");
+
+        // Deleting soloed parent (and its subtree) exits Solo cleanly; Undo restores entities
+        const auto delSolo = bus.dispatch("scene.delete", {{"ids", std::vector<EntityId>{gId}}});
+        CHECK(delSolo.ok && !sc.isIsolated() && sc.count() == 0u,
+              "U4h deleting last solo root subtree exits Solo");
+
+        // Turn off Solo check
+        const auto offSolo = bus.dispatch("view.solo", {{"enabled", false}});
+        const auto* offVal = offSolo.value ? offSolo.value->root.findKey("enabled") : nullptr;
+        CHECK(offSolo.ok && offVal && offVal->kind == hash::FrameValue::Kind::Bool && !offVal->boolVal,
+              "U4h view.solo({enabled:false}) returns {enabled:false}");
+
+        // 5,000-selected delete + Undo + Redo (proving 4096 cap is gone and primary focus recovers accurately!)
+        SceneStore scBig;
+        constexpr u32 kCount = 5000u;
+        std::vector<EntityId> allIds;
+        allIds.reserve(kCount);
+        for (u32 i = 0; i < kCount; ++i) {
+            EntityCreateDesc md{};
+            md.kind = EntityKind::Mesh;
+            md.meshIndex = 0u;
+            allIds.push_back(scBig.createEntity(md));
+        }
+        const EntityId origPrimary = allIds[2500];
+        const Guid128 origPrimaryGuid = scBig.guids()[scBig.toDense(origPrimary)];
+        const Guid128 expectedRecoveredGuid = scBig.guids()[scBig.toDense(allIds[1])];
+        scBig.setSelectionWithPrimary(allIds, origPrimary);
+        // Delete all even-indexed entities (2,500 entities including primary allIds[2500]!)
+        std::vector<EntityId> evenIds;
+        evenIds.reserve(kCount / 2u);
+        for (u32 i = 0; i < kCount; i += 2u) evenIds.push_back(allIds[i]);
+        CHECK(scBig.deleteEntitiesWithUndo(evenIds, true) &&
+              scBig.selectedCount() == kCount / 2u &&
+              scBig.guids()[scBig.toDense(scBig.selectedEntity())] == expectedRecoveredGuid,
+              "U4h 5,000-selected partial delete recovers primary to first surviving selected without 4096 cap");
+        CHECK(scBig.undo() && scBig.selectedCount() == kCount &&
+              scBig.guids()[scBig.toDense(scBig.selectedEntity())] == origPrimaryGuid,
+              "U4h Undo restores all 5,000 selected entities and exact original primarySelected_");
+        CHECK(scBig.redo() && scBig.selectedCount() == kCount / 2u &&
+              scBig.guids()[scBig.toDense(scBig.selectedEntity())] == expectedRecoveredGuid,
+              "U4h Redo restores surviving 2,500 selected entities and exact recovered primarySelected_");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
+    testU4hSoloAndDelete();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

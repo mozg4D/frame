@@ -848,8 +848,7 @@ void SceneStore::clear() {
     selectedCount_ = 0;
     selectedList_.clear();
     ++selectionRevision_;
-    isolated_ = false;
-    isolatedEntityGuids_.clear();
+    solo_.clear();
     depthOrderDirty_ = true;
     allTransformsDirty_ = true;
     fullGpuUploadPending_ = true;
@@ -2374,7 +2373,7 @@ u32 SceneStore::localVisibility(u32 slot) const {
         k == EntityKind::Cloner || k == EntityKind::Symmetry;
     return ((flags_[slot] & kEntityVisible) ? V::Visible : 0u) |
         ((flags_[slot] & kEntityEnabled) ? V::Enabled : 0u) | (pass ? V::Pass : 0u) |
-        (!isolated_ || isolatedEntityGuids_.contains(guids_[slot]) ? V::Solo : 0u);
+        (!solo_.active() || solo_.hasRoot(guids_[slot]) ? V::Solo : 0u);
 }
 
 u32 SceneStore::effectiveVisibility(u32 slot) const {
@@ -2425,33 +2424,54 @@ bool SceneStore::isCameraNavigationOwnedByAnimation(EntityId camId) const {
     return owned;
 }
 
-bool SceneStore::setIsolated(std::span<const EntityId> ids) {
-    isolatedEntityGuids_.clear();
-    for (EntityId id : ids) {
-        if (id.isValid() && isAlive(id)) isolatedEntityGuids_.insert(guids_[handles_.toDense(id)]);
+editor::solo::Status SceneStore::setSolo(bool enabled, std::span<const EntityId> ids) {
+    if (!enabled) {
+        const auto st = solo_.set(false, {});
+        if (st == editor::solo::Status::Ok) {
+            fullGpuUploadPending_ = true;
+            ++visibilityRevision_;
+        }
+        return st;
     }
-    isolated_ = !isolatedEntityGuids_.empty();
-    fullGpuUploadPending_ = true;
-    ++visibilityRevision_;
-    return isolated_;
+    std::vector<Guid128> guids;
+    guids.reserve(ids.size());
+    for (EntityId id : ids) {
+        if (id.isValid() && isAlive(id)) guids.push_back(guids_[handles_.toDense(id)]);
+    }
+    const auto st = solo_.set(true, guids);
+    if (st == editor::solo::Status::Ok) {
+        fullGpuUploadPending_ = true;
+        ++visibilityRevision_;
+    }
+    return st;
 }
 
-void SceneStore::clearIsolate() {
-    if (!isolated_ && isolatedEntityGuids_.empty()) return;
-    isolated_ = false;
-    isolatedEntityGuids_.clear();
-    fullGpuUploadPending_ = true;
-    ++visibilityRevision_;
-}
-
-bool SceneStore::toggleIsolateSelected() {
-    if (isolated_) {
+bool SceneStore::setIsolated(std::span<const EntityId> ids) {
+    std::vector<Guid128> guids;
+    guids.reserve(ids.size());
+    for (EntityId id : ids) {
+        if (id.isValid() && isAlive(id)) guids.push_back(guids_[handles_.toDense(id)]);
+    }
+    if (guids.empty()) {
         clearIsolate();
         return false;
     }
-    const auto sel = selectedRoots();
+    (void)setSolo(true, ids);
+    return solo_.active();
+}
+
+void SceneStore::clearIsolate() {
+    (void)setSolo(false, {});
+}
+
+bool SceneStore::toggleIsolateSelected() {
+    if (solo_.active()) {
+        clearIsolate();
+        return false;
+    }
+    const auto sel = selectedEntities();
     if (sel.empty()) return false;
-    return setIsolated(sel);
+    return setSolo(true, sel) != editor::solo::Status::EmptySelection && solo_.active();
 }
 
 u32 SceneStore::findMaterialByGuid(Guid128 guid) const {
@@ -2700,26 +2720,11 @@ void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
     // constrained owner's evaluated affine pose into its authored local frame
     // (direct destruction outside history replay; callers that already froze via
     // freezeTargetsForRemovedEntities pass freezeTargetOwner=false, C-66).
-    if (freezeTargetOwner && !historyReplay_ && (flags_[slot] & kEntityEnabled) != 0) {
-        if (auto tit = targetParams_.find(id.raw); tit != targetParams_.end() && tit->second.targetGuid.isValid()) {
-            const EntityId ownerId = findByGuid(tit->second.targetGuid);
-            if (ownerId.isValid() && ownerId != id && !isAncestorOf(ownerId, id)) {
-                const u32 ownerSlot = handles_.toDense(ownerId);
-                if (ownerSlot != kInvalidU32) {
-                    const u32 pSlot = parentSlots_[ownerSlot];
-                    const bool parentInherits = (pSlot != kInvalidU32 && kinds_[pSlot] != EntityKind::Cloner);
-                    const Mat4d ownerW = computeLiveWorldTransform(ownerSlot);
-                    const Mat4d frozenLocal = parentInherits
-                        ? Mat4d::mulAffine(Mat4d::inverseAffine(computeLiveWorldTransform(pSlot)), ownerW)
-                        : ownerW;
-                    localTransforms_[ownerSlot] = frozenLocal;
-                    if (!dirtyTransform_[ownerSlot]) {
-                        dirtyTransform_[ownerSlot] = 1;
-                        dirtyTransformList_.push_back(ownerSlot);
-                    }
-                    markDirtySlot(ownerSlot);
-                }
-            }
+    if (freezeTargetOwner && !historyReplay_ && !targetParams_.empty()) {
+        TransformDeltaEntry freezeDelta{};
+        const EntityId one[1] = {id};
+        if (freezeTargetsForRemovedEntities(one, freezeDelta)) {
+            for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
         }
     }
 
@@ -2775,19 +2780,10 @@ void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
     }
     if (primarySelected_ == id) primarySelected_ = EntityId::invalid();
     if (hovered_ == id) hovered_ = EntityId::invalid();
-    // Retain deleted entity's GUID in isolatedEntityGuids_ while other soloed entities
+    // Retain deleted entity's GUID in SoloState while other soloed entities
     // remain alive so Undo restores its visibility in Solo mode (C-26). Exit Solo only
     // when zero isolated entities remain live.
-    if (isolated_) {
-        bool anyLiveIsolated = false;
-        for (const Guid128& ig : isolatedEntityGuids_) {
-            if (guidMap_.contains(ig)) { anyLiveIsolated = true; break; }
-        }
-        if (!anyLiveIsolated) {
-            isolated_ = false;
-            isolatedEntityGuids_.clear();
-        }
-    }
+    solo_.prune([&](Guid128 ig) { return guidMap_.contains(ig); });
 
     const u32 last = static_cast<u32>(entityIds_.size()) - 1u;
     // Detach any children referencing slot (reparent to root preserving live world transform!)
@@ -2901,27 +2897,9 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
 
     // Preserve Target-freeze contract for any surviving owner constrained by a deleted enabled Target
     if (!historyReplay_ && !targetParams_.empty()) {
-        for (u32 slot = 0u; slot < n; ++slot) {
-            if (!doomed[slot] || (flags_[slot] & kEntityEnabled) == 0u) continue;
-            const EntityId id = entityIds_[slot];
-            auto tit = targetParams_.find(id.raw);
-            if (tit == targetParams_.end() || !tit->second.targetGuid.isValid()) continue;
-            const EntityId ownerId = findByGuid(tit->second.targetGuid);
-            if (!ownerId.isValid() || ownerId == id || isAncestorOf(ownerId, id)) continue;
-            const u32 ownerSlot = handles_.toDense(ownerId);
-            if (ownerSlot < n && !doomed[ownerSlot]) {
-                const u32 pSlot = parentSlots_[ownerSlot];
-                const bool parentInherits = (pSlot < n && !doomed[pSlot] && kinds_[pSlot] != EntityKind::Cloner);
-                const Mat4d frozenLocal = parentInherits
-                    ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].metres()), worldTransforms_[ownerSlot].metres())
-                    : worldTransforms_[ownerSlot].metres();
-                localTransforms_[ownerSlot] = frozenLocal;
-                if (!dirtyTransform_[ownerSlot]) {
-                    dirtyTransform_[ownerSlot] = 1u;
-                    dirtyTransformList_.push_back(ownerSlot);
-                }
-                markDirtySlot(ownerSlot);
-            }
+        TransformDeltaEntry freezeDelta{};
+        if (freezeDeletedTargets(ids, doomed, freezeDelta)) {
+            for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
         }
     }
 
@@ -3020,8 +2998,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         hovered_         = EntityId::invalid();
         activeSymOcc_    = {};
         lastEvaluatedOccurrences_.clear();
-        isolated_        = false;
-        isolatedEntityGuids_.clear();
+        solo_.clear();
         dirtyTransformList_.clear();
         dirtyGpuList_.clear();
         depthOrder_.clear();
@@ -3140,16 +3117,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         }
         handles_.free(id);
     }
-    if (isolated_) {
-        bool anyLiveIsolated = false;
-        for (const Guid128& ig : isolatedEntityGuids_) {
-            if (guidMap_.contains(ig)) { anyLiveIsolated = true; break; }
-        }
-        if (!anyLiveIsolated) {
-            isolated_ = false;
-            isolatedEntityGuids_.clear();
-        }
-    }
+    solo_.prune([&](Guid128 ig) { return guidMap_.contains(ig); });
 
     std::vector<u32> oldToNew(n, kInvalidU32);
     u32 write = 0u;

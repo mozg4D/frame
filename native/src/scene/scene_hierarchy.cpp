@@ -1,6 +1,7 @@
 #include "scene_store_internal.hpp"
 #include "core/expansion_budget.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/delete_edit.hpp"
 #include "editor/rescale.hpp"
 #include "editor/ungroup.hpp"
 
@@ -1872,60 +1873,48 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     if (ids.empty() || n == 0u) return false;
     ScopedHistoryReplay pendingHistory(historyReplay_);
 
-    std::vector<EntityId> toDelete;
-    toDelete.reserve(ids.size());
-    std::vector<u8> seenSlot(n, 0u);
-    bool anyHierarchy = false;
+    std::vector<editor::del::DeleteNode> planNodes(n);
+    for (u32 i = 0; i < n; ++i) {
+        planNodes[i] = {parentSlots_[i], siblingOrders_[i]};
+    }
+    std::vector<u32> reqSlots;
+    reqSlots.reserve(ids.size());
+    for (EntityId id : ids) {
+        const u32 slot = handles_.toDense(id);
+        if (slot < n) reqSlots.push_back(slot);
+    }
+    if (reqSlots.empty()) return false;
 
-    if (deleteSubtrees) {
-        ensureChildIndex();
-        // Iterative post-order (children before parents) so Undo restores parents before children (C-116 / C55-05)
-        struct PostFrame { u32 slot; bool expanded; };
-        std::vector<PostFrame> stack;
-        stack.reserve(ids.size());
-        for (size_t ii = ids.size(); ii-- > 0;) {
-            const u32 slot = handles_.toDense(ids[ii]);
-            if (slot < n) stack.push_back({slot, false});
-        }
-        while (!stack.empty()) {
-            const auto [slot, expanded] = stack.back();
-            stack.pop_back();
-            if (expanded) {
-                toDelete.push_back(entityIds_[slot]);
-                continue;
+    std::vector<u32> selSlots;
+    selSlots.reserve(selectionOrder().size());
+    for (EntityId sid : selectionOrder()) {
+        const u32 slot = handles_.toDense(sid);
+        if (slot < n && (flags_[slot] & kEntitySelected) != 0u) selSlots.push_back(slot);
+    }
+    const EntityId curPrimary = selectedEntity();
+    const u32 primarySlot = (curPrimary.isValid() && isAlive(curPrimary)) ? handles_.toDense(curPrimary) : kInvalidU32;
+
+    std::vector<u32> soloLiveSlots;
+    if (solo_.active()) {
+        soloLiveSlots.reserve(solo_.rootCount());
+        for (const Guid128& g : solo_.roots()) {
+            const EntityId eid = findByGuid(g);
+            if (eid.isValid()) {
+                const u32 s = handles_.toDense(eid);
+                if (s < n) soloLiveSlots.push_back(s);
             }
-            if (slot >= n || seenSlot[slot]) continue;
-            seenSlot[slot] = 1u;
-            stack.push_back({slot, true});
-            const auto kids = childSlotsOf(slot);
-            for (size_t ki = kids.size(); ki-- > 0;) {
-                if (!seenSlot[kids[ki]]) stack.push_back({kids[ki], false});
-            }
-        }
-    } else {
-        for (EntityId id : ids) {
-            const u32 slot = handles_.toDense(id);
-            if (slot < n && !seenSlot[slot]) {
-                seenSlot[slot] = 1u;
-                toDelete.push_back(id);
-                if (parentSlots_[slot] < n) anyHierarchy = true;
-            }
-        }
-        // Sort deeper nodes first so parent-child restore order is clean (even if depths_ not yet evaluated)
-        if (anyHierarchy && toDelete.size() > 1u) {
-            auto nodeDepth = [&](EntityId eid) -> u32 {
-                u32 d = 0u;
-                u32 cur = parentSlots_[handles_.toDense(eid)];
-                while (cur < n && d < n) { ++d; cur = parentSlots_[cur]; }
-                return d;
-            };
-            std::sort(toDelete.begin(), toDelete.end(), [&](EntityId a, EntityId b) {
-                return nodeDepth(a) > nodeDepth(b);
-            });
         }
     }
 
-    if (toDelete.empty()) return false;
+    editor::del::DeletePlan plan;
+    const auto planStatus = editor::del::planDelete(
+        planNodes, reqSlots, selSlots, primarySlot, soloLiveSlots, {deleteSubtrees, solo_.active()}, plan);
+    if (planStatus != editor::del::Status::Ok || plan.deleteOrder.empty()) return false;
+
+    std::vector<EntityId> toDelete;
+    toDelete.reserve(plan.deleteOrder.size());
+    for (u32 s : plan.deleteOrder) toDelete.push_back(entityIds_[s]);
+    const std::vector<u8>& seenSlot = plan.removedMask;
 
     // Build child CSR index ONCE before mutating structure so every entity's children are O(deg)
     ensureChildIndex();
@@ -1953,11 +1942,15 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         else                              ++fullCount;
     }
 
+    const u64 selectionOpBytes = plan.selectionChanged
+        ? (static_cast<u64>(plan.beforeSelection.size() + plan.afterSelection.size()) * sizeof(Guid128) + sizeof(HistoryOp))
+        : 0ull;
     // Fast path ONLY when even compact history payload would exceed the 256 MiB history RAM cap:
     // plain 500k meshes pack into ~72 MiB (well within 256 MiB) so Ctrl+Z restores them cleanly!
     const u64 minEntryBytes = compactCount * sizeof(CompactMeshDeleteRecord) +
                               fullCount * sizeof(HistoryOp) +
-                              (compactCount > 0u ? sizeof(HistoryOp) : 0ull);
+                              (compactCount > 0u ? sizeof(HistoryOp) : 0ull) +
+                              selectionOpBytes;
     if (history_.recording() && minEntryBytes > history_.limit - std::min(history_.limit, historyBytes())) {
         history_.failed = true;
         return false;
@@ -1968,10 +1961,21 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         const auto slot = handles_.toDense(findByGuid(owner));
         return slot < seenSlot.size() && seenSlot[slot];
     };
+
+    // Resolve surviving selection handles BEFORE destroyEntitiesBatch compacts dense slots.
+    std::vector<EntityId> afterSelIds;
+    EntityId afterPrimaryId = EntityId::invalid();
+    if (plan.selectionChanged) {
+        afterSelIds.reserve(plan.afterSelection.size());
+        for (u32 s : plan.afterSelection) afterSelIds.push_back(entityIds_[s]);
+        if (plan.afterPrimary != kInvalidU32) afterPrimaryId = entityIds_[plan.afterPrimary];
+    }
+
     if (minEntryBytes > kMaxHistoryBytes) {
         if (animation_.hasTracks()) HistoryMotionOp{}.withdraw(*this, removing);
         for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
         destroyEntitiesBatch(toDelete);
+        if (plan.selectionChanged) setSelectionWithPrimary(afterSelIds, afterPrimaryId);
         clearHistory();
         return true;
     }
@@ -1984,39 +1988,18 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     // object selection are restored. Keep it in the same bounded entry.
     if (selection && selection->sceneUndoFn) hist.ops.push_back(std::move(*selection));
 
-    // Record pre-delete selection BEFORE delete ops so Undo restores deleted objects SELECTED
-    // (guaranteeing an immediate repeated Delete works per AGENTS.md:24!).
-    std::vector<Guid128> beforeSelGuids;
-    if (selectedCount_ > 0 && selectedCount_ <= 4096u) {
-        for (EntityId sid : selectedEntities()) {
-            if (isAlive(sid)) beforeSelGuids.push_back(guids_[handles_.toDense(sid)]);
-        }
-        if (!beforeSelGuids.empty()) {
-            std::vector<Guid128> afterSelGuids;
-            for (const Guid128& g : beforeSelGuids) {
-                const EntityId eid = findByGuid(g);
-                if (eid.isValid() && !seenSlot[handles_.toDense(eid)]) afterSelGuids.push_back(g);
-            }
-            HistoryCustomOp selOp{};
-            selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
-            selOp.sceneUndoFn = [beforeSelGuids](SceneStore& self) {
-                std::vector<EntityId> ids;
-                for (const Guid128& g : beforeSelGuids) {
-                    const EntityId eid = self.findByGuid(g);
-                    if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
-                }
-                self.setSelection(ids);
-            };
-            selOp.sceneRedoFn = [afterSelGuids](SceneStore& self) {
-                std::vector<EntityId> ids;
-                for (const Guid128& g : afterSelGuids) {
-                    const EntityId eid = self.findByGuid(g);
-                    if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
-                }
-                self.setSelection(ids);
-            };
-            hist.ops.push_back(std::move(selOp));
-        }
+    // Record pre/post selection as a typed HistorySelectionOp (no 4096 cap) BEFORE delete ops
+    // so Undo restores deleted entities before restoring before-selection & primary focus, and
+    // Redo switches to surviving after-selection & recovered primary before deleting entities.
+    if (plan.selectionChanged) {
+        HistorySelectionOp selOp{};
+        selOp.before.ordered.reserve(plan.beforeSelection.size());
+        for (u32 s : plan.beforeSelection) selOp.before.ordered.push_back(guids_[s]);
+        if (plan.beforePrimary != kInvalidU32) selOp.before.primary = guids_[plan.beforePrimary];
+        selOp.after.ordered.reserve(plan.afterSelection.size());
+        for (u32 s : plan.afterSelection) selOp.after.ordered.push_back(guids_[s]);
+        if (plan.afterPrimary != kInvalidU32) selOp.after.primary = guids_[plan.afterPrimary];
+        hist.ops.push_back(std::move(selOp));
     }
 
     // Record before the delete so Undo restores the Target first.
@@ -2112,6 +2095,7 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     }
 
     destroyEntitiesBatch(toDelete);
+    if (plan.selectionChanged) setSelectionWithPrimary(afterSelIds, afterPrimaryId);
 
     // Prune any material in candidatePruneMats that is no longer referenced by any surviving entity
     bool anyCandidatePrune = false;

@@ -1809,10 +1809,22 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"ids", ArgType::EntityList, true}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const auto& targets = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            if (targets.empty()) return {false, "No entities to delete"};
-            for (EntityId id : targets) if (!scene.isAlive(id)) return {false, "Entity not alive"};
-            if (!scene.deleteEntitiesWithUndo(targets, true)) return {false, "Could not delete the selected entities"};
-            return {true, "Deleted " + std::to_string(targets.size()) + " entity(s)"};
+            if (targets.empty()) return CommandResult::fields({{"deleted", reply::array()}});
+            std::vector<std::string> deletedHex;
+            deletedHex.reserve(targets.size());
+            std::unordered_set<u64> seen;
+            for (EntityId id : targets) {
+                if (!scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+                if (seen.insert(id.raw).second) {
+                    deletedHex.push_back(scene.guids()[scene.toDense(id)].toHex());
+                }
+            }
+            if (!scene.deleteEntitiesWithUndo(targets, true)) {
+                return {false, "Could not delete the selected entities"};
+            }
+            auto deletedArr = reply::array(deletedHex.size());
+            for (const auto& hex : deletedHex) reply::item(deletedArr, hex);
+            return CommandResult::fields({{"deleted", std::move(deletedArr)}});
         });
 
     bus.registerCommand(
@@ -2330,7 +2342,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             field(out, "materialCount", mats.size());
             field(out, "isolated", scene.isIsolated());
             field(out, "shadingMode", static_cast<u32>(scene.savedShadingMode()));
-            auto& view = field(out, "view", reply::object(7));
+            auto& view = field(out, "view", reply::object(8));
             field(view, "index", activeViewIdx);
             field(view, "single", scene.savedSingleView());
             field(view, "shading", canonicalShadingName(scene.savedViewShading(activeViewIdx)));
@@ -2339,6 +2351,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             field(view, "camera", reply::list(camArr));
             field(view, "mode", liveMode);
             field(view, "navigationOwnedByAnimation", scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera()));
+            field(view, "solo", scene.isIsolated());
             field(out, "materials", reply::array());
             auto& lights = field(out, "lights", reply::array());
             auto& lighting = field(out, "lighting", reply::object(3));

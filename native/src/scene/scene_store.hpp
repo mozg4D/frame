@@ -9,6 +9,7 @@
 #include "editor/parent_edit.hpp"
 #include "editor/property_edit.hpp"
 #include "editor/transform_edit.hpp"
+#include "editor/solo_edit.hpp"
 #include "scene/cloner.hpp"
 #include "scene/lighting.hpp"
 #include "scene/scene_frame.hpp"
@@ -1289,14 +1290,16 @@ public:
     void           restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord> records);
 
     // Isolate Mode (Solo view: temporarily hides non-isolated entities without mutating kEntityVisible or Undo!)
-    bool isIsolated() const { return isolated_; }
+    bool isIsolated() const { return solo_.active(); }
+    const editor::solo::SoloState& soloState() const noexcept { return solo_; }
     bool isEntityIsolated(EntityId id) const {
-        return isolated_ && isAlive(id) && isolatedEntityGuids_.contains(guids_[handles_.toDense(id)]);
+        return solo_.active() && isAlive(id) && solo_.isSlotInSolo(handles_.toDense(id), parentSlots_, guids_);
     }
     bool isSlotVisibleEffective(u32 denseSlot) const;
     bool isSlotEnabledEffective(u32 denseSlot) const;
     bool isCameraNavigationOwnedByAnimation(EntityId camId) const;
     static Mat4d initialCubicProjectionForWorld(const Mat4d& world);
+    editor::solo::Status setSolo(bool enabled, std::span<const EntityId> ids);
     bool toggleIsolateSelected();
     bool setIsolated(std::span<const EntityId> ids);
     void clearIsolate();
@@ -1860,8 +1863,7 @@ private:
     bool                             hasCustomSiblingOrder_ = false;
 
     // Non-destructive Isolate Mode (never mutates kEntityVisible or Undo history!)
-    bool                                        isolated_ = false;
-    std::unordered_set<Guid128, Guid128Hash>    isolatedEntityGuids_;
+    editor::solo::SoloState                     solo_;
 
     u64 structureRevision_   = 1;
     u64 transformRevision_   = 1;

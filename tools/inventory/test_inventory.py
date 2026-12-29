@@ -9,7 +9,7 @@ from unittest.mock import patch
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
 from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
-                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
+                   require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
 from report import census, lexical_rows, review_recoveries
@@ -872,6 +872,26 @@ class InventoryTests(unittest.TestCase):
             require_author_links(pc, web, {'frame_ai_collaboration.cpp'}, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):
             require_author_links(pc, web, objects, set(abis[:2]), abis, set(abis))
+
+    def test_u4h_solo_and_delete_link_proofs(self):
+        solo_pc = {'frame::editor::solo::SoloState::set', 'frame::editor::solo::projectSoloVisibility'}
+        solo_objs = {'solo_edit.cpp', 'scene_store.cpp', 'scene_instances.cpp', 'frame_ai_views.cpp'}
+        solo_abis = ['frame_wasm_solo_v1', 'frame_wasm_solo_visibility_v1']
+        proof = require_solo_links(solo_pc, solo_pc, solo_objs, set(solo_abis), solo_abis, set(solo_abis))
+        self.assertEqual(proof['wasmExports'], solo_abis)
+        with self.assertRaises(ValueError):
+            require_solo_links(solo_pc, solo_pc, solo_objs, set(solo_abis), solo_abis + ['frame_wasm_visibility_v1'], set(solo_abis))
+        with self.assertRaises(ValueError):
+            require_solo_links(set(), solo_pc, solo_objs, set(solo_abis), solo_abis, set(solo_abis))
+        del_pc = {'frame::editor::del::planDelete'}
+        del_objs = {'delete_edit.cpp', 'scene_hierarchy.cpp', 'frame_ai_tools.cpp'}
+        del_abis = ['frame_wasm_plan_delete_v1']
+        dproof = require_delete_links(del_pc, del_pc, del_objs, set(del_abis), del_abis, set(del_abis))
+        self.assertEqual(dproof['wasmExport'], 'frame_wasm_plan_delete_v1')
+        with self.assertRaises(ValueError):
+            require_delete_links(del_pc, del_pc, {'scene_hierarchy.cpp'}, set(del_abis), del_abis, set(del_abis))
+        with self.assertRaises(ValueError):
+            require_delete_links(del_pc, del_pc, del_objs, set(), [], set())
 
 
 if __name__ == '__main__':

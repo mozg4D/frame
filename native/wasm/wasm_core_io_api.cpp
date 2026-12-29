@@ -6,6 +6,8 @@
 #include "editor/parent_edit.hpp"
 #include "editor/property_edit.hpp"
 #include "editor/transform_edit.hpp"
+#include "editor/solo_edit.hpp"
+#include "editor/delete_edit.hpp"
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
@@ -23,6 +25,7 @@
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -353,6 +356,7 @@ struct ResourceHistory {
     u32 label() const { return atomic ? Atomic : ops.front().storage; }
 };
 editor::HistoryJournal<ResourceHistory> resourceJournal;
+editor::solo::SoloState documentSolo;
 std::vector<double> historyReply;
 
 // The reply is consumed synchronously. The host can retain identifiers only.
@@ -1514,10 +1518,194 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_parts_v1(clearance::PartRow* row
         clearance::groupParts({rows, count});
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_visibility_v1(editor::VisibilityRow* rows, u32 count) {
-    return count && rows && count <= UINT32_MAX / sizeof(*rows) &&
-        !(reinterpret_cast<uintptr_t>(rows) % alignof(u32)) && validInputBytes(rows, count * sizeof(*rows)) &&
-        editor::projectVisibility({rows, count});
+FRAME_WASM_EXPORT uint32_t frame_wasm_solo_v1(u32 action, const uint8_t* data, u32 count) {
+    auto unpackGuids = [&](std::vector<Guid128>& out) -> bool {
+        if (count == 0u) return data == nullptr;
+        if (!data || count > UINT32_MAX / 16u || !validInputBytes(data, static_cast<size_t>(count) * 16u)) {
+            return false;
+        }
+        out.resize(count);
+        for (u32 i = 0; i < count; ++i) {
+            out[i] = Guid128::fromWireBytes(data + static_cast<size_t>(i) * 16u);
+        }
+        return true;
+    };
+    switch (action) {
+    case 0u: // Status
+        return (count == 0u && data == nullptr) ? (documentSolo.active() ? 1u : 0u) : kInvalidU32;
+    case 1u: { // Enable
+        std::vector<Guid128> guids;
+        if (!unpackGuids(guids)) return kInvalidU32;
+        return static_cast<u32>(documentSolo.set(true, guids));
+    }
+    case 2u: // Disable
+        return (count == 0u && data == nullptr) ? static_cast<u32>(documentSolo.set(false, {})) : kInvalidU32;
+    case 3u: { // Toggle
+        std::vector<Guid128> guids;
+        if (!unpackGuids(guids)) return kInvalidU32;
+        return documentSolo.toggle(guids) ? 1u : 0u;
+    }
+    case 4u: { // Prune against live GUIDs (C-26)
+        std::vector<Guid128> live;
+        if (!unpackGuids(live)) return kInvalidU32;
+        auto guidLess = [](const Guid128& a, const Guid128& b) noexcept {
+            return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
+        };
+        std::sort(live.begin(), live.end(), guidLess);
+        const bool exited = documentSolo.prune([&](Guid128 g) {
+            return std::binary_search(live.begin(), live.end(), g, guidLess);
+        });
+        return exited ? 1u : 0u;
+    }
+    case 5u: // Clear
+        return (count == 0u && data == nullptr) ? (documentSolo.clear() ? 1u : 0u) : kInvalidU32;
+    case 6u: // RootCount
+        return (count == 0u && data == nullptr) ? static_cast<u32>(documentSolo.rootCount()) : kInvalidU32;
+    default:
+        return kInvalidU32;
+    }
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_solo_visibility_v1(editor::VisibilityRow* rows, const uint8_t* guids,
+                                                         u32 count, u32 applySolo) {
+    if (!count || !rows || count > UINT32_MAX / sizeof(*rows) ||
+        (reinterpret_cast<uintptr_t>(rows) % alignof(u32)) != 0 ||
+        !validInputBytes(rows, static_cast<size_t>(count) * sizeof(*rows)) || applySolo > 1u) {
+        return 0u;
+    }
+    if (applySolo == 0u) {
+        return editor::projectVisibility({rows, count}) ? 1u : 0u;
+    }
+    if (!documentSolo.active()) {
+        return editor::solo::projectSoloVisibilityBytes(documentSolo, nullptr, {rows, count}) ? 1u : 0u;
+    }
+    if (!guids || count > UINT32_MAX / 16u || !validInputBytes(guids, static_cast<size_t>(count) * 16u)) {
+        return 0u;
+    }
+    const uintptr_t rowBeg = reinterpret_cast<uintptr_t>(rows);
+    const uintptr_t rowEnd = rowBeg + static_cast<size_t>(count) * sizeof(*rows);
+    const uintptr_t guidBeg = reinterpret_cast<uintptr_t>(guids);
+    const uintptr_t guidEnd = guidBeg + static_cast<size_t>(count) * 16u;
+    if (rowBeg < guidEnd && guidBeg < rowEnd) return 0u;
+    return editor::solo::projectSoloVisibilityBytes(documentSolo, guids, {rows, count}) ? 1u : 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plan_delete_v1(const uint8_t* data, u32 bytes) {
+    setLastError("");
+    if (!data || bytes < 24u || !validInputBytes(data, bytes)) {
+        setLastError("Invalid delete plan");
+        return 0u;
+    }
+    auto readU32 = [&](size_t off) -> u32 {
+        u32 v = 0;
+        std::memcpy(&v, data + off, sizeof(u32));
+        return v;
+    };
+    const u32 nodeCount      = readU32(0u);
+    const u32 requestedCount = readU32(4u);
+    const u32 selectionCount = readU32(8u);
+    const u32 primarySlot    = readU32(12u);
+    const u32 flags          = readU32(16u);
+    const u32 soloSlotCount  = readU32(20u);
+    if ((flags & ~7u) != 0u) {
+        setLastError("Invalid delete plan");
+        return 0u;
+    }
+    const bool deleteSubtrees  = (flags & 1u) != 0u;
+    const bool useDocumentSolo = (flags & 2u) != 0u;
+    const bool explicitSolo    = (flags & 4u) != 0u;
+    if (useDocumentSolo && (soloSlotCount != 0u || explicitSolo)) {
+        setLastError("Invalid delete plan");
+        return 0u;
+    }
+    if (!useDocumentSolo && !explicitSolo && soloSlotCount != 0u) {
+        setLastError("Invalid delete plan");
+        return 0u;
+    }
+    const bool soloActive = useDocumentSolo ? documentSolo.active() : explicitSolo;
+    const u64 nodesBytes = static_cast<u64>(nodeCount) * 8ull;
+    const u64 reqBytes   = static_cast<u64>(requestedCount) * 4ull;
+    const u64 selBytes   = static_cast<u64>(selectionCount) * 4ull;
+    const u64 soloBytes  = useDocumentSolo ? (soloActive ? static_cast<u64>(nodeCount) * 16ull : 0ull)
+                                           : static_cast<u64>(soloSlotCount) * 4ull;
+    if (24ull + nodesBytes + reqBytes + selBytes + soloBytes != static_cast<u64>(bytes)) {
+        setLastError("Invalid delete plan");
+        return 0u;
+    }
+
+    size_t cursor = 24u;
+    std::vector<editor::del::DeleteNode> nodes(nodeCount);
+    for (u32 i = 0; i < nodeCount; ++i) {
+        u32 parent = kInvalidU32;
+        i32 order  = 0;
+        std::memcpy(&parent, data + cursor, sizeof(u32));
+        std::memcpy(&order, data + cursor + 4u, sizeof(i32));
+        cursor += 8u;
+        nodes[i] = {parent, order};
+    }
+    std::vector<u32> requested(requestedCount);
+    if (requestedCount) {
+        std::memcpy(requested.data(), data + cursor, static_cast<size_t>(reqBytes));
+        cursor += static_cast<size_t>(reqBytes);
+    }
+    std::vector<u32> selection(selectionCount);
+    if (selectionCount) {
+        std::memcpy(selection.data(), data + cursor, static_cast<size_t>(selBytes));
+        cursor += static_cast<size_t>(selBytes);
+    }
+    std::vector<u32> soloLiveSlots;
+    if (useDocumentSolo) {
+        if (soloActive) {
+            for (u32 i = 0; i < nodeCount; ++i) {
+                const Guid128 g = Guid128::fromWireBytes(data + cursor + static_cast<size_t>(i) * 16u);
+                if (documentSolo.hasRoot(g)) soloLiveSlots.push_back(i);
+            }
+            cursor += static_cast<size_t>(soloBytes);
+        }
+    } else if (soloSlotCount) {
+        soloLiveSlots.resize(soloSlotCount);
+        std::memcpy(soloLiveSlots.data(), data + cursor, static_cast<size_t>(soloBytes));
+        cursor += static_cast<size_t>(soloBytes);
+    }
+
+    editor::del::DeletePlan plan;
+    const auto status = editor::del::planDelete(
+        nodes, requested, selection, primarySlot, soloLiveSlots, {deleteSubtrees, soloActive}, plan);
+    if (status == editor::del::Status::InvalidInput) {
+        setLastError("Invalid delete plan");
+        return 0u;
+    }
+
+    const u64 outWords = 7ull + plan.requestedUnique.size() + plan.deleteOrder.size() +
+                         plan.afterSelection.size() + plan.detachedChildren.size();
+    if (outWords > UINT32_MAX / sizeof(u32)) {
+        setLastError("Delete plan exceeds memory");
+        return 0u;
+    }
+    std::vector<u8> out(static_cast<size_t>(outWords * sizeof(u32)), 0u);
+    auto writeU32 = [&](size_t& off, u32 v) {
+        std::memcpy(out.data() + off, &v, sizeof(u32));
+        off += sizeof(u32);
+    };
+    size_t outOff = 0u;
+    writeU32(outOff, static_cast<u32>(status));
+    writeU32(outOff, (plan.selectionChanged ? 1u : 0u) | (plan.soloExited ? 2u : 0u));
+    writeU32(outOff, plan.afterPrimary);
+    writeU32(outOff, static_cast<u32>(plan.requestedUnique.size()));
+    writeU32(outOff, static_cast<u32>(plan.deleteOrder.size()));
+    writeU32(outOff, static_cast<u32>(plan.afterSelection.size()));
+    writeU32(outOff, static_cast<u32>(plan.detachedChildren.size()));
+    auto appendVec = [&](const std::vector<u32>& v) {
+        if (!v.empty()) {
+            std::memcpy(out.data() + outOff, v.data(), v.size() * sizeof(u32));
+            outOff += v.size() * sizeof(u32);
+        }
+    };
+    appendVec(plan.requestedUnique);
+    appendVec(plan.deleteOrder);
+    appendVec(plan.afterSelection);
+    appendVec(plan.detachedChildren);
+    return storeBytesResult(std::move(out));
 }
 
 // Plan object property mutations (name, visible, enabled, competing Camera Enable),

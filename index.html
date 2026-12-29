@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-76u3MjOWpssIdnalt+35uNBOA+E/AODUEJSW4u80Xns=">
-<meta name="frame-version" content="2026 29 dec 22:00">
+<meta name="frame-wasm" content="sha256-fT5ojXZfYNXRbpcYarkQN4MjuvORoQ6fIpLH5ON9ktY=">
+<meta name="frame-version" content="2026 29 dec 22:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17060,7 +17060,8 @@ function checkpoint(before) {
   }
   if (edits) old.parentEdits = edits;
   if (arguments[1]?.groupEdits) old.groupEdits = arguments[1].groupEdits;
-  if (edits || arguments[1]?.groupEdits || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
+  if (arguments[1]?.preserveSelection) old.preserveSelection = true;
+  if (edits || arguments[1]?.groupEdits || arguments[1]?.preserveSelection || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
     before = FrameHash.snapshot(old);
   undoStack.push(before);
   const batch=window.frameAtomicPending?.();
@@ -17115,11 +17116,29 @@ function restore(value, heldAnimation = null) {
     nodes = restoredNodes;
     FrameAuthorData.setRoot(restoredAuthorData);
     publishAuthorData();
-    selected = selectionWrite?.members ?? new Set(s.selection);
-    focusId = selectionWrite ? selectionWrite.primary : s.focusId;
-    if (selectionWrite) anchorId = focusId;
-    selectedTag = s.selectedTag;
-    selectedTags = new Set(s.selectedTags || []);
+    if (!selectionWrite && s.preserveSelection) {
+      const alive = new Set(restoredNodes.map(n => n.id));
+      selected = new Set([...selected].filter(id => alive.has(id)));
+      focusId = focusId && alive.has(focusId) ? focusId : ([...selected][0] ?? null);
+      anchorId = anchorId && alive.has(anchorId) ? anchorId : focusId;
+      for (const k of [...selectedTags]) {
+        if (!alive.has(k.slice(0, k.lastIndexOf(':')))) selectedTags.delete(k);
+      }
+      if (selectedTag && !alive.has(selectedTag.owner)) {
+        if (selectedTags.size === 1) {
+          const [only] = selectedTags, sep = only.lastIndexOf(':');
+          selectedTag = { owner: only.slice(0, sep), index: +only.slice(sep + 1) };
+        } else selectedTag = null;
+      }
+      if (typeof anchorTag !== 'undefined' && anchorTag && !alive.has(anchorTag.owner)) anchorTag = null;
+    } else {
+      selected = selectionWrite?.members ?? new Set(s.selection);
+      focusId = selectionWrite ? selectionWrite.primary : s.focusId;
+      if (selectionWrite) anchorId = focusId;
+      selectedTag = s.selectedTag;
+      selectedTags = new Set(s.selectedTags || []);
+    }
+    if (typeof framePruneSolo === 'function') framePruneSolo();
     if (parentWrites) window.frameEngine.publishParentWrites(parentWrites);
     if (s.materials)
       setMaterialRows((window.frameFiles?.restoreMaterials(s.materials) || s.materials).map(
@@ -17222,7 +17241,7 @@ async function frameUndoUI(back) {
   const rawOpposite = state.nativeComponents && window.frameEngine?.snapshotComponents ?
     await window.frameEngine.snapshotComponents() : snapshot({captureEmptySpline:!!state.splineComponents}),
     removal = frameTextureRemovalHistory.get(target),
-    needsPatch = !!(state.parentEdits || state.groupEdits || state.preserveCameraFrames?.length || state.timeline?.restoreFrame ||
+    needsPatch = !!(state.parentEdits || state.groupEdits || state.preserveSelection || state.preserveCameraFrames?.length || state.timeline?.restoreFrame ||
       state.timeline?.restoreTotal);
   let opposite = null, reverse = rawOpposite;
   if (needsPatch || removal) {
@@ -17230,6 +17249,7 @@ async function frameUndoUI(back) {
     if (needsPatch) {
       if (state.parentEdits) opposite.parentEdits = state.parentEdits;
       if (state.groupEdits) opposite.groupEdits = state.groupEdits;
+      if (state.preserveSelection) opposite.preserveSelection = true;
       opposite.preserveCameraFrames = state.preserveCameraFrames;
       if (state.timeline?.restoreFrame) opposite.timeline.restoreFrame = true;
       if (state.timeline?.restoreTotal) opposite.timeline.restoreTotal = true;
@@ -17351,9 +17371,10 @@ function framePruneRemovedMaterials(before){
   if(deleted.size||cameras.length)return framePruneTextureCards(before.materials.filter(m=>deleted.has(m.uid)),cameras);
 }
 function remove() {
-  commit(() => {
-      const poseOwner = frameCurves.morphPose?.owner;
-      if (selectedTags.size) {
+  const explicit = arguments[0];
+  const poseOwner = frameCurves.morphPose?.owner;
+  if (explicit === undefined && selectedTags.size) {
+    commit(() => {
         const closingMorph = poseOwner && node(poseOwner)?.tags.some(
           (t, i) => t.kind === 'morph' && selectedTags.has(tagKey(poseOwner, i))
         );
@@ -17365,19 +17386,70 @@ function remove() {
           n.tags = n.tags.filter((t, i) => !selectedTags.has(tagKey(n.id, i)));
         selectedTags.clear();
         selectedTag = null;
-        return;
-      }
-      const ids = new Set(frameReadHierarchy(() => roots(selected).flatMap(id =>
-              [id, ...descendants(id)])));
-      if (poseOwner && ids.has(poseOwner)) {
+      });
+    return { deleted: [] };
+  }
+  const requestedIds = explicit !== undefined ? [...explicit] : [...selected];
+  if (!requestedIds.length) return { deleted: [] };
+  const wasm = globalThis.frameWasm || globalThis.FrameWasmCore;
+  const selectionOrder = nodes.filter(n => selected.has(n.id)).map(n => n.id);
+  const plan = wasm.planDelete(nodes, requestedIds, selectionOrder, focusId, frameLookupNode, {
+    deleteSubtrees: true,
+    useDocumentSolo: true
+  });
+  if (plan.status !== 0 || !plan.deleteOrder.length) return { deleted: [] };
+  const removedIds = new Set(), removedHashes = new Set();
+  for (const s of plan.deleteOrder) {
+    const q = nodes[s];
+    if (q) { removedIds.add(q.id); if (q.nativeHash) removedHashes.add(q.nativeHash); }
+  }
+  const deleted = plan.requestedUnique.map(s => nodes[s]?.nativeHash || nodes[s]?.id).filter(Boolean);
+  if (removedHashes.size) window.frameEngine?.preflightDeleteTargetFreeze?.(removedHashes);
+  const afterSelection = plan.afterSelection.map(s => nodes[s].id);
+  const afterPrimary = plan.afterPrimary !== 0xffffffff ? nodes[plan.afterPrimary].id : null;
+  commit(() => {
+      if (poseOwner && removedIds.has(poseOwner)) {
         FrameMorph.closePose(false);
         frameShowCurves(false);
       }
-      nodes = nodes.filter(n => !ids.has(n.id));
-      frameWithdrawChannels(ids);
-      selected.clear();
-      focusId = null;
-    });
+      nodes = nodes.filter((_, i) => !plan.removedMask[i]);
+      frameWithdrawChannels(removedIds);
+      let prunedTag = false;
+      for (const k of [...selectedTags]) {
+        if (removedIds.has(k.slice(0, k.lastIndexOf(':')))) {
+          selectedTags.delete(k);
+          prunedTag = true;
+        }
+      }
+      if (selectedTag && removedIds.has(selectedTag.owner)) {
+        selectedTag = null;
+        prunedTag = true;
+      }
+      if (prunedTag && !selectedTag && selectedTags.size === 1) {
+        const [only] = selectedTags, sep = only.lastIndexOf(':');
+        selectedTag = { owner: only.slice(0, sep), index: +only.slice(sep + 1) };
+      }
+      if (typeof anchorTag !== 'undefined' && anchorTag && removedIds.has(anchorTag.owner)) anchorTag = null;
+      if (plan.selectionChanged) {
+        selected = new Set(afterSelection);
+        focusId = afterPrimary;
+        anchorId = afterPrimary;
+      } else {
+        if (focusId && removedIds.has(focusId)) focusId = afterPrimary;
+        if (typeof anchorId !== 'undefined' && anchorId && removedIds.has(anchorId)) anchorId = focusId;
+      }
+      if (plan.soloExited) {
+        wasm.solo?.clear?.();
+        if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
+        if (typeof frameSyncSoloUI === 'function') frameSyncSoloUI();
+      } else if (wasm.isReady?.() && wasm.solo?.active?.()) {
+        if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
+      }
+    }, true, { preserveSelection: !plan.selectionChanged });
+  if (plan.selectionChanged && typeof frameSelectEngineObjects === 'function' &&
+      $('frame-engine-canvas')?.dataset?.elementMode === 'object')
+    frameSelectEngineObjects(false);
+  return { deleted };
 }
 function browserChildrenLimited(n, count = null) {
   // Plugin clouds have no authored child rows. Real children are virtualized.
@@ -17647,6 +17719,8 @@ function selectTag(owner,index,event={}){
 }
 function render() {
   framePropertyRefresh=null;
+  if (typeof framePruneSolo === 'function') framePruneSolo();
+  if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
   window.frameEngine?.restorePolygonVersions?.(nodes);
   FramePlugins.dispatch('documentChanged');
   frameReadHierarchy(() => {
@@ -21812,21 +21886,68 @@ if(!framePlayer)$('vp').onauxclick=e=>e.preventDefault();
 for(const [id,key]of [['btnQuant','quantize'],['btnSnap','snap'],['btnPivot','pivot']])$(id).onclick=()=>{const on=!$(id).classList.contains('on');window.frameEngine?.setTransformOptions({[key]:on});};
 $('coordBtn').onclick=()=>window.frameEngine?.setTransformOptions({coordinates:$('coordBtn').classList.contains('on')?'object':'world'});
 $('btnUV').onclick=()=>{const hash=node(selectedTag?.owner||focusId)?.nativeHash;window.frameEngine?.setUVEditing(!$('btnUV').classList.contains('on'),hash).catch(fileOperationError);};
-let frameSoloIds=null;
-function frameSoloContains(n){return !frameSoloIds||!!n&&frameSoloIds.has(n.id);}
-function frameSetSolo(on) {
-  if (on) {
-    if (!selected.size) return false;
-    const mask=frameVisibility(selected);
-    frameSoloIds=new Set(nodes.filter((_,i)=>mask[i]&8).map(n=>n.id));
-  } else frameSoloIds = null;
-  $('btnSolo').classList.toggle('on', !!frameSoloIds);
-  $('btnSolo').ariaPressed = String(!!frameSoloIds);
-  frameSyncEngineVisibility();
-  window.frameEngine?.updateSplineVisibility();
-  return !!frameSoloIds;
+let frameSoloMaskCache = null, frameSoloMaskNodes = null;
+function frameSoloActive() { return !!(globalThis.frameWasm?.isReady?.() && globalThis.frameWasm.solo?.active?.()); }
+function frameInvalidateSoloCache() { frameSoloMaskCache = null; frameSoloMaskNodes = null; }
+function frameSyncSoloUI() {
+  const on = frameSoloActive();
+  $('btnSolo').classList.toggle('on', on);
+  $('btnSolo').ariaPressed = String(on);
 }
-$('btnSolo').onclick=()=>frameSetSolo(!frameSoloIds);
+function frameSoloContains(n) {
+  if (!frameSoloActive()) return true;
+  if (!n) return false;
+  if (!frameSoloMaskCache || frameSoloMaskNodes !== nodes || frameSoloMaskCache.length !== nodes.length) {
+    frameSoloMaskCache = frameVisibility();
+    frameSoloMaskNodes = nodes;
+  }
+  const slot = frameLookupNode(n.id, 'slot');
+  return slot != null && (frameSoloMaskCache[slot] & 8) !== 0;
+}
+function framePruneSolo() {
+  if (!frameSoloActive()) return false;
+  const exited = globalThis.frameWasm.solo.prune(nodes.map(n => n.nativeHash).filter(Boolean));
+  frameInvalidateSoloCache();
+  if (exited) frameSyncSoloUI();
+  return exited;
+}
+function frameSetSolo(on, strict = false) {
+  const solo = globalThis.frameWasm.solo;
+  let st;
+  if (on) {
+    const guids = [...selected].map(id => {
+      const n = node(id);
+      if (!n) return null;
+      n.nativeHash ??= FrameHash.newId();
+      return n.nativeHash;
+    }).filter(Boolean);
+    st = solo.set(true, guids);
+    if (st === 2) {
+      if (strict) throw Object.assign(Error('Select object(s) to solo'), { code: 'INVALID_ARGUMENT' });
+      return solo.active();
+    }
+  } else {
+    st = solo.set(false);
+  }
+  frameInvalidateSoloCache();
+  frameSyncSoloUI();
+  if (st === 0) frameSyncEngineVisibilityFast([], { soloOnly: true });
+  return solo.active();
+}
+$('btnSolo').onclick = () => {
+  const solo = globalThis.frameWasm.solo;
+  const before = solo.active();
+  const guids = before ? [] : [...selected].map(id => {
+    const n = node(id);
+    if (!n) return null;
+    n.nativeHash ??= FrameHash.newId();
+    return n.nativeHash;
+  }).filter(Boolean);
+  const after = solo.toggle(guids);
+  frameInvalidateSoloCache();
+  frameSyncSoloUI();
+  if (after !== before) frameSyncEngineVisibilityFast([], { soloOnly: true });
+};
 $('btnLocal').onclick=()=>window.frameEngine?.autoPivot();
 for (const [id, mode] of Object.entries({
       btnVertexMode: 'vertex', btnEdgeMode: 'edge', btnPolygonMode: 'polygon'
@@ -24121,6 +24242,8 @@ FrameViewWindows.onWindow('frame-engine-objects',
     nodes = next;
     for (const o of e.detail.objects)
       byHash.get(o.hash).parent = byHash.get(o.parent)?.id || null;
+    const soloExited = typeof framePruneSolo === 'function' && framePruneSolo();
+    if (!soloExited && typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
     const requested = e.detail.selection.map(h => byHash.get(h)).filter(Boolean);
     const ordered = requested.length > 1 ? globalThis.frameWasm.orderSelection(nodes, requested, frameLookupNode).objects : requested;
     selected = new Set(ordered.map(n => n.id));
@@ -24130,6 +24253,7 @@ FrameViewWindows.onWindow('frame-engine-objects',
     frameBrowserReveal(focusId);
     renderAttributes();
     syncHUD();
+    if (soloExited) frameSyncEngineVisibilityFast([], { soloOnly: true });
     const changed=e.detail.changed?.map(h=>byHash.get(h)||old.get(h));
     const local=changed?.every(n=>n&&FrameSpline.solids.has(n.type)&&n.engineIndex!=null)&&
       window.frameEngine?.shapeEditOptions(changed,true);
@@ -24156,7 +24280,10 @@ FrameViewWindows.onWindow('frame-engine-parents',
       }
     }
     if (changed) {
+      if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
       renderTree();
+      if (typeof frameSoloActive === 'function' && frameSoloActive())
+        frameSyncEngineVisibilityFast([], { soloOnly: true });
       window.FrameSpline?.request();
     }
   }
@@ -24251,18 +24378,21 @@ function frameSelectEngineObjects(flash=true,restoring=false){return frameReadHi
     }
   );
 });}
-function frameVisibility(solo){
-  return globalThis.frameWasm.visibility(nodes,frameLookupNode,n=>{
-    const active=n.enabled||FramePlugins.owner(n)?.viewport?.enabledAffectsVisibility===false;
-    const pass=!active&&(window.FrameSpline?.generators.has(n.type)||n.type==='cloner'||n.type==='symmetry');
-    return (n.visible?1:0)|(active?2:0)|(pass?4:0)|(!solo||solo.has(n.id)?8:0);
-  });
+function frameVisibility() {
+  const flags = globalThis.frameWasm.visibility(nodes, frameLookupNode, n => {
+    const active = n.enabled || FramePlugins.owner(n)?.viewport?.enabledAffectsVisibility === false;
+    const pass = !active && (window.FrameSpline?.generators.has(n.type) || n.type === 'cloner' || n.type === 'symmetry');
+    return (n.visible ? 1 : 0) | (active ? 2 : 0) | (pass ? 4 : 0) | 8;
+  }, true);
+  frameSoloMaskCache = flags;
+  frameSoloMaskNodes = nodes;
+  return flags;
 }
 function frameComputeEffectiveVisibility() {
-  const flags=frameVisibility(frameSoloIds);
-  return n=>(flags[frameLookupNode(n.id,'slot')]&24)===24;
+  const flags = frameVisibility();
+  return n => (flags[frameLookupNode(n.id, 'slot')] & 24) === 24;
 }
-function frameSyncEngineVisibilityFast(toggledNodes = []) {
+function frameSyncEngineVisibilityFast(toggledNodes = [], opts = {}) {
   if (window.frameEngine?.restoringSplines) return;
   if (!window.frameEngine?.syncVisibilityFast) {
     frameSyncEngineVisibility();
@@ -24270,6 +24400,29 @@ function frameSyncEngineVisibilityFast(toggledNodes = []) {
     return;
   }
   const visible = frameComputeEffectiveVisibility();
+  if (opts.soloOnly) {
+    let pluginSync = false, hasLight = false;
+    const entries = [];
+    for (const n of nodes) {
+      if (n.type === 'infinite' || n.type === 'render' || n.type === 'target') hasLight = true;
+      if (FramePlugins.owner(n)) pluginSync = true;
+      if (!n.nativeHash) continue;
+      entries.push({
+        hash: n.nativeHash,
+        index: n.engineIndex,
+        flags: (n.visible ? 1 : 0) | (n.enabled ? 2 : 0) | (n.folded ? 4 : 0),
+        effectiveVisible: visible(n)
+      });
+    }
+    window.frameEngine.syncVisibilityFast(entries, {
+      soloOnly: true,
+      needsReplicas: false,
+      replicaOwners: null,
+      pluginSync,
+      hasLight
+    });
+    return;
+  }
   const subtreeIds = new Set(), strictAncestors = new Set(), deepAncestors = new Set();
   for (const t of toggledNodes) {
     if (!t) continue;
@@ -40494,25 +40647,213 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return out;
       }finally{if(h)ex.frame_wasm_bytes_free(h);ex.frame_wasm_free(ptr);}
     },
-    visibility(list,lookup,flags){
-      const count=list.length,bytes=count*12;
-      if(!count)return new Uint8Array();
-      requireReady();
-      if(bytes>0xffffffff)throw RangeError('Visibility exceeds WASM memory');
-      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
-      if(!ptr)throw Error('Frame WASM OOM');
-      try{
-        const data=new Uint32Array(mem.buffer,ptr,count*3);
-        for(let i=0,j=0;i<count;i++,j+=3){
-          const n=list[i],parent=lookup(n.parent,'slot');
-          data[j]=parent??0xffffffff;
-          data[j+1]=n.parent&&parent==null?0:flags(n);
+    solo: {
+      active() { requireReady(); return ex.frame_wasm_solo_v1(0, 0, 0) === 1; },
+      rootCount() { requireReady(); return ex.frame_wasm_solo_v1(6, 0, 0) >>> 0; },
+      clear() { requireReady(); return ex.frame_wasm_solo_v1(5, 0, 0) === 1; },
+      set(enabled, guids = []) {
+        requireReady();
+        if (!enabled) return ex.frame_wasm_solo_v1(2, 0, 0) >>> 0;
+        const valid = [];
+        for (const g of guids) if (typeof g === 'string' && /^[a-f0-9]{32}$/i.test(g)) valid.push(g);
+        if (!valid.length) return ex.frame_wasm_solo_v1(1, 0, 0) >>> 0;
+        const bytes = valid.length * 16;
+        if (bytes > 0xffffffff) throw RangeError('Solo selection exceeds WASM memory');
+        const ptr = ex.frame_wasm_alloc(bytes) >>> 0;
+        if (!ptr) throw Error('Frame WASM OOM');
+        try {
+          const dst = new Uint8Array(mem.buffer, ptr, bytes);
+          for (let i = 0; i < valid.length; i++) {
+            const hex = valid[i], off = i * 16;
+            for (let k = 0; k < 16; k++) dst[off + k] = parseInt(hex.slice(k * 2, k * 2 + 2), 16);
+          }
+          const st = ex.frame_wasm_solo_v1(1, ptr, valid.length) >>> 0;
+          if (st === 0xffffffff) throw Error('Invalid Solo request');
+          return st;
+        } finally { ex.frame_wasm_free(ptr); }
+      },
+      toggle(guids = []) {
+        requireReady();
+        const valid = [];
+        for (const g of guids) if (typeof g === 'string' && /^[a-f0-9]{32}$/i.test(g)) valid.push(g);
+        if (!valid.length) {
+          const r = ex.frame_wasm_solo_v1(3, 0, 0) >>> 0;
+          if (r === 0xffffffff) throw Error('Invalid Solo toggle');
+          return r === 1;
         }
-        if(!ex.frame_wasm_visibility_v1(ptr,count))throw Error('Invalid visibility hierarchy');
-        const out=new Uint8Array(count);
-        for(let i=0;i<count;i++)out[i]=data[i*3+1]&26;
+        const bytes = valid.length * 16;
+        if (bytes > 0xffffffff) throw RangeError('Solo selection exceeds WASM memory');
+        const ptr = ex.frame_wasm_alloc(bytes) >>> 0;
+        if (!ptr) throw Error('Frame WASM OOM');
+        try {
+          const dst = new Uint8Array(mem.buffer, ptr, bytes);
+          for (let i = 0; i < valid.length; i++) {
+            const hex = valid[i], off = i * 16;
+            for (let k = 0; k < 16; k++) dst[off + k] = parseInt(hex.slice(k * 2, k * 2 + 2), 16);
+          }
+          const r = ex.frame_wasm_solo_v1(3, ptr, valid.length) >>> 0;
+          if (r === 0xffffffff) throw Error('Invalid Solo toggle');
+          return r === 1;
+        } finally { ex.frame_wasm_free(ptr); }
+      },
+      prune(liveGuids = []) {
+        requireReady();
+        const valid = [];
+        for (const g of liveGuids) if (typeof g === 'string' && /^[a-f0-9]{32}$/i.test(g)) valid.push(g);
+        if (!valid.length) return ex.frame_wasm_solo_v1(4, 0, 0) === 1;
+        const bytes = valid.length * 16;
+        if (bytes > 0xffffffff) throw RangeError('Solo prune exceeds WASM memory');
+        const ptr = ex.frame_wasm_alloc(bytes) >>> 0;
+        if (!ptr) throw Error('Frame WASM OOM');
+        try {
+          const dst = new Uint8Array(mem.buffer, ptr, bytes);
+          for (let i = 0; i < valid.length; i++) {
+            const hex = valid[i], off = i * 16;
+            for (let k = 0; k < 16; k++) dst[off + k] = parseInt(hex.slice(k * 2, k * 2 + 2), 16);
+          }
+          const r = ex.frame_wasm_solo_v1(4, ptr, valid.length) >>> 0;
+          if (r === 0xffffffff) throw Error('Invalid Solo prune');
+          return r === 1;
+        } finally { ex.frame_wasm_free(ptr); }
+      }
+    },
+    visibility(list, lookup, flags, useSolo = false) {
+      const count = list.length, rowBytes = count * 12;
+      if (!count) return new Uint8Array();
+      requireReady();
+      const needGuids = !!useSolo && ex.frame_wasm_solo_v1(0, 0, 0) === 1;
+      const guidBytes = needGuids ? count * 16 : 0;
+      const totalBytes = rowBytes + guidBytes;
+      if (totalBytes > 0xffffffff) throw RangeError('Visibility exceeds WASM memory');
+      const ptr = ex.frame_wasm_alloc(totalBytes) >>> 0;
+      if (!ptr) throw Error('Frame WASM OOM');
+      try {
+        const data = new Uint32Array(mem.buffer, ptr, count * 3);
+        const guidPtr = needGuids ? (ptr + rowBytes) >>> 0 : 0;
+        const guidDst = needGuids ? new Uint8Array(mem.buffer, guidPtr, guidBytes) : null;
+        if (guidDst) guidDst.fill(0);
+        for (let i = 0, j = 0; i < count; i++, j += 3) {
+          const n = list[i], parent = lookup(n.parent, 'slot');
+          data[j] = parent ?? 0xffffffff;
+          data[j + 1] = n.parent && parent == null ? 0 : flags(n);
+          if (guidDst) {
+            const hex = n.nativeHash;
+            if (typeof hex === 'string' && /^[a-f0-9]{32}$/i.test(hex)) {
+              const off = i * 16;
+              for (let k = 0; k < 16; k++) guidDst[off + k] = parseInt(hex.slice(k * 2, k * 2 + 2), 16);
+            }
+          }
+        }
+        if (!ex.frame_wasm_solo_visibility_v1(ptr, guidPtr, count, useSolo ? 1 : 0))
+          throw Error('Invalid visibility hierarchy');
+        const result = new Uint32Array(mem.buffer, ptr, count * 3);
+        const out = new Uint8Array(count);
+        for (let i = 0; i < count; i++) out[i] = result[i * 3 + 1] & 26;
         return out;
-      }finally{ex.frame_wasm_free(ptr);}
+      } finally { ex.frame_wasm_free(ptr); }
+    },
+    planDelete(list, requestedIds, selectionIds = [], primaryId = null, lookup, opts = {}) {
+      requireReady();
+      const n = list.length;
+      const reqSlots = [];
+      for (const id of requestedIds || []) {
+        const s = lookup(id, 'slot');
+        if (s == null || s < 0 || s >= n) throw Error('Unknown delete target');
+        reqSlots.push(s);
+      }
+      const selSlots = [];
+      for (const id of selectionIds || []) {
+        const s = lookup(id, 'slot');
+        if (s != null && s >= 0 && s < n) selSlots.push(s);
+      }
+      let primarySlot = 0xffffffff;
+      if (primaryId != null) {
+        const ps = lookup(primaryId, 'slot');
+        if (ps != null && ps >= 0 && ps < n) primarySlot = ps;
+      }
+      const deleteSubtrees = opts.deleteSubtrees !== false;
+      const useDocumentSolo = opts.useDocumentSolo !== false;
+      const explicitSolo = !useDocumentSolo && !!opts.soloActive;
+      const soloSlots = explicitSolo ? (opts.soloSlots || []) : [];
+      const docSoloActive = useDocumentSolo && ex.frame_wasm_solo_v1(0, 0, 0) === 1;
+      const flags = (deleteSubtrees ? 1 : 0) | (useDocumentSolo ? 2 : 0) | (explicitSolo ? 4 : 0);
+      const totalBytes = 24 + n * 8 + reqSlots.length * 4 + selSlots.length * 4 +
+        (useDocumentSolo ? (docSoloActive ? n * 16 : 0) : soloSlots.length * 4);
+      if (totalBytes > 0xffffffff) throw RangeError('Delete plan exceeds WASM memory');
+      const ptr = ex.frame_wasm_alloc(totalBytes) >>> 0;
+      if (!ptr) throw Error('Frame WASM OOM');
+      let h = 0;
+      try {
+        const view = new DataView(mem.buffer, ptr, totalBytes);
+        view.setUint32(0, n, true);
+        view.setUint32(4, reqSlots.length, true);
+        view.setUint32(8, selSlots.length, true);
+        view.setUint32(12, primarySlot, true);
+        view.setUint32(16, flags, true);
+        view.setUint32(20, explicitSolo ? soloSlots.length : 0, true);
+        let off = 24;
+        for (let i = 0; i < n; i++) {
+          const p = lookup(list[i].parent, 'slot');
+          view.setUint32(off, p ?? 0xffffffff, true);
+          view.setInt32(off + 4, i, true);
+          off += 8;
+        }
+        for (let i = 0; i < reqSlots.length; i++, off += 4) view.setUint32(off, reqSlots[i], true);
+        for (let i = 0; i < selSlots.length; i++, off += 4) view.setUint32(off, selSlots[i], true);
+        if (useDocumentSolo) {
+          if (docSoloActive) {
+            const dst = new Uint8Array(mem.buffer, ptr + off, n * 16);
+            dst.fill(0);
+            for (let i = 0; i < n; i++) {
+              const hex = list[i].nativeHash;
+              if (typeof hex === 'string' && /^[a-f0-9]{32}$/i.test(hex)) {
+                const go = i * 16;
+                for (let k = 0; k < 16; k++) dst[go + k] = parseInt(hex.slice(k * 2, k * 2 + 2), 16);
+              }
+            }
+            off += n * 16;
+          }
+        } else {
+          for (let i = 0; i < soloSlots.length; i++, off += 4) view.setUint32(off, soloSlots[i], true);
+        }
+        h = ex.frame_wasm_plan_delete_v1(ptr, totalBytes) >>> 0;
+        if (!h) throw Error(lastError() || 'Invalid delete plan');
+        const outPtr = ex.frame_wasm_bytes_ptr(h) >>> 0, outLen = ex.frame_wasm_bytes_len(h) >>> 0;
+        if (outLen < 28) throw Error('Invalid delete plan output');
+        const outView = new DataView(mem.buffer, outPtr, outLen);
+        const status = outView.getUint32(0, true);
+        const outFlags = outView.getUint32(4, true);
+        const afterPrimary = outView.getUint32(8, true);
+        const uCount = outView.getUint32(12, true);
+        const dCount = outView.getUint32(16, true);
+        const aCount = outView.getUint32(20, true);
+        const tCount = outView.getUint32(24, true);
+        if ((outFlags & ~3) !== 0 || 28 + (uCount + dCount + aCount + tCount) * 4 !== outLen)
+          throw Error('Invalid delete plan output');
+        let ro = 28;
+        const readArr = cnt => {
+          const arr = new Array(cnt);
+          for (let i = 0; i < cnt; i++, ro += 4) arr[i] = outView.getUint32(ro, true);
+          return arr;
+        };
+        const requestedUnique = readArr(uCount);
+        const deleteOrder = readArr(dCount);
+        const afterSelection = readArr(aCount);
+        const detachedChildren = readArr(tCount);
+        const removedMask = new Uint8Array(n);
+        for (let i = 0; i < deleteOrder.length; i++) removedMask[deleteOrder[i]] = 1;
+        return {
+          status,
+          selectionChanged: (outFlags & 1) !== 0,
+          soloExited: (outFlags & 2) !== 0,
+          afterPrimary,
+          requestedUnique,
+          deleteOrder,
+          afterSelection,
+          detachedChildren,
+          removedMask
+        };
+      } finally { if (h) ex.frame_wasm_bytes_free(h); ex.frame_wasm_free(ptr); }
     },
     planProperties(rows){
       requireReady();
@@ -67256,6 +67597,7 @@ state.pending = false; }
       }
       poseRecordCache=null;
       poseWorlds.clear();
+      if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
     }
     function hierarchySnapshot(edit){
       const record=(selected.size?selected.has(focusId):focusId==null)&&selectionRecord(selected,focusId,node);
@@ -67369,6 +67711,7 @@ state.pending = false; }
       return groupRows?plan.writes[1]:plan.prior[0];
     }
     function publishPlacements({groups,groupRows,placement}){
+      if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
       if(groupRows){
         for(const row of groupRows){
           const parent=groups.get(row.nativeHash);
@@ -67503,6 +67846,23 @@ state.pending = false; }
         fold:target?.folded?target.nativeHash:undefined}:undefined;
       commitParentChanges(changes,action,{compact,drop});
     }
+    function preflightDeleteTargetFreeze(removedHashes) {
+      if (!scene || !poseConstraints.size || !removedHashes?.size) return;
+      const prior = new Map(poseObjects().map(o => [o.hash, o]));
+      const freezes = [];
+      for (const [hash, target] of poseConstraints) {
+        if (!removedHashes.has(target.nativeHash) || removedHashes.has(hash) || !prior.has(hash)) continue;
+        const parent = transformParent(hash);
+        freezes.push({
+          object: { hash },
+          local: FM.pack(objectLocal(hash)),
+          world: FM.pack(objectWorld(hash)),
+          parent: FM.pack(parent && !removedHashes.has(parent) && prior.has(parent) ? objectWorld(parent) : FM.I()),
+          pivot: objectPivot(hash).slice(12, 15)
+        });
+      }
+      if (freezes.length) FrameWasmCore.freezeTargets(freezes);
+    }
     function syncNativeObjects(objects){
       if(!scene||nativeIOBusy&&!splineLoadFinalizing)return;FramePlugins.dispatch('sync');const lightBefore=viewportLightingSignature();
       const present=objects.filter(o=>o.type===0||o.type===2||Number.isInteger(o.index)&&scene.meshes[o.index]);
@@ -67579,7 +67939,7 @@ state.pending = false; }
       const byHash = new Map();
       for (const e of entries) {
         byHash.set(e.hash, e);
-        if (scene.records) {
+        if (!opts.soloOnly && scene.records) {
           const key = FrameHash.address(e.hash, 'flags');
           const cur = scene.records.get(key)?.value?.[0] ?? 3;
           if (cur !== e.flags) {
@@ -67631,7 +67991,7 @@ state.pending = false; }
       if (opts.needsReplicas) {
         if (syncReplicas(opts.replicaOwners || null)) changed = true;
       }
-      if (changed || opts.hasLight || opts.pluginSync) {
+      if (changed || opts.soloOnly || opts.hasLight || opts.pluginSync) {
         if (changed && objectSelectionOccurrence) objectSelectionOccurrence.epoch = -1;
         if (selectionScope === 'objects' && objectSelection.length)
           selectionBox = objectBoundsUnion();
@@ -67719,9 +68079,10 @@ state.pending = false; }
       splineMaterialOrigins.clear();
       endPolygonTool();
       polygonTools.soft = false;
-      frameSoloIds = null;
-      $('btnSolo').classList.remove('on');
-      $('btnSolo').ariaPressed = 'false';
+      if (globalThis.frameWasm?.isReady?.()) globalThis.frameWasm.solo?.clear?.();
+      if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
+      if (typeof frameSyncSoloUI === 'function') frameSyncSoloUI();
+      else { $('btnSolo').classList.remove('on'); $('btnSolo').ariaPressed = 'false'; }
       window.FrameSpline?.setSelection?.(null);
       clearSplineDisplays();
       appearanceSignature='';
@@ -69359,7 +69720,8 @@ state.pending = false; }
         selectedMeshes = [];
         selectionBox = componentPivot = coordinateCache = measurementCache = null;
         selectionSignature = '';
-        frameSoloIds = null;
+        if (globalThis.frameWasm?.isReady?.()) globalThis.frameWasm.solo?.clear?.();
+        if (typeof frameInvalidateSoloCache === 'function') frameInvalidateSoloCache();
         resetView();
         sceneFrameDirty = true;
         nativeSceneEvent('scene.hash');
@@ -77057,7 +77419,7 @@ return splinePipelinePromise;
             ]
           })
       );
-      register('view.solo', a => ({ enabled: frameSetSolo(a.enabled) })
+      register('view.solo', a => ({ enabled: frameSetSolo(a.enabled, true) })
       );
       register('diagnostics.import', () => copy(lastImportReport)
       );
@@ -77112,7 +77474,7 @@ return splinePipelinePromise;
                 quantize,
                 snapping,
                 uv: uvEditing,
-                solo: !!frameSoloIds
+                solo: frameSoloActive()
               },
               stats: {
                 vertexDisplay: copy(elementMode==='vertex'&&renderer.vertexDisplay?.get(viewIndex)||{objects:0,vertices:0}),
@@ -77893,10 +78255,10 @@ return splinePipelinePromise;
       );
       register('scene.delete', async a => {
           const list = refs(a.ids);
-          await choose(list);
-          remove();
+          if (!list.length) return { deleted: [] };
+          const res = remove(list.map(n => n.id));
           await settle();
-          return { deleted: list.map(n => n.nativeHash || n.id) };
+          return res;
         }
       );
       register('scene.select', async a=>{
@@ -80711,7 +81073,7 @@ return splinePipelinePromise;
       loadHash,
       syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows, commitInstanceSource, syncInstanceSource,
       preparePropertyWrite, prepareHistoryWrite, publishParentWrites, groupSnapshot, exchangeHierarchyEdit,
-      syncVisibilityFast,
+      syncVisibilityFast, preflightDeleteTargetFreeze,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
         action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(
           o => Object.values(o.authoring?.recordValues || {})
