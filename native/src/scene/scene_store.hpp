@@ -725,6 +725,59 @@ struct HistoryMaterialPruneOp {
     std::vector<Guid128>                                          newlyHiddenTex;
 };
 
+enum class HostLeaseKind : u32 {
+    None          = 0u,
+    UiSnapshot    = 1u,
+    TransformMeta = 2u,
+    PositionMeta  = 3u,
+    ObjectCopy    = 4u,
+    GeometryGpu   = 5u,
+};
+
+enum HostLeaseFlags : u32 {
+    kLeasePinnedGpu          = 1u << 0, // Oversized GPU-only (approxBytes == 0 in RAM)
+    kLeaseHasAsyncApply      = 1u << 1, // Transfer/rollback yields NeedHostLease to async host
+    kLeaseStagedRollbackOnly = 1u << 2,
+};
+
+struct HistoryHostLeaseOp {
+    u64           leaseId      = 0u;
+    u64           approxBytes  = 0u;
+    u64           uiBytes      = 0u;
+    HostLeaseKind kind         = HostLeaseKind::None;
+    u32           flags        = 0u;
+    Guid128       primaryOwner{};
+};
+
+struct HistoryBudgetConfig {
+    u64  totalLimitBytes     = 256ull * 1024ull * 1024ull;
+    u64  uiLimitBytes        = UINT64_MAX;
+    u64  uiSlotOverhead      = 192u;
+    u64  hysteresisDenom     = 128u;
+    bool exactHostLeaseBytes = false;
+};
+
+struct HostLeaseCallbacks {
+    std::function<bool(HistoryHostLeaseOp& op, bool isUndo, bool isRollback)> applyLease;
+    std::function<void(u64 leaseId, HostLeaseKind kind)>                      evictLease;
+    std::function<bool(const HistoryHostLeaseOp& op, bool isUndo)>            preflightLease;
+};
+
+struct TransferStepResult {
+    enum class Kind : u8 { Empty = 0, Done = 1, NeedHostLease = 2, Conflict = 3, BudgetExceeded = 4 };
+    Kind                            kind       = Kind::Empty;
+    HistoryHostLeaseOp              lease{};
+    std::vector<HistoryHostLeaseOp> groupLeases;
+    bool                            isUndo     = true;
+    bool                            isRollback = false;
+    bool                            isRecovery = false;
+    bool                            isGroup    = false;
+    u64                             serial     = 0u;
+    u32                             stepIndex  = 0u;
+    u32                             totalSteps = 0u;
+    std::string                     error;
+};
+
 using HistoryOp = std::variant<
     editor::transform::TransformBatch,
     HistoryEntityCreateOp,
@@ -746,7 +799,8 @@ using HistoryOp = std::variant<
     editor::history::SelectionEdit,
     editor::history::RowOrderEdit,
     editor::history::ParamDeltaEdit,
-    editor::history::MaterialDeltaEdit>;
+    editor::history::MaterialDeltaEdit,
+    HistoryHostLeaseOp>;
 
 struct HistoryEntry {
     std::string            label;
@@ -755,6 +809,9 @@ struct HistoryEntry {
     u64                    seq = 0u;      // Monotonic publish sequence for eviction-proof coalescing.
     bool                   hasAuthor = false;
     u64 approxBytes() const;
+    u64 uiBytes() const noexcept;
+    u64 hostLeaseBytes() const noexcept;
+    bool hasHostLease() const noexcept;
 };
 
 u64 canonicalMeshHeapBytes(const CanonicalMesh& mesh);
@@ -816,6 +873,11 @@ private:
 class SceneStore {
 public:
     SceneStore();
+    ~SceneStore();
+    SceneStore(const SceneStore&) = default;
+    SceneStore& operator=(const SceneStore&) = default;
+    SceneStore(SceneStore&&) noexcept = default;
+    SceneStore& operator=(SceneStore&&) noexcept = default;
 
     void reserve(u32 capacity);
     void clear();
@@ -1414,11 +1476,46 @@ public:
     u32  reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, std::vector<u32>* outFreeSlots = nullptr) const;
     u64  historyEvictionRevision() const { return historyEvictionRevision_; }
 
-    // Unified Chronological Undo/Redo (256 MiB RAM cap)
+    // Unified Chronological Undo/Redo (configurable RAM/UI cap; Desktop default 256 MiB)
     struct UndoMark {
         u64 seq = 0u;
     };
     UndoMark undoMark() const noexcept { return UndoMark{history_.mark()}; }
+    void setHostLeaseCallbacks(HostLeaseCallbacks callbacks) { hostLeases_ = std::move(callbacks); }
+    bool preflightHostLease(const HistoryHostLeaseOp& op, bool isUndo) const {
+        return !hostLeases_.preflightLease || hostLeases_.preflightLease(op, isUndo);
+    }
+    void configureHistoryBudget(const HistoryBudgetConfig& cfg);
+    const HistoryBudgetConfig& historyBudgetConfig() const noexcept { return historyBudget_; }
+    void setHostReservations(u64 reservedBytes, u64 externalBytes);
+    u64  hostReservedBytes() const noexcept { return hostReservedBytes_; }
+    u64  hostExternalBytes() const noexcept { return hostExternalBytes_; }
+    u64  historyUiBytes() const noexcept { return historyUiBytes_; }
+    u64  historyLastSerial() const noexcept { return history_.mark() > 0u ? history_.mark() - 1u : 0u; }
+    size_t historyPendingCount() const noexcept { return history_.recording() ? history_.pending().size() : 0u; }
+    const std::vector<HistoryEntry>& historyBranch(bool isUndo) const noexcept { return history_.branch(isUndo); }
+    const std::vector<HistoryEntry>& historyPending() const noexcept { return history_.pending(); }
+    u64  commitHostLease(HostLeaseKind kind, u64 approxBytes, u64 uiBytes, u32 flags,
+                         std::string label = {}, Guid128 primaryOwner = {});
+    bool updateHostLeaseBytes(u64 leaseId, u64 newApproxBytes, u64 newUiBytes,
+                              std::optional<u32> newFlags = std::nullopt);
+    bool retireHostLeaseById(bool fromUndo, u64 leaseId);
+    bool reserveHostArchiveBytes(u64 neededBytes, bool preserveRedo, u64 pinnedLeaseId = 0u);
+    bool dropRedoHistory();
+    bool joinLastTwoUiLeases(u64 firstLeaseId);
+    bool admitHostTransfer(bool isUndo, u64 incomingUiBytes, u64 fixedBytes) const noexcept;
+    void trimHostHistory(u32 keepUndo, u32 keepRedo, u64 externalBytes, u64 reservedBytes);
+    bool cancelAtomicBatch();
+    u64  keepRedoUiCount() const noexcept;
+    u32  keepRedoUiEntryCount() const noexcept;
+    TransferStepResult beginTransfer(bool isUndo);
+    TransferStepResult stepTransfer(bool hostOk = true,
+                                    std::optional<HistoryHostLeaseOp> updatedLease = std::nullopt,
+                                    std::string hostError = {});
+    TransferStepResult beginAtomicRollback();
+    void cancelTransfer();
+    bool hasActiveTransfer() const noexcept { return activeTransfer_.active; }
+
     Mat4d objectFrameMm(u32 slot, bool objectSpace) const;
     bool setObjectPositionMm(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo);
     void commitTransformDelta(TransformDeltaEntry&& entry);
@@ -1433,8 +1530,9 @@ public:
     void coalesceUndoEntriesSince(UndoMark mark, std::string label);
     void coalesceUndoEntriesSince(u32 startDepth, std::string label);
     bool inAtomicBatch() const noexcept { return history_.recording(); }
-    bool beginAtomicBatch(size_t calls, u64 byteLimit = kMaxHistoryBytes);
+    bool beginAtomicBatch(size_t calls, u64 byteLimit = UINT64_MAX);
     bool atomicBatchFailed() const { return history_.failed; }
+    void markAtomicBatchFailed() { if (history_.recording()) history_.failed = true; }
     bool commitAtomicBatch();
     bool rollbackAtomicBatch();
     bool undo();
@@ -1445,9 +1543,13 @@ public:
     u32  undoDepth() const { return static_cast<u32>(history_.depth(true)); }
     u32  redoDepth() const { return static_cast<u32>(history_.depth(false)); }
     u64  historyBytes() const {
-        return historyBytes_ + batchSelection_.ordered.capacity() * sizeof(Guid128) +
-                               history_.unused() * sizeof(HistoryEntry) +
-                               historyTextureBytes_ + historyTextureRefs_.capacity() * sizeof(HistoryTextureRef);
+        if (historyBudget_.exactHostLeaseBytes) {
+            return historyBytes_ + hostReservedBytes_ + hostExternalBytes_ + historyTextureBytes_;
+        }
+        return historyBytes_ + hostReservedBytes_ + hostExternalBytes_ +
+               batchSelection_.ordered.capacity() * sizeof(Guid128) +
+               history_.unused() * sizeof(HistoryEntry) +
+               historyTextureBytes_ + historyTextureRefs_.capacity() * sizeof(HistoryTextureRef);
     }
     std::string lastUndoLabel() const { const auto* e = history_.head(true); return e ? e->label : std::string{}; }
     std::string lastRedoLabel() const { const auto* e = history_.head(false); return e ? e->label : std::string{}; }
@@ -1657,7 +1759,16 @@ private:
     bool transferHistory(bool isUndo);
     bool replayHistory(HistoryEntry& entry, editor::ReplayOrder replay);
     bool applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged);
-    void enforceHistoryBudget(const std::vector<HistoryEntry>* protectedBranch = nullptr);
+    void enforceHistoryBudget(const std::vector<HistoryEntry>* protectedBranch = nullptr,
+                              u64 extraNeededBytes = 0u,
+                              bool protectRedo = false,
+                              u64 pinnedLeaseId = 0u);
+    void evictHostLeases(const HistoryEntry& entry);
+    u64  computeEntryBytes(const HistoryEntry& entry) const noexcept;
+    void recomputeHistoryByteTotals() noexcept;
+    void finishActiveTransferSuccess();
+    TransferStepResult finishActiveRollback(bool restored);
+    TransferStepResult advanceActiveTransfer();
     void insertMaterialAtAndRemap(u32 insertIdx, MaterialRecord mat);
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;
     void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);
@@ -1966,7 +2077,61 @@ private:
     void adjustHistoryMeshLeases(const HistoryEntry& entry, bool retain);
 
     editor::HistoryJournal<HistoryEntry> history_;
-    u64 historyBytes_ = 0;
+    HistoryBudgetConfig historyBudget_{};
+    HostLeaseCallbacks  hostLeases_{};
+    u64 historyBytes_      = 0u;
+    u64 historyUiBytes_    = 0u;
+    u64 hostReservedBytes_ = 0u;
+    u64 hostExternalBytes_ = 0u;
+    struct ActiveTransfer {
+        bool active          = false;
+        bool isUndo          = true;
+        bool isRollback      = false;
+        bool isRecovery      = false;
+        bool isGroup         = false;
+        bool orderUnchanged  = false;
+        bool rollbackOk      = true;
+        u64  serial          = 0u;
+        u64  beforeBytes     = 0u;
+        u64  beforeUiBytes   = 0u;
+        u64  stagedUiBytes   = 0u;
+        size_t cursor        = 0u;
+        size_t appliedCount  = 0u;
+        size_t recoveryIndex = 0u;
+        struct StepRef { size_t entryIdx = 0u; size_t opIdx = 0u; };
+        std::vector<StepRef> steps;
+        struct LeaseSwap {
+            size_t             entryIdx = 0u;
+            size_t             opIdx    = 0u;
+            HistoryHostLeaseOp original{};
+            u64                newLeaseId = 0u;
+        };
+        std::vector<LeaseSwap>                   leaseSwaps;
+        std::vector<Guid128>                     oldTextureLeases;
+        std::vector<std::pair<Guid128, Mat4d>>   preservedNavCamWorlds;
+        HistoryRowsOp*                           orderPtr = nullptr;
+        TransferStepResult::Kind                 failKind = TransferStepResult::Kind::Conflict;
+        std::string                              failError;
+        void reset() {
+            active = false;
+            isUndo = true;
+            isRollback = false;
+            isRecovery = false;
+            isGroup = false;
+            orderUnchanged = false;
+            rollbackOk = true;
+            serial = beforeBytes = beforeUiBytes = stagedUiBytes = 0u;
+            cursor = appliedCount = recoveryIndex = 0u;
+            steps.clear();
+            leaseSwaps.clear();
+            oldTextureLeases.clear();
+            preservedNavCamWorlds.clear();
+            orderPtr = nullptr;
+            failKind = TransferStepResult::Kind::Conflict;
+            failError.clear();
+        }
+    };
+    ActiveTransfer activeTransfer_{};
     struct HistoryTextureRef {
         Guid128 guid{};
         u64 references = 0;

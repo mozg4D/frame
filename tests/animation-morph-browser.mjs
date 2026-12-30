@@ -56,12 +56,12 @@ export async function animationTransactionBrowserChecks(page){
   await call('animation.seek',{frame:0});await call('scene.select',{ids:[object.hash]});await call('view.set',{index:2,single:true,mode:'object',focus:object.hash});
   await page.locator('[data-curves-toggle="position"]').click();await page.waitForFunction(()=>frameCurves.open&&!frameCurves.raf&&frameCurves.channels.length===3);
   const tracks=async()=>JSON.stringify((await call('animation.inspect',{id:object.hash})).channels),before=await tracks();
-  const point=await page.evaluate(()=>{const c=frameCurves,r=c.canvas.getBoundingClientRect();return {x:r.x+c.xy(7,0)[0],y:r.y+c.plot.bottom+4,depth:undoStack.length,revision:frameAnimationRevision};});
+  const point=await page.evaluate(()=>{const c=frameCurves,r=c.canvas.getBoundingClientRect();return {x:r.x+c.xy(7,0)[0],y:r.y+c.plot.bottom+4,depth:frameSessionHistory(2).undoDepth,revision:frameAnimationRevision};});
   const started=performance.now();await page.keyboard.down('Control');try{await page.mouse.click(point.x,point.y);}finally{await page.keyboard.up('Control');}
   const trajectory=await call('animation.trajectory',{id:object.hash}),after=await tracks(),ms=performance.now()-started;
   timings.push({operation:'Native Ctrl-click position insertion',ms,budgetMs:1500});check('Native Ctrl-click insertion completes within 1500 ms',ms<1500,{ms});
   check('Actual pointer event inserts the native position key',trajectory.keys.map(k=>k.frame).join(',')==='0,7,20,40',trajectory.keys);
-  const ui=await page.evaluate(()=>({depth:undoStack.length,revision:frameAnimationRevision,selected:frameCurves.selection.map(x=>({...x}))}));
+  const ui=await page.evaluate(()=>({depth:frameSessionHistory(2).undoDepth,revision:frameAnimationRevision,selected:frameCurves.selection.map(x=>({...x}))}));
   check('Native insertion has one checkpoint, revision and XYZ selection',ui.depth===point.depth+1&&ui.revision===point.revision+1&&ui.selected.length===3&&ui.selected.every(s=>s.f===7),ui);
   await page.waitForFunction(()=>document.querySelector('.frame-motion[data-view="2"] [data-frame="7"]:not([data-side])'));
   check('Existing motion-path renderer displays the new key',await page.locator('.frame-motion[data-view="2"] [data-frame="7"]:not([data-side])').count()===1);
@@ -69,10 +69,10 @@ export async function animationTransactionBrowserChecks(page){
   await call('edit.history',{action:'redo'});check('Native Redo restores the inserted key and adjacent tangents',await tracks()===after);
   await call('edit.history',{action:'undo'});
   for(const mode of ['mutate','evaluate']){
-   const failure=await page.evaluate(({hash,mode})=>{const n=nodes.find(n=>n.nativeHash===hash),track=frameGetTrack(n.id,'position'),before=JSON.stringify(frameSerializeChannels()),state=snapshot(),history=JSON.stringify([undoStack,redoStack,frameUIUndoSequence,frameUIRedoSequence]),epoch=FrameAuthorData.epoch,revision=frameAnimationRevision,original=frameEvaluateAnimation;let calls=0,error=null;
+   const failure=await page.evaluate(({hash,mode})=>{const n=nodes.find(n=>n.nativeHash===hash),track=frameGetTrack(n.id,'position'),before=JSON.stringify(frameSerializeChannels()),state=snapshot(),histState=()=>JSON.stringify([frameSessionHistory(2),frameSessionHistory(22,{branchKind:1}).rows,frameSessionHistory(22,{branchKind:0}).rows]),history=histState(),epoch=FrameAuthorData.epoch,revision=frameAnimationRevision,original=frameEvaluateAnimation;let calls=0,error=null;
     if(mode==='evaluate')frameEvaluateAnimation=function(frame){original(frame);if(++calls===1)throw Error('native evaluation regression fault');};
     try{frameAnimationTransaction([{h:n.id,path:'position'}],()=>{frameInsertCurveKey(track,11,0);frameSetKeyComponent(track,track.keys.get(11),0,333);n.params['size x']=177;if(mode==='mutate')throw Error('native mutation regression fault');});}catch(e){error=e.message;}finally{frameEvaluateAnimation=original;}
-    return {mode,error,before,after:JSON.stringify(frameSerializeChannels()),historySame:history===JSON.stringify([undoStack,redoStack,frameUIUndoSequence,frameUIRedoSequence]),size:nodes.find(q=>q.nativeHash===hash).params['size x'],expectedSize:FrameHash.openSnapshot(state).nodes.find(q=>q.nativeHash===hash).params['size x'],epochChanged:epoch!==FrameAuthorData.epoch,revisionChanged:revision<frameAnimationRevision,busy:frameUITransaction,calls};
+    return {mode,error,before,after:JSON.stringify(frameSerializeChannels()),historySame:history===histState(),size:nodes.find(q=>q.nativeHash===hash).params['size x'],expectedSize:FrameHash.openSnapshot(state).nodes.find(q=>q.nativeHash===hash).params['size x'],epochChanged:epoch!==FrameAuthorData.epoch,revisionChanged:revision<frameAnimationRevision,busy:frameUITransaction,calls};
    },{hash:object.hash,mode});
    await call('scene.inspect');check('Native '+mode+' failure restores keys, tangents, attributes and existing Redo',failure.error==='native '+(mode==='mutate'?'mutation':'evaluation')+' regression fault'&&failure.before===failure.after&&failure.historySame&&failure.size===failure.expectedSize&&failure.epochChanged&&failure.revisionChanged&&failure.busy===0&&(mode!=='evaluate'||failure.calls===1),failure);
   }

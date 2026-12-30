@@ -2387,8 +2387,9 @@ export async function historyInverseBoundary(page){
       }
       const read=async()=>{
         const {objects,selection}=await call('scene.inspect'),status=await history('status');
+        const uiSeq=bk=>(frameSessionHistory(22,{branchKind:bk})?.rows||[]).filter(r=>r.kind===1).map(r=>r.leaseId);
         return {objects:objects.map(n=>[n.hash,n.parent,n.name,n.worldMatrix]),selection,status,
-          sequences:[[...frameUIUndoSequence],[...frameUIRedoSequence]],pins:frameHistoryPins.size,
+          sequences:[uiSeq(1),uiSeq(0)],pins:frameHistoryPins.size,
           epoch:FrameAuthorData.epoch,generation:FrameAuthorData.generation,revision:FrameAuthorData.fileRevision};
       };
       const charge=async(action,bytes)=>{
@@ -2414,10 +2415,10 @@ export async function historyInverseBoundary(page){
       const forward=await read();
       for(const action of ['undo','redo']){
         const target=action==='undo'?inverse:forward,limit=target.status.historyBytes;
-        const before=await read(),sources=[...undoStack,...redoStack],attempts=[];
+        const before=await read(),sources=frameRetainedSnapshots(),attempts=[];
         for(let i=0;i<2;i++){
           const refused=await charge(action,limit-1),after=await read();
-          const stack=[...undoStack,...redoStack];
+          const stack=frameRetainedSnapshots();
           attempts.push({refused,after,same:sources.length===stack.length&&stack.every((s,i)=>sources[i]===s)});
         }
         const exact=await charge(action,limit),after=await read();
@@ -2477,10 +2478,14 @@ export async function historyBoundary(page,pressure=false){
         await call(cmd.name,cmd.args);
       }
       if(pressure){
-        const original=window.frameUIUndoBytes,victim=undoStack.at(journal==='parent'?0:1);
+        const original=window.frameUIUndoBytes;
+        const uiRows=(frameSessionHistory(22,{branchKind:1})?.rows||[]).filter(r=>r.kind===1);
+        const victim=uiRows.at(journal==='parent'?0:1);
         if(!victim)throw Error('Missing mixed snapshot');
-        window.frameUIUndoBytes=()=>original()+(undoStack.includes(victim)?frameHistoryBudget.uiBytes:0);
-        try{frameTrimUIUndo();}finally{window.frameUIUndoBytes=original;}
+        const keepBytes=journal==='parent'?uiRows.at(-1).uiBytes:0;
+        const extra=frameHistoryBudget.uiBytes-keepBytes;
+        window.frameUIUndoBytes=()=>original()+extra;
+        try{frameTrimHistory();}finally{window.frameUIUndoBytes=original;}
       }
       const full=await read();
       for(let i=0;i<steps;i++)if(!(await history('undo')).changed)throw Error('Missing recent edit '+i);
@@ -2563,11 +2568,12 @@ export async function historyOrderConflict(page){
     };
     const before=await read();
     const original=await page.evaluate(undo=>{
-      const seq=undo?frameUIUndoSequence:frameUIRedoSequence,id=seq.at(-1);
-      const order=frameWasm.journal.plan(undo),other=order.find(step=>step.sequence!==id);
-      if(order.length!==2||!other?.group)throw Error('Missing mixed transaction');
-      seq[seq.length-1]=other.sequence;
-      return id;
+      const rows=frameSessionHistory(22,{branchKind:undo?1:0})?.rows||[];
+      const uiRow=rows.find(r=>r.kind===1);
+      if(rows.length!==2||!uiRow)throw Error('Missing mixed transaction');
+      globalThis.__savedConflictLease=frameHostLeases.get(uiRow.leaseId);
+      frameHostLeases.delete(uiRow.leaseId);
+      return uiRow.leaseId;
     },undo);
     for(let i=0;i<2;i++){
       const code=await page.evaluate(action=>frameAI.call('edit.history',{action}).then(()=>null,e=>e.code),direction);
@@ -2575,10 +2581,10 @@ export async function historyOrderConflict(page){
       assert.deepEqual(await read(),before);
       blocked++;
     }
-    await page.evaluate(([undo,id])=>{
-      const seq=undo?frameUIUndoSequence:frameUIRedoSequence;
-      seq[seq.length-1]=id;
-    },[undo,original]);
+    await page.evaluate(id=>{
+      frameHostLeases.set(id,globalThis.__savedConflictLease);
+      delete globalThis.__savedConflictLease;
+    },original);
     assert.ok((await history(direction)).changed);
     const {objects}=await call('scene.inspect'),s=await history('status');
     assert.equal(objects.find(n=>n.hash===a).parent,undo?null:b);

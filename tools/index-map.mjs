@@ -40,7 +40,7 @@ const LANDMARKS = [
   ['FrameDocumentation / FrameUVWindow', /\bconst\s+FrameDocumentation\s*=/, 'Scene Doc barrier & detached UV viewer'],
   ['FramePlugins', /\bconst\s+FramePlugins\s*=/, 'Plugin lazy loader, bridge & contexts'],
   ['FrameSceneControl / FrameScenePrograms', /\bconst\s+FrameSceneControl\s*=/, 'Scene Control surfaces & ESM program runtime'],
-  ['UI Undo / renderTree / bindNumber', /\bfunction\s+frameTrimUIUndo\s*\(/, 'UI history cap, Browser tree & numeric binding'],
+  ['UI Undo / renderTree / bindNumber', /\bfunction\s+frameTrimHistory\s*\(/, 'UI history cap, Browser tree & numeric binding'],
   ['renderAttributes / renderMaterials', /\bfunction\s+renderAttributes\s*\(/, 'Attributes & Material/Texture managers'],
   ['frameInstallMaterialState / frameViewKind', /\bfunction\s+frameInstallMaterialState\s*\(/, 'Material state sync & projection kind'],
   ['FrameProjectFile / FrameFileSources', /\bconst\s+FrameProjectFile\s*=/, 'Bound HASH watcher & linked Instance files'],

@@ -230,9 +230,9 @@ try{
       const edited=(await state()).objects.find(o=>o.id===n.id),g=await geometry(edited.hash);
       assert.ok(seam(g,a,bend,.5)&&seam(g,bend,b,.5),'both spans must be connected across the surface');
       const junction=vertexAt(g,bend,.5);assert.equal(g.vertices.filter((v,i)=>i%3===0&&Math.hypot(...g.vertices.slice(i,i+3).map((x,k)=>x-g.vertices[junction*3+k]))<.001).length,1);
-      const miss=await Promise.all([[-70,-70,0],[-79,-67,0]].map(p=>project(edited.hash,p))),before=await page.evaluate(()=>undoStack.length);
+      const miss=await Promise.all([[-70,-70,0],[-79,-67,0]].map(p=>project(edited.hash,p))),before=await page.evaluate(()=>frameSessionHistory(2).undoDepth);
       await choose(miss[0],'Line Cut');for(const p of miss)await page.mouse.click(...p);await state();
-      assert.equal(await page.evaluate(()=>undoStack.length),before);assert.deepEqual(await geometry(edited.hash),g);
+      assert.equal(await page.evaluate(()=>frameSessionHistory(2).undoDepth),before);assert.deepEqual(await geometry(edited.hash),g);
       await page.keyboard.press('Escape');await call('edit.history',{action:'undo'});assert.deepEqual(await geometry(n.hash),quad);
       await call('edit.history',{action:'redo'});assert.deepEqual(await geometry(edited.hash),g);
     });
@@ -457,7 +457,7 @@ try{
  const cut=await spline();check('UI Line Cut adds boundary points and an interior segment',Object.keys(cut.vertices).length===6&&Object.keys(cut.segments).length===7,cut);check('Cut partitions native resolved cell into two',await page.evaluate(d=>FrameSpline.cells(d).length===2,cut));check('Cut leaves Spline Patch disabled',(await call('scene.inspect')).objects.find(o=>o.hash===patch.hash).enabled===false);await page.keyboard.press('Enter');
  await call('edit.history',{action:'undo'});check('One Undo restores exact source cage',JSON.stringify(await spline())===original);await call('edit.history',{action:'redo'});check('Redo restores exact cut cage',JSON.stringify(await spline())===JSON.stringify(cut));
  await call('scene.update',{id:patch.hash,enabled:true});const mesh=await call('diagnostics.mesh',{id:patch.hash,geometry:true});check('Re-enabled patch rebuilds valid divided surface',mesh.finite&&mesh.indicesValid&&mesh.triangles===4,mesh);
- const history=()=>page.evaluate(()=>undoStack.length),beforeNoop=await history(),miss=[await project([80,80,0]),await project([100,80,0])],noop=await call('spline.lineCut',{id:patch.hash,line:miss,visibleOnly:false});check('Finite missed cut creates no history entry',!noop.changed&&await history()===beforeNoop);
+ const history=()=>page.evaluate(()=>frameSessionHistory(2).undoDepth),beforeNoop=await history(),miss=[await project([80,80,0]),await project([100,80,0])],noop=await call('spline.lineCut',{id:patch.hash,line:miss,visibleOnly:false});check('Finite missed cut creates no history entry',!noop.changed&&await history()===beforeNoop);
  let invalid=false;try{await call('spline.lineCut',{id:patch.hash,line:miss,segments:['missing-segment']});}catch{invalid=true;}check('Unknown segment rejects before mutation or history',invalid&&JSON.stringify(await spline())===JSON.stringify(cut)&&await history()===beforeNoop);
  await call('scene.select',{ids:[],mode:'object'});const cover=await call('mesh.create',{vertices:[-70,-70,10,70,-70,10,70,70,10,-70,70,10],indices:[0,1,2,0,2,3]});await call('scene.select',{ids:[]});const hiddenBefore=JSON.stringify(await spline()),hiddenHistory=await history(),occluded=await call('spline.lineCut',{id:patch.hash,line:[await project([10,-80,0]),await project([10,80,0])],visibleOnly:true});check('Visible Only skips covered cubic intersections and connecting segments',!occluded.changed&&JSON.stringify(await spline())===hiddenBefore&&await history()===hiddenHistory,occluded);await call('scene.delete',{ids:[cover.hash]});
  const saved=await call('scene.export',{includeData:true});await call('scene.open',{name:'spline-cut.hash',base64:saved.base64});check('HASH retains cut graph',JSON.stringify((await call('spline.inspect',{id:source.hash})).data)===JSON.stringify(cut));

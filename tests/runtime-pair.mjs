@@ -1079,17 +1079,18 @@ async function atomicInterruptions(session) {
     const page=await context.newPage();
     // Exercise a real RAM reservation and a failed allocation after
     // the preceding asynchronous edit has settled.
-    const source=html.toString().replace('const command = a.commands[index];\n          try {',
-        '$&\n            if(index===1 && globalThis.failAllocation) throw new RangeError("allocation fixture");')
-      .replace('const total=batch.snapshots+batch.redoBytes+FramePluginRecords.bytes();',
-        '$&\n    if(globalThis.failBudget && batch)batch.snapshots+=frameHistoryBudget.uiBytes;')
-      .replace('    function trimMetadataHistory(', `
+    const source=html.toString().replace('const index = step.index, command = a.commands[index];\n            let reply;\n            try {',
+        '$&\n              if(index===1 && globalThis.failAllocation) throw new RangeError("allocation fixture");')
+      .replace('if (atomic) {\n                context.sessionGuard?.();\n                syncHostReservations();',
+        '$&\n                if(globalThis.failBudget)frameSessionHistory(21);')
+      .replace('    function syncHistoryBudget(', `
         globalThis.reserveHistoryFixture=pressure=>{
-          const live=pressure==='metadata'?metaUndo.slice(-2).reduce((n,a)=>n+a.metadataBytes,0):
-            frameSnapshotBytes(undoStack.slice(-1));
+          const rows=frameSessionHistory(22,{branchKind:1})?.rows||[];
+          const live=pressure==='metadata'?rows.filter(r=>r.kind>=2&&r.kind<=4).slice(-2).reduce((n,r)=>n+r.approxBytes,0):
+            rows.filter(r=>r.kind===1).slice(-1).reduce((n,r)=>n+r.uiBytes,0);
           const reserve=RAM_UNDO_LIMIT-undoReservedBytes-live+Number(pressure==='geometryShort');
           undoReservedBytes+=reserve;
-          try{trimMetadataHistory();}finally{undoReservedBytes-=reserve;}
+          try{syncHistoryBudget();}finally{undoReservedBytes-=reserve;}
         };
 $&`);
     assert.ok(source.includes('reserveHistoryFixture') && source.includes('allocation fixture') && source.includes('globalThis.failBudget'));

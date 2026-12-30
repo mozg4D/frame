@@ -146,13 +146,13 @@ async function sceneControlNativeBoundaries(page, {run, check, equal, timed, nat
             }
             return original.apply(this,args);
           };
-          const undoBefore = undoStack.length;
+          const undoBefore = frameSessionHistory(2).undoDepth;
           try {
             const args = {owner:'scene', expected:{epoch:before.epoch,revision:before.data.revision}, records:[...before.data.records,record]};
             let outcome;
             try {outcome = {unexpectedSuccess:await frameAI.call('authorData.replace',args)};}
             catch (e) {outcome = {code:e.code,completed:e.completed,receipt:e.receipt,message:e.message};}
-            return {outcome,injected,undoBefore,undoAfter:undoStack.length};
+            return {outcome,injected,undoBefore,undoAfter:frameSessionHistory(2).undoDepth};
           } finally {FramePlugins.flush = original;}
         }, {before,record}));
       equal(transport + ': fault is injected exactly once after real mutation', result.injected, 1);
@@ -482,7 +482,7 @@ export async function sceneCreateNameBrowserChecks(page){
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  const measure=async(name,fn,budget=2500)=>{const at=performance.now(),value=await fn(),ms=performance.now()-at;timings.push({name,ms,budget});check(name+' latency',ms<budget,{ms,budget});return value;};
  const inspect=()=>call('scene.inspect'),object=async hash=>(await inspect()).objects.find(n=>n.hash===hash);
- const unchangedState=()=>page.evaluate(async()=>{const s=await frameAI.call('scene.inspect');return {objects:s.objects,selection:s.selection,snapshot:snapshot(),history:{undo:[...undoStack],redo:[...redoStack],undoSequence:[...frameUIUndoSequence],redoSequence:[...frameUIRedoSequence]},document:{token:FrameAuthorData.documentToken,epoch:FrameAuthorData.epoch,generation:FrameAuthorData.generation,ready:FrameAuthorData.ready}};});
+ const unchangedState=()=>page.evaluate(async()=>{const s=await frameAI.call('scene.inspect');const uRows=frameSessionHistory(22,{branchKind:1}).rows,rRows=frameSessionHistory(22,{branchKind:0}).rows;return {objects:s.objects,selection:s.selection,snapshot:snapshot(),history:{undo:uRows.map(r=>frameHostLeases.get(r.leaseId)?.uiSnapshot||null),redo:rRows.map(r=>frameHostLeases.get(r.leaseId)?.uiSnapshot||null),undoSequence:uRows.map(r=>r.leaseId),redoSequence:rRows.map(r=>r.leaseId)},document:{token:FrameAuthorData.documentToken,epoch:FrameAuthorData.epoch,generation:FrameAuthorData.generation,ready:FrameAuthorData.ready}};});
  const validHash=hash=>typeof hash==='string'&&/^[a-f0-9]{32}$/.test(hash);
  try{
   await call('render.stop');await call('scene.new');await call('view.set',{single:true,mode:'object'});
@@ -509,9 +509,9 @@ export async function sceneCreateNameBrowserChecks(page){
   check('Repeated names remain exact and identify distinct native objects',nuts.every(n=>n.name==='Nut'&&validHash(n.hash))&&new Set(nuts.map(n=>n.hash)).size===3,nuts.map(({name,hash})=>({name,hash})));
   await measure('Named Nut parameter update',()=>call('scene.update',{id:nuts[0].hash,params:{size:'M12'}}));const updated=await object(nuts[0].hash);check('Parameter update reaches high M12 and retains explicit Nut name',updated.name==='Nut'&&updated.params.type==='high'&&updated.params.size==='M12',updated);
   await call('scene.select',{ids:[nuts[0].hash]});await page.locator('#tabAttributes').click();
-  const size=page.locator('#attrContent [data-field="size"][data-cycle]');check('Native size control starts at M12',await size.innerText()==='M12');const historyBeforeSize=await page.evaluate(()=>undoStack.length);
+  const size=page.locator('#attrContent [data-field="size"][data-cycle]');check('Native size control starts at M12',await size.innerText()==='M12');const historyBeforeSize=await page.evaluate(()=>frameSessionHistory(2).undoDepth);
   await measure('Named Nut native size edit',async()=>{await size.press('ArrowUp');await inspect();});const edited=await object(nuts[0].hash);check('Native ArrowUp reaches high M16 and retains explicit Nut name',edited.name==='Nut'&&edited.params.type==='high'&&edited.params.size==='M16'&&await size.innerText()==='M16',edited);
-  check('Native size edit adds exactly one Undo record',await page.evaluate(()=>undoStack.length)===historyBeforeSize+1);
+  check('Native size edit adds exactly one Undo record',await page.evaluate(()=>frameSessionHistory(2).undoDepth)===historyBeforeSize+1);
   await measure('Named Nut native size Undo',()=>call('edit.history',{action:'undo'}));const sizeUndone=await object(nuts[0].hash);check('One Undo restores high M12 and its exact explicit name',sizeUndone.name==='Nut'&&sizeUndone.params.type==='high'&&sizeUndone.params.size==='M12'&&await size.innerText()==='M12',sizeUndone);
   await measure('Named Nut native size Redo',()=>call('edit.history',{action:'redo'}));const sizeRedone=await object(nuts[0].hash);check('One Redo restores high M16 and its exact explicit name',sizeRedone.name==='Nut'&&sizeRedone.params.type==='high'&&sizeRedone.params.size==='M16'&&await size.innerText()==='M16',sizeRedone);
   const auto=await call('scene.create',{type:'nut',params:{type:'high',size:'M10'}});await call('scene.update',{id:auto.hash,params:{size:'M12'}});check('Automatic hardware name continues to follow size edits',(await object(auto.hash)).name==='high M12');
@@ -745,7 +745,10 @@ async function sceneControlDataBrowserChecks(page) {
   const state = () => call('scene.inspect');
   const history = () => page.evaluate(async () => {
     const hash = async value => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(value)))),v => v.toString(16).padStart(2,'0')).join('');
-    return {undo:undoStack.length,redo:redoStack.length,undoSHA256:await hash(undoStack),redoSHA256:await hash(redoStack),undoSequence:[...frameUIUndoSequence],redoSequence:[...frameUIRedoSequence]};
+    const uRows=frameSessionHistory(22,{branchKind:1}).rows,rRows=frameSessionHistory(22,{branchKind:0}).rows;
+  const uSnaps=uRows.map(r=>frameHostLeases.get(r.leaseId)?.uiSnapshot).filter(Boolean);
+  const rSnaps=rRows.map(r=>frameHostLeases.get(r.leaseId)?.uiSnapshot).filter(Boolean);
+  return {undo:uRows.length,redo:rRows.length,undoSHA256:await hash(uSnaps),redoSHA256:await hash(rSnaps),undoSequence:uRows.map(r=>r.leaseId),redoSequence:rRows.map(r=>r.leaseId)};
   });
   const allData = async () => { const objects = (await state()).objects; return {scene:await get(), objects:await Promise.all(objects.map(async o => ({hash:o.hash,name:o.name,visible:o.visible,authorData:await get(o.hash)}))),history:await history()}; };
   const reject = async (label, command, args, errorPattern) => {
@@ -1572,7 +1575,7 @@ try{
  const call=async(name,args={})=>{const t=performance.now(),r=await page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),ms=performance.now()-t,budgetMs=/^(plugins.create|scene.open|scene.export|scene.duplicate)$/.test(name)?10000:3000;report.timings.push({name,ms,budgetMs});check(name+' completes within budget',ms<budgetMs);return r;};
  const read=(owner,field)=>call('fields.read',{owner,field}),write=async rows=>{const states=await call('fields.readBatch',{reads:rows.map(([owner,field])=>({owner,field}))});return call('fields.write',{writes:rows.map(([owner,field,value],i)=>({owner,field,value,epoch:states.items[i].epoch,revision:states.items[i].revision}))});};
  const rejected=async(name,args,code)=>{const r=await page.evaluate(async([n,a])=>{try{return {ok:true,result:await frameAI.call(n,a)};}catch(e){return {ok:false,code:e.code,message:e.message,completed:e.completed};}},[name,args]);check(name+' rejects with '+code,!r.ok&&r.code===code&&!r.completed,r);};
- const hist=()=>page.evaluate(()=>({undo:undoStack.length,redo:redoStack.length,native:frameUIUndoSequence.length}));
+ const hist=()=>page.evaluate(()=>{const s=frameSessionHistory(2);return {undo:s.undoDepth,redo:s.redoDepth,native:s.undoDepth};});
  const cube=await call('scene.create',{type:'cube',name:'Field Cube'}),atomic=await call('plugins.create',{plugin:'atomic'}),C=cube.hash,A=atomic.hash;
  await call('plugins.command',{id:A,operation:'create-molecule',args:{name:'water'}});await call('scene.select',{ids:[C]});const selection=(await call('scene.inspect')).selection.objects;
  const properties=await call('fields.list',{owner:A}),temperature=properties.fields.find(f=>f.field==='param:Temperature');check('Actual Atomic field advertises common Celsius/range/authoring CAS',temperature.unit==='°C'&&temperature.minimum===-273.15&&temperature.access==='read-write'&&temperature.phase==='authoring'&&Number.isSafeInteger(temperature.revision),temperature);

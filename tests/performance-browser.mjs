@@ -183,7 +183,7 @@ async function zooLiveCoverageChecks(page,metadata,{call,check,stage,measure,his
  const timed=(name,fn)=>measure('engineering.'+name,fn),undo=()=>history('undo');
  const sourceData=async hash=>(await call('spline.inspect',{id:hash})).data;
  const frame=hash=>page.evaluate(hash=>{const value=frameEngine.scene.records.get(FrameHash.address(hash,'matrix'))?.value;return value?Array.from(value):null;},hash);
- const historyState=()=>page.evaluate(()=>({undo:undoStack.length,redo:redoStack.length,uiUndo:frameUIUndoSequence.length,uiRedo:frameUIRedoSequence.length}));
+ const historyState=()=>page.evaluate(()=>{const s=frameSessionHistory(2);return {undo:s.undoDepth,redo:s.redoDepth,uiUndo:s.undoDepth,uiRedo:s.redoDepth};});
  const recordStart=()=>page.evaluate(()=>{const r=window.__engineeringLive.recording={active:true,held:false,frames:[],seen:new Set([frameEngine.renderer.lastFrameRaw?.id]),start:performance.now()};const sample=()=>{if(!r.active)return;const f=frameEngine.renderer.lastFrameRaw;if(f&&!r.seen.has(f.id)){r.seen.add(f.id);r.frames.push({...f,wallMs:performance.now()-r.start,phase:r.held?'pointer-held':'settling'});}requestAnimationFrame(sample);};requestAnimationFrame(sample);});
  const recordStop=()=>page.evaluate(()=>{const r=window.__engineeringLive.recording;r.active=false;return {elapsedMs:performance.now()-r.start,frames:r.frames};});
  const captureResources=async allowed=>page.evaluate(allowed=>{const skip=new Set(allowed),refs=new Map();for(const m of frameEngine.scene.meshes){if(skip.has(m.hashId))continue;let rows=refs.get(m.hashId);if(!rows)refs.set(m.hashId,rows=[]);rows.push([m.positions,m.indices]);}window.__engineeringLive.resources=refs;return {owners:refs.size,meshes:[...refs.values()].reduce((n,a)=>n+a.length,0)};},allowed);
@@ -448,7 +448,7 @@ async function zooPerformanceChecks(page,metadata,{phase='all',frames=16,rounds=
     if(phase==='renderer'){await restoreNavigationCamera();await page.evaluate(shading=>frameEngine.setViewerMode('shading',shading),shading);}else await call('view.set',{camera:originalCamera,index:0,single:true,mode:'object',shading});await call('diagnostics.frame',{frames:8});await frameSample(shading);
     const rect=await page.locator('#frame-engine-canvas').boundingBox(),at=[rect.x+rect.width*.58,rect.y+rect.height*.46];
     for(const operation of ['orbit','pan','zoom']){
-     await restoreNavigationCamera();const samples=[],historyBefore=await page.evaluate(()=>({undo:undoStack.length,redo:redoStack.length,uiUndo:frameUIUndoSequence.length,uiRedo:frameUIRedoSequence.length}));
+     await restoreNavigationCamera();const samples=[],historyBefore=await page.evaluate(()=>{const s=frameSessionHistory(2);return {undo:s.undoDepth,redo:s.redoDepth,uiUndo:s.undoDepth,uiRedo:s.redoDepth};});
      for(let round=0;round<rounds;round++){
       await page.mouse.move(...at);await recordStart();
       await measure('navigation.'+shading+'.'+operation,async()=>{
@@ -459,7 +459,7 @@ async function zooPerformanceChecks(page,metadata,{phase='all',frames=16,rounds=
       const recording=await recordStop();samples.push({...recording,cpu:distribution(recording.frames.map(f=>f.cpuMs)),gpu:distribution(recording.frames.map(f=>f.gpuMs))});
      }
      report.navigation[shading+'.'+operation]=samples;
-     const after=phase==='renderer'?await page.evaluate(()=>frameEngine.viewCamera(0).camera):(await call('view.set',{})).camera,historyAfter=await page.evaluate(()=>({undo:undoStack.length,redo:redoStack.length,uiUndo:frameUIUndoSequence.length,uiRedo:frameUIRedoSequence.length}));
+     const after=phase==='renderer'?await page.evaluate(()=>frameEngine.viewCamera(0).camera):(await call('view.set',{})).camera,historyAfter=await page.evaluate(()=>{const s=frameSessionHistory(2);return {undo:s.undoDepth,redo:s.redoDepth,uiUndo:s.undoDepth,uiRedo:s.redoDepth};});
      check(shading+' '+operation+' changes the native camera',!near(originalCamera,after));
      check(shading+' '+operation+' creates no history',JSON.stringify(historyBefore)===JSON.stringify(historyAfter),{before:historyBefore,after:historyAfter});
     }

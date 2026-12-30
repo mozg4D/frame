@@ -21438,43 +21438,125 @@ static void testU4lHistoryAndBatch() {
               "U4l uncapped 10000-element SelectionEdit round-trips without arbitrary cap");
     }
 
-    // 2. JournalLedger unified byte-budget eviction, C-16 protection, admitTransfer & atomic rollback
+    // 2. U13b SceneStore::HistoryJournal<HistoryEntry> + HistoryHostLeaseOp byte-budget, C-16, stepped transfer & BatchSession
     {
-        JournalLedger ledger;
-        ledger.configure({1000u, 400u, 192u, 0u});
-        const u64 s1 = ledger.record(HistoryStorage::Ui, 200u);
-        const u64 s2 = ledger.record(HistoryStorage::Ui, 200u);
-        CHECK(s1 == 1u && s2 == 2u && ledger.status().undoBytes == 400u && ledger.status().uiBytes == 400u,
-              "U4l JournalLedger exact boundary retains entries");
-        CHECK(ledger.admitTransfer(true, 400u, 600u) && !ledger.admitTransfer(true, 401u, 600u) &&
-              !ledger.admitTransfer(true, 400u, 601u),
-              "U4l JournalLedger admitTransfer enforces exact byte limit and 1-byte-over rejection");
+        SceneStore st;
+        std::vector<u64> evicted;
+        st.setHostLeaseCallbacks({
+            {},
+            [&](u64 lid, HostLeaseKind) { evicted.push_back(lid); },
+            {}
+        });
+        st.configureHistoryBudget({1000u, 400u, 192u, 0u, true});
+        const u64 s1 = st.commitHostLease(HostLeaseKind::UiSnapshot, 200u, 200u, kLeaseHasAsyncApply, "UI");
+        const u64 s2 = st.commitHostLease(HostLeaseKind::UiSnapshot, 200u, 200u, kLeaseHasAsyncApply, "UI");
+        CHECK(s1 == 1u && s2 == 2u && st.historyBytes() == 400u && st.historyUiBytes() == 400u && evicted.empty(),
+              "U13b SceneStore exact boundary retains host leases");
+        CHECK(st.admitHostTransfer(true, 400u, 600u) && !st.admitHostTransfer(true, 401u, 600u) &&
+              !st.admitHostTransfer(true, 400u, 601u),
+              "U13b SceneStore admitHostTransfer enforces exact byte limit and 1-byte-over rejection");
 
-        const u64 s3 = ledger.record(HistoryStorage::Ui, 100u);
-        CHECK(s3 == 3u && ledger.status().uiBytes == 500u, "U4l JournalLedger charges 3rd entry");
-        std::vector<EvictionCut> cuts;
-        ledger.trim(1u, 0u, 0u, 0u, cuts);
-        CHECK(cuts.size() == 1u && cuts[0].fromUndo && cuts[0].count == 1u && cuts[0].throughSeq == 1u &&
-              ledger.status().undoDepth == 2u && ledger.status().uiBytes == 300u,
-              "U4l JournalLedger trim retires oldest prefix while protecting suffix");
+        // 3rd lease exceeds uiLimit=400 -> oldest entry (s1) evicted atomically, s2+s3 retained (300 B)
+        const u64 s3 = st.commitHostLease(HostLeaseKind::UiSnapshot, 100u, 100u, kLeaseHasAsyncApply, "UI");
+        CHECK(s3 == 3u && st.undoDepth() == 2u && st.historyUiBytes() == 300u &&
+              evicted.size() == 1u && evicted[0] == s1,
+              "U13b SceneStore enforces uiLimit and evicts oldest host lease");
 
-        // Move one to Redo, start atomic batch that overflows, cancel preserving Redo and exact bytes
-        std::vector<LedgerPlanStep> steps;
-        u64 ser = 0u, grp = 0u;
-        CHECK(ledger.plan(true, 0u, steps, ser, grp) && ledger.complete(true, ser),
-              "U4l JournalLedger transfers top Undo to Redo");
-        const auto preBatch = ledger.status();
-        CHECK(preBatch.undoDepth == 1u && preBatch.redoDepth == 1u && preBatch.undoBytes == 200u && preBatch.redoBytes == 100u,
-              "U4l JournalLedger splits bytes across Undo and Redo");
-        CHECK(ledger.beginAtomic(2u, 0u), "U4l JournalLedger begins atomic batch");
-        CHECK(ledger.record(HistoryStorage::Ui, 50u) > 0u && !ledger.failed(), "U4l first pending op fits");
-        CHECK(ledger.record(HistoryStorage::Ui, 200u) > 0u && ledger.failed(), "U4l overflowing pending op marks failed");
-        CHECK(ledger.commitAtomic(0u) < 0, "U4l failed atomic batch refuses commit");
-        CHECK(ledger.cancelAtomic(), "U4l cancelAtomic succeeds");
-        const auto postCancel = ledger.status();
-        CHECK(postCancel.undoDepth == 1u && postCancel.redoDepth == 1u &&
-              postCancel.undoBytes == 200u && postCancel.redoBytes == 100u && postCancel.pendingBytes == 0u,
-              "U4l cancelAtomic preserves Redo and restores exact byte totals");
+        // Stepped async transfer Undo: NeedHostLease -> stepTransfer(ok) -> Done (splits 200 Undo / 100 Redo)
+        const auto tr0 = st.beginTransfer(true);
+        CHECK(tr0.kind == TransferStepResult::Kind::NeedHostLease && tr0.lease.leaseId == s3 && tr0.isUndo && !tr0.isRecovery,
+              "U13b beginTransfer yields NeedHostLease for async host lease");
+        const auto tr1 = st.stepTransfer(true, HistoryHostLeaseOp{s3, 100u, 100u, HostLeaseKind::UiSnapshot, kLeaseHasAsyncApply});
+        CHECK(tr1.kind == TransferStepResult::Kind::Done && st.undoDepth() == 1u && st.redoDepth() == 1u &&
+              st.historyBytes() == 300u && st.historyUiBytes() == 300u,
+              "U13b stepTransfer completes Undo across Undo and Redo branches");
+
+        // Stepped atomic batch overflow marks failed, refuses commit, stepped rollback preserves Redo & evicts pending
+        CHECK(st.beginAtomicBatch(2u), "U13b SceneStore begins atomic batch");
+        const u64 p1 = st.commitHostLease(HostLeaseKind::UiSnapshot, 50u, 50u, kLeaseHasAsyncApply, "UI");
+        CHECK(p1 > 0u && !st.atomicBatchFailed(), "U13b first pending host lease fits");
+        const u64 p2 = st.commitHostLease(HostLeaseKind::UiSnapshot, 200u, 200u, kLeaseHasAsyncApply, "UI");
+        CHECK(p2 > 0u && st.atomicBatchFailed(), "U13b overflowing pending host lease marks failed");
+        CHECK(!st.commitAtomicBatch(), "U13b failed atomic batch refuses commit");
+        evicted.clear();
+        const auto rb0 = st.beginAtomicRollback();
+        CHECK(rb0.kind == TransferStepResult::Kind::NeedHostLease && rb0.isRollback && rb0.lease.leaseId == p2,
+              "U13b atomic rollback yields pending leases in reverse order (p2 first)");
+        const auto rb1 = st.stepTransfer(true);
+        CHECK(rb1.kind == TransferStepResult::Kind::NeedHostLease && rb1.isRollback && rb1.lease.leaseId == p1,
+              "U13b atomic rollback yields p1 second");
+        const auto rb2 = st.stepTransfer(true);
+        CHECK(rb2.kind == TransferStepResult::Kind::Done && st.undoDepth() == 1u && st.redoDepth() == 1u &&
+              st.historyBytes() == 300u && st.historyUiBytes() == 300u && evicted.size() == 2u,
+              "U13b atomic rollback preserves Redo, restores exact byte totals and evicts pending leases");
+
+        // Stepped transfer prefix recovery: multi-op atomic group fails on 2nd op -> reverses 1st op & preserves both branches
+        evicted.clear();
+        CHECK(st.beginAtomicBatch(2u), "U13b begin 2-op atomic group");
+        const u64 g1 = st.commitHostLease(HostLeaseKind::TransformMeta, 20u, 0u, kLeaseHasAsyncApply, "Transform");
+        const u64 g2 = st.commitHostLease(HostLeaseKind::UiSnapshot, 30u, 30u, kLeaseHasAsyncApply, "UI");
+        CHECK(g1 > 0u && g2 > 0u && st.commitAtomicBatch(), "U13b commit 2-op atomic group");
+        CHECK(st.undoDepth() == 2u && st.redoDepth() == 0u && evicted.size() == 1u && evicted[0] == s3,
+              "U13b atomic commit drops prior Redo lease and combines into 1 Undo entry");
+        const auto rec0 = st.beginTransfer(true);
+        CHECK(rec0.kind == TransferStepResult::Kind::NeedHostLease && rec0.isGroup && rec0.lease.leaseId == g2 &&
+              rec0.groupLeases.size() == 2u,
+              "U13b multi-op group transfer yields g2 first with full groupLeases list");
+        const auto rec1 = st.stepTransfer(true, HistoryHostLeaseOp{999u, 30u, 30u, HostLeaseKind::UiSnapshot, kLeaseHasAsyncApply});
+        CHECK(rec1.kind == TransferStepResult::Kind::NeedHostLease && rec1.lease.leaseId == g1 && !rec1.isRecovery,
+              "U13b multi-op group advances to g1 after g2 swap");
+        evicted.clear();
+        const auto rec2 = st.stepTransfer(false, std::nullopt, "Injected host failure");
+        CHECK(rec2.kind == TransferStepResult::Kind::NeedHostLease && rec2.isRecovery && !rec2.isUndo &&
+              rec2.lease.leaseId == g2 && evicted.size() == 1u && evicted[0] == 999u,
+              "U13b mid-group failure triggers exact prefix recovery for g2 and evicts tentative swap 999");
+        const auto rec3 = st.stepTransfer(true);
+        CHECK(rec3.kind == TransferStepResult::Kind::Conflict && rec3.isRecovery &&
+              st.undoDepth() == 2u && st.redoDepth() == 0u,
+              "U13b completed recovery leaves both journal branches untouched");
+
+        // BatchSession host-stepped execution & $ref binding
+        editor::CommandBus bus;
+        editor::ai_detail::BatchSession bs;
+        hash::FrameValue cmds = hash::FrameValue::makeArray();
+        {
+            hash::FrameValue c0 = hash::FrameValue::makeObject();
+            c0.objectVal.emplace_back("name", hash::FrameValue::makeString("scene.create"));
+            c0.objectVal.emplace_back("as", hash::FrameValue::makeString("box"));
+            hash::FrameValue a0 = hash::FrameValue::makeObject();
+            a0.objectVal.emplace_back("type", hash::FrameValue::makeString("cube"));
+            c0.objectVal.emplace_back("args", std::move(a0));
+            cmds.arrayVal.push_back(std::move(c0));
+
+            hash::FrameValue c1 = hash::FrameValue::makeObject();
+            c1.objectVal.emplace_back("name", hash::FrameValue::makeString("scene.update"));
+            hash::FrameValue a1 = hash::FrameValue::makeObject();
+            hash::FrameValue refObj = hash::FrameValue::makeObject();
+            refObj.objectVal.emplace_back("$ref", hash::FrameValue::makeString("box.hash"));
+            a1.objectVal.emplace_back("id", std::move(refObj));
+            a1.objectVal.emplace_back("name", hash::FrameValue::makeString("Renamed"));
+            c1.objectVal.emplace_back("args", std::move(a1));
+            cmds.arrayVal.push_back(std::move(c1));
+        }
+        const auto bs0 = bs.begin(std::move(cmds), true, true, bus, st, false, true);
+        CHECK(bs0.kind == editor::ai_detail::BatchStepResult::Kind::InvokeHost && bs0.index == 0u && bs0.name == "scene.create",
+              "U13b BatchSession yields step 0 to host");
+        editor::ai_detail::BatchHostReply r0{};
+        r0.ok = true;
+        r0.result = hash::FrameValue::makeObject();
+        r0.result.objectVal.emplace_back("hash", hash::FrameValue::makeString("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        const auto bs1 = bs.stepHostReply(r0);
+        const auto* boundId = bs1.resolvedArgs.findKey("id");
+        CHECK(bs1.kind == editor::ai_detail::BatchStepResult::Kind::InvokeHost && bs1.index == 1u &&
+              bs1.hasRefBinding && boundId && boundId->kind == hash::FrameValue::Kind::String &&
+              boundId->strVal == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "U13b BatchSession resolves $ref from step 0 reply directly in C++23");
+        editor::ai_detail::BatchHostReply r1{};
+        r1.ok = true;
+        r1.result = hash::FrameValue::makeObject();
+        const auto bs2 = bs.stepHostReply(r1);
+        CHECK(bs2.kind == editor::ai_detail::BatchStepResult::Kind::Done && bs2.allOk && !bs.active(),
+              "U13b BatchSession commits and returns canonical FrameValue receipt");
     }
 
     // 3. BatchSymbols::compilePath, resolveCompiledPath, CommandService::commitFailed & batchReceipt

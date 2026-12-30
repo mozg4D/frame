@@ -50,7 +50,10 @@ const {call,preflightBatch} = new Function('FrameWasmCore','runtime','reset','no
   const window={dispatchEvent(e){hooks.listener?.(e.detail);}};
   const CustomEvent=class {constructor(type,{detail}){this.detail=detail;}};
   const settle=async()=>{},settleDocument=settle;
-  let tail=Promise.resolve(), sequence=0, nativeIOBusy=false, undoBusy=false, frameUITransaction=0, frameAtomicHistory=null;
+  const frameHostLeases=new Map(), frameApplySessionEvictions=()=>{}, syncHostReservations=()=>{};
+  const frameSessionHistory=(op,opts)=>FrameWasmCore.editorSessionHistory(FrameWasmCore.editorSession(),op,opts);
+  const frameTrimHistory=()=>{}, frameRefreshProperties=()=>{}, reportUndo=()=>{};
+  let tail=Promise.resolve(), sequence=0, nativeIOBusy=false, undoBusy=false, frameUITransaction=0, frameBatchContext=null;
   let numericSession=null, treeGesture=null, boxDrag=null, drag=null;
   ${part('let documentationWindow=null;', 'async function settleDocument')}
   ${part('const fail=(code,message)=>', "register('tag.list'")}
@@ -62,6 +65,11 @@ const {call,preflightBatch} = new Function('FrameWasmCore','runtime','reset','no
   ${extractFunction(html,'frameRetainedBytes')}
   ${extractFunction(html,'createFrameCollaboration')}
   ${part('const collaboration=createFrameCollaboration(', 'const listTools=')}
+  const preflightBatch=a=>{
+    const r=FrameWasmCore.editorSessionBatch(FrameWasmCore.editorSession(),4,{commands:a.commands,atomic:!!a.atomic},FrameValue);
+    if(!r.ok||!r.valid)fail('INVALID_ARGUMENT',r.error||r.message||'Invalid batch');
+    return r;
+  };
   return {call,preflightBatch};
 `)(frameWasm,runtime,reset,nodes,hooks,FrameValue);
 const raw = async(name,args)=>{

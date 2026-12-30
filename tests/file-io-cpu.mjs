@@ -18,7 +18,7 @@ import {EventEmitter} from "node:events";
 // Project file fixture
   // Transport and permission tests stream arbitrary bytes. The browser tests cover actual HASH records.
 export function installProjectFileFixture(context, source) {
-  vm.runInContext(extractBetween(source,'const frameHistoryBudget =','function frameSnapshotBytes('),context);
+  vm.runInContext(extractBetween(source,'const frameHistoryBudget =','window.frameUIUndoBytes='),context);
   const index={version:'test document',records:new Map(),owners:[]};
   context.createFrameFileIndex=()=>({read:async()=>index,written:async()=>index,record:async()=>{}});
   context.frameCompareFileIndexes=()=>[];

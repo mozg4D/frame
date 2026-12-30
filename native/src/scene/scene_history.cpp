@@ -23,15 +23,315 @@ void SceneStore::publishAuthorChange(HistoryEntry* history, Guid128 owner, Autho
     op.hadEnvelope = authorData_.exchangeEnvelope(owner, op.alternate);
 }
 
+static u64 satAdd64(u64 a, u64 b) noexcept {
+    return (UINT64_MAX - a < b) ? UINT64_MAX : a + b;
+}
+
+static const char* defaultHostLeaseLabel(HostLeaseKind kind) noexcept {
+    switch (kind) {
+    case HostLeaseKind::UiSnapshot:    return "UI";
+    case HostLeaseKind::TransformMeta: return "Transform";
+    case HostLeaseKind::PositionMeta:  return "Position";
+    case HostLeaseKind::ObjectCopy:    return "Copy";
+    case HostLeaseKind::GeometryGpu:   return "Geometry";
+    default:                           return "Edit";
+    }
+}
+
+static bool entryContainsLease(const HistoryEntry& entry, u64 leaseId) noexcept {
+    if (!leaseId) return false;
+    if (entry.seq == leaseId) return true;
+    for (const auto& op : entry.ops) {
+        if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&op); hl && hl->leaseId == leaseId) return true;
+    }
+    return false;
+}
+
+static bool entryHasAsyncHostLease(const HistoryEntry& entry) noexcept {
+    for (const auto& op : entry.ops) {
+        if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&op); hl && (hl->flags & kLeaseHasAsyncApply)) return true;
+    }
+    return false;
+}
+
+void SceneStore::evictHostLeases(const HistoryEntry& entry) {
+    if (!hostLeases_.evictLease) return;
+    for (const auto& op : entry.ops) {
+        if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&op); hl && hl->leaseId != 0u) {
+            hostLeases_.evictLease(hl->leaseId, hl->kind);
+        }
+    }
+}
+
+u64 SceneStore::computeEntryBytes(const HistoryEntry& entry) const noexcept {
+    if (historyBudget_.exactHostLeaseBytes && entry.hasHostLease()) {
+        return entry.hostLeaseBytes();
+    }
+    return entry.approxBytes();
+}
+
+void SceneStore::recomputeHistoryByteTotals() noexcept {
+    u64 total = 0u, ui = 0u;
+    for (const auto& e : history_.branch(true)) {
+        total = satAdd64(total, computeEntryBytes(e));
+        ui    = satAdd64(ui, e.uiBytes());
+    }
+    for (const auto& e : history_.branch(false)) {
+        total = satAdd64(total, computeEntryBytes(e));
+        ui    = satAdd64(ui, e.uiBytes());
+    }
+    for (const auto& e : history_.pending()) {
+        total = satAdd64(total, computeEntryBytes(e));
+        ui    = satAdd64(ui, e.uiBytes());
+    }
+    historyBytes_   = total;
+    historyUiBytes_ = ui;
+}
+
+void SceneStore::configureHistoryBudget(const HistoryBudgetConfig& cfg) {
+    historyBudget_ = cfg;
+    recomputeHistoryByteTotals();
+    if (!history_.recording() && !activeTransfer_.active) enforceHistoryBudget();
+}
+
+void SceneStore::setHostReservations(u64 reservedBytes, u64 externalBytes) {
+    hostReservedBytes_ = reservedBytes;
+    hostExternalBytes_ = externalBytes;
+}
+
+u64 SceneStore::commitHostLease(HostLeaseKind kind, u64 approxBytes, u64 uiBytes, u32 flags,
+                                std::string label, Guid128 primaryOwner) {
+    if (activeTransfer_.active) return 0u;
+    if (history_.mark() > 9007199254740991ull) return 0u;
+    const u64 leaseId = history_.mark();
+    HistoryEntry entry{};
+    entry.label = label.empty() ? std::string(defaultHostLeaseLabel(kind)) : std::move(label);
+    entry.ops.emplace_back(HistoryHostLeaseOp{leaseId, approxBytes, uiBytes, kind, flags, primaryOwner});
+    const bool recording = history_.recording();
+    commitHistory(std::move(entry));
+    if (!recording) {
+        const auto* top = history_.head(true);
+        if (!top || top->seq != leaseId) return 0u;
+    }
+    return leaseId;
+}
+
+bool SceneStore::updateHostLeaseBytes(u64 leaseId, u64 newApproxBytes, u64 newUiBytes,
+                                      std::optional<u32> newFlags) {
+    if (!leaseId) return false;
+    auto updateIn = [&](std::vector<HistoryEntry>& stack) -> bool {
+        for (size_t i = stack.size(); i-- > 0;) {
+            for (auto& op : stack[i].ops) {
+                if (auto* hl = std::get_if<HistoryHostLeaseOp>(&op); hl && hl->leaseId == leaseId) {
+                    hl->approxBytes = newApproxBytes;
+                    hl->uiBytes     = newUiBytes;
+                    if (newFlags.has_value()) hl->flags = *newFlags;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    const bool found = updateIn(history_.branch(true)) ||
+                       updateIn(history_.branch(false)) ||
+                       updateIn(history_.pending());
+    if (!found) return false;
+    recomputeHistoryByteTotals();
+    if (history_.recording()) {
+        if ((history_.limit > 0u && historyBytes() > history_.limit) ||
+            (historyBudget_.uiLimitBytes < UINT64_MAX && satAdd64(historyUiBytes_, hostExternalBytes_) > historyBudget_.uiLimitBytes)) {
+            history_.failed = true;
+        }
+    } else if (!activeTransfer_.active) {
+        enforceHistoryBudget();
+    }
+    return true;
+}
+
+bool SceneStore::retireHostLeaseById(bool fromUndo, u64 leaseId) {
+    if (!leaseId || history_.recording() || activeTransfer_.active) return false;
+    auto& stack = history_.branch(fromUndo);
+    size_t count = 0u;
+    bool found = false;
+    for (const auto& e : stack) {
+        ++count;
+        if (entryContainsLease(e, leaseId)) { found = true; break; }
+    }
+    if (!found) return false;
+    for (size_t i = 0u; i < count; ++i) {
+        evictHostLeases(stack[i]);
+        adjustHistoryTextureLeases(stack[i], false);
+        adjustHistoryMeshLeases(stack[i], false);
+    }
+    history_.retire(fromUndo, count);
+    recomputeHistoryByteTotals();
+    refreshHistoryTextureBytes();
+    ++historyEvictionRevision_;
+    return true;
+}
+
+bool SceneStore::reserveHostArchiveBytes(u64 neededBytes, bool preserveRedo, u64 pinnedLeaseId) {
+    if (historyBudget_.totalLimitBytes == UINT64_MAX) return true;
+    const u64 fixedBytes = satAdd64(hostReservedBytes_, hostExternalBytes_);
+    if (satAdd64(fixedBytes, neededBytes) > historyBudget_.totalLimitBytes) {
+        return false;
+    }
+    if (history_.recording()) {
+        return satAdd64(historyBytes(), neededBytes) <= historyBudget_.totalLimitBytes;
+    }
+    if (satAdd64(historyBytes(), neededBytes) > historyBudget_.totalLimitBytes && !activeTransfer_.active) {
+        enforceHistoryBudget(nullptr, neededBytes, preserveRedo, pinnedLeaseId);
+    }
+    return satAdd64(historyBytes(), neededBytes) <= historyBudget_.totalLimitBytes;
+}
+
+bool SceneStore::dropRedoHistory() {
+    if (history_.recording() || activeTransfer_.active) return false;
+    auto& redo = history_.branch(false);
+    if (!redo.empty()) {
+        for (const auto& e : redo) {
+            evictHostLeases(e);
+            adjustHistoryTextureLeases(e, false);
+            adjustHistoryMeshLeases(e, false);
+        }
+        history_.forgetRedo();
+        recomputeHistoryByteTotals();
+        refreshHistoryTextureBytes();
+        ++historyEvictionRevision_;
+    }
+    return true;
+}
+
+bool SceneStore::joinLastTwoUiLeases(u64 firstLeaseId) {
+    if (!firstLeaseId || history_.recording() || activeTransfer_.active) return false;
+    const size_t i = history_.since(firstLeaseId);
+    auto& branch = history_.branch(true);
+    if (i + 2u != branch.size() || branch[i].seq != firstLeaseId || branch[i + 1u].seq != firstLeaseId + 1u) {
+        return false;
+    }
+    if (branch[i].ops.size() != 1u || branch[i + 1u].ops.size() != 1u) return false;
+    const auto* a = std::get_if<HistoryHostLeaseOp>(&branch[i].ops.front());
+    auto* b = std::get_if<HistoryHostLeaseOp>(&branch[i + 1u].ops.front());
+    if (!a || !b || a->kind != HostLeaseKind::UiSnapshot || b->kind != HostLeaseKind::UiSnapshot) {
+        return false;
+    }
+    // Keep the original before-image leaseId & byte charge; evict the superseded second lease.
+    const u64 droppedLease = b->leaseId;
+    b->leaseId     = a->leaseId;
+    b->approxBytes = a->approxBytes;
+    b->uiBytes     = a->uiBytes;
+    b->flags       = a->flags;
+    branch.erase(branch.end() - 2);
+    if (hostLeases_.evictLease && droppedLease != 0u && droppedLease != b->leaseId) {
+        hostLeases_.evictLease(droppedLease, HostLeaseKind::UiSnapshot);
+    }
+    recomputeHistoryByteTotals();
+    return true;
+}
+
+bool SceneStore::admitHostTransfer(bool /*isUndo*/, u64 incomingUiBytes, u64 fixedBytes) const noexcept {
+    const u64 totalLimit = historyBudget_.totalLimitBytes;
+    if (totalLimit < UINT64_MAX && fixedBytes > totalLimit) return false;
+    const u64 remTotal = (totalLimit < UINT64_MAX) ? (totalLimit - fixedBytes) : UINT64_MAX;
+    const u64 capacity = std::min(historyBudget_.uiLimitBytes, remTotal);
+    return editor::historyCut({1u, 1u}, {0u, 0u}, incomingUiBytes, capacity).action != editor::HistoryAction::Blocked;
+}
+
+void SceneStore::trimHostHistory(u32 keepUndo, u32 keepRedo, u64 externalBytes, u64 reservedBytes) {
+    hostExternalBytes_ = externalBytes;
+    hostReservedBytes_ = reservedBytes;
+    if (history_.recording() || activeTransfer_.active) return;
+    const u64 totalLimit = historyBudget_.totalLimitBytes;
+    const u64 uiLimit    = historyBudget_.uiLimitBytes;
+    for (;;) {
+        const u64 curTotal   = historyBytes();
+        const u64 curUi      = satAdd64(historyUiBytes_, hostExternalBytes_);
+        const bool overTotal = totalLimit < UINT64_MAX && curTotal > totalLimit;
+        const bool overUi    = uiLimit < UINT64_MAX && curUi > uiLimit;
+        if (!overTotal && !overUi) break;
+        const u64 bytesForCut = overTotal ? curTotal : curUi;
+        const u64 limitForCut = overTotal ? totalLimit : uiLimit;
+        const auto cut = editor::historyCut({history_.depth(true), keepUndo},
+                                            {history_.depth(false), keepRedo},
+                                            bytesForCut, limitForCut);
+        if (cut.action == editor::HistoryAction::Keep || cut.action == editor::HistoryAction::Blocked) break;
+        const bool fromUndo = (cut.action == editor::HistoryAction::RetireUndo);
+        auto& stack = history_.branch(fromUndo);
+        std::vector<u64> weights;
+        weights.reserve(cut.available);
+        for (size_t i = 0u; i < cut.available; ++i) {
+            weights.push_back(overTotal ? computeEntryBytes(stack[i]) : stack[i].uiBytes());
+        }
+        const size_t n = editor::history::computeBudgetEvictionPrefix(
+            weights, cut.available, cut.count, bytesForCut, limitForCut, historyBudget_.hysteresisDenom);
+        if (n == 0u) break;
+        for (size_t i = 0u; i < n; ++i) {
+            evictHostLeases(stack[i]);
+            adjustHistoryTextureLeases(stack[i], false);
+            adjustHistoryMeshLeases(stack[i], false);
+        }
+        history_.retire(fromUndo, n);
+        recomputeHistoryByteTotals();
+        refreshHistoryTextureBytes();
+        ++historyEvictionRevision_;
+    }
+}
+
+bool SceneStore::cancelAtomicBatch() {
+    if (!history_.recording()) return false;
+    cancelTransfer();
+    for (const auto& entry : history_.pending()) {
+        evictHostLeases(entry);
+        adjustHistoryTextureLeases(entry, false);
+        adjustHistoryMeshLeases(entry, false);
+    }
+    history_.close();
+    batchSelection_ = {};
+    recomputeHistoryByteTotals();
+    refreshHistoryTextureBytes();
+    return true;
+}
+
+u64 SceneStore::keepRedoUiCount() const noexcept {
+    for (size_t i = history_.branch(false).size(); i-- > 0;) {
+        u64 n = 0u;
+        for (const auto& op : history_.branch(false)[i].ops) {
+            if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&op); hl && hl->kind == HostLeaseKind::UiSnapshot) ++n;
+        }
+        if (n) return n;
+    }
+    return 0u;
+}
+
+u32 SceneStore::keepRedoUiEntryCount() const noexcept {
+    const auto& redo = history_.branch(false);
+    u32 suffix = 0u;
+    for (size_t i = redo.size(); i-- > 0;) {
+        ++suffix;
+        for (const auto& op : redo[i].ops) {
+            if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&op); hl && hl->kind == HostLeaseKind::UiSnapshot) return suffix;
+        }
+    }
+    return 0u;
+}
+
 void SceneStore::clearHistory() {
     if (history_.recording()) { history_.failed = true; return; }
+    cancelTransfer();
     const bool hadEntries = !history_.branch(true).empty() || !history_.branch(false).empty();
-    for (const auto& entry : history_.branch(true)) adjustHistoryTextureLeases(entry, false);
-    for (const auto& entry : history_.branch(false)) adjustHistoryTextureLeases(entry, false);
+    for (const auto& entry : history_.branch(true)) {
+        evictHostLeases(entry);
+        adjustHistoryTextureLeases(entry, false);
+    }
+    for (const auto& entry : history_.branch(false)) {
+        evictHostLeases(entry);
+        adjustHistoryTextureLeases(entry, false);
+    }
     history_.clear();
     std::vector<HistoryTextureRef>{}.swap(historyTextureRefs_);
     std::unordered_map<u32, HistoryMeshSlotRefs>{}.swap(historyMeshRefs_);
     historyBytes_ = 0;
+    historyUiBytes_ = 0;
     historyTextureBytes_ = 0;
     if (hadEntries) ++historyEvictionRevision_;
 }
@@ -192,13 +492,18 @@ void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
 void SceneStore::commitHistory(HistoryEntry&& entry) {
     if (entry.ops.empty()) return;
     prepareHistoryTextureLeases(entry);
+    const u64 entryTotal = computeEntryBytes(entry);
+    const u64 entryUi    = entry.uiBytes();
     // Retain every staged inverse, including the edit that first exceeded
     // the batch budget. The dispatcher will replay it before releasing it.
-    if (!history_.recording() && entry.approxBytes() > kMaxHistoryBytes) {
+    if (!history_.recording() &&
+        ((historyBudget_.totalLimitBytes < UINT64_MAX && entryTotal > historyBudget_.totalLimitBytes) ||
+         (historyBudget_.uiLimitBytes < UINT64_MAX && entryUi > historyBudget_.uiLimitBytes))) {
         // The edit itself has already succeeded. An unrecordable edit is a
         // history barrier, never permission to exceed the hard memory cap or
         // replay older entries across a state we cannot restore.
         clearHistory();
+        evictHostLeases(entry);
         entry = {};
         return;
     }
@@ -210,10 +515,15 @@ void SceneStore::commitHistory(HistoryEntry&& entry) {
 }
 
 void SceneStore::publishHistory(HistoryEntry&& entry) {
-    historyBytes_ += entry.approxBytes();
+    historyBytes_   = satAdd64(historyBytes_, computeEntryBytes(entry));
+    historyUiBytes_ = satAdd64(historyUiBytes_, entry.uiBytes());
     history_.append(std::move(entry), [&](const auto& discarded) {
         for (const auto& e : discarded) {
-            historyBytes_ -= std::min(historyBytes_, e.approxBytes());
+            const u64 eb = computeEntryBytes(e);
+            const u64 eu = e.uiBytes();
+            historyBytes_   = historyBytes_ > eb ? historyBytes_ - eb : 0u;
+            historyUiBytes_ = historyUiBytes_ > eu ? historyUiBytes_ - eu : 0u;
+            evictHostLeases(e);
             adjustHistoryTextureLeases(e, false);
             adjustHistoryMeshLeases(e, false);
         }
@@ -237,9 +547,11 @@ void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
     std::vector<HistoryEntry> absorbed;
     absorbed.reserve(history_.branch(true).size() - startDepth);
     u64 absorbedBytes = 0u;
+    u64 absorbedUi    = 0u;
     for (size_t i = startDepth; i < history_.branch(true).size(); ++i) {
         auto& e = history_.branch(true)[i];
-        absorbedBytes += e.approxBytes();
+        absorbedBytes = satAdd64(absorbedBytes, computeEntryBytes(e));
+        absorbedUi    = satAdd64(absorbedUi, e.uiBytes());
         combined.hasAuthor |= e.hasAuthor;
         for (auto& op : e.ops) combined.ops.push_back(std::move(op));
         absorbed.push_back(std::move(e));
@@ -253,14 +565,17 @@ void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
         prepareHistoryTextureLeases(combined);
         adjustHistoryTextureLeases(combined, true);
     }
-    historyBytes_ -= std::min(historyBytes_, absorbedBytes);
+    historyBytes_   = historyBytes_ > absorbedBytes ? historyBytes_ - absorbedBytes : 0u;
+    historyUiBytes_ = historyUiBytes_ > absorbedUi ? historyUiBytes_ - absorbedUi : 0u;
     for (const auto& old : absorbed) {
         adjustHistoryTextureLeases(old, false);
     }
     refreshHistoryTextureBytes();
     if (!hasCombined) return;
 
-    if (combined.approxBytes() > kMaxHistoryBytes) {
+    if ((historyBudget_.totalLimitBytes < UINT64_MAX && computeEntryBytes(combined) > historyBudget_.totalLimitBytes) ||
+        (historyBudget_.uiLimitBytes < UINT64_MAX && combined.uiBytes() > historyBudget_.uiLimitBytes)) {
+        evictHostLeases(combined);
         adjustHistoryTextureLeases(combined, false);
         clearHistory();
         return;
@@ -269,20 +584,26 @@ void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
 }
 
 bool SceneStore::beginAtomicBatch(size_t calls, u64 byteLimit) {
-    if (history_.recording() || historyReplay_) return false;
-    const auto limit = std::min(byteLimit, kMaxHistoryBytes);
+    if (history_.recording() || historyReplay_ || activeTransfer_.active) return false;
+    const auto limit = std::min(byteLimit, historyBudget_.totalLimitBytes);
     const auto used = historyBytes();
-    if (used > limit || calls > (limit - used) / sizeof(HistoryEntry)) return false;
+    if (limit < UINT64_MAX && (used > limit || (!historyBudget_.exactHostLeaseBytes && calls > (limit - used) / sizeof(HistoryEntry)))) return false;
+    if (historyBudget_.uiLimitBytes < UINT64_MAX && satAdd64(historyUiBytes_, hostExternalBytes_) > historyBudget_.uiLimitBytes) return false;
     HistorySelection selection;
 #if defined(__cpp_exceptions)
     try {
 #endif
         const auto selected = selectionOrder();
-        if (selected.size() > (limit - used - calls * sizeof(HistoryEntry)) / sizeof(Guid128)) return false;
+        const u64 selReserve = historyBudget_.exactHostLeaseBytes ? 0u : (selected.size() * sizeof(Guid128));
+        if (limit < UINT64_MAX && selReserve > (limit - used - calls * sizeof(HistoryEntry))) return false;
         selection.ordered.reserve(selected.size());
         for (const auto id : selected) selection.ordered.push_back(guids_[handles_.toDense(id)]);
         if (isAlive(primarySelected_)) selection.primary = guids_[handles_.toDense(primarySelected_)];
-        if (!history_.begin(calls, limit, used + selection.ordered.capacity() * sizeof(Guid128))) return false;
+        const u64 reserveUsed = historyBudget_.exactHostLeaseBytes
+            ? std::min(used, limit)
+            : satAdd64(used, selection.ordered.capacity() * sizeof(Guid128));
+        const size_t reserveCalls = historyBudget_.exactHostLeaseBytes ? 0u : calls;
+        if (!history_.begin(reserveCalls, limit, reserveUsed)) return false;
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) { return false; }
 #endif
@@ -299,19 +620,28 @@ bool SceneStore::commitAtomicBatch() {
     combined.label = "Atomic Batch";
     size_t ops = 0, leases = 0;
     u64 stagedBytes = 0;
+    u64 stagedUi = 0;
     for (const auto& entry : entries) {
         ops += entry.ops.size();
         combined.hasAuthor |= entry.hasAuthor;
         leases += entry.textureLeases.size();
-        stagedBytes += entry.approxBytes();
+        stagedBytes = satAdd64(stagedBytes, computeEntryBytes(entry));
+        stagedUi    = satAdd64(stagedUi, entry.uiBytes());
     }
+    if (historyBudget_.uiLimitBytes < UINT64_MAX && satAdd64(historyUiBytes_, hostExternalBytes_) > historyBudget_.uiLimitBytes) return false;
     // Reserve all merge scratch before moving any inverse. A single entry
     // transfers its vectors directly. The old Redo branch is still live.
-    const u64 scratch = entries.size() == 1 ? 0 : ops * sizeof(HistoryOp) + leases * sizeof(Guid128);
+    const u64 scratch = (historyBudget_.exactHostLeaseBytes || entries.size() == 1)
+        ? 0u : ops * sizeof(HistoryOp) + leases * sizeof(Guid128);
+    const u64 commitUsed = historyBudget_.exactHostLeaseBytes
+        ? std::min(historyBytes(), history_.limit) : historyBytes();
 #if defined(__cpp_exceptions)
     try {
 #endif
-        if (!history_.prepareCommit(historyBytes(), scratch)) return false;
+        if (history_.limit < UINT64_MAX && (historyBytes() > history_.limit || scratch > history_.limit - historyBytes())) {
+            return false;
+        }
+        if (!history_.prepareCommit(commitUsed, scratch)) return false;
         if (entries.size() > 1) {
             combined.ops.reserve(ops);
             combined.textureLeases.reserve(leases);
@@ -328,7 +658,8 @@ bool SceneStore::commitAtomicBatch() {
         // Transfer every lease (including repeated owners) with its reference
         // count. No image can be freed between staging and publication.
     }
-    historyBytes_ -= std::min(historyBytes_, stagedBytes);
+    historyBytes_   = historyBytes_ > stagedBytes ? historyBytes_ - stagedBytes : 0u;
+    historyUiBytes_ = historyUiBytes_ > stagedUi ? historyUiBytes_ - stagedUi : 0u;
     history_.combine(combined);
     batchSelection_ = {};
     publishHistory(std::move(combined));
@@ -337,80 +668,107 @@ bool SceneStore::commitAtomicBatch() {
 
 bool SceneStore::rollbackAtomicBatch() {
     if (!history_.recording()) return false;
-    u64 stagedBytes = 0;
-    for (const auto& entry : history_.pending()) stagedBytes += entry.approxBytes();
-    bool restored = true;
-    const auto rollback = history_.rollback();
-    for (size_t i = 0; i < rollback.count; ++i) {
-        auto& entry = history_.pending()[rollback.index(i)];
-        if (!replayHistory(entry, editor::replayOrder(entry.ops.size(), true))) restored = false;
-    }
-    std::vector<EntityId> selected(batchSelection_.ordered.size());
-    EntityId focus;
-    if (editor::writeSelection({batchSelection_.ordered, batchSelection_.primary}, std::span(selected), focus,
-                               EntityId::invalid(), [&](Guid128 id, u32) { return findByGuid(id); }))
-        setSelectionWithPrimary(selected, focus);
-    else restored = false;
-    for (const auto& entry : history_.pending()) {
-        adjustHistoryTextureLeases(entry, false);
-        adjustHistoryMeshLeases(entry, false);
-    }
-    historyBytes_ -= std::min(historyBytes_, stagedBytes);
-    history_.close();
-    batchSelection_ = {};
-    refreshHistoryTextureBytes();
-    return restored;
+    const auto res = beginAtomicRollback();
+    return res.kind == TransferStepResult::Kind::Done;
 }
 
-void SceneStore::enforceHistoryBudget(const std::vector<HistoryEntry>* protectedBranch) {
+void SceneStore::enforceHistoryBudget(const std::vector<HistoryEntry>* protectedBranch,
+                                      u64 extraNeededBytes,
+                                      bool protectRedo,
+                                      u64 pinnedLeaseId) {
     if (history_.recording()) {
-        if (historyBytes() > history_.limit) history_.failed = true;
+        if ((history_.limit > 0u && satAdd64(historyBytes(), extraNeededBytes) > history_.limit) ||
+            (historyBudget_.uiLimitBytes < UINT64_MAX && satAdd64(historyUiBytes_, hostExternalBytes_) > historyBudget_.uiLimitBytes)) {
+            history_.failed = true;
+        }
         return;
     }
+    const u64 totalLimit = historyBudget_.totalLimitBytes;
+    const u64 uiLimit    = historyBudget_.uiLimitBytes;
     // Include unused stack capacity and both branches. Prefer releasing empty
     // slots before discarding another chronological action.
-    if (historyBytes() > kMaxHistoryBytes) {
+    if (!historyBudget_.exactHostLeaseBytes && totalLimit < UINT64_MAX && satAdd64(historyBytes(), extraNeededBytes) > totalLimit) {
         history_.branch(true).shrink_to_fit();
         history_.branch(false).shrink_to_fit();
         historyTextureRefs_.shrink_to_fit();
     }
     for (;;) {
-        const auto cut = history_.cut(historyBytes(), kMaxHistoryBytes, protectedBranch);
+        const u64 curTotal   = satAdd64(historyBytes(), extraNeededBytes);
+        const u64 curUi      = satAdd64(historyUiBytes_, hostExternalBytes_);
+        const bool overTotal = totalLimit < UINT64_MAX && curTotal > totalLimit;
+        const bool overUi    = uiLimit < UINT64_MAX && curUi > uiLimit;
+        if (!overTotal && !overUi) break;
+
+        size_t keepUndo = (protectedBranch == &history_.branch(true)) ? 1u : 0u;
+        size_t keepRedo = (protectedBranch == &history_.branch(false)) ? 1u : 0u;
+        if (protectRedo) keepRedo = history_.depth(false);
+        if (pinnedLeaseId != 0u) {
+            const auto pinSuffix = [&](const std::vector<HistoryEntry>& branch, size_t& keep) {
+                for (size_t i = 0u; i < branch.size(); ++i) {
+                    if (entryContainsLease(branch[i], pinnedLeaseId)) {
+                        keep = std::max(keep, branch.size() - i);
+                        break;
+                    }
+                }
+            };
+            pinSuffix(history_.branch(true), keepUndo);
+            pinSuffix(history_.branch(false), keepRedo);
+        }
+
+        const u64 bytesForCut = overTotal ? curTotal : curUi;
+        const u64 limitForCut = overTotal ? totalLimit : uiLimit;
+        const auto cut = editor::historyCut({history_.depth(true), keepUndo},
+                                            {history_.depth(false), keepRedo},
+                                            bytesForCut, limitForCut);
         using enum editor::HistoryAction;
         if (cut.action == Keep) break;
         if (cut.action == Blocked) {
-            // Never cannibalize a just-transferred Undo/Redo entry (C-16).
-            if (!protectedBranch) clearHistory();
+            // Never cannibalize a just-transferred Undo/Redo entry (C-16) or caller-protected reserve.
+            if (!protectedBranch && extraNeededBytes == 0u && !protectRedo && pinnedLeaseId == 0u && !overUi) clearHistory();
             break;
         }
-        auto& stack = cut.action == RetireUndo ? history_.branch(true) : history_.branch(false);
+        const bool fromUndo = (cut.action == RetireUndo);
+        auto& stack = history_.branch(fromUndo);
         size_t n = 0;
-        if (historyTextureRefs_.empty()) {
+        if (historyTextureRefs_.empty() || !overTotal) {
             std::vector<u64> weights;
             weights.reserve(cut.available);
-            for (size_t i = 0; i < cut.available; ++i) weights.push_back(stack[i].approxBytes());
+            for (size_t i = 0; i < cut.available; ++i) {
+                weights.push_back(overTotal ? computeEntryBytes(stack[i]) : stack[i].uiBytes());
+            }
             n = editor::history::computeBudgetEvictionPrefix(weights, cut.available, cut.count,
-                                                             historyBytes(), kMaxHistoryBytes, 128u);
+                                                             bytesForCut, limitForCut, historyBudget_.hysteresisDenom);
             for (size_t i = 0; i < n; ++i) {
                 const auto& victim = stack[i];
-                historyBytes_ -= std::min(historyBytes_, victim.approxBytes());
+                const u64 vb = computeEntryBytes(victim);
+                const u64 vu = victim.uiBytes();
+                historyBytes_   = historyBytes_ > vb ? historyBytes_ - vb : 0u;
+                historyUiBytes_ = historyUiBytes_ > vu ? historyUiBytes_ - vu : 0u;
+                evictHostLeases(victim);
+                adjustHistoryTextureLeases(victim, false);
                 adjustHistoryMeshLeases(victim, false);
             }
         } else {
             // The linked texture charge can fall as an entry releases its last
             // lease. Recheck the actual resident cost while freeing one prefix.
-            const auto target = kMaxHistoryBytes - kMaxHistoryBytes / 128;
+            const auto target = historyBudget_.hysteresisDenom > 0u
+                ? (totalLimit - totalLimit / historyBudget_.hysteresisDenom) : totalLimit;
             do {
                 const auto& victim = stack[n++];
-                historyBytes_ -= std::min(historyBytes_, victim.approxBytes());
+                const u64 vb = computeEntryBytes(victim);
+                const u64 vu = victim.uiBytes();
+                historyBytes_   = historyBytes_ > vb ? historyBytes_ - vb : 0u;
+                historyUiBytes_ = historyUiBytes_ > vu ? historyUiBytes_ - vu : 0u;
+                evictHostLeases(victim);
                 adjustHistoryTextureLeases(victim, false);
                 adjustHistoryMeshLeases(victim, false);
                 if (!victim.textureLeases.empty()) refreshHistoryTextureBytes();
-            } while (n < cut.count || (n < cut.available && historyBytes() > target &&
-                     (historyBytes() > kMaxHistoryBytes || n + 1 < cut.available)));
+            } while (n < cut.count || (n < cut.available && satAdd64(historyBytes(), extraNeededBytes) > target &&
+                     (satAdd64(historyBytes(), extraNeededBytes) > totalLimit || n + 1 < cut.available)));
         }
-        history_.retire(cut.action == RetireUndo, n);
-        if (historyBytes() > kMaxHistoryBytes) stack.shrink_to_fit();
+        if (n == 0u) break;
+        history_.retire(fromUndo, n);
+        if (!historyBudget_.exactHostLeaseBytes && satAdd64(historyBytes(), extraNeededBytes) > totalLimit) stack.shrink_to_fit();
         if (historyMeshRefs_.empty()) std::unordered_map<u32, HistoryMeshSlotRefs>{}.swap(historyMeshRefs_);
         refreshHistoryTextureBytes();
         ++historyEvictionRevision_;
@@ -1077,6 +1435,8 @@ public:
                 const auto next = authorEnvelopeHeapBytes(item.alternate);
                 inverseBytes = inverseBytes - next + std::exchange(slot->second, next);
                 return !item.owner.isValid() || link(item.owner).has_value();
+            } else if constexpr (std::is_same_v<T, HistoryHostLeaseOp>) {
+                return scene.preflightHostLease(item, undo);
             } else {
                 static_assert(std::is_same_v<T, HistoryCustomOp>);
                 // Some selection callbacks are intentionally Undo-only.
@@ -1566,6 +1926,9 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
             if (!item.textureLeases.empty()) {
                 for (auto& material : materials_) resolveMaterialTextureGuids(material);
             }
+        } else if constexpr (std::is_same_v<T, HistoryHostLeaseOp>) {
+            if (hostLeases_.applyLease) ok = hostLeases_.applyLease(item, isUndo, history_.recording());
+            else ok = false;
         }
     }, op);
     return ok;
@@ -1662,41 +2025,452 @@ bool SceneStore::redo() {
     return transferHistory(false);
 }
 
-bool SceneStore::transferHistory(bool isUndo) {
-    const auto replay = history_.plan(isUndo);
-    if (historyReplay_ || !replay.count) return false;
+void SceneStore::cancelTransfer() {
+    if (!activeTransfer_.active) return;
+    if (!activeTransfer_.isRollback) {
+        auto& branch = history_.branch(activeTransfer_.isUndo);
+        if (!branch.empty() && branch.back().seq == activeTransfer_.serial) {
+            auto& entry = branch.back();
+            for (size_t i = activeTransfer_.leaseSwaps.size(); i-- > 0;) {
+                const auto& sw = activeTransfer_.leaseSwaps[i];
+                if (sw.opIdx < entry.ops.size()) {
+                    if (auto* hl = std::get_if<HistoryHostLeaseOp>(&entry.ops[sw.opIdx])) {
+                        if (sw.newLeaseId != 0u && sw.newLeaseId != sw.original.leaseId && hostLeases_.evictLease) {
+                            hostLeases_.evictLease(sw.newLeaseId, hl->kind);
+                        }
+                        *hl = sw.original;
+                    }
+                }
+            }
+        }
+    }
+    activeTransfer_.reset();
+    recomputeHistoryByteTotals();
+}
+
+void SceneStore::finishActiveTransferSuccess() {
+    const bool isUndo = activeTransfer_.isUndo;
+    const u64  serial = activeTransfer_.serial;
     auto& entry = history_.branch(isUndo).back();
-    const u64 beforeBytes = entry.approxBytes();
-#if defined(__cpp_exceptions)
-    try {
-#endif
-        ReplayProjection projection(*this, entry.ops, beforeBytes);
-        for (size_t i = 0; i < replay.count; ++i)
-            if (!projection.accept(entry.ops[replay.index(i)], replay.undo)) return false;
-        if (editor::historyCut({1, 1}, {}, projection.bytes(), kMaxHistoryBytes).action ==
-            editor::HistoryAction::Blocked) return false;
-        history_.reserveInverse(isUndo);
-#if defined(__cpp_exceptions)
-    } catch (const std::bad_alloc&) { return false; }
-#endif
-    std::vector<Guid128> oldLeases = entry.textureLeases;
-    if (!replayHistory(entry, replay)) return false;
+    if (hostLeases_.evictLease) {
+        for (const auto& sw : activeTransfer_.leaseSwaps) {
+            if (sw.original.leaseId != 0u && sw.newLeaseId != sw.original.leaseId) {
+                hostLeases_.evictLease(sw.original.leaseId, sw.original.kind);
+            }
+        }
+    }
     prepareHistoryTextureLeases(entry);
-    if (entry.textureLeases != oldLeases) {
-        // Retain new leases BEFORE releasing old leases (C-19).
+    if (entry.textureLeases != activeTransfer_.oldTextureLeases) {
         adjustHistoryTextureLeases(entry, true);
         HistoryEntry releaseTmp{};
-        releaseTmp.textureLeases = std::move(oldLeases);
+        releaseTmp.textureLeases = std::move(activeTransfer_.oldTextureLeases);
         adjustHistoryTextureLeases(releaseTmp, false);
     }
-    const u64 afterBytes = entry.approxBytes();
-    historyBytes_ = historyBytes_ - std::min(historyBytes_, beforeBytes) + afterBytes;
-    if (!history_.complete(isUndo, entry.seq)) return false;
+    for (const auto& [cg, worldM] : activeTransfer_.preservedNavCamWorlds) {
+        const EntityId cid = findByGuid(cg);
+        if (!cid.isValid() || !isAlive(cid)) continue;
+        const EntityId pId = parentOf(cid);
+        Mat4d desiredLocal = worldM;
+        if (pId.isValid() && isAlive(pId) && kinds_[handles_.toDense(pId)] != EntityKind::Cloner) {
+            desiredLocal = Mat4d::mulAffine(Mat4d::inverseAffine(computeLiveWorldTransform(handles_.toDense(pId))), worldM);
+        }
+        setLocalTransform(cid, desiredLocal);
+    }
+    if (animation_.hasTracks()) {
+        std::unordered_set<Guid128, Guid128Hash> skipGuids = activeManualAnimOverrideGuids();
+        for (const auto& [cg, _] : activeTransfer_.preservedNavCamWorlds) skipGuids.insert(cg);
+        animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame, &skipGuids);
+    }
+    if (activeTransfer_.orderPtr) activeTransfer_.orderPtr->placementRevision = structureRevision_;
+    activeTransfer_.reset();
+    recomputeHistoryByteTotals();
+    history_.reserveInverse(isUndo);
+    (void)history_.complete(isUndo, serial);
     refreshHistoryTextureBytes();
     enforceHistoryBudget(&history_.branch(!isUndo));
     lastHistoryReplayAction_ = isUndo ? "undo" : "redo";
     ++historyReplayRevision_;
-    return true;
+}
+
+TransferStepResult SceneStore::finishActiveRollback(bool restored) {
+    if (!history_.recording()) {
+        activeTransfer_.reset();
+        return {TransferStepResult::Kind::Empty};
+    }
+    std::vector<EntityId> selected(batchSelection_.ordered.size());
+    EntityId focus;
+    if (editor::writeSelection({batchSelection_.ordered, batchSelection_.primary}, std::span(selected), focus,
+                               EntityId::invalid(), [&](Guid128 id, u32) { return findByGuid(id); })) {
+        setSelectionWithPrimary(selected, focus);
+    } else {
+        restored = false;
+    }
+    for (const auto& entry : history_.pending()) {
+        evictHostLeases(entry);
+        adjustHistoryTextureLeases(entry, false);
+        adjustHistoryMeshLeases(entry, false);
+    }
+    history_.close();
+    batchSelection_ = {};
+    activeTransfer_.reset();
+    recomputeHistoryByteTotals();
+    refreshHistoryTextureBytes();
+    TransferStepResult out{};
+    out.kind       = restored ? TransferStepResult::Kind::Done : TransferStepResult::Kind::Conflict;
+    out.isUndo     = true;
+    out.isRollback = true;
+    if (!restored) out.error = "Atomic rollback incomplete";
+    return out;
+}
+
+TransferStepResult SceneStore::advanceActiveTransfer() {
+    if (!activeTransfer_.active) return {TransferStepResult::Kind::Empty};
+    auto getOp = [&](const ActiveTransfer::StepRef& sr) -> HistoryOp& {
+        if (activeTransfer_.isRollback) return history_.pending()[sr.entryIdx].ops[sr.opIdx];
+        return history_.branch(activeTransfer_.isUndo).back().ops[sr.opIdx];
+    };
+
+    if (activeTransfer_.isRecovery) {
+        while (activeTransfer_.recoveryIndex > 0u) {
+            const size_t stepPos = --activeTransfer_.recoveryIndex;
+            const auto& sr = activeTransfer_.steps[stepPos];
+            auto& op = getOp(sr);
+            if (auto* hl = std::get_if<HistoryHostLeaseOp>(&op)) {
+                HistoryHostLeaseOp restoredLease = *hl;
+                for (size_t si = activeTransfer_.leaseSwaps.size(); si-- > 0;) {
+                    if (activeTransfer_.leaseSwaps[si].entryIdx == sr.entryIdx &&
+                        activeTransfer_.leaseSwaps[si].opIdx == sr.opIdx) {
+                        const auto sw = activeTransfer_.leaseSwaps[si];
+                        activeTransfer_.leaseSwaps.erase(activeTransfer_.leaseSwaps.begin() + static_cast<ptrdiff_t>(si));
+                        if (sw.newLeaseId != 0u && sw.newLeaseId != sw.original.leaseId && hostLeases_.evictLease) {
+                            hostLeases_.evictLease(sw.newLeaseId, hl->kind);
+                        }
+                        *hl = sw.original;
+                        restoredLease = sw.original;
+                        break;
+                    }
+                }
+                if (hl->flags & kLeaseHasAsyncApply) {
+                    TransferStepResult r{};
+                    r.kind       = TransferStepResult::Kind::NeedHostLease;
+                    r.lease      = restoredLease;
+                    r.isUndo     = !activeTransfer_.isUndo;
+                    r.isRollback = false;
+                    r.isRecovery = true;
+                    r.isGroup    = activeTransfer_.isGroup;
+                    r.serial     = activeTransfer_.serial;
+                    r.stepIndex  = static_cast<u32>(stepPos);
+                    r.totalSteps = static_cast<u32>(activeTransfer_.steps.size());
+                    return r;
+                }
+                if (hostLeases_.applyLease) (void)hostLeases_.applyLease(*hl, !activeTransfer_.isUndo, false);
+            } else {
+                ScopedHistoryReplay replay(historyReplay_);
+                (void)applyHistoryOp(op, !activeTransfer_.isUndo, false);
+            }
+        }
+        TransferStepResult out{};
+        out.kind       = activeTransfer_.failKind;
+        out.isUndo     = activeTransfer_.isUndo;
+        out.isRecovery = true;
+        out.serial     = activeTransfer_.serial;
+        out.error      = std::move(activeTransfer_.failError);
+        activeTransfer_.reset();
+        recomputeHistoryByteTotals();
+        return out;
+    }
+
+    while (activeTransfer_.cursor < activeTransfer_.steps.size()) {
+        const size_t stepPos = activeTransfer_.cursor;
+        const auto& sr = activeTransfer_.steps[stepPos];
+        auto& op = getOp(sr);
+        if (auto* hl = std::get_if<HistoryHostLeaseOp>(&op); hl && (hl->flags & kLeaseHasAsyncApply)) {
+            TransferStepResult r{};
+            r.kind       = TransferStepResult::Kind::NeedHostLease;
+            r.lease      = *hl;
+            r.isUndo     = activeTransfer_.isUndo;
+            r.isRollback = activeTransfer_.isRollback;
+            r.isRecovery = false;
+            r.isGroup    = activeTransfer_.isGroup;
+            r.serial     = activeTransfer_.serial;
+            r.stepIndex  = static_cast<u32>(stepPos);
+            r.totalSteps = static_cast<u32>(activeTransfer_.steps.size());
+            return r;
+        }
+        bool ok = true;
+        {
+            ScopedHistoryReplay replay(historyReplay_);
+            ok = applyHistoryOp(op, activeTransfer_.isUndo, activeTransfer_.orderUnchanged);
+        }
+        if (!ok) {
+            if (activeTransfer_.isRollback) {
+                activeTransfer_.rollbackOk = false;
+                ++activeTransfer_.cursor;
+                ++activeTransfer_.appliedCount;
+                continue;
+            }
+            activeTransfer_.failKind  = TransferStepResult::Kind::Conflict;
+            activeTransfer_.failError = "History no longer matches this document";
+            if (activeTransfer_.appliedCount > 0u) {
+                activeTransfer_.isRecovery    = true;
+                activeTransfer_.recoveryIndex = activeTransfer_.appliedCount;
+                return advanceActiveTransfer();
+            }
+            activeTransfer_.reset();
+            return {TransferStepResult::Kind::Conflict, {}, {}, activeTransfer_.isUndo, false, false, false, 0u, 0u, 0u,
+                    "History no longer matches this document"};
+        }
+        ++activeTransfer_.cursor;
+        ++activeTransfer_.appliedCount;
+    }
+
+    if (activeTransfer_.isRollback) {
+        return finishActiveRollback(activeTransfer_.rollbackOk);
+    }
+    const bool wasUndo = activeTransfer_.isUndo;
+    const u64  ser     = activeTransfer_.serial;
+    const bool wasGrp  = activeTransfer_.isGroup;
+    const u32  tot     = static_cast<u32>(activeTransfer_.steps.size());
+    finishActiveTransferSuccess();
+    TransferStepResult done{};
+    done.kind       = TransferStepResult::Kind::Done;
+    done.isUndo     = wasUndo;
+    done.isGroup    = wasGrp;
+    done.serial     = ser;
+    done.stepIndex  = tot;
+    done.totalSteps = tot;
+    return done;
+}
+
+TransferStepResult SceneStore::beginTransfer(bool isUndo) {
+    if (historyReplay_ || activeTransfer_.active) {
+        return {TransferStepResult::Kind::Conflict, {}, {}, isUndo, false, false, false, 0u, 0u, 0u, "History transfer busy"};
+    }
+    const auto replay = history_.plan(isUndo);
+    if (!replay.count) return {TransferStepResult::Kind::Empty, {}, {}, isUndo};
+    auto& entry = history_.branch(isUndo).back();
+    const u64 beforeBytes = computeEntryBytes(entry);
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        ReplayProjection projection(*this, entry.ops, beforeBytes);
+        for (size_t i = 0; i < replay.count; ++i) {
+            if (!projection.accept(entry.ops[replay.index(i)], replay.undo)) {
+                return {TransferStepResult::Kind::Conflict, {}, {}, isUndo, false, false, false, entry.seq, 0u, 0u,
+                        "History no longer matches this document"};
+            }
+        }
+        if (historyBudget_.totalLimitBytes < UINT64_MAX &&
+            editor::historyCut({1, 1}, {}, projection.bytes(), historyBudget_.totalLimitBytes).action ==
+                editor::HistoryAction::Blocked) {
+            return {TransferStepResult::Kind::BudgetExceeded, {}, {}, isUndo, false, false, false, entry.seq, 0u, 0u,
+                    "The complete history inverse exceeds the RAM budget."};
+        }
+        if (!entryHasAsyncHostLease(entry)) history_.reserveInverse(isUndo);
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+        return {TransferStepResult::Kind::BudgetExceeded, {}, {}, isUndo, false, false, false, entry.seq, 0u, 0u,
+                "Out of memory reserving history inverse"};
+    }
+#endif
+
+    // Fast synchronous path when no async host leases are present (100% Desktop + pure-native WASM entries).
+    if (!entryHasAsyncHostLease(entry)) {
+        std::vector<Guid128> oldLeases = entry.textureLeases;
+        if (!replayHistory(entry, replay)) {
+            return {TransferStepResult::Kind::Conflict, {}, {}, isUndo, false, false, false, entry.seq, 0u, 0u,
+                    "History replay failed"};
+        }
+        prepareHistoryTextureLeases(entry);
+        if (entry.textureLeases != oldLeases) {
+            adjustHistoryTextureLeases(entry, true);
+            HistoryEntry releaseTmp{};
+            releaseTmp.textureLeases = std::move(oldLeases);
+            adjustHistoryTextureLeases(releaseTmp, false);
+        }
+        const u64 afterBytes = computeEntryBytes(entry);
+        historyBytes_ = historyBytes_ > beforeBytes ? (historyBytes_ - beforeBytes) : 0u;
+        historyBytes_ = satAdd64(historyBytes_, afterBytes);
+        if (!history_.complete(isUndo, entry.seq)) {
+            return {TransferStepResult::Kind::Conflict, {}, {}, isUndo, false, false, false, entry.seq, 0u, 0u,
+                    "History commit failed"};
+        }
+        recomputeHistoryByteTotals();
+        refreshHistoryTextureBytes();
+        enforceHistoryBudget(&history_.branch(!isUndo));
+        lastHistoryReplayAction_ = isUndo ? "undo" : "redo";
+        ++historyReplayRevision_;
+        TransferStepResult done{};
+        done.kind       = TransferStepResult::Kind::Done;
+        done.isUndo     = isUndo;
+        done.isGroup    = entry.ops.size() > 1u;
+        done.serial     = entry.seq;
+        done.stepIndex  = static_cast<u32>(replay.count);
+        done.totalSteps = static_cast<u32>(replay.count);
+        return done;
+    }
+
+    // Stepped asynchronous path for entries containing async WebGPU/DOM host leases.
+    activeTransfer_.reset();
+    activeTransfer_.active           = true;
+    activeTransfer_.isUndo           = isUndo;
+    activeTransfer_.isRollback       = false;
+    activeTransfer_.isRecovery       = false;
+    activeTransfer_.isGroup          = entry.ops.size() > 1u;
+    activeTransfer_.serial           = entry.seq;
+    activeTransfer_.beforeBytes      = beforeBytes;
+    activeTransfer_.beforeUiBytes    = entry.uiBytes();
+    activeTransfer_.oldTextureLeases = entry.textureLeases;
+    activeTransfer_.steps.reserve(replay.count);
+    for (size_t i = 0u; i < replay.count; ++i) {
+        activeTransfer_.steps.push_back({0u, replay.index(i)});
+    }
+    for (auto& op : entry.ops) {
+        if (auto* item = std::get_if<HistoryRowsOp>(&op)) {
+            if (item->stepCount == entry.ops.size() && item->placementRevision == structureRevision_) {
+                activeTransfer_.orderPtr = item;
+                activeTransfer_.orderUnchanged = true;
+            }
+            break;
+        }
+    }
+    auto res = advanceActiveTransfer();
+    res.groupLeases.reserve(replay.count);
+    for (size_t i = 0u; i < replay.count; ++i) {
+        if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&entry.ops[replay.index(i)])) {
+            res.groupLeases.push_back(*hl);
+        }
+    }
+    return res;
+}
+
+TransferStepResult SceneStore::beginAtomicRollback() {
+    if (!history_.recording() || activeTransfer_.active) {
+        return {TransferStepResult::Kind::Empty, {}, {}, true, true};
+    }
+    bool anyAsync = false;
+    for (const auto& entry : history_.pending()) {
+        if (entryHasAsyncHostLease(entry)) { anyAsync = true; break; }
+    }
+    if (!anyAsync) {
+        bool restored = true;
+        const auto rollback = history_.rollback();
+        for (size_t i = 0; i < rollback.count; ++i) {
+            auto& entry = history_.pending()[rollback.index(i)];
+            if (!replayHistory(entry, editor::replayOrder(entry.ops.size(), true))) restored = false;
+        }
+        return finishActiveRollback(restored);
+    }
+
+    activeTransfer_.reset();
+    activeTransfer_.active     = true;
+    activeTransfer_.isUndo     = true;
+    activeTransfer_.isRollback = true;
+    activeTransfer_.isRecovery = false;
+    activeTransfer_.isGroup    = true;
+    activeTransfer_.rollbackOk = true;
+    activeTransfer_.serial     = history_.pending().empty() ? 0u : history_.pending().front().seq;
+    const auto rollback = history_.rollback();
+    std::vector<HistoryHostLeaseOp> groupLeases;
+    for (size_t i = 0u; i < rollback.count; ++i) {
+        const size_t eIdx = rollback.index(i);
+        const auto& entry = history_.pending()[eIdx];
+        const auto ord = editor::replayOrder(entry.ops.size(), true);
+        for (size_t j = 0u; j < ord.count; ++j) {
+            const size_t opIdx = ord.index(j);
+            activeTransfer_.steps.push_back({eIdx, opIdx});
+            if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&entry.ops[opIdx])) {
+                groupLeases.push_back(*hl);
+            }
+        }
+    }
+    auto res = advanceActiveTransfer();
+    res.groupLeases = std::move(groupLeases);
+    return res;
+}
+
+TransferStepResult SceneStore::stepTransfer(bool hostOk,
+                                            std::optional<HistoryHostLeaseOp> updatedLease,
+                                            std::string hostError) {
+    if (!activeTransfer_.active) {
+        return {TransferStepResult::Kind::Empty};
+    }
+    if (activeTransfer_.isRecovery) {
+        return advanceActiveTransfer();
+    }
+    if (activeTransfer_.cursor >= activeTransfer_.steps.size()) {
+        return advanceActiveTransfer();
+    }
+    const size_t stepPos = activeTransfer_.cursor;
+    const auto& sr = activeTransfer_.steps[stepPos];
+    auto& op = activeTransfer_.isRollback
+        ? history_.pending()[sr.entryIdx].ops[sr.opIdx]
+        : history_.branch(activeTransfer_.isUndo).back().ops[sr.opIdx];
+    auto* hl = std::get_if<HistoryHostLeaseOp>(&op);
+    if (!hl) {
+        return advanceActiveTransfer();
+    }
+
+    if (!hostOk) {
+        if (activeTransfer_.isRollback) {
+            activeTransfer_.rollbackOk = false;
+            ++activeTransfer_.cursor;
+            ++activeTransfer_.appliedCount;
+            return advanceActiveTransfer();
+        }
+        activeTransfer_.failKind  = TransferStepResult::Kind::Conflict;
+        activeTransfer_.failError = hostError.empty() ? "Host history replay failed" : std::move(hostError);
+        if (activeTransfer_.appliedCount > 0u) {
+            activeTransfer_.isRecovery    = true;
+            activeTransfer_.recoveryIndex = activeTransfer_.appliedCount;
+            return advanceActiveTransfer();
+        }
+        TransferStepResult out{};
+        out.kind   = activeTransfer_.failKind;
+        out.isUndo = activeTransfer_.isUndo;
+        out.serial = activeTransfer_.serial;
+        out.error  = std::move(activeTransfer_.failError);
+        activeTransfer_.reset();
+        return out;
+    }
+
+    if (!activeTransfer_.isRollback && updatedLease.has_value()) {
+        if (updatedLease->uiBytes > 0u) {
+            const u64 nextStagedUi = satAdd64(activeTransfer_.stagedUiBytes, updatedLease->uiBytes);
+            const u64 fixedBytes   = satAdd64(hostReservedBytes_, hostExternalBytes_);
+            if (!admitHostTransfer(activeTransfer_.isUndo, nextStagedUi, fixedBytes)) {
+                if (updatedLease->leaseId != 0u && updatedLease->leaseId != hl->leaseId && hostLeases_.evictLease) {
+                    hostLeases_.evictLease(updatedLease->leaseId, updatedLease->kind);
+                }
+                activeTransfer_.failKind  = TransferStepResult::Kind::BudgetExceeded;
+                activeTransfer_.failError = "The complete history inverse exceeds the RAM budget.";
+                if (activeTransfer_.appliedCount > 0u) {
+                    activeTransfer_.isRecovery    = true;
+                    activeTransfer_.recoveryIndex = activeTransfer_.appliedCount;
+                    return advanceActiveTransfer();
+                }
+                TransferStepResult out{};
+                out.kind   = activeTransfer_.failKind;
+                out.isUndo = activeTransfer_.isUndo;
+                out.serial = activeTransfer_.serial;
+                out.error  = std::move(activeTransfer_.failError);
+                activeTransfer_.reset();
+                return out;
+            }
+            activeTransfer_.stagedUiBytes = nextStagedUi;
+        }
+        activeTransfer_.leaseSwaps.push_back({sr.entryIdx, sr.opIdx, *hl, updatedLease->leaseId});
+        *hl = *updatedLease;
+    }
+
+    ++activeTransfer_.cursor;
+    ++activeTransfer_.appliedCount;
+    return advanceActiveTransfer();
+}
+
+bool SceneStore::transferHistory(bool isUndo) {
+    const auto res = beginTransfer(isUndo);
+    return res.kind == TransferStepResult::Kind::Done;
 }
 
 bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {

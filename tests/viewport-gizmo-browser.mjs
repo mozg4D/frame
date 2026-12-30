@@ -559,7 +559,7 @@ export {objectEnableChecks, objectEnableArtworkChecks};
 // Viewport connected
 export async function viewportConnectedBrowserChecks(page){
  const checks=[],timings=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),state=()=>call('scene.inspect'),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
- const total=s=>s.selection.counts.reduce((a,b)=>a+b,0),history=()=>page.evaluate(()=>({undo:undoStack.length,redo:redoStack.length}));
+ const total=s=>s.selection.counts.reduce((a,b)=>a+b,0),history=()=>page.evaluate(()=>{const s=frameSessionHistory(2);return {undo:s.undoDepth,redo:s.redoDepth};});
  try{
   await page.keyboard.press('Escape');await call('render.stop');let s=await state();if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(n=>!n.parent).map(n=>n.hash)});
   for(const storage of ['auto','texture']){

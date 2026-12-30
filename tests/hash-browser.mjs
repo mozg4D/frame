@@ -86,7 +86,7 @@ try{
  await call('scene.delete',{ids:[b.hash]});check('Deleting the last shared owner removes its material',!await has(shared.uid));
  await call('edit.history',{action:'undo'});check('Undo restores the last shared owner and material',await has(shared.uid));
  check('UI Undo and Redo retain valid binary HASH snapshots and compact group journals',await page.evaluate(()=>{
-   const saved = [...undoStack,...redoStack];
+   const saved = frameRetainedSnapshots();
    let full = 0, groups = 0, bytes = 0;
    for (const entry of saved) {
      if (!(entry instanceof Uint8Array)) return false;

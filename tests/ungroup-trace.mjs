@@ -69,9 +69,8 @@ function verify(events, {calls,atomic=false,rollback=false,early=false}) {
   if (writes && !rollback) {
     assert.ok(end.revision>start.revision,'Commit did not advance the document revision');
     assert.equal(end.selected,calls.at(-1));
-    // Browser atomic groups retain a snapshot per staged edit. The EXE
-    // merges journals. Verify logical depth separately with one live Undo.
-    assert.equal(end.undo,start.undo+(atomic && !('selectionRevision' in start)?writes:1));
+    // Both PWA and EXE merge atomic batches into one SceneStore HistoryEntry.
+    assert.equal(end.undo,start.undo+1);
   } else {
     assert.equal(end.selected,start.selected);
     assert.equal(end.undo,start.undo);

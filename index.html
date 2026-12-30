@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-ktdpCcmBwTh4P2vxWDGZIhDsndqkz+mWjSgfKL25pzU=">
-<meta name="frame-version" content="2026 30 dec 15:30">
+<meta name="frame-wasm" content="sha256-nVo4o4yx6N3sgcNXmXkK6l3aaEg8pNzbBJcOKt6MDlQ=">
+<meta name="frame-version" content="2026 30 dec 16:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -12725,7 +12725,10 @@ const buttonIcons = {tabPlugins:'ICO_PLUGINS',
 for (const [id, key] of Object.entries(buttonIcons)) $(id).innerHTML = icons[key];
 
 let nodes=[], serial=0, selected=new Set(), selectedTag=null, focusId=null, activeTab='tabAttributes', activeMaterial=0;
-let undoStack=[], redoStack=[], clipboard=[], playing=0;
+const frameHostLeases=new Map();
+let clipboard=[], playing=0, frameLastHistorySerial=0, frameBatchContext=null;
+const frameRetainedSnapshots=()=>[...frameHostLeases.values()].filter(l=>l.uiSnapshot).map(l=>l.uiSnapshot);
+const frameRetainedUiBytes=()=>{let n=0;for(const l of frameHostLeases.values())if(l.kind===1)n+=l.uiBytes||0;return n;};
 let selectedTags=new Set(),anchorId=null,anchorTag=null,numericSession=null,treeGesture=null,foldSnapshot=null,treeAllFolded=false;
 let selectionArea='objects';
 const textureImages=new Map(),materialThumbnails=new Map();
@@ -12919,7 +12922,7 @@ const FramePluginRecords=(()=>{
   function live(){return new Set(nodes.flatMap(n=>Object.values(n.pluginRecords||{}).map(r=>resource(r).id)));}
   function history() {
     const ids = new Set();
-    for (const snapshot of [...undoStack, ...redoStack])
+    for (const snapshot of frameRetainedSnapshots())
       for (const id of FrameHash.references(snapshot))
       if (leases.has(id)) ids.add(id);
     for (const record of window.frameEngine?.pluginHistoryRecords?.() || [])
@@ -16719,7 +16722,7 @@ function framePublishPropertyWrites(changes, replay=false, before=null) {
   else{
     if(visible.length)frameSyncEngineVisibilityFast(visible);
     frameQueuePropertyRefresh(changes);
-    if(!frameAtomicHistory&&!window.frameEngine?.replayingHistoryGroup)frameRefreshProperties();
+    if(!frameBatchContext&&!window.frameEngine?.replayingHistoryGroup)frameRefreshProperties();
   }
 }
 function frameWriteProperties(rows) {
@@ -16881,54 +16884,48 @@ const frameHistoryBudget = (() => {
     bytes = [256, 512, 1024][tier] * MiB;
   return Object.freeze({ bytes, uiBytes: bytes / 4, uiSlot: 192 });
 })();
-function frameSnapshotBytes(stack){
-  return stack.reduce((n,s)=>n+s.byteLength,stack.length*frameHistoryBudget.uiSlot);
+window.frameUIUndoBytes=()=>frameRetainedUiBytes()+FramePluginRecords.bytes();
+function frameApplySessionEvictions(evicted){
+  if(!evicted?.length)return;
+  if(window.frameEngine?.releaseHostLeases)window.frameEngine.releaseHostLeases(evicted);
+  else for(const id of evicted)frameHostLeases.delete(id);
+  FramePluginRecords.collect();
+  window.frameEngine?.collectPolygonVersions?.();
 }
-window.frameUIUndoBytes=()=>frameSnapshotBytes(undoStack)+frameSnapshotBytes(redoStack)+FramePluginRecords.bytes();
-function frameTrimUIUndo() {
-  const transfer=arguments[0];
+function frameSessionHistory(op,opts){
+  const w=globalThis.frameWasm;
+  if(!w?.isReady?.())return null;
+  const res=w.editorSessionHistory(w.editorSession(),op,opts);
+  if(res?.ok){
+    if(op===2)frameLastHistorySerial=res.lastSerial;
+    else if(op===3&&res.leaseId)frameLastHistorySerial=res.leaseId;
+    else if(op===9&&res.value)frameLastHistorySerial=Math.max(frameLastHistorySerial,(opts?.firstLeaseId||0)+1);
+  }
+  if(res?.evicted?.length)frameApplySessionEvictions(res.evicted);
+  return res;
+}
+function frameLastUiLeaseSnapshot(){
+  const direct=frameHostLeases.get(frameLastHistorySerial);
+  if(direct?.kind===1&&direct.uiSnapshot)return direct.uiSnapshot;
+  const rows=frameSessionHistory(22,{branchKind:1})?.rows;
+  if(rows)for(let i=rows.length-1;i>=0;i--)if(rows[i].kind===1)return frameHostLeases.get(rows[i].leaseId)?.uiSnapshot||null;
+  return null;
+}
+function frameTrimHistory(transfer){
   if(window.frameEngine?.replayingHistoryGroup&&!transfer)return;
-  const batch=window.frameAtomicPending?.();
-  const reserve=total=>window.frameEngine?.reserveUIUndo?.(total)??frameHistoryBudget.bytes;
-  const {uiBytes}=frameHistoryBudget;
-  if(batch){
-    const total=batch.snapshots+batch.redoBytes+FramePluginRecords.bytes();
-    if(total>reserve(total)||batch.snapshots+batch.redoBytes>uiBytes)batch.over=true;
+  const actualUi=frameRetainedUiBytes(),pluginBytes=FramePluginRecords.bytes();
+  const extBytes=Math.max(pluginBytes,(window.frameUIUndoBytes?.()??0)-actualUi);
+  const reservedBytes=window.frameEngine?.undoReservedBytesValue?.()??0;
+  if(frameBatchContext){
+    frameSessionHistory(1,{reservedBytes,externalBytes:extBytes});
+    if(frameBatchContext.failBudget)frameSessionHistory(21);
     return;
   }
-  let total=window.frameUIUndoBytes(),limit=reserve(total);
-  // A reservation can retire an archived member of the same transaction.
-  if(total>limit)total=window.frameUIUndoBytes();
-  const actualUi=frameSnapshotBytes(undoStack)+frameSnapshotBytes(redoStack),pluginBytes=FramePluginRecords.bytes();
-  const testUiInflation=Math.max(0,total-actualUi-pluginBytes);
-  if(testUiInflation===0&&globalThis.frameWasm?.journal?.trim&&window.frameEngine?.retireHistoryThrough){
-    const keepUndoEntries=transfer&&!transfer.back?1:0;
-    const keepRedoEntries=transfer?.back?1:(!transfer&&redoStack.length?globalThis.frameWasm.journal.keepRedoEntries():0);
-    const reservedOther=window.frameEngine?.undoReservedBytesValue?.()??0;
-    const cuts=globalThis.frameWasm.journal.trim(keepUndoEntries,keepRedoEntries,pluginBytes,reservedOther);
-    for(const cut of cuts)window.frameEngine.retireHistoryThrough(cut.throughSeq,cut.fromUndo,true);
-    total=window.frameUIUndoBytes();
-    limit=reserve(total);
-    if(total>limit)total=window.frameUIUndoBytes();
-  }
-  while(total>Math.min(limit,uiBytes)){
-    const capacity=Math.min(limit,uiBytes+FramePluginRecords.bytes());
-    if(total<=capacity)break;
-    const keepUndo=transfer&&!transfer.back?transfer.count:0;
-    let keepRedo=transfer?.back?transfer.count:0;
-    if(!transfer&&redoStack.length)keepRedo=globalThis.frameWasm.journal.keepRedo();
-    const cut=globalThis.frameWasm.historyCut(undoStack.length,redoStack.length,keepUndo,keepRedo,total,capacity);
-    if(cut){
-      const [stack,seq]=cut>0?[undoStack,frameUIUndoSequence]:[redoStack,frameUIRedoSequence];
-      const n=Math.abs(cut),through=seq[n-1];
-      stack.splice(0,n);
-      seq.splice(0,n);
-      window.frameEngine?.retireHistoryThrough?.(through,cut>0);
-    }else if(total<=limit||!window.frameEngine?.retirePluginHistory?.())break;
-    total=window.frameUIUndoBytes();
-    limit=reserve(total);
-    if(total>limit)total=window.frameUIUndoBytes();
-  }
+  const st=frameSessionHistory(2);
+  if(!st?.ok)return;
+  const keepUndo=transfer&&!transfer.back?1:0;
+  const keepRedo=transfer?.back?1:(!transfer?st.keepRedoUiEntryCount:0);
+  frameSessionHistory(10,{keepUndo,keepRedo,externalBytes:extBytes,reservedBytes});
   FramePluginRecords.collect();
   window.frameEngine?.collectPolygonVersions?.();
 }
@@ -16985,20 +16982,23 @@ function checkpoint(before) {
   if (arguments[1]?.preserveSelection) old.preserveSelection = true;
   if (edits || arguments[1]?.groupEdits || arguments[1]?.preserveSelection || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
     before = FrameHash.snapshot(old);
-  undoStack.push(before);
-  const batch=window.frameAtomicPending?.();
   const entryBytes=before.byteLength+frameHistoryBudget.uiSlot;
-  if(batch)batch.snapshots+=entryBytes;
-  if (old.parentEdits || old.groupEdits || old.rowOrder || old.instanceEdit || old.propertyBatch || old.historyBatch) frameHierarchySnapshots.add(before);
-  // A full metadata snapshot in a batch carries payloads for the same
-  // objects. It has no authority to insert or remove a missing owner.
-  if (window.frameAtomicPending?.() && old.nodes?.length === nodes.length &&
-      old.nodes.every((n,i)=>n.nativeHash===nodes[i].nativeHash)) frameStableRows.add(before);
-  if (removedCards) frameTextureRemovalHistory.set(before, removedCards);
-  frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.(entryBytes) || 0);
-  redoStack = [];
-  frameUIRedoSequence = [];
-  frameTrimUIUndo();
+  const actualUi=frameRetainedUiBytes(),pluginBytes=FramePluginRecords.bytes();
+  const extBytes=Math.max(pluginBytes,(window.frameUIUndoBytes?.()??0)-actualUi);
+  const reservedBytes=window.frameEngine?.undoReservedBytesValue?.()??0;
+  frameSessionHistory(1,{reservedBytes,externalBytes:extBytes});
+  const commitRes=frameSessionHistory(3,{kind:1,approxBytes:entryBytes,uiBytes:entryBytes,flags:2,label:'UI'});
+  const leaseId=commitRes?.leaseId||0;
+  if(leaseId){
+    frameHostLeases.set(leaseId,{id:leaseId,kind:1,uiSnapshot:before,bytes:entryBytes,uiBytes:entryBytes});
+    if (old.parentEdits || old.groupEdits || old.rowOrder || old.instanceEdit || old.propertyBatch || old.historyBatch) frameHierarchySnapshots.add(before);
+    // A full metadata snapshot in a batch carries payloads for the same
+    // objects. It has no authority to insert or remove a missing owner.
+    if (frameBatchContext && old.nodes?.length === nodes.length &&
+        old.nodes.every((n,i)=>n.nativeHash===nodes[i].nativeHash)) frameStableRows.add(before);
+    if (removedCards) frameTextureRemovalHistory.set(before, removedCards);
+  }
+  frameTrimHistory();
   if (shapes) framePublishShapes(shapes);
   else if (!old.propertyBatch && !old.instanceEdit && !old.historyBatch) {
     frameSyncMaterials();
@@ -17113,55 +17113,48 @@ function restore(value, heldAnimation = null) {
   } finally {
     frameUITransaction--; }
 }
-// UI metadata and GPU edits share one chronological command sequence.
-let frameUIUndoSequence=[],frameUIRedoSequence=[],frameAtomicHistory=null;
-window.frameAtomicPending=()=>frameAtomicHistory;
-window.frameSwapUIRedo=next=>{const saved={stack:redoStack,seq:frameUIRedoSequence};redoStack=next?next.stack:[];frameUIRedoSequence=next?next.seq:[];return saved;};
+// UI metadata and GPU edits share one C++23 SceneStore::HistoryJournal<HistoryEntry>.
+window.frameAtomicPending=()=>frameBatchContext;
 const frameTextureRemovalHistory=new WeakMap(),frameStableRows=new WeakSet();
 const frameHierarchySnapshots=new WeakSet();
-window.frameClearUIRedo=()=>{redoStack=[];frameUIRedoSequence=[];};
-window.frameHistorySequence=back=>(back?frameUIUndoSequence:frameUIRedoSequence).at(-1)||0;
-async function frameUndoUI(back) {
-  const from = back ? undoStack : redoStack, to = back ? redoStack : undoStack,
-    a = back ? frameUIUndoSequence : frameUIRedoSequence,
-    b = back ? frameUIRedoSequence : frameUIUndoSequence;
-  if (!from.length) return;
-  const target = from.at(-1), state = FrameHash.openSnapshot(target);
+async function frameApplyUiLease(lease, back, plan, opts = {}) {
+  if (!lease?.uiSnapshot) throw Object.assign(Error('Missing UI history lease'), { code: 'HISTORY_CONFLICT' });
+  const target = lease.uiSnapshot, state = FrameHash.openSnapshot(target);
+  const { isGroup = false, isRollback = false, isRecovery = false, admit = null } = opts;
   if (state.propertyBatch) {
-    const writes=arguments[1]?.get(target)?.properties??window.frameEngine.preparePropertyWrite(state.propertyBatch,back);
-    const admitted=arguments[2]?arguments[2](target):target;
-    framePublishPropertyWrites(writes.map(({hash,patch})=>[frameNodeByHash(hash),patch]),true);
-    from.pop();
-    to.push(admitted);
-    b.push(a.pop()||0);
-    if(!arguments[2])frameTrimUIUndo();
-    return;
+    const writes = plan?.get(target)?.properties ?? window.frameEngine.preparePropertyWrite(state.propertyBatch, back);
+    if (admit) admit(target);
+    framePublishPropertyWrites(writes.map(({ hash, patch }) => [frameNodeByHash(hash), patch]), true);
+    return { leaseId: lease.id, approxBytes: lease.bytes, uiBytes: lease.uiBytes, kind: 1, flags: 2 };
   }
   if (state.historyBatch) {
-    const writes = arguments[1]?.get(target)?.historyBatch ?? window.frameEngine.prepareHistoryBatchWrite(state.historyBatch, back);
-    const admitted = arguments[2] ? arguments[2](target) : target;
+    const writes = plan?.get(target)?.historyBatch ?? window.frameEngine.prepareHistoryBatchWrite(state.historyBatch, back);
+    if (admit) admit(target);
     framePublishHistoryBatch(writes);
-    from.pop();
-    to.push(admitted);
-    b.push(a.pop() || 0);
-    if (!arguments[2]) frameTrimUIUndo();
-    return;
+    return { leaseId: lease.id, approxBytes: lease.bytes, uiBytes: lease.uiBytes, kind: 1, flags: 2 };
   }
-  const writes = arguments[1]?.get(target) ?? window.frameEngine?.prepareHistoryWrite?.(state, back);
+  const writes = plan?.get(target) ?? window.frameEngine?.prepareHistoryWrite?.(state, back);
   if (state.parentOnly || state.groupOnly || state.instanceEdit) {
-    const reverse = window.frameEngine.exchangeHierarchyEdit(state, writes, arguments[2]);
+    const reverse = window.frameEngine.exchangeHierarchyEdit(state, writes, admit);
     frameHierarchySnapshots.add(reverse);
-    from.pop();
-    to.push(reverse);
-    b.push(a.pop() || 0);
-    if (!arguments[2]) frameTrimUIUndo();
-    return;
+    if (isRecovery && lease.pendingOriginal) {
+      lease.uiSnapshot = lease.pendingOriginal.uiSnapshot;
+      lease.bytes = lease.pendingOriginal.bytes;
+      lease.uiBytes = lease.pendingOriginal.uiBytes;
+      lease.pendingOriginal = null;
+    } else {
+      if (isGroup && !isRollback && !isRecovery) {
+        lease.pendingOriginal = { uiSnapshot: target, bytes: lease.bytes, uiBytes: lease.uiBytes };
+      }
+      lease.uiSnapshot = reverse;
+      lease.bytes = reverse.byteLength + frameHistoryBudget.uiSlot;
+      lease.uiBytes = lease.bytes;
+    }
+    return { leaseId: lease.id, approxBytes: lease.bytes, uiBytes: lease.uiBytes, kind: 1, flags: 2 };
   }
   FrameAuthorData.preflightHistory(state);
-  // An empty inverse must clear the components restored by Undo. An
-  // absent field still means this record carries no spline selection.
   const rawOpposite = state.nativeComponents && window.frameEngine?.snapshotComponents ?
-    await window.frameEngine.snapshotComponents() : snapshot({captureEmptySpline:!!state.splineComponents}),
+    await window.frameEngine.snapshotComponents() : snapshot({ captureEmptySpline: !!state.splineComponents }),
     removal = frameTextureRemovalHistory.get(target),
     needsPatch = !!(state.parentEdits || state.groupEdits || state.preserveSelection || state.preserveCameraFrames?.length || state.timeline?.restoreFrame ||
       state.timeline?.restoreTotal);
@@ -17178,17 +17171,23 @@ async function frameUndoUI(back) {
       reverse = FrameHash.snapshot(opposite);
     }
   }
-  if (arguments[2]) reverse = arguments[2](reverse);
-  from.pop();
-  to.push(reverse);
-  if (state.parentEdits || state.groupEdits) frameHierarchySnapshots.add(reverse);
-  if (frameStableRows.has(target)) frameStableRows.add(reverse);
-  const seqVal = a.pop() || 0;
-  b.push(seqVal);
-  if (seqVal && reverse.byteLength !== target.byteLength) {
-    const nb = reverse.byteLength + frameHistoryBudget.uiSlot;
-    globalThis.frameWasm?.journal?.updateBytes?.(back, seqVal, nb, nb);
+  if (admit) reverse = admit(reverse);
+  const restoredOrig = isRecovery && lease.pendingOriginal ? lease.pendingOriginal : null;
+  if (restoredOrig) {
+    lease.uiSnapshot = restoredOrig.uiSnapshot;
+    lease.bytes = restoredOrig.bytes;
+    lease.uiBytes = restoredOrig.uiBytes;
+    lease.pendingOriginal = null;
+  } else {
+    if (isGroup && !isRollback && !isRecovery) {
+      lease.pendingOriginal = { uiSnapshot: target, bytes: lease.bytes, uiBytes: lease.uiBytes };
+    }
+    lease.uiSnapshot = reverse;
+    lease.bytes = reverse.byteLength + frameHistoryBudget.uiSlot;
+    lease.uiBytes = lease.bytes;
   }
+  if (state.parentEdits || state.groupEdits) frameHierarchySnapshots.add(lease.uiSnapshot);
+  if (frameStableRows.has(target)) frameStableRows.add(lease.uiSnapshot);
   let next = target;
   if (state.timeline) {
     const total = state.timeline.restoreTotal ? state.timeline.total : timelineTotal,
@@ -17201,13 +17200,28 @@ async function frameUndoUI(back) {
   restore(next, null, writes);
   if (removal) {
     if (back) frameRestoreTextureCards(removal);
-    frameTextureRemovalHistory.set(reverse,
+    frameTextureRemovalHistory.set(lease.uiSnapshot,
       back ? removal : framePruneTextureCards(opposite.materials, opposite.nodes)
     );
   }
-  if (!arguments[2]) frameTrimUIUndo();
+  return { leaseId: lease.id, approxBytes: lease.bytes, uiBytes: lease.uiBytes, kind: 1, flags: 2 };
 }
-function history(back){if(window.frameEngine?.scene)return (back?window.frameEngine.undoEdit():window.frameEngine.redoEdit()).catch(fileOperationError);frameUndoUI(back);}
+async function frameReplayUiOnly(back) {
+  let step = frameSessionHistory(12, { isUndo: back });
+  if (!step?.ok || step.kind === 0) return false;
+  while (step.kind === 2) {
+    const lease = frameHostLeases.get(step.lease.leaseId);
+    try {
+      const upd = await frameApplyUiLease(lease, step.isUndo, null, { isGroup: step.isGroup, isRollback: step.isRollback, isRecovery: step.isRecovery });
+      step = frameSessionHistory(13, { hostOk: true, updatedLease: upd });
+    } catch (err) {
+      step = frameSessionHistory(13, { hostOk: false, hostError: err.message });
+    }
+  }
+  if (step.kind === 1) { frameTrimHistory({ back }); return true; }
+  throw Object.assign(Error(step.error || 'History replay failed'), { code: step.kind === 4 ? 'HISTORY_BUDGET' : 'HISTORY_CONFLICT' });
+}
+function history(back){if(window.frameEngine?.scene)return (back?window.frameEngine.undoEdit():window.frameEngine.redoEdit()).catch(fileOperationError);return frameReplayUiOnly(back).catch(fileOperationError);}
 
 function descendants(id){
   const byParent=(frameReadNodeIndex?.nodes===nodes&&frameReadNodeIndex.count===nodes.length?frameReadNodeIndex:frameLoadNodes()||frameHierarchyIndex()).byParent;
@@ -19787,7 +19801,7 @@ function finishTreePaint(g, commit) {
     if (enable) render();
     else {
       frameQueuePropertyRefresh(changes);
-      if (!frameAtomicHistory && !window.frameEngine?.replayingHistoryGroup) frameRefreshProperties();
+      if (!frameBatchContext && !window.frameEngine?.replayingHistoryGroup) frameRefreshProperties();
     }
     return;
   }
@@ -20865,7 +20879,7 @@ function frameSameMaterialAsset(a,b){
 }
 function frameImageRetention(){
   const shelf = new Set([...$('texGrid').children].map(card => card.dataset.texture)),
-    history = [...undoStack, ...redoStack, ...frameHistoryPins],
+    history = [...frameRetainedSnapshots(), ...frameHistoryPins],
     nativeHistory = window.frameEngine?.materialHistoryReferences?.() || new Set(),
     clipboardRefs = new Set(materialClipboard.flatMap(m =>
         [m.texture, m.opacityTexture, ...frameMapFields.map(k => m[k])])),
@@ -21637,9 +21651,9 @@ async function loadMaterialTexture(url,slot='map',material=materials[activeMater
 }
 function removeMaterialTexture(slot, target = frameMaterialEditTarget(materials[activeMaterial])) {
   const material = materials[activeMaterial], previous = [{ ...material }],
-    before = undoStack.at(-1);
+    before = frameLastUiLeaseSnapshot();
   commit(()=>frameEditTexture(editableMaterial(material,target),slot),false);
-  const entry = undoStack.at(-1), cards = framePruneTextureCards(previous);
+  const entry = frameLastUiLeaseSnapshot(), cards = framePruneTextureCards(previous);
   if (entry && entry !== before) frameTextureRemovalHistory.set(entry, cards);
   frameTextureRefresh();
 }
@@ -23259,7 +23273,7 @@ const FrameFileSources=(()=>{
         t => materials[t.material || 0]?.uid || t.materialUID
       ))),
     pinned = new Set(window.frameEngine?.materialHistoryReferences?.() || []);
-  for (const value of [...undoStack, ...redoStack, ...frameHistoryPins])
+  for (const value of [...frameRetainedSnapshots(), ...frameHistoryPins])
     for (const id of FrameHash.references(value)) pinned.add(id);
   for (const m of materialClipboard) used.add(m.uid);
   for (const [id] of FrameMorph.sceneChannels())
@@ -38905,7 +38919,8 @@ const {FrameWasmCore,measureClearance}=(()=>{
       compileMs=+(performance.now()-t0).toFixed(2);loadError=null;
       FrameHash.attachWasm(createHashBridge({ex,mem,alloc:allocCopy,takeBytes},stats));
       globalThis.FrameSpline?.attachWasm?.(api);
-      if(typeof frameHistoryBudget==='object'&&frameHistoryBudget)journal.configure(frameHistoryBudget);
+      if(typeof frameHistoryBudget==='object'&&frameHistoryBudget)
+        api.editorSessionHistory(api.editorSession(),0,{totalLimit:frameHistoryBudget.bytes,uiLimit:frameHistoryBudget.uiBytes,uiSlot:frameHistoryBudget.uiSlot,hysteresisDenom:0,exactHostLeaseBytes:true});
       const hwCat=spHelpers.hardwareCatalogue(ex,mem);
       if(typeof boltLabels==='object'&&boltLabels)Object.assign(boltLabels,hwCat.boltLabels);
       if(typeof carPaintPresets==='object'&&carPaintPresets)Object.assign(carPaintPresets,hwCat.carPaintPresets);
@@ -39408,201 +39423,12 @@ const {FrameWasmCore,measureClearance}=(()=>{
   }
   const spHelpers=createSplineWasmHelpers(td,te);
   let mainAffine=null;
-  // Payload serials refer to live host leases. Read each reply before the
-  // next call and refresh the view after any WASM memory growth.
-  const historyLanes=['ui','metadata','geometry'];
-  const historyLabels=['','UI','Transform','Position','Copy','Geometry','Atomic Batch'];
   const MAX_U64=0xffffffffffffffffn;
-  function journalBinCall(cmd,payload=null,throwOnError=true){
-    requireReady();
-    let ptr=0,len=payload?payload.byteLength:0;
-    if(len){
-      ptr=ex.frame_wasm_alloc(len)>>>0;
-      if(!ptr)throw Error('Frame WASM OOM');
-    }
-    try{
-      if(len)new Uint8Array(mem.buffer,ptr,len).set(payload);
-      const h=ex.frame_wasm_journal_v2(cmd,ptr,len)>>>0;
-      if(!h){
-        if(!throwOnError)return null;
-        throw Object.assign(Error(lastErr()||'Stale history transaction'),{code:'HISTORY_CONFLICT'});
-      }
-      return takeBytes(h);
-    }finally{if(ptr)ex.frame_wasm_free(ptr);}
-  }
   function u64Safe(v){
     if(typeof v==='bigint')return v<0n?0n:v;
-    if(!Number.isFinite(v)||v<0)return 0n;
+    if(!Number.isFinite(v)||v<0)return v===Infinity?MAX_U64:0n;
     return v>=9007199254740991?MAX_U64:BigInt(Math.trunc(v));
   }
-  const journal=Object.freeze({
-    configure(policy){
-      if(!ex)return 0;
-      const b=new Uint8Array(32),dv=new DataView(b.buffer);
-      dv.setBigUint64(0,policy?.bytes==null?MAX_U64:u64Safe(policy.bytes),true);
-      dv.setBigUint64(8,policy?.uiBytes==null?MAX_U64:u64Safe(policy.uiBytes),true);
-      dv.setBigUint64(16,u64Safe(policy?.uiSlot??192),true);
-      dv.setBigUint64(24,u64Safe(policy?.hysteresisDenom??0),true);
-      journalBinCall(0,b);
-      return 1;
-    },
-    setReservations(reserved=0,external=0){
-      const b=new Uint8Array(16),dv=new DataView(b.buffer);
-      dv.setBigUint64(0,u64Safe(reserved),true);
-      dv.setBigUint64(8,u64Safe(external),true);
-      journalBinCall(18,b);
-      return 1;
-    },
-    record(label,bytes=0){
-      const kind=historyLabels.indexOf(label);
-      if(kind<1||kind>5)throw Error('Invalid history storage');
-      const b=new Uint8Array(16),dv=new DataView(b.buffer);
-      dv.setUint32(0,kind,true);
-      dv.setUint32(4,0,true);
-      dv.setBigUint64(8,u64Safe(bytes),true);
-      const out=journalBinCall(2,b);
-      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
-    },
-    begin(count,extraReserve=0){
-      const b=new Uint8Array(16),dv=new DataView(b.buffer);
-      dv.setUint32(0,count>>>0,true);
-      dv.setUint32(4,0,true);
-      dv.setBigUint64(8,u64Safe(extraReserve),true);
-      journalBinCall(3,b);
-      return 1;
-    },
-    tryBegin(count,extraReserve=0){
-      const b=new Uint8Array(16),dv=new DataView(b.buffer);
-      dv.setUint32(0,count>>>0,true);
-      dv.setUint32(4,0,true);
-      dv.setBigUint64(8,u64Safe(extraReserve),true);
-      return journalBinCall(3,b,false)!==null;
-    },
-    commit(scratchBytes=0){
-      const b=new Uint8Array(8),dv=new DataView(b.buffer);
-      dv.setBigUint64(0,u64Safe(scratchBytes),true);
-      const out=journalBinCall(4,b);
-      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
-    },
-    tryCommit(scratchBytes=0){
-      const b=new Uint8Array(8),dv=new DataView(b.buffer);
-      dv.setBigUint64(0,u64Safe(scratchBytes),true);
-      const out=journalBinCall(4,b,false);
-      return out?Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true)):-1;
-    },
-    pending(){
-      const out=journalBinCall(5);
-      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
-    },
-    cancel(){journalBinCall(6);return 1;},
-    clear(){if(ex)journalBinCall(7);},
-    plan(back,recover=0){
-      const b=new Uint8Array(16),dv=new DataView(b.buffer);
-      dv.setUint32(0,back?1:0,true);
-      dv.setUint32(4,0,true);
-      dv.setBigUint64(8,u64Safe(recover),true);
-      const out=journalBinCall(8,b);
-      const rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
-      const serial=Number(rv.getBigUint64(0,true)),group=Number(rv.getBigUint64(8,true)),count=rv.getUint32(16,true);
-      if(!count)return [];
-      const steps=[];
-      for(let i=0;i<count;i++){
-        const at=24+i*16;
-        const sequence=Number(rv.getBigUint64(at,true));
-        const kind=historyLanes[rv.getUint32(at+8,true)];
-        steps.push({kind,sequence,group});
-      }
-      steps.serial=serial;
-      return steps;
-    },
-    admitTransfer(back,incomingUiBytes,fixedBytes=0){
-      const b=new Uint8Array(24),dv=new DataView(b.buffer);
-      dv.setUint32(0,back?1:0,true);
-      dv.setUint32(4,0,true);
-      dv.setBigUint64(8,u64Safe(incomingUiBytes),true);
-      dv.setBigUint64(16,u64Safe(fixedBytes),true);
-      const out=journalBinCall(9,b);
-      return new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(0,true)!==0;
-    },
-    complete(back,serial){
-      const b=new Uint8Array(16),dv=new DataView(b.buffer);
-      dv.setUint32(0,back?1:0,true);
-      dv.setUint32(4,0,true);
-      dv.setBigUint64(8,u64Safe(serial),true);
-      journalBinCall(10,b);
-      return 1;
-    },
-    retire(back,id){
-      const b=new Uint8Array(16),dv=new DataView(b.buffer);
-      dv.setUint32(0,back?1:0,true);
-      dv.setUint32(4,0,true);
-      dv.setBigUint64(8,u64Safe(id),true);
-      const out=journalBinCall(11,b);
-      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
-    },
-    trim(keepUndo,keepRedo,externalBytes=0,reservedBytes=0){
-      const b=new Uint8Array(24),dv=new DataView(b.buffer);
-      dv.setUint32(0,keepUndo>>>0,true);
-      dv.setUint32(4,keepRedo>>>0,true);
-      dv.setBigUint64(8,u64Safe(externalBytes),true);
-      dv.setBigUint64(16,u64Safe(reservedBytes),true);
-      const out=journalBinCall(12,b);
-      const rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
-      const n=rv.getUint32(0,true),cuts=[];
-      for(let i=0;i<n;i++){
-        const at=8+i*16;
-        cuts.push({
-          fromUndo:rv.getUint32(at,true)!==0,
-          count:rv.getUint32(at+4,true),
-          throughSeq:Number(rv.getBigUint64(at+8,true))
-        });
-      }
-      return cuts;
-    },
-    updateBytes(back,seq,totalBytes,uiBytes){
-      const b=new Uint8Array(32),dv=new DataView(b.buffer);
-      dv.setUint32(0,back?1:0,true);
-      dv.setUint32(4,0,true);
-      dv.setBigUint64(8,u64Safe(seq),true);
-      dv.setBigUint64(16,u64Safe(totalBytes),true);
-      dv.setBigUint64(24,u64Safe(uiBytes),true);
-      return journalBinCall(13,b,false)!==null?1:0;
-    },
-    join(id){
-      const b=new Uint8Array(8),dv=new DataView(b.buffer);
-      dv.setBigUint64(0,u64Safe(id),true);
-      const out=journalBinCall(14,b);
-      return new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(0,true);
-    },
-    keepRedo(){
-      const out=journalBinCall(15);
-      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
-    },
-    keepRedoEntries(){
-      const out=journalBinCall(19);
-      return new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(0,true);
-    },
-    dropRedo(){journalBinCall(16);return 1;},
-    last(){
-      const out=journalBinCall(17);
-      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
-    },
-    status(){
-      const out=journalBinCall(1),rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
-      return {
-        undoDepth:Number(rv.getBigUint64(0,true)),
-        redoDepth:Number(rv.getBigUint64(8,true)),
-        lastUndo:historyLabels[rv.getUint32(16,true)],
-        lastRedo:historyLabels[rv.getUint32(20,true)],
-        undoBytes:Number(rv.getBigUint64(24,true)),
-        redoBytes:Number(rv.getBigUint64(32,true)),
-        pendingBytes:Number(rv.getBigUint64(40,true)),
-        uiBytes:Number(rv.getBigUint64(48,true)),
-        failed:rv.getUint32(72,true)!==0,
-        recording:rv.getUint32(76,true)!==0
-      };
-    }
-  });
   // Send structural observations to the same input contract as the desktop.
   // Open parameter objects, file contents and text stay on the host. Only
   // short discriminators need their characters as well as their length.
@@ -39734,7 +39560,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     }
   }
   const api=Object.freeze({
-    journal,commandAdmission,
+    commandAdmission,
     MODULE_PATH,
     warmup,
     get ready(){return warmup();},
@@ -39746,9 +39572,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
     },
     commandStep(ticket,ok){
       return ex.frame_wasm_command_step_v1(ticket,ok?1:0);
-    },
-    commandCommitFailed(ticket){
-      return ex.frame_wasm_command_commit_failed_v1(ticket);
     },
     closeCommand(ticket,restored=false){
       const word=ex.frame_wasm_command_close_v2(ticket,restored?1:0);
@@ -39855,69 +39678,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return result;
       }finally{ex.frame_wasm_free(ptr);}
     },
-    historyCut(undo,redo,keepUndo,keepRedo,bytes,limit){
-      requireReady();
-      const n=ex.frame_wasm_history_cut_v2(undo,redo,keepUndo,keepRedo,bytes,limit);
-      return n===-2147483648?null:n;
-    },
-    planBatch(tokens,atomic){
-      requireReady();
-      const size=tokens.reduce((n,[kind,text])=>n+5+text.length*3,0);
-      if(!size||size>0xffffffff)throw RangeError('Invalid batch token span');
-      const ptr=ex.frame_wasm_alloc(size)>>>0;
-      if(!ptr)throw Error('Frame WASM OOM');
-      try{
-        const data=new Uint8Array(mem.buffer,ptr,size),view=new DataView(mem.buffer,ptr,size);
-        let pos=0;
-        const refStarts=[];
-        for(const token of tokens){
-          const [kind,text]=token;
-          data[pos]=kind;
-          if(kind===2)refStarts.push(pos+5);
-          const {written}=te.encodeInto(text,data.subarray(pos+5));
-          view.setUint32(pos+1,written,true);
-          pos+=5+written;
-        }
-        const h=ex.frame_wasm_batch_plan_v4(ptr,pos,atomic?1:0)>>>0;
-        if(!h)throw Error(lastErr()||'Invalid batch token stream');
-        const out=takeBytes(h),rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
-        const status=rv.getUint32(0,true);
-        if(status!==0){
-          const errLen=rv.getUint32(4,true);
-          return {error:td.decode(out.subarray(8,8+errLen)),writeCount:0,stepCount:0,lastUse:[]};
-        }
-        const writeCount=rv.getUint32(4,true),stepCount=rv.getUint32(8,true),refCount=rv.getUint32(12,true);
-        let o=16;
-        const lastUse=new Uint32Array(stepCount);
-        for(let i=0;i<stepCount;i++){lastUse[i]=rv.getUint32(o,true);o+=4;}
-        const srcBytes=new Uint8Array(mem.buffer,ptr,pos);
-        let rIdx=0;
-        for(const token of tokens){
-          if(token[0]!==2)continue;
-          if(rIdx>=refCount)throw Error('Malformed batch plan response');
-          const tokStart=refStarts[rIdx];
-          const source=rv.getUint32(o,true),keyLen=rv.getUint32(o+4,true),segCount=rv.getUint32(o+8,true);o+=12;
-          const segs=new Array(segCount);
-          for(let s=0;s<segCount;s++){
-            const offset=rv.getUint32(o,true),length=rv.getUint32(o+4,true);
-            segs[s]={
-              offset,
-              length,
-              arrayIndex:rv.getUint32(o+8,true),
-              flags:rv.getUint32(o+12,true),
-              key:td.decode(srcBytes.subarray(tokStart+offset,tokStart+offset+length))
-            };
-            o+=16;
-          }
-          token[2]=source;token[3]=keyLen;token[4]=segs;
-          rIdx++;
-        }
-        return {error:null,writeCount,stepCount,lastUse};
-      }finally{ex.frame_wasm_free(ptr);}
-    },
-    checkBatch(tokens,atomic){
-      return this.planBatch(tokens,atomic).error;
-    },
     packHistoryBatch(kind,payload){
       requireReady();
       const encStr=s=>te.encode(String(s??''));
@@ -40005,15 +39765,9 @@ const {FrameWasmCore,measureClearance}=(()=>{
         inBytes.set(b.body,4);
       }
       if(!inBytes.byteLength)throw Object.assign(Error('Invalid history pack buffer'),{code:'INVALID_ARGUMENT'});
-      const ptr=ex.frame_wasm_alloc(inBytes.byteLength)>>>0;
-      if(!ptr)throw Error('Frame WASM OOM');
-      try{
-        new Uint8Array(mem.buffer,ptr,inBytes.byteLength).set(inBytes);
-        const h=ex.frame_wasm_history_pack_v1(kind>>>0,ptr,inBytes.byteLength)>>>0;
-        if(!h)throw Object.assign(Error(lastErr()||'Invalid history record'),{code:'INVALID_ARGUMENT'});
-        const out=takeBytes(h);
-        return out.byteLength?out:null;
-      }finally{ex.frame_wasm_free(ptr);}
+      const res=api.editorSessionHistory(api.editorSession(),15,{kind:kind>>>0,body:inBytes});
+      if(!res.ok)throw Object.assign(Error(res.message||'Invalid history record'),{code:res.code||'INVALID_ARGUMENT'});
+      return res.bytes&&res.bytes.byteLength?res.bytes:null;
     },
     replayHistoryBatch(blob,readLive,inverse){
       requireReady();
@@ -40040,90 +39794,85 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const headPad=(8+blob.byteLength+7)&~7;
       let total=headPad;
       for(const ob of obsList)total+=((24+ob.nbytes.byteLength+3)&~3);
-      const ptr=ex.frame_wasm_alloc(total)>>>0;
-      if(!ptr)throw Error('Frame WASM OOM');
-      try{
-        const u8=new Uint8Array(mem.buffer,ptr,total),dv=new DataView(mem.buffer,ptr,total);
-        u8.fill(0);
-        dv.setUint32(0,blob.byteLength,true);
-        dv.setUint32(4,obsList.length,true);
-        u8.set(blob,8);
-        let o=headPad;
-        for(const ob of obsList){
-          u8[o]=ob.okind;u8[o+1]=ob.exists;u8[o+2]=ob.type;u8[o+3]=0;
-          dv.setUint32(o+4,ob.nbytes.byteLength,true);
-          u8.set(ob.gbytes,o+8);
-          if(ob.nbytes.byteLength)u8.set(ob.nbytes,o+24);
-          o+=((24+ob.nbytes.byteLength+3)&~3);
-        }
-        const h=ex.frame_wasm_history_replay_v1(ptr,total,inverse?1:0)>>>0;
-        if(!h)throw Object.assign(Error(lastErr()||'History no longer matches this document'),{code:'HISTORY_CONFLICT'});
-        const out=takeBytes(h),rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
-        const count=rv.getUint32(0,true),actions=[];
-        let ro=8;
-        for(let i=0;i<count;i++){
-          const rk=rv.getUint16(ro,true),rlen=rv.getUint32(ro+4,true);ro+=8;
-          const bo=ro;
-          if(rk===1){
-            const apply=out[bo]!==0,customMode=out[bo+1];
-            const oc=rv.getUint32(bo+4,true),kc=rv.getUint32(bo+8,true);
-            let p=bo+12;
-            const primary=hex16At(out,p);p+=16;
-            const ordered=new Array(oc);for(let j=0;j<oc;j++){ordered[j]=hex16At(out,p);p+=16;}
-            const keys=new Array(kc);for(let j=0;j<kc;j++){keys[j]={owner:hex16At(out,p),order:rv.getInt32(p+16,true)};p+=20;}
-            actions.push({kind:1,apply,wasCustom:customMode===0?null:customMode===2,primary,ordered,keys});
-          }else if(rk===2){
-            const tf=out[bo],kc=rv.getUint32(bo+4,true);
-            let p=bo+8;
-            const foldOwner=hex16At(out,p);p+=16;
-            const keys=new Array(kc);for(let j=0;j<kc;j++){keys[j]={owner:hex16At(out,p),order:rv.getInt32(p+16,true)};p+=20;}
-            actions.push({kind:2,hasCustom:!!(tf&1),custom:!!(tf&2),hasFold:!!(tf&4),folded:!!(tf&8),foldOwner,keys});
-          }else if(rk===3){
-            let p=bo;
-            const owner=hex16At(out,p);p+=16;
-            const flags=rv.getUint32(p,true);p+=4;
-            const targetType=out[p],hasField=out[p+1]!==0;p+=4;
-            const nLen=rv.getUint32(p,true),pLen=rv.getUint32(p+4,true),sLen=rv.getUint32(p+8,true);p+=12;
-            const name=nLen?td.decode(out.subarray(p,p+nLen)):'';p+=nLen;
-            const paramsFv=pLen?out.slice(p,p+pLen):null;p+=pLen;
-            const splineBlob=sLen?out.slice(p,p+sLen):null;p+=sLen;
-            let fieldName='',fieldKind='',fieldStr='',fieldNum=0,fieldBool=false;
-            if(flags&8){
-              const fnl=rv.getUint32(p,true);p+=4;fieldName=td.decode(out.subarray(p,p+fnl));p+=fnl;
-              if(hasField){
-                const fkl=rv.getUint32(p,true),fsl=rv.getUint32(p+4,true);p+=8;
-                fieldNum=rv.getFloat64(p,true);p+=8;fieldBool=out[p]!==0;p+=1;
-                fieldKind=td.decode(out.subarray(p,p+fkl));p+=fkl;
-                fieldStr=td.decode(out.subarray(p,p+fsl));p+=fsl;
-              }
-            }
-            actions.push({kind:3,owner,flags,targetType,name,paramsFv,splineBlob,hasField,fieldName,fieldKind,fieldStr,fieldNum,fieldBool});
-          }else if(rk===4){
-            let p=bo;
-            const opKind=out[p],bFlag=out[p+1]!==0;p+=4;
-            const targetGuid=hex16At(out,p);p+=16;
-            if(opKind===1){
-              const nl=rv.getUint32(p,true);p+=4;
-              actions.push({kind:4,opKind:1,targetGuid,name:td.decode(out.subarray(p,p+nl))});
-            }else if(opKind===2){
-              const matUid=hex16At(out,p);p+=16;const matIdx=rv.getUint32(p,true);
-              actions.push({kind:4,opKind:2,targetGuid,matUid,matIdx});
-            }else if(opKind===3){
-              const gc=rv.getUint32(p,true);p+=4;const cardTextureUids=new Array(gc);
-              for(let j=0;j<gc;j++){cardTextureUids[j]=hex16At(out,p);p+=16;}
-              actions.push({kind:4,opKind:3,targetGuid,hidden:bFlag,cardTextureUids});
-            }else if(opKind===4){
-              const nl=rv.getUint32(p,true),cc=rv.getUint32(p+4,true),kc=rv.getUint32(p+8,true);p+=12;
-              const name=td.decode(out.subarray(p,p+nl));p+=nl;
-              const cells=new Array(cc);for(let j=0;j<cc;j++){cells[j]=rv.getUint32(p,true);p+=4;}
-              const cellKeys=new Array(kc);for(let j=0;j<kc;j++){const l=rv.getUint32(p,true);p+=4;cellKeys[j]=td.decode(out.subarray(p,p+l));p+=l;}
-              actions.push({kind:4,opKind:4,targetGuid,hasSurface:bFlag,name,cells,cellKeys});
+      const inBuf=new Uint8Array(total),dv=new DataView(inBuf.buffer);
+      dv.setUint32(0,blob.byteLength,true);
+      dv.setUint32(4,obsList.length,true);
+      inBuf.set(blob,8);
+      let o=headPad;
+      for(const ob of obsList){
+        inBuf[o]=ob.okind;inBuf[o+1]=ob.exists;inBuf[o+2]=ob.type;inBuf[o+3]=0;
+        dv.setUint32(o+4,ob.nbytes.byteLength,true);
+        inBuf.set(ob.gbytes,o+8);
+        if(ob.nbytes.byteLength)inBuf.set(ob.nbytes,o+24);
+        o+=((24+ob.nbytes.byteLength+3)&~3);
+      }
+      const res=api.editorSessionHistory(api.editorSession(),16,{inverse:!!inverse,body:inBuf});
+      if(!res.ok)throw Object.assign(Error(res.message||'History no longer matches this document'),{code:res.code||'HISTORY_CONFLICT'});
+      const out=res.bytes,rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
+      const count=rv.getUint32(0,true),actions=[];
+      let ro=8;
+      for(let i=0;i<count;i++){
+        const rk=rv.getUint16(ro,true),rlen=rv.getUint32(ro+4,true);ro+=8;
+        const bo=ro;
+        if(rk===1){
+          const apply=out[bo]!==0,customMode=out[bo+1];
+          const oc=rv.getUint32(bo+4,true),kc=rv.getUint32(bo+8,true);
+          let p=bo+12;
+          const primary=hex16At(out,p);p+=16;
+          const ordered=new Array(oc);for(let j=0;j<oc;j++){ordered[j]=hex16At(out,p);p+=16;}
+          const keys=new Array(kc);for(let j=0;j<kc;j++){keys[j]={owner:hex16At(out,p),order:rv.getInt32(p+16,true)};p+=20;}
+          actions.push({kind:1,apply,wasCustom:customMode===0?null:customMode===2,primary,ordered,keys});
+        }else if(rk===2){
+          const tf=out[bo],kc=rv.getUint32(bo+4,true);
+          let p=bo+8;
+          const foldOwner=hex16At(out,p);p+=16;
+          const keys=new Array(kc);for(let j=0;j<kc;j++){keys[j]={owner:hex16At(out,p),order:rv.getInt32(p+16,true)};p+=20;}
+          actions.push({kind:2,hasCustom:!!(tf&1),custom:!!(tf&2),hasFold:!!(tf&4),folded:!!(tf&8),foldOwner,keys});
+        }else if(rk===3){
+          let p=bo;
+          const owner=hex16At(out,p);p+=16;
+          const flags=rv.getUint32(p,true);p+=4;
+          const targetType=out[p],hasField=out[p+1]!==0;p+=4;
+          const nLen=rv.getUint32(p,true),pLen=rv.getUint32(p+4,true),sLen=rv.getUint32(p+8,true);p+=12;
+          const name=nLen?td.decode(out.subarray(p,p+nLen)):'';p+=nLen;
+          const paramsFv=pLen?out.slice(p,p+pLen):null;p+=pLen;
+          const splineBlob=sLen?out.slice(p,p+sLen):null;p+=sLen;
+          let fieldName='',fieldKind='',fieldStr='',fieldNum=0,fieldBool=false;
+          if(flags&8){
+            const fnl=rv.getUint32(p,true);p+=4;fieldName=td.decode(out.subarray(p,p+fnl));p+=fnl;
+            if(hasField){
+              const fkl=rv.getUint32(p,true),fsl=rv.getUint32(p+4,true);p+=8;
+              fieldNum=rv.getFloat64(p,true);p+=8;fieldBool=out[p]!==0;p+=1;
+              fieldKind=td.decode(out.subarray(p,p+fkl));p+=fkl;
+              fieldStr=td.decode(out.subarray(p,p+fsl));p+=fsl;
             }
           }
-          ro+=((rlen+7)&~7);
+          actions.push({kind:3,owner,flags,targetType,name,paramsFv,splineBlob,hasField,fieldName,fieldKind,fieldStr,fieldNum,fieldBool});
+        }else if(rk===4){
+          let p=bo;
+          const opKind=out[p],bFlag=out[p+1]!==0;p+=4;
+          const targetGuid=hex16At(out,p);p+=16;
+          if(opKind===1){
+            const nl=rv.getUint32(p,true);p+=4;
+            actions.push({kind:4,opKind:1,targetGuid,name:td.decode(out.subarray(p,p+nl))});
+          }else if(opKind===2){
+            const matUid=hex16At(out,p);p+=16;const matIdx=rv.getUint32(p,true);
+            actions.push({kind:4,opKind:2,targetGuid,matUid,matIdx});
+          }else if(opKind===3){
+            const gc=rv.getUint32(p,true);p+=4;const cardTextureUids=new Array(gc);
+            for(let j=0;j<gc;j++){cardTextureUids[j]=hex16At(out,p);p+=16;}
+            actions.push({kind:4,opKind:3,targetGuid,hidden:bFlag,cardTextureUids});
+          }else if(opKind===4){
+            const nl=rv.getUint32(p,true),cc=rv.getUint32(p+4,true),kc=rv.getUint32(p+8,true);p+=12;
+            const name=td.decode(out.subarray(p,p+nl));p+=nl;
+            const cells=new Array(cc);for(let j=0;j<cc;j++){cells[j]=rv.getUint32(p,true);p+=4;}
+            const cellKeys=new Array(kc);for(let j=0;j<kc;j++){const l=rv.getUint32(p,true);p+=4;cellKeys[j]=td.decode(out.subarray(p,p+l));p+=l;}
+            actions.push({kind:4,opKind:4,targetGuid,hasSurface:bFlag,name,cells,cellKeys});
+          }
         }
-        return actions;
-      }finally{ex.frame_wasm_free(ptr);}
+        ro+=((rlen+7)&~7);
+      }
+      return actions;
     },
     // Commit a synchronous UI gesture after its pointer or text session.
     // API mutations already hold a ticket and use their own admission path.
@@ -45393,6 +45142,117 @@ const {FrameWasmCore,measureClearance}=(()=>{
       else if(op===6){out.retained=r.u8()!==0;const n=r.u32();out.receipt=n?decodeFv(r.sub(n)):null;}
       return out;
     },
+    editorSessionHistory(handle,op,opts={}){
+      requireReady();
+      const w=Writer(128);
+      const readLease=r=>({leaseId:r.u64(),approxBytes:r.u64(),uiBytes:r.u64(),kind:r.u32(),flags:r.u32()});
+      const writeLease=(wr,l)=>{wr.u64(u64Safe(l.leaseId??0));wr.u64(u64Safe(l.approxBytes??0));wr.u64(u64Safe(l.uiBytes??0));wr.u32((l.kind??0)>>>0);wr.u32((l.flags??0)>>>0);};
+      const readTransfer=r=>{
+        const kind=r.u8(),isUndo=r.u8()!==0,isRollback=r.u8()!==0,isRecovery=r.u8()!==0,isGroup=r.u8()!==0;
+        const serial=r.u64(),stepIndex=r.u32(),totalSteps=r.u32(),lease=readLease(r),error=r.str(),gc=r.u32(),groupLeases=new Array(gc);
+        for(let i=0;i<gc;i++)groupLeases[i]=readLease(r);
+        return {kind,isUndo,isRollback,isRecovery,isGroup,serial,stepIndex,totalSteps,lease,error,groupLeases};
+      };
+      if(op===0){
+        w.u64(opts.totalLimit==null?MAX_U64:u64Safe(opts.totalLimit));
+        w.u64(opts.uiLimit==null?MAX_U64:u64Safe(opts.uiLimit));
+        w.u64(u64Safe(opts.uiSlot??192));
+        w.u64(u64Safe(opts.hysteresisDenom??0));
+        w.u8(opts.exactHostLeaseBytes===false?0:1);
+      }else if(op===1){w.u64(u64Safe(opts.reservedBytes??0));w.u64(u64Safe(opts.externalBytes??0));}
+      else if(op===2||op===7||op===8||op===14||op===19||op===20||op===21){}
+      else if(op===3){w.u32((opts.kind??1)>>>0);w.u64(u64Safe(opts.approxBytes??0));w.u64(u64Safe(opts.uiBytes??0));w.u32((opts.flags??2)>>>0);w.str(opts.label??'');}
+      else if(op===4){w.u64(u64Safe(opts.leaseId??0));w.u64(u64Safe(opts.approxBytes??0));w.u64(u64Safe(opts.uiBytes??0));w.u8(opts.flags!==undefined?1:0);w.u32((opts.flags??0)>>>0);}
+      else if(op===5){w.u8(opts.fromUndo===false?0:1);w.u64(u64Safe(opts.leaseId??0));}
+      else if(op===6){w.u64(u64Safe(opts.neededBytes??0));w.u8(opts.preserveRedo?1:0);w.u64(u64Safe(opts.pinnedLeaseId??0));}
+      else if(op===9){w.u64(u64Safe(opts.firstLeaseId??0));}
+      else if(op===10){w.u32((opts.keepUndo??0)>>>0);w.u32((opts.keepRedo??0)>>>0);w.u64(u64Safe(opts.externalBytes??0));w.u64(u64Safe(opts.reservedBytes??0));}
+      else if(op===11){w.u8(opts.isUndo===false?0:1);w.u64(u64Safe(opts.incomingUiBytes??0));w.u64(u64Safe(opts.fixedBytes??0));}
+      else if(op===12){w.u8(opts.isUndo===false?0:1);}
+      else if(op===13){w.u8(opts.hostOk===false?0:1);w.u8(opts.updatedLease?1:0);if(opts.updatedLease)writeLease(w,opts.updatedLease);w.str(opts.hostError??'');}
+      else if(op===15){const b=opts.body instanceof Uint8Array?opts.body:new Uint8Array(0);w.u32((opts.kind??0)>>>0);w.u32(b.byteLength);w.raw(b);}
+      else if(op===16){const b=opts.body instanceof Uint8Array?opts.body:new Uint8Array(0);w.u8(opts.inverse?1:0);w.u32(b.byteLength);w.raw(b);}
+      else if(op===17){w.u32((opts.calls??1)>>>0);w.u64(u64Safe(opts.extraReserve??0));}
+      else if(op===18){if(opts.scratchBytes)w.u64(u64Safe(opts.scratchBytes));}
+      else if(op===22){w.u8((opts.branchKind??1)&3);}
+      else throw Error('Unsupported editorSessionHistory op');
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_doc_session_history_v1(handle>>>0,op>>>0,p,n),w.finish()));
+      r.expectTag('FHS1');
+      const ok=r.u8()!==0,code=r.str(),message=r.str(),out={ok,code,message};
+      if(ok){
+        if(op===2){
+          out.undoDepth=r.u64();out.redoDepth=r.u64();out.lastUndo=r.str();out.lastRedo=r.str();
+          out.historyBytes=r.u64();out.uiBytes=r.u64();out.totalLimit=r.u64();out.uiLimit=r.u64();
+          out.lastSerial=r.u64();out.pendingCount=r.u64();out.recording=r.u8()!==0;out.failed=r.u8()!==0;
+          out.keepRedoUiCount=r.u64();out.keepRedoUiEntryCount=r.u32();
+        }else if(op===3){out.leaseId=r.u64();}
+        else if(op===4||op===5||op===6||op===7||op===8||op===9||op===10||op===11||op===14||op===17||op===20||op===21){out.value=r.u8()!==0;}
+        else if(op===12||op===13||op===19){Object.assign(out,readTransfer(r));}
+        else if(op===15||op===16){const n=r.u32();out.bytes=n?r.sub(n).slice():new Uint8Array(0);}
+        else if(op===18){out.committed=r.u8()!==0;out.pendingCount=r.u64();}
+        else if(op===22){
+          const cnt=r.u32(),rows=new Array(cnt);
+          for(let i=0;i<cnt;i++)rows[i]={leaseId:r.u64(),kind:r.u32(),approxBytes:r.u64(),uiBytes:r.u64(),entrySeq:r.u64()};
+          out.rows=rows;
+        }
+      }
+      const evCount=r.u32(),evicted=new Array(evCount);
+      for(let i=0;i<evCount;i++)evicted[i]=r.u64();
+      out.evicted=evicted;
+      return out;
+    },
+    editorSessionBatch(handle,op,opts={},valuesCodec=null){
+      requireReady();
+      const codec=valuesCodec||(typeof FrameHash!=='undefined'?FrameHash.values:typeof FrameValue!=='undefined'?FrameValue:null);
+      if(!codec)throw Error('FrameValue codec unavailable');
+      const decodeFv=u=>{try{return codec.decode(u);}catch(e){if(e?.message==='Invalid HASH value bytes'&&u instanceof Uint8Array){const T=codec.encode(null).constructor;return codec.decode(new T(u));}throw e;}};
+      const readLease=r=>({leaseId:r.u64(),approxBytes:r.u64(),uiBytes:r.u64(),kind:r.u32(),flags:r.u32()});
+      const readTransfer=r=>{
+        const kind=r.u8(),isUndo=r.u8()!==0,isRollback=r.u8()!==0,isRecovery=r.u8()!==0,isGroup=r.u8()!==0;
+        const serial=r.u64(),stepIndex=r.u32(),totalSteps=r.u32(),lease=readLease(r),error=r.str(),gc=r.u32(),groupLeases=new Array(gc);
+        for(let i=0;i<gc;i++)groupLeases[i]=readLease(r);
+        return {kind,isUndo,isRollback,isRecovery,isGroup,serial,stepIndex,totalSteps,lease,error,groupLeases};
+      };
+      const w=Writer(256);
+      if(op===0){
+        const fv=codec.encode(opts.commands??[]);
+        w.u8(opts.stopOnError===false?0:1);w.u8(opts.atomic?1:0);w.u8(opts.hostExecutesSteps===false?0:1);
+        w.u32(fv.byteLength);w.raw(fv);
+      }else if(op===1){
+        const rfv=opts.ok?codec.encode(opts.result??null):new Uint8Array(0);
+        const efv=!opts.ok&&opts.hasErrorReceipt?codec.encode(opts.errorReceipt??null):new Uint8Array(0);
+        w.u8(opts.ok?1:0);w.u32(rfv.byteLength);w.raw(rfv);
+        w.str(opts.errorCode??'');w.str(opts.errorMessage??'');
+        w.u8(opts.errorCompleted?1:0);w.u8(opts.hasErrorReceipt?1:0);
+        w.u32(efv.byteLength);w.raw(efv);
+      }else if(op===2){w.u8(opts.hostOk===false?0:1);w.str(opts.hostError??'');}
+      else if(op===3){}
+      else if(op===4){
+        const fv=codec.encode(opts.commands??[]);
+        w.u8(opts.atomic?1:0);w.u32(fv.byteLength);w.raw(fv);
+      }else throw Error('Unsupported editorSessionBatch op');
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_doc_session_batch_v1(handle>>>0,op>>>0,p,n),w.finish()));
+      r.expectTag('FBS1');
+      const ok=r.u8()!==0,code=r.str(),message=r.str(),out={ok,code,message};
+      if(ok){
+        if(op===0||op===1||op===2){
+          out.kind=r.u8();out.index=r.u32();out.name=r.str();out.hasRefBinding=r.u8()!==0;
+          out.admission=r.u32();out.atomic=r.u8()!==0;out.allOk=r.u8()!==0;out.reservationFailed=r.u8()!==0;
+          out.errorCode=r.str();out.errorMessage=r.str();
+          const fvLen=r.u32();
+          if(out.kind===1)out.resolvedArgs=fvLen?decodeFv(r.sub(fvLen)):{};
+          else if(out.kind===3)out.receipt=fvLen?decodeFv(r.sub(fvLen)):null;
+          else if(fvLen)r.sub(fvLen);
+          const hasRb=r.u8()!==0;
+          if(hasRb)out.rollbackStep=readTransfer(r);
+        }else if(op===3){out.value=r.u8()!==0;}
+        else if(op===4){out.valid=r.u8()!==0;out.error=r.str();}
+      }
+      const evCount=r.u32(),evicted=new Array(evCount);
+      for(let i=0;i<evCount;i++)evicted[i]=r.u64();
+      out.evicted=evicted;
+      return out;
+    },
     marqueeClip6P(a,b,planes){
       requireReady();
       if(!gzScratchPtr){const raw=ex.frame_wasm_alloc(768);if(!raw)throw Error('Frame WASM OOM');gzScratchPtr=(raw+7)&~7;}
@@ -48567,7 +48427,7 @@ window.frameEngine=(()=>{
     let poseEpoch = 0, geometryPoseEpoch = 0, visibilityEpoch = 0, selectionScope = 'components',
       objectSelection = [], objectSelectionOccurrence = null, componentPivot = null,
       coordinateMode = 'object', pivotEditing = false, quantize = false, snapping = false;
-    let metaUndo=[],metaRedo=[],coreNumeric=null,measurementSerial=0,measurementCache=null,coordinateCache=null;
+    let coreNumeric=null,measurementSerial=0,measurementCache=null,coordinateCache=null;
     const liveBatchOverridden=new Set();
     const poseWorlds=new Map(),poseConstraints=new Map();let poseRecordCache=null,cameraDrivers=null;
     function nativeValue(h,field){if(!h)return undefined;return scene?.records?.get(FrameHash.address(h,field))?.value;}
@@ -49830,10 +49690,11 @@ window.frameEngine=(()=>{
       delete before.pivots;
       delete before.ancestorsFrozen;
       delete before.editPivot;
-      releaseRedo();
-      action.sequence=FrameWasmCore.journal.record(action.position?'Position':'Transform');
-      metaUndo.push(action);
-      trimMetadataHistory();
+      const isPos=!!action.position;
+      const bytes=measureMetadataBytes(action);
+      const leaseId=commitHostMetadataLease(isPos?3:2,action,bytes,isPos?'Position':'Transform');
+      if(!leaseId)releaseMetadataAction(action);
+      reportUndo();
       notifyTransformUI(scope);
       notifyProgramTransform(scope?.owners);
       return true;
@@ -53442,14 +53303,15 @@ window.frameEngine=(()=>{
       }
       for(const id of scene.appearanceIds||[])if(!active.has(id))scene.records.delete(id);scene.appearanceActive=active;
       const used = new Set(state.owners.flatMap(o => o.tags.map(t => t.mask).filter(Boolean)));
+      const retainedSnapshots = frameRetainedSnapshots(),
+        retainedGeometries = [stagedGpuRecord, appearanceRestorePin, ...[...frameHostLeases.values()].map(l => l.geometry)].filter(Boolean);
       for (const [token, set] of polygonResources) {
         if (used.has(token) || FrameSpline.isEditing() || gizmoSession?.scope === 'spline' ||
             scene.meshes.includes(set.generatedOwner) && set.generatedOwner?.booleanMaterialTags?.some(
             t => t.mask === token
-          ) || undoStack.some(s => FrameHash.references(s).has(token)) ||
-            redoStack.some(s => FrameHash.references(s).has(token)) ||
+          ) || retainedSnapshots.some(s => FrameHash.references(s).has(token)) ||
             [...frameHistoryPins].some(s => FrameHash.references(s).has(token)) ||
-            [undoGPU, appearanceRestorePin, ...undoRAM, ...metaRedo.map(a => a.geometry)].some(
+            retainedGeometries.some(
             r => r?.appearance?.some(row => row.tags.some(t => t.mask === token))
           ))
           continue;
@@ -53458,10 +53320,9 @@ window.frameEngine=(()=>{
       }
       for (const [uid, uv] of uvResources)
         if (!state.owners.some(o => o.tags.some(t => t.uid === uid)) &&
-          !undoStack.some(s => FrameHash.references(s).has(uid)) && !redoStack.some(
-          s => FrameHash.references(s).has(uid)
-        ) && ![...frameHistoryPins].some(s => FrameHash.references(s).has(uid)) &&
-          ![undoGPU, appearanceRestorePin, ...undoRAM, ...metaRedo.map(a => a.geometry)].some(
+          !retainedSnapshots.some(s => FrameHash.references(s).has(uid)) &&
+          ![...frameHistoryPins].some(s => FrameHash.references(s).has(uid)) &&
+          !retainedGeometries.some(
           r => r?.appearance?.some(row => row.tags.some(t => t.uid === uid))
         )) {
         releaseGPU(uv.resource);
@@ -61991,7 +61852,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
 
     // The GPU session owns pipelines and pools; a gesture owns exactly one undo transaction.
     let selectedMesh=null,selectionBox=null,editDrag=null,editPipelines=null,editInit=null,editFinishing=false,lazyTask=null;
-    let editSerial=Promise.resolve(),undoBusy=false,undoGPU=null,undoRAM=[],undoBytes=0,undoReservedBytes=0,archiveTask=null;
+    let editSerial=Promise.resolve(),undoBusy=false,stagedGpuRecord=null,activeGpuLeaseId=0,undoBytes=0,undoReservedBytes=0,archiveTask=null;
     let activity=0,lastActivity=0,idleTimer=0,heldPointers=new Set(),creaseJobs=new Map(),maintenanceBusy=false;
     const handles=$('frame-engine-handles'),RAM_UNDO_LIMIT=frameHistoryBudget.bytes,IDLE_DELAY=32;
     function checkSession(gpu){if(renderer!==gpu||gpu.dead)throw new DOMException('GPU session changed','AbortError');}
@@ -63120,20 +62981,24 @@ fn occupied(p:vec2i,channel:u32)->bool{
           hashes: g.copyCreated.map(m => m.hashId),
           archive: null
         };
-      releaseRedo();
-      action.sequence = FrameWasmCore.journal.record('Copy');
-      FrameAuthorData.commitCopies(g, batch);
-      metaUndo.push(action);
-      g.copyCommitted = true;
-      trimMetadataHistory();
+      const bytes = measureMetadataBytes(action);
+      const leaseId = commitHostMetadataLease(4, action, bytes, 'Copy');
+      if (leaseId) {
+        FrameAuthorData.commitCopies(g, batch);
+        g.copyCommitted = true;
+      } else {
+        releaseMetadataAction(action);
+      }
+      reportUndo();
     }
     function materialHistoryReferences() {
-      return new Set([...metaUndo, ...metaRedo].flatMap(a =>
-            [...a.before?.objects || [], ...a.after?.objects || []].map(
+      return new Set([...frameHostLeases.values()].filter(l => l.metadata).flatMap(l =>
+            [...l.metadata.before?.objects || [], ...l.metadata.after?.objects || []].map(
             o => o.spline?.params?.['environment image']
           )).filter(Boolean));
     }
     function releaseMetadataAction(action) {
+      if (!action) return;
       const live = !action.historyGPU || action.historyGPU === renderer &&
         (action.historyEpoch || 0) === (renderer.historyEpoch || 0);
       if (action.metadataBytes) {
@@ -63157,137 +63022,99 @@ fn occupied(p:vec2i,channel:u32)->bool{
         action.held = null;
       }
     }
-    // An older snapshot could otherwise restore state across a discarded
-    // edit. Keep a continuous suffix of each branch, including complete
-    // atomic groups, regardless of which journal met its limit first.
+    // Single-owner C++23 SceneStore::HistoryJournal<HistoryEntry> drives chronology,
+    // atomic grouping, budget eviction, and prefix recovery; JS retains opaque leases.
     let replayingHistoryGroup=null;
-    function evictableHistory(item){
-      return !window.frameAtomicPending?.()&&
-        !replayingHistoryGroup?.has(item.sequence);
-    }
-    function retireHistoryThrough(sequence,back,alreadyRetired=false){
-      if(!sequence)return false;
-      const through=alreadyRetired?sequence:FrameWasmCore.journal.retire(back,sequence);
-      const expired=seq=>back?seq<=through:seq>=through;
-      const seq=back?frameUIUndoSequence:frameUIRedoSequence;
-      let n=0;
-      while(n<seq.length&&expired(seq[n]))n++;
-      if(n){
-        seq.splice(0,n);
-        (back?undoStack:redoStack).splice(0,n);
-      }
-      const trim=stack=>{
-        let count=0;
-        while(count<stack.length&&expired(stack[count].sequence))count++;
-        if(count)for(const item of stack.splice(0,count))releaseHistoryItem(item,stack===undoRAM);
-      };
-      trim(back?metaUndo:metaRedo);
-      if(back){
-        trim(undoRAM);
-        if(undoGPU&&(alreadyRetired||undoGPU.sequence!==sequence)&&expired(undoGPU.sequence))discardRecord(undoGPU);
-      }
-      return true;
-    }
-    function retireHistoryItem(stack,index=0){
-      const action=index?stack.splice(index,1)[0]:stack.shift();
-      releaseHistoryItem(action,stack===undoRAM);
-      return retireHistoryThrough(action.sequence,stack!==metaRedo);
-    }
-    function releaseHistoryItem(action,archived){
-      if(archived){
-        undoBytes-=action.bytes;
-        action.ram=null;
-      }
-      releaseMetadataAction(action);
-      if(action.geometry){
-        if(action.geometry.ram)undoBytes-=action.geometry.bytes;
-        discardRecord(action.geometry);
+    function activeGpuRecord(){return activeGpuLeaseId?frameHostLeases.get(activeGpuLeaseId)?.geometry||null:null;}
+    function releaseHostLease(lease){
+      if(!lease)return;
+      if(lease.id&&lease.id===activeGpuLeaseId)activeGpuLeaseId=0;
+      if(lease.metadata)releaseMetadataAction(lease.metadata);
+      if(lease.geometry){
+        const r=lease.geometry;
+        const live=!r.historyGPU||r.historyGPU===renderer&&(r.historyEpoch||0)===(renderer.historyEpoch||0);
+        if(r.ram&&live)undoBytes-=r.bytes;
+        discardRecord(r);
+        lease.geometry=null;
       }
     }
-    function reserveArchiveBytes(bytes,preserveRedo=false,staged=false){
-      const over=()=>undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+bytes>RAM_UNDO_LIMIT;
-      if(staged)return !over();
-      while(undoRAM.length&&evictableHistory(undoRAM[0])&&over())retireHistoryItem(undoRAM);
-      while(!preserveRedo&&metaRedo.length&&evictableHistory(metaRedo[0])&&over())retireHistoryItem(metaRedo);
-      return !over();
+    function releaseHostLeases(ids){
+      for(const id of ids||[]){
+        const lease=frameHostLeases.get(id);
+        if(!lease)continue;
+        frameHostLeases.delete(id);
+        releaseHostLease(lease);
+      }
     }
-    // History owns these snapshots across Undo/Redo moves. Charge typed payloads and
-    // conservative JS container/string storage; copy archives have their own charge.
-    function trimMetadataHistory(geometry = [], pinned = []) {
-      // The older rows are immutable. The newest transform/copy and
-      // geometry still being published can acquire new inverse payloads.
-      for (const action of [metaUndo.at(-1), undoRAM.at(-1), ...geometry]) {
-        if (!action) continue;
-        const refs = [
-          action.before, action.after, action.frames, action.frameBefore, action.morphs,
-          action.appearance, action.position, action.transformBatch, action.componentPivot
-        ];
-        if (action.metadataReferences && refs.every((value, i) => value === action.metadataReferences[i]))
-          continue;
-        const seen = new Set(), todo = refs.slice();
-        let bytes = 256; // Action, references and shared journal slots.
-        while (todo.length) {
-          const value = todo.pop();
-          if (value == null) continue;
-          if (typeof value !== 'object') {
-            bytes += typeof value === 'string' ? 16 + value.length * 2 : 8;
-            continue;
-          }
-          if (seen.has(value)) continue;
-          seen.add(value);
-          if (ArrayBuffer.isView(value)) {
-            bytes += 64;
-            if (!seen.has(value.buffer)) {
-              seen.add(value.buffer);
-              bytes += 32 + value.buffer.byteLength;
-            }
-          } else if (value instanceof ArrayBuffer) bytes += 32 + value.byteLength;
-          else if (value instanceof Map) {
-            bytes += 64 + 32 * value.size;
-            for (const [key,v] of value) todo.push(key,v);
-          } else if (value instanceof Set) {
-            bytes += 64 + 24 * value.size;
-            for (const v of value) todo.push(v);
-          } else {
-            bytes += 32;
-            for (const key of Object.keys(value)) {
-              bytes += 32 + 2 * key.length;
-              todo.push(value[key]);
-            }
-          }
+    function measureMetadataBytes(action){
+      if(!action)return 0;
+      const refs=[
+        action.before,action.after,action.frames,action.frameBefore,action.morphs,
+        action.appearance,action.position,action.transformBatch,action.componentPivot
+      ];
+      if(action.metadataReferences&&refs.every((v,i)=>v===action.metadataReferences[i]))return action.metadataBytes||0;
+      const seen=new Set(),todo=refs.slice();
+      let bytes=256;
+      while(todo.length){
+        const value=todo.pop();
+        if(value==null)continue;
+        if(typeof value!=='object'){bytes+=typeof value==='string'?16+value.length*2:8;continue;}
+        if(seen.has(value))continue;
+        seen.add(value);
+        if(ArrayBuffer.isView(value)){
+          bytes+=64;
+          if(!seen.has(value.buffer)){seen.add(value.buffer);bytes+=32+value.buffer.byteLength;}
+        }else if(value instanceof ArrayBuffer)bytes+=32+value.byteLength;
+        else if(value instanceof Map){bytes+=64+32*value.size;for(const [k,v]of value)todo.push(k,v);}
+        else if(value instanceof Set){bytes+=64+24*value.size;for(const v of value)todo.push(v);}
+        else{bytes+=32;for(const k of Object.keys(value)){bytes+=32+2*k.length;todo.push(value[k]);}}
+      }
+      undoBytes+=bytes-(action.metadataBytes||0);
+      action.metadataBytes=bytes;
+      action.metadataReferences=refs;
+      action.historyGPU=renderer;
+      action.historyEpoch=renderer?.historyEpoch||0;
+      return bytes;
+    }
+    function syncHostReservations(){
+      const actualUi=frameRetainedUiBytes(),pluginBytes=FramePluginRecords.bytes();
+      const extBytes=Math.max(pluginBytes,(window.frameUIUndoBytes?.()??0)-actualUi);
+      frameSessionHistory(1,{reservedBytes:undoReservedBytes,externalBytes:extBytes});
+      return extBytes;
+    }
+    function commitHostMetadataLease(kind,action,bytes,label){
+      syncHostReservations();
+      const res=frameSessionHistory(3,{kind,approxBytes:bytes,uiBytes:0,flags:2,label});
+      const leaseId=res?.leaseId||0;
+      if(leaseId){
+        action.sequence=leaseId;
+        frameHostLeases.set(leaseId,{id:leaseId,kind,metadata:action,bytes,uiBytes:0});
+      }
+      return leaseId;
+    }
+    function reserveArchiveBytes(bytes,preserveRedo=false,staged=false,pinnedLeaseId=0){
+      syncHostReservations();
+      if(staged)return undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+bytes<=RAM_UNDO_LIMIT;
+      return !!frameSessionHistory(6,{neededBytes:bytes,preserveRedo,pinnedLeaseId})?.value;
+    }
+    function syncHistoryBudget(geometry=[]){
+      for(const action of geometry){
+        if(!action)continue;
+        const bytes=measureMetadataBytes(action);
+        if(action.sequence){
+          const lease=frameHostLeases.get(action.sequence);
+          const total=bytes+(action.ram?action.bytes:0)+(action.archive?action.archiveBytes:0);
+          if(lease)lease.bytes=total;
+          frameSessionHistory(4,{leaseId:action.sequence,approxBytes:total,uiBytes:0});
         }
-        undoBytes += bytes - (action.metadataBytes || 0);
-        action.metadataBytes = bytes;
-        if (action.sequence) FrameWasmCore.journal.updateBytes(metaUndo.includes(action) || undoRAM.includes(action), action.sequence, bytes, 0);
-        action.metadataReferences = refs;
-        action.historyGPU = renderer;
-        action.historyEpoch = renderer?.historyEpoch || 0;
       }
-      const over = () => undoBytes + undoReservedBytes > RAM_UNDO_LIMIT;
-      const batch = window.frameAtomicPending?.();
-      if (batch) {
-        if (over()) batch.over = true;
-        frameTrimUIUndo();
-        return !over();
+      syncHostReservations();
+      if(frameBatchContext){
+        const st=frameSessionHistory(2);
+        return !st?.failed;
       }
-      while (over()) {
-        const i = undoRAM.findIndex(r => evictableHistory(r)&&!pinned.includes(r));
-        if (i < 0) break;
-        retireHistoryItem(undoRAM,i);
-      }
-      for (const stack of [metaUndo, metaRedo])
-        while (over()) {
-        const i = stack.findIndex(a => evictableHistory(a)&&!pinned.includes(a)&&!pinned.includes(a.geometry));
-        if (i < 0) break;
-        retireHistoryItem(stack,i);
-      }
-      for (const record of geometry)
-        if (over() && record?.gpu && evictableHistory(record)&&!pinned.includes(record)){
-          if(record===undoGPU)retireHistoryThrough(record.sequence,true);
-          discardRecord(record);
-        }
-      frameTrimUIUndo();
-      return !over();
+      frameTrimHistory();
+      return undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)<=RAM_UNDO_LIMIT;
     }
     // Prepare admitted CPU archives before document mutation. A null result keeps
     // the GPU-only fallback synchronous until undoObjectCopy takes ownership.
@@ -63453,9 +63280,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
 
     let capturingRedo=false,appearanceRestorePin=null;
     function releaseRedo() {
-      window.frameClearUIRedo?.();
-      for (const action of metaRedo) releaseHistoryItem(action,false);
-      metaRedo = [];
+      frameSessionHistory(7);
     }
     function geometryMorphs(meshes){return meshes.flatMap(mesh=>{const n=frameNodeByHash(mesh.hashId),tag=FrameMorph.tagOf(n);return tag?[[mesh.hashId,structuredClone(tag)]]:[];});}
     async function restoreGeometryMorphs(record) {
@@ -63470,7 +63295,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if (record.morphs?.length) frameSyncEngineVisibility();
     }
     async function snapshotForRedo(record){
-      const saved=undoGPU;undoGPU=null;capturingRedo=true;
+      capturingRedo=true;
       try{
         if(!record.topology){const next=await captureUndo((record.states||[record]).map(s=>s.mesh));if(record.morphs)next.morphs=geometryMorphs((record.states||[record]).map(s=>s.mesh));return next;}
         const gpu = renderer, meshes = record.states.map(s => s.mesh), buffers = [],
@@ -63512,29 +63337,19 @@ fn occupied(p:vec2i,channel:u32)->bool{
           bytes: buffers.reduce((sum, b) => sum + b.size, 0),
           ...(record.morphs ? { morphs: geometryMorphs(meshes) }: {})
         };
-      }finally{if(undoGPU!==saved)undoGPU=null;undoGPU=saved;capturingRedo=false;}
+      }finally{capturingRedo=false;}
     }
-    async function archiveRedoRecord(record,protect){
+    async function archiveRedoRecord(record,protectLeaseId=0){
       if (record.bytes > RAM_UNDO_LIMIT) {
-        for(const action of metaRedo.filter(a=>a.geometry&&!a.geometry.ram&&evictableHistory(a))){
-          const i=metaRedo.indexOf(action);
-          if(i>=0)retireHistoryItem(metaRedo,i);
+        const rows = frameSessionHistory(22, { branchKind: 0 })?.rows || [];
+        for (const row of rows) {
+          if (row.leaseId === protectLeaseId) continue;
+          const l = frameHostLeases.get(row.leaseId);
+          if (l?.geometry && !l.geometry.ram) frameSessionHistory(5, { fromUndo: false, leaseId: row.leaseId });
         }
         return;
       }
-      while (undoBytes + undoReservedBytes + (window.frameUIUndoBytes?.() || 0) + record.bytes > RAM_UNDO_LIMIT) {
-        let index=undoRAM.findIndex(r=>r!==protect&&evictableHistory(r));
-        if(index>=0){
-          retireHistoryItem(undoRAM,index);
-          continue;
-        }
-        index=metaRedo.findIndex(a=>a.geometry&&evictableHistory(a));
-        if(index>=0){
-          retireHistoryItem(metaRedo,index);
-          continue;
-        }
-        return;
-      }
+      if (!reserveArchiveBytes(record.bytes, false, false, protectLeaseId)) return;
       const epoch=record.gpu.historyEpoch||0;record.historyGPU=record.gpu;record.historyEpoch=epoch;undoReservedBytes+=record.bytes;record.reserved=true;
       try {
         const ram = [];
@@ -63589,38 +63404,34 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return (admitted?enter():enqueueHistory(enter)).finally(()=>{historyRequests--;});
     }
     async function undoEdit(){
-      return transferHistory(true,arguments[0]);
+      return transferHistory(true);
     }
     async function redoEdit(){
-      return transferHistory(false,arguments[0]);
+      return transferHistory(false);
     }
-    async function exchangeMetadata(back,plan,staging,recovery){
-      const from=back?metaUndo:metaRedo,to=back?metaRedo:metaUndo,action=from.at(-1);
+    async function exchangeMetadataLease(lease,back,plan,staging,recovery,isRollback=false){
+      const action=lease.metadata;
+      if(!action)throw Object.assign(Error('Missing metadata history'),{code:'HISTORY_CONFLICT'});
       const state=action.after?.copyLinks?copyTarget(action,back,plan):back?action.before:action.after;
       if(action.copy)FrameAuthorData.preflightObjects(state,poseObjects());
       FrameAuthorData.reset();
       if(action.copy){
-        const gpu=renderer,epoch=gpu.historyEpoch||0;
-        from.pop();
         try{
           if(back){
             const staged=staging&&!action.archive;
-            const pending=recovery?null:prepareObjectCopyArchive(action,staged);
+            const pending=(recovery||isRollback)?null:prepareObjectCopyArchive(action,staged);
             if(pending)await pending;
             await undoObjectCopy(action,state,staged);
           }else await redoObjectCopy(action,state);
-        }catch(error){
-          if(renderer===gpu&&(gpu.historyEpoch||0)===epoch)from.push(action);
-          else releaseMetadataAction(action);
-          throw error;
         }finally{appearanceRestorePin=null;}
       }else{
         if(action.position)restorePosition(action.position,back);
         else if(action.transformBatch||action.componentPivot)restoreTransformBatch(action,back,plan);
         else restoreFrames(state,true,back?action.after:action.before);
-        from.pop();
       }
-      to.push(action);
+      const approxBytes=(action.metadataBytes||0)+(action.archive?action.archiveBytes:0);
+      lease.bytes=approxBytes;
+      return {leaseId:lease.id,approxBytes,uiBytes:0,kind:lease.kind,flags:2};
     }
     async function restoreGeometryHistory(record,frames){
       if(record.topology)await restoreTopologyRecord(record);
@@ -63632,187 +63443,197 @@ fn occupied(p:vec2i,channel:u32)->bool{
       await refreshSelectionBounds();
       await draw();
     }
-    async function exchangeGeometryHistory(back,sequence){
+    async function exchangeGeometryLease(lease,back,isRollback=false){
       FrameAuthorData.reset();
       if(lazyTask)await lazyTask;
       if(archiveTask)await archiveTask;
-      const source=back?undoGPU||undoRAM.at(-1):metaRedo.at(-1);
-      if(source?.sequence!==sequence)throw Object.assign(Error('Missing geometry history'),{code:'HISTORY_CONFLICT'});
-      const record=back?source:source.geometry,frames=snapshotFrames();
-      let inverse,opposite;
+      const record=lease?.geometry;
+      if(!record)throw Object.assign(Error('Missing geometry history'),{code:'HISTORY_CONFLICT'});
+      if(isRollback){
+        await restoreGeometryHistory(record,record.frameBefore);
+        notifyTransformUI();
+        return null;
+      }
+      const frames=snapshotFrames();
+      let inverse=null;
       try{
         inverse=await snapshotForRedo(record);
-        inverse.sequence=sequence;
+        inverse.sequence=lease.id;
         appearanceRestorePin=inverse;
-        if(back)opposite={frames,sequence,geometry:inverse};
-        else {opposite=inverse;inverse.frameBefore=frames;}
-        const pending=back?[opposite,inverse]:[inverse];
-        if(reportUndo(pending,[source,record,...pending])===false)
+        if(back)inverse.frames=frames;
+        else inverse.frameBefore=frames;
+        measureMetadataBytes(inverse);
+        if(reportUndo([inverse])===false)
           throw Object.assign(Error('Geometry history exceeds its RAM budget.'),{code:'HISTORY_BUDGET'});
-        if(back)await archiveRedoRecord(inverse,record);
-        else if(undoGPU){
+        if(back)await archiveRedoRecord(inverse,lease.id);
+        else if(activeGpuRecord()){
           await archiveUndo(false,true);
-          if(undoGPU)retireGPUHistory();
+          if(activeGpuRecord())retireGPUHistory();
         }
         try{
-          await restoreGeometryHistory(record,back?record.frameBefore:source.frames);
+          await restoreGeometryHistory(record,back?record.frameBefore:record.frames);
         }catch(error){
           // The source is still leased. Revert any buffers already published.
           if(inverse.gpu===renderer)await restoreGeometryHistory(inverse,frames);
           throw error;
         }
-        if(back){
-          if(record===undoGPU)discardRecord(record);
-          else releaseHistoryItem(undoRAM.pop(),true);
-          metaRedo.push(opposite);
-        }else{
-          releaseHistoryItem(metaRedo.pop(),false);
-          undoGPU=inverse;
-        }
+        const live=!record.historyGPU||record.historyGPU===renderer&&(record.historyEpoch||0)===(renderer.historyEpoch||0);
+        if(record.ram&&live)undoBytes-=record.bytes;
+        discardRecord(record);
+        lease.geometry=inverse;
+        if(back){if(activeGpuLeaseId===lease.id)activeGpuLeaseId=0;}
+        else activeGpuLeaseId=lease.id;
+        const approxBytes=(inverse.metadataBytes||0)+(inverse.ram?inverse.bytes:0);
+        const flags=inverse.ram?2:3;
+        lease.bytes=approxBytes;
         inverse=null;
         notifyTransformUI();
+        return {leaseId:lease.id,approxBytes,uiBytes:0,kind:5,flags};
       }finally{
         if(inverse){
           if(inverse.ram&&inverse.gpu===renderer&&(inverse.historyEpoch||0)===(renderer.historyEpoch||0))undoBytes-=inverse.bytes;
           discardRecord(inverse);
-          if(back&&opposite)releaseMetadataAction(opposite);
         }
         appearanceRestorePin=null;
         reportUndo();
         touchActivity();
       }
     }
-    async function transferHistory(back,recovery){
-      if(!recovery&&(editDrag||gizmoSession||editFinishing||undoBusy||button.disabled))return;
-      const journal=FrameWasmCore.journal,steps=journal.plan(recovery?!back:back,recovery?.moved);
-      if(!steps.length)return;
-      const ui=back?frameUIUndoSequence:frameUIRedoSequence,meta=back?metaUndo:metaRedo;
-      const offsets={ui:ui.length,metadata:meta.length,geometry:undoRAM.length+(undoGPU?1:0)};
-      // Bind the complete lease range before the first write, including
-      // members that a later inverse would otherwise discover too late.
-      for(const row of steps){
-        const i=row.index=--offsets[row.kind];
-        const id=row.kind==='ui'?ui[i]:row.kind==='metadata'?meta[i]?.sequence:
-          (i===undoRAM.length?undoGPU:undoRAM[i])?.sequence;
-        if(id!==row.sequence)throw Object.assign(Error('Missing history payload'),{code:'HISTORY_CONFLICT'});
+    async function transferHistory(back){
+      if(editDrag||gizmoSession||editFinishing||undoBusy||button.disabled)return;
+      syncHostReservations();
+      let step=frameSessionHistory(12,{isUndo:back});
+      if(!step?.ok||step.kind===0)return;
+      if(step.kind===3||step.kind===4)
+        throw Object.assign(Error(step.error||'History transfer rejected'),{code:step.kind===4?'HISTORY_BUDGET':'HISTORY_CONFLICT'});
+      const groupLeases=step.groupLeases||[],isGroup=step.isGroup;
+      let plan=null;
+      try{
+        plan=projectGroupLeases(back,groupLeases,isGroup);
+      }catch(error){
+        frameSessionHistory(14);
+        throw error;
       }
-      const group=steps[0].group,plan=prepareHistoryReplay(back,steps);
-      if(recovery&&(steps.length!==recovery.moved||group!==recovery.group))
-        throw Object.assign(Error('Stale inverse history group'),{code:'HISTORY_CONFLICT'});
-      const batch=window.frameAtomicPending?.();
-      // Only the active transaction is irreducible. Older records on either
-      // side can be retired after a successful exchange. A rejected transfer
-      // must leave both sides and their original binary snapshots intact.
-      const originals=[],pins=[];
-      let uiBytes=0,uiCount=0,external,moved=0;
-      const held=group&&!recovery&&!batch&&steps.some(row=>row.kind==='ui')
-        ?steps.filter(row=>row.kind!=='ui').map(({kind,index})=>kind==='metadata'?
-          (back?metaUndo:metaRedo)[index]:undoRAM[index]||undoGPU):[];
-      const cold=back?held.filter(item=>item.copy&&!item.archive):[];
+      const pins=[];
+      let uiBytes=0,uiCount=0,external,moved=0,firstError=null,coldReset=false;
+      const held=isGroup&&groupLeases.some(r=>r.kind===1)
+        ?groupLeases.filter(r=>r.kind!==1).map(r=>frameHostLeases.get(r.leaseId)).filter(Boolean):[];
+      const cold=back?held.map(l=>l.metadata).filter(item=>item?.copy&&!item.archive):[];
       const admit=reverse=>{
-        if(recovery)return recovery.originals.pop();
-        if(external===undefined)external=window.frameUIUndoBytes()-
-          frameSnapshotBytes(undoStack)-frameSnapshotBytes(redoStack);
+        if(external===undefined)external=Math.max(FramePluginRecords.bytes(),(window.frameUIUndoBytes?.()??0)-frameRetainedUiBytes());
         uiBytes+=reverse.byteLength+frameHistoryBudget.uiSlot;
         uiCount++;
         let fixed=external+undoReservedBytes;
         if(uiBytes+fixed+undoBytes>RAM_UNDO_LIMIT){
           for(const row of held){
-            const record=row.geometry||row;
-            fixed+=(row.metadataBytes||0)+(row.archive?row.archiveBytes:0)+
-              (row.geometry?record.metadataBytes||0:0)+(record.ram?record.bytes:0);
+            const m=row.metadata,g=row.geometry;
+            fixed+=(m?.metadataBytes||0)+(m?.archive?m.archiveBytes:0)+(g?.metadataBytes||0)+(g?.ram?g.bytes:0);
           }
         }
-        if(!journal.admitTransfer(back,uiBytes,fixed))
+        if(!frameSessionHistory(11,{isUndo:back,incomingUiBytes:uiBytes,fixedBytes:fixed})?.value)
           throw Object.assign(Error('The complete history inverse exceeds the RAM budget.'),{code:'HISTORY_BUDGET'});
-        if(group){
-          const target=(back?undoStack:redoStack).at(-1);
-          originals.push(target);
-          if(!frameHistoryPins.has(target)){frameHistoryPins.add(target);pins.push(target);}
+        if(isGroup){
+          const lease=frameHostLeases.get(step.lease.leaseId);
+          const target=lease?.uiSnapshot;
+          if(target&&!frameHistoryPins.has(target)){frameHistoryPins.add(target);pins.push(target);}
         }
         return reverse;
       };
-      if(group)replayingHistoryGroup=new Set(steps.map(step=>step.sequence));
+      if(isGroup)replayingHistoryGroup=new Set(groupLeases.map(l=>l.leaseId));
       try{
-        for(const {kind,sequence} of steps){
-          const top=kind==='ui'?window.frameHistorySequence(back):
-            kind==='metadata'?(back?metaUndo:metaRedo).at(-1)?.sequence:(undoGPU||undoRAM.at(-1))?.sequence;
-          if(top!==sequence)throw Object.assign(Error('Stale history record'),{code:'HISTORY_CONFLICT'});
-          coreNumeric=null;
-          undoBusy=true;
+        while(step.kind===2){
+          if(step.isRecovery&&!coldReset){
+            coldReset=true;
+            for(const item of cold)if(item.archive){
+              undoBytes-=item.archiveBytes;
+              item.archive=null;
+              item.archiveBytes=0;
+            }
+          }
+          const hl=step.lease,lease=frameHostLeases.get(hl.leaseId);
+          let hostOk=true,updatedLease=null,hostError='';
           try{
-            if(kind==='ui')await frameUndoUI(back,plan,batch?undefined:admit);
-            else if(kind==='geometry'||!back&&metaRedo.at(-1)?.geometry)await exchangeGeometryHistory(back,sequence);
-            else await exchangeMetadata(back,plan,cold.length>0,recovery);
-          }finally{undoBusy=false;}
-          moved++;
+            if(!lease)throw Object.assign(Error('Stale history record'),{code:'HISTORY_CONFLICT'});
+            coreNumeric=null;
+            undoBusy=true;
+            try{
+              if(hl.kind===1)updatedLease=await frameApplyUiLease(lease,step.isUndo,step.isRecovery?null:plan,
+                {isGroup,isRollback:step.isRollback,isRecovery:step.isRecovery,admit:step.isRecovery?null:admit});
+              else if(hl.kind===5)updatedLease=await exchangeGeometryLease(lease,step.isUndo,false);
+              else updatedLease=await exchangeMetadataLease(lease,step.isUndo,step.isRecovery?null:plan,cold.length>0,step.isRecovery,false);
+            }finally{undoBusy=false;}
+            if(!step.isRecovery)moved++;
+          }catch(error){
+            hostOk=false;
+            hostError=error?.message||String(error);
+            if(!step.isRecovery&&!firstError)firstError=error;
+          }
+          syncHostReservations();
+          step=frameSessionHistory(13,{hostOk,updatedLease,hostError});
         }
-        if(!recovery&&!batch)journal.complete(back,steps.serial);
-        if(!recovery&&(group||uiCount)){
-          for(const record of pins)frameHistoryPins.delete(record);
+        if(step.kind===1){
+          for(const row of groupLeases){const l=frameHostLeases.get(row.leaseId);if(l)l.pendingOriginal=null;}
+          for(const p of pins)frameHistoryPins.delete(p);
           pins.length=0;
-          frameTrimUIUndo({back,count:uiCount});
-          for(const item of cold)if(item.held&&item.archive){
-            for(const mesh of item.held)disposeMesh(mesh);
-            item.held=null;
+          if(isGroup||uiCount){
+            frameTrimHistory({back,count:uiCount});
+            for(const item of cold)if(item.held&&item.archive){
+              for(const mesh of item.held)disposeMesh(mesh);
+              item.held=null;
+            }
           }
-        }
-      }catch(error){
-        if(!batch&&!recovery&&group&&moved){
-          for(const item of cold)if(item.archive){
-            undoBytes-=item.archiveBytes;
-            item.archive=null;
-            item.archiveBytes=0;
-          }
-          // Admission can succeed before a host operation fails. Recover
-          // only the UI payloads that crossed to the other branch.
-          originals.length=steps.slice(0,moved).filter(row=>row.kind==='ui').length;
-          const prefix={group,moved,originals};
-          if(!await (back?redoEdit(prefix):undoEdit(prefix))||originals.length)
-            throw Object.assign(Error('History recovery incomplete'),{code:'HISTORY_CONFLICT'});
+        }else{
+          for(const row of groupLeases){const l=frameHostLeases.get(row.leaseId);if(l)l.pendingOriginal=null;}
           await selectionQueue;
+          if(firstError)throw firstError;
+          throw Object.assign(Error(step.error||'History transfer failed'),{code:step.kind===4?'HISTORY_BUDGET':'HISTORY_CONFLICT'});
         }
-        throw error;
       }finally{
-        for(const record of pins)frameHistoryPins.delete(record);
-        if(!recovery){
-          if(group){
-            replayingHistoryGroup=null;
-            frameRefreshProperties();
-            FramePlugins.flushHistoryEvents();
-          }
-          window.frameProgramRefresh?.('history-ready');
+        for(const p of pins)frameHistoryPins.delete(p);
+        if(isGroup){
+          replayingHistoryGroup=null;
+          frameRefreshProperties();
+          FramePlugins.flushHistoryEvents();
         }
+        window.frameProgramRefresh?.('history-ready');
       }
-      if(moved&&!recovery&&!globalThis.__frameSuppressHistoryEvent){
-        if(group)FrameAuthorData.reset();
+      if(moved&&!globalThis.__frameSuppressHistoryEvent){
+        if(isGroup)FrameAuthorData.reset();
         globalThis.frameProgramNotifyHistory?.(back?'undo':'redo');
       }
       return !!moved;
     }
 
     function historyStatus(){
-      const {undoDepth,redoDepth,lastUndo,lastRedo}=FrameWasmCore.journal.status();
-      return {undoDepth,redoDepth,lastUndo,lastRedo,historyBytes:undoBytes+undoReservedBytes+frameUIUndoBytes()};
+      syncHostReservations();
+      const st=frameSessionHistory(2)||{undoDepth:0,redoDepth:0,lastUndo:'',lastRedo:''};
+      return {undoDepth:st.undoDepth,redoDepth:st.redoDepth,lastUndo:st.lastUndo,lastRedo:st.lastRedo,historyBytes:st.historyBytes??(undoBytes+undoReservedBytes+frameUIUndoBytes())};
     }
 
-    function reportUndo() {
-      const [pending = [], pinned = []] = arguments,
-        admitted = trimMetadataHistory([undoGPU, ...pending].filter(Boolean), pinned);
-      if (globalThis.frameDatasetDiagnostics) frameReportDataset(canvas, 'undo', {
-          gpu: undoGPU ? 1 : 0,
-          ram: undoRAM.length,
+    function reportUndo(pending=[]) {
+      const admitted = syncHistoryBudget([activeGpuRecord(), ...pending].filter(Boolean));
+      if (globalThis.frameDatasetDiagnostics) {
+        const gpuRec = activeGpuRecord();
+        const ramCount = [...frameHostLeases.values()].filter(l => l.kind === 5 && l.geometry?.ram).length;
+        frameReportDataset(canvas, 'undo', {
+          gpu: gpuRec ? 1 : 0,
+          ram: ramCount,
           ramBytes: undoBytes,
           reservedBytes: undoReservedBytes,
           limitBytes: RAM_UNDO_LIMIT,
-          ramBlocked: !!undoGPU?.ramBlocked
+          ramBlocked: !!gpuRec?.ramBlocked
         });
+      }
       scheduleMemoryStats();
       return admitted;
     }
     function retireGPUHistory(){
-      retireHistoryThrough(undoGPU.sequence,true);
-      discardRecord(undoGPU);
+      const id = activeGpuLeaseId;
+      if (id) {
+        activeGpuLeaseId = 0;
+        frameSessionHistory(5, { fromUndo: true, leaseId: id });
+      }
+      if (stagedGpuRecord) discardRecord(stagedGpuRecord);
     }
     function discardRecord(record,keepMetadata=false){
       if(!record)return;for(const b of record.buffers)if(b.buffer){releaseGPU(b.buffer);b.buffer=null;}
@@ -63823,15 +63644,16 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }
       record.ram = null;
       if (!keepMetadata) releaseMetadataAction(record);
-      if (undoGPU === record) undoGPU = null;
+      if (stagedGpuRecord === record) stagedGpuRecord = null;
+      if (activeGpuLeaseId && frameHostLeases.get(activeGpuLeaseId)?.geometry === record) activeGpuLeaseId = 0;
     }
     async function captureUndo(value){
       const meshes = Array.isArray(value) ? value : [value], gpu = renderer;
       if (archiveTask) await archiveTask;
       checkSession(gpu);
-      if (undoGPU) {
-        await archiveUndo(false, !capturingRedo);
-        if(undoGPU)retireGPUHistory();
+      if (!capturingRedo && activeGpuRecord()) {
+        await archiveUndo(false, true);
+        if(activeGpuRecord())retireGPUHistory();
       }
       checkSession(gpu);
       const resources = meshes.flatMap(owner => (owner.paged ?
@@ -63852,23 +63674,23 @@ fn occupied(p:vec2i,channel:u32)->bool{
         const states = meshes.map(mesh => ({
               mesh, normalCount: mesh.normalCount, partCounts: mesh.parts?.map(p => p.normalCount)
             }));
-        undoGPU = {
+        const record = {
           ...states[0], sequence: 0, gpu, buffers,
           bytes: buffers.reduce((n, b) => n + b.size, 0), states: meshes.length > 1 ? states : null
         };
-        if(!capturingRedo)reportUndo();
-        return undoGPU;
+        if(!capturingRedo){stagedGpuRecord = record;reportUndo();}
+        return record;
       }catch(error){for(const b of buffers)releaseGPU(b.buffer);while(scopes){await d.popErrorScope();scopes--;}throw error;}
     }
     async function archiveUndo(interruptible=true,preserveRedo=false){
-      const record=undoGPU;if(!record)return false;const gpu=record.gpu,d=gpu.device,epoch=activity,historyEpoch=gpu.historyEpoch||0;checkSession(gpu);
+      const record=activeGpuRecord();if(!record)return false;const gpu=record.gpu,d=gpu.device,epoch=activity,historyEpoch=gpu.historyEpoch||0;checkSession(gpu);
       if(record.bytes>RAM_UNDO_LIMIT){record.ramBlocked=true;reportUndo();return false;}
       if(interruptible&&!isIdle())return false;
       if(!record.ram){
-        const admitted=reserveArchiveBytes(record.bytes,preserveRedo);
+        const admitted=reserveArchiveBytes(record.bytes,preserveRedo,false,record.sequence);
         // Retiring an older member of this group can release the whole
         // record before we start its readback.
-        if(undoGPU!==record)return false;
+        if(activeGpuRecord()!==record)return false;
         if(!admitted)throw Error('Undo RAM reservation exceeds its budget.');
         record.historyGPU=gpu;record.historyEpoch=gpu.historyEpoch||0;undoReservedBytes+=record.bytes;record.reserved=true;
         try{record.ram=record.buffers.map(b=>new Uint8Array(b.size));}catch(error){undoReservedBytes-=record.bytes;record.reserved=false;throw error;}
@@ -63916,8 +63738,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
       checkSession(gpu);
       if ((gpu.historyEpoch || 0) !== historyEpoch || !record.reserved)
         throw Error('Undo history was retired during readback');
-      if (undoGPU === record) {
-        undoGPU = null;
+      if (activeGpuRecord() === record) {
+        const leaseId = record.sequence, lease = frameHostLeases.get(leaseId);
+        activeGpuLeaseId = 0;
         for (const b of record.buffers) {
           releaseGPU(b.buffer);
           b.buffer = null;
@@ -63925,7 +63748,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
         undoReservedBytes -= record.bytes;
         record.reserved = false;
         undoBytes += record.bytes;
-        undoRAM.push(record);
+        if (lease) {
+          lease.bytes = (record.metadataBytes || 0) + record.bytes;
+          frameSessionHistory(4, { leaseId, approxBytes: lease.bytes, uiBytes: 0, flags: 2 });
+        }
         reportUndo();
       }
       return true;
@@ -63988,19 +63814,16 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
 
     function releaseEditHistory(){
-      FrameWasmCore.journal.configure(frameHistoryBudget);
-      FrameWasmCore.journal.clear();
+      frameSessionHistory(0,{totalLimit:frameHistoryBudget.bytes,uiLimit:frameHistoryBudget.uiBytes,uiSlot:frameHistoryBudget.uiSlot,hysteresisDenom:0,exactHostLeaseBytes:true});
+      frameSessionHistory(8);
       if(typeof liveBatchOverridden!=='undefined')liveBatchOverridden.clear();
-      undoStack=[];
-      frameUIUndoSequence=[];
-      releaseRedo();
-      for(const action of metaUndo)releaseMetadataAction(action);
-      metaUndo=[];
-      discardRecord(undoGPU);
-      for(const record of undoRAM)discardRecord(record);
-      undoRAM=[];
+      for(const lease of frameHostLeases.values())releaseHostLease(lease);
+      frameHostLeases.clear();
+      discardRecord(stagedGpuRecord);
+      activeGpuLeaseId=0;
       if(renderer)renderer.historyEpoch=(renderer.historyEpoch||0)+1;
       undoBytes=undoReservedBytes=0;
+      frameLastHistorySerial=0;
     }
     async function clearEdits(){
       componentPivot=null;measurementCache=null;
@@ -64087,7 +63910,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       });
     }
     async function idleMaintenance(){
-      if(maintenanceBusy||!renderer||(!undoGPU&&!creaseJobs.size))return;if(!isIdle()){idleTimer=setTimeout(idleMaintenance,IDLE_DELAY);return;}
+      const gpuRec=activeGpuRecord();
+      if(maintenanceBusy||!renderer||(!gpuRec&&!creaseJobs.size))return;if(!isIdle()){idleTimer=setTimeout(idleMaintenance,IDLE_DELAY);return;}
       const gpu=renderer;maintenanceBusy=true;
       try {
         await gpu.device.queue.onSubmittedWorkDone();
@@ -64096,14 +63920,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
         lazyTask = lazyCreases();
         await lazyTask;
         lazyTask = null;
-        if (undoGPU && !undoGPU.ramBlocked && !archiveTask) {
+        const curGpu = activeGpuRecord();
+        if (curGpu && !curGpu.ramBlocked && !archiveTask) {
           archiveTask = archiveUndo(true);
           await archiveTask;
           archiveTask = null;
         }
       }
       catch(error){if(renderer===gpu){archiveTask=null;lazyTask=null;editError(error);}}
-      finally{if(renderer===gpu){maintenanceBusy=false;if((undoGPU&&!undoGPU.ramBlocked)||creaseJobs.size)idleTimer=setTimeout(idleMaintenance,IDLE_DELAY);}}
+      finally{if(renderer===gpu){maintenanceBusy=false;const rem=activeGpuRecord();if((rem&&!rem.ramBlocked)||creaseJobs.size)idleTimer=setTimeout(idleMaintenance,IDLE_DELAY);}}
     }
     async function createElementState(gpu,mode,meshes=scene.meshes,existingBits=null){
       const d=gpu.device,usage=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST,
@@ -64954,7 +64779,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           if (next) replacements.push({ mesh, next });
         }
         if(!replacements.length){s.topologyKind=null;return false;}
-        if(undoGPU){await archiveUndo(false,true);if(undoGPU)retireGPUHistory();}checkSession(gpu);
+        if(activeGpuRecord()){await archiveUndo(false,true);if(activeGpuRecord())retireGPUHistory();}checkSession(gpu);
         const buffers=[],states=replacements.map(({mesh})=>{
           buffers.push(recordResource(mesh,'positions',mesh.positions),recordResource(mesh,'indices',mesh.indices),recordResource(mesh,'flags',mesh.connected.flags));
           for(const [i,part]of (mesh.parts||[mesh]).entries())buffers.push(recordResource(mesh,'lines',part.lines,mesh.paged?i:undefined));
@@ -64979,7 +64804,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           selectionMode: elementMode,
           bytes: buffers.reduce((sum, b) => sum + b.size, 0)
         };
-        undoGPU = record;
+        stagedGpuRecord = record;
         for (const { mesh, next } of replacements)
           await remapTopologyAppearance(mesh, next);
         publishTopology(gpu, replacements, new Set(buffers.map(b => b.buffer)));
@@ -64987,7 +64812,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         s.meshes = replacements.map(r => r.mesh);
         s.mesh = s.meshes[0];
         s.originalBounds = { min: [...s.mesh.boundsMin], max: [...s.mesh.boundsMax] };
-        s.record = undoGPU = record;
+        s.record = stagedGpuRecord = record;
         const clear = gpu.device.createCommandEncoder();
         for (const mesh of scene.meshes)
           if (!s.meshes.includes(mesh)) clear.clearBuffer(mesh.connected.flags);
@@ -66707,7 +66532,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         record.sequence = before.sequence;
         if (before.morphs) record.morphs = before.morphs;
         discardRecord(before);
-        s.record = undoGPU = record;
+        s.record = stagedGpuRecord = record;
         next.version = (mesh.version || 0) + 1;
         publishTopology(gpu, [{ mesh, next }]);
         next = null;
@@ -66762,7 +66587,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           releaseGPU(t.softWeights);
         }
         releaseTransformSources(s);
-        if(!s.record){if(accepted){FrameWasmCore.journal.dropRedo();releaseRedo();}notifyTransformUI();reportUndo();await draw();return;}
+        if(!s.record){if(accepted)releaseRedo();notifyTransformUI();reportUndo();await draw();return;}
         for (const t of s.targets || [s]) {
           await readBounds(t.mesh);
           invalidateCreases(t.mesh, transformPreservesAngles(s, t));
@@ -66785,14 +66610,24 @@ fn occupied(p:vec2i,channel:u32)->bool{
               } else FrameMorph.afterEdit(n);
             }
           }
-          releaseRedo();
           if (s.frameBefore) {
             delete s.frameBefore.poseScope;
             delete s.frameBefore.pivots;
             delete s.frameBefore.ancestorsFrozen;
             s.record.frameBefore = s.frameBefore;
           }
-          s.record.sequence = FrameWasmCore.journal.record('Geometry');
+          const recBytes = measureMetadataBytes(s.record);
+          syncHostReservations();
+          const gRes = frameSessionHistory(3, { kind: 5, approxBytes: recBytes, uiBytes: 0, flags: 3, label: 'Geometry' });
+          const leaseId = gRes?.leaseId || 0;
+          if (stagedGpuRecord === s.record) stagedGpuRecord = null;
+          if (leaseId) {
+            s.record.sequence = leaseId;
+            frameHostLeases.set(leaseId, { id: leaseId, kind: 5, geometry: s.record, bytes: recBytes, uiBytes: 0 });
+            activeGpuLeaseId = leaseId;
+          } else {
+            discardRecord(s.record);
+          }
         }
         notifyTransformUI();
         reportUndo();
@@ -70736,22 +70571,26 @@ state.pending = false; }
       return writes;
     }
     // A position, transform, parent, property or selection may refer to a transient group or
-    // copy. Admit both journals in replay order before the first write.
-    function prepareHistoryReplay(back,steps){
-      const meta=back?metaUndo:metaRedo;
-      const position=step=>step.kind==='metadata'&&meta[step.index].position;
-      const txBatch=step=>step.kind==='metadata'&&meta[step.index].transformBatch;
-      if(!steps[0].group){
-        const move=position(steps[0]);
+    // copy. Admit all leases in replay order before the first write.
+    function projectGroupLeases(back,groupLeases,isGroup){
+      const leases=groupLeases.map(r=>{
+        const lease=frameHostLeases.get(r.leaseId);
+        if(!lease)throw Object.assign(Error('Missing history payload'),{code:'HISTORY_CONFLICT'});
+        return {row:r,lease};
+      });
+      if(!leases.length)return null;
+      const position=item=>item.row.kind>=2&&item.row.kind<=4&&item.lease.metadata?.position;
+      const txBatch=item=>item.row.kind>=2&&item.row.kind<=4&&item.lease.metadata?.transformBatch;
+      if(!isGroup){
+        const move=position(leases[0]);
         if(move)admitPosition(move);
-        const tb=txBatch(steps[0]);
-        if(tb)return new Map([[meta[steps[0].index],prepareTransformWrite(tb,back)]]);
+        const tb=txBatch(leases[0]);
+        if(tb)return new Map([[leases[0].lease.metadata,prepareTransformWrite(tb,back)]]);
         return null;
       }
-      const stack=back?undoStack:redoStack;
-      const copy=step=>step.kind==='metadata'&&meta[step.index].after?.copyLinks;
-      const last=steps.findLastIndex(step=>position(step)||txBatch(step)||copy(step)||
-        step.kind==='ui'&&frameHierarchySnapshots.has(stack[step.index]));
+      const copy=item=>item.row.kind>=2&&item.row.kind<=4&&item.lease.metadata?.after?.copyLinks;
+      const last=leases.findLastIndex(item=>position(item)||txBatch(item)||copy(item)||
+        item.row.kind===1&&item.lease.uiSnapshot&&frameHierarchySnapshots.has(item.lease.uiSnapshot));
       if(last<0)return null;
       const plan=new Map(),links=new Map(),propState=new Map(),matState=new Map(),frameState=new Map(),id12=FM.pack(FM.I());
       let current,projection;
@@ -70765,7 +70604,7 @@ state.pending = false; }
         }
       }
       for(let n=0;n<=last;n++){
-        const step=steps[n],i=step.index,move=position(step),tb=txBatch(step);
+        const item=leases[n],meta=item.lease.metadata,move=position(item),tb=txBatch(item);
         if(move){
           admitPosition(move,links);
           const cur=frameState.get(move.hash)||{local:nativeValue(move.hash,'matrix')||id12,pivot:nativeValue(move.hash,'pivot')||null,projection:nativeValue(move.hash,'projection')||null};
@@ -70780,11 +70619,10 @@ state.pending = false; }
           }
         }
         if(tb){
-          const action=meta[i];
-          plan.set(action,prepareTransformWrite(tb,back,links,frameState));
+          plan.set(meta,prepareTransformWrite(tb,back,links,frameState));
         }
-        if(copy(step)){
-          const action=meta[i],{objects:copies,copyLinks:records}=action.after;
+        if(copy(item)){
+          const action=meta,{objects:copies,copyLinks:records}=action.after;
           projection??=historyRows(nodes);
           const changes=frameProjectOwners({create: true,records,copies},back,links,null,projection);
           if(back){
@@ -70804,8 +70642,8 @@ state.pending = false; }
           }
           plan.set(action,changes);
           projectLinks(changes);
-        }else if(n<last&&step.kind==='metadata'&&meta[i].copy){
-          const list=(back?meta[i].before:meta[i].after)?.objects;
+        }else if(n<last&&item.row.kind>=2&&item.row.kind<=4&&meta?.copy){
+          const list=(back?meta.before:meta.after)?.objects;
           if(list){
             const seen=new Set();
             for(const o of list){
@@ -70820,12 +70658,12 @@ state.pending = false; }
             current=null;
           }
         }
-        if(step.kind!=='ui')continue;
+        if(item.row.kind!==1)continue;
         projection??=historyRows(nodes);
-        const state=FrameHash.openSnapshot(stack[i]);
+        const snap=item.lease.uiSnapshot,state=FrameHash.openSnapshot(snap);
         if(state.parentEdits||state.groupEdits||state.rowOrder||state.instanceEdit||state.propertyBatch||state.historyBatch){
           const writes=prepareHistoryWrite(state,back,links,projection,propState,matState);
-          plan.set(stack[i],writes);
+          plan.set(snap,writes);
           if(writes.parents)for(const [hash,row] of writes.parents){
             links.set(hash,row.parent);
             const fc=frameState.get(hash)||{local:nativeValue(hash,'matrix')||id12,pivot:nativeValue(hash,'pivot')||null,projection:nativeValue(hash,'projection')||null};
@@ -70847,7 +70685,7 @@ state.pending = false; }
           }
           frameState.clear();
           projection=historyRows(state.nodes);
-          if(!frameStableRows.has(stack[i])&&!state.groupEdits){
+          if(!frameStableRows.has(snap)&&!state.groupEdits){
             if(!current){
               current=new Set(nodes.map(n=>n.nativeHash));
               for(const [hash,parent] of links)if(parent===undefined)current.delete(hash);else current.add(hash);
@@ -77837,12 +77675,6 @@ return splinePipelinePromise;
       return draw(true);
     }
     function setSplineError(hash,message){if (globalThis.frameDatasetDiagnostics) frameReportDataset(canvas, 'splineError', {hash,message});}
-    function reserveUIUndo(bytes) {
-      while (undoRAM.length && evictableHistory(undoRAM[0]) && undoBytes + undoReservedBytes + bytes > RAM_UNDO_LIMIT) {
-        if(retireHistoryItem(undoRAM))bytes=window.frameUIUndoBytes();
-      }
-      return Math.max(0, RAM_UNDO_LIMIT - undoBytes - undoReservedBytes);
-    }
 
     // Versioned automation surface. Commands reuse editor transactions and the native GPU owner.
     function polygonWorker(args){
@@ -78224,7 +78056,7 @@ return splinePipelinePromise;
     function collectPolygonVersions(){
       const history=scene?.polygonHistory;if(!history?.size)return;
       const unused=new Set(history.keys());
-      for(const state of [...frameHistoryPins,...undoStack.toReversed(),...redoStack.toReversed()]){
+      for(const state of [...frameHistoryPins,...frameRetainedSnapshots().reverse()]){
         const refs=FrameHash.references(state);
         if(!Array.from(unused).some(key=>{const mesh=history.get(key);return refs.has(mesh.polygonRevision||mesh.hashId);}))continue;
         for(const n of FrameHash.openSnapshot(state).nodes||[]){
@@ -78945,14 +78777,14 @@ return splinePipelinePromise;
         const snapped=await cutPoint(x,y,n);if(!active())return;
         [point[0],point[1]]=snapped;drawPolygonGuide();
         if(!previous||Math.hypot(point[0]-previous[0],point[1]-previous[1])<1e-6)return;
-        const span=[previous,point],visibleOnly=polygonTools.visibleOnly,before=FrameWasmCore.journal.last();
+        const span=[previous,point],visibleOnly=polygonTools.visibleOnly,before=frameLastHistorySerial;
         const result=n.type==='mesh'?await polygonEdit(n,{op:'lineCut',line:span,visibleOnly,useSelection:false},active):await cutSpline(n,span,visibleOnly,undefined,false,active);
         if(!result.changed||!active())return;
         // Preserve the first Undo snapshot of a continuous stroke. Interleaved
         // edits, or a snapshot evicted by the history budget, end the group.
-        const sequence=frameUIUndoSequence.at(-1);
-        if(sequence===before+1&&sequence===FrameWasmCore.journal.last()){
-          if(before===polygonTools.cutUndo&&FrameWasmCore.journal.join(before)){undoStack.pop();frameUIUndoSequence.splice(-2,1);}
+        const st=frameSessionHistory(2),sequence=st?.lastSerial||0;
+        if(sequence===before+1){
+          if(before===polygonTools.cutUndo)frameSessionHistory(9,{firstLeaseId:before});
           polygonTools.cutUndo=sequence;
         }
       }).catch(fileOperationError).finally(()=>{
@@ -79629,190 +79461,117 @@ return splinePipelinePromise;
         });
       };
 // generated
-      function preflightBatch(a){
-        const tokens=[];
-        // Retain only paths to substitutions. Neither a literal subtree nor
-        // an argument without substitutions needs rebuilding at dispatch.
-        function collect(value,depth){
-          if(!value || typeof value!=='object' || depth===batchLiteralPath.length)return;
-          if(Object.hasOwn(value,'$ref')){
-            if(typeof value.$ref!=='string' || Object.keys(value).length!==1)
-              fail('INVALID_ARGUMENT','Malformed batch reference');
-            // Keep the packed binding on the same leaf passed to preflight.
-            const leaf=[2,value.$ref,0];
-            tokens.push(leaf);
-            return leaf;
-          }
-          let plan;
-          if(Array.isArray(value)){
-            const next=depth && batchLiteralPath[depth]==='' ? depth+1 : 0;
-            for(let i=0;i<value.length;i++){
-              const child=collect(value[i],next);
-              if(child!==undefined)(plan??=[]).push([i,child]);
-            }
-          }else for(const key of Object.keys(value)){
-            const next=depth && key && batchLiteralPath[depth]===key ? depth+1 : 0;
-            const child=collect(value[key],next);
-            if(child!==undefined)(plan??=[]).push([key,child]);
-          }
-          return plan;
-        }
-        const plans=[];
-        for(const command of a.commands){
-          const tool=tools.get(command.name);
-          if(!tool)fail('INVALID_ARGUMENT','unknown tool: '+command.name);
-          if(command.args && Object.hasOwn(command.args,'$ref'))
-            fail('INVALID_ARGUMENT','Batch references belong inside arguments');
-          tokens.push([0,command.name]);
-          if(command.as!==undefined)tokens.push([1,command.as]);
-          const binding=collect(command.args,command.name===batchLiteralPath[0]?1:0);
-          const admission=FrameWasmCore.commandAdmission(tool.operation,tool.inputSchema,command.args||{},!!binding);
-          plans.push({binding,admission});
-        }
-        const planInfo=FrameWasmCore.planBatch(tokens,a.atomic);
-        if(planInfo.error)fail('INVALID_ARGUMENT',planInfo.error);
-        plans.writeCount=planInfo.writeCount;
-        plans.lastUse=planInfo.lastUse;
-        return plans;
-      }
-      function batchReference(value,plan,results){
-        if(plan===undefined)return value;
-        if(plan[0]===2){
-          const [,ref,binding,keyLen,segs]=plan, entry=results instanceof Map?results.get(binding):results[binding];
-          if(!entry?.ok)fail('INVALID_ARGUMENT','Unknown batch result: '+ref.slice(0,keyLen));
-          let result=entry.result;
-          for(let i=0;i<(segs?.length||0);i++){
-            const seg=segs[i];
-            if(!result || typeof result!=='object')
-              fail('INVALID_ARGUMENT','Unknown batch result path: '+ref);
-            if(Array.isArray(result)){
-              if((seg.flags&1)===0||(seg.flags&2)!==0||seg.arrayIndex>=result.length)
-                fail('INVALID_ARGUMENT','Unknown batch result path: '+ref);
-              result=result[seg.arrayIndex];
-            }else{
-              const field=seg.key;
-              if(!Object.hasOwn(result,field))
-                fail('INVALID_ARGUMENT','Unknown batch result path: '+ref);
-              result=result[field];
-            }
-          }
-          return result;
-        }
-        // call() snapshots the resolved arguments. Never edit shared input
-        // objects, including a placeholder also used as literal schema data.
-        const out=Array.isArray(value)?value.slice():{...value};
-        for(const [key,child] of plan)out[key]=batchReference(value[key],child,results);
-        return out;
-      }
+      const batchHasRef = value => {
+        if (!value || typeof value !== 'object') return false;
+        if (Object.hasOwn(value, '$ref')) return true;
+        return Array.isArray(value) ? value.some(batchHasRef) : Object.values(value).some(batchHasRef);
+      };
       register('api.batch', async(a, _, context) => {
         const atomic = !!a.atomic;
-        const plans=preflightBatch(a);
-        const journal = FrameWasmCore.journal;
         const originalObjects = atomic && elementMode === 'object' ?
           [...selected].map(id => node(id)?.nativeHash || id) : null;
         const originalPrimary = originalObjects?.indexOf(node(focusId)?.nativeHash || focusId);
-        let savedUIRedo = null, savedMetaRedo = null, commitFailed = false;
-        if (atomic) {
-          if (!journal.tryBegin(plans.length)) {
-            context.finishBatch(false);
-            return { ok: false, atomic: true, rolledBack: false, completed: 0, code: 'COMMAND_FAILED',
-              message: 'Cannot reserve atomic history', results: [] };
+        const h = FrameWasmCore.editorSession();
+        syncHostReservations();
+        let step = FrameWasmCore.editorSessionBatch(h, 0, {
+          commands: a.commands,
+          stopOnError: !a.continueOnError,
+          atomic,
+          hostExecutesSteps: true
+        });
+        frameApplySessionEvictions(step.evicted);
+        if (!step.ok) fail(step.code || 'COMMAND_FAILED', step.message || 'Batch failed');
+        if (step.kind === 0) {
+          if (step.reservationFailed) {
+            return { ok: false, atomic: true, rolledBack: false, completed: 0,
+              code: step.errorCode || 'COMMAND_FAILED', message: step.errorMessage || 'Cannot reserve atomic history', results: [] };
           }
-          savedUIRedo = globalThis.frameSwapUIRedo(null);
-          const pins = savedUIRedo.stack.filter(s => !frameHistoryPins.has(s));
-          for (const snapshot of pins) frameHistoryPins.add(snapshot);
-          // A pure rename batch touches no device resources. Settle only at
-          // its outer entry and exit, retaining each intermediate receipt.
-          const namesOnly=!FramePlugins.hooks().length&&a.commands.every(({name,args})=>
-            name==='scene.update'&&args?.name!==undefined&&args.parent===undefined&&args.params===undefined&&
-            args.enabled===undefined&&args.visible===undefined);
-          frameAtomicHistory = { pins,namesOnly,snapshots:frameSnapshotBytes(undoStack),
-            redoBytes: frameSnapshotBytes(savedUIRedo.stack), over:false };
-          if (typeof metaRedo !== 'undefined') {
-            savedMetaRedo = metaRedo;
-            metaRedo = [];
-          }
+          fail(step.errorCode || 'INVALID_ARGUMENT', step.errorMessage || 'Invalid batch');
         }
-        const results = [], refResults = new Map();
-        const receipt = (rolledBack=false) => {
-          const {completed,failedIndex}=context.finishBatch(rolledBack);
-          const ok=failedIndex<0;
-          const message=atomic?(!ok&&!rolledBack?'Atomic rollback incomplete'
-            :commitFailed?'Cannot reserve atomic history for commit':undefined):undefined;
-          return {ok, completed, results, ...atomic && {atomic, rolledBack, ...!ok && {failedIndex}, ...message?{message}:{}}};
-        };
-        let decision, splineRun;
-        for (let index = 0; index < a.commands.length; index++) {
-          const command = a.commands[index];
-          try {
-            context.sessionGuard?.();
-            const {binding,admission}=plans[index];
-            if(splineRun===undefined&&command.name==='spline.replace'&&index+1<a.commands.length)
-              splineRun=planSplineRun(a,plans,index);
-            const value = await call(command.name, batchReference(command.args || {}, binding, refResults),
-              context.bridgeGuard,context.sessionGuard,true,null,binding?0:admission,splineRun);
-            if (atomic) {
-              context.sessionGuard?.();
-              if (frameAtomicHistory.over || journal.status().failed) fail('HISTORY_BUDGET', 'Atomic history budget exceeded');
-            }
-            const entry = { index, name: command.name, ok: true, result: value };
-            results.push(entry);
-            if (plans.lastUse && plans.lastUse[index] > index) refResults.set(index, entry);
-          } catch (error) {
-            results.push({
-                index,
-                name: command.name,
-                ok: false,
-                error: {
-                  code: error.code || 'COMMAND_FAILED', message: error.message,
-                  ...error.completed ? { completed: true, receipt: error.receipt }: {}
-                }
-              });
-          }
-          if (plans.lastUse) {
-            for (const src of refResults.keys()) if (plans.lastUse[src] <= index) refResults.delete(src);
-          }
-          decision=FrameWasmCore.commandStep(context.ticket,results[index].ok);
-          if(decision!==1)break; // Next
-        }
-        if (atomic) {
-          let failed=decision!==3; // Commit
-          const { pins } = frameAtomicHistory;
-          const finish = (trim = false) => {
-            frameAtomicHistory = null;
-            for (const snapshot of pins) frameHistoryPins.delete(snapshot);
-            if (trim) frameTrimUIUndo();
-            frameRefreshProperties();
-            reportUndo();
-          };
-          let pending=failed?journal.pending():journal.tryCommit();
-          if(!failed&&pending<0){
-            commitFailed=true;
-            failed=true;
-            decision=FrameWasmCore.commandCommitFailed(context.ticket);
-            pending=journal.pending();
-          }
-          if (failed || !pending) {
-            let rolledBack = true;
+        // A pure rename batch touches no device resources. Settle only at
+        // its outer entry and exit, retaining each intermediate receipt.
+        const namesOnly = atomic && !FramePlugins.hooks().length && a.commands.every(({ name, args }) =>
+          name === 'scene.update' && args?.name !== undefined && args.parent === undefined && args.params === undefined &&
+          args.enabled === undefined && args.visible === undefined);
+        let hadPending = false, splineRun;
+        if (atomic) frameBatchContext = { namesOnly };
+        try {
+          while (step.kind === 1) {
+            const index = step.index, command = a.commands[index];
+            let reply;
             try {
-              if (failed && pending) {
-                globalThis.__frameSuppressHistoryEvent = true;
-                rolledBack = !!await undoEdit();
-                // Ordinary Undo keeps IDs. A fully cancelled batch never published its copies.
-                if (rolledBack && frameAtomicHistory.authorRollbacks)
-                  for (const discard of frameAtomicHistory.authorRollbacks.reverse()) discard();
+              context.sessionGuard?.();
+              if (splineRun === undefined && command.name === 'spline.replace' && index + 1 < a.commands.length)
+                splineRun = planSplineRun(a, index);
+              const value = await call(step.name, step.resolvedArgs || {},
+                context.bridgeGuard, context.sessionGuard, true, null, step.hasRefBinding ? 0 : step.admission, splineRun);
+              if (atomic) {
+                context.sessionGuard?.();
+                syncHostReservations();
+              }
+              reply = { ok: true, result: value ?? null };
+            } catch (error) {
+              reply = {
+                ok: false,
+                errorCode: error.code || 'COMMAND_FAILED',
+                errorMessage: error.message || String(error),
+                errorCompleted: !!error.completed,
+                hasErrorReceipt: !!error.completed,
+                errorReceipt: error.completed ? (error.receipt ?? null) : null
+              };
+            }
+            if (atomic) hadPending ||= !!(frameSessionHistory(2)?.pendingCount);
+            step = FrameWasmCore.editorSessionBatch(h, 1, reply);
+            frameApplySessionEvictions(step.evicted);
+            if (!step.ok) fail(step.code || 'COMMAND_FAILED', step.message || 'Batch step failed');
+          }
+          if (step.kind === 2) {
+            const rb = step.rollbackStep;
+            const plan = projectGroupLeases(true, rb.groupLeases, true);
+            globalThis.__frameSuppressHistoryEvent = true;
+            if (rb.groupLeases?.length > 1) replayingHistoryGroup = new Set(rb.groupLeases.map(l => l.leaseId));
+            try {
+              while (step.kind === 2) {
+                const cur = step.rollbackStep, hl = cur.lease, lease = frameHostLeases.get(hl.leaseId);
+                let hostOk = true, hostError = '';
+                try {
+                  coreNumeric = null;
+                  undoBusy = true;
+                  try {
+                    if (!lease) throw Object.assign(Error('Missing history payload'), { code: 'HISTORY_CONFLICT' });
+                    if (hl.kind === 1) await frameApplyUiLease(lease, true, plan, { isGroup: true, isRollback: true });
+                    else if (hl.kind === 5) await exchangeGeometryLease(lease, true, true);
+                    else await exchangeMetadataLease(lease, true, plan, false, false, true);
+                  } finally { undoBusy = false; }
+                } catch (err) {
+                  hostOk = false;
+                  hostError = err?.message || String(err);
+                }
+                step = FrameWasmCore.editorSessionBatch(h, 2, { hostOk, hostError });
+                frameApplySessionEvictions(step.evicted);
+                if (!step.ok) fail(step.code || 'COMMAND_FAILED', step.message || 'Batch rollback failed');
               }
             } finally {
               globalThis.__frameSuppressHistoryEvent = false;
-              if (failed) journal.cancel();
-              releaseRedo();
-              if (savedUIRedo) globalThis.frameSwapUIRedo?.(savedUIRedo);
-              metaRedo = savedMetaRedo || [];
-              finish();
+              replayingHistoryGroup = null;
             }
-            if (failed) {
+          }
+          const receipt = step.receipt;
+          if (atomic) {
+            const rollbacks = frameBatchContext?.authorRollbacks;
+            frameBatchContext = null;
+            if (receipt.ok) {
+              frameTrimHistory();
+              frameRefreshProperties();
+              reportUndo();
+            } else {
+              // Ordinary Undo keeps IDs. A fully cancelled batch never published its copies.
+              if (receipt.rolledBack && rollbacks)
+                for (const discard of rollbacks.reverse()) discard();
+              frameRefreshProperties();
+              reportUndo();
               await settle();
-              if (rolledBack && pending && originalObjects) {
+              if (receipt.rolledBack && hadPending && originalObjects) {
                 // GPU selection completion can trail a UI snapshot restore.
                 // Rebind both owners, even when the Browser already looks correct.
                 await selectionQueue;
@@ -79820,14 +79579,14 @@ return splinePipelinePromise;
                 await choose(restored, restored[originalPrimary] ?? null);
                 await selectionQueue;
               }
-              return receipt(rolledBack);
             }
-          } else {
-            for(const action of savedMetaRedo)releaseHistoryItem(action,false);
-            finish(true);
           }
+          return receipt;
+        } catch (err) {
+          if (atomic) frameBatchContext = null;
+          try { frameApplySessionEvictions(FrameWasmCore.editorSessionBatch(h, 3).evicted); } catch {}
+          throw err;
         }
-        return receipt();
       });
       register('tag.list', async()=>{await FramePlugins.open();return FramePlugins.tagList();});
       register('tag.set', async a => {
@@ -80981,7 +80740,7 @@ return splinePipelinePromise;
           if(a.params===undefined&&a.parent===undefined&&!frameBatchDepth&&n.nativeHash){
             frameWriteProperties([[n,a]]);
             if(describesBranch(n))return inspectSceneObjects([n])[0];
-            return describe(n,frameAtomicHistory?.namesOnly?(frameAtomicHistory.index??=inspectionIndex()):null);
+            return describe(n,frameBatchContext?.namesOnly?(frameBatchContext.index??=inspectionIndex()):null);
           }
           const checked = parameters(n.type, a.params || {}, n.params, n);
           let source = null;
@@ -82104,13 +81863,13 @@ return splinePipelinePromise;
       }
       // Independent leaf inputs have no intervening reader. Publish the atomic
       // suffix together, keeping the ordinary command cursor and receipts.
-      function planSplineRun(a,plans,start){
+      function planSplineRun(a,start){
         if(!a.atomic)return null;
         const edits=[],parents=new Set();
         try{
           for(let i=start;i<a.commands.length;i++){
             const c=a.commands[i];
-            if(c.name!=='spline.replace'||plans[i].binding)return null;
+            if(c.name!=='spline.replace'||batchHasRef(c.args))return null;
             const edit=prepareSpline(c.args),n=edit.owner;
             if(n.type!=='spline'||node(n.parent)?.type!=='sweep'||parents.has(n.parent)||children(n.id).length)return null;
             parents.add(n.parent);
@@ -83469,7 +83228,7 @@ return splinePipelinePromise;
           }
         }
         const allowGesture=!!(policy & Admission.DuringGesture);
-        const settleResources=!tool.dataOnly&&!(admitted&&frameAtomicHistory?.namesOnly);
+        const settleResources=!tool.dataOnly&&!(admitted&&frameBatchContext?.namesOnly);
         const execute = async seal => {
           bridgeGuard?.();
           sessionGuard?.();
@@ -83488,11 +83247,13 @@ return splinePipelinePromise;
           checkAuthorIdle();
           const batch=!!(policy & Admission.Batch), direct=!admitted&&!batch;
           let ticket=0;
-          if(direct||batch){
-            if(batch && input.atomic && input.continueOnError)
+          if(batch){
+            if(input.atomic && input.continueOnError)
               fail('INVALID_ARGUMENT','atomic:true cannot be combined with continueOnError:true');
-            ticket=openEditorCommand(tool.operation,batch?input.commands.length:1,
-              batch&&input.atomic,batch&&input.continueOnError,!!(policy & Admission.Closing));
+            if(api.transforming||heldPointers.size||boxDrag||drag||numericSession||treeGesture)
+              fail('BUSY','Finish the active editor gesture first');
+          }else if(direct){
+            ticket=openEditorCommand(tool.operation,1,false,false,!!(policy & Admission.Closing));
             if(!ticket)fail('BUSY','Finish the active editor gesture first');
           }
           const id = ++sequence;
@@ -83502,11 +83263,6 @@ return splinePipelinePromise;
             sessionGuard?.();
             value = await tool.run(input, interruption, {
                 bridgeGuard, sessionGuard, ticket, splineRun,
-                finishBatch: batch ? restored => {
-                  const result=FrameWasmCore.closeCommand(ticket,restored);
-                  ticket=0;
-                  return result;
-                } : null,
                 signal: name === 'scene.export' || name === 'scene.saveAs' ? signal : null
               });
             handlerCompleted = true;
@@ -83640,7 +83396,7 @@ return splinePipelinePromise;
       FrameScenePrograms.install({call:(name,args,guard)=>call(name,args,null,guard),listTools,state:()=>({busy:nativeIOBusy||undoBusy}),ready:api.ready});
       api.applyIdleUpdate=admit=>enqueueCommand(()=>{
         if(!scene||!api.idle||!isIdle()||!FrameAuthorData.ready||nodes.length||sceneFileHandle||sceneFileName!=='scene.hash'||
-          metaUndo.length||metaRedo.length||undoGPU||undoRAM.length||undoStack.length||redoStack.length||nativeClipboard||materialClipboard.length||
+          frameHostLeases.size||stagedGpuRecord||nativeClipboard||materialClipboard.length||
           playing||timelineFrame||timelineTotal!==120||timelineLoop||frameChannels.size||FrameAuthorData.root()||docs.get().text||
           frameMaterialCatalogChanged()||documentationWindow?.open||FrameViewWindows.size||FrameSceneControl.inspect().open||
           numericSession||frameOpenPickerPending||FrameProjectFile.opening||['pending','selecting','running'].includes(frameFilePermissionRequest?.state))return;
@@ -83809,7 +83565,7 @@ return splinePipelinePromise;
       resumeCameraRender,
       cameraSettingsChanged,
       viewRendering: i => pathTracerWantsDisplay(i),
-      reserveUIUndo, retireHistoryThrough, undoReservedBytesValue: () => undoReservedBytes,
+      releaseHostLeases, undoReservedBytesValue: () => undoReservedBytes,
       get replayingHistoryGroup(){return !!replayingHistoryGroup;},
       installSplineSurface,
       installFastPatch,
@@ -83871,10 +83627,6 @@ return splinePipelinePromise;
         return navigationMenuSuppressed; },
       syncLights,
       materialDropTarget,
-      noteUIUndo: (bytes = 0) => {
-        releaseRedo();
-        return FrameWasmCore.journal.record('UI', bytes);
-      },
       uiFrames: () => poseObjects().map(o => ({
             hash: o.hash,
             navigation: cameraNavigationRevisions.get(o.hash) || 0,
@@ -83949,16 +83701,18 @@ return splinePipelinePromise;
       syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows, commitInstanceSource, syncInstanceSource,
       preparePropertyWrite, prepareHistoryBatchWrite, syncNamedSurfaceMasks, prepareHistoryWrite, publishParentWrites, groupSnapshot, exchangeHierarchyEdit,
       syncVisibilityFast, preflightDeleteTargetFreeze,
-      pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
-        action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(
+      pluginHistoryRecords: () => [...frameHostLeases.values()].filter(l => l.metadata).flatMap(
+        l => [...l.metadata.before?.objects || [], ...l.metadata.after?.objects || []].flatMap(
           o => Object.values(o.authoring?.recordValues || {})
         )
       ),
       retirePluginHistory: () => {
-        const stack = [metaUndo,metaRedo].find(rows=>rows.length&&evictableHistory(rows[0]));
-        if (!stack) return false;
-        retireHistoryItem(stack);
-        return true;
+        for (const bk of [1, 0]) {
+          const rows = frameSessionHistory(22, { branchKind: bk })?.rows;
+          const row = rows?.find(r => r.kind >= 2 && r.kind <= 4);
+          if (row) return !!frameSessionHistory(5, { fromUndo: bk === 1, leaseId: row.leaseId })?.value;
+        }
+        return false;
       }, detachInstances, pluginPivot: hash => Array.from(objectPivot(hash)),
       pluginSetPivot: (hash, m) => {
         putFrame(hash, 'pivot', Float64Array.from(m));
@@ -84044,7 +83798,7 @@ return splinePipelinePromise;
         return [
           FrameAuthorData.documentToken,
           FrameAuthorData.fileRevision,
-          FrameWasmCore.journal.last(),
+          frameLastHistorySerial,
           displayUnitIndex,
           rescaleUnitIndex,
           frameCurves.morphPose?.saved.frame ?? timelineFrame,

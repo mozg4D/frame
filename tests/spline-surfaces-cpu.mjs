@@ -22,12 +22,21 @@ function historyRuntime(html,data,initialKeys=null){
  // Execute the native transaction/snapshot/Undo/Redo functions. Only renderer,
  // materials, plugin hooks and unrelated authoring services are test doubles.
  const noop=()=>{},author={root:()=>({}),reset:noop,changed:noop,history:a=>a,restoreNodes:a=>a,reserveNodes:()=>noop,setRoot:noop,preflightHistory:noop};
+ const sess=globalThis.frameWasm.editorSessionCreate();
+ globalThis.frameWasm.editorSessionHistory(sess,0,{totalLimit:1024*1024*1024,uiLimit:256*1024*1024,uiSlot:192,hysteresisDenom:0,exactHostLeaseBytes:true});
+ const frameHostLeases=new Map();
+ const frameApplySessionEvictions=ids=>{for(const id of ids||[])frameHostLeases.delete(id);};
+ const FrameWasmCore={isReady:()=>true,editorSession:()=>sess,editorSessionHistory:(h,op,opts)=>globalThis.frameWasm.editorSessionHistory(h,op,opts)};
+ const frameSessionHistory=(op,opts)=>{const r=globalThis.frameWasm.editorSessionHistory(sess,op,opts);frameApplySessionEvictions(r.evicted);return r;};
  const c={nodes:[{id:'source',nativeHash:'source-hash',type:'spline',params:{},tags:[],splineData:data}],
-  window:{},FrameHash,frameValueKey:FrameHash.values.key,framePruneRemovedMaterials:noop,framePruneTextureCards:noop,FrameAuthorData:author,FrameMorph:{historyState:()=>null,restoreEditor:noop},FramePluginRecords:{bytes:()=>0,collect:noop,replacer:(_k,v)=>v,reviver:(_k,v)=>v},
+  window:{},FrameWasmCore,frameWasm:FrameWasmCore,frameLastHistorySerial:0,FrameHash,frameValueKey:FrameHash.values.key,framePruneRemovedMaterials:noop,framePruneTextureCards:noop,FrameAuthorData:author,FrameMorph:{historyState:()=>null,restoreEditor:noop},FramePluginRecords:{bytes:()=>0,collect:noop,replacer:(_k,v)=>v,reviver:(_k,v)=>v},
   timelineFrame:0,timelineTotal:100,selected:new Set(),focusId:null,selectedTag:null,selectedTags:new Set(),activeMaterial:0,selectedMaterials:new Set(),materials:[],frameChangedMaterials:new Set(),
   frameSerializeChannels:()=>[],frameRestoreChannels:noop,frameChannelSelection:[],frameChannels:new Map(),frameTarget:()=>null,frameIsPLAPath:()=>false,frameGetTrack:()=>null,
   textureImages:new Map(),materialThumbnails:new Map(),renderMaterials:noop,render:noop,syncMaterial:noop,frameEvaluateAnimation:noop,frameRefreshAnimationUI:noop,
-  FramePlugins:{dispatch:noop},frameSyncMaterials:noop,frameSelectEngineObjects:noop,$:()=>({dataset:{elementMode:'vertex'}}),undoStack:[],redoStack:[],fileOperationError:e=>{throw e;}};
+  FramePlugins:{dispatch:noop},frameSyncMaterials:noop,frameSelectEngineObjects:noop,$:()=>({dataset:{elementMode:'vertex'}}),
+  frameHostLeases,frameApplySessionEvictions,syncHostReservations:noop,frameBatchContext:null,frameHistoryPins:new Set(),frameHistoryBudget:{bytes:1024*1024*1024,uiBytes:256*1024*1024,uiSlot:192},
+  frameRetainedUiBytes:()=>{let n=0;for(const l of frameHostLeases.values())if(l.kind===1)n+=l.uiBytes||0;return n;},
+  frameSessionHistory,frameTrimHistory:noop,fileOperationError:e=>{throw e;}};
  if(initialKeys){
   const methods=section(html,'    historyComponents(','    selectedControls,');
   c.window.FrameSpline=Function('keys','frameNodeByHash',`
@@ -39,7 +48,7 @@ function historyRuntime(html,data,initialKeys=null){
       clear(removed){edit.selection.clear();if(removed){edits.clear();edit=null;}}
     };`)(initialKeys,hash=>c.nodes.find(n=>n.nativeHash===hash));
  }
- vm.createContext(c);vm.runInContext(extractFunction(html,'setMaterialRows')+'\n'+section(html,'function snapshot(){','function descendants(')+';globalThis.testHistory={commit,undo:()=>frameUndoUI(true),redo:()=>frameUndoUI(false),data:()=>nodes[0].splineData,stacks:()=>[undoStack.length,redoStack.length]};',c);
+ vm.createContext(c);vm.runInContext(extractFunction(html,'setMaterialRows')+'\n'+section(html,'function snapshot(){','function descendants(')+';globalThis.testHistory={commit,undo:()=>frameReplayUiOnly(true),redo:()=>frameReplayUiOnly(false),data:()=>nodes[0].splineData,stacks:()=>{const s=frameSessionHistory(2);return [s.undoDepth,s.redoDepth];}};',c);
  return Object.assign(c.testHistory,{spline:c.window.FrameSpline});
 }
 function splitFixture(K,curved=true){

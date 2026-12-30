@@ -92,8 +92,65 @@ struct LocalCallStatus {
     const char* errorCode = "COMMAND_FAILED";
     std::string errorMessage;
     std::shared_ptr<reply::Data>* capture = nullptr;
+    uint32_t ticket = 0u;
 };
 namespace ai_detail {
+
+struct BatchHostReply {
+    bool             ok              = false;
+    hash::FrameValue result{};
+    std::string      errorCode;
+    std::string      errorMessage;
+    bool             errorCompleted  = false;
+    bool             hasErrorReceipt = false;
+    hash::FrameValue errorReceipt{};
+};
+
+struct BatchStepResult {
+    enum class Kind : u8 {
+        Rejected     = 0u,
+        InvokeHost   = 1u,
+        NeedRollback = 2u,
+        Done         = 3u,
+    };
+    Kind               kind              = Kind::Rejected;
+    u32                index             = 0u;
+    std::string        name;
+    hash::FrameValue   resolvedArgs{};
+    bool               hasRefBinding     = false;
+    u32                admission         = 0u;
+    bool               atomic            = false;
+    bool               allOk             = false;
+    std::string        errorCode;
+    std::string        errorMessage;
+    bool               reservationFailed = false;
+    TransferStepResult rollbackStep{};
+    hash::FrameValue   receipt{};
+};
+
+class BatchSession {
+public:
+    BatchSession();
+    ~BatchSession();
+    BatchSession(BatchSession&&) noexcept;
+    BatchSession& operator=(BatchSession&&) noexcept;
+
+    bool active() const noexcept;
+    u32  ticket() const noexcept;
+    BatchStepResult begin(hash::FrameValue commands, bool stopOnError, bool atomic,
+                          CommandBus& bus, SceneStore& scene,
+                          bool legacy = false, bool hostExecutesSteps = false);
+    BatchStepResult stepHostReply(const BatchHostReply& reply);
+    BatchStepResult stepRollback(bool hostOk, std::string hostError = {});
+    void            abort();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    BatchStepResult advance();
+    BatchStepResult finalizeBatch();
+};
+
 std::string executeCommand(const std::string& tool, hash::FrameValue* input,
                            CommandBus& bus, SceneStore& scene, LocalCallStatus* local);
 CommandResult executeBatchInput(hash::FrameValue& commands, bool stopOnError, bool atomic,

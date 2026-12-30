@@ -153,8 +153,10 @@ async function transferFault(paste, fault, populated = false) {
       owners.splice(0,owners.length,...rows.map(o=>({nativeHash:o.hash,authorData:o.authoring?.authorData})));
     },
     restoreFrames:none, frameBatchDepth:0, selectionFrame:none, copyAppearanceTags:()=>[], unitePasteParent:none,
-    releaseMorphState:none, disposeMesh:m=>disposed.push(m.hashId), metaUndo:undo, transformSequence:0,
-    releaseRedo:()=>{redo.length=0;}, trimMetadataHistory:none,
+    releaseMorphState:none, disposeMesh:m=>disposed.push(m.hashId), transformSequence:0,
+    measureMetadataBytes:()=>256,
+    commitHostMetadataLease:(kind,action)=>{redo.length=0;undo.push(action);return undo.length;},
+    releaseMetadataAction:none, reportUndo:none,
     FrameSpline:{request:none,async flush(){
       flushes++;
       if (paste) assert.equal(F.busy, true);

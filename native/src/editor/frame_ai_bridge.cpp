@@ -650,7 +650,8 @@ bool preflightBatchCall(FrameValue& callObj,
                         const CommandBus& bus,
                         const SceneStore& scene,
                         BatchChecks& checks, BatchRefs& refs, bool atomic, bool legacy,
-                        std::string& outErr) {
+                        std::string& outErr,
+                        bool allowHostCatalog = false) {
     if (callObj.kind != FrameValue::Kind::Object) {
         outErr = "Batch item " + std::to_string(callIdx) + " must be a JSON object";
         return false;
@@ -669,7 +670,8 @@ bool preflightBatchCall(FrameValue& callObj,
         }
     }
     const auto* foundSchema = bus.schema(toolName);
-    if (!foundSchema) {
+    const auto* catalogSpec = allowHostCatalog ? publicCommand(toolName) : nullptr;
+    if (!foundSchema && !catalogSpec) {
         outErr = "unknown tool: " + toolName;
         return false;
     }
@@ -697,6 +699,10 @@ bool preflightBatchCall(FrameValue& callObj,
     if (const auto* schema = commandInputSchema(toolName, legacy)) {
         return (!argsV || validateRefsRecursive(*argsV, callIdx, checks, legacy, outErr, refs, depth)) &&
                validateArguments(*schema, argsV, outErr, true, legacy);
+    }
+    if (!foundSchema) {
+        outErr = "unknown tool: " + toolName;
+        return false;
     }
     if (argsV) {
         // The native batch accepts either form and its own reference syntax.
@@ -958,6 +964,356 @@ std::string rejectedInput(LocalCallStatus* local, std::string_view error, const 
     return out + ",\"code\":" + jsonEscapeStr(code) + ",\"message\":" + jsonEscapeStr(error) + ",\"results\":[]}";
 }
 
+} // namespace
+
+struct ai_detail::BatchSession::Impl {
+    CommandBus*             bus               = nullptr;
+    SceneStore*             scene             = nullptr;
+    FrameValue              commands{};
+    std::vector<BatchStep>  plan;
+    std::vector<u32>        admissions;
+    FrameValue              rows              = reply::array();
+    u32                     ticket            = 0u;
+    size_t                  curIndex          = 0u;
+    Decision                decision          = Decision::Next;
+    bool                    stopOnError       = true;
+    bool                    atomic            = false;
+    bool                    legacy            = false;
+    bool                    hostExecutesSteps = false;
+    bool                    commitFailed      = false;
+    bool                    inRollback        = false;
+    bool                    active            = false;
+
+    void releaseTicket() {
+        if (ticket && bus) {
+            bus->service.close(ticket);
+            ticket = 0u;
+        }
+    }
+    ~Impl() { releaseTicket(); }
+};
+
+ai_detail::BatchSession::BatchSession() = default;
+ai_detail::BatchSession::~BatchSession() = default;
+ai_detail::BatchSession::BatchSession(BatchSession&&) noexcept = default;
+ai_detail::BatchSession& ai_detail::BatchSession::operator=(BatchSession&&) noexcept = default;
+
+bool ai_detail::BatchSession::active() const noexcept { return impl_ && impl_->active; }
+u32  ai_detail::BatchSession::ticket() const noexcept { return impl_ ? impl_->ticket : 0u; }
+
+void ai_detail::BatchSession::abort() {
+    if (!impl_) return;
+    if (impl_->scene && impl_->scene->hasActiveTransfer()) impl_->scene->cancelTransfer();
+    if (impl_->scene && impl_->scene->inAtomicBatch()) (void)impl_->scene->rollbackAtomicBatch();
+    impl_->releaseTicket();
+    impl_->active = false;
+    impl_.reset();
+}
+
+ai_detail::BatchStepResult ai_detail::BatchSession::begin(
+    FrameValue commands, bool stopOnError, bool atomic,
+    CommandBus& bus, SceneStore& scene,
+    bool legacy, bool hostExecutesSteps) {
+    abort();
+    const auto reject = [&](std::string_view err, const char* code = "INVALID_ARGUMENT", bool resFail = false) {
+        BatchStepResult out{};
+        out.kind              = BatchStepResult::Kind::Rejected;
+        out.atomic            = atomic;
+        out.errorCode         = code ? code : "INVALID_ARGUMENT";
+        out.errorMessage      = std::string(err);
+        out.reservationFailed = resFail;
+        return out;
+    };
+    if (commands.kind != FrameValue::Kind::Array || commands.arrayVal.empty() || commands.arrayVal.size() > UINT32_MAX) {
+        return reject("arguments.commands has invalid length");
+    }
+    if (atomic && !stopOnError) {
+        return reject("atomic:true cannot be combined with continueOnError:true");
+    }
+    if (!legacy && bus.service.blocked(Operation::Batch, bus.busy())) {
+        return reject(CommandService::busyMessage, "BUSY");
+    }
+
+    auto st = std::make_unique<Impl>();
+    st->bus               = &bus;
+    st->scene             = &scene;
+    st->commands          = std::move(commands);
+    st->stopOnError       = stopOnError;
+    st->atomic            = atomic;
+    st->legacy            = legacy;
+    st->hostExecutesSteps = hostExecutesSteps;
+    st->plan.resize(st->commands.arrayVal.size());
+    st->admissions.resize(st->commands.arrayVal.size(), 0u);
+    st->rows = reply::array(st->commands.arrayVal.size());
+
+    size_t writes = 0u;
+    {
+        BatchChecks checks;
+        for (size_t i = 0u; i < st->commands.arrayVal.size(); ++i) {
+            std::string err;
+            if (!preflightBatchCall(st->commands.arrayVal[i], i, bus, scene, checks, st->plan[i].refs,
+                                    atomic, legacy, err, hostExecutesSteps)) {
+                return reject(err);
+            }
+            if (checks.firstError) continue;
+            for (auto& leaf : st->plan[i].refs) {
+                auto& source = st->plan[leaf.binding.source];
+                leaf.next = std::exchange(source.pending, &leaf);
+                source.lastUse = static_cast<uint32_t>(i);
+            }
+            if (hostExecutesSteps) {
+                const auto& c = st->commands.arrayVal[i];
+                const auto* nm = c.findKey("name");
+                if (!nm) nm = c.findKey("tool");
+                if (nm) {
+                    if (const auto* spec = publicCommand(nm->strVal)) {
+                        const auto* args = c.findKey("args");
+                        const auto* act = spec->has(command::CloseView) && args ? args->findKey("action") : nullptr;
+                        st->admissions[i] = commandAdmission(*spec, act && act->kind == FrameValue::Kind::String && act->strVal == "close", false);
+                    }
+                }
+            }
+        }
+        if (checks.firstError) return reject(checks.firstError);
+        writes = checks.symbols.writes;
+    }
+
+    st->ticket = bus.service.open(Operation::Batch, static_cast<uint32_t>(st->commands.arrayVal.size()),
+                                  atomic, !stopOnError, bus.busy());
+    if (!st->ticket) return reject(CommandService::busyMessage, "BUSY");
+    if (atomic && !scene.beginAtomicBatch(writes)) {
+        st->releaseTicket();
+        return reject("Cannot reserve atomic history", "COMMAND_FAILED", true);
+    }
+    st->active = true;
+    impl_ = std::move(st);
+    return advance();
+}
+
+ai_detail::BatchStepResult ai_detail::BatchSession::advance() {
+    auto& st = *impl_;
+    auto& bus = *st.bus;
+    auto& scene = *st.scene;
+    JobSystem batchJobs(1);
+
+    while (st.curIndex < st.commands.arrayVal.size()) {
+        const size_t i = st.curIndex;
+        auto& c = st.commands.arrayVal[i];
+        const auto* command = c.findKey("name");
+        if (!command) command = c.findKey("tool");
+        auto& step = st.plan[i];
+
+        if (st.hostExecutesSteps) {
+            FrameValue* argsV = c.findKeyMut("args");
+            CommandResult refCheck{true, {}};
+            if (!step.refs.empty()) {
+                refCheck = bindBatchRefs({std::span(st.plan).first(i), step.refs}, scene, false);
+                if (refCheck.ok) {
+                    for (const auto& ref : step.refs) {
+                        if (hasDocumentUnit(*ref.value) && !documentUnitTarget(command->strVal, argsV, ref.value)) {
+                            refCheck = {false, "Invalid UTF-16 in batch result", {}, "INVALID_ARGUMENT"};
+                            break;
+                        }
+                    }
+                }
+            }
+            const bool hadRefs = !step.refs.empty();
+            if (!refCheck.ok) {
+                for (auto& leaf : step.refs) {
+                    *leaf.value = {};
+                    leaf.captured.reset();
+                }
+                const auto* code = refCheck.code ? refCheck.code : "INVALID_ARGUMENT";
+                auto item = reply::record({{"index", i}, {"name", command->strVal}, {"ok", false}});
+                reply::field(item, "error", reply::record({{"code", code}, {"message", std::move(refCheck.message)}}));
+                reply::item(st.rows, std::move(item));
+                st.decision = bus.service.step(st.ticket, false);
+                step.ok = false;
+                ++st.curIndex;
+                if (st.decision != Decision::Next) break;
+                continue;
+            }
+            BatchStepResult out{};
+            out.kind          = BatchStepResult::Kind::InvokeHost;
+            out.index         = static_cast<u32>(i);
+            out.name          = command->strVal;
+            out.resolvedArgs  = argsV ? *argsV : FrameValue::makeObject();
+            out.hasRefBinding = hadRefs;
+            out.admission     = st.admissions[i];
+            out.atomic        = st.atomic;
+            for (auto& leaf : step.refs) {
+                *leaf.value = {};
+                leaf.captured.reset();
+            }
+            return out;
+        }
+
+        CommandResult r = invokeTool(c.findKeyMut("args"), command->strVal, bus, scene, st.ticket, st.legacy,
+                                     {std::span(st.plan).first(i), step.refs});
+        for (auto& leaf : step.refs) {
+            *leaf.value = {};
+            leaf.captured.reset();
+            auto& source = st.plan[leaf.binding.source];
+            if (st.legacy && source.lastUse == i) std::string{}.swap(source.legacyMessage);
+        }
+        scene.evaluateHierarchy(batchJobs);
+        if (st.atomic && scene.atomicBatchFailed()) {
+            r = {false, "Atomic history budget exceeded", {}, "HISTORY_BUDGET"};
+        }
+        if (r.ok) {
+            step.affectedEntity = r.affectedEntity;
+            if (!r.value && !st.legacy) {
+                r = CommandResult::fields({{"message", std::move(r.message)}}, r.affectedEntity);
+            }
+            if (r.value) {
+                captureFields(step, *r.value, st.legacy);
+            } else if (step.pending) {
+                captureFields(step, reply::Data(FrameValue::makeString(r.message)), true);
+            }
+        }
+        const auto* code = r.code ? r.code : commandSpec(command->strVal) ? "INVALID_ARGUMENT" : "COMMAND_FAILED";
+        auto item = reply::record({{"index", i}, {"name", command->strVal}, {"ok", r.ok}});
+        if (r.ok) reply::field(item, "result", r.value->take());
+        else reply::field(item, "error", reply::record({{"code", code}, {"message", std::move(r.message)}}));
+        reply::item(st.rows, std::move(item));
+        st.decision = bus.service.step(st.ticket, r.ok);
+        step.ok = r.ok;
+        ++st.curIndex;
+        if (st.decision != Decision::Next) break;
+    }
+
+    return finalizeBatch();
+}
+
+ai_detail::BatchStepResult ai_detail::BatchSession::stepHostReply(const BatchHostReply& replyIn) {
+    if (!impl_ || !impl_->active || impl_->inRollback || impl_->curIndex >= impl_->commands.arrayVal.size()) {
+        BatchStepResult out{};
+        out.kind = BatchStepResult::Kind::Rejected;
+        out.errorCode = "INVALID_ARGUMENT";
+        out.errorMessage = "No active batch step awaiting host reply";
+        return out;
+    }
+    auto& st = *impl_;
+    const size_t i = st.curIndex;
+    auto& c = st.commands.arrayVal[i];
+    const auto* command = c.findKey("name");
+    if (!command) command = c.findKey("tool");
+    auto& step = st.plan[i];
+
+    bool ok = replyIn.ok;
+    std::string errCode = replyIn.errorCode.empty() ? "COMMAND_FAILED" : replyIn.errorCode;
+    std::string errMsg  = replyIn.errorMessage;
+    if (ok && st.atomic && st.scene->atomicBatchFailed()) {
+        ok = false;
+        errCode = "HISTORY_BUDGET";
+        errMsg = "Atomic history budget exceeded";
+    }
+    if (ok && step.pending) {
+        reply::Data data(replyIn.result);
+        captureFields(step, data, false);
+    }
+    auto item = reply::record({{"index", i}, {"name", command->strVal}, {"ok", ok}});
+    if (ok) {
+        reply::field(item, "result", replyIn.result);
+    } else {
+        auto errObj = reply::record({{"code", errCode}, {"message", errMsg}});
+        if (replyIn.errorCompleted) {
+            reply::field(errObj, "completed", true);
+            if (replyIn.hasErrorReceipt) reply::field(errObj, "receipt", replyIn.errorReceipt);
+        }
+        reply::field(item, "error", std::move(errObj));
+    }
+    reply::item(st.rows, std::move(item));
+    st.decision = st.bus->service.step(st.ticket, ok);
+    step.ok = ok;
+    ++st.curIndex;
+    if (st.decision != Decision::Next || st.curIndex >= st.commands.arrayVal.size()) {
+        return finalizeBatch();
+    }
+    return advance();
+}
+
+ai_detail::BatchStepResult ai_detail::BatchSession::finalizeBatch() {
+    auto& st = *impl_;
+    auto& bus = *st.bus;
+    auto& scene = *st.scene;
+
+    bool rolledBack = false;
+    if (st.atomic) {
+        st.commitFailed = (st.decision == Decision::Commit) && !scene.commitAtomicBatch();
+        if (st.commitFailed) st.decision = bus.service.commitFailed(st.ticket);
+        if (st.decision == Decision::Rollback) {
+            st.inRollback = true;
+            auto rb = scene.beginAtomicRollback();
+            if (rb.kind == TransferStepResult::Kind::NeedHostLease) {
+                BatchStepResult out{};
+                out.kind         = BatchStepResult::Kind::NeedRollback;
+                out.atomic       = true;
+                out.rollbackStep = std::move(rb);
+                return out;
+            }
+            rolledBack = (rb.kind == TransferStepResult::Kind::Done);
+            JobSystem batchJobs(1);
+            scene.evaluateHierarchy(batchJobs);
+        }
+    }
+
+    const auto summary = bus.service.batchReceipt(st.ticket, rolledBack, st.commitFailed);
+    st.releaseTicket();
+    auto receipt = reply::record({{"results", std::move(st.rows)}, {"ok", summary.ok}, {"completed", summary.completed}});
+    if (st.atomic) {
+        reply::field(receipt, "atomic", true);
+        reply::field(receipt, "rolledBack", rolledBack);
+        if (summary.failedIndex >= 0) reply::field(receipt, "failedIndex", summary.failedIndex);
+        if (summary.message) reply::field(receipt, "message", summary.message);
+    }
+    BatchStepResult done{};
+    done.kind    = BatchStepResult::Kind::Done;
+    done.atomic  = st.atomic;
+    done.allOk   = summary.ok;
+    done.receipt = std::move(receipt);
+    st.active = false;
+    impl_.reset();
+    return done;
+}
+
+ai_detail::BatchStepResult ai_detail::BatchSession::stepRollback(bool hostOk, std::string hostError) {
+    if (!impl_ || !impl_->active || !impl_->inRollback) {
+        BatchStepResult out{};
+        out.kind = BatchStepResult::Kind::Rejected;
+        out.errorCode = "INVALID_ARGUMENT";
+        out.errorMessage = "No active atomic rollback";
+        return out;
+    }
+    auto& st = *impl_;
+    auto rb = st.scene->stepTransfer(hostOk, std::nullopt, std::move(hostError));
+    if (rb.kind == TransferStepResult::Kind::NeedHostLease) {
+        BatchStepResult out{};
+        out.kind         = BatchStepResult::Kind::NeedRollback;
+        out.atomic       = true;
+        out.rollbackStep = std::move(rb);
+        return out;
+    }
+    const bool rolledBack = (rb.kind == TransferStepResult::Kind::Done);
+    const auto summary = st.bus->service.batchReceipt(st.ticket, rolledBack, st.commitFailed);
+    st.releaseTicket();
+    auto receipt = reply::record({{"results", std::move(st.rows)}, {"ok", summary.ok}, {"completed", summary.completed}});
+    reply::field(receipt, "atomic", true);
+    reply::field(receipt, "rolledBack", rolledBack);
+    if (summary.failedIndex >= 0) reply::field(receipt, "failedIndex", summary.failedIndex);
+    if (summary.message) reply::field(receipt, "message", summary.message);
+    BatchStepResult done{};
+    done.kind    = BatchStepResult::Kind::Done;
+    done.atomic  = true;
+    done.allOk   = summary.ok;
+    done.receipt = std::move(receipt);
+    st.active = false;
+    impl_.reset();
+    return done;
+}
+
+namespace {
+
 std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, CommandBus& bus,
                           SceneStore& scene, bool legacy, LocalCallStatus* local) {
     CommandResult batchStatus{false, {}, {}, "INVALID_ARGUMENT"};
@@ -967,6 +1323,18 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
         return rejectedInput(local, error, code, reservationFailed);
     };
     const auto executeValidatedBatch = [&]() -> std::string {
+        if (local && local->capture && !legacy) {
+            ai_detail::BatchSession session;
+            auto res = session.begin(std::move(commands), stopOnError, atomic, bus, scene, false, false);
+            if (res.kind == ai_detail::BatchStepResult::Kind::Rejected) {
+                return reject(res.errorMessage, res.errorCode.c_str(), res.reservationFailed);
+            }
+            batchStatus.ok = true;
+            local->completed = true;
+            local->ok = res.allOk;
+            *local->capture = std::make_shared<reply::Data>(std::move(res.receipt));
+            return {};
+        }
         std::vector<BatchStep> plan(commands.arrayVal.size());
         size_t writes = 0;
         {
@@ -1139,7 +1507,7 @@ std::string ai_detail::executeCommand(const std::string& tool, FrameValue* input
     }
     if (tool == "morph.edit" && !decodeNativeMorph(input))
         return rejectedInput(local, "arguments.values must be object");
-    auto result = invokeTool(input, tool, bus, scene);
+    auto result = invokeTool(input, tool, bus, scene, local ? local->ticket : 0u);
     if (local && local->capture && result.ok) {
         local->completed = local->ok = true;
         if (!result.value) result = CommandResult::fields({{"message", std::move(result.message)}});

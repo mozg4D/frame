@@ -178,13 +178,13 @@ export async function filePermissionBrowserChecks(page){
    const invocation=kind=>{f.pickers.push({kind,trusted:f.trusted,activation:navigator.userActivation.isActive});if(!navigator.userActivation.isActive)throw new DOMException('Must be handling a user gesture','SecurityError');if(f.mode==='cancel')throw new DOMException('User cancelled','AbortError');if(f.mode==='deny')throw new DOMException('User denied','NotAllowedError');};
    window.showSaveFilePicker=async options=>{invocation('saveAs');f.options=options;return f.next||f.target;};window.showOpenFilePicker=async options=>{invocation('open');f.options=options;return [f.target];};
   });installed=true;
-  const initial=await page.evaluate(()=>({epoch:FrameAuthorData.epoch,history:undoStack.length}));
+  const initial=await page.evaluate(()=>({epoch:FrameAuthorData.epoch,history:frameSessionHistory(2).undoDepth}));
   await inactive();let pending=await timed('Inactive request returns without user input',()=>raw('frameAI.call("scene.file.request",{action:"saveAs",name:"reviewed.hash"})'),1000);
   check('No activation returns pending with existing Save button and no app dialog',pending.state==='pending'&&pending.activationRequired&&pending.button==='btnSave'&&await page.locator('#frameFilePermissionDialog').count()===0&&await raw('__permissionFixture.pickers.length===0'));
   const busy=await raw('frameAI.call("scene.file.request",{action:"open"}).catch(e=>e.code)');check('Concurrent request rejects as BUSY',busy==='BUSY');
   await inactive();await raw('document.querySelector("#btnSave").click()');const synthetic=await raw('frameAI.call("scene.file")');check('Synthetic click without activation obeys browser rejection',await raw('__permissionFixture.pickers.length===1&&!__permissionFixture.pickers[0].activation')&&synthetic.request.state==='pending'&&synthetic.request.activationRequired,synthetic);
   await timed('Trusted toolbar click completes native Save As',async()=>{await page.locator('#btnSave').click();await complete();});
-  let info=await call('scene.file');const first=await page.evaluate(async()=>({size:(await __permissionFixture.target.getFile()).size,epoch:FrameAuthorData.epoch,history:undoStack.length,picker:__permissionFixture.pickers.at(-1),options:__permissionFixture.options}));
+  let info=await call('scene.file');const first=await page.evaluate(async()=>({size:(await __permissionFixture.target.getFile()).size,epoch:FrameAuthorData.epoch,history:frameSessionHistory(2).undoDepth,picker:__permissionFixture.pickers.at(-1),options:__permissionFixture.options}));
   check('Save As retains scene/history and binds native file after close',info.request.state==='completed'&&info.bound&&!info.hostBound&&info.path===null&&first.size>0&&first.epoch===initial.epoch&&first.history===initial.history&&(await call('scene.inspect')).objects.some(n=>n.hash===cube.hash),{info,first});
   check('Existing Save click supplies real browser activation',first.picker.trusted&&first.picker.activation&&first.options.suggestedName==='reviewed.hash',first);
   async function toolbarSave(){

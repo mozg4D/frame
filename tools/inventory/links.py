@@ -427,9 +427,8 @@ def require_command_validation_links(native, wasm, objects, functions, exports, 
 
 
 def require_command_links(pc, web, objects, functions, exports, refs, native):
-    abi = ['frame_wasm_batch_plan_v4', 'frame_wasm_command_open_v1',
-           'frame_wasm_command_step_v1', 'frame_wasm_command_commit_failed_v1',
-           'frame_wasm_command_close_v2']
+    abi = ['frame_wasm_doc_session_batch_v1', 'frame_wasm_command_open_v1',
+           'frame_wasm_command_step_v1', 'frame_wasm_command_close_v2']
     validator = 'frame::editor::BatchSymbols::validate'
     step = 'frame::editor::CommandService::step'
     # MSVC can fold validate into BatchChecks::check. Require the typed
@@ -441,9 +440,11 @@ def require_command_links(pc, web, objects, functions, exports, refs, native):
                     and 'PEAUBatchBinding@' in line for line in bridge)
                 and any(' ?preflightBatchCall@?A0x' in line and 'UBatchChecks@' in line for line in bridge)):
             raise ValueError('Missing desktop batch validator or its typed consumer')
+    stale = {'frame_wasm_batch_check_v1', 'frame_wasm_atomic_commands', 'frame_wasm_batch_plan_v3',
+             'frame_wasm_batch_plan_v4', 'frame_wasm_command_commit_failed_v1'}
     if ('command_service.cpp' not in objects or step not in pc or
             not set(abi) <= functions & set(exports) & refs or
-            {'frame_wasm_batch_check_v1', 'frame_wasm_atomic_commands', 'frame_wasm_batch_plan_v3'} & set(exports)):
+            stale & set(exports)):
         raise ValueError('Missing portable command service or stale eligibility export')
     return dict(desktop=[validator if validator in pc else 'frame::editor::BatchChecks::check', step],
                 validator=validator, validatorStandalone=validator in pc, wasmValidatorStandalone=validator in web,
@@ -880,7 +881,7 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
     # Report folded wrappers with the exact surviving consumer or template.
     scanner = 'frame::doc::references' if 'frame::doc::references' in pc else 'frame::doc::referencesIn'
     folded_guards = {
-        'historyCut': {'frame::SceneStore::transferHistory', 'frame::SceneStore::enforceHistoryBudget'},
+        'historyCut': {'frame::SceneStore::beginTransfer', 'frame::SceneStore::enforceHistoryBudget'},
         'docSearch': {'frame::editor::ai_detail::registerViewAndDiagnostics::bind<u32>', 'frame::SceneDocStore::text', 'frame::hash::utf16Units'},
         'docRefs': {'frame::doc::referencesIn'},
         'docEdit': {'frame::hash::utf16Units', 'frame::SceneDocStore::setText'},
@@ -895,7 +896,7 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
         'docRefs': ('frame::doc::references', 'frame::editor::ai_detail::registerViewAndDiagnostics',
                     'frame_wasm_doc_v1', 'documentation.cpp'),
         'historyCut': ('frame::editor::historyCut', 'frame::SceneStore::enforceHistoryBudget',
-                       'frame_wasm_history_cut_v2', 'command_service.cpp'),
+                       'frame_wasm_doc_session_history_v1', 'command_service.cpp'),
         'docStatus': ('frame::doc::referenceStatus', 'frame::editor::ai_detail::registerViewAndDiagnostics',
                       'frame_wasm_doc_status_v1', 'documentation.cpp'),
         'docAppend': ('frame::doc::admission', 'frame::hash::importHashToScene',
@@ -1372,51 +1373,49 @@ def require_replica_eval_links(pc, web, objects, functions, exports, refs):
 
 
 def require_history_edit_links(pc, web, objects, functions, exports, refs):
-    """Verify portable C++23 compact history payloads, JournalLedger and batch v4 path/receipt linkage."""
-    # MSVC LTCG may inline single-caller helpers (computeBudgetEvictionPrefix,
-    # resolveCompiledPath, compilePath, batchReceipt) into their consumers.
-    # Require history_edit.cpp in linked objects, surviving core symbols on both
-    # targets, live desktop consumers, all 5 WASM exports, and retirement of v1/v3.
+    """Verify portable C++23 compact history payloads, SceneStore host-lease journal and BatchSession linkage."""
     desktop_syms = ('frame::editor::history::resolveMaterialDelta',
                     'frame::editor::history::MaterialDeltaEdit::heapBytes',
                     'frame::SceneStore::enforceHistoryBudget',
                     'frame::SceneStore::applyHistoryOp')
-    wasm_syms = ('frame::editor::history::decodeHistoryBatch',)
-    abis = ('frame_wasm_journal_v2',
-            'frame_wasm_batch_plan_v4',
-            'frame_wasm_command_commit_failed_v1',
-            'frame_wasm_history_pack_v1',
-            'frame_wasm_history_replay_v1')
+    wasm_syms = ('frame::editor::history::decodeHistoryBatch',
+                 'frame::SceneStore::enforceHistoryBudget')
+    abis = ('frame_wasm_doc_session_history_v1',
+            'frame_wasm_doc_session_batch_v1')
     needed_objs = {'history_edit.cpp', 'scene_history.cpp', 'frame_ai_bridge.cpp'}
     linked = functions & set(exports) & refs
+    stale = {'frame_wasm_journal_v1', 'frame_wasm_journal_v2', 'frame_wasm_batch_plan_v3',
+             'frame_wasm_batch_plan_v4', 'frame_wasm_history_cut_v2', 'frame_wasm_history_pack_v1',
+             'frame_wasm_history_replay_v1', 'frame_wasm_command_commit_failed_v1'}
     if (needed_objs - objects
             or not set(desktop_syms) <= pc
             or not set(wasm_syms) <= web
             or not set(abis) <= linked
-            or {'frame_wasm_journal_v1', 'frame_wasm_batch_plan_v3'} & set(exports)):
-        raise ValueError('Missing portable history edit / JournalLedger / batch v4 link evidence')
+            or stale & set(exports)
+            or 'frame::editor::history::JournalLedger::trim' in pc
+            or 'frame::editor::history::JournalLedger::trim' in web):
+        raise ValueError('Missing portable history edit / SceneStore session / BatchSession link evidence')
     return dict(desktop=desktop_syms[0], implementation=desktop_syms[0],
                 desktopOperations=list(desktop_syms), wasmExports=list(abis),
                 wasmDecodeStandalone='frame::editor::history::decodeHistoryBatch' in web,
                 wasmPackStandalone='frame::editor::history::planHistoryBatch' in web,
-                wasmLedgerStandalone='frame::editor::history::JournalLedger::trim' in web)
+                wasmBudgetStandalone='frame::SceneStore::enforceHistoryBudget' in web)
 
 
 def require_journal_links(native, wasm, functions, exports, refs):
-    # These are distinct instantiations of the same header. Only qualify
-    # methods attached to the actual storage types in the shipping targets.
-    # Emscripten -O3 -flto may inline HistoryJournal<LedgerEntry> methods into
-    # frame_wasm_journal_v2 while retaining LedgerEntry vector storage symbols.
-    abi = 'frame_wasm_journal_v2'
+    # Both Desktop and WASM instantiate the exact same HistoryJournal<frame::HistoryEntry>
+    # owned by SceneStore; the legacy JournalLedger<LedgerEntry> wrapper is retired.
+    abi = 'frame_wasm_doc_session_history_v1'
     desktop = sorted(set(re.findall(
         r'^\s*\S+\s+\?(\w+)@\?\$HistoryJournal@UHistoryEntry@frame@@@editor@frame@@[^\n]*'
         r' f [^\n]*frame_scene:scene_history\.cpp\.obj\s*$', native, re.M)))
     web = sorted(set(re.findall(
-        r'^\d+:frame::editor::HistoryJournal<frame::editor::history::LedgerEntry>::(\w+)\(', wasm, re.M)))
+        r'^\d+:frame::editor::HistoryJournal<frame::HistoryEntry>::(\w+)\(', wasm, re.M)))
     if not web:
         web = sorted(set(re.findall(
-            r'^\d+:[^\n]*vector<frame::editor::history::LedgerEntry[^\n]*::(\w+)\(', wasm, re.M)))
-    if not desktop or not web or abi not in functions & set(exports) & refs or 'frame_wasm_journal_v1' in set(exports):
+            r'^\d+:[^\n]*vector<frame::HistoryEntry[^\n]*::(\w+)\(', wasm, re.M)))
+    if (not desktop or not web or abi not in functions & set(exports) & refs or
+            {'frame_wasm_journal_v1', 'frame_wasm_journal_v2'} & set(exports)):
         raise ValueError('Missing document journal template or live ABI')
     return dict(header='native/src/editor/history_journal.hpp', desktop=desktop, wasm=web, wasmExport=abi)
 
@@ -1471,12 +1470,15 @@ def require_soft_selection_links(pc, web, objects, functions, exports, refs):
 
 def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs):
     """Verify live portable CommandBus + SceneStore document session linked into both Desktop and WASM."""
-    needed_objs = {'command_bus.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp', 'frame_ai_views.cpp', 'frame_ai_collaboration.cpp'}
+    needed_objs = {'command_bus.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp', 'frame_ai_views.cpp',
+                   'frame_ai_collaboration.cpp', 'scene_history.cpp', 'history_edit.cpp'}
     abis = ('frame_wasm_doc_session_create_v1',
             'frame_wasm_doc_session_destroy_v1',
             'frame_wasm_doc_session_reset_v1',
             'frame_wasm_doc_session_dispatch_v1',
-            'frame_wasm_doc_session_host_v1')
+            'frame_wasm_doc_session_host_v1',
+            'frame_wasm_doc_session_history_v1',
+            'frame_wasm_doc_session_batch_v1')
     linked = functions & set(exports) & refs
     if (needed_objs - objects or not set(abis) <= linked):
         raise ValueError('Missing live WASM FrameWasmDocument / frame_editor link evidence')

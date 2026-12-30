@@ -10,7 +10,7 @@ function install() {
   const events = [];
   function emit(phase, removed = 0, lifted = 0) {
     events.push({phase, origin:atomic?'api.batch':tx?'api':'direct', tx,
-      revision:FrameAuthorData.generation, undo:undoStack.length,
+      revision:FrameAuthorData.generation, undo:frameSessionHistory(2)?.undoDepth||0,
       objects:nodes.length, selected:selected.size, removed, lifted});
   }
   function sample() {
@@ -57,13 +57,13 @@ export function instrumentShell(html, wasm) {
   after('const size=ex.frame_wasm_edit_hierarchy_v1(op,ptr,count)>>>0;', 'window.testTrace.sample();');
   after('selected=new Set(selection.map(n=>n.id));',
     "if(replace.size)window.testTrace.event(frameUITransaction > 0 ? 'apply' : 'unowned',replace.size,selection.length);");
-  after('frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.(entryBytes) || 0);',
+  after('const commitRes=frameSessionHistory(3,{kind:1,approxBytes:entryBytes,uiBytes:entryBytes,flags:2,label:\'UI\'});',
     "window.testTrace.event(window.frameAtomicPending() ? 'stage' : 'commit');");
-  after('redoBytes: savedUIRedo.stack.reduce((n,s)=>n+s.byteLength,0), over:false };',
+  after('if (atomic) frameBatchContext = { namesOnly };',
     "window.testTrace.event('begin');");
-  after('releaseSavedMeta(savedMetaRedo);\n            finish(true);',
+  after('frameTrimHistory();\n              frameRefreshProperties();',
     "window.testTrace.event('commit');");
-  before('return receipt(rolledBack);',
+  before('if (receipt.rolledBack && rollbacks)',
     "window.testTrace.event('rollback');");
   return source;
 }

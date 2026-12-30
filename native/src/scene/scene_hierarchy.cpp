@@ -1921,7 +1921,7 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         if (plan.afterPrimary != kInvalidU32) afterPrimaryId = entityIds_[plan.afterPrimary];
     }
 
-    if (minEntryBytes > kMaxHistoryBytes) {
+    if (minEntryBytes > historyBudget_.totalLimitBytes) {
         if (animation_.hasTracks()) HistoryMotionOp{}.withdraw(*this, removing);
         for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
         destroyEntitiesBatch(toDelete);

@@ -734,7 +734,9 @@ function affineChecks() {
       nodeBounds: () => ({center: [0, 0, 0]}), objectOccurrenceTransform: () => null,
       transformPoseScope: () => null, objectBoundsUnion: () => null,
       notifyTransformUI: () => events.push('notify'), notifyProgramTransform() {}, retainObjectPose: () => false, draw() {},
-      trimMetadataHistory() {}, syncReplicas: () => false,
+      measureMetadataBytes: () => 256,
+      commitHostMetadataLease: (kind, action) => { env.metaRedo.length = 0; env.metaUndo.push(action); return env.metaUndo.length; },
+      releaseMetadataAction() {}, reportUndo() {}, syncReplicas: () => false,
       document: {getElementById: () => ({textContent: ''})}, units: ['mm'],
       window: {dispatchEvent() {}}, CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } }
     };
@@ -743,8 +745,7 @@ function affineChecks() {
       take('function frameSelectionRoots(', 'function treeOrder(') +
       take('    function objectPivot(', '    function selectionFrame(') +
       take('    function freezeObjectFrames(', '    function poseRay(') +
-      '\nfunction syncPoseWorld(){poseWorlds.clear();poseEpoch++;}' +
-      '\nfunction releaseRedo(){metaRedo=[];}', env);
+      '\nfunction syncPoseWorld(){poseWorlds.clear();poseEpoch++;}', env);
     const add = (hash, type = 'mesh', parent = null, matrix = null, bounds = null) => {
       nodes.set(hash, {nativeHash: hash, type, params: {}});
       objects.push({hash, parent, spline: {type}}); context.poseRecordCache = null;
@@ -913,11 +914,17 @@ function historyChecks() {
   const retireMetadata = line('    const morphStates=') + line('function releaseMorphState(') + line('    function releaseMetadataAction(');
   function uiFixture() {
     // The existing fixture executes the actual binary HASH codec, snapshot,
-    // checkpoint, restore and frameUndoUI; only DOM/native transports are inert.
+    // checkpoint, restore and session-driven lease helpers; only DOM/native transports are inert.
     const e = textureHistoryFixture(html);
-    frameWasm.journal.clear();
-    Object.assign(e, {frameWasm, FrameWasmCore:frameWasm, undoGPU:null, undoRAM: [], undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
-      disposed: [], collected: 0, frames: [], evaluations: []});
+    const sess = frameWasm.editorSessionCreate();
+    frameWasm.editorSessionHistory(sess, 0, {
+      totalLimit: desktop.bytes, uiLimit: desktop.uiBytes, uiSlot: desktop.uiSlot,
+      hysteresisDenom: 0, exactHostLeaseBytes: true
+    });
+    const leases = e.frameHostLeases;
+    Object.assign(e, {frameWasm, FrameWasmCore: frameWasm, stagedGpuRecord: null, activeGpuLeaseId: 0,
+      undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
+      disposed: [], collected: 0, frames: [], evaluations: [], frameLastHistorySerial: 0});
     e.FramePluginRecords.bytes = () => 0;
     e.FramePluginRecords.collect = () => e.collected++;
     e.disposeMesh = mesh => e.disposed.push(mesh);
@@ -929,14 +936,39 @@ function historyChecks() {
         if (index >= 0) e.frames[index] = structuredClone(row);
       }
     };
+    e.window.frameEngine.undoReservedBytesValue = () => e.undoReservedBytes;
     e.frameEvaluateAnimation = frame => e.evaluations.push(frame);
-    run(e, line('function frameSnapshotBytes(') + line('window.frameUIUndoBytes=') + line('window.frameClearUIRedo=') +
-      line('window.frameHistorySequence=') + line('function frameTrimUIUndo(){') +
-      retireMetadata + take('    let replayingHistoryGroup=', '    function trimMetadataHistory(') +
-      line('    function trimMetadataHistory(') +
-      line('    function releaseRedo(') + line('    function reserveUIUndo('));
-    const note = extractValue(html, 'noteUIUndo:');
-    run(e, 'window.frameEngine.noteUIUndo=' + note + ';window.frameEngine.reserveUIUndo=reserveUIUndo;');
+    run(e, retireMetadata +
+      take('    let replayingHistoryGroup=', '    function prepareObjectCopyArchive(') +
+      line('    function releaseRedo('));
+    e.window.frameEngine.releaseHostLeases = ids => e.releaseHostLeases(ids);
+    e.frameApplySessionEvictions = evicted => {
+      if (!evicted?.length) return;
+      e.releaseHostLeases(evicted);
+      e.FramePluginRecords.collect();
+    };
+    e.frameSessionHistory = (op, opts) => {
+      const res = frameWasm.editorSessionHistory(sess, op, opts);
+      e.frameApplySessionEvictions(res.evicted);
+      if (op === 2) e.frameLastHistorySerial = res.lastSerial;
+      else if (op === 3 && res.leaseId) e.frameLastHistorySerial = res.leaseId;
+      return res;
+    };
+    e.window.frameUIUndoBytes = () => e.frameRetainedUiBytes() + e.FramePluginRecords.bytes();
+    e.frameTrimHistory = transfer => {
+      const actualUi = e.frameRetainedUiBytes(), pluginBytes = e.FramePluginRecords.bytes();
+      const extBytes = Math.max(pluginBytes, (e.window.frameUIUndoBytes?.() ?? 0) - actualUi);
+      const reservedBytes = e.undoReservedBytes;
+      const st = e.frameSessionHistory(2);
+      const keepUndo = transfer && !transfer.back ? 1 : 0;
+      const keepRedo = transfer?.back ? Math.max(1, st?.keepRedoUiEntryCount || 0) : 0;
+      e.frameSessionHistory(10, {keepUndo, keepRedo, externalBytes: extBytes, reservedBytes});
+    };
+    e.reportUndo = (pending = []) => e.syncHistoryBudget(pending);
+    e.branchRows = bk => e.frameSessionHistory(22, {branchKind: bk}).rows;
+    e.uiIds = bk => e.branchRows(bk).filter(r => r.kind === 1).map(r => r.leaseId);
+    e.metaLeases = bk => e.branchRows(bk).filter(r => r.kind >= 2 && r.kind <= 4).map(r => leases.get(r.leaseId)?.metadata).filter(Boolean);
+    e.sess = sess;
     return e;
   }
   check('History budget adapts to device memory: 1 GiB desktop, 512 MiB mid, 256 MiB low', () => {
@@ -950,114 +982,147 @@ function historyChecks() {
   check('History constants follow the budget overall, for UI snapshots and metadata actions', () => {
     assert.equal(budget, desktop.bytes);
     const e = uiFixture();
-    e.undoStack = [{byteLength: 128 * MiB - desktop.uiSlot}, {byteLength: 128 * MiB - desktop.uiSlot}];
-    const j=frameWasm.journal;
-    e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
-    const a=j.record('UI'), b=j.record('UI');
-    e.frameUIUndoSequence = [a,b];
-    e.frameTrimUIUndo();
-    assert.equal(e.undoStack.length, 2, 'The exact UI snapshot boundary remains usable');
-    const last=j.record('UI');
-    e.undoStack.push({byteLength: 1}); e.frameUIUndoSequence.push(last);
-    e.frameTrimUIUndo();
-    assert.deepEqual(e.frameUIUndoSequence, [b,last]);
-    for(let i=0;i<1501;i++){
-      e.metaUndo.push({sequence:j.record('Transform'),before:{x:i}});
-      e.trimMetadataHistory();
+    const pushUi = byteLength => {
+      const sz = byteLength + desktop.uiSlot;
+      const id = e.frameSessionHistory(3, {kind: 1, approxBytes: sz, uiBytes: sz, flags: 2, label: 'UI'}).leaseId;
+      if (id) e.frameHostLeases.set(id, {id, kind: 1, uiSnapshot: {byteLength}, bytes: sz, uiBytes: sz});
+      e.frameTrimHistory();
+      return id;
+    };
+    const a = pushUi(128 * MiB - desktop.uiSlot), b = pushUi(128 * MiB - desktop.uiSlot);
+    assert.equal(e.uiIds(1).length, 2, 'The exact UI snapshot boundary remains usable');
+    const last = pushUi(1);
+    assert.deepEqual(e.uiIds(1), [b, last]);
+    assert.ok(a > 0);
+    for (let i = 0; i < 1501; i++) {
+      const action = {before: {x: i}};
+      const bytes = e.measureMetadataBytes(action);
+      e.commitHostMetadataLease(2, action, bytes, 'Transform');
+      e.syncHistoryBudget();
     }
-    assert.equal(e.metaUndo.length,1501);
-    assert.deepEqual(e.frameUIUndoSequence,[b,last]);
-    assert.equal(j.status().undoDepth,1503);
-    assert.ok(e.undoBytes>1501*256);
+    assert.equal(e.metaLeases(1).length, 1501);
+    assert.deepEqual(e.uiIds(1), [b, last]);
+    assert.equal(e.frameSessionHistory(2).undoDepth, 1503);
+    assert.ok(e.undoBytes > 1501 * 256);
   });
   check('Deep metadata charges nested rows and each shared buffer exactly once', () => {
-    const e=uiFixture();
-    let payload=run(e,'(() => {const data=new Uint8Array(30000); return {a:data,b:data.subarray(2),c:new Map([[data,new Set([data])]])};})()');
-    const data=payload.a;
-    const action={before:payload};
-    e.metaUndo.push(action);
-    e.trimMetadataHistory();
-    const first=e.undoBytes;
-    assert.ok(first>=data.byteLength && first<data.byteLength+1024);
-    for(let i=0;i<50000;i++)payload={p:payload};
-    action.before=payload;
-    e.trimMetadataHistory();
-    assert.equal(e.undoBytes,first+50000*66);
+    const e = uiFixture();
+    let payload = run(e, '(() => {const data=new Uint8Array(30000); return {a:data,b:data.subarray(2),c:new Map([[data,new Set([data])]])};})()');
+    const data = payload.a;
+    const action = {before: payload};
+    const b1 = e.measureMetadataBytes(action);
+    e.commitHostMetadataLease(2, action, b1, 'Transform');
+    const first = e.undoBytes;
+    assert.ok(first >= data.byteLength && first < data.byteLength + 1024);
+    for (let i = 0; i < 50000; i++) payload = {p: payload};
+    action.before = payload;
+    e.syncHistoryBudget([action]);
+    assert.equal(e.undoBytes, first + 50000 * 66);
     e.releaseMetadataAction(action);
-    assert.equal(e.undoBytes,0);
+    assert.equal(e.undoBytes, 0);
   });
   check('UI trimming counts Redo snapshots, plugin leases and pending GPU reservations', () => {
     const e = uiFixture(), s = budget / (256 * MiB);
     e.undoBytes = 200 * s * MiB;
     e.undoReservedBytes = 16 * s * MiB;
     e.FramePluginRecords.bytes = () => 8 * s * MiB;
-    e.undoStack = [{byteLength: 24 * s * MiB}, {byteLength: 16 * s * MiB - desktop.uiSlot}];
-    e.redoStack = [{byteLength: 16 * s * MiB - desktop.uiSlot}];
-    const j=frameWasm.journal;
-    e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
-    const a=j.record('UI'),b=j.record('UI'),c=j.record('UI');
-    j.complete(true,j.plan(true).serial);
-    e.frameUIUndoSequence = [a,b]; e.frameUIRedoSequence = [c];
-    e.frameTrimUIUndo();
-    assert.deepEqual(e.frameUIUndoSequence, [b]);
-    assert.deepEqual(e.frameUIRedoSequence, [c]);
+    const pushUi = byteLength => {
+      const sz = byteLength + desktop.uiSlot;
+      const id = e.frameSessionHistory(3, {kind: 1, approxBytes: sz, uiBytes: sz, flags: 2, label: 'UI'}).leaseId;
+      e.frameHostLeases.set(id, {id, kind: 1, uiSnapshot: {byteLength}, bytes: sz, uiBytes: sz});
+      return id;
+    };
+    // Seed 200*s MiB metadata plus 3 UI entries (one moved to Redo) -> over budget by 24*s MiB -> retires oldest UI
+    const mId = e.frameSessionHistory(3, {kind: 2, approxBytes: 200 * s * MiB, uiBytes: 0, flags: 2, label: 'Transform'}).leaseId;
+    e.frameHostLeases.set(mId, {id: mId, kind: 2, metadata: {metadataBytes: 200 * s * MiB}, bytes: 200 * s * MiB, uiBytes: 0});
+    const a = pushUi(24 * s * MiB - desktop.uiSlot);
+    const b = pushUi(16 * s * MiB - desktop.uiSlot);
+    const c = pushUi(16 * s * MiB - desktop.uiSlot);
+    // Transfer c to Redo
+    let st = e.frameSessionHistory(12, {isUndo: true});
+    while (st.kind === 2) st = e.frameSessionHistory(13, {hostOk: true});
+    // Evict a by setting external+reserved and trimming
+    e.frameSessionHistory(5, {fromUndo: true, leaseId: mId});
+    e.undoBytes = 200 * s * MiB;
+    // Account the 200*s MiB as reserved/non-evictable host bytes alongside the 16*s MiB GPU reservation
+    e.undoReservedBytes = 216 * s * MiB;
+    e.frameTrimHistory();
+    assert.deepEqual(e.uiIds(1), [b]);
+    assert.deepEqual(e.uiIds(0), [c]);
     assert.equal(e.window.frameUIUndoBytes(), 40 * s * MiB);
-    assert.equal(e.undoBytes + e.undoReservedBytes + e.window.frameUIUndoBytes(), budget);
+    assert.equal(e.undoReservedBytes + e.window.frameUIUndoBytes(), budget);
+    assert.ok(a > 0);
   });
   check('UI byte pressure retires a whole mixed entry and keeps newer steps', () => {
-    const e=uiFixture();
-    const j=frameWasm.journal;
-    j.begin(4);
-    const a=j.record('UI'),b=j.record('Position'),c=j.record('Geometry'),d=j.record('Geometry');
-    j.commit();
-    const next=j.record('UI'),last=j.record('Transform');
-    e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
-    const archived={sequence:c,bytes:64,ram:[{}]},gpu={sequence:d},newer={sequence:last,metadataBytes:8};
-    Object.assign(e,{
-      undoStack:[{byteLength:desktop.uiBytes},{byteLength:1}],frameUIUndoSequence:[a,next],
-      redoStack:[],frameUIRedoSequence:[],undoRAM:[archived],undoGPU:gpu,undoBytes:104,
-      metaUndo:[{sequence:b,metadataBytes:32},newer],metaRedo:[]
-    });
-    e.frameTrimUIUndo();
-    assert.deepEqual(e.frameUIUndoSequence,[next]);
-    assert.equal(j.status().undoDepth,2);
-    assert.deepEqual(e.metaUndo,[newer]);
-    assert.equal(e.undoRAM.length,0);
-    assert.equal(archived.ram,null);
-    assert.equal(gpu.discarded,true);
-    assert.equal(e.undoBytes,8);
-    assert.equal(e.window.frameUIUndoBytes(),desktop.uiSlot+1);
+    const e = uiFixture();
+    e.frameSessionHistory(17, {calls: 4, extraReserve: 0});
+    const a = e.frameSessionHistory(3, {kind: 1, approxBytes: desktop.uiBytes, uiBytes: desktop.uiBytes, flags: 2, label: 'UI'}).leaseId;
+    const b = e.frameSessionHistory(3, {kind: 3, approxBytes: 32, uiBytes: 0, flags: 2, label: 'Position'}).leaseId;
+    const c = e.frameSessionHistory(3, {kind: 5, approxBytes: 64, uiBytes: 0, flags: 2, label: 'Geometry'}).leaseId;
+    const d = e.frameSessionHistory(3, {kind: 5, approxBytes: 0, uiBytes: 0, flags: 3, label: 'Geometry'}).leaseId;
+    e.frameSessionHistory(18);
+    const archived = {sequence: c, bytes: 64, ram: [{}]}, gpu = {sequence: d};
+    const newer = {metadataBytes: 8};
+    e.frameHostLeases.set(a, {id: a, kind: 1, uiSnapshot: {byteLength: desktop.uiBytes - desktop.uiSlot}, bytes: desktop.uiBytes, uiBytes: desktop.uiBytes});
+    e.frameHostLeases.set(b, {id: b, kind: 3, metadata: {sequence: b, metadataBytes: 32}, bytes: 32, uiBytes: 0});
+    e.frameHostLeases.set(c, {id: c, kind: 5, geometry: archived, bytes: 64, uiBytes: 0});
+    e.frameHostLeases.set(d, {id: d, kind: 5, geometry: gpu, bytes: 0, uiBytes: 0});
+    e.activeGpuLeaseId = d;
+    e.undoBytes = 104;
+    const nextSz = desktop.uiSlot + 1;
+    const next = e.frameSessionHistory(3, {kind: 1, approxBytes: nextSz, uiBytes: nextSz, flags: 2, label: 'UI'}).leaseId;
+    e.frameHostLeases.set(next, {id: next, kind: 1, uiSnapshot: {byteLength: 1}, bytes: nextSz, uiBytes: nextSz});
+    const last = e.frameSessionHistory(3, {kind: 2, approxBytes: 8, uiBytes: 0, flags: 2, label: 'Transform'}).leaseId;
+    newer.sequence = last;
+    e.frameHostLeases.set(last, {id: last, kind: 2, metadata: newer, bytes: 8, uiBytes: 0});
+    e.frameTrimHistory();
+    assert.deepEqual(e.uiIds(1), [next]);
+    assert.equal(e.frameSessionHistory(2).undoDepth, 2);
+    assert.deepEqual(e.metaLeases(1), [newer]);
+    assert.equal(e.frameHostLeases.has(c), false);
+    assert.equal(archived.discarded, true);
+    assert.equal(gpu.discarded, true);
+    assert.equal(e.undoBytes, 8);
+    assert.equal(e.window.frameUIUndoBytes(), desktop.uiSlot + 1);
   });
   check('Redo eviction releases both metadata and archived geometry charges exactly once', () => {
-    const e=uiFixture();
-    const j=frameWasm.journal,first=j.record('UI');
-    j.begin(2);
-    const geo=j.record('Geometry'),last=j.record('UI');
-    j.commit();
-    for(let i=0;i<2;i++)j.complete(true,j.plan(true).serial);
-    e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
-    const geometry={bytes:512,ram:[{}]},action={sequence:geo,geometry,metadataBytes:32};
-    Object.assign(e,{
-      undoStack:[],frameUIUndoSequence:[],redoStack:[{byteLength:desktop.uiBytes},{byteLength:1}],
-      frameUIRedoSequence:[last,first],undoGPU:null,undoBytes:544,metaUndo:[],metaRedo:[action]
-    });
-    e.frameTrimUIUndo();
-    e.frameTrimUIUndo();
-    assert.deepEqual(e.frameUIRedoSequence,[first]);
-    assert.equal(j.status().redoDepth,1);
-    assert.equal(e.metaRedo.length,0);
-    assert.equal(geometry.discarded,true);
-    assert.equal(action.metadataBytes,0);
-    assert.equal(e.undoBytes,0);
+    const e = uiFixture();
+    const firstSz = desktop.uiSlot + 1;
+    const first = e.frameSessionHistory(3, {kind: 1, approxBytes: firstSz, uiBytes: firstSz, flags: 2, label: 'UI'}).leaseId;
+    e.frameHostLeases.set(first, {id: first, kind: 1, uiSnapshot: {byteLength: 1}, bytes: firstSz, uiBytes: firstSz});
+    e.frameSessionHistory(17, {calls: 2, extraReserve: 0});
+    const geo = e.frameSessionHistory(3, {kind: 5, approxBytes: 544, uiBytes: 0, flags: 2, label: 'Geometry'}).leaseId;
+    const lastSz = desktop.uiBytes - firstSz;
+    const last = e.frameSessionHistory(3, {kind: 1, approxBytes: lastSz, uiBytes: lastSz, flags: 2, label: 'UI'}).leaseId;
+    e.frameSessionHistory(18);
+    const geometry = {bytes: 512, ram: [{}]}, action = {sequence: geo, metadataBytes: 32};
+    e.frameHostLeases.set(geo, {id: geo, kind: 5, metadata: action, geometry, bytes: 544, uiBytes: 0});
+    e.frameHostLeases.set(last, {id: last, kind: 1, uiSnapshot: {byteLength: lastSz - desktop.uiSlot}, bytes: lastSz, uiBytes: lastSz});
+    e.undoBytes = 544;
+    for (let i = 0; i < 2; i++) {
+      let st = e.frameSessionHistory(12, {isUndo: true});
+      while (st.kind === 2) st = e.frameSessionHistory(13, {hostOk: true});
+    }
+    e.FramePluginRecords.bytes = () => 1;
+    e.frameTrimHistory();
+    assert.deepEqual(e.uiIds(0), [first]);
+    assert.equal(e.frameSessionHistory(2).redoDepth, 1);
+    assert.equal(e.frameHostLeases.has(geo), false);
+    assert.equal(geometry.discarded, true);
+    assert.equal(action.metadataBytes, 0);
+    assert.equal(e.undoBytes, 0);
   });
   check('UI reservation evicts old geometry first and releases the retired RAM reference', () => {
     const s = budget / (256 * MiB), e = uiFixture(), old = {bytes: 32 * s * MiB, ram: [{}]};
-    e.undoRAM = [old]; e.undoBytes = 240 * s * MiB; e.undoReservedBytes = 8 * s * MiB;
-    const available = e.reserveUIUndo(16 * s * MiB);
-    assert.equal(available, 40 * s * MiB);
+    const oldId = e.frameSessionHistory(3, {kind: 5, approxBytes: 32 * s * MiB, uiBytes: 0, flags: 2, label: 'Geometry'}).leaseId;
+    e.frameHostLeases.set(oldId, {id: oldId, kind: 5, geometry: old, bytes: 32 * s * MiB, uiBytes: 0});
+    e.undoBytes = 240 * s * MiB;
+    e.undoReservedBytes = 216 * s * MiB; // 208 MiB other + 8 MiB reserved
+    const ok = e.reserveArchiveBytes(16 * s * MiB);
+    assert.equal(ok, true);
     assert.equal(e.undoBytes, 208 * s * MiB);
-    assert.equal(e.undoRAM.length, 0);
-    assert.equal(old.ram, null);
+    assert.equal(e.frameHostLeases.has(oldId), false);
+    assert.equal(old.discarded, true);
   });
   check('Native metadata retirement releases archives and only detached held meshes', () => {
     const e = uiFixture(), live = {hashId:'A'}, detached = {hashId:'B'}, replaced = {hashId:'A'};
@@ -1089,38 +1154,44 @@ function historyChecks() {
     const before = e.snapshotFrames();
     e.scene.records.get(address).value[9] = 4;
     assert.equal(e.commitFrames(before), true);
-    const action = e.metaUndo[0];
+    const action = e.metaLeases(1)[0];
     assert.ok(action.transformBatch instanceof Uint8Array && action.transformBatch.byteLength > 0,
       'Transform commits store immutable compact FTB\\x01 binary batches instead of whole-scene snapshots');
     assert.equal(action.before, undefined);
     assert.equal(action.after, undefined);
     const typedBytes = action.transformBatch.byteLength;
-    assert.ok(e.reserveUIUndo(0) <= budget - typedBytes,
-      'W3C-H3: retained affine metadata consumes RAM but admission still offers the entire budget');
+    assert.ok(e.frameSessionHistory(2).historyBytes >= typedBytes && e.undoBytes >= typedBytes,
+      'W3C-H3: retained affine metadata consumes RAM in SceneStore');
   });
   check('A UI edit clears both Redo branches and releases their retained geometry', () => {
     const e = uiFixture(); e.object(1, 0).name = 'before';
     e.commit(() => { e.nodes[0].name = 'one'; });
     const record = {bytes: 24, ram: [{}]};
-    e.metaRedo.push({geometry: record});
+    const gId = e.frameSessionHistory(3, {kind: 5, approxBytes: 24, uiBytes: 0, flags: 2, label: 'Geometry'}).leaseId;
+    e.frameHostLeases.set(gId, {id: gId, kind: 5, geometry: record, bytes: 24, uiBytes: 0});
     e.undoBytes = 24;
-    e.redoStack.push(e.snapshot()); e.frameUIRedoSequence.push(10);
+    // Undo both so Redo holds Geometry + UI
+    for (let i = 0; i < 2; i++) {
+      let st = e.frameSessionHistory(12, {isUndo: true});
+      while (st.kind === 2) st = e.frameSessionHistory(13, {hostOk: true});
+    }
+    assert.equal(e.frameSessionHistory(2).redoDepth, 2);
     e.commit(() => { e.nodes[0].name = 'two'; });
-    assert.equal(e.redoStack.length, 0); assert.equal(e.frameUIRedoSequence.length, 0);
-    assert.equal(e.metaRedo.length, 0); assert.equal(e.undoBytes, 0);
+    assert.equal(e.frameSessionHistory(2).redoDepth, 0);
+    assert.equal(e.frameHostLeases.has(gId), false);
+    assert.equal(e.undoBytes, 0);
     assert.equal(record.discarded, true);
   });
   check('A no-op UI checkpoint preserves both Redo branches and sequence counters', async () => {
     const e = uiFixture(); e.object(1, 0).name = 'before';
     e.commit(() => { e.nodes[0].name = 'one'; });
     await e.frameUndoUI(true);
-    const old = e.redoStack[0], metadata = {sequence: 90};
-    e.metaRedo = [metadata];
-    const sequence = frameWasm.journal.last();
+    const oldRedo = e.uiIds(0)[0];
+    const sequence = e.frameSessionHistory(2).lastSerial;
     e.commit(() => { e.nodes[0].name = 'before'; });
-    assert.equal(e.undoStack.length, 0);
-    assert.equal(e.redoStack[0], old); assert.equal(e.metaRedo[0], metadata);
-    assert.equal(frameWasm.journal.last(), sequence);
+    assert.equal(e.undoDepth(), 0);
+    assert.deepEqual(e.uiIds(0), [oldRedo]);
+    assert.equal(e.frameSessionHistory(2).lastSerial, sequence);
   });
   check('Navigation-only native frames do not create a UI checkpoint', () => {
     const e = uiFixture(); const camera = e.object(1, 0, 'render');
@@ -1128,7 +1199,7 @@ function historyChecks() {
     const before = e.snapshot();
     e.frames[0].matrix = [7, 8, 9]; e.frames[0].navigation++;
     e.checkpoint(before);
-    assert.equal(e.undoStack.length, 0);
+    assert.equal(e.undoDepth(), 0);
   });
   check('Unrelated UI Undo/Redo preserves the live playhead and evaluates at that frame', async () => {
     const e = uiFixture(); e.object(1, 0).name = 'before';
@@ -1146,7 +1217,7 @@ function historyChecks() {
     const e = uiFixture(); e.object(1, 0);
     e.timelineFrame = 15; e.timelineTotal = 120;
     e.commit(() => { e.timelineFrame = 70; e.timelineTotal = 80; });
-    const saved = e.FrameHash.openSnapshot(e.undoStack[0]);
+    const saved = e.FrameHash.openSnapshot(e.frameHostLeases.get(e.uiIds(1)[0]).uiSnapshot);
     assert.equal(saved.timeline.restoreFrame, true); assert.equal(saved.timeline.restoreTotal, true);
     e.timelineFrame = 79;
     await e.frameUndoUI(true);
@@ -1178,11 +1249,12 @@ function historyChecks() {
   check('History validates author data before moving either UI stack', async () => {
     const e = uiFixture(); e.object(1, 0).name = 'before';
     e.commit(() => { e.nodes[0].name = 'after'; });
-    const target = e.undoStack[0], sequences = [...e.frameUIUndoSequence];
+    const id = e.uiIds(1)[0], target = e.frameHostLeases.get(id).uiSnapshot;
     e.FrameAuthorData.preflightHistory = () => { throw Error('reservation preflight'); };
     await assert.rejects(e.frameUndoUI(true), /reservation preflight/);
-    assert.equal(e.undoStack[0], target); assert.equal(e.redoStack.length, 0);
-    assert.deepEqual(e.frameUIUndoSequence, sequences);
+    assert.equal(e.frameHostLeases.get(id).uiSnapshot, target);
+    assert.equal(e.redoDepth(), 0);
+    assert.deepEqual(e.uiIds(1), [id]);
     assert.equal(e.nodes[0].name, 'after');
   });
   check('UI restore returns component identity, pivot and mode through the native boundary', async () => {
@@ -1191,7 +1263,9 @@ function historyChecks() {
     const before = e.FrameHash.openSnapshot(e.snapshot());
     before.nativeComponents = {mode: 'vertex', area: 'viewport', pivot: [1, 2, 3],
       rows: [{hash: owner.nativeHash, vertices: [0, 7]}]};
-    e.undoStack = [e.FrameHash.snapshot(before)]; e.frameUIUndoSequence = [1];
+    const snap = e.FrameHash.snapshot(before);
+    const id = e.frameSessionHistory(3, {kind: 1, approxBytes: snap.byteLength + 192, uiBytes: snap.byteLength + 192, flags: 2, label: 'UI'}).leaseId;
+    e.frameHostLeases.set(id, {id, kind: 1, uiSnapshot: snap, bytes: snap.byteLength + 192, uiBytes: snap.byteLength + 192});
     await e.frameUndoUI(true);
     assert.deepEqual(calls, [before.nativeComponents]);
     assert.equal(e.frameUITransaction, 0);
@@ -1199,6 +1273,12 @@ function historyChecks() {
 
   function memoryFixture() {
     const released = [], stats = {copies: 0, submits: 0, restored: 0, draws: 0};
+    const sess = frameWasm.editorSessionCreate();
+    frameWasm.editorSessionHistory(sess, 0, {
+      totalLimit: budget, uiLimit: desktop.uiBytes, uiSlot: desktop.uiSlot,
+      hysteresisDenom: 0, exactHostLeaseBytes: true
+    });
+    const leases = new Map();
     const buffer = size => ({size, bytes: new Uint8Array(size), destroyed: false,
       async mapAsync() {}, getMappedRange() { return this.bytes.buffer; }, unmap() {}});
     const device = {
@@ -1209,35 +1289,47 @@ function historyChecks() {
       }, finish: () => ({})}; }
     };
     const gpu = {device};
-    const globals = {RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop, window: {frameUIUndoBytes: () => 0,
-      frameClearUIRedo() { globals.uiRedo = []; }}, renderer: gpu, scene: {meshes: []},
-      undoGPU: null, undoRAM: [], undoBytes: 0, undoReservedBytes: 0, metaUndo: [], metaRedo: [],
-      uiRedo: [], activity: 0, archiveTask: null, transformSequence: 0, capturingRedo: false,
+    let e;
+    const globals = {RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
+      window: {frameUIUndoBytes: () => 0}, renderer: gpu, scene: {meshes: []},
+      frameHostLeases: leases, frameBatchContext: null, stagedGpuRecord: null, activeGpuLeaseId: 0,
+      undoBytes: 0, undoReservedBytes: 0, activity: 0, archiveTask: null, capturingRedo: false,
+      FramePluginRecords: {bytes: () => 0}, frameRetainedUiBytes: () => 0, frameTrimHistory: no,
+      frameSessionHistory: (op, opts) => {
+        const res = frameWasm.editorSessionHistory(sess, op, opts);
+        if (res.evicted?.length) e.releaseHostLeases(res.evicted);
+        return res;
+      },
       makeGPUBuffer: (_, desc) => buffer(desc.size), GPUBufferUsage: {MAP_READ: 1, COPY_DST: 2},
       GPUMapMode: {READ: 1}, setTimeout, checkSession: value => assert.equal(value, gpu),
-      isIdle: () => true, reportUndo: no, frameTrimUIUndo: no, disposeMesh: no,
+      isIdle: () => true, reportUndo: no, disposeMesh: no,
       releaseGPU: value => { if (value) { assert.equal(value.destroyed, false); value.destroyed = true; released.push(value); } },
       duplicateResource: (_, value) => buffer(value.size),
       copyResource: (encoder, a, b) => encoder.copyBufferToBuffer(a, 0, b, 0, a.size),
       nativeReadGPU: async (_, value) => value.bytes.slice(),
       released, stats, buffer,
     };
-    const e = load(retireMetadata +
-      take('    let replayingHistoryGroup=', '    function trimMetadataHistory(') +
-      line('    function releaseRedo(') + line('    function reserveUIUndo(') +
+    e = load(retireMetadata +
+      take('    let replayingHistoryGroup=', '    function prepareObjectCopyArchive(') +
+      line('    function releaseRedo(') +
       take('    async function archiveRedoRecord(', '    let historySerial=') +
       take('    function retireGPUHistory(', '    function restoreRecord('), globals);
-    // Functions supplied as native storage adapters close over globals; mutable
-    // history itself always belongs to the vm, including both Redo branches.
-    e.window.frameClearUIRedo = () => { e.uiRedo = []; };
     e.record = (size = 16) => ({gpu, bytes: size, buffers: [{size, buffer: buffer(size)}]});
+    e.installGpuLease = record => {
+      const id = e.frameSessionHistory(3, {kind: 5, approxBytes: 0, uiBytes: 0, flags: 3, label: 'Geometry'}).leaseId;
+      record.sequence = id;
+      leases.set(id, {id, kind: 5, geometry: record, bytes: 0, uiBytes: 0});
+      e.activeGpuLeaseId = id;
+      return id;
+    };
+    e.sess = sess;
     return e;
   }
   check('Oversized geometry snapshots remain GPU-owned without allocating RAM', async () => {
     const e = memoryFixture(), record = e.record();
-    record.bytes = budget + 1; e.undoGPU = record;
+    record.bytes = budget + 1; e.installGpuLease(record);
     assert.equal(await e.archiveUndo(false), false);
-    assert.equal(e.undoGPU, record); assert.equal(record.ramBlocked, true);
+    assert.equal(e.activeGpuRecord(), record); assert.equal(record.ramBlocked, true);
     assert.equal(record.ram, undefined); assert.equal(e.undoReservedBytes, 0);
     assert.equal(e.stats.copies, 0); assert.equal(e.released.length, 0);
   });
@@ -1248,58 +1340,67 @@ function historyChecks() {
     let resume;
     const staging = e.buffer(1024 * 1024);
     staging.mapAsync = () => new Promise(resolve => { resume = resolve; });
-    e.renderer.undoReadback = staging; e.undoGPU = record;
+    e.renderer.undoReadback = staging;
+    const leaseId = e.installGpuLease(record);
     const pending = e.archiveUndo(false);
     assert.equal(e.undoReservedBytes, 16); assert.equal(record.reserved, true);
     assert.equal(e.undoBytes, 0);
-    assert.equal(e.reserveUIUndo(budget), budget - 16);
+    assert.equal(e.reserveArchiveBytes(budget - 16), true);
+    assert.equal(e.reserveArchiveBytes(budget - 15), false);
     resume(); await pending;
     assert.equal(e.undoReservedBytes, 0); assert.equal(e.undoBytes, 16);
-    assert.equal(e.undoGPU, null); assert.equal(e.undoRAM[0], record);
+    assert.equal(e.activeGpuRecord(), null); assert.equal(e.frameHostLeases.get(leaseId).geometry, record);
     assert.deepEqual([...record.ram[0]], expected);
     assert.equal(record.buffers[0].buffer, null); assert.equal(e.released.length, 1);
   });
   check('Interrupted geometry offload retains its reservation and cancellation releases it once', async () => {
     const e = memoryFixture(), record = e.record(16); let idleCalls = 0;
     e.isIdle = () => ++idleCalls === 1;
-    e.undoGPU = record;
+    e.installGpuLease(record);
     assert.equal(await e.archiveUndo(true), false);
     assert.equal(e.undoReservedBytes, 16); assert.equal(record.reserved, true);
     assert.equal(e.undoBytes, 0);
     e.discardRecord(record); e.discardRecord(record);
-    assert.equal(e.undoReservedBytes, 0); assert.equal(e.undoGPU, null);
+    assert.equal(e.undoReservedBytes, 0); assert.equal(e.activeGpuRecord(), null);
     assert.equal(record.ram, null); assert.equal(e.released.length, 1);
   });
   check('Offload with no room keeps GPU ownership and does not over-allocate', async () => {
     const e = memoryFixture(), record = e.record(16);
-    e.undoGPU = record; e.undoBytes = budget - 8;
+    e.installGpuLease(record); e.undoReservedBytes = budget - 8;
     await assert.rejects(e.archiveUndo(false), /reservation exceeds its budget/);
-    assert.equal(e.undoGPU, record); assert.equal(record.ram, undefined);
-    assert.equal(e.undoReservedBytes, 0); assert.equal(e.released.length, 0);
+    assert.equal(e.activeGpuRecord(), record); assert.equal(record.ram, undefined);
+    assert.equal(e.undoReservedBytes, budget - 8); assert.equal(e.released.length, 0);
   });
   check('Redo branch release retires archives, geometry and UI Redo together', () => {
     const e = memoryFixture(), record = e.record(16), detached = {};
     record.ram = [new Uint8Array(16)];
-    e.metaRedo = [{geometry: record}, {archive: [{}], archiveBytes: 32, held: [detached]}];
-    e.undoBytes = 48; e.uiRedo = ['ui'];
+    const gId = e.frameSessionHistory(3, {kind: 5, approxBytes: 16, uiBytes: 0, flags: 2, label: 'Geometry'}).leaseId;
+    e.frameHostLeases.set(gId, {id: gId, kind: 5, geometry: record, bytes: 16, uiBytes: 0});
+    const mId = e.frameSessionHistory(3, {kind: 4, approxBytes: 32, uiBytes: 0, flags: 2, label: 'Copy'}).leaseId;
+    e.frameHostLeases.set(mId, {id: mId, kind: 4, metadata: {archive: [{}], archiveBytes: 32, held: [detached]}, bytes: 32, uiBytes: 0});
+    const uId = e.frameSessionHistory(3, {kind: 1, approxBytes: 256, uiBytes: 256, flags: 2, label: 'UI'}).leaseId;
+    e.frameHostLeases.set(uId, {id: uId, kind: 1, uiSnapshot: new Uint8Array(64), bytes: 256, uiBytes: 256});
+    e.undoBytes = 48;
+    for (let i = 0; i < 3; i++) {
+      let st = e.frameSessionHistory(12, {isUndo: true});
+      while (st.kind === 2) st = e.frameSessionHistory(13, {hostOk: true});
+    }
     const disposed = []; e.disposeMesh = mesh => disposed.push(mesh);
     e.releaseRedo();
-    assert.equal(e.undoBytes, 0); assert.equal(e.metaRedo.length, 0);
-    assert.equal(e.uiRedo.length, 0); assert.equal(record.ram, null);
+    assert.equal(e.undoBytes, 0); assert.equal(e.frameSessionHistory(2).redoDepth, 0);
+    assert.equal(e.frameHostLeases.size, 0); assert.equal(record.ram, null);
     assert.deepEqual(disposed, [detached]);
   });
   bug('W3C-H2', 'Pending Redo readback must reserve RAM before admitting another UI snapshot', async () => {
     const e = memoryFixture(), record = e.record(16); let resume, uiBytes = 0;
-    // A redone object copy retains its archive in metaUndo. Model its byte
-    // accounting without allocating a full-budget fixture; it is not undoRAM and
-    // reserveUIUndo cannot evict it.
-    e.metaUndo = [{copy: true, archive: [{}], archiveBytes: budget - 16}];
+    const copyId = e.frameSessionHistory(3, {kind: 4, approxBytes: budget - 16, uiBytes: 0, flags: 2, label: 'Copy'}).leaseId;
+    e.frameHostLeases.set(copyId, {id: copyId, kind: 4, metadata: {copy: true, archive: [{}], archiveBytes: budget - 16}, bytes: budget - 16, uiBytes: 0});
     e.undoBytes = budget - 16;
     e.window.frameUIUndoBytes = () => uiBytes;
     e.nativeReadGPU = () => new Promise(resolve => { resume = () => resolve(new Uint8Array(16)); });
-    const pending = e.archiveRedoRecord(record, null);
-    const admitted = e.reserveUIUndo(16);
-    if (admitted >= 16) uiBytes = 16;
+    const pending = e.archiveRedoRecord(record, copyId);
+    const fits = e.frameSessionHistory(11, {isUndo: true, incomingUiBytes: 16, fixedBytes: e.undoBytes + e.undoReservedBytes}).value;
+    if (fits) uiBytes = 16;
     resume(); await pending;
     assert.ok(e.undoBytes + e.undoReservedBytes + uiBytes <= budget,
       'W3C-H2: an unreserved Redo readback plus admitted UI exceeds the history cap');
@@ -1320,7 +1421,16 @@ function historyChecks() {
     const e = memoryFixture(); installEndTransform(e);
     const mesh = {hashId: 'mesh', positions: e.buffer(16), normals: e.buffer(16),
       renderIndices: e.buffer(16), normalCount: 0};
-    if (seedRedo) { e.uiRedo = ['previous UI']; e.metaRedo = [{sequence: 9}]; }
+    if (seedRedo) {
+      const uId = e.frameSessionHistory(3, {kind: 1, approxBytes: 256, uiBytes: 256, flags: 2, label: 'UI'}).leaseId;
+      e.frameHostLeases.set(uId, {id: uId, kind: 1, uiSnapshot: new Uint8Array(64), bytes: 256, uiBytes: 256});
+      const mId = e.frameSessionHistory(3, {kind: 2, approxBytes: 256, uiBytes: 0, flags: 2, label: 'Transform'}).leaseId;
+      e.frameHostLeases.set(mId, {id: mId, kind: 2, metadata: {sequence: mId}, bytes: 256, uiBytes: 0});
+      for (let i = 0; i < 2; i++) {
+        let st = e.frameSessionHistory(12, {isUndo: true});
+        while (st.kind === 2) st = e.frameSessionHistory(13, {hostOk: true});
+      }
+    }
     const s = {gpu: e.renderer, mesh, meshes: [mesh], kind: 'move', startX: 0,
       startY: 0, x: 10, y: 0, cancel};
     s.record = await e.captureUndo([mesh]);
@@ -1334,8 +1444,8 @@ function historyChecks() {
   check('Cancelled and zero-delta prepared polygon gestures discard their GPU Undo entry', async () => {
     for (const cancel of [true, false]) {
       const e = await cancelledPolygonGesture(cancel, false);
-      assert.equal(e.undoGPU, null); assert.equal(e.undoRAM.length, 0);
-      assert.equal(e.metaUndo.length, 0); assert.equal(e.stats.restored, 1);
+      assert.equal(e.activeGpuRecord(), null); assert.equal(e.stagedGpuRecord, null);
+      assert.equal(e.frameSessionHistory(2).undoDepth, 0); assert.equal(e.stats.restored, 1);
       assert.equal(e.released.length, 3); assert.equal(e.editDrag, null);
       assert.equal(e.editFinishing, false);
     }
@@ -1343,7 +1453,7 @@ function historyChecks() {
   for (const cancel of [true, false]) bug('W3C-H1',
     (cancel ? 'Cancelled' : 'Zero-delta') + ' prepared polygon gesture must retain preexisting Redo', async () => {
       const e = await cancelledPolygonGesture(cancel);
-      assert.deepEqual([e.uiRedo.length, e.metaRedo.length], [1, 1],
+      assert.equal(e.frameSessionHistory(2).redoDepth, 2,
         'W3C-H1: captureUndo clears both Redo branches before gesture acceptance');
     });
 
@@ -1434,73 +1544,82 @@ function historyChecks() {
       ['meta','ui','geometry'],['meta','geometry','ui'],
       ['geometry','ui','meta'],['geometry','meta','ui']];
     for (const order of permutations) {
-      const j=frameWasm.journal;
-      j.clear();
-      const seq=Object.fromEntries(order.map(kind=>[kind,j.record({ui:'UI',meta:'Transform',geometry:'Geometry'}[kind])]));
-      const trace = [], uiUndo = [seq.ui], uiRedo = [];
-      const renderer={},source={sequence:seq.geometry,gpu:renderer,states:[],pose:0};
-      let fail='',pose=1;
-      const e = load(line('    function prepareHistoryReplay(') +
-        take('    async function undoEdit(){', '    function reportUndo(){'), {
-        FrameWasmCore: frameWasm, frameUIUndoSequence: uiUndo, frameUIRedoSequence: uiRedo,
+      const sess = frameWasm.editorSessionCreate();
+      const leases = new Map();
+      const hist = (op, opts) => frameWasm.editorSessionHistory(sess, op, opts);
+      hist(0, {totalLimit: budget, uiLimit: desktop.uiBytes, uiSlot: desktop.uiSlot, hysteresisDenom: 0, exactHostLeaseBytes: true});
+      const kindMap = {ui: 1, meta: 2, geometry: 5};
+      const labelMap = {ui: 'UI', meta: 'Transform', geometry: 'Geometry'};
+      const seq = Object.fromEntries(order.map(kind => [kind, hist(3, {kind: kindMap[kind], approxBytes: 0, uiBytes: 0, flags: kind === 'geometry' ? 3 : 2, label: labelMap[kind]}).leaseId]));
+      const trace = [];
+      const renderer = {}, source = {sequence: seq.geometry, gpu: renderer, states: [], pose: 0};
+      leases.set(seq.ui, {id: seq.ui, kind: 1, uiSnapshot: new Uint8Array(8), bytes: 0, uiBytes: 0});
+      leases.set(seq.meta, {id: seq.meta, kind: 2, metadata: {sequence: seq.meta, before: 'old', after: 'new'}, bytes: 0, uiBytes: 0});
+      leases.set(seq.geometry, {id: seq.geometry, kind: 5, geometry: source, bytes: 0, uiBytes: 0});
+      let fail = '', pose = 1;
+      const e = load(line('    function projectGroupLeases(') +
+        take('    async function undoEdit(){', '    function reportUndo('), {
+        FrameWasmCore: frameWasm, frameHostLeases: leases, frameSessionHistory: hist,
+        syncHostReservations: no, frameHistoryPins: new Set(), frameRetainedUiBytes: () => 0,
+        FramePluginRecords: {bytes: () => 0}, RAM_UNDO_LIMIT: budget, undoBytes: 0, undoReservedBytes: 0,
+        selectionQueue: Promise.resolve(), activeGpuLeaseId: seq.geometry,
+        activeGpuRecord: () => e.activeGpuLeaseId ? leases.get(e.activeGpuLeaseId)?.geometry || null : null,
         editDrag: null, gizmoSession: null, editFinishing: false, undoBusy: false,
-        button: {disabled: false}, coreNumeric: null, undoRAM: [], undoBytes: 0,
-        lazyTask: null, renderer, undoGPU: source, metaUndo: [{sequence: seq.meta, before: 'old', after: 'new'}],
-        metaRedo: [], FrameAuthorData: {reset: no}, archiveTask: null, appearanceRestorePin: null,
-        window: {frameHistorySequence: back => (back ? uiUndo : uiRedo).at(-1) || 0},
-        frameUndoUI: async back => { trace.push((back ? '-' : '+') + 'ui');
-          (back ? uiRedo : uiUndo).push((back ? uiUndo : uiRedo).pop()); },
+        button: {disabled: false}, coreNumeric: null, lazyTask: null, renderer,
+        FrameAuthorData: {reset: no}, archiveTask: null, appearanceRestorePin: null, window: {},
+        frameApplyUiLease: async (lease, back) => { trace.push((back ? '-' : '+') + 'ui'); return {leaseId: lease.id, approxBytes: 0, uiBytes: 0, kind: 1, flags: 2}; },
         restoreFrames: snapshot => { if (snapshot === 'old' || snapshot === 'new') trace.push((snapshot === 'old' ? '-' : '+') + 'meta'); },
         snapshotFrames: () => ({}),
-        snapshotForRedo: async () => ({gpu:renderer,buffers:[],states:[],pose}),
-        archiveRedoRecord: async () => { if(fail==='read')throw Error('read failed'); },
+        measureMetadataBytes: () => 0,
+        snapshotForRedo: async () => ({gpu: renderer, buffers: [], states: [], pose}),
+        archiveRedoRecord: async () => { if (fail === 'read') throw Error('read failed'); },
         restoreRecord: record => {
-          pose=record.pose;
-          if(!fail)trace.push((pose?'+':'-')+'geometry');
-          if(fail==='write'&&!pose)throw Error('write failed');
-          if(fail==='redo'&&pose)throw Error('redo failed');
+          pose = record.pose;
+          if (!fail) trace.push((pose ? '+' : '-') + 'geometry');
+          if (fail === 'write' && !pose) throw Error('write failed');
+          if (fail === 'redo' && pose) throw Error('redo failed');
         },
-        restoreGeometryMorphs: async () => {}, releaseHistoryItem:no, releaseMetadataAction:no,
-        discardRecord: record => {if(record===e.undoGPU)e.undoGPU=null;}, notifyTransformUI:no,
-        readBounds: async () => {}, syncReplicas: no, refreshSelectionBounds: async () => {},
-        draw: async () => {}, reportUndo: no, touchActivity: no,
-        editError: no
+        restoreGeometryMorphs: async () => {}, releaseMetadataAction: no,
+        discardRecord: record => { if (leases.get(e.activeGpuLeaseId)?.geometry === record) e.activeGpuLeaseId = 0; },
+        notifyTransformUI: no, readBounds: async () => {}, syncReplicas: no, refreshSelectionBounds: async () => {},
+        draw: async () => {}, reportUndo: () => true, touchActivity: no, editError: no, frameTrimHistory: no
       });
-      if(order.at(-1)==='geometry'){
-        const status=j.status();
-        for(fail of ['read','write']){
-          await assert.rejects(e.undoEdit(),new RegExp(fail+' failed'));
-          assert.deepEqual(j.status(),status);
-          assert.equal(pose,1);
-          assert.equal(e.undoGPU,source);
-          assert.equal(e.undoBusy,false);
-          assert.equal(e.metaRedo.length,0);
+      try {
+        if (order.at(-1) === 'geometry') {
+          const status = hist(2);
+          for (fail of ['read', 'write']) {
+            await assert.rejects(e.undoEdit(), new RegExp(fail + ' failed'));
+            assert.deepEqual(hist(2), status);
+            assert.equal(pose, 1);
+            assert.equal(e.activeGpuRecord(), source);
+            assert.equal(e.undoBusy, false);
+            assert.equal(hist(2).redoDepth, 0);
+          }
+          fail = '';
         }
-        fail='';
-      }
-      for (let i = 0; i < 3; i++) await e.undoEdit();
-      assert.deepEqual(trace, [...order].reverse().map(kind => '-' + kind));
-      if(order[0]==='geometry'){
-        const status=j.status(),next=e.metaRedo.at(-1);
-        fail='redo';
-        await assert.rejects(e.redoEdit(),/redo failed/);
-        assert.deepEqual(j.status(),status);
-        assert.equal(pose,0);
-        assert.equal(e.metaRedo.at(-1),next);
-        assert.equal(e.undoBusy,false);
-        fail='';
-      }
-      for (let i = 0; i < 3; i++) await e.redoEdit();
-      assert.deepEqual(trace.slice(3), order.map(kind => '+' + kind));
-      assert.equal(e.undoBusy, false);
+        for (let i = 0; i < 3; i++) await e.undoEdit();
+        assert.deepEqual(trace, [...order].reverse().map(kind => '-' + kind));
+        if (order[0] === 'geometry') {
+          const status = hist(2), next = leases.get(seq.geometry).geometry;
+          fail = 'redo';
+          await assert.rejects(e.redoEdit(), /redo failed/);
+          assert.deepEqual(hist(2), status);
+          assert.equal(pose, 0);
+          assert.equal(leases.get(seq.geometry).geometry, next);
+          assert.equal(e.undoBusy, false);
+          fail = '';
+        }
+        for (let i = 0; i < 3; i++) await e.redoEdit();
+        assert.deepEqual(trace.slice(3), order.map(kind => '+' + kind));
+        assert.equal(e.undoBusy, false);
+      } finally { frameWasm.editorSessionDestroy(sess); }
     }
   });
   check('Static history wiring uses shared admission and in-memory typed snapshots without disk archives', () => {
     const api = take('const api={publishPluginMesh', 'pluginHistoryRecords:');
     assert.ok(hasCode(api, 'undoEdit:()=>requestHistory(true)'));
-    assert.ok(take('pluginHistoryRecords:', 'pluginProject:').includes('retireHistoryItem'));
-    assert.ok(line('    function retireHistoryItem(').includes('releaseHistoryItem'));
-    assert.ok(line('    function releaseHistoryItem(').includes('releaseMetadataAction'));
+    assert.ok(take('pluginHistoryRecords:', 'pluginProject:').includes('frameSessionHistory(5'));
+    assert.ok(line('    function releaseHostLease(').includes('releaseMetadataAction'));
     const memory = take('async function archiveRedoRecord(', 'function restoreRecord(');
     assert.doesNotMatch(memory, /indexedDB|localStorage|showSaveFilePicker|FileSystem|writeFile/);
     assert.ok(memory.includes('undoReservedBytes'));

@@ -138,13 +138,50 @@ u64 HistoryEntry::approxBytes() const {
                 total += authorEnvelopeHeapBytes(item.alternate);
             } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
                 total += item.approxBytes + vectorHeapBytes(item.textureLeases) + vectorHeapBytes(item.meshLeases);
+            } else if constexpr (std::is_same_v<T, HistoryHostLeaseOp>) {
+                total += item.approxBytes;
             }
         }, op);
     }
     return total;
 }
 
+u64 HistoryEntry::uiBytes() const noexcept {
+    u64 total = 0u;
+    for (const auto& op : ops) {
+        if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&op)) {
+            total += hl->uiBytes;
+        }
+    }
+    return total;
+}
+
+u64 HistoryEntry::hostLeaseBytes() const noexcept {
+    u64 total = 0u;
+    for (const auto& op : ops) {
+        if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&op)) {
+            total += hl->approxBytes;
+        }
+    }
+    return total;
+}
+
+bool HistoryEntry::hasHostLease() const noexcept {
+    for (const auto& op : ops) {
+        if (std::holds_alternative<HistoryHostLeaseOp>(op)) return true;
+    }
+    return false;
+}
+
 SceneStore::SceneStore() : nextGuidSeed_(initialEntropySeed(this)) {}
+SceneStore::~SceneStore() {
+    cancelTransfer();
+    if (hostLeases_.evictLease) {
+        for (const auto& e : history_.branch(true)) evictHostLeases(e);
+        for (const auto& e : history_.branch(false)) evictHostLeases(e);
+        for (const auto& e : history_.pending()) evictHostLeases(e);
+    }
+}
 
 Guid128 SceneStore::allocateFreshGuid() {
     for (;;) {
@@ -956,6 +993,12 @@ void SceneStore::clear() {
     surfaceCdfCache_.clear();
     guidMap_.clear();
     clearMaterials();
+    cancelTransfer();
+    if (history_.recording()) {
+        for (const auto& e : history_.pending()) evictHostLeases(e);
+        history_.close();
+        batchSelection_ = {};
+    }
     clearHistory();
     primarySelected_ = EntityId::invalid();
     hovered_ = EntityId::invalid();

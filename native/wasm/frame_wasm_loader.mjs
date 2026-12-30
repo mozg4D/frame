@@ -8114,6 +8114,114 @@ export async function loadFrameWasm(wasmSource) {
                 }
                 return out;
             },
+            editorSessionHistory(handle, op, opts = {}) {
+                const MAX_U64 = 0xffffffffffffffffn;
+                const u64Safe = v => typeof v === 'bigint' ? (v < 0n ? 0n : v) : (!Number.isFinite(v) || v < 0 ? (v === Infinity ? MAX_U64 : 0n) : (v >= 9007199254740991 ? MAX_U64 : BigInt(Math.trunc(v))));
+                const w = Writer(128);
+                const readLease = r => ({ leaseId: r.u64(), approxBytes: r.u64(), uiBytes: r.u64(), kind: r.u32(), flags: r.u32() });
+                const writeLease = (wr, l) => { wr.u64(u64Safe(l.leaseId ?? 0)); wr.u64(u64Safe(l.approxBytes ?? 0)); wr.u64(u64Safe(l.uiBytes ?? 0)); wr.u32((l.kind ?? 0) >>> 0); wr.u32((l.flags ?? 0) >>> 0); };
+                const readTransfer = r => {
+                    const kind = r.u8(), isUndo = r.u8() !== 0, isRollback = r.u8() !== 0, isRecovery = r.u8() !== 0, isGroup = r.u8() !== 0;
+                    const serial = r.u64(), stepIndex = r.u32(), totalSteps = r.u32(), lease = readLease(r), error = r.str(), gc = r.u32(), groupLeases = new Array(gc);
+                    for (let i = 0; i < gc; i++) groupLeases[i] = readLease(r);
+                    return { kind, isUndo, isRollback, isRecovery, isGroup, serial, stepIndex, totalSteps, lease, error, groupLeases };
+                };
+                if (op === 0) {
+                    w.u64(opts.totalLimit == null ? MAX_U64 : u64Safe(opts.totalLimit));
+                    w.u64(opts.uiLimit == null ? MAX_U64 : u64Safe(opts.uiLimit));
+                    w.u64(u64Safe(opts.uiSlot ?? 192));
+                    w.u64(u64Safe(opts.hysteresisDenom ?? 0));
+                    w.u8(opts.exactHostLeaseBytes === false ? 0 : 1);
+                } else if (op === 1) { w.u64(u64Safe(opts.reservedBytes ?? 0)); w.u64(u64Safe(opts.externalBytes ?? 0)); }
+                else if (op === 2 || op === 7 || op === 8 || op === 14 || op === 19 || op === 20 || op === 21) {}
+                else if (op === 3) { w.u32((opts.kind ?? 1) >>> 0); w.u64(u64Safe(opts.approxBytes ?? 0)); w.u64(u64Safe(opts.uiBytes ?? 0)); w.u32((opts.flags ?? 2) >>> 0); w.str(opts.label ?? ''); }
+                else if (op === 4) { w.u64(u64Safe(opts.leaseId ?? 0)); w.u64(u64Safe(opts.approxBytes ?? 0)); w.u64(u64Safe(opts.uiBytes ?? 0)); w.u8(opts.flags !== undefined ? 1 : 0); w.u32((opts.flags ?? 0) >>> 0); }
+                else if (op === 5) { w.u8(opts.fromUndo === false ? 0 : 1); w.u64(u64Safe(opts.leaseId ?? 0)); }
+                else if (op === 6) { w.u64(u64Safe(opts.neededBytes ?? 0)); w.u8(opts.preserveRedo ? 1 : 0); w.u64(u64Safe(opts.pinnedLeaseId ?? 0)); }
+                else if (op === 9) { w.u64(u64Safe(opts.firstLeaseId ?? 0)); }
+                else if (op === 10) { w.u32((opts.keepUndo ?? 0) >>> 0); w.u32((opts.keepRedo ?? 0) >>> 0); w.u64(u64Safe(opts.externalBytes ?? 0)); w.u64(u64Safe(opts.reservedBytes ?? 0)); }
+                else if (op === 11) { w.u8(opts.isUndo === false ? 0 : 1); w.u64(u64Safe(opts.incomingUiBytes ?? 0)); w.u64(u64Safe(opts.fixedBytes ?? 0)); }
+                else if (op === 12) { w.u8(opts.isUndo === false ? 0 : 1); }
+                else if (op === 13) { w.u8(opts.hostOk === false ? 0 : 1); w.u8(opts.updatedLease ? 1 : 0); if (opts.updatedLease) writeLease(w, opts.updatedLease); w.str(opts.hostError ?? ''); }
+                else if (op === 15) { const b = opts.body instanceof Uint8Array ? opts.body : new Uint8Array(0); w.u32((opts.kind ?? 0) >>> 0); w.u32(b.byteLength); w.raw(b); }
+                else if (op === 16) { const b = opts.body instanceof Uint8Array ? opts.body : new Uint8Array(0); w.u8(opts.inverse ? 1 : 0); w.u32(b.byteLength); w.raw(b); }
+                else if (op === 17) { w.u32((opts.calls ?? 1) >>> 0); w.u64(u64Safe(opts.extraReserve ?? 0)); }
+                else if (op === 18) { if (opts.scratchBytes) w.u64(u64Safe(opts.scratchBytes)); }
+                else if (op === 22) { w.u8((opts.branchKind ?? 1) & 3); }
+                else throw new Error('Unsupported editorSessionHistory op: ' + op);
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_doc_session_history_v1(handle >>> 0, op >>> 0, p, n), w.finish()));
+                r.expectTag('FHS1');
+                const ok = r.u8() !== 0, code = r.str(), message = r.str(), out = { ok, code, message };
+                if (ok) {
+                    if (op === 2) {
+                        out.undoDepth = r.u64(); out.redoDepth = r.u64(); out.lastUndo = r.str(); out.lastRedo = r.str();
+                        out.historyBytes = r.u64(); out.uiBytes = r.u64(); out.totalLimit = r.u64(); out.uiLimit = r.u64();
+                        out.lastSerial = r.u64(); out.pendingCount = r.u64(); out.recording = r.u8() !== 0; out.failed = r.u8() !== 0;
+                        out.keepRedoUiCount = r.u64(); out.keepRedoUiEntryCount = r.u32();
+                    } else if (op === 3) { out.leaseId = r.u64(); }
+                    else if (op === 4 || op === 5 || op === 6 || op === 7 || op === 8 || op === 9 || op === 10 || op === 11 || op === 14 || op === 17 || op === 20 || op === 21) { out.value = r.u8() !== 0; }
+                    else if (op === 12 || op === 13 || op === 19) { Object.assign(out, readTransfer(r)); }
+                    else if (op === 15 || op === 16) { const n = r.u32(); out.bytes = n ? r.sub(n).slice() : new Uint8Array(0); }
+                    else if (op === 18) { out.committed = r.u8() !== 0; out.pendingCount = r.u64(); }
+                    else if (op === 22) {
+                        const cnt = r.u32(), rows = new Array(cnt);
+                        for (let i = 0; i < cnt; i++) rows[i] = { leaseId: r.u64(), kind: r.u32(), approxBytes: r.u64(), uiBytes: r.u64(), entrySeq: r.u64() };
+                        out.rows = rows;
+                    }
+                }
+                const evCount = r.u32(), evicted = new Array(evCount);
+                for (let i = 0; i < evCount; i++) evicted[i] = r.u64();
+                out.evicted = evicted;
+                return out;
+            },
+            editorSessionBatch(handle, op, opts = {}, valuesCodec = null) {
+                const readLease = r => ({ leaseId: r.u64(), approxBytes: r.u64(), uiBytes: r.u64(), kind: r.u32(), flags: r.u32() });
+                const readTransfer = r => {
+                    const kind = r.u8(), isUndo = r.u8() !== 0, isRollback = r.u8() !== 0, isRecovery = r.u8() !== 0, isGroup = r.u8() !== 0;
+                    const serial = r.u64(), stepIndex = r.u32(), totalSteps = r.u32(), lease = readLease(r), error = r.str(), gc = r.u32(), groupLeases = new Array(gc);
+                    for (let i = 0; i < gc; i++) groupLeases[i] = readLease(r);
+                    return { kind, isUndo, isRollback, isRecovery, isGroup, serial, stepIndex, totalSteps, lease, error, groupLeases };
+                };
+                const w = Writer(256);
+                if (op === 0) {
+                    const fv = valuesCodec.encode(opts.commands ?? []);
+                    w.u8(opts.stopOnError === false ? 0 : 1); w.u8(opts.atomic ? 1 : 0); w.u8(opts.hostExecutesSteps === false ? 0 : 1);
+                    w.u32(fv.byteLength); w.raw(fv);
+                } else if (op === 1) {
+                    const rfv = opts.ok ? valuesCodec.encode(opts.result ?? null) : new Uint8Array(0);
+                    const efv = !opts.ok && opts.hasErrorReceipt ? valuesCodec.encode(opts.errorReceipt ?? null) : new Uint8Array(0);
+                    w.u8(opts.ok ? 1 : 0); w.u32(rfv.byteLength); w.raw(rfv);
+                    w.str(opts.errorCode ?? ''); w.str(opts.errorMessage ?? '');
+                    w.u8(opts.errorCompleted ? 1 : 0); w.u8(opts.hasErrorReceipt ? 1 : 0);
+                    w.u32(efv.byteLength); w.raw(efv);
+                } else if (op === 2) { w.u8(opts.hostOk === false ? 0 : 1); w.str(opts.hostError ?? ''); }
+                else if (op === 3) {}
+                else if (op === 4) {
+                    const fv = valuesCodec.encode(opts.commands ?? []);
+                    w.u8(opts.atomic ? 1 : 0); w.u32(fv.byteLength); w.raw(fv);
+                } else throw new Error('Unsupported editorSessionBatch op: ' + op);
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_doc_session_batch_v1(handle >>> 0, op >>> 0, p, n), w.finish()));
+                r.expectTag('FBS1');
+                const ok = r.u8() !== 0, code = r.str(), message = r.str(), out = { ok, code, message };
+                if (ok) {
+                    if (op === 0 || op === 1 || op === 2) {
+                        out.kind = r.u8(); out.index = r.u32(); out.name = r.str(); out.hasRefBinding = r.u8() !== 0;
+                        out.admission = r.u32(); out.atomic = r.u8() !== 0; out.allOk = r.u8() !== 0; out.reservationFailed = r.u8() !== 0;
+                        out.errorCode = r.str(); out.errorMessage = r.str();
+                        const fvLen = r.u32();
+                        if (out.kind === 1) out.resolvedArgs = fvLen ? valuesCodec.decode(r.sub(fvLen)) : {};
+                        else if (out.kind === 3) out.receipt = fvLen ? valuesCodec.decode(r.sub(fvLen)) : null;
+                        else if (fvLen) r.sub(fvLen);
+                        const hasRb = r.u8() !== 0;
+                        if (hasRb) out.rollbackStep = readTransfer(r);
+                    } else if (op === 3) { out.value = r.u8() !== 0; }
+                    else if (op === 4) { out.valid = r.u8() !== 0; out.error = r.str(); }
+                }
+                const evCount = r.u32(), evicted = new Array(evCount);
+                for (let i = 0; i < evCount; i++) evicted[i] = r.u64();
+                out.evicted = evicted;
+                return out;
+            },
         };
     }
 

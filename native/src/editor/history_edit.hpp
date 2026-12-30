@@ -3,7 +3,6 @@
 #include "core/frame_value.hpp"
 #include "core/types.hpp"
 #include "editor/command_service.hpp"
-#include "editor/history_journal.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -215,133 +214,17 @@ struct MaterialTarget {
 Status resolveMaterialDelta(const MaterialDeltaEdit& edit, const LiveMaterialState& live, bool inverse, MaterialTarget& out);
 
 // =============================================================================
-// Portable Byte-Budget Eviction & Unified Transaction Ledger (JournalLedger)
+// Portable Byte-Budget Eviction Prefix
 // =============================================================================
 
-enum class HistoryStorage : u32 {
-    Ui        = 1u,
-    Transform = 2u,
-    Position  = 3u,
-    Copy      = 4u,
-    Geometry  = 5u,
-    Atomic    = 6u,
-};
-
-struct BudgetPolicy {
-    u64 totalLimit      = UINT64_MAX;
-    u64 uiLimit         = UINT64_MAX;
-    u64 uiSlotOverhead  = 192u;
-    u64 hysteresisDenom = 0u; // 0 = exact (PWA), 128 = Desktop hysteresis
-};
-
-struct LedgerOp {
-    u64            id      = 0u;
-    HistoryStorage storage = HistoryStorage::Ui;
-    u64            bytes   = 0u;
-};
-
-struct LedgerEntry {
-    u64                   seq = 0u;
-    std::vector<LedgerOp> ops;
-    bool                  atomic     = false;
-    u64                   totalBytes = 0u;
-    u64                   uiBytes    = 0u;
-
-    HistoryStorage label() const noexcept {
-        if (atomic) return HistoryStorage::Atomic;
-        return ops.empty() ? HistoryStorage::Ui : ops.front().storage;
-    }
-};
-
-struct EvictionCut {
-    bool fromUndo   = true;
-    u64  throughSeq = 0u;
-    u32  count      = 0u;
-};
-
-struct LedgerPlanStep {
-    u64 id   = 0u;
-    u8  lane = 0u; // 0=ui, 1=metadata, 2=geometry
-};
-
-struct LedgerStatus {
-    u64 undoDepth    = 0u;
-    u64 redoDepth    = 0u;
-    u32 lastUndo     = 0u;
-    u32 lastRedo     = 0u;
-    u64 undoBytes    = 0u;
-    u64 redoBytes    = 0u;
-    u64 pendingBytes = 0u;
-    u64 uiBytes      = 0u;
-    u64 totalLimit   = UINT64_MAX;
-    u64 uiLimit      = UINT64_MAX;
-    bool failed      = false;
-};
-
-// Shared prefix-eviction length computation used by both Desktop SceneStore::enforceHistoryBudget
-// and WASM JournalLedger::trim (respecting minCount, available cap and optional hysteresis).
+// Shared prefix-eviction length computation used by SceneStore::enforceHistoryBudget
+// and trimHostHistory (respecting minCount, available cap and optional hysteresis).
 size_t computeBudgetEvictionPrefix(std::span<const u64> entryBytes,
                                    size_t available,
                                    size_t minCount,
                                    u64 currentTotal,
                                    u64 limit,
                                    u64 hysteresisDenom) noexcept;
-
-class JournalLedger {
-    HistoryJournal<LedgerEntry> journal_{1u};
-    BudgetPolicy policy_{};
-    u64 undoTotalBytes_    = 0u;
-    u64 redoTotalBytes_    = 0u;
-    u64 pendingTotalBytes_ = 0u;
-    u64 undoUiBytes_       = 0u;
-    u64 redoUiBytes_       = 0u;
-    u64 pendingUiBytes_    = 0u;
-    u64 reservedBytes_     = 0u;
-    u64 externalBytes_     = 0u;
-
-    void recomputeTotals() noexcept;
-
-public:
-    void configure(const BudgetPolicy& policy) noexcept { policy_ = policy; }
-    const BudgetPolicy& policy() const noexcept { return policy_; }
-
-    void setReservations(u64 reservedBytes, u64 externalBytes) noexcept {
-        reservedBytes_ = reservedBytes;
-        externalBytes_ = externalBytes;
-    }
-
-    bool recording() const noexcept { return journal_.recording(); }
-    bool failed() const noexcept { return journal_.failed; }
-    u64  lastSerial() const noexcept { return journal_.mark() - 1u; }
-    LedgerStatus status() const noexcept;
-
-    // Appends one op to pending (when recording) or undo (dropping redo).
-    // Returns 0 on failure / serial overflow.
-    u64 record(HistoryStorage storage, u64 bytes = 0u);
-
-    bool beginAtomic(u32 calls, u64 extraReserve = 0u);
-    // Returns committed op count (0 if empty batch), or -1 on error/budget overflow.
-    int64_t commitAtomic(u64 scratchBytes = 0u);
-    int64_t pendingCount() const noexcept { return journal_.recording() ? static_cast<int64_t>(journal_.pending().size()) : -1; }
-    bool cancelAtomic();
-    void clear();
-
-    // Plans Undo/Redo or atomic rollback/recovery. Returns false on stale/invalid request.
-    bool plan(bool back, size_t recover, std::vector<LedgerPlanStep>& outSteps, u64& outSerial, u64& outGroup);
-    bool admitTransfer(bool back, u64 incomingUiBytes, u64 fixedBytes) const noexcept;
-    bool complete(bool back, u64 serial);
-
-    // Retires prefix containing `id` on branch `back`; returns retired boundary serial or 0 on miss.
-    u64  retireById(bool back, u64 id);
-    bool joinSnapshots(u64 id);
-    u64  keepRedoUiCount() const noexcept;
-    u32  keepRedoEntryCount() const noexcept;
-    bool dropRedo();
-    bool updateEntryBytes(bool back, u64 seq, u64 newTotalBytes, u64 newUiBytes);
-
-    // Computes and applies byte-budget evictions across undo then redo while honoring protected suffixes.
-    void trim(u32 keepUndo, u32 keepRedo, u64 externalBytes, u64 reservedBytes, std::vector<EvictionCut>& outCuts);
-};
 
 // =============================================================================
 // Portable Batch FrameValue Path Resolver

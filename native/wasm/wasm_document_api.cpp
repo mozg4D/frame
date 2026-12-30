@@ -4,8 +4,10 @@
 #include "editor/author_contract.hpp"
 #include "editor/collab_contract.hpp"
 #include "editor/command_bus.hpp"
+#include "editor/command_service.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/frame_ai_internal.hpp"
+#include "editor/history_edit.hpp"
 #include "editor/plugin_host.hpp"
 #include "scene/scene_store.hpp"
 
@@ -112,6 +114,8 @@ struct WasmDocumentSession {
     SceneStore                                      scene;
     editor::CommandBus                              bus;
     editor::PluginHost                              plugins;
+    editor::ai_detail::BatchSession                 batchSession;
+    std::vector<u64>                                pendingEvictions;
     std::shared_ptr<editor::ai_detail::FrameAiSessionState> state;
     std::vector<std::pair<Guid128, Guid128>>        lastOwnersSnapshot;
     u32                                             lastOwnersEntityCount = 0u;
@@ -124,9 +128,14 @@ struct WasmDocumentSession {
         state->fileRuntime = editor::createDefaultHostFileRuntime(scene, nullptr, viewport);
         state->viewport    = std::move(viewport);
         state->plugins     = &plugins;
-        // Stage U13a: live portable CommandBus session owning app.describe, api.batch,
-        // scene.catalogue, docs.*, plugins.{list,describe}, collab.*, authorData.*,
-        // fields.* and programs.* while -Wl,--gc-sections strips unmigrated desktop handlers.
+        scene.setHostLeaseCallbacks({
+            {},
+            [this](u64 leaseId, HostLeaseKind) { pendingEvictions.push_back(leaseId); },
+            {}
+        });
+        // Stage U13a/U13b: live portable CommandBus + SceneStore transaction session owning
+        // app.describe, api.batch, edit.history, scene.catalogue, docs.*, plugins.{list,describe},
+        // collab.*, authorData.*, fields.* and programs.* while -Wl,--gc-sections strips unmigrated handlers.
         editor::ai_detail::registerCoreAppAndCatalogue(bus, scene);
         editor::ai_detail::registerCoreDocumentation(bus, scene, state);
         editor::ai_detail::registerCorePluginsReadOnly(bus, state);
@@ -134,6 +143,7 @@ struct WasmDocumentSession {
     }
 
     void reset() {
+        batchSession.abort();
         scene.clear();
         state->collabPayloads.clear();
         state->hostAmbiguousGuids.clear();
@@ -176,11 +186,60 @@ struct WasmDocumentSession {
 constexpr u32 kMaxDocumentSessions = 1024u;
 std::unordered_map<u32, std::unique_ptr<WasmDocumentSession>> gDocSessions;
 u32 gNextDocSessionId = 1u;
+u32 gDefaultDocSessionId = 0u;
+
+WasmDocumentSession* defaultWasmDocumentSession() {
+    if (gDefaultDocSessionId != 0u) {
+        if (auto it = gDocSessions.find(gDefaultDocSessionId); it != gDocSessions.end()) return it->second.get();
+        gDefaultDocSessionId = 0u;
+    }
+    if (gDocSessions.size() >= kMaxDocumentSessions) return nullptr;
+    const u32 id = gNextDocSessionId++;
+    if (id == 0u) return nullptr;
+    auto [it, _] = gDocSessions.emplace(id, std::make_unique<WasmDocumentSession>());
+    gDefaultDocSessionId = id;
+    return it->second.get();
+}
+
+void appendU16(std::vector<u8>& out, u16 v) {
+    const size_t at = out.size();
+    out.resize(at + 2u);
+    std::memcpy(out.data() + at, &v, 2u);
+}
 
 void appendU32(std::vector<u8>& out, u32 v) {
     const size_t at = out.size();
     out.resize(at + 4u);
     std::memcpy(out.data() + at, &v, 4u);
+}
+
+void appendU64(std::vector<u8>& out, u64 v) {
+    const size_t at = out.size();
+    out.resize(at + 8u);
+    std::memcpy(out.data() + at, &v, 8u);
+}
+
+void appendF64(std::vector<u8>& out, f64 v) {
+    const size_t at = out.size();
+    out.resize(at + 8u);
+    std::memcpy(out.data() + at, &v, 8u);
+}
+
+void appendI32(std::vector<u8>& out, i32 v) {
+    const size_t at = out.size();
+    out.resize(at + 4u);
+    std::memcpy(out.data() + at, &v, 4u);
+}
+
+void appendRaw(std::vector<u8>& out, const void* src, size_t n) {
+    if (!n) return;
+    const size_t at = out.size();
+    out.resize(at + n);
+    std::memcpy(out.data() + at, src, n);
+}
+
+void appendPadAlign(std::vector<u8>& out, size_t align) {
+    while (out.size() % align) out.push_back(0u);
 }
 
 void appendStr(std::vector<u8>& out, std::string_view s) {
@@ -228,11 +287,36 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_create_v1() {
     const u32 id = gNextDocSessionId++;
     if (id == 0u) return 0u;
     gDocSessions.emplace(id, std::make_unique<WasmDocumentSession>());
+    if (gDefaultDocSessionId == 0u) gDefaultDocSessionId = id;
     return id;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_destroy_v1(uint32_t handle) {
+    if (handle == gDefaultDocSessionId) gDefaultDocSessionId = 0u;
     return gDocSessions.erase(handle) > 0u ? 1u : 0u;
+}
+
+// Single shared CommandService per live WasmDocumentSession (no split-brain tickets
+// between direct commands, gestures, edit.history and api.batch).
+FRAME_WASM_EXPORT uint32_t frame_wasm_command_open_v1(uint32_t op, uint32_t count, uint32_t flags) {
+    if (flags & ~15u) return 0u;
+    auto* doc = defaultWasmDocumentSession();
+    return doc ? doc->bus.service.open(static_cast<editor::Operation>(op), count,
+                                       flags & 1u, flags & 2u, flags & 4u, flags & 8u) : 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_command_step_v1(uint32_t ticket, uint32_t success) {
+    if (success > 1u) return 0u;
+    auto* doc = defaultWasmDocumentSession();
+    return doc ? static_cast<uint32_t>(doc->bus.service.step(ticket, success != 0u)) : 0u;
+}
+
+FRAME_WASM_EXPORT uint64_t frame_wasm_command_close_v2(uint32_t ticket, uint32_t restored) {
+    auto* doc = defaultWasmDocumentSession();
+    if (!doc || !doc->bus.service.owns(ticket)) return 0u;
+    const auto receipt = doc->bus.service.receipt(ticket, restored == 1u);
+    doc->bus.service.close(ticket);
+    return (static_cast<uint64_t>(receipt.failedIndex + 1) << 32) | receipt.completed;
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_reset_v1(uint32_t handle) {
@@ -281,6 +365,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_dispatch_v1(
     std::shared_ptr<editor::reply::Data> capture;
     editor::LocalCallStatus local{};
     local.capture = &capture;
+    local.ticket  = doc.bus.service.activeTicket();
     (void)editor::ai_detail::executeCommand(cmdName, &argsVal, doc.bus, doc.scene, &local);
 
     std::vector<u8> out;
@@ -321,6 +406,12 @@ struct HostByteReader {
         if (!rem(4u)) return false;
         std::memcpy(&out, ptr + pos, 4u);
         pos += 4u;
+        return true;
+    }
+    bool u64v(u64& out) noexcept {
+        if (!rem(8u)) return false;
+        std::memcpy(&out, ptr + pos, 8u);
+        pos += 8u;
         return true;
     }
     bool f64v(f64& out) noexcept {
@@ -774,6 +865,847 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
 
     default:
         setLastError("frame_wasm_doc_session_host_v1: unsupported op");
+        return 0u;
+    }
+}
+
+namespace {
+
+void appendLeaseOp(std::vector<u8>& out, const HistoryHostLeaseOp& hl) {
+    appendU64(out, hl.leaseId);
+    appendU64(out, hl.approxBytes);
+    appendU64(out, hl.uiBytes);
+    appendU32(out, static_cast<u32>(hl.kind));
+    appendU32(out, hl.flags);
+}
+
+bool readLeaseOp(HostByteReader& r, HistoryHostLeaseOp& hl) noexcept {
+    u32 kindU = 0u;
+    if (!r.u64v(hl.leaseId) || !r.u64v(hl.approxBytes) || !r.u64v(hl.uiBytes) ||
+        !r.u32v(kindU) || !r.u32v(hl.flags)) return false;
+    hl.kind = static_cast<HostLeaseKind>(kindU);
+    return true;
+}
+
+void appendTransferStep(std::vector<u8>& out, const TransferStepResult& tr) {
+    out.push_back(static_cast<u8>(tr.kind));
+    out.push_back(tr.isUndo ? 1u : 0u);
+    out.push_back(tr.isRollback ? 1u : 0u);
+    out.push_back(tr.isRecovery ? 1u : 0u);
+    out.push_back(tr.isGroup ? 1u : 0u);
+    appendU64(out, tr.serial);
+    appendU32(out, tr.stepIndex);
+    appendU32(out, tr.totalSteps);
+    appendLeaseOp(out, tr.lease);
+    appendStr(out, tr.error);
+    appendU32(out, static_cast<u32>(tr.groupLeases.size()));
+    for (const auto& gl : tr.groupLeases) appendLeaseOp(out, gl);
+}
+
+void appendPendingEvictions(std::vector<u8>& out, WasmDocumentSession& doc) {
+    appendU32(out, static_cast<u32>(doc.pendingEvictions.size()));
+    for (u64 id : doc.pendingEvictions) appendU64(out, id);
+    doc.pendingEvictions.clear();
+}
+
+std::vector<u8> makeHistoryHeader(bool ok, std::string_view errCode = {}, std::string_view errMsg = {}) {
+    std::vector<u8> out;
+    out.reserve(96u + errCode.size() + errMsg.size());
+    out.push_back('F');
+    out.push_back('H');
+    out.push_back('S');
+    out.push_back('1');
+    out.push_back(ok ? 1u : 0u);
+    appendStr(out, ok ? std::string_view{} : errCode);
+    appendStr(out, ok ? std::string_view{} : errMsg);
+    return out;
+}
+
+std::vector<u8> makeBatchHeader(bool ok, std::string_view errCode = {}, std::string_view errMsg = {}) {
+    std::vector<u8> out;
+    out.reserve(96u + errCode.size() + errMsg.size());
+    out.push_back('F');
+    out.push_back('B');
+    out.push_back('S');
+    out.push_back('1');
+    out.push_back(ok ? 1u : 0u);
+    appendStr(out, ok ? std::string_view{} : errCode);
+    appendStr(out, ok ? std::string_view{} : errMsg);
+    return out;
+}
+
+bool packHistoryBatchFhb1(u32 kind, std::span<const u8> inSpan, std::vector<u8>& out, std::string& outErr) {
+    out.clear();
+    if (inSpan.empty()) { outErr = "Invalid history pack buffer"; return false; }
+    editor::history::HistoryBatch decoded{};
+    if (kind == 0u) {
+        if (!editor::history::decodeHistoryBatch(inSpan, decoded)) {
+            outErr = "Invalid history batch container";
+            return false;
+        }
+    } else if (kind >= 1u && kind <= 4u) {
+        if (inSpan.size() < 4u) { outErr = "Truncated history record"; return false; }
+        u16 flags = 0u, pad = 0u;
+        std::memcpy(&flags, inSpan.data(), 2u);
+        std::memcpy(&pad, inSpan.data() + 2u, 2u);
+        if (pad != 0u) { outErr = "Invalid history record padding"; return false; }
+        const u32 bodyLen = static_cast<u32>(inSpan.size() - 4u);
+        std::vector<u8> wrapped;
+        wrapped.reserve(24u + ((bodyLen + 7u) & ~7u));
+        appendU32(wrapped, editor::history::kHistoryBatchMagic);
+        appendU32(wrapped, static_cast<u32>(editor::history::kHistoryBatchVersion) | (1u << (7u + kind)));
+        appendU32(wrapped, 1u);
+        appendU32(wrapped, 0u);
+        appendU16(wrapped, static_cast<u16>(kind));
+        appendU16(wrapped, flags);
+        appendU32(wrapped, bodyLen);
+        appendRaw(wrapped, inSpan.data() + 4u, bodyLen);
+        appendPadAlign(wrapped, 8u);
+        if (!editor::history::decodeHistoryBatch(wrapped, decoded)) {
+            outErr = "Invalid history record payload";
+            return false;
+        }
+    } else {
+        outErr = "Unknown history record kind";
+        return false;
+    }
+
+    editor::history::HistoryBatch planned{};
+    const auto st = editor::history::planHistoryBatch(decoded, planned);
+    if (st == editor::history::Status::NoOp) return true;
+    if (st != editor::history::Status::Ok) {
+        outErr = editor::history::statusMessage(st);
+        return false;
+    }
+    if (!editor::history::encodeHistoryBatch(planned, out)) {
+        outErr = "Failed to encode history batch";
+        return false;
+    }
+    return true;
+}
+
+bool replayHistoryBatchFhb1(std::span<const u8> inSpan, bool inv, std::vector<u8>& out, std::string& outErr) {
+    out.clear();
+    if (inSpan.size() < 8u) { outErr = "Invalid history replay input"; return false; }
+    const u8* inPtr = inSpan.data();
+    const size_t inBytes = inSpan.size();
+    size_t off = 0u;
+    auto rdU8 = [&](u8& v) { if (off + 1u > inBytes) return false; v = inPtr[off++]; return true; };
+    auto rdU32 = [&](u32& v) { if (off + 4u > inBytes) return false; std::memcpy(&v, inPtr + off, 4u); off += 4u; return true; };
+    u32 blobLen = 0u, obsCount = 0u;
+    if (!rdU32(blobLen) || !rdU32(obsCount) || blobLen > inBytes - off) {
+        outErr = "Invalid history replay header";
+        return false;
+    }
+    editor::history::HistoryBatch batch{};
+    if (!editor::history::decodeHistoryBatch({inPtr + off, blobLen}, batch)) {
+        outErr = "Invalid history batch blob";
+        return false;
+    }
+    off += blobLen;
+    while (off % 8u) {
+        if (off >= inBytes || inPtr[off] != 0u) { outErr = "Invalid history replay alignment"; return false; }
+        ++off;
+    }
+
+    struct ObsEntry {
+        u8 kind = 0u;
+        bool exists = false;
+        u8 type = 0u;
+        Guid128 guid{};
+        std::string name;
+    };
+    if (static_cast<u64>(obsCount) * 24u > static_cast<u64>(inBytes - off)) {
+        outErr = "Invalid history observation count";
+        return false;
+    }
+    std::vector<ObsEntry> obs;
+    obs.reserve(obsCount);
+    for (u32 i = 0u; i < obsCount; ++i) {
+        u8 okind = 0u, exists = 0u, otype = 0u, pad = 0u;
+        u32 nlen = 0u;
+        if (!rdU8(okind) || !rdU8(exists) || !rdU8(otype) || !rdU8(pad) ||
+            pad != 0u || exists > 1u || !rdU32(nlen) || 16u > inBytes - off) {
+            outErr = "Invalid history observation header";
+            return false;
+        }
+        ObsEntry e{};
+        e.kind = okind;
+        e.exists = (exists != 0u);
+        e.type = otype;
+        e.guid = Guid128::fromWireBytes(inPtr + off);
+        off += 16u;
+        if (nlen > inBytes - off) { outErr = "Truncated history observation name"; return false; }
+        e.name.assign(reinterpret_cast<const char*>(inPtr + off), nlen);
+        off += nlen;
+        while (off % 4u) {
+            if (off >= inBytes || inPtr[off] != 0u) { outErr = "Invalid history observation padding"; return false; }
+            ++off;
+        }
+        obs.push_back(std::move(e));
+    }
+    if (off != inBytes) { outErr = "Trailing bytes in history replay input"; return false; }
+
+    auto findObs = [&](u8 kind, Guid128 guid) -> ObsEntry* {
+        for (auto& e : obs) if (e.kind == kind && e.guid == guid) return &e;
+        return nullptr;
+    };
+
+    out.reserve(64u + blobLen);
+    appendU32(out, static_cast<u32>(batch.records.size()));
+    appendU32(out, 0u);
+
+    for (size_t idx = 0u; idx < batch.records.size(); ++idx) {
+        const size_t ri = inv ? (batch.records.size() - 1u - idx) : idx;
+        const auto& rec = batch.records[ri];
+        u16 rkind = 0u;
+        u16 rflags = 0u;
+        std::vector<u8> body;
+
+        if (const auto* se = std::get_if<editor::history::SelectionEdit>(&rec)) {
+            rkind = static_cast<u16>(editor::history::RecordKind::Selection);
+            const bool apply = inv ? ((se->modeFlags & editor::history::kSelApplyUndo) != 0u)
+                                   : ((se->modeFlags & editor::history::kSelApplyRedo) != 0u);
+            const auto& ordered = inv ? se->beforeOrdered : se->afterOrdered;
+            const Guid128 primary = inv ? se->beforePrimary : se->afterPrimary;
+            const u8 customMode = static_cast<u8>((se->modeFlags & editor::history::kSelWasCustomMask) >>
+                                                  editor::history::kSelWasCustomShift);
+            body.push_back(apply ? 1u : 0u);
+            body.push_back(customMode);
+            appendU16(body, 0u);
+            appendU32(body, static_cast<u32>(ordered.size()));
+            appendU32(body, static_cast<u32>(se->keys.size()));
+            u8 gbuf[16];
+            primary.toWireBytes(gbuf);
+            appendRaw(body, gbuf, 16u);
+            for (const auto& g : ordered) { g.toWireBytes(gbuf); appendRaw(body, gbuf, 16u); }
+            for (const auto& k : se->keys) {
+                k.owner.toWireBytes(gbuf);
+                appendRaw(body, gbuf, 16u);
+                appendI32(body, inv ? k.before : k.after);
+            }
+        } else if (const auto* ro = std::get_if<editor::history::RowOrderEdit>(&rec)) {
+            rkind = static_cast<u16>(editor::history::RecordKind::RowOrder);
+            u8 tf = 0u;
+            if (ro->flags & editor::history::kRowOrderHasCustom) {
+                tf |= 1u;
+                const bool cv = inv ? ((ro->flags & editor::history::kRowOrderBeforeCustom) != 0u)
+                                    : ((ro->flags & editor::history::kRowOrderAfterCustom) != 0u);
+                if (cv) tf |= 2u;
+            }
+            if (ro->flags & editor::history::kRowOrderHasFold) {
+                tf |= 4u;
+                const bool fv = inv ? ((ro->flags & editor::history::kRowOrderBeforeFolded) != 0u)
+                                    : ((ro->flags & editor::history::kRowOrderAfterFolded) != 0u);
+                if (fv) tf |= 8u;
+            }
+            body.push_back(tf);
+            body.push_back(0u);
+            appendU16(body, 0u);
+            appendU32(body, static_cast<u32>(ro->keys.size()));
+            u8 gbuf[16];
+            ro->foldOwner.toWireBytes(gbuf);
+            appendRaw(body, gbuf, 16u);
+            for (const auto& k : ro->keys) {
+                k.owner.toWireBytes(gbuf);
+                appendRaw(body, gbuf, 16u);
+                appendI32(body, inv ? k.before : k.after);
+            }
+        } else if (const auto* pe = std::get_if<editor::history::ParamDeltaEdit>(&rec)) {
+            rkind = static_cast<u16>(editor::history::RecordKind::ParamDelta);
+            ObsEntry* ob = findObs(1u, pe->owner);
+            editor::history::LiveParamState live{};
+            if (ob) { live.exists = ob->exists; live.type = ob->type; live.name = ob->name; }
+            editor::history::ParamTarget tgt{};
+            const auto st = editor::history::resolveParamDelta(*pe, live, inv, tgt);
+            if (st != editor::history::Status::Ok) { outErr = editor::history::statusMessage(st); return false; }
+            if (ob) {
+                ob->type = tgt.targetType;
+                if (tgt.flags & editor::history::kParamHasName) ob->name.assign(tgt.name);
+            }
+            u8 gbuf[16];
+            tgt.owner.toWireBytes(gbuf);
+            appendRaw(body, gbuf, 16u);
+            appendU32(body, tgt.flags);
+            body.push_back(tgt.targetType);
+            body.push_back(tgt.hasField ? 1u : 0u);
+            appendU16(body, 0u);
+            appendU32(body, static_cast<u32>(tgt.name.size()));
+            appendU32(body, static_cast<u32>(tgt.paramsFv.size()));
+            appendU32(body, static_cast<u32>(tgt.splineBlob.size()));
+            appendRaw(body, tgt.name.data(), tgt.name.size());
+            appendRaw(body, tgt.paramsFv.data(), tgt.paramsFv.size());
+            appendRaw(body, tgt.splineBlob.data(), tgt.splineBlob.size());
+            if (tgt.flags & editor::history::kParamHasFieldEntry) {
+                appendU32(body, static_cast<u32>(tgt.fieldName.size()));
+                appendRaw(body, tgt.fieldName.data(), tgt.fieldName.size());
+                if (tgt.hasField) {
+                    appendU32(body, static_cast<u32>(tgt.fieldKind.size()));
+                    appendU32(body, static_cast<u32>(tgt.fieldStr.size()));
+                    appendF64(body, tgt.fieldNum);
+                    body.push_back(tgt.fieldBool ? 1u : 0u);
+                    appendRaw(body, tgt.fieldKind.data(), tgt.fieldKind.size());
+                    appendRaw(body, tgt.fieldStr.data(), tgt.fieldStr.size());
+                }
+            }
+        } else if (const auto* me = std::get_if<editor::history::MaterialDeltaEdit>(&rec)) {
+            rkind = static_cast<u16>(editor::history::RecordKind::MaterialDelta);
+            rflags = static_cast<u16>(me->opKind);
+            ObsEntry* ob = findObs(2u, me->targetGuid);
+            editor::history::LiveMaterialState live{};
+            if (ob) { live.exists = ob->exists; live.name = ob->name; }
+            editor::history::MaterialTarget tgt{};
+            const auto st = editor::history::resolveMaterialDelta(*me, live, inv, tgt);
+            if (st != editor::history::Status::Ok) { outErr = editor::history::statusMessage(st); return false; }
+            if (ob && tgt.opKind == editor::history::MaterialOpKind::Rename) ob->name.assign(tgt.name);
+            u8 gbuf[16];
+            body.push_back(static_cast<u8>(tgt.opKind));
+            body.push_back((tgt.opKind == editor::history::MaterialOpKind::HiddenCards ? (tgt.hidden ? 1u : 0u)
+                           : (tgt.hasSurface ? 1u : 0u)));
+            appendU16(body, 0u);
+            tgt.targetGuid.toWireBytes(gbuf);
+            appendRaw(body, gbuf, 16u);
+            switch (tgt.opKind) {
+            case editor::history::MaterialOpKind::Rename:
+                appendU32(body, static_cast<u32>(tgt.name.size()));
+                appendRaw(body, tgt.name.data(), tgt.name.size());
+                break;
+            case editor::history::MaterialOpKind::AssignBase:
+                tgt.matUid.toWireBytes(gbuf);
+                appendRaw(body, gbuf, 16u);
+                appendU32(body, tgt.matIdx);
+                break;
+            case editor::history::MaterialOpKind::HiddenCards:
+                appendU32(body, static_cast<u32>(tgt.cardTextureUids.size()));
+                for (const auto& g : tgt.cardTextureUids) { g.toWireBytes(gbuf); appendRaw(body, gbuf, 16u); }
+                break;
+            case editor::history::MaterialOpKind::NamedSurface:
+                appendU32(body, static_cast<u32>(tgt.name.size()));
+                appendU32(body, static_cast<u32>(tgt.cells.size()));
+                appendU32(body, static_cast<u32>(tgt.cellKeys.size()));
+                appendRaw(body, tgt.name.data(), tgt.name.size());
+                for (u32 c : tgt.cells) appendU32(body, c);
+                for (const auto& ck : tgt.cellKeys) { appendU32(body, static_cast<u32>(ck.size())); appendRaw(body, ck.data(), ck.size()); }
+                break;
+            }
+        }
+        appendU16(out, rkind);
+        appendU16(out, rflags);
+        appendU32(out, static_cast<u32>(body.size()));
+        appendRaw(out, body.data(), body.size());
+        appendPadAlign(out, 8u);
+    }
+    return true;
+}
+
+void appendBatchStepResult(std::vector<u8>& out, const editor::ai_detail::BatchStepResult& res) {
+    out.push_back(static_cast<u8>(res.kind));
+    appendU32(out, res.index);
+    appendStr(out, res.name);
+    out.push_back(res.hasRefBinding ? 1u : 0u);
+    appendU32(out, res.admission);
+    out.push_back(res.atomic ? 1u : 0u);
+    out.push_back(res.allOk ? 1u : 0u);
+    out.push_back(res.reservationFailed ? 1u : 0u);
+    appendStr(out, res.errorCode);
+    appendStr(out, res.errorMessage);
+    if (res.kind == editor::ai_detail::BatchStepResult::Kind::InvokeHost) {
+        std::vector<u8> fv;
+        hash::encodeFrameValue(res.resolvedArgs, fv);
+        appendBytes(out, fv);
+    } else if (res.kind == editor::ai_detail::BatchStepResult::Kind::Done) {
+        std::vector<u8> fv;
+        hash::encodeFrameValue(res.receipt, fv);
+        appendBytes(out, fv);
+    } else {
+        appendU32(out, 0u);
+    }
+    if (res.kind == editor::ai_detail::BatchStepResult::Kind::NeedRollback) {
+        out.push_back(1u);
+        appendTransferStep(out, res.rollbackStep);
+    } else {
+        out.push_back(0u);
+    }
+}
+
+} // namespace
+
+// Unified zero-JSON SceneStore::HistoryJournal<HistoryEntry> & HistoryHostLeaseOp ABI.
+// Every response packet begins with "FHS1" + ok + errCode + errMsg and ends with
+// u32 evictedCount + u64[evictedCount] drained from WasmDocumentSession::pendingEvictions.
+FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_history_v1(
+    uint32_t handle, uint32_t op, uint32_t ptr, uint32_t len) {
+    setLastError({});
+    auto it = gDocSessions.find(handle);
+    if (it == gDocSessions.end()) {
+        setLastError("frame_wasm_doc_session_history_v1: invalid session handle");
+        return 0u;
+    }
+    const auto* raw = reinterpret_cast<const u8*>(static_cast<uintptr_t>(ptr));
+    if (len > 0u && (!raw || !readableRange(raw, len, 1u))) {
+        setLastError("frame_wasm_doc_session_history_v1: unreadable payload");
+        return 0u;
+    }
+    auto& doc = *it->second;
+    HostByteReader r{raw, len, 0u};
+
+    switch (op) {
+    case 0u: { // ConfigureBudget
+        HistoryBudgetConfig cfg{};
+        u8 exact = 1u;
+        if (!r.u64v(cfg.totalLimitBytes) || !r.u64v(cfg.uiLimitBytes) ||
+            !r.u64v(cfg.uiSlotOverhead) || !r.u64v(cfg.hysteresisDenom) ||
+            !r.u8v(exact) || r.pos != r.len) {
+            setLastError("ConfigureBudget: malformed payload");
+            return 0u;
+        }
+        cfg.exactHostLeaseBytes = (exact != 0u);
+        doc.scene.configureHistoryBudget(cfg);
+        auto out = makeHistoryHeader(true);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 1u: { // SetReservations
+        u64 resB = 0u, extB = 0u;
+        if (!r.u64v(resB) || !r.u64v(extB) || r.pos != r.len) {
+            setLastError("SetReservations: malformed payload");
+            return 0u;
+        }
+        doc.scene.setHostReservations(resB, extB);
+        auto out = makeHistoryHeader(true);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 2u: { // Status
+        if (r.pos != r.len) { setLastError("Status: unexpected payload"); return 0u; }
+        auto out = makeHistoryHeader(true);
+        appendU64(out, doc.scene.undoDepth());
+        appendU64(out, doc.scene.redoDepth());
+        appendStr(out, doc.scene.lastUndoLabel());
+        appendStr(out, doc.scene.lastRedoLabel());
+        appendU64(out, doc.scene.historyBytes());
+        appendU64(out, doc.scene.historyUiBytes());
+        appendU64(out, doc.scene.historyBudgetConfig().totalLimitBytes);
+        appendU64(out, doc.scene.historyBudgetConfig().uiLimitBytes);
+        appendU64(out, doc.scene.historyLastSerial());
+        appendU64(out, doc.scene.historyPendingCount());
+        out.push_back(doc.scene.inAtomicBatch() ? 1u : 0u);
+        out.push_back(doc.scene.atomicBatchFailed() ? 1u : 0u);
+        appendU64(out, doc.scene.keepRedoUiCount());
+        appendU32(out, doc.scene.keepRedoUiEntryCount());
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 3u: { // CommitLease
+        u32 kindU = 0u, flags = 0u;
+        u64 approxB = 0u, uiB = 0u;
+        std::string label;
+        if (!r.u32v(kindU) || !r.u64v(approxB) || !r.u64v(uiB) || !r.u32v(flags) ||
+            !r.str(label, 256u) || r.pos != r.len ||
+            kindU < static_cast<u32>(HostLeaseKind::UiSnapshot) ||
+            kindU > static_cast<u32>(HostLeaseKind::GeometryGpu)) {
+            setLastError("CommitLease: malformed payload");
+            return 0u;
+        }
+        const u64 leaseId = doc.scene.commitHostLease(
+            static_cast<HostLeaseKind>(kindU), approxB, uiB, flags, std::move(label));
+        auto out = makeHistoryHeader(true);
+        appendU64(out, leaseId);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 4u: { // UpdateLeaseBytes
+        u64 leaseId = 0u, approxB = 0u, uiB = 0u;
+        u8 hasFlags = 0u;
+        u32 flags = 0u;
+        if (!r.u64v(leaseId) || !r.u64v(approxB) || !r.u64v(uiB) ||
+            !r.u8v(hasFlags) || !r.u32v(flags) || r.pos != r.len) {
+            setLastError("UpdateLeaseBytes: malformed payload");
+            return 0u;
+        }
+        const bool ok = doc.scene.updateHostLeaseBytes(
+            leaseId, approxB, uiB, hasFlags ? std::optional<u32>(flags) : std::nullopt);
+        auto out = makeHistoryHeader(true);
+        out.push_back(ok ? 1u : 0u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 5u: { // RetireLease
+        u8 fromUndo = 1u;
+        u64 leaseId = 0u;
+        if (!r.u8v(fromUndo) || fromUndo > 1u || !r.u64v(leaseId) || r.pos != r.len) {
+            setLastError("RetireLease: malformed payload");
+            return 0u;
+        }
+        const bool ok = doc.scene.retireHostLeaseById(fromUndo != 0u, leaseId);
+        auto out = makeHistoryHeader(true);
+        out.push_back(ok ? 1u : 0u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 6u: { // ReserveArchive
+        u64 neededB = 0u, pinnedId = 0u;
+        u8 preserveRedo = 0u;
+        if (!r.u64v(neededB) || !r.u8v(preserveRedo) || preserveRedo > 1u ||
+            !r.u64v(pinnedId) || r.pos != r.len) {
+            setLastError("ReserveArchive: malformed payload");
+            return 0u;
+        }
+        const bool fits = doc.scene.reserveHostArchiveBytes(neededB, preserveRedo != 0u, pinnedId);
+        auto out = makeHistoryHeader(true);
+        out.push_back(fits ? 1u : 0u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 7u: { // DropRedo
+        if (r.pos != r.len) { setLastError("DropRedo: unexpected payload"); return 0u; }
+        const bool ok = doc.scene.dropRedoHistory();
+        auto out = makeHistoryHeader(true);
+        out.push_back(ok ? 1u : 0u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 8u: { // Clear
+        if (r.pos != r.len) { setLastError("Clear: unexpected payload"); return 0u; }
+        doc.scene.clearHistory();
+        auto out = makeHistoryHeader(true);
+        out.push_back(1u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 9u: { // JoinUiLeases
+        u64 firstId = 0u;
+        if (!r.u64v(firstId) || r.pos != r.len) {
+            setLastError("JoinUiLeases: malformed payload");
+            return 0u;
+        }
+        const bool ok = doc.scene.joinLastTwoUiLeases(firstId);
+        auto out = makeHistoryHeader(true);
+        out.push_back(ok ? 1u : 0u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 10u: { // Trim
+        u32 keepU = 0u, keepR = 0u;
+        u64 extB = 0u, resB = 0u;
+        if (!r.u32v(keepU) || !r.u32v(keepR) || !r.u64v(extB) || !r.u64v(resB) || r.pos != r.len) {
+            setLastError("Trim: malformed payload");
+            return 0u;
+        }
+        doc.scene.trimHostHistory(keepU, keepR, extB, resB);
+        auto out = makeHistoryHeader(true);
+        out.push_back(1u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 11u: { // AdmitTransfer
+        u8 isUndo = 1u;
+        u64 incomingUi = 0u, fixedB = 0u;
+        if (!r.u8v(isUndo) || isUndo > 1u || !r.u64v(incomingUi) || !r.u64v(fixedB) || r.pos != r.len) {
+            setLastError("AdmitTransfer: malformed payload");
+            return 0u;
+        }
+        const bool ok = doc.scene.admitHostTransfer(isUndo != 0u, incomingUi, fixedB);
+        auto out = makeHistoryHeader(true);
+        out.push_back(ok ? 1u : 0u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 12u: { // BeginTransfer
+        u8 isUndo = 1u;
+        if (!r.u8v(isUndo) || isUndo > 1u || r.pos != r.len) {
+            setLastError("BeginTransfer: malformed payload");
+            return 0u;
+        }
+        const auto tr = doc.scene.beginTransfer(isUndo != 0u);
+        auto out = makeHistoryHeader(true);
+        appendTransferStep(out, tr);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 13u: { // StepTransfer
+        u8 hostOk = 1u, hasUpd = 0u;
+        HistoryHostLeaseOp upd{};
+        std::string hostErr;
+        if (!r.u8v(hostOk) || hostOk > 1u || !r.u8v(hasUpd) || hasUpd > 1u ||
+            (hasUpd && !readLeaseOp(r, upd)) || !r.str(hostErr, 65536u) || r.pos != r.len) {
+            setLastError("StepTransfer: malformed payload");
+            return 0u;
+        }
+        const auto tr = doc.scene.stepTransfer(
+            hostOk != 0u, hasUpd ? std::optional<HistoryHostLeaseOp>(upd) : std::nullopt, std::move(hostErr));
+        auto out = makeHistoryHeader(true);
+        appendTransferStep(out, tr);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 14u: { // CancelTransfer
+        if (r.pos != r.len) { setLastError("CancelTransfer: unexpected payload"); return 0u; }
+        doc.scene.cancelTransfer();
+        auto out = makeHistoryHeader(true);
+        out.push_back(1u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 15u: { // PackHistoryBatch
+        u32 kind = 0u;
+        std::span<const u8> body;
+        if (!r.u32v(kind) || !r.bytes(body, 64u * 1024u * 1024u) || r.pos != r.len) {
+            setLastError("PackHistoryBatch: malformed payload");
+            return 0u;
+        }
+        std::vector<u8> packed;
+        std::string err;
+        if (!packHistoryBatchFhb1(kind, body, packed, err)) {
+            auto out = makeHistoryHeader(false, "INVALID_ARGUMENT", err);
+            appendPendingEvictions(out, doc);
+            return storeBytesResult(std::move(out));
+        }
+        auto out = makeHistoryHeader(true);
+        appendBytes(out, packed);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 16u: { // ReplayHistoryBatch
+        u8 inv = 0u;
+        std::span<const u8> body;
+        if (!r.u8v(inv) || inv > 1u || !r.bytes(body, 64u * 1024u * 1024u) || r.pos != r.len) {
+            setLastError("ReplayHistoryBatch: malformed payload");
+            return 0u;
+        }
+        std::vector<u8> resolved;
+        std::string err;
+        if (!replayHistoryBatchFhb1(body, inv != 0u, resolved, err)) {
+            auto out = makeHistoryHeader(false, "HISTORY_CONFLICT", err);
+            appendPendingEvictions(out, doc);
+            return storeBytesResult(std::move(out));
+        }
+        auto out = makeHistoryHeader(true);
+        appendBytes(out, resolved);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 17u: { // BeginAtomic
+        u32 calls = 0u;
+        u64 extraReserve = 0u;
+        if (!r.u32v(calls) || !r.u64v(extraReserve) || r.pos != r.len) {
+            setLastError("BeginAtomic: malformed payload");
+            return 0u;
+        }
+        const u64 limit = doc.scene.historyBudgetConfig().totalLimitBytes;
+        const bool room = (limit == UINT64_MAX) || (extraReserve <= limit && doc.scene.historyBytes() <= limit - extraReserve);
+        const bool ok = (calls > 0u) && room && doc.scene.beginAtomicBatch(calls, limit);
+        auto out = makeHistoryHeader(true);
+        out.push_back(ok ? 1u : 0u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 18u: { // CommitAtomic
+        u64 scratch = 0u;
+        if (r.pos < r.len && (!r.u64v(scratch) || r.pos != r.len)) {
+            setLastError("CommitAtomic: malformed payload");
+            return 0u;
+        }
+        const u64 pendCount = doc.scene.historyPendingCount();
+        const u64 limit = doc.scene.historyBudgetConfig().totalLimitBytes;
+        const bool room = (limit == UINT64_MAX) || (scratch <= limit && doc.scene.historyBytes() <= limit - scratch);
+        const bool ok = room && doc.scene.commitAtomicBatch();
+        auto out = makeHistoryHeader(true);
+        out.push_back(ok ? 1u : 0u);
+        appendU64(out, pendCount);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 19u: { // BeginAtomicRollback
+        if (r.pos != r.len) { setLastError("BeginAtomicRollback: unexpected payload"); return 0u; }
+        const auto tr = doc.scene.beginAtomicRollback();
+        auto out = makeHistoryHeader(true);
+        appendTransferStep(out, tr);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 20u: { // CancelAtomic
+        if (r.pos != r.len) { setLastError("CancelAtomic: unexpected payload"); return 0u; }
+        const bool ok = doc.scene.cancelAtomicBatch();
+        auto out = makeHistoryHeader(true);
+        out.push_back(ok ? 1u : 0u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 21u: { // MarkAtomicFailed
+        if (r.pos != r.len) { setLastError("MarkAtomicFailed: unexpected payload"); return 0u; }
+        doc.scene.markAtomicBatchFailed();
+        auto out = makeHistoryHeader(true);
+        out.push_back(1u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 22u: { // PeekBranchLeases
+        u8 branchKind = 1u; // 1=undo, 0=redo, 2=pending
+        if (!r.u8v(branchKind) || branchKind > 2u || r.pos != r.len) {
+            setLastError("PeekBranchLeases: malformed payload");
+            return 0u;
+        }
+        const auto& vec = (branchKind == 2u) ? doc.scene.historyPending()
+                                             : doc.scene.historyBranch(branchKind == 1u);
+        struct Row { u64 leaseId; u32 kind; u64 approx; u64 ui; u64 seq; };
+        std::vector<Row> rows;
+        for (const auto& e : vec) {
+            for (const auto& opv : e.ops) {
+                if (const auto* hl = std::get_if<HistoryHostLeaseOp>(&opv)) {
+                    rows.push_back({hl->leaseId, static_cast<u32>(hl->kind), hl->approxBytes, hl->uiBytes, e.seq});
+                }
+            }
+        }
+        auto out = makeHistoryHeader(true);
+        appendU32(out, static_cast<u32>(rows.size()));
+        for (const auto& row : rows) {
+            appendU64(out, row.leaseId);
+            appendU32(out, row.kind);
+            appendU64(out, row.approx);
+            appendU64(out, row.ui);
+            appendU64(out, row.seq);
+        }
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    default:
+        setLastError("frame_wasm_doc_session_history_v1: unsupported op");
+        return 0u;
+    }
+}
+
+// Unified zero-JSON BatchSession ABI for WasmDocumentSession.
+// Response packet begins with "FBS1" + ok + errCode + errMsg and ends with pending evictions.
+FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
+    uint32_t handle, uint32_t op, uint32_t ptr, uint32_t len) {
+    setLastError({});
+    auto it = gDocSessions.find(handle);
+    if (it == gDocSessions.end()) {
+        setLastError("frame_wasm_doc_session_batch_v1: invalid session handle");
+        return 0u;
+    }
+    const auto* raw = reinterpret_cast<const u8*>(static_cast<uintptr_t>(ptr));
+    if (len > 0u && (!raw || !readableRange(raw, len, 1u))) {
+        setLastError("frame_wasm_doc_session_batch_v1: unreadable payload");
+        return 0u;
+    }
+    auto& doc = *it->second;
+    HostByteReader r{raw, len, 0u};
+
+    switch (op) {
+    case 0u: { // Begin
+        u8 stopOnError = 1u, atomic = 0u, hostSteps = 1u;
+        std::span<const u8> cmdsFv;
+        if (!r.u8v(stopOnError) || !r.u8v(atomic) || !r.u8v(hostSteps) ||
+            !r.bytes(cmdsFv, 32u * 1024u * 1024u) || r.pos != r.len) {
+            setLastError("BatchBegin: malformed payload");
+            return 0u;
+        }
+        hash::FrameValue cmds{};
+        if (!cmdsFv.empty()) {
+            if (!hash::decodeFrameValue(cmdsFv, cmds)) {
+                setLastError("BatchBegin: corrupt FrameValue commands");
+                return 0u;
+            }
+            normalizeJsNumericArgs(cmds);
+        }
+        const auto res = doc.batchSession.begin(
+            std::move(cmds), stopOnError != 0u, atomic != 0u, doc.bus, doc.scene, false, hostSteps != 0u);
+        auto out = makeBatchHeader(true);
+        appendBatchStepResult(out, res);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 1u: { // StepHostReply
+        u8 replyOk = 0u, errComp = 0u, hasErrRec = 0u;
+        std::span<const u8> resFv, errRecFv;
+        std::string errCode, errMsg;
+        if (!r.u8v(replyOk) || !r.bytes(resFv, 32u * 1024u * 1024u) ||
+            !r.str(errCode, 256u) || !r.str(errMsg, 1024u * 1024u) ||
+            !r.u8v(errComp) || !r.u8v(hasErrRec) ||
+            !r.bytes(errRecFv, 32u * 1024u * 1024u) || r.pos != r.len) {
+            setLastError("BatchStepHostReply: malformed payload");
+            return 0u;
+        }
+        editor::ai_detail::BatchHostReply rep{};
+        rep.ok             = (replyOk != 0u);
+        rep.errorCode      = std::move(errCode);
+        rep.errorMessage   = std::move(errMsg);
+        rep.errorCompleted = (errComp != 0u);
+        rep.hasErrorReceipt = (hasErrRec != 0u);
+        if (!resFv.empty()) {
+            if (!hash::decodeFrameValue(resFv, rep.result)) {
+                setLastError("BatchStepHostReply: corrupt result FrameValue");
+                return 0u;
+            }
+            normalizeJsNumericArgs(rep.result);
+        }
+        if (rep.hasErrorReceipt && !errRecFv.empty()) {
+            if (!hash::decodeFrameValue(errRecFv, rep.errorReceipt)) {
+                setLastError("BatchStepHostReply: corrupt error receipt FrameValue");
+                return 0u;
+            }
+            normalizeJsNumericArgs(rep.errorReceipt);
+        }
+        const auto res = doc.batchSession.stepHostReply(rep);
+        auto out = makeBatchHeader(true);
+        appendBatchStepResult(out, res);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 2u: { // StepRollback
+        u8 hostOk = 1u;
+        std::string hostErr;
+        if (!r.u8v(hostOk) || !r.str(hostErr, 65536u) || r.pos != r.len) {
+            setLastError("BatchStepRollback: malformed payload");
+            return 0u;
+        }
+        const auto res = doc.batchSession.stepRollback(hostOk != 0u, std::move(hostErr));
+        auto out = makeBatchHeader(true);
+        appendBatchStepResult(out, res);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 3u: { // Abort
+        if (r.pos != r.len) { setLastError("BatchAbort: unexpected payload"); return 0u; }
+        doc.batchSession.abort();
+        auto out = makeBatchHeader(true);
+        out.push_back(1u);
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    case 4u: { // CheckPreflight (stateless validation on a scratch BatchSession without opening a live ticket)
+        u8 atomic = 0u;
+        std::span<const u8> cmdsFv;
+        if (!r.u8v(atomic) || !r.bytes(cmdsFv, 32u * 1024u * 1024u) || r.pos != r.len) {
+            setLastError("BatchCheckPreflight: malformed payload");
+            return 0u;
+        }
+        hash::FrameValue cmds{};
+        if (!cmdsFv.empty()) {
+            if (!hash::decodeFrameValue(cmdsFv, cmds)) {
+                setLastError("BatchCheckPreflight: corrupt FrameValue commands");
+                return 0u;
+            }
+            normalizeJsNumericArgs(cmds);
+        }
+        // Run preflight via a temporary BatchSession on a lightweight scratch bus/scene
+        // so live session tickets and history remain untouched.
+        SceneStore scratchScene;
+        editor::CommandBus scratchBus;
+        editor::ai_detail::BatchSession scratchBatch;
+        const auto res = scratchBatch.begin(std::move(cmds), true, atomic != 0u, scratchBus, scratchScene, false, true);
+        const bool ok = (res.kind != editor::ai_detail::BatchStepResult::Kind::Rejected);
+        scratchBatch.abort();
+        auto out = makeBatchHeader(true);
+        out.push_back(ok ? 1u : 0u);
+        appendStr(out, ok ? std::string_view{} : std::string_view(res.errorMessage));
+        appendPendingEvictions(out, doc);
+        return storeBytesResult(std::move(out));
+    }
+    default:
+        setLastError("frame_wasm_doc_session_batch_v1: unsupported op");
         return 0u;
     }
 }

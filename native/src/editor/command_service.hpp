@@ -285,6 +285,7 @@ struct CommandService {
     Decision step(uint32_t ticket, bool success);
     bool close(uint32_t ticket);
     bool owns(uint32_t ticket) const { return ticket && ticket == owner_; }
+    uint32_t activeTicket() const { return owner_; }
     // A failed journal commit still requires a rollback. Only acknowledge
     // rollback once the host has restored the document and previous Redo.
     Decision commitFailed(uint32_t ticket);

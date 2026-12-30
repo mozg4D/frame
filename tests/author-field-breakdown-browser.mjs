@@ -54,13 +54,13 @@ function fieldHooks(start) {
     window.addEventListener('frame-ai-call', event);
     undo.push(() => window.removeEventListener('frame-ai-call', event));
     for (const key of [
-      'commit', 'snapshot', 'checkpoint', 'framePruneRemovedMaterials', 'frameTrimUIUndo',
+      'commit', 'snapshot', 'checkpoint', 'framePruneRemovedMaterials', 'frameTrimHistory',
       'render', 'frameReadHierarchy', 'renderTree', 'visibleRows', 'frameBrowserRowHTML',
       'renderAttributes', 'frameSyncMaterialUV', 'syncHUD', 'refreshTabActions',
       'frameRefreshAnimationUI', 'frameSyncEngineVisibility', 'frameComputeEffectiveVisibility',
       'frameAuthoring', 'frameSyncMaterials', 'frameProgramNotifyChange', 'structuredClone'
     ]) wrap(window, key);
-    for (const key of ['syncObjects', 'restorePolygonVersions', 'uiFrames', 'noteUIUndo',
+    for (const key of ['syncObjects', 'restorePolygonVersions', 'uiFrames', 'releaseHostLeases',
       'syncMaterials', 'requestLibrary', 'draw']) wrap(window.frameEngine, key, 'engine.');
     const wasm = window.frameWasm;
     window.frameWasm = Object.create(wasm);
