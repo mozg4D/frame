@@ -292,27 +292,31 @@ def public_rows(scan, sources, registry):
         'U5', 'shared')
     add('stock.audit', 'portable stock audit',
         locate(sources, 'editor/ungroup.cpp', 'u32 projectStock(', 'projectBrowser(nodes, sheets)') +
-        locate(sources, 'geometry/stock_audit.cpp', 'StockSheetReport auditStockSheet(', 'shapeToShapeDistance(') +
-        locate(sources, 'editor/frame_ai_views.cpp', 'projectStock(tree, stock, sheets, roots, discover)', 'stock_audit::auditStockSheet(sinp)') +
+        locate(sources, 'geometry/stock_audit.cpp', 'StockSheetReport auditStockSheet(', 'shapeToShapeDistance(',
+               'StockAuditBatchReport auditStockBatch(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'projectStock(tree, stock, sheets, roots, discover)',
+               'stock_audit::auditStockBatch(sheetInputs,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_stock_layout_v1(', 'editor::projectStock(') +
-        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_stock_audit(', 'stock_audit::auditStockSheet(inp)') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_stock_audit(', 'stock_audit::auditStockSheet(inp)',
+               'frame_wasm_stock_audit_batch_v1(', 'stock_audit::auditStockBatch(') +
         locate(sources, WEB, 'FrameWasmCore.stockLayout(nodes,roots,frameLookupNode)', 'ex.frame_wasm_stock_layout_v1(',
-               'FrameWasmCore.stockAudit({', 'ex.frame_wasm_stock_audit('),
-        'Expand stock groups, follow consumer chains, deduplicate generators and audit sheet clearance.', 'U4', 'shared')
-    add('stock.audit', 'host stock inputs and report assembly',
-        locate(sources, 'editor/frame_ai_views.cpp', 'auto resolveCageMm =', 'sumSheetArea += rep.sheetAreaMm2') +
-        locate(sources, WEB, 'const roots=a.sheets===undefined?', 'sumSheetArea += rep.sheetAreaMm2'),
-        'Hosts bind document IDs, supply control nets and aggregate per-sheet results.', 'U4')
+               'FrameWasmCore.stockAuditBatch(sheetInputs,', 'ex.frame_wasm_stock_audit_batch_v1('),
+        'Expand stock groups, follow consumer chains, deduplicate generators, validate allowances and audit multi-sheet layouts.', 'U4', 'shared')
+    add('stock.audit', 'host stock cage extraction',
+        locate(sources, 'editor/frame_ai_views.cpp', 'auto resolveCageMm =', 'auto batch = stock_audit::auditStockBatch(sheetInputs,') +
+        locate(sources, WEB, 'const roots=a.sheets===undefined?', 'const batch = FrameWasmCore.stockAuditBatch(sheetInputs,'),
+        'Hosts bind document IDs and supply control nets in world mm.', 'U4')
     add('measure.gap', 'portable mesh clearance',
         locate(sources, 'geometry/clearance_kernel.cpp', 'bool groupParts(', 'bool normalizeDirection(',
                'Mat4d projectionFrame(', 'bool selectProjectionCopies(', 'void ProjectionInterval::project(', 'ProjectedGap measureProjection(',
                'ClearanceMesh buildClearanceMesh(', 'ClosestPointsResult computeClosestPoints(',
-               'SweptClearanceResult computeSweptClearance(') +
-        locate(sources, 'editor/frame_ai_views.cpp', 'clearance::groupParts(rows)', 'clearance::normalizeDirection(',
-               'clearance::projectionFrame(', 'clearance::selectProjectionCopies(copies)',
+               'SweptClearanceResult computeSweptClearance(', 'QueryPlanStatus planClearanceQuery(', 'void projectControlBox(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'clearance::groupParts(rows)', 'clearance::planClearanceQuery(',
+               'PartRow::ReducedLod', 'clearance::projectControlBox(', 'clearance::selectProjectionCopies(copies)',
                'out.project(placed.vertices, axisDir)', 'clearance::measureProjection(',
                'clearance::buildClearanceMesh(', 'clearance::computeClosestPoints(', 'clearance::computeSweptClearance(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_clearance_parts_v1(', 'clearance::groupParts(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_clearance_parts_v1(', 'clearance::groupParts(',
+               'frame_wasm_clearance_plan_v1(', 'planClearanceQuery(in, plan, &err)') +
         locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_clearance_projection_v1(',
                'frame::clearance::normalizeDirection(', 'frame::clearance::projectionFrame(',
                'frame_wasm_clearance_copies_v1(', 'frame::clearance::selectProjectionCopies(',
@@ -320,11 +324,12 @@ def public_rows(scan, sources, registry):
                'frame_wasm_clearance_closest(', 'frame_wasm_clearance_swept(', 'frame::clearance::buildClearanceMesh(',
                'frame::clearance::computeClosestPoints(', 'frame::clearance::computeSweptClearance(') +
         locate(sources, WEB, 'measureClearance.parts(poseObjects()', 'ex.frame_wasm_clearance_parts_v1(',
-               'measureClearance.project(a.direction)', 'ex.frame_wasm_clearance_projection_v1(',
+               'FrameWasmCore.clearancePlan({', 'ex.frame_wasm_clearance_plan_v1,',
+               'measureClearance.project(intervals)', 'ex.frame_wasm_clearance_projection_v1(',
                'measureClearance.copies(list,', 'ex.frame_wasm_clearance_copies_v1(',
-               'const [c, sw, projection] = measureClearance(', 'ex.frame_wasm_clearance_closest(',
+               '[c, sw, projection] = measureClearance(', 'ex.frame_wasm_clearance_closest(',
                'ex.frame_wasm_clearance_swept('),
-        'Group part roots, retain extreme occurrences, project signed intervals and evaluate nearest and swept contact with pair exclusions.', 'U4', 'shared')
+        'Validate query modes and allowances, group part roots with full-LOD flags, retain extreme occurrences, project signed intervals and control boxes, and evaluate nearest and swept contact.', 'U4', 'shared')
     add('measure.gap', 'host surface collection',
         locate(sources, 'editor/frame_ai_views.cpp', 'scene.visitSubtree(rootId,', 'scene.ensureFullPatchMeshes(',
                'sd->cage.controlBounds(&display)') +
@@ -814,17 +819,17 @@ def public_rows(scan, sources, registry):
         locate(sources, spline, 'ids.insert(ids.begin() + plan.position, fIdx)'),
         'Bind one span and its incident references to host storage. Apply the shared plan inside the existing edit transaction.', 'U4')
     add('Spline copy', 'portable spline copy plan',
-        locate(sources, spline, 'bool planSplineCopies(') +
-        locate(sources, edit, 'static u32 appendSplineCopies(', 'if (!planSplineCopies(plan))',
-               'return appendSplineCopies(cage, sel, nullptr)', 'if (!appendSplineCopies(cage, sel, &offsetLocal))') +
-        locate(sources, wire, 'frame_wasm_spline_copy_plan(', 'frame::spline_authoring::planSplineCopies(') +
-        locate(sources, WEB, 'function copySplineEdges(', 'globalThis.frameWasm.splineCopyPlan(rows)',
-               'ex.frame_wasm_spline_copy_plan('),
-        'Plan ordered copies and their orientation from selected endpoint pairs for Copy and Shift extrude.', 'U4', 'shared')
+        locate(sources, spline, 'bool planSplineCopies(', 'u32 applySplineCopyOrExtrude(') +
+        locate(sources, edit, 'spline_authoring::applySplineCopyOrExtrude(') +
+        locate(sources, wire, 'frame_wasm_spline_copy_plan(', 'frame::spline_authoring::planSplineCopies(',
+               'frame_wasm_spline_extrude_v1(', 'frame::editor::spline_ops::applySplineCopyOrExtrude(') +
+        locate(sources, WEB, 'globalThis.frameWasm.splineExtrude(base,',
+               'ex.frame_wasm_spline_copy_plan(', 'ex.frame_wasm_spline_extrude_v1('),
+        'Plan ordered copies and execute copy/extrude topology mutations including rail creation and interior cleanup in one C++23 kernel.', 'U4', 'shared')
     add('Spline copy', 'host spline identity allocation and history',
-        locate(sources, WEB, 'const {map, created, edgeCopies} = copySplineEdges(') +
+        locate(sources, WEB, 'const res = globalThis.frameWasm.splineExtrude(base,') +
         locate(sources, edit, 'u32 duplicateSplineSelection(', 'std::vector<u32> extrudeSplineSegments('),
-        'Allocate vertex and edge identities, attach the plan to a cage and commit through the host journal.', 'U4')
+        'Attach the mutated cage to host state and commit through the host journal.', 'U4')
     for op, native_call, web_call, residual in (
             ('animation.seek', 'scene.animation().evaluateIntoScene(scene, f);',
              'function frameEvaluateAnimation(', 'host timeline mutation and evaluation order'),
@@ -881,17 +886,73 @@ def public_rows(scan, sources, registry):
         'WebGPU reads depth. Windows tests evaluated geometry. Keep selection and history host-specific.', 'U4')
     add('spline.tangents', 'portable tangent edits',
         locate(sources, spline, 'bool editTangents(', 'bool TangentStar::add(', 'bool TangentStar::finish(') +
+        locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineTangents(', 'TangentMenuState classifyTangentMenu(') +
         locate(sources, edit, 'return spline_authoring::editTangents(cage, vertices, mode, 0.001)') +
-        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_edit::setVertexHandles(next.cage, verts, mode)') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::planSplineTangents(',
+               'spline_edit::setVertexHandles(next.cage, tplan.vertices, mode)') +
         locate(sources, APP, 'spline_edit::setVertexHandles(next.cage, verts, mode)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineTangents(',
+               'classifyTangentMenu(') +
         locate(sources, wire, 'frame_wasm_spline_tangent_ends(', 'frame::spline_authoring::editTangentsById(') +
-        locate(sources, WEB, 'FrameSpline.command(a.action, a.vertices)', 'function editSplineTangents(',
-               'ex.frame_wasm_spline_tangent_ends(', 'ex.frame_wasm_spline_set_soft('),
-        'Apply Hard, Equal or Soft to selected stars in cage units. Respect hidden free ends.', 'U4', 'shared')
+        locate(sources, WEB, 'FrameSpline.command(a.action, tplan.vertices, n)', 'function editSplineTangents(',
+               'ex.frame_wasm_spline_tangent_ends(', 'ex.frame_wasm_spline_set_soft(', 'ex.frame_wasm_spline_edit_plan_v1,'),
+        'Validate soft|hard|equal actions, classify tangent menu stars and apply edits in cage units without clobbering selection.', 'U4', 'shared')
     add('spline.tangents', 'host tangent selection and publication',
         locate(sources, WEB, 'function tangentVertices()', 'function menuItems(vertices = tangentVertices())') +
         locate(sources, 'editor/frame_ai_editing.cpp', 'using Mode = spline_edit::TangentMode;'),
         'Reconcile selection resolution, live preview and inverse payload installation.', 'U4')
+    add('geometry.bevel', 'portable spline bevel planning',
+        locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineBevel(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::planSplineBevel(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineBevel(') +
+        locate(sources, WEB, 'globalThis.frameWasm.splineEditPlan(data,', 'ex.frame_wasm_spline_edit_plan_v1,'),
+        'Validate bevel size, Morph locks, vertex/edge mutual exclusion and curve-vs-edge mode selection.', 'U4', 'shared')
+    add('spline.outline', 'portable spline outline planning and inner rings',
+        locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineOutline(') +
+        locate(sources, 'geometry/spline_outline_cage.cpp', 'void connectOutlineInnerRings(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::planSplineOutline(', 'opts.inner = oplan.inner;') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineOutline(') +
+        locate(sources, wire, 'opts.inner = (flags & 8u) != 0u;') +
+        locate(sources, WEB, 'globalThis.frameWasm.splineEditPlan(data,', 'ex.frame_wasm_spline_edit_plan_v1,'),
+        'Validate outline distance, Morph lock and segment selection, and connect inner quad rings in one C++23 kernel.', 'U4', 'shared')
+    add('spline.border', 'portable spline border planning',
+        locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineBorder(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::planSplineBorder(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineBorder(') +
+        locate(sources, WEB, 'ex.frame_wasm_spline_edit_plan_v1,'),
+        'Validate Morph lock, segment membership and source-cell invalidation for border constraints.', 'U4', 'shared')
+    add('spline.delete', 'portable spline delete planning',
+        locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineDelete(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::planSplineDelete(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineDelete(') +
+        locate(sources, WEB, 'wasm.splineEditPlan(base,{', 'ex.frame_wasm_spline_edit_plan_v1,'),
+        'Validate Morph lock, resolve vertex/segment/cell/handle deletions and detect empty-owner removal with Target freeze.', 'U4', 'shared')
+    add('spline.lineCut', 'portable spline line-cut planning',
+        locate(sources, 'editor/spline_ops_edit.cpp', 'Status planSplineLineCut(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_ops::planSplineLineCut(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_spline_edit_plan_v1(', 'planSplineLineCut(') +
+        locate(sources, WEB, 'FrameWasmCore.splineEditPlan(data, {', 'ex.frame_wasm_spline_edit_plan_v1,'),
+        'Validate Morph lock, segment/cell cut filters, depth testing and post-cut selection mode.', 'U4', 'shared')
+    add('Spline surfaces', 'portable patch material remap ranges',
+        locate(sources, 'editor/spline_ops_edit.cpp', 'std::vector<MaterialRangeRow> planMaterialRemapRanges(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_patch_remap_v1(', 'planMaterialRemapRanges(') +
+        locate(sources, WEB, 'FrameWasmCore.patchMaterialRemap(from,to,origins)', 'ex.frame_wasm_patch_remap_v1,'),
+        'Map source-to-target Spline Patch cell ranges and origin assignments across topology edits.', 'U4', 'shared')
+    add('mesh.edit', 'portable mesh edit planning and mask remap',
+        locate(sources, 'editor/mesh_ops_edit.cpp', 'Status planMeshEdit(', 'void remapFaceBitsetMask(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'mesh_ops::planMeshEdit(') +
+        locate(sources, 'scene/scene_properties.cpp', 'editor::mesh_ops::remapFaceBitsetMask(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_mesh_edit_plan_v1(', 'planMeshEdit(',
+               'remapFaceBitsetMask(') +
+        locate(sources, WEB, 'FrameWasmCore.meshEditPlan({', 'FrameWasmCore.meshRemapMasks(',
+               'ex.frame_wasm_mesh_edit_plan_v1,'),
+        'Validate mesh.edit op arguments, mode/selection filters and remap face bitset material masks by sourceFaces.', 'U4', 'shared')
+    add('mesh.replace', 'portable mesh replace validation',
+        locate(sources, 'editor/mesh_ops_edit.cpp', 'Status validateMeshReplace(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'mesh_ops::validateMeshReplace(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_mesh_edit_plan_v1(', 'validateMeshReplace(') +
+        locate(sources, WEB, 'FrameWasmCore.meshValidateReplace({', 'ex.frame_wasm_mesh_edit_plan_v1,'),
+        'Enforce Morph lock, masked sourceFaces requirement, authored UV guard and index/vertex bounds before mesh replacement.', 'U4', 'shared')
     add('Spline handle drag', 'portable tangent transport',
         locate(sources, spline, 'TangentCarry::TangentCarry(', 'Vec3d TangentCarry::apply(') +
         locate(sources, edit, 'const spline_authoring::TangentCarry carry(') +

@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U4n'
+STAGE = 'U4o'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -244,7 +244,7 @@ def run(args):
                          'creaseCosine', 'curvePlot', 'curveBounds', 'meshClearance', 'radiance', 'animationSegment',
                          'splineResolver', 'splineClassification',
                          'splineSplit', 'splineCopy', 'splineCut', 'tangentEdit', 'tangentCarry', 'splineBoundary', 'selection',
-                         'inspection', 'position', 'affineInverse', 'transformEdit', 'propertyEdits', 'soloState', 'deletePlan', 'creationEdit', 'copyEdit', 'convertEdit', 'historyEdit', 'componentSelection', 'materialEdit', 'uvEdit', 'rescale', 'numericScrub', 'numericExpression', 'browserDrop', 'rowOrder',
+                         'inspection', 'position', 'affineInverse', 'transformEdit', 'propertyEdits', 'soloState', 'deletePlan', 'creationEdit', 'copyEdit', 'convertEdit', 'historyEdit', 'componentSelection', 'materialEdit', 'uvEdit', 'replicaEval', 'splineOps', 'meshOps', 'rescale', 'numericScrub', 'numericExpression', 'browserDrop', 'rowOrder',
                          'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract', 'authorLedger',
                          'transactionJournal', 'historyCut', 'docSearch', 'docEdit', 'docRefs', 'docStatus', 'docAppend',
                          'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs', 'instanceLocal', 'instanceBinding'):

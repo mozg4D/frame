@@ -767,4 +767,55 @@ StockSheetReport auditStockSheet(const StockSheetInput& input) {
     return rep;
 }
 
+StockAuditBatchReport auditStockBatch(std::span<const StockSheetInput> sheets,
+                                      f64 cutterAllowanceMm,
+                                      f64 edgeAllowanceMm,
+                                      bool checkSheetEdge) {
+    StockAuditBatchReport out{};
+    if (!std::isfinite(cutterAllowanceMm) || cutterAllowanceMm < 0.0 ||
+        !std::isfinite(edgeAllowanceMm) || edgeAllowanceMm < 0.0) {
+        out.error = "cutterAllowance and edgeAllowance must be finite and nonnegative";
+        return out;
+    }
+    out.cutterAllowanceMm = cutterAllowanceMm;
+    out.edgeAllowanceMm   = edgeAllowanceMm;
+    out.sheets.reserve(sheets.size());
+
+    for (const auto& sheet : sheets) {
+        StockSheetInput inp = sheet;
+        inp.cutterAllowanceMm = cutterAllowanceMm;
+        inp.edgeAllowanceMm   = edgeAllowanceMm;
+        inp.checkSheetEdge    = checkSheetEdge;
+        auto rep = auditStockSheet(inp);
+        if (!rep.ok) continue;
+
+        const u32 sheetIdx = static_cast<u32>(out.sheets.size());
+        out.summary.sheetAreaMm2     += rep.sheetAreaMm2;
+        out.summary.installedAreaMm2 += rep.installedAreaMm2;
+        out.summary.spareAreaMm2     += rep.spareAreaMm2;
+        out.summary.installedCount   += rep.installedCount;
+        out.summary.spareCount       += rep.spareCount;
+        out.summary.violationCount   += static_cast<u32>(rep.clearanceViolations.size());
+
+        for (u32 ci = 0; ci < static_cast<u32>(rep.contours.size()); ++ci) {
+            if (rep.contours[ci].spare) out.spares.push_back({sheetIdx, ci});
+        }
+        for (u32 vi = 0; vi < static_cast<u32>(rep.clearanceViolations.size()); ++vi) {
+            out.clearanceViolations.push_back({sheetIdx, vi});
+        }
+        out.sheets.push_back(std::move(rep));
+    }
+
+    out.summary.sheetCount       = static_cast<u32>(out.sheets.size());
+    out.summary.totalUsedAreaMm2 = out.summary.installedAreaMm2 + out.summary.spareAreaMm2;
+    out.summary.wasteAreaMm2     = std::max(0.0, out.summary.sheetAreaMm2 - out.summary.totalUsedAreaMm2);
+    if (out.summary.sheetAreaMm2 > 0.0) {
+        out.summary.installedYieldPct = (out.summary.installedAreaMm2 / out.summary.sheetAreaMm2) * 100.0;
+        out.summary.spareYieldPct     = (out.summary.spareAreaMm2 / out.summary.sheetAreaMm2) * 100.0;
+        out.summary.totalYieldPct     = (out.summary.totalUsedAreaMm2 / out.summary.sheetAreaMm2) * 100.0;
+    }
+    out.ok = true;
+    return out;
+}
+
 } // namespace frame::stock_audit

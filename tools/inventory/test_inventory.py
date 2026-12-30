@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -134,12 +134,12 @@ class InventoryTests(unittest.TestCase):
               'spline_edit::subdivideSegmentAt', 'spline_authoring::splitSegment',
               'cage_resolver::resolveCage', 'cage_resolver::resolveCageCells',
               'surface_builder::classifyQuad', 'surface_builder::classifySurfaceCell',
-              'spline_authoring::planSplineCopies', 'spline_edit::appendSplineCopies',
+              'spline_authoring::planSplineCopies', 'spline_authoring::applySplineCopyOrExtrude',
               'spline_line_cut::execute', 'editor::cutSplineInView', 'validSplineBoundaries', 'decodeSplineBlob')}
         objects = {'spline_authoring.cpp', 'spline_edit.cpp', 'spline_patch.cpp', 'spline_line_cut.cpp',
                    'cage_resolver.cpp', 'spline_generators.cpp', 'surface_builder.cpp'}
         abi = {'frame_wasm_spline_' + name for name in
-               ('tangent_ends', 'set_soft', 'carry_handles', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'split_edit', 'line_cut', 'copy_plan')}
+               ('tangent_ends', 'set_soft', 'carry_handles', 'boundaries', 'delete_elements', 'set_sequence', 'split', 'split_edit', 'line_cut', 'copy_plan', 'extrude_v1')}
         abi.update({'frame_wasm_spline_classify_cell', 'frame_wasm_spline_surface_kinds', 'frame_wasm_cage_resolve',
                     'frame_wasm_cage_translated_rings', 'frame_wasm_cage_ring_candidate'})
         reader = 'frame::(anonymous namespace)::readBoundaries'
@@ -173,7 +173,7 @@ class InventoryTests(unittest.TestCase):
         for key in ('splineClassification', 'splineResolver'):
             with self.assertRaisesRegex(ValueError, key):
                 require_spline_links(pc - {rows[key]['implementation']}, web, objects, abi, abi, abi)
-        for symbol in ['frame::spline_authoring::planSplineCopies', 'frame::spline_edit::appendSplineCopies']:
+        for symbol in ['frame::spline_authoring::planSplineCopies', 'frame::spline_authoring::applySplineCopyOrExtrude']:
             with self.assertRaisesRegex(ValueError, 'splineCopy'):
                 require_spline_links(pc - {symbol}, web, objects, abi, abi, abi)
         self.assertFalse(rows['splineSplit']['desktopStandalone'])
@@ -528,7 +528,7 @@ class InventoryTests(unittest.TestCase):
     def test_stock_links(self):
         pc = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet'}
         web = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance'}
-        abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit'}
+        abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit', 'frame_wasm_stock_audit_batch_v1'}
         args = [pc, web, {'ungroup.cpp', 'stock_audit.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
         self.assertEqual(set(require_stock_links(*args)['wasmExports']), abi)
         for i, required in enumerate(args):
@@ -541,7 +541,7 @@ class InventoryTests(unittest.TestCase):
                   ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
         pc = shared | {'frame::clearance::groupParts', 'frame::clearance::normalizeDirection'}
         abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_projection_v1', 'frame_wasm_clearance_copies_v1',
-               'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept'}
+               'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept', 'frame_wasm_clearance_plan_v1'}
         web = shared | {'frame::clearance::ProjectionInterval::project'}
         args = [pc, web, {'clearance_kernel.cpp', 'frame_ai_views.cpp'}, abi, abi, abi]
         self.assertEqual(set(require_clearance_links(*args)['wasmExports']), abi)
@@ -1092,6 +1092,48 @@ class InventoryTests(unittest.TestCase):
                 require_replica_eval_links(pc - {missing}, web, objs, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):
             require_replica_eval_links(pc, web, objs - {'replica_graph.cpp'}, set(abis), abis, set(abis))
+
+    def test_u4o_modeling_and_audit_link_proof(self):
+        sp_pc = {'frame::editor::spline_ops::planSplineBevel',
+                 'frame::editor::spline_ops::planSplineOutline',
+                 'frame::editor::spline_ops::planSplineDelete',
+                 'frame::editor::spline_ops::planSplineLineCut',
+                 'frame::editor::spline_ops::planSplineBorder',
+                 'frame::editor::spline_ops::planSplineTangents',
+                 'frame::spline_outline_cage::applySplineOutline',
+                 'frame::spline_authoring::applySplineCopyOrExtrude'}
+        sp_web = {'frame::editor::spline_ops::planMaterialRemapRanges',
+                  'frame::spline_outline_cage::prepareSplineOutlinePlanar'}
+        sp_objs = {'spline_ops_edit.cpp', 'spline_outline_cage.cpp', 'spline_authoring.cpp', 'frame_ai_editing.cpp'}
+        sp_abis = ['frame_wasm_spline_edit_plan_v1',
+                   'frame_wasm_spline_extrude_v1',
+                   'frame_wasm_patch_remap_v1']
+        sproof = require_spline_ops_links(sp_pc, sp_web, sp_objs, set(sp_abis), sp_abis, set(sp_abis))
+        self.assertEqual(sproof['wasmExports'], sp_abis)
+        self.assertTrue(sproof['wasmRemapStandalone'])
+        for missing in sp_abis:
+            with self.assertRaises(ValueError):
+                require_spline_ops_links(sp_pc, sp_web, sp_objs, set(sp_abis), sp_abis, set(sp_abis) - {missing})
+        for missing in sp_pc:
+            with self.assertRaises(ValueError):
+                require_spline_ops_links(sp_pc - {missing}, sp_web, sp_objs, set(sp_abis), sp_abis, set(sp_abis))
+        with self.assertRaises(ValueError):
+            require_spline_ops_links(sp_pc, sp_web, sp_objs - {'spline_ops_edit.cpp'}, set(sp_abis), sp_abis, set(sp_abis))
+
+        mo_pc = {'frame::editor::mesh_ops::planMeshEdit',
+                 'frame::editor::mesh_ops::parseEdgeKey'}
+        mo_web = {'frame::editor::mesh_ops::parseEdgeKey'}
+        mo_objs = {'mesh_ops_edit.cpp', 'frame_ai_editing.cpp', 'scene_properties.cpp'}
+        mo_abis = ['frame_wasm_mesh_edit_plan_v1']
+        mproof = require_mesh_ops_links(mo_pc, mo_web, mo_objs, set(mo_abis), mo_abis, set(mo_abis))
+        self.assertEqual(mproof['wasmExports'], mo_abis)
+        for missing in mo_pc:
+            with self.assertRaises(ValueError):
+                require_mesh_ops_links(mo_pc - {missing}, mo_web, mo_objs, set(mo_abis), mo_abis, set(mo_abis))
+        with self.assertRaises(ValueError):
+            require_mesh_ops_links(mo_pc, set(), mo_objs, set(mo_abis), mo_abis, set(mo_abis))
+        with self.assertRaises(ValueError):
+            require_mesh_ops_links(mo_pc, mo_web, mo_objs - {'mesh_ops_edit.cpp'}, set(mo_abis), mo_abis, set(mo_abis))
 
 
 if __name__ == '__main__':

@@ -1504,7 +1504,7 @@ int main(int argc, char** argv) {
             }
             if (sel.isValid() && scene.isAlive(sel)) {
                 const auto* sd = scene.splineData(sel);
-                if (sd && !sd->cage.sourceCells.empty()) {
+                if (sd && !sd->cage.segments.empty()) {
                     SplineNodeData next = *sd;
                     // Estimate average outward normal of selected cells
                     Vec3d avgN{0.0, 1.0, 0.0};

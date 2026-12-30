@@ -628,7 +628,7 @@ bool groupParts(std::span<PartRow> rows) {
     std::vector<u32> pending(rows.size()), order;
     order.reserve(rows.size());
     for (auto& row : rows) {
-        row.flags &= PartRow::Visible;
+        row.flags &= (PartRow::Visible | PartRow::ReducedLod);
         if (row.roots[0] != kInvalidU32) row.flags |= PartRow::From;
         if (row.roots[1] != kInvalidU32) row.flags |= PartRow::To;
         if (row.parent == kInvalidU32) continue;
@@ -653,7 +653,117 @@ bool groupParts(std::span<PartRow> rows) {
         if ((child.flags ^ parent.flags) & PartRow::Visible) continue;
         for (u32 side : {0u, 1u}) child.roots[side] = std::min(child.roots[side], parent.roots[side]);
     }
+    for (auto& row : rows) {
+        if ((row.flags & PartRow::ReducedLod) && (row.flags & (PartRow::From | PartRow::To))) {
+            row.flags |= PartRow::NeedsFullLod;
+        }
+    }
     return true;
+}
+
+QueryPlanStatus planClearanceQuery(const ClearanceQueryOptions& in,
+                                   ClearanceQueryPlan& out,
+                                   std::string* outError) {
+    out = {};
+    if (in.sameSingleton) {
+        if (outError) *outError = "Choose two different parts";
+        return QueryPlanStatus::InvalidArgument;
+    }
+
+    QueryMode mode = in.mode;
+    if (mode == QueryMode::Unset) {
+        mode = in.hasDirection ? QueryMode::All : QueryMode::Closest;
+    }
+    const bool wantSweep = in.hasSweep || mode == QueryMode::Swept;
+    if (wantSweep && !in.hasSweep) {
+        if (outError) *outError = "sweep object with min and max is required for mode:\"swept\"";
+        return QueryPlanStatus::InvalidArgument;
+    }
+    if (in.hasSweep && (!std::isfinite(in.travelMin) || !std::isfinite(in.travelMax))) {
+        if (outError) *outError = "sweep.min and sweep.max must be finite numbers (mm)";
+        return QueryPlanStatus::InvalidArgument;
+    }
+    if ((mode == QueryMode::Projection || wantSweep) && !in.hasDirection) {
+        if (outError) *outError = "direction is required for projection or swept clearance";
+        return QueryPlanStatus::InvalidArgument;
+    }
+    if (!in.hasDirection && mode == QueryMode::All) {
+        mode = QueryMode::Closest;
+    }
+
+    Vec3d unit{1.0, 0.0, 0.0};
+    if (in.hasDirection) {
+        unit = in.direction;
+        if (!normalizeDirection(unit)) {
+            if (outError) *outError = "Direction must be nonzero and finite";
+            return QueryPlanStatus::InvalidArgument;
+        }
+    }
+
+    out.resolvedMode    = mode;
+    out.hasDirection    = in.hasDirection;
+    out.wantSweep       = wantSweep;
+    out.needSurfaces    = (mode != QueryMode::Projection) || wantSweep;
+    out.unitDirection   = unit;
+    out.projectionMat   = in.hasDirection ? projectionFrame(unit) : Mat4d::identity();
+    out.travelMin       = in.hasSweep ? in.travelMin : 0.0;
+    out.travelMax       = in.hasSweep ? in.travelMax : 0.0;
+    out.clearanceMargin = std::isfinite(in.clearanceMargin) ? std::max(0.0, in.clearanceMargin) : 0.0;
+    out.tolerance       = (std::isfinite(in.tolerance) && in.tolerance > 0.0) ? in.tolerance : 1e-4;
+
+    std::unordered_set<std::string> seenId;
+    for (const auto& s : in.excludedIds) {
+        if (!s.empty() && seenId.insert(s).second) out.excludedIds.push_back(s);
+    }
+    std::unordered_set<std::string> seenPair;
+    auto addPair = [&](const std::string& a, const std::string& b) {
+        if (a.empty() || b.empty()) return;
+        std::string key = (a <= b) ? (a + "|" + b) : (b + "|" + a);
+        if (seenPair.insert(key).second) out.excludedPairs.push_back(std::move(key));
+    };
+    for (const auto& [a, b] : in.excludedPairTuples) addPair(a, b);
+    for (const auto& raw : in.excludedPairRaw) {
+        const size_t bar = raw.find('|');
+        if (bar != std::string::npos && bar > 0u && bar + 1u < raw.size()) {
+            addPair(raw.substr(0u, bar), raw.substr(bar + 1u));
+        } else if (!raw.empty() && seenPair.insert(raw).second) {
+            out.excludedPairs.push_back(raw);
+        }
+    }
+    return QueryPlanStatus::Ok;
+}
+
+void projectControlBox(Vec3d unitDir,
+                       const Mat4d& worldMm,
+                       Vec3d localMin,
+                       Vec3d localMax,
+                       ProjectionInterval& inOut) {
+    if (!isFiniteVec3(unitDir) || !isFiniteVec3(localMin) || !isFiniteVec3(localMax)) return;
+    if (localMin.x > localMax.x || localMin.y > localMax.y || localMin.z > localMax.z) return;
+    // Exact 8-corner slab projection along unitDir in world millimetres.
+    const Vec3d origin = worldMm.transformPoint(localMin);
+    const Vec3d dx = {
+        worldMm.m[0] * (localMax.x - localMin.x),
+        worldMm.m[1] * (localMax.x - localMin.x),
+        worldMm.m[2] * (localMax.x - localMin.x)
+    };
+    const Vec3d dy = {
+        worldMm.m[4] * (localMax.y - localMin.y),
+        worldMm.m[5] * (localMax.y - localMin.y),
+        worldMm.m[6] * (localMax.y - localMin.y)
+    };
+    const Vec3d dz = {
+        worldMm.m[8]  * (localMax.z - localMin.z),
+        worldMm.m[9]  * (localMax.z - localMin.z),
+        worldMm.m[10] * (localMax.z - localMin.z)
+    };
+    for (int mask = 0; mask < 8; ++mask) {
+        Vec3d p = origin;
+        if (mask & 1) p = p + dx;
+        if (mask & 2) p = p + dy;
+        if (mask & 4) p = p + dz;
+        inOut.include(dot(p, unitDir));
+    }
 }
 
 bool normalizeDirection(Vec3d& d) {

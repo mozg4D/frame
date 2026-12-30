@@ -86,4 +86,45 @@ struct StockSheetReport {
 
 StockSheetReport auditStockSheet(const StockSheetInput& input);
 
+struct StockAuditSummary {
+    u32 sheetCount        = 0;
+    u32 installedCount    = 0;
+    u32 spareCount        = 0;
+    u32 violationCount    = 0;
+    f64 sheetAreaMm2      = 0.0;
+    f64 installedAreaMm2  = 0.0;
+    f64 spareAreaMm2      = 0.0;
+    f64 totalUsedAreaMm2  = 0.0;
+    f64 wasteAreaMm2      = 0.0;
+    f64 installedYieldPct = 0.0;
+    f64 spareYieldPct     = 0.0;
+    f64 totalYieldPct     = 0.0;
+};
+
+struct StockBatchSpare {
+    u32 sheetIndex   = 0;
+    u32 contourIndex = 0;
+};
+
+struct StockBatchViolation {
+    u32 sheetIndex     = 0;
+    u32 violationIndex = 0;
+};
+
+struct StockAuditBatchReport {
+    bool                             ok                = false;
+    std::string                      error;
+    f64                              cutterAllowanceMm = 0.0;
+    f64                              edgeAllowanceMm   = 0.0;
+    StockAuditSummary                summary{};
+    std::vector<StockSheetReport>    sheets;
+    std::vector<StockBatchSpare>     spares;
+    std::vector<StockBatchViolation> clearanceViolations;
+};
+
+StockAuditBatchReport auditStockBatch(std::span<const StockSheetInput> sheets,
+                                      f64 cutterAllowanceMm,
+                                      f64 edgeAllowanceMm,
+                                      bool checkSheetEdge);
+
 } // namespace frame::stock_audit

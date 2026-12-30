@@ -2963,6 +2963,102 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       files&&Array.isArray(files.mounts)&&Array.isArray(files.instances),files);
   });
 
+  add('modeling/u4o-spline-bevel-outline-tangents-delete','modeling',async()=>{
+    // 1. geometry.bevel: reject edges && vertices, structured {id, report, object}, Undo/Redo
+    const sq=await create('square','BevelSquare');
+    const sp=await call('scene.convert',{id:sq.hash});
+    const cage0=(await call('spline.inspect',{id:sp.hash})).data;
+    const vIds=Object.keys(cage0.vertices),sIds=Object.keys(cage0.segments);
+    await rejected('geometry.bevel',{id:sp.hash,size:5,vertices:[vIds[0]],edges:[sIds[0]]});
+    await rejected('geometry.bevel',{id:sp.hash,size:0,vertices:['__no_such_vertex__']});
+    const bev=await call('geometry.bevel',{id:sp.hash,size:5,round:true});
+    check('geometry.bevel returns canonical {id, report, object}',
+      bev&&bev.id===sp.hash&&bev.report&&bev.object&&bev.object.hash===sp.hash,bev);
+    const cageBev=(await call('spline.inspect',{id:sp.hash})).data;
+    check('geometry.bevel creates rounded corner vertices',Object.keys(cageBev.vertices).length>vIds.length,cageBev);
+    await history('undo');
+    check('geometry.bevel Undo restores original vertex count',
+      Object.keys((await call('spline.inspect',{id:sp.hash})).data.vertices).length===vIds.length);
+    await history('redo');
+    check('geometry.bevel Redo reapplies rounded corners',
+      Object.keys((await call('spline.inspect',{id:sp.hash})).data.vertices).length===Object.keys(cageBev.vertices).length);
+
+    // 2. spline.outline inner=true returns real report + generated + version=2 (no sourceCells)
+    const outCage0=(await call('spline.inspect',{id:sp.hash})).data;
+    const outSegs=Object.keys(outCage0.segments);
+    const outlined=await call('spline.outline',{id:sp.hash,distance:-5,segments:outSegs,inner:true});
+    check('spline.outline inner returns id, generated and real report',
+      outlined&&outlined.id===sp.hash&&outlined.generated?.segments?.length>0&&
+      outlined.generated?.vertices?.length>0&&outlined.generated?.components?.length>0&&
+      typeof outlined.report?.backend==='string'&&outlined.report.inputCurves>0&&outlined.report.outputCurves>0,outlined);
+    const outCage1=(await call('spline.inspect',{id:sp.hash})).data;
+    check('spline.outline inner clears sourceCells and sets version=2',
+      !outCage1.sourceCells&&outCage1.version===2,outCage1);
+
+    // 3. spline.tangents rejects legacy aliases and preserves unrelated object selection
+    const other=await create('group','UnrelatedSelection');
+    await call('scene.select',{ids:[other.hash],mode:'object'});
+    const tanV=Object.keys((await call('spline.inspect',{id:sp.hash})).data.vertices)[0];
+    await rejected('spline.tangents',{id:sp.hash,vertices:[],action:'soft'});
+    await rejected('spline.tangents',{id:sp.hash,vertices:[tanV],action:'smooth'});
+    await rejected('spline.tangents',{id:sp.hash,vertices:[tanV],action:'break'});
+    const tanRes=await call('spline.tangents',{id:sp.hash,vertices:[tanV],action:'hard'});
+    check('spline.tangents returns canonical {id, vertices}',
+      tanRes&&tanRes.id===sp.hash&&Array.isArray(tanRes.vertices)&&tanRes.vertices[0]===tanV,tanRes);
+    const selAfter=(await inspect()).selection;
+    check('spline.tangents does not clobber unrelated object selection',
+      selAfter?.objects?.length===1&&selAfter.objects[0]===other.hash,selAfter);
+
+    // 3b. spline.border toggle + idempotent no-op
+    const borderSegs=[Object.keys((await call('spline.inspect',{id:sp.hash})).data.segments)[0]];
+    await call('spline.border',{id:sp.hash,segments:borderSegs,enabled:true});
+    check('spline.border enables boundary flag on target segment',
+      (await call('spline.inspect',{id:sp.hash})).data.segments[borderSegs[0]]?.boundary===true);
+    await call('spline.border',{id:sp.hash,segments:borderSegs,enabled:true});
+    await history('undo');
+    check('spline.border repeat call is a no-op (single Undo clears boundary)',
+      !(await call('spline.inspect',{id:sp.hash})).data.segments[borderSegs[0]]?.boundary);
+
+    // 4. spline.delete last-segment removal freezes Target pointing to spline
+    const aimCube=await create('cube','TargetWatcher');
+    await call('transform.apply',{ids:[aimCube.hash],position:[0,0,-200]});
+    const loneSp=await create('square','LastSegTarget');
+    const loneEd=await call('scene.convert',{id:loneSp.hash});
+    await call('transform.apply',{ids:[loneEd.hash],position:[200,0,0]});
+    await create('target','AimTarget',{parent:aimCube.hash,params:{object:loneEd.hash}});
+    const beforeMat=(await object(aimCube.hash)).matrix;
+    const loneSegs=Object.keys((await call('spline.inspect',{id:loneEd.hash})).data.segments);
+    const delRes=await call('spline.delete',{id:loneEd.hash,segments:loneSegs});
+    check('spline.delete of all segments removes owner',delRes?.removed===true&&!await object(loneEd.hash),delRes);
+    const afterMat=(await object(aimCube.hash)).matrix;
+    check('spline.delete last-segment freezes active Target world orientation',
+      beforeMat.every((v,i)=>closeNumber(v,afterMat[i],1e-3)),{beforeMat,afterMat});
+
+    // 5. mesh.replace masked sourceFaces & authored UV guards + object envelope; mesh.edit lineCut mutual exclusion + object envelope
+    const mId=await mesh();
+    const {uid:matUid}=await call('material.create',{name:'U4oMaskMat',params:{h:120,s:60,l:50}});
+    await call('material.assign',{id:mId,material:matUid,faces:[0]});
+    await rejected('mesh.replace',{id:mId,vertices:[0,0,0,100,0,0,0,100,0],indices:[0,1,2]});
+    const repOk=await call('mesh.replace',{id:mId,vertices:[0,0,0,100,0,0,0,100,0],indices:[0,1,2],sourceFaces:[0]});
+    check('mesh.replace returns {id, changed, object}',repOk?.changed===true&&repOk?.object?.hash===mId,repOk);
+    await call('scene.select',{ids:[mId],mode:'vertex'});
+    const addPt=await call('mesh.edit',{id:mId,op:'addPoint',edge:'0:1',t:0.5});
+    const postAddSel=(await inspect()).selection;
+    check('mesh.edit addPoint returns object envelope and selects created vertex in vertex mode',
+      addPt?.changed===true&&addPt?.object?.hash===mId&&Number.isInteger(addPt.createdVertex)&&
+      postAddSel?.scope==='components'&&postAddSel?.mode==='vertex'&&
+      (postAddSel.components?.includes(String(addPt.createdVertex))||
+       postAddSel.counts?.[1]===1&&closeVector(postAddSel.bounds?.center,[50,0,0])),
+      {addPt,postAddSel});
+    await history('undo');
+    check('mesh.edit addPoint Undo restores original vertex count',
+      (await call('mesh.inspect',{id:mId})).vertexCount===3);
+    await rejected('mesh.edit',{id:mId,op:'lineCut',line:[[10,10],[100,100]],faces:[0],edges:['0:1']});
+
+    // 6. stock.audit rejects negative cutterAllowance
+    await rejected('stock.audit',{cutterAllowance:-1});
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

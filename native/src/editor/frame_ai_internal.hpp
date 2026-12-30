@@ -618,6 +618,7 @@ inline auto makeRestoreCompSel(SceneStore& scene, const std::shared_ptr<FrameAiS
             setLiveSelectionMode(state, s.mode);
             state->selectedComponents = s.components;
             state->selectionScope = (s.mode != "object" && !s.components.empty()) ? "components" : "objects";
+            syncLiveComponentSelection(self, state);
         }
     };
 }

@@ -17,6 +17,8 @@
 #include "editor/material_edit.hpp"
 #include "editor/uv_edit.hpp"
 #include "editor/replica_graph.hpp"
+#include "editor/spline_ops_edit.hpp"
+#include "editor/mesh_ops_edit.hpp"
 #include "editor/solo_edit.hpp"
 #include "editor/delete_edit.hpp"
 #include "editor/creation_edit.hpp"
@@ -3588,16 +3590,22 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         CHECK(!bus8.dispatch("uv.unwrap", {{"id", mb8}, {"method", std::string("box")}, {"scale", 1e40}}).ok &&
               s8.redoDepth() == 1u,
               "C-76 uv.unwrap rejects f32-overflow scale without wiping Redo");
-        const std::string repResp = editor::executeFrameAiJson(
+        const std::string repReject = editor::executeFrameAiJson(
             "{\"op\":\"call\",\"tool\":\"mesh.replace\",\"args\":{\"id\":\"" + s8.guids()[s8.toDense(mb8)].toHex() +
             "\",\"vertices\":[0,0,0, 100,0,0, 0,100,0],\"indices\":[0,1,2]}}", bus8, s8);
+        CHECK(repReject.find("\"ok\":false") != std::string::npos && s8.redoDepth() == 1u &&
+              s8.materialTags(mb8) && s8.materialTags(mb8)->front().faceIndices.size() == 12u,
+              "C-80/U4o mesh.replace rejects missing sourceFaces on masked mesh without wiping Redo");
+        const std::string repResp = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"mesh.replace\",\"args\":{\"id\":\"" + s8.guids()[s8.toDense(mb8)].toHex() +
+            "\",\"vertices\":[0,0,0, 100,0,0, 0,100,0],\"indices\":[0,1,2],\"sourceFaces\":[-1]}}", bus8, s8);
         u32 oob8 = 0u;
         if (const auto* tgs = s8.materialTags(mb8)) {
             for (const auto& t : *tgs) for (u32 fi : t.faceIndices) if (fi >= 1u) ++oob8;
         }
         CHECK(repResp.find("\"ok\":true") != std::string::npos && oob8 == 0u && s8.undo() &&
               s8.materialTags(mb8) && s8.materialTags(mb8)->front().faceIndices.size() == 12u,
-              "C-80 mesh.replace without sourceFaces clears OOB face tags and restores on Undo");
+              "C-80/U4o mesh.replace with sourceFaces=[-1] clears OOB face tags and restores on Undo");
 
         // C-79, C-81 & C-68 (bake Camera mutex + MorphTag uid + AuthorData references across merge & bake)
         SceneStore ms8; std::vector<CanonicalMesh> mm8; ms8.setCanonicalMeshesRef(&mm8);
@@ -7569,7 +7577,9 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
 
         SplineCageData sq2 = spline_edit::makeSquareSpline(2.0, 2.0, 0.0, 2);
         const auto outSegs = spline_edit::outlineSplineSelection(sq2, segs, 0.25, true);
-        CHECK(outSegs.size() == 4 && sq2.sourceCells.size() == 4, "outlineSplineSelection with connectRings creates 4 quad cells");
+        CHECK(outSegs.size() == 4 && sq2.segments.size() == 12 && sq2.sourceCells.empty() &&
+              sq2.version == 2 && resolveSplineCells(sq2).size() == 5,
+              "outlineSplineSelection with connectRings bridges inner ring and clears sourceCells (version=2)");
 
         spline_line_cut::Options opts{};
         opts.line = {{-2, 0}, {2, 0}};
@@ -22422,6 +22432,393 @@ static void testU4nReplicaGraph(JobSystem& jobs) {
     }
 }
 
+static void testU4oModelingAndAudit() {
+    using namespace frame::editor;
+    std::printf("[Test] U4o Unified Modeling, Spline/Mesh Ops, Clearance & Stock Audit Batch ...\n");
+
+    // 1. spline_ops: Delete, Tangents, TangentMenu, LineCut, Bevel, Outline, Border
+    {
+        SplineCageData sq = spline_edit::makeSquareSpline(2.0, 2.0, 0.0, 2);
+        sq.segments[0].ha = {0.2, 0.0, 0.0};
+        sq.segments[0].hb = {-0.2, 0.0, 0.0};
+        const auto cells = resolveSplineCells(sq);
+        const auto built = spline_ops::buildCageTopology(sq, cells);
+        const auto topo = built.view();
+
+        // Delete: Morph lock rejection, cell expansion, handle-only zeroing, empty owner handoff
+        spline_ops::DeleteOpPlan dplan{};
+        std::string err;
+        CHECK(spline_ops::planSplineDelete(topo, true, true, spline_ops::ElemMode::Vertex, std::array<u32, 1>{0u}, {}, {}, {}, dplan, &err) == spline_ops::Status::MorphLocked,
+              "U4o planSplineDelete rejects Morph Solve mode");
+        CHECK(spline_ops::planSplineDelete(topo, false, true, spline_ops::ElemMode::Polygon, {}, {}, std::array<u32, 1>{0u}, {}, dplan, &err) == spline_ops::Status::Ok &&
+              dplan.deleteSegments.size() == 4u && dplan.clearComponentSelection,
+              "U4o planSplineDelete expands cell into its 4 segments and clears component selection");
+        const spline_ops::HandleTarget h0{0u, 0u};
+        CHECK(spline_ops::planSplineDelete(topo, false, true, spline_ops::ElemMode::Vertex, {}, {}, {}, std::span(&h0, 1), dplan, &err) == spline_ops::Status::Ok &&
+              dplan.deleteVertices.empty() && dplan.deleteSegments.empty() && dplan.zeroHandles.size() == 1u,
+              "U4o planSplineDelete handles lone Bezier handle zeroing");
+        CHECK(spline_ops::shouldRemoveEmptyOwner(0u) && !spline_ops::shouldRemoveEmptyOwner(1u),
+              "U4o shouldRemoveEmptyOwner triggers only when 0 segments remain");
+
+        // Tangents: reject smooth/break, map mixed vertex + handle keys, classify menu star
+        spline_ops::TangentAction ta{};
+        CHECK(spline_ops::parseTangentAction("soft", ta) && ta == spline_ops::TangentAction::Soft &&
+              spline_ops::parseTangentAction("hard", ta) && ta == spline_ops::TangentAction::Hard &&
+              spline_ops::parseTangentAction("equal", ta) && ta == spline_ops::TangentAction::Equal &&
+              !spline_ops::parseTangentAction("smooth", ta) && !spline_ops::parseTangentAction("break", ta),
+              "U4o parseTangentAction admits strictly soft|hard|equal");
+        spline_ops::TangentOpPlan tplan{};
+        const std::array<spline_ops::HandleTarget, 2> th = {{{0u, 1u}, {0u, 0u}}};
+        CHECK(spline_ops::planSplineTangents(topo, 2u, std::array<u32, 1>{2u}, th, tplan, &err) == spline_ops::Status::Ok &&
+              tplan.vertices.size() == 3u && tplan.vertices[0] == 2u && tplan.vertices[1] == 1u && tplan.vertices[2] == 0u,
+              "U4o planSplineTangents maps mixed vertex + handle targets in order without duplicates");
+        CHECK(spline_ops::planSplineTangents(topo, 9u, std::array<u32, 1>{0u}, {}, tplan, &err) == spline_ops::Status::InvalidArgument,
+              "U4o planSplineTangents rejects invalid action code");
+        const auto ms0 = spline_ops::classifyTangentMenu(topo, std::array<u32, 1>{0u}, std::array<u32, 1>{0u});
+        CHECK(ms0.showSoft && !ms0.showHard && ms0.showEqual,
+              "U4o classifyTangentMenu detects mixed zero+live star (offers Soft + Equal)");
+
+        // Bevel: reject edges && vertices, SplinePatch defaults to edge bevel, standalone Spline defaults to curve bevel
+        spline_ops::BevelOpPlan bplan{};
+        CHECK(spline_ops::planSplineBevel(topo, false, true, false, 5.0, true,
+                                          true, std::array<u32, 1>{0u}, true, std::array<u32, 1>{0u},
+                                          {}, {}, {}, bplan, &err) == spline_ops::Status::InvalidArgument,
+              "U4o planSplineBevel rejects simultaneous vertices and edges");
+        CHECK(spline_ops::planSplineBevel(topo, false, false, false, 5.0, true,
+                                          false, {}, false, {}, {}, {}, {}, bplan, &err) == spline_ops::Status::Ok &&
+              !bplan.curve && bplan.edges.size() == 4u,
+              "U4o planSplineBevel defaults SplinePatch to edge bevel across all edges");
+        CHECK(spline_ops::planSplineBevel(topo, false, true, false, 5.0, false,
+                                          false, {}, false, {}, {}, {}, {}, bplan, &err) == spline_ops::Status::Ok &&
+              bplan.curve && !bplan.round,
+              "U4o planSplineBevel defaults standalone Spline to curve bevel");
+        CHECK(spline_ops::planSplineBevel(topo, false, true, false, 0.0, true,
+                                          false, {}, false, {}, {}, {}, {}, bplan, &err) == spline_ops::Status::NoOp,
+              "U4o planSplineBevel returns NoOp on size==0");
+
+        // Outline: both-endpoints-selected fallback + Morph lock + connectOutlineInnerRings version=2
+        spline_ops::OutlineOpPlan oplan{};
+        CHECK(spline_ops::planSplineOutline(topo, false, 10.0, true, false, {},
+                                            std::array<u32, 2>{0u, 1u}, {}, {}, oplan, &err) == spline_ops::Status::Ok &&
+              oplan.segments.size() == 1u && oplan.segments[0] == 0u,
+              "U4o planSplineOutline resolves edges whose both endpoints are selected");
+        CHECK(spline_ops::planSplineOutline(topo, false, 10.0, false, false, {},
+                                            std::array<u32, 1>{0u}, {}, {}, oplan, &err) == spline_ops::Status::InvalidArgument,
+              "U4o planSplineOutline rejects empty segment resolution");
+
+        // LineCut: explicit segments > edge sel > cell sel, non-patch clears cells
+        spline_ops::LineCutOpPlan lcplan{};
+        CHECK(spline_ops::planSplineLineCut(topo, false, true, true, true, true, true,
+                                            spline_ops::ElemMode::Polygon, false, {}, {}, std::array<u32, 1>{0u},
+                                            lcplan, &err) == spline_ops::Status::Ok &&
+              lcplan.hasCellsFilter && lcplan.cells.size() == 1u && lcplan.testDepth,
+              "U4o planSplineLineCut preserves cell filter on patch surface in polygon mode");
+        CHECK(spline_ops::planSplineLineCut(topo, false, false, true, true, false, true,
+                                            spline_ops::ElemMode::Polygon, false, {}, {}, std::array<u32, 1>{0u},
+                                            lcplan, &err) == spline_ops::Status::Ok &&
+              !lcplan.hasCellsFilter && !lcplan.testDepth,
+              "U4o planSplineLineCut clears cells on non-patch and disables depth when unshaded");
+
+        // Border: toggle & explicit
+        spline_ops::BorderOpPlan bdplan{};
+        CHECK(spline_ops::planSplineBorder(topo, false, false, false, std::array<u32, 2>{0u, 1u}, bdplan, &err) == spline_ops::Status::Ok &&
+              bdplan.enabled && bdplan.clearSourceCells,
+              "U4o planSplineBorder enables border when any segment unmarked");
+    }
+
+    // 2. applySplineCopyOrExtrude (canonical PWA extrude with sequenced rails + version=2 + no sourceCells)
+    {
+        SplineCageData sq = spline_edit::makeSquareSpline(2.0, 2.0, 0.0, 2);
+        sq.sourceCells = resolveSplineCells(sq);
+        sq.version = 4;
+        spline_ops::SplineCopyExtrudeArgs args{};
+        args.extrude = true;
+        args.hasShift = true;
+        args.shiftLocal = {0.0, 0.5, 0.0};
+        const u32 cell0[1] = {0u};
+        args.selCells = cell0;
+        spline_ops::SplineExtrudeResult res{};
+        std::string err;
+        CHECK(spline_ops::applySplineCopyOrExtrude(sq, args, res, &err) == spline_ops::Status::Ok &&
+              res.changed && res.railCount == 4u && sq.sourceCells.empty() && sq.version == 2 &&
+              res.capEdges.size() == 4u && spline_authoring::validateSpline(sq).ok,
+              "U4o applySplineCopyOrExtrude extrudes cell with valid sequenced rails and clears sourceCells");
+    }
+
+    // 3. planMaterialRemapRanges (exact match + edgeOrigins provenance fallback)
+    {
+        const std::vector<spline_ops::CellLayoutRow> from = {
+            {0u, 6u, {"s0", "s1", "s2", "s3"}},
+            {6u, 4u, {"s4", "s5", "s6"}}
+        };
+        const std::vector<spline_ops::CellLayoutRow> to = {
+            {10u, 4u, {"s4", "s5", "s6"}},
+            {0u, 10u, {"s0_new", "s1", "s2", "s3"}}
+        };
+        const std::vector<spline_ops::EdgeOriginPair> origins = {{"s0_new", "s0"}};
+        const auto rows = spline_ops::planMaterialRemapRanges(from, to, origins);
+        CHECK(rows.size() == 2u &&
+              rows[0].dstFirst == 0u && rows[0].srcFirst == 0u && rows[0].copyLimit == 0u &&
+              rows[1].dstFirst == 10u && rows[1].srcFirst == 6u && rows[1].copyLimit == 3u,
+              "U4o planMaterialRemapRanges sorts by dstFirst, preserves exact copyLimit, and follows origins");
+    }
+
+    // 4. mesh_ops: parseEdgeKey, planMeshEdit, validateMeshReplace, remapFaceBitsetMask
+    {
+        u32 lo = 0u, hi = 0u;
+        CHECK(mesh_ops::parseEdgeKey("7:2", 10u, lo, hi) && lo == 2u && hi == 7u &&
+              !mesh_ops::parseEdgeKey("3:3", 10u, lo, hi) && !mesh_ops::parseEdgeKey("1:10", 10u, lo, hi) &&
+              !mesh_ops::parseEdgeKey("-1:2", 10u, lo, hi) && !mesh_ops::parseEdgeKey("1:2:3", 10u, lo, hi),
+              "U4o mesh_ops::parseEdgeKey canonicalizes valid keys and rejects malformed tokens");
+
+        mesh_ops::MeshEditPlanRequest mreq{};
+        mreq.op = mesh_ops::MeshOp::AddPoint;
+        mreq.elemMode = mesh_ops::ElemMode::Object;
+        mreq.ownerSelected = true;
+        mreq.vertexCount = 4u;
+        mreq.triangleCount = 2u;
+        mreq.hasEdgeArg = true;
+        mreq.edgeArg = "1:0";
+        mreq.hasTArg = true;
+        mreq.tArg = 0.25;
+        mesh_ops::MeshEditPlan mplan{};
+        std::string merr;
+        CHECK(mesh_ops::planMeshEdit(mreq, mplan, &merr) == mesh_ops::Status::Ok &&
+              !mplan.selectCreatedVertex && mplan.edge[0] == 0u && mplan.edge[1] == 1u,
+              "U4o planMeshEdit addPoint does not force vertex selection in object mode");
+        mreq.elemMode = mesh_ops::ElemMode::Vertex;
+        CHECK(mesh_ops::planMeshEdit(mreq, mplan, &merr) == mesh_ops::Status::Ok && mplan.selectCreatedVertex,
+              "U4o planMeshEdit addPoint selects created vertex when already in vertex mode");
+
+        // lineCut mutual exclusion
+        mesh_ops::MeshEditPlanRequest lcReq{};
+        lcReq.op = mesh_ops::MeshOp::LineCut;
+        lcReq.vertexCount = 4u; lcReq.triangleCount = 2u;
+        const i64 f0[1] = {0}; const std::string_view e0[1] = {"0:1"};
+        lcReq.hasExplicitFaces = true; lcReq.explicitFaces = f0;
+        lcReq.hasExplicitEdges = true; lcReq.explicitEdges = e0;
+        CHECK(mesh_ops::planMeshEdit(lcReq, mplan, &merr) == mesh_ops::Status::InvalidArgument,
+              "U4o planMeshEdit lineCut rejects simultaneous faces and edges");
+
+        // validateMeshReplace masked & UV guards
+        mesh_ops::MeshReplaceCheck rchk{};
+        rchk.isMesh = true; rchk.hasSourceMesh = true; rchk.oldTriangleCount = 2u;
+        rchk.newVertexFloatCount = 9u; rchk.newIndexCount = 3u;
+        rchk.hasMaskedMaterialTag = true; rchk.hasSourceFaces = false;
+        CHECK(mesh_ops::validateMeshReplace(rchk, &merr) == mesh_ops::Status::InvalidArgument,
+              "U4o validateMeshReplace rejects missing sourceFaces when material masks exist");
+        const i32 sfOk[1] = {1};
+        rchk.hasSourceFaces = true; rchk.sourceFaces = sfOk; rchk.hasAuthoredUv = true; rchk.hasUv = false;
+        CHECK(mesh_ops::validateMeshReplace(rchk, &merr) == mesh_ops::Status::InvalidArgument,
+              "U4o validateMeshReplace rejects missing corner UVs when authored UVs exist");
+        rchk.hasUv = true; rchk.uvFloatCount = 6u; rchk.allUvsFinite = true;
+        CHECK(mesh_ops::validateMeshReplace(rchk, &merr) == mesh_ops::Status::Ok,
+              "U4o validateMeshReplace accepts valid sourceFaces and corner UVs");
+
+        // remapFaceBitsetMask across word boundaries (0, 31, 32, 63, 64)
+        const std::array<u32, 3> oldMask = { (1u << 0u) | (1u << 31u), (1u << 0u) | (1u << 31u), (1u << 0u) };
+        const std::array<i32, 70> sf = [] {
+            std::array<i32, 70> a{};
+            a.fill(-1);
+            a[0] = 64; a[31] = 32; a[32] = 31; a[63] = 0; a[64] = 63; a[65] = 1;
+            return a;
+        }();
+        std::array<u32, 3> newMask{};
+        mesh_ops::remapFaceBitsetMask(oldMask, sf, newMask);
+        CHECK(((newMask[0] >> 0u) & 1u) == 1u && ((newMask[0] >> 31u) & 1u) == 1u &&
+              ((newMask[1] >> 0u) & 1u) == 1u && ((newMask[1] >> 31u) & 1u) == 1u &&
+              ((newMask[2] >> 0u) & 1u) == 1u && ((newMask[2] >> 1u) & 1u) == 0u,
+              "U4o remapFaceBitsetMask remaps bits cleanly across 32-bit word boundaries");
+    }
+
+    // 5. clearance: PartRow::ReducedLod -> NeedsFullLod, planClearanceQuery, projectControlBox at 1e11 mm
+    {
+        std::array<clearance::PartRow, 3> rows{};
+        rows[0] = {kInvalidU32, clearance::PartRow::Visible, {0u, kInvalidU32}};
+        rows[1] = {0u, clearance::PartRow::Visible | clearance::PartRow::ReducedLod, {kInvalidU32, kInvalidU32}};
+        rows[2] = {kInvalidU32, clearance::PartRow::Visible | clearance::PartRow::ReducedLod, {kInvalidU32, kInvalidU32}};
+        CHECK(clearance::groupParts(rows) &&
+              (rows[1].flags & clearance::PartRow::NeedsFullLod) != 0u &&
+              (rows[2].flags & clearance::PartRow::NeedsFullLod) == 0u,
+              "U4o clearance::groupParts marks NeedsFullLod only on targeted reduced-LOD rows");
+
+        clearance::ClearanceQueryOptions qo{};
+        qo.sameSingleton = true;
+        clearance::ClearanceQueryPlan qp{};
+        std::string qerr;
+        CHECK(clearance::planClearanceQuery(qo, qp, &qerr) == clearance::QueryPlanStatus::InvalidArgument,
+              "U4o planClearanceQuery rejects identical singleton part");
+        qo.sameSingleton = false;
+        qo.mode = clearance::QueryMode::Swept;
+        qo.hasSweep = false;
+        CHECK(clearance::planClearanceQuery(qo, qp, &qerr) == clearance::QueryPlanStatus::InvalidArgument,
+              "U4o planClearanceQuery rejects mode=swept without sweep object");
+        qo.hasSweep = true; qo.travelMin = 0.0; qo.travelMax = 25.0;
+        qo.hasDirection = true; qo.direction = {3.0, 4.0, 0.0};
+        qo.clearanceMargin = -5.0;
+        qo.excludedPairTuples = {{"b", "a"}};
+        qo.excludedPairRaw = {"a|b", "d|c"};
+        CHECK(clearance::planClearanceQuery(qo, qp, &qerr) == clearance::QueryPlanStatus::Ok &&
+              std::abs(qp.unitDirection.x - 0.6) < 1e-12 && std::abs(qp.unitDirection.y - 0.8) < 1e-12 &&
+              qp.clearanceMargin == 0.0 && qp.excludedPairs.size() == 2u &&
+              qp.excludedPairs[0] == "a|b" && qp.excludedPairs[1] == "c|d",
+              "U4o planClearanceQuery normalizes direction, clamps margin, and deduplicates sorted pairs");
+
+        clearance::ProjectionInterval iv{};
+        const Mat4d farWorld = Mat4d::translation({1e11, 0.0, 0.0});
+        clearance::projectControlBox({1.0, 0.0, 0.0}, farWorld, {-10.0, -5.0, -5.0}, {10.0, 5.0, 5.0}, iv);
+        CHECK(!iv.empty() && std::abs(iv.min - (1e11 - 10.0)) < 1e-3 && std::abs(iv.max - (1e11 + 10.0)) < 1e-3,
+              "U4o projectControlBox retains Float64 precision at 1e11 mm");
+    }
+
+    // 6. stock_audit::auditStockBatch: negative allowance rejection + multi-sheet summary & flattening
+    {
+        auto makeRectCage = [](f64 w, f64 h) {
+            SplineCageData c{};
+            c.vertices = {{"v0", {0, 0, 0}}, {"v1", {w, 0, 0}}, {"v2", {w, 0, h}}, {"v3", {0, 0, h}}};
+            c.segments = {
+                {"s0", 0, 1, {}, {}, "q0"}, {"s1", 1, 2, {}, {}, "q0"},
+                {"s2", 2, 3, {}, {}, "q0"}, {"s3", 3, 0, {}, {}, "q0"}
+            };
+            c.sequences = {{"q0", true, 0, {0, 1, 2, 3}}};
+            return c;
+        };
+        stock_audit::StockSheetInput sh1{};
+        sh1.id = "sh1"; sh1.name = "Sheet1"; sh1.sheetCage = makeRectCage(100.0, 100.0);
+        stock_audit::StockContourInput c1{};
+        c1.id = "c1"; c1.name = "Installed"; c1.cage = makeRectCage(40.0, 50.0);
+        c1.worldMatrix = Mat4d::translation({5.0, 0.0, 5.0}); c1.consumerCount = 1u; c1.consumerIds = {"ext1"};
+        stock_audit::StockContourInput c2{};
+        c2.id = "c2"; c2.name = "Spare"; c2.cage = makeRectCage(20.0, 50.0);
+        c2.worldMatrix = Mat4d::translation({46.0, 0.0, 5.0}); c2.consumerCount = 0u;
+        sh1.contours = {c1, c2};
+
+        const auto bad = stock_audit::auditStockBatch(std::span(&sh1, 1), -1.0, 0.0, false);
+        CHECK(!bad.ok && !bad.error.empty(), "U4o auditStockBatch rejects negative cutterAllowance");
+
+        const auto ok = stock_audit::auditStockBatch(std::span(&sh1, 1), 3.0, 0.0, false);
+        CHECK(ok.ok && ok.summary.sheetCount == 1u &&
+              std::abs(ok.summary.sheetAreaMm2 - 10000.0) < 1.0 &&
+              std::abs(ok.summary.installedAreaMm2 - 2000.0) < 1.0 &&
+              std::abs(ok.summary.spareAreaMm2 - 1000.0) < 1.0 &&
+              ok.summary.installedCount == 1u && ok.summary.spareCount == 1u &&
+              ok.spares.size() == 1u && ok.clearanceViolations.size() == 1u,
+              "U4o auditStockBatch computes multi-sheet summary, spares, and flattened violations");
+    }
+
+    // 7. End-to-end Desktop CommandBus U4o parity checks (bevel, outline, tangents, delete, stock.audit)
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        sc.setCanonicalMeshesRef(&ms);
+        sc.setAppendMeshCallback([&ms](CanonicalMesh&& m) {
+            ms.push_back(std::move(m));
+            return static_cast<u32>(ms.size() - 1u);
+        });
+        sc.ensureDefaultMaterial();
+        CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
+
+        // geometry.bevel rejects edges && vertices; returns {id, report, object}
+        const EntityId sq = bus.dispatch("scene.create", {{"type", std::string("square")}}).affectedEntity;
+        CHECK(bus.dispatch("scene.convert", {{"id", sq}}).ok, "U4o convert square to spline");
+        const std::string sqHex = sc.guids()[sc.toDense(sq)].toHex();
+        const auto* sdInit = sc.splineData(sq);
+        CHECK(sdInit && !sdInit->cage.vertices.empty() && !sdInit->cage.segments.empty(), "U4o converted square has cage");
+        const std::string v0Id = sdInit->cage.vertices[0].id;
+        const std::string s0Id = sdInit->cage.segments[0].id;
+        const std::string badBev = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"geometry.bevel\",\"args\":{\"id\":\"" + sqHex +
+            "\",\"size\":5,\"vertices\":[\"" + v0Id + "\"],\"edges\":[\"" + s0Id + "\"]}}", bus, sc);
+        CHECK(badBev.find("\"ok\":false") != std::string::npos &&
+              badBev.find("Choose either vertices or edges") != std::string::npos,
+              "U4o Desktop geometry.bevel rejects simultaneous vertices and edges");
+        const std::string okBev = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"geometry.bevel\",\"args\":{\"id\":\"" + sqHex + "\",\"size\":5}}", bus, sc);
+        CHECK(okBev.find("\"ok\":true") != std::string::npos &&
+              okBev.find("\\\"report\\\"") != std::string::npos &&
+              okBev.find("\\\"object\\\"") != std::string::npos,
+              "U4o Desktop geometry.bevel returns structured {id, report, object}");
+
+        // spline.tangents rejects smooth/break and returns {id, vertices}
+        const auto* sdPostBev = sc.splineData(sq);
+        const std::string tanVid = (sdPostBev && !sdPostBev->cage.vertices.empty()) ? sdPostBev->cage.vertices[0].id : v0Id;
+        const std::string badTan = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"spline.tangents\",\"args\":{\"id\":\"" + sqHex +
+            "\",\"vertices\":[\"" + tanVid + "\"],\"action\":\"smooth\"}}", bus, sc);
+        CHECK(badTan.find("\"ok\":false") != std::string::npos,
+              "U4o Desktop spline.tangents rejects legacy smooth alias");
+        const std::string okTan = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"spline.tangents\",\"args\":{\"id\":\"" + sqHex +
+            "\",\"vertices\":[\"" + tanVid + "\"],\"action\":\"soft\"}}", bus, sc);
+        CHECK(okTan.find("\"ok\":true") != std::string::npos &&
+              okTan.find("\\\"vertices\\\"") != std::string::npos,
+              "U4o Desktop spline.tangents returns canonical {id, vertices}");
+
+        // spline.outline inner=true returns real report + generated.vertices + clears sourceCells (version=2)
+        const auto* sdBefore = sc.splineData(sq);
+        std::string segJson = "[";
+        for (size_t i = 0; i < sdBefore->cage.segments.size(); ++i) {
+            if (i) segJson += ",";
+            segJson += "\"" + sdBefore->cage.segments[i].id + "\"";
+        }
+        segJson += "]";
+        const std::string okOut = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"spline.outline\",\"args\":{\"id\":\"" + sqHex +
+            "\",\"distance\":-5,\"segments\":" + segJson + ",\"inner\":true}}", bus, sc);
+        CHECK(okOut.find("\"ok\":true") != std::string::npos &&
+              okOut.find("\\\"inputCurves\\\"") != std::string::npos &&
+              okOut.find("\\\"outputCurves\\\"") != std::string::npos &&
+              okOut.find("\\\"vertices\\\"") != std::string::npos &&
+              sc.splineData(sq) && sc.splineData(sq)->cage.sourceCells.empty() &&
+              sc.splineData(sq)->cage.version == 2,
+              "U4o Desktop spline.outline emits real report, generated vertices, and version=2");
+
+        // stock.audit rejects negative cutterAllowance
+        const std::string badStock = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"stock.audit\",\"args\":{\"cutterAllowance\":-2}}", bus, sc);
+        CHECK(badStock.find("\"ok\":false") != std::string::npos,
+              "U4o Desktop stock.audit rejects negative cutterAllowance");
+
+        // Regression: version=2 cage with empty sourceCells resolves cells during cell extrude (SK30)
+        SplineCageData v2Cage = sdInit->cage;
+        v2Cage.sourceCells.clear();
+        v2Cage.version = 2;
+        const std::vector<u32> sel0 = {0u};
+        editor::spline_ops::SplineCopyExtrudeArgs exArgs{};
+        exArgs.extrude = true;
+        exArgs.hasShift = true;
+        exArgs.shiftLocal = {0.0, 0.0, 0.05};
+        exArgs.selCells = sel0;
+        editor::spline_ops::SplineExtrudeResult exRes{};
+        std::string exErr;
+        CHECK(editor::spline_ops::applySplineCopyOrExtrude(v2Cage, exArgs, exRes, &exErr) == editor::spline_ops::Status::Ok &&
+              exRes.changed && exRes.railCount == 4u && v2Cage.sourceCells.empty() && v2Cage.version == 2,
+              "U4o version=2 cage without sourceCells resolves cells for spline cell extrude");
+
+        // Regression: extrudeSplinePatchCells on version=2 cage returns non-empty outNewCells
+        SplineCageData v2Patch = sdInit->cage;
+        v2Patch.sourceCells.clear();
+        v2Patch.version = 2;
+        std::vector<u32> newCapCells;
+        CHECK(spline_edit::extrudeSplinePatchCells(v2Patch, sel0, {0.0, 0.0, 0.05}, newCapCells) > 0u &&
+              !newCapCells.empty(),
+              "U4o extrudeSplinePatchCells resolves version=2 cage cells and populates outNewCells");
+
+        // Regression: classifyTangentMenu ignores malformed topology safely
+        editor::spline_ops::CageTopologyView badTopo{};
+        badTopo.vertexCount = 1u;
+        const u32 target0[1] = {0u};
+        const std::array<u32, 2> badSeg[1] = {{0u, 9u}};
+        const u8 badFl[1] = {0u};
+        badTopo.segEnds = badSeg;
+        badTopo.segFlags = badFl;
+        const auto badMenu = editor::spline_ops::classifyTangentMenu(badTopo, target0, target0);
+        CHECK(!badMenu.showHard && !badMenu.showSoft && !badMenu.showEqual,
+              "U4o classifyTangentMenu safely rejects malformed topology");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -22432,6 +22829,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU4mComponentSelection();
     testU5aMaterialsAndUv();
     testU4nReplicaGraph(jobs);
+    testU4oModelingAndAudit();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

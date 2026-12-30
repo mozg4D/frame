@@ -194,7 +194,8 @@ bool cutSplineInView(const SceneStore& scene, EntityId id, std::span<const Canon
         const auto& mesh = meshes[index];
         if (mesh.indices.empty() || (transparent && (overrideMasks || mesh.materialPalette.empty()))) return;
         auto opaque = [&](size_t face) { return !transparentFace(scene, mesh, face, transparent, overrideMasks); };
-        const Mat4d inv = Mat4d::inverseAffine(transform);
+        Mat4d inv{};
+        if (!Mat4d::tryInverseAffine(transform, inv)) return;
         for (size_t i = 0; i < rays.size(); ++i) {
             if (!apply.visible[i]) continue;
             const auto& ray = rays[i];

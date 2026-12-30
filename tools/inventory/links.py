@@ -358,7 +358,8 @@ def require_spline_links(pc, web, objects, functions, exports, refs, *, tangent_
                            ['resolve', 'translated_rings', 'ring_candidate']),
         'splineClassification': ('surface_builder::classifyQuad', 'surface_builder::classifySurfaceCell',
                                  ['classify_cell', 'surface_kinds']),
-        'splineCopy': ('spline_authoring::planSplineCopies', 'spline_edit::appendSplineCopies', ['copy_plan']),
+        'splineCopy': ('spline_authoring::planSplineCopies', 'spline_authoring::applySplineCopyOrExtrude',
+                       ['copy_plan', 'extrude_v1']),
         'splineCut': ('spline_line_cut::execute', 'editor::cutSplineInView', ['line_cut']),
         'tangentEdit': ('spline_authoring::editTangents', 'spline_edit::setVertexHandles',
                         ['tangent_ends', 'set_soft']),
@@ -507,11 +508,13 @@ def require_stock_links(pc, web, objects, functions, exports, refs):
     # their hierarchy and geometric kernels in the shipping symbol table.
     pc_ops = {'frame::editor::projectStock', 'frame::stock_audit::auditStockSheet'}
     kernels = {'frame::editor::projectBrowser', 'frame::stock_audit::(anonymous namespace)::shapeToShapeDistance'}
-    abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit'}
+    abi = {'frame_wasm_stock_layout_v1', 'frame_wasm_stock_audit', 'frame_wasm_stock_audit_batch_v1'}
     if ({'ungroup.cpp', 'stock_audit.cpp', 'frame_ai_views.cpp'} - objects or
             pc_ops - pc or kernels - web or abi - (functions & set(exports) & refs)):
         raise ValueError('Missing stock layout, geometry or consumer')
-    return dict(desktop=sorted(pc_ops), wasmKernels=sorted(kernels), wasmExports=sorted(abi))
+    return dict(desktop=sorted(pc_ops), wasmKernels=sorted(kernels), wasmExports=sorted(abi),
+                desktopBatchStandalone='frame::stock_audit::auditStockBatch' in pc,
+                wasmBatchStandalone='frame::stock_audit::auditStockBatch' in web)
 
 
 def require_clearance_links(pc, web, objects, functions, exports, refs):
@@ -519,14 +522,17 @@ def require_clearance_links(pc, web, objects, functions, exports, refs):
               ('nearestPrepared', 'triangleTriangleDistance', 'computeSweptClearance')}
     impl = shared | {'frame::clearance::groupParts', 'frame::clearance::normalizeDirection'}
     abi = {'frame_wasm_clearance_parts_v1', 'frame_wasm_clearance_projection_v1', 'frame_wasm_clearance_copies_v1',
-           'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept'}
+           'frame_wasm_clearance_closest', 'frame_wasm_clearance_swept', 'frame_wasm_clearance_plan_v1'}
     # Both linkers can fold computeClosestPoints into its caller. Require the
     # nearest and triangle loops. MSVC inlines projection and WASM folds grouping.
     loops = shared | {'frame::clearance::ProjectionInterval::project'}
     if ({'clearance_kernel.cpp', 'frame_ai_views.cpp'} - objects or impl - pc or loops - web or
             abi - (functions & set(exports) & refs)):
         raise ValueError('Missing mesh clearance implementation or consumer')
-    return dict(implementations=sorted(impl | loops), wasmExports=sorted(abi), wasmStandalone=sorted((impl | loops) & web))
+    return dict(implementations=sorted(impl | loops), wasmExports=sorted(abi), wasmStandalone=sorted((impl | loops) & web),
+                desktopPlanStandalone='frame::clearance::planClearanceQuery' in pc,
+                wasmPlanStandalone='frame::clearance::planClearanceQuery' in web,
+                desktopControlBoxStandalone='frame::clearance::projectControlBox' in pc)
 
 
 def require_segment_links(pc, web, objects, functions, exports, refs):
@@ -1007,6 +1013,68 @@ def require_uv_edit_links(pc, web, objects, functions, exports, refs):
                 desktopTemplateStandalone='frame::editor::uv::validateTemplateOptions' in pc)
 
 
+def require_spline_ops_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 spline editing plans, extrude, outline inner rings and patch remap linkage."""
+    # Emscripten -O3 LTO folds single-caller plan* helpers into frame_wasm_spline_edit_plan_v1;
+    # require all surviving desktop planner/outline/extrude symbols, surviving WASM remap/outline
+    # symbols, contributing C++ objects, and all 3 typed binary WASM exports.
+    desktop_syms = ('frame::editor::spline_ops::planSplineBevel',
+                    'frame::editor::spline_ops::planSplineOutline',
+                    'frame::editor::spline_ops::planSplineDelete',
+                    'frame::editor::spline_ops::planSplineLineCut',
+                    'frame::editor::spline_ops::planSplineBorder',
+                    'frame::editor::spline_ops::planSplineTangents',
+                    'frame::spline_outline_cage::applySplineOutline',
+                    'frame::spline_authoring::applySplineCopyOrExtrude')
+    wasm_syms = ('frame::editor::spline_ops::planMaterialRemapRanges',
+                 'frame::spline_outline_cage::prepareSplineOutlinePlanar')
+    abis = ('frame_wasm_spline_edit_plan_v1',
+            'frame_wasm_spline_extrude_v1',
+            'frame_wasm_patch_remap_v1')
+    needed_objs = {'spline_ops_edit.cpp', 'spline_outline_cage.cpp', 'spline_authoring.cpp', 'frame_ai_editing.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(wasm_syms) <= web
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable spline ops / extrude / outline / patch remap link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::editor::spline_ops::planSplineDelete',
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                desktopTangentsStandalone='frame::editor::spline_ops::planSplineTangents' in pc,
+                desktopBorderStandalone='frame::editor::spline_ops::planSplineBorder' in pc,
+                desktopInnerRingStandalone='frame::spline_outline_cage::connectOutlineInnerRings' in pc,
+                wasmBevelStandalone='frame::editor::spline_ops::planSplineBevel' in web,
+                wasmOutlineStandalone='frame::editor::spline_ops::planSplineOutline' in web,
+                wasmLineCutStandalone='frame::editor::spline_ops::planSplineLineCut' in web,
+                wasmTangentsStandalone='frame::editor::spline_ops::planSplineTangents' in web,
+                wasmRemapStandalone='frame::editor::spline_ops::planMaterialRemapRanges' in web)
+
+
+def require_mesh_ops_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 mesh edit planning, replace validation and face mask remap linkage."""
+    # MSVC LTCG and Emscripten -O3 LTO fold single-caller validateMeshReplace and
+    # remapFaceBitsetMask into their dispatchers; require surviving planMeshEdit /
+    # parseEdgeKey symbols, contributing C++ objects, and the typed binary WASM export.
+    desktop_syms = ('frame::editor::mesh_ops::planMeshEdit',
+                    'frame::editor::mesh_ops::parseEdgeKey')
+    wasm_syms = ('frame::editor::mesh_ops::parseEdgeKey',)
+    abis = ('frame_wasm_mesh_edit_plan_v1',)
+    needed_objs = {'mesh_ops_edit.cpp', 'frame_ai_editing.cpp', 'scene_properties.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(wasm_syms) <= web
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable mesh ops / replace / mask remap link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::editor::mesh_ops::planMeshEdit',
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                desktopReplaceStandalone='frame::editor::mesh_ops::validateMeshReplace' in pc,
+                desktopRemapStandalone='frame::editor::mesh_ops::remapFaceBitsetMask' in pc,
+                wasmPlanStandalone='frame::editor::mesh_ops::planMeshEdit' in web,
+                wasmReplaceStandalone='frame::editor::mesh_ops::validateMeshReplace' in web,
+                wasmRemapStandalone='frame::editor::mesh_ops::remapFaceBitsetMask' in web)
+
+
 def require_replica_eval_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 replica graph, relative frames, cofactor, dirty closure, pick and diagnostics linkage."""
     # Single-caller helpers in replica_graph.cpp may fold under MSVC LTCG.
@@ -1324,6 +1392,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                    materialEdit=require_material_edit_links(pc, web, objects, functions, exports, refs),
                    uvEdit=require_uv_edit_links(pc, web, objects, functions, exports, refs),
                    replicaEval=require_replica_eval_links(pc, web, objects, functions, exports, refs),
+                   splineOps=require_spline_ops_links(pc, web, objects, functions, exports, refs),
+                   meshOps=require_mesh_ops_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

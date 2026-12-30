@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "editor/mesh_ops_edit.hpp"
 #include "editor/selection.hpp"
 #include "geometry/patch_mask.hpp"
 
@@ -1033,6 +1034,21 @@ bool SceneStore::remapEntityMaterialFaceTagsBySourceFaces(EntityId id, std::span
     bool changed = false;
     const u32 newTriCount   = static_cast<u32>(sourceFaces.size());
     const u32 maskByteCount = newTriCount == 0u ? 0u : std::max<u32>(1u, (newTriCount + 7u) / 8u);
+    bool hasMappedSource = false;
+    u32 maxNeededOldFace = 0u;
+    for (i32 sf : sourceFaces) {
+        if (sf >= 0) {
+            const u32 u = static_cast<u32>(sf);
+            if (!hasMappedSource || u > maxNeededOldFace) {
+                maxNeededOldFace = u;
+                hasMappedSource = true;
+            }
+        }
+    }
+    const size_t oldWordCount = hasMappedSource ? ((static_cast<size_t>(maxNeededOldFace) / 32u) + 1u) : 0u;
+    const size_t newWordCount = (static_cast<size_t>(newTriCount) + 31u) / 32u;
+    std::vector<u32> oldBits(oldWordCount, 0u);
+    std::vector<u32> newBits(newWordCount, 0u);
     for (auto& tag : it->second) {
         if (tag.faceIndices.empty()) {
             if (tag.authoredFaceMaskBytes > 0u && tag.authoredFaceMaskBytes != maskByteCount) {
@@ -1041,14 +1057,15 @@ bool SceneStore::remapEntityMaterialFaceTagsBySourceFaces(EntityId id, std::span
             }
             continue;
         }
-        std::vector<u32> oldSorted = tag.faceIndices;
-        std::sort(oldSorted.begin(), oldSorted.end());
-        oldSorted.erase(std::unique(oldSorted.begin(), oldSorted.end()), oldSorted.end());
         std::vector<u32> remapped;
-        for (u32 f = 0; f < newTriCount; ++f) {
-            const i32 src = sourceFaces[f];
-            if (src >= 0 && std::binary_search(oldSorted.begin(), oldSorted.end(), static_cast<u32>(src))) {
-                remapped.push_back(f);
+        if (hasMappedSource && newWordCount > 0u) {
+            std::fill(oldBits.begin(), oldBits.end(), 0u);
+            for (u32 fi : tag.faceIndices) {
+                if (fi <= maxNeededOldFace) oldBits[fi >> 5u] |= (1u << (fi & 31u));
+            }
+            editor::mesh_ops::remapFaceBitsetMask(oldBits, sourceFaces, newBits);
+            for (u32 f = 0; f < newTriCount; ++f) {
+                if ((newBits[f >> 5u] >> (f & 31u)) & 1u) remapped.push_back(f);
             }
         }
         if (remapped != tag.faceIndices || (tag.authoredFaceMaskBytes > 0u && tag.authoredFaceMaskBytes != maskByteCount)) {

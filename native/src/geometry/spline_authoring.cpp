@@ -1913,4 +1913,332 @@ SplineValidationResult validateSpline(const SplineCageData& cage) {
     return validateSplineRaw(raw);
 }
 
+u32 applySplineCopyOrExtrude(SplineCageData& cage,
+                             const SplineCopyExtrudeArgs& args,
+                             SplineExtrudeResult& out,
+                             std::string* outError) {
+    out = {};
+    const u32 nVerts = static_cast<u32>(cage.vertices.size());
+    const u32 nSegs  = static_cast<u32>(cage.segments.size());
+    std::vector<SplineCell> resolvedCells;
+    if (cage.sourceCells.empty() && (!args.selCells.empty() || (args.extrude && !args.appendLegacyWallCells))) {
+        resolvedCells = cage_resolver::resolveCageCells(cage);
+    }
+    const std::vector<SplineCell>& activeCells = cage.sourceCells.empty() ? resolvedCells : cage.sourceCells;
+    const u32 nCells = static_cast<u32>(activeCells.size());
+    if (args.hasShift && !isFinitePt(args.shiftLocal)) {
+        if (outError) *outError = "Extrude shift must be finite";
+        return 2u;
+    }
+
+    std::vector<u32> edges;
+    std::unordered_set<u32> edgeSet;
+    std::unordered_set<u32> chosenCells;
+    std::vector<u32> chosenCellOrder;
+
+    for (u32 s : args.selSegs) {
+        if (s >= nSegs) {
+            if (outError) *outError = "Spline segment index out of range";
+            return 2u;
+        }
+        if (edgeSet.insert(s).second) edges.push_back(s);
+    }
+    for (u32 c : args.selCells) {
+        if (c >= nCells) {
+            if (outError) *outError = "Spline cell index out of range";
+            return 2u;
+        }
+        if (chosenCells.insert(c).second) chosenCellOrder.push_back(c);
+        for (const auto& loop : activeCells[c].loops) {
+            for (const auto& er : loop) {
+                if (er.edge < nSegs && edgeSet.insert(er.edge).second) {
+                    edges.push_back(er.edge);
+                }
+            }
+        }
+    }
+    for (u32 v : args.selVerts) {
+        if (v >= nVerts) {
+            if (outError) *outError = "Spline vertex index out of range";
+            return 2u;
+        }
+    }
+
+    if (edges.empty() && args.selVerts.size() >= 2u) {
+        std::unordered_set<u32> vset(args.selVerts.begin(), args.selVerts.end());
+        for (u32 i = 0; i < nSegs; ++i) {
+            const auto& e = cage.segments[i];
+            if (vset.contains(e.a) && vset.contains(e.b)) {
+                if (edgeSet.insert(i).second) edges.push_back(i);
+            }
+        }
+    }
+
+    if (edges.empty()) {
+        return 1u; // NoOp
+    }
+
+    if (args.extrude && !args.appendLegacyWallCells) {
+        for (u32 ci = 0; ci < nCells; ++ci) {
+            const auto& cell = activeCells[ci];
+            if (cell.loops.empty()) continue;
+            bool allCovered = true;
+            for (const auto& loop : cell.loops) {
+                for (const auto& er : loop) {
+                    if (!edgeSet.contains(er.edge)) { allCovered = false; break; }
+                }
+                if (!allCovered) break;
+            }
+            if (allCovered && chosenCells.insert(ci).second) {
+                chosenCellOrder.push_back(ci);
+            }
+        }
+    }
+
+    std::vector<u32> plan;
+    plan.reserve(2u * edges.size());
+    std::unordered_map<u32, u32> planSlot;
+    u32 nextPlanSlot = 0u;
+    auto internPlan = [&](u32 v) -> u32 {
+        auto [it, added] = planSlot.try_emplace(v, nextPlanSlot);
+        if (added) ++nextPlanSlot;
+        return it->second;
+    };
+    for (u32 ei : edges) {
+        const auto& e = cage.segments[ei];
+        if (e.a >= nVerts || e.b >= nVerts) {
+            if (outError) *outError = "Spline segment endpoint out of range";
+            return 2u;
+        }
+        plan.push_back(internPlan(e.a));
+        plan.push_back(internPlan(e.b));
+    }
+    if (!planSplineCopies(plan)) {
+        if (outError) *outError = "Invalid spline copy plan";
+        return 2u;
+    }
+
+    // Preserve selVerts order first (including isolated vertices), then remaining edge endpoints in edge order.
+    std::vector<u32> vertices;
+    std::unordered_map<u32, u32> vSlot;
+    auto addVert = [&](u32 v) {
+        const auto [it, added] = vSlot.try_emplace(v, static_cast<u32>(vertices.size()));
+        if (added) vertices.push_back(v);
+        return it->second;
+    };
+    for (u32 v : args.selVerts) addVert(v);
+    for (u32 ei : edges) {
+        addVert(cage.segments[ei].a);
+        addVert(cage.segments[ei].b);
+    }
+
+    if (args.hasShift) {
+        for (u32 v : vertices) {
+            if (!isFinitePt(cage.vertices[v].pos + args.shiftLocal)) {
+                if (outError) *outError = "Extruded vertex position exceeds finite range";
+                return 2u;
+            }
+        }
+    }
+
+    SplineCageData work = cage;
+    const u32 firstPoint = static_cast<u32>(work.vertices.size());
+    const u32 firstEdge  = static_cast<u32>(work.segments.size());
+    work.nextId = syncSplineNextId(work);
+
+    work.vertices.reserve(work.vertices.size() + vertices.size());
+    for (u32 v : vertices) {
+        const Vec3d p = work.vertices[v].pos;
+        work.vertices.push_back({nextBase36Id(work.nextId, 'v'), args.hasShift ? (p + args.shiftLocal) : p});
+    }
+
+    const size_t freeCount = work.freeHandles.size();
+    for (size_t i = 0; i < freeCount; ++i) {
+        auto h = work.freeHandles[i];
+        if (auto it = vSlot.find(h.vertex); it != vSlot.end()) {
+            h.vertex = firstPoint + it->second;
+            work.freeHandles.push_back(h);
+        }
+    }
+
+    std::vector<std::string> owners;
+    owners.reserve(edges.size());
+    std::vector<std::pair<std::string, std::string>> edgeCopies;
+    edgeCopies.reserve(edges.size());
+    std::unordered_map<u32, u32> origToCopyEdge;
+    origToCopyEdge.reserve(edges.size() * 2u + 1u);
+
+    work.segments.reserve(work.segments.size() + edges.size() + (args.extrude ? vertices.size() : 0u));
+    for (u32 idx = 0; idx < static_cast<u32>(edges.size()); ++idx) {
+        const u32 ei = edges[idx];
+        auto copy = work.segments[ei];
+        const std::string origId = copy.id;
+        owners.push_back(nextBase36Id(work.nextId, 'q'));
+        copy.id = nextBase36Id(work.nextId, 's');
+        copy.a  = firstPoint + vSlot.at(copy.a);
+        copy.b  = firstPoint + vSlot.at(copy.b);
+        const u32 newIdx = firstEdge + idx;
+        edgeCopies.emplace_back(origId, copy.id);
+        origToCopyEdge.emplace(ei, newIdx);
+        work.segments.push_back(std::move(copy));
+    }
+
+    u32 lastSeed = kInvalidU32;
+    for (size_t i = 0; i < plan.size(); i += 2u) {
+        const u32 index = firstEdge + (plan[i] & ~kCopyFlag);
+        const u32 seed  = plan[i + 1u] & ~kCopyFlag;
+        auto& copy = work.segments[index];
+        if (plan[i] & kCopyFlag) {
+            std::swap(copy.a, copy.b);
+            std::swap(copy.ha, copy.hb);
+        }
+        if (seed != lastSeed) {
+            lastSeed = seed;
+            work.sequences.push_back({std::move(owners[seed]), (plan[i + 1u] & kCopyFlag) != 0u, copy.a, {}});
+        }
+        auto& q = work.sequences.back();
+        q.segments.push_back(index);
+        copy.sequence = q.id;
+    }
+
+    std::vector<std::string> createdEdgeIds;
+    createdEdgeIds.reserve(edges.size());
+    for (u32 i = 0; i < static_cast<u32>(edges.size()); ++i) {
+        createdEdgeIds.push_back(work.segments[firstEdge + i].id);
+    }
+
+    std::vector<std::string> createdVertIds;
+    createdVertIds.reserve(vertices.size());
+    for (u32 i = 0; i < static_cast<u32>(vertices.size()); ++i) {
+        createdVertIds.push_back(work.vertices[firstPoint + i].id);
+    }
+
+    u32 railCount = 0u;
+    if (args.extrude && args.appendLegacyWallCells) {
+        const u32 firstRail = static_cast<u32>(work.segments.size());
+        for (u32 i = 0; i < static_cast<u32>(vertices.size()); ++i) {
+            std::string qid = nextBase36Id(work.nextId, 'q');
+            work.segments.push_back({nextBase36Id(work.nextId, 's'), vertices[i], firstPoint + i, {}, {}, qid});
+            work.sequences.push_back({std::move(qid), false, vertices[i], {firstRail + i}});
+        }
+        railCount = static_cast<u32>(vertices.size());
+        work.sourceCells.reserve(work.sourceCells.size() + edges.size());
+        for (u32 i = 0; i < static_cast<u32>(edges.size()); ++i) {
+            const auto& base = work.segments[edges[i]];
+            const u32 a = vSlot.at(base.a), b = vSlot.at(base.b);
+            const u32 top = firstEdge + i;
+            const bool reverseTop = work.segments[top].a == firstPoint + a;
+            auto& wall = work.sourceCells.emplace_back();
+            wall.loops.push_back({{edges[i], false}, {firstRail + b, false},
+                                  {top, reverseTop}, {firstRail + a, true}});
+        }
+    } else if (args.extrude) {
+        struct PerimEntry {
+            u32 edge  = 0;
+            u32 count = 0;
+        };
+        std::vector<u32> perimOrder;
+        std::unordered_map<u32, PerimEntry> perimeter;
+        if (!chosenCellOrder.empty()) {
+            for (u32 ci : chosenCellOrder) {
+                for (const auto& loop : activeCells[ci].loops) {
+                    for (const auto& er : loop) {
+                        if (er.edge >= nSegs) continue;
+                        auto [it, added] = perimeter.try_emplace(er.edge, PerimEntry{er.edge, 0u});
+                        if (added) perimOrder.push_back(er.edge);
+                        it->second.count++;
+                    }
+                }
+            }
+        } else {
+            for (u32 ei : edges) {
+                auto [it, added] = perimeter.try_emplace(ei, PerimEntry{ei, 1u});
+                if (added) perimOrder.push_back(ei);
+            }
+        }
+
+        work.sourceCells.clear();
+        work.version = 2;
+
+        std::vector<u32> borderVertOrder;
+        std::unordered_set<u32> borderVerts;
+        std::unordered_set<u32> interiorSegIdx;
+        std::vector<std::string> interiorDeleteIds;
+        for (u32 ei : perimOrder) {
+            const auto& pe = perimeter.at(ei);
+            if (pe.count == 1u) {
+                if (!chosenCellOrder.empty()) {
+                    work.segments[ei].hasBoundary = true;
+                    work.segments[ei].boundary = false;
+                    if (auto itCopy = origToCopyEdge.find(ei); itCopy != origToCopyEdge.end()) {
+                        work.segments[itCopy->second].hasBoundary = true;
+                        work.segments[itCopy->second].boundary = false;
+                    }
+                }
+                const u32 va = work.segments[ei].a;
+                const u32 vb = work.segments[ei].b;
+                if (borderVerts.insert(va).second) borderVertOrder.push_back(va);
+                if (borderVerts.insert(vb).second) borderVertOrder.push_back(vb);
+            } else {
+                interiorSegIdx.insert(ei);
+                interiorDeleteIds.push_back(work.segments[ei].id);
+            }
+        }
+
+        for (u32 bv : borderVertOrder) {
+            auto itSlot = vSlot.find(bv);
+            if (itSlot == vSlot.end()) continue;
+            const u32 topV = firstPoint + itSlot->second;
+            std::string qid = nextBase36Id(work.nextId, 'q');
+            const u32 railIdx = static_cast<u32>(work.segments.size());
+            work.segments.push_back({nextBase36Id(work.nextId, 's'), bv, topV, {}, {}, qid});
+            work.sequences.push_back({std::move(qid), false, bv, {railIdx}});
+            ++railCount;
+        }
+
+        // Remove orphaned base vertices from `vertices` (matching JS usedVertices cleanup) + interior segments.
+        std::unordered_set<u32> usedVerts;
+        for (u32 si = 0; si < static_cast<u32>(work.segments.size()); ++si) {
+            if (interiorSegIdx.contains(si)) continue;
+            usedVerts.insert(work.segments[si].a);
+            usedVerts.insert(work.segments[si].b);
+        }
+        DeleteElementsInput del{};
+        del.dissolveDegree2 = false;
+        del.segments = std::move(interiorDeleteIds);
+        for (u32 v : vertices) {
+            if (!usedVerts.contains(v)) del.vertices.push_back(work.vertices[v].id);
+        }
+        deleteSplineElements(work, del);
+
+        if (!chosenCellOrder.empty()) {
+            out.capEdges = createdEdgeIds;
+        }
+    }
+
+    std::unordered_map<std::string, u32> finalSegIdx, finalVertIdx;
+    finalSegIdx.reserve(work.segments.size() * 2u + 1u);
+    for (u32 i = 0; i < static_cast<u32>(work.segments.size()); ++i) finalSegIdx.emplace(work.segments[i].id, i);
+    finalVertIdx.reserve(work.vertices.size() * 2u + 1u);
+    for (u32 i = 0; i < static_cast<u32>(work.vertices.size()); ++i) finalVertIdx.emplace(work.vertices[i].id, i);
+
+    out.copiedSegmentIndices.reserve(createdEdgeIds.size());
+    for (const auto& sid : createdEdgeIds) {
+        if (auto it = finalSegIdx.find(sid); it != finalSegIdx.end()) out.copiedSegmentIndices.push_back(it->second);
+    }
+    out.copiedVertexIndices.reserve(createdVertIds.size());
+    for (const auto& vid : createdVertIds) {
+        if (auto it = finalVertIdx.find(vid); it != finalVertIdx.end()) out.copiedVertexIndices.push_back(it->second);
+    }
+
+    out.changed         = true;
+    out.copiedEdgeCount = static_cast<u32>(edges.size());
+    out.railCount       = railCount;
+    out.edgeCopies      = std::move(edgeCopies);
+    out.nextSelection   = args.vertexMode ? std::move(createdVertIds) : std::move(createdEdgeIds);
+
+    cage = std::move(work);
+    return 0u;
+}
+
 } // namespace frame::spline_authoring

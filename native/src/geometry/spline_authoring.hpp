@@ -236,4 +236,32 @@ struct SplineValidationResult {
 SplineValidationResult validateSplineRaw(const RawValidationCage& raw);
 SplineValidationResult validateSpline(const SplineCageData& cage);
 
+struct SplineCopyExtrudeArgs {
+    bool                 extrude               = false;
+    bool                 vertexMode            = false;
+    bool                 hasShift              = false;
+    bool                 appendLegacyWallCells = false;
+    Vec3d                shiftLocal{};
+    std::span<const u32> selVerts;
+    std::span<const u32> selSegs;
+    std::span<const u32> selCells;
+};
+
+struct SplineExtrudeResult {
+    bool                                             changed         = false;
+    u32                                              copiedEdgeCount = 0;
+    u32                                              railCount       = 0;
+    std::vector<std::pair<std::string, std::string>> edgeCopies;
+    std::vector<std::string>                         capEdges;
+    std::vector<std::string>                         nextSelection;
+    std::vector<u32>                                 copiedSegmentIndices;
+    std::vector<u32>                                 copiedVertexIndices;
+};
+
+// Status codes: 0=Ok, 1=NoOp, 2=InvalidArgument.
+u32 applySplineCopyOrExtrude(SplineCageData& cage,
+                             const SplineCopyExtrudeArgs& args,
+                             SplineExtrudeResult& out,
+                             std::string* outError = nullptr);
+
 } // namespace frame::spline_authoring

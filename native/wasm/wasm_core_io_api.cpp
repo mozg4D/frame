@@ -15,6 +15,8 @@
 #include "editor/material_edit.hpp"
 #include "editor/uv_edit.hpp"
 #include "editor/replica_graph.hpp"
+#include "editor/spline_ops_edit.hpp"
+#include "editor/mesh_ops_edit.hpp"
 #include "editor/inspection.hpp"
 #include "geometry/normal_map_kernel.hpp"
 #include <cstddef>
@@ -5643,4 +5645,654 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_replica_pick_v1(
     outSelectedAndFlags2[0] = res.isSymmetryOccurrence ? symSrcSlot : ownerSlot;
     outSelectedAndFlags2[1] = res.isSymmetryOccurrence ? 1u : 0u;
     return 1u;
+}
+
+// =============================================================================
+// U4o: Portable Spline Ops Planning, Patch Remap, Mesh Ops Planning & Clearance Plan
+// =============================================================================
+
+namespace {
+
+struct U4oBinReader {
+    const uint8_t* ptr = nullptr;
+    size_t         len = 0;
+    size_t         pos = 0;
+
+    bool rem(size_t n) const noexcept { return pos <= len && n <= len - pos; }
+    bool tag(const char t[4]) noexcept {
+        if (!rem(4u) || std::memcmp(ptr + pos, t, 4u) != 0) return false;
+        pos += 4u;
+        return true;
+    }
+    bool u8v(uint8_t& v) noexcept {
+        if (!rem(1u)) return false;
+        v = ptr[pos++];
+        return true;
+    }
+    bool u32v(uint32_t& v) noexcept {
+        if (!rem(4u)) return false;
+        std::memcpy(&v, ptr + pos, 4u);
+        pos += 4u;
+        return true;
+    }
+    bool i32v(int32_t& v) noexcept {
+        if (!rem(4u)) return false;
+        std::memcpy(&v, ptr + pos, 4u);
+        pos += 4u;
+        return true;
+    }
+    bool i64v(int64_t& v) noexcept {
+        if (!rem(8u)) return false;
+        std::memcpy(&v, ptr + pos, 8u);
+        pos += 8u;
+        return true;
+    }
+    bool f64v(double& v) noexcept {
+        if (!rem(8u)) return false;
+        std::memcpy(&v, ptr + pos, 8u);
+        pos += 8u;
+        return true;
+    }
+    bool canCount(uint32_t n, size_t perElem) const noexcept {
+        if (perElem == 0u) return true;
+        return pos <= len && static_cast<size_t>(n) <= (len - pos) / perElem;
+    }
+    bool str(std::string& out) {
+        uint32_t n = 0u;
+        if (!u32v(n) || !rem(n)) return false;
+        out.assign(reinterpret_cast<const char*>(ptr + pos), n);
+        pos += n;
+        return true;
+    }
+    bool strView(std::string_view& out) noexcept {
+        uint32_t n = 0u;
+        if (!u32v(n) || !rem(n)) return false;
+        out = {reinterpret_cast<const char*>(ptr + pos), n};
+        pos += n;
+        return true;
+    }
+    bool u32Vec(std::vector<uint32_t>& out) {
+        uint32_t n = 0u;
+        if (!u32v(n) || !canCount(n, 4u)) return false;
+        out.resize(n);
+        if (n > 0u) {
+            std::memcpy(out.data(), ptr + pos, static_cast<size_t>(n) * 4u);
+            pos += static_cast<size_t>(n) * 4u;
+        }
+        return true;
+    }
+    bool i64Vec(std::vector<int64_t>& out) {
+        uint32_t n = 0u;
+        if (!u32v(n) || !canCount(n, 8u)) return false;
+        out.resize(n);
+        if (n > 0u) {
+            std::memcpy(out.data(), ptr + pos, static_cast<size_t>(n) * 8u);
+            pos += static_cast<size_t>(n) * 8u;
+        }
+        return true;
+    }
+};
+
+struct U4oBinWriter {
+    std::vector<uint8_t> data;
+    void tag(const char t[4]) { data.insert(data.end(), t, t + 4u); }
+    void u8v(uint8_t v) { data.push_back(v); }
+    void u32v(uint32_t v) {
+        const size_t o = data.size();
+        data.resize(o + 4u);
+        std::memcpy(data.data() + o, &v, 4u);
+    }
+    void f64v(double v) {
+        const size_t o = data.size();
+        data.resize(o + 8u);
+        std::memcpy(data.data() + o, &v, 8u);
+    }
+    void str(std::string_view s) {
+        u32v(static_cast<uint32_t>(s.size()));
+        if (!s.empty()) {
+            const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+            data.insert(data.end(), p, p + s.size());
+        }
+    }
+    void u32List(std::span<const uint32_t> vals) {
+        u32v(static_cast<uint32_t>(vals.size()));
+        if (!vals.empty()) {
+            const size_t o = data.size();
+            const size_t nb = vals.size() * 4u;
+            data.resize(o + nb);
+            std::memcpy(data.data() + o, vals.data(), nb);
+        }
+    }
+};
+
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_edit_plan_v1(const uint8_t* ptr, uint32_t bytes) {
+    using namespace frame::editor::spline_ops;
+    setLastError("");
+    if (!ptr || bytes < 28u || !validInputBytes(ptr, bytes)) {
+        setLastError("Invalid splineEditPlan input");
+        return 0u;
+    }
+    U4oBinReader r{ptr, bytes, 0u};
+    uint8_t op = 0u, flags = 0u, elemModeRaw = 0u, subOp = 0u;
+    double scalarParam = 0.0;
+    uint32_t vertexCount = 0u, segCount = 0u, cellCount = 0u;
+    if (!r.tag("SEP1") || !r.u8v(op) || !r.u8v(flags) || !r.u8v(elemModeRaw) || !r.u8v(subOp) ||
+        !r.f64v(scalarParam) || !r.u32v(vertexCount) || !r.u32v(segCount) || !r.u32v(cellCount) ||
+        op > 6u || elemModeRaw > 3u) {
+        setLastError("Malformed SEP1 header");
+        return 0u;
+    }
+    const uint64_t topoBytes = static_cast<uint64_t>(segCount) * 9ull + static_cast<uint64_t>(vertexCount);
+    if (topoBytes > static_cast<uint64_t>(r.len - r.pos)) {
+        setLastError("Malformed SEP1 topology counts");
+        return 0u;
+    }
+    std::vector<std::array<uint32_t, 2>> segEnds(segCount);
+    for (uint32_t i = 0; i < segCount; ++i) {
+        if (!r.u32v(segEnds[i][0]) || !r.u32v(segEnds[i][1])) {
+            setLastError("Malformed SEP1 segment endpoints");
+            return 0u;
+        }
+    }
+    std::vector<uint8_t> segFlags(segCount);
+    if (segCount > 0u) {
+        std::memcpy(segFlags.data(), r.ptr + r.pos, segCount);
+        r.pos += segCount;
+    }
+    std::vector<uint8_t> vertFreeFlags(vertexCount);
+    if (vertexCount > 0u) {
+        std::memcpy(vertFreeFlags.data(), r.ptr + r.pos, vertexCount);
+        r.pos += vertexCount;
+    }
+    std::vector<uint32_t> cellOffsets, cellEdges;
+    if (cellCount > 0u) {
+        if (cellCount == UINT32_MAX || !r.canCount(cellCount + 1u, 4u)) {
+            setLastError("Malformed SEP1 cell offsets");
+            return 0u;
+        }
+        cellOffsets.resize(static_cast<size_t>(cellCount) + 1u);
+        std::memcpy(cellOffsets.data(), r.ptr + r.pos, cellOffsets.size() * 4u);
+        r.pos += cellOffsets.size() * 4u;
+        const uint32_t totalCellEdges = cellOffsets.back();
+        if (!r.canCount(totalCellEdges, 4u)) {
+            setLastError("Malformed SEP1 cell edges");
+            return 0u;
+        }
+        cellEdges.resize(totalCellEdges);
+        if (totalCellEdges > 0u) {
+            std::memcpy(cellEdges.data(), r.ptr + r.pos, static_cast<size_t>(totalCellEdges) * 4u);
+            r.pos += static_cast<size_t>(totalCellEdges) * 4u;
+        }
+    }
+
+    uint8_t explicitMask = 0u;
+    std::vector<uint32_t> reqV, reqS, reqC, selV, selS, selC;
+    std::vector<HandleTarget> reqH;
+    uint32_t nReqH = 0u;
+    if (!r.u8v(explicitMask) || !r.u32Vec(reqV) || !r.u32Vec(reqS) || !r.u32Vec(reqC) ||
+        !r.u32v(nReqH) || !r.canCount(nReqH, 5u)) {
+        setLastError("Malformed SEP1 request arrays");
+        return 0u;
+    }
+    reqH.resize(nReqH);
+    for (uint32_t i = 0; i < nReqH; ++i) {
+        if (!r.u32v(reqH[i].index) || !r.u8v(reqH[i].kind)) {
+            setLastError("Malformed SEP1 handle array");
+            return 0u;
+        }
+    }
+    if (!r.u32Vec(selV) || !r.u32Vec(selS) || !r.u32Vec(selC) || r.pos != r.len) {
+        setLastError("Malformed SEP1 selection arrays");
+        return 0u;
+    }
+
+    const CageTopologyView topo{vertexCount, segEnds, segFlags, vertFreeFlags, cellOffsets, cellEdges};
+    const ElemMode elemMode = static_cast<ElemMode>(elemModeRaw);
+    const bool isPatchSurface = (flags & 1u) != 0u;
+    const bool parentIsPatch  = (flags & 2u) != 0u;
+    const bool morphLocked    = (flags & 4u) != 0u;
+    const bool useSelection   = (flags & 8u) != 0u;
+    const bool visibleOnly    = (flags & 16u) != 0u;
+    const bool surfaceShaded  = (flags & 32u) != 0u;
+    const bool ownerSelected  = (flags & 64u) != 0u;
+    const bool roundOrInner   = (flags & 128u) != 0u;
+
+    Status status = Status::Ok;
+    uint32_t outFlags = 0u;
+    std::string err;
+    std::vector<uint32_t> outV, outS, outC;
+    std::vector<HandleTarget> outZeroH;
+
+    switch (op) {
+    case 0u: { // Delete
+        DeleteOpPlan plan{};
+        status = planSplineDelete(topo, morphLocked, ownerSelected, elemMode, reqV, reqS, reqC, reqH, plan, &err);
+        if (plan.clearComponentSelection) outFlags |= 8u;
+        outV = std::move(plan.deleteVertices);
+        outS = std::move(plan.deleteSegments);
+        outZeroH = std::move(plan.zeroHandles);
+        break;
+    }
+    case 1u: { // Tangents
+        TangentOpPlan plan{};
+        status = planSplineTangents(topo, subOp, reqV, reqH, plan, &err);
+        outV = std::move(plan.vertices);
+        break;
+    }
+    case 2u: { // TangentMenu (reqV = targetVerts, selV = chosenVerts, reqH/sel handles resolved first if passed)
+        if (topo.segEnds.size() != topo.segFlags.size() || topo.vertFreeFlags.size() != topo.vertexCount) {
+            status = Status::InvalidArgument;
+            err = "Malformed spline topology";
+            break;
+        }
+        const auto ms = classifyTangentMenu(topo, reqV, selV);
+        if (ms.showHard)  outFlags |= 32u;
+        if (ms.showSoft)  outFlags |= 64u;
+        if (ms.showEqual) outFlags |= 128u;
+        break;
+    }
+    case 3u: { // LineCut
+        LineCutOpPlan plan{};
+        status = planSplineLineCut(topo, morphLocked, isPatchSurface, ownerSelected, visibleOnly,
+                                   surfaceShaded, useSelection, elemMode, (explicitMask & 2u) != 0u,
+                                   reqS, selS, selC, plan, &err);
+        if (plan.testDepth)         outFlags |= 2u;
+        if (plan.hasSegmentsFilter) outFlags |= 256u;
+        if (plan.hasCellsFilter)    outFlags |= 512u;
+        outFlags |= (static_cast<uint32_t>(plan.postSelectMode) & 3u) << 10u;
+        outS = std::move(plan.segments);
+        outC = std::move(plan.cells);
+        break;
+    }
+    case 4u: { // Bevel
+        BevelOpPlan plan{};
+        status = planSplineBevel(topo, morphLocked, !isPatchSurface, parentIsPatch, scalarParam, roundOrInner,
+                                 (explicitMask & 1u) != 0u, reqV, (explicitMask & 2u) != 0u, reqS,
+                                 selV, selS, selC, plan, &err);
+        if (plan.curve) outFlags |= 1u;
+        outV = std::move(plan.vertices);
+        outS = std::move(plan.edges);
+        break;
+    }
+    case 5u: { // Outline
+        OutlineOpPlan plan{};
+        status = planSplineOutline(topo, morphLocked, scalarParam, roundOrInner,
+                                   (explicitMask & 2u) != 0u, reqS, selV, selS, selC, plan, &err);
+        outS = std::move(plan.segments);
+        break;
+    }
+    case 6u: { // Border
+        BorderOpPlan plan{};
+        status = planSplineBorder(topo, morphLocked, (explicitMask & 4u) != 0u, (subOp & 1u) != 0u, reqS, plan, &err);
+        if (plan.clearSourceCells) outFlags |= 4u;
+        if (plan.enabled)          outFlags |= 16u;
+        outS = std::move(plan.segments);
+        break;
+    }
+    default:
+        setLastError("Unknown SEP1 op");
+        return 0u;
+    }
+
+    U4oBinWriter w;
+    w.tag("SEPO");
+    w.u32v(static_cast<uint32_t>(status));
+    w.u32v(outFlags);
+    w.str(err);
+    w.u32List(outV);
+    w.u32List(outS);
+    w.u32List(outC);
+    w.u32v(static_cast<uint32_t>(outZeroH.size()));
+    for (const auto& h : outZeroH) {
+        w.u32v(h.index);
+        w.u8v(h.kind);
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_patch_remap_v1(const uint8_t* ptr, uint32_t bytes) {
+    using namespace frame::editor::spline_ops;
+    setLastError("");
+    if (!ptr || bytes < 16u || !validInputBytes(ptr, bytes)) {
+        setLastError("Invalid patchRemap input");
+        return 0u;
+    }
+    U4oBinReader r{ptr, bytes, 0u};
+    if (!r.tag("PMR1")) { setLastError("Malformed PMR1 header"); return 0u; }
+
+    auto readLayout = [&](std::vector<CellLayoutRow>& out) -> bool {
+        uint32_t n = 0u;
+        if (!r.u32v(n) || !r.canCount(n, 12u)) return false;
+        out.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t ec = 0u;
+            if (!r.u32v(out[i].first) || !r.u32v(out[i].count) || !r.u32v(ec) || !r.canCount(ec, 4u)) return false;
+            out[i].edges.resize(ec);
+            for (uint32_t j = 0; j < ec; ++j) if (!r.str(out[i].edges[j])) return false;
+        }
+        return true;
+    };
+
+    std::vector<CellLayoutRow> from, to;
+    uint32_t origCount = 0u;
+    if (!readLayout(from) || !readLayout(to) || !r.u32v(origCount) || !r.canCount(origCount, 8u)) {
+        setLastError("Malformed PMR1 payload");
+        return 0u;
+    }
+    std::vector<EdgeOriginPair> origins(origCount);
+    for (uint32_t i = 0; i < origCount; ++i) {
+        if (!r.str(origins[i].newKey) || !r.str(origins[i].origKey)) {
+            setLastError("Malformed PMR1 origins");
+            return 0u;
+        }
+    }
+    if (r.pos != r.len) { setLastError("Trailing bytes in PMR1"); return 0u; }
+
+    const auto rows = planMaterialRemapRanges(from, to, origins);
+    U4oBinWriter w;
+    w.tag("PMRO");
+    w.u32v(static_cast<uint32_t>(rows.size()));
+    for (const auto& row : rows) {
+        w.u32v(row.dstFirst);
+        w.u32v(row.dstCount);
+        w.u32v(row.srcFirst);
+        w.u32v(row.copyLimit);
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_mesh_edit_plan_v1(const uint8_t* ptr, uint32_t bytes) {
+    using namespace frame::editor::mesh_ops;
+    setLastError("");
+    if (!ptr || bytes < 8u || !validInputBytes(ptr, bytes)) {
+        setLastError("Invalid meshEditPlan input");
+        return 0u;
+    }
+    U4oBinReader r{ptr, bytes, 0u};
+    uint8_t subOp = 0u, flags = 0u, p1 = 0u, p2 = 0u;
+    if (!r.tag("MEP1") || !r.u8v(subOp) || !r.u8v(flags) || !r.u8v(p1) || !r.u8v(p2) || subOp > 2u) {
+        setLastError("Malformed MEP1 header");
+        return 0u;
+    }
+
+    U4oBinWriter w;
+    w.tag("MEPO");
+
+    if (subOp == 0u) { // PlanEdit
+        uint8_t opRaw = 0u, elemRaw = 0u, delRaw = 0u, argMask = 0u, argMask2 = 0u;
+        uint32_t vCount = 0u, tCount = 0u;
+        if (!r.u8v(opRaw) || !r.u8v(elemRaw) || !r.u8v(delRaw) || !r.u8v(argMask) || !r.u8v(argMask2) ||
+            !r.u32v(vCount) || !r.u32v(tCount) || opRaw > 4u || elemRaw > 3u || delRaw > 3u) {
+            setLastError("Malformed MEP1 PlanEdit header");
+            return 0u;
+        }
+        MeshEditPlanRequest req{};
+        req.op            = static_cast<MeshOp>(opRaw);
+        req.isMesh        = (flags & 1u) != 0u;
+        req.hasQuadPatch  = (flags & 2u) != 0u;
+        req.morphLocked   = (flags & 4u) != 0u;
+        req.ownerSelected = (flags & 8u) != 0u;
+        req.useSelection  = (flags & 16u) != 0u;
+        req.elemMode      = static_cast<ElemMode>(elemRaw);
+        req.hasDeleteMode = (argMask & 1u) != 0u;
+        req.deleteMode    = static_cast<ElemMode>(delRaw);
+        req.vertexCount   = vCount;
+        req.triangleCount = tCount;
+
+        if (argMask & 2u) {
+            req.hasEdgeArg = true;
+            if (!r.strView(req.edgeArg)) { setLastError("Malformed MEP1 edgeArg"); return 0u; }
+        }
+        if (argMask & 4u) {
+            req.hasFaceArg = true;
+            if (!r.i64v(req.faceArg)) { setLastError("Malformed MEP1 faceArg"); return 0u; }
+        }
+        if (argMask & 8u) {
+            req.hasVertexArg = true;
+            if (!r.i64v(req.vertexArg)) { setLastError("Malformed MEP1 vertexArg"); return 0u; }
+        }
+        if (argMask & 16u) {
+            req.hasTArg = true;
+            if (!r.f64v(req.tArg)) { setLastError("Malformed MEP1 tArg"); return 0u; }
+        }
+        if (argMask & 32u) {
+            req.hasBaryArg = true;
+            if (!r.f64v(req.baryArg[0]) || !r.f64v(req.baryArg[1]) || !r.f64v(req.baryArg[2])) {
+                setLastError("Malformed MEP1 baryArg");
+                return 0u;
+            }
+        }
+        std::vector<int64_t> exVerts, exFaces;
+        std::vector<std::string_view> exEdges;
+        if (argMask & 64u) {
+            req.hasExplicitVerts = true;
+            if (!r.i64Vec(exVerts)) { setLastError("Malformed MEP1 vertices"); return 0u; }
+            req.explicitVerts = exVerts;
+        }
+        if (argMask & 128u) {
+            req.hasExplicitEdges = true;
+            uint32_t ne = 0u;
+            if (!r.u32v(ne) || !r.canCount(ne, 4u)) { setLastError("Malformed MEP1 edges"); return 0u; }
+            exEdges.resize(ne);
+            for (uint32_t i = 0; i < ne; ++i) {
+                if (!r.strView(exEdges[i])) { setLastError("Malformed MEP1 edge token"); return 0u; }
+            }
+            req.explicitEdges = exEdges;
+        }
+        if (argMask2 & 1u) {
+            req.hasExplicitFaces = true;
+            if (!r.i64Vec(exFaces)) { setLastError("Malformed MEP1 faces"); return 0u; }
+            req.explicitFaces = exFaces;
+        }
+        if (r.pos != r.len) { setLastError("Trailing bytes in MEP1 PlanEdit"); return 0u; }
+
+        MeshEditPlan plan{};
+        std::string err;
+        const Status st = planMeshEdit(req, plan, &err);
+        uint32_t outFlags = 0u;
+        if (plan.selectCreatedVertex) outFlags |= 1u;
+        if (plan.useActiveSelection)  outFlags |= 2u;
+        if (plan.hasEdge)             outFlags |= 4u;
+        if (plan.hasFace)             outFlags |= 8u;
+        if (plan.hasVertex)           outFlags |= 16u;
+        outFlags |= (static_cast<uint32_t>(plan.effectiveDeleteMode) & 3u) << 8u;
+        w.u32v(static_cast<uint32_t>(st));
+        w.u32v(outFlags);
+        w.str(err);
+        w.u32v(plan.edge[0]); w.u32v(plan.edge[1]);
+        w.u32v(plan.face);    w.u32v(plan.vertex);
+        w.f64v(plan.t);
+        w.f64v(plan.bary[0]); w.f64v(plan.bary[1]); w.f64v(plan.bary[2]);
+        w.u32List(plan.vertices);
+        w.u32v(static_cast<uint32_t>(plan.edges.size()));
+        for (const auto& e : plan.edges) { w.u32v(e[0]); w.u32v(e[1]); }
+        w.u32List(plan.faces);
+        return storeBytesResult(std::move(w.data));
+    }
+
+    if (subOp == 1u) { // ValidateReplace
+        uint32_t oldTri = 0u, newVFloats = 0u, newIdx = 0u, uvFloats = 0u;
+        uint8_t valFlags = 0u;
+        if (!r.u32v(oldTri) || !r.u32v(newVFloats) || !r.u32v(newIdx) || !r.u32v(uvFloats) || !r.u8v(valFlags)) {
+            setLastError("Malformed MEP1 ValidateReplace header");
+            return 0u;
+        }
+        MeshReplaceCheck chk{};
+        chk.isMesh               = (flags & 1u) != 0u;
+        chk.hasMorph             = (flags & 4u) != 0u;
+        chk.hasSourceMesh        = (flags & 8u) != 0u;
+        chk.hasMaskedMaterialTag = (flags & 32u) != 0u;
+        chk.hasAuthoredUv        = (flags & 64u) != 0u;
+        chk.oldTriangleCount     = oldTri;
+        chk.newVertexFloatCount  = newVFloats;
+        chk.newIndexCount        = newIdx;
+        chk.uvFloatCount         = uvFloats;
+        chk.allPositionsFinite   = (valFlags & 1u) != 0u;
+        chk.allIndicesInRange    = (valFlags & 2u) != 0u;
+        chk.hasSourceFaces       = (valFlags & 4u) != 0u;
+        chk.hasUv                = (valFlags & 8u) != 0u;
+        chk.allUvsFinite         = (valFlags & 16u) != 0u;
+
+        std::vector<int32_t> sf;
+        if (chk.hasSourceFaces) {
+            uint32_t sfCount = 0u;
+            if (!r.u32v(sfCount) || !r.canCount(sfCount, 4u)) {
+                setLastError("Malformed MEP1 sourceFaces");
+                return 0u;
+            }
+            sf.resize(sfCount);
+            if (sfCount > 0u) {
+                std::memcpy(sf.data(), r.ptr + r.pos, static_cast<size_t>(sfCount) * 4u);
+                r.pos += static_cast<size_t>(sfCount) * 4u;
+            }
+            chk.sourceFaces = sf;
+        }
+        if (r.pos != r.len) { setLastError("Trailing bytes in MEP1 ValidateReplace"); return 0u; }
+
+        std::string err;
+        const Status st = validateMeshReplace(chk, &err);
+        w.u32v(static_cast<uint32_t>(st));
+        w.u32v(0u);
+        w.str(err);
+        return storeBytesResult(std::move(w.data));
+    }
+
+    // subOp == 2u: RemapMasks
+    uint32_t newTriCount = 0u, maskCount = 0u, oldWordStride = 0u;
+    if (!r.u32v(newTriCount) || !r.u32v(maskCount) || !r.u32v(oldWordStride)) {
+        setLastError("Malformed MEP1 RemapMasks header");
+        return 0u;
+    }
+    const uint64_t totalOldWords = static_cast<uint64_t>(maskCount) * static_cast<uint64_t>(oldWordStride);
+    if (!r.canCount(newTriCount, 4u) || totalOldWords > (r.len - r.pos) / 4u) {
+        setLastError("Malformed MEP1 RemapMasks arrays");
+        return 0u;
+    }
+    std::vector<int32_t> sf(newTriCount);
+    if (newTriCount > 0u) {
+        std::memcpy(sf.data(), r.ptr + r.pos, static_cast<size_t>(newTriCount) * 4u);
+        r.pos += static_cast<size_t>(newTriCount) * 4u;
+    }
+    if (totalOldWords > (r.len - r.pos) / 4u) {
+        setLastError("Truncated MEP1 RemapMasks words");
+        return 0u;
+    }
+    std::vector<uint32_t> oldWords(static_cast<size_t>(totalOldWords));
+    if (totalOldWords > 0u) {
+        std::memcpy(oldWords.data(), r.ptr + r.pos, static_cast<size_t>(totalOldWords) * 4u);
+        r.pos += static_cast<size_t>(totalOldWords) * 4u;
+    }
+    if (r.pos != r.len) { setLastError("Trailing bytes in MEP1 RemapMasks"); return 0u; }
+
+    const uint32_t newWordStride = static_cast<uint32_t>((static_cast<uint64_t>(newTriCount) + 31ull) / 32ull);
+    const uint64_t totalOutWords = static_cast<uint64_t>(maskCount) * static_cast<uint64_t>(newWordStride);
+    if (totalOutWords * 4ull > 64ull * 1024ull * 1024ull) {
+        setLastError("RemapMasks output exceeds memory limit");
+        return 0u;
+    }
+    std::vector<uint32_t> outWords(static_cast<size_t>(totalOutWords), 0u);
+    for (uint32_t m = 0; m < maskCount; ++m) {
+        remapFaceBitsetMask(
+            std::span<const uint32_t>(oldWords.data() + static_cast<size_t>(m) * oldWordStride, oldWordStride),
+            sf,
+            std::span<uint32_t>(outWords.data() + static_cast<size_t>(m) * newWordStride, newWordStride));
+    }
+    w.u32v(0u);
+    w.u32v(0u);
+    w.str("");
+    w.u32v(newWordStride);
+    w.u32List(outWords);
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_plan_v1(const uint8_t* ptr, uint32_t bytes) {
+    using namespace frame::clearance;
+    setLastError("");
+    if (!ptr || bytes < 64u || !validInputBytes(ptr, bytes)) {
+        setLastError("Invalid clearancePlan input");
+        return 0u;
+    }
+    U4oBinReader r{ptr, bytes, 0u};
+    uint8_t modeRaw = 0u, flags = 0u, p1 = 0u, p2 = 0u;
+    ClearanceQueryOptions in{};
+    if (!r.tag("CLP2") || !r.u8v(modeRaw) || !r.u8v(flags) || !r.u8v(p1) || !r.u8v(p2) || modeRaw > 4u ||
+        !r.f64v(in.direction.x) || !r.f64v(in.direction.y) || !r.f64v(in.direction.z) ||
+        !r.f64v(in.travelMin) || !r.f64v(in.travelMax) || !r.f64v(in.clearanceMargin) || !r.f64v(in.tolerance)) {
+        setLastError("Malformed CLP2 header");
+        return 0u;
+    }
+    in.mode          = static_cast<QueryMode>(modeRaw);
+    in.hasDirection  = (flags & 1u) != 0u;
+    in.hasSweep      = (flags & 2u) != 0u;
+    in.sameSingleton = (flags & 4u) != 0u;
+
+    uint32_t nExId = 0u, nExPair = 0u, nExRaw = 0u;
+    if (!r.u32v(nExId) || !r.canCount(nExId, 4u)) { setLastError("Malformed CLP2 excludedIds"); return 0u; }
+    in.excludedIds.resize(nExId);
+    for (uint32_t i = 0; i < nExId; ++i) if (!r.str(in.excludedIds[i])) { setLastError("Malformed CLP2 id"); return 0u; }
+    if (!r.u32v(nExPair) || !r.canCount(nExPair, 8u)) { setLastError("Malformed CLP2 excludedPairs"); return 0u; }
+    in.excludedPairTuples.resize(nExPair);
+    for (uint32_t i = 0; i < nExPair; ++i) {
+        if (!r.str(in.excludedPairTuples[i].first) || !r.str(in.excludedPairTuples[i].second)) {
+            setLastError("Malformed CLP2 pair");
+            return 0u;
+        }
+    }
+    if (!r.u32v(nExRaw) || !r.canCount(nExRaw, 4u)) { setLastError("Malformed CLP2 raw pairs"); return 0u; }
+    in.excludedPairRaw.resize(nExRaw);
+    for (uint32_t i = 0; i < nExRaw; ++i) if (!r.str(in.excludedPairRaw[i])) { setLastError("Malformed CLP2 raw pair"); return 0u; }
+
+    struct BoxInput { Mat4d worldMm; Vec3d mn; Vec3d mx; };
+    auto readBoxes = [&](std::vector<BoxInput>& out) -> bool {
+        uint32_t n = 0u;
+        if (!r.u32v(n) || !r.canCount(n, 176u)) return false;
+        out.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            for (int k = 0; k < 16; ++k) if (!r.f64v(out[i].worldMm.m[k])) return false;
+            if (!r.f64v(out[i].mn.x) || !r.f64v(out[i].mn.y) || !r.f64v(out[i].mn.z) ||
+                !r.f64v(out[i].mx.x) || !r.f64v(out[i].mx.y) || !r.f64v(out[i].mx.z)) return false;
+        }
+        return true;
+    };
+    std::vector<BoxInput> boxesA, boxesB;
+    if (!readBoxes(boxesA) || !readBoxes(boxesB) || r.pos != r.len) {
+        setLastError("Malformed CLP2 boxes");
+        return 0u;
+    }
+
+    ClearanceQueryPlan plan{};
+    std::string err;
+    const auto st = planClearanceQuery(in, plan, &err);
+    ProjectionInterval ivA{}, ivB{};
+    if (st == QueryPlanStatus::Ok && plan.hasDirection) {
+        for (const auto& b : boxesA) projectControlBox(plan.unitDirection, b.worldMm, b.mn, b.mx, ivA);
+        for (const auto& b : boxesB) projectControlBox(plan.unitDirection, b.worldMm, b.mn, b.mx, ivB);
+    }
+
+    uint8_t outFlags = 0u;
+    if (plan.hasDirection) outFlags |= 1u;
+    if (plan.wantSweep)    outFlags |= 2u;
+    if (plan.needSurfaces) outFlags |= 4u;
+    if (!ivA.empty())      outFlags |= 8u;
+    if (!ivB.empty())      outFlags |= 16u;
+
+    U4oBinWriter w;
+    w.tag("CLPO");
+    w.u32v(static_cast<uint32_t>(st));
+    w.u8v(static_cast<uint8_t>(plan.resolvedMode));
+    w.u8v(outFlags);
+    w.str(err);
+    w.f64v(plan.unitDirection.x); w.f64v(plan.unitDirection.y); w.f64v(plan.unitDirection.z);
+    for (int k = 0; k < 16; ++k) w.f64v(plan.projectionMat.m[k]);
+    w.f64v(plan.travelMin); w.f64v(plan.travelMax);
+    w.f64v(plan.clearanceMargin); w.f64v(plan.tolerance);
+    w.f64v(ivA.min); w.f64v(ivA.max);
+    w.f64v(ivB.min); w.f64v(ivB.max);
+    w.u32v(static_cast<uint32_t>(plan.excludedIds.size()));
+    for (const auto& s : plan.excludedIds) w.str(s);
+    w.u32v(static_cast<uint32_t>(plan.excludedPairs.size()));
+    for (const auto& s : plan.excludedPairs) w.str(s);
+    return storeBytesResult(std::move(w.data));
 }

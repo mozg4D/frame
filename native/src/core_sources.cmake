@@ -101,6 +101,8 @@ set(FRAME_PORTABLE_EDITOR_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/editor/material_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/uv_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/replica_graph.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/spline_ops_edit.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/mesh_ops_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/position.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/rescale.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/numeric_scrub.cpp"

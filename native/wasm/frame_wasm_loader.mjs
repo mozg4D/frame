@@ -3475,6 +3475,56 @@ export async function loadFrameWasm(wasmSource) {
             return out;
         },
 
+        splineExtrude(data, opts = {}) {
+            const rec = encodeCageRecord(data || {});
+            rec.version = data?.version || 4;
+            rec.nextId = data?.next || data?.nextId || 1;
+            rec.approxAngle = data?.approximation?.angle;
+            const ci = encodeCageCellsInfo(data, rec.sIdx);
+            const mapIds = (arr, map) => {
+                const out = [];
+                for (const x of (arr || [])) {
+                    if (typeof x === 'number') { if (Number.isInteger(x) && x >= 0 && x <= 0xffffffff) out.push(x >>> 0); }
+                    else if (map.has(x)) out.push(map.get(x));
+                }
+                return out;
+            };
+            const selV = mapIds(opts.selVerts, rec.vIdx);
+            const selS = mapIds(opts.selSegs, rec.sIdx);
+            const selC = (opts.selCells || []).filter((c) => Number.isInteger(c) && c >= 0 && c <= 0xffffffff).map((c) => c >>> 0);
+            const hasShift = Array.isArray(opts.shift) && opts.shift.length >= 3;
+            const sz = 32 + rec.size + ci.size + 12 + (selV.length + selS.length + selC.length) * 4;
+            const buf = new Uint8Array(sz);
+            const dv = new DataView(buf.buffer);
+            let o = 0;
+            buf[o++] = 0x53; buf[o++] = 0x45; buf[o++] = 0x58; buf[o++] = 0x31;
+            buf[o++] = (opts.extrude ? 1 : 0) | (opts.vertexMode ? 2 : 0) | (hasShift ? 4 : 0);
+            buf[o++] = 0; buf[o++] = 0; buf[o++] = 0;
+            dv.setFloat64(o, hasShift ? +opts.shift[0] : 0, true); o += 8;
+            dv.setFloat64(o, hasShift ? +opts.shift[1] : 0, true); o += 8;
+            dv.setFloat64(o, hasShift ? +opts.shift[2] : 0, true); o += 8;
+            o = writeCageRecord(buf, dv, o, rec);
+            o = writeCageCellsInfo(buf, dv, o, ci);
+            const wU = (a) => { dv.setUint32(o, a.length >>> 0, true); o += 4; for (const v of a) { dv.setUint32(o, v >>> 0, true); o += 4; } };
+            wU(selV); wU(selS); wU(selC);
+            const bytes = runBytePacket(ex.frame_wasm_spline_extrude_v1, buf);
+            const d2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            if (bytes.byteLength < 9 || d2.getUint32(0, true) !== 0x4f584553) throw new Error('Invalid SEXO response');
+            const ref = { o: 4 };
+            const r32 = () => { const v = d2.getUint32(ref.o, true); ref.o += 4; return v; };
+            const rStr = () => { const n = r32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+            const status = r32(), changed = bytes[ref.o++] !== 0, error = rStr();
+            const c = readCageRecord(bytes, d2, ref);
+            readCageCellsInfo(bytes, d2, ref, c.cage, c.sIds);
+            const railCount = r32(), nCopies = r32(), edgeCopies = new Map();
+            for (let i = 0; i < nCopies; i++) { const k = rStr(), v = rStr(); edgeCopies.set(k, v); }
+            const nCap = r32(), capEdges = new Array(nCap);
+            for (let i = 0; i < nCap; i++) capEdges[i] = rStr();
+            const nSel = r32(), nextSelection = new Array(nSel);
+            for (let i = 0; i < nSel; i++) nextSelection[i] = rStr();
+            return { status, changed, error, data: c.cage, railCount, edgeCopies, capEdges, nextSelection };
+        },
+
         morphAnchor(p, center, preferred = []) {
             return morphHelpers.morphAnchor(ex, allocBytes, takeBytesHandle, p, center, preferred);
         },
@@ -5229,7 +5279,7 @@ export async function loadFrameWasm(wasmSource) {
         return { _handle: handle, _data: data, _segmentIds: segmentIds, _options: options, _flexible: flexible, mode: is3D ? '3d' : 'planar', plane, analysis };
     }
     function packSox1(data, segmentIds, options) {
-        return packOutlineCageReq('SOX1', options?.distance ?? 0, true, data, segmentIds, options, false);
+        return packOutlineCageReq('SOX1', options?.distance ?? 0, true, data, segmentIds, options, !!options?.inner);
     }
     function unpackSoxo(bytes) {
         const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

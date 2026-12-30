@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-s9nRKJ+3HoyI8ZtMOKahzx0TN2ZLd6QWg2IV9SkIzMA=">
-<meta name="frame-version" content="2026 30 dec 05:30">
+<meta name="frame-wasm" content="sha256-ordwBAWy0VazJucdPt1HApYiKMOPY64e38oJI7TTIZY=">
+<meta name="frame-version" content="2026 30 dec 06:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -25288,15 +25288,19 @@ const FrameGeometry=(()=>{
   worker.clearBooleanPool=()=>trimBooleanPool(0);
   async function outline(n,distance,segments,inner=false){
     n=FrameSpline.sourceNode(n)||n;if(!FrameSpline.isEditable(n)||!n.splineData)throw Error('Choose an editable spline');
-    if(!Number.isFinite(distance))throw Error('Outline distance must be finite');
-    const data=n.splineData,ids=segments||outlineSegments(n);if(!ids.length||ids.some(id=>!data.segments[id]))throw Error('Choose valid spline segments');
-    const token=frameValueKey(data),result=await worker('outline',{data,segments:ids,options:{distance}});
+    const morph=FrameMorph.tagOf(n)||FrameMorph.tagOf(node(n.parent));
+    const data=n.splineData;
+    const plan=globalThis.frameWasm.splineEditPlan(data,{
+      op:'outline',distance,inner:!!inner,morphLocked:!!(morph&&morph.params.mode!=='Modelling'),
+      hasExplicitSegments:segments!==undefined,segments:segments||[],
+      selection:FrameSpline.editingHash===n.nativeHash?[...FrameSpline.selection()]:[],
+      cells:FrameSpline.cells(data)
+    });
+    if(plan.status!==0)throw Object.assign(Error(plan.error||'Choose valid spline segments'),{code:plan.status===4?'UNSUPPORTED':'INVALID_ARGUMENT'});
+    const ids=plan.segments;
+    if(Math.abs(distance)<1e-12)return {id:n.nativeHash,report:{distance:0,inner:!!inner,inputCurves:0,generatedCurves:0,outputSegments:0},generated:{components:[]}};
+    const token=frameValueKey(data),result=await worker('outline',{data,segments:ids,options:{distance,inner:!!inner}});
     if(!nodes.includes(n)||frameValueKey(n.splineData)!==token)throw Error('Spline changed during Outline');
-    if (inner) innerOutline(result, data, ids);
-    if (result.data.sourceCells) {
-      delete result.data.sourceCells;
-      result.data.version = 2;
-    }
     const keys = [...FrameSpline.selection(n.nativeHash)];
     commit(() => n.splineData = result.data);
     FrameSpline.request();
@@ -25307,43 +25311,18 @@ const FrameGeometry=(()=>{
     );
     return { id: n.nativeHash, report: result.report, generated: result.generated };
   }
-  function innerOutline(result, base, ids) {
-    if (!result.generated?.segments.length) return;
-    const d = result.data, K = FrameSpline.K(),
-      corners = new Set(ids.flatMap(id => [base.segments[id].a, base.segments[id].b])),
-      created = result.generated.vertices, candidates = new Map();
-    for (const component of result.generated.components) {
-      for (const id of component.sourceSegments || [])
-        for (const v of [base.segments[id].a, base.segments[id].b]) {
-        if (!candidates.has(v)) candidates.set(v, new Set());
-        for (const w of component.vertices) candidates.get(v).add(w);
-      }
-    }
-    for (const v of corners) {
-      const p = base.vertices[v],
-        options = [...candidates.get(v) || created].filter(w => d.vertices[w] && w !== v),
-        w = options.sort((a, b) => Math.hypot(...d.vertices[a].map((x, k) => x - p[k])) - Math.hypot(
-          ...d.vertices[b].map((x, k) => x - p[k])
-        ))[0];
-      if (!w) continue;
-      if (!d.vertices[v]) d.vertices[v] = p.slice();
-      if (!Object.values(d.segments).some(e => e.a === v && e.b === w || e.a === w && e.b === v))
-        K.addSplineSegment(d, K.addSplineSequence(d), v, w);
-    }
-    delete d.sourceCells;
-    d.version = 2;
-  }
   let tool=null;
   function outlineSegments(n){
     n = FrameSpline.sourceNode(n) || n;
     const d = n?.splineData;
     if (!d || FrameSpline.editingHash !== n.nativeHash)
       return [];
-    const keys = FrameSpline.selection(),
-      vs = new Set([...keys].filter(v => d.vertices[v])), ids = FrameSpline.componentEdges(d, keys);
-    for (const [id, e] of Object.entries(d.segments))
-      if (vs.has(e.a) && vs.has(e.b)) ids.add(id);
-    return [...ids];
+    const plan = globalThis.frameWasm.splineEditPlan(d, {
+      op: 'outline', distance: 1, inner: false, hasExplicitSegments: false,
+      selection: [...FrameSpline.selection()],
+      cells: FrameSpline.cells(d)
+    });
+    return plan.status === 0 ? plan.segments : [];
   }
   function outlineDialog() {
     frameEngine.cancelPolygonTool?.();
@@ -25367,17 +25346,12 @@ const FrameGeometry=(()=>{
           const distance = t.distance,
             result = distance === 0 ? { data: structuredClone(t.base) }:
             await worker('outline',
-            { ...t.worker ? {}: { data: t.base, segments: t.ids }, options: { distance } },
+            { ...t.worker ? {}: { data: t.base, segments: t.ids }, options: { distance, inner: !!t.inner } },
             [],
             t
           );
           if (tool !== t || !nodes.includes(t.n)) return;
           if (done !== t.revision) continue;
-          if (t.inner) innerOutline(result, t.base, t.ids);
-          if (result.data.sourceCells) {
-            delete result.data.sourceCells;
-            result.data.version = 2;
-          }
           t.n.splineData = result.data;
           FrameSpline.request();
           await FrameSpline.flush();
@@ -25536,32 +25510,44 @@ const FrameGeometry=(()=>{
     );
     return true;
   }
-async function bevelBase(n,edges,vertices){
+async function bevelBase(n,edges,vertices,size=1,round=true){
   const source=FrameSpline.sourceNode(n)||n;
-  if(!source.splineData)throw Error('Bevel requires an editable spline cage');
-  const keys = FrameSpline.selection(source.nativeHash), data = source.splineData,
-    selectedEdges = [...FrameSpline.componentEdges(data, keys)],
-    chosen = vertices || [...keys].filter(k => data.vertices[k]),
-    curve = !!chosen.length && !edges?.length || source.type === 'spline' &&
-    node(source.parent)?.type !== 'spline_patch' && !edges?.length && !selectedEdges.length;
-  if (vertices && (!vertices.length || vertices.some(v => !data.vertices[v])))
-    throw Error('Choose valid spline vertices');
+  if(!source.splineData)throw Object.assign(Error('Bevel requires an editable spline cage'),{code:'INVALID_ARGUMENT'});
+  const keys = FrameSpline.selection(source.nativeHash), data = source.splineData;
+  const morph = FrameMorph.tagOf(source) || FrameMorph.tagOf(node(source.parent));
+  const plan = globalThis.frameWasm.splineEditPlan(data, {
+    op: 'bevel',
+    size,
+    round: !!round,
+    isPatchSurface: source.type !== 'spline',
+    parentIsPatch: node(source.parent)?.type === 'spline_patch',
+    morphLocked: !!(morph && morph.params.mode !== 'Modelling'),
+    hasExplicitVertices: vertices !== undefined,
+    vertices: vertices || [],
+    hasExplicitEdges: edges !== undefined,
+    edges: edges || [],
+    selection: [...keys],
+    cells: FrameSpline.cells(data)
+  });
+  if (plan.status !== 0 && plan.status !== 1)
+    throw Object.assign(Error(plan.error || 'Choose valid spline vertices'), { code: plan.status === 4 ? 'UNSUPPORTED' : 'INVALID_ARGUMENT' });
   return {
     data: structuredClone(data),
-    curve,
-    vertices: chosen,
-    edges: edges?.length ? edges : selectedEdges.length ? selectedEdges : Object.keys(data.segments),
+    curve: plan.curve,
+    vertices: plan.vertices,
+    edges: plan.segments,
     keys: [...keys]
   };
 }
 async function bevel(n,size,edges,round=true,input=null,vertices){
   const source = FrameSpline.sourceNode(n) || n;
   if (!source?.splineData)
-    throw Error('Bevel requires an editable spline cage');
+    throw Object.assign(Error('Bevel requires an editable spline cage'), { code: 'INVALID_ARGUMENT' });
   if (!Number.isFinite(size) || size < 0)
-    throw Error('Bevel size must be nonnegative');
+    throw Object.assign(Error('Bevel size must be nonnegative'), { code: 'INVALID_ARGUMENT' });
+  const hash=n.nativeHash,space=frameEngine.scene,version=space.meshes.find(m=>m.hashId===hash)?.version,base=input||await bevelBase(n,edges,vertices,size,round);
   if (size === 0 && !input) return { id: n.nativeHash, report: { amount: 0 } };
-  const hash=n.nativeHash,space=frameEngine.scene,version=space.meshes.find(m=>m.hashId===hash)?.version,base=input||await bevelBase(n,edges,vertices),before=snapshot();
+  const before=snapshot();
   const result=size===0?{data:structuredClone(base.data),report:{amount:0}}:await worker('bevel',{...base,size,round});
   if(frameEngine.scene!==space||!nodes.includes(n)||n.nativeHash!==hash||space.meshes.find(m=>m.hashId===hash)?.version!==version)throw Error('Geometry changed during Bevel');
   frameUITransaction++;
@@ -27033,7 +27019,7 @@ const FrameMorph=(()=>{
     const t = tagOf(n);
     if (!t) return null;
     if (t.params.mode !== 'Modelling')
-      throw Error('Use Morph Modelling before changing topology');
+      throw Object.assign(Error('Use Morph Modelling before changing topology'), { code: 'UNSUPPORTED' });
     const ref = await reference(n, t);
     return { model: model(n, t, ref), ids: t.vertexIds?.slice() || Object.keys(ref.vertices) };
   }
@@ -29556,122 +29542,34 @@ if (drawing) {
     }
     return true;
   }
-  function copySplineEdges(d, base, vertices, edges, K0) {
-    // Only compact local endpoint slots cross the boundary. The plan also
-    // applies to Shift's new frontier before the host replaces its cap.
-    const slots = new Map(), rows = new Uint32Array(edges.size * 2);
-    let at = 0;
-    for (const id of edges) {
-      const e = base.segments[id];
-      for (const v of [e.a, e.b]) {
-        if (!slots.has(v)) slots.set(v, slots.size);
-        rows[at++] = slots.get(v);
-        vertices.add(v);
-      }
-    }
-    globalThis.frameWasm.splineCopyPlan(rows);
-
-    const map = new Map(), created = [], edgeCopies = new Map(), start = d.sequences.length;
-    for (const v of vertices) {
-      const copy = K0.addSplineVertex(d, base.vertices[v]);
-      map.set(v, copy);
-      if (base.freeHandles[v]) d.freeHandles[copy] = structuredClone(base.freeHandles[v]);
-    }
-    for (const id of edges) {
-      const q = K0.addSplineSequence(d), e = base.segments[id];
-      const copy = K0.addSplineSegment(d, q, map.get(e.a), map.get(e.b), e.ha, e.hb);
-      const span = d.segments[copy];
-      if (e.soft !== undefined) span.soft = e.soft;
-      if (e.boundary !== undefined) span.boundary = e.boundary;
-      if (e.approximation) span.approximation = structuredClone(e.approximation);
-      created.push(copy);
-      edgeCopies.set(id, copy);
-    }
-
-    // The first selected span of each path supplies its sequence ID. Seeds
-    // increase, so compact only the provisional tail, keeping older IDs live.
-    let write = start, last = -1, q;
-    for (let i = 0; i < rows.length; i += 2) {
-      const span = d.segments[created[rows[i] & 0x7fffffff]], seed = rows[i + 1] & 0x7fffffff;
-      if (rows[i] >>> 31) {
-        [span.a, span.b] = [span.b, span.a];
-        [span.ha, span.hb] = [span.hb, span.ha];
-      }
-      if (last !== seed) {
-        last = seed;
-        q = d.sequences[start + seed];
-        d.sequences[write++] = q;
-        q.closed = !!(rows[i + 1] >>> 31);
-        q.first = span.a;
-        q.segments.length = 0;
-      }
-      span.sequence = q.id;
-      q.segments.push(span.id);
-    }
-    d.sequences.length = write;
-    return {map, created, edgeCopies};
-  }
   function prepareDragTopology(g,kind){
     if (g.topology || g.plan.handles.length || g.plan.free.length)
       return;
-    const d = g.n.splineData, base = g.data, K0 = K(), keys = selection(),
-      edges = componentEdges(base, keys), vertices = new Set(g.plan.vertices);
-    if (!edges.size) {
-      for (const [id, e] of Object.entries(base.segments))
-        if (vertices.has(e.a) && vertices.has(e.b)) edges.add(id);
+    const d = g.n.splineData, base = g.data, keys = selection();
+    const selSegs = [], selCells = [];
+    for (const k of keys) {
+      if (Object.hasOwn(base.segments, k)) selSegs.push(k);
+      else if (/^cell:(\d+)$/.test(k)) { const ci = +k.slice(5); if (Number.isSafeInteger(ci) && ci <= 0xffffffff) selCells.push(ci); }
     }
-    const inferredCells = kind === 'extrude' ?
-      cells(base).flatMap((c, i) => c.loops.every(l => l.every(r => edges.has(r.edge))) ? ['cell:' + i] : []) :
-      [];
-    if (!edges.size) return;
-    const {map, created, edgeCopies} = copySplineEdges(d, base, vertices, edges, K0);
-    if (kind === 'extrude') {
-        // The cap topology is replaced here, before deletion reaches the WASM kernel.
-        delete d.sourceCells;d.version=2;
-        const cells = FrameSpline.cells(base),
-          chosen = new Set([...keys, ...inferredCells].filter(k => k.startsWith('cell:')).map(
-            k => +k.slice(5)
-          )), perimeter = new Map();
-        if (chosen.size)
-          for (const i of chosen)
-          for (const loop of cells[i].loops)
-          for (const r of loop) {
-          const old = perimeter.get(r.edge);
-          perimeter.set(r.edge, { ref: r, count: (old?.count || 0) + 1 });
-        } else
-          for (const id of edges)
-          perimeter.set(id, { ref: { edge: id, reversed: false }, count: 1 });
-        const borderVertices = new Set();
-        for (const { ref, count } of perimeter.values()) {
-          const e = d.segments[ref.edge];
-          if (count === 1) {
-            if (chosen.size) {
-              e.boundary = false;
-              d.segments[edgeCopies.get(ref.edge)].boundary = false;
-            }
-            borderVertices.add(e.a);
-            borderVertices.add(e.b);
-          } else delete d.segments[ref.edge];
-        }
-        for (const v of borderVertices)
-          K0.addSplineSegment(d, K0.addSplineSequence(d), v, map.get(v));
-        const usedVertices = new Set(Object.values(d.segments).flatMap(e => [e.a, e.b]));
-        for (const v of vertices)
-          if (!usedVertices.has(v)) {
-          delete d.vertices[v];
-          delete d.freeHandles[v];
-        }
-        K0.deleteSplineElements(d, {});
-        g.capEdges = chosen.size ? new Set(created) : null;
-      }
+    const res = globalThis.frameWasm.splineExtrude(base, {
+      extrude: kind === 'extrude',
+      vertexMode: canvas.dataset.elementMode === 'vertex',
+      selVerts: [...g.plan.vertices],
+      selSegs,
+      selCells
+    });
+    if (!res.changed) return;
+    Object.assign(d, res.data);
+    if (!res.data.sourceCells) delete d.sourceCells;
+    if (kind === 'extrude') g.capEdges = res.capEdges.length ? new Set(res.capEdges) : null;
 
-    edit.selection=new Set(canvas.dataset.elementMode==='vertex'?[...map.values()]:created);
-  window.frameEngine.noteSplineTopology(g.n.nativeHash, edgeCopies);
-  cellCache.delete(d);
-  g.topology = true;
-  g.data = structuredClone(d);
-  g.plan = editPlan(d, edit.selection);
-  window.frameEngine.setSplineDisplay(g.n.nativeHash, d, false).then(refresh);
+    edit.selection = new Set(res.nextSelection);
+    window.frameEngine.noteSplineTopology(g.n.nativeHash, res.edgeCopies);
+    cellCache.delete(d);
+    g.topology = true;
+    g.data = structuredClone(d);
+    g.plan = editPlan(d, edit.selection);
+    window.frameEngine.setSplineDisplay(g.n.nativeHash, d, false).then(refresh);
   }
   function prepareTransformTopology(t,kind){if(t.topology||t.plan.handles.length||t.plan.free.length)return;prepareDragTopology(t,kind);}
   function move(e) {
@@ -29843,16 +29741,35 @@ if (drawing) {
       });
   }
   function toggleBorder() {
-    const targets = borderTargets(),
-      enabled = targets.some(({ n, segments }) => segments.some(
-        id => !n.splineData.segments[id].boundary
-      ));
+    const targets = borderTargets();
     if (!targets.length) return;
+    const enabled = targets.some(({ n, segments }) => segments.some(
+      id => !n.splineData.segments[id].boundary
+    ));
+    const wasm = globalThis.frameWasm || globalThis.FrameWasmCore;
+    const planned = [];
+    for (const { n, segments } of targets) {
+      const morph = FrameMorph.tagOf(n) || FrameMorph.tagOf(node(n.parent));
+      const plan = wasm.splineEditPlan(n.splineData, {
+        op: 'border',
+        morphLocked: !!(morph && morph.params.mode !== 'Modelling'),
+        hasExplicitEnable: true,
+        enabled,
+        segments
+      });
+      if (plan.status === 4) throw Object.assign(Error(plan.error || 'Spline topology changes require Morph Modelling mode'), { code: 'UNSUPPORTED' });
+      if (plan.status !== 0) throw Object.assign(Error(plan.error || 'Choose valid spline segments'), { code: 'INVALID_ARGUMENT' });
+      if (plan.segments.some(id => Boolean(n.splineData.segments[id].boundary) !== plan.borderEnabled))
+        planned.push({ n, segments: plan.segments, enabled: plan.borderEnabled, clearSourceCells: plan.clearSourceCells });
+    }
+    if (!planned.length) return;
     commit(() => {
-        for (const { n, segments } of targets) {
-          for (const id of segments) n.splineData.segments[id].boundary = enabled;
-          delete n.splineData.sourceCells;
-          n.splineData.version = 2;
+        for (const { n, segments, enabled: flag, clearSourceCells } of planned) {
+          for (const id of segments) n.splineData.segments[id].boundary = flag;
+          if (clearSourceCells) {
+            delete n.splineData.sourceCells;
+            n.splineData.version = 2;
+          }
           cellCache.delete(n.splineData);
           FrameMorph.afterEdit(n);
         }
@@ -29861,33 +29778,81 @@ if (drawing) {
     refresh();
   }
   function deleteComponents(n,keys){
-    const base=n.splineData,vertices=[...keys].filter(key=>Object.hasOwn(base.vertices,key)),segments=[...componentEdges(base,keys)];
+    const base=n.splineData;
     const morph=FrameMorph.tagOf(n)||FrameMorph.tagOf(node(n.parent));
-    if(morph&&morph.params.mode!=='Modelling')throw Error('Spline topology changes require Morph Modelling mode');
-    commit(()=>{
-      const data=structuredClone(base);n.splineData=data;
-      if(vertices.length||segments.length)K().deleteSplineElements(data,{vertices,segments});
-      for(const key of keys){
-        const handle=/^h:(.+):(h[ab])$/.exec(key),free=/^free:(.+):(in|out)$/.exec(key);
-        if(handle&&data.segments[handle[1]])data.segments[handle[1]][handle[2]]=[0,0,0];
-        if(free&&data.freeHandles?.[free[1]])data.freeHandles[free[1]][free[2]]=[0,0,0];
+    const wasm=globalThis.frameWasm||globalThis.FrameWasmCore;
+    const plan=wasm.splineEditPlan(base,{
+      op:'delete',
+      morphLocked:!!(morph&&morph.params.mode!=='Modelling'),
+      ownerSelected:selected.has(n.id),
+      elemMode:canvas.dataset.elementMode||'object',
+      keys:[...keys],
+      cells:cells(base)
+    });
+    if(plan.status===4)throw Object.assign(Error(plan.error||'Spline topology changes require Morph Modelling mode'),{code:'UNSUPPORTED'});
+    if(plan.status!==0)return;
+    const data=structuredClone(base);
+    if(plan.vertices.length||plan.segments.length)K().deleteSplineElements(data,{vertices:plan.vertices,segments:plan.segments});
+    for(const zh of plan.zeroHandles){
+      if(zh.kind<=1&&data.segments[zh.id])data.segments[zh.id][zh.kind===0?'ha':'hb']=[0,0,0];
+      else if(zh.kind>=2&&data.freeHandles?.[zh.id])data.freeHandles[zh.id][zh.kind===2?'in':'out']=[0,0,0];
+    }
+    const removeOwner=!Object.keys(data.segments).length;
+    let delPlan=null,removedIds=null,removedHashes=null,afterSelection=null,afterPrimary=null;
+    if(removeOwner){
+      const selectionOrder=nodes.filter(q=>selected.has(q.id)).map(q=>q.id);
+      delPlan=wasm.planDelete(nodes,[n.id],selectionOrder,focusId,frameLookupNode,{deleteSubtrees:true,useDocumentSolo:true});
+      if(delPlan.status===0&&delPlan.deleteOrder.length){
+        removedIds=new Set();removedHashes=new Set();
+        for(const s of delPlan.deleteOrder){
+          const q=nodes[s];
+          if(q){removedIds.add(q.id);if(q.nativeHash)removedHashes.add(q.nativeHash);}
+        }
+        if(removedHashes.size)window.frameEngine?.preflightDeleteTargetFreeze?.(removedHashes);
+        afterSelection=delPlan.afterSelection.map(s=>nodes[s].id);
+        afterPrimary=delPlan.afterPrimary!==0xffffffff?nodes[delPlan.afterPrimary].id:null;
       }
+    }
+    commit(()=>{
+      n.splineData=data;
       edits.get(n.nativeHash)?.selection.clear();if(edit?.hash===n.nativeHash)edit.selection.clear();
-      if(!Object.keys(data.segments).length){
-        nodes=nodes.filter(q=>q!==n);window.frameEngine.removeSpline(n.nativeHash);states.delete(n.id);
-        edits.delete(n.nativeHash);if(edit?.hash===n.nativeHash)edit=null;
-        selected.delete(n.id);if(focusId===n.id)focusId=anchorId=null;
+      if(removeOwner&&delPlan&&removedIds){
+        const poseOwner=frameCurves.morphPose?.owner;
+        if(poseOwner&&removedIds.has(poseOwner)){FrameMorph.closePose(false);frameShowCurves(false);}
+        nodes=nodes.filter((_,i)=>!delPlan.removedMask[i]);
+        frameWithdrawChannels(removedIds);
+        for(const id of removedIds)states.delete(id);
+        for(const h of removedHashes){
+          window.frameEngine?.removeSpline?.(h);
+          edits.delete(h);
+          if(edit?.hash===h)edit=null;
+        }
+        for(const k of [...selectedTags])if(removedIds.has(k.slice(0,k.lastIndexOf(':'))))selectedTags.delete(k);
+        if(selectedTag&&removedIds.has(selectedTag.owner))selectedTag=null;
+        if(delPlan.selectionChanged){
+          selected=new Set(afterSelection);
+          focusId=anchorId=afterPrimary;
+        }else if(focusId&&removedIds.has(focusId)){
+          focusId=anchorId=afterPrimary;
+        }
+        if(delPlan.soloExited){
+          wasm.solo?.clear?.();
+          if(typeof frameInvalidateSoloCache==='function')frameInvalidateSoloCache();
+          if(typeof frameSyncSoloUI==='function')frameSyncSoloUI();
+        }else if(wasm.isReady?.()&&wasm.solo?.active?.()){
+          if(typeof frameInvalidateSoloCache==='function')frameInvalidateSoloCache();
+        }
       }
       FrameMorph.afterEdit(n);
     });
     cellCache.delete(base);request();refresh();
   }
-  function command(kind, vertices = null) {
+  function command(kind, vertices = null, targetNode = null) {
     if (kind === 'border') {
       toggleBorder();
       return;
     }
-    const n = editable(), d = n?.splineData;
+    const n = targetNode || editable(), d = n?.splineData;
     if (!d) return;
     if (kind === 'delete') return deleteComponents(n, selection(n.nativeHash));
     commit(() => {
@@ -29906,17 +29871,10 @@ if (drawing) {
     refresh();
   }
   function tangentVertices() {
-    const d = editable()?.splineData, vs = new Set();
+    const d = editable()?.splineData;
     if (!d) return [];
-    for (const key of selection())
-      if (d.vertices[key]) vs.add(key);
-    else if (key.startsWith('free:'))
-      vs.add(key.match(/^free:(.+):(in|out)$/)[1]);
-    else if (key.startsWith('h:')) {
-      const [, id, side] = key.match(/^h:(.+):(h[ab])$/), e = d.segments[id];
-      if (e) vs.add(side === 'ha' ? e.a : e.b);
-    }
-    return [...vs];
+    const plan = globalThis.frameWasm.splineEditPlan(d, { op: 'tangents', action: 'soft', keys: [...selection()] });
+    return plan.status === 0 ? plan.vertices : [];
   }
   function lineCut(n, result) {
     if (!result.changed) return result;
@@ -29994,22 +29952,10 @@ if (drawing) {
   function menuItems(vertices = tangentVertices()) {
     const d = editable()?.splineData;
     if (!d || !vertices.length) return [];
-    const chosen = tangentVertices(), stars = new Map();
-    for (const v of [...vertices, ...chosen]) stars.set(v, {in:false,out:false,live:false,zero:false});
-    const note = (star, h) => { star[Math.hypot(...h) > 1e-12 ? 'live' : 'zero'] = true; };
-    for (const id in d.segments) {
-      const e = d.segments[id], a = stars.get(e.a), b = stars.get(e.b);
-      if (a) { a.out = true; note(a, e.ha); }
-      if (b) { b.in = true; note(b, e.hb); }
-    }
-    for (const [v,star] of stars) {
-      const f = d.freeHandles[v];
-      if (f && !star.in) note(star, f.in);
-      if (f && !star.out) note(star, f.out);
-    }
-    const soft = vertices.every(v => stars.get(v).live && !stars.get(v).zero),
-      items = [[soft ? 'Hard' : 'Soft', () => command(soft ? 'hard' : 'soft', vertices)]];
-    if (chosen.some(v => stars.get(v).live))
+    const chosen = tangentVertices();
+    const plan = globalThis.frameWasm.splineEditPlan(d, { op: 'tangentMenu', vertices, chosenVertices: chosen });
+    const items = [[plan.showHard ? 'Hard' : 'Soft', () => command(plan.showHard ? 'hard' : 'soft', vertices)]];
+    if (plan.showEqual)
       items.push(['Equal Tangents', () => command('equal', chosen)]);
     return items;
   }
@@ -37802,7 +37748,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
         const buf=new Uint8Array(sz),dv=new DataView(buf.buffer);let o=0;
         buf[o++]=0x53;buf[o++]=0x4f;buf[o++]=0x58;buf[o++]=0x31;
         dv.setFloat64(o,Number(options?.distance??0),true);o+=8;
-        buf[o++]=(hasN?1:0)|(hasT?2:0)|(hasFT?4:0);
+        buf[o++]=(hasN?1:0)|(hasT?2:0)|(hasFT?4:0)|(options?.inner?8:0);
         if(hasN){dv.setFloat64(o,+options.normal[0],true);o+=8;dv.setFloat64(o,+options.normal[1],true);o+=8;dv.setFloat64(o,+options.normal[2],true);o+=8;}
         if(hasT){dv.setFloat64(o,+options.tolerance,true);o+=8;}
         if(hasFT){dv.setFloat64(o,+options.fitTolerance,true);o+=8;}
@@ -38305,6 +38251,93 @@ const {FrameWasmCore,measureClearance}=(()=>{
         const cc=r32();for(let i=0;i<cc;i++){const cid=rStr(),cname=rStr(),areaMm2=r64(),perimeterMm=r64(),widthMm=r64(),heightMm=r64(),minGapToPeerMm=r64(),minGapToEdgeMm=r64(),fl=bytes[ref.o++],consumerCount=r32(),cn=r32(),consumerIds=[];for(let j=0;j<cn;j++)consumerIds.push(rStr());out.contours.push({id:cid,name:cname,areaMm2,perimeterMm,widthMm,heightMm,minGapToPeerMm,minGapToEdgeMm,consumed:(fl&1)!==0,spare:(fl&2)!==0,outOfBounds:(fl&4)!==0,consumerCount,consumerIds});}
         const vc=r32();for(let i=0;i<vc;i++)out.clearanceViolations.push({kind:rStr(),idA:rStr(),nameA:rStr(),idB:rStr(),nameB:rStr(),gapMm:r64(),requiredMm:r64(),overlapping:bytes[ref.o++]!==0,pointA:[r64(),r64(),r64()],pointB:[r64(),r64(),r64()]});
         return out;
+      },
+      splineExtrude(ex,mem,err,alloc,takeBytes,data,opts={}){
+        const rec=encCage(data||{}),ci=encCells(data,rec.sIdx);
+        const mapIds=(arr,map)=>{const out=[];for(const x of (arr||[])){if(typeof x==='number'){if(Number.isInteger(x)&&x>=0&&x<=0xffffffff)out.push(x>>>0);}else if(map.has(x))out.push(map.get(x));}return out;};
+        const selV=mapIds(opts.selVerts,rec.vIdx),selS=mapIds(opts.selSegs,rec.sIdx);
+        const selC=(opts.selCells||[]).filter(c=>Number.isInteger(c)&&c>=0&&c<=0xffffffff).map(c=>c>>>0);
+        const hasShift=Array.isArray(opts.shift)&&opts.shift.length>=3;
+        const sz=32+rec.size+ci.sz+12+(selV.length+selS.length+selC.length)*4;
+        const buf=new Uint8Array(sz),dv=new DataView(buf.buffer);let o=0;
+        buf[o++]=0x53;buf[o++]=0x45;buf[o++]=0x58;buf[o++]=0x31;
+        buf[o++]=(opts.extrude?1:0)|(opts.vertexMode?2:0)|(hasShift?4:0);buf[o++]=0;buf[o++]=0;buf[o++]=0;
+        dv.setFloat64(o,hasShift?+opts.shift[0]:0,true);o+=8;
+        dv.setFloat64(o,hasShift?+opts.shift[1]:0,true);o+=8;
+        dv.setFloat64(o,hasShift?+opts.shift[2]:0,true);o+=8;
+        o=wrCage(buf,dv,o,rec);o=wrCells(buf,dv,o,ci);
+        const wU=a=>{dv.setUint32(o,a.length>>>0,true);o+=4;for(const v of a){dv.setUint32(o,v>>>0,true);o+=4;}};
+        wU(selV);wU(selS);wU(selC);
+        const pIn=alloc(buf);let bytes;
+        try{const h=ex.frame_wasm_spline_extrude_v1(pIn,buf.byteLength>>>0);if(!h)throw Error(err());bytes=takeBytes(h);}finally{ex.frame_wasm_free(pIn);}
+        const d2=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+        if(bytes.byteLength<9||d2.getUint32(0,true)!==0x4f584553)throw Error('Invalid SEXO response');
+        const ref={o:4},r32=()=>{const v=d2.getUint32(ref.o,true);ref.o+=4;return v;},rStr=()=>{const n=r32(),s=n?td.decode(bytes.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};
+        const status=r32(),changed=bytes[ref.o++]!==0,error=rStr();
+        const c=rdCage(bytes,d2,ref);rdCells(bytes,d2,ref,c.cage,c.sIds);
+        const railCount=r32(),nCopies=r32(),edgeCopies=new Map();
+        for(let i=0;i<nCopies;i++){const k=rStr(),v=rStr();edgeCopies.set(k,v);}
+        const nCap=r32(),capEdges=new Array(nCap);for(let i=0;i<nCap;i++)capEdges[i]=rStr();
+        const nSel=r32(),nextSelection=new Array(nSel);for(let i=0;i<nSel;i++)nextSelection[i]=rStr();
+        return {status,changed,error,data:c.cage,railCount,edgeCopies,capEdges,nextSelection};
+      },
+      stockAuditBatch(ex,mem,err,alloc,takeBytes,sheets=[],opts={}){
+        const prepSheet=sh=>{
+          const idB=te.encode(String(sh.id??'')),nameB=te.encode(String(sh.name??''));
+          const sRec=encCage(sh.sheetCage||{}),sWm=sh.worldMatrix?.length===16?sh.worldMatrix:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+          const contours=(sh.contours||[]).map(c=>{
+            const cidB=te.encode(String(c.id??'')),cnameB=te.encode(String(c.name??''));
+            const cids=(c.consumerIds||[]).map(s=>te.encode(String(s)));
+            const rec=encCage(c.cage||{}),wm=c.worldMatrix?.length===16?c.worldMatrix:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+            let csz=8+cidB.byteLength+cnameB.byteLength+8+8+128+rec.size;for(const b of cids)csz+=4+b.byteLength;
+            return {cidB,cnameB,cids,rec,wm,cs:Number.isFinite(+c.coordScale)?+c.coordScale:1,cc:(c.consumerCount??cids.length)>>>0,csz};
+          });
+          let ssz=8+idB.byteLength+nameB.byteLength+8+128+sRec.size+4;for(const c of contours)ssz+=c.csz;
+          return {idB,nameB,sRec,sWm,cs:Number.isFinite(+sh.coordScale)?+sh.coordScale:1,contours,ssz};
+        };
+        const prepped=(sheets||[]).map(prepSheet);
+        let sz=28;for(const s of prepped)sz+=s.ssz;
+        const buf=new Uint8Array(sz),d=new DataView(buf.buffer);let o=0;
+        const wS=b=>{d.setUint32(o,b.byteLength>>>0,true);o+=4;buf.set(b,o);o+=b.byteLength;};
+        buf[o++]=0x53;buf[o++]=0x54;buf[o++]=0x4b;buf[o++]=0x42;
+        buf[o++]=opts.checkSheetEdge?1:0;buf[o++]=0;buf[o++]=0;buf[o++]=0;
+        d.setFloat64(o,opts.cutterAllowanceMm===undefined?0:+opts.cutterAllowanceMm,true);o+=8;
+        d.setFloat64(o,opts.edgeAllowanceMm===undefined?0:+opts.edgeAllowanceMm,true);o+=8;
+        d.setUint32(o,prepped.length>>>0,true);o+=4;
+        for(const s of prepped){
+          wS(s.idB);wS(s.nameB);d.setFloat64(o,s.cs,true);o+=8;
+          for(let k=0;k<16;k++){d.setFloat64(o,+s.sWm[k]||0,true);o+=8;}
+          o=wrCage(buf,d,o,s.sRec);
+          d.setUint32(o,s.contours.length>>>0,true);o+=4;
+          for(const c of s.contours){
+            wS(c.cidB);wS(c.cnameB);d.setFloat64(o,c.cs,true);o+=8;d.setUint32(o,c.cc,true);o+=4;d.setUint32(o,c.cids.length>>>0,true);o+=4;
+            for(const b of c.cids)wS(b);
+            for(let k=0;k<16;k++){d.setFloat64(o,+c.wm[k]||0,true);o+=8;}
+            o=wrCage(buf,d,o,c.rec);
+          }
+        }
+        const pIn=alloc(buf);let bytes;
+        try{const h=ex.frame_wasm_stock_audit_batch_v1(pIn,buf.byteLength>>>0);if(!h)throw Error(err());bytes=takeBytes(h);}finally{ex.frame_wasm_free(pIn);}
+        const d2=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+        if(bytes.byteLength<12||d2.getUint32(0,true)!==0x4f425453)throw Error('Invalid STBO response');
+        const ref={o:4},r32=()=>{const v=d2.getUint32(ref.o,true);ref.o+=4;return v;},r64=()=>{const v=d2.getFloat64(ref.o,true);ref.o+=8;return v;};
+        const rStr=()=>{const n=r32(),s=n?td.decode(bytes.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};
+        const status=r32(),error=rStr(),cutterAllowanceMm=r64(),edgeAllowanceMm=r64();
+        const sheetCount=r32(),installedCount=r32(),spareCount=r32(),violationCount=r32();
+        const summary={sheetCount,sheetAreaMm2:r64(),installedAreaMm2:r64(),spareAreaMm2:r64(),totalUsedAreaMm2:r64(),wasteAreaMm2:r64(),installedYieldPct:r64(),spareYieldPct:r64(),totalYieldPct:r64(),installedCount,spareCount,violationCount};
+        const outSheets=[];
+        for(let si=0;si<sheetCount;si++){
+          const ok=bytes[ref.o++]!==0,serr=rStr(),id=rStr(),name=rStr();
+          const sh={ok,error:serr,id,name,sheetAreaMm2:r64(),sheetWidthMm:r64(),sheetHeightMm:r64(),installedAreaMm2:r64(),spareAreaMm2:r64(),totalUsedAreaMm2:r64(),wasteAreaMm2:r64(),installedYieldPct:r64(),spareYieldPct:r64(),totalYieldPct:r64(),installedCount:r32(),spareCount:r32(),cutterAllowanceMm:r64(),edgeAllowanceMm:r64(),minContourGapMm:r64(),contours:[],clearanceViolations:[]};
+          const cc=r32();for(let i=0;i<cc;i++){const cid=rStr(),cname=rStr(),areaMm2=r64(),perimeterMm=r64(),widthMm=r64(),heightMm=r64(),minGapToPeerMm=r64(),minGapToEdgeMm=r64(),fl=bytes[ref.o++],consumerCount=r32(),cn=r32(),consumerIds=[];for(let j=0;j<cn;j++)consumerIds.push(rStr());sh.contours.push({id:cid,name:cname,areaMm2,perimeterMm,widthMm,heightMm,minGapToPeerMm,minGapToEdgeMm,consumed:(fl&1)!==0,spare:(fl&2)!==0,outOfBounds:(fl&4)!==0,consumerCount,consumerIds});}
+          const vc=r32();for(let i=0;i<vc;i++)sh.clearanceViolations.push({kind:rStr(),idA:rStr(),nameA:rStr(),idB:rStr(),nameB:rStr(),gapMm:r64(),requiredMm:r64(),overlapping:bytes[ref.o++]!==0,pointA:[r64(),r64(),r64()],pointB:[r64(),r64(),r64()]});
+          outSheets.push(sh);
+        }
+        const nSp=r32(),spares=[];
+        for(let i=0;i<nSp;i++){const sh=outSheets[r32()],c=sh.contours[r32()];spares.push({sheetId:sh.id,sheetName:sh.name,id:c.id,name:c.name,areaMm2:c.areaMm2,widthMm:c.widthMm,heightMm:c.heightMm});}
+        const nVl=r32(),clearanceViolations=[];
+        for(let i=0;i<nVl;i++){const sh=outSheets[r32()],v=sh.clearanceViolations[r32()];clearanceViolations.push({sheetId:sh.id,sheetName:sh.name,...v});}
+        return {ok:status===0,status,error,units:'mm',cutterAllowanceMm,edgeAllowanceMm,summary,sheets:outSheets,spares,clearanceViolations};
       }
     };
   }
@@ -44167,6 +44200,8 @@ const {FrameWasmCore,measureClearance}=(()=>{
     splineOutlinePrepare(data,segmentIds,options={},flexible=true){requireReady();stats.splineOutlines++;return spHelpers.splineOutlinePrepare(ex,mem,lastErr,allocCopy,takeBytes,data,segmentIds,options,flexible);},
     splineOutlineFree(h){requireReady();return spHelpers.splineOutlineFree(ex,h);},
     splineOutlineApply(data,segmentIds,options={}){requireReady();stats.splineOutlines++;return spHelpers.splineOutlineApply(ex,mem,lastErr,allocCopy,takeBytes,data,segmentIds,options);},
+    splineExtrude(data,opts={}){requireReady();stats.splineAuthorOps++;return spHelpers.splineExtrude(ex,mem,lastErr,allocCopy,takeBytes,data,opts);},
+    stockAuditBatch(sheets,opts={}){requireReady();stats.ioOps++;return spHelpers.stockAuditBatch(ex,mem,lastErr,allocCopy,takeBytes,sheets,opts);},
     surfaceDistribute(positions,indices,count,seed){requireReady();stats.surfaceOps++;return spHelpers.surfaceDistribute(ex,mem,lastErr,allocCopy,takeBytes,positions,indices,count,seed);},
     decodeQuadPatch(bytes){return spHelpers.decodeQuadPatch(bytes);},
     surfaceRecognize(positions,indices,options={}){requireReady();stats.surfaceRecognitions++;return spHelpers.surfaceRecognize(ex,mem,lastErr,allocCopy,takeBytes,positions,indices,options);},
@@ -44478,6 +44513,228 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const h=ex.frame_wasm_author_plan_replace_v1(n?paTextPtr:0,n>>>0)>>>0;
       if(!h)throw Error(lastErr()||'authorPlanReplace failed');
       return takeBytes(h);
+    },
+    splineEditPlan(data,opts={}){
+      requireReady();stats.splineAuthorOps++;
+      const vIds=Object.keys(data?.vertices||{}),sIds=Object.keys(data?.segments||{});
+      const vIdx=new Map(),sIdx=new Map();
+      for(let i=0;i<vIds.length;i++)vIdx.set(vIds[i],i);
+      for(let i=0;i<sIds.length;i++)sIdx.set(sIds[i],i);
+      const opCode={delete:0,tangents:1,tangentMenu:2,lineCut:3,bevel:4,outline:5,border:6}[opts.op]??-1;
+      if(opCode<0)throw Error('Invalid splineEditPlan op');
+      const modeCode={object:0,vertex:1,edge:2,polygon:3}[opts.elemMode||'object']??0;
+      let subOp=0;
+      if(opCode===1)subOp=opts.action==='soft'?0:opts.action==='hard'?1:opts.action==='equal'?2:99;
+      else if(opCode===6)subOp=opts.enabled?1:0;
+      const flags=(opts.isPatchSurface?1:0)|(opts.parentIsPatch?2:0)|(opts.morphLocked?4:0)|
+        (opts.useSelection!==false?8:0)|(opts.visibleOnly?16:0)|(opts.surfaceShaded?32:0)|
+        (opts.ownerSelected?64:0)|((opts.round!==undefined?opts.round:opts.inner)?128:0);
+      const scalar=opCode===4?+(opts.size??0):(opCode===5?+(opts.distance??0):0);
+      const cellsList=opts.cells||data?.sourceCells||[];
+      const cellOffsets=[],cellEdges=[];
+      if(cellsList.length){
+        cellOffsets.push(0);
+        for(const c of cellsList){
+          for(const lp of (c?.loops||[]))for(const r of lp){const si=sIdx.get(r.edge);if(si!==undefined)cellEdges.push(si);}
+          cellOffsets.push(cellEdges.length);
+        }
+      }
+      const reqV=[],reqS=[],reqC=[],reqH=[],selV=[],selS=[],selC=[];
+      const parseKeyList=(list,outV,outS,outC,outH,strict)=>{
+        for(const k of (list||[])){
+          if(typeof k==='number'){if(Number.isInteger(k)&&k>=0&&k<=0xffffffff)outC.push(k);continue;}
+          if(vIdx.has(k)){outV.push(vIdx.get(k));continue;}
+          if(sIdx.has(k)){outS.push(sIdx.get(k));continue;}
+          if(typeof k==='string'&&/^cell:(\d+)$/.test(k)){const ci=+k.slice(5);if(Number.isSafeInteger(ci)&&ci<=0xffffffff)outC.push(ci);continue;}
+          if(typeof k==='string'&&k.startsWith('h:')){
+            const m=/^h:(.+):(h[ab])$/.exec(k);
+            if(m&&sIdx.has(m[1])){outH.push([sIdx.get(m[1]),m[2]==='ha'?0:1]);continue;}
+          }
+          if(typeof k==='string'&&k.startsWith('free:')){
+            const m=/^free:(.+):(in|out)$/.exec(k);
+            if(m&&vIdx.has(m[1])){outH.push([vIdx.get(m[1]),m[2]==='in'?2:3]);continue;}
+          }
+          if(strict)outV.push(0xffffffff);
+        }
+      };
+      if(opts.keys)parseKeyList(opts.keys,reqV,reqS,reqC,reqH,false);
+      if(opts.vertices)for(const v of opts.vertices)reqV.push(vIdx.has(v)?vIdx.get(v):0xffffffff);
+      if(opts.segments)for(const s of opts.segments)reqS.push(sIdx.has(s)?sIdx.get(s):0xffffffff);
+      if(opts.edges)for(const s of opts.edges)reqS.push(sIdx.has(s)?sIdx.get(s):0xffffffff);
+      if(opts.chosenVertices)for(const v of opts.chosenVertices)selV.push(vIdx.has(v)?vIdx.get(v):0xffffffff);
+      if(opts.selection)parseKeyList(opts.selection,selV,selS,selC,[],false);
+      const explicitMask=(opts.hasExplicitVertices?1:0)|((opts.hasExplicitEdges||opts.hasExplicitSegments)?2:0)|(opts.hasExplicitEnable?4:0);
+      const w=Writer(256+sIds.length*9+vIds.length+(cellOffsets.length+cellEdges.length+reqV.length+reqS.length+reqC.length+selV.length+selS.length+selC.length)*4+reqH.length*5);
+      w.tag('SEP1');w.u8(opCode);w.u8(flags);w.u8(modeCode);w.u8(subOp);w.f64(scalar);
+      w.u32(vIds.length);w.u32(sIds.length);w.u32(cellsList.length);
+      for(const sid of sIds){const e=data.segments[sid];w.u32(vIdx.get(e.a)??0);w.u32(vIdx.get(e.b)??0);}
+      const live=h=>h&&Math.hypot(h[0],h[1],h[2])>1e-12;
+      for(const sid of sIds){const e=data.segments[sid];w.u8((e.boundary?1:0)|(live(e.ha)?2:0)|(live(e.hb)?4:0));}
+      for(const vid of vIds){const fh=data?.freeHandles?.[vid];w.u8(fh?(4|(live(fh.in)?1:0)|(live(fh.out)?2:0)):0);}
+      if(cellsList.length){for(const o of cellOffsets)w.u32(o);for(const e of cellEdges)w.u32(e);}
+      w.u8(explicitMask);
+      const wU=a=>{w.u32(a.length);for(const v of a)w.u32(v>>>0);};
+      wU(reqV);wU(reqS);wU(reqC);
+      w.u32(reqH.length);for(const [i,k] of reqH){w.u32(i>>>0);w.u8(k&255);}
+      wU(selV);wU(selS);wU(selC);
+      const r=Reader(callBytes(ex.frame_wasm_spline_edit_plan_v1,w.finish()));
+      r.expectTag('SEPO');
+      const status=r.u32(),outFlags=r.u32(),error=r.str();
+      const rV=()=>{const n=r.u32(),a=new Array(n);for(let i=0;i<n;i++)a[i]=vIds[r.u32()];return a;};
+      const rS=()=>{const n=r.u32(),a=new Array(n);for(let i=0;i<n;i++)a[i]=sIds[r.u32()];return a;};
+      const rC=()=>{const n=r.u32(),a=new Array(n);for(let i=0;i<n;i++)a[i]=r.u32();return a;};
+      const vertices=rV(),segments=rS(),cellsOut=rC();
+      const nZH=r.u32(),zeroHandles=new Array(nZH);
+      for(let i=0;i<nZH;i++){const idx=r.u32(),kind=r.u8();zeroHandles[i]={id:kind<=1?sIds[idx]:vIds[idx],kind};}
+      return {
+        status,error,vertices,segments,cells:cellsOut,zeroHandles,
+        curve:(outFlags&1)!==0,testDepth:(outFlags&2)!==0,clearSourceCells:(outFlags&4)!==0,
+        clearSelection:(outFlags&8)!==0,borderEnabled:(outFlags&16)!==0,
+        showHard:(outFlags&32)!==0,showSoft:(outFlags&64)!==0,showEqual:(outFlags&128)!==0,
+        hasSegmentsFilter:(outFlags&256)!==0,hasCellsFilter:(outFlags&512)!==0,
+        postSelectMode:(outFlags>>>10)&3
+      };
+    },
+    patchMaterialRemap(from,to,origins=[]){
+      requireReady();stats.surfaceOps++;
+      const w=Writer(256);
+      w.tag('PMR1');
+      const wLay=lay=>{
+        const edges=lay?.edges||[],ranges=lay?.ranges||[];
+        w.u32(ranges.length);
+        for(let i=0;i<ranges.length;i++){
+          w.u32(ranges[i][0]>>>0);w.u32(ranges[i][1]>>>0);
+          const ek=edges[i]||[];w.u32(ek.length);for(const s of ek)w.str(s);
+        }
+      };
+      wLay(from);wLay(to);
+      w.u32(origins.length);for(const [nk,ok] of origins){w.str(nk);w.str(ok);}
+      const r=Reader(callBytes(ex.frame_wasm_patch_remap_v1,w.finish()));
+      r.expectTag('PMRO');
+      const n=r.u32(),out=new Uint32Array(n*4);
+      for(let i=0;i<n*4;i++)out[i]=r.u32();
+      return out;
+    },
+    meshEditPlan(opts={}){
+      requireReady();stats.polyOps++;
+      const opCode={addPoint:0,lineCut:1,bridge:2,closeHole:3,delete:4}[opts.op]??-1;
+      if(opCode<0)throw Error('Invalid meshEditPlan op');
+      const modeMap={object:0,vertex:1,edge:2,polygon:3,face:3};
+      const elemCode=modeMap[opts.elemMode||'object']??0;
+      const hasDel=opts.deleteMode!==undefined&&opts.deleteMode!==null;
+      const delCode=hasDel?(modeMap[opts.deleteMode]??0):0;
+      const flags=(opts.isMesh!==false?1:0)|(opts.hasQuadPatch?2:0)|(opts.morphLocked?4:0)|(opts.ownerSelected?8:0)|(opts.useSelection!==false?16:0);
+      const hasE=opts.edge!==undefined&&opts.edge!==null,hasF=opts.face!==undefined&&opts.face!==null;
+      const hasV=opts.vertex!==undefined&&opts.vertex!==null,hasT=opts.t!==undefined&&opts.t!==null;
+      const hasB=opts.barycentric!==undefined&&opts.barycentric!==null;
+      const hasEV=opts.vertices!==undefined,hasEE=opts.edges!==undefined,hasEF=opts.faces!==undefined;
+      const argMask=(hasDel?1:0)|(hasE?2:0)|(hasF?4:0)|(hasV?8:0)|(hasT?16:0)|(hasB?32:0)|(hasEV?64:0)|(hasEE?128:0);
+      const w=Writer(128);
+      w.tag('MEP1');w.u8(0);w.u8(flags);w.u8(0);w.u8(0);
+      w.u8(opCode);w.u8(elemCode);w.u8(delCode);w.u8(argMask);w.u8(hasEF?1:0);
+      w.u32(opts.vertexCount>>>0);w.u32(opts.triangleCount>>>0);
+      const wI64=v=>{
+        const n=Number.isSafeInteger(v)?BigInt(v):-1n;
+        w.u32(Number(n&0xffffffffn));w.u32(Number((n>>32n)&0xffffffffn));
+      };
+      if(hasE)w.str(String(opts.edge));
+      if(hasF)wI64(opts.face);
+      if(hasV)wI64(opts.vertex);
+      if(hasT)w.f64(+opts.t);
+      if(hasB){const b=Array.isArray(opts.barycentric)&&opts.barycentric.length===3?opts.barycentric:[NaN,NaN,NaN];w.f64(+b[0]);w.f64(+b[1]);w.f64(+b[2]);}
+      if(hasEV){const a=Array.isArray(opts.vertices)?opts.vertices:[];w.u32(a.length);for(const x of a)wI64(x);}
+      if(hasEE){const a=Array.isArray(opts.edges)?opts.edges:[];w.u32(a.length);for(const x of a)w.str(typeof x==='string'?x:'');}
+      if(hasEF){const a=Array.isArray(opts.faces)?opts.faces:[];w.u32(a.length);for(const x of a)wI64(x);}
+      const r=Reader(callBytes(ex.frame_wasm_mesh_edit_plan_v1,w.finish()));
+      r.expectTag('MEPO');
+      const status=r.u32(),outFlags=r.u32(),error=r.str();
+      const eLo=r.u32(),eHi=r.u32(),face=r.u32(),vertex=r.u32(),t=r.f64(),bary=[r.f64(),r.f64(),r.f64()];
+      const nv=r.u32(),vertices=new Array(nv);for(let i=0;i<nv;i++)vertices[i]=r.u32();
+      const ne=r.u32(),edges=new Array(ne);for(let i=0;i<ne;i++)edges[i]=r.u32()+':'+r.u32();
+      const nf=r.u32(),faces=new Array(nf);for(let i=0;i<nf;i++)faces[i]=r.u32();
+      const dm=['object','vertex','edge','polygon'][(outFlags>>>8)&3];
+      return {status,error,deleteMode:dm,selectCreatedVertex:(outFlags&1)!==0,useActiveSelection:(outFlags&2)!==0,
+        edge:(outFlags&4)?eLo+':'+eHi:null,face:(outFlags&8)?face:null,vertex:(outFlags&16)?vertex:null,t,bary,vertices,edges,faces};
+    },
+    meshValidateReplace(opts={}){
+      requireReady();stats.polyOps++;
+      const flags=(opts.isMesh?1:0)|(opts.hasMorph?4:0)|(opts.hasSourceMesh?8:0)|(opts.hasMaskedMaterialTag?32:0)|(opts.hasAuthoredUv?64:0);
+      const valFlags=(opts.allPositionsFinite?1:0)|(opts.allIndicesInRange?2:0)|(opts.hasSourceFaces?4:0)|(opts.hasUv?8:0)|(opts.allUvsFinite?16:0);
+      const sf=opts.hasSourceFaces?(opts.sourceFaces||[]):[];
+      const w=Writer(32+sf.length*4);
+      w.tag('MEP1');w.u8(1);w.u8(flags);w.u8(0);w.u8(0);
+      w.u32(opts.oldTriangleCount>>>0);w.u32(opts.newVertexFloatCount>>>0);w.u32(opts.newIndexCount>>>0);w.u32(opts.uvFloatCount>>>0);
+      w.u8(valFlags);
+      if(opts.hasSourceFaces){w.u32(sf.length);for(let i=0;i<sf.length;i++)w.i32(sf[i]|0);}
+      const r=Reader(callBytes(ex.frame_wasm_mesh_edit_plan_v1,w.finish()));
+      r.expectTag('MEPO');
+      return {status:r.u32(),outFlags:r.u32(),error:r.str()};
+    },
+    meshRemapMasks(sourceFaces,maskArrays){
+      requireReady();stats.polyOps++;
+      const newTriCount=sourceFaces.length>>>0,maskCount=maskArrays.length>>>0;
+      let oldStride=0;for(const a of maskArrays)if(a.length>oldStride)oldStride=a.length;
+      const w=Writer(24+newTriCount*4+maskCount*oldStride*4);
+      w.tag('MEP1');w.u8(2);w.u8(0);w.u8(0);w.u8(0);
+      w.u32(newTriCount);w.u32(maskCount);w.u32(oldStride);
+      for(let i=0;i<newTriCount;i++)w.i32(sourceFaces[i]|0);
+      for(let m=0;m<maskCount;m++){
+        const src=maskArrays[m];
+        for(let i=0;i<oldStride;i++)w.u32(i<src.length?(src[i]>>>0):0);
+      }
+      const r=Reader(callBytes(ex.frame_wasm_mesh_edit_plan_v1,w.finish()));
+      r.expectTag('MEPO');
+      const status=r.u32();r.u32();const error=r.str();
+      if(status!==0)throw Error(error||'meshRemapMasks failed');
+      const newStride=r.u32(),total=r.u32(),out=new Array(maskCount);
+      for(let m=0;m<maskCount;m++){
+        const arr=new Uint32Array(newStride);
+        for(let i=0;i<newStride;i++)arr[i]=r.u32();
+        out[m]=arr;
+      }
+      return out;
+    },
+    clearancePlan(opts={}){
+      requireReady();stats.ioOps++;
+      const modeMap={all:1,projection:2,closest:3,swept:4};
+      const modeCode=opts.mode?modeMap[opts.mode]??99:0;
+      if(modeCode===99)return {status:2,error:'mode must be all, projection, closest or swept'};
+      const hasDir=Array.isArray(opts.direction),hasSweep=!!opts.hasSweep;
+      const dir=hasDir?opts.direction:[1,0,0];
+      const w=Writer(256);
+      w.tag('CLP2');w.u8(modeCode);w.u8((hasDir?1:0)|(hasSweep?2:0)|(opts.sameSingleton?4:0));w.u8(0);w.u8(0);
+      w.f64(+dir[0]);w.f64(+dir[1]);w.f64(+dir[2]);
+      w.f64(hasSweep?+opts.travelMin:0);w.f64(hasSweep?+opts.travelMax:0);
+      w.f64(opts.clearanceMargin===undefined?0:+opts.clearanceMargin);
+      w.f64(opts.tolerance===undefined?1e-4:+opts.tolerance);
+      const exIds=opts.excludedIds||[],exPairs=opts.excludedPairTuples||[],exRaw=opts.excludedPairRaw||[];
+      w.u32(exIds.length);for(const s of exIds)w.str(s);
+      w.u32(exPairs.length);for(const [a,b] of exPairs){w.str(a);w.str(b);}
+      w.u32(exRaw.length);for(const s of exRaw)w.str(s);
+      const wBoxes=bs=>{
+        w.u32(bs.length);
+        for(const b of bs){
+          for(let k=0;k<16;k++)w.f64(+b.world[k]||0);
+          w.f64(+b.min[0]);w.f64(+b.min[1]);w.f64(+b.min[2]);
+          w.f64(+b.max[0]);w.f64(+b.max[1]);w.f64(+b.max[2]);
+        }
+      };
+      wBoxes(opts.boxesA||[]);wBoxes(opts.boxesB||[]);
+      const r=Reader(callBytes(ex.frame_wasm_clearance_plan_v1,w.finish()));
+      r.expectTag('CLPO');
+      const status=r.u32(),resMode=r.u8(),of=r.u8(),error=r.str();
+      const unitDirection=[r.f64(),r.f64(),r.f64()];
+      const projectionMat=new Float64Array(16);for(let k=0;k<16;k++)projectionMat[k]=r.f64();
+      const travelMin=r.f64(),travelMax=r.f64(),clearanceMargin=r.f64(),tolerance=r.f64();
+      const boxA=[r.f64(),r.f64()],boxB=[r.f64(),r.f64()];
+      const nId=r.u32(),excludedIds=[];for(let i=0;i<nId;i++)excludedIds.push(r.str());
+      const nPr=r.u32(),excludedPairs=[];for(let i=0;i<nPr;i++)excludedPairs.push(r.str());
+      return {
+        status,error,mode:['unset','all','projection','closest','swept'][resMode]||'closest',
+        hasDirection:(of&1)!==0,wantSweep:(of&2)!==0,needSurfaces:(of&4)!==0,
+        hasBoxA:(of&8)!==0,hasBoxB:(of&16)!==0,unitDirection,projectionMat,
+        travelMin,travelMax,clearanceMargin,tolerance,boxA,boxB,excludedIds,excludedPairs
+      };
     }
   });
   globalThis.frameWasm=api;
@@ -73214,26 +73471,17 @@ state.pending = false; }
       return mesh.splineMaterialLayout={edges,ranges:mesh.splineFaceRanges};
     }
     function splineMaterialRanges(source,from,to){
-      const exact=new Map(),byEdge=new Map();
-      from.edges.forEach((keys,i)=>{
-        exact.set(frameValueKey(keys),i);
-        for(const key of keys){if(!byEdge.has(key))byEdge.set(key,[]);byEdge.get(key).push(i);}
-      });
-      const origin=key=>{
-        const at=key.indexOf('|');if(at<0)return splineMaterialOrigins.get(source.nativeHash)?.get(key);
-        const edge=splineMaterialOrigins.get(key.slice(0,32))?.get(key.slice(at+1));return edge?key.slice(0,at+1)+edge:null;
-      };
-      return to.ranges.map(([first,count],i)=>{
-        const keys=to.edges[i],same=exact.get(frameValueKey(keys));let match=same;
-        if(match===undefined){
-          const scores=new Map();let best=0;
-          for(const key of keys)for(const j of new Set([...(byEdge.get(key)||[]),...(byEdge.get(origin(key))||[])])){
-            const score=(scores.get(j)||0)+1;scores.set(j,score);if(score>best||score===best&&j<match){match=j;best=score;}
-          }
+      const origins=[],seen=new Set();
+      for(const keys of to.edges){
+        for(const key of keys){
+          if(seen.has(key))continue;seen.add(key);
+          const at=key.indexOf('|');
+          const orig=at<0?splineMaterialOrigins.get(source.nativeHash)?.get(key)
+            :(()=>{const edge=splineMaterialOrigins.get(key.slice(0,32))?.get(key.slice(at+1));return edge?key.slice(0,at+1)+edge:null;})();
+          if(orig)origins.push([key,orig]);
         }
-        const range=from.ranges[match];
-        return [first,count,range?.[0]??0xffffffff,same!==undefined&&range?.[1]===count?count-1:0];
-      }).sort((a,b)=>a[0]-b[0]);
+      }
+      return FrameWasmCore.patchMaterialRemap(from,to,origins);
     }
     function patchCellKeys(layout){
       if(!layout?.edges?.length)return [];
@@ -73339,7 +73587,7 @@ state.pending = false; }
           const encoder=d.createCommandEncoder();
           for(const [from,entries] of pending){
             if(!entries)continue;
-            const ranges=new Uint32Array(splineMaterialRanges(source,from,to).flat());
+            const ranges=splineMaterialRanges(source,from,to);
             const table=makeGPUBuffer(d,{size:Math.max(16,ranges.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});scratch.push(table);d.queue.writeBuffer(table,0,ranges);
             for(const {tag,set} of entries){
               if(!n.tags.includes(tag)||polygonSet(tag.mask)!==set)continue;
@@ -77546,16 +77794,20 @@ return splinePipelinePromise;
             selectionScope === 'components' && selectedMeshes.includes(mesh)) ?
           componentSnapshot(nodes.filter(q => selected.has(q.id))) : snapshot();
       }
-      if(options.op==='delete'){
-      options={...options,mode:options.mode||elementMode,removeVertices:options.vertices||[],removeEdges:options.edges||[],removeFaces:options.faces||[]};delete options.vertices;
-      if (!['vertex', 'edge', 'polygon'].includes(options.mode) || options.removeVertices.some(
-          v => !Number.isInteger(v) || v < 0 || v >= mesh.vertexCount
-        ) || options.removeFaces.some(v => !Number.isInteger(v) || v < 0 || v >= mesh.triangleCount) ||
-          options.removeEdges.some(e => !/^\d+:\d+$/.test(e) || e.split(':').some(
-            v => +v >= mesh.vertexCount
-          )))
-        throw Error('Invalid polygon deletion selection');
-  }
+      if(options.op!=='replace'){
+        const morph=FrameMorph.tagOf(n)||FrameMorph.tagOf(node(n.parent));
+        const mplan=FrameWasmCore.meshEditPlan({
+          op:options.op,isMesh:n.type==='mesh',hasQuadPatch:!!n.quadPatch,
+          morphLocked:!!(morph&&morph.params.mode!=='Modelling'),ownerSelected:selected.has(n.id),useSelection:options.useSelection!==false,
+          elemMode:elementMode,deleteMode:options.mode,vertexCount:mesh.vertexCount,triangleCount:mesh.triangleCount,
+          edge:options.edge,face:options.face,vertex:options.vertex,t:options.t,barycentric:options.barycentric,
+          vertices:options.vertices,edges:options.edges,faces:options.faces
+        });
+        if(mplan.status!==0)throw Object.assign(Error(mplan.error||'Invalid polygon edit arguments'),{code:mplan.status>=3?'UNSUPPORTED':'INVALID_ARGUMENT'});
+        if(options.op==='delete'){
+          options={...options,mode:mplan.deleteMode,removeVertices:mplan.vertices,removeEdges:mplan.edges,removeFaces:mplan.faces};delete options.vertices;
+        }
+      }
   const raw = options.op === 'replace' ? {}: await readGeometry(mesh), U = importedUV(mesh);
   if (U && options.op !== 'replace')
     raw.uv = new Float32Array((await nativeReadGPU(renderer, U.resource, U.count)).buffer);
@@ -77626,13 +77878,15 @@ return splinePipelinePromise;
         }
         if(!active()||!current())return {id:hash,changed:false};
         const pivot=Array.from(FM.pack(objectPivot(hash)));
-        const tags=n.tags.filter(t=>t.kind!=='uv'&&(next||!t.mask)).map(tag=>{
-          const bits=masks.get(tag.mask);if(!bits)return tag;
-          const words=new Uint32Array(Math.ceil(result.triangleCount/32));
-          for(let f=0;f<result.triangleCount;f++){
-            const source=result.sourceFaces[f];
-            if(source>=0&&((bits[source>>>5]>>>(source&31))&1))words[f>>>5]|=1<<(f&31);
-          }
+      const maskTags=n.tags.filter(t=>t.kind!=='uv'&&(next||!t.mask));
+        const remappedMasks=new Map();
+        if(next&&masks.size){
+          const entries=[...masks.entries()];
+          const outList=FrameWasmCore.meshRemapMasks(result.sourceFaces,entries.map(e=>e[1]));
+          for(let i=0;i<entries.length;i++)remappedMasks.set(entries[i][0],outList[i]);
+        }
+        const tags=maskTags.map(tag=>{
+          const words=remappedMasks.get(tag.mask);if(!words)return tag;
           const mask=FrameHash.newId(),buffer=makeGPUBuffer(gpu.device,{size:Math.max(4,words.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});
           staged.push({resource:buffer,install:()=>setPolygonRecord(mask,buffer,Math.ceil(result.triangleCount/8))});
           gpu.device.queue.writeBuffer(buffer,0,words);
@@ -78262,8 +78516,9 @@ return splinePipelinePromise;
       if (!FrameSpline.isEditable(n))
         throw Error('Choose an editable spline or one Spline Patch source');
       const morph = FrameMorph.tagOf(owner) || FrameMorph.tagOf(n) || FrameMorph.tagOf(node(n.parent));
-      if (morph && morph.params.mode !== 'Modelling')
-        throw Error('Spline topology changes require Morph Modelling mode');
+      const morphLocked = !!(morph && morph.params.mode !== 'Modelling');
+      if (morphLocked)
+        throw Object.assign(Error('Spline topology changes require Morph Modelling mode'), { code: 'UNSUPPORTED' });
       const data = n.splineData, space = scene, stamp = frameValueKey(data), display =
         splineDisplays.get(n.nativeHash);
       if (!display) throw Error('Spline display is not ready');
@@ -78280,14 +78535,20 @@ return splinePipelinePromise;
       },
         chosen = useSelection ? FrameSpline.selection(n.nativeHash) : new Set(),
         isPatchSurface = owner.type === 'spline_patch' || !!FrameSpline.patchOwner(n),
-        cells = isPatchSurface && elementMode === 'polygon' ?
-        [...chosen].filter(k => k.startsWith('cell:')).map(k => +k.slice(5)) : null;
-      const restricted = segments ?? (elementMode === 'edge' && chosen.size ?
-        [...FrameSpline.componentEdges(data, chosen)] : undefined);
+        lcPlan = FrameWasmCore.splineEditPlan(data, {
+          op: 'lineCut', isPatchSurface, morphLocked,
+          ownerSelected: selected.has(owner.id) || selected.has(n.id), visibleOnly: !!visibleOnly, surfaceShaded: isSurfaceShading(shadingMode),
+          useSelection: !!useSelection, elemMode: elementMode,
+          hasExplicitSegments: segments !== undefined, segments: segments || [],
+          selection: [...chosen], cells: FrameSpline.cells(data)
+        });
+      if (lcPlan.status !== 0)
+        throw Object.assign(Error(lcPlan.error || 'Invalid Line Cut selection'), { code: lcPlan.status === 4 ? 'UNSUPPORTED' : 'INVALID_ARGUMENT' });
+      const restricted = lcPlan.hasSegmentsFilter ? lcPlan.segments : undefined;
       const options = { line, projection, segments: restricted,
-        cells: !isPatchSurface || restricted ? [] : cells?.length ? cells : undefined };
+        cells: lcPlan.hasCellsFilter ? lcPlan.cells : (!isPatchSurface || restricted ? [] : undefined) };
       let result;
-      if (visibleOnly && isSurfaceShading(shadingMode)) {
+      if (lcPlan.testDepth) {
         const plan = await FrameSpline.cutPlan(data, { ...options, planOnly: true });
         const visible = await visibleSplinePoints(n.nativeHash, plan.points);
         result = visible.some(Boolean) ? await FrameSpline.cutPlan(data, { plan, visible }) :
@@ -81363,28 +81624,36 @@ return splinePipelinePromise;
       }));
       register('mesh.replace', async a => {
         const n = resolve(a.id), mesh = meshOf(n);
-        if (n.type !== 'mesh' || !mesh || n.tags.some(t => t.kind === 'morph'))
-          fail('UNSUPPORTED', 'Choose editable polygons without Morph');
         const p = Float32Array.from(a.vertices), ix = Uint32Array.from(a.indices), T = ix.length / 3;
-        if (!p.length || p.length % 3 || !ix.length || ix.length % 3 || !p.every(Number.isFinite) ||
-            ix.some(i => i >= p.length / 3) || a.indices.some(i => i > 0xffffffff))
-          fail('INVALID_ARGUMENT', 'Invalid Float32 triangle geometry');
-        const source = authoredPolygon(mesh);
-        if (a.sourceFaces && (a.sourceFaces.length !== T || a.sourceFaces.some(f => f >= source.triangleCount)))
-          fail('INVALID_ARGUMENT', 'sourceFaces must map every triangle to an old face or -1');
-        if (!a.sourceFaces && n.tags.some(t => t.mask))
-          fail('INVALID_ARGUMENT', 'Material selections require sourceFaces');
-        if (a.uv && (a.uv.length !== T * 6 || !Float32Array.from(a.uv).every(Number.isFinite)) ||
-            importedUV(source) && !a.uv)
-          fail('INVALID_ARGUMENT', 'Provide finite UVs for every new triangle corner');
+        const source = mesh ? authoredPolygon(mesh) : null;
+        const uvArr = a.uv ? Float32Array.from(a.uv) : null;
+        const sfArr = a.sourceFaces ? Int32Array.from(a.sourceFaces.map(f => Number.isSafeInteger(f) && f >= -1 && f <= 0x7fffffff ? f : -2)) : null;
+        const chk = FrameWasmCore.meshValidateReplace({
+          isMesh: n.type === 'mesh',
+          hasMorph: n.tags.some(t => t.kind === 'morph'),
+          hasSourceMesh: !!mesh,
+          hasMaskedMaterialTag: n.tags.some(t => t.mask),
+          hasAuthoredUv: !!(source && importedUV(source)),
+          oldTriangleCount: source ? source.triangleCount : 0,
+          newVertexFloatCount: p.length,
+          newIndexCount: ix.length,
+          allPositionsFinite: p.every(Number.isFinite),
+          allIndicesInRange: !ix.some(i => i >= p.length / 3) && !a.indices.some(i => !Number.isSafeInteger(i) || i < 0 || i > 0xffffffff),
+          hasSourceFaces: !!a.sourceFaces,
+          sourceFaces: sfArr,
+          hasUv: !!a.uv,
+          uvFloatCount: uvArr ? uvArr.length : 0,
+          allUvsFinite: uvArr ? uvArr.every(Number.isFinite) : true
+        });
+        if (chk.status !== 0) fail(chk.status === 3 ? 'UNSUPPORTED' : 'INVALID_ARGUMENT', chk.error);
         const started = performance.now(),
           result = await polygonEdit(n,
           {
             op: 'replace',
             vertices: p,
             indices: ix,
-            sourceFaces: a.sourceFaces ? Int32Array.from(a.sourceFaces) : new Int32Array(T).fill(-1),
-            ...a.uv ? { uv: Float32Array.from(a.uv) }: {}
+            sourceFaces: sfArr || new Int32Array(T).fill(-1),
+            ...uvArr ? { uv: uvArr }: {}
           }
         );
         await settle();
@@ -81626,26 +81895,39 @@ return splinePipelinePromise;
       });
       register('spline.border', async a => {
           const { owner, n } = editableSplineOf(a.id);
-          if (!a.segments.length || a.segments.some(id => !Object.hasOwn(n.splineData.segments, id)))
-            fail('INVALID_ARGUMENT', 'Choose valid spline segments');
-          commit(() => {
-              n.splineData = structuredClone(n.splineData);
-              for (const id of a.segments)
-                n.splineData.segments[id].boundary = a.enabled;
-              delete n.splineData.sourceCells;
-              n.splineData.version = 2;
-            });
-          await settle();
+          const morph = FrameMorph.tagOf(n) || FrameMorph.tagOf(node(n.parent));
+          const bplan = FrameWasmCore.splineEditPlan(n.splineData, {
+            op: 'border',
+            morphLocked: !!(morph && morph.params.mode !== 'Modelling'),
+            hasExplicitEnable: true,
+            enabled: !!a.enabled,
+            segments: a.segments || []
+          });
+          if (bplan.status === 4) fail('UNSUPPORTED', bplan.error || 'Spline topology changes require Morph Modelling mode');
+          if (bplan.status !== 0) fail('INVALID_ARGUMENT', bplan.error || 'Choose valid spline segments');
+          if (bplan.segments.some(id => Boolean(n.splineData.segments[id].boundary) !== bplan.borderEnabled)) {
+            commit(() => {
+                n.splineData = structuredClone(n.splineData);
+                for (const id of bplan.segments)
+                  n.splineData.segments[id].boundary = bplan.borderEnabled;
+                if (bplan.clearSourceCells) {
+                  delete n.splineData.sourceCells;
+                  n.splineData.version = 2;
+                }
+                FrameMorph.afterEdit(n);
+              });
+            await settle();
+          }
           return describe(owner);
         }
       );
       register('spline.tangents', async a => {
           const { n } = editableSplineOf(a.id);
-          for (const v of a.vertices)
-            if (!Object.hasOwn(n.splineData.vertices, v))
-            fail('INVALID_ARGUMENT', 'Unknown spline vertex');
-          await choose([n]);
-          FrameSpline.command(a.action, a.vertices);
+          if (!Array.isArray(a.vertices) || !a.vertices.length)
+            fail('INVALID_ARGUMENT', 'Choose valid spline vertices');
+          const tplan = FrameWasmCore.splineEditPlan(n.splineData, { op: 'tangents', action: a.action, vertices: a.vertices });
+          if (tplan.status !== 0) fail('INVALID_ARGUMENT', tplan.error || 'Unknown spline vertex');
+          FrameSpline.command(a.action, tplan.vertices, n);
           await settle();
           return { id: n.nativeHash, vertices: a.vertices };
         }
@@ -81778,20 +82060,50 @@ return splinePipelinePromise;
       register('measure.gap', async a => {
         const resolveSet = v => (Array.isArray(v) ? v : [v]).map(resolve);
         const fromNodes = resolveSet(a.from), toNodes = resolveSet(a.to);
-        if (fromNodes.length === 1 && toNodes.length === 1 && fromNodes[0] === toNodes[0])
-          fail('INVALID_ARGUMENT', 'Choose two different parts');
-        const wantSweep = !!a.sweep || a.mode === 'swept';
-        let mode = a.mode || (a.direction ? 'all' : 'closest');
-        if (wantSweep && !a.sweep) fail('INVALID_ARGUMENT', 'sweep object with min and max is required for mode:"swept"');
-        const hasDir = Array.isArray(a.direction);
-        if ((mode === 'projection' || wantSweep) && !hasDir)
-          fail('INVALID_ARGUMENT', 'direction is required for projection or swept clearance');
         await FrameWasmCore.ready;
-        const reference=hasDir?measureClearance.project(a.direction):null;
-        if(hasDir&&!reference)fail('INVALID_ARGUMENT','Direction must be nonzero and finite');
-        const x=hasDir?[reference[0],reference[4],reference[8]]:[1,0,0];
+        const resolveOptHash = tok => { try { return resolve(tok).nativeHash; } catch { return String(tok); } };
+        const exIds = [], exPairs = [], exRaw = [];
+        for (const s of [...(a.exclude || []), ...(a.sweep?.exclude || [])]) exIds.push(resolveOptHash(s));
+        for (const p of [...(a.excludePairs || []), ...(a.sweep?.excludePairs || [])]) {
+          if (Array.isArray(p) && p.length === 2) exPairs.push([resolveOptHash(p[0]), resolveOptHash(p[1])]);
+          else if (typeof p === 'string') exRaw.push(p);
+        }
         const collect = () => measureClearance.parts(poseObjects(), scene.meshes, [fromNodes, toNodes]);
         let [fromIds, toIds, fromMeshes, toMeshes] = collect();
+        const collectBoxes = (ids, meshes) => {
+          const covered = new Set(meshes.map(m => m.hashId)), boxes = [];
+          for (const hash of ids) {
+            const d = splineDisplays.get(hash);
+            if (d && !covered.has(hash)) boxes.push({ world: objectWorld(hash), min: d.min, max: d.max });
+            const b = pluginBounds(hash) || cloudBounds(hash);
+            if (b) boxes.push({ world: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], min: b.min, max: b.max });
+          }
+          return boxes;
+        };
+        const buildPlan = () => {
+          const bA = collectBoxes(fromIds, fromMeshes), bB = collectBoxes(toIds, toMeshes);
+          const p = FrameWasmCore.clearancePlan({
+            mode: a.mode,
+            direction: a.direction,
+            sameSingleton: fromNodes.length === 1 && toNodes.length === 1 && fromNodes[0] === toNodes[0],
+            hasSweep: !!a.sweep,
+            travelMin: a.sweep?.min,
+            travelMax: a.sweep?.max,
+            clearanceMargin: a.sweep?.clearance,
+            tolerance: a.sweep?.tolerance,
+            excludedIds: exIds,
+            excludedPairTuples: exPairs,
+            excludedPairRaw: exRaw,
+            boxesA: bA,
+            boxesB: bB
+          });
+          if (p.status !== 0) fail('INVALID_ARGUMENT', p.error || 'Invalid measure.gap arguments');
+          return { boxesA: bA, boxesB: bB, qPlan: p };
+        };
+        let { boxesA, boxesB, qPlan } = buildPlan();
+        const mode = qPlan.mode, hasDir = qPlan.hasDirection, wantSweep = qPlan.wantSweep, surfaces = qPlan.needSurfaces;
+        const reference = hasDir ? qPlan.projectionMat : null;
+        const x = qPlan.unitDirection;
         const sources = new Set(), revision = scene.topologyRevision;
         for (const list of [fromMeshes, toMeshes]) for (const mesh of list) {
           const source = replicaOwner(mesh);
@@ -81801,32 +82113,21 @@ return splinePipelinePromise;
           await ensureFullPatchSources(sources);
           for (const {fastPatch: fp} of sources)
             if (!fp || fp.activeLod !== fp.fullLod) fail('NO_GEOMETRY', 'Cannot resolve full patch detail');
-          if (scene.topologyRevision !== revision) [fromIds, toIds, fromMeshes, toMeshes] = collect();
+          if (scene.topologyRevision !== revision) {
+            [fromIds, toIds, fromMeshes, toMeshes] = collect();
+            ({ boxesA, boxesB, qPlan } = buildPlan());
+          }
         }
 
-        const surfaces=mode!=='projection'||wantSweep;
         const indexed=src=>src.vertexCount&&src.triangleCount&&src.positions&&src.indices;
         const projectReadback=hasDir&&surfaces&&[fromMeshes,toMeshes].every(list=>
           list.length&&list.every(m=>indexed(replicaOwner(m))));
         const measured=hasDir&&!projectReadback?await measureFrameBounds(fromMeshes,reference,false,toMeshes):null;
 
-        function interval(nodeList, ids, meshes, range) {
-          let min=range?.min??Infinity,max=range?.max??-Infinity,conservative=false;
-          const add=b=>{min=Math.min(min,b.min[0]);max=Math.max(max,b.max[0]);};
-          const covered = new Set(meshes.map(m => m.hashId));
-          for (const hash of ids) {
-            const d = splineDisplays.get(hash);
-            if (d && !covered.has(hash)) {
-              if (hasDir) add(transformedBox({ min: d.min, max: d.max }, FM.mul(reference, objectWorld(hash))));
-              conservative = true;
-            }
-            const b = pluginBounds(hash) || cloudBounds(hash);
-            if (b) {
-              if (hasDir) add(transformedBox(b, reference));
-              conservative = true;
-            }
-          }
-          if (hasDir && !projectReadback && !(min<=max))
+        function interval(nodeList, range, hasBox, boxIv, conservative) {
+          let min = range?.min ?? Infinity, max = range?.max ?? -Infinity;
+          if (hasDir && hasBox) { min = Math.min(min, boxIv[0]); max = Math.max(max, boxIv[1]); }
+          if (hasDir && !projectReadback && !(min <= max))
             fail('NO_GEOMETRY', 'Part has no measurable geometry: ' + nodeList[0].nativeHash);
           return {
             id: nodeList[0].nativeHash,
@@ -81836,19 +82137,10 @@ return splinePipelinePromise;
           };
         }
 
-        const first = interval(fromNodes, fromIds, fromMeshes, measured?.[0]);
-        const second = interval(toNodes, toIds, toMeshes, measured?.[1]);
+        const first = interval(fromNodes, measured?.[0], qPlan.hasBoxA, qPlan.boxA, boxesA.length > 0);
+        const second = interval(toNodes, measured?.[1], qPlan.hasBoxB, qPlan.boxB, boxesB.length > 0);
         const intervals=hasDir?[first.min,first.max,second.min,second.max]:null;
         let projected=null;
-
-        const resolveOptHash = tok => { try { return resolve(tok).nativeHash; } catch { return String(tok); } };
-        const excludedIds = new Set();
-        const excludedPairs = new Set();
-        for (const s of [...(a.exclude || []), ...(a.sweep?.exclude || [])]) excludedIds.add(resolveOptHash(s));
-        for (const p of [...(a.excludePairs || []), ...(a.sweep?.excludePairs || [])]) {
-          if (Array.isArray(p) && p.length === 2) excludedPairs.add(resolveOptHash(p[0]) + '|' + resolveOptHash(p[1]));
-          else if (typeof p === 'string') excludedPairs.add(p);
-        }
 
         const count = meshes => meshes.reduce((n, m) => n + (m.vertexCount || 0), 0);
         let closest = null, sweepRes = null, vertsA = count(fromMeshes), vertsB = count(toMeshes);
@@ -81883,12 +82175,21 @@ return splinePipelinePromise;
             const setB = await packMeshes(toMeshes);
             vertsA = setA.reduce((s, m) => s + (m.positions.length / 3), 0);
             vertsB = setB.reduce((s, m) => s + (m.positions.length / 3), 0);
-            const [c, sw, projection] = measureClearance(setA, setB, {
-              direction: x, travelMin: a.sweep?.min, travelMax: a.sweep?.max,
-              clearanceMargin: a.sweep?.clearance ?? 0, tolerance: a.sweep?.tolerance ?? 1e-4,
-              excludedIds: [...excludedIds], excludedPairs: [...excludedPairs]
-            }, { nearest: mode !== 'projection' && setA.length && setB.length, swept: wantSweep,
-                 readback: true, intervals: projectReadback ? intervals : null });
+            let c, sw, projection;
+            try {
+              [c, sw, projection] = measureClearance(setA, setB, {
+                direction: x, travelMin: qPlan.travelMin, travelMax: qPlan.travelMax,
+                clearanceMargin: qPlan.clearanceMargin, tolerance: qPlan.tolerance,
+                excludedIds: qPlan.excludedIds, excludedPairs: qPlan.excludedPairs
+              }, { nearest: mode !== 'projection' && setA.length && setB.length, swept: wantSweep,
+                   readback: true, intervals: projectReadback ? intervals : null });
+            } catch (err) {
+              if (err?.message?.startsWith('NO_GEOMETRY:')) {
+                const side = err.message.slice(12);
+                fail('NO_GEOMETRY', 'Part has no measurable geometry: ' + (side === 'to' ? toNodes[0].nativeHash : fromNodes[0].nativeHash));
+              }
+              throw err;
+            }
             projected=projection;
             if (c?.valid) closest = {
               distance: c.distance,
@@ -82058,8 +82359,7 @@ return splinePipelinePromise;
           return null;
         };
 
-        const reports = [];
-        let sumSheetArea = 0, sumInstalled = 0, sumSpare = 0, sumInstalledCnt = 0, sumSpareCnt = 0, sumViolations = 0;
+        const sheetInputs = [];
         for (const {sheet:sh,parts} of layout) {
           const sheetCage = cageOf(sh);
           if (!sheetCage) continue;
@@ -82077,60 +82377,30 @@ return splinePipelinePromise;
               consumerIds: cids
             });
           }
-          const rep = FrameWasmCore.stockAudit({
+          sheetInputs.push({
             id: sh.nativeHash,
             name: sh.name,
             sheetCage,
             worldMatrix: Array.from(objectWorld(sh.nativeHash)),
             coordScale: 1,
-            cutterAllowanceMm: cutterAllow,
-            edgeAllowanceMm: edgeAllow,
-            checkSheetEdge: checkEdge,
             contours
           });
-          if (!rep.ok) continue;
-          sumSheetArea += rep.sheetAreaMm2;
-          sumInstalled += rep.installedAreaMm2;
-          sumSpare += rep.spareAreaMm2;
-          sumInstalledCnt += rep.installedCount;
-          sumSpareCnt += rep.spareCount;
-          sumViolations += rep.clearanceViolations.length;
-          reports.push(rep);
         }
-
-        const sumUsed = sumInstalled + sumSpare;
-        const sumWaste = Math.max(0, sumSheetArea - sumUsed);
-        const spares = [], clearanceViolations = [];
-        for (const r of reports) {
-          for (const c of r.contours) {
-            if (c.spare) spares.push({ sheetId: r.id, sheetName: r.name, id: c.id, name: c.name, areaMm2: c.areaMm2, widthMm: c.widthMm, heightMm: c.heightMm });
-          }
-          for (const v of r.clearanceViolations) {
-            clearanceViolations.push({ sheetId: r.id, sheetName: r.name, ...v });
-          }
-        }
-        return {
-          ok: true,
-          units: 'mm',
+        const batch = FrameWasmCore.stockAuditBatch(sheetInputs, {
           cutterAllowanceMm: cutterAllow,
           edgeAllowanceMm: edgeAllow,
-          summary: {
-            sheetCount: reports.length,
-            sheetAreaMm2: sumSheetArea,
-            installedAreaMm2: sumInstalled,
-            spareAreaMm2: sumSpare,
-            totalUsedAreaMm2: sumUsed,
-            wasteAreaMm2: sumWaste,
-            installedYieldPct: sumSheetArea > 0 ? (sumInstalled / sumSheetArea) * 100 : 0,
-            spareYieldPct: sumSheetArea > 0 ? (sumSpare / sumSheetArea) * 100 : 0,
-            totalYieldPct: sumSheetArea > 0 ? (sumUsed / sumSheetArea) * 100 : 0,
-            installedCount: sumInstalledCnt,
-            spareCount: sumSpareCnt,
-            violationCount: sumViolations
-          },
-          sheets: reports,
-          spares,
-          clearanceViolations
+          checkSheetEdge: checkEdge
+        });
+        if (!batch.ok) fail('INVALID_ARGUMENT', batch.error || 'Invalid stock.audit arguments');
+        return {
+          ok: true,
+          units: batch.units,
+          cutterAllowanceMm: batch.cutterAllowanceMm,
+          edgeAllowanceMm: batch.edgeAllowanceMm,
+          summary: batch.summary,
+          sheets: batch.sheets,
+          spares: batch.spares,
+          clearanceViolations: batch.clearanceViolations
         };
       });
       register('edit.history', async a=>{

@@ -415,52 +415,41 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             std::vector<EntityId> fromIds, toIds;
             if (auto result = parseEntitySetArg("from", fromIds); !result.ok) return result;
             if (auto result = parseEntitySetArg("to", toIds); !result.ok) return result;
-            if (fromIds.size() == 1u && toIds.size() == 1u && fromIds[0] == toIds[0])
-                return invalid("Choose two different parts");
 
-            std::string mode = "all";
+            clearance::ClearanceQueryOptions qOpt{};
+            qOpt.sameSingleton = (fromIds.size() == 1u && toIds.size() == 1u && fromIds[0] == toIds[0]);
             if (const auto* mp = CommandBus::getArg<std::string>(args, "mode"); mp && !mp->empty()) {
-                mode = *mp;
-                if (mode != "all" && mode != "projection" && mode != "closest" && mode != "swept") {
-                    return invalid("mode must be all, projection, closest or swept");
-                }
+                if (*mp == "all")             qOpt.mode = clearance::QueryMode::All;
+                else if (*mp == "projection") qOpt.mode = clearance::QueryMode::Projection;
+                else if (*mp == "closest")    qOpt.mode = clearance::QueryMode::Closest;
+                else if (*mp == "swept")      qOpt.mode = clearance::QueryMode::Swept;
+                else return invalid("mode must be all, projection, closest or swept");
             }
 
-            bool hasDir = false;
-            Vec3d axisDir{1.0, 0.0, 0.0};
             if (auto it = args.find("direction"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
-                Vec3d rawDir{};
                 if (const auto* vd = std::get_if<Vec3d>(&it->second)) {
-                    rawDir = *vd;
-                    hasDir = true;
+                    qOpt.direction = *vd;
+                    qOpt.hasDirection = true;
                 } else if (const ValueArgument input{it->second}) {
                     const auto& j = input.value();
                     if (j.kind == FrameValue::Kind::Array && j.arrayVal.size() == 3u &&
                         j.arrayVal[0].kind == FrameValue::Kind::Double && j.arrayVal[1].kind == FrameValue::Kind::Double && j.arrayVal[2].kind == FrameValue::Kind::Double) {
-                        rawDir = {j.arrayVal[0].dblVal, j.arrayVal[1].dblVal, j.arrayVal[2].dblVal};
-                        hasDir = true;
+                        qOpt.direction = {j.arrayVal[0].dblVal, j.arrayVal[1].dblVal, j.arrayVal[2].dblVal};
+                        qOpt.hasDirection = true;
                     } else {
                         return invalid("direction must be a 3-number vector");
                     }
                 } else {
                     return invalid("direction must be a 3-number vector");
                 }
-                if (!clearance::normalizeDirection(rawDir)) return invalid("Direction must be nonzero and finite");
-                axisDir = rawDir;
             }
-
-            bool wantSweep = false;
-            clearance::SweptClearanceOptions sweepOpts{};
-            sweepOpts.direction = axisDir;
-            std::unordered_set<std::string> excludedIds;
-            std::unordered_set<std::string> excludedPairs;
 
             auto ingestExcludes = [&](const FrameValue* exJ, const FrameValue* epJ) {
                 if (exJ && exJ->kind == FrameValue::Kind::Array) {
                     for (const auto& el : exJ->arrayVal) {
                         if (el.kind != FrameValue::Kind::String) continue;
                         const EntityId e = resolveEntityToken(el.strVal);
-                        excludedIds.insert(e.isValid() ? scene.guids()[scene.toDense(e)].toHex() : el.strVal);
+                        qOpt.excludedIds.push_back(e.isValid() ? scene.guids()[scene.toDense(e)].toHex() : el.strVal);
                     }
                 }
                 if (epJ && epJ->kind == FrameValue::Kind::Array) {
@@ -471,9 +460,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             const EntityId eb = resolveEntityToken(el.arrayVal[1].strVal);
                             const std::string sa = ea.isValid() ? scene.guids()[scene.toDense(ea)].toHex() : el.arrayVal[0].strVal;
                             const std::string sb = eb.isValid() ? scene.guids()[scene.toDense(eb)].toHex() : el.arrayVal[1].strVal;
-                            excludedPairs.insert(sa + "|" + sb);
+                            qOpt.excludedPairTuples.emplace_back(sa, sb);
                         } else if (el.kind == FrameValue::Kind::String) {
-                            excludedPairs.insert(el.strVal);
+                            qOpt.excludedPairRaw.push_back(el.strVal);
                         }
                     }
                 }
@@ -486,35 +475,46 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 if (j.kind != FrameValue::Kind::Object) {
                     return invalid("sweep must be an object with min and max");
                 }
-                wantSweep = true;
+                qOpt.hasSweep = true;
                 const auto* mn = j.findKey("min");
                 const auto* mx = j.findKey("max");
-                if (!mn || mn->kind != FrameValue::Kind::Double || !mx || mx->kind != FrameValue::Kind::Double ||
-                    !std::isfinite(mn->dblVal) || !std::isfinite(mx->dblVal)) {
+                if (!mn || mn->kind != FrameValue::Kind::Double || !mx || mx->kind != FrameValue::Kind::Double) {
                     return invalid("sweep.min and sweep.max must be finite numbers (mm)");
                 }
-                sweepOpts.travelMin = mn->dblVal;
-                sweepOpts.travelMax = mx->dblVal;
-                if (const auto* cl = j.findKey("clearance"); cl && cl->kind == FrameValue::Kind::Double && std::isfinite(cl->dblVal)) {
-                    sweepOpts.clearanceMargin = std::max(0.0, cl->dblVal);
+                qOpt.travelMin = mn->dblVal;
+                qOpt.travelMax = mx->dblVal;
+                if (const auto* cl = j.findKey("clearance"); cl && cl->kind == FrameValue::Kind::Double) {
+                    qOpt.clearanceMargin = cl->dblVal;
                 }
-                if (const auto* tl = j.findKey("tolerance"); tl && tl->kind == FrameValue::Kind::Double && std::isfinite(tl->dblVal)) {
-                    sweepOpts.tolerance = tl->dblVal;
+                if (const auto* tl = j.findKey("tolerance"); tl && tl->kind == FrameValue::Kind::Double) {
+                    qOpt.tolerance = tl->dblVal;
                 }
                 ingestExcludes(j.findKey("exclude"), j.findKey("excludePairs"));
-            } else if (mode == "swept") {
-                return invalid("sweep object with min and max is required for mode:\"swept\"");
             }
 
-            if ((mode == "projection" || wantSweep) && !hasDir) {
-                return invalid("direction is required for projection or swept clearance");
+            clearance::ClearanceQueryPlan qPlan{};
+            std::string qErr;
+            if (clearance::planClearanceQuery(qOpt, qPlan, &qErr) != clearance::QueryPlanStatus::Ok) {
+                return invalid(qErr);
             }
-            if (!hasDir && mode == "all") mode = "closest";
+
+            const bool hasDir = qPlan.hasDirection;
+            const Vec3d axisDir = qPlan.unitDirection;
+            const bool wantSweep = qPlan.wantSweep;
+            const bool surfaces = qPlan.needSurfaces;
+            const bool isProjectionMode = (qPlan.resolvedMode == clearance::QueryMode::Projection);
+            clearance::SweptClearanceOptions sweepOpts{};
+            sweepOpts.direction       = axisDir;
+            sweepOpts.travelMin       = qPlan.travelMin;
+            sweepOpts.travelMax       = qPlan.travelMax;
+            sweepOpts.clearanceMargin = qPlan.clearanceMargin;
+            sweepOpts.tolerance       = qPlan.tolerance;
+            std::unordered_set<std::string> excludedIds(qPlan.excludedIds.begin(), qPlan.excludedIds.end());
+            std::unordered_set<std::string> excludedPairs(qPlan.excludedPairs.begin(), qPlan.excludedPairs.end());
 
             refreshTransforms(scene, *state);
             std::vector<EvaluatedOccurrence> allOccs;
             scene.collectEvaluatedOccurrences(allOccs, false);
-            const bool surfaces = mode != "projection" || wantSweep;
             auto guid = [&](EntityId id) { return scene.guids()[scene.toDense(id)].toHex(); };
             struct Parts : clearance::ProjectionInterval {
                 std::vector<clearance::ClearanceMesh> meshes;
@@ -523,7 +523,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             };
             using clearance::PartRow;
             std::vector<PartRow> rows(scene.count());
-            for (u32 slot = 0; slot < rows.size(); ++slot) rows[slot].parent = scene.parentSlots()[slot];
+            for (u32 slot = 0; slot < rows.size(); ++slot) {
+                rows[slot].parent = scene.parentSlots()[slot];
+                if (const auto* surface = scene.resolvedSplineSummary(scene.entityIds()[slot]);
+                    surface && (surface->activeLod || surface->requestedLod)) {
+                    rows[slot].flags |= PartRow::ReducedLod;
+                }
+            }
             for (const auto& occ : allOccs)
                 if (const u32 slot = scene.toDense(occ.ownerId); slot < rows.size()) rows[slot].flags |= PartRow::Visible;
             for (u32 side : {0u, 1u}) {
@@ -533,6 +539,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             if (!clearance::groupParts(rows)) return {false, "Invalid part hierarchy"};
             std::vector<EntityId> fullDetail;
+            if (meshes && scene.hasReducedPatchMeshes()) {
+                for (u32 slot = 0; slot < rows.size(); ++slot) {
+                    if (rows[slot].flags & PartRow::NeedsFullLod) fullDetail.push_back(scene.entityIds()[slot]);
+                }
+            }
             std::unordered_map<u32, u32> logicalCounts;
             auto gatherSet = [&](const std::vector<EntityId>& roots, u32 side, bool preflight = false) {
                 Parts out;
@@ -600,10 +611,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                             if (hasDir) {
                                 SplineCageData::Bounds display;
                                 sd->cage.controlBounds(&display);
-                                PointBounds bounds;
-                                bounds.addBox(Mat4d::mulAffine(clearance::projectionFrame(axisDir), world), display);
-                                out.include(bounds.min.x * 1000.0);
-                                out.include(bounds.max.x * 1000.0);
+                                const Mat4d worldMm = Mat4d::unpackAffine(scene.worldFrames()[sl].packedMm().data());
+                                clearance::projectControlBox(axisDir, worldMm, display.min * 1000.0, display.max * 1000.0, out);
                             }
                         }
                         if (foundOcc) return true;
@@ -645,8 +654,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 sweepOpts.excludedIds = std::move(excludedIds);
                 sweepOpts.excludedPairs = std::move(excludedPairs);
                 swept = clearance::computeSweptClearance(a.meshes, b.meshes, sweepOpts,
-                                                        mode == "projection" ? nullptr : &nearest);
-            } else if (mode != "projection") {
+                                                        isProjectionMode ? nullptr : &nearest);
+            } else if (!isProjectionMode) {
                 closest = clearance::computeClosestPoints(a.meshes, b.meshes, {}, &excludedIds, &excludedPairs,
                                                           &nearest.checked, &nearest.excluded);
             }
@@ -919,11 +928,15 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             scene.evaluateHierarchy(jobs);
 
             const f64 cutterAllow = CommandBus::getArg<f64>(args, "cutterAllowance")
-                ? std::max(0.0, *CommandBus::getArg<f64>(args, "cutterAllowance")) : 0.0;
+                ? *CommandBus::getArg<f64>(args, "cutterAllowance") : 0.0;
             const f64 edgeAllow = CommandBus::getArg<f64>(args, "edgeAllowance")
-                ? std::max(0.0, *CommandBus::getArg<f64>(args, "edgeAllowance")) : 0.0;
+                ? *CommandBus::getArg<f64>(args, "edgeAllowance") : 0.0;
             const bool checkEdge = CommandBus::getArg<bool>(args, "checkSheetEdge")
                 ? *CommandBus::getArg<bool>(args, "checkSheetEdge") : false;
+            if (!std::isfinite(cutterAllow) || cutterAllow < 0.0 ||
+                !std::isfinite(edgeAllow) || edgeAllow < 0.0) {
+                return {false, "cutterAllowance and edgeAllowance must be finite and nonnegative", {}, "INVALID_ARGUMENT"};
+            }
 
             auto resolveCageMm = [&](EntityId e, SplineCageData& outCage, f64& outScale) -> bool {
                 if (const auto* sd = scene.splineData(e); sd && !sd->cage.vertices.empty() && !sd->cage.segments.empty()) {
@@ -1007,10 +1020,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             const auto count = projectStock(tree, stock, sheets, roots, discover);
             if (count == kInvalidU32) return {false, "Invalid stock hierarchy", {}, "INVALID_ARGUMENT"};
-            std::vector<stock_audit::StockSheetReport> reports;
-            reports.reserve(count);
-            f64 sumSheetArea = 0.0, sumInstalled = 0.0, sumSpare = 0.0;
-            u32 sumInstalledCnt = 0u, sumSpareCnt = 0u, sumViolations = 0u;
+            std::vector<stock_audit::StockSheetInput> sheetInputs;
+            sheetInputs.reserve(count);
 
             for (u32 i = 0; i < count; ++i) {
                 const u32 ssl = sheets[i].denseSlot;
@@ -1018,14 +1029,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 stock_audit::StockSheetInput sinp{};
                 sinp.id = scene.guids()[ssl].toHex();
                 sinp.name = scene.names()[ssl];
-                sinp.cutterAllowanceMm = cutterAllow;
-                sinp.edgeAllowanceMm = edgeAllow;
-                sinp.checkSheetEdge = checkEdge;
-                sinp.worldMatrix = scene.worldTransforms()[ssl];
-                // Convert Mat4d translation to mm (coordScale = 1000.0 scales local cage vertices; scale worldMatrix translation to mm!)
-                sinp.worldMatrix.m[12] *= 1000.0;
-                sinp.worldMatrix.m[13] *= 1000.0;
-                sinp.worldMatrix.m[14] *= 1000.0;
+                sinp.worldMatrix = Mat4d::unpackAffine(scene.worldFrames()[ssl].packedMm().data());
                 if (!resolveCageMm(sheetId, sinp.sheetCage, sinp.coordScale)) continue;
 
                 for (u32 csl = tree[ssl].first; csl != kInvalidU32; csl = tree[csl].next) {
@@ -1034,40 +1038,29 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     stock_audit::StockContourInput cinp{};
                     cinp.id = scene.guids()[csl].toHex();
                     cinp.name = scene.names()[csl];
-                    cinp.worldMatrix = scene.worldTransforms()[csl];
-                    cinp.worldMatrix.m[12] *= 1000.0;
-                    cinp.worldMatrix.m[13] *= 1000.0;
-                    cinp.worldMatrix.m[14] *= 1000.0;
+                    cinp.worldMatrix = Mat4d::unpackAffine(scene.worldFrames()[csl].packedMm().data());
                     if (!resolveCageMm(ch, cinp.cage, cinp.coordScale)) continue;
                     for (u32 k = stock[csl].firstUse; k != kInvalidU32; k = stock[k].nextUse)
                         cinp.consumerIds.push_back(scene.guids()[stock[k].consumer].toHex());
                     cinp.consumerCount = static_cast<u32>(cinp.consumerIds.size());
                     sinp.contours.push_back(std::move(cinp));
                 }
-
-                auto rep = stock_audit::auditStockSheet(sinp);
-                if (!rep.ok) continue;
-                sumSheetArea += rep.sheetAreaMm2;
-                sumInstalled += rep.installedAreaMm2;
-                sumSpare += rep.spareAreaMm2;
-                sumInstalledCnt += rep.installedCount;
-                sumSpareCnt += rep.spareCount;
-                sumViolations += static_cast<u32>(rep.clearanceViolations.size());
-                reports.push_back(std::move(rep));
+                sheetInputs.push_back(std::move(sinp));
             }
 
-            const f64 sumUsed = sumInstalled + sumSpare;
-            const f64 sumWaste = std::max(0.0, sumSheetArea - sumUsed);
-            const f64 instPct = sumSheetArea > 0.0 ? (sumInstalled / sumSheetArea) * 100.0 : 0.0;
-            const f64 sparePct = sumSheetArea > 0.0 ? (sumSpare / sumSheetArea) * 100.0 : 0.0;
-            const f64 totalPct = sumSheetArea > 0.0 ? (sumUsed / sumSheetArea) * 100.0 : 0.0;
+            auto batch = stock_audit::auditStockBatch(sheetInputs, cutterAllow, edgeAllow, checkEdge);
+            if (!batch.ok) {
+                return {false, batch.error.empty() ? "Stock audit failed" : batch.error, {}, "INVALID_ARGUMENT"};
+            }
 
             using namespace reply;
-            auto summary = record({{"sheetCount", reports.size()}, {"sheetAreaMm2", sumSheetArea},
-                {"installedAreaMm2", sumInstalled}, {"spareAreaMm2", sumSpare}, {"totalUsedAreaMm2", sumUsed},
-                {"wasteAreaMm2", sumWaste}, {"installedYieldPct", instPct}, {"spareYieldPct", sparePct},
-                {"totalYieldPct", totalPct}, {"installedCount", sumInstalledCnt}, {"spareCount", sumSpareCnt},
-                {"violationCount", sumViolations}});
+            const auto& sum = batch.summary;
+            auto summary = record({{"sheetCount", sum.sheetCount}, {"sheetAreaMm2", sum.sheetAreaMm2},
+                {"installedAreaMm2", sum.installedAreaMm2}, {"spareAreaMm2", sum.spareAreaMm2},
+                {"totalUsedAreaMm2", sum.totalUsedAreaMm2}, {"wasteAreaMm2", sum.wasteAreaMm2},
+                {"installedYieldPct", sum.installedYieldPct}, {"spareYieldPct", sum.spareYieldPct},
+                {"totalYieldPct", sum.totalYieldPct}, {"installedCount", sum.installedCount},
+                {"spareCount", sum.spareCount}, {"violationCount", sum.violationCount}});
             const auto violation = [](const auto& v, const stock_audit::StockSheetReport* sheet = nullptr) {
                 auto row = object(sheet ? 12 : 10);
                 if (sheet) {
@@ -1082,17 +1075,21 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 field(row, "pointA", xyz(v.pointA)); field(row, "pointB", xyz(v.pointB));
                 return row;
             };
-            auto spares = array(sumSpareCnt), violations = array(sumViolations);
-            for (const auto& r : reports) {
-                for (const auto& c : r.contours) if (c.spare)
-                    item(spares, record({{"sheetId", r.id}, {"sheetName", r.name}, {"id", c.id}, {"name", c.name},
-                        {"areaMm2", c.areaMm2}, {"widthMm", c.widthMm}, {"heightMm", c.heightMm}}));
-                for (const auto& v : r.clearanceViolations) item(violations, violation(v, &r));
+            auto spares = array(batch.spares.size()), violations = array(batch.clearanceViolations.size());
+            for (const auto& sp : batch.spares) {
+                const auto& r = batch.sheets[sp.sheetIndex];
+                const auto& c = r.contours[sp.contourIndex];
+                item(spares, record({{"sheetId", r.id}, {"sheetName", r.name}, {"id", c.id}, {"name", c.name},
+                    {"areaMm2", c.areaMm2}, {"widthMm", c.widthMm}, {"heightMm", c.heightMm}}));
             }
-            auto result = CommandResult::fields({{"ok", true}, {"units", "mm"}, {"cutterAllowanceMm", cutterAllow},
-                {"edgeAllowanceMm", edgeAllow}, {"summary", std::move(summary)}, {"sheets", array()},
+            for (const auto& bv : batch.clearanceViolations) {
+                const auto& r = batch.sheets[bv.sheetIndex];
+                item(violations, violation(r.clearanceViolations[bv.violationIndex], &r));
+            }
+            auto result = CommandResult::fields({{"ok", true}, {"units", "mm"}, {"cutterAllowanceMm", batch.cutterAllowanceMm},
+                {"edgeAllowanceMm", batch.edgeAllowanceMm}, {"summary", std::move(summary)}, {"sheets", array()},
                 {"spares", std::move(spares)}, {"clearanceViolations", std::move(violations)}});
-            result.value->bind(result.value->root, "sheets", std::move(reports), [violation](const auto& r, Value& row) {
+            result.value->bind(result.value->root, "sheets", std::move(batch.sheets), [violation](const auto& r, Value& row) {
                 auto contours = array(r.contours.size()), errors = array(r.clearanceViolations.size());
                 for (const auto& c : r.contours)
                     item(contours, record({{"id", c.id}, {"name", c.name}, {"areaMm2", c.areaMm2},

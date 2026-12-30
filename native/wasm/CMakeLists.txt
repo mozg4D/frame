@@ -405,6 +405,12 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_outline_prepare
     _frame_wasm_spline_outline_free
     _frame_wasm_spline_outline_apply
+    _frame_wasm_spline_edit_plan_v1
+    _frame_wasm_spline_extrude_v1
+    _frame_wasm_patch_remap_v1
+    _frame_wasm_mesh_edit_plan_v1
+    _frame_wasm_clearance_plan_v1
+    _frame_wasm_stock_audit_batch_v1
     _frame_wasm_surface_distribute
     _frame_wasm_quad_patch_cage_v1
     _frame_wasm_surface_recognize

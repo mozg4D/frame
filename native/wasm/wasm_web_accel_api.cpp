@@ -23,6 +23,7 @@
 #include "geometry/spline_primitives.hpp"
 #include "geometry/spline_sampling.hpp"
 #include "geometry/stock_audit.hpp"
+#include "editor/spline_ops_edit.hpp"
 #include "geometry/surface_builder.hpp"
 #include "geometry/surface_recognition.hpp"
 #include "geometry/uv_tools.hpp"
@@ -4799,6 +4800,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_outline_apply(uint32_t handle, cons
         if (!r.f64v(ft)) { setLastError("Malformed SOX1 fitTolerance"); return 0u; }
         opts.fitTolerance = ft;
     }
+    opts.inner = (flags & 8u) != 0u;
     uint32_t segCount = 0u;
     if (!r.u32v(segCount) || !r.canReadCount(segCount, 4u)) { setLastError("Invalid SOX1 segment count"); return 0u; }
     std::vector<std::string> segIds(segCount);
@@ -6460,15 +6462,26 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_projection_v1(double* values, ui
 // clearance sets. Standalone packets and their result layouts stay unchanged.
 static bool appendProjection(WireBufReader& r, WireBufWriter& w,
                              const std::vector<frame::clearance::ClearanceMesh>& a,
-                             const std::vector<frame::clearance::ClearanceMesh>& b) {
+                             const std::vector<frame::clearance::ClearanceMesh>& b,
+                             std::string* outErr = nullptr) {
     if (!r.tag("CLP1")) return true;
     frame::Vec3d unit;
     frame::clearance::ProjectionInterval from, to;
     if (!readVec3d(r, unit) || !std::isfinite(unit.x) || !std::isfinite(unit.y) || !std::isfinite(unit.z) ||
-        !r.f64v(from.min) || !r.f64v(from.max) || !r.f64v(to.min) || !r.f64v(to.max) || r.pos != r.len) return false;
+        !r.f64v(from.min) || !r.f64v(from.max) || !r.f64v(to.min) || !r.f64v(to.max) || r.pos != r.len) {
+        if (outErr) *outErr = "Malformed CLP1 projection";
+        return false;
+    }
     for (const auto& mesh : a) from.project(mesh.vertices, unit);
     for (const auto& mesh : b) to.project(mesh.vertices, unit);
-    if (from.empty() || to.empty()) return false;
+    if (from.empty()) {
+        if (outErr) *outErr = "NO_GEOMETRY:from";
+        return false;
+    }
+    if (to.empty()) {
+        if (outErr) *outErr = "NO_GEOMETRY:to";
+        return false;
+    }
     for (double value : projectionRow(from, to)) w.f64v(value);
     return true;
 }
@@ -6497,7 +6510,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_closest(const uint8_t* inPtr, ui
 
     WireBufWriter w;
     writeNearest(w, res, checked, excluded);
-    if (!appendProjection(r, w, setA, setB)) { setLastError("Malformed CLP1 projection"); return 0u; }
+    std::string projErr;
+    if (!appendProjection(r, w, setA, setB, &projErr)) {
+        setLastError(projErr.empty() ? "Malformed CLP1 projection" : projErr);
+        return 0u;
+    }
     return storeBytesResult(std::move(w.data));
 }
 
@@ -6535,7 +6552,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_swept(const uint8_t* inPtr, uint
     writeSweptContact(w, res.firstContact);
     writeSweptContact(w, res.minClearance);
     if (combined) writeNearest(w, nearest.closest, nearest.checked, nearest.excluded);
-    if (!appendProjection(r, w, movingSet, staticSet)) { setLastError("Malformed CLP1 projection"); return 0u; }
+    std::string projErr;
+    if (!appendProjection(r, w, movingSet, staticSet, &projErr)) {
+        setLastError(projErr.empty() ? "Malformed CLP1 projection" : projErr);
+        return 0u;
+    }
     return storeBytesResult(std::move(w.data));
 }
 
@@ -6640,46 +6661,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_belt_route(const uint8_t* inPtr, uint32_t 
     return storeBytesResult(std::move(w.data));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit(const uint8_t* inPtr, uint32_t inLen) {
-    setLastError("");
-    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
-        setLastError("Invalid stockAudit input");
-        return 0u;
-    }
-    WireBufReader r{inPtr, inLen, 0u};
-    if (!r.tag("STK1")) { setLastError("Malformed STK1 header"); return 0u; }
-    frame::stock_audit::StockSheetInput inp{};
-    uint8_t flags = 0u;
-    if (!r.str(inp.id) || !r.str(inp.name) || !r.u8v(flags) ||
-        !r.f64v(inp.coordScale) || !r.f64v(inp.cutterAllowanceMm) || !r.f64v(inp.edgeAllowanceMm)) {
-        setLastError("Malformed STK1 sheet header");
-        return 0u;
-    }
-    inp.checkSheetEdge = (flags & 1u) != 0u;
-    for (int k = 0; k < 16; ++k) if (!r.f64v(inp.worldMatrix.m[k])) { setLastError("Malformed STK1 matrix"); return 0u; }
-    if (!readCage(r, inp.sheetCage)) { setLastError("Malformed STK1 sheet cage"); return 0u; }
-
-    uint32_t cCount = 0u;
-    if (!r.u32v(cCount) || !r.canReadCount(cCount, 160u)) { setLastError("Malformed STK1 contour count"); return 0u; }
-    inp.contours.resize(cCount);
-    for (uint32_t i = 0; i < cCount; ++i) {
-        auto& ci = inp.contours[i];
-        uint32_t cidCount = 0u;
-        if (!r.str(ci.id) || !r.str(ci.name) || !r.f64v(ci.coordScale) || !r.u32v(ci.consumerCount) ||
-            !r.u32v(cidCount) || !r.canReadCount(cidCount, 4u)) {
-            setLastError("Malformed STK1 contour header");
-            return 0u;
-        }
-        ci.consumerIds.resize(cidCount);
-        for (uint32_t j = 0; j < cidCount; ++j) if (!r.str(ci.consumerIds[j])) return 0u;
-        for (int k = 0; k < 16; ++k) if (!r.f64v(ci.worldMatrix.m[k])) return 0u;
-        if (!readCage(r, ci.cage)) { setLastError("Malformed STK1 contour cage"); return 0u; }
-    }
-
-    const auto rep = frame::stock_audit::auditStockSheet(inp);
-
-    WireBufWriter w;
-    w.tag("STKO");
+static void writeStockSheetBody(WireBufWriter& w, const frame::stock_audit::StockSheetReport& rep) {
     w.u8v(rep.ok ? 1u : 0u);
     w.str(rep.error);
     w.str(rep.id);
@@ -6729,5 +6711,182 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit(const uint8_t* inPtr, uint32_t
         writeVec3d(w, v.pointA);
         writeVec3d(w, v.pointB);
     }
+}
+
+static bool readStockSheetContours(WireBufReader& r, std::vector<frame::stock_audit::StockContourInput>& out) {
+    uint32_t cCount = 0u;
+    if (!r.u32v(cCount) || !r.canReadCount(cCount, 160u)) return false;
+    out.resize(cCount);
+    for (uint32_t i = 0; i < cCount; ++i) {
+        auto& ci = out[i];
+        uint32_t cidCount = 0u;
+        if (!r.str(ci.id) || !r.str(ci.name) || !r.f64v(ci.coordScale) || !r.u32v(ci.consumerCount) ||
+            !r.u32v(cidCount) || !r.canReadCount(cidCount, 4u)) {
+            return false;
+        }
+        ci.consumerIds.resize(cidCount);
+        for (uint32_t j = 0; j < cidCount; ++j) if (!r.str(ci.consumerIds[j])) return false;
+        for (int k = 0; k < 16; ++k) if (!r.f64v(ci.worldMatrix.m[k])) return false;
+        if (!readCage(r, ci.cage)) return false;
+    }
+    return true;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid stockAudit input");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    if (!r.tag("STK1")) { setLastError("Malformed STK1 header"); return 0u; }
+    frame::stock_audit::StockSheetInput inp{};
+    uint8_t flags = 0u;
+    if (!r.str(inp.id) || !r.str(inp.name) || !r.u8v(flags) ||
+        !r.f64v(inp.coordScale) || !r.f64v(inp.cutterAllowanceMm) || !r.f64v(inp.edgeAllowanceMm)) {
+        setLastError("Malformed STK1 sheet header");
+        return 0u;
+    }
+    inp.checkSheetEdge = (flags & 1u) != 0u;
+    for (int k = 0; k < 16; ++k) if (!r.f64v(inp.worldMatrix.m[k])) { setLastError("Malformed STK1 matrix"); return 0u; }
+    if (!readCage(r, inp.sheetCage)) { setLastError("Malformed STK1 sheet cage"); return 0u; }
+    if (!readStockSheetContours(r, inp.contours)) { setLastError("Malformed STK1 contours"); return 0u; }
+
+    const auto rep = frame::stock_audit::auditStockSheet(inp);
+
+    WireBufWriter w;
+    w.tag("STKO");
+    writeStockSheetBody(w, rep);
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit_batch_v1(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid stockAuditBatch input");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    uint8_t flags = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+    double cutterAllow = 0.0, edgeAllow = 0.0;
+    uint32_t sheetCount = 0u;
+    if (!r.tag("STKB") || !r.u8v(flags) || !r.u8v(p1) || !r.u8v(p2) || !r.u8v(p3) ||
+        !r.f64v(cutterAllow) || !r.f64v(edgeAllow) || !r.u32v(sheetCount) ||
+        !r.canReadCount(sheetCount, 148u)) {
+        setLastError("Malformed STKB header");
+        return 0u;
+    }
+    const bool checkEdge = (flags & 1u) != 0u;
+    std::vector<frame::stock_audit::StockSheetInput> sheets(sheetCount);
+    for (uint32_t i = 0; i < sheetCount; ++i) {
+        auto& s = sheets[i];
+        if (!r.str(s.id) || !r.str(s.name) || !r.f64v(s.coordScale)) {
+            setLastError("Malformed STKB sheet header");
+            return 0u;
+        }
+        for (int k = 0; k < 16; ++k) if (!r.f64v(s.worldMatrix.m[k])) { setLastError("Malformed STKB matrix"); return 0u; }
+        if (!readCage(r, s.sheetCage)) { setLastError("Malformed STKB sheet cage"); return 0u; }
+        if (!readStockSheetContours(r, s.contours)) { setLastError("Malformed STKB contours"); return 0u; }
+    }
+    if (r.pos != r.len) {
+        setLastError("Unexpected trailing bytes in STKB packet");
+        return 0u;
+    }
+
+    const auto batch = frame::stock_audit::auditStockBatch(sheets, cutterAllow, edgeAllow, checkEdge);
+    WireBufWriter w;
+    w.tag("STBO");
+    w.u32v(batch.ok ? 0u : 2u);
+    w.str(batch.error);
+    w.f64v(batch.cutterAllowanceMm);
+    w.f64v(batch.edgeAllowanceMm);
+    w.u32v(batch.summary.sheetCount);
+    w.u32v(batch.summary.installedCount);
+    w.u32v(batch.summary.spareCount);
+    w.u32v(batch.summary.violationCount);
+    w.f64v(batch.summary.sheetAreaMm2);
+    w.f64v(batch.summary.installedAreaMm2);
+    w.f64v(batch.summary.spareAreaMm2);
+    w.f64v(batch.summary.totalUsedAreaMm2);
+    w.f64v(batch.summary.wasteAreaMm2);
+    w.f64v(batch.summary.installedYieldPct);
+    w.f64v(batch.summary.spareYieldPct);
+    w.f64v(batch.summary.totalYieldPct);
+    for (const auto& rep : batch.sheets) writeStockSheetBody(w, rep);
+    w.u32v(static_cast<uint32_t>(batch.spares.size()));
+    for (const auto& sp : batch.spares) {
+        w.u32v(sp.sheetIndex);
+        w.u32v(sp.contourIndex);
+    }
+    w.u32v(static_cast<uint32_t>(batch.clearanceViolations.size()));
+    for (const auto& v : batch.clearanceViolations) {
+        w.u32v(v.sheetIndex);
+        w.u32v(v.violationIndex);
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_extrude_v1(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid splineExtrude input");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    uint8_t flags = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+    frame::Vec3d shift{};
+    if (!r.tag("SEX1") || !r.u8v(flags) || !r.u8v(p1) || !r.u8v(p2) || !r.u8v(p3) ||
+        !readVec3d(r, shift)) {
+        setLastError("Malformed SEX1 header");
+        return 0u;
+    }
+    frame::SplineCageData cage{};
+    if (!readCage(r, cage, nullptr) || !readCageCells(r, cage)) {
+        setLastError("Malformed SEX1 cage");
+        return 0u;
+    }
+    auto readU32List = [&](std::vector<uint32_t>& out) -> bool {
+        uint32_t n = 0u;
+        if (!r.u32v(n) || !r.canReadCount(n, 4u)) return false;
+        out.resize(n);
+        for (uint32_t i = 0; i < n; ++i) if (!r.u32v(out[i])) return false;
+        return true;
+    };
+    std::vector<uint32_t> selV, selS, selC;
+    if (!readU32List(selV) || !readU32List(selS) || !readU32List(selC) || r.pos != r.len) {
+        setLastError("Malformed SEX1 selection lists");
+        return 0u;
+    }
+
+    frame::editor::spline_ops::SplineCopyExtrudeArgs args{};
+    args.extrude    = (flags & 1u) != 0u;
+    args.vertexMode = (flags & 2u) != 0u;
+    args.hasShift   = (flags & 4u) != 0u;
+    args.shiftLocal = shift;
+    args.selVerts   = selV;
+    args.selSegs    = selS;
+    args.selCells   = selC;
+
+    frame::editor::spline_ops::SplineExtrudeResult res{};
+    std::string err;
+    const auto st = frame::editor::spline_ops::applySplineCopyOrExtrude(cage, args, res, &err);
+
+    WireBufWriter w;
+    w.tag("SEXO");
+    w.u32v(static_cast<uint32_t>(st));
+    w.u8v(res.changed ? 1u : 0u);
+    w.str(err);
+    writeCage(w, cage);
+    writeCageCells(w, cage);
+    w.u32v(res.railCount);
+    w.u32v(static_cast<uint32_t>(res.edgeCopies.size()));
+    for (const auto& [origId, copyId] : res.edgeCopies) {
+        w.str(origId);
+        w.str(copyId);
+    }
+    w.u32v(static_cast<uint32_t>(res.capEdges.size()));
+    for (const auto& id : res.capEdges) w.str(id);
+    w.u32v(static_cast<uint32_t>(res.nextSelection.size()));
+    for (const auto& id : res.nextSelection) w.str(id);
     return storeBytesResult(std::move(w.data));
 }

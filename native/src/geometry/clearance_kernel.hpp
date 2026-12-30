@@ -14,11 +14,65 @@ namespace frame::clearance {
 // Output roots own the selected occurrences in scene order. From/To include
 // every selected descendant, including those used only for control bounds.
 struct PartRow {
-    enum : u32 { Visible = 1u, From = 2u, To = 4u };
+    enum : u32 { Visible = 1u, From = 2u, To = 4u, ReducedLod = 8u, NeedsFullLod = 16u };
     u32 parent = kInvalidU32, flags = 0;
     u32 roots[2]{kInvalidU32, kInvalidU32};
 };
 bool groupParts(std::span<PartRow> rows);
+
+enum class QueryMode : u8 {
+    Unset      = 0,
+    All        = 1,
+    Projection = 2,
+    Closest    = 3,
+    Swept      = 4,
+};
+
+enum class QueryPlanStatus : u32 {
+    Ok              = 0,
+    InvalidArgument = 2,
+};
+
+struct ClearanceQueryOptions {
+    QueryMode                                        mode            = QueryMode::Unset;
+    bool                                             sameSingleton   = false;
+    bool                                             hasDirection    = false;
+    Vec3d                                            direction{1.0, 0.0, 0.0};
+    bool                                             hasSweep        = false;
+    f64                                              travelMin       = 0.0;
+    f64                                              travelMax       = 0.0;
+    f64                                              clearanceMargin = 0.0;
+    f64                                              tolerance       = 1e-4;
+    std::vector<std::string>                         excludedIds;
+    std::vector<std::pair<std::string, std::string>> excludedPairTuples;
+    std::vector<std::string>                         excludedPairRaw;
+};
+
+struct ClearanceQueryPlan {
+    QueryMode                resolvedMode    = QueryMode::Closest;
+    bool                     hasDirection    = false;
+    bool                     wantSweep       = false;
+    bool                     needSurfaces    = true;
+    Vec3d                    unitDirection{1.0, 0.0, 0.0};
+    Mat4d                    projectionMat   = Mat4d::identity();
+    f64                      travelMin       = 0.0;
+    f64                      travelMax       = 0.0;
+    f64                      clearanceMargin = 0.0;
+    f64                      tolerance       = 1e-4;
+    std::vector<std::string> excludedIds;
+    std::vector<std::string> excludedPairs; // Canonical sorted "lo|hi" strings
+};
+
+QueryPlanStatus planClearanceQuery(const ClearanceQueryOptions& in,
+                                   ClearanceQueryPlan& out,
+                                   std::string* outError = nullptr);
+
+// Exact Float64 8-corner directional projection of a local box transformed by worldMm.
+void projectControlBox(Vec3d unitDir,
+                       const Mat4d& worldMm,
+                       Vec3d localMin,
+                       Vec3d localMax,
+                       struct ProjectionInterval& inOut);
 
 struct ClearanceMesh {
     std::string        id;

@@ -111,6 +111,7 @@ struct OutlineOptions {
     std::optional<Vec3d> normal;
     std::optional<f64>   tolerance;
     std::optional<f64>   fitTolerance;
+    bool                 inner = false;
 };
 
 struct OutlineApplyResult {

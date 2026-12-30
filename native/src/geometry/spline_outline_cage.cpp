@@ -1063,6 +1063,117 @@ bool applySplineOutline3D(const SplineCageData& data,
     return true;
 }
 
+// Exact port of FrameGeometryKernel/index.html `innerOutline`: bridges source corners
+// to the nearest generated vertex per component, clears `sourceCells`, and sets `version = 2`.
+void connectOutlineInnerRings(const SplineCageData& base,
+                              std::span<const std::string> sourceSegIds,
+                              OutlineApplyResult& res) {
+    if (res.generated.segments.empty()) {
+        res.data.sourceCells.clear();
+        res.data.version = 2;
+        return;
+    }
+
+    CageLookup baseLk(base);
+    std::vector<std::string> cornerOrder;
+    std::unordered_set<std::string> cornerSeen;
+    for (const auto& sid : sourceSegIds) {
+        auto it = baseLk.segById.find(sid);
+        if (it == baseLk.segById.end()) continue;
+        const auto& seg = base.segments[it->second];
+        if (seg.a < base.vertices.size()) {
+            const auto& va = base.vertices[seg.a].id;
+            if (cornerSeen.insert(va).second) cornerOrder.push_back(va);
+        }
+        if (seg.b < base.vertices.size()) {
+            const auto& vb = base.vertices[seg.b].id;
+            if (cornerSeen.insert(vb).second) cornerOrder.push_back(vb);
+        }
+    }
+
+    std::unordered_map<std::string, std::vector<std::string>> candidates;
+    std::unordered_map<std::string, std::unordered_set<std::string>> candSeen;
+    for (const auto& comp : res.generated.components) {
+        for (const auto& srcSid : comp.sourceSegments) {
+            auto it = baseLk.segById.find(srcSid);
+            if (it == baseLk.segById.end()) continue;
+            const auto& seg = base.segments[it->second];
+            for (u32 vi : {seg.a, seg.b}) {
+                if (vi >= base.vertices.size()) continue;
+                const auto& vid = base.vertices[vi].id;
+                auto& seen = candSeen[vid];
+                auto& list = candidates[vid];
+                for (const auto& w : comp.vertices) {
+                    if (seen.insert(w).second) list.push_back(w);
+                }
+            }
+        }
+    }
+
+    std::unordered_map<std::string, u32> outVertIdx;
+    outVertIdx.reserve(res.data.vertices.size() * 2u + 1u);
+    for (u32 i = 0; i < static_cast<u32>(res.data.vertices.size()); ++i) {
+        outVertIdx.emplace(res.data.vertices[i].id, i);
+    }
+
+    res.data.nextId = syncSplineNextId(res.data);
+    for (const auto& v : cornerOrder) {
+        auto itBaseV = baseLk.vertById.find(v);
+        if (itBaseV == baseLk.vertById.end()) continue;
+        const Vec3d p = base.vertices[itBaseV->second].pos;
+
+        const std::vector<std::string>* pool = &res.generated.vertices;
+        if (auto itC = candidates.find(v); itC != candidates.end() && !itC->second.empty()) {
+            pool = &itC->second;
+        }
+        std::string bestW;
+        f64 bestD = std::numeric_limits<f64>::infinity();
+        for (const auto& w : *pool) {
+            if (w == v) continue;
+            auto itW = outVertIdx.find(w);
+            if (itW == outVertIdx.end()) continue;
+            const f64 d = dist3(res.data.vertices[itW->second].pos, p);
+            if (d < bestD) {
+                bestD = d;
+                bestW = w;
+            }
+        }
+        if (bestW.empty()) continue;
+
+        u32 vIdx = kInvalidU32;
+        if (auto itOutV = outVertIdx.find(v); itOutV != outVertIdx.end()) {
+            vIdx = itOutV->second;
+        } else {
+            vIdx = static_cast<u32>(res.data.vertices.size());
+            res.data.vertices.push_back({v, p});
+            outVertIdx.emplace(v, vIdx);
+        }
+        const u32 wIdx = outVertIdx.at(bestW);
+
+        bool alreadyConnected = false;
+        for (const auto& e : res.data.segments) {
+            if ((e.a == vIdx && e.b == wIdx) || (e.a == wIdx && e.b == vIdx)) {
+                alreadyConnected = true;
+                break;
+            }
+        }
+        if (!alreadyConnected) {
+            std::string qid = spline_authoring::nextBase36Id(res.data.nextId, 'q');
+            const u32 segIdx = static_cast<u32>(res.data.segments.size());
+            SplineSegment bridge{};
+            bridge.id = spline_authoring::nextBase36Id(res.data.nextId, 's');
+            bridge.a = vIdx;
+            bridge.b = wIdx;
+            bridge.sequence = qid;
+            res.data.segments.push_back(std::move(bridge));
+            res.data.sequences.push_back({std::move(qid), false, vIdx, {segIdx}});
+        }
+    }
+
+    res.data.sourceCells.clear();
+    res.data.version = 2;
+}
+
 } // namespace
 
 OutlineAnalysis analyzeSplineOutline(const SplineCageData& data,
@@ -1286,7 +1397,14 @@ bool applySplineOutline(const SplineCageData& data,
         return true;
     }
     if (cached && cached->is3D) {
-        return applySplineOutline3D(data, distance, *cached, outResult, outError);
+        if (!applySplineOutline3D(data, distance, *cached, outResult, outError)) return false;
+        if (options.inner) {
+            connectOutlineInnerRings(data, segmentIds, outResult);
+        } else if (!outResult.data.sourceCells.empty() || outResult.data.version >= 3) {
+            outResult.data.sourceCells.clear();
+            outResult.data.version = 2;
+        }
+        return true;
     }
     PreparedSplineOutline localPrep{};
     const PreparedSplineOutline* prep = cached;
@@ -1423,6 +1541,12 @@ bool applySplineOutline(const SplineCageData& data,
     outResult.hasReport = true;
     outResult.report.is3D = false;
     outResult.report.stats2D = std::move(offsetRes.stats);
+    if (options.inner) {
+        connectOutlineInnerRings(data, segmentIds, outResult);
+    } else if (!outResult.data.sourceCells.empty() || outResult.data.version >= 3) {
+        outResult.data.sourceCells.clear();
+        outResult.data.version = 2;
+    }
     return true;
 }
 

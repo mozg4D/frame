@@ -2718,6 +2718,138 @@ export async function wasmContractMatrix() {
     return { clonerCopies: ev.runs[0].copyCount, lastX: tail.matrices[3 * 32 + 12], lastZ: tail.matrices[3 * 32 + 14] };
   });
 
+  await check('U4o portable spline ops, extrude, patch remap, mesh ops, clearance plan, stock batch & SOX1 inner ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    for (const name of [
+      'frame_wasm_spline_edit_plan_v1',
+      'frame_wasm_spline_extrude_v1',
+      'frame_wasm_patch_remap_v1',
+      'frame_wasm_mesh_edit_plan_v1',
+      'frame_wasm_clearance_plan_v1',
+      'frame_wasm_stock_audit_batch_v1'
+    ]) assert.equal(typeof ex[name], 'function', 'Missing U4o WASM export ' + name);
+
+    // 1. splineEditPlan: bevel, outline, tangents, tangentMenu, delete, lineCut, border
+    const sq = {
+      version: 4, next: 20, approximation: { angle: 10 },
+      vertices: { v0: [0,0,0], v1: [100,0,0], v2: [100,0,100], v3: [0,0,100] },
+      segments: {
+        s0: { id: 's0', a: 'v0', b: 'v1', ha: [10,0,0], hb: [-10,0,0], sequence: 'q0' },
+        s1: { id: 's1', a: 'v1', b: 'v2', ha: [0,0,0], hb: [0,0,0], sequence: 'q0' },
+        s2: { id: 's2', a: 'v2', b: 'v3', ha: [0,0,0], hb: [0,0,0], sequence: 'q0' },
+        s3: { id: 's3', a: 'v3', b: 'v0', ha: [0,0,0], hb: [0,0,0], sequence: 'q0' }
+      },
+      sequences: [{ id: 'q0', closed: true, first: 'v0', segments: ['s0','s1','s2','s3'] }],
+      freeHandles: {},
+      sourceCells: [{ loops: [[{ edge: 's0', reversed: false }, { edge: 's1', reversed: false }, { edge: 's2', reversed: false }, { edge: 's3', reversed: false }]] }]
+    };
+    assert.equal(core.splineEditPlan(sq, { op: 'bevel', size: 5, hasExplicitVertices: true, vertices: ['v0'], hasExplicitEdges: true, edges: ['s0'] }).status, 2);
+    const bevPatch = core.splineEditPlan(sq, { op: 'bevel', size: 5, isPatchSurface: true });
+    assert.equal(bevPatch.status, 0);
+    assert.equal(bevPatch.curve, false);
+    assert.equal(bevPatch.segments.length, 4);
+    const bevSpline = core.splineEditPlan(sq, { op: 'bevel', size: 5, isPatchSurface: false, parentIsPatch: false });
+    assert.equal(bevSpline.status, 0);
+    assert.equal(bevSpline.curve, true);
+    const outPlan = core.splineEditPlan(sq, { op: 'outline', distance: 10, selection: ['v0', 'v1'] });
+    assert.equal(outPlan.status, 0);
+    assert.deepEqual(outPlan.segments, ['s0']);
+    const tanBad = core.splineEditPlan(sq, { op: 'tangents', action: 'smooth', vertices: ['v0'] });
+    assert.equal(tanBad.status, 2);
+    const tanMenu = core.splineEditPlan(sq, { op: 'tangentMenu', vertices: ['v0'], chosenVertices: ['v0'] });
+    assert.equal(tanMenu.showSoft, true);
+    assert.equal(tanMenu.showEqual, true);
+    const delPlan = core.splineEditPlan(sq, { op: 'delete', keys: ['cell:0', 'h:s0:ha'], ownerSelected: true, elemMode: 'polygon' });
+    assert.equal(delPlan.status, 0);
+    assert.equal(delPlan.segments.length, 4);
+    assert.equal(delPlan.zeroHandles.length, 1);
+
+    // 2. SOX1 inner=true & inner=false on version=4 cage both clear sourceCells and set version=2
+    const outlined = core.splineOutlineApply(sq, ['s0','s1','s2','s3'], { distance: -10, inner: true });
+    assert.equal(Object.keys(outlined.data.segments).length, 12);
+    assert.equal(outlined.data.version, 2);
+    assert.equal(outlined.data.sourceCells, undefined);
+    const outlinedOuter = core.splineOutlineApply(sq, ['s0','s1','s2','s3'], { distance: -10, inner: false });
+    assert.equal(outlinedOuter.data.version, 2);
+    assert.equal(outlinedOuter.data.sourceCells, undefined);
+
+    // 3. splineExtrude (version=4 AND version=2 without sourceCells both resolve cells, build 4 rails, clear sourceCells)
+    const ext = core.splineExtrude(sq, { extrude: true, selCells: [0], shift: [0, 50, 0] });
+    assert.equal(ext.status, 0);
+    assert.equal(ext.changed, true);
+    assert.equal(ext.railCount, 4);
+    assert.equal(ext.data.sourceCells, undefined);
+    assert.equal(ext.data.version, 2);
+    assert.equal(ext.capEdges.length, 4);
+    const sqV2 = { ...sq, version: 2 };
+    delete sqV2.sourceCells;
+    const extV2 = core.splineExtrude(sqV2, { extrude: true, selCells: [0], shift: [0, 50, 0] });
+    assert.equal(extV2.status, 0);
+    assert.equal(extV2.changed, true);
+    assert.equal(extV2.railCount, 4);
+    assert.equal(extV2.data.sourceCells, undefined);
+    assert.equal(extV2.data.version, 2);
+    assert.equal(extV2.capEdges.length, 4);
+
+    // 4. patchMaterialRemap
+    const remap = core.patchMaterialRemap(
+      { edges: [['s0','s1','s2','s3'], ['s4','s5','s6']], ranges: [[0, 6], [6, 4]] },
+      { edges: [['s4','s5','s6'], ['s0_n','s1','s2','s3']], ranges: [[10, 4], [0, 10]] },
+      [['s0_n', 's0']]
+    );
+    assert.deepEqual([...remap], [0, 10, 0, 0, 10, 4, 6, 3]);
+
+    // 5. meshEditPlan, meshValidateReplace, meshRemapMasks
+    assert.equal(core.meshEditPlan({ op: 'lineCut', vertexCount: 4, triangleCount: 2, faces: [0], edges: ['0:1'] }).status, 2);
+    assert.equal(core.meshEditPlan({ op: 'addPoint', vertexCount: 4, triangleCount: 2, edge: '1:0', t: 0.25, elemMode: 'object', ownerSelected: true }).selectCreatedVertex, false);
+    assert.equal(core.meshEditPlan({ op: 'addPoint', vertexCount: 4, triangleCount: 2, edge: '1:0', t: 0.25, elemMode: 'vertex', ownerSelected: true }).selectCreatedVertex, true);
+    assert.equal(core.meshValidateReplace({ isMesh: true, hasSourceMesh: true, hasMaskedMaterialTag: true, hasSourceFaces: false, oldTriangleCount: 2, newVertexFloatCount: 9, newIndexCount: 3, allPositionsFinite: true, allIndicesInRange: true }).status, 2);
+    const remapped = core.meshRemapMasks(Int32Array.of(64, 32, 31, 0, 1), [Uint32Array.of((1 << 0) | (1 << 31), (1 << 0), (1 << 0))]);
+    assert.equal(remapped.length, 1);
+    assert.equal(remapped[0][0], 0b01111);
+
+    // 6. clearancePlan & stockAuditBatch
+    const cp = core.clearancePlan({
+      mode: 'swept', direction: [3, 4, 0], hasSweep: true, travelMin: 0, travelMax: 20, clearanceMargin: -2,
+      excludedPairTuples: [['b', 'a']], excludedPairRaw: ['a|b'],
+      boxesA: [{ world: [1,0,0,0, 0,1,0,0, 0,0,1,0, 1e11,0,0,1], min: [-10,0,0], max: [10,0,0] }]
+    });
+    assert.equal(cp.status, 0);
+    assert.ok(Math.abs(cp.unitDirection[0] - 0.6) < 1e-12 && cp.clearanceMargin === 0);
+    assert.deepEqual(cp.excludedPairs, ['a|b']);
+    assert.equal(cp.hasBoxA, true);
+    const badBatch = core.stockAuditBatch([], { cutterAllowanceMm: -1 });
+    assert.equal(badBatch.ok, false);
+    const okBatch = core.stockAuditBatch([{
+      id: 'sh1', name: 'Sheet1', sheetCage: sq, coordScale: 1,
+      worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], contours: []
+    }], { cutterAllowanceMm: 2, edgeAllowanceMm: 1, checkSheetEdge: false });
+    assert.equal(okBatch.ok, true);
+    assert.equal(okBatch.summary.sheetCount, 1);
+
+    // 7. Malformed/null/truncated guards on all 6 U4o exports (including SEP1 OOB topology length)
+    assert.equal(ex.frame_wasm_spline_edit_plan_v1(0, 0), 0);
+    const pOob = ex.frame_wasm_alloc(38);
+    try {
+      const u8Oob = new Uint8Array(api.memory.buffer, pOob, 38);
+      u8Oob.fill(0);
+      u8Oob.set([0x53, 0x45, 0x50, 0x31]);
+      const dvOob = new DataView(api.memory.buffer, pOob, 38);
+      dvOob.setUint32(16, 10, true);
+      dvOob.setUint32(20, 1, true);
+      dvOob.setUint32(24, 0, true);
+      assert.equal(ex.frame_wasm_spline_edit_plan_v1(pOob, 38), 0);
+    } finally {
+      ex.frame_wasm_free(pOob);
+    }
+    assert.equal(ex.frame_wasm_spline_extrude_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_patch_remap_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_mesh_edit_plan_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_clearance_plan_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_stock_audit_batch_v1(0, 0), 0);
+    return { outlinedSegs: Object.keys(outlined.data.segments).length, extrudeRails: ext.railCount, remapLen: remap.length };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,
