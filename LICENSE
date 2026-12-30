@@ -22,23 +22,40 @@ commercial purposes. Copies and preprocessing needed for that purpose are
 permitted. This permission does not grant a right to redistribute the source
 code or embed, integrate or deploy the Software elsewhere.
 
-EMBEDDING AND INTEGRATION
+PAID WEB (HTML) LICENSE
 
-To embed or integrate the Software into another product, website, application
-or service, contact the author at mozg4d@gmail.com to arrange a paid license.
-Using the Software as the core, engine, skeleton or foundation of your own
-application requires a paid license at USD 100 per month. This includes
-modified versions of the Software used for that purpose.
-The USD 100 per month rate applies when using the Software's application
-engine, or the entire FRAME application as long as you are not selling FRAME
-itself. It covers any number of copies, provided that your website states that
-FRAME is used and includes a link to FRAME (https://mozg4d.github.io/frame/).
-License fees help fund the author's AI development tools. To obtain permission,
-contact the author, arrange payment and receive a separate agreement specifying
-the permitted use and payment terms. The author will prepare that agreement
-when a license is requested and send it as an electronic document by email.
-The agreement may be accepted electronically.
-Permission is granted on the terms and effective date stated in that agreement.
+This paid license applies exclusively to the web (HTML) version of the
+Software. Native desktop executables (such as Frame.exe) are not included
+and require a separate paid license.
+
+A paid Web (HTML) License grants full freedom to self-host, modify, embed or
+integrate the web (HTML) version of the Software — including hosting the
+entire web application — for any purpose, such as:
+- using the engine as the core, skeleton or foundation of your own
+  application with your own interface;
+- extending the web application with your own plugins;
+- using the web application as an online configurator, viewer, internal
+  tool or part of any other product, website or service.
+
+The only restriction on this scope is that you may not directly sell or
+resell the FRAME web application itself in its original form (or with only
+trivial cosmetic or branding changes) as a standalone product.
+
+Pricing (covers any number of copies, deployments and users):
+- USD 100 per month — requires that your website states that FRAME is used
+  and includes a link to FRAME (https://mozg4d.github.io/frame/).
+- USD 1,000 per month (10x) — without the website attribution and link
+  requirement.
+
+These prices are fixed and will not increase, except in the event of force
+majeure.
+
+To obtain a license, contact the author at mozg4d@gmail.com, arrange payment
+and receive a separate agreement specifying the permitted use and payment
+terms. The author will prepare that agreement when a license is requested and
+send it as an electronic document by email. The agreement may be accepted
+electronically. Permission is granted on the terms and effective date stated
+in that agreement.
 
 ALL OTHER RIGHTS RESERVED
 
@@ -62,10 +79,9 @@ Any additional permission must state its scope expressly; all other rights
 are reserved.
 
 Third-party components are excluded from this notice and remain governed by
-their respective licenses and copyright notices. In particular, Three.js is
-licensed under the MIT License. This notice does not restrict any rights
-that cannot lawfully be restricted, or override rights already granted under
-a separate applicable license or binding agreement.
+their respective licenses and copyright notices. This notice does not restrict
+any rights that cannot lawfully be restricted, or override rights already
+granted under a separate applicable license or binding agreement.
 
 TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE SOFTWARE IS PROVIDED
 "AS IS", WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
