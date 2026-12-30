@@ -187,9 +187,26 @@ const char* jsonSchemaTypeName(ArgType t) {
 
 bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scene, CommandArg& out,
                      bool legacy = false) {
+    const auto readFiniteNumber = [](const FrameValue& v, f64& outNum) -> bool {
+        if (v.kind == FrameValue::Kind::Double) {
+            if (!std::isfinite(v.dblVal)) return false;
+            outNum = v.dblVal;
+            return true;
+        }
+        if (v.kind == FrameValue::Kind::Int) {
+            outNum = static_cast<f64>(v.intVal);
+            return true;
+        }
+        return false;
+    };
     auto resolveEntity = [&](const FrameValue& v, EntityId& outId) -> bool {
         if (v.kind == FrameValue::Kind::Null) {
             outId = EntityId::invalid();
+            return true;
+        }
+        if (v.kind == FrameValue::Kind::Int) {
+            if (v.intVal < 0 || v.intVal > 4294967295ll) return false;
+            outId = EntityId{static_cast<u32>(v.intVal)};
             return true;
         }
         if (v.kind == FrameValue::Kind::Double) {
@@ -240,15 +257,23 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
         out = jv.boolVal;
         return true;
     case ArgType::Int:
+        if (jv.kind == FrameValue::Kind::Int) { out = jv.intVal; return true; }
         if (jv.kind != FrameValue::Kind::Double || !std::isfinite(jv.dblVal) || std::trunc(jv.dblVal) != jv.dblVal ||
             jv.dblVal < -9223372036854775808.0 || jv.dblVal >= 9223372036854775808.0) return false;
         out = static_cast<i64>(jv.dblVal);
         return true;
-    case ArgType::Double:
-        if (jv.kind != FrameValue::Kind::Double || !std::isfinite(jv.dblVal)) return false;
-        out = jv.dblVal;
+    case ArgType::Double: {
+        f64 d = 0.0;
+        if (!readFiniteNumber(jv, d)) return false;
+        out = d;
         return true;
+    }
     case ArgType::UInt32:
+        if (jv.kind == FrameValue::Kind::Int) {
+            if (jv.intVal < 0 || jv.intVal > 4294967295ll) return false;
+            out = static_cast<u32>(jv.intVal);
+            return true;
+        }
         if (jv.kind != FrameValue::Kind::Double || !std::isfinite(jv.dblVal) || jv.dblVal < 0.0 ||
             jv.dblVal > 4294967295.0 || std::trunc(jv.dblVal) != jv.dblVal) return false;
         out = static_cast<u32>(jv.dblVal);
@@ -256,18 +281,18 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
     case ArgType::String:
         if (jv.kind == FrameValue::Kind::String) { out = jv.strVal; return true; }
         return false;
-    case ArgType::Vec3d:
+    case ArgType::Vec3d: {
         if (jv.kind != FrameValue::Kind::Array || jv.arrayVal.size() != 3) return false;
-        if (jv.arrayVal[0].kind != FrameValue::Kind::Double || jv.arrayVal[1].kind != FrameValue::Kind::Double || jv.arrayVal[2].kind != FrameValue::Kind::Double) return false;
-        if (!std::isfinite(jv.arrayVal[0].dblVal) || !std::isfinite(jv.arrayVal[1].dblVal) || !std::isfinite(jv.arrayVal[2].dblVal)) return false;
-        out = Vec3d{jv.arrayVal[0].dblVal, jv.arrayVal[1].dblVal, jv.arrayVal[2].dblVal};
+        f64 x = 0.0, y = 0.0, z = 0.0;
+        if (!readFiniteNumber(jv.arrayVal[0], x) || !readFiniteNumber(jv.arrayVal[1], y) || !readFiniteNumber(jv.arrayVal[2], z)) return false;
+        out = Vec3d{x, y, z};
         return true;
+    }
     case ArgType::Mat4d: {
         if (jv.kind != FrameValue::Kind::Array || jv.arrayVal.size() != 16) return false;
         Mat4d m{};
         for (int i = 0; i < 16; ++i) {
-            if (jv.arrayVal[i].kind != FrameValue::Kind::Double || !std::isfinite(jv.arrayVal[i].dblVal)) return false;
-            m.m[i] = jv.arrayVal[i].dblVal;
+            if (!readFiniteNumber(jv.arrayVal[i], m.m[i])) return false;
         }
         out = m;
         return true;
@@ -301,7 +326,10 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
                 if (v.kind != FrameValue::Kind::String) return false;
                 if (auto g = Guid128::fromHex(v.strVal)) m.uid = *g;
                 else return false;
-            } else if (v.kind != FrameValue::Kind::Double || !m.setNumber(k, v.dblVal)) return false;
+            } else {
+                f64 num = 0.0;
+                if (!readFiniteNumber(v, num) || !m.setNumber(k, num)) return false;
+            }
         }
         out = std::move(m);
         return true;
@@ -309,6 +337,7 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
     default:
         if (jv.kind == FrameValue::Kind::Null)   { out = std::monostate{}; return true; }
         if (jv.kind == FrameValue::Kind::Bool)   { out = jv.boolVal; return true; }
+        if (jv.kind == FrameValue::Kind::Int)    { out = jv.intVal; return true; }
         if (jv.kind == FrameValue::Kind::Double) { if (!std::isfinite(jv.dblVal)) return false; out = jv.dblVal; return true; }
         if (jv.kind == FrameValue::Kind::String) { out = jv.strVal; return true; }
         return false;
@@ -398,6 +427,7 @@ bool preflightArgumentShape(const FrameValue& value, ArgType type, const SceneSt
     const auto entityShape = [](const FrameValue& entity, bool allowNull) {
         if (entity.kind == FrameValue::Kind::String) return allowNull || !entity.strVal.empty();
         if (entity.kind == FrameValue::Kind::Null) return allowNull;
+        if (entity.kind == FrameValue::Kind::Int) return entity.intVal >= 0 && entity.intVal <= 4294967295ll;
         return entity.kind == FrameValue::Kind::Double && std::isfinite(entity.dblVal) &&
                entity.dblVal >= 0 && entity.dblVal <= 4294967295.0 && std::trunc(entity.dblVal) == entity.dblVal;
     };
@@ -410,7 +440,8 @@ bool preflightArgumentShape(const FrameValue& value, ArgType type, const SceneSt
             if (extractRefSpec(item, ref, legacy)) continue;
             if (type == ArgType::EntityList) {
                 if (!entityShape(item, false)) return false;
-            } else if (item.kind != FrameValue::Kind::Double || !std::isfinite(item.dblVal)) return false;
+            } else if (item.kind != FrameValue::Kind::Int &&
+                       (item.kind != FrameValue::Kind::Double || !std::isfinite(item.dblVal))) return false;
         }
         return true;
     }
@@ -849,6 +880,7 @@ CommandResult invokeTool(FrameValue* argsV, const std::string& toolName,
                 if (v.kind == FrameValue::Kind::Array && v.arrayVal.size() <= 27) {
                     values.reserve(v.arrayVal.size());
                     for (const auto& value : v.arrayVal) {
+                        if (value.kind == FrameValue::Kind::Int) { values.push_back(static_cast<f64>(value.intVal)); continue; }
                         if (value.kind != FrameValue::Kind::Double) { values.clear(); break; }
                         values.push_back(value.dblVal);
                     }

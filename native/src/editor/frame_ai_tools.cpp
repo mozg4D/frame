@@ -150,35 +150,6 @@ bool buildSubsetSceneForIds(const SceneStore& scene,
     return true;
 }
 
-bool writeBytesToFile(const std::filesystem::path& outPath,
-                      std::span<const u8> bytes,
-                      bool createOnly,
-                      std::string& outErr) {
-    // Stage replacements beside the target. A short write, close or rename
-    // failure must leave the previous project intact. An exclusive new file is
-    // written directly so createOnly also works on volumes without hard links.
-    const auto path = createOnly ? outPath : outPath.parent_path() /
-        (".frame-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp");
-    std::ofstream out(path, std::ios::binary | std::ios::noreplace);
-    if (!out.is_open()) {
-        std::error_code ec;
-        outErr = createOnly && std::filesystem::exists(outPath, ec)
-            ? "FILE_EXISTS: File already exists and createOnly is true" : "Failed to create file";
-        return false;
-    }
-    if (!bytes.empty()) out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    out.close();
-    std::error_code ec;
-    if (out.good()) {
-        if (createOnly) return true;
-        std::filesystem::rename(path, outPath, ec);
-        if (!ec) return true;
-        outErr = "Failed to replace file: " + ec.message();
-    } else outErr = "Failed to write file";
-    std::filesystem::remove(path, ec);
-    return false;
-}
-
 static FrameValue selectedHashes(const SceneStore& scene) {
     auto list = reply::array(scene.selectedCount());
     for (const auto id : scene.selectionOrder()) reply::item(list, scene.guids()[scene.toDense(id)].toHex());
@@ -1105,19 +1076,109 @@ FrameValue entityValue(const SceneStore& scene, const std::vector<CanonicalMesh>
     return out;
 }
 
+namespace ai_detail {
+
+void registerCoreAppAndCatalogue(CommandBus& bus, SceneStore& scene) {
+    // =========================================================================
+    // 1. App & Batch (`app.describe`, `api.batch`)
+    // =========================================================================
+    bus.registerCommand(
+        {"app.describe", "Describe Frame Native runtime capabilities, units, shading modes, and all registered tools", {}},
+        [&bus, &scene](const CommandArgs&) -> CommandResult {
+            const auto meta = collab::appDescribeMeta();
+            const auto list = bus.schemas();
+            auto names = reply::array(list.size());
+            for (const auto* schema : list) reply::item(names, schema->name);
+            auto notes = reply::array(meta.notes.size());
+            for (std::string_view n : meta.notes) reply::item(notes, std::string(n));
+            return CommandResult::fields({{"version", std::string(meta.version)}, {"app", "Frame Native"},
+                {"engine", "DX12 Agility 621 Slang C++23"},
+                {"units", std::string(meta.units)}, {"toolCount", list.size()},
+                {"entities", scene.count()}, {"materials", scene.materials().size()},
+                {"shadingMode", static_cast<u32>(scene.savedShadingMode())}, {"displayUnit", static_cast<u32>(scene.savedDisplayUnit())},
+                {"notes", std::move(notes)}, {"tools", std::move(names)}});
+        });
+
+    bus.registerCommand(
+        {"api.batch", std::string(commandSpec("api.batch")->description),
+         {{"commands", ArgType::Any, true}, {"continueOnError", ArgType::Bool, false}, {"atomic", ArgType::Bool, false}}},
+        [&bus, &scene](const CommandArgs& args) -> CommandResult {
+            const ValueArgument commands{args, "commands"};
+            if (!commands.request()) return {false, "Batch commands must be an array"};
+            const auto* keepGoing = CommandBus::getArg<bool>(args, "continueOnError");
+            const auto* atomicP = CommandBus::getArg<bool>(args, "atomic");
+            return executeBatchInput(*commands.request(), !(keepGoing && *keepGoing), atomicP && *atomicP, bus, scene);
+        });
+
+    // =========================================================================
+    // 2. Scene Catalogue (`scene.catalogue`)
+    // =========================================================================
+    bus.registerCommand(
+        {"scene.catalogue", "List creatable primitives, splines, CAD generators, DIN hardware, plants, lights, cameras and stock assets",
+         {{"type", ArgType::String, true}, {"params", ArgType::Any, false}}},
+        [](const CommandArgs& args) -> CommandResult {
+            const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
+            if (t.empty()) return {false, "type must not be empty", {}, "INVALID_ARGUMENT"};
+            const ValueArgument pArg{args, "params"};
+            const auto& pView = pArg.value();
+            if (args.contains("params") && (!pArg || pView.kind != FrameValue::Kind::Object))
+                return {false, "params must be a JSON object", {}, "INVALID_ARGUMENT"};
+            const auto objType = canonicalTypeForCommand(t);
+            if (objType == creation::ObjectType::Unknown)
+                return {false, "Unsupported object type: " + t, {}, "UNSUPPORTED"};
+            FrameValue normIn = FrameValue::makeObject();
+            if (pView.kind == FrameValue::Kind::Object && !normalizeDesktopParams(objType, pView, normIn))
+                return {false, "Conflicting duplicate parameter alias", {}, "INVALID_ARGUMENT"};
+            creation::ParamValidationResult vr;
+            if (creation::validateAndNormalizeParams(objType, nullptr, normIn, creation::ParamMode::Catalogue, {}, vr) !=
+                creation::ParamStatus::Ok) {
+                return {false, vr.errorMessage, {}, vr.errorCode ? vr.errorCode : "INVALID_ARGUMENT"};
+            }
+            const auto* spec = creation::typeSpec(objType);
+            auto choices = reply::object();
+            for (const auto& def : creation::creationDefaultsForType(objType)) {
+                if (def.kind != fields::ValueKind::Enum) continue;
+                if (const auto* fSpec = fields::findNativeParam(spec->key, def.key)) {
+                    std::vector<std::string> list;
+                    if (fields::resolveParamChoices(spec->key, *fSpec, "", list)) {
+                        reply::field(choices, std::string(def.key), reply::list(list));
+                    }
+                }
+            }
+            auto setChoice = [&](std::string_view key, FrameValue val) {
+                if (auto* existing = choices.findKeyMut(key)) *existing = std::move(val);
+                else reply::field(choices, std::string(key), std::move(val));
+            };
+            auto result = CommandResult::fields({{"type", std::string(spec->key)},
+                {"params", std::move(vr.effectiveParams)}});
+            if (vr.hasHardware) {
+                const bool bolt = objType == creation::ObjectType::Bolt;
+                setChoice("type", reply::list(vr.hardware.types));
+                setChoice("size", reply::list(vr.hardware.sizes));
+                reply::field(result.value->root, "size", vr.hardware.size);
+                reply::field(result.value->root, "sizes", reply::list(vr.hardware.sizes));
+                if (bolt) {
+                    reply::field(result.value->root, "length", vr.hardware.lengthMm);
+                    reply::field(result.value->root, "lengths", reply::list(vr.hardware.lengths));
+                    setChoice("length", reply::list(vr.hardware.lengths));
+                }
+            }
+            reply::field(result.value->root, "choices", std::move(choices));
+            return result;
+        });
+}
+
+} // namespace ai_detail
+
 void registerCanonicalFrameAiCommands(CommandBus& bus,
                                       SceneStore& scene,
                                       std::vector<CanonicalMesh>* meshes,
                                       PluginHost* plugins,
                                       HostViewportAccessor viewport) {
     auto state = std::make_shared<FrameAiSessionState>();
-    if (!viewport.projectFiles) viewport.projectFiles = std::make_shared<io::FileInstanceManager>();
-    state->fileMgr = std::move(viewport.projectFiles);
-    if (!viewport.refreshLinkedParts) viewport.refreshLinkedParts = [&scene, meshes, files = state->fileMgr](bool verify) {
-        if (!meshes) return io::FileUpdate{};
-        JobSystem jobs(2);
-        return files->refresh(scene, *meshes, jobs, verify);
-    };
+    state->fileRuntime = viewport.fileRuntime
+        ? viewport.fileRuntime
+        : createDefaultHostFileRuntime(scene, meshes, viewport);
     state->viewport = std::move(viewport);
     bus.projectReply = [&scene, meshes, state](Operation op, CommandResult& result) {
         if (op == Operation::Convert && scene.isAlive(result.affectedEntity)) {
@@ -1179,91 +1240,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     }
 
     auto resolveEditableSpline = makeResolveEditableSpline(scene);
-    auto readDouble = makeReadDouble();
 
-    // =========================================================================
-    // 1. App & Batch (`app.describe`, `api.batch`)
-    // =========================================================================
-    bus.registerCommand(
-        {"app.describe", "Describe Frame Native runtime capabilities, units, shading modes, and all registered tools", {}},
-        [&bus, &scene](const CommandArgs&) -> CommandResult {
-            const auto meta = collab::appDescribeMeta();
-            const auto list = bus.schemas();
-            auto names = reply::array(list.size());
-            for (const auto* schema : list) reply::item(names, schema->name);
-            auto notes = reply::array(meta.notes.size());
-            for (std::string_view n : meta.notes) reply::item(notes, std::string(n));
-            return CommandResult::fields({{"version", std::string(meta.version)}, {"app", "Frame Native"},
-                {"engine", "DX12 Agility 621 Slang C++23"},
-                {"units", std::string(meta.units)}, {"toolCount", list.size()},
-                {"entities", scene.count()}, {"materials", scene.materials().size()},
-                {"shadingMode", static_cast<u32>(scene.savedShadingMode())}, {"displayUnit", static_cast<u32>(scene.savedDisplayUnit())},
-                {"notes", std::move(notes)}, {"tools", std::move(names)}});
-        });
-
-    bus.registerCommand(
-        {"api.batch", std::string(commandSpec("api.batch")->description),
-         {{"commands", ArgType::Any, true}, {"continueOnError", ArgType::Bool, false}, {"atomic", ArgType::Bool, false}}},
-        [&bus, &scene](const CommandArgs& args) -> CommandResult {
-            const ValueArgument commands{args, "commands"};
-            if (!commands.request()) return {false, "Batch commands must be an array"};
-            const auto* keepGoing = CommandBus::getArg<bool>(args, "continueOnError");
-            const auto* atomicP = CommandBus::getArg<bool>(args, "atomic");
-            return executeBatchInput(*commands.request(), !(keepGoing && *keepGoing), atomicP && *atomicP, bus, scene);
-        });
+    ai_detail::registerCoreAppAndCatalogue(bus, scene);
 
     // =========================================================================
     // 2. Scene, File & Host (canonical Web schemas!)
     // =========================================================================
-    bus.registerCommand(
-        {"scene.catalogue", "List creatable primitives, splines, CAD generators, DIN hardware, plants, lights, cameras and stock assets",
-         {{"type", ArgType::String, true}, {"params", ArgType::Any, false}}},
-        [](const CommandArgs& args) -> CommandResult {
-            const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
-            if (t.empty()) return {false, "type must not be empty", {}, "INVALID_ARGUMENT"};
-            const ValueArgument pArg{args, "params"};
-            const auto& pView = pArg.value();
-            if (args.contains("params") && (!pArg || pView.kind != FrameValue::Kind::Object))
-                return {false, "params must be a JSON object", {}, "INVALID_ARGUMENT"};
-            const auto objType = canonicalTypeForCommand(t);
-            if (objType == creation::ObjectType::Unknown)
-                return {false, "Unsupported object type: " + t, {}, "UNSUPPORTED"};
-            FrameValue normIn = FrameValue::makeObject();
-            if (pView.kind == FrameValue::Kind::Object && !normalizeDesktopParams(objType, pView, normIn))
-                return {false, "Conflicting duplicate parameter alias", {}, "INVALID_ARGUMENT"};
-            creation::ParamValidationResult vr;
-            if (creation::validateAndNormalizeParams(objType, nullptr, normIn, creation::ParamMode::Catalogue, {}, vr) !=
-                creation::ParamStatus::Ok) {
-                return {false, vr.errorMessage, {}, vr.errorCode ? vr.errorCode : "INVALID_ARGUMENT"};
-            }
-            const auto* spec = creation::typeSpec(objType);
-            auto choices = reply::object();
-            for (const auto& def : creation::creationDefaultsForType(objType)) {
-                if (def.kind != fields::ValueKind::Enum) continue;
-                if (const auto* fSpec = fields::findNativeParam(spec->key, def.key)) {
-                    std::vector<std::string> list;
-                    if (fields::resolveParamChoices(spec->key, *fSpec, "", list)) {
-                        reply::field(choices, std::string(def.key), reply::list(list));
-                    }
-                }
-            }
-            auto result = CommandResult::fields({{"type", std::string(spec->key)},
-                {"params", std::move(vr.effectiveParams)}});
-            if (vr.hasHardware) {
-                const bool bolt = objType == creation::ObjectType::Bolt;
-                reply::field(choices, "type", reply::list(vr.hardware.types));
-                reply::field(choices, "size", reply::list(vr.hardware.sizes));
-                reply::field(result.value->root, "size", vr.hardware.size);
-                reply::field(result.value->root, "sizes", reply::list(vr.hardware.sizes));
-                if (bolt) {
-                    reply::field(result.value->root, "length", vr.hardware.lengthMm);
-                    reply::field(result.value->root, "lengths", reply::list(vr.hardware.lengths));
-                    reply::field(choices, "length", reply::list(vr.hardware.lengths));
-                }
-            }
-            reply::field(result.value->root, "choices", std::move(choices));
-            return result;
-        });
 
     auto normalizeHumanPreset = [](const std::string& raw) -> std::string {
         const std::string g = toLowerCopy(raw);
@@ -1279,7 +1261,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
 
     // Shared Web-canonical parameter applier (mm -> scene meters * 0.001, matching index.html definitions)
-    auto applyCanonicalParams = [&scene, meshes, normalizeHumanPreset, normalizeHumanPose](
+    auto applyCanonicalParams = [&scene, meshes, state, normalizeHumanPreset, normalizeHumanPose](
             EntityId id, const FrameValue& pj, const std::optional<Guid128>& clonerTarget,
             HistoryEntry* entry = nullptr, bool allowAutoName = true) -> bool {
         if (pj.objectVal.empty() || !id.isValid() || !scene.isAlive(id)) return false;
@@ -1591,10 +1573,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                     if (reloadHuman) {
                         sap.librarySlots.clear();
-                        if (meshes) {
+                        if (meshes && state->fileRuntime) {
                             hash::LoadedStockAsset loaded{};
                             std::string loadErr;
-                            if (hash::loadStockAssetCombinedMesh(sap, scene, loaded, &loadErr, 0.001)) {
+                            if (state->fileRuntime->loadStockAsset(sap, scene, loaded, loadErr, 0.001)) {
                                 const u32 sSlot = scene.toDense(id);
                                 loaded.mesh.name = scene.names()[sSlot];
                                 sap.librarySlots = std::move(loaded.librarySlots);
@@ -1878,7 +1860,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 } else {
                     res = createFileInstance(scene, file, resolvedName, explicitParent);
                 }
-                if (!file.empty() && res.ok && meshes) state->viewport.refreshLinkedParts(false);
+                if (!file.empty() && res.ok && meshes && state->fileRuntime)
+                    (void)state->fileRuntime->refreshLinkedParts(scene, meshes, false);
             } else if (objType == creation::ObjectType::Car || objType == creation::ObjectType::Human) {
                 const bool isHuman = (objType == creation::ObjectType::Human);
                 StockAssetParams sap{};
@@ -1890,8 +1873,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 sap.pose = isHuman ? normalizeHumanPose(pose) : "stand";
                 hash::LoadedStockAsset loaded{};
                 std::string error;
-                if (!hash::loadStockAssetCombinedMesh(sap, scene, loaded, &error, 0.001, &state->viewport.stockSearchRoots))
-                    return {false, error};
+                if (!state->fileRuntime || !state->fileRuntime->loadStockAsset(sap, scene, loaded, error, 0.001))
+                    return {false, error.empty() ? "Stock asset loader unavailable" : error};
                 loaded.mesh.name       = resolvedName;
                 sap.librarySlots       = std::move(loaded.librarySlots);
                 sap.hasAuthoredCarPaint = loaded.hasAuthoredCarPaint;
@@ -2624,10 +2607,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     const auto localize = [&scene, meshes, state](std::span<const EntityId> ids) -> CommandResult {
         if (!meshes) return {false, "Mesh store unavailable"};
-        JobSystem jobs(2);
-        const auto dir = state->fileMgr->rootScenePath().parent_path();
+        if (!state->fileRuntime) return {false, "File runtime unavailable"};
         std::string error;
-        if (!state->fileMgr->makeInstancesEditable(scene, *meshes, jobs, dir, ids, error))
+        if (!state->fileRuntime->makeInstancesEditable(scene, *meshes, ids, error))
             return {false, std::move(error)};
         return {true, "Localized Instances", ids.front()};
     };
@@ -3354,7 +3336,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             scene.clear();
             if (meshes) meshes->clear();
             state->clearExportHandles();
-            state->fileMgr->clear();
+            if (state->fileRuntime) state->fileRuntime->clear();
             state->activeViewIndex  = 0u;
             state->activeViewSingle = true;
             state->viewCams[0].resetEmptyPerspective();
@@ -3374,7 +3356,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->selectionScope   = "objects";
             state->selectedComponents.clear();
             state->meshStorageHints.clear();
-            state->fileMgr->noteRootDocumentEvent({}, "reset", scene);
+            if (state->fileRuntime) state->fileRuntime->noteRootDocumentEvent({}, "reset", scene);
             return {true, "Created new empty scene"};
         });
 
@@ -3440,10 +3422,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             auto& mv = meshes ? *meshes : *(new std::vector<CanonicalMesh>());
             std::unique_ptr<std::vector<CanonicalMesh>> ownedGuard(meshes ? nullptr : &mv);
 
-            auto resetOpenedDocument = [&](const std::filesystem::path& boundPath, const char* eventKind) {
+            auto resetOpenedDocument = [&](std::string_view boundPathUtf8, const char* eventKind) {
                 if (meshes) scene.setSurfaceClonerMeshes(*meshes);
                 state->clearExportHandles();
-                state->fileMgr->noteRootDocumentEvent(boundPath, eventKind, scene);
+                if (state->fileRuntime) state->fileRuntime->noteRootDocumentEvent(boundPathUtf8, eventKind, scene);
             };
 
             if (!hasPath && !hasUrl && hasB64) {
@@ -3465,9 +3447,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (ok) {
                         restoreView();
                     }
+                } else if (state->fileRuntime) {
+                    ok = state->fileRuntime->loadExtraFile(fileName, scene, mv, false, raw, err);
                 } else {
-                    io::MeshImportResult ir{};
-                    ok = io::loadExtraFormatFile(pathFromUtf8(fileName).filename(), scene, mv, jobs, ir, false, 0.001, &err, raw);
+                    err = "File runtime unavailable";
                 }
                 if (!ok) return {false, err.empty() ? ("Failed to open base64 " + fileName) : err};
                 resetOpenedDocument({}, "reset");
@@ -3486,26 +3469,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const std::string ext = toLowerCopy(pathToUtf8(fp.extension()));
             bool ok = false;
             std::string err;
+            if (!state->fileRuntime) return {false, "File runtime unavailable"};
             if (ext == ".hash") {
-                hash::HashDocument doc{};
                 hash::HashImportResult ir{};
-                ok = hash::loadHashFile(fp, doc, &err) && hash::importHashToScene(doc, scene, mv, jobs, ir);
+                ok = state->fileRuntime->loadHashFile(p, scene, mv, false, ir, err);
                 if (ok) {
                     restoreView();
                 }
             } else {
-                io::MeshImportResult ir{};
-                ok = io::loadExtraFormatFile(fp, scene, mv, jobs, ir, false, 0.001, &err);
+                ok = state->fileRuntime->loadExtraFile(p, scene, mv, false, {}, err);
             }
             if (!ok) return {false, err.empty() ? ("Failed to open " + p) : err};
             if (ext == ".hash") {
                 if (meshes) {
-                    state->fileMgr->setRootScenePath(fp);
-                    std::vector<u32> changedMeshes;
-                    state->fileMgr->syncExternalInstances(scene, *meshes, jobs, fp.parent_path(), false, changedMeshes);
-                    scene.evaluateHierarchy(jobs);
+                    state->fileRuntime->setRootScenePathUtf8(p);
+                    state->fileRuntime->syncExternalInstances(scene, *meshes, pathToUtf8(fp.parent_path()));
                 }
-                resetOpenedDocument(fp, "opened");
+                resetOpenedDocument(p, "opened");
             } else {
                 // Non-HASH imports (STL/OBJ/GLB/STEP/SVG/DXF/etc.) must NEVER bind currentFilePath
                 // as a direct .hash save target, otherwise pathless scene.save overwrites the CAD file (C-55)!
@@ -3525,21 +3505,19 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (state->viewport.onLoadSceneFile) {
                 return state->viewport.onLoadSceneFile(fp, true, {}, p);
             }
-            JobSystem jobs(2);
+            if (!state->fileRuntime) return {false, "File runtime unavailable"};
             auto& mv = meshes ? *meshes : *(new std::vector<CanonicalMesh>());
             std::unique_ptr<std::vector<CanonicalMesh>> ownedGuard(meshes ? nullptr : &mv);
             const std::string ext = toLowerCopy(pathToUtf8(fp.extension()));
             bool ok = false;
             std::string err;
             if (ext == ".hash") {
-                hash::HashDocument doc{};
                 hash::HashImportResult ir{};
-                ok = hash::loadHashFile(fp, doc, &err) && hash::mergeHashToScene(doc, scene, mv, jobs, ir, 0.001, true);
+                ok = state->fileRuntime->loadHashFile(p, scene, mv, true, ir, err);
                 if (ir.authorError.code)
                     return {false, std::move(ir.authorError.message), EntityId::invalid(), ir.authorError.code};
             } else {
-                io::MeshImportResult ir{};
-                ok = io::loadExtraFormatFile(fp, scene, mv, jobs, ir, true, 0.001, &err);
+                ok = state->fileRuntime->loadExtraFile(p, scene, mv, true, {}, err);
             }
             if (ok && meshes) scene.setSurfaceClonerMeshes(*meshes);
             return ok ? CommandResult{true, "Merged " + p} : CommandResult{false, err.empty() ? "Merge failed" : err};
@@ -3577,22 +3555,20 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (ext != ".hash") {
             return {false, "Save path must end in .hash"};
         }
-        if (createOnly) {
-            std::error_code ec;
-            if (std::filesystem::exists(outPath, ec)) {
-                return {false, "FILE_EXISTS: File already exists and createOnly is true: " + p};
-            }
+        if (!state->fileRuntime) return {false, "File runtime unavailable"};
+        if (createOnly && state->fileRuntime->fileExists(p)) {
+            return {false, "FILE_EXISTS: File already exists and createOnly is true: " + p};
         }
         if (bus.beforeSave) bus.beforeSave(".hash");
         std::vector<u8> bytes;
         std::string expErr;
         if (!exportHashBytesForIds(filterIds, bytes, expErr)) return {false, expErr};
         std::string ioErr;
-        if (!writeBytesToFile(outPath, bytes, createOnly, ioErr)) {
+        if (!state->fileRuntime->writeFileBytes(p, bytes, createOnly, ioErr)) {
             return {false, ioErr + ": " + p};
         }
         if (bindPath) {
-            state->fileMgr->noteRootDocumentEvent(outPath, "saved", scene);
+            state->fileRuntime->noteRootDocumentEvent(p, "saved", scene);
             if (state->viewport.onSaved) state->viewport.onSaved(outPath);
         }
         return {true, "Saved " + p + " (" + std::to_string(bytes.size()) + " B)"};
@@ -3612,7 +3588,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
             }
             const auto* explicitPath = CommandBus::getArg<std::string>(args, "path");
-            const std::string p = (explicitPath && !explicitPath->empty()) ? *explicitPath : pathToUtf8(state->fileMgr->rootScenePath());
+            const std::string p = (explicitPath && !explicitPath->empty())
+                ? *explicitPath
+                : (state->fileRuntime ? state->fileRuntime->rootScenePathUtf8() : std::string{});
             if (p.empty()) return {false, "No active .hash file path; use scene.saveAs with a .hash path"};
             if (!explicitPath || explicitPath->empty()) {
                 const std::string ext = toLowerCopy(pathToUtf8(pathFromUtf8(p).extension()));
@@ -3687,7 +3665,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         }
                     }
                 }
-                if (hasUnresolved) state->viewport.refreshLinkedParts(false);
+                if (hasUnresolved && state->fileRuntime)
+                    (void)state->fileRuntime->refreshLinkedParts(scene, meshes, false);
                 if (!scene.ensureFullPatchMeshes(*meshes)) return {false, "Cannot resolve full patch detail"};
             }
             const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
@@ -3715,27 +3694,24 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             else if (fmt == "svg")         ok = io::exportSceneToSvgBytes(*exportScene, ms, bytes, 1000.0);
             else if (fmt == "dxf")         ok = io::exportSceneToDxfBytes(*exportScene, ms, bytes, 1000.0);
             else if (fmt == "html") {
+                if (!state->fileRuntime) return {false, "File runtime unavailable"};
                 std::string exportTitle = "Frame Scene";
                 if (const auto* reqName = CommandBus::getArg<std::string>(args, "name"); reqName && !reqName->empty()) {
                     exportTitle = *reqName;
                 }
                 const auto* camPtr = state->perspective();
-                const auto baseDir = state->fileMgr->rootScenePath().parent_path();
                 std::string htmlErr;
-                ok = io::exportSceneToHtmlPlayerBytes(*exportScene, ms, bytes, exportTitle, camPtr, baseDir, &htmlErr);
+                ok = state->fileRuntime->exportHtmlPlayer(*exportScene, ms, bytes, exportTitle, camPtr, htmlErr);
                 if (!ok && !htmlErr.empty()) return {false, htmlErr};
             } else if (fmt == "exe") {
+                if (!state->fileRuntime) return {false, "File runtime unavailable"};
                 std::string exportTitle = "Frame Scene";
                 if (const auto* reqName = CommandBus::getArg<std::string>(args, "name"); reqName && !reqName->empty()) {
                     exportTitle = *reqName;
                 }
                 const auto* camPtr = state->perspective();
-                io::ExePlayerExportOptions exeOpts{};
-                exeOpts.title             = exportTitle;
-                exeOpts.perspectiveCamera = camPtr;
-                exeOpts.sceneBaseDir = state->fileMgr->rootScenePath().parent_path();
                 std::string exeErr;
-                ok = io::exportSceneToExePlayerBytes(*exportScene, ms, bytes, exeOpts, &exeErr);
+                ok = state->fileRuntime->exportExePlayer(*exportScene, ms, bytes, exportTitle, camPtr, exeErr);
                 if (!ok && !exeErr.empty()) return {false, exeErr};
             }
             else return {false, "Unsupported export format: " + fmt};
@@ -3787,7 +3763,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.file", "Inspect active scene file path and watcher state", {}},
         [&scene, state](const CommandArgs&) -> CommandResult {
-            return CommandResult::data(state->fileMgr->projectChanges(scene, state->fileMgr->rootScenePath()));
+            if (!state->fileRuntime) return {false, "File runtime unavailable"};
+            return CommandResult::data(state->fileRuntime->projectChanges(scene, 0, SIZE_MAX, std::nullopt));
         });
 
     bus.registerCommand(
@@ -3799,7 +3776,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto* cursor = CommandBus::getArg<i64>(args, "cursor");
             if ((offset && *offset < 0) || (limit && *limit < 1) || (cursor && *cursor < 0))
                 return {false, "Invalid file change range"};
-            return CommandResult::data(state->fileMgr->projectChanges(scene, state->fileMgr->rootScenePath(),
+            if (!state->fileRuntime) return {false, "File runtime unavailable"};
+            return CommandResult::data(state->fileRuntime->projectChanges(scene,
                 offset ? static_cast<size_t>(*offset) : 0, limit ? static_cast<size_t>(*limit) : SIZE_MAX,
                 cursor ? std::optional<u64>(*cursor) : std::nullopt));
         });
@@ -3807,13 +3785,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.file.wait", "Wait for a saved project or linked-file change after a cursor from scene.file.",
          {{"after", ArgType::Int, true}, {"timeoutMs", ArgType::Int, false}}},
-        [&scene, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const auto after = *CommandBus::getArg<i64>(args, "after");
             const auto* timeout = CommandBus::getArg<i64>(args, "timeoutMs");
             if (after < 0 || (timeout && *timeout < 0)) return {false, "Invalid after or timeoutMs"};
-            auto res = state->fileMgr->waitForProjectChange(scene, state->fileMgr->rootScenePath(),
+            if (!state->fileRuntime) return {false, "File runtime unavailable"};
+            auto res = state->fileRuntime->waitForProjectChange(scene,
                 static_cast<u64>(after), timeout ? static_cast<u64>(*timeout) : 30000);
-            if (state->fileMgr->latestWatchCursor() > static_cast<u64>(after)) state->viewport.refreshLinkedParts(false);
+            if (state->fileRuntime->latestWatchCursor() > static_cast<u64>(after))
+                (void)state->fileRuntime->refreshLinkedParts(scene, meshes, false);
             return CommandResult::data(std::move(res));
         });
 
@@ -3821,19 +3801,20 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.file.reload", "Reload current root file from disk",
          {{"baseVersion", ArgType::String, true}, {"version", ArgType::String, true}}},
         [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
-            const auto& rp = state->fileMgr->rootScenePath();
+            if (!state->fileRuntime) return {false, "File runtime unavailable"};
+            const std::string rp = state->fileRuntime->rootScenePathUtf8();
             const std::string& reqBase = *CommandBus::getArg<std::string>(args, "baseVersion");
             const std::string& reqVer  = *CommandBus::getArg<std::string>(args, "version");
-            if (!rp.empty()) state->fileMgr->pollProjectChanges(scene, rp);
+            if (!rp.empty()) state->fileRuntime->pollProjectChanges(scene);
             std::string syncErr;
             const auto dec = io::policy::evaluateProjectSync(
-                !rp.empty(), state->fileMgr->isLocalDirty(scene), state->fileMgr->isRootExternalDirty(), true,
-                state->fileMgr->rootBaseSignature(), state->fileMgr->rootDiskSignature(),
+                !rp.empty(), state->fileRuntime->isLocalDirty(scene), state->fileRuntime->isRootExternalDirty(), true,
+                state->fileRuntime->rootBaseSignature(), state->fileRuntime->rootDiskSignature(),
                 reqBase, reqVer, &syncErr);
             if (dec.error != io::policy::FileError::Ok) {
                 return {false, syncErr};
             }
-            return bus.forward("scene.open", {{"path", pathToUtf8(rp)}});
+            return bus.forward("scene.open", {{"path", rp}});
         });
 
     bus.registerCommand(
@@ -3861,20 +3842,21 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.file.sync", "Synchronize current document with disk",
          {{"verify", ArgType::Bool, false}}},
-        [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
-            auto& files = *state->fileMgr;
-            const auto& rp = files.rootScenePath();
-            files.pollProjectChanges(scene, rp);
+        [&bus, &scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            if (!state->fileRuntime) return {false, "File runtime unavailable"};
+            auto& files = *state->fileRuntime;
+            const std::string rp = files.rootScenePathUtf8();
+            files.pollProjectChanges(scene);
             const bool dirty = files.isLocalDirty(scene);
             const auto* verify = CommandBus::getArg<bool>(args, "verify");
-            auto update = state->viewport.refreshLinkedParts(verify && *verify);
-            files.clearModifiedPartsAfterSync(scene, rp);
+            auto update = files.refreshLinkedParts(scene, meshes, verify && *verify);
+            files.clearModifiedPartsAfterSync(scene);
             if (!dirty) files.refreshLocalSavedRev(scene);
             if (!rp.empty() && files.isRootExternalDirty()) {
                 std::string syncErr;
                 const auto dec = io::policy::evaluateProjectSync(true, dirty, true, false, {}, {}, {}, {}, &syncErr);
                 if (dec.error != io::policy::FileError::Ok) return {false, syncErr};
-                if (dec.shouldReload) return bus.forward("scene.open", {{"path", pathToUtf8(rp)}});
+                if (dec.shouldReload) return bus.forward("scene.open", {{"path", rp}});
             }
             auto paths = reply::array(update.parts.size());
             for (const auto& part : update.parts) reply::item(paths, part.file);

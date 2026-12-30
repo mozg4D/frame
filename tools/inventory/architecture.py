@@ -147,6 +147,7 @@ DECISIONS = {
     'portable render settings, phase state machine, export preflight and diagnostics': 'renderDiagnostics',
     'portable collaboration state machine, claims, events and idempotent runs': 'collabContract',
     'portable app.describe capability metadata and Hub catalog projection': 'collabContract',
+    'portable live CommandBus document session': 'wasmEditorCore',
     'portable FrameValue wire rules': 'valueWire',
     'portable transaction journal': 'transactionJournal',
     'portable history retention': 'historyCut',
@@ -155,7 +156,7 @@ DECISIONS = {
     'portable batch path compilation and rollback': 'historyEdit',
     'portable Scene Doc append policy': 'docAppend',
 }
-COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
+COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR', 'EDITOR'}
 
 # Do not extrapolate a component verdict to the command. Track residual owners.
 PARTIAL = {
@@ -302,6 +303,11 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U12a', WEB, 'function previewSurfaceCells(m){', 'Dead unreachable legacy CPU patch preview worker superseded by GPU Fast Patch'),
+    ('U12a', WEB, 'function previewIncidentCells(n,segments){', 'Dead unreachable legacy CPU incident preview dispatcher superseded by GPU Fast Patch'),
+    ('U12a', WEB, 'function patchPreviewEligible(n){', 'Dead unreachable legacy patchPreview GPU pipeline superseded by GPU Fast Patch'),
+    ('U12a', WEB, 'async function installPatchPreview(base,local,current){', 'Dead unreachable legacy patchPreview installer superseded by GPU Fast Patch'),
+    ('U12a', WEB, "if(anchor==='stretch'||(cfg.width==='auto'&&hasX&&hasR))w=Math.max(1,vpW-xOff-(hasR?cfg.right:0));", 'Redundant JS Scene Control overlay rect fallback superseded by scene_control::computeOverlayRect'),
     ('U11', WEB, 'result.positionsSHA256 = await sha256Hex(positions);', 'Duplicate JS diagnostics.mesh Kahan loop and async crypto.subtle SHA-256 superseded by diag::evaluateMeshDiagnostics (DMSH)'),
     ('U11', WEB, 'if (!a.vertices.length || a.vertices.length % 3 || !a.indices.length || a.indices.length % 3)', 'Duplicate JS mesh.create validation superseded by mesh_ops::validateMeshCreate'),
     ('U11', 'native/src/editor/frame_ai_views.cpp', 'signedVolMm3 += dot(a, cross(b, c)) / 6.0;', 'Non-Kahan Desktop diagnostics.mesh volume loop superseded by diag::evaluateMeshDiagnostics'),

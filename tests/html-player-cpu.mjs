@@ -193,7 +193,8 @@ const inputSource = extract('function on(kind,type,listener,options){', 'functio
 const document = new Document(), window = Object.assign(new EventTarget(), {document, closed: false});
 const state = {mounts: 0, cleanup: 0, late: 0, popup: 0, close: 0, geometry: 0, editor: 0, game: 0, lifecycle: 0};
 window.open = () => {state.popup++;throw Error('Unexpected popup');};window.close = () => {state.close++;};
-const context = vm.createContext({window, document, frameHTMLPlayer: {}, Promise, console, Event, createFrameDocumentationGeometry: () => ({installDocumentationGeometry() {state.geometry++;}, documentationWindowFeatures() {state.geometry++;}})});
+const frameWasm = await loadActualBrowserFrameWasmCore();
+const context = vm.createContext({window, document, frameWasm, frameHTMLPlayer: {}, Promise, console, Event, createFrameDocumentationGeometry: () => ({installDocumentationGeometry() {state.geometry++;}, documentationWindowFeatures() {state.geometry++;}})});
 const control = vm.runInContext(controlSource + '\nFrameSceneControl', context);
 const mount = host => {
   assert.equal(host.window, window);assert.equal(host.host, window);assert.equal(host.document, document);

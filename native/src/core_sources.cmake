@@ -138,6 +138,7 @@ set(FRAME_EDITOR_SOURCES
 )
 
 set(FRAME_HOST_IO_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/io/desktop_file_runtime.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/file_instance.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/player_overlay.cpp"
     "$<$<PLATFORM_ID:Windows>:${CMAKE_CURRENT_LIST_DIR}/platform/executable_path_win32.cpp>"

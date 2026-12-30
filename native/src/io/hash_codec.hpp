@@ -298,13 +298,6 @@ bool importShareUrlToScene(std::string_view urlOrHash,
                            f64 mmToSceneScale = 0.001,
                            ViewportCamera* outCamera = nullptr);
 
-#ifndef __EMSCRIPTEN__
-// Configure host fallback asset roots (exeDir, repo root, embedded bundle dir) for stock HASH loading.
-void setFallbackAssetRoots(std::vector<std::filesystem::path> roots);
-
-// Authoritative single-node StockAsset (Car / Human) loader shared by UI, frameAI, and HASH import.
-std::string resolveStockAssetRelPath(const StockAssetParams& sap);
-
 struct LoadedStockAsset {
     CanonicalMesh                         mesh;
     u32                                   baseMaterialId = kInvalidU32;
@@ -315,6 +308,13 @@ struct LoadedStockAsset {
     bool                                  hasAuthoredCarSeams = false;
     std::array<f32, 3>                    authoredSeamsHsl{217.0f, 40.0f, 10.0f};
 };
+
+#ifndef __EMSCRIPTEN__
+// Configure host fallback asset roots (exeDir, repo root, embedded bundle dir) for stock HASH loading.
+void setFallbackAssetRoots(std::vector<std::filesystem::path> roots);
+
+// Authoritative single-node StockAsset (Car / Human) loader shared by UI, frameAI, and HASH import.
+std::string resolveStockAssetRelPath(const StockAssetParams& sap);
 
 bool loadStockAssetCombinedMesh(const StockAssetParams& sap,
                                 SceneStore& targetScene,

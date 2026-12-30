@@ -61,12 +61,18 @@ add_library(frame_scene STATIC
 target_include_directories(frame_scene PUBLIC "${FRAME_SRC_DIR}")
 target_link_libraries(frame_scene PUBLIC frame_core frame_geometry)
 
-# Note: file_instance.cpp is desktop filesystem-watcher only and omitted from WASM
+# Note: file_instance.cpp / player_overlay.cpp / desktop_file_runtime.cpp are desktop host-IO only and omitted from WASM
 add_library(frame_io STATIC
     ${FRAME_IO_SOURCES}
 )
 target_include_directories(frame_io PUBLIC "${FRAME_SRC_DIR}")
 target_link_libraries(frame_io PUBLIC frame_core frame_scene frame_geometry)
+
+add_library(frame_editor STATIC
+    ${FRAME_EDITOR_SOURCES}
+)
+target_include_directories(frame_editor PUBLIC "${FRAME_SRC_DIR}")
+target_link_libraries(frame_editor PUBLIC frame_core frame_scene frame_geometry frame_io)
 
 # Shared Emscripten standalone WASM linker options (pure .wasm, zero JS runtime bloat)
 function(frame_configure_standalone_wasm TARGET_NAME EXPORT_LIST)
@@ -506,6 +512,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_diagnostics_view_v1
     _frame_wasm_collab_v1
     _frame_wasm_app_describe_v1
+    _frame_wasm_doc_session_create_v1
+    _frame_wasm_doc_session_destroy_v1
+    _frame_wasm_doc_session_reset_v1
+    _frame_wasm_doc_session_dispatch_v1
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp
@@ -519,8 +529,9 @@ add_executable(frame_core_io_wasm
     wasm_u9_data_api.cpp
     wasm_u8_view_diag_api.cpp
     wasm_u10_collab_api.cpp
+    wasm_document_api.cpp
 )
-set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp wasm_morph_api.cpp wasm_file_io_api.cpp wasm_pure_anim_api.cpp wasm_io_plan_api.cpp wasm_u9_data_api.cpp wasm_u8_view_diag_api.cpp wasm_u10_collab_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp wasm_morph_api.cpp wasm_file_io_api.cpp wasm_pure_anim_api.cpp wasm_io_plan_api.cpp wasm_u9_data_api.cpp wasm_u8_view_diag_api.cpp wasm_u10_collab_api.cpp wasm_document_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 target_include_directories(frame_core_io_wasm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(frame_core_io_wasm PRIVATE frame_io)
+target_link_libraries(frame_core_io_wasm PRIVATE frame_editor frame_io)
 frame_configure_standalone_wasm(frame_core_io_wasm "${CORE_IO_EXPORTS}")

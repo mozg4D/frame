@@ -20,6 +20,7 @@
 
 namespace frame {
 class ViewportCamera;
+namespace hash { struct HashImportResult; struct LoadedStockAsset; }
 namespace io { class FileInstanceManager; struct FileUpdate; }
 } // namespace frame
 
@@ -293,6 +294,60 @@ struct HostUvWindowRuntime {
     std::function<bool()> isOpen;
 };
 
+struct HostFilePart {
+    Guid128     guid{};
+    std::string name;
+    std::string file;
+    u64         revision = 0;
+    std::string version;
+};
+
+struct HostFileRefreshResult {
+    std::vector<HostFilePart> parts;
+    std::string               message;
+};
+
+struct HostFileRuntime {
+    virtual ~HostFileRuntime() = default;
+    virtual void clear() = 0;
+    virtual std::string rootScenePathUtf8() const = 0;
+    virtual std::string rootBaseDirUtf8() const = 0;
+    virtual void setRootScenePathUtf8(std::string_view pathUtf8) = 0;
+    virtual void noteRootDocumentEvent(std::string_view pathUtf8, const char* eventKind, const SceneStore& scene) = 0;
+    virtual bool makeInstancesEditable(SceneStore& scene, std::vector<CanonicalMesh>& meshes,
+                                       std::span<const EntityId> ids, std::string& outErr) = 0;
+    virtual void syncExternalInstances(SceneStore& scene, std::vector<CanonicalMesh>& meshes,
+                                       std::string_view baseDirUtf8) = 0;
+    virtual HostFileRefreshResult refreshLinkedParts(SceneStore& scene, std::vector<CanonicalMesh>* meshes, bool verify) = 0;
+    virtual hash::FrameValue projectChanges(const SceneStore& scene, size_t offset, size_t limit,
+                                            std::optional<u64> cursor) = 0;
+    virtual hash::FrameValue waitForProjectChange(const SceneStore& scene, u64 afterCursor, u64 timeoutMs) = 0;
+    virtual void pollProjectChanges(const SceneStore& scene) = 0;
+    virtual bool isLocalDirty(const SceneStore& scene) const = 0;
+    virtual bool isRootExternalDirty() const = 0;
+    virtual std::string rootBaseSignature() const = 0;
+    virtual std::string rootDiskSignature() const = 0;
+    virtual u64 latestWatchCursor() const = 0;
+    virtual void clearModifiedPartsAfterSync(const SceneStore& scene) = 0;
+    virtual void refreshLocalSavedRev(const SceneStore& scene) = 0;
+    virtual bool readFileBytes(std::string_view pathUtf8, std::vector<u8>& outBytes, std::string& outErr) = 0;
+    virtual bool writeFileBytes(std::string_view pathUtf8, std::span<const u8> bytes, bool createOnly, std::string& outErr) = 0;
+    virtual bool fileExists(std::string_view pathUtf8) const = 0;
+    virtual bool loadHashFile(std::string_view pathUtf8, SceneStore& scene, std::vector<CanonicalMesh>& meshes,
+                              bool merge, hash::HashImportResult& outResult, std::string& outErr) = 0;
+    virtual bool loadExtraFile(std::string_view pathUtf8, SceneStore& scene, std::vector<CanonicalMesh>& meshes,
+                               bool merge, std::span<const u8> memBytes, std::string& outErr) = 0;
+    virtual bool exportHtmlPlayer(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                                  std::vector<u8>& outBytes, const std::string& title,
+                                  const ViewportCamera* cam, std::string& outErr) = 0;
+    virtual bool exportExePlayer(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
+                                 std::vector<u8>& outBytes, const std::string& title,
+                                 const ViewportCamera* cam, std::string& outErr) = 0;
+    virtual bool loadStockAsset(const StockAssetParams& sap, SceneStore& targetScene,
+                                hash::LoadedStockAsset& outAsset, std::string& outErr,
+                                f64 mmToSceneScale = 0.001) = 0;
+};
+
 struct HostViewportAccessor {
     std::function<bool(ViewportCamera& outCam, u32& outW, u32& outH)> getActive;
     std::function<void(const ViewportCamera& cam)>                    setActive;
@@ -325,7 +380,14 @@ struct HostViewportAccessor {
     std::shared_ptr<HostViewRuntime>    view;
     std::shared_ptr<HostRenderRuntime>  render;
     std::shared_ptr<HostUvWindowRuntime> uvWindow;
+    std::shared_ptr<HostFileRuntime>    fileRuntime;
 };
+
+// Provided by FRAME_HOST_IO_SOURCES on Desktop/CPU and by wasm_document_api.cpp on WASM.
+std::shared_ptr<HostFileRuntime> createDefaultHostFileRuntime(
+    SceneStore& scene,
+    std::vector<CanonicalMesh>* meshes,
+    HostViewportAccessor& viewport);
 
 CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,
                               ViewportCamera& camera, bool mainView = true);

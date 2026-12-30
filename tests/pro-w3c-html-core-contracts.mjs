@@ -1911,14 +1911,14 @@ function gestureRenderChecks() {
     const owned = make(64), shared = make(128), calls = [];
     const c = load(extractStatement(html, 'const gpuLeases=new WeakMap()') + extractFunction(html, 'releaseGPU') + extractFunction(html, 'disposeMesh'), {
       owned, shared, mesh: {buffers: [owned, shared]}, gpuAllocations: new Map([[owned, 64], [shared, 128]]), allocatedBytes: 192,
-      scheduleMemoryStats() {}, creasePolicyJobs: new Set(), clearPatchPreview() {calls.push('preview');},
+      scheduleMemoryStats() {}, creasePolicyJobs: new Set(),
       disposeFastPatch() {calls.push('patch');}, releaseMaterialTable() {calls.push('material');},
       releaseBorrowed() {calls.push('borrowed');},
     });
     run(c, 'gpuLeases.set(shared,{count:1});disposeMesh(mesh)');
     assert.equal(owned.destroyed, 1); assert.equal(shared.destroyed, 0); assert.equal(c.allocatedBytes, 128);
     assert.equal(run(c, 'gpuLeases.get(shared).retired'), true); assert.equal(c.mesh.buffers.length, 0);
-    assert.deepEqual(calls, ['preview', 'patch', 'material', 'borrowed']);
+    assert.deepEqual(calls, ['patch', 'material', 'borrowed']);
     run(c, 'gpuLeases.get(shared).count=0;releaseGPU(shared)');
     assert.equal(shared.destroyed, 1); assert.equal(c.allocatedBytes, 0); assert.equal(c.gpuAllocations.size, 0);
   });

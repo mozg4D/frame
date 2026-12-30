@@ -515,7 +515,7 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/author_contract.cpp', 'bool remapAuthorRefsArray(', 'findStringMap(ownerMap, "scene")',
                    'changed |= remapAuthorRefsArray(', 'const bool changed = remapAuthorRefsArray(') +
             locate(sources, 'io/file_instance.cpp', 'owners.emplace_back("scene",', 'editor::author::remapStoredAuthorEnvelope(') +
-            locate(sources, 'editor/frame_ai_tools.cpp', 'state->fileMgr->makeInstancesEditable(',
+            locate(sources, 'editor/frame_ai_tools.cpp', 'state->fileRuntime->makeInstancesEditable(',
                    'return localize({&id, 1});' if single else 'auto result = localize(instIds);') +
             locate(sources, 'io/file_instance.cpp', 'return localizeFileInstance(scene, meshes, jobs,',
                    'bool ready = localizeExternalFileRecursive(resolved,') +
@@ -1758,6 +1758,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.planBatch(', 'results[binding]') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v4(', 'symbols.validate(kind,'),
         'Apply eligibility and compile each earlier result reference into an ordinal and key length before dispatch.', 'U3', 'shared')
+    add('scene.catalogue', 'portable live CommandBus document session',
+        locate(sources, 'editor/frame_ai_tools.cpp', 'void registerCoreAppAndCatalogue(') +
+        locate(sources, 'editor/frame_ai_bridge.cpp', 'executeCommand(') +
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(', 'editor::ai_detail::executeCommand(') +
+        locate(sources, WEB, 'FrameWasmCore.editorSessionDispatch(', 'ex.frame_wasm_doc_session_dispatch_v1('),
+        'Execute scene.catalogue and live portable document commands through the single C++23 CommandBus + SceneStore on both hosts.',
+        'U12a', 'shared')
     add('api.batch', 'portable batch path compilation and rollback',
         locate(sources, 'editor/command_service.cpp', 'BatchSymbols::compilePath(', 'CommandService::batchReceipt(') +
         locate(sources, 'editor/history_edit.cpp', 'resolveCompiledPath(') +

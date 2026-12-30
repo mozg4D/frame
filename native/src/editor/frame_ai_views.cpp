@@ -45,10 +45,166 @@ CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args, Viewpo
 
 namespace frame::editor::ai_detail {
 
+void registerCoreDocumentation(CommandBus& bus, SceneStore& scene) {
+    // =========================================================================
+    // 11. Docs (7 canonical tools — exact Web schemas, UTF-16 range & CAS version!)
+    // =========================================================================
+    auto docVersionStr = [&scene]() -> std::string {
+        return scene.documentation().versionToken();
+    };
+    auto readDoc = [&scene, docVersionStr](bool withBytes = false) -> CommandResult {
+        const auto& doc = scene.documentation();
+        auto data = reply::object(withBytes ? 4 : 3);
+        reply::field(data, "version", docVersionStr());
+        reply::field(data, "revision", doc.revision());
+        reply::field(data, "text", doc.text());
+        if (withBytes) reply::field(data, "bytes", doc.text().size());
+        return CommandResult::data(std::move(data));
+    };
+    auto writeDoc = [&scene, readDoc](std::string text, bool created = false) -> CommandResult {
+        if (!SceneDocStore::fits(text))
+            return {false, "Documentation offset exceeds uint32", {}, "INVALID_ARGUMENT"};
+        if (SceneDocStore::isWhitespaceOnly(text)) text.clear();
+        auto& doc = scene.documentation();
+        if (text != doc.text()) {
+            doc.sealUndoBarrier();
+            doc.setText(std::move(text), true);
+        }
+        return readDoc(created);
+    };
+    auto staleDoc = [docVersionStr](const CommandArgs& args) {
+        return *CommandBus::getArg<std::string>(args, "version") != docVersionStr();
+    };
+    const CommandResult docConflict{false, "Documentation changed; read current version before editing", {}, "CONFLICT"};
+
+    bus.registerCommand(
+        {"docs.create", "Create Scene Documentation text at expected concurrency version",
+         {{"text", ArgType::String, true}, {"version", ArgType::String, true}}},
+        [&scene, staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
+            if (staleDoc(args)) return docConflict;
+            if (!scene.documentation().text().empty()) return {false, "Documentation already exists"};
+            return writeDoc(*CommandBus::getArg<std::string>(args, "text"), true);
+        });
+
+    bus.registerCommand(
+        {"docs.delete", "Clear Scene Documentation text at expected concurrency version (with Undo)",
+         {{"version", ArgType::String, true}}},
+        [staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
+            if (staleDoc(args)) return docConflict;
+            return writeDoc({});
+        });
+
+    bus.registerCommand(
+        {"docs.get", "Read current Scene Documentation text and concurrency version", {}},
+        [readDoc](const CommandArgs&) { return readDoc(); });
+
+    bus.registerCommand(
+        {"docs.inspect", "Inspect Scene Documentation metadata (version, UTF-16 length, undo/redo depth, references, cap)", {}},
+        [&scene, docVersionStr](const CommandArgs&) -> CommandResult {
+            const auto& d = scene.documentation();
+            const size_t u16Len = SceneDocStore::utf16CodeUnitCount(d.text());
+            const bool exists = !SceneDocStore::isWhitespaceOnly(d.text());
+            const std::string_view text = d.text();
+            const auto refs = doc::references(text);
+            auto data = reply::object(11);
+            reply::field(data, "version", docVersionStr());
+            reply::field(data, "revision", d.revision());
+            reply::field(data, "present", !text.empty());
+            reply::field(data, "exists", exists);
+            reply::field(data, "length", u16Len);
+            reply::field(data, "bytes", text.size());
+            reply::field(data, "utf16Units", u16Len);
+            reply::field(data, "maxUtf16Units", SceneDocStore::kMaxUtf16CodeUnits);
+            reply::field(data, "undoDepth", d.undoDepth());
+            reply::field(data, "redoDepth", d.redoDepth());
+            auto& references = reply::field(data, "references", reply::array(refs.size()));
+            for (const auto& ref : refs) {
+                auto& row = reply::item(references, reply::object(3));
+                reply::field(row, "line", ref.line);
+                reply::field(row, "hash", text.substr(ref.start, ref.end - ref.start));
+                reply::field(row, "status", doc::referenceStatus(ref.id.has_value(), ref.id && scene.isAlive(scene.findByGuid(*ref.id))));
+            }
+            return CommandResult::data(std::move(data));
+        });
+
+    bus.registerCommand(
+        {"docs.replace", "Replace an exact UTF-16 text range [start, end) with expected text and CAS version checks (BUG-P002)",
+         {{"start", ArgType::Int, true}, {"end", ArgType::Int, true}, {"expected", ArgType::String, true},
+          {"text", ArgType::String, true}, {"version", ArgType::String, true}}},
+        [&scene, staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
+            if (staleDoc(args)) return docConflict;
+            const i64 start = *CommandBus::getArg<i64>(args, "start");
+            const i64 end = *CommandBus::getArg<i64>(args, "end");
+            const auto& expected = *CommandBus::getArg<std::string>(args, "expected");
+            const auto& added = *CommandBus::getArg<std::string>(args, "text");
+            auto cur = hash::utf16Units(scene.documentation().text());
+            const auto status = start < 0 || end < start || end > doc::limit || static_cast<u64>(expected.size()) > 3ull * doc::limit
+                ? doc::Edit::Conflict
+                : doc::replacement(cur, static_cast<u32>(start), static_cast<u32>(end),
+                                   hash::utf16Units(expected), SceneDocStore::utf16CodeUnitCount(added));
+            if (status == doc::Edit::TooLong)
+                return {false, "Documentation offset exceeds uint32", {}, "INVALID_ARGUMENT"};
+            if (status != doc::Edit::Ok)
+                return {false, "Documentation replacement precondition failed", {}, "CONFLICT"};
+            const auto units = hash::utf16Units(added);
+            cur.erase(cur.begin() + start, cur.begin() + end);
+            cur.insert(cur.begin() + start, units.begin(), units.end());
+            std::string updated = hash::fromUtf16(cur);
+            return writeDoc(std::move(updated));
+        });
+
+    bus.registerCommand(
+        {"docs.search", "Search literal text in Scene Documentation",
+         {{"query", ArgType::String, true}}},
+        [&scene, docVersionStr](const CommandArgs& args) -> CommandResult {
+            const std::string& q = *CommandBus::getArg<std::string>(args, "query");
+            if (q.empty()) return {false, "Search query must not be empty"};
+            auto query = hash::utf16Units(q);
+            auto matches = doc::search(hash::utf16Units(scene.documentation().text()), query);
+            auto data = reply::object(3);
+            reply::field(data, "version", docVersionStr());
+            reply::field(data, "matches", reply::array());
+            reply::field(data, "truncated", false);
+            auto result = CommandResult::data(std::move(data));
+            result.value->bind(result.value->root, "matches", std::move(matches),
+                [width = query.size()](u32 at, FrameValue& row) {
+                    row.kind = FrameValue::Kind::Object;
+                    row.objectVal.clear();
+                    reply::field(row, "start", at);
+                    reply::field(row, "end", at + width);
+                });
+            return result;
+        });
+
+    bus.registerCommand(
+        {"docs.update", "Replace current Scene Documentation text only at expected concurrency version",
+         {{"text", ArgType::String, true}, {"version", ArgType::String, true}}},
+        [staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
+            if (staleDoc(args)) return docConflict;
+            return writeDoc(*CommandBus::getArg<std::string>(args, "text"));
+        });
+}
+
+void registerCorePluginsReadOnly(CommandBus& bus, const std::shared_ptr<FrameAiSessionState>& state) {
+    bus.registerCommand(
+        {"plugins.list", "List discovered and registered Frame plugins", {}},
+        [state](const CommandArgs&) -> CommandResult {
+            return CommandResult::data(state->plugins->listValue(false));
+        });
+
+    bus.registerCommand(
+        {"plugins.describe", "Describe a plugin manifest, commands, objects, and tags by plugin id",
+         {{"plugin", ArgType::String, true}}},
+        [state](const CommandArgs& args) -> CommandResult {
+            const std::string& pid = *CommandBus::getArg<std::string>(args, "plugin");
+            if (!state->plugins->find(pid)) return {false, "Plugin not found: " + pid};
+            return CommandResult::data(state->plugins->describeValue(pid));
+        });
+}
+
 void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state) {
     auto readDouble = makeReadDouble();
-    auto resolveEntity = makeResolveEntity(scene);
 
     // =========================================================================
     // 9. View & Render (12 canonical tools — exact Web schemas; GPU overrides in main.cpp)
@@ -1836,161 +1992,12 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             return result;
         });
 
-    // =========================================================================
-    // 11. Docs (7 canonical tools — exact Web schemas, UTF-16 range & CAS version!)
-    // =========================================================================
-    auto docVersionStr = [&scene]() -> std::string {
-        return scene.documentation().versionToken();
-    };
-    auto readDoc = [&scene, docVersionStr](bool withBytes = false) -> CommandResult {
-        const auto& doc = scene.documentation();
-        auto data = reply::object(withBytes ? 4 : 3);
-        reply::field(data, "version", docVersionStr());
-        reply::field(data, "revision", doc.revision());
-        reply::field(data, "text", doc.text());
-        if (withBytes) reply::field(data, "bytes", doc.text().size());
-        return CommandResult::data(std::move(data));
-    };
-    auto writeDoc = [&scene, readDoc](std::string text, bool created = false) -> CommandResult {
-        if (!SceneDocStore::fits(text))
-            return {false, "Documentation offset exceeds uint32", {}, "INVALID_ARGUMENT"};
-        if (SceneDocStore::isWhitespaceOnly(text)) text.clear();
-        auto& doc = scene.documentation();
-        if (text != doc.text()) {
-            doc.sealUndoBarrier();
-            doc.setText(std::move(text), true);
-        }
-        return readDoc(created);
-    };
-    auto staleDoc = [docVersionStr](const CommandArgs& args) {
-        return *CommandBus::getArg<std::string>(args, "version") != docVersionStr();
-    };
-    const CommandResult docConflict{false, "Documentation changed; read current version before editing", {}, "CONFLICT"};
-
-    bus.registerCommand(
-        {"docs.create", "Create Scene Documentation text at expected concurrency version",
-         {{"text", ArgType::String, true}, {"version", ArgType::String, true}}},
-        [&scene, staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
-            if (staleDoc(args)) return docConflict;
-            if (!scene.documentation().text().empty()) return {false, "Documentation already exists"};
-            return writeDoc(*CommandBus::getArg<std::string>(args, "text"), true);
-        });
-
-    bus.registerCommand(
-        {"docs.delete", "Clear Scene Documentation text at expected concurrency version (with Undo)",
-         {{"version", ArgType::String, true}}},
-        [staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
-            if (staleDoc(args)) return docConflict;
-            return writeDoc({});
-        });
-
-    bus.registerCommand(
-        {"docs.get", "Read current Scene Documentation text and concurrency version", {}},
-        [readDoc](const CommandArgs&) { return readDoc(); });
-
-    bus.registerCommand(
-        {"docs.inspect", "Inspect Scene Documentation metadata (version, UTF-16 length, undo/redo depth, references, cap)", {}},
-        [&scene, docVersionStr](const CommandArgs&) -> CommandResult {
-            const auto& d = scene.documentation();
-            const size_t u16Len = SceneDocStore::utf16CodeUnitCount(d.text());
-            const bool exists = !SceneDocStore::isWhitespaceOnly(d.text());
-            const std::string_view text = d.text();
-            const auto refs = doc::references(text);
-            auto data = reply::object(11);
-            reply::field(data, "version", docVersionStr());
-            reply::field(data, "revision", d.revision());
-            reply::field(data, "present", !text.empty());
-            reply::field(data, "exists", exists);
-            reply::field(data, "length", u16Len);
-            reply::field(data, "bytes", text.size());
-            reply::field(data, "utf16Units", u16Len);
-            reply::field(data, "maxUtf16Units", SceneDocStore::kMaxUtf16CodeUnits);
-            reply::field(data, "undoDepth", d.undoDepth());
-            reply::field(data, "redoDepth", d.redoDepth());
-            auto& references = reply::field(data, "references", reply::array(refs.size()));
-            for (const auto& ref : refs) {
-                auto& row = reply::item(references, reply::object(3));
-                reply::field(row, "line", ref.line);
-                reply::field(row, "hash", text.substr(ref.start, ref.end - ref.start));
-                reply::field(row, "status", doc::referenceStatus(ref.id.has_value(), ref.id && scene.isAlive(scene.findByGuid(*ref.id))));
-            }
-            return CommandResult::data(std::move(data));
-        });
-
-    bus.registerCommand(
-        {"docs.replace", "Replace an exact UTF-16 text range [start, end) with expected text and CAS version checks (BUG-P002)",
-         {{"start", ArgType::Int, true}, {"end", ArgType::Int, true}, {"expected", ArgType::String, true},
-          {"text", ArgType::String, true}, {"version", ArgType::String, true}}},
-        [&scene, staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
-            if (staleDoc(args)) return docConflict;
-            const i64 start = *CommandBus::getArg<i64>(args, "start");
-            const i64 end = *CommandBus::getArg<i64>(args, "end");
-            const auto& expected = *CommandBus::getArg<std::string>(args, "expected");
-            const auto& added = *CommandBus::getArg<std::string>(args, "text");
-            auto cur = hash::utf16Units(scene.documentation().text());
-            const auto status = start < 0 || end < start || end > doc::limit || expected.size() > 3ull * doc::limit
-                ? doc::Edit::Conflict
-                : doc::replacement(cur, static_cast<u32>(start), static_cast<u32>(end),
-                                   hash::utf16Units(expected), SceneDocStore::utf16CodeUnitCount(added));
-            if (status == doc::Edit::TooLong)
-                return {false, "Documentation offset exceeds uint32", {}, "INVALID_ARGUMENT"};
-            if (status != doc::Edit::Ok)
-                return {false, "Documentation replacement precondition failed", {}, "CONFLICT"};
-            const auto units = hash::utf16Units(added);
-            cur.erase(cur.begin() + start, cur.begin() + end);
-            cur.insert(cur.begin() + start, units.begin(), units.end());
-            std::string updated = hash::fromUtf16(cur);
-            return writeDoc(std::move(updated));
-        });
-
-    bus.registerCommand(
-        {"docs.search", "Search literal text in Scene Documentation",
-         {{"query", ArgType::String, true}}},
-        [&scene, docVersionStr](const CommandArgs& args) -> CommandResult {
-            const std::string& q = *CommandBus::getArg<std::string>(args, "query");
-            if (q.empty()) return {false, "Search query must not be empty"};
-            auto query = hash::utf16Units(q);
-            auto matches = doc::search(hash::utf16Units(scene.documentation().text()), query);
-            auto data = reply::object(3);
-            reply::field(data, "version", docVersionStr());
-            reply::field(data, "matches", reply::array());
-            reply::field(data, "truncated", false);
-            auto result = CommandResult::data(std::move(data));
-            result.value->bind(result.value->root, "matches", std::move(matches),
-                [width = query.size()](u32 at, FrameValue& row) {
-                    row.kind = FrameValue::Kind::Object;
-                    row.objectVal.clear();
-                    reply::field(row, "start", at);
-                    reply::field(row, "end", at + width);
-                });
-            return result;
-        });
-
-    bus.registerCommand(
-        {"docs.update", "Replace current Scene Documentation text only at expected concurrency version",
-         {{"text", ArgType::String, true}, {"version", ArgType::String, true}}},
-        [staleDoc, docConflict, writeDoc](const CommandArgs& args) -> CommandResult {
-            if (staleDoc(args)) return docConflict;
-            return writeDoc(*CommandBus::getArg<std::string>(args, "text"));
-        });
+    registerCoreDocumentation(bus, scene);
 
     // =========================================================================
     // 12. Plugin Host (`plugins.list/describe/create/command` — exact Web schemas) & Local Collab
     // =========================================================================
-    bus.registerCommand(
-        {"plugins.list", "List discovered and registered Frame plugins", {}},
-        [state](const CommandArgs&) -> CommandResult {
-            return CommandResult::data(state->plugins->listValue(false));
-        });
-
-    bus.registerCommand(
-        {"plugins.describe", "Describe a plugin manifest, commands, objects, and tags by plugin id",
-         {{"plugin", ArgType::String, true}}},
-        [state](const CommandArgs& args) -> CommandResult {
-            const std::string& pid = *CommandBus::getArg<std::string>(args, "plugin");
-            if (!state->plugins->find(pid)) return {false, "Plugin not found: " + pid};
-            return CommandResult::data(state->plugins->describeValue(pid));
-        });
+    registerCorePluginsReadOnly(bus, state);
 
     bus.registerCommand(
         {"plugins.create", "Create a declared plugin authoring owner; native JavaScript execution is unavailable",

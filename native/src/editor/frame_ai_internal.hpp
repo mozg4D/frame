@@ -24,11 +24,9 @@
 #include "geometry/spline_generators.hpp"
 #include "geometry/uv_tools.hpp"
 #include "io/extra_io.hpp"
-#include "io/file_instance.hpp"
 #include "io/gltf_io.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
-#include "io/player_overlay.hpp"
 #include "io/step_io.hpp"
 #include "scene/viewport_camera.hpp"
 
@@ -44,7 +42,6 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -123,7 +120,7 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
 struct FrameAiSessionState {
     std::shared_ptr<PluginHost>              ownedPlugins;
     PluginHost*                              plugins = nullptr;
-    std::shared_ptr<io::FileInstanceManager> fileMgr;
+    std::shared_ptr<HostFileRuntime>         fileRuntime;
     // Public IDs are opaque strings. A numeric prefix does not own a file.
     std::unordered_map<std::string, std::vector<u8>> exportHandles;
     std::deque<std::string>                          exportHandleOrder;
@@ -686,6 +683,10 @@ inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* me
 
 void bindSplineReply(CommandResult& result, std::string_view name,
                      std::shared_ptr<const SplineCageData> cage, bool editable);
+
+void registerCoreAppAndCatalogue(CommandBus& bus, SceneStore& scene);
+void registerCoreDocumentation(CommandBus& bus, SceneStore& scene);
+void registerCorePluginsReadOnly(CommandBus& bus, const std::shared_ptr<FrameAiSessionState>& state);
 
 void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state);

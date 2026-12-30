@@ -1915,7 +1915,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
           {"samples", ArgType::Int, false}, {"fps", ArgType::Double, false}, {"frameStart", ArgType::Int, false},
           {"frameEnd", ArgType::Int, false}, {"mode", ArgType::String, false}, {"times", ArgType::Any, false},
           {"inspectOnly", ArgType::Bool, false}, {"clearExisting", ArgType::Bool, false}}},
-        [&scene, meshes, ensureMeshVec, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, ensureMeshVec, readDouble](const CommandArgs& args) -> CommandResult {
             const auto* inspect = CommandBus::getArg<bool>(args, "inspectOnly");
             const auto* clear = CommandBus::getArg<bool>(args, "clearExisting");
             const auto* name = CommandBus::getArg<std::string>(args, "name");
@@ -1935,9 +1935,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     if (!decodeBase64Any(*b64, bytes) || bytes.empty())
                         return {false, "Invalid base64 glTF/GLB payload", {}, "INVALID_ARGUMENT"};
                 } else {
-                    std::ifstream file(pathFromUtf8(*url), std::ios::binary);
-                    if (!file) return {false, "Failed to open glTF/GLB skeleton file: " + *url, {}, "NOT_FOUND"};
-                    bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+                    std::string readErr;
+                    if (!state->fileRuntime || !state->fileRuntime->readFileBytes(*url, bytes, readErr))
+                        return {false, "Failed to open glTF/GLB skeleton file: " + *url, {}, "NOT_FOUND"};
                 }
                 io::GltfDecodeOptions opts{};
                 opts.units = 1;

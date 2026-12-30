@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <unordered_set>
 
 namespace frame::editor {
@@ -130,37 +129,6 @@ bool PluginHost::registerFromJson(std::string_view jsonText, const std::filesyst
         }
     }
     return registerManifest(std::move(m), outErr);
-}
-
-u32 PluginHost::discover(const std::filesystem::path& pluginsRoot) {
-    std::error_code ec;
-    if (!std::filesystem::exists(pluginsRoot, ec) || !std::filesystem::is_directory(pluginsRoot, ec)) {
-        return 0u;
-    }
-    std::vector<std::filesystem::path> directories;
-    for (std::filesystem::directory_iterator it(pluginsRoot, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code entryError;
-        if (it->is_directory(entryError) && !entryError) directories.push_back(it->path());
-    }
-    std::sort(directories.begin(), directories.end());
-    u32 loaded = 0;
-    for (const auto& directory : directories) {
-        std::filesystem::path manifestPath = directory / "plugin.json";
-        ec.clear();
-        // Existing native packages can still declare explicit CommandBus targets.
-        // A malformed canonical manifest never falls back to another declaration.
-        bool isCanonical = true;
-        if (!std::filesystem::exists(manifestPath, ec) && !ec) {
-            manifestPath = directory / "manifest.json";
-            isCanonical = false;
-        }
-        if (ec) continue;
-        std::ifstream ifs(manifestPath, std::ios::binary);
-        if (!ifs.is_open()) continue;
-        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        if (!ifs.bad() && registerFromJson(content, directory, nullptr, isCanonical)) ++loaded;
-    }
-    return loaded;
 }
 
 bool PluginHost::setEnabled(const std::string& id, bool enabled) {

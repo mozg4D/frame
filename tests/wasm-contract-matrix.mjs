@@ -3501,6 +3501,88 @@ export async function wasmContractMatrix() {
     return { signedVolume: dm.signedVolume, dynamicVertices: pc.dynamicVertices };
   });
 
+  await check('U12a live WASM FrameWasmDocument (SceneStore + CommandBus + zero-JSON FrameValue dispatch)', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    const values = H.values;
+
+    const defH = core.editorSession();
+    assert.ok(defH > 0);
+    assert.equal(core.editorSession(), defH);
+    assert.equal(core.editorSessionDestroy(defH), true);
+    assert.ok(core.editorSession() > 0);
+    assert.equal(core.editorSessionDestroy(core.editorSession()), true);
+
+    const h = core.editorSessionCreate();
+    assert.ok(h > 0);
+    try {
+      const desc = core.editorSessionDispatch(h, 'app.describe', {}, values);
+      assert.equal(desc.ok, true);
+      assert.ok(desc.data.toolCount >= 35);
+      assert.equal(desc.data.units, 'millimetres; rotation degrees; screen CSS pixels');
+
+      // scene.catalogue (strict FrameValue decode catches duplicate keys!)
+      const boltCat = core.editorSessionDispatch(h, 'scene.catalogue', { type: 'bolt', params: { type: 'DIN 912', size: 'M3' } }, values);
+      assert.equal(boltCat.ok, true);
+      assert.equal(boltCat.data.type, 'bolt');
+      assert.equal(boltCat.data.size, 'M3');
+      assert.ok(Array.isArray(boltCat.data.choices.size) && boltCat.data.choices.size.includes('M3'));
+      assert.ok(Array.isArray(boltCat.data.choices.length) && boltCat.data.choices.length.length > 0);
+      const badCat = core.editorSessionDispatch(h, 'scene.catalogue', { type: 'unknown_u12a_type' }, values);
+      assert.equal(badCat.ok, false);
+
+      // docs.* lifecycle on live WASM SceneStore::documentation()
+      const d0 = core.editorSessionDispatch(h, 'docs.get', {}, values);
+      assert.equal(d0.ok, true);
+      assert.equal(d0.data.text, '');
+      const d1 = core.editorSessionDispatch(h, 'docs.create', { text: 'Live WASM SceneStore doc', version: d0.data.version }, values);
+      assert.equal(d1.ok, true);
+      assert.equal(d1.data.text, 'Live WASM SceneStore doc');
+      const dSearch = core.editorSessionDispatch(h, 'docs.search', { query: 'SceneStore' }, values);
+      assert.equal(dSearch.ok, true);
+      assert.equal(dSearch.data.matches.length, 1);
+      assert.equal(dSearch.data.matches[0].start, 10);
+      const dStale = core.editorSessionDispatch(h, 'docs.update', { text: 'stale', version: d0.data.version }, values);
+      assert.equal(dStale.ok, false);
+      assert.equal(dStale.code, 'CONFLICT');
+
+      // collab.* on live WASM FrameAiSessionState
+      const cj = core.editorSessionDispatch(h, 'collab.join', { name: 'U12aWasm', task: 'verify' }, values);
+      assert.equal(cj.ok, true);
+      const sid = cj.data.participant.id;
+      const cm = core.editorSessionDispatch(h, 'collab.message', { session: sid, text: 'hello live bus' }, values);
+      assert.equal(cm.ok, true);
+      const ce = core.editorSessionDispatch(h, 'collab.events', { session: sid, after: 0 }, values);
+      assert.equal(ce.ok, true);
+      assert.ok(ce.data.events.some(e => e.type === 'message' && e.text === 'hello live bus'));
+
+      // authorData.* on live WASM SceneStore::authorData()
+      const a0 = core.editorSessionDispatch(h, 'authorData.get', { owner: 'scene' }, values);
+      assert.equal(a0.ok, true);
+      assert.equal(a0.data.data.revision, 0);
+
+      // api.batch on live WASM CommandBus
+      const bat = core.editorSessionDispatch(h, 'api.batch', {
+        commands: [
+          { name: 'docs.get', args: {} },
+          { name: 'scene.catalogue', args: { type: 'cube' } }
+        ]
+      }, values);
+      assert.equal(bat.ok, true);
+      assert.equal(bat.data.results.length, 2);
+      assert.equal(bat.data.results[1].result.type, 'cube');
+
+      // reset clears live WASM SceneStore
+      assert.equal(core.editorSessionReset(h), true);
+      const dAfterReset = core.editorSessionDispatch(h, 'docs.get', {}, values);
+      assert.equal(dAfterReset.ok, true);
+      assert.equal(dAfterReset.data.text, '');
+    } finally {
+      assert.equal(core.editorSessionDestroy(h), true);
+      assert.equal(core.editorSessionDestroy(h), false);
+    }
+    return { liveCommandBusVerified: true };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

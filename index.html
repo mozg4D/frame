@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-xtRjRai7gTnNObUAn+uVy7uhkOgpQvTT7Wo7+ZZQDhY=">
-<meta name="frame-version" content="2026 30 dec 12:30">
+<meta name="frame-wasm" content="sha256-ok2+ylvM87+umq+Q3NYEbwD5om3zGRpb+1TzLMtA3oY=">
+<meta name="frame-version" content="2026 30 dec 13:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -2248,93 +2248,6 @@ function assemble(state, parts) {
 
 
 // directExtrusions now lives in native/src/geometry/spline_generators.cpp.
-// Evaluate an immutable published layout while its controls are held. Only
-// authored cells touching the changed edges enter the tessellator. A failed
-// geometric certificate sends the edit through the complete resolver.
-function previewSurfaceCells(m){
-  const old=surfacePlans.get(m.key),patch=m.patch,changed=Object.keys(patch.segments);
-  if(!m.baseToken||old?.layout?.token!==m.baseToken||!old.spatial||old.orientation?.closed||old.orientation?.components!==1||!changed.length||old.data.approximation?.angle!==patch.angle)return null;
-  const data={...old.data,vertices:Object.assign(Object.create(old.data.vertices),patch.vertices),segments:Object.assign(Object.create(old.data.segments),patch.segments)};
-  for(const id of changed){const a=old.data.segments[id],b=patch.segments[id];if(!a||a.a!==b.a||a.b!==b.b||a.sequence!==b.sequence||!!a.boundary!==!!b.boundary)return null;}
-  if(!sameSpatialCells(old,data,changed))return null;
-  const dirty=[...new Set(changed.flatMap(id=>old.incident.get(id)||[]))].sort((a,b)=>a-b);
-  if(!dirty.length||dirty.length>64||dirty.some(i=>old.quads[i]||old.cells.fills[i].planar))return null;
-  const sampled=new Map(changed.map(id=>[id,K.sampleSplineSegment(data,id)])),sample=id=>sampled.get(id)||old.samples.get(id);
-  const points=[],indices=[],ranges=[],keys=new Map(),edgeSet=new Set(),oldIds=[],original=[],boundaryPoints=new Map(),previewParts=old.parts.slice();
-  for(const i of dirty)for(const loop of old.cells.fills[i].loops)for(const {edge:id}of loop){
-    if(edgeSet.has(id))continue;edgeSet.add(id);const e=data.segments[id],list=sample(id);
-    list.forEach((q,j)=>boundaryPoints.set(j===0?'v:'+e.a:j===list.length-1?'v:'+e.b:'s:'+id+':'+j,q.position));
-  }
-  for(const i of dirty){
-    const fill=old.cells.fills[i];if(regularQuad(data,fill))return null;
-    const cell=K.buildSplineSurface.cell(data,fill,data.approximation?.angle||10,sample,false,old.patchSeams);previewParts[i]={crossTangents:cell.crossTangents};
-    if(points.length+cell.positions.length>240000)return null;
-    for(const loop of fill.loops)for(const ref of loop)edgeSet.add(ref.edge);
-    const boundary=new Map(cell.boundary.map(([key,v])=>[v,key])),map=new Uint32Array(cell.positions.length/3);
-    for(let v=0;v<map.length;v++){
-      const key=boundary.get(v);let id=key===undefined?undefined:keys.get(key);
-      if (id === undefined) {
-        id = points.length / 3;
-        const p = boundaryPoints.get(key);
-        if (p) points.push(...p);
-        else
-          points.push(cell.positions[v * 3], cell.positions[v * 3 + 1], cell.positions[v * 3 + 2]);
-        original.push(key === undefined ? -1 : old.layout.keys.get(key) ?? -1);
-        if (key !== undefined) keys.set(key, id);
-      }
-      map[v] = id;
-    }
-    const first=indices.length;for(let j=0;j<cell.indices.length;j+=3){indices.push(map[cell.indices[j]],map[cell.indices[j+1]],map[cell.indices[j+2]]);}
-    const base=old.layout.cells[i];ranges.push([base.indexStart,base.indexCount,first,indices.length-first]);
-  }
-  const lines=[];for(const id of edgeSet){
-    const e=data.segments[id],prior=old.samples.get(id),current=sample(id);
-    for(let j=1;j<current.length;j++)lines.push(...current[j-1].position,...current[j].position);
-    const vertex=j=>old.layout.keys.get(j===0?'v:'+e.a:j===prior.length-1?'v:'+e.b:'s:'+id+':'+j);
-    for(let j=1;j<prior.length;j++)oldIds.push(vertex(j-1),vertex(j));
-  }
-  const neighbors=new Set(),inside=new Set(dirty);
-  for (const id of edgeSet) {
-    const edge = data.segments[id];
-    for (const v of [edge.a, edge.b])
-      for (const touching of old.spatial.incident.get(v))
-      for (const i of old.incident.get(touching) || [])
-      if (!inside.has(i)) neighbors.add(i);
-  }
-  const support=[];let corners=0;for(const i of neighbors){const cell=old.layout.cells[i];corners+=cell.indexCount;support.push([cell.indexStart,cell.indexCount]);}
-  if(corners>65536)return null;
-  const covered=new Set(edgeSet);
-  for(const i of neighbors)for(const loop of old.cells.fills[i].loops)for(const {edge:id}of loop){
-    if(covered.has(id))continue;covered.add(id);const e=old.data.segments[id],prior=old.samples.get(id);
-    const vertex=j=>old.layout.keys.get(j===0?'v:'+e.a:j===prior.length-1?'v:'+e.b:'s:'+id+':'+j);
-    for(let j=1;j<prior.length;j++)oldIds.push(vertex(j-1),vertex(j));
-  }
-  const vertices=new Float32Array(points),min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity],coords=new Map();
-  const coord=(x,y,z)=>{const key=Math.fround(x)+','+Math.fround(y)+','+Math.fround(z);let id=coords.get(key);if(id===undefined){id=coords.size;coords.set(key,id);}return id;};
-  const coordIds = [];
-  for (let v = 0; v < vertices.length; v += 3) {
-    coordIds.push(coord(vertices[v], vertices[v + 1], vertices[v + 2]));
-    for (let k = 0; k < 3; k++) {
-      min[k] = Math.min(min[k], vertices[v + k]);
-      max[k] = Math.max(max[k], vertices[v + k]);
-    }
-  }
-  const pairs=[],listed=new Set(),wanted=new Set(),pair=K.undirectedEdgeKey;
-  for(let i=0;i<lines.length;i+=6)wanted.add(pair(coord(lines[i],lines[i+1],lines[i+2]),coord(lines[i+3],lines[i+4],lines[i+5])));
-  const masks=new Uint32Array(1+indices.length/3+Math.ceil(indices.length/32));masks[0]=1;
-  for(let f=0;f<indices.length/3;f++)for(let k=0;k<3;k++){
-    const a=indices[f*3+(k+1)%3],b=indices[f*3+(k+2)%3];
-    if(!wanted.has(pair(coordIds[a],coordIds[b])))continue;masks[1+f]|=1<<k;
-    const key=pair(a,b);if(!listed.has(key)){listed.add(key);pairs.push(a,b);}
-  }
-  masks.fill(0xffffffff,1+indices.length/3);
-  // Dirty subedges use the new local vertex IDs. A high-bit tag identifies
-  // retained vertices whose local IDs are assigned by joinPatchSupport.
-  const seams=new Map([...old.patchSeams].filter(([edge])=>covered.has(edge))),sampleMap={get:sample};
-  const patchHardEdges=patchHardPairs(data,sampleMap,seams,previewParts,{get(key){if(keys.has(key))return keys.get(key);const v=old.layout.keys.get(key);return v===undefined?undefined:0x80000000+v;}});
-  return {vertices,indices:new Uint32Array(indices),lines:new Uint32Array(pairs),masks,min,max,patchHardEdges,oldEdges:new Uint32Array(oldIds),
-    original:new Int32Array(original),support,ranges,cells:old.cells.fills.length,dirty,source:m.baseToken};
-}
 const cellWorkers=[];let nestedCellWorkers=true;
 function dispatchSurfaceCells(index,job){
   let worker=cellWorkers[index];
@@ -2461,8 +2374,7 @@ onmessage = ({ data: m }) => {
     } else if (m.op === 'forget') {
       surfacePlans.delete(m.key);
       result = true;
-    } else if (m.op === 'previewCells') result = previewSurfaceCells(m);
-    else if (m.op === 'prepare') {
+    } else if (m.op === 'prepare') {
   result=prepareSurfaceRequest(m);
   if(m.completeParallel&&result.jobs?.length&&nestedCellWorkers&&typeof Worker==='function'){
     void completeSurfaceRequest(m,result,active);return;
@@ -15058,115 +14970,24 @@ const FrameSceneControl=(()=>{
   function validateOpts(raw,isPatch=false){
    if(raw===undefined||raw===null)return {};
    if(typeof raw!=='object'||Array.isArray(raw))throw TypeError('Scene Control surface options must be an object');
-   if(globalThis.frameWasm?.isReady?.()){
-    const known=['id','defaultNavigation','mode','anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight','zIndex','visible','resizable','title','background'];
-    const filtered={};
-    for(const k of known){
-     if(k in raw&&raw[k]!==undefined){
-      const v=raw[k],t=typeof v;
-      if(t==='function'||t==='symbol'||t==='bigint'||(v!==null&&t==='object'))
-       throw TypeError('Invalid Scene Control surface option: '+k);
-      filtered[k]=v;
-     }
-    }
-    let res;
-    try{res=globalThis.frameWasm.sceneControl(1,{opts:filtered,isPatch});}
-    catch(e){throw TypeError(e?.message||'Invalid Scene Control surface options');}
-    if(res.status!==0)throw TypeError(res.error||'Invalid Scene Control surface options');
-    return res.normalized;
-   }
-   const out={};
-   if('id' in raw&&raw.id!==undefined){
-    if(isPatch)throw TypeError('Surface id cannot be changed');
-    if(typeof raw.id!=='string'||!ID_RE.test(raw.id))throw TypeError('Invalid Scene Control surface id');
-    out.id=raw.id;
-   }
-   if('defaultNavigation' in raw&&raw.defaultNavigation!==undefined){
-    if(typeof raw.defaultNavigation!=='boolean')throw TypeError('defaultNavigation must be a boolean');
-    out.defaultNavigation=raw.defaultNavigation;
-   }
-   if('mode' in raw&&raw.mode!==undefined){
-    if(!MODES.includes(raw.mode))throw TypeError('mode must be auto, overlay or window');
-    out.mode=raw.mode;
-   }
-   if('anchor' in raw&&raw.anchor!==undefined){
-    if(!ANCHORS.includes(raw.anchor))throw TypeError('Invalid surface anchor: '+raw.anchor);
-    out.anchor=raw.anchor;
-   }
-   for(const k of ['x','y','right','bottom']){
+   const known=['id','defaultNavigation','mode','anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight','zIndex','visible','resizable','title','background'];
+   const filtered={};
+   for(const k of known){
     if(k in raw&&raw[k]!==undefined){
-     if(raw[k]===null)out[k]=null;
-     else if(typeof raw[k]==='number'&&Number.isFinite(raw[k]))out[k]=raw[k];
-     else throw TypeError(k+' must be a finite number');
+     const v=raw[k],t=typeof v;
+     if(t==='function'||t==='symbol'||t==='bigint'||(v!==null&&t==='object'))
+      throw TypeError('Invalid Scene Control surface option: '+k);
+     filtered[k]=v;
     }
    }
-   for(const k of ['width','height']){
-    if(k in raw&&raw[k]!==undefined){
-     if(raw[k]===null||raw[k]==='auto')out[k]='auto';
-     else if(typeof raw[k]==='number'&&Number.isFinite(raw[k])&&raw[k]>=1)out[k]=raw[k];
-     else throw TypeError(k+' must be "auto" or a positive finite number');
-    }
-   }
-   for(const k of ['minWidth','minHeight','maxWidth','maxHeight']){
-    if(k in raw&&raw[k]!==undefined){
-     if(raw[k]===null)out[k]=null;
-     else if(typeof raw[k]==='number'&&Number.isFinite(raw[k])&&raw[k]>=1)out[k]=raw[k];
-     else throw TypeError(k+' must be a positive finite number');
-    }
-   }
-   if('zIndex' in raw&&raw.zIndex!==undefined){
-    if(raw.zIndex===null)out.zIndex=null;
-    else if(Number.isSafeInteger(raw.zIndex))out.zIndex=raw.zIndex;
-    else throw TypeError('zIndex must be a safe integer');
-   }
-   if('visible' in raw&&raw.visible!==undefined){
-    if(typeof raw.visible!=='boolean')throw TypeError('visible must be a boolean');
-    out.visible=raw.visible;
-   }
-   if('resizable' in raw&&raw.resizable!==undefined){
-    if(typeof raw.resizable!=='boolean')throw TypeError('resizable must be a boolean');
-    out.resizable=raw.resizable;
-   }
-   if('title' in raw&&raw.title!==undefined){
-    if(typeof raw.title!=='string')throw TypeError('title must be a string');
-    out.title=raw.title;
-   }
-   if('background' in raw&&raw.background!==undefined){
-    if(typeof raw.background!=='string'||BG_BAD.test(raw.background))throw TypeError('Invalid background color');
-    out.background=raw.background;
-   }
-   return out;
+   let res;
+   try{res=globalThis.frameWasm.sceneControl(1,{opts:filtered,isPatch});}
+   catch(e){throw TypeError(e?.message||'Invalid Scene Control surface options');}
+   if(res.status!==0)throw TypeError(res.error||'Invalid Scene Control surface options');
+   return res.normalized;
   }
   function computeOverlayRect(cfg,vpW,vpH,autoW,autoH){
-   if(globalThis.frameWasm?.isReady?.()){
-    return globalThis.frameWasm.sceneControl(2,{cfg,vpW,vpH,autoW,autoH});
-   }
-   const anchor=cfg.anchor||'top-left';
-   const hasX=typeof cfg.x==='number',hasY=typeof cfg.y==='number',hasR=typeof cfg.right==='number',hasB=typeof cfg.bottom==='number';
-   const xOff=hasX?cfg.x:0,yOff=hasY?cfg.y:0;
-   let w;
-   if(anchor==='stretch'||(cfg.width==='auto'&&hasX&&hasR))w=Math.max(1,vpW-xOff-(hasR?cfg.right:0));
-   else w=cfg.width==='auto'?Math.max(1,autoW||240):cfg.width;
-   if(typeof cfg.minWidth==='number')w=Math.max(w,cfg.minWidth);
-   if(typeof cfg.maxWidth==='number')w=Math.min(w,cfg.maxWidth);
-   w=Math.max(1,Math.min(w,Math.max(1,vpW)));
-   let h;
-   if(anchor==='stretch'||(cfg.height==='auto'&&hasY&&hasB))h=Math.max(1,vpH-yOff-(hasB?cfg.bottom:0));
-   else h=cfg.height==='auto'?Math.max(1,autoH||120):cfg.height;
-   if(typeof cfg.minHeight==='number')h=Math.max(h,cfg.minHeight);
-   if(typeof cfg.maxHeight==='number')h=Math.min(h,cfg.maxHeight);
-   h=Math.max(1,Math.min(h,Math.max(1,vpH)));
-   let left;
-   if(anchor.endsWith('-right'))left=vpW-w-(hasR?cfg.right:xOff);
-   else if(anchor==='center'||anchor.endsWith('-center'))left=Math.round((vpW-w)/2)+xOff;
-   else left=xOff;
-   let top;
-   if(anchor.startsWith('bottom-'))top=vpH-h-(hasB?cfg.bottom:yOff);
-   else if(anchor==='center'||anchor.startsWith('center-'))top=Math.round((vpH-h)/2)+yOff;
-   else top=yOff;
-   left=Math.max(0,Math.min(left,Math.max(0,vpW-w)));
-   top=Math.max(0,Math.min(top,Math.max(0,vpH-h)));
-   return {x:Math.round(left),y:Math.round(top),width:Math.round(w),height:Math.round(h)};
+   return globalThis.frameWasm.sceneControl(2,{cfg,vpW,vpH,autoW,autoH});
   }
   function surfaceSnapshot(entry,rMode,isOpen,computedRect){
    return {
@@ -28754,47 +28575,6 @@ window.FrameSpline=(()=>{
     }
     refresh();
   }
-  function previewIncidentCells(n,segments){
-    const t=transformEdit,engine=window.frameEngine;if(!t||t.n!==n||t.items||t.topology||t.localFailed||!segments.size||segments.size>64)return false;
-    let job=t.localSurface;
-    if(!job){
-      const owner=patchOwner(n),state=states.get(owner?.id),data=n.splineData,base=owner&&engine.patchPreviewEligible(owner);
-      if(!base||state?.data!==data||publishedCages.get(data)?.token!==base.splineToken||state.sources?.length!==1||state.sources[0].node!==n)return false;
-      const branch=new Set([n,owner]);for(let p=node(owner.parent);p;p=node(p.parent)){if(generators.has(p.type)||p.type==='cloner'||p.type==='symmetry')return false;branch.add(p);}
-      if(nodes.some(q=>q.type==='instance'&&branch.has(objectReference(q.params.object,q))))return false;
-      job=t.localSurface={base,owner,changed:new Set(),version:0,running:false};
-    }
-    for(const id of segments)job.changed.add(id);job.version++;
-    if(job.running)return true;
-    job.running=true;
-    (async()=>{
-      const current=()=>transformEdit===t&&job.base.splineToken===publishedCages.get(n.splineData)?.token;
-      try{
-        while(current()){
-          const version=job.version,data=n.splineData,edges={},points={};
-          for (const id of job.changed) {
-            const e = data.segments[id];
-            if (!e) {
-              t.localFailed = true;
-              engine.clearPatchPreview(job.base);
-              request();
-              return;
-            }
-            edges[id] = e;
-            points[e.a] = data.vertices[e.a];
-            points[e.b] = data.vertices[e.b];
-          }
-          const local=await call(0,'previewCells',{key:job.owner.nativeHash+':spline_patch',baseToken:job.base.splineToken,patch:{segments:edges,vertices:points,angle:data.approximation?.angle}});
-          if(!current())break;
-          if(local)local.previewVersion=version;
-          if(!local||!await engine.installPatchPreview(job.base,local,current)){if(current()){t.localFailed=true;engine.clearPatchPreview(job.base);request();}break;}
-          if(version===job.version)break;
-        }
-      }catch(error){if(current()){t.localFailed=true;engine.clearPatchPreview(job.base);request();console.error(error);}}
-      finally{job.running=false;}
-    })();
-    return true;
-  }
   function preview(n, segments, vertices = []) {
     if (FrameMorph.previewEdit(n,
         () => ({
@@ -28834,8 +28614,7 @@ window.FrameSpline=(()=>{
       dirty = true;
       return;
     }
-    if (previewIncidentCells(n, segments)) dirty = true;
-    else request();
+    request();
   }
   function tangentBase(t, independent) {
     if (t.tangentIndependent !== undefined && t.tangentIndependent !== independent)
@@ -29053,8 +28832,6 @@ window.FrameSpline=(()=>{
     if (edit?.hash === t.n.nativeHash) edit.selection = keys;
   }
   function finishTransform(t, accept, operation = null) {
-    if (!accept && t.localSurface)
-      window.frameEngine?.clearPatchPreview(t.localSurface.base);
     if (t.items) {
       transformEdit = null;
       for (const row of t.items) {
@@ -36292,7 +36069,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     authorLedgerChecks: 0,
     pureAnimOps: 0
   };
-  let compiled=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null;
+  let compiled=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null,defaultEditorSession=0;
   let physRawPtr=0,physPtr=0,physCap=0,viewBuf=null,memU8=null,memF64=null,memF32=null,memI32=null,memU32=null,memDV=null;
   let spRawPtr=0,spCpPtr=0,spDensPtr=0,spTPtr=0,spFlagsPtr=0,spCap=0;
   let paRawPtr=0,paOutValPtr=0,paWorldPtr=0,paPivotPtr=0,paOutMatPtr=0,paCtrlPtr=0,paProjPtr=0,paTextPtr=0,paKeysPtr=0,paFramesPtr=0,paValuesPtr=0,paTextCap=0,paKeyCap=0,paFrameCap=0;
@@ -45586,6 +45363,54 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const version=r.str(),units=r.str(),n=r.u32(),notes=new Array(n);
       for(let i=0;i<n;i++)notes[i]=r.str();
       return {version,units,notes};
+    },
+    editorSessionCreate(){
+      requireReady();
+      const h=ex.frame_wasm_doc_session_create_v1()>>>0;
+      if(!h)throw Error(lastErr()||'Failed to create WASM document session');
+      return h;
+    },
+    editorSessionDestroy(handle){
+      requireReady();
+      const id=handle>>>0;
+      if(id&&id===defaultEditorSession)defaultEditorSession=0;
+      return ex.frame_wasm_doc_session_destroy_v1(id)!==0;
+    },
+    editorSessionReset(handle){
+      requireReady();
+      if(!ex.frame_wasm_doc_session_reset_v1(handle>>>0))throw Error(lastErr()||'Invalid WASM document session');
+      return true;
+    },
+    editorSession(){
+      if(!defaultEditorSession)defaultEditorSession=api.editorSessionCreate();
+      return defaultEditorSession;
+    },
+    editorSessionDispatch(handle,cmdName,args,valuesCodec){
+      requireReady();
+      const codec=valuesCodec||(typeof FrameHash!=='undefined'?FrameHash.values:null);
+      if(!codec)throw Error('FrameValue codec unavailable');
+      const cmdBytes=te.encode(String(cmdName||''));
+      const argsBytes=codec.encode(args??{});
+      const cp=ex.frame_wasm_alloc(cmdBytes.length);
+      const ap=argsBytes.length?ex.frame_wasm_alloc(argsBytes.length):0;
+      if(!cp||(argsBytes.length&&!ap)){if(cp)ex.frame_wasm_free(cp);if(ap)ex.frame_wasm_free(ap);throw Error('WASM allocation failed');}
+      let rh=0;
+      try{
+        syncMemViews();
+        memU8.set(cmdBytes,cp);
+        if(ap)memU8.set(argsBytes,ap);
+        rh=ex.frame_wasm_doc_session_dispatch_v1(handle>>>0,cp,cmdBytes.length,ap,argsBytes.length)>>>0;
+      }finally{
+        ex.frame_wasm_free(cp);
+        if(ap)ex.frame_wasm_free(ap);
+      }
+      if(!rh)throw Error(lastErr()||'WASM document dispatch failed');
+      const bytes=takeBytes(rh);
+      const r=Reader(bytes);
+      r.expectTag('FDS1');
+      const ok=r.u8()!==0,code=r.str(),message=r.str(),hasData=r.u8()!==0,fvLen=r.u32();
+      const data=hasData&&fvLen?codec.decode(r.sub(fvLen)):null;
+      return {ok,code,message,data};
     }
   });
   globalThis.frameWasm=api;
@@ -47482,7 +47307,6 @@ window.frameEngine=(()=>{
     }
     function disposeMesh(mesh) {
       creasePolicyJobs.delete(mesh);
-      clearPatchPreview(mesh);
       if (typeof pathTracer !== 'undefined' && mesh?.positions)
         pathTracer?.releaseGeometryBuffer?.(mesh.positions);
       if (typeof renderer !== 'undefined' && renderer) {
@@ -47550,8 +47374,6 @@ window.frameEngine=(()=>{
         renderer.navigationCurves = null;
       if (renderer?.navigationAtlas?.scene === value)
         retireNavigationAtlas(renderer);
-      if (renderer?.patchPreview && value === scene)
-        clearPatchPreview();
       if (replicaAuthoringIndexCache?.space === value)
         replicaAuthoringIndexCache = null;
       cancelReplicaPublication(value);
@@ -51994,17 +51816,7 @@ window.frameEngine=(()=>{
         phase=phaseNames[rsOut[0]|0]||'idle'; running=rsOut[1]!==0; progress=rsOut[2];
         samples=rsOut[3]; visible=rsOut[5]!==0;
       }else{
-        views=rawViewMeta.map(({index:i,vi,inter})=>({
-          index:i, visible:true, hasImage:vi.hasImage, samples:vi.staticSamples, targetSamples,
-          phase:pathTracer?.errors?.length?'error':pathTracerSyncPromise||!vi.hasImage?'preparing':inter?'interactive':!vi.pendingSlice&&!vi.wasBootstrap&&vi.staticSamples>=targetSamples?'complete':'refining',
-          interactive:inter, slicing:!!vi.pendingSlice,
-          presentedCamSig:vi.lastPresentedCamSig||'', width:vi.outW||undefined, height:vi.outH||undefined
-        }));
-        visible=activePT||!!(camera&&previewCamera===camera);
-        phase=renderExportJob?'exporting':isPT&&pathTracer?.errors?.length?'error':activePT?(views.some(v=>v.phase==='preparing')?'preparing':views.some(v=>v.phase==='interactive')?'interactive':views.every(v=>v.phase==='complete')?'complete':'refining'):(output||visible)?'complete':'idle';
-        running=!!renderExportJob||activePT&&phase!=='complete'&&phase!=='error';
-        samples=isPT?(renderExportJob?.samples??(views[0]?.samples??output?.samples??pathTracer?.staticSamples??0)):1;
-        progress=renderExportJob?(renderExportJob.progress??0):phase==='complete'?1:0;
+        views=[]; phase='idle'; running=false; progress=0; samples=isPT?0:1; visible=false;
       }
       const primaryView=views.find(v=>v.index===viewIndex)||views.find(v=>v.index===0)||views[0]||null;
       const ptReady=isPT&&!!(primaryView?.hasImage||views.some(v=>v.hasImage)||pathTracer?.hasImage);
@@ -56081,11 +55893,6 @@ fn lineColor(input:Line)->vec4f{if(!lineVisible(input)){discard;}return vec4f(in
           instances += batch.list.length;
         }
       }
-      if(r.patchPreview?.base===mesh){
-        const p=r.patchPreview,row=nativeSurfaceLineRow(r,state,mesh,mesh);pass.setPipeline(r.patchLines.pipeline);pass.setBindGroup(1,row.group);pass.setBindGroup(2,p.lineGroup);
-        pass.setIndexBuffer(p.staticLines,'uint32',20);pass.drawIndexedIndirect(p.staticLines,0);pass.draw(p.mesh.edgeCounts[0]*2,1,0,1);draws+=2;instances+=2;
-        continue;
-      }
       if (!classifiedSurfaceWire(mesh) || mesh.nativeSurfaceLineStamp === stamp ||
           !meshVisible(mesh) || materialTransparent(mesh) || pluginSurfaceStyle(mesh))
         continue;
@@ -56887,7 +56694,7 @@ plainSurfaceWire: plain
     }
     function prepareOrderedReplicaDraw(r){
       const unsupported=()=>null;
-      if(elementMode!=='object'||(!frameNavigation&&scene.meshes.length<256)||r.patchPreview)return unsupported();
+      if(elementMode!=='object'||(!frameNavigation&&scene.meshes.length<256))return unsupported();
       const plan=orderedReplicaPlan(r);
       if(!plan.buffer)return unsupported();
       const prepared=[];let pending=false;
@@ -58467,18 +58274,6 @@ plainSurfaceWire: plain
     function useSceneBundles(r){
       return elementMode==='object'&&(frameNavigation||scene.meshes.length>=256)&&!!r.device.createRenderBundleEncoder;
     }
-    function issuePatchRegion(r,pass,preview){
-      const base=opaqueMeshDraw(r,preview.base),local=opaqueMeshDraw(r,preview.mesh);
-      function range(state,start,count){if(count<=0)return;const row=state.parts[0];pass.setPipeline(state.pipeline);pass.setBindGroup(1,row.group);
-        if(state.indexed){pass.setIndexBuffer(row.indices,'uint32');pass.drawIndexed(count,1,start);}else pass.draw(count,1,start);}
-      let cursor = 0;
-      for (const [first, length, localFirst, localCount] of preview.ranges) {
-        range(base, cursor, first - cursor);
-        range(local, localFirst, localCount);
-        cursor = first + length;
-      }
-      range(base, cursor, preview.base.count - cursor);
-    }
     function renderGeometry(r,pass,width,height,include,grid=true,mask=null,cages=true,orderedDraw,publishShared=true){
       const fullScene=!include;include??=()=>true;
       const deferLines=cages&&(polygonWire()||deferPluginSceneLines(r));
@@ -58497,11 +58292,6 @@ plainSurfaceWire: plain
         else
           for (const mesh of scene.meshes) {
           if (batched.draw?.(mesh)) continue;
-          if (r.patchPreview?.base === mesh && include(mesh)) {
-            issuePatchRegion(r, pass, r.patchPreview);
-            visible++;
-            continue;
-          }
           if (batched.has(mesh) || pluginSurfaceStyle(mesh) || !include(mesh) || !meshVisible(mesh))
             continue;
           visible++;
@@ -58614,7 +58404,7 @@ plainSurfaceWire: plain
       return true;
     }
     function transformBackground(r,encoder,width,height,slot=null){
-      if(r.patchPreview||frameNavigation||shadingMode==='off')return null;
+      if(frameNavigation||shadingMode==='off')return null;
       const moving=movingMeshes();if(!moving?.size||scene.meshes.some(m=>materialTransparent(m)))return null;
       // Touching meshes stay in scene order, including coplanar surface/wire ties.
       const epsilon=Math.max(...scene.boundsMax.map((n,i)=>n-scene.boundsMin[i]))*1e-6;if(!expandTransformTouching(scene.meshes,moving,epsilon))return null;
@@ -60778,7 +60568,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
       };
       const plan=frameNavigation||navigationScene;
-      if(renderer?.patchPreview){const m=renderer.patchPreview.mesh;include({min:m.boundsMin,max:m.boundsMax});}
       if(plan?.scene===scene&&plan.epoch===poseEpoch&&plan.view===viewIndex&&plan.clipBounds){
         include(plan.clipBounds);
       }else{
@@ -62100,7 +61889,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
       }
       gpu.pluginViewports?.clear();
-      clearPatchPreview();retireOrderedReplicas(gpu);retireNavigationAtlas(gpu);
+      retireOrderedReplicas(gpu);retireNavigationAtlas(gpu);
       if(gpu.environment){releaseGPU(gpu.environment.diffuse);releaseGPU(gpu.environment.specular);releaseGPU(gpu.environment.settings);releaseGPU(gpu.environment.lobes);gpu.environment=null;}
       releaseMaterialState(gpu);for(const row of gpu.pluginSurfaceStyles?.colors.values()||[])releaseGPU(row.buffer);gpu.pluginSurfaceStyles=null;
       clearWirePixels(gpu);releaseGPU(gpu.nativeSurfaceLines?.emptyFrames);gpu.nativeSurfaceLines=null;
@@ -64839,7 +64628,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(navigationScene?.scene===scene)navigationScene.ready=false;
       scene.topologyRevision=(scene.topologyRevision||0)+1;clearBoxSelection(gpu);clearFeatureDraws(gpu);clearPickGroups(gpu);
       for(const {mesh,next}of replacements){
-        clearPatchPreview(mesh);
         disposeFastPatch(mesh);
         const old = mesh.buffers, oldPos = mesh.positions, nativeId = mesh.hashId, polygonRevision = mesh.polygonRevision,
           frameVisible = mesh.frameVisible, frameWorld = mesh.frameWorld, oldOrigin = mesh.localOrigin || null;
@@ -76105,293 +75893,6 @@ return splinePipelinePromise;
           }
         }
       }`;
-    function clearPatchPreview(base=null){
-      const preview=renderer?.patchPreview;if(!preview||base&&preview.base!==base)return;
-      renderer.patchPreview=null;disposeMesh(preview.mesh);releaseGPU(preview.staticLines);
-    }
-    function patchPreviewEligible(n){
-      const base=scene?.meshes[n.engineIndex];
-      if(!base?.splineToken||base.hashId!==n.nativeHash||base.paged||base.parts||!base.splineWireEdges||
-        base.frameVisible===false||base.materialTags?.length||base.splineHighlightActive||base.replicaMatrix||!single||FrameViewWindows.size||
-        !['solid','solid-isoparms'].includes(shadingMode)||elementMode!=='vertex'||pluginSurfaceStyle(base)||pluginSurfaceFilter(base))return null;
-      if(scene.meshes.some(m=>m.replicaSource===base)||FrameSpline.states.size&&Array.from(FrameSpline.states.values()).some(s=>s.sources?.some(row=>row.node===n)))return null;
-      return base;
-    }
-    async function patchLineState(r){
-      if(r.patchLines)return r.patchLines;
-      return r.patchLinesInit??=(async()=>{
-        const native=r.nativeSurfaceLines,d=r.device,visibility=GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT;
-        const patch=d.createBindGroupLayout({entries:[0,1,2,3].map(binding=>({binding,visibility,buffer:{type:binding===3?'uniform':'read-only-storage'}}))});
-        const module=d.createShaderModule({label:'connected local patch lines',code:`
-          ${CAMERA_RELATIVE_WGSL}
-          ${NATIVE_LINE_GLOBALS}
-          ${NATIVE_LINE_VARYINGS}
-          ${NATIVE_STROKE_ORDER}
-          @group(1) @binding(0) var<storage,read> positions:array<f32>;
-          @group(1) @binding(1) var<storage,read> edges:array<vec2u>;
-          @group(1) @binding(2) var<uniform> frame:ObjectFrame;
-          @group(1) @binding(3) var<uniform> draw:array<vec4u,2>;
-          @group(1) @binding(6) var<storage,read> aliases:array<u32>;
-          @group(1) @binding(7) var<storage,read> normals:array<vec2u>;
-          @group(2) @binding(0) var<storage,read> patchPositions:array<f32>;
-          @group(2) @binding(1) var<storage,read> patchIndices:array<u32>;
-          @group(2) @binding(2) var<storage,read> patchEdges:array<vec2u>;
-          @group(2) @binding(3) var<uniform> patchRange:vec4u;
-          const PATCH_BIT=0x80000000u;
-          fn frameAt(instance:u32)->ObjectFrame{return frame;}
-          fn lineGuard()->bool{return false;}
-          fn lineOwns(id:u32,base:u32,i:u32)->bool{return (id>=base&&id<base+draw[0].w)||(id>=patchRange.x&&id<patchRange.x+patchRange.y);}
-          fn lineCorner(id:u32,base:u32,i:u32)->u32{if(id>=patchRange.x){return PATCH_BIT|((id-patchRange.x)*3u);}return (id-base)*3u;}
-          fn lineLogical(corner:u32,i:u32)->u32{if((corner&PATCH_BIT)!=0u){return PATCH_BIT|patchIndices[corner^PATCH_BIT];}return normals[aliases[corner]].x;}
-          fn linePoint(v:u32,i:u32)->vec3f{let k=(v&~PATCH_BIT)*3u;if((v&PATCH_BIT)!=0u){return vec3f(patchPositions[k],patchPositions[k+1u],patchPositions[k+2u]);}return vec3f(positions[k],positions[k+1u],positions[k+2u]);}
-          fn project(v:u32,i:u32)->vec4f{let p=(frame.matrix*vec4f(linePoint(v,i),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u);let q=frameCameraRelative(c.rotation)*vec4f(p*c.centerScale.w,1);let xy=q.xy+c.viewport.zw;let depth=-q.z;if(c.clip.z!=0.){return vec4f(xy.x*c.viewport.y/c.viewport.x,xy.y*c.viewport.y,(depth-c.clip.x)/(c.clip.y-c.clip.x),1);}return vec4f(xy.x*c.clip.w/c.viewport.x,xy.y*c.clip.w,(c.clip.y*depth-c.clip.x*c.clip.y)/(c.clip.y-c.clip.x),depth);}
-          @vertex fn vs(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Line{
-            var pair:vec2u;if(i==0u){pair=edges[v/2u];}else{pair=patchEdges[v/2u]|vec2u(PATCH_BIT);}
-            let ab=select(pair,pair.yx,reverseStroke(linePoint(pair.x,i),linePoint(pair.y,i)));let vertex=select(ab.x,ab.y,(v&1u)!=0u);
-            let packedCol=bitcast<u32>(frame.nx.w);let col=select(vec3f(.18095,.3542,.4158),unpack4x8unorm(packedCol).rgb,packedCol!=0u);
-            return Line(project(vertex,i),ab,col,(frame.matrix*vec4f(linePoint(vertex,i),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u),draw[0].x,i);
-          }
-          ${NATIVE_LINE_VISIBILITY}
-          @fragment fn fs(input:Line)->@location(0) vec4f{if(!lineVisible(input)){discard;}return vec4f(input.color,1);}
-        `});
-        const layout=d.createPipelineLayout({bindGroupLayouts:[native.globalLayout,native.meshLayout,patch]});
-        const pipeline = await d.createRenderPipelineAsync({
-            label: 'connected spline isoparms',
-            layout,
-            vertex: { module, entryPoint: 'vs' },
-            fragment: { module, entryPoint: 'fs', targets: r.lineTargets },
-            primitive: { topology: 'line-list' },
-            depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'always' }
-          });
-        return r.patchLines={pipeline,patch};
-      })();
-    }
-    async function patchStaticLines(r,base,pairs){
-      const d=r.device,edges=base.edgeCounts[0],blocks=Math.ceil(edges/32),size=20+edges*8;
-      if(size>Math.min(32*1024*1024,d.limits.maxStorageBufferBindingSize))return null;
-      const filter=await (r.patchLineFilter??=d.createComputePipelineAsync({label:'unchanged spline edges',layout:'auto',compute:{entryPoint:'main',module:d.createShaderModule({code:`
-        @group(0) @binding(0) var<storage,read> original:array<u32>;
-        @group(0) @binding(1) var<storage,read> lines:array<vec2u>;
-        @group(0) @binding(2) var<storage,read> omitted:array<vec2u>;
-        @group(0) @binding(3) var<storage,read_write> masks:array<u32>;
-        @group(0) @binding(4) var<uniform> config:vec4u;
-        @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) g:vec3u){
-          let i=g.x;if(i>=(config.w+31u)/32u){return;}var bits=original[1u+config.x+i];var keep=bits;
-          while(bits!=0u){let k=firstTrailingBit(bits);bits&=bits-1u;let pair=lines[i*32u+k];let a=min(pair.x,pair.y);let b=max(pair.x,pair.y);
-            var slot=((a*1664525u)^(b*1013904223u))&config.z;loop{let q=omitted[slot];if(q.x==0u){break;}
-              if(all(q==vec2u(a+1u,b))){keep&=~(1u<<k);break;}slot=(slot+1u)&config.z;}
-          }masks[1u+i]=keep;
-        }`})}}));
-      const compact = await (r.splineLineCompact ??= d.createComputePipelineAsync(
-          {
-            label: 'compact ordered isoparms', layout: 'auto',
-            compute: { module: d.createShaderModule({ code: SPLINE_LINE_COMPACT }), entryPoint: 'main' }
-          }
-        ));
-      let slots=1;while(slots<pairs.length)slots*=2;const table=new Uint32Array(slots*2);
-      for(let i=0;i<pairs.length;i+=2){const a=Math.min(pairs[i],pairs[i+1]),b=Math.max(pairs[i],pairs[i+1]);let k=(Math.imul(a,1664525)^Math.imul(b,1013904223))&(slots-1);
-        while(table[k*2]&&(table[k*2]!==a+1||table[k*2+1]!==b))k=(k+1)&(slots-1);table[k*2]=a+1;table[k*2+1]=b;}
-      const temp=[],make=(size,usage)=>{const b=makeGPUBuffer(d,{size,usage});temp.push(b);return b;};
-      const output=makeGPUBuffer(d,{label:'unchanged isoparms during local edit',size,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.INDIRECT|GPUBufferUsage.INDEX});
-      try{
-        const omitted=make(table.byteLength,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST),masks=make((blocks+1)*4,GPUBufferUsage.STORAGE),config=make(16,GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST);
-        d.queue.writeBuffer(omitted,0,table);d.queue.writeBuffer(config,0,new Uint32Array([base.triangleCount,0,slots-1,edges]));
-        const encoder = d.createCommandEncoder(), pass = encoder.beginComputePass();
-        pass.setPipeline(filter);
-        pass.setBindGroup(0,
-          computeGroup(r, filter, [base.splineWireEdges, base.lines, omitted, masks, config])
-        );
-        pass.dispatchWorkgroups(Math.ceil(blocks / 128));
-        pass.end();
-        const emit = encoder.beginComputePass();
-        emit.setPipeline(compact);
-        emit.setBindGroup(0, computeGroup(r, compact, [masks, config, output]));
-        emit.dispatchWorkgroups(1);
-        emit.end();
-        d.queue.submit([encoder.finish()]);
-        return output;
-      }catch(error){releaseGPU(output);throw error;}finally{for(const b of temp)releaseGPU(b);}
-    }
-    // Lease only the unchanged one-ring around the edited cells for the gesture.
-    // Faces sharing a moved boundary vertex contribute to its native crease fan.
-    // Corners outside that fan retain their exact original packed normal.
-    async function readPatchSupport(r,base,ranges){
-      const d=r.device,total=ranges.reduce((n,[,count])=>n+count,0);if(!total)return new Uint32Array();
-      const pipeline=await (r.patchSupportPipeline??=d.createComputePipelineAsync({label:'gather adjacent spline shading',layout:'auto',compute:{entryPoint:'main',module:d.createShaderModule({code:`
-        @group(0) @binding(0) var<storage,read> P:array<u32>;@group(0) @binding(1) var<storage,read> I:array<u32>;
-        @group(0) @binding(2) var<storage,read> aliases:array<u32>;@group(0) @binding(3) var<storage,read> normals:array<vec2u>;
-        @group(0) @binding(4) var<storage,read> flags:array<u32>;@group(0) @binding(5) var<storage,read> rows:array<vec4u>;
-        @group(0) @binding(6) var<storage,read_write> output:array<u32>;
-        @compute @workgroup_size(128) fn main(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) k:u32){
-          let row=rows[g.x];if(k>=row.z){return;}let corner=row.x+k;let v=I[corner];let p=v*3u;let o=(row.y+k)*6u;
-          output[o]=v;output[o+1u]=P[p];output[o+2u]=P[p+1u];output[o+3u]=P[p+2u];
-          output[o+4u]=normals[aliases[corner]].y;output[o+5u]=flags[1u+corner/3u];
-        }`})}}));
-      const work=[];let dst=0;for(const [first,count]of ranges){for(let j=0;j<count;j+=128)work.push(first+j,dst+j,Math.min(128,count-j),0);dst+=count;}
-      const temporary=[],make=(size,usage)=>{const b=makeGPUBuffer(d,{size,usage});temporary.push(b);return b;};
-      try {
-        const jobs = make(work.length * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
-          out = make(total * 24, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
-          read = make(total * 24, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
-        d.queue.writeBuffer(jobs, 0, new Uint32Array(work));
-        const encoder = d.createCommandEncoder(), pass = encoder.beginComputePass();
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0,
-          computeGroup(r, pipeline,
-            [
-              base.positions, base.indices, base.renderIndices, base.normals, base.splineWireEdges, jobs,
-              out
-            ]
-          )
-        );
-        pass.dispatchWorkgroups(work.length / 4);
-        pass.end();
-        encoder.copyBufferToBuffer(out, 0, read, 0, total * 24);
-        d.queue.submit([encoder.finish()]);
-        await read.mapAsync(GPUMapMode.READ);
-        const result = new Uint32Array(read.getMappedRange()).slice();
-        read.unmap();
-        return result;
-      }finally{for(const b of temporary)releaseGPU(b);}
-    }
-    function joinPatchSupport(local,support){
-      if(!support.length)return local;
-      const source=new Float32Array(support.buffer),positions=Array.from(local.vertices),indices=Array.from(local.indices),lines=Array.from(local.lines),baseFaces=indices.length/3;
-      const known=new Map(),active=new Set(),fixed=[],writes=[],marked=new Set(),flags=Array.from(local.masks.subarray(1,1+baseFaces));
-      const pair=FrameSpline.K().undirectedEdgeKey;
-      for(let j=0;j<lines.length;j+=2)marked.add(pair(lines[j],lines[j+1]));
-      local.original.forEach((id,i)=>{if(id>=0){known.set(id,i);active.add(id);}});
-      const count=indices.length+support.length/6;
-      let offset=0;for(const [first,length]of local.support){
-        local.ranges.push([first,length,indices.length,length]);
-        for(let i=0;i<length;i++,offset+=6){
-          const id = support[offset];
-          let v = known.get(id);
-          if (v === undefined) {
-            v = positions.length / 3;
-            known.set(id, v);
-            for (let k = 0; k < 3; k++) {
-              const x = source[offset + k + 1];
-              positions.push(x);
-              local.min[k] = Math.min(local.min[k], x);
-              local.max[k] = Math.max(local.max[k], x);
-            }
-          }
-          if(!active.has(id)){const alias=count+fixed.length/2;fixed.push(v,support[offset+4]);writes.push(indices.length,alias);}
-          indices.push(v);
-          if (i % 3 === 2) {
-            const mask = support[offset + 5], start = indices.length - 3;
-            flags.push(mask);
-            for (let k = 0; k < 3; k++)
-              if (mask & (1 << k)) {
-              const a = indices[start + (k + 1) % 3], b = indices[start + (k + 2) % 3], key = pair(a, b);
-              if (!marked.has(key)) {
-                marked.add(key);
-                lines.push(a, b);
-              }
-            }
-          }
-        }
-      }
-      local.ranges.sort((a,b)=>a[0]-b[0]);const masks=new Uint32Array(1+flags.length+Math.ceil(lines.length/64));masks[0]=1;masks.set(flags,1);masks.fill(0xffffffff,1+flags.length);
-      const hard=[],hardInput=local.patchHardEdges,resolve=v=>v<0x80000000?v:known.get(v-0x80000000);
-      for(let i=0;i<hardInput?.length;i+=2){const a=resolve(hardInput[i]),b=resolve(hardInput[i+1]);if(a!==undefined&&b!==undefined)hard.push(a<b?[a,b]:[b,a]);}
-      hard.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
-      return {
-        ...local,
-        patchHardEdges: hardInput && Uint32Array.from(hard.flat()),
-        vertices: new Float32Array(positions),
-        indices: new Uint32Array(indices),
-        lines: new Uint32Array(lines),
-        masks,
-        fixed: new Uint32Array(fixed),
-        writes: new Uint32Array(writes)
-      };
-    }
-    function uploadPatchDrawMesh(r,base,local){
-      return withNormalWorkspace(r,()=>{
-        const d=r.device,v=local.vertices.length/3,c=local.indices.length,t=c/3;
-        const mesh={gpu:r,buffers:[],vertexCount:v,triangleCount:t,count:c,boundsMin:local.min,boundsMax:local.max,
-          edgeCounts:[local.lines.length/2],connected:{flags:r.dummyReadBuffer},info:base.info,version:0};
-        const make=meshAllocator(r,mesh),storage=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST;
-        const buffer=(label,size,usage=0)=>make(label,Math.max(16,size),storage|usage);
-        const upload=(label,array,usage=0)=>{const b=buffer(label,array.byteLength,usage);if(array.byteLength)d.queue.writeBuffer(b,0,array);return b;};
-        try{
-          initializeCreaseSettings(r,mesh,{patchHardEdges:validatePatchHardEdges(local.patchHardEdges,v)});
-          mesh.positions=upload('patch positions',local.vertices);mesh.indices=upload('patch triangles',local.indices);
-          mesh.lines=upload('patch isoparms',local.lines);mesh.splineWireEdges=upload('patch edge flags',local.masks);
-          mesh.renderIndices=buffer('patch aliases',4*c,GPUBufferUsage.INDEX);
-          let slots=1;while(slots<1.5*c)slots*=2;
-          mesh.counts=upload('patch counts',new Uint32Array([v,t,c,slots-1]),GPUBufferUsage.UNIFORM);
-          mesh.mates=buffer('patch adjacency',4*c);
-          mesh.heads=buffer('patch corner heads',4*v);mesh.next=buffer('patch corner links',4*c);mesh.stats=buffer('patch normal counts',24);
-          const table=buffer('patch edge table',4*slots),degree=buffer('patch edge degrees',4*c);
-          mesh.computeGroups=meshComputeGroups(r,mesh);
-          Object.assign(mesh.computeGroups,topologyGroups(r,mesh,table,degree,r.normalWorkspace.links));
-          const encoder=d.createCommandEncoder();for(const stage of ['topology','edgeKinds','faces','creases','links','smooth'])dispatchCompute(encoder,r,mesh,stage);d.queue.submit([encoder.finish()]);
-          // A corner is an upper bound on the number of shading aliases. The
-          // small transient draw can keep that capacity without a GPU readback.
-          mesh.normals=packDenseNormals(r,mesh,c+(local.fixed?.length||0)/2);mesh.buffers.push(mesh.normals);
-          if(local.fixed?.length){
-            d.queue.writeBuffer(mesh.normals,c*8,local.fixed);
-            const rows=upload('unchanged corner aliases',local.writes),pipeline=r.patchAliasPipeline,finish=d.createCommandEncoder();
-            dispatchOn(r,finish,pipeline,computeGroup(r,pipeline,[mesh.renderIndices,rows]),local.writes.length/2);d.queue.submit([finish.finish()]);
-          }return mesh;
-        }catch(error){disposeMesh(mesh);throw error;}
-      });
-    }
-    async function installPatchPreview(base,local,current){
-      const r = renderer, space = scene, previous = r.patchPreview,
-        valid = () => renderer === r && scene === space && base.splineToken === local.source &&
-        single && !FrameViewWindows.size && elementMode === 'vertex' &&
-        ['solid', 'solid-isoparms'].includes(shadingMode) && current();
-      const same=previous?.base===base&&previous.source===local.source&&previous.dirty.length===local.dirty.length&&local.dirty.every((v,i)=>previous.dirty[i]===v);
-      let staticLines=same?previous.staticLines:null,mesh=null,installed=false,support=same?previous.support:null;
-      try{
-        if(!valid())return false;
-        if(!staticLines){
-          staticLines=await patchStaticLines(r,base,local.oldEdges);if(!staticLines||!valid())return false;
-          support=await readPatchSupport(r,base,local.support);if(!valid())return false;
-        }
-        if (support.length && !r.patchAliasPipeline) {
-          r.patchAliasPipeline = await computePipeline(r, 'retain unchanged spline normals',
-            `@group(0) @binding(0) var<storage,read_write> aliases:array<u32>;@group(0) @binding(1) var<storage,read> rows:array<vec2u>;@compute @workgroup_size(128) fn main(@builtin(global_invocation_id) i:vec3u){if(i.x<arrayLength(&rows)){let row=rows[i.x];aliases[row.x]=row.y;}}`
-          );
-        }
-        if(!valid())return false;mesh=await uploadPatchDrawMesh(r,base,joinPatchSupport(local,support));
-        if(!valid())return false;
-        const last=space.meshes.at(-1);mesh.faceBase=last.faceBase+last.triangleCount;mesh.hashId=base.hashId;mesh.splineGenerated=true;mesh.frameVisible=true;
-        mesh.localBoundsMin = mesh.boundsMin.slice();
-        mesh.localBoundsMax = mesh.boundsMax.slice();
-        const world = objectWorld(base.hashId), box = transformedBox(localMeshBox(mesh), world);
-        mesh.boundsMin = box.min;
-        mesh.boundsMax = box.max;
-        meshRenderGroups(r,mesh);writePoseUniform(mesh,world);
-        if(!valid())return false;
-        const lines=await patchLineState(r);if(!valid())return false;
-        const range = meshAllocator(r, mesh)('local spline face range', 16,
-          GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
-        );
-        r.device.queue.writeBuffer(range, 0,
-          new Uint32Array([mesh.faceBase + 1, mesh.triangleCount, 0, 0])
-        );
-        const lineGroup=r.device.createBindGroup({layout:lines.patch,entries:[mesh.positions,mesh.indices,mesh.lines,range].map((buffer,binding)=>({binding,resource:{buffer}}))});
-        if(previous&&r.patchPreview===previous){if(same)previous.staticLines=null;clearPatchPreview();}
-        r.patchPreview={base,mesh,source:local.source,staticLines,support,lineGroup,dirty:local.dirty,ranges:local.ranges};installed=true;
-        if (globalThis.frameDatasetDiagnostics) frameReportDataset(canvas, 'splineBuild', {
-            cells: local.cells,
-            previewVersion: local.previewVersion,
-            affectedCells: local.dirty.length,
-            builtCells: local.dirty.length,
-            cachedCells: local.cells - local.dirty.length,
-            localResolution: true,
-            liveRegion: true,
-            updatedTriangles: local.indices.length / 3,
-            shadingSupportCorners: support.length / 6
-          });
-        deferHoverMaps();draw(true).catch(editError);return true;
-      }finally{if(!installed){if(mesh)disposeMesh(mesh);if(!same&&staticLines)releaseGPU(staticLines);}}
-    }
     function issueNativeLineEdges(pass,part,edgeCount){
       const stream=splineLineStreams.get(part.splineWireEdges);
       if(stream){pass.setIndexBuffer(stream,'uint32',20);pass.drawIndexedIndirect(stream,0);}
@@ -77145,9 +76646,6 @@ return splinePipelinePromise;
         changed ||= selectionChanged;
         if (selectionChanged) {
           d.selectionRevision = (d.selectionRevision || 0) + 1;
-          if (keys.size && d.samples.size >= 512 && elementMode === 'vertex' &&
-              shadingMode === 'solid-isoparms' && !renderer.patchLinesInit)
-            patchLineState(renderer).catch(editError);
         }
         if(selectionChanged||!old||old.data!==d.data||old.controls!==d.controlKeys||old.flags!==d.pointFlags||old.buffer!==d.flags||old.hover!==hover){
           d.selection = new Set(keys);
@@ -80693,23 +80191,12 @@ return splinePipelinePromise;
           ? FramePlugins.parameterPatch(n, checked) : checked;
       }
       register('scene.catalogue', a => {
-          const params = parameters(a.type, a.params || {}, {}, null, 2), fields = definitions[a.type][2],
-            catEntry = globalThis.frameWasm?.isReady?.() ? globalThis.frameWasm.creationCatalog().byKey.get(a.type) : null,
-            values = { ...(catEntry ? catEntry.defaults : defaults(fields)), ...params },
-            catalogue = FrameSpline.K().catalogue(a.type, values),
-            baseChoices = Object.fromEntries(Object.entries(fields).filter(([, v]) => Array.isArray(v)));
-          return {
-            type: a.type,
-            params: values,
-            choices: baseChoices,
-            ...catalogue ? {
-              ...catalogue,
-              choices: {
-                ...baseChoices, size: catalogue.sizes,
-                ...catalogue.lengths ? { length: catalogue.lengths } : {}
-              }
-            } : {}
-          };
+          const req = { type: a.type, ...(a.params ? { params: a.params } : {}) };
+          const res = FrameWasmCore.editorSessionDispatch(FrameWasmCore.editorSession(), 'scene.catalogue', req);
+          if (!res.ok) fail(res.code || 'INVALID_ARGUMENT', res.message || 'Invalid catalogue request');
+          const out = res.data;
+          const catalogue = FrameSpline.K().catalogue(out.type, out.params);
+          return catalogue ? { ...catalogue, ...out, choices: { ...out.choices } } : out;
         }
       );
       FrameAuthorData.attach(() => {
@@ -84322,9 +83809,6 @@ return splinePipelinePromise;
       fastPatchTopoKey,
       fastPatchSubdivKey,
       compileFastPatchTopology,
-      patchPreviewEligible,
-      installPatchPreview,
-      clearPatchPreview,
       setSplineDisplay,
       visibleSplinePoints,
       previewSplineData,

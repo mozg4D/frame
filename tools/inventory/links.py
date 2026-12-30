@@ -1467,6 +1467,22 @@ def require_soft_selection_links(pc, web, objects, functions, exports, refs):
                 wasmStandalone='frame::mesh_edit::computeSoftSelectionWeights' in web)
 
 
+def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs):
+    """Verify live portable CommandBus + SceneStore document session linked into both Desktop and WASM."""
+    needed_objs = {'command_bus.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp', 'frame_ai_views.cpp', 'frame_ai_collaboration.cpp'}
+    abis = ('frame_wasm_doc_session_create_v1',
+            'frame_wasm_doc_session_destroy_v1',
+            'frame_wasm_doc_session_reset_v1',
+            'frame_wasm_doc_session_dispatch_v1')
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects or not set(abis) <= linked):
+        raise ValueError('Missing live WASM FrameWasmDocument / frame_editor link evidence')
+    return dict(desktop='frame::editor::ai_detail::registerCoreAppAndCatalogue',
+                wasmExports=list(abis),
+                desktopStandalone='frame::editor::ai_detail::registerCoreAppAndCatalogue' in pc,
+                wasmStandalone='frame::editor::ai_detail::registerCoreAppAndCatalogue' in web)
+
+
 def has_lto_parent_helper(native_text):
     # MSVC LTO may inline frame::editor::changeParent into its desktop caller
     # and emit only its lambda helper from ungroup.cpp.obj.
@@ -1512,7 +1528,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         # docs.search is the only u32 lazy projection in frame_ai_views.
         # Require the emitted callback, not a type tag or an unrelated handler.
         if (' ?_Do_call@' in line and '???$bind@IV<lambda_' in line and
-                '??registerViewAndDiagnostics@ai_detail@editor@frame@@' in line and
+                ('??registerCoreDocumentation@ai_detail@editor@frame@@' in line or
+                 '??registerViewAndDiagnostics@ai_detail@editor@frame@@' in line) and
                 'AEAUFrameValue@hash@frame@@@Z ' in line and ' f ' in line and line.endswith(':frame_ai_views.cpp.obj')):
             pc.add('frame::editor::ai_detail::registerViewAndDiagnostics::bind<u32>')
         if (' ??$referencesIn@V?$basic_string_view@D' in line and '@doc@frame@@YA?AV?$vector@UReference@doc@frame@@' in line
@@ -1551,8 +1568,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         ninja = read((desktop if host == 'desktop' else wasm_dir) / 'build.ninja')
         target = next(line for line in ninja.splitlines() if line.startswith('build ' + filename + ':'))
         targets[host] = sorted(set(re.findall(r'(?:lib)?(frame_\w+)\.(?:lib|a)\b', target)))
-    if 'frame_editor' not in targets['desktop'] or 'frame_io' not in targets['wasm']:
-        raise ValueError('Could not resolve link inputs')
+    if 'frame_editor' not in targets['desktop'] or 'frame_editor' not in targets['wasm'] or 'frame_io' not in targets['wasm']:
+        raise ValueError('Could not resolve link inputs (frame_editor must link into both desktop and wasm)')
     units = []
     for path in sources:
         if path.endswith('.cpp'):
@@ -1716,6 +1733,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    meshInspect=require_mesh_inspect_links(pc, web, objects, functions, exports, refs),
                    meshToPatch=require_mesh_to_patch_links(pc, web, objects, functions, exports, refs),
                    softSelection=require_soft_selection_links(pc, web, objects, functions, exports, refs),
+                   wasmEditorCore=require_wasm_editor_core_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

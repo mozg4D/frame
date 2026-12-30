@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U11'
+STAGE = 'U12a'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -238,16 +238,22 @@ def run(args):
         if not summary['links']['sameCode'] or not summary['links']['sameWasm']:
             raise ValueError('Review changed U1 inventory: links code/wasm identity')
         for link_key in ('shippedText', 'sameCode', 'sameWasm', 'frameExports', 'libraries',
-                         'commands', 'parentAssignment', 'replicaLinks', 'cameraOrientation', 'pointProjection', 'patchDetail',
-                         'patchIncidence', 'patchSampling', 'patchOrigin',
+                         'hardwareSelection', 'commandValidation', 'commands', 'parentAssignment', 'replicaLinks',
+                         'cameraOrientation', 'pointProjection', 'patchDetail', 'patchIncidence', 'patchSampling', 'patchOrigin',
                          'cursorZoom', 'navigationPlane', 'chordParameter', 'navigationChord', 'navigationWinner',
-                         'creaseCosine', 'curvePlot', 'curveBounds', 'meshClearance', 'radiance', 'animationSegment',
+                         'creaseCosine', 'curvePlot', 'curveBounds', 'meshClearance', 'meshRecords', 'stockAudit', 'radiance', 'animationSegment',
                          'splineResolver', 'splineClassification',
                          'splineSplit', 'splineCopy', 'splineCut', 'tangentEdit', 'tangentCarry', 'splineBoundary', 'selection',
-                         'inspection', 'position', 'affineInverse', 'transformEdit', 'propertyEdits', 'soloState', 'deletePlan', 'creationEdit', 'copyEdit', 'convertEdit', 'historyEdit', 'componentSelection', 'materialEdit', 'uvEdit', 'replicaEval', 'splineOps', 'meshOps', 'animEdit', 'morphEdit', 'physicsEdit', 'hashPlan', 'filePolicy', 'rescale', 'numericScrub', 'numericExpression', 'browserDrop', 'rowOrder',
-                         'hierarchyPlacement', 'ungroup', 'fieldsContract', 'authorContract', 'authorLedger',
-                         'transactionJournal', 'historyCut', 'docSearch', 'docEdit', 'docRefs', 'docStatus', 'docAppend',
-                         'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs', 'instanceLocal', 'instanceBinding'):
+                         'inspection', 'position', 'affineInverse', 'transformEdit', 'propertyEdits', 'soloState', 'deletePlan',
+                         'creationEdit', 'copyEdit', 'convertEdit', 'historyEdit', 'componentSelection', 'materialEdit', 'uvEdit',
+                         'replicaEval', 'splineOps', 'meshOps', 'animEdit', 'morphEdit', 'physicsEdit', 'hashPlan', 'filePolicy',
+                         'docSession', 'pluginContract', 'sceneControlContract', 'fieldDescriptorBatch', 'viewState',
+                         'renderDiagnostics', 'collabContract', 'beltRouting', 'meshInspect', 'meshToPatch', 'softSelection',
+                         'wasmEditorCore', 'rescale', 'numericScrub', 'numericExpression', 'browserDrop', 'rowOrder',
+                         'hierarchyPlacement', 'ungroup', 'fieldsContract', 'valueWire', 'documentHistorySHA256',
+                         'authorContract', 'authorLedger', 'transactionJournal', 'historyCut', 'docSearch', 'docEdit', 'docRefs',
+                         'docStatus', 'docAppend', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs',
+                         'instanceLocal', 'instanceBinding'):
             if expected['links'].get(link_key) != summary['links'].get(link_key):
                 raise ValueError('Review changed U1 inventory: links.' + link_key)
     print('PASS', public, 'routes', dict(dispositions), 'see', OUT / 'summary.json')

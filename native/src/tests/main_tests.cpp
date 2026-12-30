@@ -24192,6 +24192,43 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU8aViewsOriginRenderAndDiagnostics();
     testU10aCollabAppDescribeAndUvWindow();
     testU11FinalParityClosure();
+    // U12a: Verify HostFileRuntime decoupling & duplicate-free FrameValue encoding on scene.catalogue
+    {
+        SceneStore s12;
+        editor::CommandBus b12;
+        editor::PluginHost p12;
+        editor::registerCanonicalFrameAiCommands(b12, s12, nullptr, &p12, {});
+        hash::FrameValue catArgs = hash::FrameValue::makeObject();
+        editor::reply::field(catArgs, "type", "bolt");
+        auto pObj = editor::reply::object(2);
+        editor::reply::field(pObj, "type", "DIN 912");
+        editor::reply::field(pObj, "size", "M3");
+        editor::reply::field(catArgs, "params", std::move(pObj));
+        std::shared_ptr<editor::reply::Data> cap;
+        editor::LocalCallStatus loc{};
+        loc.capture = &cap;
+        (void)editor::ai_detail::executeCommand("scene.catalogue", &catArgs, b12, s12, &loc);
+        CHECK(loc.ok && cap != nullptr, "U12a scene.catalogue executes cleanly via zero-JSON LocalCallStatus");
+        if (cap) {
+            const auto mat = cap->take();
+            std::vector<u8> fvBytes;
+            hash::encodeFrameValue(mat, fvBytes);
+            hash::FrameValue decoded;
+            CHECK(hash::decodeFrameValue(fvBytes, decoded), "U12a scene.catalogue reply round-trips cleanly through strict FrameValue codec");
+            const auto* choices = decoded.findKey("choices");
+            CHECK(choices && choices->kind == hash::FrameValue::Kind::Object, "U12a scene.catalogue choices is an object");
+            if (choices) {
+                size_t typeKeys = 0, sizeKeys = 0, lenKeys = 0;
+                for (const auto& [k, _] : choices->objectVal) {
+                    if (k == "type") ++typeKeys;
+                    if (k == "size") ++sizeKeys;
+                    if (k == "length") ++lenKeys;
+                }
+                CHECK(typeKeys == 1u && sizeKeys == 1u && lenKeys == 1u,
+                      "U12a scene.catalogue choices has zero duplicate keys for hardware");
+            }
+        }
+    }
     {
         SceneStore scene;
         EntityCreateDesc owner{};

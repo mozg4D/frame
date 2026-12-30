@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, require_doc_session_links, require_plugin_contract_links, require_scene_control_links, require_field_descriptor_batch_links, require_view_state_links, require_render_diagnostics_links, require_collab_contract_links, require_belt_routing_links, require_mesh_inspect_links, require_mesh_to_patch_links, require_soft_selection_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, require_doc_session_links, require_plugin_contract_links, require_scene_control_links, require_field_descriptor_batch_links, require_view_state_links, require_render_diagnostics_links, require_collab_contract_links, require_belt_routing_links, require_mesh_inspect_links, require_mesh_to_patch_links, require_soft_selection_links, require_wasm_editor_core_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -209,12 +209,13 @@ class InventoryTests(unittest.TestCase):
     def test_source_volumes_separate_implementations_from_headers_and_standalone_shaders(self):
         index = dict(blocks=[dict(language='js', bodyBytes=5), dict(language='wgsl', bodyBytes=17)])
         units = [dict(path='native/src/math.cpp', sourceList='CORE'),
+                 dict(path='native/src/editor/bus.cpp', sourceList='EDITOR'),
                  dict(path='native/wasm/bridge.cpp', sourceList=None),
-                 dict(path='native/src/input.cpp', sourceList='EDITOR')]
+                 dict(path='native/src/io/host.cpp', sourceList='HOST_IO')]
         sources = {row['path']: 'Ω' for row in units}
         sources.update({'native/src/api.hpp': 'abc', 'plugins/example/plugin.js': 'separate'})
         self.assertEqual(source_bytes(sources, index, units),
-                         dict(commonCpp=2, wasmAdapterCpp=2, desktopCpp=2, headers=3, applicationJs=5))
+                         dict(commonCpp=4, wasmAdapterCpp=2, desktopCpp=2, headers=3, applicationJs=5))
         bridge = 'const {FrameWasmCore,measureClearance}=(()=>{ /* Ω */ return {FrameWasmCore:api,measureClearance};})();'
         sources['index.html'] = 'prelude\n' + bridge + '\nrest'
         self.assertEqual(source_bytes(sources, index, units)['frameWasmCore'], len(bridge.encode('utf-8')))
@@ -1317,6 +1318,18 @@ class InventoryTests(unittest.TestCase):
                 fn(set(), set(), objs, {abi}, [abi], set())
             with self.assertRaises(ValueError):
                 fn(set(), set(), objs - {next(iter(objs))}, {abi}, [abi], {abi})
+
+    def test_u12a_wasm_editor_core_link_proof(self):
+        objs = {'command_bus.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp', 'frame_ai_views.cpp', 'frame_ai_collaboration.cpp'}
+        abis = ['frame_wasm_doc_session_create_v1', 'frame_wasm_doc_session_destroy_v1',
+                'frame_wasm_doc_session_reset_v1', 'frame_wasm_doc_session_dispatch_v1']
+        proof = require_wasm_editor_core_links(set(), set(), objs, set(abis), abis, set(abis))
+        self.assertEqual(proof['wasmExports'], abis)
+        for missing in abis:
+            with self.assertRaises(ValueError):
+                require_wasm_editor_core_links(set(), set(), objs, set(abis), abis, set(abis) - {missing})
+        with self.assertRaises(ValueError):
+            require_wasm_editor_core_links(set(), set(), objs - {'command_bus.cpp'}, set(abis), abis, set(abis))
 
 
 if __name__ == '__main__':
