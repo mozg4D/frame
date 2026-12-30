@@ -190,4 +190,34 @@ PixelProbeSummary summarizePixelProbe(std::span<const std::array<f64, 4>> rgba,
                                       bool rendered,
                                       bool linear) noexcept;
 
+struct MeshDiagCellRange {
+    u32 id          = 0u;
+    u32 startVertex = 0u;
+    u32 vertexCount = 0u;
+};
+
+struct MeshDiagCellDigest {
+    u32         id       = 0u;
+    u32         vertices = 0u;
+    std::string positionsSHA256;
+};
+
+struct MeshDiagReport {
+    bool                             finite       = true;
+    bool                             indicesValid = true;
+    f64                              signedVolume = 0.0;
+    std::string                      positionsSHA256;
+    std::string                      indicesSHA256;
+    std::vector<MeshDiagCellDigest>  cells;
+};
+
+view::ViewStatus evaluateMeshDiagnostics(std::span<const f32> positionsMm,
+                                         std::span<const u32> indices,
+                                         bool hasVolumeOrigin,
+                                         Vec3d volumeOriginMm,
+                                         Vec3d localOriginMm,
+                                         std::span<const MeshDiagCellRange> cellRanges,
+                                         MeshDiagReport& outReport,
+                                         std::string& outError);
+
 } // namespace frame::editor::diag

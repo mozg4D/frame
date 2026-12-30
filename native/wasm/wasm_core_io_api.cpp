@@ -6012,7 +6012,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_mesh_edit_plan_v1(const uint8_t* ptr, uint
     }
     U4oBinReader r{ptr, bytes, 0u};
     uint8_t subOp = 0u, flags = 0u, p1 = 0u, p2 = 0u;
-    if (!r.tag("MEP1") || !r.u8v(subOp) || !r.u8v(flags) || !r.u8v(p1) || !r.u8v(p2) || subOp > 2u) {
+    if (!r.tag("MEP1") || !r.u8v(subOp) || !r.u8v(flags) || !r.u8v(p1) || !r.u8v(p2) || subOp > 3u) {
         setLastError("Malformed MEP1 header");
         return 0u;
     }
@@ -6155,6 +6155,48 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_mesh_edit_plan_v1(const uint8_t* ptr, uint
         const Status st = validateMeshReplace(chk, &err);
         w.u32v(static_cast<uint32_t>(st));
         w.u32v(0u);
+        w.str(err);
+        return storeBytesResult(std::move(w.data));
+    }
+
+    if (subOp == 3u) { // ValidateCreate (U11)
+        std::string_view storage;
+        double creaseDeg = 44.0, posScale = 1.0;
+        uint32_t vLen = 0u, iLen = 0u;
+        if (!r.strView(storage) || !r.f64v(creaseDeg) || !r.f64v(posScale) || !r.u32v(vLen) || !r.u32v(iLen)) {
+            setLastError("Malformed MEP1 ValidateCreate header");
+            return 0u;
+        }
+        const uint64_t needBytes = (static_cast<uint64_t>(vLen) + static_cast<uint64_t>(iLen)) * 8ull;
+        if (needBytes > static_cast<uint64_t>(r.len - r.pos)) {
+            setLastError("Truncated MEP1 ValidateCreate arrays");
+            return 0u;
+        }
+        std::vector<double> verts(vLen), inds(iLen);
+        if (vLen > 0u) {
+            std::memcpy(verts.data(), r.ptr + r.pos, static_cast<size_t>(vLen) * 8u);
+            r.pos += static_cast<size_t>(vLen) * 8u;
+        }
+        if (iLen > 0u) {
+            std::memcpy(inds.data(), r.ptr + r.pos, static_cast<size_t>(iLen) * 8u);
+            r.pos += static_cast<size_t>(iLen) * 8u;
+        }
+        if (r.pos != r.len) { setLastError("Trailing bytes in MEP1 ValidateCreate"); return 0u; }
+        MeshCreateRequest req{};
+        req.storage        = storage;
+        req.hasCreaseAngle = (flags & 1u) != 0u;
+        req.creaseAngleDeg = creaseDeg;
+        req.verticesMm     = verts;
+        req.indices        = inds;
+        req.positionScale  = posScale;
+        MeshCreatePlan plan{};
+        std::string err;
+        const Status st = validateMeshCreate(req, plan, &err);
+        w.u32v(static_cast<uint32_t>(st));
+        w.u32v(static_cast<uint32_t>(plan.storage));
+        w.u32v(plan.vertexCount);
+        w.u32v(plan.triangleCount);
+        w.f64v(plan.creaseAngleDeg);
         w.str(err);
         return storeBytesResult(std::move(w.data));
     }

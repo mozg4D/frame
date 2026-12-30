@@ -2050,51 +2050,41 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
           {"storage", ArgType::String, false}, {"creaseAngle", ArgType::Double, false}}},
         [&scene, meshes, state, ensureMeshSlot, readDouble](const CommandArgs& args) -> CommandResult {
             const std::string nm = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : "Mesh";
-            if (const auto* st = CommandBus::getArg<std::string>(args, "storage"); st && !st->empty()) {
-                const std::string ls = toLowerCopy(*st);
-                if (ls != "auto" && ls != "buffer" && ls != "texture") {
-                    return {false, "storage must be auto, buffer, or texture"};
-                }
-            }
-            f64 creaseDeg = 44.0;
-            if (args.contains("creaseAngle")) {
-                creaseDeg = readDouble(args, "creaseAngle", -1.0);
-                if (!std::isfinite(creaseDeg) || creaseDeg < 0.0 || creaseDeg > 180.0) {
-                    return {false, "creaseAngle must be within [0, 180]"};
-                }
-            }
             const ValueArgument vStr{args, "vertices"};
             const ValueArgument iStr{args, "indices"};
-            if (!vStr || !iStr) return {false, "vertices and indices arrays are required"};
+            if (!vStr || !iStr) return {false, "vertices and indices arrays are required", {}, "INVALID_ARGUMENT"};
             const auto pNums = vStr.numbers();
             const auto iNums = iStr.numbers();
-            if (pNums.size() < 9u || (pNums.size() % 3u) != 0u) return {false, "vertices requires 3*N finite numbers (N>=3)"};
-            if (iNums.size() < 3u || (iNums.size() % 3u) != 0u) return {false, "indices requires 3*M valid triangle indices"};
+            mesh_ops::MeshCreateRequest creq{};
+            if (const auto* st = CommandBus::getArg<std::string>(args, "storage")) creq.storage = *st;
+            creq.hasCreaseAngle = args.contains("creaseAngle");
+            creq.creaseAngleDeg = creq.hasCreaseAngle ? readDouble(args, "creaseAngle", -1.0) : 44.0;
+            creq.verticesMm     = pNums;
+            creq.indices        = iNums;
+            creq.positionScale  = 0.001;
+            mesh_ops::MeshCreatePlan cplan{};
+            std::string cerr;
+            if (const auto cst = mesh_ops::validateMeshCreate(creq, cplan, &cerr); cst != mesh_ops::Status::Ok) {
+                return {false, cerr, {}, mesh_ops::statusErrorCode(cst)};
+            }
             CanonicalMesh cm{};
             cm.name = nm;
-            cm.positions.resize(pNums.size() / 3u);
-            for (size_t i = 0; i < cm.positions.size(); ++i) {
-                const f32 x = static_cast<f32>(pNums[i * 3 + 0] * 0.001);
-                const f32 y = static_cast<f32>(pNums[i * 3 + 1] * 0.001);
-                const f32 z = static_cast<f32>(pNums[i * 3 + 2] * 0.001);
-                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-                    return {false, "Vertex coordinates exceed Float32 range"};
-                }
-                cm.positions[i] = {x, y, z};
+            cm.positions.resize(cplan.vertexCount);
+            for (u32 i = 0; i < cplan.vertexCount; ++i) {
+                cm.positions[i] = {
+                    static_cast<f32>(pNums[static_cast<size_t>(i) * 3u + 0u] * 0.001),
+                    static_cast<f32>(pNums[static_cast<size_t>(i) * 3u + 1u] * 0.001),
+                    static_cast<f32>(pNums[static_cast<size_t>(i) * 3u + 2u] * 0.001)
+                };
             }
             cm.indices.reserve(iNums.size());
-            for (f64 v : iNums) {
-                if (!std::isfinite(v) || std::trunc(v) != v || v < 0.0 || v >= static_cast<f64>(cm.positions.size())) {
-                    return {false, "indices must be non-negative integers within vertex range"};
-                }
-                cm.indices.push_back(static_cast<u32>(v));
-            }
+            for (f64 v : iNums) cm.indices.push_back(static_cast<u32>(v));
             cm.captureSourceRows();
-            cm.setPolygonCreaseAngle(creaseDeg);
+            cm.setPolygonCreaseAngle(cplan.creaseAngleDeg);
             cm.recomputeBounds();
             const Mat4d meshPivot = polygonBoundsPivot(pNums, 0.001);
             if (!canonicalMeshMetricsFinite(cm) || !mat4dAllFinite(meshPivot)) {
-                return {false, "Mesh bounds or normals exceed Float32 finite range"};
+                return {false, "Mesh bounds or normals exceed Float32 finite range", {}, "INVALID_ARGUMENT"};
             }
             EntityCreateDesc d{};
             d.name = nm;
@@ -2108,9 +2098,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 scene.evaluateHierarchy(jobs);
             }
             const std::string hx = scene.guids()[scene.toDense(id)].toHex();
-            const std::string stOut = (CommandBus::getArg<std::string>(args, "storage") &&
-                                       toLowerCopy(*CommandBus::getArg<std::string>(args, "storage")) == "texture")
-                                          ? "texture" : "buffer";
+            const std::string stOut = (cplan.storage == mesh_ops::MeshStorageKind::Texture) ? "texture" : "buffer";
             state->meshStorageHints[hx] = stOut;
             return CommandResult::data(entityValue(scene, meshes, id, false, &stOut), id);
         });

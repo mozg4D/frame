@@ -290,6 +290,25 @@ bool advancePlaybackStep(TimelineClock& clock,
     return true;
 }
 
+void applyTimelineTransport(TimelineClock& clock,
+                            TransportOp op,
+                            bool loopEnabled) noexcept {
+    switch (op) {
+    case TransportOp::Play:
+        clock.flags |= kClockPlaying;
+        clock.accumSec = 0.0;
+        break;
+    case TransportOp::Pause:
+        clock.flags &= ~kClockPlaying;
+        clock.accumSec = 0.0;
+        break;
+    case TransportOp::SetLoop:
+        if (loopEnabled) clock.flags |= kClockLoop;
+        else clock.flags &= ~kClockLoop;
+        break;
+    }
+}
+
 Status enterMorphEditClock(TimelineClock& clock, std::string* outError) noexcept {
     (void)outError;
     if ((clock.flags & kClockMorphEdit) == 0u) {

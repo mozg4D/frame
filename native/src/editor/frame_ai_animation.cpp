@@ -506,25 +506,46 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             return CommandResult::fields({{"id", g.toHex()}, {"path", path}, {"frame", fInt}}, id);
         });
 
+    auto applyTimelineTransportCmd = [&scene](anim_edit::TransportOp op, bool loopVal, const char* msg) -> CommandResult {
+        auto& tl = scene.animation().timeline();
+        anim_edit::TimelineClock clock{};
+        clock.fps = tl.fps;
+        clock.startFrame = tl.startFrame;
+        clock.endFrame = tl.endFrame;
+        clock.currentFrame = tl.currentFrame;
+        clock.flags = (tl.playing ? anim_edit::kClockPlaying : 0u) |
+                      (tl.loop ? anim_edit::kClockLoop : 0u) |
+                      (scene.hasActiveMorphEditSession() ? anim_edit::kClockMorphEdit : 0u);
+        anim_edit::applyTimelineTransport(clock, op, loopVal);
+        if (op == anim_edit::TransportOp::Play) scene.animation().resetPlaybackClock();
+        else if (op == anim_edit::TransportOp::Pause) scene.animation().stopPlayback();
+        tl.playing = (clock.flags & anim_edit::kClockPlaying) != 0u;
+        tl.loop    = (clock.flags & anim_edit::kClockLoop) != 0u;
+        auto res = CommandResult::fields({
+            {"frame", tl.currentFrame}, {"currentFrame", tl.currentFrame},
+            {"startFrame", tl.startFrame}, {"endFrame", tl.endFrame},
+            {"total", tl.endFrame}, {"fps", tl.fps},
+            {"playing", tl.playing}, {"loop", tl.loop}
+        });
+        res.message = msg;
+        return res;
+    };
+
     bus.registerCommand(
         {"animation.loop", "Enable or disable timeline loop playback",
          {{"enabled", ArgType::Bool, true}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
-            auto& tl = scene.animation().timeline();
-            tl.loop = *CommandBus::getArg<bool>(args, "enabled");
-            return {true, tl.loop ? "Loop ON" : "Loop OFF"};
+        [applyTimelineTransportCmd](const CommandArgs& args) -> CommandResult {
+            const bool en = *CommandBus::getArg<bool>(args, "enabled");
+            return applyTimelineTransportCmd(anim_edit::TransportOp::SetLoop, en, en ? "Loop ON" : "Loop OFF");
         });
 
     bus.registerCommand({"animation.play", "Start timeline playback", {}},
-        [&scene](const CommandArgs&) -> CommandResult {
-            scene.animation().resetPlaybackClock();
-            scene.animation().timeline().playing = true;
-            return {true, "Playing"};
+        [applyTimelineTransportCmd](const CommandArgs&) -> CommandResult {
+            return applyTimelineTransportCmd(anim_edit::TransportOp::Play, false, "Playing");
         });
     bus.registerCommand({"animation.pause", "Pause timeline playback", {}},
-        [&scene](const CommandArgs&) -> CommandResult {
-            scene.animation().stopPlayback();
-            return {true, "Paused"};
+        [applyTimelineTransportCmd](const CommandArgs&) -> CommandResult {
+            return applyTimelineTransportCmd(anim_edit::TransportOp::Pause, false, "Paused");
         });
 
     bus.registerCommand(

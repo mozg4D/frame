@@ -2017,42 +2017,71 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 {"poses", std::move(poses)}, {"frames", reply::list(req.frames)}}, req.target);
         });
 
+    auto buildPhysicsInspectResult = [&scene](EntityId id, const SplinePhysicsTag& pt) -> CommandResult {
+        const EntityId splineSrc = scene.resolveSplineSource(id);
+        const auto* sd = splineSrc.isValid() ? scene.splineData(splineSrc) : nullptr;
+        const u32 vCount = sd ? static_cast<u32>(sd->cage.vertices.size()) : static_cast<u32>(pt.restPos.size());
+        std::vector<std::string> vertIdStrings;
+        std::vector<std::string_view> vertIds;
+        vertIdStrings.reserve(vCount);
+        vertIds.reserve(vCount);
+        for (u32 i = 0u; i < vCount; ++i) {
+            if (sd && !sd->cage.vertices[i].id.empty()) vertIdStrings.push_back(sd->cage.vertices[i].id);
+            else vertIdStrings.push_back("v" + std::to_string(i));
+        }
+        for (const auto& s : vertIdStrings) vertIds.push_back(s);
+        physics_edit::PhysicsConfigMm cfg{};
+        cfg.version     = pt.version;
+        cfg.enabled     = pt.enabled;
+        cfg.defaultMass = pt.vertexMass;
+        if (!pt.namedMasses.empty()) {
+            cfg.masses = pt.namedMasses;
+        } else if (!pt.vertexMasses.empty()) {
+            for (u32 i = 0u; i < std::min<u32>(static_cast<u32>(pt.vertexMasses.size()), vCount); ++i) {
+                cfg.masses.emplace_back(vertIdStrings[i], pt.vertexMasses[i]);
+            }
+        }
+        const auto counts = physics_edit::summarizePhysicsCounts(std::optional<physics_edit::PhysicsConfigMm>(cfg), vertIds);
+        reply::Value ground;
+        if (pt.hasGroundY) reply::assign(ground, pt.groundY * 1000.0);
+        return CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()},
+            {"config", hash::physicsConfig(scene, id, pt, 1000.0)},
+            {"version", pt.version}, {"enabled", pt.enabled}, {"initialized", pt.initialized},
+            {"particles", pt.restPos.size()}, {"vertexCount", counts.vertexCount}, {"dynamicVertices", counts.dynamicVertices},
+            {"pinnedVertices", counts.pinnedVertices}, {"step", pt.simStep}, {"kineticEnergy", pt.lastKinetic * 1e6},
+            {"maxDisplacement", pt.lastMaxDisp * 1000.0}, {"substeps", pt.iterations},
+            {"defaultMass", pt.vertexMass}, {"damping", pt.damping}, {"stiffness", pt.stretchStiff},
+            {"bendStiffness", pt.bendStiff}, {"followStiffness", pt.followStiff}, {"groundY", std::move(ground)},
+            {"colliders", pt.colliders.size() + pt.colliderEntityGuids.size()},
+            {"gravity", reply::xyz(pt.gravity * 1000.0)}}, id);
+    };
+
     bus.registerCommand(
         {"physics.inspect", "Inspect XPBD SplinePhysicsTag particles, constraints, gravity, masses, and colliders",
          {{"id", ArgType::EntityId, true}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, buildPhysicsInspectResult](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             const auto* pt = (id.isValid() && scene.isAlive(id)) ? scene.physicsTag(id) : nullptr;
             if (!pt) return {false, "Entity has no SplinePhysicsTag"};
-            const EntityId splineSrc = scene.resolveSplineSource(id);
-            const u32 vCount = (splineSrc.isValid() && scene.splineData(splineSrc))
-                                   ? static_cast<u32>(scene.splineData(splineSrc)->cage.vertices.size())
-                                   : static_cast<u32>(pt->restPos.size());
-            u32 dynamic = 0;
-            for (u32 i = 0; i < vCount; ++i)
-                dynamic += (i < pt->vertexMasses.size() ? pt->vertexMasses[i] : pt->vertexMass) > 0;
-            reply::Value ground;
-            if (pt->hasGroundY) reply::assign(ground, pt->groundY * 1000.0);
-            return CommandResult::fields({{"config", hash::physicsConfig(scene, id, *pt, 1000.0)},
-                {"version", pt->version}, {"enabled", pt->enabled}, {"initialized", pt->initialized},
-                {"particles", pt->restPos.size()}, {"vertexCount", vCount}, {"dynamicVertices", dynamic},
-                {"pinnedVertices", vCount - dynamic}, {"step", pt->simStep}, {"kineticEnergy", pt->lastKinetic * 1e6},
-                {"maxDisplacement", pt->lastMaxDisp * 1000.0}, {"substeps", pt->iterations},
-                {"defaultMass", pt->vertexMass}, {"damping", pt->damping}, {"stiffness", pt->stretchStiff},
-                {"bendStiffness", pt->bendStiff}, {"followStiffness", pt->followStiff}, {"groundY", std::move(ground)},
-                {"colliders", pt->colliders.size() + pt->colliderEntityGuids.size()},
-                {"gravity", reply::xyz(pt->gravity * 1000.0)}}, id);
+            return buildPhysicsInspectResult(id, *pt);
         });
 
     bus.registerCommand(
         {"physics.reset", "Reset XPBD spline physics particles back to rest spline cage",
          {{"id", ArgType::EntityId, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, buildPhysicsInspectResult](const CommandArgs& args) -> CommandResult {
             const auto* idArg = CommandBus::getArg<EntityId>(args, "id");
             if (!idArg || !idArg->isValid()) {
+                auto resetIds = reply::array();
+                for (u32 sl = 0u; sl < scene.count(); ++sl) {
+                    const EntityId eid = scene.entityIds()[sl];
+                    if (scene.physicsTag(eid)) reply::item(resetIds, scene.guids()[sl].toHex());
+                }
                 scene.restoreAllSplinePhysicsToRest();
                 if (meshes) scene.publishCad(*meshes);
-                return {true, "Physics reset to rest cage"};
+                auto res = CommandResult::fields({{"reset", std::move(resetIds)}});
+                res.message = "Physics reset to rest cage";
+                return res;
             }
             const EntityId id = *idArg;
             auto* pt = scene.isAlive(id) ? scene.physicsTag(id) : nullptr;
@@ -2062,7 +2091,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             pt->restoreToRest(sd->cage);
             scene.markCadDirty();
             if (meshes) scene.publishCad(*meshes);
-            return {true, "Physics reset to rest cage", id};
+            auto res = buildPhysicsInspectResult(id, *pt);
+            res.message = "Physics reset to rest cage";
+            return res;
         });
 
     bus.registerCommand(

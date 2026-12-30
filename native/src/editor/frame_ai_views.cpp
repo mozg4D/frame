@@ -1631,25 +1631,22 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 {"vertices", vc}, {"vertexCount", vc}, {"triangles", tc}, {"triangleCount", tc},
                 {"bounds", reply::record({{"min", world(cm.bounds.min)}, {"max", world(cm.bounds.max)}})}}, id);
             if (wantGeom) {
-                f64 signedVolMm3 = 0.0;
-                if (allFinite && indicesValid && tc > 0 && vc > 0) {
-                    const Vec3d* volOrig = CommandBus::getArg<Vec3d>(args, "volumeOrigin");
-                    const Vec3d orig = volOrig ? (*volOrig - originMm)
-                                               : Vec3d{posMm[0], posMm[1], posMm[2]};
-                    for (u32 f = 0; f < tc; ++f) {
-                        const u32 ia = logIdx[f * 3 + 0], ib = logIdx[f * 3 + 1], ic = logIdx[f * 3 + 2];
-                        const Vec3d a = Vec3d{posMm[ia * 3], posMm[ia * 3 + 1], posMm[ia * 3 + 2]} - orig;
-                        const Vec3d b = Vec3d{posMm[ib * 3], posMm[ib * 3 + 1], posMm[ib * 3 + 2]} - orig;
-                        const Vec3d c = Vec3d{posMm[ic * 3], posMm[ic * 3 + 1], posMm[ic * 3 + 2]} - orig;
-                        signedVolMm3 += dot(a, cross(b, c)) / 6.0;
-                    }
+                const Vec3d* volOrig = CommandBus::getArg<Vec3d>(args, "volumeOrigin");
+                diag::MeshDiagReport mrep{};
+                std::string merr;
+                const auto mst = diag::evaluateMeshDiagnostics(
+                    posMm, logIdx, volOrig != nullptr, volOrig ? *volOrig : Vec3d{}, originMm, {}, mrep, merr);
+                if (mst != view::ViewStatus::Ok) {
+                    return {false, merr, {}, "INVALID_ARGUMENT"};
                 }
+                const bool effFinite = allFinite && mrep.finite;
+                const bool effIdxOk  = indicesValid && mrep.indicesValid;
                 auto& root = result.value->root;
-                reply::field(root, "finite", allFinite);
-                reply::field(root, "indicesValid", indicesValid);
-                reply::field(root, "signedVolume", signedVolMm3);
-                reply::field(root, "positionsSHA256", sha256Hex(reinterpret_cast<const u8*>(posMm.data()), posMm.size() * sizeof(f32)));
-                reply::field(root, "indicesSHA256", sha256Hex(reinterpret_cast<const u8*>(logIdx.data()), logIdx.size() * sizeof(u32)));
+                reply::field(root, "finite", effFinite);
+                reply::field(root, "indicesValid", effIdxOk);
+                reply::field(root, "signedVolume", (effFinite && effIdxOk) ? mrep.signedVolume : 0.0);
+                reply::field(root, "positionsSHA256", mrep.positionsSHA256);
+                reply::field(root, "indicesSHA256", mrep.indicesSHA256);
             }
             return result;
         });

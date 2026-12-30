@@ -1419,6 +1419,54 @@ def require_journal_links(native, wasm, functions, exports, refs):
     return dict(header='native/src/editor/history_journal.hpp', desktop=desktop, wasm=web, wasmExport=abi)
 
 
+def require_belt_routing_links(pc, web, objects, functions, exports, refs):
+    """Verify portable belt pitch-line routing solver linkage across Desktop and WASM."""
+    needed_objs = {'belt_routing.cpp', 'frame_ai_views.cpp'}
+    abi = 'frame_wasm_belt_route'
+    if (needed_objs - objects or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable belt routing link evidence')
+    return dict(desktop='frame::belt_routing::solveBeltRoute',
+                wasmExport=abi,
+                desktopStandalone='frame::belt_routing::solveBeltRoute' in pc,
+                wasmStandalone='frame::belt_routing::solveBeltRoute' in web)
+
+
+def require_mesh_inspect_links(pc, web, objects, functions, exports, refs):
+    """Verify portable polygon mesh topology inspection linkage across Desktop and WASM."""
+    needed_objs = {'mesh_edit.cpp', 'frame_ai_editing.cpp'}
+    abi = 'frame_wasm_mesh_topology_v1'
+    if (needed_objs - objects or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable mesh topology inspection link evidence')
+    return dict(desktop='frame::mesh_edit::LogicalMeshTopology::build',
+                wasmExport=abi,
+                desktopStandalone='frame::mesh_edit::LogicalMeshTopology::build' in pc,
+                wasmStandalone='frame::mesh_edit::LogicalMeshTopology::build' in web)
+
+
+def require_mesh_to_patch_links(pc, web, objects, functions, exports, refs):
+    """Verify portable polygon-to-SplinePatch surface recognition linkage across Desktop and WASM."""
+    needed_objs = {'surface_recognition.cpp', 'spline_edit.cpp', 'frame_ai_editing.cpp'}
+    abi = 'frame_wasm_surface_recognize'
+    if (needed_objs - objects or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable mesh.toSplinePatch surface recognition link evidence')
+    return dict(desktop='frame::surface_recognition::recognizeMesh',
+                wasmExport=abi,
+                desktopStandalone='frame::surface_recognition::recognizeMesh' in pc,
+                wasmStandalone='frame::surface_recognition::recognizeMesh' in web)
+
+
+def require_soft_selection_links(pc, web, objects, functions, exports, refs):
+    """Verify portable geodesic soft-selection weight solver linkage across Desktop and WASM."""
+    needed_objs = {'mesh_edit.cpp', 'frame_ai_views.cpp'}
+    abi = 'frame_wasm_soft_selection_weights'
+    if (needed_objs - objects or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable geodesic soft selection link evidence')
+    return dict(desktop='frame::mesh_edit::computeSoftSelectionWeights',
+                wasmExport=abi,
+                desktopStandalone='frame::mesh_edit::computeSoftSelectionWeights' in pc,
+                wasmStandalone='frame::mesh_edit::computeSoftSelectionWeights' in web)
+
+
 def has_lto_parent_helper(native_text):
     # MSVC LTO may inline frame::editor::changeParent into its desktop caller
     # and emit only its lambda helper from ungroup.cpp.obj.
@@ -1664,6 +1712,10 @@ def link_report(registry, sources, desktop, wasm_dir):
                    viewState=require_view_state_links(pc, web, objects, functions, exports, refs),
                    renderDiagnostics=require_render_diagnostics_links(pc, web, objects, functions, exports, refs),
                    collabContract=require_collab_contract_links(pc, web, objects, functions, exports, refs),
+                   beltRouting=require_belt_routing_links(pc, web, objects, functions, exports, refs),
+                   meshInspect=require_mesh_inspect_links(pc, web, objects, functions, exports, refs),
+                   meshToPatch=require_mesh_to_patch_links(pc, web, objects, functions, exports, refs),
+                   softSelection=require_soft_selection_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

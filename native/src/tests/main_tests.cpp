@@ -24074,6 +24074,107 @@ static void testU10aCollabAppDescribeAndUvWindow() {
           "U10a 20x180k UTF-16 events exceed 4 MiB budget and report truncated=true");
 }
 
+static void testU11FinalParityClosure() {
+    // 1. Portable mesh.create validation
+    {
+        using namespace frame::editor::mesh_ops;
+        const f64 triVerts[9] = {0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0};
+        const f64 triIdx[3]   = {0.0, 1.0, 2.0};
+        MeshCreateRequest req{};
+        req.storage = "texture";
+        req.hasCreaseAngle = true;
+        req.creaseAngleDeg = 35.0;
+        req.verticesMm = triVerts;
+        req.indices = triIdx;
+        req.positionScale = 0.001;
+        MeshCreatePlan plan{};
+        std::string err;
+        CHECK(validateMeshCreate(req, plan, &err) == Status::Ok &&
+              plan.vertexCount == 3u && plan.triangleCount == 1u &&
+              plan.storage == MeshStorageKind::Texture && plan.creaseAngleDeg == 35.0,
+              "U11 validateMeshCreate accepts valid triangle + texture storage + creaseAngle");
+
+        req.storage = "invalid_store";
+        CHECK(validateMeshCreate(req, plan, &err) == Status::InvalidArgument,
+              "U11 validateMeshCreate rejects unknown storage");
+        req.storage = "auto";
+        req.creaseAngleDeg = 181.0;
+        CHECK(validateMeshCreate(req, plan, &err) == Status::InvalidArgument,
+              "U11 validateMeshCreate rejects out-of-range creaseAngle");
+        req.creaseAngleDeg = 44.0;
+        const f64 badIdx[3] = {0.0, 1.0, 3.0};
+        req.indices = badIdx;
+        CHECK(validateMeshCreate(req, plan, &err) == Status::InvalidArgument,
+              "U11 validateMeshCreate rejects out-of-range vertex index");
+    }
+
+    // 2. Portable diagnostics.mesh (Kahan compensated signed volume + SHA-256 + cells)
+    {
+        using namespace frame::editor::diag;
+        // 10x10x10 mm cube (volume = 1000.0 mm^3)
+        const f32 verts[24] = {
+            0,0,0, 10,0,0, 10,10,0, 0,10,0,
+            0,0,10, 10,0,10, 10,10,10, 0,10,10
+        };
+        const u32 idx[36] = {
+            0,2,1, 0,3,2,  4,5,6, 4,6,7,
+            0,1,5, 0,5,4,  2,3,7, 2,7,6,
+            0,4,7, 0,7,3,  1,2,6, 1,6,5
+        };
+        const MeshDiagCellRange cells[1] = {{7u, 0u, 4u}};
+        MeshDiagReport rep{};
+        std::string err;
+        CHECK(evaluateMeshDiagnostics(verts, idx, false, {}, {}, cells, rep, err) == editor::view::ViewStatus::Ok &&
+              rep.finite && rep.indicesValid &&
+              std::abs(rep.signedVolume - 1000.0) < 1e-9 &&
+              rep.positionsSHA256.size() == 64u && rep.indicesSHA256.size() == 64u &&
+              rep.cells.size() == 1u && rep.cells[0].id == 7u && rep.cells[0].vertices == 4u &&
+              rep.cells[0].positionsSHA256.size() == 64u,
+              "U11 evaluateMeshDiagnostics computes exact Kahan signedVolume, SHA-256 and cell digests");
+
+        const MeshDiagCellRange badCell[1] = {{1u, 6u, 5u}};
+        CHECK(evaluateMeshDiagnostics(verts, idx, false, {}, {}, badCell, rep, err) == editor::view::ViewStatus::InvalidArgument,
+              "U11 evaluateMeshDiagnostics rejects out-of-range cell span");
+    }
+
+    // 3. Portable timeline transport + physics count summary
+    {
+        using namespace frame::editor::anim_edit;
+        TimelineClock cl{};
+        cl.accumSec = 0.25;
+        applyTimelineTransport(cl, TransportOp::Play);
+        CHECK((cl.flags & kClockPlaying) != 0u && cl.accumSec == 0.0, "U11 applyTimelineTransport Play");
+        applyTimelineTransport(cl, TransportOp::SetLoop, true);
+        CHECK((cl.flags & kClockLoop) != 0u, "U11 applyTimelineTransport SetLoop ON");
+        applyTimelineTransport(cl, TransportOp::Pause);
+        CHECK((cl.flags & kClockPlaying) == 0u && (cl.flags & kClockLoop) != 0u, "U11 applyTimelineTransport Pause preserves loop");
+
+        using namespace frame::editor::physics_edit;
+        PhysicsConfigMm cfg{};
+        cfg.defaultMass = 0.0;
+        cfg.masses = {{"v1", 2.0}, {"v3", 0.5}};
+        const std::string_view vids[4] = {"v0", "v1", "v2", "v3"};
+        const auto sum = summarizePhysicsCounts(std::optional<PhysicsConfigMm>(cfg), vids);
+        CHECK(sum.vertexCount == 4u && sum.dynamicVertices == 2u && sum.pinnedVertices == 2u,
+              "U11 summarizePhysicsCounts reports exact dynamic/pinned vertex counts");
+    }
+
+    // 4. Desktop CommandBus integration (animation.play/pause/loop structured fields + physics.reset)
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
+        const auto lp = bus.dispatch("animation.loop", {{"enabled", true}});
+        const auto pl = bus.dispatch("animation.play", {});
+        const auto ps = bus.dispatch("animation.pause", {});
+        CHECK(lp.ok && lp.value && lp.value->root.findKey("loop")->boolVal &&
+              pl.ok && pl.value && pl.value->root.findKey("playing")->boolVal &&
+              ps.ok && ps.value && !ps.value->root.findKey("playing")->boolVal,
+              "U11 Desktop animation.loop/play/pause return structured timeline status fields");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -24090,6 +24191,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU9aDocPluginControlAndFields();
     testU8aViewsOriginRenderAndDiagnostics();
     testU10aCollabAppDescribeAndUvWindow();
+    testU11FinalParityClosure();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

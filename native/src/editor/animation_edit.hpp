@@ -127,6 +127,16 @@ bool advancePlaybackStep(TimelineClock& clock,
                          f64 dtSec,
                          PhysicsClockAction& outPhys) noexcept;
 
+enum class TransportOp : u8 {
+    Play    = 0,
+    Pause   = 1,
+    SetLoop = 2,
+};
+
+void applyTimelineTransport(TimelineClock& clock,
+                            TransportOp op,
+                            bool loopEnabled = false) noexcept;
+
 Status enterMorphEditClock(TimelineClock& clock, std::string* outError = nullptr) noexcept;
 Status exitMorphEditClock(TimelineClock& clock, std::string* outError = nullptr) noexcept;
 

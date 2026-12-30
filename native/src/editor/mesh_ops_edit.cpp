@@ -305,4 +305,69 @@ void remapFaceBitsetMask(std::span<const u32> oldWords,
     }
 }
 
+Status validateMeshCreate(const MeshCreateRequest& req,
+                          MeshCreatePlan& out,
+                          std::string* outError) noexcept {
+    out = MeshCreatePlan{};
+    if (!req.storage.empty()) {
+        std::string lo;
+        lo.reserve(req.storage.size());
+        for (char c : req.storage) lo.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? (c + 32) : c));
+        if (lo == "auto")         out.storage = MeshStorageKind::Auto;
+        else if (lo == "buffer")  out.storage = MeshStorageKind::Buffer;
+        else if (lo == "texture") out.storage = MeshStorageKind::Texture;
+        else {
+            if (outError) *outError = "storage must be auto, buffer, or texture";
+            return Status::InvalidArgument;
+        }
+    } else {
+        out.storage = MeshStorageKind::Buffer;
+    }
+
+    if (req.hasCreaseAngle) {
+        if (!std::isfinite(req.creaseAngleDeg) || req.creaseAngleDeg < 0.0 || req.creaseAngleDeg > 180.0) {
+            if (outError) *outError = "creaseAngle must be within [0, 180]";
+            return Status::InvalidArgument;
+        }
+        out.creaseAngleDeg = req.creaseAngleDeg;
+    } else {
+        out.creaseAngleDeg = 44.0;
+    }
+
+    if (req.verticesMm.empty() || (req.verticesMm.size() % 3u) != 0u ||
+        req.indices.empty() || (req.indices.size() % 3u) != 0u) {
+        if (outError) *outError = "Nonempty xyz vertices and triangle index triples are required";
+        return Status::InvalidArgument;
+    }
+    const size_t vc = req.verticesMm.size() / 3u;
+    const size_t tc = req.indices.size() / 3u;
+    if (vc > static_cast<size_t>(std::numeric_limits<u32>::max()) ||
+        tc > static_cast<size_t>(std::numeric_limits<u32>::max())) {
+        if (outError) *outError = "Mesh exceeds 32-bit element limits";
+        return Status::InvalidArgument;
+    }
+    if (!std::isfinite(req.positionScale) || !(req.positionScale > 0.0)) {
+        if (outError) *outError = "Invalid coordinate scale";
+        return Status::InvalidArgument;
+    }
+    for (f64 v : req.verticesMm) {
+        if (!std::isfinite(v) || !std::isfinite(static_cast<f32>(v)) ||
+            !std::isfinite(static_cast<f32>(v * req.positionScale))) {
+            if (outError) *outError = "Coordinates exceed Float32 range";
+            return Status::InvalidArgument;
+        }
+    }
+    const f64 maxVert = static_cast<f64>(vc);
+    for (f64 idx : req.indices) {
+        if (!std::isfinite(idx) || std::trunc(idx) != idx || idx < 0.0 || idx >= maxVert) {
+            if (outError) *outError = "Index is outside vertex array";
+            return Status::InvalidArgument;
+        }
+    }
+
+    out.vertexCount   = static_cast<u32>(vc);
+    out.triangleCount = static_cast<u32>(tc);
+    return Status::Ok;
+}
+
 } // namespace frame::editor::mesh_ops

@@ -499,15 +499,16 @@ def public_rows(scan, sources, registry):
                'ex.frame_wasm_author_ledger(', 'reservationPlan([[value, next]]'),
         'Admit distinct per-owner identity counts for editing, history, copy and HASH input. The hosts own '
         'membership storage, replay snapshots and publication.', 'U3', 'shared')
-    add('authorData.replace', 'portable authorData contract',
-        locate(sources, 'editor/author_contract.cpp', 'validateAuthorEnvelope(', 'remapStoredAuthorEnvelope(', 'planAuthorReplace(') +
-        locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::planAuthorReplace(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_validate_v1(', 'frame_wasm_author_transform_v1(',
-               'frame_wasm_author_plan_replace_v1(', 'editor::author::planAuthorReplace(') +
-        locate(sources, WEB, 'FrameAuthorData.replace(', 'globalThis.frameWasm.authorPlanReplace(', 'ex.frame_wasm_author_validate_v1(',
-               'ex.frame_wasm_author_transform_v1(', 'ex.frame_wasm_author_plan_replace_v1('),
-        'Share schema validation, reference remapping, semantic replacement and inverse capacity planning.',
-        'U9', 'shared')
+    for name in ('authorData.replace', 'authorData.get'):
+        add(name, 'portable authorData contract',
+            locate(sources, 'editor/author_contract.cpp', 'validateAuthorEnvelope(', 'remapStoredAuthorEnvelope(', 'planAuthorReplace(') +
+            locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::planAuthorReplace(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_validate_v1(', 'frame_wasm_author_transform_v1(',
+                   'frame_wasm_author_plan_replace_v1(', 'editor::author::planAuthorReplace(') +
+            locate(sources, WEB, 'FrameAuthorData.replace(', 'globalThis.frameWasm.authorPlanReplace(', 'ex.frame_wasm_author_validate_v1(',
+                   'ex.frame_wasm_author_transform_v1(', 'ex.frame_wasm_author_plan_replace_v1('),
+            'Share schema validation, reference remapping, semantic replacement and inverse capacity planning.',
+            'U9', 'shared')
     for name in ('scene.convert', 'scene.connect'):
         single = name == 'scene.convert'
         add(name, 'portable scoped author references',
@@ -967,14 +968,24 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_timeline_v1(') +
         locate(sources, WEB, 'FrameWasmCore.animTimeline(', 'ex.frame_wasm_anim_timeline_v1('),
         'Share timeline seek bounds, fromFrame staleness, Morph Edit 0..100 isolation and PhysicsClockAction rules.', 'U6', 'shared')
-    add('animation.key', 'portable keyframe planning, de Casteljau insert and PSR composition',
-        locate(sources, 'editor/animation_edit.cpp', 'Status planKeyEdit(', 'Status applyPsrToLocalMm(') +
-        locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::planKeyEdit(') +
-        locate(sources, 'scene/animation.cpp', 'editor::anim_edit::applyPsrToLocalMm(', 'editor::anim_edit::insertKeyDeCasteljau(') +
-        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_plan_key_v1(', 'frame_wasm_anim_apply_psr_v1(', 'frame_wasm_anim_batch_v1(') +
-        locate(sources, WEB, 'FrameWasmCore.animPlanKey(', 'FrameWasmCore.animApplyPsr(',
-               'ex.frame_wasm_anim_plan_key_v1,', 'ex.frame_wasm_anim_apply_psr_v1(', 'ex.frame_wasm_anim_batch_v1,'),
-        'Share keyframe validation, no-op Redo preservation, de Casteljau insertion, shear-preserving PSR and FAB1 binary codec.', 'U6', 'shared')
+    for op in ('animation.play', 'animation.pause', 'animation.loop'):
+        add(op, 'portable timeline transport state',
+            locate(sources, 'editor/animation_edit.cpp', 'void applyTimelineTransport(') +
+            locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::applyTimelineTransport(') +
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_timeline_v1(', 'applyTimelineTransport(') +
+            locate(sources, WEB, 'globalThis.frameWasm.animTimeline(2,', 'globalThis.frameWasm.animTimeline(3,',
+                   'globalThis.frameWasm.animTimeline(4,', 'ex.frame_wasm_anim_timeline_v1('),
+            'Apply Play, Pause and Loop state transitions and accumulator resets through one C++23 timeline clock kernel.',
+            'U6', 'shared')
+    for op in ('animation.key', 'animation.capture', 'animation.inspect'):
+        add(op, 'portable keyframe planning, de Casteljau insert and PSR composition',
+            locate(sources, 'editor/animation_edit.cpp', 'Status planKeyEdit(', 'Status applyPsrToLocalMm(') +
+            locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::planKeyEdit(') +
+            locate(sources, 'scene/animation.cpp', 'editor::anim_edit::applyPsrToLocalMm(', 'editor::anim_edit::insertKeyDeCasteljau(') +
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_plan_key_v1(', 'frame_wasm_anim_apply_psr_v1(', 'frame_wasm_anim_batch_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.animPlanKey(', 'FrameWasmCore.animApplyPsr(',
+                   'ex.frame_wasm_anim_plan_key_v1,', 'ex.frame_wasm_anim_apply_psr_v1(', 'ex.frame_wasm_anim_batch_v1,'),
+            'Share keyframe validation, no-op Redo preservation, de Casteljau insertion, shear-preserving PSR and FAB1 binary codec.', 'U6', 'shared')
     add('animation.tangent', 'portable spatial tangent editing',
         locate(sources, 'editor/animation_edit.cpp', 'Status editSpatialTangent(') +
         locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::editSpatialTangent(') +
@@ -1029,17 +1040,19 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_morph_api.cpp', 'frame_wasm_morph_skeleton_plan_v1(') +
         locate(sources, WEB, 'FrameWasmCore.morphSkeletonPlan(', 'ex.frame_wasm_morph_skeleton_plan_v1,'),
         'Generate deduplicated pose names, tent keyframes and expanded timeline total identically on both hosts.', 'U6', 'shared')
-    for op in ('physics.configure', 'physics.setMasses', 'physics.step'):
+    for op in ('physics.configure', 'physics.setMasses', 'physics.step', 'physics.inspect', 'physics.reset'):
         add(op, 'portable spline physics planning and topology',
             locate(sources, 'editor/physics_edit.cpp', 'Status planPhysicsConfigure(', 'Status planPhysicsSetMasses(',
-                   'bool buildPhysicsTopology(', 'Status planPhysicsStep(') +
+                   'bool buildPhysicsTopology(', 'Status planPhysicsStep(', 'PhysicsMassSummary summarizePhysicsCounts(') +
             locate(sources, 'editor/command_bus.cpp', 'physics_edit::planPhysicsConfigure(') +
-            locate(sources, 'editor/frame_ai_materials.cpp', 'physics_edit::planPhysicsSetMasses(', 'physics_edit::planPhysicsStep(') +
+            locate(sources, 'editor/frame_ai_materials.cpp', 'physics_edit::planPhysicsSetMasses(', 'physics_edit::planPhysicsStep(',
+                   'physics_edit::summarizePhysicsCounts(') +
             locate(sources, 'scene/morph_physics.cpp', 'editor::physics_edit::buildPhysicsTopology(') +
             locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_physics_plan_v1(', 'frame_wasm_physics_topology_v1(') +
             locate(sources, WEB, 'FrameWasmCore.physicsPlan(', 'globalThis.frameWasm.physicsTopology(',
+                   "globalThis.frameWasm.physicsPlan('counts',",
                    'ex.frame_wasm_physics_plan_v1,', 'ex.frame_wasm_physics_topology_v1('),
-            'Validate physics config/masses/steps with NoOp detection and build identical stretch/2-ring bend/CSR/starPair topology.', 'U6', 'shared')
+            'Validate physics config/masses/steps with NoOp detection, compute identical dynamic/pinned counts and build identical stretch/2-ring bend/CSR/starPair topology.', 'U6', 'shared')
     add('spline.lineCut', 'portable projected spline cut',
         locate(sources, cut, 'bool execute(', 'Proj4 projectPoint(', 'cubicBernsteinRoots(vals)',
                'spline_authoring::splitSegment(result, current,', 'connectSplineCellPaths(result, firstBridge)') +
@@ -1124,6 +1137,43 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_mesh_edit_plan_v1(', 'validateMeshReplace(') +
         locate(sources, WEB, 'FrameWasmCore.meshValidateReplace({', 'ex.frame_wasm_mesh_edit_plan_v1,'),
         'Enforce Morph lock, masked sourceFaces requirement, authored UV guard and index/vertex bounds before mesh replacement.', 'U4', 'shared')
+    add('mesh.create', 'portable mesh creation validation',
+        locate(sources, 'editor/mesh_ops_edit.cpp', 'Status validateMeshCreate(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'mesh_ops::validateMeshCreate(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_mesh_edit_plan_v1(', 'validateMeshCreate(') +
+        locate(sources, WEB, 'FrameWasmCore.meshValidateCreate({', 'ex.frame_wasm_mesh_edit_plan_v1,'),
+        'Validate mesh.create storage, creaseAngle, Float32 coordinate finiteness and vertex index bounds from one C++23 core.', 'U4', 'shared')
+    add('diagnostics.mesh', 'portable mesh geometry diagnostics and Kahan signed volume',
+        locate(sources, 'editor/render_diagnostics.cpp', 'evaluateMeshDiagnostics(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'diag::evaluateMeshDiagnostics(') +
+        locate(sources, 'native/wasm/wasm_u8_view_diag_api.cpp', 'frame_wasm_diagnostics_view_v1(', 'evaluateMeshDiagnostics(') +
+        locate(sources, WEB, "FrameWasmCore.diagnosticsView('DMSH',", 'ex.frame_wasm_diagnostics_view_v1('),
+        'Compute exact Kahan compensated signed volume, finiteness, index bounds and synchronous SHA-256 mesh/cell digests identically on both hosts.', 'U4', 'shared')
+    add('belt.route', 'portable belt pitch-line routing',
+        locate(sources, 'geometry/belt_routing.cpp', 'BeltRouteResult solveBeltRoute(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'belt_routing::solveBeltRoute(') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_belt_route(') +
+        locate(sources, WEB, 'FrameWasmCore.beltRoute({', 'ex.frame_wasm_belt_route('),
+        'Solve 3D pulley wraps, tangent transitions, belt pitch length and spline/surface cages in one C++23 kernel.', 'U4', 'shared')
+    add('mesh.inspect', 'portable mesh topology inspection',
+        locate(sources, 'geometry/mesh_edit.cpp', 'LogicalMeshTopology LogicalMeshTopology::build(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', '{"mesh.inspect",') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_mesh_topology_v1(') +
+        locate(sources, WEB, 'frameWasm.meshTopology(', 'ex.frame_wasm_mesh_topology_v1('),
+        'Compute logical vertices, crease-split topology, manifold edges and boundaries from one C++23 kernel.', 'U4', 'shared')
+    add('mesh.toSplinePatch', 'portable polygon-to-spline-patch surface recognition',
+        locate(sources, 'geometry/surface_recognition.cpp', 'bool recognizeMesh(') +
+        locate(sources, 'geometry/spline_edit.cpp', 'frame::surface_recognition::recognizeMesh(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'spline_edit::convertMeshToSplinePatch(') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_surface_recognize(') +
+        locate(sources, WEB, 'ex.frame_wasm_surface_recognize(', 'wasm().surfaceRecognize('),
+        'Recognize analytic and B-spline patch faces from polygon meshes in one C++23 surface recognition engine.', 'U4', 'shared')
+    add('diagnostics.softSelection', 'portable geodesic soft selection weights',
+        locate(sources, 'geometry/mesh_edit.cpp', 'computeSoftSelectionWeights(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'mesh_edit::computeSoftSelectionWeights(') +
+        locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_soft_selection_weights(') +
+        locate(sources, WEB, 'ex.frame_wasm_soft_selection_weights('),
+        'Compute geodesic Dijkstra soft-selection falloff weights from one C++23 kernel across Desktop and PWA.', 'U4', 'shared')
     add('Spline handle drag', 'portable tangent transport',
         locate(sources, spline, 'TangentCarry::TangentCarry(', 'Vec3d TangentCarry::apply(') +
         locate(sources, edit, 'const spline_authoring::TangentCarry carry(') +
@@ -1144,15 +1194,16 @@ def public_rows(scan, sources, registry):
                'ex.frame_wasm_spline_boundaries('),
         'Resolve vertex rims and check oriented outer boundaries and holes on SPL1 import and export, '
         'WASM topology edits and native cage replacement.', 'U4', 'shared')
-    add('Spline surfaces', 'portable spline cage resolution',
-        locate(sources, 'geometry/cage_resolver.cpp', 'bool resolveCage(', 'bool searchShell(',
-               'if (!translatedRingCandidate(cage.sequences.size()))', 'if (!resolveCage(cage, {}, res, nullptr))') +
-        locate(sources, 'geometry/spline_patch.cpp', 'return cage_resolver::resolveCageCells(cage)') +
-        locate(sources, wire, 'frame_wasm_cage_resolve(', 'frame_wasm_cage_ring_candidate(',
-               'frame::cage_resolver::resolveCage(cage, opts, res, &err)') +
-        locate(sources, WEB, 'requireSplineWasm().resolveCage(data,previous)',
-               'ex.frame_wasm_cage_ring_candidate(', 'ex.frame_wasm_cage_resolve('),
-        'Find spatial and planar cells, including nested holes and subdivided straight sides.', 'U4', 'shared')
+    for op in ('Spline surfaces', 'spline.inspect', 'spline.replace', 'spline.rebuild'):
+        add(op, 'portable spline cage resolution',
+            locate(sources, 'geometry/cage_resolver.cpp', 'bool resolveCage(', 'bool searchShell(',
+                   'if (!translatedRingCandidate(cage.sequences.size()))', 'if (!resolveCage(cage, {}, res, nullptr))') +
+            locate(sources, 'geometry/spline_patch.cpp', 'return cage_resolver::resolveCageCells(cage)') +
+            locate(sources, wire, 'frame_wasm_cage_resolve(', 'frame_wasm_cage_ring_candidate(',
+                   'frame::cage_resolver::resolveCage(cage, opts, res, &err)') +
+            locate(sources, WEB, 'requireSplineWasm().resolveCage(data,previous)',
+                   'ex.frame_wasm_cage_ring_candidate(', 'ex.frame_wasm_cage_resolve('),
+            'Find spatial and planar cells, including nested holes and subdivided straight sides.', 'U4', 'shared')
     add('Spline surfaces', 'portable spline quad classification',
         locate(sources, 'geometry/surface_builder.cpp', 'bool classifyQuad(', 'if (classifyQuad(out, fill.planar))') +
         locate(sources, 'geometry/spline_generators.cpp', 'surface_builder::classifyQuad(quad, planar, len3)') +
@@ -1554,15 +1605,16 @@ def public_rows(scan, sources, registry):
         locate(sources, adapter, 'frame_wasm_pick_chord_v1(', 'frame::pickProjectedChord(') +
         locate(sources, WEB, 'function splineNavigationPoint(', 'FrameWasmCore.pickChord(', 'ex.frame_wasm_pick_chord_v1('),
         'Test the projected aperture and keep the nearest chord by camera depth.', 'U3', 'shared')
-    add('Cursor zoom', 'portable navigation surface priority',
-        locate(sources, math, 'NavigationHit navigationWinner(') +
-        locate(sources, camera, 'Vec3d ViewportCamera::resolveSceneAnchor(', 'navigationWinner(') +
-        locate(sources, APP, 'cam.resolveSceneAnchor(', 'dCam.resolveSceneAnchor(') +
-        locate(sources, 'editor/frame_ai_views.cpp', 'SplinePick::Navigation') +
-        locate(sources, 'editor/frame_ai_values.cpp', 'cam.resolveSceneAnchor(') +
-        locate(sources, adapter, 'frame_wasm_navigation_winner_v1(', 'frame::navigationWinner(') +
-        locate(sources, WEB, 'FrameWasmCore.navigationWinner(', 'ex.frame_wasm_navigation_winner_v1('),
-        'Resolve occlusion and ties between available mesh, curve and plugin hits.', 'U3', 'shared')
+    for op in ('Cursor zoom', 'view.pick'):
+        add(op, 'portable navigation surface priority',
+            locate(sources, math, 'NavigationHit navigationWinner(') +
+            locate(sources, camera, 'Vec3d ViewportCamera::resolveSceneAnchor(', 'navigationWinner(') +
+            locate(sources, APP, 'cam.resolveSceneAnchor(', 'dCam.resolveSceneAnchor(') +
+            locate(sources, 'editor/frame_ai_views.cpp', 'SplinePick::Navigation') +
+            locate(sources, 'editor/frame_ai_values.cpp', 'cam.resolveSceneAnchor(') +
+            locate(sources, adapter, 'frame_wasm_navigation_winner_v1(', 'frame::navigationWinner(') +
+            locate(sources, WEB, 'FrameWasmCore.navigationWinner(', 'ex.frame_wasm_navigation_winner_v1('),
+            'Resolve occlusion and ties between available mesh, curve and plugin hits.', 'U3', 'shared')
     add('Cursor zoom', 'host input, depth sampling and publication',
         locate(sources, APP, 'activeCam.zoomAtCursor(', 'dCam.zoomAtCursor(') +
         locate(sources, WEB, 'async function processWheel(', 'async function wheelSurfacePoint(',

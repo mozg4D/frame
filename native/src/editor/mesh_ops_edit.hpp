@@ -131,4 +131,30 @@ void remapFaceBitsetMask(std::span<const u32> oldWords,
                          std::span<const i32> sourceFaces,
                          std::span<u32> outWords) noexcept;
 
+enum class MeshStorageKind : u8 {
+    Auto    = 0,
+    Buffer  = 1,
+    Texture = 2,
+};
+
+struct MeshCreateRequest {
+    std::string_view     storage;
+    bool                 hasCreaseAngle = false;
+    f64                  creaseAngleDeg = 44.0;
+    std::span<const f64> verticesMm;
+    std::span<const f64> indices;
+    f64                  positionScale  = 1.0; // 1.0 for mm (PWA), 0.001 for m (Desktop CanonicalMesh)
+};
+
+struct MeshCreatePlan {
+    u32             vertexCount    = 0u;
+    u32             triangleCount  = 0u;
+    MeshStorageKind storage        = MeshStorageKind::Buffer;
+    f64             creaseAngleDeg = 44.0;
+};
+
+Status validateMeshCreate(const MeshCreateRequest& req,
+                          MeshCreatePlan& out,
+                          std::string* outError = nullptr) noexcept;
+
 } // namespace frame::editor::mesh_ops

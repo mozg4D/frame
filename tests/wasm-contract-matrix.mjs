@@ -3435,6 +3435,72 @@ export async function wasmContractMatrix() {
     return { u10Exports: u10Exports.length, noteCount: meta.notes.length };
   });
 
+  await check('U11 portable mesh.create, diagnostics.mesh DMSH, timeline transport and physics counts ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    // 1. meshValidateCreate (reuses frame_wasm_mesh_edit_plan_v1 subOp=3)
+    const okCreate = core.meshValidateCreate({
+      vertices: [0, 0, 0, 10, 0, 0, 0, 10, 0],
+      indices: [0, 1, 2],
+      storage: 'texture',
+      creaseAngle: 30,
+      positionScale: 1
+    });
+    assert.equal(okCreate.status, 0);
+    assert.equal(okCreate.storage, 'texture');
+    assert.equal(okCreate.vertexCount, 3);
+    assert.equal(okCreate.triangleCount, 1);
+    assert.equal(okCreate.creaseAngle, 30);
+    assert.equal(core.meshValidateCreate({ vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 9] }).status, 2);
+    assert.equal(core.meshValidateCreate({ vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 2], storage: 'bogus' }).status, 2);
+    assert.equal(core.meshValidateCreate({ vertices: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 2], creaseAngle: 200 }).status, 2);
+
+    // 2. diagnosticsView('DMSH') (reuses frame_wasm_diagnostics_view_v1)
+    const cubeVerts = new Float32Array([
+      0, 0, 0, 10, 0, 0, 10, 10, 0, 0, 10, 0,
+      0, 0, 10, 10, 0, 10, 10, 10, 10, 0, 10, 10
+    ]);
+    const cubeIdx = new Uint32Array([
+      0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+      0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6,
+      0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5
+    ]);
+    const dm = core.diagnosticsView('DMSH', { positions: cubeVerts, indices: cubeIdx, cells: [{ id: 3, start: 0, count: 4 }] });
+    assert.equal(dm.status, 0);
+    assert.equal(dm.finite, true);
+    assert.equal(dm.indicesValid, true);
+    assert.ok(Math.abs(dm.signedVolume - 1000.0) < 1e-9);
+    assert.equal(dm.positionsSHA256.length, 64);
+    assert.equal(dm.indicesSHA256.length, 64);
+    assert.equal(dm.cells.length, 1);
+    assert.equal(dm.cells[0].id, 3);
+    assert.equal(dm.cells[0].vertices, 4);
+    assert.equal(dm.cells[0].positionsSHA256.length, 64);
+    const dmBad = core.diagnosticsView('DMSH', { positions: cubeVerts, indices: cubeIdx, cells: [{ id: 0, start: 6, count: 5 }] });
+    assert.notEqual(dmBad.status, 0);
+
+    // 3. animTimeline transport ops (2=Play, 3=Pause, 4=SetLoop)
+    const st12 = new Float64Array([60, 0, 120, 0, 0.5, 0, 0, 0, 0, 0, 0, 0]);
+    assert.equal(core.animTimeline(2, st12, 0, 0, 0).status, 0);
+    assert.equal((st12[5] & 1), 1);
+    assert.equal(st12[4], 0);
+    assert.equal(core.animTimeline(4, st12, 0, 0, 1).status, 0);
+    assert.equal((st12[5] & 2), 2);
+    assert.equal(core.animTimeline(3, st12, 0, 0, 0).status, 0);
+    assert.equal((st12[5] & 1), 0);
+    assert.equal((st12[5] & 2), 2);
+
+    // 4. physicsPlan('counts') (reuses frame_wasm_physics_plan_v1 op=4)
+    const pc = core.physicsPlan('counts', {
+      config: { version: 1, enabled: true, defaultMass: 0, gravity: [0, -9810, 0], damping: 0.04, stiffness: 0.9, bendStiffness: 0.25, followStiffness: 0, substeps: 4, groundY: null, colliders: [], masses: { v1: 1.5, v2: 0.25 } },
+      cageVertIds: ['v0', 'v1', 'v2', 'v3']
+    });
+    assert.equal(pc.status, 0);
+    assert.equal(pc.vertexCount, 4);
+    assert.equal(pc.dynamicVertices, 2);
+    assert.equal(pc.pinnedVertices, 2);
+    return { signedVolume: dm.signedVolume, dynamicVertices: pc.dynamicVertices };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

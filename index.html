@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-EJskwuVzsrk6TstSAglXLv77LG6fjwZZhkIn3V3u7z8=">
-<meta name="frame-version" content="2026 30 dec 11:30">
+<meta name="frame-wasm" content="sha256-xtRjRai7gTnNObUAn+uVy7uhkOgpQvTT7Wo7+ZZQDhY=">
+<meta name="frame-version" content="2026 30 dec 12:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -22161,13 +22161,22 @@ function stop() {
   clearTimeout(timelineTimer);
   timelineTimer = 0;
   playing = 0;
+  if (globalThis.frameWasm?.isReady?.()) {
+    const st12 = new Float64Array([FRAME_FPS, 0, timelineTotal, timelineFrame, 0, (wasPlaying ? 1 : 0) | (timelineLoop ? 2 : 0) | (frameCurves.morphPose ? 4 : 0), 0, 0, 0, 0, 0, 0]);
+    globalThis.frameWasm.animTimeline(3, st12, 0, 0, 0);
+  }
   $('tlPlay').innerHTML = icons.ICO_TL_PLAY;
   $('tlPlay').setAttribute('aria-pressed', 'false');
   $('tlSpeed').textContent = 'frame';
   if (wasPlaying) window.frameEngine?.draw(false);
 }
 function playTimeline(){
-  if(playing)return;const epoch=playing=++timelineEpoch;$('tlPlay').innerHTML=icons.ICO_TL_PAUSE;$('tlPlay').setAttribute('aria-pressed','true');
+  if(playing)return;
+  if(globalThis.frameWasm?.isReady?.()){
+    const st12=new Float64Array([FRAME_FPS,0,timelineTotal,timelineFrame,0,(timelineLoop?2:0)|(frameCurves.morphPose?4:0),0,0,0,0,0,0]);
+    globalThis.frameWasm.animTimeline(2,st12,0,0,0);
+  }
+  const epoch=playing=++timelineEpoch;$('tlPlay').innerHTML=icons.ICO_TL_PAUSE;$('tlPlay').setAttribute('aria-pressed','true');
   const tick=async()=>{
     const started=performance.now();
     try{
@@ -22184,7 +22193,15 @@ function playTimeline(){
   timelineTimer=setTimeout(tick,0);
 }
 $('tlPlay').onclick=()=>playing?stop():playTimeline();
-function setTimelineLoop(on){timelineLoop=!!on;$('tlLoop').setAttribute('aria-pressed',String(timelineLoop));$('tlLoop').classList.toggle('on',timelineLoop);return timelineStatus();}
+function setTimelineLoop(on){
+  let next=!!on;
+  if(globalThis.frameWasm?.isReady?.()){
+    const st12=new Float64Array([FRAME_FPS,0,timelineTotal,timelineFrame,0,(playing?1:0)|(timelineLoop?2:0)|(frameCurves.morphPose?4:0),0,0,0,0,0,0]);
+    globalThis.frameWasm.animTimeline(4,st12,0,0,next?1:0);
+    next=Boolean(st12[5]&2);
+  }
+  timelineLoop=next;$('tlLoop').setAttribute('aria-pressed',String(timelineLoop));$('tlLoop').classList.toggle('on',timelineLoop);return timelineStatus();
+}
 $('tlLoop').onclick=()=>setTimelineLoop(!timelineLoop);
 
 $('tlPrevKey').onclick=()=>frameJumpKey(-1);$('tlNextKey').onclick=()=>frameJumpKey(1);
@@ -27213,11 +27230,15 @@ window.FrameSplinePhysics=(()=>{
   }
   function inspect(n){
     const info=cageOf(n),st=n.physics?ensureState(n):null;
-    const counts=st?syncMasses(n,st):{dynamic:0,pinned:info?Object.keys(info.data.vertices).length:0};
+    const vertIds=info?Object.keys(info.data.vertices):[];
+    if(st)syncMasses(n,st);
+    const counts=globalThis.frameWasm?.isReady?.()
+      ? globalThis.frameWasm.physicsPlan('counts',{config:n.physics||null,cageVertIds:vertIds})
+      : {vertexCount:vertIds.length,dynamicVertices:0,pinnedVertices:vertIds.length};
     return {
       id:n.nativeHash,enabled:!!n.physics?.enabled,config:n.physics?structuredClone(n.physics):null,
-      vertexCount:info?Object.keys(info.data.vertices).length:0,
-      dynamicVertices:counts.dynamic,pinnedVertices:counts.pinned,
+      vertexCount:counts.vertexCount,
+      dynamicVertices:counts.dynamicVertices,pinnedVertices:counts.pinnedVertices,
       step:st?.simStep||0,kineticEnergy:st?.lastKinetic||0,maxDisplacement:st?.lastMaxDisp||0
     };
   }
@@ -44627,6 +44648,23 @@ const {FrameWasmCore,measureClearance}=(()=>{
       }
       return out;
     },
+    meshValidateCreate(opts={}){
+      requireReady();stats.polyOps++;
+      const verts=opts.vertices||[],inds=opts.indices||[];
+      const hasCrease=opts.creaseAngle!==undefined&&opts.creaseAngle!==null;
+      const w=Writer(48+(verts.length+inds.length)*8);
+      w.tag('MEP1');w.u8(3);w.u8(hasCrease?1:0);w.u8(0);w.u8(0);
+      w.str(opts.storage!==undefined&&opts.storage!==null?String(opts.storage):'');
+      w.f64(hasCrease?(typeof opts.creaseAngle==='number'?opts.creaseAngle:NaN):44);
+      w.f64(typeof opts.positionScale==='number'?opts.positionScale:1);
+      w.u32(verts.length>>>0);w.u32(inds.length>>>0);
+      for(let i=0;i<verts.length;i++)w.f64(typeof verts[i]==='number'?verts[i]:NaN);
+      for(let i=0;i<inds.length;i++)w.f64(typeof inds[i]==='number'?inds[i]:NaN);
+      const r=Reader(callBytes(ex.frame_wasm_mesh_edit_plan_v1,w.finish()));
+      r.expectTag('MEPO');
+      const status=r.u32(),storage=r.u32(),vertexCount=r.u32(),triangleCount=r.u32(),creaseAngle=r.f64(),error=r.str();
+      return {status,storage:['auto','buffer','texture'][storage]||'buffer',vertexCount,triangleCount,creaseAngle,error};
+    },
     clearancePlan(opts={}){
       requireReady();stats.ioOps++;
       const modeMap={all:1,projection:2,closest:3,swept:4};
@@ -44871,7 +44909,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     },
     physicsPlan(op,opts={}){
       requireReady();stats.physicsOps++;
-      const opCode={configure:0,setMasses:1,step:2,validate:3}[op]??0;
+      const opCode={configure:0,setMasses:1,step:2,validate:3,counts:4}[op]??0;
       const wCol=c=>{
         const kind=c?.type==='capsule'?1:c?.type==='sphere'?0:99;
         const v3ok=v=>Array.isArray(v)&&v.length===3&&v.every(x=>typeof x==='number');
@@ -44957,6 +44995,15 @@ const {FrameWasmCore,measureClearance}=(()=>{
         const r=Reader(callBytes(ex.frame_wasm_physics_plan_v1,w.finish()));
         r.expectTag('PHPX');
         return {status:r.u32(),steps:r.u64(),dt:r.f64(),error:r.str()};
+      }
+      if(opCode===4){
+        const hasCfg=!!opts.config;
+        w.u32(hasCfg?1:0);
+        if(hasCfg)wCfg(opts.config);
+        w.strList(opts.cageVertIds||[]);
+        const r=Reader(callBytes(ex.frame_wasm_physics_plan_v1,w.finish()));
+        r.expectTag('PHPX');
+        return {status:r.u32(),vertexCount:r.u32(),dynamicVertices:r.u32(),pinnedVertices:r.u32()};
       }
       w.u32(0);wCfg(opts.config||{});
       const r=Reader(callBytes(ex.frame_wasm_physics_plan_v1,w.finish()));
@@ -45399,6 +45446,25 @@ const {FrameWasmCore,measureClearance}=(()=>{
           views[i]={index:idx,slot:sl,kind:kd,single:(fl&1)!==0,ready:(fl&2)!==0,closing:(fl&4)!==0,detached:(fl&8)!==0};
         }
         return {status,primary,slot,views,error:r.str()};
+      }
+      if(kind==='DMSH'){
+        const pos=opts.positions||new Float32Array(0),idx=opts.indices||new Uint32Array(0),cells=opts.cells||[];
+        const hasVol=Array.isArray(opts.volumeOrigin)&&opts.volumeOrigin.length===3;
+        const vo=hasVol?opts.volumeOrigin:[0,0,0],lo=Array.isArray(opts.localOrigin)&&opts.localOrigin.length===3?opts.localOrigin:[0,0,0];
+        const w=Writer(68+pos.byteLength+idx.byteLength+cells.length*12);
+        w.tag('DMSH');w.u8(hasVol?1:0);w.u8(0);w.u8(0);w.u8(0);
+        w.u32(pos.length>>>0);w.u32(idx.length>>>0);w.u32(cells.length>>>0);
+        w.f64(+vo[0]);w.f64(+vo[1]);w.f64(+vo[2]);
+        w.f64(+lo[0]);w.f64(+lo[1]);w.f64(+lo[2]);
+        w.raw(new Uint8Array(pos.buffer,pos.byteOffset,pos.byteLength));
+        w.raw(new Uint8Array(idx.buffer,idx.byteOffset,idx.byteLength));
+        for(const c of cells){w.u32(c.id>>>0);w.u32(c.start>>>0);w.u32(c.count>>>0);}
+        const r=Reader(callBytes((p,n)=>ex.frame_wasm_diagnostics_view_v1(p,n),w.finish()));
+        r.expectTag('DMSO');
+        const status=r.u32(),fl=r.u8();r.u8();r.u8();r.u8();
+        const signedVolume=r.f64(),positionsSHA256=r.str(),indicesSHA256=r.str(),cc=r.u32(),outCells=new Array(cc);
+        for(let i=0;i<cc;i++)outCells[i]={id:r.u32(),vertices:r.u32(),positionsSHA256:r.str()};
+        return {status,finite:(fl&1)!==0,indicesValid:(fl&2)!==0,signedVolume,positionsSHA256,indicesSHA256,cells:outCells,error:r.str()};
       }
       throw Error('Unsupported diagnosticsView kind');
     },
@@ -83714,37 +83780,29 @@ return splinePipelinePromise;
           const vCount = m.vertexCount, iCount = m.count, posBuf = m.positions, idxBuf = m.indices,
             result = { ...describe(n).mesh, bounds: { min: m.boundsMin, max: m.boundsMax } };
           if (a.geometry || a.cells?.length) {
+            if (a.cells && (!m.splineGenerated || !m.splineCells || a.cells.some(i => !m.splineCells[i])))
+              fail('INVALID_ARGUMENT', 'Cells require valid general spline surface cell IDs');
             const positions = await nativeReadGPU(renderer, posBuf, vCount * 3),
               indices = await nativeReadGPU(renderer, idxBuf, iCount),
               p = new Float32Array(positions.buffer, positions.byteOffset, vCount * 3),
-              ix = new Uint32Array(indices.buffer, indices.byteOffset, iCount);
-            result.finite = p.every(Number.isFinite);
-            result.indicesValid = ix.every(i => i < vCount);
-            if (result.finite && result.indicesValid) {
-              let volume = 0, correction = 0;
-              const origin = a.volumeOrigin ? (m.localOrigin ? [a.volumeOrigin[0] - m.localOrigin[0], a.volumeOrigin[1] - m.localOrigin[1], a.volumeOrigin[2] - m.localOrigin[2]] : a.volumeOrigin) : [p[0], p[1], p[2]];
-              for (let i = 0; i < ix.length; i += 3) {
-                const a = ix[i] * 3, b = ix[i + 1] * 3, c = ix[i + 2] * 3, ax = p[a] - origin[0],
-                  ay = p[a + 1] - origin[1], az = p[a + 2] - origin[2], bx = p[b] - origin[0],
-                  by = p[b + 1] - origin[1], bz = p[b + 2] - origin[2], cx = p[c] - origin[0],
-                  cy = p[c + 1] - origin[1], cz = p[c + 2] - origin[2],
-                  v = (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6 - correction,
-                  next = volume + v;
-                correction = (next - volume) - v;
-                volume = next;
-              }
-              result.signedVolume = volume;
-            }
-            result.positionsSHA256 = await sha256Hex(positions);
-            result.indicesSHA256 = await sha256Hex(indices);
-            if (a.cells) {
-              if (!m.splineGenerated || !m.splineCells || a.cells.some(i => !m.splineCells[i]))
-                fail('INVALID_ARGUMENT', 'Cells require valid general spline surface cell IDs');
-              result.cells = await Promise.all(a.cells.map(async id => {
-                    const [start, count] = m.splineCells[id];
-                    return { id, vertices: count, positionsSHA256: await sha256Hex(positions.subarray(start * 12, (start + count) * 12)) };
-                  }));
-            }
+              ix = new Uint32Array(indices.buffer, indices.byteOffset, iCount),
+              cellSpecs = a.cells ? a.cells.map(id => {
+                const [start, count] = m.splineCells[id];
+                return { id, start, count };
+              }) : [];
+            const rep = FrameWasmCore.diagnosticsView('DMSH', {
+              positions: p, indices: ix,
+              volumeOrigin: a.volumeOrigin || null,
+              localOrigin: m.localOrigin || null,
+              cells: cellSpecs
+            });
+            if (rep.status !== 0) fail('INVALID_ARGUMENT', rep.error || 'Invalid mesh geometry');
+            result.finite = rep.finite;
+            result.indicesValid = rep.indicesValid;
+            if (rep.finite && rep.indicesValid) result.signedVolume = rep.signedVolume;
+            result.positionsSHA256 = rep.positionsSHA256;
+            result.indicesSHA256 = rep.indicesSHA256;
+            if (a.cells) result.cells = rep.cells;
           }
           return result;
         }));
@@ -83776,23 +83834,24 @@ return splinePipelinePromise;
                 logicalVertexMismatches:rep.logicalVertexMismatches,samples:rep.samples};
       }));
       register('mesh.create', async a => {
-        if (!a.vertices.length || a.vertices.length % 3 || !a.indices.length || a.indices.length % 3)
-          fail('INVALID_ARGUMENT', 'Nonempty xyz vertices and triangle index triples are required');
-        const vertexCount = a.vertices.length / 3;
-        if (a.indices.some(i => i >= vertexCount))
-          fail('INVALID_ARGUMENT', 'Index is outside vertex array');
+        const plan = FrameWasmCore.meshValidateCreate({
+          vertices: a.vertices,
+          indices: a.indices,
+          storage: a.storage,
+          creaseAngle: a.creaseAngle,
+          positionScale: 1
+        });
+        if (plan.status !== 0) fail('INVALID_ARGUMENT', plan.error || 'Invalid mesh.create arguments');
         const gpu = renderer,
           raw = {
           vertices: Float32Array.from(a.vertices),
           indices: Uint32Array.from(a.indices),
-          vertexCount,
-          triangleCount: a.indices.length / 3,
+          vertexCount: plan.vertexCount,
+          triangleCount: plan.triangleCount,
           nativeExact: true,
-          creaseAngle: a.creaseAngle ?? frameDefaultCreaseAngle
+          creaseAngle: plan.creaseAngle
         };
-        if (!raw.vertices.every(Number.isFinite))
-          fail('INVALID_ARGUMENT', 'Coordinates exceed Float32 range');
-        const mesh = a.storage === 'texture' ?
+        const mesh = plan.storage === 'texture' ?
           await uploadPagedAndCompute(gpu, raw) : await uploadAndCompute(gpu, raw);
         let n;
         try {

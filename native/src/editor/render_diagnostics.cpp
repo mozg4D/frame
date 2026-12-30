@@ -1,5 +1,6 @@
 #include "editor/render_diagnostics.hpp"
 
+#include "editor/material_edit.hpp"
 #include "render/sample_count.hpp"
 
 #include <algorithm>
@@ -434,6 +435,81 @@ PixelProbeSummary summarizePixelProbe(std::span<const std::array<f64, 4>> rgba,
         out.meanLuma = luma / static_cast<f64>(rgba.size()) / (linear ? 1.0 : 255.0);
     }
     return out;
+}
+
+view::ViewStatus evaluateMeshDiagnostics(std::span<const f32> positionsMm,
+                                         std::span<const u32> indices,
+                                         bool hasVolumeOrigin,
+                                         Vec3d volumeOriginMm,
+                                         Vec3d localOriginMm,
+                                         std::span<const MeshDiagCellRange> cellRanges,
+                                         MeshDiagReport& outReport,
+                                         std::string& outError) {
+    outReport = MeshDiagReport{};
+    outError.clear();
+    if ((positionsMm.size() % 3u) != 0u) {
+        outError = "positionsMm length must be a multiple of 3";
+        return view::ViewStatus::InvalidArgument;
+    }
+    const size_t vCount = positionsMm.size() / 3u;
+    bool finite = true;
+    for (f32 v : positionsMm) {
+        if (!std::isfinite(v)) { finite = false; break; }
+    }
+    bool indicesValid = (indices.size() % 3u) == 0u;
+    if (indicesValid) {
+        for (u32 idx : indices) {
+            if (idx >= vCount) { indicesValid = false; break; }
+        }
+    }
+    outReport.finite       = finite;
+    outReport.indicesValid = indicesValid;
+
+    // Exact Kahan compensated signed volume in mm^3 matching PWA diagnostics.mesh
+    f64 volume = 0.0;
+    f64 correction = 0.0;
+    if (finite && indicesValid && vCount > 0u && indices.size() >= 3u) {
+        const Vec3d orig = hasVolumeOrigin
+            ? (volumeOriginMm - localOriginMm)
+            : Vec3d{static_cast<f64>(positionsMm[0]), static_cast<f64>(positionsMm[1]), static_cast<f64>(positionsMm[2])};
+        for (size_t i = 0u; i + 2u < indices.size(); i += 3u) {
+            const size_t ia = static_cast<size_t>(indices[i + 0u]) * 3u;
+            const size_t ib = static_cast<size_t>(indices[i + 1u]) * 3u;
+            const size_t ic = static_cast<size_t>(indices[i + 2u]) * 3u;
+            const f64 ax = static_cast<f64>(positionsMm[ia + 0u]) - orig.x;
+            const f64 ay = static_cast<f64>(positionsMm[ia + 1u]) - orig.y;
+            const f64 az = static_cast<f64>(positionsMm[ia + 2u]) - orig.z;
+            const f64 bx = static_cast<f64>(positionsMm[ib + 0u]) - orig.x;
+            const f64 by = static_cast<f64>(positionsMm[ib + 1u]) - orig.y;
+            const f64 bz = static_cast<f64>(positionsMm[ib + 2u]) - orig.z;
+            const f64 cx = static_cast<f64>(positionsMm[ic + 0u]) - orig.x;
+            const f64 cy = static_cast<f64>(positionsMm[ic + 1u]) - orig.y;
+            const f64 cz = static_cast<f64>(positionsMm[ic + 2u]) - orig.z;
+            const f64 term = (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.0 - correction;
+            const f64 next = volume + term;
+            correction = (next - volume) - term;
+            volume = next;
+        }
+    }
+    outReport.signedVolume = volume;
+    outReport.positionsSHA256 = material::sha256Hex(
+        reinterpret_cast<const u8*>(positionsMm.data()), positionsMm.size() * sizeof(f32));
+    outReport.indicesSHA256 = material::sha256Hex(
+        reinterpret_cast<const u8*>(indices.data()), indices.size() * sizeof(u32));
+
+    if (!cellRanges.empty()) {
+        outReport.cells.reserve(cellRanges.size());
+        for (const auto& cr : cellRanges) {
+            if (cr.startVertex > vCount || cr.vertexCount > vCount - cr.startVertex) {
+                outError = "Cells require valid general spline surface cell IDs";
+                return view::ViewStatus::InvalidArgument;
+            }
+            const u8* base = reinterpret_cast<const u8*>(positionsMm.data() + static_cast<size_t>(cr.startVertex) * 3u);
+            const size_t nBytes = static_cast<size_t>(cr.vertexCount) * 12u;
+            outReport.cells.push_back({cr.id, cr.vertexCount, material::sha256Hex(base, nBytes)});
+        }
+    }
+    return view::ViewStatus::Ok;
 }
 
 } // namespace frame::editor::diag

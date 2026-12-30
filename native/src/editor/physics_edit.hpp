@@ -139,4 +139,13 @@ Status planPhysicsStep(u64 currentSimStep,
                        PhysicsStepPlan& out,
                        std::string* outError = nullptr) noexcept;
 
+struct PhysicsMassSummary {
+    u32 vertexCount     = 0u;
+    u32 dynamicVertices = 0u;
+    u32 pinnedVertices  = 0u;
+};
+
+PhysicsMassSummary summarizePhysicsCounts(const std::optional<PhysicsConfigMm>& cfg,
+                                          std::span<const std::string_view> cageVertIds) noexcept;
+
 } // namespace frame::editor::physics_edit

@@ -357,4 +357,24 @@ Status planPhysicsStep(u64 currentSimStep,
     return Status::Ok;
 }
 
+PhysicsMassSummary summarizePhysicsCounts(const std::optional<PhysicsConfigMm>& cfg,
+                                          std::span<const std::string_view> cageVertIds) noexcept {
+    PhysicsMassSummary out{};
+    out.vertexCount = static_cast<u32>(cageVertIds.size());
+    if (!cfg.has_value()) {
+        out.pinnedVertices = out.vertexCount;
+        return out;
+    }
+    std::unordered_map<std::string_view, f64> overrides;
+    overrides.reserve(cfg->masses.size() * 2u + 1u);
+    for (const auto& [k, v] : cfg->masses) overrides[k] = v;
+    for (std::string_view vid : cageVertIds) {
+        const auto it = overrides.find(vid);
+        const f64 mass = (it != overrides.end()) ? it->second : cfg->defaultMass;
+        if (mass > 0.0) ++out.dynamicVertices;
+        else ++out.pinnedVertices;
+    }
+    return out;
+}
+
 } // namespace frame::editor::physics_edit

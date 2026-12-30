@@ -548,20 +548,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timeline_v1(uint32_t op,
         break;
     }
     case 2u: { // Play
-        c.flags |= kClockPlaying;
-        c.accumSec = 0.0;
+        applyTimelineTransport(c, TransportOp::Play);
         st = Status::Ok;
         break;
     }
     case 3u: { // Pause
-        c.flags &= ~kClockPlaying;
-        c.accumSec = 0.0;
+        applyTimelineTransport(c, TransportOp::Pause);
         st = Status::Ok;
         break;
     }
     case 4u: { // SetLoop (flags&1 = enabled)
-        if (flags & 1u) c.flags |= kClockLoop;
-        else c.flags &= ~kClockLoop;
+        applyTimelineTransport(c, TransportOp::SetLoop, (flags & 1u) != 0u);
         st = Status::Ok;
         break;
     }
@@ -1124,6 +1121,43 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_physics_plan_v1(const uint8_t* ptr, uint32
         const Status st = validatePhysicsConfig(cfg, &err);
         w.u32v(static_cast<uint32_t>(st));
         w.str(err);
+        return frame::wasm_abi::storeBytesResult(std::move(w.buf));
+    }
+
+    if (op == 4u) { // SummarizeCounts (U11)
+        std::optional<PhysicsConfigMm> cfg;
+        if (flags & 1u) {
+            PhysicsConfigMm c{};
+            if (!readPhysicsConfigMm(r, c)) {
+                frame::wasm_abi::setLastError("Truncated PHPL counts config");
+                return 0u;
+            }
+            cfg = std::move(c);
+        }
+        uint32_t vc = 0u;
+        if (!r.u32v(vc) || !r.canCount(vc, 4u)) {
+            frame::wasm_abi::setLastError("Truncated PHPL counts vertIds");
+            return 0u;
+        }
+        std::vector<std::string> vertStrings(vc);
+        std::vector<std::string_view> vids;
+        vids.reserve(vc);
+        for (uint32_t i = 0u; i < vc; ++i) {
+            if (!r.str(vertStrings[i])) {
+                frame::wasm_abi::setLastError("Truncated PHPL counts vertId");
+                return 0u;
+            }
+            vids.push_back(vertStrings[i]);
+        }
+        if (r.pos != r.len) {
+            frame::wasm_abi::setLastError("Trailing PHPL counts bytes");
+            return 0u;
+        }
+        const PhysicsMassSummary sum = summarizePhysicsCounts(cfg, vids);
+        w.u32v(0u);
+        w.u32v(sum.vertexCount);
+        w.u32v(sum.dynamicVertices);
+        w.u32v(sum.pinnedVertices);
         return frame::wasm_abi::storeBytesResult(std::move(w.buf));
     }
 

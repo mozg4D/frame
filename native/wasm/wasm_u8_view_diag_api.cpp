@@ -695,6 +695,61 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_diagnostics_view_v1(const uint8_t* ptr, ui
         return storeBytesResult(std::move(w.out));
     }
 
+    if (std::memcmp(ptr, "DMSH", 4u) == 0) {
+        u8 flags = 0u, p1 = 0u, p2 = 0u, p3 = 0u;
+        u32 posFloatCount = 0u, idxCount = 0u, cellCount = 0u;
+        Vec3d volOrigin{}, locOrigin{};
+        if (!r.readTag("DMSH") || !r.readU8(flags) || !r.readU8(p1) || !r.readU8(p2) || !r.readU8(p3) ||
+            !r.readU32(posFloatCount) || !r.readU32(idxCount) || !r.readU32(cellCount) ||
+            !r.readF64(volOrigin.x) || !r.readF64(volOrigin.y) || !r.readF64(volOrigin.z) ||
+            !r.readF64(locOrigin.x) || !r.readF64(locOrigin.y) || !r.readF64(locOrigin.z)) {
+            setLastError("Malformed DMSH header");
+            return 0u;
+        }
+        const u64 needBytes = static_cast<u64>(posFloatCount) * 4ull +
+                              static_cast<u64>(idxCount) * 4ull +
+                              static_cast<u64>(cellCount) * 12ull;
+        if (needBytes != static_cast<u64>(r.len - r.pos)) {
+            setLastError("Malformed DMSH payload length");
+            return 0u;
+        }
+        std::vector<f32> posMm(posFloatCount);
+        if (posFloatCount > 0u) {
+            std::memcpy(posMm.data(), r.ptr + r.pos, static_cast<size_t>(posFloatCount) * 4u);
+            r.pos += static_cast<size_t>(posFloatCount) * 4u;
+        }
+        std::vector<u32> idx(idxCount);
+        if (idxCount > 0u) {
+            std::memcpy(idx.data(), r.ptr + r.pos, static_cast<size_t>(idxCount) * 4u);
+            r.pos += static_cast<size_t>(idxCount) * 4u;
+        }
+        std::vector<editor::diag::MeshDiagCellRange> cells(cellCount);
+        for (u32 i = 0u; i < cellCount; ++i) {
+            r.readU32(cells[i].id);
+            r.readU32(cells[i].startVertex);
+            r.readU32(cells[i].vertexCount);
+        }
+        editor::diag::MeshDiagReport rep{};
+        std::string err;
+        const auto st = editor::diag::evaluateMeshDiagnostics(
+            posMm, idx, (flags & 1u) != 0u, volOrigin, locOrigin, cells, rep, err);
+        w.tag("DMSO");
+        w.u32v(static_cast<u32>(st));
+        w.u8v((rep.finite ? 1u : 0u) | (rep.indicesValid ? 2u : 0u));
+        w.u8v(0u); w.u8v(0u); w.u8v(0u);
+        w.f64v(rep.signedVolume);
+        w.str(rep.positionsSHA256);
+        w.str(rep.indicesSHA256);
+        w.u32v(static_cast<u32>(rep.cells.size()));
+        for (const auto& c : rep.cells) {
+            w.u32v(c.id);
+            w.u32v(c.vertices);
+            w.str(c.positionsSHA256);
+        }
+        w.str(err);
+        return storeBytesResult(std::move(w.out));
+    }
+
     setLastError("Unsupported diagnostics_view packet tag");
     return 0u;
 }

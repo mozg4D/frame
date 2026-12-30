@@ -3364,6 +3364,41 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('U10a uv.window status returns boolean open state',typeof uvw.open==='boolean',uvw);
   });
 
+  add('parity/u11-mesh-diagnostics-transport-physics','behavior',async()=>{
+    // 1. mesh.create validation + diagnostics.mesh Kahan signedVolume & SHA-256
+    const cubeVerts=[0,0,0, 10,0,0, 10,10,0, 0,10,0, 0,0,10, 10,0,10, 10,10,10, 0,10,10];
+    const cubeIdx=[0,2,1, 0,3,2, 4,5,6, 4,6,7, 0,1,5, 0,5,4, 2,3,7, 2,7,6, 0,4,7, 0,7,3, 1,2,6, 1,6,5];
+    await rejected('mesh.create',{vertices:[0,0,0,10,0,0,0,10,0],indices:[0,1,9]});
+    await rejected('mesh.create',{vertices:[0,0,0,10,0,0,0,10,0],indices:[0,1,2],creaseAngle:250});
+    const m=await call('mesh.create',{name:'U11Cube',vertices:cubeVerts,indices:cubeIdx,creaseAngle:44});
+    const dm=await call('diagnostics.mesh',{id:m.hash,geometry:true});
+    check('U11 diagnostics.mesh computes exact Kahan signedVolume and 64-hex SHA-256 digests',
+      dm.finite===true&&dm.indicesValid===true&&Math.abs(dm.signedVolume-1000)<1e-6&&
+      /^[a-f0-9]{64}$/.test(dm.positionsSHA256)&&/^[a-f0-9]{64}$/.test(dm.indicesSHA256),dm);
+
+    // 2. animation.loop / animation.play / animation.pause structured timeline status
+    const lpOn=await call('animation.loop',{enabled:true});
+    const pl=await call('animation.play',{});
+    const ps=await call('animation.pause',{});
+    const lpOff=await call('animation.loop',{enabled:false});
+    check('U11 animation transport commands return structured playing/loop status',
+      lpOn.loop===true&&pl.playing===true&&ps.playing===false&&ps.loop===true&&lpOff.loop===false,
+      {lpOn,pl,ps,lpOff});
+
+    // 3. physics.inspect + physics.reset structured counts
+    const sq=await create('square','U11PhysSq');
+    const ed=await call('scene.convert',{id:sq.hash});
+    const targetId=ed.hash||sq.hash;
+    await call('physics.configure',{id:targetId,enabled:true,defaultMass:0});
+    const insp=await call('physics.inspect',{id:targetId});
+    const rst=await call('physics.reset',{id:targetId});
+    const rstAll=await call('physics.reset',{});
+    check('U11 physics.inspect and physics.reset report identical vertex/dynamic/pinned counts and reset list',
+      insp.vertexCount>=4&&insp.dynamicVertices===0&&insp.pinnedVertices===insp.vertexCount&&
+      rst.vertexCount===insp.vertexCount&&Array.isArray(rstAll.reset)&&rstAll.reset.includes(targetId),
+      {insp,rst,rstAll});
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){
