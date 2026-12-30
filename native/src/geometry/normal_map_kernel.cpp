@@ -105,6 +105,90 @@ NormalMapPreset lookupPreset(std::string_view pathHint) {
     return presetByIndex(presetIndexFromPath(pathHint));
 }
 
+void analyzeQuantileRange(std::span<const u8> rgbaPixels,
+                          u32 width,
+                          u32 height,
+                          u32 mode,
+                          f32& outLo,
+                          f32& outHi) {
+    outLo = 0.0f;
+    outHi = 0.0f;
+    if (width == 0u || height == 0u) return;
+    const u64 pixelCount = static_cast<u64>(width) * height;
+    if (pixelCount > rgbaPixels.size() / 4u) return;
+
+    auto channelVal = [mode](f32 r, f32 g, f32 b) noexcept -> f32 {
+        return mode == 1u ? (std::max({r, g, b}) - std::min({r, g, b}))
+                          : (0.2126f * r + 0.7152f * g + 0.0722f * b);
+    };
+
+    constexpr u32 side = 128u;
+    std::vector<f32> samples;
+    samples.reserve(side * side);
+    if (width == side && height == side) {
+        const size_t n = static_cast<size_t>(pixelCount);
+        for (size_t i = 0; i < n; ++i) {
+            if (rgbaPixels[i * 4u + 3u] == 0u) continue;
+            samples.push_back(channelVal(static_cast<f32>(rgbaPixels[i * 4u + 0u]) / 255.0f,
+                                         static_cast<f32>(rgbaPixels[i * 4u + 1u]) / 255.0f,
+                                         static_cast<f32>(rgbaPixels[i * 4u + 2u]) / 255.0f));
+        }
+    } else {
+        auto colorAt = [&](size_t i) -> Vec3f {
+            return {static_cast<f32>(rgbaPixels[i * 4u + 0u]) / 255.0f,
+                    static_cast<f32>(rgbaPixels[i * 4u + 1u]) / 255.0f,
+                    static_cast<f32>(rgbaPixels[i * 4u + 2u]) / 255.0f};
+        };
+        for (u32 y = 0; y < side; ++y) {
+            const f64 sy = (static_cast<f64>(y) + 0.5) * height / side - 0.5;
+            const i64 y0 = static_cast<i64>(std::floor(sy));
+            const f32 fy = static_cast<f32>(sy - y0);
+            for (u32 x = 0; x < side; ++x) {
+                const f64 sx = (static_cast<f64>(x) + 0.5) * width / side - 0.5;
+                const i64 x0 = static_cast<i64>(std::floor(sx));
+                const f32 fx = static_cast<f32>(sx - x0);
+                Vec3f rgb{};
+                f32 alpha = 0.0f;
+                for (u32 j = 0; j < 2u; ++j) for (u32 i = 0; i < 2u; ++i) {
+                    const u32 cx = static_cast<u32>(std::clamp<i64>(x0 + i, 0, static_cast<i64>(width) - 1));
+                    const u32 cy = static_cast<u32>(std::clamp<i64>(y0 + j, 0, static_cast<i64>(height) - 1));
+                    const size_t at = static_cast<size_t>(cy) * width + cx;
+                    const f32 weight = (i ? fx : 1.0f - fx) * (j ? fy : 1.0f - fy);
+                    const f32 coverage = static_cast<f32>(rgbaPixels[at * 4u + 3u]) / 255.0f;
+                    rgb = rgb + colorAt(at) * (weight * coverage);
+                    alpha += weight * coverage;
+                }
+                if (std::lround(alpha * 255.0f) == 0) continue;
+                const auto unpremultiply = [alpha](f32 v) {
+                    return static_cast<f32>(std::clamp(std::lround(v * 255.0f / alpha), 0l, 255l)) / 255.0f;
+                };
+                samples.push_back(channelVal(unpremultiply(rgb.x), unpremultiply(rgb.y), unpremultiply(rgb.z)));
+            }
+        }
+    }
+    if (samples.empty()) return;
+    std::sort(samples.begin(), samples.end());
+    outLo = samples[std::min(samples.size() - 1u, samples.size() * 2u / 100u)];
+    outHi = samples[std::min(samples.size() - 1u, samples.size() * 98u / 100u)];
+}
+
+NormalMapPreset resolveNormalMapSettings(std::string_view pathHint,
+                                         std::span<const u8> rgbaPixels,
+                                         u32 width,
+                                         u32 height,
+                                         f32& outDenoise) {
+    outDenoise = 0.85f;
+    NormalMapPreset preset = lookupPreset(pathHint);
+    if (!preset.hasRange && width > 0u && height > 0u && !rgbaPixels.empty()) {
+        f32 lo = 0.0f, hi = 0.0f;
+        analyzeQuantileRange(rgbaPixels, width, height, preset.mode, lo, hi);
+        preset.rangeMin = lo;
+        preset.rangeMax = hi;
+        preset.hasRange = true;
+    }
+    return preset;
+}
+
 bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
                                    u32 width,
                                    u32 height,
@@ -150,40 +234,7 @@ bool generateDerivedNormalMapRgba8(std::span<const u8> rgbaPixels,
 
     f32 rMin = preset.rangeMin, rMax = preset.rangeMax;
     if (!preset.hasRange) {
-        // FrameNormalMaps.analyze uses a bounded 128x128 RGBA8 image. Resample in
-        // premultiplied alpha so hidden RGB cannot contaminate the visible quantiles.
-        constexpr u32 side = 128u;
-        std::vector<f32> samples;
-        samples.reserve(side * side);
-        for (u32 y = 0; y < side; ++y) {
-            const f64 sy = (static_cast<f64>(y) + 0.5) * h / side - 0.5;
-            const i64 y0 = static_cast<i64>(std::floor(sy));
-            const f32 fy = static_cast<f32>(sy - y0);
-            for (u32 x = 0; x < side; ++x) {
-                const f64 sx = (static_cast<f64>(x) + 0.5) * w / side - 0.5;
-                const i64 x0 = static_cast<i64>(std::floor(sx));
-                const f32 fx = static_cast<f32>(sx - x0);
-                Vec3f rgb{};
-                f32 alpha = 0.0f;
-                for (u32 j = 0; j < 2; ++j) for (u32 i = 0; i < 2; ++i) {
-                    const u32 cx = static_cast<u32>(std::clamp<i64>(x0 + i, 0, static_cast<i64>(w) - 1));
-                    const u32 cy = static_cast<u32>(std::clamp<i64>(y0 + j, 0, static_cast<i64>(h) - 1));
-                    const size_t at = static_cast<size_t>(cy) * w + cx;
-                    const f32 weight = (i ? fx : 1.0f - fx) * (j ? fy : 1.0f - fy);
-                    const f32 coverage = static_cast<f32>(rgbaPixels[at * 4u + 3u]) / 255.0f;
-                    rgb = rgb + colorAt(at) * (weight * coverage);
-                    alpha += weight * coverage;
-                }
-                if (std::lround(alpha * 255.0f) == 0) continue;
-                const auto unpremultiply = [alpha](f32 v) {
-                    return static_cast<f32>(std::clamp(std::lround(v * 255.0f / alpha), 0l, 255l)) / 255.0f;
-                };
-                samples.push_back(channel({unpremultiply(rgb.x), unpremultiply(rgb.y), unpremultiply(rgb.z)}));
-            }
-        }
-        std::sort(samples.begin(), samples.end());
-        rMin = samples.empty() ? 0.0f : samples[samples.size() * 2u / 100u];
-        rMax = samples.empty() ? 0.0f : samples[samples.size() * 98u / 100u];
+        analyzeQuantileRange(rgbaPixels, w, h, preset.mode, rMin, rMax);
     }
     const f32 span = std::max(rMax - rMin, 0.02f);
 

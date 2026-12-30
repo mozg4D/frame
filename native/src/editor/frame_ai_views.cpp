@@ -5,6 +5,7 @@
 #include "editor/selection.hpp"
 #include "geometry/belt_routing.hpp"
 #include "geometry/clearance_kernel.hpp"
+#include "geometry/patch_mask.hpp"
 #include "geometry/stock_audit.hpp"
 #include "geometry/mesh_incidence.hpp"
 
@@ -1181,18 +1182,147 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         });
 
     bus.registerCommand(
-        {"diagnostics.appearance", "Report material assignments, UVs, textures, shading mode, and display unit on an entity",
+        {"diagnostics.appearance", "Report authored UV corner SHA-256/samples and per-tag material face coverage on an entity",
          {{"id", ArgType::EntityId, true}, {"corners", ArgType::Any, false}, {"faces", ArgType::Any, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
-            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            u32 transparent = 0;
-            for (const auto& m : scene.materials()) if (m.opac > 0.5) ++transparent;
-            const u32 mid = scene.materialIds()[scene.toDense(id)];
-            return CommandResult::fields({{"id", id.raw}, {"materialId", mid == kInvalidU32 ? -1 : static_cast<i64>(mid)},
-                {"materials", scene.materials().size()}, {"transparentMaterials", transparent},
-                {"textureAssets", scene.textureAssets().size()}, {"shadingMode", static_cast<u32>(scene.savedShadingMode())},
-                {"displayUnit", static_cast<u32>(scene.savedDisplayUnit())}}, id);
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive", {}, "NOT_FOUND"};
+            if (!meshes) return {false, "Object has no mesh", {}, "INVALID_ARGUMENT"};
+            if (!scene.ensureFullPatchMeshes(*meshes, id)) {
+                return {false, "Cannot resolve full patch detail", {}, "NOT_READY"};
+            }
+            const u32 sl = scene.toDense(id);
+            const u32 mi = scene.meshIndices()[sl];
+            if (mi >= meshes->size() || (*meshes)[mi].indices.size() < 3u) {
+                return {false, "Object has no mesh", {}, "INVALID_ARGUMENT"};
+            }
+            const CanonicalMesh& cm = (*meshes)[mi];
+            const u32 cornerCount = static_cast<u32>(cm.indices.size());
+            const u32 triCount = cornerCount / 3u;
+
+            std::vector<u32> reqCorners, reqFaces;
+            if (ValueArgument ca{args, "corners"}; ca) {
+                std::vector<i64> raw;
+                if (!integerList(ca.value(), raw)) return {false, "Invalid corners array", {}, "INVALID_ARGUMENT"};
+                for (i64 v : raw) {
+                    if (v < 0 || static_cast<u64>(v) >= cornerCount) return {false, "Sample is outside mesh", {}, "INVALID_ARGUMENT"};
+                    reqCorners.push_back(static_cast<u32>(v));
+                }
+            }
+            if (ValueArgument fa{args, "faces"}; fa) {
+                std::vector<i64> raw;
+                if (!integerList(fa.value(), raw)) return {false, "Invalid faces array", {}, "INVALID_ARGUMENT"};
+                for (i64 v : raw) {
+                    if (v < 0 || static_cast<u64>(v) >= triCount) return {false, "Sample is outside mesh", {}, "INVALID_ARGUMENT"};
+                    reqFaces.push_back(static_cast<u32>(v));
+                }
+            }
+
+            std::vector<f32> cornerUvs;
+            if (cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size()) {
+                cornerUvs.resize(static_cast<size_t>(cornerCount) * 2u);
+                for (u32 c = 0; c < cornerCount; ++c) {
+                    const u32 vi = cm.indices[c];
+                    const Vec2f uv = (vi < cm.uvs.size()) ? cm.uvs[vi] : Vec2f{0.0f, 0.0f};
+                    cornerUvs[static_cast<size_t>(c) * 2u + 0u] = uv.x;
+                    cornerUvs[static_cast<size_t>(c) * 2u + 1u] = uv.y;
+                }
+            }
+
+            struct TagStorage {
+                std::string      tagUid;
+                std::string      matUid;
+                bool             hasMask = false;
+                std::vector<u32> words;
+            };
+            std::vector<TagStorage> tagStore;
+            const auto* liveTags = scene.materialTags(id);
+            const u32 wordCount = (triCount + 31u) / 32u;
+            if (liveTags && !liveTags->empty()) {
+                std::optional<PatchCellIndex> idx;
+                std::vector<patch_mask::Range> ranges;
+                tagStore.reserve(liveTags->size());
+                for (const auto& t : *liveTags) {
+                    auto& ts = tagStore.emplace_back();
+                    ts.tagUid = t.tagUid.isValid() ? t.tagUid.toHex() : "";
+                    const u32 matIdx = (t.materialId < scene.materials().size()) ? t.materialId : 0u;
+                    ts.matUid = matIdx < scene.materials().size() ? scene.materials()[matIdx].uid.toHex() : "";
+                    ts.hasMask = !SceneStore::isUnmaskedMaterialTag(t);
+                    if (ts.hasMask) {
+                        ts.words.assign(wordCount, 0u);
+                        if (t.hasCells()) {
+                            if (!cm.triCellIds.empty()) {
+                                if (!idx) idx.emplace(scene.patchCellKeysForEntity(id));
+                                if (ranges.empty()) ranges = patch_mask::ranges(cm.triCellIds, idx->keys.size());
+                                std::vector<u32> resolved;
+                                scene.resolveMaterialTagCells(id, t, resolved, nullptr, nullptr, nullptr, &*idx);
+                                for (u32 ci : resolved) {
+                                    if (ci >= ranges.size()) continue;
+                                    const auto [first, cnt] = ranges[ci];
+                                    for (u32 f = first; f < first + cnt && f < triCount; ++f) {
+                                        ts.words[f >> 5u] |= (1u << (f & 31u));
+                                    }
+                                }
+                            }
+                        } else if (!t.maskTriangleCount || t.maskTriangleCount == triCount) {
+                            for (u32 f : t.faceIndices) {
+                                if (f < triCount) ts.words[f >> 5u] |= (1u << (f & 31u));
+                            }
+                        }
+                    }
+                }
+            } else if (const u32 baseMid = scene.materialIds()[sl]; baseMid < scene.materials().size()) {
+                auto& ts = tagStore.emplace_back();
+                ts.tagUid = "";
+                ts.matUid = scene.materials()[baseMid].uid.toHex();
+                ts.hasMask = false;
+            }
+
+            std::vector<material::AppearanceTagInput> tagInputs;
+            tagInputs.reserve(tagStore.size());
+            for (const auto& ts : tagStore) {
+                tagInputs.push_back({ts.tagUid, ts.matUid, ts.hasMask, ts.words});
+            }
+
+            material::AppearanceReport rep;
+            std::string err;
+            const auto st = material::buildAppearanceReport(cornerCount, triCount, cornerUvs, reqCorners, reqFaces, tagInputs, rep, err);
+            if (st != material::Status::Ok) {
+                return {false, err, {}, material::statusErrorCode(st)};
+            }
+
+            reply::Value uvVal;
+            if (rep.hasUv) {
+                auto uvSamples = reply::array(reqCorners.size());
+                for (size_t i = 0; i < reqCorners.size(); ++i) {
+                    reply::item(uvSamples, reply::record({
+                        {"corner", reqCorners[i]},
+                        {"value", reply::numbers(rep.uvSamples[i][0], rep.uvSamples[i][1])}
+                    }));
+                }
+                uvVal = reply::record({
+                    {"corners", rep.uvCorners},
+                    {"sha256", std::move(rep.uvSha256)},
+                    {"samples", std::move(uvSamples)}
+                });
+            }
+            auto matsArr = reply::array(rep.materials.size());
+            for (const auto& mr : rep.materials) {
+                auto fSamples = reply::array(reqFaces.size());
+                for (size_t i = 0; i < reqFaces.size(); ++i) {
+                    reply::item(fSamples, reply::record({
+                        {"face", reqFaces[i]},
+                        {"selected", mr.faceSamples[i] != 0u}
+                    }));
+                }
+                reply::item(matsArr, reply::record({
+                    {"tag", mr.tagUid},
+                    {"material", mr.materialUid},
+                    {"triangles", mr.triangles},
+                    {"samples", std::move(fSamples)}
+                }));
+            }
+            return CommandResult::fields({{"uv", std::move(uvVal)}, {"materials", std::move(matsArr)}}, id);
         });
 
     bus.registerCommand(

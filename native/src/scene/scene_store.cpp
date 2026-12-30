@@ -1237,15 +1237,18 @@ u32 SceneStore::duplicateMaterialWithUndo(u32 materialId) {
 }
 
 bool SceneStore::renameMaterialWithUndo(u32 materialId, std::string newName) {
-    if (materialId >= materials_.size() || newName.empty()) return false;
-    if (isDefaultMaterial(materialId)) return false;
-    if (materials_[materialId].name == newName) return false;
+    if (materialId >= materials_.size()) return false;
+    std::string trimmed, err;
+    if (editor::material::validateRename(newName, isDefaultMaterial(materialId), trimmed, err) != editor::material::Status::Ok) {
+        return false;
+    }
+    if (materials_[materialId].name == trimmed) return false;
     editor::history::MaterialDeltaEdit delta{};
     delta.opKind     = editor::history::MaterialOpKind::Rename;
     delta.targetGuid = materials_[materialId].uid;
     delta.beforeName = materials_[materialId].name;
-    delta.afterName  = newName;
-    materials_[materialId].name = std::move(newName);
+    delta.afterName  = trimmed;
+    materials_[materialId].name = std::move(trimmed);
     ++materialRevision_;
     HistoryEntry h{};
     h.label = "Rename Material";
@@ -1414,10 +1417,13 @@ u32 SceneStore::beginAutoSplitMaterialEdit(u32 matId,
         }
     }
 
-    const bool mustSplitDefault = isDefaultMaterial(matId);
-    const u32  totalUsers       = countMaterialUsers(matId);
-    const bool sharedWithOthers = !validTargets.empty() && (totalUsers > static_cast<u32>(validTargets.size()));
-    if (!mustSplitDefault && !sharedWithOthers) return kInvalidU32;
+    editor::material::AutoSplitInput splitIn{};
+    splitIn.isDefault      = isDefaultMaterial(matId);
+    splitIn.hasTargetTag   = !validTargets.empty();
+    splitIn.hasTargetOwner = false;
+    splitIn.userCount      = countMaterialUsers(matId);
+    splitIn.targetCount    = static_cast<u32>(validTargets.size());
+    if (!editor::material::shouldAutoSplitMaterial(splitIn)) return kInvalidU32;
 
     MaterialRecord cloned = materials_[matId];
     cloned.uid  = Guid128{};

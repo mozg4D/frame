@@ -98,6 +98,8 @@ set(FRAME_PORTABLE_EDITOR_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/editor/copy_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/convert_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/component_selection.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/material_edit.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/uv_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/position.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/rescale.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/numeric_scrub.cpp"

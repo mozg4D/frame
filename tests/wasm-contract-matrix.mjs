@@ -2473,6 +2473,153 @@ export async function wasmContractMatrix() {
     return { loopEdges: loop.edges.length, resolvedVerts: sv.resolved.length };
   });
 
+  await check('U5a portable materials, appearance, patch surfaces, UV and normal-map WASM ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    // 0. Legacy U5 exports retired
+    assert.equal(ex.frame_wasm_material_texture, undefined, 'legacy frame_wasm_material_texture retired');
+    assert.equal(ex.frame_wasm_material_aliases, undefined, 'legacy frame_wasm_material_aliases retired');
+
+    // 1. materialNumericOptions, validateMaterialCreate, validateMaterialRename, parseTextureSlot/Channel, materialTexture
+    const iorOpt = core.materialNumericOptions('ior');
+    assert.equal(iorOpt.valid, true);
+    assert.equal(iorOpt.min, 1);
+    assert.equal(iorOpt.max, 4);
+    assert.equal(core.materialNumericOptions('nonexistent').valid, false);
+    const mcApi = core.validateMaterialCreate(undefined, { roughness: 42, metallic: 75 }, false, 3);
+    assert.equal(mcApi.status, 0);
+    assert.equal(mcApi.name, 'Material');
+    assert.equal(mcApi.values[4], 42);
+    assert.equal(mcApi.values[5], 75);
+    const mcShelf = core.validateMaterialCreate(undefined, undefined, true, 3);
+    assert.equal(mcShelf.status, 0);
+    assert.equal(mcShelf.name, 'mat3');
+    assert.notEqual(core.validateMaterialCreate('Bad', { rough: 500 }, false, 1).status, 0);
+    const mrOk = core.validateMaterialRename('  Chrome  ', false);
+    assert.equal(mrOk.status, 0);
+    assert.equal(mrOk.name, 'Chrome');
+    assert.equal(core.validateMaterialRename('Default2', true).status, 3);
+    assert.equal(core.validateMaterialRename('   ', false).status, 1);
+    assert.equal(core.validateMaterialRename('\u00A0\u2003', false).status, 1);
+    assert.equal(core.validateMaterialRename('bad\ud800', false).status, 1);
+    assert.equal(core.validateMaterialCreate('bad\ud800', null, false, 1).status, 1);
+    assert.equal(core.validateNamedSurfaceName('bad\ud800').ok, false);
+    assert.notEqual(core.resolvePatchCellsArg(['a,b'], [2 ** 64]).status, 0);
+    assert.deepEqual(core.parseTextureSlot('roughness'), { ok: true, slot: 4, numeric: false });
+    assert.deepEqual(core.parseTextureSlot('4'), { ok: true, slot: 4, numeric: true });
+    assert.deepEqual(core.parseTextureSlot('color'), { ok: true, slot: 0, numeric: false });
+    assert.equal(core.parseTextureSlot('bad').ok, false);
+    assert.deepEqual(core.parseTextureChannel('g'), { ok: true, channel: 1 });
+    assert.equal(core.parseTextureChannel('z').ok, false);
+
+    const mapFields = ['colorAsset','opacityAsset','emissionAsset','metalRoughAsset','roughAsset','metalAsset','normalAsset','aoAsset'];
+    const matKeys = ['h','s','l','emm','rough','metal','opac','bump','opacityChannel','roughChannel','metalChannel','aoChannel','alphaMode','alphaCutoff','aoStrength','heightBump','normalY','ior','sss','sssRadius'];
+    const matDefs = {h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:0,bump:0,opacityChannel:4,roughChannel:0,metalChannel:0,aoChannel:0,alphaMode:0,alphaCutoff:50,aoStrength:100,heightBump:0,normalY:1,ior:1.5,sss:0,sssRadius:1};
+    const m0 = { ...matDefs };
+    core.materialTexture(m0, mapFields, matKeys, matDefs, 'normalAsset', 'texNorm', null, 0);
+    assert.equal(m0.normalAsset, 'texNorm');
+    assert.equal(m0.bump, 100);
+    core.materialTexture(m0, mapFields, matKeys, matDefs, 'normalAsset', null, null, 0);
+    assert.equal(m0.normalAsset, undefined);
+
+    // 2. Shelf aliases, auto-split, cleanup plan & effective material chains
+    const mats = [{ ...matDefs, l: 20 }, { ...matDefs, l: 20 }, { ...matDefs, l: 90 }];
+    const aliases = core.materialAliases(mats, [0, 1, 2], matKeys, matDefs, () => '');
+    assert.equal(aliases.get(1), 0);
+    assert.equal(core.materialShouldAutoSplit({ isDefault: true, hasTargetOwner: true, hasTargetTag: true, userCount: 1, targetCount: 1 }), true);
+    assert.equal(core.materialShouldAutoSplit({ isDefault: false, hasTargetOwner: true, hasTargetTag: true, userCount: 2, targetCount: 1 }), true);
+    assert.equal(core.materialShouldAutoSplit({ isDefault: false, ongoingEdit: true, hasTargetOwner: true, hasTargetTag: true, userCount: 2, targetCount: 1 }), false);
+    const cleanup = core.materialCleanupPlan(mats, 0, new Set([0, 1]), matKeys, matDefs, () => '');
+    assert.equal(cleanup.remap.get(1), 0);
+    assert.equal(cleanup.toDelete.has(1), true);
+    assert.equal(cleanup.toDelete.has(2), true);
+    assert.equal(cleanup.toDelete.has(0), false);
+    const eff = core.resolveEffectiveMaterials([
+      { parentIdx: null, replicaSourceIdx: null, hasOwn: true, hasUnmasked: true },
+      { parentIdx: 0, replicaSourceIdx: null, hasOwn: false, hasUnmasked: false },
+      { parentIdx: null, replicaSourceIdx: 0, hasOwn: false, hasUnmasked: false },
+      { parentIdx: 4, replicaSourceIdx: null, hasOwn: false, hasUnmasked: false },
+      { parentIdx: 3, replicaSourceIdx: null, hasOwn: false, hasUnmasked: false },
+    ]);
+    assert.deepEqual(eff.map(r => [r.kind, r.sourceRow]), [[1, 0], [3, 0], [2, 0], [0, 0xffffffff], [0, 0xffffffff]]);
+
+    // 3. Patch cell keys, tag resolution, cells arg, prototype guard & diagnoseMaterials
+    assert.deepEqual(core.canonicalPatchCellKeys([['s2', 's0', 's1']]), ['s0,s1,s2']);
+    const cKeys = ['instA|e0,instA|e1', 'instB|e0,instB|e1', 'src|u0,src|u1'];
+    const tagRes = core.resolvePatchTagCells(cKeys, { Top: { cells: [0], cellKeys: [] } }, { surface: 'Top', surfaces: ['MissingS'], cells: [], cellKeys: ['missing,k'] });
+    assert.deepEqual(tagRes.cellIndices, [0]);
+    assert.deepEqual(tagRes.missingSurfaces, ['MissingS']);
+    assert.deepEqual(tagRes.missingKeys, ['missing,k']);
+    const tagOob = core.resolvePatchTagCells(cKeys, {}, { surface: '', surfaces: [], cells: [99], cellKeys: [] });
+    assert.deepEqual(tagOob.outOfRangeCells, [99]);
+    const argRes = core.resolvePatchCellsArg(cKeys, [2, 'instA|e0,instA|e1']);
+    assert.equal(argRes.status, 0);
+    assert.deepEqual(argRes.cells, [0, 2]);
+    assert.equal(core.validateNamedSurfaceName('__proto__').ok, false);
+    assert.equal(core.validateNamedSurfaceName('constructor').ok, false);
+    assert.equal(core.validateNamedSurfaceName('prototype').ok, false);
+    assert.equal(core.validateNamedSurfaceName('   ').ok, false);
+    assert.equal(core.validateNamedSurfaceName('Shell Cap').ok, true);
+    const diag = core.diagnoseMaterials([{
+      hash: '1'.repeat(32), name: 'PatchA', hasMesh: true, triangleCount: 4, cellKeys: cKeys,
+      surfaces: [{ name: 'Top', cells: [0], cellKeys: [] }],
+      tags: [
+        { uid: 't0', validMaterial: false, hasPersistentCells: false, surface: '', surfaces: [], cells: [], cellKeys: [], hasFaceMask: false, stalePatch: false, anyFaceOob: false, maskActualBytes: 0, maskTriangleCount: 0 },
+        { uid: 't1', validMaterial: true, hasPersistentCells: true, surface: '', surfaces: ['MissingS'], cells: [], cellKeys: ['bad,k'], hasFaceMask: false, stalePatch: false, anyFaceOob: false, maskActualBytes: 0, maskTriangleCount: 0 },
+        { uid: 't2', validMaterial: true, hasPersistentCells: false, surface: '', surfaces: [], cells: [], cellKeys: [], hasFaceMask: true, stalePatch: true, anyFaceOob: false, maskActualBytes: 4, maskTriangleCount: 4 }
+      ]
+    }]);
+    assert.equal(diag.ok, false);
+    assert.equal(diag.warningCount, 4);
+
+    // 4. appearanceReport (tail-bit masking + SHA-256 + samples)
+    const uvArr = Float32Array.of(0, 0, 1, 0, 0.5, 1, 0.25, 0.25, 0.75, 0.25, 0.5, 0.75);
+    const app = core.appearanceReport(6, 2, uvArr, [0, 5], [0, 1], [
+      { tagUid: 'tA', materialUid: 'mA', hasMask: true, words: Uint32Array.of(0xffffffff) },
+      { tagUid: 'tB', materialUid: 'mB', hasMask: false, words: new Uint32Array(0) }
+    ]);
+    assert.equal(app.status, 0);
+    assert.equal(app.uv.corners, 6);
+    assert.equal(app.uv.sha256.length, 64);
+    assert.deepEqual(app.uv.samples[1], { corner: 5, value: [0.5, 0.75] });
+    assert.equal(app.materials[0].triangles, 2);
+    assert.equal(app.materials[1].triangles, 2);
+
+    // 5. UV plans & CSS template colors & normalMapSettings
+    const uw = core.uvPlanUnwrap('planar', 'z', 0.02, 2.0);
+    assert.equal(uw.status, 0);
+    assert.equal(uw.axis, 2);
+    const tr = core.uvPlanTransform({ translate: [0.1, -0.2], scale: 2, flipU: true, rotate: 30, pivot: [0.5, 0.5] });
+    assert.equal(tr.status, 0);
+    assert.equal(tr.sx, -2);
+    assert.equal(tr.sy, 2);
+    const tpl = core.uvPlanTemplate(512, 512, true, 1.5, 'rgb(10 20 30 / 50%)', '#0f8');
+    assert.equal(tpl.status, 0);
+    assert.equal(tpl.lineColor >>> 0, 0xff88ff00);
+    assert.equal(tpl.background & 0xff, 10);
+    assert.notEqual(core.uvPlanTemplate(512, 512, false, 0, 'not-a-color', '#fff').status, 0);
+    const pset = core.uvValidatePatchSet([4], [0], [[[0, 0], [1, 0], [1, 1], [0, 1]]], [[[0, 0], [1, 0], [1, 1], [0, 1]]]);
+    assert.equal(pset.status, 0);
+    assert.equal(pset.changed, false);
+    const nmPreset = core.normalMapSettings('textures/tex-01.png', null, 0, 0);
+    assert.equal(nmPreset.presetIndex, 1);
+    const ramp = new Uint8Array(128 * 128 * 4);
+    for (let y = 0; y < 128; y++) for (let x = 0; x < 128; x++) {
+      const v = Math.round((x * 255) / 127), o = (y * 128 + x) * 4;
+      ramp[o] = v; ramp[o + 1] = v; ramp[o + 2] = v; ramp[o + 3] = 255;
+    }
+    const nmRamp = core.normalMapSettings('custom/ramp.png', ramp, 128, 128);
+    assert.ok(nmRamp.range[0] > 0 && nmRamp.range[0] < 0.05 && nmRamp.range[1] > 0.95 && nmRamp.range[1] <= 1);
+
+    // 6. Malformed/null guards on all 6 U5a exports
+    assert.equal(ex.frame_wasm_material_validate_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_material_tags_plan_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_material_shelf_plan_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_appearance_report_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_uv_plan_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_normal_map_settings_v1(0, 0, 0, 0, 0, 0), -1);
+    return { warnings: diag.warningCount, uvSha256: app.uv.sha256.slice(0, 12), preset: nmPreset.presetIndex };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

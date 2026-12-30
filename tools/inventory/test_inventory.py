@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -1019,6 +1019,48 @@ class InventoryTests(unittest.TestCase):
                 require_component_selection_links(pc - {missing}, web, objs, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):
             require_component_selection_links(pc, web, {'frame_ai_tools.cpp'}, set(abis), abis, set(abis))
+
+    def test_u5a_material_and_uv_link_proof(self):
+        mat_pc = {'frame::editor::material::validateCreate',
+                  'frame::editor::material::planAndApplyTextureEdit',
+                  'frame::editor::material::diagnoseMaterials',
+                  'frame::editor::material::buildAppearanceReport',
+                  'frame::normal_map::analyzeQuantileRange',
+                  'frame::normal_map::generateDerivedNormalMapRgba8'}
+        mat_web = {'frame::editor::material::diagnoseMaterials',
+                   'frame::editor::material::buildAppearanceReport',
+                   'frame::normal_map::resolveNormalMapSettings'}
+        mat_objs = {'material_edit.cpp', 'normal_map_kernel.cpp', 'scene_properties.cpp',
+                    'frame_ai_materials.cpp', 'frame_ai_views.cpp', 'command_bus.cpp'}
+        mat_abis = ['frame_wasm_material_validate_v1',
+                    'frame_wasm_material_tags_plan_v1',
+                    'frame_wasm_material_shelf_plan_v1',
+                    'frame_wasm_appearance_report_v1',
+                    'frame_wasm_normal_map_settings_v1']
+        proof = require_material_edit_links(mat_pc, mat_web, mat_objs, set(mat_abis), mat_abis, set(mat_abis))
+        self.assertEqual(proof['wasmExports'], mat_abis)
+        self.assertTrue(proof['wasmDiagnoseStandalone'])
+        self.assertTrue(proof['wasmAppearanceStandalone'])
+        self.assertTrue(proof['wasmNormalMapStandalone'])
+        for missing in mat_abis:
+            with self.assertRaises(ValueError):
+                require_material_edit_links(mat_pc, mat_web, mat_objs, set(mat_abis), mat_abis, set(mat_abis) - {missing})
+        for stale in ('frame_wasm_material_texture', 'frame_wasm_material_aliases'):
+            with self.assertRaises(ValueError):
+                require_material_edit_links(mat_pc, mat_web, mat_objs, set(mat_abis) | {stale}, mat_abis + [stale], set(mat_abis))
+        uv_pc = {'frame::editor::uv::parseUnwrapRequest',
+                 'frame::editor::uv::validateTransformRequest',
+                 'frame::editor::uv::parseCssColorRgba8'}
+        uv_web = {'frame::editor::uv::validateTemplateOptions',
+                  'frame::editor::uv::parseCssColorRgba8'}
+        uv_objs = {'uv_edit.cpp', 'frame_ai_animation.cpp'}
+        uv_abis = ['frame_wasm_uv_plan_v1']
+        uproof = require_uv_edit_links(uv_pc, uv_web, uv_objs, set(uv_abis), uv_abis, set(uv_abis))
+        self.assertEqual(uproof['wasmExports'], uv_abis)
+        self.assertTrue(uproof['wasmTemplateStandalone'])
+        self.assertTrue(uproof['wasmCssColorStandalone'])
+        with self.assertRaises(ValueError):
+            require_uv_edit_links(uv_pc, uv_web, {'frame_ai_animation.cpp'}, set(uv_abis), uv_abis, set(uv_abis))
 
 
 if __name__ == '__main__':

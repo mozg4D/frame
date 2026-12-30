@@ -322,41 +322,29 @@ void registerCoreSceneCommands(CommandBus& bus,
             return {true, "Pasted " + std::to_string(pasted.size()) + " root(s)", pasted[0]};
         });
 
-    auto resolveMaterialRef = [&scene](const std::string& token, u32& outIdx) -> bool {
-        if (token.empty()) return false;
-        const auto& mats = scene.materials();
-        if (auto g = Guid128::fromHex(token)) {
-            for (u32 i = 0; i < static_cast<u32>(mats.size()); ++i) {
-                if (mats[i].uid == *g) { outIdx = i; return true; }
-            }
-        }
-        char* end = nullptr;
-        const unsigned long idx = std::strtoul(token.c_str(), &end, 10);
-        if (end && end != token.c_str() && *end == '\0' && idx < mats.size()) {
-            outIdx = static_cast<u32>(idx);
-            return true;
-        }
-        for (u32 i = 0; i < static_cast<u32>(mats.size()); ++i) {
-            if (mats[i].name == token) { outIdx = i; return true; }
-        }
-        return false;
-    };
-
     bus.registerCommand(
         {"material.rename", "Rename a non-default material (1 Undo)",
          {{"material", ArgType::String, true}, {"name", ArgType::String, true}}},
-        [&scene, resolveMaterialRef](const CommandArgs& args) -> CommandResult {
-            u32 mid = 0;
-            if (!resolveMaterialRef(*CommandBus::getArg<std::string>(args, "material"), mid)) {
-                return {false, "Material not found"};
-            }
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const auto& mats = scene.materials();
+            std::vector<material::LookupRow> rows;
+            rows.reserve(mats.size());
+            for (const auto& m : mats) rows.push_back({m.uid, m.name});
+            const u32 mid = material::resolveMaterialToken(rows, *CommandBus::getArg<std::string>(args, "material"));
+            if (mid >= mats.size()) return {false, "Material UID not found", {}, "NOT_FOUND"};
             const std::string& nm = *CommandBus::getArg<std::string>(args, "name");
-            if (!nm.empty() && mid < scene.materials().size() && !scene.isDefaultMaterial(mid) &&
-                scene.materials()[mid].name == nm) {
-                return {true, "Material unchanged"};
+            std::string trimmed, err;
+            const auto st = material::validateRename(nm, scene.isDefaultMaterial(mid), trimmed, err);
+            if (st != material::Status::Ok) {
+                return {false, err, {}, material::statusErrorCode(st)};
             }
-            if (!scene.renameMaterialWithUndo(mid, nm)) return {false, "Rename rejected"};
-            return {true, "Renamed material"};
+            if (mats[mid].name == trimmed) {
+                return CommandResult::fields({{"uid", mats[mid].uid.toHex()}, {"name", trimmed}});
+            }
+            if (!scene.renameMaterialWithUndo(mid, trimmed)) {
+                return {false, "Rename rejected", {}, "INVALID_ARGUMENT"};
+            }
+            return CommandResult::fields({{"uid", scene.materials()[mid].uid.toHex()}, {"name", scene.materials()[mid].name}});
         });
 
     // Managed ESM/DOM execution is a host capability, separate from the native
@@ -591,17 +579,16 @@ void registerCoreSceneCommands(CommandBus& bus,
         {"material.create", "Create a new PBR material with optional name and params object",
          {{"name", ArgType::String, false}, {"params", ArgType::Any, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
-            MaterialRecord m{};
-            m.name  = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("mat" + std::to_string(scene.materials().size()));
+            const auto* nameArg = CommandBus::getArg<std::string>(args, "name");
+            std::optional<std::string_view> rawName;
+            if (nameArg) rawName = *nameArg;
             const ai_detail::ValueArgument params(args, "params");
-            if (args.contains("params") && !params.emptyText()) {
-                const auto& input = params.value();
-                if (input.kind != hash::FrameValue::Kind::Object)
-                    return {false, "material.create params must be a JSON object"};
-                for (const auto& [key, value] : input.objectVal) {
-                    if (!m.setNumber(key, value.asNumber(std::numeric_limits<f64>::quiet_NaN())))
-                        return {false, "Invalid material parameter: " + key, {}, "INVALID_ARGUMENT"};
-                }
+            const hash::FrameValue* paramsPtr = (args.contains("params") && !params.emptyText()) ? &params.value() : nullptr;
+            MaterialRecord m{};
+            std::string err;
+            const auto st = material::validateCreate(paramsPtr, rawName, false, static_cast<u32>(scene.materials().size()), m, err);
+            if (st != material::Status::Ok) {
+                return {false, err, {}, material::statusErrorCode(st)};
             }
             m.uid = scene.allocateFreshGuid();
             const u32 idx = scene.addMaterialWithUndo(std::move(m));

@@ -2,6 +2,8 @@
 
 #include "editor/command_bus.hpp"
 #include "editor/component_selection.hpp"
+#include "editor/material_edit.hpp"
+#include "editor/uv_edit.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
 #include "geometry/cage_resolver.hpp"

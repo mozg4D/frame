@@ -1085,42 +1085,6 @@ std::vector<std::string> SceneStore::patchCellKeysForEntity(EntityId id) const {
     return keys;
 }
 
-static std::string unqualifiedKey(std::string_view key) {
-    std::string result;
-    while (!key.empty()) {
-        const auto comma = key.find(',');
-        const auto edge = key.substr(0, comma);
-        if (!result.empty()) result += ',';
-        const auto bar = edge.find('|');
-        result.append(bar == edge.npos ? edge : edge.substr(bar + 1));
-        if (comma == key.npos) break;
-        key.remove_prefix(comma + 1);
-    }
-    return result;
-}
-
-PatchCellIndex::PatchCellIndex(std::vector<std::string> source) : keys(std::move(source)) {
-    byKey.reserve(keys.size());
-    for (u32 i = 0; i < keys.size(); ++i) {
-        if (keys[i].empty()) continue;
-        const auto insert = [&](const std::string& key) {
-            auto [it, added] = byKey.emplace(key, i);
-            if (!added && it->second != i) it->second = kInvalidU32;
-        };
-        insert(keys[i]);
-        if (keys[i].contains('|')) insert(unqualifiedKey(keys[i]));
-    }
-}
-
-u32 PatchCellIndex::find(const std::string& key) const {
-    auto it = byKey.find(key);
-    // A deleted Instance must not transfer its tint to a surviving sibling.
-    const auto edge = key.find('|');
-    if (it == byKey.end() && edge != std::string::npos && key.find('/') > edge)
-        it = byKey.find(unqualifiedKey(key));
-    return it == byKey.end() ? kInvalidU32 : it->second;
-}
-
 static bool capturePatchMask(MaterialFaceTag& tag, const CanonicalMesh& mesh, const PatchCellIndex& index) {
     if (tag.faceIndices.empty() || tag.hasCells() || mesh.triCellIds.empty()) return false;
     const auto layout = patch_mask::ranges(mesh.triCellIds, index.keys.size());
@@ -1157,149 +1121,123 @@ void SceneStore::resolveMaterialTagCells(EntityId id,
                                          const PatchCellIndex* index) const {
     std::optional<PatchCellIndex> local;
     if (!index) index = &local.emplace(patchCellKeysForEntity(id));
-    std::unordered_set<u32> resolved;
-    auto resolveKeyList = [&](const std::vector<std::string>& reqKeys, const std::vector<u32>& reqCells) {
-        if (!reqKeys.empty()) {
-            for (const auto& key : reqKeys) {
-                const auto ci = index->find(key);
-                if (ci != kInvalidU32) resolved.insert(ci);
-                else if (outMissingKeys) outMissingKeys->push_back(key);
-            }
-        } else for (u32 ci : reqCells) {
-            if (ci < index->keys.size()) resolved.insert(ci);
-            else if (outOutOfRange) outOutOfRange->push_back(ci);
-        }
-    };
 
-    std::vector<std::string> surfNames;
-    if (!tag.surfaceName.empty()) surfNames.push_back(tag.surfaceName);
-    for (const auto& sn : tag.surfaceNames) {
-        if (!sn.empty() && std::find(surfNames.begin(), surfNames.end(), sn) == surfNames.end()) surfNames.push_back(sn);
-    }
-    if (!surfNames.empty()) {
-        const auto* nsList = namedSurfaces(id);
-        for (const auto& sn : surfNames) {
-            const NamedSurfaceDef* found = nullptr;
-            if (nsList) {
-                for (const auto& def : *nsList) {
-                    if (def.name == sn) { found = &def; break; }
-                }
-            }
-            if (!found) {
-                if (outMissingSurfaces) outMissingSurfaces->push_back(sn);
-            } else {
-                resolveKeyList(found->cellKeys, found->cellIndices);
-            }
+    std::vector<std::vector<std::string_view>> surfKeyViews;
+    std::vector<editor::material::NamedSurfaceSpec> surfSpecs;
+    if (const auto* nsList = namedSurfaces(id)) {
+        surfKeyViews.resize(nsList->size());
+        surfSpecs.reserve(nsList->size());
+        for (size_t i = 0; i < nsList->size(); ++i) {
+            surfKeyViews[i].reserve((*nsList)[i].cellKeys.size());
+            for (const auto& k : (*nsList)[i].cellKeys) surfKeyViews[i].emplace_back(k);
+            surfSpecs.push_back({(*nsList)[i].name, (*nsList)[i].cellIndices, surfKeyViews[i]});
         }
     }
-    if (!tag.cellKeys.empty() || !tag.cellIndices.empty()) {
-        resolveKeyList(tag.cellKeys, tag.cellIndices);
-    }
+    std::vector<std::string_view> tagSurfViews, tagKeyViews;
+    tagSurfViews.reserve(tag.surfaceNames.size());
+    for (const auto& sn : tag.surfaceNames) tagSurfViews.emplace_back(sn);
+    tagKeyViews.reserve(tag.cellKeys.size());
+    for (const auto& k : tag.cellKeys) tagKeyViews.emplace_back(k);
 
-    outCells.assign(resolved.begin(), resolved.end());
-    std::sort(outCells.begin(), outCells.end());
+    editor::material::ResolvedTagCells resolved;
+    editor::material::resolveTagCells(*index, surfSpecs, tag.surfaceName, tagSurfViews,
+                                      tag.cellIndices, tagKeyViews, resolved);
+    outCells = std::move(resolved.cellIndices);
+    if (outMissingSurfaces) *outMissingSurfaces = std::move(resolved.missingSurfaces);
+    if (outMissingKeys) *outMissingKeys = std::move(resolved.missingKeys);
+    if (outOutOfRange) *outOutOfRange = std::move(resolved.outOfRangeCells);
 }
 
 std::vector<MaterialDiagnosticWarning> SceneStore::validateMaterials(const std::vector<CanonicalMesh>* meshes,
                                                                      EntityId filterEntity) const {
-    std::vector<MaterialDiagnosticWarning> warnings;
+    struct OwnedObjData {
+        std::string                                     hash;
+        std::optional<PatchCellIndex>                   index;
+        std::vector<std::vector<std::string_view>>      surfKeyViews;
+        std::vector<editor::material::NamedSurfaceSpec> surfSpecs;
+        std::vector<std::string>                        tagUids;
+        std::vector<std::vector<std::string_view>>      tagSurfViews;
+        std::vector<std::vector<std::string_view>>      tagKeyViews;
+        std::vector<editor::material::DiagnosticTagInput> tagSpecs;
+    };
     const u32 n = count();
+    std::vector<OwnedObjData> storage;
+    std::vector<u32> slots;
+    storage.reserve(filterEntity.isValid() ? 1u : n);
+    slots.reserve(filterEntity.isValid() ? 1u : n);
     for (u32 i = 0; i < n; ++i) {
         const EntityId eid = entityIds_[i];
         if (filterEntity.isValid() && eid != filterEntity) continue;
-        const std::string eHash = guids_[i].toHex();
-        const std::string& eName = names_[i];
-        const u32 mi = meshIndices_[i];
-        const CanonicalMesh* cm = (meshes && mi < meshes->size()) ? &(*meshes)[mi] : nullptr;
-        const size_t triCount = cm ? (cm->indices.size() / 3u) : 0u;
         const auto* tags = materialTags(eid);
         const auto* defs = namedSurfaces(eid);
         if (!tags && !defs) continue;
-        std::optional<PatchCellIndex> index;
-        if (defs || (tags && std::ranges::any_of(*tags, &MaterialFaceTag::hasCells)))
-            index.emplace(patchCellKeysForEntity(eid));
-
-        // 1. Validate named surfaces defined on this entity
+        auto& o = storage.emplace_back();
+        slots.push_back(i);
+        o.hash = guids_[i].toHex();
+        if (defs || (tags && std::ranges::any_of(*tags, &MaterialFaceTag::hasCells))) {
+            o.index.emplace(patchCellKeysForEntity(eid));
+        }
         if (defs) {
-            for (const auto& def : *defs) {
-                std::vector<std::string> missingK;
-                std::vector<u32> badIdx, resolved;
-                MaterialFaceTag surface;
-                surface.surfaceName = def.name;
-                resolveMaterialTagCells(eid, surface, resolved, nullptr, &missingK, &badIdx, &*index);
-                if (!missingK.empty() || !badIdx.empty()) {
-                    MaterialDiagnosticWarning w{};
-                    w.entityHash = eHash;
-                    w.entityName = eName;
-                    w.kind = !missingK.empty() ? "missing-cell-key" : "out-of-range-cell";
-                    w.surface = def.name;
-                    w.missingKeys = std::move(missingK);
-                    w.outOfRangeCells = std::move(badIdx);
-                    w.message = "Named surface '" + def.name + "' has unresolved patch cells";
-                    warnings.push_back(std::move(w));
-                }
+            o.surfKeyViews.resize(defs->size());
+            o.surfSpecs.reserve(defs->size());
+            for (size_t di = 0; di < defs->size(); ++di) {
+                o.surfKeyViews[di].reserve((*defs)[di].cellKeys.size());
+                for (const auto& k : (*defs)[di].cellKeys) o.surfKeyViews[di].emplace_back(k);
+                o.surfSpecs.push_back({(*defs)[di].name, (*defs)[di].cellIndices, o.surfKeyViews[di]});
             }
         }
-
-        // 2. Validate material tags on this entity
         if (tags) {
-            for (const auto& tag : *tags) {
-                const std::string tUid = tag.tagUid.isValid() ? tag.tagUid.toHex() : "";
-                if (tag.materialId >= materials_.size()) {
-                    MaterialDiagnosticWarning w{};
-                    w.entityHash = eHash; w.entityName = eName; w.tagUid = tUid;
-                    w.kind = "missing-material";
-                    w.message = "Material tag references missing material slot";
-                    warnings.push_back(std::move(w));
-                    continue;
+            const u32 mi = meshIndices_[i];
+            const CanonicalMesh* cm = (meshes && mi < meshes->size()) ? &(*meshes)[mi] : nullptr;
+            const size_t triCount = cm ? (cm->indices.size() / 3u) : 0u;
+            o.tagUids.resize(tags->size());
+            o.tagSurfViews.resize(tags->size());
+            o.tagKeyViews.resize(tags->size());
+            o.tagSpecs.reserve(tags->size());
+            for (size_t ti = 0; ti < tags->size(); ++ti) {
+                const auto& t = (*tags)[ti];
+                o.tagUids[ti] = t.tagUid.isValid() ? t.tagUid.toHex() : "";
+                o.tagSurfViews[ti].reserve(t.surfaceNames.size());
+                for (const auto& sn : t.surfaceNames) o.tagSurfViews[ti].emplace_back(sn);
+                o.tagKeyViews[ti].reserve(t.cellKeys.size());
+                for (const auto& k : t.cellKeys) o.tagKeyViews[ti].emplace_back(k);
+                bool anyOob = false;
+                if (!t.hasCells() && !t.faceIndices.empty() && cm != nullptr) {
+                    for (u32 fi : t.faceIndices) if (fi >= triCount) { anyOob = true; break; }
                 }
-                if (tag.hasCells()) {
-                    std::vector<u32> resolvedCells;
-                    std::vector<std::string> missSurf, missKeys;
-                    std::vector<u32> badCells;
-                    resolveMaterialTagCells(eid, tag, resolvedCells, &missSurf, &missKeys, &badCells, &*index);
-                    for (const auto& ms : missSurf) {
-                        MaterialDiagnosticWarning w{};
-                        w.entityHash = eHash; w.entityName = eName; w.tagUid = tUid; w.surface = ms;
-                        w.kind = "missing-surface";
-                        w.message = "Material tag references undefined named surface '" + ms + "'";
-                        warnings.push_back(std::move(w));
-                    }
-                    if (!missKeys.empty()) {
-                        MaterialDiagnosticWarning w{};
-                        w.entityHash = eHash; w.entityName = eName; w.tagUid = tUid; w.surface = tag.surfaceName;
-                        w.kind = "missing-cell-key";
-                        w.missingKeys = std::move(missKeys);
-                        w.message = "Material tag references patch cell keys missing after rebuild";
-                        warnings.push_back(std::move(w));
-                    }
-                    if (!badCells.empty()) {
-                        MaterialDiagnosticWarning w{};
-                        w.entityHash = eHash; w.entityName = eName; w.tagUid = tUid; w.surface = tag.surfaceName;
-                        w.kind = "out-of-range-cell";
-                        w.outOfRangeCells = std::move(badCells);
-                        w.message = "Material tag references patch cell indices out of range";
-                        warnings.push_back(std::move(w));
-                    }
-                } else if (!tag.faceIndices.empty() && cm != nullptr) {
-                    const u32 expectedBytes = static_cast<u32>((triCount + 7u) / 8u);
-                    bool anyOob = false;
-                    for (u32 fi : tag.faceIndices) if (fi >= triCount) { anyOob = true; break; }
-                    if (anyOob || (tag.maskTriangleCount && tag.maskTriangleCount != triCount) ||
-                        (tag.authoredFaceMaskBytes != 0u && tag.authoredFaceMaskBytes != expectedBytes)) {
-                        MaterialDiagnosticWarning w{};
-                        w.entityHash = eHash; w.entityName = eName; w.tagUid = tUid;
-                        w.kind = "stale-face-mask";
-                        w.message = "Triangle material mask size (" + std::to_string(tag.authoredFaceMaskBytes) +
-                                    " B) does not match current mesh (" + std::to_string(expectedBytes) + " B / " +
-                                    std::to_string(triCount) + " tris)";
-                        warnings.push_back(std::move(w));
-                    }
-                }
+                editor::material::DiagnosticTagInput dt{};
+                dt.tagUid             = o.tagUids[ti];
+                dt.validMaterial      = (t.materialId < materials_.size());
+                dt.hasPersistentCells = t.hasCells();
+                dt.surfaceName        = t.surfaceName;
+                dt.surfaceNames       = o.tagSurfViews[ti];
+                dt.cellIndices        = t.cellIndices;
+                dt.cellKeys           = o.tagKeyViews[ti];
+                dt.hasFaceMask        = (!t.hasCells() && !t.faceIndices.empty());
+                dt.anyFaceOob         = anyOob;
+                dt.maskActualBytes    = t.authoredFaceMaskBytes;
+                dt.maskTriangleCount  = t.maskTriangleCount;
+                o.tagSpecs.push_back(dt);
             }
         }
     }
-    return warnings;
+    std::vector<editor::material::DiagnosticObjectInput> inputs;
+    inputs.reserve(storage.size());
+    for (size_t k = 0; k < storage.size(); ++k) {
+        const u32 sl = slots[k];
+        const u32 mi = meshIndices_[sl];
+        const CanonicalMesh* cm = (meshes && mi < meshes->size()) ? &(*meshes)[mi] : nullptr;
+        editor::material::DiagnosticObjectInput inp{};
+        inp.entityHash    = storage[k].hash;
+        inp.entityName    = names_[sl];
+        inp.hasMesh       = (cm != nullptr);
+        inp.triangleCount = cm ? static_cast<u32>(cm->indices.size() / 3u) : 0u;
+        inp.cellIndex     = storage[k].index ? &*storage[k].index : nullptr;
+        inp.surfaces      = storage[k].surfSpecs;
+        inp.tags          = storage[k].tagSpecs;
+        inputs.push_back(inp);
+    }
+    return editor::material::diagnoseMaterials(inputs).warnings;
 }
 
 void SceneStore::applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh, const PatchCellIndex* index) const {

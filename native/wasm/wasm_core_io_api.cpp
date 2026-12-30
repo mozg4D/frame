@@ -12,7 +12,10 @@
 #include "editor/copy_edit.hpp"
 #include "editor/convert_edit.hpp"
 #include "editor/component_selection.hpp"
+#include "editor/material_edit.hpp"
+#include "editor/uv_edit.hpp"
 #include "editor/inspection.hpp"
+#include "geometry/normal_map_kernel.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
 #include "editor/pixel_plan.hpp"
@@ -31,6 +34,7 @@
 #include "io/hash_codec.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -4230,4 +4234,815 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_viewport_sel_policy_v1(u32 queryKind, cons
 
     setLastError("Unknown viewport policy query");
     return kInvalidU32;
+}
+
+// =============================================================================
+// U5a: Portable Material Validation, Patch Tags/Surfaces, Shelf, Appearance,
+//      UV Planning & Normal-Map Settings (Zero-JSON Binary ABI)
+// =============================================================================
+
+namespace {
+
+inline bool readU32Packet(const uint8_t* p, size_t total, size_t& off, uint32_t& out) noexcept {
+    if (total < off || total - off < 4u) return false;
+    std::memcpy(&out, p + off, 4u);
+    off += 4u;
+    return true;
+}
+
+inline bool readI64Packet(const uint8_t* p, size_t total, size_t& off, int64_t& out) noexcept {
+    if (total < off || total - off < 8u) return false;
+    std::memcpy(&out, p + off, 8u);
+    off += 8u;
+    return true;
+}
+
+inline bool readF64Packet(const uint8_t* p, size_t total, size_t& off, double& out) noexcept {
+    if (total < off || total - off < 8u) return false;
+    std::memcpy(&out, p + off, 8u);
+    off += 8u;
+    return true;
+}
+
+inline bool readStrViewPacket(const uint8_t* p, size_t total, size_t& off, std::string_view& out) noexcept {
+    uint32_t len = 0u;
+    if (!readU32Packet(p, total, off, len) || len > total - off) return false;
+    out = std::string_view(reinterpret_cast<const char*>(p + off), len);
+    off += len;
+    return true;
+}
+
+inline void appendU32Le(std::vector<uint8_t>& out, uint32_t v) {
+    const size_t at = out.size();
+    out.resize(at + 4u);
+    std::memcpy(out.data() + at, &v, 4u);
+}
+
+inline void appendF64Le(std::vector<uint8_t>& out, double v) {
+    const size_t at = out.size();
+    out.resize(at + 8u);
+    std::memcpy(out.data() + at, &v, 8u);
+}
+
+inline void appendF32Le(std::vector<uint8_t>& out, float v) {
+    const size_t at = out.size();
+    out.resize(at + 4u);
+    std::memcpy(out.data() + at, &v, 4u);
+}
+
+inline void appendStrPacket(std::vector<uint8_t>& out, std::string_view s) {
+    appendU32Le(out, static_cast<uint32_t>(s.size()));
+    if (!s.empty()) {
+        const auto* b = reinterpret_cast<const uint8_t*>(s.data());
+        out.insert(out.end(), b, b + s.size());
+    }
+}
+
+constexpr uint32_t kU5aMaxItems = 1u << 22;
+
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_material_validate_v1(uint32_t op, const uint8_t* data, uint32_t bytes) {
+    using namespace frame;
+    using namespace frame::editor::material;
+    setLastError("");
+    if (!validInputBytes(data, bytes)) { setLastError("Invalid material validate buffer"); return 0u; }
+
+    std::vector<uint8_t> out;
+    if (op == 0u) {
+        // numericOptions(keyUtf8) -> 40 bytes
+        const std::string_view key = bytes ? std::string_view(reinterpret_cast<const char*>(data), bytes) : std::string_view{};
+        const NumericOptions opt = numericOptions(key);
+        out.reserve(40u);
+        appendU32Le(out, opt.valid ? 1u : 0u);
+        appendU32Le(out, opt.prec);
+        appendU32Le(out, opt.hasStepFixed ? 1u : 0u);
+        appendU32Le(out, 0u);
+        appendF64Le(out, opt.min);
+        appendF64Le(out, opt.max);
+        appendF64Le(out, opt.minStep);
+        appendF64Le(out, opt.stepFixed);
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 1u) {
+        // validateCreate: flags(u32), existingCount(u32), nameLen(u32), paramCount(u32), nameBytes, params...
+        size_t off = 0u;
+        uint32_t flags = 0u, existingCount = 0u, nameLen = 0u, paramCount = 0u;
+        if (!readU32Packet(data, bytes, off, flags) ||
+            !readU32Packet(data, bytes, off, existingCount) ||
+            !readU32Packet(data, bytes, off, nameLen) ||
+            !readU32Packet(data, bytes, off, paramCount) ||
+            nameLen > bytes - off || paramCount > 256u) {
+            setLastError("Malformed material.create packet");
+            return 0u;
+        }
+        std::optional<std::string_view> rawName;
+        if (flags & 1u) rawName = std::string_view(reinterpret_cast<const char*>(data + off), nameLen);
+        off += nameLen;
+        hash::FrameValue paramsVal = hash::FrameValue::makeObject();
+        const bool hasParams = (flags & 4u) != 0u;
+        for (uint32_t i = 0u; i < paramCount; ++i) {
+            std::string_view k;
+            if (!readStrViewPacket(data, bytes, off, k) || bytes - off < 9u) {
+                setLastError("Malformed material.create param");
+                return 0u;
+            }
+            const uint8_t kind = data[off++];
+            double v = 0.0;
+            std::memcpy(&v, data + off, 8u);
+            off += 8u;
+            if (kind == 0u) paramsVal.objectVal.emplace_back(std::string(k), hash::FrameValue::makeNumber(v));
+            else paramsVal.objectVal.emplace_back(std::string(k), hash::FrameValue::makeString("invalid"));
+        }
+        MaterialRecord rec{};
+        std::string err;
+        const Status st = validateCreate(hasParams ? &paramsVal : nullptr, rawName, (flags & 2u) != 0u, existingCount, rec, err);
+        const auto arr = rec.toParamsArray();
+        out.reserve(16u + 160u + err.size() + rec.name.size());
+        appendU32Le(out, static_cast<uint32_t>(st));
+        appendU32Le(out, static_cast<uint32_t>(err.size()));
+        appendU32Le(out, static_cast<uint32_t>(rec.name.size()));
+        appendU32Le(out, 0u);
+        for (double p : arr) appendF64Le(out, p);
+        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+        if (!rec.name.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(rec.name.data()), reinterpret_cast<const uint8_t*>(rec.name.data()) + rec.name.size());
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 2u) {
+        // validateRename: isDefault(u32), nameLen(u32), nameBytes
+        size_t off = 0u;
+        uint32_t isDef = 0u, nameLen = 0u;
+        if (!readU32Packet(data, bytes, off, isDef) || !readU32Packet(data, bytes, off, nameLen) || nameLen > bytes - off) {
+            setLastError("Malformed material.rename packet");
+            return 0u;
+        }
+        const std::string_view raw(reinterpret_cast<const char*>(data + off), nameLen);
+        std::string trimmed, err;
+        const Status st = validateRename(raw, isDef != 0u, trimmed, err);
+        out.reserve(12u + err.size() + trimmed.size());
+        appendU32Le(out, static_cast<uint32_t>(st));
+        appendU32Le(out, static_cast<uint32_t>(err.size()));
+        appendU32Le(out, static_cast<uint32_t>(trimmed.size()));
+        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+        if (!trimmed.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(trimmed.data()), reinterpret_cast<const uint8_t*>(trimmed.data()) + trimmed.size());
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 3u) {
+        // planAndApplyTextureEdit: 13*u32 row + slot + imageToken + channel + flags + sourceCount = 72 bytes
+        if (bytes != 72u) { setLastError("Invalid texture edit packet size"); return 0u; }
+        uint32_t w[18]{};
+        std::memcpy(w, data, 72u);
+        MaterialRecord mat{};
+        for (uint32_t i = 0u; i < kMapSlotCount; ++i) mat.mapAssets[i] = w[i];
+        mat.opacityChannel = w[8];
+        mat.roughChannel   = w[9];
+        mat.metalChannel   = w[10];
+        mat.aoChannel      = w[11];
+        mat.alphaMode      = w[12];
+        const uint32_t flags = w[16];
+        mat.bump = (flags & 16u) ? 1.0 : 0.0;
+        TextureEditRequest req{};
+        req.slot        = w[13];
+        req.imageToken  = w[14];
+        req.channel     = w[15];
+        req.packed      = (flags & 1u) != 0u;
+        req.hasUv       = (flags & 2u) != 0u;
+        req.load        = (flags & 4u) != 0u;
+        req.alpha       = (flags & 8u) != 0u;
+        req.isDefault   = (flags & 32u) != 0u;
+        req.remove      = (flags & 64u) != 0u;
+        req.numeric     = (flags & 128u) != 0u;
+        req.hasChannel  = (flags & 256u) != 0u;
+        req.sourceCount = w[17];
+        bool changed = false, initBump = false;
+        std::string err;
+        const Status st = planAndApplyTextureEdit(mat, req, changed, initBump, err);
+        out.reserve(68u + err.size());
+        appendU32Le(out, static_cast<uint32_t>(st));
+        appendU32Le(out, changed ? 1u : 0u);
+        appendU32Le(out, initBump ? 1u : 0u);
+        appendU32Le(out, static_cast<uint32_t>(err.size()));
+        for (uint32_t i = 0u; i < kMapSlotCount; ++i) appendU32Le(out, mat.mapAssets[i]);
+        appendU32Le(out, mat.opacityChannel);
+        appendU32Le(out, mat.roughChannel);
+        appendU32Le(out, mat.metalChannel);
+        appendU32Le(out, mat.aoChannel);
+        appendU32Le(out, mat.alphaMode);
+        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 4u) {
+        // parseTextureSlot (sub=0) or parseTextureChannel (sub=1)
+        size_t off = 0u;
+        uint32_t sub = 0u;
+        std::string_view raw;
+        if (!readU32Packet(data, bytes, off, sub) || !readStrViewPacket(data, bytes, off, raw)) {
+            setLastError("Malformed slot/channel packet");
+            return 0u;
+        }
+        uint32_t val = kInvalidU32;
+        bool ok = false, isNum = false;
+        if (sub == 0u) ok = parseTextureSlot(raw, val, isNum);
+        else if (sub == 1u) ok = parseTextureChannel(raw, val);
+        out.reserve(12u);
+        appendU32Le(out, ok ? 1u : 0u);
+        appendU32Le(out, val);
+        appendU32Le(out, isNum ? 1u : 0u);
+        return storeBytesResult(std::move(out));
+    }
+    setLastError("Unknown material validate op");
+    return 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_material_tags_plan_v1(uint32_t op, const uint8_t* data, uint32_t bytes) {
+    using namespace frame;
+    using namespace frame::editor::material;
+    setLastError("");
+    if (!validInputBytes(data, bytes)) { setLastError("Invalid material tags buffer"); return 0u; }
+    size_t off = 0u;
+    std::vector<uint8_t> out;
+
+    auto readStrList = [&](std::vector<std::string_view>& dst) -> bool {
+        uint32_t n = 0u;
+        if (!readU32Packet(data, bytes, off, n) || n > kU5aMaxItems || (bytes - off) / 4u < n) return false;
+        dst.resize(n);
+        for (uint32_t i = 0u; i < n; ++i) if (!readStrViewPacket(data, bytes, off, dst[i])) return false;
+        return true;
+    };
+    auto readU32List = [&](std::vector<uint32_t>& dst) -> bool {
+        uint32_t n = 0u;
+        if (!readU32Packet(data, bytes, off, n) || n > kU5aMaxItems || (bytes - off) / 4u < n) return false;
+        dst.resize(n);
+        if (n > 0u) { std::memcpy(dst.data(), data + off, static_cast<size_t>(n) * 4u); off += static_cast<size_t>(n) * 4u; }
+        return true;
+    };
+
+    if (op == 0u) {
+        // resolveTagCells
+        std::vector<std::string_view> cellKeyViews;
+        if (!readStrList(cellKeyViews)) { setLastError("Malformed cell keys"); return 0u; }
+        std::vector<std::string> ownedKeys;
+        ownedKeys.reserve(cellKeyViews.size());
+        for (auto sv : cellKeyViews) ownedKeys.emplace_back(sv);
+        PatchCellIndex index(std::move(ownedKeys));
+
+        uint32_t surfCount = 0u;
+        if (!readU32Packet(data, bytes, off, surfCount) || surfCount > kU5aMaxItems || (bytes - off) / 12u < surfCount) { setLastError("Malformed surfaces"); return 0u; }
+        std::vector<std::vector<uint32_t>> surfCells(surfCount);
+        std::vector<std::vector<std::string_view>> surfKeys(surfCount);
+        std::vector<NamedSurfaceSpec> surfs(surfCount);
+        for (uint32_t i = 0u; i < surfCount; ++i) {
+            std::string_view sName;
+            if (!readStrViewPacket(data, bytes, off, sName) || !readU32List(surfCells[i]) || !readStrList(surfKeys[i])) {
+                setLastError("Malformed surface entry");
+                return 0u;
+            }
+            surfs[i] = {sName, surfCells[i], surfKeys[i]};
+        }
+        std::string_view tagSurf;
+        std::vector<std::string_view> tagSurfs, tagKeys;
+        std::vector<uint32_t> tagCells;
+        if (!readStrViewPacket(data, bytes, off, tagSurf) || !readStrList(tagSurfs) ||
+            !readU32List(tagCells) || !readStrList(tagKeys)) {
+            setLastError("Malformed tag cell spec");
+            return 0u;
+        }
+        ResolvedTagCells res;
+        resolveTagCells(index, surfs, tagSurf, tagSurfs, tagCells, tagKeys, res);
+        appendU32Le(out, static_cast<uint32_t>(res.cellIndices.size()));
+        for (u32 ci : res.cellIndices) appendU32Le(out, ci);
+        appendU32Le(out, static_cast<uint32_t>(res.missingSurfaces.size()));
+        for (const auto& s : res.missingSurfaces) appendStrPacket(out, s);
+        appendU32Le(out, static_cast<uint32_t>(res.missingKeys.size()));
+        for (const auto& s : res.missingKeys) appendStrPacket(out, s);
+        appendU32Le(out, static_cast<uint32_t>(res.outOfRangeCells.size()));
+        for (u32 ci : res.outOfRangeCells) appendU32Le(out, ci);
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 1u) {
+        // resolveCellsArgument
+        std::vector<std::string_view> cellKeyViews;
+        if (!readStrList(cellKeyViews)) { setLastError("Malformed cell keys"); return 0u; }
+        std::vector<std::string> ownedKeys;
+        ownedKeys.reserve(cellKeyViews.size());
+        for (auto sv : cellKeyViews) ownedKeys.emplace_back(sv);
+        PatchCellIndex index(std::move(ownedKeys));
+
+        uint32_t itemCount = 0u;
+        if (!readU32Packet(data, bytes, off, itemCount) || itemCount > kU5aMaxItems || (bytes - off) / 5u < itemCount) { setLastError("Malformed cell arg items"); return 0u; }
+        std::vector<CellArgItem> items(itemCount);
+        for (uint32_t i = 0u; i < itemCount; ++i) {
+            if (off >= bytes) { setLastError("Truncated cell arg item"); return 0u; }
+            const uint8_t isStr = data[off++];
+            items[i].isString = (isStr != 0u);
+            if (items[i].isString) {
+                if (!readStrViewPacket(data, bytes, off, items[i].strVal)) { setLastError("Truncated cell key item"); return 0u; }
+            } else {
+                if (!readI64Packet(data, bytes, off, items[i].intVal)) { setLastError("Truncated cell index item"); return 0u; }
+            }
+        }
+        std::vector<u32> cells;
+        std::vector<std::string> keys;
+        std::string err;
+        const Status st = resolveCellsArgument(index, items, cells, keys, err);
+        appendU32Le(out, static_cast<uint32_t>(st));
+        appendU32Le(out, static_cast<uint32_t>(err.size()));
+        appendU32Le(out, static_cast<uint32_t>(cells.size()));
+        appendU32Le(out, static_cast<uint32_t>(keys.size()));
+        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+        for (u32 ci : cells) appendU32Le(out, ci);
+        for (const auto& k : keys) appendStrPacket(out, k);
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 2u) {
+        // validateNamedSurfaceName
+        const std::string_view name = bytes ? std::string_view(reinterpret_cast<const char*>(data), bytes) : std::string_view{};
+        std::string err;
+        const bool ok = validateNamedSurfaceName(name, err);
+        appendU32Le(out, ok ? 1u : 0u);
+        appendU32Le(out, static_cast<uint32_t>(err.size()));
+        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 3u) {
+        // diagnoseMaterials
+        uint32_t objCount = 0u;
+        if (!readU32Packet(data, bytes, off, objCount) || objCount > kU5aMaxItems || (bytes - off) / 28u < objCount) { setLastError("Malformed diag objects"); return 0u; }
+        struct ObjHold {
+            std::string_view hash, name;
+            bool hasMesh = false;
+            u32 triCount = 0u;
+            PatchCellIndex index;
+            std::vector<std::vector<u32>> surfCells;
+            std::vector<std::vector<std::string_view>> surfKeys;
+            std::vector<NamedSurfaceSpec> surfs;
+            std::vector<std::vector<std::string_view>> tagSurfs, tagKeys;
+            std::vector<std::vector<u32>> tagCells;
+            std::vector<DiagnosticTagInput> tags;
+        };
+        std::vector<ObjHold> holds(objCount);
+        for (uint32_t oi = 0u; oi < objCount; ++oi) {
+            auto& h = holds[oi];
+            uint32_t hasMesh = 0u, triCount = 0u;
+            std::vector<std::string_view> cellKeyViews;
+            if (!readStrViewPacket(data, bytes, off, h.hash) ||
+                !readStrViewPacket(data, bytes, off, h.name) ||
+                !readU32Packet(data, bytes, off, hasMesh) ||
+                !readU32Packet(data, bytes, off, triCount) ||
+                !readStrList(cellKeyViews)) {
+                setLastError("Malformed diag object header");
+                return 0u;
+            }
+            h.hasMesh = (hasMesh != 0u);
+            h.triCount = triCount;
+            std::vector<std::string> ownedKeys;
+            ownedKeys.reserve(cellKeyViews.size());
+            for (auto sv : cellKeyViews) ownedKeys.emplace_back(sv);
+            h.index = PatchCellIndex(std::move(ownedKeys));
+
+            uint32_t surfCount = 0u;
+            if (!readU32Packet(data, bytes, off, surfCount) || surfCount > kU5aMaxItems || (bytes - off) / 12u < surfCount) { setLastError("Malformed diag surfaces"); return 0u; }
+            h.surfCells.resize(surfCount);
+            h.surfKeys.resize(surfCount);
+            h.surfs.resize(surfCount);
+            for (uint32_t si = 0u; si < surfCount; ++si) {
+                std::string_view sName;
+                if (!readStrViewPacket(data, bytes, off, sName) || !readU32List(h.surfCells[si]) || !readStrList(h.surfKeys[si])) {
+                    setLastError("Malformed diag surface");
+                    return 0u;
+                }
+                h.surfs[si] = {sName, h.surfCells[si], h.surfKeys[si]};
+            }
+            uint32_t tagCount = 0u;
+            if (!readU32Packet(data, bytes, off, tagCount) || tagCount > kU5aMaxItems || (bytes - off) / 32u < tagCount) { setLastError("Malformed diag tags"); return 0u; }
+            h.tagSurfs.resize(tagCount);
+            h.tagKeys.resize(tagCount);
+            h.tagCells.resize(tagCount);
+            h.tags.resize(tagCount);
+            for (uint32_t ti = 0u; ti < tagCount; ++ti) {
+                std::string_view tUid, sName;
+                uint32_t tFlags = 0u, maskBytes = 0u, maskTris = 0u;
+                if (!readStrViewPacket(data, bytes, off, tUid) ||
+                    !readU32Packet(data, bytes, off, tFlags) ||
+                    !readU32Packet(data, bytes, off, maskBytes) ||
+                    !readU32Packet(data, bytes, off, maskTris) ||
+                    !readStrViewPacket(data, bytes, off, sName) ||
+                    !readStrList(h.tagSurfs[ti]) ||
+                    !readU32List(h.tagCells[ti]) ||
+                    !readStrList(h.tagKeys[ti])) {
+                    setLastError("Malformed diag tag");
+                    return 0u;
+                }
+                DiagnosticTagInput dt{};
+                dt.tagUid             = tUid;
+                dt.validMaterial      = (tFlags & 1u) != 0u;
+                dt.hasPersistentCells = (tFlags & 2u) != 0u;
+                dt.hasFaceMask        = (tFlags & 4u) != 0u;
+                dt.stalePatch         = (tFlags & 8u) != 0u;
+                dt.anyFaceOob         = (tFlags & 16u) != 0u;
+                dt.maskActualBytes    = maskBytes;
+                dt.maskTriangleCount  = maskTris;
+                dt.surfaceName        = sName;
+                dt.surfaceNames       = h.tagSurfs[ti];
+                dt.cellIndices        = h.tagCells[ti];
+                dt.cellKeys           = h.tagKeys[ti];
+                h.tags[ti]            = dt;
+            }
+        }
+        std::vector<DiagnosticObjectInput> inputs;
+        inputs.reserve(objCount);
+        for (const auto& h : holds) {
+            inputs.push_back({h.hash, h.name, h.hasMesh, h.triCount, &h.index, h.surfs, h.tags});
+        }
+        const DiagnosticReport rep = diagnoseMaterials(inputs);
+        appendU32Le(out, rep.ok ? 1u : 0u);
+        appendU32Le(out, rep.checkedObjects);
+        appendU32Le(out, rep.checkedTags);
+        appendU32Le(out, rep.checkedSurfaces);
+        appendU32Le(out, static_cast<uint32_t>(rep.warnings.size()));
+        for (const auto& w : rep.warnings) {
+            appendStrPacket(out, w.entityHash);
+            appendStrPacket(out, w.entityName);
+            appendStrPacket(out, w.kind);
+            appendStrPacket(out, w.tagUid);
+            appendStrPacket(out, w.surface);
+            appendStrPacket(out, w.message);
+            appendU32Le(out, static_cast<uint32_t>(w.missingKeys.size()));
+            for (const auto& k : w.missingKeys) appendStrPacket(out, k);
+            appendU32Le(out, static_cast<uint32_t>(w.outOfRangeCells.size()));
+            for (u32 c : w.outOfRangeCells) appendU32Le(out, c);
+        }
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 4u) {
+        // canonicalPatchCellKey batch
+        uint32_t cellCount = 0u;
+        if (!readU32Packet(data, bytes, off, cellCount) || cellCount > kU5aMaxItems) { setLastError("Malformed canonical key batch"); return 0u; }
+        appendU32Le(out, cellCount);
+        std::vector<std::string_view> edges;
+        for (uint32_t ci = 0u; ci < cellCount; ++ci) {
+            if (!readStrList(edges)) { setLastError("Malformed edge list"); return 0u; }
+            appendStrPacket(out, canonicalPatchCellKey(edges));
+        }
+        return storeBytesResult(std::move(out));
+    }
+    setLastError("Unknown material tags op");
+    return 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_material_shelf_plan_v1(uint32_t op, const uint8_t* data, uint32_t bytes) {
+    using namespace frame;
+    using namespace frame::editor::material;
+    setLastError("");
+    if (!validInputBytes(data, bytes)) { setLastError("Invalid material shelf buffer"); return 0u; }
+    size_t off = 0u;
+    std::vector<uint8_t> out;
+
+    if (op == 0u) {
+        // planMaterialAliases: u32 count, u32 pad, ShelfAliasRow rows[count]
+        uint32_t count = 0u, pad = 0u;
+        if (!readU32Packet(data, bytes, off, count) || !readU32Packet(data, bytes, off, pad) ||
+            count > kU5aMaxItems || (bytes - off) / sizeof(ShelfAliasRow) < count) {
+            setLastError("Malformed material alias table");
+            return 0u;
+        }
+        std::vector<ShelfAliasRow> rows(count);
+        if (count > 0u) std::memcpy(rows.data(), data + off, static_cast<size_t>(count) * sizeof(ShelfAliasRow));
+        planMaterialAliases(rows);
+        out.reserve(4u + static_cast<size_t>(count) * 4u);
+        appendU32Le(out, count);
+        for (const auto& r : rows) appendU32Le(out, r.alias);
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 1u) {
+        // shouldAutoSplitMaterial (16 bytes)
+        if (bytes != 16u) { setLastError("Invalid auto-split packet"); return 0u; }
+        uint32_t w[4]{};
+        std::memcpy(w, data, 16u);
+        AutoSplitInput in{};
+        in.isDefault      = (w[0] & 1u) != 0u;
+        in.ongoingEdit    = (w[0] & 2u) != 0u;
+        in.inBatch        = (w[0] & 4u) != 0u;
+        in.hasTargetOwner = (w[0] & 8u) != 0u;
+        in.hasTargetTag   = (w[0] & 16u) != 0u;
+        in.userCount      = w[1];
+        in.targetCount    = w[2];
+        appendU32Le(out, shouldAutoSplitMaterial(in) ? 1u : 0u);
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 2u) {
+        // planMaterialCleanup: u32 count, u32 defaultIdx, u8 isUsed[count] padded to 8B, ShelfAliasRow rows[count]
+        uint32_t count = 0u, defaultIdx = 0u;
+        if (!readU32Packet(data, bytes, off, count) || !readU32Packet(data, bytes, off, defaultIdx) || count > kU5aMaxItems) {
+            setLastError("Malformed cleanup header");
+            return 0u;
+        }
+        const size_t usedBytes = (static_cast<size_t>(count) + 7u) & ~size_t(7u);
+        if (usedBytes > bytes - off || (bytes - off - usedBytes) / sizeof(ShelfAliasRow) < count) {
+            setLastError("Truncated cleanup payload");
+            return 0u;
+        }
+        const std::span<const u8> isUsed(data + off, count);
+        off += usedBytes;
+        std::vector<ShelfAliasRow> rows(count);
+        if (count > 0u) std::memcpy(rows.data(), data + off, static_cast<size_t>(count) * sizeof(ShelfAliasRow));
+        CleanupPlan plan;
+        planMaterialCleanup(rows, defaultIdx, isUsed, plan);
+        out.reserve(4u + static_cast<size_t>(count) * 5u);
+        appendU32Le(out, count);
+        for (u32 r : plan.remap) appendU32Le(out, r);
+        out.insert(out.end(), plan.toDelete.begin(), plan.toDelete.end());
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 3u) {
+        // resolveEffectiveMaterialChains: u32 count, count * {u32 parentIdx, u32 replicaSourceIdx, u32 flags}
+        uint32_t count = 0u;
+        if (!readU32Packet(data, bytes, off, count) || count > kU5aMaxItems || (bytes - off) / 12u < count) {
+            setLastError("Malformed effective material chain packet");
+            return 0u;
+        }
+        std::vector<EffectiveOwnerRow> rows(count);
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint32_t w[3]{};
+            std::memcpy(w, data + off, 12u);
+            off += 12u;
+            rows[i].parentIdx        = w[0];
+            rows[i].replicaSourceIdx = w[1];
+            rows[i].hasOwnTags       = static_cast<u8>(w[2] & 1u);
+            rows[i].hasUnmaskedTags  = static_cast<u8>((w[2] >> 1u) & 1u);
+        }
+        std::vector<EffectiveResolution> res;
+        resolveEffectiveMaterialChains(rows, res);
+        out.reserve(4u + static_cast<size_t>(count) * 8u);
+        appendU32Le(out, count);
+        for (const auto& r : res) {
+            appendU32Le(out, static_cast<uint32_t>(r.kind));
+            appendU32Le(out, r.sourceRow);
+        }
+        return storeBytesResult(std::move(out));
+    }
+    setLastError("Unknown material shelf op");
+    return 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_appearance_report_v1(const uint8_t* data, uint32_t bytes) {
+    using namespace frame;
+    using namespace frame::editor::material;
+    setLastError("");
+    if (bytes < 24u || !validInputBytes(data, bytes) || !data) { setLastError("Malformed appearance report header"); return 0u; }
+    size_t off = 0u;
+    uint32_t cornerCount = 0u, triCount = 0u, hasUv = 0u, reqCornerCount = 0u, reqFaceCount = 0u, tagCount = 0u;
+    if (!readU32Packet(data, bytes, off, cornerCount) ||
+        !readU32Packet(data, bytes, off, triCount) ||
+        !readU32Packet(data, bytes, off, hasUv) ||
+        !readU32Packet(data, bytes, off, reqCornerCount) ||
+        !readU32Packet(data, bytes, off, reqFaceCount) ||
+        !readU32Packet(data, bytes, off, tagCount) ||
+        cornerCount > kU5aMaxItems || reqCornerCount > kU5aMaxItems || reqFaceCount > kU5aMaxItems || tagCount > 65536u) {
+        setLastError("Invalid appearance report dimensions");
+        return 0u;
+    }
+    std::vector<float> uvCopy;
+    if (hasUv != 0u) {
+        const size_t uvFloats = static_cast<size_t>(cornerCount) * 2u;
+        if ((bytes - off) / 4u < uvFloats) { setLastError("Truncated UV buffer"); return 0u; }
+        uvCopy.resize(uvFloats);
+        if (uvFloats > 0u) { std::memcpy(uvCopy.data(), data + off, uvFloats * 4u); off += uvFloats * 4u; }
+    }
+    if ((bytes - off) / 4u < static_cast<size_t>(reqCornerCount) + reqFaceCount) {
+        setLastError("Truncated appearance sample lists");
+        return 0u;
+    }
+    std::vector<uint32_t> reqCorners(reqCornerCount), reqFaces(reqFaceCount);
+    if (reqCornerCount > 0u) { std::memcpy(reqCorners.data(), data + off, static_cast<size_t>(reqCornerCount) * 4u); off += static_cast<size_t>(reqCornerCount) * 4u; }
+    if (reqFaceCount > 0u) { std::memcpy(reqFaces.data(), data + off, static_cast<size_t>(reqFaceCount) * 4u); off += static_cast<size_t>(reqFaceCount) * 4u; }
+
+    if ((bytes - off) / 16u < tagCount) { setLastError("Truncated appearance tags"); return 0u; }
+    std::vector<std::vector<uint32_t>> tagWords(tagCount);
+    std::vector<AppearanceTagInput> tagInputs(tagCount);
+    for (uint32_t ti = 0u; ti < tagCount; ++ti) {
+        std::string_view tUid, mUid;
+        uint32_t hasMask = 0u, wordCount = 0u;
+        if (!readStrViewPacket(data, bytes, off, tUid) ||
+            !readStrViewPacket(data, bytes, off, mUid) ||
+            !readU32Packet(data, bytes, off, hasMask) ||
+            !readU32Packet(data, bytes, off, wordCount) ||
+            wordCount > kU5aMaxItems || (bytes - off) / 4u < wordCount) {
+            setLastError("Malformed appearance tag payload");
+            return 0u;
+        }
+        tagWords[ti].resize(wordCount);
+        if (wordCount > 0u) { std::memcpy(tagWords[ti].data(), data + off, static_cast<size_t>(wordCount) * 4u); off += static_cast<size_t>(wordCount) * 4u; }
+        tagInputs[ti] = {tUid, mUid, hasMask != 0u, tagWords[ti]};
+    }
+
+    AppearanceReport rep;
+    std::string err;
+    const Status st = buildAppearanceReport(cornerCount, triCount, uvCopy, reqCorners, reqFaces, tagInputs, rep, err);
+    std::vector<uint8_t> out;
+    appendU32Le(out, static_cast<uint32_t>(st));
+    appendU32Le(out, static_cast<uint32_t>(err.size()));
+    appendU32Le(out, rep.hasUv ? 1u : 0u);
+    appendU32Le(out, rep.uvCorners);
+    appendU32Le(out, static_cast<uint32_t>(rep.materials.size()));
+    if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+    if (st == Status::Ok) {
+        if (rep.hasUv) {
+            out.insert(out.end(), reinterpret_cast<const uint8_t*>(rep.uvSha256.data()), reinterpret_cast<const uint8_t*>(rep.uvSha256.data()) + 64u);
+            for (const auto& uv : rep.uvSamples) {
+                appendF32Le(out, uv[0]);
+                appendF32Le(out, uv[1]);
+            }
+        }
+        for (const auto& mr : rep.materials) {
+            appendU32Le(out, mr.triangles);
+            out.insert(out.end(), mr.faceSamples.begin(), mr.faceSamples.end());
+        }
+    }
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_uv_plan_v1(uint32_t op, const uint8_t* data, uint32_t bytes) {
+    using namespace frame;
+    using namespace frame::editor::uv;
+    setLastError("");
+    if (!validInputBytes(data, bytes)) { setLastError("Invalid UV plan buffer"); return 0u; }
+    size_t off = 0u;
+    std::vector<uint8_t> out;
+
+    if (op == 0u) {
+        // parseUnwrapRequest: f64 padding, f64 scale, str method, str axis
+        double padding = 0.01, scale = 1.0;
+        std::string_view method, axis;
+        if (!readF64Packet(data, bytes, off, padding) || !readF64Packet(data, bytes, off, scale) ||
+            !readStrViewPacket(data, bytes, off, method) || !readStrViewPacket(data, bytes, off, axis)) {
+            setLastError("Malformed uv.unwrap plan packet");
+            return 0u;
+        }
+        UnwrapPlan plan{};
+        std::string err;
+        const Status st = parseUnwrapRequest(method, axis, padding, scale, plan, err);
+        appendU32Le(out, static_cast<uint32_t>(st));
+        appendU32Le(out, static_cast<uint32_t>(plan.method));
+        appendU32Le(out, plan.axis);
+        appendU32Le(out, static_cast<uint32_t>(err.size()));
+        appendF64Le(out, plan.padding);
+        appendF64Le(out, plan.scale);
+        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 1u) {
+        // validateTransformRequest
+        uint32_t flags = 0u, tLen = 0u, sLen = 0u, pLen = 0u;
+        double rotateDeg = 0.0, padding = 0.01;
+        if (!readU32Packet(data, bytes, off, flags) || !readU32Packet(data, bytes, off, tLen) ||
+            !readU32Packet(data, bytes, off, sLen) || !readU32Packet(data, bytes, off, pLen) ||
+            !readF64Packet(data, bytes, off, rotateDeg) || !readF64Packet(data, bytes, off, padding)) {
+            setLastError("Malformed uv.transform plan packet");
+            return 0u;
+        }
+        TransformPlan plan{};
+        std::string err;
+        Status st = Status::Ok;
+        const bool badExplicit = ((flags & 8u) && tLen != 2u) || ((flags & 16u) && sLen != 1u && sLen != 2u) || ((flags & 32u) && pLen != 2u);
+        if (badExplicit || tLen > 8u || sLen > 8u || pLen > 8u) {
+            st = Status::InvalidArgument;
+            err = "Invalid UV transform vector arguments";
+        } else if ((bytes - off) / 8u < static_cast<size_t>(tLen) + sLen + pLen) {
+            setLastError("Truncated uv.transform plan packet");
+            return 0u;
+        } else {
+            std::vector<double> t(tLen), s(sLen), p(pLen);
+            for (uint32_t i = 0u; i < tLen; ++i) readF64Packet(data, bytes, off, t[i]);
+            for (uint32_t i = 0u; i < sLen; ++i) readF64Packet(data, bytes, off, s[i]);
+            for (uint32_t i = 0u; i < pLen; ++i) readF64Packet(data, bytes, off, p[i]);
+            st = validateTransformRequest(t, s, (flags & 1u) != 0u, (flags & 2u) != 0u,
+                                          rotateDeg, p, (flags & 4u) != 0u, padding, plan, err);
+        }
+        appendU32Le(out, static_cast<uint32_t>(st));
+        appendU32Le(out, plan.hasPivot ? 1u : 0u);
+        appendU32Le(out, plan.normalize ? 1u : 0u);
+        appendU32Le(out, static_cast<uint32_t>(err.size()));
+        appendF64Le(out, plan.tx); appendF64Le(out, plan.ty);
+        appendF64Le(out, plan.sx); appendF64Le(out, plan.sy);
+        appendF64Le(out, plan.rotateDeg);
+        appendF64Le(out, plan.pu); appendF64Le(out, plan.pv);
+        appendF64Le(out, plan.padding);
+        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 2u) {
+        // validateTemplateOptions + parseCssColorRgba8
+        double width = 1024.0, height = 1024.0, lineWidth = 0.0;
+        uint32_t hasLineWidth = 0u;
+        std::string_view bg, ink;
+        if (!readF64Packet(data, bytes, off, width) || !readF64Packet(data, bytes, off, height) ||
+            !readF64Packet(data, bytes, off, lineWidth) || !readU32Packet(data, bytes, off, hasLineWidth) ||
+            !readStrViewPacket(data, bytes, off, bg) || !readStrViewPacket(data, bytes, off, ink)) {
+            setLastError("Malformed uv.renderTemplate options packet");
+            return 0u;
+        }
+        uint32_t outW = 0u, outH = 0u, bgRgba = 0xff1f1b19u, inkRgba = 0xffd6e25cu;
+        std::string err;
+        const Status st = validateTemplateOptions(width, height, hasLineWidth != 0u, lineWidth, bg, ink,
+                                                  outW, outH, bgRgba, inkRgba, err);
+        appendU32Le(out, static_cast<uint32_t>(st));
+        appendU32Le(out, outW);
+        appendU32Le(out, outH);
+        appendU32Le(out, bgRgba);
+        appendU32Le(out, inkRgba);
+        appendU32Le(out, static_cast<uint32_t>(err.size()));
+        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 3u) {
+        // validatePatchUvSet
+        uint32_t cellCount = 0u, targetCount = 0u, newCoordCount = 0u, hasOld = 0u, oldCoordCount = 0u;
+        if (!readU32Packet(data, bytes, off, cellCount) || !readU32Packet(data, bytes, off, targetCount) ||
+            !readU32Packet(data, bytes, off, newCoordCount) || !readU32Packet(data, bytes, off, hasOld) ||
+            !readU32Packet(data, bytes, off, oldCoordCount) ||
+            cellCount > kU5aMaxItems || targetCount > kU5aMaxItems || newCoordCount > kU5aMaxItems || oldCoordCount > kU5aMaxItems) {
+            setLastError("Malformed patch UV set header");
+            return 0u;
+        }
+        const size_t u32Needed = static_cast<size_t>(cellCount) + targetCount + (static_cast<size_t>(targetCount) + 1u) +
+                                 (hasOld ? (static_cast<size_t>(cellCount) + 1u) : 0u);
+        const size_t coordBytes = (static_cast<size_t>(newCoordCount) + (hasOld ? static_cast<size_t>(oldCoordCount) : 0u)) * 16u;
+        if (bytes - off < u32Needed * 4u || (bytes - off - u32Needed * 4u) < coordBytes) {
+            setLastError("Truncated patch UV set payload");
+            return 0u;
+        }
+        std::vector<uint32_t> cellSides(cellCount), targets(targetCount), loopOffsets(static_cast<size_t>(targetCount) + 1u);
+        if (cellCount) { std::memcpy(cellSides.data(), data + off, static_cast<size_t>(cellCount) * 4u); off += static_cast<size_t>(cellCount) * 4u; }
+        if (targetCount) { std::memcpy(targets.data(), data + off, static_cast<size_t>(targetCount) * 4u); off += static_cast<size_t>(targetCount) * 4u; }
+        std::memcpy(loopOffsets.data(), data + off, loopOffsets.size() * 4u); off += loopOffsets.size() * 4u;
+        std::vector<Vec2d> newCoords(newCoordCount);
+        for (uint32_t i = 0u; i < newCoordCount; ++i) {
+            readF64Packet(data, bytes, off, newCoords[i].x);
+            readF64Packet(data, bytes, off, newCoords[i].y);
+        }
+        std::vector<uint32_t> oldOffsets;
+        std::vector<Vec2d> oldCoords;
+        if (hasOld) {
+            oldOffsets.resize(static_cast<size_t>(cellCount) + 1u);
+            std::memcpy(oldOffsets.data(), data + off, oldOffsets.size() * 4u); off += oldOffsets.size() * 4u;
+            oldCoords.resize(oldCoordCount);
+            for (uint32_t i = 0u; i < oldCoordCount; ++i) {
+                readF64Packet(data, bytes, off, oldCoords[i].x);
+                readF64Packet(data, bytes, off, oldCoords[i].y);
+            }
+        }
+        bool changed = false;
+        std::string err;
+        const Status st = validatePatchUvSet(cellCount, cellSides, targets, loopOffsets, newCoords, oldOffsets, oldCoords, changed, err);
+        appendU32Le(out, static_cast<uint32_t>(st));
+        appendU32Le(out, changed ? 1u : 0u);
+        appendU32Le(out, static_cast<uint32_t>(err.size()));
+        if (!err.empty()) out.insert(out.end(), reinterpret_cast<const uint8_t*>(err.data()), reinterpret_cast<const uint8_t*>(err.data()) + err.size());
+        return storeBytesResult(std::move(out));
+    }
+    setLastError("Unknown UV plan op");
+    return 0u;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_normal_map_settings_v1(
+    const uint8_t* pathPtr, uint32_t pathLen,
+    const uint8_t* rgbaPtr, uint32_t width, uint32_t height,
+    uint32_t* outWords16) {
+    using namespace frame;
+    if (!outWords16 || (reinterpret_cast<uintptr_t>(outWords16) % alignof(uint32_t)) != 0u ||
+        !validInputBytes(outWords16, 64u)) return -1;
+    if (!validInputBytes(pathPtr, pathLen)) return -1;
+    const uint64_t pixels = static_cast<uint64_t>(width) * height;
+    if (pixels > 0u && (!rgbaPtr || pixels > (1ull << 24) || !validInputBytes(rgbaPtr, static_cast<size_t>(pixels) * 4u))) return -1;
+    auto overlaps = [](const void* a, size_t an, const void* b, size_t bn) noexcept {
+        if (!an || !bn) return false;
+        const uintptr_t as = reinterpret_cast<uintptr_t>(a), bs = reinterpret_cast<uintptr_t>(b);
+        return as < bs + bn && bs < as + an;
+    };
+    if (overlaps(pathPtr, pathLen, outWords16, 64u) ||
+        overlaps(rgbaPtr, static_cast<size_t>(pixels) * 4u, outWords16, 64u)) return -1;
+    const std::string_view path = pathLen ? std::string_view(reinterpret_cast<const char*>(pathPtr), pathLen) : std::string_view{};
+    const std::span<const u8> rgba = pixels ? std::span<const u8>(rgbaPtr, static_cast<size_t>(pixels) * 4u) : std::span<const u8>{};
+    f32 denoise = 0.85f;
+    const auto preset = normal_map::resolveNormalMapSettings(path, rgba, width, height, denoise);
+    const uint32_t presetIdx = normal_map::presetIndexFromPath(path);
+    auto fbits = [](f32 v) noexcept { return std::bit_cast<uint32_t>(v); };
+    outWords16[0]  = preset.mode;
+    outWords16[1]  = preset.hasRange ? 1u : 0u;
+    outWords16[2]  = preset.hasFeature ? 1u : 0u;
+    outWords16[3]  = fbits(denoise);
+    outWords16[4]  = fbits(preset.gamma);
+    outWords16[5]  = fbits(preset.rangeMin);
+    outWords16[6]  = fbits(preset.rangeMax);
+    outWords16[7]  = fbits(preset.strength);
+    outWords16[8]  = fbits(preset.bands[0]);
+    outWords16[9]  = fbits(preset.bands[1]);
+    outWords16[10] = fbits(preset.bands[2]);
+    outWords16[11] = fbits(preset.feature[0]);
+    outWords16[12] = fbits(preset.feature[1]);
+    outWords16[13] = fbits(preset.feature[2]);
+    outWords16[14] = fbits(preset.feature[3]);
+    outWords16[15] = presetIdx;
+    return 0;
 }

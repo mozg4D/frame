@@ -2840,6 +2840,62 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       invAfterSwitch.mode==='vertex'&&invAfterSwitch.components.length===vIds.length-2,{vCount:vIds.length,invAfterSwitch});
   });
 
+  add('materials/u5a-unified-materials-appearance-uv','materials',async()=>{
+    // 1. material.create unnamed default "Material" + aliases + material.rename trim + Default immutability + Undo/Redo
+    await call('scene.new');
+    const mDef=await call('material.create',{params:{roughness:30,metallic:60}});
+    const mDefUid=mDef.uid||mDef.material;
+    check('Unnamed material.create defaults to Material on both hosts',
+      mDef.name==='Material'&&!!mDefUid,mDef);
+    await rejected('material.rename',{material:'Default',name:'CantRenameDefault'});
+    await rejected('material.rename',{material:mDefUid,name:'   '});
+    const renamed=await call('material.rename',{material:mDefUid,name:'  U5aBrushed  '});
+    check('material.rename trims name and preserves uid',
+      renamed.name==='U5aBrushed'&&(renamed.uid===mDefUid||renamed.material===mDefUid),renamed);
+    await history('undo');
+    check('material.rename Undo restores Material',
+      (await inspect()).materials.some(m=>m.name==='Material'&&!m.name.includes('U5aBrushed')));
+    await history('redo');
+    check('material.rename Redo restores U5aBrushed',
+      (await inspect()).materials.some(m=>m.name==='U5aBrushed'));
+
+    // 2. Patch surfaces prototype-pollution guard + valid named surface + diagnostics.materials
+    const cube=await create('cube','U5aCube');
+    await call('scene.convert',{id:cube.hash});
+    for(const badName of ['__proto__','constructor','prototype','   ']){
+      await rejected('material.surfaces',{id:cube.hash,action:'set',name:badName,cells:[0]});
+    }
+    await rejected('material.surfaces',{id:cube.hash,action:'set',name:'BadCell',cells:[999]});
+    const surfSet=await call('material.surfaces',{id:cube.hash,action:'set',name:'CapTop',cells:[0]});
+    check('material.surfaces accepts valid surface name and cell 0',!!surfSet,surfSet);
+    await call('material.assign',{id:cube.hash,material:mDefUid,surface:'CapTop'});
+    const diag=await call('diagnostics.materials',{id:cube.hash});
+    check('diagnostics.materials passes cleanly for valid named surface assignment',
+      diag.ok===true&&diag.valid===true&&diag.warningCount===0,diag);
+
+    // 3. Editable mesh: uv.unwrap + uv.inspect + uv.transform + diagnostics.appearance + uv.renderTemplate CSS colors
+    await call('scene.convert',{id:cube.hash});
+    const uw=await call('uv.unwrap',{id:cube.hash,method:'box'});
+    check('uv.unwrap(box) succeeds',!!uw,uw);
+    const uvInsp=await call('uv.inspect',{id:cube.hash});
+    check('uv.inspect reports unified polygon mesh UV metrics',
+      uvInsp.domain==='mesh'&&uvInsp.hasUV===true&&typeof uvInsp.uvArea==='number'&&
+      typeof uvInsp.islandCount==='number'&&uvInsp.islandCount>=1&&uvInsp.bounds?.min?.length===2,uvInsp);
+    const app0=await call('diagnostics.appearance',{id:cube.hash,corners:[0,1],faces:[0]});
+    check('diagnostics.appearance returns exact UV SHA-256, corner samples and material tag reports',
+      !!app0.uv&&app0.uv.corners>0&&typeof app0.uv.sha256==='string'&&app0.uv.sha256.length===64&&
+      Array.isArray(app0.uv.samples)&&app0.uv.samples.length===2&&
+      Array.isArray(app0.materials)&&app0.materials.length>=1&&typeof app0.materials[0].triangles==='number',app0);
+    await call('uv.transform',{id:cube.hash,translate:[0.1,0.2],scale:[0.5,0.5]});
+    const app1=await call('diagnostics.appearance',{id:cube.hash,corners:[0],faces:[0]});
+    check('uv.transform changes diagnostics.appearance UV digest deterministically',
+      app1.uv?.sha256&&app1.uv.sha256!==app0.uv.sha256,{before:app0.uv?.sha256,after:app1.uv?.sha256});
+    const tpl=await call('uv.renderTemplate',{id:cube.hash,width:128,height:128,background:'#112233',lineColor:'rgb(240 240 255 / 80%)'});
+    check('uv.renderTemplate accepts portable CSS colors and returns PNG payload',
+      tpl.width===128&&tpl.height===128&&(typeof tpl.pngBase64==='string'||typeof tpl.dataUrl==='string'||typeof tpl.bytes==='number'),tpl);
+    await rejected('uv.renderTemplate',{id:cube.hash,width:128,height:128,background:'definitely-not-a-css-color'});
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

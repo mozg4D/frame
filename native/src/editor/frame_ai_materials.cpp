@@ -244,31 +244,26 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             } else if (hasCells) {
                 const auto& cj = cellsStr.value();
                 if (cj.kind != FrameValue::Kind::Array || cj.arrayVal.empty()) {
-                    return {false, "cells must be a non-empty array of cell indices or canonical cell keys"};
+                    return {false, "cells must be a non-empty array of cell indices or canonical cell keys", {}, "INVALID_ARGUMENT"};
                 }
-                std::unordered_set<u32> seen;
+                std::vector<material::CellArgItem> items;
+                items.reserve(cj.arrayVal.size());
                 for (const auto& el : cj.arrayVal) {
                     if ((el.kind == FrameValue::Kind::Int || el.kind == FrameValue::Kind::Double) &&
-                        el.asNumber() >= 0 && el.asNumber() <= UINT32_MAX && std::trunc(el.asNumber()) == el.asNumber()) {
-                        const i64 ci = static_cast<i64>(el.asNumber());
-                        if (ci < 0 || static_cast<size_t>(ci) >= entityCellKeys.size()) return {false, "Patch cell index out of range"};
-                        const u32 uci = static_cast<u32>(ci);
-                        if (seen.insert(uci).second) {
-                            maskCells.push_back(uci);
-                            if (!entityCellKeys[uci].empty()) maskCellKeys.push_back(entityCellKeys[uci]);
-                        }
-                    } else if (el.kind == FrameValue::Kind::String && !el.strVal.empty()) {
-                        const u32 ci = index.find(el.strVal);
-                        if (ci == kInvalidU32) return {false, "Unknown or ambiguous patch cell key: " + el.strVal};
-                        if (seen.insert(ci).second) {
-                            maskCells.push_back(ci);
-                            maskCellKeys.push_back(entityCellKeys[ci]);
-                        }
+                        std::isfinite(el.asNumber()) && el.asNumber() >= 0 && el.asNumber() <= UINT32_MAX &&
+                        std::trunc(el.asNumber()) == el.asNumber()) {
+                        items.push_back({false, static_cast<i64>(el.asNumber()), {}});
+                    } else if (el.kind == FrameValue::Kind::String) {
+                        items.push_back({true, -1, el.strVal});
                     } else {
-                        return {false, "cells elements must be integer cell indices or edge-key strings"};
+                        return {false, "cells elements must be integer cell indices or edge-key strings", {}, "INVALID_ARGUMENT"};
                     }
                 }
-                std::sort(maskCells.begin(), maskCells.end());
+                std::string cellErr;
+                const auto st = material::resolveCellsArgument(index, items, maskCells, maskCellKeys, cellErr);
+                if (st != material::Status::Ok) {
+                    return {false, cellErr, {}, material::statusErrorCode(st)};
+                }
             } else if (hasSurfaces) {
                 const auto* defs = scene.namedSurfaces(id);
                 auto hasDef = [&](const std::string& name) -> bool {
@@ -394,7 +389,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             if (action == "validate") return materialReport(scene.validateMaterials(meshes, id), hashHex);
 
             const std::string* nameP = CommandBus::getArg<std::string>(args, "name");
-            if (!nameP || nameP->empty()) return {false, "name is required for action '" + action + "'"};
+            std::string nameErr;
+            if (!nameP || !material::validateNamedSurfaceName(*nameP, nameErr)) {
+                return {false, nameErr.empty() ? ("name is required for action '" + action + "'") : nameErr, {}, "INVALID_ARGUMENT"};
+            }
 
             std::vector<NamedSurfaceDef> before;
             if (const auto* cur = scene.namedSurfaces(id)) before = *cur;
@@ -403,58 +401,53 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             if (action == "delete") {
                 const size_t prevSz = after.size();
                 std::erase_if(after, [&](const NamedSurfaceDef& d) { return d.name == *nameP; });
-                if (after.size() == prevSz) return {false, "Named surface not found: " + *nameP};
+                if (after.size() == prevSz) return {false, "Named surface not found: " + *nameP, {}, "NOT_FOUND"};
             } else {
                 // action == "set"
                 NamedSurfaceDef def{};
                 def.name = *nameP;
                 const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
                 const ValueArgument cellsStr{args, "cells"};
-                std::unordered_set<u32> seen;
                 if (cellsStr) {
                     const auto& cj = cellsStr.value();
                     if (cj.kind != FrameValue::Kind::Array || cj.arrayVal.empty()) {
-                        return {false, "cells must be a non-empty array of cell indices or cell keys"};
+                        return {false, "cells must be a non-empty array of cell indices or cell keys", {}, "INVALID_ARGUMENT"};
                     }
+                    std::vector<material::CellArgItem> items;
+                    items.reserve(cj.arrayVal.size());
                     for (const auto& el : cj.arrayVal) {
                         if ((el.kind == FrameValue::Kind::Int || el.kind == FrameValue::Kind::Double) &&
-                        el.asNumber() >= 0 && el.asNumber() <= UINT32_MAX && std::trunc(el.asNumber()) == el.asNumber()) {
-                            const i64 ci = static_cast<i64>(el.asNumber());
-                            if (ci < 0 || static_cast<size_t>(ci) >= cellKeys.size()) return {false, "Cell index out of range"};
-                            const u32 uci = static_cast<u32>(ci);
-                            if (seen.insert(uci).second) {
-                                def.cellIndices.push_back(uci);
-                                if (!cellKeys[uci].empty()) def.cellKeys.push_back(cellKeys[uci]);
-                            }
-                        } else if (el.kind == FrameValue::Kind::String && !el.strVal.empty()) {
-                            const u32 ci = index.find(el.strVal);
-                            if (ci == kInvalidU32) return {false, "Unknown or ambiguous cell key: " + el.strVal};
-                            if (seen.insert(ci).second) {
-                                def.cellIndices.push_back(ci);
-                                def.cellKeys.push_back(cellKeys[ci]);
-                            }
+                            std::isfinite(el.asNumber()) && el.asNumber() >= 0 && el.asNumber() <= UINT32_MAX &&
+                            std::trunc(el.asNumber()) == el.asNumber()) {
+                            items.push_back({false, static_cast<i64>(el.asNumber()), {}});
+                        } else if (el.kind == FrameValue::Kind::String) {
+                            items.push_back({true, -1, el.strVal});
                         } else {
-                            return {false, "cells elements must be integer indices or edge-key strings"};
+                            return {false, "cells elements must be integer indices or edge-key strings", {}, "INVALID_ARGUMENT"};
                         }
                     }
+                    std::string cellErr;
+                    const auto st = material::resolveCellsArgument(index, items, def.cellIndices, def.cellKeys, cellErr);
+                    if (st != material::Status::Ok) {
+                        return {false, cellErr, {}, material::statusErrorCode(st)};
+                    }
                 } else if (useSel) {
+                    std::unordered_set<u32> seen;
                     if (scene.selectedEntity() != id || state->selectedComponents.empty()) return {false, "No selected cells on target entity"};
                     for (const auto& ck : state->selectedComponents) {
-                        if (ck.rfind("cell:", 0) != 0) continue;
-                        const long ci = std::strtol(ck.c_str() + 5, nullptr, 10);
-                        if (ci >= 0 && static_cast<size_t>(ci) < cellKeys.size()) {
-                            const u32 uci = static_cast<u32>(ci);
-                            if (seen.insert(uci).second) {
-                                def.cellIndices.push_back(uci);
-                                if (!cellKeys[uci].empty()) def.cellKeys.push_back(cellKeys[uci]);
+                        const auto pt = comp_sel::parseSplineToken(ck, comp_sel::Mode::Polygon);
+                        if (pt.kind == comp_sel::SplineTokenKind::Cell && pt.cellIdx < cellKeys.size()) {
+                            if (seen.insert(pt.cellIdx).second) {
+                                def.cellIndices.push_back(pt.cellIdx);
+                                if (!cellKeys[pt.cellIdx].empty()) def.cellKeys.push_back(cellKeys[pt.cellIdx]);
                             }
                         }
                     }
                     if (def.cellIndices.empty()) return {false, "No valid patch cells selected"};
+                    std::sort(def.cellIndices.begin(), def.cellIndices.end());
                 } else {
                     return {false, "Specify cells or selection:true when defining a named surface"};
                 }
-                std::sort(def.cellIndices.begin(), def.cellIndices.end());
                 bool replaced = false;
                 for (auto& existing : after) {
                     if (existing.name == def.name) { existing = std::move(def); replaced = true; break; }
@@ -564,20 +557,11 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             if (!resolveMaterialToken(scene, *CommandBus::getArg<std::string>(args, "material"), mid) || mid >= scene.materials().size())
                 return {false, "Material not found", {}, "NOT_FOUND"};
             const auto& name = *CommandBus::getArg<std::string>(args, "slot");
-            const std::string slotS = toLowerCopy(name);
-            const bool numeric = slotS.size() == 1 && slotS[0] >= '0' && slotS[0] <= '7';
             u32 slot = kInvalidU32;
-            if (numeric) slot = slotS[0] - '0';
-            else if (slotS == "basecolor" || slotS == "color" || slotS == "albedo") slot = kMapColor;
-            else if (slotS == "opacity" || slotS == "alpha") slot = kMapOpacity;
-            else if (slotS == "emissive" || slotS == "emission") slot = kMapEmission;
-            else if (slotS == "metalrough" || slotS == "metalroughness" || slotS == "mr") slot = kMapMetalRough;
-            else if (slotS == "roughness" || slotS == "rough") slot = kMapRough;
-            else if (slotS == "metalness" || slotS == "metallic" || slotS == "metal") slot = kMapMetal;
-            else if (slotS == "normal" || slotS == "bump") slot = kMapNormal;
-            else if (slotS == "ao" || slotS == "occlusion") slot = kMapAo;
-            if (slot >= kMapSlotCount) return {false, "Unsupported texture slot: " + slotS};
-
+            bool numeric = false;
+            if (!material::parseTextureSlot(name, slot, numeric)) {
+                return {false, "Unsupported texture slot: " + name, {}, "INVALID_ARGUMENT"};
+            }
             const auto* asset = CommandBus::getArg<std::string>(args, "asset");
             const auto* url = CommandBus::getArg<std::string>(args, "url");
             const auto* b64 = CommandBus::getArg<std::string>(args, "base64");
@@ -585,33 +569,39 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const auto* rem = CommandBus::getArg<bool>(args, "remove");
             const auto* pack = CommandBus::getArg<bool>(args, "packed");
             const bool remove = rem && *rem;
-            const int sources = !!asset + !!url + !!b64;
-            MaterialMapEdit op;
-            op.packed = pack && *pack;
-            op.initNormal = !numeric;
-            if (!remove && !sources && !channel && !op.packed) {
+            const u32 sources = static_cast<u32>(!!asset) + static_cast<u32>(!!url) + static_cast<u32>(!!b64);
+            material::TextureEditRequest treq{};
+            treq.slot        = slot;
+            treq.numeric     = numeric;
+            treq.isDefault   = scene.isDefaultMaterial(mid);
+            treq.remove      = remove;
+            treq.packed      = pack && *pack;
+            treq.hasChannel  = (channel != nullptr);
+            treq.sourceCount = sources;
+            if (!remove && !sources && !channel && !treq.packed) {
                 // Preserve the desktop slot query.
-                return CommandResult::fields({{"materialId", mid}, {"slot", slotS}, {"assetId", scene.materials()[mid].mapAssets[slot]}});
+                return CommandResult::fields({{"materialId", mid}, {"slot", toLowerCopy(name)}, {"assetId", scene.materials()[mid].mapAssets[slot]}});
             }
-            if (scene.isDefaultMaterial(mid)) return {false, "Default material is immutable", {}, "INVALID_ARGUMENT"};
-            if (remove ? (sources || channel || op.packed) : sources != 1)
-                return {false, "Provide exactly one texture source or remove", {}, "INVALID_ARGUMENT"};
-            const bool orm = slot == kMapRough || slot == kMapMetal || slot == kMapAo;
-            if ((op.packed && !orm && slot != kMapMetalRough) || (channel && !orm && slot != kMapOpacity))
-                return {false, "This slot does not take a packed/channel option", {}, "INVALID_ARGUMENT"};
-            if (channel) {
-                const auto ch = toLowerCopy(*channel);
-                if (ch == "r" || ch == "0") op.channel = 0;
-                else if (ch == "g" || ch == "1") op.channel = 1;
-                else if (ch == "b" || ch == "2") op.channel = 2;
-                else if (ch == "a" || ch == "3") op.channel = 3;
-                else if (ch == "luminance" || ch == "l" || ch == "luma" || ch == "4") op.channel = 4;
-                else return {false, "Unsupported texture channel", {}, "INVALID_ARGUMENT"};
+            if (channel && !material::parseTextureChannel(*channel, treq.channel)) {
+                return {false, "Unsupported texture channel", {}, "INVALID_ARGUMENT"};
             }
-            if (op.packed || slot == kMapAo)
-                op.uv = scene.materialHasUv(mid, meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{});
-            if (slot == kMapAo && !op.uv && !numeric)
-                return {false, "AO requires a UV tag", {}, "INVALID_ARGUMENT"};
+            if (treq.packed || slot == kMapAo) {
+                treq.hasUv = scene.materialHasUv(mid, meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{});
+            }
+            {
+                MaterialRecord dryRun = scene.materials()[mid];
+                bool dummyChanged = false, dummyInitBump = false;
+                std::string texErr;
+                const auto st = material::planAndApplyTextureEdit(dryRun, treq, dummyChanged, dummyInitBump, texErr);
+                if (st != material::Status::Ok) {
+                    return {false, texErr, {}, material::statusErrorCode(st)};
+                }
+            }
+            MaterialMapEdit op{};
+            op.channel    = treq.hasChannel ? treq.channel : kInvalidU32;
+            op.packed     = treq.packed;
+            op.uv         = treq.hasUv;
+            op.initNormal = !numeric;
             if (remove) {
                 scene.clearMaterialMapWithUndo(mid, slot);
             } else {

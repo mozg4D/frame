@@ -39,6 +39,22 @@ NormalMapPreset presetByIndex(u32 index);
 // Index zero supplies defaults. The public texture keys start at index one.
 std::span<const NormalMapRecipe> recipes();
 
+// Computes [2%, 98%] luma (mode!=1) or chroma-sat (mode==1) quantile range on non-transparent pixels.
+// Resamples to 128x128 in premultiplied alpha when dimensions differ from 128x128.
+void analyzeQuantileRange(std::span<const u8> rgbaPixels,
+                          u32 width,
+                          u32 height,
+                          u32 mode,
+                          f32& outLo,
+                          f32& outHi);
+
+// Resolves complete FrameNormalMaps settings (preset + 2%/98% range analysis when preset omits range).
+NormalMapPreset resolveNormalMapSettings(std::string_view pathHint,
+                                         std::span<const u8> rgbaPixels,
+                                         u32 width,
+                                         u32 height,
+                                         f32& outDenoise);
+
 // Quantizes a float32 value to IEEE-754 binary16 precision (matching WebGPU rgba16float intermediates).
 f32 quantizeHalf(f32 value);
 

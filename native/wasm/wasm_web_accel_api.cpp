@@ -2604,38 +2604,6 @@ FRAME_WASM_EXPORT int32_t frame_wasm_glb_pixels(uint8_t* data, uint32_t pixels, 
     return 0;
 }
 
-// Eight borrowed image tokens followed by four channel selectors and alpha mode.
-// The actual bump amount stays on the host unless an empty normal slot initializes it.
-FRAME_WASM_EXPORT int32_t frame_wasm_material_texture(uint32_t* row, uint32_t slot,
-        uint32_t image, uint32_t channel, uint32_t flags) {
-    if (!readableRange(row, 13, sizeof(*row), alignof(uint32_t)) || slot >= frame::kMapSlotCount ||
-        (channel != frame::kInvalidU32 && channel > 4)) return -1;
-    auto m = readMaterialMaps(row);
-    m.bump = (flags & 16) != 0;
-    m.editMap(slot, image, {}, {.channel = channel, .packed = bool(flags & 1), .uv = bool(flags & 2),
-                                .load = bool(flags & 4), .alpha = bool(flags & 8)});
-    std::copy(m.mapAssets.begin(), m.mapAssets.end(), row);
-    row[8] = m.opacityChannel; row[9] = m.roughChannel; row[10] = m.metalChannel;
-    row[11] = m.aoChannel; row[12] = m.alphaMode;
-    return m.bump == 100 ? 1 : 0;
-}
-
-struct MaterialAliasRow {
-    frame::material_aliases::Params params;
-    uint32_t bindings, alias;
-};
-static_assert(sizeof(MaterialAliasRow) == 168);
-
-FRAME_WASM_EXPORT int32_t frame_wasm_material_aliases(MaterialAliasRow* rows, uint32_t count) {
-    if (!readableRange(rows, count, sizeof(*rows), alignof(MaterialAliasRow))) return -1;
-    const auto bindings = [&](uint32_t i) { return rows[i].bindings; };
-    frame::material_aliases::plan(count,
-        [&](uint32_t i) -> const auto& { return rows[i].params; }, bindings,
-        [&](uint32_t i, uint32_t j) { return bindings(i) == bindings(j); },
-        [&](uint32_t i, uint32_t alias) { rows[i].alias = alias; });
-    return 0;
-}
-
 FRAME_WASM_EXPORT int32_t frame_wasm_patch_mask(const frame::patch_mask::Range* layout, uint32_t length,
     uint8_t* bits, uint32_t bytes, uint32_t* cells, uint32_t count, uint32_t capture) {
     if (!readableRange(layout, length, sizeof(*layout), alignof(frame::patch_mask::Range)) ||

@@ -13,6 +13,7 @@
 #include "editor/solo_edit.hpp"
 #include "editor/copy_edit.hpp"
 #include "editor/convert_edit.hpp"
+#include "editor/material_edit.hpp"
 #include "scene/cloner.hpp"
 #include "scene/lighting.hpp"
 #include "scene/scene_frame.hpp"
@@ -195,23 +196,8 @@ struct MaterialFaceTag {
 
 // A key without a source path may identify a single cell only. Two
 // instances of the same profile can legitimately have the same edge IDs.
-struct PatchCellIndex {
-    std::vector<std::string> keys;
-    std::unordered_map<std::string, u32> byKey;
-    explicit PatchCellIndex(std::vector<std::string> source);
-    u32 find(const std::string& key) const;
-};
-
-struct MaterialDiagnosticWarning {
-    std::string              entityHash;
-    std::string              entityName;
-    std::string              kind; // "missing-material" | "missing-surface" | "missing-cell-key" | "out-of-range-cell" | "stale-face-mask"
-    std::string              tagUid;
-    std::string              surface;
-    std::string              message;
-    std::vector<std::string> missingKeys;
-    std::vector<u32>         outOfRangeCells;
-};
+using PatchCellIndex = editor::material::PatchCellIndex;
+using MaterialDiagnosticWarning = editor::material::DiagnosticWarning;
 
 struct BooleanParams {
     cad::BooleanOp op = cad::BooleanOp::Subtract;

@@ -957,6 +957,56 @@ def require_component_selection_links(pc, web, objects, functions, exports, refs
                 wasmConnectedStandalone='frame::editor::comp_sel::traverseSplineConnected' in web)
 
 
+def require_material_edit_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 material validation, shelf, patch surfaces, appearance and normal-map settings linkage."""
+    # MSVC LTCG folds single-caller resolveNormalMapSettings into generateDerivedNormalMapRgba8.
+    desktop_syms = ('frame::editor::material::validateCreate',
+                    'frame::editor::material::planAndApplyTextureEdit',
+                    'frame::editor::material::diagnoseMaterials',
+                    'frame::editor::material::buildAppearanceReport',
+                    'frame::normal_map::analyzeQuantileRange',
+                    'frame::normal_map::generateDerivedNormalMapRgba8')
+    abis = ('frame_wasm_material_validate_v1',
+            'frame_wasm_material_tags_plan_v1',
+            'frame_wasm_material_shelf_plan_v1',
+            'frame_wasm_appearance_report_v1',
+            'frame_wasm_normal_map_settings_v1')
+    needed_objs = {'material_edit.cpp', 'normal_map_kernel.cpp', 'scene_properties.cpp',
+                   'frame_ai_materials.cpp', 'frame_ai_views.cpp', 'command_bus.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(abis) <= linked
+            or {'frame_wasm_material_texture', 'frame_wasm_material_aliases'} & set(exports)):
+        raise ValueError('Missing portable material / appearance / normal-map link evidence')
+    return dict(desktop=desktop_syms[0], implementation=desktop_syms[0],
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                wasmDiagnoseStandalone='frame::editor::material::diagnoseMaterials' in web,
+                wasmAppearanceStandalone='frame::editor::material::buildAppearanceReport' in web,
+                wasmNormalMapStandalone='frame::normal_map::resolveNormalMapSettings' in web,
+                desktopResolveSettingsStandalone='frame::normal_map::resolveNormalMapSettings' in pc)
+
+
+def require_uv_edit_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 UV planning, subset validation and CSS template color parser linkage."""
+    # MSVC LTCG folds single-caller validateTemplateOptions into registerAnimationAndUv while retaining parseCssColorRgba8.
+    desktop_syms = ('frame::editor::uv::parseUnwrapRequest',
+                    'frame::editor::uv::validateTransformRequest',
+                    'frame::editor::uv::parseCssColorRgba8')
+    abis = ('frame_wasm_uv_plan_v1',)
+    needed_objs = {'uv_edit.cpp', 'frame_ai_animation.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable UV planning / CSS color link evidence')
+    return dict(desktop=desktop_syms[0], implementation=desktop_syms[0],
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                wasmTemplateStandalone='frame::editor::uv::validateTemplateOptions' in web,
+                wasmCssColorStandalone='frame::editor::uv::parseCssColorRgba8' in web,
+                desktopTemplateStandalone='frame::editor::uv::validateTemplateOptions' in pc)
+
+
 def require_history_edit_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 compact history payloads, JournalLedger and batch v4 path/receipt linkage."""
     # MSVC LTCG may inline single-caller helpers (computeBudgetEvictionPrefix,
@@ -1235,6 +1285,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                    convertEdit=require_convert_links(pc, web, objects, functions, exports, refs),
                    historyEdit=require_history_edit_links(pc, web, objects, functions, exports, refs),
                    componentSelection=require_component_selection_links(pc, web, objects, functions, exports, refs),
+                   materialEdit=require_material_edit_links(pc, web, objects, functions, exports, refs),
+                   uvEdit=require_uv_edit_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

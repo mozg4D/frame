@@ -226,14 +226,70 @@ def public_rows(scan, sources, registry):
         'Transform coordinates, account for reflection and emit binary triangle records. Hosts supply mesh spans and headers.', 'U7', 'shared')
     add('uv.inspect', 'portable Patch UV statistics',
         locate(sources, 'geometry/uv_tools.cpp', 'bool measureUv(') +
-        locate(sources, 'editor/frame_ai_animation.cpp', 'measurePatch(stats, table, cells)', 'uv_tools::measureUv(stats, {}, loops,') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'measurePatch(stats, table, cells)', 'uv_tools::measureUv(stats, {}, loops,', 'uv_tools::measureUv(stats, cornerUvs,') +
         locate(sources, 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_uv_cell_stats(', 'frame_wasm_uv_stats(', 'uv_tools::measureUv(') +
         locate(sources, WEB, 'FrameWasmCore.uvStats(uv,0,counts)', 'ex.frame_wasm_uv_cell_stats(', 'ex.frame_wasm_uv_stats('),
-        'Measure translated Float64 Patch loops. Desktop polygon inspections retain additional diagnostics.', 'U5', 'shared')
+        'Measure translated Float64 Patch loops and polygon corner UVs through uv_tools::measureUv.', 'U5', 'shared')
     add('uv.inspect', 'host UV storage access and separate desktop polygon diagnostics',
         locate(sources, 'editor/frame_ai_animation.cpp', 'uv_tools::computeUvDiagnostics(cm)') +
         locate(sources, WEB, 'const uv=await readUV(mesh),triCount=mesh.triangleCount,maxItems='),
-        'The desktop mesh includes additional texel reports. WebGPU exposes the authored corner buffer.', 'U5')
+        'Desktop adds texel-coverage diagnostics while WebGPU reads the authored corner buffer.', 'U5')
+    for name in ('material.create', 'material.rename', 'material.texture'):
+        add(name, 'portable material validation and texture edits',
+            locate(sources, 'editor/material_edit.cpp', 'Status validateCreate(', 'Status validateRename(',
+                   'bool parseTextureSlot(', 'bool parseTextureChannel(', 'Status planAndApplyTextureEdit(') +
+            locate(sources, 'editor/command_bus.cpp', 'material::validateCreate(', 'material::validateRename(') +
+            locate(sources, 'editor/frame_ai_materials.cpp', 'material::parseTextureSlot(', 'material::parseTextureChannel(', 'material::planAndApplyTextureEdit(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_validate_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.validateMaterialCreate(', 'FrameWasmCore.validateMaterialRename(',
+                   'FrameWasmCore.parseTextureSlot(', 'FrameWasmCore.materialTexture(', 'ex.frame_wasm_material_validate_v1('),
+            'Share material creation defaults/aliases, rename trimming, Default protection, numeric ranges and texture slot/channel edits.',
+            'U5', 'shared')
+    for name in ('material.create', 'material.assign', 'material.remove'):
+        add(name, 'portable material shelf and inheritance',
+            locate(sources, 'editor/material_edit.cpp', 'void planMaterialAliases(', 'bool shouldAutoSplitMaterial(',
+                   'void planMaterialCleanup(', 'void resolveEffectiveMaterialChains(') +
+            locate(sources, 'scene/scene_store.cpp', 'editor::material::shouldAutoSplitMaterial(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_shelf_plan_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.materialAliases(', 'FrameWasmCore.materialShouldAutoSplit(',
+                   'FrameWasmCore.materialCleanupPlan(', 'FrameWasmCore.resolveEffectiveMaterials(', 'ex.frame_wasm_material_shelf_plan_v1('),
+            'Share material alias deduplication, auto-split policy, unused cleanup and own->replica->inherited precedence with cycle safety.',
+            'U5', 'shared')
+    for name in ('material.assign', 'material.surfaces', 'diagnostics.materials'):
+        add(name, 'portable patch surfaces and material diagnostics',
+            locate(sources, 'editor/material_edit.cpp', 'std::string canonicalPatchCellKey(', 'PatchCellIndex::PatchCellIndex(',
+                   'void resolveTagCells(', 'Status resolveCellsArgument(', 'bool validateNamedSurfaceName(', 'DiagnosticReport diagnoseMaterials(') +
+            locate(sources, 'scene/scene_properties.cpp', 'editor::material::resolveTagCells(', 'editor::material::diagnoseMaterials(') +
+            locate(sources, 'editor/frame_ai_materials.cpp', 'material::resolveCellsArgument(', 'material::validateNamedSurfaceName(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_tags_plan_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.canonicalPatchCellKeys(', 'FrameWasmCore.resolvePatchTagCells(',
+                   'FrameWasmCore.resolvePatchCellsArg(', 'FrameWasmCore.validateNamedSurfaceName(',
+                   'FrameWasmCore.diagnoseMaterials(', 'ex.frame_wasm_material_tags_plan_v1('),
+            'Share canonical cell keys, ambiguity-safe PatchCellIndex, prototype-pollution guards and all 5 material diagnostic checks.',
+            'U5', 'shared')
+    add('diagnostics.appearance', 'portable appearance report',
+        locate(sources, 'editor/material_edit.cpp', 'std::string sha256Hex(', 'Status buildAppearanceReport(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'material::buildAppearanceReport(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_appearance_report_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.appearanceReport(', 'ex.frame_wasm_appearance_report_v1('),
+        'Compute exact raw corner UV SHA-256 digests, corner samples and tail-masked face popcounts on both hosts.',
+        'U5', 'shared')
+    for name in ('uv.set', 'uv.unwrap', 'uv.transform', 'uv.renderTemplate'):
+        add(name, 'portable UV edit planning and template colors',
+            locate(sources, 'editor/uv_edit.cpp', 'Status parseUnwrapRequest(', 'Status validateTransformRequest(',
+                   'Status validateUvSubset(', 'bool parseCssColorRgba8(', 'Status validateTemplateOptions(', 'Status validatePatchUvSet(') +
+            locate(sources, 'editor/frame_ai_animation.cpp', 'uv::parseUnwrapRequest(', 'uv::validateTransformRequest(', 'uv::validateTemplateOptions(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_uv_plan_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.uvPlanUnwrap(', 'FrameWasmCore.uvPlanTransform(',
+                   'FrameWasmCore.uvPlanTemplate(', 'FrameWasmCore.uvValidatePatchSet(', 'ex.frame_wasm_uv_plan_v1('),
+            'Share unwrap, UV transform, subset/patch-UV validation and portable CSS RGBA8 color parsing without host DOM canvas.',
+            'U5', 'shared')
+    add('material.texture', 'portable normal-map range and settings',
+        locate(sources, 'geometry/normal_map_kernel.cpp', 'void analyzeQuantileRange(', 'NormalMapPreset resolveNormalMapSettings(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_normal_map_settings_v1(') +
+        locate(sources, WEB, 'globalThis.frameWasm.normalMapSettings(', 'ex.frame_wasm_normal_map_settings_v1('),
+        'Share preset lookup and 2%/98% premultiplied quantile height-range analysis across desktop and WebGPU normal-map generation.',
+        'U5', 'shared')
     add('stock.audit', 'portable stock audit',
         locate(sources, 'editor/ungroup.cpp', 'u32 projectStock(', 'projectBrowser(nodes, sheets)') +
         locate(sources, 'geometry/stock_audit.cpp', 'StockSheetReport auditStockSheet(', 'shapeToShapeDistance(') +

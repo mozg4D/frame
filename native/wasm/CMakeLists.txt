@@ -330,8 +330,12 @@ set(CORE_IO_EXPORTS
     _frame_wasm_glb_project
     _frame_wasm_glb_plans
     _frame_wasm_glb_pixels
-    _frame_wasm_material_texture
-    _frame_wasm_material_aliases
+    _frame_wasm_material_validate_v1
+    _frame_wasm_material_tags_plan_v1
+    _frame_wasm_material_shelf_plan_v1
+    _frame_wasm_appearance_report_v1
+    _frame_wasm_uv_plan_v1
+    _frame_wasm_normal_map_settings_v1
     _frame_wasm_patch_mask
     _frame_wasm_uv_template
     _frame_wasm_uv_stats

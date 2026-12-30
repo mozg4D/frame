@@ -14,6 +14,8 @@
 #include "editor/ungroup.hpp"
 #include "editor/selection.hpp"
 #include "editor/component_selection.hpp"
+#include "editor/material_edit.hpp"
+#include "editor/uv_edit.hpp"
 #include "editor/solo_edit.hpp"
 #include "editor/delete_edit.hpp"
 #include "editor/creation_edit.hpp"
@@ -21855,6 +21857,287 @@ static void testU4mComponentSelection() {
     }
 }
 
+static void testU5aMaterialsAndUv() {
+    std::printf("[Test] U5a Unified Materials, Appearance, Patch Surfaces, UV & Normal-Map Settings ...\n");
+    namespace mat = frame::editor::material;
+    namespace uve = frame::editor::uv;
+
+    // 1. SHA-256 hex parity (NIST empty + "abc")
+    CHECK(mat::sha256Hex(nullptr, 0u) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "U5a sha256Hex empty string matches FIPS 180-4");
+    const u8 abc[3] = {'a', 'b', 'c'};
+    CHECK(mat::sha256Hex(abc, 3u) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "U5a sha256Hex(\"abc\") matches FIPS 180-4");
+
+    // 2. Numeric options, validateCreate (default "Material" vs shelf "matN", aliases, rejects NaN/OOB), validateRename
+    const auto iorOpt  = mat::numericOptions("ior");
+    const auto hOpt    = mat::numericOptions("h");
+    const auto badOpt  = mat::numericOptions("no_such_key");
+    CHECK(iorOpt.valid && iorOpt.min == 1.0 && iorOpt.max == 4.0 &&
+          hOpt.valid && hOpt.max == 360.0 && !badOpt.valid,
+          "U5a numericOptions covers canonical material ranges and rejects unknown keys");
+    {
+        MaterialRecord mApi{}, mShelf{}, mBad{};
+        std::string err;
+        hash::FrameValue params = hash::FrameValue::makeObject();
+        params.objectVal.emplace_back("roughness", hash::FrameValue::makeNumber(35.0));
+        params.objectVal.emplace_back("metallic", hash::FrameValue::makeNumber(80.0));
+        CHECK(mat::validateCreate(&params, std::nullopt, false, 4u, mApi, err) == mat::Status::Ok &&
+              mApi.name == "Material" && std::abs(mApi.rough - 35.0) < 1e-9 && std::abs(mApi.metal - 80.0) < 1e-9,
+              "U5a validateCreate defaults unnamed API material to 'Material' and accepts aliases");
+        CHECK(mat::validateCreate(nullptr, std::nullopt, true, 4u, mShelf, err) == mat::Status::Ok &&
+              mShelf.name == "mat4",
+              "U5a validateCreate shelf default names material 'mat4'");
+        hash::FrameValue badParams = hash::FrameValue::makeObject();
+        badParams.objectVal.emplace_back("rough", hash::FrameValue::makeNumber(500.0));
+        CHECK(mat::validateCreate(&badParams, std::string_view("Bad"), false, 1u, mBad, err) != mat::Status::Ok,
+              "U5a validateCreate rejects out-of-range roughness");
+        std::string trimmed;
+        CHECK(mat::validateRename("  Titanium  ", false, trimmed, err) == mat::Status::Ok && trimmed == "Titanium",
+              "U5a validateRename trims valid names");
+        CHECK(mat::validateRename("Default2", true, trimmed, err) == mat::Status::ImmutableDefault &&
+              mat::validateRename("   ", false, trimmed, err) == mat::Status::InvalidArgument,
+              "U5a validateRename rejects Default and blank names");
+    }
+
+    // 3. resolveMaterialToken + texture slot/channel + planAndApplyTextureEdit
+    {
+        const Guid128 g0 = Guid128::fromSeed(101), g1 = Guid128::fromSeed(202);
+        const mat::LookupRow rows[2] = {{g0, "Default"}, {g1, "Painted Steel"}};
+        CHECK(mat::resolveMaterialToken(rows, g1.toHex()) == 1u &&
+              mat::resolveMaterialToken(rows, "1") == 1u &&
+              mat::resolveMaterialToken(rows, "Painted Steel") == 1u &&
+              mat::resolveMaterialToken(rows, "+1") == kInvalidU32 &&
+              mat::resolveMaterialToken(rows, "Missing") == kInvalidU32,
+              "U5a resolveMaterialToken matches GUID, strict decimal index, and exact name");
+        u32 slot = kInvalidU32, ch = kInvalidU32;
+        bool numeric = false;
+        CHECK(mat::parseTextureSlot("roughness", slot, numeric) && slot == kMapRough && !numeric &&
+              mat::parseTextureSlot("4", slot, numeric) && slot == kMapRough && numeric &&
+              mat::parseTextureSlot("color", slot, numeric) && slot == kMapColor && !numeric &&
+              !mat::parseTextureSlot("bogus", slot, numeric) &&
+              mat::parseTextureChannel("g", ch) && ch == 1u &&
+              mat::parseTextureChannel("2", ch) && ch == 2u &&
+              !mat::parseTextureChannel("w", ch),
+              "U5a parseTextureSlot and parseTextureChannel cover canonical aliases");
+        MaterialRecord m{};
+        mat::TextureEditRequest req{};
+        req.slot = kMapNormal; req.numeric = false; req.imageToken = 7u; req.sourceCount = 1u;
+        bool changed = false, initBump = false;
+        std::string err;
+        CHECK(mat::planAndApplyTextureEdit(m, req, changed, initBump, err) == mat::Status::Ok &&
+              changed && initBump && m.mapAssets[kMapNormal] == 7u && std::abs(m.bump - 100.0) < 1e-9,
+              "U5a planAndApplyTextureEdit assigns normal map and initializes bump=100");
+        req.isDefault = true;
+        CHECK(mat::planAndApplyTextureEdit(m, req, changed, initBump, err) == mat::Status::ImmutableDefault,
+              "U5a planAndApplyTextureEdit blocks edits on Default material");
+    }
+
+    // 4. PatchCellIndex, canonicalPatchCellKey, resolveTagCells, resolveCellsArgument, prototype guard, diagnoseMaterials
+    {
+        const std::string_view eA[3] = {"s2", "s0", "s1"};
+        const std::string_view eB[3] = {"s1", "s2", "s0"};
+        CHECK(mat::canonicalPatchCellKey(eA) == mat::canonicalPatchCellKey(eB) && mat::canonicalPatchCellKey(eA) == "s0,s1,s2",
+              "U5a canonicalPatchCellKey sorts edges deterministically");
+        CHECK(mat::stripPatchCellKeyPrefix("inst1|s0,inst1|s1") == "s0,s1",
+              "U5a stripPatchCellKeyPrefix removes instance namespace prefix");
+        mat::PatchCellIndex idx({"instA|e0,instA|e1", "instB|e0,instB|e1", "src|u0,src|u1"});
+        CHECK(idx.find("instA|e0,instA|e1") == 0u &&
+              idx.find("instB|e0,instB|e1") == 1u &&
+              idx.find("e0,e1") == kInvalidU32 &&
+              idx.find("src|u0,src|u1") == 2u &&
+              idx.find("u0,u1") == 2u &&
+              idx.find("instX/src|u0,instX/src|u1") == kInvalidU32,
+              "U5a PatchCellIndex rejects ambiguous stripped keys and blocks deleted-Instance path transfer");
+        std::string err;
+        CHECK(!mat::validateNamedSurfaceName("__proto__", err) &&
+              !mat::validateNamedSurfaceName("constructor", err) &&
+              !mat::validateNamedSurfaceName("prototype", err) &&
+              !mat::validateNamedSurfaceName("   ", err) &&
+              mat::validateNamedSurfaceName("Top Face", err),
+              "U5a validateNamedSurfaceName blocks prototype pollution and blank names");
+        const u32 sCells[1] = {0u};
+        const mat::NamedSurfaceSpec surfs[1] = {{"Cap", sCells, {}}};
+        const std::string_view missingSurf[1] = {"GhostSurf"};
+        const std::string_view badKey[1] = {"missing,key"};
+        const u32 oobCell[1] = {99u};
+        mat::ResolvedTagCells resK{}, resC{};
+        mat::resolveTagCells(idx, surfs, "Cap", missingSurf, {}, badKey, resK);
+        mat::resolveTagCells(idx, surfs, "", {}, oobCell, {}, resC);
+        CHECK(resK.cellIndices.size() == 1u && resK.cellIndices[0] == 0u &&
+              resK.missingSurfaces.size() == 1u && resK.missingKeys.size() == 1u &&
+              resC.outOfRangeCells.size() == 1u && resC.outOfRangeCells[0] == 99u,
+              "U5a resolveTagCells reports resolved cells alongside missing surfaces, keys and OOB indices");
+        mat::DiagnosticTagInput dtags[3]{};
+        dtags[0].tagUid = "t0"; dtags[0].validMaterial = false;
+        dtags[1].tagUid = "t1"; dtags[1].validMaterial = true; dtags[1].hasPersistentCells = true;
+        dtags[1].surfaceNames = missingSurf; dtags[1].cellKeys = badKey;
+        dtags[2].tagUid = "t2"; dtags[2].validMaterial = true; dtags[2].hasFaceMask = true;
+        dtags[2].stalePatch = true;
+        mat::DiagnosticObjectInput dobj{};
+        dobj.entityHash = "00000000000000000000000000000001"; dobj.entityName = "Patch1";
+        dobj.hasMesh = true; dobj.triangleCount = 4u; dobj.cellIndex = &idx;
+        dobj.surfaces = surfs; dobj.tags = std::span(dtags, 3u);
+        const auto diag = mat::diagnoseMaterials(std::span(&dobj, 1u));
+        CHECK(!diag.ok && diag.checkedObjects == 1u && diag.checkedTags == 3u && diag.checkedSurfaces == 1u &&
+              diag.warnings.size() == 4u,
+              "U5a diagnoseMaterials emits missing-material, missing-surface, unresolved-cell and stale-mask warnings");
+    }
+
+    // 5. Shelf aliases, auto-split, cleanup plan & effective material inheritance (with cycle guard)
+    {
+        mat::ShelfAliasRow rows[3]{};
+        rows[0].params[0] = 10.0; rows[0].bindingGroup = 0u;
+        rows[1].params[0] = 10.0; rows[1].bindingGroup = 0u;
+        rows[2].params[0] = 90.0; rows[2].bindingGroup = 0u;
+        const u8 used[3] = {1u, 1u, 0u};
+        mat::CleanupPlan cp{};
+        mat::planMaterialCleanup(rows, 0u, used, cp);
+        CHECK(cp.remap.size() == 3u && cp.remap[1] == 0u && cp.toDelete[0] == 0u &&
+              cp.toDelete[1] == 1u && cp.toDelete[2] == 1u,
+              "U5a planMaterialCleanup deduplicates duplicate onto canonical index and deletes unused");
+        CHECK(mat::shouldAutoSplitMaterial({.isDefault = true, .hasTargetOwner = true, .hasTargetTag = true, .userCount = 1u, .targetCount = 1u}) &&
+              mat::shouldAutoSplitMaterial({.isDefault = false, .hasTargetOwner = true, .hasTargetTag = true, .userCount = 2u, .targetCount = 1u}) &&
+              !mat::shouldAutoSplitMaterial({.isDefault = false, .hasTargetOwner = true, .hasTargetTag = true, .userCount = 1u, .targetCount = 1u}) &&
+              !mat::shouldAutoSplitMaterial({.isDefault = false, .ongoingEdit = true, .hasTargetOwner = true, .hasTargetTag = true, .userCount = 2u, .targetCount = 1u}),
+              "U5a shouldAutoSplitMaterial respects Default, ongoingEdit and shared-user counts");
+        const mat::EffectiveOwnerRow chain[5] = {
+            {kInvalidU32, kInvalidU32, 1u, 1u}, // 0: root with unmasked tag
+            {0u, kInvalidU32, 0u, 0u},          // 1: child inherits from 0
+            {kInvalidU32, 0u, 0u, 0u},          // 2: replica of 0 -> ReplicaSource
+            {4u, kInvalidU32, 0u, 0u},          // 3: cycle with 4
+            {3u, kInvalidU32, 0u, 0u},          // 4: cycle with 3
+        };
+        std::vector<mat::EffectiveResolution> eff;
+        mat::resolveEffectiveMaterialChains(chain, eff);
+        CHECK(eff.size() == 5u &&
+              eff[0].kind == mat::EffectiveSourceKind::Own && eff[0].sourceRow == 0u &&
+              eff[1].kind == mat::EffectiveSourceKind::Inherited && eff[1].sourceRow == 0u &&
+              eff[2].kind == mat::EffectiveSourceKind::ReplicaSource && eff[2].sourceRow == 0u &&
+              eff[3].kind == mat::EffectiveSourceKind::None && eff[4].kind == mat::EffectiveSourceKind::None,
+              "U5a resolveEffectiveMaterialChains enforces own->replica->inherited precedence with cycle safety");
+    }
+
+    // 6. buildAppearanceReport (tail-bit masking + SHA-256 + samples) & MaterialBatch ("MTB\x01") roundtrip
+    {
+        const f32 uvs[12] = {0.0f, 0.0f, 1.0f, 0.0f, 0.5f, 1.0f, 0.25f, 0.25f, 0.75f, 0.25f, 0.5f, 0.75f};
+        const u32 reqC[2] = {0u, 5u};
+        const u32 reqF[2] = {0u, 1u};
+        const u32 maskWord = 0xFFFFFFFFu; // Tail bits >= triCount (2) MUST be masked off!
+        const mat::AppearanceTagInput tags[2] = {
+            {"tagA", "matA", true, std::span(&maskWord, 1u)},
+            {"tagB", "matB", false, {}},
+        };
+        mat::AppearanceReport rep{};
+        std::string err;
+        CHECK(mat::buildAppearanceReport(6u, 2u, uvs, reqC, reqF, tags, rep, err) == mat::Status::Ok &&
+              rep.hasUv && rep.uvCorners == 6u && rep.uvSha256.size() == 64u &&
+              rep.uvSamples.size() == 2u && rep.uvSamples[1][0] == 0.5f && rep.uvSamples[1][1] == 0.75f &&
+              rep.materials.size() == 2u && rep.materials[0].triangles == 2u && rep.materials[1].triangles == 2u &&
+              rep.materials[0].faceSamples[0] == 1u && rep.materials[0].faceSamples[1] == 1u,
+              "U5a buildAppearanceReport masks tail bits, computes 64-hex UV digest, and emits exact samples");
+        mat::MaterialBatchRecord rec{};
+        rec.kind = mat::BatchKind::Surface;
+        rec.targetGuid = Guid128::fromSeed(777);
+        rec.beforeName = "S0"; rec.afterName = "S1";
+        rec.hadBefore = true; rec.hasAfter = true;
+        rec.beforeCells = {0u, 2u}; rec.afterCells = {1u};
+        rec.beforeCellKeys = {"a|b"}; rec.afterCellKeys = {"c|d"};
+        std::vector<u8> blob;
+        mat::MaterialBatchRecord dec{};
+        CHECK(mat::encodeMaterialBatch(rec, blob) && mat::decodeMaterialBatch(blob, dec) &&
+              dec.kind == mat::BatchKind::Surface && dec.targetGuid == rec.targetGuid &&
+              dec.afterName == "S1" && dec.beforeCells == rec.beforeCells && dec.afterCellKeys == rec.afterCellKeys,
+              "U5a MaterialBatch MTB1 binary codec round-trips losslessly");
+    }
+
+    // 7. UV edit planning & CSS color parser & normal-map quantile range
+    {
+        uve::UnwrapPlan up{};
+        std::string err;
+        CHECK(uve::parseUnwrapRequest("planar", "z", 0.02, 2.0, up, err) == uve::Status::Ok &&
+              up.method == uv_tools::UnwrapMethod::Planar && up.axis == 2u &&
+              uve::parseUnwrapRequest("invalid_m", "y", 0.01, 1.0, up, err) != uve::Status::Ok,
+              "U5a parseUnwrapRequest validates methods, axes, padding and scale");
+        const f64 tr[2] = {0.1, -0.2}, sc[1] = {2.0}, pv[2] = {0.5, 0.5};
+        uve::TransformPlan tp{};
+        CHECK(uve::validateTransformRequest(tr, sc, true, false, 45.0, pv, false, 0.01, tp, err) == uve::Status::Ok &&
+              std::abs(tp.sx + 2.0) < 1e-12 && std::abs(tp.sy - 2.0) < 1e-12 && tp.hasPivot,
+              "U5a validateTransformRequest applies flipU sign and scalar scale");
+        u32 rgba = 0u;
+        CHECK(uve::parseCssColorRgba8("#0f8", 0u, rgba) && rgba == 0xFF88FF00u &&
+              uve::parseCssColorRgba8("rgba(10, 20, 30, 0.5)", 0u, rgba) && (rgba & 0xFFu) == 10u && ((rgba >> 8u) & 0xFFu) == 20u && ((rgba >> 16u) & 0xFFu) == 30u && ((rgba >> 24u) & 0xFFu) == 128u &&
+              uve::parseCssColorRgba8("transparent", 0xFFFFFFFFu, rgba) && rgba == 0u &&
+              uve::parseCssColorRgba8("crimson", 0u, rgba) && (rgba & 0xFFu) == 0xDCu &&
+              !uve::parseCssColorRgba8("not-a-color", 0u, rgba),
+              "U5a parseCssColorRgba8 parses hex, rgb/rgba, transparent, named CSS colors and rejects junk");
+        u32 tw = 0u, th = 0u, tbg = 0u, tink = 0u;
+        CHECK(uve::validateTemplateOptions(512.0, 512.0, true, 1.5, "#112233", "white", tw, th, tbg, tink, err) == uve::Status::Ok &&
+              tw == 512u && th == 512u && tbg == 0xFF332211u && tink == 0xFFFFFFFFu &&
+              uve::validateTemplateOptions(512.0, 512.0, true, 0.0, "#112233", "white", tw, th, tbg, tink, err) != uve::Status::Ok,
+              "U5a validateTemplateOptions validates dimensions, lineWidth and CSS colors");
+        // Normal map quantile range on 128x128 horizontal luma ramp 0..255
+        std::vector<u8> ramp(128u * 128u * 4u, 255u);
+        for (u32 y = 0u; y < 128u; ++y) {
+            for (u32 x = 0u; x < 128u; ++x) {
+                const u8 v = static_cast<u8>((x * 255u) / 127u);
+                const size_t o = (static_cast<size_t>(y) * 128u + x) * 4u;
+                ramp[o + 0u] = v; ramp[o + 1u] = v; ramp[o + 2u] = v; ramp[o + 3u] = 255u;
+            }
+        }
+        f32 lo = 0.0f, hi = 0.0f, denoise = 0.0f;
+        normal_map::analyzeQuantileRange(ramp, 128u, 128u, 0u, lo, hi);
+        const auto nm = normal_map::resolveNormalMapSettings("custom/ramp.png", ramp, 128u, 128u, denoise);
+        CHECK(lo > 0.0f && lo < 0.05f && hi > 0.95f && hi <= 1.0f &&
+              std::abs(nm.rangeMin - lo) < 1e-6f && std::abs(nm.rangeMax - hi) < 1e-6f,
+              "U5a normal_map::analyzeQuantileRange and resolveNormalMapSettings compute 2%/98% quantiles");
+    }
+
+    // 8. End-to-end Desktop CommandBus parity: material.create default name, material.rename, diagnostics.appearance, uv.inspect
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.setAppendMeshCallback([&meshes](CanonicalMesh&& m) {
+            meshes.push_back(std::move(m));
+            return static_cast<u32>(meshes.size() - 1u);
+        });
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+        const auto mcRes = bus.dispatch("material.create", {});
+        CHECK(mcRes.ok && sc.materials().size() == 2u && sc.materials()[1].name == "Material",
+              "U5a Desktop material.create unnamed defaults to 'Material' matching PWA");
+        const std::string matUid = sc.materials()[1].uid.toHex();
+        const auto mrRes = bus.dispatch("material.rename", {{"material", matUid}, {"name", std::string("  Alloy  ")}});
+        CHECK(mrRes.ok && sc.materials()[1].name == "Alloy",
+              "U5a Desktop material.rename trims via material::validateRename");
+        const EntityId cube = bus.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity;
+        const auto conv = bus.dispatch("scene.convert", {{"id", cube}});
+        CHECK(conv.ok, "U5a cube -> spline_patch");
+        const auto conv2 = bus.dispatch("scene.convert", {{"id", cube}});
+        CHECK(conv2.ok, "U5a spline_patch -> mesh");
+        const auto unwrapRes = bus.dispatch("uv.unwrap", {{"id", cube}, {"method", std::string("box")}});
+        CHECK(unwrapRes.ok, "U5a Desktop uv.unwrap(box)");
+        const std::string cubeHex = sc.guids()[sc.toDense(cube)].toHex();
+        const std::string appJson = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"diagnostics.appearance\",\"args\":{\"id\":\"" + cubeHex + "\",\"corners\":[0,1],\"faces\":[0]}}",
+            bus, sc);
+        CHECK(appJson.find("\"ok\":true") != std::string::npos &&
+              appJson.find("sha256") != std::string::npos &&
+              appJson.find("materials") != std::string::npos,
+              "U5a Desktop diagnostics.appearance returns real UV SHA-256 and material mask report");
+        const std::string uvInspJson = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"uv.inspect\",\"args\":{\"id\":\"" + cubeHex + "\"}}",
+            bus, sc);
+        CHECK(uvInspJson.find("\"ok\":true") != std::string::npos &&
+              uvInspJson.find("islandCount") != std::string::npos &&
+              uvInspJson.find("uvArea") != std::string::npos &&
+              uvInspJson.find("hasAuthoredUv") != std::string::npos,
+              "U5a Desktop uv.inspect polygon mesh returns unified uv_tools::measureUv + legacy fields");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -21863,6 +22146,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU4kConvertAndConnect();
     testU4lHistoryAndBatch();
     testU4mComponentSelection();
+    testU5aMaterialsAndUv();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

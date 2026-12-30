@@ -53,16 +53,18 @@ static bool uvSubset(const CommandArgs& args, const char* key, size_t count, std
     if (ValueArgument arg{args, key}; arg) {
         const auto& list = arg.value();
         if (!list.isArray()) return false;
-        out.reserve(list.arrayVal.size());
+        std::vector<i64> raw;
+        raw.reserve(list.arrayVal.size());
         for (const auto& item : list.arrayVal) {
             const f64 i = item.asNumber(-1);
-            if (!item.isNumber() || !(i >= 0 && i < count) || std::floor(i) != i) return false;
-            out.push_back(static_cast<u32>(i));
+            if (!item.isNumber() || !std::isfinite(i) || std::floor(i) != i) return false;
+            raw.push_back(static_cast<i64>(i));
         }
-    } else {
-        out.resize(count);
-        std::iota(out.begin(), out.end(), 0u);
+        std::string err;
+        return uv::validateUvSubset(raw, static_cast<u32>(count), false, out, err) == uv::Status::Ok;
     }
+    out.resize(count);
+    std::iota(out.begin(), out.end(), 0u);
     return true;
 }
 
@@ -248,47 +250,6 @@ static CommandResult patchCommand(SceneStore& scene, EntityId id, const CommandA
     return result;
 }
 } // namespace
-
-static bool templateColor(const std::string* value, u32& rgba) {
-    if (!value || value->empty()) return true;
-    std::string text = toLowerCopy(*value);
-    if (text == "transparent") { rgba = 0; return true; }
-    if (text[0] == '#') {
-        text.erase(0, 1);
-        if (text.size() == 3 || text.size() == 4)
-            for (size_t i = text.size(); i--;) text.insert(i, 1, text[i]);
-        if (text.size() == 6) text += "ff";
-        if (text.size() != 8) return false;
-        u32 hex;
-        const auto result = std::from_chars(text.data(), text.data() + text.size(), hex, 16);
-        if (result.ec != std::errc{} || result.ptr != text.data() + text.size()) return false;
-        rgba = std::byteswap(hex);
-        return true;
-    }
-    if ((text.starts_with("rgb(") || text.starts_with("rgba(")) && text.back() == ')') {
-        const char* p = text.data() + text.find('(') + 1;
-        const char* end = text.data() + text.size() - 1;
-        rgba = 0;
-        for (unsigned shift = 0; shift <= 24; shift += 8) {
-            while (p < end && (*p == ' ' || *p == ',' || *p == '/')) ++p;
-            if (p == end && shift == 24) { rgba |= 0xff000000; return true; }
-            f64 n;
-            const auto result = std::from_chars(p, end, n);
-            if (result.ec != std::errc{} || !std::isfinite(n)) return false;
-            p = result.ptr;
-            if (p < end && *p == '%') { ++p; n = n / 100 * 255; }
-            else if (shift == 24) n *= 255;
-            rgba |= static_cast<u32>(std::clamp(n, 0., 255.) + .5) << shift;
-        }
-        return p == end;
-    }
-    static constexpr std::pair<std::string_view, u32> names[] = {
-        {"black", 0xff000000}, {"white", 0xffffffff}, {"red", 0xff0000ff}, {"green", 0xff008000},
-        {"blue", 0xffff0000}, {"yellow", 0xff00ffff}, {"cyan", 0xffffff00}, {"magenta", 0xffff00ff},
-        {"gray", 0xff808080}, {"grey", 0xff808080}, {"lime", 0xff00ff00}, {"orange", 0xff00a5ff}};
-    for (auto [name, color] : names) if (text == name) { rgba = color; return true; }
-    return false;
-}
 
 void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state) {
@@ -865,31 +826,35 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             if (scene.kinds()[scene.toDense(id)] == EntityKind::SplinePatch)
                 return patchCommand(scene, id, args, Operation::UvInspect);
-            const u32 mi = scene.meshIndices()[scene.toDense(id)];
+            const u32 slot = scene.toDense(id);
+            const u32 mi = scene.meshIndices()[slot];
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const CanonicalMesh& cm = (*meshes)[mi];
-            const auto d = uv_tools::computeUvDiagnostics(cm);
             const size_t tc = cm.indices.size() / 3u;
             const bool hasUv = cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size();
-            f64 totalUvArea = 0.0;
-            if (hasUv) {
-                for (size_t f = 0; f < tc; ++f) {
-                    const Vec2f& a = cm.uvs[cm.indices[f * 3 + 0]];
-                    const Vec2f& b = cm.uvs[cm.indices[f * 3 + 1]];
-                    const Vec2f& c = cm.uvs[cm.indices[f * 3 + 2]];
-                    const f64 area2 = static_cast<f64>(b.x - a.x) * static_cast<f64>(c.y - a.y) -
-                                      static_cast<f64>(b.y - a.y) * static_cast<f64>(c.x - a.x);
-                    totalUvArea += std::abs(area2) * 0.5;
+            uv_tools::LoopStats stats{};
+            if (hasUv && tc > 0u) {
+                std::vector<Vec2f> cornerUvs(tc * 3u);
+                for (size_t c = 0; c < tc * 3u; ++c) {
+                    const u32 vi = cm.indices[c];
+                    cornerUvs[c] = (vi < cm.uvs.size()) ? cm.uvs[vi] : Vec2f{0.0f, 0.0f};
+                }
+                if (!uv_tools::measureUv(stats, cornerUvs, {}, ExpansionBudget::available())) {
+                    return {false, "Invalid UV coordinates or insufficient memory for statistics", {}, "INVALID_ARGUMENT"};
                 }
             }
+            const auto d = uv_tools::computeUvDiagnostics(cm);
             const bool incTris = CommandBus::getArg<bool>(args, "includeTriangles") ? *CommandBus::getArg<bool>(args, "includeTriangles") : false;
             const auto* maxItems = CommandBus::getArg<i64>(args, "maxItems");
             if (maxItems && *maxItems < 1) return {false, "maxItems must be positive", {}, "INVALID_ARGUMENT"};
-            auto result = CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()},
-                {"domain", "mesh"}, {"texture", uvTextureInfo(scene, id)}, {"hasUV", hasUv}, {"hasAuthoredUv", hasUv},
-                {"uvArea", totalUvArea}, {"coverage", d.uvCoverage},
-                {"islandCount", d.islandCount}, {"islands", d.islandCount}, {"flippedCount", d.flippedTris},
-                {"flippedTris", d.flippedTris}, {"triangleCount", tc}, {"hasCustomUvProjection", cm.hasCustomUvProjection}}, id);
+            const auto plugin = pluginAuthoring(scene, id);
+            auto result = CommandResult::fields({{"id", scene.guids()[slot].toHex()},
+                {"objectType", objectType(scene, id, plugin ? &*plugin : nullptr)},
+                {"domain", "mesh"}, {"hasUV", hasUv}, {"hasAuthoredUv", hasUv},
+                {"tagUid", nullptr}, {"triangleCount", tc}, {"texture", uvTextureInfo(scene, id)},
+                {"coverage", d.uvCoverage}, {"islands", stats.islands}, {"flippedTris", stats.flipped},
+                {"hasCustomUvProjection", cm.hasCustomUvProjection}}, id);
+            patchStats(result.value->root, stats);
             if (incTris && hasUv) {
                 reply::field(result.value->root, "triangles", reply::array());
                 result.value->view("triangles", maxItems ? std::min(tc, static_cast<size_t>(*maxItems)) : tc,
@@ -1061,17 +1026,16 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const std::string name = method ? toLowerCopy(*method) : "atlas";
             const auto* axis = CommandBus::getArg<std::string>(args, "axis");
             const std::string direction = axis ? toLowerCopy(*axis) : "y";
-            constexpr std::array<std::string_view, 6> methods{"atlas", "box", "planar", "cylindrical", "spherical", "grid"};
-            auto it = std::find(methods.begin(), methods.end(), name);
-            if (name == "smart") it = methods.begin();
-            if (name == "cubic") it = methods.begin() + 1;
-            if (it == methods.end() || (direction != "x" && direction != "y" && direction != "z"))
-                return {false, "Unknown UV projection or axis", {}, "INVALID_ARGUMENT"};
+            uv::UnwrapPlan plan{};
+            std::string uErr;
+            if (uv::parseUnwrapRequest(name, direction, readDouble(args, "padding", .01), readDouble(args, "scale", 1.0), plan, uErr) != uv::Status::Ok) {
+                return {false, uErr, {}, "INVALID_ARGUMENT"};
+            }
             uv_tools::UvFaces faces;
-            faces.method = static_cast<uv_tools::UnwrapMethod>(it - methods.begin());
-            faces.axis = direction == "x" ? 0 : direction == "y" ? 1 : 2;
-            faces.padding = readDouble(args, "padding", .01);
-            faces.scale = readDouble(args, "scale", 1);
+            faces.method = plan.method;
+            faces.axis = plan.axis;
+            faces.padding = plan.padding;
+            faces.scale = plan.scale;
             if (scene.kinds()[slot] == EntityKind::SplinePatch)
                 return patchCommand(scene, id, args, Operation::UvUnwrap, faces);
             const u32 origMi = scene.meshIndices()[slot];
@@ -1226,58 +1190,32 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         [&scene, meshes, commitMeshUndo, readDouble, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
-            f64 tx = 0.0, ty = 0.0;
+            std::vector<f64> tNums, sNums, pNums;
             if (const ValueArgument tStr{args, "translate"}; tStr && !tStr.emptyText()) {
-                const auto nums = tStr.numbers();
-                if (nums.size() != 2u || !std::isfinite(nums[0]) || !std::isfinite(nums[1]) ||
-                    !std::isfinite(static_cast<f32>(nums[0])) || !std::isfinite(static_cast<f32>(nums[1]))) {
-                    return {false, "UV translate requires [u, v] finite numbers in Float32 range", {}, "INVALID_ARGUMENT"};
-                }
-                tx = nums[0]; ty = nums[1];
+                tNums = tStr.numbers();
+                if (tNums.size() != 2u) return {false, "UV translate requires [u, v] finite numbers", {}, "INVALID_ARGUMENT"};
             }
-            f64 sx = 1.0, sy = 1.0;
             if (const ValueArgument sStr{args, "scale"}; sStr && !sStr.emptyText()) {
-                const auto nums = sStr.numbers();
-                if (nums.size() == 2u) {
-                    if (!std::isfinite(nums[0]) || !std::isfinite(nums[1]) ||
-                        !std::isfinite(static_cast<f32>(nums[0])) || !std::isfinite(static_cast<f32>(nums[1]))) {
-                        return {false, "UV scale must be finite in Float32 range", {}, "INVALID_ARGUMENT"};
-                    }
-                    sx = nums[0]; sy = nums[1];
-                } else if (nums.size() == 1u) {
-                    if (!std::isfinite(nums[0]) || !std::isfinite(static_cast<f32>(nums[0]))) {
-                        return {false, "UV scale must be finite in Float32 range", {}, "INVALID_ARGUMENT"};
-                    }
-                    sx = nums[0]; sy = nums[0];
-                } else {
-                    return {false, "UV scale requires [u, v] or scalar finite number", {}, "INVALID_ARGUMENT"};
-                }
+                sNums = sStr.numbers();
+                if (sNums.size() != 1u && sNums.size() != 2u) return {false, "UV scale requires [u, v] or scalar finite number", {}, "INVALID_ARGUMENT"};
             }
-            if (const auto* fu = CommandBus::getArg<bool>(args, "flipU"); fu && *fu) sx = -sx;
-            if (const auto* fv = CommandBus::getArg<bool>(args, "flipV"); fv && *fv) sy = -sy;
-            const f64 rotD = readDouble(args, "rotate", 0.0);
-            if (!std::isfinite(rotD) || !std::isfinite(static_cast<f32>(rotD))) {
-                return {false, "UV rotate must be finite in Float32 range", {}, "INVALID_ARGUMENT"};
-            }
-            bool hasPivot = false;
-            f64 pu = 0.5, pv = 0.5;
             if (const ValueArgument pStr{args, "pivot"}; pStr && !pStr.emptyText()) {
-                const auto nums = pStr.numbers();
-                if (nums.size() != 2u || !std::isfinite(nums[0]) || !std::isfinite(nums[1])) {
-                    return {false, "UV pivot requires [u, v] finite numbers", {}, "INVALID_ARGUMENT"};
-                }
-                hasPivot = true;
-                pu = nums[0]; pv = nums[1];
+                pNums = pStr.numbers();
+                if (pNums.size() != 2u) return {false, "UV pivot requires [u, v] finite numbers", {}, "INVALID_ARGUMENT"};
             }
+            const bool flipU = (CommandBus::getArg<bool>(args, "flipU") && *CommandBus::getArg<bool>(args, "flipU"));
+            const bool flipV = (CommandBus::getArg<bool>(args, "flipV") && *CommandBus::getArg<bool>(args, "flipV"));
             const bool doNormalize = (CommandBus::getArg<bool>(args, "normalize") && *CommandBus::getArg<bool>(args, "normalize"));
+            const f64 rotD = readDouble(args, "rotate", 0.0);
             const f64 pad = args.contains("padding") ? readDouble(args, "padding", 0.01) : 0.01;
-            if (!std::isfinite(pad) || pad < 0.0 || pad > 0.4) {
-                return {false, "UV padding must be finite in [0, 0.4]", {}, "INVALID_ARGUMENT"};
+            uv::TransformPlan tplan{};
+            std::string tErr;
+            if (uv::validateTransformRequest(tNums, sNums, flipU, flipV, rotD, pNums, doNormalize, pad, tplan, tErr) != uv::Status::Ok) {
+                return {false, tErr, {}, "INVALID_ARGUMENT"};
             }
-
             const auto transform = [&](std::span<Vec2d> points) {
-                return uv_tools::transformUvPoints(points, {sx, sy}, {tx, ty}, rotD,
-                    hasPivot ? std::optional<Vec2d>{{pu, pv}} : std::nullopt, doNormalize, pad);
+                return uv_tools::transformUvPoints(points, {tplan.sx, tplan.sy}, {tplan.tx, tplan.ty}, tplan.rotateDeg,
+                    tplan.hasPivot ? std::optional<Vec2d>{{tplan.pu, tplan.pv}} : std::nullopt, tplan.normalize, tplan.padding);
             };
             if (scene.kinds()[scene.toDense(id)] == EntityKind::SplinePatch)
                 return patchCommand(scene, id, args, Operation::UvTransform, {}, transform);
@@ -1388,22 +1326,23 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             if (!scene.isAlive(id)) return {false, "Mesh not available"};
             const u32 slot = scene.toDense(id);
             const f64 w = readDouble(args, "width", 1024), h = readDouble(args, "height", 1024);
-            if (!(w >= 1 && h >= 1 && w <= INT32_MAX && h <= INT32_MAX && std::floor(w) == w && std::floor(h) == h))
-                return {false, "UV dimensions exceed the PNG format", {}, "INVALID_ARGUMENT"};
             auto enabled = [&](const char* key) {
                 const auto* value = CommandBus::getArg<bool>(args, key);
                 return value && *value;
             };
             uv_tools::UvTemplate layout;
-            layout.width = static_cast<u32>(w);
-            layout.height = static_cast<u32>(h);
             layout.lineWidth = readDouble(args, "lineWidth", 0);
             layout.fill = enabled("fillIslands");
             layout.labels = enabled("labels");
-            if ((args.contains("lineWidth") && !(layout.lineWidth > 0)) ||
-                !templateColor(CommandBus::getArg<std::string>(args, "background"), layout.background) ||
-                !templateColor(CommandBus::getArg<std::string>(args, "lineColor"), layout.ink))
-                return {false, "Invalid UV template line width or color", {}, "INVALID_ARGUMENT"};
+            const auto* bgArg = CommandBus::getArg<std::string>(args, "background");
+            const auto* inkArg = CommandBus::getArg<std::string>(args, "lineColor");
+            std::string optErr;
+            if (uv::validateTemplateOptions(w, h, args.contains("lineWidth"), layout.lineWidth,
+                    bgArg ? std::string_view(*bgArg) : std::string_view{},
+                    inkArg ? std::string_view(*inkArg) : std::string_view{},
+                    layout.width, layout.height, layout.background, layout.ink, optErr) != uv::Status::Ok) {
+                return {false, optErr, {}, "INVALID_ARGUMENT"};
+            }
 
             std::vector<Vec2f> points;
             std::vector<u32> counts;
