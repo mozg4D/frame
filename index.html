@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-LkLAg6r12ophkeehl6bLeoBs/Blwy/2L5jHhpVf5tOo=">
-<meta name="frame-version" content="2026 30 dec 09:30">
+<meta name="frame-wasm" content="sha256-yJlPoYNTsSsPuWHz2V/iAgyhF+vrPaS/75SLjQ1MoAE=">
+<meta name="frame-version" content="2026 30 dec 10:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -5957,12 +5957,22 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
     // --- Floating Origin Sector rebase (128 m threshold, Float64 CPU -> Float32 GPU) ---
     syncFloatingOrigin(camPosWorld) {
       if (!camPosWorld || !Number.isFinite(camPosWorld[0]) || !Number.isFinite(camPosWorld[1]) || !Number.isFinite(camPosWorld[2])) return false;
-      const dx = camPosWorld[0] - this.gpuOrigin[0];
-      const dy = camPosWorld[1] - this.gpuOrigin[1];
-      const dz = camPosWorld[2] - this.gpuOrigin[2];
-      if (dx * dx + dy * dy + dz * dz <= this.rebaseRadius * this.rebaseRadius) return false;
-      this.gpuOrigin = [camPosWorld[0], camPosWorld[1], camPosWorld[2]];
-      this.rebaseCount++;
+      if (globalThis.frameWasm?.isReady?.() && globalThis.frameWasm.floatingOrigin) {
+        const res = globalThis.frameWasm.floatingOrigin(2, [
+          this.gpuOrigin[0], this.gpuOrigin[1], this.gpuOrigin[2],
+          camPosWorld[0], camPosWorld[1], camPosWorld[2]
+        ]);
+        if (!res.rebased) return false;
+        this.gpuOrigin = res.origin;
+        this.rebaseCount++;
+      } else {
+        const dx = camPosWorld[0] - this.gpuOrigin[0];
+        const dy = camPosWorld[1] - this.gpuOrigin[1];
+        const dz = camPosWorld[2] - this.gpuOrigin[2];
+        if (dx * dx + dy * dy + dz * dz <= this.rebaseRadius * this.rebaseRadius) return false;
+        this.gpuOrigin = [camPosWorld[0], camPosWorld[1], camPosWorld[2]];
+        this.rebaseCount++;
+      }
       if (this._lastValidOccs && this._lastValidOccs.length > 0) {
         this.updateInstancesAndTLAS(this._lastValidOccs, this._lastMatArray || [], false, true);
         if (this.emissiveCount > 0) {
@@ -24003,6 +24013,7 @@ FrameViewWindows.onDocument('keydown',
 
 let shareNoticeTimer;
 async function frameShareURL(){
+  await globalThis.frameWasm?.ready;
   const blob = await window.frameEngine.saveHash();
   const raw = new Uint8Array(await blob.arrayBuffer());
   const res = globalThis.frameWasm.shareEncode(raw, 'https://mozg4d.github.io/frame/');
@@ -24012,6 +24023,7 @@ async function frameShareURL(){
 }
 async function frameDecodeShare(value,legacy=false){
   if(typeof value!=='string'||!value.length||value.length>24*1024*1024)throw Error('Invalid or unsupported scene link');
+  await globalThis.frameWasm?.ready;
   const mode=legacy===null?0:(legacy?1:2);
   const res=globalThis.frameWasm.shareDecode(value,mode);
   if(res.status!==0)throw Error(res.error||'Invalid or unsupported scene link');
@@ -45274,6 +45286,121 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return raw?out:FrameHash.values.decode(out);
       }
       throw Error('Unsupported fieldDescriptorBatch op');
+    },
+    viewShading(op,val=0,token=''){
+      requireReady();stats.pureAnimOps++;
+      const code=op>>>0;
+      if(code===0||code===1){
+        const raw=te.encode(String(token??''));
+        if(!raw.byteLength)return 0xffffffff;
+        const p=allocCopy(raw);
+        try{return ex.frame_wasm_view_shading_v1(code,0,p,raw.byteLength)>>>0;}
+        finally{ex.frame_wasm_free(p);}
+      }
+      return ex.frame_wasm_view_shading_v1(code,val>>>0,0,0)>>>0;
+    },
+    viewCameraMath(op,vals){
+      requireReady();stats.pureAnimOps++;
+      const arr=vals||[],n=Math.max(arr.length,op===0?12:(op===1?15:19));
+      const p=ex.frame_wasm_alloc(n*8);
+      if(!p)throw Error('Frame WASM OOM');
+      try{
+        const view=new Float64Array(ex.memory.buffer,p,n);
+        view.fill(0);for(let i=0;i<arr.length;i++)view[i]=Number(arr[i]);
+        const ok=ex.frame_wasm_view_camera_math_v1(op>>>0,p,n)>>>0;
+        if(!ok)return null;
+        return Array.from(new Float64Array(ex.memory.buffer,p,op===0?12:(op===1?14:2)));
+      }finally{ex.frame_wasm_free(p);}
+    },
+    floatingOrigin(op,vals){
+      requireReady();stats.pureAnimOps++;
+      const code=op>>>0;
+      if(code===0)return {rebased:ex.frame_wasm_floating_origin_v1(0,0,0)===1};
+      const arr=vals||[],n=Math.max(arr.length,code===3?9:7);
+      const p=ex.frame_wasm_alloc(n*8);
+      if(!p)throw Error('Frame WASM OOM');
+      try{
+        const view=new Float64Array(ex.memory.buffer,p,n);
+        view.fill(0);for(let i=0;i<arr.length;i++)view[i]=Number(arr[i]);
+        const rc=ex.frame_wasm_floating_origin_v1(code,p,n)>>>0;
+        const out=Array.from(new Float64Array(ex.memory.buffer,p,n));
+        if(code===3)return {ok:rc===1,origin:out.slice(0,3),radiusMm:out[3],rebases:out[4],pathTracerOrigin:out.slice(5,8),pathTracerRebases:out[8]};
+        return {rebased:rc===1,delta:out.slice(0,3),origin:out.slice(3,6),rebases:out[6]};
+      }finally{ex.frame_wasm_free(p);}
+    },
+    planViewSet(opts={}){
+      requireReady();stats.pureAnimOps++;
+      const open=opts.openDetachedIndices||[],cam=opts.camera||[];
+      const w=Writer(96+open.length*4+cam.length*8);
+      w.tag('VSET');w.u32(opts.presentMask>>>0);w.u32(opts.ctxFlags>>>0);w.u32(opts.currentIndex>>>0);w.i64(opts.index??0);
+      w.u8(opts.boolFlags&0xff);w.u8(0);w.u8(0);w.u8(0);w.u32(open.length);w.u32(cam.length);
+      for(let i=0;i<open.length;i++)w.u32(open[i]>>>0);
+      for(let i=0;i<cam.length;i++)w.f64(Number(cam[i]));
+      w.str(opts.shading??'');w.str(opts.mode??'');w.str(opts.coordinates??'');w.str(opts.focus??'');
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_plan_view_set_v1(p,n),w.finish()));
+      r.expectTag('VSOU');
+      const status=r.u32(),applyMask=r.u32(),targetIndex=r.u32(),shadingHash=r.u32(),shadingSaved=r.u32();
+      const modeCode=r.u8(),coordsCode=r.u8(),camActiveIndex=r.u8();r.u8();
+      const outFlags=r.u32(),camHashShadings=[r.u8(),r.u8(),r.u8(),r.u8()],error=r.str();
+      return {status,applyMask,targetIndex,shadingHash,shadingSaved,modeCode,coordsCode,camActiveIndex,
+              targetDetached:(outFlags&1)!==0,single:(outFlags&2)!==0,finalSnap:(outFlags&4)!==0,finalQuantize:(outFlags&8)!==0,
+              finalPivot:(outFlags&16)!==0,finalUv:(outFlags&32)!==0,applyCamToMain:(outFlags&64)!==0,camSingle:(outFlags&128)!==0,
+              camHashShadings,error};
+    },
+    renderSettings(op,inVals,outLen=8){
+      requireReady();stats.pureAnimOps++;
+      const inp=inVals||[],pIn=ex.frame_wasm_alloc(Math.max(1,inp.length)*8),pOut=ex.frame_wasm_alloc(Math.max(1,outLen)*8);
+      if(!pIn||!pOut){if(pIn)ex.frame_wasm_free(pIn);if(pOut)ex.frame_wasm_free(pOut);throw Error('Frame WASM OOM');}
+      try{
+        const iv=new Float64Array(ex.memory.buffer,pIn,inp.length);
+        for(let i=0;i<inp.length;i++)iv[i]=Number(inp[i]);
+        const status=ex.frame_wasm_render_settings_v1(op>>>0,pIn,inp.length,pOut,outLen)>>>0;
+        return {status,values:Array.from(new Float64Array(ex.memory.buffer,pOut,outLen))};
+      }finally{ex.frame_wasm_free(pIn);ex.frame_wasm_free(pOut);}
+    },
+    diagnosticsView(kind,opts={}){
+      requireReady();stats.pureAnimOps++;
+      if(kind==='DNRM'){
+        const indices=opts.indices||new Uint32Array(0),req=opts.corners||[],parts=opts.parts||[];
+        let total=20+indices.length*4+req.length*4;
+        for(const pt of parts)total+=12+pt.cornerCount*4+pt.normalCount*8;
+        const w=Writer(total);
+        w.tag('DNRM');w.u32(opts.totalNormals>>>0);w.u32(indices.length);w.u32(req.length);w.u32(parts.length);
+        w.raw(new Uint8Array(indices.buffer,indices.byteOffset,indices.byteLength));
+        for(let i=0;i<req.length;i++)w.u32(req[i]>>>0);
+        for(const pt of parts){
+          w.u32(pt.cornerStart>>>0);w.u32(pt.cornerCount>>>0);w.u32(pt.normalCount>>>0);
+          w.raw(new Uint8Array(pt.renderIndices.buffer,pt.renderIndices.byteOffset,pt.cornerCount*4));
+          w.raw(new Uint8Array(pt.normalRecords.buffer,pt.normalRecords.byteOffset,pt.normalCount*8));
+        }
+        const r=Reader(callBytes((p,n)=>ex.frame_wasm_diagnostics_view_v1(p,n),w.finish()));
+        r.expectTag('DNRO');
+        const status=r.u32(),records=r.u32(),corners=r.u32(),invalidAliases=r.u32(),
+              logicalVertexMismatches=r.u32(),invalidNormals=r.u32(),sc=r.u32(),samples=new Array(sc);
+        for(let i=0;i<sc;i++)samples[i]={corner:r.u32(),vertex:r.u32(),normal:[r.f32(),r.f32(),r.f32()]};
+        return {status,records,corners,invalidAliases,logicalVertexMismatches,invalidNormals,samples,error:r.str()};
+      }
+      if(kind==='DPIX'){
+        const rgba=opts.rgba||[],w=Writer(12+rgba.length*32);
+        w.tag('DPIX');w.u8((opts.rendered?1:0)|(opts.linear?2:0));w.u8(0);w.u8(0);w.u8(0);w.u32(rgba.length);
+        for(const c of rgba){w.f64(c[0]??0);w.f64(c[1]??0);w.f64(c[2]??0);w.f64(c[3]??0);}
+        const r=Reader(callBytes((p,n)=>ex.frame_wasm_diagnostics_view_v1(p,n),w.finish()));
+        r.expectTag('DPXO');
+        return {status:r.u32(),count:r.u32(),nonBackgroundPixels:r.u32(),meanLuma:r.f64()};
+      }
+      if(kind==='VWIN'){
+        const w=Writer(16);
+        w.tag('VWIN');w.u32(opts.action>>>0);w.u32(opts.index>>>0);w.u32(opts.flags>>>0);
+        const r=Reader(callBytes((p,n)=>ex.frame_wasm_diagnostics_view_v1(p,n),w.finish()));
+        r.expectTag('VWOU');
+        const status=r.u32(),primary=r.u32(),slot=r.u32(),count=r.u32(),views=new Array(count);
+        for(let i=0;i<count;i++){
+          const idx=r.u32(),sl=r.u32(),kd=r.u8(),fl=r.u8();r.u8();r.u8();
+          views[i]={index:idx,slot:sl,kind:kd,single:(fl&1)!==0,ready:(fl&2)!==0,closing:(fl&4)!==0,detached:(fl&8)!==0};
+        }
+        return {status,primary,slot,views,error:r.str()};
+      }
+      throw Error('Unsupported diagnosticsView kind');
     }
   });
   globalThis.frameWasm=api;
@@ -46192,11 +46319,21 @@ window.frameEngine=(()=>{
     const hoverCursor={x:0,y:0,inside:false};
     const surfaceProbeUI={cursor:null,revision:0,timer:0,busy:false,label:null};
     const elementIds={vertex:0,edge:1,polygon:2,object:3},shadingIds={wireframe:0,solid:1,'solid-wire':2,isoparms:0,'solid-isoparms':3,off:0,render:1,'render-wire':2,'render-isoparms':3};
-    const isRenderShading=m=>m==='render'||m==='render-wire'||m==='render-isoparms';
-    const isSurfaceShading=m=>typeof m==='string'&&(m.startsWith('solid')||m.startsWith('render'));
-    const isSurfaceNoLines=m=>m==='solid'||m==='render';
-    const toRenderShading=m=>m==='solid'?'render':m==='solid-wire'?'render-wire':m==='solid-isoparms'?'render-isoparms':m;
-    const toSolidShading=m=>m==='render'?'solid':m==='render-wire'?'solid-wire':m==='render-isoparms'?'solid-isoparms':m;
+    const shadingInfoCache=new Map();
+    const shadingInfo=m=>{
+      if(typeof m!=='string'||typeof FrameWasmCore==='undefined'||!FrameWasmCore.isReady?.())return null;
+      let b=shadingInfoCache.get(m);
+      if(b!==undefined)return b;
+      const ord=FrameWasmCore.viewShading(0,0,m);
+      b=ord<9?FrameWasmCore.viewShading(4,ord):null;
+      if(b!==null)shadingInfoCache.set(m,b);
+      return b;
+    };
+    const isRenderShading=m=>{const b=shadingInfo(m);return b!==null?(b&2)!==0:(m==='render'||m==='render-wire'||m==='render-isoparms');};
+    const isSurfaceShading=m=>{const b=shadingInfo(m);return b!==null?(b&1)!==0:(typeof m==='string'&&(m.startsWith('solid')||m.startsWith('render')));};
+    const isSurfaceNoLines=m=>{const b=shadingInfo(m);return b!==null?(b&4)!==0:(m==='solid'||m==='render');};
+    const toRenderShading=m=>{const b=shadingInfo(m);return b!==null?viewShadingNames[(b>>8)&15]:(m==='solid'?'render':m==='solid-wire'?'render-wire':m==='solid-isoparms'?'render-isoparms':m);};
+    const toSolidShading=m=>{const b=shadingInfo(m);return b!==null?viewShadingNames[(b>>12)&15]:(m==='render'?'solid':m==='render-wire'?'solid-wire':m==='render-isoparms'?'solid-isoparms':m);};
     function makeGPUBuffer(device,descriptor){
       const buffer=device.createBuffer(descriptor);gpuAllocations.set(buffer,buffer.size);
       allocatedBytes+=buffer.size;gpuAllocationPeak=Math.max(gpuAllocationPeak,allocatedBytes);return buffer;
@@ -48416,6 +48553,11 @@ window.frameEngine=(()=>{
         ?inverseView([-panX-orbitOffset[0],-panY-orbitOffset[1],-orbitOffset[2]]).map((v,k)=>v/scene.scale+scene.center[k])
         :viewIndex===0&&src?src.values.slice(8,11):cameraFrame().position;
       if(!anchor.every(Number.isFinite))return false;
+      if(typeof FrameWasmCore!=='undefined'&&FrameWasmCore.isReady?.()&&FrameWasmCore.floatingOrigin){
+        const res=FrameWasmCore.floatingOrigin(1,[...scene.center,...anchor,0]);
+        if(!res.rebased)return false;
+        return rebaseFloatingOrigin(res.origin,src);
+      }
       const dx=anchor[0]-scene.center[0],dy=anchor[1]-scene.center[1],dz=anchor[2]-scene.center[2];
       if(dx*dx+dy*dy+dz*dz<=FLOATING_ORIGIN_REBASE_RADIUS*FLOATING_ORIGIN_REBASE_RADIUS)return false;
       return rebaseFloatingOrigin(anchor,src);
@@ -51198,6 +51340,10 @@ window.frameEngine=(()=>{
 
     function pathTracerTargetSamples(samples){
       const n=Math.round(samples??64);
+      if(typeof FrameWasmCore!=='undefined'&&FrameWasmCore.isReady?.()&&FrameWasmCore.renderSettings){
+        const s=FrameWasmCore.renderSettings(0,[1,Number.isFinite(n)&&n>=1?n:NaN,0,1,1,1920,1080,45],8);
+        return s.values[1]|0;
+      }
       return Number.isFinite(n)&&n>=1?Math.min(0x7fffffff,n):64;
     }
     function pathTracerSettings(cam=cameraConfig()){
@@ -51636,47 +51782,47 @@ window.frameEngine=(()=>{
       const targetSamples=isPT?pathTracerSettings(cam).samples:1;
       const activePT=isPT&&activeViews.length>0;
       const output=camera&&lastViewportOutput?.camera===camera?lastViewportOutput:null;
-      const views=activeViews.map(i=>{
-        const vi=pathTracer?.viewInfo(i)||{hasImage:false,staticSamples:0,pendingSlice:false,wasBootstrap:false,outW:0,outH:0};
-        const inter=isViewInteractiveMotion(i);
-        let vPhase='idle';
-        if(pathTracer?.errors?.length)vPhase='error';
-        else if(pathTracerSyncPromise||!vi.hasImage)vPhase='preparing';
-        else if(inter)vPhase='interactive';
-        else vPhase=!vi.pendingSlice&&!vi.wasBootstrap&&vi.staticSamples>=targetSamples?'complete':'refining';
-        return {
-          index: i,
-          visible: true,
-          hasImage: vi.hasImage,
-          samples: vi.staticSamples,
-          targetSamples,
-          phase: vPhase,
-          interactive: inter,
-          slicing: !!vi.pendingSlice,
-          presentedCamSig: vi.lastPresentedCamSig || '',
-          width: vi.outW || undefined,
-          height: vi.outH || undefined
-        };
-      });
+      const phaseNames=['idle','preparing','interactive','refining','complete','exporting','error'];
+      const rawViewMeta=activeViews.map(i=>({
+        index:i,
+        vi:pathTracer?.viewInfo(i)||{hasImage:false,staticSamples:0,pendingSlice:false,wasBootstrap:false,outW:0,outH:0},
+        inter:isViewInteractiveMotion(i)
+      }));
+      let views, phase, running, progress, samples, visible;
+      if(typeof FrameWasmCore!=='undefined'&&FrameWasmCore.isReady?.()&&FrameWasmCore.renderSettings){
+        const rsIn=[
+          isPT?1:0, pathTracer?.errors?.length?1:0, pathTracerSyncPromise?1:0,
+          renderExportJob?1:0, renderExportJob?(renderExportJob.progress??0):0, renderExportJob?(renderExportJob.samples??0):0,
+          targetSamples, camera?1:0, camera&&previewCamera===camera?1:0,
+          output?1:0, output?.samples??0, pathTracer?.hasImage?1:0, pathTracer?.staticSamples??0,
+          viewIndex, rawViewMeta.length
+        ];
+        for(const {index:i,vi,inter} of rawViewMeta){
+          rsIn.push(i, vi.hasImage?1:0, vi.staticSamples||0, vi.pendingSlice?1:0, vi.wasBootstrap?1:0, inter?1:0);
+        }
+        const rsOut=FrameWasmCore.renderSettings(1,rsIn,9+rawViewMeta.length).values;
+        views=rawViewMeta.map(({index:i,vi,inter},k)=>({
+          index:i, visible:true, hasImage:vi.hasImage, samples:vi.staticSamples, targetSamples,
+          phase:phaseNames[rsOut[9+k]|0]||'idle', interactive:inter, slicing:!!vi.pendingSlice,
+          presentedCamSig:vi.lastPresentedCamSig||'', width:vi.outW||undefined, height:vi.outH||undefined
+        }));
+        phase=phaseNames[rsOut[0]|0]||'idle'; running=rsOut[1]!==0; progress=rsOut[2];
+        samples=rsOut[3]; visible=rsOut[5]!==0;
+      }else{
+        views=rawViewMeta.map(({index:i,vi,inter})=>({
+          index:i, visible:true, hasImage:vi.hasImage, samples:vi.staticSamples, targetSamples,
+          phase:pathTracer?.errors?.length?'error':pathTracerSyncPromise||!vi.hasImage?'preparing':inter?'interactive':!vi.pendingSlice&&!vi.wasBootstrap&&vi.staticSamples>=targetSamples?'complete':'refining',
+          interactive:inter, slicing:!!vi.pendingSlice,
+          presentedCamSig:vi.lastPresentedCamSig||'', width:vi.outW||undefined, height:vi.outH||undefined
+        }));
+        visible=activePT||!!(camera&&previewCamera===camera);
+        phase=renderExportJob?'exporting':isPT&&pathTracer?.errors?.length?'error':activePT?(views.some(v=>v.phase==='preparing')?'preparing':views.some(v=>v.phase==='interactive')?'interactive':views.every(v=>v.phase==='complete')?'complete':'refining'):(output||visible)?'complete':'idle';
+        running=!!renderExportJob||activePT&&phase!=='complete'&&phase!=='error';
+        samples=isPT?(renderExportJob?.samples??(views[0]?.samples??output?.samples??pathTracer?.staticSamples??0)):1;
+        progress=renderExportJob?(renderExportJob.progress??0):phase==='complete'?1:0;
+      }
       const primaryView=views.find(v=>v.index===viewIndex)||views.find(v=>v.index===0)||views[0]||null;
-      const refiningView=views.find(v=>v.phase!=='complete')||primaryView;
       const ptReady=isPT&&!!(primaryView?.hasImage||views.some(v=>v.hasImage)||pathTracer?.hasImage);
-      const visible=activePT||(!!camera&&previewCamera===camera);
-      let phase='idle';
-      if(renderExportJob)phase='exporting';
-      else if(isPT&&pathTracer?.errors?.length)phase='error';
-      else if(activePT){
-        if(views.some(v=>v.phase==='preparing'))phase='preparing';
-        else if(views.some(v=>v.phase==='interactive'))phase='interactive';
-        else phase=views.every(v=>v.phase==='complete')?'complete':'refining';
-      }else if(output||visible)phase='complete';
-      const samples=isPT?(renderExportJob?(renderExportJob.samples??0):(primaryView?primaryView.samples:(output?.samples??pathTracer?.staticSamples??0))):1;
-      const running=!!renderExportJob||(activePT&&phase!=='complete'&&phase!=='error');
-      const progress = renderExportJob ? Math.max(0, Math.min(1, renderExportJob.progress ?? 0)) :
-        (isPT && activePT ? (phase === 'preparing' || phase === 'interactive' ?
-            0 : (phase === 'complete' ? 1 : Math.min(1,
-              (refiningView?.samples || 0) / Math.max(1, targetSamples)
-            ))) : (phase === 'complete' ? 1 : 0));
       return {
         renderer:isPT?'Path tracer':'Viewport',
         phase,
@@ -52304,10 +52450,20 @@ window.frameEngine=(()=>{
     }
     async function renderExport(kind,{start=0,end=timelineTotal,download=true}={}){
       const camera=cameraConfig();
-      if(!camera)throw Error('Create an enabled Camera first');
-      if(renderExportJob)throw Error('A Camera export is already running');
+      const kindIdx=kind==='image'?0:kind==='video'?1:kind==='view'?2:-1;
+      const pre=FrameWasmCore.renderSettings(2,[
+        kindIdx, camera?1:0, renderExportJob?1:0,
+        Number.isInteger(start)?start:NaN, Number.isInteger(end)?end:NaN, timelineTotal,
+        camera?Math.max(1,Math.round(camera.params['resolution x']||1920)):1920,
+        camera?Math.max(1,Math.round(camera.params['resolution y']||1080)):1080,
+        0, pathTracerTargetSamples(camera?.params?.samples)
+      ],4);
+      if(pre.status!==0){
+        if(!camera)throw Error('Create an enabled Camera first');
+        if(renderExportJob)throw Error('A Camera export is already running');
+        throw Error('Invalid Camera export range');
+      }
       const video=kind==='video',view=kind==='view';
-      if(!['view','image','video'].includes(kind)||!Number.isInteger(start)||!Number.isInteger(end)||start<0||end<start||end>timelineTotal)throw Error('Invalid Camera export range');
       const space=scene,savedFrame=timelineFrame,wasPlaying=!!playing,started=performance.now(),controller=new AbortController();
       const job=renderExportJob={kind,camera:camera.nativeHash,controller,progress:0,samples:0,detail:'Rendering '+kind+' · 0%',check(){
         if(controller.signal.aborted||scene!==space||cameraConfig()?.nativeHash!==job.camera)throw new DOMException('Camera export cancelled','AbortError');
@@ -77917,6 +78073,25 @@ return splinePipelinePromise;
       }
       const b = hash ? splineBounds(hash) || nodeBounds(hash) : selectionBox || objectBoundsUnion();
       if (!b) return;
+      const kind = frameViewKind(viewIndex);
+      if (typeof FrameWasmCore !== 'undefined' && FrameWasmCore.isReady?.() && FrameWasmCore.viewCameraMath) {
+        const fp = FrameWasmCore.viewCameraMath(1, [
+          kind, b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2],
+          yaw, pitch, kind ? 0 : cameraRoll, perspectiveFov, scene.scale,
+          scene.center[0], scene.center[1], scene.center[2]
+        ]);
+        if (fp) {
+          panX = panY = 0;
+          orbitPivot = [fp[3], fp[4], fp[5]];
+          orbitOffset = [fp[6], fp[7], fp[8]];
+          orbitDepth = fp[12];
+          zoom = fp[13];
+          orbitGeneration++;
+          sceneFrameDirty = true;
+          if (!kind && cameraConfig()) storeCameraNavigation();
+          return draw(true);
+        }
+      }
       const center = b.min.map((v, i) => (v + b.max[i]) / 2),
         point = center.map((v, i) => (v - scene.center[i]) * scene.scale), c = rotatePoint(point),
         radius = Math.max(1e-9, Math.hypot(...b.min.map((v, i) => b.max[i] - v)) * scene.scale / 2),
@@ -82947,22 +83122,49 @@ return splinePipelinePromise;
         return historyStatus();
       });
       register('view.windows', ()=>FrameViewWindows.inspect());
-      register('view.window', a => {
+      register('view.window', async a => {
           if (a.action === 'open' ? a.index > 3 : !FrameViewWindows.available(a.index))
             fail('INVALID_ARGUMENT', 'Invalid view instance');
-          return FrameViewWindows.command(a.index, a.action);
+          const actCode = a.action === 'open' ? 1 : a.action === 'focus' ? 2 : a.action === 'close' ? 3 : 6;
+          const vwin = FrameWasmCore.diagnosticsView('VWIN', { action: actCode, index: a.index, flags: 0 });
+          if (a.action === 'open' && vwin.status !== 0)
+            fail(vwin.status === 3 ? 'BUSY' : 'INVALID_ARGUMENT', vwin.error || 'Invalid view instance');
+          try {
+            return await FrameViewWindows.command(a.index, a.action);
+          } catch (err) {
+            if (a.action === 'open' && vwin.primaryIndex >= 4)
+              FrameWasmCore.diagnosticsView('VWIN', { action: 3, index: vwin.primaryIndex, flags: 0 });
+            throw err;
+          }
         }
       );
       register('view.set', async a => {
           const targetIdx = a.index !== undefined ? a.index : viewIndex;
-          if (a.index !== undefined && (!frameViewSections.has(a.index) ||
-                a.index >= 4 && !FrameViewWindows.available(a.index)))
-            fail('INVALID_ARGUMENT', 'Unknown view instance');
-          if (a.focus && a.focusSelection)
-            fail('INVALID_ARGUMENT', 'Choose object focus or current selection');
+          const openDetached = [];
+          for (const k of frameViewSections.keys()) if (k >= 4 && FrameViewWindows.available(k)) openDetached.push(k);
+          const pMask = (a.index !== undefined ? 1 : 0) | (a.single !== undefined ? 2 : 0) | (a.camera ? 4 : 0) |
+            (a.shading !== undefined ? 8 : 0) | (a.mode !== undefined ? 16 : 0) | (a.coordinates !== undefined ? 32 : 0) |
+            (a.snap !== undefined ? 64 : 0) | (a.quantize !== undefined ? 128 : 0) | (a.pivot !== undefined ? 256 : 0) |
+            (a.uv !== undefined ? 512 : 0) | (a.focus ? 1024 : 0) | (a.focusSelection ? 2048 : 0);
+          const bFlags = (a.single ? 1 : 0) | (a.snap ? 2 : 0) | (a.quantize ? 4 : 0) | (a.pivot ? 8 : 0) |
+            (a.uv ? 16 : 0) | (a.focusSelection ? 32 : 0);
+          const cFlags = (viewIndex >= 4 ? 1 : 0) | (cameraNavigationOwned(0) ? 2 : 0) |
+            (snapping ? 8 : 0) | (quantize ? 16 : 0) | (pivotEditing ? 32 : 0) | (uvEditing ? 64 : 0);
+          const plan = FrameWasmCore.planViewSet({
+            presentMask: pMask, ctxFlags: cFlags, currentIndex: viewIndex, index: a.index ?? 0,
+            boolFlags: bFlags, openDetachedIndices: openDetached, camera: Array.isArray(a.camera) ? a.camera : [],
+            shading: a.shading ?? '', mode: a.mode ?? '', coordinates: a.coordinates ?? '', focus: a.focus ?? ''
+          });
+          if (plan.status !== 0) {
+            if (a.index !== undefined && (!frameViewSections.has(a.index) || a.index >= 4 && !FrameViewWindows.available(a.index)))
+              fail('INVALID_ARGUMENT', 'Unknown view instance');
+            if (a.focus && a.focusSelection) fail('INVALID_ARGUMENT', 'Choose object focus or current selection');
+            if (a.camera && !validNativeCamera(a.camera)) fail('INVALID_ARGUMENT', 'Invalid camera record');
+            if (a.camera && cameraNavigationOwned(0)) fail('INVALID_ARGUMENT', 'Camera animation owns the main view');
+            if ((a.focus || a.focusSelection) && cameraNavigationOwned(targetIdx)) fail('INVALID_ARGUMENT', 'Camera animation owns the active view');
+            fail(plan.status === 3 ? 'BUSY' : 'INVALID_ARGUMENT', plan.error || 'Invalid view.set arguments');
+          }
           const focusNode = a.focus ? resolve(a.focus) : null;
-          if (a.camera && !validNativeCamera(a.camera))
-            fail('INVALID_ARGUMENT', 'Invalid camera record');
           if (a.camera && cameraNavigationOwned(0))
             fail('INVALID_ARGUMENT', 'Camera animation owns the main view');
           if ((a.focus || a.focusSelection) && cameraNavigationOwned(targetIdx))
@@ -82993,16 +83195,11 @@ return splinePipelinePromise;
             const pX = (-panX - orbitOffset[0]) / scene.scale;
             const pY = (-panY - orbitOffset[1]) / scene.scale;
             const pZ = (3.2 - orbitOffset[2]) / scene.scale;
-            if (kind === 1) {
-              eyeMm = [scene.center[0] + pX, scene.center[1] + pZ, scene.center[2] + pY];
-              right = [1, 0, 0]; up = [0, 0, 1]; forward = [0, -1, 0];
-            } else if (kind === 2) {
-              eyeMm = [scene.center[0] + pX, scene.center[1] + pY, scene.center[2] + pZ];
-              right = [1, 0, 0]; up = [0, 1, 0]; forward = [0, 0, -1];
-            } else {
-              eyeMm = [scene.center[0] - pZ, scene.center[1] + pY, scene.center[2] + pX];
-              right = [0, 0, 1]; up = [0, 1, 0]; forward = [1, 0, 0];
-            }
+            const basis = FrameWasmCore.viewCameraMath(0, [kind, yaw, pitch, 0, perspectiveFov]);
+            if (kind === 1) eyeMm = [scene.center[0] + pX, scene.center[1] + pZ, scene.center[2] + pY];
+            else if (kind === 2) eyeMm = [scene.center[0] + pX, scene.center[1] + pY, scene.center[2] + pZ];
+            else eyeMm = [scene.center[0] - pZ, scene.center[1] + pY, scene.center[2] + pX];
+            right = basis.slice(0, 3); up = basis.slice(3, 6); forward = basis.slice(6, 9);
           } else {
             const cf = cameraFrame(), src = matchingPerspective(captureCamera());
             eyeMm = src ? src.values.slice(8, 11) : cf.position;
@@ -83568,27 +83765,23 @@ return splinePipelinePromise;
         const {mesh}=requireDiagnosticMesh(a.id);
         if(a.corners?.some(c=>c>=mesh.count))fail('INVALID_ARGUMENT','Corner is outside mesh');
         const parts=mesh.parts||[mesh];
-        const indices=new Uint32Array((await nativeReadGPU(renderer,mesh.indices,mesh.count)).buffer),
-          result={records:mesh.normalCount,corners:mesh.count,invalidAliases:0,logicalVertexMismatches:0,samples:[]},
-          samples=new Set(a.corners||[]);
-        const snorm=x=>Math.max(-1,(x<<16>>16)/32767),decode=bits=>{
-          let x=snorm(bits&65535),y=snorm(bits>>>16),z=1-Math.abs(x)-Math.abs(y);
-          if(z<0){const a=x;x=(1-Math.abs(y))*(a>=0?1:-1);y=(1-Math.abs(a))*(y>=0?1:-1);}
-          const length=Math.hypot(x,y,z)||1;return [x/length,y/length,z/length];
-        };
+        const indices=new Uint32Array((await nativeReadGPU(renderer,mesh.indices,mesh.count)).buffer);
+        const wasmParts=[];
         for(const part of parts){
-          const aliases=new Uint32Array((await nativeReadGPU(renderer,part.renderIndices,part.count)).buffer),
-            records=new Uint32Array((await nativeReadGPU(renderer,part.normals,part.normalCount*2)).buffer),
-            start=(part.faceStart||0)*3;
-          for(let i=0;i<part.count;i++){
-            const alias=aliases[i],corner=start+i;
-            if(alias>=part.normalCount){result.invalidAliases++;continue;}
-            const vertex=records[alias*2];
-            if(vertex!==indices[corner])result.logicalVertexMismatches++;
-            if(samples.has(corner))result.samples.push({corner,vertex,normal:decode(records[alias*2+1])});
-          }
+          wasmParts.push({
+            cornerStart:(part.faceStart||0)*3,
+            cornerCount:part.count,
+            normalCount:part.normalCount,
+            renderIndices:new Uint32Array((await nativeReadGPU(renderer,part.renderIndices,part.count)).buffer),
+            normalRecords:new Uint32Array((await nativeReadGPU(renderer,part.normals,part.normalCount*2)).buffer)
+          });
         }
-        return result;
+        const rep=FrameWasmCore.diagnosticsView('DNRM',{
+          totalNormals:mesh.normalCount,indices,corners:a.corners||[],parts:wasmParts
+        });
+        if(rep.status!==0)fail('INVALID_ARGUMENT',rep.error||'Invalid mesh normals');
+        return {records:rep.records,corners:rep.corners,invalidAliases:rep.invalidAliases,
+                logicalVertexMismatches:rep.logicalVertexMismatches,samples:rep.samples};
       }));
       register('mesh.create', async a => {
         if (!a.vertices.length || a.vertices.length % 3 || !a.indices.length || a.indices.length % 3)

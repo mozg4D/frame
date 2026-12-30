@@ -34,6 +34,8 @@
 #include "editor/plugin_contract.hpp"
 #include "editor/plugin_host.hpp"
 #include "editor/scene_control_contract.hpp"
+#include "editor/view_state.hpp"
+#include "editor/render_diagnostics.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "geometry/belt_routing.hpp"
@@ -23734,6 +23736,199 @@ static void testU9aDocPluginControlAndFields() {
     }
 }
 
+static void testU8aViewsOriginRenderAndDiagnostics() {
+    using namespace editor::view;
+    using namespace editor::render_cfg;
+    using namespace editor::diag;
+
+    // 1. Canonical 9 shading modes bijective mapping, flags & transitions
+    for (u8 h = 0u; h < kShadingCount; ++h) {
+        const u8 saved = shadingHashToSaved(h);
+        CHECK(shadingSavedToHash(saved) == h, "U8a shading hash<->saved round-trip");
+        ShadingHashCode parsedH{};
+        u8 parsedS = 0u;
+        CHECK(parseShadingMode(shadingToken(static_cast<ShadingHashCode>(h)), false, parsedH, parsedS) &&
+              static_cast<u8>(parsedH) == h && parsedS == saved,
+              "U8a shading strict token parse round-trip");
+    }
+    ShadingHashCode legacyH{};
+    u8 legacyS = 0u;
+    CHECK(parseShadingMode("solid_isoparms", true, legacyH, legacyS) && legacyH == ShadingHashCode::SolidIsoparms && legacyS == 2u &&
+          !parseShadingMode("solid_isoparms", false, legacyH, legacyS) &&
+          toRenderShading(ShadingHashCode::SolidIsoparms) == ShadingHashCode::RenderIsoparms &&
+          toSolidShading(ShadingHashCode::RenderWire) == ShadingHashCode::SolidWire &&
+          isRenderShading(ShadingHashCode::Render) && !isRenderShading(ShadingHashCode::Solid) &&
+          defaultViewShading(0u) == ShadingHashCode::SolidIsoparms && defaultViewShading(1u) == ShadingHashCode::Isoparms,
+          "U8a shading legacy alias, render/solid transition and default-view rules");
+
+    // 2. Pole-safe basis, framing & scene-safe clip planes
+    const f64 pitches[] = {-3.14159265358979323846, -1.5707963267948966, 0.0, 1.5707963267948966, 3.14159265358979323846};
+    for (f64 p : pitches) {
+        const CameraBasis b = computeViewBasis(0u, 0.4, p, 0.25);
+        const f64 lr = length(b.right), lu = length(b.up), lf = length(b.forward);
+        CHECK(std::abs(lr - 1.0) < 1e-12 && std::abs(lu - 1.0) < 1e-12 && std::abs(lf - 1.0) < 1e-12 &&
+              std::abs(dot(b.right, b.up)) < 1e-12 && std::abs(dot(b.right, b.forward)) < 1e-12 &&
+              std::abs(dot(b.up, b.forward)) < 1e-12,
+              "U8a computeViewBasis remains orthonormal through poles with roll");
+    }
+    const CameraBasis topB = computeViewBasis(1u, 0.0, 1.5707963267948966, 0.0);
+    const CameraBasis frontB = computeViewBasis(3u, 1.5707963267948966, 0.0, 0.0);
+    CHECK(topB.forward.y == -1.0 && topB.up.z == 1.0 && topB.parity == -1 &&
+          frontB.forward.x == 1.0 && frontB.right.z == 1.0 && frontB.parity == 1,
+          "U8a canonical ortho bases are exact without trig drift");
+
+    const FramingPlan fp = planCameraFraming(0u, {100.0, 0.0, 0.0}, {200.0, 100.0, 100.0},
+                                             -0.7853981633974483, 0.5235987755982988, 0.0, 45.0, 0.01, {0.0, 0.0, 0.0});
+    CHECK(fp.valid && std::abs(fp.targetMm.x - 150.0) < 1e-9 && fp.distanceMm > 200.0 && fp.zoomNorm == 1.0,
+          "U8a planCameraFraming computes exact Float64 target and distance");
+
+    f64 nearN = 0.0, farN = 0.0;
+    CHECK(computeClipPlanes(0u, 0.0, 0.0, 0.0, {0.0, 0.0, 3.19}, {0.0, 0.0, 0.0}, 0.001,
+                            true, {-1.0, -1.0, -1.0}, {1.0, 1.0, 1.0}, false, nearN, farN) &&
+          nearN < 0.02 && farN > 1.0,
+          "U8a computeClipPlanes keeps scene-safe near plane while guide extends far");
+
+    // 3. Floating Origin 128 m boundary & 10+ km precision (< 0.015 mm)
+    FloatingOriginState fo{};
+    Vec3d delta{};
+    CHECK(!fo.evaluateViewportRebase({127999.9, 0.0, 0.0}, false, delta) && fo.rebaseCount == 0u,
+          "U8a FloatingOriginState does not rebase inside 128 m");
+    CHECK(!fo.evaluateViewportRebase({12000000.0, 0.0, 0.0}, true, delta) && fo.rebaseCount == 0u,
+          "U8a FloatingOriginState defers rebase while interaction is active");
+    CHECK(fo.evaluateViewportRebase({12000000.0, 0.0, 0.0}, false, delta) && fo.rebaseCount == 1u &&
+          std::abs(delta.x - 12000000.0) < 1e-9,
+          "U8a FloatingOriginState rebases at 12 km when idle");
+    const Vec3d ptAt12km{12000123.45, -50.25, 10.125};
+    const Vec3f relF32 = (ptAt12km - fo.originMm).toFloat();
+    const f64 errMm = length(Vec3d{relF32.x, relF32.y, relF32.z} + fo.originMm - ptAt12km);
+    CHECK(errMm < 0.015, "U8a FloatingOrigin 12 km Float32 residual error stays below 0.015 mm");
+    CHECK(fo.evaluatePathTracerRebase({200000.0, 0.0, 0.0}, delta) && fo.pathTracerRebases == 1u,
+          "U8a FloatingOriginState tracks independent path tracer rebases");
+
+    // 4. Atomic planViewSet & ViewWindowRegistry
+    ViewSetRequest vsReq{};
+    vsReq.presentMask = kViewHasFocus | kViewHasFocusSelection;
+    vsReq.focus = "Cube";
+    vsReq.focusSelection = true;
+    ViewSetContext vsCtx{};
+    ViewSetPlan vsPlan{};
+    std::string vsErr;
+    CHECK(planViewSet(vsReq, vsCtx, vsPlan, vsErr) == ViewStatus::InvalidArgument,
+          "U8a planViewSet rejects focus + focusSelection together");
+
+    vsReq = {};
+    vsReq.presentMask = kViewHasSnap | kViewHasQuantize | kViewHasPivot | kViewHasUv;
+    vsReq.snap = true; vsReq.quantize = true; vsReq.pivot = true; vsReq.uv = true;
+    CHECK(planViewSet(vsReq, vsCtx, vsPlan, vsErr) == ViewStatus::Ok &&
+          vsPlan.finalSnap && !vsPlan.finalQuantize && !vsPlan.finalPivot && vsPlan.finalUv,
+          "U8a planViewSet resolves Q/S precedence (snap wins) and clears pivot when UV active");
+
+    vsReq = {};
+    vsReq.presentMask = kViewHasFocusSelection;
+    vsReq.focusSelection = true;
+    vsCtx.mainNavOwnedByAnimation = true;
+    CHECK(planViewSet(vsReq, vsCtx, vsPlan, vsErr) == ViewStatus::AnimationLocked,
+          "U8a planViewSet rejects main-view focus when camera animation owns navigation");
+    vsReq.presentMask |= kViewHasIndex;
+    vsReq.index = 1;
+    CHECK(planViewSet(vsReq, vsCtx, vsPlan, vsErr) == ViewStatus::Ok,
+          "U8a planViewSet allows ortho view focus even when main perspective is animation-locked");
+
+    ViewWindowRegistry winReg;
+    u32 wIdx = 0u, wSlot = 0u, fbIdx = 0u;
+    CHECK(winReg.open(0u, true, wIdx, wSlot, vsErr) == ViewStatus::Busy &&
+          winReg.open(1u, false, wIdx, wSlot, vsErr) == ViewStatus::Ok && wIdx == 4u && wSlot == 1u &&
+          winReg.focus(4u, vsErr) == ViewStatus::Ok && winReg.activeIndex() == 4u &&
+          winReg.close(0u, false, fbIdx, vsErr) == ViewStatus::InvalidArgument &&
+          winReg.close(4u, false, fbIdx, vsErr) == ViewStatus::Ok && fbIdx == 0u,
+          "U8a ViewWindowRegistry enforces gesture lock, slot allocation, main-view guard and close fallback");
+
+    // 5. Render settings, phase state machine, export preflight & diagnostics (oct16 + pixel summary)
+    CHECK(clampRenderSamples(std::numeric_limits<f64>::quiet_NaN(), 64u) == 64u && clampRenderSamples(0.0, 64u) == 1u &&
+          clampRenderSamples(128.4, 64u) == 128u,
+          "U8a clampRenderSamples handles NaN, floor and rounding");
+    RenderViewPhaseRow vr{0u, true, 16u, false, false, false};
+    RenderPhaseInput rpi{};
+    rpi.isPathTracer = true;
+    rpi.targetSamples = 64u;
+    rpi.activeViews = {&vr, 1u};
+    const auto rps = computeRenderPhase(rpi);
+    CHECK(rps.phase == RenderPhase::Refining && rps.running && std::abs(rps.progress - 0.25) < 1e-9,
+          "U8a computeRenderPhase computes refining progress accurately");
+    RenderExportPlan expPlan{};
+    CHECK(preflightRenderExport(RenderExportKind::Video, false, false, 0, 10, 60, 1920, 1080, 4096, 64, expPlan, vsErr) == ViewStatus::InvalidArgument &&
+          preflightRenderExport(RenderExportKind::Video, true, false, 10, 5, 60, 1920, 1080, 4096, 64, expPlan, vsErr) == ViewStatus::OutOfRange &&
+          preflightRenderExport(RenderExportKind::Video, true, false, 0, 10, 60, 1920, 1080, 4096, 64, expPlan, vsErr) == ViewStatus::Ok &&
+          expPlan.frameCount == 11u,
+          "U8a preflightRenderExport enforces enabled camera and valid frame range");
+
+    const f32 srcN[3] = {0.0f, 0.6f, 0.8f};
+    const u32 oct = oct16Encode(srcN);
+    f32 decN[3]{};
+    oct16Decode(oct, decN);
+    CHECK(std::abs(decN[0] - srcN[0]) < 1e-3f && std::abs(decN[1] - srcN[1]) < 1e-3f && std::abs(decN[2] - srcN[2]) < 1e-3f,
+          "U8a oct16Encode/oct16Decode round-trips unit normal accurately");
+    const u32 mIdx[3] = {0u, 1u, 2u};
+    const u32 rIdx[3] = {0u, 1u, 5u}; // alias 5 is OOB -> invalidAliases = 1
+    const u32 nRec[4] = {0u, oct, 99u, oct}; // alias 1 has vertex 99 != 1 -> logicalVertexMismatches = 1
+    const NormalsOct16Part part{0u, 3u, 2u, rIdx, nRec};
+    const u32 wantC[1] = {0u};
+    NormalsAuditReport nRep{};
+    CHECK(evaluateNormalsOct16(2u, mIdx, {&part, 1u}, wantC, nRep, vsErr) == ViewStatus::Ok &&
+          nRep.invalidAliases == 1u && nRep.logicalVertexMismatches == 1u && nRep.samples.size() == 1u,
+          "U8a evaluateNormalsOct16 audits invalid aliases, logical vertex mismatches and corner samples");
+    const std::array<f64, 4> pxRows[2] = {{16.0, 16.0, 16.0, 255.0}, {255.0, 0.0, 0.0, 255.0}};
+    const auto pxDiag = summarizePixelProbe(pxRows, false, false);
+    const auto pxRend = summarizePixelProbe(pxRows, true, false);
+    CHECK(pxDiag.nonBackgroundPixels == 1u && pxRend.meanLuma > 0.1,
+          "U8a summarizePixelProbe computes nonBackgroundPixels and meanLuma");
+
+    // 6. Verify retired shadowed Desktop view.set / render.* / diagnostics.* route via HostViewRuntime / HostRenderRuntime
+    SceneStore sc;
+    std::vector<CanonicalMesh> ms;
+    editor::CommandBus bus;
+    editor::HostViewportAccessor host{};
+    auto hv = std::make_shared<editor::HostViewRuntime>();
+    auto hr = std::make_shared<editor::HostRenderRuntime>();
+    u32 liveIdx = 0u;
+    u8 liveShade = 2u;
+    bool liveSingle = true;
+    hv->activeViewIndex = [&]() { return liveIdx; };
+    hv->setActiveViewIndex = [&](u32 i) { liveIdx = i; };
+    hv->isSingleView = [&]() { return liveSingle; };
+    hv->setSingleView = [&](bool s) { liveSingle = s; };
+    hv->activeSavedShading = [&]() { return liveShade; };
+    hv->setActiveSavedShading = [&](u8 c) { liveShade = c; };
+    bool renderStarted = false;
+    hr->start = [&]() {
+        renderStarted = true;
+        return editor::HostRenderOutput{true, "", true, true, true, true, 16u, 320u, 240u, true};
+    };
+    hr->stop = [&]() { renderStarted = false; };
+    hr->inspect = [&]() {
+        return editor::HostRenderOutput{true, "", renderStarted, renderStarted, renderStarted, true, 16u, 320u, 240u, true};
+    };
+    hr->measureFrames = [&](u32 n, std::vector<editor::HostFrameTiming>& frames, editor::HostWorklistStats& wl, u32& w, u32& h) {
+        w = 640u; h = 480u; wl.pages = 2u;
+        for (u32 i = 0u; i < n; ++i) frames.push_back({i + 1u, 1.5, 0.8, 0.2});
+        return true;
+    };
+    host.view = hv;
+    host.render = hr;
+    editor::registerCoreSceneCommands(bus, sc, nullptr, &ms, nullptr, std::move(host));
+    const auto vsRes = bus.dispatch("view.set", {{"index", i64(1)}, {"shading", std::string("wireframe")}, {"single", false}});
+    CHECK(vsRes.ok && liveIdx == 1u && liveShade == 3u && !liveSingle,
+          "U8a canonical view.set routes through HostViewRuntime without shadowed main.cpp override");
+    const auto rsStart = bus.dispatch("render.start", {});
+    const auto rsInsp = bus.dispatch("render.inspect", {});
+    const auto rsStop = bus.dispatch("render.stop", {});
+    const auto dfRes = bus.dispatch("diagnostics.frame", {{"frames", i64(2)}});
+    CHECK(rsStart.ok && rsInsp.ok && rsStop.ok && !renderStarted &&
+          dfRes.ok && dfRes.value && dfRes.value->root.findKey("floatingOrigin") != nullptr &&
+          dfRes.value->root.findKey("frames")->arrayVal.size() == 2u,
+          "U8a canonical render.* and diagnostics.frame route through HostRenderRuntime with floatingOrigin");
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -23748,6 +23943,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU6aAnimationMorphPhysics(jobs);
     testU7aHashPlanAndFilePolicy(jobs);
     testU9aDocPluginControlAndFields();
+    testU8aViewsOriginRenderAndDiagnostics();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

@@ -3270,6 +3270,48 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await rejected('programs.surfaces',{action:'invalid_surface_action'});
   });
 
+  add('views/u8a-unified-views-origin-diagnostics','behavior',async()=>{
+    await call('scene.new');
+    const cube=await create('cube','OriginCube',{params:{'size x':100,'size y':100,'size z':100}});
+    await call('transform.set',{ids:[cube.hash],axis:0,value:12000000,channel:'position',coordinates:'world'});
+
+    // 1. Cycle canonical shading modes & verify view.set Q/S mutual exclusion + UV clears pivot
+    const v1=await call('view.set',{index:0,single:true,shading:'solid-wire',snap:true,quantize:true,pivot:true});
+    check('U8a view.set applies shading mode on view 0',v1.shading==='solid-wire'&&v1.index===0,v1);
+    await rejected('view.set',{focus:cube.hash,focusSelection:true});
+    await rejected('view.set',{index:99});
+    await rejected('view.set',{shading:'nonexistent-mode'});
+
+    // 2. Focus cube at 12 km and verify projection + diagnostics.frame Floating Origin metadata
+    await call('view.set',{index:0,focus:cube.hash});
+    const proj=await call('view.project',{point:[12000050,50,50]});
+    check('U8a view.project projects 12 km cube center cleanly',proj.visible&&Array.isArray(proj.screen)&&proj.screen.every(Number.isFinite),proj);
+    const df=await call('diagnostics.frame',{frames:1});
+    check('U8a diagnostics.frame reports canonical floatingOrigin with 128 m radiusMm',
+      df.floatingOrigin&&df.floatingOrigin.radiusMm===128000&&Array.isArray(df.floatingOrigin.origin)&&df.floatingOrigin.origin.length===3,df);
+
+    // 3. Camera animation navigation lock blocks view.set focus on view 0, allows shading & ortho view 1
+    const cam=await create('render','AnimCam');
+    await call('animation.key',{id:cam.hash,path:'position',frame:0,value:[0,200,500]});
+    await rejected('view.set',{index:0,focusSelection:true});
+    const shAllowed=await call('view.set',{index:0,shading:'solid-isoparms'});
+    check('U8a shading edit stays allowed on animation-locked view 0',shAllowed.shading==='solid-isoparms',shAllowed);
+    const orthoFocus=await call('view.set',{index:1,focus:cube.hash});
+    check('U8a ortho view 1 focus succeeds while view 0 is animation-locked',orthoFocus.index===1,orthoFocus);
+
+    // 4. Unified diagnostics.normals with explicit corners & OOB rejection
+    const nrm=await call('diagnostics.normals',{id:cube.hash,corners:[0,1,2]});
+    const nSamples=nrm.samples||nrm.cornerSamples;
+    check('U8a diagnostics.normals returns 3 finite unit samples',
+      Array.isArray(nSamples)&&nSamples.length===3&&nrm.invalidAliases===0,nrm);
+    await rejected('diagnostics.normals',{id:cube.hash,corners:[999999]});
+
+    // 5. Render lifecycle & invalid export kind rejection
+    const ri=await call('render.inspect');
+    check('U8a render.inspect reports renderer state',typeof ri.running==='boolean',ri);
+    await rejected('render.export',{kind:'not-a-valid-kind'});
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

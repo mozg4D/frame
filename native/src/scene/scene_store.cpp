@@ -966,6 +966,8 @@ void SceneStore::clear() {
     depthOrderDirty_ = true;
     allTransformsDirty_ = true;
     fullGpuUploadPending_ = true;
+    gpuOrigin_ = {0.0, 0.0, 0.0};
+    floatingOrigin_.reset();
     ++structureRevision_;
     ++cadStructureRevision_;
     ++transformRevision_;

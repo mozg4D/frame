@@ -213,7 +213,8 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'globalThis.frameWasm.decodeRGBE(bytes, true)', 'ex.frame_wasm_decode_rgbe('),
             'Validate all scanlines, honor Y orientation and decode RGBE directly into the requested float grid.', 'U5', 'shared')
         add(op, 'host environment selection and texture publication',
-            locate(sources, 'app_frame/main.cpp', 'cmdBus.registerCommand({"' + op + '"', 'syncCameraEnvironment(camEnt);', 'scene.findEnvironmentAsset(cp->envImagePath)') +
+            locate(sources, 'editor/frame_ai_views.cpp', '{"' + op + '"') +
+            locate(sources, 'app_frame/main.cpp', 'hostRenderRuntime->start =' if op == 'render.start' else 'hostRenderRuntime->exportImage =', 'syncCameraEnvironment(camEnt);', 'scene.findEnvironmentAsset(cp->envImagePath)') +
             locate(sources, 'scene/scene_store.cpp', 'u32 SceneStore::findEnvironmentAsset(') +
             locate(sources, 'render/material_system.cpp', 'decodeRadianceHdrBytes(encodedBytes,', 'uploadPrefilteredEnvTexture(*ctx_, w, h,') +
             locate(sources, WEB, "register('" + op + "'", 'decodeRGBE(envAsset.bytes)', 'globalThis.frameWasm.packEnvF16Cdf('),
@@ -1217,11 +1218,38 @@ def public_rows(scan, sources, registry):
     add('view.set', 'perspective admission',
         locate(sources, 'scene/viewport_camera.hpp', 'bool validCameraRecord(') +
         locate(sources, 'editor/frame_ai_views.cpp', 'CommandResult applyViewCamera(', 'validCameraRecord(*input)') +
-        locate(sources, APP, 'editor::applyViewCamera(') +
+        locate(sources, APP, 'hostViewRuntime->perspectiveForCameraApply =') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_valid_camera_v1(', 'return validCameraRecord(') +
         locate(sources, WEB, 'ex.frame_wasm_valid_camera_v1(', 'return FrameWasmCore.validCamera(v)'),
         'Validate the supplied Float64s before changing the live camera or its layout.',
         'U2.3', 'shared')
+    for op in ('view.set', 'view.project', 'view.window', 'view.windows', 'diagnostics.frame'):
+        add(op, 'portable view shading, camera basis, framing, Floating Origin and view.set planner',
+            locate(sources, 'editor/view_state.cpp', 'bool parseShadingMode(', 'CameraBasis computeViewBasis(',
+                   'FramingPlan planCameraFraming(', 'bool FloatingOriginState::evaluateViewportRebase(',
+                   'ViewStatus planViewSet(', 'ViewStatus ViewWindowRegistry::open(') +
+            locate(sources, 'editor/frame_ai_views.cpp', 'view::planViewSet(', 'state->windowRegistry.open(') +
+            locate(sources, 'scene/scene_instances.cpp', 'floatingOrigin_.evaluateViewportRebase(') +
+            locate(sources, 'native/wasm/wasm_u8_view_diag_api.cpp', 'frame_wasm_view_shading_v1(',
+                   'frame_wasm_view_camera_math_v1(', 'frame_wasm_floating_origin_v1(', 'frame_wasm_plan_view_set_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_view_shading_v1(', 'ex.frame_wasm_view_camera_math_v1(',
+                   'ex.frame_wasm_floating_origin_v1(', 'ex.frame_wasm_plan_view_set_v1(',
+                   'FrameWasmCore.planViewSet(', 'FrameWasmCore.floatingOrigin('),
+            'Share 9-mode shading mapping, pole-safe camera basis, Float64 framing, 128 m Floating Origin state machine, atomic view.set preflight and ViewWindowRegistry across Desktop and PWA.',
+            'U8', 'shared')
+    for op in ('render.start', 'render.stop', 'render.inspect', 'render.export', 'render.pixels', 'diagnostics.pixels', 'diagnostics.normals'):
+        add(op, 'portable render settings, phase state machine, export preflight and diagnostics',
+            locate(sources, 'editor/render_diagnostics.cpp', 'u32 clampRenderSamples(',
+                   'RenderPhaseSummary computeRenderPhase(', 'preflightRenderExport(',
+                   'void oct16Decode(', 'evaluateNormalsOct16(', 'evaluateNormalsF32(', 'summarizePixelProbe(') +
+            locate(sources, 'editor/frame_ai_views.cpp', 'render_cfg::computeRenderPhase(',
+                   'render_cfg::parseRenderExportKind(', 'diag::evaluateNormalsF32(', 'diag::summarizePixelProbe(') +
+            locate(sources, 'native/wasm/wasm_u8_view_diag_api.cpp', 'frame_wasm_render_settings_v1(',
+                   'frame_wasm_diagnostics_view_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_render_settings_v1(', 'ex.frame_wasm_diagnostics_view_v1(',
+                   'FrameWasmCore.renderSettings(', "FrameWasmCore.diagnosticsView('DNRM'"),
+            'Share render sample clamping, path-tracer phase/progress state machine, export range preflight, oct16/F32 normal audit and pixel probe summarization across Desktop and PWA.',
+            'U8', 'shared')
     add('scene.export', 'flat HASH owner list',
         locate(sources, 'io/hash_codec.hpp', 'bool writeOwnerIds(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::AuthoredOrder SceneStore::authoredOrder() const') +

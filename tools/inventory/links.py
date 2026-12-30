@@ -1278,6 +1278,44 @@ def require_field_descriptor_batch_links(pc, web, objects, functions, exports, r
                 wasmUnionStandalone='frame::editor::author::unionHistoryEnvelope' in web)
 
 
+def require_view_state_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 view shading, camera basis/framing, Floating Origin and view.set planner linkage."""
+    abis = ('frame_wasm_view_shading_v1',
+            'frame_wasm_view_camera_math_v1',
+            'frame_wasm_floating_origin_v1',
+            'frame_wasm_plan_view_set_v1')
+    needed_objs = {'view_state.cpp', 'frame_ai_views.cpp', 'scene_instances.cpp', 'viewport_bounds.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects or not set(abis) <= linked):
+        raise ValueError('Missing portable view_state / Floating Origin / view.set link evidence')
+    return dict(desktop='frame::editor::view::planViewSet',
+                implementation='frame::editor::view::planViewSet',
+                wasmExports=list(abis),
+                desktopPlanViewSetStandalone='frame::editor::view::planViewSet' in pc,
+                desktopFramingStandalone='frame::editor::view::planCameraFraming' in pc,
+                desktopFloatingOriginStandalone='frame::editor::view::FloatingOriginState::evaluateViewportRebase' in pc,
+                wasmPlanViewSetStandalone='frame::editor::view::planViewSet' in web,
+                wasmFramingStandalone='frame::editor::view::planCameraFraming' in web)
+
+
+def require_render_diagnostics_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 render settings/phase/export preflight and normals/pixel diagnostics linkage."""
+    abis = ('frame_wasm_render_settings_v1',
+            'frame_wasm_diagnostics_view_v1')
+    needed_objs = {'render_diagnostics.cpp', 'frame_ai_views.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects or not set(abis) <= linked):
+        raise ValueError('Missing portable render_diagnostics link evidence')
+    return dict(desktop='frame::editor::diag::evaluateNormalsF32',
+                implementation='frame::editor::render_cfg::computeRenderPhase',
+                wasmExports=list(abis),
+                desktopPhaseStandalone='frame::editor::render_cfg::computeRenderPhase' in pc,
+                desktopNormalsStandalone='frame::editor::diag::evaluateNormalsF32' in pc,
+                desktopPixelsStandalone='frame::editor::diag::summarizePixelProbe' in pc,
+                wasmPhaseStandalone='frame::editor::render_cfg::computeRenderPhase' in web,
+                wasmNormalsOct16Standalone='frame::editor::diag::evaluateNormalsOct16' in web)
+
+
 def require_replica_eval_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 replica graph, relative frames, cofactor, dirty closure, pick and diagnostics linkage."""
     # Single-caller helpers in replica_graph.cpp may fold under MSVC LTCG.
@@ -1606,6 +1644,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                    pluginContract=require_plugin_contract_links(pc, web, objects, functions, exports, refs),
                    sceneControlContract=require_scene_control_links(pc, web, objects, functions, exports, refs),
                    fieldDescriptorBatch=require_field_descriptor_batch_links(pc, web, objects, functions, exports, refs),
+                   viewState=require_view_state_links(pc, web, objects, functions, exports, refs),
+                   renderDiagnostics=require_render_diagnostics_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

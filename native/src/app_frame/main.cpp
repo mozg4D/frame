@@ -1241,10 +1241,18 @@ int main(int argc, char** argv) {
     std::function<editor::CommandResult(const std::filesystem::path&, bool, std::span<const u8>, const std::string&)> hostLoadSceneCb;
     std::function<editor::CommandResult(std::string_view)> hostOpenShareCb;
     auto hostProgramRuntime = std::make_shared<editor::HostProgramRuntime>();
+    auto hostViewRuntime    = std::make_shared<editor::HostViewRuntime>();
+    auto hostRenderRuntime  = std::make_shared<editor::HostRenderRuntime>();
     struct HostProgramRuntimeGuard {
         std::shared_ptr<editor::HostProgramRuntime> rt;
-        ~HostProgramRuntimeGuard() { if (rt) *rt = {}; }
-    } hostProgramRuntimeGuard{hostProgramRuntime};
+        std::shared_ptr<editor::HostViewRuntime>    view;
+        std::shared_ptr<editor::HostRenderRuntime>  render;
+        ~HostProgramRuntimeGuard() {
+            if (rt) *rt = {};
+            if (view) *view = {};
+            if (render) *render = {};
+        }
+    } hostProgramRuntimeGuard{hostProgramRuntime, hostViewRuntime, hostRenderRuntime};
     hostViewport.refreshLinkedParts = refreshLinkedParts;
     hostViewport.onSaved = [&](const std::filesystem::path& path) {
         recordRootFileStamp(path);
@@ -1261,6 +1269,8 @@ int main(int argc, char** argv) {
         return hostOpenShareCb ? hostOpenShareCb(shareUrl) : editor::CommandResult{false, "Host not ready"};
     };
     hostViewport.programs = hostProgramRuntime;
+    hostViewport.view     = hostViewRuntime;
+    hostViewport.render   = hostRenderRuntime;
     editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
 
     auto bindOpenedDocument = [&](const std::filesystem::path& path) {
@@ -4218,220 +4228,127 @@ int main(int argc, char** argv) {
         }
     };
 
-    cmdBus.registerCommand({"view.set", "Configure active viewport, single/quad, camera, shading, selection mode, or framing",
-        {{"index", editor::ArgType::Int, false}, {"single", editor::ArgType::Bool, false}, {"camera", editor::ArgType::Any, false},
-         {"shading", editor::ArgType::String, false}, {"mode", editor::ArgType::String, false}, {"coordinates", editor::ArgType::String, false},
-         {"snap", editor::ArgType::Bool, false}, {"quantize", editor::ArgType::Bool, false}, {"pivot", editor::ArgType::Bool, false},
-         {"uv", editor::ArgType::Bool, false}, {"focus", editor::ArgType::String, false}, {"focusSelection", editor::ArgType::Bool, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            // Validate all inputs BEFORE mutating viewport state!
-            if (const auto* idx = editor::CommandBus::getArg<i64>(args, "index")) {
-                if (*idx < 0 || (*idx > 3 && static_cast<size_t>(*idx - 4) >= detachedWindows.size())) {
-                    return {false, "Unknown view instance: " + std::to_string(*idx)};
-                }
+    // Host adapter for canonical view.set handler (retires shadowed main.cpp view.set override)
+    hostViewRuntime->openDetachedIndices = [&]() {
+        std::vector<u32> out;
+        out.reserve(detachedWindows.size());
+        for (size_t i = 0u; i < detachedWindows.size(); ++i) out.push_back(static_cast<u32>(4u + i));
+        return out;
+    };
+    hostViewRuntime->activeViewIndex = [&]() -> u32 {
+        if (auto* dw = findDetachedWindow(activeViewportWindowId)) {
+            return static_cast<u32>(4u + (dw - detachedWindows.data()));
+        }
+        return activePaneIdx;
+    };
+    hostViewRuntime->isActiveDetached = [&]() -> bool {
+        return findDetachedWindow(activeViewportWindowId) != nullptr;
+    };
+    hostViewRuntime->isSingleView = [&]() -> bool {
+        if (auto* dw = findDetachedWindow(activeViewportWindowId)) return !dw->quadView;
+        return !quadView;
+    };
+    hostViewRuntime->activeSavedShading = [&]() -> u8 {
+        return shadingModeToSavedCode(activeViewportShadingRef());
+    };
+    hostViewRuntime->isSnapEnabled = [&]() -> bool { return gizmo.snapEnabled(); };
+    hostViewRuntime->isQuantizeEnabled = [&]() -> bool { return gizmo.quantizeEnabled(); };
+    hostViewRuntime->isPivotEdit = [&]() -> bool { return gizmo.pivotEdit(); };
+    hostViewRuntime->isUvProjection = [&]() -> bool { return uvProjectionMode; };
+    hostViewRuntime->perspectiveForCameraApply = [&](std::optional<u32> idx, bool& outIsMain) -> ViewportCamera* {
+        DetachedViewportWindow* window = idx
+            ? (*idx < 4u ? nullptr : &detachedWindows[static_cast<size_t>(*idx - 4u)])
+            : findDetachedWindow(activeViewportWindowId);
+        outIsMain = (window == nullptr);
+        return window ? &window->panes[0].cam : &panes[0].cam;
+    };
+    hostViewRuntime->onCameraApplied = [&](bool appliedToMain) {
+        if (!appliedToMain) return;
+        activePaneIdx = scene.savedActiveViewIndex();
+        quadView = !scene.savedSingleView();
+        const auto& supplied = scene.savedHashCamera();
+        for (u8 i = 0; i < 4; ++i) {
+            panes[i].shadingMode = savedCodeToShadingMode(scene.savedViewShading(i));
+            if (i == 0 || supplied.size() < 23) continue;
+            ViewportCamera::applyHashOrthoView(supplied, i, panes[i].cam);
+        }
+    };
+    hostViewRuntime->setActiveViewIndex = [&](u32 idx) {
+        if (idx < 4u) {
+            activeViewportWindowId = 0u;
+            activePaneIdx = idx;
+            scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
+        } else if (static_cast<size_t>(idx - 4u) < detachedWindows.size()) {
+            activeViewportWindowId = detachedWindows[static_cast<size_t>(idx - 4u)].windowId;
+        }
+    };
+    hostViewRuntime->setSingleView = [&](bool single) {
+        if (auto* dw = findDetachedWindow(activeViewportWindowId)) {
+            dw->quadView = !single;
+        } else {
+            quadView = !single;
+            scene.setSavedSingleView(single);
+        }
+    };
+    hostViewRuntime->setActiveSavedShading = [&](u8 savedCode) {
+        setActiveViewportShading(savedCodeToShadingMode(savedCode));
+    };
+    hostViewRuntime->setCoordinates = [&](bool objectSpace) {
+        gizmo.setCoordSpace(objectSpace ? editor::CoordSpace::Object : editor::CoordSpace::World);
+    };
+    hostViewRuntime->setTransformFlags = [&](bool snap, bool quantize, bool pivot) {
+        gizmo.setQuantizeEnabled(quantize);
+        gizmo.setSnapEnabled(snap);
+        gizmo.setPivotEdit(pivot);
+    };
+    hostViewRuntime->setUvProjection = [&](bool uv) {
+        if (!uv) {
+            uvProjectionMode   = false;
+            uvProjectionTarget = EntityId::invalid();
+            return;
+        }
+        const EntityId sel = scene.selectedEntity();
+        if (sel.isValid() && scene.isAlive(sel)) {
+            const u32 sl = scene.toDense(sel);
+            const u32 mi = scene.meshIndices()[sl];
+            const bool isSp = (scene.kinds()[sl] == EntityKind::SplinePatch);
+            const bool hasAuth = (mi < assets.canonical.size() && assets.canonical[mi].hasAuthoredUv);
+            if ((mi < assets.canonical.size() && !hasAuth) || isSp) {
+                uvProjectionMode   = true;
+                uvProjectionTarget = sel;
+                if (applyEditModeSwitchFn) applyEditModeSwitchFn(mesh_edit::EditMode::Object);
+                else editMode = mesh_edit::EditMode::Object;
             }
-            if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode")) {
-                std::string lm = *m;
-                for (char& ch : lm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (lm != "object" && lm != "vertex" && lm != "edge" && lm != "polygon") {
-                    return {false, "Invalid selection mode: " + *m};
-                }
-            }
-            if (const auto* crd = editor::CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
-                std::string lc = *crd;
-                for (char& ch : lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (lc != "world" && lc != "object") {
-                    return {false, "Invalid coordinate space: " + *crd};
-                }
-            }
-            const auto* focArg = editor::CommandBus::getArg<std::string>(args, "focus");
-            const bool hasFocus = (focArg && !focArg->empty());
-            const auto* focSelArg = editor::CommandBus::getArg<bool>(args, "focusSelection");
-            const bool wantFocusSel = (focSelArg && *focSelArg);
-            if (hasFocus && wantFocusSel) {
-                return {false, "Specify either focus or focusSelection, not both"};
-            }
-            EntityId focusTarget = EntityId::invalid();
-            if (hasFocus) {
-                if (auto g = Guid128::fromHex(*focArg)) focusTarget = scene.findByGuid(*g);
-                if (!focusTarget.isValid()) {
-                    char* ep = nullptr;
-                    const unsigned long raw = std::strtoul(focArg->c_str(), &ep, 10);
-                    if (ep && ep != focArg->c_str() && *ep == '\0' && scene.isAlive(EntityId{static_cast<u32>(raw)})) {
-                        focusTarget = EntityId{static_cast<u32>(raw)};
-                    }
-                }
-                if (!focusTarget.isValid()) {
-                    for (u32 i = 0; i < scene.count(); ++i) {
-                        if (scene.names()[i] == *focArg) { focusTarget = scene.entityIds()[i]; break; }
-                    }
-                }
-                if (!focusTarget.isValid()) {
-                    return {false, "Unknown focus target: " + *focArg};
-                }
-            }
-            if (hasFocus || wantFocusSel) {
-                const auto* idxArg = editor::CommandBus::getArg<i64>(args, "index");
-                const bool targetDetached = idxArg ? (*idxArg >= 4) : (findDetachedWindow(activeViewportWindowId) != nullptr);
-                const u32 targetViewIdx = idxArg ? static_cast<u32>(*idxArg) : activePaneIdx;
-                if (!targetDetached && targetViewIdx == 0u &&
-                    scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera())) {
-                    return {false, "Camera navigation is owned by animation"};
-                }
-            }
-            std::optional<u8> parsedShadingCode;
-            if (const auto* s = editor::CommandBus::getArg<std::string>(args, "shading")) {
-                std::string ls = *s;
-                for (char& ch : ls) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (ls == "solid" || ls == "0")                                             parsedShadingCode = u8(0);
-                else if (ls == "solid-wire" || ls == "solid_wire" || ls == "1")             parsedShadingCode = u8(1);
-                else if (ls == "solid-isoparms" || ls == "solid_isoparms" || ls == "2")     parsedShadingCode = u8(2);
-                else if (ls == "wire" || ls == "wireframe" || ls == "3")                    parsedShadingCode = u8(3);
-                else if (ls == "isoparms" || ls == "isoparms-only" || ls == "4")            parsedShadingCode = u8(4);
-                else if (ls == "off" || ls == "none" || ls == "5")                          parsedShadingCode = u8(5);
-                else if (ls == "render" || ls == "6")                                       parsedShadingCode = u8(6);
-                else if (ls == "render-wire" || ls == "render_wire" || ls == "7")           parsedShadingCode = u8(7);
-                else if (ls == "render-isoparms" || ls == "render_isoparms" || ls == "8")   parsedShadingCode = u8(8);
-                else return {false, "Unknown shading mode: " + *s};
-            }
-            if (args.contains("camera")) {
-                const auto* index = editor::CommandBus::getArg<i64>(args, "index");
-                auto* window = index ? (*index < 4 ? nullptr : &detachedWindows[static_cast<size_t>(*index - 4)])
-                                     : findDetachedWindow(activeViewportWindowId);
-                auto& views = window ? window->panes : panes;
-                const auto applied = editor::applyViewCamera(scene, args, views[0].cam, !window);
-                if (!applied.ok) return applied;
-                if (!window) {
-                    activePaneIdx = scene.savedActiveViewIndex();
-                    quadView = !scene.savedSingleView();
-                    const auto& supplied = scene.savedHashCamera();
-                    for (u8 i = 0; i < 4; ++i) {
-                        panes[i].shadingMode = savedCodeToShadingMode(scene.savedViewShading(i));
-                        if (i == 0 || supplied.size() < 23) continue;
-                        ViewportCamera::applyHashOrthoView(supplied, i, panes[i].cam);
-                    }
-                }
-            }
-            if (const auto* idx = editor::CommandBus::getArg<i64>(args, "index")) {
-                if (*idx < 4) {
-                    activeViewportWindowId = 0u;
-                    activePaneIdx = static_cast<u32>(*idx);
-                    scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
-                } else {
-                    activeViewportWindowId = detachedWindows[static_cast<size_t>(*idx - 4)].windowId;
-                }
-            }
-            DetachedViewportWindow* activeDw = findDetachedWindow(activeViewportWindowId);
-            if (const auto* sg = editor::CommandBus::getArg<bool>(args, "single")) {
-                if (activeDw) {
-                    activeDw->quadView = !(*sg);
-                } else {
-                    quadView = !(*sg);
-                    scene.setSavedSingleView(*sg);
-                }
-            }
-            if (parsedShadingCode) {
-                setActiveViewportShading(savedCodeToShadingMode(*parsedShadingCode));
-            } else {
-                scene.setSavedShadingMode(shadingModeToSavedCode(activeViewportShadingRef()));
-            }
-            if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode"); m && !m->empty()) {
-                std::string lm = *m;
-                for (char& ch : lm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                mesh_edit::EditMode nextM = editMode;
-                if (lm == "object")       nextM = mesh_edit::EditMode::Object;
-                else if (lm == "vertex")  nextM = mesh_edit::EditMode::Vertex;
-                else if (lm == "edge")    nextM = mesh_edit::EditMode::Edge;
-                else if (lm == "polygon") nextM = mesh_edit::EditMode::Polygon;
-                if (applyEditModeSwitchFn) applyEditModeSwitchFn(nextM);
-                else editMode = nextM;
-            }
-            ViewportCamera& targetCam = activeDw ? activeDw->panes[activeDw->activePaneIdx].cam : panes[activePaneIdx].cam;
-
-            if (const auto* crd = editor::CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
-                std::string lc = *crd;
-                for (char& ch : lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (lc == "world")       gizmo.setCoordSpace(editor::CoordSpace::World);
-                else if (lc == "object") gizmo.setCoordSpace(editor::CoordSpace::Object);
-            }
-            if (const auto* sn = editor::CommandBus::getArg<bool>(args, "snap")) {
-                gizmo.setSnapEnabled(*sn);
-                if (*sn) gizmo.setQuantizeEnabled(false);
-            }
-            if (const auto* qn = editor::CommandBus::getArg<bool>(args, "quantize")) {
-                gizmo.setQuantizeEnabled(*qn);
-                if (*qn) gizmo.setSnapEnabled(false);
-            }
-            if (const auto* pv = editor::CommandBus::getArg<bool>(args, "pivot")) gizmo.setPivotEdit(*pv);
-            if (const auto* uv = editor::CommandBus::getArg<bool>(args, "uv")) {
-                if (!(*uv)) {
-                    uvProjectionMode   = false;
-                    uvProjectionTarget = EntityId::invalid();
-                } else {
-                    const EntityId sel = scene.selectedEntity();
-                    if (sel.isValid() && scene.isAlive(sel)) {
-                        const u32 sl = scene.toDense(sel);
-                        const u32 mi = scene.meshIndices()[sl];
-                        const bool isSp = (scene.kinds()[sl] == EntityKind::SplinePatch);
-                        const bool hasAuth = (mi < assets.canonical.size() && assets.canonical[mi].hasAuthoredUv);
-                        if ((mi < assets.canonical.size() && !hasAuth) || isSp) {
-                            uvProjectionMode   = true;
-                            uvProjectionTarget = sel;
-                            if (applyEditModeSwitchFn) applyEditModeSwitchFn(mesh_edit::EditMode::Object);
-                            else editMode = mesh_edit::EditMode::Object;
-                        }
-                    }
-                }
-            }
-            if (hasFocus) {
-                scene.evaluateHierarchy(jobs);
-                Aabb3f box{};
-                const u32 sl = scene.toDense(focusTarget);
-                const Mat4d wm = scene.placedEntityWorld(focusTarget, scene.worldTransforms()[sl]);
-                const u32 mi = scene.meshIndices()[sl];
-                if (mi < assets.canonical.size() && !assets.canonical[mi].positions.empty()) {
-                    for (const Vec3f& pt : assets.canonical[mi].positions) {
-                        box.expand(wm.transformPoint({pt.x, pt.y, pt.z}).toFloat());
-                    }
-                } else if (mi != kInvalidU32) {
-                    const BoundingSphere4f sp = scene.localSpheres()[sl];
-                    const Vec3f c = wm.transformPoint({sp.x, sp.y, sp.z}).toFloat();
-                    const f32 r = std::max(sp.r, 0.05f);
-                    box.expand({c.x - r, c.y - r, c.z - r});
-                    box.expand({c.x + r, c.y + r, c.z + r});
-                } else {
-                    const Vec3f c = wm.translationVec().toFloat();
-                    const f32 r = 0.05f;
-                    box.expand({c.x - r, c.y - r, c.z - r});
-                    box.expand({c.x + r, c.y + r, c.z + r});
-                }
-                if (box.min.x <= box.max.x) {
-                    const Vec3f c = box.center();
-                    targetCam.frameBounds({c.x, c.y, c.z}, std::max<f64>(box.radius() * 1.45, 0.05));
-                }
-            } else if (wantFocusSel) {
-                frameSelectionOrScene(scene, targetCam);
-            }
-            const u32 vpW = std::max(activeDw && activeDw->win ? activeDw->win->width() : mainWin.width(), 1u);
-            const u32 vpH = std::max(activeDw && activeDw->win ? activeDw->win->height() : mainWin.height(), 1u);
-            targetCam.updateMatrices(static_cast<f32>(vpW) / static_cast<f32>(vpH), scene.gpuOrigin());
-            const u8 activeShadeCode = shadingModeToSavedCode(activeViewportShadingRef());
-            const u32 reportedIdx = activeDw ? static_cast<u32>(4u + (activeDw - detachedWindows.data())) : activePaneIdx;
-            const bool reportedSingle = activeDw ? !activeDw->quadView : !quadView;
-            auto record = hash::cameraRecord(scene, &panes[0].cam);
-            if (activeDw) {
-                record.data = activeDw->panes[0].cam.toWebHashCameraArray(
-                    1000.0, static_cast<u8>(record.data[23]), static_cast<u8>(activeDw->activePaneIdx), reportedSingle);
-                record.count = record.data.size();
-            }
-            const auto camArr = record.values();
-            const auto shName = editor::shadingName(activeShadeCode);
-            const char* modeName = (editMode == mesh_edit::EditMode::Vertex) ? "vertex"
-                                 : (editMode == mesh_edit::EditMode::Edge) ? "edge"
-                                 : (editMode == mesh_edit::EditMode::Polygon) ? "polygon" : "object";
-            return editor::CommandResult::fields({{"index", reportedIdx}, {"single", reportedSingle},
-                {"shading", shName}, {"mode", modeName}, {"camera", reply::list(camArr)}});
-        });
+        }
+    };
+    hostViewRuntime->activeTargetCamera = [&]() -> ViewportCamera* {
+        if (auto* dw = findDetachedWindow(activeViewportWindowId)) {
+            return &dw->panes[dw->activePaneIdx].cam;
+        }
+        return &panes[activePaneIdx].cam;
+    };
+    hostViewRuntime->frameSelectionOrScene = [&]() {
+        if (auto* dw = findDetachedWindow(activeViewportWindowId)) {
+            frameSelectionOrScene(scene, dw->panes[dw->activePaneIdx].cam);
+        } else {
+            frameSelectionOrScene(scene, panes[activePaneIdx].cam);
+        }
+    };
+    hostViewRuntime->activeViewportSize = [&](u32& outW, u32& outH) {
+        auto* dw = findDetachedWindow(activeViewportWindowId);
+        outW = std::max(dw && dw->win ? dw->win->width() : mainWin.width(), 1u);
+        outH = std::max(dw && dw->win ? dw->win->height() : mainWin.height(), 1u);
+    };
+    hostViewRuntime->activeDetachedCameraRecord = [&](u8& outActivePane, bool& outSingle) -> std::optional<std::vector<f64>> {
+        auto* dw = findDetachedWindow(activeViewportWindowId);
+        if (!dw) return std::nullopt;
+        outActivePane = static_cast<u8>(dw->activePaneIdx);
+        outSingle = !dw->quadView;
+        auto base = hash::cameraRecord(scene, &panes[0].cam);
+        const auto arr = dw->panes[0].cam.toWebHashCameraArray(
+            1000.0, static_cast<u8>(base.data[23]), outActivePane, outSingle);
+        return std::vector<f64>(arr.begin(), arr.end());
+    };
 
     struct DetachedToolWindow {
         WindowPaint                        paint;
@@ -4767,124 +4684,49 @@ int main(int argc, char** argv) {
                                      aiLastRenderRgba, {}, &aiLastRenderDxr, &aiLastRenderHdr);
     };
 
-    cmdBus.registerCommand({"render.start", "Start Camera / DXR Path Tracer rendering", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            aiRenderRunning = true;
-            const bool ok = renderAiOffscreenSync();
-            aiRenderRunning = aiRenderVisible = ok;
-            if (!ok) return {false, "Camera render failed. Check resolution and available GPU memory"};
-            return editor::CommandResult::fields({{"running", true}, {"ready", true}, {"visible", aiRenderVisible},
-                {"samples", aiRenderSamples}, {"width", aiLastRenderW}, {"height", aiLastRenderH}, {"dxr", aiLastRenderDxr}});
-        });
-    cmdBus.registerCommand({"render.stop", "Stop Camera rendering or export", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            aiRenderRunning = false;
-            aiRenderVisible = false;
-            return editor::CommandResult::fields({{"running", false}, {"visible", false}});
-        });
-    cmdBus.registerCommand({"render.inspect", "Inspect Camera viewport preview and export status", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            const bool hasImg = !aiLastRenderRgba.empty() && aiLastRenderW > 0u && aiLastRenderH > 0u;
-            return editor::CommandResult::fields({{"running", aiRenderRunning}, {"visible", aiRenderVisible},
-                {"hasImage", hasImg}, {"sharedDevice", true}, {"samples", aiRenderSamples},
-                {"width", aiLastRenderW}, {"height", aiLastRenderH}, {"renderer", aiLastRenderDxr ? "Path tracer" : "Viewport"},
-                {"shadingMode", static_cast<u32>(scene.savedShadingMode())}});
-        });
-    cmdBus.registerCommand({"render.export", "Render current frame or sequence synchronously and return PNG/MP4 bytes/metadata",
-        {{"kind", editor::ArgType::String, true}, {"start", editor::ArgType::Int, false},
-         {"end", editor::ArgType::Int, false}, {"download", editor::ArgType::Bool, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const std::string& k = *editor::CommandBus::getArg<std::string>(args, "kind");
-            if (k != "view" && k != "image" && k != "png" && k != "video" && k != "sequence") {
-                return {false, "Invalid render.export kind: " + k};
-            }
-            u32 reqW = 0u, reqH = 0u;
-            if (k == "view") {
-                const Vec4f r0 = panes[0].rectPx;
-                reqW = static_cast<u32>(std::max(1.0f, r0.z - r0.x));
-                reqH = static_cast<u32>(std::max(1.0f, r0.w - r0.y));
-            }
-            if (!renderAiOffscreenSync(reqW, reqH))
-                return {false, "Camera render failed. Check resolution and available GPU memory"};
-            aiRenderVisible = true;
-            std::vector<u8> pngBytes;
-            if (!render::VisBufRenderer::encodePng(aiLastRenderW, aiLastRenderH, aiLastRenderRgba, {}, &pngBytes))
-                return {false, "Failed to encode rendered PNG"};
-            return editor::CommandResult::fields({{"kind", k}, {"status", "complete"}, {"ready", true},
-                {"width", aiLastRenderW}, {"height", aiLastRenderH}, {"samples", aiRenderSamples}, {"dxr", aiLastRenderDxr},
-                {"mime", "image/png"}, {"bytes", pngBytes.size()}, {"dataUrl", "data:image/png;base64," + hash::encodeBase64(pngBytes)}});
-        });
-    // Both pixel operations borrow the same validated list of coordinates.
-    const auto pixelPoints = [](const editor::CommandArgs& args) -> const std::vector<hash::FrameValue>* {
-        const auto* input = editor::CommandBus::getArg<editor::CommandValue>(args, "points");
-        if (!input || input->get().kind != hash::FrameValue::Kind::Array) return nullptr;
-        const auto& points = input->get().arrayVal;
-        for (const auto& point : points) if (point.arrayVal.size() != 2) return nullptr;
-        return &points;
-    };
-    const auto readPixels = [&](const auto& points, u32 w, u32 h, bool rendered, bool linear,
-                                const gpu::GpuTexture* texture) -> editor::CommandResult {
-        struct Pixel { u32 x, y; std::array<f64,4> rgba; };
-        auto pixels = std::make_shared<std::vector<Pixel>>(points.size());
-        editor::PixelPlan plan{w,h};
+    const auto readHostPixels = [&](std::span<const std::array<f64, 2>> points, u32 w, u32 h,
+                                    bool rendered, bool linear,
+                                    const gpu::GpuTexture* texture) -> editor::HostPixelSampleResult {
+        editor::HostPixelSampleResult out{};
+        out.width   = w;
+        out.height  = h;
+        out.samples = aiRenderSamples;
+        out.xs.resize(points.size());
+        out.ys.resize(points.size());
+        out.rgba.resize(points.size());
+        editor::PixelPlan plan{w, h};
         for (size_t i = 0; i < points.size(); ++i) {
-            const auto& point = points[i].arrayVal;
-            auto& p = (*pixels)[i];
-            if (!plan.place(point[0].asNumber(), point[1].asNumber(), rendered, p.x, p.y))
-                return {false, rendered ? "Camera coordinates must be within 0..1" : "Pixel is outside active view", {}, "INVALID_ARGUMENT"};
+            if (!plan.place(points[i][0], points[i][1], rendered, out.xs[i], out.ys[i])) {
+                out.error = rendered ? "Camera coordinates must be within 0..1" : "Pixel is outside active view";
+                out.errorCode = "INVALID_ARGUMENT";
+                return out;
+            }
         }
         render::VisBufRenderer::ColorRows rows{};
         if (texture && !points.empty()) {
-            rows = renderer.readbackRowsSync(*texture, {plan.left,plan.top,0,plan.right,plan.bottom,1});
-            if (!rows.data) return {false, "Pixel readback failed", {}, "NOT_READY"};
+            rows = renderer.readbackRowsSync(*texture, {plan.left, plan.top, 0, plan.right, plan.bottom, 1});
+            if (!rows.data) {
+                out.error = "Pixel readback failed";
+                out.errorCode = "NOT_READY";
+                return out;
+            }
         } else {
             plan.left = plan.top = 0;
-            rows = {aiLastRenderRgba.data(), w*4};
+            rows = {aiLastRenderRgba.data(), w * 4};
         }
-        size_t nonBg = 0;
-        f64 luma = 0;
-        for (auto& p : *pixels) {
-            const u8* row = rows.data + size_t(p.y - plan.top) * rows.pitch;
-            const auto at = (p.x - plan.left) * 4u;
+        for (size_t i = 0; i < points.size(); ++i) {
+            const u8* row = rows.data + size_t(out.ys[i] - plan.top) * rows.pitch;
+            const auto at = (out.xs[i] - plan.left) * 4u;
             if (linear) {
-                // The DXR accumulation stores scene-linear RGB and its sample count.
                 const auto* src = reinterpret_cast<const f32*>(row) + at;
-                std::copy_n(src, 4, p.rgba.begin());
+                std::copy_n(src, 4, out.rgba[i].begin());
             } else {
-                std::copy_n(row + at, 4, p.rgba.begin());
+                std::copy_n(row + at, 4, out.rgba[i].begin());
             }
-            const auto& c = p.rgba;
-            if (rendered) luma += 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-            else if (std::abs(c[0]-16)>3 || std::abs(c[1]-16)>3 || std::abs(c[2]-16)>3) ++nonBg;
         }
-        auto result = editor::CommandResult::fields({{rendered ? "sampled" : "available", true}, {"width", w},
-            {"height", h}, {"pixels", reply::array()}, {"colors", reply::array()}});
-        auto& data = *result.value;
-        if (linear) reply::field(data.root, "samples", aiRenderSamples);
-        if (rendered) reply::field(data.root, "meanLuma", points.empty() ? 0. : luma / points.size() / (linear ? 1. : 255.));
-        else reply::field(data.root, "nonBackgroundPixels", nonBg);
-        data.view("pixels", pixels->size(), [pixels](size_t i, auto& row) {
-            const auto& p = (*pixels)[i];
-            row = reply::record({{"x", p.x}, {"y", p.y}, {"rgba", reply::list(p.rgba)}});
-        });
-        data.view("colors", pixels->size(), [pixels](size_t i, auto& row) { row = reply::list((*pixels)[i].rgba); });
-        return result;
+        out.ok = true;
+        return out;
     };
-    cmdBus.registerCommand({"render.pixels", "Sample display RGBA or linear radiance at coordinates in the rendered buffer",
-        {{"points", editor::ArgType::Any, true}, {"linear", editor::ArgType::Bool, false}, {"view", editor::ArgType::Int, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto* points = pixelPoints(args);
-            if (!points) return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
-            if (aiLastRenderRgba.empty() || aiLastRenderW == 0u || aiLastRenderH == 0u) {
-                if (!renderAiOffscreenSync()) return {false, "Camera render failed"};
-            }
-            const bool linear = editor::CommandBus::getArg<bool>(args, "linear") && *editor::CommandBus::getArg<bool>(args, "linear");
-            if (linear && !aiLastRenderDxr)
-                return {false, "Viewport pixels are display RGBA", {}, "INVALID_ARGUMENT"};
-            if (linear && !aiLastRenderHdr.valid())
-                return {false, "Linear radiance is unavailable for this output", {}, "NOT_READY"};
-            return readPixels(*points, aiLastRenderW, aiLastRenderH, true, linear, linear ? &aiLastRenderHdr : nullptr);
-        });
 
     struct FrameTiming { f64 prepareMs, cpuMs, gpuMs; };
     auto renderActiveViewportForDiagnostics = [&](render::ViewportTargets& dstTargets, u32& outW, u32& outH) {
@@ -4906,48 +4748,113 @@ int main(int argc, char** argv) {
         dx12.submitFrameCommands(0u);
         dx12.waitIdle();
         renderer.readCompletedReadbacks(0u);
-        // This synchronous command already waited for slot zero. Read its
-        // timestamps now so the caller observes this frame, including the first.
         dx12.profiler().readCompleted(0u);
         return FrameTiming{t0 - started, Clock::nowMs() - started, dx12.profiler().totalGpuMs()};
     };
 
-    cmdBus.registerCommand({"diagnostics.pixels", "Read exact DX12 viewport framebuffer RGBA colors at CSS screen coordinates",
-        {{"points", editor::ArgType::Any, true}, {"presentation", editor::ArgType::Bool, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto* points = pixelPoints(args);
-            if (!points) return {false, "Expected pixel coordinates", {}, "INVALID_ARGUMENT"};
-            render::ViewportTargets diagTargets;
-            u32 rw = 0u, rh = 0u;
-            renderActiveViewportForDiagnostics(diagTargets, rw, rh);
-            auto result = readPixels(*points, rw, rh, false, false, &diagTargets.colorTex);
-            diagTargets.destroy(dx12);
-            return result;
-        });
-
-    cmdBus.registerCommand({"diagnostics.frame", "Render N live DX12 frames and report distinct per-frame CPU/GPU timings and scene stats",
-        {{"frames", editor::ArgType::Int, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto* nFramesP = editor::CommandBus::getArg<i64>(args, "frames");
-            const i64 nFrames = nFramesP ? *nFramesP : 1;
-            if (nFrames < 1) return {false, "frames must be positive", {}, "INVALID_ARGUMENT"};
-            render::ViewportTargets diagTargets;
-            u32 rw = 0u, rh = 0u;
-            auto frames = editor::reply::array();
-            for (i64 fi = 0; fi < nFrames; ++fi) {
-                const auto t = renderActiveViewportForDiagnostics(diagTargets, rw, rh);
-                editor::reply::item(frames, editor::reply::record({{"id", aiDiagFrameSeq++},
-                    {"cpuMs", t.cpuMs}, {"gpuMs", t.gpuMs}, {"prepareMs", t.prepareMs}}));
+    // Host adapter for canonical render.* & diagnostics.{pixels,frame} (retires 7 shadowed overrides)
+    hostRenderRuntime->start = [&]() -> editor::HostRenderOutput {
+        aiRenderRunning = true;
+        const bool ok = renderAiOffscreenSync();
+        aiRenderRunning = aiRenderVisible = ok;
+        editor::HostRenderOutput out{};
+        out.ok = ok;
+        out.running = ok;
+        out.visible = aiRenderVisible;
+        out.hasImage = !aiLastRenderRgba.empty() && aiLastRenderW > 0u && aiLastRenderH > 0u;
+        out.samples = aiRenderSamples;
+        out.width = aiLastRenderW;
+        out.height = aiLastRenderH;
+        out.dxr = aiLastRenderDxr;
+        if (!ok) out.error = "Camera render failed. Check resolution and available GPU memory";
+        return out;
+    };
+    hostRenderRuntime->stop = [&]() {
+        aiRenderRunning = false;
+        aiRenderVisible = false;
+    };
+    hostRenderRuntime->inspect = [&]() -> editor::HostRenderOutput {
+        editor::HostRenderOutput out{};
+        out.ok = true;
+        out.running = aiRenderRunning;
+        out.visible = aiRenderVisible;
+        out.hasImage = !aiLastRenderRgba.empty() && aiLastRenderW > 0u && aiLastRenderH > 0u;
+        out.sharedDevice = true;
+        out.samples = aiRenderSamples;
+        out.width = aiLastRenderW;
+        out.height = aiLastRenderH;
+        out.dxr = aiLastRenderDxr;
+        return out;
+    };
+    hostRenderRuntime->exportImage = [&](std::string_view k) -> editor::HostRenderExportResult {
+        editor::HostRenderExportResult out{};
+        u32 reqW = 0u, reqH = 0u;
+        if (k == "view") {
+            const Vec4f r0 = panes[0].rectPx;
+            reqW = static_cast<u32>(std::max(1.0f, r0.z - r0.x));
+            reqH = static_cast<u32>(std::max(1.0f, r0.w - r0.y));
+        }
+        if (!renderAiOffscreenSync(reqW, reqH)) {
+            out.error = "Camera render failed. Check resolution and available GPU memory";
+            return out;
+        }
+        aiRenderVisible = true;
+        if (!render::VisBufRenderer::encodePng(aiLastRenderW, aiLastRenderH, aiLastRenderRgba, {}, &out.pngBytes)) {
+            out.error = "Failed to encode rendered PNG";
+            return out;
+        }
+        out.ok = true;
+        out.width = aiLastRenderW;
+        out.height = aiLastRenderH;
+        out.samples = aiRenderSamples;
+        out.dxr = aiLastRenderDxr;
+        return out;
+    };
+    hostRenderRuntime->readRenderPixels = [&](std::span<const std::array<f64, 2>> pts, bool linear) -> editor::HostPixelSampleResult {
+        if (aiLastRenderRgba.empty() || aiLastRenderW == 0u || aiLastRenderH == 0u) {
+            if (!renderAiOffscreenSync()) {
+                editor::HostPixelSampleResult err{};
+                err.error = "Camera render failed";
+                return err;
             }
-            diagTargets.destroy(dx12);
-            const auto& cs = renderer.lastCullStats();
-            auto base = editor::sceneDiagnostics(scene);
-            editor::reply::field(base.value->root, "worklist", editor::reply::record({{"pages", cs.worklistPages},
-                {"visMeshlets", cs.totalVisMeshlets}, {"drawOverflow", cs.drawMeshletOverflow},
-                {"largeOverflow", cs.largeItemOverflow}, {"occludedOverflow", cs.occludedOverflow}}));
-            editor::reply::field(base.value->root, "frames", std::move(frames));
-            return base;
-        });
+        }
+        if (linear && !aiLastRenderDxr) {
+            editor::HostPixelSampleResult err{};
+            err.error = "Viewport pixels are display RGBA";
+            err.errorCode = "INVALID_ARGUMENT";
+            return err;
+        }
+        if (linear && !aiLastRenderHdr.valid()) {
+            editor::HostPixelSampleResult err{};
+            err.error = "Linear radiance is unavailable for this output";
+            err.errorCode = "NOT_READY";
+            return err;
+        }
+        return readHostPixels(pts, aiLastRenderW, aiLastRenderH, true, linear, linear ? &aiLastRenderHdr : nullptr);
+    };
+    hostRenderRuntime->readViewportPixels = [&](std::span<const std::array<f64, 2>> pts) -> editor::HostPixelSampleResult {
+        render::ViewportTargets diagTargets;
+        u32 rw = 0u, rh = 0u;
+        renderActiveViewportForDiagnostics(diagTargets, rw, rh);
+        auto res = readHostPixels(pts, rw, rh, false, false, &diagTargets.colorTex);
+        diagTargets.destroy(dx12);
+        return res;
+    };
+    hostRenderRuntime->measureFrames = [&](u32 count, std::vector<editor::HostFrameTiming>& outFrames,
+                                           editor::HostWorklistStats& outWorklist, u32& outW, u32& outH) -> bool {
+        render::ViewportTargets diagTargets;
+        outFrames.clear();
+        outFrames.reserve(count);
+        for (u32 fi = 0u; fi < count; ++fi) {
+            const auto t = renderActiveViewportForDiagnostics(diagTargets, outW, outH);
+            outFrames.push_back({aiDiagFrameSeq++, t.cpuMs, t.gpuMs, t.prepareMs});
+        }
+        diagTargets.destroy(dx12);
+        const auto& cs = renderer.lastCullStats();
+        outWorklist = {cs.worklistPages, cs.totalVisMeshlets, cs.drawMeshletOverflow,
+                       cs.largeItemOverflow, cs.occludedOverflow};
+        return true;
+    };
 
     scene.ensureDefaultMaterial();
     // Initial scene boot BEFORE --ai-pipe / --ai-script so CLI automation sees --open / --merge / EXE Player documents!
@@ -5287,6 +5194,8 @@ int main(int argc, char** argv) {
         reader.join();
         mainWin.setGeometryCallback(nullptr);
         *hostProgramRuntime = {};
+        *hostViewRuntime = {};
+        *hostRenderRuntime = {};
         sceneControlHost.shutdown();
         dx12.waitIdle();
         discardCameraOutput();
@@ -5332,6 +5241,8 @@ int main(int argc, char** argv) {
         }
         if (aiExitAfterRun) {
             *hostProgramRuntime = {};
+            *hostViewRuntime = {};
+            *hostRenderRuntime = {};
             sceneControlHost.shutdown();
             dx12.waitIdle();
             discardCameraOutput();
@@ -12875,6 +12786,8 @@ int main(int argc, char** argv) {
     mcpBridge.stop();
     mainWin.setGeometryCallback(nullptr);
     *hostProgramRuntime = {};
+    *hostViewRuntime = {};
+    *hostRenderRuntime = {};
     sceneControlHost.shutdown();
     shaderPrecompiler.stop();
     dx12.waitIdle();

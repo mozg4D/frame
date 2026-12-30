@@ -4,6 +4,7 @@
 #include "editor/frame_ai_json.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/fields_contract.hpp"
+#include "editor/view_state.hpp"
 #include <bit>
 #include <cstring>
 
@@ -219,15 +220,10 @@ std::string sha256Hex(const u8* data, size_t len) {
 std::string canonicalShadingName(u8 mode) { return std::string(shadingName(mode)); }
 
 bool parseCanonicalShadingMode(std::string_view raw, u8& outCode, std::string& outName) {
-    const auto text = toLowerCopy(raw);
-    const std::string_view name = text == "wire" ? "wireframe" : std::string_view(text);
-    for (u8 i = 0; i < 9; ++i) {
-        if (name != shadingName(i) && !(name.size() == 1 && name.front() == '0' + i)) continue;
-        outCode = i;
-        outName = shadingName(i);
-        return true;
-    }
-    return false;
+    view::ShadingHashCode hashCode{};
+    if (!view::parseShadingMode(raw, true, hashCode, outCode)) return false;
+    outName = std::string(view::shadingToken(hashCode));
+    return true;
 }
 
 std::vector<f64> ValueArgument::numbers() const {

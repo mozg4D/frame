@@ -237,6 +237,7 @@ CommandResult sceneDiagnostics(const SceneStore& scene) {
         else if (k == EntityKind::Plant) ++plantCount;
         else if (k == EntityKind::ParamSolid || k == EntityKind::ParamSpline) ++paramCount;
     }
+    const auto& fo = scene.floatingOrigin();
     return CommandResult::fields({{"entities", scene.count()}, {"coreSourceId", coreSourceId},
         {"selected", scene.selectedCount()}, {"isolated", scene.isIsolated()}, {"materials", scene.materials().size()},
         {"assets", scene.textureAssets().size()}, {"lights", lights.size()}, {"cameras", camCount},
@@ -246,7 +247,14 @@ CommandResult sceneDiagnostics(const SceneStore& scene) {
         {"currentFrame", scene.animation().timeline().currentFrame}, {"docRev", scene.documentation().revision()},
         {"docBytes", scene.documentation().text().size()}, {"authorEnvelopes", scene.authorData().all().size()},
         {"undoDepth", scene.undoDepth()}, {"redoDepth", scene.redoDepth()}, {"historyBytes", scene.historyBytes()},
-        {"gpuOrigin", reply::xyz(scene.gpuOrigin())}});
+        {"gpuOrigin", reply::xyz(scene.gpuOrigin())},
+        {"floatingOrigin", reply::record({
+            {"origin", reply::xyz(fo.originMm)},
+            {"radiusMm", editor::view::kRebaseRadiusMm},
+            {"rebases", fo.rebaseCount},
+            {"pathTracerOrigin", reply::xyz(fo.pathTracerOriginMm)},
+            {"pathTracerRebases", fo.pathTracerRebases}
+        })}});
 }
 
 void registerCoreSceneCommands(CommandBus& bus,

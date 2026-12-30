@@ -1437,9 +1437,9 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
     outDirtySlots.clear();
     const u32 n = count();
 
-    const Vec3d dist = cameraWorldPos - gpuOrigin_;
-    if (dot(dist, dist) > kRebaseRadius * kRebaseRadius) {
-        gpuOrigin_ = cameraWorldPos;
+    Vec3d rebaseDeltaMm{};
+    if (floatingOrigin_.evaluateViewportRebase(cameraWorldPos * 1000.0, false, rebaseDeltaMm)) {
+        gpuOrigin_ = floatingOrigin_.originMm * 0.001;
         fullGpuUploadPending_ = true;
     }
 

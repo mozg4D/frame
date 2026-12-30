@@ -206,6 +206,91 @@ struct HostProgramRuntime {
     std::function<CommandResult(std::string_view op, const CommandArgs& args, u32 timeoutMs)> requestCommand;
 };
 
+struct HostViewRuntime {
+    std::function<std::vector<u32>()> openDetachedIndices;
+    std::function<u32()>  activeViewIndex;
+    std::function<bool()> isActiveDetached;
+    std::function<bool()> isSingleView;
+    std::function<u8()>   activeSavedShading;
+    std::function<bool()> isSnapEnabled;
+    std::function<bool()> isQuantizeEnabled;
+    std::function<bool()> isPivotEdit;
+    std::function<bool()> isUvProjection;
+    std::function<ViewportCamera*(std::optional<u32> idx, bool& outIsMain)> perspectiveForCameraApply;
+    std::function<void(bool appliedToMain)> onCameraApplied;
+    std::function<void(u32 idx)> setActiveViewIndex;
+    std::function<void(bool single)> setSingleView;
+    std::function<void(u8 savedCode)> setActiveSavedShading;
+    std::function<void(bool objectSpace)> setCoordinates;
+    std::function<void(bool snap, bool quantize, bool pivot)> setTransformFlags;
+    std::function<void(bool uv)> setUvProjection;
+    std::function<ViewportCamera*()> activeTargetCamera;
+    std::function<void()> frameSelectionOrScene;
+    std::function<void(u32& outW, u32& outH)> activeViewportSize;
+    std::function<std::optional<std::vector<f64>>(u8& outActivePane, bool& outSingle)> activeDetachedCameraRecord;
+};
+
+struct HostRenderOutput {
+    bool        ok           = false;
+    std::string error;
+    bool        running      = false;
+    bool        visible      = false;
+    bool        hasImage     = false;
+    bool        sharedDevice = true;
+    u32         samples      = 0u;
+    u32         width        = 0u;
+    u32         height       = 0u;
+    bool        dxr          = false;
+};
+
+struct HostRenderExportResult {
+    bool        ok      = false;
+    std::string error;
+    u32         width   = 0u;
+    u32         height  = 0u;
+    u32         samples = 0u;
+    bool        dxr     = false;
+    std::vector<u8> pngBytes;
+};
+
+struct HostPixelSampleResult {
+    bool        ok        = false;
+    std::string error;
+    const char* errorCode = nullptr;
+    u32         width     = 0u;
+    u32         height    = 0u;
+    u32         samples   = 0u;
+    std::vector<u32> xs;
+    std::vector<u32> ys;
+    std::vector<std::array<f64, 4>> rgba;
+};
+
+struct HostFrameTiming {
+    u64 id        = 0u;
+    f64 cpuMs     = 0.0;
+    f64 gpuMs     = 0.0;
+    f64 prepareMs = 0.0;
+};
+
+struct HostWorklistStats {
+    u32 pages            = 0u;
+    u32 visMeshlets      = 0u;
+    u32 drawOverflow     = 0u;
+    u32 largeOverflow    = 0u;
+    u32 occludedOverflow = 0u;
+};
+
+struct HostRenderRuntime {
+    std::function<HostRenderOutput()> start;
+    std::function<void()> stop;
+    std::function<HostRenderOutput()> inspect;
+    std::function<HostRenderExportResult(std::string_view kind)> exportImage;
+    std::function<HostPixelSampleResult(std::span<const std::array<f64, 2>> pts, bool linear)> readRenderPixels;
+    std::function<HostPixelSampleResult(std::span<const std::array<f64, 2>> pts)> readViewportPixels;
+    std::function<bool(u32 count, std::vector<HostFrameTiming>& outFrames,
+                       HostWorklistStats& outWorklist, u32& outW, u32& outH)> measureFrames;
+};
+
 struct HostViewportAccessor {
     std::function<bool(ViewportCamera& outCam, u32& outW, u32& outH)> getActive;
     std::function<void(const ViewportCamera& cam)>                    setActive;
@@ -235,6 +320,8 @@ struct HostViewportAccessor {
     std::function<bool(const TextureAssetRecord&, std::vector<u8>&, u32&, u32&)> decodeImage{};
     std::function<bool(const Guid128&)> textureHasAlpha{};
     std::shared_ptr<HostProgramRuntime> programs;
+    std::shared_ptr<HostViewRuntime>    view;
+    std::shared_ptr<HostRenderRuntime>  render;
 };
 
 CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,

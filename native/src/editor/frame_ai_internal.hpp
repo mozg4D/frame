@@ -6,6 +6,7 @@
 #include "editor/uv_edit.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
+#include "editor/view_state.hpp"
 #include "geometry/cage_resolver.hpp"
 
 #include "core/base64.hpp"
@@ -242,7 +243,7 @@ struct FrameAiSessionState {
     bool                                     uvWindowOpen     = false;
     bool                                     renderRunning    = false;
     u32                                      renderSamples    = 64;
-    std::vector<std::string>                 extraWindows;
+    view::ViewWindowRegistry                 windowRegistry{};
     std::array<ViewportCamera, 4>            viewCams{
         ViewportCamera{ViewKind::Perspective},
         ViewportCamera{ViewKind::Top},

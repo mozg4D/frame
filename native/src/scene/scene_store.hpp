@@ -11,6 +11,8 @@
 #include "editor/property_edit.hpp"
 #include "editor/transform_edit.hpp"
 #include "editor/solo_edit.hpp"
+#include "editor/view_state.hpp"
+#include "editor/render_diagnostics.hpp"
 #include "editor/copy_edit.hpp"
 #include "editor/convert_edit.hpp"
 #include "editor/material_edit.hpp"
@@ -143,8 +145,7 @@ struct CameraParams {
     // Fields accept the full unsigned domain. Bound UI, HASH and animation
     // inputs in floating point before rounding or narrowing to a sample count.
     static u32 clampSamples(f64 value) {
-        if (!std::isfinite(value)) return 1u;
-        return static_cast<u32>(std::round(std::clamp(value, 1.0, static_cast<f64>(UINT32_MAX))));
+        return editor::render_cfg::clampRenderSamples(value, 1u, UINT32_MAX);
     }
     bool operator==(const CameraParams&) const = default;
 
@@ -1558,6 +1559,11 @@ public:
                           std::vector<u32>& outDirtySlots);
 
     Vec3d gpuOrigin() const { return gpuOrigin_; }
+    const editor::view::FloatingOriginState& floatingOrigin() const { return floatingOrigin_; }
+    void  recordPathTracerOriginMm(Vec3d ptOriginMm) {
+        Vec3d delta{};
+        floatingOrigin_.evaluatePathTracerRebase(ptOriginMm, delta);
+    }
     u64   structureRevision() const { return structureRevision_; }
     u64   transformRevision() const { return transformRevision_; }
     bool  hasDirtyTransforms() const { return allTransformsDirty_ || !dirtyTransformList_.empty(); }
@@ -1848,7 +1854,8 @@ private:
     u64 nextGuidSeed_ = 1;
 
     Vec3d gpuOrigin_{0.0, 0.0, 0.0};
-    static constexpr f64 kRebaseRadius = 128.0; // 128 m -> <= 0.015 mm Float32 precision!
+    editor::view::FloatingOriginState floatingOrigin_{};
+    static constexpr f64 kRebaseRadius = editor::view::kRebaseRadiusM; // 128 m -> <= 0.015 mm Float32 precision!
 
     EntityId primarySelected_ = EntityId::invalid();
     EntityId hovered_         = EntityId::invalid();

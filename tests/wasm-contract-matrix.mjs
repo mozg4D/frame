@@ -3278,6 +3278,103 @@ export async function wasmContractMatrix() {
     return { u9Exports: u9Exports.length, rectX: rect.x };
   });
 
+  await check('U8a portable view shading, camera basis/framing/clips, Floating Origin, view.set, render & diagnostics ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    const u8Exports = [
+      'frame_wasm_view_shading_v1',
+      'frame_wasm_view_camera_math_v1',
+      'frame_wasm_floating_origin_v1',
+      'frame_wasm_plan_view_set_v1',
+      'frame_wasm_render_settings_v1',
+      'frame_wasm_diagnostics_view_v1'
+    ];
+    for (const name of u8Exports) assert.equal(typeof ex[name], 'function', 'Missing U8a export ' + name);
+
+    // 1. Shading round-trips & flags
+    for (let h = 0; h < 9; h++) {
+      const saved = core.viewShading(2, h);
+      assert.equal(core.viewShading(3, saved), h);
+    }
+    assert.equal(core.viewShading(0, 0, 'solid-isoparms'), 4);
+    assert.equal(core.viewShading(0, 0, 'solid_isoparms'), 0xffffffff);
+    assert.equal(core.viewShading(1, 0, 'solid_isoparms'), 4);
+    const info = core.viewShading(4, 4);
+    assert.equal(info & 1, 1);
+    assert.equal((info >> 8) & 15, 8);
+
+    // 2. Basis, framing & clip planes
+    const topBasis = core.viewCameraMath(0, [1, 0, Math.PI / 2, 0, 45]);
+    assert.deepEqual(topBasis.slice(0, 9), [1, 0, 0, 0, 0, 1, 0, -1, 0]);
+    const frameOut = core.viewCameraMath(1, [0, 0, 0, 0, 100, 100, 100, -Math.PI / 4, Math.PI / 6, 0, 45, 0.01, 0, 0, 0]);
+    assert.ok(frameOut && Math.abs(frameOut[0] - 50) < 1e-9 && frameOut[10] > 200);
+    const clips = core.viewCameraMath(2, [0, 0, 0, 0, 0, 0, 3.19, 0, 0, 0, 0.001, 1, -1, -1, -1, 1, 1, 1, 0]);
+    assert.ok(clips && clips[0] < 0.02 && clips[1] > 1.0);
+
+    // 3. Floating Origin 128 m rebase & reset
+    core.floatingOrigin(0);
+    assert.equal(core.floatingOrigin(1, [0, 0, 0, 100000, 0, 0, 0]).rebased, false);
+    assert.equal(core.floatingOrigin(1, [0, 0, 0, 200000, 0, 0, 1]).rebased, false);
+    const rb = core.floatingOrigin(1, [0, 0, 0, 12000000, 0, 0, 0]);
+    assert.equal(rb.rebased, true);
+    assert.equal(rb.origin[0], 12000000);
+    assert.equal(core.floatingOrigin(2, [0, 0, 0, 300000, 0, 0]).rebased, true);
+    const foState = core.floatingOrigin(3);
+    assert.equal(foState.radiusMm, 128000);
+    assert.equal(foState.rebases, 1);
+    assert.equal(foState.pathTracerRebases, 1);
+    core.floatingOrigin(0);
+
+    // 4. Atomic planViewSet
+    const vpOk = core.planViewSet({
+      presentMask: 64 | 128 | 256 | 512, ctxFlags: 0, currentIndex: 0, index: 0,
+      boolFlags: 2 | 4 | 8 | 16, openDetachedIndices: [], camera: []
+    });
+    assert.equal(vpOk.status, 0);
+    assert.equal(vpOk.finalSnap, true);
+    assert.equal(vpOk.finalQuantize, false);
+    assert.equal(vpOk.finalPivot, false);
+    const vpLock = core.planViewSet({
+      presentMask: 2048, ctxFlags: 2, currentIndex: 0, index: 0,
+      boolFlags: 32, openDetachedIndices: [], camera: []
+    });
+    assert.equal(vpLock.status, 4);
+
+    // 5. Render settings, phase & export preflight
+    assert.equal(core.renderSettings(0, [1, NaN, 0, 1, 1, 1920, 1080, 45], 8).values[1], 64);
+    const phase = core.renderSettings(1, [1, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 32, 0, 0, 0], 10).values;
+    assert.equal(phase[0], 3);
+    assert.equal(phase[2], 0.5);
+    assert.equal(core.renderSettings(2, [1, 0, 0, 0, 5, 60, 1920, 1080, 4096, 64], 4).status, 1);
+    assert.equal(core.renderSettings(2, [1, 1, 0, 0, 5, 60, 1920, 1080, 4096, 64], 4).values[2], 6);
+
+    // 6. Diagnostics (DNRM, DPIX) & ViewWindowRegistry (VWIN) + fuzz guards
+    const nrm = core.diagnosticsView('DNRM', {
+      totalNormals: 1, indices: new Uint32Array([0, 0, 0]), corners: [0],
+      parts: [{ cornerStart: 0, cornerCount: 3, normalCount: 1,
+                renderIndices: new Uint32Array([0, 0, 9]), normalRecords: new Uint32Array([0, 0]) }]
+    });
+    assert.equal(nrm.status, 0);
+    assert.equal(nrm.invalidAliases, 1);
+    assert.equal(nrm.samples.length, 1);
+    const pix = core.diagnosticsView('DPIX', { rendered: false, linear: false, rgba: [[16, 16, 16, 255], [200, 10, 10, 255]] });
+    assert.equal(pix.nonBackgroundPixels, 1);
+    core.diagnosticsView('VWIN', { action: 0, index: 0, flags: 0 });
+    const vwOpen = core.diagnosticsView('VWIN', { action: 1, index: 1, flags: 0 });
+    assert.equal(vwOpen.status, 0);
+    assert.equal(vwOpen.primary, 4);
+    assert.equal(vwOpen.slot, 1);
+    assert.equal(core.diagnosticsView('VWIN', { action: 3, index: 4, flags: 0 }).primary, 0);
+
+    // Loader parity + malformed/null bounds guards
+    assert.equal(api.viewShading(0, 0, 'render-isoparms'), 8);
+    assert.equal(ex.frame_wasm_view_camera_math_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_floating_origin_v1(1, 0, 0) >>> 0, 0xffffffff);
+    assert.equal(ex.frame_wasm_plan_view_set_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_render_settings_v1(0, 0, 0, 0, 0), 1);
+    assert.equal(ex.frame_wasm_diagnostics_view_v1(0, 0), 0);
+    return { u8Exports: u8Exports.length, rebaseCount: foState.rebases };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

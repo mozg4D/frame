@@ -1,5 +1,6 @@
 #include "editor/command_service.hpp"
 #include "editor/command_validation.hpp"
+#include "editor/view_state.hpp"
 #include "scene/animation.hpp"
 
 #include <array>
@@ -1357,18 +1358,16 @@ static_assert([] {
 }());
 } // namespace
 
-// The tokens in view.set use the nine stable HASH indices.
-constexpr uint8_t shadingOrder[]{0,2,4,1,3,5,6,7,8};
-static_assert(std::size(shadingOrder) == std::size(viewSetShadingTokens));
+// The tokens in view.set use the nine stable HASH indices (delegated to view_state).
 uint8_t shadingHashIndex(uint8_t saved) {
-    return shadingOrder[saved < std::size(shadingOrder) ? saved : 2u];
+    return view::shadingSavedToHash(saved);
 }
 uint8_t shadingSavedCode(uint8_t ordinal) {
-    for (uint8_t i = 0; i < std::size(shadingOrder); ++i)
-        if (shadingOrder[i] == ordinal) return i;
-    return 2u;
+    return view::shadingHashToSaved(ordinal);
 }
-std::string_view shadingName(uint8_t saved) { return viewSetShadingTokens[shadingHashIndex(saved)]; }
+std::string_view shadingName(uint8_t saved) {
+    return view::shadingTokenFromSaved(saved);
+}
 
 std::span<const CommandSpec> publicCommands() { return catalog; }
 const CommandSpec* publicCommand(Operation operation) {

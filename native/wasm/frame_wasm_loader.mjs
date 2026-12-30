@@ -3862,6 +3862,24 @@ export async function loadFrameWasm(wasmSource) {
         fieldDescriptorBatch(op, opts = {}) {
             return morphHelpers.fieldDescriptorBatch(ex, allocBytes, takeBytesHandle, op, opts);
         },
+        viewShading(op, val = 0, token = '') {
+            return morphHelpers.viewShading(ex, allocBytes, op, val, token);
+        },
+        viewCameraMath(op, vals) {
+            return morphHelpers.viewCameraMath(ex, op, vals);
+        },
+        floatingOrigin(op, vals) {
+            return morphHelpers.floatingOrigin(ex, op, vals);
+        },
+        planViewSet(opts = {}) {
+            return morphHelpers.planViewSet(ex, allocBytes, takeBytesHandle, opts);
+        },
+        renderSettings(op, inVals, outLen = 8) {
+            return morphHelpers.renderSettings(ex, op, inVals, outLen);
+        },
+        diagnosticsView(kind, opts = {}) {
+            return morphHelpers.diagnosticsView(ex, allocBytes, takeBytesHandle, kind, opts);
+        },
 
         authorLedger(words) {
             if (!Array.isArray(words)) return 'Invalid author ledger packet';
@@ -7846,6 +7864,145 @@ export async function loadFrameWasm(wasmSource) {
                     return callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_field_descriptor_batch_v1(1, p, n), u8);
                 }
                 throw new Error('Unsupported fieldDescriptorBatch op: ' + code);
+            },
+            viewShading(ex, alloc, op, val = 0, token = '') {
+                const code = op >>> 0;
+                if (code === 0 || code === 1) {
+                    const raw = te.encode(String(token ?? ''));
+                    if (!raw.byteLength) return 0xffffffff;
+                    const p = alloc(raw);
+                    try { return ex.frame_wasm_view_shading_v1(code, 0, p, raw.byteLength) >>> 0; }
+                    finally { ex.frame_wasm_free(p); }
+                }
+                return ex.frame_wasm_view_shading_v1(code, val >>> 0, 0, 0) >>> 0;
+            },
+            viewCameraMath(ex, op, vals) {
+                const arr = vals || [];
+                const n = Math.max(arr.length, op === 0 ? 12 : (op === 1 ? 15 : 19));
+                const p = ex.frame_wasm_alloc(n * 8);
+                if (!p) throw new Error('WASM OOM');
+                try {
+                    const view = new Float64Array(ex.memory.buffer, p, n);
+                    view.fill(0);
+                    for (let i = 0; i < arr.length; i++) view[i] = Number(arr[i]);
+                    const ok = ex.frame_wasm_view_camera_math_v1(op >>> 0, p, n) >>> 0;
+                    if (!ok) return null;
+                    const out = new Float64Array(ex.memory.buffer, p, n);
+                    return Array.from(out.subarray(0, op === 0 ? 12 : (op === 1 ? 14 : 2)));
+                } finally { ex.frame_wasm_free(p); }
+            },
+            floatingOrigin(ex, op, vals) {
+                const code = op >>> 0;
+                if (code === 0) return { rebased: ex.frame_wasm_floating_origin_v1(0, 0, 0) === 1 };
+                const arr = vals || [];
+                const n = Math.max(arr.length, code === 3 ? 9 : 7);
+                const p = ex.frame_wasm_alloc(n * 8);
+                if (!p) throw new Error('WASM OOM');
+                try {
+                    const view = new Float64Array(ex.memory.buffer, p, n);
+                    view.fill(0);
+                    for (let i = 0; i < arr.length; i++) view[i] = Number(arr[i]);
+                    const rc = ex.frame_wasm_floating_origin_v1(code, p, n) >>> 0;
+                    const out = Array.from(new Float64Array(ex.memory.buffer, p, n));
+                    if (code === 3) {
+                        return { ok: rc === 1, origin: out.slice(0, 3), radiusMm: out[3], rebases: out[4],
+                                 pathTracerOrigin: out.slice(5, 8), pathTracerRebases: out[8] };
+                    }
+                    return { rebased: rc === 1, delta: out.slice(0, 3), origin: out.slice(3, 6), rebases: out[6] };
+                } finally { ex.frame_wasm_free(p); }
+            },
+            planViewSet(ex, alloc, takeBytes, opts = {}) {
+                const open = opts.openDetachedIndices || [];
+                const cam = opts.camera || [];
+                const w = Writer(96 + open.length * 4 + cam.length * 8);
+                w.tag('VSET');
+                w.u32(opts.presentMask >>> 0);
+                w.u32(opts.ctxFlags >>> 0);
+                w.u32(opts.currentIndex >>> 0);
+                w.i64(opts.index ?? 0);
+                w.u8(opts.boolFlags & 0xff); w.u8(0); w.u8(0); w.u8(0);
+                w.u32(open.length);
+                w.u32(cam.length);
+                for (let i = 0; i < open.length; i++) w.u32(open[i] >>> 0);
+                for (let i = 0; i < cam.length; i++) w.f64(Number(cam[i]));
+                w.str(opts.shading ?? ''); w.str(opts.mode ?? ''); w.str(opts.coordinates ?? ''); w.str(opts.focus ?? '');
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_plan_view_set_v1(p, n), w.finish()));
+                r.expectTag('VSOU');
+                const status = r.u32(), applyMask = r.u32(), targetIndex = r.u32(), shadingHash = r.u32(), shadingSaved = r.u32();
+                const modeCode = r.u8(), coordsCode = r.u8(), camActiveIndex = r.u8(); r.u8();
+                const outFlags = r.u32();
+                const camHashShadings = [r.u8(), r.u8(), r.u8(), r.u8()];
+                const error = r.str();
+                return { status, applyMask, targetIndex, shadingHash, shadingSaved, modeCode, coordsCode, camActiveIndex,
+                         targetDetached: (outFlags & 1) !== 0, single: (outFlags & 2) !== 0,
+                         finalSnap: (outFlags & 4) !== 0, finalQuantize: (outFlags & 8) !== 0,
+                         finalPivot: (outFlags & 16) !== 0, finalUv: (outFlags & 32) !== 0,
+                         applyCamToMain: (outFlags & 64) !== 0, camSingle: (outFlags & 128) !== 0,
+                         camHashShadings, error };
+            },
+            renderSettings(ex, op, inVals, outLen = 8) {
+                const inp = inVals || [];
+                const pIn = ex.frame_wasm_alloc(Math.max(1, inp.length) * 8);
+                const pOut = ex.frame_wasm_alloc(Math.max(1, outLen) * 8);
+                if (!pIn || !pOut) { if (pIn) ex.frame_wasm_free(pIn); if (pOut) ex.frame_wasm_free(pOut); throw new Error('WASM OOM'); }
+                try {
+                    const iv = new Float64Array(ex.memory.buffer, pIn, inp.length);
+                    for (let i = 0; i < inp.length; i++) iv[i] = Number(inp[i]);
+                    const status = ex.frame_wasm_render_settings_v1(op >>> 0, pIn, inp.length, pOut, outLen) >>> 0;
+                    const out = Array.from(new Float64Array(ex.memory.buffer, pOut, outLen));
+                    return { status, values: out };
+                } finally { ex.frame_wasm_free(pIn); ex.frame_wasm_free(pOut); }
+            },
+            diagnosticsView(ex, alloc, takeBytes, kind, opts = {}) {
+                if (kind === 'DNRM') {
+                    const indices = opts.indices || new Uint32Array(0);
+                    const req = opts.corners || [];
+                    const parts = opts.parts || [];
+                    let totalBytes = 20 + indices.length * 4 + req.length * 4;
+                    for (const pt of parts) totalBytes += 12 + pt.renderIndices.length * 4 + pt.normalRecords.length * 4;
+                    const w = Writer(totalBytes);
+                    w.tag('DNRM'); w.u32(opts.totalNormals >>> 0); w.u32(indices.length); w.u32(req.length); w.u32(parts.length);
+                    w.raw(new Uint8Array(indices.buffer, indices.byteOffset, indices.byteLength));
+                    for (let i = 0; i < req.length; i++) w.u32(req[i] >>> 0);
+                    for (const pt of parts) {
+                        w.u32(pt.cornerStart >>> 0); w.u32(pt.cornerCount >>> 0); w.u32(pt.normalCount >>> 0);
+                        w.raw(new Uint8Array(pt.renderIndices.buffer, pt.renderIndices.byteOffset, pt.cornerCount * 4));
+                        w.raw(new Uint8Array(pt.normalRecords.buffer, pt.normalRecords.byteOffset, pt.normalCount * 8));
+                    }
+                    const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_diagnostics_view_v1(p, n), w.finish()));
+                    r.expectTag('DNRO');
+                    const status = r.u32(), records = r.u32(), corners = r.u32(), invalidAliases = r.u32(),
+                          logicalVertexMismatches = r.u32(), invalidNormals = r.u32(), sc = r.u32();
+                    const samples = new Array(sc);
+                    for (let i = 0; i < sc; i++) {
+                        samples[i] = { corner: r.u32(), vertex: r.u32(), normal: [r.f32(), r.f32(), r.f32()] };
+                    }
+                    return { status, records, corners, invalidAliases, logicalVertexMismatches, invalidNormals, samples, error: r.str() };
+                }
+                if (kind === 'DPIX') {
+                    const rgba = opts.rgba || [];
+                    const w = Writer(12 + rgba.length * 32);
+                    w.tag('DPIX'); w.u8((opts.rendered ? 1 : 0) | (opts.linear ? 2 : 0)); w.u8(0); w.u8(0); w.u8(0);
+                    w.u32(rgba.length);
+                    for (const c of rgba) { w.f64(c[0] ?? 0); w.f64(c[1] ?? 0); w.f64(c[2] ?? 0); w.f64(c[3] ?? 0); }
+                    const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_diagnostics_view_v1(p, n), w.finish()));
+                    r.expectTag('DPXO');
+                    return { status: r.u32(), count: r.u32(), nonBackgroundPixels: r.u32(), meanLuma: r.f64() };
+                }
+                if (kind === 'VWIN') {
+                    const w = Writer(16);
+                    w.tag('VWIN'); w.u32(opts.action >>> 0); w.u32(opts.index >>> 0); w.u32(opts.flags >>> 0);
+                    const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_diagnostics_view_v1(p, n), w.finish()));
+                    r.expectTag('VWOU');
+                    const status = r.u32(), primary = r.u32(), slot = r.u32(), count = r.u32(), views = new Array(count);
+                    for (let i = 0; i < count; i++) {
+                        const idx = r.u32(), sl = r.u32(), kd = r.u8(), fl = r.u8(); r.u8(); r.u8();
+                        views[i] = { index: idx, slot: sl, kind: kd, single: (fl & 1) !== 0, ready: (fl & 2) !== 0,
+                                     closing: (fl & 4) !== 0, detached: (fl & 8) !== 0 };
+                    }
+                    return { status, primary, slot, views, error: r.str() };
+                }
+                throw new Error('Unsupported diagnosticsView kind: ' + kind);
             },
         };
     }
