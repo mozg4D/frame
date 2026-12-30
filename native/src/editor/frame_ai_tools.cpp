@@ -7,6 +7,8 @@
 #include "editor/ungroup.hpp"
 #include "editor/inspection.hpp"
 #include "geometry/cage_resolver.hpp"
+#include "io/file_policy.hpp"
+#include "io/hash_plan.hpp"
 #include "scene/lighting.hpp"
 #include <charconv>
 #include <chrono>
@@ -19,39 +21,65 @@ bool buildSubsetSceneForIds(const SceneStore& scene,
                             const std::vector<EntityId>& filterIds,
                             SceneStore& subset,
                             std::string& outErr) {
-    std::unordered_set<u32> keepRaw;
-    std::vector<EntityId> queue;
-    const auto enqueue = [&](EntityId id) {
-        if (scene.isAlive(id) && keepRaw.insert(id.raw).second) queue.push_back(id);
+    const u32 n = scene.count();
+    std::vector<hash::plan::ExportNodeRow> rows(n);
+    std::vector<u32> extraRefs;
+    std::vector<const AuthorEnvelope*> objAuthors(n, nullptr);
+    std::unordered_map<Guid128, u32, Guid128Hash> byGuid;
+    byGuid.reserve(n * 2u + 1u);
+    for (u32 i = 0u; i < n; ++i) {
+        byGuid.try_emplace(scene.guids()[i], i);
+    }
+    const auto resolveSlot = [&](const Guid128& g) -> u32 {
+        if (!g.isValid()) return kInvalidU32;
+        auto it = byGuid.find(g);
+        return (it != byGuid.end()) ? it->second : kInvalidU32;
     };
+
+    for (u32 i = 0u; i < n; ++i) {
+        const EntityId id = scene.entityIds()[i];
+        auto& row = rows[i];
+        row.id = scene.guids()[i];
+        const EntityId par = scene.parentOf(id);
+        row.parent = (par.isValid() && scene.isAlive(par)) ? scene.toDense(par) : kInvalidU32;
+        if (const auto* ip = scene.instanceParams(id); ip && ip->sourceGuid.isValid()) {
+            row.instanceSource = resolveSlot(ip->sourceGuid);
+        }
+        if (const auto* tp = scene.targetParams(id); tp && tp->targetGuid.isValid()) {
+            row.targetRef = resolveSlot(tp->targetGuid);
+        }
+        if (const auto* cp = scene.clonerParams(id); cp && cp->targetGuid.isValid()) {
+            row.clonerTarget = resolveSlot(cp->targetGuid);
+        }
+        if (scene.materialIds()[i] != kInvalidU32) {
+            row.flags |= hash::plan::kExportNodeOwnMaterial;
+        }
+        row.extraRefOffset = static_cast<u32>(extraRefs.size());
+        if (const auto* pt = scene.physicsTag(id)) {
+            for (const Guid128& cg : pt->colliderEntityGuids) {
+                if (const u32 s = resolveSlot(cg); s != kInvalidU32) extraRefs.push_back(s);
+            }
+        }
+        row.extraRefCount = static_cast<u32>(extraRefs.size()) - row.extraRefOffset;
+        objAuthors[i] = scene.authorData().find(scene.guids()[i]);
+    }
+
+    std::vector<u32> requestedSlots;
+    requestedSlots.reserve(filterIds.size());
     for (EntityId id : filterIds) {
         if (!id.isValid() || !scene.isAlive(id)) {
             outErr = "Entity not alive in ids filter";
             return false;
         }
-        enqueue(id);
+        requestedSlots.push_back(scene.toDense(id));
     }
-    author::AuthorClosure closure(scene.authorData().find({}), [&](std::string_view owner) {
-        if (const auto guid = Guid128::fromHex(owner)) enqueue(scene.findByGuid(*guid));
-    });
-    // Both queues are idempotent even when author records link back to
-    // already selected owners or an ancestor in the copied hierarchy.
-    size_t qi = 0;
-    while (qi < queue.size()) {
-        const EntityId cur = queue[qi++];
-        for (const auto child : scene.childrenOf(cur)) enqueue(child);
-        if (const auto* ip = scene.instanceParams(cur); ip && ip->sourceGuid.isValid())
-            enqueue(scene.findByGuid(ip->sourceGuid));
-        if (const auto* tp = scene.targetParams(cur); tp && tp->targetGuid.isValid())
-            enqueue(scene.findByGuid(tp->targetGuid));
-        if (const auto* cp = scene.clonerParams(cur); cp && cp->targetGuid.isValid())
-            enqueue(scene.findByGuid(cp->targetGuid));
-        if (const auto* pt = scene.physicsTag(cur)) {
-            for (const auto guid : pt->colliderEntityGuids)
-                if (guid.isValid()) enqueue(scene.findByGuid(guid));
-        }
-        if (const auto* env = scene.authorData().find(scene.guids()[scene.toDense(cur)])) closure.include(*env);
+
+    hash::plan::ExportSubsetResult plan{};
+    if (hash::plan::planExportSubset(rows, extraRefs, requestedSlots,
+                                     scene.authorData().find({}), objAuthors, plan, &outErr) != hash::plan::Status::Ok) {
+        return false;
     }
+
     for (const auto& ta : scene.textureAssets()) subset.addTextureAsset(ta);
     for (const auto& m : scene.materials()) subset.addMaterial(m);
     subset.setSavedDisplayUnit(scene.savedDisplayUnit());
@@ -61,23 +89,27 @@ bool buildSubsetSceneForIds(const SceneStore& scene,
     subset.setSavedSingleView(scene.savedSingleView());
     for (u8 vi = 0; vi < 4u; ++vi) subset.setSavedViewShading(vi, scene.savedViewShading(vi));
 
+    std::unordered_set<u32> keptSlotSet(plan.keptSlots.begin(), plan.keptSlots.end());
+    std::unordered_set<u32> promotedSet(plan.promotedRoots.begin(), plan.promotedRoots.end());
+    std::unordered_set<u32> inheritMatSet(plan.inheritMatFor.begin(), plan.inheritMatFor.end());
+
     std::unordered_set<Guid128, Guid128Hash> keepGuids;
     std::vector<EntityId> orderedKept;
-    orderedKept.reserve(keepRaw.size());
+    orderedKept.reserve(plan.keptSlots.size());
     for (const Guid128& g : scene.orderedGuids()) {
         const EntityId eid = scene.findByGuid(g);
-        if (eid.isValid() && keepRaw.contains(eid.raw)) {
+        if (eid.isValid() && keptSlotSet.contains(scene.toDense(eid))) {
             keepGuids.insert(g);
             orderedKept.push_back(eid);
         }
     }
     for (EntityId eid : orderedKept) {
+        const u32 slot = scene.toDense(eid);
         EntitySnapshot snap = scene.snapshotEntity(eid);
-        const EntityId par = scene.parentOf(eid);
-        if (par.isValid() && !keepRaw.contains(par.raw)) {
+        if (promotedSet.contains(slot)) {
             snap.parentGuid = Guid128{};
-            snap.local = scene.liveWorldFrame(scene.toDense(eid));
-            if (snap.materialId == kInvalidU32) {
+            snap.local = scene.liveWorldFrame(slot);
+            if (inheritMatSet.contains(slot) && snap.materialId == kInvalidU32) {
                 const u32 effMat = scene.effectiveMaterialId(eid);
                 if (effMat != kInvalidU32 && effMat < scene.materials().size()) {
                     snap.materialId = effMat;
@@ -86,9 +118,20 @@ bool buildSubsetSceneForIds(const SceneStore& scene,
         }
         subset.restoreEntitySnapshot(snap);
     }
-    auto subsetRoot = closure.selected();
-    if (!subsetRoot.records.empty() || !subsetRoot.retired.empty())
-        subset.authorData().restoreEnvelope({}, std::move(subsetRoot));
+    if (const auto* rootEnv = scene.authorData().find({}); rootEnv && (!plan.keptRootAuthorRecordIds.empty() || !plan.keptRootRetiredIds.empty())) {
+        AuthorEnvelope subsetRoot{};
+        subsetRoot.version = rootEnv->version;
+        subsetRoot.revision = rootEnv->revision;
+        for (const std::string& rid : plan.keptRootAuthorRecordIds) {
+            if (auto it = rootEnv->records.find(rid); it != rootEnv->records.end()) {
+                subsetRoot.records.emplace(rid, it->second);
+            }
+        }
+        for (const std::string& rid : plan.keptRootRetiredIds) {
+            subsetRoot.retired.insert(rid);
+        }
+        if (!subsetRoot.records.empty() || !subsetRoot.retired.empty()) subset.authorData().restoreEnvelope({}, std::move(subsetRoot));
+    }
     subset.animation().timeline() = scene.animation().timeline();
     for (const auto& tr : scene.animation().tracks()) {
         if (keepGuids.contains(tr.targetGuid) || subset.findMaterialByGuid(tr.targetGuid) != kInvalidU32) {
@@ -3298,6 +3341,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.new", "Clear scene to an empty document", {}},
         [&scene, meshes, state](const CommandArgs&) -> CommandResult {
+            if (state->viewport.onNewScene) {
+                auto res = state->viewport.onNewScene();
+                if (res.ok) state->clearExportHandles();
+                return res;
+            }
             scene.clear();
             if (meshes) meshes->clear();
             state->clearExportHandles();
@@ -3357,6 +3405,32 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             };
             if (!hasPath && !hasUrl && !hasB64) return {false, "Provide path, url, or base64"};
 
+            // Priority: path > url > base64 (matching retired main.cpp & Web).
+            // Route through GUI viewport hooks BEFORE constructing a headless JobSystem.
+            if (hasPath || hasUrl) {
+                const std::string p = hasPath ? *pa : *ua;
+                if (p.find("#hash=") != std::string::npos || p.find("#scene=") != std::string::npos || p.starts_with("hash=")) {
+                    if (state->viewport.onOpenShareUrl) {
+                        auto res = state->viewport.onOpenShareUrl(p);
+                        if (res.ok) state->clearExportHandles();
+                        return res;
+                    }
+                } else if (state->viewport.onLoadSceneFile) {
+                    auto res = state->viewport.onLoadSceneFile(pathFromUtf8(p), false, {}, p);
+                    if (res.ok) state->clearExportHandles();
+                    return res;
+                }
+            } else if (hasB64 && state->viewport.onLoadSceneFile) {
+                std::vector<u8> raw;
+                if (!decodeBase64Any(*b64, raw) || raw.empty()) {
+                    return {false, "Invalid base64 payload"};
+                }
+                const std::string fileName = (nm && !nm->empty()) ? *nm : "scene.hash";
+                auto res = state->viewport.onLoadSceneFile(pathFromUtf8(fileName).filename(), false, raw, fileName);
+                if (res.ok) state->clearExportHandles();
+                return res;
+            }
+
             JobSystem jobs(2);
             auto& mv = meshes ? *meshes : *(new std::vector<CanonicalMesh>());
             std::unique_ptr<std::vector<CanonicalMesh>> ownedGuard(meshes ? nullptr : &mv);
@@ -3367,7 +3441,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 state->fileMgr->noteRootDocumentEvent(boundPath, eventKind, scene);
             };
 
-            if (hasB64) {
+            if (!hasPath && !hasUrl && hasB64) {
                 std::vector<u8> raw;
                 if (!decodeBase64Any(*b64, raw) || raw.empty()) {
                     return {false, "Invalid base64 payload"};
@@ -3439,13 +3513,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.merge", "Merge an external 3D/CAD/HASH file or URL into the current scene (1 Undo)",
          {{"url", ArgType::String, true}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const std::string& p = *CommandBus::getArg<std::string>(args, "url");
             if (p.empty()) return {false, "url must not be empty"};
+            const std::filesystem::path fp = pathFromUtf8(p);
+            if (state->viewport.onLoadSceneFile) {
+                return state->viewport.onLoadSceneFile(fp, true, {}, p);
+            }
             JobSystem jobs(2);
             auto& mv = meshes ? *meshes : *(new std::vector<CanonicalMesh>());
             std::unique_ptr<std::vector<CanonicalMesh>> ownedGuard(meshes ? nullptr : &mv);
-            const std::filesystem::path fp = pathFromUtf8(p);
             const std::string ext = toLowerCopy(pathToUtf8(fp.extension()));
             bool ok = false;
             std::string err;
@@ -3577,14 +3654,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"includeData", ArgType::Bool, false}, {"format", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"name", ArgType::String, false}, {"transfer", ArgType::Bool, false}, {"download", ArgType::Bool, false},
           {"strictMaterials", ArgType::Bool, false}}},
-        [&bus, &scene, meshes, state, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
-            std::vector<MaterialDiagnosticWarning> warns;
-            if (!checkStrictMaterialsBeforeSave(args, warns)) {
-                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
-            }
+        [&bus, &scene, meshes, state, exportHashBytesForIds](const CommandArgs& args) -> CommandResult {
+            std::vector<MaterialDiagnosticWarning> warns = scene.validateMaterials(meshes);
+            const bool strict = CommandBus::getArg<bool>(args, "strictMaterials") && *CommandBus::getArg<bool>(args, "strictMaterials");
             std::string fmt = CommandBus::getArg<std::string>(args, "format") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "format")) : "hash";
             if (!fmt.empty() && fmt[0] == '.') fmt.erase(0, 1);
             if (fmt.empty()) fmt = "hash";
+            const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            const bool hasFilterIds = (idsArg && !idsArg->empty());
+            std::string policyErr;
+            const auto pst = io::policy::validateExportRequest(
+                fmt, {}, hasFilterIds, strict, static_cast<u32>(warns.size()), true, &policyErr);
+            if (pst == io::policy::FileError::MaterialUnresolved) {
+                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
+            if (pst != io::policy::FileError::Ok) {
+                return {false, policyErr};
+            }
             if (bus.beforeSave) bus.beforeSave(fmt);
             // Resolve uncached FileInstances before export.
             if (meshes && fmt != "hash") {
@@ -3603,8 +3689,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             std::vector<u8> bytes;
             bool ok = false;
             std::string hashErr;
-            const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            const bool hasFilterIds = (idsArg && !idsArg->empty());
             SceneStore subsetScene;
             const SceneStore* exportScene = &scene;
             if (hasFilterIds && fmt != "hash") {
@@ -3673,13 +3757,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto* offset = CommandBus::getArg<i64>(args, "offset");
             const auto* length = CommandBus::getArg<i64>(args, "length");
             const i64 offI = offset ? *offset : 0, lenI = length ? *length : 65536;
-            if (offI < 0 || lenI <= 0 || static_cast<size_t>(offI) > buf.size()) {
-                return {false, "Offset exceeds file size or length <= 0"};
+            u64 nextOffU = 0u;
+            std::string rangeErr;
+            if (io::policy::validateExportReadRange(buf.size(), offI, lenI, nextOffU, &rangeErr) != io::policy::FileError::Ok) {
+                return {false, rangeErr};
             }
             const size_t off = static_cast<size_t>(offI);
-            const size_t len = static_cast<size_t>(lenI);
-            const size_t cnt = std::min(len, buf.size() - off);
-            const size_t nextOff = off + cnt;
+            const size_t nextOff = static_cast<size_t>(nextOffU);
+            const size_t cnt = nextOff - off;
             return CommandResult::fields({{"id", idS}, {"offset", off}, {"nextOffset", nextOff}, {"bytes", cnt},
                 {"totalBytes", buf.size()}, {"eof", nextOff >= buf.size()},
                 {"base64", hash::encodeBase64(std::span<const u8>(buf).subspan(off, cnt))}});
@@ -3732,15 +3817,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"baseVersion", ArgType::String, true}, {"version", ArgType::String, true}}},
         [&bus, &scene, state](const CommandArgs& args) -> CommandResult {
             const auto& rp = state->fileMgr->rootScenePath();
-            if (rp.empty()) return {false, "No open file to reload"};
             const std::string& reqBase = *CommandBus::getArg<std::string>(args, "baseVersion");
             const std::string& reqVer  = *CommandBus::getArg<std::string>(args, "version");
-            state->fileMgr->pollProjectChanges(scene, rp);
-            if (reqBase != state->fileMgr->rootBaseSignature()) {
-                return {false, "CONFLICT: Stale baseVersion token; reread scene.file before reloading"};
-            }
-            if (reqVer != state->fileMgr->rootDiskSignature()) {
-                return {false, "CONFLICT: Stale version token; reread scene.file.changes before reloading"};
+            if (!rp.empty()) state->fileMgr->pollProjectChanges(scene, rp);
+            std::string syncErr;
+            const auto dec = io::policy::evaluateProjectSync(
+                !rp.empty(), state->fileMgr->isLocalDirty(scene), state->fileMgr->isRootExternalDirty(), true,
+                state->fileMgr->rootBaseSignature(), state->fileMgr->rootDiskSignature(),
+                reqBase, reqVer, &syncErr);
+            if (dec.error != io::policy::FileError::Ok) {
+                return {false, syncErr};
             }
             return bus.forward("scene.open", {{"path", pathToUtf8(rp)}});
         });
@@ -3750,8 +3836,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"action", ArgType::String, true}, {"name", ArgType::String, false}}},
         [state](const CommandArgs& args) -> CommandResult {
             const std::string& act = *CommandBus::getArg<std::string>(args, "action");
-            if (act != "open" && act != "save" && act != "saveAs" && act != "export") {
-                return {false, "Invalid file request action (expected open|save|saveAs|export): " + act};
+            std::string reqErr;
+            if (io::policy::validateFileRequest(act, &reqErr) != io::policy::FileError::Ok) {
+                return {false, reqErr + ": " + act};
             }
             state->requestedFilePath = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : act;
             state->pendingFileReq    = true;
@@ -3779,8 +3866,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             files.clearModifiedPartsAfterSync(scene, rp);
             if (!dirty) files.refreshLocalSavedRev(scene);
             if (!rp.empty() && files.isRootExternalDirty()) {
-                if (dirty) return {false, "CONFLICT: External disk modification detected while local changes exist; reload or saveAs"};
-                return bus.forward("scene.open", {{"path", pathToUtf8(rp)}});
+                std::string syncErr;
+                const auto dec = io::policy::evaluateProjectSync(true, dirty, true, false, {}, {}, {}, {}, &syncErr);
+                if (dec.error != io::policy::FileError::Ok) return {false, syncErr};
+                if (dec.shouldReload) return bus.forward("scene.open", {{"path", pathToUtf8(rp)}});
             }
             auto paths = reply::array(update.parts.size());
             for (const auto& part : update.parts) reply::item(paths, part.file);

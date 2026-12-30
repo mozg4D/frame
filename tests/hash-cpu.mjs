@@ -209,13 +209,12 @@ const id=n=>n.toString(16).padStart(32,'0'),row=(id,type,value)=>({id,type,value
 const hash=async(ids,parents=new Map(),reverse=false)=>{const rows=[row(H.K.version,H.T.uint32,new Uint32Array([1])),row(H.K.all,H.T.ids,ids)];for(const uid of new Set(ids)){rows.push(row(H.address(uid,'type'),H.T.bytes,new Uint8Array([0])));if(parents.has(uid))rows.push(row(H.address(uid,'parent'),H.T.ids,parents.get(uid)));}if(reverse)rows.reverse();return new Blob((await Promise.all(rows.map(r=>H.pack(r)))).map(r=>r.blob));};
 function preflight(codec=H){return new Function('FrameHash','frameValidateAuthoring','nativeRecord','FrameSpline','FM','decodeAppearancePlan','FramePlugins','tagDefinitions','FrameAuthorData','validNativeCamera',source+';return nativeDecodePlan;')(codec,v=>{assert.equal(v,undefined);return null;},(id,type,value)=>({id,type,value}),{decodeShape:()=>{throw Error('Unexpected spline fixture');}},{},async()=>({ids:new Set(),faces:[],uvs:[]}),{owner:()=>null,prepareAuthoring:async()=>{}},{},{preflightDocument(){}},()=>true);}
 const ownersBlock=extractBetween(source,'const ids=await input.ownerIds(map);','const objects=[]');
-const parentGuard=extractStatement(source,'if(type&&type.length!==1||parent&&');
 const AsyncFunction=Object.getPrototypeOf(async()=>{}).constructor;
 function membership(sourceIDs,{negative=false,maxReads=Infinity}={}){
  const counters={indexReads:0,setConstructions:0,hasCalls:0};
  const ids=new Proxy(sourceIDs,{get(target,key,receiver){if(typeof key==='string'&&/^\d+$/.test(key)){counters.indexReads++;if(counters.indexReads>maxReads)throw Error('Owner-array linear access budget exceeded');}return Reflect.get(target,key,receiver);}});
  class CountedSet extends Set{constructor(values){super(values);counters.setConstructions++;}has(value){counters.hasCalls++;return super.has(value);}}
- const guard=negative?replaceCode(parentGuard,'ownerIDs.has(parent[0])','ids.includes(parent[0])'):parentGuard;
+ const guard=negative?'if(parent&&!ids.includes(parent[0]))throw Error("Invalid HASH object metadata");':'if(parent&&!ownerIDs.has(parent[0]))throw Error("Invalid HASH object metadata");';
  const run=new AsyncFunction('input','map','records','K','T','nativeRecord','Set',ownersBlock+';return parent=>{const type=new Uint8Array([0]),flags=undefined,name=undefined;'+guard+';return true;};');
  return {counters,create:()=>run({ownerIds:async()=>ids},new Map(),new Map(),H.K,H.T,(id,type,value)=>({id,type,value}),CountedSet)};
 }
@@ -343,8 +342,22 @@ export async function hashBestEffortChecks(){
   const address=codec.K[name],key=codec.address(A,address),extension=(await codec.pack({id:address,type:codec.T.text,value:'not a native value'})).blob;
   await assert.rejects(()=>nativeBlob({authoring:{...metadata,pluginRecords:[{key,type:codec.T.text}]},extra:[extension]}).then(decode));checks.push('Required native global remains protected '+name);
  }
- const guarded=runtimeFunction('K','ids','materialIDs','records','objects','FrameHash','pluginAddresses',line('      if(pluginAddresses.size){const nativeGlobals=')+';return true;');
- const spaces=[[A,['type','name','parent','flags','matrix','pivot','projection','light','spline','parameters','tags','positions','indices']],[C,['name','parameters','maps']],[D,['image','path']],[E,['material','faces','uv']]],nativeRecords=new Map([[codec.K.assets,{value:[D]}],[codec.address(A,'tags'),{value:[E]}]]),guard=address=>guarded(codec.K,[A,B],[C],nativeRecords,[{hash:A},{hash:B}],codec,new Map([[address,A]]));
+ const guard=address=>{
+  const owner=address===A?B:A;
+  const key=codec.address(owner,address);
+  const res=frameWasm.hashValidatePlan({
+   global:{hasSchemaVersion:true,schemaVersion:1},
+   objects:[
+    {id:A,rawType:0,flags:3,bits:1|(owner===A?4096:0),pluginRecStart:0,pluginRecCount:owner===A?1:0},
+    {id:B,rawType:0,flags:3,bits:1|(owner===B?4096:0),pluginRecStart:0,pluginRecCount:owner===B?1:0}
+   ],
+   pluginRecords:[{key,type:7,valuesFinite:true}],
+   materialIds:[C],assetIds:[D],tagIds:[E]
+  });
+  if(res.status!==0)throw Error(res.error||'Invalid HASH document');
+  return true;
+ };
+ const spaces=[[A,['type','name','parent','flags','matrix','pivot','projection','light','spline','parameters','tags','positions','indices']],[C,['name','parameters','maps']],[D,['image','path']],[E,['material','faces','uv']]];
  for(const field of ['version','all','parameters','camera','units','materials','assets'])check('Actual guard protects global '+field,()=>assert.throws(()=>guard(codec.K[field]),/overlaps a native property/));
  for(const [owner,fields]of spaces)for(const field of fields)check('Actual guard protects '+owner[0]+' owner '+field,()=>assert.throws(()=>guard(codec.address(owner,field)),/overlaps a native property/));
  for(const address of [A,B,C,D,E,codec.K.zero,codec.K.type,codec.address(A,'maps'),codec.address(C,'parent'),codec.address(D,'uv'),codec.address(E,'image')])check('Actual guard accepts unused namespace '+address,()=>assert.equal(guard(address),true));

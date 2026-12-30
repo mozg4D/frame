@@ -70,8 +70,10 @@ set(FRAME_SCENE_SOURCES
 
 set(FRAME_IO_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/io/extra_io.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/io/file_policy.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/gltf_io.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/hash_codec.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/io/hash_plan.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/mesh_io.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/polygon_import.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/radiance.cpp"

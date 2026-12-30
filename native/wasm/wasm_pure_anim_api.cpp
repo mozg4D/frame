@@ -839,12 +839,21 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_anim_timed_graph_v1(const uint8_t* ptr, ui
         frame::wasm_abi::setLastError("Malformed ANTG header");
         return 0u;
     }
-    if (!r.canCount(nodeCount, 208u)) { frame::wasm_abi::setLastError("Truncated ANTG nodes"); return 0u; }
+    const bool compactNodes = (flags & 4u) != 0u;
+    if (compactNodes && mode != 2u) {
+        frame::wasm_abi::setLastError("Compact ANTG nodes require cameraLock mode");
+        return 0u;
+    }
+    const size_t nodeStride = compactNodes ? 16u : 208u;
+    if (!r.canCount(nodeCount, nodeStride)) { frame::wasm_abi::setLastError("Truncated ANTG nodes"); return 0u; }
     std::vector<TimedGraphNode> nodes(nodeCount);
     for (uint32_t i = 0u; i < nodeCount; ++i) {
         if (!r.u32v(nodes[i].parent) || !r.u32v(nodes[i].targetSlot) ||
-            !r.u32v(nodes[i].flags) || !r.u32v(nodes[i].reserved) ||
-            !r.mat12(nodes[i].localMm) || !r.mat12(nodes[i].pivotMm)) {
+            !r.u32v(nodes[i].flags) || !r.u32v(nodes[i].reserved)) {
+            frame::wasm_abi::setLastError("Truncated ANTG node");
+            return 0u;
+        }
+        if (!compactNodes && (!r.mat12(nodes[i].localMm) || !r.mat12(nodes[i].pivotMm))) {
             frame::wasm_abi::setLastError("Truncated ANTG node");
             return 0u;
         }

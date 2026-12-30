@@ -1158,6 +1158,61 @@ def require_physics_links(pc, web, objects, functions, exports, refs):
                 wasmConfigureStandalone='frame::editor::physics_edit::planPhysicsConfigure' in web)
 
 
+def require_hash_plan_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 HASH validation, index/diff, subset closure and share URL codec linkage."""
+    # Single-caller helpers may inline under MSVC LTCG / Emscripten -O3 LTO; require
+    # contributing C++ objects, surviving standalone symbols on both targets, and all 4 HASH plan WASM exports.
+    desktop_syms = ('frame::hash::plan::validateHashDocumentPlan',
+                    'frame::hash::plan::planExportSubset',
+                    'frame::hash::plan::encodeShareUrl',
+                    'frame::hash::plan::decodeShareUrl')
+    wasm_syms = ('frame::hash::plan::computeIndexVersion',
+                 'frame::hash::plan::diffFileIndexes',
+                 'frame::hash::plan::planExportSubset')
+    abis = ('frame_wasm_hash_validate_plan_v1',
+            'frame_wasm_hash_index_diff_v1',
+            'frame_wasm_export_subset_plan_v1',
+            'frame_wasm_share_link_v1')
+    needed_objs = {'hash_plan.cpp', 'hash_codec.cpp', 'frame_ai_tools.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(wasm_syms) <= web
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable HASH validation / index / subset / share link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::hash::plan::validateHashDocumentPlan',
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                desktopIndexStandalone='frame::hash::plan::computeIndexVersion' in pc,
+                desktopDiffStandalone='frame::hash::plan::diffFileIndexes' in pc,
+                wasmValidateStandalone='frame::hash::plan::validateHashDocumentPlan' in web,
+                wasmDecodeShareStandalone='frame::hash::plan::decodeShareUrl' in web,
+                wasmEncodeShareStandalone='frame::hash::plan::encodeShareUrl' in web)
+
+
+def require_file_policy_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 file path containment, dependency digest, export/sync policy and player assets linkage."""
+    # Emscripten -O3 LTO folds single-caller file_policy helpers into frame_wasm_file_policy_v1
+    # and frame_wasm_player_assets_v1; require contributing objects, surviving desktop symbols, and both exports.
+    desktop_syms = ('frame::io::policy::computeDependencyDigest',
+                    'frame::io::policy::parsePlayerAssetsRecords',
+                    'frame::io::policy::parsePlayerAssetsEnvelopes',
+                    'frame::io::policy::validateExportRequest')
+    abis = ('frame_wasm_file_policy_v1',
+            'frame_wasm_player_assets_v1')
+    needed_objs = {'file_policy.cpp', 'file_instance.cpp', 'player_overlay.cpp', 'frame_ai_tools.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable file policy / player assets link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::io::policy::parsePlayerAssetsRecords',
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                desktopNormalizeStandalone='frame::io::policy::normalizeContainedRelativePath' in pc,
+                desktopSyncStandalone='frame::io::policy::evaluateProjectSync' in pc,
+                wasmNormalizeStandalone='frame::io::policy::normalizeContainedRelativePath' in web,
+                wasmPlayerAssetsStandalone='frame::io::policy::parsePlayerAssetsRecords' in web)
+
+
 def require_replica_eval_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 replica graph, relative frames, cofactor, dirty closure, pick and diagnostics linkage."""
     # Single-caller helpers in replica_graph.cpp may fold under MSVC LTCG.
@@ -1480,6 +1535,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                    animEdit=require_anim_edit_links(pc, web, objects, functions, exports, refs),
                    morphEdit=require_morph_links(pc, web, objects, functions, exports, refs),
                    physicsEdit=require_physics_links(pc, web, objects, functions, exports, refs),
+                   hashPlan=require_hash_plan_links(pc, web, objects, functions, exports, refs),
+                   filePolicy=require_file_policy_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

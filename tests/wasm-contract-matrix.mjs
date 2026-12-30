@@ -3023,6 +3023,152 @@ export async function wasmContractMatrix() {
     return { u6Exports: u6Exports.length, bendPairs: pTopo.bendPairs.length / 2, tentKeys: skPlan.tentKeys.length };
   });
 
+  await check('U7a portable HASH validation/index/subset/share, file policy & player assets WASM ABI (6 exports + fuzz)', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    const u7Exports = [
+      'frame_wasm_hash_validate_plan_v1',
+      'frame_wasm_hash_index_diff_v1',
+      'frame_wasm_export_subset_plan_v1',
+      'frame_wasm_share_link_v1',
+      'frame_wasm_file_policy_v1',
+      'frame_wasm_player_assets_v1'
+    ];
+    for (const name of u7Exports) assert.equal(typeof ex[name], 'function', 'Missing U7a WASM export ' + name);
+
+    const g1 = '01'.repeat(16), g2 = '02'.repeat(16), gMat = '03'.repeat(16);
+    const I12 = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+
+    // 1. hashValidatePlan: valid doc, schema v2 reject, singular matrix reject, cycle reject, XOR overlap reject
+    const vOk = core.hashValidatePlan({
+      global: { hasSchemaVersion: true, schemaVersion: 1 },
+      objects: [
+        { id: g1, parent: '00'.repeat(16), rawType: 1, flags: 3, bits: 1 | 4 | 8 | 128 | 256, matrix: I12 },
+        { id: g2, parent: g1, rawType: 99, flags: 3, bits: 1 | 2 | 4 | 8, matrix: I12 }
+      ],
+      materialIds: [gMat]
+    });
+    assert.equal(vOk.status, 0);
+    assert.deepEqual([...vOk.resolvedTypes], [1, 0]);
+    assert.equal(vOk.ignoredFeatures.length, 1);
+    assert.equal(core.hashValidatePlan({ global: { hasSchemaVersion: true, schemaVersion: 2 }, objects: [] }).status, 2);
+    assert.equal(core.hashValidatePlan({
+      global: { hasSchemaVersion: true, schemaVersion: 1 },
+      objects: [{ id: g1, parent: '00'.repeat(16), rawType: 0, flags: 3, bits: 1 | 4 | 8, matrix: [0,0,0,0,0,0,0,0,0,0,0,0] }]
+    }).status, 5);
+    assert.equal(core.hashValidatePlan({
+      global: { hasSchemaVersion: true, schemaVersion: 1 },
+      objects: [
+        { id: g1, parent: g2, rawType: 0, flags: 3, bits: 1 | 2 | 4 },
+        { id: g2, parent: g1, rawType: 0, flags: 3, bits: 1 | 2 | 4 }
+      ]
+    }).status, 6);
+
+    // 2. hashIndexVersion & hashIndexDiff
+    const kName = 'a11b9816f756a800d1fcbc6a5f4a7ff1';
+    const xorHex = (a, b) => {
+      let s = '';
+      for (let i = 0; i < 32; i += 2) s += (parseInt(a.slice(i, i + 2), 16) ^ parseInt(b.slice(i, i + 2), 16)).toString(16).padStart(2, '0');
+      return s;
+    };
+    const rBefore = [[xorHex(g1, kName), 'n1']];
+    const rAfter = [[xorHex(g1, kName), 'n2'], [xorHex(g2, kName), 'b1']];
+    const verA = core.hashIndexVersion(rAfter);
+    const verB = core.hashIndexVersion([rAfter[1], rAfter[0]]);
+    assert.equal(verA.length, 64);
+    assert.equal(verA, verB);
+    const diffRows = core.hashIndexDiff(rBefore, [g1], rAfter, [g1, g2]);
+    assert.ok(diffRows.some(r => r.id === g1 && r.action === 'modified' && r.fieldMask === 2));
+    assert.ok(diffRows.some(r => r.id === g2 && r.action === 'added'));
+
+    // 3. exportSubsetPlan: promoted root + Instance dep + BFS vs authored order + author closure + retired tombstones
+    const sub = core.exportSubsetPlan({
+      nodes: [
+        { id: g1, parent: 0xffffffff, instanceSource: 0xffffffff, targetRef: 0xffffffff, clonerTarget: 0xffffffff, flags: 2 },
+        { id: gMat, parent: 0xffffffff, instanceSource: 0xffffffff, targetRef: 0xffffffff, clonerTarget: 0xffffffff, flags: 2 },
+        { id: g2, parent: 1, instanceSource: 0, targetRef: 0xffffffff, clonerTarget: 0xffffffff, flags: 0 }
+      ],
+      requestedSlots: [2],
+      rootAuthor: { records: [{ id: 'r1', refs: [{ owner: 'scene', id: 'ret1' }] }], retired: ['ret1'] },
+      objectAuthors: [{ slot: 2, envelope: { records: [{ id: 'c1', refs: [{ owner: 'scene', id: 'r1' }] }] } }]
+    });
+    assert.equal(sub.status, 0);
+    assert.deepEqual(sub.keptSlots, [0, 2]);
+    assert.deepEqual(sub.visitOrder, [2, 0]);
+    assert.deepEqual(sub.promotedRoots, [2]);
+    assert.deepEqual(sub.inheritMatFor, [2]);
+    assert.deepEqual(sub.keptRootAuthorRecordIds, ['r1']);
+    assert.deepEqual(sub.keptRootRetiredIds, ['ret1']);
+
+    // 4. shareEncode & shareDecode (modes 0/1/2 + strict validation)
+    const sampleHash = Uint8Array.of(0x03, 0x00, 0x63, 0x05, 0x01, 0x02, 0x03, 0x04);
+    const enc = core.shareEncode(sampleHash, 'https://mozg4d.github.io/frame/');
+    assert.equal(enc.status, 0);
+    assert.ok(enc.url.startsWith('https://mozg4d.github.io/frame/#scene=v1.'));
+    const dec0 = core.shareDecode(enc.url, 0);
+    assert.equal(dec0.status, 0);
+    assert.deepEqual([...dec0.bytes], [...sampleHash]);
+    const v1Tok = enc.url.split('#scene=')[1];
+    const dec2 = core.shareDecode(v1Tok, 2);
+    assert.equal(dec2.status, 0);
+    assert.deepEqual([...dec2.bytes], [...sampleHash]);
+    assert.equal(core.shareDecode(v1Tok + '=', 2).status, 8);
+    assert.equal(core.shareDecode(enc.url + '&scene=' + v1Tok, 0).status, 8);
+
+    // 5. filePolicy (all 8 ops)
+    assert.equal(core.filePolicy('normalizePath', { rel: 'a\\./b/../c.hash', allowUp: false }).normalized, 'a/c.hash');
+    assert.equal(core.filePolicy('normalizePath', { rel: '../escape.hash', allowUp: false }).status, 2);
+    assert.equal(core.filePolicy('normalizePath', { rel: 'sub/CON.hash', allowUp: true }).status, 3);
+    assert.equal(core.filePolicy('isModelExt', { filename: 'part.3MF?q=1' }).status, 0);
+    assert.equal(core.filePolicy('isModelExt', { filename: 'bad.exe' }).status, 5);
+    const d1 = core.filePolicy('dependencyDigest', { pairs: [['b.hash', '2'], ['a.hash', '1']] }).digest;
+    const d2 = core.filePolicy('dependencyDigest', { pairs: [['a.hash', '1'], ['b.hash', '2']] }).digest;
+    assert.ok(d1 === d2 && d1.startsWith('dependencies:'));
+    assert.equal(core.filePolicy('checkCycles', { nodeCount: 3, edges: [[0, 1], [1, 2], [2, 0]] }).status, 6);
+    assert.equal(core.filePolicy('checkCycles', { nodeCount: 0x10000000, edges: [] }).status, 0);
+    assert.equal(core.filePolicy('checkCycles', { nodeCount: 0x10000000, edges: [[0, 1]] }).status, 1);
+    assert.equal(core.filePolicy('validateExport', { format: 'glb', hasIds: true, allowNonHashPartExport: false }).status, 1);
+    assert.equal(core.filePolicy('validateExport', { format: 'hash', strictMaterials: true, materialWarningCount: 1 }).status, 11);
+    const rd = core.filePolicy('validateExportRead', { totalBytes: 100, offset: 90, length: 50 });
+    assert.equal(rd.status, 0);
+    assert.equal(rd.end, 100);
+    assert.equal(core.filePolicy('validateExportRead', { totalBytes: 100, offset: 101, length: 1 }).status, 1);
+    assert.equal(core.filePolicy('validateFileRequest', { action: 'saveAs' }).status, 0);
+    assert.equal(core.filePolicy('validateFileRequest', { action: 'bogus' }).status, 1);
+    const sy = core.filePolicy('evaluateSync', { bound: true, localDirty: true, externalDirty: true, isReload: false });
+    assert.equal(sy.status, 9);
+    assert.equal(sy.isConflict, true);
+
+    // 6. playerAssets: valid v1 & invalid version
+    const fvOk = H.values.encode({ resources: ['tex/a.png', 'tex/a.png'], plugins: ['demo-plug'], stock: ['car'] });
+    const pa = core.playerAssets([{ name: 'p1', version: 1, fvBytes: fvOk }]);
+    assert.equal(pa.status, 0);
+    assert.deepEqual(pa.resources, ['tex/a.png']);
+    assert.deepEqual(pa.plugins, ['demo-plug']);
+    assert.equal(pa.needCar, true);
+    assert.equal(pa.needHuman, false);
+    assert.equal(core.playerAssets([{ name: 'p1', version: 2, fvBytes: fvOk }]).status, 12);
+
+    // 7. Malformed / null / bad-opcode fuzz guards on all 6 U7a exports
+    assert.equal(ex.frame_wasm_hash_validate_plan_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_hash_index_diff_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_hash_index_diff_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_export_subset_plan_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_share_link_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_share_link_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_file_policy_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_file_policy_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_player_assets_v1(0, 0), 0);
+    // Fuzz ESP1 crafted objAuthorCount = 0x10000000 (must fail closed without OOM)
+    const pEsp = ex.frame_wasm_alloc(24);
+    try {
+      const u8E = new Uint8Array(api.memory.buffer, pEsp, 24);
+      u8E.fill(0); u8E.set([0x45, 0x53, 0x50, 0x31]);
+      new DataView(api.memory.buffer, pEsp, 24).setUint32(20, 0x10000000, true);
+      assert.equal(ex.frame_wasm_export_subset_plan_v1(pEsp, 24), 0);
+    } finally { ex.frame_wasm_free(pEsp); }
+    return { u7Exports: u7Exports.length, diffCount: diffRows.length, shareUrlLen: enc.url.length };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

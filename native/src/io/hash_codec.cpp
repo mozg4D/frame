@@ -11,6 +11,7 @@
 #include "geometry/spline_edit.hpp"
 #include "geometry/uv_tools.hpp"
 #include "io/gzip_codec.hpp"
+#include "io/hash_plan.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -889,29 +890,113 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
         outDoc.objects.push_back(std::move(obj));
     }
 
-    // Reject self-parent and multi-node parent cycles before returning a decoded document.
+    // Run unified portable HASH document validation (hierarchy cycles, affine invertibility,
+    // flags/light/owner constraints, and XOR plugin-record address overlap across all native spaces).
     {
-        std::vector<u8> state(outDoc.objects.size(), 0u); // 0=unvisited, 1=visiting, 2=done
-        std::vector<size_t> chain;
-        for (size_t i = 0; i < outDoc.objects.size(); ++i) {
-            if (state[i] != 0u) continue;
-            chain.clear();
-            size_t cur = i;
-            while (cur < outDoc.objects.size()) {
-                if (state[cur] == 1u) {
-                    if (outError) *outError = "Parent cycle detected in HASH hierarchy";
-                    return false;
-                }
-                if (state[cur] == 2u) break;
-                state[cur] = 1u;
-                chain.push_back(cur);
-                const Guid128 p = outDoc.objects[cur].parent;
-                if (!p.isValid()) break;
-                const auto pit = objIdxById.find(p);
-                if (pit == objIdxById.end()) break;
-                cur = pit->second;
+        plan::GlobalMeta gm{};
+        gm.hasSchemaVersion  = true;
+        gm.schemaVersion     = outDoc.schemaVersion;
+        gm.maxLightIntensity = std::numeric_limits<f64>::infinity();
+
+        std::vector<plan::ObjectMetaRow> metaRows;
+        std::vector<plan::PluginRecordDecl> pluginDecls;
+        std::vector<Guid128> allTagIds;
+        metaRows.reserve(outDoc.objects.size());
+
+        for (const auto& obj : outDoc.objects) {
+            plan::ObjectMetaRow row{};
+            row.id      = obj.id;
+            row.parent  = obj.parent;
+            row.rawType = obj.type;
+            row.flags   = obj.flags;
+            row.bits    = plan::kObjHasType | plan::kObjHasFlags;
+            if (index.contains(address(obj.id, K::parent))) row.bits |= plan::kObjHasParent;
+            if (obj.hasMatrix) { row.bits |= plan::kObjHasMatrix; row.matrixMm = obj.matrix; }
+            if (obj.hasPivot)  { row.bits |= plan::kObjHasPivot;  row.pivotMm  = obj.pivot; }
+            if (obj.projection.size() == 12u) {
+                row.bits |= plan::kObjHasProjection;
+                row.projectionMm = unpackFrameMatrix12(obj.projection);
+            } else if (!obj.projection.empty()) {
+                row.badLengths |= plan::kObjProjLenBad;
             }
-            for (size_t node : chain) state[node] = 2u;
+            if (obj.light.size() == 3u) {
+                row.bits |= plan::kObjHasLight;
+                row.lightCount = 3u;
+                row.light[0] = obj.light[0];
+                row.light[1] = obj.light[1];
+                row.light[2] = obj.light[2];
+            }
+            const bool hasPosRec = index.contains(address(obj.id, K::positions));
+            const bool hasIdxRec = index.contains(address(obj.id, K::indices));
+            if (hasPosRec) row.bits |= plan::kObjHasPositions;
+            if (hasIdxRec) row.bits |= plan::kObjHasIndices;
+            if (obj.spline.has_value()) row.bits |= plan::kObjHasSpline;
+            // Preserve Desktop compatibility for legacy empty mesh nodes saved without K::positions/K::indices
+            if (obj.type == 1u && !hasPosRec && !hasIdxRec && !obj.spline.has_value() && obj.projection.empty()) {
+                row.bits |= plan::kObjDroppedSpline;
+            }
+            if (obj.name.find('\0') != std::string::npos) row.bits |= plan::kObjHasNameNul;
+            const auto isTruthyField = [](const FrameValue* v) -> bool {
+                if (!v) return false;
+                if (v->kind == FrameValue::Kind::Null || v->kind == FrameValue::Kind::Undefined) return false;
+                if (v->kind == FrameValue::Kind::Bool) return v->boolVal;
+                return true;
+            };
+            if (obj.parameters.has_value() && obj.parameters->kind == FrameValue::Kind::Object) {
+                if (isTruthyField(obj.parameters->findKey("library"))) row.bits |= plan::kObjHasLibrary;
+                if (isTruthyField(obj.parameters->findKey("plugin")))  row.bits |= plan::kObjHasPlugin;
+                if (isTruthyField(obj.parameters->findKey("emptyMesh"))) row.bits |= plan::kObjHasEmptyMesh;
+                if (const auto* ca = obj.parameters->findKey("creaseAngle");
+                    ca && ca->kind != FrameValue::Kind::Undefined) {
+                    row.bits |= plan::kObjHasCreaseAngle;
+                }
+                if (const auto* prs = obj.parameters->findKey("pluginRecords")) {
+                    if (prs->kind != FrameValue::Kind::Array) {
+                        row.pluginRecStart = static_cast<u32>(pluginDecls.size());
+                        pluginDecls.push_back(plan::PluginRecordDecl{{}, 255u, false});
+                        row.pluginRecCount = 1u;
+                    } else if (!prs->arrayVal.empty()) {
+                        row.pluginRecStart = static_cast<u32>(pluginDecls.size());
+                        for (const auto& pr : prs->arrayVal) {
+                            plan::PluginRecordDecl d{};
+                            if (pr.kind == FrameValue::Kind::Object) {
+                                if (const auto* kv = pr.findKey("key"); kv && kv->kind == FrameValue::Kind::String) {
+                                    if (auto g = Guid128::fromHex(kv->strVal)) d.key = *g;
+                                }
+                                if (const auto* tv = pr.findKey("type"); tv && tv->kind == FrameValue::Kind::Int) {
+                                    d.type = (tv->intVal >= 0 && tv->intVal <= 255) ? static_cast<u8>(tv->intVal) : 255u;
+                                } else if (tv && tv->kind == FrameValue::Kind::Double) {
+                                    d.type = (std::isfinite(tv->dblVal) && std::floor(tv->dblVal) == tv->dblVal &&
+                                              tv->dblVal >= 0.0 && tv->dblVal <= 255.0) ? static_cast<u8>(tv->dblVal) : 255u;
+                                } else {
+                                    d.type = 255u;
+                                }
+                            } else {
+                                d.type = 255u;
+                            }
+                            pluginDecls.push_back(d);
+                        }
+                        row.pluginRecCount = static_cast<u32>(pluginDecls.size()) - row.pluginRecStart;
+                    }
+                }
+            }
+            const Guid128 tagsRecId = address(obj.id, K::tags);
+            if (index.contains(tagsRecId)) {
+                std::vector<Guid128> rawTagIds;
+                if (readIds(tagsRecId, rawTagIds)) {
+                    allTagIds.insert(allTagIds.end(), rawTagIds.begin(), rawTagIds.end());
+                }
+            }
+            for (const auto& mt : obj.materialTags) allTagIds.push_back(mt.tagUid);
+            if (obj.uvTagUid.isValid()) allTagIds.push_back(obj.uvTagUid);
+            metaRows.push_back(row);
+        }
+
+        plan::ValidationResult vres{};
+        std::string verr;
+        if (plan::validateHashDocumentPlan(gm, metaRows, pluginDecls, matIds, assetIds, allTagIds, vres, &verr) != plan::Status::Ok) {
+            if (outError) *outError = verr.empty() ? "Invalid HASH document" : verr;
+            return false;
         }
     }
 
@@ -5916,15 +6001,7 @@ bool encodeSceneToShareUrl(const SceneStore& scene,
                            std::string_view baseUrl) {
     std::vector<u8> rawHash;
     if (!exportSceneToHash(scene, meshes, rawHash, 1000.0, true, perspectiveCamera)) return false;
-    std::vector<u8> packed;
-    if (!io::gzipCompress(rawHash, packed)) return false;
-    if (packed.size() > 16u * 1024u * 1024u) return false; // 16 MiB web share-link limit (index.html:22996)
-    outUrl.clear();
-    outUrl.reserve(baseUrl.size() + 12u + (packed.size() * 4u) / 3u + 4u);
-    outUrl.append(baseUrl);
-    outUrl.append("#scene=v1.");
-    outUrl.append(encodeBase64Url(packed));
-    return true;
+    return plan::encodeShareUrl(rawHash, baseUrl, outUrl) == plan::Status::Ok;
 }
 
 bool importShareUrlToScene(std::string_view urlOrHash,
@@ -5934,23 +6011,8 @@ bool importShareUrlToScene(std::string_view urlOrHash,
                            HashImportResult& outResult,
                            f64 mmToSceneScale,
                            ViewportCamera* outCamera) {
-    ShareInput parsed{};
-    if (!parseShareInput(urlOrHash, parsed)) return false;
-    constexpr size_t packedLimit = 16u * 1024u * 1024u;
-    // Check before allocating the decoded buffer. Padding-free base64url needs
-    // ceil(n * 4 / 3) characters, with no arbitrary larger text allowance.
-    if (parsed.payload.size() > ((packedLimit + 2u) / 3u) * 4u) return false;
-    std::vector<u8> bytes;
-    if (!decodeShareBase64(parsed.payload, parsed.versioned, bytes) || bytes.size() > packedLimit) return false;
     std::vector<u8> hashPayload;
-    const bool gzip = bytes.size() >= 2u && bytes[0] == 0x1Fu && bytes[1] == 0x8Bu;
-    if (parsed.versioned && !gzip) return false;
-    if (gzip) {
-        if (bytes.size() < 18u || (bytes[3] & 0xE0u) != 0u) return false;
-        if (!io::gzipDecompress(bytes, hashPayload, 512ull * 1024ull * 1024ull)) return false;
-    } else {
-        hashPayload = std::move(bytes);
-    }
+    if (plan::decodeShareUrl(urlOrHash, 0u, hashPayload) != plan::Status::Ok) return false;
     HashDocument doc{};
     if (!decodeHashBytes(hashPayload, doc)) return false;
     return importHashToScene(doc, scene, outMeshes, jobs, outResult, mmToSceneScale, outCamera);

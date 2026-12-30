@@ -1,4 +1,5 @@
 #include "io/player_overlay.hpp"
+#include "io/file_policy.hpp"
 
 #include "core/job_system.hpp"
 #include "core/utf8_path.hpp"
@@ -1161,57 +1162,13 @@ bool analyzeSceneAssetUsage(const SceneStore& scene,
     };
 
     std::unordered_set<std::string> usedPlugSet;
-    std::unordered_set<std::string> declPlugSet;
-    std::unordered_set<std::string> declResSet;
-
-    auto collectDeclarations = [&](Guid128 owner) -> bool {
-        const auto* env = scene.authorData().find(owner);
-        if (!env) return true;
-        for (const auto& [id, record] : env->records) {
-            if (record.kind != "opaque" || record.format != "frame.player-assets") continue;
-            hash::FrameValue val{};
-            if (record.payloadVersion != 1.0 || record.rawDataValue.empty() ||
-                !hash::decodeFrameValue(record.rawDataValue, val) || val.kind != hash::FrameValue::Kind::Object) {
-                return fail("Invalid Player assets declaration: " + id);
-            }
-            for (const auto& [key, list] : val.objectVal) {
-                if ((key != "resources" && key != "plugins" && key != "stock") ||
-                    list.kind != hash::FrameValue::Kind::Array) {
-                    return fail("Invalid Player assets declaration: " + id);
-                }
-                for (const auto& item : list.arrayVal) {
-                    if (item.kind != hash::FrameValue::Kind::String || item.strVal.empty()) {
-                        return fail("Invalid Player asset name");
-                    }
-                    if (key == "resources") {
-                        if (item.strVal.starts_with("__frame_files__/")) {
-                            return fail("Reserved Player resource path");
-                        }
-                        if (declResSet.insert(item.strVal).second) {
-                            outUsage.declaredResources.push_back(item.strVal);
-                        }
-                    } else if (key == "plugins") {
-                        if (declPlugSet.insert(item.strVal).second) {
-                            outUsage.declaredPlugins.push_back(item.strVal);
-                        }
-                    } else if (item.strVal == "car") {
-                        outUsage.needCar = true;
-                    } else if (item.strVal == "human") {
-                        outUsage.needHuman = true;
-                    } else {
-                        return fail("Unknown Player stock asset: " + item.strVal);
-                    }
-                }
-            }
-        }
-        return true;
-    };
-
-    if (!collectDeclarations({})) return false;
+    std::vector<const frame::AuthorEnvelope*> envelopes;
+    envelopes.reserve(scene.count() + 1u);
+    if (const auto* rootEnv = scene.authorData().find({})) envelopes.push_back(rootEnv);
 
     for (u32 i = 0; i < scene.count(); ++i) {
         const EntityId id = scene.entityIds()[i];
-        if (!collectDeclarations(scene.guids()[i])) return false;
+        if (const auto* env = scene.authorData().find(scene.guids()[i])) envelopes.push_back(env);
 
         if (const auto* stock = scene.stockAssetParams(id)) {
             if (stock->kind == "car") outUsage.needCar = true;
@@ -1239,11 +1196,22 @@ bool analyzeSceneAssetUsage(const SceneStore& scene,
         }
     }
 
+    policy::PlayerAssetsSpec spec{};
+    std::string declErr;
+    if (policy::parsePlayerAssetsEnvelopes(envelopes, spec, &declErr) != policy::FileError::Ok) {
+        return fail(declErr);
+    }
+    outUsage.declaredResources = std::move(spec.resources);
+    outUsage.declaredPlugins   = std::move(spec.plugins);
+    if (spec.needCar)   outUsage.needCar   = true;
+    if (spec.needHuman) outUsage.needHuman = true;
+
     std::sort(outUsage.usedPlugins.begin(), outUsage.usedPlugins.end());
     std::sort(outUsage.declaredPlugins.begin(), outUsage.declaredPlugins.end());
     std::sort(outUsage.declaredResources.begin(), outUsage.declaredResources.end());
 
-    outUsage.usesAtomic = usedPlugSet.contains("atomic") || declPlugSet.contains("atomic");
+    const bool declAtomic = std::binary_search(outUsage.declaredPlugins.begin(), outUsage.declaredPlugins.end(), std::string("atomic"));
+    outUsage.usesAtomic = usedPlugSet.contains("atomic") || declAtomic;
     return true;
 }
 

@@ -1237,11 +1237,23 @@ int main(int argc, char** argv) {
         }
         return update;
     };
+    std::function<editor::CommandResult()> hostNewSceneCb;
+    std::function<editor::CommandResult(const std::filesystem::path&, bool, std::span<const u8>, const std::string&)> hostLoadSceneCb;
+    std::function<editor::CommandResult(std::string_view)> hostOpenShareCb;
     hostViewport.refreshLinkedParts = refreshLinkedParts;
     hostViewport.onSaved = [&](const std::filesystem::path& path) {
         recordRootFileStamp(path);
         recordRecentFile(path);
         updateWindowTitle();
+    };
+    hostViewport.onNewScene = [&]() -> editor::CommandResult {
+        return hostNewSceneCb ? hostNewSceneCb() : editor::CommandResult{false, "Host not ready"};
+    };
+    hostViewport.onLoadSceneFile = [&](const std::filesystem::path& path, bool merge, std::span<const u8> memBytes, const std::string& displayName) -> editor::CommandResult {
+        return hostLoadSceneCb ? hostLoadSceneCb(path, merge, memBytes, displayName) : editor::CommandResult{false, "Host not ready"};
+    };
+    hostViewport.onOpenShareUrl = [&](std::string_view shareUrl) -> editor::CommandResult {
+        return hostOpenShareCb ? hostOpenShareCb(shareUrl) : editor::CommandResult{false, "Host not ready"};
     };
     editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
 
@@ -4066,52 +4078,36 @@ int main(int argc, char** argv) {
         return isRnd ? render::ShadingMode::RenderIsoparms : (isOff ? render::ShadingMode::IsoparmsOnly : render::ShadingMode::SolidIsoparms);
     };
 
-    // Live GUI/DX12 host overrides for canonical web window.frameAI tools (exact Web canonical schemas!)
-    cmdBus.registerCommand({"scene.new", "Clear scene to an empty document", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { clearToNewScene(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"scene.open", "Open scene file, URL, or base64 payload",
-        {{"path", editor::ArgType::String, false}, {"url", editor::ArgType::String, false},
-         {"base64", editor::ArgType::String, false}, {"name", editor::ArgType::String, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            std::string p;
-            if (const auto* pa = editor::CommandBus::getArg<std::string>(args, "path"); pa && !pa->empty()) p = *pa;
-            else if (const auto* ua = editor::CommandBus::getArg<std::string>(args, "url"); ua && !ua->empty()) p = *ua;
-            else if (const auto* b64 = editor::CommandBus::getArg<std::string>(args, "base64"); b64 && !b64->empty()) {
-                std::vector<u8> bytes;
-                if (!hash::decodeBase64Url(*b64, bytes) || bytes.empty()) return {false, "Invalid base64 payload"};
-                const auto* nm = editor::CommandBus::getArg<std::string>(args, "name");
-                const std::string fileName = (nm && !nm->empty()) ? *nm : "scene.hash";
-                const auto label = pathFromUtf8(fileName).filename();
-                if (!loadSceneFile(label, false, true, nullptr, bytes)) return {false, statusBanner};
-                return {true, lowerExtension(label) == ".hash" || label.extension().empty() ? statusBanner : "Opened " + fileName};
-            }
-            if (p.empty()) return {false, "Provide path, url, or base64"};
-            if (p.find("#scene=") != std::string::npos || p.find("#hash=") != std::string::npos) {
-                hash::HashImportResult imp{};
-                std::vector<CanonicalMesh> hashMeshes;
-                if (!hash::importShareUrlToScene(p, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam)) {
-                    return {false, "Invalid share URL"};
-                }
-                clearDocumentTextures();
-                installSceneMeshes(hashMeshes);
-                scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
-                syncGpuMeshes();
-                bindOpenedDocument({});
-                restoreSavedViews();
-                if (!imp.importedCamera) frameAllPanes(scene, panes);
-                return {true, "Loaded share URL (" + std::to_string(imp.importedEntities) + " entities)"};
-            }
-            return {loadSceneFile(pathFromUtf8(p), false), statusBanner};
-        });
-    cmdBus.registerCommand({"scene.merge", "Merge external file or URL into current scene (1 Undo)",
-        {{"url", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto& u = *editor::CommandBus::getArg<std::string>(args, "url");
-            if (u.empty()) return {false, "url must not be empty"};
-            const char* code = nullptr;
-            const bool merged = loadSceneFile(pathFromUtf8(u), true, true, &code);
-            return {merged, statusBanner, EntityId::invalid(), code};
-        });
+    // Attach live GUI/DX12 scene I/O hooks into the single core scene.new / scene.open / scene.merge handlers
+    hostNewSceneCb = [&]() -> editor::CommandResult {
+        clearToNewScene();
+        return {true, statusBanner};
+    };
+    hostLoadSceneCb = [&](const std::filesystem::path& path, bool merge, std::span<const u8> memBytes, const std::string& displayName) -> editor::CommandResult {
+        const char* code = nullptr;
+        const bool ok = loadSceneFile(path, merge, true, &code,
+                                      memBytes.empty() ? std::nullopt : std::optional<std::span<const u8>>(memBytes));
+        if (!ok) return {false, statusBanner, EntityId::invalid(), code};
+        if (!merge && !memBytes.empty()) {
+            return {true, lowerExtension(path) == ".hash" || path.extension().empty() ? statusBanner : "Opened " + displayName};
+        }
+        return {true, statusBanner, EntityId::invalid(), code};
+    };
+    hostOpenShareCb = [&](std::string_view shareUrl) -> editor::CommandResult {
+        hash::HashImportResult imp{};
+        std::vector<CanonicalMesh> hashMeshes;
+        if (!hash::importShareUrlToScene(shareUrl, scene, hashMeshes, jobs, imp, 0.001, &panes[0].cam)) {
+            return {false, "Invalid share URL"};
+        }
+        clearDocumentTextures();
+        installSceneMeshes(hashMeshes);
+        scene.publishCad(assets.canonical, &jobs, quadPatchGpuFn);
+        syncGpuMeshes();
+        bindOpenedDocument({});
+        restoreSavedViews();
+        if (!imp.importedCamera) frameAllPanes(scene, panes);
+        return {true, "Loaded share URL (" + std::to_string(imp.importedEntities) + " entities)"};
+    };
     // Keep the last submitted UI for each swap chain. These fully initialized
     // quads also describe custom controls, clipped text and viewport overlays.
     struct WindowPaint {

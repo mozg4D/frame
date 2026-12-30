@@ -360,8 +360,9 @@ const missingImage = readHarness('missing.png');
 await assert.rejects(missingImage.capture, /Linked resources are missing: missing\.png/);
 check('A missing optional glTF image accepted by the loader is recorded and blocks HTML export', missingImage.e.root === 'native-root' && missingImage.e.missing.join(',') === 'missing.png' && missingImage.captures.size === 0);
 
+globalThis.frameWasm = await loadActualBrowserFrameWasmCore();
 const assetsSource = extract('function framePlayerAssets(root,owners){', 'async function frameSaveHTML(');
-const playerAssets = Function(assetsSource + '\nreturn framePlayerAssets;')();
+const playerAssets = Function('FrameValue', assetsSource + '\nreturn framePlayerAssets;')(H.values);
 const declaration = data => ({kind: 'opaque', name: 'Game assets', payload: {format: 'frame.player-assets', version: 1, data}});
 const declared = playerAssets({records: [declaration({resources: ['game/one.bin'], plugins: ['atomic'], stock: ['human']})]}, [
   {authorData: {records: [declaration({resources: ['game/one.bin', 'game/two.bin'], plugins: ['atomic'], stock: ['car']})]}},

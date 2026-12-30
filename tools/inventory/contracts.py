@@ -591,8 +591,9 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'globalThis.frameWasm.authorTransform(2,', 'ex.frame_wasm_author_transform_v1(') +
             (locate(sources, 'scene/scene_store.cpp', 'closure.include(') +
              locate(sources, WEB, 'FrameAuthorData.closure(FrameAuthorData.root(), clip.objects)') if name == 'edit.copy' else
-             locate(sources, 'editor/frame_ai_tools.cpp', 'closure.include(') +
-             locate(sources, WEB, 'FrameAuthorData.closureQuery(FrameAuthorData.root())') if name == 'scene.export' else
+             locate(sources, 'io/hash_plan.cpp', 'closure.include(*objectAuthors[cur])') +
+             locate(sources, 'editor/frame_ai_tools.cpp', 'hash::plan::planExportSubset(') +
+             locate(sources, WEB, 'globalThis.frameWasm.exportSubsetPlan({') if name == 'scene.export' else
              locate(sources, 'scene/scene_store.cpp', 'AuthorTransfer::reachable(', 'closure.include(') +
              locate(sources, 'scene/scene_hierarchy.cpp', 'AuthorTransfer::reachable(*this, snaps)') +
              locate(sources, WEB, 'FrameAuthorData.closure(FrameAuthorData.root(),copied)')),
@@ -741,6 +742,59 @@ def public_rows(scan, sources, registry):
                    'writeTyped(writer,', 'const tag=array?vectorTag('),
             'Use one wire grammar for tags, widths, integer packets, vector selection and remaining record space.',
             'U3', 'shared')
+    for name in ('scene.open', 'scene.merge'):
+        add(name, 'portable HASH document validation and hierarchy plan',
+            locate(sources, 'io/hash_plan.cpp', 'Status validateHashDocumentPlan(') +
+            locate(sources, 'io/hash_codec.cpp', 'plan::validateHashDocumentPlan(gm, metaRows,') +
+            locate(sources, 'native/wasm/wasm_io_plan_api.cpp', 'frame_wasm_hash_validate_plan_v1(', 'validateHashDocumentPlan(') +
+            locate(sources, WEB, 'globalThis.frameWasm.hashValidatePlan({', 'ex.frame_wasm_hash_validate_plan_v1,'),
+            'Validate schema v1, owner uniqueness, balanced affine transforms, iterative hierarchy cycles and XOR plugin address collisions across both hosts.',
+            'U7', 'shared')
+    for name in ('scene.file.sync', 'scene.file.reload', 'scene.file.changes', 'scene.save'):
+        add(name, 'portable HASH file index version and diff',
+            locate(sources, 'io/hash_plan.cpp', 'std::string computeIndexVersion(', 'void diffFileIndexes(') +
+            locate(sources, 'native/wasm/wasm_io_plan_api.cpp', 'frame_wasm_hash_index_diff_v1(', 'computeIndexVersion(', 'diffFileIndexes(') +
+            locate(sources, WEB, 'globalThis.frameWasm.hashIndexVersion(records)', 'globalThis.frameWasm.hashIndexDiff(',
+                   'ex.frame_wasm_hash_index_diff_v1('),
+            'Compute deterministic 2048-line SHA-256 HASH index versions and 13-field owner/global change diffs from one C++23 implementation.',
+            'U7', 'shared')
+    for name in ('scene.export', 'scene.saveAs'):
+        add(name, 'portable HASH export subset closure',
+            locate(sources, 'io/hash_plan.cpp', 'Status planExportSubset(') +
+            locate(sources, 'editor/frame_ai_tools.cpp', 'hash::plan::planExportSubset(rows, extraRefs,') +
+            locate(sources, 'native/wasm/wasm_io_plan_api.cpp', 'frame_wasm_export_subset_plan_v1(', 'planExportSubset(') +
+            locate(sources, WEB, 'globalThis.frameWasm.exportSubsetPlan({', 'ex.frame_wasm_export_subset_plan_v1,'),
+            'Resolve iterative transitive export dependencies (Instance, Target, Cloner, extraRefs, AuthorClosure, retired tombstones), promoted roots and inherited materials.',
+            'U7', 'shared')
+    for name in ('scene.share', 'scene.open'):
+        add(name, 'portable share URL v1 and legacy #hash codec',
+            locate(sources, 'io/hash_plan.cpp', 'Status encodeShareUrl(', 'Status decodeShareUrl(') +
+            locate(sources, 'io/hash_codec.cpp', 'plan::encodeShareUrl(rawHash, baseUrl, outUrl)', 'plan::decodeShareUrl(urlOrHash, 0u, hashPayload)') +
+            locate(sources, 'native/wasm/wasm_io_plan_api.cpp', 'frame_wasm_share_link_v1(', 'encodeShareUrl(', 'decodeShareUrl(') +
+            locate(sources, WEB, 'globalThis.frameWasm.shareEncode(raw,', 'globalThis.frameWasm.shareDecode(value,',
+                   'ex.frame_wasm_share_link_v1('),
+            'Encode and decode canonical RFC1952 gzip + base64url #scene=v1. and legacy #hash= links with duplicate-fragment and 16 MiB / 512 MiB payload bounds.',
+            'U7', 'shared')
+    for name in ('scene.export', 'scene.export.read', 'scene.saveAs', 'instance.files', 'scene.file.sync', 'scene.file.reload', 'scene.file.request'):
+        add(name, 'portable file containment, export and sync policy',
+            locate(sources, 'io/file_policy.cpp', 'FileError normalizeContainedRelativePath(', 'std::string computeDependencyDigest(',
+                   'FileError validateExportRequest(', 'FileError validateExportReadRange(', 'FileError validateFileRequest(',
+                   'SyncDecision evaluateProjectSync(') +
+            locate(sources, 'io/file_instance.cpp', 'policy::computeDependencyDigest(pairs)', 'policy::normalizeContainedRelativePath(relUtf8,') +
+            locate(sources, 'editor/frame_ai_tools.cpp', 'io::policy::validateExportRequest(', 'io::policy::validateExportReadRange(',
+                   'io::policy::validateFileRequest(', 'io::policy::evaluateProjectSync(') +
+            locate(sources, 'native/wasm/wasm_io_plan_api.cpp', 'frame_wasm_file_policy_v1(') +
+            locate(sources, WEB, "globalThis.frameWasm.filePolicy('normalizePath',", "globalThis.frameWasm.filePolicy('validateExport',",
+                   "globalThis.frameWasm.filePolicy('validateExportRead',", 'ex.frame_wasm_file_policy_v1('),
+            'Share path containment and DOS reserved-name rejection, dependency digests, export/chunk range checks and project sync conflict rules.',
+            'U7', 'shared')
+    add('scene.export', 'portable Player assets declaration parser',
+        locate(sources, 'io/file_policy.cpp', 'FileError parsePlayerAssetsRecords(', 'FileError parsePlayerAssetsEnvelopes(') +
+        locate(sources, 'io/player_overlay.cpp', 'policy::parsePlayerAssetsEnvelopes(envelopes, spec,') +
+        locate(sources, 'native/wasm/wasm_io_plan_api.cpp', 'frame_wasm_player_assets_v1(', 'parsePlayerAssetsRecords(') +
+        locate(sources, WEB, 'globalThis.frameWasm.playerAssets(recs)', 'ex.frame_wasm_player_assets_v1,'),
+        'Validate and deduplicate frame.player-assets v1 resource, plugin and stock declarations identically across HTML Player and EXE Player export.',
+        'U7', 'shared')
     for name in ('edit.history', 'api.batch'):
         add(name, 'portable transaction journal',
             locate(sources, 'editor/history_journal.hpp', 'class HistoryJournal {', 'bool begin(', 'uint64_t append(',

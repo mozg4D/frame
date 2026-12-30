@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-yjscbF86BrdZcG9BWKYjHcdktNKm8Gc9ezgigOzisIQ=">
-<meta name="frame-version" content="2026 30 dec 07:30">
+<meta name="frame-wasm" content="sha256-Z6vksgFRE5y8exhYMppAdUKgqQWV6wAGlNLxXGnZk3c=">
+<meta name="frame-version" content="2026 30 dec 08:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -22419,13 +22419,7 @@ function createFrameFileIndex() {
     return type + ':' + size + ':' + hex(new Uint8Array(await crypto.subtle.digest('SHA-256', joined)));
   }
   async function finish() {
-    const parts = [...records].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    const groups = [];
-    for (let i = 0; i < parts.length; i += 2048) {
-      const bytes = frameUTF8.encode(parts.slice(i,i+2048).map(([id,value]) => id+'='+value).join('\n'));
-      groups.push(hex(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))));
-    }
-    const version = hex(new Uint8Array(await crypto.subtle.digest('SHA-256',frameUTF8.encode(groups.join('')))));
+    const version = globalThis.frameWasm.hashIndexVersion(records);
     return {records, owners, names, positions, version};
   }
   return {
@@ -22467,25 +22461,25 @@ function createFrameFileIndex() {
   };
 }
 function frameCompareFileIndexes(before, after) {
-  const changed = new Set();
-  for (const [id, signature] of after.records) if (before.records.get(id) !== signature) changed.add(id);
-  for (const id of before.records.keys()) if (!after.records.has(id)) changed.add(id);
-  const oldOwners = new Set(before.owners), newOwners = new Set(after.owners), result = [];
-  const fields = ['type','name','parent','flags','matrix','pivot','parameters','spline','tags','positions','indices','projection','light'];
-  for (const owner of new Set([...before.owners,...after.owners])) {
-    const changes = fields.filter(field => changed.delete(FrameHash.address(owner,field)));
-    const action = !newOwners.has(owner) ? 'removed' : !oldOwners.has(owner) ? 'added' : 'modified';
-    if (!changes.length && action === 'modified') continue;
-    const row = {id:owner,name:after.names.get(owner) ?? before.names.get(owner) ?? '',action,fields:changes};
-    if (action==='modified' && changes.includes('name')) row.previousName=before.names.get(owner)??'';
+  const diff = globalThis.frameWasm.hashIndexDiff(before.records, before.owners, after.records, after.owners);
+  const fNames = ['type','name','parent','flags','matrix','pivot','parameters','spline','tags','positions','indices','projection','light'];
+  const kNames = ['spline','version','all','type','name','parent','flags','positions','indices','camera','matrix','pivot','units','zero','materials','assets','tags','parameters','maps','path','image','material','faces','projection','uv','light'];
+  const result = [];
+  for (const d of diff) {
+    if (d.action === 'record') {
+      result.push({id: d.id, action: 'record', field: kNames[d.globalFieldIdx] || 'asset or property'});
+      continue;
+    }
+    const changes = [];
+    for (let i = 0; i < fNames.length; i++) if (d.fieldMask & (1 << i)) changes.push(fNames[i]);
+    const row = {id: d.id, name: after.names.get(d.id) ?? before.names.get(d.id) ?? '', action: d.action, fields: changes};
+    if (d.action === 'modified' && changes.includes('name')) row.previousName = before.names.get(d.id) ?? '';
     if (changes.includes('matrix')) {
-      row.previousPosition = before.positions.get(owner) ?? null;
-      row.position = after.positions.get(owner) ?? null;
+      row.previousPosition = before.positions.get(d.id) ?? null;
+      row.position = after.positions.get(d.id) ?? null;
     }
     result.push(row);
   }
-  const globals = new Map(Object.entries(FrameHash.K).map(([field,id])=>[id,field]));
-  for (const id of changed) result.push({id,action:'record',field:globals.get(id)||'asset or property'});
   return result;
 }
 
@@ -22880,18 +22874,11 @@ const FrameFileSources=(()=>{
   if(row.handle.kind==='directory')mounts.set(row.id,row.handle);else picked.set(row.id,row);
  }resolve();};r.onerror=()=>resolve();}):null);
  const normalize = path => {
-   const out = [];
-   for (const p of path.replaceAll('\\', '/').split('/')) {
-     if (!p || p === '.') continue;
-     if (p === '..') {
-       if (!out.length)
-         throw Object.assign(Error('Choose a project folder containing the linked file'),
-         { code: 'SOURCE_OUTSIDE_FOLDER' }
-       );
-       out.pop();
-     } else out.push(p);
-   }
-   return out.join('/');
+   const res = globalThis.frameWasm.filePolicy('normalizePath', { rel: path, allowUp: false });
+   if (res.status === 0) return res.normalized;
+   if (res.status === 2)
+     throw Object.assign(Error('Choose a project folder containing the linked file'), { code: 'SOURCE_OUTSIDE_FOLDER' });
+   throw Error(res.error || 'Invalid linked file path');
  };
  const hostPath=path=>/^(?:[a-z]:[\\/]|\\\\)/i.test(path),parent=path=>path.replace(/[^/\\]*$/,''),errorText=e=>e.message||String(e);
  function local(kind,mount,path){return {kind,mount,path,key:kind+':'+mount+':'+path};}
@@ -23864,21 +23851,16 @@ function frameChooseEnvironment(n) {
 }
 // Optional opaque author records declare files used dynamically by Scene Control.
 function framePlayerAssets(root,owners){
- const resources=new Set(),plugins=new Set(),stock=new Set();
+ const recs=[];
  for(const data of [root,...owners.filter(n=>!n.fileSource).map(n=>n.authorData)])for(const record of data?.records||[]){
   if(record.kind!=='opaque'||record.payload?.format!=='frame.player-assets')continue;
-  const {version,data:value}=record.payload;
-  if(version!==1||!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['resources','plugins','stock'].includes(k)))throw Error('Invalid Player assets declaration: '+record.name);
-  for(const [key,target]of [['resources',resources],['plugins',plugins],['stock',stock]]){
-   const list=value[key]===undefined?[]:value[key];
-   if (!Array.isArray(list) || list.some(s => typeof s !== 'string' ||
-         !s || /[\x00-\x1f\\]/.test(s) || key === 'plugins' && !/^[a-z0-9][a-z0-9-]*$/.test(s) ||
-         key === 'stock' && !['car', 'human'].includes(s)))
-     throw Error('Invalid Player ' + key + ': ' + record.name);
-   for(const item of list)target.add(item);
-  }
+  let fvBytes=new Uint8Array(0);
+  try{if(record.payload.data!==undefined)fvBytes=FrameValue.encode(record.payload.data);}catch{}
+  recs.push({name:record.name||'',version:record.payload.version,fvBytes});
  }
- return {resources:[...resources],plugins:[...plugins],stock:[...stock]};
+ const res=globalThis.frameWasm.playerAssets(recs);
+ if(res.status!==0)throw Error(res.error||'Invalid Player assets declaration');
+ return {resources:res.resources,plugins:res.plugins,stock:res.stock};
 }
 async function frameSaveHTML(name=sceneFileName){
  if(globalThis.frameHTMLPlayer)throw Error('Export HTML from the Frame editor');
@@ -24140,40 +24122,19 @@ FrameViewWindows.onDocument('keydown',
 
 let shareNoticeTimer;
 async function frameShareURL(){
-  const blob = await window.frameEngine.saveHash(),
-    packed = await new Response(blob.stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
-  if (packed.byteLength > 16 * 1024 * 1024)
-    throw Error('Scene exceeds the 16 MiB share-link payload limit; save the HASH file instead.');
-  const bytes = new Uint8Array(packed), parts = [];
-  for (let i = 0; i < bytes.length; i += 16384)
-    parts.push(String.fromCharCode(...bytes.subarray(i, i + 16384)));
-  return 'https://mozg4d.github.io/frame/#scene=v1.' + btoa(parts.join('')).replaceAll('+', '-').replaceAll(
-    '/',
-    '_'
-  ).replace(/=+$/, '');
+  const blob = await window.frameEngine.saveHash();
+  const raw = new Uint8Array(await blob.arrayBuffer());
+  const res = globalThis.frameWasm.shareEncode(raw, 'https://mozg4d.github.io/frame/');
+  if (res.status !== 0)
+    throw Error(res.error || 'Scene exceeds the 16 MiB share-link payload limit; save the HASH file instead.');
+  return res.url;
 }
 async function frameDecodeShare(value,legacy=false){
   if(typeof value!=='string'||!value.length||value.length>24*1024*1024)throw Error('Invalid or unsupported scene link');
-  if(!legacy&&!/^v1\.[A-Za-z0-9_-]+$/.test(value))throw Error('Invalid or unsupported scene link');
-  if(legacy&&!/^[A-Za-z0-9_-]+$/.test(value))throw Error('Invalid or unsupported scene link');
-  const rawToken=legacy?value:value.slice(3);if(rawToken.length%4===1)throw Error('Invalid or unsupported scene link');
-  const text=rawToken.replaceAll('-','+').replaceAll('_','/'),bytes=Uint8Array.from(atob(text),c=>c.charCodeAt(0));
-  if(bytes.byteLength>16*1024*1024)throw Error('Scene link exceeds the 16 MiB packed payload limit');
-  if(legacy&&!(bytes.length>=2&&bytes[0]===0x1f&&bytes[1]===0x8b))return new Blob([bytes],{type:'application/octet-stream'});
-  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader(), chunks = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { value: chunk, done }= await reader.read();
-      if (done) break;
-      size += chunk.byteLength;
-      if (size > 512 * 1024 * 1024)
-        throw Error('Unpacked scene link exceeds 512 MiB');
-      chunks.push(chunk);
-    }
-  } finally {
-    await reader.cancel(); }
-  return new Blob(chunks, { type: 'application/octet-stream' });
+  const mode=legacy===null?0:(legacy?1:2);
+  const res=globalThis.frameWasm.shareDecode(value,mode);
+  if(res.status!==0)throw Error(res.error||'Invalid or unsupported scene link');
+  return new Blob([res.bytes],{type:'application/octet-stream'});
 }
 $('btnShare').onclick = async() => {
   try {
@@ -44949,21 +44910,23 @@ const {FrameWasmCore,measureClearance}=(()=>{
     animTimedGraph(opts={}){
       requireReady();stats.pureAnimOps++;
       const modeCode=opts.mode==='trajectory'?1:opts.mode==='cameraLock'?2:0;
+      const compactNodes=modeCode===2;
       const nds=opts.nodes||[],reqs=opts.requestedSlots||[],trs=opts.tracks||[];
       let keyTotal=0;for(const tr of trs)keyTotal+=tr.keys?.length||0;
-      const w=Writer(128+nds.length*208+reqs.length*4+trs.length*16+keyTotal*64);
+      const w=Writer(128+nds.length*(compactNodes?16:208)+reqs.length*4+trs.length*16+keyTotal*64);
       const wM12=m=>{
         w.f64(m[0]);w.f64(m[1]);w.f64(m[2]);w.f64(m[4]);w.f64(m[5]);w.f64(m[6]);
         w.f64(m[8]);w.f64(m[9]);w.f64(m[10]);w.f64(m[12]);w.f64(m[13]);w.f64(m[14]);
       };
       w.tag('ANTG');w.u32(modeCode);w.u32(nds.length);w.u32(reqs.length);w.u32(trs.length);
       w.u32((opts.sampleCount??32)>>>0);
-      w.u32(((opts.morphEditActive?1:0)|(opts.hasSampleFrame?2:0))>>>0);
+      w.u32(((opts.morphEditActive?1:0)|(opts.hasSampleFrame?2:0)|(compactNodes?4:0))>>>0);
       w.u32((opts.cameraSlot??0xffffffff)>>>0);
       w.f64(+(opts.timeSecOrFrame??0));w.f64(+(opts.fps??60));w.f64(+(opts.startFrame??0));w.f64(+(opts.endFrame??120));
-      for(const nd of nds){
+      for(let i=0;i<nds.length;i++){
+        const nd=nds[i];
         w.u32((nd.parent??0xffffffff)>>>0);w.u32((nd.targetSlot??0xffffffff)>>>0);w.u32((nd.flags??0)>>>0);w.u32(0);
-        wM12(nd.localMm||ID16);wM12(nd.pivotMm||ID16);
+        if(!compactNodes){wM12(nd.localMm||ID16);wM12(nd.pivotMm||ID16);}
       }
       for(let i=0;i<reqs.length;i++)w.u32(reqs[i]>>>0);
       if(reqs.length&1)w.u32(0);
@@ -45125,6 +45088,168 @@ const {FrameWasmCore,measureClearance}=(()=>{
       r.pad8();
       const starPairsFlat=new Int32Array(vCount*2);for(let i=0;i<vCount*2;i++)starPairsFlat[i]=r.i32();
       return {restEdgeLen,bendPairs,bendRestLen,adjOffsets,adjData,starPairsFlat};
+    },
+    hashValidatePlan(opts={}){
+      requireReady();stats.ioOps++;
+      const wG=(w,h)=>{const b=new Uint8Array(16);if(typeof h==='string'&&h.length===32)for(let i=0;i<16;i++)b[i]=parseInt(h.slice(i*2,i*2+2),16)||0;w.raw(b);};
+      const rG=r=>{const b=r.sub(16);let s='';for(let i=0;i<16;i++)s+=b[i].toString(16).padStart(2,'0');return s;};
+      const wM12=(w,m)=>{for(let i=0;i<12;i++)w.f64(+(m?.[i]??(i===0||i===4||i===8?1:0)));};
+      const objs=opts.objects||[],precs=opts.pluginRecords||[],mats=opts.materialIds||[],assets=opts.assetIds||[],tags=opts.tagIds||[];
+      const w=Writer(128+objs.length*160+precs.length*24+(mats.length+assets.length+tags.length)*16);
+      const g=opts.global||{};
+      const gf=(g.hasSchemaVersion!==false?1:0)|(g.hasGlobalParams?2:0)|(g.globalParamsUnsupported?4:0)|
+        (g.materialsListValid!==false?8:0)|(g.docStringOrAbsent!==false?16:0)|(g.hasUnits?32:0)|(g.unitsUnsupported?64:0);
+      w.tag('HVP1');w.u32(gf>>>0);w.u32((g.schemaVersion??1)>>>0);
+      w.i64(g.globalParamsVersion??1);w.f64(+(g.frame??0));w.f64(+(g.total??120));w.f64(+(g.maxLightIntensity??Infinity));
+      w.u8(Math.min((g.unitLen??0)>>>0,255));w.u8((g.unit0??2)&0xff);w.u8((g.unit1??2)&0xff);w.u8(0);
+      w.u32(objs.length);w.u32(precs.length);w.u32(mats.length);w.u32(assets.length);w.u32(tags.length);
+      for(const o of objs){
+        wG(w,o.id);wG(w,o.parent);
+        w.u8((o.rawType??1)&0xff);w.u8((o.flags??3)&0xff);w.u16((o.bits??0)&0xffff);
+        w.u8((o.badLengths??0)&0xff);w.u8(Math.min((o.lightCount??0)>>>0,255));w.u16(0);
+        w.u32((o.pluginRecStart??0)>>>0);w.u32((o.pluginRecCount??0)>>>0);
+        if(o.bits&8)wM12(w,o.matrix);
+        if(o.bits&16)wM12(w,o.pivot);
+        if(o.bits&32)wM12(w,o.projection);
+        if(o.bits&64){w.f64(+(o.light?.[0]??0));w.f64(+(o.light?.[1]??0));w.f64(+(o.light?.[2]??0));}
+      }
+      for(const pr of precs){wG(w,pr.key);const pt=pr.type;w.u8(Number.isInteger(pt)&&pt>=0&&pt<=255?pt:255);w.u8(pr.valuesFinite!==false?1:0);}
+      for(const id of mats)wG(w,id);
+      for(const id of assets)wG(w,id);
+      for(const id of tags)wG(w,id);
+      const r=Reader(callBytes(ex.frame_wasm_hash_validate_plan_v1,w.finish()));
+      r.expectTag('HVPR');
+      const status=r.u32(),failedObjectIndex=r.u32(),error=r.str();
+      const rtLen=r.u32(),resolvedTypes=new Uint8Array(r.sub(rtLen));
+      const ic=r.u32(),ignoredFeatures=[];
+      for(let i=0;i<ic;i++)ignoredFeatures.push({owner:rG(r),kind:r.u8(),code:r.u8(),extra:r.u32()});
+      return {status,failedObjectIndex,error,resolvedTypes,ignoredFeatures};
+    },
+    hashIndexVersion(records){
+      requireReady();stats.ioOps++;
+      const list=records instanceof Map?[...records.entries()]:(records||[]);
+      const w=Writer(16+list.length*64);
+      const wG=h=>{const b=new Uint8Array(16);if(typeof h==='string'&&h.length===32)for(let i=0;i<16;i++)b[i]=parseInt(h.slice(i*2,i*2+2),16)||0;w.raw(b);};
+      w.tag('HID0');w.u32(list.length);
+      for(const [id,sig]of list){wG(id);w.str(sig);}
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_hash_index_diff_v1(0,p,n),w.finish()));
+      r.expectTag('HIDV');
+      return r.str();
+    },
+    hashIndexDiff(beforeRecs,beforeOwners,afterRecs,afterOwners){
+      requireReady();stats.ioOps++;
+      const bR=beforeRecs instanceof Map?[...beforeRecs.entries()]:(beforeRecs||[]);
+      const aR=afterRecs instanceof Map?[...afterRecs.entries()]:(afterRecs||[]);
+      const bO=Array.isArray(beforeOwners)?beforeOwners:[...(beforeOwners||[])],aO=Array.isArray(afterOwners)?afterOwners:[...(afterOwners||[])];
+      const w=Writer(32+(bR.length+aR.length)*64+(bO.length+aO.length)*16);
+      const wG=h=>{const b=new Uint8Array(16);if(typeof h==='string'&&h.length===32)for(let i=0;i<16;i++)b[i]=parseInt(h.slice(i*2,i*2+2),16)||0;w.raw(b);};
+      const rG=r=>{const b=r.sub(16);let s='';for(let i=0;i<16;i++)s+=b[i].toString(16).padStart(2,'0');return s;};
+      w.tag('HID1');w.u32(bR.length);w.u32(bO.length);w.u32(aR.length);w.u32(aO.length);
+      for(const [id,sig]of bR){wG(id);w.str(sig);}
+      for(const id of bO)wG(id);
+      for(const [id,sig]of aR){wG(id);w.str(sig);}
+      for(const id of aO)wG(id);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_hash_index_diff_v1(1,p,n),w.finish()));
+      r.expectTag('HIDR');
+      const cnt=r.u32(),rows=new Array(cnt),acts=['added','removed','modified','record'];
+      for(let i=0;i<cnt;i++)rows[i]={id:rG(r),action:acts[r.u8()]||'modified',globalFieldIdx:r.u8(),fieldMask:r.u32()};
+      return rows;
+    },
+    exportSubsetPlan(opts={}){
+      requireReady();stats.ioOps++;
+      const nodes=opts.nodes||[],extraRefs=opts.extraRefs||[],reqSlots=opts.requestedSlots||[],objAuthors=opts.objectAuthors||[];
+      const w=Writer(64+nodes.length*44+(extraRefs.length+reqSlots.length)*4);
+      const wG=h=>{const b=new Uint8Array(16);if(typeof h==='string'&&h.length===32)for(let i=0;i<16;i++)b[i]=parseInt(h.slice(i*2,i*2+2),16)||0;w.raw(b);};
+      const wEnv=env=>{
+        const recs=env?.records||[];w.u32(recs.length);
+        for(const rec of recs){
+          w.str(rec.id||'');
+          const refs=rec.refs||[];w.u32(refs.length);
+          for(const rf of refs){
+            const hasRec=(rf.kind===undefined||rf.kind==='record')&&((rf.id!==undefined&&rf.id!==null)||(rf.recordId!==undefined&&rf.recordId!==null));
+            w.u8((rf.unresolved?1:0)|(hasRec?2:0));w.str(rf.owner||'');if(hasRec)w.str(rf.id??rf.recordId);
+          }
+        }
+      };
+      w.tag('ESP1');w.u32(nodes.length);w.u32(extraRefs.length);w.u32(reqSlots.length);
+      w.u32(opts.rootAuthor?1:0);w.u32(objAuthors.length);
+      for(const nd of nodes){
+        wG(nd.id);
+        w.u32((nd.parent??0xffffffff)>>>0);w.u32((nd.instanceSource??0xffffffff)>>>0);
+        w.u32((nd.targetRef??0xffffffff)>>>0);w.u32((nd.clonerTarget??0xffffffff)>>>0);
+        w.u32((nd.flags??0)>>>0);w.u32((nd.extraRefOffset??0)>>>0);w.u32((nd.extraRefCount??0)>>>0);
+      }
+      for(const x of extraRefs)w.u32(x>>>0);
+      for(const x of reqSlots)w.u32(x>>>0);
+      if(opts.rootAuthor){wEnv(opts.rootAuthor);const ret=opts.rootAuthor.retired||[];w.u32(ret.length);for(const id of ret)w.str(id);}
+      for(const oa of objAuthors){w.u32(oa.slot>>>0);wEnv(oa.envelope);}
+      const r=Reader(callBytes(ex.frame_wasm_export_subset_plan_v1,w.finish()));
+      r.expectTag('ESPR');
+      const status=r.u32(),error=r.str();
+      const kc=r.u32(),vc=r.u32(),pc=r.u32(),ic=r.u32(),rc=r.u32(),tc=r.u32();
+      const keptSlots=[],visitOrder=[],promotedRoots=[],inheritMatFor=[],keptRootAuthorRecordIds=[],keptRootRetiredIds=[];
+      for(let i=0;i<kc;i++)keptSlots.push(r.u32());
+      for(let i=0;i<vc;i++)visitOrder.push(r.u32());
+      for(let i=0;i<pc;i++)promotedRoots.push(r.u32());
+      for(let i=0;i<ic;i++)inheritMatFor.push(r.u32());
+      for(let i=0;i<rc;i++)keptRootAuthorRecordIds.push(r.str());
+      for(let i=0;i<tc;i++)keptRootRetiredIds.push(r.str());
+      return {status,error,keptSlots,visitOrder,promotedRoots,inheritMatFor,keptRootAuthorRecordIds,keptRootRetiredIds};
+    },
+    shareEncode(rawBytes,baseUrl='https://mozg4d.github.io/frame/'){
+      requireReady();stats.ioOps++;
+      const raw=rawBytes instanceof Uint8Array?rawBytes:new Uint8Array(rawBytes);
+      const w=Writer(32+baseUrl.length+raw.byteLength);
+      w.tag('SHRE');w.str(baseUrl);w.u32(raw.byteLength);w.raw(raw);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_share_link_v1(0,p,n),w.finish()));
+      r.expectTag('SHRO');
+      return {status:r.u32(),error:r.str(),url:r.str()};
+    },
+    shareDecode(token,mode=0){
+      requireReady();stats.ioOps++;
+      const s=String(token??''),w=Writer(16+s.length);
+      w.tag('SHRD');w.u8(mode&0xff);w.str(s);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_share_link_v1(1,p,n),w.finish()));
+      r.expectTag('SHRO');
+      const status=r.u32(),error=r.str(),len=r.u32();
+      return {status,error,bytes:len?r.sub(len).slice():new Uint8Array(0)};
+    },
+    filePolicy(op,opts={}){
+      requireReady();stats.ioOps++;
+      const opMap={normalizePath:0,isModelExt:1,dependencyDigest:2,checkCycles:3,validateExport:4,validateExportRead:5,validateFileRequest:6,evaluateSync:7};
+      const code=typeof op==='number'?op:(opMap[op]??99);
+      const w=Writer(256);w.tag('FPL1');
+      if(code===0){w.u8(opts.allowUp?1:0);w.str(opts.rel??'');}
+      else if(code===1){w.str(opts.filename??'');}
+      else if(code===2){const ps=opts.pairs||[];w.u32(ps.length);for(const [k,v]of ps){w.str(k);w.str(v);}}
+      else if(code===3){const es=opts.edges||[];w.u32((opts.nodeCount??0)>>>0);w.u32(es.length);for(const [u,v]of es){w.u32(u>>>0);w.u32(v>>>0);}}
+      else if(code===4){w.str(opts.format??'hash');w.str(opts.filename??'');w.u32(((opts.hasIds?1:0)|(opts.strictMaterials?2:0)|(opts.allowNonHashPartExport?4:0))>>>0);w.u32((opts.materialWarningCount??0)>>>0);}
+      else if(code===5){w.u64(opts.totalBytes??0);w.i64(opts.offset??0);w.i64(opts.length??0);}
+      else if(code===6){w.str(opts.action??'');}
+      else if(code===7){w.u32(((opts.bound?1:0)|(opts.localDirty?2:0)|(opts.externalDirty?4:0)|(opts.isReload?8:0))>>>0);w.str(opts.openBaseVer??'');w.str(opts.diskVer??'');w.str(opts.reqBaseVer??'');w.str(opts.reqDiskVer??'');}
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_file_policy_v1(code,p,n),w.finish()));
+      r.expectTag('FPLR');
+      const status=r.u32(),error=r.str();
+      if(code===0)return {status,error,normalized:r.str()};
+      if(code===2)return {status,error,digest:r.str()};
+      if(code===5)return {status,error,end:r.u64()};
+      if(code===7){const nextState=r.u8(),fl=r.u8();return {status,error,nextState,shouldReload:(fl&1)!==0,isConflict:(fl&2)!==0};}
+      return {status,error};
+    },
+    playerAssets(records){
+      requireReady();stats.ioOps++;
+      const list=records||[],w=Writer(64+list.length*64);
+      w.tag('PLAS');w.u32(list.length);
+      for(const rec of list){
+        w.str(rec.name??'');w.f64(typeof rec.version==='number'?rec.version:NaN);
+        const fv=rec.fvBytes instanceof Uint8Array?rec.fvBytes:new Uint8Array(0);
+        w.u32(fv.byteLength);w.raw(fv);
+      }
+      const r=Reader(callBytes(ex.frame_wasm_player_assets_v1,w.finish()));
+      r.expectTag('PLAR');
+      const status=r.u32(),error=r.str(),fl=r.u8();
+      const resources=r.strList(),plugins=r.strList(),stock=r.strList();
+      return {status,error,needCar:(fl&1)!==0,needHuman:(fl&2)!==0,resources,plugins,stock};
     }
   });
   globalThis.frameWasm=api;
@@ -48487,23 +48612,34 @@ window.frameEngine=(()=>{
     }
     function buildTimedGraph(requestedNodes,channels=frameChannels,cameraNode=null,lockOnly=false){
       const none=0xffffffff,base=frameTargetRows()||[];
-      const rows=base.map(r=>({node:r.node,parent:r.parent,object:r.object}));
-      const slots=new Map(rows.map((r,i)=>[r.node,i]));
-      const addNode=n=>{
-        if(!n)return none;
-        let i=slots.get(n);if(i!==undefined)return i;
-        i=rows.length;slots.set(n,i);
-        rows.push({node:n,parent:none,object:n.type==='target'?none-1:none});
-        if(n.parent!=null){const p=node(n.parent);if(p&&p.type!=='cloner')rows[i].parent=addNode(p);}
-        return i;
+      const rows=new Array(base.length),slots=new Map();
+      for(let i=0;i<base.length;i++){const r=base[i];rows[i]={node:r.node,parent:r.parent,object:r.object};slots.set(r.node,i);}
+      const addNode=start=>{
+        if(!start)return none;
+        let cur=start;const chain=[];
+        while(cur&&!slots.has(cur)){
+          const idx=rows.length;slots.set(cur,idx);
+          rows.push({node:cur,parent:none,object:cur.type==='target'?none-1:none});
+          chain.push([idx,cur]);
+          if(cur.parent==null)break;
+          const p=node(cur.parent);if(!p||p.type==='cloner')break;
+          cur=p;
+        }
+        for(let k=chain.length-1;k>=0;k--){
+          const [idx,n]=chain[k];
+          if(n.parent!=null){const p=node(n.parent);if(p&&p.type!=='cloner')rows[idx].parent=slots.get(p)??none;}
+        }
+        return slots.get(start)??none;
       };
-      const reqSlots=(requestedNodes||[]).map(addNode);
+      const reqSlots=requestedNodes?.length?requestedNodes.map(addNode):[];
       const cameraSlot=cameraNode?addNode(cameraNode):none;
-      const gNodes=rows.map(r=>({
-        parent:r.parent,targetSlot:r.object,flags:r.node.type==='render'?1:0,
-        localMm:lockOnly?FM.I():objectLocal(r.node.nativeHash),
-        pivotMm:lockOnly?FM.I():objectPivot(r.node.nativeHash)
-      }));
+      const gNodes=new Array(rows.length);
+      for(let i=0;i<rows.length;i++){
+        const r=rows[i];
+        gNodes[i]=lockOnly
+          ?{parent:r.parent,targetSlot:r.object,flags:r.node.type==='render'?1:0}
+          :{parent:r.parent,targetSlot:r.object,flags:r.node.type==='render'?1:0,localMm:objectLocal(r.node.nativeHash),pivotMm:objectPivot(r.node.nativeHash)};
+      }
       const gTracks=[],sentinel=[{frame:0,value:0,mode:'hard',auto:false}];
       for(let i=0;i<rows.length;i++){
         const trMap=channels.get(rows[i].node.id);if(!trMap)continue;
@@ -71930,7 +72066,7 @@ state.pending = false; }
     }
     async function nativeDecodePlan(file){
       const cooperate = nativePlanningYield(), input = FrameHash.reader(file),
-        map = await input.index(cooperate), records = new Map(), pluginAddresses = new Map(),
+        map = await input.index(cooperate), records = new Map(), seenPlugAddrs = new Set(),
         { K, T }= FrameHash,
         read = async(id, type) => {
         const record = map.get(id);
@@ -71945,28 +72081,12 @@ state.pending = false; }
       };
       const version=await read(K.version,T.uint32);if(version?.length!==1||version[0]!==1)throw Error('Unsupported HASH schema');
       const ids=await input.ownerIds(map);records.set(K.all,nativeRecord(K.all,T.ids,ids));const ownerIDs=new Set(ids);if(ownerIDs.size!==ids.length)throw Error('Invalid HASH objects');
-      const objects=[],ignoredFeatures=[],ownerAddress=ids.length>=4096?FrameHash.addressOwner:null;let meshes=0;
+      const objects=[],ignoredFeatures=[],vObjects=[],vPluginRecs=[],ownerAddress=ids.length>=4096?FrameHash.addressOwner:null;let meshes=0;
       for(let first=0;first<ids.length;first+=16){const batch=await Promise.all(ids.slice(first,first+16).map(async hash=>{
         const address=ownerAddress?ownerAddress(hash):field=>FrameHash.address(hash,field);
         const type=await read(address('type'),T.bytes),name=await read(address('name'),T.text),parent=await read(address('parent'),T.ids),flags=await read(address('flags'),T.bytes);
-        if (type && type.length !== 1 || parent && (parent.length !== 1 || !ownerIDs.has(parent[0])) ||
-            flags && (flags.length !== 1 || flags[0] > 7) || name !== undefined &&
-            name.includes('\0'))
-          throw Error('Invalid HASH object metadata');
-        const matrix = await read(address('matrix'), T.float64), pivot =
-          await read(address('pivot'), T.float64);
-        for (const value of [matrix, pivot])
-          if (value && (value.length !== 12 || value.some(v => !Number.isFinite(v)) ||
-              FM.determinant(FM.unpack(value)) === 0))
-          throw Error('Invalid HASH affine frame');
-        const projection = await read(address('projection'), T.float64), light =
-          await read(address('light'), T.float64);
-        if (projection && (projection.length !== 12 || projection.some(n => !Number.isFinite(n)) ||
-              FM.determinant(FM.unpack(projection)) === 0) || light &&
-            (light.length !== 3 || light.some(n => !Number.isFinite(n)) ||
-              light[0] < 0 || light[0] > FrameParameters.options('infinite','intensity')?.maximum ||
-              light[1] < 1000 || light[1] > 40000 || light[2] < 0 || light[2] > 180))
-          throw Error('Invalid HASH projection or light');
+        const matrix = await read(address('matrix'), T.float64), pivot = await read(address('pivot'), T.float64);
+        const projection = await read(address('projection'), T.float64), light = await read(address('light'), T.float64);
         const splineRec=map.get(address('spline'));let spline=null,droppedSpline=false;
         if (splineRec) {
           if (splineRec.unsupported) {
@@ -71986,80 +72106,75 @@ state.pending = false; }
         }
         const authoring=frameValidateAuthoring(await read(address('parameters'),T.value));if(authoring?.fileSource)throw Error('Runtime file source records cannot be imported');
         if(authoring&&Object.hasOwn(authoring,'recordValues'))throw Error('Inline plugin record values are not supported');
+        const prList=[];
         if (authoring?.pluginRecords) {
-          if (!Array.isArray(authoring.pluginRecords) ||
-              new Set(authoring.pluginRecords.map(r => r.key)).size !== authoring.pluginRecords.length)
-            throw Error('Invalid plugin records');
+          if (!Array.isArray(authoring.pluginRecords)) throw Error('Invalid plugin records');
           authoring.recordValues = {};
           for (const r of authoring.pluginRecords) {
             if (!/^[0-9a-f]{32}$/.test(r.key) || ![0, 3, 4, 5, 6, 7].includes(r.type))
               throw Error('Invalid plugin record');
             const recordAddress = address(r.key);
-            if (pluginAddresses.has(recordAddress))
-              throw Error('Plugin records have conflicting owners');
-            pluginAddresses.set(recordAddress, hash);
+            if (seenPlugAddrs.has(recordAddress)) throw Error('Plugin records have conflicting owners');
+            seenPlugAddrs.add(recordAddress);
             const v = await read(recordAddress, r.type);
-            if (v === undefined || v.some?.(v => typeof v === 'number' && !Number.isFinite(v)))
-              throw Error('Invalid plugin record value');
-            authoring.recordValues[r.key] = { type: r.type, value: v };
+            const fin = v !== undefined && !(v.some?.(x => typeof x === 'number' && !Number.isFinite(x)));
+            prList.push({ key: r.key, type: r.type, valuesFinite: fin });
+            if (fin) authoring.recordValues[r.key] = { type: r.type, value: v };
           }
         }
-        const p=map.get(address('positions')),ix=map.get(address('indices'));let kind=type?.[0]??1;
-        if(kind>2){ignoredFeatures.push({hash,kind:'object-type',value:kind});kind=p&&ix?1:0;}
-        if(droppedSpline&&kind===1&&!p&&!ix)kind=0;
-        if(authoring?.creaseAngle!==undefined&&(spline||authoring.plugin||!authoring.library&&kind!==1&&!authoring.emptyMesh))throw Error('Crease Angle belongs to polygon geometry');
-        if(kind!==1&&!authoring?.library&&projection||kind!==2&&light)throw Error('Invalid HASH property owner');
-        if(kind===1&&((!p||!ix)&&!spline||p&&p.type!==T.float32||ix&&ix.type!==T.uint32||!!p!==!!ix)||kind!==1&&(p||ix))throw Error('Invalid HASH mesh properties');
-        if(p){records.set(p.id,{...p,gpu:true});records.set(ix.id,{...ix,gpu:true});meshes++;}
-        return {hash,type:kind,name:name??(kind===0?'Scene':'Mesh'),parent:parent?.[0]??null,flags:flags?.[0]??3,matrix,pivot,projection,light,spline,authoring,p,ix};
-      }));objects.push(...batch);if((first&255)===240){const pause=cooperate();if(pause)await pause;}}
-      // Iterative tri-color validation is linear even when children precede
-      // parents and the loaded file contains a deeply nested hierarchy.
-      const byId=new Map(objects.map((o,i)=>[o.hash,i])),visited=new Uint8Array(objects.length),path=[];
-      for(let i=0;i<objects.length;i++){
-        if(visited[i])continue;let at=i;
-        while(at!==null&&visited[at]!==2){
-          if(visited[at]===1)throw Error('Invalid HASH hierarchy');
-          visited[at]=1;path.push(at);const parent=objects[at].parent;
-          at=parent===null?null:byId.get(parent);if(at===undefined)throw Error('Invalid HASH hierarchy');
-        }
-        while(path.length)visited[path.pop()]=2;
+        const p=map.get(address('positions')),ix=map.get(address('indices'));
+        let bits=(type?1:0)|(parent?2:0)|(flags?4:0)|(matrix?8:0)|(pivot?16:0)|(projection?32:0)|(light?64:0)|
+          (p?128:0)|(ix?256:0)|(spline?512:0)|(droppedSpline?1024:0)|(authoring?.creaseAngle!==undefined?2048:0)|
+          (authoring?.plugin?4096:0)|(authoring?.library?8192:0)|(authoring?.emptyMesh?16384:0)|(name!==undefined&&name.includes('\0')?32768:0);
+        let badLengths=(p&&p.type!==T.float32?1:0)|(ix&&ix.type!==T.uint32?2:0)|(type&&type.length!==1?4:0)|
+          (parent&&parent.length!==1?8:0)|(flags&&flags.length!==1?16:0)|(matrix&&matrix.length!==12?32:0)|
+          (pivot&&pivot.length!==12?64:0)|(projection&&projection.length!==12?128:0);
+        if(p&&ix){records.set(p.id,{...p,gpu:true});records.set(ix.id,{...ix,gpu:true});meshes++;}
+        return {obj:{hash,type:type?.[0]??1,name:name??null,parent:parent?.[0]??null,flags:flags?.[0]??3,matrix,pivot,projection,light,spline,authoring,p,ix},
+          meta:{id:hash,parent:parent?.[0]??null,rawType:type?.[0]??1,flags:flags?.[0]??3,bits,badLengths,lightCount:light?.length??0,matrix,pivot,projection,light,prList}};
+      }));
+      for(const item of batch){
+        const start=vPluginRecs.length;
+        for(const pr of item.meta.prList)vPluginRecs.push(pr);
+        item.meta.pluginRecStart=start;item.meta.pluginRecCount=item.meta.prList.length;
+        vObjects.push(item.meta);objects.push(item.obj);
       }
+      if((first&255)===240){const pause=cooperate();if(pause)await pause;}}
       const globalRec=map.get(K.parameters);
-      if(globalRec?.unsupported){ignoredFeatures.push({kind:'parameters',reason:'unsupported-record'});}
+      let gHasParams=false,gParamsUnsup=false,gParamsVer=1,gFrame=0,gTotal=120,gMatsOk=true,gDocOk=true;
+      if(globalRec?.unsupported){gHasParams=true;gParamsUnsup=true;}
       else {
         const globalValue = await read(K.parameters, T.value);
         if (globalValue !== undefined) {
-          const g = globalValue;
+          gHasParams=true;const g = globalValue;gParamsVer=g.version===1?1:0;
           if (g.version !== 1) {
             records.delete(K.parameters);
-            ignoredFeatures.push({ kind: 'parameters', reason: 'unsupported-version' });
           } else {
             if (g.authorData !== undefined)
               g.authorData = FrameAuthorData.envelope(g.authorData);
-            if (!Number.isSafeInteger(g.frame) || g.frame < 0 || !Number.isSafeInteger(g.total) || g.total < 1 ||
-                g.total < g.frame || !Array.isArray(g.materials) || g.materials.some(
-                r => !r[0]?.startsWith('mat:')
-              ) || g.documentation !== undefined && typeof g.documentation !== 'string')
-              throw Error('Invalid scene author metadata');
-            if (g.documentation !== undefined) {
-              const text = FrameDocumentation.normalize(g.documentation);
-              if (text) g.documentation = text;
-              else delete g.documentation;
-              records.set(K.parameters, { ...records.get(K.parameters), value: g });
+            gFrame=typeof g.frame==='number'?g.frame:NaN;
+            gTotal=typeof g.total==='number'?g.total:NaN;
+            gMatsOk=Array.isArray(g.materials)&&!g.materials.some(r=>!r[0]?.startsWith('mat:'));
+            gDocOk=g.documentation===undefined||typeof g.documentation==='string';
+            if (gDocOk) {
+              if (g.documentation !== undefined) {
+                const text = FrameDocumentation.normalize(g.documentation);
+                if (text) g.documentation = text;
+                else delete g.documentation;
+                records.set(K.parameters, { ...records.get(K.parameters), value: g });
+              }
             }
           }
         }
       }
-      let savedUnits=null;const unitsRec=map.get(K.units);
-      if(unitsRec?.unsupported){ignoredFeatures.push({kind:'units',reason:'unsupported-record'});}
+      let savedUnits=null,uHas=false,uUnsup=false,uLen=0,u0=2,u1=2;const unitsRec=map.get(K.units);
+      if(unitsRec?.unsupported){uHas=true;uUnsup=true;}
       else {
         const rawUnits = await read(K.units, T.bytes);
         if (rawUnits) {
-          if (rawUnits.length >= 2 && rawUnits[0] < units.length && rawUnits[1] < units.length)
+          uHas=true;uLen=rawUnits.length;u0=rawUnits[0]??255;u1=rawUnits[1]??255;
+          if (rawUnits.length >= 2 && rawUnits[0] < (typeof units!=='undefined'?units.length:7) && rawUnits[1] < (typeof units!=='undefined'?units.length:7))
             savedUnits = rawUnits.slice(0, 2);
-          else
-            ignoredFeatures.push({ kind: 'units', reason: 'unrecognized-units' });
         }
       }
       let camera=null;const camRec=map.get(K.camera);
@@ -72067,41 +72182,30 @@ state.pending = false; }
       else{const rawCam=await read(K.camera,T.float64);if(rawCam){if(validNativeCamera(rawCam))camera=rawCam;else ignoredFeatures.push({kind:'camera',reason:'unrecognized-camera'});}}
       const appearance = await decodeAppearancePlan(read, map, objects, records, cooperate, ownerAddress);
       const materialIDs = records.get(K.materials)?.value || [];
+      const assetIDs = records.get(K.assets)?.value || [];
+      const tagIDs = objects.flatMap(o => records.get(FrameHash.address(o.hash, 'tags'))?.value || []);
+      const vPlan = globalThis.frameWasm.hashValidatePlan({
+        global:{hasSchemaVersion:true,schemaVersion:version[0],hasGlobalParams:gHasParams,globalParamsUnsupported:gParamsUnsup,
+          globalParamsVersion:gParamsVer,frame:gFrame,total:gTotal,materialsListValid:gMatsOk,docStringOrAbsent:gDocOk,
+          hasUnits:uHas,unitsUnsupported:uUnsup,unitLen:uLen,unit0:u0,unit1:u1,
+          maxLightIntensity:typeof FrameParameters!=='undefined'?(FrameParameters.options('infinite','intensity')?.maximum??Infinity):Infinity},
+        objects:vObjects,pluginRecords:vPluginRecs,materialIds:materialIDs,assetIds:assetIDs,tagIds:tagIDs
+      });
+      if(vPlan.status!==0)throw Error(vPlan.error||'Invalid HASH document');
+      for(let i=0;i<objects.length;i++){
+        const k=vPlan.resolvedTypes[i];
+        objects[i].type=k;
+        if(objects[i].name===null)objects[i].name=k===0?'Scene':'Mesh';
+      }
+      for(const f of vPlan.ignoredFeatures){
+        if(f.kind===0)ignoredFeatures.push({hash:f.owner,kind:'object-type',value:f.extra});
+        else if(f.kind===1)ignoredFeatures.push({kind:'parameters',reason:f.code===0?'unsupported-record':'unsupported-version'});
+        else if(f.kind===2)ignoredFeatures.push({kind:'units',reason:f.code===0?'unsupported-record':'unrecognized-units'});
+      }
       for (const o of objects)
         if (o.authoring?.library?.slots.some(slot => !materialIDs.includes(slot.materialUID))) {
         delete o.authoring.library;
         ignoredFeatures.push({ hash: o.hash, kind: 'library', reason: 'missing-material' });
-      } // Only declared records have ownership/reference semantics. Other records are omitted, never guessed.
-      // Addressing is XOR: reject collisions with any native owner/field, including fields not yet authored.
-      if (pluginAddresses.size) {
-        const nativeGlobals = new Set([
-            'version', 'all', 'parameters', 'camera', 'units', 'materials', 'assets'
-          ].map(field => K[field])),
-          nativeSpaces = [
-          [
-            ids,
-            [
-              'type', 'name', 'parent', 'flags', 'matrix', 'pivot', 'projection', 'light', 'spline',
-              'parameters', 'tags', 'positions', 'indices'
-            ]
-          ],
-          [materialIDs, ['name', 'parameters', 'maps']],
-          [records.get(K.assets)?.value || [], ['image', 'path']],
-          [
-            objects.flatMap(o => records.get(FrameHash.address(o.hash, 'tags'))?.value || []),
-            ['material', 'faces', 'uv']
-          ]
-        ].map(([owners, fields]) => ({
-              owners: new Set(owners.map(id => BigInt('0x' + id))),
-              fields: fields.map(field => BigInt('0x' + K[field]))
-            }));
-        for (const address of pluginAddresses.keys()) {
-          const value = BigInt('0x' + address);
-          if (nativeGlobals.has(address) || nativeSpaces.some(
-              space => space.fields.some(field => space.owners.has(value ^ field))
-            ))
-            throw Error('Plugin record overlaps a native property');
-        }
       }
       await FramePlugins.prepareAuthoring(objects);
       const unavailablePlugins = [], unavailableTags = [];
@@ -72717,7 +72821,7 @@ state.pending = false; }
       const hashParams = new URLSearchParams(location.hash.slice(1)), shared = hashParams.get('scene'),
         legacyHash = shared === null ? hashParams.get('hash') : null;
       if (shared !== null || legacyHash !== null) {
-        const data = await frameDecodeShare(shared !== null ? shared : legacyHash, shared === null);
+        const data = await frameDecodeShare(location.hash, null);
         await loadHash(data, 'shared.hash');
         return;
       }
@@ -82921,7 +83025,7 @@ return splinePipelinePromise;
               shared = hp.get('scene'),
               legacyHash = shared === null ? hp.get('hash') : null;
             if (shared !== null || legacyHash !== null) {
-              const data = await frameDecodeShare(shared !== null ? shared : legacyHash, shared === null);
+              const data = await frameDecodeShare(u.hash, null);
               await loadHash(data, 'shared.hash');
               await settle();
               return { objects: describeMany(nodes) };
@@ -83036,42 +83140,47 @@ return splinePipelinePromise;
       const exportTransfers=new Map();
       let exportBytes=0;
       function hashPartDependencies(ids, all) {
-        const selectedNodes = refs(ids), byHash = poseRecordCache?.byHash ?? new Map(all.map(o => [o.hash, o])),
-          wanted = new Set(), queue = [], visited = new Set(),
-          closure = FrameAuthorData.closureQuery(FrameAuthorData.root());
-        function enqueue(hash) {
-          if (wanted.has(hash) || !byHash.has(hash)) return;
-          for (const h of objectDescendants(hash, all, wanted)) queue.push(byHash.get(h));
-        }
-        function links(record) {
-          for (const ref of record.refs)
-            if (!ref.unresolved && ref.owner !== 'scene') enqueue(ref.owner);
-        }
-        for (const n of selectedNodes) enqueue(n.nativeHash);
-        // Each object and each reachable root record contributes dependencies once.
-        let cursor = 0, authorData = null;
-        while (cursor < queue.length) {
-          const start = cursor;
-          while (cursor < queue.length) {
-            const o = queue[cursor++], n = resolve(o.hash),
-              source = n.params.file ? null : objectReference(n.params.object, n);
-            if (source) enqueue(source.nativeHash);
-            for (const [key, value] of Object.entries(n.params))
+        const selectedNodes = refs(ids), slotByHash = new Map(all.map((o, i) => [o.hash, i]));
+        const nodeByHash = new Map(nodes.map(n => [n.nativeHash, n]));
+        const extraRefs = [], objectAuthors = [], eNodes = new Array(all.length);
+        for (let i = 0; i < all.length; i++) {
+          const o = all[i], n = nodeByHash.get(o.hash);
+          const par = o.parent != null && slotByHash.has(o.parent) ? slotByHash.get(o.parent) : 0xffffffff;
+          const src = n && !n.params?.file ? objectReference(n.params?.object, n) : null;
+          const instSrc = src && slotByHash.has(src.nativeHash) ? slotByHash.get(src.nativeHash) : 0xffffffff;
+          const extraStart = extraRefs.length;
+          if (n?.params) {
+            for (const [key, value] of Object.entries(n.params)) {
               if (FramePlugins.referenceField(n.type, key)) {
                 const ref = objectReference(value);
-                if (ref) enqueue(ref.nativeHash);
+                if (ref && slotByHash.has(ref.nativeHash)) extraRefs.push(slotByHash.get(ref.nativeHash));
               }
-            for (const row of o.authoring?.instanceCloud || []) enqueue(row.source);
-            for (const record of o.authoring?.authorData?.records || []) links(record);
+            }
           }
-          authorData = closure(queue, start);
-          for (const record of authorData?.records || []) {
-            if (visited.has(record.id)) continue;
-            visited.add(record.id);
-            links(record);
+          for (const row of o.authoring?.instanceCloud || []) {
+            if (slotByHash.has(row.source)) extraRefs.push(slotByHash.get(row.source));
           }
+          if (o.authoring?.authorData) objectAuthors.push({ slot: i, envelope: o.authoring.authorData });
+          eNodes[i] = { id: o.hash, parent: par, instanceSource: instSrc, targetRef: 0xffffffff, clonerTarget: 0xffffffff,
+            flags: 0, extraRefOffset: extraStart, extraRefCount: extraRefs.length - extraStart };
         }
-        return {wanted, authorData};
+        const reqSlots = [];
+        for (const n of selectedNodes) { const sl = slotByHash.get(n.nativeHash); if (sl !== undefined) reqSlots.push(sl); }
+        const root = FrameAuthorData.root();
+        const plan = globalThis.frameWasm.exportSubsetPlan({
+          nodes: eNodes, extraRefs, requestedSlots: reqSlots, rootAuthor: root, objectAuthors
+        });
+        if (plan.status !== 0) throw Error(plan.error || 'Failed to resolve part dependencies');
+        const wanted = new Set();
+        for (const sl of plan.visitOrder) { resolve(all[sl].hash); wanted.add(all[sl].hash); }
+        let authorData = null;
+        if (root && (plan.keptRootAuthorRecordIds.length || plan.keptRootRetiredIds.length)) {
+          const keepIds = new Set(plan.keptRootAuthorRecordIds), keepRet = new Set(plan.keptRootRetiredIds);
+          const retired = (root.retired || []).filter(id => keepRet.has(id));
+          authorData = { ...root, records: (root.records || []).filter(r => keepIds.has(r.id)),
+            ...(retired.length ? { retired } : {}) };
+        }
+        return { wanted, authorData };
       }
       async function exportPartHash(ids){
         await FramePlugins.flush({author:true});await FrameMorph.flush();frameSyncEngineVisibility();await FrameSpline.flush();
@@ -83199,14 +83308,22 @@ return splinePipelinePromise;
         check();
         const format = a.format || 'hash', name = a.name || sceneFileName.replace(/\.[^.]*$/, '') +
           '.' + format;
-        if (!name || /[\x00-\x1f\\/]/.test(name) || !name.toLowerCase().endsWith('.' + format))
-          fail('INVALID_ARGUMENT', 'Expected a filename ending in .' + format);
-        if (a.ids && format !== 'hash')
-          fail('INVALID_ARGUMENT', 'Part export currently requires HASH');
+        const expCheck = globalThis.frameWasm.filePolicy('validateExport', {
+          format, filename: name, hasIds: !!a.ids, strictMaterials: false,
+          materialWarningCount: 0, allowNonHashPartExport: false
+        });
+        if (expCheck.status !== 0)
+          fail('INVALID_ARGUMENT', expCheck.error || 'Expected a filename ending in .' + format);
         if (a.ids) refs(a.ids);
         const matDiag = typeof frameDiagnoseMaterials === 'function' ? frameDiagnoseMaterials(null) : { warningCount: 0, warnings: [] };
-        if (a.strictMaterials && matDiag.warningCount > 0)
-          fail('INVALID_STATE', `Pre-save material check failed with ${matDiag.warningCount} warning(s): ${matDiag.warnings[0].message}`);
+        if (a.strictMaterials) {
+          const matCheck = globalThis.frameWasm.filePolicy('validateExport', {
+            format, filename: name, hasIds: !!a.ids, strictMaterials: true,
+            materialWarningCount: matDiag.warningCount, allowNonHashPartExport: false
+          });
+          if (matCheck.status === 11)
+            fail('INVALID_STATE', `Pre-save material check failed with ${matDiag.warningCount} warning(s): ${matDiag.warnings[0].message}`);
+        }
         if ((format !== 'hash' || a.ids) && typeof FrameScenePrograms !== 'undefined')
           await FrameScenePrograms.runBeforeSave?.({ format, name });
         const blob = await (a.ids ? exportPartHash(a.ids) :
@@ -83256,10 +83373,10 @@ return splinePipelinePromise;
       register('scene.export.read', async a => {
           const t = exportTransfers.get(a.id);
           if (!t) fail('NOT_FOUND', 'Export transfer not found');
-          const offset = a.offset || 0;
-          if (offset > t.blob.size)
-            fail('INVALID_ARGUMENT', 'Offset exceeds file size');
-          const end = Math.min(t.blob.size, offset + (a.length || 1024 * 1024));
+          const offset = a.offset || 0, length = a.length || 1024 * 1024;
+          const rng = globalThis.frameWasm.filePolicy('validateExportRead', { totalBytes: t.blob.size, offset, length });
+          if (rng.status !== 0) fail('INVALID_ARGUMENT', rng.error || 'Offset exceeds file size');
+          const end = rng.end;
           return {
             id: a.id,
             offset,

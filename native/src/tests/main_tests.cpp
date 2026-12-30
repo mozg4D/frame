@@ -63,6 +63,8 @@
 #include "geometry/spline_line_cut.hpp"
 #include "scene/morph_physics.hpp"
 #include "geometry/spline_outline_cage.hpp"
+#include "io/hash_plan.hpp"
+#include "io/file_policy.hpp"
 #include "geometry/spline_patch.hpp"
 #include "geometry/spline_primitives.hpp"
 #include "geometry/spline_sampling.hpp"
@@ -4350,6 +4352,8 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                     wrHdr(badChunk, 3u, hash::K::version, 4u); wr32(badChunk, 1u);
                     wrHdr(badChunk, 4u, hash::K::all, 16u);
                     { u8 w[16]; oidB.toWireBytes(w); badChunk.insert(badChunk.end(), w, w + 16); }
+                    wrHdr(badChunk, 3u, hash::address(oidB, hash::K::indices), 12u);
+                    wr32(badChunk, 0u); wr32(badChunk, 0u); wr32(badChunk, 0u);
                     wrHdr(badChunk, 5u | hash::kFlagChunked, hash::address(oidB, hash::K::positions), 36u);
                     wr64(badChunk, 12u); wr32(badChunk, 12u); wr32(badChunk, 1u); wr32(badChunk, 12u); wr32(badChunk, 0xDEADu);
                     for (int k = 0; k < 12; ++k) badChunk.push_back(0u);
@@ -23142,6 +23146,333 @@ static void testU6aAnimationMorphPhysics(JobSystem& jobs) {
     }
 }
 
+static void testU7aHashPlanAndFilePolicy(JobSystem& jobs) {
+    using namespace frame::hash::plan;
+    using namespace frame::io::policy;
+    auto mkGuid = [](u8 seed) {
+        u8 b[16]{};
+        b[0] = seed;
+        b[15] = static_cast<u8>(seed ^ 0x5Au);
+        return Guid128::fromWireBytes(b);
+    };
+    auto encodeRefs = [](std::initializer_list<std::pair<const char*, const char*>> items) {
+        hash::FrameValue arr{};
+        arr.kind = hash::FrameValue::Kind::Array;
+        for (const auto& [owner, recId] : items) {
+            hash::FrameValue obj{};
+            obj.kind = hash::FrameValue::Kind::Object;
+            hash::FrameValue ov{}; ov.kind = hash::FrameValue::Kind::String; ov.strVal = owner;
+            obj.objectVal.emplace_back("owner", std::move(ov));
+            if (recId) {
+                hash::FrameValue kv{}; kv.kind = hash::FrameValue::Kind::String; kv.strVal = "record";
+                obj.objectVal.emplace_back("kind", std::move(kv));
+                hash::FrameValue iv{}; iv.kind = hash::FrameValue::Kind::String; iv.strVal = recId;
+                obj.objectVal.emplace_back("id", std::move(iv));
+            }
+            arr.arrayVal.push_back(std::move(obj));
+        }
+        std::vector<u8> bytes;
+        hash::encodeFrameValue(arr, bytes);
+        return bytes;
+    };
+    // 1. validateHashDocumentPlan: valid doc, schema v2 reject, singular transform, 20k chain + cycle, XOR overlap, unknown object type
+    {
+        const Guid128 idA = mkGuid(1), idB = mkGuid(2), matId = mkGuid(3), assetId = mkGuid(4), tagId = mkGuid(5);
+        GlobalMeta gm{};
+        gm.hasSchemaVersion = true;
+        gm.schemaVersion = 1u;
+        ObjectMetaRow r0{};
+        r0.id = idA; r0.rawType = 1u; r0.flags = 3u;
+        r0.bits = kObjHasType | kObjHasFlags | kObjHasMatrix | kObjHasPositions | kObjHasIndices;
+        r0.matrixMm = Mat4d::translation({10.0, 20.0, 30.0});
+        ObjectMetaRow r1{};
+        r1.id = idB; r1.parent = idA; r1.rawType = 99u; r1.flags = 3u;
+        r1.bits = kObjHasType | kObjHasParent | kObjHasFlags | kObjHasMatrix;
+        r1.matrixMm = Mat4d::identity();
+        ValidationResult vr{};
+        std::string err;
+        CHECK(validateHashDocumentPlan(gm, std::array{r0, r1}, {}, std::array{matId}, std::array{assetId}, std::array{tagId}, vr, &err) == Status::Ok &&
+              vr.resolvedTypes.size() == 2u && vr.resolvedTypes[0] == 1u && vr.resolvedTypes[1] == 0u &&
+              vr.ignoredFeatures.size() == 1u && vr.ignoredFeatures[0].kind == IgnoredFeatureKind::ObjectType,
+              "U7a validateHashDocumentPlan accepts valid hierarchy and records unknown object type");
+
+        GlobalMeta badVer = gm; badVer.schemaVersion = 2u;
+        CHECK(validateHashDocumentPlan(badVer, std::array{r0}, {}, {}, {}, {}, vr, &err) == Status::UnsupportedSchema,
+              "U7a validateHashDocumentPlan rejects unsupported schema version");
+
+        ObjectMetaRow badMat = r0;
+        badMat.matrixMm.m[0] = 0.0; badMat.matrixMm.m[1] = 0.0; badMat.matrixMm.m[2] = 0.0; // zero column -> singular
+        CHECK(validateHashDocumentPlan(gm, std::array{badMat}, {}, {}, {}, {}, vr, &err) == Status::InvalidTransform &&
+              vr.failedObjectIndex == 0u,
+              "U7a validateHashDocumentPlan rejects singular affine transform");
+
+        // Duplicate owner ID & zero ID
+        ObjectMetaRow dup = r1; dup.id = idA;
+        CHECK(validateHashDocumentPlan(gm, std::array{r0, dup}, {}, {}, {}, {}, vr, &err) == Status::InvalidObjects,
+              "U7a validateHashDocumentPlan rejects duplicate object IDs");
+        ObjectMetaRow zeroObj = r0; zeroObj.id = Guid128{};
+        CHECK(validateHashDocumentPlan(gm, std::array{zeroObj}, {}, {}, {}, {}, vr, &err) == Status::InvalidObjects,
+              "U7a validateHashDocumentPlan rejects zero object ID");
+
+        // Deep 20k chain (iterative stack safety) + cycle rejection
+        std::vector<ObjectMetaRow> chain(20000);
+        for (u32 i = 0; i < 20000u; ++i) {
+            u8 b[16]{};
+            b[0] = static_cast<u8>((i + 1u) & 0xffu);
+            b[1] = static_cast<u8>(((i + 1u) >> 8) & 0xffu);
+            b[2] = static_cast<u8>(((i + 1u) >> 16) & 0xffu);
+            chain[i].id = Guid128::fromWireBytes(b);
+            chain[i].rawType = 0u;
+            chain[i].bits = kObjHasType | (i > 0u ? kObjHasParent : 0u);
+            if (i > 0u) chain[i].parent = chain[i - 1u].id;
+        }
+        CHECK(validateHashDocumentPlan(gm, chain, {}, {}, {}, {}, vr, &err) == Status::Ok,
+              "U7a validateHashDocumentPlan handles 20k deep hierarchy iteratively without overflow");
+        chain[0].parent = chain.back().id;
+        chain[0].bits |= kObjHasParent;
+        CHECK(validateHashDocumentPlan(gm, chain, {}, {}, {}, {}, vr, &err) == Status::HierarchyCycle,
+              "U7a validateHashDocumentPlan rejects 20k-node parent cycle");
+
+        // XOR plugin-record address overlap vs native object field & material field
+        ObjectMetaRow withPr = r0;
+        withPr.bits |= kObjHasPlugin;
+        withPr.pluginRecStart = 0u;
+        withPr.pluginRecCount = 1u;
+        PluginRecordDecl prObj{hash::K::type, 0u, true}; // idA ^ K::type overlaps native type slot!
+        CHECK(validateHashDocumentPlan(gm, std::array{withPr}, std::array{prObj}, std::array{matId}, {}, {}, vr, &err) == Status::PluginAddressOverlap,
+              "U7a validateHashDocumentPlan rejects plugin record colliding with native object field");
+        PluginRecordDecl prMat{idA ^ (matId ^ hash::K::maps), 0u, true}; // idA ^ prMat.key == matId ^ K::maps!
+        CHECK(validateHashDocumentPlan(gm, std::array{withPr}, std::array{prMat}, std::array{matId}, {}, {}, vr, &err) == Status::PluginAddressOverlap,
+              "U7a validateHashDocumentPlan rejects plugin record colliding with native material field");
+        PluginRecordDecl prNonFinite{mkGuid(99), 0u, false};
+        CHECK(validateHashDocumentPlan(gm, std::array{withPr}, std::array{prNonFinite}, {}, {}, {}, vr, &err) == Status::InvalidMetadata,
+              "U7a validateHashDocumentPlan rejects non-finite plugin record values");
+    }
+
+    // 2. computeIndexVersion & diffFileIndexes
+    {
+        const Guid128 idA = mkGuid(10), idB = mkGuid(11);
+        const std::vector<RecordSignatureRow> rA = {
+            {idA ^ hash::K::name, "sigN1"},
+            {idA ^ hash::K::matrix, "sigM1"},
+            {hash::K::camera, "cam1"},
+        };
+        const std::vector<RecordSignatureRow> rARev = {rA[2], rA[1], rA[0]};
+        const std::string v1 = computeIndexVersion(rA);
+        const std::string v2 = computeIndexVersion(rARev);
+        CHECK(v1.size() == 64u && v1 == v2, "U7a computeIndexVersion is 64-hex SHA-256 and order-independent");
+
+        const std::vector<RecordSignatureRow> rB = {
+            {idA ^ hash::K::name, "sigN2"},
+            {idA ^ hash::K::matrix, "sigM1"},
+            {idB ^ hash::K::name, "sigB"},
+            {hash::K::camera, "cam2"},
+        };
+        std::vector<IndexDiffRow> diff;
+        diffFileIndexes(rA, std::array{idA}, rB, std::array{idA, idB}, diff);
+        bool sawModA = false, sawAddB = false, sawCam = false;
+        for (const auto& d : diff) {
+            if (d.id == idA && d.action == DiffAction::Modified && d.fieldMask == (1u << 1)) sawModA = true;
+            if (d.id == idB && d.action == DiffAction::Added) sawAddB = true;
+            if (d.id == hash::K::camera && d.action == DiffAction::Record && globalKeyFieldName(d.globalFieldIdx) == "camera") sawCam = true;
+        }
+        CHECK(sawModA && sawAddB && sawCam, "U7a diffFileIndexes reports exact owner field mask, added owner and global camera record");
+    }
+
+    // 3. planExportSubset: transitive dependencies, promoted root + inherited material, BFS visitOrder vs authored keptSlots, AuthorClosure + retired tombstones
+    {
+        const Guid128 gParent = mkGuid(20), gChild = mkGuid(21), gSrc = mkGuid(22), gAim = mkGuid(23), gCol = mkGuid(24);
+        std::vector<ExportNodeRow> nodes(5);
+        nodes[0] = {gSrc,    kInvalidU32, kInvalidU32, kInvalidU32, kInvalidU32, kExportNodeOwnMaterial, 0u, 0u};
+        nodes[1] = {gParent, kInvalidU32, kInvalidU32, kInvalidU32, kInvalidU32, kExportNodeOwnMaterial, 0u, 0u};
+        nodes[2] = {gChild,  1u,          0u,          3u,          kInvalidU32, 0u,                     0u, 1u};
+        nodes[3] = {gAim,    kInvalidU32, kInvalidU32, kInvalidU32, kInvalidU32, 0u,                     0u, 0u};
+        nodes[4] = {gCol,    kInvalidU32, kInvalidU32, kInvalidU32, kInvalidU32, 0u,                     0u, 0u};
+        const u32 extraRefs[] = {4u};
+
+        frame::AuthorEnvelope rootEnv{};
+        {
+            frame::AuthorRecord rRoot{};
+            rRoot.id = "r.root"; rRoot.kind = "data"; rRoot.format = "f.test"; rRoot.payloadVersion = 1.0; rRoot.ordinal = 0u;
+            rRoot.rawRefsValue = encodeRefs({{"scene", "r.retired"}});
+            rootEnv.records["r.root"] = std::move(rRoot);
+            rootEnv.retired.insert("r.retired");
+        }
+        frame::AuthorEnvelope childEnv{};
+        {
+            frame::AuthorRecord rChild{};
+            rChild.id = "r.child"; rChild.kind = "data"; rChild.format = "f.test"; rChild.payloadVersion = 1.0; rChild.ordinal = 0u;
+            rChild.rawRefsValue = encodeRefs({{"scene", "r.root"}});
+            childEnv.records["r.child"] = std::move(rChild);
+        }
+        const frame::AuthorEnvelope* objEnvs[5] = {nullptr, nullptr, &childEnv, nullptr, nullptr};
+
+        ExportSubsetResult sub{};
+        std::string err;
+        CHECK(planExportSubset(nodes, extraRefs, std::array{2u}, &rootEnv, objEnvs, sub, &err) == Status::Ok &&
+              sub.keptSlots == std::vector<u32>({0u, 2u, 3u, 4u}) &&
+              sub.visitOrder == std::vector<u32>({2u, 0u, 3u, 4u}) &&
+              sub.promotedRoots == std::vector<u32>({2u}) &&
+              sub.inheritMatFor == std::vector<u32>({2u}) &&
+              sub.keptRootAuthorRecordIds == std::vector<std::string>({"r.root"}) &&
+              sub.keptRootRetiredIds == std::vector<std::string>({"r.retired"}),
+              "U7a planExportSubset resolves authored/BFS order, promoted roots, inherited material, author closure and retired tombstones");
+
+        nodes[2].flags |= kExportNodeSplineError;
+        CHECK(planExportSubset(nodes, extraRefs, std::array{2u}, nullptr, {}, sub, &err) == Status::InvalidObjects,
+              "U7a planExportSubset rejects selected node with spline error");
+    }
+
+    // 4. encodeShareUrl & decodeShareUrl (modes 0/1/2 + strict rejection)
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.ensureDefaultMaterial();
+        EntityCreateDesc d{}; d.name = "ShareCube"; d.kind = EntityKind::ParamSolid;
+        sc.createEntity(d);
+        sc.evaluateHierarchy(jobs);
+        std::vector<u8> rawHash;
+        CHECK(hash::exportSceneToHash(sc, meshes, rawHash, 1000.0, true), "U7a share fixture exports HASH");
+
+        std::string url, err;
+        CHECK(encodeShareUrl(rawHash, "https://mozg4d.github.io/frame/", url, &err) == Status::Ok &&
+              url.starts_with("https://mozg4d.github.io/frame/#scene=v1."),
+              "U7a encodeShareUrl produces canonical #scene=v1. URL");
+
+        std::vector<u8> dec0, dec2;
+        CHECK(decodeShareUrl(url, 0u, dec0, &err) == Status::Ok && dec0 == rawHash,
+              "U7a decodeShareUrl mode=0 round-trips full URL");
+        const size_t eqPos = url.find("#scene=");
+        const std::string v1Tok = url.substr(eqPos + 7u);
+        CHECK(decodeShareUrl(v1Tok, 2u, dec2, &err) == Status::Ok && dec2 == rawHash,
+              "U7a decodeShareUrl mode=2 round-trips strict v1 token");
+
+        std::vector<u8> badOut;
+        CHECK(decodeShareUrl("https://mozg4d.github.io/frame/#scene=" + v1Tok + "&scene=" + v1Tok, 0u, badOut, &err) == Status::InvalidShareLink &&
+              decodeShareUrl(v1Tok + "=", 2u, badOut, &err) == Status::InvalidShareLink &&
+              decodeShareUrl("notv1.abc", 2u, badOut, &err) == Status::InvalidShareLink &&
+              decodeShareUrl("!!!", 1u, badOut, &err) == Status::InvalidShareLink,
+              "U7a decodeShareUrl rejects duplicate fragments, padded base64url, non-v1 token and invalid legacy base64");
+    }
+
+    // 5. file_policy: extensions, containment/DOS names, dependency digest, cycles, export/read/request/sync, playerAssets
+    {
+        CHECK(isSupportedModelExtension("part.HASH") && isSupportedModelExtension("dir/mesh.glb?v=2#top") &&
+              isSupportedModelExtension("a.3mf") && !isSupportedModelExtension("evil.exe") && !isSupportedModelExtension("readme.txt"),
+              "U7a isSupportedModelExtension matches canonical 12 formats");
+
+        std::string norm, err;
+        CHECK(normalizeContainedRelativePath("parts\\sub/./bolt/../nut.hash", false, norm, &err) == FileError::Ok && norm == "parts/sub/nut.hash",
+              "U7a normalizeContainedRelativePath normalizes clean relative paths");
+        CHECK(normalizeContainedRelativePath("../up/a.hash", false, norm, &err) == FileError::OutsideContainment &&
+              normalizeContainedRelativePath("../up/a.hash", true, norm, &err) == FileError::Ok && norm == "../up/a.hash",
+              "U7a normalizeContainedRelativePath enforces containment flag");
+        for (const char* bad : {"", "/abs.hash", "C:/a.hash", "a:stream.hash", "CON", "sub/NUL.png", "COM1.hash", "LPT9", "a\x01b.hash"}) {
+            CHECK(normalizeContainedRelativePath(bad, true, norm, &err) != FileError::Ok,
+                  "U7a normalizeContainedRelativePath rejects unsafe or Windows DOS reserved path");
+        }
+
+        const std::pair<std::string_view, std::string_view> p1[] = {{"b.hash", "v2"}, {"a.hash", "v1"}};
+        const std::pair<std::string_view, std::string_view> p2[] = {{"a.hash", "v1"}, {"b.hash", "v2"}};
+        const std::string d1 = computeDependencyDigest(p1), d2 = computeDependencyDigest(p2);
+        CHECK(d1 == d2 && d1.starts_with("dependencies:") && d1.size() == 29u &&
+              computeDependencyDigest(std::span{p1, 1u}) == "v2",
+              "U7a computeDependencyDigest is deterministic, order-independent and preserves single-file signature");
+
+        const std::pair<u32, u32> dag[] = {{0u, 1u}, {1u, 2u}, {0u, 2u}};
+        const std::pair<u32, u32> cyc[] = {{0u, 1u}, {1u, 2u}, {2u, 0u}};
+        CHECK(validateFileGraphCycles(3u, dag, &err) == FileError::Ok &&
+              validateFileGraphCycles(3u, cyc, &err) == FileError::CyclicDependency,
+              "U7a validateFileGraphCycles accepts DAG and rejects 3-node cycle");
+
+        u64 endOff = 0u;
+        CHECK(validateExportRequest("hash", "part.hash", true, true, 0u, false, &err) == FileError::Ok &&
+              validateExportRequest("glb", "part.glb", true, false, 0u, false, &err) == FileError::InvalidArgument &&
+              validateExportRequest("hash", "part.hash", false, true, 2u, false, &err) == FileError::MaterialUnresolved &&
+              validateExportReadRange(100u, 80, 50, endOff, &err) == FileError::Ok && endOff == 100u &&
+              validateExportReadRange(100u, 101, 1, endOff, &err) == FileError::InvalidArgument &&
+              validateExportReadRange(100u, 0, 0, endOff, &err) == FileError::InvalidArgument &&
+              validateFileRequest("saveAs", &err) == FileError::Ok &&
+              validateFileRequest("delete", &err) == FileError::InvalidArgument,
+              "U7a export, export.read and file.request policies enforce exact bounds");
+
+        const auto syncConflict = evaluateProjectSync(true, true, true, false, "v1", "v2", "", "", &err);
+        const auto syncReloadBad = evaluateProjectSync(true, false, true, true, "v1", "v2", "stale", "v2", &err);
+        const auto syncReloadOk = evaluateProjectSync(true, false, true, true, "v1", "v2", "v1", "v2", &err);
+        CHECK(syncConflict.error == FileError::FileConflict && syncConflict.isConflict &&
+              syncReloadBad.error == FileError::FileConflict &&
+              syncReloadOk.error == FileError::Ok && syncReloadOk.shouldReload,
+              "U7a evaluateProjectSync enforces conflict and CAS reload tokens");
+
+        hash::FrameValue vOk{};
+        vOk.kind = hash::FrameValue::Kind::Object;
+        auto mkArr = [](std::initializer_list<const char*> items) {
+            hash::FrameValue a{}; a.kind = hash::FrameValue::Kind::Array;
+            for (const char* s : items) {
+                hash::FrameValue sv{}; sv.kind = hash::FrameValue::Kind::String; sv.strVal = s;
+                a.arrayVal.push_back(std::move(sv));
+            }
+            return a;
+        };
+        vOk.objectVal.push_back({"resources", mkArr({"img/a.png", "img/a.png"})});
+        vOk.objectVal.push_back({"plugins", mkArr({"demo-plugin"})});
+        vOk.objectVal.push_back({"stock", mkArr({"car", "human"})});
+        PlayerAssetsSpec spec{};
+        const PlayerAssetsRecordRef recOk{"assets", 1.0, &vOk};
+        CHECK(parsePlayerAssetsRecords(std::span{&recOk, 1u}, spec, &err) == FileError::Ok &&
+              spec.resources.size() == 1u && spec.plugins.size() == 1u && spec.needCar && spec.needHuman,
+              "U7a parsePlayerAssetsRecords deduplicates valid v1 declarations");
+        const PlayerAssetsRecordRef recBadVer{"assets", 2.0, &vOk};
+        CHECK(parsePlayerAssetsRecords(std::span{&recBadVer, 1u}, spec, &err) == FileError::InvalidPlayerAssets,
+              "U7a parsePlayerAssetsRecords rejects version != 1");
+    }
+
+    // 6. Desktop CommandBus: retired shadowed scene.new/open/merge run through HostViewportAccessor + share & subset export round-trip
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::HostViewportAccessor host{};
+        int newCalls = 0, shareCalls = 0, mergeCalls = 0;
+        host.onNewScene = [&]() -> editor::CommandResult {
+            ++newCalls;
+            sc.clear();
+            ms.clear();
+            sc.ensureDefaultMaterial();
+            return {true, "Cleared via host hook"};
+        };
+        host.onOpenShareUrl = [&](std::string_view url) -> editor::CommandResult {
+            ++shareCalls;
+            hash::HashImportResult imp{};
+            if (!hash::importShareUrlToScene(url, sc, ms, jobs, imp)) return {false, "Invalid share URL"};
+            return {true, "Loaded share URL"};
+        };
+        host.onLoadSceneFile = [&](const std::filesystem::path&, bool merge, std::span<const u8>, const std::string&) -> editor::CommandResult {
+            if (merge) ++mergeCalls;
+            return {true, "Loaded via host hook"};
+        };
+        editor::registerCanonicalFrameAiCommands(bus, sc, &ms, nullptr, host);
+        const auto cr = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("U7Box")}});
+        CHECK(cr.ok && cr.affectedEntity.isValid(), "U7a Desktop fixture created");
+        const auto sh = bus.dispatch("scene.share", {});
+        std::string shareUrl;
+        if (sh.ok && sh.value) {
+            for (const auto& [k, v] : sh.value->root.objectVal) {
+                if (k == "url" && v.kind == hash::FrameValue::Kind::String) shareUrl = v.strVal;
+            }
+        }
+        CHECK(sh.ok && shareUrl.starts_with("https://mozg4d.github.io/frame/#scene=v1."),
+              "U7a Desktop scene.share emits canonical v1 share URL");
+        CHECK(bus.dispatch("scene.new", {}).ok && newCalls == 1 && sc.count() == 0u,
+              "U7a Desktop scene.new routes through HostViewportAccessor without shadowed override");
+        CHECK(bus.dispatch("scene.open", {{"url", shareUrl}}).ok && shareCalls == 1 && sc.count() == 1u,
+              "U7a Desktop scene.open routes share URL through HostViewportAccessor");
+        CHECK(bus.dispatch("scene.merge", {{"url", std::string("models/dummy.hash")}}).ok && mergeCalls == 1,
+              "U7a Desktop scene.merge routes file URL through HostViewportAccessor");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -23154,6 +23485,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU4nReplicaGraph(jobs);
     testU4oModelingAndAudit();
     testU6aAnimationMorphPhysics(jobs);
+    testU7aHashPlanAndFilePolicy(jobs);
     {
         SceneStore scene;
         EntityCreateDesc owner{};

@@ -3145,6 +3145,57 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     check('U6a physics config survives HASH roundtrip',afterRt.config?.substeps===1&&afterRt.config?.defaultMass===1,afterRt);
   });
 
+  add('io/u7a-hash-subset-share-export-parity','io',async()=>{
+    // 1. scene.share -> scene.new -> scene.open({url}) & scene.merge({url}) through unified core
+    const src=(await create('cube','U7Source')).hash;
+    await call('transform.apply',{ids:[src],position:[40,0,0]});
+    const grp=(await create('group','U7OuterGroup')).hash;
+    await call('transform.apply',{ids:[grp],position:[0,30,0]});
+    const inst=(await create('instance','U7Inst',{parent:grp,params:{object:src}})).hash;
+    await call('transform.apply',{ids:[inst],position:[0,0,15]});
+    const beforeInstWorld=(await object(inst)).worldMatrix;
+
+    const shared=await call('scene.share');
+    check('U7a scene.share produces canonical #scene=v1. URL',
+      typeof shared?.url==='string'&&shared.url.includes('#scene=v1.'),shared);
+    await call('scene.new');
+    check('U7a scene.new resets document cleanly',(await inspect()).objects.length===0);
+    await call('scene.open',{url:shared.url});
+    const afterOpen=(await inspect()).objects;
+    check('U7a scene.open({url}) restores all 3 objects',afterOpen.length===3,afterOpen);
+    await rejected('scene.open',{url:shared.url+'&scene=v1.dup'});
+    const liveObjs=(await inspect()).objects;
+    const liveInst=liveObjs.find(o=>o.name==='U7Inst');
+    check('U7a found restored Instance for subset export',!!liveInst,liveObjs);
+
+    // 2. Partial HASH export (ids=[inst]) pulls in source dependency, promotes inst to root keeping world frame, and supports chunked read + range rejection
+    const exp=await call('scene.export',{format:'hash',ids:[liveInst.hash],transfer:true,includeData:true});
+    const tid=exp?.transfer?.id||exp?.id;
+    check('U7a subset scene.export returns valid bytes and transfer id',
+      typeof exp?.base64==='string'&&exp.base64.length>16&&typeof tid==='string',exp);
+    const totalBytes=exp.bytes??decode64(exp.base64).length;
+    const chunk=await call('scene.export.read',{id:tid,offset:0,length:totalBytes+64});
+    check('U7a scene.export.read clamps length cleanly at EOF',
+      chunk?.eof===true&&chunk?.base64===exp.base64,chunk);
+    await rejected('scene.export.read',{id:tid,offset:totalBytes+1,length:1});
+    await call('scene.export.release',{id:tid});
+
+    // Re-open exported subset and verify promoted root + Instance source dependency preserved
+    await call('scene.open',{name:'u7a-subset.hash',base64:exp.base64});
+    const subObjs=(await inspect()).objects;
+    const subInst=subObjs.find(o=>o.name==='U7Inst');
+    const subSrc=subObjs.find(o=>o.name==='U7Source');
+    check('U7a subset export includes Instance source dependency and excludes outer Group',
+      subObjs.length===2&&!!subInst&&!!subSrc&&!subObjs.some(o=>o.name==='U7OuterGroup'),subObjs);
+    check('U7a subset export promotes child to root preserving world placement',
+      !subInst.parent&&closeVector(subInst.worldMatrix.slice(12,15),beforeInstWorld.slice(12,15),1e-4),
+      {subWorld:subInst?.worldMatrix,beforeInstWorld});
+
+    // 3. Export & file request rejection checks
+    await rejected('scene.file.request',{action:'invalid_action'});
+    await rejected('scene.export',{format:'invalid_fmt'});
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

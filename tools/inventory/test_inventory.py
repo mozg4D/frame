@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -1190,6 +1190,43 @@ class InventoryTests(unittest.TestCase):
                 require_physics_links(p_pc, p_web, p_objs, set(p_abis), p_abis, set(p_abis) - {missing})
         with self.assertRaises(ValueError):
             require_physics_links(p_pc, p_web, p_objs - {'physics_edit.cpp'}, set(p_abis), p_abis, set(p_abis))
+
+    def test_u7a_hash_plan_and_file_policy_link_proof(self):
+        hp_pc = {'frame::hash::plan::validateHashDocumentPlan',
+                 'frame::hash::plan::planExportSubset',
+                 'frame::hash::plan::encodeShareUrl',
+                 'frame::hash::plan::decodeShareUrl'}
+        hp_web = {'frame::hash::plan::computeIndexVersion',
+                  'frame::hash::plan::diffFileIndexes',
+                  'frame::hash::plan::planExportSubset'}
+        hp_objs = {'hash_plan.cpp', 'hash_codec.cpp', 'frame_ai_tools.cpp'}
+        hp_abis = ['frame_wasm_hash_validate_plan_v1',
+                   'frame_wasm_hash_index_diff_v1',
+                   'frame_wasm_export_subset_plan_v1',
+                   'frame_wasm_share_link_v1']
+        hproof = require_hash_plan_links(hp_pc, hp_web, hp_objs, set(hp_abis), hp_abis, set(hp_abis))
+        self.assertEqual(hproof['wasmExports'], hp_abis)
+        for missing in hp_abis:
+            with self.assertRaises(ValueError):
+                require_hash_plan_links(hp_pc, hp_web, hp_objs, set(hp_abis), hp_abis, set(hp_abis) - {missing})
+        with self.assertRaises(ValueError):
+            require_hash_plan_links(hp_pc, hp_web, hp_objs - {'hash_plan.cpp'}, set(hp_abis), hp_abis, set(hp_abis))
+
+        fp_pc = {'frame::io::policy::computeDependencyDigest',
+                 'frame::io::policy::parsePlayerAssetsRecords',
+                 'frame::io::policy::parsePlayerAssetsEnvelopes',
+                 'frame::io::policy::validateExportRequest'}
+        fp_web = set()
+        fp_objs = {'file_policy.cpp', 'file_instance.cpp', 'player_overlay.cpp', 'frame_ai_tools.cpp'}
+        fp_abis = ['frame_wasm_file_policy_v1',
+                   'frame_wasm_player_assets_v1']
+        fproof = require_file_policy_links(fp_pc, fp_web, fp_objs, set(fp_abis), fp_abis, set(fp_abis))
+        self.assertEqual(fproof['wasmExports'], fp_abis)
+        for missing in fp_abis:
+            with self.assertRaises(ValueError):
+                require_file_policy_links(fp_pc, fp_web, fp_objs, set(fp_abis), fp_abis, set(fp_abis) - {missing})
+        with self.assertRaises(ValueError):
+            require_file_policy_links(fp_pc, fp_web, fp_objs - {'file_policy.cpp'}, set(fp_abis), fp_abis, set(fp_abis))
 
 
 if __name__ == '__main__':

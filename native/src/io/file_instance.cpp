@@ -5,6 +5,7 @@
 #include "editor/command_reply.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "io/extra_io.hpp"
+#include "io/file_policy.hpp"
 #include "io/gltf_io.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
@@ -65,22 +66,10 @@ std::string hexSignature(u64 hash) {
 
 std::string dependencyVersion(const DependencySignatures& dependencies) {
     if (dependencies.empty()) return {};
-    if (dependencies.size() == 1u) return dependencies.begin()->second;
-    u64 hash = 14695981039346656037ull;
-    const auto mix = [&](std::string_view value) {
-        for (const unsigned char c : value) {
-            hash ^= c;
-            hash *= 1099511628211ull;
-        }
-        // Paths and signatures cannot contain NUL; frame each field independently.
-        hash ^= 0u;
-        hash *= 1099511628211ull;
-    };
-    for (const auto& [path, signature] : dependencies) {
-        mix(path);
-        mix(signature); // An absent/unreadable dependency is a distinct version too.
-    }
-    return "dependencies:" + hexSignature(hash);
+    std::vector<std::pair<std::string_view, std::string_view>> pairs;
+    pairs.reserve(dependencies.size());
+    for (const auto& [path, sig] : dependencies) pairs.emplace_back(path, sig);
+    return policy::computeDependencyDigest(pairs);
 }
 
 const std::string& observedFileSignature(const std::filesystem::path& path,
@@ -114,8 +103,10 @@ bool resolveContainedRelativePath(const std::filesystem::path& parentDir,
                                   const std::filesystem::path& containmentRoot,
                                   std::string_view relUtf8,
                                   std::filesystem::path& outResolved) {
+    std::string normalized;
+    if (policy::normalizeContainedRelativePath(relUtf8, true, normalized) != policy::FileError::Ok) return false;
     if (hasUnsafeRelativePathSyntax(relUtf8, true)) return false;
-    const std::filesystem::path relPath = pathFromUtf8(relUtf8);
+    const std::filesystem::path relPath = pathFromUtf8(normalized);
     if (relPath.is_absolute() || relPath.has_root_name() || relPath.has_root_directory()) {
         return false;
     }

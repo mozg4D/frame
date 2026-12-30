@@ -214,6 +214,9 @@ struct HostViewportAccessor {
     std::shared_ptr<io::FileInstanceManager> projectFiles;
     std::function<io::FileUpdate(bool)> refreshLinkedParts;
     std::function<void(const std::filesystem::path&)> onSaved;
+    std::function<CommandResult()> onNewScene{};
+    std::function<CommandResult(const std::filesystem::path& path, bool merge, std::span<const u8> memBytes, const std::string& displayName)> onLoadSceneFile{};
+    std::function<CommandResult(std::string_view shareUrl)> onOpenShareUrl{};
     std::function<bool(const TextureAssetRecord&, std::vector<u8>&, u32&, u32&)> decodeImage{};
     std::function<bool(const Guid128&)> textureHasAlpha{};
 };

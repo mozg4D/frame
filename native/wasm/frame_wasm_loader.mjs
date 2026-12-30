@@ -3826,6 +3826,30 @@ export async function loadFrameWasm(wasmSource) {
         physicsPlan(op, opts = {}) {
             return morphHelpers.physicsPlan(ex, allocBytes, takeBytesHandle, op, opts);
         },
+        hashValidatePlan(opts = {}) {
+            return morphHelpers.hashValidatePlan(ex, allocBytes, takeBytesHandle, opts);
+        },
+        hashIndexVersion(records) {
+            return morphHelpers.hashIndexVersion(ex, allocBytes, takeBytesHandle, records);
+        },
+        hashIndexDiff(beforeRecs, beforeOwners, afterRecs, afterOwners) {
+            return morphHelpers.hashIndexDiff(ex, allocBytes, takeBytesHandle, beforeRecs, beforeOwners, afterRecs, afterOwners);
+        },
+        exportSubsetPlan(opts = {}) {
+            return morphHelpers.exportSubsetPlan(ex, allocBytes, takeBytesHandle, opts);
+        },
+        shareEncode(rawBytes, baseUrl = 'https://mozg4d.github.io/frame/') {
+            return morphHelpers.shareEncode(ex, allocBytes, takeBytesHandle, rawBytes, baseUrl);
+        },
+        shareDecode(token, mode = 0) {
+            return morphHelpers.shareDecode(ex, allocBytes, takeBytesHandle, token, mode);
+        },
+        filePolicy(op, opts = {}) {
+            return morphHelpers.filePolicy(ex, allocBytes, takeBytesHandle, op, opts);
+        },
+        playerAssets(records) {
+            return morphHelpers.playerAssets(ex, allocBytes, takeBytesHandle, records);
+        },
 
         authorLedger(words) {
             if (!Array.isArray(words)) return 'Invalid author ledger packet';
@@ -6691,6 +6715,13 @@ export async function loadFrameWasm(wasmSource) {
                 u16(v) { grow(2); d.setUint16(o, v & 0xffff, true); o += 2; },
                 u32(v) { grow(4); d.setUint32(o, v >>> 0, true); o += 4; },
                 i32(v) { grow(4); d.setInt32(o, v | 0, true); o += 4; },
+                i64(v) {
+                    grow(8);
+                    const n = Number(v);
+                    d.setUint32(o, n >>> 0, true);
+                    d.setInt32(o + 4, Math.floor(n / 4294967296) | 0, true);
+                    o += 8;
+                },
                 f32(v) { grow(4); d.setFloat32(o, +v, true); o += 4; },
                 f64(v) { grow(8); d.setFloat64(o, +v, true); o += 8; },
                 v3(p) {
@@ -7361,18 +7392,20 @@ export async function loadFrameWasm(wasmSource) {
             animTimedGraph(ex, alloc, takeBytes, opts = {}) {
                 const ID16 = [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
                 const modeCode = opts.mode === 'trajectory' ? 1 : opts.mode === 'cameraLock' ? 2 : 0;
+                const compactNodes = modeCode === 2;
                 const nds = opts.nodes || [], reqs = opts.requestedSlots || [], trs = opts.tracks || [];
                 let keyTotal = 0; for (const tr of trs) keyTotal += tr.keys?.length || 0;
-                const w = Writer(128 + nds.length * 208 + reqs.length * 4 + trs.length * 16 + keyTotal * 64);
+                const w = Writer(128 + nds.length * (compactNodes ? 16 : 208) + reqs.length * 4 + trs.length * 16 + keyTotal * 64);
                 const wM12 = m => { for (const idx of [0,1,2,4,5,6,8,9,10,12,13,14]) w.f64(m[idx]); };
                 w.tag('ANTG'); w.u32(modeCode); w.u32(nds.length); w.u32(reqs.length); w.u32(trs.length);
                 w.u32((opts.sampleCount ?? 32) >>> 0);
-                w.u32(((opts.morphEditActive ? 1 : 0) | (opts.hasSampleFrame ? 2 : 0)) >>> 0);
+                w.u32(((opts.morphEditActive ? 1 : 0) | (opts.hasSampleFrame ? 2 : 0) | (compactNodes ? 4 : 0)) >>> 0);
                 w.u32((opts.cameraSlot ?? 0xffffffff) >>> 0);
                 w.f64(+(opts.timeSecOrFrame ?? 0)); w.f64(+(opts.fps ?? 60)); w.f64(+(opts.startFrame ?? 0)); w.f64(+(opts.endFrame ?? 120));
-                for (const nd of nds) {
+                for (let i = 0; i < nds.length; i++) {
+                    const nd = nds[i];
                     w.u32((nd.parent ?? 0xffffffff) >>> 0); w.u32((nd.targetSlot ?? 0xffffffff) >>> 0); w.u32((nd.flags ?? 0) >>> 0); w.u32(0);
-                    wM12(nd.localMm || ID16); wM12(nd.pivotMm || ID16);
+                    if (!compactNodes) { wM12(nd.localMm || ID16); wM12(nd.pivotMm || ID16); }
                 }
                 for (let i = 0; i < reqs.length; i++) w.u32(reqs[i] >>> 0);
                 if (reqs.length & 1) w.u32(0);
@@ -7500,6 +7533,177 @@ export async function loadFrameWasm(wasmSource) {
                 const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_physics_plan_v1, w.finish()));
                 r.expectTag('PHPX');
                 return { status: r.u32(), error: r.str() };
+            },
+            hashValidatePlan(ex, alloc, takeBytes, opts = {}) {
+                const wG = (w, h) => {
+                    const b = new Uint8Array(16);
+                    if (typeof h === 'string' && h.length === 32) {
+                        for (let i = 0; i < 16; i++) b[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16) || 0;
+                    }
+                    w.raw(b);
+                };
+                const rG = r => { const b = r.sub(16); let s = ''; for (let i = 0; i < 16; i++) s += b[i].toString(16).padStart(2, '0'); return s; };
+                const wM12 = (w, m) => { for (let i = 0; i < 12; i++) w.f64(+(m?.[i] ?? (i === 0 || i === 4 || i === 8 ? 1 : 0))); };
+                const objs = opts.objects || [], precs = opts.pluginRecords || [], mats = opts.materialIds || [], assets = opts.assetIds || [], tags = opts.tagIds || [];
+                const w = Writer(128 + objs.length * 160 + precs.length * 24 + (mats.length + assets.length + tags.length) * 16);
+                const g = opts.global || {};
+                const gf = (g.hasSchemaVersion !== false ? 1 : 0) | (g.hasGlobalParams ? 2 : 0) | (g.globalParamsUnsupported ? 4 : 0) |
+                    (g.materialsListValid !== false ? 8 : 0) | (g.docStringOrAbsent !== false ? 16 : 0) | (g.hasUnits ? 32 : 0) | (g.unitsUnsupported ? 64 : 0);
+                w.tag('HVP1'); w.u32(gf >>> 0); w.u32((g.schemaVersion ?? 1) >>> 0);
+                w.i64(g.globalParamsVersion ?? 1); w.f64(+(g.frame ?? 0)); w.f64(+(g.total ?? 120)); w.f64(+(g.maxLightIntensity ?? Infinity));
+                w.u8(Math.min((g.unitLen ?? 0) >>> 0, 255)); w.u8((g.unit0 ?? 2) & 0xff); w.u8((g.unit1 ?? 2) & 0xff); w.u8(0);
+                w.u32(objs.length); w.u32(precs.length); w.u32(mats.length); w.u32(assets.length); w.u32(tags.length);
+                for (const o of objs) {
+                    wG(w, o.id); wG(w, o.parent);
+                    w.u8((o.rawType ?? 1) & 0xff); w.u8((o.flags ?? 3) & 0xff); w.u16((o.bits ?? 0) & 0xffff);
+                    w.u8((o.badLengths ?? 0) & 0xff); w.u8(Math.min((o.lightCount ?? 0) >>> 0, 255)); w.u16(0);
+                    w.u32((o.pluginRecStart ?? 0) >>> 0); w.u32((o.pluginRecCount ?? 0) >>> 0);
+                    if (o.bits & 8) wM12(w, o.matrix);
+                    if (o.bits & 16) wM12(w, o.pivot);
+                    if (o.bits & 32) wM12(w, o.projection);
+                    if (o.bits & 64) { w.f64(+(o.light?.[0] ?? 0)); w.f64(+(o.light?.[1] ?? 0)); w.f64(+(o.light?.[2] ?? 0)); }
+                }
+                for (const pr of precs) { wG(w, pr.key); const pt = pr.type; w.u8(Number.isInteger(pt) && pt >= 0 && pt <= 255 ? pt : 255); w.u8(pr.valuesFinite !== false ? 1 : 0); }
+                for (const id of mats) wG(w, id);
+                for (const id of assets) wG(w, id);
+                for (const id of tags) wG(w, id);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_hash_validate_plan_v1, w.finish()));
+                r.expectTag('HVPR');
+                const status = r.u32(), failedObjectIndex = r.u32(), error = r.str();
+                const rtLen = r.u32(), resolvedTypes = new Uint8Array(r.sub(rtLen));
+                const ic = r.u32(), ignoredFeatures = [];
+                for (let i = 0; i < ic; i++) ignoredFeatures.push({ owner: rG(r), kind: r.u8(), code: r.u8(), extra: r.u32() });
+                return { status, failedObjectIndex, error, resolvedTypes, ignoredFeatures };
+            },
+            hashIndexVersion(ex, alloc, takeBytes, records) {
+                const list = records instanceof Map ? [...records.entries()] : (records || []);
+                const w = Writer(16 + list.length * 64);
+                const wG = h => { const b = new Uint8Array(16); if (typeof h === 'string' && h.length === 32) for (let i = 0; i < 16; i++) b[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16) || 0; w.raw(b); };
+                w.tag('HID0'); w.u32(list.length);
+                for (const [id, sig] of list) { wG(id); w.str(sig); }
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_hash_index_diff_v1(0, p, n), w.finish()));
+                r.expectTag('HIDV');
+                return r.str();
+            },
+            hashIndexDiff(ex, alloc, takeBytes, beforeRecs, beforeOwners, afterRecs, afterOwners) {
+                const bR = beforeRecs instanceof Map ? [...beforeRecs.entries()] : (beforeRecs || []);
+                const aR = afterRecs instanceof Map ? [...afterRecs.entries()] : (afterRecs || []);
+                const bO = Array.isArray(beforeOwners) ? beforeOwners : [...(beforeOwners || [])], aO = Array.isArray(afterOwners) ? afterOwners : [...(afterOwners || [])];
+                const w = Writer(32 + (bR.length + aR.length) * 64 + (bO.length + aO.length) * 16);
+                const wG = h => { const b = new Uint8Array(16); if (typeof h === 'string' && h.length === 32) for (let i = 0; i < 16; i++) b[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16) || 0; w.raw(b); };
+                const rG = r => { const b = r.sub(16); let s = ''; for (let i = 0; i < 16; i++) s += b[i].toString(16).padStart(2, '0'); return s; };
+                w.tag('HID1'); w.u32(bR.length); w.u32(bO.length); w.u32(aR.length); w.u32(aO.length);
+                for (const [id, sig] of bR) { wG(id); w.str(sig); }
+                for (const id of bO) wG(id);
+                for (const [id, sig] of aR) { wG(id); w.str(sig); }
+                for (const id of aO) wG(id);
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_hash_index_diff_v1(1, p, n), w.finish()));
+                r.expectTag('HIDR');
+                const cnt = r.u32(), rows = new Array(cnt);
+                const acts = ['added', 'removed', 'modified', 'record'];
+                for (let i = 0; i < cnt; i++) rows[i] = { id: rG(r), action: acts[r.u8()] || 'modified', globalFieldIdx: r.u8(), fieldMask: r.u32() };
+                return rows;
+            },
+            exportSubsetPlan(ex, alloc, takeBytes, opts = {}) {
+                const nodes = opts.nodes || [], extraRefs = opts.extraRefs || [], reqSlots = opts.requestedSlots || [];
+                const objAuthors = opts.objectAuthors || [];
+                const w = Writer(64 + nodes.length * 44 + (extraRefs.length + reqSlots.length) * 4);
+                const wG = h => { const b = new Uint8Array(16); if (typeof h === 'string' && h.length === 32) for (let i = 0; i < 16; i++) b[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16) || 0; w.raw(b); };
+                const wEnv = env => {
+                    const recs = env?.records || []; w.u32(recs.length);
+                    for (const rec of recs) {
+                        w.str(rec.id || '');
+                        const refs = rec.refs || []; w.u32(refs.length);
+                        for (const rf of refs) {
+                            const hasRec = (rf.kind === undefined || rf.kind === 'record') && ((rf.id !== undefined && rf.id !== null) || (rf.recordId !== undefined && rf.recordId !== null));
+                            w.u8((rf.unresolved ? 1 : 0) | (hasRec ? 2 : 0));
+                            w.str(rf.owner || '');
+                            if (hasRec) w.str(rf.id ?? rf.recordId);
+                        }
+                    }
+                };
+                w.tag('ESP1'); w.u32(nodes.length); w.u32(extraRefs.length); w.u32(reqSlots.length);
+                w.u32(opts.rootAuthor ? 1 : 0); w.u32(objAuthors.length);
+                for (const nd of nodes) {
+                    wG(nd.id);
+                    w.u32((nd.parent ?? 0xffffffff) >>> 0); w.u32((nd.instanceSource ?? 0xffffffff) >>> 0);
+                    w.u32((nd.targetRef ?? 0xffffffff) >>> 0); w.u32((nd.clonerTarget ?? 0xffffffff) >>> 0);
+                    w.u32((nd.flags ?? 0) >>> 0); w.u32((nd.extraRefOffset ?? 0) >>> 0); w.u32((nd.extraRefCount ?? 0) >>> 0);
+                }
+                for (const x of extraRefs) w.u32(x >>> 0);
+                for (const x of reqSlots) w.u32(x >>> 0);
+                if (opts.rootAuthor) {
+                    wEnv(opts.rootAuthor);
+                    const ret = opts.rootAuthor.retired || [];
+                    w.u32(ret.length); for (const id of ret) w.str(id);
+                }
+                for (const oa of objAuthors) { w.u32(oa.slot >>> 0); wEnv(oa.envelope); }
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_export_subset_plan_v1, w.finish()));
+                r.expectTag('ESPR');
+                const status = r.u32(), error = r.str();
+                const kc = r.u32(), vc = r.u32(), pc = r.u32(), ic = r.u32(), rc = r.u32(), tc = r.u32();
+                const keptSlots = [], visitOrder = [], promotedRoots = [], inheritMatFor = [], keptRootAuthorRecordIds = [], keptRootRetiredIds = [];
+                for (let i = 0; i < kc; i++) keptSlots.push(r.u32());
+                for (let i = 0; i < vc; i++) visitOrder.push(r.u32());
+                for (let i = 0; i < pc; i++) promotedRoots.push(r.u32());
+                for (let i = 0; i < ic; i++) inheritMatFor.push(r.u32());
+                for (let i = 0; i < rc; i++) keptRootAuthorRecordIds.push(r.str());
+                for (let i = 0; i < tc; i++) keptRootRetiredIds.push(r.str());
+                return { status, error, keptSlots, visitOrder, promotedRoots, inheritMatFor, keptRootAuthorRecordIds, keptRootRetiredIds };
+            },
+            shareEncode(ex, alloc, takeBytes, rawBytes, baseUrl = 'https://mozg4d.github.io/frame/') {
+                const raw = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+                const w = Writer(32 + baseUrl.length + raw.byteLength);
+                w.tag('SHRE'); w.str(baseUrl); w.u32(raw.byteLength); w.raw(raw);
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_share_link_v1(0, p, n), w.finish()));
+                r.expectTag('SHRO');
+                return { status: r.u32(), error: r.str(), url: r.str() };
+            },
+            shareDecode(ex, alloc, takeBytes, token, mode = 0) {
+                const s = String(token ?? '');
+                const w = Writer(16 + s.length);
+                w.tag('SHRD'); w.u8(mode & 0xff); w.str(s);
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_share_link_v1(1, p, n), w.finish()));
+                r.expectTag('SHRO');
+                const status = r.u32(), error = r.str(), len = r.u32();
+                return { status, error, bytes: len ? r.sub(len).slice() : new Uint8Array(0) };
+            },
+            filePolicy(ex, alloc, takeBytes, op, opts = {}) {
+                const opMap = { normalizePath: 0, isModelExt: 1, dependencyDigest: 2, checkCycles: 3, validateExport: 4, validateExportRead: 5, validateFileRequest: 6, evaluateSync: 7 };
+                const code = typeof op === 'number' ? op : (opMap[op] ?? 99);
+                const w = Writer(256); w.tag('FPL1');
+                if (code === 0) { w.u8(opts.allowUp ? 1 : 0); w.str(opts.rel ?? ''); }
+                else if (code === 1) { w.str(opts.filename ?? ''); }
+                else if (code === 2) { const ps = opts.pairs || []; w.u32(ps.length); for (const [k, v] of ps) { w.str(k); w.str(v); } }
+                else if (code === 3) { const es = opts.edges || []; w.u32((opts.nodeCount ?? 0) >>> 0); w.u32(es.length); for (const [u, v] of es) { w.u32(u >>> 0); w.u32(v >>> 0); } }
+                else if (code === 4) { w.str(opts.format ?? 'hash'); w.str(opts.filename ?? ''); w.u32(((opts.hasIds ? 1 : 0) | (opts.strictMaterials ? 2 : 0) | (opts.allowNonHashPartExport ? 4 : 0)) >>> 0); w.u32((opts.materialWarningCount ?? 0) >>> 0); }
+                else if (code === 5) { w.u64(opts.totalBytes ?? 0); w.i64(opts.offset ?? 0); w.i64(opts.length ?? 0); }
+                else if (code === 6) { w.str(opts.action ?? ''); }
+                else if (code === 7) { w.u32(((opts.bound ? 1 : 0) | (opts.localDirty ? 2 : 0) | (opts.externalDirty ? 4 : 0) | (opts.isReload ? 8 : 0)) >>> 0); w.str(opts.openBaseVer ?? ''); w.str(opts.diskVer ?? ''); w.str(opts.reqBaseVer ?? ''); w.str(opts.reqDiskVer ?? ''); }
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_file_policy_v1(code, p, n), w.finish()));
+                r.expectTag('FPLR');
+                const status = r.u32(), error = r.str();
+                if (code === 0) return { status, error, normalized: r.str() };
+                if (code === 2) return { status, error, digest: r.str() };
+                if (code === 5) return { status, error, end: r.u64() };
+                if (code === 7) { const nextState = r.u8(), fl = r.u8(); return { status, error, nextState, shouldReload: (fl & 1) !== 0, isConflict: (fl & 2) !== 0 }; }
+                return { status, error };
+            },
+            playerAssets(ex, alloc, takeBytes, records) {
+                const list = records || [];
+                const w = Writer(64 + list.length * 64);
+                w.tag('PLAS'); w.u32(list.length);
+                for (const rec of list) {
+                    w.str(rec.name ?? '');
+                    w.f64(typeof rec.version === 'number' ? rec.version : NaN);
+                    const fv = rec.fvBytes instanceof Uint8Array ? rec.fvBytes : new Uint8Array(0);
+                    w.u32(fv.byteLength); w.raw(fv);
+                }
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_player_assets_v1, w.finish()));
+                r.expectTag('PLAR');
+                const status = r.u32(), error = r.str(), fl = r.u8();
+                const resources = r.strList(), plugins = r.strList(), stock = r.strList();
+                return { status, error, needCar: (fl & 1) !== 0, needHuman: (fl & 2) !== 0, resources, plugins, stock };
             },
         };
     }
