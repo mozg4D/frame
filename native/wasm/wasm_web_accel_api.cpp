@@ -1720,8 +1720,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
         std::memcpy(targetWorld.m, settings + 20, sizeof(targetWorld.m));
         frame::Mat4d clonerWorld{};
         std::memcpy(clonerWorld.m, settings + 36, sizeof(clonerWorld.m));
-        invTargetWorld = frame::Mat4d::inverseAffine(targetWorld);
-        invClonerWorld = frame::Mat4d::inverseAffine(clonerWorld);
+        if (!frame::Mat4d::tryInverseAffine(targetWorld, invTargetWorld) ||
+            !frame::Mat4d::tryInverseAffine(clonerWorld, invClonerWorld)) {
+            setLastError("Singular Cloner surface transform");
+            return 0;
+        }
     }
     frame::ClonerParams p;
     p.mode = (path || surfSample || pathPlanMode) ? frame::ClonerMode::Surface : static_cast<frame::ClonerMode>(settings[0]);

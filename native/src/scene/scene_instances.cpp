@@ -1,5 +1,6 @@
 #include "scene_store_internal.hpp"
 #include "core/expansion_budget.hpp"
+#include "editor/replica_graph.hpp"
 #include "editor/selection.hpp"
 #include "geometry/spline_sampling.hpp"
 #include <cstring>
@@ -113,66 +114,95 @@ EntityId SceneStore::transformParentOf(EntityId id) const {
     return entityIds_[ps];
 }
 
+void SceneStore::ensureConstrainedPoseCache() const {
+    const u32 n = count();
+    if (constrainedPoseCache_.size() == n &&
+        constrainedPoseStructRev_ == structureRevision_ &&
+        constrainedPoseVisRev_ == visibilityRevision_) {
+        return;
+    }
+    constrainedPoseCache_.assign(n, 0u);
+    for (u32 i = 0u; i < n; ++i) {
+        if (kinds_[i] == EntityKind::Camera) constrainedPoseCache_[i] = 1u;
+    }
+    for (const auto& [tRaw, tp] : targetParams_) {
+        const EntityId tid{tRaw};
+        if (!isAlive(tid) || (flags_[handles_.toDense(tid)] & kEntityEnabled) == 0u) continue;
+        const EntityId aimed = findByGuid(tp.targetGuid);
+        if (aimed.isValid() && isAlive(aimed)) {
+            constrainedPoseCache_[handles_.toDense(aimed)] = 1u;
+        }
+    }
+    constrainedPoseStructRev_ = structureRevision_;
+    constrainedPoseVisRev_    = visibilityRevision_;
+}
+
 bool SceneStore::isPoseConstrained(EntityId id) const {
     if (!isAlive(id)) return false;
+    ensureConstrainedPoseCache();
     const u32 slot = handles_.toDense(id);
-    if (kinds_[slot] == EntityKind::Camera) return true;
-    if (targetParams_.empty()) return false;
-    const Guid128& g = guids_[slot];
-    for (const auto& [tRaw, tp] : targetParams_) {
-        if (tp.targetGuid != g) continue;
-        const EntityId tid{tRaw};
-        if (isAlive(tid) && (flags_[handles_.toDense(tid)] & kEntityEnabled) != 0) return true;
-    }
-    return false;
+    return slot < constrainedPoseCache_.size() && constrainedPoseCache_[slot] != 0u;
 }
 
 Mat4d SceneStore::objectRelativeFrame(EntityId source, EntityId target, bool inMm) const {
     if (source == target) return Mat4d::identity();
-    auto localOf = [&](EntityId id) -> Mat4d {
-        const u32 s = handles_.toDense(id);
-        return inMm ? localTransforms_[s].millimetres() : localTransforms_[s].metres();
+    ensureConstrainedPoseCache();
+    const u32 n = count();
+    // Collect only the two ancestor chains (O(depth)) into compact portable replica::SceneNodes.
+    std::vector<u32> chainSlots;
+    chainSlots.reserve(16u);
+    auto appendChain = [&](EntityId start) {
+        EntityId cur = start;
+        u32 guard = 0u;
+        while (cur.isValid() && isAlive(cur) && guard++ < n + 2u) {
+            const u32 s = handles_.toDense(cur);
+            if (std::find(chainSlots.begin(), chainSlots.end(), s) != chainSlots.end()) break;
+            chainSlots.push_back(s);
+            cur = transformParentOf(cur);
+        }
     };
-    auto worldOf = [&](EntityId id) -> Mat4d {
-        if (!id.isValid() || !isAlive(id)) return Mat4d::identity();
-        const u32 s = handles_.toDense(id);
-        return inMm ? worldTransforms_[s].millimetres() : worldTransforms_[s].metres();
-    };
-    struct Step {
-        Mat4d matrix;
-        bool  constrained;
-    };
-    std::unordered_map<u32, Step> from;
-    EntityId cur = source;
-    Mat4d mat = Mat4d::identity();
-    bool constrained = false;
-    u32 guard = 0u;
-    const u32 maxSteps = count() + 2u;
-    while (cur.isValid() && isAlive(cur) && from.find(cur.raw) == from.end() && guard++ < maxSteps) {
-        from.emplace(cur.raw, Step{mat, constrained});
-        constrained = constrained || isPoseConstrained(cur);
-        mat = Mat4d::mulAffine(localOf(cur), mat);
-        cur = transformParentOf(cur);
-        if (cur == target && !constrained) return mat;
-    }
-    from.emplace(EntityId::invalid().raw, Step{mat, constrained});
+    appendChain(source);
+    appendChain(target);
 
-    cur = target;
-    mat = Mat4d::identity();
-    constrained = false;
-    guard = 0u;
-    std::unordered_set<u32> seenTarget;
-    while (from.find(cur.raw) == from.end() && cur.isValid() && isAlive(cur) &&
-           seenTarget.insert(cur.raw).second && guard++ < maxSteps) {
-        constrained = constrained || isPoseConstrained(cur);
-        mat = Mat4d::mulAffine(localOf(cur), mat);
-        cur = transformParentOf(cur);
+    auto localIndex = [&](u32 denseSlot) noexcept -> u32 {
+        for (u32 i = 0u; i < static_cast<u32>(chainSlots.size()); ++i) {
+            if (chainSlots[i] == denseSlot) return i;
+        }
+        return editor::replica::kNone;
+    };
+
+    std::vector<editor::replica::SceneNode> nodes(chainSlots.size());
+    for (u32 i = 0u; i < static_cast<u32>(chainSlots.size()); ++i) {
+        const u32 s = chainSlots[i];
+        auto& rn = nodes[i];
+        const u32 ps = parentSlots_[s];
+        rn.parent = (ps < n && kinds_[ps] != EntityKind::Cloner) ? localIndex(ps) : editor::replica::kNone;
+        rn.kind   = (kinds_[s] == EntityKind::Camera) ? editor::replica::NodeKind::Camera
+                  : (kinds_[s] == EntityKind::Cloner) ? editor::replica::NodeKind::Cloner
+                                                      : editor::replica::NodeKind::Other;
+        if (s < constrainedPoseCache_.size() && constrainedPoseCache_[s] != 0u) {
+            rn.flags |= editor::replica::kConstrainedPose;
+        }
+        rn.localMm = localTransforms_[s].packedMm();
+        rn.worldMm = worldTransforms_[s].packedMm();
     }
-    const auto it = from.find(cur.raw);
-    if (it == from.end() || constrained || it->second.constrained) {
-        return Mat4d::mulAffine(Mat4d::inverseAffine(worldOf(target)), worldOf(source));
+    const u32 srcIdx = (source.isValid() && isAlive(source)) ? localIndex(handles_.toDense(source)) : editor::replica::kNone;
+    const u32 tgtIdx = (target.isValid() && isAlive(target)) ? localIndex(handles_.toDense(target)) : editor::replica::kNone;
+
+    Mat4d relMm = Mat4d::identity();
+    if (!editor::replica::objectRelativeFrame(nodes, srcIdx, tgtIdx, relMm)) {
+        const Mat4d srcW = (source.isValid() && isAlive(source)) ? worldTransforms_[handles_.toDense(source)].millimetres() : Mat4d::identity();
+        const Mat4d tgtW = (target.isValid() && isAlive(target)) ? worldTransforms_[handles_.toDense(target)].millimetres() : Mat4d::identity();
+        Mat4d invTgt = Mat4d::identity();
+        if (Mat4d::tryInverseAffine(tgtW, invTgt)) relMm = Mat4d::mulAffine(invTgt, srcW);
+        else relMm = srcW;
     }
-    return (cur == target) ? it->second.matrix : Mat4d::mulAffine(Mat4d::inverseAffine(mat), it->second.matrix);
+    if (!inMm) {
+        relMm.m[12] *= 0.001;
+        relMm.m[13] *= 0.001;
+        relMm.m[14] *= 0.001;
+    }
+    return relMm;
 }
 
 // =============================================================================
@@ -411,9 +441,16 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
         }
         if (!ip->sourceGuid.isValid()) return;
         const EntityId src = findByGuid(ip->sourceGuid);
-        if (!src.isValid() || src == genId || isAncestorOf(src, genId)) return;
+        if (!src.isValid() || src == genId || isAncestorOf(src, genId)) {
+            path.fail("Instance requires an independent source");
+            return;
+        }
         const u32 sSlot = handles_.toDense(src);
-        const Mat4d invSrcPivot = Mat4d::inverseAffine(localPivots_[sSlot].metres());
+        Mat4d invSrcPivot = Mat4d::identity();
+        if (!Mat4d::tryInverseAffine(localPivots_[sSlot].metres(), invSrcPivot)) {
+            path.fail("Instance source pivot is singular");
+            return;
+        }
         const size_t beforeCount = outOccurrences.size();
         // Frame contract (AGENTS.md): Referenced root visibility is independent of Instance visibility;
         // hidden descendant groups still prune their subtree.
@@ -424,35 +461,51 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
 
     if (k == EntityKind::Symmetry) {
         const auto* sp = symmetryParams(genId);
-        const f64 off  = sp ? sp->offset : 0.0;
-        bool useX = sp ? sp->axisX : true;
-        bool useY = sp ? sp->axisY : false;
-        bool useZ = sp ? sp->axisZ : false;
-        // Build all 2^k simultaneous mirror matrices (X, Y, Z combinations -> 1/2/4/8 occurrences!)
-        std::vector<Mat4d> symLocals{Mat4d::identity()};
-        auto expandAxis = [&](u8 ax) {
-            const Mat4d m = makeMirrorMatrix(ax, (sp && ax == sp->axis) ? off : 0.0);
-            const size_t curN = symLocals.size();
-            for (size_t i = 0; i < curN; ++i) {
-                symLocals.push_back(Mat4d::mulAffine(m, symLocals[i]));
-            }
-        };
-        if (useX) expandAxis(0);
-        if (useY) expandAxis(1);
-        if (useZ) expandAxis(2);
+        editor::replica::SymmetrySpec spec{};
+        spec.axisMask = static_cast<u8>((sp ? (sp->axisX ? 1u : 0u) : 1u) |
+                                        (sp && sp->axisY ? 2u : 0u) |
+                                        (sp && sp->axisZ ? 4u : 0u));
+        spec.primaryAxis  = sp ? sp->axis : 0u;
+        spec.keepOriginal = (!sp || sp->keepOriginal) ? 1u : 0u;
+        spec.offsetMm     = sp ? sp->offset * 1000.0 : 0.0;
 
-        const Mat4d invGenW = Mat4d::inverseAffine(genWorld);
+        Mat4d symLocals[8];
+        const u32 symCount = editor::replica::buildSymmetryMirrors(spec, symLocals);
+        for (u32 si = 0u; si < symCount; ++si) {
+            symLocals[si].m[12] *= 0.001;
+            symLocals[si].m[13] *= 0.001;
+            symLocals[si].m[14] *= 0.001;
+        }
+
+        Mat4d invGenW = Mat4d::identity();
+        if (!Mat4d::tryInverseAffine(genWorld, invGenW)) {
+            path.fail("Symmetry transform is singular");
+            return;
+        }
+        Mat4d mirrorWorlds[8];
+        for (u32 si = 0u; si < symCount; ++si) {
+            mirrorWorlds[si] = (spec.keepOriginal && si == 0u)
+                ? Mat4d::identity()
+                : Mat4d::mulAffine(genWorld, Mat4d::mulAffine(symLocals[si], invGenW));
+        }
+
+        // Collect child leaves once in symmetry-local space, then emit source-outer, mirror-inner
+        // matching PWA syncReplicas ([A_0..A_k, B_0..B_k]) for contiguous GPU batching & diagnostics parity.
         const size_t beforeSym = outOccurrences.size();
         const auto kids = childSlotsOf(gSlot);
-        const size_t startIdx = (sp && !sp->keepOriginal && symLocals.size() > 1) ? 1u : 0u;
-        for (size_t si = startIdx; si < symLocals.size(); ++si) {
-            const Mat4d mw = (si == 0)
-                                 ? Mat4d::identity()
-                                 : Mat4d::mulAffine(genWorld, Mat4d::mulAffine(symLocals[si], invGenW));
-            for (u32 child : kids) {
-                collectSubtreeMeshes(entityIds_[child], symLocals[si], genId, ownerFlags, outOccurrences, &path,
-                                     true, true, true, genId, &mw);
-                if (!path.ok) return;
+        std::vector<EvaluatedOccurrence> symLeaves;
+        for (u32 child : kids) {
+            collectSubtreeMeshes(entityIds_[child], Mat4d::identity(), genId, ownerFlags, symLeaves, &path,
+                                 true, true, true, genId, nullptr);
+            if (!path.ok) return;
+        }
+        outOccurrences.reserve(outOccurrences.size() + symLeaves.size() * symCount);
+        for (const auto& leaf : symLeaves) {
+            for (u32 si = 0u; si < symCount; ++si) {
+                EvaluatedOccurrence occ = leaf;
+                occ.world = Mat4d::mulAffine(symLocals[si], leaf.world);
+                occ.sourceToOccurrence = Mat4d::mulAffine(mirrorWorlds[si], leaf.sourceToOccurrence);
+                outOccurrences.push_back(occ);
             }
         }
         applyGeneratorMaterialPrecedence(beforeSym, outOccurrences.size(), outOccurrences);
@@ -492,18 +545,25 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
         std::vector<MultiSurfRef> multiRefs;
         f64 multiTotalArea = 0.0;
 
-        if (cp->mode == ClonerMode::Grid) {
-            const u32 gridX = std::max(cp->countX, 1u);
-            const u32 gridY = std::max(cp->countY, 1u);
-            const u32 gridZ = std::max(cp->countZ, 1u);
-            const u64 prodXY = u64(gridX) * gridY;
-            if (prodXY > UINT32_MAX / gridZ) {
-                path.fail("Cloner placements exceed the 32-bit placement range", true);
+        if (cp->mode == ClonerMode::Grid || cp->mode == ClonerMode::Linear || cp->mode == ClonerMode::Radial) {
+            editor::replica::ClonerSpec cSpec{};
+            cSpec.mode          = cp->mode;
+            cSpec.countX        = cp->countX;
+            cSpec.countY        = cp->countY;
+            cSpec.countZ        = cp->countZ;
+            cSpec.count         = cp->effectiveRadialOrObjectCount();
+            cSpec.spacingMm[0]  = cp->spacing.x * 1000.0;
+            cSpec.spacingMm[1]  = cp->spacing.y * 1000.0;
+            cSpec.spacingMm[2]  = cp->spacing.z * 1000.0;
+            cSpec.radiusMm      = cp->radius * 1000.0;
+            cSpec.startAngleDeg = cp->startAngleDeg;
+            cSpec.endAngleDeg   = cp->endAngleDeg;
+            u32 capErr = 0u;
+            const auto capSt = editor::replica::checkClonerCapacity(cSpec, cloneCount, capErr);
+            if (capSt != editor::replica::EvalStatus::Ok) {
+                path.fail(editor::replica::evalErrorMessage(capSt, capErr), capSt == editor::replica::EvalStatus::CapacityOverflow);
                 return;
             }
-            cloneCount = static_cast<u32>(prodXY * gridZ);
-        } else if (cp->mode == ClonerMode::Linear) {
-            cloneCount = std::max(cp->countX, 1u);
         } else if (cp->mode == ClonerMode::Surface) {
             // Never fall through to Radial when targetGuid is empty or invalid.
             const EntityId targetId = cp->targetGuid.isValid() ? findByGuid(cp->targetGuid) : EntityId::invalid();
@@ -518,7 +578,11 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                 }
             }
             surfaceLocals = true;
-            const Mat4d invGenW = Mat4d::inverseAffine(genWorld);
+            Mat4d invGenW = Mat4d::identity();
+            if (!Mat4d::tryInverseAffine(genWorld, invGenW)) {
+                path.fail("Cloner transform is singular");
+                return;
+            }
             const u32 tSlot = handles_.toDense(targetId);
             const EntityKind tKind = kinds_[tSlot];
             const auto surfMeshes = activeSurfaceClonerMeshes();
@@ -595,12 +659,6 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                     path.fail("Cloner placements exceed available memory or 32-bit viewport IDs", true);
                     return;
                 }
-                auto cofMax = [](const Mat4d& world) -> f64 {
-                    const Vec3d a0{world.m[0], world.m[1], world.m[2]};
-                    const Vec3d a1{world.m[4], world.m[5], world.m[6]};
-                    const Vec3d a2{world.m[8], world.m[9], world.m[10]};
-                    return std::max({length(cross(a1, a2)), length(cross(a2, a0)), length(cross(a0, a1))});
-                };
                 if (cp->surfaceDistribution == 1u) {
                     // Vertex mode: exact 64-bit integer quantized keys (no 21-bit periodic wrap at 209.7 m)
                     struct Quant3Key {
@@ -623,7 +681,8 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                     std::unordered_set<Quant3Key, Quant3KeyHash> seenV;
                     for (const auto& tr : targetRefs) {
                         const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
-                        const Mat4d invTargetW = Mat4d::inverseAffine(tr.world);
+                        Mat4d invTargetW = Mat4d::identity();
+                        if (!Mat4d::tryInverseAffine(tr.world, invTargetW)) continue;
                         for (size_t vi = 0; vi < tm.positions.size() && cloneLocals.size() < maxClones; ++vi) {
                             const Vec3d lp{tm.positions[vi].x, tm.positions[vi].y, tm.positions[vi].z};
                             const Vec3d p = tr.toGen.transformPoint(lp);
@@ -672,7 +731,8 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                     std::unordered_set<Quant3Key, Quant3KeyHash> seenE;
                     for (const auto& tr : targetRefs) {
                         const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
-                        const Mat4d invTargetW = Mat4d::inverseAffine(tr.world);
+                        Mat4d invTargetW = Mat4d::identity();
+                        if (!Mat4d::tryInverseAffine(tr.world, invTargetW)) continue;
                         const size_t tc = tm.indices.size() / 3;
                         for (size_t t = 0; t < tc && cloneLocals.size() < maxClones; ++t) {
                             const u32 idx[3] = {tm.indices[t * 3 + 0], tm.indices[t * 3 + 1], tm.indices[t * 3 + 2]};
@@ -705,46 +765,110 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                         return;
                     }
                 } else if (isSingleSurface) {
-                    // Stream single-mesh Surface Cloner in bounded stack batches using shared CDF + LCG continuation.
+                    // Stream single-mesh Surface Cloner in bounded stack batches using cached cofactor CDF + LCG continuation.
                     const auto& tr = targetRefs[0];
                     const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
                     const u32 vCount = static_cast<u32>(tm.positions.size());
                     const u32 tCount = static_cast<u32>(tm.indices.size() / 3u);
-                    f64 cols9[9]{};
-                    if (vCount == 0u || tCount == 0u || !buildSurfaceCofactorMeasure(tr.world, cols9)) {
+                    const auto cof = editor::replica::computeSurfaceCofactorMeasure(tr.world);
+                    if (vCount == 0u || tCount == 0u || !cof.valid || !Mat4d::tryInverseAffine(tr.world, surfInvTargetWorld)) {
                         path.fail("Object Cloner needs a nondegenerate surface");
                         return;
                     }
-                    surfCumAreas.resize(tCount);
-                    if (!computeSurfaceSampleAreas(&tm.positions[0].x, vCount, tm.indices.data(), tCount, cols9,
-                                                   surfTotalArea, surfCumAreas.data())) {
-                        path.fail("Object Cloner needs a nondegenerate surface");
-                        return;
+                    // Exact content fingerprint over positions + indices catches in-place vertex drags
+                    // and Morph deformations without thrashing on metadata edits (structureRevision_).
+                    auto hashMeshGeom = [](const CanonicalMesh& m) noexcept -> u64 {
+                        u64 h = 14695981039346656037ULL ^ (static_cast<u64>(m.positions.size()) * 0x9e3779b97f4a7c15ULL);
+                        h ^= static_cast<u64>(m.indices.size()) * 0xbf58476d1ce4e5b9ULL;
+                        const u32* pWords = reinterpret_cast<const u32*>(m.positions.data());
+                        const size_t pCount = m.positions.size() * 3u;
+                        for (size_t i = 0u; i < pCount; ++i) {
+                            h ^= pWords[i];
+                            h *= 1099511628211ULL;
+                        }
+                        for (u32 idx : m.indices) {
+                            h ^= idx;
+                            h *= 1099511628211ULL;
+                        }
+                        return h;
+                    };
+                    const u64 geomHash = hashMeshGeom(tm);
+                    auto matchInv = [&](const SurfaceCdfCacheEntry& e) noexcept {
+                        if (e.meshIndex != tr.meshIdx || e.vertexCount != vCount ||
+                            e.indexCount != static_cast<u32>(tm.indices.size()) ||
+                            e.provenanceId != tm.provenanceId || e.geomHash != geomHash) return false;
+                        for (int ci = 0; ci < 6; ++ci) {
+                            if (std::abs(e.invariants6[ci] - cof.invariants6[ci]) > 1e-12) return false;
+                        }
+                        return e.cumAreas.size() == tCount;
+                    };
+                    const SurfaceCdfCacheEntry* hit = nullptr;
+                    for (const auto& e : surfaceCdfCache_) {
+                        if (matchInv(e)) { hit = &e; break; }
+                    }
+                    if (hit) {
+                        surfTotalArea = hit->totalArea;
+                        surfCumAreas  = hit->cumAreas;
+                    } else {
+                        surfCumAreas.resize(tCount);
+                        if (!computeSurfaceSampleAreas(&tm.positions[0].x, vCount, tm.indices.data(), tCount, cof.cols9,
+                                                       surfTotalArea, surfCumAreas.data())) {
+                            path.fail("Object Cloner needs a nondegenerate surface");
+                            return;
+                        }
+                        if (surfaceCdfCache_.size() >= 64u) surfaceCdfCache_.erase(surfaceCdfCache_.begin());
+                        SurfaceCdfCacheEntry entry{};
+                        entry.meshIndex    = tr.meshIdx;
+                        entry.vertexCount  = vCount;
+                        entry.indexCount   = static_cast<u32>(tm.indices.size());
+                        entry.provenanceId = tm.provenanceId;
+                        entry.geomHash     = geomHash;
+                        std::memcpy(entry.invariants6, cof.invariants6, sizeof(entry.invariants6));
+                        entry.totalArea    = surfTotalArea;
+                        entry.cumAreas     = surfCumAreas;
+                        surfaceCdfCache_.push_back(std::move(entry));
                     }
                     singleMeshSurface = true;
                     surfaceLocals = false;
                     cloneCount = maxClones;
                     surfMesh = &tm;
                     surfTargetWorld = tr.world;
-                    surfInvTargetWorld = Mat4d::inverseAffine(tr.world);
                     surfInvClonerWorld = invGenW;
                 } else if (cp->surfaceDistribution == 0u) {
                     // Multi-mesh Area-Weighted streaming using shared cofactor measure & 3-draw LCG (no maxClones buffer!)
+                    // Pre-scale all target linear 3x3s by a single global maxAbs so area ratios remain finite at 1e±160.
+                    f64 globalLinMax = 0.0;
+                    for (const auto& tr : targetRefs) {
+                        for (int c = 0; c < 3; ++c) {
+                            for (int r = 0; r < 3; ++r) {
+                                const f64 v = std::abs(tr.world.m[c * 4 + r]);
+                                if (std::isfinite(v) && v > globalLinMax) globalLinMax = v;
+                            }
+                        }
+                    }
+                    const f64 invGlobalLin = (globalLinMax > 0.0) ? (1.0 / globalLinMax) : 1.0;
+                    auto scaledCofMax = [&](const Mat4d& world) -> f64 {
+                        const Vec3d a0{world.m[0] * invGlobalLin, world.m[1] * invGlobalLin, world.m[2] * invGlobalLin};
+                        const Vec3d a1{world.m[4] * invGlobalLin, world.m[5] * invGlobalLin, world.m[6] * invGlobalLin};
+                        const Vec3d a2{world.m[8] * invGlobalLin, world.m[9] * invGlobalLin, world.m[10] * invGlobalLin};
+                        return std::max({length(cross(a1, a2)), length(cross(a2, a0)), length(cross(a0, a1))});
+                    };
                     multiRefs.reserve(targetRefs.size());
                     for (const auto& tr : targetRefs) {
                         const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
                         const u32 vCount = static_cast<u32>(tm.positions.size());
                         const u32 tCount = static_cast<u32>(tm.indices.size() / 3u);
-                        f64 cols9[9]{};
-                        if (vCount == 0u || tCount == 0u || !buildSurfaceCofactorMeasure(tr.world, cols9)) continue;
-                        const f64 largest = cofMax(tr.world);
+                        const auto cof = editor::replica::computeSurfaceCofactorMeasure(tr.world);
+                        Mat4d invW{};
+                        if (vCount == 0u || tCount == 0u || !cof.valid || !Mat4d::tryInverseAffine(tr.world, invW)) continue;
+                        const f64 largest = scaledCofMax(tr.world);
                         MultiSurfRef mr{};
                         mr.mesh = &tm;
                         mr.world = tr.world;
-                        mr.invWorld = Mat4d::inverseAffine(tr.world);
+                        mr.invWorld = invW;
                         mr.largestCof = largest;
                         mr.cumAreas.resize(tCount);
-                        if (!computeSurfaceSampleAreas(&tm.positions[0].x, vCount, tm.indices.data(), tCount, cols9,
+                        if (!computeSurfaceSampleAreas(&tm.positions[0].x, vCount, tm.indices.data(), tCount, cof.cols9,
                                                        mr.totalNorm, mr.cumAreas.data())) {
                             continue;
                         }
@@ -770,7 +894,7 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                     f64 totalArea = 0.0;
                     for (size_t ri = 0; ri < targetRefs.size(); ++ri) {
                         const auto& tr = targetRefs[ri];
-                        invTargetWorlds[ri] = Mat4d::inverseAffine(tr.world);
+                        if (!Mat4d::tryInverseAffine(tr.world, invTargetWorlds[ri])) continue;
                         const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
                         const u32 tc = static_cast<u32>(tm.indices.size() / 3u);
                         tris.reserve(tris.size() + tc);
@@ -879,8 +1003,7 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                 path.fail("Object Cloner requires a spline or surface");
                 return;
             }
-        } else { // Radial
-            cloneCount = std::max(cp->effectiveRadialOrObjectCount(), 1u);
+        } else { // Radial (already validated by checkClonerCapacity above)
         }
         if (surfaceLocals) cloneCount = static_cast<u32>(cloneLocals.size());
         if (kids.empty() || !cloneCount || !path.ok) return;
@@ -904,14 +1027,32 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
         const auto stride = static_cast<u32>(families.size());
         const u32 activeFamilies = std::min<u32>(stride, cloneCount);
         u64 total = outOccurrences.size();
+        u64 totalCurves = 0u;
+        u64 totalFaces = 0u;
+        const auto allMeshes = activeSurfaceClonerMeshes();
         for (u32 i = 0; i < activeFamilies; ++i) {
             const u32 n = 1 + (cloneCount - 1 - i) / stride;
             const auto& family = families[i];
-            if (family.end - family.begin > (UINT32_MAX - total) / n) {
-                path.fail("Cloner placements exceed available memory or 32-bit viewport IDs", true);
+            const u64 addMeshes = static_cast<u64>(family.end - family.begin) * u64(n);
+            u64 addFaces = 0u;
+            if (!allMeshes.empty()) {
+                for (size_t j = family.begin; j < family.end; ++j) {
+                    const u32 mi = leaves[j].meshIndex;
+                    const u64 tc = (mi < allMeshes.size()) ? u64(allMeshes[mi].indices.size() / 3u) : 0u;
+                    if (tc > 0u && u64(n) > editor::replica::kMaxFaceId / tc) {
+                        path.fail(editor::replica::evalErrorMessage(editor::replica::EvalStatus::CapacityOverflow, 6u), true);
+                        return;
+                    }
+                    addFaces += tc * u64(n);
+                }
+            }
+            u32 layErr = 0u;
+            if (!editor::replica::checkReplicaLayout(total, totalCurves, totalFaces,
+                                                     addMeshes, 0u, addFaces, 0u,
+                                                     total, totalCurves, totalFaces, layErr)) {
+                path.fail(editor::replica::evalErrorMessage(editor::replica::EvalStatus::CapacityOverflow, layErr), true);
                 return;
             }
-            total += (family.end - family.begin) * n;
         }
         if (total > outOccurrences.capacity()) {
             if (total > outOccurrences.max_size() || !fits(total, sizeof(EvaluatedOccurrence) + sizeof(GpuInstanceData))) {
@@ -1106,9 +1247,13 @@ std::vector<editor::VisibilityRow> SceneStore::displayRows() const {
         const auto k = kinds_[i];
         if (k == EntityKind::Symmetry || k == EntityKind::Cloner) rows[i].flags |= V::Generate;
         if (k != EntityKind::Boolean && k != EntityKind::Unite) continue;
-        const bool empty = k == EntityKind::Unite && !entityError(entityIds_[i]) &&
+        const bool emptyUnite = k == EntityKind::Unite && !entityError(entityIds_[i]) &&
             lastCsgEvalCache_.contains(entityIds_[i].raw) && lastCsgEvalCache_.at(entityIds_[i].raw).kind == 2u;
-        if (meshIndices_[i] != kInvalidU32 || empty) rows[i].flags |= V::Consume;
+        const bool emptyBool = k == EntityKind::Boolean && !entityError(entityIds_[i]) &&
+            booleanEvalReport(entityIds_[i]) != nullptr &&
+            booleanEvalReport(entityIds_[i])->evaluated &&
+            booleanEvalReport(entityIds_[i])->empty;
+        if (meshIndices_[i] != kInvalidU32 || emptyUnite || emptyBool) rows[i].flags |= V::Consume;
     }
     if (!editor::solo::projectSoloVisibility(solo_, guids_, rows)) rows.clear();
     return rows;
@@ -1336,6 +1481,113 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
         return false;
     }
 
+    // Scoped incremental fast path: when only independent plain leaf meshes moved and no
+    // replica/generator owner depends on them (checked via portable computeDirtyReplicaClosure
+    // over compact 16-byte DirtyNode rows), repack only those plain occurrences in place without
+    // re-expanding untouched 250k Cloners or 562 Instances!
+    if (!fullGpuUploadPending_ && !dirtyGpuList_.empty() && !lastEvaluatedOccurrences_.empty() &&
+        outGpuInstances.size() == lastEvaluatedOccurrences_.size()) {
+        bool canFastPath = true;
+        std::vector<u8> dirtyMask(n, 0u);
+        u32 uniqueDirtyCount = 0u;
+        for (u32 ds : dirtyGpuList_) {
+            if (ds >= n) { canFastPath = false; break; }
+            if (dirtyMask[ds]) continue;
+            dirtyMask[ds] = 1u;
+            ++uniqueDirtyCount;
+            const EntityKind dk = kinds_[ds];
+            const bool isPlainLeaf = (dk == EntityKind::Mesh || dk == EntityKind::StockAsset ||
+                                      dk == EntityKind::ParamSolid || dk == EntityKind::Plant);
+            if (!isPlainLeaf || !childSlotsOf(ds).empty() || meshIndices_[ds] == kInvalidU32 ||
+                !isSlotVisibleEffective(ds)) {
+                canFastPath = false;
+                break;
+            }
+            for (u32 cur = ds, guard = 0u; cur < n && guard++ < n + 1u; cur = parentSlots_[cur]) {
+                const EntityKind ek = kinds_[cur];
+                if (ek == EntityKind::Boolean || ek == EntityKind::Unite ||
+                    ek == EntityKind::SplinePatch || ek == EntityKind::Extrude ||
+                    ek == EntityKind::Lathe || ek == EntityKind::Sweep ||
+                    ek == EntityKind::Instance || ek == EntityKind::Symmetry || ek == EntityKind::Cloner) {
+                    canFastPath = false;
+                    break;
+                }
+            }
+            if (!canFastPath) break;
+        }
+        if (canFastPath && uniqueDirtyCount > 0u) {
+            std::vector<editor::replica::DirtyNode> graphNodes(n);
+            for (u32 i = 0u; i < n; ++i) {
+                auto& gn = graphNodes[i];
+                gn.parent = parentSlots_[i];
+                const EntityKind ek = kinds_[i];
+                gn.kind = (ek == EntityKind::Instance) ? editor::replica::NodeKind::Instance
+                        : (ek == EntityKind::Symmetry) ? editor::replica::NodeKind::Symmetry
+                        : (ek == EntityKind::Cloner)   ? editor::replica::NodeKind::Cloner
+                        : (ek == EntityKind::Boolean)  ? editor::replica::NodeKind::Boolean
+                        : (ek == EntityKind::Unite)    ? editor::replica::NodeKind::Unite
+                                                       : editor::replica::NodeKind::Other;
+                if (ek == EntityKind::Instance) {
+                    if (const auto* ip = instanceParams(entityIds_[i]); ip && ip->sourceGuid.isValid()) {
+                        const EntityId src = findByGuid(ip->sourceGuid);
+                        if (src.isValid() && isAlive(src)) gn.sourceSlot = handles_.toDense(src);
+                    }
+                } else if (ek == EntityKind::Cloner) {
+                    if (const auto* cp = clonerParams(entityIds_[i]); cp && cp->mode == ClonerMode::Surface && cp->targetGuid.isValid()) {
+                        const EntityId tgt = findByGuid(cp->targetGuid);
+                        if (tgt.isValid() && isAlive(tgt)) gn.sourceSlot = handles_.toDense(tgt);
+                    }
+                }
+            }
+            std::vector<u32> dirtyReplicaOwners;
+            editor::replica::DirtyClosureRequest dreq{};
+            dreq.changedTransformSlots = dirtyGpuList_;
+            if (editor::replica::computeDirtyReplicaClosure(std::span<const editor::replica::DirtyNode>(graphNodes),
+                                                            dreq, dirtyReplicaOwners) &&
+                dirtyReplicaOwners.empty()) {
+                // Verify every dirty plain leaf is currently present in lastEvaluatedOccurrences_ with matching meshIndex.
+                std::vector<std::pair<size_t, u32>> toPatch;
+                toPatch.reserve(uniqueDirtyCount);
+                std::vector<u8> seenDirty(n, 0u);
+                bool meshMismatch = false;
+                for (size_t oi = 0u; oi < lastEvaluatedOccurrences_.size(); ++oi) {
+                    const auto& occ = lastEvaluatedOccurrences_[oi];
+                    if (occ.ownerId != occ.sourceId || !isAlive(occ.ownerId)) continue;
+                    const u32 slot = handles_.toDense(occ.ownerId);
+                    if (slot < n && dirtyMask[slot]) {
+                        if (occ.meshIndex != meshIndices_[slot]) {
+                            meshMismatch = true;
+                            break;
+                        }
+                        if (!seenDirty[slot]) {
+                            seenDirty[slot] = 1u;
+                            toPatch.emplace_back(oi, slot);
+                        }
+                    }
+                }
+                if (!meshMismatch && toPatch.size() == uniqueDirtyCount) {
+                    for (const auto& [oi, slot] : toPatch) {
+                        auto& occ = lastEvaluatedOccurrences_[oi];
+                        occ.world       = placedEntityWorld(occ.ownerId, worldTransforms_[slot].metres());
+                        occ.materialId  = effectiveMaterialId(occ.ownerId);
+                        occ.localSphere = localSpheres_[slot];
+                        occ.colorRgba8  = colorRgba8_[slot];
+                        occ.roughness8  = roughness8_[slot];
+                        occ.metallic8   = metallic8_[slot];
+                        occ.matType     = matTypes_[slot];
+                        occ.flags       = flags_[slot];
+                        packOccurrence(occ, outGpuInstances[oi]);
+                        outDirtySlots.push_back(static_cast<u32>(oi));
+                    }
+                    lastLodViews_.clear();
+                    for (u32 ds : dirtyGpuList_) if (ds < n) dirtyGpu_[ds] = 0u;
+                    dirtyGpuList_.clear();
+                    return false;
+                }
+            }
+        }
+    }
+
     using V = editor::VisibilityRow;
     auto visibility = displayRows();
     if (visibility.empty()) return false;
@@ -1447,17 +1699,48 @@ EntityId SceneStore::resolvePickedOccurrence(u32 instanceIdx,
     if (outSymOcc) *outSymOcc = {};
     if (hasActiveGenerators() && instanceIdx < lastEvaluatedOccurrences_.size()) {
         const auto& occ = lastEvaluatedOccurrences_[instanceIdx];
-        if (occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid() && isAlive(occ.symmetrySourceId)) {
-            if (outSymOcc) {
-                outSymOcc->sourceId    = occ.symmetrySourceId;
-                outSymOcc->ownerId     = occ.ownerId;
-                outSymOcc->sourceToOcc = occ.sourceToOccurrence;
-                outSymOcc->active      = true;
-            }
-            return occ.symmetrySourceId;
-        }
+        editor::replica::SceneNode mini[2]{};
+        editor::replica::EvaluatedOccurrence eOcc{};
+        u32 nodeCount = 0u;
         if (occ.ownerId.isValid() && isAlive(occ.ownerId)) {
-            return occ.ownerId;
+            const u32 os = handles_.toDense(occ.ownerId);
+            mini[0].worldMm = worldTransforms_[os].packedMm();
+            eOcc.ownerSlot = 0u;
+            nodeCount = 1u;
+        }
+        if (occ.isSymmetryOccurrence && occ.symmetrySourceId.isValid() && isAlive(occ.symmetrySourceId)) {
+            const u32 ss = handles_.toDense(occ.symmetrySourceId);
+            mini[nodeCount].worldMm = worldTransforms_[ss].packedMm();
+            eOcc.symmetrySourceSlot = nodeCount;
+            eOcc.flags |= editor::replica::kOccFromSymmetry;
+            ++nodeCount;
+        }
+        Mat4d occWorldMm = occ.world;
+        Mat4d symToOccMm = occ.sourceToOccurrence;
+        for (int k = 12; k < 15; ++k) {
+            occWorldMm.m[k] *= 1000.0;
+            symToOccMm.m[k] *= 1000.0;
+        }
+        eOcc.worldMm = occWorldMm.packedAffine();
+        eOcc.symSourceToOccMm = symToOccMm.packedAffine();
+
+        editor::replica::PickResolution res{};
+        if (nodeCount > 0u &&
+            editor::replica::resolvePickOccurrence(eOcc, std::span<const editor::replica::SceneNode>(mini, nodeCount), res)) {
+            if (res.isSymmetryOccurrence) {
+                if (outSymOcc) {
+                    Mat4d m = Mat4d::unpackAffine(res.sourceToOccMm.data());
+                    for (int k = 12; k < 15; ++k) m.m[k] *= 0.001;
+                    outSymOcc->sourceId    = occ.symmetrySourceId;
+                    outSymOcc->ownerId     = occ.ownerId;
+                    outSymOcc->sourceToOcc = m;
+                    outSymOcc->active      = true;
+                }
+                return occ.symmetrySourceId;
+            }
+            if (occ.ownerId.isValid() && isAlive(occ.ownerId)) {
+                return occ.ownerId;
+            }
         }
     }
     return fallbackEntity;

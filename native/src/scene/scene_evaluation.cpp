@@ -190,7 +190,6 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
         }
         updatedCount = static_cast<u32>(hierarchyWork_.size());
         dirtyTransformList_.clear();
-        if (updatedCount > 0 && hasActiveGenerators()) fullGpuUploadPending_ = true;
     }
 
     if (!targetParams_.empty()) {

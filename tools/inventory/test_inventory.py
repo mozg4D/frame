@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -1061,6 +1061,37 @@ class InventoryTests(unittest.TestCase):
         self.assertTrue(uproof['wasmCssColorStandalone'])
         with self.assertRaises(ValueError):
             require_uv_edit_links(uv_pc, uv_web, {'frame_ai_animation.cpp'}, set(uv_abis), uv_abis, set(uv_abis))
+
+    def test_u4n_replica_eval_link_proof(self):
+        pc = {'frame::SceneStore::objectRelativeFrame',
+              'frame::SceneStore::syncGpuInstances',
+              'frame::SceneStore::resolvePickedOccurrence'}
+        web = {'frame::editor::replica::objectRelativeFrame',
+               'frame::editor::replica::computeDirtyReplicaClosure',
+               'frame::editor::replica::evaluateReplicaGraph',
+               'frame::editor::replica::materializeRunSlice'}
+        objs = {'replica_graph.cpp', 'cloner.cpp', 'scene_instances.cpp',
+                'frame_ai_views.cpp', 'frame_ai_editing.cpp'}
+        abis = ['frame_wasm_relative_frame_v1',
+                'frame_wasm_surface_cofactor_v1',
+                'frame_wasm_replica_dirty_v1',
+                'frame_wasm_replica_eval_v1',
+                'frame_wasm_replica_materialize_v1',
+                'frame_wasm_replica_pick_v1']
+        proof = require_replica_eval_links(pc, web, objs, set(abis), abis, set(abis))
+        self.assertEqual(proof['wasmExports'], abis)
+        self.assertTrue(proof['wasmRelativeStandalone'])
+        self.assertTrue(proof['wasmDirtyStandalone'])
+        self.assertTrue(proof['wasmEvalStandalone'])
+        self.assertTrue(proof['wasmMaterializeStandalone'])
+        for missing in abis:
+            with self.assertRaises(ValueError):
+                require_replica_eval_links(pc, web, objs, set(abis), abis, set(abis) - {missing})
+        for missing in pc:
+            with self.assertRaises(ValueError):
+                require_replica_eval_links(pc - {missing}, web, objs, set(abis), abis, set(abis))
+        with self.assertRaises(ValueError):
+            require_replica_eval_links(pc, web, objs - {'replica_graph.cpp'}, set(abis), abis, set(abis))
 
 
 if __name__ == '__main__':

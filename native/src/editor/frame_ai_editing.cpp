@@ -3355,17 +3355,29 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
     bus.registerCommand(
         {"instance.files", "List external FileInstance links in the scene", {}},
         [&scene](const CommandArgs&) -> CommandResult {
-            auto out = reply::array();
+            auto instances = reply::array();
             for (u32 i = 0; i < scene.count(); ++i) {
                 const EntityId eid = scene.entityIds()[i];
                 if (const auto* ip = scene.instanceParams(eid); ip && !ip->externalFile.empty()) {
                     const auto* err = scene.entityError(eid);
-                    reply::item(out, reply::record({{"id", scene.guids()[i].toHex()}, {"name", scene.names()[i]},
-                        {"path", ip->externalFile}, {"status", err ? "error" : "ready"},
-                        {"version", scene.structureRevision()}, {"error", err ? err->c_str() : nullptr}}));
+                    const std::string hex = scene.guids()[i].toHex();
+                    reply::Value errVal{};
+                    if (err) reply::assign(errVal, *err);
+                    reply::item(instances, reply::record({
+                        {"hash", hex},
+                        {"id", hex},
+                        {"name", scene.names()[i]},
+                        {"file", ip->externalFile},
+                        {"path", ip->externalFile},
+                        {"source", ip->externalFile},
+                        {"status", err ? "error" : "ready"},
+                        {"version", scene.structureRevision()},
+                        {"error", std::move(errVal)},
+                        {"root", hex}
+                    }));
                 }
             }
-            return CommandResult::data(std::move(out));
+            return CommandResult::fields({{"mounts", reply::array()}, {"instances", std::move(instances)}});
         });
 }
 

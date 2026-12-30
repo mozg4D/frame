@@ -2896,6 +2896,73 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await rejected('uv.renderTemplate',{id:cube.hash,width:128,height:128,background:'definitely-not-a-css-color'});
   });
 
+  add('replicas/u4n-unified-evaluation-consumption-and-diagnostics','replicas',async()=>{
+    // 1. Symmetry X+Y with 2 children [A, B]: source-contiguous flatMap order & unified diagnostics.replicas schema
+    const sym=await create('symmetry','U4nSym',{params:{X:true,Y:true,Z:false}});
+    const a=await create('cube','U4nA',{parent:sym.hash,params:{'size x':20,'size y':20,'size z':20}});
+    const b=await create('cube','U4nB',{parent:sym.hash,params:{'size x':20,'size y':20,'size z':20}});
+    await call('transform.apply',{ids:[a.hash],position:[20,30,0]});
+    await call('transform.apply',{ids:[b.hash],position:[60,70,0]});
+    const rep=await call('diagnostics.replicas',{id:sym.hash});
+    check('Symmetry X+Y reports count=8, visible=8, mirrored=4, occurrences>=8, triangles>0',
+      rep.count===8&&rep.visible===8&&rep.mirrored===4&&rep.occurrences>=8&&rep.triangles>0&&rep.hasActiveGenerators===true,rep);
+    // New owners insert at top of parent's children, so authored order under sym is [b, a].
+    check('Symmetry X+Y copies are source-contiguous [B,B,B,B,A,A,A,A] in PWA flatMap order',
+      rep.copies.length===8&&
+      rep.copies.slice(0,4).every(c=>c.source===b.hash)&&
+      rep.copies.slice(4,8).every(c=>c.source===a.hash)&&
+      Math.abs(rep.copies[1].worldMatrix[12]-60)<1e-6&&Math.abs(rep.copies[1].worldMatrix[13]+70)<1e-6&&
+      Math.abs(rep.copies[2].worldMatrix[12]+60)<1e-6&&Math.abs(rep.copies[2].worldMatrix[13]-70)<1e-6&&
+      Math.abs(rep.copies[3].worldMatrix[12]+60)<1e-6&&Math.abs(rep.copies[3].worldMatrix[13]+70)<1e-6&&
+      Math.abs(rep.copies[5].worldMatrix[12]-20)<1e-6&&Math.abs(rep.copies[5].worldMatrix[13]+30)<1e-6&&
+      Math.abs(rep.copies[6].worldMatrix[12]+20)<1e-6&&Math.abs(rep.copies[6].worldMatrix[13]-30)<1e-6&&
+      Math.abs(rep.copies[7].worldMatrix[12]+20)<1e-6&&Math.abs(rep.copies[7].worldMatrix[13]+30)<1e-6,rep.copies);
+    const sliced=await call('diagnostics.replicas',{id:sym.hash,offset:4,limit:2});
+    check('diagnostics.replicas offset/limit slicing keeps full totals and slices copies deterministically',
+      sliced.count===8&&sliced.copies.length===2&&sliced.copies.every(c=>c.source===a.hash),sliced);
+
+    // 2. Nested Cloner(Symmetry(Instance(Cube))) with ancestor Group vs Cloner own material + Undo/Redo
+    await call('scene.new');
+    const src=await create('cube','U4nSrc',{params:{'size x':10,'size y':10,'size z':10}});
+    const grp=await create('group','U4nMatGrp');
+    const cln=await create('cloner','U4nCln',{parent:grp.hash,params:{type:'matrix','count x':2,'count y':1,'count z':1,'spacing x':50}});
+    const innerSym=await create('symmetry','U4nInnerSym',{parent:cln.hash,params:{X:true,Y:false,Z:false}});
+    await create('instance','U4nInst',{parent:innerSym.hash,params:{object:src.hash}});
+    await call('transform.apply',{ids:[innerSym.hash],position:[0,0,0]});
+    const clnRep=await call('diagnostics.replicas',{id:cln.hash});
+    check('Nested Cloner(Symmetry(Instance)) produces 4 copies with 2 mirrored',
+      clnRep.count===4&&clnRep.visible===4&&clnRep.mirrored===2&&clnRep.copies.every(c=>c.source===src.hash),clnRep);
+    await call('scene.update',{id:cln.hash,params:{'count x':3}});
+    check('Cloner update scales nested copies to 6',(await call('diagnostics.replicas',{id:cln.hash})).count===6);
+    await history('undo');
+    check('Cloner Undo restores nested copies to 4',(await call('diagnostics.replicas',{id:cln.hash})).count===4);
+    await history('redo');
+    check('Cloner Redo restores nested copies to 6',(await call('diagnostics.replicas',{id:cln.hash})).count===6);
+
+    // 3. 10 km shared-ancestor Instance & Spline Object Cloner precision
+    await call('scene.new');
+    const farRoot=await create('group','FarRoot');
+    await call('transform.apply',{ids:[farRoot.hash],position:[1e7,-2e7,3e7]});
+    const farBox=await create('cube','FarBox',{parent:farRoot.hash,params:{'size x':10,'size y':10,'size z':10}});
+    await call('transform.apply',{ids:[farBox.hash],position:[12.5,0,0],coordinates:'object'});
+    const farInst=await create('instance','FarInst',{parent:farRoot.hash,params:{object:farBox.hash}});
+    await call('transform.apply',{ids:[farInst.hash],position:[32.5,0,0],coordinates:'object'});
+    const farRep=await call('diagnostics.replicas',{id:farInst.hash});
+    check('10 km shared-ancestor Instance keeps sub-micron local matrix',
+      farRep.count===1&&Math.abs(farRep.copies[0].matrix[12])<1e-6&&Math.abs(farRep.copies[0].worldMatrix[12]-(1e7+32.5))<1e-4,farRep);
+
+    // 4. Clean-empty Boolean vs disabled Boolean + canonical instance.files schema
+    const boolOp=await create('boolean','EmptyBool',{params:{op:'intersect'}});
+    const ba=await create('cube','BA',{parent:boolOp.hash});
+    const bb=await create('cube','BB',{parent:boolOp.hash});
+    await call('transform.apply',{ids:[bb.hash],position:[500,0,0]});
+    const boolRow=(await call('scene.inspect')).objects.find(o=>o.hash===boolOp.hash);
+    check('Clean-empty Boolean intersect completes without error',boolRow&&!boolRow.buildError,boolRow);
+    const files=await call('instance.files');
+    check('instance.files returns canonical {mounts, instances} envelope',
+      files&&Array.isArray(files.mounts)&&Array.isArray(files.instances),files);
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

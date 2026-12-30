@@ -952,6 +952,7 @@ void SceneStore::clear() {
     hierarchyWork_.clear();
     dirtyTransformList_.clear();
     dirtyGpuList_.clear();
+    surfaceCdfCache_.clear();
     guidMap_.clear();
     clearMaterials();
     clearHistory();
@@ -3350,7 +3351,6 @@ void SceneStore::setLocalTransform(EntityId id, const SceneFrame& local) {
     }
     markDirtySlot(slot);
     if (kinds_[slot] == EntityKind::Light) ++lightRevision_;
-    if (hasActiveGenerators()) fullGpuUploadPending_ = true;
     // Moving a Target (or an ancestor of a Target) must dirty the constrained owner so evaluateHierarchy
     // recomputes its authored world matrix before reapplying the Target constraint!
     if (!targetParams_.empty()) {

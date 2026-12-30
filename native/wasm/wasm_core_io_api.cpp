@@ -14,6 +14,7 @@
 #include "editor/component_selection.hpp"
 #include "editor/material_edit.hpp"
 #include "editor/uv_edit.hpp"
+#include "editor/replica_graph.hpp"
 #include "editor/inspection.hpp"
 #include "geometry/normal_map_kernel.hpp"
 #include <cstddef>
@@ -5045,4 +5046,601 @@ FRAME_WASM_EXPORT int32_t frame_wasm_normal_map_settings_v1(
     outWords16[14] = fbits(preset.feature[3]);
     outWords16[15] = presetIdx;
     return 0;
+}
+
+// =============================================================================
+// U4n Portable Replica Graph, Relative Frames, Surface Cofactor, Dirty Closure,
+// Bounded Materialization / ObjectFrame Packing & Pick Conjugation (Zero-JSON ABI)
+// =============================================================================
+
+namespace {
+
+inline bool rangesOverlapU4n(const void* a, size_t an, const void* b, size_t bn) noexcept {
+    if (!an || !bn) return false;
+    const uintptr_t as = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bs = reinterpret_cast<uintptr_t>(b);
+    return as < bs + bn && bs < as + an;
+}
+
+inline bool readU64Packet(const uint8_t* data, size_t bytes, size_t& off, uint64_t& out) noexcept {
+    if (bytes - off < 8u) return false;
+    std::memcpy(&out, data + off, 8u);
+    off += 8u;
+    return true;
+}
+
+inline void appendU64Le(std::vector<uint8_t>& out, uint64_t v) {
+    const size_t at = out.size();
+    out.resize(at + 8u);
+    std::memcpy(out.data() + at, &v, 8u);
+}
+
+inline bool readPackedFramePacket(const uint8_t* data, size_t bytes, size_t& off, frame::editor::PackedFrame& out) noexcept {
+    if (bytes - off < 96u) return false;
+    std::memcpy(out.data(), data + off, 96u);
+    off += 96u;
+    return true;
+}
+
+inline void appendPackedFrameLe(std::vector<uint8_t>& out, const frame::editor::PackedFrame& pf) {
+    const size_t at = out.size();
+    out.resize(at + 96u);
+    std::memcpy(out.data() + at, pf.data(), 96u);
+}
+
+inline bool readSymSpecPacket(const uint8_t* data, size_t bytes, size_t& off, frame::editor::replica::SymmetrySpec& s) noexcept {
+    if (bytes - off < 16u) return false;
+    s.axisMask     = data[off + 0u];
+    s.primaryAxis  = data[off + 1u];
+    s.keepOriginal = data[off + 2u];
+    s.pad_         = 0u;
+    off += 8u;
+    return readF64Packet(data, bytes, off, s.offsetMm);
+}
+
+inline bool readClonerSpecPacket(const uint8_t* data, size_t bytes, size_t& off, frame::editor::replica::ClonerSpec& c) noexcept {
+    if (bytes - off < 176u) return false;
+    if (data[off + 0u] > 3u || data[off + 1u] > 3u) return false;
+    c.mode          = static_cast<frame::ClonerMode>(data[off + 0u]);
+    c.surfaceDist   = static_cast<frame::editor::replica::ClonerSurfaceDist>(data[off + 1u]);
+    c.alignToCircle = data[off + 2u];
+    c.uniformScale  = data[off + 3u];
+    c.splineTangent = data[off + 4u];
+    c.hasSplinePath = data[off + 5u];
+    off += 8u;
+    if (!readU32Packet(data, bytes, off, c.countX) || !readU32Packet(data, bytes, off, c.countY) ||
+        !readU32Packet(data, bytes, off, c.countZ) || !readU32Packet(data, bytes, off, c.count) ||
+        !readU32Packet(data, bytes, off, c.seed)   || !readU32Packet(data, bytes, off, c.externalCount)) return false;
+    for (int i = 0; i < 3; ++i) if (!readF64Packet(data, bytes, off, c.spacingMm[i])) return false;
+    if (!readF64Packet(data, bytes, off, c.radiusMm) || !readF64Packet(data, bytes, off, c.startAngleDeg) ||
+        !readF64Packet(data, bytes, off, c.endAngleDeg) || !readF64Packet(data, bytes, off, c.splineStepMm) ||
+        !readF64Packet(data, bytes, off, c.splineOffsetMm) || !readF64Packet(data, bytes, off, c.poissonRadiusMm)) return false;
+    for (int i = 0; i < 3; ++i) if (!readF64Packet(data, bytes, off, c.randomPosMm[i])) return false;
+    for (int i = 0; i < 3; ++i) if (!readF64Packet(data, bytes, off, c.randomAngleDeg[i])) return false;
+    for (int i = 0; i < 3; ++i) if (!readF64Packet(data, bytes, off, c.randomScale[i])) return false;
+    return true;
+}
+
+constexpr uint32_t kU4nMaxNodes   = 2000000u;
+constexpr uint32_t kU4nMaxQueries = 1000000u;
+constexpr uint32_t kU4nMaxSlice   = 1000000u;
+
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_relative_frame_v1(
+    const uint8_t* ptr, uint32_t bytes, double* outMatrices16, uint32_t maxQueries) {
+    using namespace frame::editor::replica;
+    setLastError("");
+    if (!ptr || bytes < 16u || !validInputBytes(ptr, bytes)) {
+        setLastError("Invalid relative frame packet");
+        return kNone;
+    }
+    size_t off = 0u;
+    uint32_t magic = 0u, nodeCount = 0u, queryCount = 0u, flags = 0u;
+    if (!readU32Packet(ptr, bytes, off, magic) || magic != 0x31465252u ||
+        !readU32Packet(ptr, bytes, off, nodeCount) || !readU32Packet(ptr, bytes, off, queryCount) ||
+        !readU32Packet(ptr, bytes, off, flags) ||
+        nodeCount > kU4nMaxNodes || queryCount > kU4nMaxQueries || queryCount > maxQueries) {
+        setLastError("Malformed relative frame header");
+        return kNone;
+    }
+    if (queryCount > 0u) {
+        const size_t outBytes = static_cast<size_t>(queryCount) * 16u * sizeof(double);
+        if (!outMatrices16 || (reinterpret_cast<uintptr_t>(outMatrices16) % alignof(double)) != 0u ||
+            !validInputBytes(outMatrices16, outBytes) ||
+            rangesOverlapU4n(ptr, bytes, outMatrices16, outBytes)) {
+            setLastError("Invalid relative frame output buffer");
+            return kNone;
+        }
+    }
+    constexpr size_t kNodeWireBytes = 16u + 96u * 3u; // 304 bytes
+    if ((bytes - off) / kNodeWireBytes < nodeCount) {
+        setLastError("Truncated relative frame node table");
+        return kNone;
+    }
+    std::vector<SceneNode> nodes(nodeCount);
+    for (uint32_t i = 0u; i < nodeCount; ++i) {
+        auto& rn = nodes[i];
+        if (!readU32Packet(ptr, bytes, off, rn.parent) || !readU32Packet(ptr, bytes, off, rn.sourceSlot) ||
+            !readU32Packet(ptr, bytes, off, rn.flags) || bytes - off < 4u) {
+            setLastError("Truncated relative frame node entry");
+            return kNone;
+        }
+        rn.kind = static_cast<NodeKind>(ptr[off]);
+        off += 4u;
+        if (!readPackedFramePacket(ptr, bytes, off, rn.localMm) ||
+            !readPackedFramePacket(ptr, bytes, off, rn.worldMm) ||
+            !readPackedFramePacket(ptr, bytes, off, rn.pivotMm)) {
+            setLastError("Truncated relative frame node matrices");
+            return kNone;
+        }
+    }
+
+    const bool hasHops = (flags & 1u) != 0u;
+    std::vector<uint32_t> hops;
+    for (uint32_t q = 0u; q < queryCount; ++q) {
+        uint32_t srcSlot = kNone, tgtSlot = kNone;
+        if (!readU32Packet(ptr, bytes, off, srcSlot) || !readU32Packet(ptr, bytes, off, tgtSlot)) {
+            setLastError("Truncated relative frame query");
+            return kNone;
+        }
+        frame::Mat4d rel{};
+        bool ok = false;
+        if (hasHops) {
+            uint32_t hopCount = 0u;
+            if (!readU32Packet(ptr, bytes, off, hopCount) || hopCount > nodeCount + 2u ||
+                (bytes - off) / 4u < hopCount) {
+                setLastError("Truncated spline occurrence hop chain");
+                return kNone;
+            }
+            hops.resize(hopCount);
+            if (hopCount) {
+                std::memcpy(hops.data(), ptr + off, static_cast<size_t>(hopCount) * 4u);
+                off += static_cast<size_t>(hopCount) * 4u;
+            }
+            ok = splineOccurrenceFrame(nodes, srcSlot, tgtSlot, hops, rel);
+        } else {
+            ok = objectRelativeFrame(nodes, srcSlot, tgtSlot, rel);
+        }
+        if (!ok) {
+            setLastError("Invalid affine parent chain");
+            return kNone;
+        }
+        std::memcpy(outMatrices16 + static_cast<size_t>(q) * 16u, rel.m, sizeof(rel.m));
+    }
+    return queryCount;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_surface_cofactor_v1(
+    const double* worldMat16, double* outColsAndInv15) {
+    using namespace frame::editor::replica;
+    setLastError("");
+    if (!worldMat16 || !outColsAndInv15 ||
+        (reinterpret_cast<uintptr_t>(worldMat16) % alignof(double)) != 0u ||
+        (reinterpret_cast<uintptr_t>(outColsAndInv15) % alignof(double)) != 0u ||
+        !validInputBytes(worldMat16, 16u * sizeof(double)) ||
+        !validInputBytes(outColsAndInv15, 15u * sizeof(double)) ||
+        rangesOverlapU4n(worldMat16, 16u * sizeof(double), outColsAndInv15, 15u * sizeof(double))) {
+        setLastError("Invalid surface cofactor buffers");
+        return 0u;
+    }
+    frame::Mat4d world{};
+    std::memcpy(world.m, worldMat16, sizeof(world.m));
+    const CofactorMeasure m = computeSurfaceCofactorMeasure(world);
+    if (!m.valid) {
+        std::memset(outColsAndInv15, 0, 15u * sizeof(double));
+        return 0u;
+    }
+    std::memcpy(outColsAndInv15, m.cols9, sizeof(m.cols9));
+    std::memcpy(outColsAndInv15 + 9u, m.invariants6, sizeof(m.invariants6));
+    return 1u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_replica_dirty_v1(const uint8_t* ptr, uint32_t bytes) {
+    using namespace frame::editor::replica;
+    setLastError("");
+    if (!ptr || bytes < 24u || !validInputBytes(ptr, bytes)) {
+        setLastError("Invalid replica dirty closure packet");
+        return 0u;
+    }
+    size_t off = 0u;
+    uint32_t magic = 0u, nodeCount = 0u, nTx = 0u, nVis = 0u, nGeo = 0u, nParam = 0u;
+    if (!readU32Packet(ptr, bytes, off, magic) || magic != 0x31434452u ||
+        !readU32Packet(ptr, bytes, off, nodeCount) || !readU32Packet(ptr, bytes, off, nTx) ||
+        !readU32Packet(ptr, bytes, off, nVis) || !readU32Packet(ptr, bytes, off, nGeo) ||
+        !readU32Packet(ptr, bytes, off, nParam) ||
+        nodeCount > kU4nMaxNodes || nTx > kU4nMaxNodes || nVis > kU4nMaxNodes ||
+        nGeo > kU4nMaxNodes || nParam > kU4nMaxNodes) {
+        setLastError("Malformed replica dirty closure header");
+        return 0u;
+    }
+    const uint64_t needBytes = uint64_t(nodeCount) * 16u +
+                               (uint64_t(nTx) + nVis + nGeo + nParam) * 4u;
+    if (bytes - off < needBytes) {
+        setLastError("Truncated replica dirty closure payload");
+        return 0u;
+    }
+    std::vector<DirtyNode> nodes(nodeCount);
+    for (uint32_t i = 0u; i < nodeCount; ++i) {
+        readU32Packet(ptr, bytes, off, nodes[i].parent);
+        readU32Packet(ptr, bytes, off, nodes[i].sourceSlot);
+        readU32Packet(ptr, bytes, off, nodes[i].flags);
+        nodes[i].kind = static_cast<NodeKind>(ptr[off]);
+        off += 4u;
+    }
+    auto readIds = [&](uint32_t cnt) {
+        std::vector<uint32_t> v(cnt);
+        if (cnt) {
+            std::memcpy(v.data(), ptr + off, static_cast<size_t>(cnt) * 4u);
+            off += static_cast<size_t>(cnt) * 4u;
+        }
+        return v;
+    };
+    const auto tx    = readIds(nTx);
+    const auto vis   = readIds(nVis);
+    const auto geo   = readIds(nGeo);
+    const auto param = readIds(nParam);
+
+    DirtyClosureRequest req{tx, vis, geo, param};
+    std::vector<uint32_t> dirtyOwners;
+    if (!computeDirtyReplicaClosure(nodes, req, dirtyOwners)) {
+        setLastError("Failed computing dirty replica closure");
+        return 0u;
+    }
+    std::vector<uint8_t> out;
+    out.reserve(4u + dirtyOwners.size() * 4u);
+    appendU32Le(out, static_cast<uint32_t>(dirtyOwners.size()));
+    for (uint32_t s : dirtyOwners) appendU32Le(out, s);
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_replica_eval_v1(const uint8_t* ptr, uint32_t bytes) {
+    using namespace frame::editor::replica;
+    setLastError("");
+    if (!ptr || bytes < 64u || !validInputBytes(ptr, bytes)) {
+        setLastError("Invalid replica eval packet");
+        return 0u;
+    }
+    size_t off = 0u;
+    uint32_t magic = 0u, nodeCount = 0u, symCount = 0u, clonerCount = 0u;
+    uint32_t consumedCount = 0u, reqCount = 0u, flags = 0u, pad0 = 0u;
+    LayoutBudget budget{};
+    if (!readU32Packet(ptr, bytes, off, magic) || magic != 0x314C5052u ||
+        !readU32Packet(ptr, bytes, off, nodeCount) || !readU32Packet(ptr, bytes, off, symCount) ||
+        !readU32Packet(ptr, bytes, off, clonerCount) || !readU32Packet(ptr, bytes, off, consumedCount) ||
+        !readU32Packet(ptr, bytes, off, reqCount) || !readU32Packet(ptr, bytes, off, flags) ||
+        !readU32Packet(ptr, bytes, off, pad0) ||
+        !readU64Packet(ptr, bytes, off, budget.baseMeshes) || !readU64Packet(ptr, bytes, off, budget.baseCurves) ||
+        !readU64Packet(ptr, bytes, off, budget.baseFaces) || !readU64Packet(ptr, bytes, off, budget.maxBytes) ||
+        nodeCount > kU4nMaxNodes || symCount > kU4nMaxNodes || clonerCount > kU4nMaxNodes ||
+        consumedCount > kU4nMaxNodes || reqCount > kU4nMaxNodes) {
+        setLastError("Malformed replica eval header");
+        return 0u;
+    }
+    const uint64_t needBytes = uint64_t(nodeCount) * 352u + uint64_t(symCount) * 16u +
+                               uint64_t(clonerCount) * 176u + uint64_t(consumedCount) * 12u +
+                               uint64_t(reqCount) * 4u;
+    if (bytes - off < needBytes) {
+        setLastError("Truncated replica eval payload");
+        return 0u;
+    }
+    std::vector<SceneNode> nodes(nodeCount);
+    for (uint32_t i = 0u; i < nodeCount; ++i) {
+        auto& rn = nodes[i];
+        readU32Packet(ptr, bytes, off, rn.parent);
+        readU32Packet(ptr, bytes, off, rn.sourceSlot);
+        readU32Packet(ptr, bytes, off, rn.clonerSpecIdx);
+        readU32Packet(ptr, bytes, off, rn.symmetrySpecIdx);
+        readU32Packet(ptr, bytes, off, rn.ownMaterialId);
+        readU32Packet(ptr, bytes, off, rn.triangleCount);
+        readU32Packet(ptr, bytes, off, rn.vertexCount);
+        readU32Packet(ptr, bytes, off, rn.flags);
+        rn.kind = static_cast<NodeKind>(ptr[off]);
+        off += 8u;
+        readPackedFramePacket(ptr, bytes, off, rn.localMm);
+        readPackedFramePacket(ptr, bytes, off, rn.worldMm);
+        readPackedFramePacket(ptr, bytes, off, rn.pivotMm);
+        for (int k = 0; k < 3; ++k) readF64Packet(ptr, bytes, off, rn.meshLocalOriginMm[k]);
+    }
+    std::vector<SymmetrySpec> syms(symCount);
+    for (uint32_t i = 0u; i < symCount; ++i) {
+        if (!readSymSpecPacket(ptr, bytes, off, syms[i])) {
+            setLastError("Malformed Symmetry spec");
+            return 0u;
+        }
+    }
+    std::vector<ClonerSpec> cloners(clonerCount);
+    for (uint32_t i = 0u; i < clonerCount; ++i) {
+        if (!readClonerSpecPacket(ptr, bytes, off, cloners[i])) {
+            setLastError("Malformed Cloner spec");
+            return 0u;
+        }
+    }
+    std::vector<ConsumedEdge> consumed(consumedCount);
+    for (uint32_t i = 0u; i < consumedCount; ++i) {
+        if (!readU32Packet(ptr, bytes, off, consumed[i].generatorSlot) ||
+            !readU32Packet(ptr, bytes, off, consumed[i].childSlot) ||
+            !readU32Packet(ptr, bytes, off, consumed[i].leafSourceSlot)) {
+            setLastError("Truncated consumed edge list");
+            return 0u;
+        }
+    }
+    std::vector<uint32_t> reqOwners(reqCount);
+    if (reqCount) {
+        const size_t reqBytes = static_cast<size_t>(reqCount) * 4u;
+        if (bytes - off < reqBytes) {
+            setLastError("Truncated requested owners list");
+            return 0u;
+        }
+        std::memcpy(reqOwners.data(), ptr + off, reqBytes);
+        off += reqBytes;
+    }
+
+    EvalPlan plan{};
+    if (!evaluateReplicaGraph(nodes, syms, cloners, consumed, reqOwners, budget, (flags & 1u) != 0u, plan)) {
+        setLastError("Replica graph evaluation failed");
+        return 0u;
+    }
+    const size_t consumedPad = (nodeCount + 3u) & ~3u;
+    std::vector<uint8_t> out;
+    out.reserve(48u + nodeCount * 4u + consumedPad + plan.outcomes.size() * 28u + plan.runs.size() * 232u);
+    appendU32Le(out, nodeCount);
+    appendU32Le(out, static_cast<uint32_t>(plan.outcomes.size()));
+    appendU32Le(out, static_cast<uint32_t>(plan.runs.size()));
+    appendU32Le(out, 0u);
+    appendU64Le(out, plan.totalMeshes);
+    appendU64Le(out, plan.totalCurves);
+    appendU64Le(out, plan.totalFaces);
+    appendU64Le(out, 0u);
+    for (uint32_t vf : plan.visibilityFlags) appendU32Le(out, vf);
+    for (uint8_t c : plan.sourceConsumed) out.push_back(c);
+    for (size_t p = nodeCount; p < consumedPad; ++p) out.push_back(0u);
+    for (const auto& oc : plan.outcomes) {
+        appendU32Le(out, oc.ownerSlot);
+        appendU32Le(out, static_cast<uint32_t>(oc.status));
+        appendU32Le(out, oc.firstRun);
+        appendU32Le(out, oc.runCount);
+        appendU32Le(out, oc.totalCopies);
+        appendU32Le(out, oc.errorCode);
+        appendU32Le(out, oc.recoverable ? 1u : 0u);
+    }
+    for (const auto& r : plan.runs) {
+        appendU32Le(out, r.ownerSlot);
+        appendU32Le(out, r.directSourceSlot);
+        appendU32Le(out, r.canonicalSourceSlot);
+        appendU32Le(out, r.symmetrySourceSlot);
+        appendU32Le(out, r.materialId);
+        appendU32Le(out, r.flags);
+        appendU32Le(out, r.firstPlacement);
+        appendU32Le(out, r.stride);
+        appendU32Le(out, r.copyCount);
+        appendU32Le(out, r.symmetryMirrorStart);
+        appendPackedFrameLe(out, r.sourceRelativeMm);
+        appendPackedFrameLe(out, r.symSourceToOccMm);
+    }
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_replica_materialize_v1(
+    const uint8_t* ptr, uint32_t bytes,
+    double* outWorldAndLocal32, uint32_t* outObjectFrameWords32, uint32_t maxCount) {
+    using namespace frame::editor::replica;
+    setLastError("");
+    if (!ptr || bytes < 88u || !validInputBytes(ptr, bytes)) {
+        setLastError("Invalid replica materialize packet");
+        return kNone;
+    }
+    size_t off = 0u;
+    uint32_t magic = 0u, ownerKind = 0u, sliceOffset = 0u, sliceCount = 0u;
+    uint32_t flags = 0u, isoColor = 0xff6a5a2eu, faceBaseStep = 0u, firstFaceBasePlusOne = 1u;
+    uint32_t firstPlacement = 0u, stride = 1u, copyCount = 0u, symMirrorStart = 0u;
+    uint32_t reserved0 = 0u, reserved1 = 0u, reserved2 = 0u, reserved3 = 0u;
+    if (!readU32Packet(ptr, bytes, off, magic) || magic != 0x31544D52u ||
+        !readU32Packet(ptr, bytes, off, ownerKind) || !readU32Packet(ptr, bytes, off, sliceOffset) ||
+        !readU32Packet(ptr, bytes, off, sliceCount) || !readU32Packet(ptr, bytes, off, flags) ||
+        !readU32Packet(ptr, bytes, off, isoColor) || !readU32Packet(ptr, bytes, off, faceBaseStep) ||
+        !readU32Packet(ptr, bytes, off, firstFaceBasePlusOne) ||
+        !readU32Packet(ptr, bytes, off, firstPlacement) || !readU32Packet(ptr, bytes, off, stride) ||
+        !readU32Packet(ptr, bytes, off, copyCount) || !readU32Packet(ptr, bytes, off, symMirrorStart) ||
+        !readU32Packet(ptr, bytes, off, reserved0) || !readU32Packet(ptr, bytes, off, reserved1) ||
+        !readU32Packet(ptr, bytes, off, reserved2) || !readU32Packet(ptr, bytes, off, reserved3) ||
+        (ownerKind != 0u && ownerKind != 10u && ownerKind != 11u && ownerKind != 12u) ||
+        sliceCount > kU4nMaxSlice || sliceCount > maxCount) {
+        setLastError("Malformed replica materialize header");
+        return kNone;
+    }
+    const bool writeMats = (flags & 1u) != 0u;
+    const bool writeFrames = (flags & 2u) != 0u;
+    const bool hasSurf = (flags & 4u) != 0u;
+    const bool splineGen = (flags & 16u) != 0u;
+    const bool splineHi  = (flags & 32u) != 0u;
+
+    double originMm[3]{0.0, 0.0, 0.0};
+    for (int k = 0; k < 3; ++k) {
+        if (!readF64Packet(ptr, bytes, off, originMm[k]) || !std::isfinite(originMm[k])) {
+            setLastError("Non-finite replica materialize origin");
+            return kNone;
+        }
+    }
+    if (sliceCount == 0u) return 0u;
+    if (writeFrames && faceBaseStep > 0u &&
+        (uint64_t(sliceCount - 1u) > (uint64_t(0xffffffffu) - uint64_t(firstFaceBasePlusOne)) / uint64_t(faceBaseStep))) {
+        setLastError("Face ID range exceeds 32-bit viewport limit");
+        return kNone;
+    }
+    const size_t matBytes = writeMats ? static_cast<size_t>(sliceCount) * 32u * sizeof(double) : 0u;
+    const size_t frmBytes = writeFrames ? static_cast<size_t>(sliceCount) * 32u * sizeof(uint32_t) : 0u;
+    if (writeMats && (!outWorldAndLocal32 || (reinterpret_cast<uintptr_t>(outWorldAndLocal32) % alignof(double)) != 0u ||
+                      !validInputBytes(outWorldAndLocal32, matBytes) ||
+                      rangesOverlapU4n(ptr, bytes, outWorldAndLocal32, matBytes))) {
+        setLastError("Invalid replica materialize matrix output");
+        return kNone;
+    }
+    if (writeFrames && (!outObjectFrameWords32 || (reinterpret_cast<uintptr_t>(outObjectFrameWords32) % alignof(uint32_t)) != 0u ||
+                        !validInputBytes(outObjectFrameWords32, frmBytes) ||
+                        rangesOverlapU4n(ptr, bytes, outObjectFrameWords32, frmBytes) ||
+                        (writeMats && rangesOverlapU4n(outWorldAndLocal32, matBytes, outObjectFrameWords32, frmBytes)))) {
+        setLastError("Invalid replica materialize frame output");
+        return kNone;
+    }
+
+    // Mode 0: direct batch ObjectFrame packing from caller-supplied Float64 4x4 world matrices.
+    if (ownerKind == 0u) {
+        if (!writeFrames) return 0u;
+        const size_t need = static_cast<size_t>(sliceCount) * 16u * sizeof(double);
+        if (bytes - off < need) {
+            setLastError("Truncated batch ObjectFrame matrix input");
+            return kNone;
+        }
+        for (uint32_t k = 0u; k < sliceCount; ++k) {
+            frame::Mat4d wm{};
+            std::memcpy(wm.m, ptr + off + static_cast<size_t>(k) * 128u, 128u);
+            const uint32_t fb = firstFaceBasePlusOne + k * faceBaseStep;
+            frame::Mat4d inv{};
+            if (!packWebGpuObjectFrame(wm, originMm, isoColor, splineGen, splineHi, fb,
+                                       outObjectFrameWords32 + static_cast<size_t>(k) * 32u,
+                                       writeMats ? &inv : nullptr)) {
+                setLastError("Singular or non-finite ObjectFrame matrix");
+                return kNone;
+            }
+            if (writeMats) {
+                std::memcpy(outWorldAndLocal32 + static_cast<size_t>(k) * 32u, wm.m, 128u);
+                std::memcpy(outWorldAndLocal32 + static_cast<size_t>(k) * 32u + 16u, inv.m, 128u);
+            }
+        }
+        return sliceCount;
+    }
+
+    frame::editor::PackedFrame ownerWorldMm{}, sourceRelMm{}, symPrefixMm{};
+    if (!readPackedFramePacket(ptr, bytes, off, ownerWorldMm) ||
+        !readPackedFramePacket(ptr, bytes, off, sourceRelMm) ||
+        !readPackedFramePacket(ptr, bytes, off, symPrefixMm)) {
+        setLastError("Truncated replica materialize transforms");
+        return kNone;
+    }
+
+    SceneNode miniOwner{};
+    miniOwner.kind = static_cast<NodeKind>(ownerKind);
+    miniOwner.worldMm = ownerWorldMm;
+    std::vector<SymmetrySpec> syms;
+    std::vector<ClonerSpec> cloners;
+    frame::Mat4d surfTargetWorld{};
+    std::vector<double> surfSamplesBuf;
+
+    if (miniOwner.kind == NodeKind::Symmetry) {
+        SymmetrySpec ss{};
+        if (!readSymSpecPacket(ptr, bytes, off, ss)) {
+            setLastError("Truncated Symmetry spec");
+            return kNone;
+        }
+        miniOwner.symmetrySpecIdx = 0u;
+        syms.push_back(ss);
+    } else if (miniOwner.kind == NodeKind::Cloner) {
+        ClonerSpec cs{};
+        if (!readClonerSpecPacket(ptr, bytes, off, cs)) {
+            setLastError("Truncated Cloner spec");
+            return kNone;
+        }
+        miniOwner.clonerSpecIdx = 0u;
+        cloners.push_back(cs);
+        if (hasSurf) {
+            frame::editor::PackedFrame tgtPf{};
+            if (!readPackedFramePacket(ptr, bytes, off, tgtPf)) {
+                setLastError("Truncated Cloner surface target transform");
+                return kNone;
+            }
+            surfTargetWorld = frame::Mat4d::unpackAffine(tgtPf.data());
+            const size_t sampBytes = static_cast<size_t>(sliceCount) * 6u * sizeof(double);
+            if (bytes - off < sampBytes) {
+                setLastError("Truncated Cloner surface samples");
+                return kNone;
+            }
+            surfSamplesBuf.resize(static_cast<size_t>(sliceCount) * 6u);
+            std::memcpy(surfSamplesBuf.data(), ptr + off, sampBytes);
+            off += sampBytes;
+        }
+    }
+
+    ReplicaRun run{};
+    run.ownerSlot           = 0u;
+    run.firstPlacement      = firstPlacement;
+    run.stride              = std::max(stride, 1u);
+    run.copyCount           = copyCount;
+    run.symmetryMirrorStart = symMirrorStart;
+    run.sourceRelativeMm    = sourceRelMm;
+    run.symSourceToOccMm    = symPrefixMm;
+
+    std::vector<frame::editor::replica::EvaluatedOccurrence> occs(sliceCount);
+    if (!materializeRunSlice(run, std::span<const SceneNode>(&miniOwner, 1u), syms, cloners,
+                             nullptr, hasSurf ? surfSamplesBuf.data() : nullptr,
+                             hasSurf ? &surfTargetWorld : nullptr,
+                             sliceOffset, sliceCount, occs)) {
+        setLastError("Failed materializing replica run slice");
+        return kNone;
+    }
+    for (uint32_t k = 0u; k < sliceCount; ++k) {
+        const frame::Mat4d wm = frame::Mat4d::unpackAffine(occs[k].worldMm.data());
+        const frame::Mat4d lm = frame::Mat4d::unpackAffine(occs[k].localToOwnerMm.data());
+        if (writeMats) {
+            std::memcpy(outWorldAndLocal32 + static_cast<size_t>(k) * 32u, wm.m, 128u);
+            std::memcpy(outWorldAndLocal32 + static_cast<size_t>(k) * 32u + 16u, lm.m, 128u);
+        }
+        if (writeFrames) {
+            const uint32_t fb = firstFaceBasePlusOne + k * faceBaseStep;
+            if (!packWebGpuObjectFrame(wm, originMm, isoColor, splineGen, splineHi, fb,
+                                       outObjectFrameWords32 + static_cast<size_t>(k) * 32u, nullptr)) {
+                setLastError("Non-finite ObjectFrame in replica run");
+                return kNone;
+            }
+        }
+    }
+    return sliceCount;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_replica_pick_v1(
+    const uint8_t* ptr, uint32_t bytes, double* outSymToOcc12, uint32_t* outSelectedAndFlags2) {
+    using namespace frame::editor::replica;
+    setLastError("");
+    if (!ptr || bytes < 304u || !validInputBytes(ptr, bytes) ||
+        !outSymToOcc12 || !outSelectedAndFlags2 ||
+        (reinterpret_cast<uintptr_t>(outSymToOcc12) % alignof(double)) != 0u ||
+        (reinterpret_cast<uintptr_t>(outSelectedAndFlags2) % alignof(uint32_t)) != 0u ||
+        !validInputBytes(outSymToOcc12, 12u * sizeof(double)) ||
+        !validInputBytes(outSelectedAndFlags2, 2u * sizeof(uint32_t)) ||
+        rangesOverlapU4n(ptr, bytes, outSymToOcc12, 12u * sizeof(double)) ||
+        rangesOverlapU4n(ptr, bytes, outSelectedAndFlags2, 2u * sizeof(uint32_t)) ||
+        rangesOverlapU4n(outSymToOcc12, 12u * sizeof(double), outSelectedAndFlags2, 2u * sizeof(uint32_t))) {
+        setLastError("Invalid replica pick buffers");
+        return 0u;
+    }
+    size_t off = 0u;
+    uint32_t magic = 0u, ownerSlot = kNone, symSrcSlot = kNone, flags = 0u;
+    frame::editor::PackedFrame occW{}, symPrefix{}, srcMeshW{};
+    if (!readU32Packet(ptr, bytes, off, magic) || magic != 0x314B5052u ||
+        !readU32Packet(ptr, bytes, off, ownerSlot) || !readU32Packet(ptr, bytes, off, symSrcSlot) ||
+        !readU32Packet(ptr, bytes, off, flags) ||
+        !readPackedFramePacket(ptr, bytes, off, occW) ||
+        !readPackedFramePacket(ptr, bytes, off, symPrefix) ||
+        !readPackedFramePacket(ptr, bytes, off, srcMeshW)) {
+        setLastError("Malformed replica pick packet");
+        return 0u;
+    }
+    SceneNode mini[2]{};
+    frame::editor::replica::EvaluatedOccurrence occ{};
+    occ.ownerSlot           = 0u;
+    occ.symmetrySourceSlot  = ((flags & 1u) != 0u && symSrcSlot != kNone) ? 1u : kNone;
+    occ.flags               = (flags & 1u) ? kOccFromSymmetry : 0u;
+    occ.worldMm             = occW;
+    occ.symSourceToOccMm    = symPrefix;
+    const frame::Mat4d srcMat = frame::Mat4d::unpackAffine(srcMeshW.data());
+    PickResolution res{};
+    if (!resolvePickOccurrence(occ, std::span<const SceneNode>(mini, 2u), res,
+                               (flags & 2u) ? &srcMat : nullptr)) {
+        setLastError("Replica pick conjugation failed");
+        return 0u;
+    }
+    std::memcpy(outSymToOcc12, res.sourceToOccMm.data(), 12u * sizeof(double));
+    outSelectedAndFlags2[0] = res.isSymmetryOccurrence ? symSrcSlot : ownerSlot;
+    outSelectedAndFlags2[1] = res.isSymmetryOccurrence ? 1u : 0u;
+    return 1u;
 }

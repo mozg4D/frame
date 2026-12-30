@@ -2620,6 +2620,104 @@ export async function wasmContractMatrix() {
     return { warnings: diag.warningCount, uvSha256: app.uv.sha256.slice(0, 12), preset: nmPreset.presetIndex };
   });
 
+  await check('U4n portable replica graph, relative frames, cofactor measure, dirty closure, batch ObjectFrame & pick ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    for (const name of [
+      'frame_wasm_relative_frame_v1',
+      'frame_wasm_surface_cofactor_v1',
+      'frame_wasm_replica_dirty_v1',
+      'frame_wasm_replica_eval_v1',
+      'frame_wasm_replica_materialize_v1',
+      'frame_wasm_replica_pick_v1'
+    ]) assert.equal(typeof ex[name], 'function', 'Missing U4n WASM export ' + name);
+
+    const T = (x, y, z) => Float64Array.of(1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1);
+    const tiny = 2 ** -30;
+    // 1. Batched LCA-cancelling relativeFrames at 10 km + Cloner parent boundary
+    const rels = core.relativeFrames([
+      { parent: 0xffffffff, kind: 1, flags: 0, local: T(1e7, -2e7, 3e7), world: T(1e7, -2e7, 3e7) },
+      { parent: 0, kind: 2, flags: 0, local: T(10 + tiny, 0, 0), world: T(1e7 + 10 + tiny, -2e7, 3e7) },
+      { parent: 0, kind: 2, flags: 0, local: T(10, 0, 0), world: T(1e7 + 10, -2e7, 3e7) },
+      { parent: 0, kind: 12, flags: 0, local: T(500, 0, 0), world: T(1e7 + 500, -2e7, 3e7) },
+      { parent: 3, kind: 2, flags: 0, local: T(7, 8, 9), world: T(7, 8, 9) }
+    ], [[1, 2], [4, 0xffffffff]]);
+    assert.equal(rels.length, 2);
+    assert.ok(Math.abs(rels[0][12] - tiny) < 1e-12, '10 km LCA cancellation failed: ' + rels[0][12]);
+    assert.deepEqual([rels[1][12], rels[1][13], rels[1][14]], [7, 8, 9]);
+
+    // 2. surfaceCofactor at 1e160, 1e-160 and singular rejection
+    const cHuge = core.surfaceCofactor(Float64Array.of(1e160,0,0,0, 0,2e160,0,0, 0,0,1e160,0, 0,0,0,1));
+    assert.equal(cHuge.valid, true);
+    assert.ok(Math.abs(cHuge.invariants[0] - 1) < 1e-12 && Math.abs(cHuge.invariants[1] - 0.5) < 1e-12);
+    const cTiny = core.surfaceCofactor(Float64Array.of(1e-160,0,0,0, 0,1e-160,0,0, 0,0,2e-160,0, 0,0,0,1));
+    assert.equal(cTiny.valid, true);
+    assert.ok(Math.abs(cTiny.invariants[2] - 0.5) < 1e-12);
+    assert.equal(core.surfaceCofactor(Float64Array.of(1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,1)).valid, true);
+    assert.equal(core.surfaceCofactor(Float64Array.of(1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,1)).valid, false);
+
+    // 3. replicaDirtyOwners on 5,000-Instance fan-out
+    const fan = [{ parent: 0xffffffff, sourceSlot: 0xffffffff, flags: 3, kind: 1 }, { parent: 0, sourceSlot: 0xffffffff, flags: 3, kind: 2 }];
+    for (let i = 0; i < 5000; i++) fan.push({ parent: 0xffffffff, sourceSlot: 0, flags: 3, kind: 10 });
+    assert.equal(core.replicaDirtyOwners(fan, { changedTransform: [0] }).length, 5000);
+    assert.equal(core.replicaDirtyOwners(fan, { changedVisibility: [0] }).length, 0);
+    assert.equal(core.replicaDirtyOwners(fan, { changedVisibility: [1] }).length, 5000);
+
+    // 4. replicaEval + replicaMaterialize on Symmetry X+Y and 250,500-placement Grid slice
+    const ev = core.replicaEval({
+      nodes: [
+        { parent: 0xffffffff, kind: 12, clonerSpecIdx: 0, flags: 3 },
+        { parent: 0, kind: 2, flags: 3 | 64, triangleCount: 12, world: T(0, 0, 0), pivot: T(0, 0, 0) }
+      ],
+      cloners: [{ mode: 0, countX: 501, countY: 1, countZ: 500, spacingMm: [3, 0, 4] }],
+      requestedOwners: [0]
+    });
+    assert.equal(ev.outcomes[0].status, 0);
+    assert.equal(ev.runs.length, 1);
+    assert.equal(ev.runs[0].copyCount, 250500);
+    const tail = core.replicaMaterialize({
+      ownerKind: 12, sliceOffset: 250496, sliceCount: 4, copyCount: 250500,
+      firstPlacement: 0, stride: 1, writeMatrices: true, writeObjectFrames: true,
+      origin: [0, 0, 0], ownerWorld: T(0, 0, 0), sourceRelative: ev.runs[0].sourceRelative,
+      cloner: { mode: 0, countX: 501, countY: 1, countZ: 500, spacingMm: [3, 0, 4] }
+    });
+    assert.equal(tail.count, 4);
+    assert.ok(Math.abs(tail.matrices[3 * 32 + 12] - 750) < 1e-9 && Math.abs(tail.matrices[3 * 32 + 14] - 998) < 1e-9);
+    assert.equal(tail.objectFrames.length, 4 * 32);
+
+    // 5. Batch ObjectFrame packing + replicaPick balanced conjugation
+    const packed = core.replicaPackObjectFrames([1e7, -5e6, 2.5e6], [T(1e7 + 0.25, -5e6 - 0.5, 2.5e6 + 0.75)], true);
+    const pf = new Float32Array(packed.frames.buffer);
+    assert.ok(Math.abs(pf[12] - 0.25) < 1e-6 && Math.abs(pf[13] + 0.5) < 1e-6 && Math.abs(pf[14] - 0.75) < 1e-6);
+    assert.equal(packed.frames[28], 3);
+    const occW = Float64Array.of(-1,0,0,0, 0,1,0,0, 0,0,1,0, -20,30,0,1);
+    const srcW = T(20, 30, 0);
+    const pk = core.replicaPick({ ownerSlot: 1, symmetrySourceSlot: 2, fromSymmetry: true, hasSourceMeshWorld: true, occWorld: occW, sourceMeshWorld: srcW });
+    assert.equal(pk.isSymmetry, true);
+    assert.equal(pk.selectedSlot, 2);
+    assert.equal(pk.matrix[0], -1);
+    assert.ok(Math.abs(pk.matrix[12]) < 1e-12);
+
+    // 6. Malformed/null guards on all 6 U4n exports
+    assert.equal(ex.frame_wasm_relative_frame_v1(0, 0, 0, 0) >>> 0, 0xffffffff);
+    assert.equal(ex.frame_wasm_surface_cofactor_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_replica_dirty_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_replica_eval_v1(0, 0), 0);
+    // 176-byte ClonerSpec truncation guard (168 bytes must be rejected without OOB read)
+    const truncBuf = new Uint8Array(64 + 168);
+    const truncDv = new DataView(truncBuf.buffer);
+    truncDv.setUint32(0, 0x314c5052, true);
+    truncDv.setUint32(12, 1, true); // clonerCount = 1, missing 8 bytes of ClonerSpec
+    const tp = ex.frame_wasm_alloc(truncBuf.byteLength) >>> 0;
+    try {
+      new Uint8Array(api.memory.buffer, tp, truncBuf.byteLength).set(truncBuf);
+      assert.equal(ex.frame_wasm_replica_eval_v1(tp, truncBuf.byteLength), 0, 'truncated 168-byte ClonerSpec rejected');
+    } finally { ex.frame_wasm_free(tp); }
+    assert.equal(ex.frame_wasm_replica_materialize_v1(0, 0, 0, 0, 0) >>> 0, 0xffffffff);
+    assert.equal(ex.frame_wasm_replica_pick_v1(0, 0, 0, 0), 0);
+    assert.throws(() => core.replicaPackObjectFrames([0, 0, 0], [Float64Array.of(1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,1)], true), /Singular|non-finite/i);
+    return { clonerCopies: ev.runs[0].copyCount, lastX: tail.matrices[3 * 32 + 12], lastZ: tail.matrices[3 * 32 + 14] };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

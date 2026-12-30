@@ -1007,6 +1007,42 @@ def require_uv_edit_links(pc, web, objects, functions, exports, refs):
                 desktopTemplateStandalone='frame::editor::uv::validateTemplateOptions' in pc)
 
 
+def require_replica_eval_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 replica graph, relative frames, cofactor, dirty closure, pick and diagnostics linkage."""
+    # Single-caller helpers in replica_graph.cpp may fold under MSVC LTCG.
+    # Require replica_graph.cpp and host consumer objects, live SceneStore consumers,
+    # surviving WASM core symbols, and all 6 typed binary U4n WASM exports.
+    desktop_syms = ('frame::SceneStore::objectRelativeFrame',
+                    'frame::SceneStore::syncGpuInstances',
+                    'frame::SceneStore::resolvePickedOccurrence')
+    wasm_syms = ('frame::editor::replica::objectRelativeFrame',
+                 'frame::editor::replica::computeDirtyReplicaClosure',
+                 'frame::editor::replica::evaluateReplicaGraph')
+    abis = ('frame_wasm_relative_frame_v1',
+            'frame_wasm_surface_cofactor_v1',
+            'frame_wasm_replica_dirty_v1',
+            'frame_wasm_replica_eval_v1',
+            'frame_wasm_replica_materialize_v1',
+            'frame_wasm_replica_pick_v1')
+    needed_objs = {'replica_graph.cpp', 'cloner.cpp', 'scene_instances.cpp',
+                   'frame_ai_views.cpp', 'frame_ai_editing.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(wasm_syms) <= web
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable replica evaluation / relative frame / diagnostics link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::editor::replica::evaluateReplicaGraph',
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                desktopRelativeStandalone='frame::editor::replica::objectRelativeFrame' in pc,
+                desktopDirtyStandalone='frame::editor::replica::computeDirtyReplicaClosure' in pc,
+                desktopSliceStandalone='frame::editor::replica::sliceReplicaDiagnostics' in pc,
+                wasmRelativeStandalone='frame::editor::replica::objectRelativeFrame' in web,
+                wasmDirtyStandalone='frame::editor::replica::computeDirtyReplicaClosure' in web,
+                wasmEvalStandalone='frame::editor::replica::evaluateReplicaGraph' in web,
+                wasmMaterializeStandalone='frame::editor::replica::materializeRunSlice' in web)
+
+
 def require_history_edit_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 compact history payloads, JournalLedger and batch v4 path/receipt linkage."""
     # MSVC LTCG may inline single-caller helpers (computeBudgetEvictionPrefix,
@@ -1287,6 +1323,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    componentSelection=require_component_selection_links(pc, web, objects, functions, exports, refs),
                    materialEdit=require_material_edit_links(pc, web, objects, functions, exports, refs),
                    uvEdit=require_uv_edit_links(pc, web, objects, functions, exports, refs),
+                   replicaEval=require_replica_eval_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

@@ -77,6 +77,10 @@ DECISIONS = {
     'portable generator frame placement': 'hierarchyPlacement',
     'portable parent assignment': 'parentAssignment',
     'portable replica dependencies': 'replicaLinks',
+    'portable relative frames and occurrence paths': 'replicaEval',
+    'portable generator consumption and dirty replica closure': 'replicaEval',
+    'portable replica occurrence graph and Cloner/Symmetry evaluation': 'replicaEval',
+    'portable replica diagnostics and linked-file status contract': 'replicaEval',
     'portable command input validation': 'commandValidation',
     'portable admission and transaction policy': 'commands',
     'portable batch reference binding': 'commands',
@@ -173,10 +177,19 @@ PARTIAL = {
     'uv.unwrap': 'separate host UV buffer write and Morph remap',
     'uv.transform': 'separate host UV buffer write and history',
     'uv.renderTemplate': 'separate host PNG encoder and UV buffer readback',
+    'diagnostics.replicas': 'separate host scene occurrence gathering and linked-file cache',
+    'instance.files': 'separate host file-watcher handles and filesystem mount grants',
 }
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4n', WEB, 'const from=new Map(),seen=new Set();let current=source,matrix=FM.I(),constrained=false;', 'Independent JS objectRelativeFrame LCA walker superseded by replica::objectRelativeFrame'),
+    ('U4n', WEB, 'const columns=axes.map((_,i)=>FM.cross(axes[(i+1)%3],axes[(i+2)%3]));', 'Unscaled JS surfaceAreaMeasure cofactor susceptible to 1e160 overflow superseded by replica::computeSurfaceCofactorMeasure'),
+    ('U4n', WEB, 'cancel[12]=-(W[0]*px+W[4]*py+W[8]*pz);', 'Inline JS Cloner family pivot-cancellation matrix superseded by replica::evaluateReplicaGraph'),
+    ('U4n', 'native/src/scene/scene_instances.cpp', 'for (const [tRaw, tp] : targetParams_) {', 'O(T) per-step Target scan inside desktop objectRelativeFrame superseded by O(1) constrainedPoseCache_ and replica::objectRelativeFrame'),
+    ('U4n', 'native/src/scene/scene_instances.cpp', 'invTargetWorld = frame::Mat4d::inverseAffine(targetWorld);', 'Unbalanced desktop Cloner inverseAffine superseded by balanced Mat4d::tryInverseAffine'),
+    ('U4n', 'native/src/scene/scene_evaluation.cpp', 'if (updatedCount > 0 && hasActiveGenerators()) fullGpuUploadPending_ = true;', 'Unconditional full desktop replica rebuild on unrelated plain-mesh moves superseded by replica::computeDirtyReplicaClosure'),
+    ('U4n', 'native/wasm/wasm_web_accel_api.cpp', 'const Mat4d inverse = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(id)]);', 'Unbalanced WASM scene inverseAffine superseded by balanced Mat4d::tryInverseAffine'),
     ('U5a', 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_material_texture(', 'Legacy texture-only WASM export superseded by frame_wasm_material_validate_v1'),
     ('U5a', 'native/wasm/wasm_web_accel_api.cpp', 'frame_wasm_material_aliases(', 'Legacy alias-only WASM export superseded by frame_wasm_material_shelf_plan_v1'),
     ('U5a', 'native/src/editor/frame_ai_values.cpp', 'static const u32 k[64] = {', 'Duplicate desktop SHA-256 table superseded by material::sha256Hex'),

@@ -16,6 +16,7 @@
 #include "editor/component_selection.hpp"
 #include "editor/material_edit.hpp"
 #include "editor/uv_edit.hpp"
+#include "editor/replica_graph.hpp"
 #include "editor/solo_edit.hpp"
 #include "editor/delete_edit.hpp"
 #include "editor/creation_edit.hpp"
@@ -8401,7 +8402,7 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         std::vector<u32> changed;
         CHECK(fim.syncExternalInstances(sc, meshes, jobs, {}, false, changed) && !changed.empty(),
               "FileInstanceManager loaded external .obj into Instance mesh");
-        std::vector<EvaluatedOccurrence> occs;
+        std::vector<frame::EvaluatedOccurrence> occs;
         sc.collectEvaluatedOccurrences(occs, false);
         CHECK(occs.size() == 1 && occs[0].meshIndex < meshes.size() && meshes[occs[0].meshIndex].bounds.max.x <= 1.05f,
               "External File Instance emits evaluated occurrence cleanly");
@@ -15909,7 +15910,7 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         // Disabling operand B leaves Boolean incomplete -> clears meshIndex & reveals operand A!
         sc.setEnabled(bB.affectedEntity, false);
         evalAll(sc, ms);
-        std::vector<EvaluatedOccurrence> occs;
+        std::vector<frame::EvaluatedOccurrence> occs;
         sc.collectEvaluatedOccurrences(occs, false);
         bool sawBoxA = false;
         for (const auto& o : occs) if (o.ownerId == bA.affectedEntity) sawBoxA = true;
@@ -16031,7 +16032,7 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         // Hide source root -> Instance occurrences MUST remain visible (ignoreRootVisibility == true)!
         sc.setVisible(srcCube.affectedEntity, false);
         evalAll(sc, ms);
-        std::vector<EvaluatedOccurrence> occs;
+        std::vector<frame::EvaluatedOccurrence> occs;
         sc.collectEvaluatedOccurrences(occs, false);
         bool sawInstOcc = false, sawSrcOcc = false;
         for (const auto& o : occs) {
@@ -22138,6 +22139,289 @@ static void testU5aMaterialsAndUv() {
     }
 }
 
+static void testU4nReplicaGraph(JobSystem& jobs) {
+    using namespace frame::editor::replica;
+    std::printf("[Test] U4n Unified Replica Graph, Relative Frames, Cofactor Measure, Dirty Closure & Pick ...\n");
+
+    // 1. objectRelativeFrame: 10 km shared ancestor cancellation with 2^-30 mm offset + Cloner boundary + constrained fallback
+    {
+        std::vector<SceneNode> nodes(5);
+        // 0: distant ancestor at 1e7 mm (10 km)
+        nodes[0].parent  = kNone;
+        nodes[0].kind    = NodeKind::Group;
+        nodes[0].localMm = Mat4d::translation({1e7, -2e7, 3e7}).packedAffine();
+        nodes[0].worldMm = nodes[0].localMm;
+        // 1: child A under ancestor at +2^-30 mm
+        const f64 tiny = std::ldexp(1.0, -30);
+        nodes[1].parent  = 0u;
+        nodes[1].kind    = NodeKind::Mesh;
+        nodes[1].localMm = Mat4d::translation({10.0 + tiny, 0.0, 0.0}).packedAffine();
+        nodes[1].worldMm = Mat4d::mulAffine(Mat4d::unpackAffine(nodes[0].worldMm.data()),
+                                            Mat4d::unpackAffine(nodes[1].localMm.data())).packedAffine();
+        // 2: child B under ancestor at +10.0 mm
+        nodes[2].parent  = 0u;
+        nodes[2].kind    = NodeKind::Mesh;
+        nodes[2].localMm = Mat4d::translation({10.0, 0.0, 0.0}).packedAffine();
+        nodes[2].worldMm = Mat4d::mulAffine(Mat4d::unpackAffine(nodes[0].worldMm.data()),
+                                            Mat4d::unpackAffine(nodes[2].localMm.data())).packedAffine();
+        Mat4d rel{};
+        CHECK(objectRelativeFrame(nodes, 1u, 2u, rel) && std::abs(rel.m[12] - tiny) < 1e-12,
+              "U4n objectRelativeFrame cancels 10 km shared ancestor preserving 2^-30 mm offset");
+
+        // 3: Cloner parent cuts transform inheritance; 4: child under Cloner
+        nodes[3].parent  = 0u;
+        nodes[3].kind    = NodeKind::Cloner;
+        nodes[3].localMm = Mat4d::translation({500.0, 0.0, 0.0}).packedAffine();
+        nodes[3].worldMm = Mat4d::mulAffine(Mat4d::unpackAffine(nodes[0].worldMm.data()),
+                                            Mat4d::unpackAffine(nodes[3].localMm.data())).packedAffine();
+        nodes[4].parent  = 3u;
+        nodes[4].kind    = NodeKind::Mesh;
+        nodes[4].localMm = Mat4d::translation({7.0, 8.0, 9.0}).packedAffine();
+        nodes[4].worldMm = nodes[4].localMm;
+        CHECK(objectRelativeFrame(nodes, 4u, kNone, rel) &&
+              std::abs(rel.m[12] - 7.0) < 1e-12 && std::abs(rel.m[13] - 8.0) < 1e-12,
+              "U4n objectRelativeFrame stops at Cloner parent boundary");
+
+        // Constrained Camera falls back to world inverse via tryInverseAffine
+        nodes[1].flags |= kConstrainedPose;
+        nodes[1].worldMm = Mat4d::translation({1e7 + 25.0, -2e7, 3e7}).packedAffine();
+        CHECK(objectRelativeFrame(nodes, 1u, 2u, rel) && std::abs(rel.m[12] - 15.0) < 1e-9,
+              "U4n objectRelativeFrame uses balanced world fallback for constrained Camera/Target");
+
+        // Singular target fails cleanly
+        nodes[2].worldMm = editor::PackedFrame{0,0,0, 0,0,0, 0,0,0, 0,0,0};
+        CHECK(!objectRelativeFrame(nodes, 1u, 2u, rel),
+              "U4n objectRelativeFrame rejects singular target world cleanly");
+    }
+
+    // 2. buildSymmetryMirrors: exact PWA flatMap order for all 8 axis masks + keepOriginal=0
+    {
+        Mat4d m[8];
+        SymmetrySpec s{};
+        s.axisMask = 0u;
+        CHECK(buildSymmetryMirrors(s, m) == 1u && m[0].m[0] == 1.0 && m[0].m[5] == 1.0 && m[0].m[10] == 1.0,
+              "U4n Symmetry axisMask=0 emits 1 identity");
+        s.axisMask = 3u; // X + Y -> [I, My, Mx, My*Mx]
+        CHECK(buildSymmetryMirrors(s, m) == 4u &&
+              m[0].m[0] ==  1.0 && m[0].m[5] ==  1.0 &&
+              m[1].m[0] ==  1.0 && m[1].m[5] == -1.0 &&
+              m[2].m[0] == -1.0 && m[2].m[5] ==  1.0 &&
+              m[3].m[0] == -1.0 && m[3].m[5] == -1.0,
+              "U4n Symmetry X+Y matches exact PWA flatMap order [I, My, Mx, My*Mx]");
+        s.axisMask = 7u; // X + Y + Z -> 8 copies, [1]=Mz, [2]=My, [4]=Mx, [7]=Mz*My*Mx
+        CHECK(buildSymmetryMirrors(s, m) == 8u &&
+              m[1].m[10] == -1.0 && m[2].m[5] == -1.0 && m[4].m[0] == -1.0 &&
+              m[7].m[0] == -1.0 && m[7].m[5] == -1.0 && m[7].m[10] == -1.0,
+              "U4n Symmetry X+Y+Z matches exact PWA flatMap order");
+        s.axisMask = 1u; s.keepOriginal = 0u; s.offsetMm = 20.0;
+        CHECK(buildSymmetryMirrors(s, m) == 1u && m[0].m[0] == -1.0 && std::abs(m[0].m[12] - 40.0) < 1e-12,
+              "U4n Symmetry keepOriginal=0 and offsetMm preserved");
+    }
+
+    // 3. computeSurfaceCofactorMeasure: scale 1e160 & 1e-160 (no overflow/underflow) + degenerate reject
+    {
+        const Mat4d huge = Mat4d::scale({1e160, 2e160, 1e160});
+        const auto ch = computeSurfaceCofactorMeasure(huge);
+        CHECK(ch.valid && std::abs(ch.invariants6[0] - 1.0) < 1e-12 &&
+              std::abs(ch.invariants6[1] - 0.5) < 1e-12 && std::abs(ch.invariants6[2] - 1.0) < 1e-12 &&
+              ch.invariants6[3] == 0.0 && ch.invariants6[4] == 0.0 && ch.invariants6[5] == 0.0,
+              "U4n computeSurfaceCofactorMeasure handles 1e160 without overflow");
+        const Mat4d tiny = Mat4d::scale({1e-160, 1e-160, 2e-160});
+        const auto ct = computeSurfaceCofactorMeasure(tiny);
+        CHECK(ct.valid && std::abs(ct.invariants6[2] - 0.5) < 1e-12,
+              "U4n computeSurfaceCofactorMeasure handles 1e-160 without underflow");
+        const Mat4d planar = Mat4d::scale({1.0, 0.0, 1.0});
+        CHECK(computeSurfaceCofactorMeasure(planar).valid,
+              "U4n computeSurfaceCofactorMeasure retains rank-2 planar transform");
+        const Mat4d sing = Mat4d::scale({1.0, 0.0, 0.0});
+        CHECK(!computeSurfaceCofactorMeasure(sing).valid,
+              "U4n computeSurfaceCofactorMeasure rejects degenerate rank<2 transform");
+    }
+
+    // 4. checkClonerCapacity & checkReplicaLayout (250,500 Grid, 0xfffffffe face cap, non-finite span)
+    {
+        ClonerSpec cs{};
+        cs.mode = ClonerMode::Grid; cs.countX = 501u; cs.countY = 1u; cs.countZ = 500u;
+        u32 cnt = 0u, err = 0u;
+        CHECK(checkClonerCapacity(cs, cnt, err) == EvalStatus::Ok && cnt == 250500u,
+              "U4n checkClonerCapacity accepts 250,500 Grid");
+        cs.spacingMm[0] = 1e308;
+        CHECK(checkClonerCapacity(cs, cnt, err) == EvalStatus::CapacityOverflow,
+              "U4n checkClonerCapacity rejects non-finite spacing span");
+        u64 om = 0, oc = 0, of = 0;
+        CHECK(checkReplicaLayout(0, 0, 0, 1, 0, kMaxFaceId, 0, om, oc, of, err) && of == kMaxFaceId,
+              "U4n checkReplicaLayout accepts exact 0xfffffffe face boundary");
+        CHECK(!checkReplicaLayout(0, 0, kMaxFaceId, 1, 0, 1, 0, om, oc, of, err),
+              "U4n checkReplicaLayout rejects 0xffffffff face overflow");
+        CHECK(!checkReplicaLayout(0xffffffff00000000ULL, 0, 0, 0x100000001ULL, 0, 0, 0, om, oc, of, err),
+              "U4n checkReplicaLayout rejects baseMeshes > kMaxArrayLen unsigned wrap-around");
+    }
+
+    // 5. computeDirtyReplicaClosure: 10,000-Instance fan-out + visibility independence + deep chain
+    {
+        constexpr u32 kInsts = 10000u;
+        std::vector<SceneNode> nodes(kInsts + 3u);
+        nodes[0].parent = kNone; nodes[0].kind = NodeKind::Group; // src group
+        nodes[1].parent = 0u;    nodes[1].kind = NodeKind::Mesh;  // src child
+        nodes[2].parent = kNone; nodes[2].kind = NodeKind::Cloner; nodes[2].sourceSlot = 0u; // Object Cloner targeting group
+        for (u32 i = 0u; i < kInsts; ++i) {
+            nodes[3u + i].parent = kNone;
+            nodes[3u + i].kind = NodeKind::Instance;
+            nodes[3u + i].sourceSlot = 0u;
+        }
+        std::vector<u32> dirty;
+        const u32 ch0[] = {0u};
+        CHECK(computeDirtyReplicaClosure(nodes, DirtyClosureRequest{ch0, {}, {}, {}}, dirty) &&
+              dirty.size() == kInsts + 1u && dirty[0] == 2u,
+              "U4n dirty closure propagates transform of source to 10,000 Instances + Object Cloner linearly");
+        // Visibility-only toggle on direct Instance source root does NOT dirty Instances, ONLY Object Cloner!
+        CHECK(computeDirtyReplicaClosure(nodes, DirtyClosureRequest{{}, ch0, {}, {}}, dirty) &&
+              dirty.size() == 1u && dirty[0] == 2u,
+              "U4n visibility-only toggle on Instance source root skips independent Instances, dirties Object Cloner");
+        // Visibility-only toggle on descendant child (1) inside Instance source group (0) DOES dirty Instances!
+        const u32 ch1[] = {1u};
+        CHECK(computeDirtyReplicaClosure(nodes, DirtyClosureRequest{{}, ch1, {}, {}}, dirty) &&
+              dirty.size() == kInsts + 1u,
+              "U4n visibility-only toggle on source descendant dirties dependent Instances");
+    }
+
+    // 6. evaluateReplicaGraph + materializeRunSlice + packWebGpuObjectFrame + resolvePickOccurrence
+    {
+        // Group(mat=7) -> Symmetry(X+Y) -> [Mesh A, Mesh B]
+        std::vector<SceneNode> nodes(4);
+        nodes[0].parent = kNone; nodes[0].kind = NodeKind::Group;
+        nodes[0].flags = kVisible | kEnabled | kHasOwnMaterial | kHasUnmaskedMat;
+        nodes[0].ownMaterialId = 7u;
+        nodes[1].parent = 0u; nodes[1].kind = NodeKind::Symmetry;
+        nodes[1].flags = kVisible | kEnabled;
+        nodes[1].symmetrySpecIdx = 0u;
+        nodes[2].parent = 1u; nodes[2].kind = NodeKind::Mesh;
+        nodes[2].flags = kVisible | kEnabled | kHasMesh;
+        nodes[2].triangleCount = 12u;
+        nodes[2].localMm = Mat4d::translation({10.0, 20.0, 0.0}).packedAffine();
+        nodes[2].worldMm = nodes[2].localMm;
+        nodes[3].parent = 1u; nodes[3].kind = NodeKind::Mesh;
+        nodes[3].flags = kVisible | kEnabled | kHasMesh | kHasOwnMaterial | kHasUnmaskedMat;
+        nodes[3].ownMaterialId = 9u;
+        nodes[3].triangleCount = 8u;
+        nodes[3].localMm = Mat4d::translation({30.0, 40.0, 0.0}).packedAffine();
+        nodes[3].worldMm = nodes[3].localMm;
+
+        SymmetrySpec syms[1]{};
+        syms[0].axisMask = 3u; // X + Y -> 4 mirrors
+        EvalPlan plan{};
+        CHECK(evaluateReplicaGraph(nodes, syms, {}, {}, {}, LayoutBudget{}, false, plan) &&
+              plan.runs.size() == 2u &&
+              plan.runs[0].canonicalSourceSlot == 2u && plan.runs[0].copyCount == 4u && plan.runs[0].materialId == 7u &&
+              plan.runs[1].canonicalSourceSlot == 3u && plan.runs[1].copyCount == 4u && plan.runs[1].materialId == 9u &&
+              plan.totalMeshes == 8u && plan.totalFaces == 80u &&
+              (plan.sourceConsumed[2] & 1u) != 0u && (plan.sourceConsumed[3] & 1u) != 0u,
+              "U4n evaluateReplicaGraph emits source-contiguous Symmetry runs with own->source->inherited material precedence");
+
+        std::vector<editor::replica::EvaluatedOccurrence> occs(4);
+        CHECK(materializeRunSlice(plan.runs[0], nodes, syms, {}, nullptr, nullptr, nullptr, 0u, 4u, occs) &&
+              std::abs(occs[0].worldMm[9] - 10.0) < 1e-12 && std::abs(occs[0].worldMm[10] - 20.0) < 1e-12 &&
+              std::abs(occs[1].worldMm[9] - 10.0) < 1e-12 && std::abs(occs[1].worldMm[10] + 20.0) < 1e-12 &&
+              std::abs(occs[2].worldMm[9] + 10.0) < 1e-12 && std::abs(occs[2].worldMm[10] - 20.0) < 1e-12 &&
+              std::abs(occs[3].worldMm[9] + 10.0) < 1e-12 && std::abs(occs[3].worldMm[10] + 20.0) < 1e-12,
+              "U4n materializeRunSlice emits exact PWA flatMap Symmetry world transforms");
+
+        PickResolution pr{};
+        CHECK(resolvePickOccurrence(occs[2], nodes, pr) && pr.isSymmetryOccurrence && pr.selectedSlot == 2u &&
+              pr.sourceToOccMm[0] == -1.0 && pr.sourceToOccMm[4] == 1.0,
+              "U4n resolvePickOccurrence selects authored source through Symmetry with exact reflection conjugation");
+
+        // Floating-origin 128-byte WebGPU ObjectFrame packing at 10 km
+        const Mat4d farW = Mat4d::translation({10000000.25, -5000000.5, 2500000.75});
+        const f64 orig[3]{10000000.0, -5000000.0, 2500000.0};
+        u32 words[32]{};
+        CHECK(packWebGpuObjectFrame(farW, orig, 0xff112233u, true, false, 42u, words, nullptr),
+              "U4n packWebGpuObjectFrame succeeds at 10 km");
+        f32 f12 = 0.0f, f13 = 0.0f, f14 = 0.0f;
+        std::memcpy(&f12, &words[12], 4u);
+        std::memcpy(&f13, &words[13], 4u);
+        std::memcpy(&f14, &words[14], 4u);
+        CHECK(std::abs(f12 - 0.25f) < 1e-6f && std::abs(f13 + 0.5f) < 1e-6f && std::abs(f14 - 0.75f) < 1e-6f &&
+              words[19] == 0xff112233u && words[28] == 3u && words[29] == 1u && words[30] == 42u && words[31] == 0u,
+              "U4n packWebGpuObjectFrame matches writePoseUniform layout bit-for-bit");
+
+        // Singular ObjectFrame rejected; extreme small scale preserves non-zero normal sign
+        const Mat4d singM = Mat4d::scale({1.0, 0.0, 1.0});
+        CHECK(!packWebGpuObjectFrame(singM, orig, 0xff112233u, false, false, 0u, words, nullptr),
+              "U4n packWebGpuObjectFrame rejects singular matrix matching writePoseUniform");
+        const Mat4d tinyNeg = Mat4d::scale({-1e-120, 1e-120, 1e-120});
+        Mat4d tinyInv{};
+        CHECK(packWebGpuObjectFrame(tinyNeg, orig, 0xff112233u, false, false, 0u, words, &tinyInv) &&
+              std::isfinite(tinyInv.m[0]) && tinyInv.m[0] < 0.0,
+              "U4n packWebGpuObjectFrame preserves balanced inverse and sign at 1e-120");
+
+        // Hidden descendant Group inside Instance prunes its subtree while root Group visibility stays independent
+        std::vector<SceneNode> hNodes(4);
+        hNodes[0].parent = kNone; hNodes[0].kind = NodeKind::Group; hNodes[0].flags = kEnabled; // hidden root Group
+        hNodes[1].parent = 0u;    hNodes[1].kind = NodeKind::Group; hNodes[1].flags = kEnabled; // hidden child Group
+        hNodes[2].parent = 1u;    hNodes[2].kind = NodeKind::Mesh;  hNodes[2].flags = kVisible | kEnabled | kHasMesh; hNodes[2].triangleCount = 2u;
+        hNodes[3].parent = kNone; hNodes[3].kind = NodeKind::Instance; hNodes[3].sourceSlot = 0u; hNodes[3].flags = kVisible | kEnabled;
+        EvalPlan hPlan{};
+        CHECK(evaluateReplicaGraph(hNodes, {}, {}, {}, {}, LayoutBudget{}, false, hPlan) && hPlan.runs.empty(),
+              "U4n hidden descendant Group prunes subtree inside Instance");
+        hNodes[1].flags |= kVisible;
+        CHECK(evaluateReplicaGraph(hNodes, {}, {}, {}, {}, LayoutBudget{}, false, hPlan) && hPlan.runs.size() == 1u,
+              "U4n Instance root Group visibility stays independent while visible descendant Group emits");
+    }
+
+    // 7. Desktop SceneStore integration: Symmetry X+Y source-contiguous order & diagnostics.replicas + instance.files schema
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.setAppendMeshCallback([&meshes](CanonicalMesh&& m) {
+            meshes.push_back(std::move(m));
+            return static_cast<u32>(meshes.size() - 1u);
+        });
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+        const EntityId sym = bus.dispatch("scene.create", {{"type", std::string("symmetry")}, {"name", std::string("SymXY")}}).affectedEntity;
+        SymmetryParams sp{};
+        sp.axisX = true; sp.axisY = true; sp.axisZ = false;
+        sc.setSymmetryParams(sym, sp);
+        const EntityId a = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"parent", sym}, {"name", std::string("CubeA")}}).affectedEntity;
+        const EntityId b = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"parent", sym}, {"name", std::string("CubeB")}}).affectedEntity;
+        sc.setLocalTransform(a, SceneFrame::fromMm(Mat4d::translation({20.0, 30.0, 0.0})));
+        sc.setLocalTransform(b, SceneFrame::fromMm(Mat4d::translation({60.0, 70.0, 0.0})));
+        sc.evaluateHierarchy(jobs);
+
+        // New owners insert at top of parent's children, so authored order under sym is [b, a].
+        std::vector<frame::EvaluatedOccurrence> occs;
+        CHECK(sc.collectGeneratorOccurrencesFor(sym, occs) && occs.size() == 8u &&
+              occs[0].sourceId == b && occs[1].sourceId == b && occs[2].sourceId == b && occs[3].sourceId == b &&
+              occs[4].sourceId == a && occs[5].sourceId == a && occs[6].sourceId == a && occs[7].sourceId == a &&
+              std::abs(occs[1].world.m[12] - 0.060) < 1e-9 && std::abs(occs[1].world.m[13] + 0.070) < 1e-9 &&
+              std::abs(occs[2].world.m[12] + 0.060) < 1e-9 && std::abs(occs[2].world.m[13] - 0.070) < 1e-9 &&
+              std::abs(occs[5].world.m[12] - 0.020) < 1e-9 && std::abs(occs[5].world.m[13] + 0.030) < 1e-9 &&
+              std::abs(occs[6].world.m[12] + 0.020) < 1e-9 && std::abs(occs[6].world.m[13] - 0.030) < 1e-9,
+              "U4n Desktop Symmetry X+Y matches PWA source-contiguous [B0..3, A0..3] flatMap order");
+
+        const std::string symHex = sc.guids()[sc.toDense(sym)].toHex();
+        const std::string diagJson = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"diagnostics.replicas\",\"args\":{\"id\":\"" + symHex + "\"}}",
+            bus, sc);
+        CHECK(diagJson.find("\"ok\":true") != std::string::npos &&
+              diagJson.find("count") != std::string::npos && diagJson.find(":8") != std::string::npos &&
+              diagJson.find("mirrored") != std::string::npos && diagJson.find(":4") != std::string::npos &&
+              diagJson.find("triangles") != std::string::npos,
+              "U4n Desktop diagnostics.replicas emits canonical superset schema");
+
+        const std::string filesJson = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"instance.files\",\"args\":{}}",
+            bus, sc);
+        CHECK(filesJson.find("\"ok\":true") != std::string::npos &&
+              filesJson.find("mounts") != std::string::npos &&
+              filesJson.find("instances") != std::string::npos,
+              "U4n Desktop instance.files emits canonical {mounts, instances} schema");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -22147,6 +22431,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU4lHistoryAndBatch();
     testU4mComponentSelection();
     testU5aMaterialsAndUv();
+    testU4nReplicaGraph(jobs);
     {
         SceneStore scene;
         EntityCreateDesc owner{};
@@ -22696,7 +22981,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
         }
         expectedPlan.addPolyline(flat.data(), static_cast<u32>(refPaths[0].points.size()), Mat4d::identity(), false, &planErr);
         const u64 expectedCount = expectedPlan.totalPlacements();
-        std::vector<EvaluatedOccurrence> occs;
+        std::vector<frame::EvaluatedOccurrence> occs;
         sc.collectEvaluatedOccurrences(occs);
         u64 clonerOccs = 0;
         for (const auto& o : occs) if (o.ownerId == clnId) ++clonerOccs;
@@ -32329,7 +32614,7 @@ static void testUniteAndDistantGeometry(JobSystem& jobs) {
               "C-260 authored Unite owner and operand frames remain stable");
         const u32 uMi = uSc.meshIndices()[uSc.toDense(uId)];
         CHECK(uMi < uMs.size() && uMs[uMi].indices.size() == 1056u * 3u, "C-260 SceneStore Unite built 1056 tris");
-        std::vector<EvaluatedOccurrence> occs;
+        std::vector<frame::EvaluatedOccurrence> occs;
         CHECK(uSc.collectEvaluatedOccurrences(occs, false), "C-260 collectEvaluatedOccurrences ok");
         auto checkOccBoundsMm = [&](const EvaluatedOccurrence& occ, Vec3d wantCenterM) -> bool {
             if (occ.meshIndex >= uMs.size()) return false;

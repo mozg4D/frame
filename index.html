@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-i1/ha8W9OFdtQnnAEmONytwsR6aqSyhSJ56VV4WQwYo=">
-<meta name="frame-version" content="2026 30 dec 04:30">
+<meta name="frame-wasm" content="sha256-s9nRKJ+3HoyI8ZtMOKahzx0TN2ZLd6QWg2IV9SkIzMA=">
+<meta name="frame-version" content="2026 30 dec 05:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -24666,17 +24666,52 @@ function frameSyncEngineVisibilityFast(toggledNodes = [], opts = {}) {
     if (FramePlugins.owner(q)) pluginSync = true;
   }
   const replicaOwners = new Set();
+  const toggledSlots = [];
+  for (const t of toggledNodes) {
+    if (!t) continue;
+    const sl = frameLookupNode(t.id, 'slot');
+    if (sl !== undefined) toggledSlots.push(sl);
+  }
   for (const id of strictAncestors) {
     const q = node(id);
-    if (!q) continue;
-    if (FramePlugins.owner(q)) pluginSync = true;
-    if (deepAncestors.has(id) && q.type === 'cloner' && children(q.id).length > 1) replicaOwners.add(q.id);
+    if (q && FramePlugins.owner(q)) pluginSync = true;
   }
-  for (const q of nodes) {
-    if (q.type === 'cloner' && q.params?.type === 'object' && q.params?.object) {
-      const target = objectReference(q.params.object, q);
-      if (target && (subtreeIds.has(target.id) || strictAncestors.has(target.id))) {
-        replicaOwners.add(q.id);
+  if (toggledSlots.length) {
+    let hasCloner = false;
+    for (const q of nodes) if (q.type === 'cloner') { hasCloner = true; break; }
+    if (hasCloner) {
+      if (globalThis.FrameWasmCore?.isReady?.()) {
+        const kindCode = t => t === 'instance' ? 10 : t === 'symmetry' ? 11 : t === 'cloner' ? 12
+          : t === 'boolean' ? 8 : t === 'unite' ? 9 : t === 'group' ? 1 : 0;
+        const dirtySlots = FrameWasmCore.replicaDirtyOwners(nodes.map(q => {
+          const pSlot = q.parent != null ? frameLookupNode(q.parent, 'slot') : undefined;
+          let srcSlot = 0xffffffff;
+          if (q.type === 'instance' && q.params?.object) {
+            const ref = objectReference(q.params.object, q);
+            if (ref) { const s = frameLookupNode(ref.id, 'slot'); if (s !== undefined) srcSlot = s; }
+          } else if (q.type === 'cloner' && q.params?.type === 'object' && q.params?.object) {
+            const ref = objectReference(q.params.object, q);
+            if (ref) { const s = frameLookupNode(ref.id, 'slot'); if (s !== undefined) srcSlot = s; }
+          }
+          return { parent: pSlot === undefined ? 0xffffffff : pSlot, sourceSlot: srcSlot, flags: (q.visible ? 1 : 0) | (q.enabled ? 2 : 0), kind: kindCode(q.type) };
+        }), { changedVisibility: toggledSlots });
+        for (const s of dirtySlots) {
+          const q = nodes[s];
+          // Instances update visibility in-place via replicaVisChain in syncVisibilityFast;
+          // only affected Cloners (multi-family deep ancestors or Object Cloner targets) rebuild.
+          if (q && q.type === 'cloner') replicaOwners.add(q.id);
+        }
+      } else {
+        for (const id of deepAncestors) {
+          const q = node(id);
+          if (q && q.type === 'cloner' && children(q.id).length > 1) replicaOwners.add(q.id);
+        }
+        for (const q of nodes) {
+          if (q.type === 'cloner' && q.params?.type === 'object' && q.params?.object) {
+            const target = objectReference(q.params.object, q);
+            if (target && (subtreeIds.has(target.id) || strictAncestors.has(target.id))) replicaOwners.add(q.id);
+          }
+        }
       }
     }
   }
@@ -43820,6 +43855,198 @@ const {FrameWasmCore,measureClearance}=(()=>{
         };
       }finally{if(op)ex.frame_wasm_free(op);if(rp)ex.frame_wasm_free(rp);if(pp)ex.frame_wasm_free(pp);}
     },
+    relativeFrames(nodesList,queries,hasHops=false){
+      requireReady();
+      const n=nodesList.length,qn=queries.length;
+      if(!qn)return [];
+      const pack12=(w,m)=>{for(let c=0;c<4;c++)for(let r=0;r<3;r++)w.f64(m?m[c*4+r]:(c===r?1:0));};
+      const w=Writer(16+n*304+qn*16);
+      w.u32(0x31465252);w.u32(n);w.u32(qn);w.u32(hasHops?1:0);
+      for(let i=0;i<n;i++){
+        const rn=nodesList[i];
+        w.u32(rn.parent===null||rn.parent===undefined?0xffffffff:rn.parent>>>0);
+        w.u32(rn.sourceSlot===null||rn.sourceSlot===undefined?0xffffffff:rn.sourceSlot>>>0);
+        w.u32(rn.flags>>>0);w.u8(rn.kind&0xff);w.u8(0);w.u8(0);w.u8(0);
+        pack12(w,rn.local);pack12(w,rn.world);pack12(w,rn.pivot);
+      }
+      for(let i=0;i<qn;i++){
+        const q=queries[i];
+        w.u32(q[0]===null||q[0]===undefined?0xffffffff:q[0]>>>0);
+        w.u32(q[1]===null||q[1]===undefined?0xffffffff:q[1]>>>0);
+        if(hasHops){const h=q[2]||[];w.u32(h.length>>>0);for(const x of h)w.u32(x>>>0);}
+      }
+      const pkt=w.finish();
+      const outBytes=qn*128;
+      if(outBytes>0xffffffff)throw Error('Frame WASM allocation overflow');
+      let ip=0,op=0;
+      try{
+        ip=allocCopy(pkt);op=ex.frame_wasm_alloc(outBytes>>>0)>>>0;
+        if(!op)throw Error('Frame WASM OOM');
+        const written=ex.frame_wasm_relative_frame_v1(ip,pkt.byteLength>>>0,op,qn>>>0)>>>0;
+        if(written===0xffffffff)throw Error(lastErr()||'Invalid affine parent chain');
+        const view=new Float64Array(mem.buffer,op,qn*16),out=new Array(qn);
+        for(let i=0;i<qn;i++)out[i]=view.slice(i*16,(i+1)*16);
+        return out;
+      }finally{if(op)ex.frame_wasm_free(op);if(ip)ex.frame_wasm_free(ip);}
+    },
+    surfaceCofactor(world){
+      requireReady();
+      if(!world||world.length<16)return {valid:false,columns:[0,0,0,0,0,0,0,0,0],invariants:[0,0,0,0,0,0]};
+      const src=world instanceof Float64Array&&world.length>=16?world.subarray(0,16):Float64Array.from(world).subarray(0,16);
+      let ip=0,op=0;
+      try{
+        ip=allocCopy(src);op=ex.frame_wasm_alloc(15*8)>>>0;
+        if(!op)throw Error('Frame WASM OOM');
+        const valid=ex.frame_wasm_surface_cofactor_v1(ip,op)>>>0;
+        if(!valid)return {valid:false,columns:[0,0,0,0,0,0,0,0,0],invariants:[0,0,0,0,0,0]};
+        const f=new Float64Array(mem.buffer,op,15);
+        return {valid:true,columns:Array.from(f.subarray(0,9)),invariants:Array.from(f.subarray(9,15))};
+      }finally{if(op)ex.frame_wasm_free(op);if(ip)ex.frame_wasm_free(ip);}
+    },
+    replicaDirtyOwners(nodesList,req={}){
+      requireReady();
+      const n=nodesList.length,tx=req.changedTransform||[],vis=req.changedVisibility||[],geo=req.changedGeometry||[],par=req.changedParam||[];
+      const w=Writer(24+n*16+(tx.length+vis.length+geo.length+par.length)*4);
+      w.u32(0x31434452);w.u32(n);w.u32(tx.length);w.u32(vis.length);w.u32(geo.length);w.u32(par.length);
+      for(let i=0;i<n;i++){
+        const rn=nodesList[i];
+        w.u32(rn.parent===null||rn.parent===undefined?0xffffffff:rn.parent>>>0);
+        w.u32(rn.sourceSlot===null||rn.sourceSlot===undefined?0xffffffff:rn.sourceSlot>>>0);
+        w.u32(rn.flags>>>0);w.u8(rn.kind&0xff);w.u8(0);w.u8(0);w.u8(0);
+      }
+      for(const list of [tx,vis,geo,par])for(const s of list)w.u32(s>>>0);
+      const r=Reader(callBytes((p,l)=>ex.frame_wasm_replica_dirty_v1(p,l),w.finish()));
+      const cnt=r.u32(),out=new Array(cnt);
+      for(let i=0;i<cnt;i++)out[i]=r.u32();
+      return out;
+    },
+    replicaEval(req){
+      requireReady();
+      const nodesList=req.nodes||[],syms=req.symmetries||[],cloners=req.cloners||[],consumed=req.consumedEdges||[],reqOwners=req.requestedOwners||[];
+      const pack12=(w,m)=>{for(let c=0;c<4;c++)for(let r=0;r<3;r++)w.f64(m?m[c*4+r]:(c===r?1:0));};
+      const w=Writer(64+nodesList.length*352+syms.length*16+cloners.length*176+consumed.length*12+reqOwners.length*4);
+      w.u32(0x314c5052);w.u32(nodesList.length);w.u32(syms.length);w.u32(cloners.length);
+      w.u32(consumed.length);w.u32(reqOwners.length);w.u32(req.soloActive?1:0);w.u32(0);
+      w.i64(req.baseMeshes||0);w.i64(req.baseCurves||0);w.i64(req.baseFaces||0);w.i64(req.maxBytes||0);
+      for(const rn of nodesList){
+        w.u32(rn.parent??0xffffffff);w.u32(rn.sourceSlot??0xffffffff);w.u32(rn.clonerSpecIdx??0xffffffff);
+        w.u32(rn.symmetrySpecIdx??0xffffffff);w.u32(rn.ownMaterialId??0xffffffff);w.u32(rn.triangleCount||0);
+        w.u32(rn.vertexCount||0);w.u32(rn.flags||0);w.u8(rn.kind||0);w.u8(0);w.u8(0);w.u8(0);w.u32(0);
+        pack12(w,rn.local);pack12(w,rn.world);pack12(w,rn.pivot);
+        const o=rn.localOrigin||[0,0,0];w.f64(o[0]||0);w.f64(o[1]||0);w.f64(o[2]||0);
+      }
+      for(const s of syms){w.u8(s.axisMask??1);w.u8(s.primaryAxis||0);w.u8(s.keepOriginal===false?0:1);w.u8(0);w.u32(0);w.f64(s.offsetMm||0);}
+      for(const c of cloners){
+        w.u8(c.mode||0);w.u8(c.surfaceDist||0);w.u8(c.alignToCircle===false?0:1);w.u8(c.uniformScale===false?0:1);
+        w.u8(c.splineTangent?1:0);w.u8(c.hasSplinePath?1:0);w.u8(0);w.u8(0);
+        w.u32(c.countX||1);w.u32(c.countY||1);w.u32(c.countZ||1);w.u32(c.count||1);w.u32(c.seed??1);w.u32(c.externalCount||0);
+        const sp=c.spacingMm||[100,100,100],rp=c.randomPosMm||[0,0,0],ra=c.randomAngleDeg||[0,0,0],rs=c.randomScale||[0,0,0];
+        w.f64(sp[0]);w.f64(sp[1]);w.f64(sp[2]);w.f64(c.radiusMm??100);w.f64(c.startAngleDeg||0);w.f64(c.endAngleDeg??360);
+        w.f64(c.splineStepMm??100);w.f64(c.splineOffsetMm||0);w.f64(c.poissonRadiusMm||0);
+        w.f64(rp[0]);w.f64(rp[1]);w.f64(rp[2]);w.f64(ra[0]);w.f64(ra[1]);w.f64(ra[2]);w.f64(rs[0]);w.f64(rs[1]);w.f64(rs[2]);
+      }
+      for(const ce of consumed){w.u32(ce.generatorSlot>>>0);w.u32(ce.childSlot>>>0);w.u32(ce.leafSourceSlot??0xffffffff);}
+      for(const ro of reqOwners)w.u32(ro>>>0);
+      const raw=callBytes((p,l)=>ex.frame_wasm_replica_eval_v1(p,l),w.finish()),r=Reader(raw);
+      const nc=r.u32(),oc=r.u32(),rc=r.u32();r.u32();
+      const u64=()=>{const lo=r.u32(),hi=r.u32();return hi*4294967296+lo;};
+      const totalMeshes=u64(),totalCurves=u64(),totalFaces=u64();u64();
+      const visibilityFlags=new Uint32Array(nc);for(let i=0;i<nc;i++)visibilityFlags[i]=r.u32();
+      const sourceConsumed=new Uint8Array(nc);for(let i=0;i<nc;i++)sourceConsumed[i]=r.u8();
+      for(let p=nc;p<((nc+3)&~3);p++)r.u8();
+      const outcomes=new Array(oc);
+      for(let i=0;i<oc;i++)outcomes[i]={ownerSlot:r.u32(),status:r.u32(),firstRun:r.u32(),runCount:r.u32(),totalCopies:r.u32(),errorCode:r.u32(),recoverable:r.u32()!==0};
+      const readM=()=>{const m=new Float64Array(16);m[15]=1;for(let c=0;c<4;c++)for(let row=0;row<3;row++)m[c*4+row]=r.f64();return m;};
+      const runs=new Array(rc);
+      for(let i=0;i<rc;i++)runs[i]={ownerSlot:r.u32(),directSourceSlot:r.u32(),canonicalSourceSlot:r.u32(),symmetrySourceSlot:r.u32(),
+        materialId:r.u32(),flags:r.u32(),firstPlacement:r.u32(),stride:r.u32(),copyCount:r.u32(),symmetryMirrorStart:r.u32(),
+        sourceRelative:readM(),symSourceToOcc:readM()};
+      return {totalMeshes,totalCurves,totalFaces,visibilityFlags,sourceConsumed,outcomes,runs};
+    },
+    replicaMaterialize(desc){
+      requireReady();
+      const ownerKind=desc.ownerKind>>>0;
+      if(ownerKind!==10&&ownerKind!==11&&ownerKind!==12)throw Error('Invalid replica owner kind');
+      const sliceOffset=desc.sliceOffset>>>0,sliceCount=desc.sliceCount>>>0;
+      if(desc.surfaceSamples&&desc.surfaceSamples.length<sliceCount*6)throw Error('Truncated Cloner surface samples');
+      const writeMats=desc.writeMatrices!==false,writeFrames=!!desc.writeObjectFrames;
+      const pack12=(w,m)=>{for(let c=0;c<4;c++)for(let r=0;r<3;r++)w.f64(m?m[c*4+r]:(c===r?1:0));};
+      const extra=(ownerKind===11?16:ownerKind===12?176+(desc.surfaceSamples?96+sliceCount*48:0):0);
+      const w=Writer(64+312+extra);
+      w.u32(0x31544d52);w.u32(ownerKind);w.u32(sliceOffset);w.u32(sliceCount);
+      w.u32((writeMats?1:0)|(writeFrames?2:0)|(desc.surfaceSamples?4:0)|(desc.splineGenerated?16:0)|(desc.splineHighlight?32:0));
+      w.u32(desc.isoColor??0xff6a5a2e);w.u32(desc.faceBaseStep||0);w.u32(desc.firstFaceBasePlusOne??1);
+      w.u32(desc.firstPlacement||0);w.u32(desc.stride||1);w.u32((desc.copyCount??(sliceOffset+sliceCount))>>>0);w.u32(desc.symmetryMirrorStart||0);
+      w.u32(0);w.u32(0);w.u32(0);w.u32(0);
+      const o=desc.origin||[0,0,0];w.f64(o[0]||0);w.f64(o[1]||0);w.f64(o[2]||0);
+      pack12(w,desc.ownerWorld);pack12(w,desc.sourceRelative);pack12(w,desc.symSourceToOcc);
+      if(ownerKind===11){const s=desc.symmetry||{};w.u8(s.axisMask??1);w.u8(s.primaryAxis||0);w.u8(s.keepOriginal===false?0:1);w.u8(0);w.u32(0);w.f64(s.offsetMm||0);}
+      else if(ownerKind===12){
+        const c=desc.cloner||{};
+        w.u8(c.mode||0);w.u8(c.surfaceDist||0);w.u8(c.alignToCircle===false?0:1);w.u8(c.uniformScale===false?0:1);
+        w.u8(c.splineTangent?1:0);w.u8(c.hasSplinePath?1:0);w.u8(0);w.u8(0);
+        w.u32(c.countX||1);w.u32(c.countY||1);w.u32(c.countZ||1);w.u32(c.count||1);w.u32(c.seed??1);w.u32(c.externalCount||0);
+        const sp=c.spacingMm||[100,100,100],rp=c.randomPosMm||[0,0,0],ra=c.randomAngleDeg||[0,0,0],rs=c.randomScale||[0,0,0];
+        w.f64(sp[0]);w.f64(sp[1]);w.f64(sp[2]);w.f64(c.radiusMm??100);w.f64(c.startAngleDeg||0);w.f64(c.endAngleDeg??360);
+        w.f64(c.splineStepMm??100);w.f64(c.splineOffsetMm||0);w.f64(c.poissonRadiusMm||0);
+        w.f64(rp[0]);w.f64(rp[1]);w.f64(rp[2]);w.f64(ra[0]);w.f64(ra[1]);w.f64(ra[2]);w.f64(rs[0]);w.f64(rs[1]);w.f64(rs[2]);
+        if(desc.surfaceSamples){pack12(w,desc.surfaceTargetWorld);for(let i=0;i<sliceCount*6;i++)w.f64(desc.surfaceSamples[i]);}
+      }
+      const pkt=w.finish();
+      const matBytes=sliceCount*256,frmBytes=sliceCount*128;
+      if((writeMats&&matBytes>0xffffffff)||(writeFrames&&frmBytes>0xffffffff))throw Error('Frame WASM allocation overflow');
+      let ip=0,mp=0,fp=0;
+      try{
+        ip=allocCopy(pkt);
+        if(writeMats&&sliceCount){mp=ex.frame_wasm_alloc(matBytes>>>0)>>>0;if(!mp)throw Error('Frame WASM OOM');}
+        if(writeFrames&&sliceCount){fp=ex.frame_wasm_alloc(frmBytes>>>0)>>>0;if(!fp)throw Error('Frame WASM OOM');}
+        const n=ex.frame_wasm_replica_materialize_v1(ip,pkt.byteLength>>>0,mp,fp,sliceCount)>>>0;
+        if(n===0xffffffff)throw Error(lastErr()||'Failed materializing replica run');
+        const mats=writeMats&&n?new Float64Array(mem.buffer,mp,n*32).slice():null;
+        const frames=writeFrames&&n?new Uint32Array(mem.buffer,fp,n*32).slice():null;
+        return {count:n,matrices:mats,objectFrames:frames};
+      }finally{if(fp)ex.frame_wasm_free(fp);if(mp)ex.frame_wasm_free(mp);if(ip)ex.frame_wasm_free(ip);}
+    },
+    replicaPackObjectFrames(origin,worldMatrices,writeInverse=true){
+      requireReady();
+      const count=worldMatrices.length;if(!count)return {frames:new Uint32Array(0),inverses:null};
+      const hdr=88,bytes=hdr+count*128,matBytes=count*256,frmBytes=count*128;
+      if(bytes>0xffffffff||matBytes>0xffffffff)throw Error('Frame WASM allocation overflow');
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,0x31544d52,true);dv.setUint32(4,0,true);dv.setUint32(8,0,true);dv.setUint32(12,count>>>0,true);
+      dv.setUint32(16,(writeInverse?1:0)|2,true);dv.setUint32(20,0xff6a5a2e,true);dv.setUint32(24,0,true);dv.setUint32(28,0,true);
+      dv.setFloat64(64,origin[0]||0,true);dv.setFloat64(72,origin[1]||0,true);dv.setFloat64(80,origin[2]||0,true);
+      const dst=new Float64Array(buf.buffer,hdr,count*16);
+      for(let i=0;i<count;i++)dst.set(worldMatrices[i],i*16);
+      let ip=0,mp=0,fp=0;
+      try{
+        ip=allocCopy(buf);
+        if(writeInverse){mp=ex.frame_wasm_alloc(matBytes>>>0)>>>0;if(!mp)throw Error('Frame WASM OOM');}
+        fp=ex.frame_wasm_alloc(frmBytes>>>0)>>>0;if(!fp)throw Error('Frame WASM OOM');
+        const n=ex.frame_wasm_replica_materialize_v1(ip,bytes>>>0,mp,fp,count>>>0)>>>0;
+        if(n===0xffffffff)throw Error(lastErr()||'Failed packing object frames');
+        return {frames:new Uint32Array(mem.buffer,fp,n*32).slice(),inverses:writeInverse?new Float64Array(mem.buffer,mp,n*32).slice():null};
+      }finally{if(fp)ex.frame_wasm_free(fp);if(mp)ex.frame_wasm_free(mp);if(ip)ex.frame_wasm_free(ip);}
+    },
+    replicaPick(desc){
+      requireReady();
+      const pack12=(w,m)=>{for(let c=0;c<4;c++)for(let r=0;r<3;r++)w.f64(m?m[c*4+r]:(c===r?1:0));};
+      const w=Writer(304);
+      w.u32(0x314b5052);w.u32(desc.ownerSlot??0);w.u32(desc.symmetrySourceSlot??0xffffffff);
+      w.u32((desc.fromSymmetry?1:0)|(desc.hasSourceMeshWorld?2:0));
+      pack12(w,desc.occWorld);pack12(w,desc.symSourceToOcc);pack12(w,desc.sourceMeshWorld);
+      const pkt=w.finish();
+      let ip=0,mp=0,fp=0;
+      try{
+        ip=allocCopy(pkt);mp=ex.frame_wasm_alloc(96)>>>0;fp=ex.frame_wasm_alloc(8)>>>0;
+        if(!mp||!fp)throw Error('Frame WASM OOM');
+        if(!ex.frame_wasm_replica_pick_v1(ip,pkt.byteLength>>>0,mp,fp))return null;
+        const p12=new Float64Array(mem.buffer,mp,12),sel=new Uint32Array(mem.buffer,fp,2);
+        const m=new Float64Array(16);m[15]=1;
+        for(let c=0;c<4;c++)for(let r=0;r<3;r++)m[c*4+r]=p12[c*3+r];
+        return {selectedSlot:sel[0],isSymmetry:sel[1]!==0,matrix:m};
+      }finally{if(fp)ex.frame_wasm_free(fp);if(mp)ex.frame_wasm_free(mp);if(ip)ex.frame_wasm_free(ip);}
+    },
     patchMask(layout,words,indices=null){
       requireReady();
       const ranges=layout.flatRanges??=new Uint32Array(layout.ranges.flat()),count=layout.ranges.length;
@@ -47229,6 +47456,7 @@ window.frameEngine=(()=>{
       const rigid=a=>FrameWasmCore.rigidFrame(a);
       const euler=a=>FrameWasmCore.extractEulerXYZ(a);
       const fromEuler=e=>FrameWasmCore.fromEulerXYZ(e);
+      const relativeFrames=(ns,pairs,hasPivots=false)=>FrameWasmCore.relativeFrames(ns,pairs,hasPivots);
       const equal=(a,b,t=1e-12)=>a.every((n,i)=>Math.abs(n-b[i])<=t*Math.max(1,Math.abs(n),Math.abs(b[i])));
       const pack=a=>new Float64Array([0,1,2,4,5,6,8,9,10,12,13,14].map(i=>a[i]));
       const unpack = v => {
@@ -47249,7 +47477,7 @@ window.frameEngine=(()=>{
         a[15] = 1;
         return a;
       };
-      return {I,mul,point,dot,cross,add,sub,scale,unit,determinant,inv,invertible,translation,about,rotation,stretch,applyStretch,applyUniformScale,shear,rigid,euler,fromEuler,equal,pack,unpack};
+      return {I,mul,point,dot,cross,add,sub,scale,unit,determinant,inv,invertible,translation,about,rotation,stretch,applyStretch,applyUniformScale,shear,rigid,euler,fromEuler,relativeFrames,equal,pack,unpack};
     })();
 
     const CAMERA_RELATIVE_WGSL=`fn frameCameraRelative(rotation:mat4x4f)->mat4x4f{var relative=rotation;relative[3].z=rotation[3].z-3.2;return relative;}
@@ -48026,7 +48254,7 @@ window.frameEngine=(()=>{
         }
       }
       let geometryChanged = false;
-      const changedSources = new Set();
+      const changedSources = new Set(), pendingBatch = [];
       for(const mesh of meshes){
         if(!mesh.replicaMatrix)poseUniform(mesh.gpu,mesh);const m=meshWorldMatrix(mesh);
         mesh.localBoundsMin??=[...mesh.boundsMin];mesh.localBoundsMax??=[...mesh.boundsMax];
@@ -48035,19 +48263,18 @@ window.frameEngine=(()=>{
         if (changed) {
           geometryChanged = true;
           changedSources.add(mesh.hashId);
-          writePoseUniform(mesh, m);
+          pendingBatch.push([mesh, m]);
           mesh.version = (mesh.version || 0) + 1;
           mesh.frameRevision = (mesh.frameRevision || 0) + 1;
+          const b=transformedBox(localMeshBox(mesh),m);mesh.boundsMin=b.min;mesh.boundsMax=b.max;
+          for (const part of mesh.parts || []) {
+            part.localBoundsMin ??= [...part.boundsMin];
+            part.localBoundsMax ??= [...part.boundsMax];
+            const p = transformedBox({ min: part.localBoundsMin, max: part.localBoundsMax }, m);
+            part.boundsMin = p.min;
+            part.boundsMax = p.max;
+          }
         }
-        if(changed){const b=transformedBox(localMeshBox(mesh),m);mesh.boundsMin=b.min;mesh.boundsMax=b.max;
-        for (const part of mesh.parts || []) {
-          part.localBoundsMin ??= [...part.boundsMin];
-          part.localBoundsMax ??= [...part.boundsMax];
-          const p = transformedBox({ min: part.localBoundsMin, max: part.localBoundsMax }, m);
-          part.boundsMin = p.min;
-          part.boundsMax = p.max;
-        }
-      }
         let source=mesh;if(deformed)while(source&&!deformed.has(source))source=source.replicaSource;const conservative=deformed?.get(source);
         if (conservative || mesh.frameConservative) {
           const box = transformedBox(conservative || localMeshBox(mesh), m);
@@ -48064,6 +48291,36 @@ window.frameEngine=(()=>{
             geometryChanged = true;
           mesh.frameConservative = !!conservative;
         }
+      }
+      if (pendingBatch.length >= 16 && globalThis.FrameWasmCore?.isReady?.()) {
+        const origin = scene?.center || [0, 0, 0];
+        for (let off = 0; off < pendingBatch.length; off += 4096) {
+          const end = Math.min(off + 4096, pendingBatch.length), slice = pendingBatch.slice(off, end);
+          let packed = null;
+          try { packed = FrameWasmCore.replicaPackObjectFrames(origin, slice.map(r => r[1]), true); }
+          catch { packed = null; }
+          if (!packed) {
+            for (const [mesh, m] of slice) writePoseUniform(mesh, m);
+            continue;
+          }
+          for (let i = 0; i < slice.length; i++) {
+            const [mesh, m] = slice[i];
+            mesh.frameWorld = new Float64Array(m);
+            mesh.frameGenerated = !!mesh.splineGenerated;
+            mesh.frameInverse = packed.inverses.slice(i * 32 + 16, i * 32 + 32);
+            mesh.frameOrigin = [origin[0], origin[1], origin[2]];
+            let u = mesh.frameWords;
+            if (!u) { const data = new ArrayBuffer(128); mesh.frameFloats = new Float32Array(data); u = mesh.frameWords = new Uint32Array(data); }
+            u.set(packed.frames.subarray(i * 32, (i + 1) * 32));
+            u[19] = typeof packedSurfaceIsoColor === 'function' ? packedSurfaceIsoColor(mesh) : 0xff6a5a2e;
+            u[29] = mesh.splineGenerated ? 1 : 0;
+            u[31] = mesh.splineHighlightActive ? 1 : 0;
+            mesh.posed = (u[28] & 1) !== 0;
+            if (mesh.objectFrame) mesh.gpu.device.queue.writeBuffer(mesh.objectFrame, 0, u);
+          }
+        }
+      } else {
+        for (const [mesh, m] of pendingBatch) writePoseUniform(mesh, m);
       }
       if (!owners) {
         const pluginFrames = renderer.pluginFrames ??= new Map(), alivePlugins = new Set();
@@ -67756,14 +68013,9 @@ state.pending = false; }
     // The cofactor maps a triangle's oriented area vector into world space.
     // A common scale cancels from every sampling probability.
     function surfaceAreaMeasure(world){
-      const axes=[0,4,8].map(k=>world.subarray(k,k+3));
-      const columns=axes.map((_,i)=>FM.cross(axes[(i+1)%3],axes[(i+2)%3]));
-      const lengths=columns.map(v=>Math.hypot(...v)),largest=Math.max(...lengths);
-      if(!(largest>1e-18)||!Number.isFinite(largest))return {key:'degenerate',columns:[0,0,0,0,0,0,0,0,0]};
-      const ratios=lengths.map(n=>n/largest),unit=columns.map((v,i)=>lengths[i]>0?FM.scale(v,1/lengths[i]):[0,0,0]);
-      const cosines=unit.map((v,i)=>FM.dot(v,unit[(i+1)%3]));
-      const key=[...ratios,...cosines.map(v=>Math.abs(v)<1e-14?0:v)].map(v=>v.toPrecision(13)).join('/');
-      return {key,columns:columns.flatMap(v=>v.map(x=>x/largest))};
+      const m=FrameWasmCore.surfaceCofactor(world);
+      if(!m.valid)return {key:'degenerate',columns:[0,0,0,0,0,0,0,0,0]};
+      return {key:m.invariants.map(v=>v.toPrecision(13)).join('/'),columns:m.columns};
     }
     function surfaceWorker(){
       const MAX_CHUNK=16384;
@@ -67999,7 +68251,7 @@ state.pending = false; }
     function frameClonerPathPlan(n,target,p){
       const data=target.splineData||FrameSpline.states.get(target.id)?.data;
       if(!data)throw Error('Object Cloner requires a spline or surface');
-      const relative=FM.mul(FM.inv(objectWorld(n.nativeHash)),objectWorld(target.nativeHash)),
+      const relative=objectRelativeFrame(target.nativeHash,n.nativeHash),
         step=Number(p.step??100),offset=Number(p.offset??0);
       if(!(step>0&&Number.isFinite(step)&&Number.isFinite(offset)))throw frameReplicaCapacityError('Cloner spline Step must be finite and positive and Offset finite');
       const polylines=[];
@@ -68573,7 +68825,8 @@ state.pending = false; }
       if(selected.epoch===poseEpoch)return selected.matrix;
       const mesh=(selected.curve?scene.curveReplicas||[]:scene.meshes).find(m=>m.replicaKey===selected.key),source=objectPickSource(mesh);selected.epoch=poseEpoch;
       if(!mesh||mesh.frameVisible===false||source?.hashId!==selected.hash){objectSelectionOccurrence=null;return null;}
-      return selected.matrix=FM.mul(meshWorldMatrix(mesh),FM.inv(meshWorldMatrix(source)));
+      const res=FrameWasmCore.replicaPick({ownerSlot:0,symmetrySourceSlot:1,fromSymmetry:true,hasSourceMeshWorld:true,occWorld:meshWorldMatrix(mesh),sourceMeshWorld:meshWorldMatrix(source)});
+      return selected.matrix=res?res.matrix:FM.mul(meshWorldMatrix(mesh),FM.inv(meshWorldMatrix(source)));
     }
     function replicaHitDisplay(mesh,curve=false){
       const display=replicaDisplay(mesh);if(!display)return null;
@@ -68678,8 +68931,11 @@ state.pending = false; }
         const p=n.params,axes=['x','y','z'];
         if(n.type==='instance')return placementArray([FM.I()]);
         if(n.type==='symmetry'){
-          let list=[FM.I()];
-          for(let a=0;a<3;a++)if(p[axes[a].toUpperCase()])list=list.flatMap(m=>{const q=FM.I();q[a*5]=-1;return [m,FM.mul(q,m)];});
+          const axisMask=(p.X?1:0)|(p.Y?2:0)|(p.Z?4:0);
+          const count=1<<(((axisMask&1)?1:0)+((axisMask&2)?1:0)+((axisMask&4)?1:0));
+          const mat=FrameWasmCore.replicaMaterialize({ownerKind:11,sliceOffset:0,sliceCount:count,copyCount:count,symmetry:{axisMask,keepOriginal:true}});
+          const list=new Array(count);
+          for(let k=0;k<count;k++)list[k]=mat.matrices.slice(k*32+16,k*32+32);
           return placementArray(list);
         }
         if(p.type==='radial'){
@@ -68780,11 +69036,17 @@ state.pending = false; }
           const hash=root?.nativeHash||source.hashId;
           if(p.type==='object'&&!root)relative=sourceFrame(hash);
           else{
-            const W=objectWorld(hash),P=objectPivot(hash),cancel=W.slice(),px=P[12],py=P[13],pz=P[14];
-            cancel[12]=-(W[0]*px+W[4]*py+W[8]*pz);
-            cancel[13]=-(W[1]*px+W[5]*py+W[9]*pz);
-            cancel[14]=-(W[2]*px+W[6]*py+W[10]*pz);
-            relative=FM.mul(cancel,sourceFrame(hash));
+            const W=objectWorld(hash),P=objectPivot(hash);
+            const ev=FrameWasmCore.replicaEval({
+              nodes:[
+                {parent:0xffffffff,sourceSlot:0xffffffff,clonerSpecIdx:0,flags:3,kind:12},
+                {parent:0,sourceSlot:0xffffffff,flags:3|64,kind:2,world:W,pivot:P,triangleCount:1}
+              ],
+              cloners:[{mode:0,countX:1,countY:1,countZ:1,spacingMm:[0,0,0]}],
+              requestedOwners:[0]
+            });
+            if(!ev?.runs?.length)throw Error('Cloner occurrence transform is not finite');
+            relative=FM.mul(ev.runs[0].sourceRelative,sourceFrame(hash));
           }
         }else relative=sourceFrame(n.nativeHash);
         const first=firstFor(source);
@@ -75975,28 +76237,45 @@ return splinePipelinePromise;
     }
     function splineLocalFrame(hash){return Array.from(objectLocal(hash));}
     function objectRelativeFrame(source,target=null){
-      if(source===target)return FM.I();const from=new Map(),seen=new Set();let current=source,matrix=FM.I(),constrained=false;
-      while(current&&!seen.has(current)){
-        seen.add(current);from.set(current,{matrix,constrained});
-        constrained ||= poseConstraints.has(current)||frameNodeByHash(current)?.type==='render';
-        matrix=FM.mul(objectLocal(current),matrix);current=transformParent(current);
-        if(current===target&&!constrained)return matrix;
-      }from.set(null,{matrix,constrained});
-      current = target;
-      matrix = FM.I();
-      constrained = false;
-      seen.clear();
-      while (!from.has(current) && current && !seen.has(current)) {
-        seen.add(current);
-        constrained ||= poseConstraints.has(current) || frameNodeByHash(current)?.type === 'render';
-        matrix = FM.mul(objectLocal(current), matrix);
-        current = transformParent(current);
+      if(source===target)return FM.I();
+      const idxByHash=new Map(),chain=[],fromConstrained=new Map();
+      const isNodeConstrained=h=>poseConstraints.has(h)||frameNodeByHash(h)?.type==='render';
+      let cur=source,cBelow=false;
+      while(cur&&!idxByHash.has(cur)){
+        fromConstrained.set(cur,cBelow);
+        idxByHash.set(cur,chain.length);
+        chain.push(cur);
+        cBelow=cBelow||isNodeConstrained(cur);
+        cur=transformParent(cur);
       }
-      const common = from.get(current);
-      if (!common) throw Error('Invalid affine parent chain');
-      if (constrained || common.constrained)
-        return FM.mul(target ? FM.inv(objectWorld(target)) : FM.I(), source ? objectWorld(source) : FM.I());
-      return current===target?common.matrix:FM.mul(FM.inv(matrix),common.matrix);
+      fromConstrained.set(null,cBelow);
+      let tCur=target,tBelow=false;
+      while(tCur&&!fromConstrained.has(tCur)){
+        if(!idxByHash.has(tCur)){idxByHash.set(tCur,chain.length);chain.push(tCur);}
+        tBelow=tBelow||isNodeConstrained(tCur);
+        tCur=transformParent(tCur);
+      }
+      // Only read objectWorld(source)/objectWorld(target) when a node strictly below LCA is constrained;
+      // shared constrained ancestors cancel algebraically and never touch world-frame rounding.
+      const needsWorld=tBelow||!!fromConstrained.get(tCur||null);
+      const srcWorld=needsWorld&&source?objectWorld(source):null;
+      const tgtWorld=needsWorld&&target?objectWorld(target):null;
+      const packed=chain.map(h=>{
+        const tp=transformParent(h),n=frameNodeByHash(h);
+        const constrained=isNodeConstrained(h);
+        return {
+          parent:tp&&idxByHash.has(tp)?idxByHash.get(tp):0xffffffff,
+          sourceSlot:0xffffffff,
+          flags:constrained?32:0,
+          kind:n?.type==='render'?13:n?.type==='cloner'?12:0,
+          local:objectLocal(h),
+          world:h===source?srcWorld:h===target?tgtWorld:null,
+          pivot:null
+        };
+      });
+      const srcIdx=source&&idxByHash.has(source)?idxByHash.get(source):0xffffffff;
+      const tgtIdx=target&&idxByHash.has(target)?idxByHash.get(target):0xffffffff;
+      return FM.relativeFrames(packed,[[srcIdx,tgtIdx]],false)[0];
     }
     function splineInFrame(data, source, target, m = objectRelativeFrame(source, target)) {
       const K = FrameSpline.K(), identity = FM.I();
@@ -82339,11 +82618,19 @@ return splinePipelinePromise;
             bytes = resources => [...resources].reduce((s, b) => s + (gpuAllocations.get(b) || b.size || 0),
             0
           );
+          let mirrored = 0;
+          for (const m of copies) {
+            const wm = m.curve ? FM.mul(objectWorld(m.hashId), m.replicaMatrix) : m.frameWorld;
+            if (wm && FM.determinant(wm) < 0) mirrored++;
+          }
           return {
             id: n.nativeHash,
             count: copies.length,
             visible: copies.filter(m => m.frameVisible).length,
             triangles: surfaces.reduce((total, m) => total + m.triangleCount, 0),
+            occurrences: copies.length,
+            mirrored,
+            hasActiveGenerators: nodes.some(o => ['instance','symmetry','cloner','boolean','unite','spline_patch','extrude','lathe','sweep'].includes(o.type)),
             distribution: replicaPlacements.get(n.id)?.sampler ?
               {
               pending: !!replicaPlacements.get(n.id).pending,

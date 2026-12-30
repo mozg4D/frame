@@ -2,6 +2,7 @@
 #include "frame_ai_internal.hpp"
 #include "core/text_encoding.hpp"
 #include "editor/inspection.hpp"
+#include "editor/replica_graph.hpp"
 #include "editor/selection.hpp"
 #include "geometry/belt_routing.hpp"
 #include "geometry/clearance_kernel.hpp"
@@ -1407,20 +1408,24 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"diagnostics.replicas", "Report generator-expanded occurrences (Instance, Symmetry, Cloner) and mirror determinants",
          {{"id", ArgType::EntityId, true}, {"limit", ArgType::Int, false}, {"offset", ArgType::Int, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const auto* requested = CommandBus::getArg<i64>(args, "limit");
             const i64 limit = requested ? *requested : INT64_MAX;
             const auto* start = CommandBus::getArg<i64>(args, "offset");
             const i64 offset = start ? *start : 0;
-            if (offset < 0 || limit < 0) return {false, "Replica offset and limit must be nonnegative"};
+            if (offset < 0 || limit < 0) return {false, "Offset and limit must be non-negative"};
             std::vector<EvaluatedOccurrence> allOccs;
-            const EntityKind gk = scene.kinds()[scene.toDense(id)];
+            const u32 ownerSlot = scene.toDense(id);
+            const EntityKind gk = scene.kinds()[ownerSlot];
+            const bool isFileInst = (gk == EntityKind::Instance) &&
+                scene.instanceParams(id) && !scene.instanceParams(id)->externalFile.empty() &&
+                !scene.instanceParams(id)->sourceGuid.isValid();
             std::string genErr;
             bool recoverable = false;
             if (gk == EntityKind::Instance || gk == EntityKind::Symmetry || gk == EntityKind::Cloner) {
-                if (!scene.collectGeneratorOccurrencesFor(id, allOccs, false, &genErr, &recoverable)) {
+                if (!scene.collectGeneratorOccurrencesFor(id, allOccs, true, &genErr, &recoverable)) {
                     if (recoverable) {
                         for (const auto& prev : scene.lastEvaluatedOccurrences()) {
                             if (prev.ownerId == id || scene.isAncestorOf(id, prev.ownerId)) allOccs.push_back(prev);
@@ -1430,28 +1435,81 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             } else {
                 scene.collectEvaluatedOccurrences(allOccs, true);
             }
-            const Mat4d inverse = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(id)]);
-            struct Copy { Guid128 source; Mat4d world; };
-            std::vector<Copy> selected;
-            size_t scopedCount = 0, mirrored = 0, copies = 0;
+            const bool ownerVisible = scene.isSlotVisibleEffective(ownerSlot);
+            std::vector<replica::DiagCopyInput> inputs;
+            inputs.reserve(allOccs.size());
             for (const auto& o : allOccs) {
-                if (o.ownerId != id && !scene.isAncestorOf(id, o.ownerId)) continue;
-                ++scopedCount;
-                if (o.world.determinant3x3() < 0.0) ++mirrored;
-                if (o.ownerId != id || o.sourceId == id) continue;
-                if (copies++ < static_cast<size_t>(offset) || selected.size() >= static_cast<size_t>(limit)) continue;
-                selected.push_back({scene.guids()[scene.toDense(o.sourceId)], o.world});
+                const bool inScope = (o.ownerId == id || scene.isAncestorOf(id, o.ownerId));
+                if (!inScope) continue;
+                const bool isDirect = (o.ownerId == id) && (o.sourceId != id || isFileInst);
+                const u32 srcSlot = scene.isAlive(o.sourceId) ? scene.toDense(o.sourceId) : ownerSlot;
+                u32 vCount = 0u, tCount = 0u;
+                bool isCurve = false;
+                if (meshes && o.meshIndex < meshes->size()) {
+                    vCount = static_cast<u32>((*meshes)[o.meshIndex].positions.size());
+                    tCount = static_cast<u32>((*meshes)[o.meshIndex].indices.size() / 3u);
+                } else if (o.meshIndex == kInvalidU32) {
+                    isCurve = true;
+                }
+                Mat4d worldMm = o.world;
+                for (int k = 12; k < 15; ++k) worldMm.m[k] *= 1000.0;
+                replica::DiagCopyInput d{};
+                d.ownerSlot     = ownerSlot;
+                d.sourceSlot    = srcSlot;
+                d.vertexCount   = vCount;
+                d.triangleCount = tCount;
+                d.flags         = ((ownerVisible && (o.flags & kEntityVisible)) ? replica::kOccVisible : 0u) |
+                                  (isCurve ? replica::kOccCurve : 0u);
+                d.worldMm       = worldMm.packedAffine();
+                d.inOwnerScope  = true;
+                d.isDirectCopy  = isDirect;
+                inputs.push_back(d);
             }
-            auto result = CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()}, {"copies", reply::array()},
-                {"count", copies}, {"occurrences", scopedCount}, {"mirrored", mirrored},
-                {"hasActiveGenerators", scene.hasActiveGenerators()}}, id);
-            result.value->bind(result.value->root, "copies", std::move(selected), [inverse](const Copy& copy, auto& row) {
-                const auto mm = [](Mat4d m) {
-                    for (int i = 12; i < 15; ++i) m.m[i] *= 1000.0;
-                    return reply::matrix(m, 4);
-                };
-                row = reply::record({{"source", copy.source.toHex()}, {"matrix", mm(Mat4d::mulAffine(inverse, copy.world))},
-                    {"worldMatrix", mm(copy.world)}});
+            Mat4d ownerWorldMm = scene.worldTransforms()[ownerSlot];
+            for (int k = 12; k < 15; ++k) ownerWorldMm.m[k] *= 1000.0;
+            replica::ReplicaDiagReport rep{};
+            std::string diagErr;
+            if (!replica::sliceReplicaDiagnostics(ownerWorldMm,
+                                                  inputs, offset, limit, rep, &diagErr)) {
+                return {false, diagErr};
+            }
+            struct CopyOut {
+                Guid128 source;
+                bool curve;
+                bool visible;
+                u32 vertices;
+                u32 triangles;
+                PackedFrame matrixMm;
+                PackedFrame worldMm;
+            };
+            std::vector<CopyOut> selected;
+            selected.reserve(rep.copies.size());
+            for (const auto& c : rep.copies) {
+                const Guid128 srcGuid = (c.sourceSlot < scene.count()) ? scene.guids()[c.sourceSlot] : scene.guids()[ownerSlot];
+                selected.push_back({srcGuid, c.curve, c.visible, c.vertexCount, c.triangleCount, c.matrixMm, c.worldMm});
+            }
+            auto result = CommandResult::fields({
+                {"id", scene.guids()[ownerSlot].toHex()},
+                {"count", rep.count},
+                {"visible", rep.visible},
+                {"triangles", rep.triangles},
+                {"occurrences", rep.occurrences},
+                {"mirrored", rep.mirrored},
+                {"hasActiveGenerators", scene.hasActiveGenerators()},
+                {"distribution", reply::Value{}},
+                {"resources", reply::Value{}},
+                {"copies", reply::array()}
+            }, id);
+            result.value->bind(result.value->root, "copies", std::move(selected), [](const CopyOut& copy, auto& row) {
+                row = reply::record({
+                    {"source", copy.source.toHex()},
+                    {"curve", copy.curve},
+                    {"visible", copy.visible},
+                    {"matrix", reply::matrix(Mat4d::unpackAffine(copy.matrixMm.data()), 4)},
+                    {"worldMatrix", reply::matrix(Mat4d::unpackAffine(copy.worldMm.data()), 4)},
+                    {"vertices", copy.vertices},
+                    {"triangles", copy.triangles}
+                });
             });
             return result;
         });

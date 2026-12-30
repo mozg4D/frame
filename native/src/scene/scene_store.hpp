@@ -1204,6 +1204,7 @@ public:
     void setSurfaceClonerMeshes(std::span<const CanonicalMesh> meshes) {
         surfaceClonerMeshes_ = meshes;
         surfaceClonerMeshesExplicit_ = !meshes.empty() && (!canonicalMeshesMut_ || meshes.data() != canonicalMeshesMut_->data());
+        surfaceCdfCache_.clear();
     }
     std::span<const CanonicalMesh> activeSurfaceClonerMeshes() const {
         return surfaceClonerMeshesExplicit_ ? surfaceClonerMeshes_
@@ -1856,6 +1857,21 @@ private:
 
     ActiveSymmetryOccurrence         activeSymOcc_{};
     std::vector<EvaluatedOccurrence> lastEvaluatedOccurrences_;
+    mutable std::vector<u8>          constrainedPoseCache_;
+    mutable u64                      constrainedPoseStructRev_ = 0;
+    mutable u64                      constrainedPoseVisRev_    = 0;
+    void                             ensureConstrainedPoseCache() const;
+    struct SurfaceCdfCacheEntry {
+        u32              meshIndex    = kInvalidU32;
+        u32              vertexCount  = 0u;
+        u32              indexCount   = 0u;
+        u64              provenanceId = 0u;
+        u64              geomHash     = 0u;
+        f64              invariants6[6]{};
+        f64              totalArea    = 0.0;
+        std::vector<f64> cumAreas;
+    };
+    mutable std::vector<SurfaceCdfCacheEntry> surfaceCdfCache_;
     std::vector<i32>                 siblingOrders_;
     i32                              nextSiblingOrder_      = 16;
     i32                              firstSiblingOrder_     = 0;

@@ -308,6 +308,12 @@ set(CORE_IO_EXPORTS
     _frame_wasm_cloner_path_indices
     _frame_wasm_cloner_path_create
     _frame_wasm_cloner_path_destroy
+    _frame_wasm_relative_frame_v1
+    _frame_wasm_surface_cofactor_v1
+    _frame_wasm_replica_dirty_v1
+    _frame_wasm_replica_eval_v1
+    _frame_wasm_replica_materialize_v1
+    _frame_wasm_replica_pick_v1
     _frame_wasm_cloner_placements
     _frame_wasm_fast_patch_wire_pack
     _frame_wasm_fast_patch_wire_header

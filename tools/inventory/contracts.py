@@ -657,6 +657,44 @@ def public_rows(scan, sources, registry):
                    'FrameSpline.dependencyValid(a.parent', 'FrameSpline.dependencyValid(parents,new Map(),[group])'),
             'Validate the final child and replica edges together, including newly adopted paths and indirect placement sources.',
             'U3', 'shared')
+    for name in ('scene.update', 'diagnostics.replicas'):
+        add(name, 'portable relative frames and occurrence paths',
+            locate(sources, 'editor/replica_graph.cpp', 'objectRelativeFrame(', 'splineOccurrenceFrame(', 'resolvePickOccurrence(') +
+            locate(sources, 'scene/scene_instances.cpp', 'replica::objectRelativeFrame(', 'replica::resolvePickOccurrence(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_relative_frame_v1(', 'frame_wasm_replica_pick_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.relativeFrames(', 'FrameWasmCore.replicaPick(',
+                   'ex.frame_wasm_relative_frame_v1(', 'ex.frame_wasm_replica_pick_v1('),
+            'Compose Float64 mm relative frames cancelling common ancestors across Cloner cuts, Instance pivots and nested Symmetry pick conjugation.',
+            'U4', 'shared')
+    for name in ('scene.update', 'view.solo'):
+        add(name, 'portable generator consumption and dirty replica closure',
+            locate(sources, 'editor/replica_graph.cpp', 'resolveGeneratorConsumption(', 'computeDirtyReplicaClosure(') +
+            locate(sources, 'scene/scene_instances.cpp', 'replica::computeDirtyReplicaClosure(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_replica_dirty_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.replicaDirtyOwners(', 'ex.frame_wasm_replica_dirty_v1('),
+            'Compute O(N+E) transitive replica invalidation and clean-empty generator consumption without rebuilding unrelated generators on plain moves.',
+            'U4', 'shared')
+    for name in ('scene.update', 'scene.inspect', 'diagnostics.replicas'):
+        add(name, 'portable replica occurrence graph and Cloner/Symmetry evaluation',
+            locate(sources, 'editor/replica_graph.cpp', 'buildSymmetryMirrors(', 'computeSurfaceCofactorMeasure(',
+                   'checkClonerCapacity(', 'checkReplicaLayout(', 'evaluateReplicaGraph(', 'materializeRunSlice(', 'packWebGpuObjectFrame(') +
+            locate(sources, 'scene/scene_instances.cpp', 'replica::buildSymmetryMirrors(', 'replica::checkClonerCapacity(',
+                   'replica::checkReplicaLayout(', 'replica::computeSurfaceCofactorMeasure(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_surface_cofactor_v1(',
+                   'frame_wasm_replica_eval_v1(', 'frame_wasm_replica_materialize_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.surfaceCofactor(', 'FrameWasmCore.replicaEval(',
+                   'FrameWasmCore.replicaMaterialize(', 'FrameWasmCore.replicaPackObjectFrames(',
+                   'ex.frame_wasm_surface_cofactor_v1(', 'ex.frame_wasm_replica_eval_v1(', 'ex.frame_wasm_replica_materialize_v1('),
+            'Evaluate Symmetry mirror ordering, overflow-safe surface cofactor measures, Cloner capacity/pivot-cancel and batched WebGPU ObjectFrame packing.',
+            'U4', 'shared')
+    for name in ('diagnostics.replicas', 'instance.files'):
+        add(name, 'portable replica diagnostics and linked-file status contract',
+            locate(sources, 'editor/replica_graph.cpp', 'sliceReplicaDiagnostics(') +
+            locate(sources, 'editor/frame_ai_views.cpp', 'replica::sliceReplicaDiagnostics(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_replica_eval_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.replicaEval(', 'ex.frame_wasm_replica_eval_v1('),
+            'Align diagnostics.replicas totals/slicing and instance.files linked-file descriptors across Desktop and PWA.',
+            'U4', 'shared')
     for name in ('scene.update', 'edit.history'):
         add(name, 'portable Instance binding replay',
             locate(sources, 'editor/parent_edit.cpp', 'const Guid128* instanceTarget(') +
