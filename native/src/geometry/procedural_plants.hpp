@@ -80,6 +80,10 @@ std::vector<u8> generateProceduralBarkPng(PlantPreset preset);
 std::vector<u8> generateProceduralBarkNormalPng(PlantPreset preset);
 std::vector<u8> generateProceduralFoliagePng(const PlantParams& params);
 std::vector<u8> generateProceduralFoliagePng(PlantPreset preset, f64 dayOfYear);
+// Flat Shape16 float buffer (16 floats/shape) for WebGPU canopy foliage bake,
+// and direct garden foliage PNG (palm/fern/grass/tall-grass/flowers).
+std::vector<f32> generateCanopyFoliageShapes(const PlantParams& params);
+std::vector<u8>  generateGardenFoliagePng(const PlantParams& params);
 
 // Generates procedural woody sleeve trunk/branches (material slot 0 = bark) + curved foliage cards
 // (material slot 1 = foliage) grounded at local Y=0, with exact UVs, K.faces material slot indices,

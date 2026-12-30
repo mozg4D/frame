@@ -303,6 +303,102 @@ static bool importPolygons(PolygonReader reader, std::span<const u8> bytes, cons
     return true;
 }
 
+bool writeIndexedMeshHeader(bool vtk, u64 vertices, u64 triangles, std::vector<u8>& outBytes, std::string* outError) {
+    outBytes.clear();
+    if (triangles == 0u || vertices > (vtk ? 0x7fffffffull : 0xffffffffull) ||
+        (vtk && triangles * 4ull > 0x7fffffffull)) {
+        if (outError) *outError = "Export geometry exceeds index limits";
+        return false;
+    }
+    std::ostringstream hdr;
+    if (vtk) {
+        hdr << "# vtk DataFile Version 3.0\nFrame millimeters Y-up\nBINARY\nDATASET POLYDATA\nPOINTS "
+            << vertices << " float\n";
+    } else {
+        hdr << "ply\nformat binary_little_endian 1.0\ncomment Frame millimeters Y-up\nelement vertex "
+            << vertices << "\nproperty float x\nproperty float y\nproperty float z\nelement face "
+            << triangles << "\nproperty list uchar uint vertex_indices\nend_header\n";
+    }
+    const std::string hs = hdr.str();
+    outBytes.assign(hs.begin(), hs.end());
+    return true;
+}
+
+void writeIndexedMeshVtkPolygonsHeader(u32 triangles, std::vector<u8>& outBytes) {
+    const std::string s = "\nPOLYGONS " + std::to_string(triangles) + " " + std::to_string(static_cast<u64>(triangles) * 4ull) + "\n";
+    outBytes.assign(s.begin(), s.end());
+}
+
+bool writeIndexedMeshVertices(bool vtk, std::span<const f32> xyz, const f64* world16OrNull,
+                              std::vector<u8>& outBytes, std::string* outError) {
+    outBytes.clear();
+    if (xyz.size() % 3u != 0u) {
+        if (outError) *outError = "Invalid vertex coordinate buffer";
+        return false;
+    }
+    const size_t n = xyz.size() / 3u;
+    outBytes.resize(n * 12u);
+    auto writeF32 = [&](size_t off, f32 v) {
+        u32 bits = 0u;
+        std::memcpy(&bits, &v, 4u);
+        if (vtk) {
+            outBytes[off + 0] = static_cast<u8>((bits >> 24) & 0xFFu);
+            outBytes[off + 1] = static_cast<u8>((bits >> 16) & 0xFFu);
+            outBytes[off + 2] = static_cast<u8>((bits >> 8) & 0xFFu);
+            outBytes[off + 3] = static_cast<u8>(bits & 0xFFu);
+        } else {
+            std::memcpy(outBytes.data() + off, &bits, 4u);
+        }
+    };
+    constexpr f64 kMaxF32 = 3.402823466e38;
+    for (size_t i = 0; i < n; ++i) {
+        const f64 x = xyz[i * 3u + 0u], y = xyz[i * 3u + 1u], z = xyz[i * 3u + 2u];
+        f64 q[3] = {x, y, z};
+        if (world16OrNull) {
+            const f64* m = world16OrNull;
+            q[0] = m[0] * x + m[4] * y + m[8]  * z + m[12];
+            q[1] = m[1] * x + m[5] * y + m[9]  * z + m[13];
+            q[2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+        }
+        for (int k = 0; k < 3; ++k) {
+            if (!std::isfinite(q[k]) || std::abs(q[k]) > kMaxF32) {
+                outBytes.clear();
+                if (outError) *outError = "PLY coordinate exceeds Float32 range";
+                return false;
+            }
+            writeF32(i * 12u + static_cast<size_t>(k) * 4u, static_cast<f32>(q[k]));
+        }
+    }
+    return true;
+}
+
+void writeIndexedMeshFaces(bool vtk, std::span<const u32> indices, u32 baseVertex, bool flipWinding,
+                           std::vector<u8>& outBytes) {
+    outBytes.clear();
+    const size_t tc = indices.size() / 3u;
+    const size_t stride = vtk ? 16u : 13u;
+    outBytes.resize(tc * stride);
+    auto writeU32 = [&](size_t off, u32 v) {
+        if (vtk) {
+            outBytes[off + 0] = static_cast<u8>((v >> 24) & 0xFFu);
+            outBytes[off + 1] = static_cast<u8>((v >> 16) & 0xFFu);
+            outBytes[off + 2] = static_cast<u8>((v >> 8) & 0xFFu);
+            outBytes[off + 3] = static_cast<u8>(v & 0xFFu);
+        } else {
+            std::memcpy(outBytes.data() + off, &v, 4u);
+        }
+    };
+    for (size_t i = 0; i < tc; ++i) {
+        const size_t off = i * stride;
+        if (vtk) writeU32(off, 3u);
+        else outBytes[off] = 3u;
+        const size_t iOff = off + (vtk ? 4u : 1u);
+        writeU32(iOff + 0u, baseVertex + indices[i * 3u + 0u]);
+        writeU32(iOff + 4u, baseVertex + indices[i * 3u + (flipWinding ? 2u : 1u)]);
+        writeU32(iOff + 8u, baseVertex + indices[i * 3u + (flipWinding ? 1u : 2u)]);
+    }
+}
+
 bool exportSceneToPlyBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, bool binary, f64 sceneToMmScale) {
     outBytes.clear();
@@ -312,36 +408,27 @@ bool exportSceneToPlyBytes(const SceneStore& scene, std::span<const CanonicalMes
     if (pos.empty() || idx.size() < 3) return false;
     const size_t tc = idx.size() / 3;
 
-    std::ostringstream hdr;
-    hdr << "ply\n"
-        << (binary ? "format binary_little_endian 1.0\n" : "format ascii 1.0\n")
-        << "comment Exported by Frame Native\n"
-        << "element vertex " << pos.size() << "\n"
-        << "property float x\nproperty float y\nproperty float z\n"
-        << "element face " << tc << "\n"
-        << "property list uchar int vertex_indices\n"
-        << "end_header\n";
-    const std::string hs = hdr.str();
-    outBytes.insert(outBytes.end(), hs.begin(), hs.end());
-
     if (binary) {
-        const size_t vBytes = pos.size() * 12;
-        const size_t vOff = outBytes.size();
-        outBytes.resize(vOff + vBytes);
-        std::memcpy(outBytes.data() + vOff, pos.data(), vBytes);
-        for (size_t t = 0; t < tc; ++t) {
-            outBytes.push_back(3u);
-            appendU32LE(outBytes, idx[t * 3 + 0]);
-            appendU32LE(outBytes, idx[t * 3 + 1]);
-            appendU32LE(outBytes, idx[t * 3 + 2]);
-        }
+        std::vector<u8> hdr, verts, faces;
+        if (!writeIndexedMeshHeader(false, pos.size(), tc, hdr)) return false;
+        const std::span<const f32> xyz(reinterpret_cast<const f32*>(pos.data()), pos.size() * 3u);
+        if (!writeIndexedMeshVertices(false, xyz, nullptr, verts)) return false;
+        writeIndexedMeshFaces(false, idx, 0u, false, faces);
+        outBytes.reserve(hdr.size() + verts.size() + faces.size());
+        outBytes.insert(outBytes.end(), hdr.begin(), hdr.end());
+        outBytes.insert(outBytes.end(), verts.begin(), verts.end());
+        outBytes.insert(outBytes.end(), faces.begin(), faces.end());
     } else {
+        std::ostringstream hdr;
+        hdr << "ply\nformat ascii 1.0\ncomment Frame millimeters Y-up\nelement vertex " << pos.size()
+            << "\nproperty float x\nproperty float y\nproperty float z\nelement face " << tc
+            << "\nproperty list uchar uint vertex_indices\nend_header\n";
         std::ostringstream body;
         body << std::setprecision(std::numeric_limits<f32>::max_digits10);
         for (const auto& p : pos) body << p.x << ' ' << p.y << ' ' << p.z << '\n';
         for (size_t t = 0; t < tc; ++t) body << "3 " << idx[t * 3 + 0] << ' ' << idx[t * 3 + 1] << ' ' << idx[t * 3 + 2] << '\n';
-        const std::string bs = body.str();
-        outBytes.insert(outBytes.end(), bs.begin(), bs.end());
+        const std::string all = hdr.str() + body.str();
+        outBytes.assign(all.begin(), all.end());
     }
     return true;
 }
@@ -1206,26 +1293,23 @@ bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
 bool exportSceneToVtkBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, f64 sceneToMmScale) {
     outBytes.clear();
-    std::vector<Vec3d> pos;
+    std::vector<Vec3f> pos;
     std::vector<u32> idx;
     if (!collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx)) return false;
     if (pos.empty() || idx.size() < 3) return false;
     const size_t tc = idx.size() / 3;
 
-    std::ostringstream ss;
-    ss << std::setprecision(std::numeric_limits<f64>::max_digits10);
-    ss << "# vtk DataFile Version 3.0\n"
-       << "Exported by Frame Native\n"
-       << "ASCII\n"
-       << "DATASET POLYDATA\n"
-       << "POINTS " << pos.size() << " float\n";
-    for (const auto& p : pos) ss << p.x << ' ' << p.y << ' ' << p.z << '\n';
-    ss << "POLYGONS " << tc << ' ' << (tc * 4) << '\n';
-    for (size_t t = 0; t < tc; ++t) {
-        ss << "3 " << idx[t * 3 + 0] << ' ' << idx[t * 3 + 1] << ' ' << idx[t * 3 + 2] << '\n';
-    }
-    const std::string s = ss.str();
-    outBytes.assign(s.begin(), s.end());
+    std::vector<u8> hdr, verts, polyHdr, faces;
+    if (!writeIndexedMeshHeader(true, pos.size(), tc, hdr)) return false;
+    const std::span<const f32> xyz(reinterpret_cast<const f32*>(pos.data()), pos.size() * 3u);
+    if (!writeIndexedMeshVertices(true, xyz, nullptr, verts)) return false;
+    writeIndexedMeshVtkPolygonsHeader(static_cast<u32>(tc), polyHdr);
+    writeIndexedMeshFaces(true, idx, 0u, false, faces);
+    outBytes.reserve(hdr.size() + verts.size() + polyHdr.size() + faces.size());
+    outBytes.insert(outBytes.end(), hdr.begin(), hdr.end());
+    outBytes.insert(outBytes.end(), verts.begin(), verts.end());
+    outBytes.insert(outBytes.end(), polyHdr.begin(), polyHdr.end());
+    outBytes.insert(outBytes.end(), faces.begin(), faces.end());
     return true;
 }
 

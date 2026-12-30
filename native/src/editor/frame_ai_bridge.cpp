@@ -1322,12 +1322,24 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
         batchStatus.code = code;
         return rejectedInput(local, error, code, reservationFailed);
     };
+    const auto staticCode = [](std::string_view sv) -> const char* {
+        if (sv == "INVALID_ARGUMENT") return "INVALID_ARGUMENT";
+        if (sv == "BUSY")             return "BUSY";
+        if (sv == "CONFLICT")         return "CONFLICT";
+        if (sv == "NOT_FOUND")        return "NOT_FOUND";
+        if (sv == "UNKNOWN_TOOL")     return "UNKNOWN_TOOL";
+        if (sv == "UNAVAILABLE")      return "UNAVAILABLE";
+        if (sv == "NOT_READY")        return "NOT_READY";
+        if (sv == "HISTORY_CONFLICT") return "HISTORY_CONFLICT";
+        if (sv == "SESSION_EXPIRED")  return "SESSION_EXPIRED";
+        return "COMMAND_FAILED";
+    };
     const auto executeValidatedBatch = [&]() -> std::string {
         if (local && local->capture && !legacy) {
             ai_detail::BatchSession session;
             auto res = session.begin(std::move(commands), stopOnError, atomic, bus, scene, false, false);
             if (res.kind == ai_detail::BatchStepResult::Kind::Rejected) {
-                return reject(res.errorMessage, res.errorCode.c_str(), res.reservationFailed);
+                return reject(res.errorMessage, staticCode(res.errorCode), res.reservationFailed);
             }
             batchStatus.ok = true;
             local->completed = true;

@@ -707,7 +707,7 @@ inline u8 linearToSrgb8(f32 c) {
     return static_cast<u8>(std::clamp(std::lround(srgb * 255.0f), 0l, 255l));
 }
 
-std::vector<u8> rasterizeWgslFoliagePng(const PlantParams& p) {
+std::vector<Shape16> buildCanopyFoliageShapes(const PlantParams& p) {
     const f64 density = p.density / 100.0;
     const f64 thinness = p.leafSlenderness / 100.0;
     const f64 thickness = p.twigThickness / 100.0;
@@ -729,6 +729,11 @@ std::vector<u8> rasterizeWgslFoliagePng(const PlantParams& p) {
             (p.preset == PlantPreset::Shrub ? 0.90 : density) * (1.0 - conifer));
         shapes.insert(shapes.end(), dec.begin(), dec.end());
     }
+    return shapes;
+}
+
+std::vector<u8> rasterizeWgslFoliagePng(const PlantParams& p) {
+    const std::vector<Shape16> shapes = buildCanopyFoliageShapes(p);
 
     constexpr u32 S = kFoliageSize;
     const f32 texel = 1.0f / static_cast<f32>(S);
@@ -2406,6 +2411,19 @@ bool generateProceduralPlant(const PlantParams& params,
     outMesh.computeCreaseNormals(cornerUvs);
     outMesh.recomputeBounds();
     return true;
+}
+
+std::vector<f32> generateCanopyFoliageShapes(const PlantParams& params) {
+    const std::vector<Shape16> shapes = buildCanopyFoliageShapes(params);
+    std::vector<f32> out(shapes.size() * 16u);
+    if (!shapes.empty()) {
+        std::memcpy(out.data(), shapes.data(), shapes.size() * sizeof(Shape16));
+    }
+    return out;
+}
+
+std::vector<u8> generateGardenFoliagePng(const PlantParams& params) {
+    return rasterizeGardenFoliagePng(params);
 }
 
 } // namespace frame::plants

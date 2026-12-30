@@ -115,14 +115,31 @@ private:
     void drain() noexcept;
 };
 
+enum class ValueEncodeFlags : u32 {
+    None       = 0u,
+    CommandKey = 1u, // Float64 numbers, reject non-finite/typed/undefined(except root[3]), UTF-8 scalar sorted keys
+};
+
 // Match the Web scalar representation at a JSON boundary. Binary callers
 // choosing Int or Double explicitly keep that choice in encodeFrameValue.
 FrameValue frameJsonNumber(f64 value);
+void normalizeNumericKindsToDouble(FrameValue& value);
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError = nullptr);
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, ExpansionBudget& budget, std::string* outError = nullptr);
 bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::string* outError = nullptr);
+bool encodeFrameValueWithFlags(const FrameValue& value, ValueEncodeFlags flags,
+                               std::vector<u8>& outBytes, std::string* outError = nullptr);
 // Existing array and value tags, sorted object members for order-insensitive
 // request identity only. Neither caller-owned records nor HASH order change.
 bool encodeFrameValueKey(std::span<const FrameValue* const> fields, std::vector<u8>& outBytes);
+// Thin host marshaling bridge: build canonical FrameValue from an uninterned flat
+// pre-order token stream, flatten decoded FrameValue to a pre-validated "FVT1" tape,
+// or extract unique wire strings as "FVS1" without constructing a host tree.
+bool buildFrameValueFromStream(std::span<const u8> stream, ValueEncodeFlags flags,
+                               FrameValue& out, std::string* outError = nullptr);
+bool flattenFrameValueToTape(const FrameValue& value, std::vector<u8>& outTape);
+bool extractFrameValueStrings(std::span<const u8> wireBytes, std::vector<std::string>& outStrings,
+                              std::string* outError = nullptr);
+void encodeFrameValueStringList(std::span<const std::string> strings, std::vector<u8>& outBytes);
 
 } // namespace frame::hash

@@ -739,14 +739,18 @@ def public_rows(scan, sources, registry):
             locate(sources, 'core/frame_value_wire.hpp', 'auto readToken(', 'i64 readUint(', 'int vectorTag(',
                    'bool writeTyped(', 'void writeInteger(', 'void writeString(', 'void writeCollection(') +
             locate(sources, 'core/frame_value.cpp', 'bool encodeFrameValue(', 'bool decodeFrameValue(',
-                   'wire::readToken(*this, false)', 'wire::writeTyped(writer,', 'wire::vectorTag(') +
+                   'bool buildFrameValueFromStream(', 'bool flattenFrameValueToTape(',
+                   'bool extractFrameValueStrings(', 'wire::readToken(*this, false)',
+                   'wire::writeTyped(writer,', 'wire::vectorTag(') +
             locate(sources, 'io/hash_codec.cpp', 'decodeFrameValue(', 'encodeFrameValue(') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'hash::decodeFrameValue(', 'hash::encodeFrameValue(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_fv_encode_v1(',
+                   'frame_wasm_fv_decode_v1(', 'frame_wasm_fv_strings_v1(',
+                   'hash::decodeFrameValue(', 'hash::encodeFrameValue(') +
             locate(sources, WEB, 'function encode(input,replacer,command=false){',
-                   'function decode(input,reviver,stringsOnly=false){', 'readToken(io,property)',
-                   'writeTyped(writer,', 'const tag=array?vectorTag('),
-            'Use one wire grammar for tags, widths, integer packets, vector selection and remaining record space.',
-            'U3', 'shared')
+                   'function decode(input,reviver,stringsOnly=false){',
+                   'ex.frame_wasm_fv_encode_v1(', 'ex.frame_wasm_fv_decode_v1(', 'ex.frame_wasm_fv_strings_v1('),
+            'Use one C++23 wire codec for tags, widths, string interning, command key ordering, vector selection and expansion-budgeted decoding across Desktop and WASM.',
+            'U14a', 'shared')
     for name in ('scene.open', 'scene.merge'):
         add(name, 'portable HASH document validation and hierarchy plan',
             locate(sources, 'io/hash_plan.cpp', 'Status validateHashDocumentPlan(') +

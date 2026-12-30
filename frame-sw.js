@@ -1,5 +1,5 @@
 // Bump with the visible application version for each published runtime release.
-const VERSION='2026 30 dec 16:30',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
+const VERSION='2026 30 dec 17:30',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
 const SHELL=new URL('index.html',ROOT).href;
 const CORE=["index.html","manifest.webmanifest","wasm/frame-core.wasm","frame-icon.svg"];
 const EXTRA_ICONS=["frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];
@@ -29,10 +29,10 @@ async function popupDocument(kind){
     let source=block('frame-'+kind+'-shell').replace('<head>','<head><base href="'+escapeAttr(ROOT)+'">'),script='';
     if(kind==='documentation'||kind==='uvedit'){
       const extract=(start,end)=>{const a=html.indexOf(start),b=html.indexOf(end,a);if(a<0||b<a)throw Error('Missing embedded popup helper');return html.slice(a,b).trim();};
-      const codec=extract('function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();'),geometry=extract('function createFrameDocumentationGeometry(','// Documentation popup host.');
+      const geometry=extract('function createFrameDocumentationGeometry(','// Documentation popup host.');
       script=kind==='documentation'
-        ?codec+'\nconst FrameValue=createFrameHashCodec().values;const {installDocumentationGeometry}=('+geometry+')();\n'+block('frame-documentation-editor')
-        :codec+'\nconst FrameValue=createFrameHashCodec().values;const {installDocumentationGeometry}=('+geometry+')("frame-uvedit-window-v1");\n'+block('frame-uvedit-viewer');
+        ?'const {installDocumentationGeometry}=('+geometry+')();\n'+block('frame-documentation-editor')
+        :'const {installDocumentationGeometry}=('+geometry+')("frame-uvedit-window-v1");\n'+block('frame-uvedit-viewer');
     }else if(kind==='control')script="window.opener?.postMessage({type:'frame-control-ready'},location.origin);window.addEventListener('pagehide',()=>window.opener?.postMessage({type:'frame-control-leaving'},location.origin));";
     if(script)source=source.replace('</body>','<script type="module">'+script.replace(/<\/script/gi,'<\\/script')+'<'+'/script></body>');
     popupShells.set(kind,source);

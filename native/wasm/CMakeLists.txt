@@ -516,6 +516,13 @@ set(CORE_IO_EXPORTS
     _frame_wasm_native_helper_v1
     _frame_wasm_gizmo_math_v1
     _frame_wasm_gesture_policy_v1
+    _frame_wasm_fv_encode_v1
+    _frame_wasm_fv_decode_v1
+    _frame_wasm_fv_strings_v1
+    _frame_wasm_plant_foliage_shapes_v1
+    _frame_wasm_plant_garden_png_v1
+    _frame_wasm_parse_mtl_v1
+    _frame_wasm_write_indexed_mesh_v1
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

@@ -302,6 +302,14 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U14a', WEB, '// generated FrameValue wire', 'Generated JS FrameValue wire grammar retired in favor of C++23 frame_wasm_fv_{encode,decode,strings}_v1'),
+    ('U14a', WEB, 'function compareScalarKeys(a,b){', 'Duplicate JS command-key Unicode scalar comparator retired in favor of C++23 encodeFrameValueWithFlags'),
+    ('U14a', WEB, 'function broadGenerator(salt) {', 'Duplicate JS broad deciduous foliage generator retired in favor of C++23 frame_wasm_plant_foliage_shapes_v1'),
+    ('U14a', WEB, 'function needlePatches(variant,day,density,slender,thickness) {', 'Duplicate JS conifer needle foliage generator retired in favor of C++23 frame_wasm_plant_foliage_shapes_v1'),
+    ('U14a', WEB, 'function blade(a,b,width,curve,base,tip){', 'Duplicate JS OffscreenCanvas garden foliage rasterizer retired in favor of C++23 frame_wasm_plant_garden_png_v1'),
+    ('U14a', WEB, "else if(kind==='Ke'&&parts.length>=3)", 'Duplicate JS Wavefront MTL parser retired in favor of C++23 parseMtlText / frame_wasm_parse_mtl_v1'),
+    ('U14a', WEB, 'property list uchar uint vertex_indices', 'Duplicate JS binary PLY/VTK header and geometry packer retired in favor of C++23 frame_wasm_write_indexed_mesh_v1'),
+    ('U14a', 'native/wasm/wasm_document_api.cpp', 'void normalizeJsNumericArgs(', 'Duplicate WASM recursive numeric normalizer unified into portable frame::hash::normalizeNumericKindsToDouble'),
     ('U13b', 'native/src/editor/history_edit.hpp', 'class JournalLedger {', 'Dual-ledger JournalLedger retired in favor of SceneStore::HistoryJournal<HistoryEntry>'),
     ('U13b', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_journal_v2(', 'Stateless WASM journal v2 wrapper retired in favor of WasmDocumentSession history ABI'),
     ('U13b', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v4(', 'Stateless WASM batch plan v4 wrapper retired in favor of WasmDocumentSession BatchSession'),
@@ -786,9 +794,9 @@ def architecture(rows, links, sources, index):
             raise ValueError('Missing host decision for ' + operation)
     separate = {}
     adapters = {
-        'FrameValue maps C++ containers and JS objects to the shared wire operations':
-            locate(sources, WEB, 'function createValues(){', 'function visit(value,key){', 'new constructors[kind]') +
-            locate(sources, 'core/frame_value.cpp', 'struct ValueReader {', 'auto writeValue ='),
+        'FrameValue marshals live JS values to/from the C++23 FrameValue WASM codec':
+            locate(sources, WEB, 'function createValues(){', 'function marshal(input,replacer,command){', 'new constructors[kind]') +
+            locate(sources, 'core/frame_value.cpp', 'bool buildFrameValueFromStream(', 'bool flattenFrameValueToTape('),
         'WebGPU traverses explicit BVH nodes and DXR builds driver acceleration structures':
             locate(sources, WEB, 'function buildWasmBLAS(', 'globalThis.frameWasm.buildTLAS(', 'function makeBVHWorker(')
             + locate(sources, 'render/dxr_accel.cpp', 'BuildRaytracingAccelerationStructure(',
@@ -857,9 +865,12 @@ def architecture(rows, links, sources, index):
                                          'Clipboard and merge payloads', 'Normalized input',
                                          'Host command effects, dynamic values and result references']),
         'FrameValue': dict(
-            status='partial', decisions=['portable FrameValue wire rules'],
-            owner='native/src/core/frame_value_wire.hpp',
-            remaining=['Host tree traversal, string interning, command key ordering and storage adapters']),
+            status='shared', owner='native/src/core/frame_value.cpp',
+            state='Canonical FrameValue tree, wire grammar, UTF-8/UTF-16LE tag-12 encoding, string interning, vector compaction, command-key Unicode scalar ordering and expansion-budgeted decoding',
+            decisions=['portable FrameValue wire rules'],
+            publication='Thin host marshaling emits an uninterned flat pre-order stream into C++23 buildFrameValueFromStream + encodeFrameValueWithFlags and instantiates V8 values from the C++23-validated FVT1 tape; string extraction runs natively via extractFrameValueStrings.',
+            results='Byte-for-byte identical wire packets, command digests, error rejections, deep-nesting safety and unique string sets across Desktop and PWA.',
+            invalidation='Single C++23 implementation in core/frame_value.cpp + core/frame_value_wire.hpp linked into both Frame.exe and wasm/frame-core.wasm; generated JS wire block and duplicate JS codec retired.'),
     }
     return dict(ownership=ownership, singleImplementation=shared, partial=PARTIAL, separate=separate, adapters=adapters,
                 removed=retired, sourceBytes=source_bytes(sources, index, links['units']))

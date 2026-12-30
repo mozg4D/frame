@@ -3752,6 +3752,91 @@ export async function wasmContractMatrix() {
     return { u12bVerified: true };
   });
 
+  await check('U14a unified C++23 FrameValue, Plant Foliage, MTL & Indexed Mesh Writers', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    // 1. FrameValue parity: deep nesting, -0, lone surrogates, typed arrays, CommandKey ordering & error guards
+    const sample = {
+      z: 1, a: -0, str: '\ufeffРусский 😀\n\t', lone: '\ud800x\udfff',
+      nil: null, undef: undefined, bools: [true, false],
+      nums: [0, -0, 1.5, Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER, Infinity, -Infinity, NaN],
+      u8: new Uint8Array([0, 13, 255]), f64: new Float64Array([0, -0, Math.PI]),
+      nested: [{ str: '\ufeffРусский 😀\n\t' }]
+    };
+    for (const codec of [H.values, accelerated.values]) {
+      const wire = codec.encode(sample);
+      const back = codec.decode(wire);
+      assert.deepEqual(back, sample);
+      assert.ok(Object.is(back.a, -0));
+      assert.ok(Object.is(back.nums[1], -0));
+      const strs = codec.strings(wire);
+      assert.ok(strs.has(sample.str) && strs.has(sample.lone) && strs.has('nested'));
+      // CommandKey canonical ordering (including UTF-8 supplementary scalar order) & root[3] undefined rule
+      const k1 = codec.encode(['scene.update', { '\u{10000}': 1, '\uffff': 2, b: 1, a: 2 }, null, undefined], null, true);
+      const k2 = codec.encode(['scene.update', { a: 2, b: 1, '\uffff': 2, '\u{10000}': 1 }, null, undefined], null, true);
+      assert.deepEqual(k1, k2);
+      assert.throws(() => codec.encode(['x', { a: undefined }, null, undefined], null, true), /Undefined command input/);
+      assert.throws(() => codec.encode(['x', { a: NaN }, null, undefined], null, true), /Nonfinite command input/);
+      assert.throws(() => codec.encode(['x', { a: new Uint8Array([1]) }, null, undefined], null, true), /Unsupported command view/);
+    }
+    // Raw WASM ABI bounds/empty rejection
+    const end = api.memory.buffer.byteLength;
+    assert.equal(api.exports.frame_wasm_fv_encode_v1(2, 0, 1), 0);
+    assert.equal(api.exports.frame_wasm_fv_encode_v1(0, 0, 0), 0);
+    assert.equal(api.exports.frame_wasm_fv_decode_v1(0, 0), 0);
+    assert.equal(api.exports.frame_wasm_fv_decode_v1(end - 1, 8), 0);
+    assert.equal(api.exports.frame_wasm_fv_strings_v1(0, 0), 0);
+
+    // 2. Shared C++23 plant canopy shapes & garden PNGs (all presets valid)
+    const oakShapes = core.plantFoliageShapes(2, 172, 0, 88, 40, 43);
+    assert.ok(oakShapes instanceof Float32Array && oakShapes.length > 0 && oakShapes.length % 16 === 0);
+    const pineShapes = core.plantFoliageShapes(4, 172, 100, 88, 40, 43);
+    assert.ok(pineShapes instanceof Float32Array && pineShapes.length > 0 && pineShapes.length % 16 === 0);
+    for (const [idx, minBytes] of [[6, 512], [8, 512], [12, 1024]]) {
+      const png = core.plantGardenPng(idx, 172, 88);
+      assert.ok(png instanceof Uint8Array && png.byteLength >= minBytes);
+      assert.deepEqual(Array.from(png.subarray(0, 8)), [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    }
+    assert.equal(api.exports.frame_wasm_plant_foliage_shapes_v1(99, 172, 0, 88, 40, 43), 0);
+    assert.equal(api.exports.frame_wasm_plant_garden_png_v1(99, 172, 88), 0);
+
+    // 3. Shared C++23 MTL parser (comments, Ke, Ns, Pr/Pm, d/Tr, Ni, alphaMode)
+    const mtl = core.parseMTL('newmtl Glass # comment\nKd 0.2 0.4 0.8\nKe 0.5 0.1 0.0\nNs 100\nd 0.4\nNi 1.52\nnewmtl Metal\nKd 0.9 0.8 0.7\nPr 0.15\nPm 1.0\n');
+    assert.equal(mtl.length, 2);
+    assert.equal(mtl[0].name, 'Glass');
+    assert.equal(mtl[0].alphaMode, 3);
+    assert.ok(Math.abs(mtl[0].opac - 60) < 1e-6);
+    assert.ok(Math.abs(mtl[0].emm - 50) < 1e-6);
+    assert.ok(Math.abs(mtl[0].ior - 1.52) < 1e-6);
+    assert.equal(mtl[1].name, 'Metal');
+    assert.equal(mtl[1].alphaMode, 1);
+    assert.ok(Math.abs(mtl[1].rough - 15) < 1e-6 && Math.abs(mtl[1].metal - 100) < 1e-6);
+
+    // 4. Shared C++23 PLY (LE) & VTK (BE) indexed mesh streaming writers
+    const hdrBuf = new Uint8Array(16);
+    const hdrDv = new DataView(hdrBuf.buffer);
+    hdrDv.setBigUint64(0, 3n, true); hdrDv.setBigUint64(8, 1n, true);
+    const plyHdr = new TextDecoder().decode(core.writeIndexedMesh(0, false, hdrBuf));
+    const vtkHdr = new TextDecoder().decode(core.writeIndexedMesh(0, true, hdrBuf));
+    assert.ok(plyHdr.includes('comment Frame millimeters Y-up') && plyHdr.includes('element vertex 3') && plyHdr.includes('element face 1'));
+    assert.ok(vtkHdr.includes('# vtk DataFile Version 3.0') && vtkHdr.includes('BINARY') && vtkHdr.includes('POINTS 3 float'));
+    const polyBuf = new Uint8Array(4); new DataView(polyBuf.buffer).setUint32(0, 1, true);
+    assert.equal(new TextDecoder().decode(core.writeIndexedMesh(1, true, polyBuf)), '\nPOLYGONS 1 4\n');
+    const faceBuf = new Uint8Array(21);
+    const fDv = new DataView(faceBuf.buffer);
+    fDv.setUint32(0, 10, true); faceBuf[4] = 1; fDv.setUint32(5, 1, true);
+    fDv.setUint32(9, 0, true); fDv.setUint32(13, 1, true); fDv.setUint32(17, 2, true);
+    const plyFace = core.writeIndexedMesh(3, false, faceBuf);
+    const vtkFace = core.writeIndexedMesh(3, true, faceBuf);
+    assert.equal(plyFace.byteLength, 13);
+    assert.equal(plyFace[0], 3);
+    const pfDv = new DataView(plyFace.buffer, plyFace.byteOffset, 13);
+    assert.deepEqual([pfDv.getUint32(1, true), pfDv.getUint32(5, true), pfDv.getUint32(9, true)], [10, 12, 11]);
+    assert.equal(vtkFace.byteLength, 16);
+    const vfDv = new DataView(vtkFace.buffer, vtkFace.byteOffset, 16);
+    assert.deepEqual([vfDv.getUint32(0, false), vfDv.getUint32(4, false), vfDv.getUint32(8, false), vfDv.getUint32(12, false)], [3, 10, 12, 11]);
+    return { u14aVerified: true };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

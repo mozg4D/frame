@@ -91,6 +91,16 @@ bool saveStlFile(const std::filesystem::path& path,
 // Wavefront OBJ (+ optional .mtl) — Frame contract: mm units, no axis swap, multi-group + K.faces
 // =============================================================================
 
+struct ParsedMtlMaterial {
+    std::string name;
+    f64 h = 0.0, s = 0.0, l = 50.0;
+    f64 rough = 50.0, metal = 0.0, emm = 0.0, opac = 0.0, ior = 1.5;
+    u8  alphaMode = 1u; // 1 = opaque, 3 = blend
+    std::array<std::string, kMapSlotCount> mapPaths{};
+};
+
+void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out);
+
 bool importObjBytes(std::span<const u8> bytes,
                     const std::string& baseName,
                     const std::filesystem::path& searchDir,

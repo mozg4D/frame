@@ -21440,8 +21440,8 @@ static void testU4lHistoryAndBatch() {
 
     // 2. U13b SceneStore::HistoryJournal<HistoryEntry> + HistoryHostLeaseOp byte-budget, C-16, stepped transfer & BatchSession
     {
-        SceneStore st;
         std::vector<u64> evicted;
+        SceneStore st;
         st.setHostLeaseCallbacks({
             {},
             [&](u64 lid, HostLeaseKind) { evicted.push_back(lid); },
@@ -24437,6 +24437,89 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(!loc.ok && loc.errorCode && std::string_view(loc.errorCode) == "INVALID_ARGUMENT" &&
               loc.errorMessage.find("surrogate") != std::string::npos,
               "U13a docs.replace reports surrogate split with INVALID_ARGUMENT");
+    }
+    // U14a: Portable C++23 FrameValue stream/tape/strings, MTL parser, binary PLY/VTK writers, Plant canopy shapes & garden PNGs
+    {
+        using namespace frame::hash;
+        // 1. FrameValue stream -> encodeWithFlags -> decode -> flattenToTape -> extractStrings
+        std::vector<u8> stream;
+        auto pushU32 = [&](u32 v) { const size_t at = stream.size(); stream.resize(at + 4u); std::memcpy(stream.data() + at, &v, 4u); };
+        auto pushF64 = [&](f64 v) { const size_t at = stream.size(); stream.resize(at + 8u); std::memcpy(stream.data() + at, &v, 8u); };
+        auto pushStr = [&](std::string_view s) {
+            stream.push_back(5u); pushU32(static_cast<u32>(s.size()));
+            stream.insert(stream.end(), reinterpret_cast<const u8*>(s.data()), reinterpret_cast<const u8*>(s.data()) + s.size());
+        };
+        // Object { "b": -0.0, "a": [1, 2, 3], "u": "\ud800x\udfff" }
+        stream.push_back(9u); pushU32(3u);
+        pushStr("b"); stream.push_back(4u); pushF64(-0.0);
+        pushStr("a"); stream.push_back(10u); pushU32(3u); pushF64(1.0); pushF64(2.0); pushF64(3.0);
+        pushStr("u"); stream.push_back(6u); pushU32(3u);
+        const u16 loneUnits[3] = {0xD800u, static_cast<u16>('x'), 0xDFFFu};
+        for (u16 u : loneUnits) { stream.push_back(static_cast<u8>(u & 0xFFu)); stream.push_back(static_cast<u8>(u >> 8u)); }
+
+        FrameValue built{};
+        std::string err;
+        CHECK(buildFrameValueFromStream(stream, ValueEncodeFlags::None, built, &err),
+              "U14a buildFrameValueFromStream decodes mixed object, -0.0, numeric array & lone surrogates");
+        std::vector<u8> wire, cmdWire, tape, strBlob;
+        CHECK(encodeFrameValueWithFlags(built, ValueEncodeFlags::None, wire, &err) && !wire.empty(),
+              "U14a encodeFrameValueWithFlags(None) encodes wire bytes");
+        FrameValue roundTripped{};
+        CHECK(decodeFrameValue(wire, roundTripped, &err) && roundTripped.isObject() && roundTripped.objectVal.size() == 3u,
+              "U14a decodeFrameValue round-trips object cleanly");
+        const auto* bVal = roundTripped.findKey("b");
+        CHECK(bVal && bVal->kind == FrameValue::Kind::Double && bVal->dblVal == 0.0 && std::signbit(bVal->dblVal),
+              "U14a FrameValue preserves -0.0 sign bit");
+        CHECK(flattenFrameValueToTape(roundTripped, tape) && tape.size() > 8u &&
+              std::memcmp(tape.data(), "FVT1", 4u) == 0,
+              "U14a flattenFrameValueToTape emits valid FVT1 tape");
+        std::vector<std::string> extracted;
+        CHECK(extractFrameValueStrings(wire, extracted, &err) && extracted.size() == 4u,
+              "U14a extractFrameValueStrings extracts all 4 unique keys/values");
+        encodeFrameValueStringList(extracted, strBlob);
+        CHECK(strBlob.size() > 8u && std::memcmp(strBlob.data(), "FVS1", 4u) == 0,
+              "U14a encodeFrameValueStringList emits valid FVS1 payload");
+        normalizeNumericKindsToDouble(roundTripped);
+        CHECK(encodeFrameValueWithFlags(roundTripped, ValueEncodeFlags::CommandKey, cmdWire, &err) && !cmdWire.empty(),
+              "U14a normalizeNumericKindsToDouble + CommandKey encodes sorted keys");
+        FrameValue cmdDec{};
+        CHECK(decodeFrameValue(cmdWire, cmdDec, &err) && cmdDec.objectVal[0].first == "a" &&
+              cmdDec.objectVal[1].first == "b" && cmdDec.objectVal[2].first == "u",
+              "U14a CommandKey sorts object members in UTF-8 scalar order");
+
+        // 2. Shared in-memory MTL parser
+        std::vector<io::ParsedMtlMaterial> mats;
+        io::parseMtlText("newmtl Glass # note\nKd 0.2 0.4 0.8\nKe 0.5 0.1 0.0\nNs 100\nd 0.4\nNi 1.52\n", mats);
+        CHECK(mats.size() == 1u && mats[0].name == "Glass" && mats[0].alphaMode == 3u &&
+              std::abs(mats[0].opac - 60.0) < 1e-6 && std::abs(mats[0].emm - 50.0) < 1e-6 &&
+              std::abs(mats[0].ior - 1.52) < 1e-6,
+              "U14a parseMtlText strips inline # comments and computes HSL/Ke/Ns/d/Ni/alphaMode");
+
+        // 3. Shared streaming PLY (LE uint) & VTK (BE binary) writers
+        std::vector<u8> plyHdr, vtkHdr, vtkVerts, vtkFaces;
+        CHECK(io::writeIndexedMeshHeader(false, 3u, 1u, plyHdr) &&
+              std::string_view(reinterpret_cast<const char*>(plyHdr.data()), plyHdr.size()).find("comment Frame millimeters Y-up") != std::string_view::npos,
+              "U14a writeIndexedMeshHeader emits canonical PLY header");
+        CHECK(io::writeIndexedMeshHeader(true, 3u, 1u, vtkHdr) &&
+              std::string_view(reinterpret_cast<const char*>(vtkHdr.data()), vtkHdr.size()).find("BINARY") != std::string_view::npos,
+              "U14a writeIndexedMeshHeader emits binary VTK header");
+        const std::array<f32, 9> v3{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        const std::array<u32, 3> f3{0u, 1u, 2u};
+        CHECK(io::writeIndexedMeshVertices(true, v3, nullptr, vtkVerts) && vtkVerts.size() == 36u,
+              "U14a writeIndexedMeshVertices writes 3 big-endian Float32 vertices");
+        io::writeIndexedMeshFaces(true, f3, 10u, true, vtkFaces);
+        CHECK(vtkFaces.size() == 16u && vtkFaces[3] == 3u && vtkFaces[7] == 10u && vtkFaces[11] == 12u && vtkFaces[15] == 11u,
+              "U14a writeIndexedMeshFaces flips reflected winding in big-endian VTK");
+
+        // 4. Shared Plant canopy shapes & garden foliage PNGs
+        plants::PlantParams oakP = plants::defaultPlantParams(plants::PlantPreset::Oak, 0.001);
+        const auto oakShapes = plants::generateCanopyFoliageShapes(oakP);
+        CHECK(!oakShapes.empty() && (oakShapes.size() % 16u) == 0u,
+              "U14a generateCanopyFoliageShapes produces Shape16 stream for Oak");
+        plants::PlantParams daisyP = plants::defaultPlantParams(plants::PlantPreset::Daisy, 0.001);
+        const auto daisyPng = plants::generateGardenFoliagePng(daisyP);
+        CHECK(daisyPng.size() > 1024u && daisyPng[0] == 0x89u && daisyPng[1] == 0x50u && daisyPng[2] == 0x4Eu && daisyPng[3] == 0x47u,
+              "U14a generateGardenFoliagePng produces valid PNG for staged Daisy");
     }
     {
         SceneStore scene;

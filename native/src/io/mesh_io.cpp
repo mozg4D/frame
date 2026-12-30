@@ -169,85 +169,158 @@ bool parseMtlFile(const std::filesystem::path& mtlPath,
                   SceneStore& scene,
                   std::unordered_map<std::string, u32>& outMatByName,
                   u32& outAddedMats) {
-    std::ifstream f(mtlPath);
-    if (!f.is_open()) return false;
-
-    std::string line;
-    std::string curName;
-    MaterialRecord curMat{};
-    bool hasCur = false;
-
-    auto flush = [&]() {
-        if (!hasCur || curName.empty()) return;
-        curMat.name = curName;
+    std::vector<u8> rawBytes;
+    if (!readFileAllBytes(mtlPath, rawBytes, nullptr)) return false;
+    std::vector<ParsedMtlMaterial> parsed;
+    parseMtlText(std::string_view(reinterpret_cast<const char*>(rawBytes.data()), rawBytes.size()), parsed);
+    for (const auto& pm : parsed) {
+        MaterialRecord curMat{};
+        curMat.name = pm.name;
         curMat.uid = nextImportGuid();
+        curMat.h = pm.h;
+        curMat.s = pm.s;
+        curMat.l = pm.l;
+        curMat.rough = pm.rough;
+        curMat.metal = pm.metal;
+        curMat.emm = pm.emm;
+        curMat.opac = pm.opac;
+        curMat.ior = pm.ior;
+        curMat.alphaMode = pm.alphaMode;
+        for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+            const std::string& rel = pm.mapPaths[slot];
+            if (rel.empty()) continue;
+            TextureAssetRecord asset{};
+            asset.uid = nextImportGuid();
+            asset.path = rel;
+            std::filesystem::path safeMapPath;
+            if (!resolveSafeRelativePath(mtlPath.parent_path(), rel, safeMapPath) ||
+                !readFileAllBytes(safeMapPath, asset.encodedBytes, nullptr))
+                asset.encodedBytes.clear();
+            const u32 ai = scene.addTextureAsset(std::move(asset));
+            curMat.mapAssets[slot] = ai;
+            curMat.mapGuids[slot] = scene.textureAssets()[ai].uid;
+        }
         const u32 idx = scene.addMaterial(curMat);
-        outMatByName[curName] = idx;
+        outMatByName[pm.name] = idx;
         ++outAddedMats;
+    }
+    return true;
+}
+
+} // namespace
+
+void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
+    out.clear();
+    auto clamp01 = [](f64 v) -> f64 {
+        return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.0;
+    };
+    auto trim = [](std::string_view s) -> std::string_view {
+        size_t a = 0, b = s.size();
+        while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+        return s.substr(a, b - a);
     };
 
-    while (std::getline(f, line)) {
-        std::istringstream iss(line);
-        std::string tok;
-        if (!(iss >> tok) || tok[0] == '#') continue;
-        if (tok == "newmtl") {
+    struct Draft {
+        std::string name;
+        f64 kd[3] = {0.5, 0.5, 0.5};
+        f64 rough = 0.5, metal = 0.0, emm = 0.0, opac = 0.0, ior = 1.5;
+        std::array<std::string, kMapSlotCount> mapPaths{};
+        bool active = false;
+    } cur;
+
+    auto flush = [&]() {
+        if (!cur.active || cur.name.empty()) return;
+        ParsedMtlMaterial m{};
+        m.name = cur.name;
+        rgbToFrameHsl(static_cast<f32>(clamp01(cur.kd[0])),
+                      static_cast<f32>(clamp01(cur.kd[1])),
+                      static_cast<f32>(clamp01(cur.kd[2])),
+                      m.h, m.s, m.l);
+        m.rough = cur.rough * 100.0;
+        m.metal = cur.metal * 100.0;
+        m.emm   = cur.emm * 100.0;
+        m.opac  = cur.opac * 100.0;
+        m.ior   = cur.ior;
+        m.alphaMode = (cur.opac > 0.0) ? 3u : 1u;
+        m.mapPaths = std::move(cur.mapPaths);
+        out.push_back(std::move(m));
+    };
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string_view::npos) nl = text.size();
+        std::string_view raw = text.substr(pos, nl - pos);
+        pos = (nl < text.size()) ? nl + 1 : nl;
+        const size_t hashPos = raw.find('#');
+        if (hashPos != std::string_view::npos) raw = raw.substr(0, hashPos);
+        const std::string_view line = trim(raw);
+        if (line.empty()) continue;
+
+        size_t sp = 0;
+        while (sp < line.size() && line[sp] != ' ' && line[sp] != '\t') ++sp;
+        const std::string_view kind = line.substr(0, sp);
+        const std::string_view rest = trim(line.substr(sp));
+        if (kind == "newmtl") {
             flush();
-            std::getline(iss >> std::ws, curName);
-            while (!curName.empty() && (curName.back() == '\r' || curName.back() == ' ')) curName.pop_back();
-            curMat = MaterialRecord{};
-            hasCur = !curName.empty();
-        } else if (hasCur && tok == "Kd") {
-            f32 r = 0.7f, g = 0.7f, b = 0.7f;
-            if (iss >> r >> g >> b) rgbToFrameHsl(r, g, b, curMat.h, curMat.s, curMat.l);
-        } else if (hasCur && tok == "d") {
-            f64 alpha = 1.0;
-            if (iss >> alpha) curMat.opac = std::clamp((1.0 - alpha) * 100.0, 0.0, 100.0);
-        } else if (hasCur && tok == "Tr") {
-            f64 tr = 0.0;
-            if (iss >> tr) curMat.opac = std::clamp(tr * 100.0, 0.0, 100.0);
-        } else if (hasCur && tok == "Pr") {
-            f64 pr = 0.5;
-            if (iss >> pr) curMat.rough = std::clamp(pr * 100.0, 0.0, 100.0);
-        } else if (hasCur && tok == "Pm") {
-            f64 pm = 0.0;
-            if (iss >> pm) curMat.metal = std::clamp(pm * 100.0, 0.0, 100.0);
-        } else if (hasCur && tok == "Ns") {
-            f64 ns = 32.0;
-            if (iss >> ns) curMat.rough = std::clamp(std::sqrt(2.0 / (std::max(ns, 1.0) + 2.0)) * 100.0, 4.0, 100.0);
-        } else if (hasCur && tok == "Ni") {
-            f64 ni = 1.5;
-            if (iss >> ni) curMat.ior = std::clamp(ni, 1.0, 4.0);
-        } else if (hasCur) {
+            cur = Draft{};
+            if (!rest.empty()) {
+                cur.name = std::string(rest);
+                cur.active = true;
+            }
+            continue;
+        }
+        if (!cur.active) continue;
+
+        auto readNums = [](std::string_view s, f64* dst, int maxCount) -> int {
+            int n = 0;
+            std::istringstream iss{std::string(s)};
+            while (n < maxCount && (iss >> dst[n])) ++n;
+            return n;
+        };
+        f64 vals[3] = {0.0, 0.0, 0.0};
+        if (kind == "Kd") {
+            if (readNums(rest, vals, 3) >= 3) {
+                cur.kd[0] = vals[0]; cur.kd[1] = vals[1]; cur.kd[2] = vals[2];
+            }
+        } else if (kind == "Ke") {
+            if (readNums(rest, vals, 3) >= 3) {
+                const f64 mx = std::max({0.0, std::isfinite(vals[0]) ? vals[0] : 0.0,
+                                              std::isfinite(vals[1]) ? vals[1] : 0.0,
+                                              std::isfinite(vals[2]) ? vals[2] : 0.0});
+                cur.emm = clamp01(mx);
+            }
+        } else if (kind == "d") {
+            if (readNums(rest, vals, 1) >= 1) cur.opac = clamp01(1.0 - vals[0]);
+        } else if (kind == "Tr") {
+            if (readNums(rest, vals, 1) >= 1) cur.opac = clamp01(vals[0]);
+        } else if (kind == "Pr") {
+            if (readNums(rest, vals, 1) >= 1) cur.rough = clamp01(vals[0]);
+        } else if (kind == "Pm") {
+            if (readNums(rest, vals, 1) >= 1) cur.metal = clamp01(vals[0]);
+        } else if (kind == "Ns") {
+            if (readNums(rest, vals, 1) >= 1) {
+                const f64 ns = std::max(0.0, std::isfinite(vals[0]) ? vals[0] : 0.0);
+                cur.rough = clamp01(std::sqrt(2.0 / (ns + 2.0)));
+            }
+        } else if (kind == "Ni") {
+            if (readNums(rest, vals, 1) >= 1 && std::isfinite(vals[0])) {
+                cur.ior = std::clamp(vals[0], 1.0, 4.0);
+            }
+        } else {
             for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
-                if (tok != objMapKeys[slot] && !(slot == kMapNormal && (tok == "map_Bump" || tok == "bump"))) continue;
-                std::string rel;
-                std::getline(iss >> std::ws, rel);
-                while (!rel.empty() && (rel.back() == '\r' || rel.back() == ' ')) rel.pop_back();
-                // A plain map path is lossless; unsupported MTL map options are not filenames.
+                if (kind != objMapKeys[slot] && !(slot == kMapNormal && (kind == "map_Bump" || kind == "bump"))) continue;
+                std::string_view rel = rest;
                 if (rel.empty() || rel.front() == '-') break;
                 if (rel.size() >= 2 && rel.front() == '"' && rel.back() == '"') rel = rel.substr(1, rel.size() - 2);
-                TextureAssetRecord asset{};
-                asset.uid = nextImportGuid();
-                asset.path = rel;
-                // A missing external image is still an authored map reference.
-                // Keep its URI and binding, while available companions inside the MTL
-                // directory become bytes-backed assets independent of the MTL location.
-                std::filesystem::path safeMapPath;
-                if (!resolveSafeRelativePath(mtlPath.parent_path(), rel, safeMapPath) ||
-                    !readFileAllBytes(safeMapPath, asset.encodedBytes, nullptr))
-                    asset.encodedBytes.clear();
-                const u32 ai = scene.addTextureAsset(std::move(asset));
-                curMat.mapAssets[slot] = ai;
-                curMat.mapGuids[slot] = scene.textureAssets()[ai].uid;
+                cur.mapPaths[slot] = std::string(rel);
                 break;
             }
         }
     }
     flush();
-    return true;
 }
-
-} // namespace
 
 // =============================================================================
 // STL Import / Export

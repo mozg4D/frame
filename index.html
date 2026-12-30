@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-nVo4o4yx6N3sgcNXmXkK6l3aaEg8pNzbBJcOKt6MDlQ=">
-<meta name="frame-version" content="2026 30 dec 16:30">
+<meta name="frame-wasm" content="sha256-WV9xxWtEUHueM6NQvLdxuAYFec7NCl7YXb0Bd4LHqSc=">
+<meta name="frame-version" content="2026 30 dec 17:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -996,12 +996,11 @@ setInterval(()=>{if(port&&(!opener||opener.closed))disconnect();},1000);
    addEventListener('pagehide',()=>window.opener?.postMessage({type:'frame-control-leaving'},location.origin));
   }else if(kind==='documentation'||kind==='uvedit'){
    const extract=(start,end)=>{const a=mainScript.indexOf(start),b=mainScript.indexOf(end,a);return a>=0&&b>a?mainScript.slice(a,b).trim():'';};
-   const codec=extract('function '+'createFrameHashCodec(){','const '+'FrameHash=createFrameHashCodec();');
    const geometry=extract('function '+'createFrameDocumentationGeometry(','// '+'Documentation popup host.');
-   if(codec&&geometry){
+   if(geometry){
     const code=kind==='documentation'
-     ?codec+'\nconst FrameValue=createFrameHashCodec().values;const {installDocumentationGeometry}=('+geometry+')();\n'+docEditor
-     :codec+'\nconst FrameValue=createFrameHashCodec().values;const {installDocumentationGeometry}=('+geometry+')("frame-uvedit-window-v1");\n'+uvViewer;
+     ?'const {installDocumentationGeometry}=('+geometry+')();\n'+docEditor
+     :'const {installDocumentationGeometry}=('+geometry+')("frame-uvedit-window-v1");\n'+uvViewer;
     const mod=document.createElement('script');mod.type='module';mod.textContent=code;document.body.append(mod);
    }
   }
@@ -7325,209 +7324,80 @@ const FrameHTMLPackage=createFrameHTMLPackage();
 let frameHTMLSourceIdentity;
 
 function createFrameHashCodec(){
-  // Structured HASH values: typed binary trees with an interned UTF-8 string table.
-  // These values never contain a textual copy of the document.
+  // Structured HASH values: thin JS marshaling adapter delegating wire codec,
+  // validation, string interning, and command-key canonicalization to C++23 frame_value.cpp.
+  let wasmCodec=null;
   function createValues(){
-    // generated FrameValue wire
-    function readUint(io) {
-        let value = 0;
-        let factor = 1;
-        for (let i = 0; i < 8; ++i) {
-            const b = io.byte();
-            if (b < 0) return -1;
-            value += (b & 127) * factor;
-            if (value > 9007199254740991) return io.overflow();
-            if (!(b & 128)) {
-                if (i && !b) return io.noncanonical();
-                return value;
-            }
-            factor *= 128;
-        }
-        return io.overflow();
-    }
-
-    function writeUint(io, value) {
-        while (value >= 128) {
-            const part = value & 127;
-            io.byte(part + 128);
-            value = (value - part) / 128;
-        }
-        io.byte(value);
-    }
-
-    function elementWidth(kind) {
-        if (kind < 0 || kind > 8) return 0;
-        if (kind < 2 || kind == 8) return 1;
-        if (kind < 4) return 2;
-        return kind == 7 ? 8 : 4;
-    }
-
-    function readToken(io, property) {
-        const tag = io.byte();
-        if (property && tag != 7 && tag != 8 && tag != 12) return io.invalidProperty();
-        if (tag < 0 || tag > 14) return io.unknown();
-        if (tag <= 3) return io.literal(tag);
-        if (tag == 6) return io.real();
-        const kind = tag == 11 ? io.byte() : 0;
-        const n = readUint(io);
-        if (n < 0) return io.unknown();
-        if (tag == 4 || tag == 5) return io.integer(tag == 4 ? n : -n - 1);
-        if (tag == 8) return io.reference(n);
-        if (tag == 11) {
-            const width = elementWidth(kind);
-            if (!width || n % width) return io.invalidArray();
-        }
-        const stride = tag == 12 ? 2 : tag == 13 ? 8 : tag == 10 ? 3 : 1;
-        if (!io.fits(n, stride)) return io.truncated();
-        if (tag == 7 || tag == 12) return io.text(n, tag == 12);
-        if (tag == 11) return io.typed(kind, n);
-        if (tag == 13 || tag == 14) return io.vector(n, tag == 14);
-        return io.container(n, tag == 9, stride);
-    }
-
-    function writeInteger(io, value) {
-        io.byte(value < 0 ? 5 : 4);
-        writeUint(io, value < 0 ? -(value + 1) : value);
-    }
-
-    function writeString(io, index, wide, length) {
-        io.byte(index >= 0 ? 8 : wide ? 12 : 7);
-        if (index >= 0) writeUint(io, index);
-        else writeUint(io, length);
-    }
-
-    function writeTyped(io, kind, bytes) {
-        const width = elementWidth(kind);
-        if (!width || bytes % width) return false;
-        io.byte(11);
-        io.byte(kind);
-        writeUint(io, bytes);
-        return true;
-    }
-
-    function vectorTag(inspect, count) {
-        if (count < 3) return 9;
-        let mask = 3;
-        for (let i = 0; i < count && mask; ++i) mask &= inspect(i);
-        return mask & 1 ? 14 : mask & 2 ? 13 : 9;
-    }
-
-    function writeCollection(io, count, tag) {
-        io.byte(tag);
-        writeUint(io, count);
-    }
-
-    function writeWord(io, n) {
-        writeUint(io, n < 0 ? -2 * n - 1 : 2 * n);
-    }
-
-    function readWord(io) {
-        const n = readUint(io);
-        if (n < 0 || n > 4294967295) return io.invalidWord();
-        return n & 1 ? -(n + 1) / 2 : n / 2;
-    }
-    // end FrameValue wire
     const encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-    const textCache=new Map();
     const constructors=[Uint8Array,Int8Array,Uint16Array,Int16Array,Uint32Array,Int32Array,Float32Array,Float64Array,Uint8ClampedArray];
-    // The request digest uses the existing tags with ordered members and
-    // Float64 inputs, matching the external decoder. Documents retain their order.
-    function encode(input,replacer,command=false){
-      let out=new Uint8Array(1024),at=0;const strings=new Map(),active=new Set();
-      function reserve(n){if(at+n<=out.length)return;const next=new Uint8Array(Math.max(at+n,out.length*2));next.set(out);out=next;}
-      function byte(n){reserve(1);out[at++]=n;}
-      const writer={byte};
-      function raw(bytes){reserve(bytes.length);out.set(bytes,at);at+=bytes.length;}
-      function text(value) {
-        const old = strings.get(value);
-        if (old !== undefined) {
-          writeString(writer,old,false,0);
-          return;
+    const fvApi=()=>{
+      const w=wasmCodec||globalThis.frameWasm;
+      if(!w?.fvEncode||!w?.fvDecode||!w?.fvStrings)throw Error('Frame WASM core not ready');
+      return w;
+    };
+    const asBytes=v=>v instanceof Uint8Array?v:(ArrayBuffer.isView(v)&&v.constructor?.name==='Uint8Array'?new Uint8Array(v.buffer,v.byteOffset,v.byteLength):null);
+    function marshal(input,replacer,command){
+      let out=new Uint8Array(1024),at=0,view=new DataView(out.buffer);
+      const active=new Set(),stack=[];
+      const reserve=n=>{if(at+n<=out.length)return;const next=new Uint8Array(Math.max(at+n,out.length*2));next.set(out);out=next;view=new DataView(out.buffer);};
+      const u8=n=>{reserve(1);out[at++]=n;};
+      const u32=n=>{reserve(4);view.setUint32(at,n>>>0,true);at+=4;};
+      const f64=n=>{reserve(8);view.setFloat64(at,n,true);at+=8;};
+      const text=s=>{
+        if(!s.isWellFormed()){
+          u8(6);u32(s.length);reserve(s.length*2);
+          for(let i=0;i<s.length;i++)view.setUint16(at+i*2,s.charCodeAt(i),true);
+          at+=s.length*2;return;
         }
-        strings.set(value, strings.size);
-        if (!value.isWellFormed()) {
-          writeString(writer,-1,true,value.length);
-          reserve(value.length * 2);
-          const view = new DataView(out.buffer);
-          for (let i = 0; i < value.length; i++)
-            view.setUint16(at + i * 2, value.charCodeAt(i), true);
-          at += value.length * 2;
-          return;
-        }
-        let bytes = textCache.get(value);
-        if (!bytes) {
-          bytes = encoder.encode(value);
-          if (bytes.length <= 256) {
-            if (textCache.size >= 4096)
-              textCache.delete(textCache.keys().next().value);
-            textCache.set(value, bytes);
-          }
-        }
-        writeString(writer,-1,false,bytes.length);
-        raw(bytes);
-      }
-      const stack=[];
+        const b=encoder.encode(s);u8(5);u32(b.length);reserve(b.length);out.set(b,at);at+=b.length;
+      };
       function visit(value,key){
         if(replacer)value=replacer(key,value);
-        if(value===null){byte(0);return;}
+        if(value===null){u8(0);return;}
         if(value===undefined){
-          if(command && !(stack.length===1 && key===3)) throw Error('Undefined command input');
-          byte(1);return;
+          if(command&&!(stack.length===1&&key===3))throw Error('Undefined command input');
+          u8(1);return;
         }
-        if(value===false){byte(2);return;}if(value===true){byte(3);return;}
-        if (typeof value === 'number') {
-          if (command && !Number.isFinite(value)) throw Error('Nonfinite command input');
-          if (!command && Number.isSafeInteger(value) && !Object.is(value, -0)) {
-            writeInteger(writer,value);
-          } else {
-            byte(6);
-            reserve(8);
-            new DataView(out.buffer).setFloat64(at, value, true);
-            at += 8;
-          }
-          return;
+        if(value===false){u8(2);return;}if(value===true){u8(3);return;}
+        if(typeof value==='number'){
+          if(command&&!Number.isFinite(value))throw Error('Nonfinite command input');
+          u8(4);f64(value);return;
         }
         if(typeof value==='string'){text(value);return;}
         if(!value||typeof value!=='object'||active.has(value))throw Error('Invalid or cyclic HASH value');
-        if (ArrayBuffer.isView(value)) {
-          if (command) throw Error('Unsupported command view');
-          const kind = constructors.findIndex(c => c.name === value.constructor.name);
-          if(!writeTyped(writer,kind,value.byteLength))throw Error('Unsupported HASH typed value');
-          raw(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        if(ArrayBuffer.isView(value)){
+          if(command)throw Error('Unsupported command view');
+          const kind=constructors.findIndex(c=>c.name===value.constructor.name);
+          if(kind<0)throw Error('Unsupported HASH typed value');
+          u8(7);u8(kind);u32(value.byteLength);reserve(value.byteLength);
+          out.set(new Uint8Array(value.buffer,value.byteOffset,value.byteLength),at);at+=value.byteLength;
           return;
         }
         const array=Array.isArray(value);
-        const tag=array?vectorTag(i=>{
-          const n=value[i];
-          if(typeof n!=='number')return 0;
-          return !command&&(n|0)===n&&!Object.is(n,-0)?3:2;
-        },value.length):10;
-        if(tag>10){
-          writeCollection(writer,value.length,tag);
-          if(tag===14){
-            for(let i=0;i<value.length;i++)writeWord(writer,value[i]);
-          } else {
-            reserve(value.length * 8);
-            const view = new DataView(out.buffer);
-            for (let i = 0; i < value.length; i++) {
-              const n = value[i];
-              if (command && !Number.isFinite(n)) throw Error('Invalid numeric command array');
-              view.setFloat64(at + i * 8, n, true);
-            }
-            at += value.length * 8;
+        if(array&&!replacer&&value.length>=3){
+          let allNum=true;
+          for(let i=0;i<value.length;i++){
+            if(typeof value[i]!=='number'){allNum=false;break;}
           }
-          return;
+          if(allNum){
+            u8(10);u32(value.length);reserve(value.length*8);
+            for(let i=0;i<value.length;i++){
+              const n=value[i];
+              if(command&&!Number.isFinite(n))throw Error('Invalid numeric command array');
+              view.setFloat64(at+i*8,n,true);
+            }
+            at+=value.length*8;return;
+          }
         }
-        let keys;
+        let keys=null;
         if(!array){
           const proto=Object.getPrototypeOf(value);
           if(proto!==Object.prototype&&proto!==null&&(command||Object.getPrototypeOf(proto)!==null))
             throw Error('HASH value requires a plain object');
-          keys=command?Object.keys(value).sort(compareScalarKeys):
-            Object.keys(value).filter(k=>typeof value[k]!=='function'&&typeof value[k]!=='symbol');
+          keys=command?Object.keys(value):Object.keys(value).filter(k=>typeof value[k]!=='function'&&typeof value[k]!=='symbol');
         }
         const count=array?value.length:keys.length;
-        writeCollection(writer,count,tag);
+        u8(array?8:9);u32(count);
         if(count){active.add(value);stack.push({value,keys,count,next:0});}
       }
       visit(input,'');
@@ -7538,85 +7408,68 @@ function createFrameHashCodec(){
         if(row.keys)text(key);
         visit(row.value[key],key);
       }
-      return at===out.length?out:command?out.subarray(0,at):out.slice(0,at);
+      return out.subarray(0,at);
     }
-    function compareScalarKeys(a,b){
-      // Match the UTF-8 key order for supplementary characters too.
-      for(let i=0;i<Math.min(a.length,b.length);){
-        const x=a.codePointAt(i),y=b.codePointAt(i);
-        if(x!==y)return x-y;
-        i+=x>65535?2:1;
+    function readStringTable(tape,magic){
+      if(tape.byteLength<8||tape[0]!==magic.charCodeAt(0)||tape[1]!==magic.charCodeAt(1)||tape[2]!==magic.charCodeAt(2)||tape[3]!==magic.charCodeAt(3))
+        throw Error('Invalid FrameValue tape');
+      const view=new DataView(tape.buffer,tape.byteOffset,tape.byteLength);
+      let at=4;const count=view.getUint32(at,true);at+=4;
+      const strings=new Array(count);
+      for(let i=0;i<count;i++){
+        const wide=tape[at++],n=view.getUint32(at,true);at+=4;
+        if(wide){
+          const parts=[];
+          for(let s=0;s<n;s+=8192){
+            const end=Math.min(n,s+8192),units=new Array(end-s);
+            for(let k=s;k<end;k++)units[k-s]=view.getUint16(at+k*2,true);
+            parts.push(String.fromCharCode(...units));
+          }
+          strings[i]=parts.join('');at+=n*2;
+        }else{
+          strings[i]=decoder.decode(tape.subarray(at,at+n));at+=n;
+        }
       }
-      return a.length-b.length;
+      return {strings,view,at};
+    }
+    function encode(input,replacer,command=false){
+      const stream=marshal(input,replacer,command);
+      return fvApi().fvEncode(command?1:0,stream);
     }
     function decode(input,reviver,stringsOnly=false){
-      if(!(input instanceof Uint8Array))throw Error('Invalid HASH value bytes');
-      const strings=[],stack=[],pending=Symbol(),view=new DataView(input.buffer,input.byteOffset,input.byteLength);
-      let at=0,reserved=0,currentKey;
-      const io={
-        byte(){if(at+reserved>=input.length)io.truncated();return input[at++];},
-        fits(n,stride){return n*stride<=input.length-at-reserved;},
-        invalidProperty(){throw Error('Invalid HASH value property');},
-        unknown(){throw Error('Unknown HASH value type');},
-        overflow(){throw Error('HASH value integer overflow');},
-        noncanonical(){throw Error('Noncanonical HASH value integer');},
-        truncated(){throw Error('Truncated HASH value');},
-        invalidWord(){throw Error('HASH value vector overflow');},
-        invalidArray(){throw Error('Invalid HASH typed value');},
-        literal(tag){return tag===0?null:tag===1?undefined:tag===3;},
-        integer(n){return n;},
-        real(){if(!io.fits(1,8))io.truncated();at+=8;return view.getFloat64(at-8,true);},
-        reference(i){
-          if(i>=strings.length)throw Error('Unknown HASH value string');
-          return strings[i];
-        },
-        text(n,wide){
-          let value;
-          if(wide){
-            const parts=[];
-            for(let i=0;i<n;i+=8192){
-              const units=[];
-              for(let k=i;k<Math.min(n,i+8192);k++)units.push(view.getUint16(at+k*2,true));
-              parts.push(String.fromCharCode(...units));
-            }
-            value=parts.join('');
-            at+=n*2;
-          }else{
-            value=decoder.decode(input.subarray(at,at+n));
-            at+=n;
-          }
-          strings.push(value);
-          return value;
-        },
-        typed(kind,n){
-          const bytes=input.subarray(at,at+n);
-          at+=n;
-          return new constructors[kind](new Uint8Array(bytes).buffer);
-        },
-        vector(n,integers){
-          const value=new Array(n);
-          if(integers){
-            for(let i=0;i<n;i++)value[i]=readWord(io);
-          }else{
-            for(let i=0;i<n;i++)value[i]=view.getFloat64(at+i*8,true);
-            at+=n*8;
-          }
-          return value;
-        },
-        container(count,array,stride){
-          const value=array?new Array(count):{};
-          if(!count)return value;
-          reserved+=count*stride;
-          stack.push({key:currentKey,value,array,count,next:0,field:null,stride});
-          return pending;
-        }
-      };
-      function visit(key,property=false){
-        currentKey=key;
-        const value=readToken(io,property);
-        return reviver&&value!==pending?reviver(key,value):value;
+      const bytes=asBytes(input);
+      if(!bytes)throw Error('Invalid HASH value bytes');
+      if(stringsOnly){
+        const raw=fvApi().fvStrings(bytes);
+        return new Set(readStringTable(raw,'FVS1').strings);
       }
-      let value=visit('');
+      const tape=fvApi().fvDecode(bytes);
+      const {strings,view,at:start}=readStringTable(tape,'FVT1');
+      let at=start;const stack=[],pending=Symbol();
+      function readNode(key){
+        const op=tape[at++];
+        let v;
+        if(op===0)v=null;
+        else if(op===1)v=undefined;
+        else if(op===2)v=false;
+        else if(op===3)v=true;
+        else if(op===4){v=view.getFloat64(at,true);at+=8;}
+        else if(op===5){v=strings[view.getUint32(at,true)];at+=4;}
+        else if(op===6){
+          const kind=tape[at++],n=view.getUint32(at,true);at+=4;
+          const copy=new Uint8Array(n);copy.set(tape.subarray(at,at+n));at+=n;
+          v=new constructors[kind](copy.buffer);
+        }else if(op===7||op===8){
+          const n=view.getUint32(at,true);at+=4;
+          v=op===7?new Array(n):{};
+          if(n){stack.push({key,value:v,array:op===7,count:n,next:0,field:null});return pending;}
+        }else if(op===9){
+          const n=view.getUint32(at,true);at+=4;v=new Array(n);
+          for(let i=0;i<n;i++){v[i]=view.getFloat64(at,true);at+=8;}
+        }else throw Error('Unknown FrameValue tape opcode');
+        return reviver?reviver(key,v):v;
+      }
+      let value=readNode('');
       while(stack.length){
         const row=stack[stack.length-1];
         if(value!==pending){
@@ -7628,16 +7481,11 @@ function createFrameHashCodec(){
             continue;
           }
         }
-        reserved-=row.stride;
         if(row.array)row.field=row.next;
-        else{
-          row.field=visit('',true);
-          if(typeof row.field!=='string'||Object.hasOwn(row.value,row.field))throw Error('Invalid HASH value property');
-        }
-        value=visit(row.field);
+        else{row.field=strings[view.getUint32(at,true)];at+=4;}
+        value=readNode(row.field);
       }
-      if(at!==input.length)throw Error('Trailing HASH value bytes');
-      return stringsOnly?new Set(strings):value;
+      return value;
     }
     function rawString(bytes){const parts=[];for(let at=0;at<bytes.length;at+=8192)parts.push(String.fromCharCode(...bytes.subarray(at,at+8192)));return parts.join('');}
     function key(value){return rawString(encode(value));}
@@ -7754,7 +7602,6 @@ function createFrameHashCodec(){
       raw[0]===0x52&&raw[1]===0x49&&raw[2]===0x46&&raw[3]===0x46&&raw[8]===0x57&&raw[9]===0x45&&raw[10]===0x42&&raw[11]===0x50
     );
   }
-  let wasmCodec=null;
   const attachWasm=codec=>{wasmCodec=codec||null;};
   // The standalone codec is also used by offline readers and the independent
   // format tests. Both editor and worker use the C++ predictors once attached.
@@ -8200,9 +8047,7 @@ function frameSplineSegmentKey(data,e,patchInfo=null){
 // Derived normal images share the renderer's GPUDevice and material atlas.
 // Authoritative 32 tex-01..tex-32 preset recipes live in native/src/geometry/normal_map_kernel.cpp (hydrated from frame-core.wasm).
 const FrameNormalMaps=(()=>{
-  const presets = {}, devices = new WeakMap();
-  function setPresets(map){if(map&&typeof map==='object')Object.assign(presets,map);}
-  function ensurePresets(){if(!Object.keys(presets).length&&globalThis.frameWasm?.isReady?.())setPresets(globalThis.frameWasm.normalMapPresets());}
+  const devices = new WeakMap();
   async function compile(device){
     const module=device.createShaderModule({label:'material normal generation',code:document.getElementById('frame-normal-map-kernel').textContent});
     const layout=device.createBindGroupLayout({entries:[
@@ -8281,7 +8126,7 @@ const FrameNormalMaps=(()=>{
       await device.queue.onSubmittedWorkDone();complete=true;return output;
     }finally{for(const resource of resources)if(!complete||resource!==output)release(resource);}
   }
-  return {generate,settings,setPresets};
+  return {generate,settings};
 })();
 
 "use strict";
@@ -11015,7 +10860,7 @@ function frameTrackPopupURL(host,child,url){
 }
 function frameGeometryPopupScript(sourceId,keyArg=''){
  const source=document.getElementById(sourceId).textContent;
- return 'const FrameValue=('+createFrameHashCodec.toString()+')().values;const {installDocumentationGeometry}=('+createFrameDocumentationGeometry.toString()+')('+keyArg+');\n'+source;
+ return 'const {installDocumentationGeometry}=('+createFrameDocumentationGeometry.toString()+')('+keyArg+');\n'+source;
 }
 function openDocumentationPopup(host,token,features){
  const url=framePopupDocumentURL('documentation',frameGeometryPopupScript('frame-documentation-editor')),child=host.open(url+'#'+token,'frame-docs-'+token,features);frameTrackPopupURL(host,child,url);return child;
@@ -11026,6 +10871,26 @@ function createFrameDocumentationGeometry(key='frame-docs-window-v1'){
 // Window preferences only. No document text, scene state or display permission.
 const finite=(n,min,max)=>typeof n==='number'&&Number.isFinite(n)&&n>=min&&n<=max;
 const clamp=(n,min,max)=>Math.max(min,Math.min(n,max));
+const boundsKeys=['left','top','width','height','outerWidth','outerHeight','screen'];
+function encodeBounds(g){
+ if(typeof FrameValue!=='undefined')return FrameValue.storage(g);
+ const out=[10,7],wu=n=>{while(n>=128){out.push((n&127)|128);n=(n-(n&127))/128;}out.push(n);},wi=n=>{out.push(n<0?5:4);wu(n<0?-(n+1):n);},ws=s=>{out.push(7);wu(s.length);for(let i=0;i<s.length;i++)out.push(s.charCodeAt(i));};
+ for(let i=0;i<6;i++){ws(boundsKeys[i]);wi(g[boundsKeys[i]]);}
+ ws('screen');
+ if(!g.screen)out.push(0);else{out.push(10,4);for(let i=0;i<4;i++){out.push(8,i);wi(g.screen[boundsKeys[i]]);}}
+ return 'hash:'+btoa(String.fromCharCode(...out));
+}
+function decodeBounds(raw){
+ if(typeof FrameValue!=='undefined')return FrameValue.fromStorage(raw);
+ if(typeof raw!=='string'||!raw.startsWith('hash:'))return null;
+ const b=Uint8Array.from(atob(raw.slice(5)),c=>c.charCodeAt(0)),dv=new DataView(b.buffer),strs=[];
+ let at=0;
+ const ru=()=>{let v=0,f=1;for(let i=0;i<8;i++){const c=b[at++];if(c===undefined)throw 0;v+=(c&127)*f;if(!(c&128))return v;f*=128;}throw 0;};
+ const rs=()=>{const t=b[at++];if(t===7){const n=ru(),s=String.fromCharCode(...b.subarray(at,at+n));at+=n;strs.push(s);return s;}if(t===8)return strs[ru()];throw 0;};
+ const rnum=()=>{const t=b[at++];if(t===4)return ru();if(t===5)return -ru()-1;if(t===6){const v=dv.getFloat64(at,true);at+=8;return v;}if(t===0)return null;throw 0;};
+ const robj=()=>{if(b[at++]!==10)throw 0;const n=ru(),o={};for(let i=0;i<n;i++){const k=rs();o[k]=b[at]===10?robj():rnum();}return o;};
+ const o=robj();return at===b.length?o:null;
+}
 function workArea(screen){
  if(!screen||!finite(screen.availWidth,100,32768)||!finite(screen.availHeight,100,32768))return null;
  return {
@@ -11041,7 +10906,7 @@ function valid(g) {
     finite(g.outerHeight, 100, 32768);
 }
 function restoredBounds(host){
- let saved;try{saved=FrameValue.fromStorage(host.localStorage.getItem(key));}catch{}
+ let saved;try{saved=decodeBounds(host.localStorage.getItem(key));}catch{}
  if(!valid(saved))return null;
  const current=workArea(host.screen);
  // Keep known extended-display coordinates, but restore an unavailable display
@@ -11073,7 +10938,7 @@ function installDocumentationGeometry(host=window){
    const g={left:host.screenX,top:host.screenY,width:host.innerWidth,height:host.innerHeight,outerWidth:host.outerWidth,outerHeight:host.outerHeight,screen:workArea(host.screen)};
    if(!valid(g))return;
    for(const k of ['left','top','width','height','outerWidth','outerHeight'])g[k]=Math.round(g[k]);
-   const value=FrameValue.storage(g);if(value===last)return;
+   const value=encodeBounds(g);if(value===last)return;
    host.localStorage.setItem(key,value);last=value;
   }catch{} // Blocked/quota-limited preferences must not affect draft safety.
  };
@@ -11862,8 +11727,6 @@ function settings(p){
     twigThickness:p['twig thickness'],density:p['leaf density'],thinness:p['leaf slenderness']};
 }
 const isGround=form=>Object.hasOwn(garden,form);
-const isFlower=form=>['daisy','poppy','lavender','iris'].includes(form);
-const stagedFoliage=form=>form==='tall-grass'||isFlower(form);
 const empty=params=>params.growth===0||isGround(params.type)&&params['leaf density']===0;
 const geometryKey=p=>[p.form,p.height,p.trunks,p.spread,p.habit,p.branching,p.kink,p.thickness,p.seed,p.growth,isGround(p.form)?p.density:''].join('/');
 const usesGardenFoliage=form=>form==='palm'||isGround(form)&&form!=='shrub';
@@ -11874,15 +11737,7 @@ function foliageKey(p){
   if(!usesGardenFoliage(p.form))parts.push(p.habit,isGround(p.form)&&p.habit<=16?1:p.density,p.thinness,p.twigThickness);
   return parts.join('/');
 }
-const TAU = 2 * Math.PI, GOLDEN = Math.PI * (3 - Math.sqrt(5));
-const sat = x => Math.max(0,Math.min(1,x));
-const lerp = (a,b,t) => a+(b-a)*t;
-const ease = (a,b,x) => {const v=sat((x-a)/(b-a));return v*v*(3-2*v);};
-function noise(seed,id,channel) {
-  let n=Math.imul(seed+1,0x369dea0f)^Math.imul(id+1,0x1f123bb5)^Math.imul(channel+11,0x05491333);
-  n=Math.imul(n^(n>>>16),0x7feb352d); n=Math.imul(n^(n>>>15),0x846ca68b);
-  return ((n^(n>>>16))>>>0)/4294967296;
-}
+const presetIndex=form=>{const i=fields.type.indexOf(form);if(i<0)throw Error('Unknown plant form: '+form);return i;};
 function makePlant(p,withPreview=false) {
   return globalThis.frameWasm.makePlant(p,withPreview);
 }
@@ -11910,229 +11765,6 @@ function presetButtons(value){
     `<button class="attr-btn${value === id ? ' on' : ''}" data-field="type" data-value="${id}" aria-label="${names[id]}" title="${names[id]}" aria-pressed="${value === id}"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="${icons[id]}" fill="none" stroke="${frameObjectPalette.asset}" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/></svg></button>`).join(
     ''
   )}</div>`).join('');
-}
-
-function broadGenerator(salt) {
-    const clamp = (value, min = 0, max = 1) => Math.max(min, Math.min(max, value));
-    const mix = (a, b, t) => a + (b - a) * t;
-    const smooth = (a, b, value) => {
-      const x = clamp((value - a) / (b - a));
-      return x * x * (3 - 2 * x);
-    };
-    const add = ([x, y], [u, v], scale) => [x + u * scale, y + v * scale];
-    const rotate = ([x, y], angle) => {
-      const c = Math.cos(angle), s = Math.sin(angle);
-      return [x * c - y * s, x * s + y * c];
-    };
-    const delta = ([x, y], [u, v]) => [u - x, v - y];
-    const unit = ([x, y]) => { const length = Math.hypot(x, y); return [x / length, y / length]; };
-    const shapeStride = 16;
-
-    function random(seed, property) {
-      let n = Math.imul((seed ^ salt) + 1, 0x1f123bb5) ^ Math.imul(property + 11, 0x05491333);
-      n = Math.imul(n ^ (n >>> 16), 0x7feb352d);
-      n = Math.imul(n ^ (n >>> 15), 0x846ca68b);
-      return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
-    }
-
-    function branchPath(start, end, segments, angularity, seed) {
-      const direction = delta(start, end);
-      const across = [-direction[1], direction[0]];
-      const path = [{ t: 0, point: start }];
-      for (let i = 1; i < segments; i++) {
-        const t = (i + (random(seed, 29 + i) - 0.5) * 0.52) / segments;
-        const elbow = (random(seed, 48 + i) * 2 - 1) * angularity * 0.105 * Math.sin(Math.PI * t) ** 0.65;
-        const p = add(add(start, direction, t), across, elbow);
-        path.push({ t, point: p.map(axis => clamp(axis, 0.012, 0.988)) });
-      }
-      path.push({ t: 1, point: end });
-      path[0].radius = 1;
-      for (let i = 1; i < path.length; i++) {
-        const a = path[i - 1].point, b = path[i];
-        b.dx = b.point[0] - a[0];
-        b.dy = b.point[1] - a[1];
-        b.length = Math.hypot(b.dx, b.dy);
-        b.axis = b.length ? [b.dx / b.length, b.dy / b.length] : unit(direction);
-        b.radius = taper(b.t);
-      }
-      return path;
-    }
-
-    function samplePath(path, t) {
-      let i = 1;
-      while (path[i].t < t) i++;
-      const a = path[i - 1];
-      const b = path[i];
-      const fraction = (t - a.t) / (b.t - a.t);
-      return { point: [a.point[0] + b.dx * fraction, a.point[1] + b.dy * fraction], axis: b.axis };
-    }
-
-    function fitLength(origin, direction, length, margin) {
-      for (let axis = 0; axis < 2; axis++) {
-        if (direction[axis] > 0.00001) length = Math.min(length, (1 - margin - origin[axis]) / direction[axis]);
-        if (direction[axis] < -0.00001) length = Math.min(length, (margin - origin[axis]) / direction[axis]);
-      }
-      return Math.max(0, length);
-    }
-
-    const taper = t => mix(0.12, 1, (1 - t) ** 0.87);
-    const restAngularity = 0.54;
-
-    function makeShoots(branchiness, angularity, rest) {
-      const main = {
-        path: branchPath([0, 0], [0.891, 0.896], 7, angularity, 19), seed: 19,
-        birth: 0, span: 0.76, radius: 1, order: 0.46, activation: 0,
-        leafCount: 14, leafStart: 0.16, leafScale: 0.85,
-      };
-      const shoots = [main];
-      function sideShoot(parent, t, anchor, tip, seed, secondary, activation) {
-        const length = Math.hypot(tip[0] - anchor[0], tip[1] - anchor[1]);
-        const template = rest?.get(seed);
-        if (rest ? !template || length < 0.0001 : length < 0.035) return null;
-        const segments = template ? template.path.length - 1 : clamp(Math.round(length * 9), 2, 5);
-        const shoot = {
-          path: branchPath(anchor, tip, segments, angularity, seed), seed, length, activation,
-          birth: parent.birth + parent.span * t + 0.035,
-          span: secondary ? mix(0.11, 0.21, clamp(length / 0.25)) : mix(0.15, 0.30, clamp(length / 0.62)),
-          radius: parent.radius * taper(t) * mix(0.38, 0.69, random(seed, 19)),
-          order: parent.order + mix(-0.023, 0.032, random(seed, 20)),
-          leafStart: secondary ? 0.22 : 0.19, leafScale: secondary ? 0.67 : mix(1.05, 0.82, t),
-          leafCount: template?.leafCount ?? (secondary ? 5 : clamp(Math.round(length * 25), 5, 16)),
-        };
-        shoots.push(shoot);
-        return shoot;
-      }
-
-      const priorities = [0.67, 0.08, 0.21, 0.73, 0.12, 0.11, 0.34, 0.16, 0.87, 0.27, 0.47, 0.93, 0.62];
-      for (let i = 0; i < priorities.length; i++) {
-        if (branchiness <= priorities[i]) continue;
-        const seed = i + 3;
-        const t = mix(0.137, 0.907, (i + random(seed, 11) * 0.63) / priorities.length);
-        const side = i % 2 ? 1 : -1;
-        const outward = mix(0.37, 0.922, smooth(0.11, 0.51, t)) + (random(seed, 12) - 0.5) * 0.068;
-        const inward = mix(0.079, 0.79, smooth(0.34, 0.94, t)) + (random(seed, 16) - 0.5) * 0.052;
-        const tip = side > 0 ? [inward, outward] : [outward, inward];
-        const shoot = sideShoot(main, t, samplePath(main.path, t).point, tip, seed, false, priorities[i]);
-        if (!shoot) continue;
-        for (let j = 0; j < 3; j++) {
-          const twigSeed = seed * 97 + j;
-          const activation = Math.max(priorities[i], mix(0.29, 0.96, random(twigSeed, 14)));
-          if (branchiness <= activation) continue;
-          const at = 0.30 + 0.60 * (j + random(twigSeed, 15) * 0.5) / 3;
-          const anchor = samplePath(shoot.path, at);
-          const sign = j % 2 ? side : -side;
-          const direction = rotate(anchor.axis, sign * mix(0.65, 1.39, random(twigSeed, 17)));
-          const reach = fitLength(anchor.point, direction, shoot.length * mix(0.25, 0.45, random(twigSeed, 21)), 0.061);
-          sideShoot(shoot, at, anchor.point, add(anchor.point, direction, reach), twigSeed, true, activation);
-        }
-      }
-      return shoots;
-    }
-
-    function makeLeaf(shoot, t, side, seed, scale, terminal) {
-      const root = samplePath(shoot.path, t);
-      const angle = terminal ? 0.16 : mix(0.53, 1.43, random(seed, 3));
-      const axis = rotate(root.axis, side * angle);
-      const pitch = clamp(mix(-0.35, 0.42, random(seed, 25)) + (random(shoot.seed, 26) - 0.5) * 0.31 + (t - 0.5) * 0.16, -0.68, 0.70);
-      const roll = clamp(side * mix(0.08, 0.73, random(seed, 22)) + (random(shoot.seed, 23) - 0.5) * 0.48
-        + (random(seed, 24) - 0.5) * 0.22, -1.14, 1.14);
-      const cosPitch = Math.cos(pitch), cosRoll = Math.cos(roll);
-      const petiole = mix(0.11, 0.23, random(seed, 5));
-      const projectedScale = mix(cosPitch, 1, petiole);
-      const fullLength = scale * mix(0.064, 0.146, random(seed, 4));
-      const maxLength = fitLength(root.point, axis, fullLength * projectedScale, 0.025) / projectedScale;
-      return {
-        root: root.point, axis, fullLength, maxLength, petiole, projectedScale,
-        rank: random(seed, 0), birth: shoot.birth + shoot.span * t,
-        sprout: 88 + random(seed, 1) * 43, fall: 267 + random(seed, 2) * 60,
-        widthFactor: mix(0.84, 1.15, random(seed, 6)) / Math.sqrt(cosRoll),
-        color: random(seed, 7), order: shoot.order - 0.033 + 0.23 * random(seed, 8), grain: random(seed, 9),
-        pose: [cosPitch, Math.sin(pitch), cosRoll, Math.sin(roll)],
-      };
-    }
-
-    let restShoots, cachedStructure;
-    function branchStructure(branchiness, angularity, withLeaves) {
-      if (!cachedStructure || cachedStructure.branchiness !== branchiness || cachedStructure.angularity !== angularity) {
-        // Only segment and bud counts come from the resting skeleton, so bending cannot reshuffle the foliage.
-        if (!restShoots) restShoots = new Map(makeShoots(1, restAngularity).map(shoot => [shoot.seed, shoot]));
-        const shoots = angularity === restAngularity
-          ? Array.from(restShoots.values()).filter(shoot => shoot.activation === 0 || branchiness > shoot.activation)
-          : makeShoots(branchiness, angularity, restShoots);
-        shoots.sort((a, b) => a.order - b.order);
-        const segments = shoots.reduce((count, shoot) => count + shoot.path.length - 1, 0);
-        cachedStructure = { branchiness, angularity, shoots, segments, parts: null, capacity: segments };
-      }
-      if (withLeaves && !cachedStructure.parts) {
-        const parts = [...cachedStructure.shoots];
-        for (const shoot of cachedStructure.shoots) {
-          const base = shoot.seed * 31;
-          for (let i = 0; i < shoot.leafCount; i++) {
-            const seed = base + i + 2;
-            const t = mix(shoot.leafStart, 0.974, (i + random(seed, 10) * 0.75) / shoot.leafCount);
-            parts.push(makeLeaf(shoot, t, (i + shoot.seed) % 2 ? 1 : -1, seed, shoot.leafScale, false));
-          }
-          parts.push(makeLeaf(shoot, 1, 1, base + 1, shoot.leafScale * 0.89, true));
-        }
-        cachedStructure.capacity += (parts.length - cachedStructure.shoots.length) * 2;
-        cachedStructure.parts = parts.sort((a, b) => a.order - b.order);
-      }
-      return cachedStructure;
-    }
-
-    function buildBranch({ growth, day, branchiness, angularity, thickness, thinness, density }) {
-      if (growth <= 0) return new Float32Array();
-      const withLeaves = density > 0 && day > 88 && day < 327;
-      const structure = branchStructure(branchiness, angularity, withLeaves);
-      const trunkRadius = mix(0.003, 0.024, thickness ** 1.18) * mix(0.52, 1, growth);
-      const widthRatio = mix(0.37, 0.12, thinness);
-      const values = new Float32Array((withLeaves ? structure.capacity : structure.segments) * shapeStride);
-      let offset = 0;
-      function wood(ax, ay, bx, by, r0, r1, shade, phase, tip) {
-        values.set([ax, ay, bx, by, r0, r1, 0, Number(tip), shade, phase, 0, 0, 1, 0, 1, 0], offset);
-        offset += shapeStride;
-      }
-      for (const part of withLeaves ? structure.parts : structure.shoots) {
-        if (part.path) {
-          const length = clamp((growth - part.birth) / part.span);
-          const radius = part.radius * trunkRadius;
-          const shade = random(part.seed, 13);
-          let distance = 0;
-          for (let i = 1; i < part.path.length && part.path[i - 1].t < length; i++) {
-            const a = part.path[i - 1], b = part.path[i];
-            if (!b.length) continue;
-            const to = Math.min(length, b.t);
-            const fraction = (to - a.t) / (b.t - a.t);
-            const finalSegment = length <= b.t;
-            const tipScale = finalSegment && length < 1 ? 0.38 : 1;
-            const tipRadius = to === b.t ? b.radius : taper(to);
-            wood(a.point[0], a.point[1], a.point[0] + b.dx * fraction, a.point[1] + b.dy * fraction,
-                 radius * a.radius, radius * tipRadius * tipScale, shade, distance, finalSegment);
-            distance += b.length * fraction;
-          }
-          continue;
-        }
-        const leaf = part;
-        if (leaf.rank >= density || day <= leaf.sprout || day >= leaf.fall || growth <= leaf.birth) continue;
-        const spring = smooth(leaf.sprout, leaf.sprout + 25, day);
-        const autumn = smooth(leaf.fall - 47, leaf.fall - 7, day);
-        const length = Math.min(leaf.maxLength, leaf.fullLength * spring * smooth(0, 0.16, growth - leaf.birth));
-        if (length < 0.004) continue;
-        const stalkLength = length * leaf.petiole, tipLength = length * leaf.projectedScale;
-        const sx = leaf.root[0] + leaf.axis[0] * stalkLength, sy = leaf.root[1] + leaf.axis[1] * stalkLength;
-        const tx = leaf.root[0] + leaf.axis[0] * tipLength, ty = leaf.root[1] + leaf.axis[1] * tipLength;
-        const stem = Math.max(0.00032, length * 0.011);
-        const width = length * widthRatio * leaf.widthFactor;
-        wood(leaf.root[0], leaf.root[1], sx, sy, stem, stem * 0.51, leaf.color, 0, true);
-        values.set([sx, sy, tx, ty, width, width, 1, thinness, leaf.color, spring, autumn, leaf.grain, ...leaf.pose], offset);
-        offset += shapeStride;
-      }
-      return values.subarray(0, offset);
-    }
-
-
-
-  return buildBranch;
 }
 
 const materialWGSL = /* wgsl */ `
@@ -12300,192 +11932,9 @@ const materialWGSL = /* wgsl */ `
       }
     `;
 
-function needlePatches(variant,day,density,slender,thickness) {
-  const wood=[],needles=[];
-  const rnd=(id,k)=>noise(823+variant*51,id,k);
-  const uv=(t,s)=>[t+0.5*s,t-0.5*s];
-  const bend=t=>0.033*(variant?1:-1)*Math.sin(t*Math.PI);
-  const mix2=(a,b,f)=>[lerp(a[0],b[0],f),lerp(a[1],b[1],f)];
-  const summer=0.5+0.5*Math.cos((day-174)*TAU/365);
-  function shaft(a,b,r0,r1,id) {
-    const gain=0.57+thickness;
-    wood.push(...a,...b,r0*gain,r1*gain,0,1,0.26+rnd(id,3)*0.36,0,0,0,1,0,1,0);
-  }
-  function spray(a,b,count,size,id) {
-    const vx=b[0]-a[0],vy=b[1]-a[1],m=Math.hypot(vx,vy),x=vx/m,y=vy/m;
-    for(let i=0;i<count;i++)for(let j=0;j<2;j++){
-      const key=id*241+i*2+j;if(rnd(key,9)>density)continue;
-      const t=(i+.2+.39*rnd(key,0))/count,root=mix2(a,b,variant?.16+.83*t:t);
-      const angle=variant?(i%2?1:-1)*(.43+.72*rnd(id*241+i,1)+j*.18):(j?1:-1)*(.48+.80*rnd(key,1)),c=Math.cos(angle),s=Math.sin(angle);
-      const dx=x*c-y*s,dy=y*c+x*s,len=size*(variant?1.72:1)*(.63+.54*rnd(key,2))*(1-.39*t);
-      const tip=[root[0]+dx*len,root[1]+dy*len];
-      if(tip.some(v=>v<=0.003||v>=0.997))continue;
-      const pitch=(rnd(key,4)-0.5)*0.9,roll=(rnd(key,5)-0.5)*1.86;
-      const width=len*lerp(variant?.069:.177,variant?.032:.069,slender);
-      needles.push(...root,...tip,width,width,2,0,rnd(key,6),summer,t,rnd(key,7),Math.cos(pitch),Math.sin(pitch),Math.cos(roll),Math.sin(roll));
-    }
-  }
-  for(let i=0;i<7;i++){
-    const a=i/7,b=(i+1)/7,from=uv(a,bend(a)),to=uv(0.982*b,bend(b));
-    const root=i?uv(0.982*a,bend(a)):from;
-    shaft(root,to,lerp(0.008,0.001,a),lerp(0.008,0.001,b),i);
-    if(!variant||i>=4)spray(root,to,10,.045*(1-.40*a),i+10);
-  }
-  const forks=variant?7:10;
-  for(let i=0;i<forks;i++)for(let j=0;j<2;j++){
-    const id=32+i*2+j,t=variant?.14+.115*i+.06*rnd(id,0):.075+.083*i+.025*rnd(id,0),sg=j?1:-1;
-    const root=uv(t,bend(t)),tipT=Math.min(.973,t+.08+(variant?.13:.067)*rnd(id,1));
-    const width=Math.min(2*Math.min(tipT,1-tipT)-0.053,(0.25+0.58*Math.sin(Math.PI*t)**0.64)*(0.83+0.15*rnd(id,2)));
-    const tip=uv(tipT,sg*width),middle=mix2(root,tip,0.53);
-    middle[0]-=0.018;middle[1]-=0.018;
-    shaft(root,middle,0.0048,0.003,id);shaft(middle,tip,0.003,0.0008,id+1);
-    spray(root,middle,12,0.073,id+80);spray(middle,tip,13,0.066,id+160);
-    for(let k=0;k<4;k++){
-      const at=(k+0.85)/5,base=at<0.53?mix2(root,middle,at/0.53):mix2(middle,tip,(at-0.53)/0.47);
-      const u=lerp(t,tipT,at)+0.065+0.045*rnd(id,k+6);
-      const side=lerp(bend(t),sg*width,at)+(k%2?-1:1)*sg*(0.034+0.045*rnd(id,k+12));
-      const end=uv(u,side);if(end.some(v=>v<0.025||v>0.975))continue;
-      shaft(base,end,0.0021,0.00065,id+k);spray(base,end,8,0.047,id*7+k+255);
-    }
-  }
-  return Float32Array.from([...wood,...needles]);
-}
-
-const foliageSize=384,broadPatch=broadGenerator(0),foliageDevices=new WeakMap();
+const foliageSize=384,foliageDevices=new WeakMap();
 async function gardenFoliage(p){
-  const staged=stagedFoliage(p.form),side=foliageSize*(staged?2:1);
-  const canvas=new OffscreenCanvas(side,side),ctx=canvas.getContext('2d');
-  ctx.setTransform(foliageSize,0,0,-foliageSize,0,foliageSize);
-  const rand=(i,k)=>noise(213,i,k),palm=p.form==='palm';
-  const season=.5+.5*Math.cos((p.day-174)*TAU/365);
-  function green(id,value=0){
-    const dry=1-season,shade=rand(id,12);
-    return 'hsl('+lerp(palm?91:98,49,dry*.88+shade*.11)+' '+(25+18*shade)+'% '+(19+14*shade+8*dry+value)+'%)';
-  }
-  function stem(a,b,c,width,color){
-    ctx.beginPath();ctx.moveTo(...a);ctx.quadraticCurveTo(...b,...c);
-    ctx.strokeStyle=color;ctx.lineCap='round';ctx.lineWidth=width;ctx.stroke();
-  }
-  function blade(a,b,width,curve,base,tip){
-    const dx=b[0]-a[0],dy=b[1]-a[1],d=Math.hypot(dx,dy),u=-dy/d,v=dx/d;
-    const [x,y]=a,[ex,ey]=b;
-    const pigment=ctx.createLinearGradient(x,y,ex,ey);
-    pigment.addColorStop(0,base);pigment.addColorStop(1,tip);
-    ctx.beginPath();ctx.moveTo(x,y);
-    ctx.bezierCurveTo(x+.26*dx+u*(width+curve),y+.26*dy+v*(width+curve),
-      x+.76*dx+u*(width*.62+curve),y+.76*dy+v*(width*.62+curve),ex,ey);
-    ctx.bezierCurveTo(x+.64*dx+u*(curve-width*.56),y+.64*dy+v*(curve-width*.56),
-      x+.21*dx+u*(curve-width),y+.21*dy+v*(curve-width),x,y);
-    ctx.fillStyle=pigment;ctx.fill();
-  }
-  function disk(x,y,rx,ry,color){
-    ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,TAU);ctx.fillStyle=color;ctx.fill();
-  }
-  function bloom(x,y,id){
-    const tilt=.39+rand(id,15)*.56,phase=rand(id,9)*TAU;
-    if(p.form==='lavender'){
-      stem([x,y-.041],[x-.004,y+.041],[x+.009,y+.119],.004,green(id));
-      for(let row=0;row<8;row++)for(const flip of [-1,1]){
-        const t=row/8,reach=.045*(1-.67*t),a=[x+.008*t,y+.105*t];
-        blade(a,[a[0]+reach*flip,a[1]+.013],.013*(1-.48*t),flip*.004,'#4f4955',row%2?'#95869c':'#82768d');
-      }
-      return;
-    }
-    if(p.form==='iris'){
-      for(let petal=0;petal<3;petal++){
-        const a=petal*TAU/3+phase,side=Math.cos(a),lift=Math.sin(a);
-        blade([x,y],[x+.067*side,y+.049+.039*lift],.037,.012*side,'#b6a8c1','#69557e');
-        blade([x,y],[x+.103*side,y-.036+.034*lift],.031,-.009*side,'#9685a6','#594e70');
-        stem([x,y-.004],[x+.020*side,y-.007],[x+.040*side,y-.014+.014*lift],.006,'#b09b6e');
-      }
-      return;
-    }
-    const daisy=p.form==='daisy',count=daisy?13:4,r=(daisy?.071:.093)*(.82+.27*rand(id,14));
-    for(let k=0;k<count;k++){
-      const a=phase+k*TAU/count,side=Math.cos(a),lift=Math.sin(a);
-      blade([x,y],[x+r*side,y+r*tilt*lift+(daisy?0:.020)],daisy?.017:r*.60,r*side*.09,daisy?'#c7c4b1':'#743833',
-        daisy?(k%2?'#deddd1':'#d4d1c4'):(k%2?'#aa5f52':'#b76a59'));
-    }
-    disk(x,y,r*(daisy?.27:.23),r*.22*tilt,daisy?'#ac762c':'#352e32');
-    for(let k=0;k<10;k++){
-      const a=k*GOLDEN,d=r*.17*Math.sqrt(k/10);
-      disk(x+Math.cos(a)*d,y+Math.sin(a)*d*tilt,.0026,.0022,daisy?'#c49b55':'#766b54');
-    }
-  }
-  if(palm||p.form==='fern'){
-    const axis=t=>{const v=lerp(palm?.021:0,.964,t),s=Math.sin(Math.PI*t);return [v+.022*s,v-.026*s];};
-    const count=palm?24:16;
-    stem(axis(0),[.52,.45],axis(1),palm?.017:.012,palm?'#68713d':'#687848');
-    for(let i=0;i<count;i++)for(const sign of [-1,1]){
-      const id=i*2+(sign+1)/2;
-      if(palm&&rand(id,8)>=p.density/100)continue;
-      const f=(i+.28+(sign+1)*.14+.18*rand(id,0))/count,t=lerp(palm?.21:.115,.97,f),root=axis(t);
-      const reach=(palm?.34:.38)*(palm?Math.sin(Math.PI*f**.81)**.83:(.39+.70*Math.sin(Math.PI*f**.70)**.8)*(1-.65*f))*(.90+.12*rand(id,3));
-      const advance=(palm?.09:.115)*(1-.55*f),tip=[root[0]+advance+reach*sign,root[1]+advance-reach*sign];
-      if(palm){
-        blade(root,tip,.014*(.85+.25*rand(id,5)),.019*sign,green(id),green(id,11));
-        stem(root,[(root[0]+tip[0])*.5+.007,(root[1]+tip[1])*.5+.007],tip,.0016,green(id,16));
-      }else{
-        // Paired pinnae leave the rachis obliquely. Each carries two ranks of
-        // pointed pinnules with a broad base, shortening toward its own tip.
-        const pinna=t=>[lerp(root[0],tip[0],t)+.013*Math.sin(Math.PI*t),lerp(root[1],tip[1],t)+.013*Math.sin(Math.PI*t)];
-        const dx=tip[0]-root[0],dy=tip[1]-root[1],d=Math.hypot(dx,dy),across=[-dy/d,dx/d];
-        blade(root,tip,.010+.014*(1-f),.009*sign,green(id,-4),green(id,4));
-        const pairs=Math.round(6+reach*16);
-        for(let k=0;k<pairs;k++)for(const flank of [-1,1]){
-          const at=(k+.20+.18*(flank+1))/pairs,a=pinna(at);
-          const w=(.021+.032*(1-f))*(1-at)**.64*(.76+.24*Math.sin(Math.PI*at));
-          const end=pinna(Math.min(1,at+.15));
-          blade(a,[end[0]+flank*across[0]*w,end[1]+flank*across[1]*w],(.010+.008*(1-f))*(1-.54*at),flank*.003,
-            green(id,-5),green(id,3+k%3));
-        }
-      }
-    }
-  }else{
-    const grass=p.form==='grass'||p.form==='tall-grass',tall=p.form==='tall-grass';
-    const count=grass?(tall?17:36):7;
-    for(let stage=0;stage<(staged?4:1);stage++){
-      ctx.save();ctx.setTransform(foliageSize,0,0,-foliageSize,(stage&1)*foliageSize,((stage>>1)+1)*foliageSize);
-      ctx.beginPath();ctx.rect(0,0,1,1);ctx.clip();
-      for(let i=0;i<count;i++){
-        const root=[.06+.88*(i+rand(i,1))/count,0];
-        const reach=(rand(i,0)-.5)*(grass?.45:.19);
-        const top=[Math.max(.025,Math.min(.975,root[0]+reach)),(grass&&!tall?.36:.52)+(grass&&!tall?.58:.35)*rand(i,2)];
-        const mid=[lerp(root[0],top[0],.24),lerp(root[1],top[1],.60)];
-        if(grass){
-          const width=(tall?.020:.019)*(.49+rand(i,4));
-          blade(root,top,width,reach*.31,green(i,-6),green(i,tall?8:13));
-          stem(root,mid,top,.0015,green(i,9));
-          if(tall&&stage>=2&&i%3===0)for(let k=0;k<(stage===2?4:8);k++){
-            const at=.73+k*.030,base=[lerp(mid[0],top[0],at),lerp(mid[1],top[1],at)];
-            blade(base,[base[0]+(k%2?-1:1)*(.032-.002*k),base[1]+.035+rand(i*8+k,5)*.016],.008,.005,'#82704e','#b4a27c');
-          }
-          continue;
-        }
-        const rise=top[1]-root[1],sword=p.form==='iris';
-        const stalk=stage===0?.16:stage===1?.56:stage===2?.85:1;
-        top[1]=root[1]+stalk*rise;
-        if(stage)stem(root,[mid[0],root[1]+stalk*(mid[1]-root[1])],top,.005,green(i,-2));
-        const leaves=sword?5:p.form==='lavender'?7:4;
-        for(let k=0;k<leaves;k++){
-          const flip=k%2?-1:1,f=(k+.35)/leaves;
-          const t=stage?(sword?.13:.08+.52*f):0;
-          const a=[lerp(root[0],top[0],t),root[1]+stalk*rise*t];
-          const b=[Math.max(.014,Math.min(.986,a[0]+flip*(.052+.06*rand(i*8+k,10)))),a[1]+rise*(sword?.58:.14+.12*rand(i*8+k,11))];
-          blade(a,b,p.form==='poppy'?.023:.012,flip*.021,green(i,-4),green(i,8));
-        }
-        if(season>.30&&stage){
-          if(stage===1)blade([top[0],top[1]-.016],[top[0]+.011,top[1]+.034],.016,.004,green(i,-4),green(i,5));
-          else{
-            ctx.save();ctx.translate(...top);const scale=stage===2?.52+.18*rand(i,11):1;
-            ctx.scale(scale,scale);bloom(0,0,i);ctx.restore();
-          }
-        }
-      }
-      ctx.restore();
-    }
-  }
-  return new Uint8Array(await (await canvas.convertToBlob({type:'image/png'})).arrayBuffer());
+  return globalThis.frameWasm.plantGardenPng(presetIndex(p.form),p.day,p.density);
 }
 async function encodePixels(bytes,width,height){
   const canvas=new OffscreenCanvas(width,height);
@@ -12523,14 +11972,7 @@ async function foliagePipelines(device){
 async function renderFoliage(device,p,pipelines){
   const {patch,finish,format}=await pipelines,resources=[],keep=r=>(resources.push(r),r);
   try{
-    const density=p.density/100,thinness=p.thinness/100,thickness=p.twigThickness/100;
-    const conifer=ease(16,89,p.habit);
-    const deciduous=conifer<1?broadPatch({growth:1,day:p.day,branchiness:p.form==='shrub'?.92:.81,angularity:.58,
-      thickness,thinness,density:(p.form==='shrub'?.90:density)*(1-conifer)}):null;
-    const needles=conifer>0?needlePatches(p.form==='pine'?1:0,p.day,density*conifer,thinness,thickness):null;
-    const data=new Float32Array((needles?.length||0)+(deciduous?.length||0));
-    if(needles)data.set(needles);
-    if(deciduous)data.set(deciduous,needles?.length||0);
+    const data=globalThis.frameWasm.plantFoliageShapes(presetIndex(p.form),p.day,p.habit,p.density,p.thinness,p.twigThickness);
     const buffer=(size,usage)=>keep(device.createBuffer({size,usage}));
     const instances=buffer(Math.max(64,data.byteLength),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
     if(data.length)device.queue.writeBuffer(instances,0,data);
@@ -13278,11 +12720,11 @@ const FrameAuthorData=(()=>{
      document: { id: documentToken, epoch, revision: generation, ready: documentReady }, nowMs: 0
    }, FrameValue);
    const present = [], absent = [], ambiguous = [], envelopes = [], allocs = [];
-   const rootEnv = root();
-   let targetEnv = null;
+   let rootEnv = null, hasRootEnv = false, targetEnv = null;
+   const loadRoot = () => { if (!hasRootEnv) { rootEnv = root(); hasRootEnv = true; } return rootEnv; };
    if (value === 'scene') {
-     targetEnv = rootEnv;
-     pushAuthorEnv(envelopes, 'scene', rootEnv);
+     targetEnv = loadRoot();
+     pushAuthorEnv(envelopes, 'scene', targetEnv);
      const ids = allocations.get('scene');
      if (ids?.size) allocs.push(['scene', [...ids]]);
    } else if (owner(value)) {
@@ -13307,7 +12749,7 @@ const FrameAuthorData=(()=>{
          if (ref.owner === 'scene') needsScene = true;
          else requested.add(ref.owner);
        }
-     if (needsScene && value !== 'scene') pushAuthorEnv(envelopes, 'scene', rootEnv);
+     if (needsScene && value !== 'scene') pushAuthorEnv(envelopes, 'scene', loadRoot());
      byHash = requested.size ? frameOwnersFor(requested) : new Map();
      for (const hash of requested) {
        const m = byHash.get(hash) || [];
@@ -13320,7 +12762,7 @@ const FrameAuthorData=(()=>{
      }
    }
    globalThis.frameWasm.editorSessionHost(h, 3, { present, absent, ambiguous, envelopes, allocations: allocs }, FrameValue);
-   return { h, byHash };
+   return { h, byHash, targetEnv };
  }
  function dispatchAuthor(h, cmd, args) {
    const res = globalThis.frameWasm.editorSessionDispatch(h, cmd, args, FrameValue);
@@ -13335,8 +12777,8 @@ const FrameAuthorData=(()=>{
  function replace(value, expected, records) {
    keys(expected, ['epoch', 'revision']);
    const cleanRecords = json(records);
-   const beforeRev = value === 'scene' ? (root()?.revision ?? 0) : (nodes.find(n => n.nativeHash === value)?.authorData?.revision ?? 0);
-   const { h } = syncAuthorScope(value, false);
+   const { h, targetEnv } = syncAuthorScope(value, false);
+   const beforeRev = targetEnv?.revision ?? 0;
    syncedAuthorEnvs.delete(value);
    const res = dispatchAuthor(h, 'authorData.replace', { owner: value, expected, records: cleanRecords });
    if (res.data.revision === beforeRev) return res;
@@ -38894,6 +38336,21 @@ const {FrameWasmCore,measureClearance}=(()=>{
           const flags=new DataView(mem.buffer).getUint32(fp,true);
           return {bytes,storedBytes:bytes.byteLength,flags};
         }finally{ex.frame_wasm_free(p);if(fp)ex.frame_wasm_free(fp);}
+      },
+      fvEncode(flags,stream){
+        const n=stream.byteLength,p=n?alloc(stream):0;
+        try{return takeBytes(ex.frame_wasm_fv_encode_v1(flags>>>0,p,n));}
+        finally{if(p)ex.frame_wasm_free(p);}
+      },
+      fvDecode(wire){
+        const n=wire.byteLength,p=n?alloc(wire):0;
+        try{return takeBytes(ex.frame_wasm_fv_decode_v1(p,n));}
+        finally{if(p)ex.frame_wasm_free(p);}
+      },
+      fvStrings(wire){
+        const n=wire.byteLength,p=n?alloc(wire):0;
+        try{return takeBytes(ex.frame_wasm_fv_strings_v1(p,n));}
+        finally{if(p)ex.frame_wasm_free(p);}
       }
     };
   }
@@ -38930,8 +38387,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
         if(definitions.bolt?.[2])definitions.bolt[2].type=Object.values(hwCat.boltLabels);
         if(definitions.car?.[2])definitions.car[2]['color preset']=Object.keys(hwCat.carPaintPresets);
       }
-      const nmPresets=api.normalMapPresets();
-      if(typeof FrameNormalMaps==='object'&&FrameNormalMaps?.setPresets)FrameNormalMaps.setPresets(nmPresets);
       globalThis.frameHydrateMaterialNumericOptions?.();
       if(typeof definitions==='object'&&definitions){
         const fieldOpts=api.nativeFieldOptions();
@@ -45409,6 +44864,43 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const r=Reader(callBytes((p,n)=>ex.frame_wasm_gesture_policy_v1(p,n),w.finish()));
       r.expectTag('GSPO');
       return r.u8();
+    },
+    fvEncode(flags,stream){
+      requireReady();
+      return callBytes((p,n)=>ex.frame_wasm_fv_encode_v1(flags>>>0,p,n),stream);
+    },
+    fvDecode(wire){
+      requireReady();
+      return callBytes((p,n)=>ex.frame_wasm_fv_decode_v1(p,n),wire);
+    },
+    fvStrings(wire){
+      requireReady();
+      return callBytes((p,n)=>ex.frame_wasm_fv_strings_v1(p,n),wire);
+    },
+    plantFoliageShapes(presetIdx,dayOfYear,coniferShape,density,leafSlenderness,twigThickness){
+      requireReady();
+      const raw=takeBytes(ex.frame_wasm_plant_foliage_shapes_v1(
+        presetIdx>>>0,+dayOfYear,+coniferShape,+density,+leafSlenderness,+twigThickness));
+      return new Float32Array(raw.buffer,raw.byteOffset,raw.byteLength>>>2);
+    },
+    plantGardenPng(presetIdx,dayOfYear,density){
+      requireReady();
+      return takeBytes(ex.frame_wasm_plant_garden_png_v1(presetIdx>>>0,+dayOfYear,+density));
+    },
+    parseMTL(text){
+      requireReady();
+      const bytes=new TextEncoder().encode(String(text||''));
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_parse_mtl_v1(p,n),bytes));
+      r.expectTag('MTL1');
+      const cnt=r.u32(),out=[];
+      for(let i=0;i<cnt;i++){
+        out.push({name:r.str(),h:r.f64(),s:r.f64(),l:r.f64(),rough:r.f64(),metal:r.f64(),emm:r.f64(),opac:r.f64(),ior:r.f64(),alphaMode:r.u8()});
+      }
+      return out;
+    },
+    writeIndexedMesh(op,vtk,payload){
+      requireReady();
+      return callBytes((p,n)=>ex.frame_wasm_write_indexed_mesh_v1(op>>>0,vtk?1:0,p,n),payload);
     }
   });
   globalThis.frameWasm=api;
@@ -73184,57 +72676,49 @@ state.pending = false; }
         meshes = nativeSurfaceOccurrences().filter(m => m.frameVisible !== false && m.triangleCount),
         vertices = meshes.reduce((n, m) => n + m.vertexCount, 0),
         triangles = meshes.reduce((n, m) => n + m.triangleCount, 0);
-      if (!triangles || vertices > (vtk ? 0x7fffffff : 0xffffffff) || vtk && triangles * 4 > 0x7fffffff)
-        throw Error('Export geometry exceeds index limits');
+      const hdrReq = new Uint8Array(16), hdrDv = new DataView(hdrReq.buffer);
+      hdrDv.setBigUint64(0, BigInt(vertices), true);
+      hdrDv.setBigUint64(8, BigInt(triangles), true);
+      const headerBytes = FrameWasmCore.writeIndexedMesh(0, vtk, hdrReq);
       const parts = [], write = async b => {
         if (writable) await writable.write(b);
         else parts.push(b);
       };
-      await write(new TextEncoder().encode(vtk ?
-            '# vtk DataFile Version 3.0\nFrame millimeters Y-up\nBINARY\nDATASET POLYDATA\nPOINTS ' +
-            vertices + ' float\n' : 'ply\nformat binary_little_endian 1.0\ncomment Frame millimeters Y-up\nelement vertex ' +
-            vertices + '\nproperty float x\nproperty float y\nproperty float z\nelement face ' +
-            triangles + '\nproperty list uchar uint vertex_indices\nend_header\n'));
-      // PLY stores all positions before all faces. Read each canonical resource in bounded staging blocks.
+      await write(headerBytes);
+      // PLY/VTK store all positions before all faces. Read each canonical resource in bounded staging blocks.
       for (const mesh of meshes) {
         if (scene !== space) throw Error('Scene changed during PLY Save');
         const p = new Float32Array((await nativeReadGPU(renderer, mesh.positions, mesh.vertexCount * 3)).buffer),
           world = meshWorldMatrix(mesh),
           identity = world.every((v, k) => v === (k % 5 === 0 ? 1 : 0));
         for (let first = 0; first < mesh.vertexCount; first += 4096) {
-          const n = Math.min(4096, mesh.vertexCount - first), out = new Uint8Array(n * 12), view =
-            new DataView(out.buffer);
-          for (let i = 0; i < n; i++) {
-            const point = p.subarray((first + i) * 3, (first + i) * 3 + 3), q =
-              identity ? point : FM.point(world, Array.from(point));
-            for (let k = 0; k < 3; k++) {
-              if (!Number.isFinite(q[k]) || Math.abs(q[k]) > 3.402823466e38)
-                throw Error('PLY coordinate exceeds Float32 range');
-              view.setFloat32(i * 12 + k * 4, q[k], !vtk);
-            }
-          }
-          await write(out);
+          const n = Math.min(4096, mesh.vertexCount - first), head = identity ? 5 : 133;
+          const req = new Uint8Array(head + n * 12), dv = new DataView(req.buffer);
+          req[0] = identity ? 0 : 1;
+          if (!identity) for (let k = 0; k < 16; k++) dv.setFloat64(1 + k * 8, world[k], true);
+          dv.setUint32(head - 4, n, true);
+          req.set(new Uint8Array(p.buffer, p.byteOffset + first * 12, n * 12), head);
+          await write(FrameWasmCore.writeIndexedMesh(2, vtk, req));
         }
       }
-      if(vtk)await write(new TextEncoder().encode('\nPOLYGONS '+triangles+' '+triangles*4+'\n'));
+      if (vtk) {
+        const polyReq = new Uint8Array(4);
+        new DataView(polyReq.buffer).setUint32(0, triangles, true);
+        await write(FrameWasmCore.writeIndexedMesh(1, true, polyReq));
+      }
       let base = 0;
       for (const mesh of meshes) {
         if (scene !== space) throw Error('Scene changed during mesh Save');
         const ix = new Uint32Array((await nativeReadGPU(renderer, mesh.indices, mesh.count)).buffer),
           world = meshWorldMatrix(mesh), flip = FM.determinant(world) < 0;
         for (let first = 0; first < mesh.triangleCount; first += 4096) {
-          const n = Math.min(4096, mesh.triangleCount - first), stride = vtk ? 16 : 13,
-            out = new Uint8Array(n * stride), view = new DataView(out.buffer);
-          for (let i = 0; i < n; i++) {
-            if (vtk) view.setUint32(i * stride, 3, false);
-            else view.setUint8(i * stride, 3);
-            for (let k = 0; k < 3; k++)
-              view.setUint32(i * stride + (vtk ? 4 : 1) + k * 4,
-              base + ix[(first + i) * 3 + (flip && k ? 3 - k : k)],
-              !vtk
-            );
-          }
-          await write(out);
+          const n = Math.min(4096, mesh.triangleCount - first);
+          const req = new Uint8Array(9 + n * 12), dv = new DataView(req.buffer);
+          dv.setUint32(0, base, true);
+          req[4] = flip ? 1 : 0;
+          dv.setUint32(5, n, true);
+          req.set(new Uint8Array(ix.buffer, ix.byteOffset + first * 12, n * 12), 9);
+          await write(FrameWasmCore.writeIndexedMesh(3, vtk, req));
         }
         base += mesh.vertexCount;
       }
@@ -73246,42 +72730,16 @@ state.pending = false; }
 
     // BEGIN native-obj
     function parseMTLSource(text){
-      const out=new Map();let cur=null;
-      const finish = () => {
-        if (!cur) return;
-        const { h, s, l } = rgbToHSL(cur.kd.map(clamp01));
-        out.set(cur.name,
-          {
-            ...frameMaterialDefaults,
-            name: cur.name,
-            h,
-            s,
-            l,
-            rough: cur.rough * 100,
-            metal: cur.metal * 100,
-            emm: cur.emm * 100,
-            opac: cur.opac * 100,
-            bump: 0,
-            ior: cur.ior,
-            alphaMode: cur.opac > 0 ? 3 : 1
-          }
-        );
-      };
-      for(const raw of text.split(/\r?\n/)){
-        const line=raw.split('#')[0].trim();if(!line)continue;
-        const parts=line.split(/\s+/),kind=parts.shift();
-        if(kind==='newmtl'){finish();const name=line.slice(6).trim();cur=name?{name,kd:[.5,.5,.5],rough:.5,metal:0,emm:0,opac:0,ior:1.5}:null;}
-        else if(!cur)continue;
-        else if(kind==='Kd'&&parts.length>=3)cur.kd=parts.slice(0,3).map(Number);
-        else if(kind==='Ke'&&parts.length>=3)cur.emm=Math.max(0,Math.min(1,Math.max(...parts.slice(0,3).map(v=>Math.max(0,Number(v)||0)))));
-        else if(kind==='d'&&parts.length>=1)cur.opac=clamp01(1-Number(parts[0]));
-        else if(kind==='Tr'&&parts.length>=1)cur.opac=clamp01(Number(parts[0]));
-        else if(kind==='Pr'&&parts.length>=1)cur.rough=clamp01(Number(parts[0]));
-        else if(kind==='Pm'&&parts.length>=1)cur.metal=clamp01(Number(parts[0]));
-        else if(kind==='Ns'&&parts.length>=1){const ns=Math.max(0,Number(parts[0])||0);cur.rough=clamp01(Math.sqrt(2/(ns+2)));}
-        else if(kind==='Ni'&&parts.length>=1){const ni=Number(parts[0]);if(Number.isFinite(ni))cur.ior=Math.max(1,Math.min(4,ni));}
+      const out=new Map();
+      for(const m of FrameWasmCore.parseMTL(text)){
+        out.set(m.name,{
+          ...frameMaterialDefaults,
+          name:m.name,h:m.h,s:m.s,l:m.l,
+          rough:m.rough,metal:m.metal,emm:m.emm,opac:m.opac,
+          bump:0,ior:m.ior,alphaMode:m.alphaMode
+        });
       }
-      finish();return out;
+      return out;
     }
     async function decodeOBJ(file,{files=[],baseURL=null,readResource=null}={}){
       const raw=await parseInWorker('obj',await file.arrayBuffer()),mtlMap=new Map(),materials=[];

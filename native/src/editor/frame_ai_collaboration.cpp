@@ -1551,10 +1551,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const ValueArgument expectedInput{args, "expected"};
             const ValueArgument recordsInput{args, "records"};
             if (owStr && expectedInput && recordsInput) {
-                EntityId eid{};
-                Guid128 guid{};
-                bool isScene = false;
-                if (auto chk = resolveAuthorOwnerStrict(*owStr, eid, guid, isScene); !chk.ok) return chk;
                 const auto& expJ = expectedInput.value();
                 auto* records = recordsInput.request();
                 if (expJ.kind != FrameValue::Kind::Object ||
@@ -1570,6 +1566,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 if (!records || records->kind != FrameValue::Kind::Array) {
                     return {false, "records must be an array", {}, "INVALID_ARGUMENT"};
                 }
+                if (ep->strVal != state->collabDocEpoch) {
+                    return {false, "Author data epoch changed", {}, "CONFLICT"};
+                }
+                EntityId eid{};
+                Guid128 guid{};
+                bool isScene = false;
+                if (auto chk = resolveAuthorOwnerStrict(*owStr, eid, guid, isScene); !chk.ok) return chk;
                 const AuthorEnvelope* curPtr = scene.authorData().find(guid);
                 const AuthorEnvelope& beforeEnv = curPtr ? *curPtr : emptyEnvelope;
                 const hash::FrameValue prevFv = author::authorEnvelopeValue(beforeEnv);

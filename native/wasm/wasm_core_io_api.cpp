@@ -33,8 +33,11 @@
 #include "editor/history_edit.hpp"
 #include "geometry/clearance_kernel.hpp"
 #include "geometry/mesh_incidence.hpp"
+#include "geometry/procedural_plants.hpp"
+#include "io/extra_io.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
+#include "io/mesh_io.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -5603,4 +5606,201 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_plan_v1(const uint8_t* ptr, uint
     w.u32v(static_cast<uint32_t>(plan.excludedPairs.size()));
     for (const auto& s : plan.excludedPairs) w.str(s);
     return storeBytesResult(std::move(w.data));
+}
+
+// =============================================================================
+// Stage U14a: Portable C++23 FrameValue codec ABI (shared across Desktop & WASM)
+// =============================================================================
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_fv_encode_v1(uint32_t flags, uint32_t ptr, uint32_t len) {
+    setLastError({});
+    if ((flags & ~1u) != 0u) {
+        setLastError("frame_wasm_fv_encode_v1: unsupported flags");
+        return 0u;
+    }
+    const auto* raw = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptr));
+    if (len == 0u || !raw || !readableRange(raw, len, 1u)) {
+        setLastError("frame_wasm_fv_encode_v1: unreadable stream");
+        return 0u;
+    }
+    frame::hash::FrameValue val;
+    std::string err;
+    const auto encFlags = static_cast<frame::hash::ValueEncodeFlags>(flags);
+    if (!frame::hash::buildFrameValueFromStream(std::span<const uint8_t>(raw, len), encFlags, val, &err)) {
+        setLastError(err.empty() ? "Invalid HASH value" : err);
+        return 0u;
+    }
+    std::vector<uint8_t> out;
+    if (!frame::hash::encodeFrameValueWithFlags(val, encFlags, out, &err)) {
+        setLastError(err.empty() ? "Failed to encode HASH value" : err);
+        return 0u;
+    }
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_fv_decode_v1(uint32_t ptr, uint32_t len) {
+    setLastError({});
+    const auto* raw = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptr));
+    if (len == 0u || !raw || !readableRange(raw, len, 1u)) {
+        setLastError("Truncated HASH value");
+        return 0u;
+    }
+    frame::hash::FrameValue val;
+    std::string err;
+    if (!frame::hash::decodeFrameValue(std::span<const uint8_t>(raw, len), val, &err)) {
+        setLastError(err.empty() ? "Invalid HASH value" : err);
+        return 0u;
+    }
+    std::vector<uint8_t> tape;
+    if (!frame::hash::flattenFrameValueToTape(val, tape)) {
+        setLastError("Failed to flatten FrameValue tape");
+        return 0u;
+    }
+    return storeBytesResult(std::move(tape));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_fv_strings_v1(uint32_t ptr, uint32_t len) {
+    setLastError({});
+    const auto* raw = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptr));
+    if (len == 0u || !raw || !readableRange(raw, len, 1u)) {
+        setLastError("Truncated HASH value");
+        return 0u;
+    }
+    std::vector<std::string> strings;
+    std::string err;
+    if (!frame::hash::extractFrameValueStrings(std::span<const uint8_t>(raw, len), strings, &err)) {
+        setLastError(err.empty() ? "Invalid HASH value" : err);
+        return 0u;
+    }
+    std::vector<uint8_t> out;
+    frame::hash::encodeFrameValueStringList(strings, out);
+    return storeBytesResult(std::move(out));
+}
+
+// =============================================================================
+// Stage U14a: Shared Plant Foliage, MTL Parser, and Binary PLY/VTK Writers
+// =============================================================================
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plant_foliage_shapes_v1(
+    uint32_t presetIdx, double dayOfYear, double coniferShape,
+    double density, double leafSlenderness, double twigThickness) {
+    setLastError({});
+    if (presetIdx >= static_cast<uint32_t>(frame::plants::PlantPreset::Count)) {
+        setLastError("frame_wasm_plant_foliage_shapes_v1: invalid preset");
+        return 0u;
+    }
+    frame::plants::PlantParams p{};
+    p.preset          = static_cast<frame::plants::PlantPreset>(presetIdx);
+    p.dayOfYear       = dayOfYear;
+    p.coniferShape    = coniferShape;
+    p.density         = density;
+    p.leafSlenderness = leafSlenderness;
+    p.twigThickness   = twigThickness;
+    const std::vector<float> shapes = frame::plants::generateCanopyFoliageShapes(p);
+    std::vector<uint8_t> out(shapes.size() * sizeof(float));
+    if (!shapes.empty()) std::memcpy(out.data(), shapes.data(), out.size());
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plant_garden_png_v1(
+    uint32_t presetIdx, double dayOfYear, double density) {
+    setLastError({});
+    if (presetIdx >= static_cast<uint32_t>(frame::plants::PlantPreset::Count)) {
+        setLastError("frame_wasm_plant_garden_png_v1: invalid preset");
+        return 0u;
+    }
+    frame::plants::PlantParams p{};
+    p.preset    = static_cast<frame::plants::PlantPreset>(presetIdx);
+    p.dayOfYear = dayOfYear;
+    p.density   = density;
+    std::vector<uint8_t> png = frame::plants::generateGardenFoliagePng(p);
+    return storeBytesResult(std::move(png));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_parse_mtl_v1(uint32_t ptr, uint32_t len) {
+    setLastError({});
+    const auto* raw = reinterpret_cast<const char*>(static_cast<uintptr_t>(ptr));
+    if (len > 0u && (!raw || !readableRange(raw, len, 1u))) {
+        setLastError("frame_wasm_parse_mtl_v1: unreadable input");
+        return 0u;
+    }
+    std::vector<frame::io::ParsedMtlMaterial> mats;
+    frame::io::parseMtlText(len ? std::string_view(raw, len) : std::string_view{}, mats);
+    U4oBinWriter w;
+    w.tag("MTL1");
+    w.u32v(static_cast<uint32_t>(mats.size()));
+    for (const auto& m : mats) {
+        w.str(m.name);
+        w.f64v(m.h); w.f64v(m.s); w.f64v(m.l);
+        w.f64v(m.rough); w.f64v(m.metal); w.f64v(m.emm);
+        w.f64v(m.opac); w.f64v(m.ior);
+        w.u8v(m.alphaMode);
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_write_indexed_mesh_v1(
+    uint32_t op, uint32_t flags, uint32_t ptr, uint32_t len) {
+    setLastError({});
+    const bool vtk = (flags & 1u) != 0u;
+    const auto* raw = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptr));
+    if (len > 0u && (!raw || !readableRange(raw, len, 1u))) {
+        setLastError("frame_wasm_write_indexed_mesh_v1: unreadable payload");
+        return 0u;
+    }
+    U4oBinReader r{raw, len, 0u};
+    std::vector<uint8_t> out;
+    std::string err;
+    if (op == 0u) { // Header: u64 vertices + u64 triangles
+        uint64_t verts = 0, tris = 0;
+        if (r.len - r.pos < 16u) { setLastError("Indexed mesh header: truncated"); return 0u; }
+        std::memcpy(&verts, raw, 8u);
+        std::memcpy(&tris, raw + 8u, 8u);
+        if (!frame::io::writeIndexedMeshHeader(vtk, verts, tris, out, &err)) {
+            setLastError(err.empty() ? "Export geometry exceeds index limits" : err);
+            return 0u;
+        }
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 1u) { // VTK POLYGONS header: u32 triangles
+        uint32_t tris = 0u;
+        if (!r.u32v(tris) || r.pos != r.len) { setLastError("VTK polygons header: malformed"); return 0u; }
+        frame::io::writeIndexedMeshVtkPolygonsHeader(tris, out);
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 2u) { // Vertices: u8 hasWorld + [16*f64 world] + u32 count + count*3*f32 xyz
+        uint8_t hasWorld = 0u;
+        uint32_t count = 0u;
+        if (!r.u8v(hasWorld) || hasWorld > 1u) { setLastError("Indexed mesh verts: malformed"); return 0u; }
+        double world[16]{};
+        if (hasWorld) {
+            for (int k = 0; k < 16; ++k) if (!r.f64v(world[k])) { setLastError("Indexed mesh verts: world truncated"); return 0u; }
+        }
+        if (!r.u32v(count) || (r.len - r.pos) != static_cast<size_t>(count) * 12u) {
+            setLastError("Indexed mesh verts: size mismatch");
+            return 0u;
+        }
+        std::vector<float> xyz(static_cast<size_t>(count) * 3u);
+        if (!xyz.empty()) std::memcpy(xyz.data(), raw + r.pos, xyz.size() * 4u);
+        if (!frame::io::writeIndexedMeshVertices(vtk, xyz, hasWorld ? world : nullptr, out, &err)) {
+            setLastError(err.empty() ? "PLY coordinate exceeds Float32 range" : err);
+            return 0u;
+        }
+        return storeBytesResult(std::move(out));
+    }
+    if (op == 3u) { // Faces: u32 baseVertex + u8 flipWinding + u32 triCount + triCount*3*u32 indices
+        uint32_t baseVertex = 0u, triCount = 0u;
+        uint8_t flip = 0u;
+        if (!r.u32v(baseVertex) || !r.u8v(flip) || flip > 1u || !r.u32v(triCount) ||
+            (r.len - r.pos) != static_cast<size_t>(triCount) * 12u) {
+            setLastError("Indexed mesh faces: malformed");
+            return 0u;
+        }
+        std::vector<uint32_t> idx(static_cast<size_t>(triCount) * 3u);
+        if (!idx.empty()) std::memcpy(idx.data(), raw + r.pos, idx.size() * 4u);
+        frame::io::writeIndexedMeshFaces(vtk, idx, baseVertex, flip != 0u, out);
+        return storeBytesResult(std::move(out));
+    }
+    setLastError("frame_wasm_write_indexed_mesh_v1: unknown op");
+    return 0u;
 }

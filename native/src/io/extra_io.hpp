@@ -22,6 +22,14 @@ namespace frame::io {
 // DXF (-> editable Spline/Mesh), and .gltf JSON (+ external/data-URI .bin + Skins->Morph!)
 // =============================================================================
 
+// Shared streaming indexed-mesh writers for PLY (binary LE, uint indices) and VTK (binary BE).
+bool writeIndexedMeshHeader(bool vtk, u64 vertices, u64 triangles, std::vector<u8>& outBytes, std::string* outError = nullptr);
+void writeIndexedMeshVtkPolygonsHeader(u32 triangles, std::vector<u8>& outBytes);
+bool writeIndexedMeshVertices(bool vtk, std::span<const f32> xyz, const f64* world16OrNull,
+                              std::vector<u8>& outBytes, std::string* outError = nullptr);
+void writeIndexedMeshFaces(bool vtk, std::span<const u32> indices, u32 baseVertex, bool flipWinding,
+                           std::vector<u8>& outBytes);
+
 // PLY (ASCII & Binary little-endian)
 bool importPlyBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
@@ -29,7 +37,7 @@ bool importPlyBytes(std::span<const u8> bytes, const std::string& name, SceneSto
 bool exportSceneToPlyBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, bool binary = true, f64 sceneToMmScale = 1000.0);
 
-// VTK (Legacy ASCII POLYDATA: POINTS, POLYGONS, TRIANGLE_STRIPS)
+// VTK (Legacy ASCII & Binary POLYDATA: POINTS, POLYGONS, TRIANGLE_STRIPS)
 bool importVtkBytes(std::span<const u8> bytes, const std::string& name, SceneStore& scene,
                     std::vector<CanonicalMesh>& meshes, JobSystem& jobs, MeshImportResult& outResult,
                     bool merge = false, f64 mmToSceneScale = 0.001, std::string* outError = nullptr);

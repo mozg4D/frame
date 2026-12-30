@@ -209,6 +209,24 @@ FrameValue frameJsonNumber(f64 value) {
     return out;
 }
 
+void normalizeNumericKindsToDouble(FrameValue& root) {
+    std::vector<FrameValue*> stack;
+    stack.push_back(&root);
+    while (!stack.empty()) {
+        FrameValue* v = stack.back();
+        stack.pop_back();
+        if (v->kind == FrameValue::Kind::Int &&
+            v->intVal >= -9007199254740992ll && v->intVal <= 9007199254740992ll) {
+            v->dblVal = static_cast<f64>(v->intVal);
+            v->kind = FrameValue::Kind::Double;
+        } else if (v->kind == FrameValue::Kind::Array) {
+            for (auto& el : v->arrayVal) stack.push_back(&el);
+        } else if (v->kind == FrameValue::Kind::Object) {
+            for (auto& [_, el] : v->objectVal) stack.push_back(&el);
+        }
+    }
+}
+
 bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* outError) {
     ExpansionBudget budget{ExpansionBudget::available()};
     return decodeFrameValue(bytes, out, budget, outError);
@@ -501,12 +519,18 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
         return true;
     };
 
-    if constexpr (CommandKey) {
+    if (value != nullptr) {
+        if (!visit(*value)) {
+            outBytes.clear();
+            if (outError) *outError = "Failed to encode FrameValue binary tree";
+            return false;
+        }
+    } else if constexpr (CommandKey) {
         wire::writeCollection(writer, fields.size(), 9);
         for (const auto* field : fields) {
             if (!field || !visit(*field)) { outBytes.clear(); return false; }
         }
-    } else if (!visit(*value)) {
+    } else {
         outBytes.clear();
         if (outError) *outError = "Failed to encode FrameValue binary tree";
         return false;
@@ -518,8 +542,393 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
     return encodeValues<false>(&value, {}, outBytes, outError);
 }
 
+bool encodeFrameValueWithFlags(const FrameValue& value, ValueEncodeFlags flags,
+                               std::vector<u8>& outBytes, std::string* outError) {
+    if ((static_cast<u32>(flags) & static_cast<u32>(ValueEncodeFlags::CommandKey)) != 0u) {
+        return encodeValues<true>(&value, {}, outBytes, outError);
+    }
+    return encodeValues<false>(&value, {}, outBytes, outError);
+}
+
 bool encodeFrameValueKey(std::span<const FrameValue* const> fields, std::vector<u8>& outBytes) {
     return encodeValues<true>(nullptr, fields, outBytes, nullptr);
+}
+
+namespace {
+
+u32 fvReadU32LE(const u8* p) {
+    u32 v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+void fvWriteU32LE(std::vector<u8>& out, u32 v) {
+    const size_t at = out.size();
+    out.resize(at + 4);
+    std::memcpy(out.data() + at, &v, 4);
+}
+
+void fvAppendEncodedString(std::vector<u8>& out, const std::string& s) {
+    if (fvIsStrictUtf8(s)) {
+        out.push_back(0u);
+        fvWriteU32LE(out, static_cast<u32>(s.size()));
+        if (!s.empty()) {
+            out.insert(out.end(), reinterpret_cast<const u8*>(s.data()),
+                       reinterpret_cast<const u8*>(s.data()) + s.size());
+        }
+    } else {
+        const auto units = utf16Units(s);
+        out.push_back(1u);
+        fvWriteU32LE(out, static_cast<u32>(units.size()));
+        const size_t at = out.size();
+        out.resize(at + units.size() * 2u);
+        for (size_t i = 0; i < units.size(); ++i) {
+            out[at + i * 2u]      = static_cast<u8>(units[i] & 0xFFu);
+            out[at + i * 2u + 1u] = static_cast<u8>((units[i] >> 8) & 0xFFu);
+        }
+    }
+}
+
+} // namespace
+
+bool buildFrameValueFromStream(std::span<const u8> stream, ValueEncodeFlags flags,
+                               FrameValue& out, std::string* outError) {
+    const bool command = (static_cast<u32>(flags) & static_cast<u32>(ValueEncodeFlags::CommandKey)) != 0u;
+    size_t at = 0;
+    auto fail = [&](const char* msg) {
+        out = FrameValue{};
+        if (outError) *outError = msg;
+        return false;
+    };
+    auto readU8 = [&](u8& v) -> bool {
+        if (at >= stream.size()) return false;
+        v = stream[at++];
+        return true;
+    };
+    auto readU32 = [&](u32& v) -> bool {
+        if (stream.size() - at < 4u) return false;
+        v = fvReadU32LE(stream.data() + at);
+        at += 4u;
+        return true;
+    };
+    auto readF64 = [&](f64& v) -> bool {
+        if (stream.size() - at < 8u) return false;
+        v = fvReadF64LE(stream.data() + at);
+        at += 8u;
+        return true;
+    };
+    auto readStringBody = [&](u8 op, std::string& dst) -> bool {
+        u32 n = 0;
+        if (!readU32(n)) return false;
+        if (op == 5u) {
+            if (n > stream.size() - at) return false;
+            dst.assign(reinterpret_cast<const char*>(stream.data() + at), n);
+            at += n;
+            return fvIsStrictUtf8(dst);
+        }
+        if (op == 6u) {
+            if (n > (stream.size() - at) / 2u) return false;
+            dst = fvUtf16ToUtf8(stream.data() + at, n);
+            at += static_cast<size_t>(n) * 2u;
+            return true;
+        }
+        return false;
+    };
+
+    struct Frame {
+        FrameValue* value;
+        size_t next;
+        size_t count;
+        bool isArray;
+    };
+    std::vector<Frame> stack;
+    FrameValue root;
+
+    auto readValue = [&](FrameValue* dst, size_t curIndex, bool parentIsArray) -> bool {
+        u8 op = 0;
+        if (!readU8(op)) return fail("Truncated FrameValue stream");
+        switch (op) {
+        case 0u:
+            dst->kind = FrameValue::Kind::Null;
+            return true;
+        case 1u:
+            if (command && !(stack.size() == 1u && parentIsArray && curIndex == 3u)) {
+                return fail("Undefined command input");
+            }
+            dst->kind = FrameValue::Kind::Undefined;
+            return true;
+        case 2u:
+            dst->kind = FrameValue::Kind::Bool;
+            dst->boolVal = false;
+            return true;
+        case 3u:
+            dst->kind = FrameValue::Kind::Bool;
+            dst->boolVal = true;
+            return true;
+        case 4u: {
+            f64 d = 0.0;
+            if (!readF64(d)) return fail("Truncated FrameValue number");
+            if (command) {
+                if (!std::isfinite(d)) return fail("Nonfinite command input");
+                dst->kind = FrameValue::Kind::Double;
+                dst->dblVal = d;
+            } else {
+                *dst = frameJsonNumber(d);
+            }
+            return true;
+        }
+        case 5u:
+        case 6u:
+            dst->kind = FrameValue::Kind::String;
+            if (!readStringBody(op, dst->strVal)) return fail("Invalid FrameValue string");
+            return true;
+        case 7u: {
+            if (command) return fail("Unsupported command view");
+            u8 kind = 0;
+            u32 byteLen = 0;
+            if (!readU8(kind) || !readU32(byteLen)) return fail("Truncated FrameValue typed array");
+            const int width = wire::elementWidth(kind);
+            if (!width || (byteLen % static_cast<u32>(width)) != 0u) return fail("Unsupported HASH typed value");
+            if (byteLen > stream.size() - at) return fail("Truncated FrameValue typed bytes");
+            dst->kind = FrameValue::Kind::TypedBytes;
+            dst->typedVal.arrayKind = kind;
+            dst->typedVal.bytes.assign(stream.data() + at, stream.data() + at + byteLen);
+            at += byteLen;
+            return true;
+        }
+        case 8u: {
+            u32 count = 0;
+            if (!readU32(count) || count > stream.size() - at) return fail("Truncated FrameValue array");
+            dst->kind = FrameValue::Kind::Array;
+            if (count) {
+                dst->arrayVal.resize(count);
+                stack.push_back({dst, 0u, count, true});
+            }
+            return true;
+        }
+        case 9u: {
+            u32 count = 0;
+            if (!readU32(count) || count > (stream.size() - at) / 2u) return fail("Truncated FrameValue object");
+            dst->kind = FrameValue::Kind::Object;
+            if (count) {
+                dst->objectVal.reserve(count);
+                stack.push_back({dst, 0u, count, false});
+            }
+            return true;
+        }
+        case 10u: {
+            u32 count = 0;
+            if (!readU32(count) || count > (stream.size() - at) / 8u) return fail("Truncated FrameValue numeric array");
+            dst->kind = FrameValue::Kind::Array;
+            dst->arrayVal.resize(count);
+            bool allI32 = !command && count >= 3u;
+            for (u32 i = 0; i < count; ++i) {
+                const f64 d = fvReadF64LE(stream.data() + at + static_cast<size_t>(i) * 8u);
+                if (command && !std::isfinite(d)) return fail("Invalid numeric command array");
+                if (allI32) {
+                    const bool isNegZero = (d == 0.0 && std::signbit(d));
+                    if (!std::isfinite(d) || std::trunc(d) != d || isNegZero ||
+                        d < -2147483648.0 || d > 2147483647.0) {
+                        allI32 = false;
+                    }
+                }
+            }
+            for (u32 i = 0; i < count; ++i) {
+                const f64 d = fvReadF64LE(stream.data() + at);
+                at += 8u;
+                if (command || (!allI32 && count >= 3u)) {
+                    dst->arrayVal[i].kind = FrameValue::Kind::Double;
+                    dst->arrayVal[i].dblVal = d;
+                } else {
+                    dst->arrayVal[i] = frameJsonNumber(d);
+                }
+            }
+            return true;
+        }
+        default:
+            return fail("Unknown FrameValue stream opcode");
+        }
+    };
+
+    if (!readValue(&root, 0u, false)) return false;
+    while (!stack.empty()) {
+        auto& top = stack.back();
+        if (top.next == top.count) {
+            if (top.isArray && top.count >= 3u) {
+                bool allNum = true, allI32 = !command;
+                for (const auto& el : top.value->arrayVal) {
+                    if (el.kind == FrameValue::Kind::Int) {
+                        if (!std::in_range<i32>(el.intVal)) allI32 = false;
+                    } else if (el.kind == FrameValue::Kind::Double) {
+                        allI32 = false;
+                    } else {
+                        allNum = false;
+                        break;
+                    }
+                }
+                if (allNum && !allI32) {
+                    for (auto& el : top.value->arrayVal) {
+                        if (el.kind == FrameValue::Kind::Int) {
+                            el.dblVal = static_cast<f64>(el.intVal);
+                            el.kind = FrameValue::Kind::Double;
+                        }
+                    }
+                }
+            }
+            stack.pop_back();
+            continue;
+        }
+        const size_t idx = top.next++;
+        if (top.isArray) {
+            if (!readValue(&top.value->arrayVal[idx], idx, true)) return false;
+        } else {
+            auto& [key, val] = top.value->objectVal.emplace_back();
+            u8 keyOp = 0;
+            if (!readU8(keyOp) || (keyOp != 5u && keyOp != 6u) || !readStringBody(keyOp, key)) {
+                return fail("Invalid FrameValue object key");
+            }
+            if (!readValue(&val, idx, false)) return false;
+        }
+    }
+    if (at != stream.size()) return fail("Trailing FrameValue stream bytes");
+    out = std::move(root);
+    return true;
+}
+
+bool flattenFrameValueToTape(const FrameValue& root, std::vector<u8>& outTape) {
+    outTape.clear();
+    std::vector<const std::string*> stringOrder;
+    std::unordered_map<std::string_view, u32> stringIndex;
+    std::vector<u8> body;
+
+    auto intern = [&](const std::string& s) -> u32 {
+        const auto [it, inserted] = stringIndex.try_emplace(s, static_cast<u32>(stringOrder.size()));
+        if (inserted) stringOrder.push_back(&s);
+        return it->second;
+    };
+
+    struct Frame {
+        const FrameValue* value;
+        size_t next;
+        bool isArray;
+    };
+    std::vector<Frame> stack;
+
+    auto emit = [&](const FrameValue& v) {
+        switch (v.kind) {
+        case FrameValue::Kind::Null:
+            body.push_back(0u);
+            break;
+        case FrameValue::Kind::Undefined:
+            body.push_back(1u);
+            break;
+        case FrameValue::Kind::Bool:
+            body.push_back(v.boolVal ? 3u : 2u);
+            break;
+        case FrameValue::Kind::Int:
+            body.push_back(4u);
+            fvWriteF64LE(body, static_cast<f64>(v.intVal));
+            break;
+        case FrameValue::Kind::Double:
+            body.push_back(4u);
+            fvWriteF64LE(body, v.dblVal);
+            break;
+        case FrameValue::Kind::String:
+            body.push_back(5u);
+            fvWriteU32LE(body, intern(v.strVal));
+            break;
+        case FrameValue::Kind::TypedBytes:
+            body.push_back(6u);
+            body.push_back(v.typedVal.arrayKind);
+            fvWriteU32LE(body, static_cast<u32>(v.typedVal.bytes.size()));
+            if (!v.typedVal.bytes.empty()) {
+                body.insert(body.end(), v.typedVal.bytes.begin(), v.typedVal.bytes.end());
+            }
+            break;
+        case FrameValue::Kind::Array: {
+            const auto& items = v.arrayVal;
+            if (items.size() >= 3u) {
+                bool allNum = true;
+                for (const auto& el : items) {
+                    if (el.kind != FrameValue::Kind::Int && el.kind != FrameValue::Kind::Double) {
+                        allNum = false;
+                        break;
+                    }
+                }
+                if (allNum) {
+                    body.push_back(9u);
+                    fvWriteU32LE(body, static_cast<u32>(items.size()));
+                    const size_t at = body.size();
+                    body.resize(at + items.size() * 8u);
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        const f64 d = (items[i].kind == FrameValue::Kind::Int)
+                            ? static_cast<f64>(items[i].intVal)
+                            : items[i].dblVal;
+                        std::memcpy(body.data() + at + i * 8u, &d, 8u);
+                    }
+                    break;
+                }
+            }
+            body.push_back(7u);
+            fvWriteU32LE(body, static_cast<u32>(items.size()));
+            if (!items.empty()) stack.push_back({&v, 0u, true});
+            break;
+        }
+        case FrameValue::Kind::Object:
+            body.push_back(8u);
+            fvWriteU32LE(body, static_cast<u32>(v.objectVal.size()));
+            if (!v.objectVal.empty()) stack.push_back({&v, 0u, false});
+            break;
+        }
+    };
+
+    emit(root);
+    while (!stack.empty()) {
+        auto& top = stack.back();
+        const size_t total = top.isArray ? top.value->arrayVal.size() : top.value->objectVal.size();
+        if (top.next == total) { stack.pop_back(); continue; }
+        const size_t i = top.next++;
+        if (top.isArray) {
+            emit(top.value->arrayVal[i]);
+        } else {
+            const auto& [k, val] = top.value->objectVal[i];
+            fvWriteU32LE(body, intern(k));
+            emit(val);
+        }
+    }
+
+    outTape.reserve(8u + stringOrder.size() * 12u + body.size());
+    outTape.push_back('F'); outTape.push_back('V'); outTape.push_back('T'); outTape.push_back('1');
+    fvWriteU32LE(outTape, static_cast<u32>(stringOrder.size()));
+    for (const std::string* s : stringOrder) fvAppendEncodedString(outTape, *s);
+    outTape.insert(outTape.end(), body.begin(), body.end());
+    return true;
+}
+
+bool extractFrameValueStrings(std::span<const u8> wireBytes, std::vector<std::string>& outStrings,
+                              std::string* outError) {
+    outStrings.clear();
+    ExpansionBudget budget{ExpansionBudget::available()};
+    ValueReader reader(wireBytes, budget);
+    FrameValue decoded;
+    if (!reader.read(decoded)) {
+        if (outError) *outError = "Failed to decode FrameValue binary tree";
+        return false;
+    }
+    std::unordered_set<std::string_view> seen;
+    seen.reserve(reader.strings.size());
+    outStrings.reserve(reader.strings.size());
+    for (const std::string* s : reader.strings) {
+        if (s && seen.insert(*s).second) outStrings.push_back(*s);
+    }
+    return true;
+}
+
+void encodeFrameValueStringList(std::span<const std::string> strings, std::vector<u8>& outBytes) {
+    outBytes.clear();
+    outBytes.push_back('F'); outBytes.push_back('V'); outBytes.push_back('S'); outBytes.push_back('1');
+    fvWriteU32LE(outBytes, static_cast<u32>(strings.size()));
+    for (const auto& s : strings) fvAppendEncodedString(outBytes, s);
 }
 
 } // namespace frame::hash

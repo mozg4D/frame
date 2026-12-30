@@ -45,7 +45,6 @@ for name, values in (("units", [repr(x) for x in labels]), ("unitMillimeters", s
         raise SystemExit(f"Expected one {name} table")
 
 for label, path, namespace in (
-    ("FrameValue wire", "core/frame_value_wire.hpp", "frame::hash::wire"),
     ("document history", "scene/documentation.hpp", "frame::doc::history"),
 ):
     wire = (root / "native/src" / path).read_text(encoding="utf-8")

@@ -27,18 +27,21 @@ def scan_text(text, lang='js'):
 
 class InventoryTests(unittest.TestCase):
     def test_value_wire_projection_and_links(self):
-        root = Path(__file__).resolve().parents[2]
-        header = 'native/src/core/frame_value_wire.hpp'
-        sources = {k: (root / k).read_text(encoding='utf-8') for k in (header, 'index.html')}
-        symbols = {'frame::hash::encodeFrameValue', 'frame::hash::decodeFrameValue'}
+        sources = {'index.html': 'function createValues(){}'}
+        symbols = {'frame::hash::encodeValues', 'frame::hash::decodeFrameValue'}
+        abis = {'frame_wasm_fv_encode_v1', 'frame_wasm_fv_decode_v1', 'frame_wasm_fv_strings_v1'}
         unit = {'frame_value.cpp'}
-        self.assertEqual(require_value_wire(sources, symbols, symbols, unit)['symbols'], sorted(symbols))
+        proof = require_value_wire(sources, symbols, symbols, unit, abis, list(abis), abis)
+        self.assertEqual(proof['symbols'], sorted(symbols))
+        self.assertEqual(sorted(proof['wasmExports']), sorted(abis))
         for missing in symbols:
             with self.assertRaises(ValueError):
-                require_value_wire(sources, symbols, symbols - {missing}, unit)
-        sources[header] = sources[header].replace('value & 127', 'value & 126')
+                require_value_wire(sources, symbols, symbols - {missing}, unit, abis, list(abis), abis)
+        for missing in abis:
+            with self.assertRaises(ValueError):
+                require_value_wire(sources, symbols, symbols, unit, abis - {missing}, list(abis), abis)
         with self.assertRaises(ValueError):
-            require_value_wire(sources, symbols, symbols, unit)
+            require_value_wire({'index.html': '    // generated FrameValue wire'}, symbols, symbols, unit, abis, list(abis), abis)
 
     def test_document_projection(self):
         root = Path(__file__).resolve().parents[2]

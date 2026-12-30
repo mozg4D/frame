@@ -111,16 +111,21 @@ using frame::wasm_abi::setLastError;
 using frame::wasm_abi::storeBytesResult;
 
 struct WasmDocumentSession {
+    std::vector<u64>                                pendingEvictions;
     SceneStore                                      scene;
     editor::CommandBus                              bus;
     editor::PluginHost                              plugins;
     editor::ai_detail::BatchSession                 batchSession;
-    std::vector<u64>                                pendingEvictions;
     std::shared_ptr<editor::ai_detail::FrameAiSessionState> state;
     std::vector<std::pair<Guid128, Guid128>>        lastOwnersSnapshot;
     u32                                             lastOwnersEntityCount = 0u;
     bool                                            hasOwnersSnapshot = false;
     bool                                            hasSyncedStamp = false;
+
+    ~WasmDocumentSession() {
+        batchSession.abort();
+        scene.setHostLeaseCallbacks({});
+    }
 
     WasmDocumentSession() : state(std::make_shared<editor::ai_detail::FrameAiSessionState>()) {
         // Single GPUDevice contract: canonicalMeshesMut_ remains nullptr (no CPU polygon mirror).
@@ -260,23 +265,7 @@ void appendBytes(std::vector<u8>& out, std::span<const u8> b) {
     }
 }
 
-// JS FrameValue encodes small safe integers as wire Kind::Int, whereas the
-// JSON boundary always produces Kind::Double. Normalize lossless Int leaves
-// once at ingress so every CommandBus handler sees one uniform numeric kind.
-void normalizeJsNumericArgs(hash::FrameValue& v) {
-    if (v.kind == hash::FrameValue::Kind::Int &&
-        v.intVal >= -9007199254740992ll && v.intVal <= 9007199254740992ll) {
-        v.dblVal = static_cast<f64>(v.intVal);
-        v.kind = hash::FrameValue::Kind::Double;
-        return;
-    }
-    if (v.kind == hash::FrameValue::Kind::Array) {
-        for (auto& el : v.arrayVal) normalizeJsNumericArgs(el);
-    } else if (v.kind == hash::FrameValue::Kind::Object) {
-        for (auto& [_, el] : v.objectVal) normalizeJsNumericArgs(el);
-    }
-}
-
+// Numeric normalization lives in portable core/frame_value.cpp (hash::normalizeNumericKindsToDouble).
 } // namespace
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_create_v1() {
@@ -358,7 +347,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_dispatch_v1(
             setLastError("frame_wasm_doc_session_dispatch_v1: corrupt FrameValue args");
             return 0u;
         }
-        normalizeJsNumericArgs(argsVal);
+        hash::normalizeNumericKindsToDouble(argsVal);
     }
 
     auto& doc = *it->second;
@@ -621,7 +610,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_host_v1(
             setLastError("SyncAuthorScope: expected FrameValue object");
             return 0u;
         }
-        normalizeJsNumericArgs(scopeVal);
+        hash::normalizeNumericKindsToDouble(scopeVal);
         bool touchedEntities = false;
 
         if (const auto* amb = scopeVal.findKey("ambiguous"); amb && amb->kind == hash::FrameValue::Kind::Array) {
@@ -1608,7 +1597,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
                 setLastError("BatchBegin: corrupt FrameValue commands");
                 return 0u;
             }
-            normalizeJsNumericArgs(cmds);
+            hash::normalizeNumericKindsToDouble(cmds);
         }
         const auto res = doc.batchSession.begin(
             std::move(cmds), stopOnError != 0u, atomic != 0u, doc.bus, doc.scene, false, hostSteps != 0u);
@@ -1639,14 +1628,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
                 setLastError("BatchStepHostReply: corrupt result FrameValue");
                 return 0u;
             }
-            normalizeJsNumericArgs(rep.result);
+            hash::normalizeNumericKindsToDouble(rep.result);
         }
         if (rep.hasErrorReceipt && !errRecFv.empty()) {
             if (!hash::decodeFrameValue(errRecFv, rep.errorReceipt)) {
                 setLastError("BatchStepHostReply: corrupt error receipt FrameValue");
                 return 0u;
             }
-            normalizeJsNumericArgs(rep.errorReceipt);
+            hash::normalizeNumericKindsToDouble(rep.errorReceipt);
         }
         const auto res = doc.batchSession.stepHostReply(rep);
         auto out = makeBatchHeader(true);
@@ -1688,7 +1677,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_doc_session_batch_v1(
                 setLastError("BatchCheckPreflight: corrupt FrameValue commands");
                 return 0u;
             }
-            normalizeJsNumericArgs(cmds);
+            hash::normalizeNumericKindsToDouble(cmds);
         }
         // Run preflight via a temporary BatchSession on a lightweight scratch bus/scene
         // so live session tickets and history remain untouched.

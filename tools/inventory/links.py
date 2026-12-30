@@ -840,12 +840,34 @@ def require_projection(sources, label, header, namespace):
     return sha256(emitted.encode()).hexdigest()
 
 
-def require_value_wire(sources, pc, web, objects):
-    codecs = {'frame::hash::encodeFrameValue', 'frame::hash::decodeFrameValue'}
-    if 'frame_value.cpp' not in objects or not codecs <= pc & web:
+def require_value_wire(sources, pc, web, objects, functions, exports, refs):
+    codecs = {'frame::hash::encodeValues', 'frame::hash::decodeFrameValue'}
+    abis = ('frame_wasm_fv_encode_v1', 'frame_wasm_fv_decode_v1', 'frame_wasm_fv_strings_v1')
+    linked = functions & set(exports) & refs
+    if 'frame_value.cpp' not in objects or not codecs <= pc & web or not set(abis) <= linked:
         raise ValueError('Missing native or WASM FrameValue codec')
-    return dict(symbols=sorted(codecs), projectionSHA256=require_projection(
-        sources, 'FrameValue wire', 'core/frame_value_wire.hpp', 'frame::hash::wire'))
+    if '// generated FrameValue wire' in sources['index.html']:
+        raise ValueError('Retired JS FrameValue wire projection returned in index.html')
+    return dict(symbols=sorted(codecs), wasmExports=list(abis),
+                desktopStandalone='frame::hash::encodeFrameValue' in pc,
+                wasmStandalone='frame::hash::encodeValues' in web)
+
+
+def require_u14a_codec_links(pc, web, objects, functions, exports, refs):
+    """Verify shared C++23 plant foliage, Wavefront MTL and binary PLY/VTK writers across Desktop and WASM."""
+    needed_objs = {'procedural_plants.cpp', 'mesh_io.cpp', 'extra_io.cpp'}
+    abis = ('frame_wasm_plant_foliage_shapes_v1',
+            'frame_wasm_plant_garden_png_v1',
+            'frame_wasm_parse_mtl_v1',
+            'frame_wasm_write_indexed_mesh_v1')
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects or not set(abis) <= linked):
+        raise ValueError('Missing U14a plant foliage / MTL / PLY-VTK codec link evidence')
+    return dict(wasmExports=list(abis),
+                desktopMtl='frame::io::parseMtlText' in pc,
+                wasmMtl='frame::io::parseMtlText' in web,
+                desktopIndexed='frame::io::writeIndexedMeshVertices' in pc,
+                wasmIndexed='frame::io::writeIndexedMeshVertices' in web)
 
 
 def require_author_links(pc, web, objects, functions, exports, refs):
@@ -1567,10 +1589,14 @@ def link_report(registry, sources, desktop, wasm_dir):
         if (' ?validSceneDocumentation@?A0x' in line and '@hash@frame@@' in line and
                 ' f ' in line and line.endswith(':hash_codec.cpp.obj')):
             pc.add('frame::hash::validSceneDocumentation')
+        if (' ??$encodeValues@' in line and '@hash@frame@@' in line and ' f ' in line and line.endswith(':frame_value.cpp.obj')):
+            pc.add('frame::hash::encodeValues')
         m = re.match(r' \w+:\w+\s+\?(\w+(?:@\w+)*@frame)@@', line)
         if m:
             pc.add('::'.join(reversed(m[1].split('@'))))
     web = set(re.findall(r'^\d+:(frame::[\w:]+)\(', wasm, re.M))
+    if re.search(r'^\d+:bool frame::hash::encodeValues<(?:true|false)>\(', wasm, re.M):
+        web.add('frame::hash::encodeValues')
     if re.search(r'^\d+:frame::\(anonymous namespace\)::readBoundaries\(.*?::ByteReader&', wasm, re.M):
         web.add('frame::(anonymous namespace)::readBoundaries')
     if re.search(r'^\d+:frame::io::\(anonymous namespace\)::scanlines\(frame::io::RadianceImage const&', wasm, re.M):
@@ -1762,7 +1788,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),
                    fieldsContract=fields_links,
-                   valueWire=require_value_wire(sources, pc, web, objects),
+                   valueWire=require_value_wire(sources, pc, web, objects, functions, exports, refs),
+                   u14aCodecs=require_u14a_codec_links(pc, web, objects, functions, exports, refs),
                    documentHistorySHA256=require_projection(sources, 'document history', 'scene/documentation.hpp', 'frame::doc::history'),
                    authorContract=author_links,
                    authorLedger=require_ledger_links(pc, web, objects, functions, exports, refs),

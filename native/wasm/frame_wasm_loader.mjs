@@ -3924,6 +3924,33 @@ export async function loadFrameWasm(wasmSource) {
         editorSessionHost(handle, op, opts = {}, valuesCodec = null) {
             return morphHelpers.editorSessionHost(ex, allocBytes, takeBytesHandle, handle, op, opts, valuesCodec);
         },
+        editorSessionHistory(handle, op, opts = {}) {
+            return morphHelpers.editorSessionHistory(ex, allocBytes, takeBytesHandle, handle, op, opts);
+        },
+        editorSessionBatch(handle, op, opts = {}, valuesCodec = null) {
+            return morphHelpers.editorSessionBatch(ex, allocBytes, takeBytesHandle, handle, op, opts, valuesCodec);
+        },
+        fvEncode(flags, stream) {
+            return morphHelpers.fvEncode(ex, allocBytes, takeBytesHandle, flags, stream);
+        },
+        fvDecode(wire) {
+            return morphHelpers.fvDecode(ex, allocBytes, takeBytesHandle, wire);
+        },
+        fvStrings(wire) {
+            return morphHelpers.fvStrings(ex, allocBytes, takeBytesHandle, wire);
+        },
+        plantFoliageShapes(presetIdx, dayOfYear, coniferShape, density, leafSlenderness, twigThickness) {
+            return morphHelpers.plantFoliageShapes(ex, takeBytesHandle, presetIdx, dayOfYear, coniferShape, density, leafSlenderness, twigThickness);
+        },
+        plantGardenPng(presetIdx, dayOfYear, density) {
+            return morphHelpers.plantGardenPng(ex, takeBytesHandle, presetIdx, dayOfYear, density);
+        },
+        parseMTL(text) {
+            return morphHelpers.parseMTL(ex, allocBytes, takeBytesHandle, text);
+        },
+        writeIndexedMesh(op, vtk, payload) {
+            return morphHelpers.writeIndexedMesh(ex, allocBytes, takeBytesHandle, op, vtk, payload);
+        },
 
         authorLedger(words) {
             if (!Array.isArray(words)) return 'Invalid author ledger packet';
@@ -8114,7 +8141,7 @@ export async function loadFrameWasm(wasmSource) {
                 }
                 return out;
             },
-            editorSessionHistory(handle, op, opts = {}) {
+            editorSessionHistory(ex, alloc, takeBytes, handle, op, opts = {}) {
                 const MAX_U64 = 0xffffffffffffffffn;
                 const u64Safe = v => typeof v === 'bigint' ? (v < 0n ? 0n : v) : (!Number.isFinite(v) || v < 0 ? (v === Infinity ? MAX_U64 : 0n) : (v >= 9007199254740991 ? MAX_U64 : BigInt(Math.trunc(v))));
                 const w = Writer(128);
@@ -8174,7 +8201,7 @@ export async function loadFrameWasm(wasmSource) {
                 out.evicted = evicted;
                 return out;
             },
-            editorSessionBatch(handle, op, opts = {}, valuesCodec = null) {
+            editorSessionBatch(ex, alloc, takeBytes, handle, op, opts = {}, valuesCodec = null) {
                 const readLease = r => ({ leaseId: r.u64(), approxBytes: r.u64(), uiBytes: r.u64(), kind: r.u32(), flags: r.u32() });
                 const readTransfer = r => {
                     const kind = r.u8(), isUndo = r.u8() !== 0, isRollback = r.u8() !== 0, isRecovery = r.u8() !== 0, isGroup = r.u8() !== 0;
@@ -8221,6 +8248,45 @@ export async function loadFrameWasm(wasmSource) {
                 for (let i = 0; i < evCount; i++) evicted[i] = r.u64();
                 out.evicted = evicted;
                 return out;
+            },
+            fvEncode(ex, alloc, takeBytes, flags, stream) {
+                if (!(stream instanceof Uint8Array)) throw new Error('Invalid FrameValue stream');
+                return callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_fv_encode_v1(flags >>> 0, p, n), stream);
+            },
+            fvDecode(ex, alloc, takeBytes, wire) {
+                if (!(wire instanceof Uint8Array)) throw new Error('Invalid HASH value bytes');
+                return callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_fv_decode_v1(p, n), wire);
+            },
+            fvStrings(ex, alloc, takeBytes, wire) {
+                if (!(wire instanceof Uint8Array)) throw new Error('Invalid HASH value bytes');
+                return callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_fv_strings_v1(p, n), wire);
+            },
+            plantFoliageShapes(ex, takeBytes, presetIdx, dayOfYear, coniferShape, density, leafSlenderness, twigThickness) {
+                const raw = takeBytes(ex.frame_wasm_plant_foliage_shapes_v1(
+                    presetIdx >>> 0, +dayOfYear, +coniferShape, +density, +leafSlenderness, +twigThickness));
+                return new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
+            },
+            plantGardenPng(ex, takeBytes, presetIdx, dayOfYear, density) {
+                return takeBytes(ex.frame_wasm_plant_garden_png_v1(presetIdx >>> 0, +dayOfYear, +density));
+            },
+            parseMTL(ex, alloc, takeBytes, text) {
+                const bytes = textEncoder.encode(String(text || ''));
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_parse_mtl_v1(p, n), bytes));
+                r.expectTag('MTL1');
+                const cnt = r.u32(), out = [];
+                for (let i = 0; i < cnt; i++) {
+                    out.push({
+                        name: r.str(),
+                        h: r.f64(), s: r.f64(), l: r.f64(),
+                        rough: r.f64(), metal: r.f64(), emm: r.f64(),
+                        opac: r.f64(), ior: r.f64(), alphaMode: r.u8(),
+                    });
+                }
+                return out;
+            },
+            writeIndexedMesh(ex, alloc, takeBytes, op, vtk, payload) {
+                return callBytes(ex, alloc, takeBytes,
+                    (p, n) => ex.frame_wasm_write_indexed_mesh_v1(op >>> 0, vtk ? 1 : 0, p, n), payload);
             },
         };
     }
