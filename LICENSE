@@ -42,10 +42,10 @@ resell the FRAME web application itself in its original form (or with only
 trivial cosmetic or branding changes) as a standalone product.
 
 Pricing (covers any number of copies, deployments and users):
-- USD 100 per month — requires that your website states that FRAME is used
-  and includes a link to FRAME (https://mozg4d.github.io/frame/).
-- USD 1,000 per month (10x) — without the website attribution and link
-  requirement.
+- USD 100 per month — requires a clearly visible, legible, clickable
+  "Powered by FRAME" link to https://mozg4d.github.io/frame/ in at least
+  14px font inside the application viewport.
+- USD 1,000 per month (10x) — without the viewport link requirement.
 
 These prices are fixed and will not increase, except in the event of force
 majeure.
