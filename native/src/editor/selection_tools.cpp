@@ -1,4 +1,5 @@
 #include "editor/selection_tools.hpp"
+#include "editor/component_selection.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -378,15 +379,20 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
         (curSelection == lastSelection_ ||
          (lastReturned_.id.isValid() && curSelection.size() == 1 && curSelection[0] == lastReturned_.id));
 
-    const f32 dx = mouseX - lastX_;
-    const f32 dy = mouseY - lastY_;
-    const bool sameSpot =
-        allowCycle &&
-        hasLastClick_ &&
-        cameraSame &&
-        sceneSame &&
-        selectionSame &&
-        (dx * dx + dy * dy <= 64.0f);
+    const bool sameSpot = comp_sel::shouldAdvanceClickStack({
+        static_cast<f64>(mouseX),
+        static_cast<f64>(mouseY),
+        static_cast<f64>(lastX_),
+        static_cast<f64>(lastY_),
+        hasLastClick_,
+        cameraSame,
+        sceneSame,
+        selectionSame,
+        true,
+        allowCycle,
+        true,
+        false,
+    });
 
     if (sameSpot && stack_.size() > 1) {
         stackIndex_ = (stackIndex_ + 1) % stack_.size();

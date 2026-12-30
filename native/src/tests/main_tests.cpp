@@ -13,6 +13,7 @@
 #include "editor/command_service.hpp"
 #include "editor/ungroup.hpp"
 #include "editor/selection.hpp"
+#include "editor/component_selection.hpp"
 #include "editor/solo_edit.hpp"
 #include "editor/delete_edit.hpp"
 #include "editor/creation_edit.hpp"
@@ -21565,6 +21566,295 @@ static void testU4lHistoryAndBatch() {
     }
 }
 
+static void testU4mComponentSelection() {
+    using namespace frame::editor::comp_sel;
+
+    // 1. Mode / SetOp / strict u32 / strict edge key parsing
+    {
+        Mode m{};
+        CHECK(parseMode("object", m) && m == Mode::Object, "U4m parseMode object");
+        CHECK(parseMode("vertex", m) && m == Mode::Vertex, "U4m parseMode vertex");
+        CHECK(parseMode("edge", m) && m == Mode::Edge, "U4m parseMode edge");
+        CHECK(parseMode("polygon", m) && m == Mode::Polygon, "U4m parseMode polygon");
+        CHECK(!parseMode("Vertex", m) && !parseMode("face", m) && !parseMode("", m), "U4m parseMode rejects non-canonical");
+
+        SetOp op{};
+        CHECK(parseSetOp("replace", op) && op == SetOp::Replace, "U4m parseSetOp replace");
+        CHECK(parseSetOp("ADD", op) && op == SetOp::Add, "U4m parseSetOp add");
+        CHECK(parseSetOp("Toggle", op) && op == SetOp::Toggle, "U4m parseSetOp toggle");
+        CHECK(!parseSetOp("xor", op), "U4m parseSetOp rejects invalid");
+
+        EdgePair ep{};
+        CHECK(parseMeshEdgeKey("3:0", 10u, ep) && ep.a == 0u && ep.b == 3u, "U4m parseMeshEdgeKey canonicalizes min:max");
+        CHECK(!parseMeshEdgeKey("+1:2", 10u, ep) && !parseMeshEdgeKey(" 0:1", 10u, ep) &&
+              !parseMeshEdgeKey("2:2", 10u, ep) && !parseMeshEdgeKey("1:10", 10u, ep) &&
+              !parseMeshEdgeKey("1e0:2", 10u, ep) && !parseMeshEdgeKey("0:1:2", 10u, ep),
+              "U4m parseMeshEdgeKey rejects signed, whitespace, degenerate, OOB, scientific and multi-colon");
+    }
+
+    // 2. Spline token grammar (colon-bearing IDs via rfind(':'), rejects morph "v:..." prefix)
+    {
+        const std::string_view vIds[] = {"v0", "v:colon", "v2"};
+        const std::string_view sIds[] = {"seg:0", "seg:1"};
+        const u32 segA[] = {0u, 1u}, segB[] = {1u, 2u};
+        const u32 fhV[]  = {1u};
+        SplineCageTopologyView topo{};
+        topo.vertexIds       = vIds;
+        topo.segmentIds      = sIds;
+        topo.segA            = segA;
+        topo.segB            = segB;
+        topo.freeHandleVerts = fhV;
+        topo.cellCount       = 2u;
+
+        std::vector<ResolvedSplineComp> out;
+        u32 badIdx = kInvalidU32;
+        const std::string_view vReq[] = {"v0", "h:seg:0:ha", "h:seg:1:hb", "free:v:colon:in", "free:v:colon:out", "v0"};
+        const bool batchOk =
+            validateSplineSelectionBatch(Mode::Vertex, topo, vReq, out, &badIdx) == Status::Ok &&
+            out.size() == 5u &&
+            out[0] == ResolvedSplineComp{SplineTokenKind::Vertex, 0u} &&
+            out[1] == ResolvedSplineComp{SplineTokenKind::SegHandleA, 0u} &&
+            out[2] == ResolvedSplineComp{SplineTokenKind::SegHandleB, 1u} &&
+            out[3] == ResolvedSplineComp{SplineTokenKind::FreeIn, 1u} &&
+            out[4] == ResolvedSplineComp{SplineTokenKind::FreeOut, 1u};
+        CHECK(batchOk,
+              "U4m validateSplineSelectionBatch resolves colon-bearing handles & deduplicates in order");
+
+        const std::string_view morphBad[] = {"v0", "v:v0"};
+        CHECK(validateSplineSelectionBatch(Mode::Vertex, topo, morphBad, out, &badIdx) == Status::InvalidSplineComponent &&
+              badIdx == 1u,
+              "U4m validateSplineSelectionBatch rejects morph v:<id> prefix with exact badIndex");
+
+        const std::string_view cellOk[] = {"cell:1", "cell:0"};
+        CHECK(validateSplineSelectionBatch(Mode::Polygon, topo, cellOk, out, &badIdx) == Status::Ok &&
+              out.size() == 2u && out[0].index == 1u && out[1].index == 0u,
+              "U4m validateSplineSelectionBatch accepts valid cells in encounter order");
+
+        const std::string_view cellBad[] = {"cell:+0"};
+        CHECK(validateSplineSelectionBatch(Mode::Polygon, topo, cellBad, out, &badIdx) == Status::InvalidSplineComponent &&
+              badIdx == 0u,
+              "U4m validateSplineSelectionBatch rejects signed cell:+0");
+        const std::string_view cellOob[] = {"cell:2"};
+        CHECK(validateSplineSelectionBatch(Mode::Polygon, topo, cellOob, out, &badIdx) == Status::InvalidSplineComponent,
+              "U4m validateSplineSelectionBatch rejects OOB cell");
+    }
+
+    // 3. Request validation (including empty components:[] parity) & mesh batch validation
+    {
+        CHECK(validateSelectRequest(Mode::Vertex, 0u, TargetKind::None, true, 0u) == Status::RequiresSingleEditableOwner,
+              "U4m empty components:[] rejected with 0 owners");
+        CHECK(validateSelectRequest(Mode::Vertex, 2u, TargetKind::Mesh, true, 0u) == Status::RequiresSingleEditableOwner,
+              "U4m empty components:[] rejected with 2 owners");
+        CHECK(validateSelectRequest(Mode::Object, 1u, TargetKind::Spline, true, 0u) == Status::SplineRequiresComponentMode,
+              "U4m empty components:[] rejected for spline in object mode");
+        CHECK(validateSelectRequest(Mode::Edge, 1u, TargetKind::Mesh, true, 0u) == Status::MeshExplicitModeInvalid,
+              "U4m empty components:[] rejected for mesh in edge mode");
+        CHECK(validateSelectRequest(Mode::Vertex, 1u, TargetKind::Mesh, true, 0u) == Status::Ok,
+              "U4m empty components:[] accepted for single mesh in vertex mode");
+
+        std::vector<u32> out;
+        u32 badIdx = kInvalidU32;
+        const i64 okIdx[] = {3, 1, 3, 0};
+        CHECK(validateMeshSelectionBatch(Mode::Vertex, 4u, 2u, okIdx, out, &badIdx) == Status::Ok &&
+              out == std::vector<u32>({3u, 1u, 0u}),
+              "U4m validateMeshSelectionBatch deduplicates preserving order");
+        const i64 negIdx[] = {1, -1};
+        CHECK(validateMeshSelectionBatch(Mode::Vertex, 4u, 2u, negIdx, out, &badIdx) == Status::InvalidMeshComponent &&
+              badIdx == 1u,
+              "U4m validateMeshSelectionBatch rejects negative index");
+    }
+
+    // 4. Order-preserving merge, invert, connected traversal (spline & mesh bowtie), spline loop walk
+    {
+        std::vector<u32> st = {1u, 2u, 3u};
+        const u32 h1[] = {2u, 4u};
+        mergeOrderedIndices(st, h1, SetOp::Toggle);
+        CHECK(st == std::vector<u32>({1u, 3u, 4u}), "U4m mergeOrderedIndices toggle");
+        const u32 h2[] = {4u, 4u};
+        mergeOrderedIndices(st, h2, SetOp::Toggle);
+        CHECK(st == std::vector<u32>({1u, 3u, 4u}), "U4m mergeOrderedIndices double-toggle matches JS Set");
+
+        std::vector<u32> inv;
+        CHECK(!invertMeshSelection(Mode::Object, 4u, {}, inv), "U4m invertMeshSelection Object mode no-op");
+        CHECK(invertMeshSelection(Mode::Vertex, 4u, std::vector<u32>{1u, 3u}, inv) &&
+              inv == std::vector<u32>({0u, 2u}),
+              "U4m invertMeshSelection complements vertex set");
+
+        // Disconnected 2-island spline cage with 2 cells (cell 0 on island 0, cell 1 on island 1)
+        const std::string_view vIds[] = {"v0", "v1", "v2", "v3", "v4", "v5"};
+        const std::string_view sIds[] = {"s0", "s1", "s2", "s3", "s4", "s5"};
+        const u32 segA[] = {0u, 1u, 2u, 3u, 4u, 5u};
+        const u32 segB[] = {1u, 2u, 0u, 4u, 5u, 3u};
+        const u32 cellOff[] = {0u, 3u, 6u};
+        const u32 cellEdges[] = {0u, 1u, 2u, 3u, 4u, 5u};
+        SplineCageTopologyView topo{};
+        topo.vertexIds       = vIds;
+        topo.segmentIds      = sIds;
+        topo.segA            = segA;
+        topo.segB            = segB;
+        topo.cellCount       = 2u;
+        topo.cellEdgeOffsets = cellOff;
+        topo.cellEdges       = cellEdges;
+
+        const u32 cellSeed = resolveSplineSeedVertex(topo, {SplineTokenKind::Cell, 1u});
+        CHECK(cellSeed == 3u, "U4m resolveSplineSeedVertex resolves cell 1 -> vertex 3");
+        std::vector<u32> conn;
+        CHECK(traverseSplineConnected(Mode::Polygon, topo, std::span<const u32>(&cellSeed, 1u), conn) &&
+              conn == std::vector<u32>({1u}),
+              "U4m traverseSplineConnected isolates island 1 cell only");
+        CHECK(traverseSplineConnected(Mode::Edge, topo, std::span<const u32>(&cellSeed, 1u), conn) &&
+              conn == std::vector<u32>({3u, 4u, 5u}),
+              "U4m traverseSplineConnected isolates island 1 edges");
+
+        // Bowtie mesh (tris 0-1-2 and 2-3-4 share vertex 2; tri 5-6-7 disconnected)
+        const u32 tris[] = {0u, 1u, 2u, 2u, 3u, 4u, 5u, 6u, 7u};
+        std::vector<u32> mv, mf;
+        std::vector<EdgePair> me;
+        const u32 mSeed = 0u;
+        CHECK(traverseMeshConnected(Mode::Polygon, 8u, tris, std::span<const u32>(&mSeed, 1u), &mv, &me, &mf) &&
+              mv == std::vector<u32>({0u, 1u, 2u, 3u, 4u}) &&
+              mf == std::vector<u32>({0u, 1u}) &&
+              me.size() == 6u,
+              "U4m traverseMeshConnected follows vertex-welded bowtie and skips disconnected island");
+
+        // Spline loop cosine continuation across degree-4 junction (straight X continues, perpendicular Y ignored)
+        const Vec3d pts[] = {{-1, 0, 0}, {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}};
+        const u32 lA[] = {0u, 1u, 1u, 1u};
+        const u32 lB[] = {1u, 2u, 3u, 4u};
+        const Vec3d zH[4] = {};
+        std::vector<u32> ls, lv;
+        CHECK(walkSplineLoop(5u, lA, lB, pts, zH, zH, 0u, ls, lv) &&
+              ls == std::vector<u32>({0u, 1u}) && lv == std::vector<u32>({0u, 1u, 2u}),
+              "U4m walkSplineLoop follows straight continuation across degree-4 junction");
+    }
+
+    // 5. Mode switch, Edge->Vertex conversion, gizmo eligibility, pointer priority, click-stack, rect
+    {
+        ModeSwitchInput ms{};
+        ms.prevMode     = Mode::Edge;
+        ms.nextMode     = Mode::Vertex;
+        ms.prevScope    = Scope::Components;
+        ms.targetKind   = TargetKind::Spline;
+        ms.hasOwner     = true;
+        ms.hasSplineSel = true;
+        const ModeSwitchPlan plan = planModeSwitch(ms);
+        CHECK(plan.convertSplineEdgeToVerts && !plan.clearSplineSelection && !plan.flashObjectBounds &&
+              plan.nextScope == Scope::Components && plan.cancelPolygonTools,
+              "U4m planModeSwitch Edge->Vertex preserves spline endpoints with zero bounds flash");
+
+        const u32 sa[] = {0u, 1u}, sb[] = {1u, 2u}, sel[] = {0u, 1u};
+        std::vector<u32> ev;
+        convertSplineSegmentsToVertices(sel, sa, sb, 3u, ev);
+        CHECK(ev == std::vector<u32>({0u, 1u, 2u}), "U4m convertSplineSegmentsToVertices extracts unique endpoints");
+
+        GizmoEligibilityInput gi{};
+        gi.mode = Mode::Vertex; gi.scope = Scope::Components; gi.hasBounds = true;
+        gi.boundsDegenerate = true; gi.isSpline = true; gi.selectedControlCount = 1u; gi.loneSplineHasTangents = false;
+        gi.lastGizmoOp = 2u;
+        auto el = evaluateGizmoEligibility(gi);
+        CHECK(el.visible && el.singleControl && el.allowMove && !el.allowRotate && !el.allowScale && el.resolvedViewDragOp == 0u,
+              "U4m lone hard spline vertex is Move-only");
+        gi.pivotEdit = true; gi.lastGizmoOp = 1u;
+        el = evaluateGizmoEligibility(gi);
+        CHECK(el.allowRotate && !el.allowScale && el.resolvedViewDragOp == 1u,
+              "U4m lone vertex in Pivot Edit allows Rotate but not Scale");
+        gi.pivotEdit = false; gi.loneSplineHasTangents = true; gi.lastGizmoOp = 2u;
+        el = evaluateGizmoEligibility(gi);
+        CHECK(!el.singleControl && el.allowRotate && el.allowScale && el.resolvedViewDragOp == 2u,
+              "U4m lone tangent spline vertex allows Rotate and Scale");
+        gi.polygonToolActive = true;
+        CHECK(!evaluateGizmoEligibility(gi).visible, "U4m polygon tool hides gizmo");
+
+        PointerPriorityInput pi{};
+        pi.mode = Mode::Vertex; pi.hitGizmoScaleArm = true; pi.hitSplineHandle = true;
+        CHECK(resolvePointerPriority(pi) == PointerAction::GizmoExplicitScale,
+              "U4m explicit scale arm beats spline handle");
+        pi.hitGizmoScaleArm = false;
+        CHECK(resolvePointerPriority(pi) == PointerAction::SplineControlDrag,
+              "U4m spline handle beats center gizmo");
+
+        ClickStackQuery cq{};
+        cq.x = 100.0; cq.y = 100.0; cq.prevX = 106.0; cq.prevY = 105.0; // dist^2 = 61 <= 64
+        cq.hasPrev = cq.cameraSame = cq.sceneSame = cq.selectionSame = cq.objectMode = cq.isReplaceOp = true;
+        CHECK(shouldAdvanceClickStack(cq), "U4m click stack advances within 8 CSS px");
+        cq.prevX = 109.0; // dist^2 = 106 > 64
+        CHECK(!shouldAdvanceClickStack(cq), "U4m click stack resets beyond 8 CSS px");
+
+        CHECK(validateSelectionRect(10, 20, 100, 200, 0, 0, 500, 500) == Status::Ok, "U4m valid rect");
+        CHECK(validateSelectionRect(100, 20, 10, 200, 0, 0, 500, 500) == Status::InvalidRect, "U4m inverted rect rejected");
+        CHECK(validateSelectionRect(-1, 20, 100, 200, 0, 0, 500, 500) == Status::OutOfViewport, "U4m OOB rect rejected");
+
+        SoftSelectionConfig scfg{false, 100.0};
+        CHECK(applySoftSelectionUpdate(scfg, true, 0.0) == Status::InvalidRadius && !scfg.enabled && scfg.radiusMm == 100.0,
+              "U4m soft selection rejects zero radius without mutating state");
+        CHECK(applySoftSelectionUpdate(scfg, true, 250.0) == Status::Ok && scfg.enabled && scfg.radiusMm == 250.0,
+              "U4m soft selection updates valid enabled + radius");
+    }
+
+    // 6. Desktop CommandBus integration: spline Edge->Vertex mode switch, selection.invert, empty components:[] parity
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        EntityCreateDesc spDesc{};
+        spDesc.kind = EntityKind::Spline;
+        spDesc.name = "U4mSpline";
+        spDesc.splineData.cage.version = 4;
+        spDesc.splineData.cage.vertices = {{"v0", {0, 0, 0}}, {"v1", {1, 0, 0}}, {"v2", {1, 1, 0}}};
+        spDesc.splineData.cage.segments = {{"s0", 0, 1, {}, {}}, {"s1", 1, 2, {}, {}}};
+        const EntityId spId = sc.createEntity(spDesc);
+        const std::string spHex = sc.guids()[sc.toDense(spId)].toHex();
+
+        EntityCreateDesc grpDesc{};
+        grpDesc.kind = EntityKind::Group;
+        grpDesc.name = "U4mGroup";
+        const EntityId grpId = sc.createEntity(grpDesc);
+        const std::string grpHex = sc.guids()[sc.toDense(grpId)].toHex();
+
+        // Empty components:[] on non-editable group must fail (PWA parity)
+        const std::string badEmpty = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + grpHex + "\"],\"mode\":\"vertex\",\"components\":[]}}",
+            bus, sc);
+        CHECK(badEmpty.find("\"ok\":false") != std::string::npos,
+              "U4m Desktop scene.select rejects empty components:[] on Group");
+
+        // Select spline edge s0, then view.set({mode:'vertex'}) -> converts to v0, v1!
+        const std::string selEdge = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + spHex + "\"],\"mode\":\"edge\",\"components\":[\"s0\"]}}",
+            bus, sc);
+        CHECK(selEdge.find("\"ok\":true") != std::string::npos, "U4m Desktop scene.select spline edge s0");
+        const std::string swVert = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"view.set\",\"args\":{\"mode\":\"vertex\"}}", bus, sc);
+        CHECK(swVert.find("\"ok\":true") != std::string::npos, "U4m Desktop view.set Edge->Vertex");
+        const std::string invV = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"selection.invert\",\"args\":{}}", bus, sc);
+        // After converting s0 -> {v0, v1}, inverting vertices yields ONLY v2!
+        // Note: executeFrameAiJson encodes structured data inside escaped JSON text.
+        CHECK(invV.find("\"ok\":true") != std::string::npos &&
+              invV.find("v2") != std::string::npos &&
+              invV.find("v0") == std::string::npos &&
+              invV.find("v1") == std::string::npos,
+              "U4m Desktop Edge->Vertex converted s0->{v0,v1} and selection.invert yielded only v2");
+
+        // selection.invert in Object mode is a non-destructive no-op
+        editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + spHex + "\"],\"mode\":\"object\"}}",
+            bus, sc);
+        const std::string invObj = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"selection.invert\",\"args\":{}}", bus, sc);
+        CHECK(invObj.find("\"ok\":true") != std::string::npos && sc.selectedCount() == 1u && sc.selectedEntity() == spId,
+              "U4m Desktop selection.invert in Object mode is a no-op");
+
+        // selection.rectangle rejects inverted & out-of-viewport rects
+        const std::string badRect = editor::executeFrameAiJson(
+            "{\"op\":\"call\",\"tool\":\"selection.rectangle\",\"args\":{\"rect\":[100,100,50,50]}}", bus, sc);
+        CHECK(badRect.find("\"ok\":false") != std::string::npos,
+              "U4m Desktop selection.rectangle rejects inverted rect");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -21572,6 +21862,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU4jCopyPasteDuplicate();
     testU4kConvertAndConnect();
     testU4lHistoryAndBatch();
+    testU4mComponentSelection();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

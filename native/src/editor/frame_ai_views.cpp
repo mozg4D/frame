@@ -210,8 +210,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 state->viewShadings[state->activeViewIndex] = canonicalShadingName(viewCode);
             }
             if (newMode) {
-                setLiveSelectionMode(state, *newMode);
-                if (*newMode == "object") state->selectionScope = "objects";
+                comp_sel::Mode nextMode = comp_sel::Mode::Object;
+                if (comp_sel::parseMode(*newMode, nextMode)) {
+                    applyLiveModeSwitch(scene, meshes, state, nextMode);
+                }
             }
             if (const auto* crd = CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
                 const std::string cl = toLowerCopy(*crd);
@@ -1352,22 +1354,22 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     }
                     reqVerts.push_back(static_cast<u32>(vi));
                 }
-                if (!state->softSelEnabled) {
+                bool softEn = state->softSelEnabled;
+                f64 softRadMm = state->softSelRadius;
+                if (state->viewport.getSoftSelection) state->viewport.getSoftSelection(softEn, softRadMm);
+                if (!softEn) {
                     outWeights.assign(reqVerts.size(), 0.0f);
                 } else {
                     std::vector<u32> seeds;
-                    if (state->selectionMode == "vertex" && scene.selectedEntity() == id) {
+                    if (getLiveSelectionMode(state) == "vertex" && scene.selectedEntity() == id) {
                         for (const auto& tok : state->selectedComponents) {
-                            char* ep = nullptr;
-                            const long vi = std::strtol(tok.c_str(), &ep, 10);
-                            if (ep && *ep == '\0' && vi >= 0 && static_cast<u32>(vi) < nVerts) {
-                                seeds.push_back(static_cast<u32>(vi));
-                            }
+                            u32 vi = 0;
+                            if (comp_sel::parseStrictU32(tok, vi) && vi < nVerts) seeds.push_back(vi);
                         }
                     }
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
-                    const f64 radMeters = state->softSelRadius * 0.001;
+                    const f64 radMeters = softRadMm * 0.001;
                     const Mat4d worldM = scene.worldTransforms()[scene.toDense(id)];
                     const std::vector<f32> allWeights = mesh_edit::computeSoftSelectionWeights(topo, seeds, radMeters, &worldM);
                     for (f32 w : allWeights) if (w > 0.0f) ++influenced;
@@ -1375,8 +1377,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     for (u32 vi : reqVerts) outWeights.push_back(vi < allWeights.size() ? allWeights[vi] : 0.0f);
                 }
             }
+            bool repEn = state->softSelEnabled;
+            f64 repRadMm = state->softSelRadius;
+            if (state->viewport.getSoftSelection) state->viewport.getSoftSelection(repEn, repRadMm);
             auto result = CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()},
-                {"enabled", state->softSelEnabled}, {"influenced", influenced}, {"radius", state->softSelRadius},
+                {"enabled", repEn}, {"influenced", influenced}, {"radius", repRadMm},
                 {"falloff", state->softSelFalloff}, {"weights", reply::array()}}, id);
             result.value->bind(result.value->root, "weights", std::move(outWeights),
                 [](f32 weight, auto& target) { reply::assign(target, weight); });

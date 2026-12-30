@@ -523,6 +523,7 @@ function makeFixture(source,{views=[0,1,2],active=1,kinds={},states={},pivotEdit
   env.frameGizmoGeometry=Object.fromEntries(geometryNames.map((name,i)=>{const x=(i%5)*1.8,y=Math.floor(i/5)*1.8;return [name,{positions:new Float32Array([x,y,0,x+1.2,y,0,x,y+1.2,0]),indices:[0,1,2]}];}));
   for(const name of ['gizmoPart','framePointInTriangle','gizmoHit','hideGizmo'])env[name]=compile(extractFunction(source,name),env);
   const resolver=compile(extractFunction(source,'singleSelectedControl'),env);
+  env.FrameWasmCore=globalThis.frameWasm;
   env.singleSelectedControl=()=>{stats.queryCalls++;const value=resolver();stats.queryEvents.push({view:env.viewIndex,camera:cameraId,value});return value;};
   function snapshot(){return plain({states:[...env.gizmoViewStates].sort(([a],[b])=>a-b).map(([i,state])=>[i,state]),svgs:[...env.gizmoViews].sort(([a],[b])=>a-b).map(([i,svg])=>[i,normalizedElement(svg)]),handles:normalizedElement(handles),restored:{viewIndex:env.viewIndex,camera:env.captureCamera(),canvas:env.canvas.fixtureName,lastView:env.lastGizmoState?.view??null,gizmoSvg:env.gizmoSvg?.id??null}});}
   return {env,stats,configuration,draw:compile(extractFunction(source,'drawGizmo'),env),snapshot,resetQueries(){stats.queryCalls=0;stats.segmentEnumerations=0;stats.segmentKeys=0;stats.queryEvents=[];},setStates(next){configuration.states={...next};}};

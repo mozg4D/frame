@@ -200,6 +200,10 @@ struct HostViewportAccessor {
     std::function<bool(bool& outOpen, std::string& outMode, std::vector<u32>& outAxes, u32& outChannels, u32& outSamples, u32& outTriangles)> getCurvesState;
     std::function<std::string()>                                      getEditMode;
     std::function<void(const std::string&)>                           setEditMode;
+    std::function<void(EntityId owner, std::string_view mode, std::span<const std::string> components)> syncComponentSelection{};
+    std::function<bool(EntityId owner, std::string_view mode, std::vector<std::string>& outComponents)> readComponentSelection{};
+    std::function<void(bool enabled, f64 radiusMm)>                   setSoftSelection{};
+    std::function<bool(bool& outEnabled, f64& outRadiusMm)>           getSoftSelection{};
     std::vector<std::filesystem::path> stockSearchRoots{};
     std::function<u32(CanonicalMesh&&)> addStockMesh{};
     // Borrowed for synchronous reads. The main pane outlives the command bus.

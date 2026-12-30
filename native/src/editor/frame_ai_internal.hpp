@@ -1,8 +1,10 @@
 #pragma once
 
 #include "editor/command_bus.hpp"
+#include "editor/component_selection.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
+#include "geometry/cage_resolver.hpp"
 
 #include "core/base64.hpp"
 #include "core/job_system.hpp"
@@ -341,6 +343,196 @@ inline void setLiveSelectionMode(const std::shared_ptr<FrameAiSessionState>& sta
     if (!state) return;
     state->selectionMode = mode;
     if (state->viewport.setEditMode) state->viewport.setEditMode(mode);
+}
+
+inline void syncLiveComponentSelection(const SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state) {
+    if (!state || !state->viewport.syncComponentSelection) return;
+    const std::string liveMode = getLiveSelectionMode(state);
+    state->viewport.syncComponentSelection(scene.selectedEntity(), liveMode, state->selectedComponents);
+}
+
+inline void pullLiveComponentSelection(const SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state) {
+    if (!state || !state->viewport.readComponentSelection) return;
+    const std::string liveMode = getLiveSelectionMode(state);
+    const EntityId sel = scene.selectedEntity();
+    if (liveMode == "object" || !sel.isValid() || !scene.isAlive(sel)) {
+        state->selectedComponents.clear();
+        state->selectionScope = "objects";
+        return;
+    }
+    std::vector<std::string> live;
+    if (state->viewport.readComponentSelection(sel, liveMode, live)) {
+        state->selectedComponents = std::move(live);
+        if (!state->selectedComponents.empty()) state->selectionScope = "components";
+    }
+}
+
+inline void syncLiveSoftSelection(const std::shared_ptr<FrameAiSessionState>& state) {
+    if (!state || !state->viewport.setSoftSelection) return;
+    state->viewport.setSoftSelection(state->softSelEnabled, state->softSelRadius);
+}
+
+struct BuiltSplineTopo {
+    std::vector<std::string>      ownedVIds;
+    std::vector<std::string>      ownedSIds;
+    std::vector<std::string_view> vIds;
+    std::vector<std::string_view> sIds;
+    std::vector<u32>              segA;
+    std::vector<u32>              segB;
+    std::vector<u32>              freeHandleVerts;
+    std::vector<u32>              cellEdgeOffsets;
+    std::vector<u32>              cellEdges;
+    u32                           cellCount = 0;
+
+    comp_sel::SplineCageTopologyView view() const noexcept {
+        comp_sel::SplineCageTopologyView v{};
+        v.vertexIds       = vIds;
+        v.segmentIds      = sIds;
+        v.segA            = segA;
+        v.segB            = segB;
+        v.freeHandleVerts = freeHandleVerts;
+        v.cellCount       = cellCount;
+        v.cellEdgeOffsets = cellEdgeOffsets;
+        v.cellEdges       = cellEdges;
+        return v;
+    }
+
+    static bool build(const SplineCageData& cage, bool withCells, BuiltSplineTopo& out) {
+        out = {};
+        const u32 vc = static_cast<u32>(cage.vertices.size());
+        const u32 sc = static_cast<u32>(cage.segments.size());
+        out.ownedVIds.reserve(vc);
+        out.vIds.reserve(vc);
+        for (u32 i = 0; i < vc; ++i) {
+            out.ownedVIds.push_back(cage.vertices[i].id.empty() ? ("v" + std::to_string(i)) : cage.vertices[i].id);
+        }
+        for (const auto& s : out.ownedVIds) out.vIds.emplace_back(s);
+
+        out.ownedSIds.reserve(sc);
+        out.sIds.reserve(sc);
+        out.segA.reserve(sc);
+        out.segB.reserve(sc);
+        for (u32 i = 0; i < sc; ++i) {
+            out.ownedSIds.push_back(cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : cage.segments[i].id);
+            out.segA.push_back(cage.segments[i].a);
+            out.segB.push_back(cage.segments[i].b);
+        }
+        for (const auto& s : out.ownedSIds) out.sIds.emplace_back(s);
+
+        out.freeHandleVerts.reserve(cage.freeHandles.size());
+        for (const auto& fh : cage.freeHandles) {
+            if (fh.vertex < vc) out.freeHandleVerts.push_back(fh.vertex);
+        }
+
+        if (withCells) {
+            cage_resolver::ResolveOptions options{};
+            options.tolerance *= 0.001;
+            cage_resolver::ResolveResult resolved;
+            if (!cage_resolver::resolveCage(cage, options, resolved, nullptr)) return false;
+            out.cellCount = static_cast<u32>(resolved.fills.size());
+            out.cellEdgeOffsets.reserve(static_cast<size_t>(out.cellCount) + 1u);
+            out.cellEdgeOffsets.push_back(0u);
+            for (const auto& fill : resolved.fills) {
+                for (const auto& loop : fill.loops) {
+                    for (const auto& ref : loop) {
+                        if (ref.edge < sc) out.cellEdges.push_back(ref.edge);
+                    }
+                }
+                out.cellEdgeOffsets.push_back(static_cast<u32>(out.cellEdges.size()));
+            }
+        }
+        return true;
+    }
+};
+
+inline void applyLiveModeSwitch(SceneStore& scene,
+                                const std::vector<CanonicalMesh>* meshes,
+                                const std::shared_ptr<FrameAiSessionState>& state,
+                                comp_sel::Mode nextMode) {
+    if (!state) return;
+    comp_sel::Mode prevMode = comp_sel::Mode::Object;
+    comp_sel::parseMode(getLiveSelectionMode(state), prevMode);
+
+    const auto selIds = scene.selectedEntities();
+    const EntityId sole = (selIds.size() == 1u && scene.isAlive(selIds[0])) ? selIds[0] : EntityId::invalid();
+    comp_sel::TargetKind kind = comp_sel::TargetKind::None;
+    const SplineNodeData* sd = nullptr;
+    if (sole.isValid()) {
+        const EntityKind ek = scene.kinds()[scene.toDense(sole)];
+        if (ek == EntityKind::Spline || ek == EntityKind::SplinePatch) {
+            const SplineNodeData* own = scene.splineData(sole);
+            if (own && !own->cage.vertices.empty()) { sd = own; }
+            else if (ek == EntityKind::SplinePatch) {
+                u32 cnt = 0;
+                for (EntityId ch : scene.childrenOf(sole)) {
+                    if (!scene.isAlive(ch)) continue;
+                    const EntityKind ck = scene.kinds()[scene.toDense(ch)];
+                    if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline || ck == EntityKind::Instance) {
+                        ++cnt;
+                        if (const SplineNodeData* csd = scene.splineData(ch); csd && !csd->cage.vertices.empty()) {
+                            sd = csd;
+                        }
+                    }
+                }
+                if (cnt != 1u) { sd = nullptr; }
+            }
+            if (sd) kind = (ek == EntityKind::SplinePatch) ? comp_sel::TargetKind::SplinePatch : comp_sel::TargetKind::Spline;
+        } else if (ek == EntityKind::Mesh) {
+            kind = comp_sel::TargetKind::Mesh;
+        }
+    }
+
+    comp_sel::ModeSwitchInput in{};
+    in.prevMode     = prevMode;
+    in.nextMode     = nextMode;
+    in.prevScope    = (state->selectionScope == "components") ? comp_sel::Scope::Components : comp_sel::Scope::Objects;
+    in.targetKind   = kind;
+    in.hasOwner     = sole.isValid();
+    in.hasMeshBits  = (kind == comp_sel::TargetKind::Mesh && !state->selectedComponents.empty());
+    in.hasSplineSel = ((kind == comp_sel::TargetKind::Spline || kind == comp_sel::TargetKind::SplinePatch) && !state->selectedComponents.empty());
+
+    const comp_sel::ModeSwitchPlan plan = comp_sel::planModeSwitch(in);
+    if (plan.convertSplineEdgeToVerts && sd) {
+        BuiltSplineTopo bt;
+        BuiltSplineTopo::build(sd->cage, false, bt);
+        std::unordered_map<std::string_view, u32> sMap;
+        for (u32 i = 0; i < static_cast<u32>(bt.sIds.size()); ++i) sMap.emplace(bt.sIds[i], i);
+        std::vector<u32> selSegs;
+        for (const auto& tok : state->selectedComponents) {
+            if (auto it = sMap.find(tok); it != sMap.end()) selSegs.push_back(it->second);
+        }
+        std::vector<u32> verts;
+        comp_sel::convertSplineSegmentsToVertices(selSegs, bt.segA, bt.segB, static_cast<u32>(bt.vIds.size()), verts);
+        state->selectedComponents.clear();
+        state->selectedComponents.reserve(verts.size());
+        for (u32 vi : verts) state->selectedComponents.push_back(bt.ownedVIds[vi]);
+    } else if (plan.convertMeshEdgeToVerts && sole.isValid() && meshes) {
+        const u32 mi = scene.meshIndices()[scene.toDense(sole)];
+        if (mi < meshes->size()) {
+            const u32 nVerts = mesh_edit::LogicalMeshTopology::build((*meshes)[mi]).logicalVertexCount();
+            std::vector<comp_sel::EdgePair> pairs;
+            for (const auto& tok : state->selectedComponents) {
+                comp_sel::EdgePair ep{};
+                if (comp_sel::parseMeshEdgeKey(tok, nVerts, ep)) pairs.push_back(ep);
+            }
+            std::vector<u32> verts;
+            comp_sel::convertEdgePairsToVertices(pairs, verts);
+            state->selectedComponents.clear();
+            state->selectedComponents.reserve(verts.size());
+            for (u32 vi : verts) state->selectedComponents.push_back(std::to_string(vi));
+        } else {
+            state->selectedComponents.clear();
+        }
+    } else if (plan.clearMeshSelection && plan.clearSplineSelection) {
+        state->selectedComponents.clear();
+    } else if ((kind == comp_sel::TargetKind::Mesh && plan.clearMeshSelection) ||
+               ((kind == comp_sel::TargetKind::Spline || kind == comp_sel::TargetKind::SplinePatch) && plan.clearSplineSelection)) {
+        state->selectedComponents.clear();
+    }
+
+    state->selectionScope = (plan.nextScope == comp_sel::Scope::Components) ? "components" : "objects";
+    setLiveSelectionMode(state, std::string(comp_sel::modeName(plan.nextMode)));
+    syncLiveComponentSelection(scene, state);
 }
 
 inline const std::string* lookupMeshStorageHint(const FrameAiSessionState* state, const std::string& guidHex) {

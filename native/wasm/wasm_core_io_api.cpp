@@ -11,6 +11,7 @@
 #include "editor/creation_edit.hpp"
 #include "editor/copy_edit.hpp"
 #include "editor/convert_edit.hpp"
+#include "editor/component_selection.hpp"
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
@@ -3728,4 +3729,505 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_encode_block(
     if (!flags) bestBytes.assign(raw.begin(), raw.end());
     if (outFlagsPtr) *outFlagsPtr = flags;
     return storeBytesResult(std::move(bestBytes));
+}
+
+// ============================================================================
+// Stage U4m: Unified Component Selection & Viewport/Gizmo Selection FSM ABI
+// ============================================================================
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_comp_validate_v1(const uint8_t* data, u32 bytes) {
+    setLastError("");
+    using namespace editor::comp_sel;
+    if (!data || bytes < 40u || !validInputBytes(data, bytes)) {
+        setLastError("Invalid component selection packet");
+        return 0u;
+    }
+    auto readU32 = [&](size_t& cur, u32& out) -> bool {
+        if (cur > bytes || bytes - cur < 4u) return false;
+        std::memcpy(&out, data + cur, 4u);
+        cur += 4u;
+        return true;
+    };
+    auto appendU32 = [](std::vector<u8>& buf, u32 v) {
+        const size_t at = buf.size();
+        buf.resize(at + 4u);
+        std::memcpy(buf.data() + at, &v, 4u);
+    };
+
+    size_t cur = 0u;
+    u32 magic = 0, modeRaw = 0, kindRaw = 0, ownerCount = 0, hasComp = 0;
+    u32 reqCount = 0, vCount = 0, sCount = 0, fhCount = 0, cellCount = 0;
+    if (!readU32(cur, magic) || !readU32(cur, modeRaw) || !readU32(cur, kindRaw) ||
+        !readU32(cur, ownerCount) || !readU32(cur, hasComp) || !readU32(cur, reqCount) ||
+        !readU32(cur, vCount) || !readU32(cur, sCount) || !readU32(cur, fhCount) || !readU32(cur, cellCount)) {
+        setLastError("Invalid component selection packet");
+        return 0u;
+    }
+    if (magic != 0x564C5343u || modeRaw > 3u || kindRaw > 3u || hasComp > 1u) {
+        setLastError("Invalid component selection packet");
+        return 0u;
+    }
+    const auto mode = static_cast<Mode>(modeRaw);
+    const auto kind = static_cast<TargetKind>(kindRaw);
+    const Status reqStatus = validateSelectRequest(mode, ownerCount, kind, hasComp != 0u, reqCount);
+    if (reqStatus != Status::Ok) {
+        std::vector<u8> out;
+        out.reserve(12u);
+        appendU32(out, static_cast<u32>(reqStatus));
+        appendU32(out, 0u);
+        appendU32(out, kInvalidU32);
+        return storeBytesResult(std::move(out));
+    }
+    if (!hasComp || reqCount == 0u) {
+        if (bytes != 40u) {
+            setLastError("Invalid component selection packet");
+            return 0u;
+        }
+        std::vector<u8> out;
+        out.reserve(12u);
+        appendU32(out, static_cast<u32>(Status::Ok));
+        appendU32(out, 0u);
+        appendU32(out, kInvalidU32);
+        return storeBytesResult(std::move(out));
+    }
+
+    if (kind == TargetKind::Mesh) {
+        u32 meshV = 0, meshT = 0;
+        if (!readU32(cur, meshV) || !readU32(cur, meshT)) {
+            setLastError("Invalid mesh selection packet");
+            return 0u;
+        }
+        const u64 need = static_cast<u64>(reqCount) * sizeof(i64);
+        if (need != static_cast<u64>(bytes - cur)) {
+            setLastError("Invalid mesh selection packet");
+            return 0u;
+        }
+        std::vector<i64> req(reqCount);
+        std::memcpy(req.data(), data + cur, static_cast<size_t>(need));
+        std::vector<u32> resolved;
+        u32 badIdx = kInvalidU32;
+        const Status st = validateMeshSelectionBatch(mode, meshV, meshT, req, resolved, &badIdx);
+        std::vector<u8> out;
+        out.reserve(12u + resolved.size() * 4u);
+        appendU32(out, static_cast<u32>(st));
+        appendU32(out, static_cast<u32>(resolved.size()));
+        appendU32(out, badIdx);
+        for (u32 idx : resolved) appendU32(out, idx);
+        return storeBytesResult(std::move(out));
+    }
+
+    // Spline / SplinePatch packed topology + request strings
+    if (static_cast<u64>(fhCount) * 4u > static_cast<u64>(bytes - cur)) {
+        setLastError("Invalid spline selection packet");
+        return 0u;
+    }
+    std::vector<u32> fhVerts(fhCount);
+    if (fhCount) {
+        std::memcpy(fhVerts.data(), data + cur, static_cast<size_t>(fhCount) * 4u);
+        cur += static_cast<size_t>(fhCount) * 4u;
+    }
+    auto readStrings = [&](u32 count, std::vector<std::string_view>& dest) -> bool {
+        // Each string needs at least its 4-byte length prefix
+        if (static_cast<u64>(count) * 4u > static_cast<u64>(bytes - cur)) return false;
+        dest.reserve(count);
+        for (u32 i = 0; i < count; ++i) {
+            u32 len = 0;
+            if (!readU32(cur, len) || static_cast<u64>(len) > static_cast<u64>(bytes - cur)) return false;
+            dest.emplace_back(reinterpret_cast<const char*>(data + cur), len);
+            cur += len;
+        }
+        return true;
+    };
+    std::vector<std::string_view> vIds, sIds, reqToks;
+    if (!readStrings(vCount, vIds) || !readStrings(sCount, sIds) || !readStrings(reqCount, reqToks) || cur != bytes) {
+        setLastError("Invalid spline selection packet");
+        return 0u;
+    }
+    SplineCageTopologyView topo{};
+    topo.vertexIds       = vIds;
+    topo.segmentIds      = sIds;
+    topo.freeHandleVerts = fhVerts;
+    topo.cellCount       = cellCount;
+    std::vector<ResolvedSplineComp> resolved;
+    u32 badIdx = kInvalidU32;
+    const Status st = validateSplineSelectionBatch(mode, topo, reqToks, resolved, &badIdx);
+    std::vector<u8> out;
+    out.reserve(12u + resolved.size() * 8u);
+    appendU32(out, static_cast<u32>(st));
+    appendU32(out, static_cast<u32>(resolved.size()));
+    appendU32(out, badIdx);
+    for (const auto& r : resolved) {
+        appendU32(out, static_cast<u32>(r.kind));
+        appendU32(out, r.index);
+    }
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_comp_mode_switch_v1(const uint8_t* data, u32 bytes) {
+    setLastError("");
+    using namespace editor::comp_sel;
+    if (!data || bytes < 32u || (bytes % 4u) != 0u || !validInputBytes(data, bytes)) {
+        setLastError("Invalid mode switch packet");
+        return 0u;
+    }
+    auto readU32At = [&](size_t idx) -> u32 {
+        u32 v = 0;
+        std::memcpy(&v, data + idx * 4u, 4u);
+        return v;
+    };
+    const u32 prevModeRaw = readU32At(0);
+    const u32 nextModeRaw = readU32At(1);
+    const u32 prevScopeRaw = readU32At(2);
+    const u32 targetKindRaw = readU32At(3);
+    const u32 inFlags     = readU32At(4);
+    const u32 vCount      = readU32At(5);
+    const u32 sCount      = readU32At(6);
+    const u32 selCount    = readU32At(7);
+    if (prevModeRaw > 3u || nextModeRaw > 3u || prevScopeRaw > 1u || targetKindRaw > 3u || (inFlags & ~7u) != 0u) {
+        setLastError("Invalid mode switch packet");
+        return 0u;
+    }
+
+    ModeSwitchInput in{};
+    in.prevMode     = static_cast<Mode>(prevModeRaw);
+    in.nextMode     = static_cast<Mode>(nextModeRaw);
+    in.prevScope    = static_cast<Scope>(prevScopeRaw);
+    in.targetKind   = static_cast<TargetKind>(targetKindRaw);
+    in.hasOwner     = (inFlags & 1u) != 0u;
+    in.hasMeshBits  = (inFlags & 2u) != 0u;
+    in.hasSplineSel = (inFlags & 4u) != 0u;
+
+    const ModeSwitchPlan plan = planModeSwitch(in);
+    std::vector<u32> verts;
+    const size_t tailBytes = bytes - 32u;
+
+    if (sCount > 0u) {
+        const u64 need = (static_cast<u64>(sCount) * 2u + static_cast<u64>(selCount)) * 4u;
+        if (need != tailBytes) {
+            setLastError("Invalid spline edge payload");
+            return 0u;
+        }
+        if (plan.convertSplineEdgeToVerts && selCount > 0u) {
+            std::vector<u32> segA(sCount), segB(sCount), sel(selCount);
+            const u8* p = data + 32u;
+            std::memcpy(segA.data(), p, static_cast<size_t>(sCount) * 4u); p += static_cast<size_t>(sCount) * 4u;
+            std::memcpy(segB.data(), p, static_cast<size_t>(sCount) * 4u); p += static_cast<size_t>(sCount) * 4u;
+            std::memcpy(sel.data(), p, static_cast<size_t>(selCount) * 4u);
+            convertSplineSegmentsToVertices(sel, segA, segB, vCount, verts);
+        }
+    } else if (selCount > 0u) {
+        const u64 need = static_cast<u64>(selCount) * 8u;
+        if (need != tailBytes) {
+            setLastError("Invalid mesh edge payload");
+            return 0u;
+        }
+        if (plan.convertMeshEdgeToVerts) {
+            std::vector<EdgePair> edges(selCount);
+            const u8* p = data + 32u;
+            for (u32 i = 0; i < selCount; ++i) {
+                std::memcpy(&edges[i].a, p + static_cast<size_t>(i) * 8u, 4u);
+                std::memcpy(&edges[i].b, p + static_cast<size_t>(i) * 8u + 4u, 4u);
+            }
+            convertEdgePairsToVertices(edges, verts);
+        }
+    } else if (tailBytes != 0u) {
+        setLastError("Unexpected mode switch trailing bytes");
+        return 0u;
+    }
+
+    const u32 planFlags =
+        (plan.preserveOwner ? 1u : 0u) |
+        (plan.convertMeshEdgeToVerts ? 2u : 0u) |
+        (plan.convertSplineEdgeToVerts ? 4u : 0u) |
+        (plan.clearMeshSelection ? 8u : 0u) |
+        (plan.clearSplineSelection ? 16u : 0u) |
+        (plan.clearTempPivotAndHover ? 32u : 0u) |
+        (plan.cancelPolygonTools ? 64u : 0u) |
+        (plan.flashObjectBounds ? 128u : 0u);
+
+    std::vector<u8> out(16u + verts.size() * 4u);
+    auto writeU32 = [&](size_t idx, u32 v) { std::memcpy(out.data() + idx * 4u, &v, 4u); };
+    writeU32(0, static_cast<u32>(plan.nextMode));
+    writeU32(1, static_cast<u32>(plan.nextScope));
+    writeU32(2, planFlags);
+    writeU32(3, static_cast<u32>(verts.size()));
+    if (!verts.empty()) std::memcpy(out.data() + 16u, verts.data(), verts.size() * 4u);
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_comp_set_op_v1(u32 op, u32 action, const uint8_t* data, u32 bytes) {
+    setLastError("");
+    using namespace editor::comp_sel;
+    if (bytes && (!data || !validInputBytes(data, bytes))) {
+        setLastError("Invalid component set op buffer");
+        return 0u;
+    }
+    auto readU32 = [&](size_t& cur, u32& v) -> bool {
+        if (cur > bytes || bytes - cur < 4u) return false;
+        std::memcpy(&v, data + cur, 4u);
+        cur += 4u;
+        return true;
+    };
+    auto appendU32 = [](std::vector<u8>& buf, u32 v) {
+        const size_t at = buf.size();
+        buf.resize(at + 4u);
+        std::memcpy(buf.data() + at, &v, 4u);
+    };
+
+    if (action == 0u) {
+        // Merge ordered dense u32 indices
+        if (op > 2u || bytes < 8u || (bytes % 4u) != 0u) { setLastError("Invalid merge packet"); return 0u; }
+        size_t cur = 0;
+        u32 curCount = 0, hitCount = 0;
+        if (!readU32(cur, curCount) || !readU32(cur, hitCount)) return 0u;
+        const u64 need = (static_cast<u64>(curCount) + static_cast<u64>(hitCount)) * 4u;
+        if (need != static_cast<u64>(bytes - cur)) { setLastError("Invalid merge packet"); return 0u; }
+        std::vector<u32> state(curCount), hits(hitCount);
+        if (curCount) { std::memcpy(state.data(), data + cur, static_cast<size_t>(curCount) * 4u); cur += static_cast<size_t>(curCount) * 4u; }
+        if (hitCount) { std::memcpy(hits.data(), data + cur, static_cast<size_t>(hitCount) * 4u); }
+        mergeOrderedIndices(state, hits, static_cast<SetOp>(op));
+        std::vector<u8> out;
+        out.reserve(4u + state.size() * 4u);
+        appendU32(out, static_cast<u32>(state.size()));
+        for (u32 v : state) appendU32(out, v);
+        return storeBytesResult(std::move(out));
+    }
+
+    if (action == 1u) {
+        // Invert selection in [0..universeCount)
+        if (op > 3u || bytes < 8u || (bytes % 4u) != 0u) { setLastError("Invalid invert packet"); return 0u; }
+        size_t cur = 0;
+        u32 universe = 0, curCount = 0;
+        if (!readU32(cur, universe) || !readU32(cur, curCount)) return 0u;
+        if (universe > (1u << 26)) { setLastError("Invert universe exceeds limit"); return 0u; }
+        if (static_cast<u64>(curCount) * 4u != static_cast<u64>(bytes - cur)) { setLastError("Invalid invert packet"); return 0u; }
+        std::vector<u32> current(curCount);
+        if (curCount) std::memcpy(current.data(), data + cur, static_cast<size_t>(curCount) * 4u);
+        std::vector<u32> inv;
+        const bool applied = invertMeshSelection(static_cast<Mode>(op), universe, current, inv);
+        std::vector<u8> out;
+        out.reserve(8u + inv.size() * 4u);
+        appendU32(out, applied ? 1u : 0u);
+        appendU32(out, static_cast<u32>(inv.size()));
+        for (u32 v : inv) appendU32(out, v);
+        return storeBytesResult(std::move(out));
+    }
+
+    if (action == 2u) {
+        // Spline connected BFS
+        if (op > 3u || bytes < 20u || (bytes % 4u) != 0u) { setLastError("Invalid spline connected packet"); return 0u; }
+        size_t cur = 0;
+        u32 vCount = 0, sCount = 0, cellCount = 0, cellEdgeCount = 0, seedCount = 0;
+        if (!readU32(cur, vCount) || !readU32(cur, sCount) || !readU32(cur, cellCount) ||
+            !readU32(cur, cellEdgeCount) || !readU32(cur, seedCount)) return 0u;
+        if (vCount > (1u << 26) || sCount > (1u << 26) || cellCount > (1u << 26)) {
+            setLastError("Spline connected counts exceed limit");
+            return 0u;
+        }
+        const u64 offsetWords = cellCount > 0u ? (static_cast<u64>(cellCount) + 1u) : 0u;
+        const u64 needWords = static_cast<u64>(sCount) * 2u + offsetWords + static_cast<u64>(cellEdgeCount) + static_cast<u64>(seedCount);
+        if (needWords * 4u != static_cast<u64>(bytes - cur)) { setLastError("Invalid spline connected packet"); return 0u; }
+        std::vector<u32> segA(sCount), segB(sCount), cellOffsets(static_cast<size_t>(offsetWords)), cellEdges(cellEdgeCount), seeds(seedCount);
+        if (sCount) { std::memcpy(segA.data(), data + cur, static_cast<size_t>(sCount) * 4u); cur += static_cast<size_t>(sCount) * 4u; }
+        if (sCount) { std::memcpy(segB.data(), data + cur, static_cast<size_t>(sCount) * 4u); cur += static_cast<size_t>(sCount) * 4u; }
+        if (offsetWords) { std::memcpy(cellOffsets.data(), data + cur, static_cast<size_t>(offsetWords) * 4u); cur += static_cast<size_t>(offsetWords) * 4u; }
+        if (cellEdgeCount) { std::memcpy(cellEdges.data(), data + cur, static_cast<size_t>(cellEdgeCount) * 4u); cur += static_cast<size_t>(cellEdgeCount) * 4u; }
+        if (seedCount) { std::memcpy(seeds.data(), data + cur, static_cast<size_t>(seedCount) * 4u); }
+        SplineCageTopologyView topo{};
+        topo.vertexCount     = vCount;
+        topo.segmentCount    = sCount;
+        topo.segA            = segA;
+        topo.segB            = segB;
+        topo.cellCount       = cellCount;
+        topo.cellEdgeOffsets = cellOffsets;
+        topo.cellEdges       = cellEdges;
+        std::vector<u32> items;
+        const bool found = traverseSplineConnected(static_cast<Mode>(op), topo, seeds, items);
+        std::vector<u8> out;
+        out.reserve(8u + items.size() * 4u);
+        appendU32(out, found ? 1u : 0u);
+        appendU32(out, static_cast<u32>(items.size()));
+        for (u32 v : items) appendU32(out, v);
+        return storeBytesResult(std::move(out));
+    }
+
+    if (action == 3u) {
+        // Spline loop walk (op = seedSeg)
+        if (bytes < 8u) { setLastError("Invalid spline loop packet"); return 0u; }
+        size_t cur = 0;
+        u32 vCount = 0, sCount = 0;
+        if (!readU32(cur, vCount) || !readU32(cur, sCount)) return 0u;
+        const u64 posBytes = static_cast<u64>(vCount) * 24u;
+        const u64 hBytes   = static_cast<u64>(sCount) * 24u;
+        const u64 endBytes = static_cast<u64>(sCount) * 4u;
+        const u64 need     = posBytes + hBytes * 2u + endBytes * 2u;
+        if (need != static_cast<u64>(bytes - cur)) { setLastError("Invalid spline loop packet"); return 0u; }
+        std::vector<Vec3d> pos(vCount), ha(sCount), hb(sCount);
+        std::vector<u32> segA(sCount), segB(sCount);
+        if (vCount) { std::memcpy(pos.data(), data + cur, static_cast<size_t>(posBytes)); cur += static_cast<size_t>(posBytes); }
+        if (sCount) { std::memcpy(ha.data(),  data + cur, static_cast<size_t>(hBytes));   cur += static_cast<size_t>(hBytes); }
+        if (sCount) { std::memcpy(hb.data(),  data + cur, static_cast<size_t>(hBytes));   cur += static_cast<size_t>(hBytes); }
+        if (sCount) { std::memcpy(segA.data(), data + cur, static_cast<size_t>(endBytes)); cur += static_cast<size_t>(endBytes); }
+        if (sCount) { std::memcpy(segB.data(), data + cur, static_cast<size_t>(endBytes)); }
+        std::vector<u32> outSegs, outVerts;
+        const bool found = walkSplineLoop(vCount, segA, segB, pos, ha, hb, op, outSegs, outVerts);
+        std::vector<u8> out;
+        out.reserve(12u + (outSegs.size() + outVerts.size()) * 4u);
+        appendU32(out, found ? 1u : 0u);
+        appendU32(out, static_cast<u32>(outSegs.size()));
+        appendU32(out, static_cast<u32>(outVerts.size()));
+        for (u32 s : outSegs) appendU32(out, s);
+        for (u32 v : outVerts) appendU32(out, v);
+        return storeBytesResult(std::move(out));
+    }
+
+    if (action == 4u) {
+        // Parse strict mesh edge key "a:b" (op = vertexCount)
+        const std::string_view tok = bytes ? std::string_view(reinterpret_cast<const char*>(data), bytes) : std::string_view{};
+        EdgePair pair{};
+        const bool ok = parseMeshEdgeKey(tok, op, pair);
+        std::vector<u8> out;
+        out.reserve(12u);
+        appendU32(out, ok ? 1u : 0u);
+        appendU32(out, ok ? pair.a : kInvalidU32);
+        appendU32(out, ok ? pair.b : kInvalidU32);
+        return storeBytesResult(std::move(out));
+    }
+
+    if (action == 5u) {
+        // Soft selection config update (op = nextEnabled 0|1)
+        if (op > 1u || bytes != 24u) { setLastError("Invalid soft selection packet"); return 0u; }
+        u32 hasRadius = 0, curEnabled = 0;
+        f64 curRadius = 100.0, nextRadius = 100.0;
+        std::memcpy(&hasRadius, data + 0u, 4u);
+        std::memcpy(&curEnabled, data + 4u, 4u);
+        std::memcpy(&curRadius, data + 8u, 8u);
+        std::memcpy(&nextRadius, data + 16u, 8u);
+        if (hasRadius > 1u || curEnabled > 1u) { setLastError("Invalid soft selection packet"); return 0u; }
+        SoftSelectionConfig cfg{curEnabled != 0u, curRadius};
+        const Status st = applySoftSelectionUpdate(cfg, op != 0u, hasRadius ? std::optional<f64>(nextRadius) : std::nullopt);
+        std::vector<u8> out(16u);
+        const u32 stU = static_cast<u32>(st);
+        const u32 enU = cfg.enabled ? 1u : 0u;
+        std::memcpy(out.data() + 0u, &stU, 4u);
+        std::memcpy(out.data() + 4u, &enU, 4u);
+        std::memcpy(out.data() + 8u, &cfg.radiusMm, 8u);
+        return storeBytesResult(std::move(out));
+    }
+
+    setLastError("Unknown component set op action");
+    return 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_viewport_sel_policy_v1(u32 queryKind, const uint8_t* data, u32 bytes) {
+    setLastError("");
+    using namespace editor::comp_sel;
+    if (!data || !validInputBytes(data, bytes)) {
+        setLastError("Invalid viewport policy buffer");
+        return kInvalidU32;
+    }
+
+    if (queryKind == 0u) {
+        // Gizmo eligibility (16 bytes)
+        if (bytes != 16u) { setLastError("Invalid gizmo eligibility packet"); return kInvalidU32; }
+        u32 w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        std::memcpy(&w0, data + 0u, 4u);
+        std::memcpy(&w1, data + 4u, 4u);
+        std::memcpy(&w2, data + 8u, 4u);
+        std::memcpy(&w3, data + 12u, 4u);
+        const u32 modeRaw  = w0 & 0xFFu;
+        const u32 scopeRaw = (w0 >> 8u) & 0xFFu;
+        const u32 opRaw    = (w0 >> 16u) & 0xFFu;
+        if (modeRaw > 3u || scopeRaw > 1u || opRaw > 2u || w3 != 0u) {
+            setLastError("Invalid gizmo eligibility fields");
+            return kInvalidU32;
+        }
+        GizmoEligibilityInput in{};
+        in.mode                  = static_cast<Mode>(modeRaw);
+        in.scope                 = static_cast<Scope>(scopeRaw);
+        in.lastGizmoOp           = static_cast<u8>(opRaw);
+        in.pivotEdit             = (w1 & (1u << 0u)) != 0u;
+        in.polygonToolActive     = (w1 & (1u << 1u)) != 0u;
+        in.viewIsMainPersp       = (w1 & (1u << 2u)) != 0u;
+        in.soleSelectedIsCam     = (w1 & (1u << 3u)) != 0u;
+        in.hasBounds             = (w1 & (1u << 4u)) != 0u;
+        in.boundsDegenerate      = (w1 & (1u << 5u)) != 0u;
+        in.isMotionKey           = (w1 & (1u << 6u)) != 0u;
+        in.isSpline              = (w1 & (1u << 7u)) != 0u;
+        in.loneSplineHasTangents = (w1 & (1u << 8u)) != 0u;
+        in.selectedControlCount  = w2;
+        const GizmoEligibility g = evaluateGizmoEligibility(in);
+        return (g.visible ? 1u : 0u) |
+               (g.singleControl ? 2u : 0u) |
+               (g.allowMove ? 4u : 0u) |
+               (g.allowRotate ? 8u : 0u) |
+               (g.allowScale ? 16u : 0u) |
+               (static_cast<u32>(g.resolvedViewDragOp) << 8u);
+    }
+
+    if (queryKind == 1u) {
+        // Pointer priority (8 bytes)
+        if (bytes != 8u) { setLastError("Invalid pointer priority packet"); return kInvalidU32; }
+        u32 modeRaw = 0, fl = 0;
+        std::memcpy(&modeRaw, data + 0u, 4u);
+        std::memcpy(&fl, data + 4u, 4u);
+        if (modeRaw > 3u) { setLastError("Invalid pointer priority mode"); return kInvalidU32; }
+        PointerPriorityInput in{};
+        in.mode                  = static_cast<Mode>(modeRaw);
+        in.isAltDown             = (fl & (1u << 0u)) != 0u;
+        in.isCtrlOrMeta          = (fl & (1u << 1u)) != 0u;
+        in.isShift               = (fl & (1u << 2u)) != 0u;
+        in.toolActive            = (fl & (1u << 3u)) != 0u;
+        in.isOrthoView           = (fl & (1u << 4u)) != 0u;
+        in.hitGizmoScaleArm      = (fl & (1u << 5u)) != 0u;
+        in.hitGizmoOther         = (fl & (1u << 6u)) != 0u;
+        in.hitSceneHelper        = (fl & (1u << 7u)) != 0u;
+        in.hitSplineHandle       = (fl & (1u << 8u)) != 0u;
+        in.hitSplineVertex       = (fl & (1u << 9u)) != 0u;
+        in.hitSplineSelected     = (fl & (1u << 10u)) != 0u;
+        in.hitPolyVertexSelected = (fl & (1u << 11u)) != 0u;
+        return static_cast<u32>(resolvePointerPriority(in));
+    }
+
+    if (queryKind == 2u) {
+        // Click-stack & component miss (40 bytes)
+        if (bytes != 40u) { setLastError("Invalid click/miss policy packet"); return kInvalidU32; }
+        f64 xy[4]{};
+        u32 fl = 0, mo = 0;
+        std::memcpy(xy, data + 0u, 32u);
+        std::memcpy(&fl, data + 32u, 4u);
+        std::memcpy(&mo, data + 36u, 4u);
+        const u32 modeRaw = mo & 0xFFu;
+        const u32 opRaw   = (mo >> 8u) & 0xFFu;
+        if (modeRaw > 3u || opRaw > 2u) { setLastError("Invalid click/miss fields"); return kInvalidU32; }
+        ClickStackQuery q{};
+        q.x               = xy[0];
+        q.y               = xy[1];
+        q.prevX           = xy[2];
+        q.prevY           = xy[3];
+        q.hasPrev         = (fl & (1u << 0u)) != 0u;
+        q.cameraSame      = (fl & (1u << 1u)) != 0u;
+        q.sceneSame       = (fl & (1u << 2u)) != 0u;
+        q.selectionSame   = (fl & (1u << 3u)) != 0u;
+        q.objectMode      = (fl & (1u << 4u)) != 0u;
+        q.isReplaceOp     = (fl & (1u << 5u)) != 0u;
+        q.prevTransparent = (fl & (1u << 6u)) != 0u;
+        q.linesOnly       = (fl & (1u << 7u)) != 0u;
+        const bool advance = shouldAdvanceClickStack(q);
+        const auto miss = resolveComponentMiss(
+            static_cast<Mode>(modeRaw), static_cast<SetOp>(opRaw),
+            (fl & (1u << 8u)) != 0u, (fl & (1u << 9u)) != 0u, (fl & (1u << 10u)) != 0u);
+        return (advance ? 1u : 0u) | (static_cast<u32>(miss) << 8u);
+    }
+
+    if (queryKind == 3u) {
+        // Validate selection rect (64 bytes = 8 f64s)
+        if (bytes != 64u) { setLastError("Invalid rect validation packet"); return kInvalidU32; }
+        f64 v[8]{};
+        std::memcpy(v, data, 64u);
+        return static_cast<u32>(validateSelectionRect(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]));
+    }
+
+    setLastError("Unknown viewport policy query");
+    return kInvalidU32;
 }

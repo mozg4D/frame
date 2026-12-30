@@ -973,6 +973,55 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.orderSelection(', 'function selectionInfo()'),
         'Order requested objects by authored row. Keep primary focus independent of that order through API and Browser clicks.',
         'U2.2', 'shared')
+    add('scene.select', 'portable component selection and mode switching',
+        locate(sources, 'editor/component_selection.cpp', 'validateSelectRequest(', 'validateSplineSelectionBatch(', 'validateMeshSelectionBatch(', 'planModeSwitch(') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'comp_sel::validateSelectRequest(', 'comp_sel::validateSplineSelectionBatch(', 'comp_sel::validateMeshSelectionBatch(') +
+        locate(sources, 'editor/frame_ai_internal.hpp', 'applyLiveModeSwitch(', 'comp_sel::planModeSwitch(') +
+        locate(sources, APP, 'editor::comp_sel::planModeSwitch(', 'editor::comp_sel::convertSplineSegmentsToVertices(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_comp_validate_v1(', 'frame_wasm_comp_mode_switch_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.validateComponentSelect(', 'FrameWasmCore.planModeSwitch(', 'ex.frame_wasm_comp_validate_v1(', 'ex.frame_wasm_comp_mode_switch_v1('),
+        'Validate spline/mesh component batches (including colon IDs and empty components:[]), plan mode transitions and convert Edge->Vertex endpoints for both meshes and splines.',
+        'U4m', 'shared')
+    add('selection.invert', 'portable component invert and set operations',
+        locate(sources, 'editor/component_selection.cpp', 'invertSplineSelection(', 'invertMeshSelection(', 'mergeOrderedIndices(', 'mergeOrderedStrings(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'comp_sel::invertSplineSelection(', 'comp_sel::invertMeshSelection(', 'comp_sel::mergeOrderedStrings(') +
+        locate(sources, APP, 'editor::comp_sel::invertSplineSelection(', 'editor::comp_sel::invertMeshSelection(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_comp_set_op_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.invertSelectionIndices(', 'globalThis.frameWasm.mergeSelectionKeys(', 'ex.frame_wasm_comp_set_op_v1('),
+        'Share order-preserving Replace/Add/Toggle set merging, Object-mode invert no-op, spline vertex/edge/cell invert and mesh invert decisions.',
+        'U4m', 'shared')
+    add('selection.loop', 'portable edge-key validation and spline loop walk',
+        locate(sources, 'editor/component_selection.cpp', 'parseMeshEdgeKey(', 'walkSplineLoop(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'comp_sel::parseMeshEdgeKey(') +
+        locate(sources, APP, 'editor::comp_sel::walkSplineLoop(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'parseMeshEdgeKey(', 'walkSplineLoop(') +
+        locate(sources, WEB, 'globalThis.frameWasm.splineLoop(', 'ex.frame_wasm_comp_set_op_v1(0x7fffffff,4,'),
+        'Share strict unsigned mesh edge-key parsing and cosine -0.7071 outgoing-tangent spline loop traversal.',
+        'U4m', 'shared')
+    add('selection.pick', 'portable connected traversal and click-stack policy',
+        locate(sources, 'editor/component_selection.cpp', 'traverseSplineConnected(', 'traverseMeshConnected(', 'shouldAdvanceClickStack(', 'evaluateGizmoEligibility(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'comp_sel::traverseSplineConnected(', 'comp_sel::traverseMeshConnected(') +
+        locate(sources, 'editor/selection_tools.cpp', 'comp_sel::shouldAdvanceClickStack(') +
+        locate(sources, 'editor/transform_gizmo.cpp', 'comp_sel::evaluateGizmoEligibility(') +
+        locate(sources, APP, 'editor::comp_sel::traverseSplineConnected(', 'editor::comp_sel::evaluateGizmoEligibility(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_viewport_sel_policy_v1(') +
+        locate(sources, WEB, 'globalThis.frameWasm.splineConnected(', 'FrameWasmCore.clickStackAndMiss(', 'FrameWasmCore.gizmoEligibility(', 'ex.frame_wasm_viewport_sel_policy_v1('),
+        'Share spline/mesh connected BFS, 8 CSS px click-stack invariance and gizmo eligibility across both hosts.',
+        'U4m', 'shared')
+    add('selection.rectangle', 'portable marquee rect validation and spline marquee filter',
+        locate(sources, 'editor/component_selection.cpp', 'validateSelectionRect(', 'filterSplineMarquee(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'comp_sel::validateSelectionRect(', 'comp_sel::filterSplineMarquee(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'validateSelectionRect(') +
+        locate(sources, WEB, 'FrameWasmCore.validateSelectionRect('),
+        'Validate non-empty in-viewport marquee rects and share spline vertex/edge/cell marquee filtering while excluding non-mesh helpers.',
+        'U4m', 'shared')
+    add('selection.soft', 'portable soft selection configuration',
+        locate(sources, 'editor/component_selection.cpp', 'applySoftSelectionUpdate(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'comp_sel::applySoftSelectionUpdate(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'applySoftSelectionUpdate(') +
+        locate(sources, WEB, 'FrameWasmCore.softSelectionConfig('),
+        'Enforce finite positive soft-selection radius and synchronize AI and live viewport soft-selection configuration.',
+        'U4m', 'shared')
     add('view.solo', 'portable Solo state and effective visibility',
         locate(sources, 'editor/solo_edit.cpp', 'Status SoloState::set(', 'bool projectSoloVisibility(') +
         locate(sources, 'scene/scene_store.cpp', 'editor::solo::Status SceneStore::setSolo(', 'solo_.prune(') +

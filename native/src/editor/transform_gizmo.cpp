@@ -1,4 +1,5 @@
 #include "editor/transform_gizmo.hpp"
+#include "editor/component_selection.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -238,8 +239,18 @@ void buildProjectedFrameGizmoShapes(Vec3d pivotWorld,
 } // namespace
 
 GizmoPart TransformGizmo::resolveViewDragPart(bool allowScale, bool allowRotate) const {
-    if (lastGizmoOp_ == GizmoOp::Rotate && allowRotate) return GizmoPart::RotateScreen;
-    if (lastGizmoOp_ == GizmoOp::Scale && allowScale && !pivotEdit_) return GizmoPart::ScaleUniform;
+    comp_sel::GizmoEligibilityInput in{};
+    in.mode                 = (!allowScale && !allowRotate) ? comp_sel::Mode::Vertex : comp_sel::Mode::Object;
+    in.scope                = (!allowScale && !allowRotate) ? comp_sel::Scope::Components : comp_sel::Scope::Objects;
+    in.pivotEdit            = pivotEdit_;
+    in.hasBounds            = true;
+    in.boundsDegenerate     = !allowScale && (!allowRotate || pivotEdit_);
+    in.selectedControlCount = (!allowScale && (!allowRotate || pivotEdit_)) ? 1u : 2u;
+    in.lastGizmoOp          = (lastGizmoOp_ == GizmoOp::Rotate) ? 1u
+                            : (lastGizmoOp_ == GizmoOp::Scale ? 2u : 0u);
+    const comp_sel::GizmoEligibility el = comp_sel::evaluateGizmoEligibility(in);
+    if (el.resolvedViewDragOp == 1u && allowRotate) return GizmoPart::RotateScreen;
+    if (el.resolvedViewDragOp == 2u && allowScale)  return GizmoPart::ScaleUniform;
     return GizmoPart::MoveScreen;
 }
 

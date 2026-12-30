@@ -936,6 +936,27 @@ def require_transfer_links(pc, web, objects, functions, exports, refs, *, merge_
     return proof
 
 
+def require_component_selection_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 component selection, mode switching and viewport/gizmo FSM linkage."""
+    desktop_syms = ('frame::editor::comp_sel::validateSplineSelectionBatch',
+                    'frame::editor::comp_sel::traverseSplineConnected')
+    abis = ('frame_wasm_comp_validate_v1',
+            'frame_wasm_comp_mode_switch_v1',
+            'frame_wasm_comp_set_op_v1',
+            'frame_wasm_viewport_sel_policy_v1')
+    needed_objs = {'component_selection.cpp', 'frame_ai_tools.cpp', 'frame_ai_editing.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable component selection / viewport FSM link evidence')
+    return dict(desktop=desktop_syms[0], implementation=desktop_syms[0],
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                wasmValidateStandalone='frame::editor::comp_sel::validateSplineSelectionBatch' in web,
+                wasmLoopStandalone='frame::editor::comp_sel::walkSplineLoop' in web,
+                wasmConnectedStandalone='frame::editor::comp_sel::traverseSplineConnected' in web)
+
+
 def require_history_edit_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 compact history payloads, JournalLedger and batch v4 path/receipt linkage."""
     # MSVC LTCG may inline single-caller helpers (computeBudgetEvictionPrefix,
@@ -1213,6 +1234,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    copyEdit=require_copy_links(pc, web, objects, functions, exports, refs),
                    convertEdit=require_convert_links(pc, web, objects, functions, exports, refs),
                    historyEdit=require_history_edit_links(pc, web, objects, functions, exports, refs),
+                   componentSelection=require_component_selection_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

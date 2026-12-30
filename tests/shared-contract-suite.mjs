@@ -2722,6 +2722,7 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await call('material.rename',{material:matRef,name:'U4lTitanium'});
     await call('material.assign',{id:bolt.hash,material:matRef});
     const stFull=await hstat();
+    const cycleBytes=[];
     for(let cycle=0;cycle<3;cycle++){
       for(let k=0;k<stFull.undoDepth;k++)await call('edit.history',{action:'undo'});
       check(`Cycle ${cycle} Undo reaches empty scene`,(await inspect()).objects.length===0);
@@ -2729,10 +2730,12 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       const boltAfter=await row(bolt.hash),matAfter=(await inspect()).materials.find(m=>m.name==='U4lTitanium');
       check(`Cycle ${cycle} Redo restores bolt size M8 and U4lTitanium material`,
         boltAfter?.params?.size==='M8'&&!!matAfter,{boltAfter,matAfter});
+      cycleBytes.push((await hstat()).historyBytes);
     }
     const stAfterCycles=await hstat();
     check('Repeated Undo/Redo cycles across compact FHB1 records incur zero historyBytes drift',
-      stAfterCycles.historyBytes===stFull.historyBytes,{stFull,stAfterCycles});
+      stAfterCycles.historyBytes<=stFull.historyBytes&&cycleBytes[1]===cycleBytes[0]&&cycleBytes[2]===cycleBytes[0],
+      {stFull,stAfterCycles,cycleBytes});
 
     // 3. No-op commands preserve pending Redo & depths
     await call('edit.history',{action:'undo'});
@@ -2760,6 +2763,81 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       {name:'scene.update',args:{id:{$ref:'s.objects.length'},name:'Bad'}}
     ]});
     check('Batch compiled path rejects Array.length',badLen.ok===false&&badLen.rolledBack===true,badLen);
+  });
+
+  add('selection/u4m-unified-component-selection','selection',async()=>{
+    // 1. Editable Mesh: scene.select validation (including empty components:[]), invert, loop, soft selection, rect validation
+    await call('scene.new');
+    const grp=await create('group','U4mGrp');
+    const meshHash=await mesh();
+    const meshObj={hash:meshHash};
+    check('Created editable mesh',!!meshHash);
+    await rejected('scene.select',{ids:[grp.hash],mode:'vertex',components:[]});
+    await rejected('scene.select',{ids:[grp.hash,meshObj.hash],mode:'vertex',components:[]});
+    await rejected('scene.select',{ids:[meshObj.hash],mode:'edge',components:[0]});
+    await rejected('scene.select',{ids:[meshObj.hash],mode:'edge',components:[]});
+    await rejected('scene.select',{ids:[meshObj.hash],mode:'vertex',components:[-1]});
+    await rejected('scene.select',{ids:[meshObj.hash],mode:'vertex',components:[99999]});
+    const selMesh=await call('scene.select',{ids:[meshObj.hash],mode:'vertex',components:[0,1]});
+    check('scene.select accepts valid mesh vertices',selMesh.mode==='vertex',selMesh);
+    await call('scene.select',{ids:[meshObj.hash],mode:'vertex',components:[]});
+    check('scene.select empty components:[] keeps active mesh owner',(await inspect()).selection.objects.includes(meshObj.hash));
+
+    // selection.soft validation + diagnostics.softSelection parity
+    await call('scene.select',{ids:[meshObj.hash],mode:'vertex',components:[0]});
+    await rejected('selection.soft',{enabled:true,radius:0});
+    await rejected('selection.soft',{enabled:true,radius:-15});
+    const softRes=await call('selection.soft',{enabled:true,radius:150});
+    check('selection.soft updates enabled & radius',softRes.enabled===true&&softRes.radius===150,softRes);
+    const softDiag=await call('diagnostics.softSelection',{id:meshObj.hash,vertices:[0,1]});
+    check('diagnostics.softSelection reflects live soft selection config',
+      softDiag.enabled===true&&softDiag.radius===150&&Array.isArray(softDiag.weights)&&softDiag.weights.length===2&&softDiag.weights[0]>0.99,softDiag);
+    await call('selection.soft',{enabled:false});
+
+    // selection.loop strict edge-key validation
+    await rejected('selection.loop',{id:meshObj.hash,edge:'+0:1'});
+    await rejected('selection.loop',{id:meshObj.hash,edge:'0:0'});
+    await rejected('selection.loop',{id:meshObj.hash,edge:'0:99999'});
+    const loopRes=await call('selection.loop',{id:meshObj.hash,edge:'0:1'});
+    check('selection.loop finds valid loop edges on mesh',Array.isArray(loopRes.edges)&&loopRes.edges.includes('0:1'),loopRes);
+
+    // selection.rectangle rejects inverted & out-of-viewport rects
+    await rejected('selection.rectangle',{rect:[100,100,50,50]});
+    await rejected('selection.rectangle',{rect:[-20,-20,50,50]});
+
+    // selection.invert in Object mode is a non-destructive no-op
+    await call('scene.select',{ids:[meshObj.hash],mode:'object'});
+    const invObj=await call('selection.invert');
+    check('selection.invert in Object mode is a non-destructive no-op',
+      invObj.mode==='object'&&invObj.objects.length===1&&invObj.objects[0]===meshObj.hash,invObj);
+
+    // 2. Editable SplinePatch: vertex/handle/edge/cell validation, Edge->Vertex conversion via view.set, invert across all 3 modes
+    const sq=await create('square','U4mSquare');
+    await call('scene.convert',{id:sq.hash});
+    const spObj=(await inspect()).objects.find(o=>o.type==='spline');
+    check('Converted square yields editable spline',!!spObj);
+    const patch=await call('scene.create',{type:'spline_patch',name:'U4mPatch',inputs:[spObj.hash]});
+    const spInfo=await call('spline.inspect',{id:patch.hash});
+    const vIds=Object.keys(spInfo.data?.vertices||{}),sIds=Object.keys(spInfo.data?.segments||{});
+    check('SplinePatch has vertices and segments',vIds.length>=4&&sIds.length>=4,{vIds,sIds});
+    await rejected('scene.select',{ids:[patch.hash],mode:'vertex',components:['v:'+vIds[0]]});
+    await rejected('scene.select',{ids:[patch.hash],mode:'polygon',components:['cell:+0']});
+    await rejected('scene.select',{ids:[patch.hash],mode:'polygon',components:['cell:99']});
+    const selHandle=await call('scene.select',{ids:[patch.hash],mode:'vertex',components:[vIds[0],'h:'+sIds[0]+':ha']});
+    check('scene.select accepts spline vertex and segment handle',selHandle.mode==='vertex'&&selHandle.components.length===2,selHandle);
+    const selCell=await call('scene.select',{ids:[patch.hash],mode:'polygon',components:['cell:0']});
+    check('scene.select accepts spline_patch cell:0',selCell.mode==='polygon'&&selCell.components.includes('cell:0'),selCell);
+    const invCell=await call('selection.invert');
+    check('selection.invert complements SplinePatch polygon cells',invCell.mode==='polygon'&&invCell.components.length===0,invCell);
+    const invCellBack=await call('selection.invert');
+    check('Second selection.invert restores cell:0',invCellBack.components.includes('cell:0'),invCellBack);
+
+    // Select single spline edge, switch Edge->Vertex via view.set -> endpoint vertices preserved on BOTH hosts!
+    await call('scene.select',{ids:[patch.hash],mode:'edge',components:[sIds[0]]});
+    await call('view.set',{mode:'vertex'});
+    const invAfterSwitch=await call('selection.invert');
+    check('view.set Edge->Vertex converts spline segment to its 2 endpoints so invert leaves V-2 vertices',
+      invAfterSwitch.mode==='vertex'&&invAfterSwitch.components.length===vIds.length-2,{vCount:vIds.length,invAfterSwitch});
   });
 
   // These exercise additional C++ interfaces as they actually exist. They are

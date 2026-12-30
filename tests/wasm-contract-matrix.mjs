@@ -2391,6 +2391,88 @@ export async function wasmContractMatrix() {
     }
   });
 
+  await check('U4m component selection, mode switch, set ops and viewport/gizmo policy ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    // 1. validateComponentSelect (mesh + spline + colon IDs + empty components:[] + negative guards)
+    const spData = {
+      vertices: { v0: [0, 0, 0], 'v:c': [1, 0, 0], v2: [2, 0, 0], v3: [1, 1, 0], v4: [1, -1, 0] },
+      segments: {
+        'seg:0': { id: 'seg:0', a: 'v0', b: 'v:c', ha: [0, 0, 0], hb: [0, 0, 0] },
+        'seg:1': { id: 'seg:1', a: 'v:c', b: 'v2', ha: [0, 0, 0], hb: [0, 0, 0] },
+        sUp:     { id: 'sUp',   a: 'v:c', b: 'v3', ha: [0, 0, 0], hb: [0, 0, 0] },
+        sDn:     { id: 'sDn',   a: 'v:c', b: 'v4', ha: [0, 0, 0], hb: [0, 0, 0] },
+      },
+      freeHandles: { 'v:c': { in: [-1, 0, 0], out: [1, 0, 0] } },
+    };
+    const sv = core.validateComponentSelect('vertex', 'spline', 1, ['v0', 'h:seg:0:ha', 'free:v:c:in', 'v0'], { data: spData, cellCount: 0 }, null);
+    assert.equal(sv.status, 0);
+    assert.deepEqual(sv.resolved, ['v0', 'h:seg:0:ha', 'free:v:c:in']);
+    const svBad = core.validateComponentSelect('vertex', 'spline', 1, ['v0', 'v:v0'], { data: spData, cellCount: 0 }, null);
+    assert.equal(svBad.status, 6);
+    assert.equal(svBad.badIndex, 1);
+    const scOk = core.validateComponentSelect('polygon', 'spline_patch', 1, ['cell:1', 'cell:0'], { data: spData, cellCount: 2 }, null);
+    assert.equal(scOk.status, 0);
+    assert.deepEqual(scOk.resolved, ['cell:1', 'cell:0']);
+    assert.equal(core.validateComponentSelect('polygon', 'spline_patch', 1, ['cell:+0'], { data: spData, cellCount: 2 }, null).status, 6);
+    assert.equal(core.validateComponentSelect('vertex', 'none', 1, [], null, null).status, 3);
+    assert.equal(core.validateComponentSelect('edge', 'mesh', 1, [], null, { vertexCount: 4, triangleCount: 2 }).status, 5);
+    const mv = core.validateComponentSelect('vertex', 'mesh', 1, [3, 0, 3], null, { vertexCount: 4, triangleCount: 2 });
+    assert.equal(mv.status, 0);
+    assert.deepEqual(mv.resolved, [3, 0]);
+    const mvNeg = core.validateComponentSelect('vertex', 'mesh', 1, [1, -1], null, { vertexCount: 4, triangleCount: 2 });
+    assert.equal(mvNeg.status, 7);
+    assert.equal(mvNeg.badIndex, 1);
+
+    // 2. planModeSwitch (spline Edge->Vertex endpoint conversion, zero bounds flash)
+    const sw = core.planModeSwitch('edge', 'vertex', 'components', 'spline', true, false, true, spData, new Set(['seg:0', 'seg:1']));
+    assert.equal(sw.nextMode, 'vertex');
+    assert.equal(sw.convertSplineEdgeToVerts, true);
+    assert.equal(sw.flashObjectBounds, false);
+    assert.deepEqual(sw.vertices, ['v0', 'v:c', 'v2']);
+
+    // 3. mergeSelectionKeys, invertSelectionIndices, splineConnected, splineLoop, softSelectionConfig
+    assert.deepEqual([...core.mergeSelectionKeys(['a', 'b', 'c'], ['b', 'd'], 'toggle')], ['a', 'c', 'd']);
+    assert.deepEqual([...core.mergeSelectionKeys(['a', 'b'], ['b', 'b'], 'toggle')], ['a', 'b']);
+    assert.equal(core.invertSelectionIndices('object', 4, [0]).applied, false);
+    const inv = core.invertSelectionIndices('vertex', 4, [1, 3]);
+    assert.equal(inv.applied, true);
+    assert.deepEqual(inv.indices, [0, 2]);
+    const conn = core.splineConnected('edge', spData, [], ['v0']);
+    assert.deepEqual([...conn], ['seg:0', 'seg:1', 'sUp', 'sDn']);
+    const loop = core.splineLoop(spData, 'seg:0');
+    assert.deepEqual(loop.edges, ['seg:0', 'seg:1']);
+    assert.deepEqual(loop.vertices, ['v0', 'v:c', 'v2']);
+    assert.equal(core.softSelectionConfig(false, 100, true, 0).status, 9);
+    const scfg = core.softSelectionConfig(false, 100, true, 175);
+    assert.equal(scfg.status, 0);
+    assert.equal(scfg.enabled, true);
+    assert.equal(scfg.radius, 175);
+
+    // 4. viewportSelPolicy (gizmoEligibility, pointerPriority, clickStackAndMiss, validateSelectionRect)
+    const gHard = core.gizmoEligibility({ mode: 'vertex', scope: 'components', hasBounds: true, boundsDegenerate: true, isSpline: true, selectedControlCount: 1, loneSplineHasTangents: false, lastGizmoOp: 2 });
+    assert.equal(gHard.visible, true);
+    assert.equal(gHard.singleControl, true);
+    assert.equal(gHard.allowScale, false);
+    assert.equal(gHard.resolvedViewDragOp, 0);
+    const gTan = core.gizmoEligibility({ mode: 'vertex', scope: 'components', hasBounds: true, boundsDegenerate: true, isSpline: true, selectedControlCount: 1, loneSplineHasTangents: true, lastGizmoOp: 2 });
+    assert.equal(gTan.singleControl, false);
+    assert.equal(gTan.allowScale, true);
+    assert.equal(gTan.resolvedViewDragOp, 2);
+    assert.equal(core.pointerPriority({ mode: 'vertex', hitGizmoScaleArm: true, hitSplineHandle: true }), 3);
+    assert.equal(core.clickStackAndMiss({ x: 100, y: 100, prevX: 106, prevY: 105, hasPrev: true, cameraSame: true, sceneSame: true, selectionSame: true, objectMode: true, isReplaceOp: true }).advanceClickStack, true);
+    assert.equal(core.clickStackAndMiss({ x: 100, y: 100, prevX: 110, prevY: 105, hasPrev: true, cameraSame: true, sceneSame: true, selectionSame: true, objectMode: true, isReplaceOp: true }).advanceClickStack, false);
+    assert.equal(core.validateSelectionRect(10, 20, 100, 200, 0, 0, 500, 500), 0);
+    assert.equal(core.validateSelectionRect(100, 20, 10, 200, 0, 0, 500, 500), 10);
+    assert.equal(core.validateSelectionRect(-1, 20, 100, 200, 0, 0, 500, 500), 11);
+
+    // 5. Raw ABI malformed/null guards
+    assert.equal(ex.frame_wasm_comp_validate_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_comp_mode_switch_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_comp_set_op_v1(0, 99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_viewport_sel_policy_v1(99, 0, 0) >>> 0, 0xffffffff);
+    return { loopEdges: loop.edges.length, resolvedVerts: sv.resolved.length };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

@@ -183,6 +183,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_plan_convert_v1
     _frame_wasm_plan_connect_v1
     _frame_wasm_bake_local_origin_v1
+    _frame_wasm_comp_validate_v1
+    _frame_wasm_comp_mode_switch_v1
+    _frame_wasm_comp_set_op_v1
+    _frame_wasm_viewport_sel_policy_v1
     _frame_wasm_instance_source_v1
     _frame_wasm_doc_v1
     _frame_wasm_doc_status_v1

@@ -5,6 +5,8 @@
 #include "../mcp_hub/mcp_json.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/selection_tools.hpp"
+#include "editor/component_selection.hpp"
+#include "geometry/cage_resolver.hpp"
 #include "editor/author_contract.hpp"
 #include "render/sample_count.hpp"
 #include "editor/pixel_plan.hpp"
@@ -539,6 +541,12 @@ int main(int argc, char** argv) {
         outW = quadView ? std::max(winW / 2u, 1u) : winW;
         outH = quadView ? std::max(winH / 2u, 1u) : winH;
     };
+    std::function<void(mesh_edit::EditMode)> applyEditModeSwitchFn;
+    std::function<void(EntityId, std::string_view, std::span<const std::string>)> syncComponentSelectionFn;
+    std::function<bool(EntityId, std::string_view, std::vector<std::string>&)> readComponentSelectionFn;
+    bool viewportCompSelDirty = false;
+    std::function<void(bool, f64)> setSoftSelectionFn;
+    std::function<bool(bool&, f64&)> getSoftSelectionFn;
     editor::HostViewportAccessor hostViewport{
         [&](ViewportCamera& outCam, u32& outW, u32& outH) -> bool {
             activeViewportForApi(outCam, outW, outH);
@@ -567,10 +575,24 @@ int main(int argc, char** argv) {
             return "object";
         },
         [&](const std::string& m) {
-            if (m == "vertex")       editMode = mesh_edit::EditMode::Vertex;
-            else if (m == "edge")    editMode = mesh_edit::EditMode::Edge;
-            else if (m == "polygon") editMode = mesh_edit::EditMode::Polygon;
-            else                     editMode = mesh_edit::EditMode::Object;
+            mesh_edit::EditMode nextM = mesh_edit::EditMode::Object;
+            if (m == "vertex")       nextM = mesh_edit::EditMode::Vertex;
+            else if (m == "edge")    nextM = mesh_edit::EditMode::Edge;
+            else if (m == "polygon") nextM = mesh_edit::EditMode::Polygon;
+            if (applyEditModeSwitchFn) applyEditModeSwitchFn(nextM);
+            else editMode = nextM;
+        },
+        [&](EntityId owner, std::string_view mode, std::span<const std::string> components) {
+            if (syncComponentSelectionFn) syncComponentSelectionFn(owner, mode, components);
+        },
+        [&](EntityId owner, std::string_view mode, std::vector<std::string>& outComponents) -> bool {
+            return readComponentSelectionFn ? readComponentSelectionFn(owner, mode, outComponents) : false;
+        },
+        [&](bool enabled, f64 radiusMm) {
+            if (setSoftSelectionFn) setSoftSelectionFn(enabled, radiusMm);
+        },
+        [&](bool& outEnabled, f64& outRadiusMm) -> bool {
+            return getSoftSelectionFn ? getSoftSelectionFn(outEnabled, outRadiusMm) : false;
         }
     };
     hostViewport.surfaceShaded = [&]() {
@@ -2600,6 +2622,7 @@ int main(int argc, char** argv) {
     };
 
     auto performMeshSelectLoop = [&]() {
+        viewportCompSelDirty = true;
         if (editMode != mesh_edit::EditMode::Object) {
             if (const EntityId sid = syncSplineSelOwner(); sid.isValid()) {
                 if (const auto* sd = scene.splineData(sid); sd && !sd->cage.segments.empty()) {
@@ -2613,33 +2636,23 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (seeds.empty()) seeds.push_back(0u);
-                    std::unordered_map<u32, std::vector<u32>> adjSegs;
-                    for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
-                        adjSegs[cage.segments[si].a].push_back(si);
-                        adjSegs[cage.segments[si].b].push_back(si);
-                    }
-                    std::unordered_set<u32> visSegs;
-                    std::vector<u32> q = seeds;
-                    for (u32 s : q) visSegs.insert(s);
-                    while (!q.empty()) {
-                        const u32 cur = q.back(); q.pop_back();
-                        if (cur >= cage.segments.size()) continue;
-                        const auto& seg = cage.segments[cur];
-                        for (u32 ep : {seg.a, seg.b}) {
-                            const auto& inc = adjSegs[ep];
-                            if (inc.size() == 2u) {
-                                for (u32 nb : inc) {
-                                    if (visSegs.insert(nb).second) q.push_back(nb);
-                                }
-                            }
-                        }
+                    const u32 vc = static_cast<u32>(cage.vertices.size());
+                    const u32 sc = static_cast<u32>(cage.segments.size());
+                    std::vector<u32> segA(sc), segB(sc);
+                    std::vector<Vec3d> vPos(vc), ha(sc), hb(sc);
+                    for (u32 vi = 0; vi < vc; ++vi) vPos[vi] = cage.vertices[vi].pos;
+                    for (u32 si = 0; si < sc; ++si) {
+                        segA[si] = cage.segments[si].a;
+                        segB[si] = cage.segments[si].b;
+                        ha[si]   = cage.segments[si].ha;
+                        hb[si]   = cage.segments[si].hb;
                     }
                     splineSel.clear();
-                    for (u32 si : visSegs) {
-                        splineSel.selectSegment(si, true, false);
-                        if (si < cage.segments.size()) {
-                            splineSel.selectVertex(cage.segments[si].a, true, false);
-                            splineSel.selectVertex(cage.segments[si].b, true, false);
+                    for (u32 seedSeg : seeds) {
+                        std::vector<u32> ls, lv;
+                        if (editor::comp_sel::walkSplineLoop(vc, segA, segB, vPos, ha, hb, seedSeg, ls, lv)) {
+                            for (u32 si : ls) splineSel.selectSegment(si, true, false);
+                            for (u32 vi : lv) splineSel.selectVertex(vi, true, false);
                         }
                     }
                     statusBanner = "Selected spline loop (" + std::to_string(splineSel.segments.size()) + " segs)";
@@ -2698,6 +2711,7 @@ int main(int argc, char** argv) {
                                        f32 overrideLx = -1.0f, f32 overrideLy = -1.0f,
                                        u32 overrideW = 0u, u32 overrideH = 0u, f32 overrideDpi = 0.0f,
                                        bool add = false) {
+        viewportCompSelDirty = true;
         const auto& pane = panes[activePaneIdx];
         const ViewportCamera& useCam = overrideCam ? *overrideCam : pane.cam;
         const f32 mx = mainWin.input().mouseX;
@@ -2745,27 +2759,52 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (q.empty()) return; // Do not blindly select vertex 0 when nothing is hovered or selected!
-                    std::unordered_set<u32> visV(q.begin(), q.end());
-                    std::unordered_set<u32> visS;
-                    while (!q.empty()) {
-                        const u32 cur = q.back(); q.pop_back();
-                        for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
-                            const auto& seg = cage.segments[si];
-                            if (seg.a == cur || seg.b == cur) {
-                                visS.insert(si);
-                                const u32 nb = (seg.a == cur) ? seg.b : seg.a;
-                                if (visV.insert(nb).second) q.push_back(nb);
+                    const u32 vc = static_cast<u32>(cage.vertices.size());
+                    const u32 sc = static_cast<u32>(cage.segments.size());
+                    std::vector<std::string_view> dummyV(vc), dummyS(sc);
+                    std::vector<u32> segA(sc), segB(sc), cellOffsets, cellEdges;
+                    for (u32 si = 0; si < sc; ++si) { segA[si] = cage.segments[si].a; segB[si] = cage.segments[si].b; }
+                    u32 cellCount = 0;
+                    if (editMode == mesh_edit::EditMode::Polygon) {
+                        cage_resolver::ResolveOptions opts{};
+                        opts.tolerance *= 0.001;
+                        cage_resolver::ResolveResult resolved;
+                        if (cage_resolver::resolveCage(cage, opts, resolved, nullptr)) {
+                            cellCount = static_cast<u32>(resolved.fills.size());
+                            cellOffsets.reserve(static_cast<size_t>(cellCount) + 1u);
+                            cellOffsets.push_back(0u);
+                            for (const auto& fill : resolved.fills) {
+                                for (const auto& loop : fill.loops) {
+                                    for (const auto& ref : loop) if (ref.edge < sc) cellEdges.push_back(ref.edge);
+                                }
+                                cellOffsets.push_back(static_cast<u32>(cellEdges.size()));
                             }
                         }
                     }
-                    if (!add) splineSel.clear();
-                    // Mode-pure selection matching HTML: Vertex -> vertices only, Edge -> segments only!
-                    if (editMode == mesh_edit::EditMode::Vertex) {
-                        for (u32 v : visV) splineSel.selectVertex(v, true, false);
-                        statusBanner = "Selected spline component (" + std::to_string(splineSel.vertices.size()) + " verts)";
+                    editor::comp_sel::SplineCageTopologyView topo{};
+                    topo.vertexIds       = dummyV;
+                    topo.segmentIds      = dummyS;
+                    topo.segA            = segA;
+                    topo.segB            = segB;
+                    topo.cellCount       = cellCount;
+                    topo.cellEdgeOffsets = cellOffsets;
+                    topo.cellEdges       = cellEdges;
+                    const editor::comp_sel::Mode cmode = (editMode == mesh_edit::EditMode::Vertex) ? editor::comp_sel::Mode::Vertex
+                                                       : (editMode == mesh_edit::EditMode::Edge ? editor::comp_sel::Mode::Edge : editor::comp_sel::Mode::Polygon);
+                    std::vector<u32> items;
+                    if (!editor::comp_sel::traverseSplineConnected(cmode, topo, q, items)) return;
+                    if (cmode == editor::comp_sel::Mode::Polygon) {
+                        editor::comp_sel::mergeOrderedIndices(selectedPatchCells, items, add ? editor::comp_sel::SetOp::Add : editor::comp_sel::SetOp::Replace);
+                        statusBanner = "Selected spline component (" + std::to_string(selectedPatchCells.size()) + " cells)";
                     } else {
-                        for (u32 si : visS) splineSel.selectSegment(si, true, false);
-                        statusBanner = "Selected spline component (" + std::to_string(splineSel.segments.size()) + " segs)";
+                        if (!add) splineSel.clear();
+                        if (cmode == editor::comp_sel::Mode::Vertex) {
+                            for (u32 v : items) splineSel.selectVertex(v, true, false);
+                            statusBanner = "Selected spline component (" + std::to_string(splineSel.vertices.size()) + " verts)";
+                        } else {
+                            for (u32 si : items) splineSel.selectSegment(si, true, false);
+                            statusBanner = "Selected spline component (" + std::to_string(splineSel.segments.size()) + " segs)";
+                        }
                     }
                     return;
                 }
@@ -2885,48 +2924,66 @@ int main(int argc, char** argv) {
     };
 
     auto performMeshInvertSelection = [&]() {
-        if (editMode != mesh_edit::EditMode::Object) {
-            if (const EntityId sid = syncSplineSelOwner(); sid.isValid()) {
-                if (const auto* sd = scene.splineData(sid)) {
-                    const auto& cage = sd->cage;
-                    if (editMode == mesh_edit::EditMode::Vertex) {
-                        std::unordered_set<u32> cur(splineSel.vertices.begin(), splineSel.vertices.end());
-                        splineSel.clear();
-                        for (u32 vi = 0; vi < static_cast<u32>(cage.vertices.size()); ++vi) {
-                            if (!cur.contains(vi)) splineSel.selectVertex(vi, true, false);
-                        }
-                    } else {
-                        std::unordered_set<u32> cur(splineSel.segments.begin(), splineSel.segments.end());
-                        splineSel.clear();
-                        for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
-                            if (!cur.contains(si)) splineSel.selectSegment(si, true, false);
-                        }
+        if (editMode == mesh_edit::EditMode::Object) return;
+        viewportCompSelDirty = true;
+        const editor::comp_sel::Mode cmode = (editMode == mesh_edit::EditMode::Vertex) ? editor::comp_sel::Mode::Vertex
+                                           : (editMode == mesh_edit::EditMode::Edge ? editor::comp_sel::Mode::Edge : editor::comp_sel::Mode::Polygon);
+        if (const EntityId sid = syncSplineSelOwner(); sid.isValid()) {
+            if (const auto* sd = scene.splineData(sid)) {
+                const auto& cage = sd->cage;
+                editor::comp_sel::SplineCageTopologyView topo{};
+                topo.vertexCount  = static_cast<u32>(cage.vertices.size());
+                topo.segmentCount = static_cast<u32>(cage.segments.size());
+                if (cmode == editor::comp_sel::Mode::Polygon) {
+                    cage_resolver::ResolveOptions opts{};
+                    opts.tolerance *= 0.001;
+                    cage_resolver::ResolveResult resolved;
+                    if (cage_resolver::resolveCage(cage, opts, resolved, nullptr)) {
+                        topo.cellCount = static_cast<u32>(resolved.fills.size());
                     }
-                    statusBanner = "Inverted spline selection";
-                    return;
                 }
+                std::vector<u32> inv;
+                if (cmode == editor::comp_sel::Mode::Vertex) {
+                    editor::comp_sel::invertSplineSelection(cmode, topo, splineSel.vertices, inv);
+                    splineSel.clear();
+                    for (u32 vi : inv) splineSel.selectVertex(vi, true, false);
+                } else if (cmode == editor::comp_sel::Mode::Edge) {
+                    editor::comp_sel::invertSplineSelection(cmode, topo, splineSel.segments, inv);
+                    splineSel.clear();
+                    for (u32 si : inv) splineSel.selectSegment(si, true, false);
+                } else {
+                    editor::comp_sel::invertSplineSelection(cmode, topo, selectedPatchCells, inv);
+                    selectedPatchCells = std::move(inv);
+                }
+                statusBanner = "Inverted spline selection";
+                return;
             }
         }
         EntityId owner{}; u32 mIdx = kInvalidU32;
         if (ensureComponentTopology(owner, mIdx)) {
-            if (editMode == mesh_edit::EditMode::Vertex) {
+            if (cmode == editor::comp_sel::Mode::Vertex) {
                 std::vector<u32> inv;
-                for (u32 v = 0; v < compTopo.logicalVertexCount(); ++v) {
-                    if (!std::binary_search(compSel.vertices.begin(), compSel.vertices.end(), v)) inv.push_back(v);
-                }
+                editor::comp_sel::invertMeshSelection(cmode, compTopo.logicalVertexCount(), compSel.vertices, inv);
                 compSel.vertices = std::move(inv);
-            } else if (editMode == mesh_edit::EditMode::Edge) {
-                std::vector<mesh_edit::EdgeKey> inv;
-                for (const auto& e : compTopo.uniqueEdges) {
-                    if (!std::binary_search(compSel.edges.begin(), compSel.edges.end(), e)) inv.push_back(e);
+            } else if (cmode == editor::comp_sel::Mode::Edge) {
+                const u32 ne = static_cast<u32>(compTopo.uniqueEdges.size());
+                std::unordered_map<mesh_edit::EdgeKey, u32, mesh_edit::EdgeKeyHash> edgeMap;
+                edgeMap.reserve(ne);
+                for (u32 ei = 0; ei < ne; ++ei) edgeMap.emplace(compTopo.uniqueEdges[ei], ei);
+                std::vector<u32> curE, invE;
+                curE.reserve(compSel.edges.size());
+                for (const auto& e : compSel.edges) {
+                    if (const auto it = edgeMap.find(e); it != edgeMap.end()) curE.push_back(it->second);
                 }
-                compSel.edges = std::move(inv);
-            } else if (editMode == mesh_edit::EditMode::Polygon) {
-                const u32 tc = static_cast<u32>(assets.canonical[mIdx].indices.size() / 3);
+                editor::comp_sel::invertMeshSelection(cmode, ne, curE, invE);
+                compSel.edges.clear();
+                compSel.edges.reserve(invE.size());
+                for (u32 ei : invE) compSel.edges.push_back(compTopo.uniqueEdges[ei]);
+                std::sort(compSel.edges.begin(), compSel.edges.end());
+            } else if (cmode == editor::comp_sel::Mode::Polygon) {
+                const u32 tc = static_cast<u32>(assets.canonical[mIdx].indices.size() / 3u);
                 std::vector<u32> inv;
-                for (u32 t = 0; t < tc; ++t) {
-                    if (!std::binary_search(compSel.faces.begin(), compSel.faces.end(), t)) inv.push_back(t);
-                }
+                editor::comp_sel::invertMeshSelection(cmode, tc, compSel.faces, inv);
                 compSel.faces = std::move(inv);
             }
             statusBanner = "Inverted component selection";
@@ -4279,10 +4336,13 @@ int main(int argc, char** argv) {
             if (const auto* m = editor::CommandBus::getArg<std::string>(args, "mode"); m && !m->empty()) {
                 std::string lm = *m;
                 for (char& ch : lm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                if (lm == "object")       editMode = mesh_edit::EditMode::Object;
-                else if (lm == "vertex")  editMode = mesh_edit::EditMode::Vertex;
-                else if (lm == "edge")    editMode = mesh_edit::EditMode::Edge;
-                else if (lm == "polygon") editMode = mesh_edit::EditMode::Polygon;
+                mesh_edit::EditMode nextM = editMode;
+                if (lm == "object")       nextM = mesh_edit::EditMode::Object;
+                else if (lm == "vertex")  nextM = mesh_edit::EditMode::Vertex;
+                else if (lm == "edge")    nextM = mesh_edit::EditMode::Edge;
+                else if (lm == "polygon") nextM = mesh_edit::EditMode::Polygon;
+                if (applyEditModeSwitchFn) applyEditModeSwitchFn(nextM);
+                else editMode = nextM;
             }
             ViewportCamera& targetCam = activeDw ? activeDw->panes[activeDw->activePaneIdx].cam : panes[activePaneIdx].cam;
 
@@ -4315,7 +4375,8 @@ int main(int argc, char** argv) {
                         if ((mi < assets.canonical.size() && !hasAuth) || isSp) {
                             uvProjectionMode   = true;
                             uvProjectionTarget = sel;
-                            editMode           = mesh_edit::EditMode::Object;
+                            if (applyEditModeSwitchFn) applyEditModeSwitchFn(mesh_edit::EditMode::Object);
+                            else editMode = mesh_edit::EditMode::Object;
                         }
                     }
                 }
@@ -5047,6 +5108,209 @@ int main(int argc, char** argv) {
     syncEnabledCameraOnDocumentLoad();
     lastCameraSyncDocGen = scene.documentGeneration();
 
+    auto toCompSelMode = [](mesh_edit::EditMode m) -> editor::comp_sel::Mode {
+        if (m == mesh_edit::EditMode::Vertex)  return editor::comp_sel::Mode::Vertex;
+        if (m == mesh_edit::EditMode::Edge)    return editor::comp_sel::Mode::Edge;
+        if (m == mesh_edit::EditMode::Polygon) return editor::comp_sel::Mode::Polygon;
+        return editor::comp_sel::Mode::Object;
+    };
+
+    auto applyEditModeSwitch = [&](mesh_edit::EditMode nextMode) {
+        const mesh_edit::EditMode prevMode = editMode;
+        const EntityId spOwner = syncSplineSelOwner();
+        editor::comp_sel::ModeSwitchInput in{};
+        in.prevMode     = toCompSelMode(prevMode);
+        in.nextMode     = toCompSelMode(nextMode);
+        in.prevScope    = (prevMode != mesh_edit::EditMode::Object) ? editor::comp_sel::Scope::Components : editor::comp_sel::Scope::Objects;
+        in.hasOwner     = scene.selectedEntity().isValid() && scene.isAlive(scene.selectedEntity());
+        in.targetKind   = spOwner.isValid()
+                        ? (in.hasOwner && scene.kinds()[scene.toDense(scene.selectedEntity())] == EntityKind::SplinePatch
+                               ? editor::comp_sel::TargetKind::SplinePatch : editor::comp_sel::TargetKind::Spline)
+                        : (in.hasOwner && scene.kinds()[scene.toDense(scene.selectedEntity())] == EntityKind::Mesh
+                               ? editor::comp_sel::TargetKind::Mesh : editor::comp_sel::TargetKind::None);
+        in.hasMeshBits  = !compSel.edges.empty() || !compSel.vertices.empty() || !compSel.faces.empty();
+        in.hasSplineSel = !splineSel.segments.empty() || !splineSel.vertices.empty() ||
+                          !selectedPatchCells.empty() || splineSel.activeHandle.isValid();
+
+        const editor::comp_sel::ModeSwitchPlan plan = editor::comp_sel::planModeSwitch(in);
+        if (plan.cancelPolygonTools) cancelPolygonTools();
+
+        if (plan.convertMeshEdgeToVerts && !compSel.edges.empty()) {
+            std::vector<editor::comp_sel::EdgePair> pairs;
+            pairs.reserve(compSel.edges.size());
+            for (const auto& e : compSel.edges) pairs.push_back({e.a, e.b});
+            std::vector<u32> verts;
+            editor::comp_sel::convertEdgePairsToVertices(pairs, verts);
+            compSel.edges.clear();
+            compSel.faces.clear();
+            compSel.vertices = std::move(verts);
+        } else if (plan.clearMeshSelection) {
+            compSel.clear();
+        }
+
+        if (plan.convertSplineEdgeToVerts && spOwner.isValid() && !splineSel.segments.empty()) {
+            if (const auto* sd = scene.splineData(spOwner)) {
+                const u32 sc = static_cast<u32>(sd->cage.segments.size());
+                std::vector<u32> segA(sc), segB(sc), verts;
+                for (u32 si = 0; si < sc; ++si) { segA[si] = sd->cage.segments[si].a; segB[si] = sd->cage.segments[si].b; }
+                editor::comp_sel::convertSplineSegmentsToVertices(
+                    splineSel.segments, segA, segB, static_cast<u32>(sd->cage.vertices.size()), verts);
+                splineSel.clear();
+                for (u32 vi : verts) splineSel.selectVertex(vi, true, false);
+            } else {
+                splineSel.clear();
+            }
+        } else if (plan.clearSplineSelection) {
+            splineSel.clear();
+        }
+
+        if (plan.clearSplineSelection) selectedPatchCells.clear();
+        editMode      = nextMode;
+        compTopoDirty = true;
+        viewportCompSelDirty = true;
+        if (plan.clearTempPivotAndHover) {
+            gizmo.clearHover();
+            gizmo.clearTempComponentPivot();
+        }
+        statusBanner  = std::string("Mode: ") + mesh_edit::editModeLabel(editMode);
+    };
+
+    applyEditModeSwitchFn = applyEditModeSwitch;
+    setSoftSelectionFn = [&](bool enabled, f64 radiusMm) {
+        softSelectionEnabled = enabled;
+        softSelectionRadius  = radiusMm * 0.001;
+        softPreview.weights.clear();
+    };
+    getSoftSelectionFn = [&](bool& outEnabled, f64& outRadiusMm) -> bool {
+        outEnabled  = softSelectionEnabled;
+        outRadiusMm = softSelectionRadius * 1000.0;
+        return true;
+    };
+    syncComponentSelectionFn = [&](EntityId owner, std::string_view mode, std::span<const std::string> components) {
+        viewportCompSelDirty = false;
+        editor::comp_sel::Mode cm = editor::comp_sel::Mode::Object;
+        if (!editor::comp_sel::parseMode(mode, cm)) return;
+        compSel.clear();
+        splineSel.clear();
+        selectedPatchCells.clear();
+        if (cm == editor::comp_sel::Mode::Object || !owner.isValid() || !scene.isAlive(owner)) return;
+        const EntityId spOwner = syncSplineSelOwner();
+        if (spOwner.isValid()) {
+            if (const auto* sd = scene.splineData(spOwner)) {
+                const auto& cage = sd->cage;
+                std::vector<std::string> vOwned, sOwned;
+                vOwned.reserve(cage.vertices.size());
+                sOwned.reserve(cage.segments.size());
+                std::unordered_map<std::string_view, u32> vMap, sMap;
+                for (u32 i = 0; i < static_cast<u32>(cage.vertices.size()); ++i) {
+                    vOwned.push_back(cage.vertices[i].id.empty() ? ("v" + std::to_string(i)) : cage.vertices[i].id);
+                }
+                for (u32 i = 0; i < static_cast<u32>(vOwned.size()); ++i) vMap.emplace(vOwned[i], i);
+                for (u32 i = 0; i < static_cast<u32>(cage.segments.size()); ++i) {
+                    sOwned.push_back(cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : cage.segments[i].id);
+                }
+                for (u32 i = 0; i < static_cast<u32>(sOwned.size()); ++i) sMap.emplace(sOwned[i], i);
+                std::unordered_set<u32> seenCells;
+                spline_edit::SplineHandleRef pendingHandle{};
+                for (const auto& tok : components) {
+                    if (cm == editor::comp_sel::Mode::Polygon) {
+                        const auto pt = editor::comp_sel::parseSplineToken(tok, cm);
+                        if (pt.kind == editor::comp_sel::SplineTokenKind::Cell && seenCells.insert(pt.cellIdx).second) {
+                            selectedPatchCells.push_back(pt.cellIdx);
+                        }
+                    } else if (cm == editor::comp_sel::Mode::Edge) {
+                        if (auto it = sMap.find(tok); it != sMap.end()) splineSel.selectSegment(it->second, true, false);
+                    } else {
+                        if (auto vit = vMap.find(tok); vit != vMap.end()) {
+                            splineSel.selectVertex(vit->second, true, false);
+                        } else {
+                            const auto pt = editor::comp_sel::parseSplineToken(tok, cm);
+                            if (pt.kind == editor::comp_sel::SplineTokenKind::SegHandleA ||
+                                pt.kind == editor::comp_sel::SplineTokenKind::SegHandleB) {
+                                if (auto sit = sMap.find(pt.baseId); sit != sMap.end()) {
+                                    pendingHandle = {sit->second, pt.kind == editor::comp_sel::SplineTokenKind::SegHandleA};
+                                }
+                            }
+                        }
+                    }
+                }
+                if (pendingHandle.isValid()) splineSel.selectHandle(pendingHandle);
+            }
+            return;
+        }
+        EntityId meshOwner{}; u32 mIdx = kInvalidU32;
+        if (ensureComponentTopology(meshOwner, mIdx) && meshOwner == owner) {
+            const u32 nv = compTopo.logicalVertexCount();
+            const u32 tc = static_cast<u32>(assets.canonical[mIdx].indices.size() / 3u);
+            for (const auto& tok : components) {
+                if (cm == editor::comp_sel::Mode::Vertex) {
+                    u32 v = 0;
+                    if (editor::comp_sel::parseStrictU32(tok, v) && v < nv) compSel.selectVertex(v, true, false);
+                } else if (cm == editor::comp_sel::Mode::Edge) {
+                    editor::comp_sel::EdgePair ep{};
+                    if (editor::comp_sel::parseMeshEdgeKey(tok, nv, ep)) compSel.selectEdge(mesh_edit::EdgeKey::make(ep.a, ep.b), true, false);
+                } else if (cm == editor::comp_sel::Mode::Polygon) {
+                    u32 f = 0;
+                    if (editor::comp_sel::parseStrictU32(tok, f) && f < tc) compSel.selectFace(f, true, false);
+                }
+            }
+        }
+    };
+    readComponentSelectionFn = [&](EntityId owner, std::string_view mode, std::vector<std::string>& outComponents) -> bool {
+        if (!viewportCompSelDirty) return false;
+        viewportCompSelDirty = false;
+        outComponents.clear();
+        editor::comp_sel::Mode cm = editor::comp_sel::Mode::Object;
+        if (!editor::comp_sel::parseMode(mode, cm) || cm == editor::comp_sel::Mode::Object ||
+            !owner.isValid() || !scene.isAlive(owner)) {
+            return true;
+        }
+        const EntityId spOwner = syncSplineSelOwner();
+        if (spOwner.isValid()) {
+            if (const auto* sd = scene.splineData(spOwner)) {
+                const auto& cage = sd->cage;
+                if (cm == editor::comp_sel::Mode::Polygon) {
+                    outComponents.reserve(selectedPatchCells.size());
+                    for (u32 c : selectedPatchCells) outComponents.push_back("cell:" + std::to_string(c));
+                } else if (cm == editor::comp_sel::Mode::Edge) {
+                    outComponents.reserve(splineSel.segments.size());
+                    for (u32 si : splineSel.segments) {
+                        if (si < cage.segments.size()) {
+                            outComponents.push_back(cage.segments[si].id.empty() ? ("e" + std::to_string(si)) : cage.segments[si].id);
+                        }
+                    }
+                } else {
+                    outComponents.reserve(splineSel.vertices.size() + (splineSel.activeHandle.isValid() ? 1u : 0u));
+                    for (u32 vi : splineSel.vertices) {
+                        if (vi < cage.vertices.size()) {
+                            outComponents.push_back(cage.vertices[vi].id.empty() ? ("v" + std::to_string(vi)) : cage.vertices[vi].id);
+                        }
+                    }
+                    if (splineSel.activeHandle.isValid() && splineSel.activeHandle.segIdx < cage.segments.size()) {
+                        const u32 si = splineSel.activeHandle.segIdx;
+                        const std::string sid = cage.segments[si].id.empty() ? ("e" + std::to_string(si)) : cage.segments[si].id;
+                        outComponents.push_back("h:" + sid + (splineSel.activeHandle.isStart ? ":ha" : ":hb"));
+                    }
+                }
+            }
+            return true;
+        }
+        EntityId meshOwner{}; u32 mIdx = kInvalidU32;
+        if (ensureComponentTopology(meshOwner, mIdx) && meshOwner == owner) {
+            if (cm == editor::comp_sel::Mode::Vertex) {
+                outComponents.reserve(compSel.vertices.size());
+                for (u32 v : compSel.vertices) outComponents.push_back(std::to_string(v));
+            } else if (cm == editor::comp_sel::Mode::Edge) {
+                outComponents.reserve(compSel.edges.size());
+                for (const auto& e : compSel.edges) outComponents.push_back(std::to_string(e.a) + ":" + std::to_string(e.b));
+            } else {
+                outComponents.reserve(compSel.faces.size());
+                for (u32 f : compSel.faces) outComponents.push_back(std::to_string(f));
+            }
+        }
+        return true;
+    };
+
     // Optional --ai-pipe interactive newline-delimited JSON-RPC stdin/stdout mode!
     if (aiPipeMode) {
         std::vector<GpuInstanceData> pipeInstances;
@@ -5542,34 +5806,6 @@ int main(int argc, char** argv) {
         cm.uvs.clear();
         commitMeshMutationWithUndo(mi, std::move(before), "Remove UV Tag");
         statusBanner = "Removed UV tag";
-    };
-
-    auto applyEditModeSwitch = [&](mesh_edit::EditMode nextMode) {
-        const mesh_edit::EditMode prevMode = editMode;
-        cancelPolygonTools();
-        if (prevMode == mesh_edit::EditMode::Edge && nextMode == mesh_edit::EditMode::Vertex && !compSel.edges.empty()) {
-            // Canonical HTML OP-10.01: Edge -> Vertex mode switch converts selected edges to their endpoint vertices!
-            std::vector<u32> verts;
-            verts.reserve(compSel.edges.size() * 2u);
-            for (const auto& e : compSel.edges) {
-                verts.push_back(e.a);
-                verts.push_back(e.b);
-            }
-            std::sort(verts.begin(), verts.end());
-            verts.erase(std::unique(verts.begin(), verts.end()), verts.end());
-            compSel.edges.clear();
-            compSel.faces.clear();
-            compSel.vertices = std::move(verts);
-        } else {
-            compSel.clear();
-        }
-        splineSel.clear();
-        selectedPatchCells.clear();
-        editMode      = nextMode;
-        compTopoDirty = true;
-        gizmo.clearHover();
-        gizmo.clearTempComponentPivot();
-        statusBanner  = std::string("Mode: ") + mesh_edit::editModeLabel(editMode);
     };
 
     struct FrozenMaterialClipboard {
@@ -9335,25 +9571,18 @@ int main(int argc, char** argv) {
                             const u32 y1 = static_cast<u32>(std::clamp(ry1, 0.0f, static_cast<f32>(pickTargets.height - 1)));
                             auto hits = renderer.marqueeSelectSync(pickTargets, x0, y0, x1, y1, renderer.uploadedInstanceCount());
                             collectMarqueeVisibleSplines(scene, activeCam, pw, ph, rx0, ry0, rx1, ry1, hits);
-                            // Also include Lights/Cameras/Targets & edge-on planar meshes whose projected centers/bounds fall inside the marquee!
+                            // Include edge-on planar meshes whose projected centers fall inside the marquee
+                            // (Lights/Cameras/Targets and empty Groups stay excluded matching PWA viewport-gizmo contract)
                             {
                                 std::unordered_set<u64> seenH;
                                 seenH.reserve(hits.size() + 32u);
                                 for (EntityId h : hits) seenH.insert(h.raw);
                                 const auto& ids = scene.entityIds();
-                                const auto& ks  = scene.kinds();
                                 const auto& ws  = scene.worldTransforms();
                                 const auto& ms  = scene.meshIndices();
                                 for (u32 i = 0; i < scene.count(); ++i) {
                                     if (!scene.isSlotVisibleEffective(i) || seenH.contains(ids[i].raw)) continue;
-                                    const EntityKind ek = ks[i];
-                                    if (ek == EntityKind::Light || ek == EntityKind::Camera || ek == EntityKind::Target) {
-                                        Vec2f sp{};
-                                        if (activeCam.projectWorldToScreen(ws[i].translationVec(), pw, ph, sp) && inRect(sp)) {
-                                            hits.push_back(ids[i]);
-                                            seenH.insert(ids[i].raw);
-                                        }
-                                    } else if (ms[i] < assets.canonical.size() && assets.canonical[ms[i]].bounds.min.x <= assets.canonical[ms[i]].bounds.max.x) {
+                                    if (ms[i] < assets.canonical.size() && assets.canonical[ms[i]].bounds.min.x <= assets.canonical[ms[i]].bounds.max.x) {
                                         const auto& b = assets.canonical[ms[i]].bounds;
                                         const Vec3f ext = b.max - b.min;
                                         const f32 minE = std::min({ext.x, ext.y, ext.z});
@@ -9404,9 +9633,17 @@ int main(int argc, char** argv) {
                                 basis = Mat4d::polarDecomposeBasis(gizmo.tempCompBasis());
                             }
                         }
-                        const bool allowScale = allowRS && !gizmo.pivotEdit();
-                        const bool allowRot   = allowRS || gizmo.pivotEdit();
-                        gizmo.hitTestFrame(spPivot, basis, allowScale, allowRot, gCam, gpw, gph, uiState.effUiScale, glx, gly);
+                        editor::comp_sel::GizmoEligibilityInput gi{};
+                        gi.mode                  = toCompSelMode(editMode);
+                        gi.scope                 = editor::comp_sel::Scope::Components;
+                        gi.pivotEdit             = gizmo.pivotEdit();
+                        gi.hasBounds             = true;
+                        gi.boundsDegenerate      = !allowRS;
+                        gi.isSpline              = true;
+                        gi.selectedControlCount  = allowRS ? 2u : 1u;
+                        gi.loneSplineHasTangents = allowRS;
+                        const auto el = editor::comp_sel::evaluateGizmoEligibility(gi);
+                        gizmo.hitTestFrame(spPivot, basis, el.allowScale, el.allowRotate, gCam, gpw, gph, uiState.effUiScale, glx, gly);
                     } else {
                         gizmo.clearHover();
                     }
@@ -9424,9 +9661,15 @@ int main(int argc, char** argv) {
                                 basis = Mat4d::polarDecomposeBasis(gizmo.tempCompBasis());
                             }
                         }
-                        const bool allowScale = !loneVert && !gizmo.pivotEdit();
-                        const bool allowRot   = !loneVert || gizmo.pivotEdit();
-                        gizmo.hitTestFrame(compPivot, basis, allowScale, allowRot, gCam, gpw, gph, uiState.effUiScale, glx, gly);
+                        editor::comp_sel::GizmoEligibilityInput gi{};
+                        gi.mode                 = toCompSelMode(editMode);
+                        gi.scope                = editor::comp_sel::Scope::Components;
+                        gi.pivotEdit            = gizmo.pivotEdit();
+                        gi.hasBounds            = true;
+                        gi.boundsDegenerate     = loneVert;
+                        gi.selectedControlCount = loneVert ? 1u : 2u;
+                        const auto el = editor::comp_sel::evaluateGizmoEligibility(gi);
+                        gizmo.hitTestFrame(compPivot, basis, el.allowScale, el.allowRotate, gCam, gpw, gph, uiState.effUiScale, glx, gly);
                     } else {
                         gizmo.clearHover();
                     }

@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-AZ+RZJLL55klmODSdKlsdvi2S74+ZVISWoOvTsxXnUY=">
-<meta name="frame-version" content="2026 30 dec 02:45">
+<meta name="frame-wasm" content="sha256-zR/+iN+sgZ2LbSnjnSFvNCkQIAM1WB92qI5ollaZGaI=">
+<meta name="frame-version" content="2026 30 dec 03:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17786,11 +17786,7 @@ const frameSelectionReports = {
   }
 };
 function frameMergeSelection(base, hits, operation = 'replace') {
-  const out = new Set(operation === 'replace' ? [] : base);
-  for (const key of hits)
-    if (operation === 'toggle' && out.has(key)) out.delete(key);
-  else out.add(key);
-  return out;
+  return globalThis.frameWasm.mergeSelectionKeys(base, hits, operation);
 }
 function selectRow(id,event={}){
   const owner=node(id);
@@ -29140,34 +29136,7 @@ window.FrameSpline=(()=>{
         seed = d.segments[h.segment].a;
       return seed || null;
     };
-    const expand = (d, seeds) => {
-      const vertices = new Set(), segments = new Set(), adj = new Map();
-      for (const e of Object.values(d.segments)) {
-        for (const v of [e.a, e.b]) {
-          if (!adj.has(v)) adj.set(v, []);
-          adj.get(v).push(e);
-        }
-      }
-      const queue = [];
-      for (const s of seeds)
-        if (d.vertices[s] && !vertices.has(s)) {
-        vertices.add(s);
-        queue.push(s);
-      }
-      if (!queue.length) return null;
-      for (let i = 0; i < queue.length; i++)
-        for (const e of adj.get(queue[i]) || []) {
-        segments.add(e.id);
-        for (const v of [e.a, e.b])
-          if (!vertices.has(v)) {
-          vertices.add(v);
-          queue.push(v);
-        }
-      }
-      return mode === 'edge' ? segments : mode === 'polygon' ?
-        new Set(cells(d).flatMap((c, i) => c.loops.some(l => l.some(r => segments.has(r.edge))) ? ['cell:' +
-              i] : [])) : vertices;
-    };
+    const expand = (d, seeds) => globalThis.frameWasm.splineConnected(mode, d, mode === 'polygon' ? cells(d) : [], seeds);
     const active = fallback && ['vertex', 'edge', 'polygon'].includes(mode) ? editable() : null,
       activeKeys = active?.splineData ? selection(active.nativeHash) : null;
     const seeds = [];
@@ -29800,41 +29769,10 @@ if (drawing) {
       n?.splineData;
     if (!d || !isEditable(n) || !isActive(n) || !h.segment)
       return null;
-    const star = new Map();
-    for (const [id, e] of Object.entries(d.segments))
-      for (const v of [e.a, e.b]) {
-      if (!star.has(v)) star.set(v, []);
-      star.get(v).push(id);
-    }
-    const chosen = new Set([h.segment]), seed = d.segments[h.segment],
-      outgoing = (id, v) => {
-      const e = d.segments[id], a = e.a === v ? e.ha : e.hb;
-      return Math.hypot(...a) > 1e-12 ? a : d.vertices[e.a === v ? e.b : e.a].map(
-        (x, k) => x - d.vertices[v][k]
-      );
-    };
-    for (const first of [seed.a, seed.b]) {
-      let vertex = first, edge = h.segment;
-      while (true) {
-        const a = outgoing(edge, vertex), len = Math.hypot(...a),
-          candidates = (star.get(vertex) || []).filter(id => id !== edge).map(
-          id => {
-            const b = outgoing(id, vertex);
-            return {
-              id, score: a.reduce((sum, x, k) => sum + x * b[k], 0) / (len * Math.hypot(...b) || 1)
-            };
-          }
-        ).sort((a, b) => a.score - b.score), next = candidates[0];
-        if (!next || candidates.length > 1 && next.score > -.7071 || chosen.has(next.id))
-          break;
-        chosen.add(next.id);
-        const e = d.segments[next.id];
-        vertex = e.a === vertex ? e.b : e.a;
-        edge = next.id;
-      }
-    }
-    const vertices = new Set([...chosen].flatMap(id => [d.segments[id].a, d.segments[id].b])),
-      paths = [...chosen].map(id => K().sampleSplineSegment(d, id).map(
+    const walked = globalThis.frameWasm.splineLoop(d, h.segment);
+    if (!walked) return null;
+    const chosen = new Set(walked.edges), vertices = new Set(walked.vertices),
+      paths = walked.edges.map(id => K().sampleSplineSegment(d, id).map(
         q => window.frameEngine.projectSplinePoint(n.nativeHash, q.position,
           frameViewportAt(x, y) ?? +canvas.dataset.viewIndex
         )
@@ -29844,7 +29782,7 @@ if (drawing) {
       selectionArea = 'viewport';
       refresh();
     }
-    return { hash: n.nativeHash, paths, edges: [...chosen], vertices: [...vertices] };
+    return { hash: n.nativeHash, paths, edges: walked.edges, vertices: walked.vertices };
   }
   function borderTargets() {
     if (edit) edits.set(edit.hash, edit);
@@ -38475,13 +38413,16 @@ const {FrameWasmCore,measureClearance}=(()=>{
   }
   function runWasmPolygonKernel(rt,d){
     const {ex,mem,err,alloc,takeBytes}=rt;
+    const te=rt.te||(rt.te=new TextEncoder());
     const parseEdgePair=s=>{
       if(typeof s==='string'){
-        const sep=s.indexOf(':');
-        if(sep>0){
-          const a=+s.slice(0,sep),b=+s.slice(sep+1);
-          if(Number.isInteger(a)&&Number.isInteger(b)&&a>=0&&b>=0)return [a>>>0,b>>>0];
-        }
+        const raw=te.encode(s);
+        const p=raw.length?alloc(raw):0;
+        try{
+          const out=takeBytes(ex.frame_wasm_comp_set_op_v1(0x7fffffff,4,p,raw.length>>>0));
+          const dv=new DataView(out.buffer,out.byteOffset,out.byteLength);
+          if(dv.getUint32(0,true))return [dv.getUint32(4,true),dv.getUint32(8,true)];
+        }finally{if(p)ex.frame_wasm_free(p);}
       }else if(typeof s==='number'&&Number.isInteger(s)&&s>=0){
         const lo=Math.floor(s/67108864),hi=s-lo*67108864;
         return [lo>>>0,hi>>>0];
@@ -42337,6 +42278,315 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return {status,ownerLocalMm,ownerPivotMm,childLocalsMm};
       }finally{ex.frame_wasm_free(ptr);}
     },
+    validateComponentSelect(modeStr,targetKindStr,ownerCount,components,splineInfo,meshInfo){
+      requireReady();
+      const modeCode=modeStr==='vertex'?1:modeStr==='edge'?2:modeStr==='polygon'?3:modeStr==='object'?0:255;
+      if(modeCode===255)return {status:1,badIndex:0xffffffff,resolved:[]};
+      const kindCode=targetKindStr==='mesh'?1:targetKindStr==='spline'?2:targetKindStr==='spline_patch'?3:0;
+      const hasComp=Array.isArray(components)?1:0;
+      const reqList=hasComp?components:[];
+      if(!hasComp||reqList.length===0||ownerCount!==1||kindCode===0||
+         (kindCode===1&&modeCode!==1&&modeCode!==3)||((kindCode===2||kindCode===3)&&modeCode===0)){
+        const buf=new Uint8Array(40),dv=new DataView(buf.buffer);
+        dv.setUint32(0,0x564C5343,true);dv.setUint32(4,modeCode>>>0,true);dv.setUint32(8,kindCode>>>0,true);
+        dv.setUint32(12,ownerCount>>>0,true);dv.setUint32(16,hasComp>>>0,true);dv.setUint32(20,reqList.length>>>0,true);
+        const ptr=allocCopy(buf);
+        try{
+          const raw=takeBytes(ex.frame_wasm_comp_validate_v1(ptr,40));
+          const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+          return {status:rd.getUint32(0,true),badIndex:rd.getUint32(8,true),resolved:[]};
+        }finally{ex.frame_wasm_free(ptr);}
+      }
+      if(kindCode===1){
+        for(let i=0;i<reqList.length;i++)if(!Number.isSafeInteger(reqList[i]))return {status:7,badIndex:i,resolved:[]};
+        const bytes=48+reqList.length*8;
+        if(bytes>0xffffffff)throw RangeError('Mesh selection packet exceeds WASM memory');
+        const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+        dv.setUint32(0,0x564C5343,true);dv.setUint32(4,modeCode>>>0,true);dv.setUint32(8,1,true);
+        dv.setUint32(12,1,true);dv.setUint32(16,1,true);dv.setUint32(20,reqList.length>>>0,true);
+        dv.setUint32(40,(meshInfo?.vertexCount||0)>>>0,true);dv.setUint32(44,(meshInfo?.triangleCount||0)>>>0,true);
+        let off=48;
+        for(let i=0;i<reqList.length;i++){
+          const v=reqList[i];
+          dv.setUint32(off,v>>>0,true);dv.setInt32(off+4,Math.floor(v/4294967296)|0,true);off+=8;
+        }
+        const ptr=allocCopy(buf);
+        try{
+          const raw=takeBytes(ex.frame_wasm_comp_validate_v1(ptr,bytes>>>0));
+          const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+          const status=rd.getUint32(0,true),cnt=rd.getUint32(4,true),badIndex=rd.getUint32(8,true);
+          const resolved=new Array(cnt);
+          for(let i=0;i<cnt;i++)resolved[i]=rd.getUint32(12+i*4,true);
+          return {status,badIndex,resolved};
+        }finally{ex.frame_wasm_free(ptr);}
+      }
+      // Spline / SplinePatch
+      for(let i=0;i<reqList.length;i++)if(typeof reqList[i]!=='string')return {status:6,badIndex:i,resolved:[],nonString:true};
+      const enc=new TextEncoder();
+      const vIds=Object.keys(splineInfo.data.vertices),sIds=Object.keys(splineInfo.data.segments);
+      const vMap=new Map();for(let i=0;i<vIds.length;i++)vMap.set(vIds[i],i);
+      const fhVerts=[],fhObj=splineInfo.data.freeHandles||{};
+      for(const vk of Object.keys(fhObj)){if(fhObj[vk]){const vi=vMap.get(vk);if(vi!==undefined)fhVerts.push(vi);}}
+      const vEnc=vIds.map(s=>enc.encode(s)),sEnc=sIds.map(s=>enc.encode(s)),rEnc=reqList.map(s=>enc.encode(s));
+      let bytes=40+fhVerts.length*4;
+      for(const b of vEnc)bytes+=4+b.byteLength;
+      for(const b of sEnc)bytes+=4+b.byteLength;
+      for(const b of rEnc)bytes+=4+b.byteLength;
+      if(bytes>0xffffffff)throw RangeError('Spline selection packet exceeds WASM memory');
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,0x564C5343,true);dv.setUint32(4,modeCode>>>0,true);dv.setUint32(8,kindCode>>>0,true);
+      dv.setUint32(12,1,true);dv.setUint32(16,1,true);dv.setUint32(20,reqList.length>>>0,true);
+      dv.setUint32(24,vIds.length>>>0,true);dv.setUint32(28,sIds.length>>>0,true);
+      dv.setUint32(32,fhVerts.length>>>0,true);dv.setUint32(36,(splineInfo.cellCount||0)>>>0,true);
+      let off=40;
+      for(const vi of fhVerts){dv.setUint32(off,vi>>>0,true);off+=4;}
+      const writeList=list=>{for(const b of list){dv.setUint32(off,b.byteLength>>>0,true);off+=4;buf.set(b,off);off+=b.byteLength;}};
+      writeList(vEnc);writeList(sEnc);writeList(rEnc);
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_comp_validate_v1(ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        const status=rd.getUint32(0,true),cnt=rd.getUint32(4,true),badIndex=rd.getUint32(8,true);
+        const resolved=new Array(cnt);
+        for(let i=0;i<cnt;i++){
+          const k=rd.getUint32(12+i*8,true),idx=rd.getUint32(16+i*8,true);
+          resolved[i]=k===1?vIds[idx]:k===2?sIds[idx]:k===3?'h:'+sIds[idx]+':ha':
+            k===4?'h:'+sIds[idx]+':hb':k===5?'free:'+vIds[idx]+':in':
+            k===6?'free:'+vIds[idx]+':out':k===7?'cell:'+idx:'';
+        }
+        return {status,badIndex,resolved};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    planModeSwitch(prevModeStr,nextModeStr,prevScopeStr,targetKindStr,hasOwner,hasMeshBits,hasSplineSel,splineData=null,selectedKeys=null){
+      requireReady();
+      const mc=m=>m==='vertex'?1:m==='edge'?2:m==='polygon'?3:0;
+      const kc=k=>k==='mesh'?1:k==='spline'?2:k==='spline_patch'?3:0;
+      let vIds=[],sIds=[],segA=[],segB=[],selSegs=[];
+      if(splineData&&selectedKeys){
+        vIds=Object.keys(splineData.vertices);sIds=Object.keys(splineData.segments);
+        const vMap=new Map(),sMap=new Map();
+        for(let i=0;i<vIds.length;i++)vMap.set(vIds[i],i);
+        for(let i=0;i<sIds.length;i++){
+          sMap.set(sIds[i],i);
+          const e=splineData.segments[sIds[i]];
+          segA.push(vMap.get(e.a)??0xffffffff);segB.push(vMap.get(e.b)??0xffffffff);
+        }
+        for(const k of selectedKeys){const si=sMap.get(k);if(si!==undefined)selSegs.push(si);}
+      }
+      const bytes=32+(sIds.length*2+selSegs.length)*4;
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,mc(prevModeStr),true);dv.setUint32(4,mc(nextModeStr),true);
+      dv.setUint32(8,prevScopeStr==='components'?1:0,true);dv.setUint32(12,kc(targetKindStr),true);
+      dv.setUint32(16,(hasOwner?1:0)|(hasMeshBits?2:0)|(hasSplineSel?4:0),true);
+      dv.setUint32(20,vIds.length>>>0,true);dv.setUint32(24,sIds.length>>>0,true);dv.setUint32(28,selSegs.length>>>0,true);
+      let off=32;
+      for(const a of segA){dv.setUint32(off,a>>>0,true);off+=4;}
+      for(const b of segB){dv.setUint32(off,b>>>0,true);off+=4;}
+      for(const s of selSegs){dv.setUint32(off,s>>>0,true);off+=4;}
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_comp_mode_switch_v1(ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        const nm=rd.getUint32(0,true),ns=rd.getUint32(4,true),pf=rd.getUint32(8,true),vc=rd.getUint32(12,true);
+        const verts=new Array(vc);
+        for(let i=0;i<vc;i++)verts[i]=vIds.length?vIds[rd.getUint32(16+i*4,true)]:rd.getUint32(16+i*4,true);
+        return {
+          nextMode:['object','vertex','edge','polygon'][nm]||'object',
+          nextScope:ns?'components':'objects',
+          preserveOwner:(pf&1)!==0,convertMeshEdgeToVerts:(pf&2)!==0,convertSplineEdgeToVerts:(pf&4)!==0,
+          clearMeshSelection:(pf&8)!==0,clearSplineSelection:(pf&16)!==0,clearTempPivotAndHover:(pf&32)!==0,
+          cancelPolygonTools:(pf&64)!==0,flashObjectBounds:(pf&128)!==0,vertices:verts
+        };
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    mergeSelectionKeys(base,hits,operation='replace'){
+      requireReady();
+      const opCode=operation==='add'?1:operation==='toggle'?2:0;
+      const baseList=opCode===0?[]:[...(base||[])],hitList=[...(hits||[])];
+      const map=new Map(),rev=[];
+      const idOf=k=>{let i=map.get(k);if(i===undefined){i=rev.length;map.set(k,i);rev.push(k);}return i;};
+      const cur=baseList.map(idOf),ht=hitList.map(idOf);
+      const bytes=8+(cur.length+ht.length)*4;
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,cur.length>>>0,true);dv.setUint32(4,ht.length>>>0,true);
+      let off=8;
+      for(const c of cur){dv.setUint32(off,c>>>0,true);off+=4;}
+      for(const h of ht){dv.setUint32(off,h>>>0,true);off+=4;}
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_comp_set_op_v1(opCode,0,ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        const cnt=rd.getUint32(0,true),out=new Set();
+        for(let i=0;i<cnt;i++)out.add(rev[rd.getUint32(4+i*4,true)]);
+        return out;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    invertSelectionIndices(modeStr,universeCount,currentIndices){
+      requireReady();
+      const mc=modeStr==='vertex'?1:modeStr==='edge'?2:modeStr==='polygon'?3:0;
+      const cur=currentIndices||[],bytes=8+cur.length*4;
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,universeCount>>>0,true);dv.setUint32(4,cur.length>>>0,true);
+      for(let i=0;i<cur.length;i++)dv.setUint32(8+i*4,cur[i]>>>0,true);
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_comp_set_op_v1(mc,1,ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        const applied=rd.getUint32(0,true)!==0,cnt=rd.getUint32(4,true),indices=new Array(cnt);
+        for(let i=0;i<cnt;i++)indices[i]=rd.getUint32(8+i*4,true);
+        return {applied,indices};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    splineConnected(modeStr,data,cellsList,seedVertIds){
+      requireReady();
+      const mc=modeStr==='vertex'?1:modeStr==='edge'?2:modeStr==='polygon'?3:0;
+      if(!mc)return null;
+      const vIds=Object.keys(data.vertices),sIds=Object.keys(data.segments);
+      const vMap=new Map(),sMap=new Map();
+      for(let i=0;i<vIds.length;i++)vMap.set(vIds[i],i);
+      const segA=new Uint32Array(sIds.length),segB=new Uint32Array(sIds.length);
+      for(let i=0;i<sIds.length;i++){
+        sMap.set(sIds[i],i);
+        const e=data.segments[sIds[i]];
+        segA[i]=vMap.get(e.a)??0xffffffff;segB[i]=vMap.get(e.b)??0xffffffff;
+      }
+      const cc=mc===3?(cellsList?.length||0):0;
+      const cellOffsets=cc?new Uint32Array(cc+1):new Uint32Array(0),cellEdges=[];
+      if(cc){
+        for(let ci=0;ci<cc;ci++){
+          for(const loop of cellsList[ci].loops||[])
+            for(const ref of loop){const si=sMap.get(ref.edge);if(si!==undefined)cellEdges.push(si);}
+          cellOffsets[ci+1]=cellEdges.length;
+        }
+      }
+      const seeds=[];
+      for(const sv of seedVertIds||[]){const vi=vMap.get(sv);if(vi!==undefined)seeds.push(vi);}
+      if(!seeds.length)return null;
+      const bytes=20+(sIds.length*2+cellOffsets.length+cellEdges.length+seeds.length)*4;
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,vIds.length>>>0,true);dv.setUint32(4,sIds.length>>>0,true);
+      dv.setUint32(8,cc>>>0,true);dv.setUint32(12,cellEdges.length>>>0,true);dv.setUint32(16,seeds.length>>>0,true);
+      let off=20;
+      for(const a of segA){dv.setUint32(off,a>>>0,true);off+=4;}
+      for(const b of segB){dv.setUint32(off,b>>>0,true);off+=4;}
+      for(const o of cellOffsets){dv.setUint32(off,o>>>0,true);off+=4;}
+      for(const e of cellEdges){dv.setUint32(off,e>>>0,true);off+=4;}
+      for(const s of seeds){dv.setUint32(off,s>>>0,true);off+=4;}
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_comp_set_op_v1(mc,2,ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        const found=rd.getUint32(0,true)!==0,cnt=rd.getUint32(4,true);
+        if(!found)return null;
+        const out=new Set();
+        for(let i=0;i<cnt;i++){
+          const idx=rd.getUint32(8+i*4,true);
+          out.add(mc===2?sIds[idx]:mc===3?'cell:'+idx:vIds[idx]);
+        }
+        return out;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    splineLoop(data,seedSegId){
+      requireReady();
+      const vIds=Object.keys(data.vertices),sIds=Object.keys(data.segments);
+      const vMap=new Map(),sMap=new Map();
+      for(let i=0;i<vIds.length;i++)vMap.set(vIds[i],i);
+      for(let i=0;i<sIds.length;i++)sMap.set(sIds[i],i);
+      const seedIdx=sMap.get(seedSegId);
+      if(seedIdx===undefined)return null;
+      const bytes=8+vIds.length*24+sIds.length*56;
+      const buf=new Uint8Array(bytes),dv=new DataView(buf.buffer);
+      dv.setUint32(0,vIds.length>>>0,true);dv.setUint32(4,sIds.length>>>0,true);
+      let off=8;
+      for(const vid of vIds){const p=data.vertices[vid];dv.setFloat64(off,p[0],true);dv.setFloat64(off+8,p[1],true);dv.setFloat64(off+16,p[2],true);off+=24;}
+      for(const sid of sIds){const h=data.segments[sid].ha;dv.setFloat64(off,h[0],true);dv.setFloat64(off+8,h[1],true);dv.setFloat64(off+16,h[2],true);off+=24;}
+      for(const sid of sIds){const h=data.segments[sid].hb;dv.setFloat64(off,h[0],true);dv.setFloat64(off+8,h[1],true);dv.setFloat64(off+16,h[2],true);off+=24;}
+      for(const sid of sIds){dv.setUint32(off,(vMap.get(data.segments[sid].a)??0xffffffff)>>>0,true);off+=4;}
+      for(const sid of sIds){dv.setUint32(off,(vMap.get(data.segments[sid].b)??0xffffffff)>>>0,true);off+=4;}
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_comp_set_op_v1(seedIdx>>>0,3,ptr,bytes>>>0));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        if(!rd.getUint32(0,true))return null;
+        const sc=rd.getUint32(4,true),vc=rd.getUint32(8,true),edges=new Array(sc),vertices=new Array(vc);
+        let ro=12;
+        for(let i=0;i<sc;i++){edges[i]=sIds[rd.getUint32(ro,true)];ro+=4;}
+        for(let i=0;i<vc;i++){vertices[i]=vIds[rd.getUint32(ro,true)];ro+=4;}
+        return {edges,vertices};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    softSelectionConfig(curEnabled,curRadiusMm,nextEnabled,nextRadiusMm){
+      requireReady();
+      const hasR=nextRadiusMm!==undefined?1:0;
+      const buf=new Uint8Array(24),dv=new DataView(buf.buffer);
+      dv.setUint32(0,hasR,true);dv.setUint32(4,curEnabled?1:0,true);
+      dv.setFloat64(8,curRadiusMm,true);dv.setFloat64(16,hasR?Number(nextRadiusMm):curRadiusMm,true);
+      const ptr=allocCopy(buf);
+      try{
+        const raw=takeBytes(ex.frame_wasm_comp_set_op_v1(nextEnabled?1:0,5,ptr,24));
+        const rd=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+        return {status:rd.getUint32(0,true),enabled:rd.getUint32(4,true)!==0,radius:rd.getFloat64(8,true)};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    gizmoEligibility(opts){
+      requireReady();
+      const mc=opts.mode==='vertex'?1:opts.mode==='edge'?2:opts.mode==='polygon'?3:0;
+      const sc=opts.scope==='components'?1:0,op=(opts.lastGizmoOp|0)&3;
+      const fl=(opts.pivotEdit?1:0)|(opts.polygonToolActive?2:0)|(opts.viewIsMainPersp?4:0)|
+        (opts.soleSelectedIsCam?8:0)|(opts.hasBounds?16:0)|(opts.boundsDegenerate?32:0)|
+        (opts.isMotionKey?64:0)|(opts.isSpline?128:0)|(opts.loneSplineHasTangents?256:0);
+      const buf=new Uint8Array(16),dv=new DataView(buf.buffer);
+      dv.setUint32(0,(mc|(sc<<8)|(op<<16))>>>0,true);dv.setUint32(4,fl>>>0,true);
+      dv.setUint32(8,(opts.selectedControlCount||0)>>>0,true);dv.setUint32(12,0,true);
+      const ptr=allocCopy(buf);
+      try{
+        const r=ex.frame_wasm_viewport_sel_policy_v1(0,ptr,16)>>>0;
+        if(r===0xffffffff)throw Error(lastErr()||'Invalid gizmo eligibility');
+        return {visible:(r&1)!==0,singleControl:(r&2)!==0,allowMove:(r&4)!==0,allowRotate:(r&8)!==0,allowScale:(r&16)!==0,resolvedViewDragOp:(r>>>8)&0xff};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    pointerPriority(opts){
+      requireReady();
+      const mc=opts.mode==='vertex'?1:opts.mode==='edge'?2:opts.mode==='polygon'?3:0;
+      const fl=(opts.isAltDown?1:0)|(opts.isCtrlOrMeta?2:0)|(opts.isShift?4:0)|(opts.toolActive?8:0)|
+        (opts.isOrthoView?16:0)|(opts.hitGizmoScaleArm?32:0)|(opts.hitGizmoOther?64:0)|
+        (opts.hitSceneHelper?128:0)|(opts.hitSplineHandle?256:0)|(opts.hitSplineVertex?512:0)|
+        (opts.hitSplineSelected?1024:0)|(opts.hitPolyVertexSelected?2048:0);
+      const buf=new Uint8Array(8),dv=new DataView(buf.buffer);
+      dv.setUint32(0,mc>>>0,true);dv.setUint32(4,fl>>>0,true);
+      const ptr=allocCopy(buf);
+      try{
+        return ex.frame_wasm_viewport_sel_policy_v1(1,ptr,8)>>>0;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    clickStackAndMiss(opts){
+      requireReady();
+      const mc=opts.mode==='vertex'?1:opts.mode==='edge'?2:opts.mode==='polygon'?3:0;
+      const op=opts.operation==='add'?1:opts.operation==='toggle'?2:0;
+      const fl=(opts.hasPrev?1:0)|(opts.cameraSame?2:0)|(opts.sceneSame?4:0)|(opts.selectionSame?8:0)|
+        (opts.objectMode?16:0)|(opts.isReplaceOp?32:0)|(opts.prevTransparent?64:0)|(opts.linesOnly?128:0)|
+        (opts.hasActiveOwner?256:0)|(opts.hitForeignObject?512:0)|(opts.hitActiveSplineBody?1024:0);
+      const buf=new Uint8Array(40),dv=new DataView(buf.buffer);
+      dv.setFloat64(0,opts.x??0,true);dv.setFloat64(8,opts.y??0,true);
+      dv.setFloat64(16,opts.prevX??0,true);dv.setFloat64(24,opts.prevY??0,true);
+      dv.setUint32(32,fl>>>0,true);dv.setUint32(36,(mc|(op<<8))>>>0,true);
+      const ptr=allocCopy(buf);
+      try{
+        const r=ex.frame_wasm_viewport_sel_policy_v1(2,ptr,40)>>>0;
+        if(r===0xffffffff)throw Error(lastErr()||'Invalid click/miss policy');
+        return {advanceClickStack:(r&1)!==0,missAction:(r>>>8)&0xff};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    validateSelectionRect(x0,y0,x1,y1,vx0,vy0,vx1,vy1){
+      requireReady();
+      const buf=new Uint8Array(64),dv=new DataView(buf.buffer);
+      dv.setFloat64(0,x0,true);dv.setFloat64(8,y0,true);dv.setFloat64(16,x1,true);dv.setFloat64(24,y1,true);
+      dv.setFloat64(32,vx0,true);dv.setFloat64(40,vy0,true);dv.setFloat64(48,vx1,true);dv.setFloat64(56,vy1,true);
+      const ptr=allocCopy(buf);
+      try{
+        return ex.frame_wasm_viewport_sel_policy_v1(3,ptr,64)>>>0;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     editHierarchy(op,ids,lookup,children,readPose,parent=null,cloner=false){
       requireReady();
       const targets=new Set(ids),index=new Map(),rows=[];
@@ -44651,14 +44901,6 @@ window.frameEngine=(()=>{
     }
     function setViewerMode(kind,value,options={}){
       if(nativeIOBusy||selectionBusy||editDrag||gizmoSession||coreNumeric||editFinishing)return;
-      const edgeVertices = kind === 'element' && elementMode === 'edge' && value === 'vertex',
-        meshVertices = edgeVertices && selectionScope === 'components' && !!renderer?.boxSelection;
-      const splineRows = edgeVertices ? [...FrameSpline.edits.values()].map(
-        row => ({
-            hash: row.hash,
-            selection: FrameSpline.componentVertices(frameNodeByHash(row.hash).splineData, row.selection)
-          })
-      ) : [];
       const indices = kind === 'element' && scene ? currentSelectionMeshes().map(
         m => scene.meshes.indexOf(m)
       ) : [],
@@ -44667,10 +44909,30 @@ window.frameEngine=(()=>{
         n => n.nativeHash
       );
       if (!hashes.length) for(const id of objectSelection)hashes.push(id);
-      if(kind==='element'&&value!==elementMode&&renderer?.boxSelection)clearBoxSelection(renderer);if(kind==='element'&&value!==elementMode){endPolygonTool();}
+      const modePlan = kind === 'element'
+        ? (FrameWasmCore.isReady?.()
+          ? FrameWasmCore.planModeSwitch(
+              elementMode, value, selectionScope,
+              (hashes.some(h => splineDisplays.has(h)) || FrameSpline.edits.size) ? 'spline' : (indices.length ? 'mesh' : 'none'),
+              hashes.length > 0 || indices.length > 0, !!renderer?.boxSelection, FrameSpline.edits.size > 0
+            )
+          : { nextMode: value, nextScope: 'objects', convertMeshEdgeToVerts: false, convertSplineEdgeToVerts: false, cancelPolygonTools: false, flashObjectBounds: false })
+        : null;
+      const meshVertices = !!modePlan?.convertMeshEdgeToVerts;
+      const splineRows = modePlan?.convertSplineEdgeToVerts ? [...FrameSpline.edits.values()].map(
+        row => {
+          const spData = frameNodeByHash(row.hash)?.splineData;
+          if (!spData) return { hash: row.hash, selection: new Set() };
+          const conv = FrameWasmCore.planModeSwitch('edge', 'vertex', 'components', 'spline', true, false, true, spData, row.selection);
+          const merged = new Set(conv.vertices);
+          for (const k of row.selection) if (spData.vertices[k]) merged.add(k);
+          return { hash: row.hash, selection: merged };
+        }
+      ) : [];
+      if(kind==='element'&&value!==elementMode&&renderer?.boxSelection)clearBoxSelection(renderer);if(modePlan?.cancelPolygonTools){endPolygonTool();}
       if (kind === 'element') {
-        elementMode = value;
-        if (value !== 'object') warmComponentEditing(renderer);
+        elementMode = modePlan.nextMode;
+        if (elementMode !== 'object') warmComponentEditing(renderer);
         boundsFlashUntil = 0;
         for (const svg of gizmoViews.values())
           svg.querySelector('.frame-bounds-flash')?.remove();
@@ -44687,11 +44949,11 @@ window.frameEngine=(()=>{
       if (kind === 'element' && scene && !meshVertices) {
         selectionGeneration++;
         applyObjectSelection(indices,
-          value === 'object' || hashes.some(h => splineDisplays.has(h)) ?
+          elementMode === 'object' || hashes.some(h => splineDisplays.has(h)) ?
             {
-            objectHashes: hashes.length ? hashes : indices.map(i => scene.meshes[i].hashId), flash: false,
+            objectHashes: hashes.length ? hashes : indices.map(i => scene.meshes[i].hashId), flash: modePlan.flashObjectBounds,
             preserveTags: true, ...options
-          }: { empty: true, flash: false, preserveTags: true, ...options }
+          }: { empty: true, flash: modePlan.flashObjectBounds, preserveTags: true, ...options }
         );
       }
       if (meshVertices) {
@@ -59635,9 +59897,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
         linesOnly = ['wireframe', 'isoparms'].includes(shadingMode),
         key = objectMode ? splineProjectionKey() + ':' + appearanceRevision + ':' + shadingMode : null,
         prior = objectPickCycle;
-      const repeat = objectMode && operation === 'replace' && prior?.space === space &&
-        prior.key === key && prior.hash && objectSelection.length === 1 &&
-        objectSelection[0] === prior.hash && Math.hypot(x - prior.x, y - prior.y) <= 8,
+      const repeat = FrameWasmCore.clickStackAndMiss({
+        x, y, prevX: prior?.x ?? 0, prevY: prior?.y ?? 0,
+        hasPrev: !!prior?.hash,
+        cameraSame: prior?.space === space && prior?.key === key,
+        sceneSame: prior?.space === space,
+        selectionSame: objectSelection.length === 1 && objectSelection[0] === prior?.hash,
+        objectMode, isReplaceOp: operation === 'replace',
+        prevTransparent: !!prior?.transparent, linesOnly: false
+      }).advanceClickStack,
         excluded = repeat && prior.transparent ? new Set([...prior.excluded, prior.hash]) : new Set();
       let pick = null;
       selectionBusy = true;
@@ -59730,14 +59998,18 @@ fn occupied(p:vec2i,channel:u32)->bool{
 
     function invertSelection(){const task=selectionPending.catch(()=>{}).then(invertSelectionNow);selectionPending=task.catch(editError);return task;}
     async function invertSelectionNow(){
-      await selectionQueue;await editSerial;if(elementMode==='object')return;
+      await selectionQueue;await editSerial;
+      if (!FrameWasmCore.invertSelectionIndices(elementMode, 0, []).applied) return;
       const targets=nodes.filter(n=>FrameSpline.isEditable(n)&&FrameSpline.isActive(n));
       for (const n of targets) {
         const d = n.splineData,
           all = elementMode === 'vertex' ? Object.keys(d.vertices) :
           elementMode === 'edge' ? Object.keys(d.segments) :
           FrameSpline.cells(d).map((_, i) => 'cell:' + i), chosen = FrameSpline.selection(n.nativeHash);
-        FrameSpline.setSelection(n.nativeHash, all.filter(k => !chosen.has(k)));
+        const curIdx = [];
+        for (let i = 0; i < all.length; i++) if (chosen.has(all[i])) curIdx.push(i);
+        const { indices } = FrameWasmCore.invertSelectionIndices(elementMode, all.length, curIdx);
+        FrameSpline.setSelection(n.nativeHash, indices.map(i => all[i]));
       }
       if (componentMeshes().length) {
         const previous = await captureSelectionBits(renderer, elementMode, 'toggle');
@@ -63686,24 +63958,42 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const plugin = FramePlugins.dispatch('selection');
       if (plugin) return plugin.singleControl ?? plugin.count === 1;
       const aux = motionState();
-      if (aux) return aux.items.length === 1;
-      if (selectionScope !== 'components' || elementMode !== 'vertex' ||
-          !selectionBox || Math.hypot(...selectionBox.max.map((v, k) => v - selectionBox.min[k])) >= 1e-8)
-        return false;
+      if (aux) {
+        return FrameWasmCore.gizmoEligibility({
+          mode: elementMode, scope: selectionScope, hasBounds: true,
+          isMotionKey: true, selectedControlCount: aux.items.length
+        }).singleControl;
+      }
+      const hasBounds = !!selectionBox;
+      const boundsDegenerate = hasBounds && Math.hypot(...selectionBox.max.map((v, k) => v - selectionBox.min[k])) < 1e-8;
+      const mayBeSingle = selectionScope === 'components' && elementMode === 'vertex' && boundsDegenerate;
+      if (!mayBeSingle) {
+        return FrameWasmCore.gizmoEligibility({
+          mode: elementMode, scope: selectionScope, hasBounds, boundsDegenerate,
+          isSpline: false, selectedControlCount: 0
+        }).singleControl;
+      }
       const d = splineDisplays.get(splineComponentHash());
       if (d) {
-        if ((splineDisplays.selectionCount ?? d.selection.size) !== 1 || d.selection.size !== 1)
-          return false;
-        const v = [...d.selection][0];
-        if (!d.data.vertices[v]) return false;
-        return !((d.incident.get(v) || []).some(id => {
+        const count = ((splineDisplays.selectionCount ?? d.selection.size) === 1 && d.selection.size === 1) ? 1 : 2;
+        const v = count === 1 ? [...d.selection][0] : null;
+        const hasVert = !!v && !!d.data.vertices[v];
+        const hasTangents = hasVert && ((d.incident.get(v) || []).some(id => {
               const e = d.data.segments[id];
               if (!e) return false;
               return e.a === v && e.ha.some(x => x !== 0) || e.b === v && e.hb.some(x => x !== 0);
             }) || Object.values(d.data.freeHandles?.[v] || {}).some(h => h.some(x => x !== 0)));
+        return FrameWasmCore.gizmoEligibility({
+          mode: elementMode, scope: selectionScope, hasBounds, boundsDegenerate,
+          isSpline: true, selectedControlCount: hasVert ? 1 : 2, loneSplineHasTangents: hasTangents
+        }).singleControl;
       }
-      const selected = renderer?.boxSelection;
-      return selected?.mode === 'vertex' && selected.counts.reduce((sum, n) => sum + n, 0) === 1;
+      const selected = typeof renderer !== 'undefined' ? renderer?.boxSelection : null;
+      const polyCount = selected?.mode === 'vertex' ? selected.counts.reduce((sum, n) => sum + n, 0) : 0;
+      return FrameWasmCore.gizmoEligibility({
+        mode: elementMode, scope: selectionScope, hasBounds, boundsDegenerate,
+        isSpline: false, selectedControlCount: polyCount
+      }).singleControl;
     }
     function gizmoPart(name) {
       if (name === 'S') return 'scale';
@@ -78831,14 +79121,14 @@ return splinePipelinePromise;
           const state = requestSoftOverlay(mesh);
           await state?.task;
           if (!state?.weights)
-            return { enabled: polygonTools.soft, influenced: 0, weights: a.vertices.map(() => 0) };
+            return { enabled: polygonTools.soft, influenced: 0, radius: polygonTools.radius, weights: a.vertices.map(() => 0) };
           const weights = await mapReadGPUBuffer(renderer.device,
             Math.max(4, a.vertices.length * 4),
             'soft selection weights readback',
             (e, read) => a.vertices.forEach((v, i) => e.copyBufferToBuffer(state.weights, v * 4, read, i * 4, 4)),
             buf => Array.from(new Float32Array(buf).slice(0, a.vertices.length))
           );
-          return { enabled: true, influenced: state.count, weights };
+          return { enabled: true, influenced: state.count, radius: polygonTools.radius, weights };
         }
       );
       register('scene.inspect', () => {
@@ -79706,28 +79996,25 @@ return splinePipelinePromise;
         if (mode === 'object' && !a.components)
           FramePlugins.dispatch('clearSelection');
         if (a.components) {
-          if (list.length !== 1 || !FrameSpline.isEditable(FrameSpline.sourceNode(list[0]) || list[0]) &&
-              list[0].type !== 'mesh')
-            fail('INVALID_ARGUMENT', 'Components require one editable object');
-          const n = FrameSpline.sourceNode(list[0]) || list[0], d = n.splineData, m = meshOf(n);
-          if (d) {
-            if (!['vertex', 'edge', 'polygon'].includes(mode))
-              fail('INVALID_ARGUMENT', 'Spline components require Vertex/Edge/Polygon');
-            for (const k of a.components)
-              if (typeof k !== 'string' || !(mode === 'polygon' ?
-                    /^cell:\d+$/.test(k) && FrameSpline.cells(d)[+k.slice(5)] :
-                  mode === 'edge' ? d.segments[k] :
-                  d.vertices[k] || /^free:.+:(in|out)$/.test(k) && d.freeHandles[k.slice(5,
-                    k.lastIndexOf(':')
-                  )] || /^h:.+:h[ab]$/.test(k) && d.segments[k.slice(2, k.lastIndexOf(':'))]))
-              fail('INVALID_ARGUMENT', 'Invalid spline component: ' + k);
-          } else {
-            if (!m) fail('INVALID_ARGUMENT', 'Object has no mesh');
-            if (!['vertex', 'polygon'].includes(mode))
-              fail('INVALID_ARGUMENT', 'Explicit mesh IDs require Vertex or Polygon');
-            for (const k of a.components)
-              if (!Number.isSafeInteger(k) || k < 0 || k >= (mode === 'polygon' ? m.triangleCount : m.vertexCount))
-              fail('INVALID_ARGUMENT', 'Invalid mesh component index');
+          const single = list.length === 1 ? (FrameSpline.sourceNode(list[0]) || list[0]) : null;
+          const isSpline = !!single && FrameSpline.isEditable(single) && !!single.splineData;
+          const isMesh = !isSpline && list.length === 1 && list[0].type === 'mesh';
+          const targetKind = isSpline ? (list[0].type === 'spline_patch' ? 'spline_patch' : 'spline') : (isMesh ? 'mesh' : 'none');
+          const m = isMesh ? meshOf(list[0]) : null;
+          if (isMesh && !m) fail('INVALID_ARGUMENT', 'Object has no mesh');
+          const vRes = FrameWasmCore.validateComponentSelect(
+            mode, targetKind, list.length, a.components,
+            isSpline ? { data: single.splineData, cellCount: mode === 'polygon' ? FrameSpline.cells(single.splineData).length : 0 } : null,
+            m
+          );
+          if (vRes.status !== 0) {
+            const bad = vRes.badIndex < a.components.length ? a.components[vRes.badIndex] : '';
+            const msg = vRes.status === 3 ? 'Components require one editable object'
+              : vRes.status === 4 ? 'Spline components require Vertex/Edge/Polygon'
+              : vRes.status === 5 ? 'Explicit mesh IDs require Vertex or Polygon'
+              : vRes.status === 6 ? (vRes.nonString ? 'Expected spline component IDs' : 'Invalid spline component: ' + bad)
+              : 'Invalid mesh component index';
+            fail('INVALID_ARGUMENT', msg);
           }
         }
         await choose(list,primary);
@@ -79777,7 +80064,9 @@ return splinePipelinePromise;
       register('selection.invert', async()=>{await invertSelection();return selectionInfo();});
       register('selection.rectangle', async a => {
           const [x, y, u, v] = a.rect, index = frameViewportAt(x, y);
-          if (index === null || x >= u || y >= v || frameViewportAt(u, v) !== index)
+          const vr = index !== null ? frameViewSections.get(index)?.getBoundingClientRect() : null;
+          if (index === null || !vr || frameViewportAt(u, v) !== index ||
+              FrameWasmCore.validateSelectionRect(x, y, u, v, vr.left, vr.top, vr.right, vr.bottom) !== 0)
             fail('INVALID_ARGUMENT', 'Rectangle must stay inside one viewport');
           prepareViewportPick(index, true);
           frameSelectionReports.boxSelection = null;
@@ -80552,10 +80841,10 @@ return splinePipelinePromise;
       register('selection.loop', a => polygonLoop(resolve(a.id), a.edge)
       );
       register('selection.soft', a => {
-          if (a.radius !== undefined && !(a.radius > 0))
-            fail('INVALID_ARGUMENT', 'Radius must be positive');
-          polygonTools.soft = a.enabled;
-          if (a.radius !== undefined) polygonTools.radius = a.radius;
+          const cfg = FrameWasmCore.softSelectionConfig(polygonTools.soft, polygonTools.radius, a.enabled, a.radius);
+          if (cfg.status !== 0) fail('INVALID_ARGUMENT', 'Radius must be positive');
+          polygonTools.soft = cfg.enabled;
+          polygonTools.radius = cfg.radius;
           renderAttributes();
           return { enabled: polygonTools.soft, radius: polygonTools.radius };
         }
