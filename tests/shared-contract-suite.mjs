@@ -2662,6 +2662,106 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await rejected('scene.connect',{ids:[light.hash]},'UNSUPPORTED');
   });
 
+  add('transactions/u4l-unified-history-and-batch','transactions',async()=>{
+    const inspect=()=>call('scene.inspect');
+    const row=async h=>(await inspect()).objects.find(o=>o.hash===h)||null;
+    const hstat=()=>call('edit.history',{action:'status'});
+
+    // 1. Failing atomic batch preserves pending Redo & restores live state identically on both hosts
+    await call('scene.new');
+    const a=await create('cube','U4lA'),b=await create('cube','U4lB');
+    await call('scene.update',{id:a.hash,name:'U4lA_Edited'});
+    await call('edit.history',{action:'undo'});
+    const beforeFail=await hstat();
+    check('Pre-batch state has pending Redo',beforeFail.redoDepth===1,beforeFail);
+    const badBatch=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.create',as:'c',args:{type:'cube',name:'TempC'}},
+      {name:'scene.update',args:{id:{$ref:'c.hash'},params:{'size x':150}}},
+      {name:'material.create',as:'m',args:{name:'TempMat'}},
+      {name:'material.rename',args:{material:{$ref:'m.uid'},name:'TempMatRenamed'}},
+      {name:'scene.group',args:{ids:[a.hash,{$ref:'c.hash'}]}},
+      {name:'scene.update',args:{id:'0'.repeat(32),name:'Missing'}}
+    ]});
+    check('Failing atomic batch rolls back cleanly with failedIndex 5',
+      badBatch.ok===false&&badBatch.atomic===true&&badBatch.rolledBack===true&&
+      badBatch.completed===0&&badBatch.failedIndex===5,badBatch);
+    const afterFail=await hstat();
+    check('Atomic rollback leaves Undo/Redo depths unchanged',
+      afterFail.undoDepth===beforeFail.undoDepth&&afterFail.redoDepth===1,afterFail);
+    check('Atomic rollback removed temp object and temp material',
+      (await inspect()).objects.length===2&&!(await inspect()).materials.some(m=>m.name==='TempMatRenamed'));
+    await call('edit.history',{action:'redo'});
+    check('Preserved Redo replays cleanly after atomic rollback',(await row(a.hash))?.name==='U4lA_Edited');
+
+    // 1b. Succeeding atomic compound batches [material.create -> material.rename] and
+    //     [scene.create(bolt) -> scene.update(params auto-rename) -> scene.update(custom rename)] Undo + Redo cleanly!
+    const compoundOk=await call('api.batch',{atomic:true,commands:[
+      {name:'material.create',as:'cm',args:{name:'CompoundInit'}},
+      {name:'material.rename',args:{material:{$ref:'cm.uid'},name:'CompoundFinal'}},
+      {name:'scene.create',as:'cb',args:{type:'bolt'}},
+      {name:'scene.update',args:{id:{$ref:'cb.hash'},params:{size:'M8'}}},
+      {name:'scene.update',args:{id:{$ref:'cb.hash'},name:'CompoundBolt'}}
+    ]});
+    check('Compound atomic batch succeeds',compoundOk.ok===true&&compoundOk.completed===5,compoundOk);
+    const cbHash=compoundOk.results[2].result.hash;
+    await call('edit.history',{action:'undo'});
+    check('Compound atomic Undo removes created bolt and material',
+      !(await row(cbHash))&&!(await inspect()).materials.some(m=>m.name==='CompoundFinal'));
+    await call('edit.history',{action:'redo'});
+    check('Compound atomic Redo replays material.create->rename and bolt params->rename cleanly',
+      (await row(cbHash))?.name==='CompoundBolt'&&(await row(cbHash))?.params?.size==='M8'&&
+      (await inspect()).materials.some(m=>m.name==='CompoundFinal'));
+
+    // 2. Repeated Undo/Redo cycles across compact FHB1 families (param delta, material rename, group, ungroup)
+    await call('scene.new');
+    await call('edit.history',{action:'clear'});
+    const bolt=await create('bolt','U4lBolt');
+    await call('scene.update',{id:bolt.hash,params:{size:'M8'}});
+    const mat=await call('material.create',{name:'U4lSteel'});
+    const matRef=mat.uid||mat.material;
+    await call('material.rename',{material:matRef,name:'U4lTitanium'});
+    await call('material.assign',{id:bolt.hash,material:matRef});
+    const stFull=await hstat();
+    for(let cycle=0;cycle<3;cycle++){
+      for(let k=0;k<stFull.undoDepth;k++)await call('edit.history',{action:'undo'});
+      check(`Cycle ${cycle} Undo reaches empty scene`,(await inspect()).objects.length===0);
+      for(let k=0;k<stFull.undoDepth;k++)await call('edit.history',{action:'redo'});
+      const boltAfter=await row(bolt.hash),matAfter=(await inspect()).materials.find(m=>m.name==='U4lTitanium');
+      check(`Cycle ${cycle} Redo restores bolt size M8 and U4lTitanium material`,
+        boltAfter?.params?.size==='M8'&&!!matAfter,{boltAfter,matAfter});
+    }
+    const stAfterCycles=await hstat();
+    check('Repeated Undo/Redo cycles across compact FHB1 records incur zero historyBytes drift',
+      stAfterCycles.historyBytes===stFull.historyBytes,{stFull,stAfterCycles});
+
+    // 3. No-op commands preserve pending Redo & depths
+    await call('edit.history',{action:'undo'});
+    const preNoop=await hstat();
+    await call('scene.update',{id:bolt.hash,params:{size:'M8'}});
+    await call('material.rename',{material:matRef,name:'U4lTitanium'});
+    await call('api.batch',{atomic:true,commands:[{name:'scene.inspect'}]});
+    const postNoop=await hstat();
+    check('No-op edits and read-only atomic batch preserve pending Redo',
+      postNoop.undoDepth===preNoop.undoDepth&&postNoop.redoDepth===preNoop.redoDepth,{preNoop,postNoop});
+
+    // 4. Compiled batch reference path parity (array index, leading-zero reject, length reject)
+    const okRef=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.inspect',as:'s'},
+      {name:'scene.update',args:{id:{$ref:'s.objects.0.hash'},name:'ViaIndex0'}}
+    ]});
+    check('Batch compiled path resolves array index 0',okRef.ok===true&&(await row(bolt.hash))?.name==='ViaIndex0',okRef);
+    const badLeadZero=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.inspect',as:'s'},
+      {name:'scene.update',args:{id:{$ref:'s.objects.00.hash'},name:'Bad'}}
+    ]});
+    check('Batch compiled path rejects leading-zero array index 00',badLeadZero.ok===false&&badLeadZero.rolledBack===true,badLeadZero);
+    const badLen=await call('api.batch',{atomic:true,commands:[
+      {name:'scene.inspect',as:'s'},
+      {name:'scene.update',args:{id:{$ref:'s.objects.length'},name:'Bad'}}
+    ]});
+    check('Batch compiled path rejects Array.length',badLen.ok===false&&badLen.rolledBack===true,badLen);
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

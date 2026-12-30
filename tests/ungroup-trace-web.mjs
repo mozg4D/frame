@@ -57,7 +57,7 @@ export function instrumentShell(html, wasm) {
   after('const size=ex.frame_wasm_edit_hierarchy_v1(op,ptr,count)>>>0;', 'window.testTrace.sample();');
   after('selected=new Set(selection.map(n=>n.id));',
     "if(replace.size)window.testTrace.event(frameUITransaction > 0 ? 'apply' : 'unowned',replace.size,selection.length);");
-  after('frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.() || 0);',
+  after('frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.(entryBytes) || 0);',
     "window.testTrace.event(window.frameAtomicPending() ? 'stage' : 'commit');");
   after('redoBytes: savedUIRedo.stack.reduce((n,s)=>n+s.byteLength,0), over:false };',
     "window.testTrace.event('begin');");

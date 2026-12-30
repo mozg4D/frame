@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -98,8 +98,8 @@ class InventoryTests(unittest.TestCase):
 
     def test_journal_requires_both_payload_instantiations_and_live_export(self):
         native = ' 0001:ac ?complete@?$HistoryJournal@UHistoryEntry@frame@@@editor@frame@@QEAAX f i frame_scene:scene_history.cpp.obj'
-        wasm = '42:frame::editor::HistoryJournal<(anonymous namespace)::ResourceHistory>::close()'
-        names = {'frame_wasm_journal_v1'}
+        wasm = '42:frame::editor::HistoryJournal<frame::editor::history::LedgerEntry>::close()'
+        names = {'frame_wasm_journal_v2'}
         proof = require_journal_links(native, wasm, names, names, names)
         self.assertEqual((proof['desktop'], proof['wasm']), (['complete'], ['close']))
         for bad in range(5):
@@ -109,6 +109,8 @@ class InventoryTests(unittest.TestCase):
                 require_journal_links(*args)
         with self.assertRaisesRegex(ValueError, 'journal'):
             require_journal_links(native.replace('scene_history.cpp', 'main_tests.cpp'), wasm, names, names, names)
+        with self.assertRaisesRegex(ValueError, 'journal'):
+            require_journal_links(native, wasm, names | {'frame_wasm_journal_v1'}, names | {'frame_wasm_journal_v1'}, names)
 
     def test_folded_tangent_adapter_needs_both_mapped_calls(self):
         native = """ 0001:0000 ??R<lambda_1>@?1??main@@ 140001000 f main.cpp.obj
@@ -454,8 +456,9 @@ class InventoryTests(unittest.TestCase):
     def test_batch_link_evidence(self):
         validator = 'frame::editor::BatchSymbols::validate'
         step = 'frame::editor::CommandService::step'
-        abi = {'frame_wasm_batch_plan_v3', 'frame_wasm_command_open_v1',
-               'frame_wasm_command_step_v1', 'frame_wasm_command_close_v2'}
+        abi = {'frame_wasm_batch_plan_v4', 'frame_wasm_command_open_v1',
+               'frame_wasm_command_step_v1', 'frame_wasm_command_commit_failed_v1',
+               'frame_wasm_command_close_v2'}
         native = (' ?check@BatchChecks@?A0x1@editor@frame@@PEAUBatchBinding@34@@Z f frame_editor:frame_ai_bridge.cpp.obj\n'
                   ' ?preflightBatchCall@?A0x1@editor@frame@@UBatchChecks@123@ f frame_editor:frame_ai_bridge.cpp.obj')
         args = [{step}, set(), {'command_service.cpp'}, abi, abi, abi, native]
@@ -464,8 +467,9 @@ class InventoryTests(unittest.TestCase):
         for i in (0, 2, 3, 4, 5):
             with self.assertRaises(ValueError):
                 require_command_links(*args[:i], set(), *args[i+1:])
-        with self.assertRaises(ValueError):
-            require_command_links(*args[:4], abi | {'frame_wasm_batch_check_v1'}, *args[5:])
+        for stale in ('frame_wasm_batch_check_v1', 'frame_wasm_batch_plan_v3'):
+            with self.assertRaises(ValueError):
+                require_command_links(*args[:4], abi | {stale}, *args[5:])
         for needle in ('BatchBinding', 'preflightBatchCall', ' f ', 'frame_ai_bridge.cpp.obj'):
             with self.assertRaises(ValueError):
                 require_command_links(*args[:-1], native.replace(needle, 'x', 1))
@@ -959,6 +963,37 @@ class InventoryTests(unittest.TestCase):
                 require_convert_links(pc - {missing}, pc, objs, set(abis), abis, set(abis))
         with self.assertRaises(ValueError):
             require_convert_links(pc, pc, {'scene_hierarchy.cpp'}, set(abis), abis, set(abis))
+
+    def test_u4l_history_edit_link_proof(self):
+        pc = {'frame::editor::history::resolveMaterialDelta',
+              'frame::editor::history::MaterialDeltaEdit::heapBytes',
+              'frame::SceneStore::enforceHistoryBudget',
+              'frame::SceneStore::applyHistoryOp'}
+        web = {'frame::editor::history::decodeHistoryBatch',
+               'frame::editor::history::planHistoryBatch',
+               'frame::editor::history::JournalLedger::trim'}
+        objs = {'history_edit.cpp', 'scene_history.cpp', 'frame_ai_bridge.cpp'}
+        abis = ['frame_wasm_journal_v2',
+                'frame_wasm_batch_plan_v4',
+                'frame_wasm_command_commit_failed_v1',
+                'frame_wasm_history_pack_v1',
+                'frame_wasm_history_replay_v1']
+        proof = require_history_edit_links(pc, web, objs, set(abis), abis, set(abis))
+        self.assertEqual(proof['wasmExports'], abis)
+        self.assertTrue(proof['wasmDecodeStandalone'])
+        self.assertTrue(proof['wasmPackStandalone'])
+        self.assertTrue(proof['wasmLedgerStandalone'])
+        for missing in abis:
+            with self.assertRaises(ValueError):
+                require_history_edit_links(pc, web, objs, set(abis), abis, set(abis) - {missing})
+        for missing in pc:
+            with self.assertRaises(ValueError):
+                require_history_edit_links(pc - {missing}, web, objs, set(abis), abis, set(abis))
+        with self.assertRaises(ValueError):
+            require_history_edit_links(pc, set(), objs, set(abis), abis, set(abis))
+        for stale in ('frame_wasm_journal_v1', 'frame_wasm_batch_plan_v3'):
+            with self.assertRaises(ValueError):
+                require_history_edit_links(pc, web, objs, set(abis) | {stale}, abis + [stale], set(abis))
 
 
 if __name__ == '__main__':

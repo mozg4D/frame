@@ -1585,8 +1585,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             authoring.objectVal.emplace_back("plugin", std::move(plugin));
             std::vector<u8> encoded;
             if (!hash::encodeFrameValue(authoring, encoded)) return {false, "Failed to encode plugin authoring"};
-            std::vector<Guid128> previousSelection;
-            for (EntityId selected : scene.selectedEntities()) previousSelection.push_back(scene.guids()[scene.toDense(selected)]);
+            auto previousSelection = scene.captureSelection();
             EntityCreateDesc desc{};
             const auto* name = definition->findKey("name");
             desc.name = name && name->kind == FrameValue::Kind::String ? name->strVal : type;
@@ -1595,23 +1594,16 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             scene.setOpaqueObjectParams(id, encoded);
             scene.selectSingle(id);
             const EntitySnapshot snapshot = scene.snapshotEntity(id);
-            HistoryCustomOp operation{};
-            operation.approxBytes = sizeof(EntitySnapshot) + snapshot.name.size() + encoded.size() + previousSelection.size() * sizeof(Guid128) + 256u;
-            operation.sceneUndoFn = [guid = snapshot.guid, previousSelection](SceneStore& self) {
-                const EntityId current = self.findByGuid(guid);
-                if (self.isAlive(current)) self.destroyEntity(current);
-                self.clearSelection();
-                for (Guid128 selected : previousSelection) {
-                    const EntityId restored = self.findByGuid(selected);
-                    if (self.isAlive(restored)) self.setSelected(restored, true);
-                }
-            };
-            operation.sceneRedoFn = [snapshot, encoded](SceneStore& self) {
-                const EntityId restored = self.restoreEntitySnapshot(snapshot);
-                self.setOpaqueObjectParams(restored, encoded);
-                self.selectSingle(restored);
-            };
-            scene.commitHistory(HistoryEntry{"Create Plugin Authoring", {std::move(operation)}});
+            history::SelectionEdit selOp{};
+            selOp.modeFlags     = history::kSelApplyUndo | history::kSelApplyRedo;
+            selOp.beforeOrdered = std::move(previousSelection.ordered);
+            selOp.beforePrimary = previousSelection.primary;
+            selOp.afterOrdered  = {snapshot.guid};
+            selOp.afterPrimary  = snapshot.guid;
+            HistoryEntry h{"Create Plugin Authoring", {}};
+            h.ops.push_back(HistoryEntityCreateOp{snapshot});
+            h.ops.push_back(std::move(selOp));
+            scene.commitHistory(std::move(h));
             return CommandResult::fields({{"plugin", pid}, {"type", type}, {"id", snapshot.guid.toHex()},
                 {"runtime", "unavailable"}, {"authoringOnly", true}}, id);
         });

@@ -87,6 +87,7 @@ set(FRAME_IO_SOURCES
 set(FRAME_PORTABLE_EDITOR_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/editor/command_service.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/command_catalog.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/history_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/ungroup.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/parent_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/property_edit.cpp"

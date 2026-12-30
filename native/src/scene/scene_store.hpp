@@ -6,6 +6,7 @@
 #include "editor/profile.hpp"
 #include "editor/selection.hpp"
 #include "editor/history_journal.hpp"
+#include "editor/history_edit.hpp"
 #include "editor/parent_edit.hpp"
 #include "editor/property_edit.hpp"
 #include "editor/transform_edit.hpp"
@@ -722,6 +723,20 @@ struct HistoryBatchDeleteOp {
     std::vector<CompactMeshDeleteRecord> records;
 };
 
+struct HistoryMaterialPruneOp {
+    std::vector<MaterialRecord>                                   beforeMats;
+    std::vector<MaterialRecord>                                   afterMats;
+    std::vector<std::pair<Guid128, u32>>                          beforeEntMats;
+    std::vector<std::pair<Guid128, u32>>                          afterEntMats;
+    std::vector<std::pair<Guid128, std::vector<MaterialFaceTag>>> beforeTags;
+    std::vector<std::pair<Guid128, std::vector<MaterialFaceTag>>> afterTags;
+    std::vector<std::pair<Guid128, PlantMaterialBinding>>         beforePlantBinds;
+    std::vector<std::pair<Guid128, PlantMaterialBinding>>         afterPlantBinds;
+    std::vector<std::pair<u32, std::vector<u32>>>                 beforePals;
+    std::vector<std::pair<u32, std::vector<u32>>>                 afterPals;
+    std::vector<Guid128>                                          newlyHiddenTex;
+};
+
 using HistoryOp = std::variant<
     editor::transform::TransformBatch,
     HistoryEntityCreateOp,
@@ -733,12 +748,17 @@ using HistoryOp = std::variant<
     HistoryPositionOp,
     HistoryEntityMetaOp,
     HistoryMaterialOp,
+    HistoryMaterialPruneOp,
     HistoryCustomOp,
     HistoryAuthorOp,
     HistoryLocalizeOp,
     HistorySelectionOp,
     editor::InstanceBinding,
-    editor::property::PropertyBatch>;
+    editor::property::PropertyBatch,
+    editor::history::SelectionEdit,
+    editor::history::RowOrderEdit,
+    editor::history::ParamDeltaEdit,
+    editor::history::MaterialDeltaEdit>;
 
 struct HistoryEntry {
     std::string            label;
@@ -1867,6 +1887,7 @@ private:
     void publishParentFrame(u32 slot, u32 parent, const SceneFrame& local, bool deferWorld,
                             const SceneFrame* parentWorld = nullptr);
     bool installParentFrame(u32 slot, const editor::ParentEdit& edit, bool inverse, bool deferWorld = false);
+    bool applyMaterialPrune(const HistoryMaterialPruneOp& op, bool isUndo);
     struct CopyPlacement;
     std::vector<EntityId> duplicatePlanned(CopyPlacement& placement, bool recordUndo,
                                           std::string* authorError, PendingDuplicate* pending);

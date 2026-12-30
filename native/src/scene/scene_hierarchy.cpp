@@ -159,8 +159,7 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
     }
     flat.insert(posIt, movedSlot);
 
-    std::vector<std::pair<Guid128, i32>> beforeOrders;
-    std::vector<std::pair<Guid128, i32>> afterOrders;
+    std::vector<editor::history::RowOrderKey> orderKeys;
     int64_t last = kInvalidSiblingOrder;
     const size_t totalRows = flat.size();
     for (size_t i = 0; i < totalRows; ++i) {
@@ -173,8 +172,7 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
         last = std::clamp(preferred, last + 1, upper);
         const i32 newOrd = static_cast<i32>(last);
         if (newOrd != oldOrd) {
-            beforeOrders.emplace_back(guids_[ss], oldOrd);
-            afterOrders.emplace_back(guids_[ss], newOrd);
+            orderKeys.push_back({guids_[ss], oldOrd, newOrd});
             siblingOrders_[ss] = newOrd;
             noteSiblingOrder(newOrd);
         }
@@ -195,46 +193,12 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
         if (reparented) {
             h.ops.push_back(HistoryReparentOp{eGuid, oldPGuid, newPGuid, beforeLocal, localTransforms_[handles_.toDense(id)]});
         }
-        HistoryCustomOp cop{};
-        cop.approxBytes = vectorHeapBytes(beforeOrders) + vectorHeapBytes(afterOrders);
-        auto undoFn = [b = std::move(beforeOrders), wasCustom](SceneStore& self) {
-            for (const auto& [g, ord] : b) {
-                const EntityId eid = self.findByGuid(g);
-                if (eid.isValid()) {
-                    self.siblingOrders_[self.handles_.toDense(eid)] = ord;
-                    self.noteSiblingOrder(ord);
-                }
-            }
-            self.hasCustomSiblingOrder_ = wasCustom;
-            ++self.structureRevision_;
-            if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
-            if (!self.targetParams_.empty()) {
-                self.allTransformsDirty_ = true;
-                ++self.transformRevision_;
-            }
-            self.fullGpuUploadPending_ = true;
-        };
-        auto redoFn = [a = std::move(afterOrders)](SceneStore& self) {
-            for (const auto& [g, ord] : a) {
-                const EntityId eid = self.findByGuid(g);
-                if (eid.isValid()) {
-                    self.siblingOrders_[self.handles_.toDense(eid)] = ord;
-                    self.noteSiblingOrder(ord);
-                }
-            }
-            self.hasCustomSiblingOrder_ = true;
-            ++self.structureRevision_;
-            if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
-            if (!self.targetParams_.empty()) {
-                self.allTransformsDirty_ = true;
-                ++self.transformRevision_;
-            }
-            self.fullGpuUploadPending_ = true;
-        };
-        cop.approxBytes += sizeof(undoFn) + sizeof(redoFn) + 64u; // Callable bodies and conservative type-erasure control storage.
-        cop.sceneUndoFn = std::move(undoFn);
-        cop.sceneRedoFn = std::move(redoFn);
-        h.ops.push_back(std::move(cop));
+        editor::history::RowOrderEdit rowOp{};
+        rowOp.flags = static_cast<u8>(editor::history::kRowOrderHasCustom |
+                                      editor::history::kRowOrderAfterCustom |
+                                      (wasCustom ? editor::history::kRowOrderBeforeCustom : 0u));
+        rowOp.keys = std::move(orderKeys);
+        h.ops.push_back(std::move(rowOp));
         commitHistory(std::move(h));
     }
     return true;
@@ -2223,161 +2187,18 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             }
 
             // Append AFTER HistoryEntityDeleteOp so Undo restores materials FIRST, then restores deleted entities!
-            HistoryCustomOp pruneOp{};
-            pruneOp.textureLeases = materialTextureLeases(beforeMats);
-            for (const Guid128& tg : newlyHiddenTex) pruneOp.textureLeases.push_back(tg);
-            pruneOp.approxBytes = vectorHeapBytes(beforeMats) + vectorHeapBytes(newMats) +
-                                  vectorHeapBytes(beforeEntMats) + vectorHeapBytes(afterEntMats) +
-                                  vectorHeapBytes(beforePlantBinds) + vectorHeapBytes(afterPlantBinds) +
-                                  vectorHeapBytes(newlyHiddenTex) + 256u;
-            pruneOp.sceneUndoFn = [beforeMats = std::move(beforeMats), beforeEntMats = std::move(beforeEntMats),
-                                   beforeTags = std::move(beforeTags), beforePlantBinds = std::move(beforePlantBinds),
-                                   beforePals = std::move(beforePals), newlyHiddenTex](SceneStore& self) {
-                std::vector<Guid128> prevMatUids;
-                prevMatUids.reserve(self.materials_.size());
-                for (const auto& m : self.materials_) prevMatUids.push_back(m.uid);
-                const auto extRemap = self.replaceMaterialsPreservingExternal(beforeMats);
-                std::unordered_set<u32> touchedSlots;
-                for (const Guid128& tg : newlyHiddenTex) self.hiddenTextureCards_.erase(tg);
-                for (const auto& [g, mid] : beforeEntMats) {
-                    if (EntityId eid = self.findByGuid(g); eid.isValid()) {
-                        const u32 s = self.handles_.toDense(eid);
-                        self.materialIds_[s] = mid;
-                        touchedSlots.insert(s);
-                    }
-                }
-                if (!extRemap.empty()) {
-                    for (u32 i = 0; i < self.count(); ++i) {
-                        if (touchedSlots.contains(i)) continue;
-                        if (auto it = extRemap.find(self.materialIds_[i]); it != extRemap.end()) {
-                            self.materialIds_[i] = it->second;
-                            self.markDirtySlot(i);
-                        }
-                    }
-                }
-                std::unordered_set<u32> touchedTags;
-                for (const auto& [g, tgs] : beforeTags) {
-                    if (EntityId eid = self.findByGuid(g); eid.isValid()) {
-                        self.materialTags_[eid.raw] = tgs;
-                        touchedTags.insert(eid.raw);
-                    }
-                }
-                if (!extRemap.empty()) {
-                    for (auto& [rawId, tgs] : self.materialTags_) {
-                        if (touchedTags.contains(rawId)) continue;
-                        for (auto& tg : tgs) {
-                            if (auto it = extRemap.find(tg.materialId); it != extRemap.end()) tg.materialId = it->second;
-                        }
-                    }
-                }
-                for (const auto& [g, bind] : beforePlantBinds) {
-                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
-                }
-                std::unordered_set<u32> restoredMeshes;
-                if (self.canonicalMeshesMut_) {
-                    bool palChanged = false;
-                    for (const auto& [mi, pal] : beforePals) {
-                        if (mi < self.canonicalMeshesMut_->size()) {
-                            (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
-                            restoredMeshes.insert(mi);
-                            palChanged = true;
-                        }
-                    }
-                    for (u32 mi = 0; mi < static_cast<u32>(self.canonicalMeshesMut_->size()); ++mi) {
-                        if (restoredMeshes.contains(mi)) continue;
-                        auto& pal = (*self.canonicalMeshesMut_)[mi].materialPalette;
-                        if (pal.empty()) continue;
-                        for (u32& pm : pal) {
-                            if (pm < prevMatUids.size() && prevMatUids[pm].isValid()) {
-                                const u32 resolved = self.findMaterialByGuid(prevMatUids[pm]);
-                                const u32 nextM = (resolved != kInvalidU32) ? resolved : 0u;
-                                if (nextM != pm) { pm = nextM; palChanged = true; }
-                            } else if (pm >= self.materials_.size()) {
-                                pm = 0u; palChanged = true;
-                            }
-                        }
-                        restoredMeshes.insert(mi);
-                    }
-                    if (palChanged) ++self.meshPaletteRevision_;
-                }
-                if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
-                ++self.materialRevision_;
-                self.fullGpuUploadPending_ = true;
-            };
-            pruneOp.sceneRedoFn = [newMats = std::move(newMats), afterEntMats = std::move(afterEntMats),
-                                   afterTags = std::move(afterTags), afterPlantBinds = std::move(afterPlantBinds),
-                                   afterPals = std::move(afterPals), newlyHiddenTex](SceneStore& self) {
-                std::vector<Guid128> prevMatUids;
-                prevMatUids.reserve(self.materials_.size());
-                for (const auto& m : self.materials_) prevMatUids.push_back(m.uid);
-                const auto extRemap = self.replaceMaterialsPreservingExternal(newMats);
-                std::unordered_set<u32> touchedSlots;
-                for (const Guid128& tg : newlyHiddenTex) self.hiddenTextureCards_.insert(tg);
-                for (const auto& [g, mid] : afterEntMats) {
-                    if (EntityId eid = self.findByGuid(g); eid.isValid()) {
-                        const u32 s = self.handles_.toDense(eid);
-                        self.materialIds_[s] = mid;
-                        touchedSlots.insert(s);
-                    }
-                }
-                if (!extRemap.empty()) {
-                    for (u32 i = 0; i < self.count(); ++i) {
-                        if (touchedSlots.contains(i)) continue;
-                        if (auto it = extRemap.find(self.materialIds_[i]); it != extRemap.end()) {
-                            self.materialIds_[i] = it->second;
-                            self.markDirtySlot(i);
-                        }
-                    }
-                }
-                std::unordered_set<u32> touchedTags;
-                for (const auto& [g, tgs] : afterTags) {
-                    if (EntityId eid = self.findByGuid(g); eid.isValid()) {
-                        self.materialTags_[eid.raw] = tgs;
-                        touchedTags.insert(eid.raw);
-                    }
-                }
-                if (!extRemap.empty()) {
-                    for (auto& [rawId, tgs] : self.materialTags_) {
-                        if (touchedTags.contains(rawId)) continue;
-                        for (auto& tg : tgs) {
-                            if (auto it = extRemap.find(tg.materialId); it != extRemap.end()) tg.materialId = it->second;
-                        }
-                    }
-                }
-                for (const auto& [g, bind] : afterPlantBinds) {
-                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
-                }
-                std::unordered_set<u32> restoredMeshes;
-                if (self.canonicalMeshesMut_) {
-                    bool palChanged = false;
-                    for (const auto& [mi, pal] : afterPals) {
-                        if (mi < self.canonicalMeshesMut_->size()) {
-                            (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
-                            restoredMeshes.insert(mi);
-                            palChanged = true;
-                        }
-                    }
-                    for (u32 mi = 0; mi < static_cast<u32>(self.canonicalMeshesMut_->size()); ++mi) {
-                        if (restoredMeshes.contains(mi)) continue;
-                        auto& pal = (*self.canonicalMeshesMut_)[mi].materialPalette;
-                        if (pal.empty()) continue;
-                        for (u32& pm : pal) {
-                            if (pm < prevMatUids.size() && prevMatUids[pm].isValid()) {
-                                const u32 resolved = self.findMaterialByGuid(prevMatUids[pm]);
-                                const u32 nextM = (resolved != kInvalidU32) ? resolved : 0u;
-                                if (nextM != pm) { pm = nextM; palChanged = true; }
-                            } else if (pm >= self.materials_.size()) {
-                                pm = 0u; palChanged = true;
-                            }
-                        }
-                        restoredMeshes.insert(mi);
-                    }
-                    if (palChanged) ++self.meshPaletteRevision_;
-                }
-                if (!extRemap.empty()) self.remapExternalMaterialReferences(extRemap, &restoredMeshes);
-                ++self.materialRevision_;
-                self.fullGpuUploadPending_ = true;
-            };
+            HistoryMaterialPruneOp pruneOp{};
+            pruneOp.beforeMats       = std::move(beforeMats);
+            pruneOp.afterMats        = std::move(newMats);
+            pruneOp.beforeEntMats    = std::move(beforeEntMats);
+            pruneOp.afterEntMats     = std::move(afterEntMats);
+            pruneOp.beforeTags       = std::move(beforeTags);
+            pruneOp.afterTags        = std::move(afterTags);
+            pruneOp.beforePlantBinds = std::move(beforePlantBinds);
+            pruneOp.afterPlantBinds  = std::move(afterPlantBinds);
+            pruneOp.beforePals       = std::move(beforePals);
+            pruneOp.afterPals        = std::move(afterPals);
+            pruneOp.newlyHiddenTex   = std::move(newlyHiddenTex);
             hist.ops.push_back(std::move(pruneOp));
         }
     }

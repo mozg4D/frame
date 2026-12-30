@@ -647,17 +647,39 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/history_journal.hpp', 'class HistoryJournal {', 'bool begin(', 'uint64_t append(',
                    'void combine(', 'ReplayOrder plan(', 'bool complete(', 'void retire(') +
             locate(sources, 'editor/command_service.cpp', 'ReplayOrder replayOrder(') +
+            locate(sources, 'editor/history_edit.cpp', 'JournalLedger::record(', 'JournalLedger::beginAtomic(',
+                   'JournalLedger::commitAtomic(', 'JournalLedger::plan(', 'JournalLedger::complete(') +
             locate(sources, 'scene/scene_store.hpp', 'editor::HistoryJournal<HistoryEntry> history_') +
             locate(sources, 'scene/scene_history.cpp', 'history_.begin(', 'history_.append(', 'history_.combine(',
                    'history_.rollback()', 'history_.plan(isUndo)', 'history_.complete(isUndo, entry.seq)',
                    'projection.accept(entry.ops[replay.index(i)]', 'entry.ops[steps.index(i)]') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::HistoryJournal<ResourceHistory>',
-                   'frame_wasm_journal_v1(', 'journal.combine(combined)', 'journal.complete(') +
-            locate(sources, WEB, 'ex.frame_wasm_journal_v1(', 'journal.begin(plans.length)', 'journal.commit()',
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::history::JournalLedger resourceLedger',
+                   'frame_wasm_journal_v2(', 'ledger.commitAtomic(', 'ledger.complete(') +
+            locate(sources, WEB, 'ex.frame_wasm_journal_v2(', 'journal.tryBegin(plans.length)', 'journal.tryCommit()',
                    'function prepareHistoryReplay(', 'async function transferHistory(', 'journal.complete(back,steps.serial)',
                    'FrameWasmCore.journal.status()'),
             'Assign ordered transaction IDs, stage batches, select and move complete ranges, preserve Redo on rollback '
             'and expose branch status. Hosts retain their inverse payloads.', 'U3', 'shared')
+    for name in ('edit.history', 'api.batch'):
+        add(name, 'portable history budget ledger',
+            locate(sources, 'editor/history_edit.cpp', 'size_t computeBudgetEvictionPrefix(',
+                   'bool JournalLedger::admitTransfer(', 'void JournalLedger::trim(') +
+            locate(sources, 'scene/scene_history.cpp', 'editor::history::computeBudgetEvictionPrefix(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'ledger.admitTransfer(', 'ledger.trim(') +
+            locate(sources, WEB, 'FrameWasmCore.journal.configure(frameHistoryBudget)', 'journal.admitTransfer(',
+                   'globalThis.frameWasm.journal.trim('),
+            'Enforce unified 64-bit total and UI byte budgets, exact C-16 transfer admission and prefix retirement across both branches.',
+            'U4l', 'shared')
+    for name in ('edit.history', 'scene.update', 'material.rename', 'material.surfaces'):
+        add(name, 'portable compact history payloads',
+            locate(sources, 'editor/history_edit.cpp', 'Status planHistoryBatch(', 'bool encodeHistoryBatch(',
+                   'bool decodeHistoryBatch(', 'Status resolveParamDelta(', 'Status resolveMaterialDelta(') +
+            locate(sources, 'scene/scene_history.cpp', 'editor::history::SelectionEdit', 'editor::history::RowOrderEdit',
+                   'editor::history::MaterialDeltaEdit', 'editor::history::resolveMaterialDelta(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_history_pack_v1(', 'frame_wasm_history_replay_v1(') +
+            locate(sources, WEB, 'packHistoryBatch(', 'replayHistoryBatch(', 'function framePublishHistoryBatch('),
+            'Encode bidirectional zero-JSON FHB1 deltas (selection, row order, param/shape, material rename/surfaces) with pre-mutation replay validation.',
+            'U4l', 'shared')
     add('edit.history', 'host inverse payloads and resource accounting',
         locate(sources, WEB, 'async function frameUndoUI(', 'function trimMetadataHistory(',
                'function reserveArchiveBytes(', 'async function exchangeGeometryHistory(') +
@@ -667,7 +689,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/command_service.cpp', 'HistoryCut historyCut(') +
         locate(sources, 'scene/scene_history.cpp', 'const auto cut = history_.cut(', 'if (editor::historyCut({1, 1}') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_history_cut_v2(', 'editor::historyCut(') +
-        locate(sources, WEB, 'ex.frame_wasm_history_cut_v2(', 'globalThis.frameWasm.historyCut(', 'FrameWasmCore.historyCut('),
+        locate(sources, WEB, 'ex.frame_wasm_history_cut_v2(', 'globalThis.frameWasm.historyCut('),
         'Protect the active inverse and retire complete transactions under byte pressure. Hosts charge and release their payloads.',
         'U3', 'shared')
     add('scene.new', 'empty perspective',
@@ -1255,9 +1277,17 @@ def public_rows(scan, sources, registry):
             'U3', 'shared')
     add('api.batch', 'portable batch reference binding', locate(sources, 'editor/command_service.cpp', 'BatchSymbols::validate(', '!spec->has(command::Atomic)') +
         locate(sources, BRIDGE, 'checks.check(Token::Command', 'symbols.validate(type,', 'for (const auto& item : batch.refs)') +
-        locate(sources, WEB, 'FrameWasmCore.checkBatch(', 'results[binding]') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v3(', 'symbols.validate(kind,'),
+        locate(sources, WEB, 'FrameWasmCore.planBatch(', 'results[binding]') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v4(', 'symbols.validate(kind,'),
         'Apply eligibility and compile each earlier result reference into an ordinal and key length before dispatch.', 'U3', 'shared')
+    add('api.batch', 'portable batch path compilation and rollback',
+        locate(sources, 'editor/command_service.cpp', 'BatchSymbols::compilePath(', 'CommandService::batchReceipt(') +
+        locate(sources, 'editor/history_edit.cpp', 'resolveCompiledPath(') +
+        locate(sources, BRIDGE, 'symbols.compilePath(', 'history::resolveCompiledPath(', 'bus.service.batchReceipt(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'symbols.compilePath(', 'frame_wasm_command_commit_failed_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.planBatch(', 'FrameWasmCore.commandCommitFailed('),
+        'Compile nested dot/array-index reference paths, compute per-step lastUse and writeCount, and unify commit-failure rollback receipts.',
+        'U4l', 'shared')
     add('api.batch', 'host result traversal, command execution and payload replay',
         locate(sources, WEB, 'function batchReference(', 'const plans=preflightBatch(a);', 'context.finishBatch(rolledBack)',
                'savedUIRedo = globalThis.frameSwapUIRedo(null)') +

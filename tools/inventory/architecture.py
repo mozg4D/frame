@@ -96,6 +96,9 @@ DECISIONS = {
     'portable FrameValue wire rules': 'valueWire',
     'portable transaction journal': 'transactionJournal',
     'portable history retention': 'historyCut',
+    'portable compact history payloads': 'historyEdit',
+    'portable history budget ledger': 'historyEdit',
+    'portable batch path compilation and rollback': 'historyEdit',
     'portable Scene Doc append policy': 'docAppend',
 }
 COMMON = {'CORE', 'GEOMETRY', 'SCENE', 'IO', 'PORTABLE_EDITOR'}
@@ -146,6 +149,17 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U4l', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_journal_v1(', 'Legacy float64 journal ABI superseded by JournalLedger frame_wasm_journal_v2'),
+    ('U4l', 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v3(', 'In-place batch validator ABI superseded by compiled-path frame_wasm_batch_plan_v4'),
+    ('U4l', WEB, 'function frameShapeSnapshot(', 'Reverse-only JS shapeEdit snapshot encoder superseded by bidirectional FHB1 ParamDelta'),
+    ('U4l', WEB, 'function frameRestoreShapes(', 'Legacy JS shapeEdit restore helper superseded by framePublishHistoryBatch'),
+    ('U4l', 'native/src/editor/frame_ai_bridge.cpp', 'const FrameValue* replyPath(', 'Hand-rolled desktop batch path splitter superseded by BatchSymbols::compilePath and resolveCompiledPath'),
+    ('U4l', 'native/src/editor/command_bus.cpp', 'HistoryCustomOp selection{};', 'Desktop commitCreationWithSelection untyped closure superseded by history::SelectionEdit'),
+    ('U4l', 'native/src/scene/scene_store.cpp', 'HistoryCustomOp selOp{};', 'Desktop createEntityWithUndo selection closure superseded by history::SelectionEdit'),
+    ('U4l', 'native/src/scene/scene_store.cpp', 'HistoryCustomOp order{};', 'Desktop refreshLastCreateUndoSnapshot sibling-order closure superseded by history::RowOrderEdit'),
+    ('U4l', 'native/src/scene/scene_store.cpp', 'HistoryCustomOp visOp{};', 'Desktop texture card visibility HistoryCustomOp closures superseded by history::MaterialDeltaEdit'),
+    ('U4l', 'native/src/scene/scene_hierarchy.cpp', 'HistoryCustomOp pruneOp{};', 'Desktop deleteEntitiesWithUndo material-prune closure superseded by HistoryMaterialPruneOp'),
+    ('U4l', 'native/src/editor/frame_ai_views.cpp', 'HistoryCustomOp operation{};', 'Desktop plugins.create untyped closure superseded by HistoryEntityCreateOp and history::SelectionEdit'),
     ('U4k', 'native/src/app_frame/main.cpp', 'cmdBus.registerCommand({"scene.convert",', 'Shadowed desktop scene.convert registration duplicating core command'),
     ('U4k', 'native/src/app_frame/main.cpp', 'auto bakeQuadPatch = [&](', 'Legacy GUID-destroying desktop QuadPatch bake handler'),
     ('U4k', WEB, 'if (!Number.isFinite(det) || Math.abs(det) < 1e-24) throw Error(', 'Inline JS connectObjectsNow inv12 with arbitrary 1e-24 cutoff'),
@@ -547,16 +561,17 @@ def architecture(rows, links, sources, index):
             invalidation='Rebuild the browser projection and both binaries when a rule changes.'),
         'Scene history chronology': dict(
             status='shared', owner=proof['transactionJournal']['header'],
-            state='Transaction IDs, staged operations and both ordered branches',
-            decisions=['portable transaction journal', 'portable history retention'],
+            state='Transaction IDs, staged operations, unified byte-budget ledger and both ordered branches',
+            decisions=['portable transaction journal', 'portable history retention', 'portable history budget ledger'],
             publication='Append after admission. Reverse a rejected prefix without moving the original transaction.',
-            results='Depth and head from the journal. Host payload labels and resident sizes.',
+            results='Depth, head and byte totals from the journal. Host payload labels and resident sizes.',
             invalidation='Release abandoned Redo after publication. Invalidate displaced keys on eviction or reset.'),
         'Scene transaction execution': dict(
             status='partial', operations=['edit.history', 'api.batch'],
-            remaining=['Resource charges, typed inverses and stale lease recovery',
-                       'Payload installation, selection and invalidation after replay',
-                       'Result traversal and command errors']),
+            decisions=['portable compact history payloads', 'portable batch path compilation and rollback'],
+            remaining=['Host GPU geometry/copy inverse payloads and device-specific archive readback',
+                       'Full-scene fallback payload installation for animation, morph, physics and plugin commands',
+                       'Host command execution']),
         'Document and command ownership': dict(
             status='partial', remaining=['Identity and row storage', 'Authoritative selection and mutation dispatch',
                                          'Clipboard and merge payloads', 'Normalized input',

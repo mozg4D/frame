@@ -168,10 +168,11 @@ frame_configure_standalone_wasm(frame_geometry_wasm "${GEOM_EXPORTS}")
 # Target B: Full Geometry + Scene + 11-Format I/O + Web Engine Accelerators WASM
 set(CORE_IO_EXPORTS
     ${GEOM_EXPORTS}
-    _frame_wasm_batch_plan_v3
+    _frame_wasm_batch_plan_v4
     _frame_wasm_command_validate_v1
     _frame_wasm_command_open_v1
     _frame_wasm_command_step_v1
+    _frame_wasm_command_commit_failed_v1
     _frame_wasm_command_close_v2
     _frame_wasm_edit_hierarchy_v1
     _frame_wasm_place_hierarchy_v1
@@ -221,8 +222,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_author_validate_v1
     _frame_wasm_author_transform_v1
     _frame_wasm_author_plan_replace_v1
-    _frame_wasm_journal_v1
+    _frame_wasm_journal_v2
     _frame_wasm_history_cut_v2
+    _frame_wasm_history_pack_v1
+    _frame_wasm_history_replay_v1
     _frame_wasm_change_parent_v1
     _frame_wasm_write_parents_v1
     _frame_wasm_write_owner_links_v1

@@ -18,20 +18,12 @@ void commitCreationWithSelection(SceneStore& scene,
                                  EntityId created,
                                  HistorySelection beforeSelection) {
     const Guid128 createdGuid = scene.guids()[scene.toDense(created)];
-    HistoryCustomOp selection{};
-    selection.approxBytes = static_cast<u64>(beforeSelection.ordered.capacity() + 2) * sizeof(Guid128);
-    selection.sceneUndoFn = [beforeSelection = std::move(beforeSelection)](SceneStore& self) {
-        std::vector<EntityId> selected;
-        selected.reserve(beforeSelection.ordered.size());
-        for (const Guid128& guid : beforeSelection.ordered) {
-            const EntityId id = self.findByGuid(guid);
-            if (id.isValid()) selected.push_back(id);
-        }
-        self.setSelectionWithPrimary(selected, self.findByGuid(beforeSelection.primary));
-    };
-    selection.sceneRedoFn = [createdGuid](SceneStore& self) {
-        self.selectSingle(self.findByGuid(createdGuid));
-    };
+    history::SelectionEdit selection{};
+    selection.modeFlags     = history::kSelApplyUndo | history::kSelApplyRedo;
+    selection.beforeOrdered = std::move(beforeSelection.ordered);
+    selection.beforePrimary = beforeSelection.primary;
+    selection.afterOrdered  = {createdGuid};
+    selection.afterPrimary  = createdGuid;
     // Undo runs this last operation first, before deleting created entities.
     // Redo runs it after all snapshots/reparents, replacing any selected flags
     // restored by refreshLastCreateUndoSnapshot with the actual final selection.
@@ -359,6 +351,10 @@ void registerCoreSceneCommands(CommandBus& bus,
                 return {false, "Material not found"};
             }
             const std::string& nm = *CommandBus::getArg<std::string>(args, "name");
+            if (!nm.empty() && mid < scene.materials().size() && !scene.isDefaultMaterial(mid) &&
+                scene.materials()[mid].name == nm) {
+                return {true, "Material unchanged"};
+            }
             if (!scene.renameMaterialWithUndo(mid, nm)) return {false, "Rename rejected"};
             return {true, "Renamed material"};
         });

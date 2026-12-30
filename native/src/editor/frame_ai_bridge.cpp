@@ -4,6 +4,7 @@
 #include "core/text_encoding.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/command_service.hpp"
+#include "editor/history_edit.hpp"
 #include "editor/frame_ai_json.hpp"
 
 #include <algorithm>
@@ -319,6 +320,7 @@ bool bindArgument(const FrameValue& jv, ArgType expected, const SceneStore& scen
 struct BatchLeaf {
     FrameValue* value;
     BatchBinding binding{};
+    std::vector<BatchPathSegment> segments;
     BatchLeaf* next = nullptr;
     std::shared_ptr<FrameValue> captured;
 };
@@ -344,8 +346,14 @@ struct BatchChecks {
     BatchSymbols symbols;
     const char* firstError = nullptr;
     const char* check(Token type, std::string_view value, uint32_t index, bool atomic, bool legacy,
-                      BatchBinding* binding = nullptr) {
-        if (!firstError) firstError = symbols.validate(type, value, index, atomic, binding);
+                      BatchBinding* binding = nullptr, std::vector<BatchPathSegment>* segs = nullptr) {
+        if (!firstError) {
+            if (type == Token::Reference && segs) {
+                firstError = symbols.compilePath(value, index, binding, *segs);
+            } else {
+                firstError = symbols.validate(type, value, index, atomic, binding);
+            }
+        }
         return legacy ? firstError : nullptr;
     }
 };
@@ -361,7 +369,7 @@ bool validateRefsRecursive(FrameValue& v, size_t callIdx, BatchChecks& checks,
     if (extractRefSpec(v, spec, legacy)) {
         refs.push_back({&v});
         if (const auto* error = checks.check(Token::Reference, spec, static_cast<uint32_t>(callIdx), false, legacy,
-                                             &refs.back().binding)) {
+                                             &refs.back().binding, &refs.back().segments)) {
             outErr = error;
             return false;
         }
@@ -494,44 +502,6 @@ bool nativeDataForm(const CommandSchema& command, const Rule& schema, const Fram
     return true;
 }
 
-const FrameValue* replyPath(const FrameValue& decoded, std::string_view field, FrameValue& row,
-                            const reply::Data* data = nullptr) {
-    const FrameValue* ptr = &decoded;
-    size_t pos = 0;
-    while (pos < field.size() && ptr) {
-        if (data) ptr = data->resolve(ptr);
-        const size_t nextDot = field.find('.', pos);
-        const std::string_view seg = (nextDot == std::string_view::npos) ? field.substr(pos) : field.substr(pos, nextDot - pos);
-        if (ptr->kind == FrameValue::Kind::Object) {
-            if (const auto* rows = data ? data->rows(ptr) : nullptr) {
-                size_t index = 0;
-                while (index < rows->count && rows->key(index) != seg) ++index;
-                if (index == rows->count) return nullptr;
-                row = {};
-                rows->read(index, row);
-                ptr = &row;
-            } else ptr = ptr->findKey(seg);
-        } else if (ptr->kind == FrameValue::Kind::Array) {
-            if (seg.size() > 1 && seg.front() == '0') return nullptr;
-            size_t index = 0;
-            const auto parsed = std::from_chars(seg.data(), seg.data() + seg.size(), index);
-            if (parsed.ec != std::errc{} || parsed.ptr != seg.data() + seg.size()) return nullptr;
-            if (const auto* rows = data ? data->rows(ptr) : nullptr) {
-                if (index >= rows->count) return nullptr;
-                row = {};
-                rows->read(index, row);
-                ptr = &row;
-            } else if (index < ptr->arrayVal.size()) ptr = &ptr->arrayVal[index];
-            else ptr = nullptr;
-        } else {
-            ptr = nullptr;
-        }
-        if (nextDot == std::string_view::npos) break;
-        pos = nextDot + 1;
-    }
-    return data ? data->resolve(ptr) : ptr;
-}
-
 // Read only the requested paths while borrowed inspection rows are still
 // current. Repeated references share storage until the last consumer. A
 // missing path fails at its own command, never during an earlier mutation.
@@ -539,19 +509,62 @@ void captureFields(BatchStep& source, const reply::Data& data, bool legacy) {
     if (!source.pending) return;
     std::unordered_map<std::string_view, std::shared_ptr<FrameValue>> captured;
     FrameValue row;
+    const auto readLazyKey = [&](const FrameValue* p, std::string_view seg, FrameValue& out) -> bool {
+        const auto* rows = data.rows(p);
+        if (!rows) return false;
+        size_t index = 0;
+        while (index < rows->count && rows->key(index) != seg) ++index;
+        if (index == rows->count) { out = {}; return false; }
+        out = {};
+        rows->read(index, out);
+        return true;
+    };
+    const auto readLazyItem = [&](const FrameValue* p, size_t index, FrameValue& out) -> bool {
+        const auto* rows = data.rows(p);
+        if (!rows) return false;
+        if (index >= rows->count) { out = {}; return false; }
+        out = {};
+        rows->read(index, out);
+        return true;
+    };
     for (auto* p = std::exchange(source.pending, nullptr); p; p = p->next) {
         std::string_view spec;
         if (!extractRefSpec(*p->value, spec, legacy)) continue;
         const auto length = p->binding.keyLength;
         auto path = length < spec.size() ? spec.substr(length + 1) : std::string_view{};
-        if (legacy && path.starts_with("value.")) path.remove_prefix(6);
+        std::span<const BatchPathSegment> segs = p->segments;
+        if (legacy && !segs.empty() && path.starts_with("value.")) {
+            path.remove_prefix(6);
+            segs = segs.subspan(1);
+        }
         if (legacy && (path == "message" || (source.affectedEntity.isValid() &&
             (path.empty() || path == "entity" || path == "id")))) continue;
         auto [it, added] = captured.try_emplace(path);
         if (added) {
-            if (const auto* value = replyPath(data.root, path, row, &data)) {
-                it->second = std::make_shared<FrameValue>(*value);
-                data.expand(*value, *it->second);
+            const FrameValue* value = &data.root;
+            bool ok = true;
+            for (const auto& seg : segs) {
+                if (!value) { ok = false; break; }
+                value = data.resolve(value);
+                if (!value) { ok = false; break; }
+                if (value->kind == FrameValue::Kind::Object && data.rows(value)) {
+                    if (!readLazyKey(value, spec.substr(seg.offset, seg.length), row)) { ok = false; break; }
+                    value = &row;
+                } else if (value->kind == FrameValue::Kind::Array && data.rows(value)) {
+                    if (!(seg.flags & kBatchSegValidArrayIndex) || !readLazyItem(value, seg.arrayIndex, row)) { ok = false; break; }
+                    value = &row;
+                } else {
+                    const BatchPathSegment one[1] = {seg};
+                    value = history::resolveCompiledPath(*value, spec, one, row, nullptr);
+                    if (!value) { ok = false; break; }
+                }
+            }
+            if (ok && value) {
+                value = data.resolve(value);
+                if (value) {
+                    it->second = std::make_shared<FrameValue>(*value);
+                    data.expand(*value, *it->second);
+                }
             }
         }
         p->captured = it->second;
@@ -1023,16 +1036,15 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
             rolledBack = scene.rollbackAtomicBatch();
             scene.evaluateHierarchy(batchJobs);
         }
-        const auto receipt = bus.service.receipt(ticket, rolledBack);
-        const bool allOk = receipt.ok();
-        const auto completedCount = receipt.completed;
-        const auto failedIndex = receipt.failedIndex;
+        const auto summary = bus.service.batchReceipt(ticket, rolledBack, commitFailed);
+        const bool allOk = summary.ok;
+        const auto completedCount = summary.completed;
+        const auto failedIndex = summary.failedIndex;
         // A returned batch receipt is a completed invocation even when a
         // step failed. Preserve the rollback and individual result details.
         batchStatus.ok = true;
         if (local) { local->completed = true; local->ok = allOk; }
-        const char* message = !allOk && !rolledBack ? "Atomic rollback incomplete" :
-                              commitFailed ? "Cannot reserve atomic history for commit" : nullptr;
+        const char* message = summary.message;
         if (capture) {
             auto out = reply::record({{"results", std::move(rows)}, {"ok", allOk}, {"completed", completedCount}});
             if (atomic) {

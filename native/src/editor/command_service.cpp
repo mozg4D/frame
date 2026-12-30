@@ -61,6 +61,38 @@ const char* BatchSymbols::validate(Token type, std::string_view text, uint32_t i
     return nullptr;
 }
 
+const char* BatchSymbols::compilePath(std::string_view fullRef, uint32_t index, BatchBinding* binding,
+                                      std::vector<BatchPathSegment>& outSegments) {
+    BatchBinding local{};
+    if (const char* err = validate(Token::Reference, fullRef, index, false, &local)) return err;
+    if (binding) *binding = local;
+    size_t pos = static_cast<size_t>(local.keyLength);
+    while (pos < fullRef.size()) {
+        if (fullRef[pos] != '.') return "Invalid or forward batch reference";
+        ++pos;
+        const size_t dot = fullRef.find('.', pos);
+        const size_t end = (dot == std::string_view::npos) ? fullRef.size() : dot;
+        const std::string_view seg = fullRef.substr(pos, end - pos);
+        if (seg.empty()) return "Invalid or forward batch reference";
+        BatchPathSegment ps{};
+        ps.offset = static_cast<uint32_t>(pos);
+        ps.length = static_cast<uint32_t>(seg.size());
+        if (seg == "length") {
+            ps.flags |= kBatchSegReservedLength;
+        } else if (seg.front() >= '0' && seg.front() <= '9' && !(seg.size() > 1 && seg.front() == '0')) {
+            uint32_t idxVal = 0u;
+            const auto parsed = std::from_chars(seg.data(), seg.data() + seg.size(), idxVal);
+            if (parsed.ec == std::errc{} && parsed.ptr == seg.data() + seg.size()) {
+                ps.arrayIndex = idxVal;
+                ps.flags |= kBatchSegValidArrayIndex;
+            }
+        }
+        outSegments.push_back(ps);
+        pos = end;
+    }
+    return nullptr;
+}
+
 uint32_t commandAdmission(const CommandSpec& entry, bool closingView, bool replacesInBatch) {
     uint32_t flags = static_cast<uint32_t>(Admission::Accepted);
     const auto add = [&](Admission flag) { flags |= static_cast<uint32_t>(flag); };
@@ -118,6 +150,15 @@ Decision CommandService::commitFailed(uint32_t ticket) {
 Receipt CommandService::receipt(uint32_t ticket, bool restored) const {
     if (!owns(ticket) || decision_ == Decision::Next) return {0, 0};
     return {restored && decision_ == Decision::Rollback ? 0 : completed_, failed_};
+}
+
+BatchReceiptSummary CommandService::batchReceipt(uint32_t ticket, bool restored, bool commitFailedFlag) const {
+    const Receipt r = receipt(ticket, restored);
+    const bool ok = r.ok();
+    const char* msg = (!ok && atomic_ && !restored) ? "Atomic rollback incomplete"
+                    : commitFailedFlag ? "Cannot reserve atomic history for commit"
+                    : nullptr;
+    return {ok, r.completed, r.failedIndex, atomic_, atomic_ && restored && !ok, msg};
 }
 
 bool CommandService::close(uint32_t ticket) {

@@ -21273,12 +21273,305 @@ static void testU4kConvertAndConnect() {
     }
 }
 
+static void testU4lHistoryAndBatch() {
+    std::printf("Running U4l portable history, JournalLedger and batch v4 tests...\n");
+    using namespace frame::editor;
+    using namespace frame::editor::history;
+
+    // 1. FHB\x01 codec round-trip, no-op stripping, validation, uncapped SelectionEdit, and fuzz rejection
+    {
+        const Guid128 gA = Guid128::fromSeed(0x4C01ull);
+        const Guid128 gB = Guid128::fromSeed(0x4C02ull);
+        const Guid128 gM = Guid128::fromSeed(0x4C03ull);
+
+        // No-op batch returns Status::NoOp and empty out
+        HistoryBatch noopIn{};
+        SelectionEdit noopSel{};
+        noopSel.beforeOrdered = {gA};
+        noopSel.beforePrimary = gA;
+        noopSel.afterOrdered  = {gA};
+        noopSel.afterPrimary  = gA;
+        noopIn.records.push_back(noopSel);
+        MaterialDeltaEdit noopMat{};
+        noopMat.opKind     = MaterialOpKind::Rename;
+        noopMat.targetGuid = gM;
+        noopMat.beforeName = "Same";
+        noopMat.afterName  = "Same";
+        noopIn.records.push_back(noopMat);
+        HistoryBatch noopOut{};
+        CHECK(planHistoryBatch(noopIn, noopOut) == Status::NoOp && noopOut.empty(),
+              "U4l planHistoryBatch returns Status::NoOp for unchanged records");
+
+        // Full multi-record round-trip (Selection + RowOrder + ParamDelta + MaterialDelta)
+        HistoryBatch batchIn{};
+        SelectionEdit sel{};
+        sel.modeFlags     = kSelApplyUndo | kSelApplyRedo | kSelHasRowKeys;
+        sel.beforeOrdered = {gA};
+        sel.beforePrimary = gA;
+        sel.afterOrdered  = {gA, gB};
+        sel.afterPrimary  = gB;
+        sel.setWasCustom(true);
+        sel.keys.push_back({gA, 0, 16});
+        batchIn.records.push_back(sel);
+
+        RowOrderEdit ro{};
+        ro.flags     = kRowOrderHasCustom | kRowOrderAfterCustom | kRowOrderHasFold | kRowOrderAfterFolded;
+        ro.foldOwner = gA;
+        ro.keys.push_back({gB, 16, 0});
+        batchIn.records.push_back(ro);
+
+        ParamDeltaEdit pd{};
+        pd.owner           = gA;
+        pd.flags           = kParamHasName | kParamHasParamsFv | kParamHasFieldEntry | kParamHadBeforeFld | kParamHasAfterFld;
+        pd.beforeType      = 1u;
+        pd.afterType       = 1u;
+        pd.beforeName      = "Bolt M6";
+        pd.afterName       = "Bolt M8";
+        pd.beforeParamsFv  = {1u, 2u, 3u};
+        pd.afterParamsFv   = {1u, 2u, 4u};
+        pd.fieldName       = "torque";
+        pd.beforeFieldKind = "number";
+        pd.afterFieldKind  = "number";
+        pd.beforeFieldNum  = 12.5;
+        pd.afterFieldNum   = 25.0;
+        batchIn.records.push_back(pd);
+
+        MaterialDeltaEdit md{};
+        md.opKind     = MaterialOpKind::Rename;
+        md.targetGuid = gM;
+        md.beforeName = "Steel";
+        md.afterName  = "Brushed Steel";
+        batchIn.records.push_back(md);
+
+        MaterialDeltaEdit surf{};
+        surf.opKind           = MaterialOpKind::NamedSurface;
+        surf.targetGuid       = gA;
+        surf.beforeName       = "TopFace";
+        surf.hadSurfaceBefore = false;
+        surf.hasSurfaceAfter  = true;
+        surf.afterCells       = {0u, 3u};
+        surf.afterCellKeys    = {"e0:e1", "e2:e3"};
+        batchIn.records.push_back(surf);
+
+        HistoryBatch planned{};
+        CHECK(planHistoryBatch(batchIn, planned) == Status::Ok && planned.records.size() == 5u,
+              "U4l planHistoryBatch keeps all 5 valid changed records");
+        std::vector<u8> encoded;
+        CHECK(encodeHistoryBatch(planned, encoded) && encoded.size() > 16u && (encoded.size() % 8u) == 0u,
+              "U4l encodeHistoryBatch produces 8-byte aligned FHB1 blob");
+        HistoryBatch decoded{};
+        CHECK(decodeHistoryBatch(encoded, decoded) && decoded.records.size() == 5u,
+              "U4l decodeHistoryBatch round-trips all 5 records");
+
+        // Reject truncation, trailing byte, corrupt magic
+        std::vector<u8> bad = encoded;
+        bad.push_back(0u);
+        HistoryBatch tmp{};
+        CHECK(!decodeHistoryBatch(bad, tmp), "U4l decodeHistoryBatch rejects trailing bytes");
+        CHECK(!decodeHistoryBatch(std::span<const u8>(encoded.data(), encoded.size() - 4u), tmp),
+              "U4l decodeHistoryBatch rejects truncated blob");
+        bad = encoded;
+        bad[0] ^= 0xFFu;
+        CHECK(!decodeHistoryBatch(bad, tmp), "U4l decodeHistoryBatch rejects bad magic");
+
+        // Bidirectional resolution & conflict checks
+        const auto& decPd = std::get<ParamDeltaEdit>(decoded.records[2]);
+        ParamTarget pt{};
+        CHECK(resolveParamDelta(decPd, {true, 1u, "Bolt M8"}, true, pt) == Status::Ok &&
+              pt.name == "Bolt M6" && pt.fieldNum == 12.5,
+              "U4l resolveParamDelta Undo restores beforeName and beforeFieldNum");
+        CHECK(resolveParamDelta(decPd, {true, 1u, "WrongName"}, true, pt) == Status::HistoryConflict,
+              "U4l resolveParamDelta rejects stale live name");
+        CHECK(resolveParamDelta(decPd, {true, 2u, "Bolt M8"}, true, pt) == Status::HistoryConflict,
+              "U4l resolveParamDelta rejects stale live type");
+        CHECK(resolveParamDelta(decPd, {false, 1u, "Bolt M8"}, true, pt) == Status::HistoryConflict,
+              "U4l resolveParamDelta rejects missing owner");
+
+        const auto& decMd = std::get<MaterialDeltaEdit>(decoded.records[3]);
+        MaterialTarget mt{};
+        CHECK(resolveMaterialDelta(decMd, {true, "Brushed Steel"}, true, mt) == Status::Ok &&
+              mt.name == "Steel", "U4l resolveMaterialDelta Undo restores Steel");
+        CHECK(resolveMaterialDelta(decMd, {true, "Other"}, true, mt) == Status::HistoryConflict,
+              "U4l resolveMaterialDelta rejects stale material name");
+
+        // Uncapped 10,000-element SelectionEdit round-trip
+        SelectionEdit bigSel{};
+        bigSel.modeFlags = kSelApplyUndo | kSelApplyRedo;
+        bigSel.afterOrdered.reserve(10000u);
+        for (u64 i = 1u; i <= 10000u; ++i) bigSel.afterOrdered.push_back(Guid128::fromSeed(0x900000ull + i));
+        bigSel.afterPrimary = bigSel.afterOrdered.back();
+        HistoryBatch bigIn{{bigSel}}, bigPlan{}, bigDec{};
+        std::vector<u8> bigEnc;
+        CHECK(planHistoryBatch(bigIn, bigPlan) == Status::Ok &&
+              encodeHistoryBatch(bigPlan, bigEnc) &&
+              decodeHistoryBatch(bigEnc, bigDec) &&
+              std::get<SelectionEdit>(bigDec.records[0]).afterOrdered.size() == 10000u,
+              "U4l uncapped 10000-element SelectionEdit round-trips without arbitrary cap");
+    }
+
+    // 2. JournalLedger unified byte-budget eviction, C-16 protection, admitTransfer & atomic rollback
+    {
+        JournalLedger ledger;
+        ledger.configure({1000u, 400u, 192u, 0u});
+        const u64 s1 = ledger.record(HistoryStorage::Ui, 200u);
+        const u64 s2 = ledger.record(HistoryStorage::Ui, 200u);
+        CHECK(s1 == 1u && s2 == 2u && ledger.status().undoBytes == 400u && ledger.status().uiBytes == 400u,
+              "U4l JournalLedger exact boundary retains entries");
+        CHECK(ledger.admitTransfer(true, 400u, 600u) && !ledger.admitTransfer(true, 401u, 600u) &&
+              !ledger.admitTransfer(true, 400u, 601u),
+              "U4l JournalLedger admitTransfer enforces exact byte limit and 1-byte-over rejection");
+
+        const u64 s3 = ledger.record(HistoryStorage::Ui, 100u);
+        CHECK(s3 == 3u && ledger.status().uiBytes == 500u, "U4l JournalLedger charges 3rd entry");
+        std::vector<EvictionCut> cuts;
+        ledger.trim(1u, 0u, 0u, 0u, cuts);
+        CHECK(cuts.size() == 1u && cuts[0].fromUndo && cuts[0].count == 1u && cuts[0].throughSeq == 1u &&
+              ledger.status().undoDepth == 2u && ledger.status().uiBytes == 300u,
+              "U4l JournalLedger trim retires oldest prefix while protecting suffix");
+
+        // Move one to Redo, start atomic batch that overflows, cancel preserving Redo and exact bytes
+        std::vector<LedgerPlanStep> steps;
+        u64 ser = 0u, grp = 0u;
+        CHECK(ledger.plan(true, 0u, steps, ser, grp) && ledger.complete(true, ser),
+              "U4l JournalLedger transfers top Undo to Redo");
+        const auto preBatch = ledger.status();
+        CHECK(preBatch.undoDepth == 1u && preBatch.redoDepth == 1u && preBatch.undoBytes == 200u && preBatch.redoBytes == 100u,
+              "U4l JournalLedger splits bytes across Undo and Redo");
+        CHECK(ledger.beginAtomic(2u, 0u), "U4l JournalLedger begins atomic batch");
+        CHECK(ledger.record(HistoryStorage::Ui, 50u) > 0u && !ledger.failed(), "U4l first pending op fits");
+        CHECK(ledger.record(HistoryStorage::Ui, 200u) > 0u && ledger.failed(), "U4l overflowing pending op marks failed");
+        CHECK(ledger.commitAtomic(0u) < 0, "U4l failed atomic batch refuses commit");
+        CHECK(ledger.cancelAtomic(), "U4l cancelAtomic succeeds");
+        const auto postCancel = ledger.status();
+        CHECK(postCancel.undoDepth == 1u && postCancel.redoDepth == 1u &&
+              postCancel.undoBytes == 200u && postCancel.redoBytes == 100u && postCancel.pendingBytes == 0u,
+              "U4l cancelAtomic preserves Redo and restores exact byte totals");
+    }
+
+    // 3. BatchSymbols::compilePath, resolveCompiledPath, CommandService::commitFailed & batchReceipt
+    {
+        BatchSymbols syms;
+        CHECK(syms.validate(Token::Command, "scene.create", 0u, true) == nullptr, "U4l batch cmd 0");
+        CHECK(syms.validate(Token::Alias, "box", 0u, true) == nullptr, "U4l batch alias");
+        CHECK(syms.validate(Token::Command, "scene.update", 1u, true) == nullptr, "U4l batch cmd 1");
+        CHECK(syms.writes == 2u, "U4l writeCount tracks atomic writes");
+        BatchBinding bind{};
+        std::vector<BatchPathSegment> segs;
+        CHECK(syms.compilePath("box.objects.0.hash", 1u, &bind, segs) == nullptr &&
+              bind.source == 0u && bind.keyLength == 3u && segs.size() == 3u &&
+              (segs[1].flags & kBatchSegValidArrayIndex) != 0u && segs[1].arrayIndex == 0u,
+              "U4l compilePath parses nested keys and valid array index");
+        segs.clear();
+        CHECK(syms.compilePath("box.objects.01.hash", 1u, &bind, segs) == nullptr &&
+              (segs[1].flags & kBatchSegValidArrayIndex) == 0u,
+              "U4l compilePath marks leading-zero segment non-array-index");
+        segs.clear();
+        CHECK(syms.compilePath("box.objects.length", 1u, &bind, segs) == nullptr &&
+              (segs[1].flags & kBatchSegReservedLength) != 0u,
+              "U4l compilePath flags reserved length segment");
+
+        hash::FrameValue root{};
+        root.kind = hash::FrameValue::Kind::Object;
+        hash::FrameValue arr{};
+        arr.kind = hash::FrameValue::Kind::Array;
+        hash::FrameValue item{};
+        item.kind = hash::FrameValue::Kind::Object;
+        item.objectVal.emplace_back("hash", hash::FrameValue::makeString("abc123"));
+        arr.arrayVal.push_back(std::move(item));
+        root.objectVal.emplace_back("objects", std::move(arr));
+
+        segs.clear();
+        CHECK(syms.compilePath("box.objects.0.hash", 1u, &bind, segs) == nullptr, "U4l recompile path");
+        hash::FrameValue scratch{};
+        const auto* val = resolveCompiledPath(root, "box.objects.0.hash", segs, scratch);
+        CHECK(val && val->kind == hash::FrameValue::Kind::String && val->strVal == "abc123",
+              "U4l resolveCompiledPath resolves nested object + array index");
+        segs.clear();
+        CHECK(syms.compilePath("box.objects.01.hash", 1u, &bind, segs) == nullptr, "U4l compile 01");
+        CHECK(resolveCompiledPath(root, "box.objects.01.hash", segs, scratch) == nullptr,
+              "U4l resolveCompiledPath rejects leading-zero array index");
+        segs.clear();
+        CHECK(syms.compilePath("box.objects.length", 1u, &bind, segs) == nullptr, "U4l compile length");
+        CHECK(resolveCompiledPath(root, "box.objects.length", segs, scratch) == nullptr,
+              "U4l resolveCompiledPath rejects Array.length");
+
+        CommandService svc;
+        const u32 ticket = svc.open(Operation::Batch, 2u, true, false, false);
+        CHECK(ticket != 0u && svc.step(ticket, true) == Decision::Next &&
+              svc.step(ticket, true) == Decision::Commit, "U4l CommandService reaches Commit");
+        CHECK(svc.commitFailed(ticket) == Decision::Rollback, "U4l commitFailed transitions Commit -> Rollback");
+        const auto rec = svc.batchReceipt(ticket, true, true);
+        CHECK(!rec.ok && rec.completed == 0u && rec.failedIndex == 1 && rec.rolledBack &&
+              std::string_view(rec.message) == "Cannot reserve atomic history for commit",
+              "U4l batchReceipt produces exact commit-failure receipt");
+        svc.close(ticket);
+    }
+
+    // 4. Desktop retired HistoryCustomOp typed variants + C-39 move survival + atomic batch rollback preserving Redo
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+
+        // Material rename uses MaterialDeltaEdit (Rename) + Undo/Redo + C-39 move survival
+        MaterialRecord m{};
+        m.name = "Copper";
+        const u32 mid = sc.addMaterialWithUndo(std::move(m));
+        CHECK(sc.renameMaterialWithUndo(mid, "Brass") && sc.materials()[mid].name == "Brass",
+              "U4l renameMaterialWithUndo applies typed MaterialDeltaEdit");
+        SceneStore moved = std::move(sc);
+        moved.setCanonicalMeshesRef(&meshes);
+        CHECK(moved.undo() && moved.materials()[mid].name == "Copper",
+              "U4l MaterialDeltaEdit Rename survives SceneStore move (C-39) and undoes");
+        CHECK(moved.redo() && moved.materials()[mid].name == "Brass",
+              "U4l MaterialDeltaEdit Rename redoes cleanly");
+
+        // createEntityWithUndo SelectionEdit + reorderEntityRelativeTo RowOrderEdit + atomic rollback preserving pending Redo
+        EntityCreateDesc d1{}; d1.name = "Alpha"; d1.kind = EntityKind::Group; d1.flags = kEntityVisible | kEntityEnabled | kEntitySelected;
+        EntityCreateDesc d2{}; d2.name = "Beta";  d2.kind = EntityKind::Group; d2.flags = kEntityVisible | kEntityEnabled | kEntitySelected;
+        const EntityId e1 = moved.createEntityWithUndo(d1, "Create Alpha");
+        EntityId e2 = moved.createEntityWithUndo(d2, "Create Beta");
+        const Guid128 g2 = moved.guids()[moved.toDense(e2)];
+        const auto isSel = [&](EntityId id) {
+            return moved.isAlive(id) && (moved.flags()[moved.toDense(id)] & kEntitySelected) != 0u;
+        };
+        CHECK(isSel(e2) && moved.undo() && !moved.isAlive(e2) && isSel(e1),
+              "U4l createEntityWithUndo typed SelectionEdit restores prior selection on Undo");
+        CHECK(moved.redo(), "U4l createEntityWithUndo Redo succeeds");
+        e2 = moved.findByGuid(g2);
+        CHECK(moved.isAlive(e2) && isSel(e2),
+              "U4l createEntityWithUndo typed SelectionEdit restores created selection on Redo");
+        CHECK(moved.reorderEntityRelativeTo(e2, e1, false, true), "U4l reorderEntityRelativeTo emits typed RowOrderEdit");
+        const i32 ordAfter = moved.siblingOrderOf(e2);
+        CHECK(moved.undo() && moved.siblingOrderOf(e2) != ordAfter,
+              "U4l RowOrderEdit undoes sibling order");
+        CHECK(moved.redo() && moved.siblingOrderOf(e2) == ordAfter,
+              "U4l RowOrderEdit redoes sibling order");
+
+        // Seed pending Redo, then run a failing atomic batch and assert exact Redo & byte restoration
+        CHECK(moved.undo(), "U4l seed pending Redo");
+        const u32 redoBefore = moved.redoDepth();
+        const u64 bytesBefore = moved.historyBytes();
+        CHECK(moved.beginAtomicBatch(3u), "U4l begin atomic batch with pending Redo");
+        CHECK(moved.renameMaterialWithUndo(mid, "Bronze"), "U4l staged material rename");
+        const EntityId e3 = moved.createEntityWithUndo(d1, "Create Gamma");
+        CHECK(moved.isAlive(e3), "U4l staged create alive before rollback");
+        CHECK(moved.rollbackAtomicBatch(), "U4l atomic rollback succeeds");
+        CHECK(!moved.isAlive(e3) && moved.materials()[mid].name == "Brass" &&
+              moved.redoDepth() == redoBefore && moved.historyBytes() == bytesBefore,
+              "U4l atomic rollback restores live state, pending Redo and exact historyBytes");
+        CHECK(moved.redo() && moved.siblingOrderOf(e2) == ordAfter,
+              "U4l preserved Redo replays cleanly after atomic rollback");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
     testU4iCreationAndParams();
     testU4jCopyPasteDuplicate();
     testU4kConvertAndConnect();
+    testU4lHistoryAndBatch();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

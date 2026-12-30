@@ -1213,7 +1213,7 @@ await check('Generated siblings publish GPU surfaces, materials and poses before
 await check('Nested scopes close once and old-document completion cannot release a current-document scope',async()=>{const f=fixture(),outer=f.api.beginSplineRecordBatch(),inner=f.api.beginSplineRecordBatch();assert.equal(f.api.getBatch().depth,2);inner();inner();assert.equal(f.api.getBatch().depth,1);f.env.scene={meshes:[]};const current=f.api.beginSplineRecordBatch();outer();assert.equal(f.api.getBatch().space,f.env.scene);current();assert.equal(f.api.getBatch(),null);});
 await check('Cold-load publication preserves its existing local-pose route',async()=>{const f=fixture();f.env.splineLoadBatch=true;const finish=f.api.beginSplineRecordBatch();await f.install();finish();assert.deepEqual(f.counters,{sync:0,pose:0,material:0,draw:0});});
 await check('A retired or replaced scene never creates a new renderer after an awaited publication queue',async()=>{for(const change of ['null','replace','retire']){const f=fixture();let release,renderers=0;f.env.selectionQueue=new Promise(resolve=>release=resolve);f.env.getRenderer=async()=>{renderers++;throw Error('A retired document must not acquire another renderer');};const pending=f.install();if(change==='null')f.env.scene=null;else if(change==='replace')f.env.scene={meshes:[]};else f.space.gpu={dead:true};release();assert.equal(await pending,false);assert.equal(renderers,0);assert.equal(f.space.meshes.length,0);assert.deepEqual(f.counters,{sync:0,pose:0,material:0,draw:0});}const f=fixture();f.env.scene=null;assert.equal(await f.install(),false);});
-const coordination=extractBetween(html,'const finishRecordBatch=engine.beginSplineRecordBatch(scope);','requireEvaluationScene(engine, evaluationSpace);\n      await engine.updateSplineVisibility();');
+const coordination=extractBetween(html,'const finishRecordBatch=engine.beginSplineRecordBatch(scope);','requireEvaluationScene(engine, evaluationSpace);\n      if (scope) engine.updateSplineVisibility(scope);');
 await check('Unchanged evaluation flushes replicas once; publication and failures resynchronize the native records',async()=>{
  for(const outcome of ['unchanged','changed','rejected']){
   let depth=0,finalSync=0,barriers=0,evaluations=0;
@@ -1536,7 +1536,7 @@ export async function nativeLineBatchOrderChecks(){
     frameWords:new Uint32Array(32), replicaSource:i<32?row:{replicaSource:row}}));
   const writes=[], mock = {device:{limits:{maxBufferSize:16384,maxStorageBufferBindingSize:16384},
     createBindGroup:()=>({}),queue:{writeBuffer(_b,_offset,data){writes.push(data);}}}};
-  const env = {scene:{meshes,topologyRevision:1}, poseEpoch:1, floatingOriginRebases:0, frameNavigation:{},
+  const env = {scene:{meshes,topologyRevision:1}, poseEpoch:1, visibilityEpoch:1, floatingOriginRebases:0, frameNavigation:{},
     surfaceLineColorState:{}, classifiedSurfaceWire:m=>!!m.splineWireEdges, GPUBufferUsage:{STORAGE:1,COPY_DST:2},
     makeGPUBuffer:(_d,spec)=>spec, replicaFrameLayout:()=>({}), releaseGPU(){}};
   const build = Function('env', `with(env){${extractFunction(html,'replicaOwner')}

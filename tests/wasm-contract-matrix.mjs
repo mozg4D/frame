@@ -581,12 +581,18 @@ export async function wasmContractMatrix() {
       assert.equal(api.exports.frame_wasm_history_cut_v2(1,0,0,0,n,1),-2147483648);
   });
 
-  await check('One journal owns staging, order, transfer identity and cancellation across all resource layouts', async () => {
-    const {journal:j}=await loadActualBrowserFrameWasmCore(),raw=api.exports.frame_wasm_journal_v1;
+  await check('One journal owns staging, order, byte budgets, transfer identity and cancellation across all resource layouts', async () => {
+    const core=await loadActualBrowserFrameWasmCore(),j=core.journal,raw=api.exports.frame_wasm_journal_v2;
+    assert.equal(api.exports.frame_wasm_journal_v1,undefined,'legacy journal v1 retired');
     const labels=['UI','Transform','Geometry'];
     const status=()=>{const s=j.status();return [s.undoDepth,s.redoDepth,s.lastUndo,s.lastRedo];};
     const conflict=fn=>assert.throws(fn,{code:'HISTORY_CONFLICT'});
     let cases=0;
+    const origParse=JSON.parse,origStringify=JSON.stringify;
+    JSON.parse=()=>{throw Error('JSON.parse forbidden on journal v2 path');};
+    JSON.stringify=()=>{throw Error('JSON.stringify forbidden on journal v2 path');};
+    try{
+    j.configure({bytes:null,uiBytes:null,uiSlot:192,hysteresisDenom:0});
     for(let value=0;value<3**6;value++){
       j.clear();
       const steps=Array.from({length:6},(_,i)=>{
@@ -629,12 +635,10 @@ export async function wasmContractMatrix() {
     assert.equal(cases,4374);
     j.begin(100001);
     assert.equal(j.commit(),0);
-    for(const id of [-1,NaN,Infinity,1.5,2**53]){
-      assert.equal(raw(13,id,1),-1);
-      assert.equal(raw(12,id,0),-1);
-    }
-    for(const args of [[0,0,2],[6,0,0],[6,2**32,0],[7,0,0],[8,0,0],[9,0,0],[11,2**32,1],[12,0,1],[13,0,0],[99,0,0]])
-      assert.equal(raw(...args),-1);
+    // Malformed / bounds-rejected raw packets return 0 handle
+    const end=api.memory.buffer.byteLength;
+    for(const [cmd,ptr,len] of [[99,0,0],[0,0,4],[1,0,4],[2,0,0],[3,0,8],[8,0,0],[10,0,0],[11,0,0],[12,0,8],[0,end-4,32]])
+      assert.equal(raw(cmd,ptr,len),0);
     j.clear();
     const old=j.record('UI');
     j.complete(true,j.plan(true).serial);
@@ -683,6 +687,32 @@ export async function wasmContractMatrix() {
     assert.equal(j.plan(false).length,503);
     assert.equal(j.retire(false,ids.at(-1)),ids[0]);
     j.clear();
+    // Byte-budget accounting, admitTransfer, trim and atomic overflow
+    j.configure({bytes:1000,uiBytes:400,uiSlot:192,hysteresisDenom:0});
+    const b1=j.record('UI',200),b2=j.record('UI',200);
+    assert.equal(j.admitTransfer(true,400,600),true);
+    assert.equal(j.admitTransfer(true,401,600),false);
+    assert.equal(j.admitTransfer(true,400,601),false);
+    j.record('UI',100);
+    const cuts=j.trim(1,0,0,0);
+    assert.equal(cuts.length,1);
+    assert.deepEqual(cuts[0],{fromUndo:true,count:1,throughSeq:b1});
+    assert.equal(j.status().uiBytes,300);
+    j.complete(true,j.plan(true).serial);
+    assert.equal(j.tryBegin(2,0),true);
+    j.record('UI',50);
+    assert.equal(j.status().failed,false);
+    j.record('UI',200);
+    assert.equal(j.status().failed,true);
+    assert.equal(j.tryCommit(), -1);
+    j.cancel();
+    assert.equal(j.status().undoDepth,1);
+    assert.equal(j.status().redoDepth,1);
+    assert.equal(j.status().undoBytes,200);
+    assert.equal(j.status().redoBytes,100);
+    j.clear();
+    j.configure({bytes:null,uiBytes:null,uiSlot:192,hysteresisDenom:0});
+    }finally{JSON.parse=origParse;JSON.stringify=origStringify;}
   });
 
   await check('Group inspection, geometry propagation, indirect inputs, cycles and scratch bounds', async () => {
@@ -878,10 +908,20 @@ export async function wasmContractMatrix() {
     assert.deepEqual(core.closeCommand(final),{completed:1,failedIndex:-1});
   });
 
-  await check('Batch symbol span validation and preflight', async () => {
+  await check('Batch symbol span validation, compiled paths, commitFailed and FHB1 compact history', async () => {
     const core=await loadActualBrowserFrameWasmCore();
+    assert.equal(api.exports.frame_wasm_batch_plan_v3,undefined,'legacy batch plan v3 retired');
     const create=[0,'scene.create'], lift=[0,'scene.ungroup'], alias=[1,'parent'];
-    assert.equal(core.checkBatch([create,alias,lift,[2,'parent.hash'],[2,'0.hash']],true),null);
+    const refA=[2,'parent.objects.0.hash'], refB=[2,'0.objects.length'];
+    const p1=core.planBatch([create,alias,lift,refA,refB],true);
+    assert.equal(p1.error,null);
+    assert.equal(p1.writeCount,2);
+    assert.equal(p1.stepCount,2);
+    assert.deepEqual(Array.from(p1.lastUse),[1,0]);
+    assert.equal(refA[4].length,3);
+    assert.equal(refA[4][1].flags&1,1);
+    assert.equal(refA[4][1].arrayIndex,0);
+    assert.equal(refB[4][1].flags&2,2);
     for (const tokens of [[alias],[lift,alias,alias],[create,alias,lift,alias],[lift,[2,'0.hash']],
       [create,lift,[2,'00.hash']],[create,lift,[2,'0..hash']],[lift,[3,'?']],[[0,'collab.join']],
       [[0,'api.batch']],[[0,'scene.file.wait']],[[0,'scene.new']]])
@@ -890,21 +930,62 @@ export async function wasmContractMatrix() {
     const key='K'.repeat(65540), name=[2,key+'.\u03bb'], number=[2,'65537'], early=[2,'0.name'];
     const edge=[...Array(65538).fill(create),[1,key],lift,name,early,number];
     assert.equal(core.checkBatch(edge,true),null);
-    assert.deepEqual([name,number,early].map(t=>t.slice(2)),[[65537,65540],[65537,5],[0,1]]);
+    assert.deepEqual([name,number,early].map(t=>t.slice(2,4)),[[65537,65540],[65537,5],[0,1]]);
     const repeated=[2,'0'];
     assert.equal(core.checkBatch([create,lift,repeated,repeated],true),null);
-    assert.deepEqual(repeated.slice(2),[0,1]);
+    assert.deepEqual(repeated.slice(2,4),[0,1]);
     for(const ref of ['.name','0x0','+0','-0','00','4294967296','0.','nope.hash'])
       assert.ok(core.checkBatch([create,lift,[2,ref]],true));
     assert.ok(core.checkBatch([create,[1,key+'!']],true));
-    const check=api.exports.frame_wasm_batch_plan_v3, end=api.memory.buffer.byteLength;
-    for (const [ptr,size] of [[0,0],[0,5],[end-1,5],[end-8,0xffffffff]]) assert.ok(check(ptr,size,0));
+    // commandCommitFailed transitions Commit -> Rollback cleanly
+    const tCommit=core.openCommand(2,2,true,false,false);
+    assert.equal(core.commandStep(tCommit,true),1);
+    assert.equal(core.commandStep(tCommit,true),3);
+    assert.equal(core.commandCommitFailed(tCommit),4);
+    assert.deepEqual(core.closeCommand(tCommit,true),{completed:0,failedIndex:1});
+    assert.equal(core.commandCommitFailed(tCommit),0);
+    // Bounds/corrupt checks on batch_plan_v4
+    const planRaw=api.exports.frame_wasm_batch_plan_v4, end=api.memory.buffer.byteLength;
+    const isErrHandle=h=>{
+      assert.ok(h>0);
+      const bytes=new Uint8Array(api.memory.buffer,api.exports.frame_wasm_bytes_ptr(h),api.exports.frame_wasm_bytes_len(h));
+      const st=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getUint32(0,true);
+      api.exports.frame_wasm_bytes_free(h);
+      return st!==0;
+    };
+    for (const [ptr,size] of [[0,0],[0,5],[end-1,5],[end-8,0xffffffff]]) assert.ok(isErrHandle(planRaw(ptr,size,0)));
     const p=api.exports.frame_wasm_alloc(8);
     try {
       new Uint8Array(api.memory.buffer,p,8).set([0,255,255,255,255,1,2,3]);
-      assert.ok(check(p,8,0));
-      assert.ok(check(p,3,0));
+      assert.ok(isErrHandle(planRaw(p,8,0)));
+      assert.ok(isErrHandle(planRaw(p,3,0)));
     } finally {api.exports.frame_wasm_free(p);}
+    // Zero-JSON FHB1 pack & bidirectional replay across all 4 record kinds
+    const origParse=JSON.parse,origStringify=JSON.stringify;
+    JSON.parse=()=>{throw Error('JSON.parse forbidden on FHB1 path');};
+    JSON.stringify=()=>{throw Error('JSON.stringify forbidden on FHB1 path');};
+    try{
+      const gA='1'.repeat(32),gM='2'.repeat(32);
+      assert.equal(core.packHistoryBatch(4,{opKind:1,targetGuid:gM,beforeName:'Same',afterName:'Same'}),null);
+      const blob=core.packHistoryBatch(0,[
+        {kind:1,modeFlags:3,beforeOrdered:[gA],beforePrimary:gA,afterOrdered:[],afterPrimary:'0'.repeat(32)},
+        {kind:2,flags:5,keys:[{owner:gA,before:0,after:16}]},
+        {kind:3,owner:gA,flags:3,beforeType:1,afterType:1,beforeName:'Old',afterName:'New',
+         beforeParamsFv:new Uint8Array([1,2]),afterParamsFv:new Uint8Array([1,3])},
+        {kind:4,opKind:1,targetGuid:gM,beforeName:'MatA',afterName:'MatB'}
+      ]);
+      assert.ok(blob instanceof Uint8Array && blob.byteLength>=16 && blob.byteLength%8===0);
+      const undoActs=core.replayHistoryBatch(blob,(okind,g)=>
+        okind===1?{exists:true,type:1,name:'New'}:{exists:true,type:0,name:'MatB'},true);
+      assert.equal(undoActs.length,4);
+      assert.equal(undoActs[0].kind,4);assert.equal(undoActs[0].name,'MatA');
+      assert.equal(undoActs[1].kind,3);assert.equal(undoActs[1].name,'Old');
+      assert.deepEqual(Array.from(undoActs[1].paramsFv),[1,2]);
+      const redoActs=core.replayHistoryBatch(blob,(okind,g)=>
+        okind===1?{exists:true,type:1,name:'Old'}:{exists:true,type:0,name:'MatA'},false);
+      assert.equal(redoActs[2].name,'New');assert.equal(redoActs[3].name,'MatB');
+      assert.throws(()=>core.replayHistoryBatch(blob,()=>({exists:true,type:1,name:'Wrong'}),true),{code:'HISTORY_CONFLICT'});
+    }finally{JSON.parse=origParse;JSON.stringify=origStringify;}
   });
 
   await check('Mesh incidence keeps authored winding warnings and uses physical folds',async()=>{

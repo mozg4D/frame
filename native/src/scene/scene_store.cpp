@@ -119,6 +119,20 @@ u64 HistoryEntry::approxBytes() const {
                 }, item.payload);
             } else if constexpr (std::is_same_v<T, HistoryMaterialOp>) {
                 total += stringHeapBytes(item.beforeMat.name) + stringHeapBytes(item.afterMat.name);
+            } else if constexpr (std::is_same_v<T, HistoryMaterialPruneOp>) {
+                total += vectorHeapBytes(item.beforeMats) + vectorHeapBytes(item.afterMats) +
+                         vectorHeapBytes(item.beforeEntMats) + vectorHeapBytes(item.afterEntMats) +
+                         vectorHeapBytes(item.beforeTags) + vectorHeapBytes(item.afterTags) +
+                         vectorHeapBytes(item.beforePlantBinds) + vectorHeapBytes(item.afterPlantBinds) +
+                         vectorHeapBytes(item.beforePals) + vectorHeapBytes(item.afterPals) +
+                         vectorHeapBytes(item.newlyHiddenTex);
+                for (const auto& m : item.beforeMats) total += stringHeapBytes(m.name);
+                for (const auto& m : item.afterMats)  total += stringHeapBytes(m.name);
+            } else if constexpr (std::is_same_v<T, editor::history::SelectionEdit> ||
+                                 std::is_same_v<T, editor::history::RowOrderEdit> ||
+                                 std::is_same_v<T, editor::history::ParamDeltaEdit> ||
+                                 std::is_same_v<T, editor::history::MaterialDeltaEdit>) {
+                total += item.heapBytes();
             } else if constexpr (std::is_same_v<T, HistoryAuthorOp>) {
                 total += authorEnvelopeHeapBytes(item.alternate);
             } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
@@ -1226,10 +1240,17 @@ bool SceneStore::renameMaterialWithUndo(u32 materialId, std::string newName) {
     if (materialId >= materials_.size() || newName.empty()) return false;
     if (isDefaultMaterial(materialId)) return false;
     if (materials_[materialId].name == newName) return false;
-    const MaterialRecord before = materials_[materialId];
-    MaterialRecord after = before;
-    after.name = std::move(newName);
-    updateMaterialWithUndo(materialId, before, after);
+    editor::history::MaterialDeltaEdit delta{};
+    delta.opKind     = editor::history::MaterialOpKind::Rename;
+    delta.targetGuid = materials_[materialId].uid;
+    delta.beforeName = materials_[materialId].name;
+    delta.afterName  = newName;
+    materials_[materialId].name = std::move(newName);
+    ++materialRevision_;
+    HistoryEntry h{};
+    h.label = "Rename Material";
+    h.ops.push_back(std::move(delta));
+    commitHistory(std::move(h));
     return true;
 }
 
@@ -1293,10 +1314,11 @@ bool SceneStore::setMaterialMapAssetWithUndo(u32 materialId, u32 mapSlot, u32 as
     h.label = "Assign Texture Map";
     h.ops.push_back(HistoryMaterialOp{materialId, false, before, materials_[materialId]});
     if (wasHidden) {
-        HistoryCustomOp visOp{};
-        visOp.approxBytes = 64u;
-        visOp.sceneUndoFn = [assignedGuid](SceneStore& self) { self.hiddenTextureCards_.insert(assignedGuid); ++self.materialRevision_; };
-        visOp.sceneRedoFn = [assignedGuid](SceneStore& self) { self.hiddenTextureCards_.erase(assignedGuid); ++self.materialRevision_; };
+        editor::history::MaterialDeltaEdit visOp{};
+        visOp.opKind          = editor::history::MaterialOpKind::HiddenCards;
+        visOp.hideBefore      = true;
+        visOp.hideAfter       = false;
+        visOp.cardTextureUids = {assignedGuid};
         h.ops.push_back(std::move(visOp));
     }
     commitHistory(std::move(h));
@@ -1329,17 +1351,11 @@ bool SceneStore::clearMaterialMapWithUndo(u32 materialId, u32 mapSlot) {
     h.label = "Clear Texture Map";
     h.ops.push_back(HistoryMaterialOp{materialId, false, before, materials_[materialId]});
     if (!newlyHidden.empty()) {
-        HistoryCustomOp visOp{};
-        visOp.approxBytes = 64u + vectorHeapBytes(newlyHidden);
-        visOp.textureLeases = newlyHidden;
-        visOp.sceneUndoFn = [newlyHidden](SceneStore& self) {
-            for (const Guid128& g : newlyHidden) self.hiddenTextureCards_.erase(g);
-            ++self.materialRevision_;
-        };
-        visOp.sceneRedoFn = [newlyHidden](SceneStore& self) {
-            for (const Guid128& g : newlyHidden) self.hiddenTextureCards_.insert(g);
-            ++self.materialRevision_;
-        };
+        editor::history::MaterialDeltaEdit visOp{};
+        visOp.opKind          = editor::history::MaterialOpKind::HiddenCards;
+        visOp.hideBefore      = false;
+        visOp.hideAfter       = true;
+        visOp.cardTextureUids = std::move(newlyHidden);
         h.ops.push_back(std::move(visOp));
     }
     commitHistory(std::move(h));
@@ -2331,6 +2347,13 @@ void SceneStore::prepareHistoryTextureLeases(HistoryEntry& entry) const {
         if (auto* material = std::get_if<HistoryMaterialOp>(&op)) {
             appendMaterial(material->beforeMat);
             appendMaterial(material->afterMat);
+        } else if (auto* prune = std::get_if<HistoryMaterialPruneOp>(&op)) {
+            for (auto& m : prune->beforeMats) appendMaterial(m);
+            for (const auto& tg : prune->newlyHiddenTex) if (tg.isValid()) entry.textureLeases.push_back(tg);
+        } else if (auto* matDelta = std::get_if<editor::history::MaterialDeltaEdit>(&op)) {
+            if (matDelta->opKind == editor::history::MaterialOpKind::HiddenCards) {
+                for (const auto& tg : matDelta->cardTextureUids) if (tg.isValid()) entry.textureLeases.push_back(tg);
+            }
         } else if (auto* custom = std::get_if<HistoryCustomOp>(&op)) {
             entry.textureLeases.insert(entry.textureLeases.end(), custom->textureLeases.begin(), custom->textureLeases.end());
         } else if (auto* created = std::get_if<HistoryEntityCreateOp>(&op)) {
@@ -2713,10 +2736,7 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
 }
 
 EntityId SceneStore::createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label) {
-    std::vector<Guid128> beforeSelGuids;
-    for (EntityId sid : selectedEntities()) {
-        if (isAlive(sid)) beforeSelGuids.push_back(guids_[handles_.toDense(sid)]);
-    }
+    auto beforeSel = captureSelection();
     const EntityId id = createEntity(desc);
     const Guid128 createdGuid = isAlive(id) ? guids_[handles_.toDense(id)] : Guid128{};
     const bool createdSelected = (desc.flags & kEntitySelected) != 0u;
@@ -2724,21 +2744,14 @@ EntityId SceneStore::createEntityWithUndo(const EntityCreateDesc& desc, const st
     h.label = label;
     h.ops.push_back(HistoryEntityCreateOp{snapshotEntity(id)});
     if (createdGuid.isValid()) {
-        HistoryCustomOp selOp{};
-        selOp.approxBytes = (beforeSelGuids.size() + 1u) * sizeof(Guid128) + 64u;
-        selOp.sceneUndoFn = [beforeSelGuids](SceneStore& self) {
-            std::vector<EntityId> ids;
-            for (const Guid128& g : beforeSelGuids) {
-                const EntityId eid = self.findByGuid(g);
-                if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
-            }
-            self.setSelection(ids);
-        };
+        editor::history::SelectionEdit selOp{};
+        selOp.modeFlags     = static_cast<u8>(editor::history::kSelApplyUndo |
+                                              (createdSelected ? editor::history::kSelApplyRedo : 0u));
+        selOp.beforeOrdered = std::move(beforeSel.ordered);
+        selOp.beforePrimary = beforeSel.primary;
         if (createdSelected) {
-            selOp.sceneRedoFn = [createdGuid](SceneStore& self) {
-                const EntityId eid = self.findByGuid(createdGuid);
-                if (eid.isValid() && self.isAlive(eid)) self.selectSingle(eid);
-            };
+            selOp.afterOrdered = {createdGuid};
+            selOp.afterPrimary = createdGuid;
         }
         h.ops.push_back(std::move(selOp));
     }
@@ -2749,19 +2762,17 @@ EntityId SceneStore::createEntityWithUndo(const EntityCreateDesc& desc, const st
 void SceneStore::refreshLastCreateUndoSnapshot(EntityId id, std::span<const EntityId> inputs) {
     // scene.create moves explicit inputs to the tail in argument order. The
     // order determines e.g. which Cloner family gets the first placement.
-    struct Change { Guid128 guid; i32 before, after; };
-    std::shared_ptr<std::vector<Change>> changes;
+    std::vector<editor::history::RowOrderKey> changes;
     if (isAlive(id) && !inputs.empty()) {
         std::unordered_set<u32> seen;
-        changes = std::make_shared<std::vector<Change>>();
         for (EntityId child : inputs) {
             if (parentOf(child) != id || !seen.insert(child.raw).second) continue;
             const u32 s = handles_.toDense(child);
-            changes->push_back({guids_[s], siblingOrders_[s], nextSiblingOrder_});
+            changes.push_back({guids_[s], siblingOrders_[s], nextSiblingOrder_});
             siblingOrders_[s] = nextSiblingOrder_;
             nextSiblingOrder_ += 16;
         }
-        if (!changes->empty()) { ++structureRevision_; ++cadStructureRevision_; }
+        if (!changes.empty()) { ++structureRevision_; ++cadStructureRevision_; }
     }
     auto& entries = history_.writable();
     if (!isAlive(id) || entries.empty()) return;
@@ -2778,18 +2789,9 @@ void SceneStore::refreshLastCreateUndoSnapshot(EntityId id, std::span<const Enti
                 if (cop->snap.meshIndex != kInvalidU32) adjustHistoryMeshEntityRef(cop->snap.meshIndex, cop->snap.guid, true);
                 if (oldSnapMi != kInvalidU32) adjustHistoryMeshEntityRef(oldSnapMi, cop->snap.guid, false);
             }
-            if (changes && !changes->empty()) {
-                auto restore = [changes](SceneStore& self, bool redo) {
-                    for (const auto& change : *changes) {
-                        const u32 s = self.handles_.toDense(self.findByGuid(change.guid));
-                        if (s != kInvalidU32) self.siblingOrders_[s] = redo ? change.after : change.before;
-                    }
-                    ++self.structureRevision_;
-                };
-                HistoryCustomOp order{};
-                order.approxBytes = vectorHeapBytes(*changes) + 2 * sizeof(restore) + 64;
-                order.sceneUndoFn = [restore](SceneStore& self) { restore(self, false); };
-                order.sceneRedoFn = [restore](SceneStore& self) { restore(self, true); };
+            if (!changes.empty()) {
+                editor::history::RowOrderEdit order{};
+                order.keys = std::move(changes);
                 top.ops.push_back(std::move(order));
             }
             prepareHistoryTextureLeases(top);

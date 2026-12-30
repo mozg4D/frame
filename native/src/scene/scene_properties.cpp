@@ -393,20 +393,13 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
     if (chip.tagIndex == kInvalidU32 && chip.representsBaseMat) {
         const Guid128 beforeBaseGuid = (baseMat < materials_.size()) ? materials_[baseMat].uid : Guid128{};
         setEntityMaterial(id, kInvalidU32);
-        HistoryCustomOp cop{};
-        cop.approxBytes = 128u;
-        cop.sceneUndoFn = [g, baseMat, beforeBaseGuid](SceneStore& self) {
-            const EntityId eid = self.findByGuid(g);
-            if (!eid.isValid() || !self.isAlive(eid)) return;
-            const u32 resolved = beforeBaseGuid.isValid() ? self.findMaterialByGuid(beforeBaseGuid) : baseMat;
-            self.setEntityMaterial(eid, (resolved < self.materials().size()) ? resolved : kInvalidU32);
-        };
-        cop.sceneRedoFn = [g](SceneStore& self) {
-            const EntityId eid = self.findByGuid(g);
-            if (!eid.isValid() || !self.isAlive(eid)) return;
-            self.setEntityMaterial(eid, kInvalidU32);
-        };
-        commitHistory(HistoryEntry{"Remove Material Tag", {std::move(cop)}});
+        editor::history::MaterialDeltaEdit delta{};
+        delta.opKind       = editor::history::MaterialOpKind::AssignBase;
+        delta.targetGuid   = g;
+        delta.beforeMatUid = beforeBaseGuid;
+        delta.beforeMatIdx = baseMat;
+        delta.afterMatIdx  = kInvalidU32;
+        commitHistory(HistoryEntry{"Remove Material Tag", {std::move(delta)}});
         return true;
     }
     if (chip.tagIndex != kInvalidU32) {
@@ -611,20 +604,13 @@ bool SceneStore::transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, E
         const Guid128 dstBeforeGuid = (dstBeforeMat < materials_.size()) ? materials_[dstBeforeMat].uid : Guid128{};
         const Guid128 dstAfterGuid  = materials_[matId].uid;
         setEntityMaterial(dstId, matId);
-        HistoryCustomOp dstOp{};
-        dstOp.approxBytes = 128u;
-        dstOp.sceneUndoFn = [dstG, dstBeforeMat, dstBeforeGuid](SceneStore& self) {
-            const EntityId eid = self.findByGuid(dstG);
-            if (!eid.isValid() || !self.isAlive(eid)) return;
-            const u32 r = dstBeforeGuid.isValid() ? self.findMaterialByGuid(dstBeforeGuid) : dstBeforeMat;
-            self.setEntityMaterial(eid, (r < self.materials().size()) ? r : kInvalidU32);
-        };
-        dstOp.sceneRedoFn = [dstG, matId, dstAfterGuid](SceneStore& self) {
-            const EntityId eid = self.findByGuid(dstG);
-            if (!eid.isValid() || !self.isAlive(eid)) return;
-            const u32 r = dstAfterGuid.isValid() ? self.findMaterialByGuid(dstAfterGuid) : matId;
-            self.setEntityMaterial(eid, (r < self.materials().size()) ? r : kInvalidU32);
-        };
+        editor::history::MaterialDeltaEdit dstOp{};
+        dstOp.opKind       = editor::history::MaterialOpKind::AssignBase;
+        dstOp.targetGuid   = dstG;
+        dstOp.beforeMatUid = dstBeforeGuid;
+        dstOp.beforeMatIdx = dstBeforeMat;
+        dstOp.afterMatUid  = dstAfterGuid;
+        dstOp.afterMatIdx  = matId;
         h.ops.push_back(std::move(dstOp));
     }
     if (!copyMode) {
@@ -633,19 +619,12 @@ bool SceneStore::transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, E
         if (chip.tagIndex == kInvalidU32 && chip.representsBaseMat) {
             const Guid128 srcBeforeGuid = (srcBaseMat < materials_.size()) ? materials_[srcBaseMat].uid : Guid128{};
             setEntityMaterial(srcId, kInvalidU32);
-            HistoryCustomOp srcOp{};
-            srcOp.approxBytes = 128u;
-            srcOp.sceneUndoFn = [srcG, srcBaseMat, srcBeforeGuid](SceneStore& self) {
-                const EntityId eid = self.findByGuid(srcG);
-                if (!eid.isValid() || !self.isAlive(eid)) return;
-                const u32 r = srcBeforeGuid.isValid() ? self.findMaterialByGuid(srcBeforeGuid) : srcBaseMat;
-                self.setEntityMaterial(eid, (r < self.materials().size()) ? r : kInvalidU32);
-            };
-            srcOp.sceneRedoFn = [srcG](SceneStore& self) {
-                const EntityId eid = self.findByGuid(srcG);
-                if (!eid.isValid() || !self.isAlive(eid)) return;
-                self.setEntityMaterial(eid, kInvalidU32);
-            };
+            editor::history::MaterialDeltaEdit srcOp{};
+            srcOp.opKind       = editor::history::MaterialOpKind::AssignBase;
+            srcOp.targetGuid   = srcG;
+            srcOp.beforeMatUid = srcBeforeGuid;
+            srcOp.beforeMatIdx = srcBaseMat;
+            srcOp.afterMatIdx  = kInvalidU32;
             h.ops.push_back(std::move(srcOp));
         } else if (chip.tagIndex != kInvalidU32) {
             auto it = materialTags_.find(srcId.raw);
@@ -2237,17 +2216,8 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
     }
     if (recordUndo && beforeSp.preset != sp.preset) {
         const Guid128 g = guids_[slot];
-        HistoryCustomOp cop{};
-        cop.sceneUndoFn = [g, beforeSp](SceneStore& self) {
-            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.stockAssetParams_[eid.raw] = beforeSp;
-            ++self.structureRevision_;
-        };
-        cop.sceneRedoFn = [g, sp](SceneStore& self) {
-            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.stockAssetParams_[eid.raw] = sp;
-            ++self.structureRevision_;
-        };
-        cop.approxBytes = sizeof(StockAssetParams) * 2u + stockAssetHeapBytes(beforeSp) + stockAssetHeapBytes(sp) + 64u;
-        commitHistory(HistoryEntry{"Car Paint Preset", {std::move(cop)}});
+        commitHistory(HistoryEntry{"Car Paint Preset",
+            {HistoryEntityMetaOp::make(g, EntityMetaField::StockAssetParams, beforeSp, sp)}});
     }
     return true;
 }

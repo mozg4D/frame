@@ -6,6 +6,7 @@
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace frame::editor {
 
@@ -239,12 +240,22 @@ inline constexpr std::string_view batchLiteralPath[] = {"authorData.replace","re
 
 enum class Token : uint32_t { Command = 0, Alias = 1, Reference = 2 };
 // A result index and the ASCII root length fit in the consumed WASM token
-// header. The remaining path is resolved against each host's actual result.
+// header. Compiled path segments validate array indices identically on both hosts.
 struct BatchBinding { uint32_t source, keyLength; };
+inline constexpr uint32_t kBatchSegValidArrayIndex = 1u;
+inline constexpr uint32_t kBatchSegReservedLength  = 2u;
+struct BatchPathSegment {
+    uint32_t offset     = 0u;
+    uint32_t length     = 0u;
+    uint32_t arrayIndex = 0u;
+    uint32_t flags      = 0u;
+};
 struct BatchSymbols {
     size_t writes = 0;
     const char* validate(Token type, std::string_view text, uint32_t index, bool atomic,
                          BatchBinding* binding = nullptr);
+    const char* compilePath(std::string_view fullRef, uint32_t index, BatchBinding* binding,
+                            std::vector<BatchPathSegment>& outSegments);
 private:
     // Names borrow the request during preflight only.
     std::unordered_map<std::string_view, uint32_t> aliases;
@@ -255,6 +266,14 @@ struct Receipt {
     uint32_t completed;
     int64_t failedIndex;
     bool ok() const { return failedIndex < 0; }
+};
+struct BatchReceiptSummary {
+    bool ok = false;
+    uint32_t completed = 0u;
+    int64_t failedIndex = -1;
+    bool atomic = false;
+    bool rolledBack = false;
+    const char* message = nullptr;
 };
 struct CommandService {
     static constexpr const char* busyMessage = "Finish the active editor gesture first";
@@ -270,6 +289,7 @@ struct CommandService {
     // rollback once the host has restored the document and previous Redo.
     Decision commitFailed(uint32_t ticket);
     Receipt receipt(uint32_t ticket, bool restored = false) const;
+    BatchReceiptSummary batchReceipt(uint32_t ticket, bool restored, bool commitFailedFlag) const;
 private:
     uint32_t serial_ = 0, owner_ = 0, count_ = 0, next_ = 0, completed_ = 0;
     int64_t failed_ = -1;

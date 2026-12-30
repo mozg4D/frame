@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-Hsl0+C1mk5wcRiInpePVzy1B9PomfoRaJGx+xvzcDPI=">
-<meta name="frame-version" content="2026 30 dec 01:55">
+<meta name="frame-wasm" content="sha256-AZ+RZJLL55klmODSdKlsdvi2S74+ZVISWoOvTsxXnUY=">
+<meta name="frame-version" content="2026 30 dec 02:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -16927,28 +16927,122 @@ function frameWriteProperties(rows) {
   if(!blob)return;
   framePublishPropertyWrites(changes,false,FrameHash.snapshot({propertyBatch:blob}));
 }
-function frameShapeSnapshot(owners) {
-  return FrameHash.snapshot({shapeEdit:owners.map(n=>({
-    hash:n.nativeHash,type:n.type,name:n.name,params:n.params,...n.splineData?{data:n.splineData}:{}
-  }))});
+function frameShapeTypeId(type) {
+  return globalThis.frameWasm?.isReady?.() ? (globalThis.frameWasm.creationCatalog().byKey.get(type)?.typeId ?? 255) : 255;
 }
-function frameHistoryOwners(rows) {
-  return rows.map(r=>{
-    const n=frameNodeByHash(r.hash);
-    if(!n||n.type!==r.type)throw Object.assign(Error('History owner changed'),{code:'HISTORY_CONFLICT'});
-    return n;
-  });
+function frameCaptureShapeDelta(owners) {
+  return {
+    $shapeDelta: true,
+    owners: owners.slice(),
+    rows: owners.map(n => ({
+      hash: n.nativeHash,
+      type: n.type,
+      typeId: frameShapeTypeId(n.type),
+      name: n.name,
+      params: structuredClone(n.params),
+      splineData: n.splineData ? structuredClone(n.splineData) : null
+    }))
+  };
 }
-function frameRestoreShapes(rows,owners) {
-  rows.forEach((r,i)=>{
-    const n=owners[i];
-    n.name=r.name;
-    n.params=r.params;
-    if(r.data)n.splineData=r.data;
+function frameRestoreShapeCapture(capture, owners) {
+  capture.rows.forEach((r, i) => {
+    const n = owners[i];
+    if (!n) return;
+    n.name = r.name;
+    n.params = structuredClone(r.params);
+    if (r.splineData) n.splineData = structuredClone(r.splineData);
+    else delete n.splineData;
   });
   FrameAuthorData.changed();
   framePublishShapes(owners);
   renderAttributes();
+}
+function framePackShapeDelta(capture) {
+  const recs = [];
+  for (const r of capture.rows) {
+    const n = frameNodeByHash(r.hash);
+    if (!n || n.type !== r.type) throw Object.assign(Error('History owner changed'), { code: 'HISTORY_CONFLICT' });
+    let flags = 2; // kParamHasParamsFv
+    if (r.name !== n.name) flags |= 1; // kParamHasName
+    const beforeParamsFv = FrameHash.values.encode(r.params);
+    const afterParamsFv = FrameHash.values.encode(n.params);
+    let beforeSplineBlob = null, afterSplineBlob = null;
+    if (r.splineData || n.splineData) {
+      flags |= 4; // kParamHasSplineBlob
+      beforeSplineBlob = r.splineData ? FrameHash.values.encode(r.splineData) : new Uint8Array(0);
+      afterSplineBlob = n.splineData ? FrameHash.values.encode(n.splineData) : new Uint8Array(0);
+    }
+    recs.push({
+      kind: 3,
+      owner: r.hash,
+      flags,
+      beforeType: r.typeId,
+      afterType: frameShapeTypeId(n.type),
+      beforeName: r.name,
+      afterName: n.name,
+      beforeParamsFv,
+      afterParamsFv,
+      beforeSplineBlob,
+      afterSplineBlob
+    });
+  }
+  return globalThis.frameWasm.packHistoryBatch(0, recs);
+}
+function framePublishHistoryBatch(writes) {
+  const shapeOwners = [];
+  let matsChanged = false, surfChanged = false;
+  for (const w of writes) {
+    if (w.kind === 3) {
+      const n = frameNodeByHash(w.owner);
+      if (!n) throw Object.assign(Error('History owner changed'), { code: 'HISTORY_CONFLICT' });
+      if (w.flags & 1) n.name = w.name;
+      if (w.flags & 2) n.params = FrameHash.values.decode(w.paramsFv);
+      if (w.flags & 4) {
+        if (w.splineBlob?.byteLength) n.splineData = FrameHash.values.decode(w.splineBlob);
+        else delete n.splineData;
+      }
+      shapeOwners.push(n);
+    } else if (w.kind === 4) {
+      if (w.opKind === 1) {
+        const m = materials.find(x => x.uid === w.targetGuid);
+        if (!m) throw Object.assign(Error('History material changed'), { code: 'HISTORY_CONFLICT' });
+        m.name = w.name;
+        matsChanged = true;
+      } else if (w.opKind === 4) {
+        const n = frameNodeByHash(w.targetGuid);
+        if (!n) throw Object.assign(Error('History owner changed'), { code: 'HISTORY_CONFLICT' });
+        if (!w.hasSurface) {
+          if (n.namedSurfaces) {
+            delete n.namedSurfaces[w.name];
+            if (!Object.keys(n.namedSurfaces).length) delete n.namedSurfaces;
+          }
+        } else {
+          n.namedSurfaces ??= Object.create(null);
+          n.namedSurfaces[w.name] = { cells: w.cells, cellKeys: w.cellKeys };
+        }
+        window.frameEngine?.syncNamedSurfaceMasks?.(n, w.name);
+        surfChanged = true;
+      }
+    }
+  }
+  if (shapeOwners.length) {
+    FrameAuthorData.changed();
+    framePublishShapes(shapeOwners);
+    renderAttributes();
+  }
+  if (matsChanged) {
+    FrameAuthorData.changed(false, false);
+    renderMaterials();
+    renderTree();
+    syncMaterial();
+  }
+  if (surfChanged) {
+    FrameAuthorData.changed(false, false);
+    frameSyncMaterials();
+    renderMaterials();
+    renderAttributes();
+    window.frameEngine?.draw?.(false);
+  }
 }
 function framePublishShapes(owners) {
   FramePlugins.dispatch('documentChanged');
@@ -17005,6 +17099,18 @@ function frameTrimUIUndo() {
   let total=window.frameUIUndoBytes(),limit=reserve(total);
   // A reservation can retire an archived member of the same transaction.
   if(total>limit)total=window.frameUIUndoBytes();
+  const actualUi=frameSnapshotBytes(undoStack)+frameSnapshotBytes(redoStack),pluginBytes=FramePluginRecords.bytes();
+  const testUiInflation=Math.max(0,total-actualUi-pluginBytes);
+  if(testUiInflation===0&&globalThis.frameWasm?.journal?.trim&&window.frameEngine?.retireHistoryThrough){
+    const keepUndoEntries=transfer&&!transfer.back?1:0;
+    const keepRedoEntries=transfer?.back?1:(!transfer&&redoStack.length?globalThis.frameWasm.journal.keepRedoEntries():0);
+    const reservedOther=window.frameEngine?.undoReservedBytesValue?.()??0;
+    const cuts=globalThis.frameWasm.journal.trim(keepUndoEntries,keepRedoEntries,pluginBytes,reservedOther);
+    for(const cut of cuts)window.frameEngine.retireHistoryThrough(cut.throughSeq,cut.fromUndo,true);
+    total=window.frameUIUndoBytes();
+    limit=reserve(total);
+    if(total>limit)total=window.frameUIUndoBytes();
+  }
   while(total>Math.min(limit,uiBytes)){
     const capacity=Math.min(limit,uiBytes+FramePluginRecords.bytes());
     if(total<=capacity)break;
@@ -17030,13 +17136,22 @@ function frameTrimUIUndo() {
 let frameUITransaction=0,frameBatchDepth=0;const frameHistoryPins=new Set();
 function checkpoint(before) {
   if (frameBatchDepth) return;
+  let shapes = null;
+  if (before?.$shapeDelta) {
+    shapes = before.owners;
+    const blob = framePackShapeDelta(before);
+    if (!blob) {
+      const aliases = frameChangedMaterials.size ? frameShareBoundMaterials(frameChangedMaterials) : undefined;
+      frameChangedMaterials.clear();
+      return aliases;
+    }
+    before = FrameHash.snapshot({ historyBatch: blob });
+  }
   const old = FrameHash.openSnapshot(before),
     aliases = frameChangedMaterials.size ? frameShareBoundMaterials(frameChangedMaterials) : undefined;
   frameChangedMaterials.clear();
   const edits = arguments[1]?.parentEdits;
-  const compact = old.parentOnly || old.groupOnly || old.instanceEdit || old.shapeEdit || old.propertyBatch;
-  const shapes = old.shapeEdit && frameHistoryOwners(old.shapeEdit);
-  if (shapes && FrameHash.sameSnapshotContent(before,frameShapeSnapshot(shapes))) return aliases;
+  const compact = old.parentOnly || old.groupOnly || old.instanceEdit || old.propertyBatch || old.historyBatch;
   const removedCards = compact ? null : framePruneRemovedMaterials(old);
   // A type or object-count change already proves that the transaction changed
   // the document. Only the pre-edit snapshot enters the undo stack.
@@ -17072,19 +17187,20 @@ function checkpoint(before) {
     before = FrameHash.snapshot(old);
   undoStack.push(before);
   const batch=window.frameAtomicPending?.();
-  if(batch)batch.snapshots+=before.byteLength+frameHistoryBudget.uiSlot;
-  if (old.parentEdits || old.groupEdits || old.rowOrder || old.instanceEdit || old.propertyBatch) frameHierarchySnapshots.add(before);
+  const entryBytes=before.byteLength+frameHistoryBudget.uiSlot;
+  if(batch)batch.snapshots+=entryBytes;
+  if (old.parentEdits || old.groupEdits || old.rowOrder || old.instanceEdit || old.propertyBatch || old.historyBatch) frameHierarchySnapshots.add(before);
   // A full metadata snapshot in a batch carries payloads for the same
   // objects. It has no authority to insert or remove a missing owner.
   if (window.frameAtomicPending?.() && old.nodes?.length === nodes.length &&
       old.nodes.every((n,i)=>n.nativeHash===nodes[i].nativeHash)) frameStableRows.add(before);
   if (removedCards) frameTextureRemovalHistory.set(before, removedCards);
-  frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.() || 0);
+  frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.(entryBytes) || 0);
   redoStack = [];
   frameUIRedoSequence = [];
   frameTrimUIUndo();
   if (shapes) framePublishShapes(shapes);
-  else if (!old.propertyBatch && !old.instanceEdit) {
+  else if (!old.propertyBatch && !old.instanceEdit && !old.historyBatch) {
     frameSyncMaterials();
     window.FrameSpline?.request();
     window.frameEngine?.requestLibrary();
@@ -17094,7 +17210,7 @@ function checkpoint(before) {
 }
 function commit(action, refresh = true) {
   const owners=arguments[2]?.shapes;
-  const before = owners ? frameShapeSnapshot(owners) :
+  const before = owners ? frameCaptureShapeDelta(owners) :
     arguments[2]?.createGroup && window.frameEngine?.groupSnapshot?.() || snapshot();
   frameUITransaction++;
   try {
@@ -17221,15 +17337,14 @@ async function frameUndoUI(back) {
     if(!arguments[2])frameTrimUIUndo();
     return;
   }
-  if (state.shapeEdit) {
-    const owners=frameHistoryOwners(state.shapeEdit);
-    const reverse=frameShapeSnapshot(owners);
-    const admitted=arguments[2]?arguments[2](reverse):reverse;
-    frameRestoreShapes(state.shapeEdit,owners);
+  if (state.historyBatch) {
+    const writes = arguments[1]?.get(target)?.historyBatch ?? window.frameEngine.prepareHistoryBatchWrite(state.historyBatch, back);
+    const admitted = arguments[2] ? arguments[2](target) : target;
+    framePublishHistoryBatch(writes);
     from.pop();
     to.push(admitted);
-    b.push(a.pop()||0);
-    if(!arguments[2])frameTrimUIUndo();
+    b.push(a.pop() || 0);
+    if (!arguments[2]) frameTrimUIUndo();
     return;
   }
   const writes = arguments[1]?.get(target) ?? window.frameEngine?.prepareHistoryWrite?.(state, back);
@@ -17268,7 +17383,12 @@ async function frameUndoUI(back) {
   to.push(reverse);
   if (state.parentEdits || state.groupEdits) frameHierarchySnapshots.add(reverse);
   if (frameStableRows.has(target)) frameStableRows.add(reverse);
-  b.push(a.pop() || 0);
+  const seqVal = a.pop() || 0;
+  b.push(seqVal);
+  if (seqVal && reverse.byteLength !== target.byteLength) {
+    const nb = reverse.byteLength + frameHistoryBudget.uiSlot;
+    globalThis.frameWasm?.journal?.updateBytes?.(back, seqVal, nb, nb);
+  }
   let next = target;
   if (state.timeline) {
     const total = state.timeline.restoreTotal ? state.timeline.total : timelineTotal,
@@ -18485,7 +18605,7 @@ function bindChoiceScrub(element,items,get,set,refresh=()=>{},complete=()=>{},op
     } catch {}
     if (saved.slot) numericClickBlocked = true;
     if (cancel) {
-      if(options?.shapes)frameRestoreShapes(FrameHash.openSnapshot(saved.before).shapeEdit,options.shapes);
+      if(options?.shapes)frameRestoreShapeCapture(saved.before,options.shapes);
       else restore(saved.before);
       refresh();
     } else {
@@ -18499,7 +18619,7 @@ function bindChoiceScrub(element,items,get,set,refresh=()=>{},complete=()=>{},op
     element.focus();
     drag = {
       id: e.pointerId, x: e.clientX, y: e.clientY, index: items.indexOf(get()), slot: 0,
-      before: options?.shapes ? frameShapeSnapshot(options.shapes) : snapshot()
+      before: options?.shapes ? frameCaptureShapeDelta(options.shapes) : snapshot()
     };
     element.setPointerCapture(e.pointerId);
     FrameViewWindows.onDocument('keydown', onKey, true);
@@ -20292,7 +20412,18 @@ function renameMaterial(material,value){
   const name=FrameFields.validate('name',value.trim());
   if(!name||material.uid===frameDefaultMaterials[0].uid)throw Error('Choose an editable material and a nonempty name');
   if(name!==material.name){
-    commit(()=>material.name=name,false);
+    if(globalThis.frameWasm?.packHistoryBatch && /^[a-f0-9]{32}$/.test(material.uid) && !frameBatchDepth){
+      const blob=globalThis.frameWasm.packHistoryBatch(4,{
+        opKind:1,targetGuid:material.uid,beforeName:material.name,afterName:name
+      });
+      if(blob){
+        frameUITransaction++;
+        try{
+          material.name=name;
+          checkpoint(FrameHash.snapshot({historyBatch:blob}));
+        }finally{frameUITransaction--;}
+      }
+    }else commit(()=>material.name=name,false);
     renderMaterials();renderTree();syncMaterial();
   }
   return material.name;
@@ -39107,6 +39238,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       compileMs=+(performance.now()-t0).toFixed(2);loadError=null;
       FrameHash.attachWasm(createHashBridge({ex,mem,alloc:allocCopy,takeBytes},stats));
       globalThis.FrameSpline?.attachWasm?.(api);
+      if(typeof frameHistoryBudget==='object'&&frameHistoryBudget)journal.configure(frameHistoryBudget);
       const hwCat=spHelpers.hardwareCatalogue(ex,mem);
       if(typeof boltLabels==='object'&&boltLabels)Object.assign(boltLabels,hwCat.boltLabels);
       if(typeof carPaintPresets==='object'&&carPaintPresets)Object.assign(carPaintPresets,hwCat.carPaintPresets);
@@ -39470,37 +39602,195 @@ const {FrameWasmCore,measureClearance}=(()=>{
   // next call and refresh the view after any WASM memory growth.
   const historyLanes=['ui','metadata','geometry'];
   const historyLabels=['','UI','Transform','Position','Copy','Geometry','Atomic Batch'];
-  function journalCall(command,value=0,back=false){
+  const MAX_U64=0xffffffffffffffffn;
+  function journalBinCall(cmd,payload=null,throwOnError=true){
     requireReady();
-    const result=ex.frame_wasm_journal_v1(command,value,+back);
-    if(result<0)throw Object.assign(Error('Stale history transaction'),{code:'HISTORY_CONFLICT'});
-    return result;
+    let ptr=0,len=payload?payload.byteLength:0;
+    if(len){
+      ptr=ex.frame_wasm_alloc(len)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+    }
+    try{
+      if(len)new Uint8Array(mem.buffer,ptr,len).set(payload);
+      const h=ex.frame_wasm_journal_v2(cmd,ptr,len)>>>0;
+      if(!h){
+        if(!throwOnError)return null;
+        throw Object.assign(Error(lastErr()||'Stale history transaction'),{code:'HISTORY_CONFLICT'});
+      }
+      return takeBytes(h);
+    }finally{if(ptr)ex.frame_wasm_free(ptr);}
+  }
+  function u64Safe(v){
+    if(typeof v==='bigint')return v<0n?0n:v;
+    if(!Number.isFinite(v)||v<0)return 0n;
+    return v>=9007199254740991?MAX_U64:BigInt(Math.trunc(v));
   }
   const journal=Object.freeze({
-    record(label){
+    configure(policy){
+      if(!ex)return 0;
+      const b=new Uint8Array(32),dv=new DataView(b.buffer);
+      dv.setBigUint64(0,policy?.bytes==null?MAX_U64:u64Safe(policy.bytes),true);
+      dv.setBigUint64(8,policy?.uiBytes==null?MAX_U64:u64Safe(policy.uiBytes),true);
+      dv.setBigUint64(16,u64Safe(policy?.uiSlot??192),true);
+      dv.setBigUint64(24,u64Safe(policy?.hysteresisDenom??0),true);
+      journalBinCall(0,b);
+      return 1;
+    },
+    setReservations(reserved=0,external=0){
+      const b=new Uint8Array(16),dv=new DataView(b.buffer);
+      dv.setBigUint64(0,u64Safe(reserved),true);
+      dv.setBigUint64(8,u64Safe(external),true);
+      journalBinCall(18,b);
+      return 1;
+    },
+    record(label,bytes=0){
       const kind=historyLabels.indexOf(label);
       if(kind<1||kind>5)throw Error('Invalid history storage');
-      return journalCall(kind);
+      const b=new Uint8Array(16),dv=new DataView(b.buffer);
+      dv.setUint32(0,kind,true);
+      dv.setUint32(4,0,true);
+      dv.setBigUint64(8,u64Safe(bytes),true);
+      const out=journalBinCall(2,b);
+      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
     },
-    begin:count=>journalCall(6,count),commit:()=>journalCall(7),pending:()=>journalCall(8),
-    cancel:()=>journalCall(9),clear:()=>{if(ex)journalCall(10);},
+    begin(count,extraReserve=0){
+      const b=new Uint8Array(16),dv=new DataView(b.buffer);
+      dv.setUint32(0,count>>>0,true);
+      dv.setUint32(4,0,true);
+      dv.setBigUint64(8,u64Safe(extraReserve),true);
+      journalBinCall(3,b);
+      return 1;
+    },
+    tryBegin(count,extraReserve=0){
+      const b=new Uint8Array(16),dv=new DataView(b.buffer);
+      dv.setUint32(0,count>>>0,true);
+      dv.setUint32(4,0,true);
+      dv.setBigUint64(8,u64Safe(extraReserve),true);
+      return journalBinCall(3,b,false)!==null;
+    },
+    commit(scratchBytes=0){
+      const b=new Uint8Array(8),dv=new DataView(b.buffer);
+      dv.setBigUint64(0,u64Safe(scratchBytes),true);
+      const out=journalBinCall(4,b);
+      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
+    },
+    tryCommit(scratchBytes=0){
+      const b=new Uint8Array(8),dv=new DataView(b.buffer);
+      dv.setBigUint64(0,u64Safe(scratchBytes),true);
+      const out=journalBinCall(4,b,false);
+      return out?Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true)):-1;
+    },
+    pending(){
+      const out=journalBinCall(5);
+      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
+    },
+    cancel(){journalBinCall(6);return 1;},
+    clear(){if(ex)journalBinCall(7);},
     plan(back,recover=0){
-      const ptr=journalCall(11,recover,back);
-      if(!ptr)return [];
-      const data=new Float64Array(mem.buffer,ptr),steps=[];
-      for(let i=0;i<data[2];i++){
-        const kind=historyLanes[data[4+2*i]];
-        steps.push({kind,sequence:data[3+2*i],group:data[1]});
+      const b=new Uint8Array(16),dv=new DataView(b.buffer);
+      dv.setUint32(0,back?1:0,true);
+      dv.setUint32(4,0,true);
+      dv.setBigUint64(8,u64Safe(recover),true);
+      const out=journalBinCall(8,b);
+      const rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
+      const serial=Number(rv.getBigUint64(0,true)),group=Number(rv.getBigUint64(8,true)),count=rv.getUint32(16,true);
+      if(!count)return [];
+      const steps=[];
+      for(let i=0;i<count;i++){
+        const at=24+i*16;
+        const sequence=Number(rv.getBigUint64(at,true));
+        const kind=historyLanes[rv.getUint32(at+8,true)];
+        steps.push({kind,sequence,group});
       }
-      steps.serial=data[0];
+      steps.serial=serial;
       return steps;
     },
-    complete:(back,serial)=>journalCall(12,serial,back),
-    retire:(back,id)=>journalCall(13,id,back),join:id=>journalCall(14,id),
-    keepRedo:()=>journalCall(15),dropRedo:()=>journalCall(16),last:()=>journalCall(17),
+    admitTransfer(back,incomingUiBytes,fixedBytes=0){
+      const b=new Uint8Array(24),dv=new DataView(b.buffer);
+      dv.setUint32(0,back?1:0,true);
+      dv.setUint32(4,0,true);
+      dv.setBigUint64(8,u64Safe(incomingUiBytes),true);
+      dv.setBigUint64(16,u64Safe(fixedBytes),true);
+      const out=journalBinCall(9,b);
+      return new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(0,true)!==0;
+    },
+    complete(back,serial){
+      const b=new Uint8Array(16),dv=new DataView(b.buffer);
+      dv.setUint32(0,back?1:0,true);
+      dv.setUint32(4,0,true);
+      dv.setBigUint64(8,u64Safe(serial),true);
+      journalBinCall(10,b);
+      return 1;
+    },
+    retire(back,id){
+      const b=new Uint8Array(16),dv=new DataView(b.buffer);
+      dv.setUint32(0,back?1:0,true);
+      dv.setUint32(4,0,true);
+      dv.setBigUint64(8,u64Safe(id),true);
+      const out=journalBinCall(11,b);
+      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
+    },
+    trim(keepUndo,keepRedo,externalBytes=0,reservedBytes=0){
+      const b=new Uint8Array(24),dv=new DataView(b.buffer);
+      dv.setUint32(0,keepUndo>>>0,true);
+      dv.setUint32(4,keepRedo>>>0,true);
+      dv.setBigUint64(8,u64Safe(externalBytes),true);
+      dv.setBigUint64(16,u64Safe(reservedBytes),true);
+      const out=journalBinCall(12,b);
+      const rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
+      const n=rv.getUint32(0,true),cuts=[];
+      for(let i=0;i<n;i++){
+        const at=8+i*16;
+        cuts.push({
+          fromUndo:rv.getUint32(at,true)!==0,
+          count:rv.getUint32(at+4,true),
+          throughSeq:Number(rv.getBigUint64(at+8,true))
+        });
+      }
+      return cuts;
+    },
+    updateBytes(back,seq,totalBytes,uiBytes){
+      const b=new Uint8Array(32),dv=new DataView(b.buffer);
+      dv.setUint32(0,back?1:0,true);
+      dv.setUint32(4,0,true);
+      dv.setBigUint64(8,u64Safe(seq),true);
+      dv.setBigUint64(16,u64Safe(totalBytes),true);
+      dv.setBigUint64(24,u64Safe(uiBytes),true);
+      return journalBinCall(13,b,false)!==null?1:0;
+    },
+    join(id){
+      const b=new Uint8Array(8),dv=new DataView(b.buffer);
+      dv.setBigUint64(0,u64Safe(id),true);
+      const out=journalBinCall(14,b);
+      return new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(0,true);
+    },
+    keepRedo(){
+      const out=journalBinCall(15);
+      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
+    },
+    keepRedoEntries(){
+      const out=journalBinCall(19);
+      return new DataView(out.buffer,out.byteOffset,out.byteLength).getUint32(0,true);
+    },
+    dropRedo(){journalBinCall(16);return 1;},
+    last(){
+      const out=journalBinCall(17);
+      return Number(new DataView(out.buffer,out.byteOffset,out.byteLength).getBigUint64(0,true));
+    },
     status(){
-      const ptr=journalCall(0),d=new Float64Array(mem.buffer,ptr,4);
-      return {undoDepth:d[0],redoDepth:d[1],lastUndo:historyLabels[d[2]],lastRedo:historyLabels[d[3]]};
+      const out=journalBinCall(1),rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
+      return {
+        undoDepth:Number(rv.getBigUint64(0,true)),
+        redoDepth:Number(rv.getBigUint64(8,true)),
+        lastUndo:historyLabels[rv.getUint32(16,true)],
+        lastRedo:historyLabels[rv.getUint32(20,true)],
+        undoBytes:Number(rv.getBigUint64(24,true)),
+        redoBytes:Number(rv.getBigUint64(32,true)),
+        pendingBytes:Number(rv.getBigUint64(40,true)),
+        uiBytes:Number(rv.getBigUint64(48,true)),
+        failed:rv.getUint32(72,true)!==0,
+        recording:rv.getUint32(76,true)!==0
+      };
     }
   });
   // Send structural observations to the same input contract as the desktop.
@@ -39647,6 +39937,9 @@ const {FrameWasmCore,measureClearance}=(()=>{
     commandStep(ticket,ok){
       return ex.frame_wasm_command_step_v1(ticket,ok?1:0);
     },
+    commandCommitFailed(ticket){
+      return ex.frame_wasm_command_commit_failed_v1(ticket);
+    },
     closeCommand(ticket,restored=false){
       const word=ex.frame_wasm_command_close_v2(ticket,restored?1:0);
       return {completed:Number(word&0xffffffffn),failedIndex:Number((word>>32n)&0xffffffffn)-1};
@@ -39757,38 +40050,269 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const n=ex.frame_wasm_history_cut_v2(undo,redo,keepUndo,keepRedo,bytes,limit);
       return n===-2147483648?null:n;
     },
-    checkBatch(tokens,atomic){
+    planBatch(tokens,atomic){
       requireReady();
-      const size=tokens.reduce((n,[kind,text])=>n+(kind===2?9:5)+text.length*3,0);
+      const size=tokens.reduce((n,[kind,text])=>n+5+text.length*3,0);
       if(!size||size>0xffffffff)throw RangeError('Invalid batch token span');
       const ptr=ex.frame_wasm_alloc(size)>>>0;
       if(!ptr)throw Error('Frame WASM OOM');
       try{
         const data=new Uint8Array(mem.buffer,ptr,size),view=new DataView(mem.buffer,ptr,size);
         let pos=0;
+        const refStarts=[];
         for(const token of tokens){
-          const [kind,text]=token,header=kind===2?9:5;
-          // Negative offsets distinguish pending tokens from unsigned
-          // bindings when a caller reuses the same reference token.
-          if(kind===2)token[2]=-pos-1;
+          const [kind,text]=token;
           data[pos]=kind;
-          const {written}=te.encodeInto(text,data.subarray(pos+header));
+          if(kind===2)refStarts.push(pos+5);
+          const {written}=te.encodeInto(text,data.subarray(pos+5));
           view.setUint32(pos+1,written,true);
-          pos+=header+written;
+          pos+=5+written;
         }
-        const error=ex.frame_wasm_batch_plan_v3(ptr,pos,atomic?1:0)>>>0;
-        if(!error){
-          // Building the symbol table may grow WASM memory.
-          const reply=new DataView(mem.buffer,ptr,pos);
-          for(const token of tokens)if(token[0]===2 && token[2]<0){
-            const at=-token[2];
-            token[2]=reply.getUint32(at,true);
-            token[3]=reply.getUint32(at+4,true);
+        const h=ex.frame_wasm_batch_plan_v4(ptr,pos,atomic?1:0)>>>0;
+        if(!h)throw Error(lastErr()||'Invalid batch token stream');
+        const out=takeBytes(h),rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
+        const status=rv.getUint32(0,true);
+        if(status!==0){
+          const errLen=rv.getUint32(4,true);
+          return {error:td.decode(out.subarray(8,8+errLen)),writeCount:0,stepCount:0,lastUse:[]};
+        }
+        const writeCount=rv.getUint32(4,true),stepCount=rv.getUint32(8,true),refCount=rv.getUint32(12,true);
+        let o=16;
+        const lastUse=new Uint32Array(stepCount);
+        for(let i=0;i<stepCount;i++){lastUse[i]=rv.getUint32(o,true);o+=4;}
+        const srcBytes=new Uint8Array(mem.buffer,ptr,pos);
+        let rIdx=0;
+        for(const token of tokens){
+          if(token[0]!==2)continue;
+          if(rIdx>=refCount)throw Error('Malformed batch plan response');
+          const tokStart=refStarts[rIdx];
+          const source=rv.getUint32(o,true),keyLen=rv.getUint32(o+4,true),segCount=rv.getUint32(o+8,true);o+=12;
+          const segs=new Array(segCount);
+          for(let s=0;s<segCount;s++){
+            const offset=rv.getUint32(o,true),length=rv.getUint32(o+4,true);
+            segs[s]={
+              offset,
+              length,
+              arrayIndex:rv.getUint32(o+8,true),
+              flags:rv.getUint32(o+12,true),
+              key:td.decode(srcBytes.subarray(tokStart+offset,tokStart+offset+length))
+            };
+            o+=16;
           }
-          return null;
+          token[2]=source;token[3]=keyLen;token[4]=segs;
+          rIdx++;
         }
-        const bytes=new Uint8Array(mem.buffer,error);
-        return td.decode(bytes.subarray(0,bytes.indexOf(0)));
+        return {error:null,writeCount,stepCount,lastUse};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    checkBatch(tokens,atomic){
+      return this.planBatch(tokens,atomic).error;
+    },
+    packHistoryBatch(kind,payload){
+      requireReady();
+      const encStr=s=>te.encode(String(s??''));
+      const buildRecord=(k,r)=>{
+        const chunks=[];let total=0;
+        const pushBytes=u=>{chunks.push(u);total+=u.byteLength;};
+        const pushU8=v=>{pushBytes(new Uint8Array([v&255]));};
+        const pushU16=v=>{const b=new Uint8Array(2);new DataView(b.buffer).setUint16(0,v>>>0,true);pushBytes(b);};
+        const pushU32=v=>{const b=new Uint8Array(4);new DataView(b.buffer).setUint32(0,v>>>0,true);pushBytes(b);};
+        const pushI32=v=>{const b=new Uint8Array(4);new DataView(b.buffer).setInt32(0,v|0,true);pushBytes(b);};
+        const pushF64=v=>{const b=new Uint8Array(8);new DataView(b.buffer).setFloat64(0,+v,true);pushBytes(b);};
+        const pushGuid=hex=>{const b=new Uint8Array(16);if(hex&&hex!=='0'.repeat(32))writeGuid16(b,0,hex);pushBytes(b);};
+        const pushStr=s=>{const u=encStr(s);pushU32(u.byteLength);if(u.byteLength)pushBytes(u);};
+        const pushBuf=u=>{const a=u instanceof Uint8Array?u:new Uint8Array(u||0);pushU32(a.byteLength);if(a.byteLength)pushBytes(a);};
+        let flags=0;
+        if(k===1){
+          flags=(r.modeFlags??3)&0xff;
+          const bo=r.beforeOrdered||[],ao=r.afterOrdered||[],ks=r.keys||[];
+          pushU32(bo.length);pushU32(ao.length);pushU32(ks.length);
+          pushGuid(r.beforePrimary);pushGuid(r.afterPrimary);
+          for(const g of bo)pushGuid(g);
+          for(const g of ao)pushGuid(g);
+          for(const row of ks){pushGuid(row.owner);pushI32(row.before);pushI32(row.after);}
+        }else if(k===2){
+          flags=(r.flags??0)&0xff;
+          const ks=r.keys||[];
+          pushU32(ks.length);pushGuid(r.foldOwner);
+          for(const row of ks){pushGuid(row.owner);pushI32(row.before);pushI32(row.after);}
+        }else if(k===3){
+          const pf=r.flags>>>0;
+          pushGuid(r.owner);pushU32(pf);pushU8(r.beforeType??0);pushU8(r.afterType??0);pushU16(0);
+          if(pf&1){pushStr(r.beforeName);pushStr(r.afterName);}
+          if(pf&2){pushBuf(r.beforeParamsFv);pushBuf(r.afterParamsFv);}
+          if(pf&4){pushBuf(r.beforeSplineBlob);pushBuf(r.afterSplineBlob);}
+          if(pf&8){
+            pushStr(r.fieldName);
+            if(pf&16){pushStr(r.beforeFieldKind);pushStr(r.beforeFieldStr);pushF64(r.beforeFieldNum??0);pushU8(r.beforeFieldBool?1:0);}
+            if(pf&32){pushStr(r.afterFieldKind);pushStr(r.afterFieldStr);pushF64(r.afterFieldNum??0);pushU8(r.afterFieldBool?1:0);}
+          }
+        }else if(k===4){
+          flags=(r.opKind??1)&0xff;
+          pushGuid(r.targetGuid);
+          if(flags===1){pushStr(r.beforeName);pushStr(r.afterName);}
+          else if(flags===2){pushGuid(r.beforeMatUid);pushGuid(r.afterMatUid);pushU32(r.beforeMatIdx??0xffffffff);pushU32(r.afterMatIdx??0xffffffff);}
+          else if(flags===3){const gs=r.cardTextureUids||[];pushU8((r.hideBefore?1:0)|(r.hideAfter?2:0));pushU32(gs.length);for(const g of gs)pushGuid(g);}
+          else if(flags===4){
+            const bc=r.beforeCells||[],ac=r.afterCells||[],bk=r.beforeCellKeys||[],ak=r.afterCellKeys||[];
+            pushStr(r.beforeName);pushU8((r.hadSurfaceBefore?1:0)|(r.hasSurfaceAfter?2:0));
+            pushU32(bc.length);pushU32(ac.length);pushU32(bk.length);pushU32(ak.length);
+            for(const c of bc)pushU32(c);for(const c of ac)pushU32(c);
+            for(const s of bk)pushStr(s);for(const s of ak)pushStr(s);
+          }else throw RangeError('Invalid MaterialDelta opKind');
+        }else throw RangeError('Invalid history record kind');
+        const body=new Uint8Array(total);
+        let at=0;for(const c of chunks){body.set(c,at);at+=c.byteLength;}
+        return {flags,body};
+      };
+      let inBytes;
+      if(kind===0&&Array.isArray(payload)){
+        let mask=0,total=16;
+        const built=payload.map(r=>{
+          const b=buildRecord(r.kind,r);
+          mask|=(1<<(7+r.kind));
+          total+=8+((b.body.byteLength+7)&~7);
+          return {kind:r.kind,flags:b.flags,body:b.body};
+        });
+        inBytes=new Uint8Array(total);
+        const dv=new DataView(inBytes.buffer);
+        dv.setUint32(0,0x01424846,true);
+        dv.setUint32(4,(1|mask)>>>0,true);
+        dv.setUint32(8,built.length,true);
+        dv.setUint32(12,0,true);
+        let o=16;
+        for(const b of built){
+          dv.setUint16(o,b.kind,true);dv.setUint16(o+2,b.flags,true);dv.setUint32(o+4,b.body.byteLength,true);o+=8;
+          inBytes.set(b.body,o);o+=((b.body.byteLength+7)&~7);
+        }
+      }else if(kind===0&&payload instanceof Uint8Array){
+        inBytes=payload;
+      }else{
+        const b=buildRecord(kind,payload);
+        inBytes=new Uint8Array(4+b.body.byteLength);
+        const dv=new DataView(inBytes.buffer);
+        dv.setUint16(0,b.flags,true);dv.setUint16(2,0,true);
+        inBytes.set(b.body,4);
+      }
+      if(!inBytes.byteLength)throw Object.assign(Error('Invalid history pack buffer'),{code:'INVALID_ARGUMENT'});
+      const ptr=ex.frame_wasm_alloc(inBytes.byteLength)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        new Uint8Array(mem.buffer,ptr,inBytes.byteLength).set(inBytes);
+        const h=ex.frame_wasm_history_pack_v1(kind>>>0,ptr,inBytes.byteLength)>>>0;
+        if(!h)throw Object.assign(Error(lastErr()||'Invalid history record'),{code:'INVALID_ARGUMENT'});
+        const out=takeBytes(h);
+        return out.byteLength?out:null;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    replayHistoryBatch(blob,readLive,inverse){
+      requireReady();
+      if(!(blob instanceof Uint8Array)||blob.byteLength<16)
+        throw Object.assign(Error('Invalid history batch blob'),{code:'HISTORY_CONFLICT'});
+      const bdv=new DataView(blob.buffer,blob.byteOffset,blob.byteLength);
+      const recCount=bdv.getUint32(8,true);
+      const obsList=[],seen=new Set();
+      let scan=16;
+      for(let i=0;i<recCount&&scan+8<=blob.byteLength;i++){
+        const rk=bdv.getUint16(scan,true),rlen=bdv.getUint32(scan+4,true);scan+=8;
+        if(rlen>blob.byteLength-scan)break;
+        if((rk===3||rk===4)&&rlen>=16&&scan+16<=blob.byteLength){
+          const okind=rk===3?1:2,ghex=hex16At(blob,scan),key=okind+':'+ghex;
+          if(!seen.has(key)){
+            seen.add(key);
+            const st=readLive?readLive(okind,ghex):null;
+            const nbytes=st?.name?te.encode(String(st.name)):new Uint8Array(0);
+            obsList.push({okind,exists:st?.exists?1:0,type:(st?.type??0)&255,gbytes:blob.subarray(scan,scan+16),nbytes});
+          }
+        }
+        scan+=Math.ceil(rlen/8)*8;
+      }
+      const headPad=(8+blob.byteLength+7)&~7;
+      let total=headPad;
+      for(const ob of obsList)total+=((24+ob.nbytes.byteLength+3)&~3);
+      const ptr=ex.frame_wasm_alloc(total)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const u8=new Uint8Array(mem.buffer,ptr,total),dv=new DataView(mem.buffer,ptr,total);
+        u8.fill(0);
+        dv.setUint32(0,blob.byteLength,true);
+        dv.setUint32(4,obsList.length,true);
+        u8.set(blob,8);
+        let o=headPad;
+        for(const ob of obsList){
+          u8[o]=ob.okind;u8[o+1]=ob.exists;u8[o+2]=ob.type;u8[o+3]=0;
+          dv.setUint32(o+4,ob.nbytes.byteLength,true);
+          u8.set(ob.gbytes,o+8);
+          if(ob.nbytes.byteLength)u8.set(ob.nbytes,o+24);
+          o+=((24+ob.nbytes.byteLength+3)&~3);
+        }
+        const h=ex.frame_wasm_history_replay_v1(ptr,total,inverse?1:0)>>>0;
+        if(!h)throw Object.assign(Error(lastErr()||'History no longer matches this document'),{code:'HISTORY_CONFLICT'});
+        const out=takeBytes(h),rv=new DataView(out.buffer,out.byteOffset,out.byteLength);
+        const count=rv.getUint32(0,true),actions=[];
+        let ro=8;
+        for(let i=0;i<count;i++){
+          const rk=rv.getUint16(ro,true),rlen=rv.getUint32(ro+4,true);ro+=8;
+          const bo=ro;
+          if(rk===1){
+            const apply=out[bo]!==0,customMode=out[bo+1];
+            const oc=rv.getUint32(bo+4,true),kc=rv.getUint32(bo+8,true);
+            let p=bo+12;
+            const primary=hex16At(out,p);p+=16;
+            const ordered=new Array(oc);for(let j=0;j<oc;j++){ordered[j]=hex16At(out,p);p+=16;}
+            const keys=new Array(kc);for(let j=0;j<kc;j++){keys[j]={owner:hex16At(out,p),order:rv.getInt32(p+16,true)};p+=20;}
+            actions.push({kind:1,apply,wasCustom:customMode===0?null:customMode===2,primary,ordered,keys});
+          }else if(rk===2){
+            const tf=out[bo],kc=rv.getUint32(bo+4,true);
+            let p=bo+8;
+            const foldOwner=hex16At(out,p);p+=16;
+            const keys=new Array(kc);for(let j=0;j<kc;j++){keys[j]={owner:hex16At(out,p),order:rv.getInt32(p+16,true)};p+=20;}
+            actions.push({kind:2,hasCustom:!!(tf&1),custom:!!(tf&2),hasFold:!!(tf&4),folded:!!(tf&8),foldOwner,keys});
+          }else if(rk===3){
+            let p=bo;
+            const owner=hex16At(out,p);p+=16;
+            const flags=rv.getUint32(p,true);p+=4;
+            const targetType=out[p],hasField=out[p+1]!==0;p+=4;
+            const nLen=rv.getUint32(p,true),pLen=rv.getUint32(p+4,true),sLen=rv.getUint32(p+8,true);p+=12;
+            const name=nLen?td.decode(out.subarray(p,p+nLen)):'';p+=nLen;
+            const paramsFv=pLen?out.slice(p,p+pLen):null;p+=pLen;
+            const splineBlob=sLen?out.slice(p,p+sLen):null;p+=sLen;
+            let fieldName='',fieldKind='',fieldStr='',fieldNum=0,fieldBool=false;
+            if(flags&8){
+              const fnl=rv.getUint32(p,true);p+=4;fieldName=td.decode(out.subarray(p,p+fnl));p+=fnl;
+              if(hasField){
+                const fkl=rv.getUint32(p,true),fsl=rv.getUint32(p+4,true);p+=8;
+                fieldNum=rv.getFloat64(p,true);p+=8;fieldBool=out[p]!==0;p+=1;
+                fieldKind=td.decode(out.subarray(p,p+fkl));p+=fkl;
+                fieldStr=td.decode(out.subarray(p,p+fsl));p+=fsl;
+              }
+            }
+            actions.push({kind:3,owner,flags,targetType,name,paramsFv,splineBlob,hasField,fieldName,fieldKind,fieldStr,fieldNum,fieldBool});
+          }else if(rk===4){
+            let p=bo;
+            const opKind=out[p],bFlag=out[p+1]!==0;p+=4;
+            const targetGuid=hex16At(out,p);p+=16;
+            if(opKind===1){
+              const nl=rv.getUint32(p,true);p+=4;
+              actions.push({kind:4,opKind:1,targetGuid,name:td.decode(out.subarray(p,p+nl))});
+            }else if(opKind===2){
+              const matUid=hex16At(out,p);p+=16;const matIdx=rv.getUint32(p,true);
+              actions.push({kind:4,opKind:2,targetGuid,matUid,matIdx});
+            }else if(opKind===3){
+              const gc=rv.getUint32(p,true);p+=4;const cardTextureUids=new Array(gc);
+              for(let j=0;j<gc;j++){cardTextureUids[j]=hex16At(out,p);p+=16;}
+              actions.push({kind:4,opKind:3,targetGuid,hidden:bFlag,cardTextureUids});
+            }else if(opKind===4){
+              const nl=rv.getUint32(p,true),cc=rv.getUint32(p+4,true),kc=rv.getUint32(p+8,true);p+=12;
+              const name=td.decode(out.subarray(p,p+nl));p+=nl;
+              const cells=new Array(cc);for(let j=0;j<cc;j++){cells[j]=rv.getUint32(p,true);p+=4;}
+              const cellKeys=new Array(kc);for(let j=0;j<kc;j++){const l=rv.getUint32(p,true);p+=4;cellKeys[j]=td.decode(out.subarray(p,p+l));p+=l;}
+              actions.push({kind:4,opKind:4,targetGuid,hasSurface:bFlag,name,cells,cellKeys});
+            }
+          }
+          ro+=((rlen+7)&~7);
+        }
+        return actions;
       }finally{ex.frame_wasm_free(ptr);}
     },
     // Commit a synchronous UI gesture after its pointer or text session.
@@ -39808,7 +40332,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       requireReady();
       if(cachedCreationCatalog)return cachedCreationCatalog;
       const h=ex.frame_wasm_creation_catalog_v1()>>>0;
-      if(!h)throw Error(lastError()||'Invalid creation catalog');
+      if(!h)throw Error(lastErr()||'Invalid creation catalog');
       try{
         const raw=new Uint8Array(mem.buffer,ex.frame_wasm_bytes_ptr(h)>>>0,ex.frame_wasm_bytes_len(h)>>>0);
         const dv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
@@ -39875,7 +40399,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
         if(baseBytes){u8.set(baseBytes,o);o+=baseBytes.length;}
         if(patchBytes){u8.set(patchBytes,o);o+=patchBytes.length;}
         h=ex.frame_wasm_validate_params_v1(ptr,totalBytes)>>>0;
-        if(!h)throw Error(lastError()||'Invalid parameter validation request');
+        if(!h)throw Error(lastErr()||'Invalid parameter validation request');
         const raw=new Uint8Array(mem.buffer,ex.frame_wasm_bytes_ptr(h)>>>0,ex.frame_wasm_bytes_len(h)>>>0);
         const rv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
         let ro=0;
@@ -41054,7 +41578,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
           for (let i = 0; i < soloSlots.length; i++, off += 4) view.setUint32(off, soloSlots[i], true);
         }
         h = ex.frame_wasm_plan_delete_v1(ptr, totalBytes) >>> 0;
-        if (!h) throw Error(lastError() || 'Invalid delete plan');
+        if (!h) throw Error(lastErr() || 'Invalid delete plan');
         const outPtr = ex.frame_wasm_bytes_ptr(h) >>> 0, outLen = ex.frame_wasm_bytes_len(h) >>> 0;
         if (outLen < 28) throw Error('Invalid delete plan output');
         const outView = new DataView(mem.buffer, outPtr, outLen);
@@ -60637,9 +61161,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return !window.frameAtomicPending?.()&&
         !replayingHistoryGroup?.has(item.sequence);
     }
-    function retireHistoryThrough(sequence,back){
+    function retireHistoryThrough(sequence,back,alreadyRetired=false){
       if(!sequence)return false;
-      const through=FrameWasmCore.journal.retire(back,sequence);
+      const through=alreadyRetired?sequence:FrameWasmCore.journal.retire(back,sequence);
       const expired=seq=>back?seq<=through:seq>=through;
       const seq=back?frameUIUndoSequence:frameUIRedoSequence;
       let n=0;
@@ -60656,7 +61180,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       trim(back?metaUndo:metaRedo);
       if(back){
         trim(undoRAM);
-        if(undoGPU&&undoGPU.sequence!==sequence&&expired(undoGPU.sequence))discardRecord(undoGPU);
+        if(undoGPU&&(alreadyRetired||undoGPU.sequence!==sequence)&&expired(undoGPU.sequence))discardRecord(undoGPU);
       }
       return true;
     }
@@ -60730,6 +61254,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
         undoBytes += bytes - (action.metadataBytes || 0);
         action.metadataBytes = bytes;
+        if (action.sequence) FrameWasmCore.journal.updateBytes(metaUndo.includes(action) || undoRAM.includes(action), action.sequence, bytes, 0);
         action.metadataReferences = refs;
         action.historyGPU = renderer;
         action.historyEpoch = renderer?.historyEpoch || 0;
@@ -61194,8 +61719,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
               (row.geometry?record.metadataBytes||0:0)+(record.ram?record.bytes:0);
           }
         }
-        const capacity=Math.min(frameHistoryBudget.uiBytes,Math.max(0,RAM_UNDO_LIMIT-fixed));
-        if(FrameWasmCore.historyCut(1,0,1,0,uiBytes,capacity)===null)
+        if(!journal.admitTransfer(back,uiBytes,fixed))
           throw Object.assign(Error('The complete history inverse exceeds the RAM budget.'),{code:'HISTORY_BUDGET'});
         if(group){
           const target=(back?undoStack:redoStack).at(-1);
@@ -61264,7 +61788,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
 
     function historyStatus(){
-      return {...FrameWasmCore.journal.status(),historyBytes:undoBytes+undoReservedBytes+frameUIUndoBytes()};
+      const {undoDepth,redoDepth,lastUndo,lastRedo}=FrameWasmCore.journal.status();
+      return {undoDepth,redoDepth,lastUndo,lastRedo,historyBytes:undoBytes+undoReservedBytes+frameUIUndoBytes()};
     }
 
     function reportUndo() {
@@ -61459,6 +61984,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
 
     function releaseEditHistory(){
+      FrameWasmCore.journal.configure(frameHistoryBudget);
       FrameWasmCore.journal.clear();
       if(typeof liveBatchOverridden!=='undefined')liveBatchOverridden.clear();
       undoStack=[];
@@ -68088,7 +68614,7 @@ state.pending = false; }
     function commitInstanceSource(n,patch){
       if(n.type!=='instance'||!n.nativeHash||n.fileMount||n.fileSource||n.params.file||patch?.file||
          typeof patch?.object!=='string'||Object.keys(patch).some(key=>key!=='object'&&key!=='file')||
-         frameBatchDepth||elementMode!=='object'||frameAtomicHistory)return false;
+         frameBatchDepth||elementMode!=='object')return false;
       const old=n.params.object,next=patch.object;
       if(typeof old!=='string'||n.params.file!==''||
          old&&(!/^[a-f0-9]{32}$/.test(old)||old===n.nativeHash||!frameNodeByHash(old))||
@@ -68134,8 +68660,54 @@ state.pending = false; }
       }
       return writes;
     }
-    function prepareHistoryWrite(state,back,links,projection,propState){
+    function prepareHistoryBatchWrite(blob,back,links,projection,propState,matState){
+      const readLive=(obsKind,guidHex)=>{
+        if(obsKind===1){
+          if(links?.has(guidHex)&&links.get(guidHex)===undefined)return {exists:false,type:0,name:''};
+          const ps=propState?.get(guidHex);
+          const slot=projection?projection.slotOf(guidHex):0xffffffff;
+          const nodeObj=projection?(slot===0xffffffff?null:projection.at(slot)):frameNodeByHash(guidHex);
+          if(!nodeObj&&!ps)return {exists:false,type:0,name:''};
+          const typeStr=nodeObj?.type||'';
+          const name=ps?.name!==undefined?ps.name:(nodeObj?.name??'');
+          return {exists:true,type:frameShapeTypeId(typeStr),name};
+        }
+        if(matState?.has(guidHex)){
+          const ms=matState.get(guidHex);
+          return ms?{exists:true,type:0,name:ms.name}:{exists:false,type:0,name:''};
+        }
+        const m=materials.find(x=>x.uid===guidHex);
+        if(m)return {exists:true,type:0,name:m.name};
+        if(links?.has(guidHex)&&links.get(guidHex)===undefined)return {exists:false,type:0,name:''};
+        const slot=projection?projection.slotOf(guidHex):0xffffffff;
+        const owner=projection?(slot===0xffffffff?null:projection.at(slot)):frameNodeByHash(guidHex);
+        return owner?{exists:true,type:0,name:owner.name??''}:{exists:false,type:0,name:''};
+      };
+      const writes=FrameWasmCore.replayHistoryBatch(blob,readLive,back);
+      for(const w of writes){
+        if(w.kind===3&&(w.flags&1)&&propState){
+          const slot=projection?projection.slotOf(w.owner):0xffffffff;
+          const prev=propState.get(w.owner)??(slot===0xffffffff?null:projection.at(slot))??frameNodeByHash(w.owner);
+          if(prev)propState.set(w.owner,{visible:!!prev.visible,enabled:!!prev.enabled,name:w.name});
+        }else if(w.kind===4&&w.opKind===1&&matState){
+          matState.set(w.targetGuid,{name:w.name});
+        }
+      }
+      return writes;
+    }
+    function syncNamedSurfaceMasks(n,surfaceName){
+      const mesh=meshOf(n),layout=mesh?splineMaterialLayout(n,mesh):null;
+      if(!mesh||!layout)return;
+      for(const tag of n.tags){
+        if(tag.kind==='material'&&(tag.surface===surfaceName||tag.surfaces?.includes(surfaceName))){
+          const res=resolvePatchTagCells(n,layout,tag);
+          tag.mask=buildSplineCellMask(mesh,layout,res.cellIndices);
+        }
+      }
+    }
+    function prepareHistoryWrite(state,back,links,projection,propState,matState){
       if(state.propertyBatch)return {properties:preparePropertyWrite(state.propertyBatch,back,links,projection,propState)};
+      if(state.historyBatch)return {historyBatch:prepareHistoryBatchWrite(state.historyBatch,back,links,projection,propState,matState)};
       if(state.selectionRecord)projection??=historyRows(nodes);
       const groups=state.groupEdits&&frameProjectOwners(state.groupEdits,back,links,state.nodes,projection);
       let groupRows,placement;
@@ -68229,7 +68801,7 @@ state.pending = false; }
       const last=steps.findLastIndex(step=>position(step)||txBatch(step)||copy(step)||
         step.kind==='ui'&&frameHierarchySnapshots.has(stack[step.index]));
       if(last<0)return null;
-      const plan=new Map(),links=new Map(),propState=new Map(),frameState=new Map(),id12=FM.pack(FM.I());
+      const plan=new Map(),links=new Map(),propState=new Map(),matState=new Map(),frameState=new Map(),id12=FM.pack(FM.I());
       let current,projection;
       function projectLinks(changes){
         for(const [hash,parent] of changes){
@@ -68299,8 +68871,8 @@ state.pending = false; }
         if(step.kind!=='ui')continue;
         projection??=historyRows(nodes);
         const state=FrameHash.openSnapshot(stack[i]);
-        if(state.parentEdits||state.groupEdits||state.rowOrder||state.instanceEdit||state.propertyBatch){
-          const writes=prepareHistoryWrite(state,back,links,projection,propState);
+        if(state.parentEdits||state.groupEdits||state.rowOrder||state.instanceEdit||state.propertyBatch||state.historyBatch){
+          const writes=prepareHistoryWrite(state,back,links,projection,propState,matState);
           plan.set(stack[i],writes);
           if(writes.parents)for(const [hash,row] of writes.parents){
             links.set(hash,row.parent);
@@ -68314,15 +68886,13 @@ state.pending = false; }
             }
           }
         }
-        if(n<last&&state.shapeEdit){
-          for(const r of state.shapeEdit){
-            const slot=projection.slotOf(r.hash);
-            const prev=propState.get(r.hash)??(slot===0xffffffff?null:projection.at(slot))??frameNodeByHash(r.hash);
-            if(prev)propState.set(r.hash,{visible:!!prev.visible,enabled:!!prev.enabled,name:r.name});
-          }
-        }
         if(n<last&&state.nodes){
           propState.clear();
+          matState.clear();
+          if(state.materials){
+            for(const m of materials)matState.set(m.uid,null);
+            for(const m of state.materials)if(m?.uid)matState.set(m.uid,{name:m.name??''});
+          }
           frameState.clear();
           projection=historyRows(state.nodes);
           if(!frameStableRows.has(stack[i])&&!state.groupEdits){
@@ -77627,25 +78197,32 @@ return splinePipelinePromise;
           const admission=FrameWasmCore.commandAdmission(tool.operation,tool.inputSchema,command.args||{},!!binding);
           plans.push({binding,admission});
         }
-        const error=FrameWasmCore.checkBatch(tokens,a.atomic);
-        if(error)fail('INVALID_ARGUMENT',error);
+        const planInfo=FrameWasmCore.planBatch(tokens,a.atomic);
+        if(planInfo.error)fail('INVALID_ARGUMENT',planInfo.error);
+        plans.writeCount=planInfo.writeCount;
+        plans.lastUse=planInfo.lastUse;
         return plans;
       }
       function batchReference(value,plan,results){
         if(plan===undefined)return value;
         if(plan[0]===2){
-          const [,ref,binding]=plan, entry=results[binding];
-          let pos=plan[3];
-          if(!entry?.ok)fail('INVALID_ARGUMENT','Unknown batch result: '+ref.slice(0,pos));
+          const [,ref,binding,keyLen,segs]=plan, entry=results instanceof Map?results.get(binding):results[binding];
+          if(!entry?.ok)fail('INVALID_ARGUMENT','Unknown batch result: '+ref.slice(0,keyLen));
           let result=entry.result;
-          while(pos<ref.length){
-            const end=ref.indexOf('.',pos+1), field=ref.slice(pos+1,end<0?ref.length:end);
-            if(!result || typeof result!=='object' || !Object.hasOwn(result,field) ||
-               (Array.isArray(result) && field==='length'))
+          for(let i=0;i<(segs?.length||0);i++){
+            const seg=segs[i];
+            if(!result || typeof result!=='object')
               fail('INVALID_ARGUMENT','Unknown batch result path: '+ref);
-            result=result[field];
-            if(end<0)break;
-            pos=end;
+            if(Array.isArray(result)){
+              if((seg.flags&1)===0||(seg.flags&2)!==0||seg.arrayIndex>=result.length)
+                fail('INVALID_ARGUMENT','Unknown batch result path: '+ref);
+              result=result[seg.arrayIndex];
+            }else{
+              const field=seg.key;
+              if(!Object.hasOwn(result,field))
+                fail('INVALID_ARGUMENT','Unknown batch result path: '+ref);
+              result=result[field];
+            }
           }
           return result;
         }
@@ -77662,9 +78239,13 @@ return splinePipelinePromise;
         const originalObjects = atomic && elementMode === 'object' ?
           [...selected].map(id => node(id)?.nativeHash || id) : null;
         const originalPrimary = originalObjects?.indexOf(node(focusId)?.nativeHash || focusId);
-        let savedUIRedo = null, savedMetaRedo = null;
+        let savedUIRedo = null, savedMetaRedo = null, commitFailed = false;
         if (atomic) {
-          journal.begin(plans.length);
+          if (!journal.tryBegin(plans.length)) {
+            context.finishBatch(false);
+            return { ok: false, atomic: true, rolledBack: false, completed: 0, code: 'COMMAND_FAILED',
+              message: 'Cannot reserve atomic history', results: [] };
+          }
           savedUIRedo = globalThis.frameSwapUIRedo(null);
           const pins = savedUIRedo.stack.filter(s => !frameHistoryPins.has(s));
           for (const snapshot of pins) frameHistoryPins.add(snapshot);
@@ -77680,11 +78261,13 @@ return splinePipelinePromise;
             metaRedo = [];
           }
         }
-        const results = [];
+        const results = [], refResults = new Map();
         const receipt = (rolledBack=false) => {
           const {completed,failedIndex}=context.finishBatch(rolledBack);
           const ok=failedIndex<0;
-          return {ok, completed, results, ...atomic && {atomic, rolledBack, ...!ok && {failedIndex}}};
+          const message=atomic?(!ok&&!rolledBack?'Atomic rollback incomplete'
+            :commitFailed?'Cannot reserve atomic history for commit':undefined):undefined;
+          return {ok, completed, results, ...atomic && {atomic, rolledBack, ...!ok && {failedIndex}, ...message?{message}:{}}};
         };
         let decision, splineRun;
         for (let index = 0; index < a.commands.length; index++) {
@@ -77694,13 +78277,15 @@ return splinePipelinePromise;
             const {binding,admission}=plans[index];
             if(splineRun===undefined&&command.name==='spline.replace'&&index+1<a.commands.length)
               splineRun=planSplineRun(a,plans,index);
-            const value = await call(command.name, batchReference(command.args || {}, binding, results),
+            const value = await call(command.name, batchReference(command.args || {}, binding, refResults),
               context.bridgeGuard,context.sessionGuard,true,null,binding?0:admission,splineRun);
             if (atomic) {
               context.sessionGuard?.();
-              if (frameAtomicHistory.over) fail('HISTORY_BUDGET', 'Atomic history budget exceeded');
+              if (frameAtomicHistory.over || journal.status().failed) fail('HISTORY_BUDGET', 'Atomic history budget exceeded');
             }
-            results.push({ index, name: command.name, ok: true, result: value });
+            const entry = { index, name: command.name, ok: true, result: value };
+            results.push(entry);
+            if (plans.lastUse && plans.lastUse[index] > index) refResults.set(index, entry);
           } catch (error) {
             results.push({
                 index,
@@ -77712,11 +78297,14 @@ return splinePipelinePromise;
                 }
               });
           }
+          if (plans.lastUse) {
+            for (const src of refResults.keys()) if (plans.lastUse[src] <= index) refResults.delete(src);
+          }
           decision=FrameWasmCore.commandStep(context.ticket,results[index].ok);
           if(decision!==1)break; // Next
         }
         if (atomic) {
-          const failed=decision!==3; // Commit
+          let failed=decision!==3; // Commit
           const { pins } = frameAtomicHistory;
           const finish = (trim = false) => {
             frameAtomicHistory = null;
@@ -77725,7 +78313,13 @@ return splinePipelinePromise;
             frameRefreshProperties();
             reportUndo();
           };
-          const pending=failed?journal.pending():journal.commit();
+          let pending=failed?journal.pending():journal.tryCommit();
+          if(!failed&&pending<0){
+            commitFailed=true;
+            failed=true;
+            decision=FrameWasmCore.commandCommitFailed(context.ticket);
+            pending=journal.pending();
+          }
           if (failed || !pending) {
             let rolledBack = true;
             try {
@@ -79504,10 +80098,28 @@ return splinePipelinePromise;
           if (action === 'delete') {
             if (!n.namedSurfaces || !Object.hasOwn(n.namedSurfaces, a.name))
               fail('NOT_FOUND', 'Named surface not found: ' + a.name);
-            commit(() => {
-              delete n.namedSurfaces[a.name];
-              if (!Object.keys(n.namedSurfaces).length) delete n.namedSurfaces;
-            });
+            const prev = n.namedSurfaces[a.name];
+            if (globalThis.frameWasm?.packHistoryBatch && n.nativeHash && !frameBatchDepth) {
+              const blob = FrameWasmCore.packHistoryBatch(4, {
+                opKind: 4, targetGuid: n.nativeHash, beforeName: a.name,
+                hadSurfaceBefore: true, hasSurfaceAfter: false,
+                beforeCells: prev?.cells || [], beforeCellKeys: prev?.cellKeys || []
+              });
+              frameUITransaction++;
+              try {
+                delete n.namedSurfaces[a.name];
+                if (!Object.keys(n.namedSurfaces).length) delete n.namedSurfaces;
+                syncNamedSurfaceMasks(n, a.name);
+                if (blob) checkpoint(FrameHash.snapshot({ historyBatch: blob }));
+              } finally { frameUITransaction--; }
+              frameSyncMaterials(); renderMaterials(); renderAttributes(); draw(false);
+            } else {
+              commit(() => {
+                delete n.namedSurfaces[a.name];
+                if (!Object.keys(n.namedSurfaces).length) delete n.namedSurfaces;
+                syncNamedSurfaceMasks(n, a.name);
+              });
+            }
           } else {
             let sel = null;
             if (a.cells) {
@@ -79521,18 +80133,29 @@ return splinePipelinePromise;
             } else {
               fail('INVALID_ARGUMENT', 'Specify cells or selection:true when defining a named surface');
             }
-            commit(() => {
-              n.namedSurfaces ??= Object.create(null);
-              n.namedSurfaces[a.name] = { cells: sel.cells, cellKeys: sel.cellKeys };
-              if (mesh && layout) {
-                for (const tag of n.tags) {
-                  if (tag.kind === 'material' && (tag.surface === a.name || tag.surfaces?.includes(a.name))) {
-                    const res = resolvePatchTagCells(n, layout, tag);
-                    tag.mask = buildSplineCellMask(mesh, layout, res.cellIndices);
-                  }
-                }
-              }
-            });
+            const prev = n.namedSurfaces && Object.hasOwn(n.namedSurfaces, a.name) ? n.namedSurfaces[a.name] : null;
+            if (globalThis.frameWasm?.packHistoryBatch && n.nativeHash && !frameBatchDepth) {
+              const blob = FrameWasmCore.packHistoryBatch(4, {
+                opKind: 4, targetGuid: n.nativeHash, beforeName: a.name,
+                hadSurfaceBefore: !!prev, hasSurfaceAfter: true,
+                beforeCells: prev?.cells || [], afterCells: sel.cells,
+                beforeCellKeys: prev?.cellKeys || [], afterCellKeys: sel.cellKeys
+              });
+              frameUITransaction++;
+              try {
+                n.namedSurfaces ??= Object.create(null);
+                n.namedSurfaces[a.name] = { cells: sel.cells, cellKeys: sel.cellKeys };
+                syncNamedSurfaceMasks(n, a.name);
+                if (blob) checkpoint(FrameHash.snapshot({ historyBatch: blob }));
+              } finally { frameUITransaction--; }
+              frameSyncMaterials(); renderMaterials(); renderAttributes(); draw(false);
+            } else {
+              commit(() => {
+                n.namedSurfaces ??= Object.create(null);
+                n.namedSurfaces[a.name] = { cells: sel.cells, cellKeys: sel.cellKeys };
+                syncNamedSurfaceMasks(n, a.name);
+              });
+            }
           }
           await settle();
           return emitList();
@@ -81783,7 +82406,7 @@ return splinePipelinePromise;
       resumeCameraRender,
       cameraSettingsChanged,
       viewRendering: i => pathTracerWantsDisplay(i),
-      reserveUIUndo, retireHistoryThrough,
+      reserveUIUndo, retireHistoryThrough, undoReservedBytesValue: () => undoReservedBytes,
       get replayingHistoryGroup(){return !!replayingHistoryGroup;},
       installSplineSurface,
       installFastPatch,
@@ -81848,9 +82471,9 @@ return splinePipelinePromise;
         return navigationMenuSuppressed; },
       syncLights,
       materialDropTarget,
-      noteUIUndo: () => {
+      noteUIUndo: (bytes = 0) => {
         releaseRedo();
-        return FrameWasmCore.journal.record('UI');
+        return FrameWasmCore.journal.record('UI', bytes);
       },
       uiFrames: () => poseObjects().map(o => ({
             hash: o.hash,
@@ -81924,7 +82547,7 @@ return splinePipelinePromise;
       saveGLB,
       loadHash,
       syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows, commitInstanceSource, syncInstanceSource,
-      preparePropertyWrite, prepareHistoryWrite, publishParentWrites, groupSnapshot, exchangeHierarchyEdit,
+      preparePropertyWrite, prepareHistoryBatchWrite, syncNamedSurfaceMasks, prepareHistoryWrite, publishParentWrites, groupSnapshot, exchangeHierarchyEdit,
       syncVisibilityFast, preflightDeleteTargetFreeze,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
         action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(

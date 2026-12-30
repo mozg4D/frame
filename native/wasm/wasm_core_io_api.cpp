@@ -23,6 +23,7 @@
 #include "editor/author_contract.hpp"
 #include "editor/command_service.hpp"
 #include "editor/command_validation.hpp"
+#include "editor/history_edit.hpp"
 #include "geometry/clearance_kernel.hpp"
 #include "geometry/mesh_incidence.hpp"
 #include "io/gzip_codec.hpp"
@@ -176,6 +177,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_command_open_v1(uint32_t op, uint32_t coun
 FRAME_WASM_EXPORT uint32_t frame_wasm_command_step_v1(uint32_t ticket, uint32_t success) {
     if (success > 1) return 0;
     return static_cast<uint32_t>(commandService.step(ticket, success != 0));
+}
+FRAME_WASM_EXPORT uint32_t frame_wasm_command_commit_failed_v1(uint32_t ticket) {
+    return static_cast<uint32_t>(commandService.commitFailed(ticket));
 }
 // End the lease even on a host exception. A stale close cannot release the
 // next transaction. The receipt contains two full-width command indices.
@@ -347,173 +351,705 @@ FRAME_WASM_EXPORT int32_t frame_wasm_history_cut_v2(uint32_t undo, uint32_t redo
 }
 
 // A resource operation points at an existing host lease. The chronological
-// transaction, including staging and both branches, belongs to the same
-// HistoryJournal used by SceneStore. No snapshots cross this boundary.
+// transaction, including staging, both branches and byte-budget accounting,
+// belongs to the portable JournalLedger built on HistoryJournal.
 namespace {
-enum HistoryStorage : u32 { Ui = 1, Transform, Position, Copy, Geometry, Atomic };
-struct ResourceEdit { u64 id; HistoryStorage storage; };
-struct ResourceHistory {
-    u64 seq = 0;
-    std::vector<ResourceEdit> ops;
-    bool atomic = false;
-    u32 label() const { return atomic ? Atomic : ops.front().storage; }
-};
-editor::HistoryJournal<ResourceHistory> resourceJournal;
+editor::history::JournalLedger resourceLedger;
 editor::solo::SoloState documentSolo;
-std::vector<double> historyReply;
 
-// The reply is consumed synchronously. The host can retain identifiers only.
-// Recovery reads the original transaction without committing the moved prefix.
-double historyPlan(bool back, size_t recover) {
-    auto& journal = resourceJournal;
-    const bool rollback = journal.recording();
-    if (rollback && (!back || recover)) return -1;
-    const auto order = rollback ? journal.rollback() : journal.plan(back, recover);
-    if (!order.count) return recover ? -1 : 0;
-    const auto* entry = rollback ? &journal.pending().front() : journal.head(back);
-    const auto id = static_cast<double>(entry->seq);
-    if (!rollback && !recover) journal.reserveInverse(back);
-    historyReply.resize(3 + 2 * order.count);
-    historyReply[0] = id;
-    historyReply[1] = rollback || entry->atomic ? id : 0;
-    historyReply[2] = static_cast<double>(order.count);
-    for (size_t i = 0; i < order.count; ++i) {
-        const auto idx = order.index(i);
-        const auto& op = rollback ? journal.pending()[idx].ops.front() : entry->ops[idx];
-        historyReply[3 + i * 2] = static_cast<double>(op.id);
-        historyReply[4 + i * 2] = op.storage == Ui ? 0 : op.storage == Geometry && order.undo ? 2 : 1;
-    }
-    return static_cast<double>(reinterpret_cast<uintptr_t>(historyReply.data()));
+template<typename T>
+bool rdVal(const u8* data, size_t size, size_t& off, T& out) {
+    if (off > size || sizeof(T) > size - off) return false;
+    std::memcpy(&out, data + off, sizeof(T));
+    off += sizeof(T);
+    return true;
 }
+
+template<typename T>
+void wrVal(std::vector<u8>& out, const T& val) {
+    const size_t at = out.size();
+    out.resize(at + sizeof(T));
+    std::memcpy(out.data() + at, &val, sizeof(T));
+}
+
+void wrBytes(std::vector<u8>& out, const void* src, size_t n) {
+    if (!n) return;
+    const size_t at = out.size();
+    out.resize(at + n);
+    std::memcpy(out.data() + at, src, n);
+}
+
+void wrPadAlign(std::vector<u8>& out, size_t align) {
+    while (out.size() % align) out.push_back(0u);
+}
+
 } // namespace
 
-// The editor owns one WASM instance. A serial survives transfers and is never
-// reused after Clear or New. Negative results reject stale or malformed calls.
-FRAME_WASM_EXPORT double frame_wasm_journal_v1(u32 command, double value, u32 back) {
-    enum JournalAction : u32 { Status = 0, Begin = 6, Commit, Pending, Cancel, Clear, Plan, Complete,
-                 Retire, JoinSnapshots, KeepRedo, DropRedo, Last };
-    if (back > 1 || !(value >= 0 && value <= 9007199254740991. && value == std::trunc(value))) return -1;
-    const auto id = static_cast<u64>(value);
-    auto& journal = resourceJournal;
-    if (command >= Ui && command <= Geometry) {
-        if (journal.mark() > 9007199254740991ull) return -1;
-        ResourceHistory entry;
-        entry.ops.push_back({journal.mark(), static_cast<HistoryStorage>(command)});
-        return static_cast<double>(journal.append(std::move(entry), [](const auto&) {}));
+// Zero-JSON binary transaction journal & unified byte-budget ledger.
+// Returns a bytes handle (> 0) on success, or 0 with lastError on stale/invalid input.
+FRAME_WASM_EXPORT uint32_t frame_wasm_journal_v2(uint32_t cmd, const uint8_t* inPtr, uint32_t inBytes) {
+    enum JournalCmd : u32 {
+        ConfigureBudget = 0u,
+        Status          = 1u,
+        Record          = 2u,
+        BeginAtomic     = 3u,
+        CommitAtomic    = 4u,
+        Pending         = 5u,
+        CancelAtomic    = 6u,
+        Clear           = 7u,
+        Plan            = 8u,
+        AdmitTransfer   = 9u,
+        Complete        = 10u,
+        Retire          = 11u,
+        Trim            = 12u,
+        UpdateBytes     = 13u,
+        JoinSnapshots   = 14u,
+        KeepRedo        = 15u,
+        DropRedo        = 16u,
+        Last            = 17u,
+        SetReservations  = 18u,
+        KeepRedoEntries  = 19u,
+    };
+    setLastError("");
+    if ((inBytes && !inPtr) || !validInputBytes(inPtr, inBytes)) {
+        setLastError("Invalid journal input buffer");
+        return 0u;
     }
-    switch (command) {
-    case Status: {
-        const auto* undo = journal.head(true);
-        const auto* redo = journal.head(false);
-        historyReply.resize(4);
-        historyReply[0] = static_cast<double>(journal.depth(true));
-        historyReply[1] = static_cast<double>(journal.depth(false));
-        historyReply[2] = undo ? undo->label() : 0;
-        historyReply[3] = redo ? redo->label() : 0;
-        return static_cast<double>(reinterpret_cast<uintptr_t>(historyReply.data()));
-    }
-    case Begin:
-        // Only writes add history. Do not reserve from an untrusted call count.
-        return id && id <= UINT32_MAX && journal.begin(0, UINT64_MAX, 0) ? 1 : -1;
-    case Commit: {
-        if (!journal.prepareCommit(0, 0)) return -1;
-        const auto count = journal.pending().size();
-        if (!count) { journal.close(); return 0; }
-        ResourceHistory combined;
-        combined.atomic = true;
-        if (count > 1) combined.ops.reserve(count);
-        journal.combine(combined);
-        journal.append(std::move(combined), [](const auto&) {});
-        return static_cast<double>(count);
-    }
-    case Pending:
-        return journal.recording() ? static_cast<double>(journal.pending().size()) : -1;
-    case Cancel:
-        if (!journal.recording()) return -1;
-        journal.close();
-        return 1;
-    case Clear:
-        journal.clear();
-        std::vector<double>{}.swap(historyReply);
-        return 1;
-    case Plan:
-        if (id > UINT32_MAX) return -1;
-        return historyPlan(back != 0, static_cast<size_t>(id));
-    case Complete:
-        return journal.complete(back != 0, id) ? 1 : -1;
-    case Retire: {
-        if (!id || journal.recording()) return -1;
-        const auto& branch = journal.branch(back != 0);
-        size_t count = 0;
-        for (const auto& entry : branch) {
-            ++count;
-            if (id < entry.seq || id > entry.ops.back().id) continue;
-            const auto through = back ? entry.ops.back().id : entry.seq;
-            journal.retire(back != 0, count);
-            return static_cast<double>(through);
+    size_t off = 0u;
+    std::vector<u8> out;
+    auto& ledger = resourceLedger;
+
+    switch (cmd) {
+    case ConfigureBudget: {
+        u64 totalLimit = 0, uiLimit = 0, slotOverhead = 0, hyst = 0;
+        if (inBytes != 32u || !rdVal(inPtr, inBytes, off, totalLimit) ||
+            !rdVal(inPtr, inBytes, off, uiLimit) || !rdVal(inPtr, inBytes, off, slotOverhead) ||
+            !rdVal(inPtr, inBytes, off, hyst)) {
+            setLastError("Invalid journal ConfigureBudget payload");
+            return 0u;
         }
-        return -1;
+        ledger.configure({totalLimit, uiLimit, slotOverhead, hyst});
+        wrVal<u32>(out, 1u);
+        return storeBytesResult(std::move(out));
+    }
+    case Status: {
+        if (inBytes != 0u) { setLastError("Unexpected Status input"); return 0u; }
+        const auto st = ledger.status();
+        out.reserve(80u);
+        wrVal<u64>(out, st.undoDepth);
+        wrVal<u64>(out, st.redoDepth);
+        wrVal<u32>(out, st.lastUndo);
+        wrVal<u32>(out, st.lastRedo);
+        wrVal<u64>(out, st.undoBytes);
+        wrVal<u64>(out, st.redoBytes);
+        wrVal<u64>(out, st.pendingBytes);
+        wrVal<u64>(out, st.uiBytes);
+        wrVal<u64>(out, st.totalLimit);
+        wrVal<u64>(out, st.uiLimit);
+        wrVal<u32>(out, st.failed ? 1u : 0u);
+        wrVal<u32>(out, ledger.recording() ? 1u : 0u);
+        return storeBytesResult(std::move(out));
+    }
+    case Record: {
+        u32 storage = 0u, pad = 0u;
+        u64 bytes = 0u;
+        if (inBytes != 16u || !rdVal(inPtr, inBytes, off, storage) ||
+            !rdVal(inPtr, inBytes, off, pad) || pad != 0u || !rdVal(inPtr, inBytes, off, bytes)) {
+            setLastError("Invalid journal Record payload");
+            return 0u;
+        }
+        const u64 seq = ledger.record(static_cast<editor::history::HistoryStorage>(storage), bytes);
+        if (!seq) { setLastError("Stale history transaction"); return 0u; }
+        wrVal<u64>(out, seq);
+        return storeBytesResult(std::move(out));
+    }
+    case BeginAtomic: {
+        u32 calls = 0u, pad = 0u;
+        u64 extraReserve = 0u;
+        if (inBytes != 16u || !rdVal(inPtr, inBytes, off, calls) ||
+            !rdVal(inPtr, inBytes, off, pad) || pad != 0u || !rdVal(inPtr, inBytes, off, extraReserve)) {
+            setLastError("Invalid journal BeginAtomic payload");
+            return 0u;
+        }
+        if (!ledger.beginAtomic(calls, extraReserve)) {
+            setLastError("Cannot reserve atomic history");
+            return 0u;
+        }
+        wrVal<u32>(out, 1u);
+        return storeBytesResult(std::move(out));
+    }
+    case CommitAtomic: {
+        u64 scratch = 0u;
+        if (inBytes != 0u && (inBytes != 8u || !rdVal(inPtr, inBytes, off, scratch))) {
+            setLastError("Invalid journal CommitAtomic payload");
+            return 0u;
+        }
+        const int64_t count = ledger.commitAtomic(scratch);
+        if (count < 0) {
+            setLastError("Cannot reserve atomic history for commit");
+            return 0u;
+        }
+        wrVal<u64>(out, static_cast<u64>(count));
+        return storeBytesResult(std::move(out));
+    }
+    case Pending: {
+        if (inBytes != 0u) { setLastError("Unexpected Pending input"); return 0u; }
+        const int64_t count = ledger.pendingCount();
+        if (count < 0) { setLastError("Stale history transaction"); return 0u; }
+        wrVal<u64>(out, static_cast<u64>(count));
+        return storeBytesResult(std::move(out));
+    }
+    case CancelAtomic: {
+        if (inBytes != 0u || !ledger.cancelAtomic()) {
+            setLastError("Stale history transaction");
+            return 0u;
+        }
+        wrVal<u32>(out, 1u);
+        return storeBytesResult(std::move(out));
+    }
+    case Clear: {
+        if (inBytes != 0u) { setLastError("Unexpected Clear input"); return 0u; }
+        ledger.clear();
+        wrVal<u32>(out, 1u);
+        return storeBytesResult(std::move(out));
+    }
+    case Plan: {
+        u32 back = 0u, pad = 0u;
+        u64 recover = 0u;
+        if (inBytes != 16u || !rdVal(inPtr, inBytes, off, back) || back > 1u ||
+            !rdVal(inPtr, inBytes, off, pad) || pad != 0u || !rdVal(inPtr, inBytes, off, recover) ||
+            recover > UINT32_MAX) {
+            setLastError("Invalid journal Plan payload");
+            return 0u;
+        }
+        std::vector<editor::history::LedgerPlanStep> steps;
+        u64 serial = 0u, group = 0u;
+        if (!ledger.plan(back != 0u, static_cast<size_t>(recover), steps, serial, group)) {
+            setLastError("Stale history transaction");
+            return 0u;
+        }
+        out.reserve(24u + steps.size() * 16u);
+        wrVal<u64>(out, serial);
+        wrVal<u64>(out, group);
+        wrVal<u32>(out, static_cast<u32>(steps.size()));
+        wrVal<u32>(out, 0u);
+        for (const auto& s : steps) {
+            wrVal<u64>(out, s.id);
+            wrVal<u32>(out, static_cast<u32>(s.lane));
+            wrVal<u32>(out, 0u);
+        }
+        return storeBytesResult(std::move(out));
+    }
+    case AdmitTransfer: {
+        u32 back = 0u, pad = 0u;
+        u64 incomingUi = 0u, fixedBytes = 0u;
+        if (inBytes != 24u || !rdVal(inPtr, inBytes, off, back) || back > 1u ||
+            !rdVal(inPtr, inBytes, off, pad) || pad != 0u ||
+            !rdVal(inPtr, inBytes, off, incomingUi) || !rdVal(inPtr, inBytes, off, fixedBytes)) {
+            setLastError("Invalid journal AdmitTransfer payload");
+            return 0u;
+        }
+        wrVal<u32>(out, ledger.admitTransfer(back != 0u, incomingUi, fixedBytes) ? 1u : 0u);
+        return storeBytesResult(std::move(out));
+    }
+    case Complete: {
+        u32 back = 0u, pad = 0u;
+        u64 serial = 0u;
+        if (inBytes != 16u || !rdVal(inPtr, inBytes, off, back) || back > 1u ||
+            !rdVal(inPtr, inBytes, off, pad) || pad != 0u || !rdVal(inPtr, inBytes, off, serial)) {
+            setLastError("Invalid journal Complete payload");
+            return 0u;
+        }
+        if (!ledger.complete(back != 0u, serial)) {
+            setLastError("Stale history transaction");
+            return 0u;
+        }
+        wrVal<u32>(out, 1u);
+        return storeBytesResult(std::move(out));
+    }
+    case Retire: {
+        u32 back = 0u, pad = 0u;
+        u64 id = 0u;
+        if (inBytes != 16u || !rdVal(inPtr, inBytes, off, back) || back > 1u ||
+            !rdVal(inPtr, inBytes, off, pad) || pad != 0u || !rdVal(inPtr, inBytes, off, id)) {
+            setLastError("Invalid journal Retire payload");
+            return 0u;
+        }
+        const u64 through = ledger.retireById(back != 0u, id);
+        if (!through) { setLastError("Stale history transaction"); return 0u; }
+        wrVal<u64>(out, through);
+        return storeBytesResult(std::move(out));
+    }
+    case Trim: {
+        u32 keepUndo = 0u, keepRedo = 0u;
+        u64 externalBytes = 0u, reservedBytes = 0u;
+        if (inBytes != 24u || !rdVal(inPtr, inBytes, off, keepUndo) || !rdVal(inPtr, inBytes, off, keepRedo) ||
+            !rdVal(inPtr, inBytes, off, externalBytes) || !rdVal(inPtr, inBytes, off, reservedBytes)) {
+            setLastError("Invalid journal Trim payload");
+            return 0u;
+        }
+        std::vector<editor::history::EvictionCut> cuts;
+        ledger.trim(keepUndo, keepRedo, externalBytes, reservedBytes, cuts);
+        out.reserve(8u + cuts.size() * 16u);
+        wrVal<u32>(out, static_cast<u32>(cuts.size()));
+        wrVal<u32>(out, 0u);
+        for (const auto& c : cuts) {
+            wrVal<u32>(out, c.fromUndo ? 1u : 0u);
+            wrVal<u32>(out, c.count);
+            wrVal<u64>(out, c.throughSeq);
+        }
+        return storeBytesResult(std::move(out));
+    }
+    case UpdateBytes: {
+        u32 back = 0u, pad = 0u;
+        u64 seq = 0u, totalB = 0u, uiB = 0u;
+        if (inBytes != 32u || !rdVal(inPtr, inBytes, off, back) || back > 1u ||
+            !rdVal(inPtr, inBytes, off, pad) || pad != 0u ||
+            !rdVal(inPtr, inBytes, off, seq) || !rdVal(inPtr, inBytes, off, totalB) ||
+            !rdVal(inPtr, inBytes, off, uiB)) {
+            setLastError("Invalid journal UpdateBytes payload");
+            return 0u;
+        }
+        if (!ledger.updateEntryBytes(back != 0u, seq, totalB, uiB)) {
+            setLastError("Stale history transaction");
+            return 0u;
+        }
+        wrVal<u32>(out, 1u);
+        return storeBytesResult(std::move(out));
     }
     case JoinSnapshots: {
-        // A continuous stroke keeps the original before-image. No interleaved
-        // operation, evicted snapshot or batch can join that stroke.
-        const auto i = journal.since(id);
-        auto& branch = journal.branch(true);
-        if (i + 2 != branch.size() || branch[i].seq != id || branch[i+1].seq != id + 1 ||
-            branch[i].label() != Ui || branch[i+1].label() != Ui) return 0;
-        branch.erase(branch.end() - 2);
-        return 1;
-    }
-    case KeepRedo:
-        for (const auto& entry : std::views::reverse(journal.branch(false))) {
-            size_t n = 0;
-            for (const auto& op : entry.ops) if (op.storage == Ui) ++n;
-            if (n) return static_cast<double>(n);
+        u64 id = 0u;
+        if (inBytes != 8u || !rdVal(inPtr, inBytes, off, id)) {
+            setLastError("Invalid journal JoinSnapshots payload");
+            return 0u;
         }
-        return 0;
-    case DropRedo:
-        if (journal.recording()) return -1;
-        journal.forgetRedo();
-        return 1;
-    case Last:
-        return static_cast<double>(journal.mark() - 1);
+        wrVal<u32>(out, ledger.joinSnapshots(id) ? 1u : 0u);
+        return storeBytesResult(std::move(out));
+    }
+    case KeepRedo: {
+        if (inBytes != 0u) { setLastError("Unexpected KeepRedo input"); return 0u; }
+        wrVal<u64>(out, ledger.keepRedoUiCount());
+        return storeBytesResult(std::move(out));
+    }
+    case DropRedo: {
+        if (inBytes != 0u || !ledger.dropRedo()) {
+            setLastError("Stale history transaction");
+            return 0u;
+        }
+        wrVal<u32>(out, 1u);
+        return storeBytesResult(std::move(out));
+    }
+    case Last: {
+        if (inBytes != 0u) { setLastError("Unexpected Last input"); return 0u; }
+        wrVal<u64>(out, ledger.lastSerial());
+        return storeBytesResult(std::move(out));
+    }
+    case SetReservations: {
+        u64 reservedB = 0u, externalB = 0u;
+        if (inBytes != 16u || !rdVal(inPtr, inBytes, off, reservedB) ||
+            !rdVal(inPtr, inBytes, off, externalB)) {
+            setLastError("Invalid journal SetReservations payload");
+            return 0u;
+        }
+        ledger.setReservations(reservedB, externalB);
+        wrVal<u32>(out, 1u);
+        return storeBytesResult(std::move(out));
+    }
+    case KeepRedoEntries: {
+        if (inBytes != 0u) { setLastError("Unexpected KeepRedoEntries input"); return 0u; }
+        wrVal<u32>(out, ledger.keepRedoEntryCount());
+        return storeBytesResult(std::move(out));
+    }
     default:
-        return -1;
+        setLastError("Unknown journal command");
+        return 0u;
     }
 }
 
-// One UTF-8 span of (kind, byte length, text) tokens per batch. Only the
-// command names, aliases and references cross this boundary, never a scene.
-// Reference headers have one extra word. On success the two words hold
-// the earlier command index and ASCII root length.
-// Discard the span on error as earlier references may already be bound.
-FRAME_WASM_EXPORT const char* frame_wasm_batch_plan_v3(char* data, uint32_t size, uint32_t atomic) {
-    constexpr auto bad = "Invalid batch token stream";
-    if (atomic > 1 || !data || !size || !validInputBytes(data, size)) return bad;
+// One UTF-8 span of (u8 kind, u32 byte length, utf8 text) tokens per batch.
+// Compiles every reference path into BatchPathSegments and computes exact
+// writeCount + lastUse[] in one portable C++ pass (zero JSON, no mutation).
+FRAME_WASM_EXPORT uint32_t frame_wasm_batch_plan_v4(const uint8_t* data, uint32_t size, uint32_t atomic) {
+    setLastError("");
+    auto failPlan = [&](std::string_view msg) -> uint32_t {
+        std::vector<u8> out;
+        out.reserve(8u + msg.size());
+        wrVal<u32>(out, 1u);
+        wrVal<u32>(out, static_cast<u32>(msg.size()));
+        wrBytes(out, msg.data(), msg.size());
+        return storeBytesResult(std::move(out));
+    };
+    constexpr std::string_view bad = "Invalid batch token stream";
+    if (atomic > 1u || !data || !size || !validInputBytes(data, size)) return failPlan(bad);
+
     editor::BatchSymbols symbols;
-    uint32_t index = 0;
+    uint32_t stepCount = 0u;
     bool aliasAllowed = false;
-    while (size) {
-        if (size < 5) return bad;
-        const auto kind = static_cast<editor::Token>(data[0]);
-        uint32_t length;
-        std::memcpy(&length, data + 1, 4);
-        const uint32_t header = kind == editor::Token::Reference ? 9 : 5;
-        if (size < header || length > size - header) return bad;
-        if (kind == editor::Token::Alias && !aliasAllowed) return bad;
-        aliasAllowed = kind == editor::Token::Command;
-        if (aliasAllowed) ++index;
-        if (!index) return bad;
+    std::vector<u32> lastUse;
+    struct CompiledRefOut {
         editor::BatchBinding binding{};
-        if (const auto* err = symbols.validate(kind, {data + header, length}, index - 1, atomic != 0, &binding)) return err;
-        if (kind == editor::Token::Reference) {
-            static_assert(sizeof(binding) == 2 * sizeof(length));
-            std::memcpy(data + 1, &binding, sizeof(binding));
+        std::vector<editor::BatchPathSegment> segs;
+    };
+    std::vector<CompiledRefOut> refs;
+
+    const u8* cur = data;
+    uint32_t rem = size;
+    while (rem) {
+        if (rem < 5u) return failPlan(bad);
+        const auto kind = static_cast<editor::Token>(cur[0]);
+        uint32_t length = 0u;
+        std::memcpy(&length, cur + 1, 4u);
+        if (length > rem - 5u) return failPlan(bad);
+        const std::string_view text(reinterpret_cast<const char*>(cur + 5u), length);
+        if (kind == editor::Token::Alias && !aliasAllowed) return failPlan(bad);
+        aliasAllowed = (kind == editor::Token::Command);
+        if (aliasAllowed) {
+            if (stepCount == UINT32_MAX) return failPlan(bad);
+            ++stepCount;
+            lastUse.push_back(0u);
         }
-        size -= header + length;
-        data += header + length;
+        if (!stepCount) return failPlan(bad);
+        if (kind == editor::Token::Reference) {
+            CompiledRefOut cr{};
+            if (const char* err = symbols.compilePath(text, stepCount - 1u, &cr.binding, cr.segs)) {
+                return failPlan(err);
+            }
+            if (cr.binding.source < lastUse.size()) lastUse[cr.binding.source] = stepCount - 1u;
+            refs.push_back(std::move(cr));
+        } else {
+            if (const char* err = symbols.validate(kind, text, stepCount - 1u, atomic != 0u, nullptr)) {
+                return failPlan(err);
+            }
+        }
+        rem -= 5u + length;
+        cur += 5u + length;
     }
-    return nullptr;
+    if (!stepCount) return failPlan(bad);
+
+    std::vector<u8> out;
+    out.reserve(16u + stepCount * 4u + refs.size() * 28u);
+    wrVal<u32>(out, 0u);
+    wrVal<u32>(out, static_cast<u32>(symbols.writes));
+    wrVal<u32>(out, stepCount);
+    wrVal<u32>(out, static_cast<u32>(refs.size()));
+    for (u32 lu : lastUse) wrVal<u32>(out, lu);
+    for (const auto& cr : refs) {
+        wrVal<u32>(out, cr.binding.source);
+        wrVal<u32>(out, cr.binding.keyLength);
+        wrVal<u32>(out, static_cast<u32>(cr.segs.size()));
+        for (const auto& s : cr.segs) {
+            wrVal<u32>(out, s.offset);
+            wrVal<u32>(out, s.length);
+            wrVal<u32>(out, s.arrayIndex);
+            wrVal<u32>(out, s.flags);
+        }
+    }
+    return storeBytesResult(std::move(out));
+}
+
+// Validate, strip no-ops and encode a compact FHB\x01 history batch.
+// kind == 0: input is already a raw FHB\x01 container (normalized/validated).
+// kind in 1..4: input is [u16 flags, u16 pad(0), u8 recordPayload...].
+// Returns empty bytes handle (len==0) on no-op, non-empty FHB\x01 on change, 0 on error.
+FRAME_WASM_EXPORT uint32_t frame_wasm_history_pack_v1(uint32_t kind, const uint8_t* inPtr, uint32_t inBytes) {
+    setLastError("");
+    if (!inPtr || !inBytes || !validInputBytes(inPtr, inBytes)) {
+        setLastError("Invalid history pack buffer");
+        return 0u;
+    }
+    editor::history::HistoryBatch decoded{};
+    if (kind == 0u) {
+        if (!editor::history::decodeHistoryBatch({inPtr, inBytes}, decoded)) {
+            setLastError("Invalid history batch container");
+            return 0u;
+        }
+    } else if (kind >= 1u && kind <= 4u) {
+        if (inBytes < 4u) { setLastError("Truncated history record"); return 0u; }
+        u16 flags = 0u, pad = 0u;
+        std::memcpy(&flags, inPtr, 2u);
+        std::memcpy(&pad, inPtr + 2u, 2u);
+        if (pad != 0u) { setLastError("Invalid history record padding"); return 0u; }
+        const u32 bodyLen = inBytes - 4u;
+        std::vector<u8> wrapped;
+        wrapped.reserve(24u + ((bodyLen + 7u) & ~7u));
+        wrVal<u32>(wrapped, editor::history::kHistoryBatchMagic);
+        wrVal<u32>(wrapped, static_cast<u32>(editor::history::kHistoryBatchVersion) | (1u << (7u + kind)));
+        wrVal<u32>(wrapped, 1u);
+        wrVal<u32>(wrapped, 0u);
+        wrVal<u16>(wrapped, static_cast<u16>(kind));
+        wrVal<u16>(wrapped, flags);
+        wrVal<u32>(wrapped, bodyLen);
+        wrBytes(wrapped, inPtr + 4u, bodyLen);
+        wrPadAlign(wrapped, 8u);
+        if (!editor::history::decodeHistoryBatch(wrapped, decoded)) {
+            setLastError("Invalid history record payload");
+            return 0u;
+        }
+    } else {
+        setLastError("Unknown history record kind");
+        return 0u;
+    }
+
+    editor::history::HistoryBatch planned{};
+    const auto st = editor::history::planHistoryBatch(decoded, planned);
+    if (st == editor::history::Status::NoOp) {
+        return storeBytesResult(std::vector<u8>{});
+    }
+    if (st != editor::history::Status::Ok) {
+        setLastError(editor::history::statusMessage(st));
+        return 0u;
+    }
+    std::vector<u8> out;
+    if (!editor::history::encodeHistoryBatch(planned, out)) {
+        setLastError("Failed to encode history batch");
+        return 0u;
+    }
+    return storeBytesResult(std::move(out));
+}
+
+// Validate an FHB\x01 history batch against live host observations and emit
+// resolved bidirectional target instructions. Rejects stale state before write.
+// Input: [u32 blobLen, u32 obsCount, u8 blob[blobLen], pad8,
+//         obsCount * { u8 obsKind(1=Param,2=Mat), u8 exists, u8 type, u8 pad(0),
+//                      u32 nameLen, u8 guid[16], utf8 name[nameLen], pad4 }]
+FRAME_WASM_EXPORT uint32_t frame_wasm_history_replay_v1(const uint8_t* inPtr, uint32_t inBytes, uint32_t inverse) {
+    setLastError("");
+    if (inverse > 1u || !inPtr || inBytes < 8u || !validInputBytes(inPtr, inBytes)) {
+        setLastError("Invalid history replay input");
+        return 0u;
+    }
+    size_t off = 0u;
+    u32 blobLen = 0u, obsCount = 0u;
+    if (!rdVal(inPtr, inBytes, off, blobLen) || !rdVal(inPtr, inBytes, off, obsCount) ||
+        blobLen > inBytes - off) {
+        setLastError("Invalid history replay header");
+        return 0u;
+    }
+    editor::history::HistoryBatch batch{};
+    if (!editor::history::decodeHistoryBatch({inPtr + off, blobLen}, batch)) {
+        setLastError("Invalid history batch blob");
+        return 0u;
+    }
+    off += blobLen;
+    while (off % 8u) {
+        if (off >= inBytes || inPtr[off] != 0u) { setLastError("Invalid history replay alignment"); return 0u; }
+        ++off;
+    }
+
+    struct ObsEntry {
+        u8 kind = 0u;
+        bool exists = false;
+        u8 type = 0u;
+        Guid128 guid{};
+        std::string name;
+    };
+    if (static_cast<u64>(obsCount) * 24u > static_cast<u64>(inBytes - off)) {
+        setLastError("Invalid history observation count");
+        return 0u;
+    }
+    std::vector<ObsEntry> obs;
+    obs.reserve(obsCount);
+    for (u32 i = 0u; i < obsCount; ++i) {
+        u8 okind = 0u, exists = 0u, otype = 0u, pad = 0u;
+        u32 nlen = 0u;
+        if (!rdVal(inPtr, inBytes, off, okind) || !rdVal(inPtr, inBytes, off, exists) ||
+            !rdVal(inPtr, inBytes, off, otype) || !rdVal(inPtr, inBytes, off, pad) ||
+            pad != 0u || exists > 1u || !rdVal(inPtr, inBytes, off, nlen) ||
+            16u > inBytes - off) {
+            setLastError("Invalid history observation header");
+            return 0u;
+        }
+        ObsEntry e{};
+        e.kind = okind;
+        e.exists = (exists != 0u);
+        e.type = otype;
+        e.guid = Guid128::fromWireBytes(inPtr + off);
+        off += 16u;
+        if (nlen > inBytes - off) { setLastError("Truncated history observation name"); return 0u; }
+        e.name.assign(reinterpret_cast<const char*>(inPtr + off), nlen);
+        off += nlen;
+        while (off % 4u) {
+            if (off >= inBytes || inPtr[off] != 0u) { setLastError("Invalid history observation padding"); return 0u; }
+            ++off;
+        }
+        obs.push_back(std::move(e));
+    }
+    if (off != inBytes) {
+        setLastError("Trailing bytes in history replay input");
+        return 0u;
+    }
+
+    auto findObs = [&](u8 kind, Guid128 guid) -> ObsEntry* {
+        for (auto& e : obs) {
+            if (e.kind == kind && e.guid == guid) return &e;
+        }
+        return nullptr;
+    };
+
+    const bool inv = (inverse != 0u);
+    std::vector<u8> out;
+    out.reserve(64u + blobLen);
+    wrVal<u32>(out, static_cast<u32>(batch.records.size()));
+    wrVal<u32>(out, 0u);
+
+    for (size_t idx = 0u; idx < batch.records.size(); ++idx) {
+        const size_t ri = inv ? (batch.records.size() - 1u - idx) : idx;
+        const auto& rec = batch.records[ri];
+        u16 rkind = 0u;
+        u16 rflags = 0u;
+        std::vector<u8> body;
+
+        if (const auto* se = std::get_if<editor::history::SelectionEdit>(&rec)) {
+            rkind = static_cast<u16>(editor::history::RecordKind::Selection);
+            const bool apply = inv ? ((se->modeFlags & editor::history::kSelApplyUndo) != 0u)
+                                   : ((se->modeFlags & editor::history::kSelApplyRedo) != 0u);
+            const auto& ordered = inv ? se->beforeOrdered : se->afterOrdered;
+            const Guid128 primary = inv ? se->beforePrimary : se->afterPrimary;
+            const u8 customMode = static_cast<u8>((se->modeFlags & editor::history::kSelWasCustomMask) >>
+                                                  editor::history::kSelWasCustomShift);
+            wrVal<u8>(body, apply ? 1u : 0u);
+            wrVal<u8>(body, customMode);
+            wrVal<u16>(body, 0u);
+            wrVal<u32>(body, static_cast<u32>(ordered.size()));
+            wrVal<u32>(body, static_cast<u32>(se->keys.size()));
+            u8 gbuf[16];
+            primary.toWireBytes(gbuf);
+            wrBytes(body, gbuf, 16u);
+            for (const auto& g : ordered) {
+                g.toWireBytes(gbuf);
+                wrBytes(body, gbuf, 16u);
+            }
+            for (const auto& k : se->keys) {
+                k.owner.toWireBytes(gbuf);
+                wrBytes(body, gbuf, 16u);
+                wrVal<i32>(body, inv ? k.before : k.after);
+            }
+        } else if (const auto* ro = std::get_if<editor::history::RowOrderEdit>(&rec)) {
+            rkind = static_cast<u16>(editor::history::RecordKind::RowOrder);
+            u8 tf = 0u;
+            if (ro->flags & editor::history::kRowOrderHasCustom) {
+                tf |= 1u;
+                const bool cv = inv ? ((ro->flags & editor::history::kRowOrderBeforeCustom) != 0u)
+                                    : ((ro->flags & editor::history::kRowOrderAfterCustom) != 0u);
+                if (cv) tf |= 2u;
+            }
+            if (ro->flags & editor::history::kRowOrderHasFold) {
+                tf |= 4u;
+                const bool fv = inv ? ((ro->flags & editor::history::kRowOrderBeforeFolded) != 0u)
+                                    : ((ro->flags & editor::history::kRowOrderAfterFolded) != 0u);
+                if (fv) tf |= 8u;
+            }
+            wrVal<u8>(body, tf);
+            wrVal<u8>(body, 0u);
+            wrVal<u16>(body, 0u);
+            wrVal<u32>(body, static_cast<u32>(ro->keys.size()));
+            u8 gbuf[16];
+            ro->foldOwner.toWireBytes(gbuf);
+            wrBytes(body, gbuf, 16u);
+            for (const auto& k : ro->keys) {
+                k.owner.toWireBytes(gbuf);
+                wrBytes(body, gbuf, 16u);
+                wrVal<i32>(body, inv ? k.before : k.after);
+            }
+        } else if (const auto* pe = std::get_if<editor::history::ParamDeltaEdit>(&rec)) {
+            rkind = static_cast<u16>(editor::history::RecordKind::ParamDelta);
+            ObsEntry* ob = findObs(1u, pe->owner);
+            editor::history::LiveParamState live{};
+            if (ob) { live.exists = ob->exists; live.type = ob->type; live.name = ob->name; }
+            editor::history::ParamTarget tgt{};
+            const auto st = editor::history::resolveParamDelta(*pe, live, inv, tgt);
+            if (st != editor::history::Status::Ok) {
+                setLastError(editor::history::statusMessage(st));
+                return 0u;
+            }
+            if (ob) {
+                ob->type = tgt.targetType;
+                if (tgt.flags & editor::history::kParamHasName) ob->name.assign(tgt.name);
+            }
+            u8 gbuf[16];
+            tgt.owner.toWireBytes(gbuf);
+            wrBytes(body, gbuf, 16u);
+            wrVal<u32>(body, tgt.flags);
+            wrVal<u8>(body, tgt.targetType);
+            wrVal<u8>(body, tgt.hasField ? 1u : 0u);
+            wrVal<u16>(body, 0u);
+            wrVal<u32>(body, static_cast<u32>(tgt.name.size()));
+            wrVal<u32>(body, static_cast<u32>(tgt.paramsFv.size()));
+            wrVal<u32>(body, static_cast<u32>(tgt.splineBlob.size()));
+            wrBytes(body, tgt.name.data(), tgt.name.size());
+            wrBytes(body, tgt.paramsFv.data(), tgt.paramsFv.size());
+            wrBytes(body, tgt.splineBlob.data(), tgt.splineBlob.size());
+            if (tgt.flags & editor::history::kParamHasFieldEntry) {
+                wrVal<u32>(body, static_cast<u32>(tgt.fieldName.size()));
+                wrBytes(body, tgt.fieldName.data(), tgt.fieldName.size());
+                if (tgt.hasField) {
+                    wrVal<u32>(body, static_cast<u32>(tgt.fieldKind.size()));
+                    wrVal<u32>(body, static_cast<u32>(tgt.fieldStr.size()));
+                    wrVal<f64>(body, tgt.fieldNum);
+                    wrVal<u8>(body, tgt.fieldBool ? 1u : 0u);
+                    wrBytes(body, tgt.fieldKind.data(), tgt.fieldKind.size());
+                    wrBytes(body, tgt.fieldStr.data(), tgt.fieldStr.size());
+                }
+            }
+        } else if (const auto* me = std::get_if<editor::history::MaterialDeltaEdit>(&rec)) {
+            rkind = static_cast<u16>(editor::history::RecordKind::MaterialDelta);
+            rflags = static_cast<u16>(me->opKind);
+            ObsEntry* ob = findObs(2u, me->targetGuid);
+            editor::history::LiveMaterialState live{};
+            if (ob) { live.exists = ob->exists; live.name = ob->name; }
+            editor::history::MaterialTarget tgt{};
+            const auto st = editor::history::resolveMaterialDelta(*me, live, inv, tgt);
+            if (st != editor::history::Status::Ok) {
+                setLastError(editor::history::statusMessage(st));
+                return 0u;
+            }
+            if (ob && tgt.opKind == editor::history::MaterialOpKind::Rename) {
+                ob->name.assign(tgt.name);
+            }
+            u8 gbuf[16];
+            wrVal<u8>(body, static_cast<u8>(tgt.opKind));
+            wrVal<u8>(body, (tgt.opKind == editor::history::MaterialOpKind::HiddenCards ? (tgt.hidden ? 1u : 0u)
+                           : (tgt.hasSurface ? 1u : 0u)));
+            wrVal<u16>(body, 0u);
+            tgt.targetGuid.toWireBytes(gbuf);
+            wrBytes(body, gbuf, 16u);
+            switch (tgt.opKind) {
+            case editor::history::MaterialOpKind::Rename:
+                wrVal<u32>(body, static_cast<u32>(tgt.name.size()));
+                wrBytes(body, tgt.name.data(), tgt.name.size());
+                break;
+            case editor::history::MaterialOpKind::AssignBase:
+                tgt.matUid.toWireBytes(gbuf);
+                wrBytes(body, gbuf, 16u);
+                wrVal<u32>(body, tgt.matIdx);
+                break;
+            case editor::history::MaterialOpKind::HiddenCards:
+                wrVal<u32>(body, static_cast<u32>(tgt.cardTextureUids.size()));
+                for (const auto& g : tgt.cardTextureUids) {
+                    g.toWireBytes(gbuf);
+                    wrBytes(body, gbuf, 16u);
+                }
+                break;
+            case editor::history::MaterialOpKind::NamedSurface:
+                wrVal<u32>(body, static_cast<u32>(tgt.name.size()));
+                wrVal<u32>(body, static_cast<u32>(tgt.cells.size()));
+                wrVal<u32>(body, static_cast<u32>(tgt.cellKeys.size()));
+                wrBytes(body, tgt.name.data(), tgt.name.size());
+                for (u32 c : tgt.cells) wrVal<u32>(body, c);
+                for (const auto& ck : tgt.cellKeys) {
+                    wrVal<u32>(body, static_cast<u32>(ck.size()));
+                    wrBytes(body, ck.data(), ck.size());
+                }
+                break;
+            }
+        }
+        wrVal<u16>(out, rkind);
+        wrVal<u16>(out, rflags);
+        wrVal<u32>(out, static_cast<u32>(body.size()));
+        wrBytes(out, body.data(), body.size());
+        wrPadAlign(out, 8u);
+    }
+    return storeBytesResult(std::move(out));
 }
 
 // Input paths and a single changed parent/local record. No mutable memory
