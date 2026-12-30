@@ -24315,6 +24315,47 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(lightWf.pointCount == 4u && lightWf.edgeCount == 3u && std::abs(lightWf.points[1].x - 62.0) < 1e-9,
               "U12b Light nativeHelperWireframe matches 62px arrow geometry");
     }
+    // U13a: Shared formatCollabReceipt Pending/error.receipt and docs.replace surrogate split
+    {
+        using namespace frame::editor;
+        collab::RequestRecord pendRec{};
+        pendRec.name = "scene.update";
+        pendRec.documentId = "doc1";
+        pendRec.state = collab::RequestState::Pending;
+        pendRec.resultAvailable = false;
+        const auto pendOut = ai_detail::formatCollabReceipt(pendRec, "s1", "r1", nullptr, true);
+        const auto* stVal = pendOut.value ? pendOut.value->root.findKey("state") : nullptr;
+        CHECK(stVal && stVal->kind == hash::FrameValue::Kind::String && stVal->strVal == "pending",
+              "U13a formatCollabReceipt reports Pending as 'pending'");
+
+        collab::RequestRecord failRec{};
+        failRec.name = "scene.update";
+        failRec.documentId = "doc1";
+        failRec.state = collab::RequestState::Failed;
+        failRec.resultAvailable = true;
+        failRec.error = collab::FailureInfo{"POST_FAIL", "post settle", true};
+        auto receiptPay = std::make_shared<reply::Data>(reply::record({{"saved", true}}));
+        const auto failOut = ai_detail::formatCollabReceipt(failRec, "s1", "r2", receiptPay, true);
+        const auto* errObj = failOut.value ? failOut.value->root.findKey("error") : nullptr;
+        const auto* recObj = errObj ? errObj->findKey("receipt") : nullptr;
+        CHECK(recObj && recObj->kind == hash::FrameValue::Kind::Object && recObj->findKey("saved") != nullptr,
+              "U13a formatCollabReceipt attaches error.receipt for completed failure");
+
+        SceneStore docScene;
+        CommandBus docBus;
+        ai_detail::registerCoreDocumentation(docBus, docScene);
+        docScene.documentation().loadFromHash("Hello \xF0\x9F\x98\x80\nWorld");
+        const std::string ver = docScene.documentation().versionToken();
+        hash::FrameValue repArgs = reply::record({
+            {"start", static_cast<f64>(7)}, {"end", static_cast<f64>(8)},
+            {"expected", std::string("\xED\xB8\x80")}, {"text", std::string("x")}, {"version", ver}
+        });
+        LocalCallStatus loc{};
+        ai_detail::executeCommand("docs.replace", &repArgs, docBus, docScene, &loc);
+        CHECK(!loc.ok && loc.errorCode && std::string_view(loc.errorCode) == "INVALID_ARGUMENT" &&
+              loc.errorMessage.find("surrogate") != std::string::npos,
+              "U13a docs.replace reports surrogate split with INVALID_ARGUMENT");
+    }
     {
         SceneStore scene;
         EntityCreateDesc owner{};

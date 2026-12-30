@@ -4,11 +4,12 @@ import assert from 'node:assert/strict';
 // request. A bridge call whose result is ignored must not qualify as shared.
 export async function checkDataWriteRoute(environment, core, owner, source, operation) {
   const author = operation === 'authorData.replace';
-  const method = author ? 'authorPlanReplace' : 'preflightFieldWrites';
+  const method = author ? 'editorSessionDispatch' : 'preflightFieldWrites';
   const calls = [];
   let refusal;
   const probe = Object.create(core, {[method]: {value(...args) {
     const result = core[method](...args);
+    if (author && args[1] !== 'authorData.replace') return result;
     calls.push(result);
     return refusal ?? result;
   }}});

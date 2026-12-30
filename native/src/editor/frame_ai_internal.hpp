@@ -205,6 +205,10 @@ struct FrameAiSessionState {
     const Actor*                                    collabActor = nullptr;
     collab::CollabStore                             collabStore;
     std::unordered_map<std::string, std::shared_ptr<reply::Data>> collabPayloads;
+    std::optional<collab::DocumentStamp>            hostDocStampOverride;
+    std::optional<i64>                              hostNowMsOverride;
+    std::unordered_set<Guid128, Guid128Hash>        hostAmbiguousGuids;
+    std::unordered_map<Guid128, std::vector<std::string>, Guid128Hash> hostExtraAuthorAllocated;
     u64                                             fieldCasGeneration = 0;
     u64                                             fieldObservedReplayRev = 0;
     std::array<u64, 13>                             fieldObservedRevisions{};
@@ -684,8 +688,51 @@ inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* me
 void bindSplineReply(CommandResult& result, std::string_view name,
                      std::shared_ptr<const SplineCageData> cage, bool editable);
 
+inline std::string collabPayloadKey(std::string_view sid, std::string_view reqId) {
+    std::string k;
+    k.reserve(sid.size() + 1u + reqId.size());
+    k.append(sid);
+    k.push_back('\0');
+    k.append(reqId);
+    return k;
+}
+
+inline FrameValue collabFailureValue(const collab::FailureInfo& e) {
+    auto out = reply::record({{"code", e.code}, {"message", e.message}});
+    if (e.completed) reply::field(out, "completed", true);
+    return out;
+}
+
+inline CommandResult formatCollabReceipt(const collab::RequestRecord& r,
+                                         const std::string& sid,
+                                         const std::string& reqId,
+                                         const std::shared_ptr<reply::Data>& payload,
+                                         bool include,
+                                         bool forceResultAvailable = false) {
+    const char* stateStr = r.state == collab::RequestState::Pending ? "pending"
+                         : r.state == collab::RequestState::Failed  ? "failed"
+                         : "complete";
+    const bool avail = forceResultAvailable || r.resultAvailable;
+    auto out = CommandResult::fields({{"session", sid}, {"requestId", reqId}, {"name", r.name},
+        {"document", r.documentId}, {"finalDocument", r.finalDocumentId.empty() ? r.documentId : r.finalDocumentId},
+        {"state", stateStr},
+        {"startedAt", r.startedAtMs}, {"finishedAt", r.finishedAtMs},
+        {"resultAvailable", avail}});
+    if (r.error) {
+        auto errObj = collabFailureValue(*r.error);
+        if (r.error->completed && include && avail && payload) {
+            reply::field(errObj, "receipt", payload->root);
+        }
+        reply::field(out.value->root, "error", std::move(errObj));
+    } else if (include && avail && payload) {
+        out.value->attach("result", payload);
+    }
+    return out;
+}
+
 void registerCoreAppAndCatalogue(CommandBus& bus, SceneStore& scene);
-void registerCoreDocumentation(CommandBus& bus, SceneStore& scene);
+void registerCoreDocumentation(CommandBus& bus, SceneStore& scene,
+                               const std::shared_ptr<FrameAiSessionState>& state = nullptr);
 void registerCorePluginsReadOnly(CommandBus& bus, const std::shared_ptr<FrameAiSessionState>& state);
 
 void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,

@@ -304,6 +304,11 @@ PARTIAL = {
 
 # Keep proof of retired branches independent of an unchanged command name.
 RETIRED = [
+    ('U13a', WEB, 'ex.frame_wasm_collab_v1(', 'Stateless WASM collaboration wrapper retired in favor of live WasmDocumentSession'),
+    ('U13a', WEB, 'ex.frame_wasm_app_describe_v1(', 'Stateless WASM app.describe wrapper retired in favor of live WasmDocumentSession'),
+    ('U13a', WEB, 'FrameWasmCore.appDescribe()', 'Duplicate JS appDescribe bridge retired in favor of editorSessionDispatch'),
+    ('U13a', WEB, 'const conflict=version=>{if(version!==state().version)', 'Duplicate JS FrameDocumentation.create CAS state machine retired in favor of WasmDocumentSession SceneDocStore'),
+    ('U13a', WEB, 'const stream=crypto.randomUUID(),payloads=new Map(),pendingPromises=new Map();', 'Duplicate JS collab payloads Map & handle wrapper retired in favor of WasmDocumentSession CollabStore'),
     ('U12b', 'native/src/editor/transform_gizmo.cpp', 'constexpr std::array<GizmoMeshSpec, 13> kFrameGizmo3D = {{', 'Duplicate Desktop-only 3D gizmo geometry table superseded by portable gizmo_math::canonical3DGizmoSpecs'),
     ('U12b', 'native/src/editor/transform_gizmo.cpp', 'const f64 gain = 0.005 / static_cast<f64>(std::max(startUiScale_, 0.5f));', 'Divergent Desktop pixel-gain uniform scale superseded by portable world-proportional gizmo_math::evalUniformScaleDelta (D11)'),
     ('U12b', 'native/src/app_frame/viewport_bounds.cpp', 'struct ClipPt { f64 x, y, z, w; };', 'Duplicate Desktop bounds flash 6-plane clipper superseded by portable gizmo_math::clipProjectedBoundsFlash'),

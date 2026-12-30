@@ -45,7 +45,8 @@ CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args, Viewpo
 
 namespace frame::editor::ai_detail {
 
-void registerCoreDocumentation(CommandBus& bus, SceneStore& scene) {
+void registerCoreDocumentation(CommandBus& bus, SceneStore& scene,
+                               const std::shared_ptr<FrameAiSessionState>& state) {
     // =========================================================================
     // 11. Docs (7 canonical tools — exact Web schemas, UTF-16 range & CAS version!)
     // =========================================================================
@@ -100,7 +101,7 @@ void registerCoreDocumentation(CommandBus& bus, SceneStore& scene) {
 
     bus.registerCommand(
         {"docs.inspect", "Inspect Scene Documentation metadata (version, UTF-16 length, undo/redo depth, references, cap)", {}},
-        [&scene, docVersionStr](const CommandArgs&) -> CommandResult {
+        [&scene, state, docVersionStr](const CommandArgs&) -> CommandResult {
             const auto& d = scene.documentation();
             const size_t u16Len = SceneDocStore::utf16CodeUnitCount(d.text());
             const bool exists = !SceneDocStore::isWhitespaceOnly(d.text());
@@ -122,7 +123,10 @@ void registerCoreDocumentation(CommandBus& bus, SceneStore& scene) {
                 auto& row = reply::item(references, reply::object(3));
                 reply::field(row, "line", ref.line);
                 reply::field(row, "hash", text.substr(ref.start, ref.end - ref.start));
-                reply::field(row, "status", doc::referenceStatus(ref.id.has_value(), ref.id && scene.isAlive(scene.findByGuid(*ref.id))));
+                const size_t owners = !ref.id ? 0u
+                    : (state && state->hostAmbiguousGuids.contains(*ref.id)) ? 2u
+                    : (scene.isAlive(scene.findByGuid(*ref.id)) ? 1u : 0u);
+                reply::field(row, "status", doc::referenceStatus(ref.id.has_value(), owners));
             }
             return CommandResult::data(std::move(data));
         });
@@ -144,6 +148,8 @@ void registerCoreDocumentation(CommandBus& bus, SceneStore& scene) {
                                    hash::utf16Units(expected), SceneDocStore::utf16CodeUnitCount(added));
             if (status == doc::Edit::TooLong)
                 return {false, "Documentation offset exceeds uint32", {}, "INVALID_ARGUMENT"};
+            if (status == doc::Edit::Split)
+                return {false, "Replacement splits a Unicode surrogate pair", {}, "INVALID_ARGUMENT"};
             if (status != doc::Edit::Ok)
                 return {false, "Documentation replacement precondition failed", {}, "CONFLICT"};
             const auto units = hash::utf16Units(added);

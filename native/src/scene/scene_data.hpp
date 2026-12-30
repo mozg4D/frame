@@ -264,7 +264,8 @@ struct AuthorEnvelope {
     u32                                           version  = 1;
     u64                                           revision = 0;
     std::unordered_map<std::string, AuthorRecord> records;
-    std::unordered_set<std::string>               retired; // Tombstones (never reused within document!)
+    std::unordered_set<std::string>               retired;      // Tombstones (never reused within document!)
+    std::vector<std::string>                      retiredOrder; // Authored order for wire preservation
 
     size_t ordinalForWrite(const std::string& id) const {
         if (const auto it = records.find(id); it != records.end()) return it->second.ordinal;

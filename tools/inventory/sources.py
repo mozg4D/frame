@@ -18,7 +18,7 @@ def scan_sources():
                                      'native/src', 'native/wasm', 'native/shaders', 'plugins',
                                      'tools/file-*.mjs', 'index.html', 'frame-sw.js', 'native/CMakeLists.txt',
                                      'native/cmake/pack_programs.py']).decode().split('\0')
-    sources = {p: read(p) for p in sorted(set(paths)) if p and '/tests/' not in p and
+    sources = {p: read(p) for p in sorted(set(paths)) if p and '/tests/' not in p and Path(p).exists() and
                (Path(p).name == 'CMakeLists.txt' or Path(p).suffix in
                 {'.cpp', '.h', '.hpp', '.slang', '.js', '.mjs', '.html', '.json', '.cmake', '.py'})}
     html = sources['index.html']

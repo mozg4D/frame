@@ -92,7 +92,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                              collab::DocumentStamp{state->collabDocId, state->collabDocEpoch, 0u, true});
     state->collabPayloads.clear();
 
-    auto nowMs = []() -> i64 {
+    auto nowMs = [state]() -> i64 {
+        if (state->hostNowMsOverride.has_value()) return *state->hostNowMsOverride;
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch()).count();
     };
@@ -131,6 +132,13 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return state->fieldCasGeneration;
     };
     auto currentDocStamp = [state, fieldGeneration]() -> collab::DocumentStamp {
+        if (state->hostDocStampOverride.has_value()) {
+            const auto& s = *state->hostDocStampOverride;
+            state->collabDocId = s.id;
+            state->collabDocEpoch = s.epoch;
+            state->fieldCasGeneration = s.revision;
+            return s;
+        }
         const auto rev = fieldGeneration();
         const auto docGen = state->fieldObservedRevisions[0];
         if (docGen != state->collabObservedDocGen) {
@@ -226,14 +234,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     auto formatReceipt = [](const collab::RequestRecord& r, const std::string& sid,
                             const std::string& reqId, const std::shared_ptr<reply::Data>& payload,
                             bool include) {
-        auto out = CommandResult::fields({{"session", sid}, {"requestId", reqId}, {"name", r.name},
-            {"document", r.documentId}, {"finalDocument", r.finalDocumentId.empty() ? r.documentId : r.finalDocumentId},
-            {"state", r.state == collab::RequestState::Failed ? "failed" : "complete"},
-            {"startedAt", r.startedAtMs}, {"finishedAt", r.finishedAtMs},
-            {"resultAvailable", r.resultAvailable}});
-        if (r.error) reply::field(out.value->root, "error", failureValue(*r.error));
-        else if (include && r.resultAvailable && payload) out.value->attach("result", payload);
-        return out;
+        return formatCollabReceipt(r, sid, reqId, payload, include, false);
     };
 
     bus.registerCommand(
@@ -1430,6 +1431,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 id = scene.findByGuid(guid);
             }
             const bool found = id.isValid() && scene.isAlive(id);
+            if (!root && !detached && guid.isValid() && state->hostAmbiguousGuids.contains(guid)) {
+                return "ambiguous-owner";
+            }
             bool present = false;
             if (!detached && (root || found) && kind->strVal == "record") {
                 const auto* key = ref.findKey("id");
@@ -1492,9 +1496,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         return result;
     };
 
-    auto resolveAuthorOwnerStrict = [resolveOwnerEntity](const std::string& ow, EntityId& outId, Guid128& outGuid, bool& outIsScene) -> CommandResult {
+    auto resolveAuthorOwnerStrict = [state, resolveOwnerEntity](const std::string& ow, EntityId& outId, Guid128& outGuid, bool& outIsScene) -> CommandResult {
         if (!author_rules::isValidOwnerRef(ow)) {
             return {false, "Invalid author owner", {}, "INVALID_ARGUMENT"};
+        }
+        if (ow != "scene") {
+            if (const auto g = Guid128::fromHex(ow); g && state->hostAmbiguousGuids.contains(*g)) {
+                return {false, "Ambiguous native owner", {}, "NOT_FOUND"};
+            }
         }
         if (!resolveOwnerEntity(ow, outId, outGuid, outIsScene)) {
             return {false, "Native owner is missing", {}, "NOT_FOUND"};
@@ -1565,8 +1574,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 const AuthorEnvelope& beforeEnv = curPtr ? *curPtr : emptyEnvelope;
                 const hash::FrameValue prevFv = author::authorEnvelopeValue(beforeEnv);
                 normalizeAuthorNumbers(*records);
+                static const std::vector<std::string> kEmptyAlloc{};
+                const auto ait = state->hostExtraAuthorAllocated.find(guid);
+                const auto& extraAlloc = (ait != state->hostExtraAuthorAllocated.end()) ? ait->second : kEmptyAlloc;
                 const auto plan = author::planAuthorReplace(
-                    prevFv, {}, state->collabDocEpoch, ep->strVal,
+                    prevFv, extraAlloc, state->collabDocEpoch, ep->strVal,
                     static_cast<u64>(rv->dblVal), *records);
                 if (plan.status != author::AuthorStatus::Ok) {
                     const char* code = author::statusErrorCode(plan.status);

@@ -1295,7 +1295,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_u10a_collab_and_app_describe_link_proof(self):
         objs = {'collab_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_tools.cpp'}
-        abis = ['frame_wasm_collab_v1', 'frame_wasm_app_describe_v1']
+        abis = ['frame_wasm_doc_session_dispatch_v1', 'frame_wasm_doc_session_host_v1']
         self.assertEqual(
             require_collab_contract_links(set(), set(), objs, set(abis), abis, set(abis))['wasmExports'],
             abis)
@@ -1304,6 +1304,9 @@ class InventoryTests(unittest.TestCase):
                 require_collab_contract_links(set(), set(), objs, set(abis), abis, set(abis) - {missing})
         with self.assertRaises(ValueError):
             require_collab_contract_links(set(), set(), objs - {'collab_contract.cpp'}, set(abis), abis, set(abis))
+        for retired in ('frame_wasm_collab_v1', 'frame_wasm_app_describe_v1'):
+            with self.assertRaises(ValueError):
+                require_collab_contract_links(set(), set(), objs, set(abis) | {retired}, abis + [retired], set(abis))
 
     def test_u11_final_parity_and_group_b_link_proofs(self):
         cases = [
@@ -1322,7 +1325,8 @@ class InventoryTests(unittest.TestCase):
     def test_u12a_wasm_editor_core_link_proof(self):
         objs = {'command_bus.cpp', 'frame_ai_bridge.cpp', 'frame_ai_tools.cpp', 'frame_ai_views.cpp', 'frame_ai_collaboration.cpp'}
         abis = ['frame_wasm_doc_session_create_v1', 'frame_wasm_doc_session_destroy_v1',
-                'frame_wasm_doc_session_reset_v1', 'frame_wasm_doc_session_dispatch_v1']
+                'frame_wasm_doc_session_reset_v1', 'frame_wasm_doc_session_dispatch_v1',
+                'frame_wasm_doc_session_host_v1']
         proof = require_wasm_editor_core_links(set(), set(), objs, set(abis), abis, set(abis))
         self.assertEqual(proof['wasmExports'], abis)
         for missing in abis:

@@ -1317,15 +1317,17 @@ def require_render_diagnostics_links(pc, web, objects, functions, exports, refs)
 
 
 def require_collab_contract_links(pc, web, objects, functions, exports, refs):
-    """Verify portable C++23 collaboration state machine and app.describe metadata linkage."""
-    abis = ('frame_wasm_collab_v1', 'frame_wasm_app_describe_v1')
+    """Verify portable C++23 collaboration state machine and app.describe metadata via WasmDocumentSession."""
+    abis = ('frame_wasm_doc_session_dispatch_v1', 'frame_wasm_doc_session_host_v1')
+    retired = {'frame_wasm_collab_v1', 'frame_wasm_app_describe_v1'}
     needed_objs = {'collab_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_tools.cpp'}
     linked = functions & set(exports) & refs
-    if (needed_objs - objects or not set(abis) <= linked):
-        raise ValueError('Missing portable collab_contract / app.describe link evidence')
+    if (needed_objs - objects or not set(abis) <= linked or (retired & set(exports))):
+        raise ValueError('Missing portable collab_contract / app.describe link evidence or retired U10a export returned')
     return dict(desktop='frame::editor::collab::CollabStore::beginRun',
                 implementation='frame::editor::collab::CollabStore::beginRun',
                 wasmExports=list(abis),
+                retiredExports=sorted(retired),
                 desktopBeginRunStandalone='frame::editor::collab::CollabStore::beginRun' in pc,
                 desktopClaimStandalone='frame::editor::collab::CollabStore::claim' in pc,
                 desktopDescribeStandalone='frame::editor::collab::appDescribeMeta' in pc,
@@ -1473,7 +1475,8 @@ def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs):
     abis = ('frame_wasm_doc_session_create_v1',
             'frame_wasm_doc_session_destroy_v1',
             'frame_wasm_doc_session_reset_v1',
-            'frame_wasm_doc_session_dispatch_v1')
+            'frame_wasm_doc_session_dispatch_v1',
+            'frame_wasm_doc_session_host_v1')
     linked = functions & set(exports) & refs
     if (needed_objs - objects or not set(abis) <= linked):
         raise ValueError('Missing live WASM FrameWasmDocument / frame_editor link evidence')

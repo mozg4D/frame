@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-fUZJ1a7cPCw6dOM9z5igZnntp1qdVSEdUD3GGiw9UXE=">
-<meta name="frame-version" content="2026 30 dec 14:30">
+<meta name="frame-wasm" content="sha256-ktdpCcmBwTh4P2vxWDGZIhDsndqkz+mWjSgfKL25pzU=">
+<meta name="frame-version" content="2026 30 dec 15:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13250,31 +13250,94 @@ const FrameAuthorData=(()=>{
    if (!hit) error('Native owner is missing', 'NOT_FOUND');
    return hit;
  }
+ let authorDocSession = 0;
+ const authorSessionAnchor = {}, syncedAuthorEnvs = new Map();
+ const authorSessionGc = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(h => {
+   try { if (h && globalThis.frameWasm?.isReady?.()) globalThis.frameWasm.editorSessionDestroy(h); } catch {}
+ }) : null;
+ function ensureAuthorSession() {
+   if (!authorDocSession) {
+     authorDocSession = globalThis.frameWasm.editorSessionCreate();
+     syncedAuthorEnvs.clear();
+     authorSessionGc?.register(authorSessionAnchor, authorDocSession);
+   }
+   return authorDocSession;
+ }
+ function pushAuthorEnv(envelopes, tok, env) {
+   const val = env ?? null;
+   if ((val === null || admitted.has(val)) && syncedAuthorEnvs.has(tok) && syncedAuthorEnvs.get(tok) === val) return;
+   syncedAuthorEnvs.set(tok, val);
+   envelopes.push([tok, val]);
+ }
+ function syncAuthorScope(value, inspectRefs = false) {
+   const h = ensureAuthorSession();
+   globalThis.frameWasm.editorSessionHost(h, 0, {
+     document: { id: documentToken, epoch, revision: generation, ready: documentReady }, nowMs: 0
+   }, FrameValue);
+   const present = [], absent = [], ambiguous = [], envelopes = [], allocs = [];
+   const rootEnv = root();
+   let targetEnv = null;
+   if (value === 'scene') {
+     targetEnv = rootEnv;
+     pushAuthorEnv(envelopes, 'scene', rootEnv);
+     const ids = allocations.get('scene');
+     if (ids?.size) allocs.push(['scene', [...ids]]);
+   } else if (owner(value)) {
+     const matches = nodes.filter(n => n.nativeHash === value);
+     if (!matches.length) absent.push(value);
+     else if (matches.length > 1) ambiguous.push(value);
+     else {
+       present.push(value);
+       targetEnv = envelope(matches[0].authorData);
+       pushAuthorEnv(envelopes, value, targetEnv);
+       const ids = allocations.get(value);
+       if (ids?.size) allocs.push([value, [...ids]]);
+     }
+   }
+   let byHash = null;
+   if (inspectRefs && targetEnv) {
+     const requested = new Set();
+     let needsScene = false;
+     for (const { refs } of targetEnv.records)
+       for (const ref of refs) {
+         if (ref.unresolved) continue;
+         if (ref.owner === 'scene') needsScene = true;
+         else requested.add(ref.owner);
+       }
+     if (needsScene && value !== 'scene') pushAuthorEnv(envelopes, 'scene', rootEnv);
+     byHash = requested.size ? frameOwnersFor(requested) : new Map();
+     for (const hash of requested) {
+       const m = byHash.get(hash) || [];
+       if (!m.length) absent.push(hash);
+       else if (m.length > 1) ambiguous.push(hash);
+       else {
+         present.push(hash);
+         if (hash !== value) pushAuthorEnv(envelopes, hash, m[0].authorData || null);
+       }
+     }
+   }
+   globalThis.frameWasm.editorSessionHost(h, 3, { present, absent, ambiguous, envelopes, allocations: allocs }, FrameValue);
+   return { h, byHash };
+ }
+ function dispatchAuthor(h, cmd, args) {
+   const res = globalThis.frameWasm.editorSessionDispatch(h, cmd, args, FrameValue);
+   if (!res.ok) error(res.message || 'Invalid author data', res.code || 'INVALID_ARGUMENT');
+   return res.data;
+ }
  function get(value) {
    if (!owner(value)) error('Invalid author owner');
-   const data = value === 'scene' ? root() : envelope(resolveOwner(value).authorData);
-   return {epoch, owner:value, data:data ? structuredClone(data) : empty(), runtime:'managed'};
+   const { h } = syncAuthorScope(value, false);
+   return dispatchAuthor(h, 'authorData.get', { owner: value });
  }
  function replace(value, expected, records) {
    keys(expected, ['epoch', 'revision']);
-   const state = expected.epoch === epoch && get(value);
-   if (!state || expected.revision !== state.data.revision)
-     error('Author data changed; read current revision', 'CONFLICT');
-   const previous = state.data, cleanRecords = json(records), ids = allocations.get(value);
-   // The planner already has every ID in previous. Transmit a distinct ledger only when needed.
-   const extra = !includesReservations(previous, ids);
-   const req = {
-     previous,
-     allocated: extra ? [...ids] : [],
-     currentEpoch: epoch,
-     expectedEpoch: expected.epoch,
-     expectedRevision: expected.revision,
-     records: cleanRecords
-   };
-   const res = decodeWasm(globalThis.frameWasm.authorPlanReplace(FrameValue.encode(req)));
-   if (res.status !== 0) error(res.error, res.code || 'INVALID_ARGUMENT');
-   if (!res.changed) return state;
-   const next = envelope(res.next), target = value === 'scene' ? null : resolveOwner(value),
+   const cleanRecords = json(records);
+   const beforeRev = value === 'scene' ? (root()?.revision ?? 0) : (nodes.find(n => n.nativeHash === value)?.authorData?.revision ?? 0);
+   const { h } = syncAuthorScope(value, false);
+   syncedAuthorEnvs.delete(value);
+   const res = dispatchAuthor(h, 'authorData.replace', { owner: value, expected, records: cleanRecords });
+   if (res.data.revision === beforeRev) return res;
+   const next = envelope(res.data), target = value === 'scene' ? null : resolveOwner(value),
      publish = reservationPlan([[value, next]], allocations, true);
    commit(() => {
        if (target) target.authorData = next;
@@ -13282,8 +13345,9 @@ const FrameAuthorData=(()=>{
        publish();
        if (!target) notify('records');
      }, false);
+   syncedAuthorEnvs.set(value, next);
    frameSyncEngineVisibility();
-   return get(value);
+   return res;
  }
  function availability(ref, context = null) {
    const scene=ref.owner==='scene',matches=scene||ref.unresolved?null:
@@ -13305,19 +13369,19 @@ const FrameAuthorData=(()=>{
    return {status:status||FrameFields.descriptor(n,ref.field).availability};
  }
  function inspect(value) {
-   const state = get(value), requested = new Set();
-   for (const {refs} of state.data.records)
-     for (const ref of refs)
-       if (!ref.unresolved && ref.owner !== 'scene') requested.add(ref.owner);
-   const context = {
-     owners: frameOwnersFor(requested), records: new Map(),
-     root: new Set((value === 'scene' ? state.data : root())?.records.map(r => r.id) || [])
-   };
-   return {
-     ...state,
-     references: state.data.records.flatMap(r => r.refs.map((ref, index) =>
-           ({ record: r.id, index, ref, ...availability(ref, context) })))
-   };
+   if (!owner(value)) error('Invalid author owner');
+   const { h, byHash } = syncAuthorScope(value, true);
+   const res = dispatchAuthor(h, 'authorData.inspect', { owner: value });
+   if (byHash) {
+     for (const row of res.references) {
+       if (row.ref.kind === 'field' && !row.ref.unresolved && row.ref.owner !== 'scene' &&
+           !['ambiguous-owner', 'missing-owner', 'unresolved-reference', 'invalid-reference'].includes(row.status)) {
+         const m = byHash.get(row.ref.owner);
+         if (m?.length === 1) row.status = FrameFields.descriptor(m[0], row.ref.field).availability;
+       }
+     }
+   }
+   return res;
  }
  return Object.freeze({
      json,
@@ -13920,65 +13984,52 @@ const FrameDocumentation=(()=>{
    }
    return out + incoming.slice(from);
  };
- function create({read,write,objects=()=>[],notify=()=>{},newEpoch=()=>crypto.randomUUID()}){
-  let epoch=newEpoch(),revision=0;
-  const state=()=>({text:read(),version:epoch+':'+revision});
-  const valid=normalize;
-  const conflict=version=>{if(version!==state().version)throw Object.assign(Error('Documentation changed; read current version before editing'),{code:'CONFLICT'});};
-  const set=(text,version)=>{conflict(version);text=valid(text);if(text!==read()){write(text);revision++;notify(state());}return state();};
-  return {
-    get: state,
-    reset() {
-      epoch = newEpoch();
-      revision = 0;
-      notify(state());
-    },
-    create({ text, version }) {
-      conflict(version);
-      if (read()) throw Error('Documentation already exists');
-      return set(text, version);
-    },
-    update({ text, version }) {
-      return set(text, version); },
-    delete ({ version }) {
-      return set('', version); },
-    replace({ start, end, expected, text, version }) {
-      conflict(version);
-      const before = read();
-      if (typeof text !== 'string') throw Error('Invalid replacement');
-      const valid = Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 &&
-        end <= before.length && end >= start && typeof expected === 'string';
-      const status = valid ? globalThis.frameWasm.documentation(0, before, expected, start, end, text.length)[0] : 0;
-      if (!status) throw Object.assign(Error('Documentation replacement precondition failed'), { code: 'CONFLICT' });
-      if (status === 2) throw Error('Replacement splits a Unicode surrogate pair');
-      if (status !== 1) throw Error('Invalid documentation text');
-      return set(before.slice(0, start) + text + before.slice(end), version);
-    },
-    search({ query }) {
-      if (typeof query !== 'string' || !query.length) throw Error('Nonempty literal search required');
-      const s = state(), rows = globalThis.frameWasm.documentation(1, s.text, query), matches = [];
-      for (let i = 1; i < rows.length; i++) matches.push({start: rows[i], end: rows[i] + query.length});
-      return { version: s.version, matches, truncated: !!rows[0] };
-    },
-    inspect() {
-      const s = state(), refs = [], rows = globalThis.frameWasm.documentation(2, s.text);
-      const counts = new Map();
-      for (let i = 0; i < rows.length; i += 4) {
-        const hash = s.text.slice(rows[i+1], rows[i+2]);
-        if (rows[i+3]) counts.set(hash.toLowerCase(), 0);
-        refs.push({line: rows[i], hash, status: null});
-      }
-      if (counts.size) for (const {nativeHash: id} of objects()) {
-        const count = counts.get(id);
-        if (count !== undefined) counts.set(id, count + 1);
-      }
-      for (let i = 0; i < refs.length; ++i) {
-        const valid = rows[4*i+3];
-        refs[i].status = globalThis.frameWasm.docReferenceStatus(valid, valid && counts.get(refs[i].hash.toLowerCase()));
-      }
-      return { version: s.version, exists: !!s.text, length: s.text.length, references: refs };
-    }
+ function create({read,write,objects=()=>[],notify=()=>{},sessionHandle=null}){
+  let handle=0,initialized=false;
+  const gc=typeof FinalizationRegistry==='function'?new FinalizationRegistry(h=>{
+    try{if(h&&globalThis.frameWasm?.isReady?.())globalThis.frameWasm.editorSessionDestroy(h);}catch{}
+  }):null;
+  const resolveHandle=()=>{
+    if(handle)return handle;
+    const ext=typeof sessionHandle==='function'?sessionHandle():sessionHandle;
+    if(ext){handle=ext>>>0;return handle;}
+    handle=globalThis.frameWasm.editorSessionCreate();gc?.register(api,handle);return handle;
   };
+  const ensure=()=>{
+    const w=globalThis.frameWasm,h=resolveHandle();
+    if(!initialized){initialized=true;w.editorSessionHost(h,2,{text:read()});}
+    return h;
+  };
+  const dispatch=(cmd,args={},syncObjs=false)=>{
+    const w=globalThis.frameWasm,h=ensure();
+    if(syncObjs)w.editorSessionHost(h,1,{owners:objects().map(o=>({hash:o.nativeHash||'',parentHash:''}))});
+    const res=w.editorSessionDispatch(h,cmd,args);
+    if(!res.ok)throw Object.assign(Error(res.message||'Documentation error'),{code:res.code||'INVALID_ARGUMENT'});
+    return res.data;
+  };
+  const mutate=(cmd,args={})=>{
+    const prev=dispatch('docs.get').version,next=dispatch(cmd,args);
+    if(next.version!==prev){write(next.text);notify(next);}
+    return next;
+  };
+  const api={
+    get:()=>!globalThis.frameWasm?.isReady?.()?{version:'0:0',revision:0,text:read()}:dispatch('docs.get'),
+    reset(){
+      const w=globalThis.frameWasm;
+      if(!w?.isReady?.()){initialized=false;return {version:'0:0',revision:0,text:read()};}
+      const h=resolveHandle();
+      initialized=true;
+      const next=w.editorSessionHost(h,2,{text:read()}).data;
+      notify(next);return next;
+    },
+    create:a=>mutate('docs.create',a),
+    update:a=>mutate('docs.update',a),
+    delete:a=>mutate('docs.delete',a),
+    replace:a=>mutate('docs.replace',a),
+    search:a=>dispatch('docs.search',a),
+    inspect:()=>dispatch('docs.inspect',{},true)
+  };
+  return api;
  }
  return {create,normalize,merge};
 })();
@@ -45245,125 +45296,6 @@ const {FrameWasmCore,measureClearance}=(()=>{
       }
       throw Error('Unsupported diagnosticsView kind');
     },
-    collab(op,opts={}){
-      requireReady();stats.pureAnimOps++;
-      const doc=opts.document||{id:'',epoch:'',revision:0,ready:true};
-      const w=Writer(256);
-      const wUtf8=s=>{
-        const str=String(s);
-        if(!str.isWellFormed()){w.u32(1);w.raw(new Uint8Array([0xff]));return;}
-        w.str(str);
-      };
-      w.tag('COL1');w.u32(op>>>0);w.u32((opts.handle??0)>>>0);w.f64(Number(opts.nowMs??0));
-      w.str(doc.id??'');w.str(doc.epoch??'');w.f64(Number(doc.revision??0));w.u8(doc.ready===false?0:1);
-      const wStrs=list=>{const a=list||[];w.u32(a.length);for(const s of a)wUtf8(s);};
-      const wOwners=list=>{const a=list||[];w.u32(a.length);for(const o of a){w.str(o.hash??'');w.str(o.parentHash??o.parent??'');}};
-      if(op===0){w.str(opts.streamId??'');}
-      else if(op===3){w.str(opts.sessionId??'');wUtf8(opts.name??'');wUtf8(opts.task??'');w.f64(Number(opts.ttlSeconds??1800));}
-      else if(op===4){
-        const m=(opts.name!==undefined?1:0)|(opts.task!==undefined?2:0)|(opts.ttlSeconds!==undefined?4:0);
-        w.str(opts.sessionId??'');w.u8(m);wUtf8(opts.name??'');wUtf8(opts.task??'');w.f64(Number(opts.ttlSeconds??1800));
-      }else if(op===5){w.str(opts.sessionId??'');}
-      else if(op===6){w.f64(Number(opts.offset??0));w.f64(Number(opts.limit??100));}
-      else if(op===7){
-        w.str(opts.filterSession??'');
-        w.u8((opts.hasIds?1:0)|(opts.descendants!==false?2:0));
-        wStrs(opts.ids);wOwners(opts.owners);
-        w.f64(Number(opts.offset??0));w.f64(Number(opts.limit??100));
-      }else if(op===8){
-        w.str(opts.sessionId??'');w.str(opts.claimId??'');
-        w.u8((opts.task!==undefined?1:0)|(opts.descendants!==false?2:0));
-        wUtf8(opts.task??'');wStrs(opts.ids);wOwners(opts.owners);
-      }else if(op===9){w.str(opts.sessionId??'');w.str(opts.claimId??'');}
-      else if(op===10){w.str(opts.sessionId??'');w.str(opts.to??'');wUtf8(opts.text??'');}
-      else if(op===11){w.str(opts.sessionId??'');w.str(opts.stream??'');w.f64(Number(opts.after??0));w.f64(Number(opts.limit??100));}
-      else if(op===12){
-        const key=opts.keyBytes instanceof Uint8Array?opts.keyBytes:new Uint8Array(0);
-        w.str(opts.sessionId??'');wUtf8(opts.requestId??'');w.str(opts.name??'');
-        w.u8((opts.hasDocument?1:0)|(opts.hasExpected?2:0));
-        w.str(opts.documentPin??'');w.str(opts.expectedEpoch??'');w.f64(Number(opts.expectedRevision??0));
-        w.u32(key.byteLength);w.raw(key);
-      }else if(op===13){
-        w.str(opts.sessionId??'');w.str(opts.initialDocumentId??'');
-        w.u8((opts.hasExpected?1:0)|(opts.started?2:0));
-        w.str(opts.expectedEpoch??'');w.f64(Number(opts.expectedRevision??0));
-      }else if(op===14){
-        w.str(opts.sessionId??'');w.str(opts.requestId??'');
-        w.u8((opts.ok?1:0)|(opts.errorCompleted?2:0));
-        w.str(opts.errorCode??'');w.str(opts.errorMessage??'');w.u32((opts.payloadBytes??0)>>>0);
-      }else if(op===15){w.str(opts.sessionId??'');w.str(opts.requestId??'');}
-      else if(op===16){
-        w.u8((opts.phase??0)&3);w.str(opts.name??'');w.str(opts.sessionId??'');
-        w.str(opts.requestId??'');w.str(opts.errorCode??'');wStrs(opts.targets);
-      }
-      const r=Reader(callBytes((p,n)=>ex.frame_wasm_collab_v1(p,n),w.finish()));
-      r.expectTag('COLO');
-      const status=r.u32(),error=r.str(),handle=r.u32(),stream=r.str(),cursor=r.f64();
-      const outDoc={id:r.str(),epoch:r.str(),revision:r.f64(),ready:r.u8()!==0};
-      const evCount=r.u32(),evicted=new Array(evCount);
-      for(let i=0;i<evCount;i++)evicted[i]={sessionId:r.str(),requestId:r.str()};
-      const rStrs=()=>{const n=r.u32(),a=new Array(n);for(let i=0;i<n;i++)a[i]=r.str();return a;};
-      const rPart=()=>({id:r.str(),name:r.str(),task:r.str(),lastSeenAt:r.f64(),expiresAt:r.f64(),pending:r.u32()});
-      const rClaim=()=>({id:r.str(),session:r.str(),roots:rStrs(),descendants:r.u8()!==0,task:r.str(),createdAt:r.f64(),missing:rStrs()});
-      const rFail=()=>{if(!r.u8())return null;const code=r.str(),message=r.str(),completed=r.u8()!==0;return completed?{code,message,completed:true}:{code,message};};
-      const rRec=()=>{
-        const name=r.str(),document=r.str(),finalDocument=r.str(),st=r.u8();
-        const startedAt=r.f64(),finishedAt=r.f64(),resultAvailable=r.u8()!==0,err=rFail();
-        return {name,document,finalDocument,state:st===0?'pending':st===1?'complete':'failed',startedAt,finishedAt,resultAvailable,error:err};
-      };
-      const res={status,error,handle,stream,cursor,document:outDoc,evicted};
-      if(status!==0)return res;
-      if(op===3||op===4)res.participant=rPart();
-      else if(op===5)res.left=r.u8()!==0;
-      else if(op===6){
-        res.total=r.u32();const hasNext=r.u8()!==0,nextOff=r.u32();
-        res.nextOffset=hasNext?nextOff:null;
-        const n=r.u32();res.items=new Array(n);for(let i=0;i<n;i++)res.items[i]=rPart();
-      }else if(op===7){
-        res.total=r.u32();const hasNext=r.u8()!==0,nextOff=r.u32();
-        res.nextOffset=hasNext?nextOff:null;
-        const n=r.u32();res.items=new Array(n);for(let i=0;i<n;i++)res.items[i]=rClaim();
-      }else if(op===8){
-        res.claim=rClaim();const n=r.u32();res.overlaps=new Array(n);for(let i=0;i<n;i++)res.overlaps[i]=rClaim();
-      }else if(op===9)res.released=rStrs();
-      else if(op===10)res.messageCursor=r.f64();
-      else if(op===11){
-        res.nextCursor=r.f64();const fl=r.u8();
-        res.hasMore=(fl&1)!==0;res.truncated=(fl&2)!==0;res.reset=(fl&4)!==0;
-        const n=r.u32();res.events=new Array(n);
-        for(let i=0;i<n;i++){
-          const c=r.f64(),t=r.f64(),type=r.str(),dId=r.str(),sId=r.str(),toId=r.str(),k=r.u8();
-          const ev={cursor:c,time:t,type,document:dId};
-          if(sId)ev.session=sId;
-          if(k===0){ev.name=r.str();ev.task=r.str();}
-          else if(k===1){ev.reason=r.str();}
-          else if(k===2){ev.releasedClaims=r.u32();}
-          else if(k===3){ev.epoch=r.str();ev.revision=r.f64();}
-          else if(k===4){ev.name=r.str();const req=r.str(),code=r.str();ev.targets=rStrs();ev.session=sId||null;ev.requestId=sId?req:null;if(code)ev.code=code;}
-          else if(k===5){ev.claim=r.str();ev.task=r.str();ev.rootCount=r.u32();ev.roots=rStrs();}
-          else if(k===6){ev.count=r.u32();ev.claims=rStrs();}
-          else if(k===7){ev.to=toId||null;ev.text=r.str();}
-          else if(k===8){ev.requestId=r.str();ev.name=r.str();const fail=rFail();if(fail)ev.error=fail;else if(type==='request.complete')ev.error=null;}
-          res.events[i]=ev;
-        }
-      }else if(op===12){
-        res.kind=r.u8();res.stale=r.u8()!==0;res.initialDocumentId=r.str();res.receipt=rRec();
-      }else if(op===14){
-        res.receipt=rRec();res.retained=r.u8()!==0;
-      }else if(op===15){
-        res.receipt=rRec();
-      }
-      return res;
-    },
-    appDescribe(){
-      requireReady();
-      const w=Writer(4);w.tag('APPD');
-      const r=Reader(callBytes((p,n)=>ex.frame_wasm_app_describe_v1(p,n),w.finish()));
-      r.expectTag('APPO');
-      const version=r.str(),units=r.str(),n=r.u32(),notes=new Array(n);
-      for(let i=0;i<n;i++)notes[i]=r.str();
-      return {version,units,notes};
-    },
     editorSessionCreate(){
       requireReady();
       const h=ex.frame_wasm_doc_session_create_v1()>>>0;
@@ -45387,8 +45319,9 @@ const {FrameWasmCore,measureClearance}=(()=>{
     },
     editorSessionDispatch(handle,cmdName,args,valuesCodec){
       requireReady();
-      const codec=valuesCodec||(typeof FrameHash!=='undefined'?FrameHash.values:null);
+      const codec=valuesCodec||(typeof FrameHash!=='undefined'?FrameHash.values:typeof FrameValue!=='undefined'?FrameValue:null);
       if(!codec)throw Error('FrameValue codec unavailable');
+      const decodeFv=u=>{try{return codec.decode(u);}catch(e){if(e?.message==='Invalid HASH value bytes'&&u instanceof Uint8Array){const T=codec.encode(null).constructor;return codec.decode(new T(u));}throw e;}};
       const cmdBytes=te.encode(String(cmdName||''));
       const argsBytes=codec.encode(args??{});
       const cp=ex.frame_wasm_alloc(cmdBytes.length);
@@ -45409,8 +45342,56 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const r=Reader(bytes);
       r.expectTag('FDS1');
       const ok=r.u8()!==0,code=r.str(),message=r.str(),hasData=r.u8()!==0,fvLen=r.u32();
-      const data=hasData&&fvLen?codec.decode(r.sub(fvLen)):null;
+      const data=hasData&&fvLen?decodeFv(r.sub(fvLen)):null;
       return {ok,code,message,data};
+    },
+    editorSessionHost(handle,op,opts={},valuesCodec=null){
+      requireReady();
+      const codec=valuesCodec||(typeof FrameHash!=='undefined'?FrameHash.values:typeof FrameValue!=='undefined'?FrameValue:null);
+      const decodeFv=u=>{try{return codec.decode(u);}catch(e){if(e?.message==='Invalid HASH value bytes'&&u instanceof Uint8Array){const T=codec.encode(null).constructor;return codec.decode(new T(u));}throw e;}};
+      const w=Writer(256);
+      const wUtf8=s=>{const str=String(s??'');if(!str.isWellFormed()){w.u32(1);w.raw(new Uint8Array([0xff]));return;}w.str(str);};
+      if(op===0){
+        const d=opts.document||{id:'',epoch:'',revision:0,ready:true};
+        w.str(d.id??'');w.str(d.epoch??'');w.f64(Number(d.revision??0));w.u8(d.ready===false?0:1);w.f64(Number(opts.nowMs??0));
+      }else if(op===1){
+        const rows=opts.owners||[];w.u32(rows.length);
+        for(const o of rows){w.str(o.hash??'');w.str(o.parentHash??o.parent??'');}
+      }else if(op===2){
+        const fv=codec.encode(String(opts.text??''));w.u32(fv.byteLength);w.raw(fv);
+      }else if(op===3){
+        const fv=codec.encode(opts);w.u32(fv.byteLength);w.raw(fv);
+      }else if(op===4){
+        const key=opts.keyBytes instanceof Uint8Array?opts.keyBytes:new Uint8Array(0);
+        w.str(opts.sessionId??'');wUtf8(opts.requestId??'');wUtf8(opts.name??'');
+        w.u32(key.byteLength);w.raw(key);
+        w.u8(opts.hasDocument?1:0);wUtf8(opts.documentPin??'');
+        w.u8(opts.hasExpected?1:0);wUtf8(opts.expectedEpoch??'');w.f64(Number(opts.expectedRevision??0));
+      }else if(op===5){
+        w.str(opts.sessionId??'');w.str(opts.initialDocumentId??'');
+        w.u8(opts.hasExpected?1:0);w.u8(opts.started?1:0);
+        wUtf8(opts.expectedEpoch??'');w.f64(Number(opts.expectedRevision??0));
+      }else if(op===6){
+        const hasPay=opts.hasPayload?1:0,fv=hasPay?codec.encode(opts.payload):new Uint8Array(0);
+        w.str(opts.sessionId??'');w.str(opts.requestId??'');
+        w.u8(opts.ok?1:0);w.str(opts.errorCode??'');w.str(opts.errorMessage??'');
+        w.u8(opts.errorCompleted?1:0);w.f64(Number(opts.payloadBytes??0));
+        w.u8(hasPay);w.u32(fv.byteLength);w.raw(fv);
+      }else if(op===7){
+        const targets=opts.targets||[];
+        w.u8((opts.phase??0)&3);w.str(opts.name??'');w.str(opts.sessionId??'');
+        w.str(opts.requestId??'');w.str(opts.errorCode??'');w.u32(targets.length);
+        for(const t of targets)wUtf8(t);
+      }else throw Error('Unsupported editorSessionHost op');
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_doc_session_host_v1(handle>>>0,op>>>0,p,n),w.finish()));
+      r.expectTag('FDH1');
+      const ok=r.u8()!==0,code=r.str(),message=r.str();
+      const out={ok,code,message};
+      if(!ok)return out;
+      if(op===2){const n=r.u32();out.data=n?decodeFv(r.sub(n)):null;}
+      else if(op===4){out.kind=r.u8();out.initialDocumentId=r.str();out.stale=r.u8()!==0;const hasRec=r.u8()!==0,n=r.u32();out.receipt=hasRec&&n?decodeFv(r.sub(n)):null;}
+      else if(op===6){out.retained=r.u8()!==0;const n=r.u32();out.receipt=n?decodeFv(r.sub(n)):null;}
+      return out;
     },
     marqueeClip6P(a,b,planes){
       requireReady();
@@ -79193,144 +79174,87 @@ return splinePipelinePromise;
       renderer.device.queue.writeBuffer(buffer,0,weights);return buffer;
     }
 
-    // Ephemeral, advisory coordination backed by portable C++23 CollabStore (frame_wasm_collab_v1).
-    function createFrameCollaboration({getDocument,getOwners,invoke,clock=Date.now}){
-      const bytes=4*1024*1024,policy=Object.freeze({defaultTTLSeconds:1800,eventHistory:bytes/256,resultHistory:bytes/128,
-        eventBytes:bytes,resultBytes:bytes,singleResultBytes:bytes,advisory:true});
-      const stream=crypto.randomUUID(),payloads=new Map(),pendingPromises=new Map();
-      const codes=['','INVALID_ARGUMENT','SESSION_EXPIRED','NOT_FOUND','NOT_OWNER','CONFLICT','REQUEST_ID_REUSED'];
-      const problem=(code,message)=>{throw Object.assign(Error(message),{code});},clone=structuredClone;
+    // Ephemeral, advisory coordination backed directly by live WASM WasmDocumentSession (CommandBus + CollabStore).
+    function createFrameCollaboration({getDocument,getOwners,invoke,clock=Date.now,sessionHandle=0}){
+      const maxBytes=4*1024*1024,pendingPromises=new Map();
+      const problem=(code,message)=>{throw Object.assign(Error(message),{code});};
       const pKey=(sid,reqId)=>sid+'\0'+reqId;
-      let handle=0;
+      const clean=o=>Object.fromEntries(Object.entries(o||{}).filter(([,v])=>v!==undefined));
+      let handle=sessionHandle>>>0;
       const storeGc=typeof FinalizationRegistry==='function'?new FinalizationRegistry(h=>{
-        try{if(h&&FrameWasmCore.isReady?.())FrameWasmCore.collab(1,{handle:h,nowMs:0,document:{id:'',epoch:'',revision:0,ready:true}});}catch{}
+        try{if(h&&FrameWasmCore.isReady?.())FrameWasmCore.editorSessionDestroy(h);}catch{}
       }):null;
-      const ensureStore=()=>{
-        if(!handle){
-          const created=FrameWasmCore.collab(0,{streamId:stream,nowMs:clock(),document:getDocument()});
-          handle=created.handle;
-          storeGc?.register(apiObj,handle);
-        }
+      const ensureSession=()=>{
+        if(!handle){handle=FrameWasmCore.editorSessionCreate();storeGc?.register(apiObj,handle);}
         return handle;
       };
-      const prune=evicted=>{for(const k of evicted||[])payloads.delete(pKey(k.sessionId,k.requestId));};
-      const exec=(op,opts={})=>{
-        const res=FrameWasmCore.collab(op,{...opts,handle:ensureStore(),nowMs:clock(),document:getDocument()});
-        prune(res.evicted);
-        if(res.status!==0)problem(codes[res.status]||'INVALID_ARGUMENT',res.error||'Collaboration error');
-        return res;
-      };
-      const owners=()=>{
+      const syncStamp=()=>FrameWasmCore.editorSessionHost(ensureSession(),0,{document:getDocument(),nowMs:clock()},FrameValue);
+      const syncOwners=()=>{
         const rows=getOwners(),byId=new Map(rows.map(n=>[n.id,n.hash]));
-        return rows.map(n=>({hash:n.hash,parentHash:byId.get(n.parent)||n.parent||''}));
+        FrameWasmCore.editorSessionHost(ensureSession(),1,{owners:rows.map(n=>({hash:n.hash,parentHash:byId.get(n.parent)||n.parent||''}))},FrameValue);
       };
-      const prefix=res=>({stream:res.stream,cursor:res.cursor,document:clone(res.document),policy});
-      const formatReceipt=(sid,reqId,rec,includeResult=true)=>{
-        const out={
-          session:sid,requestId:reqId,name:rec.name,document:rec.document,finalDocument:rec.finalDocument,
-          state:rec.state,startedAt:rec.startedAt,finishedAt:rec.finishedAt,resultAvailable:rec.resultAvailable
-        };
-        if(rec.error)out.error=clone(rec.error);
-        const saved=payloads.get(pKey(sid,reqId));
-        if(includeResult&&rec.resultAvailable&&saved)Object.assign(out,clone(saved));
-        return out;
+      const dispatch=(cmd,args,needOwners=false)=>{
+        syncStamp();
+        if(needOwners)syncOwners();
+        const res=FrameWasmCore.editorSessionDispatch(ensureSession(),cmd,clean(args),FrameValue);
+        if(!res.ok)problem(res.code||'INVALID_ARGUMENT',res.message||'Collaboration error');
+        return res.data;
       };
-      function join(a){
-        const res=exec(3,{sessionId:crypto.randomUUID(),name:a.name,task:a.task||'',ttlSeconds:a.ttlSeconds??policy.defaultTTLSeconds});
-        return {...prefix(res),participant:res.participant};
-      }
-      function update(a){
-        const res=exec(4,{sessionId:a.session,name:a.name,task:a.task,ttlSeconds:a.ttlSeconds});
-        return {...prefix(res),participant:res.participant};
-      }
-      function leave(a){
-        const res=exec(5,{sessionId:a.session});
-        return {left:res.left};
-      }
-      function participants(a){
-        const res=exec(6,{offset:a.offset??0,limit:a.limit??100});
-        return {...prefix(res),items:res.items,total:res.total,nextOffset:res.nextOffset};
-      }
-      function listClaims(a){
-        if(a.ids!==undefined&&(!Array.isArray(a.ids)||a.ids.some(x=>typeof x!=='string')))
-          problem('INVALID_ARGUMENT','Claim IDs must be strings');
-        const res=exec(7,{filterSession:a.session||'',hasIds:a.ids!==undefined,ids:a.ids||[],descendants:a.descendants!==false,
-          owners:owners(),offset:a.offset??0,limit:a.limit??100});
-        return {...prefix(res),items:res.items,total:res.total,nextOffset:res.nextOffset};
-      }
-      function claim(a){
-        if(!Array.isArray(a.ids)||a.ids.some(x=>typeof x!=='string'))
-          problem('INVALID_ARGUMENT','Claim IDs must be strings');
-        const res=exec(8,{sessionId:a.session,claimId:crypto.randomUUID(),task:a.task,descendants:a.descendants!==false,
-          ids:a.ids||[],owners:owners()});
-        return {claim:res.claim,advisory:true,overlaps:res.overlaps,overlapCount:res.overlaps.length};
-      }
-      function release(a){
-        const res=exec(9,{sessionId:a.session,claimId:a.claim||''});
-        return {released:res.released};
-      }
-      function message(a){
-        const res=exec(10,{sessionId:a.session,to:a.to||'',text:a.text});
-        return {cursor:res.messageCursor,delivered:true};
-      }
-      function readEvents(a){
-        const res=exec(11,{sessionId:a.session||'',stream:a.stream||'',after:a.after??0,limit:a.limit??100});
-        return {...prefix(res),events:res.events,nextCursor:res.nextCursor,hasMore:res.hasMore,truncated:res.truncated,reset:res.reset};
-      }
       async function run(a,parentGuard){
         parentGuard?.();
         let keyBytes;
         try{keyBytes=FrameValue.encode([a.name,a.args||{},a.document??null,a.expected],null,true);}
         catch{problem('INVALID_ARGUMENT','Attributed command arguments must be acyclic JSON');}
-        const beg=exec(12,{
+        const h=ensureSession();
+        syncStamp();
+        const beg=FrameWasmCore.editorSessionHost(h,4,{
           sessionId:a.session,requestId:a.requestId,name:a.name,keyBytes,
           hasDocument:a.document!==undefined,documentPin:a.document??'',
           hasExpected:a.expected!==undefined,expectedEpoch:a.expected?.epoch??'',expectedRevision:a.expected?.revision??0
-        });
+        },FrameValue);
+        if(!beg.ok)problem(beg.code||'INVALID_ARGUMENT',beg.message||'Collaboration error');
         const k=pKey(a.session,a.requestId);
         if(beg.kind===1){
           const live=pendingPromises.get(k);
           if(live)return await live;
-          return request({session:a.session,requestId:a.requestId,includeResult:true});
+          return dispatch('collab.request',{session:a.session,requestId:a.requestId,includeResult:true});
         }
-        if(beg.kind===2)return formatReceipt(a.session,a.requestId,beg.receipt,true);
+        if(beg.kind===2)return beg.receipt;
         const context={session:a.session,requestId:a.requestId,document:beg.initialDocumentId,expected:a.expected,started:false};
         const guard=()=>{
           parentGuard?.();
-          exec(13,{
+          syncStamp();
+          const chk=FrameWasmCore.editorSessionHost(h,5,{
             sessionId:a.session,initialDocumentId:context.document,
             hasExpected:context.expected!==undefined,started:context.started,
             expectedEpoch:context.expected?.epoch??'',expectedRevision:context.expected?.revision??0
-          });
+          },FrameValue);
+          if(!chk.ok)problem(chk.code||'INVALID_ARGUMENT',chk.message||'Collaboration error');
         };
         guard.collaboration=context;
         const task=(async()=>{
-          let payload,ok=false,errCode='',errMsg='',errCompleted=false;
+          let payload,hasPayload=false,ok=false,errCode='',errMsg='',errCompleted=false,payBytes=0;
           try{
             guard();
             const result=await invoke(a.name,a.args||{},guard);
-            ok=true;payload={result};
+            ok=true;payload=result===undefined?null:result;hasPayload=true;
+            payBytes=frameRetainedBytes({result},maxBytes);
           }catch(error){
             errCode=error.code||'COMMAND_FAILED';errMsg=error.message||String(error);errCompleted=!!error.completed;
-            payload={error:{code:errCode,message:errMsg,...errCompleted?{completed:true,receipt:error.receipt}:{}}};
+            if(errCompleted&&error.receipt!==undefined){payload=error.receipt;hasPayload=true;}
+            payBytes=frameRetainedBytes({error:{code:errCode,message:errMsg,...errCompleted?{completed:true,receipt:error.receipt}:{}}},maxBytes);
           }
-          const payBytes=frameRetainedBytes(payload,policy.resultBytes);
-          const fin=exec(14,{
+          syncStamp();
+          const fin=FrameWasmCore.editorSessionHost(h,6,{
             sessionId:a.session,requestId:a.requestId,ok,errorCode:errCode,errorMessage:errMsg,
-            errorCompleted:errCompleted,payloadBytes:payBytes
-          });
-          if(fin.retained)payloads.set(k,clone(payload));
-          const out=formatReceipt(a.session,a.requestId,fin.receipt,false);
-          Object.assign(out,clone(payload),{resultAvailable:true});
-          return out;
+            errorCompleted:errCompleted,payloadBytes:payBytes,hasPayload,payload
+          },FrameValue);
+          if(!fin.ok)problem(fin.code||'COMMAND_FAILED',fin.message||'Collaboration finish failed');
+          return fin.receipt;
         })();
         pendingPromises.set(k,task);
         task.then(()=>{pendingPromises.delete(k);},()=>{pendingPromises.delete(k);});
         return await task;
-      }
-      function request(a){
-        const res=exec(15,{sessionId:a.session,requestId:a.requestId});
-        return formatReceipt(a.session,a.requestId,res.receipt,a.includeResult!==false);
       }
       function wrap(name,readOnly,handler){if(readOnly)return handler;return async(input,interruption,context)=>{
         const actor=context?.sessionGuard?.collaboration;if(actor)actor.started=true;
@@ -79340,18 +79264,37 @@ return splinePipelinePromise;
         for(const id of input.ids||[])hint(id);
         for(const write of input.writes||[])hint(write.owner);
         const targets=[...ids];
-        exec(16,{phase:0,name,sessionId:actor?.session||'',requestId:actor?.requestId||'',errorCode:'',targets});
+        const observe=(phase,errorCode='')=>{
+          syncStamp();
+          FrameWasmCore.editorSessionHost(ensureSession(),7,{
+            phase,name,sessionId:actor?.session||'',requestId:actor?.requestId||'',errorCode,targets
+          },FrameValue);
+        };
+        observe(0);
         try{
           const value=await handler(input,interruption,context);
           if(actor&&['scene.new','scene.open'].includes(name))actor.document=getDocument().id;
-          exec(16,{phase:1,name,sessionId:actor?.session||'',requestId:actor?.requestId||'',errorCode:'',targets});
+          observe(1);
           return value;
         }catch(error){
-          exec(16,{phase:2,name,sessionId:actor?.session||'',requestId:actor?.requestId||'',errorCode:error.code||'COMMAND_FAILED',targets});
+          observe(2,error.code||'COMMAND_FAILED');
           throw error;
         }
       };}
-      const apiObj={join,update,leave,participants,listClaims,claim,release,message,readEvents,run,request,wrap};
+      const apiObj={
+        join:a=>dispatch('collab.join',a),
+        update:a=>dispatch('collab.update',a),
+        leave:a=>dispatch('collab.leave',a),
+        participants:a=>dispatch('collab.participants',a),
+        listClaims:a=>dispatch('collab.claims',a,true),
+        claim:a=>dispatch('collab.claim',a,true),
+        release:a=>dispatch('collab.release',a),
+        message:a=>dispatch('collab.message',a),
+        readEvents:a=>dispatch('collab.events',a),
+        run,
+        request:a=>dispatch('collab.request',a),
+        wrap
+      };
       return apiObj;
     }
 
@@ -80315,7 +80258,9 @@ return splinePipelinePromise;
       );
 
       register('app.describe', () => {
-        const meta = FrameWasmCore.appDescribe();
+        const res = FrameWasmCore.editorSessionDispatch(FrameWasmCore.editorSession(), 'app.describe', {});
+        if (!res.ok) fail(res.code || 'COMMAND_FAILED', res.message);
+        const meta = res.data;
         return {
             version: meta.version,
             help: {
@@ -81162,7 +81107,8 @@ return splinePipelinePromise;
           objects: () => nodes,
           notify: state => window.dispatchEvent(new CustomEvent('frame-documentation-change',
               { detail: state }
-            ))
+            )),
+          sessionHandle: () => FrameWasmCore.editorSession()
         });
       window.frameDocumentation=Object.freeze({reset:()=>docs.reset(),get:()=>docs.get(),importText:text=>docs.update({text,version:docs.get().version})});
       register('docs.get', ()=>docs.get());

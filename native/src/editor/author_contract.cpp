@@ -572,11 +572,24 @@ std::vector<const AuthorRecord*> orderedAuthorRecords(const AuthorEnvelope& enve
 FV authorEnvelopeFields(const AuthorEnvelope& envelope, FV records) {
     FV retired;
     if (!envelope.retired.empty()) {
-        std::vector<std::string_view> ids(envelope.retired.begin(), envelope.retired.end());
-        heapSort(ids, [](auto a, auto b) { return a < b; });
         retired.kind = K::Array;
-        retired.arrayVal.reserve(ids.size());
-        for (auto id : ids) retired.arrayVal.push_back(makeStrFv(std::string(id)));
+        retired.arrayVal.reserve(envelope.retired.size());
+        std::unordered_set<std::string_view> emitted;
+        emitted.reserve(envelope.retired.size());
+        for (const auto& id : envelope.retiredOrder) {
+            if (envelope.retired.contains(id) && emitted.insert(id).second) {
+                retired.arrayVal.push_back(makeStrFv(id));
+            }
+        }
+        if (emitted.size() < envelope.retired.size()) {
+            std::vector<std::string_view> extra;
+            extra.reserve(envelope.retired.size() - emitted.size());
+            for (const auto& id : envelope.retired) {
+                if (!emitted.contains(id)) extra.push_back(id);
+            }
+            heapSort(extra, [](auto a, auto b) { return a < b; });
+            for (auto id : extra) retired.arrayVal.push_back(makeStrFv(std::string(id)));
+        }
     }
     return envelopeFields(envelope.version, envelope.revision, std::move(records), std::move(retired));
 }
@@ -716,8 +729,12 @@ AuthorStatus remapStoredAuthorEnvelope(AuthorEnvelope& env, const StringMap& own
 AuthorEnvelope authorEnvelopeFromValue(const FV& value) {
     AuthorEnvelope env;
     if (const auto* revision = value.findKey("revision")) env.revision = static_cast<u64>(revision->asNumber(0));
-    if (const auto* retired = value.findKey("retired"))
-        for (const auto& id : retired->arrayVal) env.retired.insert(id.strVal);
+    if (const auto* retired = value.findKey("retired")) {
+        env.retiredOrder.reserve(retired->arrayVal.size());
+        for (const auto& id : retired->arrayVal) {
+            if (env.retired.insert(id.strVal).second) env.retiredOrder.push_back(id.strVal);
+        }
+    }
     const auto* records = value.findKey("records");
     if (!records) return env;
     if (records->kind == K::Object) {

@@ -3375,64 +3375,95 @@ export async function wasmContractMatrix() {
     return { u8Exports: u8Exports.length, rebaseCount: foState.rebases };
   });
 
-  await check('U10a portable CollabStore and app.describe ABI', async () => {
-    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
-    const u10Exports = ['frame_wasm_collab_v1', 'frame_wasm_app_describe_v1'];
-    for (const name of u10Exports) {
-      assert.equal(typeof ex[name], 'function', 'Missing WASM export: ' + name);
-    }
+  await check('U13a live WasmDocumentSession collab, app.describe, docs and authorData (U10a stateless ABI retired)', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports, values = H.values;
+    assert.equal(ex.frame_wasm_collab_v1, undefined, 'frame_wasm_collab_v1 must be retired');
+    assert.equal(ex.frame_wasm_app_describe_v1, undefined, 'frame_wasm_app_describe_v1 must be retired');
+    assert.equal(typeof ex.frame_wasm_doc_session_host_v1, 'function', 'Missing frame_wasm_doc_session_host_v1');
 
-    // 1. Canonical appDescribe metadata parity
-    const meta = core.appDescribe();
-    assert.equal(meta.version, '1.3.0');
-    assert.equal(meta.units, 'millimetres; rotation degrees; screen CSS pixels');
-    assert.equal(meta.notes.length, 11);
-    assert.deepEqual(api.appDescribe(), meta);
-
-    // 2. CollabStore full lifecycle through frame_wasm_collab_v1
-    const doc1 = { id: 'doc-1', epoch: 'ep-1', revision: 0, ready: true };
-    const created = core.collab(0, { streamId: 'st-1', nowMs: 1000, document: doc1 });
-    assert.equal(created.status, 0);
-    const h = created.handle;
+    const h = core.editorSessionCreate();
     assert.ok(h > 0);
     try {
-      assert.equal(core.collab(3, { handle: h, sessionId: 'sA', name: '\u3000', task: '', ttlSeconds: 1800, nowMs: 1000, document: doc1 }).status, 1);
-      const jA = core.collab(3, { handle: h, sessionId: 'sA', name: 'Alice', task: 'cad', ttlSeconds: 60, nowMs: 1000, document: doc1 });
-      const jB = core.collab(3, { handle: h, sessionId: 'sB', name: 'Bob', task: 'uv', ttlSeconds: 60, nowMs: 1000, document: doc1 });
-      assert.equal(jA.status, 0);
-      assert.equal(jB.status, 0);
-      const owners = [{ hash: 'root1', parentHash: '' }, { hash: 'child1', parentHash: 'root1' }];
-      assert.equal(core.collab(8, { handle: h, sessionId: 'sA', claimId: 'bad', ids: ['missing', 'missing'], owners, nowMs: 1100, document: doc1 }).status, 1);
-      assert.equal(core.collab(8, { handle: h, sessionId: 'sA', claimId: 'bad2', ids: ['missing'], owners, nowMs: 1100, document: doc1 }).status, 3);
-      const cA = core.collab(8, { handle: h, sessionId: 'sA', claimId: 'c1', ids: ['root1'], owners, nowMs: 1100, document: doc1 });
-      const cB = core.collab(8, { handle: h, sessionId: 'sB', claimId: 'c2', ids: ['child1'], owners, nowMs: 1200, document: doc1 });
-      assert.equal(cA.status, 0);
-      assert.equal(cB.overlaps.length, 1);
-      assert.equal(cB.overlaps[0].id, 'c1');
-      assert.equal(core.collab(9, { handle: h, sessionId: 'sB', claimId: 'c1', nowMs: 1300, document: doc1 }).status, 4);
+      // 1. Canonical app.describe via live WasmDocumentSession
+      const descRes = core.editorSessionDispatch(h, 'app.describe', {}, values);
+      assert.equal(descRes.ok, true);
+      assert.equal(descRes.data.version, '1.3.0');
+      assert.equal(descRes.data.units, 'millimetres; rotation degrees; screen CSS pixels');
+      assert.equal(descRes.data.notes.length, 11);
+
+      // 2. Full CollabStore lifecycle + Pending receipt state + 4 MiB eviction via WasmDocumentSession
+      const doc1 = { id: 'doc-1', epoch: 'ep-1', revision: 0, ready: true };
+      const sync = (nowMs) => core.editorSessionHost(h, 0, { document: doc1, nowMs }, values);
+      assert.equal(sync(1000).ok, true);
+      assert.equal(core.editorSessionDispatch(h, 'collab.join', { name: '\u3000', task: '', ttlSeconds: 1800 }, values).ok, false);
+      const jA = core.editorSessionDispatch(h, 'collab.join', { name: 'Alice', task: 'cad', ttlSeconds: 60 }, values);
+      const jB = core.editorSessionDispatch(h, 'collab.join', { name: 'Bob', task: 'uv', ttlSeconds: 60 }, values);
+      assert.equal(jA.ok, true);
+      assert.equal(jB.ok, true);
+      const sA = jA.data.participant.id, sB = jB.data.participant.id;
+
+      const rootGuid = '11111111111111111111111111111111', childGuid = '22222222222222222222222222222222';
+      assert.equal(core.editorSessionHost(h, 1, { owners: [{ hash: rootGuid, parentHash: '' }, { hash: childGuid, parentHash: rootGuid }] }, values).ok, true);
+      assert.equal(sync(1100).ok, true);
+      assert.equal(core.editorSessionDispatch(h, 'collab.claim', { session: sA, ids: ['missing', 'missing'] }, values).code, 'INVALID_ARGUMENT');
+      assert.equal(core.editorSessionDispatch(h, 'collab.claim', { session: sA, ids: ['missing'] }, values).code, 'NOT_FOUND');
+      const cA = core.editorSessionDispatch(h, 'collab.claim', { session: sA, ids: [rootGuid] }, values);
+      assert.equal(cA.ok, true);
+      assert.equal(sync(1200).ok, true);
+      const cB = core.editorSessionDispatch(h, 'collab.claim', { session: sB, ids: [childGuid] }, values);
+      assert.equal(cB.ok, true);
+      assert.equal(cB.data.overlaps.length, 1);
+      assert.equal(cB.data.overlaps[0].id, cA.data.claim.id);
+      assert.equal(sync(1300).ok, true);
+      assert.equal(core.editorSessionDispatch(h, 'collab.release', { session: sB, claim: cA.data.claim.id }, values).code, 'NOT_OWNER');
 
       const key1 = new Uint8Array([1, 2, 3, 4]);
       const key2 = new Uint8Array([5, 6, 7, 8]);
-      const b1 = core.collab(12, { handle: h, sessionId: 'sA', requestId: 'req1', name: 'scene.create', keyBytes: key1, nowMs: 1400, document: doc1 });
-      assert.equal(b1.status, 0);
+      assert.equal(sync(1400).ok, true);
+      const b1 = core.editorSessionHost(h, 4, { sessionId: sA, requestId: 'req1', name: 'scene.create', keyBytes: key1 }, values);
+      assert.equal(b1.ok, true);
       assert.equal(b1.kind, 0);
-      assert.equal(core.collab(12, { handle: h, sessionId: 'sA', requestId: 'req1', name: 'scene.create', keyBytes: key2, nowMs: 1500, document: doc1 }).status, 6);
-      const f1 = core.collab(14, { handle: h, sessionId: 'sA', requestId: 'req1', ok: true, payloadBytes: 3000000, nowMs: 1600, document: doc1 });
+      // Verify fixed Pending receipt state while in flight!
+      const pend = core.editorSessionDispatch(h, 'collab.request', { session: sA, requestId: 'req1' }, values);
+      assert.equal(pend.ok, true);
+      assert.equal(pend.data.state, 'pending');
+      assert.equal(sync(1500).ok, true);
+      const reuse = core.editorSessionHost(h, 4, { sessionId: sA, requestId: 'req1', name: 'scene.create', keyBytes: key2 }, values);
+      assert.equal(reuse.ok, false);
+      assert.equal(reuse.code, 'REQUEST_ID_REUSED');
+      assert.equal(sync(1600).ok, true);
+      const f1 = core.editorSessionHost(h, 6, { sessionId: sA, requestId: 'req1', ok: true, payloadBytes: 3000000, hasPayload: true, payload: { a: 1 } }, values);
+      assert.equal(f1.ok, true);
       assert.equal(f1.receipt.state, 'complete');
-      assert.equal(f1.evicted.length, 0);
-      core.collab(12, { handle: h, sessionId: 'sA', requestId: 'req2', name: 'scene.create', keyBytes: key2, nowMs: 1700, document: doc1 });
-      const f2 = core.collab(14, { handle: h, sessionId: 'sA', requestId: 'req2', ok: true, payloadBytes: 2000000, nowMs: 1800, document: doc1 });
-      assert.equal(f2.evicted.length, 1);
-      assert.equal(f2.evicted[0].requestId, 'req1');
-      assert.equal(core.collab(15, { handle: h, sessionId: 'sA', requestId: 'req1', nowMs: 1900, document: doc1 }).receipt.resultAvailable, false);
-    } finally {
-      core.collab(1, { handle: h, nowMs: 2000, document: doc1 });
-    }
+      assert.deepEqual(f1.receipt.result, { a: 1 });
+      assert.equal(sync(1700).ok, true);
+      core.editorSessionHost(h, 4, { sessionId: sA, requestId: 'req2', name: 'scene.create', keyBytes: key2 }, values);
+      assert.equal(sync(1800).ok, true);
+      const f2 = core.editorSessionHost(h, 6, { sessionId: sA, requestId: 'req2', ok: true, payloadBytes: 2000000, hasPayload: true, payload: { b: 2 } }, values);
+      assert.equal(f2.ok, true);
+      assert.equal(sync(1900).ok, true);
+      const r1 = core.editorSessionDispatch(h, 'collab.request', { session: sA, requestId: 'req1' }, values);
+      assert.equal(r1.ok, true);
+      assert.equal(r1.data.resultAvailable, false);
 
-    // 3. Malformed / null pointer guards
-    assert.equal(ex.frame_wasm_collab_v1(0, 0), 0);
-    assert.equal(ex.frame_wasm_app_describe_v1(0, 0), 0);
-    return { u10Exports: u10Exports.length, noteCount: meta.notes.length };
+      // 3. Docs SyncDocLoad + surrogate split rejection
+      const dl = core.editorSessionHost(h, 2, { text: 'Hello 😀\nWorld' }, values);
+      assert.equal(dl.ok, true);
+      const splitRes = core.editorSessionDispatch(h, 'docs.replace', { start: 7, end: 8, expected: 'Hello 😀\nWorld'.slice(7, 8), text: 'x', version: dl.data.version }, values);
+      assert.equal(splitRes.ok, false);
+      assert.match(splitRes.message, /surrogate/);
+
+      // 4. Loader parity & malformed/null guards
+      const lh = api.editorSessionCreate();
+      assert.ok(lh > 0);
+      assert.equal(api.editorSessionDispatch(lh, 'app.describe', {}, values).data.version, '1.3.0');
+      assert.equal(api.editorSessionDestroy(lh), true);
+      assert.equal(ex.frame_wasm_doc_session_host_v1(0, 0, 0, 0), 0);
+      assert.equal(ex.frame_wasm_doc_session_host_v1(h, 99, 0, 0), 0);
+    } finally {
+      core.editorSessionDestroy(h);
+    }
+    return { retiredExports: 2, liveSessionOps: 8 };
   });
 
   await check('U11 portable mesh.create, diagnostics.mesh DMSH, timeline transport and physics counts ABI', async () => {

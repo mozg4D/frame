@@ -503,10 +503,10 @@ def public_rows(scan, sources, registry):
         add(name, 'portable authorData contract',
             locate(sources, 'editor/author_contract.cpp', 'validateAuthorEnvelope(', 'remapStoredAuthorEnvelope(', 'planAuthorReplace(') +
             locate(sources, 'editor/frame_ai_collaboration.cpp', 'author::planAuthorReplace(') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_validate_v1(', 'frame_wasm_author_transform_v1(',
-                   'frame_wasm_author_plan_replace_v1(', 'editor::author::planAuthorReplace(') +
-            locate(sources, WEB, 'FrameAuthorData.replace(', 'globalThis.frameWasm.authorPlanReplace(', 'ex.frame_wasm_author_validate_v1(',
-                   'ex.frame_wasm_author_transform_v1(', 'ex.frame_wasm_author_plan_replace_v1('),
+            locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(', 'frame_wasm_doc_session_host_v1(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_author_validate_v1(', 'frame_wasm_author_transform_v1(') +
+            locate(sources, WEB, 'FrameAuthorData.replace(', 'globalThis.frameWasm.editorSessionDispatch(', 'ex.frame_wasm_author_validate_v1(',
+                   'ex.frame_wasm_author_transform_v1('),
             'Share schema validation, reference remapping, semantic replacement and inverse capacity planning.',
             'U9', 'shared')
     for name in ('scene.convert', 'scene.connect'):
@@ -615,26 +615,29 @@ def public_rows(scan, sources, registry):
         ('scene.merge', 'append policy', 'admission', 3, 'Include the divider when checking the combined text limit.'),
     ):
         caller = 'doc::' + fn + '('
-        abi_call = {2: 'doc::references(text)) {', 3: 'doc::references(text)) if (ref.id)'}[mode] if fn == 'references' else caller
-        host = (locate(sources, 'io/hash_codec.cpp', 'scene.documentation().mergeDocumentation(') +
-                locate(sources, 'scene/scene_data.hpp', caller) +
-                locate(sources, WEB, 'FrameDocumentation.merge(checkedText,') if mode == 3 else
-                locate(sources, doc_api, '"' + name + '"', caller) +
-                locate(sources, WEB, 'register(\'' + name + '\'', name + '('))
+        if mode == 3:
+            abi_call = 'doc::references(text)) if (ref.id)' if fn == 'references' else caller
+            host = (doc_bridge +
+                    locate(sources, 'io/hash_codec.cpp', 'scene.documentation().mergeDocumentation(') +
+                    locate(sources, 'scene/scene_data.hpp', caller) +
+                    locate(sources, WEB, 'FrameDocumentation.merge(checkedText,', 'globalThis.frameWasm.documentation(3,') +
+                    locate(sources, doc_abi, abi_call))
+        else:
+            host = (locate(sources, doc_api, '"' + name + '"', caller) +
+                    locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(', 'registerCoreDocumentation(') +
+                    locate(sources, WEB, 'register(\'' + name + '\'', "'" + name + "'", 'editorSessionDispatch('))
         add(name, 'portable Scene Doc ' + route,
-            doc_bridge + host + locate(sources, 'scene/documentation.cpp', ' ' + fn + '(') +
-            (locate(sources, doc_api, '->bind(result.value->root, "matches", std::move(matches)') if fn == 'search' else []) +
-            locate(sources, WEB, 'globalThis.frameWasm.documentation(' + str(mode) + ',') +
-            locate(sources, doc_abi, abi_call),
+            host + locate(sources, 'scene/documentation.cpp', ' ' + fn + '(') +
+            (locate(sources, doc_api, '->bind(result.value->root, "matches", std::move(matches)') if fn == 'search' else []),
             why, 'U3', 'shared')
     add('docs.inspect', 'portable Scene Doc reference status',
         locate(sources, 'scene/documentation.cpp', 'const char* referenceStatus(') +
         locate(sources, doc_api, 'doc::referenceStatus(') +
-        locate(sources, doc_abi, 'frame_wasm_doc_status_v1(', 'doc::referenceStatus(') +
-        locate(sources, WEB, 'globalThis.frameWasm.docReferenceStatus(', 'ex.frame_wasm_doc_status_v1('),
-        'Classify valid and invalid mentions with live owner counts. Only the finite mapping is cached.', 'U3', 'shared')
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(') +
+        locate(sources, WEB, "dispatch('docs.inspect',{},true)", 'ex.frame_wasm_doc_session_dispatch_v1('),
+        'Classify valid and invalid mentions with live owner counts via live WasmDocumentSession.', 'U3', 'shared')
     add('docs.replace', 'host document versions and publication',
-        locate(sources, WEB, 'return set(before.slice(0, start) + text + before.slice(end), version)') +
+        locate(sources, WEB, "mutate('docs.replace',a)", 'nativePut(scene.records, FrameHash.K.parameters') +
         locate(sources, doc_api, 'if (staleDoc(args))', 'return writeDoc(std::move(updated))'),
         'Reject stale versions without modifying document bytes or history.')
     add('authorData.replace', 'host author publication and replay',
@@ -1308,18 +1311,19 @@ def public_rows(scan, sources, registry):
                    'Status CollabStore::claim(', 'Status CollabStore::beginRun(', 'CollabStore::finishRun(') +
             locate(sources, 'editor/frame_ai_collaboration.cpp', 'state->collabStore.join(',
                    'state->collabStore.claim(', 'state->collabStore.beginRun(', 'state->collabStore.finishRun(') +
-            locate(sources, 'native/wasm/wasm_u10_collab_api.cpp', 'frame_wasm_collab_v1(') +
-            locate(sources, WEB, 'ex.frame_wasm_collab_v1(', 'FrameWasmCore.collab('),
-            'Share advisory sessions, claims/overlaps, private-message cursor rules, synchronous SHA-256 request deduplication and 4 MiB ring eviction across Desktop and PWA.',
-            'U10', 'shared')
+            locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(', 'frame_wasm_doc_session_host_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_doc_session_dispatch_v1(', 'ex.frame_wasm_doc_session_host_v1(',
+                   'FrameWasmCore.editorSessionDispatch(', 'FrameWasmCore.editorSessionHost('),
+            'Share advisory sessions, claims/overlaps, private-message cursor rules, synchronous SHA-256 request deduplication and 4 MiB ring eviction across Desktop and PWA via live WasmDocumentSession.',
+            'U13a', 'shared')
     add('app.describe', 'portable app.describe capability metadata and Hub catalog projection',
         locate(sources, 'editor/collab_contract.cpp', 'AppDescribeMeta appDescribeMeta()') +
         locate(sources, 'editor/frame_ai_tools.cpp', 'collab::appDescribeMeta()') +
         locate(sources, HUB, 'Json ruleToJsonSchema(', 'frame::editor::publicCommand(op)') +
-        locate(sources, 'native/wasm/wasm_u10_collab_api.cpp', 'frame_wasm_app_describe_v1(') +
-        locate(sources, WEB, 'ex.frame_wasm_app_describe_v1(', 'FrameWasmCore.appDescribe()'),
-        'Share canonical API version, units, capability notes and catalog-derived Hub tool schemas across Desktop, PWA and MCP Hub.',
-        'U10', 'shared')
+        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(') +
+        locate(sources, WEB, "FrameWasmCore.editorSessionDispatch(FrameWasmCore.editorSession(), 'app.describe', {})"),
+        'Share canonical API version, units, capability notes and catalog-derived Hub tool schemas across Desktop, PWA and MCP Hub via live WasmDocumentSession.',
+        'U13a', 'shared')
     add('uv.window', 'host UV window lifecycle adapter',
         locate(sources, 'editor/frame_ai_animation.cpp', '{"uv.window"', 'state->viewport.uvWindow') +
         locate(sources, APP, 'hostUvWindowRuntime->openOrFocus =') +
@@ -1758,13 +1762,22 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.planBatch(', 'results[binding]') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_plan_v4(', 'symbols.validate(kind,'),
         'Apply eligibility and compile each earlier result reference into an ordinal and key length before dispatch.', 'U3', 'shared')
-    add('scene.catalogue', 'portable live CommandBus document session',
-        locate(sources, 'editor/frame_ai_tools.cpp', 'void registerCoreAppAndCatalogue(') +
-        locate(sources, 'editor/frame_ai_bridge.cpp', 'executeCommand(') +
-        locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(', 'editor::ai_detail::executeCommand(') +
-        locate(sources, WEB, 'FrameWasmCore.editorSessionDispatch(', 'ex.frame_wasm_doc_session_dispatch_v1('),
-        'Execute scene.catalogue and live portable document commands through the single C++23 CommandBus + SceneStore on both hosts.',
-        'U12a', 'shared')
+    for op in ('scene.catalogue', 'app.describe',
+               'collab.join', 'collab.update', 'collab.leave', 'collab.participants', 'collab.claims',
+               'collab.claim', 'collab.release', 'collab.message', 'collab.events', 'collab.run', 'collab.request',
+               'docs.get', 'docs.create', 'docs.update', 'docs.delete', 'docs.replace', 'docs.search', 'docs.inspect',
+               'authorData.get', 'authorData.inspect', 'authorData.replace'):
+        add(op, 'portable live CommandBus document session',
+            locate(sources, 'editor/frame_ai_tools.cpp', 'void registerCoreAppAndCatalogue(') +
+            locate(sources, 'editor/frame_ai_views.cpp', 'void registerCoreDocumentation(') +
+            locate(sources, 'editor/frame_ai_collaboration.cpp', 'void registerCollaborationAndData(') +
+            locate(sources, 'editor/frame_ai_bridge.cpp', 'executeCommand(') +
+            locate(sources, 'native/wasm/wasm_document_api.cpp', 'frame_wasm_doc_session_dispatch_v1(',
+                   'frame_wasm_doc_session_host_v1(', 'editor::ai_detail::executeCommand(') +
+            locate(sources, WEB, 'FrameWasmCore.editorSessionDispatch(', 'ex.frame_wasm_doc_session_dispatch_v1(',
+                   'ex.frame_wasm_doc_session_host_v1('),
+            'Execute scene.catalogue, app.describe, collab.*, docs.* and authorData.* through the single C++23 CommandBus + SceneStore on both hosts.',
+            'U13a', 'shared')
     add('api.batch', 'portable batch path compilation and rollback',
         locate(sources, 'editor/command_service.cpp', 'BatchSymbols::compilePath(', 'CommandService::batchReceipt(') +
         locate(sources, 'editor/history_edit.cpp', 'resolveCompiledPath(') +
