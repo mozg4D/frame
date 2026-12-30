@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "editor/animation_edit.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "core/expansion_budget.hpp"
 
@@ -334,18 +335,18 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const std::string& path = *CommandBus::getArg<std::string>(args, "path");
             const std::string pLo = toLowerCopy(path);
             const i64 fInt = *CommandBus::getArg<i64>(args, "frame");
-            if (fInt < 0 || fInt > 9007199254740991LL)
-                return {false, "Frame must be an exact nonnegative integer", {}, "INVALID_ARGUMENT"};
             const f64 frame = static_cast<f64>(fInt);
 
-            InterpMode interp = (pLo == "position" || pLo == "rotation" || pLo == "scale")
-                                    ? InterpMode::CubicBezier : InterpMode::Linear;
+            const bool isPsr = (!isMatTarget && (pLo == "position" || pLo == "rotation" || pLo == "scale"));
+            bool hasExplicitInterp = false;
+            anim::KeyMode reqMode = isPsr ? anim::KeyMode::Soft : anim::KeyMode::Hard;
             if (const auto* is = CommandBus::getArg<std::string>(args, "interpolation"); is && !is->empty()) {
                 const std::string il = toLowerCopy(*is);
-                if (il == "hard" || il == "linear") interp = InterpMode::Linear;
-                else if (il == "soft" || il == "cubic" || il == "bezier") interp = InterpMode::CubicBezier;
-                else if (il == "step") interp = InterpMode::Step;
-                else return {false, "Invalid interpolation mode: " + *is};
+                hasExplicitInterp = true;
+                if (il == "hard" || il == "linear") reqMode = anim::KeyMode::Hard;
+                else if (il == "soft" || il == "cubic" || il == "bezier") reqMode = anim::KeyMode::Soft;
+                else if (il == "step") reqMode = anim::KeyMode::Step;
+                else return {false, "Invalid interpolation mode: " + *is, {}, "INVALID_ARGUMENT"};
             }
 
             std::vector<f64> vals;
@@ -356,10 +357,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             } else if (const ValueArgument s{args, "value"}) {
                 vals = s.numbers();
             }
-            if (vals.empty()) return {false, "value is required"};
-            for (f64 v : vals) {
-                if (!std::isfinite(v)) return {false, "Keyframe value must be finite"};
-            }
+            if (vals.empty()) return {false, "value is required", {}, "INVALID_ARGUMENT"};
 
             if (path.starts_with("morph.") || path.starts_with("tag:")) {
                 const auto* mt = scene.morphTag(id);
@@ -370,45 +368,107 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                     return {false, "Unknown Morph pose", {}, "INVALID_ARGUMENT"};
             }
 
-            auto& anim = scene.animation();
-            std::vector<AnimationTrack> beforeTracks = anim.tracks();
-            const f64 beforeEndFrame = anim.timeline().endFrame;
-            const u64 beforeRev = anim.revision();
-            std::vector<std::function<void(SceneStore&)>> restoreBefore;
-            auto noteRestorer = [&](AnimChannelKind ch, std::string_view prop = {}) {
-                if (auto fn = anim.captureUnkeyedAuthoringRestorer(scene, g, ch, prop)) {
-                    restoreBefore.push_back(std::move(fn));
-                }
-            };
+            anim_edit::KeyEditRequest keq{};
+            keq.op = anim_edit::KeyOp::PutKey;
+            keq.dims = isPsr ? 3u : 1u;
+            keq.interp = reqMode;
+            keq.hasExplicitInterp = hasExplicitInterp;
+            keq.isPsr = isPsr;
+            keq.psrGroup = (pLo == "position") ? 0u : (pLo == "rotation" ? 1u : 2u);
+            keq.isMorphPoseTrack = path.starts_with("pose:");
+            keq.morphEditActive = scene.hasActiveMorphEditSession();
+            keq.axisMask = isPsr ? 7u : 1u;
+            keq.frame = frame;
+            keq.endFrame = scene.animation().timeline().endFrame;
 
+            AnimChannelKind targetCh[3]{AnimChannelKind::CustomProperty, AnimChannelKind::CustomProperty, AnimChannelKind::CustomProperty};
+            std::string targetProp;
             if (isMatTarget) {
                 std::string prop = path;
                 if (prop.rfind("material:", 0) == 0) prop.erase(0, 9);
                 else if (prop.rfind("mat.", 0) == 0) prop.erase(0, 4);
                 if (vals.size() != 1 || !MaterialRecord{}.setNumber(prop, vals[0]))
                     return {false, "Invalid material key", {}, "INVALID_ARGUMENT"};
-                if (prop == "h") { noteRestorer(AnimChannelKind::MatHue); anim.setKey(g, AnimChannelKind::MatHue, frame, vals[0], interp); }
-                else if (prop == "rough") { noteRestorer(AnimChannelKind::MatRough); anim.setKey(g, AnimChannelKind::MatRough, frame, vals[0], interp); }
-                else if (prop == "metal") { noteRestorer(AnimChannelKind::MatMetal); anim.setKey(g, AnimChannelKind::MatMetal, frame, vals[0], interp); }
-                else if (prop == "opac") { noteRestorer(AnimChannelKind::MatOpac); anim.setKey(g, AnimChannelKind::MatOpac, frame, vals[0], interp); }
-                else { const std::string mp = "mat." + prop; noteRestorer(AnimChannelKind::CustomProperty, mp); anim.setKey(g, AnimChannelKind::CustomProperty, frame, vals[0], interp, mp); }
-            } else if (pLo == "position" || pLo == "rotation" || pLo == "scale") {
-                if (vals.size() != 3u) return {false, "PSR key requires a 3-element vector"};
-                if (pLo == "scale" && std::any_of(vals.begin(), vals.end(), [](f64 v) { return v < 1e-9; }))
-                    return {false, "Animated scale must be at least 1e-9", {}, "INVALID_ARGUMENT"};
-                const AnimChannelKind chs[3] = {
-                    (pLo == "position") ? AnimChannelKind::PosX : (pLo == "rotation" ? AnimChannelKind::RotX : AnimChannelKind::SclX),
-                    (pLo == "position") ? AnimChannelKind::PosY : (pLo == "rotation" ? AnimChannelKind::RotY : AnimChannelKind::SclY),
-                    (pLo == "position") ? AnimChannelKind::PosZ : (pLo == "rotation" ? AnimChannelKind::RotZ : AnimChannelKind::SclZ),
-                };
-                for (int k = 0; k < 3; ++k) {
-                    noteRestorer(chs[k]);
-                    anim.setKey(g, chs[k], frame, vals[k], interp);
-                }
-                auto worldMatSafe = [](const Mat4d& m) -> bool {
-                    for (f64 v : m.m) {
-                        if (!std::isfinite(v)) return false;
+                if (prop == "h") targetCh[0] = AnimChannelKind::MatHue;
+                else if (prop == "rough") targetCh[0] = AnimChannelKind::MatRough;
+                else if (prop == "metal") targetCh[0] = AnimChannelKind::MatMetal;
+                else if (prop == "opac") targetCh[0] = AnimChannelKind::MatOpac;
+                else { targetCh[0] = AnimChannelKind::CustomProperty; targetProp = "mat." + prop; }
+            } else if (isPsr) {
+                if (vals.size() != 3u) return {false, "PSR key requires a 3-element vector", {}, "INVALID_ARGUMENT"};
+                targetCh[0] = (pLo == "position") ? AnimChannelKind::PosX : (pLo == "rotation" ? AnimChannelKind::RotX : AnimChannelKind::SclX);
+                targetCh[1] = (pLo == "position") ? AnimChannelKind::PosY : (pLo == "rotation" ? AnimChannelKind::RotY : AnimChannelKind::SclY);
+                targetCh[2] = (pLo == "position") ? AnimChannelKind::PosZ : (pLo == "rotation" ? AnimChannelKind::RotZ : AnimChannelKind::SclZ);
+                keq.checkPsrWorld = true;
+                keq.localMm = scene.localFrames()[scene.toDense(id)].millimetres();
+                keq.parentWorldMm = scene.animation().evaluateParentWorldMm(scene, id, frame);
+            } else if (path == "param:intensity" && scene.lightParams(id)) {
+                if (vals.size() != 1) return {false, "Invalid light intensity", {}, "INVALID_ARGUMENT"};
+                keq.hasRangeBounds = true;
+                keq.minVal = 0.0;
+                keq.maxVal = maxLightPercent;
+                targetCh[0] = AnimChannelKind::LightIntensity;
+            } else {
+                if (const auto* light = scene.lightParams(id)) {
+                    if (path == "light.intensity") {
+                        if (vals.size() != 1) return {false, "Invalid light key", {}, "INVALID_ARGUMENT"};
+                        keq.hasRangeBounds = true; keq.minVal = 0.0; keq.maxVal = maxLightIntensity;
+                    } else if (path == "light.radius" || path == "param:angular size") {
+                        if (vals.size() != 1) return {false, "Invalid light key", {}, "INVALID_ARGUMENT"};
+                        keq.hasRangeBounds = true; keq.minVal = 0.0; keq.maxVal = LightParams::maxRadius(light->kind);
+                    } else if (path == "light.temperatureK" || path == "param:temperature K") {
+                        if (vals.size() != 1) return {false, "Invalid light key", {}, "INVALID_ARGUMENT"};
+                        keq.hasRangeBounds = true; keq.minVal = 1000.0; keq.maxVal = 40000.0;
                     }
+                }
+                targetCh[0] = AnimChannelKind::CustomProperty;
+                targetProp = path;
+            }
+            for (u32 a = 0; a < keq.dims; ++a) keq.values[a] = vals[a];
+
+            auto& anim = scene.animation();
+            std::vector<anim::AxisKey> axes[3];
+            for (u32 a = 0; a < keq.dims; ++a) {
+                if (const auto* tr = anim.findTrack(g, targetCh[a], targetProp)) {
+                    axes[a] = AnimationSystem::toAxisKeys(tr->keys);
+                }
+            }
+            anim_edit::KeyEditResult ker{};
+            std::string planErr;
+            const auto planSt = anim_edit::planKeyEdit(keq, axes, ker, &planErr);
+            if (planSt == anim_edit::Status::NoOp) {
+                return CommandResult::fields({{"id", g.toHex()}, {"path", path}, {"frame", fInt}}, id);
+            }
+            if (planSt != anim_edit::Status::Ok) {
+                return {false, planErr, {}, anim_edit::statusErrorCode(planSt)};
+            }
+
+            std::vector<AnimationTrack> beforeTracks = anim.tracks();
+            const f64 beforeEndFrame = anim.timeline().endFrame;
+            std::vector<std::function<void(SceneStore&)>> restoreBefore;
+            for (u32 a = 0; a < keq.dims; ++a) {
+                if (auto fn = anim.captureUnkeyedAuthoringRestorer(scene, g, targetCh[a], targetProp)) {
+                    restoreBefore.push_back(std::move(fn));
+                }
+            }
+            for (u32 a = 0; a < keq.dims; ++a) {
+                AnimationTrack* tr = anim.findTrack(g, targetCh[a], targetProp);
+                if (!tr) {
+                    AnimationTrack nt{};
+                    nt.targetGuid = g;
+                    nt.channel = targetCh[a];
+                    nt.propertyPath = targetProp;
+                    anim.tracksMut().push_back(std::move(nt));
+                    tr = &anim.tracksMut().back();
+                } else {
+                    (void)anim.tracksMut();
+                }
+                tr->keys = AnimationSystem::fromAxisKeys(axes[a]);
+                tr->recomputeAutoTangents();
+            }
+            if (isPsr) {
+                auto worldMatSafe = [](const Mat4d& m) -> bool {
+                    for (f64 v : m.m) if (!std::isfinite(v)) return false;
                     return SceneFrame::fromMm(m).finite();
                 };
                 if (!worldMatSafe(anim.evaluateEntityWorldMm(scene, id, frame)) ||
@@ -417,28 +477,10 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                     anim.timeline().endFrame = beforeEndFrame;
                     return {false, "Animated transform overflows finite range", {}, "INVALID_ARGUMENT"};
                 }
-            } else if (path == "param:intensity" && scene.lightParams(id)) {
-                if (vals.size() != 1 || vals[0] < 0.0 || vals[0] > maxLightPercent)
-                    return {false, "Invalid light intensity", {}, "INVALID_ARGUMENT"};
-                noteRestorer(AnimChannelKind::LightIntensity);
-                anim.setKey(g, AnimChannelKind::LightIntensity, frame, vals[0], interp);
-            } else {
-                if (const auto* light = scene.lightParams(id)) {
-                    const auto valid = [&](f64 lo, f64 hi) { return vals.size() == 1 && vals[0] >= lo && vals[0] <= hi; };
-                    if ((path == "light.intensity" && !valid(0, maxLightIntensity)) ||
-                        ((path == "light.radius" || path == "param:angular size") && !valid(0, LightParams::maxRadius(light->kind))) ||
-                        ((path == "light.temperatureK" || path == "param:temperature K") && !valid(1000, 40000)))
-                        return {false, "Invalid light key", {}, "INVALID_ARGUMENT"};
-                }
-                noteRestorer(AnimChannelKind::CustomProperty, path);
-                anim.setKey(g, AnimChannelKind::CustomProperty, frame, vals[0], interp, path);
             }
 
-            const f64 afterEndFrame = std::max(beforeEndFrame, frame);
+            const f64 afterEndFrame = ker.nextEndFrame;
             anim.timeline().endFrame = afterEndFrame;
-            if (anim.revision() == beforeRev && afterEndFrame == beforeEndFrame) {
-                return CommandResult::fields({{"id", g.toHex()}, {"path", path}, {"frame", fInt}}, id);
-            }
             std::vector<AnimationTrack> afterTracks = anim.tracks();
             HistoryCustomOp op{};
             op.approxBytes = AnimationSystem::trackSnapshotBytes(beforeTracks) +
@@ -490,26 +532,34 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
          {{"frame", ArgType::Int, true}, {"fromFrame", ArgType::Int, false}, {"includeObjects", ArgType::Bool, false}}},
         [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const i64 fInt = *CommandBus::getArg<i64>(args, "frame");
-            if (fInt < 0 || fInt > 9007199254740991LL)
-                return {false, "Frame must be an exact nonnegative integer", {}, "INVALID_ARGUMENT"};
             auto& tl = scene.animation().timeline();
-            if (const auto* fromF = CommandBus::getArg<i64>(args, "fromFrame")) {
-                if (tl.playing || std::llround(tl.currentFrame) != *fromF) {
-                    return {false, "STALE_FRAME: The native playhead moved before this seek"};
-                }
+            anim_edit::TimelineClock clock{};
+            clock.fps = tl.fps;
+            clock.startFrame = tl.startFrame;
+            clock.endFrame = tl.endFrame;
+            clock.currentFrame = tl.currentFrame;
+            clock.flags = (tl.playing ? anim_edit::kClockPlaying : 0u) |
+                          (tl.loop ? anim_edit::kClockLoop : 0u) |
+                          (scene.hasActiveMorphEditSession() ? anim_edit::kClockMorphEdit : 0u);
+            std::optional<f64> fromOpt;
+            if (const auto* fromF = CommandBus::getArg<i64>(args, "fromFrame")) fromOpt = static_cast<f64>(*fromF);
+            anim_edit::PhysicsClockAction physAction = anim_edit::PhysicsClockAction::None;
+            std::string err;
+            const auto st = anim_edit::planSeek(clock, static_cast<f64>(fInt), fromOpt, physAction, &err);
+            if (st != anim_edit::Status::Ok) {
+                return {false, err, {}, anim_edit::statusErrorCode(st)};
             }
             scene.animation().stopPlayback();
-            const f64 f = static_cast<f64>(fInt);
-            tl.endFrame = std::max(tl.endFrame, f);
-            tl.currentFrame = f;
-            if (fInt == 0) {
+            tl.endFrame = clock.endFrame;
+            tl.currentFrame = clock.currentFrame;
+            if (physAction == anim_edit::PhysicsClockAction::ResetAtZero) {
                 scene.restoreAllSplinePhysicsToRest();
             }
-            scene.animation().evaluateIntoScene(scene, f);
+            scene.animation().evaluateIntoScene(scene, clock.currentFrame);
             if (meshes) {
-                scene.animation().evaluatePointDeforms(scene, *meshes, f);
+                scene.animation().evaluatePointDeforms(scene, *meshes, clock.currentFrame);
             }
-            if (meshes && fInt == 0 && scene.hasActivePhysics()) {
+            if (meshes && physAction == anim_edit::PhysicsClockAction::ResetAtZero && scene.hasActivePhysics()) {
                 scene.publishCad(*meshes);
             }
             JobSystem jobs(1);
@@ -521,6 +571,9 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         {"animation.sampleTransforms", "Sample entity world transforms at timeSec",
          {{"ids", ArgType::EntityList, true}, {"timeSec", ArgType::Double, true}}},
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            if (scene.hasActiveMorphEditSession()) {
+                return {false, "Physical transforms require the normal animation timeline", {}, "BUSY"};
+            }
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const auto& tl = scene.animation().timeline();
             const f64 tSec = readDouble(args, "timeSec", 0.0), frame = tSec * tl.fps;
@@ -558,113 +611,74 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             const f64 targetF = static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"));
             const std::string side = toLowerCopy(*CommandBus::getArg<std::string>(args, "side"));
             if (side != "in" && side != "out") {
-                return {false, "Invalid tangent side: " + side + " (expected in|out)"};
+                return {false, "Invalid tangent side: " + side + " (expected in|out)", {}, "INVALID_ARGUMENT"};
             }
             const Vec3d vec = *CommandBus::getArg<Vec3d>(args, "vector");
-            if (!std::isfinite(vec.x) || !std::isfinite(vec.y) || !std::isfinite(vec.z)) {
-                return {false, "Tangent vector must be finite"};
-            }
             const bool indep = CommandBus::getArg<bool>(args, "independent") ? *CommandBus::getArg<bool>(args, "independent") : false;
 
-            // Locate matching position tracks at targetF BEFORE mutating
-            bool foundAny = false;
-            for (const auto& tr : scene.animation().tracks()) {
-                if (tr.targetGuid != g) continue;
-                if (tr.channel != AnimChannelKind::PosX && tr.channel != AnimChannelKind::PosY && tr.channel != AnimChannelKind::PosZ) continue;
-                for (const auto& k : tr.keys) {
-                    if (std::abs(k.frame - targetF) <= 1e-3) { foundAny = true; break; }
-                }
-            }
-            if (!foundAny) return {false, "No position keyframe found at frame"};
-
+            const AnimChannelKind posChs[3]{AnimChannelKind::PosX, AnimChannelKind::PosY, AnimChannelKind::PosZ};
             struct TrackKeysSnap {
                 AnimChannelKind       channel;
                 std::vector<Keyframe> keys;
             };
+            const auto pm = scene.localFrames()[scene.toDense(id)].packedMm();
+            const f64 baseVals[3]{pm[9], pm[10], pm[11]};
+            std::vector<anim::AxisKey> axes[3];
             std::vector<TrackKeysSnap> beforeSnaps, afterSnaps;
-            // Compute existing 3D spatial in/out lengths BEFORE editing so opposite handle preserves |other|/|old| ratio!
-            Vec3d oldInMm{0, 0, 0}, oldOutMm{0, 0, 0};
-            for (const auto& tr : scene.animation().tracks()) {
-                if (tr.targetGuid != g) continue;
-                const int ax = (tr.channel == AnimChannelKind::PosX) ? 0 : (tr.channel == AnimChannelKind::PosY ? 1 : (tr.channel == AnimChannelKind::PosZ ? 2 : -1));
-                if (ax < 0) continue;
-                for (const auto& k : tr.keys) {
-                    if (std::abs(k.frame - targetF) <= 1e-3) {
-                        if (ax == 0) { oldInMm.x = k.inTangent.y; oldOutMm.x = k.outTangent.y; }
-                        else if (ax == 1) { oldInMm.y = k.inTangent.y; oldOutMm.y = k.outTangent.y; }
-                        else { oldInMm.z = k.inTangent.y; oldOutMm.z = k.outTangent.y; }
-                    }
+            for (int a = 0; a < 3; ++a) {
+                if (const auto* tr = scene.animation().findTrack(g, posChs[a])) {
+                    axes[a] = AnimationSystem::toAxisKeys(tr->keys);
+                    beforeSnaps.push_back({posChs[a], tr->keys});
+                } else {
+                    beforeSnaps.push_back({posChs[a], {}});
                 }
             }
-            const f64 oldSideLen = (side == "in") ? length(oldInMm) : length(oldOutMm);
-            const f64 oldOtherLen = (side == "in") ? length(oldOutMm) : length(oldInMm);
-            const f64 oppRatio = (oldSideLen > 1e-6 && oldOtherLen > 1e-6) ? (oldOtherLen / oldSideLen) : 1.0;
-
+            bool anyChanged = false;
+            std::string err;
+            const auto st = anim_edit::editSpatialTangent(axes, targetF, side == "out", vec, indep, anyChanged, &err, baseVals);
+            if (st != anim_edit::Status::Ok && st != anim_edit::Status::NoOp) {
+                return {false, err, {}, anim_edit::statusErrorCode(st)};
+            }
             u32 touched = 0;
-            for (auto& tr : scene.animation().tracksMut()) {
-                if (tr.targetGuid != g) continue;
-                f64 dvMm = 0.0;
-                if (tr.channel == AnimChannelKind::PosX) dvMm = vec.x;
-                else if (tr.channel == AnimChannelKind::PosY) dvMm = vec.y;
-                else if (tr.channel == AnimChannelKind::PosZ) dvMm = vec.z;
-                else continue;
-
-                bool hitTrack = false;
-                for (size_t ki = 0; ki < tr.keys.size(); ++ki) {
-                    if (std::abs(tr.keys[ki].frame - targetF) > 1e-3) continue;
-                    if (!hitTrack) {
-                        beforeSnaps.push_back({tr.channel, tr.keys});
-                        // Freeze auto-tangents across track so neighbor tangents remain intact
-                        for (auto& fk : tr.keys) fk.autoTangent = false;
-                        hitTrack = true;
-                    }
-                    auto& k = tr.keys[ki];
-                    k.autoTangent = false;
-                    k.interp = InterpMode::CubicBezier;
-                    const f64 dtPrev = (ki > 0) ? (k.frame - tr.keys[ki - 1].frame) / 3.0 : 5.0;
-                    const f64 dtNext = (ki + 1 < tr.keys.size()) ? (tr.keys[ki + 1].frame - k.frame) / 3.0 : 5.0;
-                    const f64 inDt  = (k.inTangent.x < -1e-6) ? k.inTangent.x : -dtPrev;
-                    const f64 outDt = (k.outTangent.x >  1e-6) ? k.outTangent.x :  dtNext;
-                    if (side == "in") {
-                        k.inTangent = {inDt, dvMm};
-                        k.hasInTangent = true;
-                        if (!indep) { k.outTangent = {outDt, -dvMm * oppRatio}; k.hasOutTangent = true; }
-                    } else {
-                        k.outTangent = {outDt, dvMm};
-                        k.hasOutTangent = true;
-                        if (!indep) { k.inTangent = {inDt, -dvMm * oppRatio}; k.hasInTangent = true; }
-                    }
-                    ++touched;
-                }
-                if (hitTrack) afterSnaps.push_back({tr.channel, tr.keys});
+            for (int a = 0; a < 3; ++a) {
+                if (!axes[a].empty()) ++touched;
             }
-            auto sameKeyframe = [](const Keyframe& a, const Keyframe& b) -> bool {
-                return a.frame == b.frame && a.value == b.value && a.interp == b.interp &&
-                       a.autoTangent == b.autoTangent &&
-                       a.hasInTangent == b.hasInTangent && a.hasOutTangent == b.hasOutTangent &&
-                       a.inTangent.x == b.inTangent.x &&
-                       a.inTangent.y == b.inTangent.y &&
-                       a.outTangent.x == b.outTangent.x &&
-                       a.outTangent.y == b.outTangent.y;
-            };
-            bool anyChanged = (beforeSnaps.size() != afterSnaps.size());
-            for (size_t si = 0; !anyChanged && si < beforeSnaps.size(); ++si) {
-                if (beforeSnaps[si].keys.size() != afterSnaps[si].keys.size()) { anyChanged = true; break; }
-                for (size_t ki = 0; ki < beforeSnaps[si].keys.size(); ++ki) {
-                    if (!sameKeyframe(beforeSnaps[si].keys[ki], afterSnaps[si].keys[ki])) { anyChanged = true; break; }
+            if (st == anim_edit::Status::Ok && anyChanged) {
+                for (int a = 0; a < 3; ++a) {
+                    if (axes[a].empty()) {
+                        afterSnaps.push_back({posChs[a], {}});
+                        continue;
+                    }
+                    AnimationTrack* tr = scene.animation().findTrack(g, posChs[a]);
+                    if (!tr) {
+                        scene.animation().setKey(g, posChs[a], targetF, baseVals[a], InterpMode::CubicBezier);
+                        tr = scene.animation().findTrack(g, posChs[a]);
+                    }
+                    if (tr) {
+                        (void)scene.animation().tracksMut();
+                        tr->keys = AnimationSystem::fromAxisKeys(axes[a]);
+                        tr->recomputeAutoTangents();
+                        afterSnaps.push_back({posChs[a], tr->keys});
+                    }
                 }
-            }
-            if (touched > 0 && anyChanged) {
                 HistoryEntry he{};
                 he.label = "Edit Animation Tangent";
                 HistoryCustomOp op{};
                 op.approxBytes = 512u;
                 auto applySnap = [g](SceneStore& self, const std::vector<TrackKeysSnap>& snaps) {
                     for (const auto& s : snaps) {
-                        if (auto* tr = self.animation().findTrack(g, s.channel)) {
-                            tr->keys = s.keys;
+                        if (s.keys.empty()) {
+                            if (auto* tr = self.animation().findTrack(g, s.channel)) tr->keys.clear();
+                        } else {
+                            AnimationTrack* tr = self.animation().findTrack(g, s.channel);
+                            if (!tr) {
+                                self.animation().setKey(g, s.channel, s.keys[0].frame, s.keys[0].value, s.keys[0].interp);
+                                tr = self.animation().findTrack(g, s.channel);
+                            }
+                            if (tr) tr->keys = s.keys;
                         }
                     }
+                    self.animation().pruneEmptyTracks();
                     self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
                     JobSystem jobs(1);
                     self.evaluateHierarchy(jobs);
@@ -687,47 +701,23 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         [&scene](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            std::vector<Vec3d> pts, keys;
-            std::vector<f64> keyFrames;
-            if (!scene.animation().sampleEntityMotionPath(scene, id, 32u, pts, keys, &keyFrames, 1.0)) {
-                return CommandResult::fields({{"samples", reply::array()}, {"keys", reply::array()}, {"sample", nullptr}}, id);
-            }
             const f64 reqFrame = CommandBus::getArg<i64>(args, "frame")
                                      ? static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"))
                                      : scene.animation().timeline().currentFrame;
-            // Pure read-only world evaluation at reqFrame preserving shear & reflection (C20-05c)
-            const Mat4d acc = scene.animation().evaluateEntityWorldMm(scene, id, reqFrame);
-            const Vec3d sampleW = acc.translationVec();
-
-            auto keyRows = reply::array(keys.size());
-            const Guid128 ownerGuid = scene.guids()[scene.toDense(id)];
-            const Mat4d ownerLoc = scene.localFrames()[scene.toDense(id)].millimetres();
-            const AnimationTrack* channels[3]{};
-            for (int a = 0; a < 3; ++a)
-                channels[a] = scene.animation().findTrack(ownerGuid, static_cast<AnimChannelKind>(a));
-            for (size_t i = 0; i < keys.size(); ++i) {
-                const f64 kf = (i < keyFrames.size()) ? keyFrames[i] : 0.0;
-                Vec3d localPos = ownerLoc.translationVec();
-                Vec3d inV{0, 0, 0}, outV{0, 0, 0};
-                for (int a = 0; a < 3; ++a) {
-                    const auto* tr = channels[a];
-                    if (!tr || tr->keys.empty()) continue;
-                    const f64 v = tr->evaluate(kf);
-                    if (a == 0) localPos.x = v; else if (a == 1) localPos.y = v; else localPos.z = v;
-                    const auto it = std::lower_bound(tr->keys.begin(), tr->keys.end(), kf,
-                        [](const Keyframe& k, f64 f) { return k.frame < f; });
-                    if (it != tr->keys.end() && it->frame == kf) {
-                        if (a == 0) { inV.x = it->inTangent.y; outV.x = it->outTangent.y; }
-                        else if (a == 1) { inV.y = it->inTangent.y; outV.y = it->outTangent.y; }
-                        else { inV.z = it->inTangent.y; outV.z = it->outTangent.y; }
-                    }
-                }
-                reply::item(keyRows, reply::record({{"frame", kf}, {"position", reply::xyz(localPos)},
-                    {"in", reply::xyz(inV)}, {"out", reply::xyz(outV)}, {"world", reply::xyz(keys[i])}}));
+            anim_edit::TimedGraphResult traj{};
+            std::string err;
+            if (!scene.sampleTimedTrajectory(id, reqFrame, 32u, traj, &err) || traj.trajectoryKeys.empty()) {
+                return CommandResult::fields({{"samples", reply::array()}, {"keys", reply::array()}, {"sample", nullptr}}, id);
+            }
+            auto keyRows = reply::array(traj.trajectoryKeys.size());
+            for (const auto& tk : traj.trajectoryKeys) {
+                reply::item(keyRows, reply::record({{"frame", tk.frame}, {"position", reply::xyz(tk.localPos)},
+                    {"in", reply::xyz(tk.inVec)}, {"out", reply::xyz(tk.outVec)}, {"world", reply::xyz(tk.worldPos)}}));
             }
             auto result = CommandResult::fields({{"samples", reply::array()}, {"keys", std::move(keyRows)},
-                {"sample", reply::record({{"frame", reqFrame}, {"world", reply::xyz(sampleW)}})}}, id);
-            result.value->bind(result.value->root, "samples", std::move(pts),
+                {"sample", reply::record({{"frame", reqFrame}, {"position", reply::xyz(traj.sampleLocal)},
+                                          {"world", reply::xyz(traj.sampleWorld)}})}}, id);
+            result.value->bind(result.value->root, "samples", std::move(traj.trajectorySamples),
                 [](const Vec3d& p, auto& row) { row = reply::xyz(p); });
             return result;
         });
@@ -753,61 +743,53 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
          {{"open", ArgType::Bool, false}, {"mode", ArgType::String, false},
           {"axes", ArgType::Any, false}, {"fit", ArgType::Bool, false}}},
         [&scene, state](const CommandArgs& args) -> CommandResult {
-            std::string nextMode = state->curvesMode;
+            anim_edit::CurvesViewState cvState{};
+            cvState.open = state->curvesVisible;
+            cvState.mode = (state->curvesMode == "3d") ? 2u : (state->curvesMode == "2d" ? 1u : 0u);
+            cvState.depAxisCount = static_cast<u32>(std::min<size_t>(state->curvesAxes.size(), 3u));
+            for (u32 i = 0; i < cvState.depAxisCount; ++i) cvState.axes[i] = state->curvesAxes[i];
+
+            anim_edit::CurvesViewRequest cvReq{};
+            if (const auto* op = CommandBus::getArg<bool>(args, "open")) { cvReq.hasOpen = true; cvReq.open = *op; }
             if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
                 const std::string lm = toLowerCopy(*m);
-                if (lm != "time" && lm != "2d" && lm != "3d") {
-                    return {false, "Invalid curves mode: " + *m + " (expected time|2d|3d)"};
-                }
-                nextMode = lm;
+                cvReq.hasMode = true;
+                if (lm == "time") cvReq.mode = 0u;
+                else if (lm == "2d") cvReq.mode = 1u;
+                else if (lm == "3d") cvReq.mode = 2u;
+                else return {false, "Invalid curves mode: " + *m + " (expected time|2d|3d)", {}, "INVALID_ARGUMENT"};
             }
-            const size_t trackCount = scene.animation().tracks().size();
-            const bool nextOpen = CommandBus::getArg<bool>(args, "open") ? *CommandBus::getArg<bool>(args, "open") : state->curvesVisible;
-            if (!nextOpen && CommandBus::getArg<std::string>(args, "mode") == nullptr) {
-                nextMode = "time";
-            }
-            if (nextOpen || CommandBus::getArg<std::string>(args, "mode") != nullptr) {
-                if (nextMode == "2d" && trackCount < 2u) {
-                    return {false, "2d dependency mode requires at least 2 animation channels"};
-                }
-                if (nextMode == "3d" && trackCount < 3u) {
-                    return {false, "3d dependency mode requires at least 3 animation channels"};
-                }
-            }
-            std::vector<u32> nextAxes = state->curvesAxes;
+            std::vector<u32> parsedAxes;
             if (const ValueArgument aStr{args, "axes"}; aStr && !aStr.emptyText()) {
                 const auto& arr = aStr.value();
                 if (arr.kind != FrameValue::Kind::Array || arr.arrayVal.empty()) {
-                    return {false, "axes must be a non-empty JSON array of channel indices"};
+                    return {false, "axes must be a non-empty JSON array of channel indices", {}, "INVALID_ARGUMENT"};
                 }
-                std::vector<u32> parsed;
-                std::unordered_set<u32> seen;
                 for (const auto& el : arr.arrayVal) {
                     i64 iv = -1;
-                    if (!exactIndex(el, iv) || iv < 0 || static_cast<size_t>(iv) >= trackCount) {
-                        return {false, "Curves axis index out of range"};
+                    if (!exactIndex(el, iv) || iv < 0 || iv > static_cast<i64>(UINT32_MAX)) {
+                        return {false, "Curves axis index out of range", {}, "INVALID_ARGUMENT"};
                     }
-                    const u32 idx = static_cast<u32>(iv);
-                    if (!seen.insert(idx).second) {
-                        return {false, "Duplicate curves axis index"};
-                    }
-                    parsed.push_back(idx);
+                    parsedAxes.push_back(static_cast<u32>(iv));
                 }
-                if (nextMode == "2d" && parsed.size() != 2u) return {false, "2d mode requires exactly 2 distinct axes"};
-                if (nextMode == "3d" && parsed.size() != 3u) return {false, "3d mode requires exactly 3 distinct axes"};
-                nextAxes = std::move(parsed);
-            } else if (nextMode == "2d" && nextAxes.size() != 2u && trackCount >= 2u) {
-                nextAxes = {0u, 1u};
-            } else if (nextMode == "3d" && nextAxes.size() != 3u && trackCount >= 3u) {
-                nextAxes = {0u, 1u, 2u};
+                cvReq.hasAxes = true;
+                cvReq.axes = parsedAxes;
+            }
+            cvReq.fit = CommandBus::getArg<bool>(args, "fit") ? *CommandBus::getArg<bool>(args, "fit") : false;
+
+            const u32 trackCount = static_cast<u32>(scene.animation().tracks().size());
+            std::string err;
+            const auto st = anim_edit::planCurvesView(cvState, trackCount, cvReq, &err);
+            if (st != anim_edit::Status::Ok && st != anim_edit::Status::NoOp) {
+                return {false, err, {}, anim_edit::statusErrorCode(st)};
             }
 
-            const bool doFit = CommandBus::getArg<bool>(args, "fit") ? *CommandBus::getArg<bool>(args, "fit") : false;
-            state->curvesVisible = nextOpen;
-            state->curvesMode    = nextMode;
-            state->curvesAxes    = std::move(nextAxes);
+            state->curvesVisible = cvState.open;
+            state->curvesMode = (cvState.mode == 2u) ? "3d" : (cvState.mode == 1u ? "2d" : "time");
+            state->curvesAxes.clear();
+            for (u32 i = 0; i < cvState.depAxisCount; ++i) state->curvesAxes.push_back(cvState.axes[i]);
             if (state->viewport.setCurvesView) {
-                state->viewport.setCurvesView(state->curvesVisible, state->curvesMode, state->curvesAxes, doFit);
+                state->viewport.setCurvesView(state->curvesVisible, state->curvesMode, state->curvesAxes, cvState.fit);
             }
 
             return CommandResult::fields({{"open", state->curvesVisible}, {"mode", state->curvesMode},

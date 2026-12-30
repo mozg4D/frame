@@ -1,5 +1,6 @@
 #include "scene_store_internal.hpp"
 #include "core/pure_math.hpp"
+#include "editor/animation_edit.hpp"
 #include "geometry/boolean_kernel.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/spline_generators.hpp"
@@ -2035,6 +2036,13 @@ EntityId SceneStore::resolveMorphOwner(EntityId id) const {
     return EntityId::invalid();
 }
 
+bool SceneStore::hasActiveMorphEditSession() const {
+    for (const auto& [rawId, mt] : morphTags_) {
+        if (mt.editSession.active && isAlive(EntityId{rawId})) return true;
+    }
+    return false;
+}
+
 bool SceneStore::enterMorphEditSession(EntityId id) {
     MorphTag* mt = morphTag(id);
     if (!mt) return false;
@@ -2046,16 +2054,24 @@ bool SceneStore::enterMorphEditSession(EntityId id) {
         mt->editSession.origWeights.clear();
         mt->editSession.origWeights.reserve(mt->poses.size());
         for (const auto& p : mt->poses) mt->editSession.origWeights.push_back(p.weight);
-        const auto& tl = animation_.timeline();
-        mt->editSession.origCurrentFrame = tl.currentFrame;
-        mt->editSession.origStartFrame   = tl.startFrame;
-        mt->editSession.origEndFrame     = tl.endFrame;
-        mt->editSession.origLoop         = tl.loop;
+        auto& tl = animation_.timeline();
+        editor::anim_edit::TimelineClock clock{};
+        clock.fps = tl.fps;
+        clock.startFrame = tl.startFrame;
+        clock.endFrame = tl.endFrame;
+        clock.currentFrame = tl.currentFrame;
+        clock.flags = (tl.playing ? editor::anim_edit::kClockPlaying : 0u) |
+                      (tl.loop ? editor::anim_edit::kClockLoop : 0u);
+        editor::anim_edit::enterMorphEditClock(clock);
+        mt->editSession.origCurrentFrame = clock.savedFrame;
+        mt->editSession.origStartFrame   = clock.savedStart;
+        mt->editSession.origEndFrame     = clock.savedEnd;
+        mt->editSession.origLoop         = clock.savedLoop != 0u;
         animation_.stopPlayback();
-        animation_.timeline().startFrame   = 0.0;
-        animation_.timeline().endFrame     = 100.0;
-        animation_.timeline().currentFrame = 50.0;
-        animation_.timeline().loop         = false;
+        tl.startFrame   = clock.startFrame;
+        tl.endFrame     = clock.endFrame;
+        tl.currentFrame = clock.currentFrame;
+        tl.loop         = (clock.flags & editor::anim_edit::kClockLoop) != 0u;
     }
     if (!mt->poses.empty() && mt->activePoseIndex >= mt->poses.size()) mt->activePoseIndex = 0u;
     for (size_t i = 0; i < mt->poses.size(); ++i) {
@@ -2101,10 +2117,21 @@ bool SceneStore::exitMorphEditSession(EntityId id) {
         mt->poses[i].weight = mt->editSession.origWeights[i];
     }
     auto& tl = animation_.timeline();
-    tl.startFrame   = mt->editSession.origStartFrame;
-    tl.endFrame     = mt->editSession.origEndFrame;
-    tl.currentFrame = mt->editSession.origCurrentFrame;
-    tl.loop         = mt->editSession.origLoop;
+    editor::anim_edit::TimelineClock clock{};
+    clock.fps = tl.fps;
+    clock.startFrame = tl.startFrame;
+    clock.endFrame = tl.endFrame;
+    clock.currentFrame = tl.currentFrame;
+    clock.flags = editor::anim_edit::kClockMorphEdit;
+    clock.savedFrame = mt->editSession.origCurrentFrame;
+    clock.savedStart = mt->editSession.origStartFrame;
+    clock.savedEnd   = mt->editSession.origEndFrame;
+    clock.savedLoop  = mt->editSession.origLoop ? 1u : 0u;
+    editor::anim_edit::exitMorphEditClock(clock);
+    tl.startFrame   = clock.startFrame;
+    tl.endFrame     = clock.endFrame;
+    tl.currentFrame = clock.currentFrame;
+    tl.loop         = (clock.flags & editor::anim_edit::kClockLoop) != 0u;
     if (animation_.hasTracks()) animation_.evaluateIntoScene(*this, tl.currentFrame);
     markCadDirty();
     return true;

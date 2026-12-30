@@ -1,0 +1,310 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "editor/parent_edit.hpp"
+#include "scene/animation_eval.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace frame::editor::anim_edit {
+
+// =============================================================================
+// Portable C++23 Animation, Timeline, Curves & Timed-Graph Core (U6a)
+// Shared identically across Desktop (Frame.exe) and WASM/PWA (frame-core.wasm).
+// Zero JSON, zero exceptions, exact Float64 millimetre authoring semantics.
+// =============================================================================
+
+inline constexpr f64 kMaxExactFrame = 9007199254740991.0; // 2^53 - 1
+inline constexpr u32 kAnimBatchMagic = 0x01424146u;       // "FAB\x01"
+
+enum class Status : u32 {
+    Ok              = 0,
+    NoOp            = 1,
+    InvalidArgument = 2,
+    Busy            = 3,
+    StaleFrame      = 4,
+    NotFound        = 5,
+    Overflow        = 6,
+};
+
+inline const char* statusErrorCode(Status st) noexcept {
+    switch (st) {
+    case Status::Ok:
+    case Status::NoOp:            return "";
+    case Status::InvalidArgument: return "INVALID_ARGUMENT";
+    case Status::Busy:            return "BUSY";
+    case Status::StaleFrame:      return "STALE_FRAME";
+    case Status::NotFound:        return "NOT_FOUND";
+    case Status::Overflow:        return "INVALID_ARGUMENT";
+    }
+    return "INVALID_ARGUMENT";
+}
+
+enum class KeyOp : u32 {
+    PutKey             = 0,
+    DeleteKey          = 1,
+    InsertDeCasteljau  = 2,
+    EditSpatialTangent = 3,
+    CommandTangents    = 4,
+    FreezeAxes         = 5,
+};
+
+enum class PhysicsClockAction : u32 {
+    None        = 0,
+    ResetAtZero = 1,
+    StepOne     = 2,
+};
+
+// TimelineClock bit flags
+inline constexpr u32 kClockPlaying      = 1u << 0;
+inline constexpr u32 kClockLoop         = 1u << 1;
+inline constexpr u32 kClockMorphEdit    = 1u << 2;
+inline constexpr u32 kClockWrappedLoop  = 1u << 3;
+inline constexpr u32 kClockSteppedFrame = 1u << 4;
+
+struct alignas(8) TimelineClock {
+    f64 fps          = 60.0;
+    f64 startFrame   = 0.0;
+    f64 endFrame     = 120.0;
+    f64 currentFrame = 0.0;
+    f64 accumSec     = 0.0;
+    u32 flags        = 0u;
+    u32 reserved     = 0u;
+    f64 savedFrame   = 0.0;
+    f64 savedStart   = 0.0;
+    f64 savedEnd     = 120.0;
+    u32 savedLoop    = 0u;
+    u32 pad          = 0u;
+};
+
+struct CurvesViewState {
+    bool               open         = false;
+    u8                 mode         = 0u; // 0=time, 1=2d, 2=3d
+    std::array<u32, 3> axes{0u, 1u, 2u};
+    u32                depAxisCount = 0u;
+    bool               fit          = false;
+};
+
+struct CurvesViewRequest {
+    bool                 hasOpen = false;
+    bool                 open    = false;
+    bool                 hasMode = false;
+    u8                   mode    = 0u; // 0=time, 1=2d, 2=3d
+    bool                 hasAxes = false;
+    std::span<const u32> axes;
+    bool                 fit     = false;
+};
+
+// Exact safe nonnegative integer frame check ([0, 2^53 - 1]).
+bool isExactFrame(f64 frame) noexcept;
+
+// Shear-preserving PSR affine composition in millimetres (M = R_polar * U_stretch).
+// Uses balanced Mat4d::tryInverseAffine, enforces scale >= 1e-9 and finite outputs.
+Status applyPsrToLocalMm(const Mat4d& localMm,
+                         u16 psrMask,
+                         Vec3d posMm,
+                         Vec3d rotDeg,
+                         Vec3d scl,
+                         Mat4d& outMm,
+                         std::string* outError = nullptr) noexcept;
+
+// Timeline state machine (Seek, Playback, Play, Pause, Loop, Morph Edit isolation).
+Status planSeek(TimelineClock& clock,
+                f64 targetFrame,
+                std::optional<f64> fromFrame,
+                PhysicsClockAction& outPhys,
+                std::string* outError = nullptr) noexcept;
+
+bool advancePlaybackStep(TimelineClock& clock,
+                         f64 dtSec,
+                         PhysicsClockAction& outPhys) noexcept;
+
+Status enterMorphEditClock(TimelineClock& clock, std::string* outError = nullptr) noexcept;
+Status exitMorphEditClock(TimelineClock& clock, std::string* outError = nullptr) noexcept;
+
+// Freeze auto/implicit Bezier handles into explicit tin/hin/tout/hout values on a sorted axis.
+void freezeAxisHandles(std::span<anim::AxisKey> keys) noexcept;
+
+// Exact de Casteljau cubic key insertion preserving curve shape (< 1e-12 error).
+// Returns true if a new key was inserted at `frame` (false if `frame` already existed).
+bool insertKeyDeCasteljau(std::vector<anim::AxisKey>& keys,
+                          f64 frame,
+                          std::optional<f64> overrideVal = std::nullopt,
+                          anim::TrackKind kind = anim::TrackKind::Number,
+                          f64 minVal = -1e308,
+                          f64 maxVal = 1e308,
+                          f64 baseVal = 0.0);
+
+// Shared 3D spatial tangent edit (`animation.tangent` and viewport motion-path drag).
+// Freezes all 3 axes, preserves opposite handle ratio |other|/|old| iff !independent && |old| > 1e-12,
+// preserves existing handle dt or falls back to ((neighbor ?? frame +- 3) - frame) / 3.
+Status editSpatialTangent(std::vector<anim::AxisKey> axes[3],
+                          f64 frame,
+                          bool isOut,
+                          Vec3d vecMm,
+                          bool independent,
+                          bool& outChanged,
+                          std::string* outError = nullptr,
+                          const f64* baseVals = nullptr);
+
+// Shared 3D spatial tangent command (0=hard, 1=soft, 2=equal).
+Status commandSpatialTangents(std::vector<anim::AxisKey> axes[3],
+                              f64 frame,
+                              u32 cmd,
+                              bool& outChanged,
+                              std::string* outError = nullptr);
+
+struct KeyEditRequest {
+    KeyOp           op              = KeyOp::PutKey;
+    u8              dims            = 1u; // 1..3
+    anim::TrackKind trackKind       = anim::TrackKind::Number;
+    anim::KeyMode   interp          = anim::KeyMode::Hard;
+    bool            hasExplicitInterp = false;
+    bool            isPsr           = false;
+    u8              psrGroup        = 0u; // 0=position, 1=rotation, 2=scale (when isPsr)
+    bool            isMorphPoseTrack = false;
+    bool            morphEditActive = false;
+    bool            isOut           = true;  // for EditSpatialTangent
+    bool            independent     = false; // for EditSpatialTangent
+    u32             tangentCmd      = 0u;    // for CommandTangents (0=hard,1=soft,2=equal)
+    u32             axisMask        = 7u;    // bit a = edit axis a
+    f64             frame           = 0.0;
+    f64             endFrame        = 120.0;
+    f64             minVal          = -1e308;
+    f64             maxVal          = 1e308;
+    bool            hasRangeBounds  = false;
+    bool            hasBaseVals     = false;
+    f64             baseVals[3]{0.0, 0.0, 0.0};
+    f64             values[3]{0.0, 0.0, 0.0};
+    bool            checkPsrWorld   = false;
+    Mat4d           localMm         = Mat4d::identity();
+    Mat4d           parentWorldMm   = Mat4d::identity();
+};
+
+struct KeyEditResult {
+    u32 changedMask  = 0u;
+    f64 nextEndFrame = 120.0;
+};
+
+Status planKeyEdit(const KeyEditRequest& req,
+                   std::vector<anim::AxisKey> axes[3],
+                   KeyEditResult& out,
+                   std::string* outError = nullptr);
+
+// Curves dependency axis normalization & view planning.
+u32 normalizeDepAxes(u32 channelCount,
+                     u8 mode,
+                     std::span<const u32> preferred,
+                     u32 out3[3]) noexcept;
+
+Status planCurvesView(CurvesViewState& state,
+                      u32 openChannels,
+                      const CurvesViewRequest& req,
+                      std::string* outError = nullptr) noexcept;
+
+// =============================================================================
+// Portable Timed Graph Evaluator (`animation.sampleTransforms`, `animation.trajectory`,
+// and `navigationOwnedByAnimation` Camera Lock)
+// =============================================================================
+
+enum class TimedGraphMode : u32 {
+    SampleTransforms = 0,
+    Trajectory       = 1,
+    CameraLock       = 2,
+};
+
+inline constexpr u32 kGraphNodeCamera = 1u << 0;
+inline constexpr u32 kGraphNodeTarget = 1u << 1;
+
+struct TimedGraphNode {
+    u32   parent      = TargetRow::none; // transform parent index or TargetRow::none
+    u32   targetSlot  = TargetRow::none; // TargetRow::object: aimed owner index for Targets, TargetRow::unbound for empty Targets, TargetRow::none for ordinary owners
+    u32   flags       = 0u;              // kGraphNodeCamera | kGraphNodeTarget
+    u32   reserved    = 0u;
+    Mat4d localMm     = Mat4d::identity();
+    Mat4d pivotMm     = Mat4d::identity();
+};
+
+struct TimedGraphAxisTrack {
+    u32                          nodeSlot = 0u;
+    u8                           psrAxis  = 0u; // 0..2 Pos, 3..5 Rot, 6..8 Scl
+    anim::TrackKind              kind     = anim::TrackKind::Number;
+    std::span<const anim::AxisKey> keys;
+};
+
+struct TimedGraphRequest {
+    TimedGraphMode                        mode            = TimedGraphMode::SampleTransforms;
+    bool                                  morphEditActive = false;
+    f64                                   timeSecOrFrame  = 0.0; // timeSec in mode 0; query frame in mode 1
+    bool                                  hasSampleFrame  = false;
+    f64                                   fps             = 60.0;
+    f64                                   startFrame      = 0.0;
+    f64                                   endFrame        = 120.0;
+    u32                                   sampleCount     = 32u;
+    u32                                   cameraSlot      = TargetRow::none;
+    std::span<const TimedGraphNode>       nodes;
+    std::span<const u32>                  requestedSlots; // mode 0: target entities; mode 1: [ownerSlot]
+    std::span<const TimedGraphAxisTrack>  tracks;
+};
+
+struct TrajectoryKeySample {
+    f64   frame = 0.0;
+    Vec3d localPos{};
+    Vec3d worldPos{};
+    Vec3d inVec{};
+    Vec3d outVec{};
+};
+
+struct TimedGraphResult {
+    // Mode 0 (SampleTransforms)
+    std::vector<Mat4d>               worldsMm;
+    f64                              evaluatedFrame = 0.0;
+    // Mode 1 (Trajectory)
+    bool                             hasSample = false;
+    Vec3d                            sampleLocal{};
+    Vec3d                            sampleWorld{};
+    std::vector<Vec3d>               trajectorySamples;
+    std::vector<TrajectoryKeySample> trajectoryKeys;
+    // Mode 2 (CameraLock)
+    bool                             cameraOwned = false;
+    std::vector<u32>                 cameraDriverSlots;
+};
+
+Status evaluateTimedGraph(const TimedGraphRequest& req,
+                          TimedGraphResult& out,
+                          std::string* outError = nullptr);
+
+// =============================================================================
+// Compact Binary Animation Journal Batch (`FAB\x01`)
+// =============================================================================
+
+struct AnimationTrackDelta {
+    Guid128                    owner{};
+    u8                         domain    = 0u; // 0=object, 1=material
+    u8                         dims      = 1u; // 1..3
+    u8                         trackKind = 0u; // anim::TrackKind
+    std::string                path;
+    std::vector<anim::AxisKey> beforeKeys[3];
+    std::vector<anim::AxisKey> afterKeys[3];
+};
+
+struct AnimationBatch {
+    f64                              beforeEndFrame = 120.0;
+    f64                              afterEndFrame  = 120.0;
+    std::vector<AnimationTrackDelta> tracks;
+
+    u64 heapBytes() const noexcept;
+};
+
+bool encodeAnimationBatch(const AnimationBatch& batch, std::vector<u8>& out);
+bool decodeAnimationBatch(std::span<const u8> bytes, AnimationBatch& out, std::string* outError = nullptr);
+
+} // namespace frame::editor::anim_edit

@@ -1,5 +1,6 @@
 #include "editor/command_bus.hpp"
 #include "editor/frame_ai_bridge.hpp"
+#include "editor/physics_edit.hpp"
 #include "io/hash_codec.hpp"
 #include "frame_core_id.hpp"
 
@@ -441,34 +442,71 @@ void registerCoreSceneCommands(CommandBus& bus,
             const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;
             const std::optional<SplineNodeData> beforeSpline = (splineSrc.isValid() && scene.splineData(splineSrc)) ? std::optional<SplineNodeData>(*scene.splineData(splineSrc)) : std::nullopt;
 
-            auto physTagConfigEqual = [](const std::optional<SplinePhysicsTag>& a,
-                                         const std::optional<SplinePhysicsTag>& b) -> bool {
-                if (a.has_value() != b.has_value()) return false;
-                if (!a.has_value()) return true;
-                if (a->enabled != b->enabled ||
-                    a->gravity.x != b->gravity.x || a->gravity.y != b->gravity.y || a->gravity.z != b->gravity.z ||
-                    a->damping != b->damping || a->iterations != b->iterations ||
-                    a->stretchStiff != b->stretchStiff || a->bendStiff != b->bendStiff ||
-                    a->followStiff != b->followStiff || a->vertexMass != b->vertexMass ||
-                    a->hasGroundY != b->hasGroundY || (a->hasGroundY && a->groundY != b->groundY) ||
-                    a->namedMasses != b->namedMasses || a->colliders.size() != b->colliders.size()) {
-                    return false;
-                }
-                for (size_t i = 0; i < a->colliders.size(); ++i) {
-                    const auto& ca = a->colliders[i];
-                    const auto& cb = b->colliders[i];
-                    if (ca.kind != cb.kind || ca.radiusMm != cb.radiusMm ||
-                        ca.aMm.x != cb.aMm.x || ca.aMm.y != cb.aMm.y || ca.aMm.z != cb.aMm.z ||
-                        ca.bMm.x != cb.bMm.x || ca.bMm.y != cb.bMm.y || ca.bMm.z != cb.bMm.z) {
-                        return false;
-                    }
-                }
-                return true;
+            auto tagToCfgMm = [](const SplinePhysicsTag& t) -> physics_edit::PhysicsConfigMm {
+                physics_edit::PhysicsConfigMm cfg{};
+                cfg.version = t.version;
+                cfg.enabled = t.enabled;
+                cfg.defaultMass = t.vertexMass;
+                cfg.gravityMm = t.gravity * 1000.0;
+                cfg.damping = t.damping;
+                cfg.stiffness = t.stretchStiff;
+                cfg.bendStiffness = t.bendStiff;
+                cfg.followStiffness = t.followStiff;
+                cfg.substeps = t.iterations;
+                cfg.hasGroundY = t.hasGroundY;
+                cfg.groundYMm = t.groundY * 1000.0;
+                cfg.colliders = t.colliders;
+                cfg.masses = t.namedMasses;
+                return cfg;
             };
-            auto commitPhysUndo = [&](const std::string& label) -> bool {
+            std::optional<physics_edit::PhysicsConfigMm> beforeCfg;
+            if (beforeTag.has_value()) beforeCfg = tagToCfgMm(*beforeTag);
+
+            physics_edit::PhysicsConfigurePatch patch{};
+            if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) patch.remove = true;
+            if (const auto* en = CommandBus::getArg<bool>(args, "enabled")) { patch.hasEnabled = true; patch.enabled = *en; }
+            if (args.contains("defaultMass")) { patch.hasDefaultMass = true; patch.defaultMass = readDouble(args, "defaultMass", -1.0); }
+            if (const auto* g = CommandBus::getArg<Vec3d>(args, "gravity")) { patch.hasGravity = true; patch.gravityMm = *g; }
+            if (args.contains("damping")) { patch.hasDamping = true; patch.damping = readDouble(args, "damping", -1.0); }
+            if (args.contains("stiffness")) { patch.hasStiffness = true; patch.stiffness = readDouble(args, "stiffness", -1.0); }
+            if (args.contains("bendStiffness")) { patch.hasBendStiff = true; patch.bendStiffness = readDouble(args, "bendStiffness", -1.0); }
+            if (args.contains("followStiffness")) { patch.hasFollowStiff = true; patch.followStiffness = readDouble(args, "followStiffness", -1.0); }
+            if (args.contains("substeps")) { patch.hasSubsteps = true; patch.substepsRaw = readDouble(args, "substeps", 0.0); }
+            if (auto git = args.find("groundY"); git != args.end()) {
+                patch.hasGroundY = true;
+                if (std::holds_alternative<std::monostate>(git->second)) {
+                    patch.groundYIsNull = true;
+                } else {
+                    patch.groundYMm = readDouble(args, "groundY", std::numeric_limits<f64>::quiet_NaN());
+                }
+            }
+            if (args.contains("colliders")) {
+                const ai_detail::ValueArgument input(args, "colliders");
+                const auto& values = input.value();
+                if (values.kind != hash::FrameValue::Kind::Array)
+                    return {false, "Invalid physics colliders", {}, "INVALID_ARGUMENT"};
+                patch.hasColliders = true;
+                patch.colliders.reserve(values.arrayVal.size());
+                for (const auto& item : values.arrayVal) {
+                    auto col = hash::physicsCollider(item);
+                    if (!col) return {false, "Invalid physics collider", {}, "INVALID_ARGUMENT"};
+                    patch.colliders.push_back(*col);
+                }
+            }
+
+            physics_edit::PhysicsConfigPlan plan{};
+            std::string err;
+            const auto st = physics_edit::planPhysicsConfigure(beforeCfg, splineSrc.isValid(), patch, plan, &err);
+            if (st == physics_edit::Status::NoOp) {
+                return {true, patch.remove ? "No SplinePhysicsTag to remove" : "Updated SplinePhysicsTag", target};
+            }
+            if (st != physics_edit::Status::Ok) {
+                return {false, err, {}, physics_edit::statusErrorCode(st)};
+            }
+
+            auto commitPhysUndo = [&](const std::string& label) {
                 const std::optional<SplinePhysicsTag> afterTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;
                 const std::optional<SplineNodeData> afterSpline = (splineSrc.isValid() && scene.splineData(splineSrc)) ? std::optional<SplineNodeData>(*scene.splineData(splineSrc)) : std::nullopt;
-                if (physTagConfigEqual(beforeTag, afterTag)) return false;
                 HistoryCustomOp op{};
                 op.approxBytes = 1024u;
                 op.sceneUndoFn = [targetGuid, srcGuid, beforeTag, beforeSpline](SceneStore& self) {
@@ -492,13 +530,9 @@ void registerCoreSceneCommands(CommandBus& bus,
                     self.markCadDirty();
                 };
                 scene.commitHistory(HistoryEntry{label, {std::move(op)}});
-                return true;
             };
 
-            if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
-                if (!beforeTag.has_value()) {
-                    return {true, "No SplinePhysicsTag to remove", target};
-                }
+            if (plan.removed) {
                 if (auto* pt = scene.physicsTag(target)) {
                     if (splineSrc.isValid()) {
                         if (auto* sd = scene.splineDataMut(splineSrc)) pt->restoreToRest(sd->cage);
@@ -509,67 +543,55 @@ void registerCoreSceneCommands(CommandBus& bus,
                 commitPhysUndo("Remove Spline Physics");
                 return {true, "Removed SplinePhysicsTag", target};
             }
-            if (args.contains("defaultMass")) {
-                const f64 dm = readDouble(args, "defaultMass", -1.0);
-                if (!SplinePhysicsTag::validMass(dm)) return {false, "Expected zero or a positive mass with finite reciprocal", {}, "INVALID_ARGUMENT"};
-            }
-            if (!splineSrc.isValid()) return {false, "Physics requires a spline cage"};
-            for (const char* key : {"damping", "stiffness", "bendStiffness", "followStiffness"}) {
-                if (!args.contains(key)) continue;
-                const f64 value = readDouble(args, key, -1.0);
-                if (!std::isfinite(value) || value < 0 || value > 1)
-                    return {false, std::string(key) + " must be in [0, 1]"};
-            }
-            if (args.contains("substeps")) {
-                const auto steps = readDouble(args, "substeps", 0);
-                if (!SplinePhysicsTag::validSubsteps(steps))
-                    return {false, "substeps must be a positive uint32"};
-            }
-            std::optional<std::vector<PhysicsCollider>> parsedColliders;
-            if (args.contains("colliders")) {
-                const ai_detail::ValueArgument input(args, "colliders");
-                const auto& values = input.value();
-                if (values.kind != hash::FrameValue::Kind::Array)
-                    return {false, "Invalid physics colliders", {}, "INVALID_ARGUMENT"};
-                auto& colliders = parsedColliders.emplace();
-                colliders.reserve(values.arrayVal.size());
-                for (const auto& item : values.arrayVal) {
-                    auto col = hash::physicsCollider(item);
-                    if (!col) return {false, "Invalid physics collider", {}, "INVALID_ARGUMENT"};
-                    colliders.push_back(*col);
+
+            const Vec3d nextGravityM = plan.next.gravityMm * 0.001;
+            const f64   nextGroundYM = plan.next.groundYMm * 0.001;
+            if (beforeTag.has_value()) {
+                const auto& bt = *beforeTag;
+                bool sameCols = bt.colliders.size() == plan.next.colliders.size();
+                for (size_t i = 0; sameCols && i < bt.colliders.size(); ++i) {
+                    const auto& ca = bt.colliders[i];
+                    const auto& cb = plan.next.colliders[i];
+                    sameCols = (ca.kind == cb.kind &&
+                                ca.aMm.x == cb.aMm.x && ca.aMm.y == cb.aMm.y && ca.aMm.z == cb.aMm.z &&
+                                (ca.kind != PhysicsCollider::Kind::Capsule ||
+                                 (ca.bMm.x == cb.bMm.x && ca.bMm.y == cb.bMm.y && ca.bMm.z == cb.bMm.z)) &&
+                                ca.radiusMm == cb.radiusMm);
+                }
+                const bool sameMetreTag =
+                    bt.version == plan.next.version &&
+                    bt.enabled == plan.next.enabled &&
+                    bt.vertexMass == plan.next.defaultMass &&
+                    bt.gravity.x == nextGravityM.x && bt.gravity.y == nextGravityM.y && bt.gravity.z == nextGravityM.z &&
+                    bt.damping == plan.next.damping &&
+                    bt.stretchStiff == plan.next.stiffness &&
+                    bt.bendStiff == plan.next.bendStiffness &&
+                    bt.followStiff == plan.next.followStiffness &&
+                    bt.iterations == plan.next.substeps &&
+                    bt.hasGroundY == plan.next.hasGroundY &&
+                    (!bt.hasGroundY || bt.groundY == nextGroundYM) &&
+                    sameCols;
+                if (sameMetreTag) {
+                    return {true, "Updated SplinePhysicsTag", target};
                 }
             }
 
             auto& pt = scene.ensurePhysicsTag(target);
-            if (const auto* en = CommandBus::getArg<bool>(args, "enabled")) pt.enabled = *en;
-            if (args.contains("defaultMass"))     pt.vertexMass   = readDouble(args, "defaultMass", pt.vertexMass);
-            if (const auto* g = CommandBus::getArg<Vec3d>(args, "gravity")) pt.gravity = *g * 0.001;
-            if (args.contains("damping"))         pt.damping      = std::clamp(readDouble(args, "damping", pt.damping), 0.0, 1.0);
-            if (args.contains("stiffness"))       pt.stretchStiff = std::clamp(readDouble(args, "stiffness", pt.stretchStiff), 0.0, 1.0);
-            if (args.contains("bendStiffness"))   pt.bendStiff    = std::clamp(readDouble(args, "bendStiffness", pt.bendStiff), 0.0, 1.0);
-            if (args.contains("followStiffness")) pt.followStiff  = std::clamp(readDouble(args, "followStiffness", pt.followStiff), 0.0, 1.0);
-            if (args.contains("substeps")) {
-                const f64 sub = readDouble(args, "substeps", static_cast<f64>(pt.iterations));
-                pt.iterations = static_cast<u32>(sub);
-            }
-            if (auto git = args.find("groundY"); git != args.end()) {
-                if (std::holds_alternative<std::monostate>(git->second)) {
-                    pt.hasGroundY = false;
-                } else {
-                    pt.hasGroundY = true;
-                    // Canonical API/HASH groundY is authored in millimetres; store metres internally.
-                    const f64 ground = readDouble(args, "groundY", pt.groundY * 1000.0);
-                    if (!(std::abs(ground) <= SplinePhysicsTag::maxCoordinateMm))
-                        return {false, "Physics ground exceeds Float32 coordinates", {}, "INVALID_ARGUMENT"};
-                    pt.groundY = ground * 0.001;
-                }
-            }
-            if (parsedColliders.has_value()) {
-                pt.colliders = std::move(*parsedColliders);
-            }
+            pt.version      = plan.next.version;
+            pt.enabled      = plan.next.enabled;
+            pt.vertexMass   = plan.next.defaultMass;
+            pt.gravity      = nextGravityM;
+            pt.damping      = plan.next.damping;
+            pt.stretchStiff = plan.next.stiffness;
+            pt.bendStiff    = plan.next.bendStiffness;
+            pt.followStiff  = plan.next.followStiffness;
+            pt.iterations   = plan.next.substeps;
+            pt.hasGroundY   = plan.next.hasGroundY;
+            pt.groundY      = nextGroundYM;
+            pt.colliders    = std::move(plan.next.colliders);
             if (const auto* sd = scene.splineData(splineSrc)) {
                 if (pt.enabled && !pt.initialized) pt.resetFromCage(sd->cage);
-                else if (args.contains("defaultMass")) pt.syncNamedMasses(sd->cage);
+                else if (patch.hasDefaultMass) pt.syncNamedMasses(sd->cage);
             }
             commitPhysUndo("Configure Spline Physics");
             return {true, "Updated SplinePhysicsTag", target};

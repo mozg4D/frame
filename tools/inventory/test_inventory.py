@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -1134,6 +1134,62 @@ class InventoryTests(unittest.TestCase):
             require_mesh_ops_links(mo_pc, set(), mo_objs, set(mo_abis), mo_abis, set(mo_abis))
         with self.assertRaises(ValueError):
             require_mesh_ops_links(mo_pc, mo_web, mo_objs - {'mesh_ops_edit.cpp'}, set(mo_abis), mo_abis, set(mo_abis))
+
+    def test_u6a_anim_morph_physics_link_proof(self):
+        a_pc = {'frame::editor::anim_edit::planKeyEdit',
+                'frame::editor::anim_edit::evaluateTimedGraph',
+                'frame::editor::anim_edit::applyPsrToLocalMm',
+                'frame::editor::anim_edit::editSpatialTangent'}
+        a_web = {'frame::editor::anim_edit::evaluateTimedGraph',
+                 'frame::editor::anim_edit::applyPsrToLocalMm',
+                 'frame::editor::anim_edit::editSpatialTangent'}
+        a_objs = {'animation_edit.cpp', 'animation.cpp', 'frame_ai_animation.cpp', 'editor_ui_fields.cpp'}
+        a_abis = ['frame_wasm_anim_plan_key_v1',
+                  'frame_wasm_anim_batch_v1',
+                  'frame_wasm_anim_timeline_v1',
+                  'frame_wasm_anim_apply_psr_v1',
+                  'frame_wasm_anim_timed_graph_v1',
+                  'frame_wasm_curves_view_v1']
+        aproof = require_anim_edit_links(a_pc, a_web, a_objs, set(a_abis), a_abis, set(a_abis))
+        self.assertEqual(aproof['wasmExports'], a_abis)
+        for missing in a_abis:
+            with self.assertRaises(ValueError):
+                require_anim_edit_links(a_pc, a_web, a_objs, set(a_abis), a_abis, set(a_abis) - {missing})
+        with self.assertRaises(ValueError):
+            require_anim_edit_links(a_pc, a_web, a_objs - {'animation_edit.cpp'}, set(a_abis), a_abis, set(a_abis))
+
+        m_pc = {'frame::editor::morph_edit::validateMorphGroups',
+                'frame::editor::morph_edit::validateMorphRegions',
+                'frame::editor::morph_edit::planSkeletonImportTracks'}
+        m_web = {'frame::editor::morph_edit::validateMorphRegions'}
+        m_objs = {'morph_edit.cpp', 'frame_ai_materials.cpp', 'gltf_io.cpp'}
+        m_abis = ['frame_wasm_morph_plan_v1',
+                  'frame_wasm_morph_sync_tracks_v1',
+                  'frame_wasm_morph_skeleton_plan_v1']
+        mproof = require_morph_links(m_pc, m_web, m_objs, set(m_abis), m_abis, set(m_abis))
+        self.assertEqual(mproof['wasmExports'], m_abis)
+        for missing in m_abis:
+            with self.assertRaises(ValueError):
+                require_morph_links(m_pc, m_web, m_objs, set(m_abis), m_abis, set(m_abis) - {missing})
+        with self.assertRaises(ValueError):
+            require_morph_links(m_pc, m_web, m_objs - {'morph_edit.cpp'}, set(m_abis), m_abis, set(m_abis))
+
+        p_pc = {'frame::editor::physics_edit::planPhysicsConfigure',
+                'frame::editor::physics_edit::planPhysicsSetMasses',
+                'frame::editor::physics_edit::validatePhysicsConfig'}
+        p_web = {'frame::editor::physics_edit::validatePhysicsConfig',
+                 'frame::editor::physics_edit::configsEqual'}
+        p_objs = {'physics_edit.cpp', 'morph_physics.cpp', 'command_bus.cpp', 'frame_ai_materials.cpp'}
+        p_abis = ['frame_wasm_physics_plan_v1',
+                  'frame_wasm_physics_topology_v1',
+                  'frame_wasm_spline_physics_step']
+        pproof = require_physics_links(p_pc, p_web, p_objs, set(p_abis), p_abis, set(p_abis))
+        self.assertEqual(pproof['wasmExports'], p_abis)
+        for missing in p_abis:
+            with self.assertRaises(ValueError):
+                require_physics_links(p_pc, p_web, p_objs, set(p_abis), p_abis, set(p_abis) - {missing})
+        with self.assertRaises(ValueError):
+            require_physics_links(p_pc, p_web, p_objs - {'physics_edit.cpp'}, set(p_abis), p_abis, set(p_abis))
 
 
 if __name__ == '__main__':

@@ -1,5 +1,6 @@
 #include "io/gltf_io.hpp"
 #include "core/expansion_budget.hpp"
+#include "editor/morph_edit.hpp"
 #include "geometry/normal_map_kernel.hpp"
 #include "io/gltf_channels.hpp"
 #include "io/gzip_codec.hpp"
@@ -228,18 +229,36 @@ static bool applySkeletonClip(const ParsedGltfScene& data, const GltfSkinnedMesh
     if (tag.uid.empty()) tag.uid = scene.allocateFreshGuid().toHex();
     const std::string path = "tag:" + tag.uid + ":";
     std::string prefix = anim && !anim->name.empty() ? anim->name : "Anim";
-    std::replace(prefix.begin(), prefix.end(), ':', '_');
-    std::unordered_set<std::string> names;
-    for (const auto& pose : tag.poses) names.insert(pose.name);
+    std::vector<std::string_view> existingNames;
+    existingNames.reserve(tag.poses.size());
+    for (const auto& pose : tag.poses) existingNames.push_back(pose.name);
+    editor::morph_edit::SkeletonTrackPlan skPlan{};
+    std::string planErr;
+    const auto planSt = editor::morph_edit::planSkeletonImportTracks(
+        static_cast<u32>(baked.poses.size()),
+        baked.frames,
+        prefix,
+        existingNames,
+        false,
+        !baked.frames.empty(),
+        scene.animation().timeline().endFrame,
+        skPlan,
+        &planErr);
+    if (planSt != editor::morph_edit::Status::Ok) {
+        return gltfError(error, planErr.empty() ? "Invalid skeleton pose plan" : planErr);
+    }
+
+    std::vector<std::vector<std::pair<f64, f64>>> keysByPose(baked.poses.size());
+    for (const auto& tk : skPlan.tentKeys) {
+        if (tk.poseIndex < keysByPose.size()) keysByPose[tk.poseIndex].emplace_back(tk.frame, tk.valuePct);
+    }
     std::vector<AnimationTrack> added;
     added.reserve(baked.frames.size());
     tag.poses.reserve(req.firstPose + baked.poses.size());
     for (size_t i = 0; i < baked.poses.size(); ++i) {
         auto& pose = tag.poses.emplace_back();
         pose.id = scene.allocateFreshGuid().toHex();
-        const auto base = prefix + "_" + std::to_string(i);
-        pose.name = base;
-        for (size_t j = 1; !names.insert(pose.name).second; ++j) pose.name = base + "_" + std::to_string(j);
+        pose.name = skPlan.poseNames[i];
         auto& sourcePose = baked.poses[i];
         pose.deltas.reserve(sourcePose.points.size());
         pose.handleDeltas.reserve(sourcePose.handles.size());
@@ -250,12 +269,12 @@ static bool applySkeletonClip(const ParsedGltfScene& data, const GltfSkinnedMesh
         track.targetGuid = guid;
         track.channel = AnimChannelKind::CustomProperty;
         track.propertyPath = path + pose.name;
-        track.keys.reserve(std::min<size_t>(5, baked.frames.size()));
-        baked.poseKeys(i, [&](size_t key) {
+        track.keys.reserve(keysByPose[i].size());
+        for (const auto& [kf, kv] : keysByPose[i]) {
             auto& k = track.keys.emplace_back();
-            k.frame = baked.frames[key]; k.value = key == i ? 100.0 : 0.0;
+            k.frame = kf; k.value = kv;
             k.interp = InterpMode::Linear; k.autoTangent = false;
-        });
+        }
         pose.weight = track.evaluate(scene.animation().timeline().currentFrame);
     }
     tag.mode = MorphMode::Solve;
@@ -269,8 +288,7 @@ static bool applySkeletonClip(const ParsedGltfScene& data, const GltfSkinnedMesh
         return t.targetGuid == guid && (t.propertyPath.starts_with(path) || t.propertyPath.starts_with("morph."));
     });
     for (auto& track : added) tracks.push_back(std::move(track));
-    auto& end = scene.animation().timeline().endFrame;
-    if (!baked.frames.empty()) end = std::max(end, baked.frames.back());
+    scene.animation().timeline().endFrame = skPlan.nextTimelineTotal;
     req.frames = std::move(baked.frames);
     req.target = owner;
     scene.markCadDirty();

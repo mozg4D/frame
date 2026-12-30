@@ -1,0 +1,360 @@
+#include "editor/physics_edit.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace frame::editor::physics_edit {
+
+namespace {
+
+inline constexpr f64 kMaxExactStep = 9007199254740991.0;
+
+inline bool finiteVec3(Vec3d v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+inline bool colliderEqual(const PhysicsCollider& a, const PhysicsCollider& b) noexcept {
+    return a.kind == b.kind &&
+           a.radiusMm == b.radiusMm &&
+           a.aMm.x == b.aMm.x && a.aMm.y == b.aMm.y && a.aMm.z == b.aMm.z &&
+           a.bMm.x == b.bMm.x && a.bMm.y == b.bMm.y && a.bMm.z == b.bMm.z;
+}
+
+inline bool validCollider(const PhysicsCollider& c) noexcept {
+    if (c.kind != PhysicsCollider::Kind::Sphere && c.kind != PhysicsCollider::Kind::Capsule) return false;
+    if (!std::isfinite(c.radiusMm) || !(c.radiusMm > 0.0)) return false;
+    if (!finiteVec3(c.aMm)) return false;
+    if (c.kind == PhysicsCollider::Kind::Capsule && !finiteVec3(c.bMm)) return false;
+    return true;
+}
+
+inline bool massesEqual(const std::vector<std::pair<std::string, f64>>& a,
+                        const std::vector<std::pair<std::string, f64>>& b) {
+    if (a.size() != b.size()) return false;
+    std::unordered_map<std::string_view, f64> mapA;
+    mapA.reserve(a.size() * 2u + 1u);
+    for (const auto& [k, v] : a) mapA[k] = v;
+    if (mapA.size() != a.size()) return false;
+    for (const auto& [k, v] : b) {
+        auto it = mapA.find(k);
+        if (it == mapA.end() || it->second != v) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool validMass(f64 mass) noexcept {
+    return mass == 0.0 || (mass > 0.0 && std::isfinite(mass) && std::isfinite(1.0 / mass));
+}
+
+bool validSubsteps(f64 steps) noexcept {
+    return std::isfinite(steps) && steps >= 1.0 &&
+           steps <= static_cast<f64>(std::numeric_limits<u32>::max()) &&
+           std::floor(steps) == steps;
+}
+
+bool configsEqual(const PhysicsConfigMm& a, const PhysicsConfigMm& b) noexcept {
+    if (a.version != b.version || a.enabled != b.enabled ||
+        a.defaultMass != b.defaultMass ||
+        a.gravityMm.x != b.gravityMm.x || a.gravityMm.y != b.gravityMm.y || a.gravityMm.z != b.gravityMm.z ||
+        a.damping != b.damping || a.stiffness != b.stiffness ||
+        a.bendStiffness != b.bendStiffness || a.followStiffness != b.followStiffness ||
+        a.substeps != b.substeps || a.hasGroundY != b.hasGroundY ||
+        (a.hasGroundY && a.groundYMm != b.groundYMm) ||
+        a.colliders.size() != b.colliders.size() ||
+        !massesEqual(a.masses, b.masses)) {
+        return false;
+    }
+    for (size_t i = 0; i < a.colliders.size(); ++i) {
+        if (!colliderEqual(a.colliders[i], b.colliders[i])) return false;
+    }
+    return true;
+}
+
+Status validatePhysicsConfig(const PhysicsConfigMm& cfg, std::string* outError) noexcept {
+    if (cfg.version != 1u) {
+        if (outError) *outError = "Invalid physics metadata";
+        return Status::InvalidArgument;
+    }
+    if (!validMass(cfg.defaultMass)) {
+        if (outError) *outError = "Expected zero or a positive mass with finite reciprocal";
+        return Status::InvalidArgument;
+    }
+    if (!finiteVec3(cfg.gravityMm)) {
+        if (outError) *outError = "Invalid physics gravity";
+        return Status::InvalidArgument;
+    }
+    if (!std::isfinite(cfg.damping) || cfg.damping < 0.0 || cfg.damping > 1.0) {
+        if (outError) *outError = "damping must be in [0, 1]";
+        return Status::InvalidArgument;
+    }
+    if (!std::isfinite(cfg.stiffness) || cfg.stiffness < 0.0 || cfg.stiffness > 1.0) {
+        if (outError) *outError = "stiffness must be in [0, 1]";
+        return Status::InvalidArgument;
+    }
+    if (!std::isfinite(cfg.bendStiffness) || cfg.bendStiffness < 0.0 || cfg.bendStiffness > 1.0) {
+        if (outError) *outError = "bendStiffness must be in [0, 1]";
+        return Status::InvalidArgument;
+    }
+    if (!std::isfinite(cfg.followStiffness) || cfg.followStiffness < 0.0 || cfg.followStiffness > 1.0) {
+        if (outError) *outError = "followStiffness must be in [0, 1]";
+        return Status::InvalidArgument;
+    }
+    if (cfg.substeps < 1u) {
+        if (outError) *outError = "substeps must be a positive uint32";
+        return Status::InvalidArgument;
+    }
+    if (cfg.hasGroundY && (!std::isfinite(cfg.groundYMm) || std::abs(cfg.groundYMm) > SplinePhysicsTag::maxCoordinateMm)) {
+        if (outError) *outError = "Physics ground exceeds Float32 coordinates";
+        return Status::InvalidArgument;
+    }
+    for (const auto& [k, m] : cfg.masses) {
+        if (k.empty() || !validMass(m)) {
+            if (outError) *outError = "Invalid vertex mass";
+            return Status::InvalidArgument;
+        }
+    }
+    for (const auto& c : cfg.colliders) {
+        if (!validCollider(c)) {
+            if (outError) *outError = "Invalid physics collider";
+            return Status::InvalidArgument;
+        }
+    }
+    return Status::Ok;
+}
+
+Status planPhysicsConfigure(const std::optional<PhysicsConfigMm>& before,
+                            bool hasSplineCage,
+                            const PhysicsConfigurePatch& patch,
+                            PhysicsConfigPlan& out,
+                            std::string* outError) {
+    out = {};
+    if (patch.remove) {
+        if (!before.has_value()) return Status::NoOp;
+        out.removed = true;
+        return Status::Ok;
+    }
+    if (!hasSplineCage) {
+        if (outError) *outError = "Physics requires a spline cage";
+        return Status::Unsupported;
+    }
+
+    PhysicsConfigMm next = before.value_or(PhysicsConfigMm{});
+    if (patch.hasEnabled)      next.enabled = patch.enabled;
+    if (patch.hasDefaultMass)  next.defaultMass = patch.defaultMass;
+    if (patch.hasGravity)      next.gravityMm = patch.gravityMm;
+    if (patch.hasDamping)      next.damping = patch.damping;
+    if (patch.hasStiffness)    next.stiffness = patch.stiffness;
+    if (patch.hasBendStiff)    next.bendStiffness = patch.bendStiffness;
+    if (patch.hasFollowStiff)  next.followStiffness = patch.followStiffness;
+    if (patch.hasSubsteps) {
+        if (!validSubsteps(patch.substepsRaw)) {
+            if (outError) *outError = "substeps must be a positive uint32";
+            return Status::InvalidArgument;
+        }
+        next.substeps = static_cast<u32>(patch.substepsRaw);
+    }
+    if (patch.hasGroundY) {
+        if (patch.groundYIsNull) {
+            next.hasGroundY = false;
+            next.groundYMm = 0.0;
+        } else {
+            next.hasGroundY = true;
+            next.groundYMm = patch.groundYMm;
+        }
+    }
+    if (patch.hasColliders) {
+        next.colliders = patch.colliders;
+    }
+
+    if (const Status vs = validatePhysicsConfig(next, outError); vs != Status::Ok) return vs;
+
+    out.next = std::move(next);
+    if (before.has_value() && configsEqual(*before, out.next)) {
+        return Status::NoOp;
+    }
+    return Status::Ok;
+}
+
+Status planPhysicsSetMasses(const std::optional<PhysicsConfigMm>& before,
+                            std::span<const std::string_view> cageVertIds,
+                            const PhysicsMassPatch& patch,
+                            PhysicsConfigPlan& out,
+                            std::string* outError) {
+    out = {};
+    if (cageVertIds.empty()) {
+        if (outError) *outError = "Physics requires a spline cage";
+        return Status::Unsupported;
+    }
+    if (patch.hasDefaultMass && !validMass(patch.defaultMass)) {
+        if (outError) *outError = "Expected zero or a positive mass with finite reciprocal";
+        return Status::InvalidArgument;
+    }
+    std::unordered_set<std::string_view> validVerts;
+    validVerts.reserve(cageVertIds.size() * 2u + 1u);
+    for (std::string_view v : cageVertIds) validVerts.insert(v);
+
+    for (const auto& [k, m] : patch.masses) {
+        if (!validVerts.contains(k)) {
+            if (outError) *outError = "Unknown spline vertex: " + k;
+            return Status::InvalidArgument;
+        }
+        if (!validMass(m)) {
+            if (outError) *outError = "Invalid mass for vertex " + k;
+            return Status::InvalidArgument;
+        }
+    }
+
+    PhysicsConfigMm next = before.value_or(PhysicsConfigMm{});
+    if (patch.hasDefaultMass) next.defaultMass = patch.defaultMass;
+    if (patch.replace) next.masses.clear();
+    if (!patch.masses.empty()) {
+        std::unordered_map<std::string, size_t> byId;
+        byId.reserve(next.masses.size() * 2u + patch.masses.size() * 2u + 1u);
+        for (size_t i = 0; i < next.masses.size(); ++i) byId.emplace(next.masses[i].first, i);
+        for (const auto& [k, m] : patch.masses) {
+            auto [it, inserted] = byId.try_emplace(k, next.masses.size());
+            if (inserted) next.masses.emplace_back(k, m);
+            else next.masses[it->second].second = m;
+        }
+    }
+
+    if (const Status vs = validatePhysicsConfig(next, outError); vs != Status::Ok) return vs;
+
+    // Compute dynamic vs pinned vertex counts across live cage vertices
+    std::unordered_map<std::string_view, f64> ov;
+    ov.reserve(next.masses.size() * 2u + 1u);
+    for (const auto& [k, m] : next.masses) ov[k] = m;
+    u32 dyn = 0u, pin = 0u;
+    for (std::string_view vid : cageVertIds) {
+        auto it = ov.find(vid);
+        const f64 m = (it != ov.end()) ? it->second : next.defaultMass;
+        if (m > 0.0) ++dyn;
+        else ++pin;
+    }
+    out.dynamicCount = dyn;
+    out.pinnedCount  = pin;
+    out.next         = std::move(next);
+
+    if (before.has_value() && configsEqual(*before, out.next)) {
+        return Status::NoOp;
+    }
+    return Status::Ok;
+}
+
+bool buildPhysicsTopology(std::span<const Vec3d> restPos,
+                          std::span<const std::array<u32, 2>> edges,
+                          PhysicsTopology& out) {
+    out = {};
+    const size_t nv = restPos.size();
+    const size_t ne = edges.size();
+    for (const auto& p : restPos) {
+        if (!finiteVec3(p)) return false;
+    }
+    out.restEdgeLen.resize(ne, 0.0);
+    std::vector<std::vector<u32>> adj(nv);
+    for (size_t i = 0; i < ne; ++i) {
+        const u32 a = edges[i][0];
+        const u32 b = edges[i][1];
+        if (a >= nv || b >= nv) return false;
+        out.restEdgeLen[i] = length(restPos[b] - restPos[a]);
+        if (a != b) {
+            adj[a].push_back(b);
+            adj[b].push_back(a);
+        }
+    }
+
+    // 2-ring bend constraints between opposite neighbors of every vertex (dot < -0.25)
+    std::unordered_set<u64> seenBend;
+    for (size_t v = 0; v < nv; ++v) {
+        const auto& nbs = adj[v];
+        for (size_t i = 0; i < nbs.size(); ++i) {
+            const Vec3d da = restPos[nbs[i]] - restPos[v];
+            const f64 la = length(da);
+            if (!(la > 1e-8)) continue;
+            for (size_t j = i + 1u; j < nbs.size(); ++j) {
+                const Vec3d db = restPos[nbs[j]] - restPos[v];
+                const f64 lb = length(db);
+                if (!(lb > 1e-8)) continue;
+                if (!(dot(da, db) / (la * lb) < -0.25)) continue;
+                const u32 lo = std::min(nbs[i], nbs[j]);
+                const u32 hi = std::max(nbs[i], nbs[j]);
+                const u64 key = (static_cast<u64>(lo) << 32) | static_cast<u64>(hi);
+                if (seenBend.insert(key).second) {
+                    const f64 l = length(restPos[hi] - restPos[lo]);
+                    out.bendPairs.push_back({static_cast<i32>(lo), static_cast<i32>(hi)});
+                    out.bendRestLen.push_back(l);
+                }
+            }
+        }
+    }
+
+    // CSR adjacency
+    out.adjOffsets.resize(nv + 1u, 0u);
+    u32 totalAdj = 0u;
+    for (size_t v = 0; v < nv; ++v) {
+        out.adjOffsets[v] = totalAdj;
+        totalAdj += static_cast<u32>(adj[v].size());
+    }
+    out.adjOffsets[nv] = totalAdj;
+    out.adjData.reserve(totalAdj);
+    for (size_t v = 0; v < nv; ++v) {
+        for (u32 nb : adj[v]) out.adjData.push_back(nb);
+    }
+
+    // Best non-collinear neighbor pair per vertex for planar rank-2 polar completion
+    out.starPairs.assign(nv, {-1, -1});
+    for (size_t v = 0; v < nv; ++v) {
+        const auto& nb = adj[v];
+        if (nb.size() < 2u) continue;
+        u32 bestA = 0u, bestB = 1u;
+        f64 bestArea = 0.0;
+        for (size_t a = 0; a < nb.size(); ++a) {
+            for (size_t b = a + 1u; b < nb.size(); ++b) {
+                const Vec3d cr = cross(restPos[nb[a]] - restPos[v], restPos[nb[b]] - restPos[v]);
+                const f64 area = dot(cr, cr);
+                if (area > bestArea) {
+                    bestArea = area;
+                    bestA    = nb[a];
+                    bestB    = nb[b];
+                }
+            }
+        }
+        if (bestArea > 1e-12) {
+            out.starPairs[v] = {static_cast<i32>(bestA), static_cast<i32>(bestB)};
+        }
+    }
+    return true;
+}
+
+Status planPhysicsStep(u64 currentSimStep,
+                       bool enabled,
+                       f64 reqSteps,
+                       f64 dt,
+                       PhysicsStepPlan& out,
+                       std::string* outError) noexcept {
+    out = {};
+    if (!enabled) {
+        if (outError) *outError = "Physics is not enabled";
+        return Status::InvalidArgument;
+    }
+    if (!std::isfinite(reqSteps) || reqSteps < 1.0 || reqSteps > kMaxExactStep ||
+        std::floor(reqSteps) != reqSteps || !std::isfinite(dt) || !(dt > 0.0)) {
+        if (outError) *outError = "Expected exact positive steps and finite dt";
+        return Status::InvalidArgument;
+    }
+    const u64 steps = static_cast<u64>(reqSteps);
+    if (currentSimStep > static_cast<u64>(kMaxExactStep) - steps) {
+        if (outError) *outError = "Physics step counter would lose integer precision";
+        return Status::Overflow;
+    }
+    out.steps = steps;
+    out.dt    = dt;
+    return Status::Ok;
+}
+
+} // namespace frame::editor::physics_edit

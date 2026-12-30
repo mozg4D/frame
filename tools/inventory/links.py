@@ -1075,6 +1075,89 @@ def require_mesh_ops_links(pc, web, objects, functions, exports, refs):
                 wasmRemapStandalone='frame::editor::mesh_ops::remapFaceBitsetMask' in web)
 
 
+def require_anim_edit_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 animation, timeline, Curves view and timed-graph linkage across Desktop and WASM."""
+    # Single-caller helpers may inline under MSVC LTCG / Emscripten -O3 LTO; require
+    # contributing C++ objects, surviving core/consumer symbols on both targets, and all 6 U6a animation exports.
+    desktop_syms = ('frame::editor::anim_edit::planKeyEdit',
+                    'frame::editor::anim_edit::evaluateTimedGraph',
+                    'frame::editor::anim_edit::applyPsrToLocalMm',
+                    'frame::editor::anim_edit::editSpatialTangent')
+    wasm_syms = ('frame::editor::anim_edit::evaluateTimedGraph',
+                 'frame::editor::anim_edit::applyPsrToLocalMm',
+                 'frame::editor::anim_edit::editSpatialTangent')
+    abis = ('frame_wasm_anim_plan_key_v1',
+            'frame_wasm_anim_batch_v1',
+            'frame_wasm_anim_timeline_v1',
+            'frame_wasm_anim_apply_psr_v1',
+            'frame_wasm_anim_timed_graph_v1',
+            'frame_wasm_curves_view_v1')
+    needed_objs = {'animation_edit.cpp', 'animation.cpp', 'frame_ai_animation.cpp', 'editor_ui_fields.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(wasm_syms) <= web
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable animation / timeline / Curves / timed-graph link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::editor::anim_edit::evaluateTimedGraph',
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                desktopSeekStandalone='frame::editor::anim_edit::planSeek' in pc,
+                desktopCurvesStandalone='frame::editor::anim_edit::planCurvesView' in pc,
+                wasmPlanKeyStandalone='frame::editor::anim_edit::planKeyEdit' in web,
+                wasmApplyPsrStandalone='frame::editor::anim_edit::applyPsrToLocalMm' in web,
+                wasmTimedGraphStandalone='frame::editor::anim_edit::evaluateTimedGraph' in web)
+
+
+def require_morph_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 Morph planning, pose track sync and skeleton track planning linkage."""
+    desktop_syms = ('frame::editor::morph_edit::validateMorphGroups',
+                    'frame::editor::morph_edit::validateMorphRegions',
+                    'frame::editor::morph_edit::planSkeletonImportTracks')
+    wasm_syms = ('frame::editor::morph_edit::validateMorphRegions',)
+    abis = ('frame_wasm_morph_plan_v1',
+            'frame_wasm_morph_sync_tracks_v1',
+            'frame_wasm_morph_skeleton_plan_v1')
+    needed_objs = {'morph_edit.cpp', 'frame_ai_materials.cpp', 'gltf_io.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(wasm_syms) <= web
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable Morph edit / pose sync / skeleton track link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::editor::morph_edit::planMorphEdit',
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                desktopPlanStandalone='frame::editor::morph_edit::planMorphEdit' in pc,
+                desktopSyncStandalone='frame::editor::morph_edit::syncMorphPoseTracks' in pc,
+                wasmPlanStandalone='frame::editor::morph_edit::planMorphEdit' in web,
+                wasmSyncStandalone='frame::editor::morph_edit::syncMorphPoseTracks' in web,
+                wasmSkeletonStandalone='frame::editor::morph_edit::planSkeletonImportTracks' in web)
+
+
+def require_physics_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 spline physics config, mass, topology and step planning linkage."""
+    desktop_syms = ('frame::editor::physics_edit::planPhysicsConfigure',
+                    'frame::editor::physics_edit::planPhysicsSetMasses',
+                    'frame::editor::physics_edit::validatePhysicsConfig')
+    wasm_syms = ('frame::editor::physics_edit::validatePhysicsConfig',
+                 'frame::editor::physics_edit::configsEqual')
+    abis = ('frame_wasm_physics_plan_v1',
+            'frame_wasm_physics_topology_v1',
+            'frame_wasm_spline_physics_step')
+    needed_objs = {'physics_edit.cpp', 'morph_physics.cpp', 'command_bus.cpp', 'frame_ai_materials.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(wasm_syms) <= web
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable spline physics planning / topology link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::editor::physics_edit::planPhysicsConfigure',
+                desktopOperations=list(desktop_syms), wasmExports=list(abis),
+                desktopTopologyStandalone='frame::editor::physics_edit::buildPhysicsTopology' in pc,
+                desktopStepStandalone='frame::editor::physics_edit::planPhysicsStep' in pc,
+                wasmTopologyStandalone='frame::editor::physics_edit::buildPhysicsTopology' in web,
+                wasmConfigureStandalone='frame::editor::physics_edit::planPhysicsConfigure' in web)
+
+
 def require_replica_eval_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 replica graph, relative frames, cofactor, dirty closure, pick and diagnostics linkage."""
     # Single-caller helpers in replica_graph.cpp may fold under MSVC LTCG.
@@ -1394,6 +1477,9 @@ def link_report(registry, sources, desktop, wasm_dir):
                    replicaEval=require_replica_eval_links(pc, web, objects, functions, exports, refs),
                    splineOps=require_spline_ops_links(pc, web, objects, functions, exports, refs),
                    meshOps=require_mesh_ops_links(pc, web, objects, functions, exports, refs),
+                   animEdit=require_anim_edit_links(pc, web, objects, functions, exports, refs),
+                   morphEdit=require_morph_links(pc, web, objects, functions, exports, refs),
+                   physicsEdit=require_physics_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

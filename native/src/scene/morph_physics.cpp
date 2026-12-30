@@ -1,3 +1,4 @@
+#include "editor/physics_edit.hpp"
 #include "scene/morph_physics.hpp"
 
 #include "geometry/retopology.hpp"
@@ -1487,75 +1488,33 @@ void SplinePhysicsTag::resetFromCage(const SplineCageData& cage) {
 
     stretchConstraints.clear();
     bendConstraints.clear();
-    std::vector<std::vector<u32>> adj(nv);
+    std::vector<std::array<u32, 2>> edges;
+    edges.reserve(cage.segments.size());
     for (const auto& seg : cage.segments) {
-        if (seg.a >= nv || seg.b >= nv) continue;
-        const f64 l = length(restPos[seg.b] - restPos[seg.a]);
-        if (seg.a != seg.b) {
-            adj[seg.a].push_back(seg.b);
-            adj[seg.b].push_back(seg.a);
-        }
-        if (seg.a != seg.b && l > 1e-9) {
-            stretchConstraints.push_back({seg.a, seg.b, l, stretchStiff});
-        }
+        if (seg.a < nv && seg.b < nv) edges.push_back({seg.a, seg.b});
     }
-    // 2-ring bend constraints between opposite neighbors of every vertex (dot < -0.25 matches FrameSplinePhysics)
-    std::unordered_set<u64> seenBend;
-    for (size_t v = 0; v < nv; ++v) {
-        const auto& nbs = adj[v];
-        for (size_t i = 0; i < nbs.size(); ++i) {
-            const Vec3d da = restPos[nbs[i]] - restPos[v];
-            const f64 la = length(da);
-            if (la <= 1e-8) continue;
-            for (size_t j = i + 1; j < nbs.size(); ++j) {
-                const Vec3d db = restPos[nbs[j]] - restPos[v];
-                const f64 lb = length(db);
-                if (lb <= 1e-8) continue;
-                if (dot(da, db) / (la * lb) >= -0.25) continue;
-                const u32 a = std::min(nbs[i], nbs[j]);
-                const u32 b = std::max(nbs[i], nbs[j]);
-                const u64 key = (static_cast<u64>(a) << 32) | b;
-                if (seenBend.insert(key).second) {
-                    const f64 l = length(restPos[b] - restPos[a]);
-                    if (l > 1e-9) bendConstraints.push_back({a, b, l, bendStiff});
-                }
+    editor::physics_edit::PhysicsTopology topo{};
+    if (editor::physics_edit::buildPhysicsTopology(restPos, edges, topo)) {
+        stretchConstraints.reserve(edges.size());
+        for (size_t i = 0; i < edges.size(); ++i) {
+            if (edges[i][0] != edges[i][1] && topo.restEdgeLen[i] > 1e-9) {
+                stretchConstraints.push_back({edges[i][0], edges[i][1], topo.restEdgeLen[i], stretchStiff});
             }
         }
-    }
-
-    // Precompute CSR adjacency & best non-collinear star pair per vertex (exact PWA parity)
-    adjOffsets.resize(nv + 1u, 0u);
-    u32 totalAdj = 0u;
-    for (size_t v = 0; v < nv; ++v) {
-        adjOffsets[v] = totalAdj;
-        totalAdj += static_cast<u32>(adj[v].size());
-    }
-    adjOffsets[nv] = totalAdj;
-    adjData.resize(totalAdj);
-    for (size_t v = 0, at = 0; v < nv; ++v) {
-        for (u32 nb : adj[v]) adjData[at++] = nb;
-    }
-
-    starPairs.assign(nv, {-1, -1});
-    for (size_t v = 0; v < nv; ++v) {
-        const auto& nb = adj[v];
-        if (nb.size() < 2u) continue;
-        u32 bestA = 0u, bestB = 1u;
-        f64 bestArea = 0.0;
-        for (size_t a = 0; a < nb.size(); ++a) {
-            for (size_t b = a + 1; b < nb.size(); ++b) {
-                const Vec3d cr = cross(restPos[nb[a]] - restPos[v], restPos[nb[b]] - restPos[v]);
-                const f64 area = dot(cr, cr);
-                if (area > bestArea) {
-                    bestArea = area;
-                    bestA    = nb[a];
-                    bestB    = nb[b];
-                }
+        bendConstraints.reserve(topo.bendPairs.size());
+        for (size_t i = 0; i < topo.bendPairs.size(); ++i) {
+            if (topo.bendRestLen[i] > 1e-9) {
+                bendConstraints.push_back({static_cast<u32>(topo.bendPairs[i][0]), static_cast<u32>(topo.bendPairs[i][1]),
+                                           topo.bendRestLen[i], bendStiff});
             }
         }
-        if (bestArea > 1e-12) {
-            starPairs[v] = {static_cast<i32>(bestA), static_cast<i32>(bestB)};
-        }
+        adjOffsets = std::move(topo.adjOffsets);
+        adjData    = std::move(topo.adjData);
+        starPairs  = std::move(topo.starPairs);
+    } else {
+        adjOffsets.assign(nv + 1u, 0u);
+        adjData.clear();
+        starPairs.assign(nv, {-1, -1});
     }
 
     simStep = 0;

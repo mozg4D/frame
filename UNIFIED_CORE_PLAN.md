@@ -141,9 +141,9 @@ Run `python tools/inventory/report.py --check --desktop native/build/ReleaseStan
 
 ### U6. Time and deformation
 
-- [ ] Apply active Targets and Camera leveling to timed desktop transform queries. Align the sampled matrix reply and timeline limits. Share spatial handle editing and selective history.
-- [ ] Unify tracks, keys, curves, interpolation, auto tangents, expressions, timeline ownership, fractional sampling, playback, looping, Target evaluation, motion paths, point animation, Morph poses, skeleton import and XPBD. Move edit guards and scheduling together with math. Keep one simulation order for preview, playback, still and video.
-- [ ] Compare transforms and control points per frame, rest state and pose edits, seek without integration, loop and video preroll, collisions, cancellation and history at a different playhead. Start with `animation-morph-*`, `camera-lines-*` and the native rigging tests.
+- [x] Apply active Targets and Camera leveling to timed desktop transform queries. Align the sampled matrix reply and timeline limits. Share spatial handle editing and selective history.
+- [x] Unify tracks, keys, curves, interpolation, auto tangents, expressions, timeline ownership, fractional sampling, playback, looping, Target evaluation, motion paths, point animation, Morph poses, skeleton import and XPBD. Move edit guards and scheduling together with math. Keep one simulation order for preview, playback, still and video.
+- [x] Compare transforms and control points per frame, rest state and pose edits, seek without integration, loop and video preroll, collisions, cancellation and history at a different playhead. Start with `animation-morph-*`, `camera-lines-*` and the native rigging tests.
 
 ### U7. Documents, files and players
 

@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-ordwBAWy0VazJucdPt1HApYiKMOPY64e38oJI7TTIZY=">
-<meta name="frame-version" content="2026 30 dec 06:30">
+<meta name="frame-wasm" content="sha256-yjscbF86BrdZcG9BWKYjHcdktNKm8Gc9ezgigOzisIQ=">
+<meta name="frame-version" content="2026 30 dec 07:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -8826,7 +8826,7 @@ function frameRestoreAnimationState(state) {
   syncHUD();
   frameDrawCurves();
 }
-function frameEvaluateAnimation(frame, loopWrap = false) {
+function frameEvaluateAnimation(frame, loopWrap = false, physAction = null) {
   $('tlTotal')._sync?.();
   if (frameCurves.morphPose) {
     FrameMorph.previewPose(frame).catch(fileOperationError);
@@ -8862,7 +8862,7 @@ function frameEvaluateAnimation(frame, loopWrap = false) {
     if (!FrameMorph.applyFastSync(n)) FrameMorph.request(n);
   }
   if (window.FrameSplinePhysics)
-    FrameSplinePhysics.onTimelineFrame(frame, loopWrap);
+    FrameSplinePhysics.onTimelineFrame(frame, loopWrap, physAction);
   window.frameEngine?.animationFinish();
   FramePlugins.dispatch('animation', frame);
   globalThis.frameProgramNotifyFrame?.(frame, !!playing);
@@ -9140,11 +9140,25 @@ function frameJumpKey(direction) {
     next = direction < 0 ? frames.findLast(f => f < timelineFrame) : frames.find(f => f > timelineFrame);
   if (next !== undefined) setTimelineFrame(next);
 }
-function setTimelineFrame(value, playback = false, loopWrap = false) {
+function setTimelineFrame(value, playback = false, loopWrap = false, physAction = null) {
   if (!playback && playing) stop();
-  timelineFrame = Math.max(0, Math.min(timelineTotal, Math.round(value)));
+  const clamped = Math.max(0, Math.min(timelineTotal, Math.round(value)));
+  let action = physAction;
+  if (action == null && !playback && globalThis.frameWasm?.isReady?.()) {
+    const st12 = new Float64Array([FRAME_FPS, 0, timelineTotal, timelineFrame, 0,
+      (timelineLoop ? 2 : 0) | (frameCurves.morphPose ? 4 : 0), 0, 0, 0, 0, 0, 0]);
+    const r = globalThis.frameWasm.animTimeline(0, st12, clamped, 0, 0);
+    if (r.status === 0) {
+      timelineFrame = st12[3];
+      timelineTotal = st12[2];
+      action = r.physicsAction;
+    } else timelineFrame = clamped;
+  } else {
+    timelineFrame = clamped;
+    if (action == null) action = loopWrap ? 2 : (timelineFrame <= 0 ? 1 : 0);
+  }
   $('tlCur')._sync?.(true);
-  frameEvaluateAnimation(timelineFrame, loopWrap);
+  frameEvaluateAnimation(timelineFrame, loopWrap, action);
   frameRefreshAnimationUI();
 }
 function setTimelinePlaying(on){if(Boolean(playing)!==Boolean(on))$('tlPlay').click();}
@@ -9293,12 +9307,52 @@ function frameAxisHandle(t,f,axis,side){
 function frameWriteAxisHandle(t,k,axis,side,vector){
   const tf=side==='in'?'tin':'tout',vf=side==='in'?'hin':'hout';frameSetAuto(t,k,axis,false);frameSetHandleTime(t,k,tf,axis,Math.abs(vector[0]));if(!k[vf])k[vf]=[];k[vf][axis]=vector[1];
 }
+function frameTrackToAxisKeys(t,axis){
+  return frameSortedFrames(t,axis).map(f=>{
+    const k=t.keys.get(f);
+    return {
+      frame:f, value:frameKeyNumbers(t,k)[axis],
+      mode:frameKeyMode(k,axis), auto:!!k.auto?.[axis],
+      tout:frameHandleTime(k,'tout',axis), hout:k.hout?.[axis]??null,
+      tin:frameHandleTime(k,'tin',axis), hin:k.hin?.[axis]??null
+    };
+  });
+}
+function frameApplyAxisKeys(t,axis,keys){
+  const dims=frameCurveDimensions(t),keep=new Set(keys.map(k=>k.frame));
+  for(const f of [...t.keys.keys()])if(!keep.has(f))frameDeleteAxisKey(t,f,axis);
+  const setOptTime=(k,field,val)=>{
+    if(val!=null){frameSetHandleTime(t,k,field,axis,Math.abs(val));}
+    else{
+      if(k[field]!=null&&!Array.isArray(k[field]))k[field]=Array.from({length:dims},()=>k[field]);
+      if(Array.isArray(k[field]))k[field][axis]=null;
+    }
+  };
+  const setOptVal=(k,field,val)=>{
+    if(val!=null){if(!Array.isArray(k[field]))k[field]=Array(dims).fill(null);k[field][axis]=val;}
+    else if(Array.isArray(k[field])){k[field][axis]=null;}
+  };
+  for(const ak of keys){
+    let k=t.keys.get(ak.frame);
+    if(!k){k=frameNewVectorKey(t,ak.frame);t.keys.set(ak.frame,k);}
+    if(!k.axes)k.axes=Array.from({length:dims},(_,i)=>i);
+    if(!k.axes.includes(axis)){k.axes.push(axis);k.axes.sort((a,b)=>a-b);}
+    frameSetKeyComponent(t,k,axis,ak.value);
+    frameSetMode(t,k,axis,ak.mode);
+    setOptTime(k,'tin',ak.tin);
+    setOptVal(k,'hin',ak.hin);
+    setOptTime(k,'tout',ak.tout);
+    setOptVal(k,'hout',ak.hout);
+    frameSetAuto(t,k,axis,ak.auto===true&&(ak.mode==='soft'||ak.mode==='step'));
+  }
+  delete t._frames;
+}
 function frameFreezeAxis(t,axis){
-  const frames=frameSortedFrames(t,axis),samples=frames.map(f=>({f,in:null,out:null}));
-
-
-  for(let i=0;i+1<frames.length;i++){const p=frameSegmentControl(t,frames,i,axis);samples[i].out=[p[2]-p[0],p[3]-p[1]];samples[i+1].in=[p[4]-p[6],p[5]-p[7]];}
-  for(const q of samples){const k=t.keys.get(q.f);for(const side of ['in','out'])if(q[side])frameWriteAxisHandle(t,k,axis,side,q[side]);}
+  const keys=frameTrackToAxisKeys(t,axis);
+  if(!keys.length)return;
+  const axes=[[],[],[]];axes[axis]=keys;
+  const res=globalThis.frameWasm.animPlanKey({op:'freeze',dims:frameCurveDimensions(t),axisMask:1<<axis,axes});
+  if(res.status===0)frameApplyAxisKeys(t,axis,res.axes[axis]);
 }
 
 function frameNewVectorKey(t,frame){
@@ -9337,38 +9391,18 @@ function frameDeleteAxisKey(t,frame,axis){
   k.axes=(k.axes||Array.from({length:frameCurveDimensions(t)},(_,i)=>i)).filter(a=>a!==axis);if(!k.axes.length)t.keys.delete(frame);delete t._frames;return true;
 }
 function frameInsertCurveKey(t,frame,onlyAxis=null){
-  if(!t)return false;let inserted=false;const axes=onlyAxis===null?Array.from({length:frameCurveDimensions(t)},(_,i)=>i):[onlyAxis];
-  for(const axis of axes){if(frameHasAxis(t,t.keys.get(frame),axis))continue;
-    frameFreezeAxis(t,axis);
-    const frames=frameSortedFrames(t,axis),i=frames.findIndex((f,j)=>f<frame&&frames[j+1]>frame);
-    if(i>=0&&frameKeyMode(t.keys.get(frames[i]),axis)==='step'){
-      framePutAxisRecord(t,frame,axis,{value:frameKeyNumbers(t,t.keys.get(frames[i]))[axis],mode:'step'});
-      inserted=true;continue;
-    }
-    if (i < 0) {
-      framePutAxisRecord(t, frame, axis,
-        {
-          value: frameSampleCurveComponent(t, frame, axis),
-          mode: frames.length ? frameKeyMode(t.keys.get(frame < frames[0] ? frames[0] : frames.at(-1)),
-            axis
-          ) : 'soft'
-        }
-      );
-      inserted = true;
-      continue;
-    }
-    const p = frameSegmentControl(t, frames, i, axis),
-      u = frameBezierTime(p[0], p[2], p[4], p[6], frame),
-      q = Array.from({ length: 4 }, (_, j) => [p[j * 2], p[j * 2 + 1]]),
-      lerp = (a, b) => a.map((v, j) => v + (b[j] - v) * u), a = lerp(q[0], q[1]),
-      b = lerp(q[1], q[2]), d = lerp(q[2], q[3]), e = lerp(a, b), g = lerp(b, d),
-      m = lerp(e, g);
-    const left=t.keys.get(frames[i]),right=t.keys.get(frames[i+1]);frameWriteAxisHandle(t,left,axis,'out',[a[0]-q[0][0],a[1]-q[0][1]]);frameWriteAxisHandle(t,right,axis,'in',[d[0]-q[3][0],d[1]-q[3][1]]);
-
-
-    const hard=frameKeyMode(left,axis)==='hard'&&frameKeyMode(right,axis)==='hard';
-    framePutAxisRecord(t,frame,axis,{value:m[1],mode:hard?'hard':'soft',in:hard?[0,0]:[e[0]-frame,e[1]-m[1]],out:hard?[0,0]:[g[0]-frame,g[1]-m[1]]});inserted=true;
-  }return inserted;
+  if(!t)return false;
+  const dims=frameCurveDimensions(t),mask=onlyAxis===null?((1<<dims)-1):(1<<onlyAxis);
+  const axes=[[],[],[]];
+  for(let a=0;a<dims;a++)if(mask&(1<<a))axes[a]=frameTrackToAxisKeys(t,a);
+  const base=frameBaseNumbers(t);
+  const res=globalThis.frameWasm.animPlanKey({
+    op:'insert',dims,trackKind:t.kind==='discrete'?'discrete':'number',
+    axisMask:mask,frame,minVal:-Infinity,maxVal:Infinity,baseVals:[base[0]??0,base[1]??0,base[2]??0],axes
+  });
+  if(res.status!==0||!res.changedMask)return false;
+  for(let a=0;a<dims;a++)if(res.changedMask&(1<<a))frameApplyAxisKeys(t,a,res.axes[a]);
+  return true;
 }
 function frameCubicNumber(a,b,c,d,t){return globalThis.frameWasm.animEvalCubic(a,b,c,d,t);}
 // A menu owns a compact snapshot of the selected point IDs. Materialize all
@@ -9876,9 +9910,15 @@ function frameCurvesChannelLabel(ch){
 }
 function frameCurvesNormalizeDepAxes(channels,mode){
   const n=channels.length,need=mode==='3d'?3:2;if(n<need)return null;
-  const raw=(frameCurves.depAxes||[0,1,2]).slice(0,need),used=new Set(),out=[];
-  for(let i=0;i<need;i++){let idx=Number.isInteger(raw[i])&&raw[i]>=0&&raw[i]<n&&!used.has(raw[i])?raw[i]:-1;if(idx<0)for(let j=0;j<n;j++)if(!used.has(j)){idx=j;break;}used.add(idx);out.push(idx);}
-  return out;
+  const raw=frameCurves.depAxes||[0,1,2];
+  const st=new Uint32Array([1,mode==='3d'?2:1,
+    Number.isInteger(raw[0])&&raw[0]>=0?raw[0]:0xffffffff,
+    Number.isInteger(raw[1])&&raw[1]>=0?raw[1]:0xffffffff,
+    Number.isInteger(raw[2])&&raw[2]>=0?raw[2]:0xffffffff,
+    Math.min(raw.length,3),0,0]);
+  const res=globalThis.frameWasm.curvesView(st,n,0,null);
+  if(res.status!==0&&res.status!==1)return null;
+  return Array.from(st.subarray(2,2+st[5]));
 }
 function frameCurvesDependencyData(channels,mode){
   const axes=frameCurvesNormalizeDepAxes(channels,mode);if(!axes)return null;
@@ -21169,29 +21209,18 @@ function frameValidatePatchUV(p){
 function frameValidatePhysics(p){
   if(!p||typeof p!=='object'||Array.isArray(p)||p.version!==1)throw Error('Invalid physics metadata');
   if(typeof p.enabled!=='boolean')throw Error('Invalid physics enabled flag');
-  const validMass=m=>m===0||m>0&&Number.isFinite(m)&&Number.isFinite(1/m);
-  if(p.defaultMass!==undefined&&!validMass(p.defaultMass))throw Error('Invalid physics defaultMass');
-  if(p.gravity!==undefined&&(!Array.isArray(p.gravity)||p.gravity.length!==3||p.gravity.some(v=>!Number.isFinite(v))))throw Error('Invalid physics gravity');
-  for(const [k,lo,hi]of [['damping',0,1],['stiffness',0,1],['bendStiffness',0,1],['followStiffness',0,1]]){
-    if(p[k]!==undefined&&(!Number.isFinite(p[k])||p[k]<lo||p[k]>hi))throw Error('Invalid physics '+k);
-  }
-  if(p.substeps!==undefined&&(!Number.isInteger(p.substeps)||p.substeps<1||p.substeps>0xffffffff))throw Error('Invalid physics substeps');
-  if(p.groundY!=null&&(!Number.isFinite(p.groundY)||Math.abs(p.groundY)>2**128-2**104))throw Error('Invalid physics groundY');
-  if(p.masses!==undefined){
-    if(!p.masses||typeof p.masses!=='object'||Array.isArray(p.masses))throw Error('Invalid physics masses');
-    for(const v of Object.values(p.masses))if(!validMass(v))throw Error('Invalid vertex mass');
-  }
+  if(p.gravity!==undefined&&(!Array.isArray(p.gravity)||p.gravity.length!==3))throw Error('Invalid physics gravity');
+  if(p.masses!==undefined&&(!p.masses||typeof p.masses!=='object'||Array.isArray(p.masses)))throw Error('Invalid physics masses');
   if(p.colliders!==undefined){
     if(!Array.isArray(p.colliders))throw Error('Invalid physics colliders');
     for(const c of p.colliders){
-      if(!c||typeof c!=='object'||!['sphere','capsule'].includes(c.type)||!Number.isFinite(c.radius)||c.radius<=0)throw Error('Invalid physics collider');
-      if(c.type==='sphere'&&(!Array.isArray(c.center)||c.center.length!==3||c.center.some(v=>!Number.isFinite(v))))throw Error('Invalid sphere collider');
-      if (c.type === 'capsule' && (!Array.isArray(c.a) || c.a.length !== 3 ||
-            c.a.some(v => !Number.isFinite(v)) || !Array.isArray(c.b) ||
-            c.b.length !== 3 || c.b.some(v => !Number.isFinite(v))))
-        throw Error('Invalid capsule collider');
+      if(!c||typeof c!=='object'||!['sphere','capsule'].includes(c.type))throw Error('Invalid physics collider');
+      if(c.type==='sphere'&&(!Array.isArray(c.center)||c.center.length!==3))throw Error('Invalid sphere collider');
+      if(c.type==='capsule'&&(!Array.isArray(c.a)||c.a.length!==3||!Array.isArray(c.b)||c.b.length!==3))throw Error('Invalid capsule collider');
     }
   }
+  const r=globalThis.frameWasm.physicsPlan('validate',{config:p});
+  if(r.status!==0)throw Error(r.error||'Invalid physics metadata');
   return p;
 }
 function frameAuthoring(n) {
@@ -21393,34 +21422,32 @@ function frameRestoreAuthoring(n, a, channels) {
     n.ignoredAuthoring = ignored;
 }
 function frameValidateMorphRegions(regions){
-  const vector=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(x=>typeof x==='number'&&Number.isFinite(x));
+  const vec=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(x=>typeof x==='number');
   if(!Array.isArray(regions))throw Error('Invalid Morph regions');
-  for (const r of regions)
-    if (!r || typeof r !== 'object' || Object.keys(r).some(k =>
-        !['controls', 'center', 'axis', 'angle', 'position', 'scale', 'referenceFrame'].includes(k)) ||
-      !Array.isArray(r.controls) || !r.controls.length ||
-      r.controls.some(k => typeof k !== 'string') || new Set(r.controls).size !== r.controls.length ||
-      !vector(r.center, 3) || !vector(r.axis, 3) || Math.hypot(...r.axis) < 1e-12 ||
-      typeof r.angle !== 'number' || !Number.isFinite(r.angle) || Math.abs(r.angle) > 180 ||
-      r.referenceFrame !== undefined && typeof r.referenceFrame !== 'boolean' ||
-      r.position !== undefined && !vector(r.position, 3) || r.scale !== undefined &&
-      (!vector(r.scale, 3) || r.scale.some(v => v <= 0)))
-    throw Error('Invalid Morph region');
+  for(const r of regions)
+    if(!r||typeof r!=='object'||Object.keys(r).some(k=>!['controls','center','axis','angle','position','scale','referenceFrame'].includes(k))||
+      !Array.isArray(r.controls)||r.controls.some(k=>typeof k!=='string')||!vec(r.center,3)||!vec(r.axis,3)||
+      typeof r.angle!=='number'||(r.referenceFrame!==undefined&&typeof r.referenceFrame!=='boolean')||
+      (r.position!==undefined&&!vec(r.position,3))||(r.scale!==undefined&&!vec(r.scale,3)))
+      throw Error('Invalid Morph region');
+  const res=globalThis.frameWasm.morphPlan({subOp:'regions',regions});
+  if(res.status!==0)throw Error(res.error||'Invalid Morph region');
 }
 function frameValidateMorphKeys(keys){
-  if(!Array.isArray(keys))throw Error('Invalid Morph keys');const seen=new Set(),vec=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(Number.isFinite);
-  for(const key of keys){if(!key||!Number.isFinite(key.q)||seen.has(key.q)||!Array.isArray(key.regions))throw Error('Invalid Morph key');seen.add(key.q);
-    for (const r of key.regions) {
-      const f = r?.frame, a = f?.anchor;
-      if (!Array.isArray(r?.ids) || !r.ids.length || r.ids.some(id => typeof id !== 'string') ||
-          !Array.isArray(f?.axes) || f.axes.length !== 3 || f.axes.some(id => typeof id !== 'string') ||
-          !Array.isArray(a?.ids) || a.ids.some(id => typeof id !== 'string') ||
-          !vec(a.w, a.ids.length) || a.offset !== undefined && !vec(a.offset, 3) ||
-          !vec(r.r, 4) || Math.abs(Math.hypot(...r.r) - 1) > 1e-5 || !vec(r.t, 3) ||
-          !vec(r.s, 3) || r.s.some(v => v <= 0))
+  const vec=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(x=>typeof x==='number');
+  if(!Array.isArray(keys))throw Error('Invalid Morph keys');
+  for(const key of keys){
+    if(!key||typeof key.q!=='number'||!Array.isArray(key.regions))throw Error('Invalid Morph key');
+    for(const r of key.regions){
+      const f=r?.frame,a=f?.anchor;
+      if(!Array.isArray(r?.ids)||r.ids.some(id=>typeof id!=='string')||!Array.isArray(f?.axes)||f.axes.length!==3||f.axes.some(id=>typeof id!=='string')||
+        !Array.isArray(a?.ids)||a.ids.some(id=>typeof id!=='string')||!vec(a.w,a.ids.length)||
+        (a.offset!==undefined&&!vec(a.offset,3))||!vec(r.r,4)||!vec(r.t,3)||!vec(r.s,3))
         throw Error('Invalid Morph region key');
     }
   }
+  const res=globalThis.frameWasm.morphPlan({subOp:'keys',keys});
+  if(res.status!==0)throw Error(res.error||'Invalid Morph key');
 }
 function validateStockCar(library){
   if(library.asset!==stockCarAsset)throw Error('Unknown stock car asset');
@@ -22254,7 +22281,10 @@ function playTimeline(){
     const started=performance.now();
     try{
       await timelineWork;if(playing!==epoch)return;
-      if(timelineFrame>=timelineTotal){if(!timelineLoop){stop();return;}setTimelineFrame(0,true,true);}else setTimelineFrame(timelineFrame+1,true);
+      const st12=new Float64Array([FRAME_FPS,0,timelineTotal,timelineFrame,0,1|(timelineLoop?2:0)|(frameCurves.morphPose?4:0),0,0,0,0,0,0]);
+      const step=globalThis.frameWasm.animTimeline(1,st12,1/FRAME_FPS,0,0);
+      if(step.status!==0){stop();return;}
+      setTimelineFrame(st12[3],true,Boolean(st12[5]&8),step.physicsAction);
       timelineWork=(async()=>{await window.frameEngine?.animationFlush();await FramePlugins.flush({simulation:true,frame:timelineFrame});})();await timelineWork;
       if(playing!==epoch)return;const ms=performance.now()-started;timelineSpeed=Math.min(1,1000/FRAME_FPS/Math.max(ms,.001));$('tlSpeed').textContent=timelineSpeed<.95?timelineSpeed.toFixed(2)+'×':'1×';
       if(playing===epoch)timelineTimer=setTimeout(tick,Math.max(0,1000/FRAME_FPS-ms));
@@ -26227,10 +26257,6 @@ const FrameMorphMath = (() => {
 
 
 const frameMorphCurveCache=new WeakMap();
-function frameMorphPoseData(tag, m, q) {
-  const pose = { ...m, nativeCurves: false, value: q };
-  return FrameMorphMath.put(structuredClone(tag.reference), FrameMorphMath.evaluate({ ...tag, morphs: [pose] }));
-}
 function frameMorphDataFields(data) {
   const out = new Map();
   for (const [id, p] of Object.entries(data.vertices)) out.set('point:' + id, p.slice());
@@ -26254,11 +26280,6 @@ function frameMorphPoseTracks(tag, m) {
   const { tracks, affected } = globalThis.frameWasm.morphPoseTracks(tag.reference, m);
   frameMorphCurveCache.set(m, { keys: m.keys, meta: m.curveMeta, reference: tag.reference, tracks, affected });
   return tracks;
-}
-function frameMorphSamplePose(tag, tracks, f) {
-  const data = structuredClone(tag.reference);
-  for (const [path, t] of tracks) frameMorphFieldPut(data, path, frameSampleRaw(t, f) ?? t.base);
-  return data;
 }
 
 const FrameMorph=(()=>{
@@ -26513,42 +26534,10 @@ const FrameMorph=(()=>{
     e.trackSignature = signature;
     e.authored = true;
     if (!frameUITransaction) FrameAuthorData.changed();
-    const data=model(n,t,e.reference),frames=[...new Set([...tracks.values()].flatMap(t=>[...t.keys.keys()]))].sort((a,b)=>a-b),oldKeys=p.keys||[],keys=[],meta={};
-    for (const f of frames) {
-      const q = (p.min ?? 0) + f / 100 * ((p.max ?? 1) - (p.min ?? 0)),
-        shape = frameMorphSamplePose(data, tracks, f),
-        old = oldKeys.find(k => Math.abs(k.q - q) < 1e-8), target = M.points(shape),
-        previous = old && M.points(frameMorphPoseData(data, p, q)),
-        same = previous && Object.keys(target).every(id =>
-          previous[id] && target[id].every((v, a) => Math.abs(v - previous[id][a]) < 1e-6));
-      if (same) keys.push(old);
-      else if (old && previous) {
-        const regions = clone(old.regions), rest = M.points(e.reference);
-        for (const [id, point] of Object.entries(target)) {
-          const delta = point.map((v, a) => v - previous[id][a]);
-          if (Math.hypot(...delta) < 1e-7) continue;
-          const r = M.region(rest, [id], { center: rest[id], position: delta });
-          r.referenceFrame = true;
-          const prior = regions.find(x => x.referenceFrame && x.ids.length === 1 &&
-              x.ids[0] === id && x.r.every((v, a) => Math.abs(v - [0, 0, 0, 1][a]) < 1e-10) &&
-              x.s.every(v => v === 1) && frameValueKey(x.frame) === frameValueKey(r.frame));
-          if (prior) {
-            prior.t = prior.t.map((v, a) => v + r.t[a]);
-            if (Math.hypot(...prior.t) < 1e-10)
-              regions.splice(regions.indexOf(prior), 1);
-          } else regions.push(r);
-        }
-        keys.push({ ...old, q, regions });
-      } else keys.push(M.capture(data, target, q, p));
-    }
-    for (const [path, track] of tracks)
-      meta[path] = [...track.keys].map(([f, key]) => {
-        const fields = {};
-        for (const k of ['axes', 'modes', 'auto', 'hin', 'hout', 'tin', 'tout', 'interp'])
-          if (key[k] !== undefined) fields[k] = clone(key[k]);
-        return [f, fields];
-      });
-    p.keys=keys;p.curveMeta=meta;p.nativeCurves=true;p.deltas=[];frameMorphCurveCache.delete(p);applied.delete(t);
+    const data=model(n,t,e.reference),poseIdx=data.morphs.findIndex(m=>m.id===p.id);
+    if(poseIdx<0)return;
+    const synced=globalThis.frameWasm.morphSyncTracks(data,poseIdx,tracks);
+    p.keys=synced.keys;p.curveMeta=synced.curveMeta;p.nativeCurves=true;p.deltas=[];frameMorphCurveCache.delete(p);applied.delete(t);
   }finally{e.syncing=false;}}
   function historyState() {
     const e = frameCurves.morphPose;
@@ -27243,55 +27232,15 @@ window.FrameSplinePhysics=(()=>{
       restPos[i*3+1]=pos[i*3+1]=prevPos[i*3+1]=targetPos[i*3+1]=p[1];
       restPos[i*3+2]=pos[i*3+2]=prevPos[i*3+2]=targetPos[i*3+2]=p[2];
     }
-    const edges=new Int32Array(eCount*2),restEdgeLen=new Float64Array(eCount),restHandles=new Float64Array(eCount*6);
-    const adj=Array.from({length:vCount},()=>[]);
+    const edges=new Int32Array(eCount*2),restHandles=new Float64Array(eCount*6);
     for(let i=0;i<eCount;i++){
       const e=data.segments[eIds[i]],ai=vMap.get(e.a)??0,bi=vMap.get(e.b)??0;
       edges[i*2]=ai;edges[i*2+1]=bi;
-      const dx=restPos[bi*3]-restPos[ai*3],dy=restPos[bi*3+1]-restPos[ai*3+1],dz=restPos[bi*3+2]-restPos[ai*3+2];
-      restEdgeLen[i]=Math.hypot(dx,dy,dz);
       const ha=e.ha||[0,0,0],hb=e.hb||[0,0,0];
       restHandles[i*6]=ha[0];restHandles[i*6+1]=ha[1];restHandles[i*6+2]=ha[2];
       restHandles[i*6+3]=hb[0];restHandles[i*6+4]=hb[1];restHandles[i*6+5]=hb[2];
-      if(ai!==bi){adj[ai].push(bi);adj[bi].push(ai);}
     }
-    // 2-ring bend pairs across shared vertex (opposite edges)
-    const bendList=[],bendSeen=new Set();
-    for(let i=0;i<vCount;i++){
-      const nb=adj[i];if(nb.length<2)continue;
-      for(let a=0;a<nb.length;a++)for(let b=a+1;b<nb.length;b++){
-        const u=nb[a],v=nb[b],lo=Math.min(u,v),hi=Math.max(u,v),key=lo*vCount+hi;
-        if(bendSeen.has(key))continue;bendSeen.add(key);
-        const ax=restPos[u*3]-restPos[i*3],ay=restPos[u*3+1]-restPos[i*3+1],az=restPos[u*3+2]-restPos[i*3+2];
-        const bx=restPos[v*3]-restPos[i*3],by=restPos[v*3+1]-restPos[i*3+1],bz=restPos[v*3+2]-restPos[i*3+2];
-        const al=Math.hypot(ax,ay,az),bl=Math.hypot(bx,by,bz);
-        if(al>1e-8&&bl>1e-8&&(ax*bx+ay*by+az*bz)/(al*bl)<-0.25){
-          bendList.push(lo,hi,Math.hypot(restPos[hi*3]-restPos[lo*3],restPos[hi*3+1]-restPos[lo*3+1],restPos[hi*3+2]-restPos[lo*3+2]));
-        }
-      }
-    }
-    const bendCount=bendList.length/3,bendPairs=new Int32Array(bendCount*2),bendRestLen=new Float64Array(bendCount);
-    for(let i=0;i<bendCount;i++){bendPairs[i*2]=bendList[i*3];bendPairs[i*2+1]=bendList[i*3+1];bendRestLen[i]=bendList[i*3+2];}
-    // Precompute best non-collinear pair per vertex for planar rank-2 covariance completion
-    const starPairs=adj.map((nb,i)=>{
-      if(nb.length<2)return null;
-      let bestA=0,bestB=1,bestArea=0;
-      for(let a=0;a<nb.length;a++)for(let b=a+1;b<nb.length;b++){
-        const u=nb[a],v=nb[b];
-        const ax=restPos[u*3]-restPos[i*3],ay=restPos[u*3+1]-restPos[i*3+1],az=restPos[u*3+2]-restPos[i*3+2];
-        const bx=restPos[v*3]-restPos[i*3],by=restPos[v*3+1]-restPos[i*3+1],bz=restPos[v*3+2]-restPos[i*3+2];
-        const cx=ay*bz-az*by,cy=az*bx-ax*bz,cz=ax*by-ay*bx,area=cx*cx+cy*cy+cz*cz;
-        if(area>bestArea){bestArea=area;bestA=u;bestB=v;}
-      }
-      return bestArea>1e-12?[bestA,bestB]:null;
-    });
-    const adjOffsets=new Uint32Array(vCount+1);
-    let totalAdj=0;for(let i=0;i<vCount;i++){adjOffsets[i]=totalAdj;totalAdj+=adj[i].length;}
-    adjOffsets[vCount]=totalAdj;
-    const adjData=new Uint32Array(totalAdj);
-    for(let i=0,at=0;i<vCount;i++)for(let k=0;k<adj[i].length;k++)adjData[at++]=adj[i][k];
-    const starPairsFlat=new Int32Array(vCount*2);
-    for(let i=0;i<vCount;i++){const sp=starPairs[i];starPairsFlat[i*2]=sp?sp[0]:-1;starPairsFlat[i*2+1]=sp?sp[1]:-1;}
+    const {restEdgeLen,bendPairs,bendRestLen,adjOffsets,adjData,starPairsFlat}=globalThis.frameWasm.physicsTopology(restPos,edges);
     const st={
       topoKey:topoKey(data),fp:fp||null,vIds,eIds,vCount,eCount,
       restPos,restHandles,restEdgeLen,pos,prevPos,vel,targetPos,
@@ -27400,22 +27349,13 @@ window.FrameSplinePhysics=(()=>{
     if(ad?.epoch)activeCache={nodes,len:nodes.length,epoch:ad.epoch,gen:ad.generation,list};
     return list;
   }
-  function onTimelineFrame(frame,loopWrap=false){
+  function onTimelineFrame(frame,loopWrap=false,physAction=null){
     const active=activePhysicsNodes();
-    if(!active.length){lastTimelineFrame=frame;return;}
-    if(frame<=0&&!loopWrap){for(const n of active)resetNode(n);lastTimelineFrame=0;return;}
-    if(!loopWrap){
-      if(frame===lastTimelineFrame)return;
-      if(frame<lastTimelineFrame){
-        const targetSteps=Math.min(600,Math.max(0,Math.round(frame)));
-        for(const n of active){resetNode(n);for(let s=0;s<targetSteps;s++)stepNode(n,1/60);}
-        lastTimelineFrame=frame;
-        return;
-      }
-    }
-    const steps=loopWrap?1:Math.min(10,Math.max(1,Math.round(frame-lastTimelineFrame)));
     lastTimelineFrame=frame;
-    for(const n of active)for(let s=0;s<steps;s++)stepNode(n,1/60);
+    if(!active.length)return;
+    const action=physAction!=null?physAction:(loopWrap?2:(frame<=0?1:0));
+    if(action===1){for(const n of active)resetNode(n);return;}
+    if(action===2){for(const n of active)stepNode(n,1/60);}
   }
   function inspect(n){
     const info=cageOf(n),st=n.physics?ensureState(n):null;
@@ -36451,6 +36391,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     tlasBuilds: 0,
     envOps: 0,
     physicsSteps: 0,
+    physicsOps: 0,
     polygonOps: 0,
     surfaceOps: 0,
     fastPatchPacks: 0,
@@ -39302,6 +39243,8 @@ const {FrameWasmCore,measureClearance}=(()=>{
       f64(v){grow(8);d.setFloat64(o,+v,true);o+=8;},
       v3(p){grow(24);d.setFloat64(o,+(p?.[0]??0),true);d.setFloat64(o+8,+(p?.[1]??0),true);d.setFloat64(o+16,+(p?.[2]??0),true);o+=24;},
       raw(b){if(b?.byteLength){grow(b.byteLength);buf.set(b instanceof Uint8Array?b:new Uint8Array(b.buffer,b.byteOffset,b.byteLength),o);o+=b.byteLength;}},
+      u64(v){grow(8);const b=BigInt(Math.max(0,Math.trunc(Number(v)||0)));d.setUint32(o,Number(b&0xffffffffn),true);d.setUint32(o+4,Number((b>>32n)&0xffffffffn),true);o+=8;},
+      pad8(){while(o&7)this.u8(0);},
       block(b,count=b.length,size=b.byteLength){
         grow(4+size);this.u32(count);
         if(size){buf.set(b instanceof Uint8Array?b:new Uint8Array(b.buffer,b.byteOffset,size),o);o+=size;}
@@ -39316,10 +39259,14 @@ const {FrameWasmCore,measureClearance}=(()=>{
     return {
       expectTag(s){if(o+4>bytes.byteLength)throw Error('Truncated morph WASM response');for(let i=0;i<4;i++)if(bytes[o+i]!==s.charCodeAt(i))throw Error('Invalid morph WASM tag');o+=4;},
       u8(){return bytes[o++];},
+      u16(){const v=d.getUint16(o,true);o+=2;return v;},
       u32(){const v=d.getUint32(o,true);o+=4;return v;},
       i32(){const v=d.getInt32(o,true);o+=4;return v;},
+      u64(){const lo=d.getUint32(o,true),hi=d.getUint32(o+4,true);o+=8;return hi*4294967296+lo;},
       f32(){const v=d.getFloat32(o,true);o+=4;return v;},
       f64(){const v=d.getFloat64(o,true);o+=8;return v;},
+      pad8(){o=(o+7)&~7;},
+      sub(n){const s=bytes.subarray(o,o+n);o+=n;return s;},
       rawStr(n){const s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;},
       v3(){const x=d.getFloat64(o,true),y=d.getFloat64(o+8,true),z=d.getFloat64(o+16,true);o+=24;return [x,y,z];},
       str(){const n=this.u32();const s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;},
@@ -39621,6 +39568,138 @@ const {FrameWasmCore,measureClearance}=(()=>{
           const k=r.u32();s.putKey?.(i,frames[k],i===k?100:0);
         }
         return {poses,frames};
+      },
+      morphPlan(opts={}){
+        const w=request('MRPL',2048);
+        const sub=opts.subOp==='keys'?1:opts.subOp==='regions'?2:0;
+        w.u32(sub);
+        const wRawReg=rg=>{
+          w.strList(rg?.controls||[]);
+          w.v3(rg?.center||[0,0,0]);
+          w.v3(rg?.axis||[0,0,0]);
+          w.f64(typeof rg?.angle==='number'?rg.angle:NaN);
+          const hp=rg?.position!==undefined,hs=rg?.scale!==undefined,rf=rg?.referenceFrame===true;
+          w.u8((hp?1:0)|(hs?2:0)|(rf?4:0));
+          if(hp)w.v3(rg.position);
+          if(hs)w.v3(rg.scale);
+        };
+        if(sub===1){
+          const ks=opts.keys||[];w.u32(ks.length);for(const k of ks)wKey(w,k);
+          const r=response(ex.frame_wasm_morph_plan_v1,w,'MRPX');
+          const status=r.u32();r.u32();r.u32();const error=r.str();
+          return {status,error};
+        }
+        if(sub===2){
+          const rs=opts.regions||[];w.u32(rs.length);for(const rg of rs)wRawReg(rg);
+          const r=response(ex.frame_wasm_morph_plan_v1,w,'MRPX');
+          const status=r.u32();r.u32();r.u32();const error=r.str();
+          return {status,error};
+        }
+        const snap=opts.snapshot||{};
+        w.u8((snap.exists?1:0)|(snap.isSpline?2:0));
+        w.u8(snap.mode==='Solve'?0:snap.mode==='Edit'?2:1);
+        w.str(snap.activeId||'');
+        const poses=snap.poses||[];w.u32(poses.length);
+        for(const p of poses){w.str(p.id||'');w.str(p.name||'');w.f64(+(p.min??0));w.f64(+(p.max??1));w.f64(+(p.weight??0));}
+        const actMap={create:0,add:1,capture:2,mode:3,set:4,solve:5,key:6,options:7,inspect:8,remove:9};
+        w.u32((actMap[opts.action]??99)>>>0);
+        const rfl=(opts.supportedOwner!==false?1:0)|(opts.hasMode?2:0)|(opts.hasName?4:0)|(opts.hasPoseToken?8:0)|
+          (opts.hasMin?16:0)|(opts.hasMax?32:0)|(opts.hasInterp?64:0)|(opts.hasNativeCurves?128:0)|(opts.nativeCurves?256:0)|
+          (opts.hasRegions?512:0)|(opts.hasDeltas?1024:0)|(opts.hasGroups?2048:0)|(opts.validKeys?4096:0)|(opts.points?8192:0);
+        w.u32(rfl>>>0);
+        w.u8(opts.reqMode==='Solve'?0:opts.reqMode==='Edit'?2:opts.reqMode==='Modelling'?1:99);
+        w.u8(opts.interp==='Linear'?0:opts.interp==='Arc'?1:opts.interp==='Spline'?2:99);
+        if(opts.hasName)w.str(opts.name||'');
+        if(opts.hasPoseToken)w.str(opts.poseToken||'');
+        if(opts.hasMin)w.f64(+opts.min);
+        if(opts.hasMax)w.f64(+opts.max);
+        const vEnt=opts.values?Object.entries(opts.values):[];
+        w.u32(vEnt.length);for(const [k,v]of vEnt){w.str(k);w.f64(typeof v==='number'?v:NaN);}
+        if(opts.hasDeltas){
+          const ds=opts.deltas||[];w.u32(ds.length);
+          for(const d of ds){w.str(d[0]);w.v3(d[1]);}
+        }
+        if(opts.hasRegions){
+          const rs=opts.regions||[];w.u32(rs.length);for(const rg of rs)wRawReg(rg);
+        }
+        if(opts.hasGroups){
+          const gs=opts.groups||[];w.u32(gs.length);
+          for(const g of gs){
+            w.strList(g.controls||[]);
+            w.str(g.axes?.[0]??'');w.str(g.axes?.[1]??'');w.str(g.axes?.[2]??'');
+            const hc=g.center!==undefined;w.u8(hc?1:0);if(hc)w.v3(g.center);
+          }
+        }
+        if(opts.validKeys)w.strList(opts.validKeys);
+        if(opts.points)wPointMap(w,opts.points);
+        const r=response(ex.frame_wasm_morph_plan_v1,w,'MRPX');
+        const status=r.u32(),sessionOp=r.u32(),resolvedPoseIdx=r.u32(),error=r.str();
+        const resolvedMin=r.f64(),resolvedMax=r.f64(),wc=r.u32(),resolvedWeights=[];
+        for(let i=0;i<wc;i++)resolvedWeights.push([r.u32(),r.f64()]);
+        return {status,sessionOp,resolvedPoseIdx,error,resolvedMin,resolvedMax,resolvedWeights};
+      },
+      morphSyncTracks(model,poseIdx,tracks){
+        const w=request('MRST',4096);
+        wModel(w,model);
+        w.u32(poseIdx>>>0);
+        const list=tracks instanceof Map?[...tracks.entries()]:(tracks||[]);
+        w.u32(list.length);
+        for(const [path,tr]of list){
+          w.str(path);
+          w.v3(Array.isArray(tr?.base)?tr.base:[0,0,0]);
+          const ks=tr?.keys instanceof Map?[...tr.keys.entries()].sort((a,b)=>a[0]-b[0]):[];
+          w.u32(ks.length);
+          for(const [fr,k]of ks){
+            w.i32(Math.round(fr));
+            w.v3(Array.isArray(k?.v)?k.v:[k?.v??0,0,0]);
+            const ax=Array.isArray(k?.axes)?k.axes:[0,1,2];
+            w.u8(ax.length);for(let a=0;a<ax.length;a++)w.u8(ax[a]&0xff);
+            const fl=(k?.interp==='soft'?1:0)|
+              ((k?.modes?.[0]??k?.interp)==='soft'?2:0)|((k?.modes?.[1]??k?.interp)==='soft'?4:0)|((k?.modes?.[2]??k?.interp)==='soft'?8:0)|
+              (k?.auto?.[0]?16:0)|(k?.auto?.[1]?32:0)|(k?.auto?.[2]?64:0);
+            w.u16(fl);
+            const rdM=arr=>{let m=0;const vs=[];for(let a=0;a<3;a++){const x=Array.isArray(arr)?arr[a]:null;if(x!=null&&Number.isFinite(+x)){m|=(1<<a);vs.push(+x);}}return [m,vs];};
+            const [mTi,vTi]=rdM(k?.tin),[mTo,vTo]=rdM(k?.tout),[mHi,vHi]=rdM(k?.hin),[mHo,vHo]=rdM(k?.hout);
+            w.u8(mTi);w.u8(mTo);w.u8(mHi);w.u8(mHo);
+            for(const v of vTi)w.f64(v);for(const v of vTo)w.f64(v);for(const v of vHi)w.f64(v);for(const v of vHo)w.f64(v);
+          }
+        }
+        const r=response(ex.frame_wasm_morph_sync_tracks_v1,w,'MRSX');
+        const kc=r.u32(),keys=new Array(kc);
+        for(let i=0;i<kc;i++)keys[i]=rKey(r);
+        const mc=r.u32(),curveMeta={};
+        const rOpt3=()=>{const m=r.u8(),a=r.f64(),b=r.f64(),c=r.f64();return [(m&1)?a:null,(m&2)?b:null,(m&4)?c:null];};
+        for(let i=0;i<mc;i++){
+          const path=r.str(),ekc=r.u32(),rows=new Array(ekc);
+          for(let j=0;j<ekc;j++){
+            const fr=r.i32(),fl=r.u16(),fd={};
+            if(fl&1){const ac=r.u8(),ax=new Array(ac);for(let a=0;a<ac;a++)ax[a]=r.u8();fd.axes=ax;}
+            if(fl&2)fd.interp=(fl&4)?'soft':'hard';
+            if(fl&8)fd.modes=[(fl&16)?'soft':'hard',(fl&32)?'soft':'hard',(fl&64)?'soft':'hard'];
+            if(fl&128)fd.auto=[!!(fl&256),!!(fl&512),!!(fl&1024)];
+            if(fl&2048)fd.tin=rOpt3();
+            if(fl&4096)fd.tout=rOpt3();
+            if(fl&8192)fd.hin=rOpt3();
+            if(fl&16384)fd.hout=rOpt3();
+            rows[j]=[fr,fd];
+          }
+          curveMeta[path]=rows;
+        }
+        return {keys,curveMeta};
+      },
+      morphSkeletonPlan(opts={}){
+        const w=request('MRKP',512);
+        w.u32((opts.poseCount??0)>>>0);
+        w.u32(((opts.clearExisting?1:0)|(opts.keyframes?2:0))>>>0);
+        w.f64(+(opts.currentTimelineTotal??120));
+        w.str(opts.clipPrefix||'Anim');
+        const fs=opts.frames||[];w.u32(fs.length);for(let i=0;i<fs.length;i++)w.f64(+fs[i]);
+        w.strList(opts.existingNames||[]);
+        const r=response(ex.frame_wasm_morph_skeleton_plan_v1,w,'MRKX');
+        const status=r.u32(),error=r.str(),nextTimelineTotal=r.f64(),poseNames=r.strList();
+        const tc=r.u32(),tentKeys=new Array(tc);
+        for(let i=0;i<tc;i++)tentKeys[i]={poseIndex:r.u32(),frame:r.f64(),valuePct:r.f64()};
+        return {status,error,nextTimelineTotal,poseNames,tentKeys};
       }
     };
   }
@@ -44735,6 +44814,317 @@ const {FrameWasmCore,measureClearance}=(()=>{
         hasBoxA:(of&8)!==0,hasBoxB:(of&16)!==0,unitDirection,projectionMat,
         travelMin,travelMax,clearanceMargin,tolerance,boxA,boxB,excludedIds,excludedPairs
       };
+    },
+    animTimeline(op,state12,arg0=0,arg1=0,flags=0){
+      requireReady();stats.pureAnimOps++;
+      ensurePureAnimScratch(0,0,0);
+      const off=paWorldPtr>>>3;
+      for(let i=0;i<12;i++)memF64[off+i]=+(state12[i]??0);
+      const status=ex.frame_wasm_anim_timeline_v1(op>>>0,paWorldPtr,+arg0,+arg1,flags>>>0)>>>0;
+      syncMemViews();
+      for(let i=0;i<12;i++)state12[i]=memF64[off+i];
+      return {status,physicsAction:state12[10]|0,error:status===0||status===1?'':(lastErr()||'Invalid timeline operation')};
+    },
+    animApplyPsr(m16,psrMask,psr9){
+      requireReady();stats.pureAnimOps++;
+      ensurePureAnimScratch(0,0,0);
+      const l=paWorldPtr>>>3,p=paPivotPtr>>>3,o=paOutMatPtr>>>3;
+      memF64[l]=m16[0];memF64[l+1]=m16[1];memF64[l+2]=m16[2];
+      memF64[l+3]=m16[4];memF64[l+4]=m16[5];memF64[l+5]=m16[6];
+      memF64[l+6]=m16[8];memF64[l+7]=m16[9];memF64[l+8]=m16[10];
+      memF64[l+9]=m16[12];memF64[l+10]=m16[13];memF64[l+11]=m16[14];
+      for(let i=0;i<9;i++)memF64[p+i]=+(psr9[i]??0);
+      if(!ex.frame_wasm_anim_apply_psr_v1(paWorldPtr,psrMask>>>0,paPivotPtr,paOutMatPtr))return null;
+      syncMemViews();
+      return new Float64Array([
+        memF64[o],memF64[o+1],memF64[o+2],0,
+        memF64[o+3],memF64[o+4],memF64[o+5],0,
+        memF64[o+6],memF64[o+7],memF64[o+8],0,
+        memF64[o+9],memF64[o+10],memF64[o+11],1
+      ]);
+    },
+    animPlanKey(opts={}){
+      requireReady();stats.pureAnimOps++;
+      const opCode={put:0,delete:1,insert:2,editSpatialTangent:3,commandTangents:4,freeze:5}[opts.op]??0;
+      const tkCode=opts.trackKind==='integer'?1:opts.trackKind==='discrete'?2:0;
+      const modeCode=opts.interp==='soft'?1:opts.interp==='step'?2:0;
+      const psrGroup=opts.psrGroup==='rotation'?1:opts.psrGroup==='scale'?2:0;
+      const hasBase=Array.isArray(opts.baseVals);
+      const flags=(opts.hasExplicitInterp?1:0)|(opts.isPsr?2:0)|(opts.isMorphPoseTrack?4:0)|(opts.checkPsrWorld?8:0)|
+        (opts.morphEditActive?16:0)|(opts.hasRangeBounds?32:0)|(opts.independent?64:0)|(hasBase?128:0)|((psrGroup&3)<<8);
+      const sideOrCmd=opts.op==='commandTangents'?({hard:0,soft:1,equal:2}[opts.tangentCmd]??0):(opts.side==='in'?0:1);
+      const axesIn=opts.axes||[[],[],[]];
+      const kc=[axesIn[0]?.length||0,axesIn[1]?.length||0,axesIn[2]?.length||0];
+      const w=Writer(384+(kc[0]+kc[1]+kc[2])*64);
+      const wKey64=k=>{
+        const hTo=k.tout!=null,hHo=k.hout!=null,hTi=k.tin!=null,hHi=k.hin!=null;
+        w.f64(+k.frame);w.f64(+k.value);
+        w.f64(hTo?+k.tout:0);w.f64(hHo?+k.hout:0);
+        w.f64(hTi?+k.tin:0);w.f64(hHi?+k.hin:0);
+        w.u8(typeof k.mode==='number'?k.mode:(k.mode==='soft'?1:k.mode==='step'?2:0));
+        w.u8(k.auto?1:0);w.u8(hTo?1:0);w.u8(hHo?1:0);w.u8(hTi?1:0);w.u8(hHi?1:0);w.u8(0);w.u8(0);
+        w.f64(0);
+      };
+      const wM12=m=>{
+        w.f64(m[0]);w.f64(m[1]);w.f64(m[2]);w.f64(m[4]);w.f64(m[5]);w.f64(m[6]);
+        w.f64(m[8]);w.f64(m[9]);w.f64(m[10]);w.f64(m[12]);w.f64(m[13]);w.f64(m[14]);
+      };
+      w.tag('ANKP');w.u32(opCode);w.u32(flags);
+      w.u8((opts.dims??1)&0xff);w.u8(tkCode);w.u8(modeCode);w.u8(sideOrCmd&0xff);
+      w.f64(+(opts.frame??0));w.f64(+(opts.endFrame??120));
+      w.f64(opts.minVal==null?-1e308:+opts.minVal);w.f64(opts.maxVal==null?1e308:+opts.maxVal);
+      const vs=opts.values||[0,0,0];
+      w.f64(+(vs[0]??0));w.f64(+(vs[1]??0));w.f64(+(vs[2]??0));
+      w.u32((opts.axisMask??7)>>>0);w.u32(kc[0]);w.u32(kc[1]);w.u32(kc[2]);w.u64(0);
+      if(hasBase){w.f64(+(opts.baseVals[0]??0));w.f64(+(opts.baseVals[1]??0));w.f64(+(opts.baseVals[2]??0));}
+      if(opts.checkPsrWorld){wM12(opts.localMm||ID16);wM12(opts.parentWorldMm||ID16);}
+      for(let a=0;a<3;a++)for(let i=0;i<kc[a];i++)wKey64(axesIn[a][i]);
+      const r=Reader(callBytes(ex.frame_wasm_anim_plan_key_v1,w.finish()));
+      r.expectTag('ANKO');
+      const status=r.u32(),oc=[r.u32(),r.u32(),r.u32()],changedMask=r.u32(),nextEndFrame=r.f64(),error=r.str();
+      r.pad8();
+      const axes=[[],[],[]];
+      for(let a=0;a<3;a++){
+        const arr=axes[a];
+        for(let i=0;i<oc[a];i++){
+          const frame=r.f64(),value=r.f64(),tout=r.f64(),hout=r.f64(),tin=r.f64(),hin=r.f64();
+          const m=r.u8(),auto=r.u8()!==0,hTo=r.u8()!==0,hHo=r.u8()!==0,hTi=r.u8()!==0,hHi=r.u8()!==0;
+          r.u8();r.u8();r.f64();
+          arr.push({frame,value,mode:m===1?'soft':m===2?'step':'hard',auto,
+            tout:hTo?tout:null,hout:hHo?hout:null,tin:hTi?tin:null,hin:hHi?hin:null});
+        }
+      }
+      return {status,changedMask,nextEndFrame,error,axes};
+    },
+    animBatchEncode(batch){
+      requireReady();stats.pureAnimOps++;
+      const trs=batch?.tracks||[];
+      const w=Writer(256+trs.length*128);
+      const wKey64=k=>{
+        const hTo=k.tout!=null,hHo=k.hout!=null,hTi=k.tin!=null,hHi=k.hin!=null;
+        w.f64(+k.frame);w.f64(+k.value);w.f64(hTo?+k.tout:0);w.f64(hHo?+k.hout:0);w.f64(hTi?+k.tin:0);w.f64(hHi?+k.hin:0);
+        w.u8(typeof k.mode==='number'?k.mode:(k.mode==='soft'?1:k.mode==='step'?2:0));
+        w.u8(k.auto?1:0);w.u8(hTo?1:0);w.u8(hHo?1:0);w.u8(hTi?1:0);w.u8(hHi?1:0);w.u8(0);w.u8(0);w.f64(0);
+      };
+      w.tag('ANBP');w.u32(0);w.u32(0);w.u32(trs.length);
+      w.f64(+(batch.beforeEndFrame??120));w.f64(+(batch.afterEndFrame??120));
+      for(const tr of trs){
+        const hb=new Uint8Array(16),hex=String(tr.owner||'').replace(/^mat:/,'');
+        for(let i=0;i<16&&i*2+1<hex.length;i++)hb[i]=parseInt(hex.slice(i*2,i*2+2),16)||0;
+        w.raw(hb);w.u8(tr.domain?1:0);w.u8((tr.dims??1)&0xff);w.u8((tr.trackKind??0)&0xff);w.u8(0);w.str(tr.path||'');
+        const bk=tr.beforeKeys||[[],[],[]],ak=tr.afterKeys||[[],[],[]];
+        for(let a=0;a<3;a++)w.u32(bk[a]?.length||0);
+        for(let a=0;a<3;a++)w.u32(ak[a]?.length||0);
+        for(let a=0;a<3;a++){for(const k of bk[a]||[])wKey64(k);for(const k of ak[a]||[])wKey64(k);}
+      }
+      const r=Reader(callBytes(ex.frame_wasm_anim_batch_v1,w.finish()));
+      r.expectTag('ANBO');
+      const status=r.u32(),chargedBytes=r.u64(),blobLen=r.u32(),blob=r.sub(blobLen).slice();
+      return {status,chargedBytes,blob};
+    },
+    animBatchReplay(blob,inverse=false){
+      requireReady();stats.pureAnimOps++;
+      const w=Writer(16+blob.byteLength);
+      w.tag('ANBP');w.u32(1);w.u32(inverse?1:0);w.u32(blob.byteLength>>>0);w.raw(blob);
+      const r=Reader(callBytes(ex.frame_wasm_anim_batch_v1,w.finish()));
+      r.expectTag('ANBO');
+      const status=r.u32(),chargedBytes=r.u64(),endFrame=r.f64(),tc=r.u32(),tracks=[];
+      for(let i=0;i<tc;i++){
+        const gb=r.sub(16);let hex='';for(let b=0;b<16;b++)hex+=gb[b].toString(16).padStart(2,'0');
+        const domain=r.u8(),dims=r.u8(),trackKind=r.u8();r.u8();const path=r.str();
+        const kc=[r.u32(),r.u32(),r.u32()],axes=[[],[],[]];
+        for(let a=0;a<3;a++){
+          for(let j=0;j<kc[a];j++){
+            const frame=r.f64(),value=r.f64(),tout=r.f64(),hout=r.f64(),tin=r.f64(),hin=r.f64();
+            const m=r.u8(),auto=r.u8()!==0,hTo=r.u8()!==0,hHo=r.u8()!==0,hTi=r.u8()!==0,hHi=r.u8()!==0;
+            r.u8();r.u8();r.f64();
+            axes[a].push({frame,value,mode:m===1?'soft':m===2?'step':'hard',auto,
+              tout:hTo?tout:null,hout:hHo?hout:null,tin:hTi?tin:null,hin:hHi?hin:null});
+          }
+        }
+        tracks.push({owner:domain?('mat:'+hex):hex,domain,dims,trackKind,path,axes});
+      }
+      return {status,chargedBytes,endFrame,tracks};
+    },
+    animTimedGraph(opts={}){
+      requireReady();stats.pureAnimOps++;
+      const modeCode=opts.mode==='trajectory'?1:opts.mode==='cameraLock'?2:0;
+      const nds=opts.nodes||[],reqs=opts.requestedSlots||[],trs=opts.tracks||[];
+      let keyTotal=0;for(const tr of trs)keyTotal+=tr.keys?.length||0;
+      const w=Writer(128+nds.length*208+reqs.length*4+trs.length*16+keyTotal*64);
+      const wM12=m=>{
+        w.f64(m[0]);w.f64(m[1]);w.f64(m[2]);w.f64(m[4]);w.f64(m[5]);w.f64(m[6]);
+        w.f64(m[8]);w.f64(m[9]);w.f64(m[10]);w.f64(m[12]);w.f64(m[13]);w.f64(m[14]);
+      };
+      w.tag('ANTG');w.u32(modeCode);w.u32(nds.length);w.u32(reqs.length);w.u32(trs.length);
+      w.u32((opts.sampleCount??32)>>>0);
+      w.u32(((opts.morphEditActive?1:0)|(opts.hasSampleFrame?2:0))>>>0);
+      w.u32((opts.cameraSlot??0xffffffff)>>>0);
+      w.f64(+(opts.timeSecOrFrame??0));w.f64(+(opts.fps??60));w.f64(+(opts.startFrame??0));w.f64(+(opts.endFrame??120));
+      for(const nd of nds){
+        w.u32((nd.parent??0xffffffff)>>>0);w.u32((nd.targetSlot??0xffffffff)>>>0);w.u32((nd.flags??0)>>>0);w.u32(0);
+        wM12(nd.localMm||ID16);wM12(nd.pivotMm||ID16);
+      }
+      for(let i=0;i<reqs.length;i++)w.u32(reqs[i]>>>0);
+      if(reqs.length&1)w.u32(0);
+      for(const tr of trs){
+        const ks=tr.keys||[];
+        w.u32(tr.nodeSlot>>>0);w.u8(tr.psrAxis&0xff);w.u8((tr.kind??0)&0xff);w.u8(0);w.u8(0);w.u32(ks.length);w.u32(0);
+        for(const k of ks){
+          const hTo=k.tout!=null,hHo=k.hout!=null,hTi=k.tin!=null,hHi=k.hin!=null;
+          w.f64(+k.frame);w.f64(+k.value);w.f64(hTo?+k.tout:0);w.f64(hHo?+k.hout:0);w.f64(hTi?+k.tin:0);w.f64(hHi?+k.hin:0);
+          w.u8(typeof k.mode==='number'?k.mode:(k.mode==='soft'?1:k.mode==='step'?2:0));
+          w.u8(k.auto?1:0);w.u8(hTo?1:0);w.u8(hHo?1:0);w.u8(hTi?1:0);w.u8(hHi?1:0);w.u8(0);w.u8(0);w.f64(0);
+        }
+      }
+      const r=Reader(callBytes(ex.frame_wasm_anim_timed_graph_v1,w.finish()));
+      r.expectTag('ANTO');
+      const status=r.u32(),error=r.str();
+      r.pad8();
+      if(status!==0)return {status,error};
+      if(modeCode===0){
+        const evaluatedFrame=r.f64(),wc=r.u32();r.u32();
+        const worlds=new Array(wc);
+        for(let i=0;i<wc;i++){const m=new Float64Array(16);for(let k=0;k<16;k++)m[k]=r.f64();worlds[i]=m;}
+        return {status,error,evaluatedFrame,worlds};
+      }
+      if(modeCode===1){
+        const hasSample=r.u32()!==0,sc=r.u32(),kc=r.u32();r.u32();
+        const sampleLocal=r.v3(),sampleWorld=r.v3();
+        const samples=new Array(sc);for(let i=0;i<sc;i++)samples[i]=r.v3();
+        const keys=new Array(kc);
+        for(let i=0;i<kc;i++)keys[i]={frame:r.f64(),position:r.v3(),world:r.v3(),in:r.v3(),out:r.v3()};
+        return {status,error,hasSample,sampleLocal,sampleWorld,samples,keys};
+      }
+      const cameraOwned=r.u32()!==0,dc=r.u32(),driverSlots=new Array(dc);
+      for(let i=0;i<dc;i++)driverSlots[i]=r.u32();
+      return {status,error,cameraOwned,driverSlots};
+    },
+    curvesView(state8,openChannels,reqMask,reqAxes=null){
+      requireReady();stats.pureAnimOps++;
+      const ac=reqAxes?reqAxes.length:0;
+      ensurePureAnimScratch(32+ac*4+16,0,0);
+      const sPtr=(paTextPtr+3)&~3,aPtr=sPtr+32;
+      const su=sPtr>>>2;
+      for(let i=0;i<8;i++)memU32[su+i]=state8[i]>>>0;
+      for(let i=0;i<ac;i++)memU32[(aPtr>>>2)+i]=reqAxes[i]>>>0;
+      const status=ex.frame_wasm_curves_view_v1(sPtr,openChannels>>>0,reqMask>>>0,ac?aPtr:0,ac>>>0)>>>0;
+      syncMemViews();
+      for(let i=0;i<8;i++)state8[i]=memU32[su+i];
+      return {status,error:status===0||status===1?'':(lastErr()||'Invalid curves view')};
+    },
+    physicsPlan(op,opts={}){
+      requireReady();stats.physicsOps++;
+      const opCode={configure:0,setMasses:1,step:2,validate:3}[op]??0;
+      const wCol=c=>{
+        const kind=c?.type==='capsule'?1:c?.type==='sphere'?0:99;
+        const v3ok=v=>Array.isArray(v)&&v.length===3&&v.every(x=>typeof x==='number');
+        w.u8(kind);
+        if(kind===1){w.v3(v3ok(c.a)?c.a:[NaN,NaN,NaN]);w.v3(v3ok(c.b)?c.b:[NaN,NaN,NaN]);}
+        else {w.v3(v3ok(c?.center)?c.center:[NaN,NaN,NaN]);w.v3([0,0,0]);}
+        w.f64(typeof c?.radius==='number'?c.radius:NaN);
+      };
+      const wCfg=cfg=>{
+        w.u32(Number.isInteger(cfg?.version)?cfg.version>>>0:0);
+        const hgy=cfg?.groundY!==null&&cfg?.groundY!==undefined;
+        w.u8((cfg?.enabled===true?1:0)|(hgy?2:0));
+        w.f64(cfg?.defaultMass===undefined?0:(typeof cfg.defaultMass==='number'?cfg.defaultMass:NaN));
+        const g=Array.isArray(cfg?.gravity)&&cfg.gravity.length===3?cfg.gravity:[0,-9810,0];
+        w.f64(typeof g[0]==='number'?g[0]:NaN);w.f64(typeof g[1]==='number'?g[1]:NaN);w.f64(typeof g[2]==='number'?g[2]:NaN);
+        w.f64(cfg?.damping===undefined?0.04:(typeof cfg.damping==='number'?cfg.damping:NaN));
+        w.f64(cfg?.stiffness===undefined?0.9:(typeof cfg.stiffness==='number'?cfg.stiffness:NaN));
+        w.f64(cfg?.bendStiffness===undefined?0.25:(typeof cfg.bendStiffness==='number'?cfg.bendStiffness:NaN));
+        w.f64(cfg?.followStiffness===undefined?0:(typeof cfg.followStiffness==='number'?cfg.followStiffness:NaN));
+        const sub=cfg?.substeps===undefined?4:cfg.substeps;
+        w.u32(Number.isInteger(sub)&&sub>=1&&sub<=0xffffffff?sub>>>0:0);
+        w.f64(hgy?(typeof cfg.groundY==='number'?cfg.groundY:NaN):0);
+        const cols=Array.isArray(cfg?.colliders)?cfg.colliders:[];
+        w.u32(cols.length);for(const c of cols)wCol(c);
+        const ms=cfg?.masses&&typeof cfg.masses==='object'&&!Array.isArray(cfg.masses)?Object.entries(cfg.masses):[];
+        w.u32(ms.length);for(const [k,v]of ms){w.str(k);w.f64(typeof v==='number'?v:NaN);}
+      };
+      const rCfg=r=>{
+        const version=r.u32(),fl=r.u8(),defaultMass=r.f64(),gravity=r.v3();
+        const damping=r.f64(),stiffness=r.f64(),bendStiffness=r.f64(),followStiffness=r.f64();
+        const substeps=r.u32(),groundYMm=r.f64(),cc=r.u32(),colliders=[];
+        for(let i=0;i<cc;i++){
+          const k=r.u8(),a=r.v3(),b=r.v3(),radius=r.f64();
+          colliders.push(k===1?{type:'capsule',a,b,radius}:{type:'sphere',center:a,radius});
+        }
+        const mc=r.u32(),masses={};
+        for(let i=0;i<mc;i++){const k=r.str();masses[k]=r.f64();}
+        return {version,enabled:(fl&1)!==0,defaultMass,gravity,damping,stiffness,bendStiffness,followStiffness,
+          substeps,groundY:(fl&2)?groundYMm:null,colliders,masses};
+      };
+      const w=Writer(512);
+      w.tag('PHPL');w.u32(opCode);
+      if(opCode===0){
+        const hasBefore=!!opts.before;
+        w.u32((hasBefore?1:0)|(opts.hasSplineCage!==false?2:0));
+        if(hasBefore)wCfg(opts.before);
+        const p=opts.patch||{};
+        const pm=(p.remove?1:0)|(p.enabled!==undefined?2:0)|(p.enabled?4:0)|(p.defaultMass!==undefined?8:0)|
+          (p.gravity!==undefined?16:0)|(p.damping!==undefined?32:0)|(p.stiffness!==undefined?64:0)|
+          (p.bendStiffness!==undefined?128:0)|(p.followStiffness!==undefined?256:0)|(p.substeps!==undefined?512:0)|
+          (p.groundY!==undefined?1024:0)|(p.groundY===null?2048:0)|(p.colliders!==undefined?4096:0);
+        w.u32(pm>>>0);
+        if(p.defaultMass!==undefined)w.f64(typeof p.defaultMass==='number'?p.defaultMass:NaN);
+        if(p.gravity!==undefined)w.v3(Array.isArray(p.gravity)&&p.gravity.length===3&&p.gravity.every(x=>typeof x==='number')?p.gravity:[NaN,NaN,NaN]);
+        if(p.damping!==undefined)w.f64(typeof p.damping==='number'?p.damping:NaN);
+        if(p.stiffness!==undefined)w.f64(typeof p.stiffness==='number'?p.stiffness:NaN);
+        if(p.bendStiffness!==undefined)w.f64(typeof p.bendStiffness==='number'?p.bendStiffness:NaN);
+        if(p.followStiffness!==undefined)w.f64(typeof p.followStiffness==='number'?p.followStiffness:NaN);
+        if(p.substeps!==undefined)w.f64(typeof p.substeps==='number'?p.substeps:NaN);
+        if(p.groundY!==undefined&&p.groundY!==null)w.f64(typeof p.groundY==='number'?p.groundY:NaN);
+        if(p.colliders!==undefined){const cs=Array.isArray(p.colliders)?p.colliders:[];w.u32(cs.length);for(const c of cs)wCol(c);}
+        const r=Reader(callBytes(ex.frame_wasm_physics_plan_v1,w.finish()));
+        r.expectTag('PHPX');
+        const status=r.u32(),removed=r.u8()!==0,error=r.str();
+        return {status,removed,error,next:status===0&&!removed?rCfg(r):null};
+      }
+      if(opCode===1){
+        const hasBefore=!!opts.before,hasDM=opts.defaultMass!==undefined;
+        w.u32((hasBefore?1:0)|(opts.replace?2:0)|(hasDM?4:0));
+        if(hasBefore)wCfg(opts.before);
+        w.strList(opts.cageVertIds||[]);
+        if(hasDM)w.f64(typeof opts.defaultMass==='number'?opts.defaultMass:NaN);
+        const ms=opts.masses?Object.entries(opts.masses):[];
+        w.u32(ms.length);for(const [k,v]of ms){w.str(k);w.f64(typeof v==='number'?v:NaN);}
+        const r=Reader(callBytes(ex.frame_wasm_physics_plan_v1,w.finish()));
+        r.expectTag('PHPX');
+        const status=r.u32(),dynamicCount=r.u32(),pinnedCount=r.u32(),error=r.str();
+        return {status,dynamicCount,pinnedCount,error,next:status===0?rCfg(r):null};
+      }
+      if(opCode===2){
+        w.u32(opts.enabled?1:0);
+        w.u64(opts.currentSimStep??0);w.f64(+(opts.steps??1));w.f64(+(opts.dt??(1/60)));
+        const r=Reader(callBytes(ex.frame_wasm_physics_plan_v1,w.finish()));
+        r.expectTag('PHPX');
+        return {status:r.u32(),steps:r.u64(),dt:r.f64(),error:r.str()};
+      }
+      w.u32(0);wCfg(opts.config||{});
+      const r=Reader(callBytes(ex.frame_wasm_physics_plan_v1,w.finish()));
+      r.expectTag('PHPX');
+      return {status:r.u32(),error:r.str()};
+    },
+    physicsTopology(restPos,edges){
+      requireReady();stats.physicsOps++;
+      const vCount=(restPos.length/3)|0,eCount=(edges.length/2)|0;
+      const pPos=vCount?allocCopy(restPos instanceof Float64Array?restPos:Float64Array.from(restPos)):0;
+      const pEdg=eCount?allocCopy(edges instanceof Int32Array?edges:Int32Array.from(edges)):0;
+      let bytes;
+      try{bytes=takeBytes(ex.frame_wasm_physics_topology_v1(pPos,vCount>>>0,pEdg,eCount>>>0));}
+      finally{if(pPos)ex.frame_wasm_free(pPos);if(pEdg)ex.frame_wasm_free(pEdg);}
+      const r=Reader(bytes);r.expectTag('PHTO');
+      const ec=r.u32(),bc=r.u32(),ac=r.u32();
+      const restEdgeLen=new Float64Array(ec);for(let i=0;i<ec;i++)restEdgeLen[i]=r.f64();
+      const bendPairs=new Int32Array(bc*2);for(let i=0;i<bc*2;i++)bendPairs[i]=r.i32();
+      const bendRestLen=new Float64Array(bc);for(let i=0;i<bc;i++)bendRestLen[i]=r.f64();
+      const adjOffsets=new Uint32Array(vCount+1);for(let i=0;i<=vCount;i++)adjOffsets[i]=r.u32();
+      const adjData=new Uint32Array(ac);for(let i=0;i<ac;i++)adjData[i]=r.u32();
+      r.pad8();
+      const starPairsFlat=new Int32Array(vCount*2);for(let i=0;i<vCount*2;i++)starPairsFlat[i]=r.i32();
+      return {restEdgeLen,bendPairs,bendRestLen,adjOffsets,adjData,starPairsFlat};
     }
   });
   globalThis.frameWasm=api;
@@ -48089,14 +48479,44 @@ window.frameEngine=(()=>{
     // Motion paths are views of native position tracks, never document objects.
     const motionViews=new Map(),motionSelection=new Set();let motionDrag=null;
     function animationFrame(m,path,value){
-      const p=Array.from(m.slice(12,15));m=new Float64Array(m);
-      if(path==='position')m.set(value,12);
-      else if(path==='rotation'){m=FM.mul(FM.mul(FM.fromEuler(value.map(v=>v*(Math.PI/180))),FM.inv(FM.rigid(m))),m);m.set(p,12);}
-      else for(let j=0;j<3;j++){
-        const size=Math.hypot(...m.slice(j*4,j*4+3)),factor=value[j]/size;
-        for(let i=0;i<3;i++)m[j*4+i]=Number.isFinite(factor)&&factor>=2**-1022?m[j*4+i]*factor:m[j*4+i]/size*value[j];
+      const mask=path==='position'?7:path==='rotation'?56:448;
+      const psr9=path==='position'?[value[0],value[1],value[2],0,0,0,1,1,1]
+                :path==='rotation'?[0,0,0,value[0],value[1],value[2],1,1,1]
+                :[0,0,0,0,0,0,value[0],value[1],value[2]];
+      return FrameWasmCore.animApplyPsr(m,mask,psr9)||new Float64Array(16).fill(NaN);
+    }
+    function buildTimedGraph(requestedNodes,channels=frameChannels,cameraNode=null,lockOnly=false){
+      const none=0xffffffff,base=frameTargetRows()||[];
+      const rows=base.map(r=>({node:r.node,parent:r.parent,object:r.object}));
+      const slots=new Map(rows.map((r,i)=>[r.node,i]));
+      const addNode=n=>{
+        if(!n)return none;
+        let i=slots.get(n);if(i!==undefined)return i;
+        i=rows.length;slots.set(n,i);
+        rows.push({node:n,parent:none,object:n.type==='target'?none-1:none});
+        if(n.parent!=null){const p=node(n.parent);if(p&&p.type!=='cloner')rows[i].parent=addNode(p);}
+        return i;
+      };
+      const reqSlots=(requestedNodes||[]).map(addNode);
+      const cameraSlot=cameraNode?addNode(cameraNode):none;
+      const gNodes=rows.map(r=>({
+        parent:r.parent,targetSlot:r.object,flags:r.node.type==='render'?1:0,
+        localMm:lockOnly?FM.I():objectLocal(r.node.nativeHash),
+        pivotMm:lockOnly?FM.I():objectPivot(r.node.nativeHash)
+      }));
+      const gTracks=[],sentinel=[{frame:0,value:0,mode:'hard',auto:false}];
+      for(let i=0;i<rows.length;i++){
+        const trMap=channels.get(rows[i].node.id);if(!trMap)continue;
+        for(let gi=0;gi<3;gi++){
+          const tr=trMap.get(FRAME_TRANSFORM_FIELDS[gi]);if(!tr?.keys?.size)continue;
+          if(lockOnly){gTracks.push({nodeSlot:i,psrAxis:gi*3,kind:0,keys:sentinel});continue;}
+          for(let a=0;a<3;a++){
+            const ks=frameTrackToAxisKeys(tr,a);
+            if(ks.length)gTracks.push({nodeSlot:i,psrAxis:gi*3+a,kind:0,keys:ks});
+          }
+        }
       }
-      return m;
+      return {nodes:gNodes,requestedSlots:reqSlots,cameraSlot,tracks:gTracks};
     }
     function sampledLocal(hash,frame){
       const n=frameNodeByHash(hash);let m=objectLocal(hash);
@@ -48146,16 +48566,15 @@ window.frameEngine=(()=>{
       return {frame:timelineFrame,fps:FRAME_FPS,objects,channels};
     }
     function pluginSampleTransforms(hashes,timeSec){
-      const owners=animationOwners(hashes),frame=timeSec*FRAME_FPS;
-      if(!Number.isFinite(timeSec)||timeSec<0||frame>timelineTotal+1e-9)throw Object.assign(Error('Physical sample time lies outside the native timeline'),{code:'INVALID_ARGUMENT'});
-      if(frameCurves.morphPose)throw Object.assign(Error('Physical transforms require the normal animation timeline'),{code:'BUSY'});
-      const cache=new Map();
-      const objects=owners.map(n=>{
-        const world=objectWorld(n.nativeHash,cache,frame);
-        if(!world.every(Number.isFinite))throw Error('Nonfinite sampled world transform');
-        return {id:n.nativeHash,world:Array.from(world)};
+      const owners=animationOwners(hashes);
+      const graph=buildTimedGraph(owners,frameChannels,null,false);
+      const res=FrameWasmCore.animTimedGraph({
+        mode:'sampleTransforms',morphEditActive:!!frameCurves.morphPose,
+        timeSecOrFrame:timeSec,fps:FRAME_FPS,startFrame:0,endFrame:timelineTotal,
+        nodes:graph.nodes,requestedSlots:graph.requestedSlots,tracks:graph.tracks
       });
-      return {timeSec,frame,fps:FRAME_FPS,objects};
+      if(res.status!==0)throw Object.assign(Error(res.error||'Failed to sample transforms'),{code:res.status===3?'BUSY':'INVALID_ARGUMENT'});
+      return {timeSec,frame:res.evaluatedFrame,fps:FRAME_FPS,objects:owners.map((n,i)=>({id:n.nativeHash,world:Array.from(res.worlds[i])}))};
     }
     function motionTrack(n){return !frameCurves.morphPose&&frameGetTrack(n.id,'position');}
     function motionPoint(n,t,frame,parent=transformParent(n.nativeHash)){
@@ -48163,22 +48582,34 @@ window.frameEngine=(()=>{
       return parent?FM.point(animationWorld(parent,frame),point):point;
     }
     function motionHandle(t,frame,side){return [0,1,2].map(a=>frameHasAxis(t,t.keys.get(frame),a)?frameAxisHandle(t,frame,a,side)[1]:0);}
-    function motionInfo(n){
+    function motionInfo(n,sampleFrame=undefined){
       const t=motionTrack(n);if(!t?.keys.size)return {id:n.nativeHash,keys:[]};
-      return {id:n.nativeHash,keys:frameSortedFrames(t).map(frame=>({frame,position:frameSampleRaw(t,frame),world:motionPoint(n,t,frame),in:motionHandle(t,frame,'in'),out:motionHandle(t,frame,'out')}))};
+      const graph=buildTimedGraph([n],frameChannels,null,false);
+      const res=FrameWasmCore.animTimedGraph({
+        mode:'trajectory',morphEditActive:!!frameCurves.morphPose,
+        hasSampleFrame:sampleFrame!==undefined,timeSecOrFrame:sampleFrame??timelineFrame,
+        fps:FRAME_FPS,startFrame:0,endFrame:timelineTotal,sampleCount:32,
+        nodes:graph.nodes,requestedSlots:graph.requestedSlots,tracks:graph.tracks
+      });
+      if(res.status!==0)return {id:n.nativeHash,keys:[]};
+      return {
+        id:n.nativeHash,keys:res.keys,
+        ...(res.hasSample?{sample:{frame:sampleFrame,position:res.sampleLocal,world:res.sampleWorld}}:{})
+      };
     }
     function motionEdit(t,frame,side,value,independent=false){
-      frameInsertCurveKey(t,frame);
-      if(!side){for(let a=0;a<3;a++)frameSetKeyComponent(t,t.keys.get(frame),a,value[a]);return;}
-      const old=motionHandle(t,frame,side),opposite=side==='in'?'out':'in',other=motionHandle(t,frame,opposite),ratio=Math.hypot(...other)/Math.max(1e-30,Math.hypot(...old));
-      for(let a=0;a<3;a++){
-        const k = t.keys.get(frame), frames = frameSortedFrames(t, a), i = frames.indexOf(frame),
-          neighbor = frames[i + (side === 'in' ? -1 : 1)],
-          dt = frameAxisHandle(t, frame, a, side)[0] || ((neighbor ?? frame + (side === 'in' ? -3 : 3)) - frame) / 3;
-        frameSetMode(t,k,a,'soft');frameWriteAxisHandle(t,k,a,side,[dt,value[a]]);
-        if(!independent&&Math.hypot(...old)>1e-12){const back=frameAxisHandle(t,frame,a,opposite);frameWriteAxisHandle(t,k,a,opposite,[back[0],-value[a]*ratio]);}
+      if(!side){frameInsertCurveKey(t,frame);for(let a=0;a<3;a++)frameSetKeyComponent(t,t.keys.get(frame),a,value[a]);return true;}
+      const axes=[frameTrackToAxisKeys(t,0),frameTrackToAxisKeys(t,1),frameTrackToAxisKeys(t,2)];
+      const res=FrameWasmCore.animPlanKey({
+        op:'editSpatialTangent',dims:3,frame,side,independent:!!independent,values:value,
+        baseVals:frameBaseNumbers(t),axes
+      });
+      if(res.status===0){
+        for(let a=0;a<3;a++)frameApplyAxisKeys(t,a,res.axes[a]);
+        return true;
       }
-      delete t._frames;
+      if(res.status===1)return false;
+      throw Object.assign(Error(res.error||'Invalid tangent'),{code:'INVALID_ARGUMENT'});
     }
 
     function motionItems() {
@@ -48247,23 +48678,9 @@ window.frameEngine=(()=>{
       for (const { owner, frame } of items) {
         const t = frameGetTrack(owner, 'position');
         if (!t?.keys.has(frame)) continue;
-        for (let a = 0; a < 3; a++) frameFreezeAxis(t, a);
-        if (action === 'equal') {
-          const a = motionHandle(t, frame, 'out'), b = motionHandle(t, frame, 'in'), v =
-            FM.scale(FM.sub(a, b), .5);
-          motionEdit(t, frame, 'out', v, true);
-          motionEdit(t, frame, 'in', FM.scale(v, -1), true);
-        } else
-          for (let a = 0; a < 3; a++) {
-          const k = t.keys.get(frame);
-          frameSetMode(t, k, a, action);
-          if (action === 'soft') frameSetAuto(t, k, a, true);
-          else
-            for (const side of ['in', 'out']) {
-            const h = frameAxisHandle(t, frame, a, side);
-            frameWriteAxisHandle(t, k, a, side, [h[0], 0]);
-          }
-        }
+        const axes=[frameTrackToAxisKeys(t,0),frameTrackToAxisKeys(t,1),frameTrackToAxisKeys(t,2)];
+        const res=FrameWasmCore.animPlanKey({op:'commandTangents',dims:3,frame,tangentCmd:action,axes});
+        if(res.status===0)for(let a=0;a<3;a++)frameApplyAxisKeys(t,a,res.axes[a]);
         delete t._frames;
       }
       frameAnimationRevision++;
@@ -51155,9 +51572,13 @@ window.frameEngine=(()=>{
       // exact parent and locator set that produced the displayed pose.
       if(cameraDrivers?.nodes===nodes&&cameraDrivers.camera===camera)return cameraDrivers.ids.some(keyed);
       // Inspection can precede the first pose publication in a new document.
-      const rows=frameTargetRows();
-      return !!rows&&rows[rows.camera]?.node===camera&&FrameWasmCore.targetLinks(rows,true)!==0xffffffff&&
-        rows.some(row=>row.driver&&keyed(row.node.id));
+      const graph=buildTimedGraph([],channels,camera,true);
+      if(graph.cameraSlot===0xffffffff)return false;
+      const res=FrameWasmCore.animTimedGraph({
+        mode:'cameraLock',cameraSlot:graph.cameraSlot,
+        nodes:graph.nodes,requestedSlots:[],tracks:graph.tracks
+      });
+      return res.status===0&&res.cameraOwned;
     }
     function cancelCameraNavigation(){
       const mouse=drag&&!drag.navigationBlocked?drag:null,touch=touchNavigation&&!touchNavigation.navigationBlocked?touchNavigation:null,wheel=!!pendingWheel||wheelNavigation&&!wheelNavigation.cancelled;
@@ -51817,7 +52238,7 @@ window.frameEngine=(()=>{
         const first=video?start:savedFrame,last=video?end:savedFrame,totalFrames=last-first+1;
         for(let frame=video?0:first;frame<=last;frame++){
           job.check();
-          if(video){setTimelineFrame(frame);await animationSerial;await FrameMorph.flush();await FrameSpline.flush();}
+          if(video){setTimelineFrame(frame,false,false,frame===0?1:2);await animationSerial;await FrameMorph.flush();await FrameSpline.flush();}
           syncCameraView();
           await FramePlugins.flush({output:true,simulation:video&&frame>0,frame,present:frame>=first,signal:controller.signal});
           job.check();if(frame<first)continue;
@@ -79605,23 +80026,35 @@ return splinePipelinePromise;
       );
       register('curves.view', a => {
           const c = frameCurves;
-          if (a.open === false) {
+          const openNow = a.open === true ? true : (a.open === false ? false : !!c.open);
+          const openedHere = a.open === true && !c.open;
+          if (openedHere) frameShowCurves(true);
+          const chs = openNow ? frameCurvesChannels() : [];
+          const curModeIdx = m => m === '3d' ? 2 : m === '2d' ? 1 : 0;
+          const reqModeIdx = m => m === 'time' ? 0 : m === '2d' ? 1 : m === '3d' ? 2 : 3;
+          const st = new Uint32Array([c.open ? 1 : 0, curModeIdx(c.mode),
+            c.depAxes?.[0] ?? 0, c.depAxes?.[1] ?? 1, c.depAxes?.[2] ?? 2,
+            Math.min(c.depAxes?.length || 0, 3), 0, 0]);
+          let mask = 0;
+          if (a.open !== undefined) mask |= 1 | (a.open ? 2 : 0);
+          if (a.mode !== undefined) mask |= 4 | (reqModeIdx(a.mode) << 3);
+          if (a.axes !== undefined) mask |= 32;
+          if (a.fit) mask |= 64;
+          const reqAxes = a.axes ? Uint32Array.from(a.axes, x => Number.isInteger(x) && x >= 0 ? x : 0xffffffff) : null;
+          const res = FrameWasmCore.curvesView(st, chs.length, mask, reqAxes);
+          if (res.status !== 0 && res.status !== 1) {
+            if (openedHere) frameShowCurves(false);
+            fail('INVALID_ARGUMENT', res.error || 'Invalid curves view');
+          }
+          if (!st[0]) {
             frameShowCurves(false);
             return { open: false, mode: 'time' };
           }
-          if (a.open === true && !c.open) frameShowCurves(true);
-          const chs = c.open ? frameCurvesChannels() : [];
-          if (a.mode === '2d' && chs.length < 2)
-            fail('INVALID_ARGUMENT', '2D dependency view requires at least 2 open Curves channels');
-          if (a.mode === '3d' && chs.length < 3)
-            fail('INVALID_ARGUMENT', '3D surface dependency view requires at least 3 open Curves channels');
-          if (a.axes) {
-            if (a.axes.some(i => i < 0 || i >= chs.length) || new Set(a.axes).size !== a.axes.length)
-              fail('INVALID_ARGUMENT', 'Choose distinct valid channel indices for axes');
-            c.depAxes = a.axes.slice();
-          }
+          const nextMode = st[1] === 2 ? '3d' : st[1] === 1 ? '2d' : 'time';
+          if (a.axes) c.depAxes = a.axes.slice();
+          else if (st[5] > 0) c.depAxes = Array.from(st.subarray(2, 2 + st[5]));
           if (a.mode) {
-            c.mode = a.mode;
+            c.mode = nextMode;
             c.depView = null;
             c.depHover = null;
           }
@@ -80195,7 +80628,8 @@ return splinePipelinePromise;
         return describesBranch(n)?inspectSceneObjects([n],true)[0]:describe(n);
       });
       register('morph.edit', async a => {
-        const n=resolve(a.id),existing=FrameMorph.tagOf(n);if(!['mesh','spline','spline_patch'].includes(n.type))fail('UNSUPPORTED','Convert to editable geometry before Morph');
+        const n=resolve(a.id),existing=FrameMorph.tagOf(n),supported=['mesh','spline','spline_patch'].includes(n.type);
+        if(!supported)fail('UNSUPPORTED','Convert to editable geometry before Morph');
         if (a.action === 'inspect') {
           if (!existing) fail('INVALID_ARGUMENT', 'A Morph tag is required');
           return {
@@ -80203,67 +80637,52 @@ return splinePipelinePromise;
             ...a.reference ? { reference: copy(await FrameMorph.reference(n, existing)) }: {}
           };
         }
-        if(a.action==='mode'&&!a.mode)fail('INVALID_ARGUMENT','mode is required');
-        if(a.action==='add'&&(!Number.isFinite(a.min??0)||!Number.isFinite(a.max??1)||(a.max??1)<=(a.min??0)))fail('INVALID_ARGUMENT','Invalid Morph limits');
-        if(['set','key','options','capture','solve','remove'].includes(a.action)&&!existing)fail('INVALID_ARGUMENT','A Morph tag is required');
-        const active = existing?.poses.find(p => p.id === (a.pose || existing.active) || p.name === a.pose), values = {};
-        if (a.pose && !active) fail('INVALID_ARGUMENT', 'Unknown Morph pose');
-        if (a.action === 'add' && a.name && existing?.poses.some(p => p.name === a.name))
-          fail('INVALID_ARGUMENT', 'Morph name already exists');
-        if (a.action !== 'add' && (a.min !== undefined || a.max !== undefined) &&
-            (!active || !((a.max ?? active.max ?? 1) > (a.min ?? active.min ?? 0))))
-          fail('INVALID_ARGUMENT', 'Invalid Morph limits');
-        if (a.values) {
-          const byKey = new Map();
-          for (const p of existing?.poses || []) {
-            if (!byKey.has(p.name)) byKey.set(p.name,p);
-            if (!byKey.has(p.id)) byKey.set(p.id,p);
-          }
-          for (const [key, value] of Object.entries(a.values)) {
-            const p = byKey.get(key);
-            if (!p || !Number.isFinite(value)) fail('INVALID_ARGUMENT', 'Unknown Morph or invalid percentage');
-            values[p.name] = value;
-          }
-        }
-        if((a.regions!==undefined||a.deltas!==undefined||a.groups!==undefined||a.action==='key'||a.action==='options')&&!active)fail('INVALID_ARGUMENT','Add or select a Morph first');
-        if(a.regions!==undefined&&a.deltas!==undefined)fail('INVALID_ARGUMENT','Choose region keys or sparse deltas');
-        let ref,keys;
-        if(a.regions!==undefined||a.deltas!==undefined||a.groups!==undefined){
+        let ref,keys,pts;
+        if(existing&&(a.regions!==undefined||a.deltas!==undefined||a.groups!==undefined)){
           if(a.regions!==undefined)try{frameValidateMorphRegions(a.regions);}catch(e){fail('INVALID_ARGUMENT',e.message);}
+          if(a.deltas!==undefined&&(!Array.isArray(a.deltas)||a.deltas.some(r=>!Array.isArray(r)||r.length!==2||typeof r[0]!=='string'||!Array.isArray(r[1])||r[1].length!==3||r[1].some(v=>typeof v!=='number'))))
+            fail('INVALID_ARGUMENT','Invalid sparse delta');
+          if(a.groups!==undefined&&(!Array.isArray(a.groups)||a.groups.some(g=>!g||!Array.isArray(g.controls)||g.controls.some(k=>typeof k!=='string')||!Array.isArray(g.axes)||g.axes.length!==3||g.axes.some(k=>typeof k!=='string')||(g.center!==undefined&&(!Array.isArray(g.center)||g.center.length!==3||g.center.some(v=>typeof v!=='number'))))))
+            fail('INVALID_ARGUMENT','Invalid Morph transform group');
           ref = await FrameMorph.reference(n, existing);
-          keys = new Set(existing.domain === 'polygon' ?
+          keys = existing.domain === 'polygon' ?
               Object.keys(ref.vertices) : [
               ...Object.keys(ref.vertices).map(id => 'v:' + id),
               ...Object.keys(ref.segments).flatMap(id => ['ha:' + id, 'hb:' + id]),
               ...Object.entries(ref.freeHandles || {}).flatMap(
                 ([id, h]) => [...h.in ? ['fi:' + id] : [], ...h.out ? ['fo:' + id] : []]
               )
-            ]);
-          if(a.regions?.some(r=>r.controls.some(key=>!keys.has(key))))fail('INVALID_ARGUMENT','Unknown Morph region control');
-          if (a.deltas) {
-            const used = new Set();
-            for (const row of a.deltas) {
-              const key = row?.[0];
-              if (!Array.isArray(row) || row.length !== 2 || typeof key !== 'string' ||
-                  !keys.has(key) || used.has(key) || !Array.isArray(row[1]) ||
-                  row[1].length !== 3 || row[1].some(v => !Number.isFinite(v) || Math.abs(v) > 3.4028234663852886e38))
-                fail('INVALID_ARGUMENT', 'Invalid sparse delta');
-              used.add(key);
-            }
-          }
-          for (const group of a.groups || []) {
-            if (!group.controls.length || group.controls.some(key => !keys.has(key)) ||
-                group.axes.length !== 3 || group.axes.some(key =>
-                  !keys.has(key) || existing.domain === 'spline' && !key.startsWith('v:')) ||
-                group.center && (group.center.length !== 3 || group.center.some(v => !Number.isFinite(v))))
-              fail('INVALID_ARGUMENT', 'Invalid Morph transform group');
-            const p = FrameMorphMath.points(ref), axes =
-              group.axes.map(key => p[FrameMorph.mathKey(key)]);
-            if (FrameMorphMath.norm(FrameMorphMath.cross(FrameMorphMath.sub(axes[1], axes[0]),
-                  FrameMorphMath.sub(axes[2], axes[0])
-                )) < 1e-8)
-              fail('INVALID_ARGUMENT', 'Morph transform axes must not be collinear');
-          }
+            ];
+          if(a.groups!==undefined)pts=FrameMorphMath.points(ref);
+        }
+        const snap={
+          exists:!!existing,isSpline:existing?.domain==='spline',mode:existing?.params?.mode||'Modelling',
+          activeId:existing?.active||'',
+          poses:(existing?.poses||[]).map(p=>({id:p.id,name:p.name,min:p.min??0,max:p.max??1,weight:existing.params?.[p.name]??0}))
+        };
+        const mplan=FrameWasmCore.morphPlan({
+          subOp:'edit',snapshot:snap,action:a.action,supportedOwner:supported,
+          hasMode:a.mode!==undefined,reqMode:a.mode,hasName:a.name!==undefined,name:a.name,
+          hasPoseToken:a.pose!==undefined,poseToken:a.pose,hasMin:a.min!==undefined,min:a.min,hasMax:a.max!==undefined,max:a.max,
+          hasInterp:a.interpolation!==undefined,interp:a.interpolation,hasNativeCurves:a.nativeCurves!==undefined,nativeCurves:a.nativeCurves,
+          hasRegions:a.regions!==undefined,regions:a.regions,hasDeltas:a.deltas!==undefined,deltas:a.deltas,
+          hasGroups:a.groups!==undefined,groups:a.groups,values:a.values,validKeys:keys,points:pts
+        });
+        if(mplan.status!==0&&mplan.status!==1)fail(mplan.status===3?'UNSUPPORTED':'INVALID_ARGUMENT',mplan.error||'Invalid Morph edit');
+        if(mplan.status===1&&existing){
+          return {object:describe(n),tag:copy(existing)};
+        }
+        const active=mplan.resolvedPoseIdx!==0xffffffff?existing?.poses?.[mplan.resolvedPoseIdx]:undefined;
+        const values={};
+        for(const [pi,pct]of mplan.resolvedWeights)values[existing.poses[pi].name]=pct;
+        if(['set','key','options'].includes(a.action)&&existing&&existing.params.mode==='Solve'&&!frameCurves.morphPose&&
+           a.deltas===undefined&&a.regions===undefined&&a.groups===undefined&&a.action==='set'&&
+           (!a.pose||existing.active===active?.id)&&
+           (a.min===undefined||a.min===(active?.min??0))&&(a.max===undefined||a.max===(active?.max??1))&&
+           (a.interpolation===undefined||a.interpolation===active?.interpolation)&&
+           (a.nativeCurves===undefined||a.nativeCurves===!!active?.nativeCurves)&&
+           Object.entries(values).every(([k,v])=>existing.params[k]===v)){
+          return {object:describe(n),tag:copy(existing)};
         }
         const before=snapshot(),t=await FrameMorph.ensure(n);let result;
         if(a.action==='add')await FrameMorph.add(n,a.name,false,a);
@@ -80399,15 +80818,16 @@ return splinePipelinePromise;
           for(const path of tracks.keys())
             if(path.startsWith(prefix)||path.startsWith('pose:')&&ids.has(path.split(':')[1]))tracks.delete(path);
         }
-        const clipPrefix=(anim?.name||'Anim').replace(/:/g,'_'),keep=a.clearExisting?null:previous;
+        const clipPrefix=anim?.name||'Anim',keep=a.clearExisting?null:previous;
         const tag={kind:'morph',uid,domain:isSpline?'spline':'polygon',poses:keep?.poses?.slice()||[],
           params:{...keep?.params,mode:'Solve'}};
-        const names=new Set(tag.poses.map(p=>p.name));
+        const skPlan=FrameWasmCore.morphSkeletonPlan({
+          poseCount:poses.length,frames,clipPrefix,existingNames:tag.poses.map(p=>p.name),
+          clearExisting:false,keyframes:mode==='keyframes',currentTimelineTotal:timelineTotal
+        });
+        if(skPlan.status!==0)fail('INVALID_ARGUMENT',skPlan.error||'Invalid skeleton pose plan');
         const summary=poses.map((deltas,i)=>{
-          const base=clipPrefix+'_'+i,id=FrameHash.newId();
-          let name=base;
-          for(let j=1;names.has(name);j++)name=base+'_'+j;
-          names.add(name);
+          const name=skPlan.poseNames[i],id=FrameHash.newId();
           if(i===0)tag.active=id;
           tag.poses.push({id,name,min:0,max:1,interpolation:'Linear',nativeCurves:false,deltas});
           const t=poseTracks[i];
@@ -80415,7 +80835,7 @@ return splinePipelinePromise;
           tag.params[name]=t?frameSampleRaw(t,timelineFrame):0;
           return {id,name,deltas:deltas.length};
         });
-        const end=Math.max(timelineTotal,frames.at(-1)||0);
+        const end=skPlan.nextTimelineTotal;
         if(spec){
           spec.authoring={version:1,tags:[tag],animation:[...tracks].map(([p,t])=>[p,framePackTrack(t,false)])};
           await mergeFile(file,{baseURL},{data:decoded,hash:spec.hash,end});
@@ -80449,46 +80869,44 @@ return splinePipelinePromise;
         if(!['spline','spline_patch'].includes(n.type)||!src?.splineData)fail('UNSUPPORTED','Physics requires an editable spline or spline_patch');
         return {n,src};
       }
-      const clonePhysics=n=>({...FrameSplinePhysics.defaults(),...(n.physics?structuredClone(n.physics):{})});
-      async function savePhysics(n,next){
-        try{frameValidatePhysics(next);}catch(e){fail('INVALID_ARGUMENT',e.message);}
-        commit(()=>{n.physics=next;});
-        await settle();
-        return FrameSplinePhysics.inspect(n);
-      }
       register('physics.inspect', a=>{
         const {n}=resolvePhysicsTarget(a.id);return FrameSplinePhysics.inspect(n);
       });
       register('physics.configure', async a => {
         const {n}=resolvePhysicsTarget(a.id);
-        if(a.remove){
-          if(n.physics){commit(()=>{FrameSplinePhysics.resetNode(n);FrameSplinePhysics.forget(n);delete n.physics;});await settle();}
+        if(a.colliders!==undefined&&!Array.isArray(a.colliders))fail('INVALID_ARGUMENT','Invalid physics colliders');
+        const plan=FrameWasmCore.physicsPlan('configure',{before:n.physics||null,hasSplineCage:true,patch:a});
+        if(plan.status===1)return FrameSplinePhysics.inspect(n);
+        if(plan.status!==0)fail(plan.status===3?'UNSUPPORTED':'INVALID_ARGUMENT',plan.error||'Invalid physics configuration');
+        if(plan.removed){
+          commit(()=>{FrameSplinePhysics.resetNode(n);FrameSplinePhysics.forget(n);delete n.physics;});
+          await settle();
           return FrameSplinePhysics.inspect(n);
         }
-        const next=clonePhysics(n);
-        for(const k of ['enabled','defaultMass','damping','stiffness','bendStiffness','followStiffness','substeps','groundY'])
-          if(a[k]!==undefined)next[k]=a[k];
-        if(a.gravity!==undefined)next.gravity=a.gravity.slice();
-        if(a.colliders!==undefined)next.colliders=structuredClone(a.colliders);
-        return savePhysics(n,next);
+        commit(()=>{n.physics=plan.next;});
+        await settle();
+        return FrameSplinePhysics.inspect(n);
       });
       register('physics.setMasses', async a => {
-        const {n,src}=resolvePhysicsTarget(a.id),verts=src.splineData.vertices,incoming=a.masses||{};
-        for(const [vid,m]of Object.entries(incoming)){
-          if(!Object.hasOwn(verts,vid))fail('INVALID_ARGUMENT','Unknown spline vertex: '+vid);
-          if(typeof m!=='number'||!Number.isFinite(m)||m<0)fail('INVALID_ARGUMENT','Invalid mass for vertex '+vid);
-        }
-        const next=clonePhysics(n);
-        if(a.replace)next.masses={};
-        Object.assign(next.masses,incoming);
-        if(a.defaultMass!==undefined)next.defaultMass=a.defaultMass;
-        return savePhysics(n,next);
+        const {n,src}=resolvePhysicsTarget(a.id),verts=Object.keys(src.splineData.vertices);
+        const plan=FrameWasmCore.physicsPlan('setMasses',{
+          before:n.physics||null,cageVertIds:verts,replace:!!a.replace,
+          defaultMass:a.defaultMass,masses:a.masses||{}
+        });
+        if(plan.status===1)return FrameSplinePhysics.inspect(n);
+        if(plan.status!==0)fail(plan.status===3?'UNSUPPORTED':'INVALID_ARGUMENT',plan.error||'Invalid physics masses');
+        commit(()=>{n.physics=plan.next;});
+        await settle();
+        return FrameSplinePhysics.inspect(n);
       });
       register('physics.step', async a => {
         const steps=a.steps??1,dt=a.dt??(1/60);
         const targets=a.id?[resolvePhysicsTarget(a.id).n]:nodes.filter(n=>n.physics?.enabled);
         if(!targets.length)fail('INVALID_ARGUMENT','No enabled physics spline targets found');
-        if(!Number.isSafeInteger(steps)||steps<1)fail('INVALID_ARGUMENT','Expected exact positive physics steps');
+        for(const tn of targets){
+          const sp=FrameWasmCore.physicsPlan('step',{enabled:!!tn.physics?.enabled,currentSimStep:FrameSplinePhysics.inspect(tn).step,steps,dt});
+          if(sp.status!==0)fail('INVALID_ARGUMENT',sp.error||'Expected exact positive physics steps');
+        }
         const pending=[],batch={steps,valid:[],release:[],resumeAt:performance.now()+8};
         let cancelled=false;
         const check=()=>{
@@ -80543,66 +80961,59 @@ return splinePipelinePromise;
           if (frameIsPLAPath(a.path) && !n.splineData && !FrameSpline.sourceNode(n))
             await animationSelection(n, [+a.path.slice(4)]);
           const value = frameReadAttribute(n.id, a.path);
-          if (frameCurves.morphPose && a.path.startsWith('pose:') && (a.frame < 0 || a.frame > 100))
-            fail('INVALID_ARGUMENT', 'Morph pose keys use frames 0..100');
           if (value === undefined || Array.isArray(value) !== Array.isArray(a.value) ||
               Array.isArray(value) && value.length !== a.value.length)
             fail('INVALID_ARGUMENT', 'Unknown attribute or wrong key dimensions');
-          if (frameAttributeKind(n.id, a.path) === 'discrete') {
-            const spec = frameParameter(frameTarget(n.id), a.path).spec, limit =
-              Array.isArray(spec) ? spec.length - 1 : 1;
-            if (!Number.isInteger(a.value) || a.value < 0 || a.value > limit)
-              fail('INVALID_ARGUMENT', 'Invalid discrete attribute key');
+          const isPsr=FRAME_TRANSFORM_FIELDS.includes(a.path),tk=frameAttributeKind(n.id,a.path);
+          let hasRange=false,minVal=-1e308,maxVal=1e308;
+          if(tk==='discrete'){
+            const spec=frameParameter(frameTarget(n.id),a.path).spec;
+            hasRange=true;minVal=0;maxVal=Array.isArray(spec)?spec.length-1:1;
           }
-          if (!Number.isSafeInteger(a.frame))
-            fail('INVALID_ARGUMENT', 'Frame must be an exact integer');
-          if (n.type==='infinite' && a.path.startsWith('param:'))
+          if(a.path.startsWith('material:')){
+            const key=a.path.slice(9),{min,max}=materialNumericOptions(key);
+            if(['emm','bump','heightBump','sssRadius'].includes(key)){hasRange=true;minVal=min;maxVal=max;}
+          }
+          if(n.type==='infinite'&&a.path.startsWith('param:'))
             FrameParameters.validate(n.type,{[a.path.slice(6)]:a.value},n);
-          if (a.path.startsWith('tag:')) {
-            const t=FrameMorph.tagOf(n), field=frameParameter(n,a.path);
-            if (t && t.params===field?.container && t.poses.some(p=>p.name===field.key)) {
+          if(a.path.startsWith('tag:')){
+            const t=FrameMorph.tagOf(n),field=frameParameter(n,a.path);
+            if(t&&t.params===field?.container&&t.poses.some(p=>p.name===field.key)){
               const ref=await FrameMorph.reference(n,t);
-              try {
-                const staged={...t,params:{...t.params,[field.key]:a.value}};
-                FrameMorphMath.evaluate(FrameMorph.model(n,staged,ref));
-              } catch (err) { fail('INVALID_ARGUMENT',err.message); }
+              try{const staged={...t,params:{...t.params,[field.key]:a.value}};FrameMorphMath.evaluate(FrameMorph.model(n,staged,ref));}
+              catch(err){fail('INVALID_ARGUMENT',err.message);}
             }
           }
-          if (a.path.startsWith('material:')) {
-            const key=a.path.slice(9),{min,max}=materialNumericOptions(key);
-            if (['emm','bump','heightBump','sssRadius'].includes(key) && !(a.value>=min && a.value<=max))
-              fail('INVALID_ARGUMENT', 'Invalid material key');
+          const existingTrack=frameGetTrack(n.id,a.path),dims=Array.isArray(a.value)?a.value.length:1;
+          const values=Array.isArray(a.value)?a.value:[a.value];
+          const curAxes=[[],[],[]];
+          if(existingTrack)for(let i=0;i<dims;i++)curAxes[i]=frameTrackToAxisKeys(existingTrack,i);
+          const parentHash=isPsr?transformParent(n.nativeHash):null;
+          const kplan=FrameWasmCore.animPlanKey({
+            op:'put',dims,trackKind:tk,
+            hasExplicitInterp:a.interpolation!==undefined,interp:a.interpolation||(isPsr?'soft':'hard'),
+            isPsr,psrGroup:a.path,isMorphPoseTrack:a.path.startsWith('pose:'),
+            morphEditActive:!!frameCurves.morphPose,hasRangeBounds:hasRange,minVal,maxVal,
+            axisMask:(1<<dims)-1,frame:a.frame,endFrame:timelineTotal,values,
+            checkPsrWorld:isPsr,localMm:isPsr?sampledLocal(n.nativeHash,a.frame):undefined,
+            parentWorldMm:isPsr&&parentHash?animationWorld(parentHash,a.frame):undefined,
+            axes:curAxes
+          });
+          if(kplan.status===1){
+            return {id:n.id.startsWith('mat:')?n.id.slice(4):n.nativeHash,path:a.path,track:framePackTrack(existingTrack)};
           }
-          if (FRAME_TRANSFORM_FIELDS.includes(a.path)) {
-            if (a.path==='scale' && a.value.some(v=>v<1e-9))
-              fail('INVALID_ARGUMENT', 'Animated scale must be at least 1e-9');
-            const local=animationFrame(sampledLocal(n.nativeHash,a.frame),a.path,a.value),parent=transformParent(n.nativeHash);
-            if (!(parent?FM.mul(animationWorld(parent,a.frame),local):local).every(Number.isFinite))
-              fail('INVALID_ARGUMENT', 'Animated transform overflows finite range');
-          }
+          if(kplan.status!==0)fail('INVALID_ARGUMENT',kplan.error||'Invalid animation key');
           const before = snapshot();
           let tracks = frameChannels.get(n.id);
           if (!tracks) frameChannels.set(n.id, tracks = new Map());
           let t = tracks.get(a.path);
           if (!t) {
-            t = {
-              kind: frameAttributeKind(n.id, a.path),
-              dimensions: Array.isArray(a.value) ? a.value.length : 1, base: structuredClone(value),
-              keys: new Map()
-            };
+            t = {kind:tk,dimensions:dims,base:structuredClone(value),keys:new Map()};
             tracks.set(a.path, t);
           }
-          const values = Array.isArray(a.value) ? a.value : [a.value];
-          for (let i = 0; i < values.length; i++)
-            framePutAxisRecord(t, a.frame, i,
-            {
-              value: values[i],
-              mode: a.interpolation || (FRAME_TRANSFORM_FIELDS.includes(a.path) ? 'soft' : 'hard'),
-              auto: (a.interpolation || 'soft') === 'soft'
-            }
-          );
+          for(let i=0;i<dims;i++)if(kplan.changedMask&(1<<i))frameApplyAxisKeys(t,i,kplan.axes[i]);
           frameAnimationRevision++;
-          timelineTotal = Math.max(timelineTotal, a.frame);
+          timelineTotal = kplan.nextEndFrame;
           frameEvaluateAnimation(timelineFrame);
           if (n.id.startsWith('mat:')) frameChangedMaterials.add(n.nativeHash);
           const canonical = checkpoint(before)?.get(n.id) || n.id;
@@ -80615,38 +81026,29 @@ return splinePipelinePromise;
         }
       );
       register('animation.seek', async a => {
-        if(!Number.isSafeInteger(a.frame))fail('INVALID_ARGUMENT','Frame must be an exact integer');
-        if(a.fromFrame!==undefined&&(playing||timelineFrame!==a.fromFrame))fail('STALE_FRAME','The native playhead moved before this seek');
-        if(frameCurves.morphPose&&a.frame>100)fail('INVALID_ARGUMENT','Morph pose frames use 0..100');
-        timelineTotal=Math.max(timelineTotal,a.frame);setTimelineFrame(a.frame);await settle();
+        const st12=new Float64Array([FRAME_FPS,0,timelineTotal,timelineFrame,0,
+          (playing?1:0)|(timelineLoop?2:0)|(frameCurves.morphPose?4:0),0,0,0,0,0,0]);
+        const r=FrameWasmCore.animTimeline(0,st12,a.frame,a.fromFrame??0,a.fromFrame!==undefined?1:0);
+        if(r.status!==0)fail(r.status===4?'STALE_FRAME':'INVALID_ARGUMENT',r.error||'Invalid seek');
+        timelineTotal=st12[2];
+        setTimelineFrame(st12[3],false,false,r.physicsAction);
+        await settle();
         return {frame:timelineFrame,...a.includeObjects===false?{}:{objects:describeMany(nodes)}};
       });
-      register('animation.trajectory', a => {
-          const n = resolve(a.id), t = motionTrack(n);
-          return {
-            ...motionInfo(n),
-            ...(a.frame !== undefined && t?.keys.size ?
-                {
-                sample: {
-                  frame: a.frame, position: frameSampleRaw(t, a.frame),
-                  world: motionPoint(n, t, a.frame)
-                }
-              }: {})
-          };
-        }
-      );
+      register('animation.trajectory', a => motionInfo(resolve(a.id), a.frame));
       register('animation.tangent', async a => {
           const n = resolve(a.id), t = motionTrack(n);
           if (!t?.keys.has(a.frame))
             fail('INVALID_ARGUMENT', 'Address an existing position key');
           const before = snapshot();
-          for (let axis = 0; axis < 3; axis++) frameFreezeAxis(t, axis);
-          motionEdit(t, a.frame, a.side, a.vector, a.independent);
-          frameAnimationRevision++;
-          frameEvaluateAnimation(timelineFrame);
-          checkpoint(before);
-          frameRefreshAnimationUI();
-          await settle();
+          const changed = motionEdit(t, a.frame, a.side, a.vector, a.independent);
+          if (changed) {
+            frameAnimationRevision++;
+            frameEvaluateAnimation(timelineFrame);
+            checkpoint(before);
+            frameRefreshAnimationUI();
+            await settle();
+          }
           return motionInfo(n);
         }
       );

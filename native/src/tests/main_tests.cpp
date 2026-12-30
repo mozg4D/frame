@@ -19,6 +19,9 @@
 #include "editor/replica_graph.hpp"
 #include "editor/spline_ops_edit.hpp"
 #include "editor/mesh_ops_edit.hpp"
+#include "editor/animation_edit.hpp"
+#include "editor/morph_edit.hpp"
+#include "editor/physics_edit.hpp"
 #include "editor/solo_edit.hpp"
 #include "editor/delete_edit.hpp"
 #include "editor/creation_edit.hpp"
@@ -22819,6 +22822,326 @@ static void testU4oModelingAndAudit() {
     }
 }
 
+static void testU6aAnimationMorphPhysics(JobSystem& jobs) {
+    using namespace frame::editor;
+
+    // 1. TimelineClock: planSeek, advancePlaybackStep, Morph Edit 0..100 isolation & PhysicsClockAction
+    {
+        anim_edit::TimelineClock clk{};
+        clk.fps = 60.0;
+        clk.startFrame = 0.0;
+        clk.endFrame = 120.0;
+        clk.currentFrame = 10.0;
+        clk.flags = anim_edit::kClockLoop;
+
+        anim_edit::PhysicsClockAction phys = anim_edit::PhysicsClockAction::StepOne;
+        std::string err;
+        CHECK(anim_edit::planSeek(clk, 45.0, std::nullopt, phys, &err) == anim_edit::Status::Ok &&
+              clk.currentFrame == 45.0 && phys == anim_edit::PhysicsClockAction::None,
+              "U6a planSeek to frame>0 never steps physics");
+        CHECK(anim_edit::planSeek(clk, 0.0, std::nullopt, phys, &err) == anim_edit::Status::Ok &&
+              clk.currentFrame == 0.0 && phys == anim_edit::PhysicsClockAction::ResetAtZero,
+              "U6a planSeek to frame 0 requests ResetAtZero");
+        CHECK(anim_edit::planSeek(clk, 10.0, 5.0, phys, &err) == anim_edit::Status::StaleFrame,
+              "U6a planSeek enforces fromFrame staleness guard");
+        CHECK(anim_edit::planSeek(clk, anim_edit::kMaxExactFrame + 1.0, std::nullopt, phys, &err) ==
+                  anim_edit::Status::InvalidArgument,
+              "U6a planSeek rejects > 2^53-1");
+
+        // Playback steps physics only on frame increment; wrap to 0 resets physics
+        clk.flags = anim_edit::kClockPlaying | anim_edit::kClockLoop;
+        clk.currentFrame = 119.0;
+        clk.accumSec = 0.0;
+        CHECK(anim_edit::advancePlaybackStep(clk, 1.0 / 60.0, phys) &&
+              clk.currentFrame == 120.0 && phys == anim_edit::PhysicsClockAction::StepOne,
+              "U6a advancePlaybackStep steps physics on frame advance");
+        CHECK(anim_edit::advancePlaybackStep(clk, 1.0 / 60.0, phys) &&
+              clk.currentFrame == 0.0 && (clk.flags & anim_edit::kClockWrappedLoop) != 0u &&
+              phys == anim_edit::PhysicsClockAction::ResetAtZero,
+              "U6a advancePlaybackStep resets physics on loop wrap to 0");
+
+        // Morph Edit isolation caps range to 0..100 and restores saved timeline on exit
+        clk.currentFrame = 77.0;
+        clk.endFrame = 240.0;
+        CHECK(anim_edit::enterMorphEditClock(clk, &err) == anim_edit::Status::Ok &&
+              (clk.flags & anim_edit::kClockMorphEdit) != 0u && clk.endFrame == 100.0 &&
+              clk.savedFrame == 77.0 && clk.savedEnd == 240.0,
+              "U6a enterMorphEditClock saves timeline and switches to 0..100");
+        CHECK(anim_edit::planSeek(clk, 101.0, std::nullopt, phys, &err) == anim_edit::Status::InvalidArgument &&
+              anim_edit::planSeek(clk, 50.0, std::nullopt, phys, &err) == anim_edit::Status::Ok &&
+              phys == anim_edit::PhysicsClockAction::None,
+              "U6a Morph Edit rejects frame>100 and suppresses physics actions");
+        CHECK(anim_edit::exitMorphEditClock(clk, &err) == anim_edit::Status::Ok &&
+              (clk.flags & anim_edit::kClockMorphEdit) == 0u &&
+              clk.currentFrame == 77.0 && clk.endFrame == 240.0,
+              "U6a exitMorphEditClock restores exact saved frame and duration");
+    }
+
+    // 2. Shear-preserving applyPsrToLocalMm + de Casteljau insert + spatial tangent + FAB\x01 codec
+    {
+        Mat4d sheared = Mat4d::identity();
+        sheared.m[0] = 2.0; sheared.m[4] = 0.5; sheared.m[5] = 3.0; sheared.m[10] = 4.0;
+        sheared.m[12] = 10.0; sheared.m[13] = 20.0; sheared.m[14] = 30.0;
+        Mat4d outM{};
+        std::string err;
+        // Position-only edit preserves exact shear & scale
+        CHECK(anim_edit::applyPsrToLocalMm(sheared, 7u, {100.0, -50.0, 25.0}, {}, {1, 1, 1}, outM, &err) ==
+                  anim_edit::Status::Ok &&
+              std::abs(outM.m[0] - 2.0) < 1e-12 && std::abs(outM.m[4] - 0.5) < 1e-12 &&
+              std::abs(outM.m[12] - 100.0) < 1e-12 && std::abs(outM.m[13] + 50.0) < 1e-12,
+              "U6a applyPsrToLocalMm position-only preserves exact shear");
+        // Scale floor rejects zero/negative scale
+        CHECK(anim_edit::applyPsrToLocalMm(sheared, 448u, {}, {}, {0.0, 1.0, 1.0}, outM, &err) ==
+                  anim_edit::Status::InvalidArgument,
+              "U6a applyPsrToLocalMm rejects zero scale");
+
+        // De Casteljau key insertion preserves sampled cubic within 1e-12
+        std::vector<anim::AxisKey> ak(2);
+        ak[0].frame = 0.0;  ak[0].value = 0.0;   ak[0].mode = static_cast<u8>(anim::KeyMode::Soft); ak[0].autoTangent = 1u;
+        ak[1].frame = 30.0; ak[1].value = 100.0; ak[1].mode = static_cast<u8>(anim::KeyMode::Soft); ak[1].autoTangent = 1u;
+        ak.push_back(anim::AxisKey{});
+        ak[2].frame = 60.0; ak[2].value = 25.0;  ak[2].mode = static_cast<u8>(anim::KeyMode::Soft); ak[2].autoTangent = 1u;
+        f64 beforeS[61]{};
+        for (int f = 0; f <= 60; ++f)
+            beforeS[f] = anim::evalTrackAxis(ak.data(), static_cast<u32>(ak.size()),
+                                             anim::TrackKind::Number, -1e308, 1e308, 0.0, static_cast<f64>(f));
+        CHECK(anim_edit::insertKeyDeCasteljau(ak, 15.0) && ak.size() == 4u &&
+              !anim_edit::insertKeyDeCasteljau(ak, 15.0),
+              "U6a insertKeyDeCasteljau inserts once and skips existing frame");
+        f64 maxDiff = 0.0;
+        for (int f = 0; f <= 60; ++f) {
+            const f64 v = anim::evalTrackAxis(ak.data(), static_cast<u32>(ak.size()),
+                                              anim::TrackKind::Number, -1e308, 1e308, 0.0, static_cast<f64>(f));
+            maxDiff = std::max(maxDiff, std::abs(v - beforeS[f]));
+        }
+        CHECK(maxDiff < 1e-11, "U6a insertKeyDeCasteljau preserves cubic shape within 1e-11");
+
+        // Spatial tangent edit preserves opposite ratio when linked and skips no-op
+        std::vector<anim::AxisKey> spAxes[3];
+        for (int a = 0; a < 3; ++a) {
+            anim::AxisKey k0{}, k1{}, k2{};
+            k0.frame = 0.0;  k0.value = 0.0;              k0.mode = static_cast<u8>(anim::KeyMode::Soft);
+            k1.frame = 10.0; k1.value = a == 0 ? 50.0 : 0.0; k1.mode = static_cast<u8>(anim::KeyMode::Soft);
+            k1.hasTin = 1u; k1.tin = 3.0; k1.hasHin = 1u; k1.hin = a == 0 ? -10.0 : 0.0;
+            k1.hasTout = 1u; k1.tout = 3.0; k1.hasHout = 1u; k1.hout = a == 0 ? 20.0 : 0.0;
+            k2.frame = 20.0; k2.value = a == 0 ? 100.0 : 0.0; k2.mode = static_cast<u8>(anim::KeyMode::Soft);
+            spAxes[a] = {k0, k1, k2};
+        }
+        bool changed = false;
+        CHECK(anim_edit::editSpatialTangent(spAxes, 10.0, true, {40.0, 0.0, 0.0}, false, changed, &err) ==
+                  anim_edit::Status::Ok && changed &&
+              std::abs(spAxes[0][1].hout - 40.0) < 1e-12 && std::abs(spAxes[0][1].hin + 20.0) < 1e-12,
+              "U6a editSpatialTangent updates out handle and preserves opposite linked ratio");
+        CHECK(anim_edit::editSpatialTangent(spAxes, 10.0, true, {40.0, 0.0, 0.0}, false, changed, &err) ==
+                  anim_edit::Status::NoOp && !changed,
+              "U6a editSpatialTangent returns NoOp on identical vector");
+
+        // FAB\x01 binary codec round-trip + malformed guard
+        anim_edit::AnimationBatch batch{};
+        batch.beforeEndFrame = 120.0;
+        batch.afterEndFrame = 180.0;
+        anim_edit::AnimationTrackDelta td{};
+        td.owner = Guid128{0x0123456789abcdefULL, 0xfedcba9876543210ULL};
+        td.domain = 0u;
+        td.dims = 3u;
+        td.path = "position";
+        td.beforeKeys[0] = ak;
+        td.afterKeys[0] = spAxes[0];
+        batch.tracks.push_back(std::move(td));
+        std::vector<u8> wire;
+        anim_edit::AnimationBatch decoded{};
+        CHECK(anim_edit::encodeAnimationBatch(batch, wire) && wire.size() >= 24u &&
+              anim_edit::decodeAnimationBatch(wire, decoded) &&
+              decoded.beforeEndFrame == 120.0 && decoded.afterEndFrame == 180.0 &&
+              decoded.tracks.size() == 1u && decoded.tracks[0].path == "position" &&
+              decoded.tracks[0].beforeKeys[0].size() == 4u && decoded.tracks[0].afterKeys[0].size() == 3u,
+              "U6a FAB\\x01 AnimationBatch round-trips exact Float64 tracks");
+        wire[0] ^= 0xffu;
+        CHECK(!anim_edit::decodeAnimationBatch(wire, decoded),
+              "U6a FAB\\x01 rejects corrupted magic");
+    }
+
+    // 3. Curves view planning & normalizeDepAxes + TimedGraph (SampleTransforms, Trajectory, CameraLock)
+    {
+        u32 outAxes[3]{};
+        const u32 pref[2]{1u, 1u};
+        CHECK(anim_edit::normalizeDepAxes(3u, 1u, pref, outAxes) == 2u &&
+              outAxes[0] == 1u && outAxes[1] == 0u,
+              "U6a normalizeDepAxes deduplicates preferred axes deterministically");
+        anim_edit::CurvesViewState cv{};
+        const u32 dupAxes[2]{0u, 0u};
+        anim_edit::CurvesViewRequest cvBad{};
+        cvBad.hasMode = true; cvBad.mode = 1u; cvBad.hasAxes = true; cvBad.axes = dupAxes;
+        std::string err;
+        CHECK(anim_edit::planCurvesView(cv, 3u, cvBad, &err) == anim_edit::Status::InvalidArgument,
+              "U6a planCurvesView rejects duplicate explicit axes");
+        const u32 okAxes[2]{0u, 2u};
+        anim_edit::CurvesViewRequest cvOk{};
+        cvOk.hasOpen = true; cvOk.open = true; cvOk.hasMode = true; cvOk.mode = 1u;
+        cvOk.hasAxes = true; cvOk.axes = okAxes; cvOk.fit = true;
+        CHECK(anim_edit::planCurvesView(cv, 3u, cvOk, &err) == anim_edit::Status::Ok &&
+              cv.open && cv.mode == 1u && cv.depAxisCount == 2u && cv.axes[0] == 0u && cv.axes[1] == 2u && cv.fit,
+              "U6a planCurvesView accepts distinct 2D axes");
+
+        // TimedGraph: Camera (0) constrained by Target (1, parented to animated Aim (2))
+        anim_edit::TimedGraphNode gNodes[3]{};
+        gNodes[0].flags = anim_edit::kGraphNodeCamera;
+        gNodes[0].localMm = Mat4d::translation({0.0, 0.0, 100.0});
+        gNodes[1].parent = 2u;
+        gNodes[1].targetSlot = 0u; // Target aims constrained owner 0 (Camera) toward Target's world pos (Aim 2)
+        gNodes[1].flags = anim_edit::kGraphNodeTarget;
+        gNodes[2].localMm = Mat4d::translation({0.0, 0.0, 0.0});
+        anim::AxisKey aimK[2]{};
+        aimK[0].frame = 0.0;  aimK[0].value = 0.0;   aimK[0].mode = static_cast<u8>(anim::KeyMode::Hard);
+        aimK[1].frame = 60.0; aimK[1].value = 200.0; aimK[1].mode = static_cast<u8>(anim::KeyMode::Hard);
+        anim_edit::TimedGraphAxisTrack gTr{};
+        gTr.nodeSlot = 2u;
+        gTr.psrAxis = 0u; // PosX
+        gTr.keys = aimK;
+        const u32 req0[1]{0u};
+        anim_edit::TimedGraphRequest lockReq{};
+        lockReq.mode = anim_edit::TimedGraphMode::CameraLock;
+        lockReq.cameraSlot = 0u;
+        lockReq.nodes = gNodes;
+        lockReq.tracks = std::span(&gTr, 1u);
+        anim_edit::TimedGraphResult lockRes{};
+        CHECK(anim_edit::evaluateTimedGraph(lockReq, lockRes, &err) == anim_edit::Status::Ok &&
+              lockRes.cameraOwned,
+              "U6a evaluateTimedGraph CameraLock detects keyed Target driver");
+
+        anim_edit::TimedGraphRequest sampReq{};
+        sampReq.mode = anim_edit::TimedGraphMode::SampleTransforms;
+        sampReq.morphEditActive = true;
+        sampReq.nodes = gNodes;
+        sampReq.requestedSlots = req0;
+        CHECK(anim_edit::evaluateTimedGraph(sampReq, lockRes, &err) == anim_edit::Status::Busy,
+              "U6a evaluateTimedGraph rejects SampleTransforms with BUSY during Morph Edit");
+        sampReq.morphEditActive = false;
+        sampReq.timeSecOrFrame = 0.5; // frame 30 -> Aim X = 100
+        sampReq.fps = 60.0;
+        sampReq.tracks = std::span(&gTr, 1u);
+        CHECK(anim_edit::evaluateTimedGraph(sampReq, lockRes, &err) == anim_edit::Status::Ok &&
+              lockRes.worldsMm.size() == 1u && std::abs(lockRes.evaluatedFrame - 30.0) < 1e-12 &&
+              lockRes.worldsMm[0].m[0] > 0.5 && lockRes.worldsMm[0].m[2] < -0.5,
+              "U6a evaluateTimedGraph SampleTransforms orients Camera toward animated Target");
+    }
+
+    // 4. Morph edit planning, canonical mm group validation, syncMorphPoseTracks & skeleton import tracks
+    {
+        std::string err;
+        CHECK(morph_edit::validateMorphLimits(0.0, 1.0, &err) == morph_edit::Status::Ok &&
+              morph_edit::validateMorphLimits(1.0, 1.0, &err) == morph_edit::Status::InvalidArgument &&
+              morph_edit::validateMorphLimits(-1.0, std::numeric_limits<f64>::quiet_NaN(), &err) ==
+                  morph_edit::Status::InvalidArgument,
+              "U6a validateMorphLimits enforces min < max and finite bounds");
+
+        // planSkeletonImportTracks: tent keys + timeline expansion
+        const f64 skFrames[3]{0.0, 20.0, 40.0};
+        const std::string_view existing[1]{"Clip_0"};
+        morph_edit::SkeletonTrackPlan skPlan{};
+        CHECK(morph_edit::planSkeletonImportTracks(3u, skFrames, "Clip", existing, false, true, 30.0, skPlan, &err) ==
+                  morph_edit::Status::Ok &&
+              skPlan.poseNames.size() == 3u && skPlan.poseNames[0] == "Clip_0_1" &&
+              skPlan.nextTimelineTotal == 40.0 && !skPlan.tentKeys.empty(),
+              "U6a planSkeletonImportTracks deduplicates names, emits tent keys and expands timeline");
+
+        // syncMorphPoseTracks: edited 0..100 vertex + spline handle curves fold back cleanly into MorphKeys
+        morph_math::ReferenceData ref{};
+        ref.vertices = {{"v0", {0.0, 0.0, 0.0}}, {"v1", {10.0, 0.0, 0.0}}, {"v2", {0.0, 10.0, 0.0}}, {"v3", {0.0, 0.0, 10.0}}};
+        ref.segments.push_back({"s0", "v0", "v1", {1.0, 0.0, 0.0}, {-1.0, 0.0, 0.0}});
+        morph_math::MorphModel model{};
+        model.reference = ref;
+        morph_math::MorphChannel ch{};
+        ch.id = "p0"; ch.name = "Pose 1"; ch.minVal = 0.0; ch.maxVal = 1.0;
+        model.morphs.push_back(ch);
+        morph_math::PoseCurveTrack ptV{}, ptH{};
+        ptV.path = "point:v0";
+        morph_math::PoseCurveKey pk0{}, pk1{};
+        pk0.frame = 0; pk0.v = {0.0, 0.0, 0.0}; pk0.axes = {0, 1, 2};
+        pk1.frame = 100; pk1.v = {15.0, 0.0, 0.0}; pk1.axes = {0, 1, 2};
+        ptV.keys = {pk0, pk1};
+        ptH.path = "handle:s0:ha";
+        morph_math::PoseCurveKey hk0{}, hk1{};
+        hk0.frame = 0; hk0.v = {1.0, 0.0, 0.0}; hk0.axes = {0, 1, 2};
+        hk1.frame = 100; hk1.v = {3.0, 4.0, 0.0}; hk1.axes = {0, 1, 2};
+        ptH.keys = {hk0, hk1};
+        const morph_math::PoseCurveTrack editedPair[2] = {ptV, ptH};
+        std::vector<morph_math::MorphKey> outKeys;
+        std::vector<morph_math::MorphCurveMetaEntry> outMeta;
+        const bool syncOk = morph_edit::syncMorphPoseTracks(ref, model, 0u, editedPair, outKeys, outMeta, &err);
+        model.morphs[0].keys = outKeys;
+        const f64 wOne[1]{1.0};
+        const auto evalAt1 = morph_math::evaluateModel(model, wOne);
+        const Vec3d* evV0 = evalAt1.find("v0");
+        const Vec3d* evHa = evalAt1.find("h:s0:ha");
+        CHECK(syncOk && outKeys.size() == 2u && std::abs(outKeys[1].q - 1.0) < 1e-12 &&
+              evV0 && std::abs(evV0->x - 15.0) < 1e-6 &&
+              evHa && std::abs(evHa->x - 18.0) < 1e-6 && std::abs(evHa->y - 4.0) < 1e-6,
+              "U6a syncMorphPoseTracks folds edited 0..100 vertex & handle tracks into MorphKeys");
+    }
+
+    // 5. Physics config, masses, 2-ring bend/CSR/starPairs topology & step planner
+    {
+        std::string err;
+        physics_edit::PhysicsConfigurePatch cp{};
+        cp.hasEnabled = true; cp.enabled = true;
+        cp.hasDefaultMass = true; cp.defaultMass = 1.5;
+        cp.hasSubsteps = true; cp.substepsRaw = 8.0;
+        physics_edit::PhysicsConfigPlan plan{};
+        CHECK(physics_edit::planPhysicsConfigure(std::nullopt, true, cp, plan, &err) == physics_edit::Status::Ok &&
+              plan.next.substeps == 8u && plan.next.defaultMass == 1.5,
+              "U6a planPhysicsConfigure creates validated PhysicsConfigMm");
+        CHECK(physics_edit::planPhysicsConfigure(plan.next, true, cp, plan, &err) == physics_edit::Status::NoOp,
+              "U6a planPhysicsConfigure detects NoOp to preserve Redo");
+        const std::string_view cageIds[3]{"v0", "v1", "v2"};
+        physics_edit::PhysicsMassPatch badMass{};
+        badMass.masses.push_back({"missing", 1.0});
+        CHECK(physics_edit::planPhysicsSetMasses(plan.next, cageIds, badMass, plan, &err) ==
+                  physics_edit::Status::InvalidArgument,
+              "U6a planPhysicsSetMasses rejects unknown vertex ID");
+
+        const Vec3d restPos[4]{{0, 0, 0}, {10, 0, 0}, {20, 0, 0}, {10, 10, 0}};
+        const std::array<u32, 2> edges[3]{{0u, 1u}, {1u, 2u}, {1u, 3u}};
+        physics_edit::PhysicsTopology topo{};
+        CHECK(physics_edit::buildPhysicsTopology(restPos, edges, topo) &&
+              topo.restEdgeLen.size() == 3u && topo.bendPairs.size() == 1u &&
+              topo.bendPairs[0][0] == 0 && topo.bendPairs[0][1] == 2 &&
+              std::abs(topo.bendRestLen[0] - 20.0) < 1e-12 &&
+              topo.starPairs[1][0] >= 0 && topo.starPairs[1][1] >= 0,
+              "U6a buildPhysicsTopology extracts stretch, 2-ring bend (dot<-0.25) and starPairs");
+
+        physics_edit::PhysicsStepPlan stepPlan{};
+        CHECK(physics_edit::planPhysicsStep(10u, true, 5.0, 1.0 / 60.0, stepPlan, &err) == physics_edit::Status::Ok &&
+              stepPlan.steps == 5u &&
+              physics_edit::planPhysicsStep(10u, false, 5.0, 1.0 / 60.0, stepPlan, &err) == physics_edit::Status::InvalidArgument,
+              "U6a planPhysicsStep validates steps/dt and rejects disabled physics");
+    }
+
+    // 6. Desktop CommandBus integration: animation.key NoOp preserves Redo + physics.configure NoOp + Morph Edit BUSY
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        sc.setCanonicalMeshesRef(&ms);
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+        const auto cr = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("U6Cube")}});
+        CHECK(cr.ok && cr.affectedEntity.isValid(), "U6a Desktop fixture cube created");
+        const EntityId cid = cr.affectedEntity;
+        const std::string cHex = sc.guids()[sc.toDense(cid)].toHex();
+        CHECK(bus.dispatch("animation.key", {{"id", cid}, {"path", std::string("position")}, {"frame", i64{0}}, {"value", std::string("[10,0,0]")}}).ok &&
+              bus.dispatch("animation.key", {{"id", cid}, {"path", std::string("position")}, {"frame", i64{20}}, {"value", std::string("[50,0,0]")}}).ok,
+              "U6a Desktop animation.key sets keys");
+        CHECK(sc.undo() && sc.redoDepth() == 1u, "U6a Desktop Undo creates Redo stack");
+        // Identical repeat key at frame 0 must be a NoOp and preserve Redo!
+        CHECK(bus.dispatch("animation.key", {{"id", cid}, {"path", std::string("position")}, {"frame", i64{0}}, {"value", std::string("[10,0,0]")}}).ok &&
+              sc.redoDepth() == 1u,
+              "U6a Desktop animation.key NoOp preserves Redo stack");
+        CHECK(sc.redo() && sc.redoDepth() == 0u, "U6a Desktop Redo restores frame 20 key");
+        sc.evaluateHierarchy(jobs);
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -22830,6 +23153,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU5aMaterialsAndUv();
     testU4nReplicaGraph(jobs);
     testU4oModelingAndAudit();
+    testU6aAnimationMorphPhysics(jobs);
     {
         SceneStore scene;
         EntityCreateDesc owner{};

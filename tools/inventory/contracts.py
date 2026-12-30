@@ -831,10 +831,10 @@ def public_rows(scan, sources, registry):
         locate(sources, edit, 'u32 duplicateSplineSelection(', 'std::vector<u32> extrudeSplineSegments('),
         'Attach the mutated cage to host state and commit through the host journal.', 'U4')
     for op, native_call, web_call, residual in (
-            ('animation.seek', 'scene.animation().evaluateIntoScene(scene, f);',
+            ('animation.seek', 'scene.animation().evaluateIntoScene(scene, clock.currentFrame);',
              'function frameEvaluateAnimation(', 'host timeline mutation and evaluation order'),
-            ('animation.trajectory', 'scene.animation().sampleEntityMotionPath(',
-             'function motionPoint(', 'host motion path assembly and key selection'),
+            ('animation.trajectory', 'scene.sampleTimedTrajectory(',
+             'function motionInfo(', 'host motion path assembly and key selection'),
             ('animation.sampleTransforms', 'scene.sampleWorldTransforms(ids, frame)',
              'function pluginSampleTransforms(', 'host timed graph bindings and legacy desktop reply')):
         add(op, 'portable animation segment sampling',
@@ -849,6 +849,34 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/frame_ai_animation.cpp', '{"' + op + '",', native_call) +
             locate(sources, WEB, "register('" + op + "'", web_call),
             'Check live and sampled transforms, selection of key frames and host result schemas.', 'U6')
+    add('animation.seek', 'portable timeline seek and Morph Edit isolation',
+        locate(sources, 'editor/animation_edit.cpp', 'Status planSeek(') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::planSeek(') +
+        locate(sources, 'scene/animation.cpp', 'editor::anim_edit::advancePlaybackStep(') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_timeline_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.animTimeline(', 'ex.frame_wasm_anim_timeline_v1('),
+        'Share timeline seek bounds, fromFrame staleness, Morph Edit 0..100 isolation and PhysicsClockAction rules.', 'U6', 'shared')
+    add('animation.key', 'portable keyframe planning, de Casteljau insert and PSR composition',
+        locate(sources, 'editor/animation_edit.cpp', 'Status planKeyEdit(', 'Status applyPsrToLocalMm(') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::planKeyEdit(') +
+        locate(sources, 'scene/animation.cpp', 'editor::anim_edit::applyPsrToLocalMm(', 'editor::anim_edit::insertKeyDeCasteljau(') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_plan_key_v1(', 'frame_wasm_anim_apply_psr_v1(', 'frame_wasm_anim_batch_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.animPlanKey(', 'FrameWasmCore.animApplyPsr(',
+               'ex.frame_wasm_anim_plan_key_v1,', 'ex.frame_wasm_anim_apply_psr_v1(', 'ex.frame_wasm_anim_batch_v1,'),
+        'Share keyframe validation, no-op Redo preservation, de Casteljau insertion, shear-preserving PSR and FAB1 binary codec.', 'U6', 'shared')
+    add('animation.tangent', 'portable spatial tangent editing',
+        locate(sources, 'editor/animation_edit.cpp', 'Status editSpatialTangent(') +
+        locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::editSpatialTangent(') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_plan_key_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.animPlanKey(', 'ex.frame_wasm_anim_plan_key_v1,'),
+        'Share linked ratio-preserving spatial tangent edits, independent breaks, handle commands and no-op detection.', 'U6', 'shared')
+    for op in ('animation.trajectory', 'animation.sampleTransforms'):
+        add(op, 'portable timed graph evaluation',
+            locate(sources, 'editor/animation_edit.cpp', 'Status evaluateTimedGraph(') +
+            locate(sources, 'scene/animation.cpp', 'editor::anim_edit::evaluateTimedGraph(') +
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_anim_timed_graph_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.animTimedGraph(', 'ex.frame_wasm_anim_timed_graph_v1,'),
+            'Evaluate timed hierarchy transforms, Target constraints, Morph Edit BUSY lock and position-key trajectories in one C++23 kernel.', 'U6', 'shared')
     add('curves.inspect', 'portable Curves value bounds',
         locate(sources, 'scene/animation_eval.cpp', 'void extendAxisValueBounds(') +
         locate(sources, 'scene/animation.cpp', 'void AnimationTrack::extendValueBounds(', 'anim::extendAxisValueBounds(pair, 2,') +
@@ -865,10 +893,42 @@ def public_rows(scan, sources, registry):
         locate(sources, 'ui/editor_ui_frame.cpp', 'anim::curvesDependency(trX, trY, &trZ)'),
         'Check selected-axis samples, normalized coordinates, coincident values and stable Delaunay triangles on both hosts.',
         'U6', 'shared')
+    for op in ('curves.inspect', 'curves.view'):
+        add(op, 'portable Curves axis normalization and view planning',
+            locate(sources, 'editor/animation_edit.cpp', 'Status planCurvesView(') +
+            locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::planCurvesView(') +
+            locate(sources, 'ui/editor_ui_fields.cpp', 'editor::anim_edit::normalizeDepAxes(') +
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_curves_view_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.curvesView(', 'globalThis.frameWasm.curvesView(', 'ex.frame_wasm_curves_view_v1('),
+            'Validate distinct 2D/3D Curves axes, mode switches and deterministic axis normalization.', 'U6', 'shared')
     add('curves.inspect', 'host axis choices, Time mode and rendering',
         locate(sources, WEB, 'function frameCurvesDependencyData(', 'frameCurvesNormalizeDepAxes(channels,mode)') +
-        locate(sources, 'ui/editor_ui_fields.cpp', 'collectCurvesSampleFrames(visible', 'curvesAxisIdx_[i] % n'),
+        locate(sources, 'ui/editor_ui_fields.cpp', 'collectCurvesSampleFrames(visible'),
         'Keep axis binding, channel sources and Time mode independent of dependency triangulation.', 'U6')
+    add('morph.edit', 'portable Morph validation, planning and pose track sync',
+        locate(sources, 'editor/morph_edit.cpp', 'Status planMorphEdit(', 'bool syncMorphPoseTracks(') +
+        locate(sources, 'editor/frame_ai_materials.cpp', 'morph_edit::validateMorphLimits(', 'morph_edit::validateMorphGroups(') +
+        locate(sources, 'native/wasm/wasm_morph_api.cpp', 'frame_wasm_morph_plan_v1(', 'frame_wasm_morph_sync_tracks_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.morphPlan(', 'globalThis.frameWasm.morphSyncTracks(',
+               'ex.frame_wasm_morph_plan_v1,', 'ex.frame_wasm_morph_sync_tracks_v1,'),
+        'Validate Morph limits/deltas/regions/groups in canonical mm, plan Morph Edit sessions and fold edited 0..100 pose tracks.', 'U6', 'shared')
+    add('morph.importSkeleton', 'portable Morph skeleton track planning',
+        locate(sources, 'editor/morph_edit.cpp', 'Status planSkeletonImportTracks(') +
+        locate(sources, 'io/gltf_io.cpp', 'editor::morph_edit::planSkeletonImportTracks(') +
+        locate(sources, 'native/wasm/wasm_morph_api.cpp', 'frame_wasm_morph_skeleton_plan_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.morphSkeletonPlan(', 'ex.frame_wasm_morph_skeleton_plan_v1,'),
+        'Generate deduplicated pose names, tent keyframes and expanded timeline total identically on both hosts.', 'U6', 'shared')
+    for op in ('physics.configure', 'physics.setMasses', 'physics.step'):
+        add(op, 'portable spline physics planning and topology',
+            locate(sources, 'editor/physics_edit.cpp', 'Status planPhysicsConfigure(', 'Status planPhysicsSetMasses(',
+                   'bool buildPhysicsTopology(', 'Status planPhysicsStep(') +
+            locate(sources, 'editor/command_bus.cpp', 'physics_edit::planPhysicsConfigure(') +
+            locate(sources, 'editor/frame_ai_materials.cpp', 'physics_edit::planPhysicsSetMasses(', 'physics_edit::planPhysicsStep(') +
+            locate(sources, 'scene/morph_physics.cpp', 'editor::physics_edit::buildPhysicsTopology(') +
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_physics_plan_v1(', 'frame_wasm_physics_topology_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.physicsPlan(', 'globalThis.frameWasm.physicsTopology(',
+                   'ex.frame_wasm_physics_plan_v1,', 'ex.frame_wasm_physics_topology_v1('),
+            'Validate physics config/masses/steps with NoOp detection and build identical stretch/2-ring bend/CSR/starPair topology.', 'U6', 'shared')
     add('spline.lineCut', 'portable projected spline cut',
         locate(sources, cut, 'bool execute(', 'Proj4 projectPoint(', 'cubicBernsteinRoots(vals)',
                'spline_authoring::splitSegment(result, current,', 'connectSplineCellPaths(result, firstBridge)') +
@@ -1358,9 +1418,8 @@ def public_rows(scan, sources, registry):
         locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_target_orient(', 'frame::orientTargetWorldFrame(') +
         locate(sources, WEB, 'function orientWorldFrame(', 'globalThis.frameWasm.orientTargetWorldFrame(', 'ex.frame_wasm_target_orient('))
     add('animation.sampleTransforms', 'Evaluated camera horizon', orientation +
-        locate(sources, 'scene/animation.cpp', 'SceneStore::sampleWorldTransforms(', 'editor::targetOrder(rows, graph.requestedRows)',
-               'evaluatedFrame(s, pose(row.parent), pose(row.first),') +
-        locate(sources, WEB, 'objectWorld(n.nativeHash,cache,frame)', 'sampledLocal(id,frame)'),
+        locate(sources, 'scene/animation.cpp', 'SceneStore::sampleWorldTransforms(', 'editor::anim_edit::evaluateTimedGraph(') +
+        locate(sources, WEB, 'FrameWasmCore.animTimedGraph(', 'sampledLocal(id,frame)'),
         'Apply active Target orientation and camera leveling to timed transforms without seeking the timeline.',
         'U6', 'shared')
     add('scene.inspect', 'Evaluated camera horizon', orientation,
@@ -1375,12 +1434,12 @@ def public_rows(scan, sources, registry):
         'U3', 'shared')
     add('view.set', 'portable camera dependencies',
         locate(sources, 'editor/parent_edit.cpp', 'u32 targetOrder(', 'push(driver.first)', 'push(driver.parent)') +
-        locate(sources, 'scene/scene_store.cpp', 'SceneStore::isCameraNavigationOwnedByAnimation(', 'editor::targetOrder(graph.rows, 0)') +
+        locate(sources, 'scene/scene_store.cpp', 'SceneStore::isCameraNavigationOwnedByAnimation(', 'editor::anim_edit::evaluateTimedGraph(req, res)') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'slot(graph.camera)') +
         locate(sources, 'editor/frame_ai_views.cpp', 'scene.isCameraNavigationOwnedByAnimation(') +
         locate(sources, APP, 'scene.isCameraNavigationOwnedByAnimation(activeCameraEntity)') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::targetOrder({rows, count}, camera)') +
-        locate(sources, WEB, 'ex.frame_wasm_target_order_v2(', 'cameraDrivers.ids.push(n.id)', 'function cameraNavigationOwned('),
+        locate(sources, WEB, 'ex.frame_wasm_target_order_v2(', 'cameraDrivers.ids.push(n.id)', 'function cameraNavigationOwned(', 'FrameWasmCore.animTimedGraph('),
         'Mark the effective transform dependencies of the active camera. Host track stores supply live position, rotation and scale membership.',
         'U3', 'shared')
     add('scene.update', 'Target dependency order',

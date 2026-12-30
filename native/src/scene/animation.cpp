@@ -1,6 +1,7 @@
 #include "core/pure_math.hpp"
 #include "scene/animation.hpp"
 
+#include "editor/animation_edit.hpp"
 #include "scene/animation_eval.hpp"
 #include "editor/ungroup.hpp"
 #include "scene/scene_store.hpp"
@@ -64,41 +65,14 @@ void setPsrValue(PsrEval& pe, const SceneFrame& local, AnimChannelKind channel, 
 }
 
 Mat4d applyPsrValues(const Mat4d& original, const PsrEval& pe) {
-    Mat4d result = original;
-    const bool anyRot = (pe.mask & 0x0038u) != 0u;
-    const bool anyScl = (pe.mask & 0x01C0u) != 0u;
-    // Scene evaluation and motion paths share the exact affine policy:
-    // M = R_polar * U_stretch, retaining shear and all unkeyed components.
-    if (anyRot || anyScl) {
-        Mat4d linear = original;
-        linear.m[12] = linear.m[13] = linear.m[14] = 0.0;
-        const Mat4d oldRotation = Mat4d::polarDecomposeBasis(linear);
-        Mat4d stretch = Mat4d::mulAffine(Mat4d::inverseAffine(oldRotation), linear);
-        if (anyScl) {
-            const Vec3d lengths = original.columnLengths();
-            const auto rescale = [&](int axis, f64 size, f64 target) {
-                if (!(pe.mask & (1u << (6 + axis))) || size <= 0.0) return;
-                const f64 factor = target / size;
-                for (int i = 0; i < 3; ++i) {
-                    auto& v = stretch.m[4 * axis + i];
-                    v = std::isnormal(factor) ? v * factor : (v / size) * target;
-                }
-            };
-            rescale(0, lengths.x, pe.scl.x);
-            rescale(1, lengths.y, pe.scl.y);
-            rescale(2, lengths.z, pe.scl.z);
-        }
-        const Mat4d rotation = anyRot
-            ? Mat4d::trs({}, pe.rotDeg * (kPiD / 180.0), {1.0, 1.0, 1.0}) : oldRotation;
-        result = Mat4d::mulAffine(rotation, stretch);
-        result.m[12] = original.m[12];
-        result.m[13] = original.m[13];
-        result.m[14] = original.m[14];
+    Mat4d out{};
+    const auto st = editor::anim_edit::applyPsrToLocalMm(original, pe.mask, pe.pos, pe.rotDeg, pe.scl, out);
+    if (st != editor::anim_edit::Status::Ok) {
+        Mat4d bad{};
+        for (f64& v : bad.m) v = std::numeric_limits<f64>::quiet_NaN();
+        return bad;
     }
-    if (pe.mask & (1u << 0)) result.m[12] = pe.pos.x;
-    if (pe.mask & (1u << 1)) result.m[13] = pe.pos.y;
-    if (pe.mask & (1u << 2)) result.m[14] = pe.pos.z;
-    return result;
+    return out;
 }
 
 SceneFrame psrFrame(const SceneFrame& local, const PsrEval& pe) {
@@ -755,6 +729,67 @@ void AnimationSystem::removeMorphPoseTracks(Guid128 target, std::string_view tag
     if (changed) ++revision_;
 }
 
+std::vector<anim::AxisKey> AnimationSystem::toAxisKeys(std::span<const Keyframe> keys) {
+    std::vector<anim::AxisKey> out;
+    out.reserve(keys.size());
+    for (const auto& k : keys) {
+        anim::AxisKey a{};
+        a.frame = k.frame;
+        a.value = k.value;
+        a.mode = static_cast<u8>(toAnimMode(k.interp));
+        a.autoTangent = k.autoTangent ? 1u : 0u;
+        const bool emitIn  = k.hasInTangent || (!k.autoTangent && k.interp == InterpMode::CubicBezier);
+        const bool emitOut = k.hasOutTangent || (!k.autoTangent && k.interp == InterpMode::CubicBezier);
+        a.hasTin  = emitIn ? 1u : 0u;
+        a.hasHin  = emitIn ? 1u : 0u;
+        a.tin     = emitIn ? std::abs(k.inTangent.x) : 0.0;
+        a.hin     = emitIn ? k.inTangent.y : 0.0;
+        a.hasTout = emitOut ? 1u : 0u;
+        a.hasHout = emitOut ? 1u : 0u;
+        a.tout    = emitOut ? std::abs(k.outTangent.x) : 0.0;
+        a.hout    = emitOut ? k.outTangent.y : 0.0;
+        out.push_back(a);
+    }
+    return out;
+}
+
+std::vector<Keyframe> AnimationSystem::fromAxisKeys(std::span<const anim::AxisKey> keys) {
+    std::vector<Keyframe> out;
+    out.reserve(keys.size());
+    for (const auto& a : keys) {
+        Keyframe k{};
+        k.frame = a.frame;
+        k.value = a.value;
+        k.interp = (a.mode == static_cast<u8>(anim::KeyMode::Step)) ? InterpMode::Step
+                 : (a.mode == static_cast<u8>(anim::KeyMode::Hard) ? InterpMode::Linear : InterpMode::CubicBezier);
+        k.autoTangent = (a.autoTangent != 0u);
+        k.hasInTangent = (a.hasTin != 0u || a.hasHin != 0u);
+        k.hasOutTangent = (a.hasTout != 0u || a.hasHout != 0u);
+        k.inTangent = {a.hasTin ? -std::abs(a.tin) : 0.0, a.hasHin ? a.hin : 0.0};
+        k.outTangent = {a.hasTout ? std::abs(a.tout) : 0.0, a.hasHout ? a.hout : 0.0};
+        out.push_back(k);
+    }
+    return out;
+}
+
+bool AnimationSystem::insertChannelKeyDeCasteljauWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame,
+                                                          std::optional<f64> overrideVal, std::string_view propertyPath) {
+    if (!target.isValid() || !std::isfinite(frame)) return false;
+    AnimationTrack* tr = findTrack(target, ch, propertyPath);
+    if (!tr || tr->keys.empty()) {
+        return overrideVal.has_value() && setSingleChannelKeyWithUndo(scene, target, ch, frame, *overrideVal, propertyPath);
+    }
+    auto axisKeys = toAxisKeys(tr->keys);
+    const bool inserted = editor::anim_edit::insertKeyDeCasteljau(axisKeys, frame, overrideVal);
+    if (!inserted && !overrideVal.has_value()) return false;
+    std::vector<AnimationTrack> beforeTracks = tracks_;
+    tr->keys = fromAxisKeys(axisKeys);
+    tr->recomputeAutoTangents();
+    ++revision_;
+    commitTrackHistory(scene, "Insert Channel Key", std::move(beforeTracks), tracks_);
+    return true;
+}
+
 bool AnimationSystem::setSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, f64 value, std::string_view propertyPath) {
     if (!target.isValid() || !std::isfinite(frame) || !std::isfinite(value)) return false;
     AuthoringRestorers restoreBefore;
@@ -1341,39 +1376,28 @@ bool AnimationSystem::evaluatePointDeforms(SceneStore& scene,
 bool AnimationSystem::advancePlayback(SceneStore& scene, f64 dtSec) {
     lastAdvanceWrappedLoop_ = false;
     lastAdvanceSteppedFrame_ = false;
+    lastAdvancePhysicsAction_ = 0u;
     if (!timeline_.playing || !std::isfinite(dtSec) || !std::isfinite(timeline_.fps) || timeline_.fps <= 0.0 ||
         !std::isfinite(timeline_.startFrame) || !std::isfinite(timeline_.endFrame) ||
         !std::isfinite(timeline_.currentFrame) || timeline_.endFrame < timeline_.startFrame) return false;
-    const f64 stepSec = 1.0 / timeline_.fps;
-    playbackAccumSec_ += std::max(0.0, dtSec);
-    if (playbackAccumSec_ + 1e-6 < stepSec) {
-        return false; // Fixed-step 60 fps cadence: wait until next 1/60s tick
-    }
-    // Advance strictly 1 integer frame per step without skipping physical frames on heavy load
-    playbackAccumSec_ = std::min(playbackAccumSec_ - stepSec, stepSec * 0.5);
-    if (playbackAccumSec_ < 0.0) playbackAccumSec_ = 0.0;
-
-    const f64 span = timeline_.endFrame - timeline_.startFrame;
-    // A fractional terminal frame is a real sample, even when rounding the
-    // playhead to the next fixed step would land beyond the authored range.
-    const f64 current = timeline_.currentFrame;
-    f64 next = std::clamp(std::round(current) + 1.0, timeline_.startFrame, timeline_.endFrame);
-    if (!std::isfinite(span) || !std::isfinite(next)) return false;
-    if (span <= 0.0) {
-        next = timeline_.startFrame;
-        timeline_.playing = false;
-    } else if (current >= timeline_.endFrame) {
-        if (timeline_.loop) {
-            next = timeline_.startFrame;
-            lastAdvanceWrappedLoop_ = true;
-        } else {
-            next = timeline_.endFrame;
-            timeline_.playing = false;
-            return false;
-        }
-    }
-    timeline_.currentFrame = next;
-    lastAdvanceSteppedFrame_ = true;
+    editor::anim_edit::TimelineClock clock{};
+    clock.fps = timeline_.fps;
+    clock.startFrame = timeline_.startFrame;
+    clock.endFrame = timeline_.endFrame;
+    clock.currentFrame = timeline_.currentFrame;
+    clock.accumSec = playbackAccumSec_;
+    clock.flags = editor::anim_edit::kClockPlaying
+                | (timeline_.loop ? editor::anim_edit::kClockLoop : 0u)
+                | (scene.hasActiveMorphEditSession() ? editor::anim_edit::kClockMorphEdit : 0u);
+    editor::anim_edit::PhysicsClockAction physAction = editor::anim_edit::PhysicsClockAction::None;
+    const bool stepped = editor::anim_edit::advancePlaybackStep(clock, dtSec, physAction);
+    playbackAccumSec_ = clock.accumSec;
+    timeline_.playing = (clock.flags & editor::anim_edit::kClockPlaying) != 0u;
+    timeline_.currentFrame = clock.currentFrame;
+    lastAdvanceWrappedLoop_ = (clock.flags & editor::anim_edit::kClockWrappedLoop) != 0u;
+    lastAdvanceSteppedFrame_ = (clock.flags & editor::anim_edit::kClockSteppedFrame) != 0u;
+    lastAdvancePhysicsAction_ = static_cast<u8>(physAction);
+    if (!stepped) return false;
     return evaluateIntoScene(scene, timeline_.currentFrame);
 }
 
@@ -1471,53 +1495,136 @@ std::vector<SceneStore::TimedTransform> SceneStore::sampleWorldTransforms(
 
 std::vector<SceneStore::TimedTransform> SceneStore::queryWorldTransforms(
         std::span<const EntityId> owners, std::optional<f64> frame) const {
-    using Row = editor::TargetRow;
     if (owners.empty() || owners.size() > count() || (frame && !std::isfinite(*frame))) return {};
     TargetGraph graph;
     graph.requested = owners;
     if (!readTargetGraph(graph, true)) return {};
-    auto& rows = graph.rows;
-    const u32 head = editor::targetOrder(rows, graph.requestedRows);
-    if (head == Row::none) return {};
 
-    // Keep the requested order at the front and give shared ancestors and
-    // winning locators one scratch frame each. The driver mask is now dead.
-    u32 used = 0;
-    for (u32 i : graph.requestedRows) rows[i].object = ++used;
-    for (auto& row : rows) if (row.object != Row::none)
-        row.object = row.object ? row.object - 1 : used++;
-    std::vector<TimedTransform> samples(used);
-    const auto& tracks = animation_.tracks();
-    std::vector<PsrEval> channels(!frame || tracks.empty() ? 0 : used);
-    if (!channels.empty()) {
-        std::unordered_map<Guid128, u32, Guid128Hash> slots;
-        slots.reserve(used);
-        for (u32 i = 0; i < rows.size(); ++i)
-            if (rows[i].object != Row::none) slots.emplace(guids_[handles_.toDense(graph.owners[i])], i);
+    std::vector<editor::anim_edit::TimedGraphNode> nodes(graph.rows.size());
+    std::unordered_map<Guid128, u32, Guid128Hash> guidToNode;
+    guidToNode.reserve(graph.rows.size() * 2u + 1u);
+    for (u32 i = 0; i < graph.rows.size(); ++i) {
+        const u32 s = handles_.toDense(graph.owners[i]);
+        auto& nd = nodes[i];
+        nd.parent = graph.rows[i].parent;
+        nd.targetSlot = graph.rows[i].object;
+        nd.flags = (kinds_[s] == EntityKind::Camera) ? editor::anim_edit::kGraphNodeCamera : 0u;
+        nd.localMm = localTransforms_[s].millimetres();
+        nd.pivotMm = localPivots_[s].millimetres();
+        guidToNode.emplace(guids_[s], i);
+    }
+
+    std::vector<std::vector<anim::AxisKey>> axisStorage;
+    std::vector<editor::anim_edit::TimedGraphAxisTrack> trackRefs;
+    if (frame.has_value()) {
+        const auto& tracks = animation_.tracks();
+        axisStorage.reserve(tracks.size());
+        trackRefs.reserve(tracks.size());
         for (const auto& tr : tracks) {
             if (tr.channel > AnimChannelKind::SclZ || tr.keys.empty()) continue;
-            const auto it = slots.find(tr.targetGuid);
-            if (it == slots.end()) continue;
-            const auto i = it->second;
-            const f64 value = tr.evaluate(*frame);
-            if (!std::isfinite(value)) return {};
-            setPsrValue(channels[rows[i].object], localTransforms_[handles_.toDense(graph.owners[i])], tr.channel, value);
+            const auto it = guidToNode.find(tr.targetGuid);
+            if (it == guidToNode.end()) continue;
+            axisStorage.push_back(AnimationSystem::toAxisKeys(tr.keys));
+            editor::anim_edit::TimedGraphAxisTrack ref{};
+            ref.nodeSlot = it->second;
+            ref.psrAxis = static_cast<u8>(tr.channel);
+            ref.kind = anim::TrackKind::Number;
+            trackRefs.push_back(ref);
+        }
+        for (size_t i = 0; i < trackRefs.size(); ++i) {
+            trackRefs[i].keys = axisStorage[i];
         }
     }
-    auto pose = [&](u32 i) { return i == Row::none ? nullptr : &samples[rows[i].object].world; };
-    for (u32 i = head; i != Row::none; i = rows[i].incoming) {
-        const auto& row = rows[i];
-        if (row.object == Row::none) continue;
-        const u32 s = handles_.toDense(graph.owners[i]);
-        auto& sample = samples[row.object];
-        sample.id = guids_[s];
-        const bool keyed = !channels.empty() && channels[row.object].mask;
-        if (keyed) sample.world = psrFrame(localTransforms_[s], channels[row.object]);
-        sample.world = evaluatedFrame(s, pose(row.parent), pose(row.first), keyed ? &sample.world : nullptr);
-        if (!sample.world.finite()) return {};
+
+    editor::anim_edit::TimedGraphRequest req{};
+    req.mode = editor::anim_edit::TimedGraphMode::SampleTransforms;
+    req.morphEditActive = false;
+    req.fps = 1.0;
+    req.timeSecOrFrame = frame.value_or(0.0);
+    req.startFrame = 0.0;
+    req.endFrame = std::max(animation_.timeline().endFrame, req.timeSecOrFrame);
+    req.nodes = nodes;
+    req.requestedSlots = graph.requestedRows;
+    req.tracks = trackRefs;
+
+    editor::anim_edit::TimedGraphResult out{};
+    if (editor::anim_edit::evaluateTimedGraph(req, out) != editor::anim_edit::Status::Ok ||
+        out.worldsMm.size() != owners.size()) {
+        return {};
     }
-    samples.resize(owners.size());
+
+    std::vector<TimedTransform> samples;
+    samples.reserve(owners.size());
+    for (size_t i = 0; i < owners.size(); ++i) {
+        const u32 s = handles_.toDense(owners[i]);
+        const SceneFrame world = SceneFrame::fromMm(out.worldsMm[i]);
+        if (!world.finite()) return {};
+        samples.push_back({guids_[s], world});
+    }
     return samples;
+}
+
+bool SceneStore::sampleTimedTrajectory(EntityId owner,
+                                       std::optional<f64> queryFrame,
+                                       u32 sampleCount,
+                                       editor::anim_edit::TimedGraphResult& out,
+                                       std::string* outError) const {
+    out = {};
+    if (!owner.isValid() || !isAlive(owner)) {
+        if (outError) *outError = "Entity not alive";
+        return false;
+    }
+    TargetGraph graph;
+    EntityId reqList[1]{owner};
+    graph.requested = reqList;
+    if (!readTargetGraph(graph, true) || graph.requestedRows.size() != 1u) {
+        if (outError) *outError = "Transform dependency cycle";
+        return false;
+    }
+    std::vector<editor::anim_edit::TimedGraphNode> nodes(graph.rows.size());
+    std::unordered_map<Guid128, u32, Guid128Hash> guidToNode;
+    guidToNode.reserve(graph.rows.size() * 2u + 1u);
+    for (u32 i = 0; i < graph.rows.size(); ++i) {
+        const u32 s = handles_.toDense(graph.owners[i]);
+        auto& nd = nodes[i];
+        nd.parent = graph.rows[i].parent;
+        nd.targetSlot = graph.rows[i].object;
+        nd.flags = (kinds_[s] == EntityKind::Camera) ? editor::anim_edit::kGraphNodeCamera : 0u;
+        nd.localMm = localTransforms_[s].millimetres();
+        nd.pivotMm = localPivots_[s].millimetres();
+        guidToNode.emplace(guids_[s], i);
+    }
+    const auto& tracks = animation_.tracks();
+    std::vector<std::vector<anim::AxisKey>> axisStorage;
+    std::vector<editor::anim_edit::TimedGraphAxisTrack> trackRefs;
+    axisStorage.reserve(tracks.size());
+    trackRefs.reserve(tracks.size());
+    for (const auto& tr : tracks) {
+        if (tr.channel > AnimChannelKind::SclZ || tr.keys.empty()) continue;
+        const auto it = guidToNode.find(tr.targetGuid);
+        if (it == guidToNode.end()) continue;
+        axisStorage.push_back(AnimationSystem::toAxisKeys(tr.keys));
+        editor::anim_edit::TimedGraphAxisTrack ref{};
+        ref.nodeSlot = it->second;
+        ref.psrAxis = static_cast<u8>(tr.channel);
+        ref.kind = anim::TrackKind::Number;
+        trackRefs.push_back(ref);
+    }
+    for (size_t i = 0; i < trackRefs.size(); ++i) trackRefs[i].keys = axisStorage[i];
+
+    editor::anim_edit::TimedGraphRequest req{};
+    req.mode = editor::anim_edit::TimedGraphMode::Trajectory;
+    req.morphEditActive = hasActiveMorphEditSession();
+    req.hasSampleFrame = queryFrame.has_value();
+    req.timeSecOrFrame = queryFrame.value_or(animation_.timeline().currentFrame);
+    req.fps = animation_.timeline().fps;
+    req.startFrame = animation_.timeline().startFrame;
+    req.endFrame = animation_.timeline().endFrame;
+    req.sampleCount = sampleCount;
+    req.nodes = nodes;
+    req.requestedSlots = graph.requestedRows;
+    req.tracks = trackRefs;
+    return editor::anim_edit::evaluateTimedGraph(req, out, outError) == editor::anim_edit::Status::Ok;
 }
 
 Mat4d AnimationSystem::evaluateEntityWorldMm(const SceneStore& scene, EntityId id, f64 frame) const {

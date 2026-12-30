@@ -1,3 +1,4 @@
+#include "editor/animation_edit.hpp"
 #include "editor_ui_internal.hpp"
 #include "render/sample_count.hpp"
 
@@ -4103,12 +4104,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     }
                     return out;
                 };
-                const u32 ax0 = curvesAxisIdx_[0] % visibleChannels;
-                const u32 ax1 = curvesAxisIdx_[1] % visibleChannels;
+                u32 normAx[3]{0u, 1u, 2u};
+                editor::anim_edit::normalizeDepAxes(visibleChannels, curvesViewMode_, std::span<const u32>(curvesAxisIdx_), normAx);
+                const u32 ax0 = normAx[0];
+                const u32 ax1 = normAx[1];
                 emitModePill("X:" + pillLbl(visCurveLabels[ax0]), kActCurvesAxisX, false, palette::kAxisX);
                 emitModePill("Y:" + pillLbl(visCurveLabels[ax1]), kActCurvesAxisY, false, palette::kAxisY);
                 if (curvesViewMode_ == 2u && visibleChannels >= 3u) {
-                    const u32 ax2 = curvesAxisIdx_[2] % visibleChannels;
+                    const u32 ax2 = normAx[2];
                     emitModePill("Z:" + pillLbl(visCurveLabels[ax2]), kActCurvesAxisZ, false, palette::kAxisZ);
                 }
             }
@@ -4770,7 +4773,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                         if (bestTi != kInvalidU32 && bestTi < allTracks.size()) {
                             const auto& tr = allTracks[bestTi];
-                            scene.animation().setSingleChannelKeyWithUndo(scene, tr.targetGuid, tr.channel, clickF, bestVal, tr.propertyPath);
+                            scene.animation().insertChannelKeyDeCasteljauWithUndo(
+                                scene, tr.targetGuid, tr.channel, clickF, std::nullopt, tr.propertyPath);
                             hitSomething = true;
                         }
                     }
@@ -5068,8 +5072,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             uiRenderer.pushLine({phX, plotR.y}, {phX, plotR.w}, plotR, 1.5f * sc, palette::kTabTopLine);
         } else if (hasPlotArea && curvesViewMode_ == 1u && nVis >= 2u) {
             // --- Interactive 2D Y(X) Phase Plot with Adaptive Grid, Ticks, Pan/Zoom, Seek & Key Drag ---
-            const u32 idxX = curvesAxisIdx_[0] % nVis;
-            const u32 idxY = curvesAxisIdx_[1] % nVis;
+            u32 norm2d[3]{0u, 1u, 2u};
+            editor::anim_edit::normalizeDepAxes(static_cast<u32>(nVis), 1u, std::span<const u32>(curvesAxisIdx_), norm2d);
+            const u32 idxX = norm2d[0];
+            const u32 idxY = norm2d[1];
             const size_t tiX = visTrackIndices[idxX];
             const size_t tiY = visTrackIndices[idxY];
             const AnimationTrack& trX = allTracks[tiX];
@@ -5212,9 +5218,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
         } else if (hasPlotArea && curvesViewMode_ == 2u && nVis >= 3u) {
             // --- Interactive 3D Z(X, Y) Shaded Bowyer-Watson Delaunay Surface + Cube + Grid + Axes ---
-            const u32 idxX = curvesAxisIdx_[0] % nVis;
-            const u32 idxY = curvesAxisIdx_[1] % nVis;
-            const u32 idxZ = curvesAxisIdx_[2] % nVis;
+            u32 norm3d[3]{0u, 1u, 2u};
+            editor::anim_edit::normalizeDepAxes(static_cast<u32>(nVis), 2u, std::span<const u32>(curvesAxisIdx_), norm3d);
+            const u32 idxX = norm3d[0];
+            const u32 idxY = norm3d[1];
+            const u32 idxZ = norm3d[2];
             const AnimationTrack& trX = allTracks[visTrackIndices[idxX]];
             const AnimationTrack& trY = allTracks[visTrackIndices[idxY]];
             const AnimationTrack& trZ = allTracks[visTrackIndices[idxZ]];

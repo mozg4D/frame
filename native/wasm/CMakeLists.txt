@@ -446,6 +446,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_morph_inverse
     _frame_wasm_morph_pose_tracks
     _frame_wasm_morph_bake_skeleton
+    _frame_wasm_morph_plan_v1
+    _frame_wasm_morph_sync_tracks_v1
+    _frame_wasm_morph_skeleton_plan_v1
     _frame_wasm_decode_svg
     _frame_wasm_decode_3mf
     _frame_wasm_parse_dxf
@@ -465,8 +468,16 @@ set(CORE_IO_EXPORTS
     _frame_wasm_anim_bezier_time
     _frame_wasm_anim_eval_cubic
     _frame_wasm_anim_sample_batch
+    _frame_wasm_anim_plan_key_v1
+    _frame_wasm_anim_batch_v1
+    _frame_wasm_anim_timeline_v1
+    _frame_wasm_anim_apply_psr_v1
+    _frame_wasm_anim_timed_graph_v1
     _frame_wasm_curves_dependency
     _frame_wasm_curves_value_bounds
+    _frame_wasm_curves_view_v1
+    _frame_wasm_physics_plan_v1
+    _frame_wasm_physics_topology_v1
     _frame_wasm_author_ledger
     _frame_wasm_author_validate_text
     _frame_wasm_author_validate_cas

@@ -1,4 +1,6 @@
 #include "frame_ai_internal.hpp"
+#include "editor/morph_edit.hpp"
+#include "editor/physics_edit.hpp"
 #include "scene/scene_store_internal.hpp"
 #include "io/web_io.hpp"
 
@@ -1058,22 +1060,22 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             if (act == "add" || act == "newpose") {
                 const f64 mn = readDouble(args, "min", 0.0);
                 const f64 mx = readDouble(args, "max", 1.0);
-                if (!std::isfinite(mn) || !std::isfinite(mx) || mx <= mn) {
-                    return {false, "Invalid Morph limits"};
+                std::string err;
+                if (morph_edit::validateMorphLimits(mn, mx, &err) != morph_edit::Status::Ok) {
+                    return {false, err, {}, "INVALID_ARGUMENT"};
                 }
                 const std::string nm = CommandBus::getArg<std::string>(args, "name")
                                            ? *CommandBus::getArg<std::string>(args, "name")
                                            : ("Morph " + std::to_string(mt->poses.size() + 1u));
                 for (const auto& ex : mt->poses) {
-                    if (ex.name == nm) return {false, "Morph name already exists"};
+                    if (ex.name == nm) return {false, "Morph name already exists", {}, "INVALID_ARGUMENT"};
                 }
                 MorphInterp interp = MorphInterp::Arc;
                 if (const auto* is = CommandBus::getArg<std::string>(args, "interpolation"); is && !is->empty()) {
-                    const std::string lo = toLowerCopy(*is);
-                    if (lo == "linear") interp = MorphInterp::Linear;
-                    else if (lo == "spline") interp = MorphInterp::Spline;
-                    else if (lo == "arc") interp = MorphInterp::Arc;
-                    else return {false, "Unknown Morph interpolation: " + *is};
+                    morph_math::InterpKind ik{};
+                    if (!morph_edit::parseInterp(*is, ik)) return {false, "Unknown Morph interpolation: " + *is, {}, "INVALID_ARGUMENT"};
+                    interp = (ik == morph_math::InterpKind::Linear) ? MorphInterp::Linear
+                           : (ik == morph_math::InterpKind::Spline ? MorphInterp::Spline : MorphInterp::Arc);
                 }
                 MorphPose p{};
                 p.id = scene.allocateFreshGuid().toHex();
@@ -1339,47 +1341,63 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     p.handleDeltas.clear();
                     const morph_math::ReferenceData ref = working.buildReferenceData();
                     std::unordered_map<std::string, u32> vIdxMap;
-                    for (u32 i = 0; i < ref.vertices.size(); ++i) vIdxMap.emplace(ref.vertices[i].first, i);
-                    std::unordered_set<std::string> handles, used;
+                    std::vector<std::string> validKeyStorage;
+                    validKeyStorage.reserve(ref.vertices.size() + ref.segments.size() * 2u + ref.freeHandles.size() * 2u);
+                    for (u32 i = 0; i < ref.vertices.size(); ++i) {
+                        vIdxMap.emplace(ref.vertices[i].first, i);
+                        validKeyStorage.push_back(working.isSplineDomain ? ("v:" + ref.vertices[i].first) : ref.vertices[i].first);
+                    }
                     if (working.isSplineDomain) {
                         for (const auto& e : ref.segments) {
-                            handles.emplace("ha:" + e.id);
-                            handles.emplace("hb:" + e.id);
+                            validKeyStorage.push_back("ha:" + e.id);
+                            validKeyStorage.push_back("hb:" + e.id);
                         }
                         for (const auto& h : ref.freeHandles) {
-                            if (h.hasIn)  handles.emplace("fi:" + h.vertexId);
-                            if (h.hasOut) handles.emplace("fo:" + h.vertexId);
+                            if (h.hasIn)  validKeyStorage.push_back("fi:" + h.vertexId);
+                            if (h.hasOut) validKeyStorage.push_back("fo:" + h.vertexId);
                         }
                     }
+                    std::unordered_set<std::string_view> validKeys;
+                    validKeys.reserve(validKeyStorage.size() * 2u + 1u);
+                    for (const auto& s : validKeyStorage) validKeys.emplace(s);
+                    std::vector<morph_edit::RawDelta> rawDeltas;
+                    rawDeltas.reserve(arr.arrayVal.size());
                     for (const auto& row : arr.arrayVal) {
                         if (row.kind != FrameValue::Kind::Array || row.arrayVal.size() != 2u || row.arrayVal[0].kind != FrameValue::Kind::String ||
                             row.arrayVal[1].kind != FrameValue::Kind::Array || row.arrayVal[1].arrayVal.size() != 3u ||
                             row.arrayVal[1].arrayVal[0].kind != FrameValue::Kind::Double || row.arrayVal[1].arrayVal[1].kind != FrameValue::Kind::Double ||
                             row.arrayVal[1].arrayVal[2].kind != FrameValue::Kind::Double) {
-                            return {false, "Invalid sparse delta"};
+                            return {false, "Invalid sparse delta", {}, "INVALID_ARGUMENT"};
                         }
-                        const f64 dx = row.arrayVal[1].arrayVal[0].dblVal;
-                        const f64 dy = row.arrayVal[1].arrayVal[1].dblVal;
-                        const f64 dz = row.arrayVal[1].arrayVal[2].dblVal;
-                        if (!morph_math::displayPoint({dx, dy, dz}, 1.))
-                            return {false, "Morph delta coordinates must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
+                        const std::string& rawKey = row.arrayVal[0].strVal;
+                        std::string normKey = rawKey;
+                        if (working.isSplineDomain && !rawKey.starts_with("v:") && !rawKey.starts_with("ha:") &&
+                            !rawKey.starts_with("hb:") && !rawKey.starts_with("fi:") && !rawKey.starts_with("fo:")) {
+                            normKey = "v:" + rawKey;
+                        }
+                        rawDeltas.push_back({std::move(normKey), {
+                            row.arrayVal[1].arrayVal[0].dblVal,
+                            row.arrayVal[1].arrayVal[1].dblVal,
+                            row.arrayVal[1].arrayVal[2].dblVal
+                        }});
+                    }
+                    std::string dErr;
+                    if (morph_edit::validateMorphDeltas(validKeys, rawDeltas, &dErr) != morph_edit::Status::Ok) {
+                        return {false, dErr, {}, "INVALID_ARGUMENT"};
+                    }
+                    for (const auto& rd : rawDeltas) {
                         const Vec3f dv{
-                            static_cast<f32>(dx * 0.001),
-                            static_cast<f32>(dy * 0.001),
-                            static_cast<f32>(dz * 0.001),
+                            static_cast<f32>(rd.deltaMm.x * 0.001),
+                            static_cast<f32>(rd.deltaMm.y * 0.001),
+                            static_cast<f32>(rd.deltaMm.z * 0.001),
                         };
-                        const std::string& keyStr = row.arrayVal[0].strVal;
-                        if (keyStr.rfind("ha:", 0) == 0 || keyStr.rfind("hb:", 0) == 0 ||
-                            keyStr.rfind("fi:", 0) == 0 || keyStr.rfind("fo:", 0) == 0) {
-                            if (!handles.contains(keyStr) || !used.emplace(keyStr).second)
-                                return {false, "Invalid or duplicate Morph handle", {}, "INVALID_ARGUMENT"};
-                            p.handleDeltas.emplace_back(keyStr, dv);
+                        if (rd.key.starts_with("ha:") || rd.key.starts_with("hb:") ||
+                            rd.key.starts_with("fi:") || rd.key.starts_with("fo:")) {
+                            p.handleDeltas.emplace_back(rd.key, dv);
                         } else {
-                            std::string mk = morph_math::mathKeyFromRaw(keyStr);
-                            auto vit = vIdxMap.find(mk);
-                            if (vit == vIdxMap.end()) return {false, "Unknown Morph delta control: " + keyStr};
-                            if (!used.emplace(mk).second)
-                                return {false, "Duplicate Morph vertex", {}, "INVALID_ARGUMENT"};
+                            const std::string mk = morph_math::mathKeyFromRaw(rd.key);
+                            const auto vit = vIdxMap.find(mk);
+                            if (vit == vIdxMap.end()) return {false, "Unknown Morph delta control: " + rd.key, {}, "INVALID_ARGUMENT"};
                             if (!working.isSplineDomain && !working.polygonLogicalAliases.empty() && vit->second < working.polygonLogicalAliases.size()) {
                                 for (u32 alias : working.polygonLogicalAliases[vit->second]) p.deltas.emplace_back(alias, dv);
                             } else {
@@ -1403,17 +1421,26 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (const ValueArgument rStr{args, "regions"}; rStr && !rStr.emptyText()) {
                     const auto& arr = rStr.value();
                     if (arr.kind != FrameValue::Kind::Array) {
-                        return {false, "Invalid Morph regions"};
+                        return {false, "Invalid Morph regions", {}, "INVALID_ARGUMENT"};
                     }
                     auto& p = working.poses[idx];
                     const morph_math::ReferenceData ref = working.buildReferenceData();
                     const morph_math::PointMap pts = morph_math::extractPoints(ref);
-                    const f64 framePct = static_cast<f64>(CommandBus::getArg<i64>(args, "frame") ? *CommandBus::getArg<i64>(args, "frame") : 100);
-                    const f64 q = std::lerp(p.minWeight, p.maxWeight, framePct / 100.0);
-                    MorphKeyFrame kf{};
-                    kf.q = q;
+                    std::vector<std::string> validKeyStorage;
+                    validKeyStorage.reserve(pts.ids.size());
+                    for (const auto& pid : pts.ids) {
+                        const bool isHandle = pid.starts_with("ha:") || pid.starts_with("hb:") ||
+                                              pid.starts_with("fi:") || pid.starts_with("fo:");
+                        validKeyStorage.push_back((working.isSplineDomain && !isHandle) ? ("v:" + pid) : pid);
+                    }
+                    std::unordered_set<std::string_view> validKeys;
+                    validKeys.reserve(validKeyStorage.size() * 2u + 1u);
+                    for (const auto& s : validKeyStorage) validKeys.emplace(s);
+
+                    std::vector<morph_edit::RawRegionInput> rawRegs;
+                    rawRegs.reserve(arr.arrayVal.size());
                     for (const auto& rj : arr.arrayVal) {
-                        if (rj.kind != FrameValue::Kind::Object) return {false, "Invalid Morph region"};
+                        if (rj.kind != FrameValue::Kind::Object) return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
                         const auto* ctrls = rj.findKey("controls");
                         const auto* cen = rj.findKey("center");
                         const auto* ax = rj.findKey("axis");
@@ -1423,58 +1450,64 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             cen->arrayVal[0].kind != FrameValue::Kind::Double || cen->arrayVal[1].kind != FrameValue::Kind::Double || cen->arrayVal[2].kind != FrameValue::Kind::Double ||
                             !ax || ax->kind != FrameValue::Kind::Array || ax->arrayVal.size() != 3u ||
                             ax->arrayVal[0].kind != FrameValue::Kind::Double || ax->arrayVal[1].kind != FrameValue::Kind::Double || ax->arrayVal[2].kind != FrameValue::Kind::Double ||
-                            !ang || ang->kind != FrameValue::Kind::Double || !std::isfinite(ang->dblVal) || std::abs(ang->dblVal) > 180.0) {
-                            return {false, "Invalid Morph region"};
+                            !ang || ang->kind != FrameValue::Kind::Double) {
+                            return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
                         }
-                        if (!std::isfinite(cen->arrayVal[0].dblVal) || !std::isfinite(cen->arrayVal[1].dblVal) || !std::isfinite(cen->arrayVal[2].dblVal) ||
-                            !std::isfinite(static_cast<f32>(cen->arrayVal[0].dblVal * 0.001)) ||
-                            !std::isfinite(static_cast<f32>(cen->arrayVal[1].dblVal * 0.001)) ||
-                            !std::isfinite(static_cast<f32>(cen->arrayVal[2].dblVal * 0.001)) ||
-                            !std::isfinite(ax->arrayVal[0].dblVal) || !std::isfinite(ax->arrayVal[1].dblVal) || !std::isfinite(ax->arrayVal[2].dblVal)) {
-                            return {false, "Morph region coordinates must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
-                        }
-                        const Vec3d axisV{ax->arrayVal[0].dblVal, ax->arrayVal[1].dblVal, ax->arrayVal[2].dblVal};
-                        if (length(axisV) < 1e-12) return {false, "Invalid Morph region"};
-                        std::vector<std::string> ids;
-                        ids.reserve(ctrls->arrayVal.size());
-                        std::unordered_set<std::string> seen;
+                        morph_edit::RawRegionInput rr{};
+                        rr.controls.reserve(ctrls->arrayVal.size());
                         for (const auto& cv : ctrls->arrayVal) {
-                            if (cv.kind != FrameValue::Kind::String) return {false, "Invalid Morph region"};
-                            const std::string mk = morph_math::mathKeyFromRaw(cv.strVal);
-                            if (!pts.contains(mk) || !seen.insert(mk).second) return {false, "Unknown or duplicate Morph region control"};
-                            ids.push_back(mk);
+                            if (cv.kind != FrameValue::Kind::String) return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
+                            std::string s = cv.strVal;
+                            if (working.isSplineDomain && !s.starts_with("v:") && !s.starts_with("ha:") &&
+                                !s.starts_with("hb:") && !s.starts_with("fi:") && !s.starts_with("fo:"))
+                                s = "v:" + s;
+                            rr.controls.push_back(std::move(s));
                         }
-                        morph_math::RegionTransformInput tr{};
-                        tr.hasCenter = true;
-                        tr.center = {cen->arrayVal[0].dblVal * 0.001, cen->arrayVal[1].dblVal * 0.001, cen->arrayVal[2].dblVal * 0.001};
-                        tr.axis = axisV;
-                        tr.angleDeg = ang->dblVal;
+                        rr.centerMm = {cen->arrayVal[0].dblVal, cen->arrayVal[1].dblVal, cen->arrayVal[2].dblVal};
+                        rr.axis     = {ax->arrayVal[0].dblVal, ax->arrayVal[1].dblVal, ax->arrayVal[2].dblVal};
+                        rr.angleDeg = ang->dblVal;
                         if (const auto* pos = rj.findKey("position"); pos && pos->kind == FrameValue::Kind::Array && pos->arrayVal.size() == 3u) {
-                            if (pos->arrayVal[0].kind != FrameValue::Kind::Double || pos->arrayVal[1].kind != FrameValue::Kind::Double || pos->arrayVal[2].kind != FrameValue::Kind::Double ||
-                                !std::isfinite(pos->arrayVal[0].dblVal) || !std::isfinite(pos->arrayVal[1].dblVal) || !std::isfinite(pos->arrayVal[2].dblVal) ||
-                                !std::isfinite(static_cast<f32>(pos->arrayVal[0].dblVal * 0.001)) ||
-                                !std::isfinite(static_cast<f32>(pos->arrayVal[1].dblVal * 0.001)) ||
-                                !std::isfinite(static_cast<f32>(pos->arrayVal[2].dblVal * 0.001))) {
+                            if (pos->arrayVal[0].kind != FrameValue::Kind::Double || pos->arrayVal[1].kind != FrameValue::Kind::Double || pos->arrayVal[2].kind != FrameValue::Kind::Double)
                                 return {false, "Morph region position must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
-                            }
-                            tr.position = {pos->arrayVal[0].dblVal * 0.001, pos->arrayVal[1].dblVal * 0.001, pos->arrayVal[2].dblVal * 0.001};
+                            rr.hasPosition = true;
+                            rr.positionMm = {pos->arrayVal[0].dblVal, pos->arrayVal[1].dblVal, pos->arrayVal[2].dblVal};
                         }
                         if (const auto* scl = rj.findKey("scale"); scl && scl->kind == FrameValue::Kind::Array && scl->arrayVal.size() == 3u) {
-                            if (scl->arrayVal[0].kind != FrameValue::Kind::Double || scl->arrayVal[1].kind != FrameValue::Kind::Double || scl->arrayVal[2].kind != FrameValue::Kind::Double ||
-                                !std::isfinite(scl->arrayVal[0].dblVal) || !std::isfinite(scl->arrayVal[1].dblVal) || !std::isfinite(scl->arrayVal[2].dblVal) ||
-                                scl->arrayVal[0].dblVal <= 0.0 || scl->arrayVal[1].dblVal <= 0.0 || scl->arrayVal[2].dblVal <= 0.0 ||
-                                !std::isfinite(static_cast<f32>(scl->arrayVal[0].dblVal)) ||
-                                !std::isfinite(static_cast<f32>(scl->arrayVal[1].dblVal)) ||
-                                !std::isfinite(static_cast<f32>(scl->arrayVal[2].dblVal))) return {false, "Invalid Morph region"};
-                            tr.scale = {scl->arrayVal[0].dblVal, scl->arrayVal[1].dblVal, scl->arrayVal[2].dblVal};
+                            if (scl->arrayVal[0].kind != FrameValue::Kind::Double || scl->arrayVal[1].kind != FrameValue::Kind::Double || scl->arrayVal[2].kind != FrameValue::Kind::Double)
+                                return {false, "Invalid Morph region", {}, "INVALID_ARGUMENT"};
+                            rr.hasScale = true;
+                            rr.scale = {scl->arrayVal[0].dblVal, scl->arrayVal[1].dblVal, scl->arrayVal[2].dblVal};
                         }
                         if (const auto* rf = rj.findKey("referenceFrame"); rf && rf->kind == FrameValue::Kind::Bool) {
-                            tr.referenceFrame = rf->boolVal;
+                            rr.referenceFrame = rf->boolVal;
                         }
+                        rawRegs.push_back(std::move(rr));
+                    }
+                    std::string rErr;
+                    if (morph_edit::validateMorphRegions(&validKeys, rawRegs, &rErr) != morph_edit::Status::Ok) {
+                        return {false, rErr, {}, "INVALID_ARGUMENT"};
+                    }
+
+                    const f64 framePct = static_cast<f64>(CommandBus::getArg<i64>(args, "frame") ? *CommandBus::getArg<i64>(args, "frame") : 100);
+                    const f64 q = std::lerp(p.minWeight, p.maxWeight, framePct / 100.0);
+                    MorphKeyFrame kf{};
+                    kf.q = q;
+                    for (const auto& rr : rawRegs) {
+                        std::vector<std::string> ids;
+                        ids.reserve(rr.controls.size());
+                        for (const auto& c : rr.controls) ids.push_back(morph_math::mathKeyFromRaw(c));
+                        morph_math::RegionTransformInput tr{};
+                        tr.hasCenter = true;
+                        tr.center = rr.centerMm * 0.001;
+                        tr.axis = rr.axis;
+                        tr.angleDeg = rr.angleDeg;
+                        if (rr.hasPosition) tr.position = rr.positionMm * 0.001;
+                        if (rr.hasScale) tr.scale = rr.scale;
+                        tr.referenceFrame = rr.referenceFrame;
                         MorphRegionOp reg{};
                         std::string err;
                         if (!morph_math::buildRegion(pts, ids, tr, {}, reg, &err)) {
-                            return {false, err.empty() ? "Failed to build Morph region" : err};
+                            return {false, err.empty() ? "Failed to build Morph region" : err, {}, "INVALID_ARGUMENT"};
                         }
                         kf.regions.push_back(std::move(reg));
                     }
@@ -1497,48 +1530,67 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     auto& p = working.poses[idx];
                     const morph_math::ReferenceData ref = working.buildReferenceData();
                     const morph_math::PointMap pts = morph_math::extractPoints(ref);
-                    std::vector<MorphTransformGroup> builtGroups;
+                    morph_math::PointMap ptsMm = pts;
+                    for (auto& pt : ptsMm.pts) pt = pt * 1000.0;
+                    std::vector<std::string> validKeyStorage;
+                    validKeyStorage.reserve(pts.ids.size());
+                    for (const auto& pid : pts.ids) {
+                        const bool isHandle = pid.starts_with("ha:") || pid.starts_with("hb:") ||
+                                              pid.starts_with("fi:") || pid.starts_with("fo:");
+                        validKeyStorage.push_back((working.isSplineDomain && !isHandle) ? ("v:" + pid) : pid);
+                    }
+                    std::unordered_set<std::string_view> validKeys;
+                    validKeys.reserve(validKeyStorage.size() * 2u + 1u);
+                    for (const auto& s : validKeyStorage) validKeys.emplace(s);
+
+                    std::vector<morph_edit::RawGroupInput> rawGroups;
+                    rawGroups.reserve(arr.arrayVal.size());
                     for (const auto& gj : arr.arrayVal) {
-                        if (gj.kind != FrameValue::Kind::Object) return {false, "Invalid Morph transform group"};
+                        if (gj.kind != FrameValue::Kind::Object) return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
                         const auto* ctrls = gj.findKey("controls");
                         const auto* axes = gj.findKey("axes");
                         if (!ctrls || ctrls->kind != FrameValue::Kind::Array || ctrls->arrayVal.empty() ||
                             !axes || axes->kind != FrameValue::Kind::Array || axes->arrayVal.size() != 3u) {
-                            return {false, "Invalid Morph transform group"};
+                            return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
                         }
-                        MorphTransformGroup grp{};
+                        morph_edit::RawGroupInput rg{};
+                        auto normKey = [&](const std::string& s) -> std::string {
+                            if (working.isSplineDomain && !s.starts_with("v:") && !s.starts_with("ha:") &&
+                                !s.starts_with("hb:") && !s.starts_with("fi:") && !s.starts_with("fo:"))
+                                return "v:" + s;
+                            return s;
+                        };
                         for (const auto& cv : ctrls->arrayVal) {
-                            if (cv.kind != FrameValue::Kind::String) return {false, "Invalid Morph transform group"};
-                            const std::string mk = morph_math::mathKeyFromRaw(cv.strVal);
-                            if (!pts.contains(mk)) return {false, "Invalid Morph transform group"};
-                            grp.ids.push_back(mk);
+                            if (cv.kind != FrameValue::Kind::String) return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
+                            rg.controls.push_back(normKey(cv.strVal));
                         }
-                        Vec3d axPts[3]{};
                         for (size_t a = 0; a < 3u; ++a) {
-                            if (axes->arrayVal[a].kind != FrameValue::Kind::String) return {false, "Invalid Morph transform group"};
-                            const std::string mk = morph_math::mathKeyFromRaw(axes->arrayVal[a].strVal);
-                            const Vec3d* ap = pts.find(mk);
-                            if (!ap) return {false, "Invalid Morph transform group"};
-                            grp.frame.axes[a] = mk;
-                            axPts[a] = *ap;
+                            if (axes->arrayVal[a].kind != FrameValue::Kind::String) return {false, "Invalid Morph transform group", {}, "INVALID_ARGUMENT"};
+                            rg.axes[a] = normKey(axes->arrayVal[a].strVal);
                         }
-                        if (length(cross(axPts[1] - axPts[0], axPts[2] - axPts[0])) < 1e-11) {
-                            return {false, "Morph transform axes must not be collinear"};
-                        }
-                        Vec3d cen = axPts[0];
                         if (const auto* cv = gj.findKey("center"); cv && cv->kind == FrameValue::Kind::Array && cv->arrayVal.size() == 3u) {
-                            if (cv->arrayVal[0].kind != FrameValue::Kind::Double || cv->arrayVal[1].kind != FrameValue::Kind::Double || cv->arrayVal[2].kind != FrameValue::Kind::Double ||
-                                !std::isfinite(cv->arrayVal[0].dblVal) || !std::isfinite(cv->arrayVal[1].dblVal) || !std::isfinite(cv->arrayVal[2].dblVal) ||
-                                !std::isfinite(static_cast<f32>(cv->arrayVal[0].dblVal * 0.001)) ||
-                                !std::isfinite(static_cast<f32>(cv->arrayVal[1].dblVal * 0.001)) ||
-                                !std::isfinite(static_cast<f32>(cv->arrayVal[2].dblVal * 0.001))) {
+                            if (cv->arrayVal[0].kind != FrameValue::Kind::Double || cv->arrayVal[1].kind != FrameValue::Kind::Double || cv->arrayVal[2].kind != FrameValue::Kind::Double) {
                                 return {false, "Morph transform group center must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
                             }
-                            cen = {cv->arrayVal[0].dblVal * 0.001, cv->arrayVal[1].dblVal * 0.001, cv->arrayVal[2].dblVal * 0.001};
+                            rg.hasCenter = true;
+                            rg.centerMm = {cv->arrayVal[0].dblVal, cv->arrayVal[1].dblVal, cv->arrayVal[2].dblVal};
                         }
+                        rawGroups.push_back(std::move(rg));
+                    }
+                    std::string gErr;
+                    if (morph_edit::validateMorphGroups(working.isSplineDomain, ptsMm, validKeys, rawGroups, &gErr) != morph_edit::Status::Ok) {
+                        return {false, gErr, {}, "INVALID_ARGUMENT"};
+                    }
+                    std::vector<MorphTransformGroup> builtGroups;
+                    builtGroups.reserve(rawGroups.size());
+                    for (const auto& rg : rawGroups) {
+                        MorphTransformGroup grp{};
+                        for (const auto& c : rg.controls) grp.ids.push_back(morph_math::mathKeyFromRaw(c));
+                        for (size_t a = 0; a < 3u; ++a) grp.frame.axes[a] = morph_math::mathKeyFromRaw(rg.axes[a]);
+                        const Vec3d cen = rg.hasCenter ? (rg.centerMm * 0.001) : *pts.find(grp.frame.axes[0]);
                         std::string err;
                         if (!morph_math::computeAnchor(pts, cen, {}, grp.frame.anchor, &err)) {
-                            return {false, err.empty() ? "Invalid Morph transform group" : err};
+                            return {false, err.empty() ? "Invalid Morph transform group" : err, {}, "INVALID_ARGUMENT"};
                         }
                         builtGroups.push_back(std::move(grp));
                     }
@@ -1789,69 +1841,83 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
         [&scene, readDouble](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            // Validate ALL inputs BEFORE implicitly creating a physics tag or clearing existing pin maps!
-            std::optional<f64> newDefaultMass;
+            const EntityId splineSrc = scene.resolveSplineSource(id);
+            const auto* sd = splineSrc.isValid() ? scene.splineData(splineSrc) : nullptr;
+            if (!sd) return {false, "Physics requires a spline cage", {}, "UNSUPPORTED"};
+
+            physics_edit::PhysicsMassPatch patch{};
+            if (const auto* rep = CommandBus::getArg<bool>(args, "replace"); rep && *rep) patch.replace = true;
             if (args.contains("defaultMass")) {
-                const f64 dm = readDouble(args, "defaultMass", -1.0);
-                if (!SplinePhysicsTag::validMass(dm)) return {false, "Expected zero or a positive mass with finite reciprocal", {}, "INVALID_ARGUMENT"};
-                newDefaultMass = dm;
+                patch.hasDefaultMass = true;
+                patch.defaultMass = readDouble(args, "defaultMass", -1.0);
             }
-            std::vector<std::pair<std::string, f64>> parsedMasses;
             if (const ValueArgument mStr{args, "masses"}; mStr && !mStr.emptyText()) {
                 const auto& obj = mStr.value();
                 if (obj.kind != FrameValue::Kind::Object) {
-                    return {false, "masses must be a JSON object mapping vertex IDs to non-negative numbers"};
+                    return {false, "masses must be a JSON object mapping vertex IDs to non-negative numbers", {}, "INVALID_ARGUMENT"};
                 }
-                parsedMasses.reserve(obj.objectVal.size());
+                patch.masses.reserve(obj.objectVal.size());
                 for (const auto& [mk, mv] : obj.objectVal) {
-                    if (mv.kind != FrameValue::Kind::Double || !SplinePhysicsTag::validMass(mv.dblVal)) {
+                    if (mv.kind != FrameValue::Kind::Double) {
                         return {false, "Invalid per-vertex mass for '" + mk + "'", {}, "INVALID_ARGUMENT"};
                     }
-                    parsedMasses.emplace_back(mk, mv.dblVal);
+                    patch.masses.emplace_back(mk, mv.dblVal);
                 }
             }
-            const EntityId splineSrc = scene.resolveSplineSource(id);
-            const auto* sd = splineSrc.isValid() ? scene.splineData(splineSrc) : nullptr;
-            if (!sd) return {false, "Physics requires a spline cage"};
-            if (!parsedMasses.empty()) {
-                std::unordered_set<std::string> ids;
-                ids.reserve(sd->cage.vertices.size());
-                for (size_t vi = 0; vi < sd->cage.vertices.size(); ++vi) {
-                    const auto& key = sd->cage.vertices[vi].id;
-                    ids.emplace(key.empty() ? "v" + std::to_string(vi) : key);
-                }
-                for (const auto& [key, mass] : parsedMasses) {
-                    if (!ids.contains(key)) return {false, "Unknown spline vertex: " + key};
-                }
-            }
-            const Guid128 targetGuid = scene.guids()[scene.toDense(id)];
-            const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(id) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(id)) : std::nullopt;
 
-            auto& pt = scene.ensurePhysicsTag(id);
-            if (newDefaultMass) pt.vertexMass = *newDefaultMass;
-            if (const auto* rep = CommandBus::getArg<bool>(args, "replace"); rep && *rep) {
-                pt.namedMasses.clear();
-                pt.vertexMasses.clear();
+            std::vector<std::string> vertIdStrings;
+            std::vector<std::string_view> vertIds;
+            vertIdStrings.reserve(sd->cage.vertices.size());
+            vertIds.reserve(sd->cage.vertices.size());
+            for (size_t vi = 0; vi < sd->cage.vertices.size(); ++vi) {
+                const auto& key = sd->cage.vertices[vi].id;
+                vertIdStrings.push_back(key.empty() ? ("v" + std::to_string(vi)) : key);
+                vertIds.push_back(vertIdStrings.back());
             }
-            if (!parsedMasses.empty()) {
-                std::unordered_map<std::string, size_t> byId;
-                byId.reserve(pt.namedMasses.size() + parsedMasses.size());
-                for (size_t i = 0; i < pt.namedMasses.size(); ++i) byId.emplace(pt.namedMasses[i].first, i);
-                for (const auto& [key, mv] : parsedMasses) {
-                    const auto [it, inserted] = byId.try_emplace(key, pt.namedMasses.size());
-                    if (inserted) pt.namedMasses.emplace_back(key, mv);
-                    else pt.namedMasses[it->second].second = mv;
+
+            const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(id) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(id)) : std::nullopt;
+            std::optional<physics_edit::PhysicsConfigMm> beforeCfg;
+            if (beforeTag.has_value()) {
+                physics_edit::PhysicsConfigMm cfg{};
+                cfg.version = beforeTag->version;
+                cfg.enabled = beforeTag->enabled;
+                cfg.defaultMass = beforeTag->vertexMass;
+                cfg.gravityMm = beforeTag->gravity * 1000.0;
+                cfg.damping = beforeTag->damping;
+                cfg.stiffness = beforeTag->stretchStiff;
+                cfg.bendStiffness = beforeTag->bendStiff;
+                cfg.followStiffness = beforeTag->followStiff;
+                cfg.substeps = beforeTag->iterations;
+                cfg.hasGroundY = beforeTag->hasGroundY;
+                cfg.groundYMm = beforeTag->groundY * 1000.0;
+                cfg.colliders = beforeTag->colliders;
+                if (!beforeTag->namedMasses.empty()) {
+                    cfg.masses = beforeTag->namedMasses;
+                } else if (!beforeTag->vertexMasses.empty()) {
+                    for (size_t vi = 0; vi < std::min(beforeTag->vertexMasses.size(), vertIds.size()); ++vi) {
+                        cfg.masses.emplace_back(std::string(vertIds[vi]), beforeTag->vertexMasses[vi]);
+                    }
                 }
+                beforeCfg = std::move(cfg);
             }
-            pt.syncNamedMasses(sd->cage);
-            const SplinePhysicsTag afterTag = pt;
-            const bool changed = !beforeTag.has_value() ||
-                                 beforeTag->vertexMass != afterTag.vertexMass ||
-                                 beforeTag->namedMasses != afterTag.namedMasses ||
-                                 beforeTag->vertexMasses != afterTag.vertexMasses;
-            if (!changed) {
+
+            physics_edit::PhysicsConfigPlan plan{};
+            std::string err;
+            const auto st = physics_edit::planPhysicsSetMasses(beforeCfg, vertIds, patch, plan, &err);
+            if (st == physics_edit::Status::NoOp) {
                 return {true, "Updated physics masses", id};
             }
+            if (st != physics_edit::Status::Ok) {
+                return {false, err, {}, physics_edit::statusErrorCode(st)};
+            }
+
+            const Guid128 targetGuid = scene.guids()[scene.toDense(id)];
+            auto& pt = scene.ensurePhysicsTag(id);
+            pt.vertexMass = plan.next.defaultMass;
+            pt.namedMasses = std::move(plan.next.masses);
+            if (pt.namedMasses.empty()) pt.vertexMasses.clear();
+            else pt.syncNamedMasses(sd->cage);
+            const SplinePhysicsTag afterTag = pt;
             HistoryCustomOp op{};
             op.approxBytes = 512u;
             op.sceneUndoFn = [targetGuid, beforeTag](SceneStore& self) {
@@ -1898,8 +1964,11 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const bool rollback = reqSteps > 1 || targets.size() > 1;
             for (auto& t : targets) {
                 const auto* pt = scene.physicsTag(t.id);
-                if (pt->simStep > 9007199254740991ull - static_cast<u64>(reqSteps))
-                    return {false, "Physics step counter would lose integer precision", {}, "INVALID_ARGUMENT"};
+                physics_edit::PhysicsStepPlan stepPlan{};
+                std::string stepErr;
+                const auto stepSt = physics_edit::planPhysicsStep(pt->simStep, pt->enabled, static_cast<f64>(reqSteps), dt, stepPlan, &stepErr);
+                if (stepSt != physics_edit::Status::Ok)
+                    return {false, stepErr, {}, physics_edit::statusErrorCode(stepSt)};
                 if (rollback || !pt->initialized) t.tag = *pt;
                 if (!rollback) continue;
                 const auto& cage = scene.splineData(t.source)->cage;

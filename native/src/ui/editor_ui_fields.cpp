@@ -1,4 +1,5 @@
 #include "core/pure_math.hpp"
+#include "editor/animation_edit.hpp"
 #include "editor_ui_internal.hpp"
 #include "geometry/spline_primitives.hpp"
 
@@ -270,13 +271,24 @@ void EditorUi::setCurvesViewFromApi(const SceneStore& scene,
     if (n < 2u) curvesViewMode_ = 0u;
     else if (n < 3u && curvesViewMode_ == 2u) curvesViewMode_ = 1u;
 
-    if (!axes.empty() && n > 0u) {
-        for (size_t i = 0; i < std::min<size_t>(axes.size(), 3u); ++i) {
-            curvesAxisIdx_[i] = axes[i] % n;
-        }
-    } else if (n > 0u) {
-        for (size_t i = 0; i < 3u; ++i) {
-            curvesAxisIdx_[i] = static_cast<u32>(i) % n;
+    if (n > 0u) {
+        if (curvesViewMode_ >= 1u) {
+            u32 norm[3]{0u, 1u, 2u};
+            const u32 cnt = editor::anim_edit::normalizeDepAxes(
+                n, curvesViewMode_,
+                axes.empty() ? std::span<const u32>(curvesAxisIdx_) : std::span<const u32>(axes),
+                norm);
+            for (u32 i = 0; i < cnt; ++i) curvesAxisIdx_[i] = norm[i];
+        } else {
+            curvesAxisIdx_[0] = axes.empty() ? 0u : std::min(axes[0], n - 1u);
+            curvesAxisIdx_[1] = (n > 1u) ? (curvesAxisIdx_[0] == 0u ? 1u : 0u) : 0u;
+            u32 third = 0u;
+            if (n > 2u) {
+                for (u32 c = 0u; c < n; ++c) {
+                    if (c != curvesAxisIdx_[0] && c != curvesAxisIdx_[1]) { third = c; break; }
+                }
+            }
+            curvesAxisIdx_[2] = third;
         }
     }
     if (fit || open) {
@@ -308,9 +320,13 @@ bool EditorUi::getCurvesStateForApi(const SceneStore& scene,
     outChannels = n;
     outAxes.clear();
     if (n > 0u) {
-        const u32 axisCnt = (effMode == 2u) ? std::min<u32>(n, 3u) : (effMode == 1u ? std::min<u32>(n, 2u) : 1u);
-        for (u32 i = 0; i < axisCnt; ++i) {
-            outAxes.push_back(curvesAxisIdx_[i] % n);
+        if (effMode >= 1u) {
+            u32 norm[3]{0u, 1u, 2u};
+            const u32 cnt = editor::anim_edit::normalizeDepAxes(
+                n, effMode, std::span<const u32>(curvesAxisIdx_), norm);
+            for (u32 i = 0; i < cnt; ++i) outAxes.push_back(norm[i]);
+        } else {
+            outAxes.push_back(std::min(curvesAxisIdx_[0], n - 1u));
         }
     }
 

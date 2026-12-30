@@ -2850,6 +2850,179 @@ export async function wasmContractMatrix() {
     return { outlinedSegs: Object.keys(outlined.data.segments).length, extrudeRails: ext.railCount, remapLen: remap.length };
   });
 
+  await check('U6a portable animation, timeline, curves, morph & physics WASM ABI (11 exports + fuzz)', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    const u6Exports = [
+      'frame_wasm_anim_plan_key_v1',
+      'frame_wasm_anim_batch_v1',
+      'frame_wasm_anim_timeline_v1',
+      'frame_wasm_anim_apply_psr_v1',
+      'frame_wasm_anim_timed_graph_v1',
+      'frame_wasm_curves_view_v1',
+      'frame_wasm_physics_plan_v1',
+      'frame_wasm_physics_topology_v1',
+      'frame_wasm_morph_plan_v1',
+      'frame_wasm_morph_sync_tracks_v1',
+      'frame_wasm_morph_skeleton_plan_v1'
+    ];
+    for (const name of u6Exports) assert.equal(typeof ex[name], 'function', 'Missing U6a WASM export ' + name);
+
+    // 1. animTimeline: seek, Morph Edit 0..100 isolation, playback physics step/reset
+    const clk = Float64Array.of(60, 0, 120, 10, 0, 2, 0, 0, 120, 0, 0, 0);
+    const s1 = core.animTimeline(0, clk, 45, 0, 0);
+    assert.equal(s1.status, 0);
+    assert.equal(clk[3], 45);
+    assert.equal(s1.physicsAction, 0);
+    const s0 = core.animTimeline(0, clk, 0, 0, 0);
+    assert.equal(s0.status, 0);
+    assert.equal(s0.physicsAction, 1); // ResetAtZero
+    assert.equal(core.animTimeline(0, clk, 10, 5, 1).status, 4); // StaleFrame
+    const clkM = Float64Array.of(60, 0, 240, 45, 0, 2, 0, 0, 240, 0, 0, 0);
+    const me = core.animTimeline(5, clkM, 0, 0, 0);
+    assert.equal(me.status, 0);
+    assert.equal(clkM[2], 100);
+    assert.equal(core.animTimeline(0, clkM, 101, 0, 0).status, 2); // InvalidArgument (>100)
+    const exm = core.animTimeline(6, clkM, 0, 0, 0);
+    assert.equal(exm.status, 0);
+    assert.equal(clkM[3], 45);
+    assert.equal(clkM[2], 240);
+    const clkPlay = Float64Array.of(60, 0, 120, 119, 0, 3, 0, 0, 120, 0, 0, 0);
+    const playStep = core.animTimeline(1, clkPlay, 1 / 60, 0, 0);
+    assert.equal(playStep.status, 0);
+    assert.equal(clkPlay[3], 120);
+    assert.equal(playStep.physicsAction, 2); // StepOne
+
+    // 2. animApplyPsr: shear-preserving position edit + zero-scale rejection
+    const sheared = Float64Array.of(2,0,0,0, 0.5,3,0,0, 0,0,4,0, 10,20,30,1);
+    const moved = core.animApplyPsr(sheared, 7, [100, -50, 25, 0, 0, 0, 1, 1, 1]);
+    assert.ok(moved && Math.abs(moved[0] - 2) < 1e-12 && Math.abs(moved[4] - 0.5) < 1e-12 && Math.abs(moved[12] - 100) < 1e-12);
+    assert.equal(core.animApplyPsr(sheared, 448, [0, 0, 0, 0, 0, 0, 0, 1, 1]), null);
+
+    // 3. animPlanKey: put, no-op, de Casteljau insert, spatial tangent ratio, FAB\x01 batch round-trip
+    const put1 = core.animPlanKey({ op: 'put', dims: 3, isPsr: true, psrGroup: 'position', axisMask: 7, frame: 0, endFrame: 120, values: [10, 20, 30], axes: [[], [], []] });
+    assert.equal(put1.status, 0);
+    assert.equal(put1.changedMask, 7);
+    const putNoop = core.animPlanKey({ op: 'put', dims: 3, isPsr: true, psrGroup: 'position', axisMask: 7, frame: 0, endFrame: 120, values: [10, 20, 30], axes: put1.axes });
+    assert.equal(putNoop.status, 1); // NoOp
+    const put2 = core.animPlanKey({ op: 'put', dims: 3, isPsr: true, psrGroup: 'position', axisMask: 7, frame: 30, endFrame: 120, values: [100, 20, 30], axes: put1.axes });
+    assert.equal(put2.status, 0);
+    const ins = core.animPlanKey({ op: 'insert', dims: 3, axisMask: 1, frame: 15, axes: put2.axes });
+    assert.equal(ins.status, 0);
+    assert.equal(ins.axes[0].length, 3);
+    const tan = core.animPlanKey({ op: 'editSpatialTangent', dims: 3, frame: 15, side: 'out', independent: false, values: [25, 0, 0], axes: [ins.axes[0], put2.axes[1], put2.axes[2]] });
+    assert.equal(tan.status, 0);
+    const encBatch = core.animBatchEncode({
+      beforeEndFrame: 120, afterEndFrame: 180,
+      tracks: [{ owner: 'a'.repeat(32), domain: 0, dims: 3, trackKind: 0, path: 'position', beforeKeys: put1.axes, afterKeys: put2.axes }]
+    });
+    assert.equal(encBatch.status, 0);
+    assert.ok(encBatch.blob instanceof Uint8Array && encBatch.blob.byteLength > 24);
+    const decBatch = core.animBatchReplay(encBatch.blob, false);
+    assert.equal(decBatch.status, 0);
+    assert.equal(decBatch.endFrame, 180);
+    assert.equal(decBatch.tracks.length, 1);
+    assert.equal(decBatch.tracks[0].axes[0].length, 2);
+
+    // 4. animTimedGraph: CameraLock + SampleTransforms + MorphEdit BUSY + Trajectory
+    const I16 = Float64Array.of(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1);
+    const camM = Float64Array.of(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,100,1);
+    const gNodes = [
+      { parent: 0xffffffff, targetSlot: 0xffffffff, flags: 1, localMm: camM, pivotMm: I16 },
+      { parent: 2, targetSlot: 0, flags: 2, localMm: I16, pivotMm: I16 },
+      { parent: 0xffffffff, targetSlot: 0xffffffff, flags: 0, localMm: I16, pivotMm: I16 }
+    ];
+    const aimKeys = [{ frame: 0, value: 0, mode: 'hard', auto: false }, { frame: 60, value: 200, mode: 'hard', auto: false }];
+    const lockRes = core.animTimedGraph({ mode: 'cameraLock', cameraSlot: 0, nodes: gNodes, tracks: [{ nodeSlot: 2, psrAxis: 0, kind: 0, keys: aimKeys }] });
+    assert.equal(lockRes.status, 0);
+    assert.equal(lockRes.cameraOwned, true);
+    const busyRes = core.animTimedGraph({ mode: 'sampleTransforms', morphEditActive: true, nodes: gNodes, requestedSlots: [0], tracks: [] });
+    assert.equal(busyRes.status, 3); // Busy
+    const sampRes = core.animTimedGraph({ mode: 'sampleTransforms', timeSecOrFrame: 0.5, fps: 60, nodes: gNodes, requestedSlots: [0], tracks: [{ nodeSlot: 2, psrAxis: 0, kind: 0, keys: aimKeys }] });
+    assert.equal(sampRes.status, 0);
+    assert.ok(Math.abs(sampRes.evaluatedFrame - 30) < 1e-12 && sampRes.worlds[0][0] > 0.5 && sampRes.worlds[0][2] < -0.5);
+
+    // 5. curvesView: normalize & plan
+    const cvSt = Uint32Array.of(1, 1, 1, 1, 2, 2, 0, 0);
+    const cvNorm = core.curvesView(cvSt, 3, 0, null);
+    assert.equal(cvNorm.status, 0);
+    assert.deepEqual([cvSt[2], cvSt[3]], [1, 0]);
+    const cvBadSt = Uint32Array.of(1, 0, 0, 1, 2, 0, 0, 0);
+    assert.equal(core.curvesView(cvBadSt, 3, 4 | (1 << 3) | 32, [0, 0]).status, 2);
+    const cvOkSt = Uint32Array.of(0, 0, 0, 1, 2, 0, 0, 0);
+    const cvOk = core.curvesView(cvOkSt, 3, 1 | 2 | 4 | (1 << 3) | 32 | 64, [0, 2]);
+    assert.equal(cvOk.status, 0);
+    assert.deepEqual([cvOkSt[2], cvOkSt[3]], [0, 2]);
+
+    // 6. physicsPlan + physicsTopology
+    const pCfg = core.physicsPlan('configure', { hasSplineCage: true, patch: { enabled: true, defaultMass: 1.5, substeps: 8 } });
+    assert.equal(pCfg.status, 0);
+    assert.equal(pCfg.next.substeps, 8);
+    assert.equal(core.physicsPlan('configure', { hasSplineCage: true, before: pCfg.next, patch: { enabled: true, defaultMass: 1.5, substeps: 8 } }).status, 1); // NoOp
+    assert.equal(core.physicsPlan('setMasses', { before: pCfg.next, cageVertIds: ['v0', 'v1'], masses: { badVert: 1 } }).status, 2);
+    const pMass1 = core.physicsPlan('setMasses', { before: pCfg.next, cageVertIds: ['v0', 'v1'], replace: true, masses: { v0: 1, v1: 2 } });
+    assert.equal(pMass1.status, 0);
+    assert.equal(core.physicsPlan('setMasses', { before: pMass1.next, cageVertIds: ['v0', 'v1'], replace: true, masses: { v1: 2, v0: 1 } }).status, 1); // Order-independent NoOp
+    const pTopo = core.physicsTopology(Float64Array.of(0,0,0, 10,0,0, 20,0,0, 10,10,0), Int32Array.of(0,1, 1,2, 1,3));
+    assert.equal(pTopo.restEdgeLen.length, 3);
+    assert.equal(pTopo.bendPairs.length, 2);
+    assert.deepEqual([...pTopo.bendPairs], [0, 2]);
+    assert.throws(() => core.physicsTopology(Float64Array.of(NaN,0,0, 10,0,0), Int32Array.of(0,1)));
+
+    // 7. morphPlan + morphSyncTracks + morphSkeletonPlan
+    const mpBad = core.morphPlan({
+      action: 'options', supportedOwner: true,
+      snapshot: { exists: true, mode: 'Modelling', poses: [{ id: 'p0', name: 'P0', min: 0, max: 1, weight: 0 }] },
+      hasMin: true, min: 2, hasMax: true, max: 1
+    });
+    assert.equal(mpBad.status, 2);
+    assert.equal(core.morphPlan({
+      action: 'bogus', supportedOwner: true,
+      snapshot: { exists: true, mode: 'Modelling', poses: [] }
+    }).status, 2);
+    assert.equal(core.morphPlan({
+      action: 'options', supportedOwner: true,
+      snapshot: { exists: true, mode: 'Modelling', activeId: 'p0', poses: [{ id: 'p0', name: 'P0', min: 0, max: 1, weight: 0 }] },
+      hasInterp: true, interp: 'BogusInterp'
+    }).status, 2);
+    const skPlan = core.morphSkeletonPlan({ poseCount: 3, frames: [0, 20, 40], clipPrefix: 'Clip', existingNames: ['Clip_0'], clearExisting: false, keyframes: true, currentTimelineTotal: 30 });
+    assert.equal(skPlan.status, 0);
+    assert.equal(skPlan.poseNames[0], 'Clip_0_1');
+    assert.equal(skPlan.nextTimelineTotal, 40);
+    // Non-keyframe mode: "poses" with empty frames must succeed
+    const skPoses = core.morphSkeletonPlan({ poseCount: 2, frames: [], clipPrefix: 'Pose', existingNames: [], clearExisting: false, keyframes: false, currentTimelineTotal: 120 });
+    assert.equal(skPoses.status, 0);
+    assert.equal(skPoses.poseNames.length, 2);
+    assert.equal(skPoses.tentKeys.length, 0);
+    const syncModel = {
+      reference: { vertices: { v0: [0, 0, 0], v1: [10, 0, 0], v2: [0, 10, 0], v3: [0, 0, 10] } },
+      morphs: [{ id: 'p0', name: 'P0', min: 0, max: 1, interpolation: 'Arc', keys: [], transformGroups: [] }]
+    };
+    // Unsorted Map key order (100 before 0 and 50) must still sort & evaluate cleanly
+    const syncOut = core.morphSyncTracks(
+      syncModel,
+      0,
+      [['point:v0', { base: [0, 0, 0], keys: new Map([[100, { v: [12, 0, 0], axes: [0, 1, 2], interp: 'hard' }], [0, { v: [0, 0, 0], axes: [0, 1, 2], interp: 'hard' }], [50, { v: [6, 0, 0], axes: [0, 1, 2], interp: 'hard' }]]) }]]
+    );
+    assert.ok(syncOut && syncOut.keys.length === 3);
+    syncModel.morphs[0].keys = syncOut.keys;
+    const evSync = core.morphEvaluate(syncModel, [1]);
+    assert.ok(Math.abs(evSync.v0[0] - 12) < 1e-6);
+
+    // 8. Malformed / null / OOB / bad-opcode fuzz guards on all 11 U6a exports
+    assert.equal(ex.frame_wasm_anim_plan_key_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_anim_batch_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_anim_timeline_v1(99, 0, 0, 0, 0), 2);
+    assert.equal(ex.frame_wasm_anim_apply_psr_v1(0, 7, 0, 0), 0);
+    assert.equal(ex.frame_wasm_anim_timed_graph_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_curves_view_v1(0, 0, 0, 0, 0), 2);
+    assert.equal(ex.frame_wasm_physics_plan_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_physics_topology_v1(0, 1, 0, 0), 0);
+    assert.equal(ex.frame_wasm_morph_plan_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_morph_sync_tracks_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_morph_skeleton_plan_v1(0, 0), 0);
+    return { u6Exports: u6Exports.length, bendPairs: pTopo.bendPairs.length / 2, tentKeys: skPlan.tentKeys.length };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

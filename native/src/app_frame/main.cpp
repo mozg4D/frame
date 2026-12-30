@@ -12185,13 +12185,18 @@ int main(int argc, char** argv) {
         // 4. Advance playback, step XPBD Spline Physics and evaluate dirty generators.
         if (!benchmarkMode && scene.animation().timeline().playing) {
             scene.animation().advancePlayback(scene, static_cast<f64>(dtSec));
-            if (scene.animation().lastAdvanceSteppedFrame() && scene.hasActivePhysics()) {
-                std::vector<u32> physRebuilt;
-                if (scene.stepSplinePhysics(1.0 / 60.0, assets.canonical, physRebuilt, gpuPatchFn)) {
-                    bool addedNewMesh = false;
-                    if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
-                    if (addedNewMesh) gpuMeshesDirty = true;
-                    updateDeformedMeshesFast(physRebuilt);
+            const u8 physAct = scene.animation().lastAdvancePhysicsAction();
+            if (scene.animation().lastAdvanceSteppedFrame() && !scene.hasActiveMorphEditSession() && scene.hasActivePhysics()) {
+                if (physAct == 1u) {
+                    scene.restoreAllSplinePhysicsToRest();
+                } else if (physAct == 2u) {
+                    std::vector<u32> physRebuilt;
+                    if (scene.stepSplinePhysics(1.0 / 60.0, assets.canonical, physRebuilt, gpuPatchFn)) {
+                        bool addedNewMesh = false;
+                        if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
+                        if (addedNewMesh) gpuMeshesDirty = true;
+                        updateDeformedMeshesFast(physRebuilt);
+                    }
                 }
             }
         }

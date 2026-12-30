@@ -2,6 +2,7 @@
 #include "material_aliases.hpp"
 #include "editor/selection.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/animation_edit.hpp"
 #include "editor/copy_edit.hpp"
 
 namespace frame {
@@ -2541,13 +2542,36 @@ bool SceneStore::isCameraNavigationOwnedByAnimation(EntityId camId) const {
     // animation playback change transforms without changing this graph.
     TargetGraph graph;
     graph.camera = camId;
-    if (!readTargetGraph(graph, true) || editor::targetOrder(graph.rows, 0) == editor::TargetRow::none) return false;
-    std::unordered_set<Guid128, Guid128Hash> drivers;
-    for (size_t i = 0; i < graph.rows.size(); ++i)
-        if (graph.rows[i].object != editor::TargetRow::none) drivers.insert(guids_[handles_.toDense(graph.owners[i])]);
-    const bool owned = std::ranges::any_of(animation_.tracks(), [&](const auto& tr) {
-        return tr.channel <= AnimChannelKind::SclZ && !tr.keys.empty() && drivers.contains(tr.targetGuid);
-    });
+    if (!readTargetGraph(graph, true) || graph.rows.empty()) return false;
+    std::vector<editor::anim_edit::TimedGraphNode> nodes(graph.rows.size());
+    std::unordered_map<Guid128, u32, Guid128Hash> guidToNode;
+    guidToNode.reserve(graph.rows.size() * 2u + 1u);
+    for (u32 i = 0; i < graph.rows.size(); ++i) {
+        const u32 s = handles_.toDense(graph.owners[i]);
+        nodes[i].parent = graph.rows[i].parent;
+        nodes[i].targetSlot = graph.rows[i].object;
+        nodes[i].flags = (kinds_[s] == EntityKind::Camera) ? editor::anim_edit::kGraphNodeCamera : 0u;
+        guidToNode.emplace(guids_[s], i);
+    }
+    static constexpr anim::AxisKey kSentinel{};
+    std::vector<editor::anim_edit::TimedGraphAxisTrack> trackRefs;
+    for (const auto& tr : animation_.tracks()) {
+        if (tr.channel > AnimChannelKind::SclZ || tr.keys.empty()) continue;
+        const auto it = guidToNode.find(tr.targetGuid);
+        if (it == guidToNode.end()) continue;
+        editor::anim_edit::TimedGraphAxisTrack ref{};
+        ref.nodeSlot = it->second;
+        ref.psrAxis = static_cast<u8>(tr.channel);
+        ref.keys = std::span<const anim::AxisKey>(&kSentinel, 1u);
+        trackRefs.push_back(ref);
+    }
+    editor::anim_edit::TimedGraphRequest req{};
+    req.mode = editor::anim_edit::TimedGraphMode::CameraLock;
+    req.cameraSlot = 0u;
+    req.nodes = nodes;
+    req.tracks = trackRefs;
+    editor::anim_edit::TimedGraphResult res{};
+    const bool owned = (editor::anim_edit::evaluateTimedGraph(req, res) == editor::anim_edit::Status::Ok) && res.cameraOwned;
     lock = {camId, structureRevision_, visibilityRevision_, animation_.revision(), owned};
     return owned;
 }

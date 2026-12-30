@@ -3,8 +3,10 @@
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
+#include "scene/animation_eval.hpp"
 
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -160,8 +162,12 @@ public:
     bool setEntityPsrKeysWithUndo(SceneStore& scene, EntityId id, f64 frame, InterpMode interp = InterpMode::CubicBezier);
     bool setEntitiesPsrKeysWithUndo(SceneStore& scene, std::span<const EntityId> ids, f64 frame, InterpMode interp = InterpMode::CubicBezier);
     bool setSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, f64 value, std::string_view propertyPath = {});
+    bool insertChannelKeyDeCasteljauWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, std::optional<f64> overrideVal = std::nullopt, std::string_view propertyPath = {});
     bool deleteSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, std::string_view propertyPath = {});
     bool deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityId id, f64 frame);
+
+    static std::vector<anim::AxisKey> toAxisKeys(std::span<const Keyframe> keys);
+    static std::vector<Keyframe>      fromAxisKeys(std::span<const anim::AxisKey> keys);
 
     // Evaluates all animated channels into SceneStore at `frame` (returns true if any entity/generator/material changed).
     // Optional `skipGuids` preserves explicit/manual transform overrides during history replay while still re-evaluating
@@ -173,10 +179,11 @@ public:
 
     // Advances fixed-60fps playback by `dtSec` and evaluates active tracks into SceneStore
     bool advancePlayback(SceneStore& scene, f64 dtSec);
-    void stopPlayback() { timeline_.playing = false; playbackAccumSec_ = 0.0; lastAdvanceWrappedLoop_ = false; }
-    void resetPlaybackClock() { playbackAccumSec_ = 0.0; lastAdvanceWrappedLoop_ = false; }
+    void stopPlayback() { timeline_.playing = false; playbackAccumSec_ = 0.0; lastAdvanceWrappedLoop_ = false; lastAdvanceSteppedFrame_ = false; lastAdvancePhysicsAction_ = 0u; }
+    void resetPlaybackClock() { playbackAccumSec_ = 0.0; lastAdvanceWrappedLoop_ = false; lastAdvanceSteppedFrame_ = false; lastAdvancePhysicsAction_ = 0u; }
     bool lastAdvanceWrappedLoop() const { return lastAdvanceWrappedLoop_; }
     bool lastAdvanceSteppedFrame() const { return lastAdvanceSteppedFrame_; }
+    u8   lastAdvancePhysicsAction() const { return lastAdvancePhysicsAction_; }
 
     // Evaluates animated parent / entity world transform chain at `frame` read-only (preserving shear & reflection)
     Mat4d evaluateParentWorldMm(const SceneStore& scene, EntityId id, f64 frame) const;
@@ -263,6 +270,7 @@ private:
     f64                           playbackAccumSec_ = 0.0;
     bool                          lastAdvanceWrappedLoop_ = false;
     bool                          lastAdvanceSteppedFrame_ = false;
+    u8                            lastAdvancePhysicsAction_ = 0u; // 0=None, 1=ResetAtZero, 2=StepOne
 };
 
 } // namespace frame

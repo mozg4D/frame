@@ -14,6 +14,7 @@
 #include "editor/copy_edit.hpp"
 #include "editor/convert_edit.hpp"
 #include "editor/material_edit.hpp"
+#include "editor/animation_edit.hpp"
 #include "scene/cloner.hpp"
 #include "scene/lighting.hpp"
 #include "scene/scene_frame.hpp"
@@ -1125,6 +1126,7 @@ public:
     // Shared Spline / Morph / Physics ownership resolution (handles SplinePatch parent -> child editable Spline!)
     EntityId resolveSplineSource(EntityId id) const;
     EntityId resolveMorphOwner(EntityId id) const;
+    bool     hasActiveMorphEditSession() const;
     bool     enterMorphEditSession(EntityId id);
     bool     exitMorphEditSession(EntityId id);
     bool     restoreAllSplinePhysicsToRest();
@@ -1220,6 +1222,11 @@ public:
     bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
     struct TimedTransform { Guid128 id; SceneFrame world; };
     std::vector<TimedTransform> sampleWorldTransforms(std::span<const EntityId> owners, f64 frame) const;
+    bool sampleTimedTrajectory(EntityId owner,
+                               std::optional<f64> queryFrame,
+                               u32 sampleCount,
+                               editor::anim_edit::TimedGraphResult& out,
+                               std::string* outError = nullptr) const;
     bool                  isTargetLinkValid(EntityId targetEntity, EntityId refEntity) const;
     bool                  validTargetGraph(EntityId owner, EntityId parent,
                                            std::optional<Guid128> reference = std::nullopt) const;

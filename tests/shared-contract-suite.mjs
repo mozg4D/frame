@@ -3059,6 +3059,92 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await rejected('stock.audit',{cutterAllowance:-1});
   });
 
+  add('animation/u6a-unified-timeline-curves-morph-physics','animation',async()=>{
+    // 1. Keyframe no-op preserves Redo stack and playhead
+    const mover=(await create('cube','U6Mover')).hash;
+    await call('animation.key',{id:mover,path:'position',frame:0,value:[0,0,0],interpolation:'soft'});
+    await call('animation.key',{id:mover,path:'position',frame:30,value:[100,0,0],interpolation:'soft'});
+    await history('undo');
+    const stBefore=await history('status');
+    check('U6a Undo creates Redo entry before no-op key',stBefore.redoDepth===1,stBefore);
+    await call('animation.key',{id:mover,path:'position',frame:0,value:[0,0,0],interpolation:'soft'});
+    const stAfter=await history('status');
+    check('U6a repeat identical animation.key is a no-op preserving Redo',stAfter.redoDepth===1,stAfter);
+    await history('redo');
+
+    // 2. Spatial tangent ratio edit + no-op Redo preservation + trajectory parity
+    await call('animation.key',{id:mover,path:'position',frame:15,value:[50,25,0],interpolation:'soft'});
+    await call('animation.tangent',{id:mover,frame:15,side:'out',vector:[20,0,0]});
+    const trj1=await call('animation.trajectory',{id:mover,frame:15});
+    const k15=trj1.keys?.find(k=>k.frame===15);
+    check('U6a trajectory exposes position key and edited out tangent',
+      !!k15&&closeVector(k15.out,[20,0,0],1e-4)&&closeVector(trj1.sample?.position,[50,25,0],1e-4),trj1);
+    const samp15=await call('animation.sampleTransforms',{ids:[mover],timeSec:15/60});
+    check('U6a sampleTransforms agrees with trajectory at t=0.25s',
+      closeVector(samp15.objects?.[0]?.world?.slice(12,15),[50,25,0],1e-4),samp15);
+
+    // 3. Camera Target PSR lock on animated driver
+    const cam=(await create('render','U6Cam')).hash;
+    await call('transform.apply',{ids:[cam],position:[0,0,200]});
+    const tgt=(await create('target','U6Aim',{parent:mover,params:{object:cam}})).hash;
+    check('U6a Target created aiming camera at animated mover',typeof tgt==='string');
+    const camSamp=await call('animation.sampleTransforms',{ids:[cam],timeSec:0.5});
+    check('U6a sampleTransforms evaluates Target-constrained camera at t=0.5s',
+      camSamp.objects?.length===1&&camSamp.objects[0].world?.length===16&&camSamp.objects[0].world[0]>0.3&&camSamp.objects[0].world[2]<-0.5,camSamp);
+
+    // 4. Curves view validation (duplicate axes rejected, distinct 2D accepted)
+    await call('scene.select',{ids:[mover]});
+    await call('curves.view',{open:true,mode:'time'});
+    await rejected('curves.view',{mode:'2d',axes:[0,0]});
+    const cv=await call('curves.view',{open:true,mode:'2d',axes:[0,1],fit:true});
+    check('U6a curves.view accepts distinct 2D axes',cv.mode==='2d',cv);
+    await call('curves.view',{open:false});
+
+    // 5. Morph Edit isolation: timeline capped <= 100 and sampleTransforms BUSY
+    const morphed=(await create('cube','U6Morph')).hash;
+    await call('scene.convert',{id:morphed});
+    await call('morph.edit',{id:morphed,action:'create'});
+    await call('morph.edit',{id:morphed,action:'add',name:'PoseA'});
+    await call('morph.edit',{id:morphed,action:'mode',mode:'Edit'});
+    await rejected('animation.seek',{frame:101,includeObjects:false});
+    const busyErr=await rejected('animation.sampleTransforms',{ids:[mover],timeSec:0.25});
+    check('U6a sampleTransforms rejects with BUSY during Morph Edit',busyErr?.code==='BUSY'||/morph|busy/i.test(busyErr?.message||''),busyErr);
+    await call('morph.edit',{id:morphed,action:'mode',mode:'Solve'});
+    const postMorphSamp=await call('animation.sampleTransforms',{ids:[mover],timeSec:0.25});
+    check('U6a sampleTransforms succeeds after exiting Morph Edit',postMorphSamp.objects?.length===1,postMorphSamp);
+
+    // 6. Physics configure no-op preserves Redo + seek>0 does not step physics + seek 0 resets
+    const physSq=(await create('square','U6Phys')).hash;
+    await call('scene.convert',{id:physSq});
+    await call('physics.configure',{id:physSq,enabled:true,defaultMass:1,gravity:[0,-100,0],damping:0,substeps:1});
+    const step1=await call('physics.step',{id:physSq,dt:0.25});
+    check('U6a physics.step advances simulation',step1.step===1&&step1.maxDisplacement>1,step1);
+    await call('animation.seek',{frame:10,includeObjects:false});
+    const afterSeek10=await call('physics.inspect',{id:physSq});
+    check('U6a seeking to frame>0 never steps physics',afterSeek10.step===1,afterSeek10);
+    await call('animation.seek',{frame:0,includeObjects:false});
+    const afterSeek0=await call('physics.inspect',{id:physSq});
+    check('U6a seeking to frame 0 resets physics state',afterSeek0.step===0,afterSeek0);
+    await call('physics.configure',{id:physSq,substeps:2});
+    await history('undo');
+    const physRedoBefore=await history('status');
+    await call('physics.configure',{id:physSq,enabled:true,defaultMass:1,gravity:[0,-100,0],damping:0,substeps:1});
+    const physRedoAfter=await history('status');
+    check('U6a physics.configure no-op preserves Redo stack',physRedoAfter.redoDepth===physRedoBefore.redoDepth&&physRedoAfter.redoDepth>=1,physRedoAfter);
+    // Float64 mm<->m round-trip NoOp check (0.3 * 0.001 * 1000.0)
+    await call('physics.configure',{id:physSq,groundY:0.3});
+    await call('physics.configure',{id:physSq,groundY:0.6});
+    await history('undo');
+    const physRoundBefore=await history('status');
+    await call('physics.configure',{id:physSq,groundY:0.3});
+    const physRoundAfter=await history('status');
+    check('U6a physics.configure mm<->m round-trip NoOp preserves Redo',physRoundAfter.redoDepth===physRoundBefore.redoDepth&&physRoundAfter.redoDepth>=1,physRoundAfter);
+    await call('physics.configure',{id:physSq,groundY:null});
+    await roundtrip();
+    const afterRt=await call('physics.inspect',{id:physSq});
+    check('U6a physics config survives HASH roundtrip',afterRt.config?.substeps===1&&afterRt.config?.defaultMass===1,afterRt);
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){
