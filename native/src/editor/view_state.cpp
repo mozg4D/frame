@@ -12,18 +12,6 @@
 namespace frame::editor::view {
 namespace {
 
-constexpr std::array<std::string_view, 9> kShadingTokens{
-    "solid",
-    "wireframe",
-    "solid-wire",
-    "isoparms",
-    "solid-isoparms",
-    "off",
-    "render",
-    "render-wire",
-    "render-isoparms",
-};
-
 std::string toLowerAscii(std::string_view s) {
     std::string out(s.size(), '\0');
     for (size_t i = 0u; i < s.size(); ++i) {
@@ -37,15 +25,6 @@ bool finiteVec(const Vec3d& v) noexcept {
 }
 
 } // namespace
-
-std::string_view shadingToken(ShadingHashCode code) noexcept {
-    const u8 idx = static_cast<u8>(code);
-    return kShadingTokens[idx < kShadingCount ? idx : 4u];
-}
-
-std::string_view shadingTokenFromSaved(u8 savedCode) noexcept {
-    return kShadingTokens[shadingSavedToHash(savedCode)];
-}
 
 bool parseShadingMode(std::string_view raw, bool allowLegacyAliases,
                       ShadingHashCode& outHash, u8& outSaved) noexcept {

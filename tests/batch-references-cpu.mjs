@@ -50,7 +50,7 @@ const {call,preflightBatch} = new Function('FrameWasmCore','runtime','reset','no
   const window={dispatchEvent(e){hooks.listener?.(e.detail);}};
   const CustomEvent=class {constructor(type,{detail}){this.detail=detail;}};
   const settle=async()=>{},settleDocument=settle;
-  let tail=Promise.resolve(), sequence=0, nativeIOBusy=false, undoBusy=false, frameUITransaction=0;
+  let tail=Promise.resolve(), sequence=0, nativeIOBusy=false, undoBusy=false, frameUITransaction=0, frameAtomicHistory=null;
   let numericSession=null, treeGesture=null, boxDrag=null, drag=null;
   ${part('let documentationWindow=null;', 'async function settleDocument')}
   ${part('const fail=(code,message)=>', "register('tag.list'")}

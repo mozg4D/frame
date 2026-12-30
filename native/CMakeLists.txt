@@ -432,6 +432,7 @@ endfunction()
 
 add_executable(frame_hub
     src/mcp_hub/main.cpp
+    src/editor/command_catalog.cpp
 )
 set_target_properties(frame_hub PROPERTIES OUTPUT_NAME "frame-hub")
 target_link_libraries(frame_hub PRIVATE

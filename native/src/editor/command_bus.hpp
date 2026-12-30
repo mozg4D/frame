@@ -119,10 +119,6 @@ public:
     using Handler = std::function<CommandResult(const CommandArgs&)>;
 
     void registerCommand(CommandSchema schema, Handler handler);
-    // The host may supply an implementation without redeclaring a portable command.
-    void attachHandler(const std::string& name, Handler handler) {
-        registry_.at(name).handler = std::move(handler);
-    }
     bool hasCommand(std::string_view name) const;
     const CommandSchema* schema(const std::string& name) const;
 
@@ -291,6 +287,12 @@ struct HostRenderRuntime {
                        HostWorklistStats& outWorklist, u32& outW, u32& outH)> measureFrames;
 };
 
+struct HostUvWindowRuntime {
+    std::function<bool()> openOrFocus;
+    std::function<void()> close;
+    std::function<bool()> isOpen;
+};
+
 struct HostViewportAccessor {
     std::function<bool(ViewportCamera& outCam, u32& outW, u32& outH)> getActive;
     std::function<void(const ViewportCamera& cam)>                    setActive;
@@ -322,6 +324,7 @@ struct HostViewportAccessor {
     std::shared_ptr<HostProgramRuntime> programs;
     std::shared_ptr<HostViewRuntime>    view;
     std::shared_ptr<HostRenderRuntime>  render;
+    std::shared_ptr<HostUvWindowRuntime> uvWindow;
 };
 
 CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,

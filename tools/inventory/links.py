@@ -1316,6 +1316,23 @@ def require_render_diagnostics_links(pc, web, objects, functions, exports, refs)
                 wasmNormalsOct16Standalone='frame::editor::diag::evaluateNormalsOct16' in web)
 
 
+def require_collab_contract_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 collaboration state machine and app.describe metadata linkage."""
+    abis = ('frame_wasm_collab_v1', 'frame_wasm_app_describe_v1')
+    needed_objs = {'collab_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_tools.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects or not set(abis) <= linked):
+        raise ValueError('Missing portable collab_contract / app.describe link evidence')
+    return dict(desktop='frame::editor::collab::CollabStore::beginRun',
+                implementation='frame::editor::collab::CollabStore::beginRun',
+                wasmExports=list(abis),
+                desktopBeginRunStandalone='frame::editor::collab::CollabStore::beginRun' in pc,
+                desktopClaimStandalone='frame::editor::collab::CollabStore::claim' in pc,
+                desktopDescribeStandalone='frame::editor::collab::appDescribeMeta' in pc,
+                wasmBeginRunStandalone='frame::editor::collab::CollabStore::beginRun' in web,
+                wasmClaimStandalone='frame::editor::collab::CollabStore::claim' in web)
+
+
 def require_replica_eval_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 replica graph, relative frames, cofactor, dirty closure, pick and diagnostics linkage."""
     # Single-caller helpers in replica_graph.cpp may fold under MSVC LTCG.
@@ -1646,6 +1663,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    fieldDescriptorBatch=require_field_descriptor_batch_links(pc, web, objects, functions, exports, refs),
                    viewState=require_view_state_links(pc, web, objects, functions, exports, refs),
                    renderDiagnostics=require_render_diagnostics_links(pc, web, objects, functions, exports, refs),
+                   collabContract=require_collab_contract_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

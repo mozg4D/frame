@@ -27,6 +27,8 @@ using f64 = double;
 
 constexpr u32 kInvalidU32 = 0xFFFFFFFFu;
 constexpr u64 kInvalidU64 = 0xFFFFFFFFFFFFFFFFull;
+// The next integer frame must remain distinct in binary64 and in JavaScript.
+inline constexpr f64 kMaxExactTimelineFrame = 9007199254740991.0;
 
 namespace detail {
 // SplitMix64 finalizer shared by the stable seed generator and in-memory index.

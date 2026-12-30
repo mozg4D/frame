@@ -1,5 +1,6 @@
 #include "frame_ai_internal.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/collab_contract.hpp"
 #include "editor/fields_contract.hpp"
 #include "editor/scene_control_contract.hpp"
 #include "scene/scene_store_internal.hpp"
@@ -8,30 +9,14 @@ namespace frame::editor::ai_detail {
 
 namespace {
 
-constexpr size_t historyBytes = 4u * 1024u * 1024u;
-
-FrameValue failure(const CollabFailure& e) {
-    return reply::record({{"code", e.code}, {"message", e.message}});
+FrameValue failureValue(const collab::FailureInfo& e) {
+    auto out = reply::record({{"code", e.code}, {"message", e.message}});
+    if (e.completed) reply::field(out, "completed", true);
+    return out;
 }
 
-size_t eventBytes(const CollabEvent& ev) {
-    size_t n = sizeof(ev) + ev.sessionId.size() + ev.toSessionId.size() + ev.type.size() + ev.documentId.size();
-    const auto add = [&](const auto& items) { for (const auto& s : items) n += sizeof(s) + s.size(); };
-    std::visit([&](const auto& d) {
-        if constexpr (requires { d.name; }) n += d.name.size();
-        if constexpr (requires { d.id; }) n += d.id.size();
-        if constexpr (requires { d.task; }) n += d.task.size();
-        if constexpr (requires { d.text; }) n += d.text.size();
-        if constexpr (requires { d.roots; }) add(d.roots);
-        if constexpr (requires { d.claims; }) add(d.claims);
-        if constexpr (requires { d.targets; }) { n += d.request.size() + d.code.size(); add(d.targets); }
-        if constexpr (requires { d.error; }) if (d.error) n += d.error->code.size() + d.error->message.size();
-    }, ev.detail);
-    return n;
-}
-
-FrameValue eventValue(const CollabEvent& ev) {
-    using Event = CollabEvent;
+FrameValue eventValue(const collab::EventRecord& ev) {
+    using Event = collab::EventRecord;
     using namespace reply;
     auto out = record({{"cursor", ev.cursor}, {"time", ev.timeMs}, {"type", ev.type}, {"document", ev.documentId}});
     if (!ev.sessionId.empty()) field(out, "session", ev.sessionId);
@@ -70,7 +55,7 @@ FrameValue eventValue(const CollabEvent& ev) {
             static_assert(std::is_same_v<T, Event::Request>);
             field(out, "requestId", d.id);
             field(out, "name", d.name);
-            if (d.error) field(out, "error", failure(*d.error));
+            if (d.error) field(out, "error", failureValue(*d.error));
             else if (ev.type == "request.complete") field(out, "error", nullptr);
         }
     }, ev.detail);
@@ -81,6 +66,16 @@ i64 integer(const CommandArgs& args, const char* key, i64 fallback) {
     const auto* n = CommandBus::getArg<i64>(args, key);
     return n ? *n : fallback;
 }
+
+std::string payloadKey(std::string_view sid, std::string_view reqId) {
+    std::string k;
+    k.reserve(sid.size() + 1u + reqId.size());
+    k.append(sid);
+    k.push_back('\0');
+    k.append(reqId);
+    return k;
+}
+
 } // namespace
 
 void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
@@ -88,58 +83,23 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
     auto readDouble = makeReadDouble();
 
     // =========================================================================
-    // 13. Full Canonical Collaboration Coordination (`collab.*`, index.html:46718-46784, BUG-C001)
+    // 13. Full Canonical Collaboration Coordination (`collab.*`, backed by collab::CollabStore)
     // =========================================================================
-    state->collabStreamId = scene.allocateFreshGuid().toHex();
-    state->collabDocId    = scene.allocateFreshGuid().toHex();
-    state->collabDocEpoch = state->collabDocId;
-    state->collabObservedEpoch = state->collabDocEpoch;
+    state->collabDocId          = scene.allocateFreshGuid().toHex();
+    state->collabDocEpoch       = state->collabDocId;
     state->collabObservedDocGen = scene.documentGeneration();
+    state->collabStore.reset(scene.allocateFreshGuid().toHex(),
+                             collab::DocumentStamp{state->collabDocId, state->collabDocEpoch, 0u, true});
+    state->collabPayloads.clear();
 
     auto nowMs = []() -> i64 {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch()).count();
     };
-    auto emitCollabEvent = [state, nowMs](const std::string& type, const std::string& sess,
-                                          const std::string& toSess, CollabEvent::Detail detail) {
-        CollabEvent ev{};
-        ev.cursor      = ++state->collabEventCursor;
-        ev.timeMs      = nowMs();
-        ev.type        = type;
-        ev.documentId  = state->collabDocId;
-        ev.sessionId   = sess;
-        ev.toSessionId = toSess;
-        ev.detail      = std::move(detail);
-        ev.retainedBytes = eventBytes(ev);
-        state->collabEventBytes += ev.retainedBytes;
-        state->collabEvents.push_back(std::move(ev));
-        while (state->collabEvents.size() > 1 && state->collabEventBytes > historyBytes) {
-            state->collabEventBytes -= state->collabEvents.front().retainedBytes;
-            state->collabEvents.pop_front();
+    auto pruneEvicted = [state](const std::vector<collab::RetainedKey>& evicted) {
+        for (const auto& k : evicted) {
+            state->collabPayloads.erase(payloadKey(k.sessionId, k.requestId));
         }
-    };
-    auto dropCollabSession = [state, emitCollabEvent](const std::string& sid, const std::string& reason) {
-        // Only the bounded payload queue borrows records. Drop its references
-        // before erasing the session and its lifetime request-ID reservations.
-        std::erase_if(state->collabResults, [&](const auto& item) {
-            if (item.first->id != sid) return false;
-            state->collabResultBytes -= item.second->payloadBytes;
-            return true;
-        });
-        state->collabSessions.erase(sid);
-        state->collabSessionOrder.erase(
-            std::remove(state->collabSessionOrder.begin(), state->collabSessionOrder.end(), sid),
-            state->collabSessionOrder.end());
-        for (auto it = state->collabClaimOrder.begin(); it != state->collabClaimOrder.end();) {
-            auto cit = state->collabClaims.find(*it);
-            if (cit == state->collabClaims.end() || cit->second.sessionId == sid) {
-                if (cit != state->collabClaims.end()) state->collabClaims.erase(cit);
-                it = state->collabClaimOrder.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        emitCollabEvent("participant.left", sid, "", CollabEvent::Departure{reason});
     };
     // A single observation token backs both fields and collaboration. Multiple
     // dirty counters can change in one edit. A successful no-op changes none.
@@ -170,57 +130,34 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         } else ++state->fieldCasGeneration;
         return state->fieldCasGeneration;
     };
-    auto syncCollab = [state, nowMs, emitCollabEvent, dropCollabSession, fieldGeneration]() {
+    auto currentDocStamp = [state, fieldGeneration]() -> collab::DocumentStamp {
         const auto rev = fieldGeneration();
         const auto docGen = state->fieldObservedRevisions[0];
         if (docGen != state->collabObservedDocGen) {
             state->collabObservedDocGen = docGen;
             state->collabDocId = state->collabDocEpoch;
-            const auto released = state->collabClaims.size();
-            state->collabClaims.clear();
-            state->collabClaimOrder.clear();
-            emitCollabEvent("document.changed", "", "", CollabEvent::Replaced{released});
-        } else if (rev != state->collabObservedRev || state->collabObservedEpoch != state->collabDocEpoch) {
-            emitCollabEvent("scene.observed", "", "", CollabEvent::Observed{state->collabDocEpoch, rev});
         }
-        state->collabObservedRev = rev;
-        state->collabObservedEpoch = state->collabDocEpoch;
-        const i64 now = nowMs();
-        std::vector<std::string> expired;
-        for (const auto& [sid, s] : state->collabSessions) {
-            if (s.pending == 0u && s.expiresAtMs <= now) expired.push_back(sid);
+        return collab::DocumentStamp{state->collabDocId, state->collabDocEpoch, rev, true};
+    };
+    auto syncCollab = [state, nowMs, currentDocStamp, pruneEvicted]() {
+        std::vector<collab::RetainedKey> evicted;
+        state->collabStore.sync(currentDocStamp(), nowMs(), &evicted);
+        pruneEvicted(evicted);
+    };
+    auto collectOwners = [&scene]() -> std::vector<collab::OwnerRow> {
+        const u32 n = scene.count();
+        std::vector<collab::OwnerRow> rows;
+        rows.reserve(n);
+        for (u32 i = 0u; i < n; ++i) {
+            const EntityId eid = scene.entityIds()[i];
+            const EntityId pid = scene.parentOf(eid);
+            std::string pHex;
+            if (pid.isValid() && scene.isAlive(pid)) {
+                pHex = scene.guids()[scene.toDense(pid)].toHex();
+            }
+            rows.push_back({scene.guids()[i].toHex(), std::move(pHex)});
         }
-        for (const auto& sid : expired) dropCollabSession(sid, "expired");
-    };
-    bus.observeApiCommand = [state, syncCollab, emitCollabEvent](std::string_view name,
-            std::span<const std::string_view> targets, const CommandResult* result) {
-        syncCollab();
-        const auto* actor = state->collabActor;
-        CollabEvent::Command event{std::string(name), actor ? actor->requestId : "", {}, {}};
-        event.targets.assign(targets.begin(), targets.end());
-        if (result && !result->ok) event.code = result->code ? result->code : "COMMAND_FAILED";
-        emitCollabEvent(!result ? "command.started" : result->ok ? "command.completed" : "command.failed",
-                        actor ? actor->sessionId : "", "", std::move(event));
-    };
-    auto collabStatePrefix = [state]() {
-        return reply::record({{"stream", state->collabStreamId}, {"cursor", state->collabEventCursor},
-            {"document", reply::record({{"id", state->collabDocId}, {"epoch", state->collabDocEpoch},
-                {"revision", state->fieldCasGeneration}, {"ready", true}})},
-            {"policy", reply::record({{"defaultTTLSeconds", 1800}, {"eventHistory", historyBytes / 256},
-                {"resultHistory", historyBytes / 128}, {"eventBytes", historyBytes}, {"resultBytes", historyBytes},
-                {"singleResultBytes", historyBytes}, {"advisory", true}})}});
-    };
-    auto formatParticipant = [](const CollabSession& s) {
-        return reply::record({{"id", s.id}, {"name", s.name}, {"task", s.task},
-            {"lastSeenAt", s.lastSeenMs}, {"expiresAt", s.expiresAtMs}, {"pending", s.pending}});
-    };
-    auto ownerHashExists = [&scene](const std::string& token) -> bool {
-        if (token == "scene") return true;
-        if (auto g = Guid128::fromHex(token)) return scene.findByGuid(*g).isValid();
-        char* end = nullptr;
-        const unsigned long raw = std::strtoul(token.c_str(), &end, 10);
-        if (end && end != token.c_str() && *end == '\0') return scene.isAlive(EntityId{static_cast<u32>(raw)});
-        return false;
+        return rows;
     };
     auto normalizeOwnerToken = [&scene](const std::string& token) -> std::string {
         if (token == "scene") return "scene";
@@ -233,111 +170,89 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         }
         return token;
     };
-    auto claimCovers = [&scene](const CollabClaim& c, const std::string& hash) -> bool {
-        for (const auto& r : c.roots) {
-            if (r == "scene" || r == hash) return true;
-        }
-        if (!c.descendants || hash == "scene") return false;
-        auto g = Guid128::fromHex(hash);
-        if (!g) return false;
-        EntityId cur = scene.findByGuid(*g);
-        size_t remaining = scene.guids().size();
-        while (remaining && cur.isValid() && scene.isAlive(cur)) {
-            --remaining;
-            cur = scene.parentOf(cur);
-            if (!cur.isValid() || !scene.isAlive(cur)) break;
-            const std::string ph = scene.guids()[scene.toDense(cur)].toHex();
-            for (const auto& r : c.roots) if (r == ph) return true;
-        }
-        return false;
-    };
-    auto claimsIntersect = [claimCovers](const CollabClaim& a, const CollabClaim& b) -> bool {
-        for (const auto& id : a.roots) if (claimCovers(b, id)) return true;
-        for (const auto& id : b.roots) if (claimCovers(a, id)) return true;
-        return false;
-    };
-    auto formatClaim = [ownerHashExists](const CollabClaim& c) {
-        auto missing = reply::array();
-        for (const auto& r : c.roots) if (r != "scene" && !ownerHashExists(r)) reply::item(missing, r);
-        return reply::record({{"id", c.id}, {"session", c.sessionId}, {"roots", reply::list(c.roots)},
-            {"descendants", c.descendants}, {"task", c.task}, {"createdAt", c.createdAtMs}, {"missing", std::move(missing)}});
-    };
-    auto formatReceipt = [](const CollabRequestRecord& r, const std::string& sid, const std::string& reqId, bool include) {
-        auto out = CommandResult::fields({{"session", sid}, {"requestId", reqId}, {"name", r.name},
-            {"document", r.documentId}, {"finalDocument", r.finalDocumentId.empty() ? r.documentId : r.finalDocumentId},
-            {"state", r.error ? "failed" : "complete"}, {"startedAt", r.startedAtMs}, {"finishedAt", r.finishedAtMs},
-            {"resultAvailable", r.resultAvailable}});
-        if (r.error) reply::field(out.value->root, "error", failure(*r.error));
-        else if (include && r.resultAvailable && r.result) out.value->attach("result", r.result);
-        return out;
-    };
-    auto retainResult = [state](CollabSession& session, CollabRequestRecord& record) {
-        record.payloadBytes = record.result ? record.result->freeze(historyBytes)
-            : sizeof(CollabRequestRecord) + record.error->message.size() + record.error->code.size();
-        if (record.payloadBytes > historyBytes) {
-            record.resultAvailable = false;
-            record.result.reset();
-            return;
-        }
-        state->collabResults.emplace_back(&session, &record);
-        state->collabResultBytes += record.payloadBytes;
-        while (state->collabResultBytes > historyBytes) {
-            auto& old = *state->collabResults.front().second;
-            state->collabResults.pop_front();
-            state->collabResultBytes -= old.payloadBytes;
-            old.resultAvailable = false;
-            old.result.reset();
-        }
-    };
-
-    const auto validText = [](std::string_view value, bool allowBlank = false) {
-        return wellFormedUtf16Length(value).has_value() && (allowBlank || !SceneDocStore::isWhitespaceOnly(value));
-    };
-    // Direct bus clients supply a serialized JSON array for this Any parameter.
-    // Neither a malformed filter nor a non-string item may widen a claim.
-    const auto readRoots = [ownerHashExists, normalizeOwnerToken](const CommandArgs& args, CollabClaim& out,
-                                                                   bool distinct) -> CommandResult {
+    auto readIdStrings = [normalizeOwnerToken](const CommandArgs& args, std::vector<std::string>& out) -> CommandResult {
         const ValueArgument raw{args, "ids"};
         const auto& list = raw.value();
-        if (!raw || list.kind != FrameValue::Kind::Array ||
-            list.arrayVal.empty())
+        if (!raw || list.kind != FrameValue::Kind::Array || list.arrayVal.empty())
             return {false, "Provide one or more native hashes or scene", {}, "INVALID_ARGUMENT"};
-        std::unordered_set<std::string> seen;
-        out.roots.reserve(list.arrayVal.size());
+        out.clear();
+        out.reserve(list.arrayVal.size());
         for (const auto& token : list.arrayVal) {
             if (token.kind != FrameValue::Kind::String)
                 return {false, "Claim IDs must be strings", {}, "INVALID_ARGUMENT"};
-            if (!ownerHashExists(token.strVal)) return {false, "Claim object not found: " + token.strVal, {}, "NOT_FOUND"};
-            auto root = normalizeOwnerToken(token.strVal);
-            if (distinct && !seen.insert(root).second) return {false, "Duplicate claim id", {}, "INVALID_ARGUMENT"};
-            out.roots.push_back(std::move(root));
+            out.push_back(normalizeOwnerToken(token.strVal));
         }
         return {true, ""};
+    };
+
+    bus.observeApiCommand = [state, nowMs, currentDocStamp, pruneEvicted](std::string_view name,
+            std::span<const std::string_view> targets, const CommandResult* result) {
+        const auto* actor = state->collabActor;
+        const auto phase = !result ? collab::CommandPhase::Started
+                         : result->ok ? collab::CommandPhase::Completed
+                         : collab::CommandPhase::Failed;
+        const std::string_view errCode = (result && !result->ok)
+            ? std::string_view(result->code ? result->code : "COMMAND_FAILED")
+            : std::string_view{};
+        std::vector<collab::RetainedKey> evicted;
+        state->collabStore.observeCommand(
+            currentDocStamp(), phase, name,
+            actor ? std::string_view(actor->sessionId) : std::string_view{},
+            actor ? std::string_view(actor->requestId) : std::string_view{},
+            targets, errCode, nowMs(), &evicted);
+        pruneEvicted(evicted);
+    };
+
+    auto collabStatePrefix = [state]() {
+        const auto& d = state->collabStore.document();
+        return reply::record({{"stream", state->collabStore.streamId()}, {"cursor", state->collabStore.cursor()},
+            {"document", reply::record({{"id", d.id}, {"epoch", d.epoch},
+                {"revision", d.revision}, {"ready", d.ready}})},
+            {"policy", reply::record({{"defaultTTLSeconds", collab::kDefaultTtlSeconds},
+                {"eventHistory", collab::kEventHistory}, {"resultHistory", collab::kResultHistory},
+                {"eventBytes", collab::kHistoryBytes}, {"resultBytes", collab::kHistoryBytes},
+                {"singleResultBytes", collab::kHistoryBytes}, {"advisory", collab::kAdvisory}})}});
+    };
+    auto formatParticipant = [](const collab::SessionRecord& s) {
+        return reply::record({{"id", s.id}, {"name", s.name}, {"task", s.task},
+            {"lastSeenAt", s.lastSeenMs}, {"expiresAt", s.expiresAtMs}, {"pending", s.pending}});
+    };
+    auto formatClaim = [](const collab::ClaimView& cv) {
+        return reply::record({{"id", cv.claim.id}, {"session", cv.claim.sessionId},
+            {"roots", reply::list(cv.claim.roots)}, {"descendants", cv.claim.descendants},
+            {"task", cv.claim.task}, {"createdAt", cv.claim.createdAtMs},
+            {"missing", reply::list(cv.missing)}});
+    };
+    auto formatReceipt = [](const collab::RequestRecord& r, const std::string& sid,
+                            const std::string& reqId, const std::shared_ptr<reply::Data>& payload,
+                            bool include) {
+        auto out = CommandResult::fields({{"session", sid}, {"requestId", reqId}, {"name", r.name},
+            {"document", r.documentId}, {"finalDocument", r.finalDocumentId.empty() ? r.documentId : r.finalDocumentId},
+            {"state", r.state == collab::RequestState::Failed ? "failed" : "complete"},
+            {"startedAt", r.startedAtMs}, {"finishedAt", r.finishedAtMs},
+            {"resultAvailable", r.resultAvailable}});
+        if (r.error) reply::field(out.value->root, "error", failureValue(*r.error));
+        else if (include && r.resultAvailable && payload) out.value->attach("result", payload);
+        return out;
     };
 
     bus.registerCommand(
         {"collab.join", std::string(publicCommand("collab.join")->description),
          {{"name", ArgType::String, true}, {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
-        [&scene, state, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
-            syncCollab();
+        [&scene, state, nowMs, currentDocStamp, pruneEvicted, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
             const std::string& name = *CommandBus::getArg<std::string>(args, "name");
-            if (!validText(name)) return {false, "Expected a nonblank Unicode name", {}, "INVALID_ARGUMENT"};
             const std::string task = CommandBus::getArg<std::string>(args, "task") ? *CommandBus::getArg<std::string>(args, "task") : "";
-            if (!validText(task, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
-            const i64 ttl = integer(args, "ttlSeconds", 1800);
-            if (ttl < 1) return {false, "Expected positive ttlSeconds", {}, "INVALID_ARGUMENT"};
-            CollabSession s{};
-            s.id          = scene.allocateFreshGuid().toHex();
-            s.name        = name;
-            s.task        = task;
-            s.ttlSeconds = ttl;
-            s.renew(nowMs());
-            const std::string sid = s.id;
-            state->collabSessions[sid] = s;
-            state->collabSessionOrder.push_back(sid);
-            emitCollabEvent("participant.joined", sid, "", CollabEvent::Participant{s.name, s.task});
+            const i64 ttl = integer(args, "ttlSeconds", collab::kDefaultTtlSeconds);
+            collab::SessionRecord part{};
+            std::string err;
+            std::vector<collab::RetainedKey> evicted;
+            const auto st = state->collabStore.join(
+                currentDocStamp(), scene.allocateFreshGuid().toHex(), name, task, ttl, nowMs(),
+                part, err, &evicted);
+            pruneEvicted(evicted);
+            if (st != collab::Status::Ok) return {false, err, {}, collab::statusErrorCode(st)};
             auto root = collabStatePrefix();
-            reply::field(root, "participant", formatParticipant(s));
+            reply::field(root, "participant", formatParticipant(part));
             return CommandResult::data(std::move(root));
         });
 
@@ -345,59 +260,56 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         {"collab.update", std::string(publicCommand("collab.update")->description),
          {{"session", ArgType::String, true}, {"name", ArgType::String, false},
           {"task", ArgType::String, false}, {"ttlSeconds", ArgType::Int, false}}},
-        [state, nowMs, syncCollab, emitCollabEvent, collabStatePrefix, formatParticipant, validText](const CommandArgs& args) -> CommandResult {
-            syncCollab();
+        [state, nowMs, currentDocStamp, pruneEvicted, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
-            auto it = state->collabSessions.find(sid);
-            if (it == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            auto& s = it->second;
-            // Validate all fields BEFORE mutating participant presence (P04)!
             const auto* nArg = CommandBus::getArg<std::string>(args, "name");
-            if (nArg && !validText(*nArg)) return {false, "Invalid name", {}, "INVALID_ARGUMENT"};
-            const auto* task = CommandBus::getArg<std::string>(args, "task");
-            if (task && !validText(*task, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
-            const auto newTtl = integer(args, "ttlSeconds", s.ttlSeconds);
-            if (newTtl < 1) return {false, "Expected positive ttlSeconds", {}, "INVALID_ARGUMENT"};
-            if (nArg) s.name = *nArg;
-            if (task) s.task = *task;
-            s.ttlSeconds = newTtl;
-            s.renew(nowMs());
-            emitCollabEvent("participant.updated", sid, "", CollabEvent::Participant{s.name, s.task});
+            const auto* tArg = CommandBus::getArg<std::string>(args, "task");
+            const auto* ttlArg = CommandBus::getArg<i64>(args, "ttlSeconds");
+            collab::SessionRecord part{};
+            std::string err;
+            std::vector<collab::RetainedKey> evicted;
+            const auto st = state->collabStore.update(
+                currentDocStamp(), sid,
+                nArg ? std::optional<std::string_view>(*nArg) : std::nullopt,
+                tArg ? std::optional<std::string_view>(*tArg) : std::nullopt,
+                ttlArg ? std::optional<i64>(*ttlArg) : std::nullopt,
+                nowMs(), part, err, &evicted);
+            pruneEvicted(evicted);
+            if (st != collab::Status::Ok) return {false, err, {}, collab::statusErrorCode(st)};
             auto root = collabStatePrefix();
-            reply::field(root, "participant", formatParticipant(s));
+            reply::field(root, "participant", formatParticipant(part));
             return CommandResult::data(std::move(root));
         });
 
     bus.registerCommand(
         {"collab.leave", std::string(publicCommand("collab.leave")->description),
          {{"session", ArgType::String, true}}},
-        [state, syncCollab, dropCollabSession](const CommandArgs& args) -> CommandResult {
-            syncCollab();
+        [state, nowMs, currentDocStamp, pruneEvicted](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
-            const bool existed = state->collabSessions.contains(sid);
-            if (existed) dropCollabSession(sid, "released");
+            std::vector<collab::RetainedKey> evicted;
+            const bool existed = state->collabStore.leave(currentDocStamp(), sid, nowMs(), &evicted);
+            pruneEvicted(evicted);
             return CommandResult::fields({{"left", existed}});
         });
 
     bus.registerCommand(
         {"collab.participants", std::string(publicCommand("collab.participants")->description),
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
-        [state, syncCollab, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
-            syncCollab();
-            const auto offset = static_cast<size_t>(std::max<i64>(integer(args, "offset", 0), 0));
-            const auto limit = static_cast<size_t>(std::max<i64>(integer(args, "limit", 100), 1));
-            const size_t total  = state->collabSessionOrder.size();
-            const size_t start = std::min(total, offset);
-            const size_t end = start + std::min(limit, total - start);
+        [state, nowMs, currentDocStamp, pruneEvicted, collabStatePrefix, formatParticipant](const CommandArgs& args) -> CommandResult {
+            std::vector<collab::RetainedKey> evicted;
+            auto page = state->collabStore.participants(
+                currentDocStamp(), integer(args, "offset", 0), integer(args, "limit", 100), nowMs(), &evicted);
+            pruneEvicted(evicted);
             auto root = collabStatePrefix();
             reply::field(root, "items", reply::array());
-            reply::field(root, "total", total);
-            if (end < total) reply::field(root, "nextOffset", end);
+            reply::field(root, "total", page.total);
+            if (page.nextOffset) reply::field(root, "nextOffset", *page.nextOffset);
             else reply::field(root, "nextOffset", nullptr);
             auto result = CommandResult::data(std::move(root));
-            result.value->view("items", end - start, [state, formatParticipant, start](size_t i, auto& item) {
-                item = formatParticipant(state->collabSessions.at(state->collabSessionOrder[start + i]));
-            });
+            result.value->bind(result.value->root, "items", std::move(page.items),
+                [formatParticipant](const collab::SessionRecord& item, auto& row) {
+                    row = formatParticipant(item);
+                });
             return result;
         });
 
@@ -405,37 +317,33 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         {"collab.claims", std::string(publicCommand("collab.claims")->description),
          {{"offset", ArgType::Int, false}, {"limit", ArgType::Int, false}, {"session", ArgType::String, false},
           {"ids", ArgType::Any, false}, {"descendants", ArgType::Bool, false}}},
-        [state, syncCollab, collabStatePrefix, readRoots, claimsIntersect, formatClaim](const CommandArgs& args) -> CommandResult {
-            syncCollab();
-            const auto offset = static_cast<size_t>(std::max<i64>(integer(args, "offset", 0), 0));
-            const auto limit = static_cast<size_t>(std::max<i64>(integer(args, "limit", 100), 1));
+        [state, nowMs, currentDocStamp, collectOwners, readIdStrings, pruneEvicted, collabStatePrefix, formatClaim](const CommandArgs& args) -> CommandResult {
             const std::string filterSess = CommandBus::getArg<std::string>(args, "session") ? *CommandBus::getArg<std::string>(args, "session") : "";
             const bool desc = CommandBus::getArg<bool>(args, "descendants") ? *CommandBus::getArg<bool>(args, "descendants") : true;
-            CollabClaim scope{};
-            scope.descendants = desc;
-            if (args.contains("ids")) {
-                if (auto result = readRoots(args, scope, false); !result.ok) return result;
-            } else scope.roots.push_back("scene");
-
-            std::vector<const CollabClaim*> matched;
-            for (const auto& cid : state->collabClaimOrder) {
-                auto it = state->collabClaims.find(cid);
-                if (it == state->collabClaims.end()) continue;
-                if (!filterSess.empty() && it->second.sessionId != filterSess) continue;
-                if (claimsIntersect(it->second, scope)) matched.push_back(&it->second);
+            std::vector<std::string> ids;
+            const bool hasIds = args.contains("ids");
+            if (hasIds) {
+                if (auto r = readIdStrings(args, ids); !r.ok) return r;
             }
-            const size_t total = matched.size();
-            const size_t start = std::min(total, offset);
-            const size_t end = start + std::min(limit, total - start);
+            const auto owners = collectOwners();
+            collab::ClaimsPage page{};
+            std::string err;
+            std::vector<collab::RetainedKey> evicted;
+            const auto st = state->collabStore.listClaims(
+                currentDocStamp(), filterSess, hasIds, ids, desc, owners,
+                integer(args, "offset", 0), integer(args, "limit", 100), nowMs(), page, err, &evicted);
+            pruneEvicted(evicted);
+            if (st != collab::Status::Ok) return {false, err, {}, collab::statusErrorCode(st)};
             auto root = collabStatePrefix();
             reply::field(root, "items", reply::array());
-            reply::field(root, "total", total);
-            if (end < total) reply::field(root, "nextOffset", end);
+            reply::field(root, "total", page.total);
+            if (page.nextOffset) reply::field(root, "nextOffset", *page.nextOffset);
             else reply::field(root, "nextOffset", nullptr);
             auto result = CommandResult::data(std::move(root));
-            result.value->view("items", end - start, [matched = std::move(matched), formatClaim, start](size_t i, auto& item) {
-                item = formatClaim(*matched[start + i]);
-            });
+            result.value->bind(result.value->root, "items", std::move(page.items),
+                [formatClaim](const collab::ClaimView& item, auto& row) {
+                    row = formatClaim(item);
+                });
             return result;
         });
 
@@ -443,136 +351,91 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         {"collab.claim", std::string(publicCommand("collab.claim")->description),
          {{"session", ArgType::String, true}, {"ids", ArgType::Any, true},
           {"task", ArgType::String, false}, {"descendants", ArgType::Bool, false}}},
-        [&scene, state, nowMs, syncCollab, emitCollabEvent, readRoots, claimsIntersect, formatClaim, validText](const CommandArgs& args) -> CommandResult {
-            syncCollab();
+        [&scene, state, nowMs, currentDocStamp, collectOwners, readIdStrings, pruneEvicted, formatClaim](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
-            auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            sit->second.renew(nowMs());
-
-            const auto* task = CommandBus::getArg<std::string>(args, "task");
-            if (task && !validText(*task, true)) return {false, "Invalid task", {}, "INVALID_ARGUMENT"};
-            CollabClaim c{};
-            if (auto result = readRoots(args, c, true); !result.ok) return result;
-            c.id          = scene.allocateFreshGuid().toHex();
-            c.sessionId   = sid;
-            c.descendants = CommandBus::getArg<bool>(args, "descendants") ? *CommandBus::getArg<bool>(args, "descendants") : true;
-            c.task        = task && !task->empty() ? *task : sit->second.task;
-            c.createdAtMs = nowMs();
-
-            std::vector<const CollabClaim*> overlaps;
-            for (const auto& cid : state->collabClaimOrder) {
-                auto it = state->collabClaims.find(cid);
-                if (it != state->collabClaims.end() && it->second.sessionId != sid && claimsIntersect(c, it->second)) {
-                    overlaps.push_back(&it->second);
-                }
-            }
-            const std::string cid = c.id;
-            state->collabClaims[cid] = c;
-            state->collabClaimOrder.push_back(cid);
-            emitCollabEvent("claim.created", sid, "", CollabEvent::Claimed{cid, c.task, c.roots.size(), c.roots});
-            const size_t count = overlaps.size();
-            auto result = CommandResult::fields({{"claim", formatClaim(c)}, {"advisory", true},
+            const auto* taskArg = CommandBus::getArg<std::string>(args, "task");
+            const bool desc = CommandBus::getArg<bool>(args, "descendants") ? *CommandBus::getArg<bool>(args, "descendants") : true;
+            std::vector<std::string> ids;
+            if (auto r = readIdStrings(args, ids); !r.ok) return r;
+            const auto owners = collectOwners();
+            collab::ClaimResult res{};
+            std::string err;
+            std::vector<collab::RetainedKey> evicted;
+            const auto st = state->collabStore.claim(
+                currentDocStamp(), sid, scene.allocateFreshGuid().toHex(), ids,
+                taskArg ? std::optional<std::string_view>(*taskArg) : std::nullopt,
+                desc, owners, nowMs(), res, err, &evicted);
+            pruneEvicted(evicted);
+            if (st != collab::Status::Ok) return {false, err, {}, collab::statusErrorCode(st)};
+            const size_t count = res.overlaps.size();
+            auto result = CommandResult::fields({{"claim", formatClaim(res.claim)}, {"advisory", collab::kAdvisory},
                 {"overlaps", reply::array()}, {"overlapCount", count}});
-            result.value->bind(result.value->root, "overlaps", std::move(overlaps), [formatClaim](const auto* item, auto& row) {
-                row = formatClaim(*item);
-            });
+            result.value->bind(result.value->root, "overlaps", std::move(res.overlaps),
+                [formatClaim](const collab::ClaimView& item, auto& row) {
+                    row = formatClaim(item);
+                });
             return result;
         });
 
     bus.registerCommand(
         {"collab.release", std::string(publicCommand("collab.release")->description),
          {{"session", ArgType::String, true}, {"claim", ArgType::String, false}}},
-        [state, nowMs, syncCollab, emitCollabEvent](const CommandArgs& args) -> CommandResult {
-            syncCollab();
+        [state, nowMs, currentDocStamp, pruneEvicted](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
-            auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            sit->second.renew(nowMs());
-
             const std::string targetClaim = CommandBus::getArg<std::string>(args, "claim") ? *CommandBus::getArg<std::string>(args, "claim") : "";
-            if (!targetClaim.empty()) {
-                auto cit = state->collabClaims.find(targetClaim);
-                if (cit != state->collabClaims.end() && cit->second.sessionId != sid) {
-                    return {false, "Only the participant that made this note can release it", {}, "NOT_OWNER"};
-                }
-            }
             std::vector<std::string> released;
-            for (auto it = state->collabClaimOrder.begin(); it != state->collabClaimOrder.end();) {
-                auto cit = state->collabClaims.find(*it);
-                if (cit != state->collabClaims.end() && cit->second.sessionId == sid &&
-                    (targetClaim.empty() || targetClaim == *it)) {
-                    released.push_back(*it);
-                    state->collabClaims.erase(cit);
-                    it = state->collabClaimOrder.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            if (!released.empty()) {
-                emitCollabEvent("claim.released", sid, "", CollabEvent::Released{released.size(), released});
-            }
+            std::string err;
+            std::vector<collab::RetainedKey> evicted;
+            const auto st = state->collabStore.release(
+                currentDocStamp(), sid, targetClaim, nowMs(), released, err, &evicted);
+            pruneEvicted(evicted);
+            if (st != collab::Status::Ok) return {false, err, {}, collab::statusErrorCode(st)};
             return CommandResult::fields({{"released", reply::list(released)}});
         });
 
     bus.registerCommand(
         {"collab.message", std::string(publicCommand("collab.message")->description),
          {{"session", ArgType::String, true}, {"to", ArgType::String, false}, {"text", ArgType::String, true}}},
-        [state, nowMs, syncCollab, emitCollabEvent, validText](const CommandArgs& args) -> CommandResult {
-            syncCollab();
+        [state, nowMs, currentDocStamp, pruneEvicted](const CommandArgs& args) -> CommandResult {
             const std::string& sid = *CommandBus::getArg<std::string>(args, "session");
-            auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            sit->second.renew(nowMs());
             const std::string& text = *CommandBus::getArg<std::string>(args, "text");
-            if (!validText(text)) return {false, "Expected a nonblank Unicode message", {}, "INVALID_ARGUMENT"};
             const std::string to = CommandBus::getArg<std::string>(args, "to") ? *CommandBus::getArg<std::string>(args, "to") : "";
-            if (!to.empty() && !state->collabSessions.contains(to)) return {false, "Recipient session not found", {}, "SESSION_EXPIRED"};
-            emitCollabEvent("message", sid, to, CollabEvent::Message{text});
-            return CommandResult::fields({{"cursor", state->collabEventCursor}, {"delivered", true}});
+            u64 msgCursor = 0u;
+            std::string err;
+            std::vector<collab::RetainedKey> evicted;
+            const auto st = state->collabStore.message(
+                currentDocStamp(), sid, to, text, nowMs(), msgCursor, err, &evicted);
+            pruneEvicted(evicted);
+            if (st != collab::Status::Ok) return {false, err, {}, collab::statusErrorCode(st)};
+            return CommandResult::fields({{"cursor", msgCursor}, {"delivered", true}});
         });
 
     bus.registerCommand(
         {"collab.events", std::string(publicCommand("collab.events")->description),
          {{"session", ArgType::String, false}, {"stream", ArgType::String, false},
           {"after", ArgType::Int, false}, {"limit", ArgType::Int, false}}},
-        [state, nowMs, syncCollab, collabStatePrefix](const CommandArgs& args) -> CommandResult {
-            syncCollab();
+        [state, nowMs, currentDocStamp, pruneEvicted, collabStatePrefix](const CommandArgs& args) -> CommandResult {
             const std::string sess = CommandBus::getArg<std::string>(args, "session") ? *CommandBus::getArg<std::string>(args, "session") : "";
-            if (!sess.empty()) {
-                auto sit = state->collabSessions.find(sess);
-                if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-                sit->second.renew(nowMs());
-            }
             const std::string reqStream = CommandBus::getArg<std::string>(args, "stream") ? *CommandBus::getArg<std::string>(args, "stream") : "";
-            const u64 reqAfter = static_cast<u64>(std::max<i64>(0, integer(args, "after", 0)));
-            const size_t limit = static_cast<size_t>(std::max<i64>(1, integer(args, "limit", 100)));
-            const bool reset   = (!reqStream.empty() && reqStream != state->collabStreamId) || (reqAfter > state->collabEventCursor);
-            const u64 after    = reset ? 0u : reqAfter;
-            const u64 oldest   = state->collabEvents.empty() ? (state->collabEventCursor + 1u) : state->collabEvents.front().cursor;
-            const bool truncated = (after + 1u < oldest);
-
-            std::vector<const CollabEvent*> page;
-            u64 nextCursor = state->collabEventCursor;
-            size_t visited = 0;
-            for (const auto& ev : state->collabEvents) {
-                if (ev.cursor <= after) continue;
-                nextCursor = ev.cursor;
-                // A private message advances the cursor without revealing its contents to observers.
-                if (ev.type != "message" || ev.toSessionId.empty() || (!sess.empty() && (ev.toSessionId == sess || ev.sessionId == sess)))
-                    page.push_back(&ev);
-                if (++visited >= limit) break;
-            }
+            collab::EventsPage page{};
+            std::string err;
+            std::vector<collab::RetainedKey> evicted;
+            const auto st = state->collabStore.readEvents(
+                currentDocStamp(), sess, reqStream,
+                integer(args, "after", 0), integer(args, "limit", 100), nowMs(), page, err, &evicted);
+            pruneEvicted(evicted);
+            if (st != collab::Status::Ok) return {false, err, {}, collab::statusErrorCode(st)};
             auto root = collabStatePrefix();
             reply::field(root, "events", reply::array());
-            reply::field(root, "nextCursor", nextCursor);
-            reply::field(root, "hasMore", nextCursor < state->collabEventCursor);
-            reply::field(root, "truncated", truncated);
-            reply::field(root, "reset", reset);
+            reply::field(root, "nextCursor", page.nextCursor);
+            reply::field(root, "hasMore", page.hasMore);
+            reply::field(root, "truncated", page.truncated);
+            reply::field(root, "reset", page.reset);
             auto result = CommandResult::data(std::move(root));
-            result.value->bind(result.value->root, "events", std::move(page), [](const CollabEvent* ev, auto& row) {
-                row = eventValue(*ev);
-            });
+            result.value->bind(result.value->root, "events", std::move(page.events),
+                [](const collab::EventRecord& ev, auto& row) {
+                    row = eventValue(ev);
+                });
             return result;
         });
 
@@ -580,28 +443,19 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
         {"collab.run", std::string(publicCommand("collab.run")->description),
          {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"name", ArgType::String, true},
           {"args", ArgType::Any, false}, {"document", ArgType::String, false}, {"expected", ArgType::Any, false}}},
-        [&bus, &scene, state, nowMs, syncCollab, emitCollabEvent, formatReceipt, retainResult, validText](const CommandArgs& args) -> CommandResult {
-            syncCollab();
+        [&bus, &scene, state, nowMs, currentDocStamp, pruneEvicted, formatReceipt](const CommandArgs& args) -> CommandResult {
             const std::string& sid   = *CommandBus::getArg<std::string>(args, "session");
             const std::string& reqId = *CommandBus::getArg<std::string>(args, "requestId");
             const std::string& name  = *CommandBus::getArg<std::string>(args, "name");
-            auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            {
-                auto& sess = sit->second;
-                sess.renew(nowMs());
-            }
-
-            if (!validText(reqId)) return {false, "Expected a nonblank Unicode request ID", {}, "INVALID_ARGUMENT"};
-            if (name.starts_with("collab."))
-                return {false, "Coordination calls do not need collab.run", {}, "INVALID_ARGUMENT"};
 
             const ValueArgument payload{args, "args"};
             const auto* pin = CommandBus::getArg<std::string>(args, "document");
             const ValueArgument expected{args, "expected"};
             if (args.contains("args") && payload.value().kind != FrameValue::Kind::Object)
                 return {false, "arguments.args must be object", {}, "INVALID_ARGUMENT"};
-            bool stale = false;
+            bool hasExpected = false;
+            std::string expEpoch;
+            i64 expRev = 0;
             if (args.contains("expected")) {
                 const auto& obj = expected.value();
                 if (!expected || obj.objectVal.size() != 2u)
@@ -611,45 +465,44 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 if (!epoch || epoch->kind != FrameValue::Kind::String || !rev || rev->kind != FrameValue::Kind::Double ||
                     !std::isfinite(rev->dblVal) || rev->dblVal < 0 || rev->dblVal > 9007199254740991. || std::trunc(rev->dblVal) != rev->dblVal)
                     return {false, "expected requires string epoch and non-negative safe integer revision", {}, "INVALID_ARGUMENT"};
-                stale = epoch->strVal != state->collabDocEpoch || static_cast<u64>(rev->dblVal) != state->fieldCasGeneration;
+                hasExpected = true;
+                expEpoch = epoch->strVal;
+                expRev   = static_cast<i64>(rev->dblVal);
             }
-            // A request identity ignores object member order but preserves array
-            // order, signed zero and absent vs empty pins. Hash the existing
-            // FrameValue array encoding without cloning the command tree.
+
             FrameValue selector, document, defaults{};
             selector.kind = FrameValue::Kind::String;
             selector.strVal = name;
             defaults.kind = FrameValue::Kind::Object;
             if (pin) { document.kind = FrameValue::Kind::String; document.strVal = *pin; }
             auto* input = payload.request() ? payload.request() : &defaults;
-            auto sig = [&] {
+            std::vector<u8> keyBytes;
+            {
                 const FrameValue* fields[]{&selector, input, &document, &expected.value()};
-                std::vector<u8> bytes;
-                if (!hash::encodeFrameValueKey(fields, bytes)) return std::string{};
-                return sha256Hex(bytes.data(), bytes.size());
-            }();
-            if (sig.empty()) return {false, "Invalid attributed arguments", {}, "INVALID_ARGUMENT"};
-            const auto rit = sit->second.requests.find(reqId);
-            if (rit != sit->second.requests.end()) {
-                if (rit->second.signature != sig)
-                    return {false, "Use the same request ID only for the same command and arguments", {}, "REQUEST_ID_REUSED"};
-                return formatReceipt(rit->second, sid, reqId, true);
+                if (!hash::encodeFrameValueKey(fields, keyBytes))
+                    return {false, "Invalid attributed arguments", {}, "INVALID_ARGUMENT"};
             }
-            if (pin && !pin->empty() && *pin != state->collabDocId)
-                return {false, "The document has been replaced; reread collaboration state", {}, "CONFLICT"};
 
-            CollabRequestRecord rec{};
-            rec.signature  = std::move(sig);
-            rec.name       = name;
-            rec.documentId = state->collabDocId;
-            rec.startedAtMs = nowMs();
-            emitCollabEvent("request.queued", sid, "", CollabEvent::Request{reqId, name, {}});
+            collab::BeginRunResult beg{};
+            std::string err;
+            std::vector<collab::RetainedKey> evicted;
+            const auto st = state->collabStore.beginRun(
+                currentDocStamp(), sid, reqId, name, keyBytes,
+                pin != nullptr, pin ? std::string_view(*pin) : std::string_view{},
+                hasExpected, expEpoch, expRev, nowMs(), beg, err, &evicted);
+            pruneEvicted(evicted);
+            if (st != collab::Status::Ok) return {false, err, {}, collab::statusErrorCode(st)};
+            if (beg.kind == collab::BeginRunKind::ReplayReceipt) {
+                std::shared_ptr<reply::Data> cached;
+                if (auto pit = state->collabPayloads.find(payloadKey(sid, reqId)); pit != state->collabPayloads.end()) {
+                    cached = pit->second;
+                }
+                return formatReceipt(beg.receipt, sid, reqId, cached, true);
+            }
 
-            // A stale scene stamp is a failed *admitted* request, unlike a
-            // malformed stamp or a pin pointing at the wrong document.
             LocalCallStatus status;
-            ++sit->second.pending;
-            if (stale) {
+            std::shared_ptr<reply::Data> captured;
+            if (beg.stale) {
                 status.errorCode = "CONFLICT";
                 status.errorMessage = "Scene changed since observation; reread before editing";
             } else {
@@ -660,41 +513,47 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     ~RestoreActor() { owner.collabActor = previous; }
                 } restore{*state, state->collabActor};
                 state->collabActor = &actor;
-                status.capture = &rec.result;
+                status.capture = &captured;
                 executeCommand(name, input, bus, scene, &status);
             }
-            syncCollab();
-            rec.finishedAtMs = nowMs();
-            if (state->collabDocId != rec.documentId) rec.finalDocumentId = state->collabDocId;
-            if (!status.completed) rec.error = std::make_shared<CollabFailure>(std::move(status.errorCode), std::move(status.errorMessage));
-            // The first caller owns its answer even if it cannot be retained for a later poll.
-            auto response = formatReceipt(rec, sid, reqId, true);
-            emitCollabEvent(status.completed ? "request.complete" : "request.failed", sid, "",
-                            CollabEvent::Request{reqId, name, rec.error});
-            if (auto found = state->collabSessions.find(sid); found != state->collabSessions.end()) {
-                auto& session = found->second;
-                --session.pending;
-                session.renew(rec.finishedAtMs);
-                auto& saved = session.requests.emplace(reqId, std::move(rec)).first->second;
-                retainResult(session, saved);
+
+            const std::string_view errCodeView = status.errorCode ? std::string_view(status.errorCode) : std::string_view{};
+            const size_t payBytes = captured ? captured->freeze(collab::kHistoryBytes)
+                : (sizeof(collab::RequestRecord) + status.errorMessage.size() + errCodeView.size());
+            evicted.clear();
+            bool retained = false;
+            const auto rec = state->collabStore.finishRun(
+                currentDocStamp(), sid, reqId, status.completed,
+                errCodeView, status.errorMessage, false, payBytes, nowMs(), &evicted, &retained);
+            if (status.completed && captured && retained) {
+                state->collabPayloads[payloadKey(sid, reqId)] = captured;
             }
-            return response;
+            pruneEvicted(evicted);
+            // The first caller owns its answer even if payload exceeded retention budget.
+            return formatReceipt(rec, sid, reqId, captured, true);
         });
 
     bus.registerCommand(
         {"collab.request", std::string(publicCommand("collab.request")->description),
          {{"session", ArgType::String, true}, {"requestId", ArgType::String, true}, {"includeResult", ArgType::Bool, false}}},
-        [state, nowMs, syncCollab, formatReceipt](const CommandArgs& args) -> CommandResult {
-            syncCollab();
+        [state, nowMs, currentDocStamp, pruneEvicted, formatReceipt](const CommandArgs& args) -> CommandResult {
             const std::string& sid   = *CommandBus::getArg<std::string>(args, "session");
             const std::string& reqId = *CommandBus::getArg<std::string>(args, "requestId");
-            auto sit = state->collabSessions.find(sid);
-            if (sit == state->collabSessions.end()) return {false, "Join collaboration again", {}, "SESSION_EXPIRED"};
-            sit->second.renew(nowMs());
-            auto rit = sit->second.requests.find(reqId);
-            if (rit == sit->second.requests.end()) return {false, "Request ID has not been admitted in this session", {}, "NOT_FOUND"};
+            collab::RequestRecord rec{};
+            std::string err;
+            std::vector<collab::RetainedKey> evicted;
+            const auto st = state->collabStore.inspectRequest(
+                currentDocStamp(), sid, reqId, nowMs(), rec, err, &evicted);
+            pruneEvicted(evicted);
+            if (st != collab::Status::Ok) return {false, err, {}, collab::statusErrorCode(st)};
             const bool inc = CommandBus::getArg<bool>(args, "includeResult") ? *CommandBus::getArg<bool>(args, "includeResult") : true;
-            return formatReceipt(rit->second, sid, reqId, inc);
+            std::shared_ptr<reply::Data> cached;
+            if (inc && rec.resultAvailable) {
+                if (auto pit = state->collabPayloads.find(payloadKey(sid, reqId)); pit != state->collabPayloads.end()) {
+                    cached = pit->second;
+                }
+            }
+            return formatReceipt(rec, sid, reqId, cached, inc);
         });
 
     // =========================================================================

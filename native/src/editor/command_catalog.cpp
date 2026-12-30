@@ -1,7 +1,7 @@
+#include "core/types.hpp"
 #include "editor/command_service.hpp"
 #include "editor/command_validation.hpp"
 #include "editor/view_state.hpp"
-#include "scene/animation.hpp"
 
 #include <array>
 #include <iterator>
@@ -328,7 +328,7 @@ constexpr Rule morphEditInput{.type = Type::Object, .properties = morphEditInput
 constexpr Rule positiveUint32{.type = Type::Integer, .low = 1, .high = 4294967295};
 constexpr Rule numberValueAbove0{.type = Type::Number, .exclusiveLow = true, .low = 0};
 constexpr Rule integerValueFrom1{.type = Type::Integer, .low = 1};
-constexpr Rule skeletonFrame{.type = Type::Integer, .low = 0, .high = TimelineState::maxExactFrame};
+constexpr Rule skeletonFrame{.type = Type::Integer, .low = 0, .high = kMaxExactTimelineFrame};
 constexpr std::string_view morphImportSkeletonModeTokens[] = {
     "keyframes", "poses",
 };

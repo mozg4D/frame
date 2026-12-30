@@ -23929,6 +23929,151 @@ static void testU8aViewsOriginRenderAndDiagnostics() {
           "U8a canonical render.* and diagnostics.frame route through HostRenderRuntime with floatingOrigin");
 }
 
+static void testU10aCollabAppDescribeAndUvWindow() {
+    using namespace editor::collab;
+
+    // 1. Canonical appDescribeMeta()
+    const auto meta = appDescribeMeta();
+    CHECK(meta.version == "1.3.0" && meta.units == "millimetres; rotation degrees; screen CSS pixels" &&
+          meta.notes.size() == 11u,
+          "U10a appDescribeMeta exposes canonical version, units and 11 notes");
+
+    // 2. CollabStore join, Unicode blank rejection, atomic update, claim precedence & overlaps
+    CollabStore store;
+    const DocumentStamp doc1{"doc-1", "ep-1", 0u, true};
+    store.reset("stream-1", doc1);
+    SessionRecord pA{}, pB{};
+    std::string err;
+    CHECK(store.join(doc1, "sA", "\xE3\x80\x80", "", 1800, 1000, pA, err) == Status::InvalidArgument &&
+          store.join(doc1, "sA", "\xC2\xA0", "", 1800, 1000, pA, err) == Status::InvalidArgument &&
+          store.join(doc1, "sA", "Alice", "frame", 10, 1000, pA, err) == Status::Ok &&
+          store.join(doc1, "sB", "Bob", "joints", 60, 1000, pB, err) == Status::Ok,
+          "U10a CollabStore rejects Unicode whitespace names and registers sessions");
+
+    // Atomic update fails without mutating
+    SessionRecord pA2{};
+    CHECK(store.update(doc1, "sA", "Alice2", std::nullopt, 0, 1500, pA2, err) == Status::InvalidArgument,
+          "U10a CollabStore rejects non-positive ttlSeconds before mutating name");
+    const auto parts = store.participants(doc1, 0, 10001, 1500);
+    CHECK(parts.total == 2u && parts.items[0].name == "Alice",
+          "U10a failed update preserved original participant name and high limit pagination works");
+
+    // Claim distinctness checked BEFORE missing-owner NOT_FOUND (matching PWA precedence!)
+    const std::vector<OwnerRow> owners{{"rootA", ""}, {"childA", "rootA"}};
+    const std::vector<std::string> dupMissing{"missing", "missing"};
+    const std::vector<std::string> onlyMissing{"missing"};
+    const std::vector<std::string> rootVec{"rootA"};
+    const std::vector<std::string> childVec{"childA"};
+    ClaimResult cr1{}, cr2{};
+    CHECK(store.claim(doc1, "sA", "cBad1", dupMissing, std::nullopt, true, owners, 1600, cr1, err) == Status::InvalidArgument &&
+          store.claim(doc1, "sA", "cBad2", onlyMissing, std::nullopt, true, owners, 1600, cr1, err) == Status::NotFound &&
+          store.claim(doc1, "sA", "c1", rootVec, "work", true, owners, 1600, cr1, err) == Status::Ok &&
+          store.claim(doc1, "sB", "c2", childVec, std::nullopt, true, owners, 1700, cr2, err) == Status::Ok &&
+          cr2.overlaps.size() == 1u && cr2.overlaps[0].claim.id == "c1",
+          "U10a CollabStore enforces duplicate-before-not-found claim precedence and ancestor overlap");
+
+    // Release NOT_OWNER guard + private message cursor advance without leak
+    std::vector<std::string> rel;
+    u64 msgCur = 0u;
+    CHECK(store.release(doc1, "sB", "c1", 1800, rel, err) == Status::NotOwner &&
+          store.message(doc1, "sA", "sB", "secret", 1900, msgCur, err) == Status::Ok,
+          "U10a CollabStore enforces NOT_OWNER release guard and delivers private messages");
+    EventsPage evPub{}, evB{};
+    CHECK(store.readEvents(doc1, "", "", 0, 100, 2000, evPub, err) == Status::Ok &&
+          store.readEvents(doc1, "sB", "", 0, 100, 2000, evB, err) == Status::Ok &&
+          evPub.nextCursor == msgCur && evB.nextCursor == msgCur &&
+          evB.events.size() == evPub.events.size() + 1u,
+          "U10a private messages advance public nextCursor without leaking payload");
+
+    // Synchronous SHA-256 beginRun, REQUEST_ID_REUSED, CONFLICT, finishRun + 4 MiB eviction + >32 targets
+    const u8 key1[4] = {1, 2, 3, 4};
+    const u8 key2[4] = {5, 6, 7, 8};
+    BeginRunResult beg1{}, begReplay{};
+    CHECK(store.beginRun(doc1, "sA", "r1", "scene.create", key1, true, "wrong-doc", false, "", 0, 2100, beg1, err) == Status::Conflict &&
+          store.beginRun(doc1, "sA", "r1", "scene.create", key1, true, "doc-1", true, "ep-1", 0, 2100, beg1, err) == Status::Ok &&
+          beg1.kind == BeginRunKind::Admitted && !beg1.stale &&
+          store.beginRun(doc1, "sA", "r1", "scene.create", key2, false, "", false, "", 0, 2200, begReplay, err) == Status::RequestIdReused &&
+          store.beginRun(doc1, "sA", "r1", "scene.create", key1, false, "", false, "", 0, 2200, begReplay, err) == Status::Ok &&
+          begReplay.kind == BeginRunKind::ReplayPending,
+          "U10a beginRun enforces document pin conflict, synchronous SHA-256 reuse check and pending replay");
+    std::vector<RetainedKey> evicted;
+    const auto fin = store.finishRun(doc1, "sA", "r1", true, "", "", false, 3000000u, 2300, &evicted);
+    CHECK(fin.state == RequestState::Complete && fin.resultAvailable && evicted.empty(),
+          "U10a finishRun retains payload within 4 MiB budget");
+    BeginRunResult beg2{};
+    CHECK(store.beginRun(doc1, "sA", "r2", "scene.create", key2, false, "", false, "", 0, 2400, beg2, err) == Status::Ok,
+          "U10a second run admits cleanly");
+    store.finishRun(doc1, "sA", "r2", true, "", "", false, 2000000u, 2500, &evicted);
+    CHECK(evicted.size() == 1u && evicted[0].sessionId == "sA" && evicted[0].requestId == "r1",
+          "U10a finishRun evicts oldest payload in FIFO order when exceeding 4 MiB");
+
+    std::vector<std::string> manyStorage;
+    std::vector<std::string_view> manyViews;
+    for (u32 i = 0u; i < 40u; ++i) manyStorage.push_back("obj_" + std::to_string(i));
+    for (const auto& s : manyStorage) manyViews.push_back(s);
+    store.observeCommand(doc1, CommandPhase::Started, "scene.delete", "sA", "r2", manyViews, "", 2600);
+    EventsPage evMany{};
+    CHECK(store.readEvents(doc1, "sA", "", 0, 100, 2600, evMany, err) == Status::Ok &&
+          !evMany.events.empty() &&
+          std::holds_alternative<EventRecord::Command>(evMany.events.back().detail) &&
+          std::get<EventRecord::Command>(evMany.events.back().detail).targets.size() == 40u,
+          "U10a observeCommand preserves >32 targets without truncation");
+
+    // 3. Retired uv.window shadow override -> HostUvWindowRuntime + api.batch atomic+continueOnError before BUSY
+    SceneStore sc;
+    std::vector<CanonicalMesh> ms;
+    editor::CommandBus bus;
+    bool uvWinOpen = false;
+    bool fakeBusy = true;
+    bus.gestureActive = [&]() { return fakeBusy; };
+    editor::HostViewportAccessor host{};
+    auto hu = std::make_shared<editor::HostUvWindowRuntime>();
+    hu->openOrFocus = [&]() { uvWinOpen = true; return true; };
+    hu->close       = [&]() { uvWinOpen = false; };
+    hu->isOpen      = [&]() { return uvWinOpen; };
+    host.uvWindow = hu;
+    editor::registerCoreSceneCommands(bus, sc, nullptr, &ms, nullptr, std::move(host));
+    fakeBusy = false;
+    const auto uvOpen = bus.dispatch("uv.window", {{"action", std::string("open")}});
+    const auto uvClose = bus.dispatch("uv.window", {{"action", std::string("close")}});
+    const auto appDesc = bus.dispatch("app.describe", {});
+    CHECK(uvOpen.ok && uvOpen.value && uvOpen.value->root.findKey("open")->boolVal &&
+          uvClose.ok && uvClose.value && !uvClose.value->root.findKey("open")->boolVal &&
+          appDesc.ok && appDesc.value && appDesc.value->root.findKey("notes") != nullptr &&
+          appDesc.value->root.findKey("notes")->arrayVal.size() == 11u,
+          "U10a canonical uv.window routes through HostUvWindowRuntime and app.describe emits canonical notes");
+
+    fakeBusy = true;
+    const std::string batchReply = editor::executeFrameAiJson(
+        R"({"op":"call","tool":"api.batch","args":{"atomic":true,"continueOnError":true,"commands":[{"name":"scene.inspect"}]}})",
+        bus, sc);
+    CHECK(batchReply.find("INVALID_ARGUMENT") != std::string::npos && batchReply.find("BUSY") == std::string::npos,
+          "U10a api.batch rejects atomic+continueOnError with INVALID_ARGUMENT before BUSY");
+
+    // Event history UTF-16 byte budget: 2050 short messages fit; 20x180k messages truncate old events
+    editor::collab::CollabStore evStore;
+    evStore.reset("st-ev", doc1);
+    editor::collab::SessionRecord evSess{};
+    CHECK(evStore.join(doc1, "sE", "Ev", "", 1800, 1000, evSess, err) == editor::collab::Status::Ok, "U10a evStore join");
+    for (int i = 0; i < 2050; ++i) {
+        u64 mc = 0u;
+        evStore.message(doc1, "sE", "", "message " + std::to_string(i), 1000 + i, mc, err);
+    }
+    editor::collab::EventsPage fullEv{};
+    CHECK(evStore.readEvents(doc1, "", "", 0, 10000, 4000, fullEv, err) == editor::collab::Status::Ok &&
+          !fullEv.truncated && fullEv.events.size() == 2051u,
+          "U10a 2051 short events fit without truncation in 4 MiB budget");
+    const std::string bigMsg(180000u, 'x');
+    for (int i = 0; i < 20; ++i) {
+        u64 mc = 0u;
+        evStore.message(doc1, "sE", "", bigMsg, 5000 + i, mc, err);
+    }
+    editor::collab::EventsPage truncEv{};
+    CHECK(evStore.readEvents(doc1, "", "", 0, 3, 6000, truncEv, err) == editor::collab::Status::Ok &&
+          truncEv.truncated && truncEv.events.size() == 3u && truncEv.hasMore,
+          "U10a 20x180k UTF-16 events exceed 4 MiB budget and report truncated=true");
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -23944,6 +24089,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU7aHashPlanAndFilePolicy(jobs);
     testU9aDocPluginControlAndFields();
     testU8aViewsOriginRenderAndDiagnostics();
+    testU10aCollabAppDescribeAndUvWindow();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

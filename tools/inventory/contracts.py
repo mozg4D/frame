@@ -1250,6 +1250,31 @@ def public_rows(scan, sources, registry):
                    'FrameWasmCore.renderSettings(', "FrameWasmCore.diagnosticsView('DNRM'"),
             'Share render sample clamping, path-tracer phase/progress state machine, export range preflight, oct16/F32 normal audit and pixel probe summarization across Desktop and PWA.',
             'U8', 'shared')
+    for op in ('collab.join', 'collab.update', 'collab.leave', 'collab.participants', 'collab.claims',
+               'collab.claim', 'collab.release', 'collab.message', 'collab.events', 'collab.run', 'collab.request'):
+        add(op, 'portable collaboration state machine, claims, events and idempotent runs',
+            locate(sources, 'editor/collab_contract.cpp', 'Status CollabStore::join(',
+                   'Status CollabStore::claim(', 'Status CollabStore::beginRun(', 'CollabStore::finishRun(') +
+            locate(sources, 'editor/frame_ai_collaboration.cpp', 'state->collabStore.join(',
+                   'state->collabStore.claim(', 'state->collabStore.beginRun(', 'state->collabStore.finishRun(') +
+            locate(sources, 'native/wasm/wasm_u10_collab_api.cpp', 'frame_wasm_collab_v1(') +
+            locate(sources, WEB, 'ex.frame_wasm_collab_v1(', 'FrameWasmCore.collab('),
+            'Share advisory sessions, claims/overlaps, private-message cursor rules, synchronous SHA-256 request deduplication and 4 MiB ring eviction across Desktop and PWA.',
+            'U10', 'shared')
+    add('app.describe', 'portable app.describe capability metadata and Hub catalog projection',
+        locate(sources, 'editor/collab_contract.cpp', 'AppDescribeMeta appDescribeMeta()') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'collab::appDescribeMeta()') +
+        locate(sources, HUB, 'Json ruleToJsonSchema(', 'frame::editor::publicCommand(op)') +
+        locate(sources, 'native/wasm/wasm_u10_collab_api.cpp', 'frame_wasm_app_describe_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_app_describe_v1(', 'FrameWasmCore.appDescribe()'),
+        'Share canonical API version, units, capability notes and catalog-derived Hub tool schemas across Desktop, PWA and MCP Hub.',
+        'U10', 'shared')
+    add('uv.window', 'host UV window lifecycle adapter',
+        locate(sources, 'editor/frame_ai_animation.cpp', '{"uv.window"', 'state->viewport.uvWindow') +
+        locate(sources, APP, 'hostUvWindowRuntime->openOrFocus =') +
+        locate(sources, WEB, "register('uv.window'"),
+        'Retire shadowed desktop uv.window registration behind HostUvWindowRuntime while keeping Win32 HWND vs browser popup lifecycle host-specific.',
+        'U5')
     add('scene.export', 'flat HASH owner list',
         locate(sources, 'io/hash_codec.hpp', 'bool writeOwnerIds(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::AuthoredOrder SceneStore::authoredOrder() const') +

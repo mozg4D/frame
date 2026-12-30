@@ -1372,14 +1372,32 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         });
 
     bus.registerCommand(
-        {"uv.window", "Open, close, toggle, or inspect standalone UV Editor window",
+        {"uv.window", "Open, focus, close, or inspect the detached uvedit UV inspection window.",
          {{"action", ArgType::String, true}, {"id", ArgType::EntityId, false}}},
-        [state](const CommandArgs& args) -> CommandResult {
+        [&scene, state](const CommandArgs& args) -> CommandResult {
             const std::string act = toLowerCopy(*CommandBus::getArg<std::string>(args, "action"));
+            if (act != "open" && act != "focus" && act != "close" && act != "status" && act != "inspect" && act != "toggle") {
+                return {false, "Invalid uv.window action: " + act, {}, "INVALID_ARGUMENT"};
+            }
+            if (const auto* eid = CommandBus::getArg<EntityId>(args, "id"); eid && eid->isValid() && scene.isAlive(*eid)) {
+                scene.selectSingle(*eid);
+            }
+            if (const auto& uv = state->viewport.uvWindow; uv && uv->isOpen) {
+                if (act == "open" || act == "focus") {
+                    if (uv->openOrFocus) uv->openOrFocus();
+                } else if (act == "close") {
+                    if (uv->close) uv->close();
+                } else if (act == "toggle") {
+                    if (uv->isOpen()) { if (uv->close) uv->close(); }
+                    else { if (uv->openOrFocus) uv->openOrFocus(); }
+                }
+                const bool open = uv->isOpen();
+                state->uvWindowOpen = open;
+                return CommandResult::fields({{"open", open}});
+            }
             if (act == "open" || act == "focus") state->uvWindowOpen = true;
             else if (act == "close") state->uvWindowOpen = false;
             else if (act == "toggle") state->uvWindowOpen = !state->uvWindowOpen;
-            else if (act != "inspect" && act != "status") return {false, "Unknown uv.window action: " + act};
             return CommandResult::fields({{"open", state->uvWindowOpen}});
         });
 }

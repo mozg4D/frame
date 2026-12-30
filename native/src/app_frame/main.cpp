@@ -1240,19 +1240,22 @@ int main(int argc, char** argv) {
     std::function<editor::CommandResult()> hostNewSceneCb;
     std::function<editor::CommandResult(const std::filesystem::path&, bool, std::span<const u8>, const std::string&)> hostLoadSceneCb;
     std::function<editor::CommandResult(std::string_view)> hostOpenShareCb;
-    auto hostProgramRuntime = std::make_shared<editor::HostProgramRuntime>();
-    auto hostViewRuntime    = std::make_shared<editor::HostViewRuntime>();
-    auto hostRenderRuntime  = std::make_shared<editor::HostRenderRuntime>();
+    auto hostProgramRuntime  = std::make_shared<editor::HostProgramRuntime>();
+    auto hostViewRuntime     = std::make_shared<editor::HostViewRuntime>();
+    auto hostRenderRuntime   = std::make_shared<editor::HostRenderRuntime>();
+    auto hostUvWindowRuntime = std::make_shared<editor::HostUvWindowRuntime>();
     struct HostProgramRuntimeGuard {
-        std::shared_ptr<editor::HostProgramRuntime> rt;
-        std::shared_ptr<editor::HostViewRuntime>    view;
-        std::shared_ptr<editor::HostRenderRuntime>  render;
+        std::shared_ptr<editor::HostProgramRuntime>  rt;
+        std::shared_ptr<editor::HostViewRuntime>     view;
+        std::shared_ptr<editor::HostRenderRuntime>   render;
+        std::shared_ptr<editor::HostUvWindowRuntime> uvWin;
         ~HostProgramRuntimeGuard() {
             if (rt) *rt = {};
             if (view) *view = {};
             if (render) *render = {};
+            if (uvWin) *uvWin = {};
         }
-    } hostProgramRuntimeGuard{hostProgramRuntime, hostViewRuntime, hostRenderRuntime};
+    } hostProgramRuntimeGuard{hostProgramRuntime, hostViewRuntime, hostRenderRuntime, hostUvWindowRuntime};
     hostViewport.refreshLinkedParts = refreshLinkedParts;
     hostViewport.onSaved = [&](const std::filesystem::path& path) {
         recordRootFileStamp(path);
@@ -1271,6 +1274,7 @@ int main(int argc, char** argv) {
     hostViewport.programs = hostProgramRuntime;
     hostViewport.view     = hostViewRuntime;
     hostViewport.render   = hostRenderRuntime;
+    hostViewport.uvWindow = hostUvWindowRuntime;
     editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
 
     auto bindOpenedDocument = [&](const std::filesystem::path& path) {
@@ -4649,23 +4653,16 @@ int main(int argc, char** argv) {
         };
     }
 
-    cmdBus.registerCommand({"uv.window", "Open, focus, close, or inspect the detached uvedit UV inspection window.",
-        {{"action", editor::ArgType::String, true}, {"id", editor::ArgType::EntityId, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const std::string& act = *editor::CommandBus::getArg<std::string>(args, "action");
-            if (act != "open" && act != "focus" && act != "close" && act != "status" && act != "inspect") {
-                return {false, "Invalid uv.window action: " + act};
-            }
-            if (const auto* eid = editor::CommandBus::getArg<EntityId>(args, "id"); eid && eid->isValid() && scene.isAlive(*eid)) {
-                scene.selectSingle(*eid);
-            }
-            if (act == "open" || act == "focus") {
-                openOrFocusToolWindow(ui::StandaloneToolKind::UvEditor);
-            } else if (act == "close") {
-                closeToolWindow(ui::StandaloneToolKind::UvEditor);
-            }
-            return editor::CommandResult::fields({{"open", isToolWindowOpen(ui::StandaloneToolKind::UvEditor)}});
-        });
+    // Host adapter for canonical uv.window (retires final shadowed desktop override -> shadowed: 0)
+    hostUvWindowRuntime->openOrFocus = [&]() -> bool {
+        return openOrFocusToolWindow(ui::StandaloneToolKind::UvEditor);
+    };
+    hostUvWindowRuntime->close = [&]() {
+        closeToolWindow(ui::StandaloneToolKind::UvEditor);
+    };
+    hostUvWindowRuntime->isOpen = [&]() -> bool {
+        return isToolWindowOpen(ui::StandaloneToolKind::UvEditor);
+    };
 
     u64             aiDiagFrameSeq  = 1u;
 
@@ -5196,6 +5193,7 @@ int main(int argc, char** argv) {
         *hostProgramRuntime = {};
         *hostViewRuntime = {};
         *hostRenderRuntime = {};
+        *hostUvWindowRuntime = {};
         sceneControlHost.shutdown();
         dx12.waitIdle();
         discardCameraOutput();
@@ -5243,6 +5241,7 @@ int main(int argc, char** argv) {
             *hostProgramRuntime = {};
             *hostViewRuntime = {};
             *hostRenderRuntime = {};
+            *hostUvWindowRuntime = {};
             sceneControlHost.shutdown();
             dx12.waitIdle();
             discardCameraOutput();
@@ -6274,20 +6273,56 @@ int main(int argc, char** argv) {
                 const std::string reqOp = request.getString("op");
                 const std::string reqTool = request.getString("tool");
 
-                // Special case: view.screenshot returns PNG base64 directly for MCP ImageContent
+                // Special case: view.screenshot applies optional focus/shading via view.set and returns PNG base64
                 if (reqOp == "call" && reqTool == "view.screenshot") {
-                    dx12.waitIdle();
-                    auto rgba = renderer.readbackColorRgbaSync(mainTargets);
+                    bool viewChanged = false;
+                    if (const auto* aObj = request.findKey("args"); aObj && aObj->kind == hash::FrameValue::Kind::Object) {
+                        hash::FrameValue vsArgs;
+                        vsArgs.kind = hash::FrameValue::Kind::Object;
+                        if (const auto* foc = aObj->findKey("focus")) {
+                            vsArgs.objectVal.emplace_back("focus", *foc);
+                            viewChanged = true;
+                        }
+                        if (const auto* shd = aObj->findKey("shading")) {
+                            vsArgs.objectVal.emplace_back("shading", *shd);
+                            viewChanged = true;
+                        }
+                        if (viewChanged) {
+                            hash::FrameValue vsReq;
+                            vsReq.kind = hash::FrameValue::Kind::Object;
+                            vsReq.objectVal.emplace_back("op", hash::FrameValue::makeString("call"));
+                            vsReq.objectVal.emplace_back("tool", hash::FrameValue::makeString("view.set"));
+                            vsReq.objectVal.emplace_back("args", std::move(vsArgs));
+                            editor::LocalCallStatus vsStatus{};
+                            editor::executeFrameAiRequest(vsReq, isolated, cmdBus, scene, &vsStatus);
+                            if (!vsStatus.ok) {
+                                outOk = false;
+                                outErr = vsStatus.errorMessage.empty() ? "Failed applying view.screenshot view.set options" : vsStatus.errorMessage;
+                                return {};
+                            }
+                        }
+                    }
+                    std::vector<u8> rgba;
+                    u32 shotW = mainTargets.width, shotH = mainTargets.height;
+                    if (viewChanged) {
+                        render::ViewportTargets shotTargets;
+                        renderActiveViewportForDiagnostics(shotTargets, shotW, shotH);
+                        rgba = renderer.readbackColorRgbaSync(shotTargets);
+                        shotTargets.destroy(dx12);
+                    } else {
+                        dx12.waitIdle();
+                        rgba = renderer.readbackColorRgbaSync(mainTargets);
+                    }
                     std::vector<u8> bytes;
-                    if (!render::VisBufRenderer::encodePng(mainTargets.width, mainTargets.height, rgba, {}, &bytes)) {
+                    if (!render::VisBufRenderer::encodePng(shotW, shotH, rgba, {}, &bytes)) {
                         outOk = false;
                         outErr = "Failed encoding viewport screenshot PNG";
                         return {};
                     }
                     const std::string b64 = McpBridgeClient::base64Encode(bytes.data(), bytes.size());
                     outOk = true;
-                    return "{\"mimeType\":\"image/png\",\"width\":" + std::to_string(mainTargets.width) +
-                           ",\"height\":" + std::to_string(mainTargets.height) +
+                    return "{\"mimeType\":\"image/png\",\"width\":" + std::to_string(shotW) +
+                           ",\"height\":" + std::to_string(shotH) +
                            ",\"data\":\"" + b64 + "\"}";
                 }
 
@@ -12788,6 +12823,7 @@ int main(int argc, char** argv) {
     *hostProgramRuntime = {};
     *hostViewRuntime = {};
     *hostRenderRuntime = {};
+    *hostUvWindowRuntime = {};
     sceneControlHost.shutdown();
     shaderPrecompiler.stop();
     dx12.waitIdle();

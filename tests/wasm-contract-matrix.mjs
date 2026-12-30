@@ -3375,6 +3375,66 @@ export async function wasmContractMatrix() {
     return { u8Exports: u8Exports.length, rebaseCount: foState.rebases };
   });
 
+  await check('U10a portable CollabStore and app.describe ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    const u10Exports = ['frame_wasm_collab_v1', 'frame_wasm_app_describe_v1'];
+    for (const name of u10Exports) {
+      assert.equal(typeof ex[name], 'function', 'Missing WASM export: ' + name);
+    }
+
+    // 1. Canonical appDescribe metadata parity
+    const meta = core.appDescribe();
+    assert.equal(meta.version, '1.3.0');
+    assert.equal(meta.units, 'millimetres; rotation degrees; screen CSS pixels');
+    assert.equal(meta.notes.length, 11);
+    assert.deepEqual(api.appDescribe(), meta);
+
+    // 2. CollabStore full lifecycle through frame_wasm_collab_v1
+    const doc1 = { id: 'doc-1', epoch: 'ep-1', revision: 0, ready: true };
+    const created = core.collab(0, { streamId: 'st-1', nowMs: 1000, document: doc1 });
+    assert.equal(created.status, 0);
+    const h = created.handle;
+    assert.ok(h > 0);
+    try {
+      assert.equal(core.collab(3, { handle: h, sessionId: 'sA', name: '\u3000', task: '', ttlSeconds: 1800, nowMs: 1000, document: doc1 }).status, 1);
+      const jA = core.collab(3, { handle: h, sessionId: 'sA', name: 'Alice', task: 'cad', ttlSeconds: 60, nowMs: 1000, document: doc1 });
+      const jB = core.collab(3, { handle: h, sessionId: 'sB', name: 'Bob', task: 'uv', ttlSeconds: 60, nowMs: 1000, document: doc1 });
+      assert.equal(jA.status, 0);
+      assert.equal(jB.status, 0);
+      const owners = [{ hash: 'root1', parentHash: '' }, { hash: 'child1', parentHash: 'root1' }];
+      assert.equal(core.collab(8, { handle: h, sessionId: 'sA', claimId: 'bad', ids: ['missing', 'missing'], owners, nowMs: 1100, document: doc1 }).status, 1);
+      assert.equal(core.collab(8, { handle: h, sessionId: 'sA', claimId: 'bad2', ids: ['missing'], owners, nowMs: 1100, document: doc1 }).status, 3);
+      const cA = core.collab(8, { handle: h, sessionId: 'sA', claimId: 'c1', ids: ['root1'], owners, nowMs: 1100, document: doc1 });
+      const cB = core.collab(8, { handle: h, sessionId: 'sB', claimId: 'c2', ids: ['child1'], owners, nowMs: 1200, document: doc1 });
+      assert.equal(cA.status, 0);
+      assert.equal(cB.overlaps.length, 1);
+      assert.equal(cB.overlaps[0].id, 'c1');
+      assert.equal(core.collab(9, { handle: h, sessionId: 'sB', claimId: 'c1', nowMs: 1300, document: doc1 }).status, 4);
+
+      const key1 = new Uint8Array([1, 2, 3, 4]);
+      const key2 = new Uint8Array([5, 6, 7, 8]);
+      const b1 = core.collab(12, { handle: h, sessionId: 'sA', requestId: 'req1', name: 'scene.create', keyBytes: key1, nowMs: 1400, document: doc1 });
+      assert.equal(b1.status, 0);
+      assert.equal(b1.kind, 0);
+      assert.equal(core.collab(12, { handle: h, sessionId: 'sA', requestId: 'req1', name: 'scene.create', keyBytes: key2, nowMs: 1500, document: doc1 }).status, 6);
+      const f1 = core.collab(14, { handle: h, sessionId: 'sA', requestId: 'req1', ok: true, payloadBytes: 3000000, nowMs: 1600, document: doc1 });
+      assert.equal(f1.receipt.state, 'complete');
+      assert.equal(f1.evicted.length, 0);
+      core.collab(12, { handle: h, sessionId: 'sA', requestId: 'req2', name: 'scene.create', keyBytes: key2, nowMs: 1700, document: doc1 });
+      const f2 = core.collab(14, { handle: h, sessionId: 'sA', requestId: 'req2', ok: true, payloadBytes: 2000000, nowMs: 1800, document: doc1 });
+      assert.equal(f2.evicted.length, 1);
+      assert.equal(f2.evicted[0].requestId, 'req1');
+      assert.equal(core.collab(15, { handle: h, sessionId: 'sA', requestId: 'req1', nowMs: 1900, document: doc1 }).receipt.resultAvailable, false);
+    } finally {
+      core.collab(1, { handle: h, nowMs: 2000, document: doc1 });
+    }
+
+    // 3. Malformed / null pointer guards
+    assert.equal(ex.frame_wasm_collab_v1(0, 0), 0);
+    assert.equal(ex.frame_wasm_app_describe_v1(0, 0), 0);
+    return { u10Exports: u10Exports.length, noteCount: meta.notes.length };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

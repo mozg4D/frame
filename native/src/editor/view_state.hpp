@@ -37,8 +37,25 @@ constexpr u8 shadingSavedToHash(u8 saved) noexcept {
 constexpr u8 shadingHashToSaved(u8 hashOrd) noexcept {
     return kHashToSaved[hashOrd < kShadingCount ? hashOrd : 4u];
 }
-std::string_view shadingToken(ShadingHashCode code) noexcept;
-std::string_view shadingTokenFromSaved(u8 savedCode) noexcept;
+inline constexpr std::array<std::string_view, 9> kShadingTokens{
+    "solid",
+    "wireframe",
+    "solid-wire",
+    "isoparms",
+    "solid-isoparms",
+    "off",
+    "render",
+    "render-wire",
+    "render-isoparms",
+};
+
+constexpr std::string_view shadingToken(ShadingHashCode code) noexcept {
+    const u8 idx = static_cast<u8>(code);
+    return kShadingTokens[idx < kShadingCount ? idx : 4u];
+}
+constexpr std::string_view shadingTokenFromSaved(u8 savedCode) noexcept {
+    return kShadingTokens[shadingSavedToHash(savedCode)];
+}
 bool parseShadingMode(std::string_view raw, bool allowLegacyAliases,
                       ShadingHashCode& outHash, u8& outSaved) noexcept;
 

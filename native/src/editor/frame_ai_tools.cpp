@@ -1,5 +1,6 @@
 #include "frame_ai_internal.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/collab_contract.hpp"
 #include "editor/creation_edit.hpp"
 #include "editor/convert_edit.hpp"
 #include "editor/fields_contract.hpp"
@@ -1186,14 +1187,18 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"app.describe", "Describe Frame Native runtime capabilities, units, shading modes, and all registered tools", {}},
         [&bus, &scene](const CommandArgs&) -> CommandResult {
+            const auto meta = collab::appDescribeMeta();
             const auto list = bus.schemas();
             auto names = reply::array(list.size());
             for (const auto* schema : list) reply::item(names, schema->name);
-            return CommandResult::fields({{"version", "1.3.0"}, {"app", "Frame Native"}, {"engine", "DX12 Agility 621 Slang C++23"},
-                {"units", "millimetres; rotation degrees; screen CSS pixels"}, {"toolCount", list.size()},
+            auto notes = reply::array(meta.notes.size());
+            for (std::string_view n : meta.notes) reply::item(notes, std::string(n));
+            return CommandResult::fields({{"version", std::string(meta.version)}, {"app", "Frame Native"},
+                {"engine", "DX12 Agility 621 Slang C++23"},
+                {"units", std::string(meta.units)}, {"toolCount", list.size()},
                 {"entities", scene.count()}, {"materials", scene.materials().size()},
                 {"shadingMode", static_cast<u32>(scene.savedShadingMode())}, {"displayUnit", static_cast<u32>(scene.savedDisplayUnit())},
-                {"tools", std::move(names)}});
+                {"notes", std::move(notes)}, {"tools", std::move(names)}});
         });
 
     bus.registerCommand(

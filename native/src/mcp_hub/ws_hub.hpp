@@ -73,20 +73,42 @@ inline std::string trimAscii(std::string_view s) {
     return std::string(s.substr(a, b - a));
 }
 
+inline bool isValidPort(std::string_view port) noexcept {
+    if (port.empty() || port.size() > 5u || port[0] == '0') return false;
+    unsigned v = 0u;
+    for (char c : port) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10u + static_cast<unsigned>(c - '0');
+    }
+    return v >= 1u && v <= 65535u;
+}
+
+inline bool matchesHostWithOptionalPort(std::string_view s, std::string_view prefix) noexcept {
+    if (s == prefix) return true;
+    if (s.size() > prefix.size() + 1u && s.starts_with(prefix) && s[prefix.size()] == ':') {
+        return isValidPort(s.substr(prefix.size() + 1u));
+    }
+    return false;
+}
+
 inline bool isAllowedAttachOrigin(std::string_view origin) {
     if (origin.empty()) return true; // Native Frame.exe client
     const std::string low = toLowerAscii(origin);
     if (low == "https://mozg4d.github.io") return true;
-    if (low.starts_with("http://localhost:") || low == "http://localhost") return true;
-    if (low.starts_with("http://127.0.0.1:") || low == "http://127.0.0.1") return true;
-    if (low.starts_with("https://localhost:") || low == "https://localhost") return true;
-    return false;
+    return matchesHostWithOptionalPort(low, "http://localhost") ||
+           matchesHostWithOptionalPort(low, "https://localhost") ||
+           matchesHostWithOptionalPort(low, "http://127.0.0.1") ||
+           matchesHostWithOptionalPort(low, "https://127.0.0.1") ||
+           matchesHostWithOptionalPort(low, "http://[::1]") ||
+           matchesHostWithOptionalPort(low, "https://[::1]");
 }
 
 inline bool isLoopbackHost(std::string_view host) {
     if (host.empty()) return true;
     const std::string low = toLowerAscii(host);
-    return low.starts_with("127.0.0.1") || low.starts_with("localhost") || low.starts_with("[::1]");
+    return matchesHostWithOptionalPort(low, "127.0.0.1") ||
+           matchesHostWithOptionalPort(low, "localhost") ||
+           matchesHostWithOptionalPort(low, "[::1]");
 }
 
 inline std::string base64Encode(const std::uint8_t* data, std::size_t len) {
@@ -502,11 +524,36 @@ public:
             listenSock_ = INVALID_SOCKET;
         }
         if (acceptThread_.joinable()) acceptThread_.join();
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto& [id, conn] : targets_) {
-            if (conn && conn->sock != INVALID_SOCKET) ::closesocket(conn->sock);
+        std::vector<std::shared_ptr<TargetConn>> conns;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            conns.reserve(targets_.size());
+            for (auto& [id, conn] : targets_) if (conn) conns.push_back(std::move(conn));
+            targets_.clear();
         }
-        targets_.clear();
+        for (const auto& conn : conns) {
+            std::lock_guard<std::mutex> slk(conn->sendMu);
+            if (conn->sock != INVALID_SOCKET) {
+                ::closesocket(conn->sock);
+                conn->sock = INVALID_SOCKET;
+            }
+        }
+        std::vector<std::shared_ptr<PendingCall>> remaining;
+        {
+            std::lock_guard<std::mutex> lk(pendingMu_);
+            remaining.reserve(pending_.size());
+            for (auto& [id, p] : pending_) if (p) remaining.push_back(std::move(p));
+            pending_.clear();
+        }
+        for (const auto& p : remaining) {
+            std::lock_guard<std::mutex> plk(p->mu);
+            if (!p->done) {
+                p->ok = false;
+                p->error = "Frame Hub stopped while request was in flight.";
+                p->done = true;
+                p->cv.notify_all();
+            }
+        }
     }
 
     std::uint16_t port() const { return port_; }
@@ -520,7 +567,9 @@ public:
         }
         std::sort(out.begin(), out.end(), [](const TargetInfo& a, const TargetInfo& b) {
             if (a.focused != b.focused) return a.focused > b.focused;
-            return a.lastFocusedMs > b.lastFocusedMs;
+            if (a.lastFocusedMs != b.lastFocusedMs) return a.lastFocusedMs > b.lastFocusedMs;
+            if (a.connectedAtMs != b.connectedAtMs) return a.connectedAtMs < b.connectedAtMs;
+            return a.id < b.id;
         });
         return out;
     }
@@ -541,32 +590,64 @@ public:
                 return false;
             }
             if (targetSelector.empty()) {
-                // Pick focused or most recently focused target
+                // Pick focused or most recently focused target with deterministic tie-breakers
                 for (const auto& [id, c] : targets_) {
-                    if (!chosen || (c->info.focused && !chosen->info.focused) ||
-                        (c->info.focused == chosen->info.focused && c->info.lastFocusedMs > chosen->info.lastFocusedMs)) {
-                        chosen = c;
-                    }
+                    if (!chosen) { chosen = c; continue; }
+                    const auto& a = c->info;
+                    const auto& b = chosen->info;
+                    const bool better =
+                        (a.focused != b.focused) ? (a.focused > b.focused) :
+                        (a.lastFocusedMs != b.lastFocusedMs) ? (a.lastFocusedMs > b.lastFocusedMs) :
+                        (a.connectedAtMs != b.connectedAtMs) ? (a.connectedAtMs < b.connectedAtMs) :
+                        (a.id < b.id);
+                    if (better) chosen = c;
                 }
             } else {
                 const std::string q = net::toLowerAscii(targetSelector);
+                auto formatAmbiguous = [&](const std::vector<std::shared_ptr<TargetConn>>& matches) {
+                    std::vector<std::string> ids;
+                    ids.reserve(matches.size());
+                    for (const auto& m : matches) ids.push_back(m->info.id);
+                    std::sort(ids.begin(), ids.end());
+                    std::string list;
+                    for (std::size_t i = 0; i < ids.size(); ++i) {
+                        if (i > 0) list += ", ";
+                        list += ids[i];
+                    }
+                    outError = "Ambiguous Frame target '" + std::string(targetSelector) +
+                               "' matches multiple targets: " + list +
+                               ". Pass an explicit target ID from frame_targets.";
+                };
+                // 1. Exact ID match (unique)
                 for (const auto& [id, c] : targets_) {
-                    if (net::toLowerAscii(c->info.id) == q ||
-                        net::toLowerAscii(c->info.name) == q ||
-                        net::toLowerAscii(c->info.file) == q) {
+                    if (net::toLowerAscii(c->info.id) == q) {
                         chosen = c;
                         break;
                     }
                 }
+                // 2. Exact name or file match (case-insensitive)
                 if (!chosen) {
+                    std::vector<std::shared_ptr<TargetConn>> exactMatches;
                     for (const auto& [id, c] : targets_) {
-                        if (net::toLowerAscii(c->info.name).find(q) != std::string::npos ||
-                            net::toLowerAscii(c->info.file).find(q) != std::string::npos ||
-                            net::toLowerAscii(c->info.kind) == q) {
-                            chosen = c;
-                            break;
+                        if (net::toLowerAscii(c->info.name) == q || net::toLowerAscii(c->info.file) == q) {
+                            exactMatches.push_back(c);
                         }
                     }
+                    if (exactMatches.size() == 1u) chosen = exactMatches[0];
+                    else if (exactMatches.size() > 1u) { formatAmbiguous(exactMatches); return false; }
+                }
+                // 3. Exact kind or substring match on name/file
+                if (!chosen) {
+                    std::vector<std::shared_ptr<TargetConn>> fuzzyMatches;
+                    for (const auto& [id, c] : targets_) {
+                        if (net::toLowerAscii(c->info.kind) == q ||
+                            net::toLowerAscii(c->info.name).find(q) != std::string::npos ||
+                            net::toLowerAscii(c->info.file).find(q) != std::string::npos) {
+                            fuzzyMatches.push_back(c);
+                        }
+                    }
+                    if (fuzzyMatches.size() == 1u) chosen = fuzzyMatches[0];
+                    else if (fuzzyMatches.size() > 1u) { formatAmbiguous(fuzzyMatches); return false; }
                 }
                 if (!chosen) {
                     outError = "No connected Frame target matches '" + std::string(targetSelector) +
@@ -580,6 +661,7 @@ public:
         const std::string reqId = "req_" + std::to_string(++reqSeq_);
 
         auto pending = std::make_shared<PendingCall>();
+        pending->targetId = chosen->info.id;
         {
             std::lock_guard<std::mutex> lk(pendingMu_);
             pending_[reqId] = pending;
@@ -633,6 +715,7 @@ private:
     };
 
     struct PendingCall {
+        std::string targetId;
         std::mutex mu;
         std::condition_variable cv;
         bool done = false;
@@ -818,6 +901,29 @@ private:
         {
             std::lock_guard<std::mutex> lk(mu_);
             targets_.erase(conn->info.id);
+        }
+        {
+            std::vector<std::shared_ptr<PendingCall>> orphaned;
+            {
+                std::lock_guard<std::mutex> lk(pendingMu_);
+                for (auto it = pending_.begin(); it != pending_.end();) {
+                    if (it->second && it->second->targetId == conn->info.id) {
+                        orphaned.push_back(it->second);
+                        it = pending_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            for (const auto& p : orphaned) {
+                std::lock_guard<std::mutex> plk(p->mu);
+                if (!p->done) {
+                    p->ok = false;
+                    p->error = "Frame target '" + conn->info.id + "' disconnected while request was in flight.";
+                    p->done = true;
+                    p->cv.notify_all();
+                }
+            }
         }
         {
             std::lock_guard<std::mutex> lk(conn->sendMu);

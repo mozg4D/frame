@@ -116,7 +116,7 @@ struct PointDeformTrack {
 
 struct TimelineState {
     // The next integer frame must remain distinct in binary64 and in JavaScript.
-    static constexpr f64 maxExactFrame = 9007199254740991.0;
+    static constexpr f64 maxExactFrame = kMaxExactTimelineFrame;
     f64  fps          = 60.0;
     f64  startFrame   = 0.0;
     f64  endFrame     = 120.0;

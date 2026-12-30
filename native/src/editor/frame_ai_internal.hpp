@@ -6,6 +6,7 @@
 #include "editor/uv_edit.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
+#include "editor/collab_contract.hpp"
 #include "editor/view_state.hpp"
 #include "geometry/cage_resolver.hpp"
 
@@ -119,72 +120,6 @@ ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
                                      f64 yCss,
                                      SplinePick purpose);
 
-struct CollabFailure {
-    std::string code, message;
-};
-
-struct CollabRequestRecord {
-    std::string signature;
-    std::string name;
-    std::string documentId;
-    std::string finalDocumentId; // Empty when unchanged.
-    i64         startedAtMs  = 0;
-    i64         finishedAtMs = 0;
-    std::shared_ptr<const CollabFailure> error;
-    std::shared_ptr<reply::Data> result;
-    bool        resultAvailable = true;
-    size_t      payloadBytes = 0;
-};
-
-struct CollabSession {
-    std::string id;
-    std::string name;
-    std::string task;
-    i64         ttlSeconds  = 1800;
-    void renew(i64 now) {
-        lastSeenMs = now;
-        constexpr i64 maxTime = 9007199254740991ll;
-        expiresAtMs = ttlSeconds > (maxTime - now) / 1000 ? maxTime : now + ttlSeconds * 1000;
-    }
-    i64         lastSeenMs  = 0;
-    i64         expiresAtMs = 0;
-    u32         pending     = 0u;
-    std::unordered_map<std::string, CollabRequestRecord> requests;
-};
-
-struct CollabClaim {
-    std::string              id;
-    std::string              sessionId;
-    std::vector<std::string> roots;
-    bool                     descendants = true;
-    std::string              task;
-    i64                      createdAtMs = 0;
-};
-
-struct CollabEvent {
-    u64         cursor = 0u;
-    i64         timeMs = 0;
-    std::string type;
-    std::string documentId;
-    std::string sessionId;
-    size_t retainedBytes = 0;
-    std::string toSessionId;
-    struct Participant { std::string name, task; };
-    struct Departure { std::string reason; };
-    struct Replaced { size_t released; };
-    struct Observed { std::string epoch; u64 revision; };
-    struct Command {
-        std::string name, request, code;
-        std::vector<std::string> targets;
-    };
-    struct Claimed { std::string id, task; size_t count; std::vector<std::string> roots; };
-    struct Released { size_t count; std::vector<std::string> claims; };
-    struct Message { std::string text; };
-    struct Request { std::string id, name; std::shared_ptr<const CollabFailure> error; };
-    using Detail = std::variant<Participant, Departure, Replaced, Observed, Command, Claimed, Released, Message, Request>;
-    Detail detail;
-};
-
 struct FrameAiSessionState {
     std::shared_ptr<PluginHost>              ownedPlugins;
     PluginHost*                              plugins = nullptr;
@@ -265,26 +200,14 @@ struct FrameAiSessionState {
         return viewport.mainPerspective ? viewport.mainPerspective : &viewCams[0];
     }
 
-    // Canonical Frame Collaboration state (matches index.html:46718-46784, BUG-C001)
-    std::string                                     collabStreamId;
+    // Canonical Frame Collaboration state (backed by portable collab::CollabStore)
     std::string                                     collabDocId;
     std::string                                     collabDocEpoch;
     u64                                             collabObservedDocGen = 0u;
-    u64                                             collabObservedRev = 0u;
-    std::string                                     collabObservedEpoch;
-    u64                                             collabEventCursor = 0u;
     struct Actor { const std::string& sessionId; const std::string& requestId; };
     const Actor*                                    collabActor = nullptr;
-    // The maps own stable nodes until the participant leaves. The queue
-    // borrows at most 128 nodes and drops them before erasing their session.
-    std::deque<std::pair<const CollabSession*, CollabRequestRecord*>> collabResults;
-    size_t                                          collabResultBytes = 0;
-    size_t                                          collabEventBytes = 0;
-    std::unordered_map<std::string, CollabSession>  collabSessions;
-    std::vector<std::string>                        collabSessionOrder;
-    std::unordered_map<std::string, CollabClaim>    collabClaims;
-    std::vector<std::string>                        collabClaimOrder;
-    std::deque<CollabEvent>                         collabEvents;
+    collab::CollabStore                             collabStore;
+    std::unordered_map<std::string, std::shared_ptr<reply::Data>> collabPayloads;
     u64                                             fieldCasGeneration = 0;
     u64                                             fieldObservedReplayRev = 0;
     std::array<u64, 13>                             fieldObservedRevisions{};

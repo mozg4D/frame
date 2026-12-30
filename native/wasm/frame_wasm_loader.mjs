@@ -3880,6 +3880,12 @@ export async function loadFrameWasm(wasmSource) {
         diagnosticsView(kind, opts = {}) {
             return morphHelpers.diagnosticsView(ex, allocBytes, takeBytesHandle, kind, opts);
         },
+        collab(op, opts = {}) {
+            return morphHelpers.collab(ex, allocBytes, takeBytesHandle, op, opts);
+        },
+        appDescribe() {
+            return morphHelpers.appDescribe(ex, allocBytes, takeBytesHandle);
+        },
 
         authorLedger(words) {
             if (!Array.isArray(words)) return 'Invalid author ledger packet';
@@ -8003,6 +8009,120 @@ export async function loadFrameWasm(wasmSource) {
                     return { status, primary, slot, views, error: r.str() };
                 }
                 throw new Error('Unsupported diagnosticsView kind: ' + kind);
+            },
+            collab(ex, alloc, takeBytes, op, opts = {}) {
+                const doc = opts.document || { id: '', epoch: '', revision: 0, ready: true };
+                const w = Writer(256);
+                w.tag('COL1'); w.u32(op >>> 0); w.u32((opts.handle ?? 0) >>> 0); w.f64(Number(opts.nowMs ?? 0));
+                w.str(doc.id ?? ''); w.str(doc.epoch ?? ''); w.f64(Number(doc.revision ?? 0)); w.u8(doc.ready === false ? 0 : 1);
+                const wStrs = list => { const a = list || []; w.u32(a.length); for (const s of a) w.str(String(s)); };
+                const wOwners = list => { const a = list || []; w.u32(a.length); for (const o of a) { w.str(o.hash ?? ''); w.str(o.parentHash ?? o.parent ?? ''); } };
+                if (op === 0) { w.str(opts.streamId ?? ''); }
+                else if (op === 3) { w.str(opts.sessionId ?? ''); w.str(opts.name ?? ''); w.str(opts.task ?? ''); w.f64(Number(opts.ttlSeconds ?? 1800)); }
+                else if (op === 4) {
+                    const m = (opts.name !== undefined ? 1 : 0) | (opts.task !== undefined ? 2 : 0) | (opts.ttlSeconds !== undefined ? 4 : 0);
+                    w.str(opts.sessionId ?? ''); w.u8(m); w.str(opts.name ?? ''); w.str(opts.task ?? ''); w.f64(Number(opts.ttlSeconds ?? 1800));
+                } else if (op === 5) { w.str(opts.sessionId ?? ''); }
+                else if (op === 6) { w.f64(Number(opts.offset ?? 0)); w.f64(Number(opts.limit ?? 100)); }
+                else if (op === 7) {
+                    w.str(opts.filterSession ?? '');
+                    w.u8((opts.hasIds ? 1 : 0) | (opts.descendants !== false ? 2 : 0));
+                    wStrs(opts.ids); wOwners(opts.owners);
+                    w.f64(Number(opts.offset ?? 0)); w.f64(Number(opts.limit ?? 100));
+                } else if (op === 8) {
+                    w.str(opts.sessionId ?? ''); w.str(opts.claimId ?? '');
+                    w.u8((opts.task !== undefined ? 1 : 0) | (opts.descendants !== false ? 2 : 0));
+                    w.str(opts.task ?? ''); wStrs(opts.ids); wOwners(opts.owners);
+                } else if (op === 9) { w.str(opts.sessionId ?? ''); w.str(opts.claimId ?? ''); }
+                else if (op === 10) { w.str(opts.sessionId ?? ''); w.str(opts.to ?? ''); w.str(opts.text ?? ''); }
+                else if (op === 11) { w.str(opts.sessionId ?? ''); w.str(opts.stream ?? ''); w.f64(Number(opts.after ?? 0)); w.f64(Number(opts.limit ?? 100)); }
+                else if (op === 12) {
+                    const key = opts.keyBytes instanceof Uint8Array ? opts.keyBytes : new Uint8Array(0);
+                    w.str(opts.sessionId ?? ''); w.str(opts.requestId ?? ''); w.str(opts.name ?? '');
+                    w.u8((opts.hasDocument ? 1 : 0) | (opts.hasExpected ? 2 : 0));
+                    w.str(opts.documentPin ?? ''); w.str(opts.expectedEpoch ?? ''); w.f64(Number(opts.expectedRevision ?? 0));
+                    w.u32(key.byteLength); w.raw(key);
+                } else if (op === 13) {
+                    w.str(opts.sessionId ?? ''); w.str(opts.initialDocumentId ?? '');
+                    w.u8((opts.hasExpected ? 1 : 0) | (opts.started ? 2 : 0));
+                    w.str(opts.expectedEpoch ?? ''); w.f64(Number(opts.expectedRevision ?? 0));
+                } else if (op === 14) {
+                    w.str(opts.sessionId ?? ''); w.str(opts.requestId ?? '');
+                    w.u8((opts.ok ? 1 : 0) | (opts.errorCompleted ? 2 : 0));
+                    w.str(opts.errorCode ?? ''); w.str(opts.errorMessage ?? ''); w.u32((opts.payloadBytes ?? 0) >>> 0);
+                } else if (op === 15) { w.str(opts.sessionId ?? ''); w.str(opts.requestId ?? ''); }
+                else if (op === 16) {
+                    w.u8((opts.phase ?? 0) & 3); w.str(opts.name ?? ''); w.str(opts.sessionId ?? '');
+                    w.str(opts.requestId ?? ''); w.str(opts.errorCode ?? ''); wStrs(opts.targets);
+                }
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_collab_v1(p, n), w.finish()));
+                r.expectTag('COLO');
+                const status = r.u32(), error = r.str(), handle = r.u32(), stream = r.str(), cursor = r.f64();
+                const outDoc = { id: r.str(), epoch: r.str(), revision: r.f64(), ready: r.u8() !== 0 };
+                const evCount = r.u32(), evicted = new Array(evCount);
+                for (let i = 0; i < evCount; i++) evicted[i] = { sessionId: r.str(), requestId: r.str() };
+                const rStrs = () => { const n = r.u32(), a = new Array(n); for (let i = 0; i < n; i++) a[i] = r.str(); return a; };
+                const rPart = () => ({ id: r.str(), name: r.str(), task: r.str(), lastSeenAt: r.f64(), expiresAt: r.f64(), pending: r.u32() });
+                const rClaim = () => ({ id: r.str(), session: r.str(), roots: rStrs(), descendants: r.u8() !== 0, task: r.str(), createdAt: r.f64(), missing: rStrs() });
+                const rFail = () => { if (!r.u8()) return null; const code = r.str(), message = r.str(), completed = r.u8() !== 0; return completed ? { code, message, completed: true } : { code, message }; };
+                const rRec = () => {
+                    const name = r.str(), document = r.str(), finalDocument = r.str(), st = r.u8();
+                    const startedAt = r.f64(), finishedAt = r.f64(), resultAvailable = r.u8() !== 0, err = rFail();
+                    return { name, document, finalDocument, state: st === 0 ? 'pending' : st === 1 ? 'complete' : 'failed', startedAt, finishedAt, resultAvailable, error: err };
+                };
+                const res = { status, error, handle, stream, cursor, document: outDoc, evicted };
+                if (status !== 0) return res;
+                if (op === 3 || op === 4) res.participant = rPart();
+                else if (op === 5) res.left = r.u8() !== 0;
+                else if (op === 6) {
+                    res.total = r.u32(); const hasNext = r.u8() !== 0, nextOff = r.u32();
+                    res.nextOffset = hasNext ? nextOff : null;
+                    const n = r.u32(); res.items = new Array(n); for (let i = 0; i < n; i++) res.items[i] = rPart();
+                } else if (op === 7) {
+                    res.total = r.u32(); const hasNext = r.u8() !== 0, nextOff = r.u32();
+                    res.nextOffset = hasNext ? nextOff : null;
+                    const n = r.u32(); res.items = new Array(n); for (let i = 0; i < n; i++) res.items[i] = rClaim();
+                } else if (op === 8) {
+                    res.claim = rClaim();
+                    const n = r.u32(); res.overlaps = new Array(n); for (let i = 0; i < n; i++) res.overlaps[i] = rClaim();
+                } else if (op === 9) res.released = rStrs();
+                else if (op === 10) res.messageCursor = r.f64();
+                else if (op === 11) {
+                    res.nextCursor = r.f64(); const fl = r.u8();
+                    res.hasMore = (fl & 1) !== 0; res.truncated = (fl & 2) !== 0; res.reset = (fl & 4) !== 0;
+                    const n = r.u32(); res.events = new Array(n);
+                    for (let i = 0; i < n; i++) {
+                        const c = r.f64(), t = r.f64(), type = r.str(), dId = r.str(), sId = r.str(), toId = r.str(), k = r.u8();
+                        const ev = { cursor: c, time: t, type, document: dId };
+                        if (sId) ev.session = sId;
+                        if (k === 0) { ev.name = r.str(); ev.task = r.str(); }
+                        else if (k === 1) { ev.reason = r.str(); }
+                        else if (k === 2) { ev.releasedClaims = r.u32(); }
+                        else if (k === 3) { ev.epoch = r.str(); ev.revision = r.f64(); }
+                        else if (k === 4) { ev.name = r.str(); const req = r.str(), code = r.str(); ev.targets = rStrs(); ev.session = sId || null; ev.requestId = sId ? req : null; if (code) ev.code = code; }
+                        else if (k === 5) { ev.claim = r.str(); ev.task = r.str(); ev.rootCount = r.u32(); ev.roots = rStrs(); }
+                        else if (k === 6) { ev.count = r.u32(); ev.claims = rStrs(); }
+                        else if (k === 7) { ev.to = toId || null; ev.text = r.str(); }
+                        else if (k === 8) { ev.requestId = r.str(); ev.name = r.str(); const fail = rFail(); if (fail) ev.error = fail; else if (type === 'request.complete') ev.error = null; }
+                        res.events[i] = ev;
+                    }
+                } else if (op === 12) {
+                    res.kind = r.u8(); res.stale = r.u8() !== 0; res.initialDocumentId = r.str(); res.receipt = rRec();
+                } else if (op === 14) {
+                    res.receipt = rRec();
+                    res.retained = r.u8() !== 0;
+                } else if (op === 15) {
+                    res.receipt = rRec();
+                }
+                return res;
+            },
+            appDescribe(ex, alloc, takeBytes) {
+                const w = Writer(4); w.tag('APPD');
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_app_describe_v1(p, n), w.finish()));
+                r.expectTag('APPO');
+                const version = r.str(), units = r.str(), n = r.u32(), notes = new Array(n);
+                for (let i = 0; i < n; i++) notes[i] = r.str();
+                return { version, units, notes };
             },
         };
     }

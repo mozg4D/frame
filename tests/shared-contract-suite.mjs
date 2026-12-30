@@ -3312,6 +3312,58 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await rejected('render.export',{kind:'not-a-valid-kind'});
   });
 
+  add('collab/u10a-unified-collab-describe-and-uv-window','behavior',async()=>{
+    await call('scene.new');
+    const cube=await create('cube','CollabCube',{params:{'size x':60,'size y':60,'size z':60}});
+
+    // 1. Canonical app.describe metadata (version, units, 11 notes)
+    const desc=await call('app.describe');
+    check('U10a app.describe exposes canonical version, units and 11 notes',
+      desc.version==='1.3.0'&&desc.units==='millimetres; rotation degrees; screen CSS pixels'&&
+      Array.isArray(desc.notes)&&desc.notes.length===11,desc);
+
+    // 2. Unified CollabStore join, Unicode whitespace rejection, claim precedence, overlap, private message & run replay
+    await rejected('collab.join',{name:'\u3000'});
+    const j1=await call('collab.join',{name:'Agent1',task:'u10a'});
+    const j2=await call('collab.join',{name:'Agent2',task:'verify'});
+    const s1=j1.participant.id,s2=j2.participant.id;
+    try{
+      // Duplicate missing IDs must fail with INVALID_ARGUMENT (before NOT_FOUND) on BOTH hosts
+      let dupCode='';
+      try{await call('collab.claim',{session:s1,ids:['deadbeefdeadbeefdeadbeefdeadbeef','deadbeefdeadbeefdeadbeefdeadbeef']});}
+      catch(e){dupCode=e.code||String(e.message||'');}
+      check('U10a collab.claim rejects duplicate missing IDs with INVALID_ARGUMENT before NOT_FOUND',
+        dupCode==='INVALID_ARGUMENT',dupCode);
+
+      const cl1=await call('collab.claim',{session:s1,ids:['scene']});
+      const cl2=await call('collab.claim',{session:s2,ids:[cube.hash]});
+      check('U10a collab.claim computes advisory ancestor overlap identically',
+        cl1.advisory===true&&cl2.overlapCount===1&&cl2.overlaps[0].id===cl1.claim.id,{cl1,cl2});
+
+      const beforeMsg=(await call('collab.participants')).cursor;
+      const msg=await call('collab.message',{session:s1,to:s2,text:'u10a-private'});
+      const pubEv=await call('collab.events',{after:beforeMsg,limit:100});
+      const privEv=await call('collab.events',{session:s2,after:beforeMsg,limit:100});
+      check('U10a private message advances public cursor without leaking contents',
+        msg.delivered===true&&pubEv.nextCursor>=msg.cursor&&
+        !pubEv.events.some(e=>e.type==='message')&&
+        privEv.events.some(e=>e.type==='message'&&e.text==='u10a-private'),{msg,beforeMsg,pubLen:pubEv.events.length,privLen:privEv.events.length});
+
+      const run1=await call('collab.run',{session:s1,requestId:'u10a-req-1',name:'scene.inspect',args:{}});
+      const runReplay=await call('collab.run',{session:s1,requestId:'u10a-req-1',name:'scene.inspect',args:{}});
+      check('U10a collab.run replays identical receipt for matching SHA-256 signature',
+        run1.state==='complete'&&runReplay.state==='complete'&&runReplay.startedAt===run1.startedAt,{run1,runReplay});
+      await rejected('collab.run',{session:s1,requestId:'u10a-req-1',name:'app.describe',args:{}});
+    }finally{
+      await call('collab.leave',{session:s1}).catch(()=>{});
+      await call('collab.leave',{session:s2}).catch(()=>{});
+    }
+
+    // 3. Canonical uv.window status (retired final desktop shadow override)
+    const uvw=await call('uv.window',{action:'status'});
+    check('U10a uv.window status returns boolean open state',typeof uvw.open==='boolean',uvw);
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

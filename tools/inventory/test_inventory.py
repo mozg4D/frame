@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, require_doc_session_links, require_plugin_contract_links, require_scene_control_links, require_field_descriptor_batch_links, require_view_state_links, require_render_diagnostics_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, require_doc_session_links, require_plugin_contract_links, require_scene_control_links, require_field_descriptor_batch_links, require_view_state_links, require_render_diagnostics_links, require_collab_contract_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -1291,6 +1291,18 @@ class InventoryTests(unittest.TestCase):
             require_render_diagnostics_links(set(), set(), rd_objs - {'render_diagnostics.cpp'}, set(rd_abis), rd_abis, set(rd_abis))
         with self.assertRaises(ValueError):
             require_render_diagnostics_links(set(), set(), rd_objs, set(), [], set())
+
+    def test_u10a_collab_and_app_describe_link_proof(self):
+        objs = {'collab_contract.cpp', 'frame_ai_collaboration.cpp', 'frame_ai_tools.cpp'}
+        abis = ['frame_wasm_collab_v1', 'frame_wasm_app_describe_v1']
+        self.assertEqual(
+            require_collab_contract_links(set(), set(), objs, set(abis), abis, set(abis))['wasmExports'],
+            abis)
+        for missing in abis:
+            with self.assertRaises(ValueError):
+                require_collab_contract_links(set(), set(), objs, set(abis), abis, set(abis) - {missing})
+        with self.assertRaises(ValueError):
+            require_collab_contract_links(set(), set(), objs - {'collab_contract.cpp'}, set(abis), abis, set(abis))
 
 
 if __name__ == '__main__':

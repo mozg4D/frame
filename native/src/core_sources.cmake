@@ -117,6 +117,7 @@ set(FRAME_PORTABLE_EDITOR_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/editor/scene_control_contract.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/view_state.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/render_diagnostics.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/collab_contract.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/inspection.cpp"
 )
 

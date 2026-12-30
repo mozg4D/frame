@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-yJlPoYNTsSsPuWHz2V/iAgyhF+vrPaS/75SLjQ1MoAE=">
-<meta name="frame-version" content="2026 30 dec 10:30">
+<meta name="frame-wasm" content="sha256-EJskwuVzsrk6TstSAglXLv77LG6fjwZZhkIn3V3u7z8=">
+<meta name="frame-version" content="2026 30 dec 11:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -45401,6 +45401,125 @@ const {FrameWasmCore,measureClearance}=(()=>{
         return {status,primary,slot,views,error:r.str()};
       }
       throw Error('Unsupported diagnosticsView kind');
+    },
+    collab(op,opts={}){
+      requireReady();stats.pureAnimOps++;
+      const doc=opts.document||{id:'',epoch:'',revision:0,ready:true};
+      const w=Writer(256);
+      const wUtf8=s=>{
+        const str=String(s);
+        if(!str.isWellFormed()){w.u32(1);w.raw(new Uint8Array([0xff]));return;}
+        w.str(str);
+      };
+      w.tag('COL1');w.u32(op>>>0);w.u32((opts.handle??0)>>>0);w.f64(Number(opts.nowMs??0));
+      w.str(doc.id??'');w.str(doc.epoch??'');w.f64(Number(doc.revision??0));w.u8(doc.ready===false?0:1);
+      const wStrs=list=>{const a=list||[];w.u32(a.length);for(const s of a)wUtf8(s);};
+      const wOwners=list=>{const a=list||[];w.u32(a.length);for(const o of a){w.str(o.hash??'');w.str(o.parentHash??o.parent??'');}};
+      if(op===0){w.str(opts.streamId??'');}
+      else if(op===3){w.str(opts.sessionId??'');wUtf8(opts.name??'');wUtf8(opts.task??'');w.f64(Number(opts.ttlSeconds??1800));}
+      else if(op===4){
+        const m=(opts.name!==undefined?1:0)|(opts.task!==undefined?2:0)|(opts.ttlSeconds!==undefined?4:0);
+        w.str(opts.sessionId??'');w.u8(m);wUtf8(opts.name??'');wUtf8(opts.task??'');w.f64(Number(opts.ttlSeconds??1800));
+      }else if(op===5){w.str(opts.sessionId??'');}
+      else if(op===6){w.f64(Number(opts.offset??0));w.f64(Number(opts.limit??100));}
+      else if(op===7){
+        w.str(opts.filterSession??'');
+        w.u8((opts.hasIds?1:0)|(opts.descendants!==false?2:0));
+        wStrs(opts.ids);wOwners(opts.owners);
+        w.f64(Number(opts.offset??0));w.f64(Number(opts.limit??100));
+      }else if(op===8){
+        w.str(opts.sessionId??'');w.str(opts.claimId??'');
+        w.u8((opts.task!==undefined?1:0)|(opts.descendants!==false?2:0));
+        wUtf8(opts.task??'');wStrs(opts.ids);wOwners(opts.owners);
+      }else if(op===9){w.str(opts.sessionId??'');w.str(opts.claimId??'');}
+      else if(op===10){w.str(opts.sessionId??'');w.str(opts.to??'');wUtf8(opts.text??'');}
+      else if(op===11){w.str(opts.sessionId??'');w.str(opts.stream??'');w.f64(Number(opts.after??0));w.f64(Number(opts.limit??100));}
+      else if(op===12){
+        const key=opts.keyBytes instanceof Uint8Array?opts.keyBytes:new Uint8Array(0);
+        w.str(opts.sessionId??'');wUtf8(opts.requestId??'');w.str(opts.name??'');
+        w.u8((opts.hasDocument?1:0)|(opts.hasExpected?2:0));
+        w.str(opts.documentPin??'');w.str(opts.expectedEpoch??'');w.f64(Number(opts.expectedRevision??0));
+        w.u32(key.byteLength);w.raw(key);
+      }else if(op===13){
+        w.str(opts.sessionId??'');w.str(opts.initialDocumentId??'');
+        w.u8((opts.hasExpected?1:0)|(opts.started?2:0));
+        w.str(opts.expectedEpoch??'');w.f64(Number(opts.expectedRevision??0));
+      }else if(op===14){
+        w.str(opts.sessionId??'');w.str(opts.requestId??'');
+        w.u8((opts.ok?1:0)|(opts.errorCompleted?2:0));
+        w.str(opts.errorCode??'');w.str(opts.errorMessage??'');w.u32((opts.payloadBytes??0)>>>0);
+      }else if(op===15){w.str(opts.sessionId??'');w.str(opts.requestId??'');}
+      else if(op===16){
+        w.u8((opts.phase??0)&3);w.str(opts.name??'');w.str(opts.sessionId??'');
+        w.str(opts.requestId??'');w.str(opts.errorCode??'');wStrs(opts.targets);
+      }
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_collab_v1(p,n),w.finish()));
+      r.expectTag('COLO');
+      const status=r.u32(),error=r.str(),handle=r.u32(),stream=r.str(),cursor=r.f64();
+      const outDoc={id:r.str(),epoch:r.str(),revision:r.f64(),ready:r.u8()!==0};
+      const evCount=r.u32(),evicted=new Array(evCount);
+      for(let i=0;i<evCount;i++)evicted[i]={sessionId:r.str(),requestId:r.str()};
+      const rStrs=()=>{const n=r.u32(),a=new Array(n);for(let i=0;i<n;i++)a[i]=r.str();return a;};
+      const rPart=()=>({id:r.str(),name:r.str(),task:r.str(),lastSeenAt:r.f64(),expiresAt:r.f64(),pending:r.u32()});
+      const rClaim=()=>({id:r.str(),session:r.str(),roots:rStrs(),descendants:r.u8()!==0,task:r.str(),createdAt:r.f64(),missing:rStrs()});
+      const rFail=()=>{if(!r.u8())return null;const code=r.str(),message=r.str(),completed=r.u8()!==0;return completed?{code,message,completed:true}:{code,message};};
+      const rRec=()=>{
+        const name=r.str(),document=r.str(),finalDocument=r.str(),st=r.u8();
+        const startedAt=r.f64(),finishedAt=r.f64(),resultAvailable=r.u8()!==0,err=rFail();
+        return {name,document,finalDocument,state:st===0?'pending':st===1?'complete':'failed',startedAt,finishedAt,resultAvailable,error:err};
+      };
+      const res={status,error,handle,stream,cursor,document:outDoc,evicted};
+      if(status!==0)return res;
+      if(op===3||op===4)res.participant=rPart();
+      else if(op===5)res.left=r.u8()!==0;
+      else if(op===6){
+        res.total=r.u32();const hasNext=r.u8()!==0,nextOff=r.u32();
+        res.nextOffset=hasNext?nextOff:null;
+        const n=r.u32();res.items=new Array(n);for(let i=0;i<n;i++)res.items[i]=rPart();
+      }else if(op===7){
+        res.total=r.u32();const hasNext=r.u8()!==0,nextOff=r.u32();
+        res.nextOffset=hasNext?nextOff:null;
+        const n=r.u32();res.items=new Array(n);for(let i=0;i<n;i++)res.items[i]=rClaim();
+      }else if(op===8){
+        res.claim=rClaim();const n=r.u32();res.overlaps=new Array(n);for(let i=0;i<n;i++)res.overlaps[i]=rClaim();
+      }else if(op===9)res.released=rStrs();
+      else if(op===10)res.messageCursor=r.f64();
+      else if(op===11){
+        res.nextCursor=r.f64();const fl=r.u8();
+        res.hasMore=(fl&1)!==0;res.truncated=(fl&2)!==0;res.reset=(fl&4)!==0;
+        const n=r.u32();res.events=new Array(n);
+        for(let i=0;i<n;i++){
+          const c=r.f64(),t=r.f64(),type=r.str(),dId=r.str(),sId=r.str(),toId=r.str(),k=r.u8();
+          const ev={cursor:c,time:t,type,document:dId};
+          if(sId)ev.session=sId;
+          if(k===0){ev.name=r.str();ev.task=r.str();}
+          else if(k===1){ev.reason=r.str();}
+          else if(k===2){ev.releasedClaims=r.u32();}
+          else if(k===3){ev.epoch=r.str();ev.revision=r.f64();}
+          else if(k===4){ev.name=r.str();const req=r.str(),code=r.str();ev.targets=rStrs();ev.session=sId||null;ev.requestId=sId?req:null;if(code)ev.code=code;}
+          else if(k===5){ev.claim=r.str();ev.task=r.str();ev.rootCount=r.u32();ev.roots=rStrs();}
+          else if(k===6){ev.count=r.u32();ev.claims=rStrs();}
+          else if(k===7){ev.to=toId||null;ev.text=r.str();}
+          else if(k===8){ev.requestId=r.str();ev.name=r.str();const fail=rFail();if(fail)ev.error=fail;else if(type==='request.complete')ev.error=null;}
+          res.events[i]=ev;
+        }
+      }else if(op===12){
+        res.kind=r.u8();res.stale=r.u8()!==0;res.initialDocumentId=r.str();res.receipt=rRec();
+      }else if(op===14){
+        res.receipt=rRec();res.retained=r.u8()!==0;
+      }else if(op===15){
+        res.receipt=rRec();
+      }
+      return res;
+    },
+    appDescribe(){
+      requireReady();
+      const w=Writer(4);w.tag('APPD');
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_app_describe_v1(p,n),w.finish()));
+      r.expectTag('APPO');
+      const version=r.str(),units=r.str(),n=r.u32(),notes=new Array(n);
+      for(let i=0;i<n;i++)notes[i]=r.str();
+      return {version,units,notes};
     }
   });
   globalThis.frameWasm=api;
@@ -79445,284 +79564,166 @@ return splinePipelinePromise;
       renderer.device.queue.writeBuffer(buffer,0,weights);return buffer;
     }
 
-    // Ephemeral, advisory coordination. No authoring records, timers or object locks.
+    // Ephemeral, advisory coordination backed by portable C++23 CollabStore (frame_wasm_collab_v1).
     function createFrameCollaboration({getDocument,getOwners,invoke,clock=Date.now}){
-      const sessions=new Map(),claims=new Map(),events=new Map(),results=[];
       const bytes=4*1024*1024,policy=Object.freeze({defaultTTLSeconds:1800,eventHistory:bytes/256,resultHistory:bytes/128,
         eventBytes:bytes,resultBytes:bytes,singleResultBytes:bytes,advisory:true});
-      const stream=crypto.randomUUID();let cursor=0,resultBytes=0,eventBytes=0,document=getDocument();
+      const stream=crypto.randomUUID(),payloads=new Map(),pendingPromises=new Map();
+      const codes=['','INVALID_ARGUMENT','SESSION_EXPIRED','NOT_FOUND','NOT_OWNER','CONFLICT','REQUEST_ID_REUSED'];
       const problem=(code,message)=>{throw Object.assign(Error(message),{code});},clone=structuredClone;
-      const text=(v,empty=true)=>{if(typeof v!=='string'||!v.isWellFormed()||(!empty&&!v.trim()))problem('INVALID_ARGUMENT','Expected Unicode text');return v;};
-      function emit(type,data={}){
-        const event={cursor:++cursor,time:clock(),type,document:document.id,...data};
-        const bytes=frameRetainedBytes(event,policy.eventBytes);
-        events.set(cursor,{event,bytes});
-        eventBytes+=bytes;
-        for(const [id,item] of events){
-          if(eventBytes<=policy.eventBytes||id===cursor)break;
-          events.delete(id);eventBytes-=item.bytes;
+      const pKey=(sid,reqId)=>sid+'\0'+reqId;
+      let handle=0;
+      const storeGc=typeof FinalizationRegistry==='function'?new FinalizationRegistry(h=>{
+        try{if(h&&FrameWasmCore.isReady?.())FrameWasmCore.collab(1,{handle:h,nowMs:0,document:{id:'',epoch:'',revision:0,ready:true}});}catch{}
+      }):null;
+      const ensureStore=()=>{
+        if(!handle){
+          const created=FrameWasmCore.collab(0,{streamId:stream,nowMs:clock(),document:getDocument()});
+          handle=created.handle;
+          storeGc?.register(apiObj,handle);
         }
-      }
-      function drop(s, reason) {
-        sessions.delete(s.id);
-        for (const [id, c] of claims) if (c.session === s.id) claims.delete(id);
-        for (let i = results.length - 1; i >= 0; i--)
-          if (results[i].session === s.id) {
-          resultBytes -= results[i].bytes;
-          results[i].entry.payload = null;
-          results.splice(i, 1);
-        }
-        emit('participant.left', { session: s.id, reason });
-      }
-      function sync(){
-        const next=getDocument();if(next.id!==document.id){const releasedClaims=claims.size;claims.clear();document=next;emit('document.changed',{releasedClaims});}
-        else if(next.epoch!==document.epoch||next.revision!==document.revision){document=next;emit('scene.observed',{epoch:next.epoch,revision:next.revision});}else document=next;
-        for(const s of sessions.values())if(!s.pending&&s.expiresAt<=clock())drop(s,'expired');return document;
-      }
-      function touch(s){s.lastSeenAt=clock();s.expiresAt=Math.min(Number.MAX_SAFE_INTEGER,s.lastSeenAt+s.ttlSeconds*1000);return s;}
-      function session(id,renew=true){sync();const s=sessions.get(id);if(!s)problem('SESSION_EXPIRED','Join collaboration again; this participant has left or expired');return renew?touch(s):s;}
-      const participant=s=>({id:s.id,name:s.name,task:s.task,lastSeenAt:s.lastSeenAt,expiresAt:s.expiresAt,pending:s.pending});
-      const state=()=>{sync();return {stream,cursor,document:clone(document),policy};};
-      const page=(rows,a)=>({items:rows.slice(a.offset||0,(a.offset||0)+(a.limit||100)),total:rows.length,nextOffset:(a.offset||0)+(a.limit||100)<rows.length?(a.offset||0)+(a.limit||100):null});
-      function hierarchy() {
-        const rows = getOwners(), byId = new Map(rows.map(n => [n.id, n.hash])), byHash =
-          new Map(rows.map(n => [n.hash, n]));
-        return { byHash, parent: h => {
-            const p = byHash.get(h)?.parent;
-            return byId.get(p) || p;
-          } };
-      }
-      function covers(c, hash, h) {
-        if (c.roots.includes('scene') || c.roots.includes(hash))
-          return true;
-        if (!c.descendants) return false;
-        const seen = new Set();
-        for (let p = h.parent(hash); p && !seen.has(p); p = h.parent(p)) {
-          if (c.roots.includes(p)) return true;
-          seen.add(p);
-        }
-        return false;
-      }
-      const intersects=(a,b,h)=>a.roots.some(id=>covers(b,id,h))||b.roots.some(id=>covers(a,id,h));
-      const claimInfo=(c,h)=>({...c,missing:c.roots.filter(id=>id!=='scene'&&!h.byHash.has(id))});
-      function join(a) {
-        sync();
-        const name = text(a.name,false), task = text(a.task || ''),
-          s = {
-          id: crypto.randomUUID(), name, task, ttlSeconds: a.ttlSeconds || policy.defaultTTLSeconds,
-          pending: 0, requests: new Map()
+        return handle;
+      };
+      const prune=evicted=>{for(const k of evicted||[])payloads.delete(pKey(k.sessionId,k.requestId));};
+      const exec=(op,opts={})=>{
+        const res=FrameWasmCore.collab(op,{...opts,handle:ensureStore(),nowMs:clock(),document:getDocument()});
+        prune(res.evicted);
+        if(res.status!==0)problem(codes[res.status]||'INVALID_ARGUMENT',res.error||'Collaboration error');
+        return res;
+      };
+      const owners=()=>{
+        const rows=getOwners(),byId=new Map(rows.map(n=>[n.id,n.hash]));
+        return rows.map(n=>({hash:n.hash,parentHash:byId.get(n.parent)||n.parent||''}));
+      };
+      const prefix=res=>({stream:res.stream,cursor:res.cursor,document:clone(res.document),policy});
+      const formatReceipt=(sid,reqId,rec,includeResult=true)=>{
+        const out={
+          session:sid,requestId:reqId,name:rec.name,document:rec.document,finalDocument:rec.finalDocument,
+          state:rec.state,startedAt:rec.startedAt,finishedAt:rec.finishedAt,resultAvailable:rec.resultAvailable
         };
-        touch(s);
-        sessions.set(s.id, s);
-        emit('participant.joined', { session: s.id, name, task });
-        return { ...state(), participant: participant(s) };
+        if(rec.error)out.error=clone(rec.error);
+        const saved=payloads.get(pKey(sid,reqId));
+        if(includeResult&&rec.resultAvailable&&saved)Object.assign(out,clone(saved));
+        return out;
+      };
+      function join(a){
+        const res=exec(3,{sessionId:crypto.randomUUID(),name:a.name,task:a.task||'',ttlSeconds:a.ttlSeconds??policy.defaultTTLSeconds});
+        return {...prefix(res),participant:res.participant};
       }
-      function update(a) {
-        const s = session(a.session);
-        if (a.name !== undefined) text(a.name,false);
-        if (a.task !== undefined) text(a.task);
-        if (a.name !== undefined) s.name = a.name;
-        if (a.task !== undefined) s.task = a.task;
-        if (a.ttlSeconds !== undefined) s.ttlSeconds = a.ttlSeconds;
-        touch(s);
-        emit('participant.updated', { session: s.id, name: s.name, task: s.task });
-        return { ...state(), participant: participant(s) };
+      function update(a){
+        const res=exec(4,{sessionId:a.session,name:a.name,task:a.task,ttlSeconds:a.ttlSeconds});
+        return {...prefix(res),participant:res.participant};
       }
-      function leave(a){sync();const s=sessions.get(a.session);if(s)drop(s,'released');return {left:!!s};}
-      function participants(a){sync();return {...state(),...page([...sessions.values()].map(participant),a)};}
-      function listClaims(a) {
-        sync();
-        const h = hierarchy();
-        if (a.ids?.some(id => id !== 'scene' && !h.byHash.has(id)))
-          problem('NOT_FOUND', 'Claim filter object not found');
-        const scope = { roots: a.ids || ['scene'], descendants: a.descendants !== false };
-        return {
-          ...state(),
-          ...page([...claims.values()].filter(c => (!a.session || c.session === a.session) &&
-                intersects(c, scope, h)).map(c => claimInfo(c, h)), a)
-        };
+      function leave(a){
+        const res=exec(5,{sessionId:a.session});
+        return {left:res.left};
+      }
+      function participants(a){
+        const res=exec(6,{offset:a.offset??0,limit:a.limit??100});
+        return {...prefix(res),items:res.items,total:res.total,nextOffset:res.nextOffset};
+      }
+      function listClaims(a){
+        if(a.ids!==undefined&&(!Array.isArray(a.ids)||a.ids.some(x=>typeof x!=='string')))
+          problem('INVALID_ARGUMENT','Claim IDs must be strings');
+        const res=exec(7,{filterSession:a.session||'',hasIds:a.ids!==undefined,ids:a.ids||[],descendants:a.descendants!==false,
+          owners:owners(),offset:a.offset??0,limit:a.limit??100});
+        return {...prefix(res),items:res.items,total:res.total,nextOffset:res.nextOffset};
       }
       function claim(a){
-        const s = session(a.session), h = hierarchy();
-        text(a.task || '');
-        if (!a.ids.length || new Set(a.ids).size !== a.ids.length)
-          problem('INVALID_ARGUMENT', 'Provide distinct native hashes or scene');
-        for (const id of a.ids)
-          if (id !== 'scene' && !h.byHash.has(id))
-          problem('NOT_FOUND', 'Claim object not found: ' + id);
-        const c = {
-          id: crypto.randomUUID(), session: s.id, roots: a.ids.slice(), descendants: a.descendants !== false,
-          task: a.task || s.task, createdAt: clock()
-        },
-          overlaps = [...claims.values()].filter(other =>
-            other.session !== s.id && intersects(c, other, h));
-        claims.set(c.id, c);
-        emit('claim.created',
-          {
-            session: s.id, claim: c.id, roots: c.roots, rootCount: c.roots.length,
-            task: c.task
-          }
-        );
-        return {
-          claim: claimInfo(c, h), advisory: true,
-          overlaps: overlaps.map(o => claimInfo(o, h)), overlapCount: overlaps.length
-        };
+        if(!Array.isArray(a.ids)||a.ids.some(x=>typeof x!=='string'))
+          problem('INVALID_ARGUMENT','Claim IDs must be strings');
+        const res=exec(8,{sessionId:a.session,claimId:crypto.randomUUID(),task:a.task,descendants:a.descendants!==false,
+          ids:a.ids||[],owners:owners()});
+        return {claim:res.claim,advisory:true,overlaps:res.overlaps,overlapCount:res.overlaps.length};
       }
-      function release(a) {
-        const s = session(a.session);
-        if (a.claim && claims.has(a.claim) && claims.get(a.claim).session !== s.id)
-          problem('NOT_OWNER', 'Only the participant that made this note can release it');
-        const ids = [];
-        for (const [id, c] of claims)
-          if (c.session === s.id && (!a.claim || a.claim === id)) {
-          claims.delete(id);
-          ids.push(id);
-        }
-        if (ids.length)
-          emit('claim.released', { session: s.id, claims: ids.slice(), count: ids.length });
-        return { released: ids };
+      function release(a){
+        const res=exec(9,{sessionId:a.session,claimId:a.claim||''});
+        return {released:res.released};
       }
-      function message(a){const s=session(a.session);text(a.text,false);if(a.to)session(a.to,false);emit('message',{session:s.id,to:a.to||null,text:a.text});return {cursor,delivered:true};}
-      function readEvents(a) {
-        sync();
-        if (a.session) session(a.session);
-        const reset = !!(a.stream && a.stream !== stream) || a.after > cursor,
-          after = reset ? 0 : a.after || 0, oldest = events.keys().next().value ?? cursor + 1,
-          rows = [], end = Math.min(cursor,Math.max(after,oldest-1)+(a.limit||100));
-          for(let id=Math.max(oldest,after+1);id<=end;id++)rows.push(events.get(id).event);
-          const nextCursor = rows.at(-1)?.cursor ?? cursor;
-        return {
-          ...state(),
-          events: clone(rows.filter(e => e.type !== 'message' ||
-                !e.to || (!!a.session && (e.to === a.session || e.session === a.session)))),
-          nextCursor,
-          hasMore: nextCursor < cursor,
-          truncated: after < oldest - 1,
-          reset
-        };
+      function message(a){
+        const res=exec(10,{sessionId:a.session,to:a.to||'',text:a.text});
+        return {cursor:res.messageCursor,delivered:true};
       }
-      function receipt(entry,includeResult=true){const out={...clone(entry.summary),resultAvailable:!!entry.payload};if(includeResult&&entry.payload)Object.assign(out,clone(entry.payload));return out;}
-      function retain(s,entry,payload){
-        const bytes=frameRetainedBytes(payload,policy.resultBytes);
-        if(bytes>policy.resultBytes)return;
-        entry.payload=clone(payload);results.push({session:s.id,entry,bytes});resultBytes+=bytes;
-        while(resultBytes>policy.resultBytes){
-          const old=results.shift();resultBytes-=old.bytes;old.entry.payload=null;
-        }
+      function readEvents(a){
+        const res=exec(11,{sessionId:a.session||'',stream:a.stream||'',after:a.after??0,limit:a.limit??100});
+        return {...prefix(res),events:res.events,nextCursor:res.nextCursor,hasMore:res.hasMore,truncated:res.truncated,reset:res.reset};
       }
       async function run(a,parentGuard){
-        parentGuard?.();const s=session(a.session);text(a.requestId,false);if(a.name.startsWith('collab.'))problem('INVALID_ARGUMENT','Coordination calls do not need collab.run');const initial=sync();
-        // Hash once before yielding. Only the digest enters the request history.
-        let signature;
-        try {
-          const bytes = FrameValue.encode([a.name,a.args||{},a.document??null,a.expected],null,true);
-          signature = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),
-            n => n.toString(16).padStart(2,'0')).join('');
-        } catch {
-          problem('INVALID_ARGUMENT','Attributed command arguments must be acyclic JSON');
-        }
         parentGuard?.();
-        session(s.id);
-        const prior = s.requests.get(a.requestId);
-        if (prior) {
-          if (prior.signature !== signature)
-            problem('REQUEST_ID_REUSED', 'Use the same request ID only for the same command and arguments');
-          return prior.promise ? await prior.promise : receipt(prior);
+        let keyBytes;
+        try{keyBytes=FrameValue.encode([a.name,a.args||{},a.document??null,a.expected],null,true);}
+        catch{problem('INVALID_ARGUMENT','Attributed command arguments must be acyclic JSON');}
+        const beg=exec(12,{
+          sessionId:a.session,requestId:a.requestId,name:a.name,keyBytes,
+          hasDocument:a.document!==undefined,documentPin:a.document??'',
+          hasExpected:a.expected!==undefined,expectedEpoch:a.expected?.epoch??'',expectedRevision:a.expected?.revision??0
+        });
+        const k=pKey(a.session,a.requestId);
+        if(beg.kind===1){
+          const live=pendingPromises.get(k);
+          if(live)return await live;
+          return request({session:a.session,requestId:a.requestId,includeResult:true});
         }
-        if (a.document && a.document !== initial.id)
-          problem('CONFLICT', 'The document has been replaced; reread collaboration state');
-        const context={session:s.id,requestId:a.requestId,document:initial.id,expected:a.expected,started:false};
-        const guard = () => {
+        if(beg.kind===2)return formatReceipt(a.session,a.requestId,beg.receipt,true);
+        const context={session:a.session,requestId:a.requestId,document:beg.initialDocumentId,expected:a.expected,started:false};
+        const guard=()=>{
           parentGuard?.();
-          const current = sync();
-          session(s.id);
-          if (current.id !== context.document)
-            problem('CONFLICT', 'Queued command belongs to a replaced document');
-          if (!context.started && context.expected && (current.epoch !== context.expected.epoch ||
-                current.revision !== context.expected.revision))
-            problem('CONFLICT', 'Scene changed since observation; reread before editing');
+          exec(13,{
+            sessionId:a.session,initialDocumentId:context.document,
+            hasExpected:context.expected!==undefined,started:context.started,
+            expectedEpoch:context.expected?.epoch??'',expectedRevision:context.expected?.revision??0
+          });
         };
-        guard.collaboration = context;
-        const entry = {
-          signature,
-          summary: {
-            session: s.id, requestId: a.requestId, name: a.name, document: initial.id, state: 'pending',
-            resultAvailable: false, startedAt: clock()
-          },
-          payload: null,
-          promise: null
-        };
-        s.requests.set(a.requestId, entry);
-        s.pending++;
-        emit('request.queued',{session:s.id,requestId:a.requestId,name:a.name});
-        const task = (async() => {
-            let payload;
-            try {
-              guard();
-              const result = await invoke(a.name, a.args || {}, guard);
-              entry.summary.state = 'complete';
-              payload = { result };
-            } catch (error) {
-              entry.summary.state = 'failed';
-              payload = {
-                error: {
-                  code: error.code || 'COMMAND_FAILED', message: error.message,
-                  ...error.completed ? { completed: true, receipt: error.receipt }: {}
-                }
-              };
-              entry.summary.error = {
-                code: payload.error.code, message: payload.error.message,
-                ...error.completed ? { completed: true }: {}
-              };
-            } finally {
-              s.pending--;
-              touch(s);
-              sync();
-              entry.summary.finishedAt = clock();
-              entry.summary.finalDocument = getDocument().id;
-            }
-          const out = { ...clone(entry.summary), ...payload, resultAvailable: true };
-          if (sessions.has(s.id)) retain(s, entry, payload);
-          emit('request.' + entry.summary.state,
-            {
-              session: s.id, requestId: a.requestId, name: a.name, error: entry.summary.error || null
-            }
-          );
+        guard.collaboration=context;
+        const task=(async()=>{
+          let payload,ok=false,errCode='',errMsg='',errCompleted=false;
+          try{
+            guard();
+            const result=await invoke(a.name,a.args||{},guard);
+            ok=true;payload={result};
+          }catch(error){
+            errCode=error.code||'COMMAND_FAILED';errMsg=error.message||String(error);errCompleted=!!error.completed;
+            payload={error:{code:errCode,message:errMsg,...errCompleted?{completed:true,receipt:error.receipt}:{}}};
+          }
+          const payBytes=frameRetainedBytes(payload,policy.resultBytes);
+          const fin=exec(14,{
+            sessionId:a.session,requestId:a.requestId,ok,errorCode:errCode,errorMessage:errMsg,
+            errorCompleted:errCompleted,payloadBytes:payBytes
+          });
+          if(fin.retained)payloads.set(k,clone(payload));
+          const out=formatReceipt(a.session,a.requestId,fin.receipt,false);
+          Object.assign(out,clone(payload),{resultAvailable:true});
           return out;
-        })();entry.promise=task;task.then(()=>{entry.promise=null;},()=>{entry.promise=null;});return await task;
+        })();
+        pendingPromises.set(k,task);
+        task.then(()=>{pendingPromises.delete(k);},()=>{pendingPromises.delete(k);});
+        return await task;
       }
-      function request(a) {
-        const s = session(a.session), entry = s.requests.get(a.requestId);
-        if (!entry)
-          problem('NOT_FOUND', 'Request ID has not been admitted in this session');
-        return receipt(entry, a.includeResult !== false);
+      function request(a){
+        const res=exec(15,{sessionId:a.session,requestId:a.requestId});
+        return formatReceipt(a.session,a.requestId,res.receipt,a.includeResult!==false);
       }
       function wrap(name,readOnly,handler){if(readOnly)return handler;return async(input,interruption,context)=>{
-        sync();const actor=context?.sessionGuard?.collaboration;if(actor)actor.started=true;
-        const ids = new Set();
-        const hint = id => { if (typeof id === 'string') ids.add(id); };
-        hint(input.id);
-        hint(input.owner);
-        for (const id of input.ids || []) hint(id);
-        for (const write of input.writes || []) hint(write.owner);
-        const detail = {
-          session: actor?.session || null, requestId: actor?.requestId || null, name, targets: [...ids]
-        };
-        emit('command.started', detail);
-        try {
-          const value = await handler(input, interruption, context);
-          sync();
-          if (actor && ['scene.new', 'scene.open'].includes(name))
-            actor.document = getDocument().id;
-          emit('command.completed', detail);
+        const actor=context?.sessionGuard?.collaboration;if(actor)actor.started=true;
+        const ids=new Set();
+        const hint=id=>{if(typeof id==='string')ids.add(id);};
+        hint(input.id);hint(input.owner);
+        for(const id of input.ids||[])hint(id);
+        for(const write of input.writes||[])hint(write.owner);
+        const targets=[...ids];
+        exec(16,{phase:0,name,sessionId:actor?.session||'',requestId:actor?.requestId||'',errorCode:'',targets});
+        try{
+          const value=await handler(input,interruption,context);
+          if(actor&&['scene.new','scene.open'].includes(name))actor.document=getDocument().id;
+          exec(16,{phase:1,name,sessionId:actor?.session||'',requestId:actor?.requestId||'',errorCode:'',targets});
           return value;
-        } catch (error) {
-          sync();
-          emit('command.failed', { ...detail, code: error.code || 'COMMAND_FAILED' });
+        }catch(error){
+          exec(16,{phase:2,name,sessionId:actor?.session||'',requestId:actor?.requestId||'',errorCode:error.code||'COMMAND_FAILED',targets});
           throw error;
         }
       };}
-      return {join,update,leave,participants,listClaims,claim,release,message,readEvents,run,request,wrap};
+      const apiObj={join,update,leave,participants,listClaims,claim,release,message,readEvents,run,request,wrap};
+      return apiObj;
     }
 
     function initializeFrameAI(){
@@ -80695,13 +80696,15 @@ return splinePipelinePromise;
       register('fields.write', a => FrameFields.write(a.writes)
       );
 
-      register('app.describe', () => ({
-            version,
+      register('app.describe', () => {
+        const meta = FrameWasmCore.appDescribe();
+        return {
+            version: meta.version,
             help: {
               people: $('frame-help-people').textContent, assistants: $('frame-help-ai').textContent
             },
             applicationVersion: document.querySelector('meta[name=frame-version]').content,
-            units: 'millimetres; rotation degrees; screen CSS pixels',
+            units: meta.units,
             objects: Object.fromEntries([
                 ...FramePlugins.list().flatMap(p => p.types),
                 ...FrameSpline.supported,
@@ -80716,20 +80719,9 @@ return splinePipelinePromise;
                 'cloner',
                 'symmetry'
               ].map(type => [type, { name: definitions[type][0], parameters: definitions[type][2] }])),
-            notes: [
-              'Object hash is stable across HASH save/open; UI id is session-local.',
-              'collab.join/claim/events/run coordinate chats with advisory notes, attributed requests and retry receipts; no object locks. Use explicit transform ids or api.batch for selection-dependent commands.',
-              'Calls are serialized; ordinary commands settle GPU/editor work, while authorData and fields data-only reads observe current metadata without settlement.',
-              'Use the same Undo/Redo as the UI. No arbitrary JavaScript tool.',
-              'The diagnostics.mesh geometry digest uses an explicit GPU readback. Specify vertex and face IDs in mesh.inspect to read a subset.',
-              'The Plugins tab discovers static manifests; JavaScript loads only for plugins used by the scene.',
-              'glTF/GLB 2.0 uses native UV corners and per-primitive material masks; skinning/compressed extensions require baked or decompressed input.',
-              'Boolean preserves inherited nonmanifold defects and reports orientation warnings; new seam gaps still reject.',
-              'VTK uses legacy POLYDATA surfaces. 3MF supports ZIP/ZIP64, core assemblies, production part references, base materials and uniform colors; texture/gradient properties require baking.',
-              'DXF reads ASCII/binary modelspace curves and polygon surfaces, expands blocks and converts physical units/OCS; diagnostics.import lists omitted entities and approximations. Text, ACIS solids and proprietary proxy geometry require outlining or tessellation.',
-              'SVG imports native editable XZ contours in Top orientation in millimeters; text, raster images and clipping/filter effects require outlined or baked vectors.'
-            ]
-          })
+            notes: meta.notes
+          };
+        }
       );
       register('view.solo', a => ({ enabled: frameSetSolo(a.enabled, true) })
       );
@@ -84045,7 +84037,12 @@ return splinePipelinePromise;
               if(p.op==='listTools'){res=listTools();}
               else if(p.op==='batch'||p.op==='api.batch'){res=await window.frameAI.batch(p.calls||p.commands||[],{continueOnError:p.stopOnError===false});}
               else if(p.op==='call'&&p.tool==='view.screenshot'){
-                const cv=document.querySelector('canvas');
+                const vsArgs={};
+                if(p.args?.focus!==undefined)vsArgs.focus=p.args.focus;
+                if(p.args?.shading!==undefined)vsArgs.shading=p.args.shading;
+                if(Object.keys(vsArgs).length)await window.frameAI.call('view.set',vsArgs);
+                await draw(true);
+                const cv=document.getElementById('frame-engine-canvas')||document.querySelector('canvas');
                 const url=cv&&typeof cv.toDataURL==='function'?cv.toDataURL('image/jpeg',0.85):'';
                 const comma=url.indexOf(',');
                 if(comma<0)throw Error('Viewport canvas is unavailable for screenshot');

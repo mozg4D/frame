@@ -504,6 +504,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_plan_view_set_v1
     _frame_wasm_render_settings_v1
     _frame_wasm_diagnostics_view_v1
+    _frame_wasm_collab_v1
+    _frame_wasm_app_describe_v1
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp
@@ -516,8 +518,9 @@ add_executable(frame_core_io_wasm
     wasm_io_plan_api.cpp
     wasm_u9_data_api.cpp
     wasm_u8_view_diag_api.cpp
+    wasm_u10_collab_api.cpp
 )
-set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp wasm_morph_api.cpp wasm_file_io_api.cpp wasm_pure_anim_api.cpp wasm_io_plan_api.cpp wasm_u9_data_api.cpp wasm_u8_view_diag_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp wasm_morph_api.cpp wasm_file_io_api.cpp wasm_pure_anim_api.cpp wasm_io_plan_api.cpp wasm_u9_data_api.cpp wasm_u8_view_diag_api.cpp wasm_u10_collab_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 target_include_directories(frame_core_io_wasm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(frame_core_io_wasm PRIVATE frame_io)
 frame_configure_standalone_wasm(frame_core_io_wasm "${CORE_IO_EXPORTS}")

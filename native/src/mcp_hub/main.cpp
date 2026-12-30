@@ -8,11 +8,15 @@
 #include "ws_hub.hpp"
 #include "mcp_json.hpp"
 #include "mcp_register.hpp"
+#include "editor/command_service.hpp"
+#include "editor/command_validation.hpp"
+#include "editor/view_state.hpp"
 
 #include <fcntl.h>
 #include <io.h>
 
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <optional>
 #include <iostream>
@@ -39,28 +43,120 @@ constexpr std::string_view kFrameGuide =
     "- Matrix `Cloner` centers `count` copies symmetrically around its own position.\n"
     "- Use `frame_tools_search` to discover schemas for specialized tools (`spline.*`, `uv.*`, `physics.*`, `morph.*`, `render.*`, `programs.*`, `authorData.*`), then call them via `frame_call` or `frame_batch`.\n";
 
-Json makeToolDef(std::string name, std::string desc, Json properties, std::vector<std::string> required = {}) {
+Json ruleToJsonSchema(const frame::editor::argument::Rule& rule) {
+    using frame::editor::argument::Type;
+    Json schema = Json::makeObject();
+    auto typeName = [](Type t) -> const char* {
+        switch (t) {
+        case Type::Any:     return nullptr;
+        case Type::Null:    return "null";
+        case Type::Boolean: return "boolean";
+        case Type::Integer: return "integer";
+        case Type::Number:  return "number";
+        case Type::String:  return "string";
+        case Type::Array:   return "array";
+        case Type::Object:  return "object";
+        }
+        return nullptr;
+    };
+    const char* primary = typeName(rule.type);
+    const char* alt     = typeName(rule.alternate);
+    if (primary && alt) {
+        Json arr = Json::makeArray();
+        arr.arrayVal.push_back(Json::makeString(primary));
+        arr.arrayVal.push_back(Json::makeString(alt));
+        schema.set("type", std::move(arr));
+    } else if (primary) {
+        schema.set("type", Json::makeString(primary));
+    }
+    if (rule.type == Type::Object) {
+        Json props = Json::makeObject();
+        Json req = Json::makeArray();
+        for (const auto& prop : rule.properties) {
+            props.set(std::string(prop.name), ruleToJsonSchema(*prop.rule));
+            if (prop.required) req.arrayVal.push_back(Json::makeString(std::string(prop.name)));
+        }
+        schema.set("properties", std::move(props));
+        schema.set("additionalProperties", Json::makeBool(rule.open));
+        if (!req.arrayVal.empty()) schema.set("required", std::move(req));
+    }
+    if (rule.item) {
+        schema.set("items", ruleToJsonSchema(*rule.item));
+    }
+    if (!rule.tokens.empty()) {
+        Json en = Json::makeArray();
+        for (std::string_view tok : rule.tokens) en.arrayVal.push_back(Json::makeString(std::string(tok)));
+        schema.set("enum", std::move(en));
+    }
+    if (!rule.choices.empty()) {
+        Json any = Json::makeArray();
+        for (const auto* ch : rule.choices) any.arrayVal.push_back(ruleToJsonSchema(*ch));
+        schema.set("anyOf", std::move(any));
+    }
+    const bool array = rule.type == Type::Array || rule.alternate == Type::Array;
+    if (rule.minCount != editor::argument::Rule::unbounded) {
+        schema.set(array ? "minItems" : "minLength", Json::makeInt(static_cast<std::int64_t>(rule.minCount)));
+    }
+    if (rule.maxCount != editor::argument::Rule::unbounded) {
+        schema.set(array ? "maxItems" : "maxLength", Json::makeInt(static_cast<std::int64_t>(rule.maxCount)));
+    }
+    if (std::isfinite(rule.low)) {
+        schema.set(rule.exclusiveLow ? "exclusiveMinimum" : "minimum", Json::makeNumber(rule.low));
+    }
+    if (std::isfinite(rule.high)) {
+        schema.set(rule.exclusiveHigh ? "exclusiveMaximum" : "maximum", Json::makeNumber(rule.high));
+    }
+    return schema;
+}
+
+void attachTargetProperty(Json& schema) {
+    Json* props = schema.findKeyMut("properties");
+    if (!props || !props->isObject()) {
+        schema.set("properties", Json::makeObject());
+        props = schema.findKeyMut("properties");
+    }
+    if (!props->findKey("target")) {
+        Json tp = Json::makeObject();
+        tp.set("type", Json::makeString("string"));
+        tp.set("description", Json::makeString("Optional Frame target ID, filename, or kind ('native'/'pwa') from frame_targets. Defaults to the last focused window."));
+        props->set("target", std::move(tp));
+    }
+}
+
+Json makeToolDef(std::string name, std::string desc, Json properties, std::vector<std::string> required = {}, bool readOnly = false) {
     Json t = Json::makeObject();
     t.set("name", Json::makeString(std::move(name)));
     t.set("description", Json::makeString(std::move(desc)));
 
-    // Always allow optional `target` routing parameter
-    if (!properties.findKey("target")) {
-        Json tp = Json::makeObject();
-        tp.set("type", Json::makeString("string"));
-        tp.set("description", Json::makeString("Optional Frame target ID, filename, or kind ('native'/'pwa') from frame_targets. Defaults to the last focused window."));
-        properties.set("target", std::move(tp));
-    }
-
     Json schema = Json::makeObject();
     schema.set("type", Json::makeString("object"));
     schema.set("properties", std::move(properties));
+    attachTargetProperty(schema);
     if (!required.empty()) {
         Json reqArr = Json::makeArray();
         for (auto& r : required) reqArr.arrayVal.push_back(Json::makeString(std::move(r)));
         schema.set("required", std::move(reqArr));
     }
     t.set("inputSchema", std::move(schema));
+    Json ann = Json::makeObject();
+    ann.set("readOnlyHint", Json::makeBool(readOnly));
+    t.set("annotations", std::move(ann));
+    return t;
+}
+
+// Derive MCP tool schema, description, and readOnlyHint directly from the portable command_catalog.cpp definition.
+Json makeToolDef(std::string name, frame::editor::Operation op) {
+    const auto* spec = frame::editor::publicCommand(op);
+    Json t = Json::makeObject();
+    t.set("name", Json::makeString(std::move(name)));
+    t.set("description", Json::makeString(spec ? std::string(spec->description) : std::string{}));
+    Json schema = (spec && spec->input) ? ruleToJsonSchema(*spec->input) : Json::makeObject();
+    if (!schema.findKey("type")) schema.set("type", Json::makeString("object"));
+    attachTargetProperty(schema);
+    t.set("inputSchema", std::move(schema));
+    Json ann = Json::makeObject();
+    ann.set("readOnlyHint", Json::makeBool(spec && spec->has(frame::editor::command::ReadOnly)));
+    t.set("annotations", std::move(ann));
     return t;
 }
 
@@ -78,21 +174,8 @@ Json propObj(std::string desc) {
     return p;
 }
 
-Json propArr(std::string desc) {
-    Json p = Json::makeObject();
-    p.set("type", Json::makeString("array"));
-    p.set("description", Json::makeString(std::move(desc)));
-    return p;
-}
-
-Json propBool(std::string desc) {
-    Json p = Json::makeObject();
-    p.set("type", Json::makeString("boolean"));
-    p.set("description", Json::makeString(std::move(desc)));
-    return p;
-}
-
 Json buildCuratedToolsList() {
+    using frame::editor::Operation;
     Json tools = Json::makeArray();
 
     // 1. frame_targets (Hub-local, no target arg needed)
@@ -104,6 +187,9 @@ Json buildCuratedToolsList() {
         schema.set("type", Json::makeString("object"));
         schema.set("properties", Json::makeObject());
         t.set("inputSchema", std::move(schema));
+        Json ann = Json::makeObject();
+        ann.set("readOnlyHint", Json::makeBool(true));
+        t.set("annotations", std::move(ann));
         tools.arrayVal.push_back(std::move(t));
     }
 
@@ -112,7 +198,7 @@ Json buildCuratedToolsList() {
         Json p = Json::makeObject();
         p.set("query", propStr("Optional case-insensitive keyword filter (e.g. 'spline', 'material', 'render', 'authorData'). Omit to list all tool names."));
         tools.arrayVal.push_back(makeToolDef("frame_tools_search",
-            "Search all native/PWA frameAI tools and inspect their exact JSON parameter schemas.", std::move(p)));
+            "Search all native/PWA frameAI tools and inspect their exact JSON parameter schemas.", std::move(p), {}, true));
     }
 
     // 3. frame_call
@@ -121,98 +207,32 @@ Json buildCuratedToolsList() {
         p.set("tool", propStr("Exact frameAI tool name (e.g. 'spline.replace', 'material.assign', 'scene.catalogue', 'authorData.get')."));
         p.set("args", propObj("JSON arguments object for the frameAI tool."));
         tools.arrayVal.push_back(makeToolDef("frame_call",
-            "Invoke any Frame frameAI tool by canonical name.", std::move(p), {"tool"}));
+            "Invoke any Frame frameAI tool by canonical name.", std::move(p), {"tool"}, false));
     }
 
-    // 4. frame_batch
-    {
-        Json p = Json::makeObject();
-        p.set("calls", propArr("Ordered array of {tool, args} objects executed sequentially in one round-trip."));
-        p.set("stopOnError", propBool("Stop batch on first error (default true)."));
-        tools.arrayVal.push_back(makeToolDef("frame_batch",
-            "Run multiple frameAI calls in a single round-trip.", std::move(p), {"calls"}));
-    }
+    // 4..13. Portable catalog-derived shortcuts (command_catalog.cpp is the single source of truth)
+    tools.arrayVal.push_back(makeToolDef("frame_batch",     Operation::Batch));
+    tools.arrayVal.push_back(makeToolDef("scene_inspect",   Operation::Inspect));
+    tools.arrayVal.push_back(makeToolDef("scene_create",    Operation::Create));
+    tools.arrayVal.push_back(makeToolDef("scene_update",    Operation::Update));
+    tools.arrayVal.push_back(makeToolDef("scene_delete",    Operation::SceneDelete));
+    tools.arrayVal.push_back(makeToolDef("transform_apply", Operation::TransformApply));
+    tools.arrayVal.push_back(makeToolDef("measure_gap",     Operation::MeasureGap));
+    tools.arrayVal.push_back(makeToolDef("docs_get",        Operation::DocsGet));
+    tools.arrayVal.push_back(makeToolDef("docs_update",     Operation::DocsUpdate));
+    tools.arrayVal.push_back(makeToolDef("scene_save",      Operation::SceneSave));
 
-    // 5. scene_inspect
-    tools.arrayVal.push_back(makeToolDef("scene_inspect",
-        "Inspect scene hierarchy, object IDs/hashes, bounds, transforms, materials, selection, and build errors.", Json::makeObject()));
-
-    // 6. scene_create
-    {
-        Json p = Json::makeObject();
-        p.set("type", propStr("Object type: 'group', 'spline', 'spline_patch', 'extrude', 'lathe', 'sweep', 'cloner', 'symmetry', 'instance', 'bolt', 'nut', 'washer', 'cylinder', 'box', etc."));
-        p.set("name", propStr("Optional object name."));
-        p.set("parent", propStr("Optional parent object ID or hash."));
-        p.set("params", propObj("Optional primitive/generator parameters."));
-        tools.arrayVal.push_back(makeToolDef("scene_create",
-            "Create a native Frame object, spline, generator, or hardware primitive.", std::move(p), {"type"}));
-    }
-
-    // 7. scene_update
-    {
-        Json p = Json::makeObject();
-        p.set("id", propStr("Object ID or hash."));
-        p.set("name", propStr("Optional new name."));
-        p.set("parent", propStr("Optional new parent ID/hash."));
-        p.set("visible", propBool("Optional visibility flag."));
-        p.set("params", propObj("Optional parameters to update."));
-        tools.arrayVal.push_back(makeToolDef("scene_update",
-            "Update an object's metadata or parameters.", std::move(p), {"id"}));
-    }
-
-    // 8. scene_delete
-    {
-        Json p = Json::makeObject();
-        p.set("ids", propArr("Array of object IDs or hashes to delete."));
-        tools.arrayVal.push_back(makeToolDef("scene_delete",
-            "Delete objects and their descendants using recoverable Undo.", std::move(p), {"ids"}));
-    }
-
-    // 9. transform_apply
-    {
-        Json p = Json::makeObject();
-        p.set("ids", propArr("Array of object IDs or hashes."));
-        p.set("position", propArr("Optional world [x, y, z] position in mm (moves world pivot)."));
-        p.set("rotation", propArr("Optional Euler [rx, ry, rz] rotation in degrees."));
-        p.set("size", propArr("Optional [sx, sy, sz] size/scale."));
-        tools.arrayVal.push_back(makeToolDef("transform_apply",
-            "Set world Position, Rotation, and/or Size on objects in one Undo step.", std::move(p), {"ids"}));
-    }
-
-    // 10. measure_gap
-    {
-        Json p = Json::makeObject();
-        p.set("from", propStr("First object ID or hash."));
-        p.set("to", propStr("Second object ID or hash."));
-        p.set("direction", propArr("World direction vector [dx, dy, dz] (e.g. [0,1,0])."));
-        tools.arrayVal.push_back(makeToolDef("measure_gap",
-            "Measure signed separation between two parts projected along a world direction (mm).", std::move(p), {"from", "to", "direction"}));
-    }
-
-    // 11. docs_get
-    tools.arrayVal.push_back(makeToolDef("docs_get",
-        "Read the scene's embedded Markdown documentation and concurrency version.", Json::makeObject()));
-
-    // 12. docs_update
-    {
-        Json p = Json::makeObject();
-        p.set("version", propStr("Expected documentation version returned by docs_get."));
-        p.set("text", propStr("Complete updated Markdown documentation text."));
-        tools.arrayVal.push_back(makeToolDef("docs_update",
-            "Replace the scene's embedded documentation at the expected version.", std::move(p), {"version", "text"}));
-    }
-
-    // 13. scene_save
-    tools.arrayVal.push_back(makeToolDef("scene_save",
-        "Save the current Frame .hash scene to disk.", Json::makeObject()));
-
-    // 14. view_screenshot
+    // 14. view_screenshot (Hub transport wrapper over optional view.set + PNG/JPEG capture)
     {
         Json p = Json::makeObject();
         p.set("focus", propStr("Optional object ID/hash to frame before capturing."));
-        p.set("shading", propStr("Optional shading mode (e.g. 'solid-isoparms', 'solid', 'render')."));
+        Json sp = propStr("Optional shading mode from canonical view.set tokens.");
+        Json en = Json::makeArray();
+        for (std::string_view tok : frame::editor::view::kShadingTokens) en.arrayVal.push_back(Json::makeString(std::string(tok)));
+        sp.set("enum", std::move(en));
+        p.set("shading", std::move(sp));
         tools.arrayVal.push_back(makeToolDef("view_screenshot",
-            "Capture the active Frame viewport and return it directly as an MCP image.", std::move(p)));
+            "Capture the active Frame viewport and return it directly as an MCP image.", std::move(p), {}, false));
     }
 
     return tools;
@@ -365,13 +385,38 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
             if (const Json* sub = cleanArgs.findKey("args"); sub && sub->isObject()) payload.set("args", *sub);
             else payload.set("args", Json::makeObject());
         } else if (toolName == "frame_batch") {
-            payload.set("op", Json::makeString("batch"));
-            if (const Json* c = cleanArgs.findKey("calls"); c && c->isArray()) {
-                payload.set("calls", *c);
-            } else {
-                payload.set("calls", Json::makeArray());
+            // Canonical routing through api.batch; transparently normalizes legacy {calls, stopOnError} callers.
+            payload.set("op", Json::makeString("call"));
+            payload.set("tool", Json::makeString("api.batch"));
+            Json batchArgs = Json::makeObject();
+            if (const Json* cmds = cleanArgs.findKey("commands")) {
+                batchArgs.set("commands", *cmds);
+            } else if (const Json* calls = cleanArgs.findKey("calls"); calls && calls->isArray()) {
+                Json norm = Json::makeArray();
+                for (const auto& item : calls->arrayVal) {
+                    if (item.isObject() && !item.findKey("name") && item.findKey("tool")) {
+                        Json copyItem = item;
+                        copyItem.set("name", *item.findKey("tool"));
+                        copyItem.objectVal.erase(
+                            std::remove_if(copyItem.objectVal.begin(), copyItem.objectVal.end(),
+                                           [](const auto& kv) { return kv.first == "tool"; }),
+                            copyItem.objectVal.end());
+                        norm.arrayVal.push_back(std::move(copyItem));
+                    } else {
+                        norm.arrayVal.push_back(item);
+                    }
+                }
+                batchArgs.set("commands", std::move(norm));
             }
-            payload.set("stopOnError", Json::makeBool(cleanArgs.getBool("stopOnError", true)));
+            if (const Json* cont = cleanArgs.findKey("continueOnError")) {
+                batchArgs.set("continueOnError", *cont);
+            } else if (const Json* stop = cleanArgs.findKey("stopOnError"); stop && stop->isBool()) {
+                batchArgs.set("continueOnError", Json::makeBool(!stop->boolVal));
+            }
+            if (const Json* atom = cleanArgs.findKey("atomic")) {
+                batchArgs.set("atomic", *atom);
+            }
+            payload.set("args", std::move(batchArgs));
         } else {
             // Convert underscore MCP tool name -> canonical dot frameAI tool name
             std::string canonical = toolName;

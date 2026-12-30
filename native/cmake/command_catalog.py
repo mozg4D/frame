@@ -9,6 +9,10 @@ import re
 
 
 def read_catalog(source):
+    if "kMaxExactTimelineFrame" in source:
+        types_hdr = (Path(__file__).resolve().parents[1] / "src/core/types.hpp").read_text(encoding="utf-8")
+        maximum = re.search(r"kMaxExactTimelineFrame\s*=\s*(\d+)(?:\.0)?;", types_hdr)[1]
+        source = source.replace("kMaxExactTimelineFrame", maximum)
     if "TimelineState::maxExactFrame" in source:
         timeline = (Path(__file__).resolve().parents[1] / "src/scene/animation.hpp").read_text(encoding="utf-8")
         maximum = re.search(r"static constexpr f64 maxExactFrame = (\d+)(?:\.0)?;", timeline)[1]

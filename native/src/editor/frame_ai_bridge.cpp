@@ -1067,9 +1067,9 @@ std::string dispatchBatch(FrameValue& commands, bool stopOnError, bool atomic, C
         return wire;
     };
     if (commands.arrayVal.empty() || commands.arrayVal.size() > UINT32_MAX) return reject("arguments.commands has invalid length");
+    if (atomic && !stopOnError) return reject("atomic:true cannot be combined with continueOnError:true");
     if (!legacy && bus.service.blocked(Operation::Batch, bus.busy()))
         return reject(CommandService::busyMessage, "BUSY");
-    if (atomic && !stopOnError) return reject("atomic:true cannot be combined with continueOnError:true");
     // Invalid options never enter the public batch handler. Step preflight
     // runs inside it and can fail with an attributed command event.
     if (legacy || !bus.observeApiCommand) return executeValidatedBatch();
