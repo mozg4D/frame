@@ -1213,6 +1213,71 @@ def require_file_policy_links(pc, web, objects, functions, exports, refs):
                 wasmPlayerAssetsStandalone='frame::io::policy::parsePlayerAssetsRecords' in web)
 
 
+def require_doc_session_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 Scene Doc session, version token, barrier and local Undo OT linkage."""
+    abis = ('frame_wasm_doc_session_v1',)
+    needed_objs = {'documentation.cpp', 'frame_ai_views.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects or not set(abis) <= linked):
+        raise ValueError('Missing portable Scene Doc session / barrier / OT link evidence')
+    return dict(desktop='frame::doc::formatVersionToken', implementation='frame::doc::DocBarrierState::beginSeal',
+                wasmExport=abis[0],
+                desktopFormatStandalone='frame::doc::formatVersionToken' in pc,
+                desktopWsStandalone='frame::doc::isWhitespaceOnlyUtf8' in pc,
+                wasmBarrierStandalone='frame::doc::DocBarrierState::beginSeal' in web)
+
+
+def require_plugin_contract_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 plugin manifest, tag declaration/params/plan, record and remap linkage."""
+    desktop_syms = ('frame::editor::plugin::validateManifest',
+                    'frame::editor::plugin::validatePluginTagDeclaration',
+                    'frame::editor::plugin::planPluginTagSet')
+    abis = ('frame_wasm_plugin_contract_v1',)
+    needed_objs = {'plugin_contract.cpp', 'plugin_host.cpp', 'frame_ai_materials.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable plugin contract link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::editor::plugin::validateManifest',
+                desktopOperations=list(desktop_syms), wasmExport=abis[0],
+                wasmManifestStandalone='frame::editor::plugin::validateManifest' in web,
+                wasmTagDeclStandalone='frame::editor::plugin::validatePluginTagDeclaration' in web,
+                wasmTagPlanStandalone='frame::editor::plugin::planPluginTagSet' in web)
+
+
+def require_scene_control_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 Scene Control command, surface options, overlay rect and job budget linkage."""
+    desktop_syms = ('frame::editor::scene_control::validateControlCommand',
+                    'frame::editor::scene_control::computeOverlayRect')
+    abis = ('frame_wasm_scene_control_v1',)
+    needed_objs = {'scene_control_contract.cpp', 'frame_ai_collaboration.cpp', 'scene_control_host.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects
+            or not set(desktop_syms) <= pc
+            or not set(abis) <= linked):
+        raise ValueError('Missing portable Scene Control contract link evidence')
+    return dict(desktop=desktop_syms[0], implementation='frame::editor::scene_control::computeOverlayRect',
+                desktopOperations=list(desktop_syms), wasmExport=abis[0],
+                wasmValidateOptsStandalone='frame::editor::scene_control::validateSurfaceOptions' in web,
+                wasmOverlayRectStandalone='frame::editor::scene_control::computeOverlayRect' in web)
+
+
+def require_field_descriptor_batch_links(pc, web, objects, functions, exports, refs):
+    """Verify portable C++23 batched field descriptor projection and author history union linkage."""
+    abis = ('frame_wasm_field_descriptor_batch_v1',)
+    needed_objs = {'fields_contract.cpp', 'author_contract.cpp', 'frame_ai_collaboration.cpp'}
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects or not set(abis) <= linked):
+        raise ValueError('Missing portable field descriptor batch / author history union link evidence')
+    return dict(desktop='frame::editor::fields::planFieldReadBatch',
+                implementation='frame::editor::fields::planFieldReadBatch',
+                wasmExport=abis[0],
+                desktopBatchStandalone='frame::editor::fields::planFieldReadBatch' in pc,
+                wasmBatchStandalone='frame::editor::fields::planFieldReadBatch' in web,
+                wasmUnionStandalone='frame::editor::author::unionHistoryEnvelope' in web)
+
+
 def require_replica_eval_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 replica graph, relative frames, cofactor, dirty closure, pick and diagnostics linkage."""
     # Single-caller helpers in replica_graph.cpp may fold under MSVC LTCG.
@@ -1537,6 +1602,10 @@ def link_report(registry, sources, desktop, wasm_dir):
                    physicsEdit=require_physics_links(pc, web, objects, functions, exports, refs),
                    hashPlan=require_hash_plan_links(pc, web, objects, functions, exports, refs),
                    filePolicy=require_file_policy_links(pc, web, objects, functions, exports, refs),
+                   docSession=require_doc_session_links(pc, web, objects, functions, exports, refs),
+                   pluginContract=require_plugin_contract_links(pc, web, objects, functions, exports, refs),
+                   sceneControlContract=require_scene_control_links(pc, web, objects, functions, exports, refs),
+                   fieldDescriptorBatch=require_field_descriptor_batch_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

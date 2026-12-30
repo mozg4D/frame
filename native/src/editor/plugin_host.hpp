@@ -41,7 +41,7 @@ class PluginHost {
 public:
     u32 discover(const std::filesystem::path& pluginsRoot);
     bool registerManifest(PluginManifest manifest, std::string* outErr = nullptr);
-    bool registerFromJson(std::string_view jsonText, const std::filesystem::path& rootDir = {}, std::string* outErr = nullptr);
+    bool registerFromJson(std::string_view jsonText, const std::filesystem::path& rootDir = {}, std::string* outErr = nullptr, bool requireCanonical = false);
     bool setEnabled(const std::string& id, bool enabled);
     bool unregister(const std::string& id);
     void clear() { plugins_.clear(); }

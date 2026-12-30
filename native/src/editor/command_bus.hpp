@@ -191,6 +191,21 @@ private:
 
 class PluginHost;
 
+struct HostProgramRuntime {
+    std::function<bool()> isAvailable;
+    std::function<bool()> isPlayerInline;
+    std::function<bool()> isStarted;
+    std::function<bool()> isWindowVisible;
+    std::function<u32()>  mountedPanelCount;
+    std::function<bool()> isFullscreen;
+    std::function<void(bool)> setFullscreen;
+    std::function<bool()> openDefaultWindow;
+    std::function<void()> closeDefaultWindow;
+    std::function<bool()> ensureLiveRuntime;
+    std::function<CommandResult()> idleStatus;
+    std::function<CommandResult(std::string_view op, const CommandArgs& args, u32 timeoutMs)> requestCommand;
+};
+
 struct HostViewportAccessor {
     std::function<bool(ViewportCamera& outCam, u32& outW, u32& outH)> getActive;
     std::function<void(const ViewportCamera& cam)>                    setActive;
@@ -219,6 +234,7 @@ struct HostViewportAccessor {
     std::function<CommandResult(std::string_view shareUrl)> onOpenShareUrl{};
     std::function<bool(const TextureAssetRecord&, std::vector<u8>&, u32&, u32&)> decodeImage{};
     std::function<bool(const Guid128&)> textureHasAlpha{};
+    std::shared_ptr<HostProgramRuntime> programs;
 };
 
 CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,

@@ -3850,6 +3850,18 @@ export async function loadFrameWasm(wasmSource) {
         playerAssets(records) {
             return morphHelpers.playerAssets(ex, allocBytes, takeBytesHandle, records);
         },
+        docSession(op, opts = {}) {
+            return morphHelpers.docSession(ex, allocBytes, takeBytesHandle, op, opts);
+        },
+        pluginContract(op, fvBytes) {
+            return morphHelpers.pluginContract(ex, allocBytes, takeBytesHandle, op, fvBytes);
+        },
+        sceneControl(op, opts = {}) {
+            return morphHelpers.sceneControl(ex, allocBytes, takeBytesHandle, op, opts);
+        },
+        fieldDescriptorBatch(op, opts = {}) {
+            return morphHelpers.fieldDescriptorBatch(ex, allocBytes, takeBytesHandle, op, opts);
+        },
 
         authorLedger(words) {
             if (!Array.isArray(words)) return 'Invalid author ledger packet';
@@ -6744,7 +6756,9 @@ export async function loadFrameWasm(wasmSource) {
                 },
                 u64(v) {
                     grow(8);
-                    const b = BigInt(Math.max(0, Math.trunc(Number(v) || 0)));
+                    const b = typeof v === 'bigint'
+                        ? (v < 0n ? 0n : (v > 0xffffffffffffffffn ? 0xffffffffffffffffn : v))
+                        : BigInt(Math.max(0, Number.isFinite(Number(v)) ? Math.trunc(Number(v)) : 0));
                     d.setUint32(o, Number(b & 0xffffffffn), true);
                     d.setUint32(o + 4, Number((b >> 32n) & 0xffffffffn), true);
                     o += 8;
@@ -7704,6 +7718,134 @@ export async function loadFrameWasm(wasmSource) {
                 const status = r.u32(), error = r.str(), fl = r.u8();
                 const resources = r.strList(), plugins = r.strList(), stock = r.strList();
                 return { status, error, needCar: (fl & 1) !== 0, needHuman: (fl & 2) !== 0, resources, plugins, stock };
+            },
+            docSession(ex, alloc, takeBytes, op, opts = {}) {
+                const code = op >>> 0;
+                const w = Writer(128);
+                if (code === 0) {
+                    const s = typeof opts === 'string' ? opts : String(opts?.text ?? '');
+                    w.tag('DS00'); w.u32(s.length);
+                    for (let i = 0; i < s.length; i++) w.u16(s.charCodeAt(i));
+                } else if (code === 1) {
+                    w.tag('DS01'); w.u32(opts.subOp >>> 0); w.str(opts.a ?? ''); w.str(opts.b ?? '');
+                } else if (code === 2) {
+                    const fl = (opts.childOpen ? 1 : 0) | (opts.portReady ? 2 : 0) | (opts.sealed ? 4 : 0) |
+                               (opts.acknowledged ? 8 : 0) | (opts.invalid ? 16 : 0) | (opts.mode === 'replace' ? 32 : 0) |
+                               (opts.ackOk ? 64 : 0);
+                    w.tag('DS02'); w.u8(opts.action >>> 0); w.u8(fl); w.u16(0);
+                    w.u32(opts.activeSealId >>> 0); w.u32(opts.nextSealId >>> 0); w.u32(opts.reqSealId >>> 0);
+                    w.str(opts.expectedEpoch ?? ''); w.str(opts.ackVer ?? ''); w.str(opts.liveVer ?? ''); w.str(opts.liveEpochOrReason ?? '');
+                } else if (code === 3) {
+                    const spans = opts.spans || [];
+                    w.tag('DS03'); w.u32(opts.remoteOffset >>> 0); w.u32(opts.remoteRemoved >>> 0); w.u32(opts.remoteInserted >>> 0);
+                    w.u32(spans.length);
+                    for (const sp of spans) { w.u32(sp.offset >>> 0); w.u32(sp.removedLen >>> 0); w.u32(sp.insertedLen >>> 0); }
+                } else throw new Error('Unsupported docSession op: ' + code);
+                const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_doc_session_v1(code, p, n), w.finish()));
+                if (code === 0) { r.expectTag('DSR0'); return r.u32() !== 0; }
+                if (code === 1) {
+                    r.expectTag('DSR1');
+                    if ((opts.subOp >>> 0) === 0) { const ok = r.u32() !== 0; const revision = Number(r.u64()); const epoch = r.str(); return { ok, epoch, revision }; }
+                    return r.u32() !== 0;
+                }
+                if (code === 2) {
+                    r.expectTag('DSR2');
+                    const status = r.u32(), fl = r.u8(); r.u8(); r.u8(); r.u8();
+                    const sealId = r.u32(), activeSealId = r.u32(), nextSealId = r.u32();
+                    const expectedEpoch = r.str(), ackVersion = r.str(), invalidReason = r.str();
+                    return { status, childOpen: (fl & 1) !== 0, portReady: (fl & 2) !== 0, sealed: (fl & 4) !== 0,
+                             acknowledged: (fl & 8) !== 0, invalid: (fl & 16) !== 0, mode: (fl & 32) ? 'replace' : 'save',
+                             sealId, activeSealId, nextSealId, expectedEpoch, ackVersion, invalidReason };
+                }
+                r.expectTag('DSR3');
+                const keptCount = r.u32(), remoteOffset = r.u32(), remoteRemoved = r.u32(), remoteInserted = r.u32();
+                const kept = new Array(keptCount);
+                for (let i = 0; i < keptCount; i++) kept[i] = { offset: r.u32(), removedLen: r.u32(), insertedLen: r.u32() };
+                return { kept, remote: { offset: remoteOffset, removedLen: remoteRemoved, insertedLen: remoteInserted } };
+            },
+            pluginContract(ex, alloc, takeBytes, op, fvBytes) {
+                const u8 = fvBytes instanceof Uint8Array ? fvBytes : new Uint8Array(fvBytes || 0);
+                return callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_plugin_contract_v1(op >>> 0, p, n), u8);
+            },
+            sceneControl(ex, alloc, takeBytes, op, opts = {}) {
+                const code = op >>> 0;
+                if (code === 0) {
+                    const w = Writer(64);
+                    w.tag('SC00'); w.u8(opts.hasId ? 1 : 0); w.u8(0); w.u16(0); w.str(opts.op ?? ''); w.str(opts.action ?? '');
+                    const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_scene_control_v1(0, p, n), w.finish()));
+                    r.expectTag('SCR0'); return { status: r.u32(), error: r.str() };
+                }
+                if (code === 1) {
+                    const fv = opts.fvBytes instanceof Uint8Array ? opts.fvBytes : new Uint8Array(0);
+                    const w = Writer(16 + fv.byteLength);
+                    w.tag('SC01'); w.u8(opts.isPatch ? 1 : 0); w.u8(0); w.u8(0); w.u8(0); w.u32(fv.byteLength); w.raw(fv);
+                    return callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_scene_control_v1(1, p, n), w.finish());
+                }
+                if (code === 2) {
+                    const modes = { auto: 0, overlay: 1, window: 2 };
+                    const anchors = { 'top-left': 0, 'top-center': 1, 'top-right': 2, 'center-left': 3, center: 4, 'center-right': 5, 'bottom-left': 6, 'bottom-center': 7, 'bottom-right': 8, stretch: 9 };
+                    const cfg = opts.cfg || opts;
+                    const fl = (typeof cfg.x === 'number' ? 1 : 0) | (typeof cfg.y === 'number' ? 2 : 0) |
+                               (typeof cfg.right === 'number' ? 4 : 0) | (typeof cfg.bottom === 'number' ? 8 : 0) |
+                               (cfg.width === 'auto' ? 16 : 0) | (cfg.height === 'auto' ? 32 : 0) |
+                               (typeof cfg.minWidth === 'number' ? 64 : 0) | (typeof cfg.minHeight === 'number' ? 128 : 0);
+                    const fl2 = (typeof cfg.maxWidth === 'number' ? 1 : 0) | (typeof cfg.maxHeight === 'number' ? 2 : 0);
+                    const w = Writer(128);
+                    w.tag('SC02'); w.u8(Object.hasOwn(modes, cfg.mode) ? modes[cfg.mode] : 0);
+                    w.u8(Object.hasOwn(anchors, cfg.anchor || 'top-left') ? anchors[cfg.anchor || 'top-left'] : 0); w.u8(fl); w.u8(fl2);
+                    w.f64(typeof cfg.x === 'number' ? cfg.x : 0); w.f64(typeof cfg.y === 'number' ? cfg.y : 0);
+                    w.f64(typeof cfg.right === 'number' ? cfg.right : 0); w.f64(typeof cfg.bottom === 'number' ? cfg.bottom : 0);
+                    w.f64(typeof cfg.width === 'number' ? cfg.width : 0); w.f64(typeof cfg.height === 'number' ? cfg.height : 0);
+                    w.f64(typeof cfg.minWidth === 'number' ? cfg.minWidth : 0); w.f64(typeof cfg.minHeight === 'number' ? cfg.minHeight : 0);
+                    w.f64(typeof cfg.maxWidth === 'number' ? cfg.maxWidth : 0); w.f64(typeof cfg.maxHeight === 'number' ? cfg.maxHeight : 0);
+                    w.f64(opts.vpW ?? 0); w.f64(opts.vpH ?? 0); w.f64(opts.autoW ?? 0); w.f64(opts.autoH ?? 0);
+                    const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_scene_control_v1(2, p, n), w.finish()));
+                    r.expectTag('SCR2'); return { x: r.i32(), y: r.i32(), width: r.i32(), height: r.i32() };
+                }
+                if (code === 3) {
+                    const u8 = opts instanceof Uint8Array ? opts : new Uint8Array(opts?.fvBytes || 0);
+                    return callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_scene_control_v1(3, p, n), u8);
+                }
+                if (code === 4) {
+                    const sizes = opts.sizes || [];
+                    const w = Writer(20 + sizes.length * 8);
+                    w.tag('SC04'); w.u64(opts.budget ?? (8 * 1024 * 1024)); w.u32(sizes.length); w.u32(0);
+                    for (const sz of sizes) w.u64(sz);
+                    const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_scene_control_v1(4, p, n), w.finish()));
+                    r.expectTag('SCR4'); return r.u32();
+                }
+                throw new Error('Unsupported sceneControl op: ' + code);
+            },
+            fieldDescriptorBatch(ex, alloc, takeBytes, op, opts = {}) {
+                const code = op >>> 0;
+                if (code === 0) {
+                    const rows = Array.isArray(opts) ? opts : (opts.rows || []);
+                    const w = Writer(8 + rows.length * 24);
+                    w.tag('FD00'); w.u32(rows.length);
+                    for (const row of rows) { w.f64(row.minVal ?? 0); w.f64(row.maxVal ?? 0); w.u32(row.flags >>> 0); w.u32(row.valueKind >>> 0); }
+                    const r = Reader(callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_field_descriptor_batch_v1(0, p, n), w.finish()));
+                    r.expectTag('FDR0');
+                    const n = r.u32(), out = new Array(n);
+                    const availNames = ['available', 'missing-owner', 'ambiguous-owner', 'unsupported-field', 'missing-value', 'invalid-value'];
+                    const accNames = ['unsupported', 'read-only', 'read-write'];
+                    const phaseNames = ['none', 'current', 'authoring'];
+                    for (let i = 0; i < n; i++) {
+                        const minVal = r.f64(), maxVal = r.f64();
+                        const av = r.u8(), ac = r.u8(), ph = r.u8(), wu = r.u8(), sa = r.u8(), rl = r.u8(), uk = r.u8(), vk = r.u8();
+                        const outFlags = r.u32(); r.u32();
+                        out[i] = { availability: availNames[av] || 'unsupported-field', access: accNames[ac] || 'read-only',
+                                   phase: phaseNames[ph] || 'current', writeUnavailable: wu === 1 ? 'animated-field' : '',
+                                   schemaAvailable: sa !== 0, runtimeLoaded: rl !== 0, unitKnown: uk !== 0, valueKind: vk,
+                                   hasMin: (outFlags & 1) !== 0, hasMax: (outFlags & 2) !== 0, isInteger: (outFlags & 4) !== 0,
+                                   hasRevision: (outFlags & 8) !== 0, emitValue: (outFlags & 16) !== 0, minVal, maxVal };
+                    }
+                    return out;
+                }
+                if (code === 1) {
+                    const u8 = opts instanceof Uint8Array ? opts : new Uint8Array(opts?.fvBytes || 0);
+                    return callBytes(ex, alloc, takeBytes, (p, n) => ex.frame_wasm_field_descriptor_batch_v1(1, p, n), u8);
+                }
+                throw new Error('Unsupported fieldDescriptorBatch op: ' + code);
             },
         };
     }

@@ -3196,6 +3196,80 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await rejected('scene.export',{format:'invalid_fmt'});
   });
 
+  add('data/u9a-unified-docs-fields-author-plugin-control','data',async()=>{
+    // 1. Documentation: canonical <epoch>:<revision> version token, whitespace normalization, CAS, surrogate-split & inspect
+    const d0=await call('docs.get');
+    check('U9a docs.get emits canonical <epoch>:<revision> version token',
+      typeof d0.version==='string'&&/^[^:]+:(?:0|[1-9]\d*)$/.test(d0.version),d0);
+    const cube=(await create('cube','U9Box')).hash;
+    await call('docs.create',{text:'Hello 😀\nObject: '+cube+'\nObject: '+'f'.repeat(32)+'\nObject: bad',version:d0.version});
+    await rejected('docs.update',{text:'stale',version:d0.version});
+    const d1=await call('docs.get');
+    check('U9a docs.create advances version within epoch',d1.version!==d0.version&&d1.version.includes(':'),d1);
+    const insp=await call('docs.inspect');
+    check('U9a docs.inspect reports present/missing/invalid reference statuses',
+      Array.isArray(insp.references)&&insp.references.map(r=>r.status).join(',')==='present,missing,invalid',insp);
+    await rejected('docs.replace',{start:6,end:7,expected:'\ud83d',text:'x',version:d1.version});
+    await call('docs.update',{text:' \t\u00a0\u3000\n ',version:d1.version});
+    const dWs=await call('docs.get');
+    check('U9a whitespace-only doc normalizes to empty string',dWs.text==='',dWs);
+    await call('scene.new');
+    const dNew=await call('docs.get');
+    check('U9a scene.new mints a new doc epoch',
+      dNew.version.slice(0,dNew.version.lastIndexOf(':'))!==d0.version.slice(0,d0.version.lastIndexOf(':')),
+      {before:d0.version,after:dNew.version});
+
+    // 2. Fields: unified descriptor projection, readBatch & CAS write
+    const box=(await create('cube','U9FieldBox')).hash;
+    const fl=await call('fields.list',{owner:box});
+    const sx=fl.fields.find(f=>f.id==='param:size x');
+    check('U9a fields.list projects unified descriptor metadata',
+      sx?.access==='read-write'&&sx?.phase==='authoring'&&sx?.unit==='mm'&&sx?.unitKnown===true&&sx?.availability==='available',sx);
+    const rb=await call('fields.readBatch',{reads:[{owner:box,field:'name'},{owner:'0'.repeat(32),field:'name'}]});
+    check('U9a fields.readBatch returns available + missing-owner in order',
+      rb.items?.length===2&&rb.items[0].availability==='available'&&rb.items[1].availability==='missing-owner',rb);
+    const w0=await call('fields.write',{writes:[{owner:box,field:'param:size x',value:77,epoch:sx.epoch,revision:sx.revision}]});
+    check('U9a fields.write commits and advances revision',w0[0]?.value===77&&w0[0]?.revision!==sx.revision,w0);
+    await rejected('fields.write',{writes:[{owner:box,field:'param:size x',value:88,epoch:sx.epoch,revision:sx.revision}]});
+
+    // 3. AuthorData: CAS replace + retired tombstone permanence across Undo
+    const a0=await call('authorData.get',{owner:'scene'});
+    const recId='a'.repeat(32);
+    const a1=await call('authorData.replace',{
+      owner:'scene',expected:{epoch:a0.epoch,revision:a0.data.revision},
+      records:[{id:recId,revision:0,name:'U9Note',kind:'opaque',payload:{format:'frame.u9',version:1,data:{k:1}},refs:[{kind:'object',owner:box}]}]
+    });
+    const ai=await call('authorData.inspect',{owner:'scene'});
+    check('U9a authorData.inspect resolves object reference as available',
+      ai.references?.length===1&&ai.references[0].status==='available',ai);
+    const a2=await call('authorData.replace',{
+      owner:'scene',expected:{epoch:a1.epoch,revision:a1.data.revision},records:[]
+    });
+    check('U9a removing author record retires its ID permanently',
+      Array.isArray(a2.data.retired)&&a2.data.retired.includes(recId),a2);
+    await history('undo');
+    await history('redo');
+    const aAfter=await call('authorData.get',{owner:'scene'});
+    await rejected('authorData.replace',{
+      owner:'scene',expected:{epoch:aAfter.epoch,revision:aAfter.data.revision},
+      records:[{id:recId,revision:0,name:'Reuse',kind:'opaque',payload:{format:'frame.u9',version:1,data:null},refs:[]}]
+    });
+
+    // 4. Tags, Plugins & Scene Control single-registration command contract
+    const tl=await call('tag.list');
+    check('U9a tag.list returns canonical tag catalog',!!tl&&typeof tl==='object',tl);
+    const pl=await call('plugins.list');
+    check('U9a plugins.list returns array',Array.isArray(pl),pl);
+    const pd=await call('programs.describe');
+    const pdFormat=pd?.descriptor?.format??pd?.format, pdVersion=pd?.descriptor?.version??pd?.version;
+    check('U9a programs.describe reports frame.scene-control v1',pdFormat==='frame.scene-control'&&pdVersion===1,pd);
+    const ps=await call('programs.status');
+    check('U9a programs.status reports instances and contexts arrays',Array.isArray(ps?.instances)&&Array.isArray(ps?.contexts),ps);
+    await rejected('programs.panel',{action:'invalid_panel_action'});
+    await rejected('programs.surfaces',{action:'update'});
+    await rejected('programs.surfaces',{action:'invalid_surface_action'});
+  });
+
   // These exercise additional C++ interfaces as they actually exist. They are
   // explicitly not counted as canonical web API conformance.
   if(nativeExtensions){

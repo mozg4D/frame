@@ -4,6 +4,7 @@
 
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -31,6 +32,61 @@ const char* referenceStatus(bool valid, size_t owners);
 
 enum class Append : u32 { Reject, Skip, First, Join };
 Append admission(size_t currentUnits, size_t incomingUnits);
+
+// Canonical ECMAScript whitespace checks (parity across UTF-8 Desktop and UTF-16 PWA).
+bool isWhitespaceCodePoint(u32 cp) noexcept;
+bool isWhitespaceOnlyUtf8(std::string_view text) noexcept;
+bool isWhitespaceOnlyUtf16(Text text) noexcept;
+
+// Canonical "<epoch>:<revision>" CAS version tokens.
+bool parseVersionToken(std::string_view token, std::string_view& outEpoch, u64& outRevision) noexcept;
+std::string formatVersionToken(std::string_view epoch, u64 revision);
+bool isVersionTokenNewer(std::string_view candidate, std::string_view baseline) noexcept;
+
+// Flush/seal/epoch-lease barrier state machine shared by save/replace file operations.
+enum class SealMode : u8 { Save = 0, Replace = 1 };
+enum class BarrierStatus : u32 {
+    Ok                = 0,
+    NoChildSkip       = 1,
+    DocsPending       = 2,
+    StaleEpoch        = 3,
+    SealInvalid       = 4,
+    DeadPort          = 5,
+    BusyAlreadySealed = 6,
+};
+
+struct DocBarrierState {
+    bool childOpen    = false;
+    bool portReady    = false;
+    bool sealed       = false;
+    bool acknowledged = false;
+    bool invalid      = false;
+    u32  activeSealId = 0u;
+    u32  nextSealId   = 0u;
+    SealMode mode     = SealMode::Save;
+    std::string expectedEpoch;
+    std::string ackVersion;
+    std::string invalidReason;
+
+    BarrierStatus beginSeal(SealMode m, std::string_view epoch, u32& outSealId);
+    BarrierStatus ackSeal(u32 sealId, bool ok, std::string_view ackVer,
+                          std::string_view liveVer, std::string_view liveEpoch);
+    BarrierStatus verifySeal(u32 sealId, std::string_view liveVer) const;
+    void markInvalid(u32 sealId, std::string_view reason);
+    void onChildClosed();
+    void onReconnect();
+    void onSceneReset();
+    void releaseSeal(u32 sealId);
+};
+
+// Local Undo OT commutation against a disjoint remote edit.
+// Returns 1 if disjoint (updates both local and remote offsets in-place), 0 if overlapping/ambiguous.
+struct DocPatchSpan {
+    u32 offset      = 0u;
+    u32 removedLen  = 0u;
+    u32 insertedLen = 0u;
+};
+u8 transformDocPatchForRemoteEdit(DocPatchSpan& local, DocPatchSpan& remote) noexcept;
 } // namespace frame::doc
 
 // Projected into the synchronous editor in the detached document window.

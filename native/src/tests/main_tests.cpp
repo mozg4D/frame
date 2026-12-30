@@ -31,7 +31,9 @@
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/fields_contract.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/plugin_contract.hpp"
 #include "editor/plugin_host.hpp"
+#include "editor/scene_control_contract.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "geometry/belt_routing.hpp"
@@ -7097,7 +7099,7 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
         const auto send = [&](std::string_view json) { return editor::executeFrameAiJson(json, bus, sc); };
         const auto failed = [](std::string_view s) { return s.find("\"ok\":false") != std::string_view::npos; };
         mcp::Json packet;
-        CHECK(mcp::parseJson(R"({"args":{"version":"0","text":"\ud803\u0041\udfff\ud83d\ude00\ud821\ud822"},"tool":"docs.create","op":"call"})", packet),
+        CHECK(mcp::parseJson(R"({"args":{"version":"1:0","text":"\ud803\u0041\udfff\ud83d\ude00\ud821\ud822"},"tool":"docs.create","op":"call"})", packet),
               "Hub admits escaped document code units");
         const auto wire = mcp::dumpJson(packet);
         const auto result = send(wire);
@@ -7147,7 +7149,7 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
                 {"tool":"scene.create","args":{"type":"bolt","params":{"size":"M10","length":40}}},
                 {"tool":"scene.create","args":{"type":"plant","params":{"type":"birch","seed":7}}},
                 {"tool":"scene.create","args":{"type":"spline_patch","params":{"mode":"organic","subdivision":8}}},
-                {"tool":"docs.update","args":{"version":"0","text":"# Assembly Spec\nM10 Bolt + Birch"}},
+                {"tool":"docs.update","args":{"version":"1:0","text":"# Assembly Spec\nM10 Bolt + Birch"}},
                 {"tool":"authorData.replace","args":{"id":"ctrl.main","kind":"data","format":"frame.test","payload":"v1"}}
             ]})",
             bus, sc);
@@ -8643,7 +8645,7 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
 
             // C-71: docs.inspect matches case-insensitive "object:"
             const std::string docTxt = "Object: " + sh1Hex + "\nobject: " + s7.guids()[s7.toDense(sh2)].toHex();
-            CHECK(bus7.dispatch("docs.update", {{"text", docTxt}, {"version", std::string("0")}}).ok, "docs.update succeeded");
+            CHECK(bus7.dispatch("docs.update", {{"text", docTxt}, {"version", s7.documentation().versionToken()}}).ok, "docs.update succeeded");
             const auto dInsp = bus7.dispatch("docs.inspect", {});
             CHECK(dInsp.ok && dInsp.message.find(sh1Hex) != std::string::npos &&
                   dInsp.message.find(s7.guids()[s7.toDense(sh2)].toHex()) != std::string::npos,
@@ -10425,9 +10427,9 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
 
         // BUG-P002: docs.replace UTF-16 range [0, 5) preserves surrounding text
         const auto d0 = bus.dispatch("docs.get");
-        const auto version = [&sc] { return std::to_string(sc.documentation().revision()); };
+        const auto version = [&sc] { return sc.documentation().versionToken(); };
         CHECK(d0.ok && d0.message.find("\"version\":\"" + version() + "\"") != std::string::npos, "docs.get emits string version");
-        CHECK(version() != "0" && !bus.dispatch("docs.update", {{"text", std::string("Late")}, {"version", std::string("0")}}).ok,
+        CHECK(version() != "1:0" && !bus.dispatch("docs.update", {{"text", std::string("Late")}, {"version", std::string("1:0")}}).ok,
               "G12-02: New invalidates the original empty document version");
         CHECK(bus.dispatch("docs.update", {{"text", std::string("Frame note")}, {"version", version()}}).ok, "docs.update sets initial note");
         CHECK(bus.dispatch("docs.replace", {{"start", i64(0)}, {"end", i64(5)}, {"expected", std::string("Frame")},
@@ -10888,9 +10890,9 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
                 editor::registerCanonicalFrameAiCommands(busG, scG, &mG);
 
                 // C-53: docs.create rejects when non-empty
-                CHECK(busG.dispatch("docs.create", {{"text", std::string("First")}, {"version", std::string("0")}}).ok,
+                CHECK(busG.dispatch("docs.create", {{"text", std::string("First")}, {"version", scG.documentation().versionToken()}}).ok,
                       "C-53 initial docs.create succeeds");
-                const std::string docRev = std::to_string(scG.documentation().revision());
+                const std::string docRev = scG.documentation().versionToken();
                 CHECK(!busG.dispatch("docs.create", {{"text", std::string("Second")}, {"version", docRev}}).ok &&
                       scG.documentation().text() == "First",
                       "C-53 second docs.create on non-empty doc rejected");
@@ -23473,6 +23475,265 @@ static void testU7aHashPlanAndFilePolicy(JobSystem& jobs) {
     }
 }
 
+static void testU9aDocPluginControlAndFields() {
+    // 1. Documentation whitespace, <epoch>:<revision> tokens, barrier state machine & local Undo OT
+    {
+        CHECK(doc::isWhitespaceOnlyUtf8(" \t\r\n\xC2\xA0\xE2\x80\x83\xE3\x80\x80\xEF\xBB\xBF"),
+              "U9a isWhitespaceOnlyUtf8 matches full ECMAScript whitespace set");
+        CHECK(!doc::isWhitespaceOnlyUtf8(" \xC2\xA0x"), "U9a isWhitespaceOnlyUtf8 rejects visible ASCII");
+        const u16 ws16[] = {0x0020u, 0x00A0u, 0x2000u, 0x3000u, 0xFEFFu};
+        const u16 nonWs16[] = {0x0020u, 0x0041u};
+        CHECK(doc::isWhitespaceOnlyUtf16(ws16) && !doc::isWhitespaceOnlyUtf16(nonWs16),
+              "U9a isWhitespaceOnlyUtf16 matches UTF-16 whitespace");
+
+        std::string_view ep;
+        u64 rev = 0u;
+        CHECK(doc::parseVersionToken("doc-epoch:42", ep, rev) && ep == "doc-epoch" && rev == 42u,
+              "U9a parseVersionToken parses <epoch>:<revision>");
+        CHECK(doc::parseVersionToken("a:b:0", ep, rev) && ep == "a:b" && rev == 0u,
+              "U9a parseVersionToken splits on last colon");
+        CHECK(!doc::parseVersionToken("0", ep, rev) && !doc::parseVersionToken("ep:01", ep, rev) &&
+              !doc::parseVersionToken(":1", ep, rev),
+              "U9a parseVersionToken rejects bare integer, leading zero and empty epoch");
+        CHECK(doc::isVersionTokenNewer("ep:2", "ep:1") && !doc::isVersionTokenNewer("ep:1", "ep:2") &&
+              doc::isVersionTokenNewer("ep2:0", "ep1:99"),
+              "U9a isVersionTokenNewer compares epoch change and revision order");
+
+        doc::DocBarrierState b{};
+        u32 sid = 0u;
+        CHECK(b.beginSeal(doc::SealMode::Save, "ep1", sid) == doc::BarrierStatus::NoChildSkip,
+              "U9a DocBarrierState skips cleanly when child window is closed");
+        b.childOpen = true;
+        CHECK(b.beginSeal(doc::SealMode::Save, "ep1", sid) == doc::BarrierStatus::DocsPending,
+              "U9a DocBarrierState returns DocsPending when port is not ready");
+        b.portReady = true;
+        CHECK(b.beginSeal(doc::SealMode::Save, "ep1", sid) == doc::BarrierStatus::Ok && sid == 1u,
+              "U9a DocBarrierState begins seal when port ready");
+        u32 sid2 = 0u;
+        CHECK(b.beginSeal(doc::SealMode::Save, "ep1", sid2) == doc::BarrierStatus::BusyAlreadySealed,
+              "U9a DocBarrierState rejects concurrent overlapping seal");
+        CHECK(b.ackSeal(sid, true, "ep1:5", "ep1:5", "ep1") == doc::BarrierStatus::Ok &&
+              b.verifySeal(sid, "ep1:5") == doc::BarrierStatus::Ok,
+              "U9a DocBarrierState ackSeal + verifySeal succeeds on exact match");
+        CHECK(b.verifySeal(sid, "ep1:6") == doc::BarrierStatus::StaleEpoch,
+              "U9a DocBarrierState verifySeal rejects live version drift");
+        b.markInvalid(sid, "composition");
+        CHECK(b.verifySeal(sid, "ep1:5") == doc::BarrierStatus::SealInvalid,
+              "U9a DocBarrierState markInvalid trips verifySeal");
+        b.releaseSeal(sid);
+        CHECK(b.beginSeal(doc::SealMode::Replace, "ep1", sid) == doc::BarrierStatus::Ok &&
+              b.ackSeal(sid, true, "ep2:0", "ep2:0", "ep2") == doc::BarrierStatus::StaleEpoch,
+              "U9a DocBarrierState rejects stale epoch on ackSeal");
+        b.onChildClosed();
+        CHECK(b.verifySeal(sid, "ep1:0") == doc::BarrierStatus::DeadPort,
+              "U9a DocBarrierState reports DeadPort after child closes");
+
+        doc::DocPatchSpan local{10u, 2u, 4u}, remote{0u, 1u, 3u};
+        CHECK(doc::transformDocPatchForRemoteEdit(local, remote) == 1u && local.offset == 12u,
+              "U9a transformDocPatchForRemoteEdit shifts local offset past preceding remote edit");
+        doc::DocPatchSpan ambA{5u, 0u, 2u}, ambB{5u, 0u, 3u};
+        CHECK(doc::transformDocPatchForRemoteEdit(ambA, ambB) == 0u,
+              "U9a transformDocPatchForRemoteEdit drops ambiguous same-position insertion");
+    }
+
+    // 2. Plugin contract: tag declarations, params, manifest, records, tag.set plan & authoring remap
+    {
+        using FV = hash::FrameValue;
+        FV tag = FV::makeObject();
+        FV fields = FV::makeObject();
+        FV matEnum = FV::makeArray();
+        matEnum.arrayVal.push_back(FV::makeString("Steel"));
+        matEnum.arrayVal.push_back(FV::makeString("Custom"));
+        fields.set("Material", std::move(matEnum));
+        fields.set("Load", FV::makeNumber(10.0));
+        FV fopts = FV::makeObject();
+        FV loadOpt = FV::makeObject();
+        loadOpt.set("unit", FV::makeString("N"));
+        loadOpt.set("minimum", FV::makeNumber(0.0));
+        FV vw = FV::makeObject();
+        vw.set("field", FV::makeString("Material"));
+        vw.set("equals", FV::makeString("Custom"));
+        loadOpt.set("visibleWhen", std::move(vw));
+        fopts.set("Load", std::move(loadOpt));
+        tag.set("fields", std::move(fields));
+        tag.set("fieldOptions", std::move(fopts));
+        tag.set("multiple", FV::makeBool(true));
+        tag.set("inherit", FV::makeString("additive"));
+        FV meta{};
+        std::string err;
+        CHECK(editor::plugin::validatePluginTagDeclaration(tag, meta, err) == editor::plugin::PluginStatus::Ok &&
+              meta.getBool("multiple", false) && meta.getString("inherit") == "additive",
+              "U9a validatePluginTagDeclaration normalizes valid fieldOptions/visibleWhen/multiple/inherit");
+
+        FV badRangeTag = tag;
+        badRangeTag.set("ranges", FV::makeObject());
+        FV badMeta{};
+        CHECK(editor::plugin::validatePluginTagDeclaration(badRangeTag, badMeta, err) != editor::plugin::PluginStatus::Ok,
+              "U9a validatePluginTagDeclaration rejects deprecated ranges");
+
+        FV vals = FV::makeObject();
+        vals.set("Material", FV::makeString("Custom"));
+        vals.set("Load", FV::makeNumber(25.0));
+        FV normParams{};
+        CHECK(editor::plugin::validatePluginTagParams(meta, vals, false, normParams, err) == editor::plugin::PluginStatus::Ok &&
+              normParams.getNumber("Load") == 25.0,
+              "U9a validatePluginTagParams accepts valid overrides");
+        vals.set("Load", FV::makeNumber(-5.0));
+        CHECK(editor::plugin::validatePluginTagParams(meta, vals, false, normParams, err) != editor::plugin::PluginStatus::Ok,
+              "U9a validatePluginTagParams rejects below-minimum values");
+
+        // Desktop tag.set / tag.read / tag.list on plugin-declared multiple-instance tag + 1-Undo/Redo
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        sc.ensureDefaultMaterial();
+        editor::PluginHost ph;
+        std::string phErr;
+        CHECK(ph.registerFromJson(
+            R"({"id":"u9-demo","name":"U9 Demo","module":"u9.js","icon":"u9.svg","objects":[],
+               "tags":[{"kind":"u9-load","name":"Load","text":"L","multiple":true,"inherit":"additive",
+               "fields":{"Force":10},"fieldOptions":{"Force":{"unit":"N","minimum":0}}}]})",
+            {}, &phErr), "U9a PluginHost registers plugin with validated tag declaration");
+        editor::CommandBus bus;
+        editor::registerCanonicalFrameAiCommands(bus, sc, &ms, &ph);
+        const EntityId box = sc.createGroup(EntityId::invalid(), "LoadTarget");
+        const size_t undoBefore = sc.undoDepth();
+        const auto tl = bus.dispatch("tag.list", {});
+        CHECK(tl.ok && tl.value && tl.value->root.findKey("kinds") &&
+              tl.value->root.findKey("kinds")->arrayVal.size() == 5u,
+              "U9a Desktop tag.list includes enabled plugin tag kinds");
+        const auto ts1 = bus.dispatch("tag.set", {{"ids", std::vector<EntityId>{box}}, {"kind", std::string("u9-load")},
+            {"enabled", true}, {"add", true}, {"params", std::string(R"({"Force":42})")}});
+        const auto ts2 = bus.dispatch("tag.set", {{"ids", std::vector<EntityId>{box}}, {"kind", std::string("u9-load")},
+            {"enabled", true}, {"add", true}, {"params", std::string(R"({"Force":99})")}});
+        CHECK(ts1.ok && ts2.ok && sc.undoDepth() == undoBefore + 2u, "U9a Desktop tag.set adds multiple plugin tags with 1 Undo each");
+        auto tr = bus.dispatch("tag.read", {{"ids", std::vector<EntityId>{box}}, {"kind", std::string("u9-load")}});
+        if (tr.value) tr.value->freeze();
+        CHECK(tr.ok && tr.value && !tr.value->root.findKey("items")->arrayVal.empty() &&
+              tr.value->root.findKey("items")->arrayVal[0].findKey("tags")->arrayVal.size() == 2u,
+              "U9a Desktop tag.read returns both plugin tag instances");
+        CHECK(sc.undo() && sc.redo(), "U9a Desktop plugin tag Undo/Redo succeeds");
+        const auto tsOff = bus.dispatch("tag.set", {{"ids", std::vector<EntityId>{box}}, {"kind", std::string("u9-load")},
+            {"enabled", false}});
+        auto trOff = bus.dispatch("tag.read", {{"ids", std::vector<EntityId>{box}}, {"kind", std::string("u9-load")}});
+        if (trOff.value) trOff.value->freeze();
+        CHECK(tsOff.ok && trOff.ok && !trOff.value->root.findKey("items")->arrayVal.empty() &&
+              trOff.value->root.findKey("items")->arrayVal[0].findKey("tags")->arrayVal.empty(),
+              "U9a Desktop tag.set enabled=false without uid removes all instances of multiple-instance plugin tag");
+    }
+
+    // 3. Scene Control layout, option validation, descriptor, 8 MiB job trim & retired shadowed programs.* hooks
+    {
+        using namespace editor::scene_control;
+        SurfaceConfig cfg{};
+        cfg.anchor = SurfaceAnchor::Center;
+        cfg.flags = kSurfHasX | kSurfHasY;
+        cfg.x = 10.0; cfg.y = -5.0; cfg.width = 200.0; cfg.height = 100.0;
+        const OverlayRect r = computeOverlayRect(cfg, 801.0, 601.0, 0.0, 0.0);
+        // JS Math.round((801-200)/2) = Math.round(300.5) = 301; + 10 = 311
+        CHECK(r.x == 311 && r.y == 246 && r.width == 200 && r.height == 100,
+              "U9a computeOverlayRect matches JS Math.round tie-to-+inf and center anchor");
+        SurfaceConfig stCfg{};
+        stCfg.anchor = SurfaceAnchor::Stretch;
+        stCfg.flags = kSurfHasX | kSurfHasY | kSurfHasRight | kSurfHasBottom;
+        stCfg.x = 20.0; stCfg.y = 30.0; stCfg.right = 40.0; stCfg.bottom = 50.0;
+        const OverlayRect sr = computeOverlayRect(stCfg, 1000.0, 800.0, 0.0, 0.0);
+        CHECK(sr.x == 20 && sr.y == 30 && sr.width == 940 && sr.height == 720,
+              "U9a computeOverlayRect handles stretch insets");
+
+        hash::FrameValue badBg = hash::FrameValue::makeObject();
+        badBg.set("background", hash::FrameValue::makeString("#000;alert(1)"));
+        SurfaceConfig outCfg{};
+        hash::FrameValue normFv{};
+        std::string err;
+        CHECK(validateSurfaceOptions(badBg, false, outCfg, normFv, err) == ControlStatus::InvalidArgument,
+              "U9a validateSurfaceOptions rejects CSS injection in background");
+
+        const u64 jobSizes[] = {4ull * 1024ull * 1024ull, 4ull * 1024ull * 1024ull, 3ull * 1024ull * 1024ull};
+        CHECK(trimJobHistoryCount(jobSizes, kSceneControlJobHistoryBudget) == 1u,
+              "U9a trimJobHistoryCount evicts oldest completed job under 8 MiB budget");
+        const u64 hugeLatest[] = {1024ull, 10ull * 1024ull * 1024ull};
+        CHECK(trimJobHistoryCount(hugeLatest, kSceneControlJobHistoryBudget) == 1u,
+              "U9a trimJobHistoryCount retains latest job even when it alone exceeds 8 MiB");
+
+        // Verify retired shadowed programs.* hooks route through HostViewportAccessor::programs
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        editor::CommandBus bus;
+        editor::HostViewportAccessor host{};
+        auto rt = std::make_shared<editor::HostProgramRuntime>();
+        int fullCalls = 0;
+        bool isFull = false;
+        rt->isAvailable = []() { return true; };
+        rt->isPlayerInline = []() { return false; };
+        rt->isStarted = []() { return false; };
+        rt->isWindowVisible = []() { return false; };
+        rt->mountedPanelCount = []() { return 0u; };
+        rt->isFullscreen = [&]() { return isFull; };
+        rt->setFullscreen = [&](bool v) { isFull = v; ++fullCalls; };
+        rt->idleStatus = []() {
+            return editor::CommandResult::fields({{"available", true}, {"runtime", "webview2"}, {"ready", false},
+                {"open", false}, {"panels", 0}, {"instances", editor::reply::array()}, {"contexts", editor::reply::array()}});
+        };
+        host.programs = rt;
+        editor::registerCanonicalFrameAiCommands(bus, sc, &ms, nullptr, host);
+        const auto descRes = bus.dispatch("programs.describe", {});
+        CHECK(descRes.ok && descRes.value &&
+              descRes.value->root.findKey("managed")->getString("runtime") == "webview2",
+              "U9a programs.describe routes through HostProgramRuntime without attachHandler override");
+        const auto surfFull = bus.dispatch("programs.surfaces", {{"action", std::string("fullscreen")}, {"enabled", true}});
+        CHECK(surfFull.ok && fullCalls == 1 && isFull,
+              "U9a programs.surfaces fullscreen routes through HostProgramRuntime without booting WebView2");
+        const auto badPanel = bus.dispatch("programs.panel", {{"action", std::string("bogus")}});
+        CHECK(!badPanel.ok, "U9a programs.panel rejects invalid action via scene_control::validateControlCommand");
+        const auto jobCold = bus.dispatch("programs.job", {{"jobId", std::string("j1")}});
+        CHECK(!jobCold.ok, "U9a programs.job fails fast when runtime is not started");
+    }
+
+    // 4. Batched field descriptor projection & AuthorData history union
+    {
+        using namespace editor::fields;
+        const FieldObserveInput in[3] = {
+            {0.0, 180.0, kObsSupported | kObsDeclaredRW | kObsRuntimeLoaded | kObsUnitKnown | kObsHasMin | kObsHasMax | kObsValuePresent | kObsValueValid, 0u},
+            {0.0, 180.0, kObsSupported | kObsDeclaredRW | kObsAnimated | kObsRuntimeLoaded | kObsValuePresent | kObsValueValid, 0u},
+            {0.0, 0.0, kObsOwnerMissing, 0u},
+        };
+        FieldDescriptorOut out[3]{};
+        planFieldReadBatch(in, out);
+        CHECK(out[0].availability == static_cast<u8>(FieldAvailability::Available) &&
+              out[0].access == static_cast<u8>(FieldAccess::ReadWrite) && (out[0].outFlags & (1u << 3)) &&
+              out[1].access == static_cast<u8>(FieldAccess::ReadOnly) &&
+              out[1].writeUnavailable == static_cast<u8>(WriteUnavailableReason::AnimatedField) &&
+              out[2].availability == static_cast<u8>(FieldAvailability::MissingOwner),
+              "U9a planFieldReadBatch classifies available RW, animated RO, and missing-owner descriptors");
+
+        using FV = hash::FrameValue;
+        FV cur = FV::makeObject();
+        cur.set("version", FV::makeInt(1));
+        cur.set("revision", FV::makeInt(1));
+        FV recs = FV::makeArray();
+        FV r1 = FV::makeObject();
+        r1.set("id", FV::makeString("11111111111111111111111111111111"));
+        r1.set("revision", FV::makeInt(0));
+        r1.set("name", FV::makeString("A"));
+        r1.set("kind", FV::makeString("opaque"));
+        FV pl = FV::makeObject();
+        pl.set("format", FV::makeString("frame.test"));
+        pl.set("version", FV::makeInt(1));
+        pl.set("data", FV::makeNull());
+        r1.set("payload", std::move(pl));
+        r1.set("refs", FV::makeArray());
+        recs.arrayVal.push_back(std::move(r1));
+        cur.set("records", std::move(recs));
+        const std::string_view allocs[] = {"22222222222222222222222222222222"};
+        bool hasEnv = false;
+        FV merged{};
+        std::string err;
+        CHECK(editor::author::unionHistoryEnvelope(nullptr, &cur, allocs, hasEnv, merged, err) == editor::author::AuthorStatus::Ok &&
+              hasEnv && merged.findKey("retired") && merged.findKey("retired")->arrayVal.size() == 2u,
+              "U9a unionHistoryEnvelope preserves all retired & allocated tombstones on empty target");
+    }
+}
+
 static void testSharedPwaCore(JobSystem& jobs) {
     testBrowserFlagPaint();
     testU4hSoloAndDelete();
@@ -23486,6 +23747,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
     testU4oModelingAndAudit();
     testU6aAnimationMorphPhysics(jobs);
     testU7aHashPlanAndFilePolicy(jobs);
+    testU9aDocPluginControlAndFields();
     {
         SceneStore scene;
         EntityCreateDesc owner{};

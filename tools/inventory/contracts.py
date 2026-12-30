@@ -795,6 +795,62 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'globalThis.frameWasm.playerAssets(recs)', 'ex.frame_wasm_player_assets_v1,'),
         'Validate and deduplicate frame.player-assets v1 resource, plugin and stock declarations identically across HTML Player and EXE Player export.',
         'U7', 'shared')
+    for name in ('docs.get', 'docs.create', 'docs.update', 'docs.delete', 'docs.replace'):
+        add(name, 'portable Scene Doc session, version token, barrier and local Undo OT',
+            locate(sources, 'scene/documentation.cpp', 'bool isWhitespaceOnlyUtf8(', 'bool isWhitespaceOnlyUtf16(',
+                   'bool parseVersionToken(', 'std::string formatVersionToken(', 'DocBarrierState::beginSeal(',
+                   'u8 transformDocPatchForRemoteEdit(') +
+            locate(sources, 'scene/scene_data.hpp', 'doc::isWhitespaceOnlyUtf8(s)', 'doc::formatVersionToken(') +
+            locate(sources, 'editor/frame_ai_views.cpp', 'scene.documentation().versionToken()') +
+            locate(sources, 'native/wasm/wasm_u9_data_api.cpp', 'frame_wasm_doc_session_v1(') +
+            locate(sources, WEB, 'globalThis.frameWasm.docSession(0,text)', 'ex.frame_wasm_doc_session_v1('),
+            'Share ECMAScript whitespace normalization, canonical <epoch>:<revision> tokens, flush/seal barrier transitions and O(1) disjoint local-undo OT.',
+            'U9', 'shared')
+    for name in ('tag.list', 'tag.read', 'tag.set', 'plugins.list', 'plugins.describe', 'plugins.create'):
+        add(name, 'portable plugin manifest, tag declaration, record and tag.set contract',
+            locate(sources, 'editor/plugin_contract.cpp', 'PluginStatus validatePluginTagDeclaration(',
+                   'PluginStatus validatePluginTagParams(', 'PluginStatus validateManifest(',
+                   'PluginStatus validatePluginRecordValue(', 'PluginStatus planPluginTagSet(',
+                   'PluginStatus remapPluginAuthoring(') +
+            locate(sources, 'editor/plugin_host.cpp', 'plugin::validateManifest(root,') +
+            locate(sources, 'editor/frame_ai_materials.cpp', 'plugin::validatePluginTagDeclaration(', 'plugin::planPluginTagSet(') +
+            locate(sources, 'native/wasm/wasm_u9_data_api.cpp', 'frame_wasm_plugin_contract_v1(') +
+            locate(sources, WEB, 'globalThis.frameWasm.pluginContract(0,', 'globalThis.frameWasm.pluginContract(1,',
+                   'globalThis.frameWasm.pluginContract(2,', 'globalThis.frameWasm.pluginContract(3,',
+                   'globalThis.frameWasm.pluginContract(4,', 'ex.frame_wasm_plugin_contract_v1('),
+            'Validate plugin manifests, catalogues, tag declarations/params, binary HASH records and atomic multi-target tag.set plans from one C++23 core.',
+            'U9', 'shared')
+    for name in ('programs.describe', 'programs.status', 'programs.panel', 'programs.surfaces',
+                 'programs.start', 'programs.stop', 'programs.restart', 'programs.invoke',
+                 'programs.job', 'programs.terminateContext'):
+        add(name, 'portable Scene Control command, surface options, layout and job history budget',
+            locate(sources, 'editor/scene_control_contract.cpp', 'OverlayRect computeOverlayRect(',
+                   'ControlStatus validateSurfaceOptions(', 'ControlStatus validateControlCommand(',
+                   'ControlStatus validateSceneControlDescriptor(', 'u32 trimJobHistoryCount(') +
+            locate(sources, 'editor/frame_ai_collaboration.cpp', 'scene_control::validateControlCommand(') +
+            locate(sources, 'ui/scene_control_host.cpp', 'computeOverlayRect(cfg, vpW, vpH,',
+                   'validateSceneControlDescriptor(val, descErr)') +
+            locate(sources, 'native/wasm/wasm_u9_data_api.cpp', 'frame_wasm_scene_control_v1(') +
+            locate(sources, WEB, 'globalThis.frameWasm.sceneControl(0,', 'globalThis.frameWasm.sceneControl(1,',
+                   'globalThis.frameWasm.sceneControl(2,', 'globalThis.frameWasm.sceneControl(3,',
+                   'globalThis.frameWasm.sceneControl(4,', 'ex.frame_wasm_scene_control_v1('),
+            'Unify panel/surface command validation, CSS/anchor/option rules, overlay rect layout, descriptor checks and 8 MiB job history eviction.',
+            'U9', 'shared')
+    for name in ('fields.list', 'fields.read', 'fields.readBatch', 'fields.write'):
+        add(name, 'portable batched field descriptor projection',
+            locate(sources, 'editor/fields_contract.cpp', 'void planFieldReadBatch(') +
+            locate(sources, 'editor/frame_ai_collaboration.cpp', 'fields::planFieldReadBatch(') +
+            locate(sources, 'native/wasm/wasm_u9_data_api.cpp', 'frame_wasm_field_descriptor_batch_v1(') +
+            locate(sources, WEB, 'globalThis.frameWasm.fieldDescriptorBatch(0,', 'ex.frame_wasm_field_descriptor_batch_v1('),
+            'Project canonical field access, phase, availability, writeUnavailable and numeric bounds flags identically across Desktop and PWA.',
+            'U9', 'shared')
+    for name in ('authorData.replace', 'edit.history'):
+        add(name, 'portable author history tombstone union',
+            locate(sources, 'editor/author_contract.cpp', 'AuthorStatus unionHistoryEnvelope(') +
+            locate(sources, 'native/wasm/wasm_u9_data_api.cpp', 'editor::author::unionHistoryEnvelope(') +
+            locate(sources, WEB, 'globalThis.frameWasm.fieldDescriptorBatch(1,'),
+            'Preserve retired and allocated author record tombstones across history replay without host-specific union loops.',
+            'U9', 'shared')
     for name in ('edit.history', 'api.batch'):
         add(name, 'portable transaction journal',
             locate(sources, 'editor/history_journal.hpp', 'class HistoryJournal {', 'bool begin(', 'uint64_t append(',

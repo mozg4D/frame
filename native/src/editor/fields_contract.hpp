@@ -165,6 +165,70 @@ FieldStatus validateNumericValue(bool hasMin, f64 minVal, bool hasMax, f64 maxVa
 // Shared batch preflight validator invoked identically by Native DX12 and Web WASM.
 FieldStatus validateWriteBatch(std::span<const FieldWriteCheckRow> rows, u32& outFailedIndex);
 
+// Fixed-layout ABI rows for batched descriptor projection (`frame_wasm_field_descriptor_batch_v1`).
+enum FieldObsFlags : u32 {
+    kObsNone            = 0u,
+    kObsOwnerMissing    = 1u << 0,
+    kObsOwnerAmbiguous  = 1u << 1,
+    kObsIsMetadata      = 1u << 2,
+    kObsSupported       = 1u << 3,
+    kObsDeclaredRW      = 1u << 4,
+    kObsAnimated        = 1u << 5,
+    kObsRuntimeLoaded   = 1u << 6,
+    kObsUnitKnown       = 1u << 7,
+    kObsHasMin          = 1u << 8,
+    kObsHasMax          = 1u << 9,
+    kObsIsInteger       = 1u << 10,
+    kObsValuePresent    = 1u << 11,
+    kObsValueValid      = 1u << 12,
+};
+
+enum class FieldAvailability : u8 {
+    Available        = 0,
+    MissingOwner     = 1,
+    AmbiguousOwner   = 2,
+    UnsupportedField = 3,
+    MissingValue     = 4,
+    InvalidValue     = 5,
+};
+
+enum class WriteUnavailableReason : u8 {
+    None          = 0,
+    AnimatedField = 1,
+};
+
+struct alignas(8) FieldObserveInput {
+    f64 minVal    = 0.0; // 0
+    f64 maxVal    = 0.0; // 8
+    u32 flags     = 0u;  // 16
+    u32 valueKind = 0u;  // 20 (0=Number,1=Boolean,2=String,3=Enum)
+};
+static_assert(sizeof(FieldObserveInput) == 24u && alignof(FieldObserveInput) == 8u);
+
+struct alignas(8) FieldDescriptorOut {
+    f64 minVal           = 0.0; // 0
+    f64 maxVal           = 0.0; // 8
+    u8  availability     = 0u;  // 16 (FieldAvailability)
+    u8  access           = 0u;  // 17 (FieldAccess)
+    u8  phase            = 0u;  // 18 (FieldPhase)
+    u8  writeUnavailable = 0u;  // 19 (WriteUnavailableReason)
+    u8  schemaAvailable  = 0u;  // 20
+    u8  runtimeLoaded    = 0u;  // 21
+    u8  unitKnown        = 0u;  // 22
+    u8  valueKind        = 0u;  // 23
+    u32 outFlags         = 0u;  // 24 (bit0=hasMin,1=hasMax,2=isInt,3=hasRevision,4=emitValue)
+    u32 reserved         = 0u;  // 28
+};
+static_assert(sizeof(FieldDescriptorOut) == 32u && alignof(FieldDescriptorOut) == 8u);
+
+const char* availabilityName(FieldAvailability a) noexcept;
+const char* accessName(FieldAccess a) noexcept;
+const char* phaseName(FieldPhase p) noexcept;
+const char* writeUnavailableName(WriteUnavailableReason r) noexcept;
+
+void planFieldReadBatch(std::span<const FieldObserveInput> inputs,
+                        std::span<FieldDescriptorOut> outputs) noexcept;
+
 const char* statusErrorCode(FieldStatus status);
 const char* statusErrorMessage(FieldStatus status);
 

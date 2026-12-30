@@ -1577,7 +1577,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     // 11. Docs (7 canonical tools — exact Web schemas, UTF-16 range & CAS version!)
     // =========================================================================
     auto docVersionStr = [&scene]() -> std::string {
-        return std::to_string(scene.documentation().revision());
+        return scene.documentation().versionToken();
     };
     auto readDoc = [&scene, docVersionStr](bool withBytes = false) -> CommandResult {
         const auto& doc = scene.documentation();

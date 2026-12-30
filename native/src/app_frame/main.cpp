@@ -1240,6 +1240,11 @@ int main(int argc, char** argv) {
     std::function<editor::CommandResult()> hostNewSceneCb;
     std::function<editor::CommandResult(const std::filesystem::path&, bool, std::span<const u8>, const std::string&)> hostLoadSceneCb;
     std::function<editor::CommandResult(std::string_view)> hostOpenShareCb;
+    auto hostProgramRuntime = std::make_shared<editor::HostProgramRuntime>();
+    struct HostProgramRuntimeGuard {
+        std::shared_ptr<editor::HostProgramRuntime> rt;
+        ~HostProgramRuntimeGuard() { if (rt) *rt = {}; }
+    } hostProgramRuntimeGuard{hostProgramRuntime};
     hostViewport.refreshLinkedParts = refreshLinkedParts;
     hostViewport.onSaved = [&](const std::filesystem::path& path) {
         recordRootFileStamp(path);
@@ -1255,6 +1260,7 @@ int main(int argc, char** argv) {
     hostViewport.onOpenShareUrl = [&](std::string_view shareUrl) -> editor::CommandResult {
         return hostOpenShareCb ? hostOpenShareCb(shareUrl) : editor::CommandResult{false, "Host not ready"};
     };
+    hostViewport.programs = hostProgramRuntime;
     editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
 
     auto bindOpenedDocument = [&](const std::filesystem::path& path) {
@@ -4695,32 +4701,6 @@ int main(int argc, char** argv) {
 
     // Host override for canonical Scene Control managed runtime commands (On-Demand WebView2 Option B)
     if (sceneControlHost.isCompiledWithWebView2()) {
-        cmdBus.attachHandler("programs.describe",
-            [&](const editor::CommandArgs&) -> editor::CommandResult {
-                const auto modes = [] { return reply::list(std::array{"auto", "overlay", "window"}); };
-                const auto contexts = [] { return reply::list(std::array{"main", "named-worker"}); };
-                return editor::CommandResult::fields({{"format", "frame.scene-control"}, {"version", 1},
-                    {"capabilities", reply::record({{"version", 1}, {"contexts", contexts()}, {"arbitraryJavaScript", true},
-                        {"sandboxed", false}, {"mainDOM", true}, {"coreAccess", true}, {"managedResources", true},
-                        {"jobExecution", true}, {"structuredCloneMessaging", true}, {"panel", true}, {"surfaces", true},
-                        {"surfaceModes", modes()}, {"multipleOverlays", true}, {"multipleWindows", true}, {"fullscreen", true},
-                        {"customAttributes", false}, {"fieldSubscriptions", true}, {"frameLifecycle", true}, {"testCopies", false}})},
-                    {"player", reply::record({{"active", exePlayerMode}, {"inlineMode", exePlayerMode},
-                        {"export", "scene.export (.exe, .html)"}})},
-                    {"declarative", reply::record({{"available", true}, {"widgets", reply::list(std::array{"slider", "toggle", "button"})}})},
-                    {"managed", reply::record({{"available", true}, {"runtime", "webview2"}, {"lazy", true},
-                        {"contexts", contexts()}, {"portableApi", "ctx.api.call / transform.setLiveBatch"}})},
-                    {"panel", reply::record({{"available", true}, {"open", sceneControlHost.isWindowVisible()},
-                        {"panels", sceneControlHost.mountedPanelCount()},
-                        {"register", R"(ctx.control.register(mount, {id, mode: "auto"|"overlay"|"window", anchor, x, y, right, bottom, width, height, zIndex, visible, title, resizable, background, defaultNavigation}))"}})},
-                    {"surfaces", reply::record({{"available", true}, {"modes", modes()}, {"multipleOverlays", true},
-                        {"multipleWindows", true}, {"fullscreen", true}, {"command", "programs.surfaces"}})},
-                    {"subscriptions", reply::record({{"subscribe", "ctx.subscribe(filter, handler) -> unsubscribe"},
-                        {"payload", "{ type, reason, revision, frame, playing, history, objects, poses, fields }"}})},
-                    {"lifecycle", reply::record({{"hooks", "ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or activate return hooks"}})},
-                    {"sourceExecution", true}});
-            });
-
         auto ensureLiveWebView2 = [&]() {
             syncSceneControlViewportMetrics();
             const bool starting = !sceneControlHost.isStarted();
@@ -4729,89 +4709,27 @@ int main(int argc, char** argv) {
             syncSceneControlIfNeeded(starting);
             return true;
         };
-
-        cmdBus.attachHandler("programs.panel",
-            [&, ensureLiveWebView2](const editor::CommandArgs& args) -> editor::CommandResult {
-                const auto* actP = editor::CommandBus::getArg<std::string>(args, "action");
-                const std::string act = (actP && !actP->empty()) ? *actP : "inspect";
-                if (act != "inspect" && act != "open" && act != "focus" && act != "close") {
-                    return {false, "Invalid Scene Control panel action: " + act};
-                }
-                const auto* idP = editor::CommandBus::getArg<std::string>(args, "id");
-                const bool hasPatch = args.size() > static_cast<size_t>(actP != nullptr) + (idP != nullptr);
-                if (!idP && !hasPatch) {
-                    if (act == "open" || act == "focus") {
-                        if (!openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl)) {
-                            return {false, "Failed to open WebView2 Scene Control window"};
-                        }
-                    } else if (act == "close") {
-                        closeToolWindow(ui::StandaloneToolKind::SceneControl);
-                    }
-                    if (!sceneControlHost.isStarted()) {
-                        return editor::CommandResult::fields({{"available", true}, {"open", sceneControlHost.isWindowVisible()},
-                            {"panels", sceneControlHost.mountedPanelCount()}, {"mode", "auto"}, {"fullscreen", mainWin.isFullscreen()},
-                            {"surfaces", reply::array()}, {"runtimeReady", false}});
-                    }
-                }
-                if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
-                return sceneControlHost.requestCommand("panel", args, cmdBus, scene, 6000u, onScToolExecuted);
-            });
-
-        cmdBus.attachHandler("programs.surfaces",
-            [&, ensureLiveWebView2](const editor::CommandArgs& args) -> editor::CommandResult {
-                const auto* actP = editor::CommandBus::getArg<std::string>(args, "action");
-                const std::string act = (actP && !actP->empty()) ? *actP : "list";
-                if (act != "list" && act != "inspect" && act != "open" && act != "focus" &&
-                    act != "close" && act != "update" && act != "remove" && act != "fullscreen") {
-                    return {false, "Unsupported surface action: " + act};
-                }
-                if (act == "fullscreen") {
-                    if (const auto* en = editor::CommandBus::getArg<bool>(args, "enabled")) {
-                        mainWin.setFullscreen(*en);
-                        syncSceneControlViewportMetrics();
-                    }
-                    return editor::CommandResult::fields({{"fullscreen", mainWin.isFullscreen()}});
-                }
-                const auto* idP = editor::CommandBus::getArg<std::string>(args, "id");
-                if ((act == "open" || act == "focus" || act == "close" || act == "update" || act == "remove") &&
-                    (!idP || idP->empty())) {
-                    return {false, "Surface id is required for action: " + act};
-                }
-                if (!sceneControlHost.isStarted()) {
-                    if (act == "list") {
-                        return editor::CommandResult::fields({{"fullscreen", mainWin.isFullscreen()}, {"surfaces", reply::array()}});
-                    }
-                    if (act == "inspect") {
-                        if (idP && !idP->empty()) return editor::CommandResult::data({});
-                        return editor::CommandResult::fields({{"open", false}, {"panels", 0}, {"mode", "auto"},
-                            {"fullscreen", mainWin.isFullscreen()}, {"surfaces", reply::array()}});
-                    }
-                    if (act == "remove") {
-                        return editor::CommandResult::fields({{"id", *idP}, {"removed", false}});
-                    }
-                    return {false, "Unknown Scene Control surface: " + *idP};
-                }
-                if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
-                return sceneControlHost.requestCommand("surfaces", args, cmdBus, scene, 6000u, onScToolExecuted);
-            });
-
-        auto programHandler = [&, ensureLiveWebView2](std::string_view op, u32 timeout) {
-            return [&, ensureLiveWebView2, op, timeout](const editor::CommandArgs& args) -> editor::CommandResult {
-                if (op == "status" && !sceneControlHost.isStarted() && !ui::SceneControlHost::hasAnySceneControlProgram(scene))
-                    return sceneControlHost.idleStatus();
-                if (op == "job" || op == "terminateContext") {
-                    if (!sceneControlHost.isStarted()) return {false, "Scene Control runtime is not started"};
-                } else if (!ensureLiveWebView2()) return {false, "WebView2 runtime unavailable"};
-                return sceneControlHost.requestCommand(op, args, cmdBus, scene, timeout, onScToolExecuted);
-            };
+        hostProgramRuntime->isAvailable = [&]() { return sceneControlHost.isCompiledWithWebView2(); };
+        hostProgramRuntime->isPlayerInline = [&]() { return exePlayerMode; };
+        hostProgramRuntime->isStarted = [&]() { return sceneControlHost.isStarted(); };
+        hostProgramRuntime->isWindowVisible = [&]() { return sceneControlHost.isWindowVisible(); };
+        hostProgramRuntime->mountedPanelCount = [&]() { return sceneControlHost.mountedPanelCount(); };
+        hostProgramRuntime->isFullscreen = [&]() { return mainWin.isFullscreen(); };
+        hostProgramRuntime->setFullscreen = [&](bool enabled) {
+            mainWin.setFullscreen(enabled);
+            syncSceneControlViewportMetrics();
         };
-        cmdBus.attachHandler("programs.status", programHandler("status", 6000u));
-        cmdBus.attachHandler("programs.start", programHandler("start", 8000u));
-        cmdBus.attachHandler("programs.stop", programHandler("stop", 8000u));
-        cmdBus.attachHandler("programs.restart", programHandler("restart", 8000u));
-        cmdBus.attachHandler("programs.invoke", programHandler("invoke", 8000u));
-        cmdBus.attachHandler("programs.job", programHandler("job", 5000u));
-        cmdBus.attachHandler("programs.terminateContext", programHandler("terminateContext", 5000u));
+        hostProgramRuntime->openDefaultWindow = [&]() {
+            return openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl);
+        };
+        hostProgramRuntime->closeDefaultWindow = [&]() {
+            closeToolWindow(ui::StandaloneToolKind::SceneControl);
+        };
+        hostProgramRuntime->ensureLiveRuntime = ensureLiveWebView2;
+        hostProgramRuntime->idleStatus = [&]() { return sceneControlHost.idleStatus(); };
+        hostProgramRuntime->requestCommand = [&](std::string_view op, const editor::CommandArgs& args, u32 timeoutMs) {
+            return sceneControlHost.requestCommand(op, args, cmdBus, scene, timeoutMs, onScToolExecuted);
+        };
     }
 
     cmdBus.registerCommand({"uv.window", "Open, focus, close, or inspect the detached uvedit UV inspection window.",
@@ -5368,6 +5286,7 @@ int main(int argc, char** argv) {
         readLine.release();
         reader.join();
         mainWin.setGeometryCallback(nullptr);
+        *hostProgramRuntime = {};
         sceneControlHost.shutdown();
         dx12.waitIdle();
         discardCameraOutput();
@@ -5412,6 +5331,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[frameAI] Failed to open script: %s\n", pathToUtf8(aiScriptPath).c_str());
         }
         if (aiExitAfterRun) {
+            *hostProgramRuntime = {};
+            sceneControlHost.shutdown();
             dx12.waitIdle();
             discardCameraOutput();
             gpuUniteEval.shutdown();
@@ -12953,6 +12874,7 @@ int main(int argc, char** argv) {
 
     mcpBridge.stop();
     mainWin.setGeometryCallback(nullptr);
+    *hostProgramRuntime = {};
     sceneControlHost.shutdown();
     shaderPrecompiler.stop();
     dx12.waitIdle();

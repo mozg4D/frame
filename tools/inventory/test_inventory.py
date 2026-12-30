@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from architecture import ARCHIVE, architecture, receipt_for, source_bytes, trend
 from contracts import command_union, differences
-from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
+from links import (require_mesh_record_links, require_stock_links, require_projection, require_value_wire, require_hardware_links, require_command_validation_links, require_journal_links, require_history_edit_links, require_component_selection_links, require_material_edit_links, require_uv_edit_links, require_replica_eval_links, require_spline_ops_links, require_mesh_ops_links, require_anim_edit_links, require_morph_links, require_physics_links, require_hash_plan_links, require_file_policy_links, require_doc_session_links, require_plugin_contract_links, require_scene_control_links, require_field_descriptor_batch_links, author_merge_calls, inlined_resolver_calls, has_lto_parent_helper, has_lto_position_helper, pe_text, require_command_links,
                    require_ledger_links, require_author_links, require_clearance_links, require_radiance_links, require_curve_links, require_curve_bounds_links, require_segment_links, require_crease_links, require_fields_links, require_affine_inverse_links, require_transform_edit_links, require_property_links, require_solo_links, require_delete_links, require_creation_links, require_copy_links, require_convert_links, require_numeric_scrub_links, require_expression_links, require_orient_links,
                    require_patch_links, require_patch_drag_links, require_replica_links, require_project_links, require_zoom_links, require_rescale_links, require_spline_links, require_transfer_links,
                    inlined_tangent_calls, verify_exe_image, verify_wasm_symbols, wasm_layout)
@@ -1227,6 +1227,44 @@ class InventoryTests(unittest.TestCase):
                 require_file_policy_links(fp_pc, fp_web, fp_objs, set(fp_abis), fp_abis, set(fp_abis) - {missing})
         with self.assertRaises(ValueError):
             require_file_policy_links(fp_pc, fp_web, fp_objs - {'file_policy.cpp'}, set(fp_abis), fp_abis, set(fp_abis))
+
+    def test_u9a_doc_plugin_control_and_fields_link_proof(self):
+        ds_objs = {'documentation.cpp', 'frame_ai_views.cpp'}
+        ds_abis = ['frame_wasm_doc_session_v1']
+        self.assertEqual(
+            require_doc_session_links(set(), set(), ds_objs, set(ds_abis), ds_abis, set(ds_abis))['wasmExport'],
+            'frame_wasm_doc_session_v1')
+        with self.assertRaises(ValueError):
+            require_doc_session_links(set(), set(), {'documentation.cpp'}, set(ds_abis), ds_abis, set(ds_abis))
+
+        pl_pc = {'frame::editor::plugin::validateManifest',
+                 'frame::editor::plugin::validatePluginTagDeclaration',
+                 'frame::editor::plugin::planPluginTagSet'}
+        pl_objs = {'plugin_contract.cpp', 'plugin_host.cpp', 'frame_ai_materials.cpp'}
+        pl_abis = ['frame_wasm_plugin_contract_v1']
+        self.assertEqual(
+            require_plugin_contract_links(pl_pc, set(), pl_objs, set(pl_abis), pl_abis, set(pl_abis))['wasmExport'],
+            'frame_wasm_plugin_contract_v1')
+        with self.assertRaises(ValueError):
+            require_plugin_contract_links(pl_pc - {'frame::editor::plugin::validateManifest'}, set(), pl_objs, set(pl_abis), pl_abis, set(pl_abis))
+
+        sc_pc = {'frame::editor::scene_control::validateControlCommand',
+                 'frame::editor::scene_control::computeOverlayRect'}
+        sc_objs = {'scene_control_contract.cpp', 'frame_ai_collaboration.cpp', 'scene_control_host.cpp'}
+        sc_abis = ['frame_wasm_scene_control_v1']
+        self.assertEqual(
+            require_scene_control_links(sc_pc, set(), sc_objs, set(sc_abis), sc_abis, set(sc_abis))['wasmExport'],
+            'frame_wasm_scene_control_v1')
+        with self.assertRaises(ValueError):
+            require_scene_control_links(sc_pc, set(), sc_objs - {'scene_control_host.cpp'}, set(sc_abis), sc_abis, set(sc_abis))
+
+        fd_objs = {'fields_contract.cpp', 'author_contract.cpp', 'frame_ai_collaboration.cpp'}
+        fd_abis = ['frame_wasm_field_descriptor_batch_v1']
+        self.assertEqual(
+            require_field_descriptor_batch_links(set(), set(), fd_objs, set(fd_abis), fd_abis, set(fd_abis))['wasmExport'],
+            'frame_wasm_field_descriptor_batch_v1')
+        with self.assertRaises(ValueError):
+            require_field_descriptor_batch_links(set(), set(), fd_objs, set(), [], set())
 
 
 if __name__ == '__main__':

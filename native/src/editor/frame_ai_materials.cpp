@@ -1,6 +1,7 @@
 #include "frame_ai_internal.hpp"
 #include "editor/morph_edit.hpp"
 #include "editor/physics_edit.hpp"
+#include "editor/plugin_contract.hpp"
 #include "scene/scene_store_internal.hpp"
 #include "io/web_io.hpp"
 
@@ -640,9 +641,61 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             return CommandResult::fields({{"material", material.uid.toHex()}, {"slot", name}, {"assets", std::move(assets)}});
         });
 
+    auto findPluginTagDecl = [state](std::string_view kind, FrameValue& outMeta) -> bool {
+        if (!state || !state->plugins) return false;
+        for (const auto& pm : state->plugins->all()) {
+            if (!pm.enabled) continue;
+            const FrameValue* tags = pm.metadata.findKey("tags");
+            if (!tags || tags->kind != FrameValue::Kind::Array) continue;
+            for (const auto& t : tags->arrayVal) {
+                if (t.kind == FrameValue::Kind::String) {
+                    if (t.strVal != kind) continue;
+                    FrameValue emptyDecl = FrameValue::makeObject();
+                    emptyDecl.set("fields", FrameValue::makeObject());
+                    std::string err;
+                    if (plugin::validatePluginTagDeclaration(emptyDecl, outMeta, err) == plugin::PluginStatus::Ok) {
+                        return true;
+                    }
+                    continue;
+                }
+                if (t.kind != FrameValue::Kind::Object) continue;
+                const FrameValue* kv = t.findKey("kind");
+                if (!kv || kv->kind != FrameValue::Kind::String || kv->strVal != kind) continue;
+                std::string err;
+                if (plugin::validatePluginTagDeclaration(t, outMeta, err) == plugin::PluginStatus::Ok) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto readOpaqueAuthoring = [&scene](EntityId eid, FrameValue& outRoot) -> bool {
+        outRoot = FrameValue::makeObject();
+        const auto* raw = scene.opaqueObjectParams(eid);
+        if (!raw || raw->empty()) return true;
+        return hash::decodeFrameValue(*raw, outRoot) && outRoot.kind == FrameValue::Kind::Object;
+    };
+
+    auto authoringBucket = [](FrameValue& root) -> FrameValue& {
+        if (FrameValue* inner = root.findKeyMut("__frameHashOpaqueAuthoring");
+            inner && inner->kind == FrameValue::Kind::Object) {
+            return *inner;
+        }
+        return root;
+    };
+
+    auto authoringBucketConst = [](const FrameValue& root) -> const FrameValue& {
+        if (const FrameValue* inner = root.findKey("__frameHashOpaqueAuthoring");
+            inner && inner->kind == FrameValue::Kind::Object) {
+            return *inner;
+        }
+        return root;
+    };
+
     bus.registerCommand(
         {"tag.list", "List available tag kinds and tag summary across the scene", {}},
-        [&scene](const CommandArgs&) -> CommandResult {
+        [&scene, state](const CommandArgs&) -> CommandResult {
             u32 morphCnt = 0, physCnt = 0, curvCnt = 0, matCnt = 0;
             for (u32 i = 0; i < scene.count(); ++i) {
                 const EntityId eid = scene.entityIds()[i];
@@ -651,20 +704,68 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (const auto* cts = scene.curvatureTags(eid)) curvCnt += static_cast<u32>(cts->size());
                 matCnt += static_cast<u32>(scene.collectEntityMaterialChips(eid).size());
             }
-            return CommandResult::fields({{"kinds", reply::list(std::array{"morph", "physics", "curvature", "material"})},
+            std::vector<std::string> kinds{"morph", "physics", "curvature", "material"};
+            if (state && state->plugins) {
+                for (const auto& pm : state->plugins->all()) {
+                    if (!pm.enabled) continue;
+                    for (const auto& tk : pm.tags) {
+                        if (std::find(kinds.begin(), kinds.end(), tk) == kinds.end()) kinds.push_back(tk);
+                    }
+                }
+            }
+            return CommandResult::fields({{"kinds", reply::list(kinds)},
                 {"morph", morphCnt}, {"physics", physCnt}, {"curvature", curvCnt}, {"material", matCnt}});
         });
 
     bus.registerCommand(
-        {"tag.read", "Read detailed state of a tag (kind: morph|physics|curvature) on entities",
+        {"tag.read", "Read detailed state of a tag (kind: morph|physics|curvature or plugin tag) on entities",
          {{"ids", ArgType::EntityList, true}, {"kind", ArgType::String, true}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, findPluginTagDecl, readOpaqueAuthoring, authoringBucketConst](const CommandArgs& args) -> CommandResult {
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "ids must not be empty"};
-            const std::string k = toLowerCopy(*CommandBus::getArg<std::string>(args, "kind"));
-            if (k != "morph" && k != "physics" && k != "curvature") return {false, "Unknown tag kind: " + k};
+            const std::string rawK = *CommandBus::getArg<std::string>(args, "kind");
+            const std::string k = toLowerCopy(rawK);
+            const bool isBuiltin = (k == "morph" || k == "physics" || k == "curvature");
+            FrameValue plugDecl{};
+            const bool isPlugin = !isBuiltin && findPluginTagDecl(rawK, plugDecl);
+            if (!isBuiltin && !isPlugin) return {false, "Unknown tag kind: " + k};
             for (auto id : ids) if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            auto result = CommandResult::fields({{"kind", k}, {"items", reply::array()}}, ids[0]);
+            auto result = CommandResult::fields({{"kind", isPlugin ? rawK : k}, {"items", reply::array()}}, ids[0]);
+            if (isPlugin) {
+                std::vector<FrameValue> normalizedItems;
+                normalizedItems.reserve(ids.size());
+                const FrameValue emptyObj = FrameValue::makeObject();
+                for (EntityId id : ids) {
+                    FrameValue auth{};
+                    if (!readOpaqueAuthoring(id, auth)) return {false, "Invalid object authoring state"};
+                    const FrameValue& bucket = authoringBucketConst(auth);
+                    FrameValue tagsArr = reply::array();
+                    if (const FrameValue* tags = bucket.findKey("tags"); tags && tags->kind == FrameValue::Kind::Array) {
+                        for (const auto& t : tags->arrayVal) {
+                            if (t.kind != FrameValue::Kind::Object) continue;
+                            const FrameValue* tk = t.findKey("kind");
+                            if (!tk || tk->kind != FrameValue::Kind::String || tk->strVal != rawK) continue;
+                            const FrameValue* tp = t.findKey("params");
+                            const FrameValue& inParams = (tp && tp->kind == FrameValue::Kind::Object) ? *tp : emptyObj;
+                            FrameValue normParams{};
+                            std::string pErr;
+                            if (plugin::validatePluginTagParams(plugDecl, inParams, false, normParams, pErr) !=
+                                plugin::PluginStatus::Ok) {
+                                return {false, pErr.empty() ? "Invalid plugin tag parameters" : pErr};
+                            }
+                            FrameValue copy = t;
+                            copy.set("params", std::move(normParams));
+                            reply::item(tagsArr, std::move(copy));
+                        }
+                    }
+                    const bool present = !tagsArr.arrayVal.empty();
+                    normalizedItems.push_back(reply::record({{"id", id.raw}, {"present", present}, {"tags", std::move(tagsArr)}}));
+                }
+                result.value->bind(result.value->root, "items", std::move(normalizedItems), [](const FrameValue& row, auto& item) {
+                    item = row;
+                });
+                return result;
+            }
             result.value->bind(result.value->root, "items", ids, [&scene, k](EntityId id, auto& item) {
                 if (k == "morph") {
                     if (const auto* t = scene.morphTag(id)) {
@@ -687,14 +788,18 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
         });
 
     bus.registerCommand(
-        {"tag.set", "Create, enable, disable, or configure a tag (morph|physics|curvature) on entities",
+        {"tag.set", "Create, enable, disable, or configure a tag (morph|physics|curvature or plugin tag) on entities",
          {{"ids", ArgType::EntityList, true}, {"kind", ArgType::String, true}, {"enabled", ArgType::Bool, true},
           {"uid", ArgType::String, false}, {"add", ArgType::Bool, false}, {"params", ArgType::Any, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, findPluginTagDecl, readOpaqueAuthoring, authoringBucket, authoringBucketConst](const CommandArgs& args) -> CommandResult {
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "ids must not be empty"};
-            const std::string k = toLowerCopy(*CommandBus::getArg<std::string>(args, "kind"));
-            if (k != "morph" && k != "physics" && k != "curvature") {
+            const std::string rawK = *CommandBus::getArg<std::string>(args, "kind");
+            const std::string k = toLowerCopy(rawK);
+            const bool isBuiltin = (k == "morph" || k == "physics" || k == "curvature");
+            FrameValue plugDecl{};
+            const bool isPlugin = !isBuiltin && findPluginTagDecl(rawK, plugDecl);
+            if (!isBuiltin && !isPlugin) {
                 return {false, "Unknown tag kind: " + k};
             }
             for (EntityId id : ids) {
@@ -704,6 +809,132 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const ValueArgument pStr{args, "params"};
             const auto& pObj = pStr.value();
             const bool hasParams = (pStr && !pStr.emptyText());
+            if (isPlugin) {
+                if (hasParams && pObj.kind != FrameValue::Kind::Object) {
+                    return {false, "params must be a JSON object"};
+                }
+                const auto* uidArg = CommandBus::getArg<std::string>(args, "uid");
+                const bool addFlag = CommandBus::getArg<bool>(args, "add") ? *CommandBus::getArg<bool>(args, "add") : false;
+                std::vector<EntityId> uniqueIds;
+                uniqueIds.reserve(ids.size());
+                for (EntityId id : ids) {
+                    if (std::find(uniqueIds.begin(), uniqueIds.end(), id) == uniqueIds.end()) uniqueIds.push_back(id);
+                }
+                std::vector<FrameValue> roots(uniqueIds.size());
+                std::vector<plugin::ExistingTagSummary> existing;
+                for (u32 ti = 0u; ti < uniqueIds.size(); ++ti) {
+                    if (!readOpaqueAuthoring(uniqueIds[ti], roots[ti])) {
+                        return {false, "Invalid object authoring state"};
+                    }
+                    const FrameValue& bucket = authoringBucketConst(roots[ti]);
+                    if (const FrameValue* tags = bucket.findKey("tags"); tags && tags->kind == FrameValue::Kind::Array) {
+                        for (const auto& t : tags->arrayVal) {
+                            if (t.kind != FrameValue::Kind::Object) continue;
+                            const FrameValue* tk = t.findKey("kind");
+                            const FrameValue* tu = t.findKey("uid");
+                            if (!tk || tk->kind != FrameValue::Kind::String) continue;
+                            plugin::ExistingTagSummary s{};
+                            s.targetIndex = ti;
+                            s.kind = tk->strVal;
+                            if (tu && tu->kind == FrameValue::Kind::String) s.uid = tu->strVal;
+                            s.params = t.findKey("params");
+                            existing.push_back(s);
+                        }
+                    }
+                }
+                std::vector<plugin::TagTargetPlan> plan;
+                std::string planErr;
+                const auto st = plugin::planPluginTagSet(
+                    plugDecl, rawK, static_cast<u32>(uniqueIds.size()), en, addFlag,
+                    uidArg ? std::optional<std::string_view>(*uidArg) : std::nullopt,
+                    hasParams ? &pObj : nullptr, existing, plan, planErr);
+                if (st != plugin::PluginStatus::Ok) {
+                    return {false, planErr, {}, st == plugin::PluginStatus::TagNotFound ? "NOT_FOUND" : "INVALID_ARGUMENT"};
+                }
+                bool anyChanged = false;
+                for (const auto& p : plan) if (p.action != plugin::TagPlanAction::Noop) { anyChanged = true; break; }
+                if (!anyChanged) return {true, "Updated " + rawK + " tag", uniqueIds[0]};
+
+                struct OpaqueSnap { Guid128 guid; std::optional<std::vector<u8>> bytes; };
+                std::vector<OpaqueSnap> beforeSnaps, afterSnaps;
+                std::vector<std::pair<EntityId, std::vector<u8>>> stagedWrites;
+                beforeSnaps.reserve(uniqueIds.size());
+                afterSnaps.reserve(uniqueIds.size());
+                stagedWrites.reserve(uniqueIds.size());
+                for (u32 ti = 0u; ti < uniqueIds.size(); ++ti) {
+                    const EntityId eid = uniqueIds[ti];
+                    const Guid128 guid = scene.guids()[scene.toDense(eid)];
+                    const auto* prev = scene.opaqueObjectParams(eid);
+                    beforeSnaps.push_back({guid, prev ? std::optional<std::vector<u8>>(*prev) : std::nullopt});
+                    const auto& step = plan[ti];
+                    if (step.action != plugin::TagPlanAction::Noop) {
+                        FrameValue& auth = authoringBucket(roots[ti]);
+                        FrameValue* tags = auth.findKeyMut("tags");
+                        if (!tags || tags->kind != FrameValue::Kind::Array) {
+                            auth.set("tags", FrameValue::makeArray());
+                            tags = auth.findKeyMut("tags");
+                        }
+                        if (step.action == plugin::TagPlanAction::Add) {
+                            FrameValue nt = FrameValue::makeObject();
+                            nt.objectVal.emplace_back("kind", FrameValue::makeString(rawK));
+                            nt.objectVal.emplace_back("uid", FrameValue::makeString(scene.allocateFreshGuid().toHex()));
+                            nt.objectVal.emplace_back("params", step.normalizedParams);
+                            tags->arrayVal.push_back(std::move(nt));
+                        } else if (step.action == plugin::TagPlanAction::Update) {
+                            const auto& matched = existing[step.matchedTag];
+                            for (auto& t : tags->arrayVal) {
+                                if (t.kind != FrameValue::Kind::Object) continue;
+                                const FrameValue* tk = t.findKey("kind");
+                                const FrameValue* tu = t.findKey("uid");
+                                if (tk && tk->kind == FrameValue::Kind::String && tk->strVal == rawK &&
+                                    (matched.uid.empty() || (tu && tu->kind == FrameValue::Kind::String && tu->strVal == matched.uid))) {
+                                    t.set("params", step.normalizedParams);
+                                    break;
+                                }
+                            }
+                        } else if (step.action == plugin::TagPlanAction::Remove) {
+                            const bool byUid = uidArg && !uidArg->empty();
+                            tags->arrayVal.erase(std::remove_if(tags->arrayVal.begin(), tags->arrayVal.end(), [&](const FrameValue& t) {
+                                if (t.kind != FrameValue::Kind::Object) return false;
+                                const FrameValue* tk = t.findKey("kind");
+                                if (!tk || tk->kind != FrameValue::Kind::String || tk->strVal != rawK) return false;
+                                if (!byUid) return true;
+                                const FrameValue* tu = t.findKey("uid");
+                                return tu && tu->kind == FrameValue::Kind::String && tu->strVal == *uidArg;
+                            }), tags->arrayVal.end());
+                        }
+                        std::vector<u8> encoded;
+                        if (!hash::encodeFrameValue(roots[ti], encoded)) return {false, "Failed to encode plugin tag"};
+                        afterSnaps.push_back({guid, encoded});
+                        stagedWrites.emplace_back(eid, std::move(encoded));
+                    } else {
+                        afterSnaps.push_back(beforeSnaps.back());
+                    }
+                }
+                for (auto& [eid, encoded] : stagedWrites) {
+                    scene.setOpaqueObjectParams(eid, std::move(encoded));
+                }
+                u64 retainedBytes = 256u;
+                for (const auto& s : beforeSnaps) retainedBytes += sizeof(OpaqueSnap) + (s.bytes ? s.bytes->size() : 0u);
+                for (const auto& s : afterSnaps)  retainedBytes += sizeof(OpaqueSnap) + (s.bytes ? s.bytes->size() : 0u);
+                auto restoreOpaque = [](SceneStore& self, const std::vector<OpaqueSnap>& snaps) {
+                    for (const auto& s : snaps) {
+                        const EntityId eid = self.findByGuid(s.guid);
+                        if (!eid.isValid() || !self.isAlive(eid)) continue;
+                        if (s.bytes) self.setOpaqueObjectParams(eid, *s.bytes);
+                        else self.setOpaqueObjectParams(eid, {});
+                    }
+                };
+                HistoryEntry he{};
+                he.label = "Set " + rawK + " Tag";
+                HistoryCustomOp op{};
+                op.approxBytes = retainedBytes;
+                op.sceneUndoFn = [restoreOpaque, bs = std::move(beforeSnaps)](SceneStore& self) { restoreOpaque(self, bs); };
+                op.sceneRedoFn = [restoreOpaque, as = std::move(afterSnaps)](SceneStore& self) { restoreOpaque(self, as); };
+                he.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(he));
+                return {true, "Updated " + rawK + " tag", uniqueIds[0]};
+            }
             if (hasParams) {
                 if (pObj.kind != FrameValue::Kind::Object) {
                     return {false, "params must be a JSON object"};

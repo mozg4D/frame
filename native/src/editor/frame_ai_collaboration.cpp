@@ -1,6 +1,7 @@
 #include "frame_ai_internal.hpp"
 #include "editor/author_contract.hpp"
 #include "editor/fields_contract.hpp"
+#include "editor/scene_control_contract.hpp"
 #include "scene/scene_store_internal.hpp"
 
 namespace frame::editor::ai_detail {
@@ -827,17 +828,41 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             using reply::field;
             const auto& obs = row.observed;
             const auto& cls = obs.cls;
+            fields::FieldObserveInput obsIn{};
+            if (obs.availability == "missing-owner") obsIn.flags |= fields::kObsOwnerMissing;
+            else if (obs.availability == "ambiguous-owner") obsIn.flags |= fields::kObsOwnerAmbiguous;
+            if (cls.supported) obsIn.flags |= fields::kObsSupported;
+            if (cls.isMetadata) obsIn.flags |= fields::kObsIsMetadata;
+            if (cls.spec) {
+                obsIn.valueKind = static_cast<u32>(cls.spec->kind);
+                obsIn.minVal = cls.spec->minVal;
+                obsIn.maxVal = cls.spec->maxVal;
+                if (cls.spec->flags & fields::kFieldReadWrite) obsIn.flags |= fields::kObsDeclaredRW;
+                if (cls.isAnimated) obsIn.flags |= fields::kObsAnimated;
+                obsIn.flags |= fields::kObsRuntimeLoaded;
+                if (cls.spec->flags & fields::kFieldHasUnit) obsIn.flags |= fields::kObsUnitKnown;
+                if (cls.spec->flags & fields::kFieldHasMin) obsIn.flags |= fields::kObsHasMin;
+                if (cls.spec->flags & fields::kFieldHasMax) obsIn.flags |= fields::kObsHasMax;
+                if (cls.spec->flags & fields::kFieldIsInteger) obsIn.flags |= fields::kObsIsInteger;
+                if (obs.availability != "missing-value") obsIn.flags |= fields::kObsValuePresent;
+                if (obs.availability == "available") obsIn.flags |= fields::kObsValueValid;
+            }
+            fields::FieldDescriptorOut desc{};
+            fields::planFieldReadBatch(std::span<const fields::FieldObserveInput>(&obsIn, 1u),
+                                       std::span<fields::FieldDescriptorOut>(&desc, 1u));
+            const auto avail = static_cast<fields::FieldAvailability>(desc.availability);
             out.kind = FrameValue::Kind::Object;
             out.objectVal.clear();
             out.objectVal.reserve(20);
             field(out, "owner", row.owner);
             field(out, "field", row.id);
-            if (!cls.supported) {
+            if (!desc.schemaAvailable) {
                 field(out, "epoch", epoch);
                 field(out, "observedFrame", observedFrame);
-                const bool missing = obs.availability == "missing-owner";
+                const bool missing = (avail == fields::FieldAvailability::MissingOwner ||
+                                      avail == fields::FieldAvailability::AmbiguousOwner);
                 if (!missing) field(out, "revision", nullptr);
-                field(out, "availability", obs.availability);
+                field(out, "availability", fields::availabilityName(avail));
                 if (!missing) field(out, "schemaAvailable", false);
                 return;
             }
@@ -847,8 +872,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 field(out, "label", name ? "Name" : "Visible");
                 field(out, "type", name ? "string" : "boolean");
                 field(out, "unit", nullptr);
-                field(out, "access", "read-write");
-                field(out, "phase", "authoring");
+                field(out, "access", fields::accessName(static_cast<fields::FieldAccess>(desc.access)));
+                field(out, "phase", fields::phaseName(static_cast<fields::FieldPhase>(desc.phase)));
                 field(out, "value", obs.rawValue);
                 field(out, "epoch", epoch);
                 field(out, "revision", generation);
@@ -861,25 +886,26 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     auto& choices = field(out, "enum", reply::array(obs.choices.size()));
                     for (const auto& choice : obs.choices) reply::item(choices, choice);
                 }
-                const bool known = spec.flags & fields::kFieldHasUnit;
+                const bool known = desc.unitKnown != 0u;
                 if (known) field(out, "unit", spec.unit);
                 else field(out, "unit", nullptr);
                 field(out, "unitKnown", known);
-                field(out, "access", cls.isReadWrite ? "read-write" : "read-only");
-                field(out, "phase", cls.isReadWrite ? "authoring" : "current");
+                field(out, "access", fields::accessName(static_cast<fields::FieldAccess>(desc.access)));
+                field(out, "phase", fields::phaseName(static_cast<fields::FieldPhase>(desc.phase)));
                 field(out, "epoch", epoch);
                 field(out, "observedFrame", observedFrame);
-                if (cls.isReadWrite) field(out, "revision", generation);
+                if (desc.outFlags & (1u << 3)) field(out, "revision", generation);
                 else field(out, "revision", nullptr);
                 field(out, "schemaAvailable", true);
-                field(out, "runtimeLoaded", true);
-                if (spec.flags & fields::kFieldHasMin) field(out, "minimum", spec.minVal);
-                if (spec.flags & fields::kFieldHasMax) field(out, "maximum", spec.maxVal);
-                if (spec.flags & fields::kFieldIsInteger) field(out, "integer", true);
-                if (!cls.unavailableReason.empty()) field(out, "writeUnavailable", cls.unavailableReason);
-                if (obs.availability == "available") field(out, "value", obs.rawValue);
+                field(out, "runtimeLoaded", desc.runtimeLoaded != 0u);
+                if (desc.outFlags & (1u << 0)) field(out, "minimum", desc.minVal);
+                if (desc.outFlags & (1u << 1)) field(out, "maximum", desc.maxVal);
+                if (desc.outFlags & (1u << 2)) field(out, "integer", true);
+                const char* wu = fields::writeUnavailableName(static_cast<fields::WriteUnavailableReason>(desc.writeUnavailable));
+                if (wu && *wu) field(out, "writeUnavailable", wu);
+                if (desc.outFlags & (1u << 4)) field(out, "value", obs.rawValue);
             }
-            field(out, "availability", obs.availability);
+            field(out, "availability", fields::availabilityName(avail));
         };
     };
 
@@ -1743,6 +1769,209 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             commitAuthorEnvelope(ownerG, std::move(afterEnv));
             return {true, "AuthorData saved"};
         });
+
+    // =========================================================================
+    // 14. Scene Control Programs (`programs.*` — single canonical registration)
+    // =========================================================================
+    auto hasAnyProgram = [&scene]() -> bool {
+        for (const auto& [_, env] : scene.authorData().all()) {
+            for (const auto& [__, rec] : env.records) {
+                if (rec.kind == "opaque" && rec.format == "frame.scene-control") return true;
+            }
+        }
+        return false;
+    };
+    auto hostPrograms = [state]() -> const HostProgramRuntime* {
+        const auto* rt = state->viewport.programs.get();
+        return (rt && rt->isAvailable && rt->isAvailable()) ? rt : nullptr;
+    };
+
+    bus.registerCommand(
+        {"programs.describe", "Describe Scene Control execution and native host capabilities without running source", {}},
+        [hostPrograms](const CommandArgs&) -> CommandResult {
+            if (const auto* rt = hostPrograms()) {
+                const bool inlineMode = rt->isPlayerInline && rt->isPlayerInline();
+                const bool winVis = rt->isWindowVisible && rt->isWindowVisible();
+                const u32 panels = rt->mountedPanelCount ? rt->mountedPanelCount() : 0u;
+                const auto modes = [] { return reply::list(std::array{"auto", "overlay", "window"}); };
+                const auto contexts = [] { return reply::list(std::array{"main", "named-worker"}); };
+                return CommandResult::fields({{"format", "frame.scene-control"}, {"version", 1},
+                    {"capabilities", reply::record({{"version", 1}, {"contexts", contexts()}, {"arbitraryJavaScript", true},
+                        {"sandboxed", false}, {"mainDOM", true}, {"coreAccess", true}, {"managedResources", true},
+                        {"jobExecution", true}, {"structuredCloneMessaging", true}, {"panel", true}, {"surfaces", true},
+                        {"surfaceModes", modes()}, {"multipleOverlays", true}, {"multipleWindows", true}, {"fullscreen", true},
+                        {"customAttributes", false}, {"fieldSubscriptions", true}, {"frameLifecycle", true}, {"testCopies", false}})},
+                    {"player", reply::record({{"active", inlineMode}, {"inlineMode", inlineMode},
+                        {"export", "scene.export (.exe, .html)"}})},
+                    {"declarative", reply::record({{"available", true}, {"widgets", reply::list(std::array{"slider", "toggle", "button"})}})},
+                    {"managed", reply::record({{"available", true}, {"runtime", "webview2"}, {"lazy", true},
+                        {"contexts", contexts()}, {"portableApi", "ctx.api.call / transform.setLiveBatch"}})},
+                    {"panel", reply::record({{"available", true}, {"open", winVis},
+                        {"panels", panels},
+                        {"register", R"(ctx.control.register(mount, {id, mode: "auto"|"overlay"|"window", anchor, x, y, right, bottom, width, height, zIndex, visible, title, resizable, background, defaultNavigation}))"}})},
+                    {"surfaces", reply::record({{"available", true}, {"modes", modes()}, {"multipleOverlays", true},
+                        {"multipleWindows", true}, {"fullscreen", true}, {"command", "programs.surfaces"}})},
+                    {"subscriptions", reply::record({{"subscribe", "ctx.subscribe(filter, handler) -> unsubscribe"},
+                        {"payload", "{ type, reason, revision, frame, playing, history, objects, poses, fields }"}})},
+                    {"lifecycle", reply::record({{"hooks", "ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or activate return hooks"}})},
+                    {"sourceExecution", true}});
+            }
+            return CommandResult::fields({{"format", "frame.scene-control"}, {"version", 1},
+                {"declarative", reply::record({{"available", true}, {"widgets", reply::list(std::array{"slider", "toggle", "button"})}})},
+                {"managed", reply::record({{"available", false}, {"reason", "No JavaScript/Worker runtime is attached"}})},
+                {"panel", reply::record({{"available", false}})}, {"surfaces", reply::record({{"available", false}})},
+                {"sourceExecution", false}});
+        });
+
+    std::vector<CommandParamSchema> surfaceParams = {{"action", ArgType::String, false}, {"id", ArgType::String, false},
+          {"mode", ArgType::String, false}, {"anchor", ArgType::String, false},
+          {"x", ArgType::Any, false}, {"y", ArgType::Any, false}, {"right", ArgType::Any, false}, {"bottom", ArgType::Any, false},
+          {"width", ArgType::Any, false}, {"height", ArgType::Any, false},
+          {"minWidth", ArgType::Any, false}, {"minHeight", ArgType::Any, false},
+          {"maxWidth", ArgType::Any, false}, {"maxHeight", ArgType::Any, false},
+          {"zIndex", ArgType::Any, false}, {"visible", ArgType::Bool, false},
+          {"title", ArgType::String, false}, {"resizable", ArgType::Bool, false}, {"background", ArgType::String, false}};
+
+    bus.registerCommand(
+        {"programs.panel", "Inspect, open, focus, close or configure Scene Control panel or surface", surfaceParams},
+        [hostPrograms](const CommandArgs& args) -> CommandResult {
+            const auto* actP = CommandBus::getArg<std::string>(args, "action");
+            const std::string act = (actP && !actP->empty()) ? *actP : "inspect";
+            const auto* idP = CommandBus::getArg<std::string>(args, "id");
+            std::string cmdErr;
+            if (scene_control::validateControlCommand("panel", act, idP && !idP->empty(), cmdErr) !=
+                scene_control::ControlStatus::Ok) {
+                return {false, cmdErr};
+            }
+            const auto* rt = hostPrograms();
+            if (!rt) {
+                if (act == "inspect")
+                    return CommandResult::fields({{"available", false}, {"open", false}, {"panels", 0}, {"mode", "auto"},
+                        {"fullscreen", false}, {"surfaces", reply::array()}, {"reason", "No Scene Control panel host is attached"}});
+                return {false, "UNAVAILABLE: No Scene Control panel host is attached"};
+            }
+            const bool hasPatch = args.size() > static_cast<size_t>(actP != nullptr) + (idP != nullptr);
+            if (!idP && !hasPatch) {
+                if (act == "open" || act == "focus") {
+                    if (!rt->openDefaultWindow || !rt->openDefaultWindow()) {
+                        return {false, "Failed to open WebView2 Scene Control window"};
+                    }
+                } else if (act == "close") {
+                    if (rt->closeDefaultWindow) rt->closeDefaultWindow();
+                }
+                if (!rt->isStarted || !rt->isStarted()) {
+                    return CommandResult::fields({{"available", true},
+                        {"open", rt->isWindowVisible && rt->isWindowVisible()},
+                        {"panels", rt->mountedPanelCount ? rt->mountedPanelCount() : 0u},
+                        {"mode", "auto"},
+                        {"fullscreen", rt->isFullscreen && rt->isFullscreen()},
+                        {"surfaces", reply::array()}, {"runtimeReady", false}});
+                }
+            }
+            if (!rt->ensureLiveRuntime || !rt->ensureLiveRuntime() || !rt->requestCommand) {
+                return {false, "WebView2 runtime unavailable"};
+            }
+            return rt->requestCommand("panel", args, 6000u);
+        });
+
+    surfaceParams.insert(surfaceParams.begin() + 2, {"enabled", ArgType::Bool, false});
+    bus.registerCommand(
+        {"programs.surfaces", "Manage unlimited Scene Control inline overlays and external windows", std::move(surfaceParams)},
+        [hostPrograms](const CommandArgs& args) -> CommandResult {
+            const auto* actP = CommandBus::getArg<std::string>(args, "action");
+            const std::string act = (actP && !actP->empty()) ? *actP : "list";
+            const auto* idP = CommandBus::getArg<std::string>(args, "id");
+            const auto* rt = hostPrograms();
+            if (!rt) {
+                if (act == "list")
+                    return CommandResult::fields({{"available", false}, {"fullscreen", false}, {"surfaces", reply::array()},
+                        {"reason", "No Scene Control panel host is attached"}});
+                if (act == "inspect")
+                    return CommandResult::fields({{"available", false}, {"open", false}, {"panels", 0},
+                        {"mode", "auto"}, {"fullscreen", false}, {"surfaces", reply::array()}});
+                if (act != "open" && act != "focus" && act != "close" && act != "update" && act != "remove" && act != "fullscreen")
+                    return {false, "Unsupported surface action: " + act};
+                return {false, "UNAVAILABLE: No Scene Control panel host is attached"};
+            }
+            std::string cmdErr;
+            if (scene_control::validateControlCommand("surfaces", act, idP && !idP->empty(), cmdErr) !=
+                scene_control::ControlStatus::Ok) {
+                return {false, cmdErr};
+            }
+            if (act == "fullscreen") {
+                if (const auto* en = CommandBus::getArg<bool>(args, "enabled"); en && rt->setFullscreen) {
+                    rt->setFullscreen(*en);
+                }
+                return CommandResult::fields({{"fullscreen", rt->isFullscreen && rt->isFullscreen()}});
+            }
+            if (!rt->isStarted || !rt->isStarted()) {
+                if (act == "list") {
+                    return CommandResult::fields({{"fullscreen", rt->isFullscreen && rt->isFullscreen()}, {"surfaces", reply::array()}});
+                }
+                if (act == "inspect") {
+                    if (idP && !idP->empty()) return CommandResult::data({});
+                    return CommandResult::fields({{"open", false}, {"panels", 0}, {"mode", "auto"},
+                        {"fullscreen", rt->isFullscreen && rt->isFullscreen()}, {"surfaces", reply::array()}});
+                }
+                if (act == "remove") {
+                    return CommandResult::fields({{"id", *idP}, {"removed", false}});
+                }
+                return {false, "Unknown Scene Control surface: " + *idP};
+            }
+            if (!rt->ensureLiveRuntime || !rt->ensureLiveRuntime() || !rt->requestCommand) {
+                return {false, "WebView2 runtime unavailable"};
+            }
+            return rt->requestCommand("surfaces", args, 6000u);
+        });
+
+    auto makeProgramHandler = [hostPrograms, hasAnyProgram](std::string_view op, u32 timeoutMs) {
+        return [hostPrograms, hasAnyProgram, op, timeoutMs](const CommandArgs& args) -> CommandResult {
+            const auto* rt = hostPrograms();
+            if (!rt) {
+                if (op == "status") {
+                    return CommandResult::fields({{"available", false}, {"runtime", "unavailable"},
+                        {"instances", reply::array()}, {"contexts", reply::array()},
+                        {"reason", "No JavaScript/Worker runtime is attached"}});
+                }
+                return {false, "UNAVAILABLE: Managed Scene Control requires an attached JavaScript/Worker runtime; persisted source remains inert"};
+            }
+            const bool started = rt->isStarted && rt->isStarted();
+            if (op == "status" && !started && !hasAnyProgram()) {
+                return rt->idleStatus ? rt->idleStatus() : CommandResult::fields({{"available", true}, {"runtime", "webview2"},
+                    {"ready", false}, {"open", false}, {"panels", 0}, {"instances", reply::array()}, {"contexts", reply::array()}});
+            }
+            if (op == "job" || op == "terminateContext") {
+                if (!started) return {false, "Scene Control runtime is not started"};
+            } else if (!rt->ensureLiveRuntime || !rt->ensureLiveRuntime()) {
+                return {false, "WebView2 runtime unavailable"};
+            }
+            if (!rt->requestCommand) return {false, "WebView2 runtime unavailable"};
+            return rt->requestCommand(op, args, timeoutMs);
+        };
+    };
+
+    bus.registerCommand(
+        {"programs.status", "Inspect managed Scene Control runtime availability without executing source",
+         {{"owner", ArgType::String, false}, {"id", ArgType::String, false}}}, makeProgramHandler("status", 6000u));
+    bus.registerCommand(
+        {"programs.start", "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
+         {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, makeProgramHandler("start", 8000u));
+    bus.registerCommand(
+        {"programs.stop", "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
+         {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, makeProgramHandler("stop", 8000u));
+    bus.registerCommand(
+        {"programs.restart", "Managed Scene Control lifecycle (requires an attached JavaScript/Worker runtime)",
+         {{"owner", ArgType::String, true}, {"id", ArgType::String, true}}}, makeProgramHandler("restart", 8000u));
+    bus.registerCommand(
+        {"programs.invoke", "Invoke a managed program method (requires an attached JavaScript/Worker runtime)",
+         {{"owner", ArgType::String, true}, {"id", ArgType::String, true},
+          {"method", ArgType::String, true}, {"args", ArgType::Any, false}}}, makeProgramHandler("invoke", 8000u));
+    bus.registerCommand(
+        {"programs.job", "Read a managed program job (requires an attached JavaScript/Worker runtime)",
+         {{"jobId", ArgType::String, true}}}, makeProgramHandler("job", 5000u));
+    bus.registerCommand(
+        {"programs.terminateContext", "Terminate a managed Worker (requires an attached JavaScript/Worker runtime)",
+         {{"context", ArgType::String, true}}}, makeProgramHandler("terminateContext", 5000u));
 }
 
 } // namespace frame::editor::ai_detail

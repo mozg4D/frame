@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-Z6vksgFRE5y8exhYMppAdUKgqQWV6wAGlNLxXGnZk3c=">
-<meta name="frame-version" content="2026 30 dec 08:30">
+<meta name="frame-wasm" content="sha256-LkLAg6r12ophkeehl6bLeoBs/Blwy/2L5jHhpVf5tOo=">
+<meta name="frame-version" content="2026 30 dec 09:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13018,131 +13018,35 @@ const FramePluginRecords=(()=>{
 
 // Strict known plugin-tag parameters used by native HASH validation and restore.
 const FramePluginTags=(()=>{
-  const record=v=>!!v&&typeof v==='object'&&!Array.isArray(v),badKey=k=>!k.trim()||!k.isWellFormed()||['__proto__','prototype','constructor'].includes(k);
+  const record=v=>!!v&&typeof v==='object'&&!Array.isArray(v);
   function params(spec, values = {}, bestEffort = false) {
-    if (!record(values)) throw Error('Invalid plugin tag parameters');
-    const fields = spec.fields || {},
-      out = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, Array.isArray(v) ? v[0] : v]));
-    for (const [k, v] of Object.entries(values)) {
-      if (!Object.hasOwn(fields, k)) {
-        if (bestEffort) continue;
-        throw Error('Unknown plugin tag parameter: ' + k);
-      }
-      const f = fields[k], r = spec.ranges?.[k], o = spec.fieldOptions?.[k];
-      if (Array.isArray(f) ? !f.includes(v) : typeof v !== typeof f ||
-          typeof v === 'number' && !Number.isFinite(v)) {
-        if (bestEffort && Array.isArray(f) && typeof v === typeof f[0])
-          continue;
-        throw Error('Invalid plugin tag parameter: ' + k);
-      }
-      if (r && (r.min !== undefined && v < r.min || r.max !== undefined &&
-            v > r.max || r.int && !Number.isInteger(v)))
-        throw Error('Plugin tag parameter outside range: ' + k);
-      if (o && typeof v === 'number' && (o.minimum !== undefined && v < o.minimum ||
-            o.maximum !== undefined && v > o.maximum || o.integer && !Number.isSafeInteger(v)))
-        throw Error('Plugin tag parameter outside range: ' + k);
-      out[k] = v;
-    }
-    return out;
+    if (!record(spec) || !record(values)) throw Error('Invalid plugin tag parameters');
+    const res = globalThis.frameWasm.pluginContract(2, { decl: spec, values, bestEffort: !!bestEffort });
+    if (res.status !== 0) throw Error(res.error || 'Invalid plugin tag parameters');
+    return res.params;
+  }
+  function meta(tag) {
+    if (!record(tag)) throw Error('Invalid plugin tag declaration');
+    let res;
+    try { res = globalThis.frameWasm.pluginContract(1, { tag }); }
+    catch (e) { throw Error(e?.message || 'Invalid plugin tag declaration'); }
+    if (res.status !== 0) throw Error(res.error || 'Invalid plugin tag declaration');
+    return res.meta;
   }
   function fields(input) {
     if (input === undefined) return {};
-    if (!record(input))
-      throw Error('Invalid plugin tag fields');
-    const out = {};
-    for (const [key, value] of Object.entries(input)) {
-      if (badKey(key)) throw Error('Invalid plugin tag field key');
-      const scalar = v => typeof v === 'number' && Number.isFinite(v) || typeof v === 'boolean',
-        choice = v => typeof v === 'string' && v.length > 0 && v.isWellFormed() ||
-        typeof v === 'number' && Number.isFinite(v);
-      if (!(scalar(value) || Array.isArray(value) && value.length > 0 &&
-            value.every(choice) && new Set(value).size === value.length &&
-            value.every(v => typeof v === typeof value[0])))
-        throw Error('Invalid plugin tag field: ' + key);
-      out[key] = Array.isArray(value) ? value.slice() : value;
-    }
-    return out;
+    if (!record(input)) throw Error('Invalid plugin tag fields');
+    return meta({ fields: input }).fields;
   }
   function fieldOptions(defined, input) {
     if (input === undefined) return {};
     if (!record(input)) throw Error('Invalid plugin tag field options');
-    const out = {};
-    for (const [key, o] of Object.entries(input)) {
-      if (!Object.hasOwn(defined, key) || !record(o) || Object.keys(o).some(
-          k => !['unit', 'minimum', 'maximum', 'integer', 'visibleWhen'].includes(k)
-        ) || o.unit !== undefined && (typeof o.unit !== 'string' ||
-            !o.unit.isWellFormed()) || o.integer !== undefined && typeof o.integer !== 'boolean' ||
-          ['minimum', 'maximum'].some(k => o[k] !== undefined && (typeof defined[key] !== 'number' ||
-              !Number.isFinite(o[k]))) || o.integer && typeof defined[key] !== 'number' ||
-          o.minimum !== undefined && o.maximum !== undefined && o.minimum > o.maximum)
-        throw Error('Invalid plugin tag field option: ' + key);
-      const entry = { ...o };
-      if (o.visibleWhen !== undefined) {
-        const w = o.visibleWhen, hasEq = Object.hasOwn(w, 'equals'), hasIn = Object.hasOwn(w, 'in');
-        if (!record(w) || Object.keys(w).some(k => !['field', 'equals', 'in'].includes(k)) ||
-            typeof w.field !== 'string' || w.field === key || !Object.hasOwn(defined, w.field) ||
-            hasEq === hasIn)
-          throw Error('Invalid plugin tag visibleWhen: ' + key);
-        const ref = defined[w.field],
-          validVal = v => Array.isArray(ref) ?
-          ref.includes(v) : typeof v === typeof ref && (typeof v !== 'number' || Number.isFinite(v));
-        if (hasEq) {
-          if (!validVal(w.equals))
-            throw Error('Invalid plugin tag visibleWhen value: ' + key);
-          entry.visibleWhen = { field: w.field, equals: w.equals };
-        } else {
-          if (!Array.isArray(w.in) || !w.in.length || !w.in.every(validVal))
-            throw Error('Invalid plugin tag visibleWhen value: ' + key);
-          entry.visibleWhen = { field: w.field, in: w.in.slice() };
-        }
-      }
-      out[key] = entry;
-    }
-    return out;
+    return meta({ fields: defined, fieldOptions: input }).fieldOptions;
   }
   function vectors(defined, input) {
     if (input === undefined) return [];
-    if (!Array.isArray(input))
-      throw Error('Invalid plugin tag vectors');
-    const used = new Set(), out = [];
-    for (const v of input) {
-      if (!record(v) || Object.keys(v).some(k => !['label', 'unit', 'fields'].includes(k)) ||
-          typeof v.label !== 'string' || !v.label.trim() ||
-          !v.label.isWellFormed() || v.unit !== undefined && (typeof v.unit !== 'string' ||
-            !v.unit.isWellFormed()) || !Array.isArray(v.fields) ||
-          v.fields.length !== 3 || v.fields.some(k => typeof k !== 'string' ||
-            !Object.hasOwn(defined, k) || typeof defined[k] !== 'number' || used.has(k)) ||
-          new Set(v.fields).size !== 3)
-        throw Error('Invalid plugin tag vector');
-      for (const k of v.fields) used.add(k);
-      out.push({
-          label: v.label, ...v.unit !== undefined ? { unit: v.unit }: {}, fields: v.fields.slice()
-        });
-    }
-    return out;
-  }
-  function meta(tag) {
-    if (!record(tag)) throw Error('Invalid plugin tag declaration');
-    if (tag.ranges !== undefined)
-      throw Error('Plugin tag ranges are unsupported; use fieldOptions');
-    if (tag.multiple !== undefined && typeof tag.multiple !== 'boolean')
-      throw Error('Invalid plugin tag multiple flag');
-    if (tag.inherit !== undefined && !['none', 'nearest', 'additive'].includes(tag.inherit))
-      throw Error('Invalid plugin tag inherit policy');
-    const f = fields(tag.fields), opts = fieldOptions(f, tag.fieldOptions), vecs =
-      vectors(f, tag.vectors), ranges = {}, units = {};
-    for (const [k, o] of Object.entries(opts)) {
-      if (o.unit !== undefined) units[k] = o.unit;
-      const r = {
-        ...o.minimum !== undefined ? { min: o.minimum }: {},
-        ...o.maximum !== undefined ? { max: o.maximum }: {}, ...o.integer ? { int: true }: {}
-      };
-      if (Object.keys(r).length) ranges[k] = r;
-    }
-    return {
-      fields: f, fieldOptions: opts, ranges, units, vectors: vecs, multiple: !!tag.multiple,
-      inherit: tag.inherit || 'none'
-    };
+    if (!Array.isArray(input)) throw Error('Invalid plugin tag vectors');
+    return meta({ fields: defined, vectors: input }).vectors;
   }
   function declaration(tag){return meta(tag).fields;}
   return {params,fields,fieldOptions,vectors,meta,declaration};
@@ -13354,17 +13258,16 @@ const FrameAuthorData=(()=>{
    // Unchanged live owners and reinstated snapshots already contain every
    // reservation unless later edits left a new inactive identity behind.
    if ((!previous || target === previous) && includesReservations(target, ids)) return target;
-   const live = new Set(target?.records.map(r => r.id) || []),
-     retired = [
-     ...new Set([
-         ...ids || [],
-         ...target?.retired || [],
-         ...previous?.retired || [],
-         ...previous?.records.map(r => r.id) || []
-       ])
-   ].filter(id => !live.has(id));
-   if (!target && !retired.length) return null;
-   return envelope({ ...target || empty(), ...retired.length ? { retired }: {} });
+   const res = globalThis.frameWasm.fieldDescriptorBatch(1, {
+     target: target || null,
+     current: previous || null,
+     allocated: ids ? [...ids] : []
+   });
+   if (res.status !== 0) error(res.error || 'Invalid author history', res.status === 3 ? 'LIMIT_EXCEEDED' : 'INVALID_ARGUMENT');
+   if (!res.hasEnvelope) return null;
+   const next = copyJson(res.envelope, true);
+   admitted.add(next);
+   return next;
  }
  function restoreNodes(target, current) {
    const old = new Map(current.map(n => [n.nativeHash, n]));
@@ -13860,29 +13763,38 @@ const FrameFields=(()=>{
   }
   else{if(!scalar(definition))return unavailable;type=typeof definition;}
   if(FramePlugins.referenceField(source.type,key))return unavailable;
-  const option=FrameParameters.options(source.type,key),animated=!!frameGetTrack(n.id,field)?.keys.size,writable=option?.access==='read-write'&&!animated;
+  const option=FrameParameters.options(source.type,key),animated=!!frameGetTrack(n.id,field)?.keys.size;
+  const d=own(data(n,'params'),key);
+  const valPresent=!!d;
+  const valValid=valPresent&&Object.hasOwn(d,'value')&&!!d.enumerable&&scalar(d.value)&&(choices?choices.includes(d.value):typeof d.value===type);
+  const obsFlags=8|(option?.access==='read-write'?16:0)|(animated?32:0)|
+    ((source.plugin?data(source.plugin,'loaded')===true:true)?64:0)|
+    (option?.unit!==undefined?128:0)|(option?.minimum!==undefined?256:0)|
+    (option?.maximum!==undefined?512:0)|(option?.integer?1024:0)|
+    (valPresent?2048:0)|(valValid?4096:0);
+  const vk=choices?3:(type==='number'?0:type==='boolean'?1:2);
+  const desc=globalThis.frameWasm.fieldDescriptorBatch(0,[{minVal:option?.minimum??0,maxVal:option?.maximum??0,flags:obsFlags,valueKind:vk}])[0];
   const result = {
     id: field,
     label: key,
     type,
     ...choices ? { enum: choices }: {},
-    unit: option?.unit ?? null,
-    unitKnown: option?.unit !== undefined,
-    access: writable ? 'read-write' : 'read-only',
-    phase: writable ? 'authoring' : 'current',
+    unit: desc.unitKnown ? option.unit : null,
+    unitKnown: desc.unitKnown,
+    access: desc.access,
+    phase: desc.phase,
     epoch: observation.epoch,
     observedFrame: observation.observedFrame,
-    revision: writable ? FrameAuthorData.generation : null,
-    schemaAvailable: true,
-    runtimeLoaded: source.plugin ? data(source.plugin, 'loaded') === true : true,
-    ...option?.minimum !== undefined ? { minimum: option.minimum }: {},
-    ...option?.maximum !== undefined ? { maximum: option.maximum }: {},
-    ...option?.integer ? { integer: true }: {},
-    ...animated && option?.access === 'read-write' ? { writeUnavailable: 'animated-field' }: {}
+    revision: desc.hasRevision ? FrameAuthorData.generation : null,
+    schemaAvailable: desc.schemaAvailable,
+    runtimeLoaded: desc.runtimeLoaded,
+    ...desc.hasMin ? { minimum: desc.minVal }: {},
+    ...desc.hasMax ? { maximum: desc.maxVal }: {},
+    ...desc.isInteger ? { integer: true }: {},
+    ...desc.writeUnavailable ? { writeUnavailable: desc.writeUnavailable }: {}
   };
-  const d=own(data(n,'params'),key);if(!d)return {...result,availability:'missing-value'};
-  if(!Object.hasOwn(d,'value')||!d.enumerable||!scalar(d.value)||(choices?!choices.includes(d.value):typeof d.value!==type))return {...result,availability:'invalid-value'};
-  return {...result,value:d.value,availability:'available'};
+  if (!desc.emitValue) return { ...result, availability: desc.availability };
+  return { ...result, value: d.value, availability: desc.availability };
  }
  function read(owner, field, index = null, observation = context()) {
    const n = FrameAuthorData.resolveOwner(owner, index), state = descriptor(n, field, observation);
@@ -14071,7 +13983,7 @@ const FrameFields=(()=>{
 })();
 
 const FrameDocumentation=(()=>{
- const normalize=text=>{if(typeof text!=='string')throw Error('Invalid documentation text');return text.trim()?text:'';};
+ const normalize=text=>{if(typeof text!=='string')throw Error('Invalid documentation text');const empty=globalThis.frameWasm?.isReady?.()?globalThis.frameWasm.docSession(0,text):!text.trim();return empty?'':text;};
  const merge = (current, incoming, mapping) => {
    current = normalize(current);
    incoming = normalize(incoming);
@@ -14261,17 +14173,12 @@ const FramePlugins=(()=>{
       createMesh:options=>window.frameEngine.publishPluginMesh(options),
       records: hash => own(hash).pluginRecords || {},
       setRecord: (hash, key, type, value) => {
-        if (!/^[0-9a-f]{32}$/.test(key) || ![0, 3, 4, 5, 6, 7].includes(type))
-          throw Error('Invalid plugin record');
-        if (Object.hasOwn(entry.manifest.recordTypes || {}, key) && entry.manifest.recordTypes[key] !== type)
-          throw Error('Wrong plugin HASH record type');
-        const data = type === 7 ? value : Array.from(value);
-        if (type === 7 ? typeof data !== 'string' :
-            data.some(v => type === 4 ?
-              !/^[0-9a-f]{32}$/.test(v) : typeof v !== 'number' || !Number.isFinite(v) ||
-              type === 0 && (!Number.isInteger(v) || v < 0 || v > 255) ||
-              type === 3 && (!Number.isInteger(v) || v < 0 || v > 0xffffffff)))
-          throw Error('Invalid plugin record value');
+        const data = type === 7 ? value : (value != null && typeof value[Symbol.iterator] === 'function' ? Array.from(value) : null);
+        const recCheck = globalThis.frameWasm.pluginContract(3, {
+          key: typeof key === 'string' ? key : '', type,
+          recordTypes: entry.manifest.recordTypes, value: data
+        });
+        if (recCheck.status !== 0) throw Error(recCheck.error || 'Invalid plugin record');
         const target = own(hash), prior = target.pluginRecords?.[key];
         (target.pluginRecords ??= {})[key] = { type, value: data };
         if (!frameUITransaction && (prior?.type !== type || frameValueKey(prior.value) !== frameValueKey(
@@ -14339,67 +14246,17 @@ let creating=Promise.resolve();
         const r = await fetch(frameResourceURL(url));
         if (!r.ok) throw Error('Plugin manifest HTTP ' + r.status);
         const manifest = await r.json();
-        if (!/^[a-z0-9][a-z0-9-]*$/.test(manifest.id) || manifest.id !== expected ||
-            typeof manifest.name !== 'string' || !Array.isArray(manifest.objects) ||
-            new Set(manifest.objects.map(o => o.type)).size !== manifest.objects.length)
-          throw Error('Invalid plugin manifest');
-        if (manifest.recordTypes !== undefined && (!manifest.recordTypes ||
-              typeof manifest.recordTypes !== 'object' || Array.isArray(manifest.recordTypes) ||
-              Object.entries(manifest.recordTypes).some(
-              ([key, type]) => !/^[0-9a-f]{32}$/.test(key) || ![0, 3, 4, 5, 6, 7].includes(type)
-            )))
-          throw Error('Invalid plugin record types');
-        if (manifest.assets !== undefined && (!Array.isArray(manifest.assets) ||
-              manifest.assets.some(p => typeof p !== 'string')))
-          throw Error('Invalid plugin assets');
+        const mfCheck = globalThis.frameWasm.pluginContract(0, {
+          manifest, expectedDirId: expected, canonical: true,
+          existingObjectTypes: Object.keys(definitions),
+          existingTagKinds: Object.keys(tagDefinitions)
+        });
+        if (mfCheck.status !== 0) throw Error(mfCheck.error || 'Invalid plugin manifest');
         for (const asset of manifest.assets || []) local(url, asset);
         const entry = {
           manifest, url, module: local(url, manifest.module), icon: local(url, manifest.icon),
           loaded: false, pending: null
         };
-        if (manifest.tags !== undefined && (!Array.isArray(manifest.tags) ||
-              manifest.tags.some(
-              t => !t || !/^[a-z][a-z0-9_-]*$/.test(t.kind) || t.kind === 'quad_patch' || tagDefinitions[t.kind] ||
-                typeof t.name !== 'string' || !t.name.trim() || typeof t.text !== 'string' ||
-                t.text.length > 2
-            ) || new Set(manifest.tags.map(t => t.kind)).size !== manifest.tags.length))
-          throw Error('Invalid plugin tags');
-        for (const t of manifest.tags || []) FramePluginTags.declaration(t);
-        for (const object of manifest.objects) {
-          if (!/^[a-z][a-z0-9_]*$/.test(object.type) || definitions[object.type] ||
-              typeof object.name !== 'string' || !object.name.trim() ||
-              !object.fields || typeof object.fields !== 'object' || Array.isArray(object.fields))
-            throw Error('Invalid plugin object type');
-          FrameParameters.validateOptions(object.fields, object.fieldOptions);
-          if (object.disable !== undefined && typeof object.disable !== 'boolean')
-            throw Error('Invalid plugin disable control');
-          if (object.textFields !== undefined && (!Array.isArray(object.textFields) ||
-                object.textFields.some(k => typeof k !== 'string' || typeof object.fields[k] !== 'string')))
-            throw Error('Invalid plugin text fields');
-          if (object.breakAfter !== undefined && (!Array.isArray(object.breakAfter) ||
-                object.breakAfter.some(k => typeof k !== 'string' || !Object.hasOwn(object.fields, k))))
-            throw Error('Invalid plugin spacing');
-          if (object.parameterResets !== undefined) {
-            if (!object.parameterResets || typeof object.parameterResets !== 'object' ||
-                Array.isArray(object.parameterResets))
-              throw Error('Invalid plugin parameter resets');
-            for (const [key, patch] of Object.entries(object.parameterResets)) {
-              if (!Object.hasOwn(object.fields, key) || !patch || typeof patch !== 'object' ||
-                  Array.isArray(patch) || Object.entries(patch).some(
-                  ([k, v]) => !Object.hasOwn(object.fields, k) || typeof v !== typeof object.fields[k] ||
-                    typeof v === 'number' && !Number.isFinite(v)
-                ))
-                throw Error('Invalid plugin parameter reset');
-            }
-          }
-          for (const value of Object.values(object.fields))
-            if (!(typeof value === 'number' && Number.isFinite(value) ||
-                typeof value === 'boolean' || typeof value === 'string' ||
-                Array.isArray(value) && value.length && value.every(
-                v => typeof v === 'string' || typeof v === 'number'
-              )))
-            throw Error('Invalid plugin field');
-        }
         entries.set(manifest.id, entry);
         for (const t of manifest.tags || []) {
           const m = FramePluginTags.meta(t);
@@ -14436,11 +14293,8 @@ let creating=Promise.resolve();
         const response = await fetch(frameResourceURL(new URL('plugins/index.json', location.href)));
         if (!response.ok) throw Error('Plugin catalogue HTTP ' + response.status);
         const paths = await response.json();
-        if (!Array.isArray(paths) || paths.length > 256 || new Set(paths).size !== paths.length ||
-            paths.some(path => typeof path !== 'string' || !/^([a-z0-9][a-z0-9-]*)\/plugin\.json$/.test(
-              path
-            )))
-          throw Error('Invalid plugin catalogue');
+        const catCheck = globalThis.frameWasm.pluginContract(6, paths);
+        if (catCheck.status !== 0) throw Error(catCheck.error || 'Invalid plugin catalogue');
         return installed = (await Promise.all(paths.map(async path => {
                 try {
                   return await discover(path.split('/')[0]); } catch (error) {
@@ -14471,16 +14325,10 @@ let creating=Promise.resolve();
     const pending=(async()=>{
       const response=await fetch(frameResourceURL(new URL('icons.json',base)),background?{priority:'low'}:undefined);
       if(!response.ok)throw Error('Plugin icon catalogue HTTP '+response.status);
-      const rows=await response.json(),ids=new Set();
-      if(!Array.isArray(rows)||rows.length>256)throw Error('Invalid plugin icon catalogue');
-      return rows.map(row=>{
-        if (!row || typeof row.id !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(row.id) ||
-            ids.has(row.id) || typeof row.name !== 'string' || !row.name.trim() ||
-            typeof row.icon !== 'string' || !row.icon.startsWith(row.id + '/') ||
-            !row.icon.endsWith('.svg'))
-          throw Error('Invalid plugin icon entry');
-        ids.add(row.id);return {id:row.id,name:row.name,icon:local(base,row.icon)};
-      });
+      const rows=await response.json();
+      const icCheck=globalThis.frameWasm.pluginContract(7,rows);
+      if(icCheck.status!==0)throw Error(icCheck.error||'Invalid plugin icon catalogue');
+      return rows.map(row=>({id:row.id,name:row.name,icon:local(base,row.icon)}));
     })();
     iconCataloguePending=pending;pending.catch(()=>{if(iconCataloguePending===pending)iconCataloguePending=null;});return pending;
   }
@@ -14621,37 +14469,31 @@ let creating=Promise.resolve();
     if (typeof enabled !== 'boolean' || !Array.isArray(targets) || !targets.length ||
         targets.some(n => !n || !Array.isArray(n.tags)))
       throw Error('Invalid plugin tag targets');
-    if (!enabled && changes !== undefined)
-      throw Error('Removing a tag cannot set parameters');
-    const spec = tagDefinitions[kind], uid = options?.uid, add = !!options?.add;
-    if (uid !== undefined && (typeof uid !== 'string' || !/^[0-9a-f]{32}$/.test(uid)))
-      throw Error('Invalid plugin tag UID');
     if (options?.add !== undefined && typeof options.add !== 'boolean')
       throw Error('Invalid plugin tag add option');
-    if (add && (!enabled || !spec.multiple || uid !== undefined))
-      throw Error('Adding another tag instance requires a multiple-instance tag');
-    if (changes !== undefined) FramePluginTags.params(spec, changes);
-    return [...new Set(targets)].map(n => {
-        if (enabled) {
-          if (add)
-            return {
-            n, tag: null, params: FramePluginTags.params(spec, changes ?? {}), changed: true, add: true
-          };
-          const tag = uid !== undefined ? n.tags.find(t => t.kind === kind && t.uid === uid) :
-            n.tags.find(t => t.kind === kind);
-          if (uid !== undefined && !tag)
-            throw Error('Plugin tag instance not found: ' + uid);
-          const params = FramePluginTags.params(spec, { ...tag?.params, ...changes });
-          return {
-            n, tag, params, changed: !tag || Object.keys(params).some(k => params[k] !== tag.params[k])
-          };
-        }
-        const tag = uid !== undefined ? n.tags.find(t => t.kind === kind && t.uid === uid) :
-          n.tags.find(t => t.kind === kind);
-        return {
-          n, tag, uid, params: null, changed: uid !== undefined ? !!tag : n.tags.some(t => t.kind === kind)
-        };
-      });
+    const spec = tagDefinitions[kind], uid = options?.uid, add = !!options?.add;
+    const uniq = [...new Set(targets)], existing = [];
+    for (let ti = 0; ti < uniq.length; ti++) {
+      for (const t of uniq[ti].tags) {
+        if (t && t.kind === kind) existing.push({ targetIndex: ti, kind: t.kind, uid: t.uid || '', params: t.params || {} });
+      }
+    }
+    const res = globalThis.frameWasm.pluginContract(4, {
+      decl: spec, kind, targetCount: uniq.length, enabled, add,
+      ...(uid !== undefined ? { uid } : {}),
+      ...(changes !== undefined ? { changes } : {}),
+      existing
+    });
+    if (res.status !== 0) throw Error(res.error || 'Invalid plugin tag parameters');
+    return res.plan.map(step => {
+      const n = uniq[step.targetIndex];
+      const tag = step.matchedTag >= 0 ? n.tags.find(t => t.kind === kind && (existing[step.matchedTag].uid ? t.uid === existing[step.matchedTag].uid : true)) || null : null;
+      if (enabled) {
+        if (add) return { n, tag: null, params: step.params, changed: true, add: true };
+        return { n, tag, params: step.params, changed: step.action !== 0 };
+      }
+      return { n, tag, uid, params: null, changed: step.action === 3 };
+    });
   }
   function setTags(targets, kind, enabled, changes, options = {}) {
     const plan = tagPlan(targets, kind, enabled, changes, options);
@@ -15156,6 +14998,10 @@ return entry.pending;
 
 // Scene-owned interfaces support legacy default panels plus unlimited chromeless inline overlays and external windows.
 function runControlCommand(control,op,{action,id,enabled,...patch},fail=(code,msg)=>{throw TypeError(msg);}){
+ if(globalThis.frameWasm?.isReady?.()){
+  const chk=globalThis.frameWasm.sceneControl(0,{op,action:action||'',hasId:!!id});
+  if(chk.status!==0)return fail('INVALID_ARGUMENT',chk.error);
+ }
  if(op==='panel'){
   action=action||'inspect';
   if(!['inspect','open','focus','close'].includes(action))return fail('INVALID_ARGUMENT','Invalid Scene Control panel action: '+action);
@@ -15202,6 +15048,23 @@ const FrameSceneControl=(()=>{
   function validateOpts(raw,isPatch=false){
    if(raw===undefined||raw===null)return {};
    if(typeof raw!=='object'||Array.isArray(raw))throw TypeError('Scene Control surface options must be an object');
+   if(globalThis.frameWasm?.isReady?.()){
+    const known=['id','defaultNavigation','mode','anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight','zIndex','visible','resizable','title','background'];
+    const filtered={};
+    for(const k of known){
+     if(k in raw&&raw[k]!==undefined){
+      const v=raw[k],t=typeof v;
+      if(t==='function'||t==='symbol'||t==='bigint'||(v!==null&&t==='object'))
+       throw TypeError('Invalid Scene Control surface option: '+k);
+      filtered[k]=v;
+     }
+    }
+    let res;
+    try{res=globalThis.frameWasm.sceneControl(1,{opts:filtered,isPatch});}
+    catch(e){throw TypeError(e?.message||'Invalid Scene Control surface options');}
+    if(res.status!==0)throw TypeError(res.error||'Invalid Scene Control surface options');
+    return res.normalized;
+   }
    const out={};
    if('id' in raw&&raw.id!==undefined){
     if(isPatch)throw TypeError('Surface id cannot be changed');
@@ -15265,6 +15128,9 @@ const FrameSceneControl=(()=>{
    return out;
   }
   function computeOverlayRect(cfg,vpW,vpH,autoW,autoH){
+   if(globalThis.frameWasm?.isReady?.()){
+    return globalThis.frameWasm.sceneControl(2,{cfg,vpW,vpH,autoW,autoH});
+   }
    const anchor=cfg.anchor||'top-left';
    const hasX=typeof cfg.x==='number',hasY=typeof cfg.y==='number',hasR=typeof cfg.right==='number',hasB=typeof cfg.bottom==='number';
    const xOff=hasX?cfg.x:0,yOff=hasY?cfg.y:0;
@@ -16193,6 +16059,17 @@ function createSceneProgramRuntime(services) {
     if(j.error)j.bytes+=2*(j.error.message.length+j.error.code.length);
     retainedBytes+=j.bytes;
     if (retainedBytes<=historyBytes) return;
+    if (globalThis.frameWasm?.isReady?.()) {
+      const done=[], sizes=[];
+      for (const [id,old] of jobs) if (old!==j&&old.finishedAt!==null) { done.push([id,old]); sizes.push(old.bytes); }
+      sizes.push(j.bytes);
+      const evict=globalThis.frameWasm.sceneControl(4,{budget:historyBytes,sizes});
+      for (let k=0;k<evict&&k<done.length;k++) {
+        jobs.delete(done[k][0]);
+        retainedBytes-=done[k][1].bytes;
+      }
+      return;
+    }
     for (const [id,old] of jobs) {
       if (old===j||old.finishedAt===null) continue;
       jobs.delete(id);
@@ -16547,6 +16424,10 @@ function createSceneProgramPlans(services){
      if (r.payload.version !== 1)
        error('UNSUPPORTED_VERSION', 'Unsupported Scene Control descriptor version');
      const d = r.payload.data;
+     if (globalThis.frameWasm?.isReady?.()) {
+       const dc = globalThis.frameWasm.sceneControl(3, d);
+       if (dc.status !== 0) error('INVALID_DESCRIPTOR', dc.error || 'Invalid Scene Control descriptor');
+     }
      shape(d, ['source', 'context', 'start', 'imports', 'bindings', 'params']);
      const selectedContext = d.context === undefined ? 'main' : d.context;
      if (typeof selectedContext !== 'string' || !context.test(selectedContext) ||
@@ -39204,7 +39085,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
       f64(v){grow(8);d.setFloat64(o,+v,true);o+=8;},
       v3(p){grow(24);d.setFloat64(o,+(p?.[0]??0),true);d.setFloat64(o+8,+(p?.[1]??0),true);d.setFloat64(o+16,+(p?.[2]??0),true);o+=24;},
       raw(b){if(b?.byteLength){grow(b.byteLength);buf.set(b instanceof Uint8Array?b:new Uint8Array(b.buffer,b.byteOffset,b.byteLength),o);o+=b.byteLength;}},
-      u64(v){grow(8);const b=BigInt(Math.max(0,Math.trunc(Number(v)||0)));d.setUint32(o,Number(b&0xffffffffn),true);d.setUint32(o+4,Number((b>>32n)&0xffffffffn),true);o+=8;},
+      u64(v){grow(8);const b=typeof v==='bigint'?(v<0n?0n:(v>0xffffffffffffffffn?0xffffffffffffffffn:v)):BigInt(Math.max(0,Number.isFinite(Number(v))?Math.trunc(Number(v)):0));d.setUint32(o,Number(b&0xffffffffn),true);d.setUint32(o+4,Number((b>>32n)&0xffffffffn),true);o+=8;},
       pad8(){while(o&7)this.u8(0);},
       block(b,count=b.length,size=b.byteLength){
         grow(4+size);this.u32(count);
@@ -45250,6 +45131,149 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const status=r.u32(),error=r.str(),fl=r.u8();
       const resources=r.strList(),plugins=r.strList(),stock=r.strList();
       return {status,error,needCar:(fl&1)!==0,needHuman:(fl&2)!==0,resources,plugins,stock};
+    },
+    docSession(op,opts={}){
+      requireReady();stats.pureAnimOps++;
+      const code=op>>>0,w=Writer(128);
+      if(code===0){
+        const s=typeof opts==='string'?opts:String(opts?.text??'');
+        w.tag('DS00');w.u32(s.length);
+        for(let i=0;i<s.length;i++)w.u16(s.charCodeAt(i));
+      }else if(code===1){
+        w.tag('DS01');w.u32(opts.subOp>>>0);w.str(opts.a??'');w.str(opts.b??'');
+      }else if(code===2){
+        const fl=(opts.childOpen?1:0)|(opts.portReady?2:0)|(opts.sealed?4:0)|(opts.acknowledged?8:0)|
+                 (opts.invalid?16:0)|(opts.mode==='replace'?32:0)|(opts.ackOk?64:0);
+        w.tag('DS02');w.u8(opts.action>>>0);w.u8(fl);w.u16(0);
+        w.u32(opts.activeSealId>>>0);w.u32(opts.nextSealId>>>0);w.u32(opts.reqSealId>>>0);
+        w.str(opts.expectedEpoch??'');w.str(opts.ackVer??'');w.str(opts.liveVer??'');w.str(opts.liveEpochOrReason??'');
+      }else if(code===3){
+        const spans=opts.spans||[];
+        w.tag('DS03');w.u32(opts.remoteOffset>>>0);w.u32(opts.remoteRemoved>>>0);w.u32(opts.remoteInserted>>>0);
+        w.u32(spans.length);
+        for(const sp of spans){w.u32(sp.offset>>>0);w.u32(sp.removedLen>>>0);w.u32(sp.insertedLen>>>0);}
+      }else throw Error('Unsupported docSession op');
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_doc_session_v1(code,p,n),w.finish()));
+      if(code===0){r.expectTag('DSR0');return r.u32()!==0;}
+      if(code===1){
+        r.expectTag('DSR1');
+        if((opts.subOp>>>0)===0){const ok=r.u32()!==0,revision=Number(r.u64()),epoch=r.str();return {ok,epoch,revision};}
+        return r.u32()!==0;
+      }
+      if(code===2){
+        r.expectTag('DSR2');
+        const status=r.u32(),fl=r.u8();r.u8();r.u8();r.u8();
+        const sealId=r.u32(),activeSealId=r.u32(),nextSealId=r.u32();
+        const expectedEpoch=r.str(),ackVersion=r.str(),invalidReason=r.str();
+        return {status,childOpen:(fl&1)!==0,portReady:(fl&2)!==0,sealed:(fl&4)!==0,acknowledged:(fl&8)!==0,
+                invalid:(fl&16)!==0,mode:(fl&32)?'replace':'save',sealId,activeSealId,nextSealId,expectedEpoch,ackVersion,invalidReason};
+      }
+      r.expectTag('DSR3');
+      const kc=r.u32(),ro=r.u32(),rr=r.u32(),ri=r.u32(),kept=new Array(kc);
+      for(let i=0;i<kc;i++)kept[i]={offset:r.u32(),removedLen:r.u32(),insertedLen:r.u32()};
+      return {kept,remote:{offset:ro,removedLen:rr,insertedLen:ri}};
+    },
+    pluginContract(op,reqOrBytes){
+      requireReady();stats.pureAnimOps++;
+      const raw=reqOrBytes instanceof Uint8Array;
+      if(!raw){
+        const stack=[reqOrBytes],seen=new Set();
+        while(stack.length){
+          const cur=stack.pop(),t=typeof cur;
+          if(t==='function'||t==='symbol'||t==='bigint')throw Error('Invalid plugin contract value');
+          if(!cur||t!=='object'||ArrayBuffer.isView(cur))continue;
+          if(seen.has(cur))continue;
+          seen.add(cur);
+          if(Array.isArray(cur)){for(let i=0;i<cur.length;i++)stack.push(cur[i]);}
+          else{for(const k of Object.keys(cur))stack.push(cur[k]);}
+        }
+      }
+      const bytes=raw?reqOrBytes:FrameHash.values.encode(reqOrBytes);
+      const out=callBytes((p,n)=>ex.frame_wasm_plugin_contract_v1(op>>>0,p,n),bytes);
+      return raw?out:FrameHash.values.decode(out);
+    },
+    sceneControl(op,opts={}){
+      requireReady();stats.pureAnimOps++;
+      const code=op>>>0;
+      if(code===0){
+        const w=Writer(64);
+        w.tag('SC00');w.u8(opts.hasId?1:0);w.u8(0);w.u16(0);w.str(opts.op??'');w.str(opts.action??'');
+        const r=Reader(callBytes((p,n)=>ex.frame_wasm_scene_control_v1(0,p,n),w.finish()));
+        r.expectTag('SCR0');return {status:r.u32(),error:r.str()};
+      }
+      if(code===1){
+        const raw=opts.fvBytes instanceof Uint8Array;
+        const fv=raw?opts.fvBytes:FrameHash.values.encode(opts.opts??null);
+        const w=Writer(16+fv.byteLength);
+        w.tag('SC01');w.u8(opts.isPatch?1:0);w.u8(0);w.u8(0);w.u8(0);w.u32(fv.byteLength);w.raw(fv);
+        const out=callBytes((p,n)=>ex.frame_wasm_scene_control_v1(1,p,n),w.finish());
+        return raw?out:FrameHash.values.decode(out);
+      }
+      if(code===2){
+        const modes={auto:0,overlay:1,window:2};
+        const anchors={'top-left':0,'top-center':1,'top-right':2,'center-left':3,center:4,'center-right':5,'bottom-left':6,'bottom-center':7,'bottom-right':8,stretch:9};
+        const cfg=opts.cfg||opts;
+        const fl=(typeof cfg.x==='number'?1:0)|(typeof cfg.y==='number'?2:0)|
+                 (typeof cfg.right==='number'?4:0)|(typeof cfg.bottom==='number'?8:0)|
+                 (cfg.width==='auto'?16:0)|(cfg.height==='auto'?32:0)|
+                 (typeof cfg.minWidth==='number'?64:0)|(typeof cfg.minHeight==='number'?128:0);
+        const fl2=(typeof cfg.maxWidth==='number'?1:0)|(typeof cfg.maxHeight==='number'?2:0);
+        const w=Writer(128);
+        w.tag('SC02');w.u8(Object.hasOwn(modes,cfg.mode)?modes[cfg.mode]:0);
+        w.u8(Object.hasOwn(anchors,cfg.anchor||'top-left')?anchors[cfg.anchor||'top-left']:0);w.u8(fl);w.u8(fl2);
+        w.f64(typeof cfg.x==='number'?cfg.x:0);w.f64(typeof cfg.y==='number'?cfg.y:0);
+        w.f64(typeof cfg.right==='number'?cfg.right:0);w.f64(typeof cfg.bottom==='number'?cfg.bottom:0);
+        w.f64(typeof cfg.width==='number'?cfg.width:0);w.f64(typeof cfg.height==='number'?cfg.height:0);
+        w.f64(typeof cfg.minWidth==='number'?cfg.minWidth:0);w.f64(typeof cfg.minHeight==='number'?cfg.minHeight:0);
+        w.f64(typeof cfg.maxWidth==='number'?cfg.maxWidth:0);w.f64(typeof cfg.maxHeight==='number'?cfg.maxHeight:0);
+        w.f64(opts.vpW??0);w.f64(opts.vpH??0);w.f64(opts.autoW??0);w.f64(opts.autoH??0);
+        const r=Reader(callBytes((p,n)=>ex.frame_wasm_scene_control_v1(2,p,n),w.finish()));
+        r.expectTag('SCR2');return {x:r.i32(),y:r.i32(),width:r.i32(),height:r.i32()};
+      }
+      if(code===3){
+        const raw=opts instanceof Uint8Array;
+        const fv=raw?opts:FrameHash.values.encode(opts);
+        const out=callBytes((p,n)=>ex.frame_wasm_scene_control_v1(3,p,n),fv);
+        return raw?out:FrameHash.values.decode(out);
+      }
+      if(code===4){
+        const sizes=opts.sizes||[],w=Writer(20+sizes.length*8);
+        w.tag('SC04');w.u64(opts.budget??(8*1024*1024));w.u32(sizes.length);w.u32(0);
+        for(const sz of sizes)w.u64(sz);
+        const r=Reader(callBytes((p,n)=>ex.frame_wasm_scene_control_v1(4,p,n),w.finish()));
+        r.expectTag('SCR4');return r.u32();
+      }
+      throw Error('Unsupported sceneControl op');
+    },
+    fieldDescriptorBatch(op,opts={}){
+      requireReady();stats.pureAnimOps++;
+      const code=op>>>0;
+      if(code===0){
+        const rows=Array.isArray(opts)?opts:(opts.rows||[]),w=Writer(8+rows.length*24);
+        w.tag('FD00');w.u32(rows.length);
+        for(const row of rows){w.f64(row.minVal??0);w.f64(row.maxVal??0);w.u32(row.flags>>>0);w.u32(row.valueKind>>>0);}
+        const r=Reader(callBytes((p,n)=>ex.frame_wasm_field_descriptor_batch_v1(0,p,n),w.finish()));
+        r.expectTag('FDR0');
+        const n=r.u32(),out=new Array(n);
+        const avN=['available','missing-owner','ambiguous-owner','unsupported-field','missing-value','invalid-value'];
+        const acN=['unsupported','read-only','read-write'],phN=['none','current','authoring'];
+        for(let i=0;i<n;i++){
+          const minVal=r.f64(),maxVal=r.f64();
+          const av=r.u8(),ac=r.u8(),ph=r.u8(),wu=r.u8(),sa=r.u8(),rl=r.u8(),uk=r.u8(),vk=r.u8();
+          const fl=r.u32();r.u32();
+          out[i]={availability:avN[av]||'unsupported-field',access:acN[ac]||'read-only',phase:phN[ph]||'current',
+                  writeUnavailable:wu===1?'animated-field':'',schemaAvailable:sa!==0,runtimeLoaded:rl!==0,unitKnown:uk!==0,
+                  valueKind:vk,hasMin:(fl&1)!==0,hasMax:(fl&2)!==0,isInteger:(fl&4)!==0,hasRevision:(fl&8)!==0,emitValue:(fl&16)!==0,minVal,maxVal};
+        }
+        return out;
+      }
+      if(code===1){
+        const raw=opts instanceof Uint8Array;
+        const fv=raw?opts:FrameHash.values.encode(opts);
+        const out=callBytes((p,n)=>ex.frame_wasm_field_descriptor_batch_v1(1,p,n),fv);
+        return raw?out:FrameHash.values.decode(out);
+      }
+      throw Error('Unsupported fieldDescriptorBatch op');
     }
   });
   globalThis.frameWasm=api;

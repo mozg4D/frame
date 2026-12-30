@@ -851,6 +851,82 @@ void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope 
     exchangeAuthorHistory(store, owner, restored);
 }
 
+AuthorStatus unionHistoryEnvelope(const FV* targetFv,
+                                  const FV* currentFv,
+                                  std::span<const std::string_view> allocatedIds,
+                                  bool& outHasEnvelope,
+                                  FV& outEnvelope,
+                                  std::string& outError) {
+    outHasEnvelope = false;
+    outEnvelope = FV{};
+    outError.clear();
+    const bool hasTarget  = targetFv && targetFv->kind != K::Null && targetFv->kind != K::Undefined;
+    const bool hasCurrent = currentFv && currentFv->kind != K::Null && currentFv->kind != K::Undefined;
+    if (hasTarget && !validateAuthorEnvelope(*targetFv, outError)) return AuthorStatus::InvalidArgument;
+    if (hasCurrent && !validateAuthorEnvelope(*currentFv, outError)) return AuthorStatus::InvalidArgument;
+
+    std::vector<std::string_view> liveIds;
+    if (hasTarget) {
+        if (const FV* recs = targetFv->findKey("records"); recs && recs->kind == K::Array) {
+            liveIds.reserve(recs->arrayVal.size());
+            for (const auto& r : recs->arrayVal) {
+                if (const FV* id = r.findKey("id"); id && id->kind == K::String) {
+                    liveIds.push_back(id->strVal);
+                }
+            }
+            heapSort(liveIds, [](std::string_view a, std::string_view b) { return a < b; });
+        }
+    }
+
+    std::vector<std::string_view> retired;
+    auto addRetired = [&](std::string_view id) {
+        if (id.empty()) return;
+        if (!std::binary_search(liveIds.begin(), liveIds.end(), id)) {
+            retired.push_back(id);
+        }
+    };
+    for (std::string_view id : allocatedIds) addRetired(id);
+    if (hasTarget) {
+        if (const FV* ret = targetFv->findKey("retired"); ret && ret->kind == K::Array) {
+            for (const auto& r : ret->arrayVal) if (r.kind == K::String) addRetired(r.strVal);
+        }
+    }
+    if (hasCurrent) {
+        if (const FV* ret = currentFv->findKey("retired"); ret && ret->kind == K::Array) {
+            for (const auto& r : ret->arrayVal) if (r.kind == K::String) addRetired(r.strVal);
+        }
+        if (const FV* recs = currentFv->findKey("records"); recs && recs->kind == K::Array) {
+            for (const auto& r : recs->arrayVal) {
+                if (const FV* id = r.findKey("id"); id && id->kind == K::String) addRetired(id->strVal);
+            }
+        }
+    }
+    heapSort(retired, [](std::string_view a, std::string_view b) { return a < b; });
+    retired.erase(std::unique(retired.begin(), retired.end()), retired.end());
+
+    if (!hasTarget && retired.empty()) return AuthorStatus::Ok;
+
+    u64 rev = 0u;
+    FV recs{};
+    recs.kind = K::Array;
+    if (hasTarget) {
+        if (const FV* rv = targetFv->findKey("revision")) asSafeNonNegInt(*rv, rev);
+        if (const FV* tr = targetFv->findKey("records"); tr && tr->kind == K::Array) recs = *tr;
+    }
+    FV retArr{};
+    if (!retired.empty()) {
+        retArr.kind = K::Array;
+        retArr.arrayVal.reserve(retired.size());
+        for (std::string_view id : retired) retArr.arrayVal.push_back(makeStrFv(std::string(id)));
+    }
+    FV next = envelopeFields(1u, rev, std::move(recs), std::move(retArr));
+    if (!validateAuthorJsonValue(next, outError)) return AuthorStatus::LimitExceeded;
+    if (!validateEnvelopeCore(next, outError)) return AuthorStatus::InvalidArgument;
+    outHasEnvelope = true;
+    outEnvelope = std::move(next);
+    return AuthorStatus::Ok;
+}
+
 AuthorStatus mergeAuthorEnvelopes(FV* current,
                                   FV* incoming,
                                   const StringMap& ownerMap,

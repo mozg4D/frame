@@ -519,6 +519,103 @@ FieldStatus validateWriteBatch(std::span<const FieldWriteCheckRow> rows, u32& ou
     return FieldStatus::Ok;
 }
 
+const char* availabilityName(FieldAvailability a) noexcept {
+    switch (a) {
+    case FieldAvailability::Available:        return "available";
+    case FieldAvailability::MissingOwner:     return "missing-owner";
+    case FieldAvailability::AmbiguousOwner:   return "ambiguous-owner";
+    case FieldAvailability::UnsupportedField: return "unsupported-field";
+    case FieldAvailability::MissingValue:     return "missing-value";
+    case FieldAvailability::InvalidValue:     return "invalid-value";
+    }
+    return "unsupported-field";
+}
+
+const char* accessName(FieldAccess a) noexcept {
+    switch (a) {
+    case FieldAccess::Unsupported: return "unsupported";
+    case FieldAccess::ReadOnly:    return "read-only";
+    case FieldAccess::ReadWrite:   return "read-write";
+    }
+    return "read-only";
+}
+
+const char* phaseName(FieldPhase p) noexcept {
+    switch (p) {
+    case FieldPhase::None:      return "none";
+    case FieldPhase::Current:   return "current";
+    case FieldPhase::Authoring: return "authoring";
+    }
+    return "current";
+}
+
+const char* writeUnavailableName(WriteUnavailableReason r) noexcept {
+    switch (r) {
+    case WriteUnavailableReason::None:          return "";
+    case WriteUnavailableReason::AnimatedField: return "animated-field";
+    }
+    return "";
+}
+
+void planFieldReadBatch(std::span<const FieldObserveInput> inputs,
+                        std::span<FieldDescriptorOut> outputs) noexcept {
+    const size_t n = std::min(inputs.size(), outputs.size());
+    for (size_t i = 0u; i < n; ++i) {
+        const FieldObserveInput& in = inputs[i];
+        FieldDescriptorOut out{};
+        const u32 f = in.flags;
+        if ((f & kObsOwnerMissing) != 0u) {
+            out.availability = static_cast<u8>(FieldAvailability::MissingOwner);
+            outputs[i] = out;
+            continue;
+        }
+        if ((f & kObsOwnerAmbiguous) != 0u) {
+            out.availability = static_cast<u8>(FieldAvailability::AmbiguousOwner);
+            outputs[i] = out;
+            continue;
+        }
+        if ((f & kObsSupported) == 0u) {
+            out.availability = static_cast<u8>(FieldAvailability::UnsupportedField);
+            outputs[i] = out;
+            continue;
+        }
+        out.schemaAvailable = 1u;
+        out.valueKind = static_cast<u8>(in.valueKind <= 3u ? in.valueKind : 2u);
+        if ((f & kObsIsMetadata) != 0u) {
+            out.availability = static_cast<u8>(FieldAvailability::Available);
+            out.access = static_cast<u8>(FieldAccess::ReadWrite);
+            out.phase = static_cast<u8>(FieldPhase::Authoring);
+            out.runtimeLoaded = 1u;
+            out.outFlags = (1u << 3) | (1u << 4); // hasRevision | emitValue
+            outputs[i] = out;
+            continue;
+        }
+        const bool declaredRW = (f & kObsDeclaredRW) != 0u;
+        const bool animated   = (f & kObsAnimated) != 0u;
+        const bool writable   = declaredRW && !animated;
+        out.access = static_cast<u8>(writable ? FieldAccess::ReadWrite : FieldAccess::ReadOnly);
+        out.phase  = static_cast<u8>(writable ? FieldPhase::Authoring : FieldPhase::Current);
+        out.writeUnavailable = static_cast<u8>((declaredRW && animated) ? WriteUnavailableReason::AnimatedField : WriteUnavailableReason::None);
+        out.runtimeLoaded = (f & kObsRuntimeLoaded) != 0u ? 1u : 0u;
+        out.unitKnown     = (f & kObsUnitKnown) != 0u ? 1u : 0u;
+        out.minVal        = in.minVal;
+        out.maxVal        = in.maxVal;
+        if ((f & kObsHasMin) != 0u)    out.outFlags |= (1u << 0);
+        if ((f & kObsHasMax) != 0u)    out.outFlags |= (1u << 1);
+        if ((f & kObsIsInteger) != 0u) out.outFlags |= (1u << 2);
+        if (writable)                  out.outFlags |= (1u << 3);
+        if ((f & kObsValuePresent) == 0u) {
+            out.availability = static_cast<u8>(FieldAvailability::MissingValue);
+        } else if ((f & kObsValueValid) == 0u) {
+            out.availability = static_cast<u8>(FieldAvailability::InvalidValue);
+        } else {
+            out.availability = static_cast<u8>(FieldAvailability::Available);
+            out.outFlags |= (1u << 4);
+        }
+        outputs[i] = out;
+    }
+}
+
 const char* statusErrorCode(FieldStatus status) {
     switch (status) {
     case FieldStatus::Ok:                 return nullptr;

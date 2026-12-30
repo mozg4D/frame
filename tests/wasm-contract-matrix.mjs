@@ -3169,6 +3169,115 @@ export async function wasmContractMatrix() {
     return { u7Exports: u7Exports.length, diffCount: diffRows.length, shareUrlLen: enc.url.length };
   });
 
+  await check('U9a portable Doc session/barrier/OT, plugin contract, Scene Control & field descriptor ABI', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    const u9Exports = [
+      'frame_wasm_doc_session_v1',
+      'frame_wasm_plugin_contract_v1',
+      'frame_wasm_scene_control_v1',
+      'frame_wasm_field_descriptor_batch_v1'
+    ];
+    for (const name of u9Exports) assert.equal(typeof ex[name], 'function', 'Missing U9a export ' + name);
+
+    // 1. docSession: UTF-16 whitespace, <epoch>:<revision>, barrier state machine & batch OT
+    assert.equal(core.docSession(0, ' \t\r\n\u00a0\u2003\u3000\ufeff'), true);
+    assert.equal(core.docSession(0, ' \u00a0ok'), false);
+    const parsed = core.docSession(1, { subOp: 0, a: 'ep-1:7', b: '' });
+    assert.deepEqual(parsed, { ok: true, epoch: 'ep-1', revision: 7 });
+    assert.equal(core.docSession(1, { subOp: 0, a: '0', b: '' }).ok, false);
+    assert.equal(core.docSession(1, { subOp: 1, a: 'ep-1:8', b: 'ep-1:7' }), true);
+    assert.equal(core.docSession(1, { subOp: 1, a: 'ep-2:0', b: 'ep-1:99' }), true);
+    assert.equal(core.docSession(2, { action: 0, childOpen: false, expectedEpoch: 'ep-1' }).status, 1);
+    const b1 = core.docSession(2, { action: 0, childOpen: true, portReady: true, expectedEpoch: 'ep-1' });
+    assert.equal(b1.status, 0);
+    assert.equal(b1.sealId, 1);
+    const b2 = core.docSession(2, { ...b1, action: 1, reqSealId: b1.sealId, ackOk: true, ackVer: 'ep-1:2', liveVer: 'ep-1:2', liveEpochOrReason: 'ep-1' });
+    assert.equal(b2.status, 0);
+    assert.equal(core.docSession(2, { ...b2, action: 2, reqSealId: b1.sealId, ackVer: b2.ackVersion, liveVer: 'ep-1:2' }).status, 0);
+    assert.equal(core.docSession(2, { ...b2, action: 2, reqSealId: b1.sealId, ackVer: b2.ackVersion, liveVer: 'ep-1:3' }).status, 3);
+    const ot = core.docSession(3, { remoteOffset: 0, remoteRemoved: 1, remoteInserted: 3, spans: [{ offset: 10, removedLen: 2, insertedLen: 4 }] });
+    assert.equal(ot.kept.length, 1);
+    assert.equal(ot.kept[0].offset, 12);
+    const otAmb = core.docSession(3, { remoteOffset: 5, remoteRemoved: 0, remoteInserted: 2, spans: [{ offset: 5, removedLen: 0, insertedLen: 1 }] });
+    assert.equal(otAmb.kept.length, 0);
+
+    // 2. pluginContract: manifest, tag declaration/params/plan, record value, catalogue, iconCatalogue, remap
+    const mfOk = core.pluginContract(0, {
+      manifest: { id: 'demo-kit', name: 'Demo', module: 'demo.js', icon: 'demo.svg', objects: [{ type: 'demo_box', name: 'Box', fields: { Size: 10 } }] },
+      expectedDirId: 'demo-kit', existingObjectTypes: ['cube'], existingTagKinds: []
+    });
+    assert.equal(mfOk.status, 0);
+    assert.notEqual(core.pluginContract(0, {
+      manifest: { id: 'demo-kit', name: 'Demo', module: 'demo.js', icon: 'demo.svg', objects: [{ type: 'cube', name: 'Dup', fields: { Size: 10 } }] },
+      expectedDirId: 'demo-kit', existingObjectTypes: ['cube'], existingTagKinds: []
+    }).status, 0);
+    const tagMeta = core.pluginContract(1, { tag: { fields: { Force: 10, Mode: ['A', 'B'] }, fieldOptions: { Force: { unit: 'N', minimum: 0 } }, multiple: true, inherit: 'additive' } });
+    assert.equal(tagMeta.status, 0);
+    assert.equal(tagMeta.meta.units.Force, 'N');
+    assert.equal(core.pluginContract(2, { decl: tagMeta.meta, values: { Force: 25, Mode: 'B' }, bestEffort: false }).params.Force, 25);
+    assert.notEqual(core.pluginContract(2, { decl: tagMeta.meta, values: { Force: -1 }, bestEffort: false }).status, 0);
+    assert.equal(core.pluginContract(3, { key: 'a'.repeat(32), type: 3, recordTypes: { ['a'.repeat(32)]: 3 }, value: [1, 2, 3] }).status, 0);
+    assert.equal(core.pluginContract(3, { key: 'a'.repeat(32), type: 5, recordTypes: { ['a'.repeat(32)]: 3 }, value: [1] }).status, 3);
+    const tp = core.pluginContract(4, { decl: tagMeta.meta, kind: 'force', targetCount: 1, enabled: true, add: true, changes: { Force: 50 }, existing: [] });
+    assert.equal(tp.status, 0);
+    assert.equal(tp.plan[0].action, 1);
+    assert.equal(core.pluginContract(6, ['demo-kit/plugin.json']).status, 0);
+    assert.notEqual(core.pluginContract(6, ['../bad/plugin.json']).status, 0);
+    assert.equal(core.pluginContract(7, [{ id: 'demo-kit', name: 'Demo', icon: 'demo-kit/icon.svg' }]).status, 0);
+    const rem = core.pluginContract(5, {
+      authoring: { plugin: { id: 'p', type: 't', params: { Target: 'a'.repeat(32) } }, instanceCloud: [{ source: 'a'.repeat(32) }] },
+      idMap: [['a'.repeat(32), 'b'.repeat(32)]], authorOwnerMap: [], rootRecordMap: [], hasRootMap: false, tagIdMap: [],
+      availablePluginRefFields: ['Target'], pluginAvailable: true, availableTagKinds: []
+    });
+    assert.equal(rem.status, 0);
+    assert.equal(rem.authoring.plugin.params.Target, 'b'.repeat(32));
+    assert.equal(rem.authoring.instanceCloud[0].source, 'b'.repeat(32));
+
+    // 3. sceneControl: command validation, surface options, overlay rect, descriptor, 8 MiB job trim
+    assert.equal(core.sceneControl(0, { op: 'panel', action: 'inspect', hasId: false }).status, 0);
+    assert.notEqual(core.sceneControl(0, { op: 'surfaces', action: 'update', hasId: false }).status, 0);
+    assert.notEqual(core.sceneControl(0, { op: 'bogus', action: 'inspect', hasId: false }).status, 0);
+    const optsOk = core.sceneControl(1, { opts: { id: 'hud-1', anchor: 'center', width: 200, height: 100, background: '#202020' }, isPatch: false });
+    assert.equal(optsOk.status, 0);
+    assert.notEqual(core.sceneControl(1, { opts: { background: '#000;evil{}' }, isPatch: false }).status, 0);
+    const rect = core.sceneControl(2, { cfg: { anchor: 'center', x: 10, y: -5, width: 200, height: 100 }, vpW: 801, vpH: 601, autoW: 0, autoH: 0 });
+    assert.deepEqual(rect, { x: 311, y: 246, width: 200, height: 100 });
+    assert.equal(core.sceneControl(3, { source: 0, context: 'main', start: 'ready' }).status, 0);
+    assert.notEqual(core.sceneControl(3, { source: -1, context: 'main' }).status, 0);
+    assert.equal(core.sceneControl(4, { budget: 8 * 1024 * 1024, sizes: [4 * 1024 * 1024, 4 * 1024 * 1024, 3 * 1024 * 1024] }), 1);
+    assert.notEqual(core.pluginContract(0, { manifest: { id: 'demo-kit' }, canonical: true }).status, 0);
+    assert.notEqual(core.pluginContract(3, { key: 'a'.repeat(32), type: 1e30, value: [1] }).status, 0);
+    assert.notEqual(core.pluginContract(4, { decl: tagMeta.meta, kind: 'force', targetCount: 1, enabled: true, existing: [{ targetIndex: -1, kind: 'force' }] }).status, 0);
+
+    // 4. fieldDescriptorBatch & authorHistoryUnion
+    const fd = core.fieldDescriptorBatch(0, [
+      { minVal: 0, maxVal: 180, flags: 8 | 16 | 64 | 128 | 256 | 512 | 2048 | 4096, valueKind: 0 },
+      { minVal: 0, maxVal: 180, flags: 8 | 16 | 32 | 64 | 2048 | 4096, valueKind: 0 },
+      { minVal: 0, maxVal: 0, flags: 1, valueKind: 0 }
+    ]);
+    assert.equal(fd[0].access, 'read-write');
+    assert.equal(fd[1].writeUnavailable, 'animated-field');
+    assert.equal(fd[2].availability, 'missing-owner');
+    const hu = core.fieldDescriptorBatch(1, { target: null, current: null, allocated: ['1'.repeat(32)] });
+    assert.equal(hu.status, 0);
+    assert.equal(hu.hasEnvelope, true);
+    assert.deepEqual(hu.envelope.retired, ['1'.repeat(32)]);
+
+    // 5. Loader parity + malformed/null fuzz guards on all 4 U9a exports
+    assert.equal(api.docSession(0, '   \u3000'), true);
+    assert.equal(api.sceneControl(4, { budget: 100, sizes: [60, 60] }), 1);
+    assert.equal(api.fieldDescriptorBatch(0, [{ minVal: 0, maxVal: 0, flags: 1, valueKind: 0 }])[0].availability, 'missing-owner');
+    assert.equal(ex.frame_wasm_doc_session_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_doc_session_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_plugin_contract_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_plugin_contract_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_scene_control_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_scene_control_v1(99, 0, 0), 0);
+    assert.equal(ex.frame_wasm_field_descriptor_batch_v1(0, 0, 0), 0);
+    assert.equal(ex.frame_wasm_field_descriptor_batch_v1(99, 0, 0), 0);
+    return { u9Exports: u9Exports.length, rectX: rect.x };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

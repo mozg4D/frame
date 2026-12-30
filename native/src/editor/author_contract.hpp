@@ -139,6 +139,13 @@ AuthorStatus preflightAuthorTransition(const AuthorEnvelope& before, const Autho
                                        std::string& error);
 void exchangeAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope& snapshot);
 void restoreAuthorHistory(AuthorDataStore& store, Guid128 owner, AuthorEnvelope snapshot);
+// Portable value-level history union matching FrameAuthorData.history across PWA and Desktop.
+AuthorStatus unionHistoryEnvelope(const hash::FrameValue* targetFv,
+                                  const hash::FrameValue* currentFv,
+                                  std::span<const std::string_view> allocatedIds,
+                                  bool& outHasEnvelope,
+                                  hash::FrameValue& outEnvelope,
+                                  std::string& outError);
 // Added owners have fresh GUIDs. A replacement includes the owner's entire reservation set.
 AuthorStatus preflightAuthorLedger(const AuthorDataStore& store, Guid128 owner, const AuthorEnvelope* replacement,
                                    std::span<const AuthorEnvelope* const> addedOwners, std::string& error);

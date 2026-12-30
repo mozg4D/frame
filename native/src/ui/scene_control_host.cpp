@@ -4,6 +4,7 @@
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/frame_ai_json.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/scene_control_contract.hpp"
 #include "io/hash_codec.hpp"
 
 #include <dwmapi.h>
@@ -65,9 +66,15 @@ bool recordIsReadySceneControl(const AuthorRecord& r, bool& outIsAnyProgram) {
     if (!r.rawDataValue.empty()) {
         hash::FrameValue val{};
         if (hash::decodeFrameValue(r.rawDataValue, val) && val.kind == hash::FrameValue::Kind::Object) {
+            std::string descErr;
+            if (editor::scene_control::validateSceneControlDescriptor(val, descErr) !=
+                editor::scene_control::ControlStatus::Ok) {
+                return false;
+            }
             if (const auto* st = val.findKey("start"); st && st->kind == hash::FrameValue::Kind::String) {
                 return st->strVal == "ready";
             }
+            return false;
         }
     }
     if (r.payload.find("\"ready\"") != std::string::npos && r.payload.find("\"start\"") != std::string::npos) {
@@ -1183,45 +1190,26 @@ struct DipRect {
 };
 
 DipRect computeOverlayRectDip(const NativeSurface& s, f64 vpW, f64 vpH) {
-    const f64 xOff = s.hasX ? s.x : 0.0;
-    const f64 yOff = s.hasY ? s.y : 0.0;
-    f64 w = 240.0;
-    if (s.anchor == "stretch" || (s.autoWidth && s.hasX && s.hasR)) {
-        w = std::max(1.0, vpW - xOff - (s.hasR ? s.right : 0.0));
-    } else {
-        w = s.autoWidth ? std::max(1.0, s.autoW > 0.0 ? s.autoW : 240.0) : s.width;
-    }
-    if (s.hasMinW) w = std::max(w, s.minW);
-    if (s.hasMaxW) w = std::min(w, s.maxW);
-    w = std::max(1.0, std::min(w, std::max(1.0, vpW)));
-
-    f64 h = 120.0;
-    if (s.anchor == "stretch" || (s.autoHeight && s.hasY && s.hasB)) {
-        h = std::max(1.0, vpH - yOff - (s.hasB ? s.bottom : 0.0));
-    } else {
-        h = s.autoHeight ? std::max(1.0, s.autoH > 0.0 ? s.autoH : 120.0) : s.height;
-    }
-    if (s.hasMinH) h = std::max(h, s.minH);
-    if (s.hasMaxH) h = std::min(h, s.maxH);
-    h = std::max(1.0, std::min(h, std::max(1.0, vpH)));
-
-    f64 left = xOff;
-    if (s.anchor.ends_with("-right")) {
-        left = vpW - w - (s.hasR ? s.right : xOff);
-    } else if (s.anchor == "center" || s.anchor.ends_with("-center")) {
-        left = std::round((vpW - w) * 0.5) + xOff;
-    }
-
-    f64 top = yOff;
-    if (s.anchor.starts_with("bottom-")) {
-        top = vpH - h - (s.hasB ? s.bottom : yOff);
-    } else if (s.anchor == "center" || s.anchor.starts_with("center-")) {
-        top = std::round((vpH - h) * 0.5) + yOff;
-    }
-
-    left = std::max(0.0, std::min(left, std::max(0.0, vpW - w)));
-    top  = std::max(0.0, std::min(top,  std::max(0.0, vpH - h)));
-    return {std::round(left), std::round(top), std::round(w), std::round(h)};
+    using namespace editor::scene_control;
+    SurfaceConfig cfg{};
+    cfg.flags = 0u;
+    cfg.flags2 = 0u;
+    if (!parseSurfaceAnchor(s.anchor, cfg.anchor)) cfg.anchor = SurfaceAnchor::TopLeft;
+    if (s.hasX) cfg.flags |= kSurfHasX;
+    if (s.hasY) cfg.flags |= kSurfHasY;
+    if (s.hasR) cfg.flags |= kSurfHasRight;
+    if (s.hasB) cfg.flags |= kSurfHasBottom;
+    if (s.autoWidth) cfg.flags |= kSurfWidthAuto;
+    if (s.autoHeight) cfg.flags |= kSurfHeightAuto;
+    if (s.hasMinW) cfg.flags |= kSurfHasMinW;
+    if (s.hasMinH) cfg.flags |= kSurfHasMinH;
+    if (s.hasMaxW) cfg.flags2 |= kSurfHasMaxW;
+    if (s.hasMaxH) cfg.flags2 |= kSurfHasMaxH;
+    cfg.x = s.x; cfg.y = s.y; cfg.right = s.right; cfg.bottom = s.bottom;
+    cfg.width = s.width; cfg.height = s.height;
+    cfg.minW = s.minW; cfg.minH = s.minH; cfg.maxW = s.maxW; cfg.maxH = s.maxH;
+    const OverlayRect r = computeOverlayRect(cfg, vpW, vpH, s.autoW, s.autoH);
+    return {static_cast<f64>(r.x), static_cast<f64>(r.y), static_cast<f64>(r.width), static_cast<f64>(r.height)};
 }
 
 void applySurfaceConfigFromJson(const FrameValue& sj, NativeSurface& s) {

@@ -31,35 +31,34 @@ public:
         return units <= doc::limit && utf16CodeUnitCount(added) <= doc::limit - units;
     }
 
-    static bool isWhitespaceOnly(std::string_view s) { return allWhitespaceClass(s, true); }
+    static bool isWhitespaceOnly(std::string_view s) { return doc::isWhitespaceOnlyUtf8(s); }
 
 private:
-    static bool allWhitespaceClass(std::string_view s, bool spaces) {
+    static bool containsWhitespaceUtf8(std::string_view s) {
         size_t i = 0u;
         while (i < s.size()) {
             const u8 b0 = static_cast<u8>(s[i]);
             if (b0 < 0x80u) {
-                if ((b0 == ' ' || (b0 >= '\t' && b0 <= '\r')) != spaces) return false;
+                if (doc::isWhitespaceCodePoint(b0)) return true;
                 ++i;
             } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < s.size()) {
-                const u32 cp = ((b0 & 0x1Fu) << 6u) | (static_cast<u8>(s[i + 1u]) & 0x3Fu);
-                if ((cp == 0x00A0u) != spaces) return false;
+                const u8 b1 = static_cast<u8>(s[i + 1u]);
+                if ((b1 & 0xC0u) != 0x80u) { ++i; continue; }
+                const u32 cp = ((b0 & 0x1Fu) << 6u) | (b1 & 0x3Fu);
+                if (cp >= 0x80u && doc::isWhitespaceCodePoint(cp)) return true;
                 i += 2u;
             } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < s.size()) {
-                const u32 cp = ((b0 & 0x0Fu) << 12u) |
-                               ((static_cast<u8>(s[i + 1u]) & 0x3Fu) << 6u) |
-                               (static_cast<u8>(s[i + 2u]) & 0x3Fu);
-                const bool isWs = (cp == 0x1680u) || (cp >= 0x2000u && cp <= 0x200Au) ||
-                                  (cp == 0x2028u) || (cp == 0x2029u) || (cp == 0x202Fu) ||
-                                  (cp == 0x205Fu) || (cp == 0x3000u) || (cp == 0xFEFFu);
-                if (isWs != spaces) return false;
+                const u8 b1 = static_cast<u8>(s[i + 1u]);
+                const u8 b2 = static_cast<u8>(s[i + 2u]);
+                if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) { ++i; continue; }
+                const u32 cp = ((b0 & 0x0Fu) << 12u) | ((b1 & 0x3Fu) << 6u) | (b2 & 0x3Fu);
+                if (cp >= 0x800u && doc::isWhitespaceCodePoint(cp)) return true;
                 i += 3u;
             } else {
-                if (spaces) return false;
                 ++i;
             }
         }
-        return true;
+        return false;
     }
 
 public:
@@ -77,6 +76,7 @@ public:
         ++epoch_;
         // An empty document can have an outstanding reader, too.
         ++revision_;
+        barrier_.onSceneReset();
     }
 
     void loadFromHash(std::string text) {
@@ -149,6 +149,9 @@ public:
     const std::string& text() const { return text_; }
     u64 epoch() const { return epoch_; }
     u64 revision() const { return revision_; }
+    std::string versionToken() const { return doc::formatVersionToken(std::to_string(epoch_), revision_); }
+    doc::DocBarrierState& barrier() { return barrier_; }
+    const doc::DocBarrierState& barrier() const { return barrier_; }
     size_t undoDepth() const { return undoStack_.size(); }
     size_t redoDepth() const { return redoStack_.size(); }
     static size_t utf16CodeUnitCount(std::string_view s) {
@@ -175,7 +178,7 @@ private:
     }
     void record(DocPatch p, f64 nowSec, std::string_view type) {
         using namespace doc::history;
-        const int kind = docEditKind(type, type == "insertText" && !allWhitespaceClass(p.inserted, false));
+        const int kind = docEditKind(type, type == "insertText" && containsWhitespaceUtf8(p.inserted));
         DocPatch* prev = undoStack_.empty() ? nullptr : &undoStack_.back();
         undoBytes_ += charge(p);
         if (prev && joinDocEdits(kind, lastKind_, (nowSec - lastEditSec_) * 1000,
@@ -234,6 +237,7 @@ private:
     int                     lastKind_ = 0;
     u64                     epoch_       = 1;
     u64                     revision_    = 0;
+    doc::DocBarrierState    barrier_{};
 };
 
 // =============================================================================
