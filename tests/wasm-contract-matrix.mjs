@@ -3583,6 +3583,67 @@ export async function wasmContractMatrix() {
     return { liveCommandBusVerified: true };
   });
 
+  await check('U12b unified portable Gizmo Math & Gesture Policy (zero-JSON WASM parity)', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    const tables = core.gizmoCanonicalTables();
+    assert.equal(tables.three.length, 13);
+    assert.equal(Object.keys(tables.curve).length, 7);
+    assert.equal(tables.curve.RZ.length, 33);
+
+    // D2 reflection signs
+    assert.deepEqual(core.gizmoReflectionSigns(false, true, [0, 10, 0], [0, -1, 0], [0, 0, 0], [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), [1, 1, 1]);
+    assert.deepEqual(core.gizmoReflectionSigns(true, false, [-1, 0, 2], [0, 0, -1], [0, 0, 0], [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), [-1, 1, 1]);
+
+    // Quant / Snap / Radial rotate steps
+    assert.equal(core.gizmoStep(3, 100, 1), 10);
+    assert.equal(core.gizmoStep(3, 250, 1), 5);
+    assert.equal(core.gizmoStep(3, 450, 1), 1);
+    assert.ok(Math.abs(core.gizmoStep(0, 0.5) - 10) < 1e-9);
+
+    // D10 Skew with 0.1 quant
+    const sk = core.gizmoSkewDelta([0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 0], [0.27, 0, 0], 1.0, true);
+    assert.equal(sk.valid, true);
+    assert.ok(Math.abs(sk.amount - 0.3) < 1e-12);
+    assert.ok(Math.abs(sk.delta[4] - 0.3) < 1e-12);
+
+    // D11 world-proportional uniform scale + zero-deadzone floor
+    const sc1 = core.gizmoScaleDelta(true, false, false, false, [0, 0, 0], [1, 0, 0], [0, 0, 0], [0, 0, 0], 10, 2, 0.01, 0, 10, 0, 0, 0, 0, -Math.SQRT2 * 2.5, 1.0);
+    assert.equal(sc1.valid, true);
+    assert.ok(Math.abs(sc1.factor - 1.5) < 1e-9);
+
+    // D13 drag threshold (2px plain mouse spline vs 6px other)
+    assert.equal(core.gestureDragThreshold(1, true, false, false, false, 0, 1), 2);
+    assert.equal(core.gestureDragThreshold(1, true, false, true, false, 0, 1), 6);
+    assert.equal(core.gestureDragThreshold(0, false, false, false, false, 0, 1), 6);
+
+    // D6 Alt+ScaleX -> GizmoSkew (9) vs Alt+ScaleUniform -> Marquee (2)
+    assert.equal(core.gesturePointerPriorityEx({ isAltDown: true, hitGizmoScaleAxis: true, pivotEdit: false }), 9);
+    assert.equal(core.gesturePointerPriorityEx({ isAltDown: true, hitGizmoScaleAxis: false, pivotEdit: false }), 2);
+
+    // D15 PivotKey focusLost rollback
+    const p1 = core.gesturePivotKey(0, false, false, null, 1.0);
+    assert.equal(p1.pivotEdit, true);
+    assert.equal(p1.held, true);
+    const p2 = core.gesturePivotKey(4, p1.pivotEdit, false, p1, 2.0);
+    assert.equal(p2.pivotEdit, false);
+    assert.equal(p2.held, false);
+
+    // D19 6-plane homogeneous marquee clip & native helper wireframe & bounds flash clip
+    const planes = [[1,0,0,1],[-1,0,0,1],[0,1,0,1],[0,-1,0,1],[0,0,1,-0.1],[0,0,-1,10]];
+    assert.equal(core.marqueeClip6P([-2,0,1,1],[2,0,1,1],planes), true);
+    assert.equal(core.marqueeClip6P([-2,2,1,1],[2,2,1,1],planes), false);
+    const light = core.nativeHelperShape(3, [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], 1.0, 16, 9);
+    assert.equal(light.points.length, 4);
+    assert.equal(light.edges.length, 3);
+    assert.ok(Math.abs(light.points[1][0] - 62) < 1e-9);
+    const flash = core.boundsFlashClip(
+      [[-0.4,-0.3,2,2],[0.4,-0.3,2,2],[-0.4,0.3,2,2],[0.4,0.3,2,2],
+       [-0.4,-0.3,3,3],[0.4,-0.3,3,3],[-0.4,0.3,3,3],[0.4,0.3,3,3]],
+      0.1, 10, 0, 0, 400, 200, 1, true);
+    assert.equal((flash.match(/M/g) || []).length, 12);
+    return { u12bVerified: true };
+  });
+
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

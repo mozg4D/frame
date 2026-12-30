@@ -1773,6 +1773,21 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.planBatch(', 'FrameWasmCore.commandCommitFailed('),
         'Compile nested dot/array-index reference paths, compute per-step lastUse and writeCount, and unify commit-failure rollback receipts.',
         'U4l', 'shared')
+    add('transform.set', 'portable Gizmo geometry, reflection, quant/snap, Skew/Scale/Rotate/Arrow delta, bounds flash, helpers and gesture policy',
+        locate(sources, 'editor/gizmo_math.cpp', 'buildProjectedGizmoShapes(', 'evalSkewDelta(', 'evalUniformScaleDelta(',
+               'clipProjectedBoundsFlash(', 'clipSegmentTo6Planes(', 'buildNativeHelperWireframe(') +
+        locate(sources, 'editor/gesture_session.cpp', 'PivotKeyState::onFocusLost(', 'computeDragThresholdPx(', 'resolvePointerPriorityEx(') +
+        locate(sources, 'editor/transform_gizmo.cpp', 'gizmo_math::buildProjectedGizmoShapes(', 'gizmo_math::evalSkewDelta(',
+               'gizmo_math::evalUniformScaleDelta(', 'pivotKey_.onFocusLost(') +
+        locate(sources, 'app_frame/viewport_bounds.cpp', 'gizmo_math::clipProjectedBoundsFlash(') +
+        locate(sources, 'app_frame/viewport_picking.cpp', 'gizmo_math::clipSegmentTo6Planes(') +
+        locate(sources, 'native/wasm/wasm_gizmo_gesture_api.cpp', 'frame_wasm_marquee_clip_6p_v1(',
+               'frame_wasm_bounds_flash_clip_v1(', 'frame_wasm_native_helper_v1(',
+               'frame_wasm_gizmo_math_v1(', 'frame_wasm_gesture_policy_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_marquee_clip_6p_v1(', 'ex.frame_wasm_bounds_flash_clip_v1(',
+               'ex.frame_wasm_native_helper_v1(', 'ex.frame_wasm_gizmo_math_v1(', 'ex.frame_wasm_gesture_policy_v1('),
+        'Share canonical 3D/flat-ortho gizmo geometry, reflection signs, quant/snap steps, Skew/Scale/Rotate/Arrow deltas, 6-plane bounds flash/marquee clipping, helper wireframes and P/L/threshold/Alt-Skew gesture policy across Desktop and PWA.',
+        'U12b', 'shared')
     add('api.batch', 'host result traversal, command execution and payload replay',
         locate(sources, WEB, 'function batchReference(', 'const plans=preflightBatch(a);', 'context.finishBatch(rolledBack)',
                'savedUIRedo = globalThis.frameSwapUIRedo(null)') +

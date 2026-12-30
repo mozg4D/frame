@@ -560,6 +560,42 @@ void collectMarqueeVisibleSplines(const SceneStore& scene,
         }
         if (std::find(ioHits.begin(), ioHits.end(), ids[i]) != ioHits.end()) continue;
 
+        // D19: Build 6 homogeneous frustum planes for the marquee rect and clip every cubic polyline chord!
+        const f64 vw = std::max<f64>(static_cast<f64>(viewW), 1.0);
+        const f64 vh = std::max<f64>(static_cast<f64>(viewH), 1.0);
+        const f64 aspect = vw / vh;
+        const f64 nx0 = (static_cast<f64>(rx0) / vw) * 2.0 - 1.0;
+        const f64 nx1 = (static_cast<f64>(rx1) / vw) * 2.0 - 1.0;
+        const f64 ny0 = (static_cast<f64>(ry0) / vh) * 2.0 - 1.0;
+        const f64 ny1 = (static_cast<f64>(ry1) / vh) * 2.0 - 1.0;
+        const bool ortho = cam.isOrtho();
+        const f64 focal = ortho ? (1.0 / std::max(cam.orthoHalfHeight(), 1e-12))
+                                : (1.0 / std::max(std::tan(static_cast<f64>(cam.fovYRad()) * 0.5), 1e-6));
+        const f64 nearP = static_cast<f64>(cam.nearPlane());
+        const f64 farP  = static_cast<f64>(cam.farPlane());
+        std::array<std::array<f64, 4>, 6> planes = {{
+            { focal / aspect, 0.0, -nx0, 0.0},
+            {-focal / aspect, 0.0,  nx1, 0.0},
+            {0.0,  focal,  ny1, 0.0},
+            {0.0, -focal, -ny0, 0.0},
+            {0.0, 0.0,  1.0, -nearP},
+            {0.0, 0.0, -1.0,  farP},
+        }};
+        if (ortho) {
+            for (int p = 0; p < 4; ++p) {
+                planes[p][3] = planes[p][2];
+                planes[p][2] = 0.0;
+            }
+        }
+        const Vec3d camPos = cam.positionWorld();
+        const Vec3d camR{cam.right().x, cam.right().y, cam.right().z};
+        const Vec3d camU{cam.up().x, cam.up().y, cam.up().z};
+        const Vec3d camF{cam.forward().x, cam.forward().y, cam.forward().z};
+        auto toView4 = [&](Vec3d wp) -> std::array<f64, 4> {
+            const Vec3d rel = wp - camPos;
+            return {dot(rel, camR), dot(rel, camU), dot(rel, camF), 1.0};
+        };
+
         const Mat4d& w = ws[i];
         bool hitSpline = false;
         for (const auto& v : sd->cage.vertices) {
@@ -571,19 +607,20 @@ void collectMarqueeVisibleSplines(const SceneStore& scene,
             }
         }
         if (!hitSpline) {
-            constexpr int kSteps = 8;
+            constexpr int kSteps = 12;
             for (const auto& seg : sd->cage.segments) {
                 if (seg.a >= sd->cage.vertices.size() || seg.b >= sd->cage.vertices.size()) continue;
                 const Vec3d& pa = sd->cage.vertices[seg.a].pos;
                 const Vec3d& pb = sd->cage.vertices[seg.b].pos;
-                for (int s = 1; s < kSteps; ++s) {
+                std::array<f64, 4> prev = toView4(w.transformPoint(pa));
+                for (int s = 1; s <= kSteps; ++s) {
                     const f64 t = static_cast<f64>(s) / static_cast<f64>(kSteps);
-                    Vec2f px{};
-                    if (cam.projectWorldToScreen(w.transformPoint(spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, t)), viewW, viewH, px) &&
-                        px.x >= rx0 && px.x <= rx1 && px.y >= ry0 && px.y <= ry1) {
+                    const std::array<f64, 4> cur = toView4(w.transformPoint(spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, t)));
+                    if (editor::gizmo_math::clipSegmentTo6Planes(prev, cur, planes)) {
                         hitSpline = true;
                         break;
                     }
+                    prev = cur;
                 }
                 if (hitSpline) break;
             }

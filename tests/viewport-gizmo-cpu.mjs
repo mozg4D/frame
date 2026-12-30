@@ -310,7 +310,7 @@ console.log(JSON.stringify({pass:true,checks:checks.length,names:checks,indexSHA
 // Selection bounds flash
 export async function selectionBoundsFlashChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractFunction(html,'projectedBoundsFlash'),checks=[],timings=[],test=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false,error:e.stack});}};
- const e={scene:{center:[0,0,0],scale:1},viewIndex:0,frameViewKind:i=>i===4?0:i,zoom:1,cameraFocal:()=>1,orbitOffset:[0,0,0],panX:0,panY:0,rotatePoint:p=>[p[0],p[1],3.2-p[2]]};vm.createContext(e);vm.runInContext(source,e);
+ const e={scene:{center:[0,0,0],scale:1},viewIndex:0,frameViewKind:i=>i===4?0:i,zoom:1,cameraFocal:()=>1,orbitOffset:[0,0,0],panX:0,panY:0,rotatePoint:p=>[p[0],p[1],3.2-p[2]],frameWasm:globalThis.frameWasm,FrameWasmCore:globalThis.frameWasm};vm.createContext(e);vm.runInContext(source,e);
  const rect={left:31,top:29,width:400,height:200},box=(min,max)=>({min,max}),run=(b,clip=[.1,10])=>e.projectedBoundsFlash(b,rect,clip),segments=d=>(d.match(/M[^M]+/g)||[]).map(s=>s.slice(1).split('L').map(p=>p.split(',').map(Number))),bounded=d=>{for(const line of segments(d))for(const p of line){assert.ok(p.every(Number.isFinite));assert.ok(p[0]>=-1e-8&&p[0]<=400+1e-8&&p[1]>=-1e-8&&p[1]<=200+1e-8,JSON.stringify(p));}};
  test('Visible box retains twelve original edges and exact local viewport projection',()=>{const d=run(box([-.4,-.3,2],[.4,.3,3]));assert.equal(segments(d).length,12);for(const [i,value]of segments(d)[0].flat().entries())assert.ok(Math.abs(value-[180,115,220,115][i])<1e-10);bounded(d);});
  test('Wholly behind camera boxes draw no mirrored feedback',()=>assert.equal(run(box([-.1,-.1,-3],[.1,.1,-2])),''));

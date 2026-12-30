@@ -5503,10 +5503,15 @@ int main(int argc, char** argv) {
                 compTopoDirty  = true;
             }
             gizmoOwnerWindowId = 0u;
+        } else if (gizmo.isUvProjectionDragging()) {
+            const Mat4d origP = gizmo.cancelUvProjectionDrag();
+            applyUvProjectionLiveOrUndo(uvProjectionTarget, uvProjDragBeforeHad, origP, uvProjDragBeforeHad, origP, false);
+            gizmoOwnerWindowId = 0u;
         } else if (gizmo.isDragging()) {
             gizmo.cancelDrag(scene);
             gizmoOwnerWindowId = 0u;
         }
+        gizmo.onFocusLost();
         marqueeDragging = false;
         for (auto& dw : detachedWindows) {
             dw.marqueeDragging = false;
@@ -6033,25 +6038,27 @@ int main(int argc, char** argv) {
                     const Vec3d camU{static_cast<f64>(targetCam.up().x),      static_cast<f64>(targetCam.up().y),      static_cast<f64>(targetCam.up().z)};
                     const Vec3d camF{static_cast<f64>(targetCam.forward().x), static_cast<f64>(targetCam.forward().y), static_cast<f64>(targetCam.forward().z)};
                     const f64 sign = (kin.keyPressed == VK_RIGHT || kin.keyPressed == VK_UP) ? 1.0 : -1.0;
-                    Mat4d worldDelta = Mat4d::identity();
+                    if (gizmo.lastGizmoOp() == editor::GizmoOp::Scale && gizmo.pivotEdit()) break;
+                    editor::gizmo_math::ArrowNudgeInput nudgeIn{};
+                    nudgeIn.op        = gizmo.lastGizmoOp();
+                    nudgeIn.pivot     = pivW;
+                    nudgeIn.sign      = sign;
+                    nudgeIn.maxExtent = maxSize;
+                    nudgeIn.minScale  = 0.001;
                     if (gizmo.lastGizmoOp() == editor::GizmoOp::Rotate) {
-                        const f64 ang = sign * mult * (kPiD / 180.0);
-                        worldDelta = Mat4d::mulAffine(Mat4d::translation(pivW),
-                                                      Mat4d::mulAffine(Mat4d::rotationAxisAngle(camF * -1.0, ang),
-                                                                       Mat4d::translation(pivW * -1.0)));
+                        nudgeIn.axis = camF * -1.0;
+                        nudgeIn.step = mult;
                     } else if (gizmo.lastGizmoOp() == editor::GizmoOp::Scale) {
-                        if (gizmo.pivotEdit()) break;
-                        const f64 factor = std::max(0.001, 1.0 + sign * step / maxSize);
-                        worldDelta = Mat4d::mulAffine(Mat4d::translation(pivW),
-                                                      Mat4d::mulAffine(Mat4d::scale({factor, factor, factor}),
-                                                                       Mat4d::translation(pivW * -1.0)));
+                        nudgeIn.axis = {1.0, 0.0, 0.0};
+                        nudgeIn.step = step;
                     } else {
-                        Vec3d dir = (kin.keyPressed == VK_LEFT)  ? (camR * -1.0)
-                                  : (kin.keyPressed == VK_RIGHT) ? camR
-                                  : (kin.keyPressed == VK_UP)    ? camU
-                                  : (camU * -1.0);
-                        worldDelta = Mat4d::translation(normalize(dir) * step);
+                        const Vec3d dir = (kin.keyPressed == VK_LEFT || kin.keyPressed == VK_RIGHT) ? camR : camU;
+                        nudgeIn.axis = normalize(dir);
+                        nudgeIn.step = step;
                     }
+                    const auto nudgeRes = editor::gizmo_math::computeArrowKeyDelta(nudgeIn);
+                    if (!nudgeRes.valid) break;
+                    const Mat4d worldDelta = nudgeRes.worldDelta;
                     TransformDeltaEntry entry{};
                     for (EntityId rid : roots) {
                         if (!scene.isAlive(rid)) continue;
@@ -6516,6 +6523,7 @@ int main(int argc, char** argv) {
 
         // Focus-loss / capture-loss cleanup (Frame contract: immediately restore authored state & release lock!)
         if (in.focusLost) {
+            gizmo.onFocusLost();
             if (splineDragToolMode != 0 && splineDragToolEntity.isValid()) {
                 scene.restoreSplineDataNoUndo(splineDragToolEntity, splineDragToolBefore, splineDragToolBeforeKind, splineDragToolBeforeDesc);
                 splineDragToolMode = 0u;
@@ -9872,8 +9880,10 @@ int main(int argc, char** argv) {
                         }
                     } else if (splineLineCutActive || meshCloseHoleActive || meshLoopSelectActive) {
                         captured = false; // Handled on clean click release below (drag still orbits!)
-                    } else if (uiState.marqueeMode || in.altDown) {
-                        // Frame contract: Alt+Left-Drag = Marquee in every viewport & mode (Shift adds, Ctrl toggles latched!)
+                    } else if ((uiState.marqueeMode || in.altDown) &&
+                               !(in.altDown && !uiState.marqueeMode && !gizmo.pivotEdit() &&
+                                 editor::gizmo_math::isAxisScalePart(gizmo.hoveredPart()))) {
+                        // Frame contract: Alt+Left-Drag = Marquee (D6: Alt+ScaleX/Y/Z enters Skew instead!)
                         marqueeDragging      = true;
                         marqueeAddLatched    = in.shiftDown;
                         marqueeToggleLatched = in.ctrlDown;
@@ -9986,7 +9996,9 @@ int main(int argc, char** argv) {
                         } else if (!captured && !hasCompTarget &&
                                    !(activePaneIdx == 0u && lookThroughCamera && activeCameraEntity.isValid() &&
                                      scene.selectedCount() == 1u && scene.selectedEntity() == activeCameraEntity) &&
-                                   gizmo.beginDrag(scene, activeCam, pw, ph, uiState.effUiScale, lx, ly, in.ctrlDown, assets.canonical)) {
+                                   gizmo.beginDrag(scene, activeCam, pw, ph, uiState.effUiScale, lx, ly,
+                                                   in.ctrlDown && !in.altDown, assets.canonical,
+                                                   editor::GizmoPart::None, in.altDown)) {
                             gizmoOwnerWindowId = 0u;
                             captured = true;
                         } else if (!captured && editMode == mesh_edit::EditMode::Object && scene.animation().hasTracks()) {
@@ -10836,6 +10848,7 @@ int main(int argc, char** argv) {
             const f32 dUiScale = dw.win->dpiScale() * userUiScale;
 
             if (din.focusLost) {
+                gizmo.onFocusLost();
                 if (gizmoOwnerWindowId == dw.windowId) {
                     if (gizmo.isSplineDragging()) {
                         gizmo.cancelSplineDrag(scene, &splineSel);
@@ -11212,18 +11225,43 @@ int main(int argc, char** argv) {
                                 }
                             }
                         } else {
+                            // D19: Use GPU Visibility Buffer marquee + frustum-clipped splines + edge-on planar fallback
+                            // (matching main window & PWA — never select empty Groups/Lights/Targets via sphere centers!)
+                            render::ViewportTargets& pickTargets = dw.panes[dw.activePaneIdx].targets;
                             std::vector<EntityId> selIds;
-                            const auto& ids = scene.entityIds();
-                            const auto& ws  = scene.worldTransforms();
-                            const auto& sps = scene.localSpheres();
-                            for (u32 i = 0; i < scene.count(); ++i) {
-                                if (!scene.isSlotVisibleEffective(i)) continue;
-                                Vec2f px{};
-                                if (dCam.projectWorldToScreen(ws[i].transformPoint({sps[i].x, sps[i].y, sps[i].z}), paneW, paneH, px) && inRect(px)) {
-                                    selIds.push_back(ids[i]);
-                                }
+                            if (pickTargets.width > 0u && pickTargets.height > 0u) {
+                                const u32 x0 = static_cast<u32>(std::clamp(rx0, 0.0f, static_cast<f32>(pickTargets.width - 1)));
+                                const u32 y0 = static_cast<u32>(std::clamp(ry0, 0.0f, static_cast<f32>(pickTargets.height - 1)));
+                                const u32 x1 = static_cast<u32>(std::clamp(rx1, 0.0f, static_cast<f32>(pickTargets.width - 1)));
+                                const u32 y1 = static_cast<u32>(std::clamp(ry1, 0.0f, static_cast<f32>(pickTargets.height - 1)));
+                                selIds = renderer.marqueeSelectSync(pickTargets, x0, y0, x1, y1, renderer.uploadedInstanceCount());
                             }
                             collectMarqueeVisibleSplines(scene, dCam, paneW, paneH, rx0, ry0, rx1, ry1, selIds);
+                            {
+                                std::unordered_set<u64> seenH;
+                                seenH.reserve(selIds.size() + 32u);
+                                for (EntityId h : selIds) seenH.insert(h.raw);
+                                const auto& ids = scene.entityIds();
+                                const auto& ws  = scene.worldTransforms();
+                                const auto& ms  = scene.meshIndices();
+                                for (u32 i = 0; i < scene.count(); ++i) {
+                                    if (!scene.isSlotVisibleEffective(i) || seenH.contains(ids[i].raw)) continue;
+                                    if (ms[i] < assets.canonical.size() && assets.canonical[ms[i]].bounds.min.x <= assets.canonical[ms[i]].bounds.max.x) {
+                                        const auto& b = assets.canonical[ms[i]].bounds;
+                                        const Vec3f ext = b.max - b.min;
+                                        const f32 minE = std::min({ext.x, ext.y, ext.z});
+                                        const f32 maxE = std::max({ext.x, ext.y, ext.z});
+                                        if (minE <= maxE * 0.02f) {
+                                            const Vec3f c = b.center();
+                                            Vec2f sp{};
+                                            if (dCam.projectWorldToScreen(ws[i].transformPoint({c.x, c.y, c.z}), paneW, paneH, sp) && inRect(sp)) {
+                                                selIds.push_back(ids[i]);
+                                                seenH.insert(ids[i].raw);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             std::string mode = dw.marqueeAddLatched ? "add" : (dw.marqueeToggleLatched ? "toggle" : "replace");
                             applyObjectSelection(selIds, mode);
                             editorUi.scrollToSelected(scene);
@@ -11291,7 +11329,7 @@ int main(int argc, char** argv) {
                         dw.orbitAccumDx = 0.0;
                         dw.orbitAccumDy = 0.0;
                     }
-                } else if (din.altDown) {
+                } else if (din.altDown && !(!gizmo.pivotEdit() && editor::gizmo_math::isAxisScalePart(gizmo.hoveredPart()))) {
                     dw.marqueeDragging      = true;
                     dw.marqueeAddLatched    = din.shiftDown;
                     dw.marqueeToggleLatched = din.ctrlDown;
@@ -11310,7 +11348,9 @@ int main(int argc, char** argv) {
                     gpuMeshesDirty = true;
                     dCaptured = true;
                 } else if (!dHasCompTarget &&
-                           gizmo.beginDrag(scene, dCam, paneW, paneH, dUiScale, dlx, dly, din.ctrlDown, assets.canonical)) {
+                           gizmo.beginDrag(scene, dCam, paneW, paneH, dUiScale, dlx, dly,
+                                           din.ctrlDown && !din.altDown, assets.canonical,
+                                           editor::GizmoPart::None, din.altDown)) {
                     gizmoOwnerWindowId = dw.windowId;
                     dCaptured = true;
                 } else {

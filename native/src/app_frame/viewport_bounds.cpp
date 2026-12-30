@@ -262,8 +262,7 @@ void appendProjectedBoundsFlashBox(Vec3d lo,
     const f64  invTanY  = 1.0 / std::max(tanHalfY, 1e-6);
     const f64  invTanX  = invTanY / std::max(aspect, 1e-6);
 
-    struct ClipPt { f64 x, y, z, w; };
-    ClipPt corners[8]{};
+    std::array<editor::gizmo_math::BoundsClipCorner, 8> corners{};
     for (u32 mask = 0u; mask < 8u; ++mask) {
         const Vec3d wp{
             (mask & 1u) ? hi.x : lo.x,
@@ -281,141 +280,14 @@ void appendProjectedBoundsFlashBox(Vec3d lo,
         }
     }
 
-    auto evalPlanes = [&](const ClipPt& p, f64 outP[6]) {
-        outP[0] = p.w + p.x;
-        outP[1] = p.w - p.x;
-        outP[2] = p.w + p.y;
-        outP[3] = p.w - p.y;
-        outP[4] = p.z - nearP;
-        outP[5] = farP - p.z;
-    };
-
-    constexpr u32 kEdges[12][2] = {
-        {0,1},{0,2},{0,4},{1,3},{1,5},{2,3},
-        {2,6},{3,7},{4,5},{4,6},{5,7},{6,7}
-    };
     const u32 col   = packRgba8(0xFFu, 0xDAu, 0x00u, alphaByte); // Exact index.html #ffda00
     const f32 thick = std::max(1.0f, 1.0f * uiScale);
-    const size_t beforeLines = out.lines.size();
-
-    for (const auto& e : kEdges) {
-        const ClipPt& p = corners[e[0]];
-        const ClipPt& q = corners[e[1]];
-        f64 A[6]{}, B[6]{};
-        evalPlanes(p, A);
-        evalPlanes(q, B);
-        f64 tLo = 0.0, tHi = 1.0;
-        for (int k = 0; k < 6; ++k) {
-            if (A[k] < 0.0 && B[k] < 0.0) { tHi = -1.0; break; }
-            if (A[k] < 0.0) tLo = std::max(tLo, A[k] / (A[k] - B[k]));
-            else if (B[k] < 0.0) tHi = std::min(tHi, A[k] / (A[k] - B[k]));
-        }
-        if (tLo > tHi) continue;
-        auto toPx = [&](f64 t) -> Vec2f {
-            const f64 x = p.x + (q.x - p.x) * t;
-            const f64 y = p.y + (q.y - p.y) * t;
-            const f64 w = p.w + (q.w - p.w) * t;
-            const f64 invW = (std::abs(w) > 1e-12) ? (1.0 / w) : 0.0;
-            return {
-                static_cast<f32>(paneRectPx.x + (x * invW * 0.5 + 0.5) * paneW),
-                static_cast<f32>(paneRectPx.y + (0.5 - y * invW * 0.5) * paneH)
-            };
-        };
-        const Vec2f p0 = toPx(tLo);
-        const Vec2f p1 = toPx(tHi);
-        if (std::isfinite(p0.x) && std::isfinite(p0.y) && std::isfinite(p1.x) && std::isfinite(p1.y)) {
-            out.lines.push_back({p0, p1, thick, col});
-        }
-    }
-
-    if (out.lines.size() == beforeLines) {
-        bool allFinite = true;
-        f64 cp[8][6]{};
-        for (u32 i = 0u; i < 8u; ++i) {
-            const ClipPt& c = corners[i];
-            if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z) || !std::isfinite(c.w)) {
-                allFinite = false;
-                break;
-            }
-            evalPlanes(c, cp[i]);
-        }
-        bool rejected = !allFinite;
-        for (int k = 0; !rejected && k < 6; ++k) {
-            bool allOut = true;
-            for (u32 i = 0u; i < 8u; ++i) {
-                if (cp[i][k] >= 0.0) { allOut = false; break; }
-            }
-            if (allOut) rejected = true;
-        }
-        if (!rejected) {
-            bool intersects = false;
-            constexpr u32 kFaces[6][4] = {
-                {0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}
-            };
-            for (const auto& face : kFaces) {
-                ClipPt poly[16]{};
-                ClipPt next[16]{};
-                int count = 4;
-                for (int i = 0; i < 4; ++i) poly[i] = corners[face[i]];
-                for (int k = 0; k < 6 && count > 0; ++k) {
-                    int nextCount = 0;
-                    for (int i = 0; i < count; ++i) {
-                        const ClipPt& a = poly[i];
-                        const ClipPt& b = poly[(i + 1) % count];
-                        f64 pa[6]{}, pb[6]{};
-                        evalPlanes(a, pa);
-                        evalPlanes(b, pb);
-                        const f64 da = pa[k];
-                        const f64 db = pb[k];
-                        if (da >= 0.0 && nextCount < 16) next[nextCount++] = a;
-                        if ((da >= 0.0) != (db >= 0.0) && nextCount < 16) {
-                            const f64 t = da / (da - db);
-                            next[nextCount++] = {
-                                a.x + (b.x - a.x) * t,
-                                a.y + (b.y - a.y) * t,
-                                a.z + (b.z - a.z) * t,
-                                a.w + (b.w - a.w) * t
-                            };
-                        }
-                    }
-                    count = nextCount;
-                    for (int i = 0; i < count; ++i) poly[i] = next[i];
-                }
-                if (count >= 3) { intersects = true; break; }
-            }
-            if (!intersects) {
-                const ClipPt& v0 = corners[0];
-                const Vec3d e0{corners[1].x - v0.x, corners[1].y - v0.y, corners[1].z - v0.z};
-                const Vec3d e1{corners[2].x - v0.x, corners[2].y - v0.y, corners[2].z - v0.z};
-                const Vec3d e2{corners[4].x - v0.x, corners[4].y - v0.y, corners[4].z - v0.z};
-                const Vec3d d{-v0.x, -v0.y, 0.5 * (nearP + farP) - v0.z};
-                auto det3 = [](Vec3d a, Vec3d b, Vec3d c) {
-                    return a.x * (b.y * c.z - b.z * c.y)
-                         - b.x * (a.y * c.z - a.z * c.y)
-                         + c.x * (a.y * b.z - a.z * b.y);
-                };
-                const f64 det = det3(e0, e1, e2);
-                if (std::abs(det) > 1e-30) {
-                    const f64 uC = det3(d, e1, e2) / det;
-                    const f64 vC = det3(e0, d, e2) / det;
-                    const f64 wC = det3(e0, e1, d) / det;
-                    if (uC >= 0.0 && uC <= 1.0 && vC >= 0.0 && vC <= 1.0 && wC >= 0.0 && wC <= 1.0) {
-                        intersects = true;
-                    }
-                }
-            }
-            if (intersects) {
-                const f32 inset = std::max(1.0f, 1.0f * uiScale);
-                const f32 x0 = paneRectPx.x + inset;
-                const f32 y0 = paneRectPx.y + inset;
-                const f32 x1 = std::max(x0, paneRectPx.z - inset);
-                const f32 y1 = std::max(y0, paneRectPx.w - inset);
-                out.lines.push_back({{x0, y0}, {x1, y0}, thick, col});
-                out.lines.push_back({{x1, y0}, {x1, y1}, thick, col});
-                out.lines.push_back({{x1, y1}, {x0, y1}, thick, col});
-                out.lines.push_back({{x0, y1}, {x0, y0}, thick, col});
-            }
-        }
+    std::vector<editor::gizmo_math::BoundsFlashSegment> segs;
+    editor::gizmo_math::clipProjectedBoundsFlash(
+        corners, nearP, farP, paneRectPx.x, paneRectPx.y, paneW, paneH, thick, true, segs);
+    for (const auto& s : segs) {
+        out.lines.push_back({{static_cast<f32>(s.p0.x), static_cast<f32>(s.p0.y)},
+                             {static_cast<f32>(s.p1.x), static_cast<f32>(s.p1.y)}, thick, col});
     }
 }
 

@@ -119,6 +119,8 @@ set(FRAME_PORTABLE_EDITOR_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/editor/render_diagnostics.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/collab_contract.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/inspection.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/gizmo_math.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/gesture_session.cpp"
 )
 
 set(FRAME_EDITOR_SOURCES

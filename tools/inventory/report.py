@@ -14,7 +14,7 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-STAGE = 'U12a'
+STAGE = 'U12b'
 RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
@@ -249,7 +249,7 @@ def run(args):
                          'replicaEval', 'splineOps', 'meshOps', 'animEdit', 'morphEdit', 'physicsEdit', 'hashPlan', 'filePolicy',
                          'docSession', 'pluginContract', 'sceneControlContract', 'fieldDescriptorBatch', 'viewState',
                          'renderDiagnostics', 'collabContract', 'beltRouting', 'meshInspect', 'meshToPatch', 'softSelection',
-                         'wasmEditorCore', 'rescale', 'numericScrub', 'numericExpression', 'browserDrop', 'rowOrder',
+                         'wasmEditorCore', 'gizmoGesture', 'rescale', 'numericScrub', 'numericExpression', 'browserDrop', 'rowOrder',
                          'hierarchyPlacement', 'ungroup', 'fieldsContract', 'valueWire', 'documentHistorySHA256',
                          'authorContract', 'authorLedger', 'transactionJournal', 'historyCut', 'docSearch', 'docEdit', 'docRefs',
                          'docStatus', 'docAppend', 'authorMerge', 'authorClosure', 'instanceSource', 'scopedRefs',

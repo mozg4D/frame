@@ -1483,6 +1483,24 @@ def require_wasm_editor_core_links(pc, web, objects, functions, exports, refs):
                 wasmStandalone='frame::editor::ai_detail::registerCoreAppAndCatalogue' in web)
 
 
+def require_gizmo_gesture_links(pc, web, objects, functions, exports, refs):
+    """Verify portable Gizmo Math & Gesture Session linked across Desktop and WASM."""
+    needed_objs = {'gizmo_math.cpp', 'transform_gizmo.cpp'}
+    abis = ('frame_wasm_marquee_clip_6p_v1',
+            'frame_wasm_bounds_flash_clip_v1',
+            'frame_wasm_native_helper_v1',
+            'frame_wasm_gizmo_math_v1',
+            'frame_wasm_gesture_policy_v1')
+    linked = functions & set(exports) & refs
+    if (needed_objs - objects or not set(abis) <= linked):
+        raise ValueError('Missing portable Gizmo Math / Gesture Session link evidence')
+    return dict(desktop='frame::editor::gizmo_math::buildProjectedGizmoShapes',
+                wasmExports=list(abis),
+                desktopStandalone='frame::editor::gizmo_math::buildProjectedGizmoShapes' in pc,
+                wasmStandalone='frame::editor::gizmo_math::clipProjectedBoundsFlash' in web,
+                gestureDesktopCaller='frame::editor::TransformGizmo::onPivotKeyDown' in pc)
+
+
 def has_lto_parent_helper(native_text):
     # MSVC LTO may inline frame::editor::changeParent into its desktop caller
     # and emit only its lambda helper from ungroup.cpp.obj.
@@ -1734,6 +1752,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    meshToPatch=require_mesh_to_patch_links(pc, web, objects, functions, exports, refs),
                    softSelection=require_soft_selection_links(pc, web, objects, functions, exports, refs),
                    wasmEditorCore=require_wasm_editor_core_links(pc, web, objects, functions, exports, refs),
+                   gizmoGesture=require_gizmo_gesture_links(pc, web, objects, functions, exports, refs),
                    rescale=rescale_links,
                    numericScrub=scrub_links,
                    numericExpression=require_expression_links(pc, web, objects, functions, exports, refs),

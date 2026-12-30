@@ -3,6 +3,8 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "editor/command_bus.hpp"
+#include "editor/gesture_session.hpp"
+#include "editor/gizmo_math.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/spline_edit.hpp"
@@ -18,82 +20,6 @@
 #include <vector>
 
 namespace frame::editor {
-
-enum class CoordSpace : u8 {
-    World  = 0,
-    Object = 1,
-};
-
-enum class GizmoPart : u8 {
-    None = 0,
-    MoveX,
-    MoveY,
-    MoveZ,
-    PlaneXY,
-    PlaneXZ,
-    PlaneYZ,
-    MoveScreen,
-    RotateX,
-    RotateY,
-    RotateZ,
-    RotateScreen,
-    ScaleX,
-    ScaleY,
-    ScaleZ,
-    ScaleUniform,
-};
-
-enum class GizmoOp : u8 {
-    Move   = 0,
-    Rotate = 1,
-    Scale  = 2,
-};
-
-struct GizmoLabel {
-    Vec2f       posPx{};
-    std::string text;
-    u32         colorRgba8 = 0xFFDDDDDDu;
-    f32         fontSizePx = 11.0f;
-};
-
-struct GizmoLine {
-    Vec2f p0{};
-    Vec2f p1{};
-    f32   thicknessPx = 2.0f;
-    u32   colorRgba8  = 0xFFFFFFFFu;
-};
-
-struct GizmoQuad {
-    Vec2f centerPx{};
-    f32   halfSizePx  = 5.0f;
-    f32   radiusPx    = 1.5f;
-    f32   borderPx    = 1.0f;
-    u32   fillRgba8   = 0xFFFFFFFFu;
-    u32   borderRgba8 = 0;
-};
-
-struct GizmoTri {
-    Vec2f a{};
-    Vec2f b{};
-    Vec2f c{};
-    u32   colorRgba8 = 0xFFFFFFFFu;
-};
-
-// Pure screen-space 2D vector draw list produced by TransformGizmo (consumed by UiRenderer or SVG!)
-struct GizmoDrawList {
-    std::vector<GizmoLine>  lines;
-    std::vector<GizmoTri>   tris;
-    std::vector<GizmoQuad>  quads;
-    std::vector<GizmoLabel> labels;
-
-    void clear() {
-        lines.clear();
-        tris.clear();
-        quads.clear();
-        labels.clear();
-    }
-    bool empty() const { return lines.empty() && tris.empty() && quads.empty() && labels.empty(); }
-};
 
 // Interactive combined Move/Rotate/Scale + Pivot Edit + Component Mode 3D Gizmo matching Frame contracts:
 // - Polar decomposition orthonormal basis (never accumulates shear!)
@@ -116,6 +42,8 @@ public:
     // Gesture-based P/L contract: forces Pivot Edit while held; restores previous state on release if a transform gesture ran, else toggles!
     void onPivotKeyDown(f64 nowSec = 0.0);
     void onPivotKeyUp(f64 nowSec = 0.0);
+    void onFocusLost();
+    bool isDragSkew() const { return dragging_ && dragSkew_; }
 
     GizmoOp   lastGizmoOp() const { return lastGizmoOp_; }
     void      setLastGizmoOp(GizmoOp op) { lastGizmoOp_ = op; }
@@ -216,7 +144,8 @@ public:
                    f32 mouseY,
                    bool ctrlDuplicate = false,
                    std::span<const CanonicalMesh> meshes = {},
-                   GizmoPart forcedPart = GizmoPart::None);
+                   GizmoPart forcedPart = GizmoPart::None,
+                   bool altSkew = false);
 
     void updateDrag(SceneStore& scene,
                     const ViewportCamera& cam,
@@ -465,9 +394,7 @@ private:
                                                  u32 viewW,
                                                  u32 viewH);
     static bool intersectRayPlane(Vec3d rayOrigin, Vec3d rayDir, Vec3d planePt, Vec3d planeNormal, Vec3d& outHit, bool requireFront = false);
-    static f64  closestParamOnAxis(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir);
-    static bool closestParamOnAxisSafe(Vec3d rayOrigin, Vec3d rayDir, Vec3d axisOrigin, Vec3d axisDir, bool requireFront, f64& outParam);
-    void initRotateAndFeedbackState(const ViewportCamera& cam, u32 viewW, u32 viewH, f32 mouseX, f32 mouseY, GizmoPart part, bool preserveLastOp = false);
+    void initDragRayAnchor(const ViewportCamera& cam, u32 viewW, u32 viewH, f32 mouseX, f32 mouseY, GizmoPart part, bool preserveLastOp = false, bool altSkew = false);
     void finishPivotGestureIfPending();
     bool isActiveViewMatch(const ViewportCamera& cam, u32 viewW, u32 viewH) const;
 
@@ -476,12 +403,8 @@ private:
     bool       quantizeEnabled_ = false;
     bool       snapEnabled_     = false;
 
-    // Gesture-based P/L tracking
-    bool pivotKeyHeld_           = false;
-    bool pivotStateBeforeKey_    = false;
-    bool pivotKeyGesture_        = false;
-    bool pivotKeyPendingRelease_ = false;
-    f64  pivotKeyDownSec_        = 0.0;
+    // Unified P/L pivot-edit key FSM (D15: blur/focusLost safe)
+    gesture::PivotKeyState pivotKey_{};
 
     GizmoOp lastGizmoOp_           = GizmoOp::Move;
     f64     displayUnitScale_      = 1000.0;
@@ -504,12 +427,13 @@ private:
     u32                startViewH_ = 1;
     bool               hasStartCam_ = false;
     bool               dragPivotEdit_ = false;
+    bool               dragSkew_      = false;
     Vec3d              startPivotWorld_{};
     Mat4d              startBasis_ = Mat4d::identity();
     std::array<f64, 3> frozenSigns_{1.0, 1.0, 1.0};
     Vec3d              startPlaneHit_{};
-    f64                startAxisParam_     = 0.0;
-    f64                startAngleRad_      = 0.0;
+    Vec3d              dragPlaneNormal_{0.0, 0.0, 1.0};
+    Vec3d              skewOtherAxis_{0.0, 1.0, 0.0};
     f32                startMouseX_        = 0.0f;
     f32                startMouseY_        = 0.0f;
     f64                startWorldSize_     = 1.0;
@@ -517,21 +441,13 @@ private:
     std::array<f64, 3> startScaleSize_{1.0, 1.0, 1.0}; // Total selected bounding size (max - min) along basis X/Y/Z
     std::array<f64, 3> startMinScale_{1e-6, 1e-6, 1e-6};
     std::array<bool, 3> startScaleFlat_{false, false, false};
+    gizmo_math::RotateTrackState rotTrack_{};
+    gizmo_math::ScaleTrackState  scaleTrack_{};
     bool               lastStretchActive_  = false;
     bool               lastStretchUniform_ = false;
     Vec3d              lastStretchAxis_{1.0, 0.0, 0.0};
     f64                lastStretchFactor_  = 1.0;
     bool               moved_              = false;
-    bool               rotHasLastAngle_    = false;
-    bool               rotUseEllipse_      = false;
-    Vec2f              rotAtPx_{};
-    Vec2d              rotDu_{1.0, 0.0};
-    Vec2d              rotDv_{0.0, 1.0};
-    f64                rotDet_             = 1.0;
-    f64                rotStartAngle_      = 0.0;
-    Vec2d              rotTangent_{1.0, 0.0};
-    f64                rotLastRawAngle_    = 0.0;
-    int                rotTurns_           = 0;
     f64                lastRotateAngleDeg_ = 0.0;
     Vec2f              lastDragMousePx_{};
     Vec3d              lastMoveDeltaWorld_{};

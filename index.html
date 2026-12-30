@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-ok2+ylvM87+umq+Q3NYEbwD5om3zGRpb+1TzLMtA3oY=">
-<meta name="frame-version" content="2026 30 dec 13:30">
+<meta name="frame-wasm" content="sha256-fUZJ1a7cPCw6dOM9z5igZnntp1qdVSEdUD3GGiw9UXE=">
+<meta name="frame-version" content="2026 30 dec 14:30">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -36069,7 +36069,7 @@ const {FrameWasmCore,measureClearance}=(()=>{
     authorLedgerChecks: 0,
     pureAnimOps: 0
   };
-  let compiled=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null,defaultEditorSession=0;
+  let compiled=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null,defaultEditorSession=0,gzScratchPtr=0;
   let physRawPtr=0,physPtr=0,physCap=0,viewBuf=null,memU8=null,memF64=null,memF32=null,memI32=null,memU32=null,memDV=null;
   let spRawPtr=0,spCpPtr=0,spDensPtr=0,spTPtr=0,spFlagsPtr=0,spCap=0;
   let paRawPtr=0,paOutValPtr=0,paWorldPtr=0,paPivotPtr=0,paOutMatPtr=0,paCtrlPtr=0,paProjPtr=0,paTextPtr=0,paKeysPtr=0,paFramesPtr=0,paValuesPtr=0,paTextCap=0,paKeyCap=0,paFrameCap=0;
@@ -45411,6 +45411,163 @@ const {FrameWasmCore,measureClearance}=(()=>{
       const ok=r.u8()!==0,code=r.str(),message=r.str(),hasData=r.u8()!==0,fvLen=r.u32();
       const data=hasData&&fvLen?codec.decode(r.sub(fvLen)):null;
       return {ok,code,message,data};
+    },
+    marqueeClip6P(a,b,planes){
+      requireReady();
+      if(!gzScratchPtr){const raw=ex.frame_wasm_alloc(768);if(!raw)throw Error('Frame WASM OOM');gzScratchPtr=(raw+7)&~7;}
+      syncMemViews();
+      const d=gzScratchPtr>>>3,n=planes.length;
+      memF64[d]=a[0];memF64[d+1]=a[1];memF64[d+2]=a[2];memF64[d+3]=a[3];
+      memF64[d+4]=b[0];memF64[d+5]=b[1];memF64[d+6]=b[2];memF64[d+7]=b[3];
+      for(let i=0;i<6;i++){const o=d+8+i*4;if(i<n){const p=planes[i];memF64[o]=p[0];memF64[o+1]=p[1];memF64[o+2]=p[2];memF64[o+3]=p[3];}else{memF64[o]=0;memF64[o+1]=0;memF64[o+2]=0;memF64[o+3]=0;}}
+      return ex.frame_wasm_marquee_clip_6p_v1(gzScratchPtr)!==0;
+    },
+    boundsFlashClip(corners,nearP,farP,x0,y0,w,h,inset,allowSurrounding){
+      requireReady();
+      if(!gzScratchPtr){const raw=ex.frame_wasm_alloc(768);if(!raw)throw Error('Frame WASM OOM');gzScratchPtr=(raw+7)&~7;}
+      syncMemViews();
+      const d=gzScratchPtr>>>3;
+      for(let i=0;i<8;i++){const c=corners[i],o=d+i*4;memF64[o]=c[0];memF64[o+1]=c[1];memF64[o+2]=c[2];memF64[o+3]=c[3];}
+      memF64[d+32]=nearP;memF64[d+33]=farP;memF64[d+34]=x0;memF64[d+35]=y0;
+      memF64[d+36]=w;memF64[d+37]=h;memF64[d+38]=inset;memF64[d+39]=allowSurrounding?1:0;
+      const n=ex.frame_wasm_bounds_flash_clip_v1(gzScratchPtr)>>>0;
+      if(!n)return '';
+      syncMemViews();
+      const od=(gzScratchPtr+328)>>>3;
+      let path='';
+      for(let i=0;i<n;i++){const o=od+i*4;path+='M'+memF64[o]+','+memF64[o+1]+'L'+memF64[o+2]+','+memF64[o+3];}
+      return path;
+    },
+    nativeHelperShape(kind,world,wpp,resX=16,resY=9){
+      requireReady();
+      if(!gzScratchPtr){const raw=ex.frame_wasm_alloc(768);if(!raw)throw Error('Frame WASM OOM');gzScratchPtr=(raw+7)&~7;}
+      syncMemViews();
+      const d=gzScratchPtr>>>3;
+      memF64[d]=kind;
+      for(let i=0;i<16;i++)memF64[d+1+i]=world[i];
+      memF64[d+17]=wpp;memF64[d+18]=resX;memF64[d+19]=resY;
+      const pc=ex.frame_wasm_native_helper_v1(gzScratchPtr)>>>0;
+      if(!pc)return null;
+      syncMemViews();
+      const ec=memU32[(gzScratchPtr+164)>>>2],rad=memF32[(gzScratchPtr+168)>>>2],pd=(gzScratchPtr+176)>>>3;
+      const points=new Array(pc);
+      for(let i=0;i<pc;i++){const o=pd+i*3;points[i]=[memF64[o],memF64[o+1],memF64[o+2]];}
+      if(kind===2)return {points,radius:rad};
+      const edges=new Array(ec),eb=gzScratchPtr+296;
+      for(let i=0;i<ec;i++)edges[i]=[memU8[eb+i*2],memU8[eb+i*2+1]];
+      return {points,edges};
+    },
+    gizmoCanonicalTables(){
+      requireReady();
+      const w=Writer(8);w.tag('GZM1');w.u8(0);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gizmo_math_v1(p,n),w.finish()));
+      r.expectTag('GZMO');
+      const n3=r.u32(),three=new Array(n3);
+      for(let i=0;i<n3;i++){
+        const part=r.u8(),hex=r.u32(),alpha=r.f32(),pc=r.u32(),pos=new Float32Array(pc*3);
+        for(let j=0;j<pos.length;j++)pos[j]=r.f32();
+        const ic=r.u32(),idx=new Array(ic);
+        for(let j=0;j<ic;j++)idx[j]=r.u8();
+        three[i]={part,hex,alpha,positions:pos,indices:idx};
+      }
+      const n2=r.u32(),curve={};
+      for(let i=0;i<n2;i++){
+        const name=r.str(),pc=r.u32(),pts=new Array(pc);
+        for(let j=0;j<pc;j++)pts[j]=[r.f64(),r.f64()];
+        curve[name]=pts;
+      }
+      return {three,curve};
+    },
+    gizmoStep(subOp,a,b=0,c=0){
+      requireReady();
+      const w=Writer(32);w.tag('GZM1');w.u8(1);w.u8(subOp>>>0);w.f64(a);w.f64(b);w.f64(c);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gizmo_math_v1(p,n),w.finish()));
+      r.expectTag('GZMO');
+      return r.f64();
+    },
+    gizmoReflectionSigns(mode3D,isOrtho,eye,fwd,pivot,basis){
+      requireReady();
+      const w=Writer(220);w.tag('GZM1');w.u8(2);w.u8(mode3D?1:0);w.u8(isOrtho?1:0);
+      for(const v of [eye,fwd,pivot]){w.f64(v[0]);w.f64(v[1]);w.f64(v[2]);}
+      for(let i=0;i<16;i++)w.f64(basis[i]);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gizmo_math_v1(p,n),w.finish()));
+      r.expectTag('GZMO');
+      return [r.f64(),r.f64(),r.f64()];
+    },
+    gizmoSkewDelta(pivot,axis,other,startHit,curHit,extent,quant){
+      requireReady();
+      const w=Writer(140);w.tag('GZM1');w.u8(3);
+      for(const v of [pivot,axis,other,startHit,curHit]){w.f64(v[0]);w.f64(v[1]);w.f64(v[2]);}
+      w.f64(extent);w.u8(quant?1:0);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gizmo_math_v1(p,n),w.finish()));
+      r.expectTag('GZMO');
+      const valid=r.u8()!==0,amount=r.f64(),delta=new Float64Array(16);
+      for(let i=0;i<16;i++)delta[i]=r.f64();
+      return {valid,amount,delta};
+    },
+    gizmoScaleDelta(uniform,quant,snap,hasInit,pivot,axis,startHit,curHit,extent,rate,minSize,qStep,scaleRaw,scaleLast,sx,sy,mx,my,wpp){
+      requireReady();
+      const w=Writer(200);w.tag('GZM1');w.u8(4);
+      w.u8(uniform?1:0);w.u8(quant?1:0);w.u8(snap?1:0);w.u8(hasInit?1:0);
+      for(const v of [pivot,axis,startHit,curHit]){w.f64(v[0]);w.f64(v[1]);w.f64(v[2]);}
+      w.f64(extent);w.f64(rate);w.f64(minSize);w.f64(qStep);w.f64(scaleRaw);w.f64(scaleLast);
+      w.f64(sx);w.f64(sy);w.f64(mx);w.f64(my);w.f64(wpp);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gizmo_math_v1(p,n),w.finish()));
+      r.expectTag('GZMO');
+      const valid=r.u8()!==0,factor=r.f64(),nextRaw=r.f64(),nextLast=r.f64(),delta=new Float64Array(16);
+      for(let i=0;i<16;i++)delta[i]=r.f64();
+      return {valid,factor,scaleRaw:nextRaw,scaleLast:nextLast,delta};
+    },
+    gizmoArrowNudge(op,pivot,axis,sign,step,maxExtent,minScale=0.001){
+      requireReady();
+      const w=Writer(96);w.tag('GZM1');w.u8(5);w.u8(op==='rotate'?1:op==='scale'?2:0);
+      w.f64(pivot[0]);w.f64(pivot[1]);w.f64(pivot[2]);
+      w.f64(axis[0]);w.f64(axis[1]);w.f64(axis[2]);
+      w.f64(sign);w.f64(step);w.f64(maxExtent);w.f64(minScale);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gizmo_math_v1(p,n),w.finish()));
+      r.expectTag('GZMO');
+      const valid=r.u8()!==0,factor=r.f64(),delta=new Float64Array(16);
+      for(let i=0;i<16;i++)delta[i]=r.f64();
+      return {valid,factor,delta};
+    },
+    gizmoRotateAngle(useEllipse,hasLast,quant,atPx,du,dv,det,startAngle,lastRawAngle,turns,tangent,startMousePx,mx,my,uiScale,pivPx){
+      requireReady();
+      const w=Writer(180);w.tag('GZM1');w.u8(6);
+      w.u8(useEllipse?1:0);w.u8(hasLast?1:0);w.u8(quant?1:0);
+      w.f64(atPx[0]);w.f64(atPx[1]);w.f64(du[0]);w.f64(du[1]);w.f64(dv[0]);w.f64(dv[1]);
+      w.f64(det);w.f64(startAngle);w.f64(lastRawAngle);w.i32(turns|0);
+      w.f64(tangent[0]);w.f64(tangent[1]);w.f64(startMousePx[0]);w.f64(startMousePx[1]);
+      w.f64(mx);w.f64(my);w.f64(uiScale);w.f64(pivPx[0]);w.f64(pivPx[1]);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gizmo_math_v1(p,n),w.finish()));
+      r.expectTag('GZMO');
+      return {angleRad:r.f64(),lastRawAngle:r.f64(),turns:r.i32(),hasLastAngle:r.u8()!==0};
+    },
+    gesturePivotKey(ev,pivotEdit,dragging,st,nowSec=0){
+      requireReady();
+      const w=Writer(24);w.tag('GSP1');w.u8(0);w.u8(ev>>>0);w.u8(pivotEdit?1:0);w.u8(dragging?1:0);
+      w.u8(st?.held?1:0);w.u8(st?.before?1:0);w.u8(st?.gesture?1:0);w.u8(st?.pending?1:0);w.f64(nowSec);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gesture_policy_v1(p,n),w.finish()));
+      r.expectTag('GSPO');
+      return {changed:r.u8()!==0,pivotEdit:r.u8()!==0,held:r.u8()!==0,before:r.u8()!==0,gesture:r.u8()!==0,pending:r.u8()!==0};
+    },
+    gestureDragThreshold(scope,isSpline,editPivot,ctrl,shift,device,uiScale=1){
+      requireReady();
+      const w=Writer(20);w.tag('GSP1');w.u8(1);
+      w.u8(scope>>>0);w.u8(isSpline?1:0);w.u8(editPivot?1:0);w.u8(ctrl?1:0);w.u8(shift?1:0);w.u8(device>>>0);w.f32(uiScale);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gesture_policy_v1(p,n),w.finish()));
+      r.expectTag('GSPO');
+      return r.f32();
+    },
+    gesturePointerPriorityEx(o){
+      requireReady();
+      const w=Writer(12);w.tag('GSP1');w.u8(2);
+      const lo=(o.toolActive?1:0)|(o.isAltDown?2:0)|(o.isOrthoView?4:0)|(o.hitGizmoScaleArm?8:0)|
+               (o.hitSplineHandle?16:0)|(o.hitSplineVertex?32:0)|(o.hitSplineSelected?64:0)|(o.hitPolyVertexSelected?128:0);
+      const hi=(o.hitGizmoOther?1:0)|(o.hitSceneHelper?2:0)|(o.hitGizmoScaleAxis?4:0)|(o.pivotEdit?8:0);
+      w.u8(o.mode??0);w.u8(lo);w.u8(hi);
+      const r=Reader(callBytes((p,n)=>ex.frame_wasm_gesture_policy_v1(p,n),w.finish()));
+      r.expectTag('GSPO');
+      return r.u8();
     }
   });
   globalThis.frameWasm=api;
@@ -50211,7 +50368,7 @@ window.frameEngine=(()=>{
       if(before[0]===coordinateMode&&before[1]===pivotEditing&&before[2]===quantize&&before[3]===snapping)return;
       measurementCache=null;notifyTransformUI();draw(false);frameDrawCurves();
     }
-    function orthoQuantStep(z=zoom,h=canvas.clientHeight){return 10**Math.ceil(Math.log10(120*2/(z*scene.scale*Math.max(1,h))))/10;}
+    function orthoQuantStep(z=zoom,h=canvas.clientHeight){return FrameWasmCore.gizmoStep(1,2/(z*scene.scale*Math.max(1,h)));}
     function quantStepForView(pivot=null){
       if(frameViewKind(viewIndex))return orthoQuantStep();
       let p=pivot?.length===3&&pivot.every(Number.isFinite)?pivot:null;
@@ -50222,7 +50379,7 @@ window.frameEngine=(()=>{
       const r=rotatePoint(p.map((v,k)=>(v-scene.center[k])*scene.scale));
       const dist=Math.max(Math.hypot(r[0]+orbitOffset[0]+panX,r[1]+orbitOffset[1]+panY,3.2-r[2]-orbitOffset[2]),1e-12);
       const pixel=(2*dist/cameraFocal())/(Math.max(1,canvas.clientHeight)*scene.scale);
-      return 10**Math.ceil(Math.log10(120*Math.max(1e-30,pixel)))/10;
+      return FrameWasmCore.gizmoStep(1,Math.max(1e-30,pixel));
     }
     function transformTransaction(prepared = null) {
       const plugin = FramePlugins.dispatch('beginTransform');
@@ -52786,32 +52943,14 @@ window.frameEngine=(()=>{
       return true;
     }
     function nativeHelperShape(hash){
-      const n=frameNodeByHash(hash),m=objectWorld(hash),p=FM.point(m,[0,0,0]);
-      if (n?.type === 'render') {
-        if (n === cameraConfig()) return null;
-        const size = worldPerPixel(p) * 44, h = size * Math.tan(Math.PI / 8),
-          w = h * (n.params['resolution x'] / n.params['resolution y']);
-        return {
-          points: [[0, 0, 0], [size, -h, -w], [size, -h, w], [size, h, w], [size, h, -w]].map(
-            p => FM.point(m, p)
-          ),
-          edges: [[0, 1], [0, 2], [0, 3], [0, 4], [1, 2], [2, 3], [3, 4], [4, 1]]
-        };
+      const n=frameNodeByHash(hash),m=objectWorld(hash),p=FM.point(m,[0,0,0]),w=typeof FrameWasmCore!=='undefined'&&FrameWasmCore||globalThis.frameWasm;
+      if(n?.type==='render'){
+        if(n===cameraConfig())return null;
+        return w.nativeHelperShape(1,m,worldPerPixel(p),n.params['resolution x'],n.params['resolution y']);
       }
-      if(n?.type==='target')return {points:[p],radius:7};
-      if (!(scene.lightObjects || []).includes(hash))
-        return null;
-      const z = FM.unit(FM.point(m, [1, 0, 0], 0)), x = FM.unit(FM.point(m, [0, 0, 1], 0)),
-        length = worldPerPixel(p) * 62, tip = FM.add(p, FM.scale(z, length));
-      return {
-        points: [
-          p,
-          tip,
-          FM.add(FM.add(tip, FM.scale(z, -length * .2)), FM.scale(x, length * .08)),
-          FM.add(FM.add(tip, FM.scale(z, -length * .2)), FM.scale(x, -length * .08))
-        ],
-        edges: [[0, 1], [1, 2], [1, 3]]
-      };
+      if(n?.type==='target')return w.nativeHelperShape(2,m,worldPerPixel(p),16,9);
+      if(!(scene.lightObjects||[]).includes(hash))return null;
+      return w.nativeHelperShape(3,m,worldPerPixel(p),16,9);
     }
     function drawLightHelpers(){
       if(globalThis.frameHTMLPlayer)return;
@@ -65340,51 +65479,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
     let lastGizmoOperation='move',gizmoSession=null,lastGizmoState=null,pivotKey=null,boundsFlash=0,boundsFlashUntil=0;
     function flashObjectBounds(){boundsFlash++;boundsFlashUntil=Infinity;}
     function projectedBoundsFlash(box,rect,clip,frame=null){
-      const ortho=!!frameViewKind(viewIndex),f=ortho?zoom:cameraFocal(),aspect=rect.width/rect.height;
+      const ortho=!!frameViewKind(viewIndex),f=ortho?zoom:cameraFocal(),aspect=rect.width/rect.height,w=typeof FrameWasmCore!=='undefined'&&FrameWasmCore||globalThis.frameWasm;
       const corners=Array.from({length:8},(_,mask)=>{const local=box.min.map((v,k)=>(mask>>k)&1?box.max[k]:v),world=frame?FM.point(frame,local):local;
         const r=rotatePoint(world.map((v,k)=>(v-scene.center[k])*scene.scale)),depth=3.2-r[2]-orbitOffset[2];return [(r[0]+orbitOffset[0]+panX)*f/aspect,(r[1]+orbitOffset[1]+panY)*f,depth,ortho?1:depth];});
-      const planes=p=>[p[3]+p[0],p[3]-p[0],p[3]+p[1],p[3]-p[1],p[2]-clip[0],clip[1]-p[2]],screen=p=>[(p[0]/p[3]+1)*rect.width*.5,(1-p[1]/p[3])*rect.height*.5];let path='';
-      for(const [a,b]of [[0,1],[0,2],[0,4],[1,3],[1,5],[2,3],[2,6],[3,7],[4,5],[4,6],[5,7],[6,7]]){
-        const p=corners[a],q=corners[b];if(!p.every(Number.isFinite)||!q.every(Number.isFinite))continue;const A=planes(p),B=planes(q);let lo=0,hi=1;
-        for(let k=0;k<6;k++){if(A[k]<0&&B[k]<0){hi=-1;break;}if(A[k]<0)lo=Math.max(lo,A[k]/(A[k]-B[k]));else if(B[k]<0)hi=Math.min(hi,A[k]/(A[k]-B[k]));}
-        if(lo>hi)continue;const at=t=>screen(p.map((v,k)=>v+(q[k]-v)*t)),u=at(lo),v=at(hi);if(u.every(Number.isFinite)&&v.every(Number.isFinite))path+='M'+u.join(',')+'L'+v.join(',');
-      }
-      if(!path&&!frame&&corners.every(c=>c.every(Number.isFinite))){
-        const cp=corners.map(planes);
-        let rejected=false;
-        for(let k=0;k<6;k++)if(cp.every(v=>v[k]<0)){rejected=true;break;}
-        if(!rejected){
-          let intersects=false;
-          for(const face of [[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],[0,2,6,4],[1,3,7,5]]){
-            let poly=face.map(i=>corners[i]);
-            for(let k=0;k<6&&poly.length;k++){
-              const next=[];
-              for(let i=0;i<poly.length;i++){
-                const a=poly[i],b=poly[(i+1)%poly.length],da=planes(a)[k],db=planes(b)[k];
-                if(da>=0)next.push(a);
-                if((da>=0)!==(db>=0)){const t=da/(da-db);next.push(a.map((v,j)=>v+(b[j]-v)*t));}
-              }
-              poly=next;
-            }
-            if(poly.length>=3){intersects=true;break;}
-          }
-          if(!intersects){
-            const v0=corners[0],e0=corners[1].map((v,j)=>v-v0[j]),e1=corners[2].map((v,j)=>v-v0[j]),e2=corners[4].map((v,j)=>v-v0[j]);
-            const d=[0,0,0.5*(clip[0]+clip[1])].map((v,j)=>v-v0[j]);
-            const det3=(a,b,c)=>a[0]*(b[1]*c[2]-b[2]*c[1])-b[0]*(a[1]*c[2]-a[2]*c[1])+c[0]*(a[1]*b[2]-a[2]*b[1]);
-            const det=det3(e0,e1,e2);
-            if(Math.abs(det)>1e-30){
-              const u=det3(d,e1,e2)/det,v=det3(e0,d,e2)/det,w=det3(e0,e1,d)/det;
-              if(u>=0&&u<=1&&v>=0&&v<=1&&w>=0&&w<=1)intersects=true;
-            }
-          }
-          if(intersects){
-            const x0=1,y0=1,x1=Math.max(1,rect.width-1),y1=Math.max(1,rect.height-1);
-            path='M'+x0+','+y0+'L'+x1+','+y0+'M'+x1+','+y0+'L'+x1+','+y1+'M'+x1+','+y1+'L'+x0+','+y1+'M'+x0+','+y1+'L'+x0+','+y0;
-          }
-        }
-      }
-      return path;
+      return w.boundsFlashClip(corners,clip[0],clip[1],0,0,rect.width,rect.height,1,!frame);
     }
 
     // Frame r248's combined transform geometry; projections and input use native core math.
@@ -65422,7 +65520,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             pointBox = selectionScope === 'components' && selectionBox &&
             Math.hypot(...selectionBox.max.map((v, k) => v - selectionBox.min[k])) < 1e-8;
           if (e.button !== 1 && e.button !== 2 && (e.buttons & 3) !== 3 &&
-              !(e.button === 0 && e.altKey) && !(e.button === 0 && !/^scale\d/.test(part) &&
+              !(e.button === 0 && e.altKey && !/^scale\d/.test(part)) && !(e.button === 0 && !/^scale\d/.test(part) &&
                 (part !== 'scale' || pointBox) && elementMode === 'vertex' &&
                 (hitSpline(e.clientX, e.clientY, false, true) || pointBox &&
                   Math.hypot(...worldScreen(selectionBox.center).map(
@@ -65625,7 +65723,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       return null;
     }
     function publicGizmoState(s){if(!s)return null;const {view,pivot,basis,signs,unit,at,mode3D,parts,handles}=s;return {view,pivot,basis,signs,unit,at,mode3D,parts,handles};}
-    function snapGuideStep(pivot){const pixel=worldPerPixel(pivot),major=10**Math.ceil(Math.log10(120*pixel)),minor=major/10;return minor/pixel>=10?minor:major;}
+    function snapGuideStep(pivot){return FrameWasmCore.gizmoStep(0,worldPerPixel(pivot));}
     function drawGizmoFeedback(svg,project,rect){
       const g=gizmoSession;if(!g||g.space!==scene)return;
       const group=document.createElementNS(svgNS,'g');group.dataset.gizmoFeedback=g.kind;group.setAttribute('pointer-events','none');svg.append(group);
@@ -66039,42 +66137,26 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
         delta=FM.translation(FM.sub(target,g.pivot));
       }else if(g.kind==='rotate'){
-        let angle=0;
-        if(g.rotMode==='ellipse'){
-          const mx=event.clientX-g.rotAt[0],my=event.clientY-g.rotAt[1];
-          let raw=g.lastAngle||0;
-          if(Math.hypot(mx,my)>=4){
-            const cu=(g.rotDv[1]*mx-g.rotDv[0]*my)/g.rotDet,cv=(-g.rotDu[1]*mx+g.rotDu[0]*my)/g.rotDet;
-            raw=Math.atan2(cv,cu)-g.rotStart;
-            while(raw>Math.PI)raw-=Math.PI*2;while(raw<=-Math.PI)raw+=Math.PI*2;
-            const d=raw-g.lastAngle;if(d>Math.PI)g.turns--;if(d<-Math.PI)g.turns++;
-            g.lastAngle=raw;
-          }
-          angle=raw+g.turns*Math.PI*2;
-        }else{
-          angle=((event.clientX-g.startX)*g.rotTangent[0]+(event.clientY-g.startY)*g.rotTangent[1])/75;
-        }
-        if (quantize) {
-          const distance = Math.hypot(event.clientX - g.at[0], event.clientY - g.at[1]),
-            step = (distance < 205 ? 10 : distance < 410 ? 5 : 1) * Math.PI / 180;
-          angle = Math.round(angle / step) * step;
-        }
-        g.angleDegrees = angle * 180 / Math.PI;
-        delta = FM.about(FM.rotation(g.axis, angle), g.pivot);
+        const rotRes=FrameWasmCore.gizmoRotateAngle(
+          g.rotMode==='ellipse',true,!!quantize,g.rotAt||g.at,g.rotDu||[1,0],g.rotDv||[0,1],
+          g.rotDet||1,g.rotStart||0,g.lastAngle||0,g.turns||0,g.rotTangent||[0,1],[g.startX,g.startY],
+          event.clientX,event.clientY,1,g.at);
+        g.lastAngle=rotRes.lastRawAngle;g.turns=rotRes.turns;
+        g.angleDegrees=rotRes.angleRad*180/Math.PI;
+        delta=FM.about(FM.rotation(g.axis,rotRes.angleRad),g.pivot);
       }else if(g.kind==='skew'){
-        let amount=FM.dot(FM.sub(point,g.hit),g.axis)/Math.max(g.extent,1e-9);if(quantize)amount=Math.round(amount*10)/10;delta=FM.about(FM.shear(g.axis,g.other,amount),g.pivot);
+        delta=FrameWasmCore.gizmoSkewDelta(g.pivot,g.axis,g.other,g.hit,point,g.extent,!!quantize).delta;
       }else{
         if(!g.uniform&&!(g.extent>0))return FM.I();
-        const travel = g.uniform ? (event.clientX - g.startX - event.clientY + g.startY) * g.unit / Math.SQRT2 :
-          FM.dot(FM.sub(point, g.hit), g.axis), extent = Math.max(g.extent, 1e-30),
-          minimum = g.scaleMinimum ?? Math.min(extent, minimumScaleSize()),
-          rate = g.uniform ? 2 : g.scaleRate || 2;
-        g.scaleRaw=Math.max(minimum,(g.scaleRaw??extent)+rate*(travel-(g.scaleLast??0)));g.scaleLast=travel;let size=g.scaleRaw;
-        const step = (quantize || snapping) ? (qStep ?? quantStepForView(g.pivot)) : 0;
-        if(quantize)size=extent+Math.round((size-extent)/step)*step;if(snapping)size=Math.round(size/step)*step;const k=Math.max(minimum,size)/extent;
-        g.scaleFactor=k;
-        let linear=g.uniform?FM.mul(FM.stretch([1,0,0],k),FM.mul(FM.stretch([0,1,0],k),FM.stretch([0,0,1],k))):FM.stretch(g.axis,k);delta=FM.about(linear,g.pivot);
-        delta._stretch=g.uniform?{uniform:true,k,pivot:g.pivot}:{axis:g.axis,k,pivot:g.pivot};
+        const extent=Math.max(g.extent,1e-30),minimum=g.scaleMinimum??Math.min(extent,minimumScaleSize()),
+          rate=g.uniform?2:g.scaleRate||2,step=(quantize||snapping)?(qStep??quantStepForView(g.pivot)):0;
+        const sc=FrameWasmCore.gizmoScaleDelta(
+          !!g.uniform,!!quantize,!!snapping,g.scaleRaw!==undefined,
+          g.pivot,g.axis||[1,0,0],g.hit||g.pivot,point||g.pivot,extent,rate,minimum,step,
+          g.scaleRaw??extent,g.scaleLast??0,g.startX,g.startY,event.clientX,event.clientY,g.unit);
+        g.scaleRaw=sc.scaleRaw;g.scaleLast=sc.scaleLast;g.scaleFactor=sc.factor;
+        delta=sc.delta;
+        delta._stretch=g.uniform?{uniform:true,k:sc.factor,pivot:g.pivot}:{axis:g.axis,k:sc.factor,pivot:g.pivot};
       }
       return delta;
     }
@@ -66082,7 +66164,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if (gizmoSession !== g) return;
       g.event = event;
       if (g.copyPromise && !g.copyReady) return;
-      const threshold=g.scope==='spline'&&!g.editPivot&&!g.ctrl&&!g.shift&&event.pointerType==='mouse'?2:6;
+      const threshold=FrameWasmCore.gestureDragThreshold(
+        g.scope==='objects'?0:1,g.scope==='spline',!!g.editPivot,!!g.ctrl,!!g.shift,
+        event.pointerType==='touch'?1:event.pointerType==='pen'?2:0,1);
       if (!g.moved && Math.hypot(event.clientX - g.startX, event.clientY - g.startY) < threshold)
         return;
       if (!g.moved) {
@@ -66311,7 +66395,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       } else if (cancel) restoreFrames(g.before);
       else if (g.moved) commitFrames(g.before);
       if (pivotKey?.gesture) {
-        setTransformOptions({ pivot: pivotKey.before });
+        const res = FrameWasmCore.gesturePivotKey(3, pivotEditing, false, { held: true, before: pivotKey.before, gesture: true, pending: true });
+        setTransformOptions({ pivot: res.pivotEdit });
         pivotKey = null;
       }
       notifyTransformUI(finalPoseScope);
@@ -66330,7 +66415,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
       );
     }
-    FrameViewWindows.onWindow('blur',()=>{if(gizmoSession)finishGizmo({pointerId:gizmoSession.id},true).catch(editError);if(pivotKey){setTransformOptions({pivot:pivotKey.before});pivotKey=null;}});
+    FrameViewWindows.onWindow('blur',()=>{if(gizmoSession)finishGizmo({pointerId:gizmoSession.id},true).catch(editError);if(pivotKey){const res=FrameWasmCore.gesturePivotKey(4,pivotEditing,false,{held:true,before:pivotKey.before,gesture:!!pivotKey.gesture,pending:false});setTransformOptions({pivot:res.pivotEdit});pivotKey=null;}});
     FrameViewWindows.onWindow('keydown',event=>{
       if(event.target.closest?.('input,textarea,select,[contenteditable]')||FrameViewWindows.inputDocument.activeElement?.closest('#frame-curves')||!['viewport','objects'].includes(selectionArea))return;
       if (['Control', 'Meta', 'Shift'].includes(event.key) && gizmoSession &&
@@ -66362,24 +66447,14 @@ fn occupied(p:vec2i,channel:u32)->bool{
           return;
         const sign = ['ArrowRight', 'ArrowUp'].includes(event.key) ? 1 : -1,
           pivot = Array.from(selectionFrame().slice(12, 15)),
-          step = quantStepForView(pivot) * (event.shiftKey ? 10 : 1),
-          direction = FM.unit(inverseView(event.key === 'ArrowLeft' ?
-              [-1, 0, 0] : event.key === 'ArrowRight' ? [1, 0, 0] : event.key === 'ArrowUp' ? [0, 1, 0] : [0,
-              -1, 0
-            ])),
-          before = snapshotFrames();
-        let delta = FM.translation(FM.scale(direction, step));
-        if (lastGizmoOperation === 'rotate')
-          delta = FM.about(FM.rotation(FM.unit(inverseView([0, 0, 1])),
-            sign * (event.shiftKey ? 10 : 1) * Math.PI / 180
-          ), pivot);
-        else if (lastGizmoOperation === 'scale') {
-          const size = Math.max(...selectionBox.max.map((x, i) => x - selectionBox.min[i]), 1),
-            factor = Math.max(.001, 1 + sign * step / size), m = FM.I();
-          m[0] = m[5] = m[10] = factor;
-          delta = FM.about(m, pivot);
-          delta._stretch = { uniform: true, k: factor, pivot };
-        }
+          step = lastGizmoOperation === 'rotate' ? (event.shiftKey ? 10 : 1) : quantStepForView(pivot) * (event.shiftKey ? 10 : 1),
+          axis = lastGizmoOperation === 'rotate' ? FM.unit(inverseView([0, 0, 1])) :
+            FM.unit(inverseView(event.key === 'ArrowLeft' || event.key === 'ArrowRight' ? [1, 0, 0] : [0, 1, 0])),
+          size = lastGizmoOperation === 'scale' ? Math.max(...selectionBox.max.map((x, i) => x - selectionBox.min[i]), 1) : 1,
+          before = snapshotFrames(),
+          nudge = FrameWasmCore.gizmoArrowNudge(lastGizmoOperation, pivot, axis, sign, step, size, 0.001),
+          delta = nudge.delta;
+        if (lastGizmoOperation === 'scale') delta._stretch = { uniform: true, k: nudge.factor, pivot };
         applyObjectDelta(delta, before);
         commitFrames(before);
         return;
@@ -66390,8 +66465,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
           !event.metaKey && !event.altKey) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        pivotKey = { before: pivotEditing, gesture: false };
-        setTransformOptions({ pivot: true });
+        const res = FrameWasmCore.gesturePivotKey(0, pivotEditing, !!gizmoSession, pivotKey && { held: true, before: pivotKey.before, gesture: !!pivotKey.gesture, pending: false });
+        pivotKey = { before: res.before, gesture: res.gesture };
+        setTransformOptions({ pivot: res.pivotEdit });
       }
       if((event.ctrlKey||event.metaKey)&&(event.code==='KeyY'||event.code==='KeyZ'&&event.shiftKey)){event.preventDefault();event.stopImmediatePropagation();requestHistory(false).catch(editError);}
     },true);
@@ -66409,9 +66485,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
           );
         }
         if (['KeyP', 'KeyL'].includes(event.code) && pivotKey) {
-          const state = pivotKey;
+          const res = FrameWasmCore.gesturePivotKey(1, pivotEditing, !!gizmoSession, { held: true, before: pivotKey.before, gesture: !!pivotKey.gesture, pending: false });
           if (!gizmoSession) {
-            setTransformOptions({ pivot: state.gesture ? state.before : !state.before });
+            setTransformOptions({ pivot: res.pivotEdit });
             pivotKey = null;
           }
           event.preventDefault();
@@ -67119,18 +67195,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }
       return Math.max(...xs)>=rect[0]&&Math.min(...xs)<=rect[2]&&Math.max(...ys)>=rect[1]&&Math.min(...ys)<=rect[3];
     }
-    function marqueeSegmentHit(a,b,planes){
-      let lo = 0, hi = 1;
-      for (const plane of planes) {
-        const da = plane.reduce((s, v, i) => s + v * a[i], 0), db =
-          plane.reduce((s, v, i) => s + v * b[i], 0);
-        if (da < 0 && db < 0) return false;
-        if (da < 0) lo = Math.max(lo, da / (da - db));
-        else if (db < 0) hi = Math.min(hi, da / (da - db));
-        if (lo > hi) return false;
-      }
-      return true;
-    }
+    function marqueeSegmentHit(a,b,planes){return (typeof FrameWasmCore!=='undefined'&&FrameWasmCore||globalThis.frameWasm).marqueeClip6P(a,b,planes);}
     function marqueeLineHits(cssRect){
       const bounds=canvas.getBoundingClientRect(),ortho=!!frameViewKind(viewIndex),[near,far]=clippingPlanes(),focal=ortho?zoom:cameraFocal(),aspect=bounds.width/bounds.height;
       const [x,y,u,v]=cssRect.map((n,i)=>(n-(i%2?bounds.top:bounds.left))/(i%2?bounds.height:bounds.width)*2-1);

@@ -12758,7 +12758,11 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
             farGz.setCoordSpace(editor::CoordSpace::Object);
             CHECK(farGz.beginDrag(farSc, farCam, 1280u, 720u, 1.0f, 640.0f, 360.0f, false, farMs, editor::GizmoPart::ScaleUniform),
                   "B-18 ScaleUniform begins at 120 km");
-            farGz.updateDrag(farSc, farCam, 1280u, 720u, 590.0f, 410.0f, false, farMs);
+            // D11 unified world-proportional uniform scale: factor = 1 + 2*(dx - dy)*wpp/(sqrt(2)*extent).
+            // For dx = -dPx, dy = +dPx, 2*(-2*dPx)*wpp/(sqrt(2)*0.01) = -0.5 => dPx = 0.005 * sqrt(2) / (4 * wpp).
+            const f64 farWpp = farCam.worldPerPixelAt({120000.0, 0.0, 0.0}, 720u);
+            const f32 farDPx = static_cast<f32>((0.005 * std::sqrt(2.0)) / (4.0 * farWpp));
+            farGz.updateDrag(farSc, farCam, 1280u, 720u, 640.0f - farDPx, 360.0f + farDPx, false, farMs);
             farSc.evaluateHierarchy(jobs);
             CHECK(std::abs(farSc.localFrames()[farSc.toDense(farId)].millimetres().m[0] - 0.5) < 1e-3,
                   "B-18 ScaleUniform scales 10mm cube down to 0.5 at 120 km without freezing");
@@ -24228,6 +24232,88 @@ static void testSharedPwaCore(JobSystem& jobs) {
                       "U12a scene.catalogue choices has zero duplicate keys for hardware");
             }
         }
+    }
+    // U12b: Portable Gizmo Math & Gesture Session (D1, D2, D6, D10, D11, D12, D13, D15, D19)
+    {
+        using namespace frame::editor;
+        using namespace frame::editor::gizmo_math;
+        using namespace frame::editor::gesture;
+
+        // D1 & D2: Canonical 3D + 2D CURVE_GIZMO tables & reflection signs
+        CHECK(canonical3DGizmoSpecs().size() == 13u, "U12b canonical 3D gizmo has 13 handle specs");
+        CHECK(canonicalCurveGizmo2DSpecs().size() == 7u, "U12b canonical CURVE_GIZMO 2D has 7 handle specs");
+        const auto flatSigns = computeReflectionSigns(false, true, {0.0, 10.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, 0.0, 0.0}, Mat4d::identity());
+        CHECK(flatSigns[0] == 1.0 && flatSigns[1] == 1.0 && flatSigns[2] == 1.0, "U12b D2 flat ortho signs are [1,1,1]");
+        const auto pSigns = computeReflectionSigns(true, false, {-1.0, 0.0, 2.0}, {0.0, 0.0, -1.0}, {0.0, 0.0, 0.0}, Mat4d::identity());
+        CHECK(pSigns[0] == -1.0 && pSigns[1] == 1.0 && pSigns[2] == 1.0, "U12b D2 3D reflection uses >= 0 threshold without -0.05 hysteresis");
+
+        // D1: Flat 2D Ortho gizmo builds 7 flat shapes in Top+World (no 3D Z-move or Y-move)
+        ViewportCamera topCam(ViewKind::Top);
+        topCam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 10.0);
+        SceneStore sG;
+        std::vector<CanonicalMesh> mG;
+        mG.push_back(primitives::makeCube(2.0f, 2.0f, 2.0f));
+        EntityCreateDesc cd{}; cd.name = "Cube"; cd.kind = EntityKind::Mesh; cd.meshIndex = 0u; cd.localSphere = mG[0].sphere;
+        const EntityId cid = sG.createEntity(cd);
+        sG.evaluateHierarchy(jobs);
+        sG.selectSingle(cid);
+        TransformGizmo gz;
+        GizmoDrawList topDl;
+        gz.setCoordSpace(CoordSpace::World);
+        gz.buildDrawList(sG, topCam, 800u, 600u, 1.0f, topDl);
+        CHECK(topDl.tris.size() == 26u, "U12b D1 Top+World flat 2D ortho gizmo emits exact 26 CURVE_GIZMO triangles");
+
+        // D6 & D10: Alt + explicit axis ScaleX -> GizmoSkew with 0.1 quant & preserved lastGizmoOp
+        PointerPriorityExInput pEx{};
+        pEx.base.isAltDown    = true;
+        pEx.hitGizmoScaleAxis = true;
+        pEx.pivotEdit         = false;
+        CHECK(resolvePointerPriorityEx(pEx) == comp_sel::PointerAction::GizmoSkew, "U12b D6 Alt+ScaleX routes to GizmoSkew");
+        pEx.hitGizmoScaleAxis = false;
+        CHECK(resolvePointerPriorityEx(pEx) == comp_sel::PointerAction::Marquee, "U12b D6 Alt+ScaleUniform/empty routes to Marquee");
+        gz.setLastGizmoOp(GizmoOp::Move);
+        gz.setQuantizeEnabled(true);
+        ViewportCamera pCam(ViewKind::Perspective);
+        pCam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 10.0);
+        CHECK(gz.beginDrag(sG, pCam, 800u, 600u, 1.0f, 400.0f, 300.0f, false, mG, GizmoPart::ScaleX, true),
+              "U12b D10 Alt+ScaleX Skew drag begins");
+        CHECK(gz.isDragSkew() && gz.lastGizmoOp() == GizmoOp::Move, "U12b D10 Skew preserves lastGizmoOp");
+        gz.updateDrag(sG, pCam, 800u, 600u, 450.0f, 300.0f, false, mG);
+        const Mat4d skLoc = sG.localFrames()[sG.toDense(cid)].millimetres();
+        CHECK(std::abs(skLoc.m[4]) > 1e-4 && std::abs(std::round(skLoc.m[4] * 10.0) - skLoc.m[4] * 10.0) < 1e-6,
+              "U12b D10 Skew applies 0.1-quantized shear matrix");
+        gz.cancelDrag(sG);
+
+        // D13: DragThresholdGate 2px plain mouse spline vs 6px other
+        DragThresholdInput dtSpline{};
+        dtSpline.scope = comp_sel::Scope::Components; dtSpline.isSpline = true; dtSpline.device = PointerDevice::Mouse;
+        CHECK(computeDragThresholdPx(dtSpline) == 2.0f, "U12b D13 plain mouse spline drag threshold is 2 CSS px");
+        dtSpline.ctrl = true;
+        CHECK(computeDragThresholdPx(dtSpline) == 6.0f, "U12b D13 Ctrl spline drag threshold is 6 CSS px");
+        DragThresholdGate gate{};
+        gate.arm(100.0f, 100.0f, dtSpline);
+        CHECK(!gate.update(104.0f, 100.0f) && gate.update(106.5f, 100.0f), "U12b D13 DragThresholdGate enforces 6px gate");
+
+        // D15: PivotKeyState onFocusLost restores pivotEdit cleanly
+        bool pivEd = false;
+        PivotKeyState pk{};
+        pk.onKeyDown(pivEd, 1.0);
+        CHECK(pivEd && pk.held, "U12b D15 PivotKeyDown forces pivotEdit=true");
+        CHECK(pk.onFocusLost(pivEd) && !pivEd && !pk.held, "U12b D15 onFocusLost resets held key and restores pivotEdit=false");
+
+        // D19: 6-plane homogeneous marquee clip & native helper wireframes
+        const std::array<std::array<f64, 4>, 6> unitPlanes = {{
+            { 1.0, 0.0, 0.0, 1.0}, {-1.0, 0.0, 0.0, 1.0},
+            { 0.0, 1.0, 0.0, 1.0}, { 0.0,-1.0, 0.0, 1.0},
+            { 0.0, 0.0, 1.0,-0.1}, { 0.0, 0.0,-1.0, 10.0}
+        }};
+        CHECK(clipSegmentTo6Planes({-2.0, 0.0, 1.0, 1.0}, {2.0, 0.0, 1.0, 1.0}, unitPlanes),
+              "U12b D19 segment crossing frustum with both endpoints outside clips inside");
+        CHECK(!clipSegmentTo6Planes({-2.0, 2.0, 1.0, 1.0}, {2.0, 2.0, 1.0, 1.0}, unitPlanes),
+              "U12b D19 segment outside frustum rejects");
+        const auto lightWf = buildNativeHelperWireframe(NativeHelperKind::Light, Mat4d::identity(), 1.0);
+        CHECK(lightWf.pointCount == 4u && lightWf.edgeCount == 3u && std::abs(lightWf.points[1].x - 62.0) < 1e-9,
+              "U12b Light nativeHelperWireframe matches 62px arrow geometry");
     }
     {
         SceneStore scene;

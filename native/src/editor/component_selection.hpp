@@ -162,6 +162,7 @@ enum class PointerAction : u8 {
     GizmoCenterOrBody              = 6,
     SceneHelperSelect              = 7,
     ViewportNavigateOrClickOnRelease = 8,
+    GizmoSkew                      = 9,
 };
 
 struct PointerPriorityInput {
