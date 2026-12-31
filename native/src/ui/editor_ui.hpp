@@ -872,12 +872,12 @@ private:
     bool                    treeDirty_        = true;
     std::vector<editor::BrowserRow> treeRows_;
 
-    // Tree Show/Enable drag-painting state (live preview during drag, 1 Undo on release, Escape reverts!)
+    // Tree Show/Enable drag-painting state (one batch on release, Escape discards pending writes)
     bool treePainting_       = false;
     bool treePaintIsEnable_  = false;
     bool treePaintVal_       = true;
     std::unordered_set<u32> treePaintSeen_;
-    std::vector<std::pair<EntityId, bool>> treePaintOriginals_;
+    std::vector<std::pair<EntityId, bool>> treePaintWrites_;
     f32  lastVisColX0_       = 0.0f;
     f32  lastVisColX1_       = 0.0f;
     f32  lastEnColX0_        = 0.0f;

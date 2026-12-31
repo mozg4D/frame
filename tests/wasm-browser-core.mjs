@@ -19,12 +19,10 @@ export async function createActualBrowserFrameWasmBridge(runtime = WebAssembly, 
     bytes ??= await readFile(new URL('../wasm/frame-core.wasm', import.meta.url));
     const entry = 'const {FrameWasmCore,measureClearance}=(()=>{';
     const src = extractBetween(html, html.includes(entry) ? entry : 'const FrameWasmCore=(()=>{', '// A directional solid field');
-    const start = new Function('WebAssembly','globalThis','FrameHash','fetch',src + '\nreturn {core:FrameWasmCore,measureClearance:typeof measureClearance === "function" ? measureClearance : undefined};');
+    const start = new Function('WebAssembly','globalThis','FrameHash',src + '\nreturn {core:FrameWasmCore,measureClearance:typeof measureClearance === "function" ? measureClearance : undefined};');
     const codec = extractBetween(html, 'function createFrameHashCodec(){', 'const FrameHash=createFrameHashCodec();');
     const frameHash = new Function(codec + '\nreturn createFrameHashCodec();')();
-    const bridge = start(runtime, {}, frameHash, async () => new Response(bytes, {
-        headers: {'Content-Type': 'application/wasm'}
-    }));
+    const bridge = start(runtime, {frameStartupModule:runtime.compile(bytes)}, frameHash);
     assert.equal(await bridge.core.ready, true, 'Actual FrameWasmCore failed to initialize');
     return bridge;
 }

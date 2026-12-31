@@ -24,7 +24,6 @@ endif()
 
 set(FRAME_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 set(FRAME_AGILITY_DIR "${FRAME_THIRD_PARTY}/agility_sdk/build/native")
-set(FRAME_WINPIX_DIR  "${FRAME_THIRD_PARTY}/winpix")
 set(FRAME_D3D12MA_DIR    "${FRAME_THIRD_PARTY}/d3d12ma")
 set(FRAME_STREAMLINE_DIR "${FRAME_THIRD_PARTY}/streamline")
 set(FRAME_LIBWEBP_DIR    "${FRAME_THIRD_PARTY}/libwebp")
@@ -143,7 +142,6 @@ add_library(frame_gpu STATIC
 )
 target_include_directories(frame_gpu PUBLIC
     "${FRAME_AGILITY_DIR}/include"
-    "${FRAME_WINPIX_DIR}/Include/WinPixEventRuntime"
     "${FRAME_STREAMLINE_DIR}/include"
     src
 )
@@ -158,9 +156,7 @@ target_link_libraries(frame_gpu PUBLIC
     dwmapi.lib
     comdlg32.lib
     shell32.lib
-    "${FRAME_WINPIX_DIR}/bin/x64/WinPixEventRuntime.lib"
 )
-target_compile_definitions(frame_gpu PUBLIC USE_PIX=1)
 
 add_library(frame_render STATIC
     src/render/dxr_accel.cpp
@@ -387,7 +383,7 @@ get_property(ALL_WGSL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_WGSL)
 add_custom_target(frame_shaders_build DEPENDS ${ALL_DXIL_SHADERS} ${ALL_WGSL_SHADERS})
 add_dependencies(frame_shaders frame_shaders_build)
 
-# Helper to deploy Agility SDK + WinPix + NVIDIA Streamline v2.14.16 DLLs next to an executable
+# Helper to deploy Agility SDK + NVIDIA Streamline v2.14.16 DLLs next to an executable
 function(frame_deploy_runtime_dlls TARGET_NAME)
     set(SL_BIN_DIR "${FRAME_STREAMLINE_DIR}/bin/x64")
     add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
@@ -398,7 +394,6 @@ function(frame_deploy_runtime_dlls TARGET_NAME)
             "${FRAME_AGILITY_DIR}/bin/x64/D3D12StateObjectCompiler.dll"
             "$<TARGET_FILE_DIR:${TARGET_NAME}>/D3D12/"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${FRAME_WINPIX_DIR}/bin/x64/WinPixEventRuntime.dll"
             "${SL_BIN_DIR}/sl.interposer.dll"
             "${SL_BIN_DIR}/sl.common.dll"
             "${SL_BIN_DIR}/sl.dlss.dll"
@@ -410,7 +405,7 @@ function(frame_deploy_runtime_dlls TARGET_NAME)
             "${SL_BIN_DIR}/nvngx_dlssd.dll"
             "${SL_BIN_DIR}/nvngx_dlssg.dll"
             "$<TARGET_FILE_DIR:${TARGET_NAME}>/"
-        COMMENT "Deploying D3D12 Agility SDK 621, WinPix & NVIDIA Streamline DLLs for ${TARGET_NAME}"
+        COMMENT "Deploying D3D12 Agility SDK 621 & NVIDIA Streamline DLLs for ${TARGET_NAME}"
     )
 endfunction()
 
@@ -480,7 +475,6 @@ if(Python3_Interpreter_FOUND)
         DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/../index.html"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../wasm/frame-core.wasm"
             "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/plugin.json"
             "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/icon.svg"
             "${CMAKE_CURRENT_SOURCE_DIR}/../plugins/atomic/plugin.js"

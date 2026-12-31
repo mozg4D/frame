@@ -6,6 +6,9 @@ exclude callees and may alias. Source bytes do not measure linked contribution.
 Identical artifact blobs can indicate a source-only revision. No build or freshness check.
 """
 import argparse
+import base64
+import gzip
+import re
 import json
 import subprocess
 import sys
@@ -54,7 +57,7 @@ def measure(ref, brotli):
             blobs[name] = blob
         elif name.endswith(('.cpp', '.hpp', '.h')) and '/tests/' not in name:
             source[name] = int(length)
-    required = set(ARTIFACTS) - {'Frame.html'}  # The original baseline predates the standalone editor.
+    required = {'index.html', 'frame-sw.js'}
     if missing := required - blobs.keys():
         raise ValueError(f'Missing release files at {commit}: {sorted(missing)}')
     sizes = {}
@@ -68,6 +71,11 @@ def measure(ref, brotli):
         sizes[name] = len(data)
         for codec, count in packed.items():
             sizes[name + '.' + codec] = count
+        if name == 'index.html' and 'wasm/frame-core.wasm' not in blobs:
+            payload = re.search(rb'<script id="frame-core" type="text/plain">([^<]+)</script>', data)
+            wasm = wasm_layout(gzip.decompress(base64.b64decode(payload[1])))
+            for key, length in wasm['sections'].items():
+                sizes['WASM ' + (SECTION[key] if key < len(SECTION) else str(key))] = length
         if name == 'Frame.exe':
             _, sections, end = pe_layout(data)
             if end > len(data):

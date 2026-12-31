@@ -1660,8 +1660,6 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         embedded.insert(path);
         blobs.push_back({path, "application/json", std::vector<u8>(text.begin(), text.end())});
     };
-    // The core module is a runtime dependency even for scenes without plugins.
-    if (!embed("wasm/frame-core.wasm")) return false;
     bool cjk = spline_font::usesSupplement(scene.documentation().text());
     for (u32 i=0; !cjk && i<scene.count(); ++i) {
         const auto* param=scene.paramSplineDesc(scene.entityIds()[i]);

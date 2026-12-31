@@ -1,5 +1,5 @@
 #include "io/step_io.hpp"
-#include "io/web_io.hpp"
+#include "io/step_document.hpp"
 
 #include "core/math.hpp"
 #include "core/utf8_path.hpp"
@@ -29,26 +29,15 @@ namespace frame::io {
 namespace {
 
 // =============================================================================
-// ISO 10303-21 Part-21 Recursive Value AST & Parser
-// =============================================================================
-
-struct StepVal {
-    enum class Kind : u8 { Null, Unset, Ref, Number, String, Enum, List, Typed };
-    Kind                 kind = Kind::Null;
-    u32                  refId = 0;
-    f64                  num   = 0.0;
-    std::string          str;
-    std::vector<StepVal> list;
-};
-
+// Borrow the shared Part 21 records for assembly and tessellated geometry.
+using step::StepVal;
 struct StepEntity {
-    u32                  id = 0;
-    std::string          type; // Uppercase primary entity type (or "COMPOUND")
-    std::vector<StepVal> args;
-    // For complex/compound entities like (BOUNDED_SURFACE() B_SPLINE_SURFACE(...) RATIONAL_B_SPLINE_SURFACE(...))
-    std::vector<std::pair<std::string, std::vector<StepVal>>> parts;
+    u64 id;
+    std::string_view type;
+    std::span<const StepVal> args;
+    std::span<const step::StepComp> parts;
 
-    const std::vector<StepVal>* findPart(std::string_view partName) const {
+    const std::span<const StepVal>* findPart(std::string_view partName) const {
         if (type == partName) return &args;
         for (const auto& [k, v] : parts) {
             if (k == partName) return &v;
@@ -66,187 +55,6 @@ std::string toUpperAscii(std::string_view s) {
     for (char& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     return out;
 }
-
-class StepParser {
-public:
-    explicit StepParser(std::string_view src) : src_(src) {}
-
-    bool parseDataSection(std::unordered_map<u32, StepEntity>& outEntities) {
-        skipWsAndComments();
-        if (!matchWord("ISO-10303-21") || !take(';')) return false;
-        // Scan the header lexically so quoted descriptions/comments cannot
-        // manufacture a DATA delimiter or an end marker.
-        bool haveData = false;
-        while (!failed_ && pos_ < src_.size()) {
-            skipWsAndComments();
-            if (matchWord("DATA")) { haveData = take(';'); break; }
-            if (!skipStatement()) return false;
-        }
-        if (!haveData) return false;
-        while (!failed_ && pos_ < src_.size()) {
-            skipWsAndComments();
-            if (matchWord("ENDSEC")) {
-                if (!take(';')) return false;
-                skipWsAndComments();
-                if (!matchWord("END-ISO-10303-21") || !take(';')) return false;
-                skipWsAndComments();
-                return !failed_ && pos_ == src_.size();
-            }
-            if (!take('#')) return false;
-            const u32 id = parseUint();
-            if (!id || !take('=')) return false;
-            skipWsAndComments();
-            StepEntity ent{};
-            ent.id = id;
-            if (pos_ < src_.size() && src_[pos_] == '(') {
-                ++pos_;
-                ent.type = "COMPOUND";
-                while (!failed_) {
-                    skipWsAndComments();
-                    if (pos_ >= src_.size()) return false;
-                    if (src_[pos_] == ')') { ++pos_; break; }
-                    std::string type = toUpperAscii(parseIdent());
-                    if (type.empty()) return false;
-                    auto args = parseArgList(0);
-                    ent.parts.emplace_back(std::move(type), std::move(args));
-                }
-                if (ent.parts.empty()) return false;
-            } else {
-                ent.type = toUpperAscii(parseIdent());
-                if (ent.type.empty()) return false;
-                ent.args = parseArgList(0);
-            }
-            if (failed_ || !take(';') || !outEntities.emplace(id, std::move(ent)).second) return false;
-        }
-        return false;
-    }
-
-private:
-    std::string_view src_;
-    size_t pos_ = 0;
-    bool failed_ = false;
-
-    void skipWsAndComments() {
-        while (pos_ < src_.size()) {
-            if (std::isspace(static_cast<unsigned char>(src_[pos_]))) { ++pos_; continue; }
-            if (pos_ + 1 < src_.size() && src_[pos_] == '/' && src_[pos_ + 1] == '*') {
-                const size_t end = src_.find("*/", pos_ + 2);
-                if (end == std::string_view::npos) { failed_ = true; pos_ = src_.size(); return; }
-                pos_ = end + 2;
-                continue;
-            }
-            break;
-        }
-    }
-    bool take(char c) {
-        skipWsAndComments();
-        if (failed_ || pos_ >= src_.size() || src_[pos_] != c) { failed_ = true; return false; }
-        ++pos_; return true;
-    }
-    bool matchWord(std::string_view word) {
-        if (word.size() > src_.size() - pos_) return false;
-        for (size_t i = 0; i < word.size(); ++i)
-            if (std::toupper(static_cast<unsigned char>(src_[pos_ + i])) != word[i]) return false;
-        const size_t end = pos_ + word.size();
-        if (end < src_.size() && (std::isalnum(static_cast<unsigned char>(src_[end])) || src_[end] == '_')) return false;
-        pos_ = end; return true;
-    }
-    bool skipStatement() {
-        while (pos_ < src_.size() && !failed_) {
-            skipWsAndComments();
-            if (pos_ >= src_.size()) break;
-            if (src_[pos_] == '\'') { parseString(); continue; }
-            if (src_[pos_++] == ';') return true;
-        }
-        return false;
-    }
-    u32 parseUint() {
-        const size_t start = pos_;
-        while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) ++pos_;
-        u32 value = 0;
-        const auto result = std::from_chars(src_.data()+start, src_.data()+pos_, value);
-        if (result.ec != std::errc{} || result.ptr != src_.data()+pos_ || !value) failed_ = true;
-        return value;
-    }
-    std::string parseIdent() {
-        skipWsAndComments();
-        const size_t start = pos_;
-        if (pos_ >= src_.size() || !(std::isalpha(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '_')) return {};
-        while (pos_ < src_.size() && (std::isalnum(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '_')) ++pos_;
-        return std::string(src_.substr(start, pos_-start));
-    }
-    std::string parseString() {
-        std::string out;
-        if (!take('\'')) return out;
-        while (pos_ < src_.size()) {
-            const char c = src_[pos_++];
-            if (c == '\'') {
-                if (pos_ < src_.size() && src_[pos_] == '\'') ++pos_;
-                else return out;
-            }
-            out.push_back(c);
-        }
-        failed_ = true;
-        return out;
-    }
-    std::vector<StepVal> parseArgList(unsigned depth) {
-        std::vector<StepVal> result;
-        if (depth > 64 || !take('(')) { failed_ = true; return result; }
-        skipWsAndComments();
-        if (pos_ < src_.size() && src_[pos_] == ')') { ++pos_; return result; }
-        while (!failed_) {
-            result.push_back(parseValue(depth + 1));
-            skipWsAndComments();
-            if (failed_ || pos_ >= src_.size()) { failed_ = true; break; }
-            if (src_[pos_] == ')') { ++pos_; return result; }
-            if (!take(',')) break;
-        }
-        return result;
-    }
-    StepVal parseValue(unsigned depth) {
-        StepVal value{};
-        skipWsAndComments();
-        if (failed_ || depth > 64 || pos_ >= src_.size()) { failed_ = true; return value; }
-        const char c = src_[pos_];
-        if (c == '$' || c == '*') { ++pos_; value.kind = c == '$' ? StepVal::Kind::Null : StepVal::Kind::Unset; return value; }
-        if (c == '#') { ++pos_; value.kind = StepVal::Kind::Ref; value.refId = parseUint(); return value; }
-        if (c == '\'') { value.kind = StepVal::Kind::String; value.str = parseString(); return value; }
-        if (c == '(') { value.kind = StepVal::Kind::List; value.list = parseArgList(depth + 1); return value; }
-        if (c == '.' && (pos_+1 >= src_.size() || !std::isdigit(static_cast<unsigned char>(src_[pos_+1])))) {
-            ++pos_; const size_t start = pos_;
-            while (pos_ < src_.size() && (std::isalnum(static_cast<unsigned char>(src_[pos_])) || src_[pos_] == '_')) ++pos_;
-            value.kind = StepVal::Kind::Enum; value.str = toUpperAscii(src_.substr(start,pos_-start));
-            if (value.str.empty() || !take('.')) failed_ = true;
-            return value;
-        }
-        if (c == '-' || c == '+' || c == '.' || std::isdigit(static_cast<unsigned char>(c))) {
-            const size_t start = pos_;
-            while (pos_ < src_.size()) {
-                const char n = src_[pos_];
-                if (!(std::isdigit(static_cast<unsigned char>(n)) || n == '+' || n == '-' || n == '.' || n == 'e' || n == 'E')) break;
-                ++pos_;
-            }
-            const std::string number(src_.substr(start,pos_-start));
-            char* end = nullptr;
-            value.kind = StepVal::Kind::Number;
-            value.num = std::strtod(number.c_str(), &end);
-            if (end != number.c_str()+number.size() || end == number.c_str() || !std::isfinite(value.num)) failed_ = true;
-            return value;
-        }
-        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
-            value.kind = StepVal::Kind::Typed;
-            value.str = toUpperAscii(parseIdent());
-            value.list = parseArgList(depth + 1);
-            return value;
-        }
-        failed_ = true;
-        return value;
-    }
-};
-
-// =============================================================================
-// STEP Geometry & B-Rep Evaluator
-// =============================================================================
 
 struct Placement3D {
     Vec3d origin{0.0, 0.0, 0.0};
@@ -300,41 +108,39 @@ void evalBSplineBasis(int degree, f64 u, std::span<const f64> knots, int numCtrl
 }
 
 struct StepSceneEval {
-    const std::unordered_map<u32, StepEntity>& ents;
+    const std::unordered_map<u64, StepEntity>& ents;
     f64 unitScale = 0.001; // Default STEP mm -> meters
 
-    const StepEntity* get(u32 id) const {
+    const StepEntity* get(u64 id) const {
         auto it = ents.find(id);
         return it != ents.end() ? &it->second : nullptr;
     }
 
     const StepEntity* getRef(const StepVal& v) const {
-        return (v.kind == StepVal::Kind::Ref) ? get(v.refId) : nullptr;
+        return (v.kind == StepVal::Kind::Ref) ? get(v.ref) : nullptr;
     }
 
     bool readVec3(const StepVal& listVal, Vec3d& out, bool applyUnit) const {
         if (listVal.kind != StepVal::Kind::List || listVal.list.size() < 2 || listVal.list.size() > 3) return false;
         const f64 s = applyUnit ? unitScale : 1.0;
-        for (const auto& v : listVal.list) if (v.kind != StepVal::Kind::Number) return false;
+        for (const auto& v : listVal.list) if (v.kind != StepVal::Kind::Num) return false;
         out = {listVal.list[0].num * s, listVal.list[1].num * s, listVal.list.size() == 3 ? listVal.list[2].num * s : 0.0};
         return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z) &&
                std::abs(out.x) <= std::numeric_limits<f32>::max() && std::abs(out.y) <= std::numeric_limits<f32>::max() && std::abs(out.z) <= std::numeric_limits<f32>::max();
     }
 
-    bool evalPoint(u32 id, Vec3d& out, unsigned depth = 0) const {
-        if (depth > 16) return false;
+    bool evalPoint(u64 id, Vec3d& out) const {
         const auto* e = get(id);
-        if (!e) return false;
-        if (e->type == "CARTESIAN_POINT" && e->args.size() >= 2) {
-            return readVec3(e->args[1], out, true);
+        // A longer chain than the entity set necessarily repeats an ID.
+        size_t remaining = ents.size();
+        while (e && e->type == "VERTEX_POINT") {
+            if (!remaining-- || e->args.size() < 2 || e->args[1].kind != StepVal::Kind::Ref) return false;
+            e = getRef(e->args[1]);
         }
-        if (e->type == "VERTEX_POINT" && e->args.size() >= 2 && e->args[1].kind == StepVal::Kind::Ref) {
-            return evalPoint(e->args[1].refId, out, depth + 1);
-        }
-        return false;
+        return e && e->type == "CARTESIAN_POINT" && e->args.size() >= 2 && readVec3(e->args[1], out, true);
     }
 
-    bool evalDirection(u32 id, Vec3d& out) const {
+    bool evalDirection(u64 id, Vec3d& out) const {
         const auto* e = get(id);
         if (!e || e->type != "DIRECTION" || e->args.size() < 2) return false;
         if (!readVec3(e->args[1], out, false)) return false;
@@ -344,13 +150,13 @@ struct StepSceneEval {
         return true;
     }
 
-    Placement3D evalPlacement(u32 id) const {
+    Placement3D evalPlacement(u64 id) const {
         Placement3D pl{};
         const auto* e = get(id);
         if (!e || e->type != "AXIS2_PLACEMENT_3D") return pl;
-        if (e->args.size() >= 2 && e->args[1].kind == StepVal::Kind::Ref) evalPoint(e->args[1].refId, pl.origin);
-        bool hasZ = (e->args.size() >= 3 && e->args[2].kind == StepVal::Kind::Ref && evalDirection(e->args[2].refId, pl.zAxis));
-        bool hasX = (e->args.size() >= 4 && e->args[3].kind == StepVal::Kind::Ref && evalDirection(e->args[3].refId, pl.xAxis));
+        if (e->args.size() >= 2 && e->args[1].kind == StepVal::Kind::Ref) evalPoint(e->args[1].ref, pl.origin);
+        bool hasZ = (e->args.size() >= 3 && e->args[2].kind == StepVal::Kind::Ref && evalDirection(e->args[2].ref, pl.zAxis));
+        bool hasX = (e->args.size() >= 4 && e->args[3].kind == StepVal::Kind::Ref && evalDirection(e->args[3].ref, pl.xAxis));
         if (!hasZ) pl.zAxis = {0.0, 0.0, 1.0};
         if (hasX) {
             pl.xAxis = pl.xAxis - pl.zAxis * dot(pl.xAxis, pl.zAxis);
@@ -397,7 +203,7 @@ struct StepSceneEval {
     void sampleEdgeCurve(const StepEntity& ec, Vec3d pStart, Vec3d pEnd, bool sense, std::vector<Vec3d>& outPts) const {
         const auto* geom = (ec.args.size() >= 4) ? getRef(ec.args[3]) : nullptr;
         // Unwrap ISO 10303-42 SURFACE_CURVE / SEAM_CURVE / INTERSECTION_CURVE to underlying 3D curve_3d (arg[1])
-        for (int depth = 0; depth < 4 && geom; ++depth) {
+        for (size_t remaining = ents.size(); remaining && geom; --remaining) {
             if ((geom->type == "SURFACE_CURVE" || geom->type == "SEAM_CURVE" || geom->type == "INTERSECTION_CURVE") &&
                 geom->args.size() >= 2 && geom->args[1].kind == StepVal::Kind::Ref) {
                 geom = getRef(geom->args[1]);
@@ -418,7 +224,7 @@ struct StepSceneEval {
                 outPts.push_back(a);
                 return;
             }
-            const Placement3D pl = evalPlacement(geom->args[1].refId);
+            const Placement3D pl = evalPlacement(geom->args[1].ref);
             const f64 rx = geom->args[2].num * unitScale;
             const f64 ry = (geom->type == "ELLIPSE" && geom->args.size() >= 4) ? (geom->args[3].num * unitScale) : rx;
             if (rx < 1e-9 || ry < 1e-9) { outPts.push_back(a); return; }
@@ -462,7 +268,7 @@ struct StepSceneEval {
                     cps.reserve(cpList.size());
                     for (const auto& cpv : cpList) {
                         Vec3d pt{};
-                        if (cpv.kind == StepVal::Kind::Ref && evalPoint(cpv.refId, pt)) cps.push_back(pt);
+                        if (cpv.kind == StepVal::Kind::Ref && evalPoint(cpv.ref, pt)) cps.push_back(pt);
                     }
                     std::vector<f64> weights(cps.size(), 1.0);
                     if (const auto* rbs = geom->findPart("RATIONAL_B_SPLINE_CURVE"); rbs && !rbs->empty() && (*rbs)[0].kind == StepVal::Kind::List) {
@@ -531,7 +337,7 @@ struct StepSceneEval {
         if (loopEnt->type == "POLY_LOOP") {
             for (const auto& ptVal : loopEnt->args[1].list) {
                 Vec3d pt{};
-                if (ptVal.kind == StepVal::Kind::Ref && evalPoint(ptVal.refId, pt)) pts.push_back(pt);
+                if (ptVal.kind == StepVal::Kind::Ref && evalPoint(ptVal.ref, pt)) pts.push_back(pt);
             }
             if (!boundOrient) std::reverse(pts.begin(), pts.end());
             return pts;
@@ -545,8 +351,8 @@ struct StepSceneEval {
             if (!ec || ec->type != "EDGE_CURVE" || ec->args.size() < 5) continue;
 
             Vec3d v0{}, v1{};
-            if (ec->args[1].kind != StepVal::Kind::Ref || !evalPoint(ec->args[1].refId, v0)) continue;
-            if (ec->args[2].kind != StepVal::Kind::Ref || !evalPoint(ec->args[2].refId, v1)) continue;
+            if (ec->args[1].kind != StepVal::Kind::Ref || !evalPoint(ec->args[1].ref, v0)) continue;
+            if (ec->args[2].kind != StepVal::Kind::Ref || !evalPoint(ec->args[2].ref, v1)) continue;
 
             const bool ecSense = (ec->args[4].str != "F");
             const bool oeSense = (oe->args[4].str != "F");
@@ -1007,7 +813,7 @@ void tessellateAdvancedFace(const StepSceneEval& ev, const StepEntity& face, Can
 
     if (surf->type == "PLANE") {
         const Placement3D pl = (surf->args.size() >= 2 && surf->args[1].kind == StepVal::Kind::Ref)
-                                   ? ev.evalPlacement(surf->args[1].refId)
+                                   ? ev.evalPlacement(surf->args[1].ref)
                                    : Placement3D{};
         triangulatePlanarFace(pl, loops, sameSense, outMesh);
         return;
@@ -1018,7 +824,7 @@ void tessellateAdvancedFace(const StepSceneEval& ev, const StepEntity& face, Can
     for (const auto& l : loops) allPts.insert(allPts.end(), l.begin(), l.end());
 
     if (surf->type == "CYLINDRICAL_SURFACE" && surf->args.size() >= 3) {
-        const Placement3D pl = ev.evalPlacement(surf->args[1].refId);
+        const Placement3D pl = ev.evalPlacement(surf->args[1].ref);
         const f64 r = surf->args[2].num * ev.unitScale;
         if (r < 1e-9 || allPts.empty()) return;
 
@@ -1054,7 +860,7 @@ void tessellateAdvancedFace(const StepSceneEval& ev, const StepEntity& face, Can
     }
 
     if (surf->type == "CONICAL_SURFACE" && surf->args.size() >= 4) {
-        const Placement3D pl = ev.evalPlacement(surf->args[1].refId);
+        const Placement3D pl = ev.evalPlacement(surf->args[1].ref);
         const f64 r0 = surf->args[2].num * ev.unitScale;
         const f64 semiAngle = surf->args[3].num;
         if (allPts.empty()) return;
@@ -1093,7 +899,7 @@ void tessellateAdvancedFace(const StepSceneEval& ev, const StepEntity& face, Can
     }
 
     if (surf->type == "SPHERICAL_SURFACE" && surf->args.size() >= 3) {
-        const Placement3D pl = ev.evalPlacement(surf->args[1].refId);
+        const Placement3D pl = ev.evalPlacement(surf->args[1].ref);
         const f64 r = surf->args[2].num * ev.unitScale;
         if (r < 1e-9) return;
         f64 phiMin = -0.5 * kPiD, phiMax = 0.5 * kPiD;
@@ -1150,7 +956,7 @@ void tessellateAdvancedFace(const StepSceneEval& ev, const StepEntity& face, Can
     }
 
     if (surf->type == "TOROIDAL_SURFACE" && surf->args.size() >= 4) {
-        const Placement3D pl = ev.evalPlacement(surf->args[1].refId);
+        const Placement3D pl = ev.evalPlacement(surf->args[1].ref);
         const f64 R = surf->args[2].num * ev.unitScale;
         const f64 r = surf->args[3].num * ev.unitScale;
         if (R < 1e-9 || r < 1e-9) return;
@@ -1215,7 +1021,7 @@ void tessellateAdvancedFace(const StepSceneEval& ev, const StepEntity& face, Can
                     for (int iu = 0; iu < nuCtrl; ++iu) {
                         for (int iv = 0; iv < nvCtrl && iv < static_cast<int>(cpGridVal.list[iu].list.size()); ++iv) {
                             const auto& pv = cpGridVal.list[iu].list[iv];
-                            if (pv.kind == StepVal::Kind::Ref) ev.evalPoint(pv.refId, cps[static_cast<size_t>(iu) * nvCtrl + iv]);
+                            if (pv.kind == StepVal::Kind::Ref) ev.evalPoint(pv.ref, cps[static_cast<size_t>(iu) * nvCtrl + iv]);
                         }
                     }
                     if (const auto* rbs = surf->findPart("RATIONAL_B_SPLINE_SURFACE"); rbs && !rbs->empty() && (*rbs)[0].kind == StepVal::Kind::List) {
@@ -1517,7 +1323,7 @@ bool isDraughtingOrPresentationRep(const StepEntity& rep) {
            rep.hasPart("DEFINITIONAL_REPRESENTATION");
 }
 
-const std::vector<StepVal>* repItemsList(const StepEntity& rep) {
+const std::span<const StepVal>* repItemsList(const StepEntity& rep) {
     if (rep.type != "COMPOUND") {
         if (rep.args.size() >= 2 && rep.args[1].kind == StepVal::Kind::List) return &rep.args[1].list;
         return nullptr;
@@ -1535,9 +1341,9 @@ const std::vector<StepVal>* repItemsList(const StepEntity& rep) {
 
 std::string repNameString(const StepEntity& rep) {
     if (rep.type != "COMPOUND") {
-        return (!rep.args.empty() && rep.args[0].kind == StepVal::Kind::String) ? rep.args[0].str : std::string{};
+        return (!rep.args.empty() && rep.args[0].kind == StepVal::Kind::Str) ? rep.args[0].str : std::string{};
     }
-    if (const auto* rp = rep.findPart("REPRESENTATION"); rp && !rp->empty() && (*rp)[0].kind == StepVal::Kind::String) {
+    if (const auto* rp = rep.findPart("REPRESENTATION"); rp && !rp->empty() && (*rp)[0].kind == StepVal::Kind::Str) {
         return (*rp)[0].str;
     }
     return {};
@@ -1552,7 +1358,7 @@ Mat4d placementToMat4d(const Placement3D& pl) {
     return m;
 }
 
-bool evalTargetTransformMat4d(const StepSceneEval& ev, u32 targId, Mat4d& outMat) {
+bool evalTargetTransformMat4d(const StepSceneEval& ev, u64 targId, Mat4d& outMat) {
     const auto* te = ev.get(targId);
     if (!te) return false;
     if (te->type == "AXIS2_PLACEMENT_3D") {
@@ -1569,11 +1375,11 @@ bool evalTargetTransformMat4d(const StepSceneEval& ev, u32 targId, Mat4d& outMat
         f64 sx = 1.0, sy = 1.0, sz = 1.0;
 
         if (te->type != "COMPOUND") {
-            if (te->args.size() < 5 || te->args[4].kind != StepVal::Kind::Ref || !ev.evalPoint(te->args[4].refId, origin)) {
+            if (te->args.size() < 5 || te->args[4].kind != StepVal::Kind::Ref || !ev.evalPoint(te->args[4].ref, origin)) {
                 return false;
             }
-            const bool has1 = (te->args[2].kind == StepVal::Kind::Ref && ev.evalDirection(te->args[2].refId, u1));
-            bool has2       = (te->args[3].kind == StepVal::Kind::Ref && ev.evalDirection(te->args[3].refId, u2));
+            const bool has1 = (te->args[2].kind == StepVal::Kind::Ref && ev.evalDirection(te->args[2].ref, u1));
+            bool has2       = (te->args[3].kind == StepVal::Kind::Ref && ev.evalDirection(te->args[3].ref, u2));
             if (!has1) u1 = {1.0, 0.0, 0.0};
             if (has2) {
                 u2 = u2 - u1 * dot(u2, u1);
@@ -1584,27 +1390,27 @@ bool evalTargetTransformMat4d(const StepSceneEval& ev, u32 targId, Mat4d& outMat
                 const Vec3d ref = (std::abs(u1.z) < 0.8) ? Vec3d{0.0, 0.0, 1.0} : Vec3d{0.0, 1.0, 0.0};
                 u2 = normalize(cross(ref, u1));
             }
-            if (te->args.size() >= 7 && te->args[6].kind == StepVal::Kind::Ref && ev.evalDirection(te->args[6].refId, u3)) {
+            if (te->args.size() >= 7 && te->args[6].kind == StepVal::Kind::Ref && ev.evalDirection(te->args[6].ref, u3)) {
                 u3 = u3 - u1 * dot(u3, u1) - u2 * dot(u3, u2);
                 u3 = (length(u3) > 1e-9) ? normalize(u3) : normalize(cross(u1, u2));
             } else {
                 u3 = normalize(cross(u1, u2));
             }
-            if (te->args.size() >= 6 && te->args[5].kind == StepVal::Kind::Number && std::isfinite(te->args[5].num) && std::abs(te->args[5].num) > 1e-9) {
+            if (te->args.size() >= 6 && te->args[5].kind == StepVal::Kind::Num && std::isfinite(te->args[5].num) && std::abs(te->args[5].num) > 1e-9) {
                 sx = sy = sz = te->args[5].num;
             }
             if (te->type == "CARTESIAN_TRANSFORMATION_OPERATOR_3D_NON_UNIFORM") {
-                if (te->args.size() >= 8 && te->args[7].kind == StepVal::Kind::Number && std::isfinite(te->args[7].num) && std::abs(te->args[7].num) > 1e-9) sy = te->args[7].num;
-                if (te->args.size() >= 9 && te->args[8].kind == StepVal::Kind::Number && std::isfinite(te->args[8].num) && std::abs(te->args[8].num) > 1e-9) sz = te->args[8].num;
+                if (te->args.size() >= 8 && te->args[7].kind == StepVal::Kind::Num && std::isfinite(te->args[7].num) && std::abs(te->args[7].num) > 1e-9) sy = te->args[7].num;
+                if (te->args.size() >= 9 && te->args[8].kind == StepVal::Kind::Num && std::isfinite(te->args[8].num) && std::abs(te->args[8].num) > 1e-9) sz = te->args[8].num;
             }
         } else {
             const auto* base = te->findPart("CARTESIAN_TRANSFORMATION_OPERATOR");
             const auto* op3d = te->findPart("CARTESIAN_TRANSFORMATION_OPERATOR_3D");
-            if (!base || base->size() < 3 || (*base)[2].kind != StepVal::Kind::Ref || !ev.evalPoint((*base)[2].refId, origin)) {
+            if (!base || base->size() < 3 || (*base)[2].kind != StepVal::Kind::Ref || !ev.evalPoint((*base)[2].ref, origin)) {
                 return false;
             }
-            const bool has1 = ((*base)[0].kind == StepVal::Kind::Ref && ev.evalDirection((*base)[0].refId, u1));
-            bool has2       = ((*base)[1].kind == StepVal::Kind::Ref && ev.evalDirection((*base)[1].refId, u2));
+            const bool has1 = ((*base)[0].kind == StepVal::Kind::Ref && ev.evalDirection((*base)[0].ref, u1));
+            bool has2       = ((*base)[1].kind == StepVal::Kind::Ref && ev.evalDirection((*base)[1].ref, u2));
             if (!has1) u1 = {1.0, 0.0, 0.0};
             if (has2) {
                 u2 = u2 - u1 * dot(u2, u1);
@@ -1615,13 +1421,13 @@ bool evalTargetTransformMat4d(const StepSceneEval& ev, u32 targId, Mat4d& outMat
                 const Vec3d ref = (std::abs(u1.z) < 0.8) ? Vec3d{0.0, 0.0, 1.0} : Vec3d{0.0, 1.0, 0.0};
                 u2 = normalize(cross(ref, u1));
             }
-            if (op3d && !op3d->empty() && (*op3d)[0].kind == StepVal::Kind::Ref && ev.evalDirection((*op3d)[0].refId, u3)) {
+            if (op3d && !op3d->empty() && (*op3d)[0].kind == StepVal::Kind::Ref && ev.evalDirection((*op3d)[0].ref, u3)) {
                 u3 = u3 - u1 * dot(u3, u1) - u2 * dot(u3, u2);
                 u3 = (length(u3) > 1e-9) ? normalize(u3) : normalize(cross(u1, u2));
             } else {
                 u3 = normalize(cross(u1, u2));
             }
-            if (base->size() >= 4 && (*base)[3].kind == StepVal::Kind::Number && std::isfinite((*base)[3].num) && std::abs((*base)[3].num) > 1e-9) {
+            if (base->size() >= 4 && (*base)[3].kind == StepVal::Kind::Num && std::isfinite((*base)[3].num) && std::abs((*base)[3].num) > 1e-9) {
                 sx = sy = sz = (*base)[3].num;
             }
         }
@@ -1691,132 +1497,110 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
         return false;
     }
 
-    std::string_view src(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-
-    // Unified Phase 5b-2 Web-Contract STEP Path:
-    // Use shared portable C++23 parseStepWeb (exact cubic Bezier fitting + surface_builder::buildSplineCell)
-    // for all standard ISO 10303-21 B-Rep STEP files, matching PWA triangles/bounds/volumes 1:1.
-    // Desktop-extended constructs (MAPPED_ITEM assemblies, AP242 TRIANGULATED_FACE/TESSELLATED_SHELL,
-    // POLY_LOOP, or minimal unit-test STEP payloads without FILE_SCHEMA/GLOBAL_UNIT_ASSIGNED_CONTEXT)
-    // continue through the extended desktop handler below.
-    {
-        auto hasTokenCI = [&](std::string_view tok) -> bool {
-            if (tok.size() > src.size()) return false;
-            for (size_t i = 0; i + tok.size() <= src.size(); ++i) {
-                bool eq = true;
-                for (size_t j = 0; j < tok.size(); ++j) {
-                    const unsigned char a = static_cast<unsigned char>(src[i + j]);
-                    const unsigned char b = static_cast<unsigned char>(tok[j]);
-                    if (std::toupper(a) != b) { eq = false; break; }
-                }
-                if (eq) return true;
-            }
-            return false;
-        };
-        const bool hasDesktopExt =
-            hasTokenCI("MAPPED_ITEM") || hasTokenCI("TRIANGULATED_FACE") ||
-            hasTokenCI("TESSELLATED_SHELL") || hasTokenCI("POLY_LOOP") ||
-            hasTokenCI("ADVANCED_FACE('',(),");
-        const bool hasWebPrereqs =
-            hasTokenCI("FILE_SCHEMA") && hasTokenCI("GLOBAL_UNIT_ASSIGNED_CONTEXT") &&
-            (hasTokenCI("MANIFOLD_SOLID_BREP") || hasTokenCI("BREP_WITH_VOIDS") ||
-             hasTokenCI("SHELL_BASED_SURFACE_MODEL") || hasTokenCI("FACE_BASED_SURFACE_MODEL"));
-        if (!hasDesktopExt && hasWebPrereqs) {
-            ParsedStepScene parsed{};
-            std::string webErr;
-            StepDecodeOptions opts{};
-            opts.rejectAssemblies = true;
-            if (!parseStepWeb(bytes, parsed, &webErr, opts)) {
-                if (outError) *outError = webErr.empty() ? "Invalid STEP file" : webErr;
-                return false;
-            }
-            if (!merge) { scene.clear(); meshes.clear(); }
-            HistoryEntry mergeHist{};
-            mergeHist.label = "Import STEP";
-            Aabb3f totalBounds{};
-            for (const auto& sp : parsed.parts) {
-                CanonicalMesh cm{};
-                cm.name = sp.name.empty() ? (name.empty() ? "STEP" : name) : sp.name;
-                const size_t vc = sp.vertices.size() / 3u;
-                cm.positions.resize(vc);
-                for (size_t v = 0; v < vc; ++v) {
-                    const f64 x = static_cast<f64>(sp.vertices[v * 3u + 0u]) * 0.001;
-                    const f64 y = static_cast<f64>(sp.vertices[v * 3u + 1u]) * 0.001;
-                    const f64 z = static_cast<f64>(sp.vertices[v * 3u + 2u]) * 0.001;
-                    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-                        if (outError) *outError = "STEP vertex outside finite Float32 range";
-                        return false;
-                    }
-                    cm.positions[v] = {static_cast<f32>(x), static_cast<f32>(y), static_cast<f32>(z)};
-                }
-                cm.indices = sp.indices;
-                cm.creaseAngleDeg = 44.0f;
-                cm.computeCreaseNormals();
-                cm.recomputeBounds();
-                if (meshes.size() >= kInvalidU32 - meshBase) {
-                    if (outError) *outError = "Too many imported STEP meshes";
-                    return false;
-                }
-                const u32 mIdx = static_cast<u32>(meshBase + meshes.size());
-                const BoundingSphere4f sph = cm.sphere;
-                totalBounds.expand(cm.bounds.min);
-                totalBounds.expand(cm.bounds.max);
-                const std::string entName = cm.name;
-                meshes.push_back(std::move(cm));
-
-                EntityCreateDesc md{};
-                md.guid        = nextImportGuid();
-                md.name        = entName;
-                md.kind        = EntityKind::Mesh;
-                md.parent      = EntityId::invalid();
-                md.meshIndex   = mIdx;
-                md.localSphere = sph;
-                const EntityId eid = scene.createEntity(md);
-                if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
-                outResult.rootEntities.push_back(eid);
-                ++outResult.importedEntities;
-                ++outResult.importedMeshes;
-            }
-            if (merge && !mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
-            scene.evaluateHierarchy(jobs);
-            outResult.worldBounds = totalBounds;
-            return outResult.importedMeshes > 0u;
+    step::Document doc;
+    if (!step::read(bytes, doc, outError)) return false;
+    bool units = false, brep = false, extended = false;
+    for (const auto& [id, entity] : doc.entities) {
+        for (const auto& [type, args] : entity.components) {
+            units |= type == "GLOBAL_UNIT_ASSIGNED_CONTEXT";
+            brep |= type == "MANIFOLD_SOLID_BREP" || type == "BREP_WITH_VOIDS" ||
+                    type == "SHELL_BASED_SURFACE_MODEL" || type == "FACE_BASED_SURFACE_MODEL";
+            extended |= type == "MAPPED_ITEM" || type == "TRIANGULATED_FACE" ||
+                        type == "TESSELLATED_SHELL" || type == "POLY_LOOP" ||
+                        (type == "ADVANCED_FACE" && args.size() > 1 &&
+                         args[1].kind == StepVal::Kind::List && args[1].list.empty());
         }
     }
-    std::unordered_map<u32, StepEntity> ents;
-    StepParser parser(src);
-    if (!parser.parseDataSection(ents) || ents.empty()) {
-        if (outError) *outError = "Invalid STEP file: no DATA entities found";
-        return false;
+    if (doc.schema && units && brep && !extended) {
+        ParsedStepScene parsed{};
+        std::string webErr;
+        StepDecodeOptions opts{};
+        opts.rejectAssemblies = true;
+        if (!step::evaluate(doc, parsed, &webErr, opts)) {
+            if (outError) *outError = webErr.empty() ? "Invalid STEP file" : webErr;
+            return false;
+        }
+        if (!merge) { scene.clear(); meshes.clear(); }
+        HistoryEntry mergeHist{};
+        mergeHist.label = "Import STEP";
+        Aabb3f totalBounds{};
+        for (const auto& sp : parsed.parts) {
+            CanonicalMesh cm{};
+            cm.name = sp.name.empty() ? (name.empty() ? "STEP" : name) : sp.name;
+            const size_t vc = sp.vertices.size() / 3u;
+            cm.positions.resize(vc);
+            for (size_t v = 0; v < vc; ++v) {
+                const f64 x = static_cast<f64>(sp.vertices[v * 3u + 0u]) * 0.001;
+                const f64 y = static_cast<f64>(sp.vertices[v * 3u + 1u]) * 0.001;
+                const f64 z = static_cast<f64>(sp.vertices[v * 3u + 2u]) * 0.001;
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                    if (outError) *outError = "STEP vertex outside finite Float32 range";
+                    return false;
+                }
+                cm.positions[v] = {static_cast<f32>(x), static_cast<f32>(y), static_cast<f32>(z)};
+            }
+            cm.indices = sp.indices;
+            cm.creaseAngleDeg = 44.0f;
+            cm.computeCreaseNormals();
+            cm.recomputeBounds();
+            if (meshes.size() >= kInvalidU32 - meshBase) {
+                if (outError) *outError = "Too many imported STEP meshes";
+                return false;
+            }
+            const u32 mIdx = static_cast<u32>(meshBase + meshes.size());
+            const BoundingSphere4f sph = cm.sphere;
+            totalBounds.expand(cm.bounds.min);
+            totalBounds.expand(cm.bounds.max);
+            const std::string entName = cm.name;
+            meshes.push_back(std::move(cm));
+
+            EntityCreateDesc md{};
+            md.guid        = nextImportGuid();
+            md.name        = entName;
+            md.kind        = EntityKind::Mesh;
+            md.parent      = EntityId::invalid();
+            md.meshIndex   = mIdx;
+            md.localSphere = sph;
+            const EntityId eid = scene.createEntity(md);
+            if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
+            outResult.rootEntities.push_back(eid);
+            ++outResult.importedEntities;
+            ++outResult.importedMeshes;
+        }
+        if (merge && !mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
+        scene.evaluateHierarchy(jobs);
+        outResult.worldBounds = totalBounds;
+        return outResult.importedMeshes > 0u;
+    }
+    std::unordered_map<u64, StepEntity> ents;
+    ents.reserve(doc.entities.size());
+    for (const auto& [id, entity] : doc.entities) {
+        if (entity.components.empty()) {
+            if (outError) *outError = "Invalid STEP assembly entity";
+            return false;
+        }
+        const auto& c = entity.components.front();
+        ents.emplace(id, entity.components.size() == 1 ?
+            StepEntity{id, c.type, c.args, {}} : StepEntity{id, "COMPOUND", {}, entity.components});
     }
 
     StepSceneEval ev{ents, 0.001};
     ev.unitScale = ev.detectUnitScale();
     auto fail = [&](const char* reason) { if (outError) *outError = reason; return false; };
-    // Any dangling reference is a corrupt document, including a bad face beside
-    // a valid one. Bound point indirections separately; general STEP metadata
-    // may legitimately have cyclic references.
-    auto validValue = [&](const auto& self, const StepVal& v) -> bool {
-        if (v.kind == StepVal::Kind::Ref && !ents.contains(v.refId)) return false;
-        for (const auto& child : v.list) if (!self(self, child)) return false;
-        return true;
-    };
-    std::vector<u32> entityOrder;
+    std::vector<u64> entityOrder;
     entityOrder.reserve(ents.size());
     bool anyMappedItemEntity = false;
     for (const auto& [id, e] : ents) {
         entityOrder.push_back(id);
         if (e.type == "MAPPED_ITEM" || e.hasPart("MAPPED_ITEM")) anyMappedItemEntity = true;
-        for (const auto& v : e.args) if (!validValue(validValue, v)) return fail("Invalid STEP reference");
-        for (const auto& part : e.parts) for (const auto& v : part.second) if (!validValue(validValue, v)) return fail("Invalid STEP reference");
         if (e.type == "CARTESIAN_POINT" || e.type == "VERTEX_POINT") { Vec3d p{}; if (!ev.evalPoint(id,p)) return fail("Invalid STEP point or cyclic point reference"); }
     }
     std::sort(entityOrder.begin(), entityOrder.end());
 
     // Validate MAPPED_ITEM usage and build representation assembly DAG when present.
-    std::unordered_map<u32, bool> mappedItemInGeomRep;
-    std::unordered_set<u32>       mappedItemInDraughtingRep;
-    for (u32 id : entityOrder) {
+    std::unordered_map<u64, bool> mappedItemInGeomRep;
+    std::unordered_set<u64>       mappedItemInDraughtingRep;
+    for (u64 id : entityOrder) {
         const auto& e = ents.at(id);
         const auto* items = repItemsList(e);
         if (!items) continue;
@@ -1824,15 +1608,15 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
         const bool isDrw  = isDraughtingOrPresentationRep(e);
         for (const auto& iv : *items) {
             if (iv.kind != StepVal::Kind::Ref) continue;
-            const auto* itemEnt = ev.get(iv.refId);
+            const auto* itemEnt = ev.get(iv.ref);
             if (!itemEnt || (itemEnt->type != "MAPPED_ITEM" && !itemEnt->hasPart("MAPPED_ITEM"))) continue;
-            if (isGeom) mappedItemInGeomRep[iv.refId] = true;
-            if (isDrw)  mappedItemInDraughtingRep.insert(iv.refId);
+            if (isGeom) mappedItemInGeomRep[iv.ref] = true;
+            if (isDrw)  mappedItemInDraughtingRep.insert(iv.ref);
         }
     }
 
     if (anyMappedItemEntity) {
-        for (u32 id : entityOrder) {
+        for (u64 id : entityOrder) {
             const auto& e = ents.at(id);
             if (e.type != "MAPPED_ITEM" && !e.hasPart("MAPPED_ITEM")) continue;
             const auto* miArgs = e.findPart("MAPPED_ITEM");
@@ -1846,17 +1630,17 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
             if (mappedItemInDraughtingRep.contains(id) || !mappedItemInGeomRep[id]) {
                 return fail("Unsupported STEP draughting or unplaced mapped item");
             }
-            const auto* rm = ev.get((*miArgs)[off].refId);
+            const auto* rm = ev.get((*miArgs)[off].ref);
             if (!rm || rm->type != "REPRESENTATION_MAP" || rm->args.size() < 2 ||
                 rm->args[0].kind != StepVal::Kind::Ref || rm->args[1].kind != StepVal::Kind::Ref) {
                 return fail("Invalid STEP REPRESENTATION_MAP");
             }
-            const auto* origEnt = ev.get(rm->args[0].refId);
-            const auto* childRep = ev.get(rm->args[1].refId);
+            const auto* origEnt = ev.get(rm->args[0].ref);
+            const auto* childRep = ev.get(rm->args[1].ref);
             Mat4d testTarg{};
             if (!origEnt || origEnt->type != "AXIS2_PLACEMENT_3D" ||
                 !childRep || !isGeometricShapeRep(*childRep) ||
-                !evalTargetTransformMat4d(ev, (*miArgs)[off + 1].refId, testTarg)) {
+                !evalTargetTransformMat4d(ev, (*miArgs)[off + 1].ref, testTarg)) {
                 return fail("Unsupported STEP mapped assembly placement");
             }
         }
@@ -1868,7 +1652,7 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
         if (!coords || coords->type != "COORDINATES_LIST" || coords->args.size() < 3 || coords->args[2].kind != StepVal::Kind::List)
             return false;
         const size_t count = coords->args[2].list.size();
-        if (coords->args[1].kind != StepVal::Kind::Number || coords->args[1].num != static_cast<f64>(count) || count > kInvalidU32 - dst.positions.size())
+        if (coords->args[1].kind != StepVal::Kind::Num || coords->args[1].num != static_cast<f64>(count) || count > kInvalidU32 - dst.positions.size())
             return false;
         const u32 base = static_cast<u32>(dst.positions.size());
         for (const auto& ptVal : coords->args[2].list) {
@@ -1880,7 +1664,7 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
         for (const auto& triVal : e.args[5].list) {
             if (triVal.kind != StepVal::Kind::List || triVal.list.size() != 3) return false;
             for (const auto& v : triVal.list) {
-                if (v.kind != StepVal::Kind::Number || v.num < 1 || v.num > static_cast<f64>(count) || v.num != std::floor(v.num)) return false;
+                if (v.kind != StepVal::Kind::Num || v.num < 1 || v.num > static_cast<f64>(count) || v.num != std::floor(v.num)) return false;
                 dst.indices.push_back(base + static_cast<u32>(v.num) - 1u);
             }
         }
@@ -1888,20 +1672,20 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
     };
 
     // Map PRODUCT_DEFINITION -> SHAPE_REPRESENTATION and PRODUCT name for assembly metadata
-    std::unordered_map<u32, u32> pdToRep;
-    std::unordered_map<u32, std::string> repProductName;
-    for (u32 id : entityOrder) {
+    std::unordered_map<u64, u64> pdToRep;
+    std::unordered_map<u64, std::string> repProductName;
+    for (u64 id : entityOrder) {
         const auto& e = ents.at(id);
         if (e.type != "SHAPE_DEFINITION_REPRESENTATION" || e.args.size() < 2 ||
             e.args[0].kind != StepVal::Kind::Ref || e.args[1].kind != StepVal::Kind::Ref) continue;
-        const u32 repId = e.args[1].refId;
-        const auto* pds = ev.get(e.args[0].refId);
+        const u64 repId = e.args[1].ref;
+        const auto* pds = ev.get(e.args[0].ref);
         if (!pds || pds->type != "PRODUCT_DEFINITION_SHAPE" || pds->args.size() < 3 || pds->args[2].kind != StepVal::Kind::Ref) continue;
-        const u32 pdId = pds->args[2].refId;
+        const u64 pdId = pds->args[2].ref;
         pdToRep[pdId] = repId;
         if (const auto* pd = ev.get(pdId); pd && pd->args.size() >= 3 && pd->args[2].kind == StepVal::Kind::Ref) {
-            if (const auto* pdf = ev.get(pd->args[2].refId); pdf && pdf->args.size() >= 3 && pdf->args[2].kind == StepVal::Kind::Ref) {
-                if (const auto* prod = ev.get(pdf->args[2].refId); prod && prod->type == "PRODUCT" && prod->args.size() >= 2) {
+            if (const auto* pdf = ev.get(pd->args[2].ref); pdf && pdf->args.size() >= 3 && pdf->args[2].kind == StepVal::Kind::Ref) {
+                if (const auto* prod = ev.get(pdf->args[2].ref); prod && prod->type == "PRODUCT" && prod->args.size() >= 2) {
                     const std::string& pn = !prod->args[1].str.empty() ? prod->args[1].str : prod->args[0].str;
                     if (!pn.empty() && pn != "NONE") repProductName[repId] = pn;
                 }
@@ -1910,20 +1694,20 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
     }
 
     // Map representation-relationship ID -> NAUO (parentRepId, childRepId, instanceName)
-    struct NauoLink { u32 parentRep = 0; u32 childRep = 0; std::string name; };
-    std::unordered_map<u32, NauoLink> relToNauo;
-    for (u32 id : entityOrder) {
+    struct NauoLink { u64 parentRep = 0; u64 childRep = 0; std::string name; };
+    std::unordered_map<u64, NauoLink> relToNauo;
+    for (u64 id : entityOrder) {
         const auto& e = ents.at(id);
         if (e.type != "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" || e.args.size() < 2 ||
             e.args[0].kind != StepVal::Kind::Ref || e.args[1].kind != StepVal::Kind::Ref) continue;
-        const u32 relId = e.args[0].refId;
-        const auto* pds = ev.get(e.args[1].refId);
+        const u64 relId = e.args[0].ref;
+        const auto* pds = ev.get(e.args[1].ref);
         if (!pds || pds->args.size() < 3 || pds->args[2].kind != StepVal::Kind::Ref) continue;
-        const auto* nauo = ev.get(pds->args[2].refId);
+        const auto* nauo = ev.get(pds->args[2].ref);
         if (!nauo || nauo->type != "NEXT_ASSEMBLY_USAGE_OCCURRENCE" || nauo->args.size() < 5 ||
             nauo->args[3].kind != StepVal::Kind::Ref || nauo->args[4].kind != StepVal::Kind::Ref) continue;
-        const auto itP = pdToRep.find(nauo->args[3].refId);
-        const auto itC = pdToRep.find(nauo->args[4].refId);
+        const auto itP = pdToRep.find(nauo->args[3].ref);
+        const auto itC = pdToRep.find(nauo->args[4].ref);
         if (itP != pdToRep.end() && itC != pdToRep.end()) {
             std::string nm = !nauo->args[1].str.empty() ? nauo->args[1].str : nauo->args[0].str;
             relToNauo[relId] = NauoLink{itP->second, itC->second, std::move(nm)};
@@ -1931,13 +1715,13 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
     }
 
     struct RepChildLink {
-        u32         childRepId = 0;
+        u64         childRepId = 0;
         Mat4d       stepMat    = Mat4d::identity();
         std::string name;
     };
-    std::unordered_map<u32, std::vector<RepChildLink>> repChildren;
-    std::unordered_map<u32, u32>                       repInDegree;
-    std::unordered_map<u32, bool>                      repHasDirectGeom;
+    std::unordered_map<u64, std::vector<RepChildLink>> repChildren;
+    std::unordered_map<u64, u64>                       repInDegree;
+    std::unordered_map<u64, bool>                      repHasDirectGeom;
 
     auto itemIsDirectGeom = [&](const StepEntity& item) -> bool {
         return item.type == "MANIFOLD_SOLID_BREP" ||
@@ -1952,24 +1736,24 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
                item.type == "ADVANCED_FACE";
     };
 
-    for (u32 id : entityOrder) {
+    for (u64 id : entityOrder) {
         const auto& e = ents.at(id);
         if (!isGeometricShapeRep(e)) continue;
         bool hasGeom = false;
         if (const auto* items = repItemsList(e)) {
             for (const auto& iv : *items) {
                 if (iv.kind != StepVal::Kind::Ref) continue;
-                const auto* item = ev.get(iv.refId);
+                const auto* item = ev.get(iv.ref);
                 if (!item) continue;
                 if (itemIsDirectGeom(*item)) hasGeom = true;
                 if (item->type == "MAPPED_ITEM" || item->hasPart("MAPPED_ITEM")) {
                     const auto* miArgs = item->findPart("MAPPED_ITEM");
                     const size_t off = (item->type == "COMPOUND") ? 0u : 1u;
-                    const auto* rm = ev.get((*miArgs)[off].refId);
-                    const u32 origId = rm->args[0].refId;
-                    const u32 childRepId = rm->args[1].refId;
+                    const auto* rm = ev.get((*miArgs)[off].ref);
+                    const u64 origId = rm->args[0].ref;
+                    const u64 childRepId = rm->args[1].ref;
                     Mat4d targMat = Mat4d::identity();
-                    evalTargetTransformMat4d(ev, (*miArgs)[off + 1].refId, targMat);
+                    evalTargetTransformMat4d(ev, (*miArgs)[off + 1].ref, targMat);
                     const Mat4d origMat = placementToMat4d(ev.evalPlacement(origId));
                     const Mat4d stepMat = Mat4d::mulAffine(targMat, Mat4d::inverseAffine(origMat));
                     std::string instName;
@@ -1985,20 +1769,20 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
     }
 
     bool hasNonTrivialAssemblyRel = false;
-    std::vector<std::pair<u32, u32>> plainShapeRelPairs;
-    for (u32 id : entityOrder) {
+    std::vector<std::pair<u64, u64>> plainShapeRelPairs;
+    for (u64 id : entityOrder) {
         const auto& e = ents.at(id);
         const bool hasRr   = e.hasPart("REPRESENTATION_RELATIONSHIP") || e.type == "SHAPE_REPRESENTATION_RELATIONSHIP";
         const bool hasRrwt = e.hasPart("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION");
         if (!hasRr) continue;
 
-        u32 rep1Id = 0, rep2Id = 0;
+        u64 rep1Id = 0, rep2Id = 0;
         if (const auto* rr = e.findPart("REPRESENTATION_RELATIONSHIP"); rr && rr->size() >= 4) {
-            if ((*rr)[2].kind == StepVal::Kind::Ref) rep1Id = (*rr)[2].refId;
-            if ((*rr)[3].kind == StepVal::Kind::Ref) rep2Id = (*rr)[3].refId;
+            if ((*rr)[2].kind == StepVal::Kind::Ref) rep1Id = (*rr)[2].ref;
+            if ((*rr)[3].kind == StepVal::Kind::Ref) rep2Id = (*rr)[3].ref;
         } else if (e.args.size() >= 4) {
-            if (e.args[2].kind == StepVal::Kind::Ref) rep1Id = e.args[2].refId;
-            if (e.args[3].kind == StepVal::Kind::Ref) rep2Id = e.args[3].refId;
+            if (e.args[2].kind == StepVal::Kind::Ref) rep1Id = e.args[2].ref;
+            if (e.args[3].kind == StepVal::Kind::Ref) rep2Id = e.args[3].ref;
         }
         const auto* rep1 = ev.get(rep1Id);
         const auto* rep2 = ev.get(rep2Id);
@@ -2009,30 +1793,30 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
             continue;
         }
 
-        u32 transOpId = 0;
+        u64 transOpId = 0;
         if (const auto* rrwt = e.findPart("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION")) {
-            if (e.type == "COMPOUND" && !rrwt->empty() && (*rrwt)[0].kind == StepVal::Kind::Ref) transOpId = (*rrwt)[0].refId;
-            else if (rrwt->size() >= 5 && (*rrwt)[4].kind == StepVal::Kind::Ref) transOpId = (*rrwt)[4].refId;
+            if (e.type == "COMPOUND" && !rrwt->empty() && (*rrwt)[0].kind == StepVal::Kind::Ref) transOpId = (*rrwt)[0].ref;
+            else if (rrwt->size() >= 5 && (*rrwt)[4].kind == StepVal::Kind::Ref) transOpId = (*rrwt)[4].ref;
         }
         const auto* transOp = ev.get(transOpId);
         if (!transOp || transOp->type != "ITEM_DEFINED_TRANSFORMATION" || transOp->args.size() < 4 ||
             transOp->args[2].kind != StepVal::Kind::Ref || transOp->args[3].kind != StepVal::Kind::Ref) {
             continue;
         }
-        const u32 item1Id = transOp->args[2].refId;
-        const u32 item2Id = transOp->args[3].refId;
+        const u64 item1Id = transOp->args[2].ref;
+        const u64 item2Id = transOp->args[3].ref;
 
-        auto repContainsItem = [&](const StepEntity& rep, u32 itemId) -> bool {
+        auto repContainsItem = [&](const StepEntity& rep, u64 itemId) -> bool {
             const auto* items = repItemsList(rep);
             if (!items) return false;
-            for (const auto& iv : *items) if (iv.kind == StepVal::Kind::Ref && iv.refId == itemId) return true;
+            for (const auto& iv : *items) if (iv.kind == StepVal::Kind::Ref && iv.ref == itemId) return true;
             return false;
         };
 
-        u32 parentRepId = rep2Id;
-        u32 childRepId  = rep1Id;
-        u32 origItemId  = item1Id;
-        u32 targItemId  = item2Id;
+        u64 parentRepId = rep2Id;
+        u64 childRepId  = rep1Id;
+        u64 origItemId  = item1Id;
+        u64 targItemId  = item2Id;
         std::string instName;
 
         if (auto itN = relToNauo.find(id); itN != relToNauo.end()) {
@@ -2074,26 +1858,20 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
             }
         }
 
-        // Detect cycles in assembly representation graph
-        std::unordered_map<u32, u8> visitState; // 0=unvisited, 1=visiting, 2=done
-        auto hasCycleDfs = [&](const auto& self, u32 repId) -> bool {
-            const u8 st = visitState[repId];
-            if (st == 1u) return true;
-            if (st == 2u) return false;
-            visitState[repId] = 1u;
-            if (auto it = repChildren.find(repId); it != repChildren.end()) {
-                for (const auto& edge : it->second) {
-                    if (self(self, edge.childRepId)) return true;
-                }
-            }
-            visitState[repId] = 2u;
-            return false;
-        };
-        for (u32 id : entityOrder) {
-            if (isGeometricShapeRep(ents.at(id)) && hasCycleDfs(hasCycleDfs, id)) {
-                return fail("Cyclic STEP assembly representation");
-            }
+        // Topological traversal detects cycles even in disconnected subgraphs.
+        auto incoming = repInDegree;
+        std::vector<u64> ready;
+        for (const auto& [id, children] : repChildren)
+            if (!incoming.contains(id)) ready.push_back(id);
+        while (!ready.empty()) {
+            const auto id = ready.back();
+            ready.pop_back();
+            if (auto it = repChildren.find(id); it != repChildren.end())
+                for (const auto& edge : it->second)
+                    if (--incoming.at(edge.childRepId) == 0) ready.push_back(edge.childRepId);
         }
+        for (const auto& [id, count] : incoming)
+            if (count) return fail("Cyclic STEP assembly representation");
 
         // Build cached prototype meshes per representation (each finalized once into Frame Y-up)
         struct ProtoMesh {
@@ -2101,9 +1879,9 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
             CanonicalMesh mesh;
         };
         std::vector<ProtoMesh> prototypes;
-        std::unordered_map<u32, std::vector<u32>> repProtos;
+        std::unordered_map<u64, std::vector<u32>> repProtos;
 
-        auto buildRepPrototypes = [&](u32 repId) -> bool {
+        auto buildRepPrototypes = [&](u64 repId) -> bool {
             if (repProtos.contains(repId)) return true;
             std::vector<u32> pIndices;
             const auto* repEnt = ev.get(repId);
@@ -2115,17 +1893,17 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
             else if (repEnt) fallbackRepName = repNameString(*repEnt);
             if (fallbackRepName.empty() || fallbackRepName == "NONE") fallbackRepName = name.empty() ? "STEP_Part" : name;
 
-            std::unordered_set<u32> localShells;
-            std::unordered_set<u32> localFaces;
-            auto tessShellLocal = [&](u32 shellId, CanonicalMesh& dst) {
+            std::unordered_set<u64> localShells;
+            std::unordered_set<u64> localFaces;
+            auto tessShellLocal = [&](u64 shellId, CanonicalMesh& dst) {
                 const auto* sh = ev.get(shellId);
                 if (!sh || sh->args.size() < 2 || sh->args[1].kind != StepVal::Kind::List) return;
                 localShells.insert(shellId);
                 for (const auto& fRef : sh->args[1].list) {
                     if (fRef.kind != StepVal::Kind::Ref) continue;
-                    const auto* f = ev.get(fRef.refId);
+                    const auto* f = ev.get(fRef.ref);
                     if (f && f->type == "ADVANCED_FACE") {
-                        localFaces.insert(fRef.refId);
+                        localFaces.insert(fRef.ref);
                         tessellateAdvancedFace(ev, *f, dst);
                     }
                 }
@@ -2135,19 +1913,19 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
             CanonicalMesh looseFaces{};
             for (const auto& iv : *items) {
                 if (iv.kind != StepVal::Kind::Ref) continue;
-                const auto* item = ev.get(iv.refId);
+                const auto* item = ev.get(iv.ref);
                 if (!item) continue;
                 if ((item->type == "MANIFOLD_SOLID_BREP" || item->type == "BREP_WITH_VOIDS" || item->type == "FACETED_BREP") && item->args.size() >= 2) {
                     CanonicalMesh cm{};
-                    if (item->args[1].kind == StepVal::Kind::Ref) tessShellLocal(item->args[1].refId, cm);
+                    if (item->args[1].kind == StepVal::Kind::Ref) tessShellLocal(item->args[1].ref, cm);
                     if (item->type == "BREP_WITH_VOIDS" && item->args.size() >= 3 && item->args[2].kind == StepVal::Kind::List) {
                         for (const auto& vRef : item->args[2].list) {
                             if (vRef.kind == StepVal::Kind::Ref) {
-                                const auto* ocs = ev.get(vRef.refId);
+                                const auto* ocs = ev.get(vRef.ref);
                                 if (ocs && ocs->type == "ORIENTED_CLOSED_SHELL" && ocs->args.size() >= 3 && ocs->args[2].kind == StepVal::Kind::Ref) {
-                                    tessShellLocal(ocs->args[2].refId, cm);
+                                    tessShellLocal(ocs->args[2].ref, cm);
                                 } else {
-                                    tessShellLocal(vRef.refId, cm);
+                                    tessShellLocal(vRef.ref, cm);
                                 }
                             }
                         }
@@ -2161,7 +1939,7 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
                 } else if (item->type == "SHELL_BASED_SURFACE_MODEL" && item->args.size() >= 2 && item->args[1].kind == StepVal::Kind::List) {
                     CanonicalMesh cm{};
                     for (const auto& sRef : item->args[1].list) {
-                        if (sRef.kind == StepVal::Kind::Ref) tessShellLocal(sRef.refId, cm);
+                        if (sRef.kind == StepVal::Kind::Ref) tessShellLocal(sRef.ref, cm);
                     }
                     if (!weldAndFinalizeMesh(cm)) return false;
                     if (!cm.indices.empty()) {
@@ -2208,7 +1986,7 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
             return true;
         };
 
-        for (u32 id : entityOrder) {
+        for (u64 id : entityOrder) {
             if (isGeometricShapeRep(ents.at(id))) {
                 if (!buildRepPrototypes(id)) return fail("Invalid STEP mesh indices or coordinates");
             }
@@ -2221,8 +1999,10 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
         };
         std::vector<AssemblyInstance> instances;
 
-        auto instantiateRep = [&](const auto& self, u32 repId, const Mat4d& stepWorld, const std::string& overrideName, u32 depth) -> bool {
-            if (depth > 32u) return false;
+        struct Occurrence { u64 repId; Mat4d world; std::string name; };
+        std::vector<Occurrence> pending;
+        auto instantiateRep = [&](Occurrence occurrence) {
+            const auto& [repId, stepWorld, overrideName] = occurrence;
             if (auto itP = repProtos.find(repId); itP != repProtos.end()) {
                 const Mat4d frameMat = stepTransformToFrameYUp(stepWorld);
                 for (u32 pIdx : itP->second) {
@@ -2233,30 +2013,31 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
                 }
             }
             if (auto itC = repChildren.find(repId); itC != repChildren.end()) {
-                for (const auto& edge : itC->second) {
+                for (auto it = itC->second.rbegin(); it != itC->second.rend(); ++it) {
+                    const auto& edge = *it;
                     std::string childName = edge.name;
                     if (childName.empty()) {
                         if (auto itPn = repProductName.find(edge.childRepId); itPn != repProductName.end()) {
                             childName = itPn->second;
                         }
                     }
-                    if (!self(self, edge.childRepId, Mat4d::mulAffine(stepWorld, edge.stepMat), childName, depth + 1u)) {
-                        return false;
-                    }
+                    pending.push_back({edge.childRepId, Mat4d::mulAffine(stepWorld, edge.stepMat), std::move(childName)});
                 }
             }
-            return true;
         };
 
-        for (u32 id : entityOrder) {
+        for (u64 id : entityOrder) {
             const auto& e = ents.at(id);
             if (!isGeometricShapeRep(e)) continue;
             if (repInDegree[id] > 0u) continue;
             const bool hasProtos = !repProtos[id].empty();
             const bool hasKids   = repChildren.contains(id) && !repChildren[id].empty();
             if (!hasProtos && !hasKids) continue;
-            if (!instantiateRep(instantiateRep, id, Mat4d::identity(), {}, 0u)) {
-                return fail("STEP assembly hierarchy exceeds maximum nesting depth");
+            pending.push_back({id, Mat4d::identity(), {}});
+            while (!pending.empty()) {
+                auto next = std::move(pending.back());
+                pending.pop_back();
+                instantiateRep(std::move(next));
             }
         }
 
@@ -2328,29 +2109,29 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
         CanonicalMesh mesh;
     };
     std::vector<StepPart> parts;
-    std::unordered_set<u32> consumedShells;
-    std::unordered_set<u32> consumedFaces;
+    std::unordered_set<u64> consumedShells;
+    std::unordered_set<u64> consumedFaces;
 
-    auto tessellateShell = [&](u32 shellId, CanonicalMesh& dst) {
+    auto tessellateShell = [&](u64 shellId, CanonicalMesh& dst) {
         const auto* sh = ev.get(shellId);
         if (!sh || sh->args.size() < 2 || sh->args[1].kind != StepVal::Kind::List) return;
         consumedShells.insert(shellId);
         for (const auto& fRef : sh->args[1].list) {
             if (fRef.kind != StepVal::Kind::Ref) continue;
-            const auto* f = ev.get(fRef.refId);
+            const auto* f = ev.get(fRef.ref);
             if (f && f->type == "ADVANCED_FACE") {
-                consumedFaces.insert(fRef.refId);
+                consumedFaces.insert(fRef.ref);
                 tessellateAdvancedFace(ev, *f, dst);
             }
         }
     };
 
     // 1. MANIFOLD_SOLID_BREP -> named solids
-    for (u32 id : entityOrder) {
+    for (u64 id : entityOrder) {
             const auto& e = ents.at(id);
         if (e.type != "MANIFOLD_SOLID_BREP" || e.args.size() < 2) continue;
         CanonicalMesh cm{};
-        if (e.args[1].kind == StepVal::Kind::Ref) tessellateShell(e.args[1].refId, cm);
+        if (e.args[1].kind == StepVal::Kind::Ref) tessellateShell(e.args[1].ref, cm);
         if (!weldAndFinalizeMesh(cm)) return fail("Invalid STEP mesh indices or coordinates");
         if (!cm.indices.empty()) {
             std::string pName = (!e.args[0].str.empty() && e.args[0].str != "NONE") ? e.args[0].str : (name.empty() ? "STEP_Solid" : name);
@@ -2359,7 +2140,7 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
     }
 
     // 2. Remaining CLOSED_SHELL / OPEN_SHELL not inside a MANIFOLD_SOLID_BREP
-    for (u32 id : entityOrder) {
+    for (u64 id : entityOrder) {
             const auto& e = ents.at(id);
         if ((e.type != "CLOSED_SHELL" && e.type != "OPEN_SHELL") || consumedShells.contains(id)) continue;
         CanonicalMesh cm{};
@@ -2374,7 +2155,7 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
     // 3. AP242 TRIANGULATED_FACE (pre-tessellated STEP!)
     {
         CanonicalMesh tessCm{};
-        for (u32 id : entityOrder) {
+        for (u64 id : entityOrder) {
             const auto& e = ents.at(id);
             if (e.type != "TRIANGULATED_FACE") continue;
             if (e.args.size() < 6) return fail("Truncated STEP triangulated face");
@@ -2382,7 +2163,7 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
             if (!coords || coords->type != "COORDINATES_LIST" || coords->args.size() < 3 || coords->args[2].kind != StepVal::Kind::List)
                 return fail("Invalid STEP coordinates list");
             const size_t count = coords->args[2].list.size();
-            if (coords->args[1].kind != StepVal::Kind::Number || coords->args[1].num != static_cast<f64>(count) || count > kInvalidU32-tessCm.positions.size()) return fail("Invalid STEP coordinate count");
+            if (coords->args[1].kind != StepVal::Kind::Num || coords->args[1].num != static_cast<f64>(count) || count > kInvalidU32-tessCm.positions.size()) return fail("Invalid STEP coordinate count");
             const u32 base = static_cast<u32>(tessCm.positions.size());
             for (const auto& ptVal : coords->args[2].list) {
                 Vec3d p{};
@@ -2393,7 +2174,7 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
             for (const auto& triVal : e.args[5].list) {
                 if (triVal.kind != StepVal::Kind::List || triVal.list.size() != 3) return fail("Invalid STEP triangle");
                 for (const auto& v : triVal.list) {
-                    if (v.kind != StepVal::Kind::Number || v.num < 1 || v.num > static_cast<f64>(count) || v.num != std::floor(v.num)) return fail("STEP triangle index out of range");
+                    if (v.kind != StepVal::Kind::Num || v.num < 1 || v.num > static_cast<f64>(count) || v.num != std::floor(v.num)) return fail("STEP triangle index out of range");
                     tessCm.indices.push_back(base + static_cast<u32>(v.num) - 1u);
                 }
             }
@@ -2407,7 +2188,7 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
     // 4. Loose ADVANCED_FACE entities not belonging to any shell
     {
         CanonicalMesh looseCm{};
-        for (u32 id : entityOrder) {
+        for (u64 id : entityOrder) {
             const auto& e = ents.at(id);
             if (e.type == "ADVANCED_FACE" && !consumedFaces.contains(id)) {
                 tessellateAdvancedFace(ev, e, looseCm);

@@ -32,3 +32,8 @@ tests/.step-reference/
 
 # Full user assembly retained locally for repeated-open normal diagnostics.
 /tests/scenes/meltus8-normals.hash
+
+# Local release artifacts. npm ci extracts the test module from index.html.
+/Frame.exe
+/Frame.html
+/wasm/frame-core.wasm

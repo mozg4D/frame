@@ -338,7 +338,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_exe_image_rejects_tampered_core_id_and_overlay(self):
         core_id = 'a' * 64
-        html = b'<html>ok</html>'
+        from base64 import b64encode
         wasm = b'\x00asm\x01\x00\x00\x00'
         pe = bytearray(0x200)
         pe[0:2] = b'MZ'
@@ -350,30 +350,29 @@ class InventoryTests(unittest.TestCase):
         pe[0x180:0x184] = b'\x90\x90\x90\xc3'
         pe[0x190:0x190 + 64] = core_id.encode('ascii')
 
-        def build_overlay(html_payload, wasm_payload):
+        html = b'<script id="frame-core" type="text/plain">' + b64encode(gzip.compress(wasm)) + b'</script>'
+        def build_overlay(html_payload):
             gz_html = gzip.compress(html_payload)
             base = len(pe)
-            blob = gz_html + wasm_payload
+            blob = gz_html
             pkg_name = b'web-exporter'
-            pkg_rec = struct.pack('<IIQQII', len(pkg_name), 0, 0, len(blob), 0, 2) + pkg_name
+            pkg_rec = struct.pack('<IIQQII', len(pkg_name), 0, 0, len(blob), 0, 1) + pkg_name
             f1_name = b'index.html'
             f1_rec = struct.pack('<IIQQQQ', len(f1_name), 1, 0, len(gz_html), len(html_payload), 0) + f1_name
-            f2_name = b'wasm/frame-core.wasm'
-            f2_rec = struct.pack('<IIQQQQ', len(f2_name), 0, len(gz_html), len(wasm_payload), len(wasm_payload), 0) + f2_name
-            directory = b'FRMD' + struct.pack('<IIIII', 1, 0, 1, 2, 0) + pkg_rec + f1_rec + f2_rec
+            directory = b'FRMD' + struct.pack('<IIIII', 1, 0, 1, 1, 0) + pkg_rec + f1_rec
             footer = b'FRMP0001' + struct.pack('<QQQQQQQ', base, len(blob), len(blob), len(directory), 0, 0, 0)
             return bytes(pe) + blob + directory + footer
 
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'Frame.exe'
-            exe.write_bytes(build_overlay(html, wasm))
+            exe.write_bytes(build_overlay(html))
             verify_exe_image(exe, core_id, html_bytes=html, wasm_bytes=wasm)
             # Tamper overlay html
-            exe.write_bytes(build_overlay(b'<html>stale</html>', wasm))
+            exe.write_bytes(build_overlay(b'<html>stale</html>'))
             with self.assertRaises(ValueError):
                 verify_exe_image(exe, core_id, html_bytes=html, wasm_bytes=wasm)
             # Tamper .rdata coreSourceId
-            bad_pe = bytearray(build_overlay(html, wasm))
+            bad_pe = bytearray(build_overlay(html))
             bad_pe[0x190:0x190 + 64] = (b'b' * 64)
             exe.write_bytes(bad_pe)
             with self.assertRaises(ValueError):
@@ -707,7 +706,7 @@ class InventoryTests(unittest.TestCase):
               'frame::editor::property::resolvePropertyEdit',
               'frame::editor::property::finishPropertyPaint'}
         objects = {'property_edit.cpp', 'scene_properties.cpp', 'scene_history.cpp'}
-        abis = {'frame_wasm_property_plan_v1', 'frame_wasm_property_replay_v1', 'frame_wasm_property_paint_v1'}
+        abis = {'frame_wasm_property_plan_v1', 'frame_wasm_property_replay_v1'}
         args = [pc, set(), objects, abis, list(abis), abis]
         proof = require_property_links(*args)
         self.assertEqual(proof['implementation'], 'frame::editor::property::planPropertyEdits')

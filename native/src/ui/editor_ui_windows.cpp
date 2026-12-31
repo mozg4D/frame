@@ -237,7 +237,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         browserMarqueePrevSel_.clear();
     }
     if (treePainting_) {
-        scene.finishPropertyPaint(treePaintIsEnable_, treePaintOriginals_, false);
+        treePaintWrites_.clear();
         treePainting_ = false;
         treePaintSeen_.clear();
     }

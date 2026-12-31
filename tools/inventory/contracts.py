@@ -443,11 +443,11 @@ def public_rows(scan, sources, registry):
                    'editor::property::finishPropertyPaint(enable, rows, commit, batch)') +
             locate(sources, 'scene/scene_history.cpp', 'editor::property::resolvePropertyEdit(edit,') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_property_plan_v1(',
-                   'frame_wasm_property_replay_v1(', 'frame_wasm_property_paint_v1(') +
+                   'frame_wasm_property_replay_v1(') +
             locate(sources, WEB, 'ex.frame_wasm_property_plan_v1(', 'ex.frame_wasm_property_replay_v1(',
-                   'ex.frame_wasm_property_paint_v1(', 'function frameWriteProperties(',
+                   'function frameWriteProperties(',
                    'function finishTreePaint(', 'function preparePropertyWrite('),
-            'Validate UTF-8 names, coalesce duplicate owners, resolve competing Camera Enable ownership, run interactive paint commit/rollback and replay immutable bidirectional PropertyBatch records across both hosts.',
+            'Validate UTF-8 names, coalesce duplicate owners, resolve competing Camera Enable ownership, commit ordered Browser writes on release and replay immutable bidirectional PropertyBatch records across both hosts.',
             'U3', 'shared')
     for name in ('scene.update', 'fields.write'):
         add(name, 'portable polygon crease cosine',

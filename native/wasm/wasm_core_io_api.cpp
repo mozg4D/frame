@@ -1823,44 +1823,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_property_replay_v1(const uint8_t* data, u3
     return storeBytesResult(std::move(out));
 }
 
-// Resolve a Browser flag-paint gesture into a committed PropertyBatch (commit=1)
-// or exact rollback batch restoring initial pre-gesture values (commit=0).
-FRAME_WASM_EXPORT uint32_t frame_wasm_property_paint_v1(const uint8_t* data, u32 bytes, u32 enable, u32 commit) {
-    setLastError("");
-    if (enable > 1u || commit > 1u || (bytes % 24u) != 0u || (bytes && (!data || !validInputBytes(data, bytes)))) {
-        setLastError("Invalid property paint state");
-        return 0u;
-    }
-    const u32 count = bytes / 24u;
-    if (count == 0u) return storeBytesResult({});
-    std::vector<editor::property::PaintRow> rows;
-    rows.reserve(count);
-    for (u32 i = 0; i < count; ++i) {
-        const u8* row = data + static_cast<size_t>(i) * 24u;
-        const Guid128 owner = Guid128::fromWireBytes(row);
-        u32 before = 0, current = 0;
-        std::memcpy(&before, row + 16u, 4u);
-        std::memcpy(&current, row + 20u, 4u);
-        if (before > 1u || current > 1u) {
-            setLastError("Invalid property paint state");
-            return 0u;
-        }
-        rows.push_back({owner, before != 0u, current != 0u});
-    }
-    editor::property::PropertyBatch batch;
-    if (!editor::property::finishPropertyPaint(enable != 0u, rows, commit != 0u, batch)) {
-        setLastError("Invalid property paint state");
-        return 0u;
-    }
-    if (batch.empty()) return storeBytesResult({});
-    std::vector<u8> out;
-    if (!editor::property::encodePropertyBatch(batch, out)) {
-        setLastError("Invalid property paint state");
-        return 0u;
-    }
-    return storeBytesResult(std::move(out));
-}
-
 // Plan a TransformBatch from binary request + frozen-pivot records and emit
 // an immutable FTB\x01 wire blob (or empty bytes on no-op).
 FRAME_WASM_EXPORT uint32_t frame_wasm_transform_plan_v1(const uint8_t* data, u32 bytes) {

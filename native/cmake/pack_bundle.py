@@ -118,10 +118,12 @@ def build_base_bundle(args: argparse.Namespace) -> None:
     os.makedirs(args.out_dir, exist_ok=True)
     items: list[tuple[str, bytes]] = []
 
-    # 1. All compiled DXIL shaders
+    # The four Slang parity entry points are only dispatched by frame_tests.
+    probes = {"shared_curv_eval.dxil", "shared_patch_eval.dxil",
+              "shared_pbr_eval.dxil", "shared_viewport_eval.dxil"}
     if os.path.isdir(args.shaders):
         for fn in sorted(os.listdir(args.shaders)):
-            if fn.lower().endswith(".dxil"):
+            if fn.lower().endswith(".dxil") and fn.lower() not in probes:
                 full = os.path.join(args.shaders, fn)
                 if os.path.isfile(full):
                     items.append((f"shaders/{fn}", open(full, "rb").read()))
@@ -206,16 +208,14 @@ def build_modules_blob(repo_root: str) -> tuple[bytes, int, int, int, int]:
     overlay_flags = 0
     block_specs: list[tuple[str, int, list[tuple[str, bytes]]]] = []
 
-    # Detachable Block 1: web-exporter (index.html + wasm/frame-core.wasm)
+    # Detachable Block 1: web-exporter (index.html with embedded core)
     idx_path = os.path.join(repo_root, "index.html")
-    wasm_path = os.path.join(repo_root, "wasm", "frame-core.wasm")
-    if os.path.isfile(idx_path) and os.path.isfile(wasm_path):
+    if os.path.isfile(idx_path):
         block_specs.append((
             "web-exporter",
             BLOCK_FLAG_DETACHABLE_EDITOR,
             [
                 ("index.html", open(idx_path, "rb").read()),
-                ("wasm/frame-core.wasm", open(wasm_path, "rb").read()),
             ],
         ))
         overlay_flags |= OVERLAY_FLAG_HAS_WEB_EXPORTER

@@ -1,4 +1,4 @@
-#include "io/web_io.hpp"
+#include "io/step_document.hpp"
 
 #include "geometry/cage_resolver.hpp"
 #include "geometry/surface_builder.hpp"
@@ -25,24 +25,7 @@ namespace {
 
 constexpr f64 kPi = 3.1415926535897932384626433832795;
 
-struct StepVal {
-    enum class Kind : u8 { Null, Ref, Enum, Num, Str, List, Typed };
-    Kind kind = Kind::Null;
-    u64 ref = 0;
-    f64 num = 0.0;
-    std::string str;   // Enum name, String text, or Typed wrapper name
-    std::span<const StepVal> list; // List elements, or Typed inner args (size 1: the value)
-};
-
-struct StepComp {
-    std::string type;
-    std::span<const StepVal> args;
-};
-
-struct StepEntity {
-    u64 id = 0;
-    std::vector<StepComp> components;
-};
+using namespace step;
 
 struct StepCtx {
     std::string_view text;
@@ -213,7 +196,7 @@ struct StepCtx {
             u64 ref = 0;
             while (at < text.size() && text[at] >= '0' && text[at] <= '9') {
                 const u64 d = static_cast<u64>(text[at] - '0');
-                if (ref > (9007199254740991ull - d) / 10ull) return fail("invalid reference number");
+                if (ref > (std::numeric_limits<u64>::max() - d) / 10ull) return fail("invalid reference number");
                 ref = ref * 10ull + d;
                 ++at;
             }
@@ -584,8 +567,8 @@ struct EdgeCurveMeta {
 };
 
 struct StepEvaluator {
-    std::unordered_map<u64, StepEntity> entities;
-    std::vector<u64> entityOrder;
+    const std::unordered_map<u64, StepEntity>& entities;
+    const std::vector<u64>& entityOrder;
     std::unordered_map<u64, std::shared_ptr<StepCurve>> curveCache;
     std::unordered_map<u64, std::shared_ptr<StepSurface>> surfaceCache;
     f64 scale = 1.0;
@@ -1112,6 +1095,12 @@ bool parseStepWeb(std::span<const u8> bytes,
     out = ParsedStepScene{};
     if (outError) outError->clear();
 
+    step::Document doc;
+    if (!step::read(bytes, doc, outError)) return false;
+    return step::evaluate(doc, out, outError, options);
+}
+
+bool step::read(std::span<const u8> bytes, Document& doc, std::string* outError) {
     StepCtx ctx{};
     ctx.text = std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 
@@ -1119,7 +1108,7 @@ bool parseStepWeb(std::span<const u8> bytes,
         if (outError) *outError = ctx.error;
         return false;
     }
-    bool schema = false;
+
     for (;;) {
         if (!ctx.skipSpace()) { if (outError) *outError = ctx.error; return false; }
         if (ctx.startsWith("ENDSEC")) break;
@@ -1129,22 +1118,20 @@ bool parseStepWeb(std::span<const u8> bytes,
             if (outError) *outError = ctx.error;
             return false;
         }
-        if (type == "FILE_SCHEMA") schema = true;
+        if (type == "FILE_SCHEMA") doc.schema = true;
     }
     if (!ctx.take("ENDSEC;")) { if (outError) *outError = ctx.error; return false; }
-    if (!schema) { if (outError) *outError = "STEP: missing schema"; return false; }
     if (!ctx.take("DATA;")) { if (outError) *outError = ctx.error; return false; }
 
     ctx.lists.clear();
     ctx.refs.clear();
-    StepEvaluator ev{};
-    ExpansionBudget expansion;
+
     for (;;) {
         if (!ctx.skipSpace()) { if (outError) *outError = ctx.error; return false; }
         if (ctx.startsWith("ENDSEC")) break;
         StepVal idVal{};
         if (!ctx.parseValue(idVal)) { if (outError) *outError = ctx.error; return false; }
-        if (idVal.kind != StepVal::Kind::Ref || ev.entities.contains(idVal.ref)) {
+        if (idVal.kind != StepVal::Kind::Ref || doc.entities.contains(idVal.ref)) {
             if (outError) *outError = "STEP: invalid or duplicate entity";
             return false;
         }
@@ -1184,8 +1171,8 @@ bool parseStepWeb(std::span<const u8> bytes,
             ent.components.push_back(std::move(comp));
         }
         if (!ctx.take(";")) { if (outError) *outError = ctx.error; return false; }
-        ev.entityOrder.push_back(idVal.ref);
-        ev.entities.emplace(idVal.ref, std::move(ent));
+        doc.entityOrder.push_back(idVal.ref);
+        doc.entities.emplace(idVal.ref, std::move(ent));
     }
     if (!ctx.take("ENDSEC;") || !ctx.take("END-ISO-10303-21;") || !ctx.skipSpace()) {
         if (outError) *outError = ctx.error;
@@ -1197,12 +1184,20 @@ bool parseStepWeb(std::span<const u8> bytes,
     }
 
     for (u64 ref : ctx.refs) {
-        if (!ev.entities.contains(ref)) {
+        if (!doc.entities.contains(ref)) {
             if (outError) *outError = "STEP: missing entity #" + std::to_string(ref);
             return false;
         }
     }
-    std::vector<u64>().swap(ctx.refs);
+    doc.lists = std::move(ctx.lists);
+    return true;
+}
+
+bool step::evaluate(const Document& doc, ParsedStepScene& out, std::string* outError,
+                    const StepDecodeOptions& options) {
+    if (!doc.schema) { if (outError) *outError = "STEP: missing schema"; return false; }
+    StepEvaluator ev{doc.entities, doc.entityOrder};
+    ExpansionBudget expansion;
 
     // Length units
     std::vector<f64> scales;

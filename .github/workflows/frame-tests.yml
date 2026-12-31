@@ -41,8 +41,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y g++-14
           npm ci
-      - name: Check source identity and packaged EXE and WASM files
-        run: npm run test:pair -- --artifacts-only
+      - name: Check embedded WASM against the source tree
+        run: npm run test:pair -- --web-only
       - name: Clean native build with execution coverage
         run: python3 native/tests/build_cpu.py --build-dir=native/build/coverage --coverage --jobs=3
       - name: Run existing and new portable contracts
@@ -85,8 +85,8 @@ jobs:
       - name: Build current Windows application and tests
         shell: cmd
         run: native\build.cmd RelWithDebInfo
-      - name: Compare the shipped editor and PWA
-        run: npm run test:pair
+      - name: Package and compare the Windows editor and PWA
+        run: npm run build:pair
       - name: Run actual DX12, WebGPU, input and visual suites
         shell: pwsh
         run: npm run test:complete:hardware -- --fixtures

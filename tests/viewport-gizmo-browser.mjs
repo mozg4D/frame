@@ -377,7 +377,7 @@ async function objectRevealChecks(page){
   await page.mouse.move(enA.x+enA.width/2,enA.y+enA.height/2);
   await page.mouse.down();
   const previewState=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled,btnA:document.getElementById('row-'+frameNodeByHash(a).id)?.querySelector('.ob-enable')?.getAttribute('aria-pressed')}),[camA,camB]);
-  assert.equal(previewState.a,true);assert.equal(previewState.b,false);assert.equal(previewState.btnA,'true');
+  assert.deepEqual(previewState,{a:false,b:true,btnA:'false'});
   await page.keyboard.press('Escape');
   await page.mouse.up();
   const afterCancel=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled,btnA:document.getElementById('row-'+frameNodeByHash(a).id)?.querySelector('.ob-enable')?.getAttribute('aria-pressed'),btnB:document.getElementById('row-'+frameNodeByHash(b).id)?.querySelector('.ob-enable')?.getAttribute('aria-pressed')}),[camA,camB]);
@@ -385,7 +385,7 @@ async function objectRevealChecks(page){
   assert.equal(afterCancel.a,false);assert.equal(afterCancel.b,true);assert.equal(afterCancel.btnA,'false');assert.equal(afterCancel.btnB,'true');
   assert.equal(histAfterCancel.undoDepth,histBeforePaint.undoDepth);
   assert.equal(histAfterCancel.redoDepth,histBeforePaint.redoDepth);
-  checks.push({name:'Browser Enable paint Escape restores competing cameras and preserves Redo',pass:true,detail:afterCancel});
+  checks.push({name:'Browser Enable waits for release and Escape leaves competing cameras unchanged and preserves Redo',pass:true,detail:afterCancel});
   // Commit paint on release -> 1 Undo restores CamB and Redo switches back to CamA.
   await page.mouse.click(enA.x+enA.width/2,enA.y+enA.height/2);
   const afterCommit=await page.evaluate(([a,b])=>({a:frameNodeByHash(a).enabled,b:frameNodeByHash(b).enabled}),[camA,camB]);
@@ -834,7 +834,10 @@ try{
   else check('Mobile failed open leaves no stuck gesture',await mp.evaluate(()=>frameEngine.canDetachView()));
   report.timings.push({name:'Mobile touch open',ms:performance.now()-started});
   await mp.evaluate(()=>{window.__touchSaves=[];window.showSaveFilePicker=async options=>{__touchSaves.push({name:options.suggestedName,active:navigator.userActivation.isActive});throw new DOMException('Cancelled test picker','AbortError');};});
-  const sb=await mp.locator('#btnSave').boundingBox();await touch('touchStart',[[sb.x+sb.width/2,sb.y+sb.height/2]]);const item=await mp.getByRole('menuitem',{name:'STL mesh (.stl)',exact:true}).boundingBox();await touch('touchMove',[[item.x+item.width/2,item.y+item.height/2]]);await touch('touchEnd',[]);await mp.evaluate(()=>new Promise(requestAnimationFrame));
+  const sb=await mp.locator('#btnSave').boundingBox();await touch('touchStart',[[sb.x+sb.width/2,sb.y+sb.height/2]]);
+  assert.equal(await mp.getByRole('menuitem',{name:'STL mesh (.stl)',exact:true}).isVisible(),false);
+  await touch('touchMove',[[sb.x+sb.width/2,sb.y+sb.height]]);
+  const item=await mp.getByRole('menuitem',{name:'STL mesh (.stl)',exact:true}).boundingBox();await touch('touchMove',[[item.x+item.width/2,item.y+item.height/2]]);await touch('touchEnd',[]);await mp.evaluate(()=>new Promise(requestAnimationFrame));
   const touchSaves=await mp.evaluate(()=>__touchSaves);check('Touch dropdown release invokes STL picker once despite implicit pointer capture',touchSaves.length===1&&touchSaves[0].name.endsWith('.stl')&&touchSaves[0].active,touchSaves);await cdp.detach();
  }finally{await mobile.close();}
  report.gpu=await page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:__feedbackGPU}));

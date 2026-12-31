@@ -1142,10 +1142,9 @@ export async function wasmContractMatrix() {
     for(const p of [0,end-2,end-1]){
       assert.equal(api.exports.frame_wasm_property_plan_v1(p,4)>>>0,0);
       assert.equal(api.exports.frame_wasm_property_replay_v1(p,4,0)>>>0,0);
-      assert.equal(api.exports.frame_wasm_property_paint_v1(p,24,0,1)>>>0,0);
     }
     assert.equal(api.exports.frame_wasm_property_replay_v1(0,0,2)>>>0,0);
-    assert.equal(api.exports.frame_wasm_property_paint_v1(0,24,2,1)>>>0,0);
+    assert.equal(api.exports.frame_wasm_property_paint_v1,undefined);
     const ha='a'.repeat(32),hb='b'.repeat(32),hc='c'.repeat(32);
     const a={nativeHash:ha,type:'render',name:'CamA',visible:true,enabled:true};
     const b={nativeHash:hb,type:'render',name:'CamB',visible:true,enabled:false};
@@ -1179,13 +1178,6 @@ export async function wasmContractMatrix() {
     assert.throws(()=>core.replayProperties(planned.blob,h=>h===hc?null:map.get(h),false),e=>e.code==='HISTORY_CONFLICT');
     const badBlob=planned.blob.slice();badBlob[4]^=1;
     assert.throws(()=>core.replayProperties(badBlob,h=>map.get(h),false),e=>e.code==='HISTORY_CONFLICT');
-    // Paint commit vs rollback (including displaced camera and net no-op).
-    a.enabled=false;b.enabled=true;
-    const paintCommit=core.finishPropertyPaint(true,[[b,false],[a,true],[b,true]],true);
-    assert.deepEqual(paintCommit.changes,[[b,{enabled:true}],[a,{enabled:false}]]);
-    const paintCancel=core.finishPropertyPaint(true,[[b,false],[a,true],[b,true]],false);
-    assert.deepEqual(paintCancel.changes,[[b,{enabled:false}],[a,{enabled:true}]]);
-    assert.deepEqual(core.finishPropertyPaint(true,[[a,false],[b,true]],true),{blob:null,changes:[]});
     // Regression: competing camera C enabled, A/B off, batch [A on, B on, B off, C({})] must
     // displace C (never leave A and C enabled together) and round-trip Undo/Redo and reverse order.
     const camA={nativeHash:ha,type:'render',name:'CamA',visible:true,enabled:false};

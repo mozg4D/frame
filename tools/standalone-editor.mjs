@@ -1,16 +1,16 @@
 // Build an independent editor. Keep the served index and the Player's
 // source identity identical, with no second WASM copy inside an export.
-import {createHash} from 'node:crypto';
+import {embeddedCore} from './embedded-core.mjs';
 import {readFile, readdir, writeFile} from 'node:fs/promises';
 import {gzipSync} from 'node:zlib';
 
 const root = new URL('../', import.meta.url);
 const read = name => readFile(new URL(name, root));
 const mime = {
-  html:'text/html', wasm:'application/wasm', js:'text/javascript', json:'application/json',
+  html:'text/html', js:'text/javascript', json:'application/json',
   svg:'image/svg+xml', hash:'application/x-frame-hash', webp:'image/webp'
 };
-const files = ['index.html', 'wasm/frame-core.wasm', 'frame-icon.svg', 'plugins/index.json', 'plugins/icons.json'];
+const files = ['index.html', 'frame-icon.svg', 'plugins/index.json', 'plugins/icons.json'];
 for (const manifest of JSON.parse(await read('plugins/index.json'))) {
   const dir = 'plugins/' + manifest.slice(0, manifest.lastIndexOf('/') + 1);
   files.push('plugins/' + manifest, dir + 'plugin.js', dir + 'icon.svg');
@@ -54,11 +54,7 @@ for (const path of files) {
   const data = await read(path);
   const type = mime[path.split('.').pop()];
   if (!type) throw Error('Unknown resource type ' + path);
-  if (type === 'application/wasm') {
-    const digest = createHash('sha256').update(data).digest('base64');
-    if (!(await read('index.html')).includes('name="frame-wasm" content="sha256-' + digest + '"'))
-      throw Error('Rebuild the matching WASM before packaging');
-  }
+  if (path === 'index.html') embeddedCore(data);
   archive.push([path, type, gzipSync(data, {level:9}).toString('base64').match(/.{1,8192}/g)]);
 }
 const html = '<!doctype html>\n<html lang="en"><meta charset="utf-8"><title>Frame</title><body>\n<script>\n(' +

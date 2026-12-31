@@ -17941,10 +17941,10 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
                 u32 spillSize = 0;
                 for (u32 size = 72; size > 40 && !spillSize; --size) {
                     for (u32 cp = 33; cp < 127; ++cp) atlas.getGlyph(cp, ui::FontKind::Sans, size);
-                    if (atlas.getGlyph('A', ui::FontKind::Sans, size).atlasSrv != first.atlasSrv) spillSize = size;
+                    if (atlas.getGlyph('A', ui::FontKind::Sans, size).page != first.page) spillSize = size;
                 }
                 const auto again = atlas.getGlyph('A', ui::FontKind::Sans, 72);
-                CHECK(spillSize && first.atlasSrv != kInvalidU32 && first.atlasSrv == again.atlasSrv &&
+                CHECK(spillSize && first.page < atlas.pages().size() && first.page == again.page &&
                       first.u0 == again.u0 && first.v0 == again.v0, "Full glyph page preserves queued UVs");
                 if (spillSize) uiRenderer.pushText("A", 440, 40, clip, ui::FontKind::Sans,
                                                    static_cast<f32>(spillSize), 0xffffffffu);
@@ -19108,7 +19108,6 @@ static void testStage62ModularExeAndHtmlPlayer(JobSystem& jobs,
     const std::string fakeHtml =
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"frame-version\" content=\"6.2\">"
         "<link rel=\"icon\" href=\"frame-icon.svg\"></head><body><script>window.__frame=1;</script></body></html>";
-    const std::string fakeWasm = "\0asm\x01\0\0\0FRAME_TEST_WASM_PAYLOAD";
     const std::string fakeAtomicJson = R"({"id":"atomic","name":"Atomic","module":"plugin.js","icon":"icon.svg","objects":[{"type":"atomic","name":"Atomic","fields":{}}]})";
     const std::string fakeAtomicIcon = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"></svg>";
     const std::string fakeAtomicJs(24000u, 'A');
@@ -19117,7 +19116,6 @@ static void testStage62ModularExeAndHtmlPlayer(JobSystem& jobs,
     webBlk.name       = "web-exporter";
     webBlk.blockFlags = io::kBlockFlagDetachableEditor;
     webBlk.entries.push_back({"index.html", std::vector<u8>(fakeHtml.begin(), fakeHtml.end()), true});
-    webBlk.entries.push_back({"wasm/frame-core.wasm", std::vector<u8>(fakeWasm.begin(), fakeWasm.end()), true});
 
     io::OverlayWriteBlock atomicBlk{};
     atomicBlk.name       = "plugin:atomic";
@@ -19409,9 +19407,9 @@ static void testStage62ModularExeAndHtmlPlayer(JobSystem& jobs,
               !htmlNoAtomic.empty(),
               "S6.2 autonomous HTML Player export (no Atomic, zero repo on disk) succeeds");
         const std::string_view htmlNoAtView(reinterpret_cast<const char*>(htmlNoAtomic.data()), htmlNoAtomic.size());
-        CHECK(htmlNoAtView.find("wasm/frame-core.wasm") != std::string_view::npos &&
+        CHECK(htmlNoAtView.find("wasm/frame-core.wasm") == std::string_view::npos &&
               htmlNoAtView.find("plugins/atomic/plugin.js") == std::string_view::npos,
-              "S6.2 autonomous HTML (no Atomic) embeds wasm/frame-core.wasm and omits plugins/atomic");
+              "S6.2 autonomous HTML (no Atomic) omits a separate WASM and plugins/atomic");
 
         // Atomic scene exported to HTML from empty CWD!
         SceneStore htmlAtomic = htmlPlain;

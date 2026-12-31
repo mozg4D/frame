@@ -1,5 +1,6 @@
 """Publish the compiled core with the integrity value used by its web hosts."""
 import base64
+import gzip
 import json
 from command_catalog import read_catalog
 from frame_value import value_wire
@@ -19,6 +20,12 @@ updated, count = re.subn(r'<meta name="frame-wasm" content="[^"]+">',
                          f'<meta name="frame-wasm" content="sha256-{digest}">', html)
 if count != 1:
     raise SystemExit("Expected exactly one Frame WASM integrity value")
+
+payload = base64.b64encode(gzip.compress(module, compresslevel=9, mtime=0)).decode("ascii")
+updated, count = re.subn(r'(<script id="frame-core" type="text/plain">)[^<]*(</script>)',
+                         lambda m: m[1] + payload + m[2], updated)
+if count != 1:
+    raise SystemExit("Expected exactly one embedded Frame core")
 
 # Keep listTools synchronous during WASM startup. This projection contains
 # descriptions and schema data only. Admission runs in CommandService.

@@ -1460,16 +1460,20 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
 
-    // Preview each touched row once. A Camera can additionally change a peer.
+    // Preserve gesture order for competing cameras.
     const auto paintTreeRow = [&](u32 slot) {
         if (treePaintIsEnable_ && !canEntityDisable(scene.kinds()[slot])) return;
         const auto id = scene.entityIds()[slot];
         if (treePaintSeen_.insert(id.raw).second)
-            scene.setPropertyFlag(id, treePaintIsEnable_, treePaintVal_, &treePaintOriginals_);
+            treePaintWrites_.emplace_back(id, treePaintVal_);
     };
     if (treePainting_) {
         if (input.keyPressed == VK_ESCAPE || !input.leftDown) {
-            scene.finishPropertyPaint(treePaintIsEnable_, treePaintOriginals_, input.keyPressed != VK_ESCAPE);
+            if (input.leftJustReleased && input.keyPressed != VK_ESCAPE) {
+                if (treePaintIsEnable_) scene.setEnabledBatchWithUndo(treePaintWrites_);
+                else scene.setVisibleBatchWithUndo(treePaintWrites_);
+            }
+            treePaintWrites_.clear();
             treePainting_ = false;
             treePaintSeen_.clear();
         } else {
@@ -5898,7 +5902,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 treePaintIsEnable_ = enable;
                 treePaintVal_ = !(scene.flags()[slot] & (enable ? kEntityEnabled : kEntityVisible));
                 treePaintSeen_.clear();
-                treePaintOriginals_.clear();
+                treePaintWrites_.clear();
                 paintTreeRow(slot);
             }
         } else if (actPressed >= kActRowTagMatBase && actPressed < kActRowTagMatBase + 100000u) {

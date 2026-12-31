@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**[U14b](native/WEB_SYNC.md#u14b-unified-live-document--command-ownership-across-desktop--wasm-153153-commands-on-wasmdocumentsession-document-and-command-ownership---shared-55-shared) completes all 5/5 `shared` ownership pillars in `architecture.py` by routing all 153/153 canonical public commands through the single portable C++23 `SceneStore` + `CommandBus` + `HostEffectQueue` across Desktop (`Frame.exe`) and WASM/PWA (`wasm/frame-core.wasm` with `canonicalMeshesMut_ = nullptr` preserving `Single GPUDevice`, `forceHostNames: []` in `api.batch`, 4 retired stateless planner exports keeping `408` exports / net `+0`, `partial: 113` (-24), `removed: 425` (+9), `shared routes: 745` (+128)), following [U14a](native/WEB_SYNC.md#u14a-unified-framevalue-plant-foliage-wavefront-mtl--binary-plyvtk-writers-across-desktop--wasm-framevalue---shared-45-shared) (`FrameValue -> shared`) and [U13b](native/WEB_SYNC.md#u13b-unified-scenestorehistoryjournalhistoryentry--batchsession-across-desktop--wasm-scene-transaction-execution---shared-35-shared) (`Scene transaction execution -> shared`).** Retain the [four native argument extensions](#u3-document-editing-and-input). A candidate for user review must pass the [acceptance checklist](#manual-acceptance).
+The command catalogue and session are shared. A command count does not prove that every UI edit, geometry operation, host effect or replay runs in portable code. Verify both call paths before claiming parity. See [current cross-host notes](native/WEB_SYNC.md).
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -15,22 +15,7 @@
 
 ## Baseline
 
-Snapshot [f0c7990](https://github.com/mozg4D/frame/tree/f0c7990e0524c66ee19a23dc4753531830f1f9f4), 2026-12-22. Re-measure the current pair when starting work. These are observations on that revision only.
-
-- [Native](native/CMakeLists.txt) links `frame_editor`. [WASM](native/wasm/CMakeLists.txt) uses the core, geometry, scene and I/O static libraries through selected exports. It omits `frame_editor`. [CoreId](native/cmake/CoreId.cmake) includes editor files in both hashes. Identical IDs demonstrate source identity. Link maps and actual execution must establish which code ran.
-- Useful shared code already exists. Examples include `generateSplineCage`, `ClonerPlacements`, `computeSweptClearance`, `solveBeltRoute`, Morph math and animation sampling. A common calculation can still have two different operand selectors, invalidation rules, commits or serializers. Verify the entire path. Twelve generated WGSL blocks matched a local `slangc` rebuild.
-- Running `Frame.exe --ai-pipe` and the isolated hardware WebGPU editor at DPR 1 exposed the same 153 tool names. Comparing `inputSchema` after normalizing object keys and required-field order found 125 structural differences, five different top-level field sets and four different required sets. Twelve `readOnlyHint` values differed. These counts overlap. Descriptors alone cannot establish behavior.
-- Positive controls on this pair included a parent and child translated 42.25 mm, Undo and Redo, both HASH transfer directions preserving hierarchy and X, and one Undo for two group creations at short history depth. This sample cannot certify the rest of the editor.
-
-| Reproduction | Observed split | Regression to require |
-| --- | --- | --- |
-| 100 transforms, then failed or successful atomic batch | Native reports a false rollback or undoes only the second transform. See U0. | Failure restores all prior state. Success has exactly one Undo. |
-| Create group then use an undeclared `{$ref:"missing.hash"}` as parent in an ordinary batch | Web creates the first group. Native rejects the entire request. | Reject statically invalid references before the first mutation. Preserve documented partial completion for run-time errors in ordinary batches. |
-| `scene.ungroup({ids})` on an explicit parent | Web honors explicit IDs. Native rejects the field. | Same explicit target, child order, world frame, selection and inverse operation. |
-| `edit.history` status and empty batch | Only native accepts these requests. | Resolve and document one action set and one validation rule. Audit actual callers before retiring any behavior. |
-| Hub batch with `{tool,args}` | Web requires `name`. Native accepts `tool`. With `name`, success receipts still differ. | One canonical item shape, typed results and errors, identical options and preflight. Test a real Hub with both targets. |
-
-The Hub observation used an isolated WebSocket peer against the real browser handler and the same payload via the native pipe. Live routing, application input and pixel parity remain separate checks.
+Use the current paired build and record its source ID, delivery sizes, measured latency and observed host differences. The [original baseline](https://github.com/mozg4D/frame/blob/0f5a111f/UNIFIED_CORE_PLAN.md#baseline) is historical.
 
 ## Architecture
 
@@ -248,9 +233,10 @@ node -e "const b=require('node:fs').readFileSync('wasm/frame-core.wasm'),z=requi
 
 ## Delivery formats
 
-- [Frame.html](Frame.html) is the full downloadable editor. Open a local copy without a server, with WebGPU available. The U0 distribution contains the editor source, WASM, an Atomic package, stock models and textures. Keep plugins independently loadable as described in [U9](#u9-data-extensions-and-atomic). The hosted [index.html](index.html) keeps the core separately cacheable and streamable. Both run the same source and use the same WASM digest.
+- Run `npm ci` to extract the test module from [index.html](index.html). Run `npm run build:pair` on Windows to generate `Frame.exe` and `Frame.html` locally. Keep these outputs outside Git.
+- Open `Frame.html` without a server, with WebGPU available. It includes the hosted editor, its embedded gzip-compressed core, an Atomic package, stock models and textures. Keep plugins independently loadable as described in [U9](#u9-data-extensions-and-atomic).
 - **Save as HTML** in either editor produces a self-contained scene Player. Use HASH for editable scenes. Player export from the standalone editor reads its pristine source and requested resources from the bundle, without nesting a second editor archive.
-- Generate the file with [standalone-editor.mjs](tools/standalone-editor.mjs) after the pair build. The build runs this automatically. Check it with `node tools/standalone-editor.mjs --check` and `node tests/standalone-editor.mjs --binary=Frame.exe`. A release also verifies the hosted Frame.html bytes.
+- Verify the generated editor with `node tools/standalone-editor.mjs --check` and `node tests/standalone-editor.mjs --binary=Frame.exe`.
 
 ## Verification
 

@@ -8,7 +8,8 @@ import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {gunzipSync} from 'node:zlib';
+import {gzipSync,gunzipSync} from 'node:zlib';
+import {embeddedCore} from '../tools/embedded-core.mjs';
 import {launch, ready} from '../tools/browser.mjs';
 import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 import {explicitUngroup} from './ungroup-replay.mjs';
@@ -21,6 +22,9 @@ const digest = bytes => createHash('sha256').update(bytes).digest('base64');
 const html = await readFile(join(repoRoot,'index.html'));
 const wasm = await readFile(join(repoRoot,'wasm/frame-core.wasm'));
 assert.ok(html.includes('<meta name="frame-wasm" content="sha256-'+digest(wasm)+'">'), 'Shell requires a different WASM file');
+
+const payload=html.toString().match(/<script id="frame-core" type="text\/plain">([^<]+)</)[1];
+assert.ok(embeddedCore(html).equals(wasm));
 
 function sourceId() {
   const local = join(repoRoot,'native/.toolchain/cmake/bin/cmake.exe');
@@ -52,7 +56,7 @@ function checkExporter(exe) {
     cursor=next;
   }
   assert.ok(exporter,'EXE has no web-exporter');
-  const expected = new Map([['index.html',html],['wasm/frame-core.wasm',wasm]]);
+  const expected = new Map([['index.html',html]]);
   for(let i=0; i<u32(dir+16); ++i) {
     const next = cursor+40+u32(cursor), name = exe.toString('utf8',cursor+40,next);
     if(i>=exporter.first && i<exporter.first+exporter.count && expected.has(name)) {
@@ -1018,9 +1022,9 @@ async function checkStaleCore(session) {
   try {
     const page=await context.newPage();
     let served=false;
-    await page.route('**/wasm/frame-core.wasm',route=>{
+    await page.route('**/index.html',route=>{
       served=true;
-      return route.fulfill({body:altered,contentType:'application/wasm'});
+      return route.fulfill({body:html.toString().replace(payload,gzipSync(altered).toString('base64')),contentType:'text/html; charset=utf-8'});
     });
     await page.goto(session.url+'/index.html');
     await page.waitForFunction(()=>['error','true'].includes(document.querySelector('#frame-engine-canvas').dataset.ready));
@@ -1225,12 +1229,12 @@ async function atomicHistoryPair(web,api) {
 }
 
 const id=sourceId();
-checkExporter(await readFile(executable));
-if(process.argv.includes('--artifacts-only')) {
+if(!process.argv.includes('--web-only'))checkExporter(await readFile(executable));
+if(process.argv.includes('--artifacts-only')||process.argv.includes('--web-only')) {
   const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
   const core=await loadActualBrowserFrameWasmCore();
   assert.equal(core.coreSourceId,id,'WASM was built from different sources');
-  console.log('PASS source and packaged file checks',id,'(no desktop or GPU execution)');
+  console.log(process.argv.includes('--web-only')?'PASS embedded WASM and source ID':'PASS source and packaged file checks',id,'(no desktop or GPU execution)');
 } else {
 const session=await launch({headless:true});
 let api;

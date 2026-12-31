@@ -247,7 +247,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_stock_layout_v1
     _frame_wasm_property_plan_v1
     _frame_wasm_property_replay_v1
-    _frame_wasm_property_paint_v1
     _frame_wasm_transform_plan_v1
     _frame_wasm_transform_replay_v1
     _frame_wasm_solo_v1

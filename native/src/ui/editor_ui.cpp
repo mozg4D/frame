@@ -88,7 +88,7 @@ void EditorUi::resetForNewScene() {
     uvProjTarget_        = EntityId::invalid();
     uvProjDirty_         = false;
     treePainting_        = false;
-    treePaintOriginals_.clear();
+    treePaintWrites_.clear();
     timelineDragging_       = false;
     playbackSpeed_          = 1.0;
     lastPlaybackClockSec_   = -1.0;

@@ -21,7 +21,7 @@ namespace frame::io {
 //   - Base PE: engine + FRMB RCDATA (DXIL shaders, Agility 621, stock models,
 //     built-in textures, frame.ico). Never mapped/loaded beyond basePeSize by OS.
 //   - Detachable Editor Blocks (attached to editor Frame.exe, stripped on EXE export):
-//       * "web-exporter"  : index.html + wasm/frame-core.wasm
+//       * "web-exporter"  : index.html with embedded core
 //       * "plugin:atomic" : plugins/index.json, plugins/icons.json,
 //                           plugins/atomic/{plugin.json, icon.svg, plugin.js}
 //   - EXE Player Payload (attached by Save as EXE; only includes plugin:atomic

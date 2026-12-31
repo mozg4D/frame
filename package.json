@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "prepare": "node tools/embedded-core.mjs",
     "build:pair": "native\\build-pair.cmd",
     "test:pair": "node tests/runtime-pair.mjs",
     "build:native:cpu": "python3 native/tests/build_cpu.py",

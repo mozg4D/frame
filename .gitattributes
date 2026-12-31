@@ -14,6 +14,7 @@ tools/extract-hardware-pdf.py text eol=lf
 tools/file-bridge.mjs text eol=lf
 tools/file-host*.mjs text eol=lf
 tools/standalone-editor.mjs text eol=lf
+tools/embedded-core.mjs text eol=lf
 
 # Plugins and manifests
 plugins/**/plugin.json text eol=lf
@@ -50,7 +51,6 @@ tests/wasm-core-phase1.mjs text eol=lf
 # Binary documents, delivery and reference assets
 *.hash -text -diff
 tests/scenes/*.records.gz -text -diff
-Frame.html -text -diff
 tests/scenes/dxf.dxf -text -diff
 tests/scenes/dxf/*.dxf -text -diff
 tests/scenes/obj-import/*.obj -text -diff
@@ -63,4 +63,3 @@ tests/scenes/step/*.step -text -diff
 tests/scenes/step/*.stp -text -diff
 tests/scenes/svg/*.svg -text -diff
 tests/scenes/ведьма.obj filter=lfs diff=lfs merge=lfs -text
-wasm/*.wasm -text -diff

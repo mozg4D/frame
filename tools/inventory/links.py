@@ -1,5 +1,5 @@
 """Release link evidence. Symbol presence alone never closes a behavior."""
-from base64 import b64encode
+from base64 import b64encode, b64decode
 import gzip
 from hashlib import sha256
 from pathlib import Path
@@ -82,7 +82,11 @@ def verify_exe_image(path, core_id, html_bytes=None, wasm_bytes=None):
     if html_bytes is not None:
         expected['index.html'] = html_bytes
     if wasm_bytes is not None:
-        expected['wasm/frame-core.wasm'] = wasm_bytes
+        payload = re.search(rb'<script id="frame-core" type="text/plain">([^<]+)</script>', html_bytes or b'')
+        if not payload or gzip.decompress(b64decode(payload[1])) != wasm_bytes:
+            raise ValueError('Stale embedded WASM')
+        if exporter[2] != 1:
+            raise ValueError('Unexpected duplicate web-exporter resources')
     exp_offset, exp_first, exp_count = exporter
     for i in range(file_count):
         name_len = struct.unpack_from('<I', data, cursor)[0]
@@ -708,8 +712,7 @@ def require_property_links(pc, web, objects, functions, exports, refs):
              'frame::editor::property::resolvePropertyEdit',
              'frame::editor::property::finishPropertyPaint')
     abis = ('frame_wasm_property_plan_v1',
-            'frame_wasm_property_replay_v1',
-            'frame_wasm_property_paint_v1')
+            'frame_wasm_property_replay_v1')
     if ({'property_edit.cpp', 'scene_properties.cpp', 'scene_history.cpp'} - objects
             or not set(impls) <= pc
             or not set(abis) <= (functions & set(exports) & refs)):
