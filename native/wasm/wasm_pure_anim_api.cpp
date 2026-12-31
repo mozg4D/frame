@@ -13,6 +13,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
@@ -916,6 +917,129 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_curves_view_v1(uint32_t* state8,
     return static_cast<uint32_t>(rc);
 }
 
+namespace {
+
+struct CagePhysics {
+    frame::SplinePhysicsTag tag;
+    frame::PhysicsSolve trial;
+    std::vector<double> committed;
+    bool configured = false;
+    frame::XpbdStatus state = frame::XpbdStatus::Invalid;
+    struct {
+        double step, kinetic, displacement;
+        const float* values;
+    } result{};
+};
+
+std::unordered_map<uint32_t, CagePhysics> physicsCages;
+uint32_t nextCage = 0;
+
+uint32_t physicsError(const char* detail) {
+    frame::wasm_abi::setLastError(detail);
+    return 0;
+}
+
+CagePhysics* lookupCage(uint32_t handle) {
+    const auto entry = physicsCages.find(handle);
+    return entry == physicsCages.end() ? nullptr : &entry->second;
+}
+
+} // namespace
+
+// Only immutable rest data crosses the boundary at cage creation. The graph,
+// velocities and speculative output stay inside the core until release.
+FRAME_WASM_EXPORT uint32_t frame_wasm_physics_create(const frame::Vec3d* rest, uint32_t n,
+    const std::array<uint32_t, 2>* endpoints, uint32_t m, const double* handles) {
+    using Edge = std::array<uint32_t, 2>;
+    static_assert(sizeof(Edge) == 8 && sizeof(frame::Vec3d) == 24);
+    if (!readableRange(rest, n, sizeof(frame::Vec3d), alignof(frame::Vec3d)) ||
+        !readableRange(endpoints, m, sizeof(Edge), alignof(Edge)) ||
+        !readableRange(handles, m, 6 * sizeof(double), alignof(double)))
+        return physicsError("Invalid physics cage layout");
+    auto budget = frame::ExpansionBudget::forRequest(uint64_t(n) * 24 + uint64_t(m) * 56);
+    std::vector<Edge> edges;
+    std::vector<double> controls;
+    CagePhysics instance;
+    if (!budget.reserve(edges, m) || !budget.reserve(controls, uint64_t(m) * 6) ||
+        !budget.reserve(instance.committed, uint64_t(n) * 3))
+        return physicsError("Cannot allocate physics cage");
+    if (m) {
+        edges.assign(endpoints, endpoints + m);
+        controls.assign(handles, handles + 6 * m);
+    }
+    if (!instance.tag.initialize({rest, n}, std::move(edges), std::move(controls)))
+        return physicsError("Invalid physics topology");
+    instance.committed = instance.tag.restPos;
+    do { ++nextCage; } while (!nextCage || physicsCages.contains(nextCage));
+    physicsCages.emplace(nextCage, std::move(instance));
+    return nextCage;
+}
+
+// mode 0 advances a synchronous frame, 1 starts cooperative work, 2 resumes it.
+FRAME_WASM_EXPORT uint32_t frame_wasm_physics_run(uint32_t handle, uint32_t mode, double dt,
+                                                  double steps, const double* targets) {
+    using frame::XpbdStatus;
+    auto* p = lookupCage(handle);
+    if (!p || !p->configured || mode > 2) return physicsError("Inactive physics cage");
+    auto& job = p->trial;
+    if (mode == 2) {
+        if (p->state != XpbdStatus::Pending) return physicsError("No pending physics job");
+    } else {
+        if (p->state != XpbdStatus::Invalid) return physicsError("Physics cage is busy");
+        if (targets && !readableRange(targets, p->committed.size(), sizeof(double), alignof(double)))
+            return physicsError("Missing physics goals");
+        if (!job.begin(p->tag, dt, steps, true)) return physicsError("Invalid physics request");
+        job.position = p->committed;
+        if (targets) {
+            job.targets.assign(targets, targets + job.position.size());
+            job.followDisplay = true;
+        }
+    }
+    do {
+        p->state = job.advance(p->tag, mode != 0);
+    } while (!mode && p->state == XpbdStatus::Pending);
+    if (p->state == XpbdStatus::Invalid) return physicsError("Invalid numeric physics state");
+    return static_cast<uint32_t>(p->state);
+}
+
+// The display pointer is borrowed until the next operation on this cage.
+// Cancel discards the speculative result without changing the integrator state.
+FRAME_WASM_EXPORT uint32_t frame_wasm_physics_end(uint32_t handle, uint32_t action) {
+    using frame::XpbdStatus;
+    if (action == 3) return static_cast<uint32_t>(physicsCages.erase(handle));
+    auto* p = lookupCage(handle);
+    if (!p) return physicsError("Unknown physics cage");
+    auto& tag = p->tag;
+    auto& trial = p->trial;
+    switch (action) {
+    case 0:
+        p->state = XpbdStatus::Invalid;
+        return 1;
+    case 1:
+        if (p->state != XpbdStatus::Stationary && p->state != XpbdStatus::Done)
+            return physicsError("Incomplete physics step");
+        trial.commit(tag);
+        p->committed.swap(trial.position);
+        break;
+    case 2: {
+        const uint64_t size = uint64_t(tag.restPos.size()) + tag.restHandles.size();
+        auto budget = frame::ExpansionBudget::forRequest(size * sizeof(float));
+        if (!budget.reserve(trial.display, size)) return physicsError("Cannot restore physics cage");
+        trial.display.resize(static_cast<size_t>(size));
+        auto out = std::copy(tag.restPos.begin(), tag.restPos.end(), trial.display.begin());
+        std::copy(tag.restHandles.begin(), tag.restHandles.end(), out);
+        p->committed = tag.restPos;
+        tag.resetMotion();
+        break;
+    }
+    default:
+        return physicsError("Unknown physics operation");
+    }
+    p->state = XpbdStatus::Invalid;
+    p->result = {static_cast<double>(tag.simStep), tag.lastKinetic, tag.lastMaxDisp, trial.display.data()};
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&p->result));
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_physics_plan_v1(const uint8_t* ptr, uint32_t bytes) {
     using namespace frame::editor::physics_edit;
     if (!ptr || bytes < 12u || !readableRange(ptr, bytes, 1u, 1u)) {
@@ -1061,8 +1185,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_physics_plan_v1(const uint8_t* ptr, uint32
             frame::wasm_abi::setLastError("Truncated PHPL counts config");
             return 0u;
         }
-        uint32_t vc = 0u;
-        if (!r.u32v(vc) || !r.canCount(vc, 4u)) {
+        uint32_t vc = 0u, handle = 0;
+        if (((flags & 2u) && (!r.u32v(handle) || !handle)) || !r.u32v(vc) || !r.canCount(vc, 4u)) {
             frame::wasm_abi::setLastError("Truncated PHPL counts vertIds");
             return 0u;
         }
@@ -1080,62 +1204,22 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_physics_plan_v1(const uint8_t* ptr, uint32
             frame::wasm_abi::setLastError("Trailing PHPL counts bytes");
             return 0u;
         }
-        std::vector<double> inverse;
-        const auto sum = summarizePhysicsCounts(cfg, vids, (flags & 2u) ? &inverse : nullptr);
+        auto* p = handle ? lookupCage(handle) : nullptr;
+        if (handle && (!p || p->state != frame::XpbdStatus::Invalid || vc != p->tag.particleCount() ||
+                       validatePhysicsConfig(cfg) != Status::Ok))
+            return physicsError("Invalid physics binding");
+        const auto sum = summarizePhysicsCounts(cfg, vids, p ? &p->tag.vertexMasses : nullptr);
+        if (p) {
+            applyConfiguration(p->tag, std::move(cfg), 1.);
+            p->configured = true;
+        }
         w.u32v(0u);
         w.u32v(sum.vertexCount);
         w.u32v(sum.dynamicVertices);
         w.u32v(sum.pinnedVertices);
-        if (!inverse.empty()) {
-            w.pad8();
-            w.raw(inverse.data(), inverse.size() * sizeof(double));
-        }
         return frame::wasm_abi::storeBytesResult(std::move(w.buf));
     }
 
     frame::wasm_abi::setLastError("Invalid PHPL op");
     return 0u;
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_physics_topology_v1(const double* restPos3,
-                                                          uint32_t vCount,
-                                                          const int32_t* edges2,
-                                                          uint32_t eCount) {
-    using namespace frame::editor::physics_edit;
-    using Edge = std::array<frame::u32, 2>;
-    static_assert(sizeof(Edge) == 8 && sizeof(frame::Vec3d) == 24);
-    if (!readableRange(restPos3, vCount, sizeof(frame::Vec3d), alignof(frame::Vec3d)) ||
-        !readableRange(edges2, eCount, sizeof(Edge), alignof(Edge))) {
-        frame::wasm_abi::setLastError("physics_topology_v1 buffer out of bounds");
-        return 0u;
-    }
-    const std::span<const frame::Vec3d> restPos(reinterpret_cast<const frame::Vec3d*>(restPos3), vCount);
-    const std::span<const Edge> edges(reinterpret_cast<const Edge*>(edges2), eCount);
-    PhysicsTopology topo{};
-    if (!buildPhysicsTopology(restPos, edges, topo)) {
-        frame::wasm_abi::setLastError("physics_topology_v1 failed");
-        return 0u;
-    }
-    U6aWriter w;
-    const uint64_t payload = 16 + uint64_t(topo.restEdgeLen.size()) * 8 + uint64_t(topo.bendPairs.size()) * 16 +
-        (uint64_t(topo.adjOffsets.size()) + topo.adjData.size()) * 4;
-    const uint64_t bytes = ((payload + 7) & ~uint64_t(7)) + uint64_t(topo.starPairs.size()) * 8;
-    frame::ExpansionBudget budget{frame::ExpansionBudget::remainingBytes()};
-    if (!budget.reserve(w.buf, bytes)) {
-        frame::wasm_abi::setLastError("Physics topology result does not fit in memory");
-        return 0;
-    }
-    w.tag("PHTO");
-    w.u32v(static_cast<uint32_t>(topo.restEdgeLen.size()));
-    w.u32v(static_cast<uint32_t>(topo.bendPairs.size()));
-    w.u32v(static_cast<uint32_t>(topo.adjData.size()));
-    // Offset 16 is already 8-byte aligned
-    if (!topo.restEdgeLen.empty()) w.raw(topo.restEdgeLen.data(), topo.restEdgeLen.size() * sizeof(double));
-    if (!topo.bendPairs.empty())   w.raw(topo.bendPairs.data(), topo.bendPairs.size() * 2u * sizeof(int32_t));
-    if (!topo.bendRestLen.empty()) w.raw(topo.bendRestLen.data(), topo.bendRestLen.size() * sizeof(double));
-    w.raw(topo.adjOffsets.data(), topo.adjOffsets.size() * sizeof(uint32_t));
-    if (!topo.adjData.empty())     w.raw(topo.adjData.data(), topo.adjData.size() * sizeof(uint32_t));
-    w.pad8();
-    if (!topo.starPairs.empty())   w.raw(topo.starPairs.data(), topo.starPairs.size() * 2u * sizeof(int32_t));
-    return frame::wasm_abi::storeBytesResult(std::move(w.buf));
 }

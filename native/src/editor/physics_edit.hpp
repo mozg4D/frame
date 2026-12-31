@@ -94,22 +94,13 @@ struct PhysicsConfigPlan {
     u32             pinnedCount  = 0u;
 };
 
-struct PhysicsTopology {
-    std::vector<f64>                restEdgeLen;
-    std::vector<std::array<i32, 2>> bendPairs;
-    std::vector<f64>                bendRestLen;
-    std::vector<u32>                adjOffsets;
-    std::vector<u32>                adjData;
-    std::vector<std::array<i32, 2>> starPairs;
-};
-
 struct PhysicsStepPlan {
     u64 steps = 0u;
     f64 dt    = 1.0 / 60.0;
 };
 
-bool validMass(f64 mass) noexcept;
-bool validSubsteps(f64 steps) noexcept;
+PhysicsConfigMm configuration(const SplinePhysicsTag& tag, std::span<const std::string_view> ids = {});
+bool applyConfiguration(SplinePhysicsTag& tag, PhysicsConfigMm&& cfg, f64 unitsPerMm);
 bool configsEqual(const PhysicsConfigMm& a, const PhysicsConfigMm& b) noexcept;
 
 Status validatePhysicsConfig(const PhysicsConfigMm& cfg, std::string* outError = nullptr) noexcept;
@@ -157,6 +148,6 @@ struct PhysicsMassSummary {
 
 PhysicsMassSummary summarizePhysicsCounts(const PhysicsConfigMm& cfg,
                                           std::span<const std::string_view> cageVertIds,
-                                          std::vector<f64>* inverse = nullptr);
+                                          std::vector<f64>* ordered = nullptr);
 
 } // namespace frame::editor::physics_edit

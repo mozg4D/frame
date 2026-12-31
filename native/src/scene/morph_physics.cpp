@@ -1,3 +1,4 @@
+#include "core/expansion_budget.hpp"
 #include "geometry/clearance_kernel.hpp"
 #include "editor/physics_edit.hpp"
 #include "scene/morph_physics.hpp"
@@ -1141,7 +1142,7 @@ inline void vecToVecRotColMajor(f64 ax, f64 ay, f64 az,
 }
 
 inline void solveXpbdDistConstraint(f64* pos, const f64* invMass,
-                                    i32 a, i32 b, f64 restLen, f64 compliance) {
+                                    u32 a, u32 b, f64 restLen, f64 compliance) {
     const f64 wa = invMass[a];
     const f64 wb = invMass[b];
     const f64 wSum = wa + wb;
@@ -1173,41 +1174,117 @@ inline void solveXpbdDistConstraint(f64* pos, const f64* invMass,
 
 } // namespace
 
-XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
-    const u32 vCount = in.vCount;
-    const u32 eCount = in.eCount;
-    const u32 bendCount = in.bendCount;
-    if (vCount == 0u || !std::isfinite(in.dt) || in.dt <= 0.0 ||
-        !std::isfinite(in.gravity[0]) || !std::isfinite(in.gravity[1]) || !std::isfinite(in.gravity[2]) ||
-        !std::isfinite(in.damping) || in.damping < 0.0 ||
-        !std::isfinite(in.stiffness) || !std::isfinite(in.bendStiffness) ||
-        !std::isfinite(in.followStiffness) ||
-        (in.hasGroundY && !std::isfinite(in.groundY))) return XpbdStatus::Invalid;
+bool PhysicsSolve::begin(const SplinePhysicsTag& tag, f64 dtSec, f64 steps, bool inMm,
+                         std::span<const BoundPhysicsSphere> spheres) {
+    using namespace editor::physics_edit;
+    PhysicsStepPlan plan{};
+    if (!tag.initialized || !tag.iterations ||
+        planPhysicsStep(tag.simStep, tag.enabled, steps, dtSec, plan) != Status::Ok) return false;
+    const auto n = tag.particleCount(), count = tag.edges.size();
+    const u64 colliders = u64(tag.colliders.size()) + spheres.size();
+    if (colliders > UINT32_MAX || tag.vel.size() != tag.restPos.size()) return false;
+    const auto coordinates = u64(n) * 3, offsets = u64(count) * 6;
+    const u64 requestBytes = (u64(n) * 22 + 8 * colliders) * sizeof(f64) +
+        (inMm ? (coordinates + offsets) * sizeof(f32) : offsets * sizeof(f64));
+    if (position.capacity() < coordinates || velocity.capacity() < coordinates ||
+        previous.capacity() < coordinates || targets.capacity() < coordinates ||
+        rotations.capacity() < 3 * coordinates || contacts.capacity() < 8 * colliders ||
+        inverse.capacity() < n || (inMm ? display.capacity() < coordinates + offsets : handles.capacity() < offsets)) {
+        auto budget = ExpansionBudget::forRequest(requestBytes);
+        if (!budget.reserve(position, coordinates) || !budget.reserve(velocity, coordinates) ||
+            !budget.reserve(previous, coordinates) || !budget.reserve(targets, coordinates) ||
+            !budget.reserve(rotations, 3 * coordinates) || !budget.reserve(inverse, n) ||
+            !budget.reserve(contacts, 8 * colliders) ||
+            !(inMm ? budget.reserve(display, coordinates + offsets) : budget.reserve(handles, offsets))) return false;
+    }
+    millimetres = inMm;
+    dt = plan.dt;
+    remaining = plan.steps;
+    next = tag.simStep + remaining;
+    substepsLeft = tag.iterations;
+    followDisplay = false;
+    kinetic = displacement = 0;
+    position.resize(n * 3);
+    previous.resize(n * 3);
+    velocity = tag.vel;
+    rotations.resize(n * 9);
+    inverse.resize(n);
+    targets.clear();
+    if (inMm) display.resize(n * 3 + count * 6);
+    else handles.resize(count * 6);
+    PhysicsMassSummary counts;
+    for (size_t i = 0; i < n; ++i) {
+        const auto mass = i < tag.vertexMasses.size() ? tag.vertexMasses[i] : tag.vertexMass;
+        if (!SplinePhysicsTag::validMass(mass)) return false;
+        inverse[i] = counts.addMass(mass);
+    }
+    dynamic = counts.dynamicVertices;
+    const f64 unit = inMm ? 1. : .001;
+    contacts.clear();
+    for (const auto& c : tag.colliders) {
+        const auto a = c.aMm * unit, b = c.bMm * unit;
+        contacts.insert(contacts.end(), {c.kind == PhysicsCollider::Kind::Capsule ? 1. : 0.,
+                        a.x, a.y, a.z, b.x, b.y, b.z, c.radiusMm * unit});
+    }
+    for (const auto& [p, r] : spheres)
+        contacts.insert(contacts.end(), {0., p.x, p.y, p.z, 0., 0., 0., r});
+    return true;
+}
 
-    const u32 substeps = in.substeps;
-    const u32 count = in.batch ? static_cast<u32>(std::abs(static_cast<i64>(in.batch))) : substeps;
-    if (!count || count > substeps) return XpbdStatus::Invalid;
-    const f64 h = in.dt / static_cast<f64>(substeps);
+void PhysicsSolve::commit(SplinePhysicsTag& tag) {
+    tag.vel.swap(velocity);
+    tag.simStep = next;
+    tag.lastKinetic = kinetic;
+    tag.lastMaxDisp = displacement;
+    tag.lastDynamicVerts = dynamic;
+    tag.lastPinnedVerts = static_cast<u32>(inverse.size()) - dynamic;
+}
+
+// Substep scheduling is independent of the host. A suspension changes no
+// published data and cannot round an authored duration or skip a constraint.
+XpbdStatus PhysicsSolve::advance(const SplinePhysicsTag& tag, bool cooperative,
+                                 PhysicsProgress* progress, std::span<clearance::SurfaceProjector> surfaces) {
+    const auto& topo = tag.topology;
+    const u32 vCount = static_cast<u32>(inverse.size());
+    const u32 eCount = static_cast<u32>(tag.edges.size());
+    const u32 bendCount = static_cast<u32>(topo.bendPairs.size());
+    const u32 colliderCount = static_cast<u32>(contacts.size() / 8);
+    if (!remaining || !substepsLeft || substepsLeft > tag.iterations ||
+        !std::isfinite(tag.gravity.x) || !std::isfinite(tag.gravity.y) || !std::isfinite(tag.gravity.z) ||
+        !std::isfinite(tag.damping) || tag.damping < 0.0 || !std::isfinite(tag.stretchStiff) ||
+        !std::isfinite(tag.bendStiff) || !std::isfinite(tag.followStiff) ||
+        (tag.hasGroundY && !std::isfinite(tag.groundY))) return XpbdStatus::Invalid;
+    if (!vCount) {
+        remaining = 0;
+        return XpbdStatus::Stationary;
+    }
+    const u32 substeps = tag.iterations;
+    u32 count = substepsLeft;
+    if (cooperative) {
+        const u64 operations = u64(vCount) * (1 + u64(colliderCount)) + eCount + bendCount;
+        count = std::min(count, static_cast<u32>(std::max<u64>(1, 65536 / operations)));
+    }
+    const f64 h = dt / static_cast<f64>(substeps);
     if (!(h > 0.0 && std::isfinite(1.0 / h))) return XpbdStatus::Invalid;
-    const f64 gx = in.gravity[0], gy = in.gravity[1], gz = in.gravity[2];
-    const f64 dampFactor = std::pow(std::clamp(1.0 - in.damping, 0.0, 1.0), 1.0 / static_cast<f64>(substeps));
-    const f64 stiff = std::clamp(in.stiffness, 0.0, 1.0);
+    const f64 gx = tag.gravity.x, gy = tag.gravity.y, gz = tag.gravity.z;
+    const f64 dampFactor = std::pow(std::clamp(1.0 - tag.damping, 0.0, 1.0), 1.0 / static_cast<f64>(substeps));
+    const f64 stiff = std::clamp(tag.stretchStiff, 0.0, 1.0);
     const f64 stretchComp = stiff >= 0.999 ? 0.0 : (1.0 - stiff) * 1e-3 / (h * h);
-    const f64 bendStiff = std::clamp(in.bendStiffness, 0.0, 1.0);
+    const f64 bendStiff = std::clamp(tag.bendStiff, 0.0, 1.0);
     const f64 bendComp = bendStiff >= 0.999 ? 0.0 : (1.0 - bendStiff) * 5e-3 / (h * h);
-    const f64 follow = std::clamp(in.followStiffness, 0.0, 1.0);
+    const f64 follow = std::clamp(tag.followStiff, 0.0, 1.0);
     const f64 followStep = follow > 0.0 ? 1.0 - std::pow(1.0 - follow, 1.0 / static_cast<f64>(substeps)) : 0.0;
 
-    f64* pos = in.pos;
-    f64* prevPos = in.prevPos;
-    f64* vel = in.vel;
-    const f64* restP = in.restPos;
-    const f64* targP = in.targetPos;
-    const f64* invM = in.invMass;
+    f64* pos = position.data();
+    f64* prevPos = previous.data();
+    f64* vel = velocity.data();
+    const f64* restP = tag.restPos.data();
+    const f64* targP = targets.empty() ? restP : targets.data();
+    const f64* invM = inverse.data();
 
     bool stationary = false;
     for (u32 s = 0; s < count; ++s) {
-        if (in.progress && !in.progress->poll()) return XpbdStatus::Invalid;
+        if (progress && !progress->poll()) return XpbdStatus::Invalid;
         stationary = true;
         for (u32 i = 0; i < vCount; ++i) {
             const size_t o = static_cast<size_t>(i) * 3u;
@@ -1229,12 +1306,12 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
         }
         if (stiff > 0.0) {
             for (u32 e = 0; e < eCount; ++e) {
-                solveXpbdDistConstraint(pos, invM, in.edges[e * 2u], in.edges[e * 2u + 1u], in.restEdgeLen[e], stretchComp);
+                solveXpbdDistConstraint(pos, invM, tag.edges[e][0], tag.edges[e][1], topo.restEdgeLen[e], stretchComp);
             }
         }
         if (bendStiff > 0.0) {
             for (u32 b = 0; b < bendCount; ++b) {
-                solveXpbdDistConstraint(pos, invM, in.bendPairs[b * 2u], in.bendPairs[b * 2u + 1u], in.bendRestLen[b], bendComp);
+                solveXpbdDistConstraint(pos, invM, topo.bendPairs[b][0], topo.bendPairs[b][1], topo.bendRestLen[b], bendComp);
             }
         }
         if (followStep > 0.0) {
@@ -1246,14 +1323,14 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
                 pos[o + 2] += (targP[o + 2] - pos[o + 2]) * followStep;
             }
         }
-        if (in.hasGroundY || in.colliderCount > 0u || !in.surfaces.empty()) {
+        if (tag.hasGroundY || colliderCount > 0u || !surfaces.empty()) {
             for (u32 i = 0; i < vCount; ++i) {
                 if (invM[i] <= 0.0) continue;
                 const size_t o = static_cast<size_t>(i) * 3u;
                 f64 px = pos[o], py = pos[o + 1], pz = pos[o + 2];
-                if (in.hasGroundY && py < in.groundY) py = in.groundY;
-                for (u32 ci = 0; ci < in.colliderCount; ++ci) {
-                    const f64* c = in.packedColliders + static_cast<size_t>(ci) * 8u;
+                if (tag.hasGroundY && py < tag.groundY) py = tag.groundY;
+                for (u32 ci = 0; ci < colliderCount; ++ci) {
+                    const f64* c = contacts.data() + static_cast<size_t>(ci) * 8u;
                     const f64 rad = c[7];
                     if (c[0] < 0.5) {
                         const f64 dx = px - c[1], dy = py - c[2], dz = pz - c[3];
@@ -1281,9 +1358,9 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
                         }
                     }
                 }
-                if (!in.surfaces.empty()) {
+                if (!surfaces.empty()) {
                     Vec3d p{px, py, pz};
-                    for (auto& surface : in.surfaces) surface.resolveContact(p, 0.015);
+                    for (auto& surface : surfaces) surface.resolveContact(p, 0.015);
                     px = p.x; py = p.y; pz = p.z;
                 }
                 pos[o] = px; pos[o + 1] = py; pos[o + 2] = pz;
@@ -1304,9 +1381,10 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
         // are reset to target each substep. Never approximate slow motion as rest.
         if (stationary) break;
     }
-    if (in.batch < 0 && !stationary) return XpbdStatus::Pending;
+    substepsLeft -= count;
+    if (substepsLeft && !stationary) return XpbdStatus::Pending;
 
-    const f64 coordinateLimit = SplinePhysicsTag::maxCoordinateMm * (in.outPosF32 ? 1.0 : 0.001);
+    const f64 coordinateLimit = SplinePhysicsTag::maxCoordinateMm * (millimetres ? 1.0 : 0.001);
     f64 ke = 0.0, maxDisp = 0.0;
     for (u32 i = 0; i < vCount; ++i) {
         const size_t o = static_cast<size_t>(i) * 3u;
@@ -1319,21 +1397,20 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
         const f64 d = std::sqrt(dx * dx + dy * dy + dz * dz);
         if (d > maxDisp) maxDisp = d;
     }
-    if (!std::isfinite(ke) || !std::isfinite(maxDisp)) return XpbdStatus::Invalid;
-    if (in.outKineticEnergy) *in.outKineticEnergy = ke;
-    if (in.outMaxDisplacement) *in.outMaxDisplacement = maxDisp;
+    if (!std::isfinite(ke * (millimetres ? 1. : 1e6)) || !std::isfinite(maxDisp)) return XpbdStatus::Invalid;
+    kinetic = ke;
+    displacement = maxDisp;
 
-    // Local-star Kabsch/Higham polar rotations + rotated scaled handles
-    const i32 vCountI = static_cast<i32>(vCount);
-    std::vector<f64> rotMats(static_cast<size_t>(vCount) * 9u);
+    auto& rotMats = rotations;
+    f32* outPos = millimetres ? display.data() : nullptr;
     for (u32 i = 0; i < vCount; ++i) {
         const size_t o3 = static_cast<size_t>(i) * 3u;
-        if (in.outPosF32) {
-            in.outPosF32[o3]     = static_cast<f32>(pos[o3]);
-            in.outPosF32[o3 + 1] = static_cast<f32>(pos[o3 + 1]);
-            in.outPosF32[o3 + 2] = static_cast<f32>(pos[o3 + 2]);
+        if (outPos) {
+            outPos[o3]     = static_cast<f32>(pos[o3]);
+            outPos[o3 + 1] = static_cast<f32>(pos[o3 + 1]);
+            outPos[o3 + 2] = static_cast<f32>(pos[o3 + 2]);
         }
-        const u32 aBeg = in.adjOffsets[i], aEnd = in.adjOffsets[i + 1u];
+        const u32 aBeg = topo.adjOffsets[i], aEnd = topo.adjOffsets[i + 1u];
         const u32 deg = aEnd - aBeg;
         f64* R = rotMats.data() + static_cast<size_t>(i) * 9u;
         if (deg == 0u) {
@@ -1343,14 +1420,14 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
         const f64 rx = restP[o3], ry = restP[o3 + 1], rz = restP[o3 + 2];
         const f64 px = pos[o3],   py = pos[o3 + 1],   pz = pos[o3 + 2];
         if (deg == 1u) {
-            const size_t jo = static_cast<size_t>(in.adjData[aBeg]) * 3u;
+            const size_t jo = static_cast<size_t>(topo.adjData[aBeg]) * 3u;
             vecToVecRotColMajor(restP[jo] - rx, restP[jo + 1] - ry, restP[jo + 2] - rz,
                                 pos[jo] - px,   pos[jo + 1] - py,   pos[jo + 2] - pz, R);
             continue;
         }
         f64 s00 = 0, s10 = 0, s20 = 0, s01 = 0, s11 = 0, s21 = 0, s02 = 0, s12 = 0, s22 = 0, lSum = 0;
         for (u32 k = aBeg; k < aEnd; ++k) {
-            const size_t jo = static_cast<size_t>(in.adjData[k]) * 3u;
+            const size_t jo = static_cast<size_t>(topo.adjData[k]) * 3u;
             const f64 d0x = restP[jo] - rx, d0y = restP[jo + 1] - ry, d0z = restP[jo + 2] - rz;
             const f64 d1x = pos[jo]   - px, d1y = pos[jo + 1]   - py, d1z = pos[jo + 2]   - pz;
             lSum += d0x * d0x + d0y * d0y + d0z * d0z;
@@ -1358,8 +1435,8 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
             s01 += d1x * d0y; s11 += d1y * d0y; s21 += d1z * d0y;
             s02 += d1x * d0z; s12 += d1y * d0z; s22 += d1z * d0z;
         }
-        const i32 su = in.starPairs[i * 2u], sv = in.starPairs[i * 2u + 1u];
-        if (su >= 0 && sv >= 0 && su < vCountI && sv < vCountI) {
+        const auto [su, sv] = topo.starPairs[i];
+        if (su < vCount && sv < vCount) {
             const size_t uo = static_cast<size_t>(su) * 3u, vo = static_cast<size_t>(sv) * 3u;
             const f64 a0x = restP[uo] - rx, a0y = restP[uo + 1] - ry, a0z = restP[uo + 2] - rz;
             const f64 b0x = restP[vo] - rx, b0y = restP[vo + 1] - ry, b0z = restP[vo + 2] - rz;
@@ -1379,11 +1456,11 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
         polarSO3ColMajor(s00, s10, s20, s01, s11, s21, s02, s12, s22, R);
     }
 
-    if (in.outHandlesF64 || in.outHandlesF32) {
+    if (eCount) {
         for (u32 e = 0; e < eCount; ++e) {
-            const u32 a = static_cast<u32>(in.edges[e * 2u]);
-            const u32 b = static_cast<u32>(in.edges[e * 2u + 1u]);
-            const f64 l0 = in.restEdgeLen[e];
+            const u32 a = static_cast<u32>(tag.edges[e][0]);
+            const u32 b = static_cast<u32>(tag.edges[e][1]);
+            const f64 l0 = topo.restEdgeLen[e];
             const size_t oa = static_cast<size_t>(a) * 3u, ob = static_cast<size_t>(b) * 3u;
             const f64 dx = pos[ob] - pos[oa], dy = pos[ob + 1] - pos[oa + 1], dz = pos[ob + 2] - pos[oa + 2];
             const f64 l1 = std::sqrt(dx * dx + dy * dy + dz * dz);
@@ -1391,7 +1468,7 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
             const size_t ho = static_cast<size_t>(e) * 6u;
 
             f64 rhx0 = 0.0, rhy0 = 0.0, rhz0 = 0.0;
-            const f64 hax = in.restHandles[ho], hay = in.restHandles[ho + 1], haz = in.restHandles[ho + 2];
+            const f64 hax = tag.restHandles[ho], hay = tag.restHandles[ho + 1], haz = tag.restHandles[ho + 2];
             if (hax * hax + hay * hay + haz * haz > 1e-18) {
                 const f64* ra = rotMats.data() + static_cast<size_t>(a) * 9u;
                 rhx0 = (ra[0] * hax + ra[3] * hay + ra[6] * haz) * sc;
@@ -1399,7 +1476,7 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
                 rhz0 = (ra[2] * hax + ra[5] * hay + ra[8] * haz) * sc;
             }
             f64 rhx1 = 0.0, rhy1 = 0.0, rhz1 = 0.0;
-            const f64 hbx = in.restHandles[ho + 3], hby = in.restHandles[ho + 4], hbz = in.restHandles[ho + 5];
+            const f64 hbx = tag.restHandles[ho + 3], hby = tag.restHandles[ho + 4], hbz = tag.restHandles[ho + 5];
             if (hbx * hbx + hby * hby + hbz * hbz > 1e-18) {
                 const f64* rb = rotMats.data() + static_cast<size_t>(b) * 9u;
                 rhx1 = (rb[0] * hbx + rb[3] * hby + rb[6] * hbz) * sc;
@@ -1408,100 +1485,98 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
             }
             for (f64 v : {rhx0, rhy0, rhz0, rhx1, rhy1, rhz1})
                 if (!(std::abs(v) <= coordinateLimit)) return XpbdStatus::Invalid;
-            if (in.outHandlesF64) {
-                in.outHandlesF64[ho]     = rhx0;
-                in.outHandlesF64[ho + 1] = rhy0;
-                in.outHandlesF64[ho + 2] = rhz0;
-                in.outHandlesF64[ho + 3] = rhx1;
-                in.outHandlesF64[ho + 4] = rhy1;
-                in.outHandlesF64[ho + 5] = rhz1;
-            }
-            if (in.outHandlesF32) {
-                in.outHandlesF32[ho]     = static_cast<f32>(rhx0);
-                in.outHandlesF32[ho + 1] = static_cast<f32>(rhy0);
-                in.outHandlesF32[ho + 2] = static_cast<f32>(rhz0);
-                in.outHandlesF32[ho + 3] = static_cast<f32>(rhx1);
-                in.outHandlesF32[ho + 4] = static_cast<f32>(rhy1);
-                in.outHandlesF32[ho + 5] = static_cast<f32>(rhz1);
-            }
+            const f64 row[]{rhx0, rhy0, rhz0, rhx1, rhy1, rhz1};
+            if (millimetres) {
+                auto* out = display.data() + position.size() + ho;
+                for (size_t k = 0; k < 6; ++k) out[k] = static_cast<f32>(row[k]);
+            } else std::copy_n(row, 6, handles.data() + ho);
         }
+    }
+    if (stationary && !followDisplay) remaining = 0;
+    else --remaining;
+    if (remaining) {
+        substepsLeft = substeps;
+        if (followDisplay) targets.assign(display.begin(), display.begin() + position.size());
+        return XpbdStatus::Pending;
     }
     return stationary ? XpbdStatus::Stationary : XpbdStatus::Done;
 }
 
-void SplinePhysicsTag::resetFromCage(const SplineCageData& cage) {
-    const size_t nv = cage.vertices.size();
-    restPos.resize(nv);
-    prevPos.resize(nv);
-    vel.assign(nv, {0.0, 0.0, 0.0});
-    for (size_t i = 0; i < nv; ++i) {
-        restPos[i] = cage.vertices[i].pos;
-        prevPos[i] = cage.vertices[i].pos;
-    }
-    if (!namedMasses.empty()) syncNamedMasses(cage);
-    else if (!vertexMasses.empty()) vertexMasses.resize(nv, vertexMass);
-    restHandles.resize(cage.segments.size());
-    for (size_t i = 0; i < cage.segments.size(); ++i) {
-        restHandles[i] = {cage.segments[i].ha, cage.segments[i].hb};
-    }
+namespace {
+void setTriple(std::vector<f64>& data, size_t i, Vec3d point) {
+    data[i] = point.x; data[i + 1] = point.y; data[i + 2] = point.z;
+}
 
-    stretchConstraints.clear();
-    bendConstraints.clear();
-    std::vector<std::array<u32, 2>> edges;
-    edges.reserve(cage.segments.size());
-    for (const auto& seg : cage.segments) {
-        if (seg.a < nv && seg.b < nv) edges.push_back({seg.a, seg.b});
-    }
-    editor::physics_edit::PhysicsTopology topo{};
-    if (editor::physics_edit::buildPhysicsTopology(restPos, edges, topo)) {
-        stretchConstraints.reserve(edges.size());
-        for (size_t i = 0; i < edges.size(); ++i) {
-            if (edges[i][0] != edges[i][1] && topo.restEdgeLen[i] > 1e-9) {
-                stretchConstraints.push_back({edges[i][0], edges[i][1], topo.restEdgeLen[i], stretchStiff});
-            }
-        }
-        bendConstraints.reserve(topo.bendPairs.size());
-        for (size_t i = 0; i < topo.bendPairs.size(); ++i) {
-            if (topo.bendRestLen[i] > 1e-9) {
-                bendConstraints.push_back({static_cast<u32>(topo.bendPairs[i][0]), static_cast<u32>(topo.bendPairs[i][1]),
-                                           topo.bendRestLen[i], bendStiff});
-            }
-        }
-        adjOffsets = std::move(topo.adjOffsets);
-        adjData    = std::move(topo.adjData);
-        starPairs  = std::move(topo.starPairs);
-    } else {
-        adjOffsets.assign(nv + 1u, 0u);
-        adjData.clear();
-        starPairs.assign(nv, {-1, -1});
-    }
+Vec3d triple(const std::vector<f64>& data, size_t i) {
+    return {data[i], data[i + 1], data[i + 2]};
+}
 
-    simStep = 0;
-    lastKinetic = 0.0;
-    lastMaxDisp = 0.0;
+void publishCage(SplineCageData& cage, const std::vector<f64>& points, const std::vector<f64>& handles) {
+    for (size_t i = 0; i < cage.vertices.size(); ++i) cage.vertices[i].pos = triple(points, 3*i);
+    for (size_t e = 0; e < cage.segments.size(); ++e) {
+        cage.segments[e].ha = triple(handles, 6*e);
+        cage.segments[e].hb = triple(handles, 6*e+3);
+    }
+}
+} // namespace
+
+bool SplinePhysicsTag::matches(const SplineCageData& cage) const {
+    if (!initialized || particleCount() != cage.vertices.size() || edges.size() != cage.segments.size()) return false;
+    for (size_t i = 0; i < edges.size(); ++i) {
+        const auto& e = cage.segments[i];
+        if (edges[i][0] != e.a || edges[i][1] != e.b) return false;
+    }
+    return true;
+}
+
+bool SplinePhysicsTag::initialize(std::span<const Vec3d> vertices, std::vector<std::array<u32, 2>> endpoints,
+                                  std::vector<f64> handles) {
+    if (handles.size() != 6 * u64(endpoints.size())) return false;
+    for (const auto x : handles) if (!std::isfinite(x)) return false;
+    editor::physics_edit::PhysicsTopology result;
+    if (!editor::physics_edit::buildPhysicsTopology(vertices, endpoints, result)) return false;
+    const auto coords = 3 * u64(vertices.size());
+    auto budget = ExpansionBudget::forRequest(2 * coords * sizeof(f64));
+    if (!budget.reserve(restPos, coords) || !budget.reserve(vel, coords)) return false;
+    topology = std::move(result);
+    edges = std::move(endpoints);
+    restHandles = std::move(handles);
+    restPos.resize(vertices.size() * 3);
+    for (size_t i = 0; i < vertices.size(); ++i) setTriple(restPos, 3*i, vertices[i]);
+    resetMotion();
     initialized = true;
+    return true;
+}
+
+void SplinePhysicsTag::resetMotion() {
+    vel.assign(restPos.size(), 0.);
+    simStep = 0;
+    lastKinetic = lastMaxDisp = 0.;
+    lastDynamicVerts = lastPinnedVerts = 0;
+}
+
+bool SplinePhysicsTag::resetFromCage(const SplineCageData& cage) {
+    std::vector<Vec3d> vertices;
+    std::vector<std::array<u32, 2>> endpoints;
+    std::vector<f64> handles;
+    const auto n = cage.vertices.size(), count = cage.segments.size();
+    auto budget = ExpansionBudget::forRequest(u64(n)*sizeof(Vec3d) + count*(6*sizeof(f64) + sizeof(endpoints.front())));
+    if (!budget.reserve(vertices, n) || !budget.reserve(endpoints, count) || !budget.reserve(handles, u64(count)*6)) return false;
+    for (const auto& v : cage.vertices) vertices.push_back(v.pos);
+    for (const auto& e : cage.segments) {
+        endpoints.push_back({e.a, e.b});
+        handles.insert(handles.end(), {e.ha.x, e.ha.y, e.ha.z, e.hb.x, e.hb.y, e.hb.z});
+    }
+    if (!initialize(vertices, std::move(endpoints), std::move(handles))) return false;
+    if (!namedMasses.empty()) syncNamedMasses(cage);
+    else if (!vertexMasses.empty()) vertexMasses.resize(n, vertexMass);
+    return true;
 }
 
 bool SplinePhysicsTag::restoreToRest(SplineCageData& cage) {
-    if (!initialized || restPos.size() != cage.vertices.size()) {
-        resetFromCage(cage);
-        return true;
-    }
-    const size_t nv = cage.vertices.size();
-    prevPos.resize(nv);
-    vel.assign(nv, {0.0, 0.0, 0.0});
-    for (size_t i = 0; i < nv; ++i) {
-        cage.vertices[i].pos = restPos[i];
-        prevPos[i] = restPos[i];
-    }
-    const size_t ns = std::min(cage.segments.size(), restHandles.size());
-    for (size_t s = 0; s < ns; ++s) {
-        cage.segments[s].ha = restHandles[s].first;
-        cage.segments[s].hb = restHandles[s].second;
-    }
-    simStep = 0;
-    lastKinetic = 0.0;
-    lastMaxDisp = 0.0;
+    if (!matches(cage)) return resetFromCage(cage);
+    resetMotion();
+    publishCage(cage, restPos, restHandles);
     return true;
 }
 
@@ -1516,138 +1591,26 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<V
         if (!std::isfinite(s.ha.x) || !std::isfinite(s.ha.y) || !std::isfinite(s.ha.z) ||
             !std::isfinite(s.hb.x) || !std::isfinite(s.hb.y) || !std::isfinite(s.hb.z)) return false;
     }
-    const f64 dt = dtSec;
-    if (!initialized || restPos.size() != cage.vertices.size() ||
-        vel.size() != cage.vertices.size() || adjOffsets.size() != cage.vertices.size() + 1u ||
-        starPairs.size() != cage.vertices.size() || restHandles.size() != cage.segments.size()) {
-        resetFromCage(cage);
+    if (!matches(cage) && !resetFromCage(cage)) return false;
+    if (kinematicTargets && kinematicTargets->size() != particleCount()) return false;
+    PhysicsSolve scratch;
+    auto& solve = progress ? progress->solve : scratch;
+    if (!solve.begin(*this, dtSec, 1, false, spheres)) return false;
+    solve.targets.resize(restPos.size());
+    for (size_t i = 0; i < particleCount(); ++i) {
+        const auto p = cage.vertices[i].pos;
+        const auto target = kinematicTargets ? (*kinematicTargets)[i] :
+            solve.inverse[i] == 0. ? p : triple(restPos, 3*i);
+        if (!std::isfinite(target.x) || !std::isfinite(target.y) || !std::isfinite(target.z)) return false;
+        setTriple(solve.position, 3*i, p);
+        setTriple(solve.targets, 3*i, target);
     }
-
-    const size_t nv = cage.vertices.size();
-    const size_t ns = cage.segments.size();
-    std::vector<f64> posFlat(nv * 3u), prevFlat(nv * 3u), velFlat(nv * 3u), restFlat(nv * 3u), targFlat(nv * 3u);
-    std::vector<f64> invM(nv, 0.0);
-    editor::physics_edit::PhysicsMassSummary counts;
-    for (size_t i = 0; i < nv; ++i) {
-        const f64 m = i < vertexMasses.size() ? vertexMasses[i] : vertexMass;
-        if (!validMass(m)) return false;
-        const bool hasKin = (kinematicTargets && i < kinematicTargets->size());
-        const Vec3d tgt = hasKin
-                              ? (*kinematicTargets)[i]
-                              : ((m == 0.0) ? cage.vertices[i].pos : restPos[i]);
-        if (hasKin && (!std::isfinite(tgt.x) || !std::isfinite(tgt.y) || !std::isfinite(tgt.z))) return false;
-        invM[i] = counts.addMass(m);
-        const size_t o = i * 3u;
-        posFlat[o]  = cage.vertices[i].pos.x; posFlat[o + 1]  = cage.vertices[i].pos.y; posFlat[o + 2]  = cage.vertices[i].pos.z;
-        prevFlat[o] = prevPos[i].x;           prevFlat[o + 1] = prevPos[i].y;           prevFlat[o + 2] = prevPos[i].z;
-        velFlat[o]  = vel[i].x;               velFlat[o + 1]  = vel[i].y;               velFlat[o + 2]  = vel[i].z;
-        restFlat[o] = restPos[i].x;           restFlat[o + 1] = restPos[i].y;           restFlat[o + 2] = restPos[i].z;
-        targFlat[o] = tgt.x;                  targFlat[o + 1] = tgt.y;                  targFlat[o + 2] = tgt.z;
-    }
-
-    std::vector<i32> segEdges(ns * 2u, 0);
-    std::vector<f64> segRestLen(ns, 0.0);
-    std::vector<f64> segRestHandles(ns * 6u, 0.0);
-    std::vector<f64> outHandles(ns * 6u, 0.0);
-    for (size_t s = 0; s < ns; ++s) {
-        const u32 a = (cage.segments[s].a < nv) ? cage.segments[s].a : 0u;
-        const u32 b = (cage.segments[s].b < nv) ? cage.segments[s].b : 0u;
-        segEdges[s * 2u]      = static_cast<i32>(a);
-        segEdges[s * 2u + 1u] = static_cast<i32>(b);
-        segRestLen[s]         = length(restPos[b] - restPos[a]);
-        const size_t ho = s * 6u;
-        segRestHandles[ho]     = restHandles[s].first.x;
-        segRestHandles[ho + 1] = restHandles[s].first.y;
-        segRestHandles[ho + 2] = restHandles[s].first.z;
-        segRestHandles[ho + 3] = restHandles[s].second.x;
-        segRestHandles[ho + 4] = restHandles[s].second.y;
-        segRestHandles[ho + 5] = restHandles[s].second.z;
-    }
-
-    const size_t bc = bendConstraints.size();
-    std::vector<i32> bendPairs(bc * 2u);
-    std::vector<f64> bendRestLen(bc);
-    for (size_t b = 0; b < bc; ++b) {
-        bendPairs[b * 2u]      = static_cast<i32>(bendConstraints[b].a);
-        bendPairs[b * 2u + 1u] = static_cast<i32>(bendConstraints[b].b);
-        bendRestLen[b]         = bendConstraints[b].restLen;
-    }
-
-    std::vector<i32> starFlat(nv * 2u);
-    for (size_t i = 0; i < nv; ++i) {
-        starFlat[i * 2u]      = starPairs[i][0];
-        starFlat[i * 2u + 1u] = starPairs[i][1];
-    }
-
-    std::vector<f64> packedCols;
-    packedCols.reserve((colliders.size() + spheres.size()) * 8u);
-    for (const auto& c : colliders) {
-        const Vec3d a = c.aMm * .001, b = c.bMm * .001;
-        packedCols.insert(packedCols.end(), {c.kind == PhysicsCollider::Kind::Capsule ? 1. : 0.,
-                          a.x, a.y, a.z, b.x, b.y, b.z, c.radiusMm * .001});
-    }
-    for (const auto& [p, r] : spheres) {
-        packedCols.insert(packedCols.end(), {0., p.x, p.y, p.z, 0., 0., 0., r});
-    }
-
-    f64 ke = 0.0, maxDisp = 0.0;
-    XpbdStepInputs xpbd{};
-    xpbd.vCount             = static_cast<u32>(nv);
-    xpbd.eCount             = static_cast<u32>(ns);
-    xpbd.bendCount          = static_cast<u32>(bc);
-    xpbd.substeps           = iterations;
-    xpbd.dt                 = dt;
-    xpbd.gravity[0]         = gravity.x;
-    xpbd.gravity[1]         = gravity.y;
-    xpbd.gravity[2]         = gravity.z;
-    xpbd.damping            = damping;
-    xpbd.stiffness          = stretchStiff;
-    xpbd.bendStiffness      = bendStiff;
-    xpbd.followStiffness    = followStiff;
-    xpbd.hasGroundY         = hasGroundY;
-    xpbd.groundY            = groundY;
-    xpbd.pos                = posFlat.data();
-    xpbd.prevPos            = prevFlat.data();
-    xpbd.vel                = velFlat.data();
-    xpbd.restPos            = restFlat.data();
-    xpbd.targetPos          = targFlat.data();
-    xpbd.invMass            = invM.data();
-    xpbd.edges              = segEdges.data();
-    xpbd.restEdgeLen        = segRestLen.data();
-    xpbd.restHandles        = segRestHandles.data();
-    xpbd.bendPairs          = bendPairs.data();
-    xpbd.bendRestLen        = bendRestLen.data();
-    xpbd.adjOffsets         = adjOffsets.data();
-    xpbd.adjData            = adjData.data();
-    xpbd.starPairs          = starFlat.data();
-    xpbd.packedColliders    = packedCols.empty() ? nullptr : packedCols.data();
-    xpbd.colliderCount      = static_cast<u32>(packedCols.size() / 8u);
-    xpbd.surfaces           = surfaces;
-    xpbd.outHandlesF64      = outHandles.data();
-    xpbd.outKineticEnergy   = &ke;
-    xpbd.outMaxDisplacement = &maxDisp;
-    xpbd.progress = progress;
-    const auto result = stepSplineXpbdAndHandles(xpbd);
-    if (result == XpbdStatus::Invalid || !std::isfinite(ke * 1e6)) return false;
+    const auto result = solve.advance(*this, false, progress, surfaces);
+    if (result == XpbdStatus::Invalid || result == XpbdStatus::Pending) return false;
     if (progress && (result != XpbdStatus::Stationary || kinematicTargets || !colliderEntityGuids.empty()))
         progress->stationary = false;
-
-    for (size_t i = 0; i < nv; ++i) {
-        const size_t o = i * 3u;
-        cage.vertices[i].pos = {posFlat[o], posFlat[o + 1], posFlat[o + 2]};
-        prevPos[i]           = {prevFlat[o], prevFlat[o + 1], prevFlat[o + 2]};
-        vel[i]               = {velFlat[o], velFlat[o + 1], velFlat[o + 2]};
-    }
-    for (size_t s = 0; s < ns; ++s) {
-        const size_t ho = s * 6u;
-        cage.segments[s].ha = {outHandles[ho], outHandles[ho + 1], outHandles[ho + 2]};
-        cage.segments[s].hb = {outHandles[ho + 3], outHandles[ho + 4], outHandles[ho + 5]};
-    }
-    ++simStep;
-    lastKinetic      = ke;
-    lastMaxDisp      = maxDisp;
-    lastDynamicVerts = counts.dynamicVertices;
-    lastPinnedVerts  = counts.pinnedVertices;
+    publishCage(cage, solve.position, solve.handles);
+    solve.commit(*this);
     return true;
 }
 

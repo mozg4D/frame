@@ -270,7 +270,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_decode_rgbe
     _frame_wasm_env_pack_f16_cdf
     _frame_wasm_pt_panels
-    _frame_wasm_spline_physics_step
     _frame_wasm_soft_selection_weights
     _frame_wasm_mesh_delete
     _frame_wasm_mesh_delete_header
@@ -431,7 +430,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_curves_value_bounds
     _frame_wasm_curves_view_v1
     _frame_wasm_physics_plan_v1
-    _frame_wasm_physics_topology_v1
+    _frame_wasm_physics_create
+    _frame_wasm_physics_run
+    _frame_wasm_physics_end
     _frame_wasm_author_ledger
     _frame_wasm_author_validate_text
     _frame_wasm_clearance_parts_v1

@@ -2064,7 +2064,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
     auto buildPhysicsInspectResult = [&scene](EntityId id, const SplinePhysicsTag& pt) -> CommandResult {
         const EntityId splineSrc = scene.resolveSplineSource(id);
         const auto* sd = splineSrc.isValid() ? scene.splineData(splineSrc) : nullptr;
-        const u32 vCount = sd ? static_cast<u32>(sd->cage.vertices.size()) : static_cast<u32>(pt.restPos.size());
+        const u32 vCount = sd ? static_cast<u32>(sd->cage.vertices.size()) : static_cast<u32>(pt.particleCount());
         std::vector<std::string> vertIdStrings;
         std::vector<std::string_view> vertIds;
         vertIdStrings.reserve(vCount);
@@ -2074,24 +2074,14 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             else vertIdStrings.push_back("v" + std::to_string(i));
         }
         for (const auto& s : vertIdStrings) vertIds.push_back(s);
-        physics_edit::PhysicsConfigMm cfg{};
-        cfg.version     = pt.version;
-        cfg.enabled     = pt.enabled;
-        cfg.defaultMass = pt.vertexMass;
-        if (!pt.namedMasses.empty()) {
-            cfg.masses = pt.namedMasses;
-        } else if (!pt.vertexMasses.empty()) {
-            for (u32 i = 0u; i < std::min<u32>(static_cast<u32>(pt.vertexMasses.size()), vCount); ++i) {
-                cfg.masses.emplace_back(vertIdStrings[i], pt.vertexMasses[i]);
-            }
-        }
+        const auto cfg = physics_edit::configuration(pt, vertIds);
         const auto counts = physics_edit::summarizePhysicsCounts(cfg, vertIds);
         reply::Value ground;
         if (pt.hasGroundY) reply::assign(ground, pt.groundY * 1000.0);
         return CommandResult::fields({{"id", scene.guids()[scene.toDense(id)].toHex()},
             {"config", hash::physicsConfig(scene, id, pt, 1000.0)},
             {"version", pt.version}, {"enabled", pt.enabled}, {"initialized", pt.initialized},
-            {"particles", pt.restPos.size()}, {"vertexCount", counts.vertexCount}, {"dynamicVertices", counts.dynamicVertices},
+            {"particles", pt.particleCount()}, {"vertexCount", counts.vertexCount}, {"dynamicVertices", counts.dynamicVertices},
             {"pinnedVertices", counts.pinnedVertices}, {"step", pt.simStep}, {"kineticEnergy", pt.lastKinetic * 1e6},
             {"maxDisplacement", pt.lastMaxDisp * 1000.0}, {"substeps", pt.iterations},
             {"defaultMass", pt.vertexMass}, {"damping", pt.damping}, {"stiffness", pt.stretchStiff},
@@ -2190,29 +2180,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
 
             const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(id) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(id)) : std::nullopt;
             std::optional<physics_edit::PhysicsConfigMm> beforeCfg;
-            if (beforeTag.has_value()) {
-                physics_edit::PhysicsConfigMm cfg{};
-                cfg.version = beforeTag->version;
-                cfg.enabled = beforeTag->enabled;
-                cfg.defaultMass = beforeTag->vertexMass;
-                cfg.gravityMm = beforeTag->gravity * 1000.0;
-                cfg.damping = beforeTag->damping;
-                cfg.stiffness = beforeTag->stretchStiff;
-                cfg.bendStiffness = beforeTag->bendStiff;
-                cfg.followStiffness = beforeTag->followStiff;
-                cfg.substeps = beforeTag->iterations;
-                cfg.hasGroundY = beforeTag->hasGroundY;
-                cfg.groundYMm = beforeTag->groundY * 1000.0;
-                cfg.colliders = beforeTag->colliders;
-                if (!beforeTag->namedMasses.empty()) {
-                    cfg.masses = beforeTag->namedMasses;
-                } else if (!beforeTag->vertexMasses.empty()) {
-                    for (size_t vi = 0; vi < std::min(beforeTag->vertexMasses.size(), vertIds.size()); ++vi) {
-                        cfg.masses.emplace_back(std::string(vertIds[vi]), beforeTag->vertexMasses[vi]);
-                    }
-                }
-                beforeCfg = std::move(cfg);
-            }
+            if (beforeTag) beforeCfg = physics_edit::configuration(*beforeTag, vertIds);
+
 
             physics_edit::PhysicsConfigPlan plan{};
             std::string err;

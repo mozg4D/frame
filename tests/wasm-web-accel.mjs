@@ -508,7 +508,7 @@ async function main() {
                 splineData: { vertices, segments },
                 tags: [],
                 physics: {
-                    enabled: true, masses, defaultMass: 1, gravity: [500, -9810, -200],
+                    version: 1, enabled: true, masses, defaultMass: 1, gravity: [500, -9810, -200],
                     damping: 0.04, stiffness: 0.88, bendStiffness: 0.3, followStiffness: 0.05, substeps: 6,
                     groundY: 20,
                     colliders: [
@@ -526,62 +526,16 @@ async function main() {
         const eIds = Object.keys(nodeWasm.splineData.segments);
         const vCount = vIds.length, eCount = eIds.length;
         const vMap = new Map(vIds.map((id, i) => [id, i]));
-        const restPos = new Float64Array(vCount * 3), pos = new Float64Array(vCount * 3), prevPos = new Float64Array(vCount * 3), vel = new Float64Array(vCount * 3), targetPos = new Float64Array(vCount * 3), invMass = new Float64Array(vCount);
-        for (let i = 0; i < vCount; i++) {
-            const p = nodeWasm.splineData.vertices[vIds[i]];
-            restPos[i * 3] = pos[i * 3] = prevPos[i * 3] = targetPos[i * 3] = p[0];
-            restPos[i * 3 + 1] = pos[i * 3 + 1] = prevPos[i * 3 + 1] = targetPos[i * 3 + 1] = p[1];
-            restPos[i * 3 + 2] = pos[i * 3 + 2] = prevPos[i * 3 + 2] = targetPos[i * 3 + 2] = p[2];
-            const m = nodeWasm.physics.masses[vIds[i]];
-            invMass[i] = m > 1e-9 ? 1 / m : 0;
+        const restPos = new Float64Array(vCount*3), edges = new Uint32Array(eCount*2), handles = new Float64Array(eCount*6);
+        for(let i=0;i<vCount;i++)restPos.set(nodeWasm.splineData.vertices[vIds[i]],3*i);
+        for(let i=0;i<eCount;i++) {
+            const e=nodeWasm.splineData.segments[eIds[i]];
+            edges.set([vMap.get(e.a),vMap.get(e.b)],2*i);
+            handles.set(e.ha,6*i);handles.set(e.hb,6*i+3);
         }
-        const edges = new Int32Array(eCount * 2), restEdgeLen = new Float64Array(eCount), restHandles = new Float64Array(eCount * 6);
-        const adj = Array.from({ length: vCount }, () => []);
-        for (let i = 0; i < eCount; i++) {
-            const e = nodeWasm.splineData.segments[eIds[i]], ai = vMap.get(e.a), bi = vMap.get(e.b);
-            edges[i * 2] = ai; edges[i * 2 + 1] = bi;
-            restEdgeLen[i] = Math.hypot(restPos[bi * 3] - restPos[ai * 3], restPos[bi * 3 + 1] - restPos[ai * 3 + 1], restPos[bi * 3 + 2] - restPos[ai * 3 + 2]);
-            restHandles.set([...e.ha, ...e.hb], i * 6);
-            adj[ai].push(bi); adj[bi].push(ai);
-        }
-        const bendList = [], bendSeen = new Set();
-        for (let i = 0; i < vCount; i++) {
-            const nb = adj[i]; if (nb.length < 2) continue;
-            for (let a = 0; a < nb.length; a++) for (let b = a + 1; b < nb.length; b++) {
-                const u = nb[a], v = nb[b], lo = Math.min(u, v), hi = Math.max(u, v), key = lo * vCount + hi;
-                if (bendSeen.has(key)) continue; bendSeen.add(key);
-                const ax = restPos[u * 3] - restPos[i * 3], ay = restPos[u * 3 + 1] - restPos[i * 3 + 1], az = restPos[u * 3 + 2] - restPos[i * 3 + 2];
-                const bx = restPos[v * 3] - restPos[i * 3], by = restPos[v * 3 + 1] - restPos[i * 3 + 1], bz = restPos[v * 3 + 2] - restPos[i * 3 + 2];
-                const al = Math.hypot(ax, ay, az), bl = Math.hypot(bx, by, bz);
-                if (al > 1e-8 && bl > 1e-8 && (ax * bx + ay * by + az * bz) / (al * bl) < -0.25) {
-                    bendList.push(lo, hi, Math.hypot(restPos[hi * 3] - restPos[lo * 3], restPos[hi * 3 + 1] - restPos[lo * 3 + 1], restPos[hi * 3 + 2] - restPos[lo * 3 + 2]));
-                }
-            }
-        }
-        const bendCount = bendList.length / 3, bendPairs = new Int32Array(bendCount * 2), bendRestLen = new Float64Array(bendCount);
-        for (let i = 0; i < bendCount; i++) { bendPairs[i * 2] = bendList[i * 3]; bendPairs[i * 2 + 1] = bendList[i * 3 + 1]; bendRestLen[i] = bendList[i * 3 + 2]; }
-        const adjOffsets = new Uint32Array(vCount + 1);
-        let totA = 0; for (let i = 0; i < vCount; i++) { adjOffsets[i] = totA; totA += adj[i].length; } adjOffsets[vCount] = totA;
-        const adjData = new Uint32Array(totA);
-        for (let i = 0, at = 0; i < vCount; i++) for (const nb of adj[i]) adjData[at++] = nb;
-        const starPairsFlat = new Int32Array(vCount * 2).fill(-1);
-        for (let i = 0; i < vCount; i++) {
-            const nb = adj[i]; if (nb.length < 2) continue;
-            let bestA = 0, bestB = 1, bestArea = 0;
-            for (let a = 0; a < nb.length; a++) for (let b = a + 1; b < nb.length; b++) {
-                const u = nb[a], v = nb[b];
-                const ax = restPos[u * 3] - restPos[i * 3], ay = restPos[u * 3 + 1] - restPos[i * 3 + 1], az = restPos[u * 3 + 2] - restPos[i * 3 + 2];
-                const bx = restPos[v * 3] - restPos[i * 3], by = restPos[v * 3 + 1] - restPos[i * 3 + 1], bz = restPos[v * 3 + 2] - restPos[i * 3 + 2];
-                const cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx, area = cx * cx + cy * cy + cz * cz;
-                if (area > bestArea) { bestArea = area; bestA = u; bestB = v; }
-            }
-            if (bestArea > 1e-12) { starPairsFlat[i * 2] = bestA; starPairsFlat[i * 2 + 1] = bestB; }
-        }
-        const st = {
-            vCount, eCount, restPos, restHandles, restEdgeLen, pos, prevPos, vel, targetPos, invMass,
-            edges, bendPairs, bendRestLen, adjOffsets, adjData, starPairsFlat,
-            outPos: new Float32Array(vCount * 3), outHandles: new Float32Array(eCount * 6),
-        };
+        const st=core.createPhysicsCage(restPos,edges,handles);
+        const masses=core.physicsPlan('counts',{handle:st.handle,cageVertIds:vIds,config:nodeWasm.physics});
+        assert.equal(masses.vertexCount, vCount);
 
         let lastJs, lastWasm;
         const tJs0 = performance.now();
@@ -589,7 +543,7 @@ async function main() {
         const jsMs = performance.now() - tJs0;
 
         const tWasm0 = performance.now();
-        for (let s = 0; s < 30; s++) lastWasm = core.splinePhysicsStep(st, nodeWasm.physics, 1 / 60);
+        for (let s = 0; s < 30; s++) lastWasm = core.splinePhysicsStep(st, 1 / 60);
         const wasmMs = performance.now() - tWasm0;
 
         assert(Math.abs(lastWasm.kineticEnergy - lastJs.kineticEnergy) / Math.max(1, lastJs.kineticEnergy) < 1e-9,
@@ -601,6 +555,7 @@ async function main() {
         for (let i = 0; i < eCount; i++) { const e = nodeJs.splineData.segments[eIds[i]]; jsOutH.set([...e.ha, ...e.hb], i * 6); }
         assertCloseArray(st.outPos, jsOutPos, 1e-4, 'Physics outPos (30 steps)');
         assertCloseArray(st.outHandles, jsOutH, 1e-4, 'Physics outHandles (30 steps)');
+        core.releasePhysicsCage(st);
         results.push({ name: 'XPBD Physics (289v x 30 steps)', jsMs, wasmMs });
     }
 

@@ -21,7 +21,8 @@ inline bool colliderEqual(const PhysicsCollider& a, const PhysicsCollider& b) no
     return a.kind == b.kind &&
            a.radiusMm == b.radiusMm &&
            a.aMm.x == b.aMm.x && a.aMm.y == b.aMm.y && a.aMm.z == b.aMm.z &&
-           a.bMm.x == b.bMm.x && a.bMm.y == b.bMm.y && a.bMm.z == b.bMm.z;
+           (a.kind != PhysicsCollider::Kind::Capsule ||
+            (a.bMm.x == b.bMm.x && a.bMm.y == b.bMm.y && a.bMm.z == b.bMm.z));
 }
 
 inline bool validCollider(const PhysicsCollider& c) noexcept {
@@ -48,14 +49,44 @@ inline bool massesEqual(const std::vector<std::pair<std::string, f64>>& a,
 
 } // namespace
 
-bool validMass(f64 mass) noexcept {
-    return mass == 0.0 || (mass > 0.0 && std::isfinite(mass) && std::isfinite(1.0 / mass));
+PhysicsConfigMm configuration(const SplinePhysicsTag& tag, std::span<const std::string_view> ids) {
+    PhysicsConfigMm cfg{tag.version, tag.enabled, tag.vertexMass, tag.gravity * 1000.,
+                        tag.damping, tag.stretchStiff, tag.bendStiff, tag.followStiff, tag.iterations,
+                        tag.hasGroundY, tag.groundY * 1000., tag.colliders, tag.namedMasses};
+    if (cfg.masses.empty()) {
+        const auto n = std::min(tag.vertexMasses.size(), ids.size());
+        cfg.masses.reserve(n);
+        for (size_t i = 0; i < n; ++i) cfg.masses.emplace_back(ids[i], tag.vertexMasses[i]);
+    }
+    return cfg;
 }
 
-bool validSubsteps(f64 steps) noexcept {
-    return std::isfinite(steps) && steps >= 1.0 &&
-           steps <= static_cast<f64>(std::numeric_limits<u32>::max()) &&
-           std::floor(steps) == steps;
+// Check for a no-op in the tag's own units. A round trip through millimetres
+// can change the last bit of a metre value even on an unedited field.
+bool applyConfiguration(SplinePhysicsTag& tag, PhysicsConfigMm&& cfg, f64 unitsPerMm) {
+    bool changed = false;
+    const auto set = [&changed](auto& slot, auto value) {
+        if (slot != value) { slot = value; changed = true; }
+    };
+    set(tag.version, cfg.version);
+    set(tag.enabled, cfg.enabled);
+    set(tag.vertexMass, cfg.defaultMass);
+    const auto gravity = cfg.gravityMm * unitsPerMm;
+    set(tag.gravity.x, gravity.x);
+    set(tag.gravity.y, gravity.y);
+    set(tag.gravity.z, gravity.z);
+    set(tag.damping, cfg.damping);
+    set(tag.stretchStiff, cfg.stiffness);
+    set(tag.bendStiff, cfg.bendStiffness);
+    set(tag.followStiff, cfg.followStiffness);
+    set(tag.iterations, cfg.substeps);
+    set(tag.hasGroundY, cfg.hasGroundY);
+    if (cfg.hasGroundY) set(tag.groundY, cfg.groundYMm * unitsPerMm);
+    if (!std::equal(tag.colliders.begin(), tag.colliders.end(), cfg.colliders.begin(), cfg.colliders.end(), colliderEqual)) {
+        tag.colliders = std::move(cfg.colliders);
+        changed = true;
+    }
+    return changed;
 }
 
 bool configsEqual(const PhysicsConfigMm& a, const PhysicsConfigMm& b) noexcept {
@@ -81,7 +112,7 @@ Status validatePhysicsConfig(const PhysicsConfigMm& cfg, std::string* outError) 
         if (outError) *outError = "Invalid physics metadata";
         return Status::InvalidArgument;
     }
-    if (!validMass(cfg.defaultMass)) {
+    if (!SplinePhysicsTag::validMass(cfg.defaultMass)) {
         if (outError) *outError = "Expected zero or a positive mass with finite reciprocal";
         return Status::InvalidArgument;
     }
@@ -114,7 +145,7 @@ Status validatePhysicsConfig(const PhysicsConfigMm& cfg, std::string* outError) 
         return Status::InvalidArgument;
     }
     for (const auto& [k, m] : cfg.masses) {
-        if (k.empty() || !validMass(m)) {
+        if (k.empty() || !SplinePhysicsTag::validMass(m)) {
             if (outError) *outError = "Invalid vertex mass";
             return Status::InvalidArgument;
         }
@@ -153,7 +184,7 @@ Status planPhysicsConfigure(const std::optional<PhysicsConfigMm>& before,
     if (patch.hasBendStiff)    next.bendStiffness = patch.bendStiffness;
     if (patch.hasFollowStiff)  next.followStiffness = patch.followStiffness;
     if (patch.hasSubsteps) {
-        if (!validSubsteps(patch.substepsRaw)) {
+        if (!SplinePhysicsTag::validSubsteps(patch.substepsRaw)) {
             if (outError) *outError = "substeps must be a positive uint32";
             return Status::InvalidArgument;
         }
@@ -191,7 +222,7 @@ Status planPhysicsSetMasses(const std::optional<PhysicsConfigMm>& before,
         if (outError) *outError = "Physics requires a spline cage";
         return Status::Unsupported;
     }
-    if (patch.hasDefaultMass && !validMass(patch.defaultMass)) {
+    if (patch.hasDefaultMass && !SplinePhysicsTag::validMass(patch.defaultMass)) {
         if (outError) *outError = "Expected zero or a positive mass with finite reciprocal";
         return Status::InvalidArgument;
     }
@@ -204,7 +235,7 @@ Status planPhysicsSetMasses(const std::optional<PhysicsConfigMm>& before,
             if (outError) *outError = "Unknown spline vertex: " + k;
             return Status::InvalidArgument;
         }
-        if (!validMass(m)) {
+        if (!SplinePhysicsTag::validMass(m)) {
             if (outError) *outError = "Invalid mass for vertex " + k;
             return Status::InvalidArgument;
         }
@@ -246,9 +277,8 @@ bool buildPhysicsTopology(std::span<const Vec3d> restPos,
     for (const auto& p : restPos) {
         if (!finiteVec3(p)) return false;
     }
-    // Signed endpoint IDs share the -1 sentinel with the solver's star pairs.
     ExpansionBudget budget{ExpansionBudget::remainingBytes()};
-    if (nv > u64(INT32_MAX) + 1 || ne > UINT32_MAX / 2 ||
+    if (nv > UINT32_MAX || ne > UINT32_MAX / 2 ||
         !budget.reserve(out.restEdgeLen, ne) || !budget.reserve(out.starPairs, nv)) return false;
     for (const auto& edge : edges) {
         const auto [a, b] = edge;
@@ -261,7 +291,7 @@ bool buildPhysicsTopology(std::span<const Vec3d> restPos,
                               endpoint, neighbor, budget)) return false;
 
     // Visit each pair once for bend lengths and planar polar completion.
-    out.starPairs.assign(nv, {-1, -1});
+    out.starPairs.assign(nv, {kInvalidU32, kInvalidU32});
     std::unordered_set<u64> seenBend;
     for (size_t v = 0; v < nv; ++v) {
         const u32 start = out.adjOffsets[v], end = out.adjOffsets[v + 1];
@@ -278,7 +308,7 @@ bool buildPhysicsTopology(std::span<const Vec3d> restPos,
                 const f64 area = dot(cr, cr);
                 if (area > bestArea) {
                     bestArea = area;
-                    out.starPairs[v] = {static_cast<i32>(a), static_cast<i32>(b)};
+                    out.starPairs[v] = {a, b};
                 }
                 const f64 lb = length(db);
                 if (!(la > 1e-8 && lb > 1e-8 && dot(da, db) / (la * lb) < -0.25)) continue;
@@ -301,7 +331,7 @@ bool buildPhysicsTopology(std::span<const Vec3d> restPos,
                     seenBend.reserve(static_cast<size_t>(target));
                 }
                 if (!seenBend.insert(key).second) continue;
-                out.bendPairs.push_back({static_cast<i32>(lo), static_cast<i32>(hi)});
+                out.bendPairs.push_back({lo, hi});
                 out.bendRestLen.push_back(length(restPos[hi] - restPos[lo]));
             }
         }
@@ -337,16 +367,17 @@ Status planPhysicsStep(u64 currentSimStep,
 
 PhysicsMassSummary summarizePhysicsCounts(const PhysicsConfigMm& cfg,
                                           std::span<const std::string_view> cageVertIds,
-                                          std::vector<f64>* inverse) {
+                                          std::vector<f64>* ordered) {
     PhysicsMassSummary out{};
     std::unordered_map<std::string_view, f64> overrides;
     overrides.reserve(cfg.masses.size());
     for (const auto& [k, v] : cfg.masses) overrides[k] = v;
-    if (inverse) inverse->resize(cageVertIds.size());
+    if (ordered) ordered->resize(cageVertIds.size());
     for (std::string_view vid : cageVertIds) {
         const auto it = overrides.find(vid);
-        const f64 inv = out.addMass(it != overrides.end() ? it->second : cfg.defaultMass);
-        if (inverse) (*inverse)[out.vertexCount - 1] = inv;
+        const f64 mass = it != overrides.end() ? it->second : cfg.defaultMass;
+        out.addMass(mass);
+        if (ordered) (*ordered)[out.vertexCount - 1] = mass;
     }
     return out;
 }

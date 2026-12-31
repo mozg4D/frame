@@ -144,10 +144,47 @@ struct BoundPhysicsSphere {
 
 namespace clearance { class SurfaceProjector; }
 
+namespace editor::physics_edit {
+struct PhysicsTopology {
+    std::vector<f64>                restEdgeLen;
+    std::vector<std::array<u32, 2>> bendPairs;
+    std::vector<f64>                bendRestLen;
+    std::vector<u32>                adjOffsets;
+    std::vector<u32>                adjData;
+    std::vector<std::array<u32, 2>> starPairs;
+};
+}
+
+struct SplinePhysicsTag;
+struct PhysicsProgress;
+enum class XpbdStatus : u32 { Invalid, Done, Stationary, Pending };
+
+// One speculative solve. Positions and velocities become visible only on commit.
+// Reuse its capacity for subsequent frames, including after a cancelled request.
+struct PhysicsSolve {
+    std::vector<f64> position, velocity, previous, targets, inverse, contacts, rotations;
+    std::vector<f64> handles;
+    std::vector<f32> display;
+    f64 kinetic = 0, displacement = 0, dt = 0;
+    u32 dynamic = 0;
+    u64 next = 0, remaining = 0;
+    u32 substepsLeft = 0;
+    bool millimetres = false;
+    bool followDisplay = false;
+
+    bool begin(const SplinePhysicsTag& tag, f64 dtSec, f64 steps, bool inMm,
+               std::span<const BoundPhysicsSphere> spheres = {});
+    XpbdStatus advance(const SplinePhysicsTag& tag, bool cooperative,
+                       PhysicsProgress* progress = nullptr,
+                       std::span<clearance::SurfaceProjector> surfaces = {});
+    void commit(SplinePhysicsTag& tag);
+};
+
 struct PhysicsProgress {
     std::function<bool()> keepGoing;
     bool cancelled = false;
     bool stationary = true;
+    PhysicsSolve solve;
     bool poll() {
         if (!cancelled && keepGoing && !keepGoing()) cancelled = true;
         return !cancelled;
@@ -186,69 +223,24 @@ struct SplinePhysicsTag {
     f64                          lastMaxDisp = 0.0;
     u32                          lastDynamicVerts = 0;
     u32                          lastPinnedVerts = 0;
-    std::vector<Vec3d>           restPos;
-    std::vector<Vec3d>           prevPos;
-    std::vector<Vec3d>           vel;
-    std::vector<std::pair<Vec3d, Vec3d>> restHandles;
-    std::vector<u32>             adjOffsets;
-    std::vector<u32>             adjData;
-    std::vector<std::array<i32, 2>> starPairs;
-    struct DistConstraint { u32 a = 0, b = 0; f64 restLen = 0.0; f64 stiff = 1.0; };
-    std::vector<DistConstraint>  stretchConstraints;
-    std::vector<DistConstraint>  bendConstraints;
+    std::vector<f64>             restPos, restHandles, vel;
+    std::vector<std::array<u32, 2>> edges;
+    editor::physics_edit::PhysicsTopology topology;
+
+    size_t particleCount() const { return restPos.size() / 3; }
+    bool matches(const SplineCageData& cage) const;
+    bool initialize(std::span<const Vec3d> vertices, std::vector<std::array<u32, 2>> endpoints,
+                    std::vector<f64> handles);
+    void resetMotion();
 
     void pinVertices(std::span<const u32> verts, bool pinned, size_t totalVerts, const SplineCageData* cage = nullptr);
     void syncNamedMasses(const SplineCageData& cage);
-    void resetFromCage(const SplineCageData& cage);
+    bool resetFromCage(const SplineCageData& cage);
     bool restoreToRest(SplineCageData& cage);
     bool step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets = nullptr,
               std::span<const BoundPhysicsSphere> spheres = {}, PhysicsProgress* progress = nullptr,
               std::span<clearance::SurfaceProjector> surfaces = {});
 };
-
-// Shared PWA + Native XPBD Substep Integrator & Best-Area Star Polar SO(3) Handle Transport
-struct XpbdStepInputs {
-    u32             vCount = 0;
-    u32             eCount = 0;
-    u32             bendCount = 0;
-    u32             substeps = 4;
-    f64             dt = 1.0 / 60.0;
-    f64             gravity[3]{0.0, -9.81, 0.0};
-    f64             damping = 0.04;
-    f64             stiffness = 0.90;
-    f64             bendStiffness = 0.25;
-    f64             followStiffness = 0.0;
-    bool            hasGroundY = false;
-    f64             groundY = 0.0;
-    f64*            pos = nullptr;            // [vCount * 3] in/out
-    f64*            prevPos = nullptr;        // [vCount * 3] in/out
-    f64*            vel = nullptr;            // [vCount * 3] in/out
-    const f64*      restPos = nullptr;        // [vCount * 3]
-    const f64*      targetPos = nullptr;      // [vCount * 3]
-    const f64*      invMass = nullptr;        // [vCount]
-    const i32*      edges = nullptr;          // [eCount * 2]
-    const f64*      restEdgeLen = nullptr;    // [eCount]
-    const f64*      restHandles = nullptr;    // [eCount * 6]
-    const i32*      bendPairs = nullptr;      // [bendCount * 2]
-    const f64*      bendRestLen = nullptr;    // [bendCount]
-    const u32*      adjOffsets = nullptr;     // [vCount + 1]
-    const u32*      adjData = nullptr;        // [adjOffsets[vCount]]
-    const i32*      starPairs = nullptr;      // [vCount * 2] (-1 if none)
-    const f64*      packedColliders = nullptr;// [colliderCount * 8]: (kind, ax, ay, az, bx, by, bz, radius)
-    u32             colliderCount = 0;
-    std::span<clearance::SurfaceProjector> surfaces;
-    f64*            outHandlesF64 = nullptr;  // optional [eCount * 6] f64 handles
-    f32*            outPosF32 = nullptr;      // optional [vCount * 3] f32 positions
-    f32*            outHandlesF32 = nullptr;  // optional [eCount * 6] f32 handles
-    f64*            outKineticEnergy = nullptr;
-    f64*            outMaxDisplacement = nullptr;
-    PhysicsProgress* progress = nullptr;
-    // Zero solves one entire frame. A negative batch defers handle transport.
-    i32             batch = 0;
-};
-
-enum class XpbdStatus : u32 { Invalid, Done, Stationary, Pending };
-XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in);
 
 // =============================================================================
 // Frame Curvature Tag (Bend / Gaussian + Live Non-Destructive Retopology)

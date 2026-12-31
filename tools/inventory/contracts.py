@@ -1054,11 +1054,11 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/command_bus.cpp', 'physics_edit::planPhysicsConfigure(') +
             locate(sources, 'editor/frame_ai_materials.cpp', 'physics_edit::planPhysicsSetMasses(', 'physics_edit::planPhysicsStep(',
                    'physics_edit::summarizePhysicsCounts(') +
-            locate(sources, 'scene/morph_physics.cpp', 'editor::physics_edit::buildPhysicsTopology(') +
-            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_physics_plan_v1(', 'frame_wasm_physics_topology_v1(') +
-            locate(sources, WEB, 'FrameWasmCore.physicsPlan(', 'globalThis.frameWasm.physicsTopology(',
+            locate(sources, 'scene/morph_physics.cpp', 'editor::physics_edit::buildPhysicsTopology(', 'PhysicsSolve::advance(', 'PhysicsSolve::commit(') +
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_physics_plan_v1(', 'frame_wasm_physics_create(') +
+            locate(sources, WEB, 'FrameWasmCore.physicsPlan(', 'globalThis.frameWasm.createPhysicsCage(',
                    "globalThis.frameWasm.physicsPlan('counts',",
-                   'ex.frame_wasm_physics_plan_v1,', 'ex.frame_wasm_physics_topology_v1('),
+                   'ex.frame_wasm_physics_plan_v1,', 'ex.frame_wasm_physics_create(', 'ex.frame_wasm_physics_run(', 'ex.frame_wasm_physics_end('),
             'Validate physics config/masses/steps with NoOp detection, compute identical dynamic/pinned counts and build identical stretch/2-ring bend/CSR/starPair topology.', 'U6', 'shared')
     add('spline.lineCut', 'portable projected spline cut',
         locate(sources, 'geometry/spline_line_cut.hpp', 'Proj4 projectPoint(') +

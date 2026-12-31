@@ -43,44 +43,6 @@ struct alignas(8) WasmTlasHeader {
 };
 static_assert(sizeof(WasmTlasHeader) == 32);
 
-// XPBD/Verlet Spline Cage Physics step descriptor
-struct alignas(8) WasmPhysicsStepDesc {
-    uint32_t vCount;
-    uint32_t eCount;
-    uint32_t bendCount;
-    uint32_t adjDataCount;
-    uint32_t colliderCount;
-    uint32_t posPtr;          // f64[3 * vCount] (in/out)
-    uint32_t prevPosPtr;      // f64[3 * vCount] (in/out)
-    uint32_t velPtr;          // f64[3 * vCount] (in/out)
-    uint32_t restPosPtr;      // f64[3 * vCount] (in)
-    uint32_t targetPosPtr;    // f64[3 * vCount] (in)
-    uint32_t invMassPtr;      // f64[vCount] (in)
-    uint32_t edgesPtr;        // i32[2 * eCount] (in)
-    uint32_t restEdgeLenPtr;  // f64[eCount] (in)
-    uint32_t restHandlesPtr;  // f64[6 * eCount] (in)
-    uint32_t bendPairsPtr;    // i32[2 * bendCount] (in)
-    uint32_t bendRestLenPtr;  // f64[bendCount] (in)
-    uint32_t adjOffsetsPtr;   // u32[vCount + 1] (in)
-    uint32_t adjDataPtr;      // u32[adjDataCount] (in)
-    uint32_t starPairsPtr;    // i32[2 * vCount] (in, -1 if none)
-    uint32_t collidersPtr;    // f64[8 * colliderCount] (in)
-    uint32_t outPosPtr;       // f32[3 * vCount] (out)
-    uint32_t outHandlesPtr;   // f32[6 * eCount] (out)
-    uint32_t outStatsPtr;     // f64[2] (out: [kineticEnergy, maxDisp])
-    uint32_t substeps;
-    uint32_t hasGroundY;
-    int32_t  batch;            // 0=full frame, <0=partial, >0=final. dt/substeps stays fixed.
-    double   dt;
-    double   gravity[3];
-    double   damping;
-    double   stiffness;
-    double   bendStiffness;
-    double   followStiffness;
-    double   groundY;
-};
-static_assert(sizeof(WasmPhysicsStepDesc) == 176);
-
 // Polygon mesh delete + compaction result
 struct alignas(8) WasmDeleteResultHeader {
     uint32_t vertexCount;

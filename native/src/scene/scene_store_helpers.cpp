@@ -165,13 +165,14 @@ u64 authorEnvelopeHeapBytes(const AuthorEnvelope& env) {
 }
 
 u64 physicsHeapBytes(const SplinePhysicsTag& physics) {
+    const auto& t = physics.topology;
     u64 bytes = vectorHeapBytes(physics.vertexMasses) + vectorHeapBytes(physics.namedMasses) +
                 vectorHeapBytes(physics.colliders) +
                 vectorHeapBytes(physics.colliderEntityGuids) + vectorHeapBytes(physics.restPos) +
-                vectorHeapBytes(physics.prevPos) + vectorHeapBytes(physics.vel) +
-                vectorHeapBytes(physics.adjOffsets) + vectorHeapBytes(physics.adjData) +
-                vectorHeapBytes(physics.starPairs) + vectorHeapBytes(physics.restHandles) +
-                vectorHeapBytes(physics.stretchConstraints) + vectorHeapBytes(physics.bendConstraints);
+                vectorHeapBytes(physics.vel) + vectorHeapBytes(physics.edges) +
+                vectorHeapBytes(t.adjOffsets) + vectorHeapBytes(t.adjData) +
+                vectorHeapBytes(t.starPairs) + vectorHeapBytes(physics.restHandles) +
+                vectorHeapBytes(t.restEdgeLen) + vectorHeapBytes(t.bendPairs) + vectorHeapBytes(t.bendRestLen);
     for (const auto& [name, mass] : physics.namedMasses) bytes += stringHeapBytes(name);
     return bytes;
 }

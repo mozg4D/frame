@@ -3522,7 +3522,9 @@ export async function wasmContractMatrix() {
       'frame_wasm_curves_motion',
       'frame_wasm_curves_view_v1',
       'frame_wasm_physics_plan_v1',
-      'frame_wasm_physics_topology_v1',
+      'frame_wasm_physics_create',
+      'frame_wasm_physics_run',
+      'frame_wasm_physics_end',
       'frame_wasm_morph_plan_v1',
       'frame_wasm_morph_sync_tracks_v1',
       'frame_wasm_morph_skeleton_plan_v1'
@@ -3642,7 +3644,7 @@ export async function wasmContractMatrix() {
     assert.equal(cvOk.status, 0);
     assert.deepEqual([cvOkSt[2], cvOkSt[3]], [0, 2]);
 
-    // 6. physicsPlan + physicsTopology
+    // 6. Physics settings and transactional cage lifetime
     const pCfg = core.physicsPlan('configure', { hasSplineCage: true, patch: { enabled: true, defaultMass: 1.5, substeps: 8 } });
     assert.equal(pCfg.status, 0);
     assert.equal(pCfg.next.substeps, 8);
@@ -3651,11 +3653,37 @@ export async function wasmContractMatrix() {
     const pMass1 = core.physicsPlan('setMasses', { before: pCfg.next, cageVertIds: ['v0', 'v1'], replace: true, masses: { v0: 1, v1: 2 } });
     assert.equal(pMass1.status, 0);
     assert.equal(core.physicsPlan('setMasses', { before: pMass1.next, cageVertIds: ['v0', 'v1'], replace: true, masses: { v1: 2, v0: 1 } }).status, 1); // Order-independent NoOp
-    const pTopo = core.physicsTopology(Float64Array.of(0,0,0, 10,0,0, 20,0,0, 10,10,0), Int32Array.of(0,1, 1,2, 1,3));
-    assert.equal(pTopo.restEdgeLen.length, 3);
-    assert.equal(pTopo.bendPairs.length, 2);
-    assert.deepEqual([...pTopo.bendPairs], [0, 2]);
-    assert.throws(() => core.physicsTopology(Float64Array.of(NaN,0,0, 10,0,0), Int32Array.of(0,1)));
+    const fork=()=>core.createPhysicsCage(Float64Array.of(0,0,0, 10,0,0, 20,0,0, 10,10,0),
+      Uint32Array.of(0,1, 1,2, 1,3),new Float64Array(18));
+    const first=fork(), second=fork();
+    const attach=(st)=>core.physicsPlan('counts',{handle:st.handle,config:pMass1.next,
+      cageVertIds:['v0','v1','v2','v3']});
+    assert.equal(attach(first).vertexCount,4);
+    assert.equal(attach(second).vertexCount,4);
+    const interrupted={steps:24,release:[],resumeAt:0,pause:async()=>{throw Error('cancelled');}};
+    await assert.rejects(core.splinePhysicsStep(first,1/60,interrupted),/cancelled/);
+    for(const drop of interrupted.release)drop();
+    assert.equal(first.step,0);
+    const work={steps:6,release:[],resumeAt:Infinity};
+    const publish=await core.splinePhysicsStep(first,1/60,work);
+    assert.equal(first.step,0);
+    for(let j=0;j<6;j++)core.splinePhysicsStep(second,1/60);
+    publish();
+    for(const drop of work.release)drop();
+    assert.equal(first.step,6);
+    assert.deepEqual(first.outPos,second.outPos);
+    assert.deepEqual(first.outHandles,second.outHandles);
+    assert.equal(first.kineticEnergy,second.kineticEnergy);
+    core.resetPhysicsCage(first);
+    assert.equal(first.step,0);
+    assert.deepEqual([...first.outPos],[0,0,0,10,0,0,20,0,0,10,10,0]);
+    const inactive=first.handle;
+    core.releasePhysicsCage(first);
+    core.releasePhysicsCage(second);
+    assert.throws(()=>core.splinePhysicsStep(first,1/60));
+    assert.throws(()=>core.createPhysicsCage(Float64Array.of(NaN,0,0, 10,0,0), Uint32Array.of(0,1),new Float64Array(6)));
+    assert.throws(()=>core.createPhysicsCage(Float64Array.of(0,0,0),Uint32Array.of(0,1),new Float64Array(6)));
+    assert.throws(()=>core.createPhysicsCage(Float64Array.of(0,0),new Uint32Array(),new Float64Array()));
 
     // 7. morphPlan + morphSyncTracks + morphSkeletonPlan
     const mpBad = core.morphPlan({
@@ -3709,17 +3737,17 @@ export async function wasmContractMatrix() {
     const {checkCurveViewport}=await import('./curves-dependency.mjs');
     checkCurveViewport(core);
     assert.equal(ex.frame_wasm_physics_plan_v1(0, 0), 0);
-    assert.equal(ex.frame_wasm_physics_topology_v1(0, 1, 0, 0), 0);
-    assert.equal(ex.frame_wasm_physics_topology_v1(8, 0x20000000, 0, 0), 0, 'Float64 position layout overflows wasm32');
-    assert.equal(ex.frame_wasm_physics_topology_v1(0, 0, 8, 0x20000000), 0, 'endpoint layout overflows wasm32');
-    const repeated = core.physicsTopology(Float64Array.of(0,0,0, 1,0,0, 2,0,0), Int32Array.of(1,2, 1,1, 1,0, 1,2));
-    assert.deepEqual([...repeated.adjOffsets], [0,1,4,6]);
-    assert.deepEqual([...repeated.adjData], [1,2,0,2,1,1]);
-    assert.deepEqual([...repeated.bendPairs], [0,2]);
+    assert.equal(ex.frame_wasm_physics_create(0,1,0,0,0),0);
+    assert.equal(ex.frame_wasm_physics_create(8,0x20000000,0,0,0),0,'Float64 position layout overflows wasm32');
+    assert.equal(ex.frame_wasm_physics_create(0,0,8,0x20000000,8),0,'endpoint layout overflows wasm32');
+    assert.equal(ex.frame_wasm_physics_run(inactive,2,0,0,0),0);
+    assert.equal(ex.frame_wasm_physics_end(inactive,1),0);
+    for(const removed of ['frame_wasm_physics_topology_v1','frame_wasm_spline_physics_step'])
+      assert.equal(ex[removed],undefined);
     assert.equal(ex.frame_wasm_morph_plan_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_morph_sync_tracks_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_morph_skeleton_plan_v1(0, 0), 0);
-    return { u6Exports: u6Exports.length, bendPairs: pTopo.bendPairs.length / 2, tentKeys: skPlan.tentKeys.length };
+    return { u6Exports: u6Exports.length, physicsSteps: second.step, tentKeys: skPlan.tentKeys.length };
   });
 
   await check('U7a portable HASH validation/index/subset/share, file policy & player assets WASM ABI (6 exports + fuzz)', async () => {
@@ -4476,9 +4504,9 @@ export async function wasmContractMatrix() {
     assert.equal((st12[5] & 2), 2);
 
     // 4. physicsPlan('counts') (reuses frame_wasm_physics_plan_v1 op=4)
-    const inverseMass = new Float64Array(4);
+    const cage=core.createPhysicsCage(new Float64Array(12),new Uint32Array(),new Float64Array());
     const pc = core.physicsPlan('counts', {
-      inverseMass,
+      handle:cage.handle,
       config: { version: 1, enabled: true, defaultMass: 0, gravity: [0, -9810, 0], damping: 0.04, stiffness: 0.9, bendStiffness: 0.25, followStiffness: 0, substeps: 4, groundY: null, colliders: [], masses: { v1: 1.5, v2: 0.25 } },
       cageVertIds: ['v0', 'v1', 'v2', 'v3']
     });
@@ -4486,9 +4514,13 @@ export async function wasmContractMatrix() {
     assert.equal(pc.vertexCount, 4);
     assert.equal(pc.dynamicVertices, 2);
     assert.equal(pc.pinnedVertices, 2);
-    assert.deepEqual(Array.from(inverseMass), [0, 1/1.5, 4, 0]);
-    core.physicsPlan('counts', {inverseMass,cageVertIds:['v1','v2','v3','v0']});
-    assert.deepEqual(Array.from(inverseMass), [0,0,0,0]);
+    core.splinePhysicsStep(cage,1/60);
+    assert.ok(cage.outPos[1]===0 && cage.outPos[4]<0 && cage.outPos[7]===cage.outPos[4] && cage.outPos[10]===0);
+    core.physicsPlan('counts',{handle:cage.handle,cageVertIds:['v1','v2','v3','v0']});
+    core.splinePhysicsStep(cage,1/60);
+    assert.deepEqual(Array.from(cage.outPos),new Array(12).fill(0));
+    core.releasePhysicsCage(cage);
+
     return { signedVolume: dm.signedVolume, dynamicVertices: pc.dynamicVertices };
   });
 

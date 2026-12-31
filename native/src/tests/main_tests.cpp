@@ -24435,7 +24435,7 @@ static void testU6aAnimationMorphPhysics(JobSystem& jobs) {
               topo.restEdgeLen.size() == 3u && topo.bendPairs.size() == 1u &&
               topo.bendPairs[0][0] == 0 && topo.bendPairs[0][1] == 2 &&
               std::abs(topo.bendRestLen[0] - 20.0) < 1e-12 &&
-              topo.starPairs[1][0] >= 0 && topo.starPairs[1][1] >= 0,
+              topo.starPairs[1][0] < 4 && topo.starPairs[1][1] < 4,
               "U6a buildPhysicsTopology extracts stretch, 2-ring bend (dot<-0.25) and starPairs");
 
         physics_edit::PhysicsStepPlan stepPlan{};
@@ -25586,11 +25586,27 @@ static void testU11FinalParityClosure() {
         cfg.defaultMass = 0.0;
         cfg.masses = {{"v1", 2.0}, {"v3", 0.5}};
         const std::string_view vids[4] = {"v0", "v1", "v2", "v3"};
-        std::vector<f64> inverse;
-        const auto sum = summarizePhysicsCounts(cfg, vids, &inverse);
-        CHECK(inverse == std::vector<f64>({0, 0.5, 0, 2}), "U11 cage-order inverse masses match native solver inputs");
+        std::vector<f64> ordered;
+        const auto sum = summarizePhysicsCounts(cfg, vids, &ordered);
+        CHECK(ordered == std::vector<f64>({0, 2, 0, 0.5}), "U11 cage-order masses match solver inputs");
         CHECK(sum.vertexCount == 4u && sum.dynamicVertices == 2u && sum.pinnedVertices == 2u,
               "U11 summarizePhysicsCounts reports exact dynamic/pinned vertex counts");
+        const Vec3d line[]{{0,0,0},{1,0,0},{2,0,0}};
+        const std::array<u32, 2> repeated[]{{1,2},{1,1},{1,0},{1,2}};
+        PhysicsTopology topo;
+        CHECK(buildPhysicsTopology(line, repeated, topo) &&
+              topo.adjOffsets == std::vector<u32>({0,1,4,6}) &&
+              topo.adjData == std::vector<u32>({1,2,0,2,1,1}) &&
+              topo.bendPairs.size() == 1 && topo.bendPairs[0][0] == 0 && topo.bendPairs[0][1] == 2,
+              "Repeated and degenerate edges preserve adjacency order and one bend");
+        const std::array<u32, 2> bad[]{{0,3}};
+        CHECK(!buildPhysicsTopology(line, bad, topo), "Reject missing endpoint before solving");
+        const Vec3d fork[]{{0,0,0},{10,0,0},{20,0,0},{10,10,0}};
+        const std::array<u32, 2> arms[]{{0,1},{1,2},{1,3}};
+        CHECK(buildPhysicsTopology(fork, arms, topo) && topo.restEdgeLen.size() == 3 &&
+              topo.bendPairs.size() == 1 && topo.bendPairs[0][0] == 0 && topo.bendPairs[0][1] == 2,
+              "Only straight opposite fork segments share a bend");
+
     }
 
     // 4. Desktop CommandBus integration (animation.play/pause/loop structured fields + physics.reset)
@@ -29252,7 +29268,7 @@ static void testWave5CoreUndoJobGeometryAndStep(JobSystem& jobs) {
 
         SplinePhysicsTag& pt = sc.ensurePhysicsTag(eid);
         pt.vertexMasses.assign(1024u, 1.0);
-        pt.restPos.assign(1024u, {0.0, 0.0, 0.0});
+        pt.restPos.resize(1024u * 3u);
 
         MaterialFaceTag mft{};
         mft.tagUid      = sc.allocateFreshGuid();
@@ -35354,16 +35370,17 @@ static void testHistoryAndModelling(JobSystem& jobs) {
         CHECK(st[0] == 4u && st[1] == 6u, "Rejected Unite resize preserves storage");
         unite_kernel::end_surface(us);
 
-        f64 p3[3]{0,1,0}, pr[3]{0,1,0}, v3[3]{0,0,0}, rp[3]{0,1,0}, tp[3]{0,1,0}, im[1]{1.0};
-        f32 op[3]{}; f64 ke = 0, md = 0;
-        XpbdStepInputs xi{};
-        xi.vCount = 1u; xi.dt = 1.0 / 60.0; xi.substeps = 1u;
-        xi.damping = std::numeric_limits<f64>::quiet_NaN();
-        xi.pos = p3; xi.prevPos = pr; xi.vel = v3; xi.restPos = rp; xi.targetPos = tp; xi.invMass = im;
-        xi.outPosF32 = op; xi.outKineticEnergy = &ke; xi.outMaxDisplacement = &md;
-        stepSplineXpbdAndHandles(xi);
-        CHECK(std::isfinite(p3[1]) && p3[1] == 1.0 && std::isfinite(v3[1]),
-              "C-168 stepSplineXpbdAndHandles rejects NaN damping without poisoning state");
+        SplinePhysicsTag tag{};
+        tag.vertexMass = 1.;
+        tag.damping = std::numeric_limits<f64>::quiet_NaN();
+        const Vec3d points[]{{0,1,0}};
+        PhysicsSolve trial;
+        CHECK(tag.initialize(points, {}, {}) && trial.begin(tag, 1./60, 1, true),
+              "Initialize isolated physics particle");
+        trial.position = tag.restPos;
+        CHECK(trial.advance(tag, false) == XpbdStatus::Invalid &&
+              trial.position[1] == 1 && tag.vel[1] == 0 && tag.simStep == 0,
+              "C-168 reject non-finite damping without poisoning the live state");
 
         plants::PlantParams pp{}; pp.preset = plants::PlantPreset::Oak;
         pp.heightMm = std::numeric_limits<f64>::quiet_NaN();

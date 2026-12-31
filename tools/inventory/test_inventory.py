@@ -1222,8 +1222,8 @@ class InventoryTests(unittest.TestCase):
                  'frame::editor::physics_edit::configsEqual'}
         p_objs = {'physics_edit.cpp', 'morph_physics.cpp', 'command_bus.cpp', 'frame_ai_materials.cpp'}
         p_abis = ['frame_wasm_physics_plan_v1',
-                  'frame_wasm_physics_topology_v1',
-                  'frame_wasm_spline_physics_step']
+                  'frame_wasm_physics_create',
+                  'frame_wasm_physics_run', 'frame_wasm_physics_end']
         pproof = require_physics_links(p_pc, p_web, p_objs, set(p_abis), p_abis, set(p_abis))
         self.assertEqual(pproof['wasmExports'], p_abis)
         for missing in p_abis:

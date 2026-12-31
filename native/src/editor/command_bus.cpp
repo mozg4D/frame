@@ -376,25 +376,8 @@ void registerCoreSceneCommands(CommandBus& bus,
             const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;
             const std::optional<SplineNodeData> beforeSpline = (splineSrc.isValid() && scene.splineData(splineSrc)) ? std::optional<SplineNodeData>(*scene.splineData(splineSrc)) : std::nullopt;
 
-            auto tagToCfgMm = [](const SplinePhysicsTag& t) -> physics_edit::PhysicsConfigMm {
-                physics_edit::PhysicsConfigMm cfg{};
-                cfg.version = t.version;
-                cfg.enabled = t.enabled;
-                cfg.defaultMass = t.vertexMass;
-                cfg.gravityMm = t.gravity * 1000.0;
-                cfg.damping = t.damping;
-                cfg.stiffness = t.stretchStiff;
-                cfg.bendStiffness = t.bendStiff;
-                cfg.followStiffness = t.followStiff;
-                cfg.substeps = t.iterations;
-                cfg.hasGroundY = t.hasGroundY;
-                cfg.groundYMm = t.groundY * 1000.0;
-                cfg.colliders = t.colliders;
-                cfg.masses = t.namedMasses;
-                return cfg;
-            };
             std::optional<physics_edit::PhysicsConfigMm> beforeCfg;
-            if (beforeTag.has_value()) beforeCfg = tagToCfgMm(*beforeTag);
+            if (beforeTag) beforeCfg = physics_edit::configuration(*beforeTag);
 
             physics_edit::PhysicsConfigurePatch patch{};
             if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) patch.remove = true;
@@ -478,51 +461,9 @@ void registerCoreSceneCommands(CommandBus& bus,
                 return {true, "Removed SplinePhysicsTag", target};
             }
 
-            const Vec3d nextGravityM = plan.next.gravityMm * 0.001;
-            const f64   nextGroundYM = plan.next.groundYMm * 0.001;
-            if (beforeTag.has_value()) {
-                const auto& bt = *beforeTag;
-                bool sameCols = bt.colliders.size() == plan.next.colliders.size();
-                for (size_t i = 0; sameCols && i < bt.colliders.size(); ++i) {
-                    const auto& ca = bt.colliders[i];
-                    const auto& cb = plan.next.colliders[i];
-                    sameCols = (ca.kind == cb.kind &&
-                                ca.aMm.x == cb.aMm.x && ca.aMm.y == cb.aMm.y && ca.aMm.z == cb.aMm.z &&
-                                (ca.kind != PhysicsCollider::Kind::Capsule ||
-                                 (ca.bMm.x == cb.bMm.x && ca.bMm.y == cb.bMm.y && ca.bMm.z == cb.bMm.z)) &&
-                                ca.radiusMm == cb.radiusMm);
-                }
-                const bool sameMetreTag =
-                    bt.version == plan.next.version &&
-                    bt.enabled == plan.next.enabled &&
-                    bt.vertexMass == plan.next.defaultMass &&
-                    bt.gravity.x == nextGravityM.x && bt.gravity.y == nextGravityM.y && bt.gravity.z == nextGravityM.z &&
-                    bt.damping == plan.next.damping &&
-                    bt.stretchStiff == plan.next.stiffness &&
-                    bt.bendStiff == plan.next.bendStiffness &&
-                    bt.followStiff == plan.next.followStiffness &&
-                    bt.iterations == plan.next.substeps &&
-                    bt.hasGroundY == plan.next.hasGroundY &&
-                    (!bt.hasGroundY || bt.groundY == nextGroundYM) &&
-                    sameCols;
-                if (sameMetreTag) {
-                    return {true, "Updated SplinePhysicsTag", target};
-                }
-            }
-
             auto& pt = scene.ensurePhysicsTag(target);
-            pt.version      = plan.next.version;
-            pt.enabled      = plan.next.enabled;
-            pt.vertexMass   = plan.next.defaultMass;
-            pt.gravity      = nextGravityM;
-            pt.damping      = plan.next.damping;
-            pt.stretchStiff = plan.next.stiffness;
-            pt.bendStiff    = plan.next.bendStiffness;
-            pt.followStiff  = plan.next.followStiffness;
-            pt.iterations   = plan.next.substeps;
-            pt.hasGroundY   = plan.next.hasGroundY;
-            pt.groundY      = nextGroundYM;
-            pt.colliders    = std::move(plan.next.colliders);
+            if (!physics_edit::applyConfiguration(pt, std::move(plan.next), .001) && beforeTag)
+                return {true, "Updated SplinePhysicsTag", target};
             if (const auto* sd = scene.splineData(splineSrc)) {
                 if (pt.enabled && !pt.initialized) pt.resetFromCage(sd->cage);
                 else if (patch.hasDefaultMass) pt.syncNamedMasses(sd->cage);

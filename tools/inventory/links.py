@@ -1191,8 +1191,8 @@ def require_physics_links(pc, web, objects, functions, exports, refs):
     wasm_syms = ('frame::editor::physics_edit::validatePhysicsConfig',
                  'frame::editor::physics_edit::configsEqual')
     abis = ('frame_wasm_physics_plan_v1',
-            'frame_wasm_physics_topology_v1',
-            'frame_wasm_spline_physics_step')
+            'frame_wasm_physics_create',
+            'frame_wasm_physics_run', 'frame_wasm_physics_end')
     needed_objs = {'physics_edit.cpp', 'morph_physics.cpp', 'command_bus.cpp', 'frame_ai_materials.cpp'}
     linked = functions & set(exports) & refs
     if (needed_objs - objects
