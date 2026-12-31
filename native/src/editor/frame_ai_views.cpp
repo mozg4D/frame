@@ -284,19 +284,14 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 if (id) {
                     Mat4d pose;
                     std::memcpy(&pose, data.data() + sizeof(v), sizeof(pose));
-                    if (!std::ranges::all_of(pose.m, [](f64 x){ return std::isfinite(x); }))
+                    if (!pose.finite())
                         return {false, "Invalid object pose", {}, "INVALID_ARGUMENT"};
                     world = pose.packedAffine();
                 }
                 const auto kind = static_cast<u8>(v.kind);
                 const auto basis = view::computeViewBasis(kind, v.yaw, v.pitch, v.roll);
-                const Vec3d offset{-v.panX - v.orbit.x, -v.panY - v.orbit.y, 3.2 - v.orbit.z};
-                Vec3d eye = v.eye;
-                if (kind || !v.precise) {
-                    const auto p = kind ? basis.right * offset.x + basis.up * offset.y - basis.forward * offset.z
-                                        : view::inverseViewPoint(offset, v.yaw, v.pitch, v.roll, kind);
-                    eye = v.center + Vec3d{p.x / v.scale, p.y / v.scale, p.z / v.scale};
-                }
+                const Vec3d eye = kind || !v.precise
+                    ? basis.positionMm(v.panX, v.panY, v.orbit, v.center, v.scale) : v.eye;
                 const f64 lens = kind ? 1.0 / (v.zoom * v.scale) : std::tan(v.fov * std::numbers::pi / 360.0);
                 width = std::max(v.width, 1.0);
                 height = std::max(v.height, 1.0);

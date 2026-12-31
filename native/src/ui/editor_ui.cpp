@@ -8,7 +8,22 @@ using namespace ui_detail;
 // Public helpers & state lifecycle
 // =============================================================================
 
+void EditorUi::cancelBrowserMarquee(SceneStore& scene) {
+    if (!browserMarqueeActive_) return;
+    if (browserMarqueeMoved_) {
+        scene.setSelectionWithPrimary(browserMarqueePrevSel_, browserMarqueePrevPrimary_);
+        selectedTagKind_ = browserMarqueePrevTagKind_;
+        selectedTagOwner_ = browserMarqueePrevTagOwner_;
+        selectedTagChipIdx_ = browserMarqueePrevTagChip_;
+    }
+    browserMarqueeActive_ = browserMarqueeMoved_ = false;
+    browserMarqueePrevSel_.clear();
+}
+
 void EditorUi::resetForNewScene() {
+    browserAnchor_ = EntityId::invalid();
+    browserMarqueeActive_ = browserMarqueeMoved_ = false;
+    browserMarqueePrevSel_.clear();
     browserScrollRows_   = 0.0;
     panelScrollDip_      = 0.0f;
     matListScrollDip_    = 0.0f;
@@ -67,7 +82,7 @@ void EditorUi::resetForNewScene() {
     nameTipDue_=-1; nameTipText_.clear(); nameTipOwner_=EntityId::invalid(); nameTipMaterial_=kInvalidU32;
     browserDragging_     = false;
     browserDragEntity_   = EntityId::invalid();
-    browserDragRoots_.clear();
+    browserDragRoots_.clear(); browserRootHandles_.clear();
     browserMatTagDragging_ = false;
     browserMatTagDragSrc_  = EntityId::invalid();
     browserMatTagDragChipIdx_ = 0u;

@@ -164,13 +164,25 @@ async function viewportWindowPair(web,native) {
       [index,projection,placementSlot,single]).sort((x,y)=>x[0]-y[0]);
     assert.deepEqual(await shape(a),[[a,1,0,true]]);
     assert.deepEqual(await shape(b),[[b,1,1,true]]);
-    await call('view.set',{index:a,single:false});
+    const camera=[-.27,.16,2.25,.23,-.45,12.5,-3,7.5,300.25,-42.5,93,624.5];
+    const pending=await call('view.set',{index:a,camera});
+    assert.equal(pending.camera.length,27);
+    assert.deepEqual(pending.camera.slice(0,12),camera);
+    assert.deepEqual(pending.camera.slice(21,23),[1,1]);
+    assert.deepEqual(await rows(),baseline,host+' pending camera changed the main layout');
+    const expanded=await call('view.set',{index:a,single:false});
+    assert.deepEqual(expanded.camera.slice(0,12),camera);
+    assert.deepEqual(expanded.camera.slice(21,23),[1,0]);
     const quad=await shape(a);
     assert.equal(new Set(quad.map(q=>q[0])).size,4);
     assert.deepEqual(quad.map(q=>q[1]).sort(),[0,1,2,3]);
     assert.ok(quad.every(q=>q[2]===0 && !q[3]));
     const perspective=quad.find(q=>q[1]===0)[0];
-    const changed=await call('view.set',{index:perspective,shading:'wireframe'});
+    camera[8]=122333.17;
+    const changed=await call('view.set',{index:perspective,shading:'wireframe',camera});
+    assert.equal(changed.camera.length,27);
+    assert.deepEqual(changed.camera.slice(0,12),camera);
+    assert.deepEqual(changed.camera.slice(21,24),[0,0,1]);
     assert.equal(changed.index,perspective);
     assert.equal(changed.shading,'wireframe');
     const live=(await byWindow(a)).find(r=>r.active);
@@ -207,8 +219,10 @@ async function replicaReportPair(web,native) {
     }});
     const ask=(offset,limit)=>({name:'diagnostics.replicas',args:{id,offset,limit}});
     const start=performance.now();
-    const direct=await call('diagnostics.replicas',{id});
+    const sample={};
+    const direct=await call('diagnostics.replicas',{id},sample);
     const elapsed=performance.now()-start;
+    if(call===web)assert.ok(Number.isFinite(sample.insideMs) && sample.insideMs>=0);
     assert.equal(direct.count,1285,label);
     assert.ok(direct.hasActiveGenerators);
     assert.equal(direct.triangles,1285);
@@ -229,7 +243,9 @@ async function replicaReportPair(web,native) {
     const after=await call('diagnostics.replicas',{id,limit:0});
     assert.deepEqual(after.copies,[]);
     assert.equal(after.count,direct.count);
-    console.log('PASS replica diagnostics',label,'direct and batched',direct.count,elapsed.toFixed(2)+' ms');
+    console.log('PASS replica diagnostics',label,'direct and batched',direct.count,
+      elapsed.toFixed(2)+' ms including transport',
+      call===web?sample.insideMs.toFixed(2)+' ms in page':'');
     return {counts:[direct.count,direct.visible,direct.triangles,direct.mirrored],
       positions:direct.copies.map(c=>c.worldMatrix.slice(12,15))};
   }
@@ -1361,12 +1377,16 @@ try {
   }});
   // Browser exceptions lose custom properties in the test transport. Preserve
   // the public error code so a refusal cannot pass on a similar message.
-  const web=async(name,args={})=>{
-    const reply=await session.page.evaluate(async([n,a])=>{
-      try { return {result:await frameAI.call(n,a)}; }
+  const web=async(name,args={},sample)=>{
+    const reply=await session.page.evaluate(async([n,a,measure])=>{
+      try {
+        const start=measure && performance.now(),result=await frameAI.call(n,a);
+        return measure?{result,insideMs:performance.now()-start}:{result};
+      }
       catch(e) { return {error:{message:e?.message??String(e),code:e?.code}}; }
-    },[name,args]);
+    },[name,args,!!sample]);
     if(reply.error)throw Object.assign(Error(reply.error.message),{code:reply.error.code});
+    if(sample)sample.insideMs=reply.insideMs;
     return reply.result;
   };
   const native=(name,args={})=>api.call(name,args);

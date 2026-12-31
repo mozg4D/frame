@@ -199,8 +199,15 @@ export async function pluginReferenceChecks(){
  check('Actual authoring restore preserves native references and literal controls',()=>assert.deepEqual(restored.params,ref.params));
  check('Pointer drop routes the first dragged owner to the reference field without moving rows',()=>{
   const calls=[],link={dataset:{field:'Owner'}},idle=()=>{};
-  const env={treeGesture:{kind:'node',moved:true,ids:[A,B],drop:{link}},
-   FrameViewWindows:{onDocument:(event,release)=>{assert.equal(event,'pointerup');release({ctrlKey:true});}},
+  const document={},owner={id:A};
+  const env={document,node:id=>id===A?owner:null,
+   treeGesture:{kind:'node',pointerId:12,moved:true,id:A,owner,ids:[A,B],drop:null},
+   FrameViewWindows:{onDocument:(event,release)=>{
+     assert.equal(event,'pointerup');
+     release({currentTarget:document,pointerId:12,button:0,ctrlKey:true});
+   }},
+   cancelTreeGesture:()=>assert.fail('Valid pointer release cancelled'),
+   updateTreeDrop:g=>{g.drop={link};},
    $:()=>({style:{}}),endTreeCursor:idle,hideTreeDrop:idle,finishTreeMarquee:idle,
    moveRows:()=>assert.fail('A reference drop must not reorder the Browser'),
    frameSetObjectReference:(...args)=>calls.push(args)};
@@ -427,16 +434,15 @@ export async function simdChecks(){
   try{wasmCore.parseMeshFormat('stl',new Uint8Array(input));}catch(e){rejected=/NaN|infinite/.test(e.message);}
   check('WASM STL rejects '+value+' in final coordinate of '+count+' facets',rejected);
  }
- const workerAffine=Function(wasmCore.booleanWorkerRuntimeSource()+';return mod=>createWasmAffineTransform(createWorkerWasmRuntime(mod));')()(wasmCore.compiledModule());
- check('SIMD affine kernel available in frame-core.wasm and boolean worker runtime',typeof wasmCore.affineTransform==='function'&&typeof workerAffine==='function');
+ check('Shared frame-core affine kernel available',typeof wasmCore.affineTransform==='function');
  const positions=new Float32Array(150000);let seed=71;for(let i=0;i<positions.length;i++){seed=(Math.imul(seed,1664525)+1013904223)>>>0;positions[i]=(seed/4294967296-.5)*100000;}
  const matrix=[1.01234567,.123456789,-.51234,0,.451234,1.6789,.987654,0,.156789,.0123456,1.2345678,0,137.25,-52.125,301.625,1],expected=new Float64Array(positions.length);
  for(let i=0;i<positions.length;i+=3)for(let k=0;k<3;k++)expected[i+k]=matrix[k]*positions[i]+matrix[k+4]*positions[i+1]+matrix[k+8]*positions[i+2]+matrix[k+12];
- const transformed=wasmCore.affineTransform(positions,matrix,true);check('Float64 SIMD affine is bit-identical to scalar JS',digest(transformed)===digest(expected));
+ const transformed=wasmCore.affineTransform(positions,matrix,true);check('Float64 affine is bit-identical to scalar JS',digest(transformed)===digest(expected));
  const expectedF32=Float32Array.from(expected);
  check('Float32 output preserves JS double intermediates',digest(wasmCore.affineTransform(positions,matrix,false))===digest(expectedF32));
- const dest=new Float32Array(positions.length+9);workerAffine(positions,matrix,false,dest,9);
- check('Boolean worker affineTransform destination+offset is bit-identical',digest(dest.subarray(9))===digest(expectedF32));
+ const dest=new Float32Array(positions.length+9);wasmCore.affineTransform(positions,matrix,false,dest,9);
+ check('Affine transform destination+offset is bit-identical',digest(dest.subarray(9))===digest(expectedF32));
  return {pass:true,checks};
 }
 

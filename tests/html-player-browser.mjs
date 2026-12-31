@@ -50,7 +50,8 @@ async function build(scene, resources = [], options = {}) {
     const scene = new Blob([decode(payload.scene)], {type: 'application/octet-stream'});
     const resources = payload.resources.map(({path, type, base64}) => ({path, blob: new Blob([decode(base64)], {type})}));
     const inputs = resources.map(resource => ({...resource}));
-    const output = await window.__testPackager.build({...payload, scene, resources});
+    const emit = await window.__testPackager.prepare(payload.source,payload.expectedIdentity);
+    const output = await emit({...payload, scene, resources});
     return {html: await output.text(), type: output.type, unchanged: resources.every((resource, i) => resource.path === inputs[i].path && resource.blob === inputs[i].blob)};
   }, payload);
   buildInputUnchanged = result.unchanged;

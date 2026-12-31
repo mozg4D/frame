@@ -20,7 +20,17 @@ function checkAddresses(html, core) {
       if (html[p] === '(') depth++;
       else if (html[p] === ')') depth--;
     }
-    assert.match(html.slice(p,p+12), /^\s*>>>\s*0\b/, match[0]+' returns a signed i32');
+    // A direct unsigned word index also removes the sign bit. Restrict it
+    // to aligned structs read through Uint32Array, never byte pointers.
+    const words = /^frame_wasm_browser_(?:click|navigation)_v1\($/.test(match[0]);
+    assert.match(html.slice(p,p+12), words ? /^\s*>>>\s*2\b/ : /^\s*>>>\s*0\b/,
+                 match[0]+' returns a signed i32');
+    if (words) {
+      const name = html.slice(match.index - 26, match.index).match(/const (\w+)=ex\.$/)?.[1];
+      assert.ok(name && html.slice(p,p+244).includes('memU32['+name+']'));
+      const high = (2 ** 31 + 16) | 0;
+      assert.equal((high >>> 2) * Uint32Array.BYTES_PER_ELEMENT, 2 ** 31 + 16);
+    }
   }
   assert.equal(/\((?:raw|\w+Ptr)\s*\+\s*\d+\)\s*&\s*~/.test(html), false);
 
@@ -316,9 +326,11 @@ export async function wasmGeometryBridgeCPU() {
   const worker = Function(source + ';return mod=>createWorkerSplineBridge(createWorkerWasmRuntime(mod));')()(core.compiledModule());
   const boxCage = worker.splinePrimitive('cube', {'size x':2, 'size y':3, 'size z':4}, false).data;
   const face = worker.resolveCage(boxCage).fills[0];
-  assert.equal(worker.buildSplineSurface(boxCage,{cells:{fills:[face]}}).indices.length, 6);
+  assert.equal(core.buildSplineSurface(boxCage,{cells:{fills:[face]}}).indices.length, 6);
+  assert.equal('buildSplineSurface' in worker,false);
+  assert.doesNotMatch(source,/buildSplineSurface|frame_wasm_spline_build_surface/);
   assert.equal(/frame_wasm_clearance_(closest|swept)/.test(source), false, 'Editor-only mesh serializers in worker');
-  check('Spline worker triangulates independently of the editor-only clearance adapters');
+  check('Worker resolves cells for the editor without carrying mesh serializers or a surface builder');
   const bolt = {type:'DIN 7985 H', size:'M3', length:10, 'angle approximation':12};
   for (const [type, params] of [
     ['bolt', bolt], ['bolt', {...bolt, type:'DIN 912'}], ['nut', {type:'regular', size:'M5'}],
@@ -352,12 +364,22 @@ export async function wasmGeometryBridgeCPU() {
   const rows = Uint32Array.of(9,0,1,2,0,2,3).subarray(1);
   const pairs = Uint32Array.of(0,1,1,2), refs = Uint32Array.of(4,0xffffffff,2,0x80000000);
   const wire = core.fastPatchWirePack(rows,pairs,refs);
-  const replay = {lod:plan,jobs:{edges:Uint32Array.of(0),cells:Uint32Array.of(0)}};
+  // A bolt has deferred caps. Exercise full rebuilds there and sparse
+  // recomputation on a closed sphere with a real adjacency table.
+  const sphere = core.splinePrimitive('sphere',{diameter:10},true,true);
+  const lod = core.compileFastPatchTopology(sphere.data,sphere.resolved,planOpts);
+  assert.ok(lod.incidence && lod.parameters.length);
+  const jobs = {edges:Uint32Array.of(0),cells:lod.incidence.cells.slice(0,lod.incidence.starts[1])};
+  assert.equal(jobs.cells.length,2);
+  const replay = {lod,jobs};
   const calls = [
     m => m.fastPatchWirePack(rows,pairs,refs),
     m => m.fastPatchSubdivKey(data,resolved.fills,false,plan),
-    m => m.fastPatchHardEdges(data,resolved.fills,plan.edgeMap,plan.edgeSubdivs,plan.edgeVertOffset,plan.edgeEndpoints,replay),
-    m => m.compileFastPatchTopology(data,resolved,{...planOpts,reuse:replay})
+    m => m.fastPatchHardEdges(data,resolved.fills,plan.edgeMap,plan.edgeSubdivs,plan.edgeVertOffset,plan.edgeEndpoints),
+    m => m.compileFastPatchTopology(data,resolved,planOpts),
+    m => m.fastPatchHardEdges(sphere.data,sphere.resolved.fills,lod.edgeMap,lod.edgeSubdivs,
+                              lod.edgeVertOffset,lod.edgeEndpoints,replay),
+    m => m.compileFastPatchTopology(sphere.data,sphere.resolved,{...planOpts,reuse:replay})
   ];
   for(const run of calls) {
     const expected = run(core);
@@ -440,14 +462,15 @@ export async function wasmGeometryBridgeCPU() {
     const expected = core.buildSplineSurface(cage, options).report.fillReports[0];
     assert.equal(expected.builder === 'frame-planar', kind === 'cube');
     assert.ok(expected.triangles > 0);
-    for (const bridge of [core, loader, worker]) {
+    assert.deepEqual(worker.resolveCage(cage).fills[0], cell);
+    for (const bridge of [core, loader]) {
       const {fillReports, triangles} = bridge.buildSplineSurface(cage, {angle: 10}).report;
       assert.equal(fillReports.length, faces);
       assert.equal(fillReports.reduce((n, r) => n + r.triangles, 0), triangles);
       assert.deepEqual(fillReports[0], expected);
       assert.deepEqual(bridge.buildSplineSurface(cage, options).report.fillReports[0], expected);
     }
-    check(kind + ' reports agree for single cells and complete surfaces in the editor, loader and worker');
+    check(kind + ' worker cells agree with the editor and complete surface reports match the loader');
   }
   return {pass: true, checks};
 }

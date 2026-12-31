@@ -1010,6 +1010,14 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
             for (size_t j = family.begin; j < family.end; ++j) {
                 auto occ = leaves[j];
                 ClonerPlacements placements(*cp, cloneCount, first, stride);
+                const auto emit = [&](const Mat4d* sample) {
+                    if (!placements.next(leaves[j].world, occ.world, sample)) {
+                        path.fail("Cloner occurrence transform is not finite", true);
+                        return false;
+                    }
+                    outOccurrences.push_back(occ);
+                    return true;
+                };
                 if (!samples.empty()) {
                     constexpr u32 batch = 256;
                     f64 points[batch * 6];
@@ -1026,23 +1034,18 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                             const f64* p = points + sampleIndex * 6;
                             const Mat4d sample = surfaceSampleToClonerFrame(target.world, target.inverse, surfInvClonerWorld,
                                                                             {p[0], p[1], p[2]}, {p[3], p[4], p[5]});
-                            occ.world = Mat4d::mulAffine(placements.next(&sample), leaves[j].world);
-                            outOccurrences.push_back(occ);
+                            if (!emit(&sample)) return;
                         }
                         i += u64(n) * stride;
                     }
                 } else if (splinePathMode) {
                     for (u64 i = first; i < cloneCount; i += stride) {
                         const Mat4d sampleFrame = pathPlan.sampleFrame(i);
-                        const auto local = placements.next(&sampleFrame);
-                        occ.world = Mat4d::mulAffine(local, leaves[j].world);
-                        outOccurrences.push_back(occ);
+                        if (!emit(&sampleFrame)) return;
                     }
                 } else {
                     for (u64 i = first; i < cloneCount; i += stride) {
-                        const auto local = placements.next(surfaceLocals ? &cloneLocals[i] : nullptr);
-                        occ.world = Mat4d::mulAffine(local, leaves[j].world);
-                        outOccurrences.push_back(occ);
+                        if (!emit(surfaceLocals ? &cloneLocals[i] : nullptr)) return;
                     }
                 }
             }

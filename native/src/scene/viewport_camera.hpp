@@ -12,11 +12,10 @@ namespace frame {
 
 class SceneStore;
 
-// Canonical Frame viewport projections (all right-handed with det = +1 matching DX12 CCW winding)
-// Matches Frame AGENTS.md / index.html: Top looks -Y (+X right), Right looks -Z (+X right, +Y up), Front looks +X (+Z right, +Y up)!
+// Map the desktop pane order to the HASH order through sceneViewKindOrdToWebKind.
 enum class ViewKind : u8 {
     Perspective = 0,
-    Top         = 1, // Looking -Y (+X right, -Z up) -> XZ grid
+    Top         = 1, // Looking -Y (+X right, +Z up) -> XZ grid
     Front       = 2, // Looking +X (+Z right, +Y up) -> YZ grid
     Right       = 3, // Looking -Z (+X right, +Y up) -> XY grid
 };
@@ -143,7 +142,7 @@ public:
     void               restorePose(const CameraPoseSnapshot& snap);
 
     // HASH K::camera persistence:
-    // Write the shared HASH layout. The reader also accepts stored 6/8-value cameras.
+    // Read and write the shared 12, 23 and 27 Float64 HASH records.
     std::array<f64, 27> toWebHashCameraArray(f64 sceneToMmScale = 1000.0) const;
     bool                fromHashCameraArray(std::span<const f64> vals,
                                             f64 mmToSceneScale = 0.001,

@@ -2,6 +2,7 @@
 #include "core/expansion_budget.hpp"
 
 #include "editor/ungroup.hpp"
+#include "core/ui_controls.hpp"
 #include "scene/scene_store.hpp"
 #include "editor/selection.hpp"
 #include "editor/parent_edit.hpp"
@@ -536,23 +537,72 @@ FRAME_WASM_EXPORT const double* frame_wasm_euler_xyz_v1(
     return nullptr;
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_apply_stretch_v1(double* words, uint32_t uniform) {
-    if (!positionSpan(words, 19) || uniform > 1u) return 0u;
-    for (int i = 0; i < 15; ++i) if (!std::isfinite(words[i])) return 0u;
-    if (!std::isfinite(words[18])) return 0u;
-    const Mat4d m = positionFrame(words);
-    const Vec3d pivot{words[12], words[13], words[14]};
-    const Vec3d axis{words[15], words[16], words[17]};
-    const double factor = words[18];
-    if (!uniform && (!std::isfinite(axis.x) || !std::isfinite(axis.y) || !std::isfinite(axis.z) ||
-                     std::max({std::abs(axis.x), std::abs(axis.y), std::abs(axis.z)}) == 0.0)) {
-        return 0u;
+// Scalar host calls borrow their result only until the next synchronous read.
+FRAME_WASM_EXPORT const double* frame_wasm_axis_rotation_v1(
+    double x, double y, double z, double radians, double px, double py, double pz) {
+    static Mat4d out;
+    out = Mat4d::rotationAbout({x, y, z}, radians, {px, py, pz});
+    return out.m;
+}
+
+FRAME_WASM_EXPORT const double* frame_wasm_matrix_product_v1(
+    double a0, double a1, double a2, double a3, double a4, double a5, double a6, double a7,
+    double a8, double a9, double a10, double a11, double a12, double a13, double a14, double a15,
+    double b0, double b1, double b2, double b3, double b4, double b5, double b6, double b7,
+    double b8, double b9, double b10, double b11, double b12, double b13, double b14, double b15) {
+    static Mat4d out;
+    const Mat4d a{{a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15}};
+    const Mat4d b{{b0,b1,b2,b3,b4,b5,b6,b7,b8,b9,b10,b11,b12,b13,b14,b15}};
+    out = Mat4d::mul(a, b);
+    return out.m;
+}
+
+FRAME_WASM_EXPORT const Vec3d* frame_wasm_transform_point_v1(
+    double a0, double a1, double a2, double b0, double b1, double b2,
+    double c0, double c1, double c2, double t0, double t1, double t2,
+    double x, double y, double z, double w) {
+    static Vec3d out;
+    const Mat4d m{{a0,a1,a2,0,b0,b1,b2,0,c0,c1,c2,0,t0,t1,t2,1}};
+    out = m.transformVector({x, y, z}) + m.translationVec() * w;
+    return &out;
+}
+
+FRAME_WASM_EXPORT double frame_wasm_determinant_v1(
+    double a0, double a1, double a2, double b0, double b1, double b2,
+    double c0, double c1, double c2) {
+    return Mat4d{{a0,a1,a2,0,b0,b1,b2,0,c0,c1,c2,0,0,0,0,1}}.determinant3x3();
+}
+
+FRAME_WASM_EXPORT double frame_wasm_dot_v1(double ax, double ay, double az, double bx, double by, double bz) {
+    return dot(Vec3d{ax, ay, az}, Vec3d{bx, by, bz});
+}
+
+FRAME_WASM_EXPORT const Vec3d* frame_wasm_vector_v1(
+    u32 mode, double ax, double ay, double az, double bx, double by, double bz) {
+    static Vec3d out;
+    const Vec3d a{ax, ay, az}, b{bx, by, bz};
+    switch (mode) {
+        case 0: out = a + b; break;
+        case 1: out = a - b; break;
+        case 2: out = a * bx; break;
+        case 3: out = cross(a, b); break;
+        case 4: {
+            const double norm = std::hypot(ax, ay, az);
+            out = norm == 0 ? a : Vec3d{ax / norm, ay / norm, az / norm};
+            break;
+        }
+        default: return nullptr;
     }
-    const Mat4d out = uniform
-        ? editor::transform::applyUniformScaleAbout(m, factor, pivot)
-        : editor::transform::applyStretchAbout(m, axis, factor, pivot);
-    std::memcpy(words, out.packedAffine().data(), 12 * sizeof(double));
-    return 1u;
+    return &out;
+}
+
+FRAME_WASM_EXPORT u32 frame_wasm_values_equal_v1(const double* words, u32 count, double tolerance) {
+    if (!words || !readableRange(words, u64(count) * 2, sizeof(double), alignof(double))) return 0;
+    for (u32 i = 0; i < count; ++i) {
+        const double a = words[i], b = words[i + count];
+        if (!(std::abs(a - b) <= tolerance * std::max({1., std::abs(a), std::abs(b)}))) return 0;
+    }
+    return 1;
 }
 
 FRAME_WASM_EXPORT double frame_wasm_roundoff_tolerance_v1(const double* values, uint32_t count) {
@@ -1897,13 +1947,13 @@ FRAME_WASM_EXPORT double frame_wasm_reveal_row_v1(double scroll, double extent, 
 
 // Input is a slot and an order key per row. The count and sorted slots
 // are the result. Reuse the first scratch key for the primary slot.
-static uint32_t selectRows(editor::SelectionRow* rows, uint32_t count, bool toggle) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_order_selection_v1(editor::SelectionRow* rows, uint32_t count, u32 toggle) {
     static_assert(sizeof(editor::SelectionRow) == 8);
     if (!rows && !count && !toggle) return editor::orderSelection({}).count;
     if (!rows || !count || count > UINT32_MAX / sizeof(editor::SelectionRow) ||
         reinterpret_cast<uintptr_t>(rows) % alignof(editor::SelectionRow) ||
         !readableRange(rows, count, sizeof(editor::SelectionRow))) return 0;
-    const auto plan = editor::orderSelection({rows, count}, toggle);
+    const auto plan = editor::orderSelection({rows, count}, toggle != 0);
     if (plan.count) rows[0].order = static_cast<int32_t>(plan.primary);
     return plan.count;
 }
@@ -1922,12 +1972,47 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_selection_indices_v1(u32* data, u32 count,
     return n;
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_order_selection_v1(editor::SelectionRow* rows, uint32_t count) {
-    return selectRows(rows, count, false);
+FRAME_WASM_EXPORT const editor::BrowserClick* frame_wasm_browser_click_v1(
+    u32 count, u32 row, u32 anchor, u32 shift, u32 ctrl, u32 selected) {
+    static_assert(sizeof(editor::BrowserClick) == 20);
+    static editor::BrowserClick plan;
+    plan = editor::browserClick(count, row, anchor, shift != 0, ctrl != 0, selected != 0);
+    return &plan;
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_toggle_selection_v1(editor::SelectionRow* rows, uint32_t count) {
-    return selectRows(rows, count, true);
+FRAME_WASM_EXPORT const editor::BrowserNavigation* frame_wasm_browser_navigation_v1(
+    u32 key, u32 row, u32 count, u32 children, u32 folded) {
+    static_assert(sizeof(editor::BrowserNavigation) == 8);
+    static editor::BrowserNavigation plan;
+    plan = editor::navigateBrowser(editor::BrowserKey(key), row, count, children != 0, folded != 0);
+    return &plan;
+}
+
+FRAME_WASM_EXPORT i32 frame_wasm_browser_drop_zone_v1(double offset, double height, u32 children) {
+    return editor::browserDropZone(offset, height, children != 0);
+}
+
+// For each mounted row, replace width/pan/tag-count with hit/first/after.
+// Coordinates are relative to the actual clipped browser viewport.
+FRAME_WASM_EXPORT uint32_t frame_wasm_browser_marquee_v1(
+    double x, double y, double px, double py, double width, double height, double top,
+    u32 shift, u32 ctrl, double* layout, u32 count) {
+    if ((count && !readableRange(layout, u64(count) * 3, sizeof(double), alignof(double))) ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(px) || !std::isfinite(py) ||
+        !(width >= 0) || !(height >= 0) || !std::isfinite(top)) return kInvalidU32;
+    const auto box = editor::BrowserMarquee::clip(x, y, px, py, width, height, true);
+    for (u32 i = 0; i < count; ++i, top += ui::kObjectRowHeight, layout += 3) {
+        const bool hit = box.hits(0, top, width, top + ui::kObjectRowHeight);
+        editor::BrowserMarquee::Span span{};
+        if (hit && box.tags) {
+            if (!(layout[2] >= 0 && layout[2] <= UINT32_MAX)) return kInvalidU32;
+            span = box.tagRange(width - ui::kToolSize, layout[0], layout[1], u32(layout[2]));
+        }
+        layout[0] = hit;
+        layout[1] = span.first;
+        layout[2] = span.after;
+    }
+    return u32(box.operation(shift != 0, ctrl != 0)) | (box.tags ? 4u : 0u);
 }
 
 static std::span<editor::MoveRow> browserRows(editor::MoveRow* rows, uint32_t count) {
@@ -3436,6 +3521,30 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_tags_plan_v1(uint32_t op, const u
     return 0u;
 }
 
+// Caller owns [active, anchor, ordered material slots...] with room for all cards.
+FRAME_WASM_EXPORT uint32_t frame_wasm_material_select_v1(
+    u32* data, u32 count, u32 hidden, u32 length, u32 clicked, u32 shift, u32 ctrl,
+    u32 columns, double left, double top, double cardWidth, double cardHeight,
+    double x, double y, double px, double py, double width, double height) {
+    if (length > count || !readableRange(data, u64(count) + 2u, sizeof(u32), alignof(u32)) ||
+        (clicked != kInvalidU32 && (clicked >= count || clicked == hidden))) return kInvalidU32;
+    if (columns) {
+        if (!(cardWidth > 0 && cardHeight > 0 && width >= 0 && height >= 0))
+            return kInvalidU32;
+        for (double value : {left,top,cardWidth,cardHeight,x,y,px,py,width,height})
+            if (!std::isfinite(value)) return kInvalidU32;
+    }
+    const editor::material::ShelfPick input{count, hidden, clicked, shift != 0, ctrl != 0, columns,
+                                          left, top, cardWidth, cardHeight, x, y, px, py, width, height};
+    std::vector<u32> members(data + 2, data + 2 + length);
+    const auto result = editor::material::selectShelf(input, members, {data[0], data[1]});
+    if (members.size() > count) return kInvalidU32;
+    data[0] = result.active;
+    data[1] = result.anchor;
+    std::copy(members.begin(), members.end(), data + 2);
+    return static_cast<u32>(members.size());
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_material_shelf_plan_v1(uint32_t op, const uint8_t* data, uint32_t bytes) {
     using namespace frame;
     using namespace frame::editor::material;
@@ -4190,38 +4299,52 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_edit_plan_v1(const uint8_t* ptr, ui
     uint8_t op = 0u, flags = 0u, elemModeRaw = 0u, subOp = 0u;
     double scalarParam = 0.0;
     uint32_t vertexCount = 0u, segCount = 0u, cellCount = 0u;
-    if (!r.tag("SEP1") || !r.u8v(op) || !r.u8v(flags) || !r.u8v(elemModeRaw) || !r.u8v(subOp) ||
+    if (!r.tag("SEP2") || !r.u8v(op) || !r.u8v(flags) || !r.u8v(elemModeRaw) || !r.u8v(subOp) ||
         !r.f64v(scalarParam) || !r.u32v(vertexCount) || !r.u32v(segCount) || !r.u32v(cellCount) ||
         op > 6u || elemModeRaw > 3u) {
-        setLastError("Malformed SEP1 header");
+        setLastError("Malformed SEP2 header");
         return 0u;
     }
-    const uint64_t topoBytes = static_cast<uint64_t>(segCount) * 9ull + static_cast<uint64_t>(vertexCount);
-    if (topoBytes > static_cast<uint64_t>(r.len - r.pos)) {
-        setLastError("Malformed SEP1 topology counts");
+    const bool menu = op == 2u, border = op == 6u;
+    const uint64_t topoBytes = uint64_t(segCount) * (menu ? 56 : border ? 9 : 8) + (menu ? vertexCount : 0u);
+    if (topoBytes > r.len - r.pos) {
+        setLastError("Malformed SEP2 topology counts");
         return 0u;
     }
     std::vector<std::array<uint32_t, 2>> segEnds(segCount);
-    for (uint32_t i = 0; i < segCount; ++i) {
-        if (!r.u32v(segEnds[i][0]) || !r.u32v(segEnds[i][1])) {
-            setLastError("Malformed SEP1 segment endpoints");
-            return 0u;
+    static_assert(sizeof(segEnds[0]) == 8);
+    if (segCount) {
+        std::memcpy(segEnds.data(), ptr + r.pos, segCount * 8u);
+        r.pos += segCount * 8u;
+    }
+    std::vector<uint8_t> segFlags, vertFreeFlags;
+    if (menu) {
+        const auto handles = [&] {
+            std::array<frame::Vec3d, 2> pair;
+            static_assert(sizeof(pair) == 48);
+            std::memcpy(pair.data(), ptr + r.pos, sizeof(pair));
+            r.pos += sizeof(pair);
+            return handleFlags(pair[0], pair[1]);
+        };
+        segFlags.reserve(segCount);
+        for (uint32_t i = 0; i < segCount; ++i) segFlags.push_back(static_cast<uint8_t>(handles() << 1));
+        vertFreeFlags.reserve(vertexCount);
+        for (uint32_t i = 0; i < vertexCount; ++i) {
+            uint8_t present;
+            if (!r.u8v(present) || present > 1 || (present && !r.rem(48))) {
+                setLastError("Malformed SEP2 free handles");
+                return 0u;
+            }
+            vertFreeFlags.push_back(present ? static_cast<uint8_t>(4u | handles()) : 0u);
         }
-    }
-    std::vector<uint8_t> segFlags(segCount);
-    if (segCount > 0u) {
-        std::memcpy(segFlags.data(), r.ptr + r.pos, segCount);
+    } else if (border) {
+        segFlags.assign(ptr + r.pos, ptr + r.pos + segCount);
         r.pos += segCount;
-    }
-    std::vector<uint8_t> vertFreeFlags(vertexCount);
-    if (vertexCount > 0u) {
-        std::memcpy(vertFreeFlags.data(), r.ptr + r.pos, vertexCount);
-        r.pos += vertexCount;
     }
     std::vector<uint32_t> cellOffsets, cellEdges;
     if (cellCount > 0u) {
         if (cellCount == UINT32_MAX || !r.canCount(cellCount + 1u, 4u)) {
-            setLastError("Malformed SEP1 cell offsets");
+            setLastError("Malformed SEP2 cell offsets");
             return 0u;
         }
         cellOffsets.resize(static_cast<size_t>(cellCount) + 1u);
@@ -4229,7 +4352,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_edit_plan_v1(const uint8_t* ptr, ui
         r.pos += cellOffsets.size() * 4u;
         const uint32_t totalCellEdges = cellOffsets.back();
         if (!r.canCount(totalCellEdges, 4u)) {
-            setLastError("Malformed SEP1 cell edges");
+            setLastError("Malformed SEP2 cell edges");
             return 0u;
         }
         cellEdges.resize(totalCellEdges);
@@ -4245,18 +4368,18 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_edit_plan_v1(const uint8_t* ptr, ui
     uint32_t nReqH = 0u;
     if (!r.u8v(explicitMask) || !r.u32Vec(reqV) || !r.u32Vec(reqS) || !r.u32Vec(reqC) ||
         !r.u32v(nReqH) || !r.canCount(nReqH, 5u)) {
-        setLastError("Malformed SEP1 request arrays");
+        setLastError("Malformed SEP2 request arrays");
         return 0u;
     }
     reqH.resize(nReqH);
     for (uint32_t i = 0; i < nReqH; ++i) {
         if (!r.u32v(reqH[i].index) || !r.u8v(reqH[i].kind)) {
-            setLastError("Malformed SEP1 handle array");
+            setLastError("Malformed SEP2 handle array");
             return 0u;
         }
     }
     if (!r.u32Vec(selV) || !r.u32Vec(selS) || !r.u32Vec(selC) || r.pos != r.len) {
-        setLastError("Malformed SEP1 selection arrays");
+        setLastError("Malformed SEP2 selection arrays");
         return 0u;
     }
 
@@ -4293,12 +4416,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_edit_plan_v1(const uint8_t* ptr, ui
         outV = std::move(plan.vertices);
         break;
     }
-    case 2u: { // TangentMenu (reqV = targetVerts, selV = chosenVerts, reqH/sel handles resolved first if passed)
-        if (topo.segEnds.size() != topo.segFlags.size() || topo.vertFreeFlags.size() != topo.vertexCount) {
-            status = Status::InvalidArgument;
-            err = "Malformed spline topology";
-            break;
-        }
+    case 2u: { // TangentMenu
         const auto ms = classifyTangentMenu(topo, reqV, selV);
         if (ms.showHard)  outFlags |= 32u;
         if (ms.showSoft)  outFlags |= 64u;
@@ -4343,9 +4461,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_edit_plan_v1(const uint8_t* ptr, ui
         outS = std::move(plan.segments);
         break;
     }
-    default:
-        setLastError("Unknown SEP1 op");
-        return 0u;
     }
 
     U4oBinWriter w;

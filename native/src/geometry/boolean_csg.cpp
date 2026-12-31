@@ -1049,7 +1049,7 @@ PlanarCache buildPlanarCacheFast(const PreparedMesh& m, const PreparedMesh* othe
             u32 cur = si;
             const u32 start = bdA[cur];
             bool closed = false;
-            for (u32 guard = 0; guard <= bdn && !bdUsed[cur]; ++guard) {
+            while (!bdUsed[cur]) {
                 bdUsed[cur] = 1;
                 loopStore.push_back(cur);
                 const u32 v = bdB[cur];
@@ -1782,86 +1782,11 @@ struct ArrSegment {
     u32 a = 0;
     u32 b = 0;
     u32 mask = 0;
-    int leftA = -1;
-    int leftB = -1;
-    bool confA = false;
-    bool confB = false;
-    std::vector<int> bDirs;
 };
-
-struct NodeEdgesResult {
-    std::vector<ArrNode> nodes;
-    std::vector<ArrSegment> segments;
-    f64 eps2 = 0.0;
-    f64 eps = 0.0;
-};
-
-NodeEdgesResult nodeEdges(const std::vector<CoplanarEdge2D>& edges, f64 scale) {
-    const f64 eps = std::max(1e-14, scale * 1e-12);
-    const f64 eps2 = std::max(1e-30, scale * scale * 1e-24);
-    ArrNodeFactory N(eps, eps2);
-    std::vector<std::vector<std::pair<f64, u32>>> cuts(edges.size());
-    for (size_t e = 0; e < edges.size(); ++e) {
-        const u32 a = N.add(edges[e].p);
-        const u32 b = N.add(edges[e].q);
-        cuts[e].push_back({0.0, a});
-        cuts[e].push_back({1.0, b});
-    }
-    auto addCut = [&](u32 e, f64 t, Pt2 p) {
-        if (t < -eps || t > 1.0 + eps) return;
-        cuts[e].push_back({std::max(0.0, std::min(1.0, t)), N.add(p)});
-    };
-    nodeEdgeIntersections(edges, eps, eps2, addCut);
-
-    std::unordered_map<u64, size_t> segMap;
-    std::vector<ArrSegment> segments;
-    for (size_t e = 0; e < edges.size(); ++e) {
-        auto& ce = cuts[e];
-        std::stable_sort(ce.begin(), ce.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
-        std::vector<std::pair<f64, u32>> q;
-        for (const auto& x : ce) {
-            if (q.empty() || x.second != q.back().second) q.push_back(x);
-        }
-        for (const auto& x : q) {
-            auto& inc = N.nodes[x.second].inc;
-            if (std::find(inc.begin(), inc.end(), static_cast<u32>(e)) == inc.end()) {
-                inc.push_back(static_cast<u32>(e));
-            }
-        }
-        for (size_t k = 1; k < q.size(); ++k) {
-            const u32 u = q[k - 1].second, v = q[k].second;
-            if (u == v) continue;
-            const u64 k2 = packUndirected(u, v);
-            auto it = segMap.find(k2);
-            size_t si = 0;
-            if (it == segMap.end()) {
-                si = segments.size();
-                segMap.emplace(k2, si);
-                ArrSegment s{};
-                s.a = u; s.b = v;
-                segments.push_back(std::move(s));
-            } else {
-                si = it->second;
-            }
-            auto& s = segments[si];
-            const auto& src = edges[e];
-            const bool same = (s.a == u && s.b == v);
-            s.mask |= (1u << src.owner);
-            const int dir = same ? 1 : 0;
-            if (src.owner == 0) {
-                if (s.leftA < 0) s.leftA = dir;
-                else if (s.leftA != dir) s.confA = true;
-            } else {
-                s.bDirs.push_back(dir);
-            }
-        }
-    }
-    return {std::move(N.nodes), std::move(segments), eps2, eps};
-}
 
 struct NodeArrangementResult {
     std::vector<ArrNode> nodes;
-    std::vector<std::pair<u32, u32>> seg;
+    std::vector<ArrSegment> segments;
     f64 eps2 = 0.0;
 };
 
@@ -1880,20 +1805,19 @@ NodeArrangementResult nodeArrangement(const std::vector<CoplanarEdge2D>& edges, 
     };
     nodeEdgeIntersections(edges, eps, eps2, addCut);
 
-    std::vector<std::pair<u32, u32>> seg;
-    std::unordered_set<u64> seen;
+    // One arrangement owns the constrained triangulation and display seams.
+    // Bit 2 marks a transverse cut. Only contour ownership affects the display.
+    std::vector<ArrSegment> seg;
+    std::unordered_map<u64, size_t> unique;
     for (size_t e = 0; e < edges.size(); ++e) {
         auto& ce = cuts[e];
         std::stable_sort(ce.begin(), ce.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
-        std::vector<std::pair<f64, u32>> q;
-        for (const auto& x : ce) {
-            if (q.empty() || x.second != q.back().second) q.push_back(x);
-        }
-        for (size_t k = 1; k < q.size(); ++k) {
-            const u32 a = q[k - 1].second, b = q[k].second;
+        for (size_t k = 1; k < ce.size(); ++k) {
+            const u32 a = ce[k-1].second, b = ce[k].second;
             if (a == b) continue;
-            const u64 k2 = packUndirected(a, b);
-            if (seen.insert(k2).second) seg.push_back({a, b});
+            const auto [it, added] = unique.try_emplace(packUndirected(a, b), seg.size());
+            if (added) seg.push_back({a, b, 0u});
+            seg[it->second].mask |= 1u << edges[e].owner;
         }
     }
     return {std::move(N.nodes), std::move(seg), eps2};
@@ -1968,17 +1892,18 @@ struct DisplaySeg2D {
     int owner = 0;
 };
 
-std::vector<DisplaySeg2D> displayCandidateSegments(const NodeEdgesResult& ar,
+std::vector<DisplaySeg2D> displayCandidateSegments(const NodeArrangementResult& ar,
                                                    const std::vector<Patch2D>& pa,
                                                    const std::vector<Patch2D>& pb,
                                                    Op op) {
     std::vector<DisplaySeg2D> out;
     for (const auto& s : ar.segments) {
-        if (s.mask != 1u && s.mask != 2u) continue;
+        const u32 mask = s.mask & 3u;
+        if (mask != 1u && mask != 2u) continue;
         const auto& A = ar.nodes[s.a];
         const auto& B = ar.nodes[s.b];
         const Pt2 mid{(A.x + B.x) * 0.5, (A.y + B.y) * 0.5};
-        if (s.mask == 1u) {
+        if (mask == 1u) {
             if (op == Op::Difference || !inUnion(mid, pb, ar.eps2)) continue;
             out.push_back({s.a, s.b, 0});
         } else {
@@ -2054,243 +1979,6 @@ std::vector<DisplaySeg2D> mergeCollinearDisplay(const std::vector<ArrNode>& node
     return result;
 }
 
-f64 areaLoop(const std::vector<ArrNode>& nodes, const std::vector<u32>& L) {
-    f64 a = 0.0;
-    const size_t n = L.size();
-    for (size_t i = 0; i < n; ++i) {
-        const auto& p = nodes[L[i]];
-        const auto& q = nodes[L[(i + 1) % n]];
-        a += p.x * q.y - p.y * q.x;
-    }
-    return a * 0.5;
-}
-
-Pt2 centroidLoop(const std::vector<ArrNode>& nodes, const std::vector<u32>& L) {
-    f64 x = 0.0, y = 0.0;
-    for (u32 i : L) {
-        x += nodes[i].x;
-        y += nodes[i].y;
-    }
-    return {x / static_cast<f64>(L.size()), y / static_cast<f64>(L.size())};
-}
-
-struct DirEdge {
-    u32 a = 0;
-    u32 b = 0;
-    u32 mask = 0;
-    bool seamB = false;
-};
-
-bool extractLoops(const std::vector<ArrNode>& nodes, const std::vector<DirEdge>& dir,
-                  std::vector<std::vector<u32>>& loops) {
-    loops.clear();
-    std::vector<std::vector<u32>> out(nodes.size());
-    std::vector<u16> indeg(nodes.size(), 0);
-    for (u32 i = 0; i < dir.size(); ++i) {
-        out[dir[i].a].push_back(i);
-        ++indeg[dir[i].b];
-    }
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        if (out[i].size() != indeg[i] || out[i].size() > 1) return false;
-    }
-    std::vector<u8> used(dir.size(), 0);
-    for (u32 r = 0; r < dir.size(); ++r) {
-        if (used[r]) continue;
-        std::vector<u32> L;
-        const u32 start = dir[r].a;
-        u32 e = r;
-        for (size_t guard = 0; guard <= dir.size(); ++guard) {
-            if (used[e]) return false;
-            used[e] = 1;
-            const auto& z = dir[e];
-            L.push_back(z.a);
-            if (z.b == start) break;
-            const auto& nx = out[z.b];
-            if (nx.size() != 1 || guard == dir.size()) return false;
-            e = nx[0];
-        }
-        if (L.size() < 3) return false;
-        loops.push_back(std::move(L));
-    }
-    return true;
-}
-
-inline bool boolPred(int kind, bool a, bool b) {
-    switch (kind) {
-    case 0: return a || b;
-    case 1: return a && !b;
-    case 2: return a && b;
-    case 3: return a && !b;
-    case 4: return b && !a;
-    case 5: return a;
-    default: return false;
-    }
-}
-
-bool triangulateSimpleLoop(const std::vector<ArrNode>& nodes,
-                           const std::vector<u32>& L,
-                           std::vector<std::array<u32, 3>>& out) {
-    out.clear();
-    const size_t n = L.size();
-    if (n < 3) return false;
-    f64 scale = 1.0;
-    for (u32 id : L) {
-        const auto& q = nodes[id];
-        scale = std::max({scale, std::abs(q.x), std::abs(q.y)});
-    }
-    const f64 eps = scale * scale * 1e-14;
-    std::vector<u32> poly = L;
-    if (areaLoop(nodes, poly) < 0.0) std::reverse(poly.begin(), poly.end());
-
-    auto ori = [&](u32 a, u32 b, u32 c) -> f64 {
-        const auto& A = nodes[a];
-        const auto& B = nodes[b];
-        const auto& C = nodes[c];
-        return (B.x - A.x) * (C.y - A.y) - (B.y - A.y) * (C.x - A.x);
-    };
-    auto inTri2 = [&](u32 q, u32 a, u32 b, u32 c) -> bool {
-        const auto& Q = nodes[q];
-        const auto& A = nodes[a];
-        const auto& B = nodes[b];
-        const auto& C = nodes[c];
-        const f64 o0 = (B.x - A.x) * (Q.y - A.y) - (B.y - A.y) * (Q.x - A.x);
-        const f64 o1 = (C.x - B.x) * (Q.y - B.y) - (C.y - B.y) * (Q.x - B.x);
-        const f64 o2 = (A.x - C.x) * (Q.y - C.y) - (A.y - C.y) * (Q.x - C.x);
-        return o0 >= -eps && o1 >= -eps && o2 >= -eps;
-    };
-
-    std::vector<std::array<u32, 3>> removedList;
-    const size_t maxGuard = n * n * 4 + 32;
-    size_t guard = 0;
-    while (poly.size() > 3 && guard++ < maxGuard) {
-        bool cut = false;
-        const size_t m = poly.size();
-        for (size_t i = 0; i < m; ++i) {
-            const u32 a = poly[(i + m - 1) % m], b = poly[i], c = poly[(i + 1) % m];
-            if (ori(a, b, c) <= eps) continue;
-            bool blocked = false;
-            for (size_t j = 0; j < m; ++j) {
-                const u32 q = poly[j];
-                if (q != a && q != b && q != c && inTri2(q, a, b, c)) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if (!blocked) {
-                out.push_back({a, b, c});
-                poly.erase(poly.begin() + static_cast<std::ptrdiff_t>(i));
-                cut = true;
-                break;
-            }
-        }
-        if (!cut) {
-            i32 ci = -1;
-            for (size_t i = 0; i < m; ++i) {
-                const u32 a2 = poly[(i + m - 1) % m], b = poly[i], c2 = poly[(i + 1) % m];
-                if (std::abs(ori(a2, b, c2)) <= eps) {
-                    ci = static_cast<i32>(i);
-                    break;
-                }
-            }
-            if (ci < 0) return false;
-            const size_t cui = static_cast<size_t>(ci);
-            const u32 removed = poly[cui];
-            const u32 a = poly[(cui + m - 1) % m];
-            const u32 c = poly[(cui + 1) % m];
-            poly.erase(poly.begin() + static_cast<std::ptrdiff_t>(cui));
-            removedList.push_back({removed, a, c});
-        }
-    }
-    if (poly.size() != 3 || ori(poly[0], poly[1], poly[2]) <= eps) return false;
-    out.push_back({poly[0], poly[1], poly[2]});
-
-    for (i64 ri = static_cast<i64>(removedList.size()) - 1; ri >= 0; --ri) {
-        const auto [q, a, c] = removedList[static_cast<size_t>(ri)];
-        i64 ti = -1;
-        for (size_t i = 0; i < out.size(); ++i) {
-            const auto& t2 = out[i];
-            for (int e = 0; e < 3; ++e) {
-                const u32 u = t2[e], v = t2[(e + 1) % 3];
-                if ((u == a && v == c) || (u == c && v == a)) {
-                    ti = static_cast<i64>(i);
-                    break;
-                }
-            }
-            if (ti >= 0) break;
-        }
-        if (ti < 0) return false;
-        const auto t = out[static_cast<size_t>(ti)];
-        u32 x = kU32Max;
-        for (u32 v : t) if (v != a && v != c) { x = v; break; }
-        if (x == kU32Max) return false;
-        out[static_cast<size_t>(ti)] = {a, q, x};
-        out.push_back({q, c, x});
-        auto& t0 = out[static_cast<size_t>(ti)];
-        if (ori(t0[0], t0[1], t0[2]) <= eps) std::swap(t0[1], t0[2]);
-        auto& nt = out.back();
-        if (ori(nt[0], nt[1], nt[2]) <= eps) std::swap(nt[1], nt[2]);
-    }
-    return true;
-}
-
-std::vector<DirEdge> selectBoundary(NodeEdgesResult& ar,
-                                    const std::vector<Patch2D>& pa,
-                                    const std::vector<Patch2D>& pb,
-                                    int kind,
-                                    bool orient3,
-                                    f64 scale) {
-    std::vector<DirEdge> dir;
-    const f64 eps2 = std::max(ar.eps2, scale * scale * 1e-22);
-    for (auto& s : ar.segments) {
-        if (s.mask & 2u) {
-            int val = -1;
-            bool conf = false;
-            for (int d : s.bDirs) {
-                const int z = orient3 ? d : 1 - d;
-                if (val < 0) val = z;
-                else if (val != z) conf = true;
-            }
-            s.leftB = val;
-            s.confB = conf;
-        }
-        const auto& A = ar.nodes[s.a];
-        const auto& B = ar.nodes[s.b];
-        const Pt2 mid{(A.x + B.x) * 0.5, (A.y + B.y) * 0.5};
-        bool la = false, ra = false, lb = false, rb = false;
-        if ((s.mask & 1u) && !s.confA) {
-            la = s.leftA != 0;
-            ra = !la;
-        } else {
-            const f64 dx = B.x - A.x, dy = B.y - A.y;
-            const f64 L = std::hypot(dx, dy);
-            const f64 h = std::min(L * 0.1, std::max(scale * 1e-10, L * 1e-6));
-            const f64 nx = L > 0.0 ? -dy / L : 0.0;
-            const f64 ny = L > 0.0 ? dx / L : 0.0;
-            la = inUnion({mid.x + nx * h, mid.y + ny * h}, pa, eps2);
-            ra = inUnion({mid.x - nx * h, mid.y - ny * h}, pa, eps2);
-        }
-        if ((s.mask & 2u) && !s.confB) {
-            lb = s.leftB != 0;
-            rb = !lb;
-        } else {
-            const f64 dx = B.x - A.x, dy = B.y - A.y;
-            const f64 L = std::hypot(dx, dy);
-            const f64 h = std::min(L * 0.1, std::max(scale * 1e-10, L * 1e-6));
-            const f64 nx = L > 0.0 ? -dy / L : 0.0;
-            const f64 ny = L > 0.0 ? dx / L : 0.0;
-            lb = inUnion({mid.x + nx * h, mid.y + ny * h}, pb, eps2);
-            rb = inUnion({mid.x - nx * h, mid.y - ny * h}, pb, eps2);
-        }
-        const bool l = boolPred(kind, la, lb);
-        const bool r = boolPred(kind, ra, rb);
-        if (l == r) continue;
-        const bool seamB = (s.mask & 2u) != 0;
-        if (l) dir.push_back({s.a, s.b, s.mask, seamB});
-        else dir.push_back({s.b, s.a, s.mask, seamB});
-    }
-    return dir;
-}
-
 struct CoplanarVertex {
     int kind = 0; // 0=SourceVertexA, 1=SourceVertexB, 2=FeaturePair, 3=ApproxPos
     u32 sourceVertex = 0;
@@ -2320,188 +2008,7 @@ struct CoplanarOutput {
     std::vector<u32> displaySeamIndices;
     std::vector<CoplanarCandidateGroup> candidateGroups;
     std::vector<u32> triCandidateGroup; // one per triangle in indices
-    bool ambiguous = false;
 };
-
-template <typename EmitFn>
-bool triangulateLoops(const std::vector<ArrNode>& nodes,
-                      const std::vector<std::vector<u32>>& loops,
-                      bool flip,
-                      EmitFn&& emit,
-                      CoplanarOutput& out) {
-    std::vector<std::vector<u32>> outer, holes;
-    for (const auto& L : loops) {
-        const f64 a = areaLoop(nodes, L);
-        if (std::abs(a) < 1e-20) return false;
-        if (a > 0.0) outer.push_back(L);
-        else holes.push_back(L);
-    }
-    if (outer.empty() && !loops.empty()) return false;
-    std::vector<std::vector<const std::vector<u32>*>> assigns(outer.size());
-    for (const auto& H : holes) {
-        const Pt2 q = centroidLoop(nodes, H);
-        i32 best = -1;
-        f64 bestArea = kInf;
-        for (size_t i = 0; i < outer.size(); ++i) {
-            std::vector<Pt2> poly;
-            poly.reserve(outer[i].size());
-            for (u32 id : outer[i]) poly.push_back({nodes[id].x, nodes[id].y});
-            if (loopClass(q, poly, 1e-28) >= 0) {
-                const f64 a = std::abs(areaLoop(nodes, outer[i]));
-                if (a < bestArea) {
-                    bestArea = a;
-                    best = static_cast<i32>(i);
-                }
-            }
-        }
-        if (best < 0) return false;
-        assigns[static_cast<size_t>(best)].push_back(&H);
-    }
-
-    for (size_t oi = 0; oi < outer.size(); ++oi) {
-        const auto& O = outer[oi];
-        const auto& Hs = assigns[oi];
-        std::vector<std::array<u32, 3>> kept;
-        std::vector<u32> ids;
-        std::vector<Pt2> pts;
-
-        if (Hs.empty()) {
-            std::vector<std::array<u32, 3>> direct;
-            if (!triangulateSimpleLoop(nodes, O, direct)) return false;
-            ids = O;
-            std::unordered_map<u32, u32> loc;
-            loc.reserve(ids.size() * 2);
-            pts.reserve(ids.size());
-            for (u32 i = 0; i < ids.size(); ++i) {
-                loc[ids[i]] = i;
-                pts.push_back({nodes[ids[i]].x, nodes[ids[i]].y});
-            }
-            for (const auto& t : direct) {
-                auto ia = loc.find(t[0]), ib = loc.find(t[1]), ic = loc.find(t[2]);
-                if (ia == loc.end() || ib == loc.end() || ic == loc.end()) return false;
-                kept.push_back({ia->second, ib->second, ic->second});
-            }
-        } else {
-            std::unordered_map<u32, u32> local;
-            auto add = [&](u32 n) -> u32 {
-                auto it = local.find(n);
-                if (it != local.end()) return it->second;
-                const u32 i = static_cast<u32>(ids.size());
-                ids.push_back(n);
-                local.emplace(n, i);
-                return i;
-            };
-            std::vector<u32> o;
-            o.reserve(O.size());
-            for (u32 v : O) o.push_back(add(v));
-            std::vector<u32> seg;
-            for (const auto* H : Hs) {
-                for (size_t i = 0; i < H->size(); ++i) {
-                    seg.push_back(add((*H)[i]));
-                    seg.push_back(add((*H)[(i + 1) % H->size()]));
-                }
-            }
-            std::vector<f64> xy(ids.size() * 2);
-            pts.reserve(ids.size());
-            for (size_t i = 0; i < ids.size(); ++i) {
-                pts.push_back({nodes[ids[i]].x, nodes[ids[i]].y});
-                xy[i * 2] = nodes[ids[i]].x;
-                xy[i * 2 + 1] = nodes[ids[i]].y;
-            }
-            const PslgResult tr = triangulatePSLGCore(xy, o, seg);
-            if (!tr.ok) return false;
-            std::vector<Pt2> op;
-            op.reserve(O.size());
-            for (u32 id : O) op.push_back({nodes[id].x, nodes[id].y});
-            std::vector<std::vector<Pt2>> hp;
-            hp.reserve(Hs.size());
-            for (const auto* H : Hs) {
-                std::vector<Pt2> hpoly;
-                hpoly.reserve(H->size());
-                for (u32 id : *H) hpoly.push_back({nodes[id].x, nodes[id].y});
-                hp.push_back(std::move(hpoly));
-            }
-            for (const auto& t : tr.tris) {
-                const Pt2 c{
-                    (pts[t[0]].x + pts[t[1]].x + pts[t[2]].x) / 3.0,
-                    (pts[t[0]].y + pts[t[1]].y + pts[t[2]].y) / 3.0
-                };
-                if (loopClass(c, op, 1e-28) < 0) continue;
-                bool inHole = false;
-                for (const auto& H : hp) {
-                    if (loopClass(c, H, 1e-28) >= 0) {
-                        inHole = true;
-                        break;
-                    }
-                }
-                if (!inHole) kept.push_back(t);
-            }
-        }
-
-        f64 gotArea = 0.0;
-        for (const auto& t : kept) {
-            const Pt2 a = pts[t[0]], b = pts[t[1]], z = pts[t[2]];
-            gotArea += std::abs((b.x - a.x) * (z.y - a.y) - (b.y - a.y) * (z.x - a.x)) * 0.5;
-        }
-        f64 wantArea = std::abs(areaLoop(nodes, O));
-        for (const auto* H : Hs) wantArea -= std::abs(areaLoop(nodes, *H));
-        const f64 tol = std::max(1e-12, wantArea * 1e-10);
-        if (std::abs(gotArea - wantArea) > tol) return false;
-
-        for (const auto& t : kept) {
-            const i32 a = emit(ids[t[0]]);
-            const i32 b = emit(ids[t[1]]);
-            const i32 c0 = emit(ids[t[2]]);
-            if (a < 0 || b < 0 || c0 < 0) return false;
-            if (flip) {
-                out.indices.push_back(static_cast<u32>(a));
-                out.indices.push_back(static_cast<u32>(c0));
-                out.indices.push_back(static_cast<u32>(b));
-            } else {
-                out.indices.push_back(static_cast<u32>(a));
-                out.indices.push_back(static_cast<u32>(b));
-                out.indices.push_back(static_cast<u32>(c0));
-            }
-        }
-    }
-    return true;
-}
-
-bool buildCoplanarDisplaySeam(const PreparedMesh& A, const PreparedMesh& B,
-                              const PlanarCache& ca, const PlanarCache& cb,
-                              Op op, const std::vector<CoplanarPair>& pairs,
-                              std::vector<f64>& outPos, std::vector<u32>& outIdx) {
-    outPos.clear();
-    outIdx.clear();
-    if (pairs.empty()) return true;
-    for (const auto& G : groupPairs(pairs, ca, cb)) {
-        if (!G.valid || G.aids.empty() || G.bids.empty()) return false;
-        PlaneFrame F{};
-        if (!buildPatchFrame(A, ca.patches[G.aids[0]], ca.normal[G.aids[0]], F)) return false;
-        std::vector<Patch2D> pa, pb;
-        for (u32 id : G.aids) pa.push_back(projectPatch2(A, ca.patches[id], F));
-        for (u32 id : G.bids) pb.push_back(projectPatch2(B, cb.patches[id], F));
-        std::vector<CoplanarEdge2D> edges;
-        for (u32 id : G.aids) addPatchEdges(A, ca.patches[id], F, 0, id, edges);
-        for (u32 id : G.bids) addPatchEdges(B, cb.patches[id], F, 1, id, edges);
-        f64 scale = 1.0;
-        for (const auto& e : edges) {
-            scale = std::max({scale, std::abs(e.p.x), std::abs(e.p.y), std::abs(e.q.x), std::abs(e.q.y)});
-        }
-        auto ar = nodeEdges(edges, scale);
-        auto display = mergeCollinearDisplay(ar.nodes, displayCandidateSegments(ar, pa, pb, op));
-        for (const auto& e : display) {
-            const u32 base = static_cast<u32>(outPos.size() / 3);
-            const auto a3 = unprojPlane(F, {ar.nodes[e.a].x, ar.nodes[e.a].y});
-            const auto b3 = unprojPlane(F, {ar.nodes[e.b].x, ar.nodes[e.b].y});
-            outPos.push_back(a3[0]); outPos.push_back(a3[1]); outPos.push_back(a3[2]);
-            outPos.push_back(b3[0]); outPos.push_back(b3[1]); outPos.push_back(b3[2]);
-            outIdx.push_back(base);
-            outIdx.push_back(base + 1);
-        }
-    }
-    return true;
-}
 
 void sortUniqueU32(std::vector<u32>& v) {
     std::sort(v.begin(), v.end());
@@ -2521,165 +2028,19 @@ struct SplitKeyHash {
     }
 };
 
-bool resolveCoplanarFast(const PreparedMesh& A, const PreparedMesh& B,
-                         const PlanarCache& ca, const PlanarCache& cb,
-                         Op op, const std::vector<CoplanarPair>& pairs,
-                         CoplanarOutput& out) {
-    out = CoplanarOutput{};
-    if (pairs.empty()) return true;
-    for (const auto& G : groupPairs(pairs, ca, cb)) {
-        if (!G.valid || G.aids.empty() || G.bids.empty()) return false;
-        PlaneFrame F{};
-        if (!buildPatchFrame(A, ca.patches[G.aids[0]], ca.normal[G.aids[0]], F)) return false;
-        std::vector<Patch2D> pa, pb;
-        std::vector<CoplanarEdge2D> edges;
-        CoplanarCandidateGroup candGrp{};
-        for (u32 id : G.aids) {
-            pa.push_back(projectPatch2(A, ca.patches[id], F));
-            for (u32 f : ca.patches[id].faces) {
-                out.consumedFacesA.push_back(f);
-                candGrp.facesA.push_back(f);
-            }
-            addPatchEdges(A, ca.patches[id], F, 0, id, edges);
-        }
-        for (u32 id : G.bids) {
-            pb.push_back(projectPatch2(B, cb.patches[id], F));
-            for (u32 f : cb.patches[id].faces) {
-                out.consumedFacesB.push_back(f);
-                candGrp.facesB.push_back(f);
-            }
-            addPatchEdges(B, cb.patches[id], F, 1, id, edges);
-        }
-        const u32 candGrpId = static_cast<u32>(out.candidateGroups.size());
-        out.candidateGroups.push_back(std::move(candGrp));
-
-        f64 scale = 1.0;
-        for (const auto& e : edges) {
-            scale = std::max({scale, std::abs(e.p.x), std::abs(e.p.y), std::abs(e.q.x), std::abs(e.q.y)});
-        }
-        auto ar = nodeEdges(edges, scale);
-        std::vector<i32> emitCache(ar.nodes.size(), -1);
-        std::unordered_set<SplitKey, SplitKeyHash> splitSeen;
-
-        auto display = mergeCollinearDisplay(ar.nodes, displayCandidateSegments(ar, pa, pb, op));
-        for (const auto& e : display) {
-            const u32 base = static_cast<u32>(out.displaySeamPositions.size() / 3);
-            const auto a3 = unprojPlane(F, {ar.nodes[e.a].x, ar.nodes[e.a].y});
-            const auto b3 = unprojPlane(F, {ar.nodes[e.b].x, ar.nodes[e.b].y});
-            out.displaySeamPositions.push_back(a3[0]); out.displaySeamPositions.push_back(a3[1]); out.displaySeamPositions.push_back(a3[2]);
-            out.displaySeamPositions.push_back(b3[0]); out.displaySeamPositions.push_back(b3[1]); out.displaySeamPositions.push_back(b3[2]);
-            out.displaySeamIndices.push_back(base);
-            out.displaySeamIndices.push_back(base + 1);
-        }
-
-        auto emitNode = [&](u32 ni) -> i32 {
-            if (emitCache[ni] >= 0) return emitCache[ni];
-            const auto& p = ar.nodes[ni];
-            const Pt2 pt{p.x, p.y};
-            i32 va = -1, vb = -1;
-            const CoplanarEdge2D* Ea = nullptr;
-            const CoplanarEdge2D* Eb = nullptr;
-            for (u32 i : p.inc) {
-                const auto& e = edges[i];
-                const f64 t = segD2(pt, e.p, e.q).t;
-                if (e.owner == 0) {
-                    Ea = &e;
-                    if (std::abs(t) < 1e-9) va = static_cast<i32>(e.a);
-                    else if (std::abs(t - 1.0) < 1e-9) va = static_cast<i32>(e.b);
-                } else {
-                    Eb = &e;
-                    if (std::abs(t) < 1e-9) vb = static_cast<i32>(e.a);
-                    else if (std::abs(t - 1.0) < 1e-9) vb = static_cast<i32>(e.b);
-                }
-            }
-            const auto xyz = unprojPlane(F, pt);
-            CoplanarVertex r{};
-            if (va >= 0 && vb >= 0) {
-                r.kind = 2;
-                r.featurePair = {xyz, {0, static_cast<u32>(va)}, {0, static_cast<u32>(vb)}, true};
-            } else if (va >= 0 && Eb) {
-                r.kind = 2;
-                r.featurePair = {xyz, {0, static_cast<u32>(va)}, {1, Eb->id}, true};
-            } else if (vb >= 0 && Ea) {
-                r.kind = 2;
-                r.featurePair = {xyz, {1, Ea->id}, {0, static_cast<u32>(vb)}, true};
-            } else if (Ea && Eb) {
-                r.kind = 2;
-                r.featurePair = {xyz, {1, Ea->id}, {1, Eb->id}, true};
-            } else if (va >= 0) {
-                r.kind = 0;
-                r.sourceVertex = static_cast<u32>(va);
-            } else if (vb >= 0) {
-                r.kind = 1;
-                r.sourceVertex = static_cast<u32>(vb);
-            } else {
-                return -1;
-            }
-            const u32 id = static_cast<u32>(out.vertices.size());
-            out.vertices.push_back(r);
-            emitCache[ni] = static_cast<i32>(id);
-            for (u32 i : p.inc) {
-                const auto& e = edges[i];
-                const f64 t = segD2(pt, e.p, e.q).t;
-                if (t > 1e-9 && t < 1.0 - 1e-9) {
-                    const SplitKey sk{e.owner, e.id, id};
-                    if (splitSeen.insert(sk).second) {
-                        out.edgeSplits.push_back({e.owner, e.id, id});
-                    }
-                }
-            }
-            return static_cast<i32>(id);
-        };
-
-        auto pass = [&](int kind, bool flip) -> bool {
-            const auto dir = selectBoundary(ar, pa, pb, kind, G.orient, scale);
-            std::vector<std::vector<u32>> loops;
-            if (!extractLoops(ar.nodes, dir, loops)) return false;
-            const size_t start = out.indices.size() / 3;
-            if (!triangulateLoops(ar.nodes, loops, flip, emitNode, out)) return false;
-            const size_t end = out.indices.size() / 3;
-            for (size_t i = start; i < end; ++i) out.triCandidateGroup.push_back(candGrpId);
-            for (const auto& e : dir) {
-                if (e.seamB) {
-                    const i32 a = emitNode(e.a), b = emitNode(e.b);
-                    if (a >= 0 && b >= 0 && a != b) {
-                        out.seamAtoms.push_back({static_cast<u32>(a), static_cast<u32>(b)});
-                    }
-                }
-            }
-            return true;
-        };
-
-        if (G.orient) {
-            const int kind = (op == Op::Union) ? 0 : (op == Op::Difference ? 1 : 2);
-            if (!pass(kind, false)) return false;
-        } else if (op == Op::Union) {
-            if (!pass(3, false)) return false;
-            if (!pass(4, true)) return false;
-        } else if (op == Op::Difference) {
-            if (!pass(5, false)) return false;
-        }
-    }
-    sortUniqueU32(out.consumedFacesA);
-    sortUniqueU32(out.consumedFacesB);
-    return true;
-}
-
 inline bool boolOcc(Op op, bool a, bool b) {
     if (op == Op::Union) return a || b;
     if (op == Op::Difference) return a && !b;
     return a && b;
 }
 
-bool resolveCoplanarGeneric(const PreparedMesh& A, const PreparedMesh& B,
+bool resolveCoplanar(const PreparedMesh& A, const PreparedMesh& B,
                             const PlanarCache& ca, const PlanarCache& cb,
                             Op op, const std::vector<CoplanarPair>& pairs,
-                            const HitRecords* hits,
+                            const HitRecords& hits,
                             CoplanarOutput& out) {
-    out = CoplanarOutput{};
-    if (pairs.empty()) return true;
     std::unordered_set<u32> allConsA, allConsB;
-    if (hits && hits->count) {
+    if (hits.count) {
         for (const auto& pr : pairs) {
             for (u32 f : ca.patches[pr.patchA].faces) allConsA.insert(f);
             for (u32 f : cb.patches[pr.patchB].faces) allConsB.insert(f);
@@ -2716,16 +2077,16 @@ bool resolveCoplanarGeneric(const PreparedMesh& A, const PreparedMesh& B,
         out.candidateGroups.push_back(std::move(candGrp));
 
         bool hasTransA = false, hasTransB = false;
-        if (hits && hits->count) {
-            for (u32 hi = 0; hi < hits->count; ++hi) {
-                const u32 fa = A.triFace[hits->triA[hi]];
-                const u32 fb = B.triFace[hits->triB[hi]];
+        if (hits.count) {
+            for (u32 hi = 0; hi < hits.count; ++hi) {
+                const u32 fa = A.triFace[hits.triA[hi]];
+                const u32 fb = B.triFace[hits.triB[hi]];
                 const bool inGA = gSetA.contains(fa) && !allConsB.contains(fb);
                 const bool inGB = gSetB.contains(fb) && !allConsA.contains(fa);
                 if (!inGA && !inGB) continue;
                 const u32 h0 = hi * 2, h1 = hi * 2 + 1;
-                const Pt2 p0 = projPlane(F, hits->pos, h0);
-                const Pt2 p1 = projPlane(F, hits->pos, h1);
+                const Pt2 p0 = projPlane(F, hits.pos, h0);
+                const Pt2 p1 = projPlane(F, hits.pos, h1);
                 if (std::hypot(p1.x - p0.x, p1.y - p0.y) <= 1e-12) continue;
                 if (inGA) hasTransB = true;
                 if (inGB) hasTransA = true;
@@ -2740,15 +2101,15 @@ bool resolveCoplanarGeneric(const PreparedMesh& A, const PreparedMesh& B,
                 te.loY = std::min(p0.y, p1.y);
                 te.hiY = std::max(p0.y, p1.y);
                 te.fp0 = {
-                    {hits->pos[static_cast<size_t>(h0) * 3], hits->pos[static_cast<size_t>(h0) * 3 + 1], hits->pos[static_cast<size_t>(h0) * 3 + 2]},
-                    {hits->kindA[h0], hits->idA[h0]},
-                    {hits->kindB[h0], hits->idB[h0]},
+                    {hits.pos[static_cast<size_t>(h0) * 3], hits.pos[static_cast<size_t>(h0) * 3 + 1], hits.pos[static_cast<size_t>(h0) * 3 + 2]},
+                    {hits.kindA[h0], hits.idA[h0]},
+                    {hits.kindB[h0], hits.idB[h0]},
                     true
                 };
                 te.fp1 = {
-                    {hits->pos[static_cast<size_t>(h1) * 3], hits->pos[static_cast<size_t>(h1) * 3 + 1], hits->pos[static_cast<size_t>(h1) * 3 + 2]},
-                    {hits->kindA[h1], hits->idA[h1]},
-                    {hits->kindB[h1], hits->idB[h1]},
+                    {hits.pos[static_cast<size_t>(h1) * 3], hits.pos[static_cast<size_t>(h1) * 3 + 1], hits.pos[static_cast<size_t>(h1) * 3 + 2]},
+                    {hits.kindA[h1], hits.idA[h1]},
+                    {hits.kindB[h1], hits.idB[h1]},
                     true
                 };
                 edges.push_back(te);
@@ -2760,6 +2121,17 @@ bool resolveCoplanarGeneric(const PreparedMesh& A, const PreparedMesh& B,
             scale = std::max({scale, std::abs(e.p.x), std::abs(e.p.y), std::abs(e.q.x), std::abs(e.q.y)});
         }
         auto ar = nodeArrangement(edges, scale);
+        auto display = mergeCollinearDisplay(ar.nodes, displayCandidateSegments(ar, pa, pb, op));
+        for (const auto& e : display) {
+            const u32 base = static_cast<u32>(out.displaySeamPositions.size() / 3);
+            const auto a3 = unprojPlane(F, {ar.nodes[e.a].x, ar.nodes[e.a].y});
+            const auto b3 = unprojPlane(F, {ar.nodes[e.b].x, ar.nodes[e.b].y});
+            out.displaySeamPositions.push_back(a3[0]); out.displaySeamPositions.push_back(a3[1]); out.displaySeamPositions.push_back(a3[2]);
+            out.displaySeamPositions.push_back(b3[0]); out.displaySeamPositions.push_back(b3[1]); out.displaySeamPositions.push_back(b3[2]);
+            out.displaySeamIndices.push_back(base);
+            out.displaySeamIndices.push_back(base + 1);
+        }
+
         auto& nodes = ar.nodes;
         f64 minx = kInf, miny = kInf, maxx = -kInf, maxy = -kInf;
         for (const auto& p : nodes) {
@@ -2782,10 +2154,10 @@ bool resolveCoplanarGeneric(const PreparedMesh& A, const PreparedMesh& B,
         }
         const std::array<u32, 4> outer = {base, base + 1, base + 2, base + 3};
         std::vector<u32> segFlat;
-        segFlat.reserve(ar.seg.size() * 2);
-        for (const auto& s : ar.seg) {
-            segFlat.push_back(s.first);
-            segFlat.push_back(s.second);
+        segFlat.reserve(ar.segments.size() * 2);
+        for (const auto& s : ar.segments) {
+            segFlat.push_back(s.a);
+            segFlat.push_back(s.b);
         }
         const PslgResult tr = triangulatePSLGCore(xy, outer, segFlat);
         if (!tr.ok) return false;
@@ -2959,77 +2331,6 @@ bool resolveCoplanarGeneric(const PreparedMesh& A, const PreparedMesh& B,
     sortUniqueU32(out.consumedFacesA);
     sortUniqueU32(out.consumedFacesB);
     return true;
-}
-
-bool resolveCoplanar2(const PreparedMesh& A, const PreparedMesh& B,
-                      const PlanarCache& ca, const PlanarCache& cb,
-                      Op op, const std::vector<CoplanarPair>& pairs,
-                      const HitRecords* hits,
-                      CoplanarOutput& out) {
-    bool hasPiercing = false;
-    if (hits && hits->count && !pairs.empty()) {
-        std::unordered_set<u32> consA, consB;
-        for (const auto& pair : pairs) {
-            for (u32 f : ca.patches[pair.patchA].faces) consA.insert(f);
-            for (u32 f : cb.patches[pair.patchB].faces) consB.insert(f);
-        }
-        for (u32 i = 0; i < hits->count; ++i) {
-            const u32 fa = A.triFace[hits->triA[i]];
-            const u32 fb = B.triFace[hits->triB[i]];
-            if ((consA.contains(fa) && !consB.contains(fb)) || (consB.contains(fb) && !consA.contains(fa))) {
-                hasPiercing = true;
-                break;
-            }
-        }
-    }
-
-    bool hasFirstMaterial = false;
-    u32 firstMaterial = 0;
-    bool splitMaterials = false;
-    if (!hasPiercing && (!A.faceMaterial.empty() || !B.faceMaterial.empty())) {
-        std::unordered_set<u32> seenA, seenB;
-        for (const auto& pair : pairs) {
-            if (seenA.insert(pair.patchA).second) {
-                for (u32 f : ca.patches[pair.patchA].faces) {
-                    const u32 m = f < A.faceMaterial.size() ? A.faceMaterial[f] : 0u;
-                    if (!hasFirstMaterial) { hasFirstMaterial = true; firstMaterial = m; }
-                    else if (m != firstMaterial) { splitMaterials = true; break; }
-                }
-                if (splitMaterials) break;
-            }
-            if (seenB.insert(pair.patchB).second) {
-                for (u32 f : cb.patches[pair.patchB].faces) {
-                    const u32 m = f < B.faceMaterial.size() ? B.faceMaterial[f] : 0u;
-                    if (!hasFirstMaterial) { hasFirstMaterial = true; firstMaterial = m; }
-                    else if (m != firstMaterial) { splitMaterials = true; break; }
-                }
-                if (splitMaterials) break;
-            }
-        }
-    }
-
-    if (hasPiercing || splitMaterials) {
-        if (resolveCoplanarGeneric(A, B, ca, cb, op, pairs, hits, out)) {
-            std::vector<f64> dp;
-            std::vector<u32> di;
-            if (buildCoplanarDisplaySeam(A, B, ca, cb, op, pairs, dp, di)) {
-                out.displaySeamPositions = std::move(dp);
-                out.displaySeamIndices = std::move(di);
-            }
-            return true;
-        }
-    }
-    if (resolveCoplanarFast(A, B, ca, cb, op, pairs, out)) return true;
-    if (resolveCoplanarGeneric(A, B, ca, cb, op, pairs, hits, out)) {
-        std::vector<f64> dp;
-        std::vector<u32> di;
-        if (buildCoplanarDisplaySeam(A, B, ca, cb, op, pairs, dp, di)) {
-            out.displaySeamPositions = std::move(dp);
-            out.displaySeamIndices = std::move(di);
-        }
-        return true;
-    }
-    return false;
 }
 
 // ============================================================================
@@ -4670,7 +3971,7 @@ EvalRawOutput evaluatePreparedInternal(const PreparedMesh& A, const PreparedMesh
     CoplanarOutput cpOutData{};
     const CoplanarOutput* cpPtr = nullptr;
     if (!disc.coplanarPairs.empty()) {
-        if (!resolveCoplanar2(A, B, disc.planarA, disc.planarB, op, disc.coplanarPairs, &disc.hits, cpOutData)) {
+        if (!resolveCoplanar(A, B, disc.planarA, disc.planarB, op, disc.coplanarPairs, disc.hits, cpOutData)) {
             out.ambiguous = true;
             out.topologyValid = false;
             out.totalEvalMs = nowMs() - t0;

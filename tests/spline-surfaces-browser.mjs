@@ -377,14 +377,14 @@ export async function planarExtrudeChecks(page,{benchmark=false,baseline=false}=
   await call('scene.new');await call('view.set',{single:true,index:2,shading:'solid-isoparms',mode:'object'});
   const text='Frame O8B 0123456789 '.repeat(benchmark?32:16),limit=baseline?90000:5000;
   const source=await timed('Large Text cold generation',limit,()=>call('scene.create',{type:'text',params:{text}}));
-  check('Large Text exceeds the dense rail threshold',source.spline.segments>1000,source.spline);
+  check('Large Text exercises thousands of cubic spans',source.spline.segments>1000,source.spline);
   const owner=await timed('Large Text cold Extrude',limit,()=>call('scene.create',{type:'extrude',inputs:[source.hash],params:{offset:10}}));
   check('Planar Text builds finite native geometry',!owner.buildError&&owner.mesh?.triangles>0,owner.buildError);
   if(!baseline)check('Planar Text bypasses the patch evaluator',owner.evaluation.report.backend==='planar-extrude'&&owner.evaluation.report.diagnostics.directPlanar,owner.evaluation.report);
   const geometry=await mesh(owner.hash),startVolume=geometry.signedVolume;
   check('Large Text geometry is finite and indexed',geometry.finite&&geometry.indicesValid&&Math.abs(startVolume)>0,geometry);
-  const rails=await page.evaluate(id=>{const n=nodes.find(n=>n.nativeHash===id),data=FrameSpline.states.get(n.id).data,display=frameEngine.splineDisplays.get(id);return {cage:Object.keys(data.segments).length,shown:Object.keys(display.data.segments).length,rails:Object.values(display.data.segments).filter(e=>e.a.includes('bottom:')&&e.b.includes('top:')).length};},owner.hash);
-  if(!baseline)check('Dense Extrude hides rails and retains the conversion cage',rails.rails===0&&rails.cage>rails.shown,rails);
+  const rails=await page.evaluate(id=>{const n=nodes.find(n=>n.nativeHash===id),data=FrameSpline.states.get(n.id).data,display=frameEngine.splineDisplays.get(id);return {vertices:Object.keys(data.vertices).length,cage:Object.keys(data.segments).length,shown:Object.keys(display.data.segments).length,rails:Object.values(display.data.segments).filter(e=>e.a.includes('bottom:')&&e.b.includes('top:')).length};},owner.hash);
+  if(!baseline)check('Dense Extrude displays every editable rail',rails.rails>0&&rails.rails*2===rails.vertices&&rails.cage===rails.shown,rails);
   for(let i=0;i<3;i++){const offset=i===2?-13:11+i;await timed('Large Text Offset '+offset,baseline?90000:2000,()=>call('scene.update',{id:owner.hash,params:{offset}}));const next=await mesh(owner.hash);check('Offset '+offset+' preserves filled area and outward orientation',startVolume>0&&next.signedVolume>0&&Math.abs(next.signedVolume/startVolume-Math.abs(offset)/10)<1e-5,{before:startVolume,after:next.signedVolume});}
   await call('view.set',{focus:owner.hash});const frames=await call('diagnostics.frame',{frames:6});check('Large Text native CPU/GPU frame budgets',frames.timestampQueries&&frames.frames.every(f=>f.cpuMs<30&&f.gpuMs>0&&f.gpuMs<80),frames);
   await timed('Large Text repeated generation',limit,()=>call('scene.update',{id:source.hash,params:{text:text+'Frame O8B'}}));
@@ -428,7 +428,59 @@ export async function planarExtrudeChecks(page,{benchmark=false,baseline=false}=
   await timed('Fillet enters patch evaluator',2000,()=>call('scene.update',{id:generator.hash,params:{'start fillet':1}}));check('Nonzero fillet uses Spline Patch',(await state(generator.hash)).evaluation.report.backend!=='planar-extrude');await call('scene.update',{id:generator.hash,params:{'start fillet':0}});check('Removing fillet restores direct evaluation',(await state(generator.hash)).evaluation.report.backend==='planar-extrude');
   const cage=(await call('spline.inspect',{id:sq.hash})).data,first=Object.keys(cage.segments)[0];cage.segments[first].ha[2]=.01;await timed('Nonplanar handle enters patch evaluator',2500,()=>call('spline.replace',{id:sq.hash,data:cage}));check('A handle outside the plane invalidates direct Extrude',(await state(generator.hash)).evaluation.report.backend!=='planar-extrude');await call('edit.history',{action:'undo'});check('Undo restores planar handle eligibility',(await state(generator.hash)).evaluation.report.backend==='planar-extrude');
   await call('scene.new');const open=await call('scene.create',{type:'spline'}),openData=await page.evaluate(()=>{const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,false),a=K.addSplineVertex(d,[0,0,0]),b=K.addSplineVertex(d,[10,0,0]),c=K.addSplineVertex(d,[10,10,0]);K.addSplineSegment(d,q,a,b);K.addSplineSegment(d,q,b,c);return d;});await call('spline.replace',{id:open.hash,data:openData});const openEx=await timed('Open planar profile Extrude',1000,()=>call('scene.create',{type:'extrude',inputs:[open.hash],params:{offset:10}}));check('Open planar profile uses direct uncapped walls',openEx.evaluation.report.backend==='planar-extrude'&&openEx.mesh.triangles===4,openEx.evaluation);await call('scene.convert',{id:openEx.hash});check('Open profile Make Editable preserves uncapped walls',(await mesh(openEx.hash)).triangles===4);
-  await call('scene.new');const regular=async(count,x)=>page.evaluate(({count,x})=>{const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,true),ids=[];for(let i=0;i<count;i++){const a=i/count*Math.PI*2;ids.push(K.addSplineVertex(d,[x+50*Math.cos(a),50*Math.sin(a),0]));}for(let i=0;i<count;i++)K.addSplineSegment(d,q,ids[i],ids[(i+1)%count]);return d;},{count,x}),a=await call('scene.create',{type:'spline'}),b=await call('scene.create',{type:'spline'});await call('spline.replace',{id:a.hash,data:await regular(500,0)});await call('spline.replace',{id:b.hash,data:await regular(500,150)});const multi=await timed('1000-segment independent Extrude',1500,()=>call('scene.create',{type:'extrude',inputs:[a.hash,b.hash],params:{offset:10}})),shownRails=id=>page.evaluate(id=>Object.values(frameEngine.splineDisplays.get(id).data.segments).filter(e=>e.a.includes('bottom:')&&e.b.includes('top:')).length,id);check('Exactly 1000 total source segments retain rails',await shownRails(multi.hash)===1000);await timed('1001-segment source update',1500,async()=>call('spline.replace',{id:b.hash,data:await regular(501,150)}));check('Threshold sums segments across independent children',await shownRails(multi.hash)===0);await call('scene.convert',{id:multi.hash});const multiPatch=await state(multi.hash);check('Multiple direct children convert to independent source cages',multiPatch.sources.length===2&&!multiPatch.buildError,multiPatch);
+  await call('scene.new');const regular=async(count,x)=>page.evaluate(({count,x})=>{const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,true),ids=[];for(let i=0;i<count;i++){const a=i/count*Math.PI*2;ids.push(K.addSplineVertex(d,[x+50*Math.cos(a),50*Math.sin(a),0]));}for(let i=0;i<count;i++)K.addSplineSegment(d,q,ids[i],ids[(i+1)%count]);return d;},{count,x}),a=await call('scene.create',{type:'spline'}),b=await call('scene.create',{type:'spline'});await call('spline.replace',{id:a.hash,data:await regular(500,0)});
+  await call('spline.replace',{id:b.hash,data:await regular(499,150)});
+  const multi=await timed('999-segment independent Extrude',1500,()=>call('scene.create',{type:'extrude',inputs:[a.hash,b.hash],params:{offset:10}}));
+  const shownRails=id=>page.evaluate(id=>Object.values(frameEngine.splineDisplays.get(id).data.segments).filter(e=>e.a.includes('bottom:')&&e.b.includes('top:')).length,id);
+  for(const count of [999,1000,1001]){
+    if(count!==999)await timed(count+'-segment source update',1500,async()=>call('spline.replace',{id:b.hash,data:await regular(count-500,150)}));
+    check(count+' segments across both children retain all rails',await shownRails(multi.hash)===count);
+  }
+  await call('scene.convert',{id:multi.hash});const multiPatch=await state(multi.hash);check('Multiple direct children convert to independent source cages',multiPatch.sources.length===2&&!multiPatch.buildError,multiPatch);
+  const wall=await page.evaluate(async()=>{
+    const call=(n,a={})=>frameAI.call(n,a),state=async hash=>(await call('scene.inspect')).objects.find(n=>n.hash===hash);
+    await call('scene.new');
+    const src=await call('scene.create',{type:'square',params:{'side 1':40,'side 2':100}});
+    const {hash:id}=await call('scene.create',{type:'extrude',inputs:[src.hash],params:{offset:13}});
+    const initial=await state(id);
+    await call('scene.update',{id,params:{offset:-17}});
+    const updated=await state(id);
+    await call('scene.convert',{id});
+    const live=await state(id),source=live.sources[0];
+    await call('uv.unwrap',{id,method:'atlas',padding:0.02});
+    const set=[[.125,.125],[.375,.125],[.375,.375],[.125,.375]];
+    await call('uv.set',{id,cells:[{index:0,uv:set}]});
+    const paint=await call('material.create',{name:'Extrusion wall',params:{h:0,s:98,l:52}});
+    await call('scene.select',{ids:[source],mode:'polygon',components:['cell:0']});
+    await call('material.assign',{id:source,material:paint.uid,selection:true});
+    const info=async()=>{
+      const n=nodes.find(n=>n.nativeHash===id),m=frameEngine.scene.meshes.find(m=>m.hashId===id&&!m.replicaMatrix);
+      const tag=n.tags.find(t=>t.kind==='material'&&materials[t.material].uid===paint.uid);
+      const set=frameEngine.scene.records.get(FrameHash.address(tag.uid,'faces')).value;
+      const d=frameEngine.renderer.device,size=set.count*4,r=d.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const e=d.createCommandEncoder();e.copyBufferToBuffer(set.resource,0,r,0,size);d.queue.submit([e.finish()]);
+      await r.mapAsync(GPUMapMode.READ);const bits=new Uint32Array(r.getMappedRange()).slice();r.unmap();r.destroy();
+      const cells=m.splineFaceRanges.map(([first,count])=>Array.from({length:count},(_,i)=>(bits[(first+i)>>5]>>>((first+i)&31))&1));
+      const uv=await call('uv.inspect',{id,includeCells:true});
+      const gpu=await call('diagnostics.appearance',{id,corners:Array.from({length:m.triangleCount*3},(_,i)=>i)});
+      await call('scene.select',{ids:[id],mode:'polygon'});
+      await frameEngine.restorePolygonSelection(id,tag.mask);
+      const selected=(await call('scene.inspect')).selection.splines.filter(s=>s.id===source).flatMap(s=>s.components);
+      return {cells,uv:uv.cells,tag:tag.uid,selected,material:materials[tag.material].uid,gpuUV:gpu.uv.samples.map(s=>s.value)};
+    };
+    const before=await info();
+    await call('scene.open',{name:'extrude-wall.hash',base64:(await call('scene.export',{includeData:true})).base64});
+    const after=await info();
+    return {before,after,set,patch:live.type==='spline_patch'&&live.sources.length===1,
+      direct:!!initial.evaluation.report.diagnostics.directPlanar,reused:updated.evaluation.report.profileReused};
+  });
+  check('Offset reuses the direct cage before Make Editable',wall.direct&&wall.reused&&wall.patch);
+  check('One material wall selects one of six authored cells',wall.before.cells.length===6&&
+    wall.before.cells.every((row,i)=>row.length>0&&row.every(bit=>bit===Number(i===0))),wall.before.cells);
+  check('All face corners carry UVs',wall.before.gpuUV.length===36);
+  assert.deepEqual(wall.before.uv[0].uv,wall.set);
+  assert.deepEqual(wall.before.selected,['cell:0']);
+  assert.deepEqual(wall.after,wall.before,'HASH roundtrip preserves the cell selection, material, face bits and GPU UVs');
   await call('scene.new');return{pass:true,checks,timings,frames};
  }catch(e){return{pass:false,checks,timings,error:e.stack};}
 }
@@ -1647,8 +1699,15 @@ async function surfaceRecognitionChecks(page){
     check('More than 150k faces in one smooth region still yield a ten-cell sleeve',round.before.triangles===311296&&round.patch.spline.cells===10,round.patch.spline);
     const d=await call('diagnostics.mesh',{id:round.patch.hash,geometry:true}),roundError=Math.abs(Math.abs(d.signedVolume)/(Math.PI*(30*30-8*8)*12)-1);
     check('Dense sleeve retains its bore and volume',roundError<.003,{roundError});
-    const rejected=await page.evaluate(async()=>{const {vertices,indices}=window.makeRecognitionCam(96,5,{bulge:2});const r=await FrameGeometry.worker('recognize',{positions:vertices,indices,options:{requireComplete:true}},[vertices.buffer,indices.buffer]);return {extruded:r.report.extrudedContours||0,unknown:r.report.unrecognizedTriangles};});
-    check('Identical end contours cannot erase a bulged wall',!rejected.extruded&&rejected.unknown>0,rejected);
+    const rejected=await page.evaluate(async()=>{
+      const {vertices,indices}=window.makeRecognitionCam(96,5,{bulge:2});
+      try{
+        const r=await FrameGeometry.worker('recognize',{positions:vertices,indices},[vertices.buffer,indices.buffer]);
+        return {retained:r.faceted||!!r.remainder};
+      }catch(e){return {reason:e.message};}
+    });
+    check('Identical end contours cannot erase a bulged wall',rejected.retained||
+      /reconstruct|preserve the mesh topology|conforming|cells unresolved|invalid or intersecting/.test(rejected.reason),rejected);
     await call('scene.new');
     const plate=await call('mesh.create',twoBorePlate()),converted=await call('scene.convert',{id:plate.hash}),plateCage=await call('spline.inspect',{id:converted.hash,cells:true});
     const sharpCorners=Object.values(plateCage.data.vertices).filter(([x,y,z])=>Math.abs(x)===32&&Math.abs(y)===16&&(z===0||z===6));
@@ -1668,15 +1727,24 @@ async function surfaceRecognitionChecks(page){
     check('A failed menu conversion shows a brief notice at the top left',await notice.evaluate(e=>{const a=e.getBoundingClientRect(),b=e.parentElement.getBoundingClientRect();return e.textContent==='Failed'&&Math.abs(a.x-b.x-8)<=1&&Math.abs(a.y-b.y-8)<=1;}));
     await notice.waitFor({state:'detached',timeout:1800});
     const stale=await page.evaluate(async plateInput=>{
-      const mesh=await frameAI.call('mesh.create',plateInput),owner=nodes.find(n=>n.nativeHash===mesh.hash),build=FrameSpline.build;
+      const mesh=await frameAI.call('mesh.create',plateInput),owner=nodes.find(n=>n.nativeHash===mesh.hash),post=Worker.prototype.postMessage;
       let entered,release;const reached=new Promise(resolve=>entered=resolve),gate=new Promise(resolve=>release=resolve);
-      FrameSpline.build=async function(...args){const result=await build(...args);if(args[1]?.sourceTopology){entered();await gate;}return result;};
+      Worker.prototype.postMessage=function(request,...args){
+        if(request?.op==='recognize'){
+          const publish=this.onmessage;
+          this.onmessage=async event=>{
+            if(event.data.result?.batches){entered();await gate;}
+            return publish.call(this,event);
+          };
+        }
+        return post.call(this,request,...args);
+      };
       try{
         const pending=FrameGeometry.toPatch(owner).then(()=>'',e=>e.message);
         await Promise.race([reached,pending.then(reason=>{throw Error('Preflight did not run: '+reason);})]);
         await frameAI.call('scene.delete',{ids:[mesh.hash]});release();const reason=await pending;
         return {reason,sourceSurvived:nodes.includes(owner),extraCages:nodes.filter(n=>n.type==='spline').length};
-      }finally{release();FrameSpline.build=build;}
+      }finally{release();Worker.prototype.postMessage=post;}
     },twoBorePlate());
     check('A deleted mesh cannot publish after asynchronous preflight',/changed during recognition/.test(stale.reason)&&!stale.sourceSurvived&&!stale.extraCages,stale);
     const objVertices=[[0,0,0],[5,0,0],[5,5,0],[0,5,0],[10,0,0],[12,0,0],[10,2,0],[10,-2,0],[10,0,2]],objFaces=[[1,2,3],[1,3,4],[5,6,7],[6,5,8],[5,6,9]];
@@ -2755,8 +2823,8 @@ async function incidentPatchChecks(page) {
     const reverted=(await call('spline.inspect',{id:patch.hash})).data.vertices[key];
     check('Escape restores the pressed control',reverted.every((v,i)=>v===cage.data.vertices[key][i]),{reverted});
     const inspect=id=>call('diagnostics.mesh',{id,geometry:true});
-    const move=async delta=>{
-      await call('scene.select',{ids:[source],mode:'vertex',components:[key]});
+    const move=async (delta,components=[key])=>{
+      await call('scene.select',{ids:[source],mode:'vertex',components});
       const live=await page.evaluate(async({id,delta})=>{
         const m=frameEngine.scene.meshes.find(m=>m.hashId===id),fp=m.fastPatch,d=m.gpu.device;
         const read=async()=>{
@@ -2775,20 +2843,26 @@ async function incidentPatchChecks(page) {
           const i=fp.edgeMap.get(id);
           for(let j=0;j<lod.edgeSubdivs[i]-1;j++)allowed.add(lod.edgeVertOffset[i]+j);
         }
+        let expectedCells=0;
         fp.resolvedCells.fills.forEach((f,i)=>{
           if(!f.loops[0].some(r=>changed.has(r.edge)))return;
+          expectedCells++;
           const [v,n]=lod.cellRanges[i];
           for(let j=0;j<n;j++)allowed.add(v+j);
         });
         let outside=0,inside=0;
         for(let i=0;i<before.length;i++)if(before[i]!==after[i])allowed.has(Math.floor(i/3))?inside++:outside++;
         FrameSpline.finishTransform(t,true);
-        return {...stats,ms,outside,inside};
+        return {...stats,ms,outside,inside,expectedCells,expectedEdges:changed.size};
       },{id:patch.hash,delta});
       const mesh=await inspect(patch.hash);
       const settled=await page.evaluate(()=>JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild));
-      check('Only four of 2304 cells change during drag '+delta,live.updatedCells===4&&live.updatedEdges===4&&live.localNormals&&live.outside===0&&live.inside>0&&live.ms<250,live);
-      check('Committed drag keeps incident GPU work '+delta,settled.updatedCells===4&&settled.updatedEdges===4,settled);
+      const {expectedCells,expectedEdges}=live;
+      check('Affected region '+delta,components.length===1?expectedCells===4&&expectedEdges===4:
+        expectedCells>256&&expectedCells<2304&&expectedEdges>256,live);
+      check('Only incident cells change during drag '+delta,live.updatedCells===expectedCells&&live.updatedEdges===expectedEdges&&
+        live.localNormals&&live.outside===0&&live.inside>0&&live.ms<250,live);
+      check('Committed drag keeps incident GPU work '+delta,settled.updatedCells===expectedCells&&settled.updatedEdges===expectedEdges,settled);
       return {settled,mesh};
     };
     const seamDigest=id=>page.evaluate(async id=>{
@@ -2799,6 +2873,7 @@ async function incidentPatchChecks(page) {
     const small=await move(.4),large=await move(4.4),seams=await seamDigest(patch.hash);
     check('Changed angular counts repack the mesh',small.settled.inPlace&&!large.settled.inPlace&&small.mesh.vertices!==large.mesh.vertices,large.settled);
     const data=await page.evaluate(id=>structuredClone(frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch.data),patch.hash);
+    await move(.16,Object.keys(cage.data.vertices).filter((_,i)=>i%13===0));
     await call('scene.new');
     const fresh=await call('scene.create',{type:'spline_patch'});
     await call('spline.replace',{id:fresh.hash,data});
@@ -2823,6 +2898,79 @@ async function incidentPatchChecks(page) {
     },fresh.hash);
     check('A 30 m cage at 10 km retains millimetre fractions on the GPU',
       far.count>2000&&far.origin[0]>9e6&&far.maxError<0.002,far);
+    for(const count of [255,256,257]){
+      const {before,cancel,commit,undo}=await page.evaluate(async count=>{
+        const call=(n,a={})=>frameAI.call(n,a);
+        await call('scene.new');
+        const K=FrameSpline.K(),data=K.createSplineData();
+        const vertex=(x,y,z=0)=>K.addSplineVertex(data,[x,y,z]);
+        const segment=(a,b)=>K.addSplineSegment(data,K.addSplineSequence(data),a,b);
+        const V=[vertex(-60,0),vertex(0,0),vertex(60,0),vertex(-60,60),vertex(0,60),vertex(60,60)];
+        for(const [a,b] of [[0,1],[1,2],[2,5],[5,4],[4,3],[3,0]])segment(V[a],V[b]);
+        const seam=segment(V[1],V[4]);
+        let a=V[0],b=V[3];
+        for(let i=0;i<count-2;i++){
+          const x=-60-(i+1)*.5,c=vertex(x,0),d=vertex(x,60);
+          segment(a,c);segment(c,d);segment(d,b);
+          a=c;b=d;
+        }
+        const {hash:id}=await call('scene.create',{type:'spline_patch'});
+        await call('spline.replace',{id,data});
+        const state=(await call('scene.inspect')).objects.find(n=>n.hash===id);
+        const source=state.sources[0]||id;
+        await call('view.set',{index:2,single:true,mode:'vertex',shading:'solid',coordinates:'world',focus:id});
+        const select=()=>call('scene.select',{ids:[source],mode:'vertex',components:[V[2],V[5]]});
+        await select();
+        const points=[];
+        for(const x of [-18,-8,8,18])points.push((await call('view.project',{id:source,point:[x,21,0]})).screen);
+        const inspect=async live=>{
+         if(!live)await call('scene.inspect');
+         const mesh=frameEngine.scene.meshes.find(m=>m.hashId===id&&!m.replicaMatrix),fp=mesh.fastPatch;
+         while(fp?.normalTask)await fp.normalTask;
+         const lod=fp.lods.get(fp.activeLod),idx=fp.edgeMap.get(seam);
+         const a=fp.edgeEndpoints[idx*2],b=fp.edgeEndpoints[idx*2+1];
+         let hard=false;
+         for(let i=0;i<lod.patchHardEdges.length;i+=2){
+          const A=lod.patchHardEdges[i],B=lod.patchHardEdges[i+1];
+          if((A===a&&B===b)||(A===b&&B===a))hard=true;
+         }
+         const {colors}=await call('diagnostics.pixels',{points});
+         if(live){
+           const stats=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild);
+           return {hard,colors,updated:stats.updatedCells,inPlace:stats.inPlace};
+         }
+         const {positionsSHA256,indicesSHA256}=await call('diagnostics.mesh',{id,geometry:true});
+         return {hard,colors,cells:lod.gpuCellCount,positionsSHA256,indicesSHA256};
+        };
+        const before=await inspect(false);
+        async function move(accept){
+          await select();
+          const t=FrameSpline.beginTransform();
+          if(!t)throw Error('Could not begin two-control gesture');
+          let held,ms;
+          try{
+            const start=performance.now();
+            for(let j=1;j<=4;j++)FrameSpline.applyTransform(t,[1,0,0,0,0,1,0,0,0,0,1,0,0,0,8*j,1]);
+            await frameEngine.renderer.device.queue.onSubmittedWorkDone();
+            ms=performance.now()-start;
+            held=await inspect(true);
+          }finally{FrameSpline.finishTransform(t,accept);}
+          return {ms,held,after:await inspect(false)};
+        }
+        const cancel=await move(false),commit=await move(true);
+        await call('edit.history',{action:'undo'});
+        const undo=await inspect(false);
+        return {before,cancel,commit,undo};
+      },count);
+      check('Split only the moved cell at '+count,before.cells===count&&!before.hard&&commit.after.hard);
+      for(const {ms,held} of [cancel,commit]){
+        check('Held CAD seam at '+count,held.hard&&held.inPlace&&held.updated===1&&ms<250,{ms,held});
+        assert.deepEqual(held.colors,commit.after.colors,'Held and released CAD shading agree');
+      }
+      assert.notDeepEqual(before.colors,commit.after.colors,'Bending the second face changes shading');
+      assert.deepEqual(cancel.after,before,'Cancel restores fans, pixels and topology');
+      assert.deepEqual(undo,before,'Undo restores fans, pixels and topology');
+    }
     return {pass:true,checks};
   }catch(error){return {pass:false,checks,error:error.stack};}
 }

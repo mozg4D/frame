@@ -111,7 +111,7 @@ private:
 class ClonerPlacements {
 public:
     ClonerPlacements(const ClonerParams& p, u32 total, u32 first = 0, u32 stride = 1);
-    Mat4d next(const Mat4d* sample = nullptr);
+    bool next(const Mat4d& source, Mat4d& out, const Mat4d* sample = nullptr);
 
 private:
     const ClonerParams& params_;

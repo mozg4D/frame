@@ -1,3 +1,4 @@
+import {uiHistorySource} from './command-session-fixture.mjs';
 import {profile} from './spline-profile.mjs';
 import {isMainModule, runCPUSuite, createCapturedConsole, finalizeCapturedScript} from "./test-policy.mjs";
 import {H as FrameHash, keySource} from "./hash-codec-fixture.mjs";
@@ -49,7 +50,7 @@ function historyRuntime(html,data,initialKeys=null){
       clear(removed){edit.selection.clear();if(removed){edits.clear();edit=null;}}
     };`)(initialKeys,hash=>c.nodes.find(n=>n.nativeHash===hash));
  }
- vm.createContext(c);vm.runInContext(extractFunction(html,'setMaterialRows')+'\n'+section(html,'function snapshot(){','function descendants(')+';globalThis.testHistory={commit,undo:()=>frameReplayUiOnly(true),redo:()=>frameReplayUiOnly(false),data:()=>nodes[0].splineData,stacks:()=>{const s=frameSessionHistory(2);return [s.undoDepth,s.redoDepth];}};',c);
+ vm.createContext(c);vm.runInContext(extractFunction(html,'setMaterialRows')+'\n'+section(html,'function snapshot(){','function descendants(')+uiHistorySource(html)+';globalThis.testHistory={commit,undo:()=>replayUiFixture(true),redo:()=>replayUiFixture(false),data:()=>nodes[0].splineData,stacks:()=>{const s=frameSessionHistory(2);return [s.undoDepth,s.redoDepth];}};',c);
  return Object.assign(c.testHistory,{spline:c.window.FrameSpline});
 }
 function splitFixture(K,curved=true){
@@ -202,12 +203,12 @@ async function splinePlanarContractChecks({html=null,scope='all',legacyZero=fals
     const data=profile(K,rings,orientation),before=JSON.stringify(data),plan=K.buildSplineSurface.resolve(data),surface=K.buildSplineSurface(data);
     check(label+' '+orientation+' resolves direct-child holes separately from islands',()=>{assert.deepEqual(plan.fills.map(f=>f.loops.length),loops);near(capArea(surface),expected,expected*1e-7);assert.equal(JSON.stringify(data),before);});
     if(label==='depth three')check(label+' '+orientation+' actual triangles retain alternating fill',()=>{for(const [x,fill]of [[11,false],[9,true],[7,false],[5,true],[3,false]])assert.equal(covered(surface,x,.371),fill);});
-    for(const offset of [-3,3])check(label+' '+orientation+' '+offset+' Extrude and editable cage preserve cap area, volume and manifold topology',()=>{const direct=frameWasm.planarExtrusion(data,{offset});assert.ok(direct);const cage=frameWasm.generateSplineCage('extrude',[data],{offset}).data,mesh=K.buildSplineSurface(cage);for(const m of [direct.surface,mesh]){near(capArea(m)/2,expected,expected*1e-6);near(Math.abs(volume(m)),expected*Math.abs(offset),expected*1e-6);closed(m);}assert.equal(JSON.stringify(data),before);});
+    for(const offset of [-3,3])check(label+' '+orientation+' '+offset+' Extrude and editable cage preserve cap area, volume and manifold topology',()=>{const direct=frameWasm.generateSplineCage('extrude',[data],{offset},null,true);assert.ok(direct);const cage=frameWasm.generateSplineCage('extrude',[data],{offset}).data,mesh=K.buildSplineSurface(cage);for(const m of [direct.surface,mesh]){near(capArea(m)/2,expected,expected*1e-6);near(Math.abs(volume(m)),expected*Math.abs(offset),expected*1e-6);closed(m);}assert.equal(JSON.stringify(data),before);});
    }
    for(const diameters of [[20,16,12],[20,16,12,8]])for(const orientation of ['normal','reverse','mixed']){
     const circles=diameters.map((diameter,ri)=>{const data=frameWasm.splinePrimitive('circle',{diameter,'angle approximation':10},true).data;if(orientation==='reverse'||orientation==='mixed'&&ri%2){for(const s of Object.values(data.segments)){[s.a,s.b]=[s.b,s.a];[s.ha,s.hb]=[s.hb,s.ha];}for(const q of data.sequences){q.segments.reverse();q.first=data.segments[q.segments[0]].a;}}return data;}),ringArea=data=>{const points=data.sequences[0].segments.flatMap(id=>K.sampleSplineSegment(data,id).slice(0,-1).map(p=>p.position));return Math.abs(points.reduce((sum,p,i)=>{const q=points[(i+1)%points.length];return sum+p[0]*q[1]-p[1]*q[0];},0))/2;},expected=circles.reduce((sum,d,i)=>sum+(i%2?-1:1)*ringArea(d),0),data=K.merge(circles),surface=K.buildSplineSurface(data),plan=K.buildSplineSurface.resolve(data),label=diameters.length+' curved rings '+orientation;
     check(label+' triangulate into independent even-depth regions',()=>{assert.deepEqual(plan.fills.map(f=>f.loops.length),diameters.length===3?[2,1]:[2,2]);near(capArea(surface),expected,expected*1e-6);for(const [x,fill]of [[11,false],[9,true],[7,false],[5,true],[3,diameters.length===3]])assert.equal(covered(surface,x,.371),fill);});
-    for(const offset of [-3,3])check(label+' '+offset+' direct and editable caps match sampled cubic boundaries',()=>{const direct=frameWasm.planarExtrusion(data,{offset}),mesh=K.buildSplineSurface(frameWasm.generateSplineCage('extrude',[data],{offset}).data);assert.ok(direct);for(const m of [direct.surface,mesh]){near(capArea(m)/2,expected,expected*1e-6);near(Math.abs(volume(m)),expected*Math.abs(offset),expected*1e-6);closed(m);}});
+    for(const offset of [-3,3])check(label+' '+offset+' direct and editable caps match sampled cubic boundaries',()=>{const direct=frameWasm.generateSplineCage('extrude',[data],{offset},null,true),mesh=K.buildSplineSurface(frameWasm.generateSplineCage('extrude',[data],{offset}).data);assert.ok(direct);for(const m of [direct.surface,mesh]){near(capArea(m)/2,expected,expected*1e-6);near(Math.abs(volume(m)),expected*Math.abs(offset),expected*1e-6);closed(m);}});
    }
    const ms=performance.now()-at;timings.push({name:'30 profiles through planar resolution and signed direct/editable extrusion',ms,budget:2500});check('Planar completed-operation budget',()=>assert.ok(ms<2500));
    check('A forged single cell with nested island loops rejects an island passed as a second hole',()=>{const data=profile(K,[[0,0,10],[0,0,8],[0,0,6]],'normal'),fills=K.buildSplineSurface.resolve(data).fills;assert.throws(()=>K.buildSplineSurface(data,{angle:10,cells:{fills:[{...fills[0],loops:fills.flatMap(f=>f.loops)}]}}),/invalid or intersecting planar contours/);});
@@ -246,20 +247,10 @@ for(const [a,b,ha,hb] of [
   assert.ok(angles.length>=5&&Math.max(...angles)<=1.0001&&Math.max(...angles)-Math.min(...angles)<.001,JSON.stringify(angles));
   assert.ok(samples.some(({t},j)=>Math.abs(t-j/chords.length)>.01));
 }
-const source=extractFunction(html,'surfaceDisplaySamples');
-const lookupSource=extractFunction(html,'createFrameSplineDisplayLookup'),displays=new Map(),lookup=Function(lookupSource+';return createFrameSplineDisplayLookup;')()(displays),samplesFor=Function('window',keySource+source+';return surfaceDisplaySamples;')({frameEngine:{splineDisplaysForData:data=>lookup.get(data)}});
 const data=K.createSplineData({angle:15}),sequence=K.addSplineSequence(data),ids=[];
 for(const point of [[0,0,0],[10,0,1],[10,10,0],[0,10,-1]])ids.push(K.addSplineVertex(data,point));
 for(let i=0;i<4;i++)K.addSplineSegment(data,sequence,ids[i],ids[(i+1)%4],[2,1,i*.2],[-1,-2,-i*.1]);
-const key=Function(keySource+'return frameValueKey;')();
-const fingerprint=(data,id)=>{const e=data.segments[id];return key([data.vertices[e.a],data.vertices[e.b],e.ha,e.hb,e.approximation,data.approximation]);};
-const entries=Object.keys(data.segments),samples=new Map(entries.map(id=>[id,K.sampleSplineSegment(data,id)]));
-const display={data,ranges:new Map(entries.map(id=>[id,{}])),edgeKeys:new Map(entries.map(id=>[id,fingerprint(data,id)])),samples};
-assert.equal(samplesFor(data),null);
-display.hash='native-display';displays.set(display.hash,display);lookup.set(display);
-assert.deepEqual(new Map(samplesFor(data)),samples);
-const validAlternative={...display,edgeKeys:new Map(display.edgeKeys)};
-validAlternative.hash='another-current-native-display';displays.set(validAlternative.hash,validAlternative);lookup.set(validAlternative);
+const entries=Object.keys(data.segments);
 // Binary control keys remain private to the display and cell caches.
 {
   const [key,cells]=Function(keySource+extractFunction(html,'computeFastPatchCellSigs')+
@@ -312,36 +303,15 @@ validAlternative.hash='another-current-native-display';displays.set(validAlterna
   for(const token of fake)sample(data,edge,token,info('patch'));
   assert.deepEqual([...cache.keys()],fake.slice(-7),'Eviction keeps the newest rows across repeated turnover');
 }
-const first=entries[0],saved=display.edgeKeys.get(first);display.edgeKeys.set(first,'stale');
-assert.deepEqual(new Map(samplesFor(data)),samples,'a second current native display is a valid source');
-display.edgeKeys.set(first,saved);lookup.delete(validAlternative);displays.delete('another-current-native-display');
-assert.equal(samplesFor(structuredClone(data)),null,'equal but distinct cage does not borrow samples');
-const rejectEdit=edit=>{const before=structuredClone(data);edit();assert.equal(samplesFor(data),null,'in-place geometry/angle changes reject stale samples');Object.keys(data).forEach(k=>delete data[k]);Object.assign(data,before);};
-rejectEdit(()=>data.approximation.angle=20);
-rejectEdit(()=>data.vertices[ids[0]][0]++);
-rejectEdit(()=>data.segments[entries[0]].ha[1]++);
-rejectEdit(()=>data.segments[entries[0]].approximation={angle:8});
-display.samples.delete(entries[0]);assert.equal(samplesFor(data),null);display.samples.set(entries[0],samples.get(entries[1]));
-// Borrowed display packets cross the same C++ surface adapter as a cold build.
-display.samples.set(entries[0],K.sampleSplineSegment(data,entries[0]));
-const worker=extractScript(html,'frame-spline-worker');
-const used=[];
-const observed={
-  buildSplineSurface(data,opts){
-    if(!opts.sampleSegment)return K.buildSplineSurface(data);
-    return K.buildSplineSurface(data,{sampleSegment:id=>{used.push(id);return opts.sampleSegment(id);}});
-  }
-};
-const build=Function('core',extractFunction(worker,'buildSurface')+';return buildSurface;')(observed);
-const borrowed=structuredClone(samplesFor(data)),before=structuredClone(borrowed);
-const cold=build(data,null),reused=build(data,borrowed);
-assert.equal(cold.report.cells,1);
-assert.deepEqual(used,entries);
-assert.deepEqual(reused.vertices,cold.vertices);
+const samples=new Map(entries.map(id=>[id,K.sampleSplineSegment(data,id)]));
+const before=structuredClone(samples);
+const cold=K.buildSplineSurface(data),reused=K.buildSplineSurface(data,{sampleSegment:id=>samples.get(id)});
+assert.equal(cold.report.patchCells,1);
+assert.deepEqual(reused.positions,cold.positions);
 assert.deepEqual(reused.indices,cold.indices);
 assert.deepEqual(reused.report.meshValidation,cold.report.meshValidation);
-assert.deepEqual(borrowed,before,'preparation does not mutate borrowed sample data');
-console.log('PASS: exact native sampling reuse, distinct/stale cage rejection, fallback and non-mutation');
+assert.deepEqual(samples,before,'preparation does not mutate borrowed sample data');
+console.log('PASS: exact display signatures, live sample cache and borrowed edges');
     return finalizeCapturedScript("splineDisplaySamplesCPU", _logs);
   })();
 }

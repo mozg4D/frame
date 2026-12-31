@@ -74,6 +74,15 @@ bool solveCursorZoom(bool ortho, Vec2d pixel, Vec2d size, f64 zoom, f64 requeste
 bool navigationPlaneMm(Vec3d origin, Vec3d direction, Vec3d normal, const Vec3d* remembered,
                        f64 unitsPerMm, Vec3d& point);
 
+// Plane width follows the supplied pixel aspect. Perspective direction is
+// per unit of camera depth so the raster depth and hit interval agree.
+Vec2d viewPixel(f64 x, f64 y, f64 halfHeight, f64 width, f64 height) noexcept;
+struct ViewRay {
+    Vec3d origin, direction;
+};
+ViewRay screenRay(Vec2d pixel, Vec2d size, bool ortho, f64 halfHeight,
+                  Vec3d eye, Vec3d right, Vec3d up, Vec3d forward) noexcept;
+
 struct ProjectedPoint {
     Vec3d worldMm{};
     Vec2d screen{};

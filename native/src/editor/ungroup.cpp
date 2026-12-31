@@ -1,8 +1,10 @@
 #include "editor/ungroup.hpp"
 #include "editor/selection.hpp"
+#include "editor/component_selection.hpp"
 #include "core/math.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace frame::editor {
 
@@ -391,6 +393,70 @@ u32 projectStock(std::span<BrowserNode> nodes, std::span<StockRow> stock, std::s
 double revealRow(double scroll, double extent, double top, double height) {
     top = std::max(0.0, top);
     return std::clamp(scroll, std::max(0.0, top - std::max(0.0, extent - height)), top);
+}
+
+BrowserClick browserClick(u32 count, u32 row, u32 anchor, bool shift, bool ctrl, bool selected) {
+    BrowserClick out{0, 0, shift || ctrl, ctrl, ctrl ? !selected : !shift};
+    if (!ctrl && shift && row < count && anchor < count) {
+        out.first = std::min(anchor, row);
+        out.after = std::max(anchor, row) + 1u;
+    }
+    return out;
+}
+
+BrowserNavigation navigateBrowser(BrowserKey key, u32 row, u32 count, bool hasChildren, bool folded) {
+    using N = BrowserNavigation;
+    if (!count) return {};
+    switch (key) {
+        case BrowserKey::Home: return {N::Select, 0};
+        case BrowserKey::End: return {N::Select, count - 1};
+        case BrowserKey::Up: return {N::Select, row && row < count ? row - 1 : 0};
+        case BrowserKey::Down: return {N::Select, row < count ? std::min(row + 1, count - 1) : 0};
+        case BrowserKey::Left:
+            if (row < count) return {hasChildren && !folded ? N::Fold : N::Parent, row};
+            break;
+        case BrowserKey::Right:
+            if (row < count && hasChildren) {
+                if (folded) return {N::Fold, row};
+                if (row + 1 < count) return {N::Child, row + 1};
+            }
+            break;
+    }
+    return {};
+}
+
+i32 browserDropZone(double offset, double height, bool hasChildren) {
+    if (offset * 17 < height * 4) return -1;
+    return hasChildren || offset * 17 < height * 12 ? 0 : 1;
+}
+
+BrowserMarquee BrowserMarquee::clip(double x, double y, double px, double py,
+                                    double width, double height, bool allowTags) {
+    return {std::max(0., std::min(x, px)), std::max(0., std::min(y, py)),
+            std::min(width, std::max(x, px)), std::min(height, std::max(y, py)),
+            allowTags && px > x && x >= width * .5};
+}
+
+bool BrowserMarquee::hits(double x0, double y0, double x1, double y1) const {
+    return left <= right && top <= bottom && x1 >= left && x0 <= right && y1 >= top && y0 <= bottom;
+}
+
+comp_sel::SetOp BrowserMarquee::operation(bool shift, bool ctrl) const {
+    using comp_sel::SetOp;
+    if (ctrl && !tags) return SetOp::Toggle;
+    return shift || ctrl ? SetOp::Add : SetOp::Replace;
+}
+
+BrowserMarquee::Span BrowserMarquee::tagRange(double clipRight, double width, double pan, u32 count) const {
+    const double clipLeft = clipRight - width;
+    if (!count || width <= 0 || right < clipLeft || left > clipRight) return {};
+    // Contact with the marquee is inclusive. At the column clip itself
+    // an entirely hidden 16 px chip must not count as a hit.
+    const double x = clipLeft + pan + 1;
+    const double first = std::max(std::ceil((left - x - 16) / 17), std::floor((clipLeft - x - 16) / 17) + 1);
+    const double after = std::min(std::floor((right - x) / 17) + 1, std::ceil((clipRight - x) / 17));
+    if (!(first < after && after > 0 && first < count)) return {};
+    return {u32(std::max(0., first)), u32(std::min(double(count), after))};
 }
 
 SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {

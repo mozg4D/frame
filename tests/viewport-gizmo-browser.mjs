@@ -461,6 +461,31 @@ export async function objectBrowserMarqueeChecks(page,{fixture}={}){
   const exported=await call('scene.export',{includeData:true});await call('scene.open',{base64:exported.base64,name:'marquee-roundtrip.hash'});restored=matrices(await inspect());check('HASH roundtrip preserves all transformed hierarchy frames',Object.entries(moved).every(([h,m])=>same(m,restored[h])));
   const current=(await inspect()).objects,ca=current.find(o=>o.hash===a.hash),cb=current.find(o=>o.hash===b.hash);await call('scene.select',{ids:[ca.hash]});await call('scene.select',{ids:[]});await page.locator('#row-'+ca.id+' .ob-name').click();await page.locator('#row-'+cb.id+' .ob-name').click({modifiers:['Control']});await selected('Control row click remains intact',ids([ca,cb]));
   await call('scene.select',{ids:[]});await page.locator('#row-'+ca.id+' .ob-name').click();await page.locator('#row-'+cb.id+' .ob-name').click({modifiers:['Shift']});await selected('Shift row range remains intact',ids([ca,cb]));
+  const visibleChildren=await page.evaluate(ids=>ids.sort((a,b)=>frameBrowserWindow.index.get(a)-frameBrowserWindow.index.get(b)),[ca.id,cb.id]);
+  await page.locator('#row-'+visibleChildren[0]+' .ob-name').click();
+  await page.locator('#obInner').focus();
+  await page.keyboard.press('Shift+ArrowDown');
+  await selected('Shift keyboard selection uses the click anchor',ids([ca,cb]));
+  check('Keyboard range retains the newly focused owner',(await state()).focus===visibleChildren[1]);
+  await page.keyboard.press('ArrowLeft');
+  await selected('Left selects the visible parent',[parent.hash]);
+  await page.keyboard.press('ArrowRight');
+  check('Right selects the first visible child',(await state()).focus===visibleChildren[0]);
+  const from=await page.locator('#row-'+visibleChildren[0]+' .ob-name').boundingBox();
+  const to=await page.locator('#row-'+visibleChildren[1]+' .ob-name').boundingBox();
+  await page.mouse.move(from.x+4,from.y+7);await page.mouse.down();
+  try{
+   await page.mouse.move(to.x+4,to.y+7,{steps:4});
+   const held=await page.evaluate(()=>{
+    const g=treeGesture,hover=g?.drop?.target?.id;
+    if(g)document.dispatchEvent(new PointerEvent('pointerup',{pointerId:g.pointerId,clientX:1,clientY:1,button:0,bubbles:true}));
+    return hover;
+   });
+   check('A valid child drop was armed before an outside release',held===visibleChildren[1],held);
+  }finally{await page.mouse.up();}
+  const afterDrop=(await inspect()).objects.filter(o=>visibleChildren.includes(o.id));
+  check('Outside release discards the previous hover drop',afterDrop.length===2&&afterDrop.every(o=>o.parent===parent.hash),afterDrop.map(o=>o.parent));
+
   const material=await call('material.create',{name:'Marquee material'});for(const n of [ca,cb])await call('material.assign',{id:n.hash,material:material.uid});await call('scene.select',{ids:[]});await marquee([ca,cb],{tags:true});let tagState=await state();check('Tag rectangle preserves both selected tags without owner gizmo',tagState.tags.length===2&&tagState.selection.nativeObjects.length===0&&tagState.gizmo===null,tagState);await marquee([ca,cb],{cancel:'Escape'});const tagCancelled=await state();check('Cancelled owner rectangle restores prior tags',sorted(tagCancelled.tags)===sorted(tagState.tags)&&tagCancelled.selection.nativeObjects.length===0,tagCancelled);
   if(fixture){const bytes=await readFile(fixture);check('Exact user scene digest',createHash('sha256').update(bytes).digest('hex')==='800f64e7bc4d0f799ca8b5aabebacd49954da5f8a17f8fac3de94123a39a2def');await call('scene.open',{base64:bytes.toString('base64'),name:'meltus8.hash'});const s=await inspect(),root=s.objects.find(o=>o.name==='meltus8'),x0=s.objects.find(o=>o.name==='eX0'),x1=s.objects.find(o=>o.name==='eX1');await call('view.set',{index:2,single:true,focus:root.hash,mode:'object'});await call('scene.select',{ids:[x0.hash]});await call('scene.select',{ids:[]});await timed('Exact scene browser marquee',()=>marquee([x0,x1]));await selected('Exact scene eX0 and eX1 marquee',ids([x0,x1]));before=matrices(await inspect());handle=await page.evaluate(()=>frameEngine.gizmoState.handles.find(h=>h.part==='move0').suggested);await timed('Exact scene native multi-move',async()=>{await page.mouse.move(...handle);await page.mouse.down();await page.mouse.move(handle[0]+30,handle[1],{steps:5});await page.mouse.up();await inspect();},1500);moved=matrices(await inspect());delta=moved[x0.hash][12]-before[x0.hash][12];check('Exact scene pair moves together',Math.abs(delta)>1&&Math.abs(moved[x1.hash][12]-before[x1.hash][12]-delta)<1e-7,{delta});await call('edit.history',{action:'undo'});restored=matrices(await inspect());check('Exact scene move Undo preserves all owners',Object.entries(before).every(([h,m])=>same(m,restored[h])));}
   const frames=await call('diagnostics.frame',{frames:3});return {pass:true,checks,timings,frames};

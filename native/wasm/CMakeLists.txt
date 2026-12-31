@@ -191,7 +191,13 @@ set(CORE_IO_EXPORTS
     _frame_wasm_inverse_affine_v1
     _frame_wasm_rigid_frame_v1
     _frame_wasm_euler_xyz_v1
-    _frame_wasm_apply_stretch_v1
+    _frame_wasm_axis_rotation_v1
+    _frame_wasm_matrix_product_v1
+    _frame_wasm_transform_point_v1
+    _frame_wasm_vector_v1
+    _frame_wasm_dot_v1
+    _frame_wasm_determinant_v1
+    _frame_wasm_values_equal_v1
     _frame_wasm_roundoff_tolerance_v1
     _frame_wasm_min_scale_size_v1
     _frame_wasm_coord_pose_v1
@@ -240,7 +246,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_reveal_row_v1
     _frame_wasm_selection_indices_v1
     _frame_wasm_order_selection_v1
-    _frame_wasm_toggle_selection_v1
+    _frame_wasm_browser_click_v1
+    _frame_wasm_browser_navigation_v1
+    _frame_wasm_browser_drop_zone_v1
+    _frame_wasm_browser_marquee_v1
     _frame_wasm_hash_block_layout_v1
     _frame_wasm_hash_decode_block
     _frame_wasm_hash_encode_block
@@ -316,6 +325,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_material_validate_v1
     _frame_wasm_material_tags_plan_v1
     _frame_wasm_material_shelf_plan_v1
+    _frame_wasm_material_select_v1
     _frame_wasm_appearance_report_v1
     _frame_wasm_uv_plan_v1
     _frame_wasm_normal_map_settings_v1
@@ -352,7 +362,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_cage_translated_rings
     _frame_wasm_spline_generate
     _frame_wasm_extrusion_reuse
-    _frame_wasm_extrusion_plan_free
     _frame_wasm_boolean_prepare_operand
     _frame_wasm_boolean_begin
     _frame_wasm_boolean_session_header

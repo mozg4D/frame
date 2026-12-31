@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <numbers>
 
 namespace frame::editor::view {
 namespace {
@@ -55,64 +56,123 @@ u32 packShadingInfo(ShadingHashCode code) noexcept {
     return bits;
 }
 
-Vec3d rotateViewPoint(Vec3d p, f64 yawRad, f64 pitchRad, f64 rollRad, u8 webKind) noexcept {
-    const u8 k = webKind & 3u;
-    if (k == 0u) p.z = -p.z;
-    const f64 cy = std::cos(yawRad), sy = std::sin(yawRad);
-    const f64 cx = std::cos(pitchRad), sx = std::sin(pitchRad);
-    const f64 x = cy * p.x + sy * p.z;
-    const f64 y = sx * sy * p.x + cx * p.y - sx * cy * p.z;
-    const f64 z = -cx * sy * p.x + sx * p.y + cx * cy * p.z;
-    const f64 rAngle = (k == 0u) ? rollRad : 0.0;
-    const f64 c = std::cos(rAngle), r = std::sin(rAngle);
-    return {c * x + r * y, (k == 1u ? -1.0 : 1.0) * (-r * x + c * y), z};
-}
-
-Vec3d inverseViewPoint(Vec3d p, f64 yawRad, f64 pitchRad, f64 rollRad, u8 webKind) noexcept {
-    const u8 k = webKind & 3u;
-    const f64 rAngle = (k == 0u) ? rollRad : 0.0;
-    const f64 c = std::cos(rAngle), r = std::sin(rAngle);
-    const f64 py = (k == 1u ? -1.0 : 1.0) * p.y;
-    const f64 x = c * p.x - r * py;
-    const f64 y = r * p.x + c * py;
-    const f64 z = p.z;
-    const f64 cy = std::cos(yawRad), sy = std::sin(yawRad);
-    const f64 cx = std::cos(pitchRad), sx = std::sin(pitchRad);
-    const f64 wx = cy * x + sx * sy * y - cx * sy * z;
-    const f64 wy = cx * y + sx * z;
-    const f64 wz = sy * x - sx * cy * y + cx * cy * z;
-    return {wx, wy, k == 0u ? -wz : wz};
-}
-
-CameraBasis computeViewBasis(u8 webKind, f64 yawRad, f64 pitchRad, f64 rollRad) noexcept {
+CameraBasis computeViewBasis(u8 webKind, f64 yawRad, f64 pitchRad, f64 rollRad, CameraAngles angles) noexcept {
+    const bool scene = angles == CameraAngles::Scene;
     const u8 k = webKind & 3u;
     CameraBasis b{};
-    if (k == 1u) {
+    if (k == 1u && (scene || (yawRad == 0 && pitchRad == std::numbers::pi / 2))) {
         b.right   = {1.0, 0.0, 0.0};
         b.up      = {0.0, 0.0, 1.0};
         b.forward = {0.0, -1.0, 0.0};
         b.parity  = -1;
         return b;
     }
-    if (k == 2u) {
+    if (k == 2u && (scene || (yawRad == 0 && pitchRad == 0))) {
         b.right   = {1.0, 0.0, 0.0};
         b.up      = {0.0, 1.0, 0.0};
         b.forward = {0.0, 0.0, -1.0};
         b.parity  = 1;
         return b;
     }
-    if (k == 3u) {
+    if (k == 3u && (scene || (yawRad == std::numbers::pi / 2 && pitchRad == 0))) {
         b.right   = {0.0, 0.0, 1.0};
         b.up      = {0.0, 1.0, 0.0};
         b.forward = {1.0, 0.0, 0.0};
         b.parity  = 1;
         return b;
     }
-    b.right   = inverseViewPoint({1.0, 0.0, 0.0}, yawRad, pitchRad, rollRad, k);
-    b.up      = inverseViewPoint({0.0, 1.0, 0.0}, yawRad, pitchRad, rollRad, k);
-    b.forward = inverseViewPoint({0.0, 0.0, -1.0}, yawRad, pitchRad, rollRad, k);
-    b.parity  = -1;
+    // Scene yaw is measured from +Z, yaw in the file from -Z. Flip both
+    // trigonometric values directly to preserve tiny angles at either pole.
+    const f64 sign = scene ? -1.0 : 1.0;
+    const f64 cy = sign * std::cos(yawRad), sy = sign * std::sin(yawRad);
+    const f64 cx = std::cos(pitchRad), sx = std::sin(pitchRad);
+    const f64 c = k ? 1.0 : std::cos(rollRad), r = k ? 0.0 : std::sin(rollRad);
+    const f64 z = k ? 1.0 : -1.0;
+    b.right   = {cy * c + sx * sy * r, cx * r, z * (sy * c - sx * cy * r)};
+    b.up      = {-cy * r + sx * sy * c, cx * c, z * (-sy * r - sx * cy * c)};
+    if (k == 1u) b.up = -b.up;
+    b.forward = {cx * sy, -sx, -z * cx * cy};
+    b.parity = k <= 1u ? -1 : 1;
     return b;
+}
+
+size_t PaneLayout::write(CameraArray& values, size_t preserve) const noexcept {
+    values[21] = active;
+    values[22] = single ? 1.0 : 0.0;
+    std::copy(shading.begin(), shading.end(), values.begin() + 23);
+    if (preserve >= 27 || shading != kDefaultShading) return 27;
+    return preserve >= 23 || active || !single ? 23 : 12;
+}
+
+OrthoState OrthoState::fromWorld(u8 kind, Vec3d center, f64 halfHeight) noexcept {
+    const auto c = computeViewBasis(kind, 0, 0, 0, CameraAngles::Scene).toView(center);
+    return {{c.x, c.y}, halfHeight};
+}
+
+OrthoState OrthoState::read(u8 kind, const f64* values) noexcept {
+    const auto row = values + 12 + (kind - 1) * 3;
+    return {{row[0], row[1]}, row[2]};
+}
+
+void OrthoState::write(u8 kind, CameraArray& values) const noexcept {
+    auto row = values.data() + 12 + (kind - 1) * 3;
+    row[0] = centerMm.x;
+    row[1] = centerMm.y;
+    row[2] = halfHeightMm;
+}
+
+Vec3d OrthoState::worldCenter(u8 kind) const noexcept {
+    return computeViewBasis(kind, 0, 0, 0, CameraAngles::Scene).fromView({centerMm.x, centerMm.y, 0});
+}
+
+OrbitPose OrbitSpace::initial(u8 kind) noexcept {
+    constexpr f64 pi = std::numbers::pi;
+    return {kind == 3 ? pi / 2 : kind == 0 ? -pi / 4 : 0.0,
+            kind == 1 ? pi / 2 : kind == 0 ? pi / 6 : 0.0,
+            kind ? 2.41421356 / 3.2 : 1.0, 0, 0, 0, 0, 0, 0, 0, 0, 3.2};
+}
+
+OrbitPose OrbitSpace::restore(u8 kind, const f64* values) const noexcept {
+    if (kind) {
+        auto pose = initial(kind);
+        const auto ortho = OrthoState::read(kind, values);
+        const auto c = computeViewBasis(kind, pose[0], pose[1], 0).toView(centerMm);
+        pose[2] = 1.0 / (ortho.halfHeightMm * scale);
+        pose[3] = (c.x - ortho.centerMm.x) * scale;
+        pose[4] = (c.y - ortho.centerMm.y) * scale;
+        return pose;
+    }
+    const Vec3d eye{values[8], values[9], values[10]};
+    const auto p = computeViewBasis(0, values[0], values[1], roll).toView((eye - centerMm) * scale);
+    const f64 x = values[3] * scale, y = values[4] * scale;
+    return {values[0], values[1], values[2], x, y, (values[5] - centerMm.x) * scale,
+        (values[6] - centerMm.y) * scale, (values[7] - centerMm.z) * scale,
+        -x - p.x, -y - p.y, 3.2 - p.z, values[11] * scale};
+}
+
+size_t OrbitSpace::record(CameraArray& v, const PaneLayout& layout, bool separate,
+                          bool exactEye, const f64* states) const noexcept {
+    // Preserve every authored bit until an actual navigation or pose edit.
+    std::copy_n(states, 12, v.begin());
+    if (!exactEye) {
+        const auto basis = computeViewBasis(0, v[0], v[1], roll);
+        const auto eye = basis.positionMm(v[3], v[4], {v[8], v[9], v[10]}, centerMm, scale);
+        v[3] /= scale; v[4] /= scale; v[11] /= scale;
+        v[5] = v[5] / scale + centerMm.x;
+        v[6] = v[6] / scale + centerMm.y;
+        v[7] = v[7] / scale + centerMm.z;
+        v[8] = eye.x; v[9] = eye.y; v[10] = eye.z;
+    }
+    size_t preserve = separate ? 27 : 12;
+    for (u8 k = 1; k < 4; ++k) {
+        const auto* s = states + k * 12;
+        const auto def = initial(k);
+        if (preserve == 12 && !std::equal(def.begin(), def.end(), s)) preserve = 23;
+        const auto c = computeViewBasis(k, s[0], s[1], 0).toView(centerMm);
+        OrthoState{{c.x - (s[3] + s[8]) / scale, c.y - (s[4] + s[9]) / scale},
+                   1.0 / (s[2] * scale)}.write(k, v);
+    }
+    return layout.write(v, preserve);
 }
 
 FramingPlan planCameraFraming(u8 webKind,
@@ -145,7 +205,7 @@ FramingPlan planCameraFraming(u8 webKind,
     const Vec3d pointNorm{(centerMm.x - sceneCenterMm.x) * sceneScale,
                           (centerMm.y - sceneCenterMm.y) * sceneScale,
                           (centerMm.z - sceneCenterMm.z) * sceneScale};
-    const Vec3d c = rotateViewPoint(pointNorm, yawRad, pitchRad, rollRad, k);
+    const Vec3d c = computeViewBasis(k, yawRad, pitchRad, rollRad).toView(pointNorm);
     if (!(fovYDeg > 0.0 && fovYDeg < 180.0)) return plan;
     // Keep Frame's 45 degree framing. A sphere subtends asin(radius / distance).
     // A point has no visible extent and needs a non-zero camera distance.
@@ -190,6 +250,7 @@ bool computeClipPlanes(u8 webKind,
     const bool orthographic = (k != 0u);
     const bool finiteScene = hasSceneBounds && finiteVec(sceneMinMm) && finiteVec(sceneMaxMm);
 
+    const auto basis = computeViewBasis(k, yawRad, pitchRad, rollRad);
     auto measureBox = [&](const Vec3d& bMin, const Vec3d& bMax, f64& outFront, f64& outBack, f64& outPad) {
         f64 front = orthographic ? 0.0 : std::numeric_limits<f64>::infinity();
         f64 back  = 0.001;
@@ -199,8 +260,7 @@ bool computeClipPlanes(u8 webKind,
                 (((mask & 2) ? bMax.y : bMin.y) - sceneCenterMm.y) * sceneScale,
                 (((mask & 4) ? bMax.z : bMin.z) - sceneCenterMm.z) * sceneScale,
             };
-            const Vec3d rp = rotateViewPoint(p, yawRad, pitchRad, rollRad, k);
-            const f64 depth = 3.2 - rp.z - orbitOffsetNorm.z;
+            const f64 depth = 3.2 + dot(basis.forward, p) - orbitOffsetNorm.z;
             if (depth < front) front = depth;
             if (depth > back)  back  = depth;
         }

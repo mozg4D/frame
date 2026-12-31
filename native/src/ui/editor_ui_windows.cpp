@@ -228,14 +228,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
         }
         hslBarDragging_ = -1;
     }
-    if (browserMarqueeActive_) {
-        scene.setSelectionWithPrimary(browserMarqueePrevSel_, browserMarqueePrevPrimary_);
-        selectedTagKind_      = browserMarqueePrevTagKind_;
-        selectedTagOwner_     = browserMarqueePrevTagOwner_;
-        selectedTagChipIdx_   = browserMarqueePrevTagChip_;
-        browserMarqueeActive_ = false;
-        browserMarqueePrevSel_.clear();
-    }
+    cancelBrowserMarquee(scene);
     clearTreePaint();
     // P1-11: Focus-loss shares exact Escape rollback for Curves drag and UV drag!
     if (curvesDragKind_ != 0u) {
@@ -250,9 +243,8 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
     curvesMarqueeActive_ = false;
     curvesTrackMarquee_  = false;
     if (matMarqueeActive_) {
-        selectedMaterials_ = matMarqueePrevSel_;
-        activeMaterial_    = matMarqueePrevActive_;
-        matMarqueeActive_  = false;
+        selectedMaterials_ = std::move(matMarqueePrevSel_);
+        matMarqueeActive_ = matMarqueeMoved_ = false;
     }
     if (curvesResizing_) {
         preferredCurvesHeightDip_ = curvesResizeStartPref_;
@@ -269,7 +261,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
     uvPanning_             = false;
     browserDragging_       = false;
     browserDragEntity_     = EntityId::invalid();
-    browserDragRoots_.clear();
+    browserDragRoots_.clear(); browserRootHandles_.clear();
     browserMatTagDragging_ = false;
     browserMatTagDragSrc_  = EntityId::invalid();
     assetDragging_         = false;

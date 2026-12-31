@@ -6,6 +6,8 @@
 
 #include "geometry/spline_generators.hpp"
 
+#include "core/expansion_budget.hpp"
+
 #include "geometry/cage_resolver.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/spline_authoring.hpp"
@@ -1431,9 +1433,43 @@ bool buildExtrudeContourCage(const SplineCageData& profile,
     return composeExtrudeContourCage(profile, specs, opts, outData, outPlan, outError);
 }
 
+// Both planar and spatial extrusions have the same authored ring IDs, rail
+// order and control handles. Build the second ring in its final storage.
+bool appendExtrusionRings(const SplineCageData& profile, Vec3d delta,
+                          SplineCageData& cage, std::string* error) {
+    const u64 vertices = profile.vertices.size(), spans = profile.segments.size();
+    const u64 sequences = profile.sequences.size();
+    cage = makeEmptyCage(profile.approxAngle);
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+    if (vertices * 2u + cage.nextId > kInvalidU32 || spans * 2u + vertices > kInvalidU32 ||
+        sequences * 2u + vertices > kInvalidU32 ||
+        !budget.reserve(cage.vertices, vertices * 2u) ||
+        !budget.reserve(cage.segments, spans * 2u + vertices) ||
+        !budget.reserve(cage.sequences, sequences * 2u + vertices)) {
+        if (error) *error = "Extrusion exceeds available control storage";
+        return false;
+    }
+    appendPrefixedCage(cage, profile, "bottom:");
+    appendPrefixedCage(cage, profile, "top:");
+    for (size_t i = profile.vertices.size(); i < cage.vertices.size(); ++i) {
+        if (!ExtrusionPlan::translateControl(cage.vertices[i].pos, delta)) {
+            if (error) *error = "Extruded control must be finite";
+            return false;
+        }
+    }
+    return true;
+}
+
+u32 appendExtrusionRail(SplineCageData& cage, u32 bottom, u32 top, bool boundary) {
+    const u32 sequence = addSequence(cage, false);
+    const u32 id = addSegment(cage, sequence, bottom, top);
+    cage.segments[id].hasBoundary = true;
+    cage.segments[id].boundary = boundary;
+    return id;
+}
+
 bool buildOpenExtrudeCage(const SplineCageData& profile,
                           Vec3d offsetVec,
-                          const SplineTopology& /*topo*/,
                           const ExtrudeGenOptions& opts,
                           SplineCageData& outData,
                           GeneratedCellPlan& outPlan,
@@ -1447,11 +1483,7 @@ bool buildOpenExtrudeCage(const SplineCageData& profile,
         outPlan = {};
         return true;
     }
-    outData = makeEmptyCage(profile.approxAngle);
-    SplineCageData top = profile;
-    for (auto& v : top.vertices) v.pos = v.pos + offsetVec;
-    appendPrefixedCage(outData, profile, "bottom:");
-    appendPrefixedCage(outData, top, "top:");
+    if (!appendExtrusionRings(profile, offsetVec, outData, outError)) return false;
     const u32 nSeg = static_cast<u32>(profile.segments.size());
     const u32 nVert = static_cast<u32>(profile.vertices.size());
 
@@ -1463,11 +1495,7 @@ bool buildOpenExtrudeCage(const SplineCageData& profile,
     std::vector<u32> rails(nVert, kInvalidU32);
     for (u32 v = 0; v < nVert; ++v) {
         if (degree[v] == 0u) continue;
-        const u32 q = addSequence(outData, false);
-        const u32 seg = addSegment(outData, q, v, nVert + v);
-        outData.segments[seg].hasBoundary = true;
-        outData.segments[seg].boundary = (degree[v] == 1u);
-        rails[v] = seg;
+        rails[v] = appendExtrusionRail(outData, v, nVert + v, degree[v] == 1u);
     }
     stripStraightHandles(outData);
     std::vector<PendingFace> faces;
@@ -2002,14 +2030,8 @@ bool buildExtrudeFilletCage(const SplineCageData& profile,
 }
 
 // =============================================================================
-// Direct Planar Extrusion (orderedExtrusion, planarExtrusion, extrusionMesh)
+// Direct planar extrusion
 // =============================================================================
-
-inline bool directExtrusionSettings(const ExtrudeGenOptions& opts) {
-    return std::isfinite(opts.offset) && std::isfinite(opts.startFillet) && std::isfinite(opts.endFillet) &&
-           !((opts.startCap && opts.startFillet != 0.0) || (opts.endCap && opts.endFillet != 0.0)) &&
-           std::abs(opts.offset) > 1e-9;
-}
 
 std::vector<spline_sampling::SampledCubicPoint> sampleSeg(const SplineCageData& c, u32 segIdx) {
     const auto& s = c.segments[segIdx];
@@ -2021,13 +2043,9 @@ std::vector<spline_sampling::SampledCubicPoint> sampleSeg(const SplineCageData& 
 bool buildExtrusionCageDirect(const SplineCageData& profile,
                               Vec3d delta,
                               const ExtrudeGenOptions& opts,
-                              const std::vector<u32>& ends,
-                              SplineCageData& outData) {
-    outData = makeEmptyCage(profile.approxAngle);
-    SplineCageData top = profile;
-    for (auto& v : top.vertices) v.pos = v.pos + delta;
-    appendPrefixedCage(outData, profile, "bottom:");
-    appendPrefixedCage(outData, top, "top:");
+                              std::span<const u32> ends,
+                              SplineCageData& outData, std::string* outError) {
+    if (!appendExtrusionRings(profile, delta, outData, outError)) return false;
     const u32 nSeg = static_cast<u32>(profile.segments.size());
     const u32 nVert = static_cast<u32>(profile.vertices.size());
     for (u32 i = 0; i < nSeg; ++i) {
@@ -2040,12 +2058,10 @@ bool buildExtrusionCageDirect(const SplineCageData& profile,
             outData.segments[nSeg + i].boundary = true;
         }
     }
-    std::unordered_set<u32> endSet(ends.begin(), ends.end());
     for (u32 v = 0; v < nVert; ++v) {
-        const u32 q = addSequence(outData, false);
-        const u32 seg = addSegment(outData, q, v, nVert + v);
-        outData.segments[seg].hasBoundary = true;
-        outData.segments[seg].boundary = endSet.count(v) != 0u;
+        const bool boundary = !ends.empty() && ends.front() == v;
+        appendExtrusionRail(outData, v, nVert + v, boundary);
+        if (boundary) ends = ends.subspan(1);
     }
     return true;
 }
@@ -2966,9 +2982,13 @@ void scaleCageInPlace(SplineCageData& c, f64 s) {
     }
 }
 
+void offsetCellEdges(auto& cell, u32 offset) {
+    for (auto& loop : cell.loops) for (auto& ref : loop) ref.edge += offset;
+}
+
 void appendSourceFace(GeneratedCellPlan& out, GeneratedFace&& face, size_t source, size_t index, u32 offset) {
     face.id = "source:" + std::to_string(source) + ":" + std::to_string(index);
-    for (auto& loop : face.loops) for (auto& ref : loop) ref.edge += offset;
+    offsetCellEdges(face, offset);
     out.fills.push_back(std::move(face));
 }
 
@@ -3225,6 +3245,23 @@ SplineCageData mergeSplineCages(std::span<const SplineCageData> parts) {
     return out;
 }
 
+SplineCageData mergePatchSources(std::span<SplineCageData> sources) {
+    if (sources.size() == 1) return std::move(sources.front());
+    auto result = mergeSplineCages(sources);
+    u32 offset = 0;
+    size_t count = 0;
+    for (const auto& source : sources) count += source.sourceCells.size();
+    result.sourceCells.reserve(count);
+    for (auto& source : sources) {
+        for (auto& cell : source.sourceCells) {
+            offsetCellEdges(cell, offset);
+            result.sourceCells.push_back(std::move(cell));
+        }
+        offset += static_cast<u32>(source.segments.size());
+    }
+    return result;
+}
+
 bool classifySurfaceCell(const SplineCageData& cage,
                          const std::vector<std::vector<SplineCellEdgeRef>>& loops,
                          bool planar,
@@ -3275,6 +3312,17 @@ std::vector<u8> computeHardProfileVerts(const SplineCageData& profile) {
 
 } // namespace
 
+bool ExtrusionPlan::translateControl(Vec3d& point, Vec3d delta) noexcept {
+    point = point + delta;
+    return finite3(point);
+}
+
+bool ExtrudeGenOptions::supportsPlan() const noexcept {
+    return std::isfinite(offset) && std::isfinite(startFillet) && std::isfinite(endFillet) &&
+           !(startCap && startFillet != 0.0) && !(endCap && endFillet != 0.0) &&
+           std::abs(offset) > 1e-9;
+}
+
 bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
                                    f64 offset,
                                    bool startCap,
@@ -3284,18 +3332,47 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
     outSurface = {};
     if (!std::isfinite(offset) || !std::isfinite(plan.normal.x) ||
         !std::isfinite(plan.normal.y) || !std::isfinite(plan.normal.z) ||
-        (plan.positions.size() % 3u) != 0u) {
+        plan.positions.size() % 3u || plan.indices.size() % 3u || plan.walls.size() % 2u) {
         return false;
     }
     const size_t count = plan.positions.size() / 3u;
-    if (count == 0u) return false;
+    const u64 indices = static_cast<u64>(plan.indices.size()) * (u64{startCap} + u64{endCap})
+                      + static_cast<u64>(plan.walls.size()) * 3u;
+    if (!count || count > kInvalidU32 / 2u || indices / 3u > kInvalidU32 ||
+        indices > outSurface.indices.max_size() || count > outSurface.vertices.max_size() / 6u)
+        return false;
     for (u32 idx : plan.indices) {
         if (idx >= count) return false;
     }
-    for (u32 idx : plan.walls) {
-        if (idx >= count) return false;
+    // A planar profile is a collection of chains and rings (degree <= 2).
+    // Index each undirected edge by its lower vertex, then emit hard pairs
+    // directly in lexicographic order. No hash set or per-offset sort.
+    std::vector<std::array<u32, 2>> higher;
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+    if (!budget.reserve(higher, count) ||
+        !budget.reserve(outSurface.vertices, count * 6ull) ||
+        !budget.reserve(outSurface.indices, indices) ||
+        !budget.reserve(outSurface.triEdgeFlags, indices / 3u)) return false;
+    higher.resize(count, {kInvalidU32, kInvalidU32});
+    u64 rim = 0;
+    for (size_t i = 0; i < plan.walls.size(); i += 2u) {
+        const auto [a, b] = std::minmax(plan.walls[i], plan.walls[i + 1u]);
+        if (b >= count || a == b) return false;
+        auto& [first, second] = higher[a];
+        if (b == first || b == second) continue;
+        if (second != kInvalidU32) return false;
+        second = std::max(first, b);
+        first = std::min(first, b);
+        ++rim;
     }
-    const Vec3d delta = plan.normal * offset;
+    const auto hard = [&](u32 v) {
+        return v < plan.isHardCornerVertex.size() && plan.isHardCornerVertex[v] != 0;
+    };
+    u64 vertical = 0;
+    for (u32 v = 0; v < count; ++v) vertical += hard(v);
+    const u64 hardIds = 2ull * (vertical + rim * (u64{startCap} + u64{endCap}));
+    if (!budget.reserve(outSurface.patchHardEdges, hardIds)) return false;
+    const Vec3d delta = plan.offsetVector(offset);
     if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || !std::isfinite(delta.z)) return false;
     const bool reverse = offset < 0.0;
     outSurface.vertices.resize(count * 6u);
@@ -3338,19 +3415,10 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
             else { bmin.z = std::min({bmin.z, fx, fy}); bmax.z = std::max({bmax.z, fx, fy}); }
         }
     }
-    const size_t totalIdx = plan.indices.size() * (static_cast<size_t>(startCap) + static_cast<size_t>(endCap))
-                          + plan.walls.size() * 3u;
-    outSurface.indices.reserve(totalIdx);
-    outSurface.triEdgeFlags.reserve(totalIdx / 3u);
-    auto edgeKey = [](u32 u, u32 v) -> u64 {
-        if (u > v) std::swap(u, v);
-        return (static_cast<u64>(u) << 32u) | static_cast<u64>(v);
+    auto isRim = [&](u32 a, u32 b) {
+        if (a > b) std::swap(a, b);
+        return higher[a][0] == b || higher[a][1] == b;
     };
-    std::unordered_set<u64> wallEdges;
-    wallEdges.reserve(plan.walls.size());
-    for (size_t i = 0; i + 1u < plan.walls.size(); i += 2u) {
-        wallEdges.insert(edgeKey(plan.walls[i], plan.walls[i + 1u]));
-    }
     auto tri = [&](u32 a, u32 b, u32 c, u8 mask) {
         outSurface.indices.push_back(a);
         outSurface.indices.push_back(reverse ? c : b);
@@ -3362,9 +3430,9 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
     };
     for (size_t i = 0; i < plan.indices.size(); i += 3u) {
         const u32 a = plan.indices[i], b = plan.indices[i + 1u], c = plan.indices[i + 2u];
-        const bool eBC = wallEdges.contains(edgeKey(b, c));
-        const bool eCA = wallEdges.contains(edgeKey(c, a));
-        const bool eAB = wallEdges.contains(edgeKey(a, b));
+        const bool eBC = isRim(b, c);
+        const bool eCA = isRim(c, a);
+        const bool eAB = isRim(a, b);
         if (startCap) {
             // Triangle (v0=a, v1=c, v2=b): bit0=(c,b), bit1=(b,a), bit2=(a,c)
             const u8 mask = static_cast<u8>((eBC ? 1u : 0u) | (eAB ? 2u : 0u) | (eCA ? 4u : 0u));
@@ -3385,34 +3453,22 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
         // Tri 2: (v0=a, v1=bTop, v2=aTop) -> bit0=(bTop,aTop) top rim, bit1=(aTop,a) vertical at a, bit2=diagonal(0)
         tri(a, b + static_cast<u32>(count), a + static_cast<u32>(count), static_cast<u8>(1u | (cornerA ? 2u : 0u)));
     }
-    // Emit exact tangent-collinearity hard edge pairs: cap rims (cap-to-wall) + kinked vertical rails.
-    std::vector<std::pair<u32, u32>> hardPairs;
-    hardPairs.reserve(plan.walls.size() * 2u);
-    auto pushHard = [&](u32 u, u32 v) {
-        if (u != v) hardPairs.push_back(u < v ? std::pair{u, v} : std::pair{v, u});
+    const u32 n = static_cast<u32>(count);
+    auto pair = [&](u32 a, u32 b) {
+        outSurface.patchHardEdges.push_back(a);
+        outSurface.patchHardEdges.push_back(b);
     };
-    const u32 countU32 = static_cast<u32>(count);
-    for (size_t i = 0; i < plan.walls.size(); i += 2u) {
-        const u32 a = plan.walls[i], b = plan.walls[i + 1u];
-        if (startCap) pushHard(a, b);
-        if (endCap) pushHard(a + countU32, b + countU32);
-        if (a < plan.isHardCornerVertex.size() && plan.isHardCornerVertex[a] != 0u) {
-            pushHard(a, a + countU32);
-        }
-        if (b < plan.isHardCornerVertex.size() && plan.isHardCornerVertex[b] != 0u) {
-            pushHard(b, b + countU32);
-        }
+    for (u32 a = 0; a < n; ++a) {
+        if (startCap) for (u32 b : higher[a]) if (b != kInvalidU32) pair(a, b);
+        if (hard(a)) pair(a, a + n);
     }
-    std::sort(hardPairs.begin(), hardPairs.end());
-    hardPairs.erase(std::unique(hardPairs.begin(), hardPairs.end()), hardPairs.end());
-    outSurface.patchHardEdges.reserve(hardPairs.size() * 2u);
-    for (const auto& [u, v] : hardPairs) {
-        outSurface.patchHardEdges.push_back(u);
-        outSurface.patchHardEdges.push_back(v);
+    if (endCap) {
+        for (u32 a = 0; a < n; ++a)
+            for (u32 b : higher[a]) if (b != kInvalidU32) pair(a + n, b + n);
     }
     outSurface.boundsMin = bmin;
     outSurface.boundsMax = bmax;
-    outSurface.cells = plan.cells - (2u - static_cast<u32>(startCap) - static_cast<u32>(endCap)) * static_cast<u32>(plan.ranges.size());
+    outSurface.cells = plan.cells - (2u - static_cast<u32>(startCap) - static_cast<u32>(endCap)) * plan.capCells;
     outSurface.vertexCount = static_cast<u32>(outSurface.vertices.size() / 3u);
     outSurface.triCount = static_cast<u32>(outSurface.indices.size() / 3u);
     outSurface.profileReused = reused;
@@ -3420,18 +3476,99 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
     return true;
 }
 
+namespace {
+// Consecutive closed contours already define a unique traversal. For open
+// chains, partitions or authored boundaries the general resolver owns it.
+bool hasOrderedContours(const SplineCageData& profile, std::span<const u32> degree) {
+    if (profile.segments.empty() || profile.vertices.size() != profile.segments.size()) return false;
+    for (u32 d : degree) if (d != 2u) return false;
+    size_t expected = 0;
+    for (const auto& contour : profile.sequences) {
+        if (!contour.closed || contour.segments.size() < 2u) return false;
+        u32 vertex = contour.first;
+        for (const u32 edge : contour.segments) {
+            if (edge != expected++ || edge >= profile.segments.size()) return false;
+            const auto& e = profile.segments[edge];
+            if (e.a != vertex || e.boundary || e.a == e.b) return false;
+            vertex = e.b;
+        }
+        if (vertex != contour.first) return false;
+    }
+    return expected == profile.segments.size();
+}
+
+bool orderedCaps(const SplineCageData& profile, const FittedPlane& plane,
+                 const ExtrusionPlan& plan, std::span<const std::vector<u32>> edgeIds,
+                 std::vector<cage_resolver::ResolvedCell>& fills) {
+    std::vector<cage_resolver::PlanarNestRegion> regions(profile.sequences.size());
+    std::vector<LoopRefList> loops(regions.size());
+    Vec3d lo = profile.vertices.front().pos, hi = lo;
+    for (const auto& v : profile.vertices) {
+        lo = {std::min(lo.x, v.pos.x), std::min(lo.y, v.pos.y), std::min(lo.z, v.pos.z)};
+        hi = {std::max(hi.x, v.pos.x), std::max(hi.y, v.pos.y), std::max(hi.z, v.pos.z)};
+    }
+    const auto eps = cage_resolver::ResolveOptions{}.tolerance * std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z});
+    for (u32 i = 0; i < regions.size(); ++i) {
+        auto& region = regions[i];
+        region.component = i;
+        const auto& ids = profile.sequences[i].segments;
+        auto& loop = loops[i];
+        loop.reserve(ids.size());
+        auto& poly = region.poly;
+        poly.reserve(ids.size());
+        for (const auto edge : ids) {
+            loop.push_back({edge, false});
+            const auto& samples = edgeIds[edge];
+            for (size_t k = 0; k + 1 < samples.size(); ++k) {
+                const size_t at = 3ull * samples[k];
+                const auto p = Vec3d{plan.positions[at], plan.positions[at+1], plan.positions[at+2]} - plane.origin;
+                poly.push_back({dot(p, plane.u), dot(p, plane.v)});
+            }
+        }
+        f64 twiceArea = 0.0;
+        for (size_t k = 1; k + 1 < poly.size(); ++k) {
+            const auto a = poly[k] - poly[0], b = poly[k + 1] - poly[0];
+            twiceArea += a.x * b.y - b.x * a.y;
+        }
+        region.area = std::abs(twiceArea) * 0.5;
+        if (!(region.area > eps * eps)) return false;
+        if (twiceArea < 0) {
+            // Like the resolver, start at the first edge in either direction.
+            std::reverse(loop.begin() + 1, loop.end());
+            for (auto& ref : loop) ref.reversed = true;
+        }
+    }
+    std::vector<std::vector<u32>> children;
+    cage_resolver::nestPlanarRegions(regions, children, eps);
+    for (u32 i = 0; i < regions.size(); ++i) {
+        bool hole = false;
+        for (i32 parent = regions[i].parent; parent >= 0; parent = regions[parent].parent) hole = !hole;
+        if (hole) continue;
+        auto& cell = fills.emplace_back();
+        cell.loops.push_back(std::move(loops[i]));
+        for (const u32 child : children[i]) cell.loops.push_back(reverseLoopRefs(loops[child]));
+    }
+    return true;
+}
+
+struct DirectExtrusionResult {
+    SplineCageData cage;
+    DirectExtrusionSurface surface;
+};
+
 bool buildPlanarExtrusion(const SplineCageData& profile,
                           const ExtrudeGenOptions& opts,
                           const ExtrusionPlan* cachedPlan,
+                          ExtrusionPlan* retainPlan,
                           DirectExtrusionResult& out,
                           std::string* outError) {
-    out = {};
-    if (!directExtrusionSettings(opts)) return false;
+    if (!opts.supportsPlan()) return false;
 
-    const ExtrusionPlan* planPtr = cachedPlan;
-    bool reused = (cachedPlan != nullptr);
-    if (!planPtr) {
+    ExtrusionPlan plan;
+    if (!cachedPlan) {
         std::vector<Vec3d> points;
+        if (profile.segments.size() > points.max_size() / 4u) return false;
+        points.reserve(4u * profile.segments.size());
         for (u32 i = 0; i < static_cast<u32>(profile.segments.size()); ++i) {
             const auto cp = segmentCp(profile, i);
             points.insert(points.end(), cp.begin(), cp.end());
@@ -3443,114 +3580,107 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
         if (plane.maxError > 128.0 * kEps * scale) return false;
 
         cage_resolver::ResolveResult resolved;
-        if (!resolveSourceCaps(profile, resolved)) return false;
-
-        std::vector<u32> uses(profile.segments.size(), 0);
-        for (const auto& f : resolved.fills) {
-            for (const auto& loop : f.loops) {
-                for (const auto& ref : loop) {
-                    if (ref.edge < uses.size()) ++uses[ref.edge];
-                }
-            }
-        }
         std::vector<u32> degree(profile.vertices.size(), 0);
         for (const auto& e : profile.segments) {
             if (e.a < degree.size()) ++degree[e.a];
             if (e.b < degree.size()) ++degree[e.b];
         }
         for (u32 d : degree) if (d > 2u) return false;
+        const bool ordered = hasOrderedContours(profile, degree) &&
+            cage_resolver::axisAlignedProfile(profile.segments.size(), [&](size_t i) { return points.data() + 4u * i; });
         std::vector<u32> unfilled;
-        for (u32 i = 0; i < static_cast<u32>(uses.size()); ++i) {
-            if (uses[i] == 0u) unfilled.push_back(i);
-            else if (uses[i] != 1u) return false;
-        }
-        std::unordered_set<u32> incoming, outgoing;
-        std::unordered_map<u32, std::vector<u32>> unfilledAdj;
-        for (u32 id : unfilled) {
-            const auto& e = profile.segments[id];
-            if (outgoing.count(e.a) || incoming.count(e.b)) return false;
-            outgoing.insert(e.a);
-            incoming.insert(e.b);
-            unfilledAdj[e.a].push_back(id);
-            unfilledAdj[e.b].push_back(id);
-        }
-        std::unordered_set<u32> seen;
-        for (u32 seed : unfilled) {
-            if (seen.count(seed)) continue;
-            bool open = false;
-            std::vector<u32> stack{seed};
-            while (!stack.empty()) {
-                const u32 id = stack.back();
-                stack.pop_back();
-                if (!seen.insert(id).second) continue;
-                const auto& e = profile.segments[id];
-                for (u32 v : {e.a, e.b}) {
-                    if (degree[v] == 1u) open = true;
-                    auto it = unfilledAdj.find(v);
-                    if (it != unfilledAdj.end()) {
-                        for (u32 nxt : it->second) if (!seen.count(nxt)) stack.push_back(nxt);
+        if (!ordered) {
+            if (!resolveSourceCaps(profile, resolved)) return false;
+
+            std::vector<u32> uses(profile.segments.size(), 0);
+            for (const auto& f : resolved.fills) {
+                for (const auto& loop : f.loops) {
+                    for (const auto& ref : loop) {
+                        if (ref.edge < uses.size()) ++uses[ref.edge];
                     }
                 }
             }
-            if (!open) return false;
-        }
-
-        std::vector<std::vector<spline_sampling::SampledCubicPoint>> samples(profile.segments.size());
-        for (u32 i = 0; i < static_cast<u32>(profile.segments.size()); ++i) {
-            samples[i] = sampleSeg(profile, i);
-            if (samples[i].size() < 2u) return false;
-            for (size_t j = 1; j < samples[i].size(); ++j) {
-                if (dist3(samples[i][j].position, samples[i][j - 1u].position) == 0.0) return false;
+            for (u32 i = 0; i < static_cast<u32>(uses.size()); ++i) {
+                if (uses[i] == 0u) unfilled.push_back(i);
+                else if (uses[i] != 1u) return false;
+            }
+            std::unordered_set<u32> incoming, outgoing;
+            std::unordered_map<u32, std::vector<u32>> unfilledAdj;
+            for (u32 id : unfilled) {
+                const auto& e = profile.segments[id];
+                if (outgoing.count(e.a) || incoming.count(e.b)) return false;
+                outgoing.insert(e.a);
+                incoming.insert(e.b);
+                unfilledAdj[e.a].push_back(id);
+                unfilledAdj[e.b].push_back(id);
+            }
+            std::unordered_set<u32> seen;
+            for (u32 seed : unfilled) {
+                if (seen.count(seed)) continue;
+                bool open = false;
+                std::vector<u32> stack{seed};
+                while (!stack.empty()) {
+                    const u32 id = stack.back();
+                    stack.pop_back();
+                    if (!seen.insert(id).second) continue;
+                    const auto& e = profile.segments[id];
+                    for (u32 v : {e.a, e.b}) {
+                        if (degree[v] == 1u) open = true;
+                        auto it = unfilledAdj.find(v);
+                        if (it != unfilledAdj.end()) {
+                            for (u32 nxt : it->second) if (!seen.count(nxt)) stack.push_back(nxt);
+                        }
+                    }
+                }
+                if (!open) return false;
             }
         }
 
-        const std::vector<u8> hardProfileVert = computeHardProfileVerts(profile);
-        ExtrusionPlan plan;
-        std::unordered_map<std::string, u32> keyMap;
-        auto pushPt = [&](const std::string& key, Vec3d p, bool isCorner, bool isHardCorner) -> u32 {
-            auto it = keyMap.find(key);
-            if (it != keyMap.end()) {
-                if (isCorner && it->second < plan.isCornerVertex.size()) {
-                    plan.isCornerVertex[it->second] = 1u;
-                }
-                if (isHardCorner && it->second < plan.isHardCornerVertex.size()) {
-                    plan.isHardCornerVertex[it->second] = 1u;
-                }
-                return it->second;
-            }
-            const u32 id = static_cast<u32>(plan.positions.size() / 3u);
-            plan.positions.push_back(p.x);
-            plan.positions.push_back(p.y);
-            plan.positions.push_back(p.z);
-            plan.isCornerVertex.push_back(isCorner ? 1u : 0u);
-            plan.isHardCornerVertex.push_back(isHardCorner ? 1u : 0u);
-            keyMap[key] = id;
-            return id;
-        };
+        // A vertex owns one sample, interior knots belong to exactly one edge.
+        // Keep their first-seen order for cap triangles and face-varying data.
+        std::vector<u32> vertexIds(profile.vertices.size(), kInvalidU32);
         std::vector<std::vector<u32>> edgeIds(profile.segments.size());
-        for (u32 id = 0; id < static_cast<u32>(profile.segments.size()); ++id) {
-            const auto& e = profile.segments[id];
-            const auto& list = samples[id];
-            edgeIds[id].reserve(list.size());
-            for (size_t i = 0; i < list.size(); ++i) {
-                std::string k;
-                bool isCorner = false;
-                bool isHardCorner = false;
-                if (i == 0u) {
-                    k = "v:" + std::to_string(e.a);
-                    isCorner = true;
-                    isHardCorner = (e.a < hardProfileVert.size()) && (hardProfileVert[e.a] != 0u);
-                } else if (i + 1u == list.size()) {
-                    k = "v:" + std::to_string(e.b);
-                    isCorner = true;
-                    isHardCorner = (e.b < hardProfileVert.size()) && (hardProfileVert[e.b] != 0u);
-                } else {
-                    k = "s:" + std::to_string(id) + ":" + std::to_string(i);
+        std::vector<spline_sampling::AdaptiveBreak> scratch;
+        const auto hard = computeHardProfileVerts(profile);
+        plan.positions.reserve(3u * profile.vertices.size());
+        plan.isCornerVertex.reserve(profile.vertices.size());
+        plan.isHardCornerVertex.reserve(profile.vertices.size());
+        if (retainPlan) plan.knots.reserve(profile.segments.size());
+        auto point = [&](u32 index) -> Vec3d {
+            const size_t i = static_cast<size_t>(index) * 3u;
+            return {plan.positions[i], plan.positions[i + 1], plan.positions[i + 2]};
+        };
+        for (u32 id = 0; id < profile.segments.size(); ++id) {
+            const auto& edge = profile.segments[id];
+            const auto cp = segmentCp(profile, id);
+            const auto samples = spline_sampling::segmentKnots(
+                cp.data(), edge.ha, edge.hb, segApproxAngle(profile, id), scratch);
+            if (samples.size() < 2u) return false;
+            auto& ids = edgeIds[id];
+            ids.reserve(samples.size());
+            for (size_t i = 0; i < samples.size(); ++i) {
+                const u32 v = i == 0 ? edge.a : i + 1 == samples.size() ? edge.b : kInvalidU32;
+                const bool corner = v != kInvalidU32;
+                u32 index = corner ? vertexIds[v] : kInvalidU32;
+                if (index == kInvalidU32) {
+                    if (plan.isCornerVertex.size() >= kInvalidU32 / 2u ||
+                        plan.positions.size() > plan.positions.max_size() - 3u) return false;
+                    const Vec3d pos = spline_sampling::cubicPoint(cp.data(), samples[i].t);
+                    index = static_cast<u32>(plan.isCornerVertex.size());
+                    if (corner) vertexIds[v] = index;
+                    plan.positions.insert(plan.positions.end(), {pos.x, pos.y, pos.z});
+                    plan.isCornerVertex.push_back(static_cast<u8>(corner));
+                    plan.isHardCornerVertex.push_back(static_cast<u8>(corner && hard[v] != 0));
                 }
-                edgeIds[id].push_back(pushPt(k, list[i].position, isCorner, isHardCorner));
+                if (i) {
+                    if (dist3(point(ids.back()), point(index)) == 0.0) return false;
+                    if (retainPlan) plan.knots.push_back(samples[i].t);
+                }
+                ids.push_back(index);
             }
         }
 
+        if (ordered && !orderedCaps(profile, plane, plan, edgeIds, resolved.fills)) return false;
         for (const auto& fill : resolved.fills) {
             std::vector<std::vector<Vec3d>> loopPos;
             std::vector<std::vector<u32>> loopIds;
@@ -3558,18 +3688,11 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
                 std::vector<Vec3d> lp;
                 std::vector<u32> li;
                 for (const auto& ref : loop) {
-                    const auto& list = samples[ref.edge];
                     const auto& ids = edgeIds[ref.edge];
-                    if (ref.reversed) {
-                        for (size_t j = list.size() - 1u; j > 0; --j) {
-                            lp.push_back(list[j].position);
-                            li.push_back(ids[j]);
-                        }
-                    } else {
-                        for (size_t j = 0; j + 1u < list.size(); ++j) {
-                            lp.push_back(list[j].position);
-                            li.push_back(ids[j]);
-                        }
+                    for (size_t j = 0; j + 1u < ids.size(); ++j) {
+                        const u32 index = ids[ref.reversed ? ids.size() - 1u - j : j];
+                        lp.push_back(point(index));
+                        li.push_back(index);
                     }
                 }
                 if (lp.size() < 3u) return false;
@@ -3577,37 +3700,31 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
                 loopIds.push_back(std::move(li));
             }
             std::vector<u32> cellTris;
-            std::string triErr;
-            if (!fast_patch::triangulatePlanarLoops3D(loopPos, loopIds, cellTris, &triErr)) {
-                if (outError) *outError = triErr;
-                return false;
-            }
-            auto getPos = [&](u32 idx) -> Vec3d {
-                return {plan.positions[idx * 3u], plan.positions[idx * 3u + 1u], plan.positions[idx * 3u + 2u]};
-            };
+            // Intersecting contours have no direct cap. They remain editable
+            // cage geometry just like open or nonplanar construction profiles.
+            if (!fast_patch::triangulatePlanarLoops3D(loopPos, loopIds, cellTris)) return false;
             i32 sign = 0;
             for (size_t i = 0; i + 2u < cellTris.size() && sign == 0; i += 3u) {
-                const Vec3d a = getPos(cellTris[i]);
-                const Vec3d b = getPos(cellTris[i + 1u]);
-                const Vec3d c = getPos(cellTris[i + 2u]);
+                const Vec3d a = point(cellTris[i]);
+                const Vec3d b = point(cellTris[i + 1u]);
+                const Vec3d c = point(cellTris[i + 2u]);
                 const f64 d = dot(cross(b - a, c - a), plane.normal);
                 if (std::abs(d) > 1e-18) sign = d > 0.0 ? 1 : -1;
             }
             if (sign == 0) return false;
-            const u32 start = static_cast<u32>(plan.indices.size() / 3u);
             for (size_t i = 0; i + 2u < cellTris.size(); i += 3u) {
                 plan.indices.push_back(cellTris[i]);
                 plan.indices.push_back(sign > 0 ? cellTris[i + 1u] : cellTris[i + 2u]);
                 plan.indices.push_back(sign > 0 ? cellTris[i + 2u] : cellTris[i + 1u]);
             }
-            plan.ranges.push_back({start, static_cast<u32>(plan.indices.size() / 3u) - start});
             for (const auto& loop : fill.loops) {
                 for (const auto& ref : loop) {
-                    auto ids = edgeIds[ref.edge];
-                    if (ref.reversed != (sign < 0)) std::reverse(ids.begin(), ids.end());
+                    const auto& ids = edgeIds[ref.edge];
+                    const bool rev = ref.reversed != (sign < 0);
                     for (size_t i = 1; i < ids.size(); ++i) {
-                        plan.walls.push_back(ids[i - 1u]);
-                        plan.walls.push_back(ids[i]);
+                        const size_t at = rev ? ids.size() - i : i;
+                        plan.walls.push_back(ids[rev ? at : at - 1]);
+                        plan.walls.push_back(ids[rev ? at - 1 : at]);
                     }
                 }
             }
@@ -3623,152 +3740,28 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
         for (u32 v = 0; v < static_cast<u32>(degree.size()); ++v) {
             if (degree[v] == 1u) plan.ends.push_back(v);
         }
-        plan.cells = static_cast<u32>(profile.segments.size() + 2u * resolved.fills.size());
-        plan.byteSize = plan.positions.size() * sizeof(f64) + plan.isCornerVertex.size() + (plan.indices.size() + plan.walls.size()) * sizeof(u32);
-        out.plan = std::move(plan);
-        out.hasNewPlan = true;
-        planPtr = &out.plan;
+        const u64 cells = profile.segments.size() + 2ull * resolved.fills.size();
+        if (cells > kInvalidU32) return false;
+        plan.cells = static_cast<u32>(cells);
+        plan.capCells = static_cast<u32>(resolved.fills.size());
     }
 
-    out.delta = planPtr->normal * opts.offset;
-    buildExtrusionCageDirect(profile, out.delta, opts, planPtr->ends, out.cage);
-    buildExtrusionSurfaceFromPlan(*planPtr, opts.offset, opts.startCap, opts.endCap, reused, out.surface);
-    out.profileToken = planPtr->token;
-    out.ok = true;
+    const auto& used = cachedPlan ? *cachedPlan : plan;
+    if (!buildExtrusionSurfaceFromPlan(used, opts.offset, opts.startCap, opts.endCap,
+                                       cachedPlan != nullptr, out.surface)) {
+        if (outError) *outError = "Extrusion surface exceeds representable geometry or available storage";
+        return false;
+    }
+    if (!buildExtrusionCageDirect(profile, used.offsetVector(opts.offset), opts, used.ends, out.cage, outError))
+        return false;
+    if (retainPlan && !cachedPlan) {
+        plan.controls.reserve(profile.vertices.size());
+        for (const auto& vertex : profile.vertices) plan.controls.push_back(vertex.pos);
+        *retainPlan = std::move(plan);
+    }
     return true;
 }
-
-bool buildOrderedExtrusion(const SplineCageData& profile,
-                           const ExtrudeGenOptions& opts,
-                           DirectExtrusionResult& out,
-                           std::string* outError) {
-    out = {};
-    if (!directExtrusionSettings(opts)) return false;
-    std::vector<u8> usedVerts(profile.vertices.size(), 0);
-    std::vector<u8> usedEdges(profile.segments.size(), 0);
-    std::vector<Vec3d> points;
-    size_t edgeCount = 0;
-    for (const auto& q : profile.sequences) {
-        if (!q.closed || q.segments.size() < 2u || q.first == kInvalidU32) return false;
-        u32 v = q.first;
-        for (u32 sid : q.segments) {
-            if (sid >= profile.segments.size() || v >= profile.vertices.size()) return false;
-            const auto& e = profile.segments[sid];
-            if (e.boundary || e.a != v || usedVerts[v] || usedEdges[sid]) return false;
-            const auto cp = segmentCp(profile, sid);
-            if (dist3(cp[0], cp[3]) <= 1e-9) return false;
-            points.insert(points.end(), cp.begin(), cp.end());
-            usedEdges[sid] = 1;
-            usedVerts[v] = 1;
-            ++edgeCount;
-            v = e.b;
-        }
-        if (v != q.first) return false;
-    }
-    if (edgeCount == 0u || edgeCount != profile.segments.size()) return false;
-    const FittedPlane plane = fitPlaneNe(points);
-    if (!plane.planar || dot(profileNormal(profile), plane.normal) < 1.0 - 1e-12) return false;
-    f64 scale = 1.0;
-    for (const auto& p : points) scale = std::max({scale, std::abs(p.x), std::abs(p.y), std::abs(p.z)});
-    if (plane.maxError > 128.0 * kEps * scale) return false;
-
-    const std::vector<u8> hardProfileVert = computeHardProfileVerts(profile);
-    std::vector<cage_resolver::PlanarNestRegion> regions;
-    std::vector<std::vector<u32>> regionKeys;
-    std::vector<std::vector<Vec3d>> regionPos3;
-    ExtrusionPlan plan;
-    f64 minX = std::numeric_limits<f64>::infinity(), minY = minX, maxX = -minX, maxY = -minX;
-    for (const auto& q : profile.sequences) {
-        std::vector<Vec3d> pos3;
-        std::vector<u32> keys;
-        std::vector<Vec2d> poly;
-        for (u32 sid : q.segments) {
-            const auto& seg = profile.segments[sid];
-            const auto list = sampleSeg(profile, sid);
-            if (list.size() < 2u) return false;
-            for (size_t i = 0; i + 1u < list.size(); ++i) {
-                const Vec3d p = list[i].position;
-                if (dist3(p, list[i + 1u].position) == 0.0) return false;
-                out.parameters.push_back(list[i + 1u].t);
-                const u32 vid = static_cast<u32>(plan.positions.size() / 3u);
-                keys.push_back(vid);
-                plan.positions.push_back(p.x);
-                plan.positions.push_back(p.y);
-                plan.positions.push_back(p.z);
-                plan.isCornerVertex.push_back(i == 0u ? 1u : 0u);
-                const bool isHardCorner = (i == 0u) && (seg.a < hardProfileVert.size()) && (hardProfileVert[seg.a] != 0u);
-                plan.isHardCornerVertex.push_back(isHardCorner ? 1u : 0u);
-                pos3.push_back(p);
-                const Vec3d rel = p - plane.origin;
-                const f64 x = dot(rel, plane.u);
-                const f64 y = dot(rel, plane.v);
-                poly.push_back({x, y});
-                minX = std::min(minX, x); minY = std::min(minY, y);
-                maxX = std::max(maxX, x); maxY = std::max(maxY, y);
-            }
-        }
-        if (poly.size() < 3u) return false;
-        f64 area2 = 0.0;
-        for (size_t i = 1; i + 1u < poly.size(); ++i) {
-            const Vec2d a = poly[0], b = poly[i], c = poly[i + 1u];
-            area2 += (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
-        }
-        if (area2 < 0.0) {
-            std::reverse(keys.begin(), keys.end());
-            std::reverse(pos3.begin(), pos3.end());
-            std::reverse(poly.begin(), poly.end());
-        }
-        cage_resolver::PlanarNestRegion reg;
-        reg.component = static_cast<u32>(regions.size());
-        reg.poly = std::move(poly);
-        reg.area = std::abs(area2) * 0.5;
-        regions.push_back(std::move(reg));
-        regionKeys.push_back(std::move(keys));
-        regionPos3.push_back(std::move(pos3));
-    }
-    const f64 eps = std::max(maxX - minX, maxY - minY) * 1e-7;
-    for (const auto& r : regions) if (r.area <= eps * eps) return false;
-
-    std::vector<std::vector<u32>> children;
-    cage_resolver::nestPlanarRegions(regions, children, eps);
-
-    for (size_t r = 0; r < regions.size(); ++r) {
-        int depth = 0;
-        for (i32 p = regions[r].parent; p >= 0; p = regions[p].parent) ++depth;
-        const auto& ids = regionKeys[r];
-        for (size_t i = 0; i < ids.size(); ++i) {
-            const u32 a = ids[i];
-            const u32 b = ids[(i + 1u) % ids.size()];
-            if (depth % 2) { plan.walls.push_back(b); plan.walls.push_back(a); }
-            else { plan.walls.push_back(a); plan.walls.push_back(b); }
-        }
-        if (depth % 2) continue;
-        std::vector<std::vector<Vec3d>> loopPos{regionPos3[r]};
-        std::vector<std::vector<u32>> loopIds{regionKeys[r]};
-        for (u32 cIdx : children[r]) {
-            loopPos.push_back(regionPos3[cIdx]);
-            loopIds.push_back(regionKeys[cIdx]);
-        }
-        const u32 start = static_cast<u32>(plan.indices.size() / 3u);
-        std::vector<u32> regTris;
-        std::string triErr;
-        if (!fast_patch::triangulatePlanarLoops3D(loopPos, loopIds, regTris, &triErr)) {
-            if (outError) *outError = triErr;
-            return false;
-        }
-        plan.indices.insert(plan.indices.end(), regTris.begin(), regTris.end());
-        plan.ranges.push_back({start, static_cast<u32>(plan.indices.size() / 3u) - start});
-    }
-    plan.normal = plane.normal;
-    plan.cells = static_cast<u32>(edgeCount + 2u * plan.ranges.size());
-    plan.byteSize = plan.positions.size() * sizeof(f64) + plan.isCornerVertex.size() + (plan.indices.size() + plan.walls.size()) * sizeof(u32);
-    out.delta = plan.normal * opts.offset;
-    buildExtrusionSurfaceFromPlan(plan, opts.offset, opts.startCap, opts.endCap, false, out.surface);
-    out.plan = std::move(plan);
-    out.hasNewPlan = true;
-    out.ok = true;
-    return true;
-}
+} // namespace
 
 static bool generateSingleCage(const GeneratorParams& params,
                                std::span<const SplineCageData> inputs,
@@ -3826,20 +3819,20 @@ static bool generateSingleCage(const GeneratorParams& params,
     if (!topo.planarContours.empty()) {
         return buildExtrudeContourCage(r, offsetVec, params.extrude, outCage, outPlan, outError);
     }
-    return buildOpenExtrudeCage(r, offsetVec, topo, params.extrude, outCage, outPlan, outError);
+    return buildOpenExtrudeCage(r, offsetVec, params.extrude, outCage, outPlan, outError);
 }
 
 bool generateSplineCage(const GeneratorParams& params,
                         std::span<const SplineCageData> inputs,
                         GeneratorOutput& out,
                         std::string* outError,
-                        const std::vector<const ExtrusionPlan*>* cachedPlans) {
+                        std::span<const ExtrusionPlan* const> cachedPlans,
+                        ExtrusionPlan* retainPlan) {
     out = {};
     if (inputs.empty() && params.kind != GeneratorKind::SplinePatch) {
         if (outError) *outError = "Choose a spline profile";
         return false;
     }
-    auto fin3 = [](const Vec3d& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
     if (params.kind == GeneratorKind::Extrude) {
         if (!std::isfinite(params.extrude.offset) || !std::isfinite(params.extrude.startFillet) ||
             !std::isfinite(params.extrude.endFillet)) {
@@ -3854,7 +3847,7 @@ bool generateSplineCage(const GeneratorParams& params,
     }
     for (const auto& c : inputs) {
         for (const auto& v : c.vertices) {
-            if (!fin3(v.pos)) {
+            if (!finite3(v.pos)) {
                 if (outError) *outError = "Generator input contains non-finite vertices";
                 return false;
             }
@@ -3864,7 +3857,7 @@ bool generateSplineCage(const GeneratorParams& params,
                 if (outError) *outError = "Generator input segment references out-of-range vertex";
                 return false;
             }
-            if (!fin3(s.ha) || !fin3(s.hb)) {
+            if (!finite3(s.ha) || !finite3(s.hb)) {
                 if (outError) *outError = "Generator input contains non-finite handles";
                 return false;
             }
@@ -3879,10 +3872,15 @@ bool generateSplineCage(const GeneratorParams& params,
         parts.reserve(inputs.size());
         bool allDirect = true;
         for (size_t i = 0; i < inputs.size(); ++i) {
-            const ExtrusionPlan* cached = (cachedPlans && i < cachedPlans->size()) ? (*cachedPlans)[i] : nullptr;
+            const ExtrusionPlan* cached = i < cachedPlans.size() ? cachedPlans[i] : nullptr;
             DirectExtrusionResult dr;
-            std::string dummyErr;
-            if (!buildPlanarExtrusion(inputs[i], params.extrude, cached, dr, &dummyErr)) {
+            std::string error;
+            if (!buildPlanarExtrusion(inputs[i], params.extrude, cached,
+                                      inputs.size() == 1u ? retainPlan : nullptr, dr, &error)) {
+                if (!error.empty()) {
+                    if (outError) *outError = std::move(error);
+                    return false;
+                }
                 allDirect = false;
                 break;
             }
@@ -3893,9 +3891,6 @@ bool generateSplineCage(const GeneratorParams& params,
             if (parts.size() == 1u) {
                 out.cage = std::move(parts[0].cage);
                 out.directSurface = std::move(parts[0].surface);
-                out.profileToken = parts[0].profileToken;
-                out.hasNewPlan = parts[0].hasNewPlan;
-                if (parts[0].hasNewPlan) out.newPlan = std::move(parts[0].plan);
                 return true;
             }
             Vec3f bmin{std::numeric_limits<f32>::infinity(), std::numeric_limits<f32>::infinity(), std::numeric_limits<f32>::infinity()};
@@ -3903,8 +3898,7 @@ bool generateSplineCage(const GeneratorParams& params,
             Vec3d wMin{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
             Vec3d wMax{-wMin.x, -wMin.y, -wMin.z};
             bool anyHasLo = false;
-            size_t totalV = 0, totalI = 0;
-            u32 cells = 0;
+            u64 totalV = 0, totalI = 0, totalHard = 0, cells = 0;
             bool allReused = true;
             for (const auto& p : parts) {
                 if (p.surface.hasLocalOrigin) anyHasLo = true;
@@ -3916,6 +3910,7 @@ bool generateSplineCage(const GeneratorParams& params,
                 wMax.z = std::max(wMax.z, static_cast<f64>(p.surface.boundsMax.z) + p.surface.localOriginMm.z);
                 totalV += p.surface.vertices.size();
                 totalI += p.surface.indices.size();
+                totalHard += p.surface.patchHardEdges.size();
                 cells += p.surface.cells;
                 if (!p.surface.profileReused) allReused = false;
             }
@@ -3923,11 +3918,17 @@ bool generateSplineCage(const GeneratorParams& params,
             const bool mergedHasLo = fast_patch::controlOrigin(wMin, wMax, mergedLo);
             out.directSurface.hasLocalOrigin = mergedHasLo;
             out.directSurface.localOriginMm = mergedLo;
-            out.directSurface.vertices.reserve(totalV);
-            out.directSurface.indices.reserve(totalI);
-            out.directSurface.triEdgeFlags.reserve(totalI / 3u);
-            std::vector<std::pair<u32, u32>> mergedHard;
-            for (const auto& p : parts) {
+            ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+            if (totalV / 3u > kInvalidU32 || totalI / 3u > kInvalidU32 || cells > kInvalidU32 ||
+                !budget.reserve(out.directSurface.vertices, totalV) ||
+                !budget.reserve(out.directSurface.indices, totalI) ||
+                !budget.reserve(out.directSurface.triEdgeFlags, totalI / 3u) ||
+                !budget.reserve(out.directSurface.patchHardEdges, totalHard) ||
+                !budget.reserve(out.sources, parts.size())) {
+                if (outError) *outError = "Combined extrusion exceeds available storage";
+                return false;
+            }
+            for (auto& p : parts) {
                 const u32 baseV = static_cast<u32>(out.directSurface.vertices.size() / 3u);
                 if (mergedHasLo || anyHasLo) {
                     const f64 sx = p.surface.localOriginMm.x - mergedLo.x;
@@ -3956,24 +3957,14 @@ bool generateSplineCage(const GeneratorParams& params,
                 for (u32 idx : p.surface.indices) out.directSurface.indices.push_back(idx + baseV);
                 out.directSurface.triEdgeFlags.insert(out.directSurface.triEdgeFlags.end(),
                                                       p.surface.triEdgeFlags.begin(), p.surface.triEdgeFlags.end());
-                for (size_t hi = 0; hi + 1u < p.surface.patchHardEdges.size(); hi += 2u) {
-                    const u32 a = p.surface.patchHardEdges[hi] + baseV;
-                    const u32 b = p.surface.patchHardEdges[hi + 1u] + baseV;
-                    mergedHard.push_back(a < b ? std::pair{a, b} : std::pair{b, a});
-                }
-                out.sources.push_back(p.cage);
-            }
-            std::sort(mergedHard.begin(), mergedHard.end());
-            mergedHard.erase(std::unique(mergedHard.begin(), mergedHard.end()), mergedHard.end());
-            out.directSurface.patchHardEdges.reserve(mergedHard.size() * 2u);
-            for (const auto& [a, b] : mergedHard) {
-                out.directSurface.patchHardEdges.push_back(a);
-                out.directSurface.patchHardEdges.push_back(b);
+                // Each source owns a disjoint range of vertices and sorted pairs.
+                for (const u32 v : p.surface.patchHardEdges) out.directSurface.patchHardEdges.push_back(v + baseV);
+                out.sources.push_back(std::move(p.cage));
             }
             out.hasSources = true;
             out.directSurface.boundsMin = bmin;
             out.directSurface.boundsMax = bmax;
-            out.directSurface.cells = cells;
+            out.directSurface.cells = static_cast<u32>(cells);
             out.directSurface.vertexCount = static_cast<u32>(out.directSurface.vertices.size() / 3u);
             out.directSurface.triCount = static_cast<u32>(out.directSurface.indices.size() / 3u);
             out.directSurface.profileReused = allReused;

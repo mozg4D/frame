@@ -202,6 +202,18 @@ struct DiagnosticReport {
 
 DiagnosticReport diagnoseMaterials(std::span<const DiagnosticObjectInput> objects);
 
+// Shelf handles use material slots. The implicit Default, if present, has
+// no display card. Coordinates are local to the scrollable shelf viewport.
+struct ShelfPick {
+    u32 count = 0, hidden = kInvalidU32, clicked = kInvalidU32;
+    bool shift = false, ctrl = false;
+    u32 columns = 0;
+    double left = 0, top = 0, cardWidth = 0, cardHeight = 0;
+    double x = 0, y = 0, px = 0, py = 0, width = 0, height = 0;
+};
+struct ShelfFocus { u32 active, anchor; };
+ShelfFocus selectShelf(const ShelfPick& input, std::vector<u32>& members, ShelfFocus focus);
+
 // Material shelf lifecycle: aliases, auto-split/rejoin, unused+duplicate cleanup & effective inheritance.
 struct ShelfAliasRow {
     material_aliases::Params params{};

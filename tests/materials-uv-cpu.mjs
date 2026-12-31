@@ -1,3 +1,4 @@
+import {uiHistorySource} from './command-session-fixture.mjs';
 import {keySource} from './hash-codec-fixture.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {isMainModule, runCPUSuite, createCapturedConsole} from "./test-policy.mjs";
@@ -49,9 +50,9 @@ function textureHistoryFixture(html){
  c.rememberAppearance=(hash,type,value)=>{c.scene.records.set(hash,{id:hash,type,value});(c.scene.appearanceIds??=new Set()).add(hash);};c.putAppearance=(h,f,t,v)=>{const k=c.FrameHash.address(h,f);c.rememberAppearance(k,t,v);return k;};c.appearanceId=(h,f)=>c.FrameHash.address(h,f);c.appearanceValue=(h,f)=>c.scene.records.get(c.appearanceId(h,f))?.value;c.nativeValue=c.appearanceValue;
  c.window.frameMaterialState=()=>({library:c.materials,owners:c.nodes.map(n=>({hash:n.nativeHash,parent:null,tags:n.tags.filter(t=>t.kind==='material').map(t=>({uid:t.uid,kind:t.kind,materialUID:c.materials[t.material||0].uid}))})),assets:[],dirty:true});
  vm.createContext(c);vm.runInContext(range(html,'    let renderMaterialCache=null,','    function appearanceId(')+range(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+'\nconst FrameHash=createFrameHashCodec(),FrameValue=FrameHash.values;this.FrameHash=FrameHash;\n'+keySource+range(html,'function framePruneRemovedMaterials(','function remove(){')+range(html,'function frameMaterialTracks(','function materialCleanupPlan(')+range(html,'function replaceMaterials(','function deleteSelectedMaterials()')+range(html,'    function appearanceLibrary(','    function refreshMaterialOwners(')+range(html,'    async function decodeAppearancePlan(','    function validatePolygonSets(')+[
- 'function snapshot(){','function frameLastUiLeaseSnapshot(){','function checkpoint(before)','function commit(action, refresh=true)','function restore(value,heldAnimation=null){','const frameTextureRemovalHistory=','const frameHierarchySnapshots=','async function frameApplyUiLease(','async function frameReplayUiOnly(','function remove(){','function frameWithdrawChannels(','function frameSerializeChannels(','function frameRestoreChannels('
- ].map(x=>line(html,x)).join('\n')+'\n'+range(html,'function createFrameNodeLookup(','const current =')+'\n'+range(html,'function descendants(id){','function treeOrder('),c);
- c.frameUndoUI=back=>c.frameReplayUiOnly(back);
+ 'function snapshot(){','function frameLastUiLeaseSnapshot(){','function checkpoint(before)','function commit(action, refresh=true)','function restore(value,heldAnimation=null){','const frameTextureRemovalHistory=','const frameHierarchySnapshots=','async function frameApplyUiLease(','function remove(){','function frameWithdrawChannels(','function frameSerializeChannels(','function frameRestoreChannels('
+ ].map(x=>line(html,x)).join('\n')+'\n'+uiHistorySource(html)+range(html,'function createFrameNodeLookup(','const current =')+'\n'+range(html,'function descendants(id){','function treeOrder('),c);
+ c.frameUndoUI=back=>c.replayUiFixture(back);
  c.run=s=>vm.runInContext(s,c);c.add=uid=>{const m={...c.frameDefaultMaterials[0],uid:id(uid),name:'Material '+uid};c.materials.push(m);return m;};
  c.object=(n,material,type='mesh',parent=null)=>{const m=c.materials[material],o={id:'n'+n,nativeHash:id(1000+n),parent,type,params:{},tags:m?[{uid:id(2000+n),kind:'material',material,materialUID:m.uid,params:{}}]:[]};c.nodes.push(o);return o;};c.del=ids=>{c.selected=new Set(ids);c.remove();};
  return c;
@@ -66,7 +67,7 @@ const {textureDndSourceContractChecks} = (() => {
 
 const root=new URL('../',import.meta.url),sha=value=>createHash('sha256').update(value).digest('hex');
 const REQUIRED_FUNCTIONS=[
- 'createFrameHashCodec','snapshot','checkpoint','commit','restore','frameApplyUiLease','frameReplayUiOnly',
+ 'createFrameHashCodec','snapshot','checkpoint','commit','restore','frameApplyUiLease','transferHistory',
  'replaceMaterials','copySelectedMaterials','appearanceLibrary','syncMaterials',
  'undoObjectCopy','redoObjectCopy','decodeAppearancePlan','saveHash',
  'saveSceneFile','frameSaveBoundFile'

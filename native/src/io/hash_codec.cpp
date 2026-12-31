@@ -299,7 +299,11 @@ struct HashAuthorAdmission {
     author_rules::ReservationLedger ledger;
 
     bool accept(const std::optional<FrameValue>& parameters, std::string* outError = nullptr) {
-        const FrameValue* data = parameters ? parameters->findKey("authorData") : nullptr;
+        return !parameters || accept(*parameters, outError);
+    }
+
+    bool accept(const FrameValue& parameters, std::string* outError = nullptr) {
+        const FrameValue* data = parameters.findKey("authorData");
         // FrameAuthorData.envelope treats null and undefined as absent.
         if (!data || data->kind == FrameValue::Kind::Null || data->kind == FrameValue::Kind::Undefined) return true;
         std::string error;
@@ -320,7 +324,7 @@ struct HashAuthorAdmission {
             return false;
         }
         // Native record maps acquire typed payloads, names and refs on save.
-        // Check the actual saved shape and its expanded budget before Open.
+        // Validate that representation before accepting a record map.
         if (!map) return true;
         const auto saved = editor::author::authorEnvelopeValue(editor::author::authorEnvelopeFromValue(*data));
         if (editor::author::validateHashAuthorEnvelope(saved, error)) return true;
@@ -604,15 +608,9 @@ static bool readHashDocument(std::span<const u8> bytes, HashDocument& outDoc, st
     // 2. Global optional records
     HashAuthorAdmission authorInput;
     if (index.contains(K::camera)) {
-        if (!readF64Vec(K::camera, outDoc.camera)) {
+        if (!readF64Vec(K::camera, outDoc.camera) || !validCameraRecord(outDoc.camera)) {
             if (outError) *outError = "Invalid HASH camera record";
             return false;
-        }
-        for (f64 v : outDoc.camera) {
-            if (!std::isfinite(v)) {
-                if (outError) *outError = "Non-finite value in HASH camera record";
-                return false;
-            }
         }
     }
     if (index.contains(K::units)) {
@@ -1401,7 +1399,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
     const auto* rate = tlVal ? tlVal->findKey("fps") : nullptr;
     if (rate && !validFrameRate(rate->asNumber())) return false;
     // Preflight document invariants BEFORE clearing or mutating live scene/meshes (C-31, C-14.5).
-    for (f64 v : doc.camera) if (!std::isfinite(v)) return false;
+    if (!doc.camera.empty() && !validCameraRecord(doc.camera)) return false;
     for (const HashMaterial& mat : doc.materials) {
         for (f64 v : mat.params) if (!std::isfinite(v)) return false;
     }
@@ -1574,7 +1572,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         // Select it before restoring that setting so an orthographic mode
         // cannot leak into the perspective view on the next save.
         if (doc.camera.size() >= 23u) {
-            scene.setSavedActiveViewIndex(static_cast<u8>(std::clamp<i64>(std::llround(doc.camera[21]), 0, 3)));
+            scene.setSavedActiveViewIndex(static_cast<u8>(doc.camera[21]));
             scene.setSavedSingleView(doc.camera[22] > 0.5);
         }
     }
@@ -3780,10 +3778,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
     mergeCommitted = true;
 
-    if (!merge && doc.camera.size() >= 6) {
+    if (!merge && !doc.camera.empty()) {
         if (doc.camera.size() == 27u) {
             for (u8 vi = 0u; vi < 4u; ++vi) {
-                const u8 ws = static_cast<u8>(std::clamp<i64>(std::llround(doc.camera[23u + vi]), 0, 8));
+                const u8 ws = static_cast<u8>(doc.camera[23u + vi]);
                 scene.setSavedViewShading(vi, editor::view::shadingHashToSaved(ws));
             }
         }
@@ -3950,11 +3948,9 @@ CameraRecord cameraRecord(const SceneStore& scene, const ViewportCamera* perspec
             data = ViewportCamera{}.toWebHashCameraArray(sceneToMmScale);
         if (saved.size() >= 12u) std::copy_n(saved.begin(), saved.size() >= 23u ? 21 : 12, data.begin());
     }
-    record.count = record.customShading || saved.size() == 27u ? 27u :
-                   hasCustomViews || saved.size() >= 23u ? 23u : 12u;
-    data[21] = scene.savedActiveViewIndex();
-    data[22] = scene.savedSingleView() ? 1.0 : 0.0;
-    for (u8 i = 0; i < 4; ++i) data[23 + i] = editor::view::shadingSavedToHash(scene.savedViewShading(i));
+    editor::view::PaneLayout layout{static_cast<u8>(scene.savedActiveViewIndex()), scene.savedSingleView()};
+    for (u8 i = 0; i < 4; ++i) layout.shading[i] = editor::view::shadingSavedToHash(scene.savedViewShading(i));
+    record.count = layout.write(data, record.customShading ? 27u : saved.size());
     return record;
 }
 
@@ -3974,6 +3970,14 @@ bool exportSceneToHash(const SceneStore& scene,
         if (!validOutput) return;
         if (!remaining.empty()) remaining.erase(id);
         validOutput = appendHashRecord(output, id, type, data, compress);
+    };
+
+    HashAuthorAdmission authorOutput;
+    const auto emitParameters = [&](Guid128 id, const FrameValue& parameters) {
+        std::vector<u8> bytes;
+        if (!authorOutput.accept(parameters) || !encodeFrameValue(parameters, bytes)) return false;
+        emit(id, RecordType::Value, bytes);
+        return validOutput;
     };
 
     // Release each geometry payload before allocating the next one.
@@ -4287,10 +4291,7 @@ bool exportSceneToHash(const SceneStore& scene,
             }
         }
 
-        std::vector<u8> valBytes;
-        if (encodeFrameValue(rootParams, valBytes)) {
-            emit(K::parameters, RecordType::Value, valBytes);
-        }
+        if (!emitParameters(K::parameters, rootParams)) return false;
     }
 
     const auto& guids    = scene.guids();
@@ -5666,10 +5667,7 @@ bool exportSceneToHash(const SceneStore& scene,
                 if (objParams.findKey("version") == nullptr) objParams.objectVal.push_back({"version", makeDbl(1.0)});
                 if (objParams.findKey("tags") == nullptr) { FrameValue et{}; et.kind = FrameValue::Kind::Array; objParams.objectVal.push_back({"tags", std::move(et)}); }
                 if (objParams.findKey("animation") == nullptr) { FrameValue ea{}; ea.kind = FrameValue::Kind::Array; objParams.objectVal.push_back({"animation", std::move(ea)}); }
-                std::vector<u8> pvBytes;
-                if (encodeFrameValue(objParams, pvBytes)) {
-                    emit(address(oid, K::parameters), RecordType::Value, pvBytes);
-                }
+                if (!emitParameters(address(oid, K::parameters), objParams)) return false;
             }
         }
 

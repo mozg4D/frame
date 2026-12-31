@@ -481,6 +481,22 @@ bool navigationPlaneMm(Vec3d origin, Vec3d direction, Vec3d normal, const Vec3d*
     return true;
 }
 
+Vec2d viewPixel(f64 x, f64 y, f64 halfHeight, f64 width, f64 height) noexcept {
+    const f64 ndcX = x / (halfHeight * (width / height));
+    const f64 ndcY = y / halfHeight;
+    return {(ndcX * 0.5 + 0.5) * width, (0.5 - ndcY * 0.5) * height};
+}
+
+ViewRay screenRay(Vec2d pixel, Vec2d size, bool ortho, f64 halfHeight,
+                  Vec3d eye, Vec3d right, Vec3d up, Vec3d forward) noexcept {
+    const f64 ndcX = (pixel.x / size.x) * 2.0 - 1.0;
+    const f64 ndcY = 1.0 - (pixel.y / size.y) * 2.0;
+    const Vec3d dx = right * (ndcX * (size.x / size.y) * halfHeight);
+    const Vec3d dy = up * (ndcY * halfHeight);
+    if (ortho) return {eye + dx + dy, forward};
+    return {eye, forward + dx + dy};
+}
+
 ProjectedPoint projectPointMm(const f64* world12,
                               Vec3d pointMm,
                               bool isOrtho,
@@ -529,26 +545,17 @@ ProjectedPoint projectPointMm(const f64* world12,
 
     const f64 w = std::max(viewW, 1.0);
     const f64 h = std::max(viewH, 1.0);
-    const f64 aspect = w / h;
-    f64 ndcX = 0.0;
-    f64 ndcY = 0.0;
+    f64 halfHeight = tanHalfFovYOrHalfHMm;
     if (isOrtho) {
         if (clipOrthoDepth && (vz < 0.0 || vz > orthoFarMm)) return out;
-        const f64 halfH = tanHalfFovYOrHalfHMm;
-        const f64 halfW = halfH * aspect;
-        ndcX = vx / halfW;
-        ndcY = vy / halfH;
     } else {
         const f64 relMag = std::max({std::abs(rel.x), std::abs(rel.y), std::abs(rel.z)});
-        const f64 eyeEps = 64.0 * std::numeric_limits<f64>::epsilon() * relMag;
-        if (!(vz > eyeEps)) return out;
-        const f64 denom = vz * tanHalfFovYOrHalfHMm;
-        if (!(denom > 0.0) || !std::isfinite(denom)) return out;
-        ndcX = vx / (denom * aspect);
-        ndcY = vy / denom;
+        if (!(vz > 64.0 * std::numeric_limits<f64>::epsilon() * relMag)) return out;
+        halfHeight *= vz;
+        if (!(halfHeight > 0.0) || !std::isfinite(halfHeight)) return out;
     }
-    const f64 sx = viewLeft + (ndcX * 0.5 + 0.5) * w;
-    const f64 sy = viewTop + (0.5 - ndcY * 0.5) * h;
+    const auto px = viewPixel(vx, vy, halfHeight, w, h);
+    const f64 sx = viewLeft + px.x, sy = viewTop + px.y;
     if (std::isfinite(sx) && std::isfinite(sy)) {
         out.screen = {sx, sy};
         out.visible = true;

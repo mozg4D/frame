@@ -88,7 +88,7 @@ for (let start = 0; start < input.length; start += record) {
     sequences: [{id:'q1', closed:true, first:'v2', segments:['s4','s5']}]
   };
   for (const offset of [-3, 3]) {
-    const direct = core.planarExtrusion(data, {offset});
+    const direct = core.generateSplineCage('extrude', [data], {offset}, null, true);
     assert.ok(direct?.surface, label + ' planar Extrude');
     const cage = core.generateSplineCage('extrude', [data], {offset}, null, false);
     const editable = core.buildSplineSurface(cage.data);
@@ -114,7 +114,6 @@ for (let start = 0; start < input.length; start += record) {
       assert.ok([...edges.values()].every(n => n === 2), label + ' non-manifold mesh');
       checked++;
     }
-    core.extrusionPlanFree(direct.profileToken);
   }
   generators(data,label,true);
 }
@@ -140,14 +139,10 @@ assert.equal(total,812);
 assert.equal(nonempty,797);
 console.log('PASS', nonempty, 'complete profiles,', plans, 'CAD and Organic topology plans');
 
-// Large planar Text builds the editable cage without splitting construction
-// spans. Use the actual host builder, including its vertex and sequence IDs.
-const html = readFileSync(new URL('../../index.html',import.meta.url),'utf8');
-const kernel = html.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1];
-const K = Function('return ('+kernel.trim()+')')()();
+// Direct generation preserves authored digons for Make Editable on large text.
 for (const offset of [-13, 13]) {
   const profile = core.splinePrimitive('text',{text:'.'.repeat(512)}).data;
-  const dense = K.extrusionCage(profile,{},[0,0,offset]);
+  const dense = core.generateSplineCage('extrude', [profile], {offset}, null, true).data;
   const rings = core.translatedRingCells(dense);
   assert.ok(rings?.diagnostics?.translatedRings,'dense dot fast path');
   assert.equal(rings.diagnostics.components,512);

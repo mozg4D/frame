@@ -55,9 +55,9 @@ struct HandleTarget {
 struct CageTopologyView {
     u32                              vertexCount = 0;
     std::span<const std::array<u32, 2>> segEnds;
-    // Per-segment flags: bit0=boundary, bit1=haLive, bit2=hbLive
+    // Optional segment flags: bit0=boundary, bit1=haLive, bit2=hbLive
     std::span<const u8>              segFlags;
-    // Per-vertex free handle flags: bit0=inLive, bit1=outLive
+    // Optional free handle flags: bit0=inLive, bit1=outLive, bit2=present
     std::span<const u8>              vertFreeFlags;
     // CSR cell->segment ordinals (size = cellCount + 1 when non-empty)
     std::span<const u32>             cellEdgeOffsets;
@@ -222,7 +222,14 @@ std::vector<MaterialRangeRow> planMaterialRemapRanges(std::span<const CellLayout
                                                       std::span<const CellLayoutRow> to,
                                                       std::span<const EdgeOriginPair> origins);
 
-// Helper to build a CageTopologyView from a native SplineCageData (used by Desktop adapters & tests).
+// Most operations need connectivity only. Border reads the boundary bit,
+// and the tangent menu also needs the live handles on both ends.
+enum class CageDetails { Connectivity, Border, Tangents };
+
+inline u8 handleFlags(Vec3d a, Vec3d b) noexcept {
+    return static_cast<u8>((length(a) > 1e-12 ? 1u : 0u) | (length(b) > 1e-12 ? 2u : 0u));
+}
+
 struct BuiltCageTopology {
     std::vector<std::array<u32, 2>> segEnds;
     std::vector<u8>                 segFlags;
@@ -237,6 +244,7 @@ struct BuiltCageTopology {
 };
 
 BuiltCageTopology buildCageTopology(const SplineCageData& cage,
-                                    std::span<const SplineCell> resolvedCells = {});
+                                    std::span<const SplineCell> resolvedCells = {},
+                                    CageDetails details = CageDetails::Connectivity);
 
 } // namespace frame::editor::spline_ops

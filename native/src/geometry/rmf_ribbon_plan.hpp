@@ -73,10 +73,11 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
                         std::string* outError = nullptr, RmfRibbonLayout* retain = nullptr);
 
 
-// Gesture-local subset. A compact alias record names a global shading
-// vertex. Its low 8 bits select the cell and the remaining bits select
-// an exact boundary point (zero for an interior sample).
+// The compact task names an authored cell and a global shading vertex.
+// The preview metadata starts with one u32 boundary row index per alias.
+// Interior aliases use zero. Exact positions follow the padded index rows.
 struct RmfRibbonDrag {
+    static constexpr u32 lookupRows(u32 count) { return count / 4u + (count % 4u != 0u); }
     struct Edge { u32 source, a, b, start, count; bool changed; };
     struct Range { u32 first, count; };
     RmfRibbonPlan plan;

@@ -48,7 +48,8 @@ export async function webSyncContractChecks(options = {}) {
     const fmSrc = extractBetween(html, 'const FM=(()=>{', 'const CAMERA_RELATIVE_WGSL=');
     const poseSrc = extractBetween(html, 'const POSE_WGSL=', 'let preserveSelectionTags=');
     const writePoseSrc = extractBetween(html, 'function writePoseUniform(', 'function localMeshBox(') +
-      extractBetween(html, 'let authoredPerspective=null;', 'function validNativeCamera(');
+      extractBetween(html, 'const authoredPerspectives=new Map();', 'function validNativeCamera(') +
+      extractBetween(html, 'function restoreCamera(v){', 'function defaultCamera(i){');
     const rotSrc = extractBetween(html, 'function rotatePoint(', 'function projectOrbitPoint(');
     const invSrc = extractBetween(html, 'function inverseView(', 'function matrixForDrag(');
     const camFrameSrc = extractBetween(html, 'function cameraFrame(', 'function cameraRay(');
@@ -82,7 +83,7 @@ export async function webSyncContractChecks(options = {}) {
       elementIds: {object: 0},
       shadingInfo: () => FrameWasmCore.viewShading(4),
       clippingPlanes: () => [0.001, 100],
-      cameraFocal: () => 1 / Math.tan(Math.PI / 8),
+      perspectiveFov: 45,
       captureCamera: () => [ctx.yaw, ctx.pitch, ctx.zoom, ctx.panX, ctx.panY, ...ctx.orbitPivot, ...ctx.orbitOffset, ctx.orbitDepth],
       retireOrderedReplicas: () => {},
       retireNavigationAtlas: () => {},

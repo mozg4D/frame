@@ -9,6 +9,24 @@
 
 namespace frame::cage_resolver {
 
+// Only exact axis planes can omit the local plane clusters. An oblique
+// profile, even when globally planar, needs the resolver's oriented walk.
+inline bool axisAlignedProfile(size_t spans, const auto& controls) {
+    if (!spans) return false;
+    const Vec3d origin = controls(0)[0];
+    bool x = true, y = true, z = true;
+    for (size_t i = 0; i < spans; ++i) {
+        const Vec3d* cp = controls(i);
+        for (size_t k = 0; k < 4; ++k) {
+            x &= cp[k].x == origin.x;
+            y &= cp[k].y == origin.y;
+            z &= cp[k].z == origin.z;
+        }
+        if (!x && !y && !z) return false;
+    }
+    return true;
+}
+
 struct ResolveOptions {
     f64 tolerance = 1e-7;
     std::string_view previousSelectionKey{};
@@ -130,6 +148,7 @@ void nestPlanarRegions(std::vector<PlanarNestRegion>& regions,
                        f64 eps);
 
 // Convenience wrapper returning just the oriented SplineCell list for native callers.
+std::vector<SplineCell> takeCageCells(ResolveResult&& resolved);
 std::vector<SplineCell> resolveCageCells(const SplineCageData& cage);
 
 } // namespace frame::cage_resolver

@@ -509,16 +509,25 @@ export async function splineDisplayLookupChecks(){
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const factory=Function(extractFunction(html,'createFrameSplineDisplayLookup')+';return createFrameSplineDisplayLookup;')();
-  const displays=new Map(),lookup=factory(displays),key=JSON.stringify,data=()=>({vertices:{a:[0,0,0],b:[2,0,0]},segments:{s:{a:'a',b:'b',ha:[0,0,0],hb:[0,0,0]}},approximation:{angle:10}});
-  const make=(hash,cage=data())=>{const display={hash,data:cage,ranges:new Map([['s',{}]]),edgeKeys:new Map([['s',key([cage.vertices.a,cage.vertices.b,cage.segments.s.ha,cage.segments.s.hb,undefined,cage.approximation])]]),samples:new Map([['s',[[0,0,0],[2,0,0]]]])};displays.set(hash,display);lookup.set(display);return display;};
-  const samples=Function('window','frameValueKey',extractFunction(html,'frameSplineSegmentKey')+'\n'+extractFunction(html,'surfaceDisplaySamples')+';return surfaceDisplaySamples;')({frameEngine:{splineDisplaysForData:cage=>lookup.get(cage)}},key);
+  const displays=new Map(),lookup=factory(displays),data=()=>({vertices:{a:[0,0,0],b:[2,0,0]}});
+  const make=(hash,cage=data())=>{const display={hash,data:cage,unboundCAD:cage};displays.set(hash,display);lookup.set(display);return display;};
   const live=make('live');
-  check('Current display samples use exact authored cage identity',()=>{assert.deepEqual(lookup.get(live.data),[live]);assert.equal(samples(live.data)[0][1],live.samples.get('s'));assert.equal(samples(structuredClone(live.data)),null);});
-  check('Negative and positive lookup never scan unrelated displays',()=>{for(let i=0;i<10000;i++)make('unrelated'+i);displays.values=()=>{throw Error('Unexpected display scan');};assert.equal(samples(data()),null);assert.equal(samples(live.data)[0][1],live.samples.get('s'));});
-  check('In-place control edits reject stale fingerprints',()=>{live.data.vertices.b[0]=3;assert.equal(samples(live.data),null);live.data.vertices.b[0]=2;assert.ok(samples(live.data));});
-  check('Missing samples and topology mismatch are not reused',()=>{const saved=live.samples.get('s');live.samples.delete('s');assert.equal(samples(live.data),null);live.samples.set('s',saved);live.ranges.set('extra',{});assert.equal(samples(live.data),null);live.ranges.delete('extra');});
-  check('Preview data replacement retires old identity without losing display ownership',()=>{const old=live.data,next=data();lookup.set(live,next);assert.deepEqual(lookup.get(old),[]);assert.deepEqual(lookup.get(next),[live]);assert.ok(samples(next));});
-  check('A retired display cannot be reached through its old authored cage',()=>{displays.delete(live.hash);assert.deepEqual(lookup.get(live.data),[]);assert.equal(samples(live.data),null);});
+  check('CAD display lookup uses exact authored cage identity',()=>{
+    assert.equal(lookup.get(live.data).find(d=>d.unboundCAD===live.data),live);
+    assert.deepEqual(lookup.get(structuredClone(live.data)),[]);
+  });
+  check('Negative and positive lookup never scan unrelated displays',()=>{
+    for(let i=0;i<10000;i++)make('unrelated'+i);
+    displays.values=()=>{throw Error('Unexpected display scan');};
+    assert.deepEqual(lookup.get(data()),[]);assert.deepEqual(lookup.get(live.data),[live]);
+  });
+  check('Preview replacement retires the previous cage identity',()=>{
+    const old=live.data,next=data();lookup.set(live,next);
+    assert.deepEqual(lookup.get(old),[]);assert.deepEqual(lookup.get(next),[live]);
+  });
+  check('A retired display cannot be reached through its old authored cage',()=>{
+    displays.delete(live.hash);assert.deepEqual(lookup.get(live.data),[]);
+  });
   check('Same-owner replacement selects only the published complete display',()=>{const next=make(live.hash);assert.deepEqual(lookup.get(live.data),[]);assert.deepEqual(lookup.get(next.data),[next]);});
   check('Deletion of another shared display leaves the current registration',()=>{const shared=data(),one=make('one',shared),two=make('two',shared);lookup.delete(one);assert.deepEqual(lookup.get(shared),[two]);lookup.delete(two);assert.deepEqual(lookup.get(shared),[]);});
   check('Unpublished pending displays are excluded',()=>{const pending={hash:'pending',data:data()};lookup.set(pending);assert.deepEqual(lookup.get(pending.data),[]);});
@@ -620,7 +629,7 @@ async function splineNavigationBoundsChecks(){
  check('A cached projected box conservatively contains all actual sample and interior projections under shear/reflection/nonuniform frames',()=>{
   let seed=0x8923abcd;const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};let projected=0;
   for(let test=0;test<100;test++){
-   const scale=f.FM.I();scale[0]=(test%2?-1:1)*(random()*3+.01);scale[5]=random()*4+.01;scale[10]=random()*2+.01;const frame=f.FM.mul(f.FM.translation([(random()-.5)*300,(random()-.5)*300,-1000-random()*1000]),f.FM.mul(f.FM.rotation([.3,.7,.2],random()*6),f.FM.mul(f.FM.shear([1,0,0],[0,1,0],random()*3-1.5),scale))),points=Array.from({length:12},()=>[(random()-.5)*100,(random()-.5)*100,(random()-.5)*100]),d=f.display('random',points,f.cache(frame,{cx:(random()-.5)*1000,cy:(random()-.5)*1000,pixels:100+random()*10000,ortho:test%2===0})),box=f.api.screen(d,d.cache);assert.equal(box.valid,true);
+   const scale=f.FM.I();scale[0]=(test%2?-1:1)*(random()*3+.01);scale[5]=random()*4+.01;scale[10]=random()*2+.01;const frame=f.FM.mul(f.FM.translation([(random()-.5)*300,(random()-.5)*300,-1000-random()*1000]),f.FM.mul(f.FM.rotation([.3,.7,.2],random()*6),f.FM.mul(Object.assign(f.FM.I(),{4:random()*3-1.5}),scale))),points=Array.from({length:12},()=>[(random()-.5)*100,(random()-.5)*100,(random()-.5)*100]),d=f.display('random',points,f.cache(frame,{cx:(random()-.5)*1000,cy:(random()-.5)*1000,pixels:100+random()*10000,ortho:test%2===0})),box=f.api.screen(d,d.cache);assert.equal(box.valid,true);
    for(let j=0;j<40;j++){const p=j<points.length?points[j]:[0,1,2].map(k=>box.local.min[k]+random()*(box.local.max[k]-box.local.min[k])),q=new Float64Array(3);f.api.project(d.cache,p,q);assert(q[0]>=box.minX&&q[0]<=box.maxX&&q[1]>=box.minY&&q[1]<=box.maxY);projected++;}
    for(let j=0;j<points.length-1;j++){const a=new Float64Array(3),b=new Float64Array(3);f.api.project(d.cache,points[j],a);f.api.project(d.cache,points[j+1],b);for(const offset of [-8,0,8])f.parity([d],(a[0]+b[0])*.5+offset,(a[1]+b[1])*.5);}
   }details.randomProjectedPoints=projected;
@@ -638,14 +647,15 @@ export {splineNavigationBoundsChecks};
 export async function replicaSourceHierarchyChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
+  const FrameWasmCore=await loadActualBrowserFrameWasmCore();
   const source=actualSyncSource(html),I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
   function fixture(count=10000){const rows=[{id:'root',nativeHash:'root',parent:null,type:'group',params:{},enabled:true,visible:true},...Array.from({length:count},(_,i)=>({id:'i'+i,nativeHash:'h'+i,parent:null,type:'instance',params:{object:'root'},enabled:true,visible:true}))],byId=new Map(rows.map(n=>[n.id,n])),byHash=new Map(rows.map(n=>[n.nativeHash,n]));let arrayReads=0;
    const nodes=new Proxy(rows,{get(target,key,receiver){if(typeof key==='string'&&/^\d+$/.test(key))arrayReads++;return Reflect.get(target,key,receiver);}}),scene={meshes:[],curveReplicas:[]};
-   const env={nodes,scene,renderer:{},polygonGenerator:()=>false,classifiedSurfaceWire:()=>false,draw:()=>{},FM:{I,inv:I,mul:I,fromEuler:I,equal:(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i])},node:id=>byId.get(id),objectReference:id=>byHash.get(id)||byId.get(id),meshLocalMatrix:()=>null,objectWorld:I,objectPivot:I,frameSoloContains:()=>true,FramePlugins:{owner:()=>null},FrameSpline:{generators:new Set(),states:new Map(),generatorSources:()=>[]},splineDisplays:new Map(),replicaPlacements:new Map(),surfaceSamplers:new Map(),disposeSurfaceSampler:()=>{},selectionScope:'objects',objectSelection:[],objectDescendants:()=>[],syncPoseWorld:()=>false,unionSelectionBounds:()=>null,replicaBuilding:false,splineLoadBatch:false,appearanceSignature:'',deferHoverMaps:()=>{},children:()=>{throw Error('Global children scan during replica synchronization');},descendants:()=>{throw Error('Global descendant scan during replica synchronization');}};
+   const env={FrameWasmCore,nodes,scene,renderer:{},polygonGenerator:()=>false,classifiedSurfaceWire:()=>false,draw:()=>{},FM:{I,inv:I,mul:I,fromEuler:I,equal:(a,b)=>a.length===b.length&&a.every((v,i)=>v===b[i])},node:id=>byId.get(id),objectReference:id=>byHash.get(id)||byId.get(id),meshLocalMatrix:()=>null,objectWorld:I,objectPivot:I,frameSoloContains:()=>true,FramePlugins:{owner:()=>null},FrameSpline:{generators:new Set(),states:new Map(),generatorSources:()=>[]},splineDisplays:new Map(),replicaPlacements:new Map(),surfaceSamplers:new Map(),disposeSurfaceSampler:()=>{},selectionScope:'objects',objectSelection:[],objectDescendants:()=>[],syncPoseWorld:()=>false,unionSelectionBounds:()=>null,replicaBuilding:false,splineLoadBatch:false,appearanceSignature:'',deferHoverMaps:()=>{},children:()=>{throw Error('Global children scan during replica synchronization');},descendants:()=>{throw Error('Global descendant scan during replica synchronization');}};
    const names=Object.keys(env),sync=Function(...names,source+';return syncReplicas;')(...Object.values(env));return {rows,nodes,scene,sync,reads:()=>arrayReads};
   }
   const f=fixture(),at=performance.now();f.sync();timings.push({name:'10000 independent native Instance owners using one source hierarchy',ms:performance.now()-at,ownerArrayReads:f.reads()});
-  check('Ten thousand leaf Instances synchronize without global child or descendant scans',()=>{assert.ok(f.rows.every(n=>!n.splineError));assert.equal(f.scene.meshes.length,0);assert.ok(f.reads()<150000);});
+  check('Ten thousand leaf Instances synchronize without global child or descendant scans',()=>{assert.equal(f.rows.find(n=>n.splineError)?.splineError,undefined);assert.equal(f.scene.meshes.length,0);assert.ok(f.reads()<150000);});
   check('A source inside an Instance subtree still rejects the dependency cycle',()=>{const c=fixture(1);c.rows[0].parent='i0';c.sync();assert.match(c.rows[1].splineError,/Instance requires an independent source/);});
   check('Hierarchy mutation between synchronizations is observed without a stale global index',()=>{const c=fixture(1);c.rows[0].parent='i0';c.sync();assert.ok(c.rows[1].splineError);c.rows[0].parent=null;c.sync();assert.equal(c.rows[1].splineError,undefined);});
   const children=new Map([['a',[{id:'b'}]],['b',[{id:'c'}]],['c',[{id:'a'}]]]),member=Function('sourceChildren',extractFunction(source,'sourceDescendant')+';return sourceDescendant;')(children);
@@ -935,13 +945,13 @@ const {splineSampleCacheExactChecks} = (() => {
   });
   await check('All four frozen native cages sample bit-exactly after unrelated history and reversed segment traversal',()=>{for(const row of fixture.owners){const K=factory();for(const other of fixture.owners.filter(n=>n!==row))for(const id of Object.keys(other.data.segments).reverse())sample(K,other.data,id);for(const id of Object.keys(row.data.segments).reverse())assert.deepEqual(sample(K,row.data,id),sample(factory(),row.data,id),row.name+':'+id);}});
   await check('Four real Sweep/Lathe builds match shared geometry across worker reuse and cold initialization',()=>{
-   const warm=createSurfaceWorker(html,frameWasm);
+   const warm=createSplineWorker(html,frameWasm);
    for(const row of fixture.owners){
     const args={type:row.type,inputs:row.inputs,params:{...row.shape.params,...row.type==='sweep'?{profilePivot:row.inputPivots[0]}:{}}};
     const {data}=warm('generate',args);
-    const a=compareWorkerSurface(warm,frameWasm,data);
-    const cold=createSurfaceWorker(html,frameWasm),b=cold('surface',{data:cold('generate',args).data});
-    assert.deepEqual(a.vertices,b.vertices,row.name+' positions');
+    const a=compareWorkerCells(warm,frameWasm,data);
+    const cold=createSplineWorker(html,frameWasm),b=compareWorkerCells(cold,frameWasm,cold('generate',args).data);
+    assert.deepEqual(a.positions,b.positions,row.name+' positions');
     assert.deepEqual(a.indices,b.indices,row.name+' indices');
     assert.deepEqual(a.report.meshValidation,b.report.meshValidation);
     details.push({name:row.name,indexSHA256:createHash('sha256').update(a.indices).digest('hex')});
@@ -955,7 +965,7 @@ const {splineSampleCacheExactChecks} = (() => {
 export {splineSampleCacheExactChecks};
 
 
-function createSurfaceWorker(html,core){
+function createSplineWorker(html,core){
   const scripts=[core.splineWorkerRuntimeSource(),extractScript(html,'frame-spline-worker')];
   let reply,id=0;
   const receive=Function('globalThis','postMessage','let onmessage;\n'+scripts.join(';\n')+'\nreturn onmessage;')(
@@ -971,25 +981,22 @@ function createSurfaceWorker(html,core){
     receive({data:structuredClone({op,id:++id,...args})});
     assert.equal(reply?.id,id);
     if(reply.error)throw Error(reply.stack||reply.error);
-    if(op==='surface')assert.equal(reply.wasmStats.surfaceBuilds,1);
+    if(op==='resolve')assert.equal(reply.wasmStats.cageResolves,1);
     return reply.result;
   };
 }
-function compareWorkerSurface(send,core,data){
-  const expected=core.buildSplineSurface(data),actual=send('surface',{data});
-  assert.deepEqual(actual.vertices,expected.positions);
+function compareWorkerCells(send,core,data){
+  const cells=send('resolve',{data});
+  assert.deepEqual(cells,core.resolveCage(data));
+  const actual=core.buildSplineSurface(data,{cells}),expected=core.buildSplineSurface(data);
+  assert.deepEqual(actual.positions,expected.positions);
   assert.deepEqual(actual.indices,expected.indices);
-  assert.equal(actual.vertexCount,expected.positions.length/3);
-  assert.equal(actual.triangleCount,expected.indices.length/3);
-  assert.equal(actual.report.cells,expected.report.patchCells);
-  assert.deepEqual(actual.report.diagnostics,expected.report.topologyDiagnostics);
   assert.deepEqual(actual.report.meshValidation,expected.report.meshValidation);
-  assert.ok(Number.isFinite(actual.report.buildMs));
   return actual;
 }
 export async function splineWorkerSingleMessageChecks(){
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-  const core=await loadActualBrowserFrameWasmCore(),send=createSurfaceWorker(html,core),checks=[];
+  const core=await loadActualBrowserFrameWasmCore(),send=createSplineWorker(html,core),checks=[];
   const zoo=buildZooScene({count:500}),path={
     version:2,approximation:{angle:15},next:10,vertices:{a:[0,0,0],b:[0,0,40]},
     segments:{e:{id:'e',a:'a',b:'b',ha:[10,0,12],hb:[-10,0,-12],soft:true,sequence:'q'}},
@@ -998,14 +1005,14 @@ export async function splineWorkerSingleMessageChecks(){
   for(const [type,params] of [['square',{'side 1':24,'side 2':17}],['circle',{diameter:12}],['text',{text:'A'}]]){
     const {data}=send('primitive',{type,params});
     assert.deepEqual(data,core.splinePrimitive(type,params,true).data);
-    assert(compareWorkerSurface(send,core,data).triangleCount>0);
+    assert(compareWorkerCells(send,core,data).indices.length>0);
     checks.push({name:type+' worker preserves the profile and its cells',pass:true});
   }
   for(const type of ['cube','cylinder','tube','sphere','capsule','nut','washer','bolt']){
     const params=zoo.objects.find(n=>n.type===type).params;
     const {data,resolved}=send('primitive',{type,params,resolve:true});
     assert(resolved?.fills?.length);
-    assert(compareWorkerSurface(send,core,data).triangleCount>0);
+    assert(compareWorkerCells(send,core,data).indices.length>0);
     checks.push({name:type+' worker matches the shared builder',pass:true});
   }
   for(const args of [
@@ -1014,35 +1021,15 @@ export async function splineWorkerSingleMessageChecks(){
     {type:'sweep',params:{movement:'tangent'},inputs:[ringCage(4),path]}
   ]){
     const {data}=send('generate',args);
-    assert(compareWorkerSurface(send,core,data).triangleCount>0);
-    checks.push({name:args.type+' generated cage uses one native surface build',pass:true});
+    assert(compareWorkerCells(send,core,data).indices.length>0);
+    checks.push({name:args.type+' generated cage resolves the same ordered cells',pass:true});
   }
-  const triangle={
-    version:3,vertices:{a:[0,0,0],b:[1,0,0],c:[0,1,0]},sourceCells:[['a','c','b']],
-    sequences:[{id:'q',closed:true,first:'a',segments:['ab','bc','ca']}],
-    segments:Object.fromEntries(['ab','bc','ca'].map(id=>[id,{id,a:id[0],b:id[1],sequence:'q'}]))
-  };
-  const preflight={sourceTopology:{components:1,eulerCharacteristic:2}};
-  const cells=core.resolveCage(triangle);
-  assert.deepEqual(send('surface',{data:triangle,cells,preflight:{}}),{triangleCount:1});
-  assert.throws(()=>send('surface',{data:triangle,cells:{...cells,fills:[]},preflight:{}}),/cells unresolved/);
-  assert.throws(()=>send('surface',{data:triangle,cells,preflight}),/Invalid SBF2 topology/);
-  checks.push({name:'Independent components retain their resolved plan and cannot bypass source topology checks',pass:true});
-  assert.throws(()=>send('surface',{data:triangle,preflight}),/preserve the mesh topology/);
-  preflight.sourceTriangles=true;
-  assert.deepEqual(send('surface',{data:triangle,preflight}),{triangleCount:1});
-  triangle.sourceCells[0][0]='b';
-  assert.throws(()=>send('surface',{data:triangle,preflight}),/preserve the mesh topology/);
-  triangle.sourceCells[0][0]='missing';
-  assert.throws(()=>send('surface',{data:triangle,preflight}),/Invalid SBF2 source vertex/);
-  assert.deepEqual(send('surface',{data:triangle,preflight:{}}),{triangleCount:1});
-  checks.push({name:'Recognition accepts only the same topology or complete original triangle coverage',pass:true});
   const data=gridCage(3,3,10,2);
-  const initial=compareWorkerSurface(send,core,data);
-  assert.throws(()=>send('surface',{data:null}),/invalid spline cage/);
+  const initial=compareWorkerCells(send,core,data);
+  assert.throws(()=>send('surface',{data}),/Unknown spline operation/);
   Object.values(data.vertices)[0][0]+=.5;
-  const moved=compareWorkerSurface(send,core,data);
-  assert.notDeepEqual(moved.vertices,initial.vertices);
+  const moved=compareWorkerCells(send,core,data);
+  assert.notDeepEqual(moved.positions,initial.positions);
   checks.push({name:'Failed and repeated requests retain no stale surface state',pass:true});
   return {pass:true,native:false,checks};
 }
@@ -1114,9 +1101,9 @@ async function coldConstructionPipelineChecks(){
    const data=()=>({version:2,vertices:{a:[0,0,0]},segments:{},sequences:[],freeHandles:{}});
    const engine={scene:{meshes:baked?nodes.map(n=>({hashId:n.nativeHash})):[]},installSplineSurface:async(n)=>{events.push('gpu:'+n.id);if(n.id===(dependencyOnSecond?'second':'first')){gpuEntered.resolve();await gpuRelease.promise;}events.push('gpuDone:'+n.id);return true;},installFastPatch:async(n)=>{events.push('gpu:'+n.id);if(n.id===(dependencyOnSecond?'second':'first')){gpuEntered.resolve();await gpuRelease.promise;}events.push('gpuDone:'+n.id);return true;},fastPatchTopoKey:()=>'topo',fastPatchSubdivKey:()=>'subdiv',setSplineDisplay:async(hash)=>{events.push('display:'+hash);if(type!=='cube'||!enabled||baked){if(hash==='first'){gpuEntered.resolve();await gpuRelease.promise;}}return true;},setSplineError:(hash,error)=>events.push('error:'+hash+':'+error),removeSpline:()=>{},splineDisplays:new Map(),splineOccurrenceInFrame:x=>x,splineOccurrencePivot:()=>[],splineOccurrenceFrame:()=>[],packLocalPivot:()=>[]};
    const dataOwner=new WeakMap();
-   const call=async(_lane,operation,args)=>{if(operation==='resolve'){const owner=dataOwner.get(args.data);await buildNow(args.data,(owner?.id||'node')+':'+(owner?.type||type));return {fills:[{id:'0',loops:[]}],diagnostics:{}};}events.push(operation+':'+args.params.index);if(args.params.index===1&&(type!=='cube'||!enabled||baked))secondWorker.resolve();const d=data();dataOwner.set(d,nodes[args.params.index]);return d;};
+   const call=async(_lane,operation,args)=>{if(operation==='resolve'){const owner=dataOwner.get(args.data);await buildNow(args.data,(owner?.id||'node')+':'+(owner?.type||type));return {fills:[{id:'0',loops:[]}],diagnostics:{}};}events.push(operation+':'+args.params.index);if(args.params.index===1&&(type!=='cube'||!enabled||baked))secondWorker.resolve();const d=data();dataOwner.set(d,nodes[args.params.index]);return {data:d};};
    const buildNow=async(_data,key)=>{events.push('worker:'+key);activePlans++;maxPlans=Math.max(maxPlans,activePlans);if(key.startsWith('second'))secondWorker.resolve();await new Promise(resolve=>setTimeout(resolve,0));activePlans--;events.push('workerDone:'+key);if(rejectBuild&&key.startsWith('first'))throw Error('worker failed');return {report:{cells:1},unchanged:false};};
-   const env={nodes,node:id=>nodes.find(n=>n.id===id),profiles:new Map(),sourceLinks:()=>[],publicationChanged:false,engine,call,buildNow,states:state,solids:new Set(type==='cube'?['cube']:[]),generators:new Set(type==='extrude'?['extrude']:[]),polygonGenerator:()=>false,supported:new Set([type]),special:new Set(),bakedHashes:new Set(baked?nodes.map(n=>n.nativeHash):[]),isEditing:()=>false,isEditable:()=>false,patchConfig:()=>({mode:'cad',subdiv:8,autoLod:false}),cellTopoKey:()=>'t',isTopologicalCellPlan:()=>true,offsetDisplayBases:new WeakMap(),ringParameters:new WeakMap(),frameValueKey:JSON.stringify,shape:n=>({type:n.type,params:n.params}),liveVersions:new Map(),liveChanges:new Map(),generatorSources:()=>[],directSurfaces:new WeakMap(),resolvedCages:new WeakMap(),generatedSources:new WeakMap(),displayCages:new WeakMap(),loadFont:async()=>{},FrameHash:{newId:()=>{throw Error('Unexpected owner creation');}},K:()=>({createSplineData:data,classifySurfaceKinds:(_,fills)=>({gpuCells:fills.length,knownSurfaceKinds:{flat:fills.length,translation:0,ruled:0}})}),current:()=>null,renderAttributes:()=>{},generate:()=>{throw Error('Unexpected generator input');},mergeData:()=>{throw Error('Unexpected merge');},dependenciesFor:n=>dependencyOnSecond&&n.id==='first'?[nodes[1]]:[],seen:new Set(),evaluating:new Set(),pending:new Map(),dirty:false,parallel:true,lanes:new Map(),coldBuilds:{ready:Promise.resolve(),globalFence:Promise.resolve(),next:0,groups:[{id:0,threads:1,tail:Promise.resolve()}]},constructionSerial:Promise.resolve(),buildSerial:Promise.resolve()};
+   const env={nodes,node:id=>nodes.find(n=>n.id===id),profiles:new Map(),sourceLinks:()=>[],publicationChanged:false,engine,call,buildNow,states:state,solids:new Set(type==='cube'?['cube']:[]),generators:new Set(type==='extrude'?['extrude']:[]),polygonGenerator:()=>false,supported:new Set([type]),special:new Set(),bakedHashes:new Set(baked?nodes.map(n=>n.nativeHash):[]),isEditing:()=>false,isEditable:()=>false,patchConfig:()=>({mode:'cad',subdiv:8,autoLod:false}),cellTopoKey:()=>'t',isTopologicalCellPlan:()=>true,offsetDisplayBases:new WeakMap(),ringParameters:new WeakMap(),frameValueKey:JSON.stringify,shape:n=>({type:n.type,params:n.params}),liveVersions:new Map(),liveChanges:new Map(),generatorSources:()=>[],directSurfaces:new WeakMap(),resolvedCages:new WeakMap(),generatedSources:new WeakMap(),loadFont:async()=>{},FrameHash:{newId:()=>{throw Error('Unexpected owner creation');}},K:()=>({createSplineData:data,classifySurfaceKinds:(_,fills)=>({gpuCells:fills.length,knownSurfaceKinds:{flat:fills.length,translation:0,ruled:0}})}),current:()=>null,renderAttributes:()=>{},generate:()=>{throw Error('Unexpected generator input');},mergeData:()=>{throw Error('Unexpected merge');},dependenciesFor:n=>dependencyOnSecond&&n.id==='first'?[nodes[1]]:[],seen:new Set(),evaluating:new Set(),pending:new Map(),dirty:false,parallel:true,lanes:new Map(),coldBuilds:{ready:Promise.resolve(),globalFence:Promise.resolve(),next:0,groups:[{id:0,threads:1,tail:Promise.resolve()}]},constructionSerial:Promise.resolve(),buildSerial:Promise.resolve()};
    env.requireEvaluationScene=Function(extractFunction(html,'requireEvaluationScene')+';return requireEvaluationScene;')();env.evaluationSpace=engine.scene;
    const versions=extractBetween(html,'function createCageVersions()','function restore(n,s)');
    const names=Object.keys(env),values=Object.values(env),evaluate=Function(...names,versions+'\n'+buildSource+'\n'+(earlyRelease?source:replaceCode(source,'await finishConstruction?.();','',{all:true}))+';return evaluate;')(...values);
@@ -1140,7 +1127,7 @@ export {coldConstructionPipelineChecks};
 // Cold construction groups
 export async function coldConstructionGroupChecks(){
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-  const body=extractBetween(html,'let coldBuilds=null;','// Only borrow samples');
+  const body=extractBetween(html,'let coldBuilds=null;','function generatedResult(');
   function createBatch(count,threads){
     const lanes=new Map();
     const api=Function('nodes','navigator','lanes',body+

@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+namespace frame { class SceneStore; }
 namespace frame::editor::scene_control {
 
 enum class ControlStatus : u32 {
@@ -106,6 +107,7 @@ ControlStatus validateControlCommand(std::string_view op,
                                      std::string& outError);
 
 // The WebView2 and PWA program runtimes consume only checked descriptor data.
-ControlStatus validateSceneControlDescriptor(const hash::FrameValue& dataFv, std::string& outError);
+hash::FrameValue descriptorPlan(const hash::FrameValue& data);
+bool hasReadyProgram(const SceneStore& scene);
 
 } // namespace frame::editor::scene_control

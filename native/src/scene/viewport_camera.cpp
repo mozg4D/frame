@@ -78,14 +78,11 @@ bool ViewportCamera::applyHashOrthoView(std::span<const f64> vals, u32 webViewId
     static constexpr ViewKind kWebIdxToViewKind[4] = {
         ViewKind::Perspective, ViewKind::Top, ViewKind::Right, ViewKind::Front
     };
+    const auto pane = editor::view::OrthoState::read(static_cast<u8>(webViewIdx), vals.data());
+    if (!std::isfinite(pane.centerMm.x) || !std::isfinite(pane.centerMm.y) ||
+        !std::isfinite(pane.halfHeightMm) || !(pane.halfHeightMm > 0.0)) return false;
     dst.setViewKind(kWebIdxToViewKind[webViewIdx]);
-    const size_t j = 12u + 3u * (webViewIdx - 1u);
-    const f64 xMm = vals[j], yMm = vals[j + 1], halfHMm = vals[j + 2];
-    if (!std::isfinite(xMm) || !std::isfinite(yMm) || !std::isfinite(halfHMm) || !(halfHMm > 0.0)) return false;
-    const Vec3d centerMm = (webViewIdx == 1u) ? Vec3d{xMm, 0.0, yMm}
-                         : (webViewIdx == 2u) ? Vec3d{xMm, yMm, 0.0}
-                                              : Vec3d{0.0, yMm, xMm};
-    dst.setOrthoCenterAndHalfHeightMm(centerMm, halfHMm);
+    dst.setOrthoCenterAndHalfHeightMm(pane.worldCenter(static_cast<u8>(webViewIdx)), pane.halfHeightMm);
     return true;
 }
 
@@ -109,41 +106,15 @@ void ViewportCamera::orbit(f64 deltaYawRad, f64 deltaPitchRad) {
     recomputePose();
 }
 
-namespace {
-void computePerspBasisFloat64(f64 yaw, f64 pitch, f64 roll, Vec3d& outR, Vec3d& outU, Vec3d& outF) {
-    const f64 cp = std::cos(pitch);
-    const f64 sp = std::sin(pitch);
-    const f64 cy = std::cos(yaw);
-    const f64 sy = std::sin(yaw);
-    const Vec3d dirToEye{cp * sy, sp, cp * cy};
-    outF = -dirToEye;
-    // Keep the authored yaw/pitch hemisphere through both poles. Normalizing
-    // cross(forward, worldUp) flips right when cos(pitch) changes sign and is
-    // undefined at the poles. This analytic basis stays orthonormal there and
-    // retains Frame's reflected screen-right convention (Camera +Z = -right).
-    outR = {-cy, 0.0, sy};
-    outU = {-sp * sy, cp, -sp * cy};
-    if (std::abs(roll) > 1e-9) {
-        const f64 cr = std::cos(roll);
-        const f64 sr = std::sin(roll);
-        const Vec3d r2 = outR * cr + outU * sr;
-        const Vec3d u2 = outU * cr - outR * sr;
-        outR = r2;
-        outU = u2;
-    }
-}
-} // namespace
-
 void ViewportCamera::lookAround(f64 deltaYawRad, f64 deltaPitchRad) {
     if (isOrtho()) return;
     if (!std::isfinite(deltaYawRad) || !std::isfinite(deltaPitchRad)) return;
     const Vec3d eye = positionWorld_;
     yaw_   += deltaYawRad;
     pitch_ += deltaPitchRad;
-    Vec3d r{}, u{}, f{};
-    computePerspBasisFloat64(yaw_, pitch_, roll_, r, u, f);
-    target_ = eye + f * distance_;
     recomputePose();
+    target_ = eye + forward_ * distance_;
+    positionWorld_ = eye;
 }
 
 OrbitDragAnchor ViewportCamera::beginOrbitDrag(Vec3d pivotWorld, bool rememberSurface) {
@@ -186,13 +157,9 @@ void ViewportCamera::updateOrbitDrag(const OrbitDragAnchor& anchor, f64 totalDel
     yaw_   = yaw;
     pitch_ = pitch;
 
-    Vec3d r{}, u{}, f{};
-    computePerspBasisFloat64(yaw_, pitch_, roll_, r, u, f);
-
-    // Keep anchor.pivotWorld locked to the exact same view-space offset (and screen pixel!) throughout the orbit!
-    const Vec3d newEye = anchor.pivotWorld + r * anchor.localX + u * anchor.localY - f * anchor.localZ;
-    target_ = newEye + f * distance_;
     recomputePose();
+    target_ = anchor.pivotWorld + right_ * anchor.localX + up_ * anchor.localY;
+    positionWorld_ = target_ - forward_ * distance_;
 }
 
 void ViewportCamera::pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, f64 overrideDepth) {
@@ -535,12 +502,10 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale) con
         positionWorld_.y * sceneToMmScale,
         positionWorld_.z * sceneToMmScale,
         distMm,
-        target_.x * sceneToMmScale, target_.z * sceneToMmScale, orthoMm,
-        target_.x * sceneToMmScale, target_.y * sceneToMmScale, orthoMm,
-        target_.z * sceneToMmScale, target_.y * sceneToMmScale, orthoMm,
-        0.0, 1.0,
     };
-    std::copy(editor::view::kDefaultShading.begin(), editor::view::kDefaultShading.end(), out.begin() + 23);
+    for (u8 k = 1; k < 4; ++k)
+        editor::view::OrthoState::fromWorld(k, target_ * sceneToMmScale, orthoMm).write(k, out);
+    editor::view::PaneLayout{}.write(out);
     if (perspective_.mmToSceneScale > 0.0) {
         std::copy(perspective_.values.begin(), perspective_.values.end(), out.begin());
         const f64 factor = perspective_.mmToSceneScale * sceneToMmScale;
@@ -552,99 +517,61 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale) con
 bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
                                          f64 mmToSceneScale,
                                          bool fileDefaults) {
-    if (vals.size() < 6 || !std::isfinite(mmToSceneScale) || mmToSceneScale <= 0) return false;
-    for (f64 v : vals) {
-        if (!std::isfinite(v)) return false;
-    }
-
-    if (vals.size() == 12 || vals.size() == 23 || vals.size() == 27) {
-        if (!validCameraRecord(vals)) return false;
-        const Vec3d pivot{vals[5] * mmToSceneScale, vals[6] * mmToSceneScale, vals[7] * mmToSceneScale};
-        const Vec3d eye{vals[8] * mmToSceneScale, vals[9] * mmToSceneScale, vals[10] * mmToSceneScale};
-        if (!finiteVec3(pivot) || !finiteVec3(eye)) return false;
-        const f64 yaw = vals[0] + kPiD;
-        const f64 pitch = vals[1];
-        // Older stock files carried a normalized, unframed placeholder.
-        // Keep the layout but let callers frame geometry in this case.
-        const bool unframed = fileDefaults && length(pivot) <= 1e-9 && length(eye) <= 1e-9 &&
-            std::abs(vals[3]) <= 1e-9 && std::abs(vals[4]) <= 1e-9 &&
-            std::abs(vals[11] - 3.2) <= 1e-6;
-        if (unframed) {
-            yaw_ = yaw;
-            pitch_ = pitch;
-            recomputePose();
-        } else {
-            // The pivot is independent of the viewing ray. Use the authored
-            // orientation even off axis and at either pole. Navigation starts
-            // at the optical target at the supplied depth.
-            const f64 depth = vals[11] * mmToSceneScale;
-            Vec3d right{}, up{}, forward{};
-            computePerspBasisFloat64(yaw, pitch, 0.0, right, up, forward);
-            const auto target = eye + forward * depth;
-            if (!finiteVec3(target) || !setScale(depth, depth * std::tan(kPiD / 8))) return false;
-            target_ = target;
-            yaw_ = yaw;
-            pitch_ = pitch;
-            roll_ = 0.0;
-            rememberedDepth_ = distance_;
-            setFovDeg(45.0);
-            recomputePose();
-            if (!isOrtho()) {
-                positionWorld_ = eye;
-                std::copy_n(vals.begin(), 12, perspective_.values.begin());
-                perspective_.mmToSceneScale = mmToSceneScale;
-            }
+    if (!std::isfinite(mmToSceneScale) || !(mmToSceneScale > 0.0) || !validCameraRecord(vals))
+        return false;
+    const Vec3d pivot{vals[5] * mmToSceneScale, vals[6] * mmToSceneScale, vals[7] * mmToSceneScale};
+    const Vec3d eye{vals[8] * mmToSceneScale, vals[9] * mmToSceneScale, vals[10] * mmToSceneScale};
+    if (!finiteVec3(pivot) || !finiteVec3(eye)) return false;
+    const f64 yaw = vals[0] + kPiD;
+    const f64 pitch = vals[1];
+    // Older stock files carried a normalized, unframed placeholder.
+    // Keep the layout but let callers frame geometry in this case.
+    const bool unframed = fileDefaults && length(pivot) <= 1e-9 && length(eye) <= 1e-9 &&
+        std::abs(vals[3]) <= 1e-9 && std::abs(vals[4]) <= 1e-9 &&
+        std::abs(vals[11] - 3.2) <= 1e-6;
+    if (unframed) {
+        yaw_ = yaw;
+        pitch_ = pitch;
+        recomputePose();
+    } else {
+        // The pivot is independent of the viewing ray. Use the authored
+        // orientation even off axis and at either pole. Navigation starts
+        // at the optical target at the supplied depth.
+        const f64 depth = vals[11] * mmToSceneScale;
+        const auto forward = editor::view::computeViewBasis(0, yaw, pitch, 0.0,
+            editor::view::CameraAngles::Scene).forward;
+        const auto target = eye + forward * depth;
+        if (!finiteVec3(target) || !setScale(depth, depth * std::tan(kPiD / 8))) return false;
+        target_ = target;
+        yaw_ = yaw;
+        pitch_ = pitch;
+        roll_ = 0.0;
+        rememberedDepth_ = distance_;
+        setFovDeg(45.0);
+        recomputePose();
+        if (!isOrtho()) {
+            positionWorld_ = eye;
+            std::copy_n(vals.begin(), 12, perspective_.values.begin());
+            perspective_.mmToSceneScale = mmToSceneScale;
         }
-        if (vals.size() >= 23) {
-            if (!setScale(distance_, vals[14] * mmToSceneScale)) return false;
-        }
-        hasPrev_ = false;
-        return !unframed;
     }
-
-    // Legacy native 6/8-Float64 format
-    const Vec3d tgt{vals[0] * mmToSceneScale, vals[1] * mmToSceneScale, vals[2] * mmToSceneScale};
-    const f64 dist = vals[5] * mmToSceneScale;
-    const f64 fov = vals.size() >= 7 && validFovDeg(vals[6] * (180.0 / kPiD)) ? vals[6] : fovYRad_;
-    const f64 height = vals.size() >= 8 && vals[7] > 0 ? vals[7] * mmToSceneScale : dist * std::tan(fov * 0.5);
-    if (!finiteVec3(tgt) || !setScale(dist, height)) return false;
-    target_ = tgt;
-    yaw_ = vals[3];
-    pitch_ = vals[4];
-    rememberedDepth_ = distance_;
-    fovYRad_ = fov;
+    if (vals.size() >= 23) {
+        if (!setScale(distance_, vals[14] * mmToSceneScale)) return false;
+    }
     hasPrev_ = false;
-    recomputePose();
-    return true;
+    return !unframed;
 }
 
 void ViewportCamera::recomputePose() {
     perspective_.mmToSceneScale = 0.0;
     hasOrthoMm_ = false;
 
-    switch (viewKind_) {
-    case ViewKind::Top:
-        forward_ = {0.0, -1.0,  0.0};
-        right_   = {1.0,  0.0,  0.0};
-        up_      = {0.0,  0.0,  1.0};
-        break;
-    case ViewKind::Front:
-        forward_ = {1.0,  0.0,  0.0};
-        right_   = {0.0,  0.0,  1.0};
-        up_      = {0.0,  1.0,  0.0};
-        break;
-    case ViewKind::Right:
-        forward_ = {0.0,  0.0, -1.0};
-        right_   = {1.0,  0.0,  0.0};
-        up_      = {0.0,  1.0,  0.0};
-        break;
-    case ViewKind::Perspective:
-    default: {
-        computePerspBasisFloat64(yaw_, pitch_, roll_, right_, up_, forward_);
-        positionWorld_ = target_ - forward_ * distance_;
-        break;
-    }
-    }
+    const auto basis = editor::view::computeViewBasis(
+        editor::view::sceneViewKindOrdToWebKind(static_cast<u8>(viewKind_)),
+        yaw_, pitch_, roll_, editor::view::CameraAngles::Scene);
+    right_ = basis.right;
+    up_ = basis.up;
+    forward_ = basis.forward;
 
     if (isOrtho()) {
         // Back off ortho camera well behind target so geometry on both sides of target maps cleanly to z_ndc in (0, 1)
@@ -653,6 +580,7 @@ void ViewportCamera::recomputePose() {
         nearPlane_     = 0.1f;
         farPlane_      = static_cast<f32>(backOff * 4.0);
     } else {
+        positionWorld_ = target_ - forward_ * distance_;
         // Scale near plane smoothly with orbit distance so sub-mm CAD detail AND huge scenes both shine (Reverse-Z infinite far!)
         nearPlane_ = static_cast<f32>(std::min(distance_ * 0.002, 0.5));
         farPlane_  = std::max(1e7f, static_cast<f32>(distance_ * 2.0));
@@ -728,25 +656,12 @@ void ViewportCamera::extractFrustumPlanes() {
 void ViewportCamera::screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3d& outOriginWorld, Vec3d& outDirWorld) const {
     const f64 w = std::max(static_cast<f64>(viewW), 1.0);
     const f64 h = std::max(static_cast<f64>(viewH), 1.0);
-    const f64 ndcX = (static_cast<f64>(px) / w) * 2.0 - 1.0;
-    const f64 ndcY = 1.0 - (static_cast<f64>(py) / h) * 2.0;
-    const f64 aspect = w / h;
-
-    const Vec3d r = right_;
-    const Vec3d u = up_;
-    const Vec3d f = forward_;
-
-    if (isOrtho()) {
-        const f64 halfH = orthoHalfHeight_;
-        const f64 halfW = halfH * aspect;
-        outOriginWorld = positionWorld_ + r * (ndcX * halfW) + u * (ndcY * halfH);
-        outDirWorld    = f;
-        return;
-    }
-
-    const f64 tanHalfY = std::tan(static_cast<f64>(fovYRad_) * 0.5);
-    outOriginWorld = positionWorld_;
-    outDirWorld    = normalize(f + r * (ndcX * aspect * tanHalfY) + u * (ndcY * tanHalfY));
+    const bool ortho = isOrtho();
+    const auto ray = screenRay({px, py}, {w, h}, ortho,
+        ortho ? orthoHalfHeight_ : std::tan(static_cast<f64>(fovYRad_) * 0.5),
+        positionWorld_, right_, up_, forward_);
+    outOriginWorld = ray.origin;
+    outDirWorld = ortho ? ray.direction : normalize(ray.direction);
 }
 
 bool ViewportCamera::projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth, bool clipOrthoDepth) const {
@@ -761,29 +676,10 @@ bool ViewportCamera::projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, 
 
     const f64 w = std::max(static_cast<f64>(viewW), 1.0);
     const f64 h = std::max(static_cast<f64>(viewH), 1.0);
-    const f64 aspect = w / h;
-
-    if (isOrtho()) {
-        if (clipOrthoDepth && (vz < 0.0 || vz > static_cast<f64>(farPlane_))) return false;
-        const f64 halfH = orthoHalfHeight_;
-        const f64 halfW = halfH * aspect;
-        const f64 ndcX = vx / halfW;
-        const f64 ndcY = vy / halfH;
-        outPx = {
-            static_cast<f32>((ndcX * 0.5 + 0.5) * w),
-            static_cast<f32>((0.5 - ndcY * 0.5) * h)
-        };
-        return true;
-    }
-
-    if (!(vz > 0)) return false;
-    const f64 tanHalfY = std::tan(fovYRad_ * 0.5);
-    const f64 ndcX = vx / (vz * tanHalfY * aspect);
-    const f64 ndcY = vy / (vz * tanHalfY);
-    outPx = {
-        static_cast<f32>((ndcX * 0.5 + 0.5) * w),
-        static_cast<f32>((0.5 - ndcY * 0.5) * h)
-    };
+    const bool ortho = isOrtho();
+    if (ortho ? (clipOrthoDepth && (vz < 0.0 || vz > static_cast<f64>(farPlane_))) : !(vz > 0)) return false;
+    const auto px = viewPixel(vx, vy, ortho ? orthoHalfHeight_ : vz * std::tan(fovYRad_ * 0.5), w, h);
+    outPx = {static_cast<f32>(px.x), static_cast<f32>(px.y)};
     return true;
 }
 

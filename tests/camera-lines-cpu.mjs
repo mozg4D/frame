@@ -18,7 +18,7 @@ const {perspectiveClippingChecks} = (() => {
 
 const extract=(html,name,next)=>extractBetween(html,'function '+name+'(','function '+next+'(');
 function fixture(html,{view=0,mesh=true,min=[-1,-1,-1],max=[1,1,1],scale=1,center=[0,0,0],offset=[0,0,0],moving=false}={}){
- const e={frameNavigation:null,navigationScene:null,navigationRevision:0,single:false,flushReplicaPublication:()=>false,frameReadHierarchy:read=>read(),renderClipCache:null,poseEpoch:0,scene:{meshes:mesh?[{}]:[],boundsMin:min,boundsMax:max,center,scale},nodes:[],splineDisplays:new Map(),viewIndex:view,yaw:0,pitch:0,cameraRoll:0,orbitOffset:offset,panX:0,panY:0,zoom:1,frameViewKind:i=>i>=4?0:i,
+ const e={frameNavigation:null,navigationScene:null,navigationRevision:0,single:false,flushReplicaPublication:()=>false,frameReadHierarchy:read=>read(),renderClipCache:null,poseEpoch:0,scene:{meshes:mesh?[{}]:[],boundsMin:min,boundsMax:max,center,scale},nodes:[],splineDisplays:new Map(),viewIndex:view,yaw:0,pitch:0,cameraRoll:0,perspectiveFov:90,orbitOffset:offset,panX:0,panY:0,zoom:1,frameViewKind:i=>i>=4?0:i,
   pluginViewport:n=>n.visible,pluginShown:n=>n.visible,pluginBounds:(hash,n)=>n.box,splineShown:d=>d.visible,splineBounds:hash=>e.splineDisplays.get(hash).box,replicaDisplay:m=>m.display,objectWorld:()=>null,FM:{mul:(a,b)=>b},transformedBox:(b,m)=>({min:b.min.map((v,i)=>v+(m?.[i]||0)),max:b.max.map((v,i)=>v+(m?.[i]||0))}),movingMeshes:()=>moving?new Set([{}]):null,
   renderer:{boxSelection:null},elementMode:'object',shadingMode:'solid',elementIds:{object:0},FrameWasmCore:cameraCore,shadingInfo:()=>cameraCore.viewShading(0),inverseView:p=>p,cameraFocal:()=>1,canvas:{clientWidth:100,getBoundingClientRect:()=>({left:0,top:0,width:100,height:100})}};
  vm.createContext(e);vm.runInContext(extractBetween(html,'let renderMaterialCache=null,','function appearanceId(')+'\n'+extract(html,'rotatePoint','projectOrbitPoint')+'\n'+extract(html,'clippingPlanes','cameraFrame')+'\n'+extract(html,'cameraRay','normalizedBox')+'\n'+extract(html,'cameraUniform','orthoGridData'),e);return e;
@@ -207,28 +207,28 @@ async function cameraAnimationNavigationChecks(html){
   assert.match(result.message,/Camera animation owns the main view/);
   assert.equal(result.requests?.length||0,0);
   assert.equal(e.viewIndex,0);
-  assert.ok(hasCode(html,'restoreCamera(v);viewStates[viewIndex]=captureCamera();deferHoverMaps()'));assert.ok(hasCode(fn(html,'applyNativeCamera'),'if(!preservePerspective)viewStates[0]=normalizedPerspective(v)'));});
+  assert.ok(hasCode(html,'restoreCamera(v);viewStates[viewIndex]=captureCamera();deferHoverMaps()'));assert.ok(hasCode(fn(html,'applyNativeCamera'),'if(!preservePerspective)viewStates[0]=normalizedPerspective(v,0,poses[0])'));});
  await test('Middle-layout native restore preserves animated main pose and restores other views',()=>{
   const before=[1,2,3,4,5,6,7,8,9,10,11,12],authored={state:before.slice()};
   const e={scene:{scale:1,center:[0,0,0]},viewStates:[before.slice(),[]],viewIndex:1,activeView:1,mainActiveView:1,
    single:false,viewShadings:[],viewShadingNames:['solid'],defaultViewShadings:['solid','solid','solid','solid'],
-   shadingMode:'solid',elementMode:'object',orbitGeneration:0,authoredPerspective:authored,cameraRoll:0,
-   rotatePoint:p=>p,defaultCamera:()=>Array(12).fill(0),restoreCamera:v=>{e.restored=v;},renderViews:()=>{},
+   shadingMode:'solid',elementMode:'object',orbitGeneration:0,authoredPerspectives:new Map([[0,authored]]),FrameWasmCore:cameraCore,cameraRoll:0,
+   restoreCamera:v=>{e.restored=v;},renderViews:()=>{},
    window:{dispatchEvent(){}},CustomEvent:class{}};
   vm.createContext(e);
   vm.runInContext(fn(html,'normalizedPerspective')+'\n'+fn(html,'applyNativeCamera'),e);
   const record=[0,0,2,0,0,0,0,0,0,0,-5,3,10,20,2,30,40,2,50,60,2,1,0];
   e.applyNativeCamera(record,true);
   assert.deepEqual(Array.from(e.viewStates[0]),before);
-  assert.equal(e.authoredPerspective,authored);
+  assert.equal(e.authoredPerspectives.get(0),authored);
   assert.equal(e.viewIndex,1);
   assert.equal(e.restored,e.viewStates[1]);
   assert.equal(e.viewStates[1][3],-10);
   e.applyNativeCamera(record);
-  assert.equal(e.viewStates[0][10],8.2);
-  assert.deepEqual(Array.from(e.authoredPerspective.values),record.slice(0,12));
-  assert.deepEqual(Array.from(e.authoredPerspective.state),Array.from(e.viewStates[0]));
-  assert.notEqual(e.authoredPerspective.state,e.viewStates[0]);
+  assert.equal(e.viewStates[0][10],3.2-5);
+  assert.deepEqual(Array.from(e.authoredPerspectives.get(0).values),record.slice(0,12));
+  assert.deepEqual(Array.from(e.authoredPerspectives.get(0).state),Array.from(e.viewStates[0]));
+  assert.notEqual(e.authoredPerspectives.get(0).state,e.viewStates[0]);
  });
  await test('A pending wheel pick limits individual pixel, line and page ticks before summing',async()=>{
   for(const [mode,ticks,pixels] of [[0,[260,260,260,260,260],1300],[1,[-20,-21,-22,-23],-1376],[2,[1,1,1],1800],[0,[1200,-200],800],[0,[310,-310],0]]){
@@ -431,7 +431,7 @@ const identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 function mul(m,p,fused=false){return Array.from({length:4},(_,r)=>fused?f(m[r]*p[0]+m[4+r]*p[1]+m[8+r]*p[2]+m[12+r]*p[3]):f(f(f(f(m[r]*p[0])+f(m[4+r]*p[1]))+f(m[8+r]*p[2]))+f(m[12+r]*p[3])));}
 function relative(m){const r=m.slice();r[14]=f(r[14]-f(3.2));return r;}
 function fixture(html,config={}){
- const e={scene:{center:[0,0,0],scale:2/Math.hypot(100,100,100)},clippingPlanes:()=>[.00047729253416249905,11.778522841737557],viewIndex:0,frameViewKind:i=>i>=4?0:i,yaw:0,pitch:0,cameraRoll:0,orbitOffset:[0,0,0],panX:0,panY:0,zoom:1,cameraFocal:()=>1/Math.tan(Math.PI/8),canvas:{clientWidth:744},elementMode:'object',shadingMode:'solid-isoparms',elementIds:{object:0},shadingInfo:()=>cameraCore.viewShading(4),renderer:{boxSelection:null},...config};
+ const e={scene:{center:[0,0,0],scale:2/Math.hypot(100,100,100)},clippingPlanes:()=>[.00047729253416249905,11.778522841737557],viewIndex:0,frameViewKind:i=>i>=4?0:i,yaw:0,pitch:0,cameraRoll:0,orbitOffset:[0,0,0],panX:0,panY:0,zoom:1,perspectiveFov:45,FrameWasmCore:cameraCore,canvas:{clientWidth:744},elementMode:'object',shadingMode:'solid-isoparms',elementIds:{object:0},shadingInfo:()=>cameraCore.viewShading(4),renderer:{boxSelection:null},...config};
  vm.createContext(e);vm.runInContext(extract(html,'rotatePoint','projectOrbitPoint')+extract(html,'cameraUniform','orthoGridData'),e);return e;
 }
 function project(e,p,{matrix=identity,stable=true,fused=false}={}){
@@ -444,7 +444,7 @@ async function cameraRelativeDepthChecks(root=new URL('../',import.meta.url)){
  const html=await readFile(new URL('index.html',root),'utf8'),paths=['atomic/plugin.js','mill/plugin.js','circuit/plugin.js','optics/plugin.js','3d-printer/plugin.js','cut/plugin.js'].filter(path=>pluginEnabled(path.split('/')[0])),plugins=Object.fromEntries(await Promise.all(paths.map(async p=>[p,await readFile(new URL('plugins/'+p,root),'utf8')]))),checks=[],rows=[],boundaries=[],timings=[],warnings=[];
  const test=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(error){checks.push({name,pass:false,error:error.stack});}};
  test('Shared helper is exact affine reordering, with no bias or comparator change',()=>{assert.equal(html.match(/const\s+CAMERA_RELATIVE_WGSL\s*=\s*`([\s\S]*?)`;/)?.[1],helper);assert.ok(hasCode(html,'get cameraWGSL(){return window.frameEngine.pluginCameraWGSL;}'));assert.ok(hasCode(html,'pluginCameraWGSL:CAMERA_RELATIVE_WGSL'));assert.equal((html.match(/\$\{\s*CAMERA_RELATIVE_WGSL\s*\}/g)||[]).length,9);assert.ok(hasCode(html,'code:CAMERA_RELATIVE_WGSL+uniform+`'));});
- test('Every direct core point projection and both inverse world reconstructions use the helper',()=>{assert.equal((html.match(/frameCameraRelative\((?:params|camera|c)\.rotation\)\s*\*\s*vec4f/g)||[]).length,18);assert.equal((html.match(/input\.viewPosition\.z\)-frameCameraRelative\(params\.rotation\)\[3\]\.xyz/g)||[]).length,2);assert.ok(html.includes('out.viewPosition = vec3f(viewXY, z);'));assert.ok(html.includes('let z = p.z;'));assert.ok(!/(?:let (?:depth|z)=3\.2-[pq]\.z|input\.viewPosition\.z\+3\.2)/.test(html));assert.ok(html.includes('(params.rotation * vec4f(worldNormal, 0.0)).xyz'));});
+ test('Every direct core point projection and both inverse world reconstructions use the helper',()=>{assert.equal((html.match(/frameCameraRelative\((?:params|camera|c)\.rotation\)\s*\*\s*vec4f/g)||[]).length,17);assert.equal((html.match(/fn projectLine\(/g)||[]).length,1);assert.ok(html.includes('out.position=projectLine(')&&html.includes('return Line(projectLine('));assert.equal((html.match(/input\.viewPosition\.z\)-frameCameraRelative\(params\.rotation\)\[3\]\.xyz/g)||[]).length,2);assert.ok(html.includes('out.viewPosition = vec3f(viewXY, z);'));assert.ok(html.includes('let z = p.z;'));assert.ok(!/(?:let (?:depth|z)=3\.2-[pq]\.z|input\.viewPosition\.z\+3\.2)/.test(html));assert.ok(html.includes('(params.rotation * vec4f(worldNormal, 0.0)).xyz'));});
  function pluginContract(name,source,expected){
   assert.equal((source.match(/frameCameraRelative\((?:camera|query)\.rotation\)\s*\*\s*vec4f/g)||[]).length,expected,name);
   assert.ok(!/3\.2-(?:[pq]|point)\.z|3\.2-\(eye\+t\*direction\)\.z/.test(source),name);
@@ -463,7 +463,18 @@ async function cameraRelativeDepthChecks(root=new URL('../',import.meta.url)){
   }
  });
  test('Atomic render/query rays and core inverse reconstruction use the same relative origin',()=>{const s=plugins['atomic/plugin.js'];for(const text of ['eye=vec3f(-camera.viewport.zw,0.)','-camera.clip.x);direction','eye-frameCameraRelative(camera.rotation)[3].xyz','let depth=-point.z','eye=vec3f(-query.viewport.zw,0.)','-query.clip.x);direction','eye-frameCameraRelative(query.rotation)[3].xyz','(centerDepth+eye.z)/max(.00001,-direction.z)','let hitDepth=-(eye+t*direction).z'])assert.ok(s.includes(text),text);assert.ok(s.includes('new Float32Array(80);data.set(view.camera,0);data.set(D.world(w.hash),36)'));assert.ok(s.includes('size:320,usage:GPUBufferUsage.UNIFORM'));});
- test('Public144 bytes and native camera convention remain unchanged, including appended Atomic query offsets',()=>{const body=extractFunction(html,'cameraUniform');assert.ok(hasCode(body,'return new Float32Array([...x,0,...y,0,...z,0,...orbitOffset,1'));assert.ok(hasCode(html,'size: 144, usage: GPUBufferUsage.UNIFORM'));assert.ok(hasCode(html,'device.queue.writeBuffer(r.uniform,140,new Float32Array([surfaceCurrent?1:0]))'));const e=fixture(html,{orbitOffset:[.1,-.2,3.2-.05*.011547005383792516]});const u=Array.from(e.cameraUniform(744,760));assert.equal(u.length,36);assert.equal(u[14],f(e.orbitOffset[2]));assert.deepEqual(u.slice(3,16).filter((v,i)=>[0,4,8,12].includes(i)),[0,0,0,1]);});
+ test('Public144 bytes and native camera convention remain unchanged, including appended Atomic query offsets',()=>{for(const [viewIndex,yaw,pitch,cameraRoll] of [[0,.51,-.24,.8],[1,0,Math.PI/2,0],[2,0,0,0],[3,Math.PI/2,0]]){
+   const e=fixture(html,{viewIndex,yaw,pitch,cameraRoll}),u=e.cameraUniform(744,760);
+   for(let column=0;column<3;column++){
+    const axis=[0,0,0];axis[column]=1;
+    const q=e.rotatePoint(axis);
+    for(let row=0;row<3;row++)assert.ok(u[4*column+row]===f(q[row]));
+   }
+   assert.equal(u.byteLength,144);
+   assert.equal(u[26],viewIndex);
+   assert.equal(u[27],f(1/Math.tan(Math.PI/8)));
+  }
+  assert.ok(hasCode(html,'size: 144, usage: GPUBufferUsage.UNIFORM'));assert.ok(hasCode(html,'device.queue.writeBuffer(r.uniform,140,new Float32Array([surfaceCurrent?1:0]))'));const e=fixture(html,{orbitOffset:[.1,-.2,3.2-.05*.011547005383792516]});const u=Array.from(e.cameraUniform(744,760));assert.equal(u.length,36);assert.equal(u[14],f(e.orbitOffset[2]));assert.deepEqual(u.slice(3,16).filter((v,i)=>[0,4,8,12].includes(i)),[0,0,0,1]);});
  const e=fixture(html);e.orbitOffset[2]=3.2-.05*e.scene.scale;
  test('Source-bound Float32 model reproduces native tiny gap cancellation and corrects front/face/rear order',()=>{for(const fused of [false,true]){const r=[-5e-6,0,5e-6].map(z=>({z,old:project(e,[0,0,z],{stable:false,fused}),stable:project(e,[0,0,z],{fused})}));assert.equal(new Set(r.map(x=>x.old.D24)).size,1);assert.ok(r[0].stable.D24<r[1].stable.D24&&r[1].stable.D24<r[2].stable.D24);assert.ok(r[2].stable.D24-r[1].stable.D24>1300);assert.ok(r.every(x=>x.stable.admitted));rows.push({name:'actual tiny entirely ahead bounds',fused,clip:Array.from(e.clippingPlanes()),rows:r});}});
  test('Shifted face rejects cage-only correction and preserves shared surface/cage ordering',()=>{const face=[0,0,.000011],rear=[0,0,.000016],oldFace=project(e,face,{stable:false}),stableFace=project(e,face),stableRear=project(e,rear);assert.ok(stableRear.D24<=oldFace.D24);assert.ok(stableRear.D24>stableFace.D24);rows.push({name:'shifted-face negative control',oldFace,stableFace,stableRear});});
@@ -516,7 +527,7 @@ export async function cameraHashCoordinateChecks(html){
  const source=[extractFunction(html,'rotatePoint'),extractFunction(html,'inverseView'),extractFunction(html,'defaultCamera'),extractBetween(html,'function nativeCamera(){','function nativeSceneEvent(')].join('\n');
  const create=Function('FrameWasmCore','initial','raw','index','singleValue','changed',String.raw`
  let scene=structuredClone(initial),viewIndex=index,activeView=index,mainActiveView=index,single=singleValue,cameraRoll=0,orbitGeneration=0,elementMode='object',shadingMode='solid',yaw,pitch,zoom,panX,panY,orbitPivot,orbitOffset,orbitDepth;
- const frameViewKind=i=>i,defaultViewShadings=['solid','isoparms','isoparms','isoparms'],viewShadingNames=['solid','wireframe','solid-wire','isoparms','solid-isoparms'],viewShadings=defaultViewShadings.slice(),window={dispatchEvent(){}},CustomEvent=class{},renderViews=()=>{};
+ const frameViewKind=i=>i,defaultViewShadings=['solid-isoparms','isoparms','isoparms','isoparms'],viewShadingNames=['solid','wireframe','solid-wire','isoparms','solid-isoparms','off','render','render-wire','render-isoparms'],viewShadings=defaultViewShadings.slice(),window={dispatchEvent(){}},CustomEvent=class{},renderViews=()=>{};
  const captureCamera=()=>[yaw,pitch,zoom,panX,panY,...orbitPivot,...orbitOffset,orbitDepth];
  function restoreCamera(v){[yaw,pitch,zoom,panX,panY]=v;orbitPivot=v.slice(5,8);orbitOffset=v.slice(8,11);orbitDepth=v[11];}
  `+source+String.raw`

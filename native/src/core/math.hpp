@@ -187,6 +187,11 @@ struct Mat4d {
         return out;
     }
 
+    bool finite() const noexcept {
+        for (double x : m) if (!std::isfinite(x)) return false;
+        return true;
+    }
+
     // Same column order as the editor and the binary HASH matrix.
     std::array<f64, 12> packedAffine() const {
         return {m[0],m[1],m[2], m[4],m[5],m[6], m[8],m[9],m[10], m[12],m[13],m[14]};
@@ -271,6 +276,15 @@ struct Mat4d {
         r.m[9]  = t * u.y * u.z - s * u.x;
         r.m[10] = t * u.z * u.z + c;
         return r;
+    }
+
+    static Mat4d rotationAbout(Vec3d axis, f64 radians, Vec3d pivot) {
+        Mat4d result = rotationAxisAngle(axis, radians);
+        const Vec3d t = pivot - result.transformVector(pivot);
+        result.m[12] = t.x;
+        result.m[13] = t.y;
+        result.m[14] = t.z;
+        return result;
     }
 
     // Balance both sides before scaling. For A = R B C, each result

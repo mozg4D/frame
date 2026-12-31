@@ -12,13 +12,6 @@ namespace frame::editor::anim_edit {
 
 namespace {
 
-inline bool finiteMat4(const Mat4d& m) noexcept {
-    for (f64 v : m.m) {
-        if (!std::isfinite(v)) return false;
-    }
-    return true;
-}
-
 inline bool axisKeyEqual(const anim::AxisKey& a, const anim::AxisKey& b) noexcept {
     return a.frame == b.frame && a.value == b.value &&
            a.mode == b.mode && a.autoTangent == b.autoTangent &&
@@ -77,7 +70,7 @@ Status applyPsrToLocalMm(const Mat4d& localMm,
                          Vec3d scl,
                          Mat4d& outMm,
                          std::string* outError) noexcept {
-    if (!finiteMat4(localMm)) {
+    if (!localMm.finite()) {
         if (outError) *outError = "Non-finite local transform";
         return Status::InvalidArgument;
     }
@@ -159,7 +152,7 @@ Status applyPsrToLocalMm(const Mat4d& localMm,
     if (psrMask & 2u) result.m[13] = posMm.y;
     if (psrMask & 4u) result.m[14] = posMm.z;
 
-    if (!finiteMat4(result)) {
+    if (!result.finite()) {
         if (outError) *outError = "Animated transform overflows finite range";
         return Status::Overflow;
     }
@@ -683,7 +676,7 @@ Status planKeyEdit(const KeyEditRequest& req,
         const Status ps = applyPsrToLocalMm(req.localMm, psrMask, p, r, s, composedLocal, outError);
         if (ps != Status::Ok) return ps;
         const Mat4d world = Mat4d::mulAffine(req.parentWorldMm, composedLocal);
-        if (!finiteMat4(world)) {
+        if (!world.finite()) {
             if (outError) *outError = "Animated transform overflows finite range";
             return Status::Overflow;
         }
@@ -925,7 +918,7 @@ Status evaluateTimedGraph(const TimedGraphRequest& req,
                 const Vec3d goalPos = hasGoal ? worldOut[baseRows[i].first].translationVec() : Vec3d{};
                 world = orientTargetWorldFrame(world, nd.pivotMm, hasGoal, goalPos, isCam);
             }
-            if (!finiteMat4(world)) {
+            if (!world.finite()) {
                 if (outError) *outError = "Nonfinite sampled world transform";
                 return Status::Overflow;
             }

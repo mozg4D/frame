@@ -6,17 +6,17 @@
 #include "geometry/spline_authoring.hpp"
 #include "geometry/spline_outline.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/surface_builder.hpp"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
 #include <numeric>
-#include <ratio>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,6 +27,7 @@ namespace frame::surface_recognition {
 namespace {
 
 constexpr f64 kTau = 2.0 * kPiD;
+const f64 kFeatureCosine = std::cos(28.0 * (kPiD / 180.0));
 
 bool topologyMatches(const SourceTopologyInfo& source, const cage_resolver::ResolveDiagnostics& d) {
     return d.hasComponents && d.components == source.components &&
@@ -1387,11 +1388,34 @@ std::string cellKeyFromEdgeIds(std::vector<std::vector<std::string>> loops) {
 // 1. translatedSolid (extruded profiles with arbitrary cap holes)
 // =============================================================================
 
-bool tryTranslatedSolid(const MeshTopo& T,
-                        f64 t,
-                        const RecognitionOptions& options,
-                        SplineCageData& outData,
-                        RecognitionReport& outReport) {
+struct FittedBody {
+    SplineCageData data;
+    cage_resolver::ResolveResult cells;
+    SourceTopologyInfo topology;
+    u32 planarLoops = 0;
+    bool faceted = false;
+};
+
+bool matchesSolid(SplineCageData& cage, std::unordered_set<std::string>& expected, FittedBody& out) {
+    cage_resolver::ResolveResult resolved;
+    if (!cage_resolver::resolveCage(cage, {}, resolved) ||
+        resolved.status != cage_resolver::ResolveStatus::ClosedCandidate ||
+        !resolved.diagnostics.vertexManifold || resolved.fills.size() != expected.size()) return false;
+    for (const auto& face : resolved.fills) {
+        std::vector<std::vector<std::string>> loops;
+        for (const auto& loop : face.loops) {
+            auto& ids = loops.emplace_back();
+            ids.reserve(loop.size());
+            for (const auto& ref : loop) ids.push_back(cage.segments[ref.edge].id);
+        }
+        if (!expected.erase(cellKeyFromEdgeIds(std::move(loops)))) return false;
+    }
+    out.data = std::move(cage);
+    out.cells = std::move(resolved);
+    return true;
+}
+
+bool tryTranslatedSolid(const MeshTopo& T, f64 t, f64 asmTol, FittedBody& out) {
     if (T.bad.duplicates || T.faces.size() < 12u) return false;
     size_t seedIdx = 0;
     for (size_t i = 1; i < T.faces.size(); ++i) {
@@ -1406,8 +1430,6 @@ bool tryTranslatedSolid(const MeshTopo& T,
         unit3(T.points[seed.vs[0]] - T.points[seed.vs[2]])
     };
     const f64 precision = t * 0.01;
-    const f64 asmTol = options.assemblyTolerance > 0.0 ? options.assemblyTolerance : t;
-    const f64 cosCorner = std::cos((options.featureAngle > 0.0 ? options.featureAngle : 28.0) * (kPiD / 180.0));
 
     for (const auto& rawAxis : candAxes) {
         const Vec3d axis = canonical3(rawAxis);
@@ -1482,7 +1504,7 @@ bool tryTranslatedSolid(const MeshTopo& T,
         std::vector<std::optional<ProfileFit>> circFits(contours.size());
         bool allCircular = true;
         for (size_t i = 0; i < contours.size(); ++i) {
-            circFits[i] = circularContour(contours[i].ps, axis, t, cosCorner, asmTol);
+            circFits[i] = circularContour(contours[i].ps, axis, t, kFeatureCosine, asmTol);
             if (!circFits[i]) allCircular = false;
         }
         std::vector<ProfileFit> profiles;
@@ -1511,7 +1533,7 @@ bool tryTranslatedSolid(const MeshTopo& T,
             bool anyFreeform = false;
             for (size_t i = 0; i < contours.size(); ++i) {
                 if (circFits[i]) profiles.push_back(std::move(*circFits[i]));
-                else profiles.push_back(extrusionProfile(rimCorners(contours[i].ps, t), t, cosCorner));
+                else profiles.push_back(extrusionProfile(rimCorners(contours[i].ps, t), t, kFeatureCosine));
                 if (profiles.back().freeform) anyFreeform = true;
             }
             if (!anyFreeform || !separateProfiles(profiles, origin, u, v)) continue;
@@ -1621,7 +1643,7 @@ bool tryTranslatedSolid(const MeshTopo& T,
         }
         if (badCap) continue;
 
-        CageBuilder cb(options.angle ? options.angle : 10u, true);
+        CageBuilder cb(10u, true);
         std::unordered_set<std::string> expected;
         struct CurveCheck { u32 segIdx; f64 tol; };
         std::vector<CurveCheck> curves;
@@ -1703,40 +1725,12 @@ bool tryTranslatedSolid(const MeshTopo& T,
             bool allFit = true;
             for (const auto& cc : curves) if (!displayFits(cc)) { allFit = false; break; }
             if (allFit) break;
-            if (options.angle || cb.data.approxAngle <= 1.0) { fitOk = false; break; }
+            if (cb.data.approxAngle <= 1.0) { fitOk = false; break; }
             cb.data.approxAngle = std::max(1.0, std::floor(cb.data.approxAngle * 0.5));
         }
         if (!fitOk) continue;
 
-        cage_resolver::ResolveResult resolved{};
-        if (!cage_resolver::resolveCage(cb.data, cage_resolver::ResolveOptions{}, resolved, nullptr)) continue;
-        if (resolved.status != cage_resolver::ResolveStatus::ClosedCandidate ||
-            !resolved.diagnostics.vertexManifold ||
-            resolved.fills.size() != expected.size()) {
-            continue;
-        }
-        bool matched = true;
-        for (const auto& f : resolved.fills) {
-            std::vector<std::vector<std::string>> fillLoops;
-            for (const auto& l : f.loops) {
-                std::vector<std::string> eids;
-                for (const auto& r : l) eids.push_back(cb.data.segments[r.edge].id);
-                fillLoops.push_back(std::move(eids));
-            }
-            if (!expected.erase(cellKeyFromEdgeIds(std::move(fillLoops)))) { matched = false; break; }
-        }
-        if (!matched) continue;
-
-        f64 maxProfTol = 0.0;
-        for (const auto& p : profiles) maxProfTol = std::max(maxProfTol, p.tolerance);
-        outData = std::move(cb.data);
-        outReport = RecognitionReport{};
-        outReport.planes = capCount;
-        outReport.hasExtrudedContours = true;
-        outReport.extrudedContours = static_cast<u32>(profiles.size());
-        outReport.profileTolerance = maxProfTol;
-        outReport.cylinders = allCircular ? static_cast<u32>(profiles.size()) : 0u;
-        return true;
+        if (matchesSolid(cb.data, expected, out)) return true;
     }
     return false;
 }
@@ -1745,14 +1739,8 @@ bool tryTranslatedSolid(const MeshTopo& T,
 // 2. layeredSolid (planar shoulders + revolved / translated / faceted wall bands)
 // =============================================================================
 
-bool tryLayeredSolid(const MeshTopo& T,
-                     f64 t,
-                     const RecognitionOptions& options,
-                     SplineCageData& outData,
-                     RecognitionReport& outReport) {
+bool tryLayeredSolid(const MeshTopo& T, f64 t, f64 asmTol, FittedBody& out) {
     const f64 precision = t * 0.002;
-    const f64 cosCorner = std::cos((options.featureAngle > 0.0 ? options.featureAngle : 28.0) * (kPiD / 180.0));
-    const f64 asmTol = options.assemblyTolerance > 0.0 ? options.assemblyTolerance : t;
 
     struct RankedAxis { Vec3d sum{}; f64 area = 0.0; };
     std::unordered_map<std::string, RankedAxis> ranked;
@@ -1857,7 +1845,7 @@ bool tryLayeredSolid(const MeshTopo& T,
         }
         if (badCapH) continue;
 
-        CageBuilder cb(options.angle ? options.angle : 5u, true);
+        CageBuilder cb(5u, true);
         std::unordered_set<std::string> expected;
 
         struct RingOut { std::vector<u32> controls; std::vector<std::string> edges; };
@@ -1885,7 +1873,6 @@ bool tryLayeredSolid(const MeshTopo& T,
             }
         };
 
-        u32 revolved = 0, translated = 0, faceted = 0;
         bool wallFailed = false;
 
         for (u32 wallIdx : wallIdxs) {
@@ -2018,7 +2005,6 @@ bool tryLayeredSolid(const MeshTopo& T,
                 for (const auto& c : contours) {
                     regions[incident.at(c.ids[0])].loops.push_back(loopEdges(c));
                 }
-                faceted += static_cast<u32>(patches.size());
                 return true;
             };
 
@@ -2105,8 +2091,8 @@ bool tryLayeredSolid(const MeshTopo& T,
                     }
                 }
                 if (std::abs(area - perimeter * depth) > std::max(tol * depth, area * 0.003)) return false;
-                auto cf = circularContour(ps, axis, t, cosCorner, asmTol);
-                ProfileFit prof = cf ? std::move(*cf) : extrusionProfile(rimCorners(ps, t), t, cosCorner);
+                auto cf = circularContour(ps, axis, t, kFeatureCosine, asmTol);
+                ProfileFit prof = cf ? std::move(*cf) : extrusionProfile(rimCorners(ps, t), t, kFeatureCosine);
                 if (!separateProfiles({prof}, origin, u, v)) return false;
                 std::vector<Vec3d> hiPts(prof.points.size());
                 for (size_t k = 0; k < prof.points.size(); ++k) hiPts[k] = prof.points[k] + axis * depth;
@@ -2115,13 +2101,12 @@ bool tryLayeredSolid(const MeshTopo& T,
                 bridgeRings(a, b, [](size_t) { return std::pair<Vec3d, Vec3d>{{}, {}}; });
                 regions[low.capIdx].loops.push_back(a.edges);
                 regions[high.capIdx].loops.push_back(b.edges);
-                ++translated;
                 return true;
             };
 
             auto revolvedWall = [&]() -> bool {
-                const auto lowFit = circularContour(low.ps, axis, t, cosCorner, asmTol);
-                const auto highFit = circularContour(high.ps, axis, t, cosCorner, asmTol);
+                const auto lowFit = circularContour(low.ps, axis, t, kFeatureCosine, asmTol);
+                const auto highFit = circularContour(high.ps, axis, t, kFeatureCosine, asmTol);
                 if (!lowFit && !highFit) return false;
                 const auto& c = lowFit ? *lowFit : *highFit;
                 const Vec3d center = flatten(c.center, dot(c.center - origin, axis));
@@ -2146,7 +2131,7 @@ bool tryLayeredSolid(const MeshTopo& T,
                     const f64 handle = (4.0 / 3.0) * std::tan(kPiD / 8.0);
                     bool allStraight = true;
                     for (const auto& s : spans) if (s.hasHandles) { allStraight = false; break; }
-                    const f64 sampleAngle = (!options.angle && lowFit && highFit && allStraight)
+                    const f64 sampleAngle = (lowFit && highFit && allStraight)
                                                 ? std::min(8.0, std::floor(std::min(lowFit->sampleAngle, highFit->sampleAngle)))
                                                 : 0.0;
                     std::unordered_map<u32, RingOut> rings;
@@ -2182,7 +2167,6 @@ bool tryLayeredSolid(const MeshTopo& T,
                     }
                     regions[low.capIdx].loops.push_back(getLevel(0u).edges);
                     regions[high.capIdx].loops.push_back(getLevel(static_cast<u32>(profile.size() - 1u)).edges);
-                    ++revolved;
                     return true;
                 };
 
@@ -2199,7 +2183,7 @@ bool tryLayeredSolid(const MeshTopo& T,
                         where[p.id] = levels.size() - 1u;
                     }
                     if (levels.size() < 2u) return false;
-                    const f64 maxAng = std::acos(cosCorner) + 1e-6;
+                    const f64 maxAng = std::acos(kFeatureCosine) + 1e-6;
                     for (auto& l : levels) {
                         l.h /= static_cast<f64>(l.samples.size());
                         l.r /= static_cast<f64>(l.samples.size());
@@ -2215,7 +2199,7 @@ bool tryLayeredSolid(const MeshTopo& T,
                             std::sort(ord.begin(), ord.end(), [](const Sample& x, const Sample& y) { return x.a < y.a; });
                             std::vector<Vec3d> oPts; oPts.reserve(ord.size());
                             for (const auto& s : ord) oPts.push_back(T.points[s.id] + axis * (l.h - s.h));
-                            const auto fit = circularContour(oPts, axis, t, cosCorner, asmTol);
+                            const auto fit = circularContour(oPts, axis, t, kFeatureCosine, asmTol);
                             if (!fit || dist3(flatten(fit->center, l.h), center) > t * 0.035) return false;
                             l.r = fit->r;
                         }
@@ -2249,7 +2233,7 @@ bool tryLayeredSolid(const MeshTopo& T,
                     profile.reserve(levels.size());
                     for (const auto& l : levels) profile.push_back({l.r, l.h, 0.0});
                     std::vector<ProfileSpan> spans;
-                    if (!analyticProfile(profile, t, cosCorner, false, spans)) return false;
+                    if (!analyticProfile(profile, t, kFeatureCosine, false, spans)) return false;
                     return buildRevolvedRings(profile, spans);
                 };
 
@@ -2292,7 +2276,7 @@ bool tryLayeredSolid(const MeshTopo& T,
                     std::unordered_map<u32, Sample> byId;
                     for (const auto& s : samples) byId[s.id] = s;
                     f64 positive = 0.0, negative = 0.0;
-                    const f64 maxAng = std::acos(cosCorner);
+                    const f64 maxAng = std::acos(kFeatureCosine);
                     for (u32 i : wall.ids) {
                         const auto& vs = T.faces[i].vs;
                         const Sample ps[3] = {byId.at(vs[0]), byId.at(vs[1]), byId.at(vs[2])};
@@ -2361,7 +2345,7 @@ bool tryLayeredSolid(const MeshTopo& T,
                             if (!seenE.insert(ei).second) continue;
                             const auto& e = T.edges[ei];
                             const u32 left = e.faces[0], right = e.faces[1];
-                            if (owner[left] != owner[right] || dot(T.faces[left].normal, T.faces[right].normal) >= cosCorner) continue;
+                            if (owner[left] != owner[right] || dot(T.faces[left].normal, T.faces[right].normal) >= kFeatureCosine) continue;
                             const auto& a = byId.at(e.a);
                             const auto& b = byId.at(e.b);
                             const f64 h = (a.h + b.h) * 0.5;
@@ -2456,7 +2440,7 @@ bool tryLayeredSolid(const MeshTopo& T,
                         if (p.h < h0 - precision || p.h > h1 + precision || !checkPt(p.r, p.h)) return false;
                     }
                     f64 area = 0.0, fold = 0.0;
-                    const f64 maxAng = std::acos(cosCorner);
+                    const f64 maxAng = std::acos(kFeatureCosine);
                     for (u32 i : wall.ids) {
                         const auto& vs = T.faces[i].vs;
                         const Sample ps[3] = {byId.at(vs[0]), byId.at(vs[1]), byId.at(vs[2])};
@@ -2501,33 +2485,7 @@ bool tryLayeredSolid(const MeshTopo& T,
             vert.pos.y = static_cast<f64>(static_cast<f32>(vert.pos.y));
             vert.pos.z = static_cast<f64>(static_cast<f32>(vert.pos.z));
         }
-        cage_resolver::ResolveResult plan{};
-        if (!cage_resolver::resolveCage(cb.data, cage_resolver::ResolveOptions{}, plan, nullptr)) continue;
-        if (plan.status != cage_resolver::ResolveStatus::ClosedCandidate ||
-            !plan.diagnostics.vertexManifold ||
-            plan.fills.size() != expected.size()) {
-            continue;
-        }
-        bool matched = true;
-        for (const auto& f : plan.fills) {
-            std::vector<std::vector<std::string>> loops;
-            for (const auto& l : f.loops) {
-                std::vector<std::string> eids;
-                for (const auto& r : l) eids.push_back(cb.data.segments[r.edge].id);
-                loops.push_back(std::move(eids));
-            }
-            if (!expected.erase(cellKeyFromEdgeIds(std::move(loops)))) { matched = false; break; }
-        }
-        if (!matched) continue;
-
-        outData = std::move(cb.data);
-        outReport = RecognitionReport{};
-        outReport.planes = static_cast<u32>(capIdxs.size()) + faceted;
-        outReport.hasRevolvedBands = true;
-        outReport.revolvedBands = revolved;
-        outReport.hasExtrudedContours = true;
-        outReport.extrudedContours = translated;
-        return true;
+        if (matchesSolid(cb.data, expected, out)) return true;
     }
     return false;
 }
@@ -2562,312 +2520,24 @@ bool extractSubset(std::span<const u32> input, std::span<const u32> faces, std::
     return true;
 }
 
-bool tryRecognizeParts(const MeshTopo& T,
-                       const f32* posF32,
-                       const f64* posF64,
-                       u32 vertCount,
-                       const u32* idxPtr,
-                       u32 idxCount,
-                       const RecognitionOptions& options,
-                       RecognitionResult& outResult) {
-    std::vector<i32> sheet(T.faces.size(), -1);
-    std::vector<std::vector<u32>> sheets;
-    for (u32 seed = 0; seed < T.faces.size(); ++seed) {
-        if (sheet[seed] >= 0) continue;
-        const i32 id = static_cast<i32>(sheets.size());
-        std::vector<u32> q = {seed};
-        sheet[seed] = id;
-        for (size_t j = 0; j < q.size(); ++j) {
-            for (u32 k : T.faces[q[j]].neighbors) {
-                if (sheet[k] < 0) { sheet[k] = id; q.push_back(k); }
-            }
-        }
-        sheets.push_back(std::move(q));
-    }
-    if (sheets.size() <= 1u) return false;
-
-    std::vector<u32> parent(sheets.size());
-    std::iota(parent.begin(), parent.end(), 0u);
-    auto ufRoot = [&](u32 i) -> u32 {
-        while (i != parent[i]) { parent[i] = parent[parent[i]]; i = parent[i]; }
-        return i;
-    };
-    auto ufJoin = [&](const std::vector<u32>& ids) {
-        if (ids.empty()) return;
-        const u32 a = ufRoot(ids[0]);
-        for (size_t i = 1; i < ids.size(); ++i) parent[ufRoot(ids[i])] = a;
-    };
-
-    struct Use { u32 count = 0; i32 winding = 0; };
-    auto incidence = [&](const TopoEdge& edge) -> std::unordered_map<u32, Use> {
-        std::unordered_map<u32, Use> uses;
-        for (u32 fi : edge.faces) {
-            const u32 id = ufRoot(static_cast<u32>(sheet[fi]));
-            const auto& vs = T.faces[fi].vs;
-            int posA = (vs[0] == edge.a) ? 0 : ((vs[1] == edge.a) ? 1 : 2);
-            const i32 sgn = (vs[(posA + 1) % 3] == edge.b) ? 1 : -1;
-            auto& u = uses[id];
-            ++u.count; u.winding += sgn;
-        }
-        return uses;
-    };
-
-    std::vector<u32> contacts;
-    if (T.bad.nonManifold) {
-        for (u32 ei = 0; ei < T.edges.size(); ++ei) if (T.edges[ei].faces.size() > 2u) contacts.push_back(ei);
-        for (u32 ei : contacts) {
-            const auto uses = incidence(T.edges[ei]);
-            std::vector<u32> allIds, loose;
-            for (const auto& [id, u] : uses) {
-                allIds.push_back(id);
-                if (u.count != 2u || u.winding != 0) loose.push_back(id);
-            }
-            if (T.edges[ei].faces.size() % 2u != 0u) ufJoin(allIds);
-            else if (loose.size() > 1u) ufJoin(loose);
-        }
-        std::unordered_map<u32, u32> sourceOwner;
-        for (size_t i = 0; i < T.faces.size(); ++i) {
-            const u32 src = T.faces[i].source;
-            auto it = sourceOwner.find(src);
-            if (it == sourceOwner.end()) sourceOwner.emplace(src, static_cast<u32>(sheet[i]));
-            else ufJoin({it->second, static_cast<u32>(sheet[i])});
-        }
-    }
-    std::unordered_set<u32> invalidRoots;
-    for (u32 ei : contacts) {
-        for (const auto& [id, u] : incidence(T.edges[ei])) {
-            if (u.count != 2u || u.winding != 0) invalidRoots.insert(id);
-        }
-    }
-
-    std::vector<u32> queueOrder;
-    std::unordered_map<u32, std::vector<u32>> queues;
-    for (u32 i = 0; i < sheets.size(); ++i) {
-        const u32 id = ufRoot(i);
-        if (!queues.contains(id)) queueOrder.push_back(id);
-        auto& q = queues[id];
-        q.insert(q.end(), sheets[i].begin(), sheets[i].end());
-    }
-    if (queues.size() <= 1u) return false;
-    struct Body { std::vector<u32> queue; Vec3d lo, hi; f64 volume = 0.0; bool invalid = false; };
-    std::vector<Body> bodies;
-    bodies.reserve(queueOrder.size());
-    for (u32 id : queueOrder) {
-        auto& q = queues[id];
-        Vec3d lo{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
-        Vec3d hi{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
-        const Vec3d o = T.points[T.faces[q[0]].vs[0]];
-        f64 vol = 0.0;
-        for (u32 fi : q) {
-            const auto& vs = T.faces[fi].vs;
-            const Vec3d p0 = T.points[vs[0]], p1 = T.points[vs[1]], p2 = T.points[vs[2]];
-            vol += dot(p0 - o, cross(p1 - o, p2 - o));
-            for (const auto& p : {p0, p1, p2}) {
-                lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
-                hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
-            }
-        }
-        bodies.push_back({std::move(q), lo, hi, vol, invalidRoots.contains(id)});
-    }
-    // Opposite windings can represent nested shells. Query only those
-    // whose lower corner lies inside this body, keeping original part order.
-    std::vector<u32> bySign[2];
-    for (u32 i = 0; i < bodies.size(); ++i) {
-        if (bodies[i].volume != 0) bySign[bodies[i].volume < 0].push_back(i);
-    }
-    if (!bySign[0].empty() && !bySign[1].empty()) {
-        std::vector<Vec3d> lower;
-        lower.reserve(bodies.size());
-        for (const auto& b : bodies) lower.push_back(b.lo);
-        for (int side = 0; side < 2; ++side) {
-            PointIndex other;
-            other.build(bySign[1 - side], lower);
-            for (u32 i : bySign[side]) {
-                auto& a = bodies[i];
-                other.query(a.lo, a.hi, [&](u32 j, Vec3d) {
-                    auto& b = bodies[j];
-                    if (a.hi.x >= b.hi.x && a.hi.y >= b.hi.y && a.hi.z >= b.hi.z)
-                        a.invalid = b.invalid = true;
-                });
-            }
-        }
-    }
-
-    const u32 faceCount = idxPtr ? (idxCount / 3u) : (vertCount / 3u);
-    std::vector<RecognizedPart> parts;
-    u32 accepted = 0;
-
-    std::vector<u32> remap(vertCount, kInvalidU32), sources, subIdx;
-    std::vector<f64> subVerts;
-    RecognitionOptions subOpts = options;
-    subOpts.splitParts = false;
-    subOpts.requireComplete = true;
-    for (auto& body : bodies) {
-        if (body.invalid) continue;
-        auto& ids = body.queue;
-        for (u32& id : ids) id = T.faces[id].source;
-        std::sort(ids.begin(), ids.end());
-        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-        if (!extractSubset({idxPtr, idxCount}, ids, remap, sources, subIdx)) continue;
-        subVerts.clear();
-        subVerts.reserve(sources.size() * 3);
-        for (u32 id : sources) {
-            const size_t k = size_t(id) * 3;
-            for (size_t j = k; j < k + 3; ++j) subVerts.push_back(posF64 ? posF64[j] : posF32[j]);
-        }
-        if (options.hasGroups) {
-            subOpts.groups.clear();
-            subOpts.groups.reserve(ids.size());
-            for (u32 id : ids) subOpts.groups.push_back(options.groups[id]);
-        }
-        RecognitionResult part{};
-        if (!recognizeMesh(nullptr, subVerts.data(), static_cast<u32>(subVerts.size() / 3u),
-                           subIdx.data(), static_cast<u32>(subIdx.size()), subOpts, part, nullptr)) {
-            continue;
-        }
-        if (!part.hasData) continue;
-        cage_resolver::ResolveResult cand{};
-        if (!cage_resolver::resolveCage(part.data, cage_resolver::ResolveOptions{}, cand, nullptr)) continue;
-        const auto& d = cand.diagnostics;
-        if (!d.vertexManifold ||
-            d.components != 1u || !d.unresolvedBoundary.empty()) {
-            continue;
-        }
-        if (part.report.sourceTopology.valid) {
-            if (cand.status != cage_resolver::ResolveStatus::ClosedCandidate ||
-                !topologyMatches(part.report.sourceTopology, d)) {
-                continue;
-            }
-        } else if (!part.report.hasPlanarLoops || part.report.planarLoops == 0u ||
-                   cand.fills.size() != 1u || !cand.fills[0].planar ||
-                   cand.fills[0].loops.size() != part.report.planarLoops) {
-            continue;
-        }
-        accepted += static_cast<u32>(ids.size());
-        parts.push_back({std::move(part.data), part.report.sourceTopology.valid, std::move(ids)});
-    }
-
-    outResult = RecognitionResult{};
-    outResult.report.inputTriangles = faceCount;
-    outResult.report.hasPartsCounts = true;
-    outResult.report.components = static_cast<u32>(bodies.size());
-    outResult.report.recognizedComponents = static_cast<u32>(parts.size());
-    outResult.report.unrecognizedTriangles = faceCount - accepted;
-    if (parts.empty()) {
-        outResult.hasParts = false;
-        outResult.hasData = false;
-        outResult.report.reason = "No component could be reconstructed";
-    } else {
-        outResult.hasParts = true;
-        outResult.parts = std::move(parts);
-    }
-    return true;
-}
-
-} // namespace
-
-bool SurfaceCheck::accepts(const SplineCageData& cage, const cage_resolver::ResolveDiagnostics& diagnostics,
-                           std::span<const f64> positions, std::span<const u32> indices) const {
-    if (indices.empty()) return false;
-    if (!source.valid || topologyMatches(source, diagnostics)) return true;
-
-    // An unused diagonal can make the Euler characteristic unavailable. In
-    // that case every original triangle must be present once, in any order.
-    if (triangles.empty() || indices.size() % 3 || triangles.size() != indices.size() / 3 ||
-        positions.size() % 3 || cage.vertices.size() > UINT32_MAX) return false;
-    std::vector<u32> order, ids;
-    std::vector<std::array<u32, 3>> expected, actual;
-    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
-    if (!budget.reserve(order, cage.vertices.size()) || !budget.reserve(ids, positions.size() / 3) ||
-        !budget.reserve(expected, triangles.size()) || !budget.reserve(actual, triangles.size())) return false;
-    order.resize(cage.vertices.size());
-    std::iota(order.begin(), order.end(), u32{0});
-    const auto point = [&](u32 id) {
-        const auto& p = cage.vertices[id].pos;
-        return std::array{p.x, p.y, p.z};
-    };
-    for (u32 id : order) {
-        const auto& p = cage.vertices[id].pos;
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
-    }
-    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
-        return point(a) == point(b) ? a > b : point(a) < point(b);
-    });
-    for (size_t i = 0; i < positions.size(); i += 3) {
-        const std::array xyz{positions[i], positions[i + 1], positions[i + 2]};
-        const auto it = std::lower_bound(order.begin(), order.end(), xyz,
-                                        [&](u32 id, const auto& p) { return point(id) < p; });
-        if (it == order.end() || point(*it) != xyz) return false;
-        ids.push_back(*it);
-    }
-    for (size_t i = 0; i < indices.size(); i += 3) {
-        auto& triangle = actual.emplace_back();
-        for (size_t j = 0; j < 3; ++j) {
-            if (indices[i + j] >= ids.size()) return false;
-            triangle[j] = ids[indices[i + j]];
-        }
-        std::sort(triangle.begin(), triangle.end());
-    }
-    for (auto triangle : triangles) {
-        std::sort(triangle.begin(), triangle.end());
-        expected.push_back(triangle);
-    }
-    std::sort(expected.begin(), expected.end());
-    std::sort(actual.begin(), actual.end());
-    return actual == expected && std::adjacent_find(actual.begin(), actual.end()) == actual.end();
-}
-
-bool buildRemainder(u32 vertexCount, std::span<const u32> indices,
-                    std::span<const u8> accepted, MeshRemainder& out) {
-    out = {};
-    const size_t corners = indices.empty() ? vertexCount : indices.size();
-    if (corners % 3 || corners > UINT32_MAX || accepted.size() != corners / 3) return false;
-    const size_t n = std::count(accepted.begin(), accepted.end(), u8{0});
-    if (!n) return true;
-    std::vector<u32> remap;
-    ExpansionBudget storage{ExpansionBudget::remainingBytes()};
-    if (!storage.reserve(remap, vertexCount) || !storage.reserve(out.faces, n) ||
-        !storage.reserve(out.sourceVertices, std::min<size_t>(vertexCount, n * 3)) ||
-        !storage.reserve(out.indices, n * 3)) return false;
-    remap.resize(vertexCount, kInvalidU32);
-    for (u32 i = 0; i < accepted.size(); ++i) if (!accepted[i]) out.faces.push_back(i);
-    return extractSubset(indices, out.faces, remap, out.sourceVertices, out.indices);
-}
-
-bool recognizeMesh(const f32* posF32,
-                   const f64* posF64,
-                   u32 vertCount,
-                   const u32* idxPtr,
-                   u32 idxCount,
-                   const RecognitionOptions& options,
-                   RecognitionResult& outResult,
-                   std::string* outError) {
-    outResult = RecognitionResult{};
-    if ((!posF32 && !posF64) || vertCount == 0u) {
-        if (outError) *outError = "Empty mesh";
-        return false;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    auto elapsedMs = [&]() -> f64 {
-        return std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    };
-
+bool prepareTopology(const f32* posF32, const f64* posF64, u32 vertCount,
+                     const u32* idxPtr, u32 idxCount, MeshTopo& T, f64& t, std::string* outError) {
     Vec3d lo{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
     Vec3d hi{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
     for (u32 i = 0; i < vertCount; ++i) {
-        const f64 x = posF64 ? posF64[i * 3u + 0u] : static_cast<f64>(posF32[i * 3u + 0u]);
-        const f64 y = posF64 ? posF64[i * 3u + 1u] : static_cast<f64>(posF32[i * 3u + 1u]);
-        const f64 z = posF64 ? posF64[i * 3u + 2u] : static_cast<f64>(posF32[i * 3u + 2u]);
+        const f64 x = posF64 ? posF64[size_t(i) * 3u + 0u] : static_cast<f64>(posF32[size_t(i) * 3u + 0u]);
+        const f64 y = posF64 ? posF64[size_t(i) * 3u + 1u] : static_cast<f64>(posF32[size_t(i) * 3u + 1u]);
+        const f64 z = posF64 ? posF64[size_t(i) * 3u + 2u] : static_cast<f64>(posF32[size_t(i) * 3u + 2u]);
         lo.x = std::min(lo.x, x); lo.y = std::min(lo.y, y); lo.z = std::min(lo.z, z);
         hi.x = std::max(hi.x, x); hi.y = std::max(hi.y, y); hi.z = std::max(hi.z, z);
     }
     const f64 scale = dist3(lo, hi);
-    const f64 t = (std::isfinite(options.tolerance) && options.tolerance > 0.0)
-                      ? options.tolerance
-                      : std::max(scale * 0.003, 1e-7);
-
-    MeshTopo T{};
-    if (!buildTopology(posF32, posF64, vertCount, idxPtr, idxCount, t, !options.hasGroups, T, outError)) {
+    if (!std::isfinite(scale)) {
+        if (outError) *outError = "Mesh extent exceeds floating point range";
+        return false;
+    }
+    t = std::max(scale * 0.003, 1e-7);
+    if (!buildTopology(posF32, posF64, vertCount, idxPtr, idxCount, t, true, T, outError)) {
         return false;
     }
     if (T.faces.empty()) {
@@ -2875,75 +2545,20 @@ bool recognizeMesh(const f32* posF32,
         return false;
     }
 
-    if (options.hasGroups && options.groups.size() != (idxPtr ? idxCount : vertCount) / 3u) {
-        if (outError) *outError = "Invalid recognition face groups";
+    return true;
+}
+
+bool fitBody(MeshTopo& T, f64 t, f64 assemblyTolerance, bool part, FittedBody& result, std::string* outError) {
+    if (T.bad.nonManifold) {
+        if (outError) *outError = "Mesh has " + std::to_string(T.bad.nonManifold) + " non-manifold edges shared by more than two faces";
         return false;
     }
-    if (options.splitParts) {
-        RecognitionOptions partOpts = options;
-        partOpts.assemblyTolerance = t;
-        if (tryRecognizeParts(T, posF32, posF64, vertCount, idxPtr, idxCount, partOpts, outResult)) {
-            outResult.report.milliseconds = elapsedMs();
-            return true;
-        }
-    }
+    result.topology = computeClosedMeshTopology(T);
+    if (result.topology.valid && (tryTranslatedSolid(T, t, assemblyTolerance, result) ||
+                                  tryLayeredSolid(T, t, assemblyTolerance, result))) return true;
 
-    if (T.bad.nonManifold) {
-        outResult.hasData = false;
-        outResult.report.degenerate = T.bad.degenerate;
-        outResult.report.duplicates = T.bad.duplicates;
-        outResult.report.nonManifold = T.bad.nonManifold;
-        outResult.report.tolerance = t;
-        outResult.report.inputTriangles = static_cast<u32>(T.faces.size());
-        outResult.report.unrecognizedTriangles = static_cast<u32>(T.faces.size());
-        outResult.report.milliseconds = elapsedMs();
-        outResult.report.reason = "Mesh has " + std::to_string(T.bad.nonManifold) + " non-manifold edges shared by more than two faces";
-        return true;
-    }
-
-    const f64 featDeg = (std::isfinite(options.featureAngle) && options.featureAngle > 0.0)
-                            ? std::clamp(options.featureAngle, 0.0, 180.0)
-                            : 28.0;
-    const f64 cosFeature = std::cos(featDeg * (kPiD / 180.0));
     std::vector<std::vector<u32>> smooth;
-    if (options.hasGroups) {
-        std::vector<i32> gOrder;
-        std::unordered_map<i32, std::vector<u32>> grouped;
-        for (u32 i = 0; i < T.faces.size(); ++i) {
-            const i32 g = options.groups[T.faces[i].source];
-            if (g < 0) {
-                if (outError) *outError = "Invalid recognition face group";
-                return false;
-            }
-            if (!grouped.contains(g)) gOrder.push_back(g);
-            grouped[g].push_back(i);
-        }
-        for (i32 g : gOrder) smooth.push_back(std::move(grouped[g]));
-    }
-
-    const SourceTopologyInfo sourceTopo = computeClosedMeshTopology(T);
-    if (sourceTopo.valid) {
-        SplineCageData extData{};
-        RecognitionReport extRep{};
-        if (tryTranslatedSolid(T, t, options, extData, extRep) ||
-            tryLayeredSolid(T, t, options, extData, extRep)) {
-            extRep.degenerate = T.bad.degenerate;
-            extRep.duplicates = T.bad.duplicates;
-            extRep.nonManifold = T.bad.nonManifold;
-            extRep.sourceTopology = sourceTopo;
-            extRep.inputTriangles = static_cast<u32>(T.faces.size());
-            extRep.tolerance = t;
-            extRep.vertices = static_cast<u32>(extData.vertices.size());
-            extRep.segments = static_cast<u32>(extData.segments.size());
-            extRep.milliseconds = elapsedMs();
-            outResult.hasData = true;
-            outResult.data = std::move(extData);
-            outResult.report = std::move(extRep);
-            return true;
-        }
-    }
-
-    if (!options.hasGroups) {
+    {
         std::vector<u8> visited(T.faces.size(), 0u);
         for (u32 seed = 0; seed < T.faces.size(); ++seed) {
             if (visited[seed]) continue;
@@ -2951,7 +2566,7 @@ bool recognizeMesh(const f32* posF32,
             visited[seed] = 1u;
             for (size_t k = 0; k < ids.size(); ++k) {
                 for (u32 j : T.faces[ids[k]].neighbors) {
-                    if (!visited[j] && dot(T.faces[ids[k]].normal, T.faces[j].normal) >= cosFeature) {
+                    if (!visited[j] && dot(T.faces[ids[k]].normal, T.faces[j].normal) >= kFeatureCosine) {
                         visited[j] = 1u;
                         ids.push_back(j);
                     }
@@ -3024,7 +2639,6 @@ bool recognizeMesh(const f32* posF32,
     for (const auto& ids : smooth) {
         const auto model = fitRegionModel(ids);
         if (model) { storeRegion(ids, model); continue; }
-        if (options.hasGroups && options.requireComplete) { storeRegion(ids, std::nullopt); continue; }
         std::vector<u32> left = ids;
         // Every successful pass removes its supporting faces. Rank candidate
         // planes against the entire region, including small isolated features.
@@ -3058,7 +2672,7 @@ bool recognizeMesh(const f32* posF32,
     }
 
     // Merge adjacent coplanar planes (even with opposite triangulation winding)
-    if (!options.hasGroups) {
+    {
         std::vector<u32> parent(regions.size());
         std::iota(parent.begin(), parent.end(), 0u);
         auto ufRoot = [&](u32 i) -> u32 {
@@ -3109,19 +2723,13 @@ bool recognizeMesh(const f32* posF32,
     }
 
     // Build boundary spline cage (base-10 IDs matching createEngineeringRecognition general path)
-    CageBuilder cb(options.angle ? options.angle : 10u, false);
+    CageBuilder cb(10u, false);
     struct ArcMeta { Vec3d c; f64 r; Vec3d u; Vec3d v; f64 a; f64 b; };
     std::unordered_map<std::string, ArcMeta> arcModels;
     std::unordered_map<std::string, std::vector<u32>> vertexBuckets;
     std::unordered_set<std::string> edgeSet;
 
-    RecognitionReport report{};
-    report.tolerance = t;
-    report.inputTriangles = static_cast<u32>(T.faces.size());
-    report.sourceTopology = sourceTopo;
-    report.degenerate = T.bad.degenerate;
-    report.duplicates = T.bad.duplicates;
-    report.nonManifold = T.bad.nonManifold;
+    u32 unrecognized = 0;
 
     auto addVert = [&](Vec3d p) -> u32 {
         const f64 w = t * 0.65;
@@ -3491,9 +3099,6 @@ bool recognizeMesh(const f32* posF32,
     for (auto& r : regions) {
         if (r.model && r.model->kind != ModelKind::Plane) {
             if (roundRegion(r)) {
-                if (r.model->kind == ModelKind::Sphere) ++report.spheres;
-                else if (r.model->kind == ModelKind::Cone) ++report.cones;
-                else ++report.cylinders;
                 r.done = true;
             } else {
                 r.model.reset();
@@ -3566,27 +3171,19 @@ bool recognizeMesh(const f32* posF32,
                     else fitChain(fitChain, std::move(ps), loop.closed);
                 }
             }
-            ++report.planes;
         } else {
-            report.unrecognizedTriangles += static_cast<u32>(r.ids.size());
+            unrecognized += static_cast<u32>(r.ids.size());
         }
     }
 
-    // Source-triangles fallback when some surfaces are unrecognized
-    if (report.unrecognizedTriangles > 0u) {
-        if (options.requireComplete || report.unrecognizedTriangles == T.faces.size()) {
-            report.reason = "Some surfaces could not be reconstructed";
-            report.milliseconds = elapsedMs();
-            outResult.hasData = false;
-            outResult.report = std::move(report);
-            return true;
+    // A partially fitted single mesh may retain its exact triangle boundaries.
+    // Independent bodies that do not fit remain in the original mesh.
+    if (unrecognized) {
+        if (part || unrecognized == T.faces.size()) {
+            if (outError) *outError = "Some surfaces could not be reconstructed";
+            return false;
         }
-        report.candidateSurfaces = {true, report.planes, report.cylinders, report.cones, report.spheres};
-        report.planes = report.cylinders = report.cones = report.spheres = 0u;
-        report.fallback = "source-triangles";
-        report.retainedTriangles = static_cast<u32>(T.faces.size());
-
-        CageBuilder fb(options.angle ? options.angle : 10u, false);
+        CageBuilder fb(10u, false);
         ExpansionBudget storage{ExpansionBudget::remainingBytes()};
         std::vector<u32> vIdxMap;
         const u64 maxVertices = std::min<u64>(T.points.size(), u64(T.faces.size()) * 3);
@@ -3625,12 +3222,8 @@ bool recognizeMesh(const f32* posF32,
                 loop.push_back({si, T.edges[si].a != a});
             }
         }
-        report.vertices = static_cast<u32>(fb.data.vertices.size());
-        report.segments = static_cast<u32>(T.edges.size());
-        report.milliseconds = elapsedMs();
-        outResult.hasData = true;
-        outResult.data = std::move(fb.data);
-        outResult.report = std::move(report);
+        result.faceted = true;
+        result.data = std::move(fb.data);
         return true;
     }
 
@@ -3775,38 +3368,325 @@ bool recognizeMesh(const f32* posF32,
         }
     }
 
-    report.regions.reserve(regions.size());
-    for (const auto& r : regions) {
-        std::string kind = "linear";
-        std::optional<f64> err;
-        if (r.model) {
-            switch (r.model->kind) {
-            case ModelKind::Plane:    kind = "plane"; break;
-            case ModelKind::Circle:   kind = "circle"; break;
-            case ModelKind::Sphere:   kind = "sphere"; break;
-            case ModelKind::Cylinder: kind = "cylinder"; break;
-            case ModelKind::Cone:     kind = "cone"; break;
-            default: break;
-            }
-            err = r.model->error;
-        }
-        report.regions.push_back({std::move(kind), static_cast<u32>(r.ids.size()), err});
-    }
-    if (!options.splitParts && !sourceTopo.valid && regions.size() == 1u && report.planes == 1u) {
+    if (part && !result.topology.valid && regions.size() == 1 && regions[0].model &&
+        regions[0].model->kind == ModelKind::Plane) {
         const auto loops = traceEdgeChains(T, openEdges);
-        bool allClosed = true;
-        for (const auto& l : loops) if (!l.closed) { allClosed = false; break; }
-        if (allClosed) {
-            report.hasPlanarLoops = true;
-            report.planarLoops = static_cast<u32>(loops.size());
+        if (std::all_of(loops.begin(), loops.end(), [](const auto& loop) { return loop.closed; })) {
+            result.planarLoops = static_cast<u32>(loops.size());
         }
     }
-    report.vertices = static_cast<u32>(cb.data.vertices.size());
-    report.segments = static_cast<u32>(cb.data.segments.size());
-    report.milliseconds = elapsedMs();
-    outResult.hasData = true;
-    outResult.data = std::move(cb.data);
-    outResult.report = std::move(report);
+    result.data = std::move(cb.data);
+    return true;
+}
+
+bool validateBody(FittedBody& body, bool part, std::string* outError) {
+    auto& cage = body.data;
+    auto& plan = body.cells;
+    if (cage.segments.empty()) {
+        if (outError) *outError = "No reconstructible surface boundaries";
+        return false;
+    }
+    if (plan.fills.empty() && !cage_resolver::resolveCage(cage, {}, plan, outError)) return false;
+    if (part) {
+        const auto& d = plan.diagnostics;
+        if (!d.vertexManifold || d.components != 1 || !d.unresolvedBoundary.empty()) return false;
+        if (body.topology.valid) {
+            if (plan.status != cage_resolver::ResolveStatus::ClosedCandidate || !topologyMatches(body.topology, d)) return false;
+        } else if (!body.planarLoops || plan.fills.size() != 1 || !plan.fills[0].planar ||
+                   plan.fills[0].loops.size() != body.planarLoops) return false;
+    }
+    SurfaceCheck check;
+    check.source = body.topology;
+    if (body.faceted && check.source.valid) {
+        if (!ExpansionBudget{ExpansionBudget::remainingBytes()}.reserve(check.triangles, cage.sourceCells.size())) {
+            if (outError) *outError = "Faceted cage exceeds available memory";
+            return false;
+        }
+        for (const auto& cell : cage.sourceCells) {
+            auto& triangle = check.triangles.emplace_back();
+            for (size_t i = 0; i < 3; ++i) {
+                const auto& ref = cell.loops.front()[i];
+                const auto& edge = cage.segments[ref.edge];
+                triangle[i] = ref.reversed ? edge.b : edge.a;
+            }
+        }
+    }
+    // Source-prefixed components share no vertices or edges. Check conformance
+    // here while the exact source plan is available, before publishing any body.
+    surface_builder::BuiltSplineSurface preview;
+    if (!surface_builder::buildSplineSurfaceFull(cage, 0, &plan, nullptr, preview, outError, &check)) return false;
+    if (cage.sourceCells.empty()) cage.sourceCells = cage_resolver::takeCageCells(std::move(plan));
+    return true;
+}
+
+struct Body { std::vector<u32> queue; Vec3d lo, hi; f64 volume = 0.0; bool invalid = false; };
+
+std::vector<Body> splitBodies(const MeshTopo& T) {
+    std::vector<i32> sheet(T.faces.size(), -1);
+    std::vector<std::vector<u32>> sheets;
+    for (u32 seed = 0; seed < T.faces.size(); ++seed) {
+        if (sheet[seed] >= 0) continue;
+        const i32 id = static_cast<i32>(sheets.size());
+        std::vector<u32> q = {seed};
+        sheet[seed] = id;
+        for (size_t j = 0; j < q.size(); ++j) {
+            for (u32 k : T.faces[q[j]].neighbors) {
+                if (sheet[k] < 0) { sheet[k] = id; q.push_back(k); }
+            }
+        }
+        sheets.push_back(std::move(q));
+    }
+    if (sheets.size() <= 1u) return {};
+
+    std::vector<u32> parent(sheets.size());
+    std::iota(parent.begin(), parent.end(), 0u);
+    auto ufRoot = [&](u32 i) -> u32 {
+        while (i != parent[i]) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+    };
+    auto ufJoin = [&](const std::vector<u32>& ids) {
+        if (ids.empty()) return;
+        const u32 a = ufRoot(ids[0]);
+        for (size_t i = 1; i < ids.size(); ++i) parent[ufRoot(ids[i])] = a;
+    };
+
+    struct Use { u32 count = 0; i32 winding = 0; };
+    auto incidence = [&](const TopoEdge& edge) -> std::unordered_map<u32, Use> {
+        std::unordered_map<u32, Use> uses;
+        for (u32 fi : edge.faces) {
+            const u32 id = ufRoot(static_cast<u32>(sheet[fi]));
+            const auto& vs = T.faces[fi].vs;
+            int posA = (vs[0] == edge.a) ? 0 : ((vs[1] == edge.a) ? 1 : 2);
+            const i32 sgn = (vs[(posA + 1) % 3] == edge.b) ? 1 : -1;
+            auto& u = uses[id];
+            ++u.count; u.winding += sgn;
+        }
+        return uses;
+    };
+
+    std::vector<u32> contacts;
+    if (T.bad.nonManifold) {
+        for (u32 ei = 0; ei < T.edges.size(); ++ei) if (T.edges[ei].faces.size() > 2u) contacts.push_back(ei);
+        for (u32 ei : contacts) {
+            const auto uses = incidence(T.edges[ei]);
+            std::vector<u32> allIds, loose;
+            for (const auto& [id, u] : uses) {
+                allIds.push_back(id);
+                if (u.count != 2u || u.winding != 0) loose.push_back(id);
+            }
+            if (T.edges[ei].faces.size() % 2u != 0u) ufJoin(allIds);
+            else if (loose.size() > 1u) ufJoin(loose);
+        }
+        std::unordered_map<u32, u32> sourceOwner;
+        for (size_t i = 0; i < T.faces.size(); ++i) {
+            const u32 src = T.faces[i].source;
+            auto it = sourceOwner.find(src);
+            if (it == sourceOwner.end()) sourceOwner.emplace(src, static_cast<u32>(sheet[i]));
+            else ufJoin({it->second, static_cast<u32>(sheet[i])});
+        }
+    }
+    std::unordered_set<u32> invalidRoots;
+    for (u32 ei : contacts) {
+        for (const auto& [id, u] : incidence(T.edges[ei])) {
+            if (u.count != 2u || u.winding != 0) invalidRoots.insert(id);
+        }
+    }
+
+    std::vector<u32> queueOrder;
+    std::unordered_map<u32, std::vector<u32>> queues;
+    for (u32 i = 0; i < sheets.size(); ++i) {
+        const u32 id = ufRoot(i);
+        if (!queues.contains(id)) queueOrder.push_back(id);
+        auto& q = queues[id];
+        q.insert(q.end(), sheets[i].begin(), sheets[i].end());
+    }
+    if (queues.size() <= 1u) return {};
+    std::vector<Body> bodies;
+    bodies.reserve(queueOrder.size());
+    for (u32 id : queueOrder) {
+        auto& q = queues[id];
+        Vec3d lo{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
+        Vec3d hi{-std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity(), -std::numeric_limits<f64>::infinity()};
+        const Vec3d o = T.points[T.faces[q[0]].vs[0]];
+        f64 vol = 0.0;
+        for (u32 fi : q) {
+            const auto& vs = T.faces[fi].vs;
+            const Vec3d p0 = T.points[vs[0]], p1 = T.points[vs[1]], p2 = T.points[vs[2]];
+            vol += dot(p0 - o, cross(p1 - o, p2 - o));
+            for (const auto& p : {p0, p1, p2}) {
+                lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
+                hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
+            }
+        }
+        bodies.push_back({std::move(q), lo, hi, vol, invalidRoots.contains(id)});
+    }
+    // Opposite windings can represent nested shells. Query only those
+    // whose lower corner lies inside this body, keeping original part order.
+    std::vector<u32> bySign[2];
+    for (u32 i = 0; i < bodies.size(); ++i) {
+        if (bodies[i].volume != 0) bySign[bodies[i].volume < 0].push_back(i);
+    }
+    if (!bySign[0].empty() && !bySign[1].empty()) {
+        std::vector<Vec3d> lower;
+        lower.reserve(bodies.size());
+        for (const auto& b : bodies) lower.push_back(b.lo);
+        for (int side = 0; side < 2; ++side) {
+            PointIndex other;
+            other.build(bySign[1 - side], lower);
+            for (u32 i : bySign[side]) {
+                auto& a = bodies[i];
+                other.query(a.lo, a.hi, [&](u32 j, Vec3d) {
+                    auto& b = bodies[j];
+                    if (a.hi.x >= b.hi.x && a.hi.y >= b.hi.y && a.hi.z >= b.hi.z)
+                        a.invalid = b.invalid = true;
+                });
+            }
+        }
+    }
+
+    for (auto& body : bodies) if (!body.invalid) {
+        for (u32& id : body.queue) id = T.faces[id].source;
+    }
+    return bodies;
+}
+
+bool tryRecognizeParts(MeshTopo& T,
+                       const f32* posF32,
+                       const f64* posF64,
+                       u32 vertCount,
+                       const u32* idxPtr,
+                       u32 idxCount,
+                       f64 assemblyTolerance,
+                       RecognitionResult& outResult) {
+    auto bodies = splitBodies(T);
+    if (bodies.empty()) return false;
+    // Only source ordinals survive the split. Release adjacency before any
+    // individual tessellation needs its own temporary vertex and edge tables.
+    T = {};
+    const u32 faceCount = idxPtr ? (idxCount / 3u) : (vertCount / 3u);
+    std::array<std::vector<SplineCageData>, 2> batches;
+    std::vector<u8> accepted(faceCount);
+    std::vector<u32> remap(vertCount, kInvalidU32), sources, subIdx;
+    std::vector<f64> subVerts;
+    for (auto& body : bodies) {
+        if (body.invalid) continue;
+        auto& ids = body.queue;
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        if (!extractSubset({idxPtr, idxCount}, ids, remap, sources, subIdx)) continue;
+        subVerts.clear();
+        subVerts.reserve(sources.size() * 3);
+        for (u32 id : sources) {
+            const size_t k = size_t(id) * 3;
+            for (size_t j = k; j < k + 3; ++j) subVerts.push_back(posF64 ? posF64[j] : posF32[j]);
+        }
+        MeshTopo topology;
+        f64 tolerance;
+        FittedBody candidate;
+        if (!prepareTopology(nullptr, subVerts.data(), static_cast<u32>(sources.size()), subIdx.data(),
+                             static_cast<u32>(subIdx.size()), topology, tolerance, nullptr) ||
+            !fitBody(topology, tolerance, assemblyTolerance, true, candidate, nullptr)) continue;
+        topology = {};
+        if (!validateBody(candidate, true, nullptr)) continue;
+        for (u32 face : ids) accepted[face] = 1;
+        batches[candidate.topology.valid ? 0 : 1].push_back(std::move(candidate.data));
+    }
+    for (auto& batch : batches) if (!batch.empty()) outResult.batches.push_back(std::move(batch));
+    if (std::ranges::find(accepted, 0) != accepted.end()) outResult.accepted = std::move(accepted);
+    return true;
+}
+
+} // namespace
+
+bool SurfaceCheck::accepts(const SplineCageData& cage, const cage_resolver::ResolveDiagnostics& diagnostics,
+                           std::span<const f64> positions, std::span<const u32> indices) const {
+    if (indices.empty()) return false;
+    if (!source.valid || topologyMatches(source, diagnostics)) return true;
+
+    // An unused diagonal can make the Euler characteristic unavailable. In
+    // that case every original triangle must be present once, in any order.
+    if (triangles.empty() || indices.size() % 3 || triangles.size() != indices.size() / 3 ||
+        positions.size() % 3 || cage.vertices.size() > UINT32_MAX) return false;
+    std::vector<u32> order, ids;
+    std::vector<std::array<u32, 3>> expected, actual;
+    ExpansionBudget budget{ExpansionBudget::remainingBytes()};
+    if (!budget.reserve(order, cage.vertices.size()) || !budget.reserve(ids, positions.size() / 3) ||
+        !budget.reserve(expected, triangles.size()) || !budget.reserve(actual, triangles.size())) return false;
+    order.resize(cage.vertices.size());
+    std::iota(order.begin(), order.end(), u32{0});
+    const auto point = [&](u32 id) {
+        const auto& p = cage.vertices[id].pos;
+        return std::array{p.x, p.y, p.z};
+    };
+    for (u32 id : order) {
+        const auto& p = cage.vertices[id].pos;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+    }
+    std::sort(order.begin(), order.end(), [&](u32 a, u32 b) {
+        return point(a) == point(b) ? a > b : point(a) < point(b);
+    });
+    for (size_t i = 0; i < positions.size(); i += 3) {
+        const std::array xyz{positions[i], positions[i + 1], positions[i + 2]};
+        const auto it = std::lower_bound(order.begin(), order.end(), xyz,
+                                        [&](u32 id, const auto& p) { return point(id) < p; });
+        if (it == order.end() || point(*it) != xyz) return false;
+        ids.push_back(*it);
+    }
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        auto& triangle = actual.emplace_back();
+        for (size_t j = 0; j < 3; ++j) {
+            if (indices[i + j] >= ids.size()) return false;
+            triangle[j] = ids[indices[i + j]];
+        }
+        std::sort(triangle.begin(), triangle.end());
+    }
+    for (auto triangle : triangles) {
+        std::sort(triangle.begin(), triangle.end());
+        expected.push_back(triangle);
+    }
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual.begin(), actual.end());
+    return actual == expected && std::adjacent_find(actual.begin(), actual.end()) == actual.end();
+}
+
+bool buildRemainder(u32 vertexCount, std::span<const u32> indices,
+                    std::span<const u8> accepted, MeshRemainder& out) {
+    out = {};
+    const size_t corners = indices.empty() ? vertexCount : indices.size();
+    if (corners % 3 || corners > UINT32_MAX || accepted.size() != corners / 3) return false;
+    const size_t n = std::count(accepted.begin(), accepted.end(), u8{0});
+    if (!n) return true;
+    std::vector<u32> remap;
+    ExpansionBudget storage{ExpansionBudget::remainingBytes()};
+    if (!storage.reserve(remap, vertexCount) || !storage.reserve(out.faces, n) ||
+        !storage.reserve(out.sourceVertices, std::min<size_t>(vertexCount, n * 3)) ||
+        !storage.reserve(out.indices, n * 3)) return false;
+    remap.resize(vertexCount, kInvalidU32);
+    for (u32 i = 0; i < accepted.size(); ++i) if (!accepted[i]) out.faces.push_back(i);
+    return extractSubset(indices, out.faces, remap, out.sourceVertices, out.indices);
+}
+
+bool recognizeMesh(const f32* posF32, const f64* posF64, u32 vertCount, const u32* idxPtr, u32 idxCount,
+                   RecognitionResult& result, std::string* outError) {
+    result = {};
+    if ((!posF32 && !posF64) || !vertCount || (idxCount && !idxPtr) || (idxPtr ? idxCount : vertCount) % 3) {
+        if (outError) *outError = "Invalid recognition mesh";
+        return false;
+    }
+    MeshTopo topology;
+    f64 tolerance;
+    if (!prepareTopology(posF32, posF64, vertCount, idxPtr, idxCount, topology, tolerance, outError)) return false;
+    if (tryRecognizeParts(topology, posF32, posF64, vertCount, idxPtr, idxCount, tolerance, result)) {
+        if (!result.batches.empty()) return true;
+        if (outError) *outError = "No component could be reconstructed";
+        return false;
+    }
+    FittedBody body;
+    if (!fitBody(topology, tolerance, tolerance, false, body, outError)) return false;
+    topology = {};
+    if (!validateBody(body, false, outError)) return false;
+    result.faceted = body.faceted;
+    result.batches.emplace_back().push_back(std::move(body.data));
     return true;
 }
 

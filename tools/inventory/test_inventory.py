@@ -708,7 +708,10 @@ class InventoryTests(unittest.TestCase):
               'frame::editor::transform::resolveTransformEdit'}
         objects = {'transform_edit.cpp', 'frame_ai_editing.cpp', 'editor_ui_fields.cpp',
                    'scene_hierarchy.cpp', 'scene_history.cpp'}
-        abis = {'frame_wasm_rigid_frame_v1', 'frame_wasm_euler_xyz_v1', 'frame_wasm_apply_stretch_v1',
+        abis = {'frame_wasm_rigid_frame_v1', 'frame_wasm_euler_xyz_v1', 'frame_wasm_axis_rotation_v1', 'frame_wasm_matrix_product_v1',
+                'frame_wasm_transform_point_v1', 'frame_wasm_vector_v1',
+                'frame_wasm_dot_v1', 'frame_wasm_determinant_v1',
+                'frame_wasm_values_equal_v1',
                 'frame_wasm_roundoff_tolerance_v1', 'frame_wasm_min_scale_size_v1', 'frame_wasm_coord_pose_v1',
                 'frame_wasm_transform_delta_v1', 'frame_wasm_apply_object_delta_v1',
                 'frame_wasm_doc_session_exec_v1', 'frame_wasm_auto_pivot_v1',
@@ -1067,6 +1070,7 @@ class InventoryTests(unittest.TestCase):
         mat_abis = ['frame_wasm_material_validate_v1',
                     'frame_wasm_material_tags_plan_v1',
                     'frame_wasm_material_shelf_plan_v1',
+                    'frame_wasm_material_select_v1',
                     'frame_wasm_appearance_report_v1',
                     'frame_wasm_normal_map_settings_v1']
         proof = require_material_edit_links(mat_pc, mat_web, mat_objs, set(mat_abis), mat_abis, set(mat_abis))

@@ -2673,6 +2673,29 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
                           warm.plan.aliasTasks == cold.plan.aliasTasks && warm.boundary.size() == cold.boundary.size() &&
                           !std::memcmp(warm.boundary.data(), cold.boundary.data(), warm.boundary.size()*sizeof(Vec4f)),
                           "Cached and reconstructed four-cell rows are identical");
+                    std::vector<u32> affected;
+                    for (u32 v = 0; v < cage.vertices.size(); v += 13u) affected.push_back(v);
+                    RmfRibbonDrag wide;
+                    const bool built = toPatch && wide.begin(cage, affected, toPatch->metres(), scene.splinePatchOptions(owner),
+                                                             meshes[rebuilt[0]], layout.get()) && wide.update(cage);
+                    bool exact = built && wide.plan.cellCount > 256u && wide.plan.cellCount < layout->gpuCellCount;
+                    const u32 lookupRows = RmfRibbonDrag::lookupRows(wide.plan.aliasCount);
+                    u32 maxCell = 0, onBoundary = 0;
+                    const auto bytes = std::as_bytes(std::span(wide.boundary));
+                    for (u32 i = 0; exact && i < wide.plan.aliasCount; ++i) {
+                        const auto* task = wide.plan.aliasTasks.data() + 4ull * i;
+                        u32 row = 0;
+                        std::memcpy(&row, bytes.data() + sizeof(u32) * i, sizeof(row));
+                        maxCell = std::max(maxCell, task[0]);
+                        exact = task[0] < wide.plan.cellCount && task[1] < layout->aliasCount &&
+                                (row != 0u) == (layout->aliasTasks[4ull * task[1] + 1] < layout->boundaryVertCount);
+                        if (row) {
+                            ++onBoundary;
+                            exact &= row >= lookupRows && row < wide.boundary.size();
+                        }
+                    }
+                    CHECK(exact && maxCell + 1 == wide.plan.cellCount && onBoundary > 0,
+                          "Wide preview retains cell IDs above 255 and exact boundary references");
                     std::printf("  2304-cell gesture preparation cold=%.3f ms retained=%.3f ms bytes=%zu aliases=%u\n",
                                 t1 - t0, t2 - t1, layout->bytes(), warm.plan.aliasCount);
                 }
@@ -10299,6 +10322,81 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         CHECK((scene.flags()[scene.toDense(a)] & kEntityVisible) != 0, "Visibility waits for release");
         input.releaseLeft(x - 16, ya, true, false); tick();
         CHECK((scene.flags()[scene.toDense(a)] & kEntityVisible) == 0, "Visibility commits on release");
+
+        const f32 rowX = w - 134.f;
+        const auto top = ya < yb ? a : b, bottom = ya < yb ? b : a;
+        const auto history = scene.undoDepth();
+        scene.selectSingle(bottom);
+        input.altDown = true;
+        const auto startBox = [&] {
+            input.pressLeft(rowX, ya); tick();
+            input.mouseY = yb; input.trackPressDistance(rowX, yb); tick();
+        };
+        startBox();
+        CHECK(scene.selectionOrder().size() == 2 && scene.selectedEntity() == top,
+              "Browser marquee keeps the first visible hit as focus");
+        input.cancelLeft(); tick();
+        CHECK(scene.selectionOrder().size() == 1 && scene.selectedEntity() == bottom && !browser.hasDocumentGesture(),
+              "Loss of capture restores marquee membership and primary");
+        startBox();
+        input.releaseLeft(rowX, yb, true, false); tick();
+        CHECK(scene.selectionOrder().size() == 2 && scene.selectedEntity() == top,
+              "Browser marquee commits on release");
+        input.ctrlDown = true;
+        startBox();
+        input.releaseLeft(rowX, yb, true, false); tick();
+        CHECK(scene.selectionOrder().empty(), "Ctrl marquee toggles both members off");
+        input.altDown = input.ctrlDown = false;
+        input.keyPressed = VK_DOWN; tick();
+        CHECK(scene.selectedEntity() == top, "Browser Down without selection starts at the first row");
+        input.keyPressed = VK_DOWN; input.keyPressedShift = true; tick();
+        CHECK(scene.selectionOrder().size() == 2 && scene.selectedEntity() == bottom,
+              "Keyboard Shift range shares the click anchor");
+        scene.selectSingle(b);
+        input.pressLeft(rowX, ya); tick();
+        input.mouseY = yb; input.trackPressDistance(rowX, yb); tick();
+        input.releaseLeft(1, yb, true, false); tick();
+        CHECK(scene.selectedEntity() == b && !scene.parentOf(a).isValid() && scene.undoDepth() == history,
+              "The release target overrides a stale hover drop");
+
+        scene.ensureDefaultMaterial();
+        MaterialRecord paint;
+        paint.name = "A"; const auto m0 = scene.addMaterial(paint);
+        paint.name = "B"; const auto m1 = scene.addMaterial(paint);
+        paint.name = "C"; const auto m2 = scene.addMaterial(paint);
+        browser.setActiveTab(ui::PanelTab::Materials);
+        tick();
+        const auto panel = browser.lastPanelsRectPx();
+        const f32 mx = panel.x + 30, my = panel.y + 27;
+        const auto shelfIs = [&](std::initializer_list<u32> slots) {
+            return std::ranges::equal(browser.selectedMaterials(), slots);
+        };
+        const auto materialClick = [&](u32 column, bool ctrl, bool shift) {
+            input.ctrlDown = ctrl;
+            input.shiftDown = shift;
+            input.pressLeft(mx + 63 * f32(column), my);
+            tick();
+            input.releaseLeft(input.mouseX, my, true, false);
+            tick();
+            input.ctrlDown = input.shiftDown = false;
+        };
+        materialClick(0, false, false);
+        CHECK(shelfIs({m0}) && browser.activeMaterialIndex() == m0, "Material card click resolves the first visible slot");
+        materialClick(2, true, false);
+        materialClick(1, false, true);
+        CHECK(shelfIs({m0, m2, m1}) && browser.activeMaterialIndex() == m1, "Material Shift range adds to the ordered Ctrl selection");
+        input.pressLeft(panel.x + 1, my - 12); tick();
+        input.mouseX = mx; input.mouseY = my; input.trackPressDistance(mx,my); tick();
+        CHECK(shelfIs({m0}) && browser.activeMaterialIndex() == m1, "Shelf marquee previews without changing the active material");
+        input.cancelLeft(); tick();
+        CHECK(shelfIs({m0, m2, m1}) && browser.activeMaterialIndex() == m1, "Lost pointer restores the ordered material selection");
+        input.pressLeft(panel.x + 1, my - 12); tick();
+        input.mouseX = mx; input.mouseY = my; input.trackPressDistance(mx,my); tick();
+        input.releaseLeft(mx + 63, my, true, false); tick();
+        CHECK(shelfIs({m0, m1}) && browser.activeMaterialIndex() == m0,
+              "Shelf selection includes the release endpoint without a final pointer move");
+
+
     }
 
     // A command and its item are a single hit target. Distinct item numbers
@@ -14119,42 +14217,16 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
         ui::SceneControlHost host;
         CHECK(host.isCompiledWithWebView2(), "W5.1 Frame native built with official WebView2 SDK");
 
-        {
-            SceneStore programs;
-            AuthorEnvelope envelope;
-            auto& record = envelope.records["control"];
-            record.id = "control";
-            record.kind = "opaque";
-            record.format = "frame.scene-control";
-            record.payload = R"({"note":["start","ready"]})";
-            programs.authorData().restoreEnvelope(hash::K::zero, envelope);
-            CHECK(ui::SceneControlHost::hasAnySceneControlProgram(programs) &&
-                  !ui::SceneControlHost::hasReadySceneControlProgram(programs),
-                  "Scene Control text containing startup words cannot activate a program");
-            auto data = hash::FrameValue::makeObject();
-            data.set("start", hash::FrameValue::makeString("ready"));
-            hash::encodeFrameValue(data, record.rawDataValue);
-            programs.authorData().restoreEnvelope(hash::K::zero, envelope);
-            CHECK(!ui::SceneControlHost::hasReadySceneControlProgram(programs),
-                  "An invalid ready descriptor cannot start a WebView2 host");
-            data.set("source", hash::FrameValue::makeInt(0));
-            record.rawDataValue.clear();
-            hash::encodeFrameValue(data, record.rawDataValue);
-            programs.authorData().restoreEnvelope(hash::K::zero, std::move(envelope));
-            CHECK(ui::SceneControlHost::hasReadySceneControlProgram(programs),
-                  "A typed ready descriptor can start a WebView2 host");
-        }
-
         // Zero startup overhead: empty scene does NOT start WebView2
         SceneStore sc;
         std::vector<CanonicalMesh> meshes;
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
-        CHECK(!ui::SceneControlHost::hasReadySceneControlProgram(sc),
+        CHECK(!editor::scene_control::hasReadyProgram(sc),
               "W5.1 empty scene has no start:ready Scene Control program");
         CHECK(!host.isStarted(), "W5.1 SceneControlHost stays unstarted until needed (0 startup cost)");
 
-        // Load real scenes/crystals.hash -> hasReadySceneControlProgram == true -> lazy hidden boot!
+        // Load real scenes/crystals.hash -> hasReadyProgram == true -> lazy hidden boot!
         const std::filesystem::path crystalsPath = repoRoot / "scenes" / "crystals.hash";
         if (requireFixture(crystalsPath)) {
             hash::HashDocument doc{};
@@ -14163,7 +14235,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
             hash::HashImportResult imp{};
             CHECK(hash::importHashToScene(doc, sc, meshes, jobs, imp, 0.001, nullptr),
                   "W5.1 import scenes/crystals.hash into native SceneStore");
-            CHECK(ui::SceneControlHost::hasReadySceneControlProgram(sc),
+            CHECK(editor::scene_control::hasReadyProgram(sc),
                   "W5.1 scenes/crystals.hash detected as start:ready Scene Control program");
 
             // Only this in-memory test document contains a DOM inspector. Its export uses ordinary jobs.
@@ -22599,6 +22671,24 @@ static void testU5aMaterialsAndUv() {
     namespace mat = frame::editor::material;
     namespace uve = frame::editor::uv;
 
+    {
+        std::vector<u32> selection{0,3};
+        mat::ShelfPick pick{};
+        pick.count = 8; pick.hidden = 0; pick.clicked = 5; pick.shift = true;
+        auto focus = mat::selectShelf(pick, selection, {3, 3});
+        CHECK((selection == std::vector<u32>{3,4,5}) && focus.active == 5 && focus.anchor == 5,
+              "U5a shelf range excludes generated Default and retains focus");
+        pick.clicked = kInvalidU32; pick.shift = false; pick.ctrl = true;
+        pick.columns = 3; pick.left = 2; pick.top = -80; pick.cardWidth = 63; pick.cardHeight = 82;
+        pick.x = 1; pick.y = 5; pick.px = 160; pick.py = 104; pick.width = 193; pick.height = 166;
+        focus = mat::selectShelf(pick, selection, focus);
+        CHECK((selection == std::vector<u32>{3,4,5,6,7}) && focus.active == 3 && focus.anchor == 5,
+              "U5a scrolled Ctrl marquee adds the clipped final row in display order");
+        pick.hidden = kInvalidU32; pick.clicked = 0; pick.ctrl = false;
+        focus = mat::selectShelf(pick, selection, focus);
+        CHECK((selection == std::vector<u32>{0}) && !focus.active, "U5a imported material slot zero is selectable");
+    }
+
     // 1. SHA-256 hex parity (NIST empty + "abc")
     CHECK(frame::sha256Hex(nullptr, 0u) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "U5a sha256Hex empty string matches FIPS 180-4");
@@ -23218,6 +23308,8 @@ static void testU4oModelingAndAudit() {
         const auto cells = resolveSplineCells(sq);
         const auto built = spline_ops::buildCageTopology(sq, cells);
         const auto topo = built.view();
+        CHECK(topo.segFlags.empty() && topo.vertFreeFlags.empty(),
+              "Spline connectivity omits tangent and border metadata");
 
         // Delete: Morph lock rejection, cell expansion, handle-only zeroing, empty owner handoff
         spline_ops::DeleteOpPlan dplan{};
@@ -23248,9 +23340,26 @@ static void testU4oModelingAndAudit() {
               "U4o planSplineTangents maps mixed vertex + handle targets in order without duplicates");
         CHECK(spline_ops::planSplineTangents(topo, 9u, std::array<u32, 1>{0u}, {}, tplan, &err) == spline_ops::Status::InvalidArgument,
               "U4o planSplineTangents rejects invalid action code");
-        const auto ms0 = spline_ops::classifyTangentMenu(topo, std::array<u32, 1>{0u}, std::array<u32, 1>{0u});
+        const auto tangentTopology = spline_ops::buildCageTopology(sq, {}, spline_ops::CageDetails::Tangents);
+        const auto ms0 = spline_ops::classifyTangentMenu(tangentTopology.view(), std::array<u32, 1>{0u}, std::array<u32, 1>{0u});
         CHECK(ms0.showSoft && !ms0.showHard && ms0.showEqual,
               "U4o classifyTangentMenu detects mixed zero+live star (offers Soft + Equal)");
+        {
+            SplineCageData line;
+            line.vertices.resize(2);
+            auto& span = line.segments.emplace_back();
+            span.b = 1;
+            span.ha = {1, 0, 0};
+            auto& free = line.freeHandles.emplace_back();
+            const auto classify = [&](f64 y) {
+                free.in = {0, y, 0};
+                const auto t = spline_ops::buildCageTopology(line, {}, spline_ops::CageDetails::Tangents);
+                const std::array<u32, 1> verts{0};
+                return spline_ops::classifyTangentMenu(t.view(), verts, verts);
+            };
+            CHECK(classify(1e-12).showSoft && classify(std::nextafter(1e-12, 1.)).showHard,
+                  "Tangent menu considers the unused free end at full Float64 precision");
+        }
 
         // Bevel: reject edges && vertices, SplinePatch defaults to edge bevel, standalone Spline defaults to curve bevel
         spline_ops::BevelOpPlan bplan{};
@@ -23295,7 +23404,8 @@ static void testU4oModelingAndAudit() {
 
         // Border: toggle & explicit
         spline_ops::BorderOpPlan bdplan{};
-        CHECK(spline_ops::planSplineBorder(topo, false, false, false, std::array<u32, 2>{0u, 1u}, bdplan, &err) == spline_ops::Status::Ok &&
+        const auto borderTopology = spline_ops::buildCageTopology(sq, {}, spline_ops::CageDetails::Border);
+        CHECK(spline_ops::planSplineBorder(borderTopology.view(), false, false, false, std::array<u32, 2>{0u, 1u}, bdplan, &err) == spline_ops::Status::Ok &&
               bdplan.enabled && bdplan.clearSourceCells,
               "U4o planSplineBorder enables border when any segment unmarked");
     }
@@ -24432,6 +24542,35 @@ static void testU9aDocPluginControlAndFields() {
     // 3. Scene Control layout, option validation, descriptor and programs.* dispatch
     {
         using namespace editor::scene_control;
+        {
+            SceneStore programs;
+            AuthorEnvelope envelope;
+            auto& record = envelope.records["control"];
+            record.id = "control";
+            record.kind = "opaque";
+            record.format = "frame.scene-control";
+            record.payload = R"({"note":["start","ready"]})";
+            programs.authorData().restoreEnvelope(hash::K::zero, envelope);
+            CHECK(!hasReadyProgram(programs),
+                  "Scene Control text containing startup words cannot activate a program");
+            auto data = hash::FrameValue::makeObject();
+            data.set("start", hash::FrameValue::makeString("ready"));
+            hash::encodeFrameValue(data, record.rawDataValue);
+            programs.authorData().restoreEnvelope(hash::K::zero, envelope);
+            CHECK(!hasReadyProgram(programs),
+                  "An invalid ready descriptor cannot start a WebView2 host");
+            data.set("source", hash::FrameValue::makeInt(0));
+            record.rawDataValue.clear();
+            hash::encodeFrameValue(data, record.rawDataValue);
+            record.payloadVersion = 2;
+            programs.authorData().restoreEnvelope(hash::K::zero, envelope);
+            CHECK(!hasReadyProgram(programs), "Unsupported descriptor versions cannot request automatic startup");
+            record.payloadVersion = 1;
+            programs.authorData().restoreEnvelope(hash::K::zero, std::move(envelope));
+            CHECK(hasReadyProgram(programs),
+                  "A typed ready descriptor can start a WebView2 host");
+        }
+
         SurfaceConfig cfg{};
         cfg.anchor = SurfaceAnchor::Center;
         cfg.flags = kSurfHasX | kSurfHasY;
@@ -24568,6 +24707,34 @@ static void testU8aViewsOriginRenderAndDiagnostics() {
               std::abs(dot(b.right, b.up)) < 1e-12 && std::abs(dot(b.right, b.forward)) < 1e-12 &&
               std::abs(dot(b.up, b.forward)) < 1e-12,
               "U8a computeViewBasis remains orthonormal through poles with roll");
+    }
+    {
+        const OrbitSpace world{{.25, 1234.5, -762.75}, .0125, -.17};
+        std::array<f64, 4 * 12> poses{};
+        for (u8 kind = 0; kind != 4; ++kind) {
+            const auto pose = OrbitSpace::initial(kind);
+            std::copy(pose.begin(), pose.end(), poses.begin() + 12 * kind);
+        }
+        poses[3] = .15;
+        poses[4] = -.17;
+        CameraArray record{};
+        CHECK(world.record(record, {}, false, false, poses.data()) == 12,
+              "A default single view stores only the world perspective");
+        const auto original = world.restore(0, record.data());
+        for (size_t i = 0; i < original.size(); ++i)
+            CHECK(std::abs(original[i] - poses[i]) < 1e-12, "Normalized pose survives a world-space camera record");
+        poses[15] = 12.125;
+        CHECK(world.record(record, {}, false, false, poses.data()) == 23 &&
+              std::abs(world.restore(1, record.data())[3] - poses[15]) < 1e-12,
+              "An edited ortho pane survives even when inactive");
+        const auto eye = record;
+        std::copy_n(eye.begin(), 12, poses.begin());
+        PaneLayout layout{3, false};
+        layout.shading[0] = 1;
+        CHECK(world.record(record,layout,true,true,poses.data()) == 27 &&
+              std::equal(eye.begin(),eye.begin()+12,record.begin()) &&
+              record[21] == 3 && record[22] == 0 && record[23] == 1,
+              "A detached layout preserves the exact supplied camera and current pane");
     }
     const CameraBasis topB = computeViewBasis(1u, 0.0, 1.5707963267948966, 0.0);
     const CameraBasis frontB = computeViewBasis(3u, 1.5707963267948966, 0.0, 0.0);
@@ -26151,6 +26318,24 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   reused.indices == cold.indices &&
                   reused.patchHardEdges == cold.patchHardEdges,
                   "FastPatch reuse matches cold build bit-for-bit");
+            auto globalEnds = cold.edgeEndpoints, globalHard = cold.patchHardEdges;
+            for (auto& v : globalEnds) v += 0xff700000u;
+            for (auto& v : globalHard) v += 0xff700000u;
+            for (auto& v : reuseIn.oldEdgeVertOffset) v += 0xff700000u;
+            reuseIn.oldHardEdges = globalHard;
+            bool unchanged = false;
+            CHECK(computeFastPatchHardEdges(q2, cold.edgeSubdivs.data(), cold.baseEdgeCount, globalEnds.data(),
+                      reuseIn.oldEdgeVertOffset.data(), &reuseIn, standaloneHard, &fpErr, {}, &unchanged) &&
+                  unchanged && standaloneHard.empty(),
+                  "Stable sparse fans borrow high global IDs without materializing an address table");
+            q2.edges[0].hb.x += .2;
+            std::vector<u32> freshHard;
+            CHECK(computeFastPatchHardEdges(q2, cold.edgeSubdivs.data(), cold.baseEdgeCount, globalEnds.data(),
+                      reuseIn.oldEdgeVertOffset.data(), nullptr, freshHard, &fpErr) &&
+                  computeFastPatchHardEdges(q2, cold.edgeSubdivs.data(), cold.baseEdgeCount, globalEnds.data(),
+                      reuseIn.oldEdgeVertOffset.data(), &reuseIn, standaloneHard, &fpErr) &&
+                  freshHard == standaloneHard,
+                  "Sparse and complete high-ID seam updates agree");
         }
     }
     {
@@ -27394,6 +27579,22 @@ static void testSharedPwaCore(JobSystem& jobs) {
             const u32 crossSegs[] = {0,2, 1,3};
             CHECK(!cad::boolean_kernel::triangulatePSLGCore(sqPts, sqOut, crossSegs).ok,
                   "boolean_kernel::triangulatePSLGCore rejects crossing constraints");
+            const u32 edge[] = {4,5};
+            for (int exponent : {-50, -12, 0, 16}) {
+                const f64 d = std::ldexp(1., exponent);
+                const f64 thin[] = {0,0, d,0, d,d, 0,d, d/3,std::ldexp(d,-48), .75*d,.6*d};
+                const auto close = cad::boolean_kernel::triangulatePSLGCore(thin,sqOut,edge);
+                bool oriented = close.ok && close.tris.size() == 6;
+                unsigned hits = 0;
+                for (const auto& t : close.tris) {
+                    const auto point = [&](u32 k) { return Vec2d{thin[k*2],thin[k*2+1]}; };
+                    oriented &= planar::turn(point(t[0]),point(t[1]),point(t[2])) > 0;
+                    hits += std::count(t.begin(),t.end(),4u) && std::count(t.begin(),t.end(),5u);
+                }
+                CHECK(oriented && hits == 2, "A near-boundary point remains interior at every drawing scale");
+            }
+            const f64 partial[] = {0,0, 1,0, 1,1, 0,1, 2};
+            CHECK(!cad::boolean_kernel::triangulatePSLGCore(partial,sqOut,{}).ok, "Reject a truncated coordinate pair");
         }
         // booleanDisplayEdges scale invariance at 1 and 1e-8
         for (const f32 sc : {1.0f, 1e-8f}) {
@@ -27532,15 +27733,24 @@ static void testSharedPwaCore(JobSystem& jobs) {
                 surface_recognition::RecognitionResult res{};
                 surface_recognition::recognizeMesh(
                     nullptr, posMm.data(), static_cast<u32>(m.positions.size()),
-                    m.indices.data(), static_cast<u32>(m.indices.size()), {}, res);
+                    m.indices.data(), static_cast<u32>(m.indices.size()), res);
                 return res;
             };
             const auto recCube = recognizeCanonical(primitives::makeCube(0.1f, 0.1f, 0.1f));
-            CHECK(recCube.hasData && recCube.data.vertices.size() == 8u && recCube.data.segments.size() == 12u,
-                  "surface_recognition recognizes cube into 8 verts / 12 segments");
+            const auto single = [](const surface_recognition::RecognitionResult& r) -> const SplineCageData* {
+                return !r.faceted && r.accepted.empty() && r.batches.size() == 1 && r.batches.front().size() == 1
+                    ? &r.batches.front().front() : nullptr;
+            };
+            const auto* cube = single(recCube);
+            CHECK(cube && cube->vertices.size() == 8u && cube->segments.size() == 12u && cube->sourceCells.size() == 6u,
+                  "Surface recognition validates the complete cube before publication");
             const auto recCyl = recognizeCanonical(primitives::makeCylinder(0.05f, 0.12f, 32u));
-            CHECK(recCyl.hasData && recCyl.report.cylinders >= 1u && recCyl.report.planes >= 2u,
-                  "surface_recognition recognizes cylinder with curved cap arcs");
+            const auto* cylinder = single(recCyl);
+            const auto curved = [](const SplineSegment& edge) { return length(edge.ha) > 0 || length(edge.hb) > 0; };
+            CHECK(cylinder && std::count_if(cylinder->segments.begin(), cylinder->segments.end(), curved) == 8 &&
+                  std::count_if(cylinder->sourceCells.begin(), cylinder->sourceCells.end(),
+                                [](const auto& cell) { return cell.planar; }) == 2,
+                  "Surface recognition validates a cylinder with two planar caps and eight rim arcs");
             // Subdivided octa-sphere (level 2, 128 tris, R = 50 mm): no planar latitude quads,
             // so engineering recognition extracts the exact 6-vertex / 12-arc spherical cage.
             {
@@ -27590,9 +27800,10 @@ static void testSharedPwaCore(JobSystem& jobs) {
                 surface_recognition::RecognitionResult recSph{};
                 surface_recognition::recognizeMesh(
                     nullptr, sphPos.data(), static_cast<u32>(verts.size()),
-                    sphIdx.data(), static_cast<u32>(sphIdx.size()), {}, recSph);
-                CHECK(recSph.hasData && recSph.report.spheres == 1u &&
-                      recSph.data.vertices.size() == 6u && recSph.data.segments.size() == 12u,
+                    sphIdx.data(), static_cast<u32>(sphIdx.size()), recSph);
+                const auto* sphere = single(recSph);
+                CHECK(sphere && sphere->vertices.size() == 6u && sphere->segments.size() == 12u &&
+                      std::all_of(sphere->segments.begin(), sphere->segments.end(), curved),
                       "surface_recognition recognizes icosphere as exact 6v/12s spherical cage");
             }
         }
@@ -29770,6 +29981,18 @@ static void testPortableUngroup(JobSystem& jobs) {
         SelectionRow last[]{{1,0},{1,0}};
         CHECK(orderSelection(last, true).primary == noParent && orderSelection({}).count == 0,
               "Empty selection has no primary");
+        {
+            const auto add = browserClick(9, 7, 3, true, false, false);
+            const auto remove = browserClick(9, 7, 3, true, true, true);
+            CHECK(add.first == 3 && add.after == 8 && add.retain && !add.setAnchor &&
+                  remove.toggle && !remove.setAnchor && remove.after == 0, "Browser Shift range and Ctrl priority");
+            CHECK(browserDropZone(8,34,false) == 0 && browserDropZone(24,34,false) == 1 &&
+                  browserDropZone(24,34,true) == 0, "Browser drop zones include the exact scaled boundaries");
+            const auto rect = BrowserMarquee::clip(133,1,169,16,200,34,true);
+            const auto tags = rect.tagRange(168,34,-17,3);
+            CHECK(rect.tags && rect.hits(0,0,200,17) && !rect.hits(0,17,200,34) && tags.first == 1 && tags.after == 3,
+                  "Boundary contact does not select an entirely clipped Browser tag");
+        }
         SceneStore doc;
         const auto a = doc.createGroup({}, "A"), gap = doc.createGroup({}, "Gap"), b = doc.createGroup({}, "B");
         const auto depth = doc.undoDepth();
@@ -30445,13 +30668,32 @@ static void testPortableUngroup(JobSystem& jobs) {
         std::vector<u8> retained;
         CHECK(hash::exportSceneToHash(doc, {}, retained), "Prepare a previous complete result");
         const auto previous = retained;
-        AuthorRecord overflow{};
-        overflow.id = "sizeTest";
-        overflow.format = "frame.size-test";
-        overflow.payload.assign(4u * 1024u * 1024u, 'X');
-        CHECK(doc.authorData().replace(owner, std::move(overflow)) &&
+        AuthorRecord large{};
+        large.id = "sizeTest";
+        large.format = "frame.size-test";
+        large.payload.assign(4u * 1024u * 1024u + 1u, 'X');
+        std::vector<u8> saved;
+        hash::HashDocument readBack;
+        CHECK(doc.authorData().replace(owner, large) && hash::exportSceneToHash(doc, {}, saved) &&
+              hash::decodeHashBytes(saved, readBack) && readBack.objects.size() == 2 &&
+              readBack.objects[0].parameters &&
+              readBack.objects[0].parameters->findKey("authorData"),
+              "Large valid author data survives HASH export and decoding");
+        if (readBack.objects.size() == 2 && readBack.objects[0].parameters) {
+            const auto* wire = readBack.objects[0].parameters->findKey("authorData");
+            if (wire) {
+                const auto envelope = editor::author::authorEnvelopeFromValue(*wire);
+                const auto it = envelope.records.find(large.id);
+                CHECK(it != envelope.records.end() && it->second.payload == large.payload,
+                      "Large author data retains the complete opaque payload");
+            }
+        }
+        auto invalidRefs = hash::FrameValue::makeArray();
+        invalidRefs.arrayVal.emplace_back(hash::FrameValue::makeString("invalid-reference"));
+        CHECK(hash::encodeFrameValue(invalidRefs, large.rawRefsValue) &&
+              doc.authorData().replace(owner, std::move(large)) &&
               !hash::exportSceneToHash(doc, {}, retained) && retained == previous,
-              "Late authoring validation publishes no partial replacement");
+              "Invalid author reference cannot publish a partial replacement");
         doc.authorData().clear();
         CHECK(hash::exportSceneToHash(doc, {}, retained) && retained == previous,
               "Retry after a late failure produces the original complete document");
@@ -30548,6 +30790,26 @@ static void testPortableUngroup(JobSystem& jobs) {
                   reopened.redo() && savedOwners(reopened, file, compress) == promoted, "K.all follows Undo and Redo");
             const std::vector<f64> views{-0.75, 0.5, 0.4, 0, -34.6, -259.8, 0, 155.8, 441.1, 400.2, -441.2, 987.2,
                                          2.5, 7, 300, 10, -9, 450, -7, 80, 900, 2, 0, 5, 1, 2, 0};
+            {
+                SceneStore live;
+                CHECK(savedOwners(reopened, file, compress) == promoted &&
+                      hash::importHashToScene(file, live, meshes, jobs, result),
+                      "Load witnessed owners before rejecting truncated cameras");
+                ViewportCamera pose;
+                const auto before = pose.toWebHashCameraArray();
+                const auto oldCount = live.count();
+                for (size_t fields : {6u, 8u, 11u, 13u, 22u, 24u, 26u, 28u}) {
+                    file.camera.assign(views.begin(), views.end());
+                    file.camera.resize(fields);
+                    CHECK(!pose.fromHashCameraArray(file.camera) && pose.toWebHashCameraArray() == before &&
+                          !hash::importHashToScene(file, live, meshes, jobs, result) && live.count() == oldCount,
+                          "Unsupported camera layout rejected before applying any pose or scene data");
+                }
+                file.camera.assign(views.begin(), views.end());
+                file.camera[23] = 1.5;
+                CHECK(!hash::importHashToScene(file, live, meshes, jobs, result) && live.count() == oldCount,
+                      "Reject a fractional shading code without rounding");
+            }
             for (size_t size : {12u, 23u, 27u}) {
                 SceneStore cameras;
                 CHECK(savedOwners(reopened, file, compress) == promoted, "Start each camera test with fresh document settings");
@@ -34747,6 +35009,39 @@ static void testHistoryAndModelling(JobSystem& jobs) {
         CHECK(!spline_generators::generateSplineCage(gp, sqSpan, go, &gErr),
               "C-220 generateSplineCage rejects +Inf Extrude offset");
 
+        // Retained and fresh Extrude must agree on cap order, seam IDs, normals,
+        // and the editable controls, including an offset sign change.
+        gp.direct = true;
+        gp.extrude.offset = 5.0;
+        spline_generators::ExtrusionPlan retained;
+        CHECK(spline_generators::generateSplineCage(gp, sqSpan, go, &gErr, {}, &retained) &&
+                  go.hasDirect && retained.knots.size() == 4u && retained.controls.size() == 4u,
+              "Planar square retains authored controls and edge knots");
+        const std::array<const spline_generators::ExtrusionPlan*, 1> plans{&retained};
+        gp.extrude.offset = -8.0;
+        gp.extrude.endCap = false;
+        spline_generators::GeneratorOutput fresh;
+        const bool composed = spline_generators::generateSplineCage(gp, sqSpan, go, &gErr, plans) &&
+                              spline_generators::generateSplineCage(gp, sqSpan, fresh, &gErr);
+        const auto& cachedSurface = go.directSurface;
+        const auto& newSurface = fresh.directSurface;
+        size_t topIndex = retained.controls.size();
+        bool sameControls = true;
+        const bool emitted = retained.emitTopControls(gp.extrude.offset, [&](Vec3d point) {
+            if (topIndex >= fresh.cage.vertices.size()) { sameControls = false; return; }
+            const auto& expected = fresh.cage.vertices[topIndex++].pos;
+            sameControls &= point.x == expected.x && point.y == expected.y && point.z == expected.z;
+        });
+        CHECK(composed && go.hasDirect && fresh.hasDirect && cachedSurface.profileReused &&
+                  !newSurface.profileReused && cachedSurface.vertices == newSurface.vertices &&
+                  cachedSurface.indices == newSurface.indices && cachedSurface.patchHardEdges == newSurface.patchHardEdges &&
+                  cachedSurface.triEdgeFlags == newSurface.triEdgeFlags &&
+                  emitted && sameControls && topIndex == fresh.cage.vertices.size(),
+              "Retained extrusion matches a fresh negative offset with an open end");
+        gp.extrude.offset = 1e39;
+        CHECK(!spline_generators::generateSplineCage(gp, sqSpan, go, &gErr, plans) && !go.hasDirect && !gErr.empty(),
+              "Unrepresentable direct extrusion fails before publishing a partial cage");
+
         // C-221 / C-186: frame_parametric overflow & spline_edit NaN guards + lround clamp
         parametric::ParamSolidDesc huge{}; huge.shape = SplineShapeType::Cube;
         huge.sizeX = 1e306; huge.sizeY = 1.0; huge.sizeZ = 1.0; huge.unitScale = 0.001;
@@ -35333,6 +35628,24 @@ static void testViewAndAnimationInputs() {
         CHECK(started3e && drag3e.update(pc3e) && pm3e.triCurvatureMask == masks3e &&
               pm3e.indices == full3e.indices && drag3e.plan.cellCount == 3u,
               "C-243 incident jobs keep triangle order and curvature masks");
+        {
+            fast_patch::IncidentJobs incident;
+            constexpr u32 touched = 1400;
+            bool ok = true;
+            for (u32 i = touched; i-- > 0;) {
+                ok &= incident.addEdge(i, i, i + 1) &&
+                      incident.addCell(i, i * 140, i * 260, (i + 1) * 140, (i + 1) * 260);
+            }
+            ok &= incident.addCell(1, 140, 260, 280, 520) && incident.partial(touched + 1);
+            CHECK(ok && incident.cells.front().id == 0 && incident.cells.back().id == touched - 1 &&
+                      incident.rangeCount == 3 * touched && incident.aliasCount == 140 * touched &&
+                      incident.vertices.size() == touched + 1 && !incident.partial(touched),
+                  "Incident jobs retain every unique control and cell in a wide sparse selection");
+            std::vector<u32> spans(incident.rangeCount * 4u);
+            incident.writeRanges(spans.data());
+            CHECK(spans.size() == 12 * touched && spans[spans.size()-2] == 260 * touched - 4 && spans.back() == 4,
+                  "Last dirty corners survive multiple groups per cell");
+        }
 
         SceneStore vSc3e{};
         std::vector<CanonicalMesh> vMs3e;

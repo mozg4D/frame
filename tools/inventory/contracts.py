@@ -34,7 +34,7 @@ INPUTS = [
     ('scene.create', 'web/creation palette', WEB, 'function add(type)', 'n = createOwner(type,'),
     ('scene.select', 'web/Browser row', WEB, 'function selectRow(', 'function frameMergeSelection('),
     ('scene.select', 'web/viewport', WEB, 'function applyObjectSelection(', 'function selectObjects('),
-    ('scene.select', 'native/Browser row', 'ui/editor_ui_frame.cpp', 'scene.setSelection(nextSel)'),
+    ('scene.select', 'native/Browser row', 'ui/editor_ui_frame.cpp', 'selectBrowserRow(click.index,', 'scene.selectObjectRows(request)'),
     ('scene.select', 'native/viewport', APP, 'scene.setSelection(ids)'),
     ('scene.group', 'web/Browser menu', WEB, "['Group',groupSelection]", 'function groupSelection('),
     ('scene.group', 'web/Alt+G', WEB, "key==='g'&&selected.size", 'function groupSelection('),
@@ -249,12 +249,13 @@ def public_rows(scan, sources, registry):
             'U5', 'shared')
     for name in ('material.create', 'material.assign', 'material.remove'):
         add(name, 'portable material shelf and inheritance',
-            locate(sources, 'editor/material_edit.cpp', 'void planMaterialAliases(', 'bool shouldAutoSplitMaterial(',
+            locate(sources, 'editor/material_edit.cpp', 'ShelfFocus selectShelf(', 'void planMaterialAliases(', 'bool shouldAutoSplitMaterial(',
                    'void planMaterialCleanup(', 'void resolveEffectiveMaterialChains(') +
             locate(sources, 'scene/scene_store.cpp', 'editor::material::shouldAutoSplitMaterial(') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_shelf_plan_v1(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_shelf_plan_v1(', 'frame_wasm_material_select_v1(') +
             locate(sources, WEB, 'FrameWasmCore.materialAliases(', 'FrameWasmCore.materialShouldAutoSplit(',
-                   'FrameWasmCore.materialCleanupPlan(', 'FrameWasmCore.resolveEffectiveMaterials(', 'ex.frame_wasm_material_shelf_plan_v1('),
+                   'FrameWasmCore.materialCleanupPlan(', 'FrameWasmCore.resolveEffectiveMaterials(', 'ex.frame_wasm_material_shelf_plan_v1(',
+                   'ex.frame_wasm_material_select_v1('),
             'Share material alias deduplication, auto-split policy, unused cleanup and own->replica->inherited precedence with cycle safety.',
             'U5', 'shared')
     for name in ('material.assign', 'material.surfaces', 'diagnostics.materials'):
@@ -355,9 +356,15 @@ def public_rows(scan, sources, registry):
             locate(sources, 'ui/editor_ui_fields.cpp', 'coordDisplayZeroTolerance(Channel::Position,', 'minimumScaleSize(restMaxM * 1000.0,') +
             locate(sources, 'editor/transform_gizmo.cpp', 'editor::transform::minimumScaleSize(restMaxAbs,') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_rigid_frame_v1(', 'frame_wasm_euler_xyz_v1(',
-                   'frame_wasm_apply_stretch_v1(', 'frame_wasm_roundoff_tolerance_v1(', 'frame_wasm_min_scale_size_v1(') +
+                   'frame_wasm_axis_rotation_v1(', 'frame_wasm_matrix_product_v1(',
+                   'frame_wasm_transform_point_v1(', 'frame_wasm_vector_v1(',
+                   'frame_wasm_dot_v1(', 'frame_wasm_determinant_v1(',
+                   'frame_wasm_values_equal_v1(', 'frame_wasm_roundoff_tolerance_v1(', 'frame_wasm_min_scale_size_v1(') +
             locate(sources, WEB, 'ex.frame_wasm_rigid_frame_v1(', 'ex.frame_wasm_euler_xyz_v1(',
-                   'ex.frame_wasm_apply_stretch_v1(', 'ex.frame_wasm_roundoff_tolerance_v1(', 'ex.frame_wasm_min_scale_size_v1(',
+                   'ex.frame_wasm_axis_rotation_v1(', 'ex.frame_wasm_matrix_product_v1(',
+                   'ex.frame_wasm_transform_point_v1(', 'ex.frame_wasm_vector_v1(',
+                   'ex.frame_wasm_dot_v1(', 'ex.frame_wasm_determinant_v1(',
+                   'ex.frame_wasm_values_equal_v1(', 'ex.frame_wasm_roundoff_tolerance_v1(', 'ex.frame_wasm_min_scale_size_v1(',
                    'globalThis.frameWasm.roundoffTolerance(values)', 'FrameWasmCore.minScaleSize(rest, world)'),
             'Share polar decomposition, Euler XYZ, overflow-safe axis/uniform stretch, relative display-zero tolerance and minimum scale floor in canonical Float64 mm.',
             'U3', 'shared')
@@ -826,10 +833,10 @@ def public_rows(scan, sources, registry):
         add(name, 'portable Scene Control commands, surface layout and descriptors',
             locate(sources, 'editor/scene_control_contract.cpp', 'OverlayRect computeOverlayRect(',
                    'ControlStatus validateSurfaceOptions(', 'ControlStatus validateControlCommand(',
-                   'ControlStatus validateSceneControlDescriptor(') +
+                   'ControlStatus validateSceneControlDescriptor(', 'bool hasReadyProgram(', 'FV descriptorPlan(') +
             locate(sources, 'editor/frame_ai_collaboration.cpp', 'scene_control::validateControlCommand(') +
             locate(sources, 'ui/scene_control_host.cpp', 'computeOverlayRect(cfg, vpW, vpH,',
-                   'validateSceneControlDescriptor(data, error)') +
+                   'editor::scene_control::descriptorPlan(*data)') +
             locate(sources, 'native/wasm/wasm_u9_data_api.cpp', 'frame_wasm_scene_control_v1(') +
             locate(sources, WEB, 'globalThis.frameWasm.sceneControl(1,',
                    'globalThis.frameWasm.sceneControl(2,', 'globalThis.frameWasm.sceneControl(3,',
@@ -1221,7 +1228,7 @@ def public_rows(scan, sources, registry):
         locate(sources, ribbon, 'bool RmfRibbonDrag::begin(', 'jobs.addCell(', 'jobs.partial(') +
         locate(sources, wire, 'frame_wasm_fast_patch_jobs_v1(', 'jobs.addCell(', 'jobs.partial(') +
         locate(sources, WEB, 'ex.frame_wasm_fast_patch_jobs_v1(', 'FrameWasmCore.fastPatchJobs(fp,lod,changedSegments)'),
-        'Deduplicate control endpoints and affected cells, tile alias and corner writes and reject complete or excessive work.',
+        'Deduplicate control endpoints, order affected cells, and tile sparse alias and corner writes within device storage.',
         'U3', 'shared')
     add('Spline control drag', 'portable patch edge sampling',
         locate(sources, patch_file, 'cadEdgeKnots(Vec3d', 'EdgeArcSample CadEdgeSampler::sample(', 'void sampleCadKnots(', 'void cadEdgeSamples(Vec3d', 'void organicEdgeSamples(') +
@@ -1256,7 +1263,7 @@ def public_rows(scan, sources, registry):
         'Choose the finest visible tier from projected cell size. Hosts supply visible bounds, edit locks and resources.',
         'U3', 'shared')
     add('view.set', 'host camera installation, scheduling and renderer resource publication',
-        locate(sources, WEB, 'viewStates[0]=normalizedPerspective(v)', 'async function runFastPatchLodQueue(',
+        locate(sources, WEB, 'viewStates[0]=normalizedPerspective(v,0,poses[0])', 'async function runFastPatchLodQueue(',
                'function bindFastPatchLodToMesh(') +
         locate(sources, 'editor/frame_ai_views.cpp', 'CommandResult applyViewCamera(') +
         locate(sources, APP, 'scene.updateSplinePatchAutoLodViews(lodViews, componentEdit)') +
@@ -1276,6 +1283,7 @@ def public_rows(scan, sources, registry):
         add(op, 'portable view shading, camera basis, framing, Floating Origin and view.set planner',
             locate(sources, 'editor/view_state.cpp', 'bool parseShadingMode(', 'CameraBasis computeViewBasis(',
                    'FramingPlan planCameraFraming(', 'bool FloatingOriginState::evaluateViewportRebase(',
+                   'size_t PaneLayout::write(', 'OrbitPose OrbitSpace::restore(', 'size_t OrbitSpace::record(',
                    'ViewStatus planViewSet(', 'ViewStatus ViewWindowRegistry::open(') +
             locate(sources, 'editor/frame_ai_views.cpp', 'view::planViewSet(', 'host->readViewState(', 'hv->openWindow(') +
             locate(sources, APP, 'viewWindows.open(pIdx, dw.viewIds)', 'viewWindows.close(dw.viewIds.root)') +
@@ -1396,12 +1404,14 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'FrameWasmCore.inspectGroups(', web),
             'Project group and Target branches in the owning command. Share ordered sources and bounds with inspection.',
             'U2.2', 'shared')
-    add('scene.select', 'portable object selection and focus', locate(sources, 'editor/ungroup.cpp', 'SelectionPlan orderSelection(') +
+    add('scene.select', 'portable object selection and focus', locate(sources, 'editor/ungroup.cpp', 'SelectionPlan orderSelection(',
+               'BrowserClick browserClick(', 'BrowserNavigation navigateBrowser(', 'BrowserMarquee::clip(', 'i32 browserDropZone(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::orderSelection(rows, toggle)') +
         locate(sources, 'editor/frame_ai_tools.cpp', 'scene.selectObjectRows(', 'objectSelectionValue(', 'primaryHash(scene)') +
         locate(sources, 'ui/editor_ui_frame.cpp', 'scene.selectObjectRows(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_order_selection_v1(', 'frame_wasm_toggle_selection_v1(') +
-        locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.orderSelection(', 'function selectionInfo()'),
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_order_selection_v1(', 'frame_wasm_browser_click_v1(',
+               'frame_wasm_browser_navigation_v1(', 'frame_wasm_browser_drop_zone_v1(', 'frame_wasm_browser_marquee_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.browserClick(', 'frameWasm.browserMarquee(', 'function selectionInfo()'),
         'Order requested objects by authored row. Keep primary focus independent of that order through API and Browser clicks.',
         'U2.2', 'shared')
     add('scene.select', 'portable component selection and mode switching',

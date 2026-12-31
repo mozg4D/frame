@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -130,41 +131,155 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_view_camera_math_v1(uint32_t op,
                                                           double* buf,
                                                           uint32_t count) {
     setLastError({});
-    if (!buf || count == 0u || !readableRange(buf, count, sizeof(double), alignof(double))) {
-        setLastError("Invalid view_camera_math buffer");
+    // In-place Float64 records. The first field in every operation is the
+    // canonical view kind. The ABI never accepts a partially written record.
+    static constexpr uint32_t sizes[]{12, 15, 19, 7, 7, 13, 16, 17, 12, 48, 61, 17, 13};
+    if (op >= std::size(sizes) || count != sizes[op] ||
+        !buf || !readableRange(buf, count, sizeof(double), alignof(double))) {
+        setLastError("Invalid view_camera_math record");
         return 0u;
     }
     using namespace editor::view;
-    if (op == 0u) {
-        // In: [webKind, yaw, pitch, roll, fovDeg]
-        // Out: [right(3), up(3), forward(3), parity, focal, tanHalfFov]
-        if (count < 12u) { setLastError("Buffer too small for ComputeBasis"); return 0u; }
-        const f64 kRaw = buf[0];
-        if (!std::isfinite(kRaw) || kRaw < 0.0 || kRaw > 3.0) { setLastError("Invalid view kind"); return 0u; }
-        const u8 k = static_cast<u8>(kRaw);
-        const f64 yaw = buf[1], pitch = buf[2], roll = buf[3], fovDeg = buf[4];
-        if (!std::isfinite(yaw) || !std::isfinite(pitch) || !std::isfinite(roll) || !std::isfinite(fovDeg)) {
-            setLastError("Non-finite camera basis inputs");
+    if (!(buf[0] >= 0 && buf[0] <= 3) || buf[0] != std::trunc(buf[0])) {
+        setLastError("Invalid view kind");
+        return 0u;
+    }
+    const auto k = static_cast<u8>(buf[0]);
+    if (op == 8u) {
+        const auto pose = OrbitSpace::initial(k);
+        std::copy(pose.begin(), pose.end(), buf);
+        return 1u;
+    }
+    if (op == 9u || op == 10u) {
+        // Common header [active, roll, scale, centerMm(3)]. Decode all four
+        // panes in one call, including the sparse 12-value file representation.
+        const OrbitSpace space{{buf[3], buf[4], buf[5]}, buf[2], buf[1]};
+        if (!std::isfinite(space.scale) || !(space.scale > 0.0) || !std::isfinite(space.roll)) {
+            setLastError("Invalid camera normalization");
             return 0u;
         }
-        const CameraBasis b = computeViewBasis(k, yaw, pitch, roll);
-        const f64 tanHalf = std::tan(std::clamp(fovDeg, 1.0, 175.0) * (3.14159265358979323846 / 360.0));
-        buf[0] = b.right.x;   buf[1] = b.right.y;   buf[2] = b.right.z;
-        buf[3] = b.up.x;      buf[4] = b.up.y;      buf[5] = b.up.z;
-        buf[6] = b.forward.x; buf[7] = b.forward.y; buf[8] = b.forward.z;
-        buf[9] = static_cast<f64>(b.parity);
-        buf[10] = tanHalf > 1e-12 ? (1.0 / tanHalf) : 1.0;
-        buf[11] = tanHalf;
+        if (op == 9u) {
+            if (buf[6] != 12 && buf[6] != 23 && buf[6] != 27) {
+                setLastError("Invalid camera layout");
+                return 0u;
+            }
+            const auto n = static_cast<u32>(buf[6]);
+            CameraArray input{};
+            std::copy_n(buf + 7, n, input.begin());
+            if (!validCameraRecord({input.data(), n})) {
+                setLastError("Invalid camera values");
+                return 0u;
+            }
+            const u32 panes = n == 12 ? 1u : 4u;
+            for (u8 i = 0; i < panes; ++i) {
+                const auto pose = space.restore(i, input.data());
+                std::copy(pose.begin(), pose.end(), buf + 12 * i);
+            }
+            return panes;
+        }
+        PaneLayout layout{k, buf[6] != 0};
+        for (u8 i = 0; i < 4; ++i) {
+            const auto v = buf[9+i];
+            if (!(v >= 0 && v < kShadingCount) || v != std::trunc(v)) {
+                setLastError("Invalid shading ordinal");
+                return 0u;
+            }
+            layout.shading[i] = static_cast<u8>(v);
+        }
+        CameraArray result{};
+        const auto n = space.record(result, layout, buf[7] != 0, buf[8] != 0, buf + 13);
+        if (!validCameraRecord({result.data(), n})) {
+            setLastError("Invalid camera pose");
+            return 0u;
+        }
+        std::copy_n(result.begin(), n, buf);
+        return static_cast<u32>(n);
+    }
+    if (op == 0u || op >= 3u) {
+        const f64 yaw = buf[1], pitch = buf[2], roll = k ? 0.0 : buf[3];
+        // A WASM instance processes each record synchronously. Split views
+        // reuse their own basis when drawing handles and successive overlays.
+        struct Axes {
+            f64 yaw = std::numeric_limits<f64>::quiet_NaN(), pitch{}, roll{};
+            CameraBasis basis;
+        };
+        static Axes cache[4];
+        auto& axes = cache[k];
+        if (yaw != axes.yaw || pitch != axes.pitch || roll != axes.roll) {
+            if (!std::isfinite(yaw) || !std::isfinite(pitch) || !std::isfinite(roll)) {
+                setLastError("Non-finite camera angles");
+                return 0u;
+            }
+            axes = {yaw, pitch, roll, computeViewBasis(k, yaw, pitch, roll)};
+        }
+        const auto& b = axes.basis;
+        const auto vec = [&](int i) { return Vec3d{buf[i], buf[i+1], buf[i+2]}; };
+        const auto store = [&](int i, Vec3d p) { buf[i]=p.x; buf[i+1]=p.y; buf[i+2]=p.z; };
+        if (op == 11u) {
+            auto pivot = vec(11), orbit = vec(14);
+            b.rebase(vec(4), vec(7), buf[10], pivot, orbit);
+            store(0, pivot);
+            store(3, orbit);
+            return 1u;
+        }
+        if (op == 3u || op == 4u) {
+            store(0, op == 3u ? b.toView(vec(4)) : b.fromView(vec(4)));
+            return 1u;
+        }
+        if (op == 0u) {
+            if (!(buf[4] > 0 && buf[4] < 180)) {
+                setLastError("Invalid camera field of view");
+                return 0u;
+            }
+            const f64 tanHalf = std::tan(buf[4] * std::numbers::pi / 360.0);
+            store(0, b.right);
+            store(3, b.up);
+            store(6, b.forward);
+            buf[9] = b.parity;
+            buf[10] = 1.0 / tanHalf;
+            buf[11] = tanHalf;
+            return 1u;
+        }
+        const f64 panX = buf[4], panY = buf[5];
+        const auto orbit = vec(6);
+        if (op == 12u) {
+            store(0, k ? b.focusMm(panX, panY, orbit, vec(9), buf[12])
+                       : b.positionMm(panX, panY, orbit, vec(9), buf[12]));
+            return 1u;
+        }
+        if (op == 5u) {
+            store(0, b.positionMm(panX, panY, orbit, vec(9), buf[12]));
+            store(3, b.right);
+            store(6, b.up);
+            store(9, b.forward);
+            buf[12] = b.parity;
+            return 1u;
+        }
+        const f64 halfHeight = 1.0 / buf[9];
+        if (op == 6u) {
+            const f64 nearPlane = buf[14], farPlane = buf[15];
+            const auto ray = screenRay({buf[10], buf[11]}, {buf[12], buf[13]}, k != 0u, halfHeight,
+                b.eye(panX, panY, orbit, k ? nearPlane : 0.0), b.right, b.up, b.forward);
+            store(0, ray.origin);
+            store(3, ray.direction);
+            buf[6] = k ? 0.0 : nearPlane;
+            buf[7] = k ? farPlane - nearPlane : farPlane;
+            return 1u;
+        }
+        const auto p = b.toView(vec(10));
+        const f64 depth = 3.2 - p.z - orbit.z;
+        const auto point = viewPixel(p.x + orbit.x + panX, p.y + orbit.y + panY,
+            k ? halfHeight : depth * halfHeight, buf[15], buf[16]);
+        buf[0] = buf[13] + point.x;
+        buf[1] = buf[14] + point.y;
+        buf[2] = k || depth > 0 ? 1.0 : 0.0;
         return 1u;
     }
     if (op == 1u) {
         // In: [webKind, minMm(3), maxMm(3), yaw, pitch, roll, fovDeg, sceneScale, centerMm(3)] (15)
         // Out: [targetMm(3), orbitPivotNorm(3), orbitOffsetNorm(3), radiusMm, distMm, orthoHalfHMm, depthNorm, zoomNorm] (14)
-        if (count < 15u) { setLastError("Buffer too small for FrameBounds"); return 0u; }
-        const f64 kRaw = buf[0];
-        if (!std::isfinite(kRaw) || kRaw < 0.0 || kRaw > 3.0) { setLastError("Invalid view kind"); return 0u; }
         const FramingPlan p = planCameraFraming(
-            static_cast<u8>(kRaw),
+            k,
             {buf[1], buf[2], buf[3]},
             {buf[4], buf[5], buf[6]},
             buf[7], buf[8], buf[9], buf[10], buf[11],
@@ -180,15 +295,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_view_camera_math_v1(uint32_t op,
         buf[13] = p.zoomNorm;
         return 1u;
     }
-    if (op == 2u) {
-        // In: [webKind, yaw, pitch, roll, orbitOffset(3), centerMm(3), scale, hasScene, sMin(3), sMax(3), orthoPow2] (19)
-        // Out: [nearNorm, farNorm]
-        if (count < 19u) { setLastError("Buffer too small for ClipPlanes"); return 0u; }
-        const f64 kRaw = buf[0];
-        if (!std::isfinite(kRaw) || kRaw < 0.0 || kRaw > 3.0) { setLastError("Invalid view kind"); return 0u; }
+    {
         f64 nearN = 0.0, farN = 0.0;
         const bool ok = computeClipPlanes(
-            static_cast<u8>(kRaw), buf[1], buf[2], buf[3],
+            k, buf[1], buf[2], buf[3],
             {buf[4], buf[5], buf[6]},
             {buf[7], buf[8], buf[9]},
             buf[10],
@@ -202,8 +312,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_view_camera_math_v1(uint32_t op,
         buf[1] = farN;
         return 1u;
     }
-    setLastError("Unsupported view_camera_math op");
-    return 0u;
 }
 
 // =============================================================================

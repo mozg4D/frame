@@ -589,7 +589,7 @@ function affineChecks() {
     const scale = FM.I();
     for (let i = 0; i < 3; i++) scale[i * 5] = .25 + 4 * random();
     if (reflect) scale[0] *= -1;
-    const skew = FM.shear([1, 0, 0], [0, 1, 0], random() * 2 - 1);
+    const skew = FM.I(); skew[4] = random() * 2 - 1;
     return FM.mul(FM.translation([random() * 200 - 100, random() * 20, -random() * 50]),
       FM.mul(FM.rotation([.3, .7, .2], random() * Math.PI * 2), FM.mul(skew, scale)));
   };
@@ -2018,12 +2018,14 @@ function gestureRenderChecks() {
       replicaDraws: new Map(), vertexDisplay: new Map()};
     const c = load(take('    function dropView(', '    async function releaseView(') + nativeFunction('retireViewSurface', 'layoutChanged') +
       line('    function clearWirePixels(') + line('    function clearMaterialTransparency(') + line('    function clearVertexRaster('), {
+      authoredPerspectives: new Map([[4, {}], [5, {}]]),
       renderer: r, releaseGPU, passiveViews: views, detachedRenderViews: new Set([4, 5]), pathTracer: {releaseView() {}},
       gizmoViews: new Map(), motionViews: new Map(), lightHelperViews: new Map(), gizmoViewStates: new Map(), navigationSurfaces: new Map(),
       scene: {meshes: []}, viewStates: Array.from({length: 6}, () => []), viewShadings: Array(6).fill('solid'),
       updateRenderProgressUI() {},
     });
     run(c, 'dropView(4);dropView(4)');
+    assert.deepEqual([...c.authoredPerspectives.keys()], [5]);
     assert.equal(released.length, 14); assert.equal(new Set(released).size, 14);
     assert.ok(released.every(name => name.startsWith('4:')));
     assert.ok(views.has(5)); assert.ok(r.transformBackgrounds.has(5)); assert.ok(r.wireRaster.targets.has(5));

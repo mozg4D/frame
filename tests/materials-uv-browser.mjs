@@ -474,6 +474,56 @@ export async function materialSharingChecks(page){
 }
 
 // Materials selection feedback
+export async function materialShelfSelectionChecks(page){
+ const checks=[],check=(name,pass,detail)=>{assert.ok(pass,name+' '+JSON.stringify(detail));checks.push({name,pass:true});};
+ const call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
+ const read=()=>page.evaluate(()=>({members:[...selectedMaterials],active:activeMaterial,anchor:materialAnchor,
+   pressed:[...document.querySelectorAll('#matList .mat-card[aria-pressed=true]')].map(b=>+b.dataset.material)}));
+ const expect=async(name,list,active,anchor)=>{
+   const s=await read();
+   check(name,s.members.join()===list.join()&&s.active===active&&s.anchor===anchor&&
+     s.pressed.length===list.length&&s.pressed.every(i=>list.includes(i)),s);
+ };
+ await call('scene.new');
+ for(let i=0;i<6;i++)await call('material.create',{name:'Shelf '+i,params:{h:29+i*38,s:70,l:42,rough:20+i}});
+ await page.locator('#tabMaterials').click();
+ const cards=page.locator('#matList > .mat-card');
+ await cards.nth(2).waitFor({state:'visible'});
+ const [a,b,c]=await cards.evaluateAll(items=>items.slice(0,3).map(card=>+card.dataset.material));
+ const r=await cards.first().boundingBox(),next=await cards.nth(1).boundingBox();
+ check('Two material cards share a row',r.y===next.y,{r,next});
+ const mx=r.x+22,my=r.y+24;
+ await cards.nth(2).click({position:{x:18,y:18}});
+ await page.mouse.move(mx,my);await page.mouse.down();
+ await expect('Material selection stays unchanged on press',[c],c,c);
+ await page.mouse.up();
+ await expect('A matching material release activates the card',[a],a,a);
+ await cards.nth(2).click({position:{x:18,y:18}});
+ await page.mouse.move(next.x-1,my);await page.mouse.down();await page.mouse.move(next.x+1,my);await page.mouse.up();
+ await expect('A captured release on an adjacent material does not activate either card',[c],c,c);
+ await cards.first().click({position:{x:18,y:18}});
+ await cards.nth(2).click({position:{x:18,y:18},modifiers:['Control']});
+ await cards.nth(1).click({position:{x:18,y:18},modifiers:['Shift']});
+ await expect('Shift adds its range to the ordered Ctrl selection',[a,c,b],b,b);
+ const start=async()=>{await page.mouse.move(r.x-1,my-12);await page.mouse.down();await page.mouse.move(mx,my,{steps:3});};
+ await start();
+ await expect('Shelf marquee previews without changing the active material',[a],b,b);
+ await page.keyboard.press('Escape');await page.mouse.up();
+ await expect('Escape restores shelf order and anchor',[a,c,b],b,b);
+ await start();
+ try{
+   await page.evaluate(([x,y])=>{
+     document.dispatchEvent(new PointerEvent('pointerup',{pointerId:materialGesture.pointerId,button:0,clientX:x,clientY:y,bubbles:true}));
+   },[next.x+12,my]);
+ }finally{await page.mouse.up();}
+ await expect('Release recomputes the final material rectangle',[a,b],a,b);
+ await cards.nth(2).click({position:{x:18,y:18}});
+ await page.keyboard.down('Control');
+ try{await start();await page.mouse.move(next.x+12,my);await page.mouse.up();}finally{await page.keyboard.up('Control');}
+ await expect('Ctrl marquee adds cards and keeps the original primary',[c,a,b],c,c);
+ return {pass:true,checks};
+}
+
 export async function materialsSelectionChecks(page){
  const checks=[],timings=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));},measure=async(name,limit,fn)=>{const start=performance.now(),v=await fn(),ms=performance.now()-start;timings.push({name,ms,limit});check(name+' latency',ms<limit,{ms,limit});return v;};
  const clear=async()=>{const s=await call('scene.inspect');if(s.objects.length)await call('scene.delete',{ids:s.objects.filter(o=>!o.parent).map(o=>o.hash)});};
@@ -1031,6 +1081,7 @@ export const materialsUvBrowserStages = [
   {id: "materialEditor", run: materialEditorChecks},
   {id: "materialInteraction", run: materialInteractionChecks, isolated: true},
   {id: "materialSharing", run: materialSharingChecks, isolated: true},
+  {id: "materialShelfSelection", run: materialShelfSelectionChecks, isolated: true},
   {id: "materialsSelection", run: materialsSelectionChecks},
   {id: "materialGallery", run: materialGalleryChecks, script: true},
   {id: "automaticNormal", run: automaticNormalBrowserChecks},

@@ -1,6 +1,9 @@
 #include "geometry/ui_tooltip.hpp"
 #include "geometry/ui_menu.hpp"
 #include "editor/animation_edit.hpp"
+#include "editor/component_selection.hpp"
+#include "editor/material_edit.hpp"
+#include "editor/ungroup.hpp"
 #include "editor_ui_internal.hpp"
 #include "render/sample_count.hpp"
 
@@ -888,7 +891,47 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
     }
 
-    // Curves & Objects Browser keyboard navigation when hovered and not editing text (HTML index.html:15961, 20856)
+    const auto browserRowCount = [&] { return flatFastPath_ ? scene.count() : u32(treeRows_.size()); };
+    const auto slotForRow = [&](u32 index) {
+        return flatFastPath_ ? index : index < treeRows_.size() ? treeRows_[index].denseSlot : kInvalidU32;
+    };
+    const auto rowOf = [&](EntityId id) -> u32 {
+        if (!scene.isAlive(id)) return kInvalidU32;
+        const u32 slot = scene.toDense(id);
+        if (flatFastPath_) return slot;
+        const auto found = std::ranges::find(treeRows_, slot, &editor::BrowserRow::denseSlot);
+        return found == treeRows_.end() ? kInvalidU32 : u32(found - treeRows_.begin());
+    };
+    const auto selectBrowserRow = [&](u32 row, bool shift, bool ctrl) {
+        const u32 slot = slotForRow(row);
+        if (slot >= scene.count()) return false;
+        const auto id = scene.entityIds()[slot];
+        const auto plan = editor::browserClick(browserRowCount(), row, shift && !ctrl ? rowOf(browserAnchor_) : kInvalidU32,
+                                               shift, ctrl, (scene.flags()[slot] & kEntitySelected) != 0u);
+        if (!bus.finishGesture(editor::Operation::Select, [&] {
+            if (!plan.retain || plan.toggle) return scene.selectObjectRows({&id, 1}, plan.toggle != 0);
+            const auto previous = scene.selectionOrder();
+            std::vector<EntityId> request;
+            request.reserve(previous.size() + (plan.after - plan.first) + 1);
+            request.push_back(id);
+            request.insert(request.end(), previous.begin(), previous.end());
+            for (u32 i = plan.first; i < plan.after; ++i)
+                request.push_back(scene.entityIds()[slotForRow(i)]);
+            return scene.selectObjectRows(request);
+        })) return false;
+        if (plan.setAnchor) browserAnchor_ = id;
+        selectedTagKind_ = SelectedTagKind::None;
+        selectedTagOwner_ = EntityId::invalid();
+        browserClearedComponents_ = true;
+        const u32 mid = scene.effectiveMaterialId(id);
+        selectionArea_ = SelectionArea::Objects;
+        activeMaterial_ = mid < scene.materials().size() ? mid : 0u;
+        selectedMaterials_ = {activeMaterial_};
+        activeTab_ = PanelTab::Attributes;
+        return true;
+    };
+
+    // Curves and Objects keyboard navigation
     if (!isEditingText() && !menuOpen_ && input.keyPressed != 0) {
         const bool kCtrl = input.keyPressedCtrl || input.ctrlDown;
         if (showCurves_ && insideRect(input.mouseX, input.mouseY, lastCurvesCanvasRect_)) {
@@ -970,51 +1013,24 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 curvesSelKey_   = -1;
             }
         } else if (insideRect(input.mouseX, input.mouseY, lastBrowserRect_)) {
-            ensureTreeCache(scene);
-            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-            if (totalRows > 0u) {
-                const EntityId curSel = scene.selectedEntity();
-                i32 curRow = -1;
-                for (u32 ri = 0; ri < totalRows; ++ri) {
-                    const u32 sl = flatFastPath_ ? ri : treeRows_[ri].denseSlot;
-                    if (scene.entityIds()[sl] == curSel) { curRow = static_cast<i32>(ri); break; }
-                }
-                auto selectRowAt = [&](u32 ri) {
-                    const u32 sl = flatFastPath_ ? ri : treeRows_[ri].denseSlot;
-                    scene.selectSingle(scene.entityIds()[sl]);
-                    browserAnchorRow_ = ri;
-                    scrollToSelected(scene);
-                };
-                if (input.keyPressed == VK_UP) {
-                    selectRowAt(curRow > 0 ? static_cast<u32>(curRow - 1) : 0u);
-                } else if (input.keyPressed == VK_DOWN) {
-                    const u32 nxt = (curRow >= 0 && static_cast<u32>(curRow + 1) < totalRows) ? static_cast<u32>(curRow + 1) : (totalRows - 1u);
-                    selectRowAt(nxt);
-                } else if (input.keyPressed == VK_HOME) {
-                    selectRowAt(0u);
-                } else if (input.keyPressed == VK_END) {
-                    selectRowAt(totalRows - 1u);
-                } else if (input.keyPressed == VK_LEFT && curRow >= 0 && !flatFastPath_) {
-                    const auto& row = treeRows_[static_cast<u32>(curRow)];
-                    const EntityId eid = scene.entityIds()[row.denseSlot];
-                    if (row.hasChildren && row.expanded) {
-                        scene.setFolded(eid, true);
-                        treeDirty_ = true;
-                    } else if (const EntityId p = scene.parentOf(eid); p.isValid() && scene.isAlive(p)) {
-                        scene.selectSingle(p);
-                        scrollToSelected(scene);
-                    }
-                } else if (input.keyPressed == VK_RIGHT && curRow >= 0 && !flatFastPath_) {
-                    const auto& row = treeRows_[static_cast<u32>(curRow)];
-                    const EntityId eid = scene.entityIds()[row.denseSlot];
-                    if (row.hasChildren && !row.expanded) {
-                        scene.setFolded(eid, false);
-                        treeAllFolded_ = false;
-                        treeDirty_ = true;
-                    } else if (const auto kids = scene.childrenOf(eid); !kids.empty()) {
-                        scene.selectSingle(kids[0]);
-                        scrollToSelected(scene);
-                    }
+            constexpr u32 keys[]{VK_UP, VK_DOWN, VK_HOME, VK_END, VK_LEFT, VK_RIGHT};
+            const auto key = std::ranges::find(keys, input.keyPressed);
+            if (key != std::end(keys)) {
+                ensureTreeCache(scene);
+                const auto owner = scene.selectedEntity();
+                const u32 current = rowOf(owner);
+                const auto* item = !flatFastPath_ && current < treeRows_.size() ? &treeRows_[current] : nullptr;
+                const auto move = editor::navigateBrowser(editor::BrowserKey(key - keys), current, browserRowCount(),
+                                                          item && item->hasChildren, item && !item->expanded);
+                using Move = editor::BrowserNavigation;
+                if (move.action == Move::Fold && item) {
+                    scene.setFolded(owner, item->expanded);
+                    if (!item->expanded) treeAllFolded_ = false;
+                    treeDirty_ = true;
+                } else if (move.action != Move::None) {
+                    const u32 row = move.action == Move::Parent ? rowOf(scene.parentOf(owner)) : move.row;
+                    if (selectBrowserRow(row, move.action == Move::Select && (input.keyPressedShift || input.shiftDown),
+                                         move.action == Move::Select && kCtrl)) scrollToSelected(scene);
                 }
             }
         }
@@ -1565,7 +1581,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     struct TagStrip { EntityId owner; u32 node; f32 pan; };
     std::vector<TagStrip> scrollableTags;
     std::vector<std::pair<u32, u32>> matCardSphereNodes; // (matIdx, layoutNodeIdx)
-    std::vector<std::pair<u32, u32>> matCardBoxNodes;    // (matIdx, cardNodeIdx)
+    std::vector<u32> matCardBoxNodes;
     std::vector<std::pair<u32, u32>> matCardNameNodes;   // (matIdx, nameNodeIdx)
     std::vector<std::pair<std::filesystem::path, u32>> texLibNodes; // (path, layoutNodeIdx)
     std::vector<u32> sceneTexAssetIndices;
@@ -3303,10 +3319,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 panelContentNode = uiTree.beginBox(ml);
 
                 const auto& mats = scene.materials();
+                std::vector<u8> selected(mats.size());
+                for (const auto mi : selectedMaterials_) if (mi < selected.size()) selected[mi] = 1;
                 for (u32 mi = 0; mi < static_cast<u32>(mats.size()); ++mi) {
                     if (scene.isDefaultMaterial(mi)) continue;
-                    const bool selM = selectedMaterials_.contains(mi) ||
-                                      (selectedMaterials_.empty() && mi == activeMaterial_);
+                    const bool selM = selected[mi] != 0;
                     const bool renM = (textEditMode_ == TextEditMode::RenameMaterial &&
                                        ((renameMatIdx_ < mats.size()) ? (renameMatIdx_ == mi) : (activeMaterial_ == mi)));
                     BoxStyle card{};
@@ -3325,7 +3342,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     card.interactive         = true;
                     card.blocksViewportInput = true;
                     const u32 cNode = uiTree.beginBox(card, UiAction{kActMatCard, mi});
-                    matCardBoxNodes.emplace_back(mi, cNode);
+                    if (matMarqueeActive_ || input.leftJustPressed) matCardBoxNodes.push_back(cNode);
 
                     BoxStyle sph{};
                     sph.widthDip   = 53.0f;
@@ -4302,10 +4319,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     }
 
     // 8.3 Materials Shelf 53x53 PBR spheres, card hit rects, clipped-name hover tooltip & marquee box!
-    lastMatCardRects_.clear();
     lastMatCardNameRects_.clear();
     if (activeTab_ == PanelTab::Materials) {
-        for (const auto& [mi, nid] : matCardBoxNodes)  lastMatCardRects_.emplace_back(mi, uiTree.nodeRectPx(nid));
         for (const auto& [mi, nid] : matCardNameNodes) lastMatCardNameRects_.emplace_back(mi, uiTree.nodeRectPx(nid));
         for (const auto& [mi, nid] : matCardSphereNodes) {
             if (mi < scene.materials().size()) {
@@ -5450,14 +5465,26 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     auto click = uiTree.clickedAction();
     const u32 actPressed = press.id, actDbl = dbl.id, actRight = right.id;
 
+    const auto startBrowserMarquee = [&] {
+        browserMarqueeActive_ = true;
+        browserMarqueeMoved_ = false;
+        browserMarqueeStartX_ = input.pressStartX;
+        browserMarqueeStartY_ = input.pressStartY;
+        browserMarqueeAdd_ = input.shiftDown;
+        browserMarqueeToggle_ = input.ctrlDown;
+        browserMarqueeAutoScrollSuppressed_ = false;
+        const auto previous = scene.selectionOrder();
+        browserMarqueePrevSel_.assign(previous.begin(), previous.end());
+        browserMarqueePrevPrimary_ = scene.selectedEntity();
+        browserMarqueePrevTagKind_ = selectedTagKind_;
+        browserMarqueePrevTagOwner_ = selectedTagOwner_;
+        browserMarqueePrevTagChip_ = selectedTagChipIdx_;
+    };
     const auto rowNameHit = [&](u32 index, f32 x, f32 y) {
         const auto first = static_cast<u32>(browserScrollRows_);
         return std::ranges::any_of(lastVisibleRowNameRects_, [&](const auto& entry) {
             return first + entry.first == index && insideRect(x, y, entry.second);
         });
-    };
-    const auto slotForRow = [&](u32 index) {
-        return flatFastPath_ ? index : index < treeRows_.size() ? treeRows_[index].denseSlot : kInvalidU32;
     };
     const auto materialTag = [&, owner=browserMatTagDragSrc_, chip=browserMatTagDragChipIdx_](UiAction action) -> const VisibleMatTag* {
         if (action.id != kActRowTagMat || action.index >= rowMatTagNodes.size()) return nullptr;
@@ -5674,32 +5701,22 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             browserMatTagDragStartY_  = input.pressStartY;
             browserMatTagDragging_    = false;
         } else if (actPressed == kActRowSelect) {
-            const bool onNameBox = rowNameHit(press.index, input.mouseX, input.mouseY);
+            const bool onNameBox = rowNameHit(press.index, input.pressStartX, input.pressStartY);
             if (input.altDown || !onNameBox) {
-                browserMarqueeActive_              = true;
-                browserMarqueeStartX_              = input.mouseX;
-                browserMarqueeStartY_              = input.mouseY;
-                browserMarqueeAdd_                 = input.shiftDown;
-                browserMarqueeToggle_              = input.ctrlDown;
-                browserMarqueeAutoScrollSuppressed_ = false;
-                browserMarqueePrevSel_             = scene.selectedEntities();
-                browserMarqueePrevPrimary_         = scene.selectedEntity();
-                browserMarqueePrevTagKind_         = selectedTagKind_;
-                browserMarqueePrevTagOwner_        = selectedTagOwner_;
-                browserMarqueePrevTagChip_         = selectedTagChipIdx_;
+                startBrowserMarquee();
             } else {
                 if (const u32 sl = slotForRow(press.index); sl < scene.count()) {
                     const EntityId dragE = scene.entityIds()[sl];
                     browserDragEntity_ = dragE;
                     browserCopyAtPress_ = input.ctrlDown;
-                    browserDragRoots_.clear();
+                    browserDragRoots_.clear(); browserRootHandles_.clear();
                     if ((scene.flags()[sl] & kEntitySelected) != 0u) {
                         const auto selRoots = scene.selectedRootsCached();
                         browserDragRoots_.assign(selRoots.begin(), selRoots.end());
                     }
                     if (browserDragRoots_.empty()) browserDragRoots_.push_back(dragE);
-                    browserDragStartX_ = input.mouseX;
-                    browserDragStartY_ = input.mouseY;
+                    browserDragStartX_ = input.pressStartX;
+                    browserDragStartY_ = input.pressStartY;
                     browserDragging_   = false;
                     browserDropRowOff_ = kInvalidU32;
                     browserDropToRoot_ = false;
@@ -5748,53 +5765,61 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         openCameraTargetMenu(lastCamBtnRect_.x, lastCamBtnRect_.w, false);
     }
 
-    // Start Materials Shelf empty-space marquee selection (OP-13.03)
+    const auto pickMaterial = [&](editor::material::ShelfPick pick, bool commit) {
+        pick.count = static_cast<u32>(scene.materials().size());
+        if (scene.isDefaultMaterial(0)) pick.hidden = 0;
+        const auto next = editor::material::selectShelf(pick, selectedMaterials_, {activeMaterial_, materialAnchor_});
+        if (commit) {
+            activeMaterial_ = next.active;
+            materialAnchor_ = next.anchor;
+            selectionArea_ = SelectionArea::Materials;
+        }
+    };
     if (input.leftJustPressed && !menuWasOpen && !menuOpen_ && !treeResizing_ && !matMarqueeActive_ &&
         activeTab_ == PanelTab::Materials && actPressed == 0 &&
-        insideRect(input.mouseX, input.mouseY, lastPanelsRect_)) {
-        selectionArea_       = SelectionArea::Materials;
-        matMarqueeActive_    = true;
-        matMarqueeStartX_    = input.mouseX;
-        matMarqueeStartY_    = input.mouseY;
-        matMarqueeAdd_       = input.shiftDown;
-        matMarqueeToggle_    = input.ctrlDown;
-        matMarqueePrevSel_   = selectedMaterials_;
-        matMarqueePrevActive_ = activeMaterial_;
+        insideRect(input.pressStartX, input.pressStartY, lastPanelsRect_)) {
+        matMarqueeActive_ = true;
+        matMarqueeMoved_ = false;
+        matMarqueeStartX_ = input.pressStartX;
+        matMarqueeStartY_ = input.pressStartY;
+        matMarqueeAdd_ = input.shiftDown || input.ctrlDown;
+        matMarqueePrevSel_ = selectedMaterials_;
     }
-
     if (matMarqueeActive_) {
-        if (input.keyPressed == VK_ESCAPE) {
-            selectedMaterials_ = matMarqueePrevSel_;
-            activeMaterial_    = matMarqueePrevActive_;
-            matMarqueeActive_  = false;
-            matMarqueePrevSel_.clear();
+        if (input.keyPressed == VK_ESCAPE || input.touchPanning || activeTab_ != PanelTab::Materials ||
+            (!input.leftDown && !input.leftJustReleased)) {
+            selectedMaterials_ = std::move(matMarqueePrevSel_);
+            matMarqueeActive_ = matMarqueeMoved_ = false;
         } else {
-            const f32 x0 = std::min(matMarqueeStartX_, input.mouseX);
-            const f32 y0 = std::min(matMarqueeStartY_, input.mouseY);
-            const f32 x1 = std::max(matMarqueeStartX_, input.mouseX);
-            const f32 y1 = std::max(matMarqueeStartY_, input.mouseY);
-            if ((x1 - x0) > 3.0f || (y1 - y0) > 3.0f) {
-                std::unordered_set<u32> nextSel;
-                if (matMarqueeAdd_ || matMarqueeToggle_) nextSel = matMarqueePrevSel_;
-                for (const auto& [mi, cr] : lastMatCardRects_) {
-                    if (cr.z >= x0 && cr.x <= x1 && cr.w >= y0 && cr.y <= y1 && !scene.isDefaultMaterial(mi)) {
-                        if (matMarqueeToggle_) {
-                            if (matMarqueePrevSel_.contains(mi)) nextSel.erase(mi);
-                            else nextSel.insert(mi);
-                        } else {
-                            nextSel.insert(mi);
-                        }
+            matMarqueeMoved_ |= std::hypot(input.mouseX - matMarqueeStartX_, input.mouseY - matMarqueeStartY_) > 3 * sc;
+            if (matMarqueeMoved_) {
+                const auto& r = lastPanelsRect_;
+                editor::material::ShelfPick pick;
+                pick.shift = matMarqueeAdd_;
+                pick.x = matMarqueeStartX_ - r.x;
+                pick.y = matMarqueeStartY_ - r.y;
+                pick.px = input.mouseX - r.x;
+                pick.py = input.mouseY - r.y;
+                pick.width = r.z - r.x;
+                pick.height = r.w - r.y;
+                if (!matCardBoxNodes.empty()) {
+                    const auto first = uiTree.nodeRectPx(matCardBoxNodes.front());
+                    pick.left = first.x - r.x;
+                    pick.top = first.y - r.y;
+                    pick.cardWidth = first.z - first.x;
+                    pick.cardHeight = first.w - first.y;
+                    for (const auto node : matCardBoxNodes) {
+                        if (uiTree.nodeRectPx(node).y != first.y) break;
+                        ++pick.columns;
                     }
                 }
-                selectedMaterials_ = std::move(nextSel);
-                if (!selectedMaterials_.empty() && !selectedMaterials_.contains(activeMaterial_)) {
-                    activeMaterial_ = *selectedMaterials_.begin();
-                }
+                selectedMaterials_ = matMarqueePrevSel_;
+                pickMaterial(pick, input.leftJustReleased);
+            } else if (input.leftJustReleased && insideRect(input.mouseX, input.mouseY, lastPanelsRect_) &&
+                       !uiTree.hoveredAction()) {
+                pickMaterial({}, true);
             }
-            if (!input.leftDown) {
-                if ((x1 - x0) <= 3.0f && (y1 - y0) <= 3.0f && !matMarqueeAdd_ && !matMarqueeToggle_) {
-                    selectedMaterials_.clear();
-                }
+            if (input.leftJustReleased) {
                 matMarqueeActive_ = false;
                 matMarqueePrevSel_.clear();
             }
@@ -5804,29 +5829,15 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // Start Objects Browser rectangle marquee when dragging inside empty space of #obWrap!
     if (input.leftJustPressed && !menuWasOpen && !menuOpen_ && !treeResizing_ && !browserMarqueeActive_ &&
         !browserDragEntity_.isValid() && treePaintWrites_.empty() && !browserMatTagDragSrc_.isValid() &&
-        actPressed == 0 && insideRect(input.mouseX, input.mouseY, lastBrowserRect_)) {
-        browserMarqueeActive_              = true;
-        browserMarqueeStartX_              = input.mouseX;
-        browserMarqueeStartY_              = input.mouseY;
-        browserMarqueeAdd_                 = input.shiftDown;
-        browserMarqueeToggle_              = input.ctrlDown;
-        browserMarqueeAutoScrollSuppressed_ = false;
-        browserMarqueePrevSel_             = scene.selectedEntities();
-        browserMarqueePrevPrimary_         = scene.selectedEntity();
-        browserMarqueePrevTagKind_         = selectedTagKind_;
-        browserMarqueePrevTagOwner_        = selectedTagOwner_;
-        browserMarqueePrevTagChip_         = selectedTagChipIdx_;
+        actPressed == 0 && insideRect(input.pressStartX, input.pressStartY, lastBrowserRect_)) {
+        startBrowserMarquee();
     }
 
     // Update Objects Browser rectangle marquee selection (X+Y overlap, vertical autoscroll, Escape restores prior selection & tags!)
     if (browserMarqueeActive_) {
-        if (input.keyPressed == VK_ESCAPE) {
-            scene.setSelectionWithPrimary(browserMarqueePrevSel_, browserMarqueePrevPrimary_);
-            selectedTagKind_      = browserMarqueePrevTagKind_;
-            selectedTagOwner_     = browserMarqueePrevTagOwner_;
-            selectedTagChipIdx_   = browserMarqueePrevTagChip_;
-            browserMarqueeActive_ = false;
-            browserMarqueePrevSel_.clear();
+        if (input.keyPressed == VK_ESCAPE || input.touchPanning || (!input.leftDown && !input.leftJustReleased)) {
+            if (click.id == kActRowSelect) click = {};
+            cancelBrowserMarquee(scene);
         } else {
             // Vertical autoscroll when dragging above/below #obWrap (suppressed once pointer exits sideways!)
             if (input.leftDown) {
@@ -5843,41 +5854,44 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     }
                 }
             }
-            const f32 y0 = std::min(browserMarqueeStartY_, input.mouseY);
-            const f32 y1 = std::max(browserMarqueeStartY_, input.mouseY);
-            const f32 x0 = std::min(browserMarqueeStartX_, input.mouseX);
-            const f32 x1 = std::max(browserMarqueeStartX_, input.mouseX);
-            if ((y1 - y0) > 3.0f || (x1 - x0) > 3.0f) {
-                const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-                const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
-                std::vector<EntityId> nextSel;
-                if (browserMarqueeAdd_ || browserMarqueeToggle_) nextSel = browserMarqueePrevSel_;
-                for (const auto& [off, r] : lastVisibleRowRects_) {
-                    if (r.w < y0 || r.y > y1) continue;
-                    if (r.z < x0 || r.x > x1) continue;
-                    if (firstRow + off >= totalRows) continue;
-                    const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
-                    const EntityId eid = scene.entityIds()[sl];
-                    auto it = std::find(nextSel.begin(), nextSel.end(), eid);
-                    if (browserMarqueeToggle_) {
-                        if (it != nextSel.end()) nextSel.erase(it);
-                        else nextSel.push_back(eid);
-                    } else if (it == nextSel.end()) {
-                        nextSel.push_back(eid);
-                    }
+            if (!browserMarqueeMoved_)
+                browserMarqueeMoved_ = std::hypot(input.mouseX - browserMarqueeStartX_, input.mouseY - browserMarqueeStartY_) > 3 * sc;
+            if (browserMarqueeMoved_) {
+                if (click.id == kActRowSelect) click = {};
+                const auto& r = lastBrowserRect_;
+                const auto box = editor::BrowserMarquee::clip(browserMarqueeStartX_ - r.x, browserMarqueeStartY_ - r.y,
+                    input.mouseX - r.x, input.mouseY - r.y, r.z - r.x, r.w - r.y, false);
+                using namespace editor::comp_sel;
+                const auto op = box.operation(browserMarqueeAdd_, browserMarqueeToggle_);
+                std::vector<u32> slots, hits;
+                if (op != SetOp::Replace) {
+                    slots.reserve(browserMarqueePrevSel_.size());
+                    for (const auto id : browserMarqueePrevSel_) if (scene.isAlive(id)) slots.push_back(scene.toDense(id));
                 }
-                scene.setSelection(nextSel);
-                selectedTagKind_          = SelectedTagKind::None;
-                selectedTagOwner_         = EntityId::invalid();
-                browserClearedComponents_ = true;
+                const u32 first = u32(browserScrollRows_);
+                hits.reserve(lastVisibleRowRects_.size());
+                for (const auto& [off, rect] : lastVisibleRowRects_) {
+                    if (!box.hits(rect.x - r.x, rect.y - r.y, rect.z - r.x, rect.w - r.y)) continue;
+                    const auto slot = slotForRow(first + off);
+                    if (slot < scene.count()) hits.push_back(slot);
+                }
+                mergeOrderedIndices(slots, hits, op);
+                std::vector<EntityId> selected;
+                selected.reserve(slots.size());
+                for (const u32 slot : slots) selected.push_back(scene.entityIds()[slot]);
+                const auto focus = selected.empty() ? EntityId::invalid() : selected.front();
+                if (scene.selectedEntity() != focus || !std::ranges::equal(scene.selectionOrder(), selected))
+                    scene.setSelectionWithPrimary(selected, focus);
+                selectedTagKind_ = SelectedTagKind::None;
+                selectedTagOwner_ = EntityId::invalid();
+                if (input.leftJustReleased) browserClearedComponents_ = true;
             }
-            if (!input.leftDown) {
-                if ((y1 - y0) <= 3.0f && (x1 - x0) <= 3.0f && !browserMarqueeAdd_ && !browserMarqueeToggle_ &&
-                    !press && !click) {
+            if (input.leftJustReleased) {
+                if (!browserMarqueeMoved_ && !browserMarqueeAdd_ && !browserMarqueeToggle_ && !press && !click &&
+                    insideRect(input.mouseX, input.mouseY, lastBrowserRect_) && !uiTree.hoveredAction()) {
                     scene.clearSelection();
-                    selectedTagKind_          = SelectedTagKind::None;
-                    selectedTagOwner_         = EntityId::invalid();
-                    browserAnchorRow_         = kInvalidU32;
+                    selectedTagKind_ = SelectedTagKind::None;
+                    selectedTagOwner_ = browserAnchor_ = EntityId::invalid();
                     browserClearedComponents_ = true;
                 }
                 browserMarqueeActive_ = false;
@@ -6041,14 +6055,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         };
         if (input.keyPressed == VK_ESCAPE || input.touchPanning || (!input.leftDown && !input.leftJustReleased)) {
             browserDragEntity_ = EntityId::invalid();
-            browserDragRoots_.clear();
+            browserDragRoots_.clear(); browserRootHandles_.clear();
             browserDragging_   = false;
             browserDropRowOff_ = kInvalidU32;
             browserDropZone_   = 0;
             browserDropToRoot_ = false;
-        } else if (input.leftDown) {
-            if (!browserDragging_ && std::hypot(input.mouseX - browserDragStartX_, input.mouseY - browserDragStartY_) > 3.0f) {
+        } else {
+            if (input.leftDown && !browserDragging_ && std::hypot(input.mouseX - browserDragStartX_, input.mouseY - browserDragStartY_) > 3 * sc) {
                 browserDragging_ = true;
+                browserRootHandles_.reserve(browserDragRoots_.size());
+                for (auto root : browserDragRoots_) browserRootHandles_.insert(root.raw);
             }
             if (browserDragging_) {
                 browserDropRowOff_ = kInvalidU32;
@@ -6058,7 +6074,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 // Vertical autoscroll when dragging near top/bottom of #obWrap (suppressed once pointer exits sideways!)
                 if (input.mouseX < lastBrowserRect_.x || input.mouseX > lastBrowserRect_.z) {
                     browserDragAutoScrollSuppressed_ = true;
-                } else if (!browserDragAutoScrollSuppressed_) {
+                } else if (input.leftDown && !browserDragAutoScrollSuppressed_) {
                     const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
                     const f64 maxScroll = std::max(0.0, static_cast<f64>(totalRows) - static_cast<f64>(browserVisibleRows_));
                     const f32 edgePx = 18.0f * sc;
@@ -6068,14 +6084,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         browserScrollRows_ = std::clamp(browserScrollRows_ + 0.35, 0.0, maxScroll);
                     }
                 }
-                auto isSameOrDescOfAny = [&](EntityId cand) -> bool {
-                    for (EntityId root : browserDragRoots_) {
-                        EntityId cur = cand;
-                        for (u32 guard = 0; guard < scene.count() && cur.isValid() && scene.isAlive(cur); ++guard) {
-                            if (cur == root) return true;
-                            cur = scene.parentOf(cur);
-                        }
-                    }
+                const auto insideSource = [&](EntityId candidate) {
+                    for (auto row = candidate; row.isValid(); row = scene.parentOf(row))
+                        if (browserRootHandles_.contains(row.raw)) return true;
                     return false;
                 };
                 if (lastRefDropOwner_.isValid() && scene.isAlive(lastRefDropOwner_) &&
@@ -6097,12 +6108,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 const u32 sl = flatFastPath_ ? (firstRow + off) : treeRows_[firstRow + off].denseSlot;
                                 const EntityId tgt = scene.entityIds()[sl];
                                 const bool tgtHasKids = !flatFastPath_ && treeRows_[firstRow + off].hasChildren;
-                                if (input.ctrlDown || !isSameOrDescOfAny(tgt)) {
+                                if (!insideSource(tgt)) {
                                     browserDropRowOff_ = off;
-                                    const f32 relY = (input.mouseY - r.y) / std::max(r.w - r.y, 1.0f);
-                                    if (relY < (4.0f / 17.0f)) browserDropZone_ = -1;
-                                    else if (relY > (12.0f / 17.0f) && !tgtHasKids) browserDropZone_ = 1;
-                                    else browserDropZone_ = 0;
+                                    browserDropZone_ = editor::browserDropZone(input.mouseY - r.y, r.w - r.y, tgtHasKids);
                                     browserDropValid_ = true;
                                 }
                             }
@@ -6121,8 +6129,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     }
                 }
             }
-        } else {
-            if (browserDragging_ && scene.isAlive(browserDragEntity_)) {
+        }
+        if (input.leftJustReleased && browserDragEntity_.isValid()) {
+            if (browserDragging_ && click.id == kActRowSelect) click = {};
+            if (browserDragging_ && browserDropValid_ && scene.isAlive(browserDragEntity_)) {
                 // Check drop onto Cloner/Instance/Target object-reference field in Attributes (applies to all selected same-type in 1 Undo!)
                 if (lastRefDropOwner_.isValid() && scene.isAlive(lastRefDropOwner_) &&
                     insideRect(input.mouseX, input.mouseY, lastRefDropRect_) &&
@@ -6137,7 +6147,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         const EntityKind ok = scene.kinds()[scene.toDense(owner)];
                         if (ok == EntityKind::Cloner) {
                             if (scene.isInstanceLinkValid(owner, browserDragEntity_)) {
-                                if (const auto* cp = scene.clonerParams(owner)) {
+                                if (const auto* cp = scene.clonerParams(owner); cp && cp->targetGuid != srcGuid) {
                                     ClonerParams next = *cp; next.targetGuid = srcGuid;
                                     scene.setClonerParams(owner, next, false);
                                     anyChanged = true;
@@ -6153,7 +6163,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             }
                         } else if (ok == EntityKind::Target) {
                             if (scene.isTargetLinkValid(owner, browserDragEntity_)) {
-                                if (const auto* tp = scene.targetParams(owner)) {
+                                if (const auto* tp = scene.targetParams(owner); tp && tp->targetGuid != srcGuid) {
                                     TargetParams next = *tp; next.targetGuid = srcGuid;
                                     scene.setTargetParams(owner, next, false);
                                     anyChanged = true;
@@ -6189,7 +6199,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
             }
             browserDragEntity_ = EntityId::invalid();
-            browserDragRoots_.clear();
+            browserDragRoots_.clear(); browserRootHandles_.clear();
             browserDragging_   = false;
             browserDropRowOff_ = kInvalidU32;
             browserDropZone_   = 0;
@@ -6231,9 +6241,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (mi < scene.materials().size() && !scene.isDefaultMaterial(mi)) {
                 selectionArea_ = SelectionArea::Materials;
                 activeMaterial_ = mi;
-                if (!selectedMaterials_.contains(mi)) {
-                    selectedMaterials_.clear();
-                    selectedMaterials_.insert(mi);
+                if (std::ranges::find(selectedMaterials_, mi) == selectedMaterials_.end()) {
+                    selectedMaterials_ = {mi};
                     materialAnchor_ = mi;
                 }
                 std::vector<PopupMenuItem> items;
@@ -6517,8 +6526,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 selectionArea_ = SelectionArea::Materials;
                 activeMaterial_ = mi;
                 renameMatIdx_   = mi;
-                selectedMaterials_.clear();
-                selectedMaterials_.insert(mi);
+                selectedMaterials_ = {mi};
                 materialAnchor_ = mi;
                 textEditMode_      = TextEditMode::RenameMaterial;
                 textEditBuffer_    = scene.materials()[mi].name;
@@ -6529,8 +6537,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (mi < scene.materials().size()) {
                 selectionArea_ = SelectionArea::Materials;
                 activeMaterial_ = mi;
-                selectedMaterials_.clear();
-                selectedMaterials_.insert(mi);
+                selectedMaterials_ = {mi};
                 materialAnchor_ = mi;
                 if (state.editMode == mesh_edit::EditMode::Polygon) {
                     hostEvent = EditorHostEvent::SelectMaterialMaskPolygons;
@@ -6589,8 +6596,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         m.l    = 50.0;
         activeMaterial_ = scene.addMaterialWithUndo(std::move(m));
         selectionArea_ = SelectionArea::Materials;
-        selectedMaterials_.clear();
-        selectedMaterials_.insert(activeMaterial_);
+        selectedMaterials_ = {activeMaterial_};
         materialAnchor_ = activeMaterial_;
     }
 
@@ -7192,8 +7198,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             m.l    = 50.0;
             activeMaterial_ = scene.addMaterialWithUndo(std::move(m));
             selectionArea_ = SelectionArea::Materials;
-            selectedMaterials_.clear();
-            selectedMaterials_.insert(activeMaterial_);
+            selectedMaterials_ = {activeMaterial_};
             materialAnchor_ = activeMaterial_;
         } else if (actClicked == kActMatCleanup) {
             // Safe cleanup + deduplication respecting both entity materialIds and CanonicalMesh::materialPalette face masks!
@@ -7239,33 +7244,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 suppressNextAssetClick_ = false;
             } else {
                 const u32 mi = click.index;
-                if (mi < scene.materials().size()) {
-                    selectionArea_ = SelectionArea::Materials;
-                    if (input.shiftDown) {
-                        const u32 anchor = (materialAnchor_ < scene.materials().size() && !scene.isDefaultMaterial(materialAnchor_)) ? materialAnchor_ : mi;
-                        if (!input.ctrlDown) selectedMaterials_.clear();
-                        const u32 lo = std::min(anchor, mi), hi = std::max(anchor, mi);
-                        for (u32 j = lo; j <= hi; ++j) {
-                            if (!scene.isDefaultMaterial(j)) selectedMaterials_.insert(j);
-                        }
-                        activeMaterial_ = mi;
-                    } else if (input.ctrlDown) {
-                        if (selectedMaterials_.contains(mi)) {
-                            selectedMaterials_.erase(mi);
-                            if (activeMaterial_ == mi && !selectedMaterials_.empty()) {
-                                activeMaterial_ = *selectedMaterials_.begin();
-                            }
-                        } else {
-                            selectedMaterials_.insert(mi);
-                            activeMaterial_ = mi;
-                            materialAnchor_ = mi;
-                        }
-                    } else {
-                        selectedMaterials_.clear();
-                        selectedMaterials_.insert(mi);
-                        activeMaterial_ = mi;
-                        materialAnchor_ = mi;
-                    }
+                if (mi < scene.materials().size() && !scene.isDefaultMaterial(mi)) {
+                    editor::material::ShelfPick pick;
+                    pick.clicked = mi;
+                    pick.shift = input.shiftDown;
+                    pick.ctrl = input.ctrlDown;
+                    pickMaterial(pick, true);
                 }
             }
         } else if (actClicked == kActTexCard) {
@@ -7387,34 +7371,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 browserClearedComponents_ = true;
             }
         } else if (actClicked == kActRowSelect) {
-            const u32 clickedRow = click.index;
-            const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-            if (clickedRow < totalRows) {
-                const u32 sl = flatFastPath_ ? clickedRow : treeRows_[clickedRow].denseSlot;
-                const EntityId eid = scene.entityIds()[sl];
-                selectedTagKind_          = SelectedTagKind::None;
-                browserClearedComponents_ = true;
-                const bool range = input.shiftDown && !input.ctrlDown && browserAnchorRow_ != kInvalidU32 && browserAnchorRow_ < totalRows;
-                const bool removing = input.ctrlDown && (scene.flags()[sl] & kEntitySelected) != 0u;
-                if (bus.finishGesture(editor::Operation::Select, [&] {
-                    if (!range) return scene.selectObjectRows({&eid, 1}, input.ctrlDown);
-                    const auto previous = scene.selectionOrder();
-                    const u32 first = std::min(browserAnchorRow_, clickedRow);
-                    const u32 last = std::max(browserAnchorRow_, clickedRow);
-                    std::vector<EntityId> request{eid};
-                    request.reserve(previous.size() + (last - first) + 2);
-                    request.insert(request.end(), previous.begin(), previous.end());
-                    for (u32 row = first; row <= last; ++row) {
-                        const u32 slot = flatFastPath_ ? row : treeRows_[row].denseSlot;
-                        if (slot < scene.count()) request.push_back(scene.entityIds()[slot]);
-                    }
-                    return scene.selectObjectRows(request);
-                }) && !range && !removing) browserAnchorRow_ = clickedRow;
-                const u32 mid = scene.effectiveMaterialId(eid);
-                selectionArea_ = SelectionArea::Objects;
-                activeMaterial_ = (mid < scene.materials().size()) ? mid : 0u;
-                activeTab_ = PanelTab::Attributes;
-            }
+            selectBrowserRow(click.index, input.shiftDown, input.ctrlDown);
         } else if (actClicked == kActClnPickTarget || actClicked == kActInstancePick || actClicked == kActTargetPick) {
             refDropFocused_ = true;
         }

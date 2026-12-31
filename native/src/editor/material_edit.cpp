@@ -1,6 +1,7 @@
 #include "editor/material_edit.hpp"
 #include "core/sha256.hpp"
 #include "editor/component_selection.hpp"
+#include "editor/ungroup.hpp"
 #include "editor/fields_contract.hpp"
 
 #include <algorithm>
@@ -517,6 +518,49 @@ DiagnosticReport diagnoseMaterials(std::span<const DiagnosticObjectInput> object
     }
     report.ok = report.warnings.empty();
     return report;
+}
+
+ShelfFocus selectShelf(const ShelfPick& p, std::vector<u32>& members, ShelfFocus focus) {
+    using comp_sel::SetOp;
+    const auto available = [&](u32 i) { return i < p.count && i != p.hidden; };
+    std::erase_if(members, [&](u32 i) { return !available(i); });
+    std::vector<u32> hits;
+    if (p.clicked != kInvalidU32) {
+        if (!available(p.clicked)) return focus;
+        const auto anchor = available(focus.anchor) ? focus.anchor : p.clicked;
+        const auto range = browserClick(p.count, p.clicked, anchor, p.shift, p.ctrl && !p.shift, false);
+        if (range.after) {
+            hits.reserve(range.after - range.first);
+            for (u32 i = range.first; i < range.after; ++i) if (i != p.hidden) hits.push_back(i);
+        } else hits.push_back(p.clicked);
+        comp_sel::mergeOrderedIndices(members, hits, range.toggle ? SetOp::Toggle : range.retain ? SetOp::Add : SetOp::Replace);
+        return {p.clicked, p.clicked};
+    }
+    const u32 count = p.count - u32(p.hidden < p.count);
+    if (count && p.columns && p.cardWidth > 0 && p.cardHeight > 0) {
+        const auto box = BrowserMarquee::clip(p.x, p.y, p.px, p.py, p.width, p.height, false);
+        // Visit only intersecting rows and columns. Boundary contact counts.
+        const auto span = [](double low, double high, double start, double step, u32 cells) {
+            const auto clamp = [cells](double v) { return u32(std::clamp(v, 0., double(cells))); };
+            return BrowserMarquee::Span{clamp(std::ceil((low - start) / step) - 1),
+                                        clamp(std::floor((high - start) / step) + 1)};
+        };
+        const auto xs = span(box.left, box.right, p.left, p.cardWidth, p.columns);
+        const auto ys = span(box.top, box.bottom, p.top, p.cardHeight, 1u + (count - 1u) / p.columns);
+        if (box.left <= box.right && box.top <= box.bottom && xs.first < xs.after) {
+            for (u32 y = ys.first; y < ys.after; ++y) {
+                const u32 row = y * p.columns;
+                const u32 after = std::min(xs.after, count - row);
+                for (u32 x = xs.first; x < after; ++x) {
+                    const u32 id = row + x;
+                    hits.push_back(id + u32(id >= p.hidden));
+                }
+            }
+        }
+    }
+    comp_sel::mergeOrderedIndices(members, hits, p.shift || p.ctrl ? SetOp::Add : SetOp::Replace);
+    if (!members.empty()) focus.active = members.front();
+    return focus;
 }
 
 void planMaterialAliases(std::span<ShelfAliasRow> rows) {

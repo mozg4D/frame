@@ -28,3 +28,20 @@ export function commandSessionSource(html,host='',clock='Date.now') {
  bindFrameCommands(commandCatalog,tools,collaboration,sessionBridge.exec,runBatch);
  `;
 }
+
+// Exercise the live transfer loop. These fixtures have no device, geometry
+// leases, in-flight gestures or plugin history storage.
+export function uiHistorySource(html){
+ return `
+ async function replayUiFixture(back){
+   const editDrag=null,gizmoSession=null,editFinishing=false,nativeIOBusy=false;
+   let undoBusy=false,coreNumeric=null,replayingHistoryGroup=null,undoBytes=0;
+   const syncHostReservations=()=>{},projectGroupLeases=()=>null,selectionQueue=Promise.resolve();
+   const frameHistoryPins=new Set(),frameRetainedUiBytes=()=>0,FramePluginRecords={bytes:()=>0};
+   const frameRefreshProperties=()=>{},FramePlugins={flushHistoryEvents(){}},undoReservedBytes=0;
+   const RAM_UNDO_LIMIT=frameHistoryBudget.bytes,window={};
+   ${extractFunction(html,'transferHistory')}
+   return transferHistory(back);
+ }
+ `;
+}

@@ -95,7 +95,7 @@ const sourceURL = 'https://frame.example/releases/current/index.html';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const report = {pass: false, scope: 'CPU packaging/bootstrap; browser APIs and native rendering not qualified', indexSHA256: digest(html), checks: []};
 const check = (name, value, detail) => {assert.ok(value, name + (detail === undefined ? '' : ': ' + JSON.stringify(detail)));report.checks.push({name, pass: true});};
-const build = (scene, options = {}) => packager.build({source, sourceURL, scene, name: 'scene.hash', ...options});
+const build = async (scene, {source:shell=source,expectedIdentity,...options} = {}) => (await packager.prepare(shell,expectedIdentity))({sourceURL,scene,name:'scene.hash',...options});
 function boot(text) {
   const document = new Document(text), context = vm.createContext({...globals, document, location: new URL('file:///offline/project/player.html')});
   context.window = context;
@@ -150,6 +150,16 @@ const policy = result.document.querySelector('meta[http-equiv="Content-Security-
 check('Output declares local-only resource policy', /default-src 'none'/.test(policy) && /connect-src blob: data:/.test(policy) && /worker-src blob: data:/.test(policy));
 check('Manifest and remote favicon links are absent', !result.document.querySelectorAll('link[href]').some(element => !element.getAttribute('href').startsWith('data:')));
 const identity = await packager.sourceIdentity(source);
+for (const [left,right] of [
+ ['<script id="a" type="bc">1</script>','<script id="ab" type="c">1</script>'],
+ ['<script src="a">bc</script>','<script src="ab">c</script>'],
+ ['<style>1#x</style>','<style>1#</style><style>x</style>'],
+ ['<script>\u{1f9e9}</script>','<script>\u{1f9e8}</script>'],
+]) {
+ const key=part=>packager.sourceIdentity(source.replace('</head>',part+'</head>'));
+ assert.notEqual(await key(left),await key(right));
+}
+check('Shell identity distinguishes script fields, element boundaries and non-BMP text',true);
 await build(scene, {expectedIdentity: identity});
 await assert.rejects(() => build(scene, {expectedIdentity: '0'.repeat(64)}), /Frame changed/);
 for (const changed of [source.replace('Player test', 'Different version'), source.replace('margin:0', 'margin:1px'), source.replace('window.appBoot =', 'window.otherBoot =')]) await assert.rejects(() => build(scene, {source: changed, expectedIdentity: identity}), /Frame changed/);
@@ -164,7 +174,7 @@ await assert.rejects(() => build(scene, {source: text}), /original Frame build/)
 check('External shell resources, incomplete HTML and re-exported players reject', true);
 // The real application shell must satisfy the same packaging contract; no renderer is invoked.
 const nativeIdentity = await packager.sourceIdentity(html);
-const full = await packager.build({source: html, sourceURL, scene, expectedIdentity: nativeIdentity});
+const full = await (await packager.prepare(html,nativeIdentity))({sourceURL,scene});
 check('The complete current Frame shell can be packaged', full.type === 'text/html' && full.size > html.length);
 report.pass = true;
 console.log(JSON.stringify(report, null, 2));
@@ -255,13 +265,13 @@ check((failCore ? 'Core' : 'Renderer') + ' readiness rejects and exposes a visib
 }
 
 const cameraSource = extract('function nativeCamera(){', 'function nativeSceneEvent(', findCode(html, 'async function getRenderer(').start);
-const camera = vm.createContext({frameHTMLPlayer: {}, scene: {center: [15, 25, 50], scale: 0.5}, viewStates: [[], [], [], []], cameraRoll: 0, captureCamera: () => camera.viewStates[0].slice(), rotatePoint: point => point, defaultCamera: () => new Array(12).fill(0), viewIndex: 3, activeView: 3, mainActiveView: 3, single: false, viewShadings: [], viewShadingNames: ['solid', 'solid-wire', 'wire', 'off'], defaultViewShadings: [], shadingMode: '', restoreCamera(value) {camera.restored = value;}, orbitGeneration: 0, renderViews() {}, window: {dispatchEvent() {}}, CustomEvent: class {}, elementMode: 'object'});
+const camera = vm.createContext({frameHTMLPlayer: {}, scene: {center: [15, 25, 50], scale: 0.5}, viewStates: [null,null,null,null], frameViewKind:i=>i, FrameWasmCore:frameWasm, cameraRoll: 0, captureCamera: () => camera.viewStates[0].slice(), defaultCamera: i=>frameWasm.viewCameraMath(8,[i]), viewIndex: 3, activeView: 3, mainActiveView: 3, single: false, viewShadings: [], viewShadingNames: ['solid','wireframe','solid-wire','isoparms','solid-isoparms','off','render','render-wire','render-isoparms'], defaultViewShadings: ['solid-isoparms','isoparms','isoparms','isoparms'], shadingMode: '', restoreCamera(value) {camera.restored = value;}, orbitGeneration: 0, renderViews() {}, window: {dispatchEvent() {}}, CustomEvent: class {}, elementMode: 'object'});
 const applyCamera = vm.runInContext(cameraSource + '\napplyNativeCamera', camera);
 const saved = new Float64Array(27);saved[2] = 2;saved.set([4, -6, 20, 29, 32, 31, 47, 61, 5], 3);saved[14] = saved[17] = saved[20] = 1;saved[21] = 3;saved[22] = 0;saved.set([1, 2, 0, 3], 23);
 applyCamera(saved);
 check('Player restores the saved Perspective camera in a single viewport', camera.single && camera.viewIndex === 0 && camera.activeView === 0 && camera.mainActiveView === 0 && camera.restored === camera.viewStates[0] && camera.viewStates[0][2] === saved[2]);
-check('Player preserves authored per-view shading', Array.from(camera.viewShadings).join(',') === 'solid-wire,wire,solid,off');
-assert.deepEqual(Array.from(camera.restored), [0, 0, 2, 2, -3, 2.5, 2, -9, -10, -8, 3.2 - 5.5, 2.5]);
+check('Player preserves authored per-view shading', Array.from(camera.viewShadings).join(',') === 'wireframe,solid-wire,solid,isoparms');
+assert.deepEqual(Array.from(camera.restored), [0, 0, 2, 2, -3, 2.5, 2, -9, -10, -8, 3.2 + 5.5, 2.5]);
 const restoredWorld = vm.runInContext('nativeCamera()', camera);
 check('Player preserves world eye, pivot, pan and depth through scene normalization',
   Array.from(saved.slice(0, 12)).every((v, k) => Object.is(restoredWorld[k], v)));
@@ -387,7 +397,11 @@ function exportHarness() {
     FrameFontPack: {needs: () => false},
     framePlayerAssets: playerAssets,
     fetch: async url => {url = String(url);requests.push(url);return {ok: true, type: 'basic', url, text: async () => url.endsWith('index.html') ? source : 'resource', blob: async () => new Blob(['resource'])};},
-    FrameHTMLPackage: {sourceIdentity: async value => value === source ? 'same-build' : 'different-build', build: async data => {packed.push(data);return new Blob(['standalone html'], {type: 'text/html'});}},
+    FrameHTMLPackage: {prepare: async (value,expected) => {
+      if(value!==source||expected!=='same-build')throw Error('Frame changed');
+      calls.push('prepare');
+      return async data => {packed.push(data);return new Blob(['standalone html'], {type:'text/html'});};
+    }},
     FrameAuthorData: {documentToken: 'original-document', root: () => root},
     nodes: [{type: 'cube', params: {}, tags: []}],
     FrameScenePrograms: {exportPlans: () => [{name: 'Game', availability: 'available'}]},
@@ -400,10 +414,10 @@ function exportHarness() {
   return {host, calls, requests, packed, source, scene, root, save};
 }
 const exported = exportHarness();const exportedBlob = await exported.save('Exported.html');
-check('HTML export captures the native HASH after readiness and carries plugin/link assets', exported.calls.join(',') === 'files-ready,animation-ready,plugins-ready,hash,files,plugins:atomic' && exported.packed[0].scene === exported.scene && exportedBlob.type === 'text/html' && exported.packed[0].name === 'Exported.hash');
+check('HTML export captures the native HASH after readiness and carries plugin/link assets', exported.calls.join(',') === 'prepare,files-ready,animation-ready,plugins-ready,hash,files,plugins:atomic' && exported.packed[0].scene === exported.scene && exportedBlob.type === 'text/html' && exported.packed[0].name === 'Exported.hash');
 check('HTML export avoids a second core', !exported.packed[0].resources.some(resource => resource.path === 'wasm/frame-core.wasm'));
 check('HTML export includes declared dynamic assets and material paths', exported.packed[0].resources.some(resource => resource.path === 'game/one.bin') && exported.packed[0].resources.some(resource => resource.path === 'textures/one.png'));
-const mismatch = exportHarness();mismatch.host.FrameHTMLPackage.sourceIdentity = async () => 'different-build';
+const mismatch = exportHarness();mismatch.host.frameHTMLSourceIdentity = 'different-build';
 await assert.rejects(mismatch.save, /Frame changed/);check('Source mismatch stops export before scene serialization', mismatch.calls.length === 0);
 const cached = exportHarness();cached.host.fetch = async url => {if (String(url).endsWith('index.html')) throw Error('offline');return {ok: true, type: 'basic', url: String(url), blob: async () => new Blob(['cached resource'])};};
 cached.host.caches = {keys: async () => ['frame-cached'], open: async () => ({match: async () => ({ok: true, text: async () => cached.source})})};

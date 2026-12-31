@@ -193,7 +193,11 @@ const {booleanIsoparmsChecks} = (() => {
   let inner;
   for(const [op,length]of [['subtract',1620],['union',2400],['intersect',840]]){
    await call('scene.new');await call('view.set',{index:2,single:true,shading:'solid-isoparms'});const a=await call('scene.create',{type:'cube'}),b=await call('scene.create',{type:'cube'});await call('transform.apply',{ids:[b.hash],position:[40,30,20]});
-   inner=await measure(op,()=>call('scene.create',{type:'boolean',inputs:[a.hash,b.hash],params:{op}}));check(op+' retains trusted closed geometry',!inner.buildError&&inner.evaluation.report.trusted&&inner.evaluation.report.watertight,inner.evaluation.report.postTransfer);await display(inner.hash,op,length);
+   inner=await measure(op,()=>call('scene.create',{type:'boolean',inputs:[a.hash,b.hash],params:{op}}));
+   const report=inner.evaluation?.report;
+   check(op+' retains trusted closed geometry',!inner.buildError&&report?.trusted&&report.watertight,
+    inner.buildError||report?.postTransfer||'Missing Boolean evaluation report');
+   await display(inner.hash,op,length);
   }
   await pixels(inner.hash,'Buffer Boolean');
   const raw=await page.evaluate(async hash=>{const g=await frameEngine.readGeometry(hash);return {vertices:Array.from(g.vertices),indices:Array.from(g.indices),data:frameEngine.splineDisplays.get(hash).data};},inner.hash),copy=await call('mesh.create',{vertices:raw.vertices,indices:raw.indices,storage:'texture'});
@@ -624,7 +628,22 @@ async function uniteGeneratorChecks(page){
     return [r.width,r.height,button.width,button.height,menu.scrollWidth-menu.clientWidth,menu.scrollHeight-menu.clientHeight,getComputedStyle(menu).overflow];
   });
   assert.deepEqual(menuBox,[32,32,32,32,0,0,'clip']);
-  assert.ok(await cam.evaluate(c=>parseFloat(getComputedStyle(c,'::after').borderBottomWidth)>=9));
+  // The shared dock draws the five-pixel lower-right triangle in WebGPU.
+  const marker=await cam.evaluate(async (_button,bytes)=>{
+    const image=await createImageBitmap(new Blob([Uint8Array.from(bytes)],{type:'image/png'}));
+    const g=new OffscreenCanvas(image.width,image.height).getContext('2d');
+    g.drawImage(image,0,0);image.close();
+    const pixels=g.getImageData(g.canvas.width-7,g.canvas.height-7,5,5).data;
+    return Array.from({length:5},(_,y)=>{
+      let n=0;
+      for(let x=0;x<5;x++){
+        const i=(5*y+x)*4;
+        if(pixels[i]===164&&pixels[i+1]===164&&pixels[i+2]===164)n++;
+      }
+      return n;
+    });
+  },Array.from(await cam.screenshot({scale:'css'})));
+  assert.deepEqual(marker,[0,1,2,3,4]);
   const option=await target.boundingBox();await page.mouse.move(option.x+16,option.y+16,{steps:3});await page.mouse.up();
   rows=await inspect();assert.deepEqual(rows.map(r=>r.type).sort(),['render','target']);
   await cam.focus();await page.keyboard.press('ArrowDown');await target.waitFor();await page.keyboard.press('Escape');

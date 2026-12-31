@@ -135,17 +135,66 @@ constexpr u8 sceneViewKindOrdToWebKind(u8 sceneKindOrd) noexcept {
     }
 }
 
-// Pole-safe analytic camera rotation, inverse view & orthonormal basis matching PWA `rotatePoint`/`cameraFrame`.
-Vec3d rotateViewPoint(Vec3d p, f64 yawRad, f64 pitchRad, f64 rollRad, u8 webKind) noexcept;
-Vec3d inverseViewPoint(Vec3d p, f64 yawRad, f64 pitchRad, f64 rollRad, u8 webKind) noexcept;
-
+// The camera looks down local -Z. Screen parity also accounts for the
+// perspective world reflection and the Top view's flipped Y axis.
 struct CameraBasis {
     Vec3d right{1.0, 0.0, 0.0};
     Vec3d up{0.0, 1.0, 0.0};
     Vec3d forward{0.0, 0.0, -1.0};
     i32   parity = -1;
+
+    Vec3d toView(Vec3d p) const noexcept {
+        return {dot(right, p), dot(up, p), -dot(forward, p)};
+    }
+    Vec3d fromView(Vec3d p) const noexcept {
+        return right * p.x + up * p.y - forward * p.z;
+    }
+    Vec3d eye(f64 panX, f64 panY, Vec3d orbit, f64 nearDepth = 0) const noexcept {
+        return fromView({-panX - orbit.x, -panY - orbit.y, 3.2 - orbit.z - nearDepth});
+    }
+    Vec3d focusMm(f64 panX, f64 panY, Vec3d orbit, Vec3d center, f64 scale) const noexcept {
+        const auto p = fromView({-panX - orbit.x, -panY - orbit.y, -orbit.z});
+        return center + Vec3d{p.x / scale, p.y / scale, p.z / scale};
+    }
+    void rebase(Vec3d oldCenter, Vec3d newCenter, f64 scale, Vec3d& pivot, Vec3d& orbit) const noexcept {
+        const auto delta = (newCenter - oldCenter) * scale;
+        pivot = pivot - delta;
+        orbit = orbit + toView(delta);
+    }
+    Vec3d positionMm(f64 panX, f64 panY, Vec3d orbit, Vec3d center, f64 scale) const noexcept {
+        const auto p = eye(panX, panY, orbit);
+        return center + Vec3d{p.x / scale, p.y / scale, p.z / scale};
+    }
 };
-CameraBasis computeViewBasis(u8 webKind, f64 yawRad, f64 pitchRad, f64 rollRad) noexcept;
+enum class CameraAngles : u8 { View, Scene };
+CameraBasis computeViewBasis(u8 webKind, f64 yawRad, f64 pitchRad, f64 rollRad,
+                             CameraAngles angles = CameraAngles::View) noexcept;
+
+using CameraArray = std::array<f64, 27>;
+using OrbitPose = std::array<f64, 12>;
+struct PaneLayout {
+    u8 active = 0;
+    bool single = true;
+    std::array<u8, 4> shading = kDefaultShading;
+    size_t write(CameraArray& values, size_t preserve = 12) const noexcept;
+};
+struct OrthoState {
+    Vec2d centerMm;
+    f64 halfHeightMm;
+    static OrthoState fromWorld(u8 kind, Vec3d center, f64 halfHeight) noexcept;
+    static OrthoState read(u8 kind, const f64* values) noexcept;
+    void write(u8 kind, CameraArray& values) const noexcept;
+    Vec3d worldCenter(u8 kind) const noexcept;
+};
+struct OrbitSpace {
+    Vec3d centerMm;
+    f64 scale, roll;
+
+    static OrbitPose initial(u8 kind) noexcept;
+    OrbitPose restore(u8 kind, const f64* values) const noexcept;
+    size_t record(CameraArray& values, const PaneLayout& layout, bool separate,
+                  bool exactEye, const f64* states) const noexcept;
+};
 
 // Canonical framing plan in both physical millimetres and normalized scene units.
 struct FramingPlan {

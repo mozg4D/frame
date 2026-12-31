@@ -254,33 +254,66 @@ bool controlOrigin(Vec3d lo, Vec3d hi, Vec3d& offset, f64 unitsPerMm) {
     return true;
 }
 
+IncidentJobs& IncidentJobs::begin() {
+    static thread_local IncidentJobs scratch;
+    scratch.edges.clear();
+    scratch.vertices.clear();
+    scratch.cells.clear();
+    return scratch;
+}
+
 bool IncidentJobs::addEdge(u32 edge, u32 a, u32 b) {
-    if (std::find(edges, edges + edgeCount, edge) != edges + edgeCount) return true;
-    if (edgeCount == capacity) return false;
-    edges[edgeCount++] = edge;
-    for (const auto v : {a, b}) {
-        if (std::find(vertices, vertices + vertexCount, v) == vertices + vertexCount)
-            vertices[vertexCount++] = v;
-    }
+    if (edges.size() == edges.max_size() || vertices.size() > vertices.max_size() - 2u) return false;
+    edges.push_back(edge);
+    vertices.push_back(a);
+    vertices.push_back(b);
     return true;
 }
 
 bool IncidentJobs::addCell(u32 cell, u32 firstAlias, u32 firstCorner, u32 endAlias, u32 endCorner) {
-    if (std::find(cells, cells + cellCount, cell) != cells + cellCount) return true;
-    if (cellCount == capacity || endAlias < firstAlias || endCorner < firstCorner) return false;
-    const u32 aliases = endAlias - firstAlias, corners = endCorner - firstCorner;
-    const u32 size = std::max(aliases, corners);
-    if (!size || size > (capacity - rangeCount) * groupSize) return false;
-    cells[cellCount++] = cell;
-    aliasCount += aliases;
-    for (u32 j = 0; j < size; j += groupSize) {
-        auto* range = ranges + 4u * rangeCount++;
-        range[0] = firstAlias + j;
-        range[1] = j < aliases ? std::min(groupSize, aliases - j) : 0u;
-        range[2] = firstCorner + j;
-        range[3] = j < corners ? std::min(groupSize, corners - j) : 0u;
-    }
+    if (endAlias < firstAlias || endCorner < firstCorner || cells.size() == cells.max_size()) return false;
+    if (firstAlias == endAlias && firstCorner == endCorner) return false;
+    cells.push_back({cell, firstAlias, endAlias - firstAlias, firstCorner, endCorner - firstCorner});
     return true;
+}
+
+bool IncidentJobs::partial(u32 totalCells) {
+    if (edges.empty() || cells.empty()) return false;
+    std::ranges::sort(cells, {}, &Cell::id);
+    cells.erase(std::unique(cells.begin(), cells.end(), [](const Cell& a, const Cell& b) {
+        return a.id == b.id;
+    }), cells.end());
+    if (cells.size() >= totalCells) return false;
+    aliasCount = 0;
+    rangeCount = 0;
+    u32 endAlias = 0, endCorner = 0;
+    for (const auto& c : cells) {
+        if (c.id >= totalCells || c.firstAlias < endAlias || c.firstCorner < endCorner) return false;
+        endAlias = c.firstAlias + c.aliases;
+        endCorner = c.firstCorner + c.corners;
+        aliasCount += c.aliases;
+        rangeCount += 1u + (std::max(c.aliases, c.corners) - 1u) / groupSize;
+    }
+    for (auto* list : {&edges, &vertices}) {
+        std::sort(list->begin(), list->end());
+        list->erase(std::unique(list->begin(), list->end()), list->end());
+    }
+    return aliasCount != 0;
+}
+
+void IncidentJobs::writeRanges(u32* out) const {
+    for (const auto& cell : cells) {
+        const auto size = std::max(cell.aliases, cell.corners);
+        for (u64 j = 0; j < size; j += groupSize) {
+            const auto offset = static_cast<u32>(j);
+            *out++ = cell.firstAlias + offset;
+            *out++ = offset < cell.aliases ? std::min(groupSize, cell.aliases - offset) : 0u;
+            // An alias-only group still needs a sorted corner end for the
+            // normal kernel's binary search through the dirty intervals.
+            *out++ = cell.firstCorner + std::min(offset, cell.corners);
+            *out++ = offset < cell.corners ? std::min(groupSize, cell.corners - offset) : 0u;
+        }
+    }
 }
 
 static f64 edgeAngle(const FastPatchCageInput& cage, const FastPatchEdgeInput& e) {
@@ -1133,7 +1166,9 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                                const FastPatchReuseInput* reuse,
                                std::vector<u32>& outPairs,
                                std::string* outError,
-                               std::span<const f64> interior) {
+                               std::span<const f64> interior,
+                               bool* unchanged) {
+    if (unchanged) *unchanged = false;
     outPairs.clear();
     if (!edgeSubdivs || !edgeEndpoints || !edgeVertOffset) {
         if (outError) *outError = "Missing edge buffers for hard edge computation";
@@ -1268,51 +1303,8 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
         return true;
     };
 
-    std::vector<std::pair<u32, u32>> pairs;
-    if (partial) {
-        FlatMapU64ToU64 skip(seams.size() * 4 + 16);
-        auto oldVert = [&](u32 i, u32 j) -> u32 {
-            if (j == 0u) return edgeVert(i, false, 0u);
-            if (j == reuse->oldEdgeSubdivs[i]) return edgeVert(i, false, edgeSubdivs[i]);
-            return reuse->oldEdgeVertOffset[i] + j - 1u;
-        };
-        for (u32 i : seams) {
-            if (i >= reuse->oldEdgeSubdivs.size() || i >= reuse->oldEdgeVertOffset.size()) continue;
-            const u32 oldN = reuse->oldEdgeSubdivs[i];
-            for (u32 j = 0; j < oldN; ++j) {
-                skip.insert(packUndirectedEdge(oldVert(i, j), oldVert(i, j + 1u)), 1u, true);
-            }
-        }
-        std::vector<u32> remap;
-        bool hasRemap = false;
-        if (!reuse->oldEdgeSubdivs.empty() && !reuse->oldEdgeVertOffset.empty()) {
-            const u32 first = reuse->oldEdgeVertOffset[0];
-            remap.resize(static_cast<size_t>(first) + static_cast<size_t>(reuse->oldKnotCount), 0u);
-            for (u32 v = 0; v < first; ++v) remap[v] = v;
-            const size_t nEdges = std::min(static_cast<size_t>(edgeCount), reuse->oldEdgeSubdivs.size());
-            for (size_t i = 0; i < nEdges; ++i) {
-                if (reuse->oldEdgeSubdivs[i] != edgeSubdivs[i]) hasRemap = true;
-                else {
-                    for (u32 k = 1u; k < edgeSubdivs[i]; ++k) {
-                        const u32 ov = oldVert(static_cast<u32>(i), k);
-                        if (ov < remap.size()) remap[ov] = edgeVert(static_cast<u32>(i), false, k);
-                    }
-                }
-            }
-        }
-        for (size_t j = 0; j + 1 < reuse->oldHardEdges.size(); j += 2) {
-            const u32 u = reuse->oldHardEdges[j];
-            const u32 v = reuse->oldHardEdges[j + 1];
-            if (!skip.find(packUndirectedEdge(u, v))) {
-                if (hasRemap && u < remap.size() && v < remap.size()) {
-                    pairs.push_back({remap[u], remap[v]});
-                } else {
-                    pairs.push_back({u, v});
-                }
-            }
-        }
-    }
-
+    using Pair = std::pair<u32, u32>;
+    std::vector<Pair> pairs;
     auto gridTangent = [&](const Owner& owner, u32 vertId, Vec3d& outT) -> bool {
         const auto& loop = cage.fills[owner.fi].loops[owner.li];
         const auto& e = cage.edges[loop[owner.ei].edge];
@@ -1599,13 +1591,76 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
     }
 
     std::sort(pairs.begin(), pairs.end());
-    outPairs.reserve(pairs.size() * 2);
-    for (size_t i = 0; i < pairs.size(); ++i) {
-        if (i == 0 || pairs[i] != pairs[i - 1]) {
-            outPairs.push_back(pairs[i].first);
-            outPairs.push_back(pairs[i].second);
+    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+    auto fresh = pairs.begin();
+    const auto emit = [&](Pair p) {
+        const size_t n = outPairs.size();
+        if (n && outPairs[n - 2] == p.first && outPairs[n - 1] == p.second) return;
+        outPairs.push_back(p.first);
+        outPairs.push_back(p.second);
+    };
+    if (partial) {
+        const auto prior = reuse->oldHardEdges;
+        if (prior.size() % 2 != 0) {
+            if (outError) *outError = "Incomplete hard-edge pair";
+            return false;
         }
-    }
+        const auto rows = prior.size() / 2;
+        const auto pairAt = [&](size_t i) { return Pair{prior[i * 2], prior[i * 2 + 1]}; };
+        const auto& counts = reuse->oldEdgeSubdivs;
+        const auto& offsets = reuse->oldEdgeVertOffset;
+        const size_t edges = std::min({counts.size(), offsets.size(), static_cast<size_t>(edgeCount)});
+        const bool relocate = !std::equal(counts.begin(), counts.begin() + edges, edgeSubdivs);
+        // Only visit old samples of the touched seams. Stable drags borrow the
+        // settled array, retaining even its storage when the fans do not split.
+        std::vector<size_t> replaced;
+        if (rows) for (u32 i : seams) {
+            if (i >= edges || !counts[i]) continue;
+            u32 a = edgeVert(i, false, 0u);
+            for (u32 j = 0; j < counts[i]; ++j) {
+                const u32 b = j + 1u == counts[i] ? edgeVert(i, false, edgeSubdivs[i]) : offsets[i] + j;
+                const Pair key{std::min(a, b), std::max(a, b)};
+                size_t lo = 0, hi = rows;
+                while (lo < hi) {
+                    const size_t mid = lo + (hi - lo) / 2;
+                    if (pairAt(mid) < key) lo = mid + 1;
+                    else hi = mid;
+                }
+                for (; lo < rows && pairAt(lo) == key; ++lo) replaced.push_back(lo);
+                a = b;
+            }
+        }
+        std::sort(replaced.begin(), replaced.end());
+        replaced.erase(std::unique(replaced.begin(), replaced.end()), replaced.end());
+        if (unchanged && !relocate && pairs.size() == replaced.size() &&
+            std::equal(pairs.begin(), pairs.end(), replaced.begin(),
+                       [&](Pair p, size_t i) { return p == pairAt(i); })) {
+            *unchanged = true;
+            return true;
+        }
+        // Resolve only referenced knots when packed rows move. A sparse query
+        // can carry global offsets much larger than its local cage.
+        if (relocate && !std::is_sorted(offsets.begin(), offsets.begin() + edges)) {
+            if (outError) *outError = "Unordered FastPatch knot rows";
+            return false;
+        }
+        const auto move = [&](u32 v) -> u32 {
+            if (!relocate || v < offsets[0] || v - offsets[0] >= reuse->oldKnotCount) return v;
+            const auto end = std::upper_bound(offsets.begin(), offsets.begin() + edges, v);
+            const auto i = static_cast<size_t>(end - offsets.begin() - 1);
+            return edgeVertOffset[i] + (v - offsets[i]);
+        };
+        outPairs.reserve(2 * (pairs.size() + rows - replaced.size()));
+        auto removed = replaced.begin();
+        for (size_t i = 0; i < rows; ++i) {
+            if (removed != replaced.end() && *removed == i) { ++removed; continue; }
+            const auto [u, v] = pairAt(i);
+            const Pair kept{move(u), move(v)};
+            while (fresh != pairs.end() && *fresh < kept) emit(*fresh++);
+            emit(kept);
+        }
+    } else outPairs.reserve(pairs.size() * 2);
+    while (fresh != pairs.end()) emit(*fresh++);
     return true;
 }
 

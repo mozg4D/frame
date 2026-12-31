@@ -591,11 +591,7 @@ bool SceneStore::resolvePatchSources(EntityId owner, SplineCageData* surface, st
     collectPatchSources(owner, cages, keys ? &sources : nullptr);
     if (cages.empty()) return false;
     const bool merge = surface && cages.size() > 1;
-    if (merge) {
-        for (auto& cage : cages) rescaleSplineCage(cage, 1000.);
-        *surface = spline_generators::mergeSplineCages(cages);
-    }
-    u32 offset = 0;
+    if (merge) for (auto& cage : cages) rescaleSplineCage(cage, 1000.);
     for (size_t i = 0; i < cages.size(); ++i) {
         auto& cage = cages[i];
         const bool single = surface && !merge;
@@ -621,20 +617,17 @@ bool SceneStore::resolvePatchSources(EntityId owner, SplineCageData* surface, st
                 key += *it;
             }
         }
-        if (merge) {
-            for (auto& cell : cage.sourceCells) {
-                for (auto& loop : cell.loops) for (auto& ref : loop) ref.edge += offset;
-                surface->sourceCells.push_back(std::move(cell));
-            }
-            offset += static_cast<u32>(cage.segments.size());
-        } else if (single) {
+        if (single) {
             // Rebased evaluation resolves after shifting, unlike authoring masks.
             Vec3d origin;
             if (!infer) *surface = std::move(cage);
             else if (!patchControlOrigin(*surface, origin)) surface->sourceCells = std::move(cage.sourceCells);
         }
     }
-    if (merge) rescaleSplineCage(*surface, 0.001);
+    if (merge) {
+        *surface = spline_generators::mergePatchSources(cages);
+        rescaleSplineCage(*surface, 0.001);
+    }
     return true;
 }
 

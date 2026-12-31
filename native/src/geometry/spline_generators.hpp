@@ -31,6 +31,7 @@ struct ExtrudeGenOptions {
     bool endRound       = false;
     bool startCap       = true;
     bool endCap         = true;
+    bool supportsPlan() const noexcept;
 };
 
 struct LatheGenOptions {
@@ -124,10 +125,24 @@ struct ExtrusionPlan {
     std::vector<u32> walls;     // Edge pairs (a, b) into positions/3
     Vec3d            normal{0.0, 0.0, 1.0};
     std::vector<u32> ends;      // Degree-1 vertex indices in source profile
-    std::vector<std::array<u32, 2>> ranges; // [startTri, triCount]
+    u32              capCells = 0;
     u32              cells = 0;
-    u32              token = 0;
-    size_t           byteSize = 0;
+
+    // For a retained plan, ordered sample parameters are shared by both rings.
+    // Controls remain Float64 even when the rendered surface uses a local origin.
+    std::vector<f64>   knots;
+    std::vector<Vec3d> controls;
+
+    static bool translateControl(Vec3d& point, Vec3d delta) noexcept;
+    Vec3d offsetVector(f64 offset) const { return normal * offset; }
+    bool emitTopControls(f64 offset, auto&& emit) const {
+        const auto delta = offsetVector(offset);
+        for (auto point : controls) {
+            if (!translateControl(point, delta)) return false;
+            emit(point);
+        }
+        return true;
+    }
 };
 
 struct DirectExtrusionSurface {
@@ -143,20 +158,7 @@ struct DirectExtrusionSurface {
     bool             profileReused = false;
     bool             hasLocalOrigin = false;
     Vec3d            localOriginMm{0.0, 0.0, 0.0};
-    f64              buildMs = 0.0;
     u32              independentSources = 1;
-};
-
-struct DirectExtrusionResult {
-    bool                   ok = false;
-    SplineCageData         cage;
-    std::vector<SplineCageData> sources;
-    DirectExtrusionSurface surface;
-    ExtrusionPlan          plan; // Single-source plan for caching (if !reused)
-    bool                   hasNewPlan = false;
-    u32                    profileToken = 0;
-    Vec3d                  delta{};
-    std::vector<f64>       parameters; // Populated by buildOrderedExtrusion
 };
 
 struct GeneratorOutput {
@@ -167,9 +169,6 @@ struct GeneratorOutput {
 
     bool                   hasDirect = false;
     DirectExtrusionSurface directSurface;
-    u32                    profileToken = 0;
-    bool                   hasNewPlan = false;
-    ExtrusionPlan          newPlan;
 };
 
 // Shared cage helpers (matching index.html frame-spline-kernel).
@@ -188,6 +187,8 @@ Vec3d profileNormal(const SplineCageData& cage);
 void stripStraightHandles(SplineCageData& cage);
 bool validateSplineCage(const SplineCageData& cage, std::string* outError = nullptr);
 SplineCageData mergeSplineCages(std::span<const SplineCageData> parts);
+// Consume source cell plans after any per-owner keys have been captured.
+SplineCageData mergePatchSources(std::span<SplineCageData> sources);
 
 // Editable connections retain authored IDs wherever possible. Generated
 // sources use stable prefixes instead. Both remap the same indexed cage.
@@ -212,22 +213,12 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
                                    bool reused,
                                    DirectExtrusionSurface& outSurface);
 
-bool buildPlanarExtrusion(const SplineCageData& profile,
-                          const ExtrudeGenOptions& opts,
-                          const ExtrusionPlan* cachedPlan,
-                          DirectExtrusionResult& out,
-                          std::string* outError = nullptr);
-
-bool buildOrderedExtrusion(const SplineCageData& profile,
-                           const ExtrudeGenOptions& opts,
-                           DirectExtrusionResult& out,
-                           std::string* outError = nullptr);
-
 bool generateSplineCage(const GeneratorParams& params,
                         std::span<const SplineCageData> inputs,
                         GeneratorOutput& out,
                         std::string* outError = nullptr,
-                        const std::vector<const ExtrusionPlan*>* cachedPlans = nullptr);
+                        std::span<const ExtrusionPlan* const> cachedPlans = {},
+                        ExtrusionPlan* retainPlan = nullptr);
 
 // Scene-metre wrapper matching former cad::buildPwaCage() (scales inputs x1000, outputs x0.001).
 // Populates outCageMeters with transient sourceCells metadata (gridKind/hasPlanar/planar).

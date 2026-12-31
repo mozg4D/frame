@@ -1729,18 +1729,7 @@ bool extractCells(const std::vector<ExNode>& rawNodes,
             }
         };
         std::unordered_map<BinKey, std::unordered_map<i64, std::vector<u32>>, BinHash> planeGrid;
-        const Vec3d origin = G.edges[0].cp[0];
-        bool axisPlane = false;
-        for (int k = 0; k < 3; ++k) {
-            const f64 ref = vecAxis(origin, k);
-            bool allSame = true;
-            for (const auto& e : G.edges) {
-                for (int c = 0; c < 4; ++c) if (vecAxis(e.cp[c], k) != ref) { allSame = false; break; }
-                if (!allSame) break;
-            }
-            if (allSame) { axisPlane = true; break; }
-        }
-
+        const bool axisPlane = axisAlignedProfile(G.edges.size(), [&](size_t i) { return G.edges[i].cp.data(); });
         std::array<Vec3d, 8> pairPts{};
         for (u32 v = 0; v < static_cast<u32>(G.adj.size()); ++v) {
             const auto& inc = G.adj[v];
@@ -2960,6 +2949,10 @@ void nestPlanarRegions(std::vector<PlanarNestRegion>& regions,
 std::vector<SplineCell> resolveCageCells(const SplineCageData& cage) {
     ResolveResult res;
     if (!resolveCage(cage, {}, res, nullptr)) return {};
+    return takeCageCells(std::move(res));
+}
+
+std::vector<SplineCell> takeCageCells(ResolveResult&& res) {
     std::vector<SplineCell> out;
     out.reserve(res.fills.size());
     for (auto& f : res.fills) {

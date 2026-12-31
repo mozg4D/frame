@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -262,7 +263,7 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
 
 
 // Compile once from the pre-drag cage. Reject an ambiguous source, a
-// different published tier or a topology that cannot use bounded jobs.
+// different published tier or a topology without matching incidence rows.
 bool RmfRibbonDrag::begin(const SplineCageData& before, std::span<const u32> affected,
                           const Mat4d& toPatch, const SplinePatchOptions& options,
                           const CanonicalMesh& mesh, const RmfRibbonLayout* layout) {
@@ -292,7 +293,7 @@ bool RmfRibbonDrag::begin(const SplineCageData& before, std::span<const u32> aff
     const auto& full = *layout;
     if (full.baseEdgeCount != before.segments.size() || full.aliasCount != mesh.positions.size()) return false;
 
-    fast_patch::IncidentJobs jobs;
+    auto& jobs = fast_patch::IncidentJobs::begin();
     std::unordered_set<u32> changed(affected.begin(), affected.end());
     for (u32 e = 0; e < full.baseEdgeCount; ++e) {
         const auto& seg = before.segments[e];
@@ -312,10 +313,12 @@ bool RmfRibbonDrag::begin(const SplineCageData& before, std::span<const u32> aff
     sourceVertices = static_cast<u32>(before.vertices.size());
     sourceEdges = full.baseEdgeCount;
     plan.mode = options.mode;
-    plan.cellCount = jobs.cellCount;
+    plan.cellCount = static_cast<u32>(jobs.cells.size());
     plan.aliasCount = jobs.aliasCount;
-    plan.cellDefs.reserve(plan.cellCount * 8u);
-    plan.aliasTasks.reserve(plan.aliasCount * 4u);
+    if (plan.cellCount > plan.cellDefs.max_size() / 8u || plan.aliasCount > plan.aliasTasks.max_size() / 4u)
+        return false;
+    plan.cellDefs.reserve(static_cast<size_t>(plan.cellCount) * 8u);
+    plan.aliasTasks.reserve(static_cast<size_t>(plan.aliasCount) * 4u);
 
     // Affected cells also read stationary rails. Remap all their controls,
     // keeping the original orientation and boundary sample counts.
@@ -325,9 +328,8 @@ bool RmfRibbonDrag::begin(const SplineCageData& before, std::span<const u32> aff
         if (added) vertices.push_back(vi);
         return it->second;
     };
-    std::sort(jobs.cells, jobs.cells + jobs.cellCount);
-    for (u32 c = 0; c < jobs.cellCount; ++c) {
-        const auto* row = full.cellDefs.data() + 8u * jobs.cells[c];
+    for (u32 c = 0; c < plan.cellCount; ++c) {
+        const auto* row = full.cellDefs.data() + 8ull * jobs.cells[c].id;
         if (row[0] < 2 || row[0] > 5) return false;
         plan.cellDefs.insert(plan.cellDefs.end(), row, row + 8);
         for (u32 j = 0; j < row[0]; ++j) {
@@ -349,27 +351,32 @@ bool RmfRibbonDrag::begin(const SplineCageData& before, std::span<const u32> aff
     plan.cageVerts.resize(vertices.size());
     plan.cageEdges.resize(edges.size() * (plan.mode == SplinePatchMode::Organic ? 6u : 2u));
     points.resize(vertices.size());
+    const u32 lookup = lookupRows(plan.aliasCount);
+    if (vertices.size() > UINT32_MAX - lookup) return false;
     u32 size = static_cast<u32>(vertices.size());
     for (auto& e : edges) {
         e.start = size;
-        if (e.count < 1u || e.count > 0x00ffffffu - size) return false;
+        if (!e.count || e.count - 1u > UINT32_MAX - lookup - size) return false;
         size += e.count - 1;
     }
-    boundary.resize(size);
-    for (u32 c = 0; c < jobs.cellCount; ++c) {
-        const u32 ci = jobs.cells[c], first = full.jobOffsets[2u * ci], end = full.jobOffsets[2u * ci + 2u];
+    if (lookup + size > boundary.max_size()) return false;
+    boundary.resize(lookup + size);
+    auto bytes = std::as_writable_bytes(std::span(boundary).first(lookup));
+    for (u32 c = 0; c < plan.cellCount; ++c) {
+        const auto& cell = jobs.cells[c];
+        const u32 ci = cell.id, first = cell.firstAlias, end = first + cell.aliases;
         if (end <= first || end > full.aliasCount) return false;
         if (!ranges.empty() && ranges.back().first + ranges.back().count == first) ranges.back().count += end - first;
         else ranges.push_back({first, end - first});
         for (u32 i = first; i < end; ++i) {
-            const u32* src = full.aliasTasks.data() + 4u * i;
+            const u32* src = full.aliasTasks.data() + 4ull * i;
             if ((src[0] & 0x7fffffffu) != ci) return false;
             u32 point = 0;
             const u32 v = src[1];
             if (v < sourceVertices) {
                 const auto it = localVertex.find(v);
                 if (it == localVertex.end()) return false;
-                point = 1u + it->second;
+                point = lookup + it->second;
             } else if (v < full.boundaryVertCount) {
                 const auto it = std::upper_bound(full.edgeVertOffset.begin(), full.edgeVertOffset.end(), v);
                 if (it == full.edgeVertOffset.begin()) return false;
@@ -379,17 +386,22 @@ bool RmfRibbonDrag::begin(const SplineCageData& before, std::span<const u32> aff
                 const auto& e = edges[found->second];
                 const u32 offset = v - full.edgeVertOffset[id];
                 if (offset >= e.count - 1u) return false;
-                point = 1u + e.start + offset;
+                point = lookup + e.start + offset;
             }
-            plan.aliasTasks.insert(plan.aliasTasks.end(), {c | (point << 8), i, src[2], src[3]});
+            const auto alias = plan.aliasTasks.size() / 4u;
+            std::memcpy(bytes.data() + sizeof(u32) * alias, &point, sizeof(point));
+            plan.aliasTasks.insert(plan.aliasTasks.end(), {c, i, src[2], src[3]});
         }
     }
-    if (plan.aliasTasks.size() != 4u * plan.aliasCount) return false;
+    if (plan.aliasTasks.size() != 4ull * plan.aliasCount) return false;
     if (plan.mode == SplinePatchMode::Cad) {
-        const u32 tail = 4u * plan.aliasCount, start = tail + 2u * plan.edgeCount;
-        plan.aliasTasks.resize((start + size - vertices.size() + 3u) & ~size_t(3));
+        const size_t tail = plan.aliasTasks.size();
+        const u64 start = tail + 2ull * plan.edgeCount;
+        const u64 end = start + size - vertices.size();
+        if (end > UINT32_MAX || end > plan.aliasTasks.max_size() - 3u) return false;
+        plan.aliasTasks.resize((static_cast<size_t>(end) + 3u) & ~size_t(3));
         for (u32 i = 0; i < edges.size(); ++i) {
-            plan.aliasTasks[tail + 2*i] = start + edges[i].start - static_cast<u32>(vertices.size());
+            plan.aliasTasks[tail + 2*i] = static_cast<u32>(start + edges[i].start - vertices.size());
             plan.aliasTasks[tail + 2*i + 1] = edges[i].count;
         }
     }
@@ -397,6 +409,7 @@ bool RmfRibbonDrag::begin(const SplineCageData& before, std::span<const u32> aff
 }
 
 bool RmfRibbonDrag::update(const SplineCageData& current) {
+    const u32 lookup = lookupRows(plan.aliasCount);
     if (current.vertices.size() != sourceVertices || current.segments.size() != sourceEdges ||
         plan.cellCount == 0 || plan.edgeCount == 0) return false;
     auto pack = [](Vec3d v, u32 i = 0u) -> Vec4f {
@@ -404,7 +417,7 @@ bool RmfRibbonDrag::update(const SplineCageData& current) {
     };
     for (u32 i = 0; i < vertices.size(); ++i) {
         points[i] = (relative.transformPoint(current.vertices[vertices[i]].pos) - origin) * 1000.0;
-        boundary[i] = plan.cageVerts[i] = pack(points[i]);
+        boundary[lookup + i] = plan.cageVerts[i] = pack(points[i]);
     }
     std::vector<fast_patch::EdgeArcSample> samples;
     for (u32 i = 0; i < edges.size(); ++i) {
@@ -429,7 +442,7 @@ bool RmfRibbonDrag::update(const SplineCageData& current) {
             for (u32 j = 1; j < e.count; ++j)
                 plan.aliasTasks[start + j - 1] = std::bit_cast<u32>(static_cast<f32>(samples[j].t));
         }
-        for (u32 j = 1; j < e.count; ++j) boundary[e.start + j - 1] = pack(samples[j].position);
+        for (u32 j = 1; j < e.count; ++j) boundary[lookup + e.start + j - 1] = pack(samples[j].position);
     }
     ready = true;
     return true;

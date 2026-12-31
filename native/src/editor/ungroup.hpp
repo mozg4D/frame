@@ -141,6 +141,38 @@ enum class ParentResult : uint32_t { Invalid, Unchanged, Changed };
 ParentResult changeParent(std::span<const ParentFrame> source, std::span<const ParentFrame> destination,
                           ParentChange& change);
 
+// Row indices refer to the current visible projection. A selection anchor
+// lives in the host as an owner ID, so a fold, delete or reorder cannot make
+// a subsequent Shift select an unrelated row at the old index.
+struct BrowserClick {
+    uint32_t first, after;
+    uint32_t retain, toggle, setAnchor;
+};
+BrowserClick browserClick(uint32_t count, uint32_t row, uint32_t anchor,
+                          bool shift, bool ctrl, bool selected);
+
+enum class BrowserKey : uint32_t { Up, Down, Home, End, Left, Right };
+struct BrowserNavigation {
+    enum Action : uint32_t { None, Select, Parent, Child, Fold };
+    Action action = None;
+    uint32_t row = noParent;
+};
+BrowserNavigation navigateBrowser(BrowserKey key, uint32_t row, uint32_t count,
+                                  bool hasChildren, bool folded);
+int32_t browserDropZone(double offset, double height, bool hasChildren);
+
+namespace comp_sel { enum class SetOp : uint8_t; }
+struct BrowserMarquee {
+    double left, top, right, bottom;
+    bool tags;
+    static BrowserMarquee clip(double x, double y, double px, double py,
+                                double width, double height, bool allowTags);
+    bool hits(double x0, double y0, double x1, double y1) const;
+    comp_sel::SetOp operation(bool shift, bool ctrl) const;
+    struct Span { uint32_t first, after; };
+    Span tagRange(double clipRight, double width, double pan, uint32_t count) const;
+};
+
 // Resolve object selection in authoring order, independent of request order.
 // Replace takes the first request as focus. Toggle takes a clicked row
 // followed by the previous selection. The first remaining row gets focus

@@ -12,13 +12,6 @@
 namespace frame::editor::ai_detail {
 namespace {
 
-bool mat4dAllFinite(const Mat4d& m) {
-    for (f64 v : m.m) {
-        if (!std::isfinite(v)) return false;
-    }
-    return true;
-}
-
 // The GPU consumes millimetres. The four columns are packed once in their
 // destination scalar types and viewed directly by the upload adapter.
 CommandResult uploadGeometry(HostEffectContext& fx, u32 slot, hash::FrameValue params,
@@ -1386,7 +1379,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     const auto d = SceneFrame::fromMm(delta.delta).metres();
                     const auto next = Mat4d::mulAffine(d, world);
                     localDelta = Mat4d::mulAffine(inv, next);
-                    if (!mat4dAllFinite(localDelta)) return {false, "Component transform overflow", {}, "INVALID_ARGUMENT"};
+                    if (!localDelta.finite()) return {false, "Component transform overflow", {}, "INVALID_ARGUMENT"};
                     changed = true;
                     st = measure(next);
                 }
@@ -2070,7 +2063,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }), pNums, iNums);
             }
             const Mat4d meshPivot = polygonBoundsPivot(pNums, 0.001);
-            if (!mat4dAllFinite(meshPivot)) return {false, "Mesh pivot is not finite", {}, "INVALID_ARGUMENT"};
+            if (!meshPivot.finite()) return {false, "Mesh pivot is not finite", {}, "INVALID_ARGUMENT"};
             CanonicalMesh cm{};
             cm.name = nm;
             cm.positions.resize(cplan.vertexCount);
@@ -3041,7 +3034,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     return {false, "Invalid spline segment reference"};
                 }
             }
-            const auto topo = spline_ops::buildCageTopology(next.cage);
+            const auto topo = spline_ops::buildCageTopology(next.cage, {}, spline_ops::CageDetails::Border);
             spline_ops::BorderOpPlan bplan{};
             std::string berr;
             const auto bst = spline_ops::planSplineBorder(topo.view(), morphLocked, true, en, segs, bplan, &berr);

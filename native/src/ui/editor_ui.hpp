@@ -437,8 +437,8 @@ public:
         Textures,
     };
     SelectionArea selectionArea() const { return selectionArea_; }
-    const std::unordered_set<u32>& selectedMaterials() const { return selectedMaterials_; }
-    void          setSelectedMaterials(std::unordered_set<u32> s) { selectedMaterials_ = std::move(s); }
+    std::span<const u32> selectedMaterials() const { return selectedMaterials_; }
+    void clearSelectedMaterials() { selectedMaterials_.clear(); }
     void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
     void          syncActiveMaterialToSelection(const SceneStore& scene);
     EntityId      uvViewerTarget() const { return uvViewerTarget_; }
@@ -812,13 +812,14 @@ private:
     bool     browserCopyAtPress_ = false;
     EntityId browserDragEntity_  = EntityId::invalid();
     std::vector<EntityId> browserDragRoots_;
+    std::unordered_set<u32> browserRootHandles_;
     f32      browserDragStartX_  = 0.0f;
     f32      browserDragStartY_  = 0.0f;
     u32      browserDropRowOff_  = kInvalidU32;
     int      browserDropZone_    = 0; // -1=before sibling, 0=reparent into child, +1=after sibling
     bool     browserDropToRoot_  = false;
     bool     browserDragAutoScrollSuppressed_ = false;
-    u32      browserAnchorRow_   = kInvalidU32; // For Shift-range selection in Objects Browser!
+    EntityId browserAnchor_       = EntityId::invalid();
     Vec4f    lastBrowserRect_{};
     Vec4f    lastPanelsRect_{};
     Vec4f    lastTabstripRect_{};
@@ -868,15 +869,13 @@ private:
         Vec4f    rectPx{};
     };
     std::vector<RowMatTagHitRect> lastRowMatTagRects_;
-    std::vector<std::pair<u32, Vec4f>> lastMatCardRects_;
     std::vector<std::pair<u32, Vec4f>> lastMatCardNameRects_;
     bool                  matMarqueeActive_     = false;
     f32                   matMarqueeStartX_     = 0.0f;
     f32                   matMarqueeStartY_     = 0.0f;
     bool                  matMarqueeAdd_        = false;
-    bool                  matMarqueeToggle_     = false;
-    std::unordered_set<u32> matMarqueePrevSel_;
-    u32                   matMarqueePrevActive_ = 0u;
+    bool                  matMarqueeMoved_      = false;
+    std::vector<u32> matMarqueePrevSel_;
     SelectionArea         selectionArea_        = SelectionArea::Objects;
     u64                   lastSyncedSelRev_     = 0u;
     EntityId              uvViewerTarget_       = EntityId::invalid();
@@ -897,12 +896,14 @@ private:
 
     // Objects Browser rectangle marquee selection (live preview + Escape cancel restores prior selection!)
     bool                  browserMarqueeActive_  = false;
+    bool                  browserMarqueeMoved_   = false;
     f32                   browserMarqueeStartX_  = 0.0f;
     f32                   browserMarqueeStartY_  = 0.0f;
     bool                  browserMarqueeAdd_     = false;
     bool                  browserMarqueeToggle_  = false;
     bool                  browserMarqueeAutoScrollSuppressed_ = false;
     std::vector<EntityId> browserMarqueePrevSel_;
+    void cancelBrowserMarquee(SceneStore& scene);
     EntityId              browserMarqueePrevPrimary_ = EntityId::invalid();
     SelectedTagKind       browserMarqueePrevTagKind_ = SelectedTagKind::None;
     EntityId              browserMarqueePrevTagOwner_ = EntityId::invalid();
@@ -974,7 +975,7 @@ private:
     // Material Editor & Materials Shelf / Textures state
     u32 activeMaterial_ = 0;
     u32 activeMapSlot_  = 0;
-    std::unordered_set<u32> selectedMaterials_;
+    std::vector<u32> selectedMaterials_;
     u32 materialAnchor_     = kInvalidU32;
     u32 renameMatIdx_       = kInvalidU32;
     u32 renameMorphPoseIdx_ = kInvalidU32;

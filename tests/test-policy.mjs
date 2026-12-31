@@ -469,6 +469,7 @@ export async function runBrowserSuite(suiteName, stages, {
   };
 
   const makePoolHelpers = (stage) => ({
+    headless,
     serve: async () => {
       const s = await ensureSession();
       return {url: s.url, close: async () => {}};

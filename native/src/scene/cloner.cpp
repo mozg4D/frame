@@ -261,7 +261,7 @@ ClonerPlacements::ClonerPlacements(const ClonerParams& p, u32 total, u32 first, 
     }
 }
 
-Mat4d ClonerPlacements::next(const Mat4d* sample) {
+bool ClonerPlacements::next(const Mat4d& source, Mat4d& out, const Mat4d* sample) {
     const auto& p = params_;
     const u32 i = index_;
     index_ += stride_;
@@ -283,32 +283,34 @@ Mat4d ClonerPlacements::next(const Mat4d* sample) {
         const Vec3d center{p.radius * c, 0, p.radius * s};
         localM = p.alignToCircle ? placementFrame(center, {-s, 0, c}) : Mat4d::translation(center);
     }
-    if (!random_) return localM;
-    auto randSym = [&]() -> f64 {
-        seed_ = seed_ * 1664525u + 1013904223u;
-        return static_cast<f64>(seed_) / 2147483648.0 - 1.0;
-    };
-    const f64 rx = randSym() * p.randomAngleDeg.x * (kPiD / 180.0);
-    const f64 ry = randSym() * p.randomAngleDeg.y * (kPiD / 180.0);
-    const f64 rz = randSym() * p.randomAngleDeg.z * (kPiD / 180.0);
-    Mat4d variation = Mat4d::mulAffine(Mat4d::mulAffine(Mat4d::rotationX(rx), Mat4d::rotationY(ry)), Mat4d::rotationZ(rz));
-    const f64 sx0 = std::max(1e-6, 1.0 + randSym() * p.randomScale.x / 100.0);
-    const f64 sy0 = std::max(1e-6, 1.0 + randSym() * p.randomScale.y / 100.0);
-    const f64 sz0 = std::max(1e-6, 1.0 + randSym() * p.randomScale.z / 100.0);
-    const f64 sx = sx0;
-    const f64 sy = p.uniformScale ? sx0 : sy0;
-    const f64 sz = p.uniformScale ? sx0 : sz0;
-    for (int c = 0; c < 3; ++c) {
-        variation.m[0 + c] *= sx;
-        variation.m[4 + c] *= sy;
-        variation.m[8 + c] *= sz;
+    if (random_) {
+        auto randSym = [&]() -> f64 {
+            seed_ = seed_ * 1664525u + 1013904223u;
+            return static_cast<f64>(seed_) / 2147483648.0 - 1.0;
+        };
+        const f64 rx = randSym() * p.randomAngleDeg.x * (kPiD / 180.0);
+        const f64 ry = randSym() * p.randomAngleDeg.y * (kPiD / 180.0);
+        const f64 rz = randSym() * p.randomAngleDeg.z * (kPiD / 180.0);
+        Mat4d variation = Mat4d::mulAffine(Mat4d::mulAffine(Mat4d::rotationX(rx), Mat4d::rotationY(ry)), Mat4d::rotationZ(rz));
+        const f64 sx0 = std::max(1e-6, 1.0 + randSym() * p.randomScale.x / 100.0);
+        const f64 sy0 = std::max(1e-6, 1.0 + randSym() * p.randomScale.y / 100.0);
+        const f64 sz0 = std::max(1e-6, 1.0 + randSym() * p.randomScale.z / 100.0);
+        const f64 sx = sx0;
+        const f64 sy = p.uniformScale ? sx0 : sy0;
+        const f64 sz = p.uniformScale ? sx0 : sz0;
+        for (int c = 0; c < 3; ++c) {
+            variation.m[0 + c] *= sx;
+            variation.m[4 + c] *= sy;
+            variation.m[8 + c] *= sz;
+        }
+        localM = Mat4d::mulAffine(localM, variation);
+        localM.m[12] += randSym() * p.randomPos.x;
+        localM.m[13] += randSym() * p.randomPos.y;
+        localM.m[14] += randSym() * p.randomPos.z;
+        seed_ = skipMul_ * seed_ + skipAdd_;
     }
-    localM = Mat4d::mulAffine(localM, variation);
-    localM.m[12] += randSym() * p.randomPos.x;
-    localM.m[13] += randSym() * p.randomPos.y;
-    localM.m[14] += randSym() * p.randomPos.z;
-    seed_ = skipMul_ * seed_ + skipAdd_;
-    return localM;
+    out = Mat4d::mulAffine(localM, source);
+    return out.finite();
 }
 
 } // namespace frame

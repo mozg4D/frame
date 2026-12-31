@@ -973,7 +973,7 @@ export async function atomicDisplayBoundsChecks({
       movingMeshes: () => null, replicaDisplay: () => null, splineShown: () => false, splineBounds: () => null,
       panX: 0, panY: 0, zoom: 1,
       canvas: { clientWidth: 100, getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }) },
-      cameraFocal: () => 1, inverseView: p => p,
+      perspectiveFov: 90, cameraFocal: () => 1, inverseView: p => p,
       renderer: { boxSelection: null },
       elementMode: 'object', shadingMode: 'solid', elementIds: { object: 0 }, FrameWasmCore, shadingInfo: () => FrameWasmCore.viewShading(0),
     };

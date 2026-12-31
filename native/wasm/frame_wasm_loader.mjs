@@ -32,7 +32,7 @@ export async function createActualBrowserFrameWasmBridge(runtime=WebAssembly, ht
 }
 
 function workerApi(html,mod) {
-  const factory=section(html,'function createWorkerWasmRuntime(mod)','function createWasmAffineTransform');
+  const factory=section(html,'function createWorkerWasmRuntime(mod)','function createSplineEditorHelpers');
   const worker=section(html,'function requireWasm()','self.onmessage =',html.indexOf('<script id="frame-boolean-worker"'));
   const run=new Function('mod','postMessage',factory+'\nconst rt=createWorkerWasmRuntime(mod);\n'+worker+
     '\nreturn {handleRun,runPlanarBoolean,prepareOperandWasm};');

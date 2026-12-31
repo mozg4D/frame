@@ -924,9 +924,7 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
         const f64 angle = gizmo_math::evalRotateAngleRad(
             rotTrack_, mouseX, mouseY, startUiScale_, useQuantize, pivPx);
         lastRotateAngleDeg_ = angle * (180.0 / kPiD);
-        const Mat4d toP   = Mat4d::translation(startPivotWorld_);
-        const Mat4d fromP = Mat4d::translation(-startPivotWorld_);
-        outWorldDelta = Mat4d::mulAffine(toP, Mat4d::mulAffine(Mat4d::rotationAxisAngle(axisDir, angle), fromP));
+        outWorldDelta = Mat4d::rotationAbout(axisDir, angle, startPivotWorld_);
         lastValidWorldDelta_ = outWorldDelta;
         deltaValid = std::abs(angle) > 1e-10;
         break;

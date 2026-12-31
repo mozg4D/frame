@@ -953,7 +953,7 @@ async function main() {
             assertCloseArray(asymAreas.sample(first, 16, 0), expected, 1e-11, 'High-offset surface range');
         }
 
-        // Reflected+nonuniform target + non-identity Cloner + random PSR through Mode 5 clonerPlacements (crossing 256 boundary)
+        // Reflected+nonuniform target + non-identity Cloner + random PSR through Mode 5 clonerPlacements
         const psrParams = {
             type: 'object', seed: 0,
             'random position x': 3.5, 'random position y': -2.0, 'random position z': 1.25,
@@ -972,9 +972,18 @@ async function main() {
                 },
             };
             const next = core.clonerPlacements(psrParams, dist, first, stride);
+            const leaf = Float64Array.of(-1.5,0,0,0, .25,1,0,0, 0,0,.5,0, 17,23,41,1);
+            const composed = core.clonerPlacements(psrParams, dist, first, stride, leaf);
             for (let idx = first; idx < 600; idx += stride) {
                 const actual = next();
                 const expected = refApplyPsr(refSurfaceFrame(targetWorld, clonerWorld, full600.subarray(idx * 6, idx * 6 + 6)), psrParams, idx);
+                const row = composed();
+                for(let axis=0;axis<3;++axis){
+                    assert.equal(row[axis],actual[axis]*-1.5);
+                    assert.equal(row[axis+4],actual[axis]*.25+actual[axis+4]);
+                    assert.equal(row[axis+8],actual[axis+8]*.5);
+                    assert.equal(row[axis+12],actual[axis]*17+actual[axis+4]*23+actual[axis+8]*41+actual[axis+12]);
+                }
                 assertCloseArray(actual, expected, 1e-10, `Mode 5 surface frame + PSR stride=${stride} idx=${idx}`);
             }
         }
@@ -2153,14 +2162,41 @@ async function main() {
                 offsets[3] = 3 + 256 * 128;
                 assert.equal(core.fastPatchJobs(fp, spread, [e0]).ranges.length, 1024);
                 offsets[3]++;
-                assert.equal(core.fastPatchJobs(fp, spread, [e0]), null, 'Oversized uniform lists use a full pass');
+                const extended = core.fastPatchJobs(fp, spread, [e0]);
+                assert.equal(extended.ranges.length, 4 * 257);
+                assert.deepEqual(Array.from(extended.ranges.slice(-4)), [7 + 256 * 128, 0, 3 + 256 * 128, 1]);
+                assert.equal(core.fastPatchJobs(fp, {...spread, storageWords: 4 + 4 * 256}, [e0]), null, 'Respect actual GPU binding size');
+                offsets[3] = 3 + 65536 * 128 + 1;
+                assert.equal(core.fastPatchJobs(fp, spread, [e0]).ranges.length, 4 * 65537, 'More ranges than one dispatch dimension');
+                {
+                    const count = 1400, sequence = Array.from({length:count}, (_,i)=>i);
+                    const map = new Map(sequence.map(i => [i,i]));
+                    const endpoints = Uint32Array.from(sequence.flatMap(i=>[i,i+1]));
+                    const incidence = {starts: Uint32Array.from([...sequence,count]), cells: Uint32Array.from(sequence),
+                        offsets: Uint32Array.from([...sequence,count].flatMap(i=>[140*i,260*i]))};
+                    const topology = {edgeEndpoints:endpoints, edgeMap:map, controlStamp:3};
+                    const wide = {...lod, gpuCellCount:count+1, incidence};
+                    const result = core.fastPatchJobs(topology, wide, [count-1,...sequence,count-1]);
+                    assert.equal(result.edges.length,count);
+                    assert.equal(result.verts.length,count+1);
+                    assert.deepEqual([...result.edges],sequence,'Deduplicate unsorted controls in authored order');
+                    assert.deepEqual([...result.cells],sequence,'Authored order independent of gesture order');
+                    assert.equal(result.aliases,140*count);
+                    assert.equal(result.ranges.length,12*count);
+                    assert.deepEqual([...result.ranges.slice(-4)],[140*(count-1)+256,0,260*(count-1)+256,4]);
+                    assert.equal(core.fastPatchJobs(topology, {...wide,gpuCellCount:count},sequence), null);
+                }
                 const reuseArg = { jobs: { edges: [0, 2], cells: [0] }, lod: coldGot };
                 const reuseGot = core.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true, reuse: reuseArg });
                 checkPlan(reuseGot, 'cold', d2, average);
                 const heCold = core.fastPatchHardEdges(d2, res2.fills, coldGot.edgeMap, coldGot.edgeSubdivs, coldGot.edgeVertOffset, coldGot.edgeEndpoints, null);
                 const hePart = core.fastPatchHardEdges(d2, res2.fills, coldGot.edgeMap, coldGot.edgeSubdivs, coldGot.edgeVertOffset, coldGot.edgeEndpoints, reuseArg);
                 assertBitExact(heCold, coldGot.patchHardEdges, 'fastPatchHardEdges cold');
-                assertBitExact(hePart, coldGot.patchHardEdges, 'fastPatchHardEdges partial reuse');
+                assert.strictEqual(hePart, coldGot.patchHardEdges, 'Unchanged fans retain their original typed row');
+                const args = [shifted, res2.fills, coldGot.edgeMap, coldGot.edgeSubdivs, coldGot.edgeVertOffset, coldGot.edgeEndpoints];
+                for (const host of [core, loader])
+                    assertBitExact(host.fastPatchHardEdges(...args, reuseArg), host.fastPatchHardEdges(...args),
+                        'A changed seam is recomputed with both owners');
             }
 
             // Real 2,304-cell CAD input with reversed boundary spans.
@@ -2186,6 +2222,24 @@ async function main() {
                 const average = meanOuterDiagonal(uData, uResolved.fills);
                 assert.ok(average > 29.729018965978355, 'The older first-endpoint estimate missed an extreme vertex');
                 checkPlan(bFpWasm.res, 'unique', uData, average);
+                const plan = bFpWasm.res, lod = {...plan, controlStamp: 1};
+                const middle = plan.cageVertIds[Math.floor(plan.cageVertIds.length / 2)];
+                const incident = Object.keys(uData.segments).filter(key => {
+                    const e = uData.segments[key];
+                    return e.a === middle || e.b === middle;
+                });
+                const jobs = core.fastPatchJobs(lod, lod, incident);
+                assert.ok(jobs?.cells.length > 0 && jobs.cells.length < uResolved.fills.length);
+                const args = [uData, uResolved.fills, plan.edgeMap, plan.edgeSubdivs, plan.edgeVertOffset, plan.edgeEndpoints];
+                const p = uData.vertices[middle], height = p[1];
+                try {
+                    for (const offset of [.1, 4.4, 0]) {
+                        p[1] = height + offset;
+                        const hard = core.fastPatchHardEdges(...args, {jobs, lod});
+                        assertBitExact(hard, core.fastPatchHardEdges(...args), 'Sparse angular fans match all 2,304 cells');
+                        lod.patchHardEdges = hard;
+                    }
+                } finally { p[1] = height; }
                 results.push({ name: 'FastPatch Topology (2,304 cells)', wasmMs: bFpWasm.ms });
             }
 
@@ -2728,17 +2782,22 @@ async function main() {
                 assert.deepEqual(result.data, gotCore.data, `${label} ${host} topology and authored data`);
             }
         }
-        // planarExtrusion / orderedExtrusion / reusePlanarExtrusion + eviction
+        // Single and multi-profile requests share the same generator and byte-budgeted cache.
         {
-            const pRes = core.planarExtrusion(sq, { offset: 25 });
-            assert.ok(pRes && pRes.profileToken > 0 && pRes.surface.indices.length === 36, 'planarExtrusion square');
+            const pRes = core.generateSplineCage('extrude', [sq], { offset: 25 }, null, true);
+            assert.ok(pRes && pRes.profileToken > 0 && pRes.surface.indices.length === 36, 'direct Extrude square');
+            assert.deepEqual(Array.from(pRes.parameters), Array(12).fill(1), 'explicit bottom, top and rail parameters');
+            for (let n = 0; n < 12; n++) {
+                const profile = core.splinePrimitive('square', { 'side 1': 17+n, 'side 2': 18 }, true).data;
+                core.generateSplineCage('extrude', [profile], { offset: 25 }, null, true);
+            }
             const reused = core.reusePlanarExtrusion(pRes.profileToken, { offset: -15 });
-            assert.ok(reused && reused.surface.report.profileReused === true && reused.surface.indices.length === 36, 'reusePlanarExtrusion');
-            core.extrusionPlanFree(pRes.profileToken);
-            assert.equal(core.reusePlanarExtrusion(pRes.profileToken, { offset: 10 }), null, 'freed extrusion plan returns null');
-            const oRes = core.orderedExtrusion(sq, { offset: 12 });
-            assert.ok(oRes && oRes.parameters.length > 0 && oRes.surface.indices.length === 36, 'orderedExtrusion square');
-            core.extrusionPlanFree(oRes.profileToken);
+            assert.ok(reused && reused.surface.report.profileReused === true && reused.surface.indices.length === 36, 'reuse after many small profiles');
+            const rebuilt = core.generateSplineCage('extrude', [sq], { offset: -15 }, null, true);
+            assert.deepEqual(Array.from(reused.top), Object.entries(rebuilt.data.vertices).filter(([id]) => id.startsWith('top:')).flatMap(([,p]) => p));
+            for (const key of ['vertices', 'indices', 'patchHardEdges']) assert.deepEqual(reused.surface[key], rebuilt.surface[key]);
+            assert.equal(core.reusePlanarExtrusion(0xffffffff, { offset: 10 }), null, 'missing plan');
+            assert.equal(core.reusePlanarExtrusion(pRes.profileToken, { offset: 10, 'start fillet': 1 }), null, 'filleted cap requires a full build');
             // Multi-profile LRU reuse must preserve distinct cached plans without aliasing.
             const lruSq = core.splinePrimitive('square', { 'side 1': 100, 'side 2': 100 },true).data;
             const lruCirc = core.splinePrimitive('circle', { diameter: 100 },true).data;
@@ -2824,13 +2883,13 @@ async function main() {
         const bAffJs = bench(() => jsAffine(dstJs64, src, mat, N));
         const bAffWasm = bench(() => core.affineTransform(src, mat, true, dstW64, 0));
         loader.affineTransform(src, mat, true, dstL64, 0);
-        assertBitExact(dstW64, dstJs64, 'SIMD128 affineTransform Float64 vs scalar JS');
-        assertBitExact(dstL64, dstJs64, 'SIMD128 affineTransform loader vs scalar JS');
+        assertBitExact(dstW64, dstJs64, 'Shared affineTransform Float64 vs scalar JS');
+        assertBitExact(dstL64, dstJs64, 'Shared affineTransform loader vs scalar JS');
         const dstJs32 = new Float32Array(30 + 6), dstW32 = new Float32Array(30 + 6);
         dstJs32.fill(-7); dstW32.fill(-7);
         jsAffine(dstJs32, src.subarray(0, 30), mat, 10, 6);
         core.affineTransform(src.subarray(0, 30), mat, false, dstW32, 6);
-        assertBitExact(dstW32, dstJs32, 'SIMD128 affineTransform Float32 + destinationOffset');
+        assertBitExact(dstW32, dstJs32, 'Shared affineTransform Float32 + destinationOffset');
         results.push({ name: 'SIMD128 Affine Transform (50k v)', jsMs: bAffJs.ms, wasmMs: bAffWasm.ms });
     }
 
@@ -3115,27 +3174,38 @@ async function main() {
                 assert.throws(() => core.surfaceRecognize(positions, indices, { uv, patches }));
             }
 
-            const recBox = core.surfaceRecognize(box.positions, box.indices, {});
-            assert.ok(recBox.data && Object.keys(recBox.data.vertices).length === 8 && Object.keys(recBox.data.segments).length === 12,
-                'surfaceRecognize cube -> 8 verts, 12 segments');
+            const recBox = core.surfaceRecognize(box.positions, box.indices);
+            const [[data]] = recBox.batches;
+            assert.ok(!recBox.faceted && !recBox.remainder &&
+                Object.keys(data.vertices).length === 8 && Object.keys(data.segments).length === 12,
+                'surfaceRecognize validates and batches a cube');
             const wasmMs3a = performance.now() - t0;
             {
-                // Keep original first-use vertex order and 1-based GPU source corners.
+                // A valid sheet and an independent non-manifold component.
+                // Check real partial conversion, original row order and GPU source corners.
                 for (const T of [Float32Array, Float64Array]) {
-                    const xyz = new T([0,0,0, 1,0,0, 1,1,1/7, 0,1,0, 0,2,1, 1,2,1]);
-                    const idx = new Uint32Array([0,1,2, 2,3,0, 3,2,4]);
-                    const r = core.surfaceRecognize(xyz, idx, { accepted: Uint8Array.of(1,0,0), sourceCorners: true });
+                    const xyz = new T([0,0,0, 5,0,0, 5,5,0, 0,5,0, 10,0,0, 12,0,0, 10,2,0, 10,-2,0, 10,0,1/7]);
+                    const idx = Uint32Array.of(0,1,2, 0,2,3, 4,5,6, 5,4,7, 4,5,8);
+                    const uv = T === Float32Array ? Float32Array.from(idx, (id,i) => i / 16) : null;
+                    const corners = uv && new Float32Array(idx.length*2);
+                    if (corners) for (const [i,value] of uv.entries()) corners.set([value,1-value],2*i);
+                    const result = core.surfaceRecognize(xyz, idx, { sourceCorners: true, uv: corners });
+                    assert.equal(result.batches.length, 1);
+                    assert.equal(result.batches[0].length, 1);
+                    if (corners) assert.equal(result.batchUVs[0].byIndex[0].length, 4);
+                    const r = result.remainder;
                     assert.equal(r.vertices.constructor.name, T.name);
-                    assert.deepEqual([...r.vertices], [2,3,0,4].flatMap(i => [...xyz.slice(i*3,i*3+3)]));
-                    assert.deepEqual([...r.indices], [0,1,2, 1,0,3]);
-                    assert.deepEqual([...r.sourceCorners], [4,5,6,7,8,9]);
-                    const t = core.surfaceRecognize(xyz, null, { accepted: Uint8Array.of(0,1) });
-                    assert.deepEqual([...t.vertices], [...xyz.slice(0,9)]);
-                    assert.deepEqual([...t.indices], [0,1,2]);
+                    assert.deepEqual([...r.vertices], [...xyz.slice(12)]);
+                    assert.deepEqual([...r.indices], [0,1,2, 1,0,3, 0,1,4]);
+                    assert.deepEqual([...r.sourceCorners], [7,8,9,10,11,12,13,14,15]);
+                    const soup = new T([...idx].flatMap(id => [...xyz.subarray(3*id,3*id+3)]));
+                    const t = core.surfaceRecognize(soup, null).remainder;
+                    assert.deepEqual([...t.vertices], [...soup.slice(18)]);
+                    assert.deepEqual([...t.indices], [0,1,2,3,4,5,6,7,8]);
                     assert.equal(t.sourceCorners, null);
-                    assert.throws(() => core.surfaceRecognize(xyz, idx, { accepted: Uint8Array.of(0,0) }));
-                    idx[8] = 6;
-                    assert.throws(() => core.surfaceRecognize(xyz, idx, { accepted: Uint8Array.of(1,0,0) }));
+                    assert.throws(() => core.surfaceRecognize(xyz, Uint32Array.of(0,0,0)), /usable triangles/);
+                    idx[8] = 9;
+                    assert.throws(() => core.surfaceRecognize(xyz, idx), /index out of range/);
                 }
                 const n = 2049, xyz = new Float64Array(12*n), idx = new Uint32Array(6*n);
                 for (let i = 0; i < n; ++i) {
@@ -3143,10 +3213,11 @@ async function main() {
                     xyz.set([x,y,0, x+1,y,0, x+1,y+1,0, x,y+1,0], i*12);
                     idx.set([k,k+1,k+2, k,k+2,k+3], i*6);
                 }
-                const rec = core.surfaceRecognize(xyz, idx, { tolerance: .001 });
-                assert.equal(rec.parts.length, n, 'independent sheets beyond the old component cutoff');
-                assert.equal(rec.report.unrecognizedTriangles, 0);
-                assert.deepEqual([...rec.parts.at(-1).faces], [2*n-2,2*n-1]);
+                const rec = core.surfaceRecognize(xyz, idx);
+                assert.equal(rec.batches[0].length, n, 'independent sheets beyond the old component cutoff');
+                assert.equal(rec.remainder, null);
+                assert.deepEqual(Object.values(rec.batches[0].at(-1).vertices).flat().sort((a,b)=>a-b),
+                    [...xyz.slice(-12)].sort((a,b)=>a-b));
             }
             results.push({ name: 'Phase 3a Geometry+Map Kernels', wasmMs: wasmMs3a });
         }
@@ -3162,7 +3233,7 @@ async function main() {
             const workerBindings=browserCore.splineWorkerRuntimeSource();
             assert.ok(!/FrameSplineKernel|generatedCellPlans|frame_wasm_spline_split|frame_wasm_stock_audit/.test(workerBindings+wSrc),
                 'workers use shared WASM bindings without editor handlers');
-            assert.ok(wSrc.includes('core.buildSplineSurface(data,'), 'worker calls the shared surface builder');
+            assert.ok(!/buildSurface|frame_wasm_spline_build_surface/.test(wSrc + workerBindings), 'no second surface worker for recognition');
             assert.ok(!/prepareFresh|assembleDelta|buildBatch|assembleSurface/.test(wSrc), 'worker does not own geometry assembly');
             for (const sym of [
                 'function optimizeInteriorFlips(', 'function pairRails(', 'function earClipFlat(',
@@ -4057,10 +4128,9 @@ async function main() {
             core.resolveCage(memFpData);
             core.translatedRingCells(memRingData);
             {
-                const memEx = core.planarExtrusion(memPlanarSq, { offset: 10 });
-                assert.ok(memEx && memEx.profileToken > 0, 'memory stability planarExtrusion');
+                const memEx = core.generateSplineCage('extrude', [memPlanarSq], { offset: 10 }, null, true);
+                assert.ok(memEx && memEx.profileToken > 0, 'memory stability Extrude plan');
                 core.reusePlanarExtrusion(memEx.profileToken, { offset: -5 });
-                core.extrusionPlanFree(memEx.profileToken);
                 core.generateSplineCage('extrude', [memPlanarSq], { offset: 20, 'start fillet': 1, 'start fillet type': 'round' }, null, false);
                 core.generateSplineCage('lathe', [memPlanarSq], { angle: 180 }, null, false);
                 core.generateSplineCage('sweep', [memPlanarSq, memFpData], { movement: 'tangent' }, null, false);

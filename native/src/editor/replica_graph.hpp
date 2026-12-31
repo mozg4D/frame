@@ -134,11 +134,6 @@ struct ReplicaDiagReport {
 // Portable C++23 Operations
 // =============================================================================
 
-inline bool isFiniteMat4(const Mat4d& m) noexcept {
-    for (double v : m.m) if (!std::isfinite(v)) return false;
-    return true;
-}
-
 // Both SceneStore and borrowed WASM rows supply the same three reads. Aligning
 // depths finds the LCA in linear time and constant space, without ever composing
 // a shared ancestor (which can be constrained or far outside the local scene).
@@ -174,7 +169,7 @@ bool solveRelativeFrame(u32 count, u32 source, u32 target, Mat4d& out,
     while (a != b) { climb(a, from); climb(b, to); }
 
     if (needWorld && !worlds(from, to)) return false;
-    if (!isFiniteMat4(from) || !isFiniteMat4(to)) return false;
+    if (!from.finite() || !to.finite()) return false;
     if (target == kNone || (!needWorld && target == a)) {
         out = from;
         return true;
@@ -182,7 +177,7 @@ bool solveRelativeFrame(u32 count, u32 source, u32 target, Mat4d& out,
     Mat4d inverse;
     if (!Mat4d::tryInverseAffine(to, inverse)) return false;
     out = Mat4d::mulAffine(inverse, from);
-    return isFiniteMat4(out);
+    return out.finite();
 }
 
 // An Instance cuts the ordinary parent path. Resolve each intervening segment
@@ -202,7 +197,7 @@ bool solveInstanceFrames(u32 source, u32 target, std::span<const u32> path, Mat4
         if (!ready) return true;
         acc = first ? step : Mat4d::mulAffine(acc, Mat4d::mulAffine(inversePivot, step));
         first = false;
-        return isFiniteMat4(acc);
+        return acc.finite();
     };
     for (size_t i = 0; i < path.size(); ++i) {
         u32 reference = kNone;

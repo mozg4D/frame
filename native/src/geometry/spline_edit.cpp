@@ -1045,38 +1045,15 @@ bool convertMeshToSplinePatch(const CanonicalMesh& mesh, MeshToPatchPlan& out) {
             mm.push_back(p.y * 1000.);
             mm.push_back(p.z * 1000.);
         }
-        if (!sr::recognizeMesh(nullptr, mm.data(), nv, mesh.indices.data(), nc, {}, rec)) return false;
+        if (!sr::recognizeMesh(nullptr, mm.data(), nv, mesh.indices.data(), nc, rec)) return false;
     }
-    auto prepare = [&](SplineCageData& cage) {
-        if (cage.segments.empty()) return false;
-        if (cage.sourceCells.empty()) cage.sourceCells = resolveSplineCells(cage);
-        if (cage.sourceCells.empty()) return false;
+    out.batches = std::move(rec.batches);
+    for (auto& batch : out.batches) for (auto& cage : batch) {
         rescaleSplineCage(cage, 0.001);
         if (mesh.hasLocalOrigin()) for (auto& v : cage.vertices) v.pos = v.pos + mesh.localOrigin;
-        return true;
-    };
-    if (rec.hasData) {
-        if (!prepare(rec.data)) return false;
-        out.batches.emplace_back().push_back(std::move(rec.data));
-        return true;
     }
-    if (!rec.hasParts || rec.parts.empty()) return false;
-    std::vector<u8> accepted(nc / 3);
-    for (bool closed : {true, false}) {
-        std::vector<SplineCageData> batch;
-        for (auto& part : rec.parts) {
-            if (part.closed != closed) continue;
-            if (part.faces.empty() || !prepare(part.data)) return false;
-            for (u32 f : part.faces) {
-                if (f >= accepted.size() || accepted[f]) return false;
-                accepted[f] = 1;
-            }
-            batch.push_back(std::move(part.data));
-        }
-        if (!batch.empty()) out.batches.push_back(std::move(batch));
-    }
-    if (out.batches.empty()) return false;
-    if (std::ranges::find(accepted, 0) == accepted.end()) return true;
+    if (rec.accepted.empty()) return true;
+    const auto& accepted = rec.accepted;
 
     // Compact the original logical rows, not UV and normal aliases. Rebuild
     // shading rows from the exact authored UV of each surviving corner.

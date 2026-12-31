@@ -53,13 +53,6 @@ public:
     SceneControlHost(const SceneControlHost&) = delete;
     SceneControlHost& operator=(const SceneControlHost&) = delete;
 
-    // Fast O(authorData) check: returns true iff scene contains any canonical
-    // `frame.scene-control` opaque descriptor requesting `start: "ready"`.
-    static bool hasReadySceneControlProgram(const SceneStore& scene);
-
-    // Returns true iff scene contains any `frame.scene-control` descriptor (ready or manual).
-    static bool hasAnySceneControlProgram(const SceneStore& scene);
-
     // Opens (or shows & focuses) the standalone `Scene Control | Frame` OS window.
     bool open(HWND ownerHwnd);
 

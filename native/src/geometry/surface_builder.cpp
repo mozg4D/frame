@@ -1560,7 +1560,6 @@ bool buildSurfaceCell(const SurfaceCellBuildInput& input,
         if (outError) *outError = "SurfaceBuilder: tessellation exceeds available memory or mesh indices";
         return false;
     };
-    ExpansionBudget heap{ExpansionBudget::remainingBytes()};
     const auto& rawSides = input.samples;
     u64 perimeter = 0;
     for (u32 sideIdx = 0; sideIdx < f; ++sideIdx) {
@@ -1609,6 +1608,8 @@ bool buildSurfaceCell(const SurfaceCellBuildInput& input,
     std::vector<u32> counts(f);
     std::vector<f64> outUv, outPos;
     const u32 B = static_cast<u32>(perimeter);
+    const u64 sideBytes = sizeof(u32) + (f == 4u ? 0 : sizeof(kernel.arcMaps.front().front()));
+    auto heap = ExpansionBudget::forRequest(5 * perimeter * sizeof(f64) + (perimeter + f) * sideBytes);
     if (!heap.reserve(outUv, 2ull * B) || !heap.reserve(outPos, 3ull * B)) return storageError();
 
     for (u32 k = 0; k < f; ++k) {
@@ -1685,6 +1686,8 @@ bool buildSurfaceCell(const SurfaceCellBuildInput& input,
         constexpr u64 rowBytes = sizeof(std::vector<u32>) + sizeof(std::vector<f64>) + 2 * sizeof(size_t);
         const u64 staging = rows * rowBytes + vertices * (sizeof(u32) + sizeof(f64));
         const u64 flips = optimize ? triangles * (3 * sizeof(u32) + 5 * sizeof(f64)) : 0;
+        const u64 bytes = staging + flips + vertices * 5 * sizeof(f64) + triangles * 3 * sizeof(u32);
+        if (bytes > heap.remaining) heap = ExpansionBudget::forRequest(bytes);
         if (!heap.take(staging + flips) || !heap.reserve(outUv, 2 * vertices) || !heap.reserve(outPos, 3 * vertices) ||
             !heap.reserve(outIndices, 3 * triangles)) return storageError();
         return true;
@@ -2856,14 +2859,15 @@ bool buildSplineSurfaceFull(const SplineCageData& cage,
     out = {};
     const i32 effAngle = std::max(1, std::min(180, angle > 0 ? angle : (std::isfinite(cage.approxAngle) && cage.approxAngle > 0.0 ? jsRoundPos(cage.approxAngle) : 10)));
     if (preResolved) {
-        out.cells = *preResolved;
+        if (!preflight) out.cells = *preResolved;
     } else {
         cage_resolver::ResolveOptions rOpts{};
         if (!cage_resolver::resolveCage(cage, rOpts, out.cells, outError)) return false;
     }
-    if (out.cells.fills.empty()) {
-        const char* st = out.cells.status == cage_resolver::ResolveStatus::ClosedCandidate ? "closed-candidate"
-            : (out.cells.status == cage_resolver::ResolveStatus::SurfaceOpen ? "surface-open" : "unresolved");
+    const auto& cells = preResolved ? *preResolved : out.cells;
+    if (cells.fills.empty()) {
+        const char* st = cells.status == cage_resolver::ResolveStatus::ClosedCandidate ? "closed-candidate"
+            : (cells.status == cage_resolver::ResolveStatus::SurfaceOpen ? "surface-open" : "unresolved");
         if (outError) *outError = std::string("Surface Builder: cage cells unresolved (") + st + ")";
         return false;
     }
@@ -2871,14 +2875,14 @@ bool buildSplineSurfaceFull(const SplineCageData& cage,
     std::vector<f64> pos64;
     std::vector<u32> idx;
     std::unordered_map<std::string, u32> globalKeyMap;
-    if (!preflight) out.fillReports.reserve(out.cells.fills.size());
+    if (!preflight) out.fillReports.reserve(cells.fills.size());
 
     BuildSplineCellOptions cellOpts{};
     cellOpts.angle = effAngle;
     cellOpts.edgeSamples = edgeSamples;
 
     u32 totalLoops = 0u;
-    for (const auto& fill : out.cells.fills) {
+    for (const auto& fill : cells.fills) {
         totalLoops += static_cast<u32>(fill.loops.size());
         BuiltSplineCell cell;
         if (!buildSplineCell(cage, fill, cellOpts, cell, outError)) return false;
@@ -2924,7 +2928,7 @@ bool buildSplineSurfaceFull(const SplineCageData& cage,
         }
     }
 
-    const bool closed = (out.cells.status == cage_resolver::ResolveStatus::ClosedCandidate);
+    const bool closed = (cells.status == cage_resolver::ResolveStatus::ClosedCandidate);
     if (!orientSurface(pos64.data(), static_cast<u32>(pos64.size() / 3u),
                           idx.data(), static_cast<u32>(idx.size() / 3u),
                           closed, out.meshValidation, outError)) {
@@ -2933,7 +2937,7 @@ bool buildSplineSurfaceFull(const SplineCageData& cage,
 
     out.triangles = static_cast<u32>(idx.size() / 3u);
     if (preflight) {
-        if (preflight->accepts(cage, out.cells.diagnostics, pos64, idx)) return true;
+        if (preflight->accepts(cage, cells.diagnostics, pos64, idx)) return true;
         if (outError) *outError = "The reconstructed cage does not preserve the mesh topology";
         return false;
     }

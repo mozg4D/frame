@@ -4,53 +4,77 @@
 #include <numeric>
 
 namespace frame::planar {
-namespace {
 
-// Resolve nearly collinear turns without a length or angle tolerance. Add
-// each rounded product and its residual into non-overlapping binary64 terms.
-int preciseTurn(Vec2d a, Vec2d b, Vec2d c) {
-    auto normalize = [](double& x, double& y, double& z) {
-        const int e = std::ilogb(std::max({std::abs(x), std::abs(y), std::abs(z)}));
-        if (e < -400 || e > 400) {
-            x = std::scalbn(x, -e);
-            y = std::scalbn(y, -e);
-            z = std::scalbn(z, -e);
-        }
-    };
-    normalize(a.x, b.x, c.x);
-    normalize(a.y, b.y, c.y);
-    std::array<double, 12> terms{};
+namespace {
+// Each product contributes at most two non-overlapping binary64 terms.
+template<size_t N>
+struct Expansion {
+    double terms[N];
     unsigned n = 0;
-    auto add = [&](double x) {
+    void add(double x) {
         unsigned k = 0;
         for (unsigned i = 0; i < n; ++i) {
-            const double y = terms[i], s = x + y, dx = s - y;
-            const double residual = (x - dx) + (y - (s - dx));
+            const double y = terms[i], sum = x + y, dx = sum - y;
+            const double residual = (x - dx) + (y - (sum - dx));
             if (residual != 0) terms[k++] = residual;
-            x = s;
+            x = sum;
         }
         if (x != 0) terms[k++] = x;
         n = k;
-    };
-    auto product = [&](double x, double y) {
+    }
+    void product(double x, double y) {
         const double p = x * y;
         add(std::fma(x, y, -p));
         add(p);
-    };
-    product(a.x, b.y); product(b.x, c.y); product(c.x, a.y);
-    product(-a.y, b.x); product(-b.y, c.x); product(-c.y, a.x);
-    return n == 0 ? 0 : (terms[n - 1] > 0 ? 1 : -1);
+    }
+    int sign() const { return n == 0 ? 0 : (terms[n-1] > 0 ? 1 : -1); }
+};
+
+using Area = Expansion<6 * 2>;
+Area exactArea(Vec2d a, Vec2d b, Vec2d c) {
+    Area s;
+    s.product(a.x, b.y); s.product(b.x, c.y); s.product(c.x, a.y);
+    s.product(-a.y, b.x); s.product(-b.y, c.x); s.product(-c.y, a.x);
+    return s;
 }
 
-int turn(Vec2d a, Vec2d b, Vec2d c) {
-    const double p = (b.x - a.x) * (c.y - a.y), q = (b.y - a.y) * (c.x - a.x);
-    const double d = p - q;
-    if (std::abs(d) > 4 * std::numeric_limits<double>::epsilon() * (std::abs(p) + std::abs(q)))
-        return d > 0 ? 1 : -1;
-    if ((a.x == b.x && b.x == c.x) || (a.y == b.y && b.y == c.y) ||
-        (a.x == c.x && a.y == c.y) || (b.x == c.x && b.y == c.y)) return 0;
-    return preciseTurn(a, b, c);
+template<typename... T>
+void normalizeAxis(T&... coords) {
+    const double largest = std::max({std::abs(coords)...});
+    if (largest == 0) return;
+    const int e = std::ilogb(largest);
+    if (e < -180 || e > 180) ((coords = std::scalbn(coords, -e)), ...);
 }
+} // namespace
+
+int preciseTurn(Vec2d a, Vec2d b, Vec2d c) {
+    normalizeAxis(a.x, b.x, c.x);
+    normalizeAxis(a.y, b.y, c.y);
+    return exactArea(a, b, c).sign();
+}
+
+bool lowersCrossing(Vec2d a, Vec2d b, Vec2d u, Vec2d v, Vec2d x, Vec2d y) {
+    // Lift each vertex p to max(0, orient(a,b,p)). At the intersection
+    // of the diagonals, both barycentric denominators are the quad area.
+    // Every accepted flip strictly lowers the interpolated surface there.
+    // A non-convex quad cannot hide a descent since this lift is convex.
+    normalizeAxis(a.x,b.x,u.x,v.x,x.x,y.x);
+    normalizeAxis(a.y,b.y,u.y,v.y,x.y,y.y);
+    if (turn(a,b,u) < 0) std::swap(u,v);
+    if (turn(a,b,x) < 0) std::swap(x,y);
+    Expansion<2 * 12 * 12 * 2> gain;
+    const auto add = [&](const Area& height, const Area& weight, int sign) {
+        const int factor = sign * weight.sign();
+        for (unsigned i = 0; i < height.n; ++i)
+            for (unsigned j = 0; j < weight.n; ++j)
+                gain.product(height.terms[i], factor * weight.terms[j]);
+    };
+    add(exactArea(a,b,u), exactArea(x,y,v), 1);
+    add(exactArea(a,b,x), exactArea(u,v,y), -1);
+    return gain.sign() > 0;
+}
+
+namespace {
 
 struct Edge { u32 from, to; };
 

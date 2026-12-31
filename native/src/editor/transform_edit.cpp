@@ -29,13 +29,6 @@ bool packedFinite(const PackedFrame& p) noexcept {
     return true;
 }
 
-bool matFinite(const Mat4d& m) noexcept {
-    for (int i = 0; i < 16; ++i) {
-        if (!std::isfinite(m.m[i])) return false;
-    }
-    return true;
-}
-
 Mat4d unpackChecked(const PackedFrame& p) noexcept {
     return Mat4d::unpackAffine(p.data());
 }
@@ -211,14 +204,14 @@ Status computeCoordPose(const CoordPoseRequest& req, CoordPose& out) noexcept {
             sel = Mat4d::translation(req.boundsCenterMm);
         }
     }
-    if (!matFinite(sel)) return Status::Overflow;
+    if (!sel.finite()) return Status::Overflow;
 
     Mat4d ref = Mat4d::identity();
     if (!worldSpace && hasRef) {
         if (!packedFinite(req.refWorld)) return Status::InvalidInput;
         ref = Mat4d::rigidFrame(unpackChecked(req.refWorld));
     }
-    if (!matFinite(ref)) return Status::Overflow;
+    if (!ref.finite()) return Status::Overflow;
 
     // ref is orthonormal rigid; compute inv(ref) * sel directly to avoid 2^54 mm cancellation
     // and spurious SingularFrame at extreme translations.
@@ -228,7 +221,7 @@ Status computeCoordPose(const CoordPoseRequest& req, CoordPose& out) noexcept {
     if (!vecFinite(diffT)) return Status::Overflow;
     const Vec3d relT = refRT.transformVector(diffT);
     rel.m[12] = relT.x; rel.m[13] = relT.y; rel.m[14] = relT.z;
-    if (!matFinite(rel)) return Status::Overflow;
+    if (!rel.finite()) return Status::Overflow;
 
     const Mat4d basis = worldSpace ? Mat4d::identity() : Mat4d::rigidFrame(sel);
     const Vec3d eulerRad = Mat4d::extractEulerXYZ(rel);
@@ -298,7 +291,7 @@ Status buildNumericDelta(const CoordPose& pose, Vec3d currentSizeMm, f64 minScal
         const Mat4d delta = Mat4d::mulAffine(
             Mat4d::mulAffine(Mat4d::translation(origin), worldRot),
             Mat4d::translation({-origin.x, -origin.y, -origin.z}));
-        if (!matFinite(delta)) return Status::Overflow;
+        if (!delta.finite()) return Status::Overflow;
         if (isExactIdentityMat(delta)) return Status::Unchanged;
         out.delta = delta.packedAffine();
         return Status::Ok;
@@ -322,7 +315,7 @@ Status buildNumericDelta(const CoordPose& pose, Vec3d currentSizeMm, f64 minScal
 
     const Vec3d stretchAxis = colVec(bas, axis);
     const Mat4d delta = makeAxisStretchMatrix(stretchAxis, factor, origin);
-    if (!matFinite(delta)) return Status::Overflow;
+    if (!delta.finite()) return Status::Overflow;
     if (!delta.invertible()) return Status::SingularFrame;
     out.delta       = delta.packedAffine();
     out.pivot       = origin;
@@ -439,10 +432,10 @@ Status buildTransformApplyDelta(const CoordPose& pose, Vec3d currentSizeMm,
         }
     }
 
-    if (!matFinite(combined) || !matFinite(post)) return Status::Overflow;
+    if (!combined.finite() || !post.finite()) return Status::Overflow;
     const bool postNonIdentity = !isExactIdentityMat(post);
     const Mat4d total = postNonIdentity ? Mat4d::mulAffine(post, combined) : combined;
-    if (!matFinite(total)) return Status::Overflow;
+    if (!total.finite()) return Status::Overflow;
     if (!total.invertible()) return Status::SingularFrame;
     if (out.stretchKind == kStretchNone && !postNonIdentity) return Status::Unchanged;
 
@@ -487,7 +480,7 @@ Status validateWorldDeltaStretch(const WorldDelta& d) noexcept {
 } // namespace
 
 Status conjugateWorldDelta(const WorldDelta& in, const Mat4d& occurrence, WorldDelta& out) noexcept {
-    if (!matFinite(occurrence) || !packedFinite(in.delta)) return Status::InvalidInput;
+    if (!occurrence.finite() || !packedFinite(in.delta)) return Status::InvalidInput;
     const Status stretchSt = validateWorldDeltaStretch(in);
     if (stretchSt != Status::Ok) return stretchSt;
     Mat4d invOcc{};
@@ -495,13 +488,13 @@ Status conjugateWorldDelta(const WorldDelta& in, const Mat4d& occurrence, WorldD
 
     out = in;
     const Mat4d conjDelta = Mat4d::mulAffine(Mat4d::mulAffine(invOcc, unpackChecked(in.delta)), occurrence);
-    if (!matFinite(conjDelta)) return Status::Overflow;
+    if (!conjDelta.finite()) return Status::Overflow;
     out.delta = conjDelta.packedAffine();
 
     if (in.flags & kDeltaHasPost) {
         if (!packedFinite(in.postDelta)) return Status::InvalidInput;
         const Mat4d conjPost = Mat4d::mulAffine(Mat4d::mulAffine(invOcc, unpackChecked(in.postDelta)), occurrence);
-        if (!matFinite(conjPost)) return Status::Overflow;
+        if (!conjPost.finite()) return Status::Overflow;
         out.postDelta = conjPost.packedAffine();
     }
 
@@ -524,7 +517,7 @@ Status conjugateWorldDelta(const WorldDelta& in, const Mat4d& occurrence, WorldD
 }
 
 Status applyWorldDeltaToWorld(const Mat4d& beforeWorld, const WorldDelta& effectiveDelta, Mat4d& outWorld) noexcept {
-    if (!matFinite(beforeWorld) || !packedFinite(effectiveDelta.delta)) return Status::InvalidInput;
+    if (!beforeWorld.finite() || !packedFinite(effectiveDelta.delta)) return Status::InvalidInput;
     const Status stretchSt = validateWorldDeltaStretch(effectiveDelta);
     if (stretchSt != Status::Ok) return stretchSt;
     Mat4d m{};
@@ -546,7 +539,7 @@ Status applyWorldDeltaToWorld(const Mat4d& beforeWorld, const WorldDelta& effect
         if (!packedFinite(effectiveDelta.postDelta)) return Status::InvalidInput;
         m = Mat4d::mulAffine(unpackChecked(effectiveDelta.postDelta), m);
     }
-    if (!matFinite(m)) return Status::Overflow;
+    if (!m.finite()) return Status::Overflow;
     outWorld = m;
     return Status::Ok;
 }
@@ -610,7 +603,7 @@ Status planObjectDelta(std::span<ObjectDeltaRow> rows, const ObjectDeltaHeader& 
             if (!Mat4d::tryInverseAffine(curW, invW)) return Status::SingularFrame;
             const Mat4d localDelta = Mat4d::mulAffine(Mat4d::mulAffine(invW, unpackChecked(eff.delta)), curW);
             const Mat4d nextP = Mat4d::mulAffine(localDelta, unpackChecked(rows[i].pivot));
-            if (!matFinite(nextP)) return Status::Overflow;
+            if (!nextP.finite()) return Status::Overflow;
             if (checkInvert && !nextP.invertible()) return Status::SingularFrame;
             const PackedFrame packedP = nextP.packedAffine();
             if (packedP != rows[i].pivot) {
@@ -629,7 +622,7 @@ Status planObjectDelta(std::span<ObjectDeltaRow> rows, const ObjectDeltaHeader& 
                 if (!Mat4d::tryInverseAffine(parentW, invParent)) return Status::SingularFrame;
                 nextL = Mat4d::mulAffine(invParent, nextW);
             }
-            if (!matFinite(nextL)) return Status::Overflow;
+            if (!nextL.finite()) return Status::Overflow;
             if (checkInvert && (!nextL.invertible() || !nextW.invertible())) return Status::SingularFrame;
             const PackedFrame packedL = nextL.packedAffine();
             if (packedL != rows[i].local) {
@@ -680,7 +673,7 @@ Status planObjectDelta(std::span<ObjectDeltaRow> rows, const ObjectDeltaHeader& 
             const u32 p = rows[u].txParent;
             if (p != kInvalidU32 && worldUpdated[p]) {
                 const Mat4d cw = Mat4d::mulAffine(stagedWorld[p], unpackChecked(rows[u].local));
-                if (!matFinite(cw)) return Status::Overflow;
+                if (!cw.finite()) return Status::Overflow;
                 if (checkInvert && !cw.invertible()) return Status::SingularFrame;
                 stagedWorld[u] = cw;
                 worldUpdated[u] = 1u;
@@ -805,7 +798,7 @@ Status planLiveBatch(std::span<LiveBatchNode> nodes,
         for (size_t k = chain.size(); k-- > 0;) {
             const u32 idx = chain[k];
             acc = Mat4d::mulAffine(acc, hasStagedLocal[idx] ? stagedLocal[idx] : unpackChecked(nodes[idx].local));
-            if (!matFinite(acc)) return Status::Overflow;
+            if (!acc.finite()) return Status::Overflow;
         }
         outW = acc;
         return Status::Ok;
@@ -863,7 +856,7 @@ Status planLiveBatch(std::span<LiveBatchNode> nodes,
             target.m[14] = t.z;
         }
 
-        if (!matFinite(target)) return Status::Overflow;
+        if (!target.finite()) return Status::Overflow;
         if (!target.invertible()) return Status::SingularFrame;
 
         Mat4d nextLocal = target;
@@ -876,7 +869,7 @@ Status planLiveBatch(std::span<LiveBatchNode> nodes,
                 Mat4d invParent{};
                 if (!Mat4d::tryInverseAffine(parentW, invParent)) return Status::SingularFrame;
                 nextLocal = Mat4d::mulAffine(invParent, target);
-                if (!matFinite(nextLocal)) return Status::Overflow;
+                if (!nextLocal.finite()) return Status::Overflow;
                 if (!nextLocal.invertible()) return Status::SingularFrame;
             }
         } else {
@@ -885,7 +878,7 @@ Status planLiveBatch(std::span<LiveBatchNode> nodes,
                 const Status st = resolveWorld(p, parentW);
                 if (st != Status::Ok) return st;
                 nextWorld = Mat4d::mulAffine(parentW, target);
-                if (!matFinite(nextWorld)) return Status::Overflow;
+                if (!nextWorld.finite()) return Status::Overflow;
                 if (!nextWorld.invertible()) return Status::SingularFrame;
             }
         }
@@ -903,7 +896,7 @@ Status planLiveBatch(std::span<LiveBatchNode> nodes,
         const u32 p = nodes[u].txParent;
         if (p != kInvalidU32 && worldDirty[p]) {
             const Mat4d cw = Mat4d::mulAffine(stagedWorld[p], unpackChecked(nodes[u].local));
-            if (!matFinite(cw)) return Status::Overflow;
+            if (!cw.finite()) return Status::Overflow;
             if (!cw.invertible()) return Status::SingularFrame;
             stagedWorld[u] = cw;
             worldDirty[u] = 1u;

@@ -19,7 +19,7 @@ struct RmfPush {
     uint cellDefsSrv;     // StructuredBuffer<uint4>
     uint cellPacketsBuf;  // UAV (Pass 2) or SRV (Pass 3) of float4
     uint aliasTasksSrv;   // StructuredBuffer<uint4>
-    uint aliasMetaSrv;    // StructuredBuffer<float4> (xy = uv, z = asfloat(edgeFlags), w = 0)
+    uint aliasMetaSrv;    // Full UV/flags or preview boundary lookup followed by exact positions
     uint outVerticesUav;  // RWStructuredBuffer<GpuVertex>
     uint edgeCount;
     uint cellCount;
@@ -977,18 +977,18 @@ inline float3 evalCellPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<
 }
 
 inline void writeAlias(uint i, uint4 task, float3 pos, float3 norm) {
-    StructuredBuffer<float4> aliasMeta = ResourceDescriptorHeap[gPush.aliasMetaSrv];
+    StructuredBuffer<uint4> aliasMeta = ResourceDescriptorHeap[gPush.aliasMetaSrv];
     RWStructuredBuffer<GpuVertex> outVerts = ResourceDescriptorHeap[gPush.outVerticesUav];
     if (gPush.previewBase != 0xffffffffu) {
         // Each alias has one writer. Keep UVs, edge markers and selection weights.
         uint dst = gPush.previewBase + task.y;
-        uint boundary = task.x >> 8u;
-        if (boundary != 0u) pos = aliasMeta[boundary - 1u].xyz;
+        uint boundary = aliasMeta[i >> 2u][i & 3u];
+        if (boundary != 0u) pos = asfloat(aliasMeta[boundary].xyz);
         outVerts[dst].pos = pos * gPush.posScale;
         outVerts[dst].octNormal = framePackOctNormal16(norm);
         return;
     }
-    float4 meta = aliasMeta[i];
+    float4 meta = asfloat(aliasMeta[i]);
     GpuVertex gv;
     gv.pos       = pos * gPush.posScale;
     gv.octNormal = framePackOctNormal16(norm);
@@ -1010,7 +1010,7 @@ void csEvalAliases(uint3 dtid : SV_DispatchThreadID) {
     StructuredBuffer<uint4>       aliasTasks  = ResourceDescriptorHeap[gPush.aliasTasksSrv];
 
     uint4 task = aliasTasks[i];
-    uint  ci   = task.x & (gPush.previewBase == 0xffffffffu ? 0x7fffffffu : 255u);
+    uint  ci   = gPush.previewBase == 0xffffffffu ? (task.x & 0x7fffffffu) : task.x;
     float u    = asfloat(task.z);
     float v    = asfloat(task.w);
     uint4 def0 = cellDefs[ci * 2u];
@@ -1421,7 +1421,7 @@ void csOrganicEval(uint3 dtid : SV_DispatchThreadID) {
     StructuredBuffer<uint4>       aliasTasks = ResourceDescriptorHeap[gPush.aliasTasksSrv];
 
     uint4 task = aliasTasks[i];
-    uint  ci   = task.x & (gPush.previewBase == 0xffffffffu ? 0x7fffffffu : 255u);
+    uint  ci   = gPush.previewBase == 0xffffffffu ? (task.x & 0x7fffffffu) : task.x;
     float u    = asfloat(task.z);
     float v    = asfloat(task.w);
     uint4 d0   = cellDefs[ci * 2u];

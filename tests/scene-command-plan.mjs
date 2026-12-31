@@ -38,8 +38,11 @@ export function sceneCommandPlan(core) {
 
 // Supply the input bytes of one canvas observation. The production session
 // owns the local-to-world transform, lens, depth and screen projection.
-export function projectView(core,point,{kind=0,yaw=0,pitch=0,roll=0,fov=45,zoom=1,
+export function projectView(core,point,{kind=0,yaw,pitch,roll=0,fov=45,zoom=1,
   center=[0,0,0],scale=1,rect=[0,0,1280,720],eye=[0,0,0],raw}={}){
+  const initial=Number.isInteger(kind)&&kind>0&&kind<4?core.viewCameraMath(8,[kind]):[0,0];
+  if(yaw===undefined)yaw=initial[0];
+  if(pitch===undefined)pitch=initial[1];
   const h=core.editorSession();
   const start=core.editorSessionExec(h,0,{name:'view.project',args:{point}},H.values);
   assert.equal(start.status,1,start.message);

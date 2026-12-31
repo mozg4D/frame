@@ -386,7 +386,7 @@ bool packWebGpuObjectFrame(const Mat4d& worldMm,
                            u32 faceBasePlusOne,
                            u32 outWords32[32],
                            Mat4d* outInverseMm) noexcept {
-    if (!originMm || !outWords32 || !isFiniteMat4(worldMm) ||
+    if (!originMm || !outWords32 || !worldMm.finite() ||
         !std::isfinite(originMm[0]) || !std::isfinite(originMm[1]) || !std::isfinite(originMm[2])) {
         return false;
     }
@@ -462,12 +462,12 @@ bool resolvePickOccurrence(u32 owner, u32 symmetrySource, const Mat4d& occurrenc
         out.sourceToOccurrence = Mat4d::identity();
         return owner != kNone;
     }
-    if (!isFiniteMat4(occurrenceOrReflection)) return false;
+    if (!occurrenceOrReflection.finite()) return false;
     if (sourceWorld) {
         Mat4d inverse;
-        if (!isFiniteMat4(*sourceWorld) || !Mat4d::tryInverseAffine(*sourceWorld, inverse)) return false;
+        if (!sourceWorld->finite() || !Mat4d::tryInverseAffine(*sourceWorld, inverse)) return false;
         out.sourceToOccurrence = Mat4d::mulAffine(occurrenceOrReflection, inverse);
-        return isFiniteMat4(out.sourceToOccurrence);
+        return out.sourceToOccurrence.finite();
     }
     out.sourceToOccurrence = occurrenceOrReflection;
     return true;

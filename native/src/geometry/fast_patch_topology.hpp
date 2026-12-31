@@ -84,7 +84,8 @@ struct FastPatchReuseInput {
     std::vector<u32> oldEdgeVertOffset;
     u32 oldKnotCount = 0u;
     std::vector<f64> oldParameters;
-    std::vector<u32> oldHardEdges;
+    // Borrowed from the settled plan. Pairs are lexicographically sorted.
+    std::span<const u32> oldHardEdges;
     std::vector<u32> incidenceStarts;
     std::vector<u32> incidenceCells;
 };
@@ -202,7 +203,8 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                                const FastPatchReuseInput* reuse,
                                std::vector<u32>& outPairs,
                                std::string* outError = nullptr,
-                               std::span<const f64> interior = {});
+                               std::span<const f64> interior = {},
+                               bool* unchanged = nullptr);
 
 bool computeFastPatchSubdivKeyData(const FastPatchCageInput& cage,
                                    bool hasPatchUv,
@@ -238,20 +240,23 @@ bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositio
 // Return an offset in the same unit as the Float64 control bounds.
 bool controlOrigin(Vec3d lo, Vec3d hi, Vec3d& offset, f64 unitsPerMm = 1.0);
 
-// The first four arrays are the bounded uniform lists consumed by WebGPU.
-// DX12 compacts the same cell list into existing RMF/Organic inputs.
+// Both hosts process each control and cell once in authored order.
+// Only the WebGPU binding needs to expand the cells into dispatch ranges.
 struct IncidentJobs {
-    static constexpr u32 capacity = 256;
+    struct Cell { u32 id, firstAlias, aliases, firstCorner, corners; };
     static constexpr u32 groupSize = 128;
 
-    u32 edgeCount = 0, vertexCount = 0, cellCount = 0, rangeCount = 0, aliasCount = 0;
-    u32 edges[capacity], vertices[capacity * 2], cells[capacity], ranges[capacity * 4];
+    std::vector<u32> edges, vertices;
+    std::vector<Cell> cells;
+    u32 aliasCount = 0;
+    u64 rangeCount = 0;
 
+    // Borrowed until the next incident plan on this thread.
+    static IncidentJobs& begin();
     bool addEdge(u32 edge, u32 a, u32 b);
     bool addCell(u32 cell, u32 firstAlias, u32 firstCorner, u32 endAlias, u32 endCorner);
-    bool partial(u32 totalCells) const {
-        return edgeCount && cellCount && cellCount < totalCells && rangeCount && aliasCount;
-    }
+    bool partial(u32 totalCells);
+    void writeRanges(u32* out) const;
 };
 
 // The returned span borrows scratch or the shared two endpoints.

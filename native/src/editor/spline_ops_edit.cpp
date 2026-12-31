@@ -13,8 +13,8 @@ namespace frame::editor::spline_ops {
 
 namespace {
 
-inline bool validTopo(const CageTopologyView& topo, std::string* outError) {
-    if (topo.segFlags.size() != topo.segEnds.size()) {
+inline bool validTopo(const CageTopologyView& topo, std::string* outError, bool metadata = false) {
+    if ((metadata || !topo.segFlags.empty()) && topo.segFlags.size() != topo.segEnds.size()) {
         if (outError) *outError = "Mismatched spline segment metadata";
         return false;
     }
@@ -199,7 +199,7 @@ TangentMenuState classifyTangentMenu(const CageTopologyView& topo,
                                      std::span<const u32> targetVerts,
                                      std::span<const u32> chosenVerts) {
     TangentMenuState st{};
-    if (targetVerts.empty() || !validTopo(topo, nullptr)) return st;
+    if (targetVerts.empty() || !validTopo(topo, nullptr, true)) return st;
 
     struct Star {
         bool hasIn  = false;
@@ -218,7 +218,7 @@ TangentMenuState classifyTangentMenu(const CageTopologyView& topo,
     if (stars.empty()) return st;
 
     for (size_t s = 0; s < topo.segEnds.size(); ++s) {
-        const u8 fl = s < topo.segFlags.size() ? topo.segFlags[s] : 0u;
+        const u8 fl = topo.segFlags[s];
         if (auto itA = stars.find(topo.segEnds[s][0]); itA != stars.end()) {
             itA->second.hasOut = true;
             if (fl & 2u) itA->second.live = true; else itA->second.zero = true;
@@ -499,7 +499,7 @@ Status planSplineBorder(const CageTopologyView& topo,
                         BorderOpPlan& out,
                         std::string* outError) {
     out = {};
-    if (!validTopo(topo, outError)) return Status::InvalidArgument;
+    if (!validTopo(topo, outError, true)) return Status::InvalidArgument;
     if (morphLocked) {
         if (outError) *outError = "Spline topology changes require Morph Modelling mode";
         return Status::MorphLocked;
@@ -623,27 +623,25 @@ std::vector<MaterialRangeRow> planMaterialRemapRanges(std::span<const CellLayout
 }
 
 BuiltCageTopology buildCageTopology(const SplineCageData& cage,
-                                    std::span<const SplineCell> resolvedCells) {
+                                    std::span<const SplineCell> resolvedCells, CageDetails details) {
     BuiltCageTopology out{};
     out.vertexCount = static_cast<u32>(cage.vertices.size());
     out.segEnds.resize(cage.segments.size());
-    out.segFlags.resize(cage.segments.size(), 0u);
+    if (details != CageDetails::Connectivity) out.segFlags.reserve(cage.segments.size());
     for (size_t i = 0; i < cage.segments.size(); ++i) {
         const auto& s = cage.segments[i];
         out.segEnds[i] = {s.a, s.b};
-        u8 fl = 0u;
-        if (s.boundary) fl |= 1u;
-        if (length(s.ha) > 1e-12) fl |= 2u;
-        if (length(s.hb) > 1e-12) fl |= 4u;
-        out.segFlags[i] = fl;
+        if (details != CageDetails::Connectivity) {
+            const auto handles = details == CageDetails::Tangents ? handleFlags(s.ha, s.hb) : 0;
+            out.segFlags.push_back(static_cast<u8>((s.boundary ? 1 : 0) | (handles << 1)));
+        }
     }
-    out.vertFreeFlags.assign(out.vertexCount, 0u);
-    for (const auto& fh : cage.freeHandles) {
-        if (fh.vertex >= out.vertexCount) continue;
-        u8 fl = 4u; // bit2 = hasFreeHandleRecord
-        if (length(fh.in) > 1e-12) fl |= 1u;
-        if (length(fh.out) > 1e-12) fl |= 2u;
-        out.vertFreeFlags[fh.vertex] |= fl;
+    if (details == CageDetails::Tangents && !cage.freeHandles.empty()) {
+        out.vertFreeFlags.assign(out.vertexCount, 0u);
+        for (const auto& fh : cage.freeHandles) {
+            if (fh.vertex < out.vertexCount)
+                out.vertFreeFlags[fh.vertex] |= static_cast<u8>(4u | handleFlags(fh.in, fh.out));
+        }
     }
     const std::span<const SplineCell> cells = !resolvedCells.empty()
         ? resolvedCells

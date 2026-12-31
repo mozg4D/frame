@@ -5,6 +5,7 @@
 
 #ifdef FRAME_WASM_MAXIMUM_MEMORY
 #include <malloc.h>
+#include <unistd.h>
 extern "C" unsigned char __heap_base;
 #endif
 
@@ -31,6 +32,18 @@ struct ExpansionBudget {
 #else
         return capacity;
 #endif
+    }
+
+    // sbrk(0) bounds the live heap in constant time. Walking the allocator's
+    // free lists for every tiny cell can dominate a multi-body tessellation.
+    // Ask for the exact reusable space only if this batch might need it.
+    static ExpansionBudget forRequest([[maybe_unused]] u64 bytes) {
+#ifdef FRAME_WASM_MAXIMUM_MEMORY
+        constexpr u64 maximum = FRAME_WASM_MAXIMUM_MEMORY;
+        const auto mark = reinterpret_cast<uintptr_t>(sbrk(0));
+        if (mark <= maximum && bytes <= maximum - mark) return {maximum - mark};
+#endif
+        return {remainingBytes()};
     }
 
     u64 remaining = available();

@@ -62,21 +62,6 @@ std::string wideToUtf8(std::wstring_view w) {
 using hash::FrameValue;
 using unicode::jsonEscape;
 
-bool isSceneControl(const AuthorRecord& record) {
-    return record.kind == "opaque" && record.format == "frame.scene-control";
-}
-
-bool recordIsReadySceneControl(const AuthorRecord& record) {
-    if (!isSceneControl(record) || record.rawDataValue.empty()) return false;
-    FrameValue data;
-    if (!hash::decodeFrameValue(record.rawDataValue, data)) return false;
-    const auto* start = data.findKey("start");
-    if (!start || !start->isString() || start->strVal != "ready") return false;
-    std::string error;
-    return editor::scene_control::validateSceneControlDescriptor(data, error) ==
-           editor::scene_control::ControlStatus::Ok;
-}
-
 #if defined(FRAME_HAS_WEBVIEW2) && FRAME_HAS_WEBVIEW2
 
 constexpr wchar_t kControlShellUrl[] = L"https://frame-control.local/index.html";
@@ -916,7 +901,7 @@ R"FRAME_SC_3(
 const getDocument = () => docState;
 const plans = createSceneProgramPlans({
   getDocument, root: () => docState.rootAuthorData,
-  descriptorError: record => record.controlDescriptorError,
+  descriptor: record => record.controlPlan,
   owners() {
     const groups = new Map();
     for (const o of docState.objects) {
@@ -1401,34 +1386,6 @@ bool SceneControlHost::isCompiledWithWebView2() const {
 #else
     return false;
 #endif
-}
-
-bool SceneControlHost::hasReadySceneControlProgram(const SceneStore& scene) {
-    for (const auto& [ownerGuid, env] : scene.authorData().all()) {
-        if (ownerGuid.isValid()) {
-            const EntityId eid = scene.findByGuid(ownerGuid);
-            if (!eid.isValid() || !scene.isAlive(eid) ||
-                (scene.flags()[scene.toDense(eid)] & kEntityEnabled) == 0u) {
-                continue;
-            }
-        }
-        for (const auto& [rid, rec] : env.records) {
-            (void)rid;
-            if (recordIsReadySceneControl(rec)) return true;
-        }
-    }
-    return false;
-}
-
-bool SceneControlHost::hasAnySceneControlProgram(const SceneStore& scene) {
-    for (const auto& [ownerGuid, env] : scene.authorData().all()) {
-        (void)ownerGuid;
-        for (const auto& [rid, rec] : env.records) {
-            (void)rid;
-            if (isSceneControl(rec)) return true;
-        }
-    }
-    return false;
 }
 
 std::string SceneControlHost::lastError() const {
@@ -2419,17 +2376,14 @@ void SceneControlHost::syncDocument(const SceneStore& scene,
         std::string json;
         if (env) {
             auto value = editor::author::authorEnvelopeValue(*env);
-            // Only the WebView2 message carries these errors. HASH and author records stay untouched.
+            // Attach launch metadata to the WebView2 message only.
             if (auto* records = value.findKeyMut("records")) {
                 for (auto& record : records->arrayVal) {
                     const auto* payload = record.findKey("payload");
                     const auto* format = payload ? payload->findKey("format") : nullptr;
                     if (!format || format->strVal != "frame.scene-control") continue;
                     const auto* data = payload->findKey("data");
-                    std::string error;
-                    if (data && editor::scene_control::validateSceneControlDescriptor(*data, error) !=
-                                editor::scene_control::ControlStatus::Ok)
-                        record.set("controlDescriptorError", FrameValue::makeString(error));
+                    if (data) record.set("controlPlan", editor::scene_control::descriptorPlan(*data));
                 }
             }
             if (editor::author::appendFrameValueJson(value, json, true)) return json;

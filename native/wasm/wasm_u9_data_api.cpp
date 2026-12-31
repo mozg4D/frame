@@ -588,12 +588,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_scene_control_v1(uint32_t op, const uint8_
             setLastError("Malformed FrameValue in SC03");
             return 0u;
         }
-        std::string err;
-        const auto st = editor::scene_control::validateSceneControlDescriptor(data, err);
-        FV out = FV::makeObject();
-        out.objectVal.emplace_back("status", FV::makeInt(static_cast<i64>(st)));
-        out.objectVal.emplace_back("error", FV::makeString(err));
-        return storeFv(out);
+        return storeFv(editor::scene_control::descriptorPlan(data));
     }
 
     setLastError("Unsupported scene_control op");

@@ -46,6 +46,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <list>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -56,10 +57,6 @@
 #define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
 #else
 #define FRAME_WASM_EXPORT extern "C"
-#endif
-
-#ifdef __wasm_simd128__
-#include <wasm_simd128.h>
 #endif
 
 namespace frame::wasm_abi {
@@ -1670,15 +1667,14 @@ FRAME_WASM_EXPORT void frame_wasm_cloner_path_destroy(uint32_t handle) {
     gClonerPaths.erase(handle);
 }
 
-// A bounded in-place batch. Mode 3 supplies full surface frames. Mode 4
-// supplies spline segment endpoints, cumulative lengths and a sample distance.
-// Mode 5 supplies local surface samples + target/cloner matrices. Mode 6 reads
-// directly from a cached ClonerPathPlan handle.
+// In-place batches of complete occurrence matrices. Mode 5 reads local surface
+// samples and the two owner frames, mode 6 reads a cached spline path.
 FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
     const double* settings, uint32_t total, uint32_t first, uint32_t stride,
-    uint32_t count, double* frames) {
+    uint32_t count, double* frames, const double* sourceFrame) {
     setLastError("");
     if (!count || !stride || uint64_t(first) + uint64_t(count - 1) * stride >= total ||
+        (sourceFrame && !readableRange(sourceFrame, 16, sizeof(double), alignof(double))) ||
         !readableRange(settings, 20, sizeof(double), alignof(double)) || !settings ||
         !readableStrideRange(frames, static_cast<uint64_t>(count), 16u, sizeof(double), alignof(double)) || !frames) {
         setLastError("Invalid Cloner placement range");
@@ -1744,6 +1740,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
     p.randomScale = vec(15);
     p.uniformScale = settings[18] != 0;
     p.seed = static_cast<uint32_t>(settings[19]);
+    frame::Mat4d source;
+    if (sourceFrame) std::memcpy(source.m, sourceFrame, sizeof(source.m));
     frame::ClonerPlacements plan(p, total, first, stride);
     const bool sampled = p.mode == frame::ClonerMode::Surface;
     for (uint32_t i = 0; i < count; ++i, frames += 16) {
@@ -1756,7 +1754,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
                 {frames[0], frames[1], frames[2]},
                 {frames[3], frames[4], frames[5]});
         }
-        const auto frame = plan.next(sampled ? &sample : nullptr);
+        frame::Mat4d frame;
+        if (!plan.next(source, frame, sampled ? &sample : nullptr)) {
+            setLastError("Cloner occurrence transform is not finite");
+            return 0;
+        }
         std::memcpy(frames, frame.m, sizeof(frame.m));
     }
     return 1;
@@ -1884,6 +1886,13 @@ struct FppReader {
     template<class T>
     bool readArray(std::vector<T>& values, uint32_t count) {
         return resize(values, count, sizeof(T)) && readBytes(values.data(), values.size() * sizeof(T));
+    }
+    bool readArray(std::span<const uint32_t>& values, uint32_t count) {
+        if (count > (len - pos) / sizeof(uint32_t) ||
+            (reinterpret_cast<uintptr_t>(ptr + pos) % alignof(uint32_t)) != 0) return false;
+        values = {reinterpret_cast<const uint32_t*>(ptr + pos), count};
+        pos += values.size_bytes();
+        return true;
     }
     bool readU32(uint32_t& out) { return readBytes(&out, sizeof(uint32_t)); }
     bool readF64(double& out) { return readBytes(&out, sizeof(double)); }
@@ -2117,12 +2126,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_origin_v1(double* bounds) {
 
 // Only touched rows cross the boundary. Read every row before reusing the
 // caller's scratch for edge/vertex/cell lists and vec4 evaluation ranges.
+// A larger result reports its exact length without overwriting the source.
 FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_jobs_v1(uint32_t* p, uint32_t words,
-                                                        uint32_t capacity, uint32_t totalCells) {
+                                                        uint32_t capacity, uint32_t totalCells,
+                                                        uint32_t storageWords) {
     using frame::fast_patch::IncidentJobs;
-    if (!words || words > capacity || words > IncidentJobs::capacity * (4u + 5u * 5u) ||
+    if (!words || words > capacity || storageWords < 4 ||
         !readableRange(p, capacity, sizeof(uint32_t), alignof(uint32_t))) return 0;
-    IncidentJobs jobs;
+    auto& jobs = IncidentJobs::begin();
     for (uint32_t k = 0; k < words;) {
         if (words - k < 4 || !jobs.addEdge(p[k], p[k+1], p[k+2])) return 0;
         const uint32_t n = p[k+3];
@@ -2132,17 +2143,21 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_jobs_v1(uint32_t* p, uint32_t w
             if (p[k] >= totalCells || !jobs.addCell(p[k], p[k+1], p[k+2], p[k+3], p[k+4])) return 0;
     }
     if (!jobs.partial(totalCells)) return 0;
-    const uint32_t size = 4 + jobs.edgeCount + jobs.vertexCount + jobs.cellCount + jobs.rangeCount * 4;
-    if (size > capacity) return 0;
-    p[0] = jobs.edgeCount;
-    p[1] = jobs.vertexCount;
-    p[2] = jobs.cellCount;
+    const uint64_t ranges = jobs.rangeCount * 4;
+    const uint64_t size = 4 + ranges + jobs.edges.size() + jobs.vertices.size() + jobs.cells.size();
+    if (size > UINT32_MAX / sizeof(uint32_t) ||
+        std::max<uint64_t>({ranges, jobs.edges.size(), jobs.cells.size()}) > storageWords - 4u) return 0;
+    const auto required = static_cast<uint32_t>(size);
+    if (required > capacity) return required;
+    p[0] = static_cast<uint32_t>(jobs.edges.size());
+    p[1] = static_cast<uint32_t>(jobs.vertices.size());
+    p[2] = static_cast<uint32_t>(jobs.cells.size());
     p[3] = jobs.aliasCount;
-    auto* q = std::copy_n(jobs.edges, jobs.edgeCount, p + 4);
-    q = std::copy_n(jobs.vertices, jobs.vertexCount, q);
-    q = std::copy_n(jobs.cells, jobs.cellCount, q);
-    std::copy_n(jobs.ranges, jobs.rangeCount * 4, q);
-    return size;
+    auto* q = std::copy(jobs.edges.begin(), jobs.edges.end(), p + 4);
+    q = std::copy(jobs.vertices.begin(), jobs.vertices.end(), q);
+    for (const auto& cell : jobs.cells) *q++ = cell.id;
+    jobs.writeRanges(q);
+    return required;
 }
 
 // p0, p3 and the two relative handles. kind 0 returns only the CAD
@@ -2325,14 +2340,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_hard_edges(
         return 0u;
     }
     std::vector<uint32_t> pairs;
+    bool unchanged = false;
     if (!frame::fast_patch::computeFastPatchHardEdges(
             cage, edgeSubdivsPtr, edgeCount, edgeEndpointsPtr, edgeVertOffsetPtr,
-            opts.reuse, pairs, &err)) {
+            opts.reuse, pairs, &err, {}, &unchanged)) {
         setLastError(err.empty() ? "FastPatch hard-edge computation failed" : err);
         return 0u;
     }
-    std::vector<uint8_t> out(pairs.size() * sizeof(uint32_t));
-    if (!pairs.empty()) std::memcpy(out.data(), pairs.data(), out.size());
+    // A missing row retains the previously published partition. A row with
+    // zero words explicitly clears it when the last sharp seam is smoothed.
+    if (unchanged) return storeBytesResult({});
+    const auto words = static_cast<uint32_t>(pairs.size());
+    std::vector<uint8_t> out((pairs.size() + 1) * sizeof(uint32_t));
+    std::memcpy(out.data(), &words, sizeof(words));
+    if (words) std::memcpy(out.data() + sizeof(words), pairs.data(), pairs.size() * sizeof(uint32_t));
     return storeBytesResult(std::move(out));
 }
 
@@ -2929,6 +2950,17 @@ bool parseCgr1(const uint8_t* ptr, uint32_t len, frame::SplineCageData& cage, fr
     return true;
 }
 
+void writeCellLoops(WireBufWriter& w, const std::vector<std::vector<frame::SplineCellEdgeRef>>& loops) {
+    w.u32v(static_cast<uint32_t>(loops.size()));
+    for (const auto& loop : loops) {
+        w.u32v(static_cast<uint32_t>(loop.size()));
+        for (const auto ref : loop) {
+            w.u32v(ref.edge);
+            w.u8v(ref.reversed ? 1u : 0u);
+        }
+    }
+}
+
 void writeResolvedCellList(WireBufWriter& w, const std::vector<frame::cage_resolver::ResolvedCell>& list) {
     w.u32v(static_cast<uint32_t>(list.size()));
     for (const auto& c : list) {
@@ -2937,14 +2969,7 @@ void writeResolvedCellList(WireBufWriter& w, const std::vector<frame::cage_resol
         w.u8v(fl);
         w.u32v(c.sides);
         w.f64v(c.hasArea ? c.area : 0.0);
-        w.u32v(static_cast<uint32_t>(c.loops.size()));
-        for (const auto& lp : c.loops) {
-            w.u32v(static_cast<uint32_t>(lp.size()));
-            for (const auto& ref : lp) {
-                w.u32v(ref.edge);
-                w.u8v(ref.reversed ? 1u : 0u);
-            }
-        }
+        writeCellLoops(w, c.loops);
     }
 }
 
@@ -3170,19 +3195,23 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cage_translated_rings(const uint8_t* inPtr
 // =============================================================================
 namespace {
 
-constexpr size_t kMaxSplineLruEntries = 8u;
-constexpr size_t kMaxSplineLruBytes = 16u * 1024u * 1024u;
+using frame::spline_generators::ExtrusionPlan;
 
+// Cache by exact input bytes and by the handle used for offset-only edits.
+// std::list keeps owned key bytes and plan addresses stable while entries move.
 struct ExtrusionPlanSlot {
-    uint32_t token = 0u;
-    size_t bytes = 0u;
-    std::string profileKey; // Empty for orderedExtrusion
-    std::unique_ptr<frame::spline_generators::ExtrusionPlan> plan;
+    uint32_t token;
+    size_t bytes;
+    std::string profile;
+    ExtrusionPlan plan;
 };
 
-std::vector<ExtrusionPlanSlot> gExtrusionPlans; // Ordered LRU (front = oldest, back = newest)
-size_t gExtrusionPlanBytes = 0u;
-uint32_t gNextExtrusionToken = 1u;
+using PlanList = std::list<ExtrusionPlanSlot>;
+PlanList gExtrusionPlans;
+std::unordered_map<std::string_view, PlanList::iterator> gProfiles;
+std::unordered_map<uint32_t, PlanList::iterator> gPlanTokens;
+size_t gExtrusionPlanBytes = 0;
+uint32_t gNextExtrusionToken = 1;
 
 void writeRawBytes(WireBufWriter& w, const void* ptr, size_t n) {
     if (n == 0u) return;
@@ -3260,7 +3289,7 @@ void writeCage(WireBufWriter& w, const frame::SplineCageData& c) {
     }
 }
 
-bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceOut = nullptr) {
+bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string_view* rawSliceOut = nullptr) {
     const size_t startPos = r.pos;
     c = {};
     uint32_t ver = 4u, vCount = 0u, sCount = 0u, qCount = 0u, fhCount = 0u;
@@ -3325,7 +3354,7 @@ bool readCage(WireBufReader& r, frame::SplineCageData& c, std::string* rawSliceO
         c.freeHandles.push_back(fh);
     }
     if (rawSliceOut) {
-        rawSliceOut->assign(reinterpret_cast<const char*>(r.ptr + startPos), r.pos - startPos);
+        *rawSliceOut = {reinterpret_cast<const char*>(r.ptr + startPos), r.pos - startPos};
     }
     return true;
 }
@@ -3377,14 +3406,7 @@ void writeResolvedPlan(WireBufWriter& w, const frame::spline_generators::Generat
         if (f.hasQuad && f.quad.hasW) {
             for (int k = 0; k < 4; ++k) w.f64v(f.quad.w[k]);
         }
-        w.u32v(static_cast<uint32_t>(f.loops.size()));
-        for (const auto& lp : f.loops) {
-            w.u32v(static_cast<uint32_t>(lp.size()));
-            for (const auto& ref : lp) {
-                w.u32v(ref.edge);
-                w.u8v(ref.reversed ? 1u : 0u);
-            }
-        }
+        writeCellLoops(w, f.loops);
     }
 }
 
@@ -3411,54 +3433,38 @@ void writeDirectSurface(WireBufWriter& w, const frame::spline_generators::Direct
     }
 }
 
-uint32_t insertExtrusionPlanLru(frame::spline_generators::ExtrusionPlan&& plan, std::string profileKey) {
-    const uint32_t token = gNextExtrusionToken++;
-    plan.token = token;
-    const size_t bytes = plan.byteSize + profileKey.size();
-    if (bytes <= kMaxSplineLruBytes) {
-        gExtrusionPlans.push_back({
-            token,
-            bytes,
-            std::move(profileKey),
-            std::make_unique<frame::spline_generators::ExtrusionPlan>(std::move(plan)),
-        });
-        gExtrusionPlanBytes += bytes;
-        while (gExtrusionPlans.size() > kMaxSplineLruEntries || gExtrusionPlanBytes > kMaxSplineLruBytes) {
-            gExtrusionPlanBytes -= gExtrusionPlans.front().bytes;
-            gExtrusionPlans.erase(gExtrusionPlans.begin());
-        }
+const ExtrusionPlanSlot* retainExtrusionPlan(ExtrusionPlan& plan, std::string_view key) {
+    constexpr size_t capacity = 16u * 1024u * 1024u;
+    auto storage = [](const auto& v) { return static_cast<uint64_t>(v.capacity()) * sizeof(v[0]); };
+    const uint64_t bytes =
+        sizeof(ExtrusionPlanSlot) + key.size() + storage(plan.positions) +
+        storage(plan.isCornerVertex) + storage(plan.isHardCornerVertex) +
+        storage(plan.indices) + storage(plan.walls) + storage(plan.ends) +
+        storage(plan.knots) + storage(plan.controls) +
+        sizeof(decltype(gPlanTokens)::value_type) + sizeof(decltype(gProfiles)::value_type);
+    if (bytes > capacity || !gNextExtrusionToken) return nullptr;
+    while (gExtrusionPlanBytes + bytes > capacity) {
+        const auto& old = gExtrusionPlans.front();
+        gExtrusionPlanBytes -= old.bytes;
+        gProfiles.erase(old.profile);
+        gPlanTokens.erase(old.token);
+        gExtrusionPlans.pop_front();
     }
-    return token;
+    const auto slot = gExtrusionPlans.emplace(gExtrusionPlans.end(), gNextExtrusionToken++,
+        static_cast<size_t>(bytes), std::string(key), std::move(plan));
+    gProfiles.emplace(slot->profile, slot);
+    gPlanTokens.emplace(slot->token, slot);
+    gExtrusionPlanBytes += slot->bytes;
+    return &*slot;
 }
 
-const frame::spline_generators::ExtrusionPlan* findExtrusionPlanByKey(const std::string& key) {
-    if (key.empty()) return nullptr;
-    for (size_t i = 0; i < gExtrusionPlans.size(); ++i) {
-        if (gExtrusionPlans[i].profileKey == key) {
-            if (i + 1u < gExtrusionPlans.size()) {
-                ExtrusionPlanSlot slot = std::move(gExtrusionPlans[i]);
-                gExtrusionPlans.erase(gExtrusionPlans.begin() + static_cast<ptrdiff_t>(i));
-                gExtrusionPlans.push_back(std::move(slot));
-            }
-            return gExtrusionPlans.back().plan.get();
-        }
-    }
-    return nullptr;
-}
-
-const frame::spline_generators::ExtrusionPlan* findExtrusionPlanByToken(uint32_t token) {
-    if (!token) return nullptr;
-    for (size_t i = 0; i < gExtrusionPlans.size(); ++i) {
-        if (gExtrusionPlans[i].token == token) {
-            if (i + 1u < gExtrusionPlans.size()) {
-                ExtrusionPlanSlot slot = std::move(gExtrusionPlans[i]);
-                gExtrusionPlans.erase(gExtrusionPlans.begin() + static_cast<ptrdiff_t>(i));
-                gExtrusionPlans.push_back(std::move(slot));
-            }
-            return gExtrusionPlans.back().plan.get();
-        }
-    }
-    return nullptr;
+template<class Index, class Key>
+const ExtrusionPlanSlot* touchExtrusionPlan(const Index& index, const Key& key) {
+    const auto it = index.find(key);
+    if (it == index.end()) return nullptr;
+    const auto slot = it->second;
+    gExtrusionPlans.splice(gExtrusionPlans.end(), gExtrusionPlans, slot);
+    return &*slot;
 }
 
 uint32_t packSgn0() {
@@ -3476,10 +3482,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(const uint8_t* inPtr, uint
         return 0u;
     }
     WireBufReader r{inPtr, inLen, 0u};
-    uint8_t mode = 0u, kind = 0u, flags = 0u, reserved = 0u;
+    uint8_t head = 0u, kind = 0u, flags = 0u, reserved = 0u;
     frame::spline_generators::GeneratorParams params{};
-    if (!r.tag("SGI1") || !r.u8v(mode) || !r.u8v(kind) || !r.u8v(flags) || !r.u8v(reserved) ||
-        mode > 2u || kind > 3u ||
+    if (!r.tag("SGI1") || !r.u8v(head) || !r.u8v(kind) || !r.u8v(flags) || !r.u8v(reserved) ||
+        head != 0u || reserved != 0u || kind > 3u ||
         !r.f64v(params.extrude.offset) || !r.f64v(params.extrude.startFillet) ||
         !r.f64v(params.extrude.endFillet) || !r.f64v(params.lathe.angleDeg)) {
         setLastError("Malformed SGI1 header");
@@ -3508,77 +3514,49 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(const uint8_t* inPtr, uint
         return 0u;
     }
     std::vector<frame::SplineCageData> inputs(inputCount);
-    const bool cacheProfiles = mode == 1u || (mode == 0u && params.kind == frame::spline_generators::GeneratorKind::Extrude && params.direct);
-    std::vector<std::string> inputKeys(cacheProfiles ? inputCount : 0u);
+    const bool cacheProfiles = params.kind == frame::spline_generators::GeneratorKind::Extrude &&
+                               params.direct && params.extrude.supportsPlan();
+    std::vector<std::string_view> inputKeys(cacheProfiles ? inputCount : 0u);
     for (uint32_t i = 0; i < inputCount; ++i) {
         if (!readCage(r, inputs[i], cacheProfiles ? &inputKeys[i] : nullptr)) {
             setLastError("Malformed SGI1 input cage");
             return 0u;
         }
     }
-    if (inputs.empty() && mode != 0u) {
-        setLastError("Choose a spline profile");
-        return 0u;
+    std::vector<const ExtrusionPlan*> cached(inputKeys.size());
+    const bool single = inputKeys.size() == 1;
+    uint32_t token = 0;
+    for (size_t i = 0; i < inputKeys.size(); ++i) {
+        if (const auto* slot = touchExtrusionPlan(gProfiles, inputKeys[i])) {
+            cached[i] = &slot->plan;
+            if (single) token = slot->token;
+        }
     }
-
     std::string err;
-    if (mode == 1u) { // PlanarExtrusionOnly
-        frame::spline_generators::DirectExtrusionResult dr;
-        const auto* cached = findExtrusionPlanByKey(inputKeys[0]);
-        if (!frame::spline_generators::buildPlanarExtrusion(inputs[0], params.extrude, cached, dr, &err) || !dr.ok) {
-            return packSgn0();
-        }
-        uint32_t token = dr.profileToken;
-        if (dr.hasNewPlan) token = insertExtrusionPlanLru(std::move(dr.plan), inputKeys[0]);
-        WireBufWriter w;
-        w.tag("SGO1");
-        w.u8v(static_cast<uint8_t>(1u | 8u | 16u | 64u)); // hasCage | hasDirectSurface | hasDelta | hasProfileToken
-        writeCage(w, dr.cage);
-        writeDirectSurface(w, dr.surface);
-        w.f64v(dr.delta.x); w.f64v(dr.delta.y); w.f64v(dr.delta.z);
-        w.u32v(token);
-        return storeBytesResult(std::move(w.data));
-    }
-
-    if (mode == 2u) { // OrderedExtrusion
-        frame::spline_generators::DirectExtrusionResult dr;
-        if (!frame::spline_generators::buildOrderedExtrusion(inputs[0], params.extrude, dr, &err) || !dr.ok) {
-            return packSgn0();
-        }
-        const uint32_t token = insertExtrusionPlanLru(std::move(dr.plan), std::string{});
-        WireBufWriter w;
-        w.tag("SGO1");
-        w.u8v(static_cast<uint8_t>(8u | 16u | 32u | 64u)); // hasDirectSurface | hasDelta | hasParameters | hasProfileToken
-        writeDirectSurface(w, dr.surface);
-        w.f64v(dr.delta.x); w.f64v(dr.delta.y); w.f64v(dr.delta.z);
-        w.u32v(static_cast<uint32_t>(dr.parameters.size()));
-        writeRawBytes(w, dr.parameters.data(), dr.parameters.size() * sizeof(double));
-        w.u32v(token);
-        return storeBytesResult(std::move(w.data));
-    }
-
-    // mode == 0: Generate
-    std::vector<const frame::spline_generators::ExtrusionPlan*> cachedPlans;
-    const std::vector<const frame::spline_generators::ExtrusionPlan*>* cachedPtr = nullptr;
-    if (cacheProfiles) {
-        cachedPlans.resize(inputCount, nullptr);
-        for (uint32_t i = 0; i < inputCount; ++i) cachedPlans[i] = findExtrusionPlanByKey(inputKeys[i]);
-        cachedPtr = &cachedPlans;
-    }
+    ExtrusionPlan pending;
     frame::spline_generators::GeneratorOutput out;
-    if (!frame::spline_generators::generateSplineCage(params, inputs, out, &err, cachedPtr)) {
+    if (!frame::spline_generators::generateSplineCage(params, inputs, out, &err, cached,
+                                                       single && !token ? &pending : nullptr)) {
         setLastError(err.empty() ? "Spline generation failed" : err);
         return 0u;
     }
-    uint32_t token = out.profileToken;
-    if (out.hasDirect && out.hasNewPlan && inputCount == 1u) {
-        token = insertExtrusionPlanLru(std::move(out.newPlan), inputKeys[0]);
+
+    const ExtrusionPlan* display = nullptr;
+    if (out.hasDirect && single) {
+        display = cached.front();
+        if (!display) {
+            if (const auto* slot = retainExtrusionPlan(pending, inputKeys.front())) {
+                token = slot->token;
+                display = &slot->plan;
+            } else display = &pending;
+        }
     }
     uint8_t rflags = 1u; // hasCage
     if (out.hasSources) rflags |= 2u;
     if (out.resolved.present) rflags |= 4u;
     if (out.hasDirect) rflags |= 8u;
-    if (token != 0u) rflags |= 64u;
+    if (display) rflags |= 32u;
+    if (display && token) rflags |= 64u;
     WireBufWriter w;
     w.tag("SGO1");
     w.u8v(rflags);
@@ -3589,37 +3567,58 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_generate(const uint8_t* inPtr, uint
     }
     if (out.resolved.present) writeResolvedPlan(w, out.resolved);
     if (out.hasDirect) writeDirectSurface(w, out.directSurface);
-    if (token != 0u) w.u32v(token);
+    if (display) {
+        // Match the authored segment stream exactly: bottom, top, then straight rails.
+        const uint64_t count = 2ull * display->knots.size() + display->controls.size();
+        if (count * sizeof(double) + 8u + w.data.size() > w.data.max_size()) {
+            setLastError("Extrusion display exceeds addressable bytes");
+            return 0u;
+        }
+        w.u32v(static_cast<uint32_t>(count));
+        for (unsigned ring = 0; ring < 2; ++ring)
+            writeRawBytes(w, display->knots.data(), display->knots.size() * sizeof(double));
+        for (size_t i = 0; i < display->controls.size(); ++i) w.f64v(1.0);
+        if (token) w.u32v(token);
+    }
     return storeBytesResult(std::move(w.data));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_extrusion_reuse(uint32_t token, double offset, uint32_t startCap, uint32_t endCap) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_extrusion_reuse(uint32_t token, double offset, uint32_t startCap,
+                                                      uint32_t endCap, double startFillet, double endFillet) {
     setLastError("");
-    if (!token || !std::isfinite(offset) || std::abs(offset) <= 1e-9) return packSgn0();
-    const auto* plan = findExtrusionPlanByToken(token);
-    if (!plan) return packSgn0();
+    frame::spline_generators::ExtrudeGenOptions options;
+    options.offset = offset;
+    options.startCap = startCap != 0;
+    options.endCap = endCap != 0;
+    options.startFillet = startFillet;
+    options.endFillet = endFillet;
+    if (!token || !options.supportsPlan()) return packSgn0();
+    const auto* slot = touchExtrusionPlan(gPlanTokens, token);
+    if (!slot) return packSgn0();
+    const auto& plan = slot->plan;
     frame::spline_generators::DirectExtrusionSurface surface;
-    if (!frame::spline_generators::buildExtrusionSurfaceFromPlan(*plan, offset, startCap != 0u, endCap != 0u, true, surface)) {
-        return packSgn0();
+    if (!frame::spline_generators::buildExtrusionSurfaceFromPlan(
+            plan, offset, options.startCap, options.endCap, true, surface)) {
+        setLastError("Invalid extrusion surface");
+        return 0;
     }
-    const frame::Vec3d delta = plan->normal * offset;
     WireBufWriter w;
     w.tag("SGO1");
-    w.u8v(static_cast<uint8_t>(8u | 16u)); // hasDirectSurface | hasDelta
+    w.u8v(static_cast<uint8_t>(8u | 16u)); // surface and updated top controls
     writeDirectSurface(w, surface);
-    w.f64v(delta.x); w.f64v(delta.y); w.f64v(delta.z);
-    return storeBytesResult(std::move(w.data));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_extrusion_plan_free(uint32_t token) {
-    for (size_t i = 0; i < gExtrusionPlans.size(); ++i) {
-        if (gExtrusionPlans[i].token == token) {
-            gExtrusionPlanBytes -= gExtrusionPlans[i].bytes;
-            gExtrusionPlans.erase(gExtrusionPlans.begin() + static_cast<ptrdiff_t>(i));
-            return 1u;
-        }
+    const uint64_t values = 3ull * plan.controls.size();
+    if (values * sizeof(double) + 4u + w.data.size() > w.data.max_size()) {
+        setLastError("Extrusion controls exceed addressable bytes");
+        return 0u;
     }
-    return 0u;
+    w.u32v(static_cast<uint32_t>(values));
+    if (!plan.emitTopControls(offset, [&](const frame::Vec3d& point) {
+            w.f64v(point.x); w.f64v(point.y); w.f64v(point.z);
+        })) {
+        setLastError("Invalid extrusion control");
+        return 0u;
+    }
+    return storeBytesResult(std::move(w.data));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_cage(uint32_t shapeKind,
@@ -3846,78 +3845,21 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hardware_auto_name(uint32_t shapeKind,
     return storeBytesResult(std::move(bytes));
 }
 
-// Replaces standalone tools/stl-simd.c affine kernel inside frame-core.wasm (WASM SIMD128 f64x2).
-FRAME_WASM_EXPORT uint32_t frame_wasm_affine_transform(const float* src,
-                                                       void* dst,
-                                                       uint32_t vertices,
-                                                       const double* matrix16,
-                                                       uint32_t doubles) {
-    setLastError("");
-    if (vertices == 0u) return 1u;
-    if (!src || !dst || !matrix16 ||
-        !readableStrideRange(src, static_cast<uint64_t>(vertices), 3u, sizeof(float), alignof(float)) ||
-        !readableRange(matrix16, 16u, sizeof(double), alignof(double))) {
-        setLastError("Invalid affine transform input pointers");
-        return 0u;
+// Host buffers may hold Float32 geometry or Float64 authoring coordinates.
+// Both are staged in binary64, transformed in place and rounded on final output.
+FRAME_WASM_EXPORT uint32_t frame_wasm_affine_transform(
+    double* xyz, uint32_t vertices, const double* matrix16) {
+    if (!readableStrideRange(xyz, vertices, 3u, sizeof(double), alignof(double)) ||
+        !readableRange(matrix16, 16u, sizeof(double), alignof(double))) return 0;
+    frame::Mat4d transform;
+    std::memcpy(transform.m, matrix16, sizeof(transform.m));
+    for (uint32_t i = 0; i < vertices; ++i, xyz += 3) {
+        const auto p = transform.transformPoint({xyz[0], xyz[1], xyz[2]});
+        xyz[0] = p.x;
+        xyz[1] = p.y;
+        xyz[2] = p.z;
     }
-    if (doubles) {
-        if (!readableStrideRange(dst, static_cast<uint64_t>(vertices), 3u, sizeof(double), alignof(double))) {
-            setLastError("Invalid affine transform Float64 destination");
-            return 0u;
-        }
-    } else {
-        if (!readableStrideRange(dst, static_cast<uint64_t>(vertices), 3u, sizeof(float), alignof(float))) {
-            setLastError("Invalid affine transform Float32 destination");
-            return 0u;
-        }
-    }
-    float* fOut = static_cast<float*>(dst);
-    double* dOut = static_cast<double*>(dst);
-#ifdef __wasm_simd128__
-    const v128_t a = wasm_v128_load(matrix16);
-    const v128_t b = wasm_v128_load(matrix16 + 4);
-    const v128_t c = wasm_v128_load(matrix16 + 8);
-    const v128_t t = wasm_v128_load(matrix16 + 12);
-    for (uint32_t i = 0; i < vertices; ++i) {
-        const double x = static_cast<double>(src[i * 3u]);
-        const double y = static_cast<double>(src[i * 3u + 1u]);
-        const double z = static_cast<double>(src[i * 3u + 2u]);
-        const v128_t xy = wasm_f64x2_add(
-            wasm_f64x2_add(
-                wasm_f64x2_add(wasm_f64x2_mul(a, wasm_f64x2_splat(x)),
-                               wasm_f64x2_mul(b, wasm_f64x2_splat(y))),
-                wasm_f64x2_mul(c, wasm_f64x2_splat(z))),
-            t);
-        const double zz = matrix16[2] * x + matrix16[6] * y + matrix16[10] * z + matrix16[14];
-        if (doubles) {
-            wasm_v128_store(dOut + i * 3u, xy);
-            dOut[i * 3u + 2u] = zz;
-        } else {
-            fOut[i * 3u]      = static_cast<float>(wasm_f64x2_extract_lane(xy, 0));
-            fOut[i * 3u + 1u] = static_cast<float>(wasm_f64x2_extract_lane(xy, 1));
-            fOut[i * 3u + 2u] = static_cast<float>(zz);
-        }
-    }
-#else
-    for (uint32_t i = 0; i < vertices; ++i) {
-        const double x = static_cast<double>(src[i * 3u]);
-        const double y = static_cast<double>(src[i * 3u + 1u]);
-        const double z = static_cast<double>(src[i * 3u + 2u]);
-        const double ox = matrix16[0] * x + matrix16[4] * y + matrix16[8]  * z + matrix16[12];
-        const double oy = matrix16[1] * x + matrix16[5] * y + matrix16[9]  * z + matrix16[13];
-        const double oz = matrix16[2] * x + matrix16[6] * y + matrix16[10] * z + matrix16[14];
-        if (doubles) {
-            dOut[i * 3u]      = ox;
-            dOut[i * 3u + 1u] = oy;
-            dOut[i * 3u + 2u] = oz;
-        } else {
-            fOut[i * 3u]      = static_cast<float>(ox);
-            fOut[i * 3u + 1u] = static_cast<float>(oy);
-            fOut[i * 3u + 2u] = static_cast<float>(oz);
-        }
-    }
-#endif
-    return 1u;
+    return 1;
 }
 
 // =============================================================================
@@ -3926,59 +3868,30 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_affine_transform(const float* src,
 
 namespace {
 
-void writeCageCells(WireBufWriter& w,
-                    const frame::SplineCageData& c,
-                    bool triangleVertices = false) {
-    if (triangleVertices) {
-        w.u8v(2u);
-        w.u32v(static_cast<uint32_t>(c.sourceCells.size()));
-        for (const auto& cell : c.sourceCells) {
-            for (const auto& ref : cell.loops.front()) {
-                const auto& edge = c.segments[ref.edge];
-                w.str(c.vertices[ref.reversed ? edge.b : edge.a].id);
-            }
-        }
-        return;
+void writeCageCells(WireBufWriter& w, const frame::SplineCageData& c, bool belt = false) {
+    if (!belt) {
+        w.u8v(!c.sourceCells.empty());
+        if (c.sourceCells.empty()) return;
     }
-    if (!c.sourceCells.empty()) {
-        w.u8v(1u);
-        w.u32v(static_cast<uint32_t>(c.sourceCells.size()));
-        for (const auto& cell : c.sourceCells) {
-            w.u32v(static_cast<uint32_t>(cell.loops.size()));
-            for (const auto& lp : cell.loops) {
-                w.u32v(static_cast<uint32_t>(lp.size()));
-                for (const auto& ref : lp) {
-                    w.u32v(ref.edge);
-                    w.u8v(ref.reversed ? 1u : 0u);
-                }
-            }
+    w.u32v(static_cast<uint32_t>(c.sourceCells.size()));
+    for (const auto& cell : c.sourceCells) {
+        if (belt) {
+            w.u8v(cell.gridKind);
+            w.u8v((cell.hasPlanar ? 1u : 0u) | (cell.planar ? 2u : 0u));
         }
-        return;
+        writeCellLoops(w, cell.loops);
     }
-    w.u8v(0u);
 }
 
 bool readCageCells(WireBufReader& r, frame::SplineCageData& c) {
-    uint8_t mode = 0u;
-    if (!r.u8v(mode)) return false;
+    uint8_t present = 0u;
+    if (!r.u8v(present) || present > 1) return false;
     c.sourceCells.clear();
-    if (mode == 0u) return true;
-    if (mode == 1u) {
-        size_t used = 0;
-        if (!frame::readSplineCells({r.ptr+r.pos, r.len-r.pos}, c, used)) return false;
-        r.pos += used;
-        return true;
-    }
-    if (mode == 2u) {
-        uint32_t triCount = 0u;
-        if (!r.u32v(triCount) || !r.canReadCount(triCount, 12u)) return false;
-        std::string tmp;
-        for (uint32_t i = 0; i < triCount * 3u; ++i) {
-            if (!r.str(tmp)) return false;
-        }
-        return true;
-    }
-    return false;
+    if (!present) return true;
+    size_t used = 0;
+    if (!frame::readSplineCells({r.ptr + r.pos, r.len - r.pos}, c, used)) return false;
+    r.pos += used;
+    return true;
 }
 
 void writeOutlinePlane(WireBufWriter& w, const frame::spline_outline_cage::OutlinePlane& pl) {
@@ -4353,32 +4266,28 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_recognize(
     const uint8_t* optPtr, uint32_t optLen,
     const frame::Vec2f* uvPtr, uint32_t uvCount) {
     setLastError("");
-    // Bit 0 selects Float64, bit 1 extracts faces rejected by the host's
-    // tessellator, bit 2 also returns one-based source corners for GPU remaps.
-    const bool isF64 = (format & 1u) != 0;
-    const bool subset = (format & 2u) != 0;
-    const bool corners = (format & 4u) != 0;
-    const size_t coordWidth = isF64 ? sizeof(double) : sizeof(float);
-    const size_t coordAlign = isF64 ? alignof(double) : alignof(float);
-    if (format > 7u || (corners && !subset) ||
-        (vertCount > 0u && (!posPtr || !readableStrideRange(posPtr, static_cast<uint64_t>(vertCount), 3u, coordWidth, coordAlign))) ||
-        (idxCount > 0u && (!idxPtr || !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))))) {
-        setLastError("Invalid surface recognition mesh buffers");
+    namespace sr = frame::surface_recognition;
+    const bool isF64 = (format & 1u) != 0, corners = (format & 2u) != 0;
+    const size_t stride = isF64 ? sizeof(double) : sizeof(float);
+    const bool project = uvPtr || uvCount;
+    const bool quad = optLen != 0;
+    static_assert(sizeof(frame::Vec3f) == 12 && sizeof(frame::Vec2f) == 8 && sizeof(frame::Vec2d) == 16);
+    if (format > 3u || !vertCount || !readableStrideRange(posPtr, vertCount, 3u, stride, stride) ||
+        (idxCount && !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))) ||
+        (project && (isF64 || !idxCount || uvCount != idxCount ||
+                     !readableRange(uvPtr, uvCount, sizeof(*uvPtr), alignof(frame::Vec2f)))) ||
+        (quad && (!project || !readableRange(optPtr, optLen, 1u, 1u)))) {
+        setLastError("Invalid surface recognition buffers");
         return 0u;
     }
-    if (optLen && !readableRange(optPtr, optLen, 1u, 1u)) {
-        setLastError("Invalid surface recognition options buffer");
-        return 0u;
-    }
-    if (uvPtr || uvCount) {
-        // Project every published patch with one acceleration structure.
-        static_assert(sizeof(frame::Vec3f) == 12 && sizeof(frame::Vec2f) == 8 && sizeof(frame::Vec2d) == 16);
+
+    sr::RecognitionResult plan;
+    std::vector<frame::SplineCageData> patches;
+    WireBufWriter w;
+    if (quad) {
         WireBufReader r{optPtr, optLen, 0u};
         uint32_t count = 0;
-        std::vector<frame::SplineCageData> patches;
-        if (format || !idxCount || uvCount != idxCount ||
-            !readableRange(uvPtr, uvCount, sizeof(*uvPtr), alignof(frame::Vec2f)) ||
-            !r.u32v(count) || !count || !r.canReadCount(count, 33u) ||
+        if (!r.u32v(count) || !count || !r.canReadCount(count, 33u) ||
             !frame::ExpansionBudget{frame::ExpansionBudget::remainingBytes()}.reserve(patches, count)) {
             setLastError("Invalid recognition UV buffers");
             return 0u;
@@ -4390,18 +4299,56 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_recognize(
                 return 0u;
             }
         }
+        if (r.pos != r.len) { setLastError("Unexpected recognition UV data"); return 0u; }
+    } else {
+        std::string err;
+        const auto* f32 = isF64 ? nullptr : static_cast<const float*>(posPtr);
+        const auto* f64 = isF64 ? static_cast<const double*>(posPtr) : nullptr;
+        if (!sr::recognizeMesh(f32, f64, vertCount, idxCount ? idxPtr : nullptr, idxCount, plan, &err)) {
+            setLastError(err.empty() ? "Surface recognition failed" : err);
+            return 0u;
+        }
+        sr::MeshRemainder rest;
+        if (!plan.accepted.empty() && !sr::buildRemainder(vertCount, {idxPtr, idxCount}, plan.accepted, rest)) {
+            setLastError("Invalid or unrepresentable recognition remainder");
+            return 0u;
+        }
+        const uint64_t row = 3u * stride;
+        const uint64_t bytes = 16 + row * rest.sourceVertices.size() +
+            uint64_t(rest.indices.size()) * (corners ? 8 : 4);
+        if (!frame::ExpansionBudget{frame::ExpansionBudget::remainingBytes()}.reserve(w.data, bytes)) {
+            setLastError("Recognition remainder exceeds available storage");
+            return 0u;
+        }
+        w.tag("SRG2");
+        w.u32v(plan.faceted ? 1u : 0u);
+        w.u32v(static_cast<uint32_t>(rest.sourceVertices.size()));
+        w.u32v(static_cast<uint32_t>(rest.faces.size()));
+        for (uint32_t v : rest.sourceVertices)
+            writeRawBytes(w, static_cast<const uint8_t*>(posPtr) + v * row, static_cast<size_t>(row));
+        writeRawBytes(w, rest.indices.data(), rest.indices.size() * sizeof(uint32_t));
+        if (corners) for (uint32_t f : rest.faces) for (uint32_t k = 1; k <= 3; ++k) w.u32v(3 * f + k);
+
+        w.u32v(static_cast<uint32_t>(plan.batches.size()));
+        if (project) patches.reserve(plan.batches.size());
+        for (auto& batch : plan.batches) {
+            w.u32v(static_cast<uint32_t>(batch.size()));
+            for (const auto& cage : batch) writeCage(w, cage);
+            if (project) patches.push_back(frame::spline_generators::mergePatchSources(batch));
+        }
+        plan = {};
+    }
+    if (project) {
         std::vector<frame::uv_tools::ProjectedPatch> projected;
-        if (r.pos != r.len ||
-            !frame::uv_tools::projectMeshUv({static_cast<const frame::Vec3f*>(posPtr), vertCount},
+        if (!frame::uv_tools::projectMeshUv({static_cast<const frame::Vec3f*>(posPtr), vertCount},
                 {idxPtr, idxCount}, {uvPtr, uvCount}, true, {}, patches, projected)) {
             setLastError("Recognition UV projection failed");
             return 0u;
         }
         patches.clear();
-        uint64_t bytes = uint64_t(count) * 4;
+        uint64_t bytes = w.data.size() + uint64_t(projected.size()) * 4;
         for (const auto& patch : projected) for (const auto& row : patch)
             bytes += 8 + row.key.size() + uint64_t(row.uv.size()) * sizeof(frame::Vec2d);
-        WireBufWriter w;
         if (!frame::ExpansionBudget{frame::ExpansionBudget::remainingBytes()}.reserve(w.data, bytes)) {
             setLastError("Recognition UVs exceed available storage");
             return 0u;
@@ -4414,140 +4361,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_recognize(
                 writeRawBytes(w, row.uv.data(), row.uv.size() * sizeof(frame::Vec2d));
             }
         }
-        return storeBytesResult(std::move(w.data));
     }
-    if (subset) {
-        frame::surface_recognition::MeshRemainder rest;
-        if (!frame::surface_recognition::buildRemainder(vertCount, {idxPtr, idxCount}, {optPtr, optLen}, rest)) {
-            setLastError("Invalid or unrepresentable recognition remainder");
-            return 0u;
-        }
-        const uint64_t stride = 3 * coordWidth;
-        const uint64_t bytes = 8 + stride * rest.sourceVertices.size() +
-            uint64_t(rest.indices.size()) * (corners ? 8 : 4);
-        WireBufWriter w;
-        if (!frame::ExpansionBudget{frame::ExpansionBudget::remainingBytes()}.reserve(w.data, bytes)) {
-            setLastError("Recognition remainder exceeds available storage");
-            return 0u;
-        }
-        w.u32v(static_cast<uint32_t>(rest.sourceVertices.size()));
-        w.u32v(static_cast<uint32_t>(rest.faces.size()));
-        for (uint32_t v : rest.sourceVertices)
-            writeRawBytes(w, static_cast<const uint8_t*>(posPtr) + v * stride, static_cast<size_t>(stride));
-        writeRawBytes(w, rest.indices.data(), rest.indices.size() * sizeof(uint32_t));
-        if (corners) {
-            for (uint32_t f : rest.faces) {
-                for (uint32_t k = 1; k <= 3; ++k) w.u32v(3 * f + k);
-            }
-        }
-        return storeBytesResult(std::move(w.data));
-    }
-    frame::surface_recognition::RecognitionOptions opts{};
-    if (optLen) {
-        WireBufReader r{optPtr, optLen, 0u};
-        uint8_t flags = 0u;
-        if (!r.tag("SRG1") || !r.u8v(flags) ||
-            !r.f64v(opts.tolerance) || !r.f64v(opts.assemblyTolerance) ||
-            !r.f64v(opts.featureAngle) || !r.u32v(opts.angle)) {
-            setLastError("Malformed SRG1 options");
-            return 0u;
-        }
-        opts.splitParts = (flags & 1u) != 0u;
-        opts.requireComplete = (flags & 2u) != 0u;
-        opts.hasGroups = (flags & 4u) != 0u;
-        if (opts.hasGroups) {
-            uint32_t gc = 0u;
-            if (!r.u32v(gc) || !r.canReadCount(gc, 4u)) { setLastError("Invalid SRG1 groups"); return 0u; }
-            if (gc != (idxCount ? idxCount : vertCount) / 3u) {
-                setLastError("Invalid SRG1 face group count");
-                return 0u;
-            }
-            opts.groups.resize(gc);
-            for (uint32_t i = 0; i < gc; ++i) {
-                if (!r.i32v(opts.groups[i])) { setLastError("Malformed SRG1 group entry"); return 0u; }
-            }
-        }
-    }
-
-    frame::surface_recognition::RecognitionResult res{};
-    std::string err;
-    const float*  pf32 = isF64 ? nullptr : static_cast<const float*>(posPtr);
-    const double* pf64 = isF64 ? static_cast<const double*>(posPtr) : nullptr;
-    if (!frame::surface_recognition::recognizeMesh(pf32, pf64, vertCount, idxPtr, idxCount, opts, res, &err)) {
-        setLastError(err.empty() ? "Surface recognition failed" : err);
-        return 0u;
-    }
-
-    WireBufWriter w;
-    w.tag("SRGO");
-    if (res.hasParts) {
-        w.u8v(1u);
-        w.u32v(static_cast<uint32_t>(res.parts.size()));
-        for (const auto& part : res.parts) {
-            writeCage(w, part.data);
-            writeCageCells(w, part.data);
-            w.u8v(part.closed ? 1u : 0u);
-            w.u32v(static_cast<uint32_t>(part.faces.size()));
-            if (!part.faces.empty()) {
-                writeRawBytes(w, part.faces.data(), part.faces.size() * sizeof(uint32_t));
-            }
-        }
-    } else if (res.hasData) {
-        w.u8v(2u);
-        writeCage(w, res.data);
-        writeCageCells(w, res.data, res.report.fallback == "source-triangles");
-    } else {
-        w.u8v(0u);
-    }
-
-    const auto& rp = res.report;
-    w.f64v(rp.tolerance);
-    w.u32v(rp.inputTriangles);
-    w.u32v(rp.unrecognizedTriangles);
-    w.u32v(rp.degenerate);
-    w.u32v(rp.duplicates);
-    w.u32v(rp.nonManifold);
-    w.u32v(rp.planes);
-    w.u32v(rp.cylinders);
-    w.u32v(rp.cones);
-    w.u32v(rp.spheres);
-    uint8_t rfl = 0u;
-    if (rp.hasRevolvedBands) rfl |= 1u;
-    if (rp.hasExtrudedContours) rfl |= 2u;
-    if (rp.profileTolerance.has_value()) rfl |= 4u;
-    if (rp.hasPlanarLoops) rfl |= 8u;
-    if (rp.hasPartsCounts) rfl |= 16u;
-    if (rp.candidateSurfaces.present) rfl |= 32u;
-    if (rp.sourceTopology.valid) rfl |= 64u;
-    w.u8v(rfl);
-    if (rp.hasRevolvedBands) w.u32v(rp.revolvedBands);
-    if (rp.hasExtrudedContours) w.u32v(rp.extrudedContours);
-    if (rp.profileTolerance.has_value()) w.f64v(*rp.profileTolerance);
-    w.u32v(rp.vertices);
-    w.u32v(rp.segments);
-    if (rp.hasPlanarLoops) w.u32v(rp.planarLoops);
-    if (rp.hasPartsCounts) { w.u32v(rp.components); w.u32v(rp.recognizedComponents); }
-    w.str(rp.fallback);
-    w.u32v(rp.retainedTriangles);
-    if (rp.candidateSurfaces.present) {
-        w.u32v(rp.candidateSurfaces.planes);
-        w.u32v(rp.candidateSurfaces.cylinders);
-        w.u32v(rp.candidateSurfaces.cones);
-        w.u32v(rp.candidateSurfaces.spheres);
-    }
-    if (rp.sourceTopology.valid) {
-        w.u32v(rp.sourceTopology.components);
-        writeRawBytes(w, &rp.sourceTopology.eulerCharacteristic, sizeof(int32_t));
-    }
-    w.u32v(static_cast<uint32_t>(rp.regions.size()));
-    for (const auto& rg : rp.regions) {
-        w.str(rg.kind);
-        w.u32v(rg.triangles);
-        w.u8v(rg.error.has_value() ? 1u : 0u);
-        if (rg.error.has_value()) w.f64v(*rg.error);
-    }
-    w.str(rp.reason);
-    w.f64v(rp.milliseconds);
     return storeBytesResult(std::move(w.data));
 }
 
@@ -4715,7 +4529,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_build_surface(const uint8_t* inPtr,
     WireBufReader r{inPtr, inLen, 0u};
     int32_t angle = 10;
     uint8_t flags = 0u;
-    if (!r.tag("SBF2") || !r.i32v(angle) || !r.u8v(flags)) {
+    if (!r.tag("SBF2") || !r.i32v(angle) || !r.u8v(flags) || flags > 3u) {
         setLastError("Malformed SBF2 header");
         return 0u;
     }
@@ -4742,49 +4556,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_build_surface(const uint8_t* inPtr,
         }
     }
 
-    frame::surface_recognition::SurfaceCheck check;
-    const bool preflight = (flags & 4u) != 0;
-    check.source.valid = (flags & 8u) != 0;
-    if ((flags & ~31u) || (check.source.valid && (!preflight || hasPre)) ||
-        (check.source.valid && (!r.u32v(check.source.components) || !r.i32v(check.source.eulerCharacteristic)))) {
-        setLastError("Invalid SBF2 topology");
-        return 0u;
-    }
-    if (flags & 16u) {
-        uint32_t count = 0;
-        frame::ExpansionBudget storage{frame::ExpansionBudget::remainingBytes()};
-        if (!check.source.valid || !r.u32v(count) || !r.canReadCount(count, 12u) ||
-            !storage.reserve(check.triangles, count)) {
-            setLastError("Invalid SBF2 source triangles");
-            return 0u;
-        }
-        check.triangles.resize(count);
-        for (auto& triangle : check.triangles) {
-            for (auto& id : triangle) {
-                if (!r.u32v(id) || id >= cage.vertices.size()) {
-                    setLastError("Invalid SBF2 source vertex");
-                    return 0u;
-                }
-            }
-        }
-    }
     if (r.pos != r.len) { setLastError("Unexpected SBF2 data"); return 0u; }
 
     frame::surface_builder::BuiltSplineSurface surf;
     std::string err;
     if (!frame::surface_builder::buildSplineSurfaceFull(
-            cage, angle, hasPre ? &preResolved : nullptr, (flags & 2u) ? &edgeSamples : nullptr, surf, &err,
-            preflight ? &check : nullptr)) {
+            cage, angle, hasPre ? &preResolved : nullptr, (flags & 2u) ? &edgeSamples : nullptr, surf, &err)) {
         setLastError(err.empty() ? "Surface Builder: build failed" : err);
         return 0u;
     }
 
     WireBufWriter w;
-    if (preflight) {
-        w.tag("SBFP");
-        w.u32v(surf.triangles);
-        return storeBytesResult(std::move(w.data));
-    }
     w.tag("SBFO");
     w.u32v(static_cast<uint32_t>(surf.positions.size()));
     writeRawBytes(w, surf.positions.data(), surf.positions.size() * sizeof(float));
@@ -5234,22 +5016,6 @@ void writeSweptContact(WireBufWriter& w, const frame::clearance::SweptContact& c
     w.str(c.toOccurrence);
 }
 
-void writeCageCellsOnly(WireBufWriter& w, const frame::SplineCageData& c) {
-    w.u32v(static_cast<uint32_t>(c.sourceCells.size()));
-    for (const auto& cell : c.sourceCells) {
-        w.u8v(cell.gridKind);
-        w.u8v((cell.hasPlanar ? 1u : 0u) | (cell.planar ? 2u : 0u));
-        w.u32v(static_cast<uint32_t>(cell.loops.size()));
-        for (const auto& lp : cell.loops) {
-            w.u32v(static_cast<uint32_t>(lp.size()));
-            for (const auto& ref : lp) {
-                w.u32v(ref.edge);
-                w.u8v(ref.reversed ? 1u : 0u);
-            }
-        }
-    }
-}
-
 } // namespace
 
 // Preserve the compact count fields unless one actually exceeds 32 bits.
@@ -5510,7 +5276,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_belt_route(const uint8_t* inPtr, uint32_t 
 
     if (hasCage) {
         writeCage(w, cage);
-        writeCageCellsOnly(w, cage);
+        writeCageCells(w, cage, true);
     }
     return storeBytesResult(std::move(w.data));
 }

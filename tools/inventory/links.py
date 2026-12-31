@@ -692,7 +692,10 @@ def require_transform_edit_links(pc, web, objects, functions, exports, refs):
              'frame::editor::transform::resolveTransformEdit')
     abis = ('frame_wasm_rigid_frame_v1',
             'frame_wasm_euler_xyz_v1',
-            'frame_wasm_apply_stretch_v1',
+            'frame_wasm_axis_rotation_v1', 'frame_wasm_matrix_product_v1',
+                'frame_wasm_transform_point_v1', 'frame_wasm_vector_v1',
+                'frame_wasm_dot_v1', 'frame_wasm_determinant_v1',
+                'frame_wasm_values_equal_v1',
             'frame_wasm_roundoff_tolerance_v1',
             'frame_wasm_min_scale_size_v1',
             'frame_wasm_coord_pose_v1',
@@ -1014,6 +1017,7 @@ def require_material_edit_links(pc, web, objects, functions, exports, refs):
     abis = ('frame_wasm_material_validate_v1',
             'frame_wasm_material_tags_plan_v1',
             'frame_wasm_material_shelf_plan_v1',
+            'frame_wasm_material_select_v1',
             'frame_wasm_appearance_report_v1',
             'frame_wasm_normal_map_settings_v1')
     needed_objs = {'material_edit.cpp', 'normal_map_kernel.cpp', 'scene_properties.cpp',
@@ -1748,13 +1752,14 @@ def link_report(registry, sources, desktop, wasm_dir):
     if ((parent not in pc and not parent_helper) or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
-    selection_abi = ['frame_wasm_order_selection_v1', 'frame_wasm_toggle_selection_v1', 'frame_wasm_write_selection_v1']
+    selection_abi = ['frame_wasm_order_selection_v1', 'frame_wasm_browser_click_v1', 'frame_wasm_write_selection_v1',
+                     'frame_wasm_browser_navigation_v1', 'frame_wasm_browser_drop_zone_v1', 'frame_wasm_browser_marquee_v1']
     focus = 'frame::editor::selectionFocus'
     exchange = 'frame::SceneStore::exchangeSelection'
     if focus not in pc and exchange not in pc:
         raise ValueError('Missing selection history link evidence')
     if not set(selection_abi) <= functions & set(exports) & refs:
-        raise ValueError('Missing selection or toggle link evidence')
+        raise ValueError('Missing selection or browser gesture link evidence')
     inspection = 'frame::editor::inspectGroups'
     inspect_abi = 'frame_wasm_inspect_groups_v1'
     if (inspection not in pc or 'inspection.cpp' not in objects or

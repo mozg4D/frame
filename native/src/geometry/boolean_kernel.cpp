@@ -530,46 +530,21 @@ static inline f64 orient2d(const Pt2& a, const Pt2& b, const Pt2& c) {
 
 static f64 area2Poly(const std::vector<Pt2>& p, const std::vector<u32>& poly) {
     f64 s = 0.0;
-    const size_t n = poly.size();
-    for (size_t i = 0; i < n; ++i) {
-        const Pt2& a = p[poly[i]];
-        const Pt2& b = p[poly[(i + 1) % n]];
-        s += a.x * b.y - a.y * b.x;
-    }
+    for (size_t i = 2; i < poly.size(); ++i)
+        s += orient2d(p[poly[0]], p[poly[i-1]], p[poly[i]]);
     return s;
 }
 
-static bool properIntersect2d(const Pt2& a, const Pt2& b, const Pt2& c, const Pt2& d, f64 eps = 0.0) {
-    auto side = [eps](const Pt2& p0, const Pt2& p1, const Pt2& p2) -> int {
-        const f64 x = (p1.x - p0.x) * (p2.y - p0.y);
-        const f64 y = (p1.y - p0.y) * (p2.x - p0.x);
-        const f64 value = x - y;
-        const f64 bound = std::max(eps, (std::abs(x) + std::abs(y)) * std::numeric_limits<f64>::epsilon() * 4.0);
-        return value > bound ? 1 : (value < -bound ? -1 : 0);
-    };
-    return side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0;
+static inline int side2d(const Pt2& a, const Pt2& b, const Pt2& c) {
+    return planar::turn({a.x,a.y},{b.x,b.y},{c.x,c.y});
 }
 
-static bool pointInPoly2d(const Pt2& q, const std::vector<Pt2>& p, const std::vector<u32>& poly, f64 areaEps, f64 linEps) {
-    bool inside = false;
-    const size_t n = poly.size();
-    for (size_t i = 0, j = n - 1; i < n; j = i++) {
-        const Pt2& a = p[poly[j]];
-        const Pt2& b = p[poly[i]];
-        if (std::abs(orient2d(a, b, q)) < areaEps &&
-            q.x >= std::min(a.x, b.x) - linEps && q.x <= std::max(a.x, b.x) + linEps &&
-            q.y >= std::min(a.y, b.y) - linEps && q.y <= std::max(a.y, b.y) + linEps) {
-            return true;
-        }
-        if ((a.y > q.y) != (b.y > q.y) && q.x < (b.x - a.x) * (q.y - a.y) / (b.y - a.y) + a.x) {
-            inside = !inside;
-        }
-    }
-    return inside;
+static bool properIntersect2d(const Pt2& a, const Pt2& b, const Pt2& c, const Pt2& d) {
+    return side2d(a, b, c) * side2d(a, b, d) < 0 && side2d(c, d, a) * side2d(c, d, b) < 0;
 }
 
 static inline std::array<u32, 3> ccwTri(u32 a, u32 b, u32 c, const std::vector<Pt2>& p) {
-    if (orient2d(p[a], p[b], p[c]) < 0.0) std::swap(b, c);
+    if (side2d(p[a], p[b], p[c]) < 0) std::swap(b, c);
     return {a, b, c};
 }
 
@@ -577,22 +552,16 @@ static inline u32 oppVert(const std::array<u32, 3>& t, u32 u, u32 v) {
     return (t[0] != u && t[0] != v) ? t[0] : ((t[1] != u && t[1] != v) ? t[1] : t[2]);
 }
 
-static inline bool pointOnSegment2(const Pt2& q, const Pt2& a, const Pt2& b, f64 eps, f64 boxEps) {
-    return q.x >= std::min(a.x, b.x) - boxEps && q.x <= std::max(a.x, b.x) + boxEps &&
-           q.y >= std::min(a.y, b.y) - boxEps && q.y <= std::max(a.y, b.y) + boxEps &&
-           std::abs(orient2d(a, b, q)) <= eps;
-}
-
-static inline bool pointInTriInclusive2(const Pt2& q, const Pt2& a, const Pt2& b, const Pt2& c, f64 eps) {
-    return orient2d(a, b, q) >= -eps && orient2d(b, c, q) >= -eps && orient2d(c, a, q) >= -eps;
+static inline bool pointOnSegment2(const Pt2& q, const Pt2& a, const Pt2& b) {
+    return q.x >= std::min(a.x,b.x) && q.x <= std::max(a.x,b.x) &&
+           q.y >= std::min(a.y,b.y) && q.y <= std::max(a.y,b.y) &&
+           side2d(a, b, q) == 0;
 }
 
 template <typename OnModify>
 static bool insertPointPslg(std::vector<std::array<u32, 3>>& ts,
                             const std::vector<Pt2>& p,
                             u32 pi,
-                            f64 eps,
-                            f64 boxEps,
                             const std::vector<u32>* candidates,
                             OnModify&& onModify) {
     i32 first = -1, second = -1;
@@ -606,7 +575,7 @@ static bool insertPointPslg(std::vector<std::array<u32, 3>>& ts,
             const u32 a = t[k], b = t[(k + 1) % 3];
             if (first < 0) {
                 const u32 lo = std::min(a, b), hi = std::max(a, b);
-                if (lo == pi || hi == pi || !pointOnSegment2(qp, p[lo], p[hi], eps, boxEps)) continue;
+                if (lo == pi || hi == pi || !pointOnSegment2(qp, p[lo], p[hi])) continue;
                 u = lo; v = hi; first = static_cast<i32>(f);
             } else if ((a == u && b == v) || (a == v && b == u)) {
                 if (second >= 0) return false;
@@ -635,11 +604,8 @@ static bool insertPointPslg(std::vector<std::array<u32, 3>>& ts,
     for (size_t ci = 0; ci < n; ++ci) {
         const u32 ti = candidates ? (*candidates)[ci] : static_cast<u32>(ci);
         const auto& t = ts[ti];
-        if (!pointInTriInclusive2(qp, p[t[0]], p[t[1]], p[t[2]], eps)) continue;
-        const f64 o0 = std::abs(orient2d(p[t[0]], p[t[1]], qp));
-        const f64 o1 = std::abs(orient2d(p[t[1]], p[t[2]], qp));
-        const f64 o2 = std::abs(orient2d(p[t[2]], p[t[0]], qp));
-        if (!(o0 <= eps || o1 <= eps || o2 <= eps)) {
+        if (side2d(p[t[0]], p[t[1]], qp) > 0 && side2d(p[t[1]], p[t[2]], qp) > 0 &&
+            side2d(p[t[2]], p[t[0]], qp) > 0) {
             const u32 t0 = t[0], t1 = t[1], t2 = t[2];
             ts[ti] = ccwTri(t0, t1, pi, p);
             const u32 n0 = static_cast<u32>(ts.size());
@@ -655,51 +621,25 @@ static bool insertPointPslg(std::vector<std::array<u32, 3>>& ts,
 
 static std::vector<std::array<u32, 3>> seedFromOuterAndPoints(const std::vector<Pt2>& p,
                                                               std::span<const u32> outer) {
-    const i32 m = static_cast<i32>(outer.size());
-    if (m < 3) return {};
-    f64 minx = p[outer[0]].x, maxx = minx, miny = p[outer[0]].y, maxy = miny;
-    for (i32 i = 1; i < m; ++i) {
-        const Pt2& q = p[outer[i]];
-        if (q.x < minx) minx = q.x;
-        if (q.x > maxx) maxx = q.x;
-        if (q.y < miny) miny = q.y;
-        if (q.y > maxy) maxy = q.y;
-    }
-    f64 scale = std::max(maxx - minx, maxy - miny);
-    if (scale <= 0.0) scale = 1.0;
-    const f64 eps = scale * scale * 1e-13;
-    const f64 boxEps = std::max(eps, scale * 1e-13);
-
-    std::vector<i32> prev(m), next(m);
-    for (i32 i = 0; i < m; ++i) {
-        prev[i] = (i + m - 1) % m;
-        next[i] = (i + 1) % m;
-    }
-    i32 rem = m, head = 0, cur = 0, clean = 0;
-    while (rem > 3 && clean < rem) {
-        const i32 a = prev[cur], c = next[cur];
-        if (std::abs(orient2d(p[outer[a]], p[outer[cur]], p[outer[c]])) <= eps) {
-            next[a] = c; prev[c] = a; --rem;
-            if (cur == head) { head = c; cur = c; clean = 0; }
-            else { cur = a; clean = std::max(0, clean - 1); }
-        } else {
-            cur = c; ++clean;
-        }
-    }
-    std::vector<u32> simple(rem);
-    for (i32 i = 0, v = head; i < rem; ++i, v = next[v]) simple[i] = outer[v];
-    // Seed the constrained graph with the same contour triangulation as caps.
-    // Constraint insertion below still needs the original point numbering.
-    if (area2Poly(p, simple) < 0) std::reverse(simple.begin(), simple.end());
+    // Seed from the corners first, then restore all collinear constraint
+    // vertices in input order so the mesh does not depend on edge subdivision.
     std::vector<Vec2d> ring;
-    ring.reserve(simple.size());
-    for (auto i : simple) ring.push_back({p[i].x, p[i].y});
+    std::vector<u32> corners;
+    ring.reserve(outer.size());
+    corners.reserve(outer.size());
+    for (size_t i = 0; i < outer.size(); ++i) {
+        const u32 a = outer[(i + outer.size() - 1) % outer.size()], b = outer[i], c = outer[(i+1) % outer.size()];
+        if (pointOnSegment2(p[b], p[a], p[c])) continue;
+        corners.push_back(b);
+    }
+    if (area2Poly(p, corners) < 0) std::reverse(corners.begin(), corners.end());
+    for (auto i : corners) ring.push_back({p[i].x,p[i].y});
     std::vector<u32> seed;
     if (!planar::triangulate(ring, {}, seed)) return {};
     std::vector<std::array<u32, 3>> ts;
-    ts.reserve(seed.size()/3);
+    ts.reserve(p.size() + (p.size() - corners.size()) - 2);
     for (size_t i = 0; i < seed.size(); i += 3)
-        ts.push_back({simple[seed[i]], simple[seed[i+1]], simple[seed[i+2]]});
+        ts.push_back({corners[seed[i]], corners[seed[i+1]], corners[seed[i+2]]});
 
     std::vector<u8> used(p.size(), 0u);
     for (const auto& t : ts) used[t[0]] = used[t[1]] = used[t[2]] = 1u;
@@ -709,24 +649,23 @@ static std::vector<std::array<u32, 3>> seedFromOuterAndPoints(const std::vector<
 
     auto noop = [](u32) {};
     if (toInsert < 24 && ts.size() < 64) {
-        for (u32 q : outer) if (!used[q]) { if (!insertPointPslg(ts, p, q, eps, boxEps, nullptr, noop)) return {}; used[q] = 1u; }
-        for (u32 q = 0; q < static_cast<u32>(p.size()); ++q) if (!used[q]) { if (!insertPointPslg(ts, p, q, eps, boxEps, nullptr, noop)) return {}; used[q] = 1u; }
+        for (u32 q : outer) if (!used[q]) { if (!insertPointPslg(ts, p, q, nullptr, noop)) return {}; used[q] = 1u; }
+        for (u32 q = 0; q < static_cast<u32>(p.size()); ++q) if (!used[q]) { if (!insertPointPslg(ts, p, q, nullptr, noop)) return {}; used[q] = 1u; }
         return ts;
     }
 
-    f64 gx0 = minx, gx1 = maxx, gy0 = miny, gy1 = maxy;
+    f64 gx0 = p.front().x, gx1 = gx0, gy0 = p.front().y, gy1 = gy0;
     for (const Pt2& q : p) {
         if (q.x < gx0) gx0 = q.x;
         if (q.x > gx1) gx1 = q.x;
         if (q.y < gy0) gy0 = q.y;
         if (q.y > gy1) gy1 = q.y;
     }
-    const i32 G = std::min(48, std::max(8, static_cast<i32>(std::ceil(std::sqrt(static_cast<f64>(p.size()))))));
+    const i32 G = static_cast<i32>(std::ceil(std::sqrt(static_cast<f64>(p.size()))));
     const f64 invX = gx1 > gx0 ? static_cast<f64>(G) / (gx1 - gx0) : 0.0;
     const f64 invY = gy1 > gy0 ? static_cast<f64>(G) / (gy1 - gy0) : 0.0;
     std::vector<std::vector<u32>> cells(static_cast<size_t>(G) * static_cast<size_t>(G));
-    std::vector<u32> triGen, seen, large, cands;
-    u32 stamp = 0u;
+    std::vector<u32> triGen, large, largeSlot, cands;
     auto cellX = [&](f64 x) -> i32 {
         const i32 c = static_cast<i32>(std::floor((x - gx0) * invX));
         return c < 0 ? 0 : (c >= G ? G - 1 : c);
@@ -736,27 +675,32 @@ static std::vector<std::array<u32, 3>> seedFromOuterAndPoints(const std::vector<
         return c < 0 ? 0 : (c >= G ? G - 1 : c);
     };
     auto registerTri = [&](u32 f) {
-        if (f >= triGen.size()) triGen.resize(f + 1u, 0u);
+        if (f >= triGen.size()) {
+            triGen.resize(f + 1u, 0u);
+            largeSlot.resize(f + 1u, kU32Max);
+        }
         const u32 gen = ++triGen[f];
         const auto& t = ts[f];
         const Pt2& a = p[t[0]]; const Pt2& b = p[t[1]]; const Pt2& c = p[t[2]];
-        const i32 x0 = cellX(std::min({a.x, b.x, c.x}) - boxEps);
-        const i32 x1 = cellX(std::max({a.x, b.x, c.x}) + boxEps);
-        const i32 y0 = cellY(std::min({a.y, b.y, c.y}) - boxEps);
-        const i32 y1 = cellY(std::max({a.y, b.y, c.y}) + boxEps);
-        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 16) {
-            large.push_back(f); large.push_back(gen);
-            if (large.size() > 160) {
-                std::vector<u32> nextL;
-                nextL.reserve(large.size());
-                for (size_t i = 0; i < large.size(); i += 2) {
-                    if (triGen[large[i]] == large[i + 1]) {
-                        nextL.push_back(large[i]); nextL.push_back(large[i + 1]);
-                    }
-                }
-                large.swap(nextL);
+        const i32 x0 = cellX(std::min({a.x, b.x, c.x}));
+        const i32 x1 = cellX(std::max({a.x, b.x, c.x}));
+        const i32 y0 = cellY(std::min({a.y, b.y, c.y}));
+        const i32 y1 = cellY(std::max({a.y, b.y, c.y}));
+        // Store long faces once instead of copying their ID into every cell.
+        // Keep the active list dense when an insertion splits a long face.
+        auto& slot = largeSlot[f];
+        if (static_cast<size_t>(x1 - x0 + 1) * (y1 - y0 + 1) > static_cast<size_t>(G)) {
+            if (slot == kU32Max) {
+                slot = static_cast<u32>(large.size());
+                large.push_back(f);
             }
             return;
+        }
+        if (slot != kU32Max) {
+            large[slot] = large.back();
+            largeSlot[large.back()] = slot;
+            large.pop_back();
+            slot = kU32Max;
         }
         for (i32 cy = y0; cy <= y1; ++cy) {
             const size_t row = static_cast<size_t>(cy) * static_cast<size_t>(G);
@@ -770,69 +714,56 @@ static std::vector<std::array<u32, 3>> seedFromOuterAndPoints(const std::vector<
     auto insertWithGrid = [&](u32 pi) -> bool {
         const Pt2& qp = p[pi];
         const auto& cell = cells[static_cast<size_t>(cellY(qp.y)) * static_cast<size_t>(G) + static_cast<size_t>(cellX(qp.x))];
-        cands.clear();
-        if (seen.size() < ts.size()) seen.resize(ts.size(), 0u);
-        const u32 st = ++stamp;
-        for (size_t i = 0; i < large.size(); i += 2) {
-            const u32 f = large[i];
-            if (f < triGen.size() && triGen[f] == large[i + 1] && seen[f] != st) { seen[f] = st; cands.push_back(f); }
-        }
-        for (size_t i = 0; i < cell.size(); i += 2) {
-            const u32 f = cell[i];
-            if (f < triGen.size() && triGen[f] == cell[i + 1] && seen[f] != st) { seen[f] = st; cands.push_back(f); }
-        }
+        cands.assign(large.begin(), large.end());
+        for (size_t i = 0; i < cell.size(); i += 2)
+            if (triGen[cell[i]] == cell[i+1]) cands.push_back(cell[i]);
         std::sort(cands.begin(), cands.end());
-        return insertPointPslg(ts, p, pi, eps, boxEps, &cands, registerTri);
+        return insertPointPslg(ts, p, pi, &cands, registerTri);
     };
     for (u32 q : outer) if (!used[q]) { if (!insertWithGrid(q)) return {}; used[q] = 1u; }
     for (u32 q = 0; q < static_cast<u32>(p.size()); ++q) if (!used[q]) { if (!insertWithGrid(q)) return {}; used[q] = 1u; }
     return ts;
 }
 
+// A planar triangulation has one incident face on either side of an
+// interior edge. Keep its corner IDs sorted for deterministic face order.
 struct ConstraintEdgeEntry {
-    u32 u = 0, v = 0;
-    std::vector<u32> corners;
+    size_t first = SIZE_MAX, second = SIZE_MAX;
+    bool fixed = false;
 };
 
 struct ConstraintIndex {
     std::unordered_map<u64, ConstraintEdgeEntry> edges;
-    std::unordered_set<u64> constraints;
-    std::vector<std::pair<u32, u32>> looseConstraints;
     std::vector<std::vector<u32>> vFaces;
 };
 
-static void indexConstraintTriangle(ConstraintIndex& idx, const std::array<u32, 3>& tri, u32 face, bool add) {
+static bool indexConstraintTriangle(ConstraintIndex& idx, const std::array<u32,3>& tri, u32 face, bool add) {
     for (u32 k = 0; k < 3u; ++k) {
-        const u32 a = tri[k], b = tri[(k + 1u) % 3u];
+        const u32 a = tri[k], b = tri[(k+1) % 3];
         const u64 id = packUndirected(a, b);
-        const u32 corner = face * 3u + k;
+        const size_t corner = static_cast<size_t>(face) * 3 + k;
         auto& vf = idx.vFaces[a];
         if (add) {
             vf.push_back(face);
-            auto it = idx.edges.find(id);
-            if (it == idx.edges.end()) {
-                ConstraintEdgeEntry ent{std::min(a, b), std::max(a, b), {corner}};
-                idx.edges.emplace(id, std::move(ent));
-            } else {
-                auto& cs = it->second.corners;
-                auto pos = cs.end();
-                while (pos != cs.begin() && *(pos - 1) > corner) --pos;
-                cs.insert(pos, corner);
-            }
+            auto& e = idx.edges[id];
+            if (e.second != SIZE_MAX) return false;
+            e.second = std::max(corner, e.first);
+            e.first = std::min(corner, e.first);
         } else {
-            for (size_t i = 0; i < vf.size(); ++i) {
-                if (vf[i] == face) { vf[i] = vf.back(); vf.pop_back(); break; }
-            }
+            const auto pos = std::find(vf.begin(), vf.end(), face);
+            if (pos == vf.end()) return false;
+            *pos = vf.back();
+            vf.pop_back();
             auto it = idx.edges.find(id);
-            if (it != idx.edges.end()) {
-                auto& cs = it->second.corners;
-                for (size_t i = 0; i < cs.size(); ++i) {
-                    if (cs[i] == corner) { cs.erase(cs.begin() + static_cast<ptrdiff_t>(i)); break; }
-                }
-                if (cs.empty()) idx.edges.erase(it);
-            }
+            if (it == idx.edges.end()) return false;
+            auto& e = it->second;
+            if (e.first == corner) e.first = e.second;
+            else if (e.second != corner) return false;
+            e.second = SIZE_MAX;
+            if (e.first == SIZE_MAX) idx.edges.erase(it);
         }
     }
+    return true;
 }
 
 static bool insertConstraintPslg(std::vector<std::array<u32, 3>>& ts,
@@ -841,87 +772,77 @@ static bool insertConstraintPslg(std::vector<std::array<u32, 3>>& ts,
                                  ConstraintIndex& idx) {
     if (a == b) return false;
     const u64 target = packUndirected(a, b);
-    if (idx.edges.find(target) != idx.edges.end()) {
-        idx.constraints.insert(target);
+    if (auto found = idx.edges.find(target); found != idx.edges.end()) {
+        found->second.fixed = true;
         return true;
     }
     auto crossesTarget = [&](u32 u, u32 v) {
         return u != a && u != b && v != a && v != b && properIntersect2d(p[a], p[b], p[u], p[v]);
     };
-    for (const auto& [q, r] : idx.looseConstraints) {
-        if (q != a && q != b && r != a && r != b && properIntersect2d(p[a], p[b], p[q], p[r])) return false;
-    }
-    struct QueueEdge { u32 u, v, firstCorner; };
+    struct QueueEdge { u32 u, v; size_t firstCorner; };
     std::vector<QueueEdge> queue;
-    i32 curFace = -1;
+    u32 curFace = kU32Max;
     u32 curU = 0, curV = 0;
     for (u32 f : idx.vFaces[a]) {
         const auto& t = ts[f];
         const u32 u = t[0] == a ? t[1] : (t[1] == a ? t[2] : t[0]);
         const u32 v = t[0] == a ? t[2] : (t[1] == a ? t[0] : t[1]);
-        if (crossesTarget(u, v)) { curFace = static_cast<i32>(f); curU = u; curV = v; break; }
+        if (crossesTarget(u, v)) { curFace = f; curU = u; curV = v; break; }
     }
-    if (curFace < 0) return false;
-    bool reachedB = false;
-    const size_t maxSteps = ts.size() + 1u;
-    for (size_t step = 0; step < maxSteps; ++step) {
+    if (curFace == kU32Max) return false;
+    // A straight segment crosses each non-degenerate triangle at most once.
+    for (;;) {
         const u64 id = packUndirected(curU, curV);
         auto it = idx.edges.find(id);
-        if (it == idx.edges.end() || it->second.corners.size() != 2u || idx.constraints.contains(id)) return false;
-        queue.push_back({it->second.u, it->second.v, it->second.corners[0]});
-        const u32 f0 = it->second.corners[0] / 3u, f1 = it->second.corners[1] / 3u;
-        const u32 nextFace = (static_cast<i32>(f0) == curFace) ? f1 : f0;
+        if (it == idx.edges.end() || it->second.second == SIZE_MAX || it->second.fixed) return false;
+        queue.push_back({std::min(curU,curV), std::max(curU,curV), it->second.first});
+        const u32 f0 = static_cast<u32>(it->second.first / 3), f1 = static_cast<u32>(it->second.second / 3);
+        const u32 nextFace = (f0 == curFace) ? f1 : f0;
         const u32 w = oppVert(ts[nextFace], curU, curV);
-        if (w == b) { reachedB = true; break; }
-        if (crossesTarget(curU, w)) { curFace = static_cast<i32>(nextFace); curV = w; }
-        else if (crossesTarget(curV, w)) { curFace = static_cast<i32>(nextFace); curU = w; }
+        if (w == b) break;
+        if (crossesTarget(curU, w)) { curFace = nextFace; curV = w; }
+        else if (crossesTarget(curV, w)) { curFace = nextFace; curU = w; }
         else return false;
     }
-    if (!reachedB) return false;
     std::sort(queue.begin(), queue.end(), [](const QueueEdge& s, const QueueEdge& t) {
         return s.firstCorner < t.firstCorner;
     });
 
-    const size_t limit = std::max<size_t>(64u, ts.size() * ts.size() * 2u);
-    size_t stalled = 0;
-    for (size_t head = 0; head < queue.size() && head < limit && idx.edges.find(target) == idx.edges.end(); ++head) {
-        if (stalled > queue.size() - head + 1u) break;
-        const u32 u = queue[head].u, v = queue[head].v;
-        const u64 id = packUndirected(u, v);
-        auto it = idx.edges.find(id);
-        if (it == idx.edges.end() || it->second.corners.size() != 2u || idx.constraints.contains(id) || !crossesTarget(u, v)) continue;
-        const u32 f = it->second.corners[0] / 3u, g = it->second.corners[1] / 3u;
-        const u32 x = oppVert(ts[f], u, v), y = oppVert(ts[g], u, v);
-        const u64 nk = packUndirected(x, y);
-        if (x == y || idx.constraints.contains(nk) || idx.edges.find(nk) != idx.edges.end() ||
-            !properIntersect2d(p[u], p[v], p[x], p[y])) {
-            queue.push_back({u, v, 0u});
-            ++stalled;
-            continue;
-        }
-        bool crosses = false;
-        for (const auto& [q, r] : idx.looseConstraints) {
-            if (q != x && q != y && r != x && r != y && properIntersect2d(p[x], p[y], p[q], p[r])) {
-                crosses = true;
-                break;
+    const auto point = [&](u32 i) { return Vec2d{p[i].x, p[i].y}; };
+    while (!idx.edges.contains(target)) {
+        // Compact in place. Keep only unprocessed edges and flipped
+        // diagonals that still intersect the constraint. A complete pass
+        // without a legal descent is a topological conflict.
+        size_t pending = 0;
+        bool changed = false;
+        for (auto edge : queue) {
+            const u32 u = edge.u, v = edge.v;
+            const auto it = idx.edges.find(packUndirected(u, v));
+            if (it == idx.edges.end() || it->second.second == SIZE_MAX) return false;
+            const u32 f = static_cast<u32>(it->second.first / 3), g = static_cast<u32>(it->second.second / 3);
+            const u32 x = oppVert(ts[f], u, v), y = oppVert(ts[g], u, v);
+            if (x == y || idx.edges.contains(packUndirected(x,y)) || !properIntersect2d(p[u],p[v],p[x],p[y])) {
+                queue[pending++] = edge;
+                continue;
             }
+            const bool crosses = crossesTarget(x,y);
+            if (crosses && !planar::lowersCrossing(point(a),point(b),point(u),point(v),point(x),point(y))) {
+                queue[pending++] = edge;
+                continue;
+            }
+            if (!indexConstraintTriangle(idx, ts[f], f, false) ||
+                !indexConstraintTriangle(idx, ts[g], g, false)) return false;
+            ts[f] = ccwTri(x, y, u, p);
+            ts[g] = ccwTri(y, x, v, p);
+            if (!indexConstraintTriangle(idx, ts[f], f, true) ||
+                !indexConstraintTriangle(idx, ts[g], g, true)) return false;
+            if (crosses) queue[pending++] = {x, y, 0u};
+            changed = true;
         }
-        if (crosses) {
-            queue.push_back({u, v, 0u});
-            ++stalled;
-            continue;
-        }
-        stalled = 0;
-        indexConstraintTriangle(idx, ts[f], f, false);
-        indexConstraintTriangle(idx, ts[g], g, false);
-        ts[f] = ccwTri(x, y, u, p);
-        ts[g] = ccwTri(y, x, v, p);
-        indexConstraintTriangle(idx, ts[f], f, true);
-        indexConstraintTriangle(idx, ts[g], g, true);
-        if (crossesTarget(x, y)) queue.push_back({x, y, 0u});
+        if (!changed) return false;
+        queue.resize(pending);
     }
-    if (idx.edges.find(target) == idx.edges.end()) return false;
-    idx.constraints.insert(target);
+    idx.edges.at(target).fixed = true;
     return true;
 }
 
@@ -1998,7 +1919,7 @@ PslgResult triangulatePSLGCore(std::span<const f64> xyInterleaved,
                                std::span<const u32> segPairs) {
     PslgResult res{};
     const size_t nPts = xyInterleaved.size() / 2u;
-    if (nPts < 3u || outer.size() < 3u) return res;
+    if (xyInterleaved.size() % 2 || nPts < 3u || nPts > UINT32_MAX || outer.size() < 3u || outer.size() > nPts) return res;
     for (f64 v : xyInterleaved) {
         if (!std::isfinite(v)) return res;
     }
@@ -2017,38 +1938,18 @@ PslgResult triangulatePSLGCore(std::span<const f64> xyInterleaved,
     if (!segPairs.empty()) {
         ConstraintIndex index{};
         index.vFaces.resize(nPts);
-        for (u32 f = 0; f < static_cast<u32>(ts.size()); ++f) indexConstraintTriangle(index, ts[f], f, true);
-        for (size_t i = 0; i < outer.size(); ++i) {
-            const u32 a = outer[i], b = outer[(i + 1) % outer.size()];
-            const u64 ek = packUndirected(a, b);
-            index.constraints.insert(ek);
-            if (index.edges.find(ek) == index.edges.end()) {
-                index.looseConstraints.emplace_back(std::min(a, b), std::max(a, b));
-            }
-        }
+        index.edges.reserve(nPts + ts.size());
+        if (ts.size() > UINT32_MAX) return res;
+        for (u32 f = 0; f < ts.size(); ++f)
+            if (!indexConstraintTriangle(index, ts[f], f, true)) return res;
         for (size_t i = 0; i + 1 < segPairs.size(); i += 2) {
             if (!insertConstraintPslg(ts, p, segPairs[i], segPairs[i + 1], index)) return res;
         }
     }
 
-    f64 minx = p[outer[0]].x, maxx = minx, miny = p[outer[0]].y, maxy = miny;
-    for (size_t i = 1; i < outer.size(); ++i) {
-        const Pt2& pt = p[outer[i]];
-        if (pt.x < minx) minx = pt.x;
-        if (pt.x > maxx) maxx = pt.x;
-        if (pt.y < miny) miny = pt.y;
-        if (pt.y > maxy) maxy = pt.y;
-    }
-    f64 scale = std::max(maxx - minx, maxy - miny);
-    if (scale == 0.0) scale = 1.0;
-    const f64 areaEps = scale * scale * 1e-13;
-    const f64 linEps = scale * 1e-13;
-    std::vector<u32> outerVec(outer.begin(), outer.end());
-    res.tris.reserve(ts.size());
-    for (const auto& t : ts) {
-        const Pt2 c{(p[t[0]].x + p[t[1]].x + p[t[2]].x) / 3.0, (p[t[0]].y + p[t[1]].y + p[t[2]].y) / 3.0};
-        if (pointInPoly2d(c, p, outerVec, areaEps, linEps)) res.tris.push_back(t);
-    }
+    // Seeding fills the contour. Interior flips preserve that region and
+    // cannot cross a boundary edge, which has just one incident face.
+    res.tris = std::move(ts);
     res.ok = true;
     return res;
 }

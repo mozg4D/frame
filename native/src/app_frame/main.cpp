@@ -9,6 +9,7 @@
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_font.hpp"
 #include "editor/author_contract.hpp"
+#include "editor/scene_control_contract.hpp"
 #include "render/sample_count.hpp"
 #include <charconv>
 #include "editor/pixel_plan.hpp"
@@ -3902,18 +3903,14 @@ int main(int argc, char** argv) {
     hostViewRuntime->activeDetachedCameraRecord = [&](std::array<f64, 27>& arr) {
         const auto* dw = findDetachedWindow(activeViewportWindowId);
         arr = dw->panes[0].cam.toWebHashCameraArray();
-        arr[21] = dw->activePaneIdx;
-        arr[22] = dw->quadView ? 0.0 : 1.0;
+        editor::view::PaneLayout layout{static_cast<u8>(dw->activePaneIdx), !dw->quadView};
         for (u8 i = 0; i < 4; ++i) {
-            arr[23 + i] = static_cast<u8>(render::hashShading(dw->panes[i].shadingMode));
+            layout.shading[i] = static_cast<u8>(render::hashShading(dw->panes[i].shadingMode));
             if (i == 0) continue;
-            const auto& paneCam = dw->panes[i].cam;
-            const auto center = paneCam.projectionOriginMm();
-            const size_t j = 12 + (i - 1) * 3;
-            arr[j] = i == 3 ? center.z : center.x;
-            arr[j + 1] = i == 1 ? center.z : center.y;
-            arr[j + 2] = paneCam.orthoHalfHeightMm();
+            const auto& camera = dw->panes[i].cam;
+            editor::view::OrthoState::fromWorld(i, camera.projectionOriginMm(), camera.orthoHalfHeightMm()).write(i, arr);
         }
+        layout.write(arr, arr.size());
     };
 
     struct DetachedToolWindow {
@@ -4129,7 +4126,7 @@ int main(int argc, char** argv) {
 
         // Zero startup overhead: lazily boot hidden WebView2 ONLY if a .hash has start:"ready"
         if (!benchmarkMode && !isHeadlessAiMode && sceneControlHost.isCompiledWithWebView2() &&
-            !sceneControlHost.isStarted() && ui::SceneControlHost::hasReadySceneControlProgram(scene)) {
+            !sceneControlHost.isStarted() && editor::scene_control::hasReadyProgram(scene)) {
             syncSceneControlViewportMetrics();
             sceneControlHost.ensureBackgroundRuntime(mainWin.hwnd());
         }
@@ -5544,7 +5541,7 @@ int main(int argc, char** argv) {
                         if (mi < scene.materials().size() && !scene.isDefaultMaterial(mi)) delIds.push_back(mi);
                     }
                     if (scene.deleteMaterialsBatchWithUndo(delIds)) {
-                        editorUi.setSelectedMaterials({});
+                        editorUi.clearSelectedMaterials();
                         if (editorUi.activeMaterialIndex() >= scene.materials().size()) editorUi.setActiveMaterialIndex(0u);
                         statusBanner = delIds.size() > 1u ? ("Deleted " + std::to_string(delIds.size()) + " materials") : "Deleted material";
                     }

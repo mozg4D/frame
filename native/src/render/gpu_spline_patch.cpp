@@ -160,12 +160,13 @@ void Dx12SplinePatchGenerator::recordPlan(ID3D12GraphicsCommandList7* cmd,
     // IDs and cell definitions stay resident until the next gesture.
     struct Upload { gpu::GpuBuffer* target; std::span<const std::byte> data; u64 skip = 0; };
     const u64 fixed = first ? 0ull : 16ull * aliasCount;
+    const size_t fixedMeta = first || !preview ? 0u : sizeof(Vec4f) * RmfRibbonDrag::lookupRows(aliasCount);
     const Upload inputs[] = {
         {&w.points, std::as_bytes(std::span(plan.cageVerts))},
         {&w.edges, std::as_bytes(std::span(plan.cageEdges))},
         {&w.cells, first ? std::as_bytes(std::span(plan.cellDefs)) : std::span<const std::byte>{}},
         {&w.tasks, std::as_bytes(std::span(plan.aliasTasks)).subspan(fixed), fixed},
-        {&w.meta, std::as_bytes(meta)}
+        {&w.meta, std::as_bytes(meta).subspan(fixedMeta), fixedMeta}
     };
     u64 bytes = 0;
     for (const auto& in : inputs) bytes += in.data.size();

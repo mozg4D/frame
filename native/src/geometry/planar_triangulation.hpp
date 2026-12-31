@@ -6,6 +6,23 @@
 
 namespace frame::planar {
 
+// The fast determinant and its exact refinement must agree across contour
+// sweeps, point insertion and constrained-edge recovery.
+int preciseTurn(Vec2d a, Vec2d b, Vec2d c);
+inline int turn(Vec2d a, Vec2d b, Vec2d c) {
+    const double p = (b.x - a.x) * (c.y - a.y), q = (b.y - a.y) * (c.x - a.x);
+    const double d = p - q;
+    if (std::abs(d) > 4 * std::numeric_limits<double>::epsilon() * (std::abs(p) + std::abs(q)))
+        return d > 0 ? 1 : -1;
+    if ((a.x == b.x && b.x == c.x) || (a.y == b.y && b.y == c.y) ||
+        (a.x == c.x && a.y == c.y) || (b.x == c.x && b.y == c.y)) return 0;
+    return preciseTurn(a, b, c);
+}
+
+// Both diagonals uv and xy cross ab. True if replacing uv by xy
+// strictly lowers the piecewise-linear height above the constraint.
+bool lowersCrossing(Vec2d a, Vec2d b, Vec2d u, Vec2d v, Vec2d x, Vec2d y);
+
 // Drop the dominant normal axis and choose the remaining axes so that CCW
 // triangles inherit the boundary winding. Subtract a local origin when
 // computing area to keep the normal stable far from the global origin.

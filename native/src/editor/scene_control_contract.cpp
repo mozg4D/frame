@@ -3,6 +3,7 @@
 
 #include "editor/author_contract.hpp"
 #include "editor/plugin_contract.hpp"
+#include "scene/scene_store.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -433,7 +434,13 @@ ControlStatus validateControlCommand(std::string_view op,
     return ControlStatus::InvalidArgument;
 }
 
-ControlStatus validateSceneControlDescriptor(const FV& dataFv, std::string& outError) {
+namespace {
+struct Startup {
+    std::string_view context = "main";
+    bool ready = false;
+};
+
+ControlStatus validateSceneControlDescriptor(const FV& dataFv, Startup& plan, std::string& outError) {
     outError.clear();
     if (dataFv.kind != K::Object) {
         outError = "Scene program descriptor data must be an object";
@@ -456,31 +463,23 @@ ControlStatus validateSceneControlDescriptor(const FV& dataFv, std::string& outE
             outError = "Invalid program context or startup mode";
             return ControlStatus::InvalidDescriptor;
         }
+        plan.context = ctx->strVal;
     }
     if (const FV* st = dataFv.findKey("start"); st && st->kind != K::Undefined) {
         if (st->kind != K::String || (st->strVal != "manual" && st->strVal != "ready")) {
             outError = "Invalid program context or startup mode";
             return ControlStatus::InvalidDescriptor;
         }
+        plan.ready = st->strVal == "ready";
     }
-    if (const FV* imp = dataFv.findKey("imports"); imp && imp->kind != K::Undefined) {
-        if (imp->kind != K::Object) {
+    for (const char* key : {"imports", "bindings"}) {
+        const auto* table = dataFv.findKey(key);
+        if (!table || table->kind == K::Undefined) continue;
+        if (table->kind != K::Object) {
             outError = "Program alias table is invalid";
             return ControlStatus::InvalidDescriptor;
         }
-        for (const auto& [alias, target] : imp->objectVal) {
-            if (!isValidImportAlias(alias) || !isNonNegSafeInt(target)) {
-                outError = "Invalid program alias";
-                return ControlStatus::InvalidDescriptor;
-            }
-        }
-    }
-    if (const FV* bind = dataFv.findKey("bindings"); bind && bind->kind != K::Undefined) {
-        if (bind->kind != K::Object) {
-            outError = "Program alias table is invalid";
-            return ControlStatus::InvalidDescriptor;
-        }
-        for (const auto& [alias, target] : bind->objectVal) {
+        for (const auto& [alias, target] : table->objectVal) {
             if (!isValidImportAlias(alias) || !isNonNegSafeInt(target)) {
                 outError = "Invalid program alias";
                 return ControlStatus::InvalidDescriptor;
@@ -492,6 +491,44 @@ ControlStatus validateSceneControlDescriptor(const FV& dataFv, std::string& outE
         return ControlStatus::InvalidDescriptor;
     }
     return ControlStatus::Ok;
+}
+
+} // namespace
+
+FV descriptorPlan(const FV& data) {
+    Startup plan;
+    std::string error;
+    const auto status = validateSceneControlDescriptor(data, plan, error);
+    auto out = FV::makeObject();
+    out.set("status", FV::makeInt(static_cast<i64>(status)));
+    out.set("error", FV::makeString(std::move(error)));
+    if (status == ControlStatus::Ok) {
+        out.set("context", FV::makeString(std::string(plan.context)));
+        out.set("ready", FV::makeBool(plan.ready));
+    }
+    return out;
+}
+
+bool hasReadyProgram(const SceneStore& scene) {
+    for (const auto& [owner, env] : scene.authorData().all()) {
+        if (owner.isValid()) {
+            const auto eid = scene.findByGuid(owner);
+            if (!eid.isValid() || !scene.isAlive(eid) || !(scene.flags()[scene.toDense(eid)] & kEntityEnabled))
+                continue;
+        }
+        for (const auto& [id, record] : env.records) {
+            (void)id;
+            if (record.kind != "opaque" || record.format != "frame.scene-control" ||
+                record.payloadVersion != 1 || record.rawDataValue.empty()) continue;
+            FV data;
+            if (!hash::decodeFrameValue(record.rawDataValue, data)) continue;
+            Startup plan;
+            std::string error;
+            if (validateSceneControlDescriptor(data, plan, error) == ControlStatus::Ok && plan.ready)
+                return true;
+        }
+    }
+    return false;
 }
 
 } // namespace frame::editor::scene_control

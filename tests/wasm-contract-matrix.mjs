@@ -313,15 +313,19 @@ export async function wasmContractMatrix() {
       frame_wasm_fast_patch_edge_v1:edge}=api.exports;
     const raw=api.exports.frame_wasm_alloc(384);
     try{
-      const p=(raw+7)&~7,end=api.memory.buffer.byteLength;
+      const p=((raw+7)&~7)>>>0,end=api.memory.buffer.byteLength;
       const words=new Uint32Array(api.memory.buffer,p,64);
       words.fill(0xdeadbeef);
       words.set([2,9,10,1,1,8,12,14,24]);
       const initial=words.slice();
-      for(const args of [[p,9,8,2],[p,8,64,2],[p,9,64,1],[p,9,10,2],[p+1,9,64,2],[end-4,9,64,2]]){
-        assert.equal(jobs(...args),0);assert.deepEqual(words,initial);
+      for(const args of [[p,9,8,2],[p,8,64,2],[p,9,64,1],[p+1,9,64,2],[end-4,9,64,2]]){
+        assert.equal(jobs(...args,64),0);assert.deepEqual(words,initial);
       }
-      assert.equal(jobs(p,9,64,2),12);
+      assert.equal(jobs(p,9,64,2,7),0,'A range needs four words beyond the GPU header');
+      assert.deepEqual(words,initial);
+      assert.equal(jobs(p,9,10,2,8),12,'Sizing preserves all source rows before growth');
+      assert.deepEqual(words,initial);
+      assert.equal(jobs(p,9,64,2,8),12);
       assert.deepEqual(Array.from(words.slice(0,12)),[1,2,1,6,2,9,10,1,8,6,12,12]);
       assert.deepEqual(words.slice(12),initial.slice(12));
       const controls=new Float64Array(api.memory.buffer,p,12),out=p+128;
@@ -1722,6 +1726,37 @@ export async function wasmContractMatrix() {
     assert.deepEqual(core.orderSelection(rows,[first,first],lookup,true),{objects:[],primary:null});
     assert.deepEqual(core.orderSelection(rows,[other,leaf,first],lookup,true),{objects:[leaf,first,other],primary:other});
     assert.deepEqual(core.orderSelection(rows,[first,other,first,leaf],lookup,true),{objects:[leaf,other],primary:leaf});
+    {
+      const closed=rows.map(r=>({...r,folded:r===outer,browserHidden:r===other}));
+      assert.deepEqual(core.browserRows(closed,lookup,null).rows.map(r=>r.n.id),['first','outer']);
+      assert.deepEqual(core.browserRows(closed,lookup,null,true),['first','outer','leaf','other']);
+      const w=core.browserRows(rows,lookup,null),base=new Set(['leaf']);
+      const click=(target,anchor,event)=>core.browserClick(rows,w,target,base,anchor,lookup,event);
+      assert.deepEqual(click(first,'leaf',{shiftKey:true}),{objects:[leaf,first,outer],primary:first,setAnchor:false});
+      assert.deepEqual(click(other,'missing',{shiftKey:true}),{objects:[leaf,other],primary:other,setAnchor:false});
+      assert.deepEqual(click(leaf,'outer',{shiftKey:true,ctrlKey:true}),{objects:[],primary:null,setAnchor:false});
+      assert.deepEqual(click(first,'leaf',{metaKey:true}),{objects:[leaf,first],primary:first,setAnchor:true});
+      assert.equal(core.browserNavigation(1,null,4,false,false).row,0);
+      assert.equal(core.browserNavigation(5,1,4,true,true).action,'fold');
+      assert.deepEqual(core.browserNavigation(5,1,4,true,false),{action:'child',row:2});
+      assert.equal(core.browserNavigation(4,2,4,false,false).action,'parent');
+      assert.equal(core.browserDropZone(7.99,34,false),'before');
+      assert.equal(core.browserDropZone(8,34,false),'child');
+      assert.equal(core.browserDropZone(24,34,false),'after');
+      assert.equal(core.browserDropZone(24,34,true),'child');
+      const mounted=new Map();
+      for(let i=0;i<w.rows.length;i++){
+        w.rows[i].n={id:w.rows[i].n.id,tags:Array(3)};
+        mounted.set(i,{layout:{tagWidth:34,tagPan:-17}});
+      }
+      Object.assign(w,{mounted,start:0,end:w.rows.length});
+      const box=(x,y,px,py,shift,ctrl)=>core.browserMarquee(w,x,y,px,py,200,34,0,shift,ctrl,(id,i)=>id+':'+i);
+      assert.deepEqual(box(133,1,169,16,false,true),{tags:true,hits:['first:1','first:2'],operation:'add'});
+      assert.deepEqual(box(175,1,1,32,false,true),{tags:false,hits:['first','outer'],operation:'toggle'});
+      assert.deepEqual(box(1,20,110,30,true,false),{tags:false,hits:['outer'],operation:'add'});
+      assert.deepEqual(box(20,-22,25,-1,false,false),{tags:false,hits:[],operation:'replace'});
+      assert.equal(api.exports.frame_wasm_browser_marquee_v1(1,1,20,5,200,34,0,0,0,0,1)>>>0,0xffffffff);
+    }
     const frame=(slot,x)=>({slot,local:[1,0,0,0,1,0,0,0,1,x,0,0]});
     const far=frame(3,2**54),a=frame(0,0.25),b=frame(1,42.25);
     const identity=frame(0,0).local,pivot=[0,0,0];
@@ -2050,7 +2085,7 @@ export async function wasmContractMatrix() {
       assert.equal(write(ptr,1,0),0,'Reject self-parent');
     }finally{api.exports.frame_wasm_free(ptr);}
     for(const [ptr,n] of [[0,1],[end-8,0],[end-9,1],[end-4,1],[end-8,0xffffffff]])
-      for(const op of [order,api.exports.frame_wasm_toggle_selection_v1])assert.equal(op(ptr,n),0);
+      for(const toggle of [0,1])assert.equal(order(ptr,n,toggle),0);
     assert.equal(edit(3,end-8,0),0);
     assert.equal(edit(99,end-12,0),0);
   });
@@ -2270,15 +2305,35 @@ export async function wasmContractMatrix() {
     const rfRefl = core.rigidFrame(refl);
     assert.ok(rfRefl[0] > 0.999999999999);
 
-    // 2. extractEulerXYZ / fromEulerXYZ & applyStretch extreme scale.
+    // 2. Euler, matrix, vector and bulk point operations including extreme scales.
     const rot = core.fromEulerXYZ([0.3, -0.4, 0.5]);
     const eul = core.extractEulerXYZ(rot);
     assert.ok(Math.abs(eul[0] - 0.3) < 1e-12 && Math.abs(eul[1] + 0.4) < 1e-12 && Math.abs(eul[2] - 0.5) < 1e-12);
     assert.equal(api.exports.frame_wasm_euler_xyz_v1(2, 0,0,0, 0,0,0, 0,0,0), 0);
     const tinyM = new Float64Array([1e-200,1e-200,0,0, 0,1e-200,0,0, 0,0,1e-200,0, 0,0,0,1]);
-    const stretched = core.applyStretch(tinyM, [1,0,0], 1e160, [0,0,0]);
+    const fm = core.affine;
+    const stretched = fm.mul(new Float64Array([1e160,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), tinyM);
     assert.ok(Number.isFinite(stretched[0]) && Math.abs(stretched[0] - 1e-40) < 1e-50);
-    assert.equal(api.exports.frame_wasm_apply_stretch_v1(0, 0), 0);
+    const center = [80, -21, 3.5], spin = fm.rotation([0,0,13], Math.PI / 2, center);
+    assert.ok(fm.equal(fm.point(spin, center), center));
+    assert.ok(fm.equal(fm.point(spin, [81, -21, 3.5]), [80, -20, 3.5]));
+    assert.ok(fm.equal(fm.point(spin, [1, 0, 0], 0), [0, 1, 0]));
+    assert.deepEqual(fm.sub([99,70],[4,5]), [95,65]);
+    assert.deepEqual([...fm.add(new Float32Array([1,2,3]),[4,5,6])], [5,7,9]);
+    assert.deepEqual(fm.cross([1,0,0],[0,1,0]),[0,0,1]);
+    assert.deepEqual(fm.scale([3,5,7],2),[6,10,14]);
+    assert.equal(fm.dot([5,2],[9,-2]),41);
+    assert.equal(fm.determinant(refl),-1);
+    assert.ok(fm.equal(fm.unit([3e-200,4e-200,0]),[0.6,0.8,0]));
+    assert.deepEqual(fm.unit([0,0,0]),[0,0,0]);
+    assert.equal(fm.equal([1],[1,2]),false);
+    assert.equal(fm.equal([1],[1.001]),false);
+    assert.equal(api.exports.frame_wasm_values_equal_v1(0,1,0),0);
+    assert.equal(api.exports.frame_wasm_affine_transform(0,1,0),0);
+    const points64 = Float64Array.from({length:4096*3}, (_,i)=>i + 0.000000001);
+    const expected64 = Float64Array.from(points64,(v,i)=>i%3===0 ? 1-v : i%3===1 ? 2+v : 3+v);
+    assert.equal(core.affineTransform(points64, refl, true, points64),points64);
+    assert.deepEqual([...points64],[...expected64]);
 
     // 3. roundoffTolerance & minScaleSize.
     const tol = core.roundoffTolerance([1e-6, 0, 0]);
@@ -2776,6 +2831,30 @@ export async function wasmContractMatrix() {
 
   await check('U5a portable materials, appearance, patch surfaces, UV and normal-map WASM ABI', async () => {
     const core = await loadActualBrowserFrameWasmCore(), ex = api.exports;
+    {
+      const click=(base,slot,shift=false,ctrl=false)=>core.materialSelection(8,0,new Set(base),3,3,slot,shift,ctrl);
+      const added=click([0,3],5,true,true);
+      assert.deepEqual([...added.members],[3,4,5]);
+      assert.deepEqual([added.active,added.anchor],[5,5]);
+      const toggled=click([3,5],5,false,true);
+      assert.deepEqual([...toggled.members],[3]);
+      assert.deepEqual([toggled.active,toggled.anchor],[5,5]);
+      const grid={columns:3,left:2,top:-80,cardWidth:63,cardHeight:82,x:1,y:5,px:160,py:104,width:193,height:166};
+      const many=core.materialSelection(8,0,added.members,5,5,null,false,true,grid);
+      assert.deepEqual([...many.members],[3,4,5,6,7]);
+      assert.deepEqual([many.active,many.anchor],[3,5]);
+      const zero=core.materialSelection(8,-1,new Set(),3,3,0,false,false);
+      assert.deepEqual([...zero.members],[0]);
+      assert.throws(()=>click([],0),/Invalid material selection/);
+      assert.throws(()=>core.materialSelection(1,-1,[0,0],0,0,0,false,false),/Invalid material selection/);
+      assert.deepEqual([...core.materialSelection(1,-1,new Set(),0,0,null,false,false,{...grid,top:1}).members],[0]);
+      assert.throws(()=>core.materialSelection(8,0,new Set(),1,1,null,false,false,{...grid,left:Infinity}),/Invalid material selection/);
+      assert.equal(ex.frame_wasm_material_select_v1(0,1,0,0,1)>>>0,0xffffffff);
+      const wide=core.materialSelection(8195,0,new Set([3]),3,3,8194,true,false);
+      assert.equal(wide.members.size,8192);
+      assert.deepEqual([[...wide.members][0],wide.active],[3,8194]);
+    }
+
     // 0. Legacy U5 exports retired
     assert.equal(ex.frame_wasm_material_texture, undefined, 'legacy frame_wasm_material_texture retired');
     assert.equal(ex.frame_wasm_material_aliases, undefined, 'legacy frame_wasm_material_aliases retired');
@@ -3034,6 +3113,17 @@ export async function wasmContractMatrix() {
     const tail = Array.from({length:4}, () => next());
     assert.deepEqual(tail.map(m => m[12]), [741,744,747,750]);
     assert.ok(tail.every(m => m[14] === 998));
+    const from = T(7,-11,23);
+    from[0]=-2; from[4]=.375;
+    const fused = core.clonerPlacements(gridParams, distribution, 250496, 1, from);
+    for(const prior of tail){
+      const composed = fused();
+      assert.deepEqual(Array.from(composed.slice(12,15)),[prior[12]+7,prior[13]-11,prior[14]+23]);
+      assert.equal(composed[0],-2);
+      assert.equal(composed[4],.375);
+    }
+    from[12]=Infinity;
+    assert.throws(()=>core.clonerPlacements(gridParams,distribution,250496,1,from)(),/not finite/);
     const symmetry = core.symmetryPlacements(3);
     assert.deepEqual(Array.from(symmetry, m => [m[0],m[5],m[10]]), [[1,1,1],[1,-1,1],[-1,1,1],[-1,-1,1]]);
     assert.equal(core.symmetryPlacements(0).length, 1);
@@ -3131,6 +3221,28 @@ export async function wasmContractMatrix() {
     const tanMenu = core.splineEditPlan(sq, { op: 'tangentMenu', vertices: ['v0'], chosenVertices: ['v0'] });
     assert.equal(tanMenu.showSoft, true);
     assert.equal(tanMenu.showEqual, true);
+    {
+      const line = {vertices:{a:[0,0,0],b:[1,0,0]},segments:{edge:{a:'a',b:'b',ha:[1,0,0],boundary:true}},
+        freeHandles:{a:{in:[0,1e-12,0],out:[0,0,0]}}};
+      const menu = () => core.splineEditPlan(line, {op:'tangentMenu',vertices:['a'],chosenVertices:['a']});
+      assert.equal(menu().showSoft, true);
+      line.freeHandles.a.in[1] = 1e-12 * (1 + Number.EPSILON);
+      assert.equal(menu().showHard, true);
+      line.segments.edge.ha[0] = 0;
+      assert.equal(menu().showEqual, true);
+      line.freeHandles.a.in[1] = 0;
+      assert.equal(menu().showEqual, false);
+      const border = () => core.splineEditPlan(line,{op:'border',segments:['edge']});
+      Object.defineProperty(line.segments.edge,'ha',{get(){throw Error('unexpected tangent access');}});
+      Object.defineProperty(line,'freeHandles',{get(){throw Error('unexpected free handle access');}});
+      assert.equal(border().borderEnabled,false);
+      line.segments.edge.boundary=false;
+      assert.equal(border().borderEnabled,true);
+      const tangents=core.splineEditPlan(line,{op:'tangents',action:'equal',keys:['b','h:edge:ha','b']});
+      assert.deepEqual(tangents.vertices,['b','a']);
+      line.segments.edge.a='missing';
+      assert.equal(border().status,2);
+    }
     const delPlan = core.splineEditPlan(sq, { op: 'delete', keys: ['cell:0', 'h:s0:ha'], ownerSelected: true, elemMode: 'polygon' });
     assert.equal(delPlan.status, 0);
     assert.equal(delPlan.segments.length, 4);
@@ -3200,17 +3312,21 @@ export async function wasmContractMatrix() {
     assert.equal(okBatch.ok, true);
     assert.equal(okBatch.summary.sheetCount, 1);
 
-    // 7. Malformed/null/truncated guards on all 6 U4o exports (including SEP1 OOB topology length)
+    // 7. Malformed/null/truncated guards on all 6 U4o exports (including truncated SEP2 topology and tangent handles)
     assert.equal(ex.frame_wasm_spline_edit_plan_v1(0, 0), 0);
     const pOob = ex.frame_wasm_alloc(38);
     try {
       const u8Oob = new Uint8Array(api.memory.buffer, pOob, 38);
       u8Oob.fill(0);
-      u8Oob.set([0x53, 0x45, 0x50, 0x31]);
+      u8Oob.set([0x53, 0x45, 0x50, 0x32]);
       const dvOob = new DataView(api.memory.buffer, pOob, 38);
       dvOob.setUint32(16, 10, true);
-      dvOob.setUint32(20, 1, true);
+      dvOob.setUint32(20, 2, true);
       dvOob.setUint32(24, 0, true);
+      assert.equal(ex.frame_wasm_spline_edit_plan_v1(pOob, 38), 0);
+      u8Oob[4]=2;
+      dvOob.setUint32(20,0,true);
+      u8Oob[28]=1;
       assert.equal(ex.frame_wasm_spline_edit_plan_v1(pOob, 38), 0);
     } finally {
       ex.frame_wasm_free(pOob);
@@ -3695,7 +3811,13 @@ export async function wasmContractMatrix() {
     assert.notEqual(core.sceneControl(1, { opts: { background: '#000;evil{}' }, isPatch: false }).status, 0);
     const rect = core.sceneControl(2, { cfg: { anchor: 'center', x: 10, y: -5, width: 200, height: 100 }, vpW: 801, vpH: 601, autoW: 0, autoH: 0 });
     assert.deepEqual(rect, { x: 311, y: 246, width: 200, height: 100 });
-    assert.equal(core.sceneControl(3, { source: 0, context: 'main', start: 'ready' }).status, 0);
+    const startup = core.sceneControl(3, { source: 0, context: 'main', start: 'ready' });
+    assert.equal(startup.status,0);
+    assert.equal(startup.ready,true);
+    assert.equal(startup.context,'main');
+    assert.equal(core.sceneControl(3,{source:0}).ready,false);
+    assert.equal(core.sceneControl(3,{source:0,start:'ready',bindings:[]}).ready,undefined);
+    assert.equal(core.sceneControl(3,{source:0,context:'worker:w'}).context,'worker:w');
     assert.notEqual(core.sceneControl(3, { source: -1, context: 'main' }).status, 0);
     assert.notEqual(core.pluginContract(0, { manifest: { id: 'demo-kit' }, canonical: true }).status, 0);
     assert.notEqual(core.pluginContract(3, { key: 'a'.repeat(32), type: 1e30, value: [1] }).status, 0);
@@ -3755,6 +3877,52 @@ export async function wasmContractMatrix() {
     // 2. Basis, framing & clip planes
     const topBasis = core.viewCameraMath(0, [1, 0, Math.PI / 2, 0, 45]);
     assert.deepEqual(topBasis.slice(0, 9), [1, 0, 0, 0, 0, 1, 0, -1, 0]);
+    for (const adapter of [core,api]) {
+      for (const fov of [.01,45,179.97]) {
+        const [focal,tan]=adapter.viewCameraMath(0,[0,.3,.4,.1,fov]).slice(10);
+        assert.ok(Math.abs(tan/Math.tan(fov*Math.PI/360)-1)<1e-10);
+        assert.ok(Math.abs(focal*tan-1)<2e-15);
+      }
+      assert.throws(()=>adapter.viewCameraMath(0,[1.5,0,0,0,45]));
+      assert.throws(()=>adapter.viewCameraMath(0,[0,0,0,0,180]));
+      assert.throws(()=>adapter.viewCameraMath(6,[1]));
+      for (const state of [[0,.5,.4,.6],[0,-1.5,Math.PI/2,-.21],
+               [1,0,Math.PI/2,0],[2,0,0,0],[3,Math.PI/2,0,0]]) {
+        const p=[13.5,-8,.014],q=adapter.viewVector(false,...state,p);
+        adapter.viewVector(false,0,.1,-.3,0,p);
+        const back=adapter.viewVector(true,...state,q);
+        assert.ok(back.every((x,j)=>Math.abs(x-p[j])<1e-13));
+        const camera=[...state,.3,-.8,-.2,1,2.5,1.23];
+        const [left,top,w,h]=[.6,-4,902.375,513],px=153.75,py=372;
+        const ray=adapter.viewCameraMath(6,[...camera,px,py,w,h,.2,130]);
+        const at=ray.slice(0,3).map((x,j)=>x+ray[3+j]*4);
+        const [x,y,vis]=adapter.viewCameraMath(7,[...camera,...at,left,top,w,h]);
+        assert.ok(Math.abs(x-left-px)<1e-9 && Math.abs(y-top-py)<1e-9 && vis===1,'Pick and projection ' + state);
+        assert.deepEqual(ray.slice(6),state[0]?[0,129.8]:[.2,130]);
+        const frame=adapter.viewCameraMath(5,[...camera.slice(0,9),200,40,999,2]);
+        assert.equal(frame[12],state[0]<2?-1:1);
+        assert.deepEqual(frame.slice(3,12),adapter.viewCameraMath(0,[...state,45]).slice(0,9));
+      }
+    }
+    for(const adapter of [api,core]){
+      const center=[15,23,100.1],scale=.23,roll=.27;
+      const poses=Array.from({length:4},(_,k)=>adapter.viewCameraMath(8,[k]));
+      const modes=[4,3,3,3];
+      const encode=(separate=false,exact=false)=>adapter.storeViews(poses,modes,0,true,separate,exact,center,scale,roll);
+      assert.equal(encode().length,12);
+      poses[1][4]=31.9;
+      const three=encode();
+      assert.equal(three.length,23);
+      const decoded=adapter.restoreViews(three,center,scale,roll);
+      assert.equal(decoded.length,4);
+      decoded.forEach((v,i)=>v.forEach((x,k)=>assert.ok(Math.abs(x-poses[i][k])<1e-12)));
+      poses[0]=Array.from(three.subarray(0,12));
+      assert.deepEqual(Array.from(encode(true,true)),[...three,...modes]);
+      modes[1]=2.5;
+      assert.throws(()=>encode());
+      assert.throws(()=>adapter.restoreViews(three.subarray(0,22),center,scale,roll));
+      assert.throws(()=>adapter.restoreViews(three,center,0,roll));
+    }
     const frameOut = core.viewCameraMath(1, [0, 0, 0, 0, 100, 100, 100, -Math.PI / 4, Math.PI / 6, 0, 45, 0.01, 0, 0, 0]);
     assert.ok(frameOut && Math.abs(frameOut[0] - 50) < 1e-9 && frameOut[10] > 200);
     const clips = core.viewCameraMath(2, [0, 0, 0, 0, 0, 0, 3.19, 0, 0, 0, 0.001, 1, -1, -1, -1, 1, 1, 1, 0]);

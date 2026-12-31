@@ -762,9 +762,7 @@ ArrowNudgeResult computeArrowKeyDelta(const ArrowNudgeInput& in) noexcept {
     }
     if (in.op == GizmoOp::Rotate) {
         const f64 rad = in.sign * in.step * (kPiD / 180.0);
-        out.worldDelta = Mat4d::mulAffine(Mat4d::translation(in.pivot),
-                                          Mat4d::mulAffine(Mat4d::rotationAxisAngle(normalize(in.axis), rad),
-                                                           Mat4d::translation(-in.pivot)));
+        out.worldDelta = Mat4d::rotationAbout(in.axis, rad, in.pivot);
         out.valid = std::abs(rad) > 1e-12;
         return out;
     }

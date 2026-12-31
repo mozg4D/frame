@@ -175,7 +175,8 @@ const exportsOf = bytes=>WebAssembly.Module.exports(new WebAssembly.Module(bytes
 const exports = exportsOf(wasm), shipped = exportsOf(production);
 const probes = ['frame_test_gesture_count','frame_test_ungroup_entries','frame_test_history','frame_test_selection_applied'];
 for (const name of ['frame_wasm_edit_hierarchy_v1','frame_wasm_move_rows_v1',
-  'frame_wasm_order_selection_v1','frame_wasm_toggle_selection_v1','frame_wasm_change_parent_v1',
+  'frame_wasm_order_selection_v1','frame_wasm_browser_click_v1','frame_wasm_change_parent_v1',
+  'frame_wasm_browser_navigation_v1','frame_wasm_browser_marquee_v1','frame_wasm_browser_drop_zone_v1',
   'frame_wasm_write_owner_payload_v1',
   'frame_wasm_target_links_v1','frame_wasm_target_order_v2','frame_wasm_freeze_targets_v1','frame_wasm_target_orient',
   'frame_wasm_write_parents_v1','frame_wasm_write_owner_links_v1','frame_wasm_write_selection_v1',
