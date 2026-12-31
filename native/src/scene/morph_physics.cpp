@@ -1,3 +1,4 @@
+#include "geometry/clearance_kernel.hpp"
 #include "editor/physics_edit.hpp"
 #include "scene/morph_physics.hpp"
 
@@ -1170,26 +1171,6 @@ inline void solveXpbdDistConstraint(f64* pos, const f64* invMass,
     }
 }
 
-Vec3d closestPointOnTriangleXpbd(Vec3d p, Vec3d a, Vec3d b, Vec3d c) {
-    const Vec3d ab = b - a, ac = c - a, ap = p - a;
-    const f64 d1 = dot(ab, ap), d2 = dot(ac, ap);
-    if (d1 <= 0.0 && d2 <= 0.0) return a;
-    const Vec3d bp = p - b;
-    const f64 d3 = dot(ab, bp), d4 = dot(ac, bp);
-    if (d3 >= 0.0 && d4 <= d3) return b;
-    const f64 vc = d1 * d4 - d3 * d2;
-    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) return a + ab * (d1 / (d1 - d3));
-    const Vec3d cp = p - c;
-    const f64 d5 = dot(ab, cp), d6 = dot(ac, cp);
-    if (d6 >= 0.0 && d5 <= d6) return c;
-    const f64 vb = d5 * d2 - d1 * d6;
-    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) return a + ac * (d2 / (d2 - d6));
-    const f64 va = d3 * d6 - d5 * d4;
-    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    const f64 denom = 1.0 / std::max(va + vb + vc, 1e-12);
-    return a + ab * (vb * denom) + ac * (vc * denom);
-}
-
 } // namespace
 
 XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
@@ -1265,7 +1246,7 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
                 pos[o + 2] += (targP[o + 2] - pos[o + 2]) * followStep;
             }
         }
-        if (in.hasGroundY || in.colliderCount > 0u || in.meshColliderCount > 0u) {
+        if (in.hasGroundY || in.colliderCount > 0u || !in.surfaces.empty()) {
             for (u32 i = 0; i < vCount; ++i) {
                 if (invM[i] <= 0.0) continue;
                 const size_t o = static_cast<size_t>(i) * 3u;
@@ -1300,32 +1281,10 @@ XpbdStatus stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
                         }
                     }
                 }
-                for (u32 mi = 0; mi < in.meshColliderCount; ++mi) {
-                    const auto& mc = in.meshColliders[mi];
-                    const f64 m = std::max(mc.margin, 1e-4);
-                    if (px < mc.boxMin.x - m || px > mc.boxMax.x + m ||
-                        py < mc.boxMin.y - m || py > mc.boxMax.y + m ||
-                        pz < mc.boxMin.z - m || pz > mc.boxMax.z + m) continue;
-                    const Vec3d curPt{px, py, pz};
-                    f64 bestD2 = std::numeric_limits<f64>::infinity();
-                    Vec3d bestCp{}, bestN{0.0, 1.0, 0.0};
-                    for (const auto& tr : mc.tris) {
-                        const Vec3d cp = closestPointOnTriangleXpbd(curPt, tr.a, tr.b, tr.c);
-                        const Vec3d diff = curPt - cp;
-                        const f64 d2 = dot(diff, diff);
-                        if (d2 < bestD2) {
-                            bestD2 = d2;
-                            bestCp = cp;
-                            bestN  = tr.n;
-                        }
-                    }
-                    if (std::isfinite(bestD2)) {
-                        const f64 signedD = dot(curPt - bestCp, bestN);
-                        if (signedD < m && bestD2 < (m * 4.0) * (m * 4.0)) {
-                            const Vec3d pushed = bestCp + bestN * m;
-                            px = pushed.x; py = pushed.y; pz = pushed.z;
-                        }
-                    }
+                if (!in.surfaces.empty()) {
+                    Vec3d p{px, py, pz};
+                    for (auto& surface : in.surfaces) surface.resolveContact(p, 0.015);
+                    px = p.x; py = p.y; pz = p.z;
                 }
                 pos[o] = px; pos[o + 1] = py; pos[o + 2] = pz;
             }
@@ -1547,7 +1506,8 @@ bool SplinePhysicsTag::restoreToRest(SplineCageData& cage) {
 }
 
 bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets,
-                            std::span<const BoundPhysicsSphere> spheres, PhysicsProgress* progress) {
+                            std::span<const BoundPhysicsSphere> spheres, PhysicsProgress* progress,
+                            std::span<clearance::SurfaceProjector> surfaces) {
     if (!enabled || cage.vertices.empty() || !std::isfinite(dtSec) || dtSec <= 0.0) return false;
     for (const auto& v : cage.vertices) {
         if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) return false;
@@ -1662,8 +1622,7 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<V
     xpbd.starPairs          = starFlat.data();
     xpbd.packedColliders    = packedCols.empty() ? nullptr : packedCols.data();
     xpbd.colliderCount      = static_cast<u32>(packedCols.size() / 8u);
-    xpbd.meshColliders      = meshColliders.empty() ? nullptr : meshColliders.data();
-    xpbd.meshColliderCount  = static_cast<u32>(meshColliders.size());
+    xpbd.surfaces           = surfaces;
     xpbd.outHandlesF64      = outHandles.data();
     xpbd.outKineticEnergy   = &ke;
     xpbd.outMaxDisplacement = &maxDisp;

@@ -78,16 +78,17 @@ struct FastPatchCageInput {
 };
 
 struct FastPatchReuseInput {
-    std::vector<u32> dirtyEdges;
-    std::vector<u32> dirtyCells;
-    std::vector<u32> oldEdgeSubdivs;
-    std::vector<u32> oldEdgeVertOffset;
+    std::span<const u32> dirtyEdges;
+    std::span<const u32> dirtyCells;
+    std::span<const u32> oldEdgeSubdivs;
+    std::span<const u32> oldEdgeVertOffset;
     u32 oldKnotCount = 0u;
+    // FPP1 parameter rows may be only four-byte aligned.
     std::vector<f64> oldParameters;
     // Borrowed from the settled plan. Pairs are lexicographically sorted.
     std::span<const u32> oldHardEdges;
-    std::vector<u32> incidenceStarts;
-    std::vector<u32> incidenceCells;
+    std::span<const u32> incidenceStarts;
+    std::span<const u32> incidenceCells;
 };
 
 struct FastPatchCompileOptions {
@@ -204,7 +205,8 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                                std::vector<u32>& outPairs,
                                std::string* outError = nullptr,
                                std::span<const f64> interior = {},
-                               bool* unchanged = nullptr);
+                               bool* unchanged = nullptr,
+                               std::span<const u32> knotStarts = {});
 
 bool computeFastPatchSubdivKeyData(const FastPatchCageInput& cage,
                                    bool hasPatchUv,

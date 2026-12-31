@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "core/ui_edit.hpp"
+#include "editor/animation_edit.hpp"
 #include "editor/command_bus.hpp"
 #include "editor/numeric_scrub.hpp"
 #include "editor/selection.hpp"
@@ -1015,20 +1016,17 @@ private:
     u8                          curvesViewMode_       = 0u; // 0=Time v(t), 1=2D Y(X), 2=3D Z(X,Y)
     std::array<u32, 3>          curvesAxisIdx_{0u, 1u, 2u};
     bool                        curvesFitRequested_   = true;
-    f64                         curvesViewF0_         = 0.0;
-    f64                         curvesViewF1_         = 120.0;
-    f64                         curvesValCenter_      = 0.0;
-    f64                         curvesValHalfSpan_    = 1.0;
-    bool                        curvesValBoundsInit_  = false;
-    Vec2f                       curves2dPan_{0.0f, 0.0f};
-    f32                         curves2dZoom_         = 1.0f;
-    f32                         curves3dYaw_          = 0.65f;
-    f32                         curves3dPitch_        = 0.55f;
-    f32                         curves3dDist_         = 3.1f;
-    Vec2f                       curves3dPan_{0.0f, 0.0f};
+    struct CurveDisplay {
+        std::array<editor::anim_edit::CurveRange, 2> time, dependency;
+        editor::anim_edit::CurveOrbit orbit;
+    };
+    CurveDisplay                curvesDisplay_, curvesGestureStart_;
+    bool                        curvesGestureMiddle_ = false;
+    bool                        curvesSuppressContext_ = false;
     i32                         curvesSelTrack_       = -1;
     i32                         curvesSelKey_         = -1;
-    u8                          curvesDragKind_       = 0u; // 0=none, 1=key, 2=inTangent, 3=outTangent, 4=2D point, 5=3D orbit, 6=pan, 7=zoom, 8=trackKeyDrag
+    u8                          curvesDragKind_       = 0u; // 0=none, 1=key, 2=inTangent, 3=outTangent, 4=2D point, 5=3D orbit, 6=pan, 7=zoom, 8=trackKeyDrag, 9=insert, 10=seek
+    CurveChannelDesc            curvesPressTarget_;
     bool                        curvesDragMoved_      = false;
     bool                        curvesDragCopied_     = false;
     bool                        curvesMarqueeActive_  = false;
@@ -1037,14 +1035,6 @@ private:
     f32                         curvesMarqueeStartY_  = 0.0f;
     f32                         curvesDragStartPxX_   = 0.0f;
     f32                         curvesDragStartPxY_   = 0.0f;
-    f64                         curvesPanStartF0_     = 0.0;
-    f64                         curvesPanStartF1_     = 120.0;
-    f64                         curvesPanStartVC_     = 0.0;
-    f64                         curvesPanStartVH_     = 1.0;
-    Vec2f                       curvesPanStart2d_{0.0f, 0.0f};
-    f32                         curvesZoomStart2d_    = 1.0f;
-    Vec2f                       curvesPanStart3d_{0.0f, 0.0f};
-    f32                         curvesZoomStart3d_    = 3.1f;
     std::vector<std::pair<i32, i32>> curvesMultiSel_; // (trackIdx, keyIdx)
     f64                         curvesDragStartFrame_ = 0.0;
     f64                         curvesDragStartVal_   = 0.0;

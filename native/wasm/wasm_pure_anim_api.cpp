@@ -188,6 +188,49 @@ FRAME_WASM_EXPORT int32_t frame_wasm_anim_sample_batch(const void* keysPtr,
     return 1;
 }
 
+FRAME_WASM_EXPORT int32_t frame_wasm_curves_fit(uint32_t axis, double lo, double hi,
+    frame::editor::anim_edit::CurveRange* out) {
+    using namespace frame::editor::anim_edit;
+    static_assert(sizeof(CurveRange) == 16);
+    if (axis > static_cast<uint32_t>(CurveAxis::DepY) ||
+        !writableRange(out, 1, sizeof(*out), alignof(CurveRange))) return 0;
+    *out = fitCurveRange({lo, hi}, static_cast<CurveAxis>(axis));
+    return 1;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_curves_motion(uint32_t mode, uint32_t gesture, uint32_t flags,
+    double width, double height, double x, double y, double dx, double dy, void* state, uint32_t count) {
+    using namespace frame::editor::anim_edit;
+    static_assert(sizeof(CurveOrbit) == 40);
+    if (mode > 2 || gesture > static_cast<uint32_t>(CurveGesture::Orbit) || flags > 7) return 0;
+    const CurveMotion m{static_cast<uint8_t>(mode), static_cast<CurveGesture>(gesture),
+        bool(flags & 1), bool(flags & 2), bool(flags & 4), width, height, x, y, dx, dy};
+    if (mode == 2) {
+        if (count || !writableRange(state, 1, sizeof(CurveOrbit), alignof(CurveOrbit))) return 0;
+        return moveCurves(m, {}, static_cast<CurveOrbit*>(state));
+    }
+    if (!writableRange(state, count, sizeof(CurveRange), alignof(CurveRange))) return 0;
+    return moveCurves(m, {static_cast<CurveRange*>(state), count}, nullptr);
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_curves_grid(uint32_t axis, double lo, double hi, double pixels,
+    double* step, frame::editor::anim_edit::CurveTick* ticks, uint32_t capacity) {
+    using namespace frame::editor::anim_edit;
+    static_assert(sizeof(CurveTick) == 24);
+    if (axis > static_cast<uint32_t>(CurveAxis::DepY) ||
+        !writableRange(step, 1, sizeof(double), alignof(double)) ||
+        !writableRange(ticks, capacity, sizeof(*ticks), alignof(CurveTick))) return -1;
+    auto grid = curveGrid({lo, hi}, static_cast<CurveAxis>(axis), pixels);
+    if (!(grid.step > 0)) return -1;
+    *step = grid.step;
+    int32_t n = 0;
+    for (CurveTick tick{}; grid.next(tick); ) {
+        if (static_cast<uint32_t>(n) >= capacity) return -2; // grow the borrowed target
+        ticks[n++] = tick;
+    }
+    return n;
+}
+
 FRAME_WASM_EXPORT int32_t frame_wasm_curves_value_bounds(const frame::anim::AxisKey* keys,
     uint32_t count, uint32_t keysOnly, double* out) {
     if (keysOnly > 1 || !readableRange(keys, count, sizeof(*keys), alignof(frame::anim::AxisKey)) ||
@@ -203,8 +246,12 @@ FRAME_WASM_EXPORT int32_t frame_wasm_curves_value_bounds(const frame::anim::Axis
 // 3..5 mark readouts sampled at exact keys only.
 FRAME_WASM_EXPORT uint32_t frame_wasm_curves_dependency(const frame::anim::AxisKey* input,
     uint32_t dimensions, uint32_t nx, uint32_t ny, uint32_t nz, uint32_t flags,
-    double baseX, double baseY, double baseZ) {
+    double baseX, double baseY, double baseZ, double* viewport) {
     using namespace frame::anim;
+    using namespace frame::editor::anim_edit;
+    if (viewport && (!writableRange(viewport, 7, sizeof(double), alignof(double)) ||
+        !(viewport[0] > 0 && viewport[1] > 0 && std::isfinite(viewport[0]) && std::isfinite(viewport[1]))))
+        return 0;
     const uint64_t count = uint64_t(nx) + ny + nz;
     if ((dimensions != 2 && dimensions != 3) || (dimensions == 2 && nz) ||
         (flags & ~(dimensions == 2 ? 0x1bu : 0x3fu)) ||
@@ -230,20 +277,57 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_curves_dependency(const frame::anim::AxisK
         }
         if (lengths[i]) input += lengths[i];
     }
-    const auto plot = curvesDependency(axes[0], axes[1], dimensions == 3 ? &axes[2] : nullptr, flags >> 3);
+    auto plot = curvesDependency(axes[0], axes[1], dimensions == 3 ? &axes[2] : nullptr, flags >> 3);
 
-    // Two counts, three [lo,hi,span] bounds, [frame,xyz,unitXYZ] points,
-    // then triples of raw point indices. No retained plot or second solve.
+    // Inspection returns raw units and topology. For a paint, reuse those
+    // point slots for pixels + color, avoiding a second projection pass.
     static_assert(sizeof(CurveBound) == 24 && sizeof(CurvePoint) == 56 && sizeof(CurveTriangle) == 12);
-    if (plot.points.size() > UINT32_MAX || plot.triangles.size() > UINT32_MAX) return 0;
-    const uint64_t len = 80u + 56ull * plot.points.size() + 12ull * plot.triangles.size();
+    static_assert(sizeof(CurveSurface::Face) == 16 && sizeof(frame::Vec2d) == 16);
+    const auto n = plot.points.size(), m = plot.triangles.size();
+    const bool draw3 = viewport && dimensions == 3;
+    if (n > UINT32_MAX || m > UINT32_MAX) return 0;
+    const uint64_t len = 80u + 56ull * n + (draw3 ? 448ull + 16ull * (m ? m : n) : 12ull * m);
     if (len > UINT32_MAX) return 0;
     std::vector<uint8_t> bytes(static_cast<size_t>(len));
-    const uint32_t sizes[] = {static_cast<uint32_t>(plot.points.size()), static_cast<uint32_t>(plot.triangles.size())};
+    const uint32_t sizes[] = {static_cast<uint32_t>(n), static_cast<uint32_t>(m)};
     std::memcpy(bytes.data(), sizes, sizeof(sizes));
     std::memcpy(bytes.data() + 8, plot.bounds.data(), 3 * sizeof(CurveBound));
-    if (sizes[0]) std::memcpy(bytes.data() + 80, plot.points.data(), sizes[0] * sizeof(CurvePoint));
-    if (sizes[1]) std::memcpy(bytes.data() + 80 + 56 * sizes[0], plot.triangles.data(), sizes[1] * sizeof(CurveTriangle));
+    auto* tail = bytes.data() + 80 + 56 * n;
+    if (draw3) {
+        CurveOrbit orbit;
+        if (viewport[4] != 0.) orbit = {viewport[2], viewport[3], viewport[4], viewport[5], viewport[6]};
+        if (!orbit.valid()) return 0;
+        const CurveProjector camera(viewport[0], viewport[1], orbit);
+        if (!camera.representable()) return 0;
+        std::memcpy(viewport + 2, &orbit, sizeof(orbit));
+        const auto surface = camera.surface(plot);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& p = surface.dots[i];
+            plot.points[i].unit = {p.pixel.x, p.pixel.y, static_cast<double>(p.rgba)};
+        }
+        std::memcpy(tail, surface.corners.data(), sizeof(surface.corners));
+        std::memcpy(tail + sizeof(surface.corners), surface.grid.data(), sizeof(surface.grid));
+        tail += sizeof(surface.corners) + sizeof(surface.grid);
+        if (m) std::memcpy(tail, surface.faces.data(), m * sizeof(CurveSurface::Face));
+        else if (n) std::memcpy(tail, surface.drops.data(), n * sizeof(frame::Vec2d));
+    } else if (viewport) {
+        CurvePlane plane{{viewport[2], viewport[3]}, {viewport[4], viewport[5]}, viewport[0], viewport[1]};
+        if (!plane.x.valid() || !plane.y.valid()) {
+            const auto& x = plot.bounds[0];
+            const auto& y = plot.bounds[1];
+            plane.x = fitCurveRange({x.lo, x.hi}, CurveAxis::DepX);
+            plane.y = fitCurveRange({y.lo, y.hi}, CurveAxis::DepY);
+        }
+        viewport[2] = plane.x.lo;
+        viewport[3] = plane.x.hi;
+        viewport[4] = plane.y.lo;
+        viewport[5] = plane.y.hi;
+        for (auto& p : plot.points) {
+            const auto xy = plane.project({p.value[0], p.value[1]});
+            p.unit = {xy.x, xy.y, 0};
+        }
+    } else if (m) std::memcpy(tail, plot.triangles.data(), m * sizeof(CurveTriangle));
+    if (n) std::memcpy(bytes.data() + 80, plot.points.data(), n * sizeof(CurvePoint));
     return frame::wasm_abi::storeBytesResult(std::move(bytes));
 }
 
@@ -810,6 +894,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_curves_view_v1(uint32_t* state8,
     req.hasAxes = (reqMask & 32u) != 0u;
     if (req.hasAxes && reqAxesCount > 0u) req.axes = {reqAxes, reqAxesCount};
     req.fit     = (reqMask & 64u) != 0u;
+    if (const auto axis = reqMask >> 7) req.cycleAxis = axis - 1u;
 
     std::string err;
     const Status rc = planCurvesView(st, openChannels, req, &err);

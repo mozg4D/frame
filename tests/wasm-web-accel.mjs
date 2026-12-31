@@ -2235,6 +2235,8 @@ async function main() {
                 assert.ok(average > 29.729018965978355, 'The older first-endpoint estimate missed an extreme vertex');
                 checkPlan(bFpWasm.res, 'unique', uData, average);
                 const plan = bFpWasm.res, lod = {...plan, controlStamp: 1};
+                const {parameters} = core.fastPatchSubdivKey(uData,uResolved.fills,false,lod);
+                assert.equal(parameters?.length,plan.knotCount);
                 const middle = plan.cageVertIds[Math.floor(plan.cageVertIds.length / 2)];
                 const incident = Object.keys(uData.segments).filter(key => {
                     const e = uData.segments[key];
@@ -2249,6 +2251,14 @@ async function main() {
                         p[1] = height + offset;
                         const hard = core.fastPatchHardEdges(...args, {jobs, lod});
                         assertBitExact(hard, core.fastPatchHardEdges(...args), 'Sparse angular fans match all 2,304 cells');
+                        const vertexCount=plan.cageVertIds.length;
+                        for(const e of jobs.edges){
+                          const n=plan.edgeSubdivs[e], knots=core.fastPatchEdge(uData,plan.cageEdgeIds[e],n);
+                          assert.equal(knots.length,n+1);
+                          for(let k=1;k<n;k++)parameters[plan.edgeVertOffset[e]-vertexCount+k-1]=knots[k];
+                        }
+                        assertBitExact(core.fastPatchHardEdges(...args,{jobs,lod,parameters,vertexCount}),hard,
+                            'The live parameter rows match independent seam evaluation');
                         lod.patchHardEdges = hard;
                     }
                 } finally { p[1] = height; }

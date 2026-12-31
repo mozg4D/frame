@@ -523,10 +523,18 @@ u32 nextUtf8(std::string_view text, size_t& at) {
     return cp;
 }
 
+bool inSupplement(u32 cp) {
+    using namespace parametric::embedded_font;
+    const auto page = cp >> 8;
+    if (page >= std::size(kFontPage)) return false;
+    const auto row = kFontPage[page];
+    return (kFontMask[size_t(row) * 32 + ((cp & 255) >> 3)] & (1u << (cp & 7))) != 0;
+}
+
 bool usesSupplement(std::string_view text) {
     for (size_t i=0;i<text.size();) {
         const u32 cp=nextUtf8(text,i);
-        if (supplementaryScript(cp) && lookup(cp)) return true;
+        if (inSupplement(cp)) return true;
     }
     return false;
 }
@@ -537,7 +545,7 @@ bool hasSupplement() {
 
 const FontGlyph* lookup(u32 cp) {
     if (const auto* g=spline_primitives::embeddedFont().find(cp)) return g;
-    if (!supplementaryScript(cp)) return nullptr;
+    if (!inSupplement(cp)) return nullptr;
     const auto bytes=supplementData();
     if (bytes.empty()) return nullptr;
     static thread_local spline_primitives::ScriptCache cache;

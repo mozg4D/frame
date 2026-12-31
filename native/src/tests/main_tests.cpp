@@ -9479,7 +9479,7 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         sc.evaluateHierarchy(jobs);
         const Vec3d pinnedBefore = sc.splineData(sid)->cage.vertices[0].pos;
         std::vector<u32> physReb;
-        CHECK(sc.stepSplinePhysics(1.0 / 60.0, meshes, physReb), "SplinePhysics steps with pinned vert & entity collider");
+        CHECK(sc.stepSplinePhysics(1.0 / 60.0, &meshes, physReb), "SplinePhysics steps with pinned vert & entity collider");
         CHECK(length(sc.splineData(sid)->cage.vertices[0].pos - pinnedBefore) < 1e-6, "Pinned physics vertex remains anchored");
     }
 
@@ -9813,14 +9813,52 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         SplinePhysicsTag phys{};
         phys.enabled = true; phys.hasGroundY = false; phys.vertexMass = 1.5;
         phys.resetFromCage(dropLine);
-        PhysicsMeshCollider col{};
-        col.boxMin = {-2.0, -0.05, -2.0}; col.boxMax = {2.0, 0.05, 2.0}; col.margin = 0.02;
-        col.tris.push_back({{-2, 0, -2}, {2, 0, 2}, {2, 0, -2}, {0, 1, 0}});
-        col.tris.push_back({{-2, 0, -2}, {-2, 0, 2}, {2, 0, 2}, {0, 1, 0}});
-        phys.meshColliders.push_back(col);
-        for (int s = 0; s < 30; ++s) phys.step(dropLine, 1.0 / 60.0);
+        std::array<clearance::SurfaceProjector, 1> surfaces;
+        const std::array<Vec3f, 4> verts{{{-2, 0, -2}, {2, 0, 2}, {2, 0, -2}, {-2, 0, 2}}};
+        const std::array<u32, 6> tris{0, 1, 2, 0, 3, 1};
+        const auto mirror = Mat4d::scale({-1., 1., 1.});
+        CHECK(surfaces.front().build(verts, tris, &mirror), "Mirrored XPBD surface projection index");
+        for (int s = 0; s < 30; ++s) {
+            CHECK(phys.step(dropLine, 1.0 / 60.0, nullptr, {}, nullptr, surfaces),
+                  "Projected triangle contacts stay finite");
+        }
         CHECK(dropLine.vertices[0].pos.y >= -0.02 && dropLine.vertices[1].pos.y >= -0.02,
               "SplinePhysicsTag triangle mesh collider prevents penetration");
+        const std::array<u32, 3> malformed{0, 1, 4};
+        CHECK(!surfaces.front().build(verts, malformed, &mirror), "Reject out-of-range contact indices");
+    }
+    {
+        // The only contacting face follows 16,000 distant faces. A bounding
+        // sphere would push these points in a different direction.
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes(1);
+        auto& mesh = meshes[0];
+        mesh.positions = {{25, 0, -1}, {25, 0, 1}, {26, 0, 0},
+                          {-2, 0, -2}, {0, 0, 2}, {2, 0, -2}};
+        for (u32 i = 0; i < 16000; ++i) mesh.indices.insert(mesh.indices.end(), {0u, 1u, 2u});
+        mesh.indices.insert(mesh.indices.end(), {3u, 4u, 5u});
+        mesh.recomputeBounds();
+        EntityCreateDesc floor{};
+        floor.name = "Contact mesh";
+        floor.kind = EntityKind::Mesh;
+        floor.meshIndex = 0;
+        const auto surface = sc.createEntity(floor);
+        EntityCreateDesc rope{};
+        rope.kind = EntityKind::Spline;
+        auto& cage = rope.splineData.cage;
+        auto first = spline_edit::appendSplinePoint(cage, {0, .001, 0}, kInvalidU32);
+        spline_edit::appendSplinePoint(cage, {.2, .001, 0}, first);
+        const auto line = sc.createEntity(rope);
+        auto& tag = sc.ensurePhysicsTag(line);
+        tag.colliderEntityGuids.push_back(sc.guids()[sc.toDense(surface)]);
+        tag.iterations = 1;
+        tag.vertexMass = 1.;
+        tag.gravity = {};
+        sc.evaluateHierarchy(jobs);
+        std::vector<u32> rebuilt;
+        CHECK(sc.stepSplinePhysics(1. / 60., &meshes, rebuilt) &&
+              length(sc.splineData(line)->cage.vertices.front().pos - Vec3d{0, .015, 0}) < 1e-10,
+              "Indexed mesh contact stays exact beyond 48,000 indices");
     }
 
     // 4. Web-compatible HASH v1 round-trip (27-Float64 K::camera, 3-Float64 Kelvin K::light, K::projection, multi-Curvature K::faces, AuthorData envelope, HTML Player, Analytic STEP, SceneDoc, FileInstance cycle)
@@ -13923,7 +13961,7 @@ void testWave4QaParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
             std::vector<CanonicalMesh> ms;
             hash::HashImportResult imp{};
             CHECK(hash::importHashToScene(doc, sc, ms, jobs, imp, 0.001, nullptr), "W4.3 import models/car.hash");
-            sc.setSurfaceClonerMeshes(ms);
+            sc.setCanonicalMeshesRef(&ms);
 
             const u64 palRevBefore = sc.meshPaletteRevision();
             sc.ensureDefaultMaterial();
@@ -19250,7 +19288,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         const Vec3d v0Before = sc.splineData(spSrc)->cage.vertices[0].pos;
         const Vec3d vLastBefore = sc.splineData(spSrc)->cage.vertices.back().pos;
         std::vector<u32> physRebuilt;
-        for (int k = 0; k < 20; ++k) sc.stepSplinePhysics(1.0 / 60.0, meshes, physRebuilt);
+        for (int k = 0; k < 20; ++k) sc.stepSplinePhysics(1.0 / 60.0, &meshes, physRebuilt);
         const Vec3d v0After = sc.splineData(spSrc)->cage.vertices[0].pos;
         const Vec3d vLastAfter = sc.splineData(spSrc)->cage.vertices.back().pos;
         CHECK(length(v0After - v0Before) < 1e-6 && vLastAfter.y < vLastBefore.y - 1e-3,
@@ -19654,7 +19692,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
 
             editorUi.setCurvesViewFromApi(scUi, true, "time", {}, true);
             CHECK(editorUi.getCurvesStateForApi(scUi, cOpen, cMode, cAxes, cCh, cSamp, cTris) &&
-                  cOpen && cMode == "time" && cCh >= 3u,
+                  cOpen && cMode == "time" && cCh >= 3u && !cSamp && !cTris,
                   "OP-15.02 Curves API Time mode opens with >= 3 animated channels");
 
             {
@@ -19706,6 +19744,88 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
                                    emptyDl, emptyDl, false, Vec4f{}, msUi, nullptr);
             CHECK(uiRenderer.quads().size() > 100u,
                   "OP-15.02 Docked Curves 3D Delaunay + Timeline + HUD badges render UI quads cleanly");
+
+            {
+                // Inspect the actual vertices sent to the DX12 UI renderer.
+                auto tickCurves = [&] {
+                    uiRenderer.beginFrame(1280u, 800u, 1.0f);
+                    editorUi.updateAndEmit(uiRenderer, uiTree, idle, 1280u, 800u, scUi, busUi, gizmoUi, matSys,
+                                           visBuf.lastCullStats(), dx12.profiler(), "TestGPU", st,
+                                           emptyDl, emptyDl, false, Vec4f{}, msUi, nullptr);
+                    idle.beginFrame();
+                };
+                const auto axisLine = [&]() {
+                    for (const auto& q : uiRenderer.quads()) {
+                        if (q.kindAndTex == 2 && q.colorRgba8 == packRgba8(0x2a, 0x2d, 0x34))
+                            return std::pair{q.clipRectPx, q.uvRect};
+                    }
+                    return std::pair{Vec4f{}, Vec4f{}};
+                };
+                const auto [box, line] = axisLine();
+                CHECK(box.z > box.x && box.w > box.y, "Curves surface emits a projected floor grid");
+                const f32 x = (box.x + box.z) * .5f, y = (box.y + box.w) * .5f;
+                idle.mouseInside = idle.middleJustPressed = idle.middleDown = true;
+                idle.mouseX = idle.pressStartX = x;
+                idle.mouseY = idle.pressStartY = y;
+                tickCurves();
+                idle.mouseX += 52;
+                idle.mouseY += 11;
+                tickCurves();
+                const auto moved = axisLine().second;
+                CHECK(std::abs(moved.x - line.x - 52) < .001 && std::abs(moved.y - line.y - 11) < .001,
+                      "Curves MMB pan uses the press snapshot and actual mouse displacement");
+                idle.middleDown = false;
+                idle.focusLost = true;
+                tickCurves();
+                CHECK(axisLine().second.x == line.x && axisLine().second.y == line.y,
+                      "Losing capture restores the exact Curves view");
+                idle = {};
+                idle.mouseInside = idle.rightJustPressed = idle.rightDown = true;
+                idle.mouseX = idle.pressStartX = x;
+                idle.mouseY = idle.pressStartY = y;
+                tickCurves();
+                idle.mouseY -= 360;
+                tickCurves();
+                const auto zoomed = axisLine().second;
+                CHECK(std::abs(zoomed.z - zoomed.x) > 10 * std::abs(line.z - line.x),
+                      "Curves RMB drag exceeds the previous 3D zoom ceiling");
+                idle.keyPressed = VK_ESCAPE;
+                tickCurves();
+                CHECK(axisLine().second.x == line.x, "Escape rolls back the active Curves zoom");
+                idle = {};
+                editorUi.setCurvesViewFromApi(scUi, true, "time", {}, true);
+                tickCurves();
+                const auto& timeline = scUi.animation().timeline();
+                const auto xRange = editor::anim_edit::fitCurveRange(
+                    {timeline.startFrame, std::max(60., timeline.endFrame)}, editor::anim_edit::CurveAxis::Frame);
+                f64 low = std::numeric_limits<f64>::infinity(), high = -low;
+                for (const auto& tr : scUi.animation().tracks()) tr.extendValueBounds(low, high);
+                const auto yRange = editor::anim_edit::fitCurveRange(
+                    {low * .001, high * .001}, editor::anim_edit::CurveAxis::Value);
+                const f32 px = box.x + static_cast<f32>(xRange.unit(10.) * (box.z - box.x));
+                const f32 py = box.w - 4.f - static_cast<f32>(yRange.unit(
+                    scUi.animation().tracks().front().evaluate(10.) * .001) * (box.w - box.y - 8.f));
+                const auto inserted = [&] {
+                    for (const auto& tr : scUi.animation().tracks()) if (tr.hasKeyNear(10.)) return true;
+                    return false;
+                };
+                const auto before = scUi.undoDepth();
+                idle.ctrlDown = true;
+                idle.pressLeft(px, py);
+                tickCurves();
+                CHECK(!inserted() && scUi.undoDepth() == before, "Curves Ctrl press only arms a key insertion");
+                idle.releaseLeft(px + 30.f, py, true, false);
+                tickCurves();
+                CHECK(!inserted() && scUi.undoDepth() == before, "Ctrl drag away cancels key insertion");
+                idle.pressLeft(px, py);
+                tickCurves();
+                idle.ctrlDown = false;
+                idle.releaseLeft(px, py, true, false);
+                tickCurves();
+                CHECK(inserted() && scUi.undoDepth() == before + 1 && scUi.undo() && !inserted() &&
+                      scUi.redo() && inserted() && scUi.undo(), "Matched release adds one reversible key");
+                idle = {};
+            }
 
             // Preferred curves height persistence setter/getter
             editorUi.setPreferredCurvesHeightDip(260.0f);
@@ -23985,6 +24105,33 @@ static void testU6aAnimationMorphPhysics(JobSystem& jobs) {
         CHECK(anim_edit::planCurvesView(cv, 3u, cvOk, &err) == anim_edit::Status::Ok &&
               cv.open && cv.mode == 1u && cv.depAxisCount == 2u && cv.axes[0] == 0u && cv.axes[1] == 2u && cv.fit,
               "U6a planCurvesView accepts distinct 2D axes");
+        anim_edit::CurvesViewRequest rotateAxis{};
+        rotateAxis.cycleAxis = 1;
+        CHECK(anim_edit::planCurvesView(cv, 3u, rotateAxis) == anim_edit::Status::Ok &&
+              cv.axes[0] == 2 && cv.axes[1] == 0, "Curves cycling exchanges occupied axes");
+        {
+            namespace ae = frame::editor::anim_edit;
+            const auto tinyWindow = ae::fitCurveRange({2e-30, 3e-30}, ae::CurveAxis::Value);
+            CHECK(tinyWindow.valid() && tinyWindow.lo > 0 && tinyWindow.hi < 4e-30, "Curves fit preserves tiny extents");
+            auto chart = ae::curveGrid({0, 100}, ae::CurveAxis::DepX, 50000);
+            u32 count = 0, labels = 0;
+            for (ae::CurveTick tick{}; chart.next(tick); ) { ++count; labels += tick.label; }
+            CHECK(count > 900 && labels > 400, "Grid divisions and labels follow available pixels");
+            std::array<ae::CurveRange, 3> rows{{{0,100},{-2,6},{10,30}}};
+            ae::CurveMotion gesture{0,ae::CurveGesture::Pan,false,false,false,1000,120,250,30,100,30};
+            CHECK(ae::moveCurves(gesture, rows, nullptr) && rows[0].lo == -10 && rows[0].hi == 90 &&
+                  rows[1].lo == 0 && rows[2].hi == 35, "Curves pan respects independent channel ranges");
+            gesture.gesture = ae::CurveGesture::Zoom;
+            gesture.dx = 5600; gesture.dy = -6400;
+            CHECK(ae::moveCurves(gesture, rows, nullptr) && rows[0].valid() && rows[2].valid() &&
+                  rows[0].hi - rows[0].lo < 1e-8 && rows[2].hi - rows[2].lo < 1e-11,
+                  "Time zoom can reach sub-frame and sub-nanometre precision");
+            const auto frozen = rows;
+            gesture.dx = gesture.dy = 1e300;
+            CHECK(ae::moveCurves(gesture, rows, nullptr) && rows[0].lo == frozen[0].lo &&
+                  rows[2].hi == frozen[2].hi, "Unrepresentable zoom preserves last valid view");
+        }
+
 
         // TimedGraph: Camera (0) constrained by Target (1, parented to animated Aim (2))
         anim_edit::TimedGraphNode gNodes[3]{};
@@ -26430,8 +26577,9 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   standaloneHard == cold.patchHardEdges,
                   "FastPatch standalone computeFastPatchHardEdges matches compiled result");
             FastPatchReuseInput reuseIn;
-            reuseIn.dirtyEdges = {0u, 2u};
-            reuseIn.dirtyCells = {0u};
+            constexpr u32 dirtyEdges[] = {0u, 2u}, dirtyCells[] = {0u};
+            reuseIn.dirtyEdges = dirtyEdges;
+            reuseIn.dirtyCells = dirtyCells;
             reuseIn.oldEdgeSubdivs = cold.edgeSubdivs;
             reuseIn.oldEdgeVertOffset = cold.edgeVertOffset;
             reuseIn.oldKnotCount = cold.knotCount;
@@ -26450,7 +26598,9 @@ static void testSharedPwaCore(JobSystem& jobs) {
             auto globalEnds = cold.edgeEndpoints, globalHard = cold.patchHardEdges;
             for (auto& v : globalEnds) v += 0xff700000u;
             for (auto& v : globalHard) v += 0xff700000u;
-            for (auto& v : reuseIn.oldEdgeVertOffset) v += 0xff700000u;
+            auto globalOffsets = cold.edgeVertOffset;
+            for (auto& v : globalOffsets) v += 0xff700000u;
+            reuseIn.oldEdgeVertOffset = globalOffsets;
             reuseIn.oldHardEdges = globalHard;
             bool unchanged = false;
             CHECK(computeFastPatchHardEdges(q2, cold.edgeSubdivs.data(), cold.baseEdgeCount, globalEnds.data(),
@@ -35690,8 +35840,9 @@ static void testViewAndAnimationInputs() {
         c3e.loops.push_back({{0, false},{1, false},{2, false},{3, false}});
         fp3e.fills.push_back(std::move(c3e));
         fast_patch::FastPatchReuseInput ru3e{};
-        ru3e.oldEdgeSubdivs = {4u, 4u, 4u, 4u};
-        ru3e.oldEdgeVertOffset = {500000000u, 7u, 10u, 13u};
+        constexpr u32 subdiv3e[] = {4u, 4u, 4u, 4u}, offset3e[] = {500000000u, 7u, 10u, 13u};
+        ru3e.oldEdgeSubdivs = subdiv3e;
+        ru3e.oldEdgeVertOffset = offset3e;
         ru3e.oldParameters = {0.25, 0.5, 0.75};
         fast_patch::FastPatchCompileOptions fo3e{}; fo3e.mode = fast_patch::FastPatchMode::Cad; fo3e.reuse = &ru3e;
         fast_patch::FastPatchTopologyResult fr3e{};
@@ -36344,6 +36495,7 @@ static void testUniteAndDistantGeometry(JobSystem& jobs) {
         }
         CHECK(normalsOk, "C-260 finite unit normals");
     };
+    size_t origin04Indices = 0;
     for (f32 side : {0.0004f, 0.002f}) {
         const f64 sideMm = static_cast<f64>(side) * 1000.0;
         CanonicalMesh cubeS = primitives::makeCube(side, side, side);
@@ -36353,6 +36505,7 @@ static void testUniteAndDistantGeometry(JobSystem& jobs) {
         f64 oSx = 0, oSy = 0, oSz = 0, oVol = 0; Vec3d oCtr{}; u32 oDeg = 0;
         checkMeshQualityMm(origM, {0, 0, 0}, oSx, oSy, oSz, oCtr, oVol, oDeg);
         CHECK(!origM.hasLocalOrigin() && oDeg == 0u, "C-260 origin control stays un-rebased and clean");
+        if (side == 0.0004f) origin04Indices = origM.indices.size();
         for (Vec3d off : {Vec3d{1000.0, 0.0, 0.0}, Vec3d{10000.0, 0.0, 0.0},
                           Vec3d{-10000.0, 0.0, 0.0}, Vec3d{0.0, 10000.0, 0.0}}) {
             CanonicalMesh outD{};
@@ -36390,7 +36543,8 @@ static void testUniteAndDistantGeometry(JobSystem& jobs) {
               uSc.worldTransforms()[uSc.toDense(dId)].translationVec().x == 10000.0,
               "C-260 authored Unite owner and operand frames remain stable");
         const u32 uMi = uSc.meshIndices()[uSc.toDense(uId)];
-        CHECK(uMi < uMs.size() && uMs[uMi].indices.size() == 1056u * 3u, "C-260 SceneStore Unite built 1056 tris");
+        CHECK(origin04Indices > 0 && uMi < uMs.size() && uMs[uMi].indices.size() == origin04Indices,
+              "C-260 SceneStore distant Unite matches the same adaptive mesh at the origin");
         std::vector<frame::EvaluatedOccurrence> occs;
         CHECK(uSc.collectEvaluatedOccurrences(occs, false), "C-260 collectEvaluatedOccurrences ok");
         auto checkOccBoundsMm = [&](const EvaluatedOccurrence& occ, Vec3d wantCenterM) -> bool {
@@ -36559,7 +36713,7 @@ static void testUniteAndDistantGeometry(JobSystem& jobs) {
                 const f64 x = o.world.transformPoint({p.x, p.y, p.z}).x * 1000.0;
                 loX = std::min(loX, x); hiX = std::max(hiX, x);
             }
-            hashOk |= (m.indices.size() == 1056u * 3u && std::abs((hiX - loX) - 0.4) < 0.05 &&
+            hashOk |= (m.indices.size() == origin04Indices && std::abs((hiX - loX) - 0.4) < 0.05 &&
                        std::abs((loX + hiX) * 0.5 - 10000000.0) < 1e-2);
         }
         CHECK(hashOk, "C-260 HASH reopen preserves distant Unite");

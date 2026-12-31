@@ -156,6 +156,69 @@ export async function wasmContractMatrix() {
     }
   });
 
+  await check('GLB shared writer streams packed normals, per-corner UV, repeated nodes, masks and image bytes', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    const matrix = x => Float64Array.of(1,0,0,0,0,1,0,0,0,0,1,0,x,0,0,1);
+    const count = 16001, indices = Uint32Array.from({length:count*3}, (_,i) => i%3);
+    const geometry = {id:0,points:Float32Array.of(0,0,0, 3000,0,0, 0,4000,0),
+      packed:Uint32Array.of(0,0, 1,0x7fff, 2,0x7fff0000),indices};
+    const uv = Float32Array.from({length:count*6}, (_,i) => (i%6)/8);
+    const faces = Uint32Array.from({length:count}, (_,i) => +(i>0));
+    const first = {owner:0,geometry,uv,uvId:1,faces}, second = {...first,owner:1};
+    const projected = {owner:2,geometry,material:0,uvId:0,projection:matrix(0)};
+    const params = Float64Array.of(180,50,25,0,50,40,25,0,4,0,0,0,2,45,100,0,1,1.72,0,1);
+    const input = {
+      materials:[
+        {name:'Coat μ',params,textures:[0,-1,-1,-1,-1,-1,-1,-1],flags:4},
+        {name:'Second',textures:Array(8).fill(-1),flags:0},
+        {name:'Unused',textures:Array(8).fill(-1),flags:0}
+      ],
+      nodes:[{name:'Root "quoted"',parent:-1,local:matrix(1250)},
+        {name:'Child',parent:0,local:matrix(-250)},{name:'Projection',parent:-1,local:matrix(0)}],
+      meshes:[first,second,projected]
+    };
+    const picture = JSON.parse(await readFile(new URL('tests/scenes/material-selects.gltf',root),'utf8'));
+    const bytes = Buffer.from(picture.images[0].uri.split(',')[1],'base64');
+    const build = () => {
+      const writer=core.createGlbWriter(input);
+      try{
+        assert.deepEqual([...writer.recipes],[0,0,-1,-1]);
+        assert(writer.image(bytes));
+        return writer.finish();
+      }finally{writer.close();}
+    };
+    const glb=Buffer.from(await build().arrayBuffer()),length=glb.readUInt32LE(12),bin=28+length;
+    const doc=JSON.parse(glb.subarray(20,20+length));
+    const view=i=>{const v=doc.bufferViews[i];return glb.subarray(bin+v.byteOffset,bin+v.byteOffset+v.byteLength);};
+    const values=i=>view(doc.accessors[i].bufferView);
+    assert.equal(glb.readUInt32LE(8),glb.length);
+    assert.equal(bin+doc.buffers[0].byteLength,glb.length);
+    assert(doc.bufferViews.every(v=>!(v.byteOffset&3)));
+    assert.deepEqual(doc.scenes[0].nodes,[0,2]);assert.deepEqual(doc.nodes[0].children,[1]);
+    assert.equal(doc.nodes[0].name,'Root "quoted"');assert.equal(doc.nodes[0].matrix[12],1.25);
+    assert.equal(doc.nodes[1].matrix[12],-.25);assert.equal(doc.nodes[0].mesh,doc.nodes[1].mesh);
+    assert.equal(doc.meshes.length,2);
+    const [a,b]=doc.meshes[0].primitives;
+    assert.deepEqual([a.material,b.material],[0,1]);assert.equal(doc.accessors[b.indices].count,indices.length-3);
+    assert.equal(values(b.indices).readUInt32LE((indices.length-4)*4),indices.length-1);
+    const attrs=a.attributes;
+    assert.deepEqual(doc.accessors[attrs.POSITION].max,[3,4,0]);
+    equalBytes(values(attrs.NORMAL).subarray(0,36),bytesOf(Float32Array.of(0,0,1,1,0,0,0,1,0)),'octahedral normals');
+    equalBytes(values(attrs.TEXCOORD_0),bytesOf(uv),'corner UV stream');
+    assert.equal(doc.accessors[doc.meshes[1].primitives[0].attributes.TEXCOORD_0].count,3);
+    assert.deepEqual(doc.materials.map(m=>m.name),['Coat μ','Second']);
+    assert.equal(doc.materials[0].alphaMode,'MASK');assert.equal(doc.materials[0].alphaCutoff,.45);
+    assert.equal(doc.materials[0].extensions.KHR_materials_ior.ior,1.72);
+    equalBytes(view(doc.images[0].bufferView),bytes,'preserve original texture bytes');
+    const reopened=await decodeWorkerGltf(core,glb,null,{units:1000});
+    assert.ok(reopened.objects.some(o=>o.name==='Child'));
+    assert.ok(reopened.materials.some(m=>m.name==='Coat μ'));
+    indices[0]=3;
+    assert.throws(build,/Invalid GLB stream/);
+    indices[0]=0;
+    equalBytes(new Uint8Array(await build().arrayBuffer()),glb,'a failed stream leaves a fresh export unchanged');
+  });
+
   await check('glTF sparse zero runs, GLTE resources and GLB chunk bounds', async () => {
     const count = 100000002, uri = 'positions-\u03bb\ud83d\udd2c.bin';
     const png = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZlWQAAAAASUVORK5CYII=', 'base64'));
@@ -3412,6 +3475,9 @@ export async function wasmContractMatrix() {
       'frame_wasm_anim_timeline_v1',
       'frame_wasm_anim_apply_psr_v1',
       'frame_wasm_anim_timed_graph_v1',
+      'frame_wasm_curves_fit',
+      'frame_wasm_curves_grid',
+      'frame_wasm_curves_motion',
       'frame_wasm_curves_view_v1',
       'frame_wasm_physics_plan_v1',
       'frame_wasm_physics_topology_v1',
@@ -3595,6 +3661,11 @@ export async function wasmContractMatrix() {
     assert.equal(ex.frame_wasm_anim_apply_psr_v1(0, 7, 0, 0), 0);
     assert.equal(ex.frame_wasm_anim_timed_graph_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_curves_view_v1(0, 0, 0, 0, 0), 2);
+    assert.equal(ex.frame_wasm_curves_fit(0,0,1,0),0);
+    assert.equal(ex.frame_wasm_curves_motion(2,1,0,1,1,0,0,1,1,0,0),0);
+    assert.equal(ex.frame_wasm_curves_grid(1,0,1,1000,0,0,0),-1);
+    const {checkCurveViewport}=await import('./curves-dependency.mjs');
+    checkCurveViewport(core);
     assert.equal(ex.frame_wasm_physics_plan_v1(0, 0), 0);
     assert.equal(ex.frame_wasm_physics_topology_v1(0, 1, 0, 0), 0);
     assert.equal(ex.frame_wasm_physics_topology_v1(8, 0x20000000, 0, 0), 0, 'Float64 position layout overflows wasm32');

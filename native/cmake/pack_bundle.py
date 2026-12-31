@@ -161,7 +161,7 @@ def build_base_bundle(args: argparse.Namespace) -> None:
     rc_text = '1 ICON "frame.ico"\n101 RCDATA "frame_bundle.bin"\n'
     # Raw pages in a separate, demand-paged PE resource. Opening the editor
     # never inflates or copies the CJK pack as part of the base bundle.
-    cjk = os.path.abspath(os.path.join(args.repo_root, "fonts", "cjk.fgp")).replace("\\", "/")
+    cjk = os.path.abspath(os.path.join(args.repo_root, "font")).replace("\\", "/")
     rc_text += f'102 RCDATA "{cjk}"\n'
     if bundle_changed or ico_changed or not os.path.exists(rc_path) or open(rc_path, "r", encoding="utf-8").read() != rc_text:
         with open(rc_path, "w", encoding="utf-8") as f:

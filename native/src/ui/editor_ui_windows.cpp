@@ -232,6 +232,10 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
     clearTreePaint();
     // P1-11: Focus-loss shares exact Escape rollback for Curves drag and UV drag!
     if (curvesDragKind_ != 0u) {
+        if (curvesDragKind_ >= 5u && curvesDragKind_ <= 7u) {
+            curvesDisplay_ = curvesGestureStart_;
+            curvesSuppressContext_ = true;
+        }
         if (!curvesBeforeTracks_.empty()) {
             scene.animation().tracksMut() = curvesBeforeTracks_;
             scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);

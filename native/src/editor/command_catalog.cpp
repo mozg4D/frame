@@ -1107,7 +1107,7 @@ constexpr CommandSpec definitions[] = {
     {Operation::PhysicsSetMasses, "physics.setMasses", PublishesScene, ResultType::Handler,
      R"help(Assign per-vertex masses on a spline cage (0 = pinned/kinematic, > 0 = dynamic mass) in one Undo.)help", &physicsSetMassesInput},
     {Operation::PhysicsStep, "physics.step", PublishesScene, ResultType::Handler,
-     R"help(Advance spline cage vertex-mass physics by 1..600 steps (default 1 step at dt=1/60 s) and push updated cage & handles directly to GPU.)help", &physicsStepInput},
+     R"help(Advance spline cage vertex-mass physics by a positive integer number of steps (default 1 step at dt=1/60 s) and push updated cage & handles directly to GPU.)help", &physicsStepInput},
     {Operation::PhysicsReset, "physics.reset", PublishesScene, ResultType::Handler,
      R"help(Reset spline cage vertex-mass physics back to its rest pose and zero velocities.)help", &physicsResetInput},
     {Operation::AnimationKey, "animation.key", Atomic | PublishesScene, ResultType::Handler,

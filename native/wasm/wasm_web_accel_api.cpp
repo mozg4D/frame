@@ -30,7 +30,7 @@
 #include "geometry/surface_recognition.hpp"
 #include "geometry/uv_tools.hpp"
 #include "io/mesh_io.hpp"
-#include "io/gltf_channels.hpp"
+#include "io/gltf_io.hpp"
 #include "io/radiance.hpp"
 #include "scene/morph_physics.hpp"
 #include "scene/cloner.hpp"
@@ -2288,11 +2288,9 @@ FRAME_WASM_EXPORT void frame_wasm_fast_patch_plan_free(uint32_t handle) {
     gFastPatchPlans.erase(handle);
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_hard_edges(
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_hard_edges_v2(
     const uint8_t* inputPtr, uint32_t inputLen,
-    const uint32_t* edgeSubdivsPtr, uint32_t edgeCount,
-    const uint32_t* edgeEndpointsPtr,
-    const uint32_t* edgeVertOffsetPtr) {
+    const uint32_t* edgeEndpointsPtr) {
     setLastError("");
     frame::fast_patch::FastPatchCageInput cage;
     frame::fast_patch::FastPatchCompileOptions opts;
@@ -2302,18 +2300,63 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_hard_edges(
         setLastError(err);
         return 0u;
     }
-    if (edgeCount > 0u &&
-        (!readableRange(edgeSubdivsPtr, edgeCount, sizeof(uint32_t), alignof(uint32_t)) ||
-         !readableStrideRange(edgeEndpointsPtr, static_cast<uint64_t>(edgeCount), 2u, sizeof(uint32_t), alignof(uint32_t)) ||
-         !readableRange(edgeVertOffsetPtr, edgeCount, sizeof(uint32_t), alignof(uint32_t)))) {
+    // FPP1 owns each input row through the synchronous computation. WASM
+    // memory growth may replace JS views, but the linear addresses stay valid.
+    const size_t count = cage.edges.size();
+    if (reuse.oldEdgeSubdivs.size() != count || reuse.oldEdgeVertOffset.size() != count ||
+        (count && !readableStrideRange(edgeEndpointsPtr, count, 2u, sizeof(uint32_t), alignof(uint32_t)))) {
         setLastError("Invalid FastPatch hard-edge buffers");
         return 0u;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t n = reuse.oldEdgeSubdivs[i];
+        const uint64_t knots = uint64_t{n} + 1;
+        if (!n || n - 1 > UINT32_MAX - reuse.oldEdgeVertOffset[i] ||
+            (reuse.oldParameters.empty() && n > 1 &&
+             (knots > reuse.oldParameters.max_size() || knots * sizeof(double) > opts.available.host))) {
+            setLastError("Invalid FastPatch subdivision row");
+            return 0u;
+        }
+    }
+    // Keep vertex IDs in the settled mesh's address space. The local
+    // parameter rows are packed in this call's (possibly sparse) edge order.
+    std::vector<uint32_t> starts;
+    if (!reuse.oldParameters.empty()) {
+        if (count > opts.available.host / sizeof(uint32_t) || count > starts.max_size()) {
+            setLastError("FastPatch parameter offsets exceed available memory");
+            return 0u;
+        }
+        starts.resize(count);
+        size_t pos = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t n = reuse.oldEdgeSubdivs[i];
+            if (n - 1 > reuse.oldParameters.size() - pos) {
+                setLastError("Truncated FastPatch parameter row");
+                return 0u;
+            }
+            starts[i] = static_cast<uint32_t>(pos);
+            double prev = 0.;
+            for (uint32_t k = 1; k < n; ++k) {
+                const double t = reuse.oldParameters[pos++];
+                if (!(t >= prev && t <= 1.)) {
+                    setLastError("Invalid FastPatch parameter");
+                    return 0u;
+                }
+                prev = t;
+            }
+        }
+        if (pos != reuse.oldParameters.size()) {
+            setLastError("Trailing FastPatch parameters");
+            return 0u;
+        }
     }
     std::vector<uint32_t> pairs;
     bool unchanged = false;
     if (!frame::fast_patch::computeFastPatchHardEdges(
-            cage, edgeSubdivsPtr, edgeCount, edgeEndpointsPtr, edgeVertOffsetPtr,
-            opts.reuse, pairs, &err, {}, &unchanged)) {
+            cage, reuse.oldEdgeSubdivs.data(), static_cast<uint32_t>(count),
+            edgeEndpointsPtr, reuse.oldEdgeVertOffset.data(),
+            reuse.dirtyCells.empty() ? nullptr : &reuse, pairs, &err,
+            reuse.oldParameters, &unchanged, starts)) {
         setLastError(err.empty() ? "FastPatch hard-edge computation failed" : err);
         return 0u;
     }
@@ -2510,49 +2553,6 @@ FRAME_WASM_EXPORT int32_t frame_wasm_material_profiles(uint8_t* data, uint32_t c
         std::memcpy(data + i * stride, out, stride);
     }
     return combined;
-}
-
-static frame::MaterialRecord readMaterialMaps(const uint32_t* row) {
-    frame::MaterialRecord m;
-    std::copy_n(row, m.mapAssets.size(), m.mapAssets.begin());
-    m.opacityChannel = row[8]; m.roughChannel = row[9]; m.metalChannel = row[10];
-    m.aoChannel = row[11]; m.alphaMode = row[12];
-    return m;
-}
-
-// Local projection + two borrowed Float32 xyz spans. The UV output is
-// narrower than the positions, so it can replace them from the front.
-FRAME_WASM_EXPORT int32_t frame_wasm_glb_project(uint8_t* data, uint32_t count) {
-    using namespace frame;
-    if (!readableRange(data, sizeof(Mat4d) + uint64_t(count) * 2 * sizeof(Vec3f), 1, alignof(Mat4d))) return -1;
-    gltf_channels::Projection projection;
-    static_assert(sizeof(Mat4d) == 128 && sizeof(Vec3f) == 12 && sizeof(Vec2f) == 8);
-    Mat4d matrix;
-    std::memcpy(&matrix, data, sizeof(matrix));
-    if (!projection.set(matrix)) return -1;
-    data += sizeof(Mat4d);
-    const auto* points = reinterpret_cast<const Vec3f*>(data);
-    for (uint32_t i = 0; i < count; ++i) {
-        Vec2f uv;
-        if (!projection.uv(points[i], points[count + i], uv)) return -1;
-        std::memcpy(data + i * sizeof(Vec2f), &uv, sizeof(uv));
-    }
-    return 0;
-}
-
-FRAME_WASM_EXPORT int32_t frame_wasm_glb_plans(uint32_t* data, uint32_t count) {
-    using namespace frame::gltf_channels;
-    static_assert(sizeof(Plan) == 17 * sizeof(uint32_t));
-    if (!readableRange(data, count, sizeof(Plan), alignof(uint32_t))) return -1;
-    for (uint32_t i = 0; i < count; ++i) {
-        auto* row = data + 17 * i;
-        auto m = readMaterialMaps(row);
-        m.normalY = (row[13] & 1) ? -1 : 1;
-        m.opac = row[14];
-        const auto maps = plan(m, row[13] & 2, row[13] & 4);
-        std::memcpy(row, &maps, sizeof(maps));
-    }
-    return 0;
 }
 
 FRAME_WASM_EXPORT int32_t frame_wasm_glb_pixels(uint8_t* data, uint32_t pixels, uint32_t op, uint32_t lanes) {
@@ -2845,6 +2845,203 @@ struct WireBufReader {
         return true;
     }
 };
+
+} // namespace
+
+// WebGPU readback resources have identity only in the browser. The plan
+// uses stable host IDs to share byte layouts across occurrences, even when
+// their material bindings differ. Emitted vertices are streamed by range.
+namespace {
+struct GlbSession {
+    using Writer = frame::io::GlbWriter;
+    struct Batch {
+        uint32_t mesh, aliases, corners, mode;
+        Writer::Streams attributes{};
+        std::vector<uint32_t> indexViews;
+        frame::gltf_channels::Projection projection;
+    };
+    Writer writer;
+    std::vector<Batch> batches;
+    uint32_t image = 0;
+
+    bool read(WireBufReader& r, WireBufWriter& out) {
+        using namespace frame;
+        struct Source {
+            MaterialRecord material;
+            u32 direct = kInvalidU32, cubic = kInvalidU32;
+            u8 flags = 0;
+        };
+        u32 count;
+        if (!r.tag("GLB1") || !r.u32v(count) || !r.canReadCount(count, 41)) return false;
+        std::vector<Source> sources;
+        std::vector<f64> params;
+        for (u32 i = 0; i < count; ++i) {
+            auto& source = sources.emplace_back();
+            auto& m = source.material;
+            u32 n;
+            if (!r.str(m.name) || !r.u32v(n) || !r.canReadCount(n, 8)) return false;
+            if (n) {
+                params.resize(n);
+                std::memcpy(params.data(), r.ptr + r.pos, n * sizeof(f64));
+                r.pos += n * sizeof(f64);
+                if (!m.applyParamsArray(params)) return false;
+            }
+            for (auto& id : m.mapAssets) if (!r.u32v(id)) return false;
+            if (!r.u8v(source.flags)) return false;
+            if (source.flags & 2) m.normalY = 1;
+        }
+        auto matrix = [&](Mat4d& mat) {
+            if (!r.need(sizeof(mat.m))) return false;
+            std::memcpy(mat.m, r.ptr + r.pos, sizeof(mat.m)); r.pos += sizeof(mat.m);
+            return std::ranges::all_of(mat.m, [](double x) { return std::isfinite(x); });
+        };
+        u32 nodes;
+        if (!r.u32v(nodes) || !r.canReadCount(nodes, 136)) return false;
+        for (u32 i = 0; i < nodes; ++i) {
+            u32 parent;
+            std::string name;
+            Mat4d local;
+            if (!r.u32v(parent) || !r.str(name) || !matrix(local) ||
+                !writer.node(std::move(name), local, parent, true)) return false;
+        }
+        using Layout = std::tuple<u32, u32, u32, std::array<f64, 16>, std::vector<u32>>;
+        std::map<Layout, u32> layouts;
+        std::unordered_map<u32, std::vector<Writer::Primitive>> bindings;
+        std::vector<u32> owners;
+        if (!r.u32v(count) || !r.canReadCount(count, 29)) return false;
+        std::vector<u32> materials;
+        for (u32 i = 0; i < count; ++i) {
+            u32 node, geometry, aliases, corners, uv, offset, faces;
+            u8 flags;
+            if (!r.u32v(node) || node >= nodes || !r.u32v(geometry) || !r.u32v(aliases) || !aliases ||
+                !r.u32v(corners) || !corners || corners % 3 || !r.u32v(uv) || !r.u32v(offset) || !r.u8v(flags)) return false;
+            Mat4d projection{};
+            if ((flags & 1) && !matrix(projection)) return false;
+            if (!r.u32v(faces) || (faces && faces != corners / 3) || !r.canReadCount(faces, 4)) return false;
+            std::vector<u32> lengths;
+            materials.clear();
+            bool textured = false;
+            for (u32 f = 0; f < std::max(1u, faces); ++f) {
+                u32 id;
+                if (!r.u32v(id) || id >= sources.size()) return false;
+                if (!materials.empty() && materials.back() == id) { lengths.back() += 3; continue; }
+                materials.push_back(id);
+                lengths.push_back(faces ? 3 : corners);
+                textured |= (sources[id].flags & 4) != 0;
+            }
+            const bool cubic = !uv && textured;
+            if (cubic && !(flags & 1)) return false;
+            auto [it, first] = layouts.try_emplace(
+                Layout{geometry, uv, offset, cubic ? std::to_array(projection.m) : std::array<f64, 16>{}, std::move(lengths)},
+                static_cast<u32>(batches.size()));
+            if (first) {
+                auto& batch = batches.emplace_back();
+                batch.mesh = i; batch.aliases = aliases; batch.corners = corners;
+                batch.mode = uv ? 1u : cubic ? 2u : 0u;
+                if (cubic && !batch.projection.set(projection)) return false;
+                if (!writer.attributes(batch.attributes, uv ? corners : aliases, uv || cubic)) return false;
+                for (const auto length : std::get<4>(it->first)) {
+                    const auto index = writer.indices(length);
+                    if (index == kInvalidU32) return false;
+                    batch.indexViews.push_back(index);
+                }
+            }
+            const auto& batch = batches[it->second];
+            if (batch.aliases != aliases || batch.corners != corners) return false;
+            auto& primitives = bindings[node];
+            if (primitives.empty()) owners.push_back(node);
+            for (size_t g = 0; g < materials.size(); ++g) {
+                auto& source = sources[materials[g]];
+                const auto& m = source.material;
+                const bool flipped = cubic && m.mapAssets[kMapNormal] != kInvalidU32;
+                auto& id = flipped ? source.cubic : source.direct;
+                if (id == kInvalidU32) {
+                    auto plan = gltf_channels::plan(m, flipped, source.flags & 1);
+                    // Generated browser normal maps were already acquired with
+                    // the settled material readback. A missing source stays absent.
+                    if (plan.normal.kind() >= gltf_channels::Derive) plan.normal = {};
+                    id = writer.material(m, plan, m.mapAssets[kMapEmission]);
+                }
+                primitives.push_back({batch.attributes, batch.indexViews[g], id});
+            }
+        }
+        if (r.pos != r.len || batches.empty()) return false;
+        std::map<std::vector<Writer::Primitive>, u32> shared;
+        for (const auto owner : owners) {
+            auto& primitives = bindings[owner];
+            const auto [it, added] = shared.try_emplace(primitives, static_cast<u32>(writer.meshes.size()));
+            if (added) writer.meshes.push_back(std::move(primitives));
+            writer.nodes[owner].mesh = it->second;
+        }
+        out.u32v(static_cast<u32>(batches.size()));
+        out.u32v(static_cast<u32>(writer.textures.size()));
+        for (const auto& batch : batches) { out.u32v(batch.mesh); out.u32v(batch.mode); }
+        for (const auto& texture : writer.textures) {
+            out.u32v(texture.recipe.op);
+            for (const auto src : texture.recipe.src) out.u32v(src);
+        }
+        return true;
+    }
+};
+
+std::unordered_map<uint32_t, std::unique_ptr<GlbSession>> glbSessions;
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_glb_writer(uint32_t op, uint32_t handle, const uint8_t* data, uint32_t len, uint32_t size) {
+    if (!readableRange(data, len)) return 0;
+    if (!op) {
+        auto session = std::make_unique<GlbSession>();
+        WireBufReader r{data, len};
+        WireBufWriter plan;
+        if (!session->read(r, plan)) { setLastError("Invalid or oversized GLB scene"); return 0; }
+        const auto id = storeBytesResult(std::move(plan.data));
+        glbSessions.emplace(id, std::move(session));
+        return id;
+    }
+    auto it = glbSessions.find(handle);
+    if (it == glbSessions.end()) return 0;
+    auto& s = *it->second;
+    if (op == 1) {
+        std::string uri;
+        if (!size && len) uri.assign(reinterpret_cast<const char*>(data), len);
+        if (!s.writer.image(s.image, {data, len}, size, std::move(uri))) return 0;
+        ++s.image;
+        return 1u + ((0u - size) & 3u);
+    }
+    if (op == 2) {
+        std::vector<uint8_t> header;
+        if (s.image != s.writer.textures.size() ||
+            std::ranges::any_of(s.batches, [&](const auto& b) {
+                const auto& a = s.writer.accessors[b.attributes.position];
+                return a.filled != a.count;
+            }) || !s.writer.finish(header)) { setLastError("Incomplete or oversized GLB document"); return 0; }
+        return storeBytesResult(std::move(header));
+    }
+    if (op != 3) return 0;
+    glbSessions.erase(it);
+    return 1;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_glb_stream(uint32_t handle, uint32_t batch, uint8_t* data, uint32_t points, uint32_t count) {
+    using namespace frame;
+    const auto it = glbSessions.find(handle);
+    if (it == glbSessions.end() || batch >= it->second->batches.size() || !points || !count) return -1;
+    auto& s = *it->second;
+    auto& b = s.batches[batch];
+    const auto prefix = u64(points) * 12 + u64(b.aliases) * 8;
+    const auto bytes = prefix + u64(count) * (b.mode == 1 ? 28 : b.mode == 2 ? 32 : 24);
+    if (!readableRange(data, bytes, 1, 4)) return -1;
+    auto* packed = reinterpret_cast<u32*>(data + points * 12);
+    auto* index = reinterpret_cast<u32*>(data + prefix);
+    const auto n = b.mode == 1 ? count : 0u;
+    auto* p = reinterpret_cast<Vec3f*>(index + n);
+    return s.writer.vertices(b.attributes, {reinterpret_cast<const Vec3f*>(data), points}, {},
+                             {packed, size_t(b.aliases) * 2}, {index, n}, p, p + count,
+                             reinterpret_cast<Vec2f*>(p + count * 2), n ? index : nullptr,
+                             b.mode == 2 ? &b.projection : nullptr, count) ? 0 : -1;
+}
+
+namespace {
 
 bool parseCgr1(const uint8_t* ptr, uint32_t len, frame::SplineCageData& cage, frame::cage_resolver::ResolveOptions& opts, std::string& prevKeyStorage) {
     WireBufReader r{ptr, len, 0};
@@ -3631,6 +3828,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_cage(uint32_t shapeKind,
     return storeBytesResult(std::move(w.data));
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_font_needed(const char* text, uint32_t size) {
+    return text && size && frame::spline_font::usesSupplement({text, size});
+}
+
 // A successful install pins this one allocation for the WASM instance.
 // Failure (including a duplicate install) leaves ownership with the caller.
 FRAME_WASM_EXPORT uint32_t frame_wasm_spline_font_install(const uint8_t* p, uint32_t size) {
@@ -3660,7 +3861,7 @@ FRAME_WASM_EXPORT const float* frame_wasm_ui_name_tip(const char* bytes,uint32_t
 }
 
 // A paint submission borrows typed input and returns (quads,count,pages,
-// pageCount). The browser copies these views directly to the existing device
+// pageCount,needsFont). The browser copies these views directly to the existing device
 // before the next call into the module. No live DOM or serialized paint list.
 FRAME_WASM_EXPORT const uint32_t* frame_wasm_ui_paint(frame::ui::Widget* input,uint32_t n,
         const char* bytes,uint32_t size,float width,float height,float scale) {
@@ -3668,7 +3869,7 @@ FRAME_WASM_EXPORT const uint32_t* frame_wasm_ui_paint(frame::ui::Widget* input,u
     static Surface surface;
     static bool installed=false;
     static std::vector<uint32_t> pages;
-    static uint32_t out[4];
+    static uint32_t out[5];
     if ((n && !input) || (!bytes && size) || !(width>0 && height>0 && scale>0)) return nullptr;
     if (installed!=frame::spline_font::hasSupplement()) {
         surface.atlas.clear();
@@ -3682,6 +3883,7 @@ FRAME_WASM_EXPORT const uint32_t* frame_wasm_ui_paint(frame::ui::Widget* input,u
     }
     out[0]=uint32_t(uintptr_t(surface.quads.data()));out[1]=uint32_t(surface.quads.size());
     out[2]=uint32_t(uintptr_t(pages.data()));out[3]=uint32_t(pages.size()/5);
+    out[4]=!installed && surface.atlas.needsSupplement();
     return out;
 }
 

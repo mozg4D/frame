@@ -1,5 +1,5 @@
 // Run with node tests/ui-browser.mjs [--standalone] [--single-source]. The standalone editor
-// fetches the published pack. The exported Player must reopen entirely offline.
+// decodes its own pack on demand. The exported Player must reopen entirely offline.
 import assert from 'node:assert/strict';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -15,7 +15,7 @@ const {page, context} = h;
 const errors = [], requests = [];
 context.on('page', p => p.on('pageerror', e => errors.push(e.message)));
 page.on('pageerror', e => errors.push(e.message));
-context.on('request', r => { if (r.url().endsWith('/fonts/cjk.fgp')) requests.push(r.url()); });
+context.on('request', r => { if (r.url().endsWith('/font')) requests.push(r.url()); });
 let dir;
 try {
   if (singleSource) {
@@ -34,7 +34,7 @@ try {
   const device = await page.evaluate(async () => {
     const adapter = await navigator.gpu.requestAdapter();
     return [devicePixelRatio, adapter.info.vendor, adapter.info.isFallbackAdapter,
-      performance.getEntriesByType('resource').filter(r => r.name.includes('cjk.fgp')).length,
+      performance.getEntriesByType('resource').filter(r => new URL(r.name).pathname.endsWith('/font')).length,
       adapter.features.has('dual-source-blending')];
   });
   console.log(standalone ? 'Standalone' : 'Web', device);
@@ -131,12 +131,19 @@ try {
     console.log('PASS single-source grayscale text, icon, rounded control and aligned stroke');
   }
 
+  const coverage = await page.evaluate(() => [
+    frameWasm.splineFontNeeded(['Frame', 'Грань', 'Ω', 'Ö', '\u{323af}']),
+    frameWasm.splineFontNeeded(['A'.repeat(16383), '\u{2000b}']),
+    frameWasm.splineFontNeeded('A'.repeat(16383)+'文'),
+    frameWasm.splineFontNeeded('한')
+  ]);
+  assert.deepEqual(coverage,[false,true,true,true]);
   const ascii = await page.evaluate(async () => {
     await frameAI.call('scene.new');
     const t = await frameAI.call('scene.create',{type:'text',params:{text:'Frame'}});
     activateTab('tabAttributes');
     const html = await frameSaveHTML('Latin');
-    return [t.spline.segments,(await html.slice(0,1024*1024).text()).includes('"path":"fonts/cjk.fgp"')];
+    return [t.spline.segments,(await html.slice(0,1024*1024).text()).includes('"path":"font"')];
   });
   assert.deepEqual(ascii, [61,false]);
   assert.equal(requests.length, 0);
@@ -302,7 +309,7 @@ try {
   },[id,mixed]);
   assert.deepEqual(generated.counts,[24,60,222,30,24,94,94]);
   assert.ok(generated.valid && generated.triangles);
-  assert.equal(requests.length,1);
+  assert.equal(requests.length,standalone ? 0 : 1);
   const exported = await page.evaluate(async () => {
     const blob = await frameSaveHTML('Mixed');
     const reader = new FileReader();
@@ -313,7 +320,7 @@ try {
     });
   });
   const bytes = Buffer.from(exported,'base64');
-  assert.ok(bytes.includes('"path":"fonts/cjk.fgp"'));
+  assert.ok(bytes.includes('"path":"font"'));
   dir = await mkdtemp(join(tmpdir(),'frame-ui-'));
   const path = join(dir,'Mixed.html');
   await writeFile(path,bytes);

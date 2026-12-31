@@ -1019,15 +1019,20 @@ def public_rows(scan, sources, registry):
         'U6', 'shared')
     for op in ('curves.inspect', 'curves.view'):
         add(op, 'portable Curves axis normalization and view planning',
-            locate(sources, 'editor/animation_edit.cpp', 'Status planCurvesView(') +
+            locate(sources, 'editor/animation_edit.cpp', 'Status planCurvesView(', 'bool moveCurves(',
+                   'CurveRange fitCurveRange(', 'CurveGrid curveGrid(', 'CurveSurface CurveProjector::surface(') +
+            locate(sources, 'ui/editor_ui_frame.cpp', 'ae::moveCurves(', 'ae::fitCurveRange(', 'ae::curveGrid(', 'projection.surface(plot)') +
             locate(sources, 'editor/frame_ai_animation.cpp', 'anim_edit::planCurvesView(') +
             locate(sources, 'ui/editor_ui_fields.cpp', 'editor::anim_edit::normalizeDepAxes(') +
-            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_curves_view_v1(') +
+            locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_curves_view_v1(',
+                   'frame_wasm_curves_fit(', 'frame_wasm_curves_grid(', 'frame_wasm_curves_motion(') +
+            locate(sources, WEB, 'ex.frame_wasm_curves_fit(', 'ex.frame_wasm_curves_grid(',
+                   'ex.frame_wasm_curves_motion(', 'globalThis.frameWasm.curvesMotion(') +
             locate(sources, WEB, 'FrameWasmCore.curvesView(', 'globalThis.frameWasm.curvesView(', 'ex.frame_wasm_curves_view_v1('),
-            'Validate distinct 2D/3D Curves axes, mode switches and deterministic axis normalization.', 'U6', 'shared')
+            'Validate Curves axes, time and dependency gestures, view fitting, visible grid divisions and projected surfaces.', 'U6', 'shared')
     add('curves.inspect', 'host axis choices, Time mode and rendering',
         locate(sources, WEB, 'function frameCurvesDependencyData(', 'frameCurvesNormalizeDepAxes(channels,mode)') +
-        locate(sources, 'ui/editor_ui_fields.cpp', 'collectCurvesSampleFrames(visible'),
+        locate(sources, 'ui/editor_ui_fields.cpp', 'bool EditorUi::getCurvesStateForApi('),
         'Keep axis binding, channel sources and Time mode independent of dependency triangulation.', 'U6')
     add('morph.edit', 'portable Morph validation, planning and pose track sync',
         locate(sources, 'editor/morph_edit.cpp', 'Status planMorphEdit(', 'bool syncMorphPoseTracks(') +

@@ -8,9 +8,9 @@ const root = new URL('../', import.meta.url);
 const read = name => readFile(new URL(name, root));
 const mime = {
   html:'text/html', js:'text/javascript', json:'application/json',
-  fgp:'application/octet-stream', svg:'image/svg+xml', hash:'application/x-frame-hash', webp:'image/webp'
+  font:'application/octet-stream', svg:'image/svg+xml', hash:'application/x-frame-hash', webp:'image/webp'
 };
-const files = ['index.html', 'fonts/cjk.fgp', 'frame-icon.svg', 'plugins/index.json', 'plugins/icons.json'];
+const files = ['index.html', 'font', 'frame-icon.svg', 'plugins/index.json', 'plugins/icons.json'];
 for (const manifest of JSON.parse(await read('plugins/index.json'))) {
   const dir = 'plugins/' + manifest.slice(0, manifest.lastIndexOf('/') + 1);
   files.push('plugins/' + manifest, dir + 'plugin.js', dir + 'icon.svg');
@@ -36,7 +36,7 @@ async function openEditor(archive) {
     const href = new URL(path, base).href;
     // Font pages are already compressed. Decode the optional pack only
     // when the first glyph requiring it reaches the editor.
-    if (path.endsWith('.fgp')) {
+    if (path === 'font') {
       deferred.set(href, {type, chunks});
       return;
     }
@@ -70,7 +70,7 @@ for (const path of files) {
   const type = mime[path.split('.').pop()];
   if (!type) throw Error('Unknown resource type ' + path);
   if (path === 'index.html') embeddedCore(data);
-  const bytes = path.endsWith('.fgp') ? data : gzipSync(data, {level:9});
+  const bytes = path === 'font' ? data : gzipSync(data, {level:9});
   archive.push([path, type, bytes.toString('base64').match(/.{1,8192}/g)]);
 }
 const html = '<!doctype html>\n<html lang="en"><meta charset="utf-8"><title>Frame</title><body>\n<script>\n(' +

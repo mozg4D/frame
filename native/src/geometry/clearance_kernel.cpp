@@ -418,11 +418,11 @@ struct TriBvh {
         std::vector<Vec3d> centroids(triBoxes.size());
         for (u32 i : triOrder) centroids[i] = (triBoxes[i].mn + triBoxes[i].mx) * 0.5;
         nodes.reserve(validCount);
-        buildRec(0u, validCount, centroids, 0u);
+        buildRec(0u, validCount, centroids);
         rootBox = nodes.front().box;
     }
 
-    u32 buildRec(u32 start, u32 count, const std::vector<Vec3d>& centroids, u32 depth) {
+    u32 buildRec(u32 start, u32 count, const std::vector<Vec3d>& centroids) {
         const u32 nodeIdx = static_cast<u32>(nodes.size());
         nodes.push_back(Node{});
 
@@ -435,7 +435,7 @@ struct TriBvh {
         }
         nodes[nodeIdx].box = bounds;
 
-        if (count <= kLeafMax || depth >= 32u) {
+        if (count <= kLeafMax) {
             nodes[nodeIdx].left = start;
             nodes[nodeIdx].count = count;
             return nodeIdx;
@@ -459,13 +459,24 @@ struct TriBvh {
                     return v < splitVal;
                 });
             const u32 splitIdx = static_cast<u32>(it - triOrder.begin());
-            if (splitIdx > start && splitIdx < start + count) {
+            // Bound the recursion by actual progress even with extreme outliers.
+            // A median split keeps both children useful for the next query.
+            const auto quarter = (count + 3u) / 4u;
+            if (splitIdx - start >= quarter && start + count - splitIdx >= quarter) {
                 mid = splitIdx;
+            } else {
+                auto coord = [&](u32 tid) {
+                    const auto& c = centroids[tid];
+                    return axis == 0 ? c.x : axis == 1 ? c.y : c.z;
+                };
+                std::nth_element(triOrder.begin() + start, triOrder.begin() + mid,
+                                 triOrder.begin() + start + count,
+                                 [&](u32 a, u32 b) { return coord(a) < coord(b); });
             }
         }
 
-        const u32 leftChild  = buildRec(start, mid - start, centroids, depth + 1u);
-        const u32 rightChild = buildRec(mid, start + count - mid, centroids, depth + 1u);
+        const u32 leftChild  = buildRec(start, mid - start, centroids);
+        const u32 rightChild = buildRec(mid, start + count - mid, centroids);
         nodes[nodeIdx].left  = leftChild;
         nodes[nodeIdx].right = rightChild;
         nodes[nodeIdx].count = 0u;
@@ -640,8 +651,11 @@ struct SurfaceProjector::Index {
     std::span<const Vec3f> vertices;
     std::span<const u32> indices;
     TriBvh tree;
+    std::vector<Vec3d> local;
+    bool mirror = false;
     std::vector<u32> stack;
     Vec3d point(size_t corner) const {
+        if (!local.empty()) return local[indices[corner]];
         const auto v = vertices[indices[corner]];
         return {v.x, v.y, v.z};
     }
@@ -649,8 +663,10 @@ struct SurfaceProjector::Index {
 
 SurfaceProjector::SurfaceProjector() = default;
 SurfaceProjector::~SurfaceProjector() = default;
+SurfaceProjector::SurfaceProjector(SurfaceProjector&&) noexcept = default;
 
-bool SurfaceProjector::build(std::span<const Vec3f> vertices, std::span<const u32> indices) {
+bool SurfaceProjector::build(std::span<const Vec3f> vertices, std::span<const u32> indices,
+                             const Mat4d* toLocal) {
     index_.reset();
     if (indices.empty() || indices.size() > UINT32_MAX || indices.size() % 3) return false;
     auto src = std::make_unique<Index>();
@@ -661,6 +677,11 @@ bool SurfaceProjector::build(std::span<const Vec3f> vertices, std::span<const u3
     ExpansionBudget heap{ExpansionBudget::remainingBytes()};
     if (!heap.reserve(tree.triBoxes, n) || !heap.reserve(tree.triOrder, n) ||
         !heap.reserve(tree.nodes, n) || !heap.take(u64(n) * sizeof(Vec3d))) return false;
+    if (toLocal) {
+        if (!heap.reserve(src->local, vertices.size())) return false;
+        for (auto v : vertices) src->local.push_back(toLocal->transformPoint({v.x, v.y, v.z}));
+        src->mirror = toLocal->determinant3x3() < 0.;
+    }
     for (u32 f = 0; f < n; ++f) {
         auto& box = tree.triBoxes.emplace_back();
         for (size_t k = 0; k < 3; ++k) {
@@ -670,6 +691,12 @@ bool SurfaceProjector::build(std::span<const Vec3f> vertices, std::span<const u3
             if (!isFiniteVec3(p)) return false;
             box.expand(p);
         }
+        if (toLocal) {
+            const size_t c = size_t(f) * 3;
+            const auto a = src->point(c);
+            const auto normal = cross(src->point(c + 1) - a, src->point(c + 2) - a);
+            if (!(dot(normal, normal) > 0)) continue;
+        }
         tree.triOrder.push_back(f);
     }
     tree.partition();
@@ -677,8 +704,8 @@ bool SurfaceProjector::build(std::span<const Vec3f> vertices, std::span<const u3
     return true;
 }
 
-u32 SurfaceProjector::nearest(Vec3d p, Vec3d& weights) {
-    if (!index_ || !isFiniteVec3(p)) return kInvalidU32;
+u32 SurfaceProjector::nearest(Vec3d p, Vec3d& weights, Vec3d* closest) {
+    if (!index_ || index_->tree.empty() || !isFiniteVec3(p)) return kInvalidU32;
     auto& src = *index_;
     auto& queue = src.stack;
     const auto& tree = src.tree;
@@ -710,10 +737,32 @@ u32 SurfaceProjector::nearest(Vec3d p, Vec3d& weights) {
                 best = d;
                 face = f;
                 weights = bary;
+                if (closest) *closest = q;
             }
         }
     }
     return face;
+}
+
+bool SurfaceProjector::resolveContact(Vec3d& p, f64 margin) {
+    if (!index_ || index_->tree.empty()) return false;
+    const auto& bounds = index_->tree.rootBox;
+    if (p.x < bounds.mn.x - margin || p.x > bounds.mx.x + margin ||
+        p.y < bounds.mn.y - margin || p.y > bounds.mx.y + margin ||
+        p.z < bounds.mn.z - margin || p.z > bounds.mx.z + margin) return false;
+    Vec3d weights, contact;
+    const auto face = nearest(p, weights, &contact);
+    if (face == kInvalidU32) return false;
+    const size_t c = size_t(face) * 3;
+    const auto a = index_->point(c);
+    auto normal = cross(index_->point(c + 1) - a, index_->point(c + 2) - a);
+    const auto l = length(normal);
+    if (!(l > 0)) return false;
+    normal = normal * ((index_->mirror ? -1. : 1.) / l);
+    const auto delta = p - contact;
+    if (dot(delta, normal) >= margin || dot(delta, delta) >= 16. * margin * margin) return false;
+    p = contact + normal * margin;
+    return true;
 }
 
 bool groupParts(std::span<PartRow> rows) {

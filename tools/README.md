@@ -186,7 +186,7 @@ Material/camera updates:
 
 ## Embedded Text spline conversion
 
-The shared C++ Text decoder uses the [embedded 812-character FGP2 pack](../fonts/README.md) in the desktop and WASM builds. `node tests/spline-surfaces-cpu.mjs --only=textPresets` checks each outline against `tests/scenes/text-packed-reference.json`, the Float64 control bytes against the native digest, the baseline and the large-Text latency budget. The original 591-character reference remains available for source comparisons.
+The shared C++ Text decoder uses the [embedded 812-character FGP2 pack](fonts/README.md) in the desktop and WASM builds. `node tests/spline-surfaces-cpu.mjs --only=textPresets` checks each outline against `tests/scenes/text-packed-reference.json`, the Float64 control bytes against the native digest, the baseline and the large-Text latency budget. The original 591-character reference remains available for source comparisons.
 
 `mesh.create` stores explicit Float32 coordinates and triangle indices without a distance weld. It intentionally preserves raw winding/duplicate geometry so diagnostics and preparation operate on the requested input. Distinct representable nearby vertices remain distinct.
 

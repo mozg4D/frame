@@ -142,13 +142,7 @@ struct BoundPhysicsSphere {
     f64 radius;
 };
 
-struct PhysicsMeshCollider {
-    struct Tri { Vec3d a, b, c, n; };
-    Vec3d            boxMin{+1e30, +1e30, +1e30};
-    Vec3d            boxMax{-1e30, -1e30, -1e30};
-    f64              margin = 0.015;
-    std::vector<Tri> tris;
-};
+namespace clearance { class SurfaceProjector; }
 
 struct PhysicsProgress {
     std::function<bool()> keepGoing;
@@ -183,7 +177,6 @@ struct SplinePhysicsTag {
     std::vector<f64>             vertexMasses;   // 0 = pinned/kinematic, >0 = dynamic
     std::vector<std::pair<std::string, f64>> namedMasses; // Canonical Web vertex-id -> mass overrides
     std::vector<PhysicsCollider> colliders;
-    std::vector<PhysicsMeshCollider> meshColliders; // Runtime-populated transformed triangle colliders!
     std::vector<Guid128>         colliderEntityGuids; // Bound scene entities projected as dynamic mesh/sphere colliders!
 
     // Runtime simulation state (initialized from rest cage on first step or reset)
@@ -209,7 +202,8 @@ struct SplinePhysicsTag {
     void resetFromCage(const SplineCageData& cage);
     bool restoreToRest(SplineCageData& cage);
     bool step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets = nullptr,
-              std::span<const BoundPhysicsSphere> spheres = {}, PhysicsProgress* progress = nullptr);
+              std::span<const BoundPhysicsSphere> spheres = {}, PhysicsProgress* progress = nullptr,
+              std::span<clearance::SurfaceProjector> surfaces = {});
 };
 
 // Shared PWA + Native XPBD Substep Integrator & Best-Area Star Polar SO(3) Handle Transport
@@ -242,8 +236,7 @@ struct XpbdStepInputs {
     const i32*      starPairs = nullptr;      // [vCount * 2] (-1 if none)
     const f64*      packedColliders = nullptr;// [colliderCount * 8]: (kind, ax, ay, az, bx, by, bz, radius)
     u32             colliderCount = 0;
-    const PhysicsMeshCollider* meshColliders = nullptr;
-    u32             meshColliderCount = 0;
+    std::span<clearance::SurfaceProjector> surfaces;
     f64*            outHandlesF64 = nullptr;  // optional [eCount * 6] f64 handles
     f32*            outPosF32 = nullptr;      // optional [vCount * 3] f32 positions
     f32*            outHandlesF32 = nullptr;  // optional [eCount * 6] f32 handles

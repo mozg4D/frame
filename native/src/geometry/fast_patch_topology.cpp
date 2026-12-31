@@ -1162,14 +1162,15 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                                std::vector<u32>& outPairs,
                                std::string* outError,
                                std::span<const f64> interior,
-                               bool* unchanged) {
+                               bool* unchanged,
+                               std::span<const u32> knotStarts) {
     if (unchanged) *unchanged = false;
     outPairs.clear();
     if (!edgeSubdivs || !edgeEndpoints || !edgeVertOffset) {
         if (outError) *outError = "Missing edge buffers for hard edge computation";
         return false;
     }
-    if (edgeCount < cage.edges.size()) {
+    if (edgeCount < cage.edges.size() || (!knotStarts.empty() && knotStarts.size() != cage.edges.size())) {
         if (outError) *outError = "Edge count mismatch for hard edge computation";
         return false;
     }
@@ -1190,17 +1191,23 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
     };
 
     const bool partial = (reuse != nullptr);
-    std::unordered_set<u32> seams;
+    // Only a boundary with exactly two incident sides has a crease.
+    // Count every incidence without allocating an owner list per edge.
+    struct Seam {
+        std::array<Owner, 2> sides;
+        size_t uses = 0;
+    };
+    std::unordered_map<u32, Seam> seams;
     std::vector<u32> fillIndices;
     if (partial) {
         for (u32 ci : reuse->dirtyCells) {
             if (ci < cage.fills.size() && !cage.fills[ci].loops.empty()) {
-                for (const auto& r : cage.fills[ci].loops[0]) seams.insert(r.edge);
+                for (const auto& r : cage.fills[ci].loops[0]) seams.try_emplace(r.edge);
             }
         }
         if (reuse->incidenceStarts.size() >= static_cast<size_t>(cage.edges.size()) + 1u) {
             std::unordered_set<u32> nearby;
-            for (u32 id : seams) {
+            for (const auto& [id, seam] : seams) {
                 const u32 s = reuse->incidenceStarts[id];
                 const u32 e = reuse->incidenceStarts[id + 1u];
                 for (u32 k = s; k < e && k < reuse->incidenceCells.size(); ++k) {
@@ -1218,8 +1225,6 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
         for (u32 i = 0; i < cage.fills.size(); ++i) fillIndices[i] = i;
     }
 
-    std::unordered_map<u32, std::vector<Owner>> ownersMap;
-    std::vector<u32> ownerOrder;
     for (u32 fi : fillIndices) {
         if (fi >= cage.fills.size()) continue;
         const auto& fill = cage.fills[fi];
@@ -1227,10 +1232,11 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
             const auto& loop = fill.loops[li];
             for (u32 ei = 0; ei < loop.size(); ++ei) {
                 const auto& r = loop[ei];
-                if (partial && !seams.contains(r.edge)) continue;
-                auto [it, inserted] = ownersMap.try_emplace(r.edge);
-                if (inserted) ownerOrder.push_back(r.edge);
-                it->second.push_back({fi, li, ei, r.reversed});
+                const auto it = partial ? seams.find(r.edge) : seams.try_emplace(r.edge).first;
+                if (it == seams.end()) continue;
+                auto& seam = it->second;
+                if (seam.uses < seam.sides.size()) seam.sides[seam.uses] = {fi, li, ei, r.reversed};
+                ++seam.uses;
             }
         }
     }
@@ -1313,10 +1319,13 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
         return vunit(vsub(cage.vertices[forward ? side.b : side.a], cage.vertices[vertId]), outT);
     };
 
+    // A shared boundary can visit the same cell from each side. Cache its
+    // collinear groups once within this call, just like the plane normal.
+    std::unordered_map<u32, std::vector<CollapsedGroup>> collapsedCache;
     std::vector<f64> fallbackKnots;
-    for (u32 segId : ownerOrder) {
-        const auto& owners = ownersMap[segId];
-        if (owners.size() != 2 || owners[0].fi == owners[1].fi) continue;
+    for (const auto& [segId, seam] : seams) {
+        const auto& owners = seam.sides;
+        if (seam.uses != 2 || owners[0].fi == owners[1].fi) continue;
         const u32 n = edgeSubdivs[segId];
         if (n == 0u) continue;
         const auto& e = cage.edges[segId];
@@ -1436,21 +1445,16 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
             f64 ang0 = 0.0;
             f64 dAng = 0.0;
         };
-        auto evalTransverse = [&](const TransverseFn& fn, f64 sArc, Vec3d& outV) -> bool {
+        const auto evalTransverse = [](const TransverseFn& fn, f64 sArc,
+                                       Vec3d T, Vec3d U, Vec3d W, Vec3d& outV) {
             if (fn.kind == TransverseFn::Kind::Planar) {
-                Vec3d T{}, U{}, W{};
-                rmfAt(arcToT(sArc), T, U, W);
                 const Vec3d tLoop = fn.flipSign ? Vec3d{-T.x, -T.y, -T.z} : T;
                 return vunit(vcross(fn.vec, tLoop), outV);
             }
             if (fn.kind == TransverseFn::Kind::QuadTrans) {
-                Vec3d T{}, U{}, W{};
-                rmfAt(arcToT(sArc), T, U, W);
                 return vperp(fn.vec, T, outV);
             }
             if (fn.kind == TransverseFn::Kind::RmfAngle) {
-                Vec3d T{}, U{}, W{};
-                rmfAt(arcToT(sArc), T, U, W);
                 const f64 ang = fn.ang0 + fn.dAng * sArc;
                 const f64 ca = std::cos(ang);
                 const f64 sa = std::sin(ang);
@@ -1460,7 +1464,6 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
             return false;
         };
 
-        std::unordered_map<u32, std::vector<CollapsedGroup>> collapsedCache;
         auto mkTransverse = [&](const Owner& owner) -> TransverseFn {
             TransverseFn fn;
             if (isPlanarCell(owner.fi)) {
@@ -1539,9 +1542,8 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
 
         const TransverseFn fn0 = mkTransverse(owners[0]);
         const TransverseFn fn1 = mkTransverse(owners[1]);
-        // Use the same exact row for positions and creases. Standalone or
-        // partial crease queries may have no parameter table.
-        const size_t base = edgeVertOffset[segId] - cage.vertices.size();
+        // Sparse packets use local parameter rows with global vertex IDs.
+        const size_t base = knotStarts.empty() ? edgeVertOffset[segId] - cage.vertices.size() : knotStarts[segId];
         const bool packed = n > 1 && base < interior.size() && n - 1 <= interior.size() - base;
         std::span<const f64> knots;
         if (!packed && n > 1u) knots = cadEdgeKnots(cage, segId, n, fallbackKnots);
@@ -1567,9 +1569,10 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                 for (f64 p : kProbes) {
                     const f64 sEdge = startArc + (endArc - startArc) * p;
                     const f64 sCanon = canonFlip ? 1.0 - sEdge : sEdge;
-                    Vec3d vA{}, vB{};
-                    if (!evalTransverse(fn0, sCanon, vA) ||
-                        !evalTransverse(fn1, sCanon, vB) ||
+                    Vec3d T{}, U{}, W{}, vA{}, vB{};
+                    rmfAt(arcToT(sCanon), T, U, W);
+                    if (!evalTransverse(fn0, sCanon, T, U, W, vA) ||
+                        !evalTransverse(fn1, sCanon, T, U, W, vB) ||
                         vdot(vA, vB) >= 0.0 ||
                         vlen(vcross(vA, vB)) > 5e-4) {
                         hard = true;
@@ -1609,7 +1612,7 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
         // Only visit old samples of the touched seams. Stable drags borrow the
         // settled array, retaining even its storage when the fans do not split.
         std::vector<size_t> replaced;
-        if (rows) for (u32 i : seams) {
+        if (rows) for (const auto& [i, seam] : seams) {
             if (i >= edges || !counts[i]) continue;
             u32 a = edgeVert(i, false, 0u);
             for (u32 j = 0; j < counts[i]; ++j) {

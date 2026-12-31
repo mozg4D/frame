@@ -139,6 +139,82 @@ export async function animationFeedbackChecks(page){
  }catch(e){return {pass:false,checks,timings,error:e.stack};}
 }
 
+export async function curveViewportChecks(page){
+ const checks=[],check=(name,value)=>{checks.push({name,pass:!!value});assert.ok(value,name);};
+ const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+ await call('scene.new');
+ const cube=await call('scene.create',{type:'cube'});
+ for(const [frame,value] of [[0,[0,0,0]],[10,[20,0,35]],[20,[20,20,45]],[30,[0,20,30]]])
+   await call('animation.key',{id:cube.hash,path:'position',frame,value,interpolation:'hard'});
+ await page.locator('[data-curves-toggle="position"]').click();
+ await page.waitForFunction(()=>frameCurves.open&&!frameCurves.raf&&frameCurves.channels.length>=3);
+ const snapshot=async()=>{
+  await page.waitForFunction(()=>!frameCurves.raf);
+  return page.evaluate(()=>{
+   const c=frameCurves,r=c.canvas.getBoundingClientRect(),points=c.depProjected||[];
+   return {x:r.left+r.width*.46,y:r.top+r.height*.55,view:c.view,ranges:[...c.ranges],plane:c.depView,
+     orbit:c.depOrbit,axes:c.depAxes,mode:c.mode,drag:!!c.drag,open:!$('menu').hidden,
+     points:points.length,pixels:points.every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y)),
+     history:frameSessionHistory(2).undoDepth};
+  });
+ };
+ try{
+  const start=await snapshot(),{x,y}=start;
+  await page.mouse.move(x,y);await page.mouse.down({button:'middle'});
+  await page.mouse.move(x+35,y+12,{steps:4});
+  const pan=await snapshot();
+  check('MMB pan moves Time and every visible range',pan.view.f0<start.view.f0&&
+   pan.ranges.every(([,r],i)=>r.v0>start.ranges[i][1].v0));
+  await page.keyboard.press('Escape');await page.mouse.up({button:'middle'});
+  const escaped=await snapshot();
+  assert.deepEqual(escaped.view,start.view);assert.deepEqual(escaped.ranges,start.ranges);
+  check('Escape restores the complete Time gesture',!escaped.drag);
+  const wheel=(deltaY,ctrlKey=false)=>page.evaluate(({x,y,deltaY,ctrlKey})=>{
+    frameCurves.canvas.dispatchEvent(new WheelEvent('wheel',{clientX:x,clientY:y,deltaY,ctrlKey,cancelable:true}));
+  },{x,y,deltaY,ctrlKey});
+  await wheel(-48000,true);
+  const close=await snapshot();
+  check('Ctrl wheel magnifies Time below a single frame',close.view.f1>close.view.f0&&close.view.f1-close.view.f0<1e-5);
+  assert.deepEqual(close.ranges,start.ranges);
+  await page.locator('[data-curves-mode="2d"]').click();
+  await call('curves.view',{open:true,mode:'2d',axes:[0,1],fit:true});
+  const flat=await snapshot();
+  check('2D receives projected samples from the shared core',flat.mode==='2d'&&flat.points>=4&&flat.pixels);
+  const axis=page.locator('[data-curves-axis="X"]'),b=await axis.boundingBox();
+  await page.mouse.move(b.x+b.width/2,b.y+b.height/2);await page.mouse.down();
+  assert.deepEqual((await snapshot()).axes,flat.axes);
+  await page.mouse.up();
+  const cycled=await snapshot();
+  check('X and Y exchange on release',cycled.axes[0]===1&&cycled.axes[1]===0);
+  await page.mouse.move(x,y);await page.mouse.down({button:'right'});await page.mouse.move(x+60,y+20);
+  const changed=await snapshot();
+  check('Right drag changes the 2D horizontal range',changed.plane.x1-changed.plane.x0<cycled.plane.x1-cycled.plane.x0);
+  await page.evaluate(()=>window.dispatchEvent(new Event('blur')));await page.mouse.up({button:'right'});
+  const restored=await snapshot();
+  assert.deepEqual(restored.plane,cycled.plane);
+  check('Blur cancels the 2D zoom and menu',!restored.open&&!restored.drag);
+  await page.locator('[data-curves-mode="3d"]').click();
+  const perspective=await snapshot();
+  check('3D receives the complete projected surface',perspective.mode==='3d'&&perspective.points>=4&&perspective.pixels);
+  await wheel(-5000);
+  const large=await snapshot();
+  check('3D wheel exceeds the old zoom ceiling',large.orbit.zoom>100&&large.pixels);
+  await wheel(1e200);
+  assert.deepEqual((await snapshot()).orbit,large.orbit);
+  await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(x+12,y+145);
+  const turned=await snapshot();
+  check('3D orbit crosses the previous pitch stop',turned.orbit.pitch>1.45&&turned.pixels);
+  await page.keyboard.press('Escape');await page.mouse.up();
+  const after=await snapshot();
+  assert.deepEqual(after.orbit,large.orbit);
+  check('Navigation and cancellation add no authoring history',after.history===start.history&&!after.drag);
+  return {checks,timings:[]};
+ }finally{
+  for(const button of ['middle','left','right'])await page.mouse.up({button});
+  await page.evaluate(()=>{frameCurves.mode='time';frameShowCurves(false);});
+ }
+}
+
 export async function curveButtonReleaseChecks(page){
  const checks=[],check=(name,value)=>{checks.push({name,pass:!!value});assert.ok(value,name);};
  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
@@ -564,6 +640,7 @@ export const animationMorphBrowserStages = [
   {id: "animationTransactionBrowser", run: animationTransactionBrowserChecks},
   {id: "animationFeedback", run: animationFeedbackChecks},
   {id: "october24Curves", run: october24CurvesChecks},
+  {id: "curveViewport", run: curveViewportChecks},
   {id: "curveButtonRelease", run: curveButtonReleaseChecks},
   {id: "morphGesture", run: morphGestureChecks},
   {id: "morphSkeletonPhysics", run: morphSkeletonPhysicsChecks, script: true},

@@ -53,7 +53,7 @@ std::string truncStr(const std::string& s, size_t maxChars) {
     size_t pos=0, cut=0, columns=0;
     while (pos<s.size()) {
         const auto cp=spline_font::nextUtf8(s,pos);
-        columns+=spline_font::supplementaryScript(cp)?2u:1u;
+        columns+=spline_font::wideCell(cp)?2u:1u;
         if (columns<maxChars) cut=pos;
         if (columns>maxChars) return s.substr(0,cut)+"\xe2\x80\xa6";
     }
@@ -161,18 +161,6 @@ editor::NumericScrubSpec toNumericScrubSpec(const EditorUi::NumericFieldSpec& sp
     return out;
 }
 
-f64 niceGridStep(f64 span, f64 targetDivs) {
-    if (!std::isfinite(span)) return std::numeric_limits<f64>::infinity();
-    if (span <= 1e-12) return 1.0;
-    const f64 raw = span / std::max(targetDivs, 1.0);
-    const f64 p10 = std::pow(10.0, std::floor(std::log10(raw)));
-    const f64 m   = raw / p10;
-    if (m <= 1.5) return 1.0 * p10;
-    if (m <= 3.5) return 2.0 * p10;
-    if (m <= 7.5) return 5.0 * p10;
-    return 10.0 * p10;
-}
-
 u32 curveTrackColor(const AnimationTrack& tr, size_t idx) {
     switch (tr.channel) {
     case AnimChannelKind::PosX: return packRgba8(0xE5, 0x65, 0x65, 255);
@@ -237,58 +225,7 @@ std::string curveTrackShortLabel(const SceneStore& scene, const AnimationTrack& 
     }
     }
     if (prefix.empty()) return chName;
-    if (prefix.size() > 8u) {
-        size_t cut = 7u;
-        while (cut > 0u && (static_cast<u8>(prefix[cut]) & 0xC0u) == 0x80u) --cut;
-        return prefix.substr(0, cut) + "." + chName;
-    }
     return prefix + "." + chName;
-}
-
-std::vector<f64> collectCurvesSampleFrames(const std::vector<const AnimationTrack*>& trks, f64 fStart, f64 fEnd) {
-    f64 f0 = 1e30, f1 = -1e30;
-    std::vector<f64> frames;
-    for (const auto* tr : trks) {
-        if (!tr) continue;
-        for (const auto& kf : tr->keys) {
-            f0 = std::min(f0, kf.frame);
-            f1 = std::max(f1, kf.frame);
-            frames.push_back(kf.frame);
-        }
-    }
-    if (f1 < f0) { f0 = fStart; f1 = fEnd; }
-    if (f1 <= f0 + 1e-6) { f0 = fStart; f1 = std::max(fStart + 1.0, fEnd); }
-    const u32 nUniform = static_cast<u32>(std::lround(std::clamp((f1 - f0) * 2.0, 96.0, 256.0)));
-    frames.reserve(frames.size() + nUniform + 2u);
-    for (u32 i = 0; i <= nUniform; ++i) {
-        frames.push_back(f0 + (f1 - f0) * (static_cast<f64>(i) / static_cast<f64>(nUniform)));
-    }
-    std::sort(frames.begin(), frames.end());
-    std::vector<f64> uniq;
-    uniq.reserve(frames.size());
-    for (f64 f : frames) {
-        if (uniq.empty() || std::abs(f - uniq.back()) > 1e-4) uniq.push_back(f);
-    }
-    return uniq;
-}
-
-Vec3f curvesHeightColor5Stop(f32 t) {
-    const f32 c = std::clamp(t, 0.0f, 1.0f);
-    static constexpr Vec3f kStops[5] = {
-        {0.16f, 0.28f, 0.56f}, // Deep indigo-blue
-        {0.17f, 0.56f, 0.68f}, // Teal
-        {0.28f, 0.72f, 0.50f}, // Emerald
-        {0.92f, 0.74f, 0.30f}, // Amber
-        {0.92f, 0.42f, 0.32f}, // Warm coral
-    };
-    const f32 scaled = c * 4.0f;
-    const int i0 = std::clamp(static_cast<int>(std::floor(scaled)), 0, 3);
-    const f32 f  = scaled - static_cast<f32>(i0);
-    return {
-        kStops[i0].x + (kStops[i0 + 1].x - kStops[i0].x) * f,
-        kStops[i0].y + (kStops[i0 + 1].y - kStops[i0].y) * f,
-        kStops[i0].z + (kStops[i0 + 1].z - kStops[i0].z) * f,
-    };
 }
 
 bool measureRootsBoundsInBasis(const SceneStore& scene,

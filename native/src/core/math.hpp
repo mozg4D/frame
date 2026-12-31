@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace frame {
@@ -731,18 +732,25 @@ inline u32 packOctNormal(Vec3f n) {
     return static_cast<u32>(static_cast<u16>(ix)) | (static_cast<u32>(static_cast<u16>(iy)) << 16);
 }
 
-inline Vec3f unpackOctNormal(u32 packed) {
-    const f32 ox = static_cast<f32>(static_cast<i16>(packed & 0xFFFFu)) / 32767.0f;
-    const f32 oy = static_cast<f32>(static_cast<i16>((packed >> 16) & 0xFFFFu)) / 32767.0f;
-    Vec3f n{ox, oy, 1.0f - std::abs(ox) - std::abs(oy)};
-    if (n.z < 0.0f) {
-        const f32 nx = (1.0f - std::abs(n.y)) * (n.x >= 0.0f ? 1.0f : -1.0f);
-        const f32 ny = (1.0f - std::abs(n.x)) * (n.y >= 0.0f ? 1.0f : -1.0f);
+template<typename Vector>
+inline Vector unpackOctVector(u32 packed) {
+    using Scalar = decltype(Vector::x);
+    const auto lane = [](u32 bits) {
+        const auto value = static_cast<Scalar>(static_cast<i16>(bits & 0xffffu)) / Scalar(32767);
+        if constexpr (std::is_same_v<Vector, Vec3d>) return std::max(Scalar(-1), value);
+        return value;
+    };
+    Vector n{lane(packed), lane(packed >> 16), 0};
+    n.z = 1 - std::abs(n.x) - std::abs(n.y);
+    if (n.z < 0) {
+        const Scalar nx = (1 - std::abs(n.y)) * (n.x >= 0 ? 1 : -1);
+        n.y = (1 - std::abs(n.x)) * (n.y >= 0 ? 1 : -1);
         n.x = nx;
-        n.y = ny;
     }
     return normalize(n);
 }
+
+inline Vec3f unpackOctNormal(u32 packed) { return unpackOctVector<Vec3f>(packed); }
 
 constexpr u32 packRgba8(u8 r, u8 g, u8 b, u8 a = 255) {
     return static_cast<u32>(r) | (static_cast<u32>(g) << 8) | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 24);

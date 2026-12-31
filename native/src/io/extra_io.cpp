@@ -1533,11 +1533,16 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         cjk=spline_font::usesSupplement(scene.names()[i]) ||
             (param && param->shape==SplineShapeType::Text && spline_font::usesSupplement(param->text));
     }
+    if (!cjk) {
+        for (const auto& material : scene.materials()) {
+            if (spline_font::usesSupplement(material.name)) { cjk = true; break; }
+        }
+    }
     if (cjk) {
         const auto bytes=spline_font::supplementData();
         if (bytes.empty()) return fail("Missing the CJK font pack required by this Player");
-        embedded.emplace("fonts/cjk.fgp", blobs.size());
-        blobs.push_back({"fonts/cjk.fgp","application/octet-stream",{bytes.begin(),bytes.end()}});
+        embedded.emplace("font", blobs.size());
+        blobs.push_back({"font","application/octet-stream",{bytes.begin(),bytes.end()}});
     }
 
     SceneAssetUsage usage{};

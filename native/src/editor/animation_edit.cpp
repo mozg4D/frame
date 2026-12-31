@@ -2,6 +2,7 @@
 
 #include "core/pure_math.hpp"
 #include "scene/animation.hpp"
+#include "scene/curves_dependency.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -716,6 +717,206 @@ Status planKeyEdit(const KeyEditRequest& req,
     return Status::Ok;
 }
 
+bool CurveRange::valid() const noexcept {
+    return lo < hi && std::isfinite(lo) && std::isfinite(hi);
+}
+
+f64 CurveRange::value(f64 t) const noexcept {
+    return std::lerp(lo, hi, t);
+}
+
+f64 CurveRange::unit(f64 x) const noexcept {
+    return anim::CurveBound{lo, hi, hi - lo}.unit(x);
+}
+
+CurveRange fitCurveRange(CurveRange data, CurveAxis axis) noexcept {
+    auto [lo, hi] = data;
+    const bool x = axis == CurveAxis::Frame || axis == CurveAxis::Continuous;
+    if (!(std::isfinite(lo) && std::isfinite(hi) && lo <= hi)) {
+        lo = x ? 0. : -1.;
+        hi = 1.;
+    }
+    // Zero-width data still needs a useful initial field of view. Positive
+    // authored extents, including subnormal ones, are never rounded away.
+    const f64 pad = x ? .08 : axis == CurveAxis::Plot ? .18 : axis == CurveAxis::Value ? .16 :
+        axis == CurveAxis::DepX ? .10 : .14;
+    const f64 margin = hi > lo ? (hi - lo) * pad :
+        (axis == CurveAxis::Value ? .66 : pad) *
+        (axis == CurveAxis::Frame ? 1. : std::max(1., std::abs(lo) * .1));
+    constexpr auto max = std::numeric_limits<f64>::max();
+    if (!std::isfinite(margin)) return data;
+    return {std::max(-max, lo - margin), std::min(max, hi + margin)};
+}
+
+bool CurveOrbit::valid() const noexcept {
+    return std::isfinite(yaw) && std::isfinite(pitch) && std::isfinite(panX) &&
+           std::isfinite(panY) && zoom > 0 && std::isfinite(zoom);
+}
+
+bool moveCurves(const CurveMotion& m, std::span<CurveRange> ranges, CurveOrbit* orbit) noexcept {
+    if (m.mode > 2 || m.gesture > CurveGesture::Orbit ||
+        !(m.width > 0 && m.height > 0 && std::isfinite(m.width) && std::isfinite(m.height) &&
+          std::isfinite(m.x) && std::isfinite(m.y) && std::isfinite(m.dx) && std::isfinite(m.dy)))
+        return false;
+    const bool pan = m.gesture == CurveGesture::Pan, wheel = m.gesture == CurveGesture::Wheel;
+    if (m.mode == 2) {
+        if (!orbit || !orbit->valid()) return false;
+        auto next = *orbit;
+        if (m.gesture == CurveGesture::Orbit) {
+            next.yaw -= m.dx * .01;
+            next.pitch += m.dy * .01;
+        } else if (pan) {
+            next.panX += m.dx;
+            next.panY += m.dy;
+        } else {
+            next.zoom *= std::exp(-m.dy * (wheel ? .001 : .008));
+        }
+        if (next.valid() && CurveProjector(m.width, m.height, next).representable())
+            *orbit = next;
+        return true;
+    }
+    if (m.gesture == CurveGesture::Orbit || ranges.size() < 2 ||
+        (m.mode == 1 && ranges.size() != 2) ||
+        !std::all_of(ranges.begin(), ranges.end(), [](auto r) { return r.valid(); })) return false;
+    const bool time = m.mode == 0;
+    const f64 delta = wheel ? m.dy * (time ? .0005 : .001) : 0.;
+    const f64 speed = time ? .005 : .006;
+    const f64 sx = pan || (time && wheel && m.shift && !m.strip) ? 1. :
+        std::exp(wheel ? delta : -m.dx * speed);
+    const f64 sy = pan || (time && (m.strip || (wheel && m.ctrl))) ? 1. :
+        std::exp(wheel ? delta : m.dy * speed);
+    const auto apply = [](CurveRange& r, f64 scale, f64 anchor, f64 offset) {
+        if (scale == 1 && !offset) return;
+        if (!(scale > 0 && std::isfinite(scale))) return;
+        const f64 a = r.value(anchor);
+        CurveRange next;
+        if (offset != 0) next = {r.value(offset), r.value(1. + offset)};
+        else next = {std::lerp(a, r.lo, scale), std::lerp(a, r.hi, scale)};
+        if (next.valid()) r = next;
+    };
+    apply(ranges.front(), sx, time ? m.x / m.width : .5, pan ? -m.dx / m.width : 0.);
+    for (auto& r : ranges.subspan(1))
+        apply(r, sy, time ? 1. - m.y / m.height : .5, pan ? m.dy / m.height : 0.);
+    return true;
+}
+
+Vec2d CurvePlane::project(Vec2d point) const noexcept {
+    return {width * x.unit(point.x), height * (1. - y.unit(point.y))};
+}
+Vec2d CurvePlane::unproject(Vec2d p) const noexcept {
+    return {x.value(p.x / width), y.value(1. - p.y / height)};
+}
+
+CurveProjector::CurveProjector(f64 width, f64 height, const CurveOrbit& o) noexcept
+    : cy(std::cos(o.yaw)), sy(std::sin(o.yaw)), cp(std::cos(o.pitch)), sp(std::sin(o.pitch)),
+      scale(std::min(width, height) * .23 * o.zoom),
+      center{width * .5 + o.panX, height * .52 + o.panY} {}
+
+Vec3d CurveProjector::camera(f64 x, f64 y, f64 z) const noexcept {
+    x = x * 2 - 1;
+    y = y * 2 - 1;
+    z = z * 2 - 1;
+    const f64 d = x * sy + y * cy;
+    return {x * cy - y * sy, d * sp + z * cp, z * sp - d * cp};
+}
+
+Vec2d CurveProjector::pixel(Vec3d p) const noexcept {
+    constexpr f64 distance = 4.5; // The entire unit cube is in front of the eye.
+    const f64 factor = scale * (distance / (distance - p.z));
+    return {center.x + p.x * factor, center.y - p.y * factor};
+}
+
+Vec2d CurveProjector::project(f64 x, f64 y, f64 z) const noexcept {
+    return pixel(camera(x, y, z));
+}
+
+bool CurveProjector::representable() const noexcept {
+    // Perspective extrema of a convex box lie at its corners.
+    bool distinct = false;
+    for (u32 i = 0; i < 8; ++i) {
+        const auto p = project(i & 1, (i >> 1) & 1, i >> 2);
+        constexpr auto max = std::numeric_limits<f32>::max();
+        if (!(std::abs(p.x) <= max && std::abs(p.y) <= max)) return false;
+        distinct |= p.x != center.x || p.y != center.y;
+    }
+    return distinct;
+}
+
+CurveSurface CurveProjector::surface(const anim::CurvePlot& plot) const {
+    CurveSurface out;
+    for (u32 i = 0; i < out.corners.size(); ++i)
+        out.corners[i] = project(i & 1, (i >> 1) & 1, i >> 2);
+    for (u32 i = 0; i <= 4; ++i) {
+        const f64 t = i * .25;
+        out.grid[4 * i] = project(t, 0, 0);
+        out.grid[4 * i + 1] = project(t, 1, 0);
+        out.grid[4 * i + 2] = project(0, t, 0);
+        out.grid[4 * i + 3] = project(1, t, 0);
+    }
+    const auto color = [](f64 t, f64 shade, u8 alpha) {
+        constexpr Vec3d stops[] = {{46,96,184}, {42,165,168}, {114,201,107}, {238,192,72}, {226,86,68}};
+        const f64 u = std::clamp(t, 0., 1.) * 4.;
+        const auto i = std::min(3u, static_cast<u32>(u));
+        const Vec3d rgb = stops[i] + (stops[i + 1] - stops[i]) * (u - i);
+        const auto ch = [shade](f64 value) { return static_cast<u8>(std::round(std::round(value) * shade)); };
+        return packRgba8(ch(rgb.x), ch(rgb.y), ch(rgb.z), alpha);
+    };
+    const bool hasFaces = !plot.triangles.empty();
+    std::vector<Vec3d> view;
+    if (hasFaces) view.reserve(plot.points.size());
+    else out.drops.reserve(plot.points.size());
+    out.dots.reserve(plot.points.size());
+    for (const auto& p : plot.points) {
+        const auto& [x, y, z] = p.unit;
+        const auto v = camera(x, y, z);
+        out.dots.push_back({pixel(v), color(z, 1., 255)});
+        if (hasFaces) view.push_back(v);
+        else out.drops.push_back(project(x, y, 0));
+    }
+    if (!hasFaces) return out;
+    out.faces.reserve(plot.triangles.size());
+    for (const auto& [a, b, c] : plot.triangles) {
+        const auto n = cross(view[b] - view[a], view[c] - view[a]);
+        const f64 norm = std::hypot(n.x, n.y, n.z);
+        const f64 shade = .55 + .45 * std::abs(dot(n, {.35, .45, .82}) / (norm ? norm : 1.));
+        const f64 h = (plot.points[a].unit[2] + plot.points[b].unit[2] + plot.points[c].unit[2]) / 3.;
+        out.faces.push_back({a, b, c, color(h, shade, 219)});
+    }
+    const auto depth = [&](const CurveSurface::Face& f) { return view[f.a].z + view[f.b].z + view[f.c].z; };
+    std::stable_sort(out.faces.begin(), out.faces.end(), [&](auto a, auto b) { return depth(a) < depth(b); });
+    return out;
+}
+
+CurveGrid curveGrid(CurveRange r, CurveAxis axis, f64 pixels) noexcept {
+    if (!r.valid() || !std::isfinite(pixels) || pixels <= 0) return {};
+    // Decimal divisions at 14..140 CSS px. Work in log space to avoid
+    // overflow on intervals straddling the entire binary64 number line.
+    const f64 span = r.hi - r.lo;
+    const bool wide = !std::isfinite(span);
+    const f64 width = wide ? r.hi * .5 - r.lo * .5 : span;
+    const f64 exponent = std::ceil(std::log10(width) + std::log10((wide ? 280. : 140.) / pixels)) - 1;
+    const f64 magnitude = std::max(std::abs(r.lo), std::abs(r.hi));
+    const f64 ulp = magnitude - std::nextafter(magnitude, 0.);
+    const f64 step = std::max({axis == CurveAxis::Frame ? 1. : 0., ulp,
+        std::min(std::numeric_limits<f64>::max(), std::pow(10., exponent))});
+    const f64 labelWidth = axis == CurveAxis::Frame ? 58. : axis == CurveAxis::Continuous ? 68. :
+        axis == CurveAxis::DepX ? 64. : 28.;
+    const f64 pixelStep = (step / width) * pixels * (wide ? .5 : 1.);
+    return {r, pixels, step, std::ceil(r.lo / step), std::max(1., std::ceil(labelWidth / pixelStep))};
+}
+
+bool CurveGrid::next(CurveTick& tick) noexcept {
+    while (step > 0 && std::isfinite(index)) {
+        const auto n = index, value = n * step;
+        if (!(value <= range.hi)) break;
+        index = n + 1. > n ? n + 1. : std::numeric_limits<f64>::infinity();
+        if (value < range.lo) continue;
+        tick = {value, range.unit(value) * pixels, std::fmod(n, 10.) == 0., std::fmod(n, stride) == 0.};
+        return true;
+    }
+    return false;
+}
+
 u32 normalizeDepAxes(u32 channelCount,
                      u8 mode,
                      std::span<const u32> preferred,
@@ -811,6 +1012,19 @@ Status planCurvesView(CurvesViewState& state,
         for (u32 i = 0; i < depCount; ++i) nextAxes[i] = normalized[i];
     } else if (nextMode == 0u) {
         depCount = 0u;
+    }
+
+    if (req.cycleAxis) {
+        const u32 slot = *req.cycleAxis;
+        if (slot >= depCount) return Status::InvalidArgument;
+        const u32 next = (nextAxes[slot] + 1u) % openChannels;
+        for (u32 i = 0; i < depCount; ++i) {
+            if (nextAxes[i] == next) {
+                nextAxes[i] = nextAxes[slot];
+                break;
+            }
+        }
+        nextAxes[slot] = next;
     }
 
     const bool changed = (state.open != nextOpen) || (state.mode != nextMode) ||

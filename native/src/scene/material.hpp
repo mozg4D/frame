@@ -164,10 +164,14 @@ struct MaterialRecord {
         const auto v = hslChannels(hDeg, sPct, lPct);
         return {static_cast<f32>(v.x), static_cast<f32>(v.y), static_cast<f32>(v.z)};
     }
-    static Vec3f hslToLinear(f64 hDeg, f64 sPct, f64 lPct) {
+    static Vec3d hslLinearChannels(f64 hDeg, f64 sPct, f64 lPct) {
         const auto v = hslChannels(hDeg, sPct, lPct);
-        auto linear = [](f64 c) { return static_cast<f32>(std::pow(std::max(c, 0.), 2.2)); };
+        auto linear = [](f64 c) { return std::pow(std::max(c, 0.), 2.2); };
         return {linear(v.x), linear(v.y), linear(v.z)};
+    }
+    static Vec3f hslToLinear(f64 hDeg, f64 sPct, f64 lPct) {
+        const auto v = hslLinearChannels(hDeg, sPct, lPct);
+        return {static_cast<f32>(v.x), static_cast<f32>(v.y), static_cast<f32>(v.z)};
     }
 
     bool needsRelief() const { return bump != 0. || heightBump != 0.; }

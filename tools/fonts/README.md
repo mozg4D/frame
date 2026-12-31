@@ -1,23 +1,19 @@
-# Frame Text spline data
+# Frame text data
 
-The two packs contain precomputed contours for the shared C++ Text geometry.
-The base lives in the shared C++ module with lazy per-page decoding. The CJK
-directory can be searched by Unicode code point without loading any outlines.
-The same outlines feed the UI glyph atlas and Text geometry. The site fetches
-the CJK data once per session when a visible name or a Text string first needs
-it. Frame.html decodes its embedded font pack on first use. Both paths
-verify the pack digest and keep the character and language local.
-Frame.exe maps its embedded copy on demand. Save as HTML embeds the pack when
-the document contains a CJK name, Text value or scene documentation. This
-keeps the exported Player usable offline.
+The [generated C++ header](../../native/src/geometry/frame_font_data.hpp) is the
+only copy of the base outlines. EXE and WASM contain 812 code points in 35,753
+packed bytes. A 7,953-byte page index covers the 43,506 additional code points
+in [font](../../font). The two sets do not overlap.
 
-| File | Code points | Knots | Bytes | Pages | Largest inflated page |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| [base.fgp](base.fgp) | 812 | 11,600 | 35,753 | 16 | 15,338 |
-| [cjk.fgp](cjk.fgp) | 43,506 | 2,441,375 | 6,364,171 | 374 | 96,449 |
+The UI atlas and Text geometry share the C++ decoder. The PWA fetches the
+6,364,171-byte file once on first use. An empty page, a base character or an
+unsupported code point needs no download. The desktop maps its packed resource
+on demand. Save as HTML includes the additional data when a Text value,
+object or material name, or scene documentation needs it, even if a previous
+scene already installed the pack. Players reopen offline.
 
 The base includes 591 existing Frame Droid Sans glyphs and [221 extra
-letters](../tools/fonts/additions.txt). The CJK pack uses one horizontal
+letters](additions.txt). The CJK pack uses one horizontal
 form per code point from the Simplified Chinese face, including kana,
 Hangul and some supplementary ideographs. Five spacing or filler characters
 have an advance and no contours. No contextual shaping or regional selection
@@ -53,7 +49,7 @@ The surface generators keep their existing crease thresholds.
 
 ## Reproduce
 
-Run from the repository root with Python 3.11+. The default check uses the
+Run from the repository root with Python 3.11+. Use the staged directory option only for a fresh pack build. The default check uses the
 standard library and the packed assets. The second command writes a staging
 header containing the base pack only.
 
@@ -63,16 +59,16 @@ python -B tools/fonts/base.py work/fonts/include/geometry/frame_font_data.hpp
 ```
 
 `python -B tools/fonts/reference.py` regenerates the independent Text test
-fixture from the repository's `fonts/base.fgp` with the Python reader.
+fixture from the C++ byte array with the Python reader.
 
-Rebuilding or rechecking uses the original 591 glyphs in the C++ source at
+Regenerating the original curves uses the original 591 glyphs in the C++ source at
 `5e566d75:native/src/geometry/frame_font_data.hpp` from Git. The packer
 checks the SHA-256 of the original Float64 control stream.
 
 To rebuild, put [NotoSans-Regular.ttf](https://raw.githubusercontent.com/notofonts/noto-fonts/ffebf8c1ee449e544955a7e813c54f9b73848eac/hinted/ttf/NotoSans/NotoSans-Regular.ttf)
 and [NotoSansCJKsc-Regular.otf](https://raw.githubusercontent.com/notofonts/noto-cjk/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf)
 in `work/fonts/sources`. The packer checks both hashes. The derived data in
-the two packs is under the [SIL Open Font License 1.1](OFL.txt). Retain the
+the generated font data is under the [SIL Open Font License 1.1](OFL.txt). Retain the
 notices when distributing these outlines. See the source licenses for
 [Noto Sans](https://github.com/notofonts/noto-fonts/blob/ffebf8c1ee449e544955a7e813c54f9b73848eac/LICENSE)
 and [Noto Sans CJK](https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/LICENSE).
@@ -93,12 +89,12 @@ embedding the new base. The check exercises 165 isolated two-arc loops in
 both Extrude directions, directly and via editable cages, as well as a hole
 and three adjacent two-arc cells. It runs all 797 nonempty base profiles
 through Spline Patch, Sweep, Lathe and Extrude in CAD and Organic modes.
-These checks cover WASM topology, not GPU shading. The candidate needs to
+These checks cover WASM topology. Use the browser tests for GPU shading. The candidate needs to
 infer a plane from the Bézier controls if the anchors alone are collinear.
 
 ## FGP2 format
 
-The [C++23 decoder](../native/src/geometry/spline_font_pack.hpp) borrows
+The [C++23 decoder](../../native/src/geometry/spline_font_pack.hpp) borrows
 a byte span. Validate a directory before searching it. A page borrows its
 inflated data until the selected glyphs are decoded. Each thread keeps at
 most eight inflated pages and 256 decoded glyphs in the lookup cache.
@@ -132,5 +128,5 @@ A knot stores present lengths as unsigned LEB128, incoming first, then the
 required headings in that order. Headings are fractions of one turn in
 8, 10, 14 or 24 bits, little-endian in whole bytes. Incoming handles use
 the negative of the forward direction. See `stepFor` and `lengthUnit` for the
-exact position and length grids. [read_pack.py](../tools/fonts/read_pack.py)
+exact position and length grids. [read_pack.py](read_pack.py)
 is an independent reference reader.

@@ -371,7 +371,7 @@ export async function wasmGeometryBridgeCPU() {
   assert.ok(lod.incidence && lod.parameters.length);
   const jobs = {edges:Uint32Array.of(0),cells:lod.incidence.cells.slice(0,lod.incidence.starts[1])};
   assert.equal(jobs.cells.length,2);
-  const replay = {lod,jobs};
+  const replay = {lod,jobs}, cached = {lod,jobs,parameters:lod.parameters,vertexCount:lod.cageVertIds.length};
   const calls = [
     m => m.fastPatchWirePack(rows,pairs,refs),
     m => m.fastPatchSubdivKey(data,resolved.fills,false,plan),
@@ -379,6 +379,8 @@ export async function wasmGeometryBridgeCPU() {
     m => m.compileFastPatchTopology(data,resolved,planOpts),
     m => m.fastPatchHardEdges(sphere.data,sphere.resolved.fills,lod.edgeMap,lod.edgeSubdivs,
                               lod.edgeVertOffset,lod.edgeEndpoints,replay),
+    m => m.fastPatchHardEdges(sphere.data,sphere.resolved.fills,lod.edgeMap,lod.edgeSubdivs,
+                              lod.edgeVertOffset,lod.edgeEndpoints,cached),
     m => m.compileFastPatchTopology(sphere.data,sphere.resolved,{...planOpts,reuse:replay})
   ];
   for(const run of calls) {
@@ -391,6 +393,39 @@ export async function wasmGeometryBridgeCPU() {
     assert.deepEqual(run(probe.core),expected);
     assert.equal(probe.step,1);
     assert.equal(probe.live.size,0);
+  }
+  const oversized=lod.edgeSubdivs.slice();
+  oversized[0]=0xffffffff;
+  assert.throws(()=>probe.core.fastPatchHardEdges(sphere.data,sphere.resolved.fills,lod.edgeMap,oversized,
+                              lod.edgeVertOffset,lod.edgeEndpoints),/Invalid FastPatch subdivision row/);
+  const stale = {...cached,parameters:new Float64Array(lod.parameters.length).fill(NaN)};
+  assert.throws(()=>probe.core.fastPatchHardEdges(sphere.data,sphere.resolved.fills,lod.edgeMap,lod.edgeSubdivs,
+                              lod.edgeVertOffset,lod.edgeEndpoints,stale),/Invalid FastPatch parameter/);
+  assert.equal(probe.live.size,0);
+  // Grow inside allocation while every edge and incidence row belongs to
+  // the old memory buffer. No packet span may escape the synchronous call.
+  for (const partial of [false,true]) {
+    const rows=[lod.edgeSubdivs,lod.edgeVertOffset,lod.edgeEndpoints,lod.patchHardEdges,
+      lod.incidence.starts,lod.incidence.cells,jobs.cells];
+    const ptr=ex.frame_wasm_alloc(rows.reduce((n,r)=>n+r.byteLength,0));
+    assert.ok(ptr);
+    try {
+      const before=ex.memory.buffer;
+      let at=ptr;
+      const [counts,offsets,ends,hard,starts,cells,dirty]=rows.map(r=>{
+        const view=new Uint32Array(before,at,r.length);
+        view.set(r);
+        at+=r.byteLength;
+        return view;
+      });
+      probe.step=0;
+      const stored=partial?{jobs:{cells:dirty},lod:{incidence:{starts,cells},patchHardEdges:hard}}:null;
+      const result=probe.core.fastPatchHardEdges(sphere.data,sphere.resolved.fills,lod.edgeMap,counts,offsets,ends,stored);
+      assert.notEqual(before,ex.memory.buffer);
+      assert.equal(probe.live.size,0);
+      ex.memory.grow(1);
+      assert.deepEqual(result,lod.patchHardEdges);
+    } finally { ex.frame_wasm_free(ptr); }
   }
   const scratch = ex.frame_wasm_alloc(96);
   try {

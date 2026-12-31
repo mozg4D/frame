@@ -78,15 +78,19 @@ void projectControlBox(Vec3d unitDir,
 // Parameters of the closest points on two finite segments.
 Vec2d closestSegmentParameters(Vec3d p1, Vec3d q1, Vec3d p2, Vec3d q2);
 
-// Borrow the source GPU rows while querying a batch of patch corners.
+// Patch corners borrow GPU rows. A collision query transforms each source
+// vertex once and borrows indices until the end of the simulation step.
 class SurfaceProjector {
     struct Index;
     std::unique_ptr<Index> index_;
 public:
     SurfaceProjector();
     ~SurfaceProjector();
-    bool build(std::span<const Vec3f> vertices, std::span<const u32> indices);
-    u32 nearest(Vec3d p, Vec3d& weights);
+    SurfaceProjector(SurfaceProjector&&) noexcept;
+    bool build(std::span<const Vec3f> vertices, std::span<const u32> indices,
+               const Mat4d* toLocal = nullptr);
+    u32 nearest(Vec3d p, Vec3d& weights, Vec3d* closest = nullptr);
+    bool resolveContact(Vec3d& point, f64 margin);
 };
 
 struct ClearanceMesh {

@@ -1,5 +1,5 @@
 // Bump with the visible application version for each published runtime release.
-const VERSION='2026 31 dec 23:07',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
+const VERSION='2026 31 dec 23:33',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
 const SHELL=new URL('index.html',ROOT).href;
 const CORE=["index.html","manifest.webmanifest","frame-icon.svg"];
 const EXTRA_ICONS=["frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];
@@ -66,7 +66,7 @@ self.addEventListener('fetch',event=>{
   if(request.mode==='navigate'&&launch&&['viewport','documentation','control','uvedit'].includes(popup)){event.respondWith(popupDocument(popup));return;}
   if(request.mode==='navigate'&&launch){event.respondWith((async()=>{const cache=await caches.open(CACHE);return readCachedShell(cache);})());return;}
   // Models and scenes remain ordinary files; only application resources and visited textures cache.
-  const resource=CORE.some(p=>url.href===local(p))||EXTRA_ICONS.some(p=>url.href===local(p))||['plugins/','models/','textures/','wasm/','fonts/'].some(p=>url.href.startsWith(local(p)));
+  const resource=CORE.some(p=>url.href===local(p))||EXTRA_ICONS.some(p=>url.href===local(p))||url.href===local('font')||['plugins/','models/','textures/'].some(p=>url.href.startsWith(local(p)));
   if(!resource)return;
   event.respondWith((async()=>{const cache=await caches.open(CACHE),cached=await cache.match(request);if(cached)return cached;const response=await download(request);try{await cache.put(request,response.clone());}catch{}return response;})());
 });

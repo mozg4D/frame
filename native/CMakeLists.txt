@@ -467,14 +467,14 @@ add_custom_command(
         --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
         --out-dir "${FRAME_BUNDLE_DIR}"
     DEPENDS "${FRAME_MANIFEST}" ${FRAME_MANIFEST_INPUTS} frame_hub
-        "${CMAKE_CURRENT_SOURCE_DIR}/../fonts/cjk.fgp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../font"
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
     COMMENT "Packing embedded shaders, Agility SDK, stock assets, icon and Frame Hub"
     VERBATIM
 )
 add_custom_target(frame_bundle_gen DEPENDS "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}")
 set_source_files_properties("${FRAME_BUNDLE_RC}" PROPERTIES OBJECT_DEPENDS
-    "${FRAME_BUNDLE_BIN};${FRAME_BUNDLE_ICO};${CMAKE_CURRENT_SOURCE_DIR}/../fonts/cjk.fgp")
+    "${FRAME_BUNDLE_BIN};${FRAME_BUNDLE_ICO};${CMAKE_CURRENT_SOURCE_DIR}/../font")
 
 add_custom_command(
     OUTPUT "${FRAME_MODULES_BIN}"

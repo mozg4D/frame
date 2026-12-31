@@ -313,15 +313,15 @@ set(CORE_IO_EXPORTS
     _frame_wasm_fast_patch_compile
     _frame_wasm_fast_patch_plan_header
     _frame_wasm_fast_patch_plan_free
-    _frame_wasm_fast_patch_hard_edges
+    _frame_wasm_fast_patch_hard_edges_v2
     _frame_wasm_fast_patch_subdiv_key
     _frame_wasm_uv_unwrap_mesh
     _frame_wasm_uv_unwrap_cells
     _frame_wasm_uv_transform
     _frame_wasm_uv_cell_stats
     _frame_wasm_material_profiles
-    _frame_wasm_glb_project
-    _frame_wasm_glb_plans
+    _frame_wasm_glb_writer
+    _frame_wasm_glb_stream
     _frame_wasm_glb_pixels
     _frame_wasm_material_validate_v1
     _frame_wasm_material_tags_plan_v1
@@ -347,6 +347,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_organic_edge_density_pack
     _frame_wasm_spline_primitive
     _frame_wasm_spline_font_control_bytes
+    _frame_wasm_spline_font_needed
     _frame_wasm_spline_font_install
     _frame_wasm_ui_name_tip
     _frame_wasm_ui_icons
@@ -427,6 +428,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_anim_apply_psr_v1
     _frame_wasm_anim_timed_graph_v1
     _frame_wasm_curves_dependency
+    _frame_wasm_curves_fit
+    _frame_wasm_curves_motion
+    _frame_wasm_curves_grid
     _frame_wasm_curves_value_bounds
     _frame_wasm_curves_view_v1
     _frame_wasm_physics_plan_v1

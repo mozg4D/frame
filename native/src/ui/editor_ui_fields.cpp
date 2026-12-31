@@ -290,12 +290,7 @@ void EditorUi::setCurvesViewFromApi(const SceneStore& scene,
     }
     if (fit || open) {
         curvesFitRequested_ = true;
-        curves2dPan_        = {0.0f, 0.0f};
-        curves2dZoom_       = 1.0f;
-        curves3dYaw_        = 0.65f;
-        curves3dPitch_      = 0.55f;
-        curves3dDist_       = 3.1f;
-        curves3dPan_        = {0.0f, 0.0f};
+        curvesDisplay_      = {};
     }
 }
 
@@ -327,9 +322,9 @@ bool EditorUi::getCurvesStateForApi(const SceneStore& scene,
         }
     }
 
-    const auto& tl = scene.animation().timeline();
-    if (effMode == 0u) {
-        outSamples = static_cast<u32>(collectCurvesSampleFrames(visible, tl.startFrame, tl.endFrame).size());
+    if (!showCurves_ || effMode == 0u) {
+        // Time renders tracks directly. Only dependency views have sampled plots.
+        outSamples = 0u;
         outTriangles = 0u;
     } else {
         const auto plot = anim::curvesDependency(*visible[outAxes[0]], *visible[outAxes[1]],

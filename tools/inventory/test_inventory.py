@@ -1187,6 +1187,9 @@ class InventoryTests(unittest.TestCase):
                   'frame_wasm_anim_timeline_v1',
                   'frame_wasm_anim_apply_psr_v1',
                   'frame_wasm_anim_timed_graph_v1',
+                  'frame_wasm_curves_fit',
+                  'frame_wasm_curves_grid',
+                  'frame_wasm_curves_motion',
                   'frame_wasm_curves_view_v1']
         aproof = require_anim_edit_links(a_pc, a_web, a_objs, set(a_abis), a_abis, set(a_abis))
         self.assertEqual(aproof['wasmExports'], a_abis)

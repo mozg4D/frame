@@ -133,7 +133,7 @@ void CurvePlot::normalizeAndTriangulate(u32 dimensions) {
             b.lo = std::min(b.lo, p.value[i]);
             b.hi = std::max(b.hi, p.value[i]);
         }
-        b.span = b.hi - b.lo > 1e-12 ? b.hi - b.lo : std::max(1., std::abs(b.lo) * .1);
+        b.span = b.hi > b.lo ? b.hi - b.lo : std::max(1., std::abs(b.lo) * .1);
         for (auto& p : points) p.unit[i] = b.unit(p.value[i]);
     }
     if (dimensions == 3 && points.size() >= 3) triangulate(points, triangles);

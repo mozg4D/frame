@@ -51,13 +51,14 @@ public:
     static u32 pixelSize(f32 px) { return static_cast<u32>(std::round(std::clamp(px,8.f,72.f))); }
     static f32 monoAdvance(u32 cp,u32 px) {
         if (cp==0x200d || (cp>=0xfe00 && cp<=0xfe0f) || (cp>=0xe0100 && cp<=0xe01ef)) return 0;
-        return (spline_font::supplementaryScript(cp)?2.f:cp=='\t'?4.f:1.f)*std::round(f32(px)*8/14);
+        return (spline_font::wideCell(cp)?2.f:cp=='\t'?4.f:1.f)*std::round(f32(px)*8/14);
     }
     static u32 nextUtf8(std::string_view s, size_t& pos) { return spline_font::nextUtf8(s,pos); }
 
     const GlyphInfo& getGlyph(u32 cp, FontKind font, u32 px);
     Vec2f measureUtf8(std::string_view s, FontKind font, f32 px);
     void clear();
+    bool needsSupplement() const { return missingSupplement_; }
     void beginFrame() { if (pages_.size()>8) clear(); }
     std::vector<Page>& pages() { return pages_; }
 
@@ -87,6 +88,7 @@ public:
     }
 
 private:
+    bool missingSupplement_ = false;
     GlyphInfo rasterize(u32 cp, FontKind font, u32 px);
     std::vector<Page> pages_;
     u32 x_ = 1, y_ = 1, h_ = 0;

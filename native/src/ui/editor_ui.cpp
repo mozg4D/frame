@@ -44,13 +44,8 @@ void EditorUi::resetForNewScene() {
     curvesViewMode_      = 0u;
     curvesAxisIdx_       = {0u, 1u, 2u};
     curvesFitRequested_  = true;
-    curvesValBoundsInit_ = false;
-    curves2dPan_         = {0.0f, 0.0f};
-    curves2dZoom_        = 1.0f;
-    curves3dYaw_         = 0.65f;
-    curves3dPitch_       = 0.55f;
-    curves3dDist_        = 3.1f;
-    curves3dPan_         = {0.0f, 0.0f};
+    curvesDisplay_       = {};
+    curvesSuppressContext_ = false;
     curvesDragMoved_     = false;
     curvesDragCopied_    = false;
     curvesMarqueeActive_ = false;

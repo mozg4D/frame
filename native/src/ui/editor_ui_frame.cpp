@@ -1,6 +1,5 @@
 #include "geometry/ui_tooltip.hpp"
 #include "geometry/ui_menu.hpp"
-#include "editor/animation_edit.hpp"
 #include "editor/component_selection.hpp"
 #include "editor/material_edit.hpp"
 #include "editor/ungroup.hpp"
@@ -1006,8 +1005,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
             } else if (input.keyPressed == 'F') {
                 curvesFitRequested_ = true;
-                curves2dPan_ = {0.0f, 0.0f}; curves2dZoom_ = 1.0f;
-                curves3dYaw_ = 0.65f; curves3dPitch_ = 0.55f; curves3dDist_ = 3.1f; curves3dPan_ = {0.0f, 0.0f};
+                curvesDisplay_ = {};
             } else if (input.keyPressed == VK_ESCAPE && curvesDragKind_ == 0u) {
                 curvesMultiSel_.clear();
                 curvesSelTrack_ = -1;
@@ -3910,31 +3908,23 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 pb.borderColor         = active ? palette::kBorderActive : packRgba8(0x44, 0x44, 0x44, 255);
                 pb.interactive         = true;
                 pb.blocksViewportInput = true;
+                pb.clipChildren        = true;
+                if (txtCol) pb.justify = Justify::Start;
                 uiTree.beginBox(pb, act);
                 const u32 tc = (txtCol != 0u) ? txtCol : (active ? packRgba8(255, 255, 255, 255) : palette::kTextEdit);
                 uiTree.addText(lbl, FontKind::Mono, 11.0f, tc);
                 uiTree.endBox();
             };
             if (curvesViewMode_ >= 1u) {
-                auto pillLbl = [](const std::string& s) -> std::string {
-                    const size_t dotPos = s.find('.');
-                    std::string out = (dotPos != std::string::npos && s.size() > 11u) ? s.substr(dotPos + 1u) : s;
-                    if (out.size() > 11u) {
-                        size_t cut = 11u;
-                        while (cut > 0u && (static_cast<u8>(out[cut]) & 0xC0u) == 0x80u) --cut;
-                        out.resize(cut);
-                    }
-                    return out;
-                };
                 u32 normAx[3]{0u, 1u, 2u};
                 editor::anim_edit::normalizeDepAxes(visibleChannels, curvesViewMode_, std::span<const u32>(curvesAxisIdx_), normAx);
                 const u32 ax0 = normAx[0];
                 const u32 ax1 = normAx[1];
-                emitModePill("X:" + pillLbl(visCurveLabels[ax0]), kActCurvesAxisX, false, palette::kAxisX);
-                emitModePill("Y:" + pillLbl(visCurveLabels[ax1]), kActCurvesAxisY, false, palette::kAxisY);
+                emitModePill("X:" + visCurveLabels[ax0], kActCurvesAxisX, false, palette::kAxisX);
+                emitModePill("Y:" + visCurveLabels[ax1], kActCurvesAxisY, false, palette::kAxisY);
                 if (curvesViewMode_ == 2u && visibleChannels >= 3u) {
                     const u32 ax2 = normAx[2];
-                    emitModePill("Z:" + pillLbl(visCurveLabels[ax2]), kActCurvesAxisZ, false, palette::kAxisZ);
+                    emitModePill("Z:" + visCurveLabels[ax2], kActCurvesAxisZ, false, palette::kAxisZ);
                 }
             }
             emitModePill("Time", kActCurvesMode1D, curvesViewMode_ == 0u);
@@ -4401,11 +4391,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         const f32 plotBottom = std::max(cr.y, cr.w - trackH);
         const Vec4f plotR{cr.x, cr.y, cr.z, plotBottom};
         const Vec4f trackR{cr.x, plotBottom, cr.z, cr.w};
-        // At high magnification adjacent ticks may round to the same binary64 value.
-        const auto nextTick = [](f64 x, f64 step) {
-            const f64 next = x + step;
-            return next > x && std::isfinite(next) ? next : std::numeric_limits<f64>::quiet_NaN();
-        };
+        namespace ae = editor::anim_edit;
         const bool hasPlotArea = (plotBottom - cr.y) > 2.0f * sc;
 
         std::vector<std::string> visLabels;
@@ -4418,167 +4404,116 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             if (ti < allTracks.size()) visTrackIndices.push_back(ti);
         }
         const u32 nVis = static_cast<u32>(visTrackIndices.size());
-        if (nVis < 2u && curvesViewMode_ != 0u) curvesViewMode_ = 0u;
-        else if (nVis < 3u && curvesViewMode_ == 2u) curvesViewMode_ = 1u;
-
-        // Fit / initialize Time view window [curvesViewF0_, curvesViewF1_] and value bounds
-        if (curvesFitRequested_ || !curvesValBoundsInit_ || curvesViewF1_ <= curvesViewF0_ + 1e-4) {
+        if (curvesFitRequested_) {
             f64 minF = tl.startFrame, maxF = tl.endFrame;
             f64 minV = std::numeric_limits<f64>::infinity(), maxV = -minV;
-            if (!visTrackIndices.empty()) {
-                f64 kMinF = 1e30, kMaxF = -1e30;
-                for (size_t ti : visTrackIndices) {
-                    const auto& track = allTracks[ti];
-                    if (track.keys.empty()) continue;
-                    kMinF = std::min(kMinF, track.keys.front().frame);
-                    kMaxF = std::max(kMaxF, track.keys.back().frame);
-                    f64 lo = std::numeric_limits<f64>::infinity(), hi = -lo;
-                        track.extendValueBounds(lo, hi);
-                        minV = std::min(minV, plotValue(track, lo));
-                        maxV = std::max(maxV, plotValue(track, hi));
-                }
-                if (kMaxF >= kMinF) {
-                    minF = std::min(tl.startFrame, kMinF);
-                    maxF = std::max(tl.endFrame, kMaxF);
-                }
+            for (size_t ti : visTrackIndices) {
+                const auto& track = allTracks[ti];
+                if (track.keys.empty()) continue;
+                minF = std::min(minF, track.keys.front().frame);
+                maxF = std::max(maxF, track.keys.back().frame);
+                f64 lo = std::numeric_limits<f64>::infinity(), hi = -lo;
+                track.extendValueBounds(lo, hi);
+                minV = std::min(minV, plotValue(track, lo));
+                maxV = std::max(maxV, plotValue(track, hi));
             }
-            const f64 padF = std::max(1.0, (maxF - minF) * 0.03);
-            curvesViewF0_ = minF - padF;
-            curvesViewF1_ = maxF + padF;
-            if (maxV < minV) { minV = -1.0; maxV = 1.0; }
-            if (std::abs(maxV - minV) < 1e-4) { minV -= 1.0; maxV += 1.0; }
-            curvesValCenter_     = 0.5 * minV + 0.5 * maxV;
-            curvesValHalfSpan_   = std::clamp((0.5 * maxV - 0.5 * minV) * 1.22,
-                std::max(1e-3, 4.0 * std::numeric_limits<f64>::epsilon() * std::abs(curvesValCenter_)),
-                std::numeric_limits<f64>::max());
-            curvesValBoundsInit_ = true;
-            curvesFitRequested_  = false;
+            curvesDisplay_.time = {ae::fitCurveRange({minF, maxF}, ae::CurveAxis::Frame),
+                                   ae::fitCurveRange({minV, maxV}, ae::CurveAxis::Value)};
+            curvesDisplay_.dependency[0] = {0, 0};
+            curvesFitRequested_ = false;
         }
 
-        const f64 viewSpanF = std::max(curvesViewF1_ - curvesViewF0_, 1e-3);
-        const f64 minV      = curvesValCenter_ - curvesValHalfSpan_;
-        const f64 maxV      = curvesValCenter_ + curvesValHalfSpan_;
+        const f32 inset     = curvesViewMode_ == 0 ? 4.0f * sc : 0.0f;
         const f32 usableW   = std::max(1.0f, plotR.z - plotR.x);
-        const f32 usableH   = std::max(1.0f, (plotR.w - plotR.y) - 8.0f * sc);
-
-        auto frameToX = [&](f64 f) -> f32 {
-            return plotR.x + static_cast<f32>((f - curvesViewF0_) / viewSpanF) * usableW;
-        };
-        auto xToFrame = [&](f32 x) -> f64 {
-            return curvesViewF0_ + (static_cast<f64>(x - plotR.x) / static_cast<f64>(usableW)) * viewSpanF;
-        };
-        auto valToY = [&](f64 v) -> f32 {
-            const f32 t = static_cast<f32>((v - minV) / std::max(maxV - minV, 1e-9));
-            return plotR.w - 4.0f * sc - t * usableH;
-        };
-        auto yToVal = [&](f32 y) -> f64 {
-            const f64 t = static_cast<f64>((plotR.w - 4.0f * sc) - y) / static_cast<f64>(usableH);
-            return minV + t * (maxV - minV);
-        };
-
-        // Shared MMB / Alt+LMB Pan & RMB-drag Zoom inside plotR
-        if (hasPlotArea && curvesDragKind_ == 0u && !curvesMarqueeActive_ && !menuOpen_ &&
-            insideRect(input.mouseX, input.mouseY, plotR)) {
-            if (input.middleJustPressed || (input.leftJustPressed && input.altDown)) {
-                curvesDragKind_    = 6u;
-                curvesDragStartPxX_ = input.mouseX;
-                curvesDragStartPxY_ = input.mouseY;
-                curvesPanStartF0_  = curvesViewF0_;
-                curvesPanStartF1_  = curvesViewF1_;
-                curvesPanStartVC_  = curvesValCenter_;
-                curvesPanStartVH_  = curvesValHalfSpan_;
-                curvesPanStart2d_  = curves2dPan_;
-                curvesPanStart3d_  = curves3dPan_;
-            } else if (input.rightJustPressed && input.altDown) {
-                curvesDragKind_    = 7u;
-                curvesDragStartPxX_ = input.mouseX;
-                curvesDragStartPxY_ = input.mouseY;
-                curvesPanStartF0_  = curvesViewF0_;
-                curvesPanStartF1_  = curvesViewF1_;
-                curvesPanStartVC_  = curvesValCenter_;
-                curvesPanStartVH_  = curvesValHalfSpan_;
-                curvesZoomStart2d_ = curves2dZoom_;
-                curvesZoomStart3d_ = curves3dDist_;
+        const f32 usableH   = std::max(1.0f, plotR.w - plotR.y - 2 * inset);
+        if (input.rightJustPressed) curvesSuppressContext_ = false;
+        const bool pressInPlot = insideRect(input.pressStartX, input.pressStartY, plotR);
+        const bool pressInTrack = insideRect(input.pressStartX, input.pressStartY, trackR);
+        const bool canNavigate = !menuOpen_ && !input.focusLost && !curvesMarqueeActive_;
+        if (canNavigate && !curvesDragKind_ && !uiTree.pressedAction() && !uiTree.hoveredAction() &&
+            ((hasPlotArea && pressInPlot) || (pressInTrack && !curvesViewMode_))) {
+            const bool pan = input.middleJustPressed || (input.leftJustPressed && input.altDown && pressInPlot);
+            const bool orbit = input.leftJustPressed && curvesViewMode_ == 2u && !input.altDown;
+            if (pan || orbit || input.rightJustPressed) {
+                curvesDragKind_ = pan ? 6u : orbit ? 5u : 7u;
+                curvesDragStartPxX_ = input.pressStartX;
+                curvesDragStartPxY_ = input.pressStartY;
+                curvesGestureStart_ = curvesDisplay_;
+                curvesGestureMiddle_ = input.middleJustPressed;
+                curvesDragMoved_ = false;
             }
         }
-        if (curvesDragKind_ == 6u) {
-            if (input.middleDown || input.leftDown) {
-                const f32 dx = input.mouseX - curvesDragStartPxX_;
-                const f32 dy = input.mouseY - curvesDragStartPxY_;
-                if (curvesViewMode_ == 0u) {
-                    const f64 dF = -(static_cast<f64>(dx) / static_cast<f64>(usableW)) * (curvesPanStartF1_ - curvesPanStartF0_);
-                    const f64 dV =  (static_cast<f64>(dy) / static_cast<f64>(usableH)) * (curvesPanStartVH_ * 2.0);
-                    curvesViewF0_    = curvesPanStartF0_ + dF;
-                    curvesViewF1_    = curvesPanStartF1_ + dF;
-                    curvesValCenter_ = curvesPanStartVC_ + dV;
-                } else if (curvesViewMode_ == 1u) {
-                    curves2dPan_ = {curvesPanStart2d_.x + dx, curvesPanStart2d_.y + dy};
-                } else {
-                    curves3dPan_ = {curvesPanStart3d_.x + dx, curvesPanStart3d_.y + dy};
-                }
+        if (curvesDragKind_ >= 5u && curvesDragKind_ <= 7u) {
+            const bool zoom = curvesDragKind_ == 7u;
+            const bool held = zoom ? input.rightDown : curvesGestureMiddle_ ? input.middleDown : input.leftDown;
+            const bool released = zoom ? input.rightJustReleased :
+                curvesGestureMiddle_ ? input.middleJustReleased : input.leftJustReleased;
+            if (!canNavigate || input.keyPressed == VK_ESCAPE || (!held && !released)) {
+                curvesDisplay_ = curvesGestureStart_;
+                curvesSuppressContext_ = zoom;
+                curvesDragKind_ = 0;
             } else {
-                curvesDragKind_ = 0u;
-            }
-        } else if (curvesDragKind_ == 7u) {
-            if (input.rightDown) {
-                const f64 zoomFactor = std::exp(static_cast<f64>((input.mouseY - curvesDragStartPxY_) - (input.mouseX - curvesDragStartPxX_)) * 0.008);
-                if (curvesViewMode_ == 0u) {
-                    const f64 cF = 0.5 * (curvesPanStartF0_ + curvesPanStartF1_);
-                    const f64 hF = std::clamp(0.5 * (curvesPanStartF1_ - curvesPanStartF0_) * zoomFactor, 0.5, TimelineState::maxExactFrame);
-                    curvesViewF0_      = cF - hF;
-                    curvesViewF1_      = cF + hF;
-                    curvesValHalfSpan_ = std::clamp(curvesPanStartVH_ * zoomFactor, 1e-4, std::numeric_limits<f64>::max());
-                } else if (curvesViewMode_ == 1u) {
-                    curves2dZoom_ = std::clamp(curvesZoomStart2d_ / static_cast<f32>(zoomFactor), 0.1f, 50.0f);
-                } else {
-                    curves3dDist_ = std::clamp(curvesZoomStart3d_ * static_cast<f32>(zoomFactor), 1.3f, 20.0f);
+                const f64 dx = (input.mouseX - curvesDragStartPxX_) / sc;
+                const f64 dy = (input.mouseY - curvesDragStartPxY_) / sc;
+                curvesDragMoved_ |= std::hypot(dx, dy) >= 6.;
+                if (curvesDragMoved_) {
+                    const auto g = zoom ? ae::CurveGesture::Zoom :
+                        curvesDragKind_ == 5u ? ae::CurveGesture::Orbit : ae::CurveGesture::Pan;
+                    curvesDisplay_ = curvesGestureStart_;
+                    ae::moveCurves({curvesViewMode_, g, curvesDragStartPxY_ >= plotBottom, false, false,
+                        usableW / sc, usableH / sc, (curvesDragStartPxX_ - plotR.x) / sc,
+                        (curvesDragStartPxY_ - plotR.y - inset) / sc, dx, dy},
+                        curvesViewMode_ ? curvesDisplay_.dependency : curvesDisplay_.time, &curvesDisplay_.orbit);
+                    if (zoom) curvesSuppressContext_ = true;
                 }
-            } else {
-                curvesDragKind_ = 0u;
+                if (released) curvesDragKind_ = 0;
             }
         }
+        const auto& [time, values] = curvesDisplay_.time;
+        const f64 viewSpanF = time.hi - time.lo, minV = values.lo, maxV = values.hi;
+        auto frameToX = [&](f64 f) { return plotR.x + static_cast<f32>(time.unit(f) * usableW); };
+        auto xToFrame = [&](f32 x) { return time.value((static_cast<f64>(x) - plotR.x) / usableW); };
+        auto valToY = [&](f64 v) { return plotR.w - inset - static_cast<f32>(values.unit(v) * usableH); };
+        auto yToVal = [&](f32 y) { return values.value((static_cast<f64>(plotR.w) - inset - y) / usableH); };
 
         if (hasPlotArea && curvesViewMode_ == 0u) {
-            // --- Time Mode v(t) Interactive Bezier / Linear / Step Curve Editor ---
-            const f64 stepF = std::max(1.0, niceGridStep(viewSpanF, std::max(4.0, static_cast<f64>(usableW) / (72.0 * sc))));
-            const f64 firstGF = std::ceil(curvesViewF0_ / stepF) * stepF;
-            for (f64 gf = firstGF; gf <= curvesViewF1_ + 1e-6; gf = nextTick(gf, stepF)) {
-                const f32 gx = std::round(frameToX(gf)) + 0.5f;
+            auto grid = ae::curveGrid(time, ae::CurveAxis::Frame, usableW / sc);
+            for (ae::CurveTick tick; grid.next(tick); ) {
+                const f32 gx = std::round(frameToX(tick.value)) + .5f;
                 uiRenderer.pushLine({gx, plotR.y}, {gx, plotR.w}, plotR, 1.0f, packRgba8(0x21, 0x21, 0x21, 255));
             }
-            const f64 stepV = niceGridStep(maxV - minV, std::max(3.0, static_cast<f64>(usableH) / (36.0 * sc)));
-            const f64 firstGV = std::ceil(minV / stepV) * stepV;
-            for (f64 gv = firstGV; gv <= maxV + 1e-9; gv = nextTick(gv, stepV)) {
-                const f32 gy = std::round(valToY(gv)) + 0.5f;
-                const bool isZero = std::abs(gv) <= stepV * 1e-4;
+            grid = ae::curveGrid(values, ae::CurveAxis::Value, usableH / sc);
+            for (ae::CurveTick tick; grid.next(tick); ) {
+                const f64 gv = tick.value;
+                const f32 gy = std::round(valToY(gv)) + .5f;
+                const bool isZero = gv == 0;
                 uiRenderer.pushLine({plotR.x, gy}, {plotR.z, gy}, plotR, 1.0f,
                                     isZero ? packRgba8(0x30, 0x30, 0x30, 255) : packRgba8(0x1E, 0x1E, 0x1E, 255));
-                if (usableH > 40.0f * sc) {
+                if (tick.label && usableH > 40.0f * sc) {
                     uiRenderer.pushText(fmtCompact(isZero ? 0.0 : gv, 3), plotR.x + 4.0f * sc, gy - 11.0f * sc,
                                         plotR, FontKind::Mono, 10.0f * sc, packRgba8(0x78, 0x78, 0x78, 255));
                 }
             }
 
             if (!visTrackIndices.empty()) {
-                // Click hit-testing inside plotR: Ctrl+click insert key, tangent handles, keyframes, else marquee/playhead
-                if (input.leftJustPressed && !input.altDown && insideRect(input.mouseX, input.mouseY, plotR) && !menuOpen_ && curvesDragKind_ == 0u) {
+                // Keep the insertion anchored to the original track even if
+                // Ctrl is released before the mouse. A drag or blur cancels.
+                if (input.leftJustPressed && !input.altDown && pressInPlot && !uiTree.pressedAction() &&
+                    !menuOpen_ && !input.focusLost && curvesDragKind_ == 0u) {
                     bool hitSomething = false;
                     if (input.ctrlDown) {
-                        // Ctrl+Click near a curve inserts a keyframe at that frame/value with Undo!
-                        const f64 clickF = std::clamp(std::round(xToFrame(input.mouseX)), tl.startFrame, tl.endFrame);
-                        f32 bestD = 12.0f * sc;
-                        size_t bestTi = kInvalidU32;
-                        f64 bestVal = 0.0;
+                        const f64 frame = std::clamp(std::round(xToFrame(input.pressStartX)), tl.startFrame, tl.endFrame);
+                        f32 nearest = 12.f * sc;
                         for (size_t ti : visTrackIndices) {
-                            const f64 ev = plotValue(allTracks[ti], allTracks[ti].evaluate(clickF));
-                            const f32 d = std::abs(input.mouseY - valToY(ev));
-                            if (d <= bestD) { bestD = d; bestTi = ti; bestVal = ev; }
-                        }
-                        if (bestTi != kInvalidU32 && bestTi < allTracks.size()) {
-                            const auto& tr = allTracks[bestTi];
-                            scene.animation().insertChannelKeyDeCasteljauWithUndo(
-                                scene, tr.targetGuid, tr.channel, clickF, std::nullopt, tr.propertyPath);
-                            hitSomething = true;
+                            const auto& tr = allTracks[ti];
+                            const f32 distance = std::abs(input.pressStartY - valToY(plotValue(tr, tr.evaluate(frame))));
+                            if (distance <= nearest) {
+                                nearest = distance;
+                                curvesPressTarget_ = {tr.targetGuid, tr.channel, tr.propertyPath, {}};
+                                curvesDragKind_ = 9;
+                                curvesDragStartFrame_ = frame;
+                                hitSomething = true;
+                            }
                         }
                     }
                     if (!hitSomething && curvesSelTrack_ >= 0 && static_cast<size_t>(curvesSelTrack_) < allTracks.size()) {
@@ -4635,7 +4570,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         curvesMarqueeStartX_ = input.mouseX;
                         curvesMarqueeStartY_ = input.mouseY;
                         if (!input.shiftDown) curvesMultiSel_.clear();
-                    } else if (curvesDragKind_ != 0u) {
+                    } else if (curvesDragKind_ >= 1u && curvesDragKind_ <= 3u) {
                         curvesDragStartFrame_ = xToFrame(input.mouseX);
                         curvesDragStartVal_   = yToVal(input.mouseY);
                         curvesDragStartPxX_   = input.mouseX;
@@ -4786,18 +4721,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     const f32 lw  = 1.6f * sc;
 
                     // Pre-first and post-last flat extrapolation spans
-                    if (tr.keys.front().frame > curvesViewF0_) {
+                    if (tr.keys.front().frame > time.lo) {
                         const f32 y0 = valToY(plotValue(tr, tr.keys.front().value));
                         uiRenderer.pushLine({plotR.x, y0}, {frameToX(tr.keys.front().frame), y0}, plotR, lw * 0.8f, col);
                     }
-                    if (tr.keys.back().frame < curvesViewF1_) {
+                    if (tr.keys.back().frame < time.hi) {
                         const f32 y1 = valToY(plotValue(tr, tr.keys.back().value));
                         uiRenderer.pushLine({frameToX(tr.keys.back().frame), y1}, {plotR.z, y1}, plotR, lw * 0.8f, col);
                     }
                     for (size_t ki = 0; ki + 1 < tr.keys.size(); ++ki) {
                         const auto& k0 = tr.keys[ki];
                         const auto& k1 = tr.keys[ki + 1];
-                        if (k1.frame < curvesViewF0_ || k0.frame > curvesViewF1_) continue;
+                        if (k1.frame < time.lo || k0.frame > time.hi) continue;
                         const auto mode = k0.segmentModeTo(k1);
                         if (mode == InterpMode::Step) {
                             const Vec2f p0{frameToX(k0.frame), valToY(plotValue(tr, k0.value))};
@@ -4809,11 +4744,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             uiRenderer.pushLine({frameToX(k0.frame), valToY(plotValue(tr, k0.value))},
                                                 {frameToX(k1.frame), valToY(plotValue(tr, k1.value))}, plotR, lw, col);
                         } else {
-                            const f32 segPx = std::abs(frameToX(k1.frame) - frameToX(k0.frame));
-                            const u32 segSteps = static_cast<u32>(std::clamp(std::lround(segPx / (3.0f * sc)), 12l, 64l));
-                            Vec2f prev{frameToX(k0.frame), valToY(plotValue(tr, k0.value))};
-                            for (u32 s = 1; s <= segSteps; ++s) {
-                                const f64 f = k0.frame + (k1.frame - k0.frame) * (static_cast<f64>(s) / static_cast<f64>(segSteps));
+                            // Subdivide only the visible interval. Zooming into a long
+                            // segment no longer samples its off-screen tails.
+                            const f64 from = std::max(time.lo, k0.frame), to = std::min(time.hi, k1.frame);
+                            const f64 pixels = std::abs(frameToX(to) - frameToX(from));
+                            const u32 steps = static_cast<u32>(std::max(12., std::ceil(pixels / (3. * sc))));
+                            Vec2f prev{frameToX(from), valToY(plotValue(tr, tr.evaluate(from)))};
+                            for (u32 step = 1; step <= steps; ++step) {
+                                const f64 f = std::lerp(from, to, static_cast<f64>(step) / steps);
                                 const Vec2f pt{frameToX(f), valToY(plotValue(tr, tr.evaluate(f)))};
                                 uiRenderer.pushLine(prev, pt, plotR, lw, col);
                                 prev = pt;
@@ -4873,41 +4811,35 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const auto point2 = [&](size_t i) { return Vec2d{plotValue(trX, samples[i].value[0]), plotValue(trY, samples[i].value[1])}; };
             const f64 mnX = plotValue(trX, plot.bounds[0].lo), mxX = plotValue(trX, plot.bounds[0].hi);
             const f64 mnY = plotValue(trY, plot.bounds[1].lo), mxY = plotValue(trY, plot.bounds[1].hi);
-            const f64 spanX = std::max(mxX - mnX, 1e-3);
-            const f64 spanY = std::max(mxY - mnY, 1e-3);
-            const f64 midX  = 0.5 * (mnX + mxX);
-            const f64 midY  = 0.5 * (mnY + mxY);
-            const f32 cw    = std::max(1.0f, plotR.z - plotR.x);
-            const f32 ch    = std::max(1.0f, plotR.w - plotR.y);
-            const f32 cx    = (plotR.x + plotR.z) * 0.5f + curves2dPan_.x;
-            const f32 cy    = (plotR.y + plotR.w) * 0.5f + curves2dPan_.y;
-            const f64 scaleX = ((cw - 56.0f * sc) / spanX) * static_cast<f64>(curves2dZoom_);
-            const f64 scaleY = ((ch - 44.0f * sc) / spanY) * static_cast<f64>(curves2dZoom_);
-            auto toPx2D = [&](Vec2d q) -> Vec2f {
-                return {cx + static_cast<f32>((q.x - midX) * scaleX),
-                        cy - static_cast<f32>((q.y - midY) * scaleY)};
-            };
-            auto pxTo2D = [&](f32 px, f32 py) -> Vec2d {
-                return {midX + static_cast<f64>(px - cx) / std::max(scaleX, 1e-6),
-                        midY - static_cast<f64>(py - cy) / std::max(scaleY, 1e-6)};
-            };
-
-            // Adaptive 2D grid + tick labels
-            const Vec2d visLo = pxTo2D(plotR.x, plotR.w);
-            const Vec2d visHi = pxTo2D(plotR.z, plotR.y);
-            const f64 gxStep = niceGridStep(visHi.x - visLo.x, std::max(3.0, cw / (84.0 * sc)));
-            const f64 gyStep = niceGridStep(visHi.y - visLo.y, std::max(3.0, ch / (42.0 * sc)));
-            for (f64 gx = std::ceil(visLo.x / gxStep) * gxStep; gx <= visHi.x + gxStep * 1e-4; gx = nextTick(gx, gxStep)) {
-                const f32 px = std::round(toPx2D({gx, midY}).x) + 0.5f;
-                const bool z0 = std::abs(gx) <= gxStep * 1e-4;
-                uiRenderer.pushLine({px, plotR.y}, {px, plotR.w}, plotR, 1.0f, z0 ? packRgba8(0x36, 0x36, 0x36, 255) : packRgba8(0x20, 0x20, 0x20, 255));
-                uiRenderer.pushText(fmtCompact(z0 ? 0.0 : gx, 3), px + 2.0f * sc, plotR.w - 13.0f * sc, plotR, FontKind::Mono, 10.0f * sc, packRgba8(0x88, 0x88, 0x88, 255));
+            auto& [xRange, yRange] = curvesDisplay_.dependency;
+            if (!xRange.valid()) {
+                xRange = ae::fitCurveRange({mnX, mxX}, ae::CurveAxis::DepX);
+                yRange = ae::fitCurveRange({mnY, mxY}, ae::CurveAxis::DepY);
             }
-            for (f64 gy = std::ceil(visLo.y / gyStep) * gyStep; gy <= visHi.y + gyStep * 1e-4; gy = nextTick(gy, gyStep)) {
-                const f32 py = std::round(toPx2D({midX, gy}).y) + 0.5f;
-                const bool z0 = std::abs(gy) <= gyStep * 1e-4;
-                uiRenderer.pushLine({plotR.x, py}, {plotR.z, py}, plotR, 1.0f, z0 ? packRgba8(0x36, 0x36, 0x36, 255) : packRgba8(0x20, 0x20, 0x20, 255));
-                uiRenderer.pushText(fmtCompact(z0 ? 0.0 : gy, 3), plotR.x + 4.0f * sc, py - 11.0f * sc, plotR, FontKind::Mono, 10.0f * sc, packRgba8(0x88, 0x88, 0x88, 255));
+            const ae::CurvePlane plane{xRange, yRange, usableW, usableH};
+            auto toPx2D = [&](Vec2d q) -> Vec2f {
+                const auto p = plane.project(q);
+                return {plotR.x + static_cast<f32>(p.x), plotR.y + static_cast<f32>(p.y)};
+            };
+            auto pxTo2D = [&](f32 px, f32 py) {
+                return plane.unproject({px - plotR.x, py - plotR.y});
+            };
+            const auto axisColor = [](const ae::CurveTick& tick) {
+                return tick.value == 0 ? packRgba8(0x3A, 0x3A, 0x3A) : packRgba8(0x22, 0x22, 0x22);
+            };
+            auto grid = ae::curveGrid(xRange, ae::CurveAxis::DepX, usableW / sc);
+            for (ae::CurveTick tick; grid.next(tick); ) {
+                const f32 px = std::round(plotR.x + static_cast<f32>(tick.pixel * sc)) + .5f;
+                uiRenderer.pushLine({px, plotR.y}, {px, plotR.w}, plotR, 1.f, axisColor(tick));
+                if (tick.label) uiRenderer.pushText(fmtCompact(tick.value, 3), px + 2.f * sc, plotR.w - 13.f * sc,
+                    plotR, FontKind::Mono, 10.f * sc, packRgba8(0x88, 0x88, 0x88));
+            }
+            grid = ae::curveGrid(yRange, ae::CurveAxis::DepY, usableH / sc);
+            for (ae::CurveTick tick; grid.next(tick); ) {
+                const f32 py = std::round(plotR.w - static_cast<f32>(tick.pixel * sc)) + .5f;
+                uiRenderer.pushLine({plotR.x, py}, {plotR.z, py}, plotR, 1.f, axisColor(tick));
+                if (tick.label) uiRenderer.pushText(fmtCompact(tick.value, 3), plotR.x + 4.f * sc, py - 11.f * sc,
+                    plotR, FontKind::Mono, 10.f * sc, packRgba8(0x88, 0x88, 0x88));
             }
 
             // Polyline curve
@@ -4919,11 +4851,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             for (const auto& kf : trX.keys) kFrames.push_back(kf.frame);
             for (const auto& kf : trY.keys) kFrames.push_back(kf.frame);
             std::sort(kFrames.begin(), kFrames.end());
-            kFrames.erase(std::unique(kFrames.begin(), kFrames.end(), [](f64 a, f64 b) { return std::abs(a - b) < 1e-4; }), kFrames.end());
+            kFrames.erase(std::unique(kFrames.begin(), kFrames.end()), kFrames.end());
 
             for (f64 kf : kFrames) {
                 const Vec2f kp = toPx2D({plotValue(trX, trX.evaluate(kf)), plotValue(trY, trY.evaluate(kf))});
-                const f32 ks = (curvesDragKind_ == 4u && std::abs(kf - curves2dDragFrame_) < 1e-4) ? (5.0f * sc) : (3.8f * sc);
+                const f32 ks = (curvesDragKind_ == 4u && kf == curves2dDragFrame_) ? (5.0f * sc) : (3.8f * sc);
                 uiRenderer.pushRect({kp.x - ks, kp.y - ks, kp.x + ks, kp.y + ks}, plotR,
                                     palette::kAnimKeyed, 1.0f, palette::kBgBlack, 1.0f);
             }
@@ -4934,7 +4866,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
             // Hover readout & click-to-seek / drag key
             if (insideRect(input.mouseX, input.mouseY, plotR) && !menuOpen_) {
-                f32 bestSampleD = 1e9f;
+                f32 bestSampleD = std::numeric_limits<f32>::infinity();
                 size_t bestSi = 0;
                 for (size_t s = 0; s < samples.size(); ++s) {
                     const Vec2f sp = toPx2D(point2(s));
@@ -4947,7 +4879,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                            "  Y=" + fmtCompact(plotValue(trY, samples[bestSi].value[1]), 3);
                     uiRenderer.pushText(ro, plotR.x + 6.0f * sc, plotR.y + 4.0f * sc, plotR, FontKind::Mono, 11.0f * sc, palette::kTextEdit);
                 }
-                if (input.leftJustPressed && !input.altDown && curvesDragKind_ == 0u) {
+                if (input.leftJustPressed && !input.altDown && !uiTree.pressedAction() && !input.focusLost && pressInPlot && curvesDragKind_ == 0u) {
                     bool hitKey2d = false;
                     for (f64 kf : kFrames) {
                         const Vec2f kp = toPx2D({plotValue(trX, trX.evaluate(kf)), plotValue(trY, trY.evaluate(kf))});
@@ -4963,7 +4895,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }
                     }
                     if (!hitKey2d && bestSampleD <= 18.0f * sc && bestSi < samples.size()) {
-                        scene.animation().scrub(scene, samples[bestSi].frame);
+                        curvesDragKind_ = 10;
+                        curvesDragStartFrame_ = samples[bestSi].frame;
+                        curvesPressTarget_ = {trX.targetGuid, trX.channel, trX.propertyPath, {}};
                     }
                 }
             }
@@ -5012,60 +4946,22 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const AnimationTrack& trZ = allTracks[visTrackIndices[idxZ]];
 
             const auto plot = anim::curvesDependency(trX, trY, &trZ);
-            const auto& samples = plot.points;
-            const auto point3 = [&](size_t i) {
-                const auto& u = samples[i].unit;
-                return Vec3d{u[0] * 2 - 1, u[1] * 2 - 1, u[2] * 2 - 1};
+            const ae::CurveProjector projection(usableW / sc, usableH / sc, curvesDisplay_.orbit);
+            const auto surface = projection.surface(plot);
+            const auto pixel = [&](Vec2d p) -> Vec2f {
+                return {plotR.x + static_cast<f32>(p.x * sc), plotR.y + static_cast<f32>(p.y * sc)};
             };
-
-            const f32 cw = std::max(1.0f, plotR.z - plotR.x);
-            const f32 ch = std::max(1.0f, plotR.w - plotR.y);
-            const f32 cx = (plotR.x + plotR.z) * 0.5f + curves3dPan_.x;
-            const f32 cy = (plotR.y + plotR.w) * 0.5f + curves3dPan_.y;
-            const f64 cY = std::cos(curves3dYaw_), sY = std::sin(curves3dYaw_);
-            const f64 cP = std::cos(curves3dPitch_), sP = std::sin(curves3dPitch_);
-            const f64 camDist = std::clamp(static_cast<f64>(curves3dDist_), 1.3, 20.0);
-            const f64 focalPx = std::min(cw, ch) * 0.85;
-
-            // Map normalized (X, Y, Z=height) -> camera-space (rx, ry, rz) with Z plotted vertically (+up)
-            auto toCam3 = [&](Vec3d n) -> Vec3d {
-                const f64 rx =  n.x * cY - n.y * sY;
-                const f64 rdepth = n.x * sY + n.y * cY;
-                const f64 ry =  n.z * cP - rdepth * sP;
-                const f64 rz =  n.z * sP + rdepth * cP + camDist;
-                return {rx, ry, rz};
-            };
-            auto proj3 = [&](Vec3d n, f64* outDepth = nullptr) -> Vec2f {
-                const Vec3d cam = toCam3(n);
-                const f64 zSafe = std::max(cam.z, 0.25);
-                if (outDepth) *outDepth = zSafe;
-                return {
-                    cx + static_cast<f32>((cam.x / zSafe) * focalPx),
-                    cy - static_cast<f32>((cam.y / zSafe) * focalPx),
-                };
-            };
-
-            // Floor grid at z = -1 and normalized bounding cube [-1, 1]^3
-            const u32 gridCol = packRgba8(0x2A, 0x2D, 0x34, 255);
-            const u32 cubeCol = packRgba8(0x3A, 0x3E, 0x48, 200);
-            for (int gi = -2; gi <= 2; ++gi) {
-                const f64 g = static_cast<f64>(gi) * 0.5;
-                uiRenderer.pushLine(proj3({g, -1.0, -1.0}), proj3({g, 1.0, -1.0}), plotR, 1.0f, gridCol);
-                uiRenderer.pushLine(proj3({-1.0, g, -1.0}), proj3({1.0, g, -1.0}), plotR, 1.0f, gridCol);
+            const auto& box = surface.corners;
+            for (size_t i = 0; i < surface.grid.size(); i += 2)
+                uiRenderer.pushLine(pixel(surface.grid[i]), pixel(surface.grid[i + 1]), plotR,
+                                    1.f, packRgba8(0x2A, 0x2D, 0x34));
+            for (u32 i = 0; i < box.size(); ++i) {
+                for (u32 bit : {1u, 2u, 4u}) {
+                    if (!(i & bit)) uiRenderer.pushLine(pixel(box[i]), pixel(box[i | bit]), plotR,
+                                                        1.f, packRgba8(0x3A, 0x3E, 0x48, 200));
+                }
             }
-            static constexpr std::array<std::pair<Vec3d, Vec3d>, 12> kCubeEdges = {{
-                {{-1,-1,-1},{ 1,-1,-1}}, {{ 1,-1,-1},{ 1, 1,-1}}, {{ 1, 1,-1},{-1, 1,-1}}, {{-1, 1,-1},{-1,-1,-1}},
-                {{-1,-1, 1},{ 1,-1, 1}}, {{ 1,-1, 1},{ 1, 1, 1}}, {{ 1, 1, 1},{-1, 1, 1}}, {{-1, 1, 1},{-1,-1, 1}},
-                {{-1,-1,-1},{-1,-1, 1}}, {{ 1,-1,-1},{ 1,-1, 1}}, {{ 1, 1,-1},{ 1, 1, 1}}, {{-1, 1,-1},{-1, 1, 1}},
-            }};
-            for (const auto& [ea, eb] : kCubeEdges) {
-                uiRenderer.pushLine(proj3(ea), proj3(eb), plotR, 1.0f, cubeCol);
-            }
-            // Colored XYZ axes originating from (-1, -1, -1)
-            const Vec2f axO = proj3({-1.0, -1.0, -1.0});
-            const Vec2f axX = proj3({ 1.05, -1.0, -1.0});
-            const Vec2f axY = proj3({-1.0,  1.05, -1.0});
-            const Vec2f axZ = proj3({-1.0, -1.0,  1.05});
+            const auto axO = pixel(box[0]), axX = pixel(box[1]), axY = pixel(box[2]), axZ = pixel(box[4]);
             uiRenderer.pushLine(axO, axX, plotR, 1.5f * sc, palette::kAxisX);
             uiRenderer.pushLine(axO, axY, plotR, 1.5f * sc, palette::kAxisY);
             uiRenderer.pushLine(axO, axZ, plotR, 1.5f * sc, palette::kAxisZ);
@@ -5073,75 +4969,45 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             uiRenderer.pushText("Y", axY.x + 3.0f * sc, axY.y - 6.0f * sc, plotR, FontKind::Mono, 11.0f * sc, palette::kAxisY);
             uiRenderer.pushText("Z", axZ.x + 3.0f * sc, axZ.y - 6.0f * sc, plotR, FontKind::Mono, 11.0f * sc, palette::kAxisZ);
 
-            // Depth-sort the shared surface for the native renderer.
-            const auto& dTris = plot.triangles;
-            if (!dTris.empty()) {
-                struct RenderTri {
-                    Vec2f a, b, c;
-                    f64   depth;
-                    u32   fillCol;
-                };
-                std::vector<RenderTri> rTris;
-                rTris.reserve(dTris.size());
-                const Vec3d lightDir = normalize(Vec3d{0.45, 0.35, 0.82});
-                for (const auto& t : dTris) {
-                    const Vec3d pA = point3(t.a);
-                    const Vec3d pB = point3(t.b);
-                    const Vec3d pC = point3(t.c);
-                    f64 dA = 0.0, dB = 0.0, dC = 0.0;
-                    const Vec2f sA = proj3(pA, &dA);
-                    const Vec2f sB = proj3(pB, &dB);
-                    const Vec2f sC = proj3(pC, &dC);
-                    const Vec3d nrm = normalize(cross(pB - pA, pC - pA));
-                    const f32 ndotl = static_cast<f32>(std::abs(dot(nrm, lightDir)));
-                    const f32 shade = 0.42f + 0.58f * ndotl;
-                    const f32 hFrac = static_cast<f32>(std::clamp(((pA.z + pB.z + pC.z) / 3.0) * 0.5 + 0.5, 0.0, 1.0));
-                    const Vec3f base = curvesHeightColor5Stop(hFrac);
-                    const u32 col = packRgba8Float(std::min(1.0f, base.x * shade),
-                                                   std::min(1.0f, base.y * shade),
-                                                   std::min(1.0f, base.z * shade), 0.78f);
-                    rTris.push_back({sA, sB, sC, (dA + dB + dC) / 3.0, col});
-                }
-                std::sort(rTris.begin(), rTris.end(), [](const RenderTri& a, const RenderTri& b) {
-                    return a.depth > b.depth;
-                });
-                const u32 wireEdgeCol = packRgba8(20, 24, 30, 85);
-                for (const auto& rt : rTris) {
-                    uiRenderer.pushTriangle(rt.a, rt.b, rt.c, plotR, rt.fillCol);
-                    uiRenderer.pushLine(rt.a, rt.b, plotR, 0.8f, wireEdgeCol);
-                    uiRenderer.pushLine(rt.b, rt.c, plotR, 0.8f, wireEdgeCol);
-                    uiRenderer.pushLine(rt.c, rt.a, plotR, 0.8f, wireEdgeCol);
-                }
-            } else {
-                // Near-collinear fallback: drop curtains to floor z=-1
-                for (size_t s = 0; s + 1 < samples.size(); s += std::max<size_t>(1, samples.size() / 24u)) {
-                    const Vec3d p0 = point3(s);
-                    uiRenderer.pushLine(proj3(p0), proj3({p0.x, p0.y, -1.0}), plotR, 0.9f, packRgba8(90, 130, 165, 110));
-                }
+            const auto at = [&](size_t i) { return pixel(surface.dots[i].pixel); };
+            const auto edge = packRgba8(20, 24, 30, 85);
+            for (const auto& face : surface.faces) {
+                const auto a = at(face.a), b = at(face.b), c = at(face.c);
+                uiRenderer.pushTriangle(a, b, c, plotR, face.rgba);
+                uiRenderer.pushLine(a, b, plotR, .8f, edge);
+                uiRenderer.pushLine(b, c, plotR, .8f, edge);
+                uiRenderer.pushLine(c, a, plotR, .8f, edge);
             }
-
-            // 3D curve trajectory + current-frame marker on top
-            for (size_t s = 0; s + 1 < samples.size(); ++s) {
-                uiRenderer.pushLine(proj3(point3(s)), proj3(point3(s + 1)), plotR, 1.8f * sc, packRgba8(92, 226, 214, 245));
-            }
-            const Vec3d curN{plot.bounds[0].unit(trX.evaluate(tl.currentFrame)) * 2 - 1,
-                             plot.bounds[1].unit(trY.evaluate(tl.currentFrame)) * 2 - 1,
-                             plot.bounds[2].unit(trZ.evaluate(tl.currentFrame)) * 2 - 1};
-            const Vec2f curPx = proj3(curN);
+            for (size_t i = 0; i < surface.drops.size(); ++i)
+                uiRenderer.pushLine(at(i), pixel(surface.drops[i]), plotR, .9f, packRgba8(90, 130, 165, 110));
+            for (size_t i = 1; i < surface.dots.size(); ++i)
+                uiRenderer.pushLine(at(i - 1), at(i), plotR, 1.8f * sc, packRgba8(92, 226, 214, 245));
+            const Vec2f curPx = pixel(projection.project(
+                plot.bounds[0].unit(trX.evaluate(tl.currentFrame)),
+                plot.bounds[1].unit(trY.evaluate(tl.currentFrame)),
+                plot.bounds[2].unit(trZ.evaluate(tl.currentFrame))));
             const f32 cs = 4.5f * sc;
             uiRenderer.pushRect({curPx.x - cs, curPx.y - cs, curPx.x + cs, curPx.y + cs}, plotR,
                                 packRgba8(255, 255, 255, 255), cs, palette::kBgBlack, 1.0f);
 
-            // LMB Orbit drag
-            if (input.leftJustPressed && !input.altDown && insideRect(input.mouseX, input.mouseY, plotR) && !menuOpen_ && curvesDragKind_ == 0u) {
-                curvesDragKind_ = 5u;
-            }
-            if (curvesDragKind_ == 5u) {
-                if (input.leftDown) {
-                    curves3dYaw_   += input.mouseDeltaX * 0.01f;
-                    curves3dPitch_  = std::clamp(curves3dPitch_ + input.mouseDeltaY * 0.01f, -1.45f, 1.45f);
-                } else {
-                    curvesDragKind_ = 0u;
+        }
+
+        if (curvesDragKind_ == 9 || curvesDragKind_ == 10) {
+            const bool insert = curvesDragKind_ == 9;
+            const bool cancel = input.focusLost || input.keyPressed == VK_ESCAPE || menuOpen_ ||
+                input.dragged || curvesViewMode_ != (insert ? 0 : 1);
+            if (cancel || !input.leftDown) {
+                curvesDragKind_ = 0;
+                const auto& target = curvesPressTarget_;
+                if (!cancel && input.leftClicked && !uiTree.hoveredAction() &&
+                    insideRect(input.mouseX, input.mouseY, plotR) &&
+                    std::any_of(visTrks.begin(), visTrks.end(), [&](const auto* tr) {
+                        return tr->targetGuid == target.targetGuid && tr->channel == target.channel &&
+                               tr->propertyPath == target.propertyPath;
+                    })) {
+                    if (insert) scene.animation().insertChannelKeyDeCasteljauWithUndo(
+                        scene, target.targetGuid, target.channel, curvesDragStartFrame_, std::nullopt, target.propertyPath);
+                    else scene.animation().scrub(scene, curvesDragStartFrame_);
                 }
             }
         }
@@ -5150,17 +5016,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         if (trackR.w > trackR.y + 0.5f) {
             uiRenderer.pushRect(trackR, cr, packRgba8(0x1B, 0x1B, 0x1B, 255));
             const f32 trW = std::max(1.0f, trackR.z - trackR.x);
-            auto trackFrameToX = [&](f64 f) -> f32 {
-                return (curvesViewMode_ == 0u)
-                    ? (trackR.x + static_cast<f32>((f - curvesViewF0_) / viewSpanF) * trW)
-                    : (trackR.x + static_cast<f32>((f - tl.startFrame) / tlSpanF) * trW);
+            const auto trackRange = !curvesViewMode_ ? time : ae::CurveRange{tl.startFrame, tl.startFrame + tlSpanF};
+            auto trackFrameToX = [&](f64 f) {
+                return trackR.x + static_cast<f32>(trackRange.unit(f) * trW);
             };
-            auto trackXToFrame = [&](f32 x) -> f64 {
-                return (curvesViewMode_ == 0u)
-                    ? (curvesViewF0_ + (static_cast<f64>(x - trackR.x) / static_cast<f64>(trW)) * viewSpanF)
-                    : (tl.startFrame + (static_cast<f64>(x - trackR.x) / static_cast<f64>(trW)) * tlSpanF);
+            auto trackXToFrame = [&](f32 x) {
+                return trackRange.value((static_cast<f64>(x) - trackR.x) / trW);
             };
-            const f64 trSpan = (curvesViewMode_ == 0u) ? viewSpanF : tlSpanF;
+            const f64 trSpan = trackRange.hi - trackRange.lo;
             for (f64 bf : {tl.startFrame, tl.endFrame}) {
                 const f32 bx = std::round(trackFrameToX(bf)) + 0.5f;
                 uiRenderer.pushLine({bx, cr.y}, {bx, cr.w}, cr, 1.0f, packRgba8(0x71, 0x83, 0x98, 255));
@@ -5187,13 +5050,12 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                         keyW >= 3.0f ? 1.0f : 0.0f);
                 }
             }
-            const f64 labelStep = std::max(1.0, niceGridStep(trSpan, static_cast<f64>(trW) / (58.0 * sc)));
-            const f64 trF0 = (curvesViewMode_ == 0u) ? curvesViewF0_ : tl.startFrame;
-            const f64 trF1 = (curvesViewMode_ == 0u) ? curvesViewF1_ : tl.endFrame;
-            const f64 firstLbl = std::ceil(trF0 / labelStep) * labelStep;
+            auto labels = ae::curveGrid(trackRange, ae::CurveAxis::Frame, trW / sc);
             const f32 txtY = trackR.y + std::max(0.0f, (trackH - 14.0f * sc) * 0.5f);
-            for (f64 f = firstLbl; f <= trF1 + 1e-6; f = nextTick(f, labelStep)) {
-                const std::string lbl = std::to_string(static_cast<long long>(std::llround(f)));
+            for (ae::CurveTick tick; labels.next(tick); ) {
+                if (!tick.label) continue;
+                const auto f = tick.value;
+                const std::string lbl = fmtCompact(f, 0);
                 const f32 lx = trackFrameToX(f) - static_cast<f32>(lbl.size()) * 4.2f * sc;
                 uiRenderer.pushText(lbl, lx, txtY, trackR, FontKind::Mono, 14.0f * sc, packRgba8(0xB6, 0xB6, 0xB6, 255));
             }
@@ -5420,26 +5282,16 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (nxt != curI) applyEnumIndex(wheelEnumAct, selE, nxt, true);
             }
         } else if (input.mouseInside && showCurves_ && insideRect(input.mouseX, input.mouseY, lastCurvesCanvasRect_)) {
-            const f64 zoomMul = (input.wheelDelta > 0.0f) ? 0.85 : 1.18;
-            if (curvesViewMode_ == 0u) {
-                const bool onlyVal  = input.shiftDown && !input.ctrlDown;
-                const bool onlyTime = input.ctrlDown && !input.shiftDown;
-                if (!onlyVal) {
-                    const f64 span = std::max(curvesViewF1_ - curvesViewF0_, 1e-3);
-                    const f64 frac = std::clamp(static_cast<f64>(input.mouseX - lastCurvesCanvasRect_.x) /
-                                                std::max<f64>(lastCurvesCanvasRect_.z - lastCurvesCanvasRect_.x, 1.0), 0.0, 1.0);
-                    const f64 anchorF = curvesViewF0_ + frac * span;
-                    const f64 newSpan = std::clamp(span * zoomMul, 1.0, 2.0 * TimelineState::maxExactFrame);
-                    curvesViewF0_ = anchorF - frac * newSpan;
-                    curvesViewF1_ = curvesViewF0_ + newSpan;
-                }
-                if (!onlyTime) {
-                    curvesValHalfSpan_ = std::clamp(curvesValHalfSpan_ * zoomMul, 1e-4, 1e8);
-                }
-            } else if (curvesViewMode_ == 1u) {
-                curves2dZoom_ = std::clamp(curves2dZoom_ / static_cast<f32>(zoomMul), 0.1f, 50.0f);
-            } else {
-                curves3dDist_ = std::clamp(curves3dDist_ * static_cast<f32>(zoomMul), 1.3f, 20.0f);
+            if (!curvesDragKind_ && !curvesMarqueeActive_) {
+                const auto& box = lastCurvesCanvasRect_;
+                const f64 h = std::max(0., (box.w - box.y) / sc - 16.);
+                const f64 inset = curvesViewMode_ ? 0. : 4.;
+                const f64 y = (input.mouseY - box.y) / sc;
+                editor::anim_edit::moveCurves({curvesViewMode_, editor::anim_edit::CurveGesture::Wheel,
+                    y >= h, input.shiftDown, input.ctrlDown, std::max(1.f, box.z - box.x) / sc,
+                    std::max(1. / sc, h - 2 * inset), (input.mouseX - box.x) / sc, y - inset,
+                    0., -100. * input.wheelDelta},
+                    curvesViewMode_ ? curvesDisplay_.dependency : curvesDisplay_.time, &curvesDisplay_.orbit);
             }
         } else if (input.mouseInside && showDoc_ && insideRect(input.mouseX, input.mouseY, lastDocBodyRect_)) {
             docScrollLine_ = std::max(0, docScrollLine_ - static_cast<i32>(std::round(input.wheelDelta * 3.0f)));
@@ -6435,7 +6287,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
             openMenu(input.mouseX, input.mouseY, "timeline", std::move(items));
         }
-    } else if (uiTree.rightClickedEmpty() && showCurves_ && insideRect(input.pressStartX, input.pressStartY, lastCurvesCanvasRect_) &&
+    } else if (uiTree.rightClickedEmpty() && !curvesSuppressContext_ && showCurves_ && insideRect(input.pressStartX, input.pressStartY, lastCurvesCanvasRect_) &&
                insideRect(input.mouseX, input.mouseY, lastCurvesCanvasRect_)) {
         if (curvesViewMode_ != 0u) {
             openMenu(input.mouseX, input.mouseY, "curves", {
@@ -6447,9 +6299,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const f32 trackH = std::min(16.0f * sc, std::max(0.0f, lastCurvesCanvasRect_.w - lastCurvesCanvasRect_.y));
             const Vec4f plotR{lastCurvesCanvasRect_.x, lastCurvesCanvasRect_.y, lastCurvesCanvasRect_.z,
                               std::max(lastCurvesCanvasRect_.y, lastCurvesCanvasRect_.w - trackH)};
-            const f64 spanF = std::max(curvesViewF1_ - curvesViewF0_, 1e-3);
-            const f64 minV  = curvesValCenter_ - curvesValHalfSpan_;
-            const f64 maxV  = curvesValCenter_ + curvesValHalfSpan_;
+            const auto& [time, values] = curvesDisplay_.time;
             const f32 uW    = std::max(1.0f, plotR.z - plotR.x);
             const f32 uH    = std::max(1.0f, (plotR.w - plotR.y) - 8.0f * sc);
             const auto visTrks = resolveVisibleCurveTracks(scene);
@@ -6460,8 +6310,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 const size_t ti = static_cast<size_t>(vt - allTrks.data());
                 if (ti >= allTrks.size()) continue;
                 for (size_t ki = 0; ki < vt->keys.size(); ++ki) {
-                    const f32 kx = plotR.x + static_cast<f32>((vt->keys[ki].frame - curvesViewF0_) / spanF) * uW;
-                    const f32 ky = plotR.w - 4.0f * sc - static_cast<f32>((vt->keys[ki].value - minV) / std::max(maxV - minV, 1e-9)) * uH;
+                    const f32 kx = plotR.x + static_cast<f32>(time.unit(vt->keys[ki].frame) * uW);
+                    const f32 ky = plotR.w - 4.0f * sc - static_cast<f32>(values.unit(plotValue(*vt, vt->keys[ki].value)) * uH);
                     const f32 d = std::hypot(input.mouseX - kx, input.mouseY - ky);
                     if (d <= bestD) { bestD = d; hitTi = static_cast<i32>(ti); hitKi = static_cast<i32>(ki); }
                 }
@@ -6751,12 +6601,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         }, "Switch Texture Channel");
                     } else if (item.uiAction == kActMenuCurvesFit) {
                         curvesFitRequested_ = true;
-                        curves2dPan_        = {0.0f, 0.0f};
-                        curves2dZoom_       = 1.0f;
-                        curves3dYaw_        = 0.65f;
-                        curves3dPitch_      = 0.55f;
-                        curves3dDist_       = 3.1f;
-                        curves3dPan_        = {0.0f, 0.0f};
+                        curvesDisplay_      = {};
                     } else if (item.uiAction == kActMenuCurvesTime) {
                         curvesViewMode_ = 0u;
                     } else if (item.uiAction == kActMenuCurvesSoft || item.uiAction == kActMenuCurvesHard ||
@@ -6793,7 +6638,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             const auto& tl = scene.animation().timeline();
                             const f64 cw = std::max<f64>(lastCurvesCanvasRect_.z - lastCurvesCanvasRect_.x, 1.0);
                             const f64 frac = std::clamp(static_cast<f64>(menuPosPx_.x - lastCurvesCanvasRect_.x) / cw, 0.0, 1.0);
-                            const f64 f = std::clamp(std::round(curvesViewF0_ + frac * std::max(curvesViewF1_ - curvesViewF0_, 1.0)), tl.startFrame, tl.endFrame);
+                            const f64 f = std::clamp(std::round(curvesDisplay_.time[0].value(frac)), tl.startFrame, tl.endFrame);
                             scene.animation().setEntityPsrKeysWithUndo(scene, selE, f);
                         }
                     } else if (item.uiAction == kActMenuMotionSoft || item.uiAction == kActMenuMotionHard ||
@@ -7277,9 +7122,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         } else if (actClicked == kActCurvesAxisX || actClicked == kActCurvesAxisY || actClicked == kActCurvesAxisZ) {
             const auto vis = resolveVisibleCurveTracks(scene);
             if (!vis.empty()) {
-                const size_t slot = static_cast<size_t>(actClicked - kActCurvesAxisX);
-                curvesAxisIdx_[slot] = (curvesAxisIdx_[slot] + 1u) % static_cast<u32>(vis.size());
-                curves2dPan_ = {0.0f, 0.0f}; curves2dZoom_ = 1.0f;
+                namespace ae = editor::anim_edit;
+                ae::CurvesViewState next{true, curvesViewMode_, curvesAxisIdx_};
+                ae::CurvesViewRequest request{};
+                request.cycleAxis = actClicked - kActCurvesAxisX;
+                if (ae::planCurvesView(next, static_cast<u32>(vis.size()), request) == ae::Status::Ok) {
+                    curvesAxisIdx_ = next.axes;
+                    curvesDisplay_.dependency[0] = {0, 0};
+                }
             }
         } else if (actClicked == kActCurvesMode1D || actClicked == kActCurvesMode2D || actClicked == kActCurvesMode3D) {
             curvesViewMode_     = static_cast<u8>(actClicked - kActCurvesMode1D);

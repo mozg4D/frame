@@ -1,4 +1,6 @@
 #include "io/gltf_io.hpp"
+#include "core/text_encoding.hpp"
+#include <charconv>
 #include "core/expansion_budget.hpp"
 #include "editor/morph_edit.hpp"
 #include "geometry/normal_map_kernel.hpp"
@@ -17,13 +19,10 @@
 #ifndef __EMSCRIPTEN__
 #include "io/file_bytes.hpp"
 #endif
-#include <iomanip>
 #include <limits>
-#include <locale>
 #include <map>
 #include <new>
 #include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -59,20 +58,6 @@ Mat4d quatToMat4d(f64 qx, f64 qy, f64 qz, f64 qw) {
     r.m[9]  = 2.0 * (qy * qz - qx * qw);
     r.m[10] = 1.0 - 2.0 * (qx * qx + qy * qy);
     return r;
-}
-
-std::string jsonEscape(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 4);
-    constexpr char hex[] = "0123456789abcdef";
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
-        else if (c < 32) {
-            out += "\\u00";
-            out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]);
-        } else out.push_back(static_cast<char>(c));
-    }
-    return out;
 }
 
 std::string imageMime(std::span<const u8> data) {
@@ -807,6 +792,261 @@ static std::vector<u8> bakeGltfImage(const SceneStore& scene, const gltf_channel
     return encodeRgbaPng(w, h, result, true);
 }
 
+u32 GlbWriter::view(u64 length, u32 target) {
+    const u64 end = (binBytes + length + 3) & ~u64{3};
+    if (!length || end > kInvalidU32 - 28u) return kInvalidU32;
+    views.push_back({binBytes, static_cast<u32>(length), target});
+    binBytes = static_cast<u32>(end);
+    return static_cast<u32>(views.size() - 1);
+}
+
+bool GlbWriter::attributes(Streams& ids, u32 count, bool uv) {
+    const auto add = [&](u32 stride, const char* type) {
+        const auto id = view(u64(count) * stride, 34962u);
+        if (id == kInvalidU32) return id;
+        accessors.push_back({id, count, 5126u, type, {}});
+        return static_cast<u32>(accessors.size() - 1);
+    };
+    ids.position = add(12, "VEC3");
+    ids.normal = add(12, "VEC3");
+    if (uv) ids.uv = add(8, "VEC2");
+    return ids.position != kInvalidU32 && ids.normal != kInvalidU32 && (!uv || ids.uv != kInvalidU32);
+}
+
+u32 GlbWriter::indices(u32 count) {
+    const auto id = view(u64(count) * 4, 34963u);
+    if (id == kInvalidU32) return id;
+    accessors.push_back({id, count, 5125u, "SCALAR", {}});
+    return static_cast<u32>(accessors.size() - 1);
+}
+
+bool GlbWriter::vertices(const Streams& ids, std::span<const Vec3f> positions, std::span<const Vec3f> normals,
+                         std::span<const u32> packed, std::span<const u32> corners, Vec3f* posOut, Vec3f* normalOut,
+                         Vec2f* projected, u32* expanded, const gltf_channels::Projection* projection, u32 count) {
+    auto& attr = accessors[ids.position];
+    const u32 start = attr.filled;
+    if (count > attr.count - start || (!corners.empty() && corners.size() != count)) return false;
+    const bool aliases = !packed.empty();
+    if (!aliases && positions.size() != attr.count) return false;
+    for (u32 i = 0; i < count; ++i) {
+        const auto key = corners.empty() ? start + i : corners[i];
+        Vec3f p, n;
+        if (aliases) {
+            // WebGPU shading vertices point into the canonical millimetre buffer.
+            // Only explicit per-corner UVs expand aliases to independent vertices.
+            if (key >= packed.size() / 2 || packed[key * 2] >= positions.size()) return false;
+            p = positions[packed[key * 2]];
+            const auto d = unpackOctVector<Vec3d>(packed[key * 2 + 1]);
+            n = {f32(d.x), f32(d.y), f32(d.z)};
+        } else {
+            p = positions[key];
+            n = key < normals.size() ? normalize(normals[key]) : Vec3f{0, 1, 0};
+        }
+        if (projection && !projection->uv(p, n, projected[i])) return false;
+        if (aliases) p = {f32(p.x / 1000.), f32(p.y / 1000.), f32(p.z / 1000.)};
+        if (!finiteFloat(p.x * 1000.) || !finiteFloat(p.y * 1000.) || !finiteFloat(p.z * 1000.) ||
+            !std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z)) return false;
+        attr.bounds.expand(p);
+        posOut[i] = p;
+        normalOut[i] = n;
+        if (expanded) expanded[i] = start + i;
+    }
+    attr.filled += count;
+    return true;
+}
+
+bool GlbWriter::node(std::string name, Mat4d matrix, u32 parent, bool millimetres) {
+    if (!std::ranges::all_of(matrix.m, finiteFloat)) return false;
+    if (millimetres) for (int i = 12; i < 15; ++i) matrix.m[i] /= 1000.;
+    const auto id = static_cast<u32>(nodes.size());
+    if (parent == kInvalidU32) roots.push_back(id);
+    else if (parent >= id) return false;
+    else nodes[parent].children.push_back(id);
+    nodes.push_back({std::move(name), matrix, kInvalidU32, {}});
+    return true;
+}
+
+u32 GlbWriter::material(const MaterialRecord& m, const gltf_channels::Plan& plan, u32 emission) {
+    auto texture = [&](const gltf_channels::Image& recipe) {
+        if (recipe.op == 0 && recipe.src[0] == kInvalidU32) return kInvalidU32;
+        const auto [it, added] = textureIndices.try_emplace(recipe, static_cast<u32>(textures.size()));
+        if (added) textures.push_back({recipe, {}, {}});
+        return it->second;
+    };
+    materials.push_back({m, texture(plan.color), texture({0, {emission, kInvalidU32, kInvalidU32}}),
+                         texture(plan.metalRough), texture(plan.normal), texture(plan.occlusion), plan.alphaMode});
+    return static_cast<u32>(materials.size() - 1);
+}
+
+bool GlbWriter::image(u32 index, std::span<const u8> prefix, u32 length, std::string name) {
+    if (index >= textures.size()) return false;
+    auto& texture = textures[index];
+    if (texture.view != kInvalidU32 || !texture.name.empty()) return false;
+    if (!length) {
+        if (name.empty()) return false;
+    } else {
+        auto mime = imageMime(prefix);
+        if (mime.empty() || mime == "image/bmp") return false;
+        texture.view = view(length, 0);
+        if (texture.view == kInvalidU32) return false;
+        texture.mime = std::move(mime);
+    }
+    texture.name = std::move(name);
+    return true;
+}
+
+namespace {
+// Keep API and on-disk JSON at the glTF boundary, with locale-independent
+// shortest round-trip numbers for the typed fields.
+struct GlbJson {
+    std::string text;
+    bool valid = true;
+    GlbJson& operator<<(std::string_view value) { text.append(value); return *this; }
+    template<class Number> requires std::is_arithmetic_v<Number>
+    GlbJson& operator<<(Number value) {
+        if constexpr (std::is_floating_point_v<Number>) {
+            if (!std::isfinite(value)) { valid = false; return *this; }
+        }
+        char buffer[32];
+        const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+        if (error == std::errc{}) text.append(buffer, end);
+        else valid = false;
+        return *this;
+    }
+    GlbJson& quoted(std::string_view value) { unicode::appendJsonEscaped(text, value); return *this; }
+};
+}
+
+bool GlbWriter::finish(std::vector<u8>& header) const {
+    if (meshes.empty() || !binBytes) return false;
+    GlbJson js;
+    js << "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Frame\"},\"scene\":0,\"scenes\":[{\"nodes\":[";
+    auto ids = [&](const std::vector<u32>& values) {
+        for (size_t i = 0; i < values.size(); ++i) js << (i ? "," : "") << values[i];
+    };
+    ids(roots);
+    js << "]}],\"nodes\":[";
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto& node = nodes[i];
+        js << (i ? "," : "") << "{\"name\":";
+        js.quoted(node.name) << ",\"matrix\":[";
+        for (int k = 0; k < 16; ++k) js << (k ? "," : "") << node.matrix.m[k];
+        js << "]";
+        if (!node.children.empty()) { js << ",\"children\":["; ids(node.children); js << "]"; }
+        if (node.mesh != kInvalidU32) js << ",\"mesh\":" << node.mesh;
+        js << "}";
+    }
+    js << "],";
+    bool webp = false, ior = false;
+    if (!textures.empty()) {
+        js << "\"images\":[";
+        for (size_t i = 0; i < textures.size(); ++i) {
+            const auto& t = textures[i];
+            js << (i ? ",{" : "{");
+            if (t.view == kInvalidU32) {
+                if (t.name.empty()) return false;
+                js << "\"uri\":";
+                js.quoted(t.name);
+            } else js << "\"bufferView\":" << t.view << ",\"mimeType\":\"" << t.mime << "\"";
+            if (t.view != kInvalidU32 && !t.name.empty()) { js << ",\"name\":"; js.quoted(t.name); }
+            js << "}";
+        }
+        js << "],\"textures\":[";
+        for (size_t i = 0; i < textures.size(); ++i) {
+            if (i) js << ",";
+            if (textures[i].mime == "image/webp") {
+                js << "{\"extensions\":{\"EXT_texture_webp\":{\"source\":" << i << "}}}";
+                webp = true;
+            } else js << "{\"source\":" << i << "}";
+        }
+        js << "],";
+    }
+    js << "\"materials\":[";
+    for (size_t i = 0; i < materials.size(); ++i) {
+        const auto& record = materials[i];
+        const auto& m = record.fields;
+        const auto color = MaterialRecord::hslLinearChannels(m.h, m.s, m.l);
+        const auto pct = [](f64 x) { return std::clamp(x / 100, 0., 1.); };
+        js << (i ? "," : "") << "{\"name\":";
+        js.quoted(m.name) << ",\"pbrMetallicRoughness\":{\"baseColorFactor\":["
+           << color.x << "," << color.y << "," << color.z << "," << 1 - pct(m.opac) << "],"
+           << "\"metallicFactor\":" << pct(m.metal) << ",\"roughnessFactor\":" << pct(m.rough);
+        if (record.color != kInvalidU32) js << ",\"baseColorTexture\":{\"index\":" << record.color << "}";
+        if (record.orm != kInvalidU32) js << ",\"metallicRoughnessTexture\":{\"index\":" << record.orm << "}";
+        js << "}";
+        if (record.normal != kInvalidU32)
+            js << ",\"normalTexture\":{\"index\":" << record.normal << ",\"scale\":" << m.bump / 100 << "}";
+        if (record.occlusion != kInvalidU32)
+            js << ",\"occlusionTexture\":{\"index\":" << record.occlusion << ",\"strength\":" << pct(m.aoStrength) << "}";
+        if (record.emission != kInvalidU32)
+            js << ",\"emissiveTexture\":{\"index\":" << record.emission << "},\"emissiveFactor\":[1,1,1]";
+        else {
+            const auto e = m.emm / 100;
+            js << ",\"emissiveFactor\":[" << color.x * e << "," << color.y * e << "," << color.z * e << "]";
+        }
+        const auto mode = record.alphaMode;
+        js << ",\"doubleSided\":true,\"alphaMode\":\"" << (mode == 2 ? "MASK" : mode == 3 ? "BLEND" : "OPAQUE") << "\"";
+        if (mode == 2) js << ",\"alphaCutoff\":" << pct(m.alphaCutoff);
+        if (m.ior != 1.5) {
+            js << ",\"extensions\":{\"KHR_materials_ior\":{\"ior\":" << m.ior << "}}";
+            ior = true;
+        }
+        js << "}";
+    }
+    js << "],";
+    if (ior || webp) {
+        js << "\"extensionsUsed\":[";
+        if (ior) js << "\"KHR_materials_ior\"";
+        if (webp) js << (ior ? "," : "") << "\"EXT_texture_webp\"";
+        js << "],";
+        if (webp) js << "\"extensionsRequired\":[\"EXT_texture_webp\"],";
+    }
+    js << "\"meshes\":[";
+    for (size_t i = 0; i < meshes.size(); ++i) {
+        js << (i ? "," : "") << "{\"primitives\":[";
+        for (size_t pi = 0; pi < meshes[i].size(); ++pi) {
+            const auto& p = meshes[i][pi];
+            js << (pi ? "," : "") << "{\"attributes\":{\"POSITION\":" << p.attributes.position
+               << ",\"NORMAL\":" << p.attributes.normal;
+            if (p.attributes.uv != kInvalidU32) js << ",\"TEXCOORD_0\":" << p.attributes.uv;
+            js << "},\"indices\":" << p.index << ",\"material\":" << p.material << "}";
+        }
+        js << "]}";
+    }
+    js << "],\"accessors\":[";
+    for (size_t i = 0; i < accessors.size(); ++i) {
+        const auto& a = accessors[i];
+        js << (i ? "," : "") << "{\"bufferView\":" << a.view << ",\"componentType\":" << a.component
+           << ",\"count\":" << a.count << ",\"type\":\"" << a.type << "\"";
+        if (a.filled) {
+            if (a.filled != a.count) return false;
+            const auto mn = a.bounds.min, mx = a.bounds.max;
+            js << ",\"min\":[" << f64(mn.x) << "," << f64(mn.y) << "," << f64(mn.z) << "]"
+               << ",\"max\":[" << f64(mx.x) << "," << f64(mx.y) << "," << f64(mx.z) << "]";
+        }
+        js << "}";
+    }
+    js << "],\"bufferViews\":[";
+    for (size_t i = 0; i < views.size(); ++i) {
+        const auto& v = views[i];
+        js << (i ? "," : "") << "{\"buffer\":0,\"byteOffset\":" << v.offset << ",\"byteLength\":" << v.length;
+        if (v.target) js << ",\"target\":" << v.target;
+        js << "}";
+    }
+    js << "],\"buffers\":[{\"byteLength\":" << binBytes << "}]}";
+
+    while (js.text.size() & 3u) js.text.push_back(' ');
+    if (!js.valid || js.text.size() > kInvalidU32 - 28u - binBytes) return false;
+    const auto jsonLen = static_cast<u32>(js.text.size());
+    header.resize(28 + jsonLen);
+    const u32 head[]{0x46546c67u, 2, 28 + jsonLen + binBytes, jsonLen, 0x4e4f534au};
+    const u32 tail[]{binBytes, 0x004e4942u};
+    std::memcpy(header.data(), head, sizeof(head));
+    std::memcpy(header.data() + sizeof(head), js.text.data(), jsonLen);
+    std::memcpy(header.data() + sizeof(head) + jsonLen, tail, sizeof(tail));
+    return true;
+}
+
 static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
                            std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, const GltfImageSource& source, std::string* error) {
@@ -814,32 +1054,26 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
     if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
     if (occs.empty()) return false;
 
+    GlbWriter writer;
     std::vector<u8> bin;
-    struct BvDesc { u32 offset, length, target; };
-    struct AccDesc {
-        u32 bv, count, compType;
-        std::string type;
-        bool hasMinMax = false;
-        Vec3f mn{}, mx{};
-    };
     struct MaterialRow {
         u32 source;
         bool cubic = false;
         auto operator<=>(const MaterialRow&) const = default;
     };
-    struct PrimDesc { u32 posAcc, normAcc, uvAcc, idxAcc; MaterialRow material; bool hasUv; };
-    struct MeshOutDesc { std::vector<PrimDesc> prims; };
-    struct NodeDesc { size_t occurrence; u32 meshIdx; };
-    struct Streams { u32 pos = 0, norm = 0, uv = 0, idx = kInvalidU32; };
-    // glTF nodes carry placement. Geometry depends on the source and local
-    // box, while a material override can change just the primitive bindings.
+    struct Streams { GlbWriter::Streams attributes; u32 index = kInvalidU32; };
     std::map<std::pair<u32, std::array<f64, 16>>, Streams> geometry;
     std::map<std::tuple<u32, u32, bool>, u32> bindings;
+    auto appendIndices = [&](std::span<const u32> ids) {
+        const auto index = writer.indices(static_cast<u32>(ids.size()));
+        if (index != kInvalidU32) {
+            const auto start = bin.size();
+            bin.resize(writer.binBytes);
+            std::memcpy(bin.data() + start, ids.data(), ids.size_bytes());
+        }
+        return index;
+    };
 
-    std::vector<BvDesc>      bvs;
-    std::vector<AccDesc>     accs;
-    std::vector<MeshOutDesc> outMeshes;
-    std::vector<NodeDesc>    nodes;
     // Keep shelf order but export only materials referenced by visible primitives.
     // An imported material at slot zero need not be Frame's implicit Default.
     std::map<MaterialRow, u32> materials;
@@ -848,20 +1082,6 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
     neutral.name = "Default";
     auto materialAt = [&](u32 id) -> const MaterialRecord& {
         return id < scene.materials().size() ? scene.materials()[id] : neutral;
-    };
-
-    bool formatOverflow = false;
-    auto appendBin = [&](const void* data, size_t len, u32 target) -> u32 {
-        if (bin.size() > std::numeric_limits<u32>::max() - 3u || len > std::numeric_limits<u32>::max() - ((bin.size() + 3u) & ~size_t(3))) {
-            formatOverflow = true; return kInvalidU32;
-        }
-        while (bin.size() & 3u) bin.push_back(0u);
-        const u32 off = static_cast<u32>(bin.size());
-        bin.resize(off + len);
-        if (len > 0) std::memcpy(bin.data() + off, data, len);
-        const u32 bvIdx = static_cast<u32>(bvs.size());
-        bvs.push_back({off, static_cast<u32>(len), target});
-        return bvIdx;
     };
 
     for (size_t oi = 0; oi < occs.size(); ++oi) {
@@ -901,58 +1121,41 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
         }
         const auto layout = std::pair{occ.meshIndex, needsCubicUv ? std::to_array(projection.m) : std::array<f64, 16>{}};
         auto [stream, first] = geometry.try_emplace(layout);
-        auto& [posAcc, nrmAcc, uvAcc, idxAcc] = stream->second;
+        auto& [attributes, idxAcc] = stream->second;
         const bool hasUv = needsCubicUv || (m.hasAuthoredUv && m.uvs.size() == vc);
         if (first) {
-            for (u32 index : m.indices) if (index >= vc) return false;
-            Aabb3f box;
-            std::vector<Vec3f> normals(vc);
-            for (size_t i = 0; i < vc; ++i) {
-                const auto& p = m.positions[i];
-                if (!validPoint({p.x, p.y, p.z})) return false;
-                box.expand(p);
-                normals[i] = i < m.normals.size() ? normalize(m.normals[i]) : Vec3f{0, 1, 0};
-            }
-            posAcc = static_cast<u32>(accs.size());
-            accs.push_back({appendBin(m.positions.data(), vc * 12, 34962u), u32(vc), 5126u, "VEC3", true, box.min, box.max});
-            nrmAcc = static_cast<u32>(accs.size());
-            accs.push_back({appendBin(normals.data(), vc * 12, 34962u), u32(vc), 5126u, "VEC3"});
-            if (hasUv) {
-                const Vec2f* uv = m.uvs.data();
-                std::vector<Vec2f> generated;
-                if (needsCubicUv) {
-                    gltf_channels::Projection map;
-                    if (!map.set(projection)) return false;
-                    generated.resize(vc);
-                    for (size_t i = 0; i < vc; ++i)
-                        if (!map.uv(m.positions[i], normals[i], generated[i])) return false;
-                    uv = generated.data();
-                }
-                uvAcc = static_cast<u32>(accs.size());
-                accs.push_back({appendBin(uv, vc * 8, 34962u), u32(vc), 5126u, "VEC2"});
-            }
+            for (const auto index : m.indices) if (index >= vc) return false;
+            gltf_channels::Projection map;
+            if (needsCubicUv && !map.set(projection)) return false;
+            const auto offset = bin.size();
+            if (!writer.attributes(attributes, static_cast<u32>(vc), hasUv)) return false;
+            bin.resize(writer.binBytes);
+            auto* points = reinterpret_cast<Vec3f*>(bin.data() + offset);
+            auto* uv = reinterpret_cast<Vec2f*>(points + 2 * vc);
+            if (!writer.vertices(attributes, m.positions, m.normals, {}, {}, points, points + vc, uv, nullptr,
+                                 needsCubicUv ? &map : nullptr, static_cast<u32>(vc))) return false;
+            if (hasUv && !needsCubicUv) std::memcpy(uv, m.uvs.data(), vc * sizeof(Vec2f));
         }
         // Certify world-space Float32 millimetres without walking a large
         // instance again. A loose box at the representable edge needs the exact test.
-        const auto& bounds = accs[posAcc];
+        const auto& bounds = writer.accessors[attributes.position].bounds;
         const auto inRange = [&](Vec3f p) { return validPoint(occ.world.transformPoint({p.x, p.y, p.z})); };
         for (u32 i = 0; i < 8; ++i) {
-            if (inRange({(i & 1 ? bounds.mx : bounds.mn).x, (i & 2 ? bounds.mx : bounds.mn).y,
-                         (i & 4 ? bounds.mx : bounds.mn).z})) continue;
+            if (inRange({(i & 1 ? bounds.max : bounds.min).x, (i & 2 ? bounds.max : bounds.min).y,
+                         (i & 4 ? bounds.max : bounds.min).z})) continue;
             if (!std::ranges::all_of(m.positions, inRange)) return false;
             break;
         }
-        auto [binding, newBinding] = bindings.try_emplace(std::tuple{posAcc, baseMatIdx, hasFaceMasks},
-                                                         static_cast<u32>(outMeshes.size()));
-        nodes.push_back({oi, binding->second});
+        const auto [binding, newBinding] = bindings.try_emplace(std::tuple{attributes.position, baseMatIdx, hasFaceMasks},
+                                                                static_cast<u32>(writer.meshes.size()));
+        if (!writer.node(m.name.empty() ? "Mesh_" + std::to_string(oi) : m.name, occ.world, kInvalidU32, false)) return false;
+        writer.nodes.back().mesh = binding->second;
         if (!newBinding) continue;
-        MeshOutDesc meshOut{};
+        auto& primitives = writer.meshes.emplace_back();
         if (!hasFaceMasks) {
-            if (idxAcc == kInvalidU32) {
-                idxAcc = static_cast<u32>(accs.size());
-                accs.push_back({appendBin(m.indices.data(), m.indices.size() * 4, 34963u), u32(m.indices.size()), 5125u, "SCALAR"});
-            }
-            meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, idxAcc, {baseMatIdx}, hasUv});
+            if (idxAcc == kInvalidU32) idxAcc = appendIndices(m.indices);
+            if (idxAcc == kInvalidU32) return false;
+            primitives.push_back({attributes, idxAcc, baseMatIdx});
         } else {
             // Preserve per-face material masks as distinct glTF primitives (BUG-P025).
             std::vector<u32> matOrder;
@@ -972,31 +1175,24 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             for (u32 matIdx : matOrder) {
                 const auto& bucket = buckets[matIdx];
                 if (bucket.empty()) continue;
-                const u32 idxBv  = appendBin(bucket.data(), bucket.size() * 4, 34963u);
-                const u32 group = static_cast<u32>(accs.size());
-                accs.push_back({idxBv, static_cast<u32>(bucket.size()), 5125u, "SCALAR"});
-                meshOut.prims.push_back({posAcc, nrmAcc, uvAcc, group, {matIdx}, hasUv});
+                const auto index = appendIndices(bucket);
+                if (index == kInvalidU32) return false;
+                primitives.push_back({attributes, index, matIdx});
             }
         }
-        if (meshOut.prims.empty()) return false;
-        // A shared material can be applied both through authored UVs and box
-        // projection. Only a tangent-space normal requires two export records.
-        for (auto& prim : meshOut.prims) {
-            auto& row = prim.material;
-            const auto& material = materialAt(row.source);
-            row.cubic = needsCubicUv && (material.bump > 0 || material.mapAssets[kMapNormal] != kInvalidU32 ||
-                                        material.mapGuids[kMapNormal].isValid());
-            materials.try_emplace(row);
+        if (primitives.empty()) return false;
+        // Only a tangent-space normal needs a second binding for box projection.
+        for (auto& primitive : primitives) {
+            const auto& material = materialAt(primitive.material);
+            const bool cubic = needsCubicUv && (material.bump > 0 || material.mapAssets[kMapNormal] != kInvalidU32 ||
+                                                material.mapGuids[kMapNormal].isValid());
+            const auto entry = materials.try_emplace(MaterialRow{primitive.material, cubic}, static_cast<u32>(materials.size()));
+            primitive.material = entry.first->second;
         }
-        outMeshes.push_back(std::move(meshOut));
     }
 
-    if (outMeshes.empty() || formatOverflow) return false;
-    struct ImageOut { u32 view = 0; std::string name, mime, uri; };
-    std::vector<ImageOut> images;
-    using gltf_channels::Image;
     const auto& assets = scene.textureAssets();
-    std::map<Image, u32> textureIndices;
+    using gltf_channels::Image;
     auto mapsFor = [&](const MaterialRow& row) {
         auto material = materialAt(row.source);
         for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
@@ -1013,189 +1209,39 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
             maps.normal.op = gltf_channels::Direct;
         return std::pair{maps, Image{0, {material.mapAssets[kMapEmission], kInvalidU32, kInvalidU32}}};
     };
-    u32 materialCount = 0;
-    for (auto& [row, index] : materials) {
-        index = materialCount++;
+    std::vector<u32> order(materials.size());
+    for (const auto& [row, index] : materials) {
         const auto [maps, emission] = mapsFor(row);
-        for (const auto& image : {maps.color, maps.metalRough, maps.normal, maps.occlusion, emission})
-            if (image.op || image.src[0] != kInvalidU32) textureIndices.try_emplace(image, kInvalidU32);
+        order[index] = writer.material(materialAt(row.source), maps, emission.src[0]);
     }
-    bool webp = false;
-    for (auto& [recipe, id] : textureIndices) {
+    for (auto& mesh : writer.meshes)
+        for (auto& primitive : mesh) primitive.material = order[primitive.material];
+    for (u32 index = 0; index < writer.textures.size(); ++index) {
+        const auto& recipe = writer.textures[index].recipe;
         const auto input = std::ranges::find_if(recipe.src, [&](u32 token) { return token < assets.size(); });
         if (input == recipe.src.end()) return false;
         const auto& asset = assets[*input];
-        id = static_cast<u32>(images.size());
         std::span<const u8> data = asset.encodedBytes;
         if (data.empty() && !recipe.op) {
-            if (asset.path.empty()) return false;
-            images.push_back({0, asset.path, {}, asset.path});
+            if (!writer.image(index, {}, 0, asset.path)) return false;
             continue;
         }
-        std::string mime = imageMime(data);
         std::vector<u8> baked;
-        if (recipe.op || mime == "image/bmp") {
+        if (recipe.op || imageMime(data) == "image/bmp") {
             if (!source.decode) return gltfError(error, "GLB texture channels require an image decoder");
             baked = bakeGltfImage(scene, recipe, source);
             if (baked.empty()) return gltfError(error, "Cannot bake GLB channels from the embedded texture data");
             data = baked;
-            mime = "image/png";
         }
-        if (mime.empty()) return false;
-        webp |= mime == "image/webp";
-        images.push_back({appendBin(data.data(), data.size(), 0), asset.path, mime, {}});
+        if (data.size() > kInvalidU32 || !writer.image(index, data, static_cast<u32>(data.size()), asset.path)) return false;
+        const auto offset = bin.size();
+        bin.resize(writer.binBytes);
+        std::memcpy(bin.data() + offset, data.data(), data.size());
     }
-    auto textureIndex = [&](const Image& image) {
-        const auto it = textureIndices.find(image);
-        return it == textureIndices.end() ? kInvalidU32 : it->second;
-    };
-    if (formatOverflow || bin.size() > std::numeric_limits<u32>::max() - 3u) return false;
-    while (bin.size() & 3u) bin.push_back(0u);
-
-    std::ostringstream js;
-    js.imbue(std::locale::classic());
-    js << std::setprecision(std::numeric_limits<f64>::max_digits10);
-    js << "{\"asset\":{\"version\":\"2.0\",\"generator\":\"Frame Native\"},";
-    js << "\"scene\":0,\"scenes\":[{\"nodes\":[";
-    for (size_t i = 0; i < nodes.size(); ++i) js << (i ? "," : "") << i;
-    js << "]}],";
-
-    js << "\"nodes\":[";
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        const auto oi = nodes[i].occurrence;
-        const auto& occ = occs[oi];
-        const auto& name = meshes[occ.meshIndex].name;
-        js << (i ? "," : "") << "{\"name\":\"" << jsonEscape(name.empty() ? "Mesh_" + std::to_string(oi) : name)
-           << "\",\"mesh\":" << nodes[i].meshIdx << ",\"matrix\":[";
-        for (u32 k = 0; k < 16; ++k) js << (k ? "," : "") << occ.world.m[k];
-        js << "]";
-        js << "}";
-    }
-    js << "],";
-
-    if (!images.empty()) {
-        js << "\"images\":[";
-        for (size_t i = 0; i < images.size(); ++i) {
-            js << (i ? "," : "") << "{";
-            if (images[i].uri.empty()) js << "\"bufferView\":" << images[i].view << ",\"mimeType\":\"" << images[i].mime << "\"";
-            else js << "\"uri\":\"" << jsonEscape(images[i].uri) << "\"";
-            js << ",\"name\":\"" << jsonEscape(images[i].name) << "\"}";
-        }
-        js << "],\"textures\":[";
-        for (size_t i = 0; i < images.size(); ++i) {
-            if (i) js << ",";
-            if (images[i].mime == "image/webp") js << "{\"extensions\":{\"EXT_texture_webp\":{\"source\":" << i << "}}}";
-            else js << "{\"source\":" << i << "}";
-        }
-        js << "],";
-    }
-    if (!materials.empty()) {
-        bool usesIor = false;
-        js << "\"materials\":[";
-        for (const auto& [row, i] : materials) {
-            const auto& m = materialAt(row.source);
-            const auto [maps, emissive] = mapsFor(row);
-            const Vec3f lin = MaterialRecord::hslToLinear(m.h, m.s, m.l);
-            const f64 alpha = std::clamp(1.0 - m.opac * 0.01, 0.0, 1.0);
-            js << (i ? "," : "") << "{\"name\":\"" << jsonEscape(m.name) << "\",\"pbrMetallicRoughness\":{"
-               << "\"baseColorFactor\":[" << lin.x << "," << lin.y << "," << lin.z << "," << alpha << "],"
-               << "\"metallicFactor\":" << std::clamp(m.metal * 0.01, 0.0, 1.0) << ","
-               << "\"roughnessFactor\":" << std::clamp(m.rough * 0.01, 0.0, 1.0);
-            const u32 color = textureIndex(maps.color), mr = textureIndex(maps.metalRough);
-            if (color != kInvalidU32) js << ",\"baseColorTexture\":{\"index\":" << color << "}";
-            if (mr != kInvalidU32) js << ",\"metallicRoughnessTexture\":{\"index\":" << mr << "}";
-            js << "}";
-            const u32 normal = textureIndex(maps.normal), ao = textureIndex(maps.occlusion), emission = textureIndex(emissive);
-            if (normal != kInvalidU32) js << ",\"normalTexture\":{\"index\":" << normal << ",\"scale\":" << m.bump * .01 << "}";
-            if (ao != kInvalidU32) js << ",\"occlusionTexture\":{\"index\":" << ao << ",\"strength\":" << std::clamp(m.aoStrength * .01, 0.0, 1.0) << "}";
-            if (emission != kInvalidU32) js << ",\"emissiveTexture\":{\"index\":" << emission << "}";
-            if (m.emm > 0 || emission != kInvalidU32) {
-                const f64 ef = (m.emm > 0) ? (m.emm * 0.01) : 1.0;
-                js << ",\"emissiveFactor\":[" << ef << "," << ef << "," << ef << "]";
-            }
-            const u32 alphaMode = maps.alphaMode;
-            js << ",\"doubleSided\":true,\"alphaMode\":\"" << (alphaMode == 2 ? "MASK" : (alphaMode == 3 ? "BLEND" : "OPAQUE")) << "\"";
-            if (alphaMode == 2) js << ",\"alphaCutoff\":" << std::clamp(m.alphaCutoff * .01, 0.0, 1.0);
-            if (m.ior != 1.5) {
-                usesIor = true;
-                js << ",\"extensions\":{\"KHR_materials_ior\":{\"ior\":" << m.ior << "}}";
-            }
-            js << "}";
-        }
-        js << "],";
-        if (usesIor || webp) {
-            js << "\"extensionsUsed\":[";
-            if (usesIor) js << "\"KHR_materials_ior\"";
-            if (webp) js << (usesIor ? "," : "") << "\"EXT_texture_webp\"";
-            js << "],";
-            if (webp) js << "\"extensionsRequired\":[\"EXT_texture_webp\"],";
-        }
-    }
-
-    js << "\"meshes\":[";
-    for (size_t i = 0; i < outMeshes.size(); ++i) {
-        js << (i ? "," : "") << "{\"primitives\":[";
-        for (size_t pi = 0; pi < outMeshes[i].prims.size(); ++pi) {
-            const auto& p = outMeshes[i].prims[pi];
-            js << (pi ? "," : "") << "{\"attributes\":{\"POSITION\":" << p.posAcc
-               << ",\"NORMAL\":" << p.normAcc;
-            if (p.hasUv) js << ",\"TEXCOORD_0\":" << p.uvAcc;
-            js << "},\"indices\":" << p.idxAcc;
-            js << ",\"material\":" << materials.at(p.material);
-            js << "}";
-        }
-        js << "]}";
-    }
-    js << "],";
-
-    js << "\"accessors\":[";
-    for (size_t i = 0; i < accs.size(); ++i) {
-        const auto& a = accs[i];
-        js << (i ? "," : "") << "{\"bufferView\":" << a.bv << ",\"componentType\":" << a.compType
-           << ",\"count\":" << a.count << ",\"type\":\"" << a.type << "\"";
-        if (a.hasMinMax) {
-            js << ",\"min\":[" << a.mn.x << "," << a.mn.y << "," << a.mn.z << "]"
-               << ",\"max\":[" << a.mx.x << "," << a.mx.y << "," << a.mx.z << "]";
-        }
-        js << "}";
-    }
-    js << "],";
-
-    js << "\"bufferViews\":[";
-    for (size_t i = 0; i < bvs.size(); ++i) {
-        js << (i ? "," : "") << "{\"buffer\":0,\"byteOffset\":" << bvs[i].offset
-           << ",\"byteLength\":" << bvs[i].length;
-        if (bvs[i].target) js << ",\"target\":" << bvs[i].target;
-        js << "}";
-    }
-    js << "],";
-
-    js << "\"buffers\":[{\"byteLength\":" << bin.size() << "}]}";
-
-    std::string jsonStr = std::move(js).str();
-    while (jsonStr.size() & 3u) jsonStr.push_back(' ');
-
-    if (bin.size() > std::numeric_limits<u32>::max() - 28u ||
-        jsonStr.size() > std::numeric_limits<u32>::max() - 28u - bin.size()) return false;
-    const u32 jsonLen  = static_cast<u32>(jsonStr.size());
-    const u32 binLen   = static_cast<u32>(bin.size());
-    const u32 totalLen = 12u + 8u + jsonLen + 8u + binLen;
-
+    std::vector<u8> header;
+    if (!writer.finish(header)) return false;
     outBytes = std::move(bin);
-    outBytes.resize(totalLen);
-    if (binLen) std::memmove(outBytes.data() + 28 + jsonLen, outBytes.data(), binLen);
-    auto writeU32 = [&](size_t off, u32 v) { std::memcpy(outBytes.data() + off, &v, 4); };
-    writeU32(0, 0x46546C67u); // "glTF"
-    writeU32(4, 2u);
-    writeU32(8, totalLen);
-
-    writeU32(12, jsonLen);
-    writeU32(16, 0x4E4F534Au); // "JSON"
-    std::memcpy(outBytes.data() + 20, jsonStr.data(), jsonLen);
-
-    const size_t binOff = 20u + jsonLen;
-    writeU32(binOff + 0, binLen);
-    writeU32(binOff + 4, 0x004E4942u); // "BIN\0"
+    outBytes.insert(outBytes.begin(), header.begin(), header.end());
     return true;
 }
 

@@ -2,6 +2,8 @@
 .gitattributes text eol=lf
 .gitignore text eol=lf
 AGENTS.md text eol=lf
+/font binary
+tools/fonts/OFL.txt text eol=lf
 frame-icon.svg text eol=lf
 frame-sw.js text eol=lf
 index.html text eol=lf

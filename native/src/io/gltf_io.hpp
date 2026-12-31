@@ -5,6 +5,9 @@
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "io/mesh_io.hpp"
+#include "io/gltf_channels.hpp"
+
+#include <map>
 #include "scene/scene_store.hpp"
 
 #include <filesystem>
@@ -44,6 +47,62 @@ bool importGlbBytes(std::span<const u8> bytes,
                     bool merge = false,
                     std::string* outError = nullptr,
                      const ImportFiles* files = nullptr);
+
+// Both hosts emit the same binary glTF document. The host owns the BIN
+// blocks (native bytes, or Blob parts built directly from GPU readbacks).
+struct GlbWriter {
+    struct View { u32 offset, length, target; };
+    struct Accessor {
+        u32 view, count, component;
+        const char* type;
+        Aabb3f bounds;
+        u32 filled = 0;
+    };
+    struct Streams { u32 position, normal, uv = kInvalidU32; auto operator<=>(const Streams&) const = default; };
+    struct Primitive {
+        Streams attributes;
+        u32 index, material;
+        auto operator<=>(const Primitive&) const = default;
+    };
+    struct Node {
+        std::string name;
+        Mat4d matrix;
+        u32 mesh = kInvalidU32;
+        std::vector<u32> children;
+    };
+    struct Material {
+        MaterialRecord fields;
+        u32 color, emission, orm, normal, occlusion, alphaMode;
+    };
+    struct Texture {
+        gltf_channels::Image recipe;
+        std::string name, mime;
+        u32 view = kInvalidU32;
+    };
+
+    std::vector<View> views;
+    std::vector<Accessor> accessors;
+    std::vector<Node> nodes;
+    std::vector<u32> roots;
+    std::vector<std::vector<Primitive>> meshes;
+    std::vector<Material> materials;
+    std::vector<Texture> textures;
+    std::map<gltf_channels::Image, u32> textureIndices;
+    u32 binBytes = 0;
+
+    u32 view(u64 length, u32 target);
+    bool attributes(Streams& ids, u32 count, bool uv);
+    u32 indices(u32 count);
+    bool vertices(const Streams& ids, std::span<const Vec3f> positions, std::span<const Vec3f> normals,
+                  std::span<const u32> packed, std::span<const u32> corners, Vec3f* posOut, Vec3f* normalOut,
+                  Vec2f* projected, u32* expanded, const gltf_channels::Projection* projection, u32 count);
+    bool node(std::string name, Mat4d matrix, u32 parent, bool millimetres);
+    u32 material(const MaterialRecord&, const gltf_channels::Plan&, u32 emission);
+    // An empty prefix denotes an external image URI. The MIME probe requires
+    // at most twelve bytes even when the encoded payload is large.
+    bool image(u32 index, std::span<const u8> prefix, u32 length, std::string name);
+    bool finish(std::vector<u8>& header) const;
+};
 
 struct GltfImageSource {
     std::function<bool(const TextureAssetRecord&, std::vector<u8>&, u32&, u32&)> decode;

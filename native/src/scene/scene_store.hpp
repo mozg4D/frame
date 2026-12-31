@@ -1300,13 +1300,9 @@ public:
     bool ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, std::span<const EntityId> owners);
     bool ensureFullPatchMeshes(std::vector<CanonicalMesh>& meshes, EntityId only = EntityId::invalid());
     inline static std::function<bool()> physicsCheckpoint;
-    bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
+    bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>* meshes, std::vector<u32>& outRebuiltMeshIndices,
                            const GpuSplinePatchFn& gpuPatchFn = {}, EntityId onlyEntity = EntityId::invalid(),
                            PhysicsProgress* progress = nullptr);
-    bool stepSplinePhysicsCagesOnly(f64 dtSec, std::vector<Guid128>& outDirtyOwners,
-                                    EntityId onlyEntity = EntityId::invalid(),
-                                    PhysicsProgress* progress = nullptr);
-
     // Optional mesh span for Surface Cloner sampling
     void setSurfaceClonerMeshes(std::span<const CanonicalMesh> meshes) {
         // The host refreshes this span every frame, even for an unchanged scene.

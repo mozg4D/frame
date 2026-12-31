@@ -63,12 +63,18 @@ static void iconMasks() {
     check(std::equal(native.begin()+edge,native.begin()+edge+4,web.begin()+edge),"coverage crossed icon tile");
 }
 
-int main(int argc,char** argv) {
+int main(int argc,char** argv) try {
     check(argc==2,"Expected the supplement path");
     stripeSamples();
     iconMasks();
     std::ifstream input(argv[1],std::ios::binary);
     std::vector<u8> pack{std::istreambuf_iterator<char>(input),{}};
+    check(spline_font::usesSupplement("\xe4\xb8\xad\xe6\x97\xa5\xed\x95\x9c\xf0\xa0\x80\x8b") && !spline_font::usesSupplement("Frame") &&
+          !spline_font::inSupplement(0x323af) && !spline_font::hasSupplement(),
+          "Probe exact coverage without loading any supplementary outlines");
+    size_t coverage=0;
+    for (u32 cp=0; cp<=0x10ffff; ++cp) coverage+=spline_font::inSupplement(cp);
+    check(coverage==43506,"Supplement directory and code point coverage");
     check(!spline_font::lookup(0x4e2d) && !spline_font::hasSupplement(),"base glyph lookup loaded the supplement");
     check(!pack.empty() && !spline_font::installSupplement({pack.data(),pack.size()-1}),"truncated pack");
     check(spline_font::installSupplement(pack),"supplement rejected");
@@ -99,7 +105,8 @@ int main(int argc,char** argv) {
     check(tip.x>=4 && tip.x+tip.width<=96 && tip.y>=4 && tip.y+tip.height<100 && tip.height==40,
           "multiline tooltip avoids the lower right edge");
     const auto columns=browserColumns(256,10,1000,30,-1000,-1000);
-    check(columns.nameWidth+columns.tagWidth==96 && columns.tagPan==columns.tagWidth-510,"clamped tree columns");
+    check(columns.indent==135 && columns.nameWidth==56 && columns.tagWidth==17 &&
+          columns.namePan==-944 && columns.tagPan==-493,"clamped tree columns");
     const std::string sample="Q𠀋語\nБ";
     Widget w{Widget::Field,3,0xffffffff,0,0,0,84,32,0,u32(sample.size()),1,3,0,0,24,8};
     ui.paint({&w,1},sample,84,32,1);
@@ -135,4 +142,7 @@ int main(int argc,char** argv) {
     check(history.replay(value,anchor,caret,false) && history.change(value,anchor,caret,1,5,""),"alternate edit");
     check(!history.replay(value,anchor,caret,true),"redo cleared");
     std::cout<<"PASS Frame LCD glyphs, Unicode hit/selection, scroll, menu and local history\n";
+} catch (const std::exception& e) {
+    std::cerr << "UI glyph check failed: " << e.what() << '\n';
+    return 1;
 }

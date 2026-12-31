@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-namespace frame { struct TimelineState; }
+namespace frame { struct TimelineState; namespace anim { struct CurvePlot; } }
 
 namespace frame::editor::anim_edit {
 
@@ -100,6 +100,7 @@ struct CurvesViewRequest {
     bool                 hasAxes = false;
     std::span<const u32> axes;
     bool                 fit     = false;
+    std::optional<u32>   cycleAxis;
 };
 
 // Exact safe nonnegative integer frame check ([0, 2^53 - 1]).
@@ -219,6 +220,75 @@ Status planKeyEdit(const KeyEditRequest& req,
                    std::vector<anim::AxisKey> axes[3],
                    KeyEditResult& out,
                    std::string* outError = nullptr);
+
+// All distances are in logical pixels. Time uses a shared X range followed
+// by one or more independent Y ranges (the plot and each visible channel).
+enum class CurveAxis : u8 { Frame, Continuous, Plot, Value, DepX, DepY };
+enum class CurveGesture : u8 { Pan, Zoom, Wheel, Orbit };
+
+struct CurveRange {
+    f64 lo = 0, hi = 1;
+    bool valid() const noexcept;
+    f64 value(f64 t) const noexcept;
+    f64 unit(f64 x) const noexcept;
+};
+struct CurveOrbit {
+    f64 yaw = -.68, pitch = .48, zoom = 1, panX = 0, panY = 0;
+    bool valid() const noexcept;
+};
+struct CurveMotion {
+    u8 mode;
+    CurveGesture gesture;
+    bool strip, shift, ctrl;
+    f64 width, height, x, y, dx, dy;
+};
+
+CurveRange fitCurveRange(CurveRange data, CurveAxis axis) noexcept;
+// Source and destination may alias. Unrepresentable input leaves the
+// affected range unchanged, so a subsequent inverse gesture still works.
+bool moveCurves(const CurveMotion& motion, std::span<CurveRange> ranges, CurveOrbit* orbit) noexcept;
+
+struct CurvePlane {
+    CurveRange x, y;
+    f64 width, height;
+
+    Vec2d project(Vec2d point) const noexcept;
+    Vec2d unproject(Vec2d pixel) const noexcept;
+};
+
+struct CurveSurface {
+    struct Face { u32 a, b, c, rgba; };
+    struct Dot { Vec2d pixel; u32 rgba; };
+    std::array<Vec2d, 8> corners;
+    std::array<Vec2d, 20> grid;
+    std::vector<Dot> dots;
+    std::vector<Vec2d> drops;
+    std::vector<Face> faces;
+};
+
+class CurveProjector {
+public:
+    CurveProjector(f64 width, f64 height, const CurveOrbit& orbit) noexcept;
+    bool representable() const noexcept;
+    Vec2d project(f64 x, f64 y, f64 z) const noexcept;
+    CurveSurface surface(const anim::CurvePlot& plot) const;
+private:
+    Vec3d camera(f64 x, f64 y, f64 z) const noexcept;
+    Vec2d pixel(Vec3d point) const noexcept;
+    f64 cy, sy, cp, sp, scale;
+    Vec2d center;
+};
+
+struct CurveTick {
+    f64 value, pixel;
+    u32 major, label;
+};
+struct CurveGrid {
+    CurveRange range;
+    f64 pixels, step, index, stride;
+    bool next(CurveTick& tick) noexcept;
+};
+CurveGrid curveGrid(CurveRange range, CurveAxis axis, f64 pixels) noexcept;
 
 // Curves dependency axis normalization & view planning.
 u32 normalizeDepAxes(u32 channelCount,

@@ -20,10 +20,12 @@ The [FGP2 reader](src/geometry/spline_font_pack.hpp) supplies the same
 812 glyphs to both hosts. Pages are inflated on first use. Smooth joints
 use one direction and two lengths. An isolated two-arc profile derives its
 plane from the controls when its anchors alone do not determine a plane.
-No generator crease thresholds changed. The optional CJK pack is independent
-of the base font. See [delivery and encoding](../fonts/README.md).
+The [font](../font) file contains only supplementary outlines. The embedded
+coverage table tells both hosts when to load it. The web editor fetches it
+on first use. Exported Players include it only for documents that need it.
 
-Check [font source and encoding](../fonts/README.md), `node tools/fonts/digons.mjs` and native Text cases after changing the pack. Compare control streams in WASM and MSVC.
+See [font checks](../tools/fonts/README.md) and the native Text tests for
+rebuilding and comparing decoded controls across both hosts.
 
 The translated-ring fast path accepts a two-arc loop only when the spans
 are distinct and the sampled ring has nonzero projected area. Run the dense dot and retraced-arc probes with `curvedTextSweep` and `planarExtrude`. Verify editable conversion and HASH reopen.

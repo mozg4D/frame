@@ -821,8 +821,12 @@ const {textPresetChecks} = await (async (H) => {
   K.attachWasm(globalThis.frameWasm);
   check('Redundant embedded font blob and JS text decoder are removed from index.html',!html.includes('id="frame-spline-font"')&&!html.includes('function decodeTextFont(')&&!html.includes('function cachedText(')&&!html.includes('function loadFont('));
   // Independently generated packed controls and an exact cross-host byte reference.
-  const packed=await readFile(new URL('../fonts/base.fgp',import.meta.url));
+  const header=await readFile(new URL('../native/src/geometry/frame_font_data.hpp',import.meta.url),'utf8');
+  const packed=Buffer.from(header.split(' kData[')[1].split('{')[1].split('};')[0].match(/\d+/g).map(Number));
   check('Text pack matches the Python reference',createHash('sha256').update(packed).digest('hex')===reference.fontSHA256);
+  const needs=values=>globalThis.frameWasm.splineFontNeeded(values);
+  check('Base characters and unsupported code points need no external data',!needs(['A', 'Й', 'α', '\u{323af}']));
+  check('Supplementary code points survive UTF-8 batch seams',needs(['a'.repeat(16381),'\u{2000b}'])&&needs('x'.repeat(16383)+'文'));
   const controlBytes=globalThis.frameWasm.splineFontControlBytes();
   check('All 812 character splines in frame-core.wasm match the native packed controls',createHash('sha256').update(controlBytes).digest('hex')==='5740a76b1e60d7fbe962251db1b619a4ce28072397cfb94379cd4d74e9e6ac99');
   const splines=Object.create(null);

@@ -5,7 +5,7 @@ import json
 from math import floor
 from pathlib import Path
 
-from base import ROOT, BASELINE, LINE_HEIGHT
+from base import ROOT, BASELINE, LINE_HEIGHT, prepared, BASE_HEADER
 from polar import HEIGHT
 from read_pack import read_glyph, read_pack
 
@@ -49,9 +49,9 @@ if __name__ == '__main__':
     directory = ROOT / 'tests/scenes'
     old = json.loads((directory / 'text-glyph-reference.json').read_text(encoding='utf-8'))
     labels = [item['text'] for item in old['layouts']] + ['ȚҚӨệ\nỮằƁɛ']
-    data = (ROOT / 'fonts/base.fgp').read_bytes()
+    data = prepared('base')
     glyphs = {chr(cp):scaled(record) for cp, record in read_pack(data)}
-    reference = dict(source='fonts/base.fgp', fontSHA256=sha256(data).hexdigest(),
+    reference = dict(source=BASE_HEADER.relative_to(ROOT).as_posix(), fontSHA256=sha256(data).hexdigest(),
                      glyphs={c:dict(segments=len(e),digest=checksum(e)) for c, (_,e) in glyphs.items()},
                      layouts=[dict(text=t,curves=list(layout(t,glyphs))) for t in labels])
     (directory / 'text-packed-reference.json').write_text(

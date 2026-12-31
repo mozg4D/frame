@@ -1,3 +1,4 @@
+import {checkPluginTab} from './dock-icon.mjs';
 import {zooFixture} from './scenes/zoo-fixture.mjs';
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript} from "./test-policy.mjs";
 import {readFile, writeFile, mkdir, mkdtemp, rm, copyFile} from "node:fs/promises";
@@ -613,7 +614,7 @@ async function geometryFormatChecks(page){
  try{
   const startup=await call('scene.inspect');check('Startup material library contains only Default',startup.materials.length===1&&startup.materials[0].name==='Default',startup.materials);
   check('Open dialog lists supported scenes and their BIN/image companions',await page.locator('#frameSceneFile').getAttribute('accept')==='.hash,.stl,.obj,.gltf,.glb,.ply,.vtk,.3mf,.svg,.step,.stp,.dxf,.bin,image/*');
-  check('Plugins tab follows Textures and shows three squares plus add',await page.evaluate(()=>document.querySelector('#tabTextures').nextElementSibling.id==='tabPlugins'&&document.querySelectorAll('#tabPlugins svg rect').length===3&&document.querySelector('#tabPlugins svg path')?.getAttribute('d')==='M22 18h1v4h4v1h-4v4h-1v-4h-4v-1h4z'));
+  await checkPluginTab(page,check);
   await measure('Save dropdown opening',500,()=>page.locator('#btnSave').hover());check('Save hover exposes every Save As format',await page.locator('#menu').isVisible()&&(await page.locator('#menu').innerText()).includes('PLY mesh'));await page.mouse.move(400,500);await page.keyboard.press('Escape');
   await page.evaluate(()=>{window.__pickedFormats=[];window.showSaveFilePicker=async options=>{__pickedFormats.push(options);throw new DOMException('Test cancelled','AbortError');};});
   await page.locator('#btnSave').hover();await page.getByRole('menuitem',{name:'PLY mesh (.ply)',exact:true}).click();await call('scene.inspect');check('Save dropdown chooses PLY once',await page.evaluate(()=>__pickedFormats.length===1&&__pickedFormats[0].suggestedName.endsWith('.ply')));

@@ -8,7 +8,7 @@ from pathlib import Path
 import struct
 import subprocess
 
-from base import BASELINE
+from base import BASELINE, prepared
 from curves import combine, flat, line, reduce_contour, signed_area20
 from read_pack import read_pack, read_glyph
 from spacing import spaced, too_close
@@ -58,7 +58,7 @@ def regression():
 
 def audit(name, args, covered, digons):
     from polar import HEIGHT
-    records = read_pack((args.directory / (name + ".fgp")).read_bytes())
+    records = read_pack(prepared(name, args.directory))
     stats, verified, codes = Counter(), Counter(), set()
     bound = 0.
     if args.sources:
@@ -122,7 +122,7 @@ def audit(name, args, covered, digons):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--directory", type=Path, default=ROOT / "fonts")
+    parser.add_argument("--directory", type=Path)
     parser.add_argument("--sources", type=Path)
     parser.add_argument("--library", type=Path)
     parser.add_argument("--wasm", type=Path, help="Run generator tests with a candidate module")

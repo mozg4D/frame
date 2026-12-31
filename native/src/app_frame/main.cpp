@@ -7626,7 +7626,7 @@ int main(int argc, char** argv) {
                     editor::anim_edit::physicsAtFrame(static_cast<f64>(fi), true, scene.hasActiveMorphEditSession()) ==
                         editor::anim_edit::PhysicsClockAction::StepOne) {
                     std::vector<u32> physReb;
-                    if (scene.stepSplinePhysics(1.0 / 60.0, assets.canonical, physReb, gpuPatchFn)) {
+                    if (scene.stepSplinePhysics(1.0 / 60.0, &assets.canonical, physReb, gpuPatchFn)) {
                         bool addedNewMesh = false;
                         if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
                         if (addedNewMesh) gpuMeshesDirty = true;
@@ -11243,7 +11243,7 @@ int main(int argc, char** argv) {
                     scene.restoreAllSplinePhysicsToRest();
                 } else if (physAct == 2u) {
                     std::vector<u32> physRebuilt;
-                    if (scene.stepSplinePhysics(1.0 / 60.0, assets.canonical, physRebuilt, gpuPatchFn)) {
+                    if (scene.stepSplinePhysics(1.0 / 60.0, &assets.canonical, physRebuilt, gpuPatchFn)) {
                         bool addedNewMesh = false;
                         if (assets.syncAppendedFromCanonical()) addedNewMesh = true;
                         if (addedNewMesh) gpuMeshesDirty = true;

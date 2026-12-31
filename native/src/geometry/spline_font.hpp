@@ -30,11 +30,14 @@ using SupplementProvider = std::span<const u8>(*)();
 void setSupplementProvider(SupplementProvider provider);
 std::span<const u8> supplementData();
 bool hasSupplement();
+// The coverage index is embedded with the base outlines. A query never
+// maps the external data or decodes a font page.
+bool inSupplement(u32 cp);
 bool usesSupplement(std::string_view text);
 u32 nextUtf8(std::string_view text, size_t& at);
 const FontGlyph* lookup(u32 codepoint);
 
-inline bool supplementaryScript(u32 cp) {
+inline bool wideCell(u32 cp) {
     return (cp>=0x1100 && cp<=0x11ff) || (cp>=0x2e80 && cp<=0x9fff) ||
            (cp>=0xa960 && cp<=0xa97f) || (cp>=0xac00 && cp<=0xd7ff) ||
            (cp>=0xf900 && cp<=0xfaff) || (cp>=0xfe10 && cp<=0xfe6f) ||

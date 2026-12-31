@@ -1124,7 +1124,7 @@ def require_mesh_ops_links(pc, web, objects, functions, exports, refs):
 def require_anim_edit_links(pc, web, objects, functions, exports, refs):
     """Verify portable C++23 animation, timeline, Curves view and timed-graph linkage across Desktop and WASM."""
     # Single-caller helpers may inline under MSVC LTCG / Emscripten -O3 LTO; require
-    # contributing C++ objects, surviving core/consumer symbols on both targets, and all 6 U6a animation exports.
+    # contributing C++ objects, surviving core/consumer symbols on both targets, and all U6a animation exports.
     desktop_syms = ('frame::editor::anim_edit::planKeyEdit',
                     'frame::editor::anim_edit::evaluateTimedGraph',
                     'frame::editor::anim_edit::applyPsrToLocalMm',
@@ -1136,6 +1136,9 @@ def require_anim_edit_links(pc, web, objects, functions, exports, refs):
             'frame_wasm_anim_timeline_v1',
             'frame_wasm_anim_apply_psr_v1',
             'frame_wasm_anim_timed_graph_v1',
+            'frame_wasm_curves_fit',
+            'frame_wasm_curves_grid',
+            'frame_wasm_curves_motion',
             'frame_wasm_curves_view_v1')
     needed_objs = {'animation_edit.cpp', 'animation.cpp', 'frame_ai_animation.cpp', 'editor_ui_fields.cpp'}
     linked = functions & set(exports) & refs

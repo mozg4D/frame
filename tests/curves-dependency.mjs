@@ -123,6 +123,7 @@ export function checkCurvesMath(core,baselineHtml,baselineCore=core) {
 
 function valueFit(html,core) {
   const names=['frameHasAxis','frameSortedFrames','frameCurveValueBounds'];
+  if (html.includes('function frameCurvesValueRange(')) names.push('frameCurvesValueRange');
   if (html.includes('function frameBezierNumber('))
     names.push('frameKeyNumbers','frameBezierNumber','frameSegmentControl');
   const code=names.map(name=>extractFunction(html,name)).join('\n');
@@ -166,6 +167,73 @@ export function checkCurveFit(core,baselineHtml,baselineCore=core) {
     for(const k of ['v0','v1']) assert.ok(Math.abs(old(ch)[k]-fit(ch)[k])<1e-11,k);
     benchmark({mode:'Time Fit',keys:keys.size},()=>old(ch),()=>fit(ch));
   }
+}
+
+export function checkCurveViewport(core) {
+  const view={f0:0,f1:100,v0:-2,v1:6},ranges=new Map([['y',{v0:10,v1:30}]]);
+  const m={width:1000,height:120,x:250,y:30,dx:100,dy:30};
+  const time=(op,extra={})=>core.curvesMotion('time',op,{...m,...extra},view,ranges);
+  const pan=time('pan');
+  assert.deepEqual(pan.view,{f0:-10,f1:90,v0:0,v1:8});
+  assert.deepEqual(pan.ranges.get('y'),{v0:15,v1:35});
+  const wheel=time('wheel',{dy:200});
+  assert.ok(Math.abs(wheel.view.f0+(Math.exp(.1)-1)*25)<1e-12);
+  const v=wheel.ranges.get('y');
+  assert.ok(Math.abs(v.v0*.25+v.v1*.75-25)<1e-12);
+  assert.equal(time('wheel',{shift:true}).view.f0,0);
+  assert.equal(time('wheel',{ctrl:true}).view.v0,-2);
+  assert.equal(time('zoom',{bottom:true}).view.v0,-2);
+  const wide=time('zoom',{dx:-7000,dy:7000}),narrow=time('zoom',{dx:5600,dy:-6400});
+  assert.ok(wide.view.f1-wide.view.f0>1e15&&wide.view.v1-wide.view.v0>1e15);
+  const width=narrow.view.f1-narrow.view.f0,height=narrow.view.v1-narrow.view.v0;
+  assert.ok(width>0&&width<1e-8&&height>0&&height<1e-11);
+  assert.deepEqual(time('zoom',{dx:1e300,dy:1e300}),{view,ranges});
+  assert.deepEqual(time('pan',{dx:0,dy:0}),{view,ranges});
+  assert.equal(core.curvesMotion('time','wheel',m,view,
+    new Map(Array.from({length:8192},(_,i)=>[i,{v0:i,v1:i+10}]))).ranges.size,8192);
+  const [tinyLo,tinyHi]=core.curvesFit(3,2e-30,3e-30);
+  assert.ok(0<tinyLo&&tinyLo<2e-30&&tinyHi>3e-30&&tinyHi<4e-30);
+  assert.ok(core.curvesFit(3,1.55e308,1.6e308).every(Number.isFinite));
+  const live=new Map([...ranges].map(([id,r])=>[id,{...r}]));
+  const member=live.get('y');
+  const moved=core.curvesMotion('time','pan',m,view,live,live);
+  assert.equal(moved.ranges,live);assert.equal(member,live.get('y'));
+  assert.deepEqual(moved.ranges,pan.ranges);
+  assert.ok(Number.isFinite(core.curvesGrid(4,-Number.MAX_VALUE,Number.MAX_VALUE,1).step));
+  const fine=core.curvesGrid(4,0,100,50000);
+  assert.ok(fine.lines.length>900&&fine.lines.filter(l=>l.label).length>400);
+  for(const [lo,hi] of [[1e16,1e16+4],[0,Number.MIN_VALUE],[-Number.MAX_VALUE,Number.MAX_VALUE]]){
+    const grid=core.curvesGrid(3,lo,hi,900);
+    assert.ok(grid.step>0&&grid.lines.length>0);
+    assert.ok(grid.lines.every((t,i)=>Number.isFinite(t.value)&&t.pixel>=0&&t.pixel<=900&&
+      (!i||grid.lines[i-1].value<t.value)));
+  }
+  const state=new Uint32Array([1,2,0,1,2,3,0,0]);
+  assert.equal(core.curvesView(state,3,128,null).status,0);
+  assert.deepEqual(Array.from(state.subarray(2,5)),[1,0,2]);
+  const paint=(values,mode,previous)=>core.curvesDependency(
+    channels(values).slice(0,mode).map(({t,axis})=>({t,axis,frames:[...t.keys.keys()],base:0})),
+    {width:1000,height:120,state:previous});
+  const p=paint(square,2);
+  assert.deepEqual(p.view,{x0:-100,x1:1100,y0:-140,y1:1140});
+  assert.ok(Math.abs(p.points[2].x-1000*11/12)<1e-10);
+  const q=core.curvesMotion('2d','pan',m,p.view);
+  assert.deepEqual([q.x0,q.x1,q.y0,q.y1],[-220,980,180,1460]);
+  const z=core.curvesMotion('2d','zoom',m,q);
+  assert.ok(z.x1-z.x0<1200&&z.y1-z.y0>1280);
+  const surface=paint(square,3);
+  assert.equal(surface.triangles.length,2);
+  assert.equal(surface.grid.length,40);
+  assert.deepEqual([surface.points[0].x,surface.points[0].y],[surface.corners[0].x,surface.corners[0].y]);
+  assert.ok(surface.triangles.every(t=>t.rgba>>>24===219));
+  const turn=core.curvesMotion('3d','orbit',{...m,dy:300},surface.orbit);
+  assert.ok(turn.pitch>3&&turn.yaw< -1.5);
+  const orbit=core.curvesMotion('3d','wheel',{...m,dy:-5000},turn);
+  assert.ok(orbit.zoom>100);
+  const ride=paint(line,3,orbit);
+  assert.equal(ride.triangles.length,0);
+  assert.ok(ride.points.every(v=>[v.x,v.y,v.floorX,v.floorY].every(Number.isFinite)));
+  assert.deepEqual(core.curvesMotion('3d','wheel',{...m,dy:1e300},turn),turn);
 }
 
 export async function checkCurvesHost(api) {
@@ -220,6 +288,7 @@ if (isMainModule(import.meta.url)) {
   if (old) console.log({baseline,isolatedBaselineWasm:before!==core});
   checkCurvesMath(core,old,before);
   checkCurveFit(core,old,before);
+  checkCurveViewport(core);
   console.log('PASS Curves embedded WASM');
   if(process.argv.includes('--hosts')) await hosts();
 }

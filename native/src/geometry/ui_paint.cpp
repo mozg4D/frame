@@ -106,6 +106,7 @@ bool symbol(Coverage& path, u32 cp, f32 width, f32 scale) {
 } // namespace
 
 void GlyphAtlas::clear() {
+    missingSupplement_=false;
     cache_.clear(); pages_.clear(); x_=y_=1; h_=0;
 }
 
@@ -117,6 +118,7 @@ GlyphInfo GlyphAtlas::rasterize(u32 cp, FontKind font, u32 px) {
     Coverage path;
     const f32 scale=std::round(f32(px)*10/14)*.01f;
     const auto* glyph=spline_font::lookup(cp);
+    if (!glyph && spline_font::inSupplement(cp)) missingSupplement_=true;
     if (!glyph && !symbol(path,cp,g.advanceX,f32(px)/14)) glyph=spline_font::lookup('?');
     if (glyph) {
         const auto advance=f32(glyph->advance);
@@ -124,7 +126,7 @@ GlyphInfo GlyphAtlas::rasterize(u32 cp, FontKind font, u32 px) {
         if (glyph->contours.empty()) return g;
         const f32 sx=std::min(scale,g.advanceX/std::max(1.f,advance));
         const f32 baseline=f32(spline_primitives::embeddedFontInfo().baseline);
-        const bool hint=!spline_font::supplementaryScript(cp) && px<24;
+        const bool hint=!spline_font::wideCell(cp) && px<24;
         auto map=[&](Vec3d p) {
             Vec2f v{g.advanceX*.5f+sx*f32(p.x),scale*(baseline-f32(p.y))};
             if (hint) {

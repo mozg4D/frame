@@ -228,15 +228,11 @@ std::string withCaretMarker(const std::string& s, size_t caret);
 
 editor::NumericScrubSpec toNumericScrubSpec(const EditorUi::NumericFieldSpec& spec);
 
-f64 niceGridStep(f64 span, f64 targetDivs);
 
 u32 curveTrackColor(const AnimationTrack& tr, size_t idx);
 
 std::string curveTrackShortLabel(const SceneStore& scene, const AnimationTrack& tr);
 
-std::vector<f64> collectCurvesSampleFrames(const std::vector<const AnimationTrack*>& trks, f64 fStart, f64 fEnd);
-
-Vec3f curvesHeightColor5Stop(f32 t);
 
 // Computes canonical selection frame (world * localPivot, supporting Symmetry occurrence & multi-selection),
 // reference frame (World I or Object parent rigid frame), and measurement basis (World I or Object polar basis).

@@ -2291,14 +2291,11 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 for (const auto& s : cage.segments) { t.pose.push_back(s.ha); t.pose.push_back(s.hb); }
             }
             std::vector<u32> reb;
-            std::vector<Guid128> dirtyOwners;
             PhysicsProgress progress{SceneStore::physicsCheckpoint};
             i64 stepped = 0;
             while (stepped < reqSteps) {
                 progress.stationary = targets.size() == 1;
-                const bool okStep = meshes
-                    ? scene.stepSplinePhysics(dt, *meshes, reb, {}, onlyId, &progress)
-                    : scene.stepSplinePhysicsCagesOnly(dt, dirtyOwners, onlyId, &progress);
+                const bool okStep = scene.stepSplinePhysics(dt, meshes, reb, {}, onlyId, &progress);
                 if (!okStep) {
                     for (auto& t : targets) {
                         if (t.tag) *scene.physicsTag(t.id) = std::move(*t.tag);
