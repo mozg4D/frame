@@ -859,6 +859,18 @@ private:
     std::optional<AuthorEnvelope> root_;
 };
 
+struct MaterialShelfSelection {
+    Guid128 active{}, anchor{};
+    std::vector<Guid128> members;
+};
+
+struct MaterialClipboard {
+    std::vector<MaterialRecord> rows;
+    std::vector<TextureAssetRecord> textures;
+    // Duplicate uses live image slots synchronously. Copy owns each image once across New/Open.
+    bool capture(const SceneStore& scene, std::span<const u32> slots, bool freezeImages);
+};
+
 // Independent scene clipboard (freezes source-time subtree snapshots so later edits never affect Paste)
 class SceneClipboard {
 public:
@@ -1443,9 +1455,13 @@ public:
     void setTextureCardHidden(Guid128 guid, bool hidden);
     u32  addMaterial(MaterialRecord mat);
     u32  addMaterialWithUndo(MaterialRecord mat);
-    u32  duplicateMaterialWithUndo(u32 materialId);
+    u32  insertMaterialCopiesWithUndo(const MaterialClipboard& source, editor::material::ShelfInsert placement,
+                                      std::optional<MaterialShelfSelection> selection = {});
+    MaterialShelfSelection snapshotShelf(std::span<const u32> indices, editor::material::ShelfFocus focus) const;
+    std::optional<MaterialShelfSelection> takeShelfSelection();
     bool deleteMaterialWithUndo(u32 materialId);
-    bool deleteMaterialsBatchWithUndo(std::span<const u32> materialIds);
+    bool deleteMaterialsBatchWithUndo(std::span<const u32> materialIds,
+                                      std::optional<MaterialShelfSelection> selection = {});
     u32  cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> meshes);
     u32  findIdenticalMaterial(u32 matId, bool includeDefault = true) const;
     u32  countMaterialUsers(u32 matId) const;
@@ -1876,6 +1892,8 @@ private:
     TransferStepResult finishActiveRollback(bool restored);
     TransferStepResult advanceActiveTransfer();
     void insertMaterialAtAndRemap(u32 insertIdx, MaterialRecord mat);
+    void spliceMaterialsAndRemap(u32 first, u32 removed, std::span<const MaterialRecord> inserted,
+                                 std::vector<CanonicalMesh>* meshesOverride = nullptr);
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;
     void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);
     void refreshHistoryTextureBytes();
@@ -2042,6 +2060,8 @@ private:
     // Scene material & texture asset library
     std::vector<MaterialRecord>                   materials_;
     Guid128                                       generatedDefaultMaterial_{};
+    std::optional<MaterialShelfSelection> shelfSelection_;
+    void rememberShelfSelection(HistoryEntry& history, MaterialShelfSelection before, MaterialShelfSelection after);
     std::vector<TextureAssetRecord>               textureAssets_;
     std::unordered_map<Guid128, u32, Guid128Hash> materialGuidMap_;
     std::unordered_map<Guid128, u32, Guid128Hash> assetGuidMap_;

@@ -83,6 +83,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         curvesHeightDip_ = std::clamp(curvesHeightDip_, 17.0f, maxCurvesDip);
     }
 
+    applyShelfSelection(scene);
     if (!scene.materials().empty() && activeMaterial_ >= scene.materials().size()) {
         activeMaterial_ = 0;
     }
@@ -5472,7 +5473,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         browserMarqueeStartY_ = input.pressStartY;
         browserMarqueeAdd_ = input.shiftDown;
         browserMarqueeToggle_ = input.ctrlDown;
-        browserMarqueeAutoScrollSuppressed_ = false;
         const auto previous = scene.selectionOrder();
         browserMarqueePrevSel_.assign(previous.begin(), previous.end());
         browserMarqueePrevPrimary_ = scene.selectedEntity();
@@ -5720,7 +5720,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     browserDragging_   = false;
                     browserDropRowOff_ = kInvalidU32;
                     browserDropToRoot_ = false;
-                    browserDragAutoScrollSuppressed_ = false;
                 }
             }
         }
@@ -5833,30 +5832,39 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         startBrowserMarquee();
     }
 
+    if (input.leftJustPressed) {
+        browserScrollExit_ = 0;
+        browserScrollTime_ = -1;
+        browserScrollX_ = input.pressStartX;
+        browserScrollY_ = input.pressStartY;
+    }
+    const auto scrollBrowserDrag = [&] {
+        if (!input.leftDown) return;
+        const auto& r = lastBrowserRect_;
+        const auto rows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
+        const auto step = editor::browserScroll(browserScrollExit_,
+            (browserScrollX_ - r.x) / sc, (browserScrollY_ - r.y) / sc,
+            (input.mouseX - r.x) / sc, (input.mouseY - r.y) / sc,
+            (r.z - r.x) / sc, (r.w - r.y) / sc,
+            browserScrollTime_ < 0 ? 0. : nowSec - browserScrollTime_,
+            browserScrollRows_ * 17., (f64(rows) - browserVisibleRows_) * 17.);
+        browserScrollRows_ = step.position / 17.;
+        browserScrollExit_ = step.exit;
+        browserScrollTime_ = step.active ? nowSec : -1;
+        browserScrollX_ = input.mouseX;
+        browserScrollY_ = input.mouseY;
+    };
+
     // Update Objects Browser rectangle marquee selection (X+Y overlap, vertical autoscroll, Escape restores prior selection & tags!)
     if (browserMarqueeActive_) {
         if (input.keyPressed == VK_ESCAPE || input.touchPanning || (!input.leftDown && !input.leftJustReleased)) {
             if (click.id == kActRowSelect) click = {};
             cancelBrowserMarquee(scene);
         } else {
-            // Vertical autoscroll when dragging above/below #obWrap (suppressed once pointer exits sideways!)
-            if (input.leftDown) {
-                if (input.mouseX < lastBrowserRect_.x || input.mouseX > lastBrowserRect_.z) {
-                    browserMarqueeAutoScrollSuppressed_ = true;
-                } else if (!browserMarqueeAutoScrollSuppressed_) {
-                    const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-                    const f64 maxScroll = std::max(0.0, static_cast<f64>(totalRows) - static_cast<f64>(browserVisibleRows_));
-                    const f32 edgePx = 18.0f * sc;
-                    if (input.mouseY < lastBrowserRect_.y + edgePx) {
-                        browserScrollRows_ = std::clamp(browserScrollRows_ - 0.35, 0.0, maxScroll);
-                    } else if (input.mouseY > lastBrowserRect_.w - edgePx) {
-                        browserScrollRows_ = std::clamp(browserScrollRows_ + 0.35, 0.0, maxScroll);
-                    }
-                }
-            }
             if (!browserMarqueeMoved_)
                 browserMarqueeMoved_ = std::hypot(input.mouseX - browserMarqueeStartX_, input.mouseY - browserMarqueeStartY_) > 3 * sc;
             if (browserMarqueeMoved_) {
+                scrollBrowserDrag();
                 if (click.id == kActRowSelect) click = {};
                 const auto& r = lastBrowserRect_;
                 const auto box = editor::BrowserMarquee::clip(browserMarqueeStartX_ - r.x, browserMarqueeStartY_ - r.y,
@@ -5910,6 +5918,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 std::hypot(input.mouseX - browserMatTagDragStartX_, input.mouseY - browserMatTagDragStartY_) > 4.0f) {
                 browserMatTagDragging_ = true;
             }
+            if (browserMatTagDragging_) scrollBrowserDrag();
         } else {
             if (browserMatTagDragging_ && scene.isAlive(browserMatTagDragSrc_)) {
                 EntityId dropRowEnt = EntityId::invalid();
@@ -6071,19 +6080,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 browserDropZone_   = 0;
                 browserDropToRoot_ = false;
                 browserDropValid_  = false;
-                // Vertical autoscroll when dragging near top/bottom of #obWrap (suppressed once pointer exits sideways!)
-                if (input.mouseX < lastBrowserRect_.x || input.mouseX > lastBrowserRect_.z) {
-                    browserDragAutoScrollSuppressed_ = true;
-                } else if (input.leftDown && !browserDragAutoScrollSuppressed_) {
-                    const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
-                    const f64 maxScroll = std::max(0.0, static_cast<f64>(totalRows) - static_cast<f64>(browserVisibleRows_));
-                    const f32 edgePx = 18.0f * sc;
-                    if (input.mouseY < lastBrowserRect_.y + edgePx) {
-                        browserScrollRows_ = std::clamp(browserScrollRows_ - 0.35, 0.0, maxScroll);
-                    } else if (input.mouseY > lastBrowserRect_.w - edgePx) {
-                        browserScrollRows_ = std::clamp(browserScrollRows_ + 0.35, 0.0, maxScroll);
-                    }
-                }
+                scrollBrowserDrag();
                 const auto insideSource = [&](EntityId candidate) {
                     for (auto row = candidate; row.isValid(); row = scene.parentOf(row))
                         if (browserRootHandles_.contains(row.raw)) return true;
@@ -6591,13 +6588,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                insideRect(input.pressStartX, input.pressStartY, lastPanelsRect_) &&
                insideRect(input.mouseX, input.mouseY, lastPanelsRect_) && !menuOpen_) {
         // Exact index.html behavior: double-click empty space in Materials tab adds a new material!
-        MaterialRecord m{};
-        m.name = "mat" + std::to_string(scene.materials().size());
-        m.l    = 50.0;
-        activeMaterial_ = scene.addMaterialWithUndo(std::move(m));
-        selectionArea_ = SelectionArea::Materials;
-        selectedMaterials_ = {activeMaterial_};
-        materialAnchor_ = activeMaterial_;
+        executeShelfCommand(scene, editor::material::ShelfCommand::Add);
     }
 
     // -------------------------------------------------------------------------
@@ -6989,25 +6980,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     } else if (item.uiAction == kActMenuMatAssign && scene.selectedCount() > 0) {
                         scene.setEntityMaterialWithUndo(scene.selectedEntities(), activeMaterial_, &activeMaterial_);
                     } else if (item.uiAction == kActMenuMatDup) {
-                        const u32 ni = scene.duplicateMaterialWithUndo(activeMaterial_);
-                        if (ni != kInvalidU32) activeMaterial_ = ni;
+                        executeShelfCommand(scene, editor::material::ShelfCommand::Duplicate);
                     } else if (item.uiAction == kActMenuMatRen && activeMaterial_ < scene.materials().size()) {
                         renameMatIdx_   = activeMaterial_;
                         textEditMode_   = TextEditMode::RenameMaterial;
                         textEditBuffer_ = scene.materials()[activeMaterial_].name;
                         textHistory_.clear(); textField_ = {0,textEditBuffer_.size(),false,true};
                     } else if (item.uiAction == kActMenuMatDel) {
-                        std::vector<u32> delList;
-                        for (u32 mIdx : selectedMaterials_) {
-                            if (mIdx < scene.materials().size() && !scene.isDefaultMaterial(mIdx)) delList.push_back(mIdx);
-                        }
-                        if (delList.empty() && activeMaterial_ < scene.materials().size() && !scene.isDefaultMaterial(activeMaterial_)) {
-                            delList.push_back(activeMaterial_);
-                        }
-                        if (scene.deleteMaterialsBatchWithUndo(delList)) {
-                            selectedMaterials_.clear();
-                            if (activeMaterial_ >= scene.materials().size()) activeMaterial_ = 0;
-                        }
+                        executeShelfCommand(scene, editor::material::ShelfCommand::Delete);
                     } else if (item.uiAction == kActMenuRecent) {
                         if (idx < recentFiles_.size()) {
                             pendingRecentFile_ = recentFiles_[idx];
@@ -7193,13 +7173,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             }
             treeDirty_ = true;
         } else if (actClicked == kActMatAdd) {
-            MaterialRecord m{};
-            m.name = "mat" + std::to_string(scene.materials().size());
-            m.l    = 50.0;
-            activeMaterial_ = scene.addMaterialWithUndo(std::move(m));
-            selectionArea_ = SelectionArea::Materials;
-            selectedMaterials_ = {activeMaterial_};
-            materialAnchor_ = activeMaterial_;
+            executeShelfCommand(scene, editor::material::ShelfCommand::Add);
         } else if (actClicked == kActMatCleanup) {
             // Safe cleanup + deduplication respecting both entity materialIds and CanonicalMesh::materialPalette face masks!
             const u32 removed = scene.cleanupAndDeduplicateMaterialsWithUndo(meshes);

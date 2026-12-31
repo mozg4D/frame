@@ -488,7 +488,7 @@ function environment(wasm=globalThis.frameWasm){
  const frameSessionHistory=(op,opts)=>{const r=FrameWasmCore.editorSessionHistory(input.sess,op,opts);for(const id of r.evicted||[])frameHostLeases.delete(id);return r;};
  let nodes=[{id:'n1',nativeHash:input.A,type:'group',name:'Same',visible:true,enabled:true,tags:[],params:{},parent:null},{id:'n2',nativeHash:input.B,type:'group',name:'Same',visible:true,enabled:true,tags:[],params:{},parent:null}];
  let rootWrites=0,settles=0,frameBatchContext=null,frameUITransaction=0,numericSession=null,frameBatchDepth=0,sceneFrameDirty=false;
- let selected=new Set(['n2']),focusId='n2',selectedTag=null,selectedTags=new Set(),anchorTag=null,activeMaterial=0,selectedMaterials=new Set([0]),timelineFrame=0,timelineTotal=120;
+ let selected=new Set(['n2']),focusId='n2',selectedTag=null,selectedTags=new Set(),anchorTag=null,activeMaterial=0,materialAnchor=0,selectedMaterials=new Set([0]),timelineFrame=0,timelineTotal=120;
  const frameCurves={},frameHistoryBudget={bytes:1024*1024*1024,uiBytes:256*1024*1024,uiSlot:192},FrameDocumentation={normalize:x=>x},materials=[],FramePluginRecords={bytes:()=>0,replacer:(k,v)=>v},FrameMorph={historyState:()=>null,sceneChannels:()=>new Map(),restoreEditor:()=>{},request:()=>{}},frameSerializeChannels=()=>[],frameSnapshotContent=v=>v,frameTrimHistory=()=>{},frameSyncMaterials=()=>{},render=()=>{},frameSyncEngineVisibility=()=>{};
  const FrameHash=input.codec,FrameValue=FrameHash.values,scene={records:new Map(),meshes:[]},poseRecordCache=null,FM={equal:()=>false,I:()=>[],unpack:x=>x},syncPoseWorld=()=>{};
  let frameChannels=new Map(),frameChannelSelection=[];const materialThumbnails=new Map(),frameRestoreChannels=()=>{},frameIsPLAPath=()=>false,frameGetTrack=()=>{},frameWriteAttribute=()=>{},frameTarget=()=>true,renderMaterials=()=>{},syncMaterial=()=>{},frameEvaluateAnimation=()=>{},frameRefreshAnimationUI=()=>{},definitions={},FramePlugins={dispatch:()=>{},owner:()=>null,referenceField:()=>false},$=()=>({dataset:{elementMode:'none'}});
@@ -1076,8 +1076,8 @@ export async function sceneProgramRuntimeChecks() {
   return (async (performance) => {
     const _logs = [], console = createCapturedConsole(_logs);
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const source=extractFunction(html,'frameCopyJson')+'\n'+extractFunction(html,'createSceneProgramRuntime');
-const createSceneProgramRuntime=Function(keySource+'\n'+source+'\nreturn createSceneProgramRuntime;')();
+const source=['frameCopyJson','frameProgramKey','createSceneProgramRuntime'].map(n=>extractFunction(html,n)).join('\n');
+const createSceneProgramRuntime=Function(source+'\nreturn createSceneProgramRuntime;')();
 const elapsed=()=>performance.now();
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let count=0,number=0;const timings=[],workerAdapters=new Set();
@@ -1099,7 +1099,7 @@ function workerAdapter(text,name){
   native.on('message',data=>adapter.onmessage?.({data}));native.on('error',error=>adapter.onerror?.({message:error.message,preventDefault(){}}));native.on('messageerror',()=>adapter.onmessageerror?.({}));workerAdapters.add(adapter);return adapter;
 }
 function plan(id,text,options={}){
-  return {owner:'scene',id,name:'Program '+id,signature:'signature-'+id+'-0',source:{owner:'scene',id:'source-'+id,revision:0,text},imports:{},bindings:{size:{owner:'native-cube',field:'param:size x'}},params:{value:3},context:'main',ready:options.start==='ready',availability:'available',...options};
+  return {owner:'scene',id,name:'Program '+id,signature:'signature-'+id+'-0',source:{owner:'scene',id:'source-'+id,revision:0,signature:'module-'+id,text},imports:{},bindings:{size:{owner:'native-cube',field:'param:size x'}},params:{value:3},context:'main',ready:options.start==='ready',availability:'available',...options};
 }
 function harness(plans=[]){
   const h={document:{token:'document-'+(++number),ready:true},plans:new Map(plans.map(p=>[JSON.stringify([p.owner,p.id]),p])),events:[],calls:[],core:{value:7},tail:Promise.resolve(),hold:null,createdWorkers:0};
@@ -1156,7 +1156,7 @@ await test('prompt receipts, real ESM, main access, independent activation state
   await completed(h.runtime,h.runtime.stop(a));equal(globalThis.__sceneMain.disposed,1);equal(h.runtime.status(b).state,'running');h.runtime.dispose();await delay(5);equal(globalThis.__sceneMain.disposed,2);delete globalThis.__sceneMain;
 });
 await test('internal dependency imports and external ESM imports keep exact source text',async()=>{
-  const library={owner:'scene',id:'dependency',revision:0,text:'export const value=23;'};
+  const library={owner:'scene',id:'dependency',revision:0,signature:'library',text:'export const value=23;'};
   const p=plan('imports',`import {strictEqual} from 'node:assert'; export async function activate(ctx){const library=await ctx.import('math');strictEqual(library.value,23);return {exports:{answer:()=>library.value+ctx.params.value}};}`,{imports:{math:library}});
   const h=harness([p]);await completed(h.runtime,h.runtime.start(p));equal(await h.runtime.invokeDirect({...p,method:'answer'}),26);equal(h.runtime.status().main.modules,2);equal(h.services.getPlan(p).source.text,p.source.text);h.runtime.dispose();
 });
@@ -1273,7 +1273,7 @@ await test('synchronous status bursts preserve each transition and errors surviv
   }
 });
 await test('autostart has no job quota and busy Workers remain terminable',async()=>{
-  const shared={owner:'scene',id:'wave-source',revision:0,text:'export const answer=()=>42;'};
+  const shared={owner:'scene',id:'wave-source',revision:0,signature:'wave',text:'export const answer=()=>42;'};
   const plans=Array.from({length:70},(_,i)=>plan('wave-'+i,shared.text,{source:shared,start:'ready'})),h=harness(plans);h.runtime.reconcile();const deadline=elapsed()+1500;while(h.runtime.status().instances.filter(i=>i.state==='running').length<70&&elapsed()<deadline)await delay(5);equal(h.runtime.status().instances.filter(i=>i.state==='running').length,70);equal(h.runtime.status().main.modules,1);h.runtime.dispose();
   const p=plan('capacity-hung','export const hang=()=>new Promise(()=>{});',{context:'worker:capacity'}),w=harness([p]);await completed(w.runtime,w.runtime.start(p));for(let n=0;n<64;n++)w.runtime.invoke({...p,method:'hang'});w.runtime.invoke({...p,method:'hang'});equal(w.runtime.status().jobs.pending,65);await completed(w.runtime,w.runtime.terminateContext({context:p.context}));equal(w.runtime.status().contexts.length,0);w.runtime.dispose();
 });
@@ -1285,7 +1285,7 @@ await test('readiness loss between admission and scheduled launch retries withou
 await test('live edit restarts with many unrelated pending calls',async()=>{
  let release;globalThis.__restartGate=new Promise(r=>release=r);const a=plan('restart-a','export const version=()=>1;'),b=plan('restart-b','export const hold=()=>globalThis.__restartGate;'),h=harness([a,b]);
  await completed(h.runtime,h.runtime.start(a));await completed(h.runtime,h.runtime.start(b));const pending=[];for(let n=0;n<64;n++)pending.push(h.runtime.invoke({...b,method:'hold'}));
- h.set({...a,signature:'new-a',source:{...a.source,revision:1,text:'export const version=()=>2;'}});h.runtime.reconcile();equal(h.runtime.status(a).desired,true);await delay(10);equal(h.runtime.status(a).state,'running');
+ h.set({...a,signature:'new-a',source:{...a.source,signature:'module-next',revision:1,text:'export const version=()=>2;'}});h.runtime.reconcile();equal(h.runtime.status(a).desired,true);await delay(10);equal(h.runtime.status(a).state,'running');
  release(null);for(const receipt of pending)await completed(h.runtime,receipt);const deadline=elapsed()+1000;while(h.runtime.status(a).state!=='running'&&elapsed()<deadline)await delay(2);equal(h.runtime.status(a).state,'running');equal(await h.runtime.invokeDirect({...a,method:'version'}),2);h.runtime.dispose();delete globalThis.__restartGate;
 });
 await test('cooperative Worker stop retains reserved bounded admission at SDK request capacity',async()=>{
@@ -1305,10 +1305,44 @@ export async function sceneProgramPlansChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     const html=fs.readFileSync(new URL('../index.html',import.meta.url),'utf8');
 const core=await loadActualBrowserFrameWasmCore();
-const code=extractFunction(html,'createSceneProgramPlans'),create=new Function('crypto',keySource+'\n'+code+';return createSceneProgramPlans;')(webcrypto),A='a'.repeat(32),B='b'.repeat(32),S='1'.repeat(32),D='2'.repeat(32),I='3'.repeat(32),K='4'.repeat(32),checks=[];
+const code=['frameProgramKey','createSceneProgramPlans','frameProgramSnapshot'].map(n=>extractFunction(html,n)).join('\n');
+const {create,snapshot}=new Function('crypto',code+';return {create:createSceneProgramPlans,snapshot:frameProgramSnapshot};')(webcrypto),
+A='a'.repeat(32),B='b'.repeat(32),S='1'.repeat(32),D='2'.repeat(32),I='3'.repeat(32),K='4'.repeat(32),checks=[];
 const src=(text='export function activate(ctx){return {read:()=>ctx.owner}}')=>({id:S,revision:0,name:'Source',kind:'source',refs:[],payload:{language:'javascript',text}}),descriptor=(patch={})=>({id:D,revision:0,name:'Example',kind:'opaque',refs:[{kind:'record',owner:'scene',id:S},{kind:'field',owner:A,field:'param:size x'}],payload:{format:'frame.scene-control',version:1,data:{source:0,context:'main',start:'manual',bindings:{size:1},...patch}}});
-let root={records:[src()]},nodes=new Map([[A,[{nativeHash:A,enabled:true,visible:true,authorData:{records:[descriptor()]}}]]]),doc={token:'doc-a',ready:true};const p=create({getDocument:()=>doc,owners:()=>nodes,root:()=>root,descriptor:r=>core.sceneControl(3,r.payload.data)}),get=()=>p.get({owner:A,id:D}),check=(name,run)=>{run();checks.push({name,pass:true});};
+let root={records:[src()]},nodes=new Map([[A,[{nativeHash:A,enabled:true,visible:true,authorData:{records:[descriptor()]}}]]]),doc={token:'doc-a',ready:true};let calls=0;
+const p=create({getDocument:()=>doc,collect:()=>snapshot(root,[...nodes.values()].flat(),rows=>{
+  calls++;
+  for(const [,,,records] of rows)for(const r of records)if(r.kind==='source')assert.ok(Number.isInteger(r.payload.text));
+  return core.sceneControl(3,rows);
+})}),get=()=>p.get({owner:A,id:D}),check=(name,run)=>{run();checks.push({name,pass:true});};
 check('Actual typed descriptor resolves source and field address',()=>{const q=get();assert.equal(q.availability,'available');assert.equal(q.source.text,root.records[0].payload.text);assert.equal(q.bindings.size.owner,A);assert.equal(q.bindings.size.field,'param:size x');});
+check('A resolved snapshot is read once per invalidation regardless of guard count',()=>{
+ const before=calls;
+ for(let i=0;i<1000;i++)assert.equal(get().source.text,root.records[0].payload.text);
+ assert.equal(calls,before);
+ const d=nodes.get(A)[0].authorData.records[0],data=d.payload.data;
+ data.imports={first:0,second:0};
+ p.invalidate();
+ const plan=get();
+ assert.equal(calls,before+1);
+ assert.equal(plan.source,plan.imports.first);
+ assert.equal(plan.imports.second,plan.imports.first);
+ delete data.imports;p.invalidate();
+ assert.notEqual(get().signature,plan.signature);
+});
+check('Owner resolution distinguishes missing, ambiguous, empty and external records',()=>{
+ const d=nodes.get(A)[0].authorData.records[0],ref=d.refs[0],source=root.records[0];
+ ref.owner=B;p.invalidate();
+ assert.equal(get().error.code,'MISSING_OWNER');
+ nodes.set(B,[{nativeHash:B}]);p.invalidate();
+ assert.equal(get().error.code,'MISSING_SOURCE');
+ nodes.get(B)[0].authorData={records:[source]};
+ nodes.get(B).push({nativeHash:B});p.invalidate();
+ assert.equal(get().error.code,'AMBIGUOUS_OWNER');
+ nodes.get(B).pop();p.invalidate();assert.equal(get().source.owner,B);
+ nodes.get(A)[0].fileSource={};p.invalidate();assert.equal(p.read().length,0);
+ delete nodes.get(A)[0].fileSource;nodes.delete(B);ref.owner='scene';p.invalidate();
+});
 check('Direct object bindings preserve inert typed addresses alongside field bindings',()=>{const d=nodes.get(A)[0].authorData.records[0];d.refs.push({kind:'object',owner:A});d.payload.data.bindings.body=2;p.invalidate();assert.equal(get().availability,'available');assert.deepEqual(get().bindings.body,{kind:'object',owner:A});assert.equal(get().bindings.size.field,'param:size x');});
 check('Missing and unresolved object targets remain explicit inert addresses',()=>{const ref=nodes.get(A)[0].authorData.records[0].refs[2];ref.owner=B;p.invalidate();assert.equal(get().availability,'available');assert.deepEqual(get().bindings.body,{kind:'object',owner:B});ref.unresolved=true;p.invalidate();assert.equal(get().availability,'available');assert.deepEqual(get().bindings.body,{kind:'object',owner:B,unresolved:true});delete ref.unresolved;});
 check('Object target changes invalidate activation signatures; unsupported binding kinds still reject',()=>{const d=nodes.get(A)[0].authorData.records[0],before=get().signature;d.refs[2].owner=A;p.invalidate();assert.notEqual(get().signature,before);d.refs[2]={kind:'source',owner:A};p.invalidate();assert.equal(get().error.code,'INVALID_BINDING');d.refs.pop();delete d.payload.data.bindings.body;p.invalidate();assert.equal(get().availability,'available');});
@@ -1339,7 +1373,11 @@ check('Same source supports distinct owner identities',()=>{nodes.set(B,[{native
 check('Changed binding-record target changes activation signature',()=>{const d=nodes.get(A)[0].authorData.records[0];const ref=d.refs[1];root.records.push({id:K,revision:0,name:'Binding',kind:'binding',refs:[{kind:'field',owner:A,field:'param:size x'}],payload:{target:0}});d.refs[1]={kind:'record',owner:'scene',id:K};p.invalidate();const before=get().signature;root.records.at(-1).refs[0].field='param:size y';root.records.at(-1).revision++;p.invalidate();assert.notEqual(get().signature,before);assert.equal(get().bindings.size.field,'param:size y');d.refs[1]=ref;root.records.pop();p.invalidate();});
 check('Native owner collision cannot produce a runnable program',()=>{nodes.set(A,[nodes.get(A)[0],{nativeHash:A}]);p.invalidate();assert.equal(get().error.code,'AMBIGUOUS_OWNER');});
 check('Document retirement exposes no active plans',()=>{doc={token:'doc-b',ready:false};p.invalidate({document:true});assert.deepEqual(p.read(),[]);});
-check('Shared frameValueKey helper is deduplicated and injected into worker factories',()=>{assert.equal((html.match(/function\s+frameValueKey\b/g)||[]).length,1);assert.ok(!hasCode(code,'function frameValueKey('));assert.ok(hasCode(html,'frameValueKey.toString()'));});
+check('The VM uses per-module identities without serializing ESM text as keys',()=>{
+ assert.equal((html.match(/function\s+frameValueKey\b/g)||[]).length,1);
+ assert.ok(!hasCode(code,'frameValueKey('));
+ assert.ok(!hasCode(extractFunction(html,'createSceneProgramRuntime'),'frameValueKey('));
+});
 check('GPU Path Tracer runtime is shipped with native environment and shader modules',()=>{assert.ok(hasCode(html,'function createFramePathTracer('));assert.ok(hasCode(html,'function decodeRGBE(bytes)'));});
 console.log(JSON.stringify({pass:true,checks},null,2));
     return finalizeCapturedScript("sceneProgramPlans", _logs);

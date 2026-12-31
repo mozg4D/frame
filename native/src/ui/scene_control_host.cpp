@@ -860,8 +860,7 @@ R"FRAME_SC_2(
 let docState = {
   token: 'init',
   ready: false,
-  rootAuthorData: { version: 1, revision: 0, records: [] },
-  objectAuthorData: {},
+  catalog: {plans: [], sources: []},
   objects: [],
   frame: 0,
   playing: false
@@ -899,19 +898,7 @@ static constexpr std::string_view kShellEnd[] = {
 R"FRAME_SC_3(
 // Only the document, RPC and panel adapters are WebView2-specific.
 const getDocument = () => docState;
-const plans = createSceneProgramPlans({
-  getDocument, root: () => docState.rootAuthorData,
-  descriptor: record => record.controlPlan,
-  owners() {
-    const groups = new Map();
-    for (const o of docState.objects) {
-      let a = groups.get(o.hash);
-      if (!a) groups.set(o.hash, a = []);
-      a.push({ ...o, authorData: docState.objectAuthorData[o.hash] });
-    }
-    return groups;
-  }
-});
+const plans = createSceneProgramPlans({getDocument, collect: () => docState.catalog});
 const shared = createSceneProgramRuntime({
   getDocument, readPlans: plans.read, getPlan: plans.get,
   call: nativeCall, batch: nativeBatch, listTools: nativeListTools,
@@ -957,8 +944,7 @@ window.chrome?.webview?.addEventListener('message', ev => {
     docState = {
       token: String(msg.token ?? docState.token),
       ready: true,
-      rootAuthorData: msg.rootAuthorData || { version: 1, revision: 0, records: [] },
-      objectAuthorData: msg.objectAuthorData || {},
+      catalog: msg.catalog,
       objects: Array.isArray(msg.objects) ? msg.objects : [],
       frame: Number(msg.frame || 0),
       playing: !!msg.playing
@@ -2365,52 +2351,23 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
 #endif
 }
 
-void SceneControlHost::syncDocument(const SceneStore& scene,
+void SceneControlHost::syncDocument(const SceneStore& scene, const hash::FrameValue& programs,
                                     u64 documentToken,
                                     bool documentChanged) {
     if (!isCompiledWithWebView2()) return;
 
-    // WebView2 is the protocol boundary. Read the same typed envelopes as
-    // HASH and avoid a nested command while the caller owns the command bus.
-    auto envelope = [](const AuthorEnvelope* env) {
-        std::string json;
-        if (env) {
-            auto value = editor::author::authorEnvelopeValue(*env);
-            // Attach launch metadata to the WebView2 message only.
-            if (auto* records = value.findKeyMut("records")) {
-                for (auto& record : records->arrayVal) {
-                    const auto* payload = record.findKey("payload");
-                    const auto* format = payload ? payload->findKey("format") : nullptr;
-                    if (!format || format->strVal != "frame.scene-control") continue;
-                    const auto* data = payload->findKey("data");
-                    if (data) record.set("controlPlan", editor::scene_control::descriptorPlan(*data));
-                }
-            }
-            if (editor::author::appendFrameValueJson(value, json, true)) return json;
-        }
-        return std::string{R"({"version":1,"revision":0,"records":[]})"};
-    };
+    // WebView2 consumes the resolved plan. Unrelated author data and
+    // unreferenced module text stay in the document.
+    std::string catalog;
+    if (!editor::author::appendFrameValueJson(programs, catalog, true)) return;
 
     std::ostringstream oss;
     oss << "{\"type\":\"syncDocument\",\"token\":" << jsonEscape("doc-" + std::to_string(documentToken))
         << ",\"documentChanged\":" << (documentChanged ? "true" : "false")
         << ",\"frame\":" << scene.animation().timeline().currentFrame
         << ",\"playing\":" << (scene.animation().timeline().playing ? "true" : "false")
-        << ",\"rootAuthorData\":" << envelope(scene.authorData().find({}))
-        << ",\"objectAuthorData\":{";
-
-    bool firstObjAd = true;
-    for (const auto& [ownerGuid, env] : scene.authorData().all()) {
-        if (!ownerGuid.isValid()) continue; // root already emitted
-        const EntityId eid = scene.findByGuid(ownerGuid);
-        if (!eid.isValid() || !scene.isAlive(eid)) continue;
-        if (env.records.empty() && env.retired.empty()) continue;
-        const std::string hex = ownerGuid.toHex();
-        if (!firstObjAd) oss << ",";
-        firstObjAd = false;
-        oss << jsonEscape(hex) << ":" << envelope(&env);
-    }
-    oss << "},\"objects\":[";
+        << ",\"catalog\":" << catalog
+        << ",\"objects\":[";
 
     const u32 lim = scene.count();
     for (u32 i = 0; i < lim; ++i) {

@@ -12,7 +12,9 @@ namespace frame::io {
 // Line views live until next(). Ordinary lines borrow the input, only
 // continued lines need a temporary joined string.
 struct WavefrontReader {
-    explicit WavefrontReader(std::string_view text) : remaining(text) {}
+    explicit WavefrontReader(std::string_view text) : remaining(text) {
+        if (text.starts_with("\xef\xbb\xbf")) remaining.remove_prefix(3);
+    }
     bool next();
     std::string_view library() const;
     std::string_view mapPath() const;
@@ -21,6 +23,10 @@ private:
     std::string_view remaining;
     std::string joined;
 };
+
+// Resolve a companion relative to the OBJ root, including a texture
+// relative to the MTL that declares it. Empty means no granted path.
+std::string wavefrontAssetPath(std::string_view raw, std::string_view library = {});
 
 struct PolygonInput {
     struct Name { size_t offset, length; };

@@ -432,14 +432,16 @@ struct CellIndexMap {
         }
     }
 
-    void set(int x, int y, int z, int val) {
+    int insert(int x, int y, int z, int val) {
         if ((count + 1) * 10 >= keys.size() * 7) grow();
         const U64 k = encodeCell(x, y, z);
         size_t slot = hashU64(k) & mask;
         while (keys[slot] != kEmpty && keys[slot] != k) slot = (slot + 1) & mask;
-        if (keys[slot] == kEmpty) ++count;
+        if (keys[slot] == k) return vals[slot];
+        ++count;
         keys[slot] = k;
         vals[slot] = val;
+        return val;
     }
 
     int get(int x, int y, int z) const {
@@ -672,7 +674,7 @@ struct MdcMesh {
     U collapsed = 0u;
 };
 
-static inline MdcMesh repairTinyEdgesFast(const MdcMesh& mesh, double tol, U maxCollapses = 4000u, double degenTol = 0.0) {
+static inline bool repairTinyEdgesFast(MdcMesh& mesh, double tol, double degenTol) {
     const auto& p = mesh.positions;
     const size_t nt = mesh.indices.size() / 3;
     const size_t nv = p.size() / 3;
@@ -706,10 +708,7 @@ static inline MdcMesh repairTinyEdgesFast(const MdcMesh& mesh, double tol, U max
         }
     }
     if (shorts.empty()) {
-        MdcMesh out = mesh;
-        if (out.vertexClass.size() != nv) out.vertexClass.assign(nv, 2u);
-        out.collapsed = 0u;
-        return out;
+        return false;
     }
     std::stable_sort(shorts.begin(), shorts.end(), [](const ShortEdge& x, const ShortEdge& y) { return x.d < y.d; });
     std::vector<U> indices = mesh.indices;
@@ -737,7 +736,7 @@ static inline MdcMesh repairTinyEdgesFast(const MdcMesh& mesh, double tol, U max
     U collapsed = 0u;
     std::unordered_set<U> nbrA, nbrB;
     std::unordered_set<U64> linksA;
-    for (size_t oi = 0; oi < shorts.size() && collapsed < maxCollapses; ++oi) {
+    for (size_t oi = 0; oi < shorts.size(); ++oi) {
         U a = findRep(shorts[oi].a);
         U b = findRep(shorts[oi].b);
         if (a == b) continue;
@@ -832,10 +831,7 @@ static inline MdcMesh repairTinyEdgesFast(const MdcMesh& mesh, double tol, U max
     }
 
     if (collapsed == 0u) {
-        MdcMesh out = mesh;
-        if (out.vertexClass.size() != nv) out.vertexClass.assign(nv, 2u);
-        out.collapsed = 0u;
-        return out;
+        return false;
     }
 
     std::vector<U> cand;
@@ -848,10 +844,7 @@ static inline MdcMesh repairTinyEdgesFast(const MdcMesh& mesh, double tol, U max
         }
     }
     if (!validateManifoldFast(p, cand, true).valid) {
-        MdcMesh out = mesh;
-        if (out.vertexClass.size() != nv) out.vertexClass.assign(nv, 2u);
-        out.collapsed = 0u;
-        return out;
+        return false;
     }
 
     std::vector<int> map(nv, -1);
@@ -874,7 +867,8 @@ static inline MdcMesh repairTinyEdgesFast(const MdcMesh& mesh, double tol, U max
     out.merges = mesh.merges;
     out.maxLevelUsed = mesh.maxLevelUsed;
     out.collapsed = collapsed;
-    return out;
+    mesh = std::move(out);
+    return true;
 }
 
 static inline U repairDegenerateTrisFast(const std::vector<float>& positions, std::vector<U>& indices) {
@@ -889,7 +883,9 @@ static inline U repairDegenerateTrisFast(const std::vector<float>& positions, st
         return {uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx};
     };
 
-    for (int pass = 0; pass < 4; ++pass) {
+    // An accepted flip replaces a degenerate face and its neighbor with
+    // two non-degenerate faces. The number of degenerate faces decreases.
+    for (;;) {
         bool anyDegen = false;
         for (size_t f = 0; f < nt; ++f) {
             const D n = triN(indices[3 * f], indices[3 * f + 1], indices[3 * f + 2]);
@@ -970,9 +966,9 @@ static inline bool collectLeafEdges(const PendingHermite& pending, const unite_f
                                     const HermiteStore* store,
                                     std::vector<int>& outQuads, std::vector<float>& outNormals, U& outQCount) {
     const U activeCells = pending.activeCells;
-    outQuads.resize(static_cast<size_t>(activeCells) * 12u * 4u);
-    outNormals.resize(static_cast<size_t>(activeCells) * 12u * 3u);
-    U qCount = 0u;
+    // Four incident cells share each crossing. Append only complete rings.
+    outQuads.reserve(pending.hermiteEdges);
+    outNormals.reserve(pending.hermiteEdges / 4u * 3u);
     auto getV = [&](int x, int y, int z, int e) -> int {
         const int ai = pending.activeMap->get(x, y, z);
         return ai < 0 ? -1 : pending.edgeVertices[static_cast<size_t>(ai) * 12u + static_cast<size_t>(e)];
@@ -999,19 +995,50 @@ static inline bool collectLeafEdges(const PendingHermite& pending, const unite_f
             }
             if (i0 < 0 || i1 < 0 || i2 < 0 || i3 < 0) return false;
             if (!sA) std::swap(i1, i3);
-            const size_t qb = static_cast<size_t>(qCount) * 4u;
-            outQuads[qb] = i0; outQuads[qb + 1] = i1; outQuads[qb + 2] = i2; outQuads[qb + 3] = i3;
+            outQuads.push_back(i0); outQuads.push_back(i1);
+            outQuads.push_back(i2); outQuads.push_back(i3);
             const EdgeHit hit = lookupHermiteEdge(store, raw, axis, x, y, z, sA ? 1 : -1, sB ? 1 : -1);
-            const size_t nb = static_cast<size_t>(qCount) * 3u;
-            outNormals[nb] = hit.n[0]; outNormals[nb + 1] = hit.n[1]; outNormals[nb + 2] = hit.n[2];
-            ++qCount;
+            for (float component : hit.n) outNormals.push_back(component);
         }
     }
-    outQuads.resize(static_cast<size_t>(qCount) * 4u);
-    outNormals.resize(static_cast<size_t>(qCount) * 3u);
+    const U qCount = static_cast<U>(outQuads.size() / 4u);
     outQCount = qCount;
     return true;
 }
+
+// A contractible group has one closed boundary. Each boundary vertex
+// has two neighbors, so walking the cycle also checks connectivity.
+struct MergeBoundary {
+    struct Links { int a = -1, b = -1; };
+    std::vector<Links> links;
+    std::vector<int> touched;
+
+    explicit MergeBoundary(U count) : links(count) {}
+    void clear() {
+        for (int v : touched) links[static_cast<size_t>(v)] = {};
+        touched.clear();
+    }
+    bool connect(int v, int w) {
+        auto& edge = links[static_cast<size_t>(v)];
+        if (edge.a < 0) { touched.push_back(v); edge.a = w; }
+        else if (edge.b < 0) edge.b = w;
+        else return false;
+        return true;
+    }
+    bool cycle() const {
+        if (touched.size() < 3) return false;
+        size_t visited = 0;
+        int prev = -1, v = touched[0];
+        do {
+            const auto& e = links[static_cast<size_t>(v)];
+            if (e.b < 0) return false;
+            const int next = e.a == prev ? e.b : e.a;
+            prev = v; v = next;
+            ++visited;
+        } while (v != touched[0]);
+        return visited == touched.size();
+    }
+};
 
 static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_field::Grid& raw,
                                     const HermiteStore* store, const float* solved,
@@ -1046,16 +1073,25 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
         return x;
     };
 
-    std::vector<std::vector<U>> members(vertexCount);
-    for (U i = 0u; i < vertexCount; ++i) members[i].push_back(i);
-
-    std::vector<uint8_t> classes = pending.compClass;
-    std::vector<float> curQefData = pending.qefData;
-    std::vector<U> curQefCounts = pending.qefCounts;
-    std::vector<float> curNorms = pending.compNorms;
+    const auto& classes = pending.compClass;
     U merges = 0u, maxLevelUsed = 0u;
 
     if (allowOctree) {
+        // Each representative owns a stable chain of leaf ids. Splicing
+        // two chains preserves their traversal order without copying faces.
+        constexpr U end = ~U{0};
+        std::vector<U> nextLeaf(vertexCount, end), tail(vertexCount);
+        std::iota(tail.begin(), tail.end(), 0u);
+        struct Combined {
+            float data[kQefStride];
+            U count;
+            float normal[3];
+        };
+        std::vector<Combined> combined;
+        std::vector<U> slot(vertexCount, end);
+        auto normal = [&](U v) -> const float* {
+            return slot[v] == end ? pending.compNorms.data() + 3u * v : combined[slot[v]].normal;
+        };
         constexpr double kPi = 3.14159265358979323846;
         const double cosLim = optimize > 0u
             ? std::cos((4.0 + 10.0 * (static_cast<double>(optimize) / 100.0)) * kPi / 180.0)
@@ -1079,59 +1115,54 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
         float sol[8];
         float scratchQef[kQefStride];
         U scratchCount[1];
-        std::vector<uint8_t> inGroup(vertexCount, 0u);
-        std::vector<U> visStamp(vertexCount, 0u);
-        U curVisStamp = 0u;
-        std::vector<U> gStamp(vertexCount, 0u);
-        U curGStamp = 0u;
-
-        std::unordered_map<U64, size_t> blockMap;
-        std::vector<std::vector<U>> blockVerts;
-
-        for (U level = 1u; level <= 3u; ++level) {
-            blockMap.clear();
-            blockVerts.clear();
+        MergeBoundary boundary(vertexCount);
+        std::vector<uint8_t> available(vertexCount);
+        std::vector<U> nextBlock = std::move(qCursor);
+        std::vector<U> gStamp(vertexCount), seenQuad(qCount), group, incQ;
+        struct Block { U first, last; };
+        std::vector<Block> blocks;
+        U representatives = vertexCount;
+        const U levels = std::bit_width(static_cast<U>(std::max({raw.size[0], raw.size[1], raw.size[2]}) - 1));
+        for (U level = 1u; level <= levels; ++level) {
+            blocks.clear();
+            CellIndexMap blockMap(representatives / 4u);
             const float halfParent = static_cast<float>(pitch * 0.5 * static_cast<double>(1u << level));
             for (U v = 0u; v < vertexCount; ++v) {
-                if (rep[v] == static_cast<int>(v) && classes[v] == 2u) {
-                    const U ai = pending.compCell[v];
-                    const U64 key = encodeCell(pending.cxList[ai] >> level,
-                                               pending.cyList[ai] >> level,
-                                               pending.czList[ai] >> level);
-                    auto [it, inserted] = blockMap.emplace(key, blockVerts.size());
-                    if (inserted) blockVerts.emplace_back();
-                    blockVerts[it->second].push_back(v);
-                }
+                if (rep[v] != static_cast<int>(v) || classes[v] != 2u) continue;
+                const U ai = pending.compCell[v];
+                const auto id = static_cast<size_t>(blockMap.insert(
+                    pending.cxList[ai] >> level, pending.cyList[ai] >> level, pending.czList[ai] >> level,
+                    static_cast<int>(blocks.size())));
+                if (id == blocks.size()) blocks.push_back({v, v});
+                else { nextBlock[blocks[id].last] = v; blocks[id].last = v; }
+                nextBlock[v] = end;
             }
 
             U levelMerges = 0u;
-            std::vector<U> group;
-            std::unordered_set<U> incQ;
-            std::unordered_map<int, U> outerEdges;
-            std::unordered_map<int, std::vector<int>> adjB;
-            std::unordered_set<int> seenB;
-            std::vector<int> stkB;
-
-            for (const auto& verts : blockVerts) {
-                if (verts.size() < 2) continue;
-                for (U v : verts) inGroup[v] = 1u;
-                ++curVisStamp;
-                for (U seed : verts) {
-                    if (visStamp[seed] == curVisStamp) continue;
+            std::fill(gStamp.begin(), gStamp.end(), end);
+            std::fill(seenQuad.begin(), seenQuad.end(), end);
+            for (const auto& block : blocks) {
+                if (block.first == block.last) continue;
+                for (U v = block.first; v != end; v = nextBlock[v]) available[v] = 1;
+                for (U seed = block.first; seed != end; seed = nextBlock[seed]) {
+                    if (!available[seed]) continue;
+                    const U curGStamp = seed;
                     group.clear();
+                    incQ.clear();
                     group.push_back(seed);
-                    visStamp[seed] = curVisStamp;
+                    available[seed] = 0;
                     for (size_t h = 0; h < group.size(); ++h) {
                         const U v = group[h];
-                        for (U m : members[v]) {
+                        gStamp[v] = curGStamp;
+                        for (U m = v; m != end; m = nextLeaf[m]) {
                             for (U i = vQuadsOffsets[m]; i < vQuadsOffsets[m + 1u]; ++i) {
                                 const U q = vQuads[i];
+                                if (seenQuad[q] == curGStamp) continue;
+                                seenQuad[q] = curGStamp;
+                                incQ.push_back(q);
                                 for (U k = 0u; k < 4u; ++k) {
                                     const U w = static_cast<U>(findRep(quads[4u * q + k]));
-                                    if (inGroup[w] && visStamp[w] != curVisStamp) {
-                                        visStamp[w] = curVisStamp;
-                                        group.push_back(w);
-                                    }
+                                    if (available[w]) { available[w] = 0; group.push_back(w); }
                                 }
                             }
                         }
@@ -1139,32 +1170,23 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
                     if (group.size() < 2) continue;
                     double anX = 0.0, anY = 0.0, anZ = 0.0;
                     for (U v : group) {
-                        anX += curNorms[3u * v];
-                        anY += curNorms[3u * v + 1u];
-                        anZ += curNorms[3u * v + 2u];
+                        const float* n = normal(v);
+                        anX += n[0]; anY += n[1]; anZ += n[2];
                     }
                     const double anLen = std::sqrt(anX * anX + anY * anY + anZ * anZ);
                     if (anLen < 1.0e-8) continue;
                     anX /= anLen; anY /= anLen; anZ /= anLen;
                     bool normBad = false;
                     for (U v : group) {
-                        if (curNorms[3u * v] * anX + curNorms[3u * v + 1u] * anY + curNorms[3u * v + 2u] * anZ < cosLim) {
+                        const float* n = normal(v);
+                        if (n[0] * anX + n[1] * anY + n[2] * anZ < cosLim) {
                             normBad = true; break;
                         }
                     }
                     if (normBad) continue;
 
-                    ++curGStamp;
-                    for (U v : group) gStamp[v] = curGStamp;
-                    incQ.clear();
-                    for (U v : group) {
-                        for (U m : members[v]) {
-                            for (U i = vQuadsOffsets[m]; i < vQuadsOffsets[m + 1u]; ++i) incQ.insert(vQuads[i]);
-                        }
-                    }
-
-                    outerEdges.clear();
-                    adjB.clear();
+                    boundary.clear();
+                    bool validDisk = true;
                     for (U q : incQ) {
                         const int r[4] = {
                             findRep(quads[4u * q]),     findRep(quads[4u * q + 1u]),
@@ -1178,28 +1200,15 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
                             const int a = ring[k], b = ring[(k + 1) % rLen];
                             if (gStamp[static_cast<size_t>(a)] != curGStamp &&
                                 gStamp[static_cast<size_t>(b)] != curGStamp) {
-                                ++outerEdges[a];
-                                ++outerEdges[b];
-                                adjB[a].push_back(b);
-                                adjB[b].push_back(a);
+                                if (!boundary.connect(a,b) || !boundary.connect(b,a)) {
+                                    validDisk = false;
+                                    break;
+                                }
                             }
                         }
+                        if (!validDisk) break;
                     }
-                    if (outerEdges.size() < 3) continue;
-                    bool validDisk = true;
-                    for (const auto& kv : outerEdges) if (kv.second != 2u) { validDisk = false; break; }
-                    if (!validDisk) continue;
-
-                    seenB.clear(); stkB.clear();
-                    const int firstB = adjB.begin()->first;
-                    seenB.insert(firstB); stkB.push_back(firstB);
-                    while (!stkB.empty()) {
-                        const int u = stkB.back(); stkB.pop_back();
-                        for (int w : adjB[u]) {
-                            if (seenB.insert(w).second) stkB.push_back(w);
-                        }
-                    }
-                    if (seenB.size() != adjB.size()) continue;
+                    if (!validDisk || !boundary.cycle()) continue;
 
                     const U ai0 = pending.compCell[group[0]];
                     const int step = 1 << level;
@@ -1210,7 +1219,14 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
                     const float mcy = static_cast<float>(origin[1] + (static_cast<double>(by) + step * 0.5) * pitch);
                     const float mcz = static_cast<float>(origin[2] + (static_cast<double>(bz) + step * 0.5) * pitch);
                     qefReset(scratchQef, scratchCount, 0u, mcx, mcy, mcz);
-                    for (U v : group) qefMerge(scratchQef, scratchCount, 0u, curQefData.data(), curQefCounts.data(), v, work);
+                    for (U v : group) {
+                        if (slot[v] == end)
+                            qefMerge(scratchQef, scratchCount, 0u, pending.qefData.data(), pending.qefCounts.data(), v, work);
+                        else {
+                            const auto& prev = combined[slot[v]];
+                            qefMerge(scratchQef, scratchCount, 0u, prev.data, &prev.count, 0u, work);
+                        }
+                    }
                     const int rk = qefSolveBounded(scratchQef, scratchCount[0], 0u, halfParent, sol, 0.1f);
                     if (rk < 0 || !(static_cast<double>(sol[4]) <= rmsTol)) continue;
 
@@ -1273,24 +1289,28 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
 
                     const U keepId = group[0];
                     curPos[3u * keepId] = mx; curPos[3u * keepId + 1u] = my; curPos[3u * keepId + 2u] = mz;
-                    curNorms[3u * keepId] = static_cast<float>(anX);
-                    curNorms[3u * keepId + 1u] = static_cast<float>(anY);
-                    curNorms[3u * keepId + 2u] = static_cast<float>(anZ);
-                    std::copy_n(scratchQef, kQefStride, curQefData.data() + static_cast<size_t>(keepId) * kQefStride);
-                    curQefCounts[keepId] = scratchCount[0];
+                    if (slot[keepId] == end) {
+                        slot[keepId] = static_cast<U>(combined.size());
+                        combined.emplace_back();
+                    }
+                    auto& current = combined[slot[keepId]];
+                    current.normal[0] = static_cast<float>(anX);
+                    current.normal[1] = static_cast<float>(anY);
+                    current.normal[2] = static_cast<float>(anZ);
+                    std::copy_n(scratchQef, kQefStride, current.data);
+                    current.count = scratchCount[0];
                     for (U v : group) {
                         if (v != keepId) {
                             rep[v] = static_cast<int>(keepId);
-                            auto& mv = members[v];
-                            members[keepId].insert(members[keepId].end(), mv.begin(), mv.end());
-                            std::vector<U>().swap(mv);
+                            nextLeaf[tail[keepId]] = v;
+                            tail[keepId] = tail[v];
+                            --representatives;
                         }
                     }
                     ++levelMerges;
                     ++merges;
                     maxLevelUsed = level;
                 }
-                for (U v : verts) inGroup[v] = 0u;
             }
             if (levelMerges == 0u) break;
         }
@@ -1314,6 +1334,7 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
         return static_cast<U>(remap[r]);
     };
 
+    size_t liveQuads = 0;
     std::vector<uint8_t> rKind(qCount, 0u);
     std::vector<U> rVerts(static_cast<size_t>(qCount) * 4u, 0u);
     for (U q = 0u; q < qCount; ++q) {
@@ -1326,6 +1347,7 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
         int ring[4]; int rLen = 0;
         for (int r : rs) if (rLen == 0 || ring[rLen - 1] != r) ring[rLen++] = r;
         if (rLen > 1 && ring[0] == ring[rLen - 1]) --rLen;
+        if (rLen >= 3) ++liveQuads;
         if (rLen == 3) {
             rKind[q] = 3u;
             rVerts[4u * q] = getOutV(ring[0]);
@@ -1341,7 +1363,7 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
     }
 
     size_t eCap = 1024;
-    while (eCap < static_cast<size_t>(qCount) * 8u) eCap *= 2;
+    while (eCap < liveQuads * 8u) eCap *= 2;
     const size_t eMask = eCap - 1;
     std::vector<U64> eKeys(eCap, ~U64(0));
     auto edgeHas = [&](U u, U v) -> bool {
@@ -1367,7 +1389,7 @@ static inline bool clusterOctreeMDC(const PendingHermite& pending, const unite_f
     }
 
     std::vector<U> indices;
-    indices.reserve(static_cast<size_t>(qCount) * 6u);
+    indices.reserve(liveQuads * 6u);
     auto crossDot = [&](U a, U b, U c, double nx, double ny, double nz) -> double {
         const double ax = outPos[3u * a], ay = outPos[3u * a + 1u], az = outPos[3u * a + 2u];
         const double ux = outPos[3u * b] - ax, uy = outPos[3u * b + 1u] - ay, uz = outPos[3u * b + 2u] - az;
@@ -1494,7 +1516,7 @@ U prepare_hermite(Volume* v, double ox, double oy, double oz, double pitch) {
                             if (inside > 0 && inside < 8) {
                                 const U ai = static_cast<U>(pend->cxList.size());
                                 if (ai >= maxCells) return 0u;
-                                pend->activeMap->set(x, y, z, static_cast<int>(ai));
+                                pend->activeMap->insert(x, y, z, static_cast<int>(ai));
                                 pend->cxList.push_back(x);
                                 pend->cyList.push_back(y);
                                 pend->czList.push_back(z);
@@ -1807,26 +1829,22 @@ int finish_hermite(Volume* v, Surface* s, const float* solved,
         }
         const double tinyTol = std::max(1.0e-5, pitch * 1.0e-4);
         const double degenTol = std::max(tinyTol, pitch * 0.25);
-        const U maxCol = std::max<U>(4000u, static_cast<U>(std::floor(static_cast<double>(mdc.indices.size() / 3) * 0.05)));
-        auto repaired = unite_mdc::repairTinyEdgesFast(mdc, tinyTol, maxCol, degenTol);
-        unite_mdc::repairDegenerateTrisFast(repaired.positions, repaired.indices);
-        if (unite_mdc::validateManifoldFast(repaired.positions, repaired.indices).degenerateTriangles > 0u) {
-            auto mid = unite_mdc::repairTinyEdgesFast(repaired, tinyTol, maxCol, degenTol);
-            if (mid.collapsed > 0u) {
-                repaired = std::move(mid);
-                unite_mdc::repairDegenerateTrisFast(repaired.positions, repaired.indices);
-            }
+        unite_mdc::repairTinyEdgesFast(mdc, tinyTol, degenTol);
+        unite_mdc::repairDegenerateTrisFast(mdc.positions, mdc.indices);
+        auto preCheck = unite_mdc::validateManifoldFast(mdc.positions, mdc.indices);
+        while (preCheck.degenerateTriangles && unite_mdc::repairTinyEdgesFast(mdc, tinyTol, degenTol)) {
+            unite_mdc::repairDegenerateTrisFast(mdc.positions, mdc.indices);
+            preCheck = unite_mdc::validateManifoldFast(mdc.positions, mdc.indices);
         }
-        const auto preCheck = unite_mdc::validateManifoldFast(repaired.positions, repaired.indices);
         if (!preCheck.valid) return false;
 
         // Reset surface and load repaired MDC mesh.
-        s->vertices.points.resize(repaired.positions.size() / 3);
+        s->vertices.points.resize(mdc.positions.size() / 3);
         std::vector<U>().swap(s->vertices.slots);
         if (!s->vertices.points.empty()) {
-            std::memcpy(s->vertices.points.data(), repaired.positions.data(), repaired.positions.size() * sizeof(float));
+            std::memcpy(s->vertices.points.data(), mdc.positions.data(), mdc.positions.size() * sizeof(float));
         }
-        s->indices = repaired.indices;
+        s->indices = std::move(mdc.indices);
         s->regular = s->ambiguous = s->referenceFaces = s->patches = s->fittedCells = s->omittedCrossings = s->fallbackTiles = 0u;
         s->perimeterCells = s->perimeterPatches = s->perimeterHoles = s->perimeterInterior = s->perimeterRimSkipped = 0u;
 
@@ -1849,15 +1867,13 @@ int finish_hermite(Volume* v, Surface* s, const float* solved,
             !postCheck.inconsistentWindingEdges && !postCheck.badVertexLinks &&
             postCheck.signedVolume > 0.0) {
             unite_mdc::repairDegenerateTrisFast(outPos, s->indices);
-            unite_mdc::MdcMesh postIn{};
-            postIn.positions = outPos;
-            postIn.indices = s->indices;
-            auto postExtra = unite_mdc::repairTinyEdgesFast(postIn, tinyTol, maxCol, degenTol);
-            if (postExtra.collapsed > 0u) {
-                unite_mdc::repairDegenerateTrisFast(postExtra.positions, postExtra.indices);
-                outPos = std::move(postExtra.positions);
-                s->indices = std::move(postExtra.indices);
-            }
+            unite_mdc::MdcMesh post{};
+            post.positions = std::move(outPos);
+            post.indices = std::move(s->indices);
+            if (unite_mdc::repairTinyEdgesFast(post, tinyTol, degenTol))
+                unite_mdc::repairDegenerateTrisFast(post.positions, post.indices);
+            outPos = std::move(post.positions);
+            s->indices = std::move(post.indices);
             s->vertices.points.resize(outPos.size() / 3);
             if (!outPos.empty()) {
                 std::memcpy(s->vertices.points.data(), outPos.data(), outPos.size() * sizeof(float));
@@ -1874,7 +1890,7 @@ int finish_hermite(Volume* v, Surface* s, const float* solved,
             outMetrics[4]  = pending->fallbackHits;
             outMetrics[5]  = mdc.merges;
             outMetrics[6]  = mdc.maxLevelUsed;
-            outMetrics[7]  = repaired.collapsed;
+            outMetrics[7]  = mdc.collapsed;
             outMetrics[8]  = fast ? 0u : collapsed;
             outMetrics[9]  = regionCounts[0];
             outMetrics[10] = regionCounts[1];

@@ -425,6 +425,29 @@ BrowserNavigation navigateBrowser(BrowserKey key, u32 row, u32 count, bool hasCh
     return {};
 }
 
+BrowserScroll browserScroll(u32 exit, double prevX, double prevY, double x, double y,
+                            double width, double height, double elapsed, double position, double maximum) {
+    constexpr u32 inside = 0, side = 1, vertical = 2;
+    const bool beyondX = x < 0 || x > width, beyondY = y < 0 || y > height;
+    if (!beyondX && !beyondY) exit = inside;
+    else if (exit == inside) {
+        if (!beyondX) exit = vertical;
+        else if (!beyondY) exit = side;
+        else {
+            const auto dx = std::abs(x - prevX), dy = std::abs(y - prevY);
+            const auto toX = std::abs((x < 0 ? 0. : width) - prevX);
+            const auto toY = std::abs((y < 0 ? 0. : height) - prevY);
+            exit = toX * dy <= toY * dx ? side : vertical;
+        }
+    }
+    const auto edge = std::min(24., height / 2);
+    const auto distance = y < edge ? y - edge : y > height - edge ? y - height + edge : 0.;
+    const auto speed = exit == side ? 0. : 12. * distance;
+    maximum = std::max(0., maximum);
+    const auto next = std::clamp(position + speed * std::max(0., elapsed), 0., maximum);
+    return {next, exit, u32(speed < 0 ? next > 0 : speed > 0 && next < maximum)};
+}
+
 i32 browserDropZone(double offset, double height, bool hasChildren) {
     if (offset * 17 < height * 4) return -1;
     return hasChildren || offset * 17 < height * 12 ? 0 : 1;

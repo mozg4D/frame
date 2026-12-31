@@ -161,6 +161,16 @@ BrowserNavigation navigateBrowser(BrowserKey key, uint32_t row, uint32_t count,
                                   bool hasChildren, bool folded);
 int32_t browserDropZone(double offset, double height, bool hasChildren);
 
+// Edge drag in device-independent pixels. Keep the first boundary crossed
+// until re-entry, so a sideways drop cannot scroll the source panel.
+struct BrowserScroll {
+    double position;
+    uint32_t exit, active;
+};
+BrowserScroll browserScroll(uint32_t exit, double prevX, double prevY, double x, double y,
+                            double width, double height, double elapsed, double position, double maximum);
+
+
 namespace comp_sel { enum class SetOp : uint8_t; }
 struct BrowserMarquee {
     double left, top, right, bottom;

@@ -562,20 +562,6 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
         return out;
     };
 
-    fast_patch::FastPatchCageInput fpCage;
-    fpCage.approxAngle = cage.approxAngle;
-    if (!heap.reserve(fpCage.vertices, cage.vertices.size()) || !heap.reserve(fpCage.edges, cage.segments.size()))
-        return makeUnknown(storageError);
-    fpCage.vertices.resize(cage.vertices.size());
-    for (size_t i = 0; i < cage.vertices.size(); ++i) fpCage.vertices[i] = cage.vertices[i].pos;
-    fpCage.edges.resize(cage.segments.size());
-    for (size_t i = 0; i < cage.segments.size(); ++i) {
-        const auto& s = cage.segments[i];
-        auto& e = fpCage.edges[i];
-        e.id = s.id; e.a = s.a; e.b = s.b; e.ha = s.ha; e.hb = s.hb;
-        if (s.approxAngle.has_value()) { e.hasApproxAngle = true; e.approxAngle = *s.approxAngle; }
-    }
-
     std::unordered_map<u32, std::vector<surface_builder::EdgeSamplePoint>> fpSampleCache;
     const auto subdivisions = [&](u32 i) {
         return i < input.edgeSubdivs.size() ? std::max(1u, input.edgeSubdivs[i]) : 1u;
@@ -598,12 +584,13 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
             return empty;
         }
         std::vector<fast_patch::EdgeArcSample> raw;
-        if (input.fpMode == fast_patch::FastPatchMode::Cad) {
-            fast_patch::cadEdgeSamples(fpCage, segIdx, n, raw);
-        } else {
-            const auto& s = cage.segments[segIdx];
-            fast_patch::organicEdgeSamples(cage.vertices[s.a].pos, cage.vertices[s.b].pos, s.ha, s.hb, n, raw);
-        }
+        const auto& s = cage.segments[segIdx];
+        const auto& a = cage.vertices[s.a].pos;
+        const auto& b = cage.vertices[s.b].pos;
+        if (input.fpMode == fast_patch::FastPatchMode::Cad)
+            fast_patch::cadEdgeSamples(a, b, s.ha, s.hb, spline_sampling::segmentAngle(cage, s), n, raw);
+        else
+            fast_patch::organicEdgeSamples(a, b, s.ha, s.hb, n, raw);
         pts.reserve(raw.size());
         for (const auto& sample : raw) pts.push_back({sample.bezierT, sample.position});
         return fpSampleCache.emplace(segIdx, std::move(pts)).first->second;

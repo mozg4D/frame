@@ -354,7 +354,7 @@ function authoringStampFixture(){
  const frameSessionHistory=(op,opts)=>{const r=globalThis.frameWasm.editorSessionHistory(sess,op,opts);for(const id of r.evicted||[])frameHostLeases.delete(id);return r;};
  const c={crypto:webcrypto,console,performance,structuredClone,TextEncoder,TextDecoder,DOMException,frameWasm:globalThis.frameWasm,FrameWasmCore:globalThis.frameWasm,scene:{},nativeIOBusy:false,undoBusy:false,frameUITransaction:0,frameBatchDepth:0,numericSession:null,treeGesture:null,api:{transforming:false,ready:Promise.resolve()},heldPointers:new Set(),boxDrag:null,drag:null,editFinishing:false,
   nodes:[{id:'a',nativeHash:A,type:'cube',name:'Native',visible:true,enabled:true,parent:null,params:{'size x':100},tags:[]}],definitions:{cube:['Cube','cube',{'size x':100},{'size x':{unit:'mm',minimum:0,access:'read-write'}}]},timelineFrame:0,timelineTotal:120,
-  selected:new Set(),selectedTags:new Set(),focusId:null,selectedTag:null,activeMaterial:0,selectedMaterials:new Set(),materials:[],frameHostLeases,frameBatchContext:null,frameHistoryPins:new Set(),frameSessionHistory,frameRetainedUiBytes:()=>{let n=0;for(const l of frameHostLeases.values())if(l.kind===1)n+=l.uiBytes||0;return n;},frameChannels:new Map(),frameChannelSelection:[],textureImages:new Map(),materialThumbnails:new Map(),root:null,
+  selected:new Set(),selectedTags:new Set(),focusId:null,selectedTag:null,activeMaterial:0,materialAnchor:0,selectedMaterials:new Set(),materials:[],frameHostLeases,frameBatchContext:null,frameHistoryPins:new Set(),frameSessionHistory,frameRetainedUiBytes:()=>{let n=0;for(const l of frameHostLeases.values())if(l.kind===1)n+=l.uiBytes||0;return n;},frameChannels:new Map(),frameChannelSelection:[],textureImages:new Map(),materialThumbnails:new Map(),root:null,
   FramePlugins:{owner:()=>null,referenceField:()=>false,parameterPatch:(n,p)=>({...p}),dispatch:()=>{}},FrameMorph:{historyState:()=>null,restoreEditor:()=>{}},FramePluginRecords:{bytes:()=>0,replacer:(k,v)=>v,reviver:(k,v)=>v},FrameHash:{newId:()=>webcrypto.randomUUID().replaceAll('-','')},tagOwners:new Map([['thermal',{id:'thermal'}]]),tagDefinitions:{thermal:{fields:{Heater:0,Material:['Steel','Copper']}}},
   frameGetTrack:()=>null,frameHistoryBudget:{bytes:1024*1024*1024,uiBytes:256*1024*1024,uiSlot:192},frameSerializeChannels:()=>[],frameRestoreChannels:()=>{},frameSyncEngineVisibility:()=>{},frameChangedMaterials:new Set(),framePruneRemovedMaterials:()=>{},framePruneTextureCards:()=>{},frameTrimHistory:()=>{},frameSyncMaterials:()=>{},render:()=>{},renderMaterials:()=>{},syncMaterial:()=>{},frameEvaluateAnimation:()=>{},frameRefreshAnimationUI:()=>{},frameSelectEngineObjects:()=>{},frameTarget:()=>true,$:()=>({dataset:{elementMode:'object'}}),
   tail:Promise.resolve(),sequence:0,tools:new Map(),validate:()=>{},copy:plain,json:plain,fail:(code,message)=>{throw Object.assign(Error(message),{code});},settle:async()=>{},settleDocument:async()=>{},docs:{get:()=>({version:'d:0'})},CustomEvent:class{constructor(type,options){this.type=type;this.detail=options.detail;}},window:{frameEngine:{requestLibrary:()=>{},draw:()=>{}},dispatchEvent:()=>{}},
@@ -412,7 +412,7 @@ export {authoringStampFixture, authoringStampCPUChecks};
 
 // Simd
 export async function simdChecks(){
- const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+ const {loadActualBrowserFrameWasmCore,decodeWorkerFile}=await import('./wasm-browser-core.mjs');
  const wasmCore=await loadActualBrowserFrameWasmCore();
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  const check=(name,pass)=>{checks.push({name,pass:!!pass});if(!pass)throw Error(name);},digest=a=>createHash('sha256').update(new Uint8Array(a.buffer,a.byteOffset,a.byteLength)).digest('hex');
@@ -420,10 +420,10 @@ export async function simdChecks(){
  check('Standalone stl-simd base64 blobs are removed from index.html',!html.includes('function FrameAffineSIMD(')&&(html.match(/AGFzbQE/g)||[]).length===0);
  function stl(count,repeat=false){const bytes=new ArrayBuffer(84+count*50),v=new DataView(bytes);v.setUint32(80,count,true);for(let t=0;t<count;t++){const x=repeat?0:t*4;for(let i=0;i<3;i++)for(let k=0;k<3;k++)v.setFloat32(96+t*50+i*12+k*4,k===0?x+(i===1?1:0):k===1?(i===2?1:-0):0,true);}return bytes;}
  for(const repeat of [false,true]){
-  const wasm=wasmCore.parseMeshFormat('stl',new Uint8Array(stl(12288,repeat)));
+  const wasm=await decodeWorkerFile(wasmCore,'stl',new Uint8Array(stl(12288,repeat)));
   const hash=createHash('sha256').update(wasm.vertices).update(wasm.indices).digest('hex');
   const expected=repeat?'2382b431ed7dca6dcfe64772c885d1bbf0b690d890685370fb57ac4bb3e32a3b':'eed78325244a47fdded06f8f5d8e884b39beb7949cb885c45f4aebc12d64c0e8';
-  check((repeat?'repeated':'independent')+' STL runs in frame-core.wasm',wasm.backend==='wasm-core');
+  check((repeat?'repeated':'independent')+' STL worker returns every triangle',wasm.triangleCount===12288);
   check((repeat?'repeated':'independent')+' STL exact position/index bits',hash===expected);
   check('STL exact unique vertex count '+repeat,wasm.vertexCount===(repeat?3:36864));
  }
@@ -431,7 +431,7 @@ export async function simdChecks(){
   const input=stl(count);
   new DataView(input).setFloat32(input.byteLength-14,value,true);
   let rejected=false;
-  try{wasmCore.parseMeshFormat('stl',new Uint8Array(input));}catch(e){rejected=/NaN|infinite/.test(e.message);}
+  try{await decodeWorkerFile(wasmCore,'stl',new Uint8Array(input));}catch(e){rejected=/NaN|infinite/.test(e.message);}
   check('WASM STL rejects '+value+' in final coordinate of '+count+' facets',rejected);
  }
  check('Shared frame-core affine kernel available',typeof wasmCore.affineTransform==='function');

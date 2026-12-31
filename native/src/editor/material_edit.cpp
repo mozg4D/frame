@@ -114,7 +114,7 @@ Status validateCreate(const hash::FrameValue* paramsObj,
         }
         out.name.assign(*rawName);
     } else {
-        out.name = shelfDefault ? ("mat" + std::to_string(existingCount)) : "Material";
+        out.name = shelfDefault ? ShelfInsert{0, existingCount}.name(0) : "Material";
     }
     if (paramsObj != nullptr && paramsObj->kind != hash::FrameValue::Kind::Null) {
         if (paramsObj->kind != hash::FrameValue::Kind::Object) {
@@ -520,10 +520,40 @@ DiagnosticReport diagnoseMaterials(std::span<const DiagnosticObjectInput> object
     return report;
 }
 
+ShelfCommand shelfShortcut(u32 key, bool ctrl, bool active, bool hovered) noexcept {
+    if (key == 8 || key == 46) return hovered ? ShelfCommand::Delete : ShelfCommand::None;
+    if (!ctrl || !active) return ShelfCommand::None;
+    switch (key) {
+        case 'A': return ShelfCommand::SelectAll;
+        case 'C': return ShelfCommand::Copy;
+        case 'V': return ShelfCommand::Paste;
+        case 'D': return ShelfCommand::Duplicate;
+        default: return ShelfCommand::None;
+    }
+}
+
+ShelfInsert shelfInsert(u32 count, u32 requested, u64 serial) noexcept {
+    return {std::min(count, requested == kInvalidU32 ? 1u : requested), serial + 1u};
+}
+std::string ShelfInsert::name(u32 offset) const {
+    return "mat" + std::to_string(serial + offset);
+}
+
 ShelfFocus selectShelf(const ShelfPick& p, std::vector<u32>& members, ShelfFocus focus) {
     using comp_sel::SetOp;
     const auto available = [&](u32 i) { return i < p.count && i != p.hidden; };
+    if (p.scope == ShelfScope::All) {
+        members.clear();
+        members.reserve(p.count);
+        for (u32 slot = 0; slot < p.count; ++slot) if (slot != p.hidden) members.push_back(slot);
+        return focus;
+    }
     std::erase_if(members, [&](u32 i) { return !available(i); });
+    if (p.scope == ShelfScope::Selected) {
+        std::ranges::sort(members);
+        members.erase(std::unique(members.begin(), members.end()), members.end());
+        return focus;
+    }
     std::vector<u32> hits;
     if (p.clicked != kInvalidU32) {
         if (!available(p.clicked)) return focus;

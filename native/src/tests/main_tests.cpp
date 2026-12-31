@@ -93,6 +93,7 @@
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 #include "io/mesh_io.hpp"
+#include "io/polygon_import.hpp"
 #include "io/radiance.hpp"
 #include "io/player_overlay.hpp"
 #include "io/step_io.hpp"
@@ -3084,7 +3085,9 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         CHECK(slots.undo() && slots.materialIds()[slots.toDense(a)] == kInvalidU32 && slots.redo() &&
               slots.materialIds()[slots.toDense(a)] == paint, "Texture drop restores the binding through Undo/Redo");
         CHECK(slots.assignColorTextureWithUndo(b, asset, false) == paint, "Texture drop reuses an exact match");
-        const auto copy = slots.duplicateMaterialWithUndo(paint);
+        MaterialClipboard pending;
+        CHECK(pending.capture(slots, {&paint, 1}, false), "Capture an editable material");
+        const auto copy = slots.insertMaterialCopiesWithUndo(pending, {static_cast<u32>(slots.materials().size()), 1});
         u32 bound = copy;
         CHECK(slots.setEntityMaterialWithUndo({&b, 1}, copy, &bound) && bound == paint && copy >= slots.materials().size(),
               "UI receives the surviving slot when a duplicate binding rejoins");
@@ -7977,11 +7980,11 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
             const auto objFile = tmpDir / "part.obj";
             {
                 std::ofstream mf(mtlFile, std::ios::binary);
-                mf << "newmtl MtlRed\nKd 0.9 0.1 0.1\nmap_Kd albedo_ref.png\n";
+                mf << "newmtl μ Red\nKd 0.9 0.1 0.1\nmap_Kd albedo_ref.png\n";
             }
             {
                 std::ofstream of(objFile, std::ios::binary);
-                of << "mtllib part.mtl\nusemtl MtlRed\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+                of << "mtllib part.mtl\nusemtl μ Red\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
             }
             SceneStore objDst;
             std::vector<CanonicalMesh> objDstMeshes;
@@ -7998,6 +8001,12 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
             CHECK(objDst.redo(), "C-28 OBJ+MTL merge Redo succeeds");
             CHECK(objDst.count() == 1u && objDst.materials().size() == 2u && objDst.textureAssets().size() == 1u,
                   "C-28 OBJ+MTL merge Redo restores entities, materials, and texture assets");
+            std::string objOut, mtlOut;
+            CHECK(io::exportSceneToObjText(objDst, objDstMeshes, objOut, &mtlOut, "part #23 %41.mtl") &&
+                  objOut.find("mtllib part %2323 %2541.mtl\n") != std::string::npos &&
+                  objOut.find("usemtl μ Red\n") != std::string::npos &&
+                  mtlOut.find("newmtl μ Red\n") != std::string::npos,
+                  "C-28 OBJ export retains Unicode and escapes path delimiters");
             std::filesystem::remove_all(tmpDir, ec);
 
             // 3. 3MF merge Undo/Redo (added materials)
@@ -8320,8 +8329,10 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         SceneStore sc;
         MaterialRecord def{}; def.name = "Default"; sc.addMaterial(def);
         MaterialRecord m1{}; m1.name = "Steel"; m1.metal = 90.0; const u32 idx1 = sc.addMaterial(m1);
-        const u32 idx2 = sc.duplicateMaterialWithUndo(idx1);
-        CHECK(idx2 == 2 && sc.materials().size() == 3, "duplicateMaterialWithUndo added copy");
+        MaterialClipboard clipboard;
+        CHECK(clipboard.capture(sc, {&idx1, 1}, false), "Duplicate captures the authored slot");
+        const u32 idx2 = sc.insertMaterialCopiesWithUndo(clipboard, {static_cast<u32>(sc.materials().size()), 1});
+        CHECK(idx2 == 2 && sc.materials().size() == 3, "Explicit append places a material copy after the source");
         CHECK(!sc.renameMaterialWithUndo(0, "Hacked"), "Immutable Default material rejects rename");
         CHECK(!sc.deleteMaterialWithUndo(0), "Immutable Default material rejects delete");
         CHECK(sc.renameMaterialWithUndo(idx2, "Chrome") && sc.materials()[idx2].name == "Chrome", "Renamed material with Undo");
@@ -10395,6 +10406,44 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
         input.releaseLeft(mx + 63, my, true, false); tick();
         CHECK(shelfIs({m0, m1}) && browser.activeMaterialIndex() == m0,
               "Shelf selection includes the release endpoint without a final pointer move");
+        const auto shelfKey = [&](u32 key, bool ctrl = true) {
+            input.keyPressed = key;
+            input.keyPressedCtrl = ctrl;
+            const bool handled = browser.handleShelfShortcut(scene, input, false);
+            input.beginFrame();
+            tick();
+            return handled;
+        };
+        const auto depth = scene.undoDepth();
+        const auto uidA = scene.materials()[m0].uid;
+        CHECK(shelfKey('C') && shelfKey('D') && scene.undoDepth() == depth + 1 &&
+              scene.materials().size() == 6 && scene.materials()[1].name == "mat1" &&
+              scene.materials()[2].name == "mat2" && scene.materials()[3].uid == uidA && shelfIs({1, 2}),
+              "Ctrl+D inserts both selected cards in one step using the shared names and order");
+        const auto uidCopy = scene.materials()[1].uid;
+        CHECK(scene.undo(), "Undo material duplicate"); tick();
+        CHECK(scene.materials()[m0].uid == uidA && shelfIs({m0, m1}) && browser.activeMaterialIndex() == m0,
+              "Undo duplicate restores the original material selection");
+        CHECK(scene.redo(), "Redo material duplicate"); tick();
+        CHECK(scene.materials()[1].uid == uidCopy && shelfIs({1, 2}), "Redo resolves the duplicated cards by identity");
+        CHECK(shelfKey(VK_DELETE, false) && scene.materials().size() == 4 && shelfIs({}),
+              "Delete removes the selected copies, leaving the active card unselected");
+        const auto deleted = scene.undoDepth();
+        CHECK(shelfKey(VK_DELETE, false) && shelfKey('D') && scene.undoDepth() == deleted && scene.materials().size() == 4,
+              "Delete and Duplicate with an empty shelf never edit the unrelated active card");
+        CHECK(scene.undo(), "Undo material delete"); tick();
+        CHECK(scene.materials()[1].uid == uidCopy && shelfIs({1, 2}), "Undo Delete restores both selected materials");
+        CHECK(scene.redo(), "Redo material delete"); tick();
+        CHECK(shelfIs({}) && scene.materials().size() == 4, "Redo Delete clears the restored selection");
+        CHECK(shelfKey('V') && scene.materials().size() == 6 && shelfIs({1, 2}) && scene.materials()[1].name == "mat3",
+              "Paste retains both clipboard records independently of the active slot");
+        CHECK(shelfKey('A') && shelfIs({1, 2, 3, 4, 5}) && scene.undoDepth() == deleted + 1,
+              "Ctrl+A selects all visible shelf slots without creating a material edit");
+        input.pressLeft(mx, panel.y + 69, true); tick();
+        input.releaseLeft(mx, panel.y + 69, true, false); tick();
+        CHECK(browser.isEditingText() && !shelfKey('D') && scene.materials().size() == 6,
+              "Inline shelf rename owns shortcuts and cannot duplicate the material");
+
 
 
     }
@@ -14222,7 +14271,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
         std::vector<CanonicalMesh> meshes;
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
-        CHECK(!editor::scene_control::hasReadyProgram(sc),
+        CHECK(!editor::scene_control::programPlans(sc).getBool("ready"),
               "W5.1 empty scene has no start:ready Scene Control program");
         CHECK(!host.isStarted(), "W5.1 SceneControlHost stays unstarted until needed (0 startup cost)");
 
@@ -14235,7 +14284,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
             hash::HashImportResult imp{};
             CHECK(hash::importHashToScene(doc, sc, meshes, jobs, imp, 0.001, nullptr),
                   "W5.1 import scenes/crystals.hash into native SceneStore");
-            CHECK(editor::scene_control::hasReadyProgram(sc),
+            CHECK(editor::scene_control::programPlans(sc).getBool("ready"),
                   "W5.1 scenes/crystals.hash detected as start:ready Scene Control program");
 
             // Only this in-memory test document contains a DOM inspector. Its export uses ordinary jobs.
@@ -14290,7 +14339,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                 return {};
             };
             CHECK(host.ensureBackgroundRuntime(nullptr), "W5.1 lazy hidden WebView2 runtime starts on demand");
-            host.syncDocument(sc, sc.documentGeneration(), true);
+            host.syncDocument(sc, editor::scene_control::programPlans(sc), sc.documentGeneration(), true);
             const bool ready = host.waitUntilReady(12000u);
             if (!ready && host.hasInitError()) {
                 reportUnavailable(("W5.1 WebView2 Runtime unavailable: " + host.lastError()).c_str());
@@ -14379,7 +14428,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                       "W5.1 authorData.replace installs portable Scene Control program");
 
                 const u32 undoBeforeWebView = sc.undoDepth();
-                host.syncDocument(sc, sc.documentGeneration(), true);
+                host.syncDocument(sc, editor::scene_control::programPlans(sc), sc.documentGeneration(), true);
 
                 // Pump WebView2 <-> CommandBus until the portable JS controller moves GantryX to 250 mm!
                 const f64 t1 = Clock::nowMs();
@@ -14406,7 +14455,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
 
                 // Clear scene (New) -> verify panel unmounts and empty instructions restore
                 sc.clear();
-                host.syncDocument(sc, sc.documentGeneration(), true);
+                host.syncDocument(sc, editor::scene_control::programPlans(sc), sc.documentGeneration(), true);
                 const f64 t2 = Clock::nowMs();
                 while (host.mountedPanelCount() != 0u && (Clock::nowMs() - t2) < 4000.0) {
                     host.pump(bus, sc);
@@ -14489,7 +14538,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                         "]}}";
                     CHECK(editor::executeFrameAiJson(req2, bus, sc).find("\"ok\":true") != std::string::npos,
                           "W5.2 install multi-surface Scene Control program");
-                    host.syncDocument(sc, sc.documentGeneration(), true);
+                    host.syncDocument(sc, editor::scene_control::programPlans(sc), sc.documentGeneration(), true);
 
                     // Wait until all 4 child WebView2 surfaces (2 overlays + 2 windows) finish NewWindowRequested + mount!
                     const f64 t3 = Clock::nowMs();
@@ -14551,7 +14600,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
 
                     // Clean up scene -> all 4 surfaces tear down
                     sc.clear();
-                    host.syncDocument(sc, sc.documentGeneration(), true);
+                    host.syncDocument(sc, editor::scene_control::programPlans(sc), sc.documentGeneration(), true);
                     const f64 t5 = Clock::nowMs();
                     while (host.mountedPanelCount() != 0u && (Clock::nowMs() - t5) < 4000.0) {
                         host.pump(bus, sc);
@@ -22689,6 +22738,48 @@ static void testU5aMaterialsAndUv() {
         CHECK((selection == std::vector<u32>{0}) && !focus.active, "U5a imported material slot zero is selectable");
     }
 
+    {
+        SceneStore src, dst;
+        TextureAssetRecord image;
+        image.path = "frozen.png";
+        image.encodedBytes = {3, 5, 7};
+        const auto slot = src.addTextureAsset(image);
+        MaterialRecord row;
+        row.name = "Red";
+        row.editMap(kMapColor, slot, src.textureAssets()[slot].uid);
+        const auto red = src.addMaterial(row);
+        row.name = "Blue";
+        const auto blue = src.addMaterial(row);
+        MaterialClipboard clipboard;
+        const std::array<u32, 2> cards{red, blue};
+        CHECK(clipboard.capture(src, cards, true) && clipboard.textures.size() == 1 &&
+              !clipboard.capture(src, {}, true) && clipboard.rows.size() == 2,
+              "Material copy freezes each image once and an empty copy preserves the clipboard");
+        dst.ensureDefaultMaterial();
+        const auto old = dst.addMaterial(MaterialRecord{});
+        EntityCreateDesc target{};
+        target.materialId = old;
+        const auto owner = dst.createEntity(target);
+        image.uid = src.textureAssets()[slot].uid;
+        image.encodedBytes = {1, 2};
+        dst.addTextureAsset(image);
+        const auto before = dst.undoDepth();
+        const auto start = dst.insertMaterialCopiesWithUndo(clipboard, mat::shelfInsert(2, kInvalidU32, 7));
+        CHECK(start == 1 && dst.materials().size() == 4 && dst.materials()[1].name == "mat8" &&
+              dst.materials()[2].name == "mat9" && dst.materialIds()[dst.toDense(owner)] == old + 2 &&
+              dst.textureAssets().size() == 2 && dst.textureAssets()[0].encodedBytes.front() == 1 &&
+              dst.textureAssets()[1].encodedBytes.front() == 3 && dst.materials()[1].mapAssets[kMapColor] == 1 &&
+              dst.materials()[2].mapAssets[kMapColor] == 1 && dst.undoDepth() == before + 1,
+              "Cross-document paste preserves a conflicting texture UID and shifts live material bindings once");
+        CHECK(dst.undo() && dst.textureAssets().size() == 1 && dst.materialIds()[dst.toDense(owner)] == old &&
+              dst.redo() && dst.textureAssets().size() == 2 && dst.materialIds()[dst.toDense(owner)] == old + 2 &&
+              dst.materials()[1].mapAssets[kMapColor] == 1,
+              "One Undo/Redo restores bindings and immutable map bytes for the entire paste");
+        CHECK(src.deleteMaterialsBatchWithUndo(cards) && src.materials().size() == 1 && src.isDefaultMaterial(0) &&
+              src.undo() && src.materials().size() == 2 && !src.isDefaultMaterial(0) && src.redo() && src.isDefaultMaterial(0),
+              "Deleting all authored materials creates precisely one reversible generated Default");
+    }
+
     // 1. SHA-256 hex parity (NIST empty + "abc")
     CHECK(frame::sha256Hex(nullptr, 0u) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "U5a sha256Hex empty string matches FIPS 180-4");
@@ -24551,24 +24642,45 @@ static void testU9aDocPluginControlAndFields() {
             record.format = "frame.scene-control";
             record.payload = R"({"note":["start","ready"]})";
             programs.authorData().restoreEnvelope(hash::K::zero, envelope);
-            CHECK(!hasReadyProgram(programs),
+            CHECK(!programPlans(programs).getBool("ready"),
                   "Scene Control text containing startup words cannot activate a program");
             auto data = hash::FrameValue::makeObject();
             data.set("start", hash::FrameValue::makeString("ready"));
             hash::encodeFrameValue(data, record.rawDataValue);
             programs.authorData().restoreEnvelope(hash::K::zero, envelope);
-            CHECK(!hasReadyProgram(programs),
+            CHECK(!programPlans(programs).getBool("ready"),
                   "An invalid ready descriptor cannot start a WebView2 host");
             data.set("source", hash::FrameValue::makeInt(0));
             record.rawDataValue.clear();
             hash::encodeFrameValue(data, record.rawDataValue);
             record.payloadVersion = 2;
             programs.authorData().restoreEnvelope(hash::K::zero, envelope);
-            CHECK(!hasReadyProgram(programs), "Unsupported descriptor versions cannot request automatic startup");
+            CHECK(!programPlans(programs).getBool("ready"), "Unsupported descriptor versions cannot request automatic startup");
             record.payloadVersion = 1;
+            programs.authorData().restoreEnvelope(hash::K::zero, envelope);
+            CHECK(!programPlans(programs).getBool("ready"),
+                  "A ready descriptor without its source does not start a WebView2 host");
+            using V = hash::FrameValue;
+            auto refs = V::makeArray();
+            refs.arrayVal.push_back(editor::reply::record({{"kind","record"},{"owner","scene"},{"id","src"}}));
+            CHECK(hash::encodeFrameValue(refs, record.rawRefsValue), "Program source reference");
+            auto& source = envelope.records["src"];
+            source.id = "src";
+            source.kind = "source";
+            source.format = "javascript";
+            source.payload = "export const value=23;";
+            auto spare = source;
+            spare.id = "unused";
+            spare.payload = "Unused text";
+            envelope.records["unused"] = std::move(spare);
             programs.authorData().restoreEnvelope(hash::K::zero, std::move(envelope));
-            CHECK(hasReadyProgram(programs),
-                  "A typed ready descriptor can start a WebView2 host");
+            const auto catalog = programPlans(programs);
+            const auto* modules = catalog.findKey("sources");
+            const auto* plans = catalog.findKey("plans");
+            CHECK(catalog.getBool("ready") && modules && modules->arrayVal.size() == 1 &&
+                  modules->arrayVal[0].getString("text") == "export const value=23;" &&
+                  plans && plans->arrayVal.size() == 1 && plans->arrayVal[0].getNumber("source", -1) == 0,
+                  "Only the referenced module can start a WebView2 host");
         }
 
         SurfaceConfig cfg{};
@@ -25442,12 +25554,29 @@ static void testSharedPwaCore(JobSystem& jobs) {
               "U14a CommandKey sorts object members in UTF-8 scalar order");
 
         // 2. Shared in-memory MTL parser
-        std::vector<io::ParsedMtlMaterial> mats;
-        io::parseMtlText("newmtl Glass # note\nKd 0.2 0.4 0.8\nKe 0.5 0.1 0.0\nNs 100\nd 0.4\nNi 1.52\n", mats);
+        io::ObjMaterials mats;
+        mats.read("newmtl Glass # note\nKd 0.2 0.4 0.8\nKe 0.5 0.1 0.0\nNs 100\nd 0.4\nNi 1.52\n", "palette.mtl");
         CHECK(mats.size() == 1u && mats[0].name == "Glass" && mats[0].alphaMode == 3u &&
               std::abs(mats[0].opac - 60.0) < 1e-6 && std::abs(mats[0].emm - 50.0) < 1e-6 &&
               std::abs(mats[0].ior - 1.52) < 1e-6,
-              "U14a parseMtlText strips inline # comments and computes HSL/Ke/Ns/d/Ni/alphaMode");
+              "U14a ObjMaterials strips inline # comments and computes HSL/Ke/Ns/d/Ni/alphaMode");
+
+        mats.read("newmtl coat\nd 1\nnewmtl coat\nd 0.25\nmap_Kd ../textures/paint.png\nmap_d ../../outside.png\n", "mat/colors.mtl");
+        mats.read("newmtl coat\nd 0.95\nnewmtl trim\nPm 1\n", "later.mtl");
+        io::PolygonInput input;
+        input.names = "coattrim";
+        input.ranges = {{1,3,{0,4}}, {4,1,{4,4}}};
+        size_t cursor = 0;
+        const auto first = mats.bind(input, cursor, 0, 2);
+        const auto middle = mats.bind(input, cursor, 2, 4);
+        const auto last = mats.bind(input, cursor, 4, 5);
+        CHECK(first.base == kInvalidU32 && first.used.size() == 1 && first.ranges.size() == 1 &&
+              first.ranges[0].start == 1 && first.ranges[0].count == 1 &&
+              middle.base == 0 && middle.ranges.empty() && middle.used == first.used &&
+              mats[first.used[0]].opac == 75 && mats[first.used[0]].mapPaths[kMapColor] == "textures/paint.png" &&
+              mats[first.used[0]].mapPaths[kMapOpacity].empty() && last.base == 0 && last.used.size() == 1 &&
+              mats[last.used[0]].metal == 100 && cursor == 2,
+              "OBJ binds partial and cross-group spans without losing MTL order or resolving outside the project");
 
         // 3. Shared streaming PLY (LE uint) & VTK (BE binary) writers
         std::vector<u8> plyHdr, vtkHdr, vtkVerts, vtkFaces;
@@ -27316,6 +27445,47 @@ static void testSharedPwaCore(JobSystem& jobs) {
               "unite_kernel::finish_surface drops sub-cell solid speck");
         frame::unite_kernel::end_surface(uSurf);
 
+        // A flat region can merge through more than three octree levels.
+        // Generate a signed box field separately from the production rasterizer.
+        {
+            using namespace frame::unite_kernel;
+            constexpr int n = 42;
+            auto* volume = begin_volume(n, n, n);
+            std::array<int16_t, n * n> samples{};
+            for (int z = 0; z < n; ++z) {
+                for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) {
+                    const double sdf = std::min({18.4 - std::abs(x - 20.5),
+                                                 18.6 - std::abs(y - 20.5),
+                                                 18.2 - std::abs(z - 20.5)});
+                    const long sample = std::clamp(std::lround(sdf * 4096.0), -4095L, 4095L);
+                    samples[static_cast<size_t>(y * n + x)] = static_cast<int16_t>(sample);
+                }
+                volume_slab(volume, samples.data(), z, 1);
+            }
+            const auto cells = prepare_hermite(volume, 0, 0, 0, 1.0);
+            std::vector<float> solved(static_cast<size_t>(cells) * 8u);
+            solve_qef_batch(hermite_qef_data(volume), hermite_qef_meta(volume), cells, solved.data());
+            auto* surface = begin_surface();
+            u32 metrics[18]{}, counts[4]{};
+            const int result = finish_hermite(volume, surface, solved.data(), 0, 0, 0, 1.0, 0, 1, metrics);
+            surface_counts(surface, counts);
+            CHECK(!result && metrics[6] > 3 && metrics[17] == 1 && counts[0] > 0 && counts[1] % 3 == 0,
+                  "Unite follows the data through the octree and preserves a closed manifold");
+            const auto* tris = surface_indices(surface);
+            const auto* points = surface_vertices(surface);
+            double six = 0;
+            for (u32 j = 0; j + 2 < counts[1]; j += 3) {
+                const auto a = points[tris[j]], b = points[tris[j+1]], c = points[tris[j+2]];
+                six += a.x * (double(b.y)*c.z - double(b.z)*c.y)
+                     + a.y * (double(b.z)*c.x - double(b.x)*c.z)
+                     + a.z * (double(b.x)*c.y - double(b.y)*c.x);
+            }
+            CHECK(std::abs(six / (6 * 36.8 * 37.2 * 36.4) - 1) < .002,
+                  "Unite merging preserves the analytic volume of the sampled box");
+            end_surface(surface);
+            end_volume(volume);
+        }
+
         // 1b. Phase 2b Native Unite 1:1 parity with shared frame::unite_kernel
         {
             auto makeBoxM = [](Vec3f lo, Vec3f hi) -> CanonicalMesh {
@@ -27332,7 +27502,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
                 m.recomputeBounds();
                 return m;
             };
-            // Exact PWA-matching 744-tri cubes (100 mm cubes offset by 50 mm, res=32, s=0, fast=true)
+            // 100 mm cubes offset by 50 mm. The octree now follows all planar parents.
             const CanonicalMesh cA = makeBoxM({0.0f, 0.0f, 0.0f}, {0.1f, 0.1f, 0.1f});
             const cad::UniteOperand cubeOps[2] = {
                 {&cA, Mat4d::identity(), 0u},
@@ -27342,9 +27512,9 @@ static void testSharedPwaCore(JobSystem& jobs) {
             upCubes.resolution = 32u; upCubes.smoothingMm = 0.0; upCubes.optimize = 0u; upCubes.fast = true;
             CanonicalMesh outCubes{};
             CHECK(cad::computeMeshUnite(cubeOps, upCubes, outCubes, &jobs) &&
-                  outCubes.indices.size() == 744u * 3u &&
-                  std::abs(cad::computeSignedMeshVolume(outCubes) - 0.0015) < 1e-5,
-                  "Phase 2b Unite cubes exact 744-tri PWA parity & volume");
+                  outCubes.indices.size() == 600u * 3u &&
+                  std::abs(cad::computeSignedMeshVolume(outCubes) - 0.0015) < 1e-7,
+                  "Unite cubes match the 600-triangle runtime pair and analytic volume");
 
             // 3-level nested solid + cavity + island (analytic volume 1296.9 mm^3 = 1.2969e-6 m^3)
             const CanonicalMesh mA   = makeBoxM({0.0f, 0.0f, 0.0f}, {0.010f, 0.010f, 0.010f});
@@ -27751,6 +27921,21 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   std::count_if(cylinder->sourceCells.begin(), cylinder->sourceCells.end(),
                                 [](const auto& cell) { return cell.planar; }) == 2,
                   "Surface recognition validates a cylinder with two planar caps and eight rim arcs");
+            // One long edge meets two short ones. Repair must retain the
+            // source ordinals, and cleanup must not erase a small offset at
+            // a large world coordinate by rounding to a fixed digit count.
+            for (const f64 x : {0.0, -1e15, 1e15}) {
+                const f64 positions[] = {x,0,0, x+2,0,0, x,2,0, x+2,-2,0, x+1,0,0};
+                const u32 indices[] = {0,1,2, 0,3,4, 4,3,1};
+                surface_recognition::RecognitionResult repaired;
+                const bool ok = surface_recognition::recognizeMesh(nullptr, positions, 5, indices, 9, repaired, nullptr);
+                const auto* face = single(repaired);
+                CHECK(ok && face && face->vertices.size() == 4 && face->segments.size() == 4 &&
+                      face->sourceCells.size() == 1 && face->sourceCells.front().planar &&
+                      std::count_if(face->vertices.begin(), face->vertices.end(),
+                                    [x](const auto& v) { return v.pos.x == x + 2; }) == 2,
+                      "Surface recognition repairs T-junctions in translated meshes without losing precision");
+            }
             // Subdivided octa-sphere (level 2, 128 tris, R = 50 mm): no planar latitude quads,
             // so engineering recognition extracts the exact 6-vertex / 12-arc spherical cage.
             {
@@ -28422,11 +28607,11 @@ static void testSharedPwaCore(JobSystem& jobs) {
                 "\"buffers\":[{\"byteLength\":60,\"uri\":\"b.bin\"}],"
                 "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24}],"
                 "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}]}";
-            io::GltfExternalResource extRes{"b.bin", binData, false};
+            io::ExternalResource extRes{"b.bin", binData, false};
             io::ParsedGltfScene gltfOut{};
             std::string gltfErr;
             CHECK(io::decodeGltfWeb({reinterpret_cast<const u8*>(synGltf.data()), synGltf.size()},
-                                    std::span<const io::GltfExternalResource>(&extRes, 1u), gltfOut, &gltfErr) &&
+                                    std::span<const io::ExternalResource>(&extRes, 1u), gltfOut, &gltfErr) &&
                   gltfOut.objects.size() == 3u && std::abs(gltfOut.objects[1].matrix[9] - 1000.0) < 1e-6 &&
                   gltfOut.materials.size() == 1u && std::abs(gltfOut.materials[0].rough - 75.0) < 1e-6,
                   "Phase 5b-2 decodeGltfWeb decodes EXT_mesh_gpu_instancing + KHR_materials_pbrSpecularGlossiness");
@@ -28437,7 +28622,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
             const auto tagged = synGltf.substr(0, synGltf.size()-1)
                 + R"(,"images":[{"uri":"pixel.png"},{"uri":"data:image/png;base64,)" + pixel + R"("}]})";
             const std::span<const u8> json{reinterpret_cast<const u8*>(tagged.data()), tagged.size()};
-            const io::GltfExternalResource resources[]{extRes, {"pixel.png", png, false}};
+            const io::ExternalResource resources[]{extRes, {"pixel.png", png, false}};
             CHECK(io::decodeGltfWeb(json, resources, gltfOut, &gltfErr) && gltfOut.images.size() == 2 &&
                   gltfOut.images[0].bytes == png, "glTF owns image data by default");
             const auto owned = std::move(gltfOut.images);
@@ -29988,6 +30173,15 @@ static void testPortableUngroup(JobSystem& jobs) {
                   remove.toggle && !remove.setAnchor && remove.after == 0, "Browser Shift range and Ctrl priority");
             CHECK(browserDropZone(8,34,false) == 0 && browserDropZone(24,34,false) == 1 &&
                   browserDropZone(24,34,true) == 0, "Browser drop zones include the exact scaled boundaries");
+            const auto side = browserScroll(0,5,40,-50,120,100,100,0.5,25,5000);
+            const auto held = browserScroll(side.exit,-50,120,80,120,100,100,0.5,25,5000);
+            const auto back = browserScroll(held.exit,80,120,80,95,100,100,0.5,25,5000);
+            CHECK(!side.active && !held.active && held.position == 25 && back.active && back.position == 139,
+                  "Browser edge drag preserves a side exit until the pointer re-enters");
+            const auto down = browserScroll(0,50,90,120,300,100,100,0.5,25,5000);
+            const auto end = browserScroll(down.exit,120,300,120,300,100,100,1,down.position,2000);
+            CHECK(down.position == 1369 && down.active && end.position == 2000 && !end.active,
+                  "Browser scroll integrates real time and distance until the document edge");
             const auto rect = BrowserMarquee::clip(133,1,169,16,200,34,true);
             const auto tags = rect.tagRange(168,34,-17,3);
             CHECK(rect.tags && rect.hits(0,0,200,17) && !rect.hits(0,17,200,34) && tags.first == 1 && tags.after == 3,

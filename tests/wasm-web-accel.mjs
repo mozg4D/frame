@@ -9,7 +9,7 @@ import {extractScript} from './source-extract.mjs';
 import * as jsUv from './reference/uv.mjs';
 import {buildReferenceSplinePrimitive} from './reference/spline_primitives.mjs';
 import * as ptHelpers from './reference/path_tracer.mjs';
-import {loadActualBrowserFrameWasmCore, decodeWorkerGltf} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmCore, decodeWorkerGltf, decodeWorkerFile} from './wasm-browser-core.mjs';
 import {createHash} from 'node:crypto';
 import {inflateSync} from 'node:zlib';
 import fs from 'node:fs';
@@ -1363,15 +1363,15 @@ async function main() {
         let plyWasmTotal = 0;
         for (const f of plyFiles) {
             const buf = fs.readFileSync(path.join(plyDir, f));
-            const t1 = performance.now(); const w = core.parseMeshFormat('ply', buf); plyWasmTotal += performance.now() - t1;
-            const l = loader.parseMeshFormat('ply', buf);
+            const t1 = performance.now(); const w = await decodeWorkerFile(core,'ply', buf); plyWasmTotal += performance.now() - t1;
+            const l = await decodeWorkerFile(loader,'ply', buf);
             assert(w.vertexCount > 0 && w.triangleCount > 0, `PLY ${f} non-empty`);
             assert.equal(l.vertexCount, w.vertexCount, `PLY ${f} loader vertexCount`);
             assert.equal(l.triangleCount, w.triangleCount, `PLY ${f} loader triangleCount`);
             assertBitExact(l.vertices, w.vertices, `PLY ${f} loader vs core vertices`);
             assertBitExact(l.indices, w.indices, `PLY ${f} loader vs core indices`);
         }
-        assert.throws(() => core.parseMeshFormat('ply', Buffer.from('bad\n')), /Missing PLY header|Invalid PLY/);
+        await assert.rejects(() => decodeWorkerFile(core,'ply', Buffer.from('bad\n')), /Missing PLY header|Invalid PLY/);
         results.push({ name: `PLY Import (${plyFiles.length} fixtures)`, wasmMs: plyWasmTotal });
 
         const vtkDir = path.join(ROOT, 'tests/scenes/print-formats/vtk');
@@ -1379,15 +1379,15 @@ async function main() {
         let vtkWasmTotal = 0;
         for (const f of vtkFiles) {
             const buf = fs.readFileSync(path.join(vtkDir, f));
-            const t1 = performance.now(); const w = core.parseMeshFormat('vtk', buf); vtkWasmTotal += performance.now() - t1;
-            const l = loader.parseMeshFormat('vtk', buf);
+            const t1 = performance.now(); const w = await decodeWorkerFile(core,'vtk', buf); vtkWasmTotal += performance.now() - t1;
+            const l = await decodeWorkerFile(loader,'vtk', buf);
             assert(w.vertexCount > 0 && w.triangleCount > 0, `VTK ${f} non-empty`);
             assert.equal(l.vertexCount, w.vertexCount, `VTK ${f} loader vertexCount`);
             assert.equal(l.triangleCount, w.triangleCount, `VTK ${f} loader triangleCount`);
             assertBitExact(l.vertices, w.vertices, `VTK ${f} loader vs core vertices`);
             assertBitExact(l.indices, w.indices, `VTK ${f} loader vs core indices`);
         }
-        assert.throws(() => core.parseMeshFormat('vtk', Buffer.from('not vtk\n')), /Invalid VTK signature/);
+        await assert.rejects(() => decodeWorkerFile(core,'vtk', Buffer.from('not vtk\n')), /Invalid VTK signature/);
         results.push({ name: `VTK Import (${vtkFiles.length} fixtures)`, wasmMs: vtkWasmTotal });
 
         const objDir = path.join(ROOT, 'tests/scenes/obj-import');
@@ -1395,25 +1395,27 @@ async function main() {
         let objWasmTotal = 0;
         for (const f of objFiles) {
             const buf = fs.readFileSync(path.join(objDir, f));
-            const t1 = performance.now(); const w = core.parseMeshFormat('obj', buf); objWasmTotal += performance.now() - t1;
-            const l = loader.parseMeshFormat('obj', buf);
+            const t1 = performance.now(); const {raw:w} = await decodeWorkerFile(core,'obj',buf); objWasmTotal += performance.now() - t1;
+            const {raw:l} = await decodeWorkerFile(loader,'obj',buf);
             assert(w.vertexCount > 0 && w.triangleCount > 0, `OBJ ${f} non-empty`);
             assertBitExact(l.vertices, w.vertices, `OBJ ${f} loader vs core vertices`);
             assertBitExact(l.indices, w.indices, `OBJ ${f} loader vs core indices`);
             if (w.uv) assertBitExact(l.uv, w.uv, `OBJ ${f} loader vs core uv`);
             else assert.equal(l.uv, null, `OBJ ${f} loader unexpected uv`);
-            assert.deepEqual(l.mtllibs, w.mtllibs, `OBJ ${f} mtllibs`);
             assert.deepEqual(l.ranges, w.ranges, `OBJ ${f} ranges`);
         }
         // Synthetic OBJ with backslash line continuation + mtllib + lazy UV backfill
         const trickyObj = Buffer.from('mtllib test mat.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nusemtl wood\nf 1 2 3\nvt 0.25 0.75\nusemtl metal\nf 1 \\\n3/1 4\n', 'utf8');
-        const tw = core.parseMeshFormat('obj', trickyObj);
+        const {raw:tw,materials} = await decodeWorkerFile(core,'obj',trickyObj,uri=>{
+            assert.equal(uri,'test mat.mtl');
+            return Buffer.from('newmtl metal\nPm 1\nnewmtl wood\nKd 1 0 0\n');
+        });
         assert.equal(tw.vertexCount, 4);
         assert.equal(tw.triangleCount, 2);
-        assert.deepEqual(tw.mtllibs, ['test mat.mtl']);
-        assert.deepEqual(tw.ranges, [{ start: 0, count: 1, materialName: 'wood' }, { start: 1, count: 1, materialName: 'metal' }]);
+        assert.deepEqual(materials.map(m=>m.name),['wood','metal']);
+        assert.deepEqual(tw.ranges,[{start:0,count:1,material:0},{start:1,count:1,material:1}]);
         assertCloseArray(tw.uv, Float32Array.of(0, 0, 0, 0, 0, 0, 0, 0, 0.25, 0.25, 0, 0), 1e-6, 'OBJ tricky uv');
-        assert.throws(() => core.parseMeshFormat('obj', Buffer.from('# empty\n')), /OBJ has no polygon faces/);
+        await assert.rejects(() => decodeWorkerFile(core,'obj', Buffer.from('# empty\n')), /OBJ has no polygon faces/);
         results.push({ name: `OBJ Import (${objFiles.length} fixtures)`, wasmMs: objWasmTotal });
 
         // Binary & ASCII STL Import (Z-up -> Y-up, -0.0 canonicalization, padded binary, NaN contract, 10k-tri benchmark)
@@ -1435,19 +1437,19 @@ async function main() {
             '  endfacet',
             'endsolid test_part',
         ].join('\n'), 'utf8');
-        const ascii = core.parseMeshFormat('stl', asciiStl);
+        const ascii = await decodeWorkerFile(core,'stl', asciiStl);
         assert.equal(ascii.vertexCount, 4);
         assert.equal(ascii.triangleCount, 2);
         assertBitExact(ascii.vertices, Float32Array.of(0,0,0, 10.5,2.25,0, 0,0,-8.75, 10.5,2.25,-8.75), 'ASCII STL axes');
         assertBitExact(ascii.indices, Uint32Array.of(0,1,2,1,3,2), 'ASCII STL winding');
         const named = asciiStl.toString().replaceAll('test_part','part '.repeat(1024))
             .replaceAll('10.5', '+1.05e1').replaceAll('0.0 ', '.0 ').replaceAll('\n','\r\n');
-        const paired = core.parseMeshFormat('stl', Buffer.from('\uFEFF'+named+'\r\n'+named));
+        const paired = await decodeWorkerFile(core,'stl', Buffer.from('\uFEFF'+named+'\r\n'+named));
         assertBitExact(paired.vertices, ascii.vertices, 'long names, decimals and multiple solid sections');
         assertBitExact(paired.indices, Uint32Array.of(...ascii.indices,...ascii.indices), 'both sections retained');
         for (const invalid of [asciiStl.toString().split('endsolid')[0], named + '\nsolid cut\nfacet normal 0 0 1',
             'vertex 0 0 0\nvertex 2 0 0\nvertex 0 3 0\n', named.replace('+1.05e1','1.0.5')])
-            assert.throws(() => core.parseMeshFormat('stl',Buffer.from(invalid)),/STL/);
+            await assert.rejects(() => decodeWorkerFile(core,'stl',Buffer.from(invalid)),/STL/);
 
         const makeBinaryStl = (nx, ny, padBytes = 0) => {
             const tris = nx * ny * 2;
@@ -1478,14 +1480,22 @@ async function main() {
         };
         const paddedStl = makeBinaryStl(4, 4, 16);
         const digestSTL = mesh => createHash('sha256').update(mesh.vertices).update(mesh.indices).digest('hex');
-        const padded = core.parseMeshFormat('stl', paddedStl);
+        const padded = await decodeWorkerFile(core,'stl', paddedStl);
         assert.equal(digestSTL(padded), 'd35418a1a14d7537144135b8d2b0f5b11e078578988b16d5c31832ae4d42c5c8', 'padded little-endian STL');
         const swapped = Buffer.from(paddedStl.slice(0,-16));
         swapped.subarray(80,84).swap32();
         for(let offset=84; offset<swapped.length; offset+=50) swapped.subarray(offset,offset+48).swap32();
-        assert.equal(digestSTL(core.parseMeshFormat('stl',swapped)),digestSTL(padded),'swapped count and coordinates');
+        assert.equal(digestSTL(await decodeWorkerFile(core,'stl',swapped)),digestSTL(padded),'swapped count and coordinates');
         const bigStl = makeBinaryStl(75, 75);
-        const bStlWasm = bench(() => core.parseMeshFormat('stl', bigStl));
+        await decodeWorkerFile(core,'stl',bigStl);
+        const times = [];
+        let res;
+        for(let i=0;i<3;i++){
+            const start = performance.now();
+            res = await decodeWorkerFile(core,'stl',bigStl);
+            times.push(performance.now()-start);
+        }
+        const bStlWasm = {res,ms:times.sort((a,b)=>a-b)[1]};
         assert.equal(bStlWasm.res.vertexCount, 5776);
         assert.equal(bStlWasm.res.triangleCount, 11250);
         assert.equal(digestSTL(bStlWasm.res), '583f3f2c0ffdedab660139f5a5f55e5f13da34d7e967324fe444cea0ed4da432', 'all welded positions and indices');
@@ -2097,7 +2107,10 @@ async function main() {
                     [10014000, 14000, 0], 'Large distant assemblies retain sub-millimetre positions');
                 assert.deepEqual(Array.from(core.fastPatchOrigin([21000, 0, 0], [21000.1, 0, 0])),
                     [21000.05, 0, 0], 'Near tiny parts retain the relative precision bound');
-                const samples = a => a.flatMap(s => [s.t, s.bezierT, ...s.position, ...s.exactTangent]);
+                // Projected from the five retained fields of each original CAD,
+                // Organic and planar ring row. The reference module's SHA-256
+                // is /crS8azT8nfscXOZQMiWL98vVdQmRguFPhZU6v8PWqc=.
+                const samples = a => a.flatMap(s => [s.t, s.bezierT, ...s.position]);
                 for (const edge of coldGot.edgeMap.keys()) {
                     const expected = core.fastPatchEdge(d2, edge, 0, 1);
                     assert.deepEqual(core.fastPatchEdge(d2, edge, 0, 1, coldGot), expected, 'Cold CAD samples reuse exact plan knots');
@@ -2110,27 +2123,26 @@ async function main() {
                 assert.deepEqual(ringRows.map(row => row.t), ts);
                 assert.deepEqual(ringRows[0].position, cp[0]);
                 assert.deepEqual(ringRows.at(-1).position, cp[3]);
-                assert.equal(splineDigest(samples(ringRows)), 'lGhDHGxYZljwfBqOktrl2e17jND0A3WVcSZurul/ZDU=',
-                    'Planar Extrude rings keep exact relative coordinates, parameters and derivatives');
+                assert.equal(splineDigest(samples(ringRows)), 'ivQ6ZnU5ZhJH9beYyUtxmBHkWaRHwEgcKP/vL/K10hI=',
+                    'Planar Extrude rings keep exact relative coordinates and parameters');
                 for (const invalid of [0, 1, NaN]) {
                     const parameters = coldGot.parameters.slice();
                     parameters[0] = invalid;
                     assert.throws(() => core.fastPatchEdge(d2, e0, 0, 1, {...coldGot, parameters}), /Invalid patch edge/);
                 }
-                // The original Organic sample positions, tangents and times
-                // from the same reference as the CDFs above, rounded to 1e-9.
+                // CAD and Organic positions and times are rounded to 1e-9.
                 const cad = {
-                    0: 'IiWgsc8HHIOZR5xEm6o6VtFSpZvQQeKgF1Hqi40Us+M=',
-                    1: 'P6WYGTFzGVnZc169lkWdCJrK8xIXcLqY1VTXUmolESc=',
-                    4: '0ua3cUAJNX8fQROdquTEmaEOtB2HQ4+IcN8NNXejSBE=',
-                    23: 'mCuVfcTzYVSWAVmyGy+T5fH9BkEEU1GQZogbRTpaVwk=',
-                    256: 'L7TdQMw63Gfd4wbLPxRgr0M1/ZFOkC32cF+86paWKqQ=',
+                    0: 'PNF4NwNSrvTfbvqPdnbtSh/xAnHAKvwjn3uXcBJiCgk=',
+                    1: 'Zbm7VOVmaQ+9V5ogJ1/vqm6S6fqfVPqw0RuhBnrkxis=',
+                    4: 'ao0dSPq7dtWIYTNeZuPV0+Ls7aQaYvoTwAfVIz5sAHs=',
+                    23: 'Hzm/Ts8BuaiCF73mULPs4ZLKK9yhXnMKSZ8JyMdON5U=',
+                    256: '2+e6ZRUUic9hED4T5RHXmS4hsNbawXuHJp3aaI8uw6Q=',
                 };
                 const organic = {
-                    1: 'P6WYGTFzGVnZc169lkWdCJrK8xIXcLqY1VTXUmolESc=',
-                    4: 'Z9QxaFz+LosompOGti5kyZ4rMgXuCsPzdI8vTv5yg1A=',
-                    23: 'h5wI2Pg85xWe7PjtkR6VlV/OJUdJLtIOEh+xl2feIHM=',
-                    256: 'WTnNDtuFXYnUueNe3S4a1tE39bWC1Bgwn6bRMg3/7CU='
+                    1: 'Zbm7VOVmaQ+9V5ogJ1/vqm6S6fqfVPqw0RuhBnrkxis=',
+                    4: 'fXBBE/coUB47WMVJHdz4O7hiNtE9eOXP0bo2sukJ1Xg=',
+                    23: '5p8eg/BUCVlnvO14OUrT1K1FQOzf7eBWzBk0hxsuQ9s=',
+                    256: 'SXKJug2vqam/lEk7hPjYbLSbC8kpusrt7r0dNZ81JmM='
                 };
                 for (const count of [0, 1, 4, 23, 256]) {
                     const held = core.fastPatchEdge(d2, e0, count, 1);
@@ -3651,20 +3663,20 @@ async function main() {
             for (const f of svgList) {
                 const buf = fs.readFileSync(path.join(svgDir, f.name));
                 if (!memSvgBuf) memSvgBuf = buf;
-                const wc = core.decodeSvg(buf, f.name);
-                const wl = loader.decodeSvg(buf, f.name);
+                const wc = await decodeWorkerFile(core,'svg',buf, null, f.name);
+                const wl = await decodeWorkerFile(loader,'svg',buf, null, f.name);
                 assert(wc.objects.some(o => o.isSpline), `SVG ${f.name} has splines`);
                 assert.deepEqual(plain(wl), plain(wc), `SVG ${f.name} loader vs core`);
             }
-            assert.throws(() => core.decodeSvg(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" transform="rotate(30)"><path d="M0 0L1 1"/></svg>'), 'bad.svg'), /root transforms/);
+            await assert.rejects(() => decodeWorkerFile(core,'svg',Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" transform="rotate(30)"><path d="M0 0L1 1"/></svg>'), null, 'bad.svg'), /root transforms/);
 
             const mfDir = path.join(ROOT, 'tests/scenes/print-formats');
             const mfSources = JSON.parse(fs.readFileSync(path.join(mfDir, 'sources.json'), 'utf8')).filter(f => f.format === '3mf');
             for (const f of mfSources) {
                 const buf = fs.readFileSync(path.join(mfDir, f.name));
                 if (!mem3mfBuf) mem3mfBuf = buf;
-                const wc = core.decode3mf(buf);
-                const wl = loader.decode3mf(buf);
+                const wc = await decodeWorkerFile(core,'3mf',buf);
+                const wl = await decodeWorkerFile(loader,'3mf',buf);
                 assert(wc.meshes.length > 0 && wc.objects.some(o => o.meshIndex >= 0), `3MF ${f.name} has meshes`);
                 assert.equal(wl.meshes.length, wc.meshes.length, `3MF ${f.name} meshCount`);
                 assert.deepEqual(plain(wl.materials), plain(wc.materials), `3MF ${f.name} materials`);
@@ -3673,7 +3685,7 @@ async function main() {
                     assertBitExact(wl.meshes[mi].indices, wc.meshes[mi].indices, `3MF ${f.name} mesh[${mi}] idx`);
                 }
             }
-            assert.throws(() => core.decode3mf(Buffer.from('PK')), /ZIP/);
+            await assert.rejects(() => decodeWorkerFile(core,'3mf',Buffer.from('PK')), /ZIP/);
 
             const dxfDir = path.join(ROOT, 'tests/scenes/dxf');
             const dxfSources = JSON.parse(fs.readFileSync(path.join(dxfDir, 'sources.json'), 'utf8'));
@@ -3681,12 +3693,12 @@ async function main() {
             for (const f of [...dxfSources, ...dxfExtra.map(name => ({ name, expectedReject: false }))]) {
                 const buf = fs.readFileSync(path.join(dxfDir, f.name));
                 if (f.expectedReject) {
-                    assert.throws(() => core.parseDxf(buf), /DXF:/, `DXF ${f.name} must reject`);
+                    await assert.rejects(() => decodeWorkerFile(core,'dxf',buf), /DXF:/, `DXF ${f.name} must reject`);
                     continue;
                 }
                 if (!memDxfBuf) memDxfBuf = buf;
-                const wc = core.parseDxf(buf);
-                const wl = loader.parseDxf(buf);
+                const wc = await decodeWorkerFile(core,'dxf',buf);
+                const wl = await decodeWorkerFile(loader,'dxf',buf);
                 assert(wc.items.length > 0, `DXF ${f.name} non-empty`);
                 assert.deepEqual(plain(wl.report), plain(wc.report), `DXF ${f.name} report loader vs core`);
                 assert.equal(wl.items.length, wc.items.length, `DXF ${f.name} item count`);
@@ -3723,12 +3735,12 @@ async function main() {
             for (const f of stepSources) {
                 const buf = fs.readFileSync(path.join(stepDir, f.name));
                 if (f.expected === 'reject') {
-                    assert.throws(() => core.parseStep(buf), /STEP:.*(?:compact|mapped assemblies|transformed assemblies)/, `STEP ${f.name} must reject`);
+                    await assert.rejects(() => decodeWorkerFile(core,'step',buf), /STEP:.*(?:compact|mapped assemblies|transformed assemblies)/, `STEP ${f.name} must reject`);
                     continue;
                 }
                 if (!memStepBuf) memStepBuf = buf;
-                const wc = core.parseStep(buf);
-                const wl = loader.parseStep(buf);
+                const wc = await decodeWorkerFile(core,'step',buf);
+                const wl = await decodeWorkerFile(loader,'step',buf);
                 assert.ok(wc.parts.length > 0, `STEP ${f.name} produces parts`);
                 assert.equal(wl.parts.length, wc.parts.length, `STEP ${f.name} part count loader vs core`);
                 for (let pi = 0; pi < wc.parts.length; pi++) {
@@ -3750,13 +3762,13 @@ async function main() {
                     }
                 }
             }
-            const washerStp = core.parseStep(fs.readFileSync(path.join(stepDir, 'washer.step')));
+            const washerStp = await decodeWorkerFile(core,'step',fs.readFileSync(path.join(stepDir, 'washer.step')));
             assert.equal(washerStp.parts.length, 1, 'STEP washer.step 1 part');
-            const mixedStp = core.parseStep(fs.readFileSync(path.join(stepDir, 'mixed.step')));
+            const mixedStp = await decodeWorkerFile(core,'step',fs.readFileSync(path.join(stepDir, 'mixed.step')));
             assert.equal(mixedStp.parts.length, 2, 'STEP mixed.step 2 parts');
             const bulge = fs.readFileSync(path.join(stepDir, 'interior-bulge.step'));
             // Bicubic 30 mm sheet, four central controls raised by 10 mm.
-            const {vertices: bv, indices: bi} = core.parseStep(bulge).parts[0].raw;
+            const {vertices: bv, indices: bi} = (await decodeWorkerFile(core,'step',bulge)).parts[0].raw;
             let peak = 0, maxError = 0;
             for (let i = 0; i < bv.length; i += 3) peak = Math.max(peak, bv[i + 1]);
             for (let i = 0; i < bi.length; i += 3) {
@@ -3772,7 +3784,7 @@ async function main() {
                 .replace(/ENDSEC;\s*END-ISO/, "#210=CARTESIAN_POINT('',(-15.,0.,0.));#211=CARTESIAN_POINT('',(-15.,30.,0.));" +
                     "#216=POLY_LOOP('',(#23,#25,#211,#210));#217=FACE_OUTER_BOUND('',#216,.T.);" +
                     "#218=FACE('',(#217));ENDSEC;END-ISO");
-            const {vertices: sv, indices: si} = core.parseStep(Buffer.from(joined)).parts[0].raw;
+            const {vertices: sv, indices: si} = (await decodeWorkerFile(core,'step',Buffer.from(joined))).parts[0].raw;
             const seam = new Map();
             for (let i = 0; i < si.length; i += 3) for (let j = 0; j < 3; ++j) {
                 const a = si[i+j], b = si[i+(j+1)%3];
@@ -4099,9 +4111,9 @@ async function main() {
             core.fastPatchWirePack(box.indices, Uint32Array.of(0, 1), Uint32Array.of(0, 0));
             const u = core.uvUnwrapMesh(box.positions, box.indices, 'atlas', 'y', 0.01, 1, null);
             core.uvStats(u, 12);
-            core.parseMeshFormat('ply', plyBuf);
-            core.parseMeshFormat('vtk', vtkBuf);
-            core.parseMeshFormat('obj', objBuf);
+            await decodeWorkerFile(core,'ply', plyBuf);
+            await decodeWorkerFile(core,'vtk', vtkBuf);
+            await decodeWorkerFile(core,'obj', objBuf);
             core.polygonKernel({ op: 'availability', vertices: box.positions, indices: box.indices });
             core.polygonKernel({ op: 'closeHole', vertices: box.positions, indices: box.indices.slice(0, 30), edge: '1:2' });
             core.makePlant(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'fern' }), true);
@@ -4181,10 +4193,10 @@ async function main() {
                 loader.morphAdaptPolygon(memMorphPolyBefore, ['0', '1', '2'], new Float32Array([0,0,10, 100,0,0, 0,100,0, 50,0,5]), new Uint32Array([0,3,2, 3,1,2]));
                 loader.morphPoseTracks(memMorphGolden.model.reference, memMorphGolden.model.morphs[0]);
                 loader.morphBakeSkeleton(memMorphSkelInput);
-                core.decodeSvg(memSvgBuf, 'mem.svg');
-                core.decode3mf(mem3mfBuf);
-                core.parseDxf(memDxfBuf);
-                core.parseStep(memStepBuf);
+                await decodeWorkerFile(core,'svg',memSvgBuf, null, 'mem.svg');
+                await decodeWorkerFile(core,'3mf',mem3mfBuf);
+                await decodeWorkerFile(core,'dxf',memDxfBuf);
+                await decodeWorkerFile(core,'step',memStepBuf);
                 await decodeWorkerGltf(core, memGltfBuf, null, { units: 1000 });
                 core.evalExpression('=sqrt(81)+2^3^2-１２');
                 samplesOf(core, [

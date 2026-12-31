@@ -190,7 +190,7 @@ bool parseStepWeb(std::span<const u8> bytes,
 // 5. glTF 2.0 / GLB Decoder (All 13 Extensions, Welding, Skinning, Skeleton)
 // -----------------------------------------------------------------------------
 
-struct GltfExternalResource {
+struct ExternalResource {
     std::string_view    uri;
     std::span<const u8> bytes; // Borrowed for the synchronous decode.
     bool                missing = false;
@@ -383,12 +383,12 @@ struct GltfDocument {
 
     bool read(std::span<const u8> primaryBytes, std::string* error);
     std::vector<std::string_view> externalUris() const;
-    bool decode(std::span<const GltfExternalResource> externalResources,
+    bool decode(std::span<const ExternalResource> externalResources,
                 ParsedGltfScene& out, std::string* error, const GltfDecodeOptions& options) const;
 };
 
 bool decodeGltfWeb(std::span<const u8> primaryBytes,
-                   std::span<const GltfExternalResource> externalResources,
+                   std::span<const ExternalResource> externalResources,
                    ParsedGltfScene& out,
                    std::string* outError = nullptr,
                    const GltfDecodeOptions& options = {});

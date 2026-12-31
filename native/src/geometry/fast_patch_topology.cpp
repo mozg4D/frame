@@ -362,18 +362,13 @@ std::span<const f64> cadEdgeKnots(Vec3d pa, Vec3d pb, Vec3d ha, Vec3d hb, f64 ra
     return scratch;
 }
 
-void cadEdgeSamples(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<EdgeArcSample>& out) {
-    const auto& e = cage.edges[eid];
-    cadEdgeSamples(cage.vertices[e.a], cage.vertices[e.b], e.ha, e.hb, edgeAngle(cage, e), count, out);
-}
-
 CadEdgeSampler::CadEdgeSampler(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb)
     : cp{a, vadd(a, ha), vadd(b, hb), b} {}
 
 EdgeArcSample CadEdgeSampler::sample(f64 t, bool planarRing) const {
     // Preserve endpoint-relative evaluation on the displayed planar Extrude rings.
     const Vec3d p = planarRing ? bezEval(cp[0], cp[1], cp[2], cp[3], t) : spline_sampling::cubicPoint(cp, t);
-    return {t, t, p, spline_sampling::cubicDerivative(cp, t)};
+    return {t, t, p};
 }
 
 static void sampleCadKnots(const CadEdgeSampler& curve, std::span<const f64> interior, std::vector<EdgeArcSample>& out) {
@@ -402,7 +397,7 @@ void organicEdgeSamples(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const
         const f64 denom = static_cast<f64>(std::max(1u, n));
         for (u32 i = 0; i <= n; ++i) {
             const f64 s = static_cast<f64>(i) / denom;
-            out.push_back({s, s, bezEval(p0, p1, p2, p3, s), bezDeriv(p0, p1, p2, p3, s)});
+            out.push_back({s, s, bezEval(p0, p1, p2, p3, s)});
         }
         return;
     }
@@ -434,7 +429,7 @@ void organicEdgeSamples(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const
             const f64 frac = k1 > k0 + 1e-12 ? (s - k0) / (k1 - k0) : 0.0;
             tBez = (static_cast<f64>(lo) + frac) / static_cast<f64>(kFastRmfSteps);
         }
-        out.push_back({s, tBez, bezEval(p0, p1, p2, p3, tBez), bezDeriv(p0, p1, p2, p3, tBez)});
+        out.push_back({s, tBez, bezEval(p0, p1, p2, p3, tBez)});
     }
 }
 

@@ -31,7 +31,6 @@
 #include "geometry/uv_tools.hpp"
 #include "io/mesh_io.hpp"
 #include "io/gltf_channels.hpp"
-#include "io/polygon_import.hpp"
 #include "io/radiance.hpp"
 #include "scene/morph_physics.hpp"
 #include "scene/cloner.hpp"
@@ -117,17 +116,12 @@ struct FastPatchPlanSlot {
     WasmFastPatchPlanHeader header{};
 };
 
-struct ParsedMeshSlot : io::PolygonInput {
-    WasmParsedMeshHeader  header{};
-};
-
 std::unordered_map<uint32_t, std::unique_ptr<BlasSlot>>          gBlas;
 std::unordered_map<uint32_t, std::unique_ptr<TlasSlot>>          gTlas;
 std::unordered_map<uint32_t, std::unique_ptr<DeleteSlot>>        gDeletes;
 std::unordered_map<uint32_t, std::unique_ptr<PolyEditSlot>>      gPolyEdits;
 std::unordered_map<uint32_t, std::unique_ptr<FastPatchWireSlot>> gFastPatchWires;
 std::unordered_map<uint32_t, std::unique_ptr<FastPatchPlanSlot>> gFastPatchPlans;
-std::unordered_map<uint32_t, std::unique_ptr<ParsedMeshSlot>>    gParsedMeshes;
 std::unordered_map<uint32_t, std::unique_ptr<frame::ClonerPathPlan>> gClonerPaths;
 
 // =============================================================================
@@ -157,28 +151,6 @@ inline uint16_t float32ToFloat16Finite(float v) {
 }
 
 // =============================================================================
-// The mesh slot owns the same buffers produced by the portable reader.
-uint32_t storeParsedMesh(std::unique_ptr<ParsedMeshSlot> slot) {
-    WasmParsedMeshHeader& h = slot->header;
-    h = WasmParsedMeshHeader{};
-    static_assert(sizeof(Vec3f) == 3 * sizeof(float) && sizeof(Vec2f) == 2 * sizeof(float));
-    static_assert(sizeof(io::PolygonInput::Name) == sizeof(WasmObjName));
-    static_assert(sizeof(io::PolygonInput::Range) == sizeof(WasmObjRange));
-    h.vertexCount = static_cast<uint32_t>(slot->positions.size());
-    h.triCount = static_cast<uint32_t>(slot->indices.size() / 3u);
-    h.verticesPtr = ptrToU32(slot->positions.data());
-    h.indicesPtr  = slot->indices.empty() ? 0u : ptrToU32(slot->indices.data());
-    h.uvPtr       = slot->uv.empty() ? 0u : ptrToU32(slot->uv.data());
-    h.namesPtr = ptrToU32(slot->names.data());
-    h.librariesPtr = ptrToU32(slot->libraries.data());
-    h.libraryCount = static_cast<uint32_t>(slot->libraries.size());
-    h.rangesPtr = ptrToU32(slot->ranges.data());
-    h.rangeCount = static_cast<uint32_t>(slot->ranges.size());
-    const uint32_t id = gNextAccelHandle++;
-    gParsedMeshes.emplace(id, std::move(slot));
-    return id;
-}
-
 } // namespace
 
 } // namespace frame::wasm_abi
@@ -2163,13 +2135,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_jobs_v1(uint32_t* p, uint32_t w
 // p0, p3 and the two relative handles. kind 0 returns only the CAD
 // parameters for a live knot update, 1 and 2 return complete display samples.
 // 3 and 4 read the CAD or planar Extrude knots from that same scratch buffer.
-// 5 samples an authoring span and returns break flags in place of bezierT.
-FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_edge_v1(const double* controls, double angle,
+// A display row is t, bezierT, position.xyz. Mode 5 samples an authoring
+// span and returns break flags in place of bezierT.
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_edge_v2(const double* controls, double angle,
                                                         uint32_t kind, uint32_t count,
                                                         double* output, uint32_t capacity) {
     using namespace frame::fast_patch;
-    static_assert(sizeof(EdgeArcSample) == 8 * sizeof(double));
-    const uint32_t stride = kind == 0 ? 1 : 8;
+    static_assert(sizeof(EdgeArcSample) == 5 * sizeof(double));
+    const uint32_t stride = kind == 0 ? 1 : 5;
     if (kind > 5 || (kind == 5 ? count != 0 : kind >= 2 && count == 0) || !std::isfinite(angle) ||
         !readableRange(controls, 12u, sizeof(double), alignof(double)) ||
         !readableRange(output, capacity, sizeof(double), alignof(double))) return 0;
@@ -2186,9 +2159,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_edge_v1(const double* controls,
                 *output++ = s.position.x;
                 *output++ = s.position.y;
                 *output++ = s.position.z;
-                *output++ = s.exactTangent.x;
-                *output++ = s.exactTangent.y;
-                *output++ = s.exactTangent.z;
             }
         }
         return static_cast<uint32_t>(samples.size());
@@ -2635,38 +2605,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_uv_template(
 // 9. Polygon file readers
 // =============================================================================
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_parse_mesh(const uint8_t* data, uint32_t size, uint32_t kind) {
-    setLastError("");
-    if (!data || !readableRange(data, size, 1u)) { setLastError("Invalid polygon file buffer"); return 0; }
-    auto slot = std::make_unique<ParsedMeshSlot>();
-    std::string error;
-    using namespace frame::io;
-    bool ok;
-    switch (kind) {
-    case 1: ok = parsePly({data, size}, 1.0, *slot, &error); break;
-    case 2: ok = parseVtk({data, size}, 1.0, *slot, &error); break;
-    case 3: ok = parseObj({data, size}, 1.0, *slot, &error); break;
-    case 4: ok = decodeStlGeometry({data, size}, 1.0, slot->positions, slot->indices, &error); break;
-    default: setLastError("Unsupported polygon format"); return 0;
-    }
-    if (!ok) { setLastError(error.c_str()); return 0; }
-    return storeParsedMesh(std::move(slot));
-}
-
 FRAME_WASM_EXPORT bool frame_wasm_write_stl(const frame::Mat4d* world, const frame::Vec3f* points,
                                               uint32_t count, uint8_t* out) {
     if (!count || !readableRange(world, 1, sizeof(frame::Mat4d), alignof(frame::Mat4d)) ||
         !readableRange(points, count, 3*sizeof(frame::Vec3f), alignof(frame::Vec3f)) || !readableRange(out, count, 50)) return false;
     return frame::io::writeStlTriangles({points, size_t(count)*3}, {}, *world, 1.0, {out, size_t(count)*50});
-}
-
-FRAME_WASM_EXPORT const WasmParsedMeshHeader* frame_wasm_parsed_mesh_header(uint32_t handle) {
-    auto it = gParsedMeshes.find(handle);
-    return it != gParsedMeshes.end() ? &it->second->header : nullptr;
-}
-
-FRAME_WASM_EXPORT void frame_wasm_parsed_mesh_free(uint32_t handle) {
-    gParsedMeshes.erase(handle);
 }
 
 // =============================================================================

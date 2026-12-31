@@ -79,7 +79,7 @@ export async function navigationLodCPU() {
       drag: null, pendingWheel: null, heldPointers: new Set(), gizmoSession: null, editDrag: null,
       fastPatchFullLodLocks: 0, splineLoadFinalizing: false, fastPatchLodTimer: 0, fastPatchLodBusy: false,
       fastPatchLodBuilding: new WeakSet(), fastPatchLodPending: new Map([[fp, {gpu, space, mesh, slot: 255, level: 2}]]),
-      compileFastPatchTopology() { return {}; },
+      FrameWasmCore: {compileFastPatchTopology() { return {}; }},
       async buildFastPatchLodGPU() { change('upload'); return {buffers: [buffer]}; },
       writeFastPatchInfo() {}, dispatchFastPatchLod() {},
       async computeFastPatchNormals(_gpu, _mesh, _lod, current) { change('normals'); return current(); },

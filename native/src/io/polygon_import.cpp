@@ -1,5 +1,7 @@
 #include "io/field_reader.hpp"
 #include "io/polygon_import.hpp"
+#include "io/file_policy.hpp"
+#include "io/uri.hpp"
 #include "geometry/planar_triangulation.hpp"
 #include "core/expansion_budget.hpp"
 
@@ -739,6 +741,16 @@ std::string_view WavefrontReader::mapPath() const {
     return wavefrontFilename(rest);
 }
 
+std::string wavefrontAssetPath(std::string_view raw, std::string_view library) {
+    std::string path;
+    if (!decodeUriComponent(raw, path)) path.assign(raw); // Literal percent in a filename.
+    if (path.empty() || path.front() == '/' || path.front() == '\\') return {};
+    if (!library.empty()) path.insert(0, library.substr(0, library.rfind('/') + 1));
+    std::string normalized;
+    if (policy::normalizeContainedRelativePath(path, false, normalized) != policy::FileError::Ok) return {};
+    return normalized;
+}
+
 bool parseObj(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::string* error) {
     auto fail = [&](const char* message) { if (error) *error = message; return false; };
     if (bytes.empty() || !std::isfinite(scale) || scale <= 0)
@@ -802,7 +814,7 @@ bool parseObj(std::span<const u8> bytes, double scale, PolygonInput& mesh, std::
             if (first != mesh.groups.back().first) mesh.groups.push_back({first, {}});
             mesh.groups.back().name = name.empty() ? "Group_" + std::to_string(mesh.groups.size()) : std::string(name);
         } else if (kind == "mtllib") {
-            if (const auto name = reader.library(); !name.empty()) mesh.libraries.push_back(keepName(name));
+            if (const auto name = wavefrontAssetPath(reader.library()); !name.empty()) mesh.libraries.push_back(keepName(name));
         } else if (kind == "usemtl") {
             activeMtl = reader.value;
         } else if (kind == "f") {

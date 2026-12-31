@@ -150,6 +150,81 @@ void EditorUi::showToast(std::string msg, f64 durationSec) {
     toastExpireSec_ = Clock::nowSeconds() + durationSec;
 }
 
+void EditorUi::applyShelfSelection(SceneStore& scene) {
+    auto state = scene.takeShelfSelection();
+    if (!state) return;
+    selectedMaterials_.clear();
+    selectedMaterials_.reserve(state->members.size());
+    for (const auto id : state->members) {
+        const auto slot = scene.findMaterialByGuid(id);
+        if (slot < scene.materials().size() && !scene.isDefaultMaterial(slot)) selectedMaterials_.push_back(slot);
+    }
+    activeMaterial_ = scene.findMaterialByGuid(state->active);
+    if (activeMaterial_ == kInvalidU32) activeMaterial_ = 0;
+    materialAnchor_ = scene.findMaterialByGuid(state->anchor);
+    selectionArea_ = SelectionArea::Materials;
+}
+
+void EditorUi::executeShelfCommand(SceneStore& scene, editor::material::ShelfCommand command) {
+    namespace mat = editor::material;
+    const auto count = static_cast<u32>(scene.materials().size());
+    const auto before = [&] { return scene.snapshotShelf(selectedMaterials_, {activeMaterial_, materialAnchor_}); };
+    mat::ShelfPick pick;
+    pick.count = count;
+    if (scene.isDefaultMaterial(0)) pick.hidden = 0;
+    if (command == mat::ShelfCommand::SelectAll) {
+        pick.scope = mat::ShelfScope::All;
+        mat::selectShelf(pick, selectedMaterials_, {activeMaterial_, materialAnchor_});
+        selectionArea_ = SelectionArea::Materials;
+        return;
+    }
+    if (command == mat::ShelfCommand::Delete) {
+        const auto n = selectedMaterials_.size();
+        if (scene.deleteMaterialsBatchWithUndo(selectedMaterials_, before())) {
+            applyShelfSelection(scene);
+            showToast(n == 1 ? "Deleted material" : "Deleted materials");
+        }
+        return;
+    }
+    MaterialClipboard local;
+    const MaterialClipboard* source = &local;
+    u32 position = kInvalidU32;
+    if (command == mat::ShelfCommand::Add) {
+        local.rows.emplace_back();
+        position = count;
+    } else if (command == mat::ShelfCommand::Paste) {
+        source = &materialClipboard_;
+    } else {
+        auto slots = selectedMaterials_;
+        pick.scope = mat::ShelfScope::Selected;
+        mat::selectShelf(pick, slots, {activeMaterial_, materialAnchor_});
+        if (slots.empty()) return;
+        if (command == mat::ShelfCommand::Copy) {
+            if (materialClipboard_.capture(scene, slots, true)) showToast("Copied materials");
+            return;
+        }
+        if (command != mat::ShelfCommand::Duplicate || !local.capture(scene, slots, false)) return;
+    }
+    const auto at = mat::shelfInsert(count, position, materialSerial_);
+    if (scene.insertMaterialCopiesWithUndo(*source, at, before()) == kInvalidU32) return;
+    materialSerial_ += source->rows.size();
+    applyShelfSelection(scene);
+    if (command == mat::ShelfCommand::Paste) showToast("Pasted materials");
+}
+
+bool EditorUi::handleShelfShortcut(SceneStore& scene, const gpu::WindowInputState& input, bool viewportHovered) {
+    if (isEditingText() || !input.keyPressed) return false;
+    const bool hover = isHoveringMaterials(input.mouseX, input.mouseY);
+    const bool active = hover || (selectionArea_ == SelectionArea::Materials && activeTab_ == PanelTab::Materials &&
+                                  !viewportHovered && !isHoveringBrowserOrCurves(input.mouseX, input.mouseY));
+    const auto command = editor::material::shelfShortcut(input.keyPressed, input.keyPressedCtrl && !input.keyPressedAlt,
+                                                        active, hover);
+    if (command == editor::material::ShelfCommand::None) return false;
+    if (!hasActiveInteraction() && !menuOpen_ && !showHelp_ && !showSceneControl_ && !showDoc_)
+        executeShelfCommand(scene, command);
+    return true;
+}
+
 void EditorUi::beginRenameSelectedEntity(const SceneStore& scene) {
     const EntityId sel = scene.selectedEntity();
     if (!sel.isValid() || !scene.isAlive(sel)) return;

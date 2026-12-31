@@ -921,7 +921,7 @@ async function surfaceControls(page,call){
     await frameWasm.ready;
     const mod=frameWasm.compiledModule();
     let memRef=null;
-    const {exports:ex}=new WebAssembly.Instance(mod,{env:{emscripten_notify_memory_growth(){}},wasi_snapshot_preview1:{
+    const {exports:ex}=await WebAssembly.instantiate(mod,{env:{emscripten_notify_memory_growth(){}},wasi_snapshot_preview1:{
       fd_close:()=>0,fd_write:(_f,_i,_l,nw)=>{if(memRef&&nw)new DataView(memRef.buffer).setUint32(nw,0,true);return 0;},
       fd_seek:()=>0,fd_read:()=>0,environ_sizes_get:(cp,bp)=>{if(memRef){const d=new DataView(memRef.buffer);d.setUint32(cp,0,true);d.setUint32(bp,0,true);}return 0;},
       environ_get:()=>0,proc_exit:c=>{throw Error('WASM exit '+c);},clock_time_get:()=>0

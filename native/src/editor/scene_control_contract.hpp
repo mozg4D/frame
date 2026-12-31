@@ -106,8 +106,8 @@ ControlStatus validateControlCommand(std::string_view op,
                                      bool hasId,
                                      std::string& outError);
 
-// The WebView2 and PWA program runtimes consume only checked descriptor data.
-hash::FrameValue descriptorPlan(const hash::FrameValue& data);
-bool hasReadyProgram(const SceneStore& scene);
+// Resolve owners and dependencies before sending modules to a JS realm.
+hash::FrameValue programPlans(hash::FrameValue& rows);
+hash::FrameValue programPlans(const SceneStore& scene);
 
 } // namespace frame::editor::scene_control

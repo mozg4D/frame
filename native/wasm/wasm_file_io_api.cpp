@@ -1,5 +1,9 @@
 #include "frame_wasm_abi.hpp"
 #include "io/web_io.hpp"
+#include "io/polygon_import.hpp"
+#include "io/mesh_io.hpp"
+#include "core/expansion_budget.hpp"
+#include <unordered_map>
 
 #include <cstdint>
 #include <cstring>
@@ -349,6 +353,127 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_step(const uint8_t* dataPtr,
     return storeBytesResult(std::move(w.buf));
 }
 
+// Both polygon and glTF workers borrow the companion packet until decode completes.
+static bool readResources(const uint8_t* extPtr, uint32_t extLen, std::vector<io::ExternalResource>& externals) {
+    if (!readableRange(extPtr, extLen, 1u)) {
+        setLastError("Invalid external resource buffer");
+        return false;
+    }
+
+    if (extLen) {
+        if (!extPtr || extLen < 8u || std::memcmp(extPtr, "GLTE", 4) != 0) {
+            setLastError("Invalid GLTE external resource packet");
+            return false;
+        }
+        size_t o = 4u;
+        auto rdU32 = [&](uint32_t& out) -> bool {
+            if (extLen - o < 4u) return false;
+            std::memcpy(&out, extPtr + o, 4u);
+            o += 4u;
+            return true;
+        };
+        uint32_t count = 0;
+        if (!rdU32(count) || count > (extLen - o) / 9u) { setLastError("Truncated GLTE external resource count"); return false; }
+        if (!ExpansionBudget::forRequest(u64(count) * sizeof(io::ExternalResource)).reserve(externals, count)) {
+            setLastError("External resource table exceeds available storage");
+            return false;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            if (o >= extLen) { setLastError("Truncated GLTE entry"); return false; }
+            const uint8_t missing = extPtr[o++];
+            uint32_t uLen = 0, dLen = 0;
+            if (!rdU32(uLen) || uLen > extLen - o) { setLastError("Truncated GLTE URI"); return false; }
+            const std::string_view uri(reinterpret_cast<const char*>(extPtr + o), uLen);
+            o += uLen;
+            if (!rdU32(dLen) || dLen > extLen - o) { setLastError("Truncated GLTE payload"); return false; }
+            externals.push_back({uri, std::span<const uint8_t>(extPtr + o, dLen), missing != 0});
+            o += dLen;
+        }
+        if (o != extLen) { setLastError("Unexpected GLTE bytes"); return false; }
+    }
+
+    return true;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_parse_mesh(const uint8_t* data, uint32_t size, uint32_t kind) {
+    setLastError("");
+    if (!data || !readableRange(data, size, 1u)) { setLastError("Invalid polygon file buffer"); return 0; }
+    auto slot = std::make_unique<io::PolygonInput>();
+    std::string error;
+    using namespace frame::io;
+    bool ok;
+    switch (kind) {
+    case 1: ok = parsePly({data, size}, 1.0, *slot, &error); break;
+    case 2: ok = parseVtk({data, size}, 1.0, *slot, &error); break;
+    case 3: ok = parseObj({data, size}, 1.0, *slot, &error); break;
+    case 4: ok = decodeStlGeometry({data, size}, 1.0, slot->positions, slot->indices, &error); break;
+    default: setLastError("Unsupported polygon format"); return 0;
+    }
+    if (!ok) { setLastError(error.c_str()); return 0; }
+    // The byte handle owns geometry until the worker has copied its final
+    // typed arrays. Only referenced OBJ libraries cross to the file host.
+    WireWriter header;
+    static_assert(sizeof(Vec3f) == 3 * sizeof(float) && sizeof(Vec2f) == 2 * sizeof(float));
+    header.writeU32(static_cast<u32>(slot->positions.size()));
+    header.writeU32(static_cast<u32>(slot->indices.size() / 3));
+    header.writeU32(static_cast<u32>(reinterpret_cast<uintptr_t>(slot->positions.data())));
+    header.writeU32(static_cast<u32>(reinterpret_cast<uintptr_t>(slot->indices.data())));
+    header.writeU32(slot->uv.empty() ? 0 : static_cast<u32>(reinterpret_cast<uintptr_t>(slot->uv.data())));
+    if (!slot->ranges.empty())
+        for (auto path : slot->libraries) header.writeStr(slot->text(path));
+    const auto h = storeBytesResult(std::move(header.buf));
+    *polygonInputSlot(h) = std::move(slot);
+    return h;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_obj_materials(uint32_t handle, const uint8_t* extPtr, uint32_t extLen) {
+    setLastError("");
+    const auto* slot = polygonInputSlot(handle);
+    if (!slot || !*slot) { setLastError("Invalid OBJ handle"); return 0; }
+    const auto& mesh = **slot;
+    std::vector<io::ExternalResource> files;
+    if (!readResources(extPtr, extLen, files)) return 0;
+    if (files.size() != mesh.libraries.size()) { setLastError("Incomplete OBJ resource list"); return 0; }
+    io::ObjMaterials catalog;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& file = files[i];
+        if (file.uri != mesh.text(mesh.libraries[i])) { setLastError("Mismatched OBJ library"); return 0; }
+        if (!file.missing && !file.bytes.empty())
+            catalog.read({reinterpret_cast<const char*>(file.bytes.data()), file.bytes.size()}, file.uri);
+    }
+    size_t cursor = 0;
+    const auto plan = catalog.bind(mesh, cursor, 0, mesh.indices.size() / 3u);
+    WireWriter w;
+    w.writeTag("OBM1");
+    w.writeU32(static_cast<u32>(plan.used.size()));
+    std::unordered_map<std::string_view, u32> indices;
+    std::vector<std::string_view> paths;
+    for (auto index : plan.used) {
+        const auto& m = catalog[index];
+        w.writeStr(m.name);
+        w.writeF64(m.h); w.writeF64(m.s); w.writeF64(m.l);
+        w.writeF64(m.rough); w.writeF64(m.metal); w.writeF64(m.emm);
+        w.writeF64(m.opac); w.writeF64(m.ior);
+        w.writeU8(m.alphaMode);
+        for (const auto& path : m.mapPaths) {
+            if (path.empty()) { w.writeU32(kInvalidU32); continue; }
+            auto [it, added] = indices.try_emplace(path, static_cast<u32>(paths.size()));
+            if (added) paths.push_back(path);
+            w.writeU32(it->second);
+        }
+    }
+    w.writeU32(static_cast<u32>(paths.size()));
+    for (auto path : paths) w.writeStr(path);
+    w.writeU32(plan.base);
+    w.writeU32(static_cast<u32>(plan.ranges.size()));
+    for (const auto& span : plan.ranges) {
+        w.writeU32(span.start);
+        w.writeU32(span.count);
+        w.writeU32(span.material);
+    }
+    return storeBytesResult(std::move(w.buf));
+}
+
 // =============================================================================
 // 5. glTF 2.0 / GLB Decoder: returns "GLTO" binary wire response
 // =============================================================================
@@ -374,39 +499,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_finish_gltf(uint32_t handle, const uint8_t
     auto* slot = gltfDocumentSlot(handle);
     if (!slot || !*slot) { setLastError("Invalid prepared glTF handle"); return 0; }
     auto doc = std::move(*slot);
-    if (!readableRange(extPtr, extLen, 1u)) {
-        setLastError("Invalid glTF input buffer");
-        return 0u;
-    }
-
-    std::vector<io::GltfExternalResource> externals;
-    if (extLen) {
-        if (!extPtr || extLen < 8u || std::memcmp(extPtr, "GLTE", 4) != 0) {
-            setLastError("Invalid GLTE external resource packet");
-            return 0u;
-        }
-        size_t o = 4u;
-        auto rdU32 = [&](uint32_t& out) -> bool {
-            if (extLen - o < 4u) return false;
-            std::memcpy(&out, extPtr + o, 4u);
-            o += 4u;
-            return true;
-        };
-        uint32_t count = 0;
-        if (!rdU32(count) || count > (extLen - o) / 9u) { setLastError("Truncated GLTE external resource count"); return 0u; }
-        externals.reserve(count);
-        for (uint32_t i = 0; i < count; ++i) {
-            if (o >= extLen) { setLastError("Truncated GLTE entry"); return 0u; }
-            const uint8_t missing = extPtr[o++];
-            uint32_t uLen = 0, dLen = 0;
-            if (!rdU32(uLen) || uLen > extLen - o) { setLastError("Truncated GLTE URI"); return 0u; }
-            const std::string_view uri(reinterpret_cast<const char*>(extPtr + o), uLen);
-            o += uLen;
-            if (!rdU32(dLen) || dLen > extLen - o) { setLastError("Truncated GLTE payload"); return 0u; }
-            externals.push_back({uri, std::span<const uint8_t>(extPtr + o, dLen), missing != 0});
-            o += dLen;
-        }
-    }
+    std::vector<io::ExternalResource> externals;
+    if (!readResources(extPtr, extLen, externals)) return 0;
 
     io::ParsedGltfScene parsed{};
     std::string err;

@@ -132,19 +132,18 @@ bool collectCompanions(std::span<const u8> bytes, const std::filesystem::path& d
     if (ext == ".obj") {
         WavefrontReader obj({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
         while (obj.next()) {
-            const auto name = obj.library();
+            const auto name = wavefrontAssetPath(obj.library());
             if (name.empty()) continue;
             std::filesystem::path source;
             if (!add(directory, {}, name, &source)) return false;
             if (source.empty()) continue;
             const auto& library = out.back();
-            const auto prefix = library.path.substr(0, library.path.rfind('/') + 1);
+            const auto libraryPath = library.path;
             WavefrontReader mtl({reinterpret_cast<const char*>(library.rawBytes.data()), library.rawBytes.size()});
-            const auto folder = source.parent_path();
             while (mtl.next()) {
                 const auto key = toLowerAscii(std::string(mtl.key));
                 if ((key.starts_with("map_") || key == "bump" || key == "norm" || key == "disp" ||
-                     key == "decal" || key == "refl") && !add(folder, prefix, mtl.mapPath())) return false;
+                     key == "decal" || key == "refl") && !add(directory, {}, wavefrontAssetPath(mtl.mapPath(), libraryPath))) return false;
             }
         }
     } else if (ext == ".gltf" || ext == ".glb") {

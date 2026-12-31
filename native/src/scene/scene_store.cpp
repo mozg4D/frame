@@ -509,6 +509,43 @@ void SceneStore::fillCopySceneInput(std::vector<editor::copy::SceneNode>& nodes,
     }
 }
 
+namespace {
+MaterialRecord freezeMaterial(const SceneStore& scene, u32 matId,
+                              std::unordered_set<Guid128, Guid128Hash>& capturedTextures,
+                              std::vector<TextureAssetRecord>& textures) {
+    MaterialRecord material = scene.materials()[matId];
+    // A generated placeholder follows the destination's own Default.
+    // Authored materials always carry a UID, including imported slot zero.
+    if (scene.isDefaultMaterial(matId)) material.uid = {};
+    for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+        u32 assetIndex = material.mapAssets[slot];
+        if (assetIndex >= scene.textureAssets().size() && material.mapGuids[slot].isValid()) {
+            assetIndex = scene.findTextureAssetByGuid(material.mapGuids[slot]);
+        }
+        if (assetIndex >= scene.textureAssets().size()) { material.mapAssets[slot] = kInvalidU32; continue; }
+        const auto& asset = scene.textureAssets()[assetIndex];
+        material.mapGuids[slot] = asset.uid;
+        if (capturedTextures.insert(asset.uid).second) textures.push_back(asset);
+    }
+    return material;
+}
+} // namespace
+
+bool MaterialClipboard::capture(const SceneStore& scene, std::span<const u32> slots, bool freezeImages) {
+    if (slots.empty()) return false;
+    MaterialClipboard next;
+    next.rows.reserve(slots.size());
+    std::unordered_set<Guid128, Guid128Hash> captured;
+    for (const u32 slot : slots) {
+        if (slot >= scene.materials().size() || scene.isDefaultMaterial(slot)) continue;
+        if (freezeImages) next.rows.push_back(freezeMaterial(scene, slot, captured, next.textures));
+        else next.rows.push_back(scene.materials()[slot]);
+    }
+    if (next.rows.empty()) return false;
+    *this = std::move(next);
+    return true;
+}
+
 bool SceneClipboard::copySelected(const SceneStore& scene) {
     const auto roots = scene.selectedRoots();
     if (roots.empty()) return false; // Non-destructive no-op: preserve prior clipboard!
@@ -536,21 +573,7 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
     auto freezeMaterialById = [&](u32 matId) {
         if (matId == kInvalidU32 || matId >= scene.materials().size()) return;
         if (frozenMaterials_.contains(matId)) return;
-        MaterialRecord material = scene.materials()[matId];
-        // A generated placeholder follows the destination's own Default.
-        // Authored materials always carry a UID, including imported slot zero.
-        if (scene.isDefaultMaterial(matId)) material.uid = {};
-        for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
-            u32 assetIndex = material.mapAssets[slot];
-            if (assetIndex >= scene.textureAssets().size() && material.mapGuids[slot].isValid()) {
-                assetIndex = scene.findTextureAssetByGuid(material.mapGuids[slot]);
-            }
-            if (assetIndex >= scene.textureAssets().size()) continue;
-            const auto& asset = scene.textureAssets()[assetIndex];
-            material.mapGuids[slot] = asset.uid;
-            if (capturedTextures.insert(asset.uid).second) frozenTextures_.push_back(asset);
-        }
-        frozenMaterials_.emplace(matId, std::move(material));
+        frozenMaterials_.emplace(matId, freezeMaterial(scene, matId, capturedTextures, frozenTextures_));
     };
 
     const std::vector<CanonicalMesh>* srcMeshes = scene.canonicalMeshes();
@@ -626,6 +649,102 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
     });
     return !entries_.empty();
 }
+
+namespace {
+struct ClipboardTextures {
+    std::unordered_map<std::string, std::string> environmentPathRemap;
+    std::unordered_map<Guid128, u32, Guid128Hash> textureRemap;
+    std::vector<Guid128> added;
+
+    void bind(const SceneStore& scene, MaterialRecord& mCopy) const {
+        for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
+            const auto it = textureRemap.find(mCopy.mapGuids[slot]);
+            mCopy.mapAssets[slot] = it != textureRemap.end() ? it->second : kInvalidU32;
+            if (it != textureRemap.end()) mCopy.mapGuids[slot] = scene.textureAssets()[it->second].uid;
+        }
+    }
+    static void rollback(SceneStore& scene, std::span<const Guid128> ids) {
+        for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
+            const u32 idx = scene.findTextureAssetByGuid(*it);
+            if (idx < scene.textureAssets().size() && !scene.isTextureReferencedLive(idx))
+                scene.removeTextureAssetByGuid(*it);
+        }
+    }
+    void restore(SceneStore& scene, std::span<const TextureAssetRecord> textures,
+                 std::span<const EntitySnapshot> entries, HistoryEntry* history) {
+        // The clipboard owns Copy-time image payloads independently of the source
+        // scene's compactable asset table. Reuse an identical live asset, otherwise
+        // publish a fresh identity without replacing another owner's texture.
+        std::unordered_map<std::string, Guid128> environmentSources;
+        for (const auto& entry : entries) {
+            if (!entry.hasCamera || entry.cameraParams.envImagePath.empty()) continue;
+            for (const auto& asset : textures) {
+                if (asset.path == entry.cameraParams.envImagePath) {
+                    environmentSources.emplace(asset.path, asset.uid);
+                    break;
+                }
+            }
+        }
+
+        for (const auto& asset : textures) {
+            const auto environment = environmentSources.find(asset.path);
+            const bool cameraImage = environment != environmentSources.end() && environment->second == asset.uid;
+            const bool pathConflict = cameraImage && !asset.encodedBytes.empty() &&
+                std::any_of(scene.textureAssets().begin(), scene.textureAssets().end(), [&](const auto& live) {
+                    return live.path == asset.path && (live.encodedBytes != asset.encodedBytes ||
+                           live.width != asset.width || live.height != asset.height);
+                });
+            u32 index = scene.findTextureAssetByGuid(asset.uid);
+            if (index < scene.textureAssets().size()) {
+                const auto& live = scene.textureAssets()[index];
+                if (!pathConflict && live.path == asset.path && live.encodedBytes == asset.encodedBytes &&
+                    live.width == asset.width && live.height == asset.height) {
+                    textureRemap.emplace(asset.uid, index);
+                    if (cameraImage) environmentPathRemap.emplace(asset.path, live.path);
+                    continue;
+                }
+            }
+            TextureAssetRecord restored = asset;
+            if (index < scene.textureAssets().size()) restored.uid = {};
+            if (pathConflict) {
+                do {
+                    restored.uid = scene.allocateFreshGuid();
+                    const size_t dot = asset.path.find_last_of('.');
+                    const size_t slash = asset.path.find_last_of("/\\");
+                    const std::string extension = dot != std::string::npos &&
+                        (slash == std::string::npos || dot > slash) ? asset.path.substr(dot) : std::string{};
+                    restored.path = "frame-clipboard/" + restored.uid.toHex() + extension;
+                } while (std::any_of(scene.textureAssets().begin(), scene.textureAssets().end(), [&](const auto& live) {
+                    return live.path == restored.path;
+                }));
+            }
+            index = scene.addTextureAsset(std::move(restored));
+            if (index < scene.textureAssets().size()) {
+                added.push_back(scene.textureAssets()[index].uid);
+            }
+            textureRemap.emplace(asset.uid, index);
+            if (cameraImage) environmentPathRemap.emplace(asset.path, scene.textureAssets()[index].path);
+        }
+        if (!history || added.empty()) return;
+        HistoryCustomOp op{};
+        auto payload = std::make_shared<std::vector<TextureAssetRecord>>();
+        payload->reserve(added.size());
+        for (const auto id : added) {
+            const auto& asset = scene.textureAssets()[scene.findTextureAssetByGuid(id)];
+            payload->push_back(asset);
+            op.approxBytes += vectorHeapBytes(payload->back().encodedBytes) + stringHeapBytes(payload->back().path);
+        }
+        op.approxBytes += vectorHeapBytes(*payload) + vectorHeapBytes(added);
+        op.sceneUndoFn = [ids = added](SceneStore& self) { rollback(self, ids); };
+        op.sceneRedoFn = [payload](SceneStore& self) {
+            for (const auto& asset : *payload) {
+                if (self.findTextureAssetByGuid(asset.uid) == kInvalidU32) self.addTextureAsset(asset);
+            }
+        };
+        history->ops.push_back(std::move(op));
+    }
+};
+} // namespace
 
 std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, AuthorTransferError* error) const {
     if (error) *error = {};
@@ -724,85 +843,8 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
     HistoryEntry hist{};
     hist.label = "Paste";
 
-    // The clipboard owns Copy-time image payloads independently of the source
-    // scene's compactable asset table. Reuse an identical live asset, otherwise
-    // publish a fresh identity without replacing another owner's texture.
-    std::unordered_map<std::string, Guid128> environmentSources;
-    for (const auto& entry : entries_) {
-        if (!entry.hasCamera || entry.cameraParams.envImagePath.empty()) continue;
-        for (const auto& asset : frozenTextures_) {
-            if (asset.path == entry.cameraParams.envImagePath) {
-                environmentSources.emplace(asset.path, asset.uid);
-                break;
-            }
-        }
-    }
-    std::unordered_map<std::string, std::string> environmentPathRemap;
-    std::unordered_map<Guid128, u32, Guid128Hash> textureRemap;
-    std::vector<TextureAssetRecord> addedTextures;
-    for (const auto& asset : frozenTextures_) {
-        const auto environment = environmentSources.find(asset.path);
-        const bool cameraImage = environment != environmentSources.end() && environment->second == asset.uid;
-        const bool pathConflict = cameraImage && !asset.encodedBytes.empty() &&
-            std::any_of(scene.textureAssets().begin(), scene.textureAssets().end(), [&](const auto& live) {
-                return live.path == asset.path && (live.encodedBytes != asset.encodedBytes ||
-                       live.width != asset.width || live.height != asset.height);
-            });
-        u32 index = scene.findTextureAssetByGuid(asset.uid);
-        if (index < scene.textureAssets().size()) {
-            const auto& live = scene.textureAssets()[index];
-            if (!pathConflict && live.path == asset.path && live.encodedBytes == asset.encodedBytes &&
-                live.width == asset.width && live.height == asset.height) {
-                textureRemap.emplace(asset.uid, index);
-                if (cameraImage) environmentPathRemap.emplace(asset.path, live.path);
-                continue;
-            }
-        }
-        TextureAssetRecord restored = asset;
-        if (index < scene.textureAssets().size()) restored.uid = {};
-        if (pathConflict) {
-            do {
-                restored.uid = scene.allocateFreshGuid();
-                const size_t dot = asset.path.find_last_of('.');
-                const size_t slash = asset.path.find_last_of("/\\");
-                const std::string extension = dot != std::string::npos &&
-                    (slash == std::string::npos || dot > slash) ? asset.path.substr(dot) : std::string{};
-                restored.path = "frame-clipboard/" + restored.uid.toHex() + extension;
-            } while (std::any_of(scene.textureAssets().begin(), scene.textureAssets().end(), [&](const auto& live) {
-                return live.path == restored.path;
-            }));
-        }
-        index = scene.addTextureAsset(std::move(restored));
-        if (index < scene.textureAssets().size()) {
-            addedTextures.push_back(scene.textureAssets()[index]);
-        }
-        textureRemap.emplace(asset.uid, index);
-        if (cameraImage) environmentPathRemap.emplace(asset.path, scene.textureAssets()[index].path);
-    }
-    if (recordUndo && !addedTextures.empty()) {
-        HistoryCustomOp texOp{};
-        u64 texBytes = 256u;
-        for (const auto& ta : addedTextures) {
-            texBytes += sizeof(TextureAssetRecord) + ta.encodedBytes.capacity() + ta.path.capacity();
-        }
-        texOp.approxBytes = texBytes;
-        texOp.sceneUndoFn = [addedTextures](SceneStore& self) {
-            for (const auto& ta : addedTextures) {
-                const u32 idx = self.findTextureAssetByGuid(ta.uid);
-                if (idx < self.textureAssets().size() && !self.isTextureReferencedLive(idx)) {
-                    self.removeTextureAssetByGuid(ta.uid);
-                }
-            }
-        };
-        texOp.sceneRedoFn = [addedTextures](SceneStore& self) {
-            for (const auto& ta : addedTextures) {
-                if (self.findTextureAssetByGuid(ta.uid) == kInvalidU32) {
-                    self.addTextureAsset(ta);
-                }
-            }
-        };
-        hist.ops.push_back(std::move(texOp));
-    }
+    ClipboardTextures installed;
+    installed.restore(scene, frozenTextures_, entries_, recordUndo ? &hist : nullptr);
 
     // Share existing live materials (AGENTS.md:155: Copies share material assets, NEVER duplicate immutable Default!);
     // recreate from frozen snapshot ONLY when the material is absent from the destination scene (deleted / New / Open).
@@ -815,11 +857,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
         std::sort(matKeys.begin(), matKeys.end());
         for (u32 origMatId : matKeys) {
             MaterialRecord mCopy = frozenMaterials_.at(origMatId);
-            for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
-                const auto it = textureRemap.find(mCopy.mapGuids[slot]);
-                mCopy.mapAssets[slot] = it != textureRemap.end() ? it->second : kInvalidU32;
-                if (it != textureRemap.end()) mCopy.mapGuids[slot] = scene.textureAssets()[it->second].uid;
-            }
+            installed.bind(scene, mCopy);
             if (origMatId == 0u && !mCopy.uid.isValid()) {
                 const u32 defId = scene.ensureDefaultMaterial();
                 matIdRemap.emplace(origMatId, defId);
@@ -921,9 +959,9 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
         }
         if (copy.hasCamera) {
             const auto key = Guid128::fromHex(copy.cameraParams.envImagePath);
-            if (key && textureRemap.contains(*key)) {
-                copy.cameraParams.envImagePath = scene.textureAssets()[textureRemap.at(*key)].uid.toHex();
-            } else if (const auto it = environmentPathRemap.find(copy.cameraParams.envImagePath); it != environmentPathRemap.end()) {
+            if (key && installed.textureRemap.contains(*key)) {
+                copy.cameraParams.envImagePath = scene.textureAssets()[installed.textureRemap.at(*key)].uid.toHex();
+            } else if (const auto it = installed.environmentPathRemap.find(copy.cameraParams.envImagePath); it != installed.environmentPathRemap.end()) {
                 copy.cameraParams.envImagePath = it->second;
             }
         }
@@ -968,12 +1006,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo, 
                 const u32 mid = scene.findMaterialByGuid(addedMaterialGuids[ri]);
                 if (mid < scene.materials().size()) scene.eraseMaterialAtAndRemap(mid);
             }
-            for (const auto& ta : addedTextures) {
-                const u32 idx = scene.findTextureAssetByGuid(ta.uid);
-                if (idx < scene.textureAssets().size() && !scene.isTextureReferencedLive(idx)) {
-                    scene.removeTextureAssetByGuid(ta.uid);
-                }
-            }
+            ClipboardTextures::rollback(scene, installed.added);
             if (error) {
                 error->code = "COMMAND_FAILED";
                 error->message = "Paste failed while installing copied hierarchy";
@@ -1178,6 +1211,7 @@ void SceneStore::clear() {
 void SceneStore::clearMaterials() {
     materials_.clear();
     generatedDefaultMaterial_ = {};
+    shelfSelection_.reset();
     textureAssets_.clear();
     materialGuidMap_.clear();
     assetGuidMap_.clear();
@@ -1307,39 +1341,8 @@ u32 SceneStore::ensureDefaultMaterial() {
         return id;
     }
 
-    materials_.insert(materials_.begin(), std::move(def));
-    generatedDefaultMaterial_ = materials_.front().uid;
-    materialGuidMap_.clear();
-    for (u32 i = 0; i < static_cast<u32>(materials_.size()); ++i) {
-        materialGuidMap_[materials_[i].uid] = i;
-    }
-    for (u32 i = 0; i < count(); ++i) {
-        if (materialIds_[i] != kInvalidU32) {
-            ++materialIds_[i];
-            markDirtySlot(i);
-        }
-    }
-    for (auto& [rawId, tags] : materialTags_) {
-        (void)rawId;
-        for (auto& tg : tags) {
-            if (tg.materialId != kInvalidU32) ++tg.materialId;
-        }
-    }
-    for (auto& [rawId, bind] : plantMatBindings_) {
-        (void)rawId;
-        if (bind.barkMatId != kInvalidU32) ++bind.barkMatId;
-        if (bind.foliageMatId != kInvalidU32) ++bind.foliageMatId;
-    }
-    if (canonicalMeshesMut_) {
-        for (auto& m : *canonicalMeshesMut_) {
-            for (u32& gMid : m.materialPalette) {
-                if (gMid != kInvalidU32) ++gMid;
-            }
-        }
-    }
-    fullGpuUploadPending_ = true;
-    ++materialRevision_;
-    ++meshPaletteRevision_;
+    spliceMaterialsAndRemap(0, 0, {&def, 1});
+    generatedDefaultMaterial_ = def.uid;
     return 0u;
 }
 
@@ -1431,12 +1434,79 @@ void SceneStore::updateMaterialWithUndo(u32 materialId, const MaterialRecord& be
     commitHistory(std::move(h));
 }
 
-u32 SceneStore::duplicateMaterialWithUndo(u32 materialId) {
-    if (materialId >= materials_.size()) return kInvalidU32;
-    MaterialRecord copy = materials_[materialId];
-    copy.uid  = Guid128{};
-    copy.name = copy.name + " Copy";
-    return addMaterialWithUndo(std::move(copy));
+MaterialShelfSelection SceneStore::snapshotShelf(std::span<const u32> indices, editor::material::ShelfFocus focus) const {
+    const auto uid = [&](u32 slot) { return slot < materials_.size() ? materials_[slot].uid : Guid128{}; };
+    MaterialShelfSelection snapshot{uid(focus.active), uid(focus.anchor), {}};
+    snapshot.members.reserve(indices.size());
+    for (const u32 slot : indices)
+        if (slot < materials_.size() && !isDefaultMaterial(slot)) snapshot.members.push_back(uid(slot));
+    return snapshot;
+}
+
+std::optional<MaterialShelfSelection> SceneStore::takeShelfSelection() {
+    auto result = std::move(shelfSelection_);
+    shelfSelection_.reset();
+    return result;
+}
+
+void SceneStore::rememberShelfSelection(HistoryEntry& history, MaterialShelfSelection before, MaterialShelfSelection after) {
+    HistoryCustomOp op{};
+    op.approxBytes += vectorHeapBytes(before.members) + vectorHeapBytes(after.members);
+    op.sceneUndoFn = [before = std::move(before)](SceneStore& self) { self.shelfSelection_ = before; };
+    op.sceneRedoFn = [after = std::move(after)](SceneStore& self) { self.shelfSelection_ = after; };
+    op.sceneRedoFn(*this);
+    history.ops.push_back(std::move(op));
+}
+
+u32 SceneStore::insertMaterialCopiesWithUndo(const MaterialClipboard& source, editor::material::ShelfInsert placement,
+                                             std::optional<MaterialShelfSelection> selection) {
+    if (source.rows.empty() || placement.first > materials_.size() ||
+        source.rows.size() > kInvalidU32 - materials_.size()) return kInvalidU32;
+    ScopedHistoryReplay pendingHistory(historyReplay_);
+    HistoryEntry history{};
+    history.label = source.rows.size() == 1 ? "Add Material" : "Add Materials";
+    ClipboardTextures installed;
+    if (!source.textures.empty()) installed.restore(*this, source.textures, {}, &history);
+    auto rows = std::make_shared<std::vector<MaterialRecord>>(source.rows);
+    HistoryCustomOp op{};
+    op.approxBytes += vectorHeapBytes(*rows);
+    for (u32 i = 0; i < rows->size(); ++i) {
+        auto& row = (*rows)[i];
+        if (!source.textures.empty()) installed.bind(*this, row);
+        row.uid = allocateFreshGuid();
+        row.isRuntimeExternal = false;
+        row.name = placement.name(i);
+        captureMaterialTextureGuids(row);
+        op.approxBytes += stringHeapBytes(row.name);
+    }
+    op.textureLeases = materialTextureLeases(*rows);
+    op.sceneUndoFn = [rows](SceneStore& self) {
+        // A normal undo is one contiguous splice. Resolve by identity so
+        // independent rows added after the paste cannot be erased with it.
+        for (size_t end = rows->size(); end;) {
+            u32 begin = self.findMaterialByGuid((*rows)[--end].uid);
+            if (begin == kInvalidU32) continue;
+            const u32 after = begin + 1;
+            while (end && begin && self.materials_[begin - 1].uid == (*rows)[end - 1].uid) {
+                --begin;
+                --end;
+            }
+            self.spliceMaterialsAndRemap(begin, after - begin, {});
+        }
+    };
+    op.sceneRedoFn = [rows, first = placement.first](SceneStore& self) {
+        self.spliceMaterialsAndRemap(first, 0, *rows);
+    };
+    op.sceneRedoFn(*this);
+    history.ops.push_back(std::move(op));
+    if (selection) {
+        MaterialShelfSelection next{rows->front().uid, rows->front().uid, {}};
+        next.members.reserve(rows->size());
+        for (const auto& row : *rows) next.members.push_back(row.uid);
+        rememberShelfSelection(history, std::move(*selection), std::move(next));
+    }
+    commitHistory(std::move(history));
+    return placement.first;
 }
 
 bool SceneStore::renameMaterialWithUndo(u32 materialId, std::string newName) {
@@ -1916,15 +1986,15 @@ u32 SceneStore::commitMaterialBinding(HistoryEntry entry, u32 matId) {
     return match > matId ? match - 1 : match;
 }
 
-bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) {
-    std::vector<u32> sorted;
-    sorted.reserve(materialIds.size());
-    for (u32 mid : materialIds) {
-        if (mid < materials_.size() && !isDefaultMaterial(mid)) sorted.push_back(mid);
-    }
-    std::sort(sorted.begin(), sorted.end());
-    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-    if (sorted.empty() || sorted.size() >= materials_.size()) return false;
+bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds,
+                                               std::optional<MaterialShelfSelection> selection) {
+    std::vector<u32> sorted(materialIds.begin(), materialIds.end());
+    editor::material::ShelfPick pick;
+    pick.count = static_cast<u32>(materials_.size());
+    if (isDefaultMaterial(0)) pick.hidden = 0;
+    pick.scope = editor::material::ShelfScope::Selected;
+    editor::material::selectShelf(pick, sorted, {});
+    if (sorted.empty()) return false;
 
     const u32 origCount = static_cast<u32>(materials_.size());
     std::vector<bool> removing(origCount, false);
@@ -1938,6 +2008,12 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
             remap[i] = static_cast<u32>(afterMats.size());
             afterMats.push_back(materials_[i]);
         }
+    }
+    const auto previousDefault = generatedDefaultMaterial_;
+    if (afterMats.empty()) {
+        auto& placeholder = afterMats.emplace_back();
+        placeholder.name = "Default";
+        placeholder.uid = generatedDefaultMaterial_ = allocateFreshGuid();
     }
     for (auto& m : afterMats) captureMaterialTextureGuids(m);
 
@@ -2016,11 +2092,12 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
     HistoryCustomOp cop{};
     cop.approxBytes = before.historyBytes() + vectorHeapBytes(afterMats);
     cop.textureLeases = materialTextureLeases(before.materials);
-    cop.sceneUndoFn = [before = std::move(before),
+    cop.sceneUndoFn = [before = std::move(before), previousDefault,
                        beforeMeshPalettes = std::move(beforeMeshPalettes), beforeMeshTris = std::move(beforeMeshTris)](SceneStore& self) {
         std::vector<Guid128> prevMatUids;
         prevMatUids.reserve(self.materials_.size());
         for (const auto& m : self.materials_) prevMatUids.push_back(m.uid);
+        self.generatedDefaultMaterial_ = previousDefault;
         const auto extRemap = before.restore(self);
         std::unordered_set<u32> restoredMeshes;
         if (self.canonicalMeshesMut_) {
@@ -2056,7 +2133,9 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
         self.fullGpuUploadPending_ = true;
         ++self.materialRevision_;
     };
-    cop.sceneRedoFn = [afterMats = std::move(afterMats), remap = std::move(remap)](SceneStore& self) {
+    cop.sceneRedoFn = [afterMats = std::move(afterMats), remap = std::move(remap),
+                       nextDefault = generatedDefaultMaterial_](SceneStore& self) {
+        self.generatedDefaultMaterial_ = nextDefault;
         const auto extRemap = self.replaceMaterialsPreservingExternal(afterMats);
         auto mapIdx = [&](u32 oldM) -> u32 {
             if (auto it = extRemap.find(oldM); it != extRemap.end()) return it->second;
@@ -2113,12 +2192,21 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
         self.fullGpuUploadPending_ = true;
         ++self.materialRevision_;
     };
-    commitHistory(HistoryEntry{sorted.size() > 1 ? "Delete Materials" : "Delete Material", {std::move(cop)}});
+    HistoryEntry history{};
+    history.label = sorted.size() > 1 ? "Delete Materials" : "Delete Material";
+    history.ops.push_back(std::move(cop));
+    if (selection) {
+        const auto retained = [&](Guid128 id) {
+            return id.isValid() && findMaterialByGuid(id) == kInvalidU32 ? materials_.front().uid : id;
+        };
+        MaterialShelfSelection next{retained(selection->active), retained(selection->anchor), {}};
+        rememberShelfSelection(history, std::move(*selection), std::move(next));
+    }
+    commitHistory(std::move(history));
     return true;
 }
 
 bool SceneStore::deleteMaterialWithUndo(u32 materialId) {
-    if (materialId >= materials_.size() || materials_.size() <= 1u) return false;
     return deleteMaterialsBatchWithUndo(std::span<const u32>(&materialId, 1u));
 }
 
@@ -2505,120 +2593,69 @@ void SceneStore::remapExternalMaterialReferences(const std::unordered_map<u32, u
 }
 
 void SceneStore::eraseMaterialAtAndRemap(u32 removeIdx, std::vector<CanonicalMesh>* meshesOverride) {
-    if (removeIdx >= materials_.size()) return;
-    materials_.erase(materials_.begin() + static_cast<ptrdiff_t>(removeIdx));
-    materialGuidMap_.clear();
-    for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
-    auto remapIdx = [removeIdx](u32 mid) -> u32 {
-        if (mid == kInvalidU32) return kInvalidU32;
-        if (mid == removeIdx) return kInvalidU32;
-        return (mid > removeIdx) ? (mid - 1u) : mid;
+    if (removeIdx < materials_.size()) spliceMaterialsAndRemap(removeIdx, 1, {}, meshesOverride);
+}
+
+void SceneStore::insertMaterialAtAndRemap(u32 insertIdx, MaterialRecord mat) {
+    if (!mat.uid.isValid()) mat.uid = allocateFreshGuid();
+    spliceMaterialsAndRemap(insertIdx, 0, {&mat, 1});
+}
+
+void SceneStore::spliceMaterialsAndRemap(u32 first, u32 removed, std::span<const MaterialRecord> inserted,
+                                         std::vector<CanonicalMesh>* meshesOverride) {
+    const auto previous = static_cast<u32>(materials_.size());
+    first = std::min(first, previous);
+    if (removed > previous - first || inserted.size() > kInvalidU32 - (previous - removed)) return;
+    for (u32 i = first; i < first + removed; ++i) materialGuidMap_.erase(materials_[i].uid);
+    if (removed) materials_.erase(materials_.begin() + first, materials_.begin() + first + removed);
+    if (!inserted.empty()) {
+        materials_.insert(materials_.begin() + first, inserted.begin(), inserted.end());
+        for (u32 i = first; i < first + inserted.size(); ++i) resolveMaterialTextureGuids(materials_[i]);
+    }
+    for (u32 i = first; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
+    ++materialRevision_;
+    if (first == previous) return;
+    fullGpuUploadPending_ = true;
+    const auto remap = [first, removed, added = static_cast<u32>(inserted.size())](u32 old) {
+        if (old < first || old == kInvalidU32) return old;
+        return old < first + removed ? kInvalidU32 : old - removed + added;
     };
     for (u32 i = 0; i < count(); ++i) {
-        const u32 nm = remapIdx(materialIds_[i]);
-        if (nm != materialIds_[i]) {
-            materialIds_[i] = nm;
+        const u32 next = remap(materialIds_[i]);
+        if (next != materialIds_[i]) {
+            materialIds_[i] = next;
             markDirtySlot(i);
         }
     }
     for (auto it = materialTags_.begin(); it != materialTags_.end();) {
         auto& tags = it->second;
-        for (auto tit = tags.begin(); tit != tags.end();) {
-            if (tit->materialId == removeIdx) tit = tags.erase(tit);
-            else {
-                if (tit->materialId != kInvalidU32 && tit->materialId > removeIdx) --tit->materialId;
-                ++tit;
-            }
-        }
+        if (removed) std::erase_if(tags, [&](const auto& tag) {
+            return tag.materialId >= first && tag.materialId - first < removed;
+        });
+        for (auto& tag : tags) tag.materialId = remap(tag.materialId);
         if (tags.empty()) it = materialTags_.erase(it);
         else ++it;
     }
-    for (auto& [rawId, bind] : plantMatBindings_) {
-        (void)rawId;
-        bind.barkMatId    = remapIdx(bind.barkMatId);
-        bind.foliageMatId = remapIdx(bind.foliageMatId);
+    for (auto& [id, bind] : plantMatBindings_) {
+        bind.barkMatId = remap(bind.barkMatId);
+        bind.foliageMatId = remap(bind.foliageMatId);
     }
-    std::vector<CanonicalMesh>* meshesPtr = meshesOverride ? meshesOverride : canonicalMeshesMut_;
-    if (meshesPtr) {
-        bool palMod = false;
-        for (auto& m : *meshesPtr) {
-            for (size_t pi = 0; pi < m.materialPalette.size(); ++pi) {
-                const u32 oldM = m.materialPalette[pi];
-                if (oldM == removeIdx) {
-                    m.triMaterialIds.eraseSlot(static_cast<u32>(pi + 1u));
-                    m.materialPalette[pi] = 0u;
-                    palMod = true;
-                } else if (oldM != kInvalidU32 && oldM > removeIdx) {
-                    --m.materialPalette[pi];
-                    palMod = true;
-                }
-            }
+    bool changed = false;
+    const auto palette = [&](std::vector<u32>& slots, FaceMaterialSlots* faces) {
+        for (u32 i = 0; i < slots.size(); ++i) {
+            const u32 next = remap(slots[i]);
+            if (next == slots[i]) continue;
+            if (next == kInvalidU32 && faces) faces->eraseSlot(i + 1u);
+            slots[i] = next == kInvalidU32 ? 0u : next;
+            changed = true;
         }
-        if (palMod) ++meshPaletteRevision_;
-    } else if (!hostMeshPalettes_.empty()) {
-        bool palMod = false;
-        for (auto& [mi, pal] : hostMeshPalettes_) {
-            for (u32& oldM : pal) {
-                if (oldM == removeIdx) { oldM = 0u; palMod = true; }
-                else if (oldM != kInvalidU32 && oldM > removeIdx) { --oldM; palMod = true; }
-            }
-        }
-        if (palMod) ++meshPaletteRevision_;
+    };
+    if (auto* meshes = meshesOverride ? meshesOverride : canonicalMeshesMut_) {
+        for (auto& mesh : *meshes) palette(mesh.materialPalette, &mesh.triMaterialIds);
+    } else {
+        for (auto& [id, slots] : hostMeshPalettes_) palette(slots, nullptr);
     }
-    ++materialRevision_;
-    fullGpuUploadPending_ = true;
-}
-
-void SceneStore::insertMaterialAtAndRemap(u32 insertIdx, MaterialRecord mat) {
-    resolveMaterialTextureGuids(mat);
-    const u32 clamped = std::min<u32>(insertIdx, static_cast<u32>(materials_.size()));
-    if (clamped == materials_.size()) {
-        addMaterial(std::move(mat));
-        return;
-    }
-    if (!mat.uid.isValid()) mat.uid = allocateFreshGuid();
-    materials_.insert(materials_.begin() + static_cast<ptrdiff_t>(clamped), std::move(mat));
-    materialGuidMap_.clear();
-    for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
-    for (u32 i = 0; i < count(); ++i) {
-        if (materialIds_[i] != kInvalidU32 && materialIds_[i] >= clamped) {
-            ++materialIds_[i];
-            markDirtySlot(i);
-        }
-    }
-    for (auto& [rawId, tags] : materialTags_) {
-        (void)rawId;
-        for (auto& tg : tags) {
-            if (tg.materialId != kInvalidU32 && tg.materialId >= clamped) ++tg.materialId;
-        }
-    }
-    for (auto& [rawId, bind] : plantMatBindings_) {
-        (void)rawId;
-        if (bind.barkMatId != kInvalidU32 && bind.barkMatId >= clamped) ++bind.barkMatId;
-        if (bind.foliageMatId != kInvalidU32 && bind.foliageMatId >= clamped) ++bind.foliageMatId;
-    }
-    if (canonicalMeshesMut_) {
-        bool palMod = false;
-        for (auto& m : *canonicalMeshesMut_) {
-            for (u32& gMid : m.materialPalette) {
-                if (gMid != kInvalidU32 && gMid >= clamped) {
-                    ++gMid;
-                    palMod = true;
-                }
-            }
-        }
-        if (palMod) ++meshPaletteRevision_;
-    } else if (!hostMeshPalettes_.empty()) {
-        bool palMod = false;
-        for (auto& [mi, pal] : hostMeshPalettes_) {
-            for (u32& gMid : pal) {
-                if (gMid != kInvalidU32 && gMid >= clamped) { ++gMid; palMod = true; }
-            }
-        }
-        if (palMod) ++meshPaletteRevision_;
-    }
-    ++materialRevision_;
-    fullGpuUploadPending_ = true;
+    if (changed) ++meshPaletteRevision_;
 }
 
 void SceneStore::captureMaterialTextureGuids(MaterialRecord& material) const {

@@ -11,7 +11,7 @@
 #include <emscripten/heap.h>
 #endif
 
-namespace frame::io { struct GltfDocument; }
+namespace frame::io { struct GltfDocument; struct PolygonInput; }
 
 namespace frame::wasm_abi {
 
@@ -177,24 +177,6 @@ struct alignas(8) WasmFastPatchPlanHeader {
 };
 static_assert(sizeof(WasmFastPatchPlanHeader) == 208);
 
-// Zero-copy Web-contract mesh importer result (PLY / VTK / OBJ / STL)
-struct alignas(8) WasmParsedMeshHeader {
-    uint32_t vertexCount;
-    uint32_t triCount;
-    uint32_t verticesPtr;   // f32[vertexCount * 3]
-    uint32_t indicesPtr;    // u32[triCount * 3]
-    uint32_t uvPtr;         // f32[triCount * 6] (0 if no UV)
-    uint32_t namesPtr;      // Owned UTF-8 names, addressed by offset until the handle is freed
-    uint32_t librariesPtr;  // WasmObjName[libraryCount]
-    uint32_t libraryCount;
-    uint32_t rangesPtr;     // WasmObjRange[rangeCount]
-    uint32_t rangeCount;
-};
-struct WasmObjName { uint32_t offset, length; };
-struct WasmObjRange { uint32_t start, count; WasmObjName material; };
-static_assert(sizeof(WasmParsedMeshHeader) == 40);
-static_assert(sizeof(WasmObjName) == 8 && sizeof(WasmObjRange) == 16);
-
 // Direct WebGPU-layout procedural plant result (FramePlants.makePlant)
 struct alignas(8) WasmWebPlantHeader {
     uint32_t vertexCount;
@@ -257,6 +239,7 @@ static_assert(sizeof(WasmBooleanResultHeader) == 64);
 void setLastError(std::string msg);
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes);
 std::unique_ptr<io::GltfDocument>* gltfDocumentSlot(uint32_t handle);
+std::unique_ptr<io::PolygonInput>* polygonInputSlot(uint32_t handle);
 
 inline bool readableRange(const void* ptr, uint64_t count, size_t width = 1u, size_t alignment = 1u) {
     if (!ptr) return count == 0u;

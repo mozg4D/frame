@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {open, readFile, stat, unlink} from 'node:fs/promises';
 import {H} from '../hash-codec-fixture.mjs';
-import {loadActualBrowserFrameWasmCore} from '../wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmCore, decodeWorkerFile} from '../wasm-browser-core.mjs';
 import {isMainModule, localSceneFixture} from '../test-policy.mjs';
 
 async function exists(url) {
@@ -16,7 +16,7 @@ async function importMesh() {
     throw Error('Place tst.stl or test.stl in tests/scenes to build the 64-copy fixture');
   }
   const core = await loadActualBrowserFrameWasmCore();
-  const {vertices, indices} = core.parseMeshFormat('stl', await readFile(new URL(source, import.meta.url)));
+  const {vertices, indices} = await decodeWorkerFile(core,'stl', await readFile(new URL(source, import.meta.url)));
   const sha = data => createHash('sha256').update(data).digest('hex');
   if (sha(vertices) !== '2bdaa90a17701bb862292373343379d81bf96f4bb217991d5bceed24015e800f' ||
       sha(indices) !== '340a224f78769b95834233e567b83eae7d1895739596e9e39c59face0b71af4e') {

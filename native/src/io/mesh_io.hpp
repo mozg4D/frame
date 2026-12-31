@@ -6,7 +6,10 @@
 #include "geometry/canonical_mesh.hpp"
 #include "scene/scene_store.hpp"
 
+#include <deque>
 #include <filesystem>
+#include <string_view>
+#include <unordered_map>
 #include <span>
 #include <string>
 #include <vector>
@@ -90,7 +93,28 @@ struct ParsedMtlMaterial {
     std::array<std::string, kMapSlotCount> mapPaths{};
 };
 
-void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out);
+struct PolygonInput;
+struct ObjAppearance {
+    struct Span { u32 start, count, material; };
+    std::vector<u32> used; // Library record indices in order of first use.
+    std::vector<Span> ranges;
+    u32 base = kInvalidU32;
+};
+
+class ObjMaterials {
+    // String views index stable record storage. Libraries can grow while
+    // resolving later files, including repeated names within one file.
+    std::deque<ParsedMtlMaterial> records;
+    std::unordered_map<std::string_view, u32> named;
+public:
+    ObjMaterials() = default;
+    ObjMaterials(const ObjMaterials&) = delete;
+    ObjMaterials& operator=(const ObjMaterials&) = delete;
+    size_t size() const { return records.size(); }
+    const ParsedMtlMaterial& operator[](size_t index) const { return records[index]; }
+    void read(std::string_view text, std::string_view library);
+    ObjAppearance bind(const PolygonInput& input, size_t& cursor, size_t first, size_t past) const;
+};
 
 bool importObjBytes(std::span<const u8> bytes,
                     const std::string& baseName,

@@ -9,7 +9,7 @@ import {loadFrameWasm, WasmBooleanOp} from '../native/wasm/frame_wasm_loader.mjs
 import {sceneCommandPlan,projectView} from './scene-command-plan.mjs';
 import {H, codecSource} from './hash-codec-fixture.mjs';
 import {printSuiteResult} from './test-policy.mjs';
-import {loadActualBrowserFrameWasmCore, freshBrowserCore, decodeWorkerGltf, validatedBooleanVolume} from './wasm-browser-core.mjs';
+import {loadActualBrowserFrameWasmCore, freshBrowserCore, decodeWorkerGltf, decodeWorkerFile, validatedBooleanVolume} from './wasm-browser-core.mjs';
 import {embeddedCore} from '../tools/embedded-core.mjs';
 import {extractCommandCatalog} from './source-extract.mjs';
 
@@ -80,7 +80,7 @@ export async function wasmContractMatrix() {
       }
       for (let i = 0; i <= degree; ++i) fields.push('10', String(i), '20', String(2 * i), '30', '0');
       fields.push('0', 'ENDSEC', '0', 'EOF');
-      const drawing = core.parseDxf(Buffer.from(fields.join('\n') + '\n'));
+      const drawing = await decodeWorkerFile(core,'dxf',Buffer.from(fields.join('\n') + '\n'));
       assert.equal(drawing.report.curves, 1);
       const cubic = drawing.items[0].paths[0].curves[0];
       assert.deepEqual(cubic[3], [64, 0, -128]);
@@ -109,7 +109,7 @@ export async function wasmContractMatrix() {
       writer.vertices(vertices), writer.triangles(triangles), writer.finish()
     ]);
     writer.close();
-    const model = core.decode3mf(file);
+    const model = await decodeWorkerFile(core,'3mf',file);
     assert.equal(model.meshes.length, 2);
     assert.deepEqual(model.objects.map(o => o.name), ['Parent', 'A "<&>', 'B']);
     assert.deepEqual([...model.meshes[1].indices], [0,2,1, 0,3,2]);
@@ -310,7 +310,7 @@ export async function wasmContractMatrix() {
 
   await check('Patch control rows reject invalid spans before writing and respect capacity',()=>{
     const {frame_wasm_fast_patch_jobs_v1:jobs,frame_wasm_fast_patch_origin_v1:origin,
-      frame_wasm_fast_patch_edge_v1:edge}=api.exports;
+      frame_wasm_fast_patch_edge_v2:edge}=api.exports;
     const raw=api.exports.frame_wasm_alloc(384);
     try{
       const p=((raw+7)&~7)>>>0,end=api.memory.buffer.byteLength;
@@ -342,16 +342,20 @@ export async function wasmContractMatrix() {
       assert.deepEqual(words.slice(32),untouched);
       // Expanding knots in the output buffer must preserve rows not yet read.
       controls[1]=0;
-      const rows=new Float64Array(api.memory.buffer,out,24);
+      const rows=new Float64Array(api.memory.buffer,out,16);
+      rows.fill(-123);
       for(const mode of [3,4]){
         rows.set([0,.25,1]);
-        assert.equal(edge(p,10,mode,2,out,24),3);
+        const unexpanded=rows.slice();
+        assert.equal(edge(p,10,mode,2,out,14),3);
+        assert.deepEqual(rows,unexpanded,'A short buffer reports the required rows without writing');
+        assert.equal(edge(p,10,mode,2,out,15),3);
         assert.deepEqual(Array.from(rows),[
-          0,0,0,0,0,0,0,0, .25,.25,.78125,0,0,5.625,0,0, 1,1,5,0,0,0,0,0]);
+          0,0,0,0,0, .25,.25,.78125,0,0, 1,1,5,0,0, -123]);
         for(const mid of [0,1,NaN]){
           rows.set([0,mid,1]);
           const prior=rows.slice();
-          assert.equal(edge(p,10,mode,2,out,24),0);
+          assert.equal(edge(p,10,mode,2,out,15),0);
           assert.deepEqual(rows,prior);
         }
       }
@@ -974,15 +978,18 @@ export async function wasmContractMatrix() {
     const core = await loadActualBrowserFrameWasmCore();
     const corners = [[0,0],[10,0],[10,10],[0,10],[3,3],[3,7],[7,7],[7,3]];
     const face = [1,5,6,7,8,5,1,2,3,4];
-    const parse = ids => core.parseMeshFormat('obj', Buffer.from([
+    const parse = ids => decodeWorkerFile(core,'obj',Buffer.from([
       'mtllib "mat files/colours.mtl" # path with spaces',
       ...corners.map(([x,y]) => 'v ' + x + ' ' + y + ' 0'),
       'usemtl joined\\', 'name', 'f ' + ids.join(' ')
-    ].join('\r\n')));
+    ].join('\r\n')), uri => {
+      assert.equal(uri, 'mat files/colours.mtl');
+      return Buffer.from('newmtl joined name\nKd .2 .4 .6\n');
+    });
     for (const sign of [1, -1]) {
-      const mesh = parse(sign === 1 ? face : [...face].reverse());
-      assert.deepEqual(mesh.mtllibs, ['mat files/colours.mtl']);
-      assert.equal(mesh.ranges[0].materialName, 'joined name');
+      const {raw:mesh,materials} = await parse(sign === 1 ? face : [...face].reverse());
+      assert.equal(mesh.baseMaterial,0);
+      assert.equal(materials[0].name,'joined name');
       const {vertices:v, indices:t} = mesh;
       assert.equal(t.length, 24);
       let area = 0;
@@ -994,7 +1001,7 @@ export async function wasmContractMatrix() {
       }
       assert.equal(area, sign*84);
     }
-    assert.throws(() => parse([1,3,2,4]), /polygon/i);
+    await assert.rejects(parse([1,3,2,4]), /polygon/i);
   });
 
   await check('glTF indexed zero rows and complete hierarchy validation', async () => {
@@ -1013,6 +1020,38 @@ export async function wasmContractMatrix() {
     assert.deepEqual([...meshes[0].indices], [0,1,2]);
   });
 
+  await check('Wavefront material discovery stays inside the OBJ project and preserves source spans', async () => {
+    const core = await loadActualBrowserFrameWasmCore(), calls=[];
+    const obj=Buffer.from([
+      '\uFEFFmtllib shaders/名%20α.mtl', 'mtllib ../outside.mtl', 'mtllib file:///private.mtl', 'mtllib optional.mtl', 'mtllib later.mtl',
+      'v 0 0 0','v 1 0 0','v 1 1 0','v 0 1 0',
+      'usemtl missing','f 1 2 3','usemtl coat','f 1 3 4','usemtl trim','f 4 3 2','usemtl coat','f 1 2 4'
+    ].join('\n'));
+    const {raw,materials,paths}=await decodeWorkerFile(core,'obj',obj,uri=>{
+      calls.push(uri);
+      if(uri==='later.mtl')return Buffer.from('\uFEFFnewmtl coat\nd 1\nnewmtl trim\nmap_Kd textures/é.png\n');
+      if(uri==='shaders/名 α.mtl')return Buffer.from([
+        'newmtl unused','map_Kd private.png','newmtl coat','d 0.95','newmtl coat','d 0.25',
+        'map_Kd ../textures/é.png','map_Pr -clamp on rough.png','map_Pm ../../outside.png',
+        'map_d https://blocked.invalid/transparent.png','map_AO %2e%2e/%2e%2e/forbidden.png'
+      ].join('\n'));
+      return null;
+    });
+    assert.deepEqual(calls,['shaders/名 α.mtl','optional.mtl','later.mtl']);
+    assert.deepEqual(paths,['textures/é.png','shaders/rough.png']);
+    assert.deepEqual(materials.map(m=>m.name),['coat','trim']);
+    assert.equal(materials[0].opac,75);
+    assert.equal(materials[0].alphaMode,3);
+    assert.deepEqual(materials[0].mapIndices,[0,undefined,undefined,undefined,1,undefined,undefined,undefined]);
+    assert.equal(materials[1].mapIndices[0],0);
+    assert.equal(raw.baseMaterial,undefined);
+    assert.deepEqual(raw.ranges,[{start:1,count:1,material:0},{start:2,count:1,material:1},{start:3,count:1,material:0}]);
+    const absent=await decodeWorkerFile(core,'obj',obj);
+    assert.deepEqual(absent.materials,[]);
+    assert.deepEqual(absent.raw.indices,raw.indices);
+    assert.deepEqual(absent.raw.vertices,raw.vertices);
+  });
+
   await check('Typed catalogue, OBJ and Boolean projections require no JSON transport', async () => {
     const core=await loadActualBrowserFrameWasmCore(), name='\ufeffМ6 ⚙';
     const obj=Buffer.from('mtllib '+name+'.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl '+name+'\nf 1 2 3\n');
@@ -1020,11 +1059,14 @@ export async function wasmContractMatrix() {
     let views, result;
     try {
       JSON.parse=JSON.stringify=()=>{throw Error('Unexpected JSON conversion');};
-      views=[api,core].map(host=>({
+      views=await Promise.all([api,core].map(async host=>({
         hardware:host.hardwareCatalogue(), options:host.nativeFieldOptions(), presets:Array.from({length:32}, (_,i) => host.normalMapSettings('textures/tex-'+String(i+1).padStart(2,'0')+'.webp')),
-        mesh:host.parseMeshFormat('obj',obj), nut:host.hardwareSelection(6,'unknown','',0),
+        mesh:await decodeWorkerFile(host,'obj',obj,uri=>{
+          assert.equal(uri,name+'.mtl');
+          return Buffer.from('newmtl '+name+'\nKd 1 1 0\n');
+        }), nut:host.hardwareSelection(6,'unknown','',0),
         bolt:host.hardwareSelection(8,'DIN 912','M6',21)
-      }));
+      })));
       result=await api.booleanRun(0,box(),box(1,0.5));
     } finally { JSON.parse=parse; JSON.stringify=stringify; }
     assert.deepEqual(views[1],views[0]);
@@ -1034,8 +1076,8 @@ export async function wasmContractMatrix() {
     assert.equal(bolt.length,20,'tie uses the first listed length');
     assert.deepEqual(presets.map(p=>p.presetIndex),Array.from({length:32},(_,i)=>i+1));
     assert(options.mesh && hardware.nutTypes.length && hardware.washerTypes.length);
-    assert.equal(mesh.ranges[0].materialName,name);
-    assert.deepEqual(mesh.mtllibs,[name+'.mtl']);
+    assert.equal(mesh.materials[0].name,name);
+    assert.equal(mesh.raw.baseMaterial,0);
     assert.equal(result.report.postTransfer.triangles,result.indices.length/3);
     assert.equal(result.report.watertight,true);
     assert.equal(result.report.splitFailure,null);
@@ -1744,6 +1786,16 @@ export async function wasmContractMatrix() {
       assert.equal(core.browserDropZone(8,34,false),'child');
       assert.equal(core.browserDropZone(24,34,false),'after');
       assert.equal(core.browserDropZone(24,34,true),'child');
+      const edge=(exit,px,py,x,y,t,top=25,max=5000)=>core.browserScroll(exit,px,py,x,y,100,100,t,top,max);
+      const side=edge(0,5,40,-50,120,0.5),held=edge(side.exit,-50,120,80,120,0.5);
+      assert.deepEqual(side,{position:25,exit:1,active:false});
+      assert.deepEqual(held,side);
+      assert.deepEqual(edge(held.exit,80,120,80,95,0.5),{position:139,exit:0,active:true});
+      const bottom=edge(0,50,90,120,300,0.5);
+      assert.deepEqual(bottom,{position:1369,exit:2,active:true});
+      assert.deepEqual(edge(bottom.exit,120,300,120,300,1,bottom.position,2000),{position:2000,exit:2,active:false});
+      const half=edge(0,50,90,120,300,0.25);
+      assert.deepEqual(edge(half.exit,120,300,120,300,0.25,half.position),bottom);
       const mounted=new Map();
       for(let i=0;i<w.rows.length;i++){
         w.rows[i].n={id:w.rows[i].n.id,tags:Array(3)};
@@ -2853,6 +2905,20 @@ export async function wasmContractMatrix() {
       const wide=core.materialSelection(8195,0,new Set([3]),3,3,8194,true,false);
       assert.equal(wide.members.size,8192);
       assert.deepEqual([[...wide.members][0],wide.active],[3,8194]);
+      const scope=mode=>[...core.materialSelection(6,0,new Set([4,0,2,99]),3,3,null,false,false,null,mode).members];
+      assert.deepEqual(scope('all'),[1,2,3,4,5]);
+      assert.deepEqual(scope('selected'),[2,4]);
+      for(const [key,command] of [['c','copy'],['v','paste'],['d','duplicate'],['a','all']]){
+        assert.equal(core.materialShortcut(key,true,true,false),command);
+        assert.equal(core.materialShortcut(key,true,false,false),null);
+      }
+      assert.equal(core.materialShortcut('delete',false,false,true),'delete');
+      assert.equal(core.materialShortcut('backspace',false,true,false),null);
+      assert.equal(core.materialShortcut('.',false,true,true),null);
+      assert.deepEqual(core.materialInsert(9,null,8,3),{first:1,names:['mat9','mat10','mat11']});
+      assert.deepEqual(core.materialInsert(9,5,4294967296,1),{first:5,names:['mat4294967297']});
+      assert.deepEqual(core.materialInsert(0,null,0,1),{first:0,names:['mat1']});
+      assert.equal(ex.frame_wasm_material_insert_v1(0,0,0,0,2)>>>0,0xffffffff);
     }
 
     // 0. Legacy U5 exports retired
@@ -3811,14 +3877,29 @@ export async function wasmContractMatrix() {
     assert.notEqual(core.sceneControl(1, { opts: { background: '#000;evil{}' }, isPatch: false }).status, 0);
     const rect = core.sceneControl(2, { cfg: { anchor: 'center', x: 10, y: -5, width: 200, height: 100 }, vpW: 801, vpH: 601, autoW: 0, autoH: 0 });
     assert.deepEqual(rect, { x: 311, y: 246, width: 200, height: 100 });
-    const startup = core.sceneControl(3, { source: 0, context: 'main', start: 'ready' });
-    assert.equal(startup.status,0);
+    function startupPlan(bridge,data,external=false){
+      const rows = [['scene',true,external,[
+        {kind:'source',id:'src',revision:0,name:'Source',payload:{language:'javascript',text:7}},
+        {kind:'opaque',id:'program',revision:1,name:'Run',refs:[{kind:'record',owner:'scene',id:'src'}],
+          payload:{format:'frame.scene-control',version:1,data}}
+      ]]];
+      return bridge.sceneControl(3,rows);
+    }
+    const startup = startupPlan(core,{source:0,context:'main',start:'ready',imports:{lib:0}});
     assert.equal(startup.ready,true);
-    assert.equal(startup.context,'main');
-    assert.equal(core.sceneControl(3,{source:0}).ready,false);
-    assert.equal(core.sceneControl(3,{source:0,start:'ready',bindings:[]}).ready,undefined);
-    assert.equal(core.sceneControl(3,{source:0,context:'worker:w'}).context,'worker:w');
-    assert.notEqual(core.sceneControl(3, { source: -1, context: 'main' }).status, 0);
+    assert.equal(startup.plans[0].context,'main');
+    assert.equal(startup.plans[0].ready,true);
+    assert.equal(startup.plans[0].source,0);
+    assert.equal(startup.plans[0].imports.lib,0);
+    assert.equal(startup.sources.length,1);
+    assert.equal(startup.sources[0].text,7);
+    assert.equal(startupPlan(core,{source:0}).ready,false);
+    assert.equal(startupPlan(core,{source:0,start:'ready'},true).plans.length,0);
+    assert.equal(startupPlan(core,{source:0,start:'ready',bindings:[]}).ready,false);
+    assert.equal(startupPlan(core,{source:0,context:'worker:w'}).plans[0].context,'worker:w');
+    assert.equal(startupPlan(core,{source:-1}).plans[0].error.code,'INVALID_DESCRIPTOR');
+    assert.equal(startupPlan(core,{source:1}).plans[0].error.code,'INVALID_DESCRIPTOR');
+    assert.throws(()=>core.sceneControl(3,[['scene']]),/SC03|program table/);
     assert.notEqual(core.pluginContract(0, { manifest: { id: 'demo-kit' }, canonical: true }).status, 0);
     assert.notEqual(core.pluginContract(3, { key: 'a'.repeat(32), type: 1e30, value: [1] }).status, 0);
     assert.notEqual(core.pluginContract(4, { decl: tagMeta.meta, kind: 'force', targetCount: 1, enabled: true, existing: [{ targetIndex: -1, kind: 'force' }] }).status, 0);
@@ -3839,7 +3920,7 @@ export async function wasmContractMatrix() {
 
     // 5. Loader parity + malformed/null fuzz guards on all 4 U9a exports
     assert.equal(api.docSession(0, '   \u3000'), true);
-    assert.equal(api.sceneControl(3, {source:0, context:'worker:a'}).status, 0);
+    assert.deepEqual(startupPlan(api,{source:0,context:'main',start:'ready',imports:{lib:0}}),startup);
     assert.equal(api.fieldDescriptorBatch(0, [{ minVal: 0, maxVal: 0, flags: 1, valueKind: 0 }])[0].availability, 'missing-owner');
     assert.equal(ex.frame_wasm_doc_session_v1(0, 0, 0), 0);
     assert.equal(ex.frame_wasm_doc_session_v1(99, 0, 0), 0);
@@ -4482,7 +4563,8 @@ export async function wasmContractMatrix() {
     assert.equal(api.exports.frame_wasm_plant_garden_png_v1(99, 172, 88), 0);
 
     // 3. Shared C++23 MTL parser (comments, Ke, Ns, Pr/Pm, d/Tr, Ni, alphaMode)
-    const mtl = core.parseMTL('newmtl Glass # comment\nKd 0.2 0.4 0.8\nKe 0.5 0.1 0.0\nNs 100\nd 0.4\nNi 1.52\nnewmtl Metal\nKd 0.9 0.8 0.7\nPr 0.15\nPm 1.0\n');
+    const colors = Buffer.from('mtllib colors.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nusemtl Glass\nf 1 2 3\nusemtl Metal\nf 1 3 4\n');
+    const {materials:mtl} = await decodeWorkerFile(core,'obj',colors,()=>Buffer.from('newmtl Glass # comment\nKd 0.2 0.4 0.8\nKe 0.5 0.1 0.0\nNs 100\nd 0.4\nNi 1.52\nnewmtl Metal\nKd 0.9 0.8 0.7\nPr 0.15\nPm 1.0\n'));
     assert.equal(mtl.length, 2);
     assert.equal(mtl[0].name, 'Glass');
     assert.equal(mtl[0].alphaMode, 3);

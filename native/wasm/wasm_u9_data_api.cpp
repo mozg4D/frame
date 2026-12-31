@@ -583,12 +583,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_scene_control_v1(uint32_t op, const uint8_
     }
 
     if (op == 3u) {
-        FV data{};
-        if (!hash::decodeFrameValue(std::span<const uint8_t>(ptr, bytes), data)) {
-            setLastError("Malformed FrameValue in SC03");
-            return 0u;
+        FV rows{};
+        if (hash::decodeFrameValue(std::span<const uint8_t>(ptr, bytes), rows) && rows.isArray()) {
+            const auto output = editor::scene_control::programPlans(rows);
+            if (output.isObject()) return storeFv(output);
         }
-        return storeFv(editor::scene_control::descriptorPlan(data));
+        setLastError("Malformed program table in SC03");
+        return 0u;
     }
 
     setLastError("Unsupported scene_control op");

@@ -2739,12 +2739,7 @@ bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outRe
                               hypot3(cross(chord, e.hb)) <= 1e-10 * chLen;
             std::vector<spline_sampling::SampledCubicPoint> samples;
             const f64 approx = std::max(1.0, std::floor((e.approxAngle.has_value() && *e.approxAngle != 0.0 ? *e.approxAngle : (cage.approxAngle != 0.0 ? cage.approxAngle : 10.0)) + 0.5));
-            if (spline_sampling::isStraightCubic(p0, p3, e.ha, e.hb)) {
-                samples.push_back({0.0, p0, {}, 0u});
-                samples.push_back({1.0, p3, {}, 0u});
-            } else {
-                spline_sampling::sampleCubicSegment(p0, p3, e.ha, e.hb, approx, samples);
-            }
+            if (!spline_sampling::sampleCubicSegment(p0, p3, e.ha, e.hb, approx, samples)) return false;
             for (size_t k = 0; k + 1u < samples.size(); ++k) {
                 const Vec3d rel = samples[k].position - plane.origin;
                 const f64 u = dot(rel, plane.u), w = dot(rel, plane.v);

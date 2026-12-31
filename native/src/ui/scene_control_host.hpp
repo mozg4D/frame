@@ -94,7 +94,7 @@ public:
 
     // Synchronizes scene authorData / declarative programs / document token into WebView2.
     // Pass `documentChanged = true` on New / Open so existing panels/workers dispose cleanly.
-    void syncDocument(const SceneStore& scene,
+    void syncDocument(const SceneStore& scene, const hash::FrameValue& programs,
                       u64 documentToken,
                       bool documentChanged);
 

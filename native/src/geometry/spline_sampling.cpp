@@ -168,6 +168,19 @@ struct ChordFit {
     f64 excess = kInf;
 };
 
+Vec3d cubicUnitTangent(const Vec3d cp[4], f64 t) {
+    Vec3d r = cubicDerivative(cp, t);
+    f64 s = hypot3(r);
+    if (s > 1e-11) return {r.x / s, r.y / s, r.z / s};
+    const f64 o = t >= 1.0 ? -1.0 : 1.0;
+    for (f64 d = 1e-8; d <= 0.01; d *= 10.0) {
+        r = cubicDerivative(cp, std::max(0.0, std::min(1.0, t + o * d)));
+        s = hypot3(r);
+        if (s > 1e-11) return {r.x / s, r.y / s, r.z / s};
+    }
+    return {0.0, 0.0, 0.0};
+}
+
 ChordFit balanceChordTurns(const Vec3d cp[4], const std::vector<f64>& seed, f64 limit) {
     const size_t n = seed.size() - 1;
     ChordFit out{};
@@ -504,19 +517,6 @@ Vec3d cubicTangent(const std::array<Vec3d, 4>& c, f64 t) {
     return c[3] - c[0];
 }
 
-Vec3d cubicUnitTangent(const Vec3d cp[4], f64 t, i32 dir) {
-    Vec3d r = cubicDerivative(cp, t);
-    f64 s = hypot3(r);
-    if (s > 1e-11) return {r.x / s, r.y / s, r.z / s};
-    const f64 o = dir != 0 ? static_cast<f64>(dir) : (t >= 1.0 ? -1.0 : 1.0);
-    for (f64 d = 1e-8; d <= 0.01; d *= 10.0) {
-        r = cubicDerivative(cp, std::max(0.0, std::min(1.0, t + o * d)));
-        s = hypot3(r);
-        if (s > 1e-11) return {r.x / s, r.y / s, r.z / s};
-    }
-    return {0.0, 0.0, 0.0};
-}
-
 f64 normalizeAngleDeg(f64 angleDeg) {
     if (!std::isfinite(angleDeg) || angleDeg == 0.0) return 10.0;
     return std::max(1.0, std::floor(angleDeg + 0.5));
@@ -845,7 +845,7 @@ bool sampleCubicSegment(const Vec3d& p0,
     out.resize(breaks.size());
     for (size_t i = 0; i < breaks.size(); ++i) {
         const f64 t = breaks[i].t;
-        out[i] = {t, cubicPoint(cp, t), cubicUnitTangent(cp, t), breaks[i].flags};
+        out[i] = {t, cubicPoint(cp, t), breaks[i].flags};
     }
     return true;
 }
@@ -869,12 +869,7 @@ bool sampleSplineCagePaths(const SplineCageData& cage,
             const Vec3d p3 = cage.vertices[seg.b].pos * coordScale;
             const Vec3d ha = seg.ha * coordScale;
             const Vec3d hb = seg.hb * coordScale;
-            const f64 segAngle = (seg.approxAngle.has_value() && std::isfinite(*seg.approxAngle) && *seg.approxAngle != 0.0)
-                ? *seg.approxAngle
-                : 0.0;
-            const f64 angle = segAngle != 0.0
-                ? segAngle
-                : ((std::isfinite(cage.approxAngle) && cage.approxAngle != 0.0) ? cage.approxAngle : 10.0);
+            const f64 angle = segmentAngle(cage, seg);
             if (!sampleCubicSegment(p0, p3, ha, hb, angle, segSamples)) return false;
             dst.points.reserve(dst.points.size() + segSamples.size());
             for (const auto& s : segSamples) dst.points.push_back(s.position);

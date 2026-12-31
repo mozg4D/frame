@@ -8,6 +8,7 @@
 #include "geometry/procedural_plants.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "io/web_io.hpp"
+#include "io/polygon_import.hpp"
 
 #include <cstdlib>
 #include <cmath>
@@ -32,6 +33,7 @@ uint32_t gNextHandle = 1u;
 struct BytesSlot {
     std::vector<uint8_t> bytes;
     std::unique_ptr<io::GltfDocument> gltf;
+    std::unique_ptr<io::PolygonInput> polygon;
 };
 
 struct WebPlantSlot {
@@ -54,13 +56,18 @@ void setLastError(std::string msg) {
 
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes) {
     const uint32_t h = gNextHandle++;
-    gBytes.emplace(h, BytesSlot{std::move(bytes), {}});
+    gBytes.emplace(h, BytesSlot{std::move(bytes), {}, {}});
     return h;
 }
 
 std::unique_ptr<io::GltfDocument>* gltfDocumentSlot(uint32_t handle) {
     auto it = gBytes.find(handle);
     return it == gBytes.end() ? nullptr : &it->second.gltf;
+}
+
+std::unique_ptr<io::PolygonInput>* polygonInputSlot(uint32_t handle) {
+    auto it = gBytes.find(handle);
+    return it == gBytes.end() ? nullptr : &it->second.polygon;
 }
 
 } // namespace frame::wasm_abi

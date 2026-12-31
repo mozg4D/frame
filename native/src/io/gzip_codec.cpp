@@ -143,14 +143,14 @@ struct BitReader {
 };
 
 // Prefix entries and fixed Huffman symbols use at most nine bits.
+constexpr auto reversedPrefix = [] {
+    std::array<u8, 256> r{};
+    for (unsigned i = 1; i < r.size(); ++i)
+        r[i] = static_cast<u8>((r[i >> 1] >> 1) | ((i & 1u) << 7));
+    return r;
+}();
 constexpr u32 reverseCode(u32 code, int length) {
-    static constexpr auto reversed = [] {
-        std::array<u8, 256> r{};
-        for (unsigned i = 1; i < r.size(); ++i)
-            r[i] = static_cast<u8>((r[i >> 1] >> 1) | ((i & 1u) << 7));
-        return r;
-    }();
-    return (reversed[code >> 1] | ((code & 1u) << 8)) >> (9 - length);
+    return (reversedPrefix[code >> 1] | ((code & 1u) << 8)) >> (9 - length);
 }
 
 struct HuffmanTree {

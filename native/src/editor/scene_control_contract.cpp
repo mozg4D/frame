@@ -1,5 +1,7 @@
 #include "editor/scene_control_contract.hpp"
 #include "core/rounding.hpp"
+#include "core/sha256.hpp"
+#include <unordered_map>
 
 #include "editor/author_contract.hpp"
 #include "editor/plugin_contract.hpp"
@@ -493,42 +495,313 @@ ControlStatus validateSceneControlDescriptor(const FV& dataFv, Startup& plan, st
     return ControlStatus::Ok;
 }
 
-} // namespace
+// Only descriptors, binding targets and source identities participate in
+// activation. Keep source text in its host until a live program needs it.
+constexpr std::string_view kControlFormat = "frame.scene-control";
 
-FV descriptorPlan(const FV& data) {
-    Startup plan;
-    std::string error;
-    const auto status = validateSceneControlDescriptor(data, plan, error);
-    auto out = FV::makeObject();
-    out.set("status", FV::makeInt(static_cast<i64>(status)));
-    out.set("error", FV::makeString(std::move(error)));
-    if (status == ControlStatus::Ok) {
-        out.set("context", FV::makeString(std::string(plan.context)));
-        out.set("ready", FV::makeBool(plan.ready));
+struct ProgramRecord {
+    std::string_view id, kind, name, format;
+    i64 revision = 0;
+    double version = 0;
+    FV data, refs;
+    const std::string* source = nullptr;
+    i64 sourceSlot = -1;
+    i64 module = -1;
+
+    bool control() const { return kind == "opaque" && format == kControlFormat; }
+};
+
+struct ProgramOwner {
+    std::string id;
+    bool enabled = true;
+    bool external = false;
+    bool ambiguous = false;
+    std::vector<ProgramRecord> rows;
+    std::unordered_map<std::string_view, size_t> byId;
+
+    void add(ProgramRecord&& record) {
+        if (!byId.emplace(record.id, rows.size()).second) ambiguous = true;
+        rows.emplace_back(std::move(record));
     }
+};
+
+std::string_view stringAt(const FV& row, std::string_view key) {
+    if (const auto* v = row.findKey(key); v && v->isString()) return v->strVal;
+    return {};
+}
+
+struct ProgramIndex {
+    const SceneStore* scene = nullptr;
+    std::vector<ProgramOwner> owners;
+    std::unordered_map<std::string, size_t> positions;
+    FV modules = FV::makeArray();
+
+    ProgramOwner& owner(std::string id, bool enabled, bool external) {
+        const auto [it, fresh] = positions.emplace(id, owners.size());
+        if (!fresh) {
+            auto& group = owners[it->second];
+            group.external &= external;
+            group.ambiguous = true;
+            return group;
+        }
+        auto& group = owners.emplace_back();
+        group.id = std::move(id);
+        group.enabled = enabled;
+        group.external = external;
+        group.ambiguous = !author_rules::isValidOwnerRef(group.id);
+        return group;
+    }
+
+    FV collect();
+};
+
+struct ProgramResolver {
+    ProgramIndex& index;
+    std::string_view code;
+    std::string message;
+
+    void fail(std::string_view c, std::string_view m) {
+        if (!code.empty()) return;
+        code = c;
+        message = m;
+    }
+
+    const FV* ref(const ProgramRecord& r, const FV* slot) {
+        i64 pos = 0;
+        if (slot && asSafeInt(*slot, pos) && pos >= 0 && static_cast<u64>(pos) < r.refs.arrayVal.size())
+            return &r.refs.arrayVal[static_cast<size_t>(pos)];
+        fail("INVALID_DESCRIPTOR", "Program reference index is out of range");
+        return nullptr;
+    }
+
+    ProgramRecord* record(const FV* ref) {
+        if (!ref) return nullptr;
+        const auto* missing = ref->findKey("unresolved");
+        if (stringAt(*ref, "kind") != "record" || (missing && missing->boolVal)) {
+            fail("MISSING_SOURCE", "A resolved typed record reference is required");
+            return nullptr;
+        }
+        const auto* name = ref->findKey("owner");
+        const auto found = name ? index.positions.find(name->strVal) : index.positions.end();
+        if (found == index.positions.end() || index.owners[found->second].ambiguous) {
+            // A desktop namespace without records needs no index storage.
+            if (index.scene && name && found == index.positions.end()) {
+                const auto guid = Guid128::fromHex(name->strVal);
+                if (guid && index.scene->isAlive(index.scene->findByGuid(*guid))) {
+                    fail("MISSING_SOURCE", "Referenced author record is missing");
+                    return nullptr;
+                }
+            }
+            fail(found == index.positions.end() ? "MISSING_OWNER" : "AMBIGUOUS_OWNER",
+                 "Program owner is not uniquely available");
+            return nullptr;
+        }
+        auto& owner = index.owners[found->second];
+        const auto row = owner.byId.find(stringAt(*ref, "id"));
+        if (row != owner.byId.end()) return &owner.rows[row->second];
+        fail("MISSING_SOURCE", "Referenced author record is missing");
+        return nullptr;
+    }
+
+    FV source(const FV* address) {
+        auto* r = record(address);
+        if (!r) return {};
+        if (r->kind != "source" || r->format != "javascript" || (!r->source && r->sourceSlot < 0)) {
+            fail("INVALID_SOURCE", "A JavaScript source record is required");
+            return {};
+        }
+        if (r->module < 0) {
+            r->module = static_cast<i64>(index.modules.arrayVal.size());
+            auto module = FV::makeObject();
+            module.set("owner", *address->findKey("owner"));
+            module.set("id", FV::makeString(std::string(r->id)));
+            module.set("revision", FV::makeInt(r->revision));
+            module.set("name", FV::makeString(std::string(r->name)));
+            module.set("text", r->source ? FV::makeString(*r->source) : FV::makeInt(r->sourceSlot));
+            index.modules.arrayVal.push_back(std::move(module));
+        }
+        return FV::makeInt(r->module);
+    }
+
+    FV binding(const FV* address) {
+        if (!address) return {};
+        if (stringAt(*address, "kind") == "record") {
+            auto* target = record(address);
+            if (!target) return {};
+            if (target->kind != "binding") {
+                fail("INVALID_BINDING", "Binding alias must reference an object, field or binding record");
+                return {};
+            }
+            address = ref(*target, target->data.findKey("target"));
+            if (!address) return {};
+        }
+        const auto kind = stringAt(*address, "kind");
+        if (kind == "field" || kind == "object") return *address;
+        fail("INVALID_BINDING", "Binding alias requires a typed object or field reference");
+        return {};
+    }
+
+    FV aliases(const ProgramRecord& r, bool imports) {
+        auto out = FV::makeObject();
+        const auto* input = r.data.findKey(imports ? "imports" : "bindings");
+        if (input) {
+            out.objectVal.reserve(input->objectVal.size());
+            for (const auto& [name, slot] : input->objectVal) {
+                if (!code.empty()) break;
+                const auto* address = ref(r, &slot);
+                out.objectVal.emplace_back(name, imports ? source(address) : binding(address));
+            }
+        }
+        return out;
+    }
+
+    FV resolve(const ProgramOwner& owner, ProgramRecord& r) {
+        Startup launch;
+        FV main, imports = FV::makeObject(), bindings = FV::makeObject(), params = FV::makeObject();
+        std::string signature;
+        if (owner.ambiguous) fail("AMBIGUOUS_OWNER", "Program owner is not unique");
+        else if (r.version != 1) fail("UNSUPPORTED_VERSION", "Unsupported Scene Control descriptor version");
+        else if (validateSceneControlDescriptor(r.data, launch, message) != ControlStatus::Ok)
+            code = "INVALID_DESCRIPTOR";
+        else {
+            main = source(ref(r, r.data.findKey("source")));
+            imports = aliases(r, true);
+            bindings = aliases(r, false);
+            if (code.empty()) {
+                // Preserve authored order and exact numeric values. Realm-specific
+                // module identities are attached by the ESM host after resolution.
+                Sha256 digest;
+                std::vector<u8> bytes;
+                const auto rev = FV::makeInt(r.revision);
+                for (const FV* item : std::array<const FV*,4>{&rev, &r.refs, &r.data, &bindings}) {
+                    bytes.clear();
+                    if (!hash::encodeFrameValue(*item, bytes)) {
+                        fail("INVALID_DESCRIPTOR", "Cannot encode program dependency");
+                        break;
+                    }
+                    digest.update(bytes);
+                }
+                signature = digest.hex();
+                if (auto* p = r.data.findKeyMut("params"); p && p->isObject()) params = std::move(*p);
+            }
+        }
+        auto plan = FV::makeObject();
+        plan.objectVal.reserve(13);
+        plan.set("owner", FV::makeString(owner.id));
+        plan.set("id", FV::makeString(std::string(r.id)));
+        plan.set("name", FV::makeString(std::string(r.name)));
+        plan.set("revision", FV::makeInt(r.revision));
+        plan.set("context", FV::makeString(std::string(launch.context)));
+        plan.set("ready", FV::makeBool(owner.enabled && launch.ready && code.empty()));
+        plan.set("signature", FV::makeString(std::move(signature)));
+        plan.set("source", std::move(main));
+        plan.set("imports", std::move(imports));
+        plan.set("bindings", std::move(bindings));
+        plan.set("params", std::move(params));
+        const bool disabled = code.empty() && !owner.enabled;
+        plan.set("availability", FV::makeString(disabled ? "disabled" : code.empty() ? "available" : "unavailable"));
+        if (disabled) fail("OWNER_DISABLED", "The program owner is disabled");
+        if (!code.empty()) {
+            auto error = FV::makeObject();
+            error.set("code", FV::makeString(std::string(code)));
+            error.set("message", FV::makeString(std::move(message)));
+            plan.set("error", std::move(error));
+        }
+        return plan;
+    }
+};
+
+FV ProgramIndex::collect() {
+    auto plans = FV::makeArray();
+    for (auto& group : owners) {
+        if (group.external) continue;
+        for (auto& r : group.rows)
+            if (r.control()) plans.arrayVal.push_back(ProgramResolver{*this, {}, {}}.resolve(group, r));
+    }
+    auto out = FV::makeObject();
+    out.set("ready", FV::makeBool(std::ranges::any_of(plans.arrayVal,
+            [](const FV& p) { return p.getBool("ready"); })));
+    out.set("plans", std::move(plans));
+    out.set("sources", std::move(modules));
     return out;
 }
 
-bool hasReadyProgram(const SceneStore& scene) {
-    for (const auto& [owner, env] : scene.authorData().all()) {
-        if (owner.isValid()) {
-            const auto eid = scene.findByGuid(owner);
-            if (!eid.isValid() || !scene.isAlive(eid) || !(scene.flags()[scene.toDense(eid)] & kEntityEnabled))
-                continue;
-        }
-        for (const auto& [id, record] : env.records) {
-            (void)id;
-            if (record.kind != "opaque" || record.format != "frame.scene-control" ||
-                record.payloadVersion != 1 || record.rawDataValue.empty()) continue;
-            FV data;
-            if (!hash::decodeFrameValue(record.rawDataValue, data)) continue;
-            Startup plan;
-            std::string error;
-            if (validateSceneControlDescriptor(data, plan, error) == ControlStatus::Ok && plan.ready)
-                return true;
+
+} // namespace
+
+// Web records carry source slots in place of JavaScript strings. Move only
+// the two dynamic fields used by the resolver. Names stay in the input.
+FV programPlans(FV& input) {
+    ProgramIndex index;
+    index.owners.reserve(input.arrayVal.size());
+    for (auto& owner : input.arrayVal) {
+        auto& row = owner.arrayVal;
+        if (row.size() != 4 || !row[0].isString() || !row[3].isArray()) return {};
+        auto& group = index.owner(row[0].strVal, row[1].boolVal, row[2].boolVal);
+        group.rows.reserve(group.rows.size() + row[3].arrayVal.size());
+        for (auto& item : row[3].arrayVal) {
+            ProgramRecord r;
+            r.id = stringAt(item, "id");
+            r.kind = stringAt(item, "kind");
+            r.name = stringAt(item, "name");
+            if (const auto* rev = item.findKey("revision")) asSafeInt(*rev, r.revision);
+            if (auto* payload = item.findKeyMut("payload")) {
+                if (r.kind == "source") {
+                    r.format = stringAt(*payload, "language");
+                    if (const auto* slot = payload->findKey("text")) asSafeInt(*slot, r.sourceSlot);
+                } else if (r.kind == "binding") {
+                    r.data = std::move(*payload);
+                } else {
+                    r.format = stringAt(*payload, "format");
+                    r.version = payload->getNumber("version");
+                    if (auto* data = payload->findKeyMut("data")) r.data = std::move(*data);
+                }
+            }
+            if (auto* refs = item.findKeyMut("refs")) r.refs = std::move(*refs);
+            group.add(std::move(r));
         }
     }
-    return false;
+    return index.collect();
+}
+
+FV programPlans(const SceneStore& scene) {
+    ProgramIndex index;
+    index.scene = &scene;
+    auto append = [&](std::string owner, const AuthorEnvelope* env, bool enabled) {
+        auto& group = index.owner(std::move(owner), enabled, false);
+        if (!env) return;
+        group.rows.reserve(env->records.size());
+        for (const auto* record : author::orderedAuthorRecords(*env)) {
+            ProgramRecord r;
+            r.id = record->id;
+            r.kind = record->kind;
+            r.name = record->name;
+            r.revision = static_cast<i64>(record->revision);
+            r.format = record->format;
+            r.version = record->payloadVersion;
+            if (r.kind == "source") r.source = &record->payload;
+            if (r.control() || r.kind == "binding") {
+                if (!author::readAuthorRefs(*record, r.refs)) r.refs = {};
+                if (!hash::decodeFrameValue(record->rawDataValue, r.data)) r.data = {};
+            }
+            group.add(std::move(r));
+        }
+    };
+    if (!scene.authorData().all().empty()) {
+        append("scene", scene.authorData().find({}), true);
+        std::vector<u32> slots;
+        for (const auto& [guid, env] : scene.authorData().all()) {
+            if (!guid.isValid() || env.records.empty()) continue;
+            const auto entity = scene.findByGuid(guid);
+            if (scene.isAlive(entity)) slots.push_back(scene.toDense(entity));
+        }
+        std::ranges::sort(slots);
+        for (auto i : slots) {
+            const auto& guid = scene.guids()[i];
+            append(guid.toHex(), scene.authorData().find(guid), (scene.flags()[i] & kEntityEnabled) != 0);
+        }
+    }
+    return index.collect();
 }
 
 } // namespace frame::editor::scene_control

@@ -675,6 +675,28 @@ export async function browserVirtualRowsChecks(page){
   const actual=await read();
   check('The released tag range contains every offscreen owner '+end,actual.length===ids.length&&ids.every((id,i)=>actual[i]===id+':0'),actual);
  }
+ const view=await page.locator('#obScroll').boundingBox(),tag=await page.locator(selector(first)).boundingBox();
+ const top=await page.evaluate(()=>$('obScroll').scrollTop);
+ const cx=view.x+view.width/2,cy=view.y+view.height/2;
+ const readScroll=()=>page.evaluate(async()=>{
+   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+   return {top:$('obScroll').scrollTop,exit:treeGesture?.scrollExit,queued:!!treeScrollFrame};
+ });
+ await page.mouse.move(tag.x+tag.width/2,tag.y+tag.height/2);
+ await page.mouse.down();
+ try{
+   await page.mouse.move(view.x-12,cy);
+   await page.mouse.move(cx,view.y+view.height+14);
+   const side=await readScroll();
+   check('A sideways tag exit cannot move the source list',side.exit===1&&side.top===top&&!side.queued,side);
+   await page.mouse.move(cx,cy);
+   await page.mouse.move(cx,view.y+view.height+14);
+   await page.waitForFunction(before=>document.getElementById('obScroll').scrollTop>before,top);
+   const scrolling=await readScroll();
+   check('A vertical exit after re-entry scrolls the projected list',scrolling.exit===2&&scrolling.top>top,scrolling);
+ }finally{await page.keyboard.press('Escape');await page.mouse.up();}
+ const stopped=await readScroll();
+ check('Cancellation retires the scroll frame',!stopped.queued&&stopped.exit===undefined,stopped);
  const horizontal=await page.evaluate(()=>{
   const ranges=[],w={width:256,rows:[
    {depth:10,n:{id:'a',name:'Left aligned',tags:new Array(3)}},

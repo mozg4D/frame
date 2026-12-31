@@ -320,7 +320,7 @@ def require_patch_drag_links(pc, web, objects, functions, exports, refs):
     entry = 'frame::app::SplineDragPreview::draw'
     dispatch = 'frame::render::Dx12SplinePatchGenerator::recordPlan'
     preview = 'frame::render::Dx12SplinePatchGenerator::recordPreview'
-    names = ['frame_wasm_fast_patch_' + op + '_v1' for op in ('jobs', 'edge', 'origin')]
+    names = ['frame_wasm_fast_patch_jobs_v1', 'frame_wasm_fast_patch_edge_v2', 'frame_wasm_fast_patch_origin_v1']
     if ({'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp',
          'visbuf_renderer.cpp', 'main.cpp'} - objects
             or {begin, update, start, entry, dispatch, origin} - pc or origin not in web
@@ -874,14 +874,14 @@ def require_u14a_codec_links(pc, web, objects, functions, exports, refs):
     needed_objs = {'procedural_plants.cpp', 'mesh_io.cpp', 'extra_io.cpp'}
     abis = ('frame_wasm_plant_foliage_shapes_v1',
             'frame_wasm_plant_garden_png_v1',
-            'frame_wasm_parse_mtl_v1',
+            'frame_wasm_obj_materials',
             'frame_wasm_write_indexed_mesh_v1')
     linked = functions & set(exports) & refs
     if (needed_objs - objects or not set(abis) <= linked):
         raise ValueError('Missing U14a plant foliage / MTL / PLY-VTK codec link evidence')
     return dict(wasmExports=list(abis),
-                desktopMtl='frame::io::parseMtlText' in pc,
-                wasmMtl='frame::io::parseMtlText' in web,
+                desktopMtl='frame::io::ObjMaterials::read' in pc,
+                wasmMtl='frame::io::ObjMaterials::read' in web,
                 desktopIndexed='frame::io::writeIndexedMeshVertices' in pc,
                 wasmIndexed='frame::io::writeIndexedMeshVertices' in web)
 
@@ -1018,6 +1018,8 @@ def require_material_edit_links(pc, web, objects, functions, exports, refs):
             'frame_wasm_material_tags_plan_v1',
             'frame_wasm_material_shelf_plan_v1',
             'frame_wasm_material_select_v1',
+            'frame_wasm_material_shortcut_v1',
+            'frame_wasm_material_insert_v1',
             'frame_wasm_appearance_report_v1',
             'frame_wasm_normal_map_settings_v1')
     needed_objs = {'material_edit.cpp', 'normal_map_kernel.cpp', 'scene_properties.cpp',
@@ -1753,7 +1755,7 @@ def link_report(registry, sources, desktop, wasm_dir):
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
     selection_abi = ['frame_wasm_order_selection_v1', 'frame_wasm_browser_click_v1', 'frame_wasm_write_selection_v1',
-                     'frame_wasm_browser_navigation_v1', 'frame_wasm_browser_drop_zone_v1', 'frame_wasm_browser_marquee_v1']
+                     'frame_wasm_browser_navigation_v1', 'frame_wasm_browser_drop_zone_v1', 'frame_wasm_browser_scroll_v1', 'frame_wasm_browser_marquee_v1']
     focus = 'frame::editor::selectionFocus'
     exchange = 'frame::SceneStore::exchangeSelection'
     if focus not in pc and exchange not in pc:

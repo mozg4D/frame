@@ -521,6 +521,43 @@ export async function materialShelfSelectionChecks(page){
  await page.keyboard.down('Control');
  try{await start();await page.mouse.move(next.x+12,my);await page.mouse.up();}finally{await page.keyboard.up('Control');}
  await expect('Ctrl marquee adds cards and keeps the original primary',[c,a,b],c,c);
+ const library=()=>page.evaluate(()=>materials.map(m=>m.uid));
+ const before=await library();
+ await page.keyboard.press('Control+c');
+ await page.keyboard.press('Control+d');
+ const duplicate=await library();
+ check('Duplicate inserts the entire ordered selection after slot zero',
+   duplicate.length===before.length+3&&duplicate.slice(4).join()===before.slice(1).join()&&
+   duplicate.slice(1,4).every(id=>!before.includes(id)),duplicate);
+ await expect('Duplicate selects the new contiguous shelf cards',[1,2,3],1,1);
+ await call('edit.history',{action:'undo'});
+ await expect('Undo restores the original order and marquee anchor',[c,a,b],c,c);
+ await call('edit.history',{action:'redo'});
+ await expect('Redo restores the duplicate selection',[1,2,3],1,1);
+ check('Redo preserves every material UID',(await library()).join()===duplicate.join(),await library());
+ await cards.first().hover();
+ await page.keyboard.press('Delete');
+ check('Delete removes the batch without removing a former active slot',(await library()).join()===before.join(),await library());
+ await page.keyboard.press('Delete');
+ await page.keyboard.press('Control+d');
+ check('Empty selection Delete and Duplicate are no-ops',(await library()).join()===before.join(),await library());
+ await call('edit.history',{action:'undo'});
+ await expect('Undo after two no-ops restores the initial deleted batch',[1,2,3],1,1);
+ await call('edit.history',{action:'redo'});
+ await page.keyboard.press('Control+v');
+ await expect('Paste selects all three captured cards',[1,2,3],1,1);
+ const pasted=await library();
+ check('Paste creates new UIDs in one batch',pasted.length===duplicate.length&&pasted.slice(1,4).every(id=>!duplicate.includes(id)),pasted);
+ await page.keyboard.press('Control+a');
+ const visible=await cards.evaluateAll(list=>list.map(card=>+card.dataset.material));
+ await expect('Ctrl+A selects only editable shelf cards',visible,1,1);
+ const input=cards.first().locator('input');
+ await input.dblclick();
+ await input.fill('Temporary');
+ await input.press('Control+d');
+ check('Inline rename never dispatches Duplicate',await input.evaluate(i=>!i.readOnly&&i.value==='Temporary')&&
+   (await library()).join()===pasted.join(),await library());
+ await input.press('Escape');
  return {pass:true,checks};
 }
 

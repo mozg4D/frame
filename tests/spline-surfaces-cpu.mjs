@@ -32,7 +32,7 @@ function historyRuntime(html,data,initialKeys=null){
  const frameSessionHistory=(op,opts)=>{const r=globalThis.frameWasm.editorSessionHistory(sess,op,opts);frameApplySessionEvictions(r.evicted);return r;};
  const c={nodes:[{id:'source',nativeHash:'source-hash',type:'spline',params:{},tags:[],splineData:data}],
   window:{},FrameWasmCore,frameWasm:FrameWasmCore,frameLastHistorySerial:0,FrameHash,frameValueKey:FrameHash.values.key,framePruneRemovedMaterials:noop,framePruneTextureCards:noop,FrameAuthorData:author,FrameMorph:{historyState:()=>null,restoreEditor:noop},FramePluginRecords:{bytes:()=>0,collect:noop,replacer:(_k,v)=>v,reviver:(_k,v)=>v},
-  timelineFrame:0,timelineTotal:100,selected:new Set(),focusId:null,selectedTag:null,selectedTags:new Set(),activeMaterial:0,selectedMaterials:new Set(),materials:[],frameChangedMaterials:new Set(),
+  timelineFrame:0,timelineTotal:100,selected:new Set(),focusId:null,selectedTag:null,selectedTags:new Set(),activeMaterial:0,materialAnchor:0,selectedMaterials:new Set(),materials:[],frameChangedMaterials:new Set(),
   frameSerializeChannels:()=>[],frameRestoreChannels:noop,frameChannelSelection:[],frameChannels:new Map(),frameTarget:()=>null,frameIsPLAPath:()=>false,frameGetTrack:()=>null,
   textureImages:new Map(),materialThumbnails:new Map(),renderMaterials:noop,render:noop,syncMaterial:noop,frameEvaluateAnimation:noop,frameRefreshAnimationUI:noop,
   FramePlugins:{dispatch:noop},frameSyncMaterials:noop,frameSelectEngineObjects:noop,$:()=>({dataset:{elementMode:'vertex'}}),
@@ -302,6 +302,26 @@ const entries=Object.keys(data.segments);
   const fake=Array.from({length:100},(_,i)=>({i,length:512*1024}));
   for(const token of fake)sample(data,edge,token,info('patch'));
   assert.deepEqual([...cache.keys()],fake.slice(-7),'Eviction keeps the newest rows across repeated turnover');
+}
+// A CAD edit uploads the exact knots already used by its live display.
+{
+  const core=globalThis.frameWasm,id=entries[0],count=11;
+  const display=core.fastPatchEdge(data,id,count,1),calls=[],writes=[];
+  const refresh=Function('FrameWasmCore',extractFunction(html,'cadRefreshKnots')+';return cadRefreshKnots;')({
+    fastPatchEdge(...args){calls.push(args[1]);return core.fastPatchEdge(...args);}
+  });
+  const gpu={device:{queue:{writeBuffer:(_,start,row)=>writes.push([start,Array.from(row)])}}};
+  const fp={data,cageVertIds:ids,cageEdgeIds:[id]},edges=Uint32Array.of(0);
+  const lod={edgeSubdivs:Uint32Array.of(count),edgeVertOffset:Uint32Array.of(ids.length),aliasCount:8,
+    parameters:new Float64Array(count-1),knotCount:count-1};
+  refresh(gpu,fp,lod,{edges,samples:new Map([[id,display]])});
+  assert.deepEqual(calls,[]);
+  const knots=display.slice(1,-1).map(p=>p.t);
+  assert.deepEqual(Array.from(lod.parameters),Array.from(knots));
+  assert.deepEqual(writes[0],[8*16+8,Array.from(Float32Array.from(knots))]);
+  refresh(gpu,fp,lod,{edges});
+  assert.deepEqual(calls,[id]);
+  assert.deepEqual(writes[1],writes[0],'The controls-only path emits exactly the same GPU rows');
 }
 const samples=new Map(entries.map(id=>[id,K.sampleSplineSegment(data,id)]));
 const before=structuredClone(samples);

@@ -292,7 +292,7 @@ RETIRED = [
     ('U14a', WEB, 'function broadGenerator(salt) {', 'Duplicate JS broad deciduous foliage generator retired in favor of C++23 frame_wasm_plant_foliage_shapes_v1'),
     ('U14a', WEB, 'function needlePatches(variant,day,density,slender,thickness) {', 'Duplicate JS conifer needle foliage generator retired in favor of C++23 frame_wasm_plant_foliage_shapes_v1'),
     ('U14a', WEB, 'function blade(a,b,width,curve,base,tip){', 'Duplicate JS OffscreenCanvas garden foliage rasterizer retired in favor of C++23 frame_wasm_plant_garden_png_v1'),
-    ('U14a', WEB, "else if(kind==='Ke'&&parts.length>=3)", 'Duplicate JS Wavefront MTL parser retired in favor of C++23 parseMtlText / frame_wasm_parse_mtl_v1'),
+    ('U14a', WEB, "else if(kind==='Ke'&&parts.length>=3)", 'Duplicate JS Wavefront MTL parser retired in favor of C++23 ObjMaterials::read / frame_wasm_obj_materials'),
     ('U14a', WEB, 'property list uchar uint vertex_indices', 'Duplicate JS binary PLY/VTK header and geometry packer retired in favor of C++23 frame_wasm_write_indexed_mesh_v1'),
     ('U14a', 'native/wasm/wasm_document_api.cpp', 'void normalizeJsNumericArgs(', 'Duplicate WASM recursive numeric normalizer unified into portable frame::hash::normalizeNumericKindsToDouble'),
     ('U13b', 'native/src/editor/history_edit.hpp', 'class JournalLedger {', 'Dual-ledger JournalLedger retired in favor of SceneStore::HistoryJournal<HistoryEntry>'),

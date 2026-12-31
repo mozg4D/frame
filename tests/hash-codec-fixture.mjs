@@ -10,4 +10,4 @@ export const codecSource=extractBetween(html,'function createFrameHashCodec(){',
 export const H=Function(codecSource+'\nreturn createFrameHashCodec();')();
 H.attachWasm(fvWasm);
 export const FrameValue=H.values;
-export const keySource=extractFunction(html,'frameValueKey')+'\n'+extractFunction(html,'frameSplineControlKey')+'\n'+extractFunction(html,'frameSplineSegmentKey')+'\n';
+export const keySource=extractFunction(html,'frameValueKey')+'\n'+extractFunction(html,'frameSplineControlKey')+'\n'+extractFunction(html,'frameSplineDisplayCount')+'\n'+extractFunction(html,'frameSplineSegmentKey')+'\n';

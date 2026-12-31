@@ -469,7 +469,7 @@ class InventoryTests(unittest.TestCase):
                             'frame::render::Dx12SplinePatchGenerator::recordPlan'}
         objects = {'fast_patch_topology.cpp', 'rmf_ribbon_plan.cpp', 'gpu_spline_patch.cpp', 'scene_evaluation.cpp',
                    'visbuf_renderer.cpp', 'main.cpp'}
-        abi = {'frame_wasm_fast_patch_' + name + '_v1' for name in ('jobs', 'edge', 'origin')}
+        abi = {'frame_wasm_fast_patch_jobs_v1', 'frame_wasm_fast_patch_edge_v2', 'frame_wasm_fast_patch_origin_v1'}
         args = [pc, calculators, objects, abi, abi, abi]
         proof = require_patch_drag_links(*args)
         self.assertEqual(set(proof), {'patchIncidence', 'patchSampling', 'patchOrigin'})
@@ -1071,6 +1071,8 @@ class InventoryTests(unittest.TestCase):
                     'frame_wasm_material_tags_plan_v1',
                     'frame_wasm_material_shelf_plan_v1',
                     'frame_wasm_material_select_v1',
+                    'frame_wasm_material_shortcut_v1',
+                    'frame_wasm_material_insert_v1',
                     'frame_wasm_appearance_report_v1',
                     'frame_wasm_normal_map_settings_v1']
         proof = require_material_edit_links(mat_pc, mat_web, mat_objs, set(mat_abis), mat_abis, set(mat_abis))

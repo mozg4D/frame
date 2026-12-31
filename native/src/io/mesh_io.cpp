@@ -119,15 +119,16 @@ void rgbToFrameHsl(f32 r, f32 g, f32 b, f64& outH, f64& outS, f64& outL) {
 }
 
 #ifndef __EMSCRIPTEN__
-bool parseMtlFile(const ImportFiles& files, const std::filesystem::path& mtlPath,
-                  SceneStore& scene,
-                  std::unordered_map<std::string, u32>& outMatByName,
-                  u32& outAddedMats) {
+void readMtlFile(const ImportFiles& files, std::string_view library, SceneStore& scene,
+                 ObjMaterials& catalog, std::vector<u32>& materialIds) {
+    std::filesystem::path mtlPath;
     std::string text;
-    if (!readFileBytes(mtlPath, text, nullptr, &files)) return false;
-    std::vector<ParsedMtlMaterial> parsed;
-    parseMtlText(text, parsed);
-    for (const auto& pm : parsed) {
+    if (!resolveSafeRelativePath(files.directory, library, mtlPath) ||
+        !readFileBytes(mtlPath, text, nullptr, &files)) return;
+    const size_t first = catalog.size();
+    catalog.read(text, library);
+    for (size_t i = first; i < catalog.size(); ++i) {
+        const auto& pm = catalog[i];
         MaterialRecord curMat{};
         curMat.name = pm.name;
         curMat.uid = nextImportGuid();
@@ -146,7 +147,7 @@ bool parseMtlFile(const ImportFiles& files, const std::filesystem::path& mtlPath
             TextureAssetRecord asset{};
             asset.uid = nextImportGuid();
             std::filesystem::path safeMapPath;
-            if (resolveSafeRelativePath(mtlPath.parent_path(), rel, safeMapPath)) {
+            if (resolveSafeRelativePath(files.directory, rel, safeMapPath)) {
                 std::error_code ec;
                 const auto relative = std::filesystem::relative(safeMapPath, files.directory, ec);
                 if (!ec) asset.path = pathToUtf8(relative);
@@ -156,18 +157,15 @@ bool parseMtlFile(const ImportFiles& files, const std::filesystem::path& mtlPath
             curMat.mapAssets[slot] = ai;
             curMat.mapGuids[slot] = scene.textureAssets()[ai].uid;
         }
-        const u32 idx = scene.addMaterial(curMat);
-        outMatByName[pm.name] = idx;
-        ++outAddedMats;
+        materialIds.push_back(scene.addMaterial(curMat));
     }
-    return true;
 }
 #endif
 
 } // namespace
 
-void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
-    out.clear();
+void ObjMaterials::read(std::string_view text, std::string_view library) {
+    const size_t first = records.size();
     auto clamp01 = [](f64 v) -> f64 {
         return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.0;
     };
@@ -181,8 +179,13 @@ void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
 
     auto flush = [&]() {
         if (!cur.active || cur.name.empty()) return;
-        ParsedMtlMaterial m{};
-        m.name = cur.name;
+        const auto index = static_cast<u32>(records.size());
+        auto& m = records.emplace_back();
+        m.name = std::move(cur.name);
+        // Later definitions override names in their own file. Earlier
+        // libraries win when two different files define the same name.
+        auto [it, inserted] = named.try_emplace(m.name, index);
+        if (!inserted && it->second >= first) it->second = index;
         rgbToFrameHsl(static_cast<f32>(clamp01(cur.kd[0])),
                       static_cast<f32>(clamp01(cur.kd[1])),
                       static_cast<f32>(clamp01(cur.kd[2])),
@@ -194,7 +197,6 @@ void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
         m.ior   = cur.ior;
         m.alphaMode = (cur.opac > 0.0) ? 3u : 1u;
         m.mapPaths = std::move(cur.mapPaths);
-        out.push_back(std::move(m));
     };
 
     WavefrontReader reader(text);
@@ -249,12 +251,38 @@ void parseMtlText(std::string_view text, std::vector<ParsedMtlMaterial>& out) {
         } else {
             for (u32 slot = 0; slot < kMapSlotCount; ++slot) {
                 if (kind != objMapKeys[slot] && !(slot == kMapNormal && (kind == "map_Bump" || kind == "bump"))) continue;
-                cur.mapPaths[slot] = reader.mapPath();
+                cur.mapPaths[slot] = wavefrontAssetPath(reader.mapPath(), library);
                 break;
             }
         }
     }
     flush();
+}
+
+ObjAppearance ObjMaterials::bind(const PolygonInput& input, size_t& cursor, size_t first, size_t past) const {
+    ObjAppearance plan;
+    if (named.empty()) return plan;
+    std::unordered_map<u32, u32> slots;
+    size_t covered = 0;
+    for (; cursor < input.ranges.size(); ++cursor) {
+        const auto& span = input.ranges[cursor];
+        if (span.start >= past) break;
+        const size_t end = size_t(span.start) + span.count;
+        const auto def = named.find(input.text(span.material));
+        if (def != named.end() && end > first) {
+            auto [it, inserted] = slots.try_emplace(def->second, static_cast<u32>(plan.used.size()));
+            if (inserted) plan.used.push_back(def->second);
+            const size_t start = std::max(first, size_t(span.start)), count = std::min(end, past) - start;
+            plan.ranges.push_back({static_cast<u32>(start - first), static_cast<u32>(count), it->second});
+            covered += count;
+        }
+        if (end > past) break;
+    }
+    if (plan.used.size() == 1 && covered == past - first) {
+        plan.base = 0;
+        plan.ranges.clear();
+    }
+    return plan;
 }
 
 // =============================================================================
@@ -532,18 +560,15 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
     PolygonInput input;
     if (!parseObj(bytes, mmToSceneScale, input, outError)) return false;
     auto malformed = [&](const char* reason) { if (outError) *outError = reason; return false; };
-    std::unordered_map<std::string, u32> matByName;
-    u32 addedMats = 0;
+    ObjMaterials catalog;
+    std::vector<u32> materialIds;
     // Parsing/validation above never mutates the loaded document.
     if (!merge) { scene.clear(); meshes.clear(); }
     const size_t texBefore  = merge ? scene.textureAssets().size() : 0u;
     const size_t matsBefore = merge ? scene.materials().size() : 0u;
 #ifndef __EMSCRIPTEN__
-    if (files) for (const auto ref : input.libraries) {
-        std::filesystem::path path;
-        if (resolveSafeRelativePath(files->directory, input.text(ref), path))
-            parseMtlFile(*files, path, scene, matByName, addedMats);
-    }
+    if (files) for (const auto ref : input.libraries)
+        readMtlFile(*files, input.text(ref), scene, catalog, materialIds);
 #else
     (void)files;
 #endif
@@ -604,28 +629,16 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
             }
         }
 
-        // Bind contiguous material spans without storing a name per triangle.
-        u32 baseMatId = kInvalidU32;
-        MaterialSlotMap slots;
-        const size_t startTri = part.first / 3u, endTri = end / 3u;
-        for (; rangeCursor < input.ranges.size(); ++rangeCursor) {
-            const auto& r = input.ranges[rangeCursor];
-            if (r.start >= endTri) break;
-            const size_t past = size_t(r.start) + r.count;
-            const auto it = matByName.find(std::string(input.text(r.material)));
-            if (it != matByName.end()) {
-                if (baseMatId == kInvalidU32) baseMatId = it->second;
-                if (cm.triMaterialIds.empty()) cm.triMaterialIds.resize(triCount);
-                const auto slot = cm.materialSlot(it->second, slots);
+        const auto appearance = catalog.bind(input, rangeCursor, part.first / 3u, end / 3u);
+        const auto baseMatId = appearance.base == kInvalidU32 ? kInvalidU32 : materialIds[appearance.used[appearance.base]];
+        if (!appearance.ranges.empty()) {
+            MaterialSlotMap slots;
+            cm.triMaterialIds.resize(triCount);
+            for (const auto& range : appearance.ranges) {
+                const auto slot = cm.materialSlot(materialIds[appearance.used[range.material]], slots);
                 if (!slot) return malformed("Invalid OBJ material");
-                const auto first = std::max(startTri, size_t(r.start)), stop = std::min(endTri, past);
-                if (first < stop) cm.triMaterialIds.fill(first - startTri, stop - first, slot);
+                cm.triMaterialIds.fill(range.start, range.count, slot);
             }
-            if (past > endTri) break;
-        }
-        if (slots.size() < 2) {
-            cm.triMaterialIds.clear();
-            cm.materialPalette.clear();
         }
         const auto uvs = part.hasUv ? std::span<const Vec2f>(input.uv).subspan(part.first, end - part.first)
                                     : std::span<const Vec2f>{};
@@ -662,7 +675,7 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
 
     if (merge && !mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
     scene.evaluateHierarchy(jobs);
-    outResult.importedMaterials = addedMats;
+    outResult.importedMaterials = static_cast<u32>(materialIds.size());
     return true;
 }
 
@@ -719,31 +732,41 @@ bool exportSceneToObjText(const SceneStore& scene,
     if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
     if (occs.empty()) return false;
 
-    auto sanitizeObjIdent = [](std::string_view raw, const std::string& fallback) -> std::string {
-        std::string out;
-        out.reserve(raw.size());
-        for (char c : raw) {
-            if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.') out.push_back(c);
-            else if (c == ' ' || c == '\t') out.push_back('_');
+    auto sanitizeObjIdent = [](std::string_view raw, const std::string& fallback) {
+        // Preserve UTF-8 names, including spaces. Neither comment delimiters
+        // nor line continuation characters can be emitted in an identifier.
+        const size_t first = raw.find_first_not_of(" \t");
+        if (first == raw.npos) return fallback;
+        std::string out(raw.substr(first, raw.find_last_not_of(" \t") - first + 1u));
+        for (char& c : out) {
+            const auto byte = static_cast<unsigned char>(c);
+            if (byte < 0x20u || byte == 0x7fu || c == '#' || c == '\\') c = '_';
         }
-        return out.empty() ? fallback : out;
+        return out;
     };
 
     std::vector<std::string> matNames(scene.materials().size());
     std::unordered_map<std::string, u32> matNameCounts;
     for (size_t i = 0; i < scene.materials().size(); ++i) {
         std::string base = sanitizeObjIdent(scene.materials()[i].name, "mat_" + std::to_string(i));
-        u32& cnt = matNameCounts[base];
-        matNames[i] = (cnt == 0) ? base : (base + "_" + std::to_string(cnt));
-        ++cnt;
+        auto [it, inserted] = matNameCounts.try_emplace(base, 1u);
+        if (inserted) matNames[i] = std::move(base);
+        else {
+            auto& suffix = it->second;
+            do matNames[i] = base + "_" + std::to_string(suffix++);
+            while (!matNameCounts.try_emplace(matNames[i], 1u).second);
+        }
     }
 
-    auto sanitizeDirectiveToken = [](std::string_view raw) -> std::string {
+    auto wavefrontPathToken = [](std::string_view raw) {
         std::string out;
         out.reserve(raw.size());
-        for (char c : raw) {
-            const unsigned char uc = static_cast<unsigned char>(c);
-            out.push_back((uc < 0x20u || uc == 0x7Fu) ? '_' : c);
+        for (const unsigned char c : raw) {
+            if (c == '#') out += "%23";
+            else if (c == '%') out += "%25";
+            else if (c == '-' && out.empty()) out += "%2D";
+            else if (c == ' ' && out.empty()) out += "%20";
+            else out.push_back((c < 0x20u || c == 0x7fu) ? '_' : static_cast<char>(c));
         }
         return out;
     };
@@ -751,7 +774,7 @@ bool exportSceneToObjText(const SceneStore& scene,
     std::ostringstream obj;
     obj << std::setprecision(std::numeric_limits<f64>::max_digits10);
     obj << "# Frame Native OBJ Export (mm)\n";
-    if (!mtlFileName.empty()) obj << "mtllib " << sanitizeDirectiveToken(mtlFileName) << "\n";
+    if (!mtlFileName.empty()) obj << "mtllib " << wavefrontPathToken(mtlFileName) << "\n";
 
     if (outMtlText) {
         std::ostringstream mtl;
@@ -772,7 +795,7 @@ bool exportSceneToObjText(const SceneStore& scene,
                     const auto& asset = scene.textureAssets()[assetId];
                     const std::string path = asset.encodedBytes.empty() || mtlFileName.empty()
                         ? asset.path : objTextureName(asset, assetId, mtlFileName);
-                    if (!path.empty()) mtl << objMapKeys[slot] << ' ' << sanitizeDirectiveToken(path) << "\n";
+                    if (!path.empty()) mtl << objMapKeys[slot] << ' ' << wavefrontPathToken(path) << "\n";
                 }
             }
             mtl << "\n";

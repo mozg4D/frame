@@ -226,7 +226,6 @@ struct EdgeArcSample {
     f64 t = 0.0;
     f64 bezierT = 0.0;
     Vec3d position{};
-    Vec3d exactTangent{};
 };
 
 // Project the outer contour and interior holes onto the dominant plane.
@@ -268,7 +267,6 @@ struct CadEdgeSampler {
     EdgeArcSample sample(f64 t, bool planarRing = false) const;
 };
 void cadEdgeSamples(Vec3d a, Vec3d b, Vec3d ha, Vec3d hb, f64 angle, u32 count, std::vector<EdgeArcSample>& out);
-void cadEdgeSamples(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<EdgeArcSample>& out);
 void organicEdgeSamples(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const Vec3d& hb, u32 n, std::vector<EdgeArcSample>& out);
 
 } // namespace frame::fast_patch

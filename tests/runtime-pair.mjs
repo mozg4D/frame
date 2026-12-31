@@ -1583,7 +1583,8 @@ try {
       return await call('diagnostics.mesh', { id: u.hash, geometry: true });
     };
     const [wUnite, nUnite] = await Promise.all([runUnite(web), runUnite(native)]);
-    assert.ok(wUnite.triangles > 100 && nUnite.triangles > 100, `Unite non-empty (${wUnite.triangles}, ${nUnite.triangles})`);
+    assert.equal(wUnite.triangles,600,'Full planar parent traversal on the paired cube scene');
+    assert.ok(Math.abs(wUnite.signedVolume - 1500000) < 100,'Unite cube analytic volume in cubic millimetres');
     assert.equal(wUnite.triangles, nUnite.triangles, `Unite cubes triangle count parity (${wUnite.triangles} vs ${nUnite.triangles})`);
     for (const k of ['min', 'max']) {
       assert.ok(wUnite.bounds[k].every((v, i) => Math.abs(v - nUnite.bounds[k][i]) < 0.01),

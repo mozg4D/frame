@@ -249,13 +249,15 @@ def public_rows(scan, sources, registry):
             'U5', 'shared')
     for name in ('material.create', 'material.assign', 'material.remove'):
         add(name, 'portable material shelf and inheritance',
-            locate(sources, 'editor/material_edit.cpp', 'ShelfFocus selectShelf(', 'void planMaterialAliases(', 'bool shouldAutoSplitMaterial(',
+            locate(sources, 'editor/material_edit.cpp', 'ShelfCommand shelfShortcut(', 'ShelfInsert shelfInsert(',
+                   'ShelfFocus selectShelf(', 'void planMaterialAliases(', 'bool shouldAutoSplitMaterial(',
                    'void planMaterialCleanup(', 'void resolveEffectiveMaterialChains(') +
             locate(sources, 'scene/scene_store.cpp', 'editor::material::shouldAutoSplitMaterial(') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_shelf_plan_v1(', 'frame_wasm_material_select_v1(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_material_shelf_plan_v1(', 'frame_wasm_material_select_v1(',
+                   'frame_wasm_material_shortcut_v1(', 'frame_wasm_material_insert_v1(') +
             locate(sources, WEB, 'FrameWasmCore.materialAliases(', 'FrameWasmCore.materialShouldAutoSplit(',
                    'FrameWasmCore.materialCleanupPlan(', 'FrameWasmCore.resolveEffectiveMaterials(', 'ex.frame_wasm_material_shelf_plan_v1(',
-                   'ex.frame_wasm_material_select_v1('),
+                   'ex.frame_wasm_material_select_v1(', 'ex.frame_wasm_material_shortcut_v1(', 'ex.frame_wasm_material_insert_v1('),
             'Share material alias deduplication, auto-split policy, unused cleanup and own->replica->inherited precedence with cycle safety.',
             'U5', 'shared')
     for name in ('material.assign', 'material.surfaces', 'diagnostics.materials'):
@@ -833,15 +835,16 @@ def public_rows(scan, sources, registry):
         add(name, 'portable Scene Control commands, surface layout and descriptors',
             locate(sources, 'editor/scene_control_contract.cpp', 'OverlayRect computeOverlayRect(',
                    'ControlStatus validateSurfaceOptions(', 'ControlStatus validateControlCommand(',
-                   'ControlStatus validateSceneControlDescriptor(', 'bool hasReadyProgram(', 'FV descriptorPlan(') +
+                   'ControlStatus validateSceneControlDescriptor(', 'FV ProgramIndex::collect(', 'FV programPlans(const SceneStore&', 'FV programPlans(FV&') +
             locate(sources, 'editor/frame_ai_collaboration.cpp', 'scene_control::validateControlCommand(') +
             locate(sources, 'ui/scene_control_host.cpp', 'computeOverlayRect(cfg, vpW, vpH,',
-                   'editor::scene_control::descriptorPlan(*data)') +
+                   'appendFrameValueJson(programs, catalog, true)') +
+            locate(sources, 'app_frame/main.cpp', 'editor::scene_control::programPlans(scene)') +
             locate(sources, 'native/wasm/wasm_u9_data_api.cpp', 'frame_wasm_scene_control_v1(') +
             locate(sources, WEB, 'globalThis.frameWasm.sceneControl(1,',
                    'globalThis.frameWasm.sceneControl(2,', 'globalThis.frameWasm.sceneControl(3,',
                    'ex.frame_wasm_scene_control_v1('),
-            'Validate panel and surface commands, overlay layout and program descriptors. The embedded script retains completed jobs in both hosts.',
+            'Validate commands and overlay layout. Resolve program owners, source dependencies, aliases, bindings and startup in C++ before invoking the ESM host.',
             'U9', 'shared')
     for name in ('fields.list', 'fields.read', 'fields.readBatch', 'fields.write'):
         add(name, 'portable batched field descriptor projection',
@@ -1233,11 +1236,11 @@ def public_rows(scan, sources, registry):
     add('Spline control drag', 'portable patch edge sampling',
         locate(sources, patch_file, 'cadEdgeKnots(Vec3d', 'EdgeArcSample CadEdgeSampler::sample(', 'void sampleCadKnots(', 'void cadEdgeSamples(Vec3d', 'void organicEdgeSamples(') +
         locate(sources, ribbon, 'bool RmfRibbonDrag::update(', 'fast_patch::cadEdgeSamples(', 'fast_patch::organicEdgeSamples(') +
-        locate(sources, wire, 'frame_wasm_fast_patch_edge_v1(', 'cadEdgeKnots(pts[0]', 'curve.sample(knots[i]', 'organicEdgeSamples(pts[0]') +
-        locate(sources, WEB, 'ex.frame_wasm_fast_patch_edge_v1(', 'FrameWasmCore.fastPatchEdge(data,id,n)',
-               'FrameWasmCore.fastPatchEdge(data,id,count,organic?2:1,patchInfo.plan)',
+        locate(sources, wire, 'frame_wasm_fast_patch_edge_v2(', 'cadEdgeKnots(pts[0]', 'curve.sample(knots[i]', 'organicEdgeSamples(pts[0]') +
+        locate(sources, WEB, 'ex.frame_wasm_fast_patch_edge_v2(', 'FrameWasmCore.fastPatchEdge(data,id,n)',
+               'FrameWasmCore.fastPatchEdge(data,id,frameSplineDisplayCount(patchInfo,id)',
                'FrameWasmCore.fastPatchEdge(data,id,end-at+1,4,parameters,at)'),
-        'Share compiled CAD and planar Extrude knots on first display, resample held edits and evaluate Organic boundaries.', 'U3', 'shared')
+        'Share compiled CAD and planar Extrude knots on first display, reuse live CAD rows for GPU updates and evaluate Organic boundaries.', 'U3', 'shared')
     add('Spline control drag', 'portable patch control origin',
         locate(sources, patch_file, 'bool controlOrigin(') +
         locate(sources, 'scene/scene_evaluation.cpp', 'fast_patch::controlOrigin(') +
@@ -1405,13 +1408,13 @@ def public_rows(scan, sources, registry):
             'Project group and Target branches in the owning command. Share ordered sources and bounds with inspection.',
             'U2.2', 'shared')
     add('scene.select', 'portable object selection and focus', locate(sources, 'editor/ungroup.cpp', 'SelectionPlan orderSelection(',
-               'BrowserClick browserClick(', 'BrowserNavigation navigateBrowser(', 'BrowserMarquee::clip(', 'i32 browserDropZone(') +
+               'BrowserClick browserClick(', 'BrowserNavigation navigateBrowser(', 'BrowserMarquee::clip(', 'i32 browserDropZone(', 'BrowserScroll browserScroll(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::orderSelection(rows, toggle)') +
         locate(sources, 'editor/frame_ai_tools.cpp', 'scene.selectObjectRows(', 'objectSelectionValue(', 'primaryHash(scene)') +
         locate(sources, 'ui/editor_ui_frame.cpp', 'scene.selectObjectRows(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_order_selection_v1(', 'frame_wasm_browser_click_v1(',
-               'frame_wasm_browser_navigation_v1(', 'frame_wasm_browser_drop_zone_v1(', 'frame_wasm_browser_marquee_v1(') +
-        locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.browserClick(', 'frameWasm.browserMarquee(', 'function selectionInfo()'),
+               'frame_wasm_browser_navigation_v1(', 'frame_wasm_browser_drop_zone_v1(', 'frame_wasm_browser_scroll_v1(', 'frame_wasm_browser_marquee_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.browserClick(', 'frameWasm.browserMarquee(', 'frameWasm.browserScroll(', 'function selectionInfo()'),
         'Order requested objects by authored row. Keep primary focus independent of that order through API and Browser clicks.',
         'U2.2', 'shared')
     add('scene.select', 'portable component selection and mode switching',

@@ -164,9 +164,9 @@ async function transferFault(paste, fault, populated = false) {
       if (fault === 'flush') throw failed;
     }},
     nativeDecodePlan:()=>plan, nativeIOStart:none, nativeIOEnd:none, cameraConfig:none,
-    captureMergeAppearance:()=>({selectedMaterials:[]}), restoreMergeAppearance:none, releaseMergeAppearance:none,
+    captureMergeAppearance:()=>({materialAnchor:0,selectedMaterials:[]}), restoreMergeAppearance:none, releaseMergeAppearance:none,
     frameInstallMaterialState:none, appearanceLibrary:none, uploadPolygonSets:none, status:{},
-    activeMaterial:0, selectedMaterials:new Set(), syncMaterials:none, renderMaterials:none,
+    activeMaterial:0, materialAnchor:0, selectedMaterials:new Set(), syncMaterials:none, renderMaterials:none,
     syncMaterial:none, refreshMaterialOwners:none, draw:none, editError:err=>diagnostics.push(err),
     window:{frameDocumentation:{get:()=>({text:''}),importText:none}}, FrameDocumentation:{merge:()=>''},
     nativeSceneStats(){if(fault==='stats')throw failed;},lastImportReport:null};

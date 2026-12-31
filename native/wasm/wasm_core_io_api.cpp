@@ -1992,6 +1992,15 @@ FRAME_WASM_EXPORT i32 frame_wasm_browser_drop_zone_v1(double offset, double heig
     return editor::browserDropZone(offset, height, children != 0);
 }
 
+FRAME_WASM_EXPORT const editor::BrowserScroll* frame_wasm_browser_scroll_v1(
+    u32 exit, double prevX, double prevY, double x, double y,
+    double width, double height, double elapsed, double position, double maximum) {
+    static_assert(sizeof(editor::BrowserScroll) == 16);
+    static editor::BrowserScroll step;
+    step = editor::browserScroll(exit, prevX, prevY, x, y, width, height, elapsed, position, maximum);
+    return &step;
+}
+
 // For each mounted row, replace width/pan/tag-count with hit/first/after.
 // Coordinates are relative to the actual clipped browser viewport.
 FRAME_WASM_EXPORT uint32_t frame_wasm_browser_marquee_v1(
@@ -3521,12 +3530,37 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_tags_plan_v1(uint32_t op, const u
     return 0u;
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_material_shortcut_v1(u32 key, u32 ctrl, u32 active, u32 hovered) {
+    return static_cast<u32>(editor::material::shelfShortcut(key, ctrl != 0, active != 0, hovered != 0));
+}
+
+// One borrowed packet [first slot, null-separated ASCII names]. A u64 suffix
+// requires at most 20 digits, plus "mat" and the separator.
+FRAME_WASM_EXPORT uint32_t frame_wasm_material_insert_v1(u32* data, u32 count, u32 requested,
+                                                       double serial, u32 amount) {
+    if (!amount || amount > kInvalidU32 - count || !std::isfinite(serial) || serial < 0 ||
+        serial >= 0x1p64 || serial != std::trunc(serial) ||
+        !readableRange(data, 4 + 24 * u64(amount), 1, alignof(u32))) return kInvalidU32;
+    const auto plan = editor::material::shelfInsert(count, requested, static_cast<u64>(serial));
+    *data = plan.first;
+    auto* begin = reinterpret_cast<char*>(data + 1);
+    auto* next = begin;
+    for (u32 i = 0; i < amount; ++i) {
+        const auto name = plan.name(i);
+        if (i) *next++ = 0;
+        std::memcpy(next, name.data(), name.size());
+        next += name.size();
+    }
+    return static_cast<u32>(next - begin);
+}
+
 // Caller owns [active, anchor, ordered material slots...] with room for all cards.
 FRAME_WASM_EXPORT uint32_t frame_wasm_material_select_v1(
     u32* data, u32 count, u32 hidden, u32 length, u32 clicked, u32 shift, u32 ctrl,
     u32 columns, double left, double top, double cardWidth, double cardHeight,
-    double x, double y, double px, double py, double width, double height) {
-    if (length > count || !readableRange(data, u64(count) + 2u, sizeof(u32), alignof(u32)) ||
+    double x, double y, double px, double py, double width, double height, u32 scope) {
+    if (scope > static_cast<u32>(editor::material::ShelfScope::All) ||
+        length > count || !readableRange(data, u64(count) + 2u, sizeof(u32), alignof(u32)) ||
         (clicked != kInvalidU32 && (clicked >= count || clicked == hidden))) return kInvalidU32;
     if (columns) {
         if (!(cardWidth > 0 && cardHeight > 0 && width >= 0 && height >= 0))
@@ -3535,7 +3569,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_material_select_v1(
             if (!std::isfinite(value)) return kInvalidU32;
     }
     const editor::material::ShelfPick input{count, hidden, clicked, shift != 0, ctrl != 0, columns,
-                                          left, top, cardWidth, cardHeight, x, y, px, py, width, height};
+                                          left, top, cardWidth, cardHeight, x, y, px, py, width, height,
+                                          static_cast<editor::material::ShelfScope>(scope)};
     std::vector<u32> members(data + 2, data + 2 + length);
     const auto result = editor::material::selectShelf(input, members, {data[0], data[1]});
     if (members.size() > count) return kInvalidU32;
@@ -4884,28 +4919,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plant_garden_png_v1(
     p.density   = density;
     std::vector<uint8_t> png = frame::plants::generateGardenFoliagePng(p);
     return storeBytesResult(std::move(png));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_parse_mtl_v1(uint32_t ptr, uint32_t len) {
-    setLastError({});
-    const auto* raw = reinterpret_cast<const char*>(static_cast<uintptr_t>(ptr));
-    if (len > 0u && (!raw || !readableRange(raw, len, 1u))) {
-        setLastError("frame_wasm_parse_mtl_v1: unreadable input");
-        return 0u;
-    }
-    std::vector<frame::io::ParsedMtlMaterial> mats;
-    frame::io::parseMtlText(len ? std::string_view(raw, len) : std::string_view{}, mats);
-    U4oBinWriter w;
-    w.tag("MTL1");
-    w.u32v(static_cast<uint32_t>(mats.size()));
-    for (const auto& m : mats) {
-        w.str(m.name);
-        w.f64v(m.h); w.f64v(m.s); w.f64v(m.l);
-        w.f64v(m.rough); w.f64v(m.metal); w.f64v(m.emm);
-        w.f64v(m.opac); w.f64v(m.ior);
-        w.u8v(m.alphaMode);
-    }
-    return storeBytesResult(std::move(w.data));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_write_indexed_mesh_v1(

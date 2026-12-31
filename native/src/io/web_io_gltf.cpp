@@ -326,7 +326,7 @@ std::vector<std::string_view> GltfDocument::externalUris() const {
 }
 
 bool decodeGltfWeb(std::span<const u8> primaryBytes,
-                   std::span<const GltfExternalResource> externalResources,
+                   std::span<const ExternalResource> externalResources,
                    ParsedGltfScene& out,
                    std::string* outError,
                    const GltfDecodeOptions& options) {
@@ -338,7 +338,7 @@ bool decodeGltfWeb(std::span<const u8> primaryBytes,
     return input.decode(externalResources, out, outError, options);
 }
 
-bool GltfDocument::decode(std::span<const GltfExternalResource> externalResources,
+bool GltfDocument::decode(std::span<const ExternalResource> externalResources,
                           ParsedGltfScene& out, std::string* outError, const GltfDecodeOptions& options) const {
     out = {};
     if (outError) outError->clear();
@@ -369,7 +369,7 @@ bool GltfDocument::decode(std::span<const GltfExternalResource> externalResource
     }
 
     // Lookup external resource by exact URI
-    std::unordered_map<std::string_view, const GltfExternalResource*> extMap;
+    std::unordered_map<std::string_view, const ExternalResource*> extMap;
     extMap.reserve(externalResources.size());
     for (const auto& r : externalResources) extMap.emplace(r.uri, &r);
 

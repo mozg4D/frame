@@ -43,7 +43,6 @@ struct AdaptiveBreak {
 struct SampledCubicPoint {
     f64 t = 0.0;
     Vec3d position{};
-    Vec3d exactTangent{};
     u8 flags = 0u;
 };
 
@@ -55,8 +54,12 @@ Vec3d cubicDerivative(const Vec3d cp[4], f64 t);
 // Unnormalized analytic tangent for cage turns and ribbons. At a stationary
 // point use the first nonzero control direction or the second derivative.
 Vec3d cubicTangent(const std::array<Vec3d, 4>& cp, f64 t);
-// One-sided normalized travel direction for adaptive samples at a cusp.
-Vec3d cubicUnitTangent(const Vec3d cp[4], f64 t, i32 dir = 0);
+
+inline f64 segmentAngle(const SplineCageData& cage, const SplineSegment& seg) {
+    const auto angle = seg.approxAngle.value_or(0.0);
+    if (std::isfinite(angle) && angle != 0.0) return angle;
+    return std::isfinite(cage.approxAngle) && cage.approxAngle != 0.0 ? cage.approxAngle : 10.0;
+}
 
 struct CubicHit {
     Vec3d point{}, screen{};
@@ -123,8 +126,7 @@ f64 splineTurnIntegral(const Vec3d cp[4], f64 lo, f64 hi, f64 tolerance);
 void stationaryParameters(const Vec3d cp[4], std::vector<f64>& outRoots);
 bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBreak>& outBreaks);
 
-// Borrow fixed endpoints or the caller's scratch. Geometry-only consumers
-// can evaluate these knots without constructing a second array of tangents.
+// Borrow fixed endpoints or the caller's scratch for adaptive knots.
 std::span<const AdaptiveBreak> segmentKnots(const Vec3d cp[4], Vec3d ha, Vec3d hb, f64 angleDeg,
                                             std::vector<AdaptiveBreak>& scratch);
 

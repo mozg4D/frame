@@ -202,6 +202,19 @@ struct DiagnosticReport {
 
 DiagnosticReport diagnoseMaterials(std::span<const DiagnosticObjectInput> objects);
 
+enum class ShelfCommand : u32 { None, SelectAll, Copy, Paste, Duplicate, Delete, Add };
+ShelfCommand shelfShortcut(u32 key, bool ctrl, bool active, bool hovered) noexcept;
+enum class ShelfScope : u32 { Hit, Selected, All };
+
+// Copies insert after slot zero unless the user provided a drop target.
+// The name counter belongs to the editor session, independent of document slots.
+struct ShelfInsert {
+    u32 first;
+    u64 serial;
+    std::string name(u32 offset) const;
+};
+ShelfInsert shelfInsert(u32 count, u32 requested, u64 serial) noexcept;
+
 // Shelf handles use material slots. The implicit Default, if present, has
 // no display card. Coordinates are local to the scrollable shelf viewport.
 struct ShelfPick {
@@ -210,6 +223,7 @@ struct ShelfPick {
     u32 columns = 0;
     double left = 0, top = 0, cardWidth = 0, cardHeight = 0;
     double x = 0, y = 0, px = 0, py = 0, width = 0, height = 0;
+    ShelfScope scope = ShelfScope::Hit;
 };
 struct ShelfFocus { u32 active, anchor; };
 ShelfFocus selectShelf(const ShelfPick& input, std::vector<u32>& members, ShelfFocus focus);

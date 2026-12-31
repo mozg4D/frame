@@ -438,7 +438,7 @@ public:
     };
     SelectionArea selectionArea() const { return selectionArea_; }
     std::span<const u32> selectedMaterials() const { return selectedMaterials_; }
-    void clearSelectedMaterials() { selectedMaterials_.clear(); }
+    bool handleShelfShortcut(SceneStore& scene, const gpu::WindowInputState& input, bool viewportHovered);
     void ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus);
     void          syncActiveMaterialToSelection(const SceneStore& scene);
     EntityId      uvViewerTarget() const { return uvViewerTarget_; }
@@ -521,7 +521,10 @@ public:
     Vec4f lastHelpRectPx() const { return lastHelpRect_; }
 
     u32         activeMaterialIndex() const { return activeMaterial_; }
-    void        setActiveMaterialIndex(u32 idx) { activeMaterial_ = idx; }
+    void        setActiveMaterialIndex(u32 idx) {
+        activeMaterial_ = materialAnchor_ = idx;
+        selectedMaterials_ = {idx};
+    }
     u32         activeMapSlot() const { return activeMapSlot_; }
     f64         pendingCreaseDeg() const { return pendingCreaseDeg_; }
     bool        pendingCreaseRecordUndo() const { return pendingCreaseRecordUndo_; }
@@ -818,7 +821,9 @@ private:
     u32      browserDropRowOff_  = kInvalidU32;
     int      browserDropZone_    = 0; // -1=before sibling, 0=reparent into child, +1=after sibling
     bool     browserDropToRoot_  = false;
-    bool     browserDragAutoScrollSuppressed_ = false;
+    u32 browserScrollExit_ = 0;
+    f64 browserScrollTime_ = -1;
+    f32 browserScrollX_ = 0, browserScrollY_ = 0;
     EntityId browserAnchor_       = EntityId::invalid();
     Vec4f    lastBrowserRect_{};
     Vec4f    lastPanelsRect_{};
@@ -901,7 +906,6 @@ private:
     f32                   browserMarqueeStartY_  = 0.0f;
     bool                  browserMarqueeAdd_     = false;
     bool                  browserMarqueeToggle_  = false;
-    bool                  browserMarqueeAutoScrollSuppressed_ = false;
     std::vector<EntityId> browserMarqueePrevSel_;
     void cancelBrowserMarquee(SceneStore& scene);
     EntityId              browserMarqueePrevPrimary_ = EntityId::invalid();
@@ -977,6 +981,10 @@ private:
     u32 activeMapSlot_  = 0;
     std::vector<u32> selectedMaterials_;
     u32 materialAnchor_     = kInvalidU32;
+    MaterialClipboard materialClipboard_;
+    u64 materialSerial_ = 0;
+    void applyShelfSelection(SceneStore& scene);
+    void executeShelfCommand(SceneStore& scene, editor::material::ShelfCommand command);
     u32 renameMatIdx_       = kInvalidU32;
     u32 renameMorphPoseIdx_ = kInvalidU32;
     u32 selectedTexCardIdx_ = kInvalidU32;

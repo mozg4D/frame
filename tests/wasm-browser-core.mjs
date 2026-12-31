@@ -25,20 +25,28 @@ export async function instantiateBrowserFrameWasmCore(html, bytes) {
 // Exercise URI resolution, single-use preparation and image transfer through
 // the shipped worker. The fixture supplies the file bytes requested by URI.
 let fileWorker;
-export async function decodeWorkerGltf(core, bytes, resources, options) {
+export function decodeWorkerGltf(core, bytes, resources, options) {
+    return decodeWorkerFile(core, 'gltf', bytes, resources, options);
+}
+
+export async function decodeWorkerFile(core, kind, bytes, resources, options) {
     fileWorker ??= readFile(new URL('../index.html', import.meta.url), 'utf8')
         .then(html => extractFunction(html, 'parseFileWorker'));
     const self = {};
     let result;
     const send = data => {
         if (!data.uris) { result = data; return; }
-        const entries = data.uris.map(uri => resources?.find(r => r.uri === uri) ?? {uri, missing:true});
+        const entries = data.uris.map(uri => {
+            if (typeof resources !== 'function') return resources?.find(r => r.uri === uri) ?? {uri,missing:true};
+            const value = resources(uri);
+            return value ? {uri, bytes:value} : {uri, missing:true};
+        });
         self.onmessage({data:core.packGlte(entries).buffer});
     };
     const run = Function('self', 'postMessage', core.workerRuntimeSource('mesh') + ';return (' + await fileWorker + ');')(self, send);
-    await run({data:{module:core.compiledModule(),kind:'gltf',buffer:new Uint8Array(bytes).buffer,extra:options}});
+    await run({data:{module:core.compiledModule(),kind,buffer:new Uint8Array(bytes).buffer,extra:options}});
     if (result.error) throw Error(result.error);
-    return core.unpackGlto(result.rawBytes, result);
+    return core.unpackFile(kind,result);
 }
 
 export function validatedBooleanVolume(mesh, {empty = false} = {}) {

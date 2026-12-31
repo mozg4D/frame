@@ -534,11 +534,13 @@ static bool encodeValues(const FrameValue* value, std::span<const FrameValue* co
                 wire::writeCollection(writer, v.objectVal.size(), 10);
                 if (v.objectVal.empty()) return true;
                 stack.push_back({&v, 0, {}});
-                if (CommandKey && !std::ranges::is_sorted(v.objectVal, {}, &Field::first)) {
-                    auto& order = stack.back().order;
-                    order.reserve(v.objectVal.size());
-                    for (const auto& field : v.objectVal) order.push_back(&field);
-                    std::ranges::stable_sort(order, {}, &Field::first);
+                if constexpr (CommandKey) {
+                    if (!std::ranges::is_sorted(v.objectVal, {}, &Field::first)) {
+                        auto& order = stack.back().order;
+                        order.reserve(v.objectVal.size());
+                        for (const auto& field : v.objectVal) order.push_back(&field);
+                        std::ranges::stable_sort(order, {}, &Field::first);
+                    }
                 }
                 return true;
         }

@@ -436,7 +436,7 @@ bool RmfRibbonDrag::update(const SplineCageData& current) {
             fast_patch::organicEdgeSamples(points[e.a], points[e.b], ha, hb, e.count, samples);
         } else {
             if (e.count < 2) continue;
-            const f64 angle = seg.approxAngle.value_or(0.0) != 0.0 ? *seg.approxAngle : current.approxAngle;
+            const f64 angle = spline_sampling::segmentAngle(current, seg);
             fast_patch::cadEdgeSamples(points[e.a], points[e.b], ha, hb, angle, e.count, samples);
             const u32 start = plan.aliasTasks[4u * plan.aliasCount + 2u * i];
             for (u32 j = 1; j < e.count; ++j)

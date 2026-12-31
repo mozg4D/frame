@@ -4124,15 +4124,17 @@ int main(int argc, char** argv) {
                 embeddedAssetsDir);
         }
 
-        // Zero startup overhead: lazily boot hidden WebView2 ONLY if a .hash has start:"ready"
-        if (!benchmarkMode && !isHeadlessAiMode && sceneControlHost.isCompiledWithWebView2() &&
-            !sceneControlHost.isStarted() && editor::scene_control::hasReadyProgram(scene)) {
-            syncSceneControlViewportMetrics();
-            sceneControlHost.ensureBackgroundRuntime(mainWin.hwnd());
-        }
-
-        if (sceneControlHost.isStarted()) {
-            sceneControlHost.syncDocument(scene, effectiveDocToken, docReset);
+        // Resolve once. A suspended descriptor or missing source cannot
+        // start WebView2, and the VM receives the very same checked plan.
+        if (sceneControlHost.isStarted() ||
+            (!benchmarkMode && !isHeadlessAiMode && sceneControlHost.isCompiledWithWebView2())) {
+            const auto catalog = editor::scene_control::programPlans(scene);
+            if (!sceneControlHost.isStarted() && catalog.getBool("ready")) {
+                syncSceneControlViewportMetrics();
+                sceneControlHost.ensureBackgroundRuntime(mainWin.hwnd());
+            }
+            if (sceneControlHost.isStarted())
+                sceneControlHost.syncDocument(scene, catalog, effectiveDocToken, docReset);
         }
         lastScAuthorRev = aRev;
         lastScStructRev = sRev;
@@ -5219,11 +5221,6 @@ int main(int argc, char** argv) {
         statusBanner = "Removed UV tag";
     };
 
-    struct FrozenMaterialClipboard {
-        MaterialRecord                  mat{};
-        std::vector<TextureAssetRecord> textures;
-    };
-    std::optional<FrozenMaterialClipboard> materialClipboard;
     auto dispatchHistory = [&](bool redo) {
         admitHistoryBarrier();
         const auto revision = scene.historyReplayRevision();
@@ -5313,6 +5310,7 @@ int main(int argc, char** argv) {
             }
             return;
         }
+        if (isMainWindow && editorUi.handleShelfShortcut(scene, kin, viewportHovered)) return;
         if (shortcutCtrl && kin.keyPressed == 'A') {
             if (isMainWindow && editorUi.isHoveringCurves(kin.mouseX, kin.mouseY)) return;
             if (viewportHovered && editMode != mesh_edit::EditMode::Object) {
@@ -5349,69 +5347,17 @@ int main(int argc, char** argv) {
             return;
         }
         if (shortcutCtrl && kin.keyPressed == 'D') {
-            if (isMainWindow && editorUi.isHoveringMaterials(kin.mouseX, kin.mouseY)) {
-                if (editorUi.activeMaterialIndex() < scene.materials().size()) {
-                    const u32 ni = scene.duplicateMaterialWithUndo(editorUi.activeMaterialIndex());
-                    if (ni != kInvalidU32) editorUi.setActiveMaterialIndex(ni);
-                }
-                return;
-            }
             auto r = cmdBus.dispatch("scene.duplicate", {{"ids", scene.selectedRoots()}});
             statusBanner = r.message;
             editorUi.scrollToSelected(scene);
             return;
         }
         if (shortcutCtrl && kin.keyPressed == 'C') {
-            if (isMainWindow && editorUi.isHoveringMaterials(kin.mouseX, kin.mouseY)) {
-                if (editorUi.activeMaterialIndex() < scene.materials().size()) {
-                    FrozenMaterialClipboard clip{};
-                    clip.mat = scene.materials()[editorUi.activeMaterialIndex()];
-                    for (u32 s = 0; s < kMapSlotCount; ++s) {
-                        const u32 aIdx = clip.mat.mapAssets[s];
-                        if (aIdx < scene.textureAssets().size()) {
-                            const auto& rec = scene.textureAssets()[aIdx];
-                            clip.mat.mapGuids[s] = rec.uid;
-                            bool dup = false;
-                            for (const auto& ex : clip.textures) if (ex.uid == rec.uid) { dup = true; break; }
-                            if (!dup) clip.textures.push_back(rec);
-                        }
-                    }
-                    materialClipboard = std::move(clip);
-                    statusBanner = "Copied material";
-                }
-                return;
-            }
             auto r = cmdBus.dispatch("edit.copy");
             statusBanner = r.message;
             return;
         }
         if (shortcutCtrl && kin.keyPressed == 'V') {
-            if (isMainWindow && editorUi.isHoveringMaterials(kin.mouseX, kin.mouseY)) {
-                if (materialClipboard.has_value()) {
-                    MaterialRecord cp = materialClipboard->mat;
-                    cp.uid = Guid128{};
-                    for (u32 s = 0; s < kMapSlotCount; ++s) {
-                        if (!cp.mapGuids[s].isValid()) { cp.mapAssets[s] = kInvalidU32; continue; }
-                        u32 found = kInvalidU32;
-                        for (u32 ti = 0; ti < static_cast<u32>(scene.textureAssets().size()); ++ti) {
-                            if (scene.textureAssets()[ti].uid == cp.mapGuids[s]) { found = ti; break; }
-                        }
-                        if (found == kInvalidU32) {
-                            for (const auto& frozenRec : materialClipboard->textures) {
-                                if (frozenRec.uid == cp.mapGuids[s]) {
-                                    found = scene.addTextureAsset(frozenRec);
-                                    break;
-                                }
-                            }
-                        }
-                        cp.mapAssets[s] = found;
-                    }
-                    const u32 ni = scene.addMaterialWithUndo(std::move(cp));
-                    editorUi.setActiveMaterialIndex(ni);
-                    statusBanner = "Pasted material";
-                }
-                return;
-            }
             auto r = cmdBus.dispatch("edit.paste");
             statusBanner = r.message;
             editorUi.scrollToSelected(scene);
@@ -5531,22 +5477,6 @@ int main(int argc, char** argv) {
             case VK_BACK:
             case VK_DELETE:
                 if (isMainWindow && editorUi.isHoveringCurves(kin.mouseX, kin.mouseY)) break;
-                if (isMainWindow && editorUi.isHoveringMaterials(kin.mouseX, kin.mouseY)) {
-                    std::vector<u32> delIds;
-                    for (u32 sm : editorUi.selectedMaterials()) {
-                        if (sm < scene.materials().size() && !scene.isDefaultMaterial(sm)) delIds.push_back(sm);
-                    }
-                    if (delIds.empty()) {
-                        const u32 mi = editorUi.activeMaterialIndex();
-                        if (mi < scene.materials().size() && !scene.isDefaultMaterial(mi)) delIds.push_back(mi);
-                    }
-                    if (scene.deleteMaterialsBatchWithUndo(delIds)) {
-                        editorUi.clearSelectedMaterials();
-                        if (editorUi.activeMaterialIndex() >= scene.materials().size()) editorUi.setActiveMaterialIndex(0u);
-                        statusBanner = delIds.size() > 1u ? ("Deleted " + std::to_string(delIds.size()) + " materials") : "Deleted material";
-                    }
-                    break;
-                }
                 {
                     ui::EditorHostEvent tagEv = ui::EditorHostEvent::None;
                     if (editorUi.deleteSelectedTag(scene, &tagEv)) {

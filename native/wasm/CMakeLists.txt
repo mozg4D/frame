@@ -249,6 +249,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_browser_click_v1
     _frame_wasm_browser_navigation_v1
     _frame_wasm_browser_drop_zone_v1
+    _frame_wasm_browser_scroll_v1
     _frame_wasm_browser_marquee_v1
     _frame_wasm_hash_block_layout_v1
     _frame_wasm_hash_decode_block
@@ -308,7 +309,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_fast_patch_levels_v1
     _frame_wasm_fast_patch_origin_v1
     _frame_wasm_fast_patch_jobs_v1
-    _frame_wasm_fast_patch_edge_v1
+    _frame_wasm_fast_patch_edge_v2
     _frame_wasm_fast_patch_compile
     _frame_wasm_fast_patch_plan_header
     _frame_wasm_fast_patch_plan_free
@@ -326,6 +327,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_material_tags_plan_v1
     _frame_wasm_material_shelf_plan_v1
     _frame_wasm_material_select_v1
+    _frame_wasm_material_shortcut_v1
+    _frame_wasm_material_insert_v1
     _frame_wasm_appearance_report_v1
     _frame_wasm_uv_plan_v1
     _frame_wasm_normal_map_settings_v1
@@ -334,8 +337,6 @@ set(CORE_IO_EXPORTS
     _frame_wasm_uv_stats
     _frame_wasm_parse_mesh
     _frame_wasm_write_stl
-    _frame_wasm_parsed_mesh_header
-    _frame_wasm_parsed_mesh_free
     _frame_wasm_spline_carry_handles
     _frame_wasm_spline_tangent_ends
     _frame_wasm_spline_points_v1
@@ -475,7 +476,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_fv_strings_v1
     _frame_wasm_plant_foliage_shapes_v1
     _frame_wasm_plant_garden_png_v1
-    _frame_wasm_parse_mtl_v1
+    _frame_wasm_obj_materials
     _frame_wasm_write_indexed_mesh_v1
 )
 add_executable(frame_core_io_wasm

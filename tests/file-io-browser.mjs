@@ -672,6 +672,8 @@ async function objImportChecks(page){
   for(const f of sources){
    const bytes=await readFile(new URL('scenes/obj-import/'+f.name,import.meta.url)),expected=reference(bytes);check(f.name+' unmodified upstream digest',sha(bytes)===f.sha256);
    const url=new URL('tests/scenes/obj-import/'+f.name,page.url()),companion=companions[f.name],library=companion?.[0]||missing[f.name];
+   const map={'capsule.obj':'capsule0.jpg','fuze.obj':'fuze uv.jpg'}[f.name];
+   const texture=map?page.waitForResponse(r=>r.url()===new URL(map,url).href&&r.request().method()==='GET',{timeout:8000}):null;
    const requestStart=requestedLibraries.length;
    const response=library?page.waitForResponse(r=>r.url()===new URL(library,url).href&&r.request().method()==='GET',{timeout:8000}):null;
    const [opened,mtl]=await Promise.all([measure(f.name+' import',8000,()=>call('scene.open',{url:url.href})),response]);
@@ -679,6 +681,12 @@ async function objImportChecks(page){
    if(companion){
     const {materials}=await call('scene.inspect'),names=n.tags.filter(t=>t.kind==='material').map(t=>materials[t.material]?.name);
     check(f.name+' imports the assigned upstream materials',mtl.status()===200&&companion.slice(1).every(name=>names.includes(name)),{names,status:mtl.status()});
+    if(texture){
+     const image=await texture,material=materials.find(m=>m.name===companion[1]);
+     check(f.name+' keeps scalar opacity and geometry without its missing color image',
+       image.status()===404&&material?.opac===100&&!material.colorAsset,{status:image.status(),material});
+     expectedConsoleErrors.push({text:'Failed to load resource: the server responded with a status of 404 (Not Found)',url:image.url(),count:1});
+    }
     if(f.name==='box.obj'){
      // The upstream MTL defines two identical PBR records on separate face ranges.
      const {materials:bindings}=await call('diagnostics.appearance',{id:n.hash,faces:[0,7,8,11]});
@@ -693,6 +701,42 @@ async function objImportChecks(page){
    check(f.name+' independent source geometry',g.finite&&g.indicesValid&&g.positionsSHA256===sha(Buffer.from(expected.positions.buffer))&&g.triangles===expected.triangles,{vertices:g.vertices,triangles:g.triangles,expected:expected.triangles});
    const appearance=await call('diagnostics.appearance',{id:n.hash});check(f.name+' corner UV ownership',expected.uvCorners?appearance.uv?.corners===g.triangles*3:!appearance.uv,appearance.uv);
   }
+  const project=new URL('tests/scenes/obj-import/typed/',page.url()).href;
+  const png=Buffer.from(await page.evaluate(()=>{
+   const canvas=document.createElement('canvas');canvas.width=canvas.height=2;
+   const ctx=canvas.getContext('2d');ctx.fillStyle='rgba(60,110,170,.75)';ctx.fillRect(0,0,2,2);
+   return canvas.toDataURL().split(',')[1];
+  }),'base64');
+  const files=new Map([
+   ['part.obj','mtllib ../unauthorized.mtl\nmtllib mat/名%20α.mtl\nv 0 0 0\nv 100 0 0\nv 0 100 0\nvt 0.2 0.25\nusemtl μ coat\nf 1/1 2/1 3/1\n'],
+   ['mat/名 α.mtl','newmtl μ coat\nd .25\nmap_Kd ../tex/色%20%23.png\nmap_Pr ../tex/色%20%23.png\nmap_Pm ../../denied.png\nmap_d file:///outside.png\n'],
+   ['tex/色 #.png',png]
+  ]),seen=[];
+  const pattern=project+'**';
+  await page.route(pattern,route=>{
+   const path=decodeURIComponent(route.request().url().slice(project.length));seen.push(path);
+   return route.fulfill({status:files.has(path)?200:404,contentType:path.endsWith('.png')?'image/png':'text/plain',body:files.get(path)||''});
+  });
+  try{
+   const open=await call('scene.open',{url:project+'part.obj'}),owner=open.objects.find(n=>n.mesh);
+   const assigned=async()=>{
+    const state=await call('scene.inspect'),item=state.objects.find(n=>n.mesh);
+    return state.materials[item.tags.find(t=>t.kind==='material').material];
+   };
+   const material=await assigned();
+   check('OBJ resolves nested MTL, shares one texture and rejects outside paths',
+     seen.join('|')===[...files.keys()].join('|')&&material.name==='μ coat'&&material.colorAsset&&
+     material.colorAsset===material.roughAsset&&!material.metalAsset&&!material.opacityAsset&&material.opac===75,
+     {seen,material});
+   check('OBJ image is ready on the GPU with its UV corners',await page.evaluate(async id=>{
+     const s=frameEngine.renderer.materialState;await s.assetsReady;return s.layers?.has(id);
+   },material.colorAsset)&&(await call('diagnostics.appearance',{id:owner.hash})).uv?.corners===3);
+   const saved=await call('scene.export',{includeData:true});
+   await call('scene.open',{name:'mapped.hash',base64:saved.base64});
+   const reopened=await assigned();
+   check('OBJ to HASH keeps shared maps and opacity without rereading external files',
+    seen.length===files.size&&reopened.colorAsset===material.colorAsset&&reopened.roughAsset===material.colorAsset&&reopened.opac===75,reopened);
+  }finally{await page.unroute(pattern);}
   const mixed='v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nvt 0.25 0.75\nvt 0.5 0.5\nvt 0.75 0.25\nf 1 2 3\nf 1/1 3/2 4/3\nf 1 4 2\n',n=(await call('scene.open',{name:'mixed.obj',base64:Buffer.from(mixed).toString('base64')})).objects[0],uv=await call('diagnostics.appearance',{id:n.hash,corners:[0,1,2,3,4,5,6,7,8]});
   check('Mixed OBJ retains supplied UV and initializes missing corners',uv.uv?.corners===9&&JSON.stringify(uv.uv.samples.map(s=>s.value))===JSON.stringify([[0,0],[0,0],[0,0],[0.25,0.25],[0.5,0.5],[0.75,0.75],[0,0],[0,0],[0,0]]),uv.uv);
   const hash=await call('scene.export',{includeData:true}),reopened=await call('scene.open',{name:'mixed.hash',base64:hash.base64}),after=await call('diagnostics.appearance',{id:reopened.objects[0].hash});check('Mixed UV persists in native HASH',uv.uv.sha256===after.uv.sha256);
